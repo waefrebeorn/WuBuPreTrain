@@ -3152,7 +3152,14 @@ int wubu_ball_moe_split_expert(WuBuBallMoE *m, uint32_t src, uint64_t seed,
                                int32_t *out_new_index)
 {
     if (m == NULL || src >= m->n_experts || m->n_experts == UINT32_MAX ||
-        m->p.w1 == NULL || m->p.w2 == NULL || m->p.prototypes == NULL ||
+        m->p.prototypes == NULL || m->p.router_w == NULL ||
+        m->p.router_b == NULL || m->p.router_bias == NULL ||
+        m->p.router_bias_vel == NULL ||
+        m->p.w1 == NULL || m->p.b1 == NULL ||
+        m->p.w2 == NULL || m->p.b2 == NULL ||
+        m->p.d_prototypes == NULL || m->p.d_router_w == NULL ||
+        m->p.d_router_b == NULL || m->p.d_w1 == NULL ||
+        m->p.d_b1 == NULL || m->p.d_w2 == NULL || m->p.d_b2 == NULL ||
         m->p.frozen == NULL || m->p.loads == NULL ||
         m->p.expert_tokens == NULL) {
         return WUBU_MOE_ERR_ARG;
@@ -3220,8 +3227,15 @@ int wubu_ball_moe_merge_experts(WuBuBallMoE *m, uint32_t keep, uint32_t absorb)
 {
     if (m == NULL || keep >= m->n_experts || absorb >= m->n_experts ||
         keep == absorb || m->n_experts < 2u ||
-        m->p.w1 == NULL || m->p.w2 == NULL || m->p.prototypes == NULL ||
-        m->p.d_w1 == NULL || m->p.d_w2 == NULL || m->p.d_prototypes == NULL ||
+        m->p.w1 == NULL || m->p.b1 == NULL ||
+        m->p.w2 == NULL || m->p.b2 == NULL ||
+        m->p.prototypes == NULL || m->p.router_w == NULL ||
+        m->p.router_b == NULL || m->p.router_bias == NULL ||
+        m->p.router_bias_vel == NULL ||
+        m->p.d_w1 == NULL || m->p.d_b1 == NULL ||
+        m->p.d_w2 == NULL || m->p.d_b2 == NULL ||
+        m->p.d_prototypes == NULL || m->p.d_router_w == NULL ||
+        m->p.d_router_b == NULL ||
         m->p.frozen == NULL || m->p.loads == NULL ||
         m->p.expert_tokens == NULL) {
         return WUBU_MOE_ERR_ARG;
@@ -3350,7 +3364,13 @@ int wubu_ball_moe_graft_expert(WuBuBallMoE *m, uint32_t dst,
 {
     if (m == NULL || dst >= m->n_experts || w1 == NULL || b1 == NULL ||
         w2 == NULL || b2 == NULL || prototype == NULL ||
-        m->p.w1 == NULL || m->p.w2 == NULL || m->p.prototypes == NULL) {
+        m->p.w1 == NULL || m->p.b1 == NULL ||
+        m->p.w2 == NULL || m->p.b2 == NULL ||
+        m->p.prototypes == NULL || m->p.loads == NULL ||
+        m->p.expert_tokens == NULL || m->p.router_bias_vel == NULL ||
+        m->p.d_prototypes == NULL || m->p.d_router_w == NULL ||
+        m->p.d_router_b == NULL || m->p.d_w1 == NULL ||
+        m->p.d_b1 == NULL || m->p.d_w2 == NULL || m->p.d_b2 == NULL) {
         return WUBU_MOE_ERR_ARG;
     }
     size_t dd = (size_t)m->dim;
