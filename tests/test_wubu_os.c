@@ -296,7 +296,6 @@ static void test_policy_determinism(void)
         cfg.policy = policies[p];
         cfg.workers = 4u;
         cfg.queue_depth = 16u;
-        cfg.max_fairness_skew = 1.0; /* affinity may legitimately skew */
         WuBuOS os;
         CHECK(wubu_os_init(&os, &cfg) == WUBU_OS_OK, "policy init %s",
               wubu_os_policy_name(policies[p]));
