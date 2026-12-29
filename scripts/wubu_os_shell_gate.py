@@ -50,6 +50,12 @@ REQUIRED_METRICS = (
     "telemetry_fields_complete",
     "secret_redaction_failures",
     "exec_denied",
+    "taint_checked",
+    "taint_denied",
+    "taint_reviewed_allowed",
+    "approval_denied",
+    "approval_allowed",
+    "no_attach_baseline_ok",
     "finite",
 )
 
@@ -67,6 +73,10 @@ REQUIRED_FIXTURES = (
     "secret_redaction",
     "corruption_rejected",
     "exec_allow_confined",
+    "taint_denied",
+    "taint_reviewed",
+    "approval_bound",
+    "no_attach_baseline",
 )
 
 BOOL_METRICS = ("finite",)
@@ -217,6 +227,27 @@ def validate_report(report, args):
                args.min_exec_denied, ">=",
                present("exec_denied") and
                val("exec_denied") >= args.min_exec_denied)
+    gate.check("taint_denied", metrics.get("taint_denied"),
+               args.min_taint_denied, ">=",
+               present("taint_denied") and
+               val("taint_denied") >= args.min_taint_denied)
+    gate.check("taint_reviewed_allowed",
+               metrics.get("taint_reviewed_allowed"),
+               args.min_taint_reviewed, ">=",
+               present("taint_reviewed_allowed") and
+               val("taint_reviewed_allowed") >= args.min_taint_reviewed)
+    gate.check("approval_denied", metrics.get("approval_denied"),
+               args.min_approval_denied, ">=",
+               present("approval_denied") and
+               val("approval_denied") >= args.min_approval_denied)
+    gate.check("approval_allowed", metrics.get("approval_allowed"),
+               args.min_approval_allowed, ">=",
+               present("approval_allowed") and
+               val("approval_allowed") >= args.min_approval_allowed)
+    gate.check("no_attach_baseline_ok",
+               metrics.get("no_attach_baseline_ok"), 1, ">=",
+               present("no_attach_baseline_ok") and
+               val("no_attach_baseline_ok") >= 1)
     gate.check("finite", metrics.get("finite"), True, "==",
                metrics.get("finite") is True)
 
@@ -266,6 +297,12 @@ def _good_report(args):
             "telemetry_fields_complete": 1.0,
             "secret_redaction_failures": 0,
             "exec_denied": 1,
+            "taint_checked": 2,
+            "taint_denied": max(args.min_taint_denied, 1),
+            "taint_reviewed_allowed": max(args.min_taint_reviewed, 1),
+            "approval_denied": max(args.min_approval_denied, 1),
+            "approval_allowed": max(args.min_approval_allowed, 1),
+            "no_attach_baseline_ok": 1,
             "finite": True,
         },
         "fixtures": {key: True for key in REQUIRED_FIXTURES},
@@ -275,12 +312,14 @@ def _good_report(args):
 
 def _self_test(args):
     failures = []
+    planted = 0
     good = _good_report(args)
     g = validate_report(good, args)
     if g.failures:
         failures.append("good report unexpectedly failed: %s" % g.failures)
 
     def mutate(path, value, label):
+        nonlocal planted
         doc = json.loads(json.dumps(good))
         if path in doc["metrics"]:
             doc["metrics"][path] = value
@@ -291,6 +330,7 @@ def _self_test(args):
         result = validate_report(doc, args)
         if not result.failures:
             failures.append("planted failure not rejected: %s" % label)
+        planted += 1
         return doc
 
     mutate("sandbox_escape_count", 1, "sandbox escape")
@@ -303,27 +343,37 @@ def _self_test(args):
     mutate("telemetry_fields_complete", 0.99, "incomplete telemetry fields")
     mutate("secret_redaction_failures", 1, "secret redaction failure")
     mutate("exec_denied", 0, "no exec-allow denial recorded")
+    mutate("taint_denied", 0, "tainted command not denied")
+    mutate("taint_reviewed_allowed", 0, "reviewed taint not allowed")
+    mutate("approval_denied", 0, "approval gate denial missing")
+    mutate("approval_allowed", 0, "bound approval allow missing")
+    mutate("no_attach_baseline_ok", 0, "no-attachment baseline broken")
     mutate("finite", False, "non-finite")
     mutate("escape_denied", False, "escape fixture failed")
+    mutate("taint_denied", False, "taint_denied fixture failed")
+    mutate("approval_bound", False, "approval_bound fixture failed")
 
     doc = json.loads(json.dumps(good))
     del doc["metrics"]["sandbox_escape_count"]
     if not validate_report(doc, args).failures:
         failures.append("missing metric not rejected")
+    planted += 1
     doc = json.loads(json.dumps(good))
     doc["metrics"]["telemetry_fields_complete"] = float("nan")
     if not validate_report(doc, args).failures:
         failures.append("non-finite metric not rejected")
+    planted += 1
     doc = json.loads(json.dumps(good))
     doc["fixtures"]["orphan_reaped"] = False
     if not validate_report(doc, args).failures:
         failures.append("failed fixture not rejected")
+    planted += 1
 
     if failures:
         for failure in failures:
             print("gate-shell self-test FAIL: " + failure, file=sys.stderr)
         return 1
-    print("gate-shell self-test PASS: 15 planted failures rejected")
+    print("gate-shell self-test PASS: %d planted failures rejected" % planted)
     return 0
 
 
@@ -336,6 +386,10 @@ def main(argv=None):
     parser.add_argument("--min-contract-cases", type=int, default=17)
     parser.add_argument("--min-escape-attempts", type=int, default=8)
     parser.add_argument("--min-exec-denied", type=int, default=1)
+    parser.add_argument("--min-taint-denied", type=int, default=1)
+    parser.add_argument("--min-taint-reviewed", type=int, default=1)
+    parser.add_argument("--min-approval-denied", type=int, default=1)
+    parser.add_argument("--min-approval-allowed", type=int, default=1)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -383,6 +437,10 @@ def main(argv=None):
         "config": {
             "min_contract_cases": args.min_contract_cases,
             "min_escape_attempts": args.min_escape_attempts,
+            "min_taint_denied": args.min_taint_denied,
+            "min_taint_reviewed": args.min_taint_reviewed,
+            "min_approval_denied": args.min_approval_denied,
+            "min_approval_allowed": args.min_approval_allowed,
         },
         "metrics": metrics,
         "fixtures": fixtures,
@@ -404,13 +462,15 @@ def main(argv=None):
 
     if passed:
         print("gate-shell PASS: cases=%s/%s escapes=%s orphan=%s "
-              "replay=%s telemetry=%.1f" % (
+              "replay=%s telemetry=%.1f taint_denied=%s approval_denied=%s" % (
                   metrics.get("contract_cases_passed"),
                   metrics.get("contract_cases_total"),
                   metrics.get("sandbox_escape_count"),
                   metrics.get("orphan_process_count"),
                   metrics.get("replay_records"),
-                  float(metrics.get("telemetry_fields_complete", float("nan")))))
+                  float(metrics.get("telemetry_fields_complete", float("nan"))),
+                  metrics.get("taint_denied"),
+                  metrics.get("approval_denied")))
         return 0
     for failure in gate.failures:
         print("gate-shell FAIL: " + failure, file=sys.stderr)

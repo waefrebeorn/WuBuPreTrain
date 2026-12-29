@@ -55,6 +55,130 @@ static void shell_sleep_us(uint64_t us)
     (void)nanosleep(&ts, NULL);
 }
 
+/* ------------------------------------------------------------------------- */
+/* SHA-256 (effect payload digest)                                           */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t bits;
+    uint8_t  block[64];
+    size_t   used;
+} ShellSha256;
+
+static uint32_t shell_rotr32(uint32_t x, unsigned n)
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+static void shell_sha256_block(ShellSha256 *s, const uint8_t *p)
+{
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t w[64];
+    for (size_t i = 0u; i < 16u; i++) {
+        w[i] = ((uint32_t)p[i * 4u] << 24) |
+               ((uint32_t)p[i * 4u + 1u] << 16) |
+               ((uint32_t)p[i * 4u + 2u] << 8) |
+               (uint32_t)p[i * 4u + 3u];
+    }
+    for (size_t i = 16u; i < 64u; i++) {
+        uint32_t s0 = shell_rotr32(w[i - 15u], 7u) ^
+                      shell_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        uint32_t s1 = shell_rotr32(w[i - 2u], 17u) ^
+                      shell_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3];
+    uint32_t e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
+    for (size_t i = 0u; i < 64u; i++) {
+        uint32_t s1 = shell_rotr32(e, 6u) ^ shell_rotr32(e, 11u) ^
+                      shell_rotr32(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + s1 + ch + k[i] + w[i];
+        uint32_t s0 = shell_rotr32(a, 2u) ^ shell_rotr32(a, 13u) ^
+                      shell_rotr32(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
+    s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
+}
+
+static void shell_sha256_init(ShellSha256 *s)
+{
+    s->h[0] = 0x6a09e667u; s->h[1] = 0xbb67ae85u;
+    s->h[2] = 0x3c6ef372u; s->h[3] = 0xa54ff53au;
+    s->h[4] = 0x510e527fu; s->h[5] = 0x9b05688cu;
+    s->h[6] = 0x1f83d9abu; s->h[7] = 0x5be0cd19u;
+    s->bits = 0u;
+    s->used = 0u;
+}
+
+static void shell_sha256_update(ShellSha256 *s, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    if (!p || len == 0u) return;
+    s->bits += (uint64_t)len * 8ull;
+    while (len > 0u) {
+        size_t room = 64u - s->used;
+        size_t take = (len < room) ? len : room;
+        memcpy(s->block + s->used, p, take);
+        s->used += take;
+        p += take;
+        len -= take;
+        if (s->used == 64u) {
+            shell_sha256_block(s, s->block);
+            s->used = 0u;
+        }
+    }
+}
+
+static void shell_sha256_final(ShellSha256 *s, uint8_t out[32])
+{
+    uint64_t bits = s->bits;
+    uint8_t pad = 0x80u;
+    shell_sha256_update(s, &pad, 1u);
+    uint8_t zero = 0u;
+    while (s->used != 56u) shell_sha256_update(s, &zero, 1u);
+    uint8_t len_be[8];
+    for (size_t i = 0u; i < 8u; i++) {
+        len_be[i] = (uint8_t)(bits >> (56u - 8u * i));
+    }
+    /* Append the length without re-counting it in s->bits. */
+    for (size_t i = 0u; i < 8u; i++) {
+        s->block[s->used++] = len_be[i];
+        if (s->used == 64u) {
+            shell_sha256_block(s, s->block);
+            s->used = 0u;
+        }
+    }
+    for (size_t i = 0u; i < 8u; i++) {
+        out[i * 4u] = (uint8_t)(s->h[i] >> 24);
+        out[i * 4u + 1u] = (uint8_t)(s->h[i] >> 16);
+        out[i * 4u + 2u] = (uint8_t)(s->h[i] >> 8);
+        out[i * 4u + 3u] = (uint8_t)(s->h[i]);
+    }
+}
+
 static uint64_t shell_fnv_mix_byte(uint64_t h, unsigned char c)
 {
     h ^= (uint64_t)c;
@@ -1864,6 +1988,54 @@ int wubu_os_shell_session_attach_proc_group(WuBuOSShellSession *session,
     return WUBU_OS_SHELL_OK;
 }
 
+int wubu_os_shell_session_attach_taint(WuBuOSShellSession *session,
+                                       WuBuOSTaintLog *log,
+                                       const char *task_id)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    if (!log) {
+        session->taint_log = NULL;
+        memset(session->taint_task_id, 0, sizeof(session->taint_task_id));
+        return WUBU_OS_SHELL_OK;
+    }
+    if (!log->ready || !task_id || task_id[0] == '\0') {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    if (strlen(task_id) >= sizeof(session->taint_task_id)) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    session->taint_log = log;
+    memset(session->taint_task_id, 0, sizeof(session->taint_task_id));
+    snprintf(session->taint_task_id, sizeof(session->taint_task_id), "%s",
+             task_id);
+    return WUBU_OS_SHELL_OK;
+}
+
+int wubu_os_shell_session_attach_approval(WuBuOSShellSession *session,
+                                          WuBuOSApprovalEngine *engine,
+                                          const WuBuOSShellApprovalConfig *cfg)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    if (!engine) {
+        session->approval_engine = NULL;
+        memset(&session->approval_cfg, 0, sizeof(session->approval_cfg));
+        return WUBU_OS_SHELL_OK;
+    }
+    if (!cfg || !engine->ready || cfg->effect_kind == 0u ||
+        !cfg->classify || !cfg->lookup) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    if (!memchr(cfg->approver, '\0', WUBU_OS_APPROVAL_NAME_MAX)) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    if (cfg->require_approver && cfg->approver[0] == '\0') {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    session->approval_engine = engine;
+    session->approval_cfg = *cfg;
+    return WUBU_OS_SHELL_OK;
+}
+
 int wubu_os_shell_session_cancel(WuBuOSShellSession *session)
 {
     if (!session) return WUBU_OS_SHELL_EINVAL;
@@ -1893,8 +2065,256 @@ int wubu_os_shell_session_close(WuBuOSShellSession *session)
     session->landlock_domain = NULL;
     session->proc_group = NULL;
     session->proc_group_task_id = 0u;
+    session->taint_log = NULL;
+    memset(session->taint_task_id, 0, sizeof(session->taint_task_id));
+    session->approval_engine = NULL;
+    memset(&session->approval_cfg, 0, sizeof(session->approval_cfg));
     session->exec_path_ready = false;
     session->ready = false;
+    return WUBU_OS_SHELL_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pre-effect gates: taint + effect-bound approval                           */
+/* ------------------------------------------------------------------------- */
+
+static void shell_put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static size_t shell_canonical_field_size(const char *s)
+{
+    return 4u + (s ? strlen(s) : 0u);
+}
+
+static uint8_t *shell_canonical_put(uint8_t *p, const char *s)
+{
+    size_t n = s ? strlen(s) : 0u;
+    shell_put_u32_le(p, (uint32_t)n);
+    if (n > 0u) memcpy(p + 4u, s, n);
+    return p + 4u + n;
+}
+
+static size_t shell_taint_args_required(const WuBuOSShellSession *s,
+                                        const char *command)
+{
+    return 4u + shell_canonical_field_size(command) +
+           shell_canonical_field_size(s->cwd_abs) +
+           shell_canonical_field_size(s->cfg.exec_interpreter) +
+           shell_canonical_field_size(s->taint_task_id);
+}
+
+static void shell_taint_args_write(const WuBuOSShellSession *s,
+                                   const char *command, uint8_t *buf)
+{
+    memcpy(buf, "WBSH", 4u);
+    uint8_t *p = buf + 4u;
+    p = shell_canonical_put(p, command);
+    p = shell_canonical_put(p, s->cwd_abs);
+    p = shell_canonical_put(p, s->cfg.exec_interpreter);
+    p = shell_canonical_put(p, s->taint_task_id);
+}
+
+int wubu_os_shell_next_effect_id(const WuBuOSShellSession *session,
+                                 char *buf, size_t cap)
+{
+    if (!session || !buf || cap == 0u) return WUBU_OS_SHELL_EINVAL;
+    if (!session->ready) return WUBU_OS_SHELL_ESTATE;
+    int n = snprintf(buf, cap, "shell-%llu",
+                     (unsigned long long)(session->seq + 1u));
+    if (n < 0 || (size_t)n >= cap) return WUBU_OS_SHELL_EFULL;
+    if (session->taint_log &&
+        (size_t)n > session->taint_log->cfg.max_effect_id_bytes) {
+        return WUBU_OS_SHELL_ETAINT;
+    }
+    return WUBU_OS_SHELL_OK;
+}
+
+int wubu_os_shell_serialize_taint_args(const WuBuOSShellSession *session,
+                                       const char *command,
+                                       void *buf, size_t cap, size_t *out_len)
+{
+    if (!session || !command) return WUBU_OS_SHELL_EINVAL;
+    if (!session->ready) return WUBU_OS_SHELL_ESTATE;
+    if (!session->taint_log) return WUBU_OS_SHELL_EINVAL;
+    size_t need = shell_taint_args_required(session, command);
+    if (out_len) *out_len = need;
+    if (!buf || cap < need) return WUBU_OS_SHELL_EFULL;
+    if (need > session->taint_log->cfg.max_args_bytes) {
+        return WUBU_OS_SHELL_ETAINT;
+    }
+    shell_taint_args_write(session, command, (uint8_t *)buf);
+    return WUBU_OS_SHELL_OK;
+}
+
+int wubu_os_shell_build_effect(const WuBuOSShellSession *session,
+                               const WuBuOSShellApprovalConfig *cfg,
+                               const char *command,
+                               WuBuOSApprovalEffect *out)
+{
+    if (!session || !cfg || !command || !out) return WUBU_OS_SHELL_EINVAL;
+    if (!session->ready) return WUBU_OS_SHELL_ESTATE;
+    if (cfg->effect_kind == 0u) return WUBU_OS_SHELL_EINVAL;
+
+    memset(out, 0, sizeof(*out));
+    out->kind = cfg->effect_kind;
+    out->target_kind = cfg->target_kind;
+    const char *interp = session->cfg.exec_interpreter;
+    const char *base = strrchr(interp, '/');
+    base = (base && base[1] != '\0') ? base + 1 : interp;
+    if (base[0] == '\0') base = "shell";
+    (void)snprintf(out->target, sizeof(out->target), "%.*s",
+                   (int)(sizeof(out->target) - 1u), base);
+
+    static const uint8_t magic[8] = {'W', 'B', 'S', 'H', 'E', 'F', 'F', 'X'};
+    ShellSha256 ctx;
+    shell_sha256_init(&ctx);
+    shell_sha256_update(&ctx, magic, sizeof(magic));
+    char lenbuf[4];
+    const char *fields[4];
+    fields[0] = command;
+    fields[1] = session->cwd_abs;
+    fields[2] = interp;
+    fields[3] = session->taint_task_id;
+    for (size_t i = 0u; i < 4u; i++) {
+        size_t n = fields[i] ? strlen(fields[i]) : 0u;
+        shell_put_u32_le((uint8_t *)lenbuf, (uint32_t)n);
+        shell_sha256_update(&ctx, lenbuf, sizeof(lenbuf));
+        shell_sha256_update(&ctx, fields[i], n);
+    }
+    shell_sha256_final(&ctx, out->payload_digest);
+    uint64_t effect_id = 0u;
+    for (size_t i = 0u; i < 8u; i++) {
+        effect_id = (effect_id << 8) | (uint64_t)out->payload_digest[i];
+    }
+    out->effect_id = (effect_id == 0u) ? 1u : effect_id;
+    return WUBU_OS_SHELL_OK;
+}
+
+static int shell_gate_deny(WuBuOSShellSession *s, WuBuOSShellResult *out,
+                           ShellTelemetry *tmpl, const char *action, bool taint)
+{
+    out->policy = 1;
+    out->denied = true;
+    out->escape_attempt = false;
+    out->exit_code = 126;
+    out->duration_us = 0u;
+    tmpl->action = action;
+    uint64_t seq = 0u;
+    int crc = shell_commit_action(s, s->cwd_rel, tmpl->cmd_redacted, 1, false,
+                                  126, 0, false, false, 0u, tmpl, &seq);
+    out->seq = seq;
+    s->stats.commands++;
+    s->stats.denied++;
+    if (taint) {
+        s->stats.taint_denied++;
+    } else {
+        s->stats.approval_denied++;
+    }
+    if (crc != WUBU_OS_SHELL_OK) return crc;
+    return taint ? WUBU_OS_SHELL_ETAINT : WUBU_OS_SHELL_EAPPROVAL;
+}
+
+static int shell_taint_precheck(WuBuOSShellSession *s, const char *command,
+                                WuBuOSShellResult *out, ShellTelemetry *tmpl)
+{
+    char effect_id[64];
+    if (wubu_os_shell_next_effect_id(s, effect_id, sizeof(effect_id)) !=
+        WUBU_OS_SHELL_OK) {
+        return shell_gate_deny(s, out, tmpl, "deny_taint", true);
+    }
+    size_t args_len = 0u;
+    if (wubu_os_shell_serialize_taint_args(s, command, NULL, 0u, &args_len) !=
+        WUBU_OS_SHELL_EFULL) {
+        return shell_gate_deny(s, out, tmpl, "deny_taint", true);
+    }
+    uint8_t *args = (uint8_t *)malloc(args_len);
+    if (!args) {
+        return shell_gate_deny(s, out, tmpl, "deny_taint", true);
+    }
+    if (wubu_os_shell_serialize_taint_args(s, command, args, args_len,
+                                           &args_len) != WUBU_OS_SHELL_OK) {
+        free(args);
+        return shell_gate_deny(s, out, tmpl, "deny_taint", true);
+    }
+    WuBuOSTaintEffect eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.task_id = s->taint_task_id;
+    eff.effect_id = effect_id;
+    eff.effect_kind = WUBU_OS_SHELL_TAINT_EFFECT_KIND;
+    eff.args = args;
+    eff.args_len = args_len;
+
+    WuBuOSTaintGateResult gres;
+    int grc = wubu_os_taint_gate(s->taint_log, &eff, &gres);
+    free(args);
+    s->stats.taint_checked++;
+    if (grc != WUBU_OS_OK || gres.decision != WUBU_OS_TAINT_DECISION_ALLOW) {
+        return shell_gate_deny(s, out, tmpl, "deny_taint", true);
+    }
+    return WUBU_OS_SHELL_OK;
+}
+
+static bool shell_approval_cfg_matches(const WuBuOSShellApprovalConfig *ac,
+                                       const WuBuOSApproval *ap)
+{
+    if (ac->require_approver &&
+        strncmp(ap->approver, ac->approver, WUBU_OS_APPROVAL_NAME_MAX) != 0) {
+        return false;
+    }
+    if (ac->require_policy_digest &&
+        memcmp(ap->policy_digest, ac->policy_digest,
+               WUBU_OS_APPROVAL_SHA256_BYTES) != 0) {
+        return false;
+    }
+    if (ac->max_validity_window > 0u) {
+        if (ap->expires_at <= ap->issued_at ||
+            (ap->expires_at - ap->issued_at) > ac->max_validity_window) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int shell_approval_precheck(WuBuOSShellSession *s, const char *command,
+                                   WuBuOSShellResult *out,
+                                   ShellTelemetry *tmpl)
+{
+    const WuBuOSShellApprovalConfig *ac = &s->approval_cfg;
+    if (!ac->classify) return WUBU_OS_SHELL_OK;
+    if (!ac->classify(ac->classify_ctx, command, s->cwd_abs,
+                      s->cfg.exec_interpreter)) {
+        return WUBU_OS_SHELL_OK;
+    }
+    s->stats.approval_checked++;
+
+    WuBuOSApprovalEffect eff;
+    if (wubu_os_shell_build_effect(s, ac, command, &eff) != WUBU_OS_SHELL_OK) {
+        return shell_gate_deny(s, out, tmpl, "deny_approval", false);
+    }
+    WuBuOSApproval approval;
+    memset(&approval, 0, sizeof(approval));
+    uint64_t now = 0u;
+    int lrc = ac->lookup ? ac->lookup(ac->lookup_ctx, &eff, &approval, &now)
+                         : -1;
+    if (lrc != 0) {
+        memset(&approval, 0, sizeof(approval));
+    } else if (!wubu_os_approval_is_missing(&approval) &&
+               !shell_approval_cfg_matches(ac, &approval)) {
+        return shell_gate_deny(s, out, tmpl, "deny_approval", false);
+    }
+
+    WuBuOSApprovalDecision dec;
+    memset(&dec, 0, sizeof(dec));
+    int arc = wubu_os_approval_commit(s->approval_engine, &eff, &approval,
+                                      now, NULL, NULL, &dec);
+    if (arc != WUBU_OS_APPROVAL_OK) {
+        return shell_gate_deny(s, out, tmpl, "deny_approval", false);
+    }
     return WUBU_OS_SHELL_OK;
 }
 
@@ -2071,6 +2491,24 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
         session->stats.denied++;
         session->stats.exec_denied++;
         return (crc == WUBU_OS_SHELL_OK) ? WUBU_OS_SHELL_EDENIED : crc;
+    }
+
+    /* Pre-effect gates: taint then effect-bound approval.  Both are opt-in;
+     * with neither attached the historical path below is unchanged.  Any
+     * denial closes the authorized interpreter fd and never launches. */
+    if (session->taint_log) {
+        int trc = shell_taint_precheck(session, command, out, &tmpl);
+        if (trc != WUBU_OS_SHELL_OK) {
+            (void)close(interp_fd);
+            return trc;
+        }
+    }
+    if (session->approval_engine) {
+        int arc = shell_approval_precheck(session, command, out, &tmpl);
+        if (arc != WUBU_OS_SHELL_OK) {
+            (void)close(interp_fd);
+            return arc;
+        }
     }
 
     /* Execute the validated command through the authorized interpreter fd. */
