@@ -146,6 +146,15 @@ typedef struct {
 
 typedef int (*WuBuOSPathEffectFn)(const WuBuOSPathLease *lease, void *user);
 
+/* Effect callback that receives the read-only file descriptor opened during
+ * revalidation.  The descriptor is pinned to the exact inode that was bound
+ * and validated (O_NOFOLLOW, no path re-resolution), so a path swap after the
+ * check cannot redirect the effect.  The engine closes the descriptor after
+ * the callback returns; the callback must not close it. */
+typedef int (*WuBuOSPathEffectFdFn)(const WuBuOSPathLease *lease,
+                                    int fd,
+                                    void *user);
+
 typedef struct {
     WuBuOSPathRevalidateCfg cfg;
     WuBuOSPathLease *bindings;    /* owned, cfg.max_leases slots           */
@@ -195,12 +204,25 @@ int  wubu_os_path_revalidate_use(WuBuOSPathRevalidateEngine *engine,
 
 /* Revalidate and only then apply the effect.  The effect callback is invoked
  * only on an allow decision; on any mismatch it is not called and the engine
- * records a suppressed effect. */
+ * records a suppressed effect.  The callback receives only the lease, so a
+ * path-based effect must reopen the path and can still race the post-check
+ * window; use wubu_os_path_revalidate_apply_fd for a descriptor-pinned
+ * effect. */
 int  wubu_os_path_revalidate_apply(WuBuOSPathRevalidateEngine *engine,
                                    uint64_t lease_id,
                                    WuBuOSPathEffectFn effect,
                                    void *user,
                                    WuBuOSPathRevalidateDecision *out);
+
+/* Revalidate and apply the effect on the descriptor opened during
+ * revalidation.  The same allow/deny decision trace is recorded; on a
+ * mismatch the callback is not called and the descriptor is closed.  On an
+ * allow the descriptor is valid only for the duration of the callback. */
+int  wubu_os_path_revalidate_apply_fd(WuBuOSPathRevalidateEngine *engine,
+                                      uint64_t lease_id,
+                                      WuBuOSPathEffectFdFn effect,
+                                      void *user,
+                                      WuBuOSPathRevalidateDecision *out);
 
 int  wubu_os_path_revalidate_release(WuBuOSPathRevalidateEngine *engine,
                                      uint64_t lease_id);
