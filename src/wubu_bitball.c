@@ -564,6 +564,35 @@ int wubu_bitball_unpack_base3(const uint8_t *packed, size_t count,
 #elif defined(__AVX512VBMI__) && defined(__AVX512BW__)
     if (count >= 320u) index = bitball_unpack_base3_vbmi(packed, count, trits);
 #endif
+    if (index == 0u && count >= 320u) {
+        int8_t digits[256][5];
+        for (size_t code = 0u; code < 256u; code++) {
+            uint32_t value = (uint32_t)code;
+            for (size_t digit = 0u; digit < 5u; digit++) {
+                digits[code][digit] = (int8_t)((int)(value % 3u) - 1);
+                value /= 3u;
+            }
+        }
+        size_t bytes = (count + 4u) / 5u;
+        for (size_t byte_index = 0u; byte_index < bytes; byte_index++) {
+            const int8_t *decoded = digits[packed[byte_index]];
+            size_t remaining = count - index;
+            if (remaining >= 5u) {
+                trits[index + 0u] = decoded[0];
+                trits[index + 1u] = decoded[1];
+                trits[index + 2u] = decoded[2];
+                trits[index + 3u] = decoded[3];
+                trits[index + 4u] = decoded[4];
+                index += 5u;
+            } else {
+                for (size_t offset = 0u; offset < remaining; offset++) {
+                    trits[index + offset] = decoded[offset];
+                }
+                index = count;
+            }
+        }
+        return 0;
+    }
     while (index < count) {
         uint32_t code = (uint32_t)packed[index / 5u];
         size_t group_end = (index / 5u + 1u) * 5u;

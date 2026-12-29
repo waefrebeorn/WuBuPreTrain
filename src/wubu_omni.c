@@ -678,9 +678,10 @@ void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *c
     double st = tmrope_safe_scale(cfg->scale_t);
     double sy = tmrope_safe_scale(cfg->scale_y);
     double sx = tmrope_safe_scale(cfg->scale_x);
-    tmrope_rotate_pairs(in, out, 0u,      pt, (double)coord->t * st, tb, 1.0);
-    tmrope_rotate_pairs(in, out, pt,      py, (double)coord->y * sy, tb, 1.0);
-    tmrope_rotate_pairs(in, out, pt + py, px, (double)coord->x * sx, tb, 1.0);
+    /* Rotate the sanitized buffer so non-finite inputs cannot leak NaN/Inf. */
+    tmrope_rotate_pairs(out, out, 0u,      pt, (double)coord->t * st, tb, 1.0);
+    tmrope_rotate_pairs(out, out, pt,      py, (double)coord->y * sy, tb, 1.0);
+    tmrope_rotate_pairs(out, out, pt + py, px, (double)coord->x * sx, tb, 1.0);
 }
 
 void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *coord,
@@ -708,10 +709,11 @@ void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord
     double st = tmrope_safe_scale(cfg->scale_t);
     double sy = tmrope_safe_scale(cfg->scale_y);
     double sx = tmrope_safe_scale(cfg->scale_x);
-    /* Transpose of orthogonal rotation R(theta) is R(-theta) */
-    tmrope_rotate_pairs(d_out, d_in, 0u,      pt, (double)coord->t * st, tb, -1.0);
-    tmrope_rotate_pairs(d_out, d_in, pt,      py, (double)coord->y * sy, tb, -1.0);
-    tmrope_rotate_pairs(d_out, d_in, pt + py, px, (double)coord->x * sx, tb, -1.0);
+    /* Transpose of orthogonal rotation R(theta) is R(-theta). Rotate the
+     * sanitized buffer so non-finite upstream gradients cannot leak. */
+    tmrope_rotate_pairs(d_in, d_in, 0u,      pt, (double)coord->t * st, tb, -1.0);
+    tmrope_rotate_pairs(d_in, d_in, pt,      py, (double)coord->y * sy, tb, -1.0);
+    tmrope_rotate_pairs(d_in, d_in, pt + py, px, (double)coord->x * sx, tb, -1.0);
     for (uint32_t i = 0u; i < head_dim; i++)
         if (!isfinite(d_in[i])) d_in[i] = 0.0f;
 }

@@ -147,6 +147,19 @@ static uint32_t pager_normalize_align(uint32_t align)
     return p;
 }
 
+/* 64-byte-or-better aligned, zeroed allocation for tiled operands and
+ * scratch so SIMD kernels never straddle cache-line boundaries. */
+static void *pager_aligned_alloc(size_t bytes, uint32_t align)
+{
+    if (bytes == 0u) return NULL;
+    uint32_t a = pager_normalize_align(align);
+    if (a < 64u) a = 64u;
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, (size_t)a, bytes) != 0 || !ptr) return NULL;
+    memset(ptr, 0, bytes);
+    return ptr;
+}
+
 /* Local IEEE-754 binary16 conversion so the pager is self-contained. */
 static uint32_t pager_f32_bits_from_f16(uint16_t h)
 {
@@ -737,6 +750,13 @@ static int pager_encode_tensor(const float *src, size_t n, uint32_t quant_mode,
         if (src[i] < mn) mn = src[i];
         if (src[i] > mx) mx = src[i];
     }
+    /* Zero the destination first so the unused high nibble of an odd-length
+     * INT4 stream is deterministic rather than stale caller memory. */
+    if (quant_mode == WUBU_KVFS_PAGER_QUANT_INT4) {
+        memset(dst, 0, (n + 1u) / 2u);
+    } else {
+        memset(dst, 0, n);
+    }
     double levels = (double)pager_quant_levels(quant_mode);
     if (!(levels > 0.0)) return PAGER_EINVAL;
     double range = (double)mx - (double)mn;
@@ -1235,6 +1255,8 @@ struct WuBuKVFSPagerSlot {
     float *k_buf;
     float *v_buf;
     size_t buf_elems;
+    float *landmark_scratch;
+    size_t landmark_cap;
     uint8_t *stage_buf[2];
     size_t stage_cap;
     uint32_t stage_next;
@@ -1280,8 +1302,8 @@ static uint8_t *pager_slot_stage_buffer(WuBuKVFSPagerSlot *s, size_t bytes)
 {
     if (!s || bytes == 0u) return NULL;
     if (s->stage_cap < bytes) {
-        uint8_t *a = (uint8_t *)malloc(bytes);
-        uint8_t *b = (uint8_t *)malloc(bytes);
+        uint8_t *a = (uint8_t *)pager_aligned_alloc(bytes, 64u);
+        uint8_t *b = (uint8_t *)pager_aligned_alloc(bytes, 64u);
         if (!a || !b) {
             free(a);
             free(b);
@@ -1298,6 +1320,24 @@ static uint8_t *pager_slot_stage_buffer(WuBuKVFSPagerSlot *s, size_t bytes)
     s->stage_next = (s->stage_next + 1u) & 1u;
     memset(buf, 0, bytes);
     return buf;
+}
+
+/* Slot-owned landmark scratch: bounded per-slot memory that is reused by the
+ * load and write paths instead of allocating on every page call. */
+static float *pager_slot_landmark_scratch(WuBuKVFSPagerSlot *s, uint32_t d,
+                                          uint32_t align)
+{
+    if (!s || d == 0u) return NULL;
+    size_t bytes = (size_t)d * sizeof(float);
+    if (s->landmark_cap < bytes) {
+        float *lm = (float *)pager_aligned_alloc(bytes, align);
+        if (!lm) return NULL;
+        free(s->landmark_scratch);
+        s->landmark_scratch = lm;
+        s->landmark_cap = bytes;
+    }
+    memset(s->landmark_scratch, 0, bytes);
+    return s->landmark_scratch;
 }
 
 static size_t pager_slot_bytes(const WuBuKVFSPager *p)
@@ -1569,18 +1609,27 @@ static int pager_slot_ensure_buffers(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s)
     }
     size_t elems = (size_t)p->cfg.page_tokens * (size_t)p->cfg.d_model;
     if (elems > SIZE_MAX / sizeof(float)) return PAGER_ECAPACITY;
-    if (s->k_buf && s->v_buf && s->buf_elems == elems) return PAGER_OK;
-    float *k = (float *)calloc(elems, sizeof(float));
-    float *v = (float *)calloc(elems, sizeof(float));
-    if (!k || !v) {
+    uint32_t align = p->cfg.io_align_bytes;
+    if (s->k_buf && s->v_buf && s->landmark_scratch && s->buf_elems == elems) {
+        return PAGER_OK;
+    }
+    float *k = (float *)pager_aligned_alloc(elems * sizeof(float), align);
+    float *v = (float *)pager_aligned_alloc(elems * sizeof(float), align);
+    float *lm = (float *)pager_aligned_alloc(
+        (size_t)p->cfg.d_model * sizeof(float), align);
+    if (!k || !v || !lm) {
         free(k);
         free(v);
+        free(lm);
         return PAGER_ENOMEM;
     }
     free(s->k_buf);
     free(s->v_buf);
+    free(s->landmark_scratch);
     s->k_buf = k;
     s->v_buf = v;
+    s->landmark_scratch = lm;
+    s->landmark_cap = (size_t)p->cfg.d_model * sizeof(float);
     s->buf_elems = elems;
     return PAGER_OK;
 }
@@ -1717,7 +1766,8 @@ static int pager_load_page_into_slot(WuBuKVFSPager *p, uint32_t layer,
     }
 
     WuBuKVFSPagerPageInfo info;
-    float *landmark = (float *)calloc((size_t)p->cfg.d_model, sizeof(float));
+    float *landmark = pager_slot_landmark_scratch(slot, p->cfg.d_model,
+                                                  p->cfg.io_align_bytes);
     if (!landmark) {
         pager_view_close(&view);
         pager_slot_set_state(slot, PAGER_SLOT_EMPTY);
@@ -1730,12 +1780,10 @@ static int pager_load_page_into_slot(WuBuKVFSPager *p, uint32_t layer,
     pager_view_close(&view);
     if (rc != 0) {
         if (crc_bad) p->stats.crc_errors++;
-        free(landmark);
         pager_slot_set_state(slot, PAGER_SLOT_EMPTY);
         return rc;
     }
     if (pager_layer_epoch_load(&p->layers[layer].l) != epoch) {
-        free(landmark);
         pager_slot_set_state(slot, PAGER_SLOT_EMPTY);
         return PAGER_ESTALE;
     }
@@ -1760,7 +1808,6 @@ static int pager_load_page_into_slot(WuBuKVFSPager *p, uint32_t layer,
         memcpy(l->landmarks + (size_t)page_idx * p->cfg.d_model, landmark,
                (size_t)p->cfg.d_model * sizeof(float));
     }
-    free(landmark);
 
     p->stats.resident_pages++;
     p->stats.resident_bytes += 2u * pager_slot_bytes(p);
@@ -1816,6 +1863,34 @@ static double pager_quant_tolerance(const WuBuKVFSPagerConfig *cfg)
     return tol;
 }
 
+/* Per-layer error budget: derive the lowest precision the whole layer can
+ * tolerate from the worst page range seen in that layer.  High-magnitude
+ * layers therefore stay at higher precision instead of letting individual
+ * low-range pages pull the entire layer down. */
+static uint32_t pager_layer_mode_for_range(const WuBuKVFSPagerConfig *cfg,
+                                           double layer_range)
+{
+    uint32_t requested = cfg->quant_mode;
+    if (requested == WUBU_KVFS_PAGER_QUANT_INT4) return requested;
+    if (!isfinite(layer_range) || layer_range < 0.0) return requested;
+    double tol = pager_quant_tolerance(cfg);
+    if (layer_range > tol) return requested;
+    double levels4 = (double)pager_quant_levels(WUBU_KVFS_PAGER_QUANT_INT4);
+    double levels8 = (double)pager_quant_levels(WUBU_KVFS_PAGER_QUANT_INT8);
+    if (requested == WUBU_KVFS_PAGER_QUANT_FP16) {
+        double err8 = layer_range / (2.0 * levels8);
+        double tight = tol * (cfg->curvature_scale_min /
+                              cfg->curvature_scale_max);
+        if (isfinite(err8) && err8 <= tight) {
+            return WUBU_KVFS_PAGER_QUANT_INT8;
+        }
+        return requested;
+    }
+    double err4 = layer_range / (2.0 * levels4);
+    if (isfinite(err4) && err4 <= tol) return WUBU_KVFS_PAGER_QUANT_INT4;
+    return requested;
+}
+
 static uint32_t pager_select_page_mode(const WuBuKVFSPagerConfig *cfg,
                                        PagerLayer *layer,
                                        const float *k, const float *v,
@@ -1846,13 +1921,16 @@ static uint32_t pager_select_page_mode(const WuBuKVFSPagerConfig *cfg,
         }
     }
     if (layer) {
+        double layer_range = (range > layer->layer_range_max)
+                                 ? range : layer->layer_range_max;
         if (range > layer->layer_range_max) layer->layer_range_max = range;
-        if (range <= 0.0 && layer->layer_quant_mode < mode) {
-            mode = layer->layer_quant_mode;
+        uint32_t layer_mode = pager_layer_mode_for_range(cfg, layer_range);
+        layer->layer_quant_mode = layer_mode;
+        /* Only FP16 layers gate on the layer-wide budget; INT8 pages still
+         * pack down individually when their own page error fits. */
+        if (requested == WUBU_KVFS_PAGER_QUANT_FP16 && mode < layer_mode) {
+            mode = layer_mode;
         }
-        layer->layer_quant_mode =
-            (repack_int4 && requested >= WUBU_KVFS_PAGER_QUANT_INT8)
-                ? WUBU_KVFS_PAGER_QUANT_INT4 : requested;
     }
     if (mode > requested) mode = requested;
     mode = pager_quant_mode_for_budget(cfg, mode, range);
@@ -1882,12 +1960,11 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
     if (mode > WUBU_KVFS_PAGER_QUANT_FP16) mode = p->cfg.quant_mode;
     (void)page_range;
 
-    float *landmark = (float *)calloc((size_t)d, sizeof(float));
+    float *landmark = pager_slot_landmark_scratch(s, d, p->cfg.io_align_bytes);
     if (!landmark) return PAGER_ENOMEM;
     double bn2 = 0.0;
     int lrc = pager_compute_landmark(s->k_buf, T, d, &p->cfg, landmark, &bn2);
     if (lrc != PAGER_OK) {
-        free(landmark);
         return lrc;
     }
     double cs = pager_curvature_scale(p->cfg.curvature, bn2,
@@ -1897,23 +1974,19 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
     size_t lm_bytes = (size_t)d * sizeof(float);
     size_t tbytes = pager_tensor_bytes(T, d, mode);
     if (tbytes == 0u) {
-        free(landmark);
         return PAGER_ECAPACITY;
     }
     if (tbytes > (SIZE_MAX - lm_bytes - PAGER_TRAILER_BYTES) / 2u) {
-        free(landmark);
         return PAGER_ECAPACITY;
     }
     size_t data_bytes = lm_bytes + 2u * tbytes;
     size_t payload_bytes = data_bytes + PAGER_TRAILER_BYTES;
     if (payload_bytes > UINT32_MAX) {
-        free(landmark);
         return PAGER_ECAPACITY;
     }
 
     uint8_t *payload = pager_slot_stage_buffer(s, payload_bytes);
     if (!payload) {
-        free(landmark);
         return PAGER_ENOMEM;
     }
     for (uint32_t j = 0; j < d; j++) pager_put_f32(payload + 4u * j, landmark[j]);
@@ -1926,7 +1999,6 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
                                   payload + lm_bytes + tbytes);
     }
     if (erc != PAGER_OK) {
-        free(landmark);
         return erc;
     }
     uint32_t crc = wubu_kvfs_pager_crc32c(payload, data_bytes);
@@ -1967,14 +2039,12 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
         if (pager_journal_append_ex(p, s->layer, s->page_idx,
                                     PAGER_JOURNAL_ST_PENDING, false,
                                     defer_sync) != PAGER_OK) {
-            free(landmark);
             return PAGER_EIO;
         }
     }
 
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
-        free(landmark);
         return PAGER_EIO;
     }
     int rc = pager_write_all(fd, hbuf, sizeof(hbuf));
@@ -1983,12 +2053,10 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
     (void)close(fd);
     if (rc != 0) {
         (void)unlink(tmp);
-        free(landmark);
         return PAGER_EIO;
     }
     if (rename(tmp, path) != 0) {
         (void)unlink(tmp);
-        free(landmark);
         return PAGER_EIO;
     }
     if (p->cfg.sync_on_write && !defer_sync) pager_fsync_dir(p->cfg.dir_path);
@@ -1998,7 +2066,6 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
                                           PAGER_JOURNAL_ST_COMMIT, true,
                                           defer_sync);
         if (jrc != PAGER_OK) {
-            free(landmark);
             return PAGER_EIO;
         }
     }
@@ -2030,7 +2097,6 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
     p->stats.pages_written++;
     p->stats.bytes_written += (uint64_t)PAGER_HEADER_BYTES + (uint64_t)payload_bytes;
 
-    free(landmark);
     return PAGER_OK;
 }
 
@@ -2229,6 +2295,7 @@ void wubu_kvfs_pager_close(WuBuKVFSPager *p)
         for (uint32_t i = 0; i < p->cfg.ram_page_budget; i++) {
             free(p->slots[i].k_buf);
             free(p->slots[i].v_buf);
+            free(p->slots[i].landmark_scratch);
             free(p->slots[i].stage_buf[0]);
             free(p->slots[i].stage_buf[1]);
         }
@@ -3637,6 +3704,16 @@ static PagerProbeResult pager_quant_boundary_probe(void)
         pager_probe_record(&r, ok);
     }
 
+    /* Odd-length INT4 packing must zero the unused padding nibble even when
+     * the destination buffer arrives full of stale bytes. */
+    memset(qbuf, 0xFF, sizeof(qbuf));
+    mn = 0.0f;
+    sc = 0.0f;
+    bool det = pager_encode_tensor(in, 3u, WUBU_KVFS_PAGER_QUANT_INT4, 1.0,
+                                   &mn, &sc, qbuf) == PAGER_OK;
+    det = det && ((qbuf[1] & 0xF0u) == 0u);
+    pager_probe_record(&r, det);
+
     in[0] = NAN;
     mn = 0.0f;
     sc = 0.0f;
@@ -3797,6 +3874,55 @@ static bool pager_cache_direct_contains(const WuBuKVFSPager *p,
     return false;
 }
 
+/* Per-layer error-budget selection: a low-energy layer packs below its
+ * requested ceiling while a high-magnitude layer keeps full precision. */
+static PagerProbeResult pager_layer_mode_probe(const WuBuKVFSPagerConfig *base)
+{
+    PagerProbeResult r;
+    memset(&r, 0, sizeof(r));
+    WuBuKVFSPagerConfig cfg = *base;
+    cfg.n_layers = 2u;
+    cfg.d_model = 4u;
+    cfg.page_tokens = 2u;
+    cfg.max_ctx = 16u;
+    cfg.max_gen = 16u;
+    cfg.ram_page_budget = 4u;
+    cfg.prefetch_depth = 0u;
+    cfg.quant_mode = WUBU_KVFS_PAGER_QUANT_FP16;
+    cfg.journal_enabled = false;
+    cfg.sync_on_write = false;
+    cfg.recover_on_open = false;
+    char dir[WUBU_KVFS_PAGER_PATH_MAX];
+    pager_cache_probe_dir(base, "layer_mode", 0x91u, dir, sizeof(dir));
+    snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", dir);
+
+    WuBuKVFSPager p;
+    if (wubu_kvfs_pager_open(&p, &cfg) != PAGER_OK) {
+        pager_probe_record(&r, false);
+        (void)pager_rm_rf(dir);
+        return r;
+    }
+    float k_lo[8], v_lo[8], k_hi[8], v_hi[8];
+    for (uint32_t i = 0u; i < 8u; i++) {
+        k_lo[i] = (i & 1u) ? 1e-4f : -1e-4f;
+        v_lo[i] = (i & 1u) ? -1e-4f : 1e-4f;
+        k_hi[i] = (i & 1u) ? 64.0f : -64.0f;
+        v_hi[i] = (i & 1u) ? 32.0f : -32.0f;
+    }
+    bool ok = wubu_kvfs_pager_append_tokens(&p, 0u, k_lo, v_lo, 2u, NULL) == PAGER_OK &&
+              wubu_kvfs_pager_append_tokens(&p, 1u, k_hi, v_hi, 2u, NULL) == PAGER_OK;
+    WuBuKVFSPagerPageInfo lo, hi;
+    ok = ok && wubu_kvfs_pager_page_info(&p, 0u, 0u, &lo) == PAGER_OK &&
+         wubu_kvfs_pager_page_info(&p, 1u, 0u, &hi) == PAGER_OK;
+    pager_probe_record(&r, ok &&
+                          lo.quant_mode < WUBU_KVFS_PAGER_QUANT_FP16 &&
+                          hi.quant_mode == WUBU_KVFS_PAGER_QUANT_FP16);
+
+    wubu_kvfs_pager_close(&p);
+    (void)pager_rm_rf(dir);
+    return r;
+}
+
 /* Deterministic 10k-operation cache state-machine oracle.  Every cache query
  * is checked against an independent slot scan, every read compares decoded
  * page contents against the source vectors, and compaction must leave zero
@@ -3847,6 +3973,13 @@ static PagerProbeResult pager_cache_oracle_probe(const WuBuKVFSPagerConfig *base
             (void)pager_rm_rf(dir);
             return r;
         }
+    }
+    for (uint32_t i = 0u; i < p.cfg.ram_page_budget; i++) {
+        const WuBuKVFSPagerSlot *s = &p.slots[i];
+        if (!s->k_buf) continue;
+        pager_probe_record(&r, ((uintptr_t)s->k_buf % 64u) == 0u &&
+                               ((uintptr_t)s->v_buf % 64u) == 0u &&
+                               ((uintptr_t)s->landmark_scratch % 64u) == 0u);
     }
     if (wubu_kvfs_pager_compact(&p) != PAGER_OK) {
         pager_probe_record(&r, false);
@@ -4477,6 +4610,11 @@ static int pager_bench_needle_impl(const WuBuKVFSPagerConfig *base_cfg,
     uint32_t prefetch_faults = 0u;
     if (top_level) {
         boundary_probe = pager_quant_boundary_probe();
+        {
+            PagerProbeResult layer_probe = pager_layer_mode_probe(&cfg);
+            boundary_probe.cases += layer_probe.cases;
+            boundary_probe.failures += layer_probe.failures;
+        }
         quant_oracle = pager_quant_oracle_probe();
         cache_oracle = pager_cache_oracle_probe(&cfg, ncfg->seed);
         pager_fault_probe_one(&cfg, 0u, ncfg->seed ^ 0x51ED270B534D3E65ull,
