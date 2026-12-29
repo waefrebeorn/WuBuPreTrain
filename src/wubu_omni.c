@@ -8,6 +8,7 @@
 #include "wubu_register.h"
 
 #include <math.h>
+#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -111,6 +112,17 @@ static bool omni_floats_finite(const float *v, size_t n)
 static float omni_sanitize_finite(float x, float fallback)
 {
     return isfinite(x) ? x : fallback;
+}
+
+/* Convert a double result to float without out-of-range float casts (which
+ * are undefined in C) and without letting finite-but-huge doubles become
+ * Inf. Non-finite values collapse to zero, matching the scalar oracle. */
+static float omni_double_to_float_finite(double v)
+{
+    if (!isfinite(v)) return 0.0f;
+    if (v > (double)FLT_MAX) return FLT_MAX;
+    if (v < -(double)FLT_MAX) return -FLT_MAX;
+    return (float)v;
 }
 
 static double spin_radius_safely(const float *x, uint32_t d);
@@ -1030,7 +1042,7 @@ void wubu_vision_zephyr_stem_forward(const WuBuVisionZephyrStem *stem,
         const float *wrow = stem->w_proj + (size_t)d * stem->stem_in_dim;
         double acc = (double)stem->b_proj[d] +
                      spin_dot_safely(wrow, u, stem->stem_in_dim);
-        out[d] = isfinite(acc) ? (float)acc : 0.0f;
+        out[d] = omni_double_to_float_finite(acc);
     }
     omni_aligned_free(u);
 }
@@ -1073,7 +1085,7 @@ void wubu_vision_zephyr_stem_backward(const WuBuVisionZephyrStem *stem,
                         size_t ubase = ((size_t)sy * r + sx) * 3u;
                         for (uint32_t ch = 0u; ch < 3u; ch++) {
                             double g = du[ubase + ch] * inv_n;
-                            dp[ch] = isfinite(g) ? (float)g : 0.0f;
+                            dp[ch] = omni_double_to_float_finite(g);
                         }
                     }
                 }
@@ -1281,8 +1293,8 @@ static void zephyr_fft_dft_fallback(float *re, float *im, uint32_t n, int invers
         out_i[k] = acc_i * scale;
     }
     for (uint32_t k = 0u; k < n; k++) {
-        re[k] = isfinite(out_r[k]) ? (float)out_r[k] : 0.0f;
-        im[k] = isfinite(out_i[k]) ? (float)out_i[k] : 0.0f;
+        re[k] = omni_double_to_float_finite(out_r[k]);
+        im[k] = omni_double_to_float_finite(out_i[k]);
     }
     free(out_r);
     free(out_i);
@@ -3131,7 +3143,7 @@ static void omni_exp0(double c, uint32_t dim, const float *v, float *x_out)
     for (uint32_t i = 0u; i < dim; i++) {
         double vi = (double)omni_sanitize_finite(v[i], 0.0f);
         double xo = vi * scale;
-        x_out[i] = isfinite(xo) ? (float)xo : 0.0f;
+        x_out[i] = omni_double_to_float_finite(xo);
     }
 }
 
@@ -3158,7 +3170,7 @@ static void omni_log0(double c, uint32_t dim, const float *x, float *v_out)
         double xi = (double)omni_sanitize_finite(x[i], 0.0f);
         double vo = xi * f;
         if (r > 1e8) vo = (xi * inv_r) * big_r_v;
-        v_out[i] = isfinite(vo) ? (float)vo : 0.0f;
+        v_out[i] = omni_double_to_float_finite(vo);
     }
 }
 
@@ -3322,6 +3334,30 @@ static int omni_movie_cache_store(const WuBuOmniMovieState *owner,
     return 0;
 }
 
+/* Bounded ring-buffer diagnostics: cached frames and byte footprint.
+ * Each cached frame is stored as one uint8 per RGB channel (4x smaller than
+ * the float32 frame buffer) and only the most recent ring slots are kept. */
+int wubu_omni_movie_cache_stats(const WuBuOmniMovieState *st,
+                                uint32_t *frames_cached_out,
+                                uint32_t *ring_capacity_out,
+                                size_t *cached_bytes_out,
+                                size_t *raw_frame_bytes_out)
+{
+    if (!st) return -1;
+    const OmniMovieCache *cache = omni_movie_cache_find(st);
+    if (frames_cached_out) *frames_cached_out = cache ? cache->count : 0u;
+    if (ring_capacity_out) *ring_capacity_out = OMNI_MOVIE_RING_FRAMES;
+    if (cached_bytes_out) {
+        *cached_bytes_out = cache
+            ? (size_t)cache->count * (size_t)cache->frame_floats
+            : 0u;
+    }
+    if (raw_frame_bytes_out) {
+        *raw_frame_bytes_out = (size_t)st->frame_floats * sizeof(float);
+    }
+    return 0;
+}
+
 int wubu_omni_movie_init(WuBuOmniMovieState *st,
                          const WuBuOmniManifoldCfg *mcfg,
                          const WuBuOmniCanvasLayout *canvas,
@@ -3451,7 +3487,7 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
             double pix = (double)omni_clampf(rgb_canvas[f], 0.0f, 1.0f);
             acc += (double)omni_sanitize_finite(wr[f], 0.0f) * pix;
         }
-        v_pix[d] = isfinite(acc) ? (float)acc : 0.0f;
+        v_pix[d] = omni_double_to_float_finite(acc);
     }
 
     /* 2. Lift into PIXEL Poincare ball -> transport to CANVAS ball */
@@ -3739,7 +3775,7 @@ static void spin_log0_fwd(const float *x, uint32_t d, double c, float *u_out)
         double xj = omni_sanitize_finite(x[j], 0.0f);
         double uj = xj * g;
         if (r > 1e8) uj = (xj * inv_r) * big_r_u;
-        u_out[j] = isfinite(uj) ? (float)uj : 0.0f;
+        u_out[j] = omni_double_to_float_finite(uj);
     }
 }
 
@@ -3805,7 +3841,7 @@ static double spin_exp0_fwd(const float *v, uint32_t d, double c,
     for (uint32_t j = 0u; j < d; j++) {
         double vj = (double)omni_sanitize_finite(v[j], 0.0f);
         double xj = vj * scale;
-        x_out[j] = isfinite(xj) ? (float)xj : 0.0f;
+        x_out[j] = omni_double_to_float_finite(xj);
     }
     return c * out_r * out_r;
 }
@@ -3849,7 +3885,7 @@ static void spin_exp0_bwd(const float *v, uint32_t d, double c,
         double dxj = (double)omni_sanitize_finite(dx[j], 0.0f);
         double vj = (double)omni_sanitize_finite(v[j], 0.0f);
         double out = f * dxj + coeff_r2 * v_dx * vj;
-        dv_out[j] = isfinite(out) ? (float)out : 0.0f;
+        dv_out[j] = omni_double_to_float_finite(out);
     }
     if (dc_add) {
         double dc = coeff_c * v_dx;
@@ -3976,12 +4012,19 @@ int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
      * invalidates (and reallocates) the whole variable-length cache. */
     if (!cache || seq_len == 0u || d_model == 0u ||
         max_spins == 0u || max_spins > WUBU_OMNI_MAX_SPINS) return -1;
+    if (d_model > UINT64_MAX / (uint64_t)seq_len) return -1;
     uint64_t td64 = (uint64_t)seq_len * (uint64_t)d_model;
+    if (max_spins > UINT64_MAX / td64) return -1;
     uint64_t std64 = (uint64_t)max_spins * td64;
-    uint64_t stt64 = (uint64_t)max_spins * (uint64_t)seq_len * (uint64_t)seq_len;
-    if (td64 > (uint64_t)(SIZE_MAX / sizeof(float)) ||
-        std64 > (uint64_t)(SIZE_MAX / sizeof(float)) ||
-        stt64 > (uint64_t)(SIZE_MAX / sizeof(float))) return -1;
+    if (seq_len > UINT64_MAX / (uint64_t)seq_len) return -1;
+    uint64_t seq_sq64 = (uint64_t)seq_len * (uint64_t)seq_len;
+    if (max_spins > UINT64_MAX / seq_sq64) return -1;
+    uint64_t stt64 = (uint64_t)max_spins * seq_sq64;
+    uint64_t limit64 = (uint64_t)(SIZE_MAX / sizeof(float));
+    if ((uint64_t)(max_spins + 1u) > UINT64_MAX / td64) return -1;
+    uint64_t hist64 = (uint64_t)(max_spins + 1u) * td64;
+    if (td64 > limit64 || std64 > limit64 || stt64 > limit64 ||
+        hist64 > limit64) return -1;
     memset(cache, 0, sizeof(*cache));
     cache->seq_len   = seq_len;
     cache->d_model   = d_model;
@@ -4105,7 +4148,7 @@ static void spin_matvec_t_scalar(const float *x, const float *w, uint32_t d, flo
         const float *row = w + (size_t)i * (size_t)d;
         for (uint32_t j = 0u; j < d; j++) {
             double acc = (double)y[j] + xi * (double)row[j];
-            y[j] = isfinite(acc) ? (float)acc : 0.0f;
+            y[j] = omni_double_to_float_finite(acc);
         }
     }
 }
@@ -4246,7 +4289,7 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_l
                 double gt = (double)dg_t[j];
                 double vt = (double)dv_t[j];
                 double ds = decay * sp + gt * (vt - sp);
-                ds_t[j] = isfinite(ds) ? (float)ds : 0.0f;
+                ds_t[j] = omni_double_to_float_finite(ds);
             }
         }
 
@@ -4274,7 +4317,7 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_l
             double sum_e = (sum_e_d > 0.0 && isfinite(sum_e_d)) ? sum_e_d : 1.0;
             for (uint32_t j = 0u; j <= t; j++) {
                 double w = (double)aw_row[j] / sum_e;
-                aw_row[j] = isfinite(w) ? (float)w : 0.0f;
+                aw_row[j] = omni_double_to_float_finite(w);
             }
             for (uint32_t j = t + 1u; j < seq_len; j++) aw_row[j] = 0.0f;
 
@@ -4308,7 +4351,7 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_l
                 double upd = (1.0 - alpha_k) * (double)uk_t[d]
                            + alpha_k * ((double)attn_proj[d] + (double)ds_t[d])
                            + beta0 * u0_orth;
-                vn_t[d] = isfinite(upd) ? (float)upd : 0.0f;
+                vn_t[d] = omni_double_to_float_finite(upd);
             }
 
             double bn2 = spin_exp0_fwd(vn_t, D, c_next, blk->cfg.max_norm_ratio,
