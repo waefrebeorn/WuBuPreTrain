@@ -132,6 +132,8 @@ int wubu_sphere_stack_init(WuBuSphereStack *stack,
         }
         stack->phase[l] = angle;
         stack->est_r2[l] = 0.25 * r2;
+        stack->obs_r2[l] = r2;
+        stack->learn_r2[l] = r2;
         double cur = sphere_norm2(stack->pos[l], stack->cfg.dim);
         if (cur > stack->max_bn2) stack->max_bn2 = cur;
     }
@@ -263,6 +265,92 @@ int wubu_sphere_stack_sync_step(WuBuSphereStack *stack, double *out_loss)
     }
     if (out_loss) *out_loss = total;
     return 0;
+}
+
+int wubu_sphere_stack_init_from_chain(WuBuSphereStack *stack,
+                                      const WuBuNestingChain *chain,
+                                      uint32_t dim, double max_bn2,
+                                      uint64_t seed)
+{
+    if (!stack || !chain) return -1;
+    if (chain->num_shells == 0u || chain->num_shells > WUBU_SPHERE_MAX_LAYERS) return -1;
+    uint32_t n = (uint32_t)chain->num_shells;
+    double shell_r2[WUBU_SPHERE_MAX_LAYERS];
+    double span = (n > 1u) ? (0.68 - 0.12) / (double)(n - 1u) : 0.0;
+    for (uint32_t l = 0; l < n; ++l) {
+        shell_r2[l] = 0.12 + span * (double)l;
+    }
+    WuBuSphereStackCfg cfg;
+    wubu_sphere_stack_default_cfg(&cfg, dim, n, shell_r2);
+    double c_use = (chain->shells[0].c > 0.0) ? chain->shells[0].c : 1.0;
+    if (!isfinite(c_use)) c_use = 1.0;
+    if (c_use * shell_r2[n - 1u] >= 0.99) c_use = 0.95 / shell_r2[n - 1u];
+    cfg.c = c_use;
+    if (max_bn2 > 0.0) cfg.max_bn2 = max_bn2;
+    return wubu_sphere_stack_init(stack, &cfg, seed);
+}
+
+int wubu_sphere_stack_observe(WuBuSphereStack *stack, const double *layer_r2)
+{
+    if (!stack || !layer_r2) return -1;
+    double limit = sphere_closure_limit(stack->cfg.c, stack->cfg.max_bn2) * 0.98;
+    for (uint32_t l = 0; l < stack->cfg.n_layers; ++l) {
+        double v = layer_r2[l];
+        if (!isfinite(v)) v = stack->cfg.shell_r2[l];
+        if (v < 1e-6) v = 1e-6;
+        if (v > limit) v = limit;
+        stack->obs_r2[l] = v;
+    }
+    return 0;
+}
+
+static int sphere_merge_impl(WuBuSphereStack *stack,
+                             WuBuSphereStepReport *report, int async)
+{
+    if (!stack) return -1;
+    double total = 0.0;
+    double limit = sphere_closure_limit(stack->cfg.c, stack->cfg.max_bn2) * 0.98;
+    if (report) memset(report, 0, sizeof(*report));
+    for (uint32_t l = 0; l < stack->cfg.n_layers; ++l) {
+        double obs = stack->obs_r2[l];
+        if (!(obs > 0.0) || !isfinite(obs)) obs = stack->cfg.shell_r2[l];
+        double grad = stack->learn_r2[l] - obs;
+        double loss = 0.5 * grad * grad;
+        if (report) report->layer_loss[l] = loss;
+        total += loss;
+
+        /* PipeDream-2BW one-step delay: apply the gradient from the previous
+         * snapshot, then refill the pending slot with the current gradient. */
+        if (async) {
+            stack->learn_r2[l] -= stack->cfg.async_lr * stack->grad_delay[l];
+            stack->grad_delay[l] = stack->grad_pending[l];
+            stack->grad_pending[l] = grad;
+        } else {
+            stack->learn_r2[l] -= stack->cfg.async_lr * grad;
+        }
+        if (stack->learn_r2[l] < 1e-6) stack->learn_r2[l] = 1e-6;
+        if (stack->learn_r2[l] > limit) stack->learn_r2[l] = limit;
+        stack->cfg.shell_r2[l] = stack->learn_r2[l];
+        if (wubu_sphere_stack_animate_layer(stack, l) != 0) return -1;
+    }
+    if (report) {
+        report->n_layers = stack->cfg.n_layers;
+        report->total_loss = total;
+        report->max_bn2 = stack->max_bn2;
+    }
+    return 0;
+}
+
+int wubu_sphere_stack_async_merge(WuBuSphereStack *stack,
+                                  WuBuSphereStepReport *report)
+{
+    return sphere_merge_impl(stack, report, 1);
+}
+
+int wubu_sphere_stack_sync_merge(WuBuSphereStack *stack,
+                                 WuBuSphereStepReport *report)
+{
+    return sphere_merge_impl(stack, report, 0);
 }
 
 void wubu_sphere_swarm_default_cfg(WuBuSphereSwarmCfg *cfg, uint32_t dim,

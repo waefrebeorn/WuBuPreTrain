@@ -19,7 +19,10 @@
  * Per-layer async learning mirrors the bounded one-step delayed gradient
  * pipeline (PipeDream-2BW, arXiv:2606.30634, commit ecdfc19): layer updates
  * use the previous step's gradient while the next forward pass is computed,
- * so layers overlap without a barrier.
+ * so layers overlap without a barrier.  wubu_sphere_stack_init_from_chain()
+ * runs the nesting chain at WUBU_MAX_SHELLS shells (one shell == one layer)
+ * and wubu_sphere_stack_{async,sync}_merge() learn the per-layer shell radii
+ * from observed layer statistics inside the same ball closure.
  *
  * Every intermediate is kept inside the closure c * ||x||^2 < 1 and the
  * configured squared-norm ceiling (default 0.80).
@@ -29,6 +32,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include "wubu_space.h"
 
 #define WUBU_SPHERE_MAX_LAYERS    8u
 #define WUBU_SPHERE_MAX_DIM       64u
@@ -58,10 +63,20 @@ typedef struct {
     double est_r2[WUBU_SPHERE_MAX_LAYERS];
     double grad_pending[WUBU_SPHERE_MAX_LAYERS];
     double grad_delay[WUBU_SPHERE_MAX_LAYERS];
+    double obs_r2[WUBU_SPHERE_MAX_LAYERS];   /* observed per-layer squared radius */
+    double learn_r2[WUBU_SPHERE_MAX_LAYERS]; /* merged learned shell squared radius */
     uint64_t layer_steps[WUBU_SPHERE_MAX_LAYERS];
     uint64_t step_count;
     double max_bn2;
 } WuBuSphereStack;
+
+/* Per-layer report from one sphere-stack merge step. */
+typedef struct {
+    uint32_t n_layers;
+    double   layer_loss[WUBU_SPHERE_MAX_LAYERS];
+    double   total_loss;
+    double   max_bn2;
+} WuBuSphereStepReport;
 
 typedef struct {
     uint32_t dim;
@@ -104,6 +119,19 @@ int  wubu_sphere_stack_encode(const WuBuSphereStack *stack, const double *x,
                               double *out, double *activations);
 int  wubu_sphere_stack_async_step(WuBuSphereStack *stack, double *out_loss);
 int  wubu_sphere_stack_sync_step(WuBuSphereStack *stack, double *out_loss);
+
+/* Build the sphere stack from a WuBuNestingChain shell chain (one shell per
+ * layer, WUBU_MAX_SHELLS is supported) and learn per-layer shell radii from
+ * observed layer statistics with a one-step delayed merge. */
+int  wubu_sphere_stack_init_from_chain(WuBuSphereStack *stack,
+                                       const WuBuNestingChain *chain,
+                                       uint32_t dim, double max_bn2,
+                                       uint64_t seed);
+int  wubu_sphere_stack_observe(WuBuSphereStack *stack, const double *layer_r2);
+int  wubu_sphere_stack_async_merge(WuBuSphereStack *stack,
+                                   WuBuSphereStepReport *report);
+int  wubu_sphere_stack_sync_merge(WuBuSphereStack *stack,
+                                  WuBuSphereStepReport *report);
 
 /* Equivariant interacting-particle swarm on the Poincare ball. */
 void wubu_sphere_swarm_default_cfg(WuBuSphereSwarmCfg *cfg, uint32_t dim,
