@@ -18,6 +18,7 @@
 
 #define PERM_REQUEST_RECORD_BYTES 40u
 #define PERM_CHAIN_RECORD_BYTES   116u
+#define PERM_ENTRY_RECORD_BYTES   (PERM_CHAIN_RECORD_BYTES + WUBU_OS_PERM_SHA256_BYTES)
 
 /* ------------------------------------------------------------------------- */
 /* SHA-256 (local, used for deterministic digests and trace chaining)        */
@@ -430,6 +431,23 @@ static void perm_chain_step(const uint8_t prev[WUBU_OS_PERM_SHA256_BYTES],
     perm_sha256(input, sizeof(input), out);
 }
 
+/*
+ * Self digest of one trace entry: canonical entry record (116 bytes) followed
+ * by the SHA-256 of the stored agent-text prefix (all zero when nothing was
+ * stored).  Unlike chain_sha256 this does not depend on the predecessor, so
+ * it stays verifiable for the oldest retained entry after the ring wraps.
+ */
+static void perm_entry_digest(const WuBuOsPermTraceEntry *entry,
+                              const uint8_t stored_text_sha256[WUBU_OS_PERM_SHA256_BYTES],
+                              uint8_t out[WUBU_OS_PERM_SHA256_BYTES])
+{
+    uint8_t input[PERM_ENTRY_RECORD_BYTES];
+    perm_chain_record(entry, input);
+    memcpy(input + PERM_CHAIN_RECORD_BYTES, stored_text_sha256,
+           WUBU_OS_PERM_SHA256_BYTES);
+    perm_sha256(input, sizeof(input), out);
+}
+
 static void perm_trace_slot(const WuBuOsPermMonitor *mon, uint64_t seq,
                             uint32_t *out_slot)
 {
@@ -456,6 +474,15 @@ static void perm_trace_append(WuBuOsPermMonitor *mon,
     if (agent_text && agent_text->text && stored > 0u) {
         memcpy(dst, agent_text->text, stored);
     }
+
+    uint8_t stored_text_sha256[WUBU_OS_PERM_SHA256_BYTES];
+    memset(stored_text_sha256, 0, sizeof(stored_text_sha256));
+    if (stored > 0u) {
+        perm_sha256(dst, stored, stored_text_sha256);
+    }
+    uint8_t self[WUBU_OS_PERM_SHA256_BYTES];
+    perm_entry_digest(&mon->trace[slot], stored_text_sha256, self);
+    memcpy(mon->trace[slot].entry_sha256, self, sizeof(self));
 
     uint8_t next[WUBU_OS_PERM_SHA256_BYTES];
     perm_chain_step(mon->chain_sha256, &mon->trace[slot], next);
@@ -641,6 +668,22 @@ int wubu_os_perm_monitor_verify_trace(const WuBuOsPermMonitor *mon)
         perm_trace_slot(mon, seq, &slot);
         const WuBuOsPermTraceEntry *entry = &mon->trace[slot];
         if (entry->seq != seq) return WUBU_OS_PERM_ECORRUPT;
+        if (entry->agent_text_stored > (size_t)mon->cfg.agent_text_max) {
+            return WUBU_OS_PERM_ECORRUPT;
+        }
+        uint8_t stored_text_sha256[WUBU_OS_PERM_SHA256_BYTES];
+        memset(stored_text_sha256, 0, sizeof(stored_text_sha256));
+        if (entry->agent_text_stored > 0u) {
+            const char *src = mon->trace_text +
+                              (size_t)slot * (size_t)mon->cfg.agent_text_max;
+            perm_sha256(src, entry->agent_text_stored, stored_text_sha256);
+        }
+        uint8_t self[WUBU_OS_PERM_SHA256_BYTES];
+        perm_entry_digest(entry, stored_text_sha256, self);
+        if (memcmp(self, entry->entry_sha256,
+                   WUBU_OS_PERM_SHA256_BYTES) != 0) {
+            return WUBU_OS_PERM_ECORRUPT;
+        }
         if (first == 1u || seq != first) {
             uint8_t expected[WUBU_OS_PERM_SHA256_BYTES];
             perm_chain_step(prev, entry, expected);

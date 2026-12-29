@@ -136,6 +136,7 @@ typedef struct {
     bool     agent_text_considered;                   /* always false          */
     uint8_t  request_sha256[WUBU_OS_PERM_SHA256_BYTES];
     uint8_t  agent_text_sha256[WUBU_OS_PERM_SHA256_BYTES];
+    uint8_t  entry_sha256[WUBU_OS_PERM_SHA256_BYTES]; /* self digest of this entry */
     uint8_t  chain_sha256[WUBU_OS_PERM_SHA256_BYTES];
 } WuBuOsPermTraceEntry;
 
