@@ -325,6 +325,7 @@ We do not paper over weak or unwired gates. Independent red-team audits ([`resea
 Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 - **Single-Core CPU GEMM (`WuBuTiling`)**: **54.10 GFLOPS** (`AVX2+FMA 4×8`, `512³` Z-order) — **8.9×** faster than portable C11 4×4 (`6.05 GFLOPS`).
+- **Tiled GEMM shape chooser**: scratch budget now bounds only the A/B panels while the C tile is cache-capped (up to **+45%** tiled GEMM throughput, [`docs/WUBU_TILING.md`](docs/WUBU_TILING.md)).
 - **Balanced Binary Tree Hierarchy (Nickel & Kiela 2017 / Sala 2018, 127 nodes, 8,001 pairs, `d = 4`, 508 exact params)**:
   - **WuBu Poincaré (`c = 0.543`)**: **`D_avg = 0.0263`**, **`mAP = 1.0000` (perfect)**, **`Spearman = 0.9932`** (75.4 ms on CPU)
   - Parameter-Matched Euclidean: `D_avg = 0.1428`, `mAP = 0.8386`, `Spearman = 0.8607`
