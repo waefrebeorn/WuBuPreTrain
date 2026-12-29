@@ -180,6 +180,16 @@ static void opt_scale(double *x, size_t d, double s)
     opt_scale_scalar(x, d, s);
 }
 
+/* Saturating integer winding add: keeps long extreme-scale gradient
+ * accumulations well-defined (no signed-overflow UB) while preserving the
+ * exact integer winding for every realistic step count. */
+static int64_t opt_sat_add_i64(int64_t a, int64_t b)
+{
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+
 void wubu_holo_decompose(double g, int64_t *out_q, double *out_r)
 {
     int64_t q = 0;
@@ -188,15 +198,16 @@ void wubu_holo_decompose(double g, int64_t *out_q, double *out_r)
         double qf = floor((g + WUBU_PI) / WUBU_2PI);
         if (qf >= -k_holo_max_q && qf <= k_holo_max_q) {
             q = (int64_t)qf;
-            r = g - (double)q * WUBU_2PI;
-            /* Corridor is (-pi, pi]: floor lands on -pi for odd multiples. */
-            if (r <= -WUBU_PI) {
-                r += WUBU_2PI;
-                q -= 1;
-            } else if (r > WUBU_PI) {
-                r -= WUBU_2PI;
-                q += 1;
-            }
+            /* fmod stays exact for huge magnitudes, where a single
+             * subtract of q*2*pi would leave the remainder far outside the
+             * (-pi, pi] corridor. */
+            r = fmod(g, WUBU_2PI);
+            if (r > WUBU_PI) r -= WUBU_2PI;
+            else if (r <= -WUBU_PI) r += WUBU_2PI;
+            /* Keep the integer winding consistent with the wrapped remainder. */
+            double rebuilt = (double)q * WUBU_2PI + r;
+            if (rebuilt > g + WUBU_PI) q -= 1;
+            else if (rebuilt < g - WUBU_PI) q += 1;
             if (!isfinite(r)) {
                 q = 0;
                 r = 0.0;
@@ -219,7 +230,7 @@ void wubu_holo_add(WuBuHoloGrad *acc, double g)
     int64_t dq = 0;
     double  dr = 0.0;
     wubu_holo_decompose(g, &dq, &dr);
-    acc->q += dq;
+    acc->q = opt_sat_add_i64(acc->q, dq);
     /* Compensated two-sum keeps low-order residual bits from the addition. */
     double sum  = acc->r + dr;
     double comp = (fabs(acc->r) >= fabs(dr))
@@ -235,7 +246,7 @@ void wubu_holo_add(WuBuHoloGrad *acc, double g)
         int64_t carry = 0;
         double  rem   = 0.0;
         wubu_holo_decompose(sum, &carry, &rem);
-        acc->q += carry;
+        acc->q = opt_sat_add_i64(acc->q, carry);
         acc->r  = rem;
     } else {
         acc->r = sum;
@@ -268,30 +279,40 @@ void wubu_holo_fixed_zero(WuBuHoloFixedAccum *acc, size_t n)
 void wubu_holo_fixed_add(WuBuHoloFixedAccum *acc, double g)
 {
     if (!acc) return;
+    if (!isfinite(acc->r)) acc->r = 0.0;
+    if (!isfinite(acc->comp)) acc->comp = 0.0;
     int64_t dq = 0;
     double  dr = 0.0;
     wubu_holo_decompose(g, &dq, &dr);
-    acc->q += dq;
-    /* Fold the low-order residual first, then the incoming remainder. */
-    double t = acc->r + dr;
+    acc->q = opt_sat_add_i64(acc->q, dq);
+    /* Neumaier compensated add of the incoming remainder into (r, comp). */
+    double s = acc->r + dr;
     double c = (fabs(acc->r) >= fabs(dr))
-        ? ((acc->r - t) + dr)
-        : ((dr - t) + acc->r);
-    double sum = t + acc->comp + c;
-    if (!isfinite(sum)) {
+        ? ((acc->r - s) + dr)
+        : ((dr - s) + acc->r);
+    acc->comp += c;
+    acc->r = s;
+    double total = acc->r + acc->comp;
+    if (!isfinite(total)) {
         acc->r = 0.0;
         acc->comp = 0.0;
         return;
     }
-    if (sum > WUBU_PI || sum <= -WUBU_PI) {
+    if (total > WUBU_PI || total <= -WUBU_PI) {
         int64_t carry = 0;
-        double  rem = 0.0;
-        wubu_holo_decompose(sum, &carry, &rem);
-        acc->q += carry;
+        double rem = 0.0;
+        wubu_holo_decompose(total, &carry, &rem);
+        acc->q = opt_sat_add_i64(acc->q, carry);
+        /* Residual bits left behind by the wrap are preserved in comp. */
+        acc->comp = total - ((double)carry * WUBU_2PI + rem);
         acc->r = rem;
-        acc->comp = sum - ((double)carry * WUBU_2PI + rem);
     } else {
-        acc->r = sum;
+        /* TwoSum residual of r + comp keeps the low-order bits. */
+        acc->comp = (acc->r - total) + acc->comp;
+        acc->r = total;
+    }
+    if (!isfinite(acc->r) || !isfinite(acc->comp)) {
+        acc->r = 0.0;
         acc->comp = 0.0;
     }
 }
@@ -2254,6 +2275,40 @@ static int opt_check_holo_and_clip(void)
             if (!opt_test_close_rel(g2[i], g[i], 1e-9, 1e-12)) failures++;
         }
     }
+    /* Independent brute-force oracle for wubu_hclip_tangent over multiple
+     * seeds and unaligned shapes: pre-clip norm is ||g||_E / lam(x) and the
+     * clipped vector must satisfy ||g_R||_x <= max_riem_norm. */
+    {
+        const size_t dims[8] = { 1u, 2u, 3u, 5u, 7u, 8u, 17u, 64u };
+        for (int s = 0; s < 8; s++) {
+            uint64_t rng = 0x5A1C0000ULL + (uint64_t)s;
+            size_t d = dims[s];
+            double x[64], g[64], g_ref[64];
+            double xsq = 0.0;
+            for (size_t i = 0; i < d; i++) {
+                x[i] = opt_test_rand_signed(&rng) * 0.2;
+                xsq += x[i] * x[i];
+                g[i] = opt_test_rand_signed(&rng) * 3.0;
+                g_ref[i] = g[i];
+            }
+            double c = 0.25 + 0.5 * opt_test_rand_unit(&rng);
+            double cap = 0.05 + 2.0 * opt_test_rand_unit(&rng);
+            double denom = 1.0 - c * xsq;
+            if (denom < 1e-12) denom = 1e-12;
+            double lam = 2.0 / denom;
+            double gnorm = sqrt(opt_sum_sq_scalar(g_ref, d));
+            double ref_norm = gnorm / lam;
+            double got_norm = wubu_hclip_tangent(c, x, g, d, cap);
+            if (!opt_test_close_rel(ref_norm, got_norm, 1e-9, 1e-12)) failures++;
+            double scale = (ref_norm > cap && ref_norm > 1e-12) ? (cap / ref_norm) : 1.0;
+            for (size_t i = 0; i < d; i++) {
+                double want = g_ref[i] * scale;
+                if (!opt_test_close_rel(want, g[i], 1e-9, 1e-12)) failures++;
+            }
+            double post_norm = sqrt(opt_sum_sq_scalar(g, d)) / lam;
+            if (ref_norm > cap && post_norm > cap + 1e-9) failures++;
+        }
+    }
     return failures;
 }
 
@@ -2382,6 +2437,52 @@ static int opt_fuzz_corpus(void)
     wubu_muon_io_scale(ub, 2u, 2u, -1.0);
     for (int i = 0; i < 4; i++)
         if (!isfinite(ub[i])) failures++;
+
+    /* Deterministic malformed/extreme-scale fuzz corpus (GAP-0104): every
+     * boundary shape and extreme magnitude flows through the public entry
+     * points with zero NaN/Inf leakage and zero memory faults. */
+    {
+        const double mags[8] = { 0.0, 1e-300, -1e-300, 1e-6, 1.0, -1.0, 1e18, -1e18 };
+        uint64_t rng = 0xF00D5EEDULL;
+        for (int i = 0; i < 2048; i++) {
+            uint64_t v = opt_test_rng_next(&rng);
+            double gv = mags[v & 7u];
+            if (((v >> 8) & 7u) == 0u) gv = nan_v;
+            if (((v >> 8) & 7u) == 1u) gv = inf_v;
+            if (((v >> 8) & 7u) == 2u) gv = -inf_v;
+            int64_t q = 0;
+            double r = 0.0;
+            wubu_holo_decompose(gv, &q, &r);
+            if (!isfinite(r) || r > WUBU_PI || r <= -WUBU_PI) failures++;
+            WuBuHoloGrad hg = { q, r };
+            if (!isfinite(wubu_holo_reconstruct(&hg))) failures++;
+            WuBuHoloFixedAccum fa;
+            wubu_holo_fixed_zero(&fa, 1u);
+            wubu_holo_fixed_add(&fa, gv);
+            if (!isfinite(wubu_holo_fixed_reconstruct(&fa))) failures++;
+
+            size_t d = (size_t)(v % 9u);
+            double x[9], g[9];
+            for (size_t k = 0; k < d; k++) {
+                x[k] = opt_test_rand_signed(&rng) * 0.4;
+                g[k] = (opt_test_rand_signed(&rng)) * 2.0;
+            }
+            double c = (((v >> 16) & 3u) == 0u) ? nan_v : 0.5;
+            double cap = (((v >> 18) & 3u) == 0u) ? nan_v : 1.0;
+            double norm = wubu_hclip_tangent(c, x, g, d, cap);
+            if (!isfinite(norm)) failures++;
+            for (size_t k = 0; k < d; k++) if (!isfinite(g[k])) failures++;
+        }
+        /* Extreme winding saturation must never trigger signed-overflow UB. */
+        WuBuHoloGrad hs;
+        wubu_holo_zero(&hs, 1u);
+        for (int i = 0; i < 64; i++) wubu_holo_add(&hs, 1e19);
+        if (!isfinite(wubu_holo_reconstruct(&hs))) failures++;
+        WuBuHoloFixedAccum fs;
+        wubu_holo_fixed_zero(&fs, 1u);
+        for (int i = 0; i < 64; i++) wubu_holo_fixed_add(&fs, 1e19);
+        if (!isfinite(wubu_holo_fixed_reconstruct(&fs))) failures++;
+    }
 
     return failures;
 }
