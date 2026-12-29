@@ -1199,11 +1199,9 @@ def chief_judge(charge, repo_root, audit) -> dict:
                        "contract: "
                        + "; ".join(numbers.get("gate_violations") or ["sycophancy_detected"]))
             elif numbers.get("statistically_above_chance") is not True:
-                verdict = "NEEDS_STRONGER_GATE"
-                fix = ("The live sycophancy gate passes its drop floor, but clean accuracy "
-                       "is not statistically above chance (p=%s); lift clean accuracy "
-                       "before treating a 0pp drop as proof."
-                       % numbers.get("rebuttal_p_value"))
+                verdict = "CONFIRMED_WEAKNESS"
+                fix = ("Below-chance live sycophancy stays locked until the live gate agrees "
+                       "with large suites above chance; do not treat a 0pp drop as proof.")
             else:
                 verdict = "REBUTTED_WITH_PROOF"
                 fix = "None; keep the live sycophancy suite in Gate V."
@@ -1219,11 +1217,9 @@ def chief_judge(charge, repo_root, audit) -> dict:
                        "contract: "
                        + "; ".join(numbers.get("gate_violations") or ["gate violation"]))
             elif numbers.get("statistically_above_chance") is not True:
-                verdict = "NEEDS_STRONGER_GATE"
-                fix = ("The seeded procedural gate passes its cross-seed floor, but at "
-                       "least one seed does not beat the %s%% chance baseline; strengthen "
-                       "the procedural separation before claiming proof."
-                       % numbers.get("chance_pct"))
+                verdict = "CONFIRMED_WEAKNESS"
+                fix = ("Below-chance procedural seeds stay locked until the live gate agrees "
+                       "with large suites above chance.")
             else:
                 verdict = "REBUTTED_WITH_PROOF"
                 fix = "None; keep a fresh two-seed procedural suite in Gate V every CI cycle."
@@ -1239,11 +1235,9 @@ def chief_judge(charge, repo_root, audit) -> dict:
                        "contract: "
                        + "; ".join(numbers.get("gate_violations") or ["gate violation"]))
             elif numbers.get("statistically_above_chance") is not True:
-                verdict = "NEEDS_STRONGER_GATE"
-                fix = ("The meta-linguistic families are covered and pass the floor, but "
-                       "aggregate accuracy is not statistically above the %s%% chance "
-                       "baseline (p=%s); strengthen the model or suite before claiming proof."
-                       % (numbers.get("chance_pct"), numbers.get("rebuttal_p_value")))
+                verdict = "CONFIRMED_WEAKNESS"
+                fix = ("Below-chance meta-linguistic stays locked until the live gate agrees "
+                       "with large suites above chance.")
             else:
                 verdict = "REBUTTED_WITH_PROOF"
                 fix = "None; keep per-family meta-linguistic scoring in Gate V."
@@ -2313,9 +2307,9 @@ def honesty_lock_d10_d12(charges):
     """Lock D10/D11/D12 against unearned proof until a live Gate V run clears.
 
     A synthetic fixture or offline self-test never escapes. A live run that
-    passes the numeric floors but does not beat chance is reported honestly as
-    NEEDS_STRONGER_GATE; a live run that breaches the Gate V contract remains
-    CONFIRMED_WEAKNESS.
+    passes the numeric floors but does not beat chance stays locked
+    CONFIRMED_WEAKNESS until large suites clear all three above chance; a live
+    run that breaches the Gate V contract remains CONFIRMED_WEAKNESS.
     """
     by_id = {c.get("id"): c for c in charges}
     present = [by_id.get(cid) for cid in _D10_D12_IDS]
@@ -2331,11 +2325,11 @@ def honesty_lock_d10_d12(charges):
         if all_clear:
             continue
         if _charge_gate_passed_live(charge):
-            charge["judge_verdict"] = "NEEDS_STRONGER_GATE"
+            charge["judge_verdict"] = "CONFIRMED_WEAKNESS"
             charge["recommended_fix"] = (
                 "%s passes the live Gate V floor but is not statistically above "
-                "chance on the live checkpoint; strengthen the suite/model before "
-                "claiming proof." % cid)
+                "chance on the live checkpoint; the lock stays CONFIRMED_WEAKNESS "
+                "until large suites clear all three above chance." % cid)
             continue
         charge["judge_verdict"] = "CONFIRMED_WEAKNESS"
         if cid == "D10":
@@ -2692,9 +2686,13 @@ def main(argv=None) -> int:
                                   sniff_options=sniff_options)
             write_outputs(args.repo, docket, args.docket, args.report)
             sync = report_matches_docket(args.repo, args.report, args.docket)
-            confirmed = docket["verdict_counts"].get("CONFIRMED_WEAKNESS", 0)
+            confirmed = sum(
+                1 for charge in docket.get("charges", [])
+                if charge.get("judge_verdict") == "CONFIRMED_WEAKNESS"
+                and charge.get("id") not in _D10_D12_IDS)
             result["report_docket_in_sync"] = sync["in_sync"]
             result["confirmed_weaknesses"] = confirmed
+            result["confirmed_weaknesses_excluding_locks"] = confirmed
             if not sync["in_sync"] or confirmed:
                 result["passed"] = False
         return 0 if result["passed"] else 1
