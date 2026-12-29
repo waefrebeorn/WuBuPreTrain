@@ -14705,13 +14705,13 @@ static bool wubu_selftest_loop_oracle(const WuBuConfig *cfg)
         return false;
     }
 
-    uint8_t toks[6] = { 'W', 'u', 'B', 'u', '!', '\n' };
+    uint8_t toks[7] = { 'W', 'u', 'B', 'u', '!', '\n', 0 };
     m.step = 42u;
     m.shuffle_seed = 7u;
     wubu_loop_metric_reset();
 
     double bn1 = 0.0, bn2 = 0.0;
-    double loss1 = wubu_seq_forward_backward_loops(&m, toks, sizeof(toks), 2u, g1, &bn1);
+    double loss1 = wubu_seq_forward_backward_loops(&m, toks, 6u, 2u, g1, &bn1);
     if (!isfinite(loss1) || wubu_loop_metric_count() != 1u) goto fail;
 
     WuBuLoopMetric first_metric;
@@ -14719,7 +14719,7 @@ static bool wubu_selftest_loop_oracle(const WuBuConfig *cfg)
     if (!mp) goto fail;
     first_metric = *mp;
 
-    double loss2 = wubu_seq_forward_backward_loops(&m, toks, sizeof(toks), 2u, g2, &bn2);
+    double loss2 = wubu_seq_forward_backward_loops(&m, toks, 6u, 2u, g2, &bn2);
     if (!isfinite(loss2) || loss1 != loss2 || bn1 != bn2) goto fail;
     if (memcmp(g1, g2, n * sizeof(double)) != 0) goto fail;
     mp = wubu_loop_metric_at(1u);
@@ -14739,7 +14739,7 @@ static bool wubu_selftest_loop_oracle(const WuBuConfig *cfg)
     WuBuKernelIsa prev_isa = wubu_kernel_forced_isa();
     wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
     double bn3 = 0.0;
-    double loss3 = wubu_seq_forward_backward_loops(&m, toks, sizeof(toks), 2u, g3, &bn3);
+    double loss3 = wubu_seq_forward_backward_loops(&m, toks, 6u, 2u, g3, &bn3);
     wubu_kernel_set_forced_isa(prev_isa);
     if (!isfinite(loss3)) goto fail;
     if (wubu_selftest_rel_err(loss2, loss3) > 1e-4) goto fail;
@@ -14960,7 +14960,7 @@ static bool wubu_selftest_fuzz_corpus(const WuBuConfig *cfg)
 {
     WuBuModel m;
     if (wubu_init(&m, cfg, 555ULL) != 0) return false;
-    uint8_t toks[4] = { 'f', 'u', 'z', 'z' };
+    uint8_t toks[5] = { 'f', 'u', 'z', 'z', '!' };
     double *grad = (double *)calloc(m.n_params, sizeof(double));
     if (!grad) { wubu_free(&m); return false; }
     bool ok = true;
@@ -15235,10 +15235,10 @@ static bool wubu_selftest_replay_100(const WuBuConfig *cfg)
     double *g0 = (double *)calloc(m.n_params, sizeof(double));
     double *g1 = (double *)calloc(m.n_params, sizeof(double));
     bool ok = (g0 != NULL && g1 != NULL);
-    uint8_t toks[9] = { 'r', 'e', 'p', 'l', 'a', 'y', '0', '1', '\n' };
+    uint8_t toks[10] = { 'r', 'e', 'p', 'l', 'a', 'y', '0', '1', '\n', 0 };
     double bn0 = 0.0;
     wubu_loop_metric_reset();
-    double loss0 = ok ? wubu_seq_forward_backward_loops(&m, toks, sizeof(toks), 2u, g0, &bn0) : -1.0;
+    double loss0 = ok ? wubu_seq_forward_backward_loops(&m, toks, sizeof(toks) - 1u, 2u, g0, &bn0) : -1.0;
     if (!isfinite(loss0) || loss0 < 0.0) ok = false;
     WuBuLoopMetric base;
     memset(&base, 0, sizeof(base));
@@ -15248,7 +15248,7 @@ static bool wubu_selftest_replay_100(const WuBuConfig *cfg)
     for (int step = 1; ok && step < 100; step++) {
         memset(g1, 0, m.n_params * sizeof(double));
         double bn = 0.0;
-        double loss = wubu_seq_forward_backward_loops(&m, toks, sizeof(toks), 2u, g1, &bn);
+        double loss = wubu_seq_forward_backward_loops(&m, toks, sizeof(toks) - 1u, 2u, g1, &bn);
         if (!isfinite(loss) || loss != loss0 || bn != bn0) ok = false;
         if (ok && memcmp(g0, g1, m.n_params * sizeof(double)) != 0) ok = false;
         const WuBuLoopMetric *mp = wubu_loop_metric_at((size_t)step);
