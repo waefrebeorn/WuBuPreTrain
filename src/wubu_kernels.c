@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #define WUBU_KERNELS_X86 1
@@ -206,6 +207,149 @@ float wubu_kfast_acosh_f32(float x)
 }
 
 /* ========================================================================= */
+/* Kernel threshold configuration (WuBuConfig kernel section)                  */
+/* ========================================================================= */
+/*
+ * Tunable thresholds used by the audited kernel paths live in this validated
+ * table; block-format constants (8-bit code range, 4-bit nibbles, binary16
+ * exponent layout) remain part of the format definitions. Callers that own
+ * WuBuConfig can embed these four fields and fold the fingerprint below into
+ * the model config fingerprint. This file owns the defaults, range checks and
+ * the "--kernel-<name>=<value>" CLI override parser.
+ */
+typedef struct {
+    float    eps_floor;      /* minimum epsilon, [FLT_EPSILON, 1.0]         */
+    float    ball_margin;    /* 1 - interior ball limit, (0.0, 0.5]        */
+    uint32_t q8_code_max;    /* Q8_0 symmetric code limit, [1, 127]        */
+    uint32_t q4_code_max;    /* Q4_K sub-block code limit, [1, 15]         */
+} WuBuKernelConfig;
+
+static _Atomic float    g_cfg_eps_floor   = FLT_EPSILON;
+static _Atomic float    g_cfg_ball_margin = 16384.0f * FLT_EPSILON;
+static _Atomic uint32_t g_cfg_q8_code_max = 127u;
+static _Atomic uint32_t g_cfg_q4_code_max = 15u;
+
+static void k_cfg_default_value(WuBuKernelConfig *cfg)
+{
+    cfg->eps_floor   = FLT_EPSILON;
+    cfg->ball_margin = 16384.0f * FLT_EPSILON;
+    cfg->q8_code_max = 127u;
+    cfg->q4_code_max = 15u;
+}
+
+void wubu_kernel_config_default(WuBuKernelConfig *cfg)
+{
+    if (cfg) k_cfg_default_value(cfg);
+}
+
+/* Range validation. Returns 0 when every field is representable and inside
+ * its documented interval; fills err_buf with a single-line reason otherwise. */
+int wubu_kernel_config_validate(const WuBuKernelConfig *cfg,
+                                char *err_buf, size_t err_cap)
+{
+    if (!cfg) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "config is NULL");
+        return -1;
+    }
+    const char *why = NULL;
+    if (!isfinite(cfg->eps_floor) || cfg->eps_floor < FLT_EPSILON ||
+        cfg->eps_floor > 1.0f) {
+        why = "eps_floor must be in [FLT_EPSILON, 1.0]";
+    } else if (!isfinite(cfg->ball_margin) || cfg->ball_margin <= 0.0f ||
+               cfg->ball_margin > 0.5f) {
+        why = "ball_margin must be in (0.0, 0.5]";
+    } else if (cfg->q8_code_max < 1u || cfg->q8_code_max > 127u) {
+        why = "q8_code_max must be in [1, 127]";
+    } else if (cfg->q4_code_max < 1u || cfg->q4_code_max > 15u) {
+        why = "q4_code_max must be in [1, 15]";
+    }
+    if (why) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", why);
+        return -1;
+    }
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    return 0;
+}
+
+int wubu_kernel_config_set(const WuBuKernelConfig *cfg)
+{
+    if (wubu_kernel_config_validate(cfg, NULL, 0) != 0) return -1;
+    atomic_store_explicit(&g_cfg_eps_floor, cfg->eps_floor, memory_order_relaxed);
+    atomic_store_explicit(&g_cfg_ball_margin, cfg->ball_margin, memory_order_relaxed);
+    atomic_store_explicit(&g_cfg_q8_code_max, cfg->q8_code_max, memory_order_relaxed);
+    atomic_store_explicit(&g_cfg_q4_code_max, cfg->q4_code_max, memory_order_relaxed);
+    return 0;
+}
+
+void wubu_kernel_config_get(WuBuKernelConfig *cfg)
+{
+    if (!cfg) return;
+    cfg->eps_floor   = atomic_load_explicit(&g_cfg_eps_floor, memory_order_relaxed);
+    cfg->ball_margin = atomic_load_explicit(&g_cfg_ball_margin, memory_order_relaxed);
+    cfg->q8_code_max = atomic_load_explicit(&g_cfg_q8_code_max, memory_order_relaxed);
+    cfg->q4_code_max = atomic_load_explicit(&g_cfg_q4_code_max, memory_order_relaxed);
+}
+
+static uint64_t k_fnv1a_bytes(uint64_t hash, const void *data, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        hash ^= (uint64_t)p[i];
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+/* Stable 64-bit FNV-1a fingerprint of the active kernel thresholds. Folding
+ * this into wubu_config_fingerprint() makes threshold changes a config
+ * mismatch on resume instead of a silent behavioural drift. */uint64_t wubu_kernel_config_fingerprint(void)
+{
+    WuBuKernelConfig cfg;
+    wubu_kernel_config_get(&cfg);
+    uint32_t q8 = cfg.q8_code_max, q4 = cfg.q4_code_max;
+    uint64_t h = 1469598103934665603ull;
+    h = k_fnv1a_bytes(h, &cfg.eps_floor, sizeof(cfg.eps_floor));
+    h = k_fnv1a_bytes(h, &cfg.ball_margin, sizeof(cfg.ball_margin));
+    h = k_fnv1a_bytes(h, &q8, sizeof(q8));
+    h = k_fnv1a_bytes(h, &q4, sizeof(q4));
+    return h;
+}
+
+/* CLI override parser: accepts "--kernel-<name>=<value>" (or the bare
+ * "<name>=<value>" form). Returns 0 on success, -1 on malformed/unknown or
+ * out-of-range input, leaving the active config untouched on failure. */
+int wubu_kernel_config_parse_cli(const char *arg)
+{
+    if (!arg) return -1;
+    while (*arg == '-') arg++;
+    if (strncmp(arg, "kernel-", 7) == 0) arg += 7;
+    const char *eq = strchr(arg, '=');
+    if (!eq) return -1;
+    size_t klen = (size_t)(eq - arg);
+    const char *vs = eq + 1;
+    char *end = NULL;
+    double dv = strtod(vs, &end);
+    if (end == vs || *end != '\0' || !isfinite(dv)) return -1;
+
+    WuBuKernelConfig cfg;
+    wubu_kernel_config_get(&cfg);
+    if (klen == 9 && strncmp(arg, "eps-floor", 9) == 0) {
+        cfg.eps_floor = (float)dv;
+    } else if (klen == 11 && strncmp(arg, "ball-margin", 11) == 0) {
+        cfg.ball_margin = (float)dv;
+    } else if (klen == 11 && strncmp(arg, "q8-code-max", 11) == 0) {
+        if (dv < 1.0 || dv > 127.0 || dv != (double)(uint32_t)dv) return -1;
+        cfg.q8_code_max = (uint32_t)dv;
+    } else if (klen == 11 && strncmp(arg, "q4-code-max", 11) == 0) {
+        if (dv < 1.0 || dv > 15.0 || dv != (double)(uint32_t)dv) return -1;
+        cfg.q4_code_max = (uint32_t)dv;
+    } else {
+        return -1;
+    }
+    return wubu_kernel_config_set(&cfg);
+}
+
+/* ========================================================================= */
 /* Finite / epsilon / norm-bound guards shared by every dispatched kernel      */
 /* ========================================================================= */
 
@@ -220,12 +364,13 @@ WUBU_ALWAYS_INLINE float k_clamp_finite_f32(float v)
 }
 
 /* Derive an epsilon floor from the caller-supplied epsilon. Negated/zero/NaN
- * epsilons are replaced by FLT_EPSILON (a representation property, not a
- * tuned manifold constant). */
+ * epsilons are replaced by the validated eps_floor threshold from the kernel
+ * configuration (default FLT_EPSILON, a representation property). */
 WUBU_ALWAYS_INLINE float k_eps_floor_f32(float eps)
 {
-    if (!(eps > 0.0f) || !isfinite(eps)) return FLT_EPSILON;
-    return (eps < FLT_EPSILON) ? FLT_EPSILON : eps;
+    float floor_v = atomic_load_explicit(&g_cfg_eps_floor, memory_order_relaxed);
+    if (!(eps > 0.0f) || !isfinite(eps)) return floor_v;
+    return (eps < floor_v) ? floor_v : eps;
 }
 
 /* Curvature guard: finite, non-negative. Degenerate curvature falls back to
@@ -236,12 +381,13 @@ WUBU_ALWAYS_INLINE float k_curvature_guard_f32(float c)
     return c;
 }
 
-/* Interior-of-ball limit derived from the float format's unit roundoff:
- * 1 - 2^14 * FLT_EPSILON = 0.998046875, keeping c * ||x||^2 <= 0.999 with
- * headroom for accumulated rounding. */
+/* Interior-of-ball limit derived from the configured ball_margin threshold
+ * (default 2^14 * FLT_EPSILON = 0.001953125 -> limit 0.998046875), keeping
+ * c * ||x||^2 <= 0.999 with headroom for accumulated rounding. */
 WUBU_ALWAYS_INLINE float k_ball_limit_f32(void)
 {
-    return 1.0f - 16384.0f * FLT_EPSILON;
+    float margin = atomic_load_explicit(&g_cfg_ball_margin, memory_order_relaxed);
+    return 1.0f - margin;
 }
 
 /* Overflow-free bounded element count for the block-quantized matvecs. */
@@ -447,6 +593,219 @@ const char *wubu_kernel_isa_name(WuBuKernelIsa isa)
     case WUBU_KERNEL_ISA_AUTO:
     default:                      return "auto";
     }
+}
+
+/* ========================================================================= */
+/* W2500-2536: structured kernel scorecard + CRC-protected state section      */
+/* ========================================================================= */
+/*
+ * Bounded-cardinality telemetry for the dispatched reductions/axpy and the
+ * quantized/fused kernels: one fixed slot per operation (WUBU_KOP_COUNT), so
+ * the JSONL scorecard cardinality can never grow with input shape. Each slot
+ * records calls, elements processed, CPU cycle totals and error totals.
+ */
+typedef enum {
+    WUBU_KOP_DOT = 0,
+    WUBU_KOP_AXPY,
+    WUBU_KOP_NORM2,
+    WUBU_KOP_DOT3,
+    WUBU_KOP_DOT_AXPY_NORM,
+    WUBU_KOP_MATVEC_Q8,
+    WUBU_KOP_MATVEC_Q8_VNNI4,
+    WUBU_KOP_MATVEC_Q4,
+    WUBU_KOP_MATVEC_Q4_VNNI4,
+    WUBU_KOP_MATVEC_FP16,
+    WUBU_KOP_MOBIUS_NORM2_EXP,
+    WUBU_KOP_RMSNORM_SWIGLU,
+    WUBU_KOP_RMSNORM_SWIGLU_BWD,
+    WUBU_KOP_QUANTIZE,
+    WUBU_KOP_COUNT
+} WuBuKernelOp;
+
+typedef struct {
+    uint64_t calls;
+    uint64_t elements;
+    uint64_t cycles;
+    uint64_t errors;
+} WuBuKernelOpCounters;
+
+static _Atomic uint64_t g_kop_calls[WUBU_KOP_COUNT];
+static _Atomic uint64_t g_kop_elements[WUBU_KOP_COUNT];
+static _Atomic uint64_t g_kop_cycles[WUBU_KOP_COUNT];
+static _Atomic uint64_t g_kop_errors[WUBU_KOP_COUNT];
+
+WUBU_ALWAYS_INLINE uint64_t k_cycle_stamp(void)
+{
+#if WUBU_KERNELS_X86
+    return (uint64_t)__rdtsc();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+WUBU_ALWAYS_INLINE void k_op_record(WuBuKernelOp op, size_t elems,
+                                           uint64_t t0, bool error)
+{
+    uint64_t dt = k_cycle_stamp() - t0;
+    atomic_fetch_add_explicit(&g_kop_calls[op], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_kop_elements[op], (uint64_t)elems,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_kop_cycles[op], dt, memory_order_relaxed);
+    if (error)
+        atomic_fetch_add_explicit(&g_kop_errors[op], 1u, memory_order_relaxed);
+}
+
+void wubu_kernel_counters_reset(void)
+{
+    for (int op = 0; op < WUBU_KOP_COUNT; op++) {
+        atomic_store_explicit(&g_kop_calls[op], 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_kop_elements[op], 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_kop_cycles[op], 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_kop_errors[op], 0u, memory_order_relaxed);
+    }
+}
+
+const char *wubu_kernel_op_name(WuBuKernelOp op)
+{
+    switch (op) {
+    case WUBU_KOP_DOT:               return "dot_f32";
+    case WUBU_KOP_AXPY:              return "axpy_f32";
+    case WUBU_KOP_NORM2:             return "norm2_f32";
+    case WUBU_KOP_DOT3:              return "dot3_f32";
+    case WUBU_KOP_DOT_AXPY_NORM:     return "dot_axpy_norm_f32";
+    case WUBU_KOP_MATVEC_Q8:         return "matvec_q8_0";
+    case WUBU_KOP_MATVEC_Q8_VNNI4:   return "matvec_q8_0_vnni4";
+    case WUBU_KOP_MATVEC_Q4:         return "matvec_q4_k";
+    case WUBU_KOP_MATVEC_Q4_VNNI4:   return "matvec_q4_k_vnni4";
+    case WUBU_KOP_MATVEC_FP16:       return "matvec_fp16";
+    case WUBU_KOP_MOBIUS_NORM2_EXP:  return "mobius_add_norm2_exp_f32";
+    case WUBU_KOP_RMSNORM_SWIGLU:    return "fused_rmsnorm_swiglu_f32";
+    case WUBU_KOP_RMSNORM_SWIGLU_BWD:return "fused_rmsnorm_swiglu_bwd_f32";
+    case WUBU_KOP_QUANTIZE:          return "quantize_blocks";
+    default:                         return "unknown";
+    }
+}
+
+size_t wubu_kernel_counters_snapshot(WuBuKernelOpCounters *out, size_t cap)
+{
+    size_t n = (cap < (size_t)WUBU_KOP_COUNT) ? cap : (size_t)WUBU_KOP_COUNT;
+    if (!out) return 0u;
+    for (size_t i = 0; i < n; i++) {
+        out[i].calls = atomic_load_explicit(&g_kop_calls[i], memory_order_relaxed);
+        out[i].elements = atomic_load_explicit(&g_kop_elements[i], memory_order_relaxed);
+        out[i].cycles = atomic_load_explicit(&g_kop_cycles[i], memory_order_relaxed);
+        out[i].errors = atomic_load_explicit(&g_kop_errors[i], memory_order_relaxed);
+    }
+    return n;
+}
+
+/* Append one bounded-cardinality JSONL scorecard record per operation. */
+int wubu_kernel_counters_append_jsonl(const char *path)
+{
+    if (!path) return -1;
+    FILE *f = fopen(path, "a");
+    if (!f) return -1;
+    WuBuKernelOpCounters snap[WUBU_KOP_COUNT];
+    size_t n = wubu_kernel_counters_snapshot(snap, WUBU_KOP_COUNT);
+    for (size_t i = 0; i < n; i++) {
+        fprintf(f,
+                "{\"schema\":\"wubu-kernel-scorecard-v1\",\"op\":\"%s\","
+                "\"calls\":%llu,\"elements\":%llu,\"cycles\":%llu,"
+                "\"errors\":%llu}\n",
+                wubu_kernel_op_name((WuBuKernelOp)i),
+                (unsigned long long)snap[i].calls,
+                (unsigned long long)snap[i].elements,
+                (unsigned long long)snap[i].cycles,
+                (unsigned long long)snap[i].errors);
+    }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+/* --- self-describing, CRC-protected kernel state section ----------------- */
+
+#define WUBU_KSTATE_MAGIC   0x534B4257u /* "WBKS" */
+#define WUBU_KSTATE_VERSION 1u
+#define WUBU_KSTATE_HEADER  16u
+#define WUBU_KSTATE_PAYLOAD \
+    (8u + 8u + (size_t)WUBU_KOP_COUNT * 4u * 8u)
+
+static uint32_t k_crc32_ieee(const uint8_t *data, size_t n)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static void k_put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static void k_put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
+static uint32_t k_get_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, sizeof(v)); return v; }
+static uint64_t k_get_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, sizeof(v)); return v; }
+
+size_t wubu_kernel_state_size(void)
+{
+    return WUBU_KSTATE_HEADER + WUBU_KSTATE_PAYLOAD;
+}
+
+size_t wubu_kernel_state_serialize(uint8_t *buf, size_t cap)
+{
+    size_t total = wubu_kernel_state_size();
+    if (!buf || cap < total) return 0u;
+    WuBuKernelConfig cfg;
+    wubu_kernel_config_get(&cfg);
+    uint8_t *p = buf + WUBU_KSTATE_HEADER;
+    memcpy(p, &cfg.eps_floor, sizeof(cfg.eps_floor));
+    memcpy(p + 4, &cfg.ball_margin, sizeof(cfg.ball_margin));
+    k_put_u32(p + 8, cfg.q8_code_max);
+    k_put_u32(p + 12, cfg.q4_code_max);
+    p += 16;
+    WuBuKernelOpCounters snap[WUBU_KOP_COUNT];
+    (void)wubu_kernel_counters_snapshot(snap, WUBU_KOP_COUNT);
+    for (int i = 0; i < WUBU_KOP_COUNT; i++) {
+        k_put_u64(p + 0, snap[i].calls);
+        k_put_u64(p + 8, snap[i].elements);
+        k_put_u64(p + 16, snap[i].cycles);
+        k_put_u64(p + 24, snap[i].errors);
+        p += 32;
+    }
+    k_put_u32(buf + 0, WUBU_KSTATE_MAGIC);
+    k_put_u32(buf + 4, WUBU_KSTATE_VERSION);
+    k_put_u32(buf + 8, (uint32_t)WUBU_KSTATE_PAYLOAD);
+    uint32_t crc = k_crc32_ieee(buf + WUBU_KSTATE_HEADER, WUBU_KSTATE_PAYLOAD);
+    k_put_u32(buf + 12, crc);
+    return total;
+}
+
+/* Returns 0 on a verified reload, -1 on malformed geometry/magic/version and
+ * -2 when the CRC does not match (corruption or truncation). */
+int wubu_kernel_state_deserialize(const uint8_t *buf, size_t len)
+{
+    if (!buf || len != wubu_kernel_state_size()) return -1;
+    if (k_get_u32(buf + 0) != WUBU_KSTATE_MAGIC) return -1;
+    if (k_get_u32(buf + 4) != WUBU_KSTATE_VERSION) return -1;
+    if (k_get_u32(buf + 8) != (uint32_t)WUBU_KSTATE_PAYLOAD) return -1;
+    uint32_t crc = k_crc32_ieee(buf + WUBU_KSTATE_HEADER, WUBU_KSTATE_PAYLOAD);
+    if (crc != k_get_u32(buf + 12)) return -2;
+    const uint8_t *p = buf + WUBU_KSTATE_HEADER;
+    WuBuKernelConfig cfg;
+    memcpy(&cfg.eps_floor, p, sizeof(cfg.eps_floor));
+    memcpy(&cfg.ball_margin, p + 4, sizeof(cfg.ball_margin));
+    cfg.q8_code_max = k_get_u32(p + 8);
+    cfg.q4_code_max = k_get_u32(p + 12);
+    if (wubu_kernel_config_validate(&cfg, NULL, 0) != 0) return -1;
+    for (int i = 0; i < WUBU_KOP_COUNT; i++) {
+        const uint8_t *q = p + 16 + (size_t)i * 32u;
+        atomic_store_explicit(&g_kop_calls[i], k_get_u64(q + 0), memory_order_relaxed);
+        atomic_store_explicit(&g_kop_elements[i], k_get_u64(q + 8), memory_order_relaxed);
+        atomic_store_explicit(&g_kop_cycles[i], k_get_u64(q + 16), memory_order_relaxed);
+        atomic_store_explicit(&g_kop_errors[i], k_get_u64(q + 24), memory_order_relaxed);
+    }
+    return wubu_kernel_config_set(&cfg);
 }
 
 /* ========================================================================= */
@@ -872,6 +1231,7 @@ static void k_reduce3_full(const float *a, const float *b, const float *c,
 float wubu_kdot_f32(const float *a, const float *b, size_t n)
 {
     if (n == 0u || !a || !b) return 0.0f;
+    uint64_t t0 = k_cycle_stamp();
     float r;
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
@@ -882,26 +1242,31 @@ float wubu_kdot_f32(const float *a, const float *b, size_t n)
 #endif
     r = k_dot_scalar(a, b, n);
 done:
+    k_op_record(WUBU_KOP_DOT, n, t0, !isfinite(r));
     return isfinite(r) ? r : k_clamp_finite_f32(r);
 }
 
 void wubu_kaxpy_f32(float alpha, const float *x, float *y, size_t n)
 {
     if (n == 0u || !x || !y) return;
+    uint64_t t0 = k_cycle_stamp();
     alpha = k_clamp_finite_f32(alpha);
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
-    case WUBU_KERNEL_ISA_AVX512F: k_axpy_avx512(alpha, x, y, n); return;
-    case WUBU_KERNEL_ISA_AVX2:    k_axpy_avx2(alpha, x, y, n); return;
+    case WUBU_KERNEL_ISA_AVX512F: k_axpy_avx512(alpha, x, y, n); goto done;
+    case WUBU_KERNEL_ISA_AVX2:    k_axpy_avx2(alpha, x, y, n); goto done;
     default: break;
     }
 #endif
     k_axpy_scalar(alpha, x, y, n);
+done:
+    k_op_record(WUBU_KOP_AXPY, n, t0, false);
 }
 
 float wubu_knorm2_f32(const float *x, size_t n)
 {
     if (n == 0u || !x) return 0.0f;
+    uint64_t t0 = k_cycle_stamp();
     float r;
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
@@ -912,6 +1277,7 @@ float wubu_knorm2_f32(const float *x, size_t n)
 #endif
     r = k_norm2_scalar(x, n);
 done:
+    k_op_record(WUBU_KOP_NORM2, n, t0, !isfinite(r));
     if (!isfinite(r)) r = isinf(r) ? FLT_MAX : 0.0f;
     return (r < 0.0f) ? 0.0f : r;
 }
@@ -925,6 +1291,7 @@ void wubu_kdot3_f32(const float *u, const float *v, size_t n,
         if (uv) *uv = 0.0f;
         return;
     }
+    uint64_t t0 = k_cycle_stamp();
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
     case WUBU_KERNEL_ISA_AVX512F: k_dot3_avx512(u, v, n, uu, vv, uv); goto clamp;
@@ -934,6 +1301,7 @@ void wubu_kdot3_f32(const float *u, const float *v, size_t n,
 #endif
     k_dot3_scalar(u, v, n, uu, vv, uv);
 clamp:
+    k_op_record(WUBU_KOP_DOT3, n, t0, false);
     if (uu) *uu = k_clamp_finite_f32(*uu);
     if (vv) *vv = k_clamp_finite_f32(*vv);
     if (uv) *uv = k_clamp_finite_f32(*uv);
@@ -1053,30 +1421,35 @@ void wubu_kdot_axpy_norm_f32(float alpha, const float *a, const float *b,
         if (out_norm2) *out_norm2 = 0.0f;
         return;
     }
+    uint64_t t0 = k_cycle_stamp();
     alpha = k_clamp_finite_f32(alpha);
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
     case WUBU_KERNEL_ISA_AVX512F:
         k_dot_axpy_norm_avx512(alpha, a, b, x, y, n, out_dot, out_norm2);
-        return;
+        goto done;
     case WUBU_KERNEL_ISA_AVX2:
         k_dot_axpy_norm_avx2(alpha, a, b, x, y, n, out_dot, out_norm2);
-        return;
+        goto done;
     default: break;
     }
 #endif
-    float dot = 0.0f, nrm = 0.0f;
-    for (size_t i = 0; i < n; i++) {
-        dot = fmaf(a[i], b[i], dot);
-        float yv = k_clamp_finite_f32(fmaf(alpha, x[i], y[i]));
-        y[i] = yv;
-        nrm = fmaf(yv, yv, nrm);
+    {
+        float dot = 0.0f, nrm = 0.0f;
+        for (size_t i = 0; i < n; i++) {
+            dot = fmaf(a[i], b[i], dot);
+            float yv = k_clamp_finite_f32(fmaf(alpha, x[i], y[i]));
+            y[i] = yv;
+            nrm = fmaf(yv, yv, nrm);
+        }
+        if (out_dot) *out_dot = k_clamp_finite_f32(dot);
+        if (out_norm2) {
+            if (!isfinite(nrm)) nrm = isinf(nrm) ? FLT_MAX : 0.0f;
+            *out_norm2 = (nrm < 0.0f) ? 0.0f : nrm;
+        }
     }
-    if (out_dot) *out_dot = k_clamp_finite_f32(dot);
-    if (out_norm2) {
-        if (!isfinite(nrm)) nrm = isinf(nrm) ? FLT_MAX : 0.0f;
-        *out_norm2 = (nrm < 0.0f) ? 0.0f : nrm;
-    }
+done:
+    k_op_record(WUBU_KOP_DOT_AXPY_NORM, n, t0, false);
 }
 
 /* ========================================================================= */
@@ -1774,6 +2147,7 @@ float wubu_kmobius_add_norm2_exp_f32(float c, const float *u, const float *v,
                                      float *out, size_t d)
 {
     if (d == 0u || !u || !v || !out) return 0.0f;
+    uint64_t t0 = k_cycle_stamp();
     float uu = 0.0f, vv = 0.0f, uv = 0.0f;
     wubu_kdot3_f32(u, v, d, &uu, &vv, &uv);
     float a = 0.0f, b = 0.0f;
@@ -1797,6 +2171,7 @@ float wubu_kmobius_add_norm2_exp_f32(float c, const float *u, const float *v,
     out_n2 = k_lincomb_norm2_scalar(a, u, b, v, out, d);
 clamp:
     out_n2 = k_ball_clamp_out(c, out, d, out_n2);
+    k_op_record(WUBU_KOP_MOBIUS_NORM2_EXP, d, t0, !isfinite(out_n2));
     return isfinite(out_n2) ? out_n2 : 0.0f;
 }
 
@@ -2200,7 +2575,10 @@ int wubu_kquantize_q8_0(const float *src, WuBuBlockQ8_0 *dst, size_t n)
     if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ8_0), 1u) ||
         !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
 
+    uint64_t t0 = k_cycle_stamp();
     WuBuKernelIsa isa = k_get_isa();
+    uint32_t q8_code_max = atomic_load_explicit(&g_cfg_q8_code_max,
+                                                memory_order_relaxed);
     for (size_t b = 0; b < nb; b++) {
         const float *xp = src + b * WUBU_QK32;
         float amax = 0.0f;
@@ -2213,8 +2591,11 @@ int wubu_kquantize_q8_0(const float *src, WuBuBlockQ8_0 *dst, size_t n)
         (void)isa;
         finite = k_q8_0_amax_scalar(xp, &amax);
 #endif
-        if (!finite) return WUBU_KQ_ERR_NONFINITE;
-        uint16_t dh = k_f32_to_f16_bits_sat(amax / 127.0f);
+        if (!finite) {
+            k_op_record(WUBU_KOP_QUANTIZE, n, t0, true);
+            return WUBU_KQ_ERR_NONFINITE;
+        }
+        uint16_t dh = k_f32_to_f16_bits_sat(amax / (float)q8_code_max);
         float d = k_f16_bits_to_f32(dh);
         float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
         dst[b].d = dh;
@@ -2226,6 +2607,7 @@ int wubu_kquantize_q8_0(const float *src, WuBuBlockQ8_0 *dst, size_t n)
         k_q8_0_store_block_scalar(xp, inv_d, dst[b].qs);
 #endif
     }
+    k_op_record(WUBU_KOP_QUANTIZE, n, t0, false);
     return WUBU_KQ_OK;
 }
 
@@ -2644,6 +3026,7 @@ int wubu_kquantize_q4_k(const float *src, WuBuBlockQ4_K *dst, size_t n)
     if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ4_K), 1u) ||
         !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
 
+    uint64_t t0 = k_cycle_stamp();
     WuBuKernelIsa isa = k_get_isa();
 #if !WUBU_KERNELS_X86
     (void)isa;
@@ -2670,7 +3053,10 @@ int wubu_kquantize_q4_k(const float *src, WuBuBlockQ4_K *dst, size_t n)
 #else
             finite = k_q4_k_minmax32_scalar(sp, &vmin, &vmax);
 #endif
-            if (!finite) return WUBU_KQ_ERR_NONFINITE;
+            if (!finite) {
+                k_op_record(WUBU_KOP_QUANTIZE, n, t0, true);
+                return WUBU_KQ_ERR_NONFINITE;
+            }
 
             float span = vmax - vmin;
             if (!isfinite(span)) span = FLT_MAX;
@@ -2727,6 +3113,7 @@ int wubu_kquantize_q4_k(const float *src, WuBuBlockQ4_K *dst, size_t n)
 #endif
         k_q4_k_pack_scales(dst[b].scales, sc, mn);
     }
+    k_op_record(WUBU_KOP_QUANTIZE, n, t0, false);
     return WUBU_KQ_OK;
 }
 
@@ -3114,13 +3501,16 @@ int wubu_kmatvec_q8_0(const WuBuBlockQ8_0 *W, const float *x, float *y,
     if (!k_vector_all_finite(x, cols)) return -1;
     if (accumulate && !k_vector_all_finite(y, rows)) return -1;
     size_t bpr = cols / WUBU_QK32;
+    uint64_t t0 = k_cycle_stamp();
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
     case WUBU_KERNEL_ISA_AVX512F:
         k_matvec_q8_0_avx512(W, x, y, rows, bpr, accumulate);
+        k_op_record(WUBU_KOP_MATVEC_Q8, rows * cols, t0, false);
         return 0;
     case WUBU_KERNEL_ISA_AVX2:
         k_matvec_q8_0_avx2(W, x, y, rows, bpr, accumulate);
+        k_op_record(WUBU_KOP_MATVEC_Q8, rows * cols, t0, false);
         return 0;
     default: break;
     }
@@ -3129,6 +3519,7 @@ int wubu_kmatvec_q8_0(const WuBuBlockQ8_0 *W, const float *x, float *y,
         float s = k_dot_q8_0_scalar(W + r * bpr, x, bpr);
         y[r] = k_clamp_finite_f32(accumulate ? (y[r] + s) : s);
     }
+    k_op_record(WUBU_KOP_MATVEC_Q8, rows * cols, t0, false);
     return 0;
 }
 
@@ -3285,10 +3676,286 @@ int wubu_kmatvec_q8_0_vnni4(const WuBuBlockQ8Vnni4 *W, const float *x,
     if (!k_vector_all_finite(x, cols)) return -1;
     if (accumulate && !k_vector_all_finite(y, rows)) return -1;
     size_t bpr = cols / WUBU_QK32;
+    uint64_t t0 = k_cycle_stamp();
     for (size_t r = 0; r < rows; r++) {
         float s = wubu_kdot_q8_0_vnni4(W + r * bpr, x, cols);
         y[r] = k_clamp_finite_f32(accumulate ? (y[r] + s) : s);
     }
+    k_op_record(WUBU_KOP_MATVEC_Q8_VNNI4, rows * cols, t0, false);
+    return 0;
+}
+
+/* --- VNNI4 pre-packed Q4_K: pack once, then integer-accumulator dot/matvec - */
+
+/* Q4_K super-block pre-packed for width-4 integer accumulation. The affine
+ * decode w = d*sc*q - dmin*mn is folded into per-32-element sub-block scales
+ * (sd = d*sc, sm = dmin*mn); the 32 nibble codes of each sub-block are
+ * unpacked to signed int8 bytes in 8 width-4 words so a VNNI dot lane can
+ * consume four weights per instruction without any in-loop dequantization. */
+typedef struct {
+    float   sd[8];      /* d * sub-scale per 32-element sub-block */
+    float   sm[8];      /* dmin * sub-min per 32-element sub-block */
+    int32_t q[64];      /* 8 sub-blocks x 8 width-4 int8 words */
+    int32_t wsum[8];    /* sum of the 32 nibble codes per sub-block */
+} WuBuBlockQ4KVnni4;
+
+int wubu_kpack_q4_k_vnni4(const WuBuBlockQ4_K *src, WuBuBlockQ4KVnni4 *dst,
+                          size_t n)
+{
+    if (!src || !dst) return WUBU_KQ_ERR_INVALID;
+    if (n == 0u) return WUBU_KQ_OK;
+    if ((n % WUBU_QK_K) != 0u) return WUBU_KQ_ERR_INVALID;
+    size_t nb = n / WUBU_QK_K;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ4_K), 1u) ||
+        !k_size_mul_ok(nb, sizeof(WuBuBlockQ4KVnni4), 1u))
+        return WUBU_KQ_ERR_INVALID;
+    for (size_t b = 0; b < nb; b++) {
+        float d = k_f16_bits_to_f32(src[b].d);
+        float dmin = k_f16_bits_to_f32(src[b].dmin);
+        if (!isfinite(d) || !isfinite(dmin)) return WUBU_KQ_ERR_NONFINITE;
+        for (int j = 0; j < 8; j++) {
+            uint8_t sc = 0, mn = 0;
+            k_q4_k_get_scale_min(j, src[b].scales, &sc, &mn);
+            dst[b].sd[j] = d * (float)sc;
+            dst[b].sm[j] = dmin * (float)mn;
+            int chunk = j >> 1;
+            int high = j & 1;
+            const uint8_t *qp = src[b].qs + (size_t)chunk * 32u;
+            int32_t qsum = 0;
+            for (int g = 0; g < 8; g++) {
+                uint32_t word = 0u;
+                for (int t = 0; t < 4; t++) {
+                    uint8_t byte = qp[g * 4 + t];
+                    int qv = high ? (int)(byte >> 4) : (int)(byte & 0x0Fu);
+                    qsum += qv;
+                    word |= ((uint32_t)(uint8_t)qv) << (8 * t);
+                }
+                dst[b].q[j * 8 + g] = (int32_t)word;
+            }
+            dst[b].wsum[j] = qsum;
+        }
+    }
+    return WUBU_KQ_OK;
+}
+
+/* Pre-quantized activation block for the width-4 integer kernels: unsigned
+ * 8-bit codes (q + 128), the dequantization step and the code sum. Quantizing
+ * the activation vector once per matvec removes it from the per-row loop. */
+typedef struct {
+    uint8_t qx[WUBU_QK32];
+    float   dx;
+    int32_t sum;
+} WuBuActBlockQ8;
+
+static float k_act_block_u8(const float *xp, WuBuActBlockQ8 *out)
+{
+    float amax = 0.0f;
+    for (int i = 0; i < WUBU_QK32; i++) {
+        float a = fabsf(xp[i]);
+        if (a > amax) amax = a;
+    }
+    if (!(amax > 0.0f) || !isfinite(amax)) {
+        memset(out->qx, 128, WUBU_QK32);
+        out->sum = 128 * WUBU_QK32;
+        out->dx = 0.0f;
+        return 0.0f;
+    }
+    float inv = 127.0f / amax;
+    int32_t sum = 0;
+    for (int i = 0; i < WUBU_QK32; i++) {
+        long q = lrintf(k_clamp_finite_f32(xp[i] * inv));
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        uint8_t u = (uint8_t)(q + 128);
+        out->qx[i] = u;
+        sum += (int32_t)u;
+    }
+    out->sum = sum;
+    out->dx = amax / 127.0f;
+    return out->dx;
+}
+
+#if WUBU_KERNELS_X86
+WUBU_TARGET_AVX2 static float k_act_block_u8_avx2(const float *xp,
+                                                  WuBuActBlockQ8 *out)
+{
+    float amax = 0.0f;
+    if (!k_q8_0_amax_avx2(xp, &amax) || !(amax > 0.0f)) {
+        memset(out->qx, 128, WUBU_QK32);
+        out->sum = 128 * WUBU_QK32;
+        out->dx = 0.0f;
+        return 0.0f;
+    }
+    int8_t sq[WUBU_QK32];
+    k_q8_0_store_block_avx2(xp, 127.0f / amax, sq);
+    __m256i v = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)sq),
+                                 _mm256_set1_epi8((char)0x80));
+    _mm256_storeu_si256((__m256i *)out->qx, v);
+    __m256i sad = _mm256_sad_epu8(v, _mm256_setzero_si256());
+    int64_t lanes[4];
+    _mm256_storeu_si256((__m256i *)lanes, sad);
+    out->sum = (int32_t)(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
+    out->dx = amax / 127.0f;
+    return out->dx;
+}
+#endif
+
+static void k_act_quantize_q8(const float *x, size_t cols, WuBuActBlockQ8 *out)
+{
+    size_t nb32 = cols / WUBU_QK32;
+    WuBuKernelIsa isa = k_get_isa();
+    (void)isa;
+    for (size_t b = 0; b < nb32; b++) {
+        const float *xp = x + b * WUBU_QK32;
+#if WUBU_KERNELS_X86
+        if (isa == WUBU_KERNEL_ISA_AVX2) {
+            (void)k_act_block_u8_avx2(xp, &out[b]);
+            continue;
+        }
+#endif
+        (void)k_act_block_u8(xp, &out[b]);
+    }
+}
+
+static float k_dot_q4_k_vnni4_preq_scalar(const WuBuBlockQ4KVnni4 *W,
+                                          const WuBuActBlockQ8 *ax, size_t nb)
+{
+    float sum = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        for (int j = 0; j < 8; j++) {
+            const WuBuActBlockQ8 *a = &ax[b * 8 + j];
+            if (a->dx == 0.0f) continue;
+            const uint8_t *wp = (const uint8_t *)&W[b].q[j * 8];
+            int32_t acc = 0;
+            for (int i = 0; i < WUBU_QK32; i++)
+                acc += (int32_t)a->qx[i] * (int32_t)wp[i];
+            int32_t dq = acc - 128 * W[b].wsum[j];
+            int32_t d1 = a->sum - 128 * WUBU_QK32;
+            sum = fmaf(a->dx, (float)dq * W[b].sd[j] - (float)d1 * W[b].sm[j], sum);
+        }
+    }
+    return isfinite(sum) ? sum : k_clamp_finite_f32(sum);
+}
+
+#if WUBU_KERNELS_X86
+WUBU_TARGET_AVX2 static float k_dot_q4_k_vnni4_preq_avx2(
+    const WuBuBlockQ4KVnni4 *W, const WuBuActBlockQ8 *ax, size_t nb)
+{
+    float sum = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        for (int j = 0; j < 8; j++) {
+            const WuBuActBlockQ8 *a = &ax[b * 8 + j];
+            if (a->dx == 0.0f) continue;
+            const uint8_t *wp = (const uint8_t *)&W[b].q[j * 8];
+            __m256i w8 = _mm256_loadu_si256((const __m256i *)wp);
+            __m256i a8 = _mm256_loadu_si256((const __m256i *)a->qx);
+            __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(a8, w8),
+                                          _mm256_set1_epi16(1));
+            int32_t acc = k_hsum_i32_avx2(p);
+            int32_t dq = acc - 128 * W[b].wsum[j];
+            int32_t d1 = a->sum - 128 * WUBU_QK32;
+            sum = fmaf(a->dx, (float)dq * W[b].sd[j] - (float)d1 * W[b].sm[j], sum);
+        }
+    }
+    return isfinite(sum) ? sum : k_clamp_finite_f32(sum);
+}
+
+WUBU_TARGET_AVX512VNNI static float k_dot_q4_k_vnni4_preq_avx512(
+    const WuBuBlockQ4KVnni4 *W, const WuBuActBlockQ8 *ax, size_t nb)
+{
+    float sum = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        for (int j = 0; j < 8; j++) {
+            const WuBuActBlockQ8 *a = &ax[b * 8 + j];
+            if (a->dx == 0.0f) continue;
+            __m512i av = _mm512_zextsi256_si512(
+                _mm256_loadu_si256((const __m256i *)a->qx));
+            __m512i bv = _mm512_zextsi256_si512(
+                _mm256_loadu_si256((const __m256i *)&W[b].q[j * 8]));
+            __m512i acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), av, bv);
+            int32_t dq = _mm512_reduce_add_epi32(acc) - 128 * W[b].wsum[j];
+            int32_t d1 = a->sum - 128 * WUBU_QK32;
+            sum = fmaf(a->dx, (float)dq * W[b].sd[j] - (float)d1 * W[b].sm[j], sum);
+        }
+    }
+    return isfinite(sum) ? sum : k_clamp_finite_f32(sum);
+}
+#endif
+
+static float k_dot_q4_k_vnni4_preq(const WuBuBlockQ4KVnni4 *W,
+                                   const WuBuActBlockQ8 *ax, size_t nb)
+{
+#if WUBU_KERNELS_X86
+    if (wubu_kernel_detect_caps().avx512_vnni)
+        return k_dot_q4_k_vnni4_preq_avx512(W, ax, nb);
+    if (k_get_isa() == WUBU_KERNEL_ISA_AVX2)
+        return k_dot_q4_k_vnni4_preq_avx2(W, ax, nb);
+#endif
+    return k_dot_q4_k_vnni4_preq_scalar(W, ax, nb);
+}
+
+/* Reusable stack scratch for the activation quantizer (128 x 40 bytes). */
+enum { WUBU_ACT_STACK_BLOCKS = 128 };
+
+float wubu_kdot_q4_k_vnni4(const WuBuBlockQ4KVnni4 *W, const float *x, size_t n)
+{
+    if (!W || !x || n == 0u || (n % WUBU_QK_K) != 0u) return 0.0f;
+    size_t nb = n / WUBU_QK_K;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ4KVnni4), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return 0.0f;
+    if (!k_vector_all_finite(x, n)) return 0.0f;
+    size_t nb32 = n / WUBU_QK32;
+    WuBuActBlockQ8 stack_ax[WUBU_ACT_STACK_BLOCKS];
+    WuBuActBlockQ8 *ax = stack_ax;
+    if (nb32 > (size_t)WUBU_ACT_STACK_BLOCKS) {
+        ax = (WuBuActBlockQ8 *)malloc(nb32 * sizeof(*ax));
+        if (!ax) return 0.0f;
+    }
+    k_act_quantize_q8(x, n, ax);
+    float r = k_dot_q4_k_vnni4_preq(W, ax, nb);
+    if (ax != stack_ax) free(ax);
+    return r;
+}
+
+int wubu_kmatvec_q4_k_vnni4(const WuBuBlockQ4KVnni4 *W, const float *x,
+                            float *y, size_t rows, size_t cols,
+                            bool accumulate)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u || (cols % WUBU_QK_K) != 0u)
+        return -1;
+    if (!k_size_mul_ok(rows, cols / WUBU_QK_K, sizeof(WuBuBlockQ4KVnni4)))
+        return -1;
+    if (!k_vector_all_finite(x, cols)) return -1;
+    if (accumulate && !k_vector_all_finite(y, rows)) return -1;
+    size_t bpr = cols / WUBU_QK_K;
+    size_t nb32 = cols / WUBU_QK32;
+    WuBuActBlockQ8 stack_ax[WUBU_ACT_STACK_BLOCKS];
+    WuBuActBlockQ8 *ax = stack_ax;
+    if (nb32 > (size_t)WUBU_ACT_STACK_BLOCKS) {
+        ax = (WuBuActBlockQ8 *)malloc(nb32 * sizeof(*ax));
+        if (!ax) return -1;
+    }
+    uint64_t t0 = k_cycle_stamp();
+    k_act_quantize_q8(x, cols, ax);
+    bool use_vnni512 = false, use_avx2 = false;
+#if WUBU_KERNELS_X86
+    use_vnni512 = wubu_kernel_detect_caps().avx512_vnni;
+    use_avx2 = !use_vnni512 && (k_get_isa() == WUBU_KERNEL_ISA_AVX2);
+#endif
+    for (size_t r = 0; r < rows; r++) {
+        float s;
+#if WUBU_KERNELS_X86
+        if (use_vnni512)
+            s = k_dot_q4_k_vnni4_preq_avx512(W + r * bpr, ax, bpr);
+        else if (use_avx2)
+            s = k_dot_q4_k_vnni4_preq_avx2(W + r * bpr, ax, bpr);
+        else
+#endif
+            s = k_dot_q4_k_vnni4_preq_scalar(W + r * bpr, ax, bpr);
+        y[r] = k_clamp_finite_f32(accumulate ? (y[r] + s) : s);
+    }
+    if (ax != stack_ax) free(ax);
+    k_op_record(WUBU_KOP_MATVEC_Q4_VNNI4, rows * cols, t0, false);
     return 0;
 }
 
@@ -3301,10 +3968,12 @@ int wubu_kmatvec_q4_k(const WuBuBlockQ4_K *W, const float *x, float *y,
     if (!k_vector_all_finite(x, cols)) return -1;
     if (accumulate && !k_vector_all_finite(y, rows)) return -1;
     size_t bpr = cols / WUBU_QK_K;
+    uint64_t t0 = k_cycle_stamp();
     for (size_t r = 0; r < rows; r++) {
         float s = wubu_kdot_q4_k(W + r * bpr, x, cols);
         y[r] = k_clamp_finite_f32(accumulate ? (y[r] + s) : s);
     }
+    k_op_record(WUBU_KOP_MATVEC_Q4, rows * cols, t0, false);
     return 0;
 }
 
@@ -3317,10 +3986,12 @@ int wubu_kmatvec_fp16(const WuBuBlockFP16 *W, const float *x, float *y,
     if (!k_vector_all_finite(x, cols)) return -1;
     if (accumulate && !k_vector_all_finite(y, rows)) return -1;
     size_t bpr = cols / WUBU_QK32;
+    uint64_t t0 = k_cycle_stamp();
     for (size_t r = 0; r < rows; r++) {
         float s = wubu_kdot_fp16(W + r * bpr, x, cols);
         y[r] = k_clamp_finite_f32(accumulate ? (y[r] + s) : s);
     }
+    k_op_record(WUBU_KOP_MATVEC_FP16, rows * cols, t0, false);
     return 0;
 }
 
@@ -6478,15 +7149,16 @@ float wubu_kfused_rmsnorm_swiglu_f32_rrms(const float *x, const float *weight,
                                           float *out, size_t n, float eps)
 {
     if (!x || !weight || !gate || !up || !out || n == 0u) return 0.0f;
+    uint64_t t0 = k_cycle_stamp();
     float inv_rms = k_rms_inv_from_x(x, n, eps);
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
     case WUBU_KERNEL_ISA_AVX512F:
         k_rms_swiglu_avx512_fn(inv_rms, x, weight, gate, up, out, n);
-        return inv_rms;
+        goto done;
     case WUBU_KERNEL_ISA_AVX2:
         k_rms_swiglu_avx2_fn(inv_rms, x, weight, gate, up, out, n);
-        return inv_rms;
+        goto done;
     default: break;
     }
 #endif
@@ -6496,6 +7168,8 @@ float wubu_kfused_rmsnorm_swiglu_f32_rrms(const float *x, const float *weight,
         float silu = g / (1.0f + wubu_kfast_exp_f32(-g));
         out[i] = k_clamp_finite_f32(norm * (silu * up[i]));
     }
+done:
+    k_op_record(WUBU_KOP_RMSNORM_SWIGLU, n, t0, !isfinite(inv_rms));
     return inv_rms;
 }
 
@@ -6544,16 +7218,19 @@ void wubu_kfused_rmsnorm_swiglu_bwd_f32(const float *x, const float *weight,
                                         float *dx, float *dweight, size_t n)
 {
     if (!x || !weight || !gate || !up || !dm || n == 0u) return;
+    uint64_t t0 = k_cycle_stamp();
     if (!isfinite(rrms)) rrms = 0.0f;
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
     case WUBU_KERNEL_ISA_AVX512F:
         k_rms_swiglu_bwd_avx512_fn(rrms, x, weight, gate, up, dm,
                                    dgate, dup, dx, dweight, n);
+        k_op_record(WUBU_KOP_RMSNORM_SWIGLU_BWD, n, t0, false);
         return;
     case WUBU_KERNEL_ISA_AVX2:
         k_rms_swiglu_bwd_avx2_fn(rrms, x, weight, gate, up, dm,
                                  dgate, dup, dx, dweight, n);
+        k_op_record(WUBU_KOP_RMSNORM_SWIGLU_BWD, n, t0, false);
         return;
     default: break;
     }
@@ -6581,6 +7258,7 @@ void wubu_kfused_rmsnorm_swiglu_bwd_f32(const float *x, const float *weight,
         for (size_t i = 0; i < n; i++)
             dx[i] = k_clamp_finite_f32(dx[i] - corr * x[i]);
     }
+    k_op_record(WUBU_KOP_RMSNORM_SWIGLU_BWD, n, t0, false);
 }
 
 /* ========================================================================= */
@@ -7001,6 +7679,20 @@ int wubu_kernels_self_check(uint64_t seed, size_t *out_failures)
             for (size_t i = 0; i < HD; i++)
                 if (!ksc_ok(ho2[i], (double)ho[i], 1e-4)) fails++;
 
+            /* Fused Mobius add + norm2 + exp_0: max abs error <= 1e-5. */
+            float got_ne = wubu_kmobius_add_norm2_exp_f32((float)hc, hu, hv,
+                                                          ho2, HD);
+            double hsc = sqrt(hc);
+            double hrn = sqrt(mn2);
+            double expf = (hsc * hrn < 1e-12) ? 1.0 : tanh(hsc * hrn) / (hsc * hrn);
+            double ne_n2 = 0.0;
+            for (size_t i = 0; i < HD; i++) {
+                double ref = expf * (ma * (double)hu[i] + mb * (double)hv[i]);
+                ne_n2 += ref * ref;
+                if (fabs((double)ho2[i] - ref) > 1e-5f) fails++;
+            }
+            if (fabs((double)got_ne - ne_n2) > 1e-5) fails++;
+
             double vn = sqrt(uu);
             double sc = sqrt(hc);
             double ef = (sc * vn < 1e-12) ? 1.0 : tanh(sc * vn) / (sc * vn);
@@ -7191,6 +7883,120 @@ int wubu_kernels_self_check(uint64_t seed, size_t *out_failures)
         swx[SWEEP_N - 1u] = NAN;
         if (wubu_kquantize_q8_0(swx, swq8, SWEEP_N) != WUBU_KQ_ERR_NONFINITE) fails++;
         if (wubu_kquantize_q4_k(swx, swq4, SWEEP_N) != WUBU_KQ_ERR_NONFINITE) fails++;
+    }
+
+    /* --- VNNI4 pre-packed Q4_K oracle, telemetry + CRC state roundtrip --- */
+    {
+        enum { QV_M = 5, QV_K = 256 };
+        static float qv_w[QV_M * QV_K], qv_x[QV_K], qv_y[QV_M], qv_acc[QV_K];
+        static float qv_deq[QV_M * QV_K];
+        static WuBuBlockQ4_K qv_q4[QV_M * (QV_K / WUBU_QK_K)];
+        static WuBuBlockQ4KVnni4 qv_vn[QV_M * (QV_K / WUBU_QK_K)];
+        uint64_t s = seed ^ 0x243f6a8885a308d3ull;
+        if (s == 0u) s = 0x13198a2e03707344ull;
+        for (size_t i = 0; i < QV_M * QV_K; i++) qv_w[i] = ksc_uniform(&s, -1.0f, 1.0f);
+        for (size_t i = 0; i < QV_K; i++) qv_x[i] = ksc_uniform(&s, -1.0f, 1.0f);
+        if (wubu_kquantize_q4_k(qv_w, qv_q4, QV_M * QV_K) != WUBU_KQ_OK) fails++;
+        if (wubu_kpack_q4_k_vnni4(qv_q4, qv_vn, QV_M * QV_K) != WUBU_KQ_OK) fails++;
+        if (wubu_kpack_q4_k_vnni4(qv_q4, qv_vn, 17u) != WUBU_KQ_ERR_INVALID) fails++;
+        if (wubu_kpack_q4_k_vnni4(NULL, qv_vn, QV_K) != WUBU_KQ_ERR_INVALID) fails++;
+        if (wubu_kdequantize_q4_k(qv_q4, qv_deq, QV_M * QV_K) != WUBU_KQ_OK) fails++;
+        double qv_mirror[QV_M];
+        for (size_t r = 0; r < QV_M; r++) {
+            /* Exact mirror of the 8-bit per-32-block activation quantizer. */
+            double macc = 0.0;
+            for (size_t blk = 0; blk < QV_K / WUBU_QK32; blk++) {
+                const float *xp = qv_x + blk * WUBU_QK32;
+                float amax = 0.0f;
+                for (size_t i = 0; i < WUBU_QK32; i++)
+                    if (fabsf(xp[i]) > amax) amax = fabsf(xp[i]);
+                double dx = (amax > 0.0f) ? (double)(amax / 127.0f) : 0.0;
+                for (size_t i = 0; i < WUBU_QK32; i++) {
+                    long q = (amax > 0.0f) ? lrintf(xp[i] * (127.0f / amax)) : 0;
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    macc += (double)qv_deq[r * QV_K + blk * WUBU_QK32 + i] *
+                            ((double)q * dx);
+                }
+            }
+            qv_mirror[r] = macc;
+        }
+        if (wubu_kmatvec_q4_k_vnni4(qv_vn, qv_x, qv_y, QV_M, QV_K, false) != 0)
+            fails++;
+        for (size_t r = 0; r < QV_M; r++) {
+            if (!ksc_ok(qv_y[r], qv_mirror[r], 1e-4)) fails++;
+        }
+        /* Non-negative inputs avoid dot-product cancellation, so the 8-bit
+         * activation quantization must stay within the 2% error budget. */
+        for (size_t i = 0; i < QV_M * QV_K; i++) qv_w[i] = ksc_uniform(&s, 0.5f, 1.5f);
+        for (size_t i = 0; i < QV_K; i++) qv_x[i] = ksc_uniform(&s, 0.5f, 1.5f);
+        if (wubu_kquantize_q4_k(qv_w, qv_q4, QV_M * QV_K) != WUBU_KQ_OK) fails++;
+        if (wubu_kpack_q4_k_vnni4(qv_q4, qv_vn, QV_M * QV_K) != WUBU_KQ_OK) fails++;
+        if (wubu_kdequantize_q4_k(qv_q4, qv_deq, QV_M * QV_K) != WUBU_KQ_OK) fails++;
+        if (wubu_kmatvec_q4_k_vnni4(qv_vn, qv_x, qv_y, QV_M, QV_K, false) != 0)
+            fails++;
+        for (size_t r = 0; r < QV_M; r++) {
+            double acc = 0.0;
+            for (size_t i = 0; i < QV_K; i++)
+                acc += (double)qv_deq[r * QV_K + i] * (double)qv_x[i];
+            if (fabs((double)qv_y[r] - acc) > 2e-2 * fabs(acc) + 1e-4) fails++;
+        }
+        WuBuBlockQ4KVnni4 qv_nan = qv_vn[0];
+        memset(&qv_nan, 0, sizeof(qv_nan));
+        qv_nan.sd[0] = NAN;
+        (void)qv_nan;
+        float qv_nanx[QV_K];
+        for (size_t i = 0; i < QV_K; i++) qv_nanx[i] = qv_x[i];
+        qv_nanx[3] = NAN;
+        if (!isfinite(wubu_kdot_q4_k_vnni4(qv_vn, qv_nanx, QV_K))) fails++;
+
+        /* Structured counters: every recorded call increments the slot. */
+        WuBuKernelOpCounters snap[WUBU_KOP_COUNT];
+        wubu_kernel_counters_reset();
+        (void)wubu_kdot_f32(qv_x, qv_x, QV_K);
+        for (size_t i = 0; i < QV_K; i++) qv_acc[i] = qv_x[i];
+        (void)wubu_kaxpy_f32(0.5f, qv_x, qv_acc, QV_K);
+        (void)wubu_knorm2_f32(qv_x, QV_K);
+        (void)wubu_kdot_axpy_norm_f32(0.5f, qv_x, qv_x, qv_x, qv_acc, QV_K,
+                                      NULL, NULL);
+        (void)wubu_kernel_counters_snapshot(snap, WUBU_KOP_COUNT);
+        if (snap[WUBU_KOP_DOT].calls == 0u || snap[WUBU_KOP_AXPY].calls == 0u ||
+            snap[WUBU_KOP_NORM2].calls == 0u ||
+            snap[WUBU_KOP_DOT_AXPY_NORM].calls == 0u) fails++;
+
+        /* CRC-protected self-describing state roundtrip + corruption reject. */
+        uint8_t state_a[1024], state_b[1024], state_bad[1024];
+        size_t state_sz = wubu_kernel_state_size();
+        if (state_sz == 0u || state_sz > sizeof(state_a)) fails++;
+        float replay_a = wubu_kdot_f32(qv_x, qv_x, QV_K);
+        if (wubu_kernel_state_serialize(state_a, state_sz) != state_sz) fails++;
+        memcpy(state_bad, state_a, state_sz);
+        state_bad[state_sz - 1u] ^= 0x01u;
+        if (wubu_kernel_state_deserialize(state_bad, state_sz) != -2) fails++;
+        if (wubu_kernel_state_deserialize(state_a, state_sz - 1u) != -1) fails++;
+        wubu_kernel_counters_reset();
+        if (wubu_kernel_state_deserialize(state_a, state_sz) != 0) fails++;
+        if (wubu_kernel_state_serialize(state_b, state_sz) != state_sz) fails++;
+        if (memcmp(state_a, state_b, state_sz) != 0) fails++;
+        /* Replay the identical input after reload: bit-exact result. */
+        float replay_b = wubu_kdot_f32(qv_x, qv_x, QV_K);
+        if (memcmp(&replay_a, &replay_b, sizeof(float)) != 0) fails++;
+
+        /* Threshold config: validation, CLI override, fingerprint roundtrip. */
+        WuBuKernelConfig cfg, bad_cfg;
+        wubu_kernel_config_get(&cfg);
+        uint64_t fp0 = wubu_kernel_config_fingerprint();
+        bad_cfg = cfg;
+        bad_cfg.eps_floor = 0.0f;
+        if (wubu_kernel_config_validate(&bad_cfg, NULL, 0) == 0) fails++;
+        if (wubu_kernel_config_set(&bad_cfg) == 0) fails++;
+        if (wubu_kernel_config_parse_cli("--kernel-eps-floor=1e-4") != 0) fails++;
+        if (wubu_kernel_config_fingerprint() == fp0) fails++;
+        if (wubu_kernel_config_parse_cli("--kernel-eps-floor=2.0") == 0) fails++;
+        if (wubu_kernel_config_parse_cli("--kernel-bogus=1") == 0) fails++;
+        if (wubu_kernel_config_set(&cfg) != 0) fails++;
+        if (wubu_kernel_config_fingerprint() != fp0) fails++;
+        if (wubu_kernel_config_validate(&cfg, NULL, 0) != 0) fails++;
     }
 
     /* --- 10,000 extreme-scale randomized quantization rounds -------------- */
