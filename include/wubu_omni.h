@@ -280,8 +280,9 @@ typedef struct {
     uint32_t header_h;        /* top header strip height (default 16)       */
     uint32_t peak_bar_w;      /* right peak-amplitude sidebar width         */
     uint32_t chroma_h;        /* bottom chroma strip height (0 = pure spec) */
-    uint32_t gl_iters;        /* optional Griffin-Lim polish iterations     */
+    uint32_t gl_iters;        /* optional Griffin-Lim polish iterations         */
     float    db_span;         /* magnitude dynamic range in dB (140.0f)     */
+    double   min_roundtrip_snr_db; /* end-to-end decode SNR gate (>= 0 dB)  */
 } WuBuZephyrCfg;
 
 typedef struct {
@@ -324,6 +325,51 @@ int  wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
 /* Compute waveform SNR in dB between reference and reconstructed audio. */
 double wubu_zephyr_snr_db(const float *ref, const float *rec, size_t n);
 
+/* GAP-0756: One STFT codec contract shared by encode/decode and phase loss.
+ * It records the exact frame-time alignment, validates Hann COLA/NOLA windows
+ * (sum_m w(n-mH)=1, sum_m w(n-mH)^2>0), and carries the end-to-end roundtrip
+ * SNR gate.  A lossless float STFT/ISTFT reconstructs at >138 dB (stft-rs);
+ * this quantized RGB container is gated honestly by min_roundtrip_snr_db. */
+typedef struct {
+    uint32_t n_fft;
+    uint32_t hop;
+    uint32_t frames;
+    uint32_t bins;
+    uint32_t res;
+    uint32_t header_h;
+    uint32_t chroma_h;
+    uint32_t peak_bar_w;
+    uint32_t active_w;
+    uint32_t active_h;
+    uint32_t active_pixels;
+    int32_t  first_frame_start; /* sample index of frame 0 start (= -hop)    */
+    double   cola_sum;          /* max |sum_m w(n - m*hop) - 1|              */
+    double   nola_min;          /* min_n sum_m w(n - m*hop)^2                */
+    double   min_roundtrip_snr_db;
+    bool     cola_ok;
+    bool     nola_ok;
+    bool     valid;
+} WuBuZephyrCodecContract;
+
+int  wubu_zephyr_codec_contract_init(const WuBuZephyrCfg *cfg,
+                                     WuBuZephyrCodecContract *out);
+int  wubu_zephyr_codec_roundtrip_gate(const WuBuZephyrCodecContract *contract,
+                                      const float *ref, const float *rec,
+                                      size_t n, double *snr_out);
+
+/* Caller-provided 64-byte aligned bounded scratch for encode/decode.  Both
+ * directions share one layout; zero heap traffic per call when supplied. */
+size_t wubu_zephyr_codec_scratch_bytes(const WuBuZephyrCfg *cfg);
+int  wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
+                                    const float *samples, size_t n_samples,
+                                    uint8_t *rgb_out,
+                                    void *scratch, size_t scratch_bytes);
+int  wubu_zephyr_decode_rgb_scratch(const WuBuZephyrCfg *cfg,
+                                    const uint8_t *rgb,
+                                    float *samples_out, size_t n_out,
+                                    size_t *out_written,
+                                    void *scratch, size_t scratch_bytes);
+
 /* OMNI-032: Circular unit-circle (sin phi, cos phi) phase-consistent loss +
  * analytical gradient on predicted RGB float pixels in [0, 1] (or G/B in [-1, 1]).
  * Inputs: pred_rgb[N*3], tgt_rgb[N*3] normalized to [0, 1], optional pixel_mask[N]
@@ -347,6 +393,27 @@ double wubu_zephyr_phase_loss_grad(const WuBuZephyrPhaseLossCfg *cfg,
                                    const float *pred_rgb, const float *tgt_rgb,
                                    const uint8_t *pixel_mask, size_t n_pixels,
                                    float *d_pred_rgb);
+
+/* Packed 64-byte aligned tile scratch variant (bounded, zero per-call alloc).
+ * tile_grad validates the RGB tile geometry/time alignment against the codec
+ * contract before invoking the same packed loss/gradient kernel. */
+size_t wubu_zephyr_phase_loss_scratch_bytes(void);
+double wubu_zephyr_phase_loss_grad_scratch(const WuBuZephyrPhaseLossCfg *cfg,
+                                           const float *pred_rgb,
+                                           const float *tgt_rgb,
+                                           const uint8_t *pixel_mask,
+                                           size_t n_pixels,
+                                           float *d_pred_rgb,
+                                           void *scratch,
+                                           size_t scratch_bytes);
+double wubu_zephyr_phase_loss_tile_grad(const WuBuZephyrCodecContract *contract,
+                                        const WuBuZephyrPhaseLossCfg *cfg,
+                                        const float *pred_rgb,
+                                        const float *tgt_rgb,
+                                        const uint8_t *pixel_mask,
+                                        float *d_pred_rgb,
+                                        void *scratch,
+                                        size_t scratch_bytes);
 
 /* OMNI-033: Build pixel protection mask [res * res] where 0 = protected
  * (top 16px ZS header strip + right peak-amplitude sidebar) and 1 = active. */

@@ -1258,6 +1258,7 @@ void wubu_zephyr_default_cfg(WuBuZephyrCfg *cfg)
     cfg->chroma_h      = 0u;
     cfg->gl_iters      = 0u;
     cfg->db_span       = WUBU_ZEPHYR_DB_SPAN;
+    cfg->min_roundtrip_snr_db = 40.0;
 }
 
 void wubu_zephyr_microtile_cfg(WuBuZephyrCfg *cfg, uint32_t sample_rate,
@@ -1278,6 +1279,7 @@ void wubu_zephyr_microtile_cfg(WuBuZephyrCfg *cfg, uint32_t sample_rate,
     cfg->chroma_h      = 0u;
     cfg->gl_iters      = 0u;
     cfg->db_span       = WUBU_ZEPHYR_DB_SPAN;
+    cfg->min_roundtrip_snr_db = 40.0;
 }
 
 /* Scalar O(n^2) DFT fallback for non-power-of-two transforms. */
