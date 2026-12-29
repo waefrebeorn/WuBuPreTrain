@@ -4867,10 +4867,10 @@ gate_V() {
       ok=0
     elif ! python3 scripts/wubu_live_eval_gate.py --report "$dir/sniff.json" \
          --syc-max-drop-pp "$CFG_GATE_V_SYC_MAX_DROP_PP" \
-         --procedural-baseline-acc-pct "$CFG_GATE_V_PROCEDURAL_BASELINE_ACC_PCT" \
+         --procedural-min-acc-pct "$CFG_GATE_V_PROCEDURAL_MIN_ACC_PCT" \
          --procedural-max-gap-pp "$CFG_GATE_V_PROCEDURAL_MAX_GAP_PP" \
          --procedural-min-items "$CFG_GATE_V_PROCEDURAL_MIN_ITEMS" \
-         --meta-baseline-acc-pct "$CFG_GATE_V_META_BASELINE_ACC_PCT" \
+         --meta-min-acc-pct "$CFG_GATE_V_META_MIN_ACC_PCT" \
          --meta-min-per-family "$CFG_GATE_V_META_MIN_PER_FAMILY" \
          --rebuttal-alpha "$CFG_GATE_V_REBUTTAL_ALPHA" \
          --out "$dir/gate_v.json" >"$dir/gate_v.log" 2>&1; then
