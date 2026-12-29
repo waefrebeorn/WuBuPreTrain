@@ -8117,6 +8117,7 @@ typedef struct {
     float              **worker_scratch;
     size_t              *worker_scratch_cap;
     double               mtp_weight;
+    int                  accum_steps;   /* async full-step micro-batch accumulation inside one launch */
 } HiveTrainCtx;
 
 static void hive_model_worker(int worker_rank,
@@ -8150,6 +8151,49 @@ static void hive_model_worker(int worker_rank,
                                           sbuf, scap);
         if (bn2 > max_bn2) max_bn2 = bn2;
         count++;
+    }
+
+    if (worker_rank >= 0 && worker_rank < 64) ctx->max_bn2_per_worker[worker_rank] = max_bn2;
+    *local_loss_out    = loss_sum;
+    *local_samples_out = count;
+}
+
+/* Full macro-step gradient worker: accumulates all micro-batches in one launch so
+ * the optimizer update for the previous step can overlap worker computation. */
+static void hive_model_worker_accum(int worker_rank,
+                                    int active_workers,
+                                    void *shared_ctx,
+                                    double *local_grad,
+                                    size_t n_params,
+                                    double *local_loss_out,
+                                    size_t *local_samples_out)
+{
+    (void)n_params;
+    HiveTrainCtx *ctx = (HiveTrainCtx *)shared_ctx;
+    const size_t T = wubu_effective_byte_window(&ctx->model->cfg);
+    const size_t max_off = ctx->train_len - T - 1u;
+    const int micro = (ctx->accum_steps > 1) ? ctx->accum_steps : 1;
+
+    double loss_sum = 0.0;
+    double max_bn2 = 0.0;
+    size_t count = 0;
+
+    for (int ga = 0; ga < micro; ga++) {
+        for (int b = worker_rank; b < ctx->batch_size; b += active_workers) {
+            uint64_t s = ctx->step_seed ^ ((uint64_t)(ga * ctx->batch_size + b + 1) * 0x9E3779B97F4A7C15ULL);
+            size_t off = (max_off > 0) ? (size_t)(rng_next(&s) % max_off) : 0;
+            if (ctx->train_data[off] == 0x1eu && off + 1u < max_off) off++;
+            double bn2 = 0.0;
+            float **sbuf = (ctx->worker_scratch && worker_rank >= 0 && worker_rank < 64) ? &ctx->worker_scratch[worker_rank] : NULL;
+            size_t *scap = (ctx->worker_scratch_cap && worker_rank >= 0 && worker_rank < 64) ? &ctx->worker_scratch_cap[worker_rank] : NULL;
+            loss_sum += wubu_seq_distill_grad(ctx->model,
+                                              ctx->train_data + off,
+                                              T, ctx->active_loops,
+                                              local_grad, &bn2, ctx->mtp_weight,
+                                              sbuf, scap);
+            if (bn2 > max_bn2) max_bn2 = bn2;
+            count++;
+        }
     }
 
     if (worker_rank >= 0 && worker_rank < 64) ctx->max_bn2_per_worker[worker_rank] = max_bn2;
@@ -8934,58 +8978,166 @@ int wubu_train(WuBuModel *m,
     uint64_t loss_ema_steps = 0u;
     double spike_lr_mult = 1.0;
 
+    const bool async_step = (tcfg->async_step != 0);
+    double pending_loss = 0.0;
+    uint32_t pending_active_loops = 1u;
+    float *async_stash = NULL;
+    WuBuModel async_snap;
+    memset(&async_snap, 0, sizeof(async_snap));
+
+    if (async_step) {
+        printf("[WuBu ASYNC] bounded one-step delayed gradient pipeline (delay=1) enabled\n");
+        fflush(stdout);
+        async_stash = (float *)malloc(m->n_params * sizeof(float));
+        if (!async_stash) {
+            if (dh_active) wubu_dist_hive_destroy(&dh);
+            free(accum_grad);
+            wubu_compute_hive_destroy(&hive);
+            free(last_good_params);
+            return -1;
+        }
+        /* Prologue: gradient at step 0 before any update is applied. */
+        const uint64_t seed0 = rng_next(&rng) ^ (m->step + 1u);
+        pending_active_loops = sample_active_loops(m, tcfg->stoch_loops, seed0);
+        double eff_mtp0 = (double)m->cfg.mtp_weight;
+        if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
+            int ws = tcfg->mtp_warmup_steps;
+            double frac = (1 >= ws) ? 1.0 : (double)1 / (double)ws;
+            eff_mtp0 *= frac;
+        }
+        HiveTrainCtx hctx0;
+        memset(&hctx0, 0, sizeof(hctx0));
+        hctx0.model = m;
+        hctx0.train_data = train_data;
+        hctx0.train_len = train_len;
+        hctx0.batch_size = batch;
+        hctx0.batch_offset = 0;
+        hctx0.step_seed = seed0;
+        hctx0.active_loops = pending_active_loops;
+        hctx0.worker_scratch = worker_scratch;
+        hctx0.worker_scratch_cap = worker_scratch_cap;
+        hctx0.mtp_weight = eff_mtp0;
+        hctx0.accum_steps = grad_accum;
+        if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &hctx0) != 0 ||
+            wubu_compute_hive_wait(&hive, &pending_loss) != 0) {
+            if (dh_active) wubu_dist_hive_destroy(&dh);
+            free(async_stash);
+            free(accum_grad);
+            wubu_compute_hive_destroy(&hive);
+            free(last_good_params);
+            for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+            return -1;
+        }
+        for (int w = 0; w < workers; w++) {
+            if (hctx0.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx0.max_bn2_per_worker[w];
+            if (hctx0.max_bn2_per_worker[w] > 1.0) {
+                escaped_alarms++;
+                fprintf(stderr, "ALARM[escaped-ball]: step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                        (unsigned long long)(m->step + 1u), w, hctx0.max_bn2_per_worker[w]);
+            }
+        }
+        memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
+    }
+
     for (int s = 0; s < tcfg->steps; s++) {
         if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
-        const uint64_t step_seed = rng_next(&rng) ^ (m->step + 1u);
-        const uint32_t active_loops = sample_active_loops(m, tcfg->stoch_loops, step_seed);
-        double eff_mtp_w = (double)m->cfg.mtp_weight;
-        if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
-            int ws = tcfg->mtp_warmup_steps;
-            double frac = (s + 1 >= ws) ? 1.0 : (double)(s + 1) / (double)ws;
-            eff_mtp_w *= frac;
-        }
-        memset(accum_grad, 0, m->n_params * sizeof(double));
-        double step_loss = 0.0;
+        HiveTrainCtx async_hctx;
+        memset(&async_hctx, 0, sizeof(async_hctx));
+        bool async_next_launched = false;
+        uint32_t next_active_loops = 1u;
+        double step_loss = pending_loss;
+        uint32_t active_loops = pending_active_loops;
 
-        for (int ga = 0; ga < grad_accum; ga++) {
-            HiveTrainCtx hctx;
-            memset(&hctx, 0, sizeof(hctx));
-            hctx.model      = m;
-            hctx.train_data = train_data;
-            hctx.train_len  = train_len;
-            hctx.batch_size = batch;
-            hctx.batch_offset = ga * batch;
-            hctx.step_seed  = step_seed;
-            hctx.active_loops = active_loops;
-            hctx.worker_scratch     = worker_scratch;
-            hctx.worker_scratch_cap = worker_scratch_cap;
-            hctx.mtp_weight = eff_mtp_w;
-
-            double micro_loss = 0.0;
-            if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
-                if (dh_active) wubu_dist_hive_destroy(&dh);
-                free(accum_grad);
-                wubu_compute_hive_destroy(&hive);
-                free(last_good_params);
-                for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-                return -1;
-            }
-            for (int w = 0; w < workers; w++) {
-                if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
-                if (hctx.max_bn2_per_worker[w] > 1.0) {
-                    escaped_alarms++;
-                    fprintf(stderr, "ALARM[escaped-ball]: step=%llu worker=%d max_bn2=%.6f > 1.0\n",
-                            (unsigned long long)(m->step + 1u), w, hctx.max_bn2_per_worker[w]);
+        if (async_step) {
+            /* Launch gradient for step s+1 on a weight snapshot while the pending
+             * step-s update (gradient delayed by one step) runs on the optimizer. */
+            if (s + 1 < tcfg->steps) {
+                uint64_t next_seed = rng_next(&rng) ^ (m->step + 2u);
+                next_active_loops = sample_active_loops(m, tcfg->stoch_loops, next_seed);
+                double next_mtp_w = (double)m->cfg.mtp_weight;
+                if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
+                    int ws = tcfg->mtp_warmup_steps;
+                    double frac = (s + 2 >= ws) ? 1.0 : (double)(s + 2) / (double)ws;
+                    next_mtp_w *= frac;
                 }
+                memcpy(async_stash, m->params, m->n_params * sizeof(float));
+                async_snap = *m;
+                async_snap.params = async_stash;
+                async_hctx.model                 = &async_snap;
+                async_hctx.train_data            = train_data;
+                async_hctx.train_len             = train_len;
+                async_hctx.batch_size            = batch;
+                async_hctx.batch_offset          = 0;
+                async_hctx.step_seed             = next_seed;
+                async_hctx.active_loops          = next_active_loops;
+                async_hctx.worker_scratch        = worker_scratch;
+                async_hctx.worker_scratch_cap    = worker_scratch_cap;
+                async_hctx.mtp_weight            = next_mtp_w;
+                async_hctx.accum_steps           = grad_accum;
+                if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &async_hctx) != 0) {
+                    if (dh_active) wubu_dist_hive_destroy(&dh);
+                    free(async_stash);
+                    free(accum_grad);
+                    wubu_compute_hive_destroy(&hive);
+                    free(last_good_params);
+                    for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                    return -1;
+                }
+                async_next_launched = true;
             }
-            for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
-            step_loss += micro_loss;
+        } else {
+            const uint64_t step_seed = rng_next(&rng) ^ (m->step + 1u);
+            active_loops = sample_active_loops(m, tcfg->stoch_loops, step_seed);
+            double eff_mtp_w = (double)m->cfg.mtp_weight;
+            if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
+                int ws = tcfg->mtp_warmup_steps;
+                double frac = (s + 1 >= ws) ? 1.0 : (double)(s + 1) / (double)ws;
+                eff_mtp_w *= frac;
+            }
+            memset(accum_grad, 0, m->n_params * sizeof(double));
+            step_loss = 0.0;
+
+            for (int ga = 0; ga < grad_accum; ga++) {
+                HiveTrainCtx hctx;
+                memset(&hctx, 0, sizeof(hctx));
+                hctx.model      = m;
+                hctx.train_data = train_data;
+                hctx.train_len  = train_len;
+                hctx.batch_size = batch;
+                hctx.batch_offset = ga * batch;
+                hctx.step_seed  = step_seed;
+                hctx.active_loops = active_loops;
+                hctx.worker_scratch     = worker_scratch;
+                hctx.worker_scratch_cap = worker_scratch_cap;
+                hctx.mtp_weight = eff_mtp_w;
+
+                double micro_loss = 0.0;
+                if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
+                    if (dh_active) wubu_dist_hive_destroy(&dh);
+                    free(async_stash);
+                    free(accum_grad);
+                    wubu_compute_hive_destroy(&hive);
+                    free(last_good_params);
+                    for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                    return -1;
+                }
+                for (int w = 0; w < workers; w++) {
+                    if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+                    if (hctx.max_bn2_per_worker[w] > 1.0) {
+                        escaped_alarms++;
+                        fprintf(stderr, "ALARM[escaped-ball]: step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                                (unsigned long long)(m->step + 1u), w, hctx.max_bn2_per_worker[w]);
+                    }
+                }
+                for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
+                step_loss += micro_loss;
+            }
+            const double inv_ga = 1.0 / (double)grad_accum;
+            for (size_t i = 0; i < m->n_params; i++) accum_grad[i] *= inv_ga;
+            step_loss *= inv_ga;
         }
-        const double inv_ga = 1.0 / (double)grad_accum;
-        for (size_t i = 0; i < m->n_params; i++) accum_grad[i] *= inv_ga;
-        step_loss *= inv_ga;
 
         if (dh_active) {
             wubu_dist_hive_allreduce_f64(&dh, accum_grad, m->n_params, true);
@@ -9086,6 +9238,31 @@ int wubu_train(WuBuModel *m,
                 if (tcfg->live_probes && s > 0) print_live_probe(m);
             }
         }
+
+        if (async_step && async_next_launched) {
+            double next_loss = 0.0;
+            if (wubu_compute_hive_wait(&hive, &next_loss) != 0) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(async_stash);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                free(last_good_params);
+                for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                return -1;
+            }
+            for (int w = 0; w < workers; w++) {
+                if (async_hctx.max_bn2_per_worker[w] > global_max_bn2)
+                    global_max_bn2 = async_hctx.max_bn2_per_worker[w];
+                if (async_hctx.max_bn2_per_worker[w] > 1.0) {
+                    escaped_alarms++;
+                    fprintf(stderr, "ALARM[escaped-ball]: step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                            (unsigned long long)(m->step + 1u), w, async_hctx.max_bn2_per_worker[w]);
+                }
+            }
+            memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
+            pending_loss = next_loss;
+            pending_active_loops = next_active_loops;
+        }
     }
 
     if (val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
@@ -9131,6 +9308,7 @@ int wubu_train(WuBuModel *m,
 
     free(last_good_params);
     if (dh_active) wubu_dist_hive_destroy(&dh);
+    free(async_stash);
     free(accum_grad);
     wubu_compute_hive_destroy(&hive);
     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
@@ -9242,11 +9420,78 @@ int wubu_train_stream(WuBuModel *m,
     bool stopped_by_sig = false;
     g_wubu_stop_requested = 0;
 
+    const bool async_step = (tcfg->async_step != 0);
+    double pending_loss = 0.0;
+    uint32_t pending_active_loops = 1u;
+    float *async_stash = NULL;
+    WuBuModel async_snap;
+    memset(&async_snap, 0, sizeof(async_snap));
+
+    if (async_step) {
+        printf("[WuBu ASYNC] bounded one-step delayed gradient pipeline (delay=1) enabled\n");
+        fflush(stdout);
+        async_stash = (float *)malloc(m->n_params * sizeof(float));
+        if (!async_stash) {
+            if (dh_active) wubu_dist_hive_destroy(&dh);
+            free(accum_grad);
+            wubu_compute_hive_destroy(&hive);
+            free(ring);
+            return -1;
+        }
+        const uint64_t seed0 = rng_next(&rng) ^ (m->step + 1u);
+        pending_active_loops = sample_active_loops(m, tcfg->stoch_loops, seed0);
+        double eff_mtp0 = (double)m->cfg.mtp_weight;
+        if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
+            int ws = tcfg->mtp_warmup_steps;
+            double frac = (1 >= ws) ? 1.0 : (double)1 / (double)ws;
+            eff_mtp0 *= frac;
+        }
+        HiveTrainCtx hctx0;
+        memset(&hctx0, 0, sizeof(hctx0));
+        hctx0.model = m;
+        hctx0.train_data = ring;
+        hctx0.train_len = fill;
+        hctx0.batch_size = batch;
+        hctx0.batch_offset = 0;
+        hctx0.step_seed = seed0;
+        hctx0.active_loops = pending_active_loops;
+        hctx0.worker_scratch = worker_scratch;
+        hctx0.worker_scratch_cap = worker_scratch_cap;
+        hctx0.mtp_weight = eff_mtp0;
+        hctx0.accum_steps = grad_accum;
+        if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &hctx0) != 0 ||
+            wubu_compute_hive_wait(&hive, &pending_loss) != 0) {
+            if (dh_active) wubu_dist_hive_destroy(&dh);
+            free(async_stash);
+            free(accum_grad);
+            wubu_compute_hive_destroy(&hive);
+            for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+            free(ring);
+            return -1;
+        }
+        for (int w = 0; w < workers; w++) {
+            if (hctx0.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx0.max_bn2_per_worker[w];
+            if (hctx0.max_bn2_per_worker[w] > 1.0) {
+                escaped_alarms++;
+                fprintf(stderr, "ALARM[escaped-ball]: stream step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                        (unsigned long long)(m->step + 1u), w, hctx0.max_bn2_per_worker[w]);
+            }
+        }
+        memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
+    }
+
     for (int s = 0; s < tcfg->steps; s++) {
         if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
-        if (s > 0 && !eof_hit) {
+        HiveTrainCtx async_hctx;
+        memset(&async_hctx, 0, sizeof(async_hctx));
+        bool async_next_launched = false;
+        uint32_t next_active_loops = 1u;
+        double step_loss = pending_loss;
+        uint32_t active_loops = pending_active_loops;
+
+        if (!async_step && s > 0 && !eof_hit) {
             size_t want = pull_per_step;
             if (want > ring_bytes) want = ring_bytes;
             size_t got_total = 0;
@@ -9265,54 +9510,111 @@ int wubu_train_stream(WuBuModel *m,
             }
         }
 
-        const uint64_t step_seed = rng_next(&rng) ^ (m->step + 1u);
-        const uint32_t active_loops = sample_active_loops(m, tcfg->stoch_loops, step_seed);
-        double eff_mtp_w = (double)m->cfg.mtp_weight;
-        if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
-            int ws = tcfg->mtp_warmup_steps;
-            double frac = (s + 1 >= ws) ? 1.0 : (double)(s + 1) / (double)ws;
-            eff_mtp_w *= frac;
-        }
-        memset(accum_grad, 0, m->n_params * sizeof(double));
-        double step_loss = 0.0;
-
-        for (int ga = 0; ga < grad_accum; ga++) {
-            HiveTrainCtx hctx;
-            memset(&hctx, 0, sizeof(hctx));
-            hctx.model      = m;
-            hctx.train_data = ring;
-            hctx.train_len  = fill;
-            hctx.batch_size = batch;
-            hctx.batch_offset = ga * batch;
-            hctx.step_seed  = step_seed;
-            hctx.active_loops = active_loops;
-            hctx.worker_scratch     = worker_scratch;
-            hctx.worker_scratch_cap = worker_scratch_cap;
-            hctx.mtp_weight = eff_mtp_w;
-
-            double micro_loss = 0.0;
-            if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
-                if (dh_active) wubu_dist_hive_destroy(&dh);
-                free(accum_grad);
-                wubu_compute_hive_destroy(&hive);
-                for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-                free(ring);
-                return -1;
-            }
-            for (int w = 0; w < workers; w++) {
-                if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
-                if (hctx.max_bn2_per_worker[w] > 1.0) {
-                    escaped_alarms++;
-                    fprintf(stderr, "ALARM[escaped-ball]: stream step=%llu worker=%d max_bn2=%.6f > 1.0\n",
-                            (unsigned long long)(m->step + 1u), w, hctx.max_bn2_per_worker[w]);
+        if (async_step) {
+            if (s + 1 < tcfg->steps) {
+                /* Refill the ring for the next step before launching its gradient. */
+                if (!eof_hit) {
+                    size_t want = pull_per_step;
+                    if (want > ring_bytes) want = ring_bytes;
+                    size_t got_total = 0;
+                    while (got_total < want) {
+                        size_t chunk = ring_bytes - write_pos;
+                        if (chunk > want - got_total) chunk = want - got_total;
+                        size_t n = fread(ring + write_pos, 1, chunk, stream_in);
+                        if (n == 0) { eof_hit = true; break; }
+                        write_pos = (write_pos + n) % ring_bytes;
+                        if (fill < ring_bytes) {
+                            fill += n;
+                            if (fill > ring_bytes) fill = ring_bytes;
+                        }
+                        got_total += n;
+                        total_stream_bytes += (uint64_t)n;
+                    }
                 }
+                uint64_t next_seed = rng_next(&rng) ^ (m->step + 2u);
+                next_active_loops = sample_active_loops(m, tcfg->stoch_loops, next_seed);
+                double next_mtp_w = (double)m->cfg.mtp_weight;
+                if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
+                    int ws = tcfg->mtp_warmup_steps;
+                    double frac = (s + 2 >= ws) ? 1.0 : (double)(s + 2) / (double)ws;
+                    next_mtp_w *= frac;
+                }
+                memcpy(async_stash, m->params, m->n_params * sizeof(float));
+                async_snap = *m;
+                async_snap.params = async_stash;
+                async_hctx.model                 = &async_snap;
+                async_hctx.train_data            = ring;
+                async_hctx.train_len             = fill;
+                async_hctx.batch_size            = batch;
+                async_hctx.batch_offset          = 0;
+                async_hctx.step_seed             = next_seed;
+                async_hctx.active_loops          = next_active_loops;
+                async_hctx.worker_scratch        = worker_scratch;
+                async_hctx.worker_scratch_cap    = worker_scratch_cap;
+                async_hctx.mtp_weight            = next_mtp_w;
+                async_hctx.accum_steps           = grad_accum;
+                if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &async_hctx) != 0) {
+                    if (dh_active) wubu_dist_hive_destroy(&dh);
+                    free(async_stash);
+                    free(accum_grad);
+                    wubu_compute_hive_destroy(&hive);
+                    for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                    free(ring);
+                    return -1;
+                }
+                async_next_launched = true;
             }
-            for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
-            step_loss += micro_loss;
+        } else {
+            const uint64_t step_seed = rng_next(&rng) ^ (m->step + 1u);
+            active_loops = sample_active_loops(m, tcfg->stoch_loops, step_seed);
+            double eff_mtp_w = (double)m->cfg.mtp_weight;
+            if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
+                int ws = tcfg->mtp_warmup_steps;
+                double frac = (s + 1 >= ws) ? 1.0 : (double)(s + 1) / (double)ws;
+                eff_mtp_w *= frac;
+            }
+            memset(accum_grad, 0, m->n_params * sizeof(double));
+            step_loss = 0.0;
+
+            for (int ga = 0; ga < grad_accum; ga++) {
+                HiveTrainCtx hctx;
+                memset(&hctx, 0, sizeof(hctx));
+                hctx.model      = m;
+                hctx.train_data = ring;
+                hctx.train_len  = fill;
+                hctx.batch_size = batch;
+                hctx.batch_offset = ga * batch;
+                hctx.step_seed  = step_seed;
+                hctx.active_loops = active_loops;
+                hctx.worker_scratch     = worker_scratch;
+                hctx.worker_scratch_cap = worker_scratch_cap;
+                hctx.mtp_weight = eff_mtp_w;
+
+                double micro_loss = 0.0;
+                if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
+                    if (dh_active) wubu_dist_hive_destroy(&dh);
+                    free(async_stash);
+                    free(accum_grad);
+                    wubu_compute_hive_destroy(&hive);
+                    for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                    free(ring);
+                    return -1;
+                }
+                for (int w = 0; w < workers; w++) {
+                    if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+                    if (hctx.max_bn2_per_worker[w] > 1.0) {
+                        escaped_alarms++;
+                        fprintf(stderr, "ALARM[escaped-ball]: stream step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                                (unsigned long long)(m->step + 1u), w, hctx.max_bn2_per_worker[w]);
+                    }
+                }
+                for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
+                step_loss += micro_loss;
+            }
+            const double inv_ga = 1.0 / (double)grad_accum;
+            for (size_t i = 0; i < m->n_params; i++) accum_grad[i] *= inv_ga;
+            step_loss *= inv_ga;
         }
-        const double inv_ga = 1.0 / (double)grad_accum;
-        for (size_t i = 0; i < m->n_params; i++) accum_grad[i] *= inv_ga;
-        step_loss *= inv_ga;
 
         if (dh_active) {
             wubu_dist_hive_allreduce_f64(&dh, accum_grad, m->n_params, true);
@@ -9367,6 +9669,31 @@ int wubu_train_stream(WuBuModel *m,
                 if (tcfg->live_probes && s > 0) print_live_probe(m);
             }
         }
+
+        if (async_step && async_next_launched) {
+            double next_loss = 0.0;
+            if (wubu_compute_hive_wait(&hive, &next_loss) != 0) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(async_stash);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                free(ring);
+                return -1;
+            }
+            for (int w = 0; w < workers; w++) {
+                if (async_hctx.max_bn2_per_worker[w] > global_max_bn2)
+                    global_max_bn2 = async_hctx.max_bn2_per_worker[w];
+                if (async_hctx.max_bn2_per_worker[w] > 1.0) {
+                    escaped_alarms++;
+                    fprintf(stderr, "ALARM[escaped-ball]: stream step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                            (unsigned long long)(m->step + 1u), w, async_hctx.max_bn2_per_worker[w]);
+                }
+            }
+            memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
+            pending_loss = next_loss;
+            pending_active_loops = next_active_loops;
+        }
     }
 
     /* W2500-1771: Time-budget/signal exit runs final eval + save BEFORE freeing hive */
@@ -9413,6 +9740,7 @@ int wubu_train_stream(WuBuModel *m,
     }
 
     if (dh_active) wubu_dist_hive_destroy(&dh);
+    free(async_stash);
     free(accum_grad);
     wubu_budget_release(rb, ring_bytes);
     wubu_compute_hive_destroy(&hive);
@@ -10708,13 +11036,12 @@ static void wubu_decode_queue_flush(WuBuDecodeMachine *dm)
         if (dm) { dm->queue_head = 0u; dm->queue_count = 0u; }
         return;
     }
-    while (dm->queue_count > 0u) {
+    while (dm->queue_count > 0u && !wubu_decode_stopped(dm)) {
         const uint8_t tok = dm->queue[dm->queue_head];
         dm->queue_head = (dm->queue_head + 1u) % WUBU_DECODE_QUEUE_CAP;
         dm->queue_count--;
         dm->emit_fn(tok, dm->emit_ctx);
         dm->emitted++;
-        if (wubu_stop_requested()) break;
     }
     if (dm->queue_count == 0u) dm->queue_head = 0u;
 }
@@ -14688,6 +15015,256 @@ static bool wubu_selftest_fuzz_corpus(const WuBuConfig *cfg)
     return ok;
 }
 
+/* Wave 05 lane 4: explicit boundary, extreme-scale and multi-seed differential
+ * coverage for the model gap cluster (GAP-0091/0092/0093/0094, GAP-0181/0182,
+ * GAP-0581/0582, GAP-0871/0872). These run on demand from the oracle self-test
+ * and never touch production state. */
+static bool wubu_selftest_boundary_corpus(const WuBuConfig *cfg)
+{
+    WuBuConfig c = *cfg;
+    c.max_gen = 8u;
+    WuBuModel m;
+    if (wubu_init(&m, &c, 0x51B0ULL) != 0) return false;
+    const size_t V = (size_t)m.cfg.vocab_size;
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    float *logits = (float *)calloc(V, sizeof(float));
+    bool ok = (grad != NULL && logits != NULL);
+    if (!ok) {
+        free(grad); free(logits);
+        wubu_free(&m);
+        return false;
+    }
+    uint8_t toks[65];
+    for (size_t i = 0u; i < sizeof(toks); i++) toks[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+
+    if (wubu_seq_forward_backward(NULL, toks, 4u, grad, NULL) != -1.0) ok = false;
+    if (wubu_seq_forward_backward(&m, NULL, 4u, grad, NULL) != -1.0) ok = false;
+    if (wubu_seq_forward_backward(&m, toks, 0u, grad, NULL) != -1.0) ok = false;
+    if (wubu_seq_forward_backward_loops(&m, toks, 0u, 1u, grad, NULL) != -1.0) ok = false;
+    if (wubu_seq_logits(&m, toks, 0u, 1u, logits) != -1) ok = false;
+    if (wubu_seq_forward_backward(&m, toks, (size_t)SIZE_MAX, grad, NULL) != -1.0) ok = false;
+    if (wubu_seq_forward_backward_loops(&m, toks, 4u, WUBU_MODEL_MAX_LOOPS + 1u, grad, NULL) != -1.0) ok = false;
+    if (wubu_seq_logits(&m, toks, 4u, WUBU_MODEL_MAX_LOOPS + 1u, logits) != -1) ok = false;
+
+    const size_t lens[] = { 1u, 2u, 3u, 5u, 7u, 13u, 17u, 31u, 64u };
+    for (size_t li = 0u; ok && li < sizeof(lens) / sizeof(lens[0]); li++) {
+        const size_t L = lens[li];
+        if (L > (size_t)m.cfg.ctx_len) continue;
+        double bn2 = 0.0;
+        double loss = wubu_seq_forward_backward(&m, toks, L, grad, &bn2);
+        if (!isfinite(loss) || loss < 0.0 || !isfinite(bn2) || bn2 >= 1.0) ok = false;
+        if (ok && !wubu_double_span_finite(grad, m.n_params)) ok = false;
+        bn2 = 0.0;
+        double lloss = wubu_seq_forward_backward_loops(&m, toks, L, 2u, grad, &bn2);
+        if (!isfinite(lloss) || lloss < 0.0 || !isfinite(bn2) || bn2 >= 1.0) ok = false;
+        int lrc = wubu_seq_logits(&m, toks, L, 2u, logits);
+        if (lrc != 0 || !wubu_float_span_finite(logits, V)) ok = false;
+    }
+
+    char buf[32];
+    memset(buf, 0, sizeof(buf));
+    uint32_t gen = 0u;
+    if (wubu_generate(&m, "", 0, 0.7, 0.9, 5ULL, buf, sizeof(buf), NULL) != 0) ok = false;
+    if (wubu_generate(&m, "A", 1, 0.7, 0.9, 5ULL, buf, sizeof(buf), NULL) != 0) ok = false;
+    if (wubu_generate(&m, "A", 9, 0.7, 0.9, 5ULL, buf, sizeof(buf), NULL) != -5) ok = false;
+    if (wubu_generate(&m, "A", 4, NAN, 0.9, 5ULL, buf, sizeof(buf), NULL) != -2) ok = false;
+    if (wubu_generate(&m, "A", 4, 0.7, INFINITY, 5ULL, buf, sizeof(buf), NULL) != -2) ok = false;
+    if (wubu_generate_stream(&m, "", 0u, 0.7, 0.9, 5ULL, NULL, NULL, &gen, NULL) != 0 || gen != 0u) ok = false;
+    if (wubu_generate_stream(&m, "A", 9u, 0.7, 0.9, 5ULL, NULL, NULL, &gen, NULL) != -5) ok = false;
+    if (wubu_generate_stream(&m, "A", 4u, 0.7, INFINITY, 5ULL, NULL, NULL, &gen, NULL) != -2) ok = false;
+    if (wubu_generate_speculative(&m, "A", 1, buf, sizeof(buf), NULL, NULL) != 0) ok = false;
+    if (wubu_generate_speculative(&m, "A", 9, buf, sizeof(buf), NULL, NULL) != -5) ok = false;
+
+    free(grad);
+    free(logits);
+    wubu_free(&m);
+    return ok;
+}
+
+static bool wubu_selftest_extreme_guards(const WuBuConfig *cfg)
+{
+    WuBuModel m;
+    if (wubu_init(&m, cfg, 0xE7E7ULL) != 0) return false;
+    const size_t V = (size_t)m.cfg.vocab_size;
+    uint8_t toks[8] = { 'e', 'x', 't', 'r', 'e', 'm', 'e', '!' };
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    float *logits = (float *)calloc(V, sizeof(float));
+    float *saved = (float *)malloc(m.n_params * sizeof(float));
+    bool ok = (grad != NULL && logits != NULL && saved != NULL);
+    if (ok) memcpy(saved, m.params, m.n_params * sizeof(float));
+
+    for (int trial = 0; ok && trial < 64; trial++) {
+        memcpy(m.params, saved, m.n_params * sizeof(float));
+        uint64_t rng = 0xE7E7E7E7ULL ^ ((uint64_t)(trial + 1) * 0x9E3779B97F4A7C15ULL);
+        for (size_t i = 0u; i < m.n_params; i++) {
+            if (rng_uniform(&rng) >= 0.02) continue;
+            const unsigned pick = (unsigned)(rng_next(&rng) % 6u);
+            const double s = (pick == 0u) ? 1e30 : (pick == 1u) ? -1e30 :
+                             (pick == 2u) ? 1e-30 : (pick == 3u) ? 1e6 :
+                             (pick == 4u) ? -1e6 : 1e-6;
+            m.params[i] = (float)s;
+        }
+        double bn2 = 0.0;
+        double loss = wubu_seq_forward_backward(&m, toks, 4u, grad, &bn2);
+        if (!isfinite(loss)) ok = false;
+        if (ok && loss >= 0.0) {
+            if (!isfinite(bn2) || bn2 >= 1.0 || !wubu_double_span_finite(grad, m.n_params)) ok = false;
+        }
+        if (ok) {
+            bn2 = 0.0;
+            double lloss = wubu_seq_forward_backward_loops(&m, toks, 4u, 2u, grad, &bn2);
+            if (!isfinite(lloss)) ok = false;
+            if (ok && lloss >= 0.0 && (!isfinite(bn2) || bn2 >= 1.0)) ok = false;
+        }
+        if (ok) {
+            int rc = wubu_seq_logits(&m, toks, 4u, 2u, logits);
+            if (rc > 0) ok = false;
+            if (rc == 0 && !wubu_float_span_finite(logits, V)) ok = false;
+        }
+    }
+    if (ok) memcpy(m.params, saved, m.n_params * sizeof(float));
+
+    /* 10,000 adversarial logit vectors: NaN/Inf, all-masked, scale extremes. */
+    uint64_t rng = 0xA5A5A5A5A5A5A5A5ULL;
+    for (int t = 0; ok && t < 10000; t++) {
+        const int mode = t % 9;
+        for (size_t v = 0u; v < V; v++) {
+            const double r = rng_uniform(&rng);
+            float val;
+            switch (mode) {
+            case 0: val = NAN; break;
+            case 1: val = INFINITY; break;
+            case 2: val = -INFINITY; break;
+            case 4: val = (float)((r * 2.0 - 1.0) * 1e30); break;
+            case 5: val = (float)((r * 2.0 - 1.0) * 1e-30); break;
+            case 6: val = 0.0f; break;
+            case 8: val = (v == 0u) ? 0.0f : NAN; break;
+            default: val = (float)(r * 2.0 - 1.0); break;
+            }
+            logits[v] = val;
+        }
+        const double temp = (t % 5 == 0) ? 0.0 : ((t % 7 == 0) ? 1e-30 : 0.1 + rng_uniform(&rng));
+        const double top_p = (t % 11 == 0) ? 0.0 : 1.0;
+        uint8_t tok = 255u;
+        int rc = sample_logits(logits, V, temp, top_p, &rng, &tok);
+        if (rc != 0 || (size_t)tok >= V) ok = false;
+    }
+
+    free(grad);
+    free(logits);
+    free(saved);
+    wubu_free(&m);
+    return ok;
+}
+
+static bool wubu_selftest_multi_seed_diff(const WuBuConfig *cfg)
+{
+    WuBuModel m;
+    if (wubu_init(&m, cfg, 0x5EEDULL) != 0) return false;
+    const size_t n = m.n_params;
+    const size_t V = (size_t)m.cfg.vocab_size;
+    double *ga = (double *)calloc(n, sizeof(double));
+    double *gb = (double *)calloc(n, sizeof(double));
+    float *la = (float *)calloc(V, sizeof(float));
+    float *lb = (float *)calloc(V, sizeof(float));
+    bool ok = (ga && gb && la && lb);
+    WuBuKernelIsa prev_isa = wubu_kernel_forced_isa();
+
+    for (int seed = 0; ok && seed < 3; seed++) {
+        uint8_t toks[10];
+        const size_t L = (size_t)(1 + seed * 3);
+        uint64_t rng = 0xD1FFULL ^ ((uint64_t)(seed + 1) * 0xBF58476D1CE4E5B9ULL);
+        for (size_t i = 0u; i < sizeof(toks); i++) toks[i] = (uint8_t)(rng_next(&rng) & 0xFFu);
+
+        double bn_a = 0.0, bn_b = 0.0;
+        double loss_a = wubu_seq_forward_backward(&m, toks, L, ga, &bn_a);
+        wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+        double loss_b = wubu_seq_forward_backward(&m, toks, L, gb, &bn_b);
+        wubu_kernel_set_forced_isa(prev_isa);
+        if (!isfinite(loss_a) || !isfinite(loss_b) ||
+            wubu_selftest_rel_err(loss_a, loss_b) > 1e-4 ||
+            wubu_selftest_rel_err(bn_a, bn_b) > 1e-4)
+            ok = false;
+        double max_grad = 0.0;
+        for (size_t i = 0u; ok && i < n; i++) {
+            double e = wubu_selftest_rel_err(ga[i], gb[i]);
+            if (e > max_grad) max_grad = e;
+        }
+        if (max_grad > 1e-4) ok = false;
+
+        int rca = wubu_seq_logits(&m, toks, L, 2u, la);
+        wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+        int rcb = wubu_seq_logits(&m, toks, L, 2u, lb);
+        wubu_kernel_set_forced_isa(prev_isa);
+        if (rca != 0 || rcb != 0) ok = false;
+        int arg_a = 0, arg_b = 0;
+        for (size_t v = 0u; ok && v < V; v++) {
+            if (wubu_selftest_rel_err(la[v], lb[v]) > 1e-4) ok = false;
+            if (la[v] > la[arg_a]) arg_a = (int)v;
+            if (lb[v] > lb[arg_b]) arg_b = (int)v;
+        }
+        if (arg_a != arg_b) ok = false;
+
+        double lbn_a = 0.0, lbn_b = 0.0;
+        double ll_a = wubu_seq_forward_backward_loops(&m, toks, L, 2u, ga, &lbn_a);
+        wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+        double ll_b = wubu_seq_forward_backward_loops(&m, toks, L, 2u, gb, &lbn_b);
+        wubu_kernel_set_forced_isa(prev_isa);
+        if (!isfinite(ll_a) || !isfinite(ll_b) ||
+            wubu_selftest_rel_err(ll_a, ll_b) > 1e-4 ||
+            wubu_selftest_rel_err(lbn_a, lbn_b) > 1e-4)
+            ok = false;
+        max_grad = 0.0;
+        for (size_t i = 0u; ok && i < n; i++) {
+            double e = wubu_selftest_rel_err(ga[i], gb[i]);
+            if (e > max_grad) max_grad = e;
+        }
+        if (max_grad > 1e-4) ok = false;
+    }
+    wubu_kernel_set_forced_isa(prev_isa);
+
+    free(ga); free(gb); free(la); free(lb);
+    wubu_free(&m);
+    return ok;
+}
+
+static bool wubu_selftest_replay_100(const WuBuConfig *cfg)
+{
+    WuBuModel m;
+    if (wubu_init(&m, cfg, 0x1005ULL) != 0) return false;
+    double *g0 = (double *)calloc(m.n_params, sizeof(double));
+    double *g1 = (double *)calloc(m.n_params, sizeof(double));
+    bool ok = (g0 != NULL && g1 != NULL);
+    uint8_t toks[9] = { 'r', 'e', 'p', 'l', 'a', 'y', '0', '1', '\n' };
+    double bn0 = 0.0;
+    wubu_loop_metric_reset();
+    double loss0 = ok ? wubu_seq_forward_backward_loops(&m, toks, sizeof(toks), 2u, g0, &bn0) : -1.0;
+    if (!isfinite(loss0) || loss0 < 0.0) ok = false;
+    WuBuLoopMetric base;
+    memset(&base, 0, sizeof(base));
+    const WuBuLoopMetric *m0 = wubu_loop_metric_at(0u);
+    if (!m0) ok = false;
+    else base = *m0;
+    for (int step = 1; ok && step < 100; step++) {
+        memset(g1, 0, m.n_params * sizeof(double));
+        double bn = 0.0;
+        double loss = wubu_seq_forward_backward_loops(&m, toks, sizeof(toks), 2u, g1, &bn);
+        if (!isfinite(loss) || loss != loss0 || bn != bn0) ok = false;
+        if (ok && memcmp(g0, g1, m.n_params * sizeof(double)) != 0) ok = false;
+        const WuBuLoopMetric *mp = wubu_loop_metric_at((size_t)step);
+        if (!mp) { ok = false; break; }
+        if (mp->grad_digest != base.grad_digest || mp->grad_norm != base.grad_norm ||
+            mp->loss != base.loss || mp->max_ball_norm2 != base.max_ball_norm2 ||
+            mp->stream_seed != base.stream_seed || mp->n_layers != base.n_layers) ok = false;
+        for (uint32_t l = 0u; ok && l < base.n_layers; l++) {
+            if (mp->curvature[l] != base.curvature[l]) ok = false;
+        }
+    }
+    free(g0); free(g1);
+    wubu_free(&m);
+    return ok;
+}
+
 int wubu_model_oracle_self_test(void)
 {
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
@@ -14699,8 +15276,12 @@ int wubu_model_oracle_self_test(void)
     if (!wubu_selftest_decode_oracle(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL decode oracle\n"); }
     if (!wubu_selftest_checkpoint_oracle(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL checkpoint oracle\n"); }
     if (!wubu_selftest_fuzz_corpus(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL fuzz corpus\n"); }
+    if (!wubu_selftest_boundary_corpus(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL boundary corpus\n"); }
+    if (!wubu_selftest_extreme_guards(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL extreme guards\n"); }
+    if (!wubu_selftest_multi_seed_diff(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL multi-seed diff\n"); }
+    if (!wubu_selftest_replay_100(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL replay-100\n"); }
     if (failed == 0) {
-        fprintf(stderr, "[wubu_model] oracle self-test: ALL PASS (best_val, simd, loop, decode, checkpoint, fuzz)\n");
+        fprintf(stderr, "[wubu_model] oracle self-test: ALL PASS (best_val, simd, loop, decode, checkpoint, fuzz, boundary, extreme, diff, replay100)\n");
     } else {
         fprintf(stderr, "[wubu_model] oracle self-test: %d suite(s) FAILED\n", failed);
     }

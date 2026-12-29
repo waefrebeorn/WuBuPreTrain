@@ -2831,7 +2831,7 @@ static void print_usage(const char *prog)
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
-           "             [--grad-accum N] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
+           "             [--grad-accum N] [--accum-steps N] [--async-step] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
            "             [--rope-base F] [--rope-scale F] [--rope-yarn-scale S] [--rope-yarn-orig-ctx N]\n"
            "             [--delta-state-clip F] [--doc-reset-byte B]\n"
            "             [--loop-curv-exp F] [--conf-readout-exp F] [--curv-delta-res] [--gyro-norm-clip F]\n"
@@ -4774,6 +4774,7 @@ int main(int argc, char **argv)
     memset(&pretrain_ov, 0, sizeof(pretrain_ov));
     int        grad_accum      = 1;
     int         accum_steps = 0;
+    bool       async_step_cli = false;
     const char *eval_history_path = NULL;
     int        dist_rank       = 0;
     int        dist_world      = 1;
@@ -5934,6 +5935,9 @@ int main(int argc, char **argv)
             accum_steps = atoi(argv[++i]);
             if (accum_steps < 1) accum_steps = 1;
         }
+        else if (strcmp(argv[i], "--async-step") == 0) {
+            async_step_cli = true;
+        }
         else if (strcmp(argv[i], "--eval-history") == 0 && i + 1 < argc) {
             eval_history_path = argv[++i];
         }
@@ -7083,6 +7087,7 @@ int main(int argc, char **argv)
         tc.save_path      = save_path;
         tc.grad_accum     = grad_accum;
         tc.accum_steps    = accum_steps;
+        tc.async_step     = async_step_cli;
         tc.eval_history_path = eval_history_path;
         {
             char cfg_err[256];

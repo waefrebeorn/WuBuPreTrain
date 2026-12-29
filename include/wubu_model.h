@@ -393,6 +393,7 @@ typedef struct {
     double         max_bn2_guard;       /* Hard max_ball_norm2 guard threshold in (0,1) (<=0 disables, W2500-0731) */
     int            mtp_warmup_steps; /* Linearly ramp effective mtp_weight 0->cfg.mtp_weight */
     int            accum_steps;      /* W2500-1802: explicit micro-step count (overrides grad_accum if >1) */
+    bool           async_step;       /* constant one-step delayed gradient pipeline (PipeDream-2BW style) */
     const char    *eval_history_path;/* W2500-2273: optional JSONL path for per-tick eval history */
     uint64_t       shuffle_seed;     /* W2500-1757: data-order permutation seed */
 } WuBuTrainConfig;

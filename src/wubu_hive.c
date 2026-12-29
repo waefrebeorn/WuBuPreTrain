@@ -338,19 +338,9 @@ double wubu_compute_hive_grad_norm(const WuBuComputeHive *hive)
     return sqrt(s2);
 }
 
-int wubu_compute_hive_step(WuBuComputeHive *hive,
-                           wubu_hive_worker_fn worker_fn,
-                           void *shared_ctx,
-                           double *out_avg_loss)
+static int hive_collect_worker_cells(WuBuComputeHive *hive, WuBuWorkerCell **cells)
 {
-    if (!hive || !worker_fn || hive->active_workers <= 0) return -1;
-    double t0_ms = hive_now_ms();
     int W = hive->active_workers;
-
-    WuBuWorkerCell *stack_cells[32];
-    WuBuWorkerCell **cells = (W <= 32) ? stack_cells : (WuBuWorkerCell **)calloc((size_t)W, sizeof(WuBuWorkerCell *));
-    if (!cells) return -2;
-
     int count = 0;
     WuBuHiveIter it;
     for (WuBuWorkerCell *c = (WuBuWorkerCell *)wubu_hive_first(&hive->cell_store, &it);
@@ -364,6 +354,18 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
             }
         }
     }
+    return count;
+}
+
+int wubu_compute_hive_launch(WuBuComputeHive *hive,
+                             wubu_hive_worker_fn worker_fn,
+                             void *shared_ctx)
+{
+    if (!hive || !worker_fn || hive->active_workers <= 0) return -1;
+    if (hive->launch_pending) return -6;
+    WuBuWorkerCell *cells[WUBU_HIVE_MAX_WORKERS];
+    int count = hive_collect_worker_cells(hive, cells);
+    if (count <= 0) return -2;
 
     if (count == 1) {
         WuBuWorkerCell *c = cells[0];
@@ -382,6 +384,27 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
             pthread_cond_signal(&c->cv_go);
             pthread_mutex_unlock(&c->mu);
         }
+    }
+    hive->launch_fn = worker_fn;
+    hive->launch_ctx = shared_ctx;
+    hive->launch_count = count;
+    hive->launch_t0_ms = hive_now_ms();
+    hive->launch_pending = true;
+    return 0;
+}
+
+int wubu_compute_hive_wait(WuBuComputeHive *hive,
+                           double *out_avg_loss)
+{
+    if (!hive || !hive->launch_pending) return -1;
+    WuBuWorkerCell *cells[WUBU_HIVE_MAX_WORKERS];
+    int count = hive_collect_worker_cells(hive, cells);
+    if (count != hive->launch_count) {
+        hive->launch_pending = false;
+        return -7;
+    }
+
+    if (count > 1) {
         /* Wait for completion */
         for (int w = 0; w < count; w++) {
             WuBuWorkerCell *c = cells[w];
@@ -413,9 +436,9 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         hive->last_samples = 0;
         hive->last_grad_norm = 0.0;
         hive->sync_rounds++;
-        hive->last_step_ms = hive_now_ms() - t0_ms;
+        hive->last_step_ms = hive_now_ms() - hive->launch_t0_ms;
         if (out_avg_loss) *out_avg_loss = 0.0;
-        if (cells != stack_cells) free(cells);
+        hive->launch_pending = false;
         return 0;
     }
 
@@ -456,8 +479,8 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
     if (bad) {
         hive->nonfinite_aborts++;
         memset(hive->agg_grad, 0, n_params * sizeof(double));
-        hive->last_step_ms = hive_now_ms() - t0_ms;
-        if (cells != stack_cells) free(cells);
+        hive->last_step_ms = hive_now_ms() - hive->launch_t0_ms;
+        hive->launch_pending = false;
         return -5;
     }
 
@@ -465,10 +488,20 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
     hive->last_samples   = total_samples;
     hive->last_grad_norm = sqrt(norm_sq);
     hive->sync_rounds++;
-    hive->last_step_ms   = hive_now_ms() - t0_ms;
+    hive->last_step_ms   = hive_now_ms() - hive->launch_t0_ms;
     if (out_avg_loss) *out_avg_loss = hive->last_loss;
-    if (cells != stack_cells) free(cells);
+    hive->launch_pending = false;
     return 0;
+}
+
+int wubu_compute_hive_step(WuBuComputeHive *hive,
+                           wubu_hive_worker_fn worker_fn,
+                           void *shared_ctx,
+                           double *out_avg_loss)
+{
+    int rc = wubu_compute_hive_launch(hive, worker_fn, shared_ctx);
+    if (rc != 0) return rc;
+    return wubu_compute_hive_wait(hive, out_avg_loss);
 }
 
 void wubu_hive_einstein_sync(double c, const double *const *points, const double *weights,

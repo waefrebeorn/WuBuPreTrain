@@ -382,6 +382,10 @@ static void test_level3_hive(void)
     CHECK(wubu_compute_hive_step(&h4, test_hive_worker, &tot, &l4b) == 0, "h4b step");
     CHECK(fabs(l1 - l4) < 1e-12 && fabs(l1 - l3) < 1e-12 && fabs(l1 - l4b) < 1e-12,
           "exact elastic loss invariance");
+    double l4_split = 0.0;
+    CHECK(wubu_compute_hive_launch(&h4, test_hive_worker, &tot) == 0, "h4 launch");
+    CHECK(wubu_compute_hive_wait(&h4, &l4_split) == 0, "h4 wait");
+    CHECK(fabs(l1 - l4_split) < 1e-12, "launch/wait split matches barrier step");
 
     const char *ck = "/tmp/wubu_v2_ckpt.bin";
     CHECK(wubu_hive_checkpoint_save(ck, 1u, 99u, h4.agg_grad, np) == 0, "ckpt save");

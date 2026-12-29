@@ -74,6 +74,12 @@ typedef struct {
     double         last_grad_norm;     /* W2500-1807: group-level preflight L2 gradient norm */
     int            weight_mode;        /* W2500-1908: 0=sum/total_samples, 1=sample-weighted */
     uint64_t       outer_version;      /* W2500-1922: monotonic outer parameter version fence */
+    /* Bounded one-step delayed pipeline: launch workers, overlap optimizer update, then wait. */
+    bool               launch_pending;
+    int                launch_count;
+    wubu_hive_worker_fn launch_fn;
+    void              *launch_ctx;
+    double             launch_t0_ms;
 } WuBuComputeHive;
 
 typedef struct {
@@ -99,6 +105,14 @@ int  wubu_compute_hive_drop_worker(WuBuComputeHive *hive);
 int  wubu_compute_hive_step(WuBuComputeHive *hive,
                             wubu_hive_worker_fn worker_fn,
                             void *shared_ctx,
+                            double *out_avg_loss);
+
+/* Split launch/wait for bounded asynchronous training: launch wakes persistent
+ * workers and returns immediately; wait blocks for completion and aggregates. */
+int  wubu_compute_hive_launch(WuBuComputeHive *hive,
+                              wubu_hive_worker_fn worker_fn,
+                              void *shared_ctx);
+int  wubu_compute_hive_wait(WuBuComputeHive *hive,
                             double *out_avg_loss);
 
 /* Hyperbolic Einstein midpoint aggregation across W worker manifold points */
