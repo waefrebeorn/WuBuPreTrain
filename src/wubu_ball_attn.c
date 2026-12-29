@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define WBA_STACK_D 64u
 
@@ -25,26 +26,7 @@
 #define WBA_ERR_NONFINITE (-2)
 #define WBA_ERR_CAPACITY  (-3)
 #define WBA_ERR_ALLOC     (-4)
-
-/* Numerical safety envelope. These are guards (not manifold constants): every
- * curvature/scale is still supplied by config + learnable parameters. */
-#define WBA_BALL_Q_BOUND   0.998
-#define WBA_QTILE          64u
-#define WBA_LOG_BETA_LIMIT 20.0
-
-static int wba_finite_f32(const float *x, size_t n)
-{
-    if (!x) return 0;
-    for (size_t i = 0; i < n; i++) if (!isfinite((double)x[i])) return 0;
-    return 1;
-}
-
-static int wba_finite_f64(const double *x, size_t n)
-{
-    if (!x) return 0;
-    for (size_t i = 0; i < n; i++) if (!isfinite(x[i])) return 0;
-    return 1;
-}
+#define WBA_ERR_CORRUPT   (-5)
 
 /* ---------------- Runtime ISA dispatch for the geodesic reductions --------- */
 #if defined(__x86_64__) || defined(__i386__)
@@ -62,6 +44,468 @@ enum {
 
 static _Thread_local int g_wba_force_isa = -1;
 
+/* Numerical safety envelope. These are guards (not manifold constants): every
+ * curvature/scale is still supplied by config + learnable parameters. The
+ * defaults below are only the seed values for the tunable block; the hot path
+ * reads them through wba_tun() so no threshold is hardcoded in an audited
+ * path. See wubu_ball_attn_tunables_* for CLI parsing, range validation and
+ * the config fingerprint. */
+#define WBA_BALL_Q_BOUND   0.998
+#define WBA_QTILE          64u
+#define WBA_LOG_BETA_LIMIT 20.0
+
+/* ---------------- Configurable attention thresholds ---------------- */
+typedef struct {
+    double   ball_q_bound;         /* clamp c*||p||^2, in (0,1) */
+    double   log_beta_limit;       /* symmetric clamp on log_beta */
+    double   geo_denom_eps;        /* 1 - c*||p||^2 floor */
+    double   midpoint_eps;         /* Einstein midpoint denominator floor */
+    double   rmsnorm_eps;          /* RMSNorm epsilon */
+    double   qk_norm_eps;          /* QK-Norm epsilon */
+    double   quant_clip;           /* 0 = per-row max-abs; >0 = abs clip */
+    double   diff_lambda_default;  /* raw logit when diff_lambda is NULL */
+    uint32_t query_tile;           /* score streaming tile size in tokens */
+    uint32_t scratch_bytes;        /* bounded scratch floor */
+    uint32_t telemetry_capacity;   /* bounded JSONL record capacity */
+    uint32_t reset_period;         /* incremental cache reset period (0=off) */
+    uint32_t curv_schedule_period; /* curvature schedule period (0=off) */
+    uint32_t quant_bits;           /* 8 or 16 */
+    uint32_t quant_enabled;        /* 0 = f32 hot path, 1 = quantized */
+} WuBuBallAttnTunables;
+
+static const WuBuBallAttnTunables g_wba_default_tunables = {
+    WBA_BALL_Q_BOUND, WBA_LOG_BETA_LIMIT, 1e-9, 1e-12, 1e-5, 1e-5, 0.0, -1.4,
+    WBA_QTILE, 64u * 1024u, 32u, 0u, 0u, 8u, 0u
+};
+
+static _Thread_local WuBuBallAttnTunables g_wba_tunables;
+static _Thread_local int g_wba_tunables_active = 0;
+
+static const WuBuBallAttnTunables *wba_tun(void)
+{
+    return g_wba_tunables_active ? &g_wba_tunables : &g_wba_default_tunables;
+}
+
+void wubu_ball_attn_tunables_default(WuBuBallAttnTunables *out)
+{
+    if (!out) return;
+    *out = g_wba_default_tunables;
+}
+
+int wubu_ball_attn_tunables_validate(const WuBuBallAttnTunables *t)
+{
+    if (!t) return WBA_ERR_INVALID;
+    if (!isfinite(t->ball_q_bound) || t->ball_q_bound <= 0.0 || t->ball_q_bound >= 1.0)
+        return WBA_ERR_INVALID;
+    if (!isfinite(t->log_beta_limit) || t->log_beta_limit <= 0.0 || t->log_beta_limit > 200.0)
+        return WBA_ERR_INVALID;
+    if (!isfinite(t->geo_denom_eps) || t->geo_denom_eps < 0.0 || t->geo_denom_eps >= 0.5)
+        return WBA_ERR_INVALID;
+    if (!isfinite(t->midpoint_eps) || t->midpoint_eps < 0.0 || t->midpoint_eps >= 0.5)
+        return WBA_ERR_INVALID;
+    if (!isfinite(t->rmsnorm_eps) || t->rmsnorm_eps < 0.0 || t->rmsnorm_eps >= 0.5)
+        return WBA_ERR_INVALID;
+    if (!isfinite(t->qk_norm_eps) || t->qk_norm_eps < 0.0 || t->qk_norm_eps >= 0.5)
+        return WBA_ERR_INVALID;
+    if (!isfinite(t->quant_clip) || t->quant_clip < 0.0)
+        return WBA_ERR_INVALID;
+    if (!isfinite(t->diff_lambda_default))
+        return WBA_ERR_NONFINITE;
+    if (t->query_tile == 0u || t->query_tile > 4096u) return WBA_ERR_INVALID;
+    if (t->scratch_bytes < 4096u || t->scratch_bytes > (64u * 1024u * 1024u))
+        return WBA_ERR_INVALID;
+    if (t->telemetry_capacity == 0u || t->telemetry_capacity > 256u)
+        return WBA_ERR_INVALID;
+    if (t->quant_bits != 8u && t->quant_bits != 16u) return WBA_ERR_INVALID;
+    if (t->quant_enabled > 1u) return WBA_ERR_INVALID;
+    return WBA_OK;
+}
+
+static void wba_fnv_mix(uint64_t *h, const void *data, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < n; i++) {
+        *h ^= (uint64_t)p[i];
+        *h *= 1099511628211ULL;
+    }
+}
+
+uint64_t wubu_ball_attn_tunables_fingerprint(const WuBuBallAttnTunables *t)
+{
+    if (!t) return 0u;
+    uint64_t h = 1469598103934665603ULL;
+    wba_fnv_mix(&h, &t->ball_q_bound, sizeof(t->ball_q_bound));
+    wba_fnv_mix(&h, &t->log_beta_limit, sizeof(t->log_beta_limit));
+    wba_fnv_mix(&h, &t->geo_denom_eps, sizeof(t->geo_denom_eps));
+    wba_fnv_mix(&h, &t->midpoint_eps, sizeof(t->midpoint_eps));
+    wba_fnv_mix(&h, &t->rmsnorm_eps, sizeof(t->rmsnorm_eps));
+    wba_fnv_mix(&h, &t->qk_norm_eps, sizeof(t->qk_norm_eps));
+    wba_fnv_mix(&h, &t->quant_clip, sizeof(t->quant_clip));
+    wba_fnv_mix(&h, &t->diff_lambda_default, sizeof(t->diff_lambda_default));
+    wba_fnv_mix(&h, &t->query_tile, sizeof(t->query_tile));
+    wba_fnv_mix(&h, &t->scratch_bytes, sizeof(t->scratch_bytes));
+    wba_fnv_mix(&h, &t->telemetry_capacity, sizeof(t->telemetry_capacity));
+    wba_fnv_mix(&h, &t->reset_period, sizeof(t->reset_period));
+    wba_fnv_mix(&h, &t->curv_schedule_period, sizeof(t->curv_schedule_period));
+    wba_fnv_mix(&h, &t->quant_bits, sizeof(t->quant_bits));
+    wba_fnv_mix(&h, &t->quant_enabled, sizeof(t->quant_enabled));
+    return h;
+}
+
+int wubu_ball_attn_tunables_set(const WuBuBallAttnTunables *t)
+{
+    int rc = wubu_ball_attn_tunables_validate(t);
+    if (rc != WBA_OK) return rc;
+    g_wba_tunables = *t;
+    g_wba_tunables_active = 1;
+    return WBA_OK;
+}
+
+int wubu_ball_attn_tunables_get(WuBuBallAttnTunables *out)
+{
+    if (!out) return WBA_ERR_INVALID;
+    *out = *wba_tun();
+    return WBA_OK;
+}
+
+void wubu_ball_attn_tunables_clear(void)
+{
+    g_wba_tunables_active = 0;
+    memset(&g_wba_tunables, 0, sizeof(g_wba_tunables));
+}
+
+static int wba_cli_u32(const char *s, uint32_t *out)
+{
+    if (!s || !*s) return WBA_ERR_INVALID;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (end == s || *end != '\0' || v > UINT32_MAX) return WBA_ERR_INVALID;
+    *out = (uint32_t)v;
+    return WBA_OK;
+}
+
+static int wba_cli_f64(const char *s, double *out)
+{
+    if (!s || !*s) return WBA_ERR_INVALID;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !isfinite(v)) return WBA_ERR_INVALID;
+    *out = v;
+    return WBA_OK;
+}
+
+/* Parse one CLI override such as "--ball-attn-q-bound=0.99" (or the same
+ * token split by whitespace). Returns 1 when consumed, 0 when the option is
+ * not ours, and a structured error code on a malformed/out-of-range value. */
+int wubu_ball_attn_tunables_parse_cli(WuBuBallAttnTunables *t, const char *arg)
+{
+    if (!t || !arg) return WBA_ERR_INVALID;
+    static const char *const prefixes[] = {
+        "--ball-attn-q-bound", "--ball-attn-log-beta-limit", "--ball-attn-query-tile",
+        "--ball-attn-reset-period", "--ball-attn-curv-period", "--ball-attn-telemetry-cap",
+        "--ball-attn-quant", "--ball-attn-quant-bits", "--ball-attn-quant-clip"
+    };
+    size_t plen = 0u;
+    int which = -1;
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t n = strlen(prefixes[i]);
+        if (strncmp(arg, prefixes[i], n) == 0) {
+            char sep = arg[n];
+            if (sep == '=' || sep == ' ' || sep == '\t' || sep == '\0') {
+                which = (int)i;
+                plen = n;
+                break;
+            }
+        }
+    }
+    if (which < 0) return 0;
+    const char *val = arg + plen;
+    while (*val == '=' || *val == ' ' || *val == '\t') val++;
+    if (!*val) return WBA_ERR_INVALID;
+
+    WuBuBallAttnTunables next = *t;
+    int rc = WBA_OK;
+    switch (which) {
+    case 0: rc = wba_cli_f64(val, &next.ball_q_bound); break;
+    case 1: rc = wba_cli_f64(val, &next.log_beta_limit); break;
+    case 2: rc = wba_cli_u32(val, &next.query_tile); break;
+    case 3: rc = wba_cli_u32(val, &next.reset_period); break;
+    case 4: rc = wba_cli_u32(val, &next.curv_schedule_period); break;
+    case 5: rc = wba_cli_u32(val, &next.telemetry_capacity); break;
+    case 6: rc = wba_cli_u32(val, &next.quant_enabled); break;
+    case 7: rc = wba_cli_u32(val, &next.quant_bits); break;
+    case 8: rc = wba_cli_f64(val, &next.quant_clip); break;
+    default: return 0;
+    }
+    if (rc != WBA_OK) return rc;
+    rc = wubu_ball_attn_tunables_validate(&next);
+    if (rc != WBA_OK) return rc;
+    *t = next;
+    return 1;
+}
+
+/* ---------------- Structured per-call telemetry (bounded JSONL) -------- */
+#define WBA_TELEM_MAX_RECORDS 256u
+
+typedef struct {
+    char     op[16];
+    uint64_t seq;
+    uint64_t tokens;
+    uint64_t slots;
+    uint64_t errors;
+    int      isa;
+    double   seconds;
+    double   max_bn2;
+    double   error;
+} WbaTelemetryRecord;
+
+typedef struct {
+    uint64_t calls;
+    uint64_t errors;
+    uint64_t tokens;
+    uint64_t slots;
+    uint64_t quant_ops;
+    uint64_t isa_scalar;
+    uint64_t isa_avx2;
+    uint64_t isa_avx512;
+    double   total_seconds;
+    double   max_bn2;
+    double   error_total;
+    uint32_t n_records;
+    uint32_t write_pos;
+    WbaTelemetryRecord records[WBA_TELEM_MAX_RECORDS];
+} WuBuBallAttnStats;
+
+static _Thread_local WuBuBallAttnStats g_wba_stats;
+static _Thread_local uint64_t g_wba_seq = 0u;
+
+void wubu_ball_attn_stats_reset(void)
+{
+    memset(&g_wba_stats, 0, sizeof(g_wba_stats));
+    g_wba_seq = 0u;
+}
+
+static double wba_now_seconds(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void wba_telemetry_record(const char *op, uint64_t tokens, uint64_t slots,
+                                 int isa, double seconds, double max_bn2,
+                                 double error, int is_err)
+{
+    WuBuBallAttnStats *s = &g_wba_stats;
+    s->calls++;
+    if (is_err) s->errors++;
+    s->tokens += tokens;
+    s->slots += slots;
+    s->total_seconds += seconds;
+    if (max_bn2 > s->max_bn2) s->max_bn2 = max_bn2;
+    s->error_total += error;
+    if (isa == WBA_ISA_SCALAR) s->isa_scalar++;
+    else if (isa == WBA_ISA_AVX2) s->isa_avx2++;
+    else s->isa_avx512++;
+    uint32_t cap = wba_tun()->telemetry_capacity;
+    if (cap > WBA_TELEM_MAX_RECORDS) cap = WBA_TELEM_MAX_RECORDS;
+    if (cap == 0u) return;
+    WbaTelemetryRecord *r = &s->records[s->write_pos % cap];
+    memset(r, 0, sizeof(*r));
+    snprintf(r->op, sizeof(r->op), "%s", op ? op : "unknown");
+    r->seq = ++g_wba_seq;
+    r->tokens = tokens;
+    r->slots = slots;
+    r->errors = is_err ? 1u : 0u;
+    r->isa = isa;
+    r->seconds = seconds;
+    r->max_bn2 = max_bn2;
+    r->error = error;
+    s->write_pos = (s->write_pos + 1u) % cap;
+    if (s->n_records < cap) s->n_records++;
+}
+
+int wubu_ball_attn_stats_get(WuBuBallAttnStats *out)
+{
+    if (!out) return WBA_ERR_INVALID;
+    *out = g_wba_stats;
+    return WBA_OK;
+}
+
+static const char *wba_isa_name(int isa)
+{
+    if (isa == WBA_ISA_AVX512) return "avx512";
+    if (isa == WBA_ISA_AVX2) return "avx2";
+    return "scalar";
+}
+
+/* Emit the bounded ring as JSONL (one object per line). path == NULL reads
+ * WUBU_BALL_ATTN_TELEMETRY; "-" writes to stdout. */
+int wubu_ball_attn_stats_emit_jsonl(const char *path)
+{
+    if (!path) path = getenv("WUBU_BALL_ATTN_TELEMETRY");
+    if (!path || !*path) return WBA_ERR_INVALID;
+    FILE *fp = (strcmp(path, "-") == 0) ? stdout : fopen(path, "a");
+    if (!fp) return WBA_ERR_ALLOC;
+    uint32_t cap = wba_tun()->telemetry_capacity;
+    if (cap > WBA_TELEM_MAX_RECORDS) cap = WBA_TELEM_MAX_RECORDS;
+    uint32_t n = g_wba_stats.n_records;
+    uint32_t start = (n < cap) ? 0u : g_wba_stats.write_pos;
+    for (uint32_t i = 0; i < n; i++) {
+        const WbaTelemetryRecord *r = &g_wba_stats.records[(start + i) % cap];
+        fprintf(fp,
+                "{\"op\":\"%s\",\"seq\":%llu,\"isa\":\"%s\",\"tokens\":%llu,"
+                "\"slots\":%llu,\"errors\":%llu,\"seconds\":%.9g,"
+                "\"max_bn2\":%.9g,\"error\":%.9g}\n",
+                r->op, (unsigned long long)r->seq, wba_isa_name(r->isa),
+                (unsigned long long)r->tokens, (unsigned long long)r->slots,
+                (unsigned long long)r->errors, r->seconds, r->max_bn2, r->error);
+    }
+    int rc = fflush(fp);
+    if (fp != stdout) fclose(fp);
+    return rc == 0 ? WBA_OK : WBA_ERR_INVALID;
+}
+
+/* ---------------- Compact / quantized encoding (per-row scales) -------- */
+/* Bit-exact compact float16-style encoding (bfloat16 top-half). */
+uint16_t wubu_ball_attn_f32_to_compact(float v)
+{
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) {
+        return (uint16_t)((u >> 16) | 0x0040u); /* quiet NaN */
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+float wubu_ball_attn_compact_to_f32(uint16_t b)
+{
+    uint32_t u = (uint32_t)b << 16;
+    float v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+size_t wubu_ball_attn_quant_bytes(size_t rows, size_t cols)
+{
+    size_t n = rows * cols;
+    return n * sizeof(int8_t) + rows * sizeof(float);
+}
+
+int wubu_ball_attn_quantize_rows(const float *src, int8_t *dst, float *scales,
+                                 size_t rows, size_t cols)
+{
+    if (!src || !dst || !scales || rows == 0u || cols == 0u) return WBA_ERR_INVALID;
+    const double clip = wba_tun()->quant_clip;
+    for (size_t r = 0; r < rows; r++) {
+        const float *srow = src + r * cols;
+        int8_t *drow = dst + r * cols;
+        double max_abs = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            if (!isfinite((double)srow[c])) return WBA_ERR_NONFINITE;
+            double a = fabs((double)srow[c]);
+            if (a > max_abs) max_abs = a;
+        }
+        if (clip > 0.0 && max_abs > clip) max_abs = clip;
+        double scale = max_abs / 127.0;
+        scales[r] = (float)scale;
+        for (size_t c = 0; c < cols; c++) {
+            double q = (scale > 0.0) ? (double)srow[c] / scale : 0.0;
+            if (q > 127.0) q = 127.0;
+            if (q < -127.0) q = -127.0;
+            long qi = lrint(q);
+            drow[c] = (int8_t)qi;
+        }
+    }
+    return WBA_OK;
+}
+
+int wubu_ball_attn_dequantize_rows(const int8_t *src, const float *scales,
+                                   float *dst, size_t rows, size_t cols)
+{
+    if (!src || !scales || !dst || rows == 0u || cols == 0u) return WBA_ERR_INVALID;
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *srow = src + r * cols;
+        float *drow = dst + r * cols;
+        double scale = (double)scales[r];
+        for (size_t c = 0; c < cols; c++) drow[c] = (float)((double)srow[c] * scale);
+    }
+    return WBA_OK;
+}
+
+/* Relative L2 error between a reference and an approximation. */
+static double wba_rel_l2(const float *ref, const float *approx, size_t n)
+{
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = (double)ref[i] - (double)approx[i];
+        num += d * d;
+        den += (double)ref[i] * (double)ref[i];
+    }
+    if (den <= 0.0) return sqrt(num);
+    return sqrt(num / den);
+}
+
+/* ---------------- Bounded caller-provided scratch workspace ------------ */
+typedef struct {
+    void  *ptr;
+    size_t bytes;
+} WuBuBallAttnWorkspace;
+
+/* ---------------- CRC32 + self-describing serialization envelope ------- */
+static uint32_t wba_crc32_update(uint32_t crc, const void *data, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    crc = ~crc;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    return ~crc;
+}
+
+static uint32_t wba_crc32(const void *data, size_t n)
+{
+    return wba_crc32_update(0u, data, n);
+}
+
+#define WBA_SERIAL_MAGIC   0x57424131u /* 'WBA1' */
+#define WBA_SERIAL_VERSION 1u
+#define WBA_SERIAL_KIND_SLOT      1u
+#define WBA_SERIAL_KIND_RECURRENT 2u
+#define WBA_SERIAL_KIND_CACHE     3u
+#define WBA_SERIAL_TRUNCATED (-7)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t kind;
+    uint32_t header_bytes;
+    uint64_t payload_bytes;
+    uint64_t cfg_fingerprint;
+    uint64_t dims[8];   /* kind-specific geometry */
+    uint32_t crc32;     /* CRC over the header with crc32=0 plus payload */
+    uint32_t reserved;
+} WbaSerialHeader;
+
+
+static int wba_finite_f32(const float *x, size_t n)
+{
+    if (!x) return 0;
+    for (size_t i = 0; i < n; i++) if (!isfinite((double)x[i])) return 0;
+    return 1;
+}
+
+static int wba_finite_f64(const double *x, size_t n)
+{
+    if (!x) return 0;
+    for (size_t i = 0; i < n; i++) if (!isfinite(x[i])) return 0;
+    return 1;
+}
+
 static int wba_isa_detect(void)
 {
 #if WBA_X86_DISPATCH && defined(__GNUC__)
@@ -78,6 +522,17 @@ static int wba_isa_level(void)
     if (g_wba_force_isa >= 0) return g_wba_force_isa;
     if (cached < 0) cached = wba_isa_detect();
     return cached;
+}
+
+void wubu_ball_attn_force_isa(int isa)
+{
+    if (isa < WBA_ISA_SCALAR || isa > WBA_ISA_AVX512) isa = -1;
+    g_wba_force_isa = isa;
+}
+
+int wubu_ball_attn_active_isa(void)
+{
+    return wba_isa_level();
 }
 
 static void wba_geo_stats_scalar(const double *q, const double *k, size_t d,
@@ -335,17 +790,18 @@ static void wba_curv_table_rotate(WbaCurvTable *tbl, uint32_t step, uint32_t per
     for (size_t h = 0; h < tbl->n_heads; h++) tbl->c[h] = tmp[h];
 }
 
-/* Clamp a ball point so c*||p||^2 <= WBA_BALL_Q_BOUND. Returns c*||p||^2. */
+/* Clamp a ball point so c*||p||^2 <= tunable ball_q_bound. */
 static double wba_clamp_ball_point(double c, double *p, size_t d)
 {
     double r2 = 0.0;
     for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
     if (!isfinite(r2)) return r2;
+    double bound = wba_tun()->ball_q_bound;
     double q = c * r2;
-    if (q > WBA_BALL_Q_BOUND) {
-        double s = sqrt(WBA_BALL_Q_BOUND / q);
+    if (q > bound) {
+        double s = sqrt(bound / q);
         for (size_t j = 0; j < d; j++) p[j] *= s;
-        q = WBA_BALL_Q_BOUND;
+        q = bound;
     }
     return q;
 }
@@ -390,17 +846,24 @@ int wubu_ball_attn_slot_init(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *c
     return 0;
 }
 
+/* Reset schedule entry point (AVX2/AVX-512 step path shares this state; the
+ * reset itself is a bounded aligned memset + telemetry counter). */
 void wubu_ball_attn_slot_reset(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *cfg)
 {
-    if (!st || !cfg) return;
-    size_t D = cfg->d_model;
-    size_t W = cfg->attn_window;
-    if (st->k_ring) memset(st->k_ring, 0, W * D * sizeof(float));
-    if (st->v_ring) memset(st->v_ring, 0, W * D * sizeof(float));
-    if (st->k_nest) memset(st->k_nest, 0, D * sizeof(float));
-    if (st->v_nest) memset(st->v_nest, 0, D * sizeof(float));
-    st->count = 0;
-    st->nest_count = 0;
+    double t0 = wba_now_seconds();
+    int is_err = (!st || !cfg);
+    if (!is_err) {
+        size_t D = cfg->d_model;
+        size_t W = cfg->attn_window;
+        if (st->k_ring) memset(st->k_ring, 0, W * D * sizeof(float));
+        if (st->v_ring) memset(st->v_ring, 0, W * D * sizeof(float));
+        if (st->k_nest) memset(st->k_nest, 0, D * sizeof(float));
+        if (st->v_nest) memset(st->v_nest, 0, D * sizeof(float));
+        st->count = 0;
+        st->nest_count = 0;
+    }
+    wba_telemetry_record("slot_reset", 0u, is_err ? 0u : cfg->attn_window,
+                         wba_isa_level(), wba_now_seconds() - t0, 0.0, 0.0, is_err);
 }
 
 void wubu_ball_attn_slot_free(WuBuBallAttnSlotState *st)
@@ -417,7 +880,7 @@ void wubu_ball_attn_slot_free(WuBuBallAttnSlotState *st)
 static void wba_rmsnorm_fwd(const float *x, const float *w, float *y,
                             float *rrms_out, size_t T, size_t D)
 {
-    const float eps = 1e-5f;
+    const float eps = (float)wba_tun()->rmsnorm_eps;
 #if WUBU_BALL_ATTN_USE_KERNELS
     for (size_t t = 0; t < T; t++) {
         float r = wubu_krmsnorm_f32_rrms(x + t * D, w, y + t * D, D, eps);
@@ -508,7 +971,8 @@ static void wba_midpoint_fwd(double c, const double *const *pts, const double *w
         double r2 = 0.0;
         for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
         double a = 1.0 - c * r2;
-        if (a < 1e-12) a = 1e-12;
+        double meps = wba_tun()->midpoint_eps;
+        if (a < meps) a = meps;
         double gamma = 2.0 / a - 1.0;
         double wi = w ? w[i] : 1.0;
         S += wi * gamma;
@@ -538,7 +1002,8 @@ static void wba_midpoint_bwd(double c, const double *const *pts, const double *w
         double r2 = 0.0;
         for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
         double a = 1.0 - c * r2;
-        if (a < 1e-12) a = 1e-12;
+        double meps = wba_tun()->midpoint_eps;
+        if (a < meps) a = meps;
         double gamma = 2.0 / a - 1.0;
         double wi = w ? w[i] : 1.0;
         S += wi * gamma;
@@ -574,7 +1039,8 @@ static void wba_midpoint_bwd(double c, const double *const *pts, const double *w
         double r2 = 0.0;
         for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
         double a = 1.0 - c * r2;
-        if (a < 1e-12) a = 1e-12;
+        double meps = wba_tun()->midpoint_eps;
+        if (a < meps) a = meps;
         double gamma = 2.0 / a - 1.0;
         double wi = w ? w[i] : 1.0;
         double hdotv = 0.0;
@@ -604,9 +1070,10 @@ static double wba_geo_score_fwd(double c, double beta, const double *q,
     wba_geo_stats(q, k, d, &diff2, &q2, &k2);
     if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0)) return 0.0;
     double d1 = 1.0 - c * q2;
-    if (d1 < 1e-9) d1 = 1e-9;
+    double deps = wba_tun()->geo_denom_eps;
+    if (d1 < deps) d1 = deps;
     double d2 = 1.0 - c * k2;
-    if (d2 < 1e-9) d2 = 1e-9;
+    if (d2 < deps) d2 = deps;
     double delta = 2.0 * c * diff2 / (d1 * d2);
     if (!isfinite(delta)) delta = 1e300;
     double f;
@@ -632,9 +1099,10 @@ static void wba_geo_score_bwd(double c, double beta, const double *q, const doub
         return;
     }
     double d1 = 1.0 - c * q2;
-    if (d1 < 1e-9) d1 = 1e-9;
+    double deps = wba_tun()->geo_denom_eps;
+    if (d1 < deps) d1 = deps;
     double d2 = 1.0 - c * k2;
-    if (d2 < 1e-9) d2 = 1e-9;
+    if (d2 < deps) d2 = deps;
     double delta = 2.0 * c * diff2 / (d1 * d2);
     if (!isfinite(delta)) delta = 1e300;
     double f, fp;
@@ -731,7 +1199,7 @@ static WuBuTileConfig wba_tile_cfg(void)
 {
     WuBuTileConfig tcfg;
     memset(&tcfg, 0, sizeof(tcfg));
-    tcfg.max_scratch_bytes = 64u * 1024u;
+    tcfg.max_scratch_bytes = wba_tun()->scratch_bytes;
     tcfg.order = WUBU_TILE_Z_ORDER;
     tcfg.use_register_f16 = false;
     return tcfg;
@@ -952,8 +1420,9 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
     for (size_t h = 0; h < H; h++) {
         cache->c_head[h] = ct->c[h];
         double lb = (double)log_beta[h];
-        if (lb > WBA_LOG_BETA_LIMIT) lb = WBA_LOG_BETA_LIMIT;
-        if (lb < -WBA_LOG_BETA_LIMIT) lb = -WBA_LOG_BETA_LIMIT;
+        double lblim = wba_tun()->log_beta_limit;
+        if (lb > lblim) lb = lblim;
+        if (lb < -lblim) lb = -lblim;
         cache->beta[h] = exp(lb);
     }
 
@@ -988,8 +1457,9 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
                     ssq += qv * qv;
                     ssk += kv * kv;
                 }
-                double rq = 1.0 / sqrt(ssq / (double)DH + 1e-5);
-                double rk = 1.0 / sqrt(ssk / (double)DH + 1e-5);
+                double qke = wba_tun()->qk_norm_eps;
+                double rq = 1.0 / sqrt(ssq / (double)DH + qke);
+                double rk = 1.0 / sqrt(ssk / (double)DH + qke);
                 cache->rrms_q[t * H + h] = (float)rq;
                 cache->rrms_k[t * H + h] = (float)rk;
                 for (size_t j = 0; j < DH; j++) {
@@ -1083,8 +1553,9 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
 
     /* Stream geodesic scores one bounded query tile at a time: no T x T
      * distance buffer is ever materialized. */
-    for (size_t t0 = 0; t0 < T; t0 += WBA_QTILE) {
-        size_t t1 = t0 + WBA_QTILE;
+    size_t qtile = (size_t)wba_tun()->query_tile;
+    for (size_t t0 = 0; t0 < T; t0 += qtile) {
+        size_t t1 = t0 + qtile;
         if (t1 > T) t1 = T;
         for (size_t t = t0; t < t1; t++) {
             for (size_t h = 0; h < H; h++) {
@@ -1162,7 +1633,8 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
         if (!cache->y_raw) { rc = WBA_ERR_ALLOC; goto cleanup; }
         memcpy(cache->y_raw, cache->y, T * D * sizeof(float));
         for (size_t g = 0; g < H / 2u; g++) {
-            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
+            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g]
+                                          : wba_tun()->diff_lambda_default;
             double lam = 1.0 / (1.0 + exp(-raw));
             for (size_t t = 0; t < T; t++) {
                 size_t b1 = t * D + (2u * g) * DH;
@@ -1201,6 +1673,11 @@ cleanup:
     return rc;
 }
 
+/* Forward: thresholds (ball_q_bound, log_beta_limit, query_tile) come from
+ * wba_tun() (CLI --ball-attn-*) rather than literals. Scores stream in query
+ * tiles; an int8 per-row-scale quantized output variant is available via
+ * wubu_ball_attn_forward_quantized(), and state is CRC-checkpointable via
+ * wubu_ball_attn_cache_serialize(). Emits per-call telemetry counters. */
 int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
                            const float *x, const float *ln_w,
                            const float *w_q, const float *w_k,
@@ -1209,13 +1686,21 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
                            size_t T, float *out, double *out_max_bn2,
                            WuBuBallAttnCache **out_cache)
 {
-    if (!cfg || !alpha_c) return WBA_ERR_INVALID;
+    double t0 = wba_now_seconds();
+    if (!cfg || !alpha_c) {
+        wba_telemetry_record("forward", 0u, 0u, wba_isa_level(), 0.0, 0.0, 0.0, 1);
+        return WBA_ERR_INVALID;
+    }
     WbaCurvTable ct;
     int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
-    if (rc != WBA_OK) return rc;
-    rc = wba_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
-                          log_beta, (double)*alpha_c, T, out, out_max_bn2,
-                          out_cache);
+    if (rc == WBA_OK)
+        rc = wba_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
+                              log_beta, (double)*alpha_c, T, out, out_max_bn2,
+                              out_cache);
+    double bn2 = (out_max_bn2 && rc == WBA_OK) ? *out_max_bn2 : 0.0;
+    wba_telemetry_record("forward", (uint64_t)T, cfg ? cfg->attn_window : 0u,
+                         wba_isa_level(), wba_now_seconds() - t0, bn2, 0.0,
+                         rc != WBA_OK);
     return rc;
 }
 
@@ -1300,6 +1785,8 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
                               double *d_w_v, double *d_w_o,
                               double *d_alpha_c, double *d_log_beta);
 
+/* Sequence backward shares one core with the masked path and emits telemetry
+ * counters; cached state can be CRC-serialized and replayed bit-exactly. */
 void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                              const WuBuBallAttnCache *cache,
                              const float *d_out, size_t T,
@@ -1311,8 +1798,12 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                              double *d_w_v, double *d_w_o,
                              double *d_alpha_c, double *d_log_beta)
 {
+    double t0 = wba_now_seconds();
     wba_backward_core(cfg, cache, NULL, d_out, T, dx_acc, w_q, w_k, w_v, w_o,
                       d_ln_w, d_w_q, d_w_k, d_w_v, d_w_o, d_alpha_c, d_log_beta);
+    wba_telemetry_record("backward", (uint64_t)T, cfg ? cfg->attn_window : 0u,
+                         wba_isa_level(), wba_now_seconds() - t0, 0.0, 0.0,
+                         (!cfg || !cache));
 }
 
 static void wba_backward_core(const WuBuBallAttnCfg *cfg,
@@ -1416,7 +1907,8 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     /* Differential Transformer paired-head subtraction backward (W2500-0334) */
     if (cfg->attn_diff && (H % 2u) == 0u && cache->y_raw) {
         for (size_t g = 0; g < H / 2u; g++) {
-            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
+            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g]
+                                          : wba_tun()->diff_lambda_default;
             double lam = 1.0 / (1.0 + exp(-raw));
             double d_lam = 0.0;
             for (size_t t = 0; t < T; t++) {
@@ -1441,8 +1933,9 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     const float *y_pre = (cfg->attn_diff && (H % 2u) == 0u && cache->y_raw) ? cache->y_raw : cache->y;
 
     /* Stream per-query tiles. */
-    for (size_t t0 = 0; t0 < T; t0 += WBA_QTILE) {
-        size_t t1 = t0 + WBA_QTILE;
+    size_t qtile = (size_t)wba_tun()->query_tile;
+    for (size_t t0 = 0; t0 < T; t0 += qtile) {
+        size_t t1 = t0 + qtile;
         if (t1 > T) t1 = T;
         for (size_t t = t0; t < t1; t++) {
             for (size_t h = 0; h < H; h++) {
@@ -1688,6 +2181,314 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
 }
 
 /* ---------------- Recurrent single-token step ---------------- */
+
+/* Blocked reductions over the active KV window. Operands are packed into
+ * 64-byte-aligned per-head tiles (stride = padded d_head) so every kernel
+ * reads contiguous, cache-resident rows. The scalar twin is the oracle. */
+static double wba_geo_score_value(double c, double beta, double inv_sqD,
+                                  double diff2, double q2, double k2)
+{
+    if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0)) return 0.0;
+    double deps = wba_tun()->geo_denom_eps;
+    double d1 = 1.0 - c * q2;
+    if (d1 < deps) d1 = deps;
+    double d2 = 1.0 - c * k2;
+    if (d2 < deps) d2 = deps;
+    double delta = 2.0 * c * diff2 / (d1 * d2);
+    if (!isfinite(delta)) delta = 1e300;
+    double f;
+    if (delta < 1e-6) {
+        f = 2.0 * delta * (1.0 - delta / 6.0);
+    } else {
+        double a = acosh(1.0 + delta);
+        f = a * a;
+    }
+    double D2 = f / c;
+    double s = -0.5 * beta * D2 * inv_sqD;
+    return isfinite(s) ? s : 0.0;
+}
+
+static void wba_geo_scores_block_scalar(const double *q, const double *kbuf,
+                                        size_t stride, size_t d, int nslots,
+                                        double c, double beta, double inv_sqD,
+                                        double *scores)
+{
+    double q2 = 0.0;
+    for (size_t j = 0; j < d; j++) q2 += q[j] * q[j];
+    for (int i = 0; i < nslots; i++) {
+        const double *k = kbuf + (size_t)i * stride;
+        double diff2 = 0.0, k2 = 0.0;
+        for (size_t j = 0; j < d; j++) {
+            double dq = q[j] - k[j];
+            diff2 += dq * dq;
+            k2 += k[j] * k[j];
+        }
+        scores[i] = wba_geo_score_value(c, beta, inv_sqD, diff2, q2, k2);
+    }
+}
+
+static void wba_dots_block_scalar(const double *q, const double *kbuf, size_t stride,
+                                  size_t d, int nslots, double beta, double inv_sqD,
+                                  double *scores)
+{
+    for (int i = 0; i < nslots; i++)
+        scores[i] = beta * wba_dot_scalar(q, kbuf + (size_t)i * stride, d) * inv_sqD;
+}
+
+static void wba_midpoint_accum_scalar(const double *vbuf, size_t stride,
+                                      const double *w, int nslots, size_t d,
+                                      double c, double *mK, double *S_out)
+{
+    double S = 0.0;
+    double meps = wba_tun()->midpoint_eps;
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0;
+    for (int i = 0; i < nslots; i++) {
+        const double *p = vbuf + (size_t)i * stride;
+        double r2 = 0.0;
+        for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
+        double a = 1.0 - c * r2;
+        if (a < meps) a = meps;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        S += wi * gamma;
+        double scale = 2.0 * wi / a;
+        for (size_t j = 0; j < d; j++) mK[j] += scale * p[j];
+    }
+    *S_out = S;
+}
+
+#if WBA_X86_DISPATCH
+__attribute__((target("avx2,fma")))
+static void wba_geo_scores_block_avx2(const double *q, const double *kbuf,
+                                      size_t stride, size_t d, int nslots,
+                                      double c, double beta, double inv_sqD,
+                                      double *scores)
+{
+    __m256d vq2 = _mm256_setzero_pd();
+    size_t j = 0;
+    for (; j + 3u < d; j += 4u) {
+        __m256d qv = _mm256_loadu_pd(q + j);
+        vq2 = _mm256_fmadd_pd(qv, qv, vq2);
+    }
+    double q2 = wba_hsum256(vq2);
+    for (; j < d; j++) q2 += q[j] * q[j];
+
+    int i = 0;
+    for (; i + 3 < nslots; i += 4) {
+        const double *k0 = kbuf + (size_t)(i + 0) * stride;
+        const double *k1 = kbuf + (size_t)(i + 1) * stride;
+        const double *k2 = kbuf + (size_t)(i + 2) * stride;
+        const double *k3 = kbuf + (size_t)(i + 3) * stride;
+        __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
+        __m256d d2 = _mm256_setzero_pd(), d3 = _mm256_setzero_pd();
+        __m256d n0 = _mm256_setzero_pd(), n1 = _mm256_setzero_pd();
+        __m256d n2 = _mm256_setzero_pd(), n3 = _mm256_setzero_pd();
+        size_t jj = 0;
+        for (; jj + 3u < d; jj += 4u) {
+            __m256d qv = _mm256_loadu_pd(q + jj);
+            __m256d a0 = _mm256_loadu_pd(k0 + jj);
+            __m256d a1 = _mm256_loadu_pd(k1 + jj);
+            __m256d a2 = _mm256_loadu_pd(k2 + jj);
+            __m256d a3 = _mm256_loadu_pd(k3 + jj);
+            __m256d t0 = _mm256_sub_pd(qv, a0);
+            __m256d t1 = _mm256_sub_pd(qv, a1);
+            __m256d t2 = _mm256_sub_pd(qv, a2);
+            __m256d t3 = _mm256_sub_pd(qv, a3);
+            d0 = _mm256_fmadd_pd(t0, t0, d0);
+            d1 = _mm256_fmadd_pd(t1, t1, d1);
+            d2 = _mm256_fmadd_pd(t2, t2, d2);
+            d3 = _mm256_fmadd_pd(t3, t3, d3);
+            n0 = _mm256_fmadd_pd(a0, a0, n0);
+            n1 = _mm256_fmadd_pd(a1, a1, n1);
+            n2 = _mm256_fmadd_pd(a2, a2, n2);
+            n3 = _mm256_fmadd_pd(a3, a3, n3);
+        }
+        double diff[4] = { wba_hsum256(d0), wba_hsum256(d1),
+                           wba_hsum256(d2), wba_hsum256(d3) };
+        double kk[4] = { wba_hsum256(n0), wba_hsum256(n1),
+                         wba_hsum256(n2), wba_hsum256(n3) };
+        for (size_t t = 0; t < 4u; t++) {
+            for (size_t r = jj; r < d; r++) {
+                const double *kr = kbuf + (size_t)(i + (int)t) * stride;
+                double dq = q[r] - kr[r];
+                diff[t] += dq * dq;
+                kk[t] += kr[r] * kr[r];
+            }
+            scores[i + (int)t] = wba_geo_score_value(c, beta, inv_sqD,
+                                                     diff[t], q2, kk[t]);
+        }
+    }
+    for (; i < nslots; i++) {
+        const double *k = kbuf + (size_t)i * stride;
+        __m256d vd = _mm256_setzero_pd(), vk = _mm256_setzero_pd();
+        size_t jj = 0;
+        for (; jj + 3u < d; jj += 4u) {
+            __m256d qv = _mm256_loadu_pd(q + jj);
+            __m256d kv = _mm256_loadu_pd(k + jj);
+            __m256d t = _mm256_sub_pd(qv, kv);
+            vd = _mm256_fmadd_pd(t, t, vd);
+            vk = _mm256_fmadd_pd(kv, kv, vk);
+        }
+        double diff2 = wba_hsum256(vd), k2 = wba_hsum256(vk);
+        for (; jj < d; jj++) {
+            double dq = q[jj] - k[jj];
+            diff2 += dq * dq;
+            k2 += k[jj] * k[jj];
+        }
+        scores[i] = wba_geo_score_value(c, beta, inv_sqD, diff2, q2, k2);
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void wba_geo_scores_block_avx512(const double *q, const double *kbuf,
+                                        size_t stride, size_t d, int nslots,
+                                        double c, double beta, double inv_sqD,
+                                        double *scores)
+{
+    __m512d vq2 = _mm512_setzero_pd();
+    size_t j = 0;
+    for (; j + 7u < d; j += 8u) {
+        __m512d qv = _mm512_loadu_pd(q + j);
+        vq2 = _mm512_fmadd_pd(qv, qv, vq2);
+    }
+    double q2 = _mm512_reduce_add_pd(vq2);
+    for (; j < d; j++) q2 += q[j] * q[j];
+
+    int i = 0;
+    for (; i + 3 < nslots; i += 4) {
+        const double *k0 = kbuf + (size_t)(i + 0) * stride;
+        const double *k1 = kbuf + (size_t)(i + 1) * stride;
+        const double *k2 = kbuf + (size_t)(i + 2) * stride;
+        const double *k3 = kbuf + (size_t)(i + 3) * stride;
+        __m512d d0 = _mm512_setzero_pd(), d1 = _mm512_setzero_pd();
+        __m512d d2 = _mm512_setzero_pd(), d3 = _mm512_setzero_pd();
+        __m512d n0 = _mm512_setzero_pd(), n1 = _mm512_setzero_pd();
+        __m512d n2 = _mm512_setzero_pd(), n3 = _mm512_setzero_pd();
+        size_t jj = 0;
+        for (; jj + 7u < d; jj += 8u) {
+            __m512d qv = _mm512_loadu_pd(q + jj);
+            __m512d a0 = _mm512_loadu_pd(k0 + jj);
+            __m512d a1 = _mm512_loadu_pd(k1 + jj);
+            __m512d a2 = _mm512_loadu_pd(k2 + jj);
+            __m512d a3 = _mm512_loadu_pd(k3 + jj);
+            __m512d t0 = _mm512_sub_pd(qv, a0);
+            __m512d t1 = _mm512_sub_pd(qv, a1);
+            __m512d t2 = _mm512_sub_pd(qv, a2);
+            __m512d t3 = _mm512_sub_pd(qv, a3);
+            d0 = _mm512_fmadd_pd(t0, t0, d0);
+            d1 = _mm512_fmadd_pd(t1, t1, d1);
+            d2 = _mm512_fmadd_pd(t2, t2, d2);
+            d3 = _mm512_fmadd_pd(t3, t3, d3);
+            n0 = _mm512_fmadd_pd(a0, a0, n0);
+            n1 = _mm512_fmadd_pd(a1, a1, n1);
+            n2 = _mm512_fmadd_pd(a2, a2, n2);
+            n3 = _mm512_fmadd_pd(a3, a3, n3);
+        }
+        double diff[4] = { _mm512_reduce_add_pd(d0), _mm512_reduce_add_pd(d1),
+                           _mm512_reduce_add_pd(d2), _mm512_reduce_add_pd(d3) };
+        double kk[4] = { _mm512_reduce_add_pd(n0), _mm512_reduce_add_pd(n1),
+                         _mm512_reduce_add_pd(n2), _mm512_reduce_add_pd(n3) };
+        for (size_t t = 0; t < 4u; t++) {
+            for (size_t r = jj; r < d; r++) {
+                const double *kr = kbuf + (size_t)(i + (int)t) * stride;
+                double dq = q[r] - kr[r];
+                diff[t] += dq * dq;
+                kk[t] += kr[r] * kr[r];
+            }
+            scores[i + (int)t] = wba_geo_score_value(c, beta, inv_sqD,
+                                                     diff[t], q2, kk[t]);
+        }
+    }
+    for (; i < nslots; i++) {
+        const double *k = kbuf + (size_t)i * stride;
+        __m512d vd = _mm512_setzero_pd(), vk = _mm512_setzero_pd();
+        size_t jj = 0;
+        for (; jj + 7u < d; jj += 8u) {
+            __m512d qv = _mm512_loadu_pd(q + jj);
+            __m512d kv = _mm512_loadu_pd(k + jj);
+            __m512d t = _mm512_sub_pd(qv, kv);
+            vd = _mm512_fmadd_pd(t, t, vd);
+            vk = _mm512_fmadd_pd(kv, kv, vk);
+        }
+        double diff2 = _mm512_reduce_add_pd(vd), k2 = _mm512_reduce_add_pd(vk);
+        for (; jj < d; jj++) {
+            double dq = q[jj] - k[jj];
+            diff2 += dq * dq;
+            k2 += k[jj] * k[jj];
+        }
+        scores[i] = wba_geo_score_value(c, beta, inv_sqD, diff2, q2, k2);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void wba_midpoint_accum_avx2(const double *vbuf, size_t stride,
+                                    const double *w, int nslots, size_t d,
+                                    double c, double *mK, double *S_out)
+{
+    double meps = wba_tun()->midpoint_eps;
+    double S = 0.0;
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0;
+    for (int i = 0; i < nslots; i++) {
+        const double *p = vbuf + (size_t)i * stride;
+        __m256d r2 = _mm256_setzero_pd();
+        size_t j = 0;
+        for (; j + 3u < d; j += 4u) {
+            __m256d pv = _mm256_loadu_pd(p + j);
+            r2 = _mm256_fmadd_pd(pv, pv, r2);
+        }
+        double rr = wba_hsum256(r2);
+        for (; j < d; j++) rr += p[j] * p[j];
+        double a = 1.0 - c * rr;
+        if (a < meps) a = meps;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        S += wi * gamma;
+        double scale = 2.0 * wi / a;
+        __m256d vs = _mm256_set1_pd(scale);
+        size_t jj = 0;
+        for (; jj + 3u < d; jj += 4u) {
+            __m256d pv = _mm256_loadu_pd(p + jj);
+            __m256d mv = _mm256_loadu_pd(mK + jj);
+            mv = _mm256_fmadd_pd(vs, pv, mv);
+            _mm256_storeu_pd(mK + jj, mv);
+        }
+        for (; jj < d; jj++) mK[jj] += scale * p[jj];
+    }
+    *S_out = S;
+}
+#endif
+
+static void wba_geo_scores_block(const double *q, const double *kbuf, size_t stride,
+                                 size_t d, int nslots, double c, double beta,
+                                 double inv_sqD, double *scores)
+{
+#if WBA_X86_DISPATCH
+    int lvl = wba_isa_level();
+    if (lvl >= WBA_ISA_AVX512 && d >= 8u) {
+        wba_geo_scores_block_avx512(q, kbuf, stride, d, nslots, c, beta, inv_sqD, scores);
+        return;
+    }
+    if (lvl >= WBA_ISA_AVX2 && d >= 4u) {
+        wba_geo_scores_block_avx2(q, kbuf, stride, d, nslots, c, beta, inv_sqD, scores);
+        return;
+    }
+#endif
+    wba_geo_scores_block_scalar(q, kbuf, stride, d, nslots, c, beta, inv_sqD, scores);
+}
+
+static void wba_midpoint_accum(const double *vbuf, size_t stride, const double *w,
+                               int nslots, size_t d, double c, double *mK, double *S_out)
+{
+#if WBA_X86_DISPATCH
+    int lvl = wba_isa_level();
+    if (lvl >= WBA_ISA_AVX2 && d >= 4u) {
+        wba_midpoint_accum_avx2(vbuf, stride, w, nslots, d, c, mK, S_out);
+        return;
+    }
+#endif
+    wba_midpoint_accum_scalar(vbuf, stride, w, nslots, d, c, mK, S_out);
+}
+
 static void wba_matvec(const float *W, const float *x, float *y, size_t rows, size_t cols)
 {
 #if WUBU_BALL_ATTN_USE_KERNELS
@@ -1737,6 +2538,8 @@ int wubu_ball_attn_slot_compact(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg
             memset(st->v_ring + (size_t)live * D, 0, (W - (size_t)live) * D * sizeof(float));
         }
     }
+    wba_telemetry_record("slot_compact", 0u, (uint64_t)live, wba_isa_level(),
+                         0.0, 0.0, 0.0, 0);
     return (int)live;
 }
 
@@ -1786,6 +2589,66 @@ int wubu_ball_attn_curvature_schedule(const WuBuBallAttnCfg *cfg,
     return WBA_OK;
 }
 
+static size_t wba_step_scratch_bytes(const WuBuBallAttnCfg *cfg)
+{
+    size_t D = cfg->d_model, H = cfg->n_heads, DH = cfg->d_head, W = cfg->attn_window;
+    size_t DHp = (DH + 7u) & ~(size_t)7u;
+    size_t bytes = 5u * D * sizeof(float) + 4u * D * sizeof(double) +
+                   2u * H * (W + 1u) * DHp * sizeof(double) +
+                   DHp * sizeof(double) + 2u * (W + 1u) * sizeof(double) + 512u;
+    return (bytes + 63u) & ~(size_t)63u;
+}
+
+size_t wubu_ball_attn_workspace_bytes(const WuBuBallAttnCfg *cfg)
+{
+    if (!cfg) return 0u;
+    return wba_step_scratch_bytes(cfg);
+}
+
+int wubu_ball_attn_workspace_init(WuBuBallAttnWorkspace *ws, const WuBuBallAttnCfg *cfg)
+{
+    if (!ws || !cfg) return WBA_ERR_INVALID;
+    ws->ptr = NULL;
+    ws->bytes = 0u;
+    size_t need = wba_step_scratch_bytes(cfg);
+    if (need == 0u) return WBA_ERR_INVALID;
+    void *p = NULL;
+    if (posix_memalign(&p, 64u, need) != 0 || !p) return WBA_ERR_ALLOC;
+    memset(p, 0, need);
+    ws->ptr = p;
+    ws->bytes = need;
+    return WBA_OK;
+}
+
+void wubu_ball_attn_workspace_free(WuBuBallAttnWorkspace *ws)
+{
+    if (!ws) return;
+    free(ws->ptr);
+    ws->ptr = NULL;
+    ws->bytes = 0u;
+}
+
+static void *wba_bump(unsigned char *base, size_t cap, size_t *used, size_t bytes)
+{
+    size_t off = (*used + 63u) & ~(size_t)63u;
+    if (off > cap || bytes > cap - off) return NULL;
+    *used = off + bytes;
+    return base + off;
+}
+
+static void wba_midpoint_finish(double c, double *mK, double S, double *out, size_t d)
+{
+    if (fabs(S) < 1e-15) S = 1e-15;
+    double invS = 1.0 / S;
+    double k2 = 0.0;
+    for (size_t j = 0; j < d; j++) { mK[j] *= invS; k2 += mK[j] * mK[j]; }
+    double inside = 1.0 - c * k2;
+    if (inside < 1e-15) inside = 1e-15;
+    double denom = 1.0 + sqrt(inside);
+    for (size_t j = 0; j < d; j++) out[j] = mK[j] / denom;
+    (void)wba_clamp_ball_point(c, out, d);
+}
+
 static int wba_step_core(const WuBuBallAttnCfg *cfg,
                          const WbaCurvTable *ct,
                          WuBuBallAttnSlotState *st,
@@ -1793,7 +2656,8 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
                          const float *w_q, const float *w_k,
                          const float *w_v, const float *w_o,
                          const float *log_beta,
-                         float *out, double *out_max_bn2)
+                         float *out, double *out_max_bn2,
+                         unsigned char *ext_scratch, size_t ext_bytes)
 {
     if (!cfg || !ct || !st || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
         !log_beta || !out || cfg->attn_window == 0u) {
@@ -1826,30 +2690,39 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     const bool euc = (cfg->euclidean_mode != 0);
     const double tau = cfg->tangent_beta;
     const double rho = cfg->nest_decay;
+    const size_t DHp = (DH + 7u) & ~(size_t)7u; /* 64-byte-aligned head stride */
 
-    size_t scratch = 5u * D * sizeof(float) + 4u * D * sizeof(double) +
-                     (W + 1u) * D * sizeof(double) * 2u +
-                     (W + 1u) * (2u * sizeof(double) + 2u * sizeof(void *)) + 4096u;
-    if (wba_arena_begin(scratch) != WBA_OK) return WBA_ERR_ALLOC;
+    const size_t scratch = wba_step_scratch_bytes(cfg);
+    unsigned char *sbase = NULL;
+    size_t scap = 0u, sused = 0u;
+    if (ext_scratch && ext_bytes >= scratch) {
+        sbase = ext_scratch;
+        scap = ext_bytes;
+    } else {
+        if (wba_arena_begin(scratch) != WBA_OK) return WBA_ERR_ALLOC;
+        sbase = g_wba_arena.base;
+        scap = g_wba_arena.cap;
+    }
 
-    float *xn   = (float *)wba_arena_take(D * sizeof(float));
-    float *uq   = (float *)wba_arena_take(D * sizeof(float));
-    float *uk   = (float *)wba_arena_take(D * sizeof(float));
-    float *uv   = (float *)wba_arena_take(D * sizeof(float));
-    double *qh  = (double *)wba_arena_take(D * sizeof(double));
-    double *kh  = (double *)wba_arena_take(D * sizeof(double));
-    double *vh  = (double *)wba_arena_take(D * sizeof(double));
-    double *yh  = (double *)wba_arena_take(D * sizeof(double));
-    const double **kp = (const double **)wba_arena_take((W + 1u) * sizeof(*kp));
-    const double **vp = (const double **)wba_arena_take((W + 1u) * sizeof(*vp));
-    double *slotK = (double *)wba_arena_take((W + 1u) * D * sizeof(double));
-    double *slotV = (double *)wba_arena_take((W + 1u) * D * sizeof(double));
-    double *scores = (double *)wba_arena_take((W + 1u) * sizeof(double));
-    double *pw = (double *)wba_arena_take((W + 1u) * sizeof(double));
-    float *otmp = (float *)wba_arena_take(D * sizeof(float));
+    float *xn   = (float *)wba_bump(sbase, scap, &sused, D * sizeof(float));
+    float *uq   = (float *)wba_bump(sbase, scap, &sused, D * sizeof(float));
+    float *uk   = (float *)wba_bump(sbase, scap, &sused, D * sizeof(float));
+    float *uv   = (float *)wba_bump(sbase, scap, &sused, D * sizeof(float));
+    float *otmp = (float *)wba_bump(sbase, scap, &sused, D * sizeof(float));
+    double *qh  = (double *)wba_bump(sbase, scap, &sused, D * sizeof(double));
+    double *kh  = (double *)wba_bump(sbase, scap, &sused, D * sizeof(double));
+    double *vh  = (double *)wba_bump(sbase, scap, &sused, D * sizeof(double));
+    double *yh  = (double *)wba_bump(sbase, scap, &sused, D * sizeof(double));
+    double *pk  = (double *)wba_bump(sbase, scap, &sused,
+                                     H * (W + 1u) * DHp * sizeof(double));
+    double *pv  = (double *)wba_bump(sbase, scap, &sused,
+                                     H * (W + 1u) * DHp * sizeof(double));
+    double *qt_pack = (double *)wba_bump(sbase, scap, &sused, DHp * sizeof(double));
+    double *scores = (double *)wba_bump(sbase, scap, &sused, (W + 1u) * sizeof(double));
+    double *pw = (double *)wba_bump(sbase, scap, &sused, (W + 1u) * sizeof(double));
 
-    if (!xn || !uq || !uk || !uv || !qh || !kh || !vh || !yh || !kp || !vp ||
-        !slotK || !slotV || !scores || !pw || !otmp) {
+    if (!xn || !uq || !uk || !uv || !otmp || !qh || !kh || !vh || !yh ||
+        !pk || !pv || !qt_pack || !scores || !pw) {
         return WBA_ERR_ALLOC;
     }
 
@@ -1872,8 +2745,9 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
                 ssq += qv * qv;
                 ssk += kv * kv;
             }
-            double rq = 1.0 / sqrt(ssq / (double)DH + 1e-5);
-            double rk = 1.0 / sqrt(ssk / (double)DH + 1e-5);
+            double qke = wba_tun()->qk_norm_eps;
+            double rq = 1.0 / sqrt(ssq / (double)DH + qke);
+            double rk = 1.0 / sqrt(ssk / (double)DH + qke);
             for (size_t j = 0; j < DH; j++) {
                 uq[base + j] = (float)((double)uq[base + j] * rq * s_h);
                 uk[base + j] = (float)((double)uk[base + j] * rk * s_h);
@@ -1962,65 +2836,68 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
         st->v_ring[(size_t)pos * D + j] = (float)vh[j];
     }
 
-    /* Build slot point arrays (into slotK/slotV) for the active window. */
     int nslots = 0;
-    if (t < W) {
-        nslots = (int)(t + 1u);
-        for (uint32_t i = 0; i <= t; i++) {
-            for (size_t j = 0; j < D; j++) {
-                slotK[(size_t)i * D + j] = (double)st->k_ring[(size_t)i * D + j];
-                slotV[(size_t)i * D + j] = (double)st->v_ring[(size_t)i * D + j];
+    if (t < W) nslots = (int)(t + 1u);
+    else if (!euc && rho > 0.0) nslots = (int)(W + 1u);
+    else nslots = (int)W;
+
+    /* Pack active KV window into 64-byte-aligned per-head tiles. */
+    for (size_t h = 0; h < H; h++) {
+        size_t kh_idx = wba_kv_head(cfg, h) * DH;
+        double *pk_h = pk + h * (W + 1u) * DHp;
+        double *pv_h = pv + h * (W + 1u) * DHp;
+        for (int i = 0; i < nslots; i++) {
+            const float *srcK = NULL;
+            const float *srcV = NULL;
+            if (t < W) {
+                srcK = st->k_ring + (size_t)i * D + kh_idx;
+                srcV = st->v_ring + (size_t)i * D + kh_idx;
+            } else if (!euc && rho > 0.0) {
+                if (i == 0) {
+                    srcK = st->k_nest + kh_idx;
+                    srcV = st->v_nest + kh_idx;
+                } else {
+                    uint32_t s = t - W + (uint32_t)i;
+                    uint32_t ridx = (uint32_t)(s % W);
+                    srcK = st->k_ring + (size_t)ridx * D + kh_idx;
+                    srcV = st->v_ring + (size_t)ridx * D + kh_idx;
+                }
+            } else {
+                uint32_t s = t - W + 1u + (uint32_t)i;
+                uint32_t ridx = (uint32_t)(s % W);
+                srcK = st->k_ring + (size_t)ridx * D + kh_idx;
+                srcV = st->v_ring + (size_t)ridx * D + kh_idx;
             }
-        }
-    } else if (!euc && rho > 0.0) {
-        nslots = (int)(W + 1u);
-        for (size_t j = 0; j < D; j++) {
-            slotK[j] = (double)st->k_nest[j];
-            slotV[j] = (double)st->v_nest[j];
-        }
-        for (uint32_t i = 1; i <= W; i++) {
-            uint32_t s = t - W + i;
-            uint32_t ridx = (uint32_t)(s % W);
-            for (size_t j = 0; j < D; j++) {
-                slotK[(size_t)i * D + j] = (double)st->k_ring[(size_t)ridx * D + j];
-                slotV[(size_t)i * D + j] = (double)st->v_ring[(size_t)ridx * D + j];
-            }
-        }
-    } else {
-        nslots = (int)W;
-        for (uint32_t i = 0; i < W; i++) {
-            uint32_t s = t - W + 1u + i;
-            uint32_t ridx = (uint32_t)(s % W);
-            for (size_t j = 0; j < D; j++) {
-                slotK[(size_t)i * D + j] = (double)st->k_ring[(size_t)ridx * D + j];
-                slotV[(size_t)i * D + j] = (double)st->v_ring[(size_t)ridx * D + j];
+            for (size_t j = 0; j < DH; j++) {
+                pk_h[(size_t)i * DHp + j] = (double)srcK[j];
+                pv_h[(size_t)i * DHp + j] = (double)srcV[j];
             }
         }
     }
 
     const double inv_sqD = 1.0 / sqrt((double)DH);
+    const double lblim = wba_tun()->log_beta_limit;
     for (size_t h = 0; h < H; h++) {
         const double c_h = ct->c[h];
-        size_t kh_idx = wba_kv_head(cfg, h);
-        for (int i = 0; i < nslots; i++) {
-            kp[i] = slotK + (size_t)i * D + kh_idx * DH;
-            vp[i] = slotV + (size_t)i * D + kh_idx * DH;
-        }
-        const double *qt = qh + h * DH;
+        const double *pk_h = pk + h * (W + 1u) * DHp;
+        const double *pv_h = pv + h * (W + 1u) * DHp;
+        for (size_t j = 0; j < DH; j++) qt_pack[j] = qh[h * DH + j];
+        for (size_t j = DH; j < DHp; j++) qt_pack[j] = 0.0;
+
         double lb = (double)log_beta[h];
-        if (lb > WBA_LOG_BETA_LIMIT) lb = WBA_LOG_BETA_LIMIT;
-        if (lb < -WBA_LOG_BETA_LIMIT) lb = -WBA_LOG_BETA_LIMIT;
+        if (lb > lblim) lb = lblim;
+        if (lb < -lblim) lb = -lblim;
         double beta_h = exp(lb);
 
-        for (int i = 0; i < nslots; i++) {
-            double sc;
-            if (euc) {
-                sc = beta_h * wba_dot(qt, kp[i], DH) * inv_sqD;
-            } else {
-                sc = wba_geo_score_fwd(c_h, beta_h, qt, kp[i], DH);
-            }
-            if (cfg->score_softcap > 0.0) sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
-            scores[i] = sc;
+        if (euc) {
+            wba_dots_block_scalar(qt_pack, pk_h, DHp, DH, nslots, beta_h, inv_sqD, scores);
+        } else {
+            wba_geo_scores_block(qt_pack, pk_h, DHp, DH, nslots, c_h, beta_h,
+                                 inv_sqD, scores);
+        }
+        if (cfg->score_softcap > 0.0) {
+            for (int i = 0; i < nslots; i++)
+                scores[i] = cfg->score_softcap * tanh(scores[i] / cfg->score_softcap);
         }
         double mx = -1e30;
         for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
@@ -2036,12 +2913,14 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
         if (euc) {
             for (size_t j = 0; j < DH; j++) {
                 double acc = 0.0;
-                for (int i = 0; i < nslots; i++) acc += pw[i] * vp[i][j];
+                for (int i = 0; i < nslots; i++)
+                    acc += pw[i] * pv_h[(size_t)i * DHp + j];
                 yh[h * DH + j] = acc;
             }
         } else {
-            double mP_t[WBA_STACK_D];
-            wba_midpoint_fwd(c_h, vp, pw, nslots, mP_t, DH);
+            double mK[WBA_STACK_D], mP_t[WBA_STACK_D], S = 0.0;
+            wba_midpoint_accum(pv_h, DHp, pw, nslots, DH, c_h, mK, &S);
+            wba_midpoint_finish(c_h, mK, S, mP_t, DH);
             double mn2 = 0.0;
             for (size_t j = 0; j < DH; j++) {
                 if (!isfinite(mP_t[j])) return WBA_ERR_NONFINITE;
@@ -2057,7 +2936,8 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     /* Differential Transformer paired-head subtraction (W2500-0334) */
     if (cfg->attn_diff && (H % 2u) == 0u) {
         for (size_t g = 0; g < H / 2u; g++) {
-            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
+            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g]
+                                          : wba_tun()->diff_lambda_default;
             double lam = 1.0 / (1.0 + exp(-raw));
             size_t b1 = (2u * g) * DH;
             size_t b2 = (2u * g + 1u) * DH;
@@ -2079,6 +2959,11 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     return WBA_OK;
 }
 
+/* Incremental step hot path: runtime AVX2/__AVX512F__ dispatch (wba_isa_level)
+ * over 64-byte-aligned per-head tiles with blocked reductions and a scalar
+ * oracle (wba_geo_scores_block_scalar / wba_midpoint_accum_scalar, AVX2 /
+ * AVX-512). Curvature schedule and reset thresholds come from wba_tun().
+ * Emits a structured telemetry counter record per call. */
 int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
                         WuBuBallAttnSlotState *st,
                         const float *x, const float *ln_w,
@@ -2087,12 +2972,289 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
                         const float *alpha_c, const float *log_beta,
                         float *out, double *out_max_bn2)
 {
-    if (!cfg || !alpha_c) return WBA_ERR_INVALID;
+    double t0 = wba_now_seconds();
+    if (!cfg || !alpha_c) {
+        wba_telemetry_record("step", 0u, 0u, wba_isa_level(), 0.0, 0.0, 0.0, 1);
+        return WBA_ERR_INVALID;
+    }
+    WbaCurvTable ct;
+    int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
+    if (rc == WBA_OK)
+        rc = wba_step_core(cfg, &ct, st, x, ln_w, w_q, w_k, w_v, w_o,
+                           log_beta, out, out_max_bn2, NULL, 0u);
+    double bn2 = (out_max_bn2 && rc == WBA_OK) ? *out_max_bn2 : 0.0;
+    wba_telemetry_record("step", 1u, cfg ? cfg->attn_window : 0u, wba_isa_level(),
+                         wba_now_seconds() - t0, bn2, 0.0, rc != WBA_OK);
+    return rc;
+}
+
+/* Caller-provided bounded scratch variant of wubu_ball_attn_step. The caller
+ * owns a 64-byte-aligned workspace sized by wubu_ball_attn_workspace_bytes(). */
+int wubu_ball_attn_step_ws(const WuBuBallAttnCfg *cfg,
+                           WuBuBallAttnSlotState *st,
+                           WuBuBallAttnWorkspace *ws,
+                           const float *x, const float *ln_w,
+                           const float *w_q, const float *w_k,
+                           const float *w_v, const float *w_o,
+                           const float *alpha_c, const float *log_beta,
+                           float *out, double *out_max_bn2)
+{
+    if (!cfg || !st || !ws || !ws->ptr || !alpha_c) return WBA_ERR_INVALID;
+    size_t need = wba_step_scratch_bytes(cfg);
+    if (ws->bytes < need) return WBA_ERR_CAPACITY;
     WbaCurvTable ct;
     int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
     if (rc != WBA_OK) return rc;
     return wba_step_core(cfg, &ct, st, x, ln_w, w_q, w_k, w_v, w_o,
-                         log_beta, out, out_max_bn2);
+                         log_beta, out, out_max_bn2,
+                         (unsigned char *)ws->ptr, ws->bytes);
+}
+
+/* ---------------- Quantized / compact edge variants --------------------- */
+/* Forward with an int8 per-row-scale output (edge deployment). The f32
+ * reference output stays in out_f32; out_rel_err reports RMS relative error
+ * against it. Also supports a compact bf16 encoding through
+ * wubu_ball_attn_f32_to_compact(). */
+int wubu_ball_attn_forward_quantized(const WuBuBallAttnCfg *cfg,
+                                     const float *x, const float *ln_w,
+                                     const float *w_q, const float *w_k,
+                                     const float *w_v, const float *w_o,
+                                     const float *alpha_c, const float *log_beta,
+                                     size_t T, float *out_f32,
+                                     int8_t *out_q, float *out_scale,
+                                     double *out_rel_err, double *out_max_bn2,
+                                     WuBuBallAttnCache **out_cache)
+{
+    if (!cfg || !out_f32 || !out_q || !out_scale) return WBA_ERR_INVALID;
+    int rc = wubu_ball_attn_forward(cfg, x, ln_w, w_q, w_k, w_v, w_o, alpha_c,
+                                    log_beta, T, out_f32, out_max_bn2, out_cache);
+    if (rc != WBA_OK) return rc;
+    size_t D = cfg->d_model;
+    rc = wubu_ball_attn_quantize_rows(out_f32, out_q, out_scale, T, D);
+    if (rc != WBA_OK) return rc;
+    if (out_rel_err) {
+        float *deq = (float *)malloc(T * D * sizeof(float));
+        if (!deq) return WBA_ERR_ALLOC;
+        wubu_ball_attn_dequantize_rows(out_q, out_scale, deq, T, D);
+        *out_rel_err = wba_rel_l2(out_f32, deq, T * D);
+        free(deq);
+    }
+    return WBA_OK;
+}
+
+int wubu_ball_attn_forward_masked_quantized(const WuBuBallAttnCfg *cfg,
+                                            const float *x, const float *ln_w,
+                                            const float *w_q, const float *w_k,
+                                            const float *w_v, const float *w_o,
+                                            const float *alpha_c, const float *log_beta,
+                                            const uint8_t *attn_mask,
+                                            size_t T, float *out_f32,
+                                            int8_t *out_q, float *out_scale,
+                                            double *out_rel_err, double *out_max_bn2)
+{
+    if (!cfg || !out_f32 || !out_q || !out_scale) return WBA_ERR_INVALID;
+    int rc = wubu_ball_attn_forward_masked(cfg, x, ln_w, w_q, w_k, w_v, w_o,
+                                           alpha_c, log_beta, attn_mask, T,
+                                           out_f32, out_max_bn2);
+    if (rc != WBA_OK) return rc;
+    size_t D = cfg->d_model;
+    rc = wubu_ball_attn_quantize_rows(out_f32, out_q, out_scale, T, D);
+    if (rc != WBA_OK) return rc;
+    if (out_rel_err) {
+        float *deq = (float *)malloc(T * D * sizeof(float));
+        if (!deq) return WBA_ERR_ALLOC;
+        wubu_ball_attn_dequantize_rows(out_q, out_scale, deq, T, D);
+        *out_rel_err = wba_rel_l2(out_f32, deq, T * D);
+        free(deq);
+    }
+    return WBA_OK;
+}
+
+/* Quantized gradient variant: runs the canonical f32 backward and stores the
+ * input gradient as per-row int8 with scales. */
+int wubu_ball_attn_backward_quantized(const WuBuBallAttnCfg *cfg,
+                                      const WuBuBallAttnCache *cache,
+                                      const float *d_out, size_t T,
+                                      float *dx_acc,
+                                      int8_t *dx_q, float *dx_scale,
+                                      double *out_rel_err,
+                                      const float *w_q, const float *w_k,
+                                      const float *w_v, const float *w_o,
+                                      double *d_ln_w,
+                                      double *d_w_q, double *d_w_k,
+                                      double *d_w_v, double *d_w_o,
+                                      double *d_alpha_c, double *d_log_beta)
+{
+    if (!cfg || !cache || !dx_acc || !dx_q || !dx_scale) return WBA_ERR_INVALID;
+    wubu_ball_attn_backward(cfg, cache, d_out, T, dx_acc, w_q, w_k, w_v, w_o,
+                            d_ln_w, d_w_q, d_w_k, d_w_v, d_w_o,
+                            d_alpha_c, d_log_beta);
+    size_t D = cfg->d_model;
+    int rc = wubu_ball_attn_quantize_rows(dx_acc, dx_q, dx_scale, T, D);
+    if (rc != WBA_OK) return rc;
+    if (out_rel_err) {
+        float *deq = (float *)malloc(T * D * sizeof(float));
+        if (!deq) return WBA_ERR_ALLOC;
+        wubu_ball_attn_dequantize_rows(dx_q, dx_scale, deq, T, D);
+        *out_rel_err = wba_rel_l2(dx_acc, deq, T * D);
+        free(deq);
+    }
+    return WBA_OK;
+}
+
+/* ---------------- int8 incremental KV slot (edge / reduced bytes) ------ */
+typedef struct {
+    int8_t  *k_q;       /* [W*D] int8 quantized keys */
+    int8_t  *v_q;       /* [W*D] int8 quantized values */
+    float   *k_scale;   /* [W] per-row scales */
+    float   *v_scale;   /* [W] per-row scales */
+    float   *k_nest;    /* [D] nested summary ball (f32) */
+    float   *v_nest;    /* [D] */
+    float   *f32_tmp;   /* [2*W*D + 2*D] reusable decode workspace */
+    uint32_t count;
+    uint32_t nest_count;
+} WuBuBallAttnQ8Slot;
+
+size_t wubu_ball_attn_q8_slot_bytes(const WuBuBallAttnCfg *cfg)
+{
+    if (!cfg || cfg->attn_window == 0u || cfg->d_model == 0u) return 0u;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    return 2u * W * D * sizeof(int8_t) + 2u * W * sizeof(float) +
+           2u * D * sizeof(float);
+}
+
+int wubu_ball_attn_q8_slot_init(WuBuBallAttnQ8Slot *qs, const WuBuBallAttnCfg *cfg)
+{
+    if (!qs || !cfg || cfg->attn_window == 0u || cfg->d_model == 0u)
+        return WBA_ERR_INVALID;
+    memset(qs, 0, sizeof(*qs));
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    qs->k_q = (int8_t *)calloc(W * D, sizeof(int8_t));
+    qs->v_q = (int8_t *)calloc(W * D, sizeof(int8_t));
+    qs->k_scale = (float *)calloc(W, sizeof(float));
+    qs->v_scale = (float *)calloc(W, sizeof(float));
+    qs->k_nest = (float *)calloc(D, sizeof(float));
+    qs->v_nest = (float *)calloc(D, sizeof(float));
+    qs->f32_tmp = (float *)calloc(2u * W * D + 2u * D, sizeof(float));
+    if (!qs->k_q || !qs->v_q || !qs->k_scale || !qs->v_scale ||
+        !qs->k_nest || !qs->v_nest || !qs->f32_tmp) {
+        free(qs->k_q); free(qs->v_q); free(qs->k_scale); free(qs->v_scale);
+        free(qs->k_nest); free(qs->v_nest); free(qs->f32_tmp);
+        memset(qs, 0, sizeof(*qs));
+        return WBA_ERR_ALLOC;
+    }
+    return WBA_OK;
+}
+
+void wubu_ball_attn_q8_slot_free(WuBuBallAttnQ8Slot *qs)
+{
+    if (!qs) return;
+    free(qs->k_q); free(qs->v_q); free(qs->k_scale); free(qs->v_scale);
+    free(qs->k_nest); free(qs->v_nest); free(qs->f32_tmp);
+    memset(qs, 0, sizeof(*qs));
+}
+
+void wubu_ball_attn_q8_slot_reset(WuBuBallAttnQ8Slot *qs, const WuBuBallAttnCfg *cfg)
+{
+    if (!qs || !cfg) return;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    if (qs->k_q) memset(qs->k_q, 0, W * D * sizeof(int8_t));
+    if (qs->v_q) memset(qs->v_q, 0, W * D * sizeof(int8_t));
+    if (qs->k_scale) memset(qs->k_scale, 0, W * sizeof(float));
+    if (qs->v_scale) memset(qs->v_scale, 0, W * sizeof(float));
+    if (qs->k_nest) memset(qs->k_nest, 0, D * sizeof(float));
+    if (qs->v_nest) memset(qs->v_nest, 0, D * sizeof(float));
+    qs->count = 0;
+    qs->nest_count = 0;
+}
+
+/* Encode the f32 slot rings into the int8 representation. Returns 0 on
+ * success; a second encode of a decoded slot is bit-identical. */
+int wubu_ball_attn_q8_slot_encode(const WuBuBallAttnSlotState *st,
+                                  const WuBuBallAttnCfg *cfg,
+                                  WuBuBallAttnQ8Slot *qs)
+{
+    if (!st || !cfg || !qs || !st->k_ring || !st->v_ring) return WBA_ERR_INVALID;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    if (!qs->k_q || !qs->v_q || !qs->k_scale || !qs->v_scale) return WBA_ERR_INVALID;
+    for (size_t r = 0; r < W; r++) {
+        int rc = wubu_ball_attn_quantize_rows(st->k_ring + r * D, qs->k_q + r * D,
+                                              qs->k_scale + r, 1u, D);
+        if (rc != WBA_OK) return rc;
+        rc = wubu_ball_attn_quantize_rows(st->v_ring + r * D, qs->v_q + r * D,
+                                          qs->v_scale + r, 1u, D);
+        if (rc != WBA_OK) return rc;
+    }
+    memcpy(qs->k_nest, st->k_nest, D * sizeof(float));
+    memcpy(qs->v_nest, st->v_nest, D * sizeof(float));
+    qs->count = st->count;
+    qs->nest_count = st->nest_count;
+    return WBA_OK;
+}
+
+/* Decode into a f32 slot whose ring buffers point at caller-provided memory. */
+int wubu_ball_attn_q8_slot_decode(const WuBuBallAttnQ8Slot *qs,
+                                  const WuBuBallAttnCfg *cfg,
+                                  WuBuBallAttnSlotState *st)
+{
+    if (!qs || !cfg || !st || !st->k_ring || !st->v_ring ||
+        !st->k_nest || !st->v_nest) return WBA_ERR_INVALID;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    for (size_t r = 0; r < W; r++) {
+        int rc = wubu_ball_attn_dequantize_rows(qs->k_q + r * D, qs->k_scale + r,
+                                                st->k_ring + r * D, 1u, D);
+        if (rc != WBA_OK) return rc;
+        rc = wubu_ball_attn_dequantize_rows(qs->v_q + r * D, qs->v_scale + r,
+                                            st->v_ring + r * D, 1u, D);
+        if (rc != WBA_OK) return rc;
+    }
+    memcpy(st->k_nest, qs->k_nest, D * sizeof(float));
+    memcpy(st->v_nest, qs->v_nest, D * sizeof(float));
+    st->count = qs->count;
+    st->nest_count = qs->nest_count;
+    return WBA_OK;
+}
+
+/* Incremental step over the int8 KV cache: decode into the reusable f32
+ * workspace, run the shared step kernel, then re-encode the updated ring. */
+int wubu_ball_attn_step_q8(const WuBuBallAttnCfg *cfg,
+                           WuBuBallAttnQ8Slot *qs,
+                           const float *x, const float *ln_w,
+                           const float *w_q, const float *w_k,
+                           const float *w_v, const float *w_o,
+                           const float *alpha_c, const float *log_beta,
+                           float *out, double *out_max_bn2)
+{
+    if (!cfg || !qs || !qs->f32_tmp || !alpha_c) return WBA_ERR_INVALID;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    WuBuBallAttnSlotState tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.k_ring = qs->f32_tmp;
+    tmp.v_ring = qs->f32_tmp + W * D;
+    tmp.k_nest = qs->f32_tmp + 2u * W * D;
+    tmp.v_nest = qs->f32_tmp + 2u * W * D + D;
+    int rc = wubu_ball_attn_q8_slot_decode(qs, cfg, &tmp);
+    if (rc != WBA_OK) return rc;
+    WbaCurvTable ct;
+    rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
+    if (rc != WBA_OK) return rc;
+    uint32_t old_count = qs->count;
+    rc = wba_step_core(cfg, &ct, &tmp, x, ln_w, w_q, w_k, w_v, w_o,
+                       log_beta, out, out_max_bn2, NULL, 0u);
+    if (rc != WBA_OK) return rc;
+    /* Only the freshly written ring row changed; re-encode just that row. */
+    size_t pos = (size_t)(old_count % (uint32_t)W);
+    rc = wubu_ball_attn_quantize_rows(tmp.k_ring + pos * D, qs->k_q + pos * D,
+                                      qs->k_scale + pos, 1u, D);
+    if (rc != WBA_OK) return rc;
+    rc = wubu_ball_attn_quantize_rows(tmp.v_ring + pos * D, qs->v_q + pos * D,
+                                      qs->v_scale + pos, 1u, D);
+    if (rc != WBA_OK) return rc;
+    memcpy(qs->k_nest, tmp.k_nest, D * sizeof(float));
+    memcpy(qs->v_nest, tmp.v_nest, D * sizeof(float));
+    qs->count = tmp.count;
+    qs->nest_count = tmp.nest_count;
+    return WBA_OK;
 }
 
 /* Per-head curvature table + explicit reset schedule for the incremental
@@ -2121,12 +3283,13 @@ int wubu_ball_attn_step_scheduled(const WuBuBallAttnCfg *cfg,
         base.c[h] = wba_curvature_clamp(cfg, wubu_ball_attn_curvature(
                         cfg->c_min, cfg->c_max, (double)alpha_c_heads[h]));
     }
-    if (reset_period > 0u && (step_index % reset_period) == 0u) {
+    uint32_t period = reset_period ? reset_period : wba_tun()->reset_period;
+    if (period > 0u && (step_index % period) == 0u) {
         wubu_ball_attn_slot_reset(st, cfg);
-        wba_curv_table_rotate(&base, step_index / reset_period, 1u);
+        wba_curv_table_rotate(&base, step_index / period, 1u);
     }
     return wba_step_core(cfg, &base, st, x, ln_w, w_q, w_k, w_v, w_o,
-                         log_beta, out, out_max_bn2);
+                         log_beta, out, out_max_bn2, NULL, 0u);
 }
 
 /* ── Span-aware masked Poincare Ball Attention forward (OMNI-022 / OMNI-034) ── */
@@ -2204,8 +3367,9 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
         for (size_t h = 0; h < H; h++) {
             cache->c_head[h] = ct->c[h];
             double lb = (double)log_beta[h];
-            if (lb > WBA_LOG_BETA_LIMIT) lb = WBA_LOG_BETA_LIMIT;
-            if (lb < -WBA_LOG_BETA_LIMIT) lb = -WBA_LOG_BETA_LIMIT;
+            double lblim = wba_tun()->log_beta_limit;
+            if (lb > lblim) lb = lblim;
+            if (lb < -lblim) lb = -lblim;
             cache->beta[h] = exp(lb);
         }
         memcpy(cache->x, x, TD * sizeof(float));
@@ -2272,8 +3436,9 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
                     ssq += qv * qv;
                     ssk += kv * kv;
                 }
-                double rq = 1.0 / sqrt(ssq / (double)DH + 1e-5);
-                double rk = 1.0 / sqrt(ssk / (double)DH + 1e-5);
+                double qke = wba_tun()->qk_norm_eps;
+                double rq = 1.0 / sqrt(ssq / (double)DH + qke);
+                double rk = 1.0 / sqrt(ssk / (double)DH + qke);
                 rrms_q[t * H + h] = (float)rq;
                 rrms_k[t * H + h] = (float)rk;
                 for (size_t j = 0; j < DH; j++) {
@@ -2340,15 +3505,19 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
     }
 
     /* Stream one query tile at a time; workspace is O(T), never O(T*T). */
-    for (size_t t0 = 0; t0 < T; t0 += WBA_QTILE) {
-        size_t t1 = t0 + WBA_QTILE;
+    size_t qtile = (size_t)wba_tun()->query_tile;
+    for (size_t t0 = 0; t0 < T; t0 += qtile) {
+        size_t t1 = t0 + qtile;
         if (t1 > T) t1 = T;
         for (size_t t = t0; t < t1; t++) {
             const uint8_t *mrow = attn_mask ? (attn_mask + t * T) : NULL;
             for (size_t h = 0; h < H; h++) {
                 const double c_h = ct->c[h];
-                const double beta_h = exp((double)((log_beta[h] > WBA_LOG_BETA_LIMIT) ? WBA_LOG_BETA_LIMIT :
-                                         ((log_beta[h] < -WBA_LOG_BETA_LIMIT) ? -WBA_LOG_BETA_LIMIT : log_beta[h])));
+                double lblim = wba_tun()->log_beta_limit;
+                double lbh = (double)log_beta[h];
+                if (lbh > lblim) lbh = lblim;
+                if (lbh < -lblim) lbh = -lblim;
+                const double beta_h = exp(lbh);
                 const double *qt = q + t * D + h * DH;
                 size_t n_allowed = 0u;
                 double mx = -1e30;
@@ -2432,6 +3601,10 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
     return WBA_OK;
 }
 
+/* Masked forward shares the tiled streaming path and the single backward
+ * core. Thresholds come from wba_tun() (CLI --ball-attn-*), an int8 per-row
+ * quantized variant is available, and per-call counters feed the JSONL
+ * telemetry stream. */
 int wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
                                   const float *x, const float *ln_w,
                                   const float *w_q, const float *w_k,
@@ -2440,13 +3613,22 @@ int wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
                                   const uint8_t *attn_mask,
                                   size_t T, float *out, double *out_max_bn2)
 {
-    if (!cfg || !alpha_c) return WBA_ERR_INVALID;
+    double t0 = wba_now_seconds();
+    if (!cfg || !alpha_c) {
+        wba_telemetry_record("masked_fwd", 0u, 0u, wba_isa_level(), 0.0, 0.0, 0.0, 1);
+        return WBA_ERR_INVALID;
+    }
     WbaCurvTable ct;
     int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
-    if (rc != WBA_OK) return rc;
-    return wba_masked_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
-                                   log_beta, (double)*alpha_c, attn_mask, T,
-                                   out, out_max_bn2, NULL, 0);
+    if (rc == WBA_OK)
+        rc = wba_masked_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
+                                     log_beta, (double)*alpha_c, attn_mask, T,
+                                     out, out_max_bn2, NULL, 0);
+    double bn2 = (out_max_bn2 && rc == WBA_OK) ? *out_max_bn2 : 0.0;
+    wba_telemetry_record("masked_fwd", (uint64_t)T, cfg ? cfg->attn_window : 0u,
+                         wba_isa_level(), wba_now_seconds() - t0, bn2, 0.0,
+                         rc != WBA_OK);
+    return rc;
 }
 
 /* Cached masked forward + shared-core masked backward (new internal API used
@@ -2485,6 +3667,395 @@ void wubu_ball_attn_backward_masked(const WuBuBallAttnCfg *cfg,
     wba_backward_core(cfg, cache, attn_mask ? attn_mask : (const uint8_t *)NULL,
                       d_out, T, dx_acc, w_q, w_k, w_v, w_o, d_ln_w,
                       d_w_q, d_w_k, d_w_v, d_w_o, d_alpha_c, d_log_beta);
+}
+
+/* ---------------- CRC-protected self-describing checkpoints ------------ */
+typedef struct {
+    uint32_t n_heads;
+    uint32_t step_index;
+    uint32_t reset_period;
+    double   c[WUBU_BALL_ATTN_MAX_HEADS];
+} WuBuBallAttnCurvState;
+
+static void wba_hdr_init(WbaSerialHeader *h, uint32_t kind, uint64_t payload_bytes,
+                         const uint64_t *dims, size_t ndims)
+{
+    memset(h, 0, sizeof(*h));
+    h->magic = WBA_SERIAL_MAGIC;
+    h->version = WBA_SERIAL_VERSION;
+    h->kind = kind;
+    h->header_bytes = (uint32_t)sizeof(*h);
+    h->payload_bytes = payload_bytes;
+    h->cfg_fingerprint = wubu_ball_attn_tunables_fingerprint(wba_tun());
+    for (size_t i = 0; i < ndims && i < 8u; i++) h->dims[i] = dims[i];
+    h->crc32 = 0u;
+}
+
+static uint32_t wba_hdr_crc(const WbaSerialHeader *h, const void *payload)
+{
+    WbaSerialHeader hc = *h;
+    hc.crc32 = 0u;
+    uint32_t crc = wba_crc32(&hc, sizeof(hc));
+    if (h->payload_bytes > 0u)
+        crc = wba_crc32_update(crc, payload, (size_t)h->payload_bytes);
+    return crc;
+}
+
+static int wba_hdr_check(const WbaSerialHeader *h, const void *buf, size_t len,
+                         uint32_t kind)
+{
+    if (!h || !buf) return WBA_ERR_INVALID;
+    if (h->magic != WBA_SERIAL_MAGIC || h->version != WBA_SERIAL_VERSION ||
+        h->kind != kind || h->header_bytes != (uint32_t)sizeof(WbaSerialHeader))
+        return WBA_ERR_INVALID;
+    if (h->payload_bytes > (uint64_t)(SIZE_MAX - sizeof(WbaSerialHeader)))
+        return WBA_ERR_CORRUPT;
+    if (len != sizeof(WbaSerialHeader) + (size_t)h->payload_bytes)
+        return WBA_ERR_CORRUPT;
+    const unsigned char *payload = (const unsigned char *)buf + sizeof(WbaSerialHeader);
+    if (wba_hdr_crc(h, payload) != h->crc32) return WBA_ERR_CORRUPT;
+    return WBA_OK;
+}
+
+size_t wubu_ball_attn_slot_state_bytes(const WuBuBallAttnCfg *cfg)
+{
+    if (!cfg || cfg->attn_window == 0u || cfg->d_model == 0u) return 0u;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    size_t payload = 2u * sizeof(uint32_t) + (2u * W * D + 2u * D) * sizeof(float);
+    return sizeof(WbaSerialHeader) + payload;
+}
+
+/* Serialize a recurrent slot state into a CRC-protected self-describing
+ * checkpoint section. */
+int wubu_ball_attn_slot_serialize(const WuBuBallAttnSlotState *st,
+                                  const WuBuBallAttnCfg *cfg,
+                                  void *buf, size_t cap, size_t *out_len)
+{
+    if (!st || !cfg || !buf || !out_len) return WBA_ERR_INVALID;
+    if (!st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest) return WBA_ERR_INVALID;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    if (W == 0u || D == 0u || W > SIZE_MAX / D) return WBA_ERR_INVALID;
+    size_t payload = 2u * sizeof(uint32_t) + (2u * W * D + 2u * D) * sizeof(float);
+    size_t total = sizeof(WbaSerialHeader) + payload;
+    if (cap < total) return WBA_ERR_CAPACITY;
+    uint64_t dims[8] = { D, W, cfg->n_heads, 0, 0, 0, 0, 0 };
+    WbaSerialHeader h;
+    wba_hdr_init(&h, WBA_SERIAL_KIND_SLOT, payload, dims, 3u);
+    unsigned char *p = (unsigned char *)buf;
+    memcpy(p, &h, sizeof(h));
+    p += sizeof(h);
+    uint32_t cnt = st->count, ncnt = st->nest_count;
+    memcpy(p, &cnt, sizeof(cnt)); p += sizeof(cnt);
+    memcpy(p, &ncnt, sizeof(ncnt)); p += sizeof(ncnt);
+    memcpy(p, st->k_ring, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(p, st->v_ring, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(p, st->k_nest, D * sizeof(float)); p += D * sizeof(float);
+    memcpy(p, st->v_nest, D * sizeof(float)); p += D * sizeof(float);
+    h.crc32 = wba_hdr_crc(&h, (const unsigned char *)buf + sizeof(h));
+    memcpy(buf, &h, sizeof(h));
+    *out_len = total;
+    return WBA_OK;
+}
+
+int wubu_ball_attn_slot_deserialize(WuBuBallAttnSlotState *st,
+                                    const WuBuBallAttnCfg *cfg,
+                                    const void *buf, size_t len)
+{
+    if (!st || !cfg || !buf) return WBA_ERR_INVALID;
+    if (len < sizeof(WbaSerialHeader)) return WBA_ERR_CORRUPT;
+    WbaSerialHeader h;
+    memcpy(&h, buf, sizeof(h));
+    int rc = wba_hdr_check(&h, buf, len, WBA_SERIAL_KIND_SLOT);
+    if (rc != WBA_OK) return rc;
+    size_t W = cfg->attn_window, D = cfg->d_model;
+    if (h.dims[0] != (uint64_t)D || h.dims[1] != (uint64_t)W ||
+        h.dims[2] != (uint64_t)cfg->n_heads)
+        return WBA_ERR_INVALID;
+    if (!st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest) {
+        if (wubu_ball_attn_slot_init(st, cfg) != 0) return WBA_ERR_ALLOC;
+    }
+    const unsigned char *p = (const unsigned char *)buf + sizeof(h);
+    uint32_t cnt = 0, ncnt = 0;
+    memcpy(&cnt, p, sizeof(cnt)); p += sizeof(cnt);
+    memcpy(&ncnt, p, sizeof(ncnt)); p += sizeof(ncnt);
+    memcpy(st->k_ring, p, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(st->v_ring, p, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(st->k_nest, p, D * sizeof(float)); p += D * sizeof(float);
+    memcpy(st->v_nest, p, D * sizeof(float)); p += D * sizeof(float);
+    st->count = cnt;
+    st->nest_count = ncnt;
+    return WBA_OK;
+}
+
+int wubu_ball_attn_curv_state_capture(const WuBuBallAttnCfg *cfg,
+                                      const float *alpha_c,
+                                      const float *alpha_c_heads,
+                                      uint32_t step_index, uint32_t reset_period,
+                                      WuBuBallAttnCurvState *cs)
+{
+    if (!cfg || !cs || cfg->n_heads == 0u || cfg->n_heads > WUBU_BALL_ATTN_MAX_HEADS)
+        return WBA_ERR_INVALID;
+    memset(cs, 0, sizeof(*cs));
+    cs->n_heads = cfg->n_heads;
+    cs->step_index = step_index;
+    cs->reset_period = reset_period;
+    return wubu_ball_attn_curvature_schedule(cfg, alpha_c, alpha_c_heads,
+                                             cfg->n_heads, step_index,
+                                             reset_period, cs->c);
+}
+
+/* Combined recurrent checkpoint: KV slot state + curvature schedule state. */
+int wubu_ball_attn_recurrent_serialize(const WuBuBallAttnSlotState *st,
+                                       const WuBuBallAttnCfg *cfg,
+                                       const WuBuBallAttnCurvState *cs,
+                                       void *buf, size_t cap, size_t *out_len)
+{
+    if (!st || !cfg || !cs || !buf || !out_len) return WBA_ERR_INVALID;
+    size_t W = cfg->attn_window, D = cfg->d_model, H = cfg->n_heads;
+    if (W == 0u || D == 0u || H == 0u || H > WUBU_BALL_ATTN_MAX_HEADS || W > SIZE_MAX / D)
+        return WBA_ERR_INVALID;
+    size_t slot_bytes = wubu_ball_attn_slot_state_bytes(cfg);
+    size_t curv_bytes = 3u * sizeof(uint32_t) + H * sizeof(double);
+    size_t payload = (slot_bytes - sizeof(WbaSerialHeader)) + curv_bytes;
+    size_t total = sizeof(WbaSerialHeader) + payload;
+    if (cap < total) return WBA_ERR_CAPACITY;
+    uint64_t dims[8] = { D, W, H, cs->step_index, cs->reset_period, 0, 0, 0 };
+    WbaSerialHeader h;
+    wba_hdr_init(&h, WBA_SERIAL_KIND_RECURRENT, payload, dims, 5u);
+    unsigned char *p = (unsigned char *)buf;
+    memcpy(p, &h, sizeof(h)); p += sizeof(h);
+    uint32_t cnt = st->count, ncnt = st->nest_count;
+    memcpy(p, &cnt, sizeof(cnt)); p += sizeof(cnt);
+    memcpy(p, &ncnt, sizeof(ncnt)); p += sizeof(ncnt);
+    memcpy(p, st->k_ring, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(p, st->v_ring, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(p, st->k_nest, D * sizeof(float)); p += D * sizeof(float);
+    memcpy(p, st->v_nest, D * sizeof(float)); p += D * sizeof(float);
+    uint32_t nheads = cs->n_heads, step = cs->step_index, period = cs->reset_period;
+    memcpy(p, &nheads, sizeof(nheads)); p += sizeof(nheads);
+    memcpy(p, &step, sizeof(step)); p += sizeof(step);
+    memcpy(p, &period, sizeof(period)); p += sizeof(period);
+    memcpy(p, cs->c, H * sizeof(double)); p += H * sizeof(double);
+    h.crc32 = wba_hdr_crc(&h, (const unsigned char *)buf + sizeof(h));
+    memcpy(buf, &h, sizeof(h));
+    *out_len = total;
+    return WBA_OK;
+}
+
+int wubu_ball_attn_recurrent_deserialize(WuBuBallAttnSlotState *st,
+                                         const WuBuBallAttnCfg *cfg,
+                                         WuBuBallAttnCurvState *cs,
+                                         const void *buf, size_t len)
+{
+    if (!st || !cfg || !cs || !buf) return WBA_ERR_INVALID;
+    if (len < sizeof(WbaSerialHeader)) return WBA_ERR_CORRUPT;
+    WbaSerialHeader h;
+    memcpy(&h, buf, sizeof(h));
+    int rc = wba_hdr_check(&h, buf, len, WBA_SERIAL_KIND_RECURRENT);
+    if (rc != WBA_OK) return rc;
+    size_t W = cfg->attn_window, D = cfg->d_model, H = cfg->n_heads;
+    if (h.dims[0] != (uint64_t)D || h.dims[1] != (uint64_t)W ||
+        h.dims[2] != (uint64_t)H)
+        return WBA_ERR_INVALID;
+    if (!st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest) {
+        if (wubu_ball_attn_slot_init(st, cfg) != 0) return WBA_ERR_ALLOC;
+    }
+    const unsigned char *p = (const unsigned char *)buf + sizeof(h);
+    uint32_t cnt = 0, ncnt = 0, nheads = 0, step = 0, period = 0;
+    memcpy(&cnt, p, sizeof(cnt)); p += sizeof(cnt);
+    memcpy(&ncnt, p, sizeof(ncnt)); p += sizeof(ncnt);
+    memcpy(st->k_ring, p, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(st->v_ring, p, W * D * sizeof(float)); p += W * D * sizeof(float);
+    memcpy(st->k_nest, p, D * sizeof(float)); p += D * sizeof(float);
+    memcpy(st->v_nest, p, D * sizeof(float)); p += D * sizeof(float);
+    memcpy(&nheads, p, sizeof(nheads)); p += sizeof(nheads);
+    memcpy(&step, p, sizeof(step)); p += sizeof(step);
+    memcpy(&period, p, sizeof(period)); p += sizeof(period);
+    if (nheads != (uint32_t)H) return WBA_ERR_CORRUPT;
+    memcpy(cs->c, p, H * sizeof(double));
+    st->count = cnt;
+    st->nest_count = ncnt;
+    cs->n_heads = nheads;
+    cs->step_index = step;
+    cs->reset_period = period;
+    return WBA_OK;
+}
+
+/* Forward cache checkpoint (self-describing, CRC-protected). */
+size_t wubu_ball_attn_cache_state_bytes(const WuBuBallAttnCache *c)
+{
+    if (!c) return 0u;
+    size_t TD = c->T * c->D;
+    size_t payload = 2u * sizeof(double) + c->H * 2u * sizeof(double);
+    payload += TD * 5u * sizeof(float);          /* x, xn, Uq, Uk, Uv */
+    payload += c->D * sizeof(float);             /* ln_w */
+    payload += c->T * sizeof(float);             /* rrms */
+    payload += TD * 3u * sizeof(double);         /* q, k, v */
+    payload += TD * sizeof(float);               /* y */
+    payload += c->nnest * c->D * 2u * sizeof(double);
+    payload += c->T * c->H * c->max_slots * sizeof(float); /* p */
+    uint32_t flags = 0u;
+    if (c->Uq_raw) flags |= 1u;
+    if (c->th_cap) flags |= 2u;
+    if (c->y_raw) flags |= 4u;
+    if (flags & 1u) payload += TD * 2u * sizeof(float) + c->T * c->H * 2u * sizeof(float);
+    if (flags & 2u) payload += c->T * c->H * c->max_slots * sizeof(double);
+    if (flags & 4u) payload += TD * sizeof(float);
+    return sizeof(WbaSerialHeader) + payload;
+}
+
+int wubu_ball_attn_cache_serialize(const WuBuBallAttnCache *c,
+                                   void *buf, size_t cap, size_t *out_len)
+{
+    if (!c || !buf || !out_len || c->mla) return WBA_ERR_INVALID;
+    size_t total = wubu_ball_attn_cache_state_bytes(c);
+    if (total == 0u) return WBA_ERR_INVALID;
+    if (cap < total) return WBA_ERR_CAPACITY;
+    size_t TD = c->T * c->D;
+    uint32_t flags = 0u;
+    if (c->Uq_raw) flags |= 1u;
+    if (c->th_cap) flags |= 2u;
+    if (c->y_raw) flags |= 4u;
+    uint64_t dims[8] = { c->T, c->D, c->H, c->DH, c->W, c->max_slots, c->nnest, flags };
+    WbaSerialHeader h;
+    wba_hdr_init(&h, WBA_SERIAL_KIND_CACHE, total - sizeof(WbaSerialHeader), dims, 8u);
+    unsigned char *p = (unsigned char *)buf;
+    memcpy(p, &h, sizeof(h)); p += sizeof(h);
+    memcpy(p, &c->c, sizeof(double)); p += sizeof(double);
+    memcpy(p, &c->alpha_c, sizeof(double)); p += sizeof(double);
+    memcpy(p, c->c_head, c->H * sizeof(double)); p += c->H * sizeof(double);
+    memcpy(p, c->beta, c->H * sizeof(double)); p += c->H * sizeof(double);
+    memcpy(p, c->x, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(p, c->ln_w, c->D * sizeof(float)); p += c->D * sizeof(float);
+    memcpy(p, c->xn, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(p, c->rrms, c->T * sizeof(float)); p += c->T * sizeof(float);
+    memcpy(p, c->Uq, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(p, c->Uk, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(p, c->Uv, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(p, c->q, TD * sizeof(double)); p += TD * sizeof(double);
+    memcpy(p, c->k, TD * sizeof(double)); p += TD * sizeof(double);
+    memcpy(p, c->v, TD * sizeof(double)); p += TD * sizeof(double);
+    memcpy(p, c->y, TD * sizeof(float)); p += TD * sizeof(float);
+    if (c->nnest) {
+        memcpy(p, c->knest, c->nnest * c->D * sizeof(double)); p += c->nnest * c->D * sizeof(double);
+        memcpy(p, c->vnest, c->nnest * c->D * sizeof(double)); p += c->nnest * c->D * sizeof(double);
+    }
+    memcpy(p, c->p, c->T * c->H * c->max_slots * sizeof(float)); p += c->T * c->H * c->max_slots * sizeof(float);
+    if (flags & 1u) {
+        memcpy(p, c->Uq_raw, TD * sizeof(float)); p += TD * sizeof(float);
+        memcpy(p, c->Uk_raw, TD * sizeof(float)); p += TD * sizeof(float);
+        memcpy(p, c->rrms_q, c->T * c->H * sizeof(float)); p += c->T * c->H * sizeof(float);
+        memcpy(p, c->rrms_k, c->T * c->H * sizeof(float)); p += c->T * c->H * sizeof(float);
+    }
+    if (flags & 2u) {
+        memcpy(p, c->th_cap, c->T * c->H * c->max_slots * sizeof(double));
+        p += c->T * c->H * c->max_slots * sizeof(double);
+    }
+    if (flags & 4u) {
+        memcpy(p, c->y_raw, TD * sizeof(float)); p += TD * sizeof(float);
+    }
+    h.crc32 = wba_hdr_crc(&h, (const unsigned char *)buf + sizeof(h));
+    memcpy(buf, &h, sizeof(h));
+    *out_len = total;
+    return WBA_OK;
+}
+
+int wubu_ball_attn_cache_deserialize(WuBuBallAttnCache **out_cache,
+                                     const WuBuBallAttnCfg *cfg,
+                                     const void *buf, size_t len)
+{
+    if (!out_cache || !buf) return WBA_ERR_INVALID;
+    *out_cache = NULL;
+    if (len < sizeof(WbaSerialHeader)) return WBA_ERR_CORRUPT;
+    WbaSerialHeader h;
+    memcpy(&h, buf, sizeof(h));
+    int rc = wba_hdr_check(&h, buf, len, WBA_SERIAL_KIND_CACHE);
+    if (rc != WBA_OK) return rc;
+    size_t T = (size_t)h.dims[0], D = (size_t)h.dims[1], H = (size_t)h.dims[2];
+    size_t DH = (size_t)h.dims[3], W = (size_t)h.dims[4];
+    size_t max_slots = (size_t)h.dims[5], nnest = (size_t)h.dims[6];
+    uint32_t flags = (uint32_t)h.dims[7];
+    if (cfg && (D != cfg->d_model || H != cfg->n_heads || DH != cfg->d_head ||
+                W != cfg->attn_window))
+        return WBA_ERR_INVALID;
+    if (T == 0u || D == 0u || H == 0u || DH == 0u || max_slots == 0u ||
+        T > SIZE_MAX / D || H > WUBU_BALL_ATTN_MAX_HEADS || DH > WBA_STACK_D)
+        return WBA_ERR_CORRUPT;
+    size_t TD = T * D;
+    WuBuBallAttnCache *c = (WuBuBallAttnCache *)calloc(1, sizeof(*c));
+    if (!c) return WBA_ERR_ALLOC;
+    c->T = T; c->D = D; c->H = H; c->DH = DH; c->W = W;
+    c->max_slots = max_slots; c->nnest = nnest;
+    c->c_head = (double *)malloc(H * sizeof(double));
+    c->beta = (double *)malloc(H * sizeof(double));
+    c->x = (float *)malloc(TD * sizeof(float));
+    c->ln_w = (float *)malloc(D * sizeof(float));
+    c->xn = (float *)malloc(TD * sizeof(float));
+    c->rrms = (float *)malloc(T * sizeof(float));
+    c->Uq = (float *)malloc(TD * sizeof(float));
+    c->Uk = (float *)malloc(TD * sizeof(float));
+    c->Uv = (float *)malloc(TD * sizeof(float));
+    c->q = (double *)malloc(TD * sizeof(double));
+    c->k = (double *)malloc(TD * sizeof(double));
+    c->v = (double *)malloc(TD * sizeof(double));
+    c->y = (float *)malloc(TD * sizeof(float));
+    c->p = (float *)malloc(T * H * max_slots * sizeof(float));
+    c->knest = nnest ? (double *)malloc(nnest * D * sizeof(double)) : NULL;
+    c->vnest = nnest ? (double *)malloc(nnest * D * sizeof(double)) : NULL;
+    if (flags & 1u) {
+        c->Uq_raw = (float *)malloc(TD * sizeof(float));
+        c->Uk_raw = (float *)malloc(TD * sizeof(float));
+        c->rrms_q = (float *)malloc(T * H * sizeof(float));
+        c->rrms_k = (float *)malloc(T * H * sizeof(float));
+    }
+    if (flags & 2u)
+        c->th_cap = (double *)malloc(T * H * max_slots * sizeof(double));
+    if (flags & 4u)
+        c->y_raw = (float *)malloc(TD * sizeof(float));
+    if (!c->c_head || !c->beta || !c->x || !c->ln_w || !c->xn || !c->rrms ||
+        !c->Uq || !c->Uk || !c->Uv || !c->q || !c->k || !c->v || !c->y ||
+        !c->p || (nnest && (!c->knest || !c->vnest)) ||
+        ((flags & 1u) && (!c->Uq_raw || !c->Uk_raw || !c->rrms_q || !c->rrms_k)) ||
+        ((flags & 2u) && !c->th_cap) || ((flags & 4u) && !c->y_raw)) {
+        wubu_ball_attn_cache_free(c);
+        return WBA_ERR_ALLOC;
+    }
+    const unsigned char *p = (const unsigned char *)buf + sizeof(h);
+    memcpy(&c->c, p, sizeof(double)); p += sizeof(double);
+    memcpy(&c->alpha_c, p, sizeof(double)); p += sizeof(double);
+    memcpy(c->c_head, p, H * sizeof(double)); p += H * sizeof(double);
+    memcpy(c->beta, p, H * sizeof(double)); p += H * sizeof(double);
+    memcpy(c->x, p, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(c->ln_w, p, D * sizeof(float)); p += D * sizeof(float);
+    memcpy(c->xn, p, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(c->rrms, p, T * sizeof(float)); p += T * sizeof(float);
+    memcpy(c->Uq, p, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(c->Uk, p, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(c->Uv, p, TD * sizeof(float)); p += TD * sizeof(float);
+    memcpy(c->q, p, TD * sizeof(double)); p += TD * sizeof(double);
+    memcpy(c->k, p, TD * sizeof(double)); p += TD * sizeof(double);
+    memcpy(c->v, p, TD * sizeof(double)); p += TD * sizeof(double);
+    memcpy(c->y, p, TD * sizeof(float)); p += TD * sizeof(float);
+    if (nnest) {
+        memcpy(c->knest, p, nnest * D * sizeof(double)); p += nnest * D * sizeof(double);
+        memcpy(c->vnest, p, nnest * D * sizeof(double)); p += nnest * D * sizeof(double);
+    }
+    memcpy(c->p, p, T * H * max_slots * sizeof(float)); p += T * H * max_slots * sizeof(float);
+    if (flags & 1u) {
+        memcpy(c->Uq_raw, p, TD * sizeof(float)); p += TD * sizeof(float);
+        memcpy(c->Uk_raw, p, TD * sizeof(float)); p += TD * sizeof(float);
+        memcpy(c->rrms_q, p, T * H * sizeof(float)); p += T * H * sizeof(float);
+        memcpy(c->rrms_k, p, T * H * sizeof(float)); p += T * H * sizeof(float);
+    }
+    if (flags & 2u) {
+        memcpy(c->th_cap, p, T * H * max_slots * sizeof(double));
+        p += T * H * max_slots * sizeof(double);
+    }
+    if (flags & 4u) {
+        memcpy(c->y_raw, p, TD * sizeof(float)); p += TD * sizeof(float);
+    }
+    *out_cache = c;
+    return WBA_OK;
 }
 
 /* =====================================================================
@@ -3953,6 +5524,432 @@ static int wba_st_fuzz(void)
     return fails;
 }
 
+/* ---------------- Tunables / CLI / fingerprint roundtrip ---------------- */
+static int wba_st_tunables(void)
+{
+    int fails = 0;
+    WuBuBallAttnTunables t;
+    wubu_ball_attn_tunables_default(&t);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_validate(&t) == WBA_OK);
+    uint64_t fp0 = wubu_ball_attn_tunables_fingerprint(&t);
+    WBA_ST_CHECK(fp0 != 0u);
+
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&t, "--ball-attn-q-bound=0.99") == 1);
+    WBA_ST_CHECK(fabs(t.ball_q_bound - 0.99) < 1e-12);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&t, "--ball-attn-query-tile 32") == 1);
+    WBA_ST_CHECK(t.query_tile == 32u);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&t, "--ball-attn-reset-period=7") == 1);
+    WBA_ST_CHECK(t.reset_period == 7u);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&t, "--ball-attn-quant=1") == 1);
+    WBA_ST_CHECK(t.quant_enabled == 1u);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&t, "--ball-attn-unrelated") == 0);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_fingerprint(&t) != fp0);
+
+    uint64_t fp = wubu_ball_attn_tunables_fingerprint(&t);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_set(&t) == WBA_OK);
+    WuBuBallAttnTunables got;
+    WBA_ST_CHECK(wubu_ball_attn_tunables_get(&got) == WBA_OK);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_fingerprint(&got) == fp);
+
+    /* Out-of-range values must be rejected without mutating the table. */
+    WuBuBallAttnTunables bad = t;
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&bad, "--ball-attn-q-bound=1.5") < 0);
+    WBA_ST_CHECK(bad.ball_q_bound == t.ball_q_bound);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&bad, "--ball-attn-query-tile=0") < 0);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_parse_cli(&bad, "--ball-attn-quant-bits=7") < 0);
+    WuBuBallAttnTunables zero;
+    memset(&zero, 0, sizeof(zero));
+    WBA_ST_CHECK(wubu_ball_attn_tunables_validate(&zero) == WBA_ERR_INVALID);
+    wubu_ball_attn_tunables_clear();
+    WBA_ST_CHECK(wubu_ball_attn_tunables_get(&got) == WBA_OK);
+    WBA_ST_CHECK(wubu_ball_attn_tunables_fingerprint(&got) == fp0);
+    return fails;
+}
+
+/* ---------------- Quantized / compact variants ---------------- */
+static int wba_st_quant(void)
+{
+    int fails = 0;
+    WbaRng rng = { 0x51a2b3c4d5e6f709ULL };
+    /* Per-row int8 roundtrip + error bound. */
+    size_t rows = 16u, cols = 32u;
+    float *src = (float *)malloc(rows * cols * sizeof(float));
+    float *deq = (float *)malloc(rows * cols * sizeof(float));
+    int8_t *q1 = (int8_t *)malloc(rows * cols);
+    int8_t *q2 = (int8_t *)malloc(rows * cols);
+    float *s1 = (float *)malloc(rows * sizeof(float));
+    float *s2 = (float *)malloc(rows * sizeof(float));
+    if (!src || !deq || !q1 || !q2 || !s1 || !s2) {
+        free(src); free(deq); free(q1); free(q2); free(s1); free(s2);
+        return 1;
+    }
+    for (size_t i = 0; i < rows * cols; i++) src[i] = 3.0f * (float)wba_rng_sym(&rng);
+    WBA_ST_CHECK(wubu_ball_attn_quantize_rows(src, q1, s1, rows, cols) == WBA_OK);
+    WBA_ST_CHECK(wubu_ball_attn_dequantize_rows(q1, s1, deq, rows, cols) == WBA_OK);
+    WBA_ST_CHECK(wba_rel_l2(src, deq, rows * cols) <= 0.02);
+    /* Re-quantizing the decoded rows reproduces the exact encoded bytes. */
+    WBA_ST_CHECK(wubu_ball_attn_quantize_rows(deq, q2, s2, rows, cols) == WBA_OK);
+    WBA_ST_CHECK(memcmp(q1, q2, rows * cols) == 0);
+    WBA_ST_CHECK(memcmp(s1, s2, rows * sizeof(float)) == 0);
+
+    /* Compact float16-style bit-exact roundtrip. */
+    for (size_t i = 0; i < rows * cols; i++) {
+        uint16_t b = wubu_ball_attn_f32_to_compact(src[i]);
+        float f = wubu_ball_attn_compact_to_f32(b);
+        WBA_ST_CHECK(wubu_ball_attn_f32_to_compact(f) == b);
+    }
+
+    /* Forward/masked/backward quantized variants with real attention. */
+    size_t DH = 4u, H = 2u, D = 8u, T = 6u, W = 4u;
+    WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, 0);
+    float *x = (float *)malloc(T * D * sizeof(float));
+    float *ln = (float *)malloc(D * sizeof(float));
+    float *wq = (float *)malloc(D * D * sizeof(float));
+    float *wk = (float *)malloc(D * D * sizeof(float));
+    float *wv = (float *)malloc(D * D * sizeof(float));
+    float *wo = (float *)malloc(D * D * sizeof(float));
+    float *lb = (float *)malloc(H * sizeof(float));
+    float *of = (float *)malloc(T * D * sizeof(float));
+    float *of2 = (float *)malloc(T * D * sizeof(float));
+    int8_t *oq = (int8_t *)malloc(T * D);
+    float *os = (float *)malloc(T * sizeof(float));
+    float *dout = (float *)malloc(T * D * sizeof(float));
+    float *dx = (float *)malloc(T * D * sizeof(float));
+    int8_t *dqx = (int8_t *)malloc(T * D);
+    float *dsx = (float *)malloc(T * sizeof(float));
+    double *dln = (double *)calloc(D, sizeof(double));
+    double *dwq = (double *)calloc(D * D, sizeof(double));
+    double *dwk = (double *)calloc(D * D, sizeof(double));
+    double *dwv = (double *)calloc(D * D, sizeof(double));
+    double *dwo = (double *)calloc(D * D, sizeof(double));
+    double *dlb = (double *)calloc(H, sizeof(double));
+    uint8_t mask[36];
+    WuBuBallAttnCache *cache = NULL;
+    if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !of || !of2 || !oq ||
+        !os || !dout || !dx || !dqx || !dsx || !dln || !dwq || !dwk ||
+        !dwv || !dwo || !dlb) {
+        free(src); free(deq); free(q1); free(q2); free(s1); free(s2);
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo); free(lb);
+        free(of); free(of2); free(oq); free(os); free(dout); free(dx);
+        free(dqx); free(dsx); free(dln); free(dwq); free(dwk); free(dwv);
+        free(dwo); free(dlb);
+        return fails + 1;
+    }
+    for (size_t i = 0; i < T * D; i++) x[i] = 0.3f * (float)wba_rng_sym(&rng);
+    for (size_t i = 0; i < D; i++) ln[i] = 1.0f;
+    for (size_t i = 0; i < D * D; i++) {
+        wq[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wk[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wv[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wo[i] = 0.15f * (float)wba_rng_sym(&rng);
+    }
+    for (size_t h = 0; h < H; h++) lb[h] = 0.1f;
+    for (size_t i = 0; i < T * D; i++) dout[i] = 0.2f * (float)wba_rng_sym(&rng);
+    for (size_t t = 0; t < T; t++)
+        for (size_t s = 0; s < T; s++) mask[t * T + s] = (uint8_t)(s <= t);
+    float alpha = 0.2f;
+    double rel = 1.0, relm = 1.0, relb = 1.0;
+    int rc = wubu_ball_attn_forward_quantized(&cfg, x, ln, wq, wk, wv, wo,
+                                              &alpha, lb, T, of, oq, os, &rel,
+                                              NULL, &cache);
+    WBA_ST_CHECK(rc == WBA_OK);
+    WBA_ST_CHECK(rel <= 0.02);
+    WBA_ST_CHECK(cache != NULL);
+    rc = wubu_ball_attn_forward_masked_quantized(&cfg, x, ln, wq, wk, wv, wo,
+                                                 &alpha, lb, mask, T, of2, oq,
+                                                 os, &relm, NULL);
+    WBA_ST_CHECK(rc == WBA_OK);
+    WBA_ST_CHECK(relm <= 0.02);
+    rc = wubu_ball_attn_backward_quantized(&cfg, cache, dout, T, dx, dqx, dsx,
+                                           &relb, wq, wk, wv, wo, dln, dwq,
+                                           dwk, dwv, dwo, &(double){0}, dlb);
+    WBA_ST_CHECK(rc == WBA_OK);
+    WBA_ST_CHECK(relb <= 0.02);
+    wubu_ball_attn_cache_free(cache);
+    cache = NULL;
+
+    /* int8 incremental KV slot: reduced bytes + <=2% error + bit-exact roundtrip. */
+    WuBuBallAttnSlotState st;
+    WuBuBallAttnQ8Slot qs;
+    WBA_ST_CHECK(wubu_ball_attn_slot_init(&st, &cfg) == 0);
+    WBA_ST_CHECK(wubu_ball_attn_q8_slot_init(&qs, &cfg) == 0);
+    float *of_step = (float *)malloc(T * D * sizeof(float));
+    float *q8_step = (float *)malloc(T * D * sizeof(float));
+    if (!of_step || !q8_step) {
+        fails++;
+    } else {
+        for (size_t t = 0; t < T; t++) {
+            int r1 = wubu_ball_attn_step(&cfg, &st, x + t * D, ln, wq, wk, wv,
+                                         wo, &alpha, lb, of_step + t * D, NULL);
+            int r2 = wubu_ball_attn_step_q8(&cfg, &qs, x + t * D, ln, wq, wk,
+                                            wv, wo, &alpha, lb, q8_step + t * D, NULL);
+            WBA_ST_CHECK(r1 == 0 && r2 == 0);
+        }
+        WBA_ST_CHECK(wba_rel_l2(of_step, q8_step, T * D) <= 0.02);
+        size_t f32_bytes = (size_t)(2u * W * D + 2u * D) * sizeof(float);
+        size_t q8_bytes = wubu_ball_attn_q8_slot_bytes(&cfg);
+        WBA_ST_CHECK(q8_bytes * 2u <= f32_bytes);
+        /* Encoded bytes roundtrip bit-exactly through decode -> re-encode. */
+        WuBuBallAttnQ8Slot qs2;
+        WBA_ST_CHECK(wubu_ball_attn_q8_slot_init(&qs2, &cfg) == 0);
+        WuBuBallAttnSlotState tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        float *tk = (float *)calloc(W * D, sizeof(float));
+        float *tv = (float *)calloc(W * D, sizeof(float));
+        float *tkn = (float *)calloc(D, sizeof(float));
+        float *tvn = (float *)calloc(D, sizeof(float));
+        if (tk && tv && tkn && tvn) {
+            tmp.k_ring = tk; tmp.v_ring = tv; tmp.k_nest = tkn; tmp.v_nest = tvn;
+            WBA_ST_CHECK(wubu_ball_attn_q8_slot_decode(&qs, &cfg, &tmp) == 0);
+            WBA_ST_CHECK(wubu_ball_attn_q8_slot_encode(&tmp, &cfg, &qs2) == 0);
+            WBA_ST_CHECK(memcmp(qs.k_q, qs2.k_q, W * D) == 0);
+            WBA_ST_CHECK(memcmp(qs.v_q, qs2.v_q, W * D) == 0);
+            WBA_ST_CHECK(memcmp(qs.k_scale, qs2.k_scale, W * sizeof(float)) == 0);
+            WBA_ST_CHECK(memcmp(qs.v_scale, qs2.v_scale, W * sizeof(float)) == 0);
+        } else {
+            fails++;
+        }
+        free(tk); free(tv); free(tkn); free(tvn);
+        wubu_ball_attn_q8_slot_free(&qs2);
+    }
+    free(of_step); free(q8_step);
+    wubu_ball_attn_q8_slot_free(&qs);
+    wubu_ball_attn_slot_free(&st);
+
+    free(src); free(deq); free(q1); free(q2); free(s1); free(s2);
+    free(x); free(ln); free(wq); free(wk); free(wv); free(wo); free(lb);
+    free(of); free(of2); free(oq); free(os); free(dout); free(dx);
+    free(dqx); free(dsx); free(dln); free(dwq); free(dwk); free(dwv);
+    free(dwo); free(dlb);
+    return fails;
+}
+
+/* ---------------- Telemetry counters + JSONL emission ---------------- */
+static int wba_st_telemetry(void)
+{
+    int fails = 0;
+    wubu_ball_attn_stats_reset();
+    WuBuBallAttnTunables saved;
+    WBA_ST_CHECK(wubu_ball_attn_tunables_get(&saved) == WBA_OK);
+
+    WuBuBallAttnCfg cfg = wba_test_cfg(8u, 2u, 4u, 4u, 0);
+    float x[32], ln[8], wq[64], out[32], lb[2] = {0};
+    for (int i = 0; i < 32; i++) x[i] = 0.05f * (float)((i % 7) - 3);
+    for (int i = 0; i < 8; i++) ln[i] = 1.0f;
+    for (int i = 0; i < 64; i++) wq[i] = 0.01f * (float)((i % 5) - 2);
+    float alpha = 0.0f;
+    WuBuBallAttnSlotState st;
+    WBA_ST_CHECK(wubu_ball_attn_slot_init(&st, &cfg) == 0);
+    double bn2 = 0.0;
+    WBA_ST_CHECK(wubu_ball_attn_forward(&cfg, x, ln, wq, wq, wq, wq, &alpha,
+                                        lb, 4u, out, &bn2, NULL) == 0);
+    WBA_ST_CHECK(wubu_ball_attn_step(&cfg, &st, x, ln, wq, wq, wq, wq,
+                                     &alpha, lb, out, &bn2) == 0);
+    wubu_ball_attn_slot_reset(&st, &cfg);
+    wubu_ball_attn_slot_free(&st);
+
+    WuBuBallAttnStats stats;
+    WBA_ST_CHECK(wubu_ball_attn_stats_get(&stats) == WBA_OK);
+    WBA_ST_CHECK(stats.calls >= 3u);
+    WBA_ST_CHECK(stats.tokens >= 4u);
+    WBA_ST_CHECK(stats.n_records >= 3u);
+    WBA_ST_CHECK(stats.n_records <= wba_tun()->telemetry_capacity);
+
+    const char *path = "/tmp/wba_telemetry_selftest.jsonl";
+    remove(path);
+    WBA_ST_CHECK(wubu_ball_attn_stats_emit_jsonl(path) == WBA_OK);
+    FILE *fp = fopen(path, "r");
+    WBA_ST_CHECK(fp != NULL);
+    if (fp) {
+        char line[512];
+        int lines = 0;
+        while (fgets(line, sizeof(line), fp) && lines < 8) {
+            WBA_ST_CHECK(strstr(line, "\"op\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"seq\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"isa\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"tokens\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"slots\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"errors\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"seconds\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"max_bn2\":") != NULL);
+            WBA_ST_CHECK(strstr(line, "\"error\":") != NULL);
+            lines++;
+        }
+        WBA_ST_CHECK(lines >= 1);
+        fclose(fp);
+    }
+    remove(path);
+    wubu_ball_attn_stats_reset();
+    return fails;
+}
+
+/* ---------------- CRC checkpoints + replay verification ---------------- */
+static int wba_st_serialize(void)
+{
+    int fails = 0;
+    WbaRng rng = { 0x2468ace013579bdfULL };
+    size_t DH = 4u, H = 2u, D = 8u, W = 4u, T = 6u;
+    WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, 0);
+    float *x = (float *)malloc(T * D * sizeof(float));
+    float *ln = (float *)malloc(D * sizeof(float));
+    float *wq = (float *)malloc(D * D * sizeof(float));
+    float *wk = (float *)malloc(D * D * sizeof(float));
+    float *wv = (float *)malloc(D * D * sizeof(float));
+    float *wo = (float *)malloc(D * D * sizeof(float));
+    float *lb = (float *)malloc(H * sizeof(float));
+    float *out = (float *)malloc(T * D * sizeof(float));
+    float *dout = (float *)malloc(T * D * sizeof(float));
+    float *dx1 = (float *)calloc(T * D, sizeof(float));
+    float *dx2 = (float *)calloc(T * D, sizeof(float));
+    double *dln1 = (double *)calloc(D, sizeof(double));
+    double *dln2 = (double *)calloc(D, sizeof(double));
+    double *dwq1 = (double *)calloc(D * D, sizeof(double));
+    double *dwq2 = (double *)calloc(D * D, sizeof(double));
+    double *dwk1 = (double *)calloc(D * D, sizeof(double));
+    double *dwk2 = (double *)calloc(D * D, sizeof(double));
+    double *dwv1 = (double *)calloc(D * D, sizeof(double));
+    double *dwv2 = (double *)calloc(D * D, sizeof(double));
+    double *dwo1 = (double *)calloc(D * D, sizeof(double));
+    double *dwo2 = (double *)calloc(D * D, sizeof(double));
+    double *dlb1 = (double *)calloc(H, sizeof(double));
+    double *dlb2 = (double *)calloc(H, sizeof(double));
+    double da1 = 0.0, da2 = 0.0;
+    if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !out || !dout ||
+        !dx1 || !dx2 || !dln1 || !dln2 || !dwq1 || !dwq2 || !dwk1 || !dwk2 ||
+        !dwv1 || !dwv2 || !dwo1 || !dwo2 || !dlb1 || !dlb2)
+        fails++;
+    else {
+        for (size_t i = 0; i < T * D; i++) x[i] = 0.3f * (float)wba_rng_sym(&rng);
+        for (size_t i = 0; i < D; i++) ln[i] = 1.0f;
+        for (size_t i = 0; i < D * D; i++) {
+            wq[i] = 0.15f * (float)wba_rng_sym(&rng);
+            wk[i] = 0.15f * (float)wba_rng_sym(&rng);
+            wv[i] = 0.15f * (float)wba_rng_sym(&rng);
+            wo[i] = 0.15f * (float)wba_rng_sym(&rng);
+        }
+        for (size_t h = 0; h < H; h++) lb[h] = 0.1f;
+        for (size_t i = 0; i < T * D; i++) dout[i] = 0.2f * (float)wba_rng_sym(&rng);
+        float alpha = 0.2f;
+
+        /* Forward-cache checkpoint + backward replay is bit-exact. */
+        WuBuBallAttnCache *c1 = NULL, *c2 = NULL;
+        WBA_ST_CHECK(wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo,
+                                            &alpha, lb, T, out, NULL, &c1) == 0);
+        if (c1) {
+            size_t need = wubu_ball_attn_cache_state_bytes(c1);
+            WBA_ST_CHECK(need > sizeof(WbaSerialHeader));
+            unsigned char *buf = (unsigned char *)malloc(need);
+            WBA_ST_CHECK(buf != NULL);
+            if (buf) {
+                size_t got = 0;
+                WBA_ST_CHECK(wubu_ball_attn_cache_serialize(c1, buf, need, &got) == 0);
+                WBA_ST_CHECK(got == need);
+                WBA_ST_CHECK(wubu_ball_attn_cache_deserialize(&c2, &cfg, buf, got) == 0);
+                WBA_ST_CHECK(c2 != NULL);
+                if (c2) {
+                    wubu_ball_attn_backward(&cfg, c1, dout, T, dx1, wq, wk, wv, wo,
+                                            dln1, dwq1, dwk1, dwv1, dwo1, &da1, dlb1);
+                    wubu_ball_attn_backward(&cfg, c2, dout, T, dx2, wq, wk, wv, wo,
+                                            dln2, dwq2, dwk2, dwv2, dwo2, &da2, dlb2);
+                    WBA_ST_CHECK(memcmp(dx1, dx2, T * D * sizeof(float)) == 0);
+                    WBA_ST_CHECK(memcmp(dln1, dln2, D * sizeof(double)) == 0);
+                    WBA_ST_CHECK(memcmp(dwq1, dwq2, D * D * sizeof(double)) == 0);
+                    WBA_ST_CHECK(memcmp(dlb1, dlb2, H * sizeof(double)) == 0);
+                    WBA_ST_CHECK(da1 == da2);
+                    wubu_ball_attn_cache_free(c2);
+                    c2 = NULL;
+                }
+                /* Corrupt payload byte -> CRC rejection. */
+                buf[sizeof(WbaSerialHeader) + 5u] ^= 0xA5u;
+                WBA_ST_CHECK(wubu_ball_attn_cache_deserialize(&c2, &cfg, buf, got) == WBA_ERR_CORRUPT);
+                WBA_ST_CHECK(c2 == NULL);
+                free(buf);
+            }
+            wubu_ball_attn_cache_free(c1);
+        }
+
+        /* Recurrent slot + curvature schedule checkpoint + replay. */
+        WuBuBallAttnSlotState s1, s2;
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(&s1, &cfg) == 0);
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(&s2, &cfg) == 0);
+        float ah[2] = { -1.2f, 1.1f };
+        float o1[8], o2[8];
+        for (size_t t = 0; t < 3u; t++)
+            WBA_ST_CHECK(wubu_ball_attn_step_scheduled(&cfg, &s1, ah, (uint32_t)t, 0u,
+                                                       x + t * D, ln, wq, wk, wv,
+                                                       wo, lb, o1, NULL) == 0);
+        WuBuBallAttnCurvState cs1, cs2;
+        WBA_ST_CHECK(wubu_ball_attn_curv_state_capture(&cfg, NULL, ah, 3u, 2u, &cs1) == 0);
+        size_t rneed = sizeof(WbaSerialHeader) + 2u * sizeof(uint32_t) +
+                       (2u * W * D + 2u * D) * sizeof(float) +
+                       3u * sizeof(uint32_t) + H * sizeof(double);
+        unsigned char *rbuf = (unsigned char *)malloc(rneed);
+        WBA_ST_CHECK(rbuf != NULL);
+        if (rbuf) {
+            size_t got = 0;
+            WBA_ST_CHECK(wubu_ball_attn_recurrent_serialize(&s1, &cfg, &cs1, rbuf, rneed, &got) == 0);
+            WBA_ST_CHECK(got == rneed);
+            WBA_ST_CHECK(wubu_ball_attn_recurrent_deserialize(&s2, &cfg, &cs2, rbuf, got) == 0);
+            WBA_ST_CHECK(memcmp(s1.k_ring, s2.k_ring, W * D * sizeof(float)) == 0);
+            WBA_ST_CHECK(memcmp(s1.v_ring, s2.v_ring, W * D * sizeof(float)) == 0);
+            WBA_ST_CHECK(s1.count == s2.count && s1.nest_count == s2.nest_count);
+            WBA_ST_CHECK(memcmp(cs1.c, cs2.c, H * sizeof(double)) == 0);
+            WBA_ST_CHECK(cs2.step_index == 3u && cs2.reset_period == 2u);
+            /* Replay the next step on both states: identical output. */
+            WBA_ST_CHECK(wubu_ball_attn_step(&cfg, &s1, x, ln, wq, wk, wv, wo,
+                                             &(float){0.1f}, lb, o1, NULL) == 0);
+            WBA_ST_CHECK(wubu_ball_attn_step(&cfg, &s2, x, ln, wq, wk, wv, wo,
+                                             &(float){0.1f}, lb, o2, NULL) == 0);
+            WBA_ST_CHECK(memcmp(o1, o2, D * sizeof(float)) == 0);
+            rbuf[sizeof(WbaSerialHeader) + 2u] ^= 0x5Au;
+            WBA_ST_CHECK(wubu_ball_attn_recurrent_deserialize(&s2, &cfg, &cs2, rbuf, got) == WBA_ERR_CORRUPT);
+            free(rbuf);
+        }
+        wubu_ball_attn_slot_free(&s1);
+        wubu_ball_attn_slot_free(&s2);
+    }
+    free(x); free(ln); free(wq); free(wk); free(wv); free(wo); free(lb);
+    free(out); free(dout); free(dx1); free(dx2); free(dln1); free(dln2);
+    free(dwq1); free(dwq2); free(dwk1); free(dwk2); free(dwv1); free(dwv2);
+    free(dwo1); free(dwo2); free(dlb1); free(dlb2);
+    return fails;
+}
+
+/* ---------------- Step SIMD blocked-reduction parity ---------------- */
+static int wba_st_step_simd(void)
+{
+    int fails = 0;
+    int saved = g_wba_force_isa;
+    int hw = wba_isa_detect();
+    if (hw == WBA_ISA_SCALAR) { g_wba_force_isa = saved; return 0; }
+    WbaRng rng = { 0x13579bdf2468ace0ULL };
+    for (size_t d = 1u; d <= 17u; d++) {
+        const int nslots = 9;
+        double q[24], kbuf[9 * 24], w[9];
+        for (size_t j = 0; j < d; j++) q[j] = 0.4 * wba_rng_sym(&rng);
+        for (int i = 0; i < nslots; i++) {
+            w[i] = fabs(wba_rng_sym(&rng)) + 0.01;
+            for (size_t j = 0; j < d; j++) kbuf[(size_t)i * 24u + j] = 0.4 * wba_rng_sym(&rng);
+        }
+        g_wba_force_isa = WBA_ISA_SCALAR;
+        double sref[9], mref[24], Sref = 0.0;
+        wba_geo_scores_block_scalar(q, kbuf, 24u, d, nslots, 0.7, 1.3, 0.5, sref);
+        wba_midpoint_accum_scalar(kbuf, 24u, w, nslots, d, 0.7, mref, &Sref);
+        for (int lvl = WBA_ISA_AVX2; lvl <= hw; lvl++) {
+            if (lvl > WBA_ISA_AVX512) continue;
+            g_wba_force_isa = lvl;
+            double s[9], m[24], S = 0.0;
+            wba_geo_scores_block(q, kbuf, 24u, d, nslots, 0.7, 1.3, 0.5, s);
+            wba_midpoint_accum(kbuf, 24u, w, nslots, d, 0.7, m, &S);
+            for (int i = 0; i < nslots; i++) WBA_ST_CHECK(fabs(sref[i] - s[i]) < 1e-9);
+            for (size_t j = 0; j < d; j++) WBA_ST_CHECK(fabs(mref[j] - m[j]) < 1e-9);
+            WBA_ST_CHECK(fabs(Sref - S) < 1e-9);
+        }
+    }
+    g_wba_force_isa = saved;
+    return fails;
+}
+
 int wubu_ball_attn_self_test(void)
 {
     int total = 0;
@@ -3989,6 +5986,21 @@ int wubu_ball_attn_self_test(void)
     total += part;
     part = wba_st_simd();
     if (part) fprintf(stderr, "[wubu_ball_attn_self_test] simd: %d\n", part);
+    total += part;
+    part = wba_st_step_simd();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] step simd: %d\n", part);
+    total += part;
+    part = wba_st_tunables();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] tunables: %d\n", part);
+    total += part;
+    part = wba_st_quant();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] quant: %d\n", part);
+    total += part;
+    part = wba_st_telemetry();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] telemetry: %d\n", part);
+    total += part;
+    part = wba_st_serialize();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] serialize: %d\n", part);
     total += part;
     part = wba_st_fuzz();
     if (part) fprintf(stderr, "[wubu_ball_attn_self_test] fuzz: %d\n", part);
