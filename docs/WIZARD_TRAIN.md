@@ -304,6 +304,12 @@ printing `MATCH <receipt>` only when all of the following hold:
 Any mismatch, missing file, malformed receipt or non-finite value prints
 `RECEIPT MISMATCH` and exits non-zero. Verification never trains.
 
+The merge train fixed one-shot CLI propagation of `--trace-head`: the flag is
+now forwarded both to trace ingestion and to the training config, so the report
+and receipt carry the pinned head instead of an empty value. Gate X rejects a
+report whose `trace_head` disagrees with the requested pin, and its self-test
+locks that regression with a planted empty-head fixture.
+
 ### Before / after measurement
 
 Reproduction (tiny geometry, seed 42, deterministic known-byte corpora):

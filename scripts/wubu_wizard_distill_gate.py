@@ -230,6 +230,10 @@ def validate_train_report(report, args) -> list[str]:
         problems.append(
             "report trace_head is neither empty nor a lowercase SHA-256 "
             "hex digest: %r" % (report["trace_head"],))
+    expect_trace = getattr(args, "expect_trace_head", None)
+    if expect_trace is not None and report.get("trace_head") != expect_trace:
+        problems.append(
+            "report trace_head disagrees with the requested verified trace head")
     for key in ("train_synthetic", "val_synthetic"):
         if not isinstance(report.get(key), bool):
             problems.append("report %s is not a boolean" % key)
@@ -288,8 +292,10 @@ def self_test_train_report(args) -> int:
     teacher_digest = hashlib.sha256(b"wubu-gate-self-test-teacher").hexdigest()
     checkpoint_digest = hashlib.sha256(
         b"wubu-gate-self-test-checkpoint").hexdigest()
+    trace_digest = hashlib.sha256(b"wubu-gate-self-test-trace").hexdigest()
     args.expect_teacher_sha256 = teacher_digest
     args.expect_checkpoint_sha256 = checkpoint_digest
+    args.expect_trace_head = trace_digest
     valid.update({
         "train_synthetic": True,
         "val_synthetic": True,
@@ -300,11 +306,17 @@ def self_test_train_report(args) -> int:
         "checkpoint_sha256": checkpoint_digest,
         "config_sha256": hashlib.sha256(
             b"wubu-gate-self-test-config").hexdigest(),
-        "trace_head": "",
+        "trace_head": trace_digest,
     })
     base_problems = validate_train_report(valid, args)
     if base_problems:
         fail("self-test: valid fixture rejected: %s" % base_problems[0])
+
+    dropped_trace = dict(valid)
+    dropped_trace["trace_head"] = ""
+    if not any("trace_head disagrees" in p
+               for p in validate_train_report(dropped_trace, args)):
+        fail("self-test: dropped --trace-head in the training report was accepted")
 
     missing = dict(valid)
     missing.pop("retention_bpc_gain")
@@ -800,6 +812,7 @@ def main() -> int:
             fail("checkpoint missing or empty: %s" % ckpt_path)
         args.expect_teacher_sha256 = sha256_file(teacher_path)
         args.expect_checkpoint_sha256 = sha256_file(ckpt_path)
+        args.expect_trace_head = trace_head
 
         problems = validate_train_report(report, args)
         if problems:

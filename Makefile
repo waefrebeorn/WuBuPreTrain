@@ -212,11 +212,11 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_opt.c \
                    src/wubu_nemo_guard_eval.c
 
-TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
+TEST_SUITES := aether_sync anti_larp ball_attn ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hive_mesh_tree_verify hyper_rl kernels kv_recall kvfs_pager live_rl continual_train \
                math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_guard_bn2_ceiling nemo_gym nemo_opt \
                nemo_speech nemo_speech_codec omni_bridge omni_reason omni_systems omni_systems_tmrope omni_unify omni_world physics_scale \
-               physics_scale_state physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
+               physics_scale_state physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_shard \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_scheduler wubu_os_agent wubu_os_agent_session wubu_os_agent_trace wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain wubu_tiling fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
@@ -259,7 +259,7 @@ PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
-        tsan eval-regress test-blt-budget sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
+        tsan eval-regress test-blt-budget sniff eval-wubuos eval-wizard-train eval-wizard-shard eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
@@ -1413,6 +1413,12 @@ eval-wizard-train: wubu_wizard_train
 	  --max-kl $${WUBU_WIZARD_MAX_KL:-0.10} \
 	  --roundtrip-max-err $${WUBU_WIZARD_ROUNDTRIP_MAX_ERR:-1e-6} \
 	  --seed $${WUBU_GATE_SEED:-42}
+
+# Gate L35: fail-closed wizard teacher-shard validation.
+eval-wizard-shard: test_wizard_shard
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_wizard_shard_gate.py --self-test --binary ./test_wizard_shard \
+	  --json-out $(WUBU_GATE_DIR)/wizard_shard_gate.json
 
 # Gate AJ: wizard teacher-shard distillation (merge-once-then-distill) +
 # output-quality acceptance. Thresholds are config/CLI overridable.

@@ -1387,7 +1387,7 @@ int main(int argc, char **argv)
         if (strcmp(key, "trace_val_out") == 0) { tcli.val_out = val; continue; }
         if (strcmp(key, "trace_owner") == 0) { tcli.owner = val; continue; }
         if (strcmp(key, "trace_task") == 0) { tcli.task = val; continue; }
-        if (strcmp(key, "trace_head") == 0) { tcli.head_hex = val; continue; }
+        if (strcmp(key, "trace_head") == 0) { tcli.head_hex = val; }
         if (strcmp(key, "trace_min_step") == 0) {
             if (parse_u64(val, &tcli.min_step) != 0) return 2;
             tcli.has_min_step = true;
