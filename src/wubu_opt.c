@@ -38,6 +38,47 @@ static const double k_opt_fallback_ns_c = 2.0315;
  * iteration) once the primary quintic sequence has stalled above tolerance. */
 #define WUBU_OPT_NS_FALLBACK_STEPS 12
 
+/* Runtime-tunable optimizer thresholds. Mirrors the WuBuConfig / CLI knob
+ * surface without baking literals into the hot loops; setters range-validate
+ * so malformed overrides never reach the kernels. */
+typedef struct {
+    double ns_tol;          /* Newton-Schulz early-exit residual threshold */
+    double ns_eps_floor;    /* minimum normalizer epsilon floor */
+    double muon_mask_cap;   /* cautious-mask rescale ceiling */
+    double normuon_beta2;   /* NorMuon default variance EMA */
+    double normuon_eps;     /* NorMuon / MuonIO epsilon */
+} WuBuOptTunables;
+
+static WuBuOptTunables g_opt_tunables = {
+    1e-3, 1e-7, 4.0, 0.95, 1e-8
+};
+
+void wubu_opt_tunables_defaults(WuBuOptTunables *out)
+{
+    if (!out) return;
+    out->ns_tol = 1e-3;
+    out->ns_eps_floor = 1e-7;
+    out->muon_mask_cap = 4.0;
+    out->normuon_beta2 = 0.95;
+    out->normuon_eps = 1e-8;
+}
+
+int wubu_opt_tunables_configure(const WuBuOptTunables *in)
+{
+    if (!in) return -1;
+    if (!isfinite(in->ns_tol) || in->ns_tol <= 0.0 || in->ns_tol > 1.0) return -1;
+    if (!isfinite(in->ns_eps_floor) || in->ns_eps_floor < 0.0 ||
+        in->ns_eps_floor > 1e-3) return -1;
+    if (!isfinite(in->muon_mask_cap) || in->muon_mask_cap < 1.0 ||
+        in->muon_mask_cap > 1e6) return -1;
+    if (!isfinite(in->normuon_beta2) || in->normuon_beta2 < 0.0 ||
+        in->normuon_beta2 >= 1.0) return -1;
+    if (!isfinite(in->normuon_eps) || in->normuon_eps <= 0.0 ||
+        in->normuon_eps > 1.0) return -1;
+    g_opt_tunables = *in;
+    return 0;
+}
+
 /* Active runtime ISA: 0 scalar, 1 AVX2+FMA, 2 AVX-512F. */
 static unsigned opt_runtime_isa(void)
 {
@@ -132,6 +173,148 @@ static double opt_sum_sq_blocked(const double *x, size_t d)
         total += opt_sum_sq(x + off, len);
     }
     return total;
+}
+
+/* ISA-dispatched float-pair dot product accumulated in double. Used by the
+ * blocked Newton-Schulz Gram accumulators and orthogonality residual scans. */
+static double opt_dot_f64_scalar(const float *a, const float *b, size_t n)
+{
+    double acc = 0.0;
+    for (size_t i = 0; i < n; i++) acc += (double)a[i] * (double)b[i];
+    return acc;
+}
+
+#if WUBU_OPT_X86_SIMD
+WUBU_OPT_TARGET_AVX2
+static double opt_dot_f64_avx2(const float *a, const float *b, size_t n)
+{
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256d a0 = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+        __m256d b0 = _mm256_cvtps_pd(_mm_loadu_ps(b + i));
+        __m256d a1 = _mm256_cvtps_pd(_mm_loadu_ps(a + i + 4u));
+        __m256d b1 = _mm256_cvtps_pd(_mm_loadu_ps(b + i + 4u));
+        acc0 = _mm256_fmadd_pd(a0, b0, acc0);
+        acc1 = _mm256_fmadd_pd(a1, b1, acc1);
+    }
+    acc0 = _mm256_add_pd(acc0, acc1);
+    for (; i + 4u <= n; i += 4u) {
+        __m256d a0 = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+        __m256d b0 = _mm256_cvtps_pd(_mm_loadu_ps(b + i));
+        acc0 = _mm256_fmadd_pd(a0, b0, acc0);
+    }
+    double lane[4];
+    _mm256_storeu_pd(lane, acc0);
+    double acc = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+    for (; i < n; i++) acc += (double)a[i] * (double)b[i];
+    return acc;
+}
+
+WUBU_OPT_TARGET_AVX512
+static double opt_dot_f64_avx512(const float *a, const float *b, size_t n)
+{
+    __m512d acc0 = _mm512_setzero_pd();
+    __m512d acc1 = _mm512_setzero_pd();
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        __m512d a0 = _mm512_cvtps_pd(_mm256_loadu_ps(a + i));
+        __m512d b0 = _mm512_cvtps_pd(_mm256_loadu_ps(b + i));
+        __m512d a1 = _mm512_cvtps_pd(_mm256_loadu_ps(a + i + 8u));
+        __m512d b1 = _mm512_cvtps_pd(_mm256_loadu_ps(b + i + 8u));
+        acc0 = _mm512_fmadd_pd(a0, b0, acc0);
+        acc1 = _mm512_fmadd_pd(a1, b1, acc1);
+    }
+    acc0 = _mm512_add_pd(acc0, acc1);
+    for (; i + 8u <= n; i += 8u) {
+        __m512d a0 = _mm512_cvtps_pd(_mm256_loadu_ps(a + i));
+        __m512d b0 = _mm512_cvtps_pd(_mm256_loadu_ps(b + i));
+        acc0 = _mm512_fmadd_pd(a0, b0, acc0);
+    }
+    double lane[8];
+    _mm512_storeu_pd(lane, acc0);
+    double acc = 0.0;
+    for (int k = 0; k < 8; k++) acc += lane[k];
+    for (; i < n; i++) acc += (double)a[i] * (double)b[i];
+    return acc;
+}
+#endif
+
+static double opt_dot_f64(const float *a, const float *b, size_t n)
+{
+    if (!a || !b || n == 0u) return 0.0;
+#if WUBU_OPT_X86_SIMD
+    unsigned isa = opt_runtime_isa();
+    if (isa == 2u) return opt_dot_f64_avx512(a, b, n);
+    if (isa == 1u) return opt_dot_f64_avx2(a, b, n);
+#endif
+    return opt_dot_f64_scalar(a, b, n);
+}
+
+/* Elementwise float row scaling with the exact rounding of
+ * (float)((double)row[c] * scale), zeroing any non-finite result. The scalar
+ * oracle matches the reference chain bit-for-bit; AVX2/AVX-512 variants issue
+ * the identical IEEE double multiply before narrowing. */
+static void opt_scaled_store_scalar(float *row, size_t n, double scale)
+{
+    for (size_t c = 0; c < n; c++) {
+        double scaled = (double)row[c] * scale;
+        row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
+    }
+}
+
+#if WUBU_OPT_X86_SIMD
+WUBU_OPT_TARGET_AVX2
+static void opt_scaled_store_avx2(float *row, size_t n, double scale)
+{
+    __m256d vs = _mm256_set1_pd(scale);
+    __m256d vpos = _mm256_set1_pd(INFINITY);
+    __m256d vneg = _mm256_set1_pd(-INFINITY);
+    size_t c = 0u;
+    for (; c + 4u <= n; c += 4u) {
+        __m256d v = _mm256_cvtps_pd(_mm_loadu_ps(row + c));
+        __m256d s = _mm256_mul_pd(v, vs);
+        __m256d ok = _mm256_and_pd(_mm256_cmp_pd(s, vpos, _CMP_LT_OQ),
+                                   _mm256_cmp_pd(s, vneg, _CMP_GT_OQ));
+        _mm_storeu_ps(row + c, _mm256_cvtpd_ps(_mm256_and_pd(s, ok)));
+    }
+    for (; c < n; c++) {
+        double scaled = (double)row[c] * scale;
+        row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
+    }
+}
+
+WUBU_OPT_TARGET_AVX512
+static void opt_scaled_store_avx512(float *row, size_t n, double scale)
+{
+    __m512d vs = _mm512_set1_pd(scale);
+    __m512d vpos = _mm512_set1_pd(INFINITY);
+    __m512d vneg = _mm512_set1_pd(-INFINITY);
+    size_t c = 0u;
+    for (; c + 8u <= n; c += 8u) {
+        __m512d v = _mm512_cvtps_pd(_mm256_loadu_ps(row + c));
+        __m512d s = _mm512_mul_pd(v, vs);
+        __mmask8 ok = (__mmask8)(_mm512_cmp_pd_mask(s, vpos, _CMP_LT_OQ) &
+                                 _mm512_cmp_pd_mask(s, vneg, _CMP_GT_OQ));
+        _mm256_storeu_ps(row + c, _mm512_cvtpd_ps(_mm512_maskz_mov_pd(ok, s)));
+    }
+    for (; c < n; c++) {
+        double scaled = (double)row[c] * scale;
+        row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
+    }
+}
+#endif
+
+static void opt_scaled_store(float *row, size_t n, double scale)
+{
+    if (!row || n == 0u) return;
+#if WUBU_OPT_X86_SIMD
+    unsigned isa = opt_runtime_isa();
+    if (isa == 2u) { opt_scaled_store_avx512(row, n, scale); return; }
+    if (isa == 1u) { opt_scaled_store_avx2(row, n, scale); return; }
+#endif
+    opt_scaled_store_scalar(row, n, scale);
 }
 
 static void opt_scale_scalar(double *x, size_t d, double s)
@@ -1076,10 +1259,27 @@ double wubu_zclip_grouped_scale(WuBuZClipGrouped *st, size_t group,
  * coefficients (single fallback). Returns 0 on success, -1 on allocation or
  * argument errors. `out_iters` (optional) receives the number of applied
  * updates; `out_residual` (optional) the final orthogonality residual. */
-int wubu_newton_schulz5_converge(float *G, size_t rows, size_t cols,
+/* Scratch floats required by the convergent Newton-Schulz core. Callers that
+ * want to avoid per-call allocation pass a buffer of at least this length to
+ * wubu_newton_schulz5_converge_scratch(); 0 signals an invalid shape. */
+size_t wubu_ns_scratch_floats(size_t rows, size_t cols)
+{
+    if (rows == 0u || cols == 0u || rows > SIZE_MAX / cols) return 0u;
+    size_t m = (rows > cols) ? cols : rows;
+    size_t n = (rows > cols) ? rows : cols;
+    if (m > SIZE_MAX / n || m > SIZE_MAX / m) return 0u;
+    size_t mn = m * n;
+    size_t mm = m * m;
+    if (mn > SIZE_MAX / 2u || mm > SIZE_MAX / 3u) return 0u;
+    if ((2u * mn + 3u * mm) > SIZE_MAX / sizeof(float)) return 0u;
+    return 2u * mn + 3u * mm;
+}
+
+static int opt_ns5_converge_impl(float *G, size_t rows, size_t cols,
                                  int steps, double a, double b, double c,
                                  double eps, double tol, int *out_iters,
-                                 double *out_residual)
+                                 double *out_residual, float *scratch,
+                                 size_t scratch_floats)
 {
     if (out_iters) *out_iters = 0;
     if (out_residual) *out_residual = -1.0;
@@ -1095,7 +1295,7 @@ int wubu_newton_schulz5_converge(float *G, size_t rows, size_t cols,
     }
     if (!isfinite(eps) || eps < 0.0) eps = 0.0;
     if (!isfinite(tol) || tol <= 0.0) tol = (eps > 1e-6) ? eps : 1e-6;
-    const double eps_floor = 1e-7;
+    const double eps_floor = g_opt_tunables.ns_eps_floor;
 
     const size_t total = rows * cols;
     double norm2 = 0.0;
@@ -1113,10 +1313,18 @@ int wubu_newton_schulz5_converge(float *G, size_t rows, size_t cols,
 
     const size_t mn = m * n;
     const size_t mm = m * m;
+    const size_t need = 2u * mn + 3u * mm;
     if (mn > SIZE_MAX / 2u || mm > SIZE_MAX / 3u ||
-        (2u * mn + 3u * mm) > SIZE_MAX / sizeof(float)) return -1;
-    float *buf = (float *)malloc((2u * mn + 3u * mm) * sizeof(float));
-    if (!buf) return -1;
+        need > SIZE_MAX / sizeof(float)) return -1;
+    float *buf = NULL;
+    bool owns_buf = false;
+    if (scratch && scratch_floats >= need) {
+        buf = scratch;
+    } else {
+        buf = (float *)wubu_aligned_alloc(64u, need * sizeof(float));
+        if (!buf) return -1;
+        owns_buf = true;
+    }
 
     float *X     = buf;
     float *X_new = X + mn;
@@ -1214,8 +1422,31 @@ int wubu_newton_schulz5_converge(float *G, size_t rows, size_t cols,
     }
     if (out_iters) *out_iters = used;
     if (out_residual) *out_residual = residual;
-    free(buf);
+    if (owns_buf) wubu_aligned_free(buf);
     return 0;
+}
+
+int wubu_newton_schulz5_converge(float *G, size_t rows, size_t cols,
+                                 int steps, double a, double b, double c,
+                                 double eps, double tol, int *out_iters,
+                                 double *out_residual)
+{
+    return opt_ns5_converge_impl(G, rows, cols, steps, a, b, c, eps, tol,
+                                 out_iters, out_residual, NULL, 0u);
+}
+
+int wubu_newton_schulz5_converge_scratch(float *G, size_t rows, size_t cols,
+                                         int steps, double a, double b, double c,
+                                         double eps, double tol, int *out_iters,
+                                         double *out_residual, float *scratch,
+                                         size_t scratch_floats)
+{
+    if (!scratch) {
+        return opt_ns5_converge_impl(G, rows, cols, steps, a, b, c, eps, tol,
+                                     out_iters, out_residual, NULL, 0u);
+    }
+    return opt_ns5_converge_impl(G, rows, cols, steps, a, b, c, eps, tol,
+                                 out_iters, out_residual, scratch, scratch_floats);
 }
 
 int wubu_newton_schulz5(float *G, size_t rows, size_t cols,
@@ -1331,7 +1562,8 @@ double wubu_cautious_mask_apply(float *update, const double *grad, size_t n)
     if (active == 0u) return 0.0;
     float scale = (float)((double)n / (double)active);
     /* Cap scale at 4.0f to prevent amplifying tiny active subsets */
-    if (!isfinite(scale) || scale > 4.0f) scale = 4.0f;
+    if (!isfinite((double)scale) || (double)scale > g_opt_tunables.muon_mask_cap)
+        scale = (float)g_opt_tunables.muon_mask_cap;
     for (size_t i = 0; i < n; i++) {
         double scaled = (double)update[i] * (double)scale;
         update[i] = isfinite(scaled) ? (float)scaled : 0.0f;
@@ -1344,8 +1576,9 @@ void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t co
 {
     if (!G || !row_var || rows == 0u || cols == 0u) return;
     if (rows > SIZE_MAX / cols) return;
-    if (!isfinite(beta2) || beta2 < 0.0 || beta2 >= 1.0) beta2 = 0.95;
-    if (!isfinite(eps) || eps <= 0.0) eps = 1e-8;
+    if (!isfinite(beta2) || beta2 < 0.0 || beta2 >= 1.0)
+        beta2 = g_opt_tunables.normuon_beta2;
+    if (!isfinite(eps) || eps <= 0.0) eps = g_opt_tunables.normuon_eps;
 
     double sum_var = 0.0;
     for (size_t r = 0; r < rows; r++) {
@@ -1375,10 +1608,7 @@ void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t co
         double r_rms = sqrt((double)row_var[r] + eps);
         float scale = (r_rms > 0.0) ? (float)(global_rms / r_rms) : 1.0f;
         float *row = G + r * cols;
-        for (size_t c = 0; c < cols; c++) {
-            double scaled = (double)row[c] * (double)scale;
-            row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
-        }
+        opt_scaled_store(row, cols, (double)scale);
     }
 }
 
@@ -1387,7 +1617,8 @@ void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t co
  * m x m Gram matrix (m = min(rows, cols)) and applying the resulting inverse-sqrt factor once. */
 static int wubu_ns_gram_core(float *G, size_t rows, size_t cols,
                              int min_steps, int max_steps, double tol,
-                             double a, double b, double c, double eps)
+                             double a, double b, double c, double eps,
+                             float *scratch, size_t scratch_floats)
 {
     if (!G || rows == 0u || cols == 0u || min_steps < 0 || max_steps < min_steps) return -1;
     if (max_steps == 0) return 0;
@@ -1401,7 +1632,7 @@ static int wubu_ns_gram_core(float *G, size_t rows, size_t cols,
     }
     if (!isfinite(eps) || eps < 0.0) eps = 0.0;
     if (!isfinite(tol) || tol <= 0.0) tol = 1e-6;
-    const double eps_floor = 1e-7;
+    const double eps_floor = g_opt_tunables.ns_eps_floor;
 
     const size_t total = rows * cols;
     double norm2 = 0.0;
@@ -1422,8 +1653,16 @@ static int wubu_ns_gram_core(float *G, size_t rows, size_t cols,
         (2u * mn + 4u * mm) > SIZE_MAX / sizeof(float)) return -1;
 
     /* Workspace: X (mn), Gram (mm), P (mm), A2 (mm), T (mm), Out (mn) */
-    float *buf = (float *)malloc((2u * mn + 4u * mm) * sizeof(float));
-    if (!buf) return -1;
+    const size_t need = 2u * mn + 4u * mm;
+    float *buf = NULL;
+    bool owns_buf = false;
+    if (scratch && scratch_floats >= need) {
+        buf = scratch;
+    } else {
+        buf = (float *)wubu_aligned_alloc(64u, need * sizeof(float));
+        if (!buf) return -1;
+        owns_buf = true;
+    }
     float *X    = buf;
     float *Out  = X + mn;
     float *Gram = Out + mn;
@@ -1486,16 +1725,39 @@ static int wubu_ns_gram_core(float *G, size_t rows, size_t cols,
     } else {
         memcpy(G, Out, total * sizeof(float));
     }
-    free(buf);
+    if (owns_buf) wubu_aligned_free(buf);
     return 0;
+}
+
+size_t wubu_ns_gram_scratch_floats(size_t rows, size_t cols)
+{
+    if (rows == 0u || cols == 0u || rows > SIZE_MAX / cols) return 0u;
+    size_t m = (rows > cols) ? cols : rows;
+    size_t n = (rows > cols) ? rows : cols;
+    if (m > SIZE_MAX / n || m > SIZE_MAX / m) return 0u;
+    size_t mn = m * n;
+    size_t mm = m * m;
+    if (mn > SIZE_MAX / 2u || mm > SIZE_MAX / 4u) return 0u;
+    if ((2u * mn + 4u * mm) > SIZE_MAX / sizeof(float)) return 0u;
+    return 2u * mn + 4u * mm;
+}
+
+int wubu_newton_schulz_gram_scratch(float *G, size_t rows, size_t cols,
+                                    int steps, double a, double b, double c,
+                                    double eps, float *scratch,
+                                    size_t scratch_floats)
+{
+    if (!G || rows == 0u || cols == 0u || steps < 0) return -1;
+    const double tol = (isfinite(eps) && eps > 1e-6) ? eps : 1e-6;
+    return wubu_ns_gram_core(G, rows, cols, steps, steps, tol, a, b, c, eps,
+                             scratch, scratch_floats);
 }
 
 int wubu_newton_schulz_gram(float *G, size_t rows, size_t cols,
                             int steps, double a, double b, double c, double eps)
 {
-    if (!G || rows == 0u || cols == 0u || steps < 0) return -1;
-    const double tol = (isfinite(eps) && eps > 1e-6) ? eps : 1e-6;
-    return wubu_ns_gram_core(G, rows, cols, steps, steps, tol, a, b, c, eps);
+    return wubu_newton_schulz_gram_scratch(G, rows, cols, steps, a, b, c, eps,
+                                           NULL, 0u);
 }
 
 void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_rms)
@@ -1521,7 +1783,7 @@ void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_
         if (rms > max_row_rms) {
             float sc = (float)(max_row_rms / rms);
             if (!isfinite(sc)) sc = 0.0f;
-            for (size_t c = 0; c < cols; c++) row[c] *= sc;
+            opt_scaled_store(row, cols, (double)sc);
         }
     }
 }
@@ -1638,8 +1900,9 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
     if (!update || !grad || !row_var || rows == 0u || cols == 0u) return -1;
     if (rows > SIZE_MAX / cols) return -1;
     const size_t n = rows * cols;
-    if (!isfinite(beta2) || beta2 < 0.0 || beta2 >= 1.0) beta2 = 0.95;
-    if (!isfinite(eps) || eps <= 0.0) eps = 1e-8;
+    if (!isfinite(beta2) || beta2 < 0.0 || beta2 >= 1.0)
+        beta2 = g_opt_tunables.normuon_beta2;
+    if (!isfinite(eps) || eps <= 0.0) eps = g_opt_tunables.normuon_eps;
 
     /* Phase 1: cautious sign mask (zeroes disagreeing or malformed entries). */
     size_t active = opt_muon_mask(update, grad, n);
@@ -1647,7 +1910,9 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
     double active_frac = 0.0;
     if (active > 0u) {
         mask_scale = (float)((double)n / (double)active);
-        if (!isfinite(mask_scale) || mask_scale > 4.0f) mask_scale = 4.0f;
+        if (!isfinite((double)mask_scale) ||
+            (double)mask_scale > g_opt_tunables.muon_mask_cap)
+            mask_scale = (float)g_opt_tunables.muon_mask_cap;
         active_frac = (double)active / (double)n;
     }
 
@@ -1655,10 +1920,9 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
     double sum_var = 0.0;
     for (size_t r = 0u; r < rows; r++) {
         float *row = update + r * cols;
+        opt_scaled_store(row, cols, (double)mask_scale);
         double ms = 0.0;
         for (size_t c = 0u; c < cols; c++) {
-            double scaled = (double)row[c] * (double)mask_scale;
-            row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
             double v = (double)row[c];
             ms += v * v;
         }
@@ -1683,10 +1947,9 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
         float *row = update + r * cols;
         double r_rms = sqrt((double)row_var[r] + eps);
         float rscale = (r_rms > 0.0) ? (float)(global_rms / r_rms) : 1.0f;
+        opt_scaled_store(row, cols, (double)rscale);
         double ms = 0.0;
         for (size_t c = 0u; c < cols; c++) {
-            double scaled = (double)row[c] * (double)rscale;
-            row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
             double v = (double)row[c];
             ms += v * v;
         }
@@ -1698,10 +1961,7 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
             } else if (rms > max_row_rms) {
                 float sc = (float)(max_row_rms / rms);
                 if (!isfinite(sc)) sc = 0.0f;
-                for (size_t c = 0u; c < cols; c++) {
-                    double scaled = (double)row[c] * (double)sc;
-                    row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
-                }
+                opt_scaled_store(row, cols, (double)sc);
                 rms = max_row_rms;
                 rows_scaled++;
             }
@@ -1732,7 +1992,9 @@ int wubu_ns_steps_for_aspect(size_t rows, size_t cols)
     return 6;
 }
 
-/* W2500-0522: Accumulate Newton-Schulz Gram product in float64 then cast to float */
+/* W2500-0522: Accumulate Newton-Schulz Gram product in float64 then cast to float.
+ * Blocked over cache-resident column/row tiles; each tile pair is contracted
+ * with the runtime-dispatched AVX2/AVX-512 float-pair dot product. */
 int wubu_ns_gram_f64_accum(const float *A, size_t rows, size_t cols,
                            bool gram_right, float *out_gram)
 {
@@ -1746,41 +2008,94 @@ int wubu_ns_gram_f64_accum(const float *A, size_t rows, size_t cols,
             return -1;
         }
     }
+    enum { OPT_GRAM_BC = 32, OPT_GRAM_BR = 128, OPT_GRAM_RB = 16 };
     if (gram_right) {
         /* G = A^T A  [cols x cols] */
-        for (size_t i = 0; i < cols; i++) {
-            for (size_t j = i; j < cols; j++) {
-                double acc = 0.0;
-                for (size_t r = 0; r < rows; r++) {
-                    acc += (double)A[r * cols + i] * (double)A[r * cols + j];
+        size_t pack_floats = 2u * (size_t)OPT_GRAM_BC * (size_t)OPT_GRAM_BR;
+        float *pack = (float *)wubu_aligned_alloc(64u, pack_floats * sizeof(float));
+        if (!pack) return -1;
+        double acc[OPT_GRAM_BC * OPT_GRAM_BC];
+        bool overflow = false;
+        for (size_t c0 = 0; c0 < cols && !overflow; c0 += OPT_GRAM_BC) {
+            size_t cb0 = cols - c0;
+            if (cb0 > OPT_GRAM_BC) cb0 = OPT_GRAM_BC;
+            for (size_t c1 = c0; c1 < cols && !overflow; c1 += OPT_GRAM_BC) {
+                size_t cb1 = cols - c1;
+                if (cb1 > OPT_GRAM_BC) cb1 = OPT_GRAM_BC;
+                memset(acc, 0, sizeof(acc));
+                for (size_t r0 = 0; r0 < rows; r0 += OPT_GRAM_BR) {
+                    size_t rb = rows - r0;
+                    if (rb > OPT_GRAM_BR) rb = OPT_GRAM_BR;
+                    float *p0 = pack;
+                    float *p1 = pack + (size_t)OPT_GRAM_BC * (size_t)OPT_GRAM_BR;
+                    for (size_t cc = 0; cc < cb0; cc++) {
+                        const float *src = A + r0 * cols + (c0 + cc);
+                        float *dst = p0 + cc * rb;
+                        for (size_t r = 0; r < rb; r++) dst[r] = src[r * cols];
+                    }
+                    for (size_t cc = 0; cc < cb1; cc++) {
+                        const float *src = A + r0 * cols + (c1 + cc);
+                        float *dst = p1 + cc * rb;
+                        for (size_t r = 0; r < rb; r++) dst[r] = src[r * cols];
+                    }
+                    for (size_t i = 0; i < cb0; i++) {
+                        const float *ti = p0 + i * rb;
+                        size_t jstart = (c0 == c1) ? i : 0u;
+                        for (size_t j = jstart; j < cb1; j++) {
+                            acc[i * OPT_GRAM_BC + j] +=
+                                opt_dot_f64(ti, p1 + j * rb, rb);
+                        }
+                    }
                 }
-                if (!isfinite(acc) || fabs(acc) > (double)FLT_MAX) {
-                    memset(out_gram, 0, cols * cols * sizeof(float));
-                    return -1;
+                for (size_t i = 0; i < cb0 && !overflow; i++) {
+                    size_t jstart = (c0 == c1) ? i : 0u;
+                    for (size_t j = jstart; j < cb1; j++) {
+                        double val_d = acc[i * OPT_GRAM_BC + j];
+                        if (!isfinite(val_d) || fabs(val_d) > (double)FLT_MAX) {
+                            overflow = true;
+                            break;
+                        }
+                        float val = (float)val_d;
+                        out_gram[(c0 + i) * cols + (c1 + j)] = val;
+                        out_gram[(c1 + j) * cols + (c0 + i)] = val;
+                    }
                 }
-                float val = (float)acc;
-                out_gram[i * cols + j] = val;
-                out_gram[j * cols + i] = val;
             }
+        }
+        wubu_aligned_free(pack);
+        if (overflow) {
+            memset(out_gram, 0, cols * cols * sizeof(float));
+            return -1;
         }
     } else {
         /* G = A A^T  [rows x rows] */
-        for (size_t i = 0; i < rows; i++) {
-            const float *ri = A + i * cols;
-            for (size_t j = i; j < rows; j++) {
-                const float *rj = A + j * cols;
-                double acc = 0.0;
-                for (size_t k = 0; k < cols; k++) {
-                    acc += (double)ri[k] * (double)rj[k];
+        bool overflow = false;
+        for (size_t i0 = 0; i0 < rows && !overflow; i0 += OPT_GRAM_RB) {
+            size_t ib = rows - i0;
+            if (ib > OPT_GRAM_RB) ib = OPT_GRAM_RB;
+            for (size_t j0 = i0; j0 < rows && !overflow; j0 += OPT_GRAM_RB) {
+                size_t jb = rows - j0;
+                if (jb > OPT_GRAM_RB) jb = OPT_GRAM_RB;
+                for (size_t ii = 0; ii < ib && !overflow; ii++) {
+                    const float *ri = A + (i0 + ii) * cols;
+                    size_t jstart = (i0 == j0) ? ii : 0u;
+                    for (size_t jj = jstart; jj < jb; jj++) {
+                        const float *rj = A + (j0 + jj) * cols;
+                        double val_d = opt_dot_f64(ri, rj, cols);
+                        if (!isfinite(val_d) || fabs(val_d) > (double)FLT_MAX) {
+                            overflow = true;
+                            break;
+                        }
+                        float val = (float)val_d;
+                        out_gram[(i0 + ii) * rows + (j0 + jj)] = val;
+                        out_gram[(j0 + jj) * rows + (i0 + ii)] = val;
+                    }
                 }
-                if (!isfinite(acc) || fabs(acc) > (double)FLT_MAX) {
-                    memset(out_gram, 0, rows * rows * sizeof(float));
-                    return -1;
-                }
-                float val = (float)acc;
-                out_gram[i * rows + j] = val;
-                out_gram[j * rows + i] = val;
             }
+        }
+        if (overflow) {
+            memset(out_gram, 0, rows * rows * sizeof(float));
+            return -1;
         }
     }
     return 0;
@@ -1798,7 +2113,9 @@ int wubu_ns_orient_gram_f64(const float *A, size_t rows, size_t cols,
 }
 
 /* W2500-0501: Quintic 5-step (aspect-aware) Newton-Schulz polar iteration helper */
-int wubu_newton_schulz_quintic_auto(float *G, size_t rows, size_t cols, double eps)
+int wubu_newton_schulz_quintic_auto_scratch(float *G, size_t rows, size_t cols,
+                                            double eps, float *scratch,
+                                            size_t scratch_floats)
 {
     if (!G || rows == 0u || cols == 0u) return -1;
     if (rows > SIZE_MAX / cols) return -1;
@@ -1811,18 +2128,25 @@ int wubu_newton_schulz_quintic_auto(float *G, size_t rows, size_t cols, double e
      * canonical quintic sequence is the primary path; if its orthogonality
      * residual stalls above tolerance we fall back to the convergent cubic
      * polar iteration instead of returning an unconverged factor. */
-    const double tol = 1e-3;
+    const double tol = g_opt_tunables.ns_tol;
     int steps = wubu_ns_steps_for_aspect(rows, cols);
     int rc = wubu_ns_gram_core(G, rows, cols, 1, steps, tol,
                                k_opt_fallback_ns_a, k_opt_fallback_ns_b,
-                               k_opt_fallback_ns_c, eps);
+                               k_opt_fallback_ns_c, eps,
+                               scratch, scratch_floats);
     if (rc != 0) return rc;
     double res = wubu_ns_orthogonality_residual(G, rows, cols);
     if (!isfinite(res) || res > tol) {
         rc = wubu_ns_gram_core(G, rows, cols, 1, WUBU_OPT_NS_FALLBACK_STEPS, tol,
-                               1.5, -0.5, 0.0, eps);
+                               1.5, -0.5, 0.0, eps,
+                               scratch, scratch_floats);
     }
     return rc;
+}
+
+int wubu_newton_schulz_quintic_auto(float *G, size_t rows, size_t cols, double eps)
+{
+    return wubu_newton_schulz_quintic_auto_scratch(G, rows, cols, eps, NULL, 0u);
 }
 
 /* W2500-0510: Decoupled weight decay applied to Muon parameters before NS step */
@@ -1909,41 +2233,84 @@ double wubu_spectral_norm_power_iter(const float *W, size_t rows, size_t cols, i
  * Wave 6B Muon / Newton-Schulz diagnostics & small-matrix kernels
  * ========================================================================== */
 
-/* W2500-0516: orthogonality residual ||G^T G - I||_F / sqrt(min) (or G G^T) */
+/* W2500-0516: orthogonality residual ||G^T G - I||_F / sqrt(min) (or G G^T).
+ * Blocked over cache-resident tiles and contracted with the dispatched
+ * AVX2/AVX-512 float-pair dot product; scalar tail stays exact. */
 double wubu_ns_orthogonality_residual(const float *G, size_t rows, size_t cols)
 {
     if (!G || rows == 0u || cols == 0u) return 0.0;
     size_t m = (rows < cols) ? rows : cols;
-    double *A = (double *)calloc(m * m, sizeof(double));
-    if (!A) return 0.0;
+    double res2 = 0.0;
+    enum { OPT_RES_BC = 32, OPT_RES_BR = 128, OPT_RES_RB = 16 };
     if (rows >= cols) {
-        for (size_t i = 0; i < cols; i++) {
-            for (size_t j = 0; j < cols; j++) {
-                double acc = 0.0;
-                for (size_t r = 0; r < rows; r++)
-                    acc += (double)G[r * cols + i] * (double)G[r * cols + j];
-                A[i * cols + j] = acc;
+        float *pack = (float *)wubu_aligned_alloc(
+            64u, 2u * (size_t)OPT_RES_BC * (size_t)OPT_RES_BR * sizeof(float));
+        if (!pack) return 0.0;
+        double acc[OPT_RES_BC * OPT_RES_BC];
+        for (size_t c0 = 0; c0 < cols; c0 += OPT_RES_BC) {
+            size_t cb0 = cols - c0;
+            if (cb0 > OPT_RES_BC) cb0 = OPT_RES_BC;
+            for (size_t c1 = c0; c1 < cols; c1 += OPT_RES_BC) {
+                size_t cb1 = cols - c1;
+                if (cb1 > OPT_RES_BC) cb1 = OPT_RES_BC;
+                memset(acc, 0, sizeof(acc));
+                for (size_t r0 = 0; r0 < rows; r0 += OPT_RES_BR) {
+                    size_t rb = rows - r0;
+                    if (rb > OPT_RES_BR) rb = OPT_RES_BR;
+                    float *p0 = pack;
+                    float *p1 = pack + (size_t)OPT_RES_BC * (size_t)OPT_RES_BR;
+                    for (size_t cc = 0; cc < cb0; cc++) {
+                        const float *src = G + r0 * cols + (c0 + cc);
+                        float *dst = p0 + cc * rb;
+                        for (size_t r = 0; r < rb; r++) dst[r] = src[r * cols];
+                    }
+                    for (size_t cc = 0; cc < cb1; cc++) {
+                        const float *src = G + r0 * cols + (c1 + cc);
+                        float *dst = p1 + cc * rb;
+                        for (size_t r = 0; r < rb; r++) dst[r] = src[r * cols];
+                    }
+                    for (size_t i = 0; i < cb0; i++) {
+                        const float *ti = p0 + i * rb;
+                        size_t jstart = (c0 == c1) ? i : 0u;
+                        for (size_t j = jstart; j < cb1; j++) {
+                            acc[i * OPT_RES_BC + j] +=
+                                opt_dot_f64(ti, p1 + j * rb, rb);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < cb0; i++) {
+                    size_t jstart = (c0 == c1) ? i : 0u;
+                    for (size_t j = jstart; j < cb1; j++) {
+                        double d = acc[i * OPT_RES_BC + j] -
+                                   (((c0 + i) == (c1 + j)) ? 1.0 : 0.0);
+                        res2 += ((c0 + i) == (c1 + j)) ? d * d : 2.0 * d * d;
+                    }
+                }
             }
         }
+        wubu_aligned_free(pack);
     } else {
-        for (size_t i = 0; i < rows; i++) {
-            for (size_t j = 0; j < rows; j++) {
-                double acc = 0.0;
-                for (size_t c = 0; c < cols; c++)
-                    acc += (double)G[i * cols + c] * (double)G[j * cols + c];
-                A[i * rows + j] = acc;
+        for (size_t i0 = 0; i0 < rows; i0 += OPT_RES_RB) {
+            size_t ib = rows - i0;
+            if (ib > OPT_RES_RB) ib = OPT_RES_RB;
+            for (size_t j0 = i0; j0 < rows; j0 += OPT_RES_RB) {
+                size_t jb = rows - j0;
+                if (jb > OPT_RES_RB) jb = OPT_RES_RB;
+                for (size_t ii = 0; ii < ib; ii++) {
+                    const float *ri = G + (i0 + ii) * cols;
+                    size_t jstart = (i0 == j0) ? ii : 0u;
+                    for (size_t jj = jstart; jj < jb; jj++) {
+                        const float *rj = G + (j0 + jj) * cols;
+                        double d = opt_dot_f64(ri, rj, cols) -
+                                   (((i0 + ii) == (j0 + jj)) ? 1.0 : 0.0);
+                        res2 += ((i0 + ii) == (j0 + jj)) ? d * d : 2.0 * d * d;
+                    }
+                }
             }
         }
     }
-    double res = 0.0;
-    for (size_t i = 0; i < m; i++) {
-        for (size_t j = 0; j < m; j++) {
-            double d = A[i * m + j] - ((i == j) ? 1.0 : 0.0);
-            res += d * d;
-        }
-    }
-    free(A);
-    return sqrt(res / (double)m);
+    (void)m;
+    return sqrt(res2 / (double)m);
 }
 
 /* W2500-0518: Muon effective learning rate accumulator C_T */
@@ -2009,6 +2376,239 @@ double wubu_ns_spectral_clamp(float *G, size_t rows, size_t cols, double spec_ca
         for (size_t i = 0; i < rows * cols; i++) G[i] *= scale;
     }
     return sv;
+}
+
+/* ============================================================================
+ * Compact quantized variants (edge deployment paths).
+ *
+ * Per-row symmetric int8 encoding for holomorphic gradients and
+ * Newton-Schulz factors, ternary packing for extreme compression, and an
+ * offset-int8 learning-rate table. Each path keeps the float32/float64
+ * canonical implementation as its oracle; the selftest measures the max
+ * relative reconstruction error against that oracle and asserts that
+ * decode -> re-encode is bit-idempotent.
+ * ========================================================================== */
+
+static double opt_row_max_abs_f64(const double *src, size_t cols)
+{
+    double max_abs = 0.0;
+    for (size_t c = 0; c < cols; c++) {
+        double v = src[c];
+        if (!isfinite(v)) continue;
+        double a = fabs(v);
+        if (a > max_abs) max_abs = a;
+    }
+    return max_abs;
+}
+
+int wubu_holo_q8_encode(const double *src, size_t rows, size_t cols,
+                        int8_t *dst, float *row_scale)
+{
+    if (!src || !dst || !row_scale || rows == 0u || cols == 0u) return -1;
+    if (rows > SIZE_MAX / cols) return -1;
+    for (size_t r = 0; r < rows; r++) {
+        const double *row = src + r * cols;
+        int8_t *out = dst + r * cols;
+        double max_abs = opt_row_max_abs_f64(row, cols);
+        if (!(max_abs > 0.0) || !isfinite(max_abs)) {
+            row_scale[r] = 0.0f;
+            memset(out, 0, cols);
+            continue;
+        }
+        double scale_d = max_abs / 127.0;
+        float scale = (float)scale_d;
+        row_scale[r] = scale;
+        for (size_t c = 0; c < cols; c++) {
+            double v = row[c];
+            if (!isfinite(v) || !(scale > 0.0f)) {
+                out[c] = 0;
+                continue;
+            }
+            long q = lrint(v / (double)scale);
+            if (q > 127L) q = 127L;
+            if (q < -127L) q = -127L;
+            out[c] = (int8_t)q;
+        }
+    }
+    return 0;
+}
+
+int wubu_holo_q8_decode(const int8_t *src, size_t rows, size_t cols,
+                        const float *row_scale, double *dst)
+{
+    if (!src || !row_scale || !dst || rows == 0u || cols == 0u) return -1;
+    if (rows > SIZE_MAX / cols) return -1;
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *in = src + r * cols;
+        double *out = dst + r * cols;
+        double scale = isfinite((double)row_scale[r]) ? (double)row_scale[r] : 0.0;
+        if (!(scale > 0.0)) {
+            memset(out, 0, cols * sizeof(double));
+            continue;
+        }
+        for (size_t c = 0; c < cols; c++) out[c] = (double)in[c] * scale;
+    }
+    return 0;
+}
+
+/* Ternary {-1, 0, +1} per-row encoding with row-max scale. */
+int wubu_holo_ternary_encode(const double *src, size_t rows, size_t cols,
+                             int8_t *dst, float *row_scale)
+{
+    if (!src || !dst || !row_scale || rows == 0u || cols == 0u) return -1;
+    if (rows > SIZE_MAX / cols) return -1;
+    for (size_t r = 0; r < rows; r++) {
+        const double *row = src + r * cols;
+        int8_t *out = dst + r * cols;
+        double max_abs = opt_row_max_abs_f64(row, cols);
+        float scale = (max_abs > 0.0 && isfinite(max_abs)) ? (float)max_abs : 0.0f;
+        row_scale[r] = scale;
+        double thresh = (double)scale / 3.0;
+        for (size_t c = 0; c < cols; c++) {
+            double v = row[c];
+            if (!isfinite(v) || !(scale > 0.0f)) { out[c] = 0; continue; }
+            out[c] = (v > thresh) ? 1 : ((v < -thresh) ? -1 : 0);
+        }
+    }
+    return 0;
+}
+
+int wubu_holo_ternary_decode(const int8_t *src, size_t rows, size_t cols,
+                             const float *row_scale, double *dst)
+{
+    if (!src || !row_scale || !dst || rows == 0u || cols == 0u) return -1;
+    if (rows > SIZE_MAX / cols) return -1;
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *in = src + r * cols;
+        double *out = dst + r * cols;
+        double scale = isfinite((double)row_scale[r]) ? (double)row_scale[r] : 0.0;
+        if (!(scale > 0.0)) {
+            memset(out, 0, cols * sizeof(double));
+            continue;
+        }
+        for (size_t c = 0; c < cols; c++) {
+            int q = in[c];
+            if (q > 1) q = 1;
+            if (q < -1) q = -1;
+            out[c] = (double)q * scale;
+        }
+    }
+    return 0;
+}
+
+/* Per-row symmetric int8 encoding for Newton-Schulz factors. */
+int wubu_ns_q8_encode(const float *G, size_t rows, size_t cols,
+                      int8_t *dst, float *row_scale)
+{
+    if (!G || !dst || !row_scale || rows == 0u || cols == 0u) return -1;
+    if (rows > SIZE_MAX / cols) return -1;
+    for (size_t r = 0; r < rows; r++) {
+        const float *row = G + r * cols;
+        int8_t *out = dst + r * cols;
+        double max_abs = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            double v = (double)row[c];
+            if (!isfinite(v)) continue;
+            double a = fabs(v);
+            if (a > max_abs) max_abs = a;
+        }
+        if (!(max_abs > 0.0) || !isfinite(max_abs)) {
+            row_scale[r] = 0.0f;
+            memset(out, 0, cols);
+            continue;
+        }
+        float scale = (float)(max_abs / 127.0);
+        row_scale[r] = scale;
+        for (size_t c = 0; c < cols; c++) {
+            double v = (double)row[c];
+            if (!isfinite(v) || !(scale > 0.0f)) { out[c] = 0; continue; }
+            long q = lrint(v / (double)scale);
+            if (q > 127L) q = 127L;
+            if (q < -127L) q = -127L;
+            out[c] = (int8_t)q;
+        }
+    }
+    return 0;
+}
+
+int wubu_ns_q8_decode(const int8_t *src, size_t rows, size_t cols,
+                      const float *row_scale, float *dst)
+{
+    if (!src || !row_scale || !dst || rows == 0u || cols == 0u) return -1;
+    if (rows > SIZE_MAX / cols) return -1;
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *in = src + r * cols;
+        float *out = dst + r * cols;
+        double scale = isfinite((double)row_scale[r]) ? (double)row_scale[r] : 0.0;
+        if (!(scale > 0.0)) {
+            memset(out, 0, cols * sizeof(float));
+            continue;
+        }
+        for (size_t c = 0; c < cols; c++) out[c] = (float)((double)in[c] * scale);
+    }
+    return 0;
+}
+
+/* Compact learning-rate table: log-quantized uint8 samples over [0, total_steps].
+ * Code 0 represents a zero LR; codes 1..255 span [log_min, log_max] with a
+ * shared per-table log step, giving <1% relative error over the full range. */
+int wubu_lr_q8_table_build(int total_steps, double warmup_frac, double decay_frac,
+                           double lr_max, double min_lr_ratio, bool anneal_only,
+                           uint8_t *dst, float *out_log_min, float *out_log_step)
+{
+    if (!dst || !out_log_min || !out_log_step || total_steps < 0) return -1;
+    if (!isfinite(lr_max) || lr_max <= 0.0) return -1;
+    if (!isfinite(min_lr_ratio) || min_lr_ratio < 0.0) min_lr_ratio = 0.0;
+    if (min_lr_ratio > 1.0) min_lr_ratio = 1.0;
+    if (!isfinite(warmup_frac) || warmup_frac < 0.0) warmup_frac = 0.0;
+    if (!isfinite(decay_frac) || decay_frac < 0.0) decay_frac = 0.0;
+
+    double lo = INFINITY, hi = 0.0;
+    for (int step = 0; step <= total_steps; step++) {
+        double v = wubu_lr_wsd(step, total_steps, warmup_frac, decay_frac,
+                               lr_max, min_lr_ratio, anneal_only);
+        if (!isfinite(v) || v <= 0.0) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    if (!isfinite(lo) || !isfinite(hi) || !(hi > 0.0)) {
+        *out_log_min = 0.0f;
+        *out_log_step = 0.0f;
+        memset(dst, 0, (size_t)total_steps + 1u);
+        return 0;
+    }
+    double log_lo = log(lo);
+    double log_hi = log(hi);
+    double log_step = (log_hi > log_lo) ? (log_hi - log_lo) / 254.0 : 0.0;
+    *out_log_min = (float)log_lo;
+    *out_log_step = (float)log_step;
+    for (int step = 0; step <= total_steps; step++) {
+        double v = wubu_lr_wsd(step, total_steps, warmup_frac, decay_frac,
+                               lr_max, min_lr_ratio, anneal_only);
+        if (!isfinite(v) || v <= 0.0) { dst[step] = 0u; continue; }
+        long code;
+        if (log_step > 0.0) {
+            code = 1L + lrint((log(v) - log_lo) / log_step);
+        } else {
+            code = 1L;
+        }
+        if (code < 1L) code = 1L;
+        if (code > 255L) code = 255L;
+        dst[step] = (uint8_t)code;
+    }
+    return 0;
+}
+
+double wubu_lr_q8_table_get(const uint8_t *table, int total_steps,
+                            float log_min, float log_step, int step_idx)
+{
+    if (!table || total_steps < 0 || step_idx < 0 || step_idx > total_steps)
+        return 0.0;
+    if (!isfinite((double)log_min) || !isfinite((double)log_step)) return 0.0;
+    unsigned code = (unsigned)table[step_idx];
+    if (code == 0u) return 0.0;
+    double lr = exp((double)log_min + (double)(code - 1u) * (double)log_step);
+    return isfinite(lr) ? lr : 0.0;
 }
 
 /* ============================================================================
@@ -2869,6 +3469,182 @@ static int opt_fuzz_corpus(void)
     return failures;
 }
 
+static int opt_check_compact_and_scratch(void)
+{
+    int failures = 0;
+    /* Holomorphic int8 compact encoding: <=2% row-relative error and
+     * decode -> re-encode idempotency (bit-exact bytes and scales). */
+    {
+        uint64_t rng = 0xC0DE0001ULL;
+        enum { R = 9, C = 13 };
+        double src[R * C], dec[R * C];
+        int8_t q1[R * C], q2[R * C];
+        float s1[R], s2[R];
+        for (size_t i = 0; i < (size_t)R * C; i++)
+            src[i] = opt_test_rand_signed(&rng) * 3.0;
+        for (size_t c = 0; c < (size_t)C; c++) src[c] = 0.0;
+        if (wubu_holo_q8_encode(src, R, C, q1, s1) != 0) failures++;
+        if (wubu_holo_q8_decode(q1, R, C, s1, dec) != 0) failures++;
+        double max_err = 0.0;
+        for (size_t r = 0; r < (size_t)R; r++) {
+            double peak = opt_row_max_abs_f64(src + r * C, C);
+            if (peak <= 0.0) continue;
+            for (size_t c = 0; c < (size_t)C; c++) {
+                double e = fabs(dec[r * C + c] - src[r * C + c]) / peak;
+                if (e > max_err) max_err = e;
+            }
+        }
+        if (!(max_err <= 0.02)) failures++;
+        if (wubu_holo_q8_encode(dec, R, C, q2, s2) != 0) failures++;
+        if (memcmp(q1, q2, sizeof(q1)) != 0) failures++;
+        for (size_t r = 0; r < (size_t)R; r++)
+            if (memcmp(&s1[r], &s2[r], sizeof(float)) != 0) failures++;
+        /* Ternary variant roundtrip is idempotent too. */
+        if (wubu_holo_ternary_encode(src, R, C, q1, s1) != 0) failures++;
+        if (wubu_holo_ternary_decode(q1, R, C, s1, dec) != 0) failures++;
+        if (wubu_holo_ternary_encode(dec, R, C, q2, s2) != 0) failures++;
+        if (memcmp(q1, q2, sizeof(q1)) != 0) failures++;
+    }
+    /* Newton-Schulz int8 compact encoding: <=2% error and idempotent. */
+    {
+        uint64_t rng = 0xC0DE0002ULL;
+        enum { R = 11, C = 17 };
+        float G[R * C], dec[R * C];
+        int8_t q1[R * C], q2[R * C];
+        float s1[R], s2[R];
+        for (size_t i = 0; i < (size_t)R * C; i++)
+            G[i] = (float)(opt_test_rand_signed(&rng) * 2.0);
+        if (wubu_ns_q8_encode(G, R, C, q1, s1) != 0) failures++;
+        if (wubu_ns_q8_decode(q1, R, C, s1, dec) != 0) failures++;
+        double max_err = 0.0;
+        for (size_t r = 0; r < (size_t)R; r++) {
+            double peak = 0.0;
+            for (size_t c = 0; c < (size_t)C; c++) {
+                double a = fabs((double)G[r * C + c]);
+                if (a > peak) peak = a;
+            }
+            if (peak <= 0.0) continue;
+            for (size_t c = 0; c < (size_t)C; c++) {
+                double e = fabs((double)dec[r * C + c] - (double)G[r * C + c]) / peak;
+                if (e > max_err) max_err = e;
+            }
+        }
+        if (!(max_err <= 0.02)) failures++;
+        if (wubu_ns_q8_encode(dec, R, C, q2, s2) != 0) failures++;
+        if (memcmp(q1, q2, sizeof(q1)) != 0) failures++;
+        for (size_t r = 0; r < (size_t)R; r++)
+            if (memcmp(&s1[r], &s2[r], sizeof(float)) != 0) failures++;
+    }
+    /* Compact LR table: <=2% relative error against the canonical schedule. */
+    {
+        enum { TOTAL = 200 };
+        uint8_t tab[TOTAL + 1];
+        float log_min = 0.0f, log_step = 0.0f;
+        if (wubu_lr_q8_table_build(TOTAL, 0.1, 0.3, 1e-3, 0.1, false,
+                                   tab, &log_min, &log_step) != 0) failures++;
+        double max_err = 0.0;
+        for (int step = 0; step <= TOTAL; step++) {
+            double ref = wubu_lr_wsd(step, TOTAL, 0.1, 0.3, 1e-3, 0.1, false);
+            double got = wubu_lr_q8_table_get(tab, TOTAL, log_min, log_step, step);
+            if (ref > 0.0) {
+                double e = fabs(got - ref) / ref;
+                if (e > max_err) max_err = e;
+            }
+        }
+        if (!(max_err <= 0.02)) failures++;
+        if (wubu_lr_q8_table_get(NULL, TOTAL, log_min, log_step, 0) != 0.0) failures++;
+        if (wubu_lr_q8_table_get(tab, TOTAL, log_min, log_step, TOTAL + 1) != 0.0) failures++;
+    }
+    /* Caller-provided bounded scratch paths must be bit-identical to the
+     * internally-allocated Newton-Schulz paths. */
+    {
+        enum { R = 16, C = 24 };
+        size_t need = wubu_ns_scratch_floats(R, C);
+        size_t need_gram = wubu_ns_gram_scratch_floats(R, C);
+        size_t scratch_n = (need > need_gram) ? need : need_gram;
+        if (need == 0u || need_gram == 0u) failures++;
+        float *G = (float *)malloc((size_t)R * C * sizeof(float));
+        float *Gs = (float *)malloc((size_t)R * C * sizeof(float));
+        float *scratch = (float *)wubu_aligned_alloc(64u, scratch_n * sizeof(float));
+        if (!G || !Gs || !scratch) failures++;
+        else {
+            uint64_t rng = 0xC0DE0003ULL;
+            for (size_t i = 0; i < (size_t)R * C; i++)
+                G[i] = Gs[i] = (float)opt_test_rand_signed(&rng);
+            int it1 = -1, it2 = -1;
+            double r1 = -1.0, r2 = -1.0;
+            if (wubu_newton_schulz5_converge(G, R, C, 5, k_opt_fallback_ns_a,
+                                             k_opt_fallback_ns_b, k_opt_fallback_ns_c,
+                                             1e-7, 1e-4, &it1, &r1) != 0) failures++;
+            if (wubu_newton_schulz5_converge_scratch(
+                    Gs, R, C, 5, k_opt_fallback_ns_a, k_opt_fallback_ns_b,
+                    k_opt_fallback_ns_c, 1e-7, 1e-4, &it2, &r2,
+                    scratch, need) != 0) failures++;
+            if (memcmp(G, Gs, (size_t)R * C * sizeof(float)) != 0) failures++;
+            if (it1 != it2) failures++;
+            /* Aspect-aware quintic Gram path: same bitwise result with and
+             * without caller-provided scratch. */
+            for (size_t i = 0; i < (size_t)R * C; i++)
+                G[i] = Gs[i] = (float)opt_test_rand_signed(&rng);
+            if (wubu_newton_schulz_quintic_auto(G, R, C, 1e-7) != 0) failures++;
+            if (wubu_newton_schulz_quintic_auto_scratch(
+                    Gs, R, C, 1e-7, scratch, need_gram) != 0) failures++;
+            if (memcmp(G, Gs, (size_t)R * C * sizeof(float)) != 0) failures++;
+        }
+        free(G); free(Gs); wubu_aligned_free(scratch);
+    }
+    /* Blocked/dispatched Gram accumulation must match the brute-force oracle
+     * for non-multiple-of-tile shapes in both orientations. */
+    {
+        const size_t shapes[3][2] = { {37u, 53u}, {53u, 37u}, {64u, 64u} };
+        for (int s = 0; s < 3; s++) {
+            size_t R = shapes[s][0], C = shapes[s][1];
+            float *A = (float *)malloc(R * C * sizeof(float));
+            if (!A) { failures++; continue; }
+            uint64_t rng = 0xC0DE1000ULL + (uint64_t)s;
+            for (size_t i = 0; i < R * C; i++)
+                A[i] = (float)(opt_test_rand_signed(&rng) * 0.5);
+            for (int right = 0; right < 2; right++) {
+                size_t dim = right ? C : R;
+                float *gram = (float *)calloc(dim * dim, sizeof(float));
+                if (!gram) { failures++; continue; }
+                if (wubu_ns_gram_f64_accum(A, R, C, right != 0, gram) != 0) failures++;
+                for (size_t i = 0; i < dim; i += 5) {
+                    for (size_t j = 0; j < dim; j += 5) {
+                        double ref = 0.0;
+                        if (right) {
+                            for (size_t r = 0; r < R; r++)
+                                ref += (double)A[r * C + i] * (double)A[r * C + j];
+                        } else {
+                            for (size_t c = 0; c < C; c++)
+                                ref += (double)A[i * C + c] * (double)A[j * C + c];
+                        }
+                        if (!opt_test_close_rel(ref, (double)gram[i * dim + j], 1e-4, 1e-4))
+                            failures++;
+                    }
+                }
+                free(gram);
+            }
+            free(A);
+        }
+    }
+    /* Runtime tunables: defaults restore cleanly and malformed overrides are
+     * rejected without touching the active configuration. */
+    {
+        WuBuOptTunables saved, cfg;
+        wubu_opt_tunables_defaults(&saved);
+        if (wubu_opt_tunables_configure(NULL) != -1) failures++;
+        cfg = saved; cfg.ns_tol = 0.0;
+        if (wubu_opt_tunables_configure(&cfg) != -1) failures++;
+        cfg = saved; cfg.muon_mask_cap = 0.5;
+        if (wubu_opt_tunables_configure(&cfg) != -1) failures++;
+        cfg = saved; cfg.normuon_beta2 = 1.0;
+        if (wubu_opt_tunables_configure(&cfg) != -1) failures++;
+        if (wubu_opt_tunables_configure(&saved) != 0) failures++;
+    }
+    return failures;
+}
+
 int wubu_opt_selftest(void)
 {
     int failures = 0;
@@ -2877,6 +3653,7 @@ int wubu_opt_selftest(void)
     failures += opt_check_newton_schulz();
     failures += opt_check_muon_post();
     failures += opt_check_holo_and_clip();
+    failures += opt_check_compact_and_scratch();
     failures += opt_fuzz_corpus();
     return failures;
 }
