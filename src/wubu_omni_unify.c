@@ -2066,13 +2066,43 @@ static int uf_tile_finite_avx512(const float *a, size_t n)
 }
 #endif
 
+static void *uf_aligned_alloc_bytes(size_t bytes)
+{
+    size_t a = (bytes + 63u) & ~(size_t)63u;
+    if (a == 0u) a = 64u;
+    void *p = NULL;
+#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
+    if (posix_memalign(&p, 64u, a) != 0) p = NULL;
+#else
+    p = aligned_alloc(64u, a);
+#endif
+    return p;
+}
+
+/* Bounded, reusable audio-codec scratch: zero heap traffic per call once
+ * sized.  The encode/decode hot path takes the lock-free single-threaded
+ * contract used elsewhere in this translation unit. */
+static void *uf_audio_scratch_buf = NULL;
+static size_t uf_audio_scratch_cap = 0u;
+
+static int uf_audio_scratch_reserve(size_t need)
+{
+    if (need == 0u) return -1;
+    if (uf_audio_scratch_buf && uf_audio_scratch_cap >= need) return 0;
+    void *p = uf_aligned_alloc_bytes(need);
+    if (!p) return -1;
+    free(uf_audio_scratch_buf);
+    uf_audio_scratch_buf = p;
+    uf_audio_scratch_cap = (need + 63u) & ~(size_t)63u;
+    return 0;
+}
+
 static int uf_audio_samples_valid(const float *samples, size_t n)
 {
     if (!samples || n == 0u) return -1;
     uint32_t isa = uf_runtime_isa();
     const size_t tile = 1024u;
-    float *t = (float *)uf_aligned_alloc_floats(tile);
-    if (!t) return uf_floats_finite(samples, n) ? 0 : -1;
+    _Alignas(64) float t[1024];
     int ok = 1;
     for (size_t base = 0u; base < n && ok; base += tile) {
         size_t blk = n - base;
@@ -2085,20 +2115,41 @@ static int uf_audio_samples_valid(const float *samples, size_t n)
 #endif
         ok = uf_floats_finite(t, blk) ? 1 : 0;
     }
-    free(t);
     return ok ? 0 : -1;
 }
 
 static int uf_audio_container_contract(const WuBuZephyrCfg *cfg, const uint8_t *rgb)
 {
     if (!uf_audio_cfg_valid(cfg) || !rgb) return -1;
+    WuBuZephyrCodecContract contract;
+    if (wubu_zephyr_codec_contract_init(cfg, &contract) != 0 ||
+        !contract.valid || !contract.cola_ok || !contract.nola_ok) return -1;
     if (uf_audio_validate_header(cfg, rgb) != 0) return -1;
     WuBuZephyrHeader hdr;
     if (wubu_zephyr_read_header(rgb, cfg->res, cfg->header_h, cfg->peak_bar_w,
                                 &hdr) != 0 || !hdr.valid) return -1;
     /* Byte-exact container invariants: finite >= 0 res/fft/basins fields. */
     if (hdr.res == 0u || hdr.n_fft == 0u || hdr.n_basins == 0u) return -1;
+    if (hdr.res != contract.res || hdr.n_fft != contract.n_fft) return -1;
     return 0;
+}
+
+int wubu_omni_audio_rgb_encode_scratch(const WuBuZephyrCfg *cfg,
+                                       const float *samples, size_t n_samples,
+                                       uint8_t *rgb_out,
+                                       void *scratch, size_t scratch_bytes)
+{
+    if (!uf_audio_cfg_valid(cfg) || !samples || !rgb_out || n_samples == 0u)
+        return -1;
+    WuBuZephyrCodecContract contract;
+    if (wubu_zephyr_codec_contract_init(cfg, &contract) != 0 || !contract.valid)
+        return -1;
+    /* AVX2/AVX-512 64-byte aligned tiled PCM validity scan. */
+    if (uf_audio_samples_valid(samples, n_samples) != 0) return -1;
+    int rc = wubu_zephyr_encode_rgb_scratch(cfg, samples, n_samples, rgb_out,
+                                            scratch, scratch_bytes);
+    if (rc != 0) return rc;
+    return uf_audio_container_contract(cfg, rgb_out);
 }
 
 /* Unified RGB-audio encode with AVX2/AVX-512F aligned-tile PCM scan. */
@@ -2108,11 +2159,23 @@ int wubu_omni_audio_rgb_encode(const WuBuZephyrCfg *cfg,
 {
     if (!uf_audio_cfg_valid(cfg) || !samples || !rgb_out || n_samples == 0u)
         return -1;
-    /* AVX2/AVX-512 64-byte aligned tiled PCM validity scan. */
-    if (uf_audio_samples_valid(samples, n_samples) != 0) return -1;
-    int rc = wubu_zephyr_encode_rgb(cfg, samples, n_samples, rgb_out);
-    if (rc != 0) return rc;
-    return uf_audio_container_contract(cfg, rgb_out);
+    size_t need = wubu_zephyr_codec_scratch_bytes(cfg);
+    if (need == 0u || uf_audio_scratch_reserve(need) != 0) return -1;
+    return wubu_omni_audio_rgb_encode_scratch(cfg, samples, n_samples, rgb_out,
+                                              uf_audio_scratch_buf,
+                                              uf_audio_scratch_cap);
+}
+
+int wubu_omni_audio_rgb_decode_scratch(const WuBuZephyrCfg *cfg,
+                                       const uint8_t *rgb, float *samples_out,
+                                       size_t n_out, size_t *out_written,
+                                       void *scratch, size_t scratch_bytes)
+{
+    if (out_written) *out_written = 0u;
+    if (!uf_audio_cfg_valid(cfg) || !rgb || !samples_out || n_out == 0u) return -1;
+    if (uf_audio_container_contract(cfg, rgb) != 0) return -1;
+    return wubu_zephyr_decode_rgb_scratch(cfg, rgb, samples_out, n_out,
+                                          out_written, scratch, scratch_bytes);
 }
 
 /* Unified RGB-audio decode with AVX2/AVX-512F aligned-tile contract gate. */
@@ -2122,8 +2185,20 @@ int wubu_omni_audio_rgb_decode(const WuBuZephyrCfg *cfg,
 {
     if (out_written) *out_written = 0u;
     if (!uf_audio_cfg_valid(cfg) || !rgb || !samples_out || n_out == 0u) return -1;
-    if (uf_audio_container_contract(cfg, rgb) != 0) return -1;
-    return wubu_zephyr_decode_rgb(cfg, rgb, samples_out, n_out, out_written);
+    size_t need = wubu_zephyr_codec_scratch_bytes(cfg);
+    if (need == 0u || uf_audio_scratch_reserve(need) != 0) return -1;
+    return wubu_omni_audio_rgb_decode_scratch(cfg, rgb, samples_out, n_out,
+                                              out_written, uf_audio_scratch_buf,
+                                              uf_audio_scratch_cap);
+}
+
+int wubu_omni_audio_roundtrip_gate(const WuBuZephyrCfg *cfg,
+                                   const float *ref, const float *rec, size_t n,
+                                   double *snr_out)
+{
+    WuBuZephyrCodecContract contract;
+    if (wubu_zephyr_codec_contract_init(cfg, &contract) != 0) return -1;
+    return wubu_zephyr_codec_roundtrip_gate(&contract, ref, rec, n, snr_out);
 }
 
 /* ======================================================================== */
@@ -3326,8 +3401,7 @@ static bool uf_oracle_audio_codec(const WuBuOmniUnifyCfg *cfg)
             if (wubu_omni_audio_rgb_decode(&z, tile0, rec, n, &written) != 0 ||
                 written != n) {
                 ok = false;
-            } else if (!isfinite(wubu_zephyr_snr_db(pcm, rec, n)) ||
-                       wubu_zephyr_snr_db(pcm, rec, n) < 35.0) {
+            } else if (wubu_omni_audio_roundtrip_gate(&z, pcm, rec, n, NULL) != 0) {
                 ok = false;
             }
         }
@@ -3795,8 +3869,9 @@ int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out)
                 size_t written = 0u;
                 if (wubu_omni_audio_rgb_decode(&z, tile, rec, n, &written) == 0 &&
                     written == n) {
-                    double snr = wubu_zephyr_snr_db(pcm, rec, n);
-                    ok = isfinite(snr) && snr >= cfg->zephyr_min_snr_db;
+                    double snr = -100.0;
+                    ok = wubu_omni_audio_roundtrip_gate(&z, pcm, rec, n, &snr) == 0 &&
+                         isfinite(snr) && snr >= cfg->zephyr_min_snr_db;
                 }
             }
         }
@@ -4558,7 +4633,8 @@ int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out)
                 wubu_omni_audio_rgb_encode(&z, pcm, n, tile1) != 0 ||
                 memcmp(tile0, tile1, (size_t)z.res * z.res * 3u) != 0 ||
                 wubu_omni_audio_rgb_decode(&z, tile0, rec, n, &written) != 0 ||
-                written != n || wubu_zephyr_snr_db(pcm, rec, n) < 35.0) {
+                written != n ||
+                wubu_omni_audio_roundtrip_gate(&z, pcm, rec, n, NULL) != 0) {
                 ok = false;
             }
         }

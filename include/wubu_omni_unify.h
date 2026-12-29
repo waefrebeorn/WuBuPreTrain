@@ -406,6 +406,20 @@ int wubu_omni_audio_rgb_decode(const WuBuZephyrCfg *cfg,
                                const uint8_t *rgb, float *samples_out,
                                size_t n_out, size_t *out_written);
 
+/* GAP-0756: caller-provided 64-byte aligned bounded scratch + shared
+ * codec-contract roundtrip SNR gate (COLA/NOLA validated). */
+int wubu_omni_audio_rgb_encode_scratch(const WuBuZephyrCfg *cfg,
+                                       const float *samples, size_t n_samples,
+                                       uint8_t *rgb_out,
+                                       void *scratch, size_t scratch_bytes);
+int wubu_omni_audio_rgb_decode_scratch(const WuBuZephyrCfg *cfg,
+                                       const uint8_t *rgb, float *samples_out,
+                                       size_t n_out, size_t *out_written,
+                                       void *scratch, size_t scratch_bytes);
+int wubu_omni_audio_roundtrip_gate(const WuBuZephyrCfg *cfg,
+                                   const float *ref, const float *rec, size_t n,
+                                   double *snr_out);
+
 int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out);
 
 typedef struct {

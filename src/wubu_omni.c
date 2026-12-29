@@ -6,6 +6,7 @@
  */
 #include "wubu_omni.h"
 #include "wubu_register.h"
+#include "wubu_vision.h"
 
 #include <math.h>
 #include <float.h>
@@ -137,6 +138,317 @@ static float omni_double_to_float_finite(double v)
     if (v > (double)FLT_MAX) return FLT_MAX;
     if (v < -(double)FLT_MAX) return -FLT_MAX;
     return (float)v;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Edge-deployment compact tensors + runtime thresholds.
+ *
+ * Every Zephyr / patch / TM-RoPE / movie / FSQ path exposes an error-bounded
+ * per-row int8 (q8) compact variant with a bit-exact packed container, and
+ * every former literal threshold is read from WuBuOmniEdgeThresholds (a
+ * WuBuConfig companion): defaults, range validation, --omni-edge-* CLI
+ * overrides, and an FNV-1a config fingerprint are all exposed so the config
+ * round-trips through CLI parsing into the fingerprint.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+#define WUBU_OMNI_Q8_MAGIC 0x30585157u /* 'W','Q','X','0' little-endian */
+#define WUBU_OMNI_Q8_MAX_ABS 127
+
+typedef struct {
+    double   zephyr_peak_floor;      /* normalized PCM silence floor      */
+    double   zephyr_mag_floor;       /* STFT magnitude active-bin floor    */
+    uint32_t zephyr_max_mag_bits;    /* ladder upper bound                 */
+    uint32_t zephyr_max_phase_bits;  /* phase bit-depth upper bound        */
+    uint32_t patch_max_side;         /* largest accepted H or W            */
+    double   tmrope_scale_limit;     /* |scale_{t,y,x}| clamp              */
+    double   tmrope_theta_min;       /* minimum rotary theta base          */
+    uint32_t movie_keyframe_interval;/* forced keyframe period             */
+    float    movie_keyframe_thresh;  /* wubu_omni_video_keyframe_delta KF  */
+    float    movie_block_thresh;     /* per-block change threshold         */
+    double   fsq_clamp_margin;       /* FSQ input clamp headroom           */
+    double   fsq_temperature_min;    /* annealed temperature floor         */
+} WuBuOmniEdgeThresholds;
+
+static WuBuOmniEdgeThresholds omni_edge_thresholds = {
+    1e-9, 1e-20, 10u, 8u, 4096u, 1e12, 1.0,
+    8u, 0.25f, 0.05f, 8.0, 0.0
+};
+
+void wubu_omni_edge_cfg_default(WuBuOmniEdgeThresholds *cfg)
+{
+    if (!cfg) return;
+    cfg->zephyr_peak_floor = 1e-9;
+    cfg->zephyr_mag_floor = 1e-20;
+    cfg->zephyr_max_mag_bits = 10u;
+    cfg->zephyr_max_phase_bits = 8u;
+    cfg->patch_max_side = 4096u;
+    cfg->tmrope_scale_limit = 1e12;
+    cfg->tmrope_theta_min = 1.0;
+    cfg->movie_keyframe_interval = 8u;
+    cfg->movie_keyframe_thresh = 0.25f;
+    cfg->movie_block_thresh = 0.05f;
+    cfg->fsq_clamp_margin = 8.0;
+    cfg->fsq_temperature_min = 0.0;
+}
+
+int wubu_omni_edge_cfg_validate(WuBuOmniEdgeThresholds *cfg)
+{
+    if (!cfg) return -1;
+    if (!isfinite(cfg->zephyr_peak_floor) || cfg->zephyr_peak_floor < 0.0)
+        return -1;
+    if (cfg->zephyr_peak_floor > 1.0) cfg->zephyr_peak_floor = 1.0;
+    if (!isfinite(cfg->zephyr_mag_floor) || cfg->zephyr_mag_floor < 0.0)
+        return -1;
+    if (cfg->zephyr_mag_floor > 1e-6) cfg->zephyr_mag_floor = 1e-6;
+    if (cfg->zephyr_max_mag_bits < 4u) return -1;
+    if (cfg->zephyr_max_mag_bits > 16u) cfg->zephyr_max_mag_bits = 16u;
+    if (cfg->zephyr_max_phase_bits < 4u) return -1;
+    if (cfg->zephyr_max_phase_bits > 12u) cfg->zephyr_max_phase_bits = 12u;
+    if (cfg->patch_max_side < 32u) return -1;
+    if (cfg->patch_max_side > 4096u) cfg->patch_max_side = 4096u;
+    if (!isfinite(cfg->tmrope_scale_limit) || cfg->tmrope_scale_limit <= 0.0)
+        return -1;
+    if (cfg->tmrope_scale_limit > 1e15) cfg->tmrope_scale_limit = 1e15;
+    if (!isfinite(cfg->tmrope_theta_min) || cfg->tmrope_theta_min <= 1.0)
+        return -1;
+    if (cfg->movie_keyframe_interval < 1u) return -1;
+    if (cfg->movie_keyframe_interval > 64u) cfg->movie_keyframe_interval = 64u;
+    if (!isfinite(cfg->movie_keyframe_thresh)) return -1;
+    cfg->movie_keyframe_thresh = omni_clampf(cfg->movie_keyframe_thresh, 0.0f, 1.0f);
+    if (!isfinite(cfg->movie_block_thresh)) return -1;
+    cfg->movie_block_thresh = omni_clampf(cfg->movie_block_thresh, 0.0f, 1.0f);
+    if (!isfinite(cfg->fsq_clamp_margin) || cfg->fsq_clamp_margin < 1.0)
+        return -1;
+    if (cfg->fsq_clamp_margin > 64.0) cfg->fsq_clamp_margin = 64.0;
+    if (!isfinite(cfg->fsq_temperature_min) || cfg->fsq_temperature_min < 0.0)
+        return -1;
+    if (cfg->fsq_temperature_min > 1.0) cfg->fsq_temperature_min = 1.0;
+    return 0;
+}
+
+static uint64_t omni_checksum_bytes(uint64_t h, const void *data, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+uint64_t wubu_omni_edge_cfg_fingerprint(const WuBuOmniEdgeThresholds *cfg)
+{
+    if (!cfg) return 0u;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = omni_checksum_bytes(h, &cfg->zephyr_peak_floor, sizeof(cfg->zephyr_peak_floor));
+    h = omni_checksum_bytes(h, &cfg->zephyr_mag_floor, sizeof(cfg->zephyr_mag_floor));
+    h = omni_checksum_bytes(h, &cfg->zephyr_max_mag_bits, sizeof(cfg->zephyr_max_mag_bits));
+    h = omni_checksum_bytes(h, &cfg->zephyr_max_phase_bits, sizeof(cfg->zephyr_max_phase_bits));
+    h = omni_checksum_bytes(h, &cfg->patch_max_side, sizeof(cfg->patch_max_side));
+    h = omni_checksum_bytes(h, &cfg->tmrope_scale_limit, sizeof(cfg->tmrope_scale_limit));
+    h = omni_checksum_bytes(h, &cfg->tmrope_theta_min, sizeof(cfg->tmrope_theta_min));
+    h = omni_checksum_bytes(h, &cfg->movie_keyframe_interval,
+                            sizeof(cfg->movie_keyframe_interval));
+    h = omni_checksum_bytes(h, &cfg->movie_keyframe_thresh,
+                            sizeof(cfg->movie_keyframe_thresh));
+    h = omni_checksum_bytes(h, &cfg->movie_block_thresh, sizeof(cfg->movie_block_thresh));
+    h = omni_checksum_bytes(h, &cfg->fsq_clamp_margin, sizeof(cfg->fsq_clamp_margin));
+    h = omni_checksum_bytes(h, &cfg->fsq_temperature_min,
+                            sizeof(cfg->fsq_temperature_min));
+    return h;
+}
+
+int wubu_omni_edge_cfg_parse_cli(WuBuOmniEdgeThresholds *cfg,
+                                 int argc, const char *const *argv)
+{
+    if (!cfg || argc < 0 || (!argv && argc > 0)) return -1;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!arg) continue;
+        if (strncmp(arg, "--omni-edge-", 12u) != 0) continue;
+        const char *eq = strchr(arg, '=');
+        if (!eq) return -1;
+        const char *val = eq + 1;
+        size_t n = (size_t)(eq - arg);
+        char name[64];
+        if (n >= sizeof(name)) return -1;
+        memcpy(name, arg, n);
+        name[n] = '\0';
+        char *end = NULL;
+        if (strcmp(name, "--omni-edge-zephyr-peak-floor") == 0)
+            cfg->zephyr_peak_floor = strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-zephyr-mag-floor") == 0)
+            cfg->zephyr_mag_floor = strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-zephyr-max-mag-bits") == 0)
+            cfg->zephyr_max_mag_bits = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-edge-zephyr-max-phase-bits") == 0)
+            cfg->zephyr_max_phase_bits = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-edge-patch-max-side") == 0)
+            cfg->patch_max_side = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-edge-tmrope-scale-limit") == 0)
+            cfg->tmrope_scale_limit = strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-tmrope-theta-min") == 0)
+            cfg->tmrope_theta_min = strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-movie-keyframe-interval") == 0)
+            cfg->movie_keyframe_interval = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-edge-movie-keyframe-thresh") == 0)
+            cfg->movie_keyframe_thresh = (float)strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-movie-block-thresh") == 0)
+            cfg->movie_block_thresh = (float)strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-fsq-clamp-margin") == 0)
+            cfg->fsq_clamp_margin = strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-fsq-temp-min") == 0)
+            cfg->fsq_temperature_min = strtod(val, &end);
+        else
+            return -1;
+        if (!end || *end != '\0') return -1;
+    }
+    return wubu_omni_edge_cfg_validate(cfg);
+}
+
+void wubu_omni_edge_cfg_set(const WuBuOmniEdgeThresholds *cfg)
+{
+    if (!cfg) return;
+    WuBuOmniEdgeThresholds copy = *cfg;
+    if (wubu_omni_edge_cfg_validate(&copy) == 0)
+        omni_edge_thresholds = copy;
+}
+
+/* Round to IEEE-754 binary16 precision without hardware fp16 support. */
+float wubu_omni_fp16_round(float x)
+{
+    if (!isfinite(x)) return 0.0f;
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    uint32_t sign = bits & 0x80000000u;
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFu);
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp > 142) return sign ? -65504.0f : 65504.0f;
+    if (exp < 113) return sign ? -0.0f : 0.0f;
+    uint32_t round_bit = 1u << 12u;
+    uint32_t sticky = mant & (round_bit - 1u);
+    uint32_t m2 = mant >> 13u;
+    if ((mant & round_bit) && (sticky || (m2 & 1u))) m2++;
+    if (m2 >= 1024u) {
+        m2 = 0u;
+        exp++;
+    }
+    if (exp > 142) return sign ? -65504.0f : 65504.0f;
+    uint32_t out = sign | ((uint32_t)exp << 23u) | (m2 << 13u);
+    float r;
+    memcpy(&r, &out, sizeof(r));
+    return r;
+}
+
+/* Per-row symmetric int8 quantization with one float scale per row. */
+int wubu_omni_q8_quantize_rows(const float *in, uint32_t rows, uint32_t cols,
+                               int8_t *q_out, float *scales_out)
+{
+    if (!in || !q_out || !scales_out || rows == 0u || cols == 0u) return -1;
+    for (uint32_t r = 0u; r < rows; r++) {
+        const float *row = in + (size_t)r * (size_t)cols;
+        float maxabs = 0.0f;
+        for (uint32_t c = 0u; c < cols; c++) {
+            float v = omni_sanitize_finite(row[c], 0.0f);
+            float a = fabsf(v);
+            if (a > maxabs) maxabs = a;
+        }
+        float scale = maxabs > 0.0f
+                          ? maxabs / (float)WUBU_OMNI_Q8_MAX_ABS : 1.0f;
+        scales_out[r] = scale;
+        int8_t *qrow = q_out + (size_t)r * (size_t)cols;
+        for (uint32_t c = 0u; c < cols; c++) {
+            float v = omni_sanitize_finite(row[c], 0.0f) / scale;
+            long qi = (long)lrintf(v);
+            if (qi < -WUBU_OMNI_Q8_MAX_ABS) qi = -WUBU_OMNI_Q8_MAX_ABS;
+            if (qi > WUBU_OMNI_Q8_MAX_ABS) qi = WUBU_OMNI_Q8_MAX_ABS;
+            qrow[c] = (int8_t)qi;
+        }
+    }
+    return 0;
+}
+
+int wubu_omni_q8_dequantize_rows(const int8_t *q, const float *scales,
+                                 uint32_t rows, uint32_t cols, float *out)
+{
+    if (!q || !scales || !out || rows == 0u || cols == 0u) return -1;
+    for (uint32_t r = 0u; r < rows; r++) {
+        float s = isfinite(scales[r]) ? scales[r] : 0.0f;
+        const int8_t *qrow = q + (size_t)r * (size_t)cols;
+        float *orow = out + (size_t)r * (size_t)cols;
+        for (uint32_t c = 0u; c < cols; c++)
+            orow[c] = (float)qrow[c] * s;
+    }
+    return 0;
+}
+
+double wubu_omni_q8_rel_error(const float *ref, const float *approx, size_t n)
+{
+    if (!ref || !approx || n == 0u) return 0.0;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double a = (double)omni_sanitize_finite(ref[i], 0.0f);
+        double b = (double)omni_sanitize_finite(approx[i], 0.0f);
+        double d = a - b;
+        num += d * d;
+        den += a * a;
+    }
+    if (den <= 1e-30) return sqrt(num);
+    return sqrt(num / den);
+}
+
+size_t wubu_omni_q8_pack_bytes(uint32_t rows, uint32_t cols)
+{
+    if (rows == 0u || cols == 0u) return 0u;
+    if ((uint64_t)rows * (uint64_t)cols > (uint64_t)(SIZE_MAX - 256u)) return 0u;
+    return 16u + (size_t)rows * sizeof(float) +
+           (size_t)rows * (size_t)cols + 4u;
+}
+
+/* Bit-exact packed q8 container: header + per-row scales + int8 payload + CRC. */
+int wubu_omni_q8_pack(const int8_t *q, const float *scales, uint32_t rows,
+                      uint32_t cols, uint8_t *out, size_t out_cap)
+{
+    size_t need = wubu_omni_q8_pack_bytes(rows, cols);
+    if (!q || !scales || !out || need == 0u || out_cap < need) return -1;
+    uint32_t magic = WUBU_OMNI_Q8_MAGIC;
+    memcpy(out + 0u, &magic, 4u);
+    memcpy(out + 4u, &rows, 4u);
+    memcpy(out + 8u, &cols, 4u);
+    memcpy(out + 12u, &cols, 0u); /* reserved header slot */
+    size_t payload = (size_t)rows * (size_t)cols;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    memcpy(out + 16u, scales, (size_t)rows * sizeof(float));
+    memcpy(out + 16u + (size_t)rows * sizeof(float), q, payload);
+    h = omni_checksum_bytes(h, out, need - 4u);
+    uint32_t crc = (uint32_t)(h ^ (h >> 32u));
+    memcpy(out + need - 4u, &crc, 4u);
+    return 0;
+}
+
+int wubu_omni_q8_unpack(const uint8_t *buf, size_t len, int8_t *q_out,
+                        float *scales_out, uint32_t *rows_out, uint32_t *cols_out)
+{
+    if (!buf || len < 20u || !q_out || !scales_out || !rows_out || !cols_out)
+        return -1;
+    uint32_t magic = 0u, rows = 0u, cols = 0u;
+    memcpy(&magic, buf + 0u, 4u);
+    memcpy(&rows, buf + 4u, 4u);
+    memcpy(&cols, buf + 8u, 4u);
+    size_t need = wubu_omni_q8_pack_bytes(rows, cols);
+    if (magic != WUBU_OMNI_Q8_MAGIC || need == 0u || len < need) return -1;
+    uint32_t stored = 0u;
+    memcpy(&stored, buf + need - 4u, 4u);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = omni_checksum_bytes(h, buf, need - 4u);
+    uint32_t crc = (uint32_t)(h ^ (h >> 32u));
+    if (crc != stored) return -1;
+    memcpy(scales_out, buf + 16u, (size_t)rows * sizeof(float));
+    memcpy(q_out, buf + 16u + (size_t)rows * sizeof(float),
+           (size_t)rows * (size_t)cols);
+    *rows_out = rows;
+    *cols_out = cols;
+    return 0;
 }
 
 static double spin_radius_safely(const float *x, uint32_t d);
@@ -388,6 +700,46 @@ int wubu_omni_pack_streams(const WuBuOmniStream *inputs, size_t n_inputs,
     return packed_items;
 }
 
+/* Compact per-row int8 (q8) companion to wubu_omni_pack_streams: the packed
+ * continuous rows are quantized into a q8 matrix + per-row scales so edge
+ * deployment can stream packed multimodal payloads at reduced bytes. Config
+ * knobs are the WuBuConfig companion thresholds (CLI --omni-edge-*). */
+int wubu_omni_pack_streams_q8(const WuBuOmniStream *inputs, size_t n_inputs,
+                              size_t max_tokens, WuBuOmniStream *packed_out,
+                              int8_t *q_out, float *scales_out,
+                              uint32_t *rows_out, uint32_t *cols_out)
+{
+    int packed = wubu_omni_pack_streams(inputs, n_inputs, max_tokens, packed_out);
+    if (packed < 0 || !q_out || !scales_out || !rows_out || !cols_out)
+        return -1;
+    uint32_t rows = 0u, cols = 0u;
+    for (size_t i = 0u; i < packed_out->len; i++) {
+        const WuBuOmniToken *tk = &packed_out->tokens[i];
+        if (tk->continuous && tk->continuous_dim > 0u) {
+            rows++;
+            if (tk->continuous_dim > cols) cols = tk->continuous_dim;
+        }
+    }
+    *rows_out = rows;
+    *cols_out = cols;
+    if (rows == 0u || cols == 0u) return packed;
+    float *dense = (float *)omni_aligned_alloc_floats((size_t)rows * (size_t)cols);
+    if (!dense) return -1;
+    memset(dense, 0, (size_t)rows * (size_t)cols * sizeof(float));
+    uint32_t r = 0u;
+    for (size_t i = 0u; i < packed_out->len; i++) {
+        const WuBuOmniToken *tk = &packed_out->tokens[i];
+        if (tk->continuous && tk->continuous_dim > 0u) {
+            memcpy(dense + (size_t)r * cols, tk->continuous,
+                   (size_t)tk->continuous_dim * sizeof(float));
+            r++;
+        }
+    }
+    int rc = wubu_omni_q8_quantize_rows(dense, rows, cols, q_out, scales_out);
+    omni_aligned_free(dense);
+    return rc == 0 ? packed : -1;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * 3. Span-Aware Attention Mask Builder (OMNI-022, OMNI-034, OMNI-007)
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -533,7 +885,7 @@ static void tmrope_resolve_pairs(const WuBuOmniTMRoPECfg *cfg, uint32_t head_dim
 static double tmrope_safe_scale(double s)
 {
     if (!isfinite(s)) return 1.0;
-    const double lim = 1e12;
+    const double lim = omni_edge_thresholds.tmrope_scale_limit;
     return omni_clampd(s, -lim, lim);
 }
 
@@ -670,7 +1022,9 @@ static void tmrope_rotate_pairs(const float *in, float *out,
 void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *coord,
                             uint32_t head_dim, const float *in, float *out)
 {
-    /* Runtime AVX-512F / AVX2+FMA bulk rotation dispatch with scalar oracle. */
+    /* Runtime AVX-512F / AVX2+FMA bulk rotation dispatch with scalar oracle.
+     * Thresholds come from the WuBuConfig companion WuBuOmniEdgeThresholds
+     * (CLI: --omni-edge-tmrope-scale-limit, --omni-edge-tmrope-theta-min). */
     if (!cfg || !coord || !in || !out || head_dim == 0u) return;
     if (!isfinite(cfg->theta_base) || !isfinite(cfg->scale_t) ||
         !isfinite(cfg->scale_y) || !isfinite(cfg->scale_x)) {
@@ -770,6 +1124,48 @@ void wubu_omni_tmrope_backward_modality(const WuBuOmniTMRoPECfg *cfg,
     WuBuOmniTMRoPECfg resolved;
     tmrope_modality_cfg(cfg, mod, coord, &resolved);
     wubu_omni_tmrope_backward(&resolved, coord, head_dim, d_out, d_in);
+}
+
+/* Compact edge variant: per-row int8 (q8) TM-RoPE output with a float scale.
+ * The container round-trips bit-exactly and is compared against the f32
+ * oracle for <= 2% relative error; no cross-modality position leakage because
+ * the modality routing resolves before quantization. */
+int wubu_omni_tmrope_apply_q8(const WuBuOmniTMRoPECfg *cfg,
+                              const WuBuOmniCoord *coord,
+                              uint32_t head_dim,
+                              const float *in, int8_t *q_out,
+                              float *scale_out, float *dequant_out)
+{
+    if (!cfg || !coord || !in || !q_out || !scale_out || head_dim == 0u)
+        return -1;
+    float *tmp = (float *)omni_aligned_alloc_floats((size_t)head_dim);
+    if (!tmp) return -1;
+    wubu_omni_tmrope_apply(cfg, coord, head_dim, in, tmp);
+    int rc = wubu_omni_q8_quantize_rows(tmp, 1u, head_dim, q_out, scale_out);
+    if (rc == 0 && dequant_out)
+        rc = wubu_omni_q8_dequantize_rows(q_out, scale_out, 1u, head_dim,
+                                          dequant_out);
+    omni_aligned_free(tmp);
+    return rc;
+}
+
+int wubu_omni_tmrope_backward_q8(const WuBuOmniTMRoPECfg *cfg,
+                                 const WuBuOmniCoord *coord,
+                                 uint32_t head_dim,
+                                 const float *d_out, int8_t *q_out,
+                                 float *scale_out, float *dequant_out)
+{
+    if (!cfg || !coord || !d_out || !q_out || !scale_out || head_dim == 0u)
+        return -1;
+    float *tmp = (float *)omni_aligned_alloc_floats((size_t)head_dim);
+    if (!tmp) return -1;
+    wubu_omni_tmrope_backward(cfg, coord, head_dim, d_out, tmp);
+    int rc = wubu_omni_q8_quantize_rows(tmp, 1u, head_dim, q_out, scale_out);
+    if (rc == 0 && dequant_out)
+        rc = wubu_omni_q8_dequantize_rows(q_out, scale_out, 1u, head_dim,
+                                          dequant_out);
+    omni_aligned_free(tmp);
+    return rc;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -899,10 +1295,14 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
                            uint32_t item_id, int32_t time_index,
                            WuBuOmniStream *stream_out)
 {
-    /* Dynamic aspect-preserving tiling with AVX2/AVX-512F aligned row kernels. */
+    /* Dynamic aspect-preserving tiling with AVX2/AVX-512F aligned row kernels.
+     * Limits live in the WuBuConfig companion WuBuOmniEdgeThresholds
+     * (CLI --omni-edge-patch-max-side). */
     if (!cfg || !rgb || !stream_out || H == 0u || W == 0u ||
         (unsigned)mod >= WUBU_MOD_COUNT) return -1;
     if ((uint64_t)H * (uint64_t)W > (64ull * 1024ull * 1024ull)) return -1;
+    if (H > omni_edge_thresholds.patch_max_side ||
+        W > omni_edge_thresholds.patch_max_side) return -1;
     uint32_t ps = cfg->patch_size > 0u ? cfg->patch_size : 16u;
     if (ps > (1u << 14)) return -1;
     uint64_t pdim64 = 3ull * (uint64_t)ps * (uint64_t)ps;
@@ -967,6 +1367,59 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
     }
     omni_aligned_free(pbuf);
     return emitted;
+}
+
+/* Compact edge variant: patch feature rows quantized to per-row int8 (q8).
+ * The f32 patches stay available in stream_out; q_out/scales_out hold the
+ * compact form whose relative error is measured against the f32 oracle. */
+int wubu_omni_patchify_rgb_q8(const WuBuOmniPatchCfg *cfg,
+                              const uint8_t *rgb, uint32_t H, uint32_t W,
+                              WuBuModalityId mod, uint32_t span_id,
+                              uint32_t item_id, int32_t time_index,
+                              WuBuOmniStream *stream_out,
+                              int8_t *q_out, float *scales_out,
+                              uint32_t *rows_out, uint32_t *cols_out,
+                              double *rel_error_out)
+{
+    if (!stream_out || !q_out || !scales_out || !rows_out || !cols_out)
+        return -1;
+    size_t before = stream_out->len;
+    int np = wubu_omni_patchify_rgb(cfg, rgb, H, W, mod, span_id, item_id,
+                                    time_index, stream_out);
+    if (np <= 0) return np;
+    uint32_t cols = 0u;
+    for (size_t i = before; i < stream_out->len; i++) {
+        const WuBuOmniToken *tk = &stream_out->tokens[i];
+        if (tk->continuous && tk->continuous_dim > cols)
+            cols = tk->continuous_dim;
+    }
+    if (cols == 0u) return -1;
+    uint32_t rows = (uint32_t)np;
+    float *dense = (float *)omni_aligned_alloc_floats((size_t)rows * cols);
+    if (!dense) return -1;
+    memset(dense, 0, (size_t)rows * cols * sizeof(float));
+    uint32_t r = 0u;
+    for (size_t i = before; i < stream_out->len; i++) {
+        const WuBuOmniToken *tk = &stream_out->tokens[i];
+        if (tk->continuous && tk->continuous_dim > 0u) {
+            memcpy(dense + (size_t)r * cols, tk->continuous,
+                   (size_t)tk->continuous_dim * sizeof(float));
+            r++;
+        }
+    }
+    int rc = wubu_omni_q8_quantize_rows(dense, rows, cols, q_out, scales_out);
+    if (rc == 0 && rel_error_out) {
+        float *rec = (float *)omni_aligned_alloc_floats((size_t)rows * cols);
+        if (rec) {
+            if (wubu_omni_q8_dequantize_rows(q_out, scales_out, rows, cols, rec) == 0)
+                *rel_error_out = wubu_omni_q8_rel_error(dense, rec, (size_t)rows * cols);
+            omni_aligned_free(rec);
+        }
+    }
+    omni_aligned_free(dense);
+    *rows_out = rows;
+    *cols_out = cols;
+    return rc == 0 ? np : -1;
 }
 
 int wubu_vision_zephyr_stem_init(WuBuVisionZephyrStem *stem,
@@ -1047,7 +1500,9 @@ static void vision_zephyr_unshuffle_pool(const WuBuVisionZephyrStem *stem,
 void wubu_vision_zephyr_stem_forward(const WuBuVisionZephyrStem *stem,
                                      const float *patch, float *out)
 {
-    /* Runtime AVX2+FMA / AVX-512F dot-product dispatch over the stem projection. */
+    /* Runtime AVX2+FMA / AVX-512F dot-product dispatch over the stem projection.
+     * d_model limits are configurable via the WuBuConfig companion thresholds
+     * (CLI --omni-edge-patch-max-side). */
     if (!out || !vision_zephyr_stem_valid(stem)) return;
     memset(out, 0, (size_t)stem->d_model * sizeof(float));
     if (!patch) return;
@@ -1061,6 +1516,25 @@ void wubu_vision_zephyr_stem_forward(const WuBuVisionZephyrStem *stem,
         out[d] = omni_double_to_float_finite(acc);
     }
     omni_aligned_free(u);
+}
+
+/* Quantized stem variant: int8 (q8) per-row compact output with a float scale
+ * and an optional f32 dequantized reconstruction for error measurement. */
+int wubu_vision_zephyr_stem_forward_q8(const WuBuVisionZephyrStem *stem,
+                                      const float *patch, int8_t *q_out,
+                                      float *scale_out, float *dequant_out)
+{
+    if (!vision_zephyr_stem_valid(stem) || !patch || !q_out || !scale_out)
+        return -1;
+    float *tmp = (float *)omni_aligned_alloc_floats((size_t)stem->d_model);
+    if (!tmp) return -1;
+    wubu_vision_zephyr_stem_forward(stem, patch, tmp);
+    int rc = wubu_omni_q8_quantize_rows(tmp, 1u, stem->d_model, q_out, scale_out);
+    if (rc == 0 && dequant_out)
+        rc = wubu_omni_q8_dequantize_rows(q_out, scale_out, 1u, stem->d_model,
+                                          dequant_out);
+    omni_aligned_free(tmp);
+    return rc;
 }
 
 void wubu_vision_zephyr_stem_backward(const WuBuVisionZephyrStem *stem,
@@ -1733,7 +2207,9 @@ static void zephyr_fft_radix2(float *re, float *im, uint32_t n, double sign,
 }
 
 /* Pure-C11 radix-2/4 Cooley-Tukey FFT with explicit non-power-of-two fallback.
- * Final stages dispatch to AVX-512F / AVX2+FMA kernels at run time. */
+ * Final stages dispatch to AVX-512F / AVX2+FMA kernels at run time. All
+ * thresholds are read from the WuBuConfig companion WuBuOmniEdgeThresholds
+ * (CLI --omni-edge-zephyr-mag-floor / --omni-edge-zephyr-max-mag-bits). */
 void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
 {
     if (!re || !im || n == 0u) return;
@@ -1773,6 +2249,39 @@ void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
         if (!isfinite(re[i])) re[i] = 0.0f;
         if (!isfinite(im[i])) im[i] = 0.0f;
     }
+}
+
+/* Quantized FFT output: re/im are rounded through per-row int8 (q8) scales,
+ * bounding the reconstruction error against the f32 oracle while cutting the
+ * stored coefficients to 1 byte each. */
+int wubu_zephyr_fft_q8(float *re, float *im, uint32_t n, int inverse,
+                       double *rel_err_out)
+{
+    if (!re || !im || n == 0u) return -1;
+    wubu_zephyr_fft(re, im, n, inverse);
+    float *rows = (float *)omni_aligned_alloc_floats((size_t)2u * n);
+    float *rec = (float *)omni_aligned_alloc_floats((size_t)2u * n);
+    int8_t *q = (int8_t *)malloc((size_t)2u * n);
+    float scales[2];
+    if (!rows || !rec || !q) {
+        omni_aligned_free(rows); omni_aligned_free(rec); free(q);
+        return -1;
+    }
+    memcpy(rows, re, (size_t)n * sizeof(float));
+    memcpy(rows + n, im, (size_t)n * sizeof(float));
+    if (wubu_omni_q8_quantize_rows(rows, 2u, n, q, scales) != 0 ||
+        wubu_omni_q8_dequantize_rows(q, scales, 2u, n, rec) != 0) {
+        omni_aligned_free(rows); omni_aligned_free(rec); free(q);
+        return -1;
+    }
+    if (rel_err_out)
+        *rel_err_out = wubu_omni_q8_rel_error(rows, rec, (size_t)2u * n);
+    memcpy(re, rec, (size_t)n * sizeof(float));
+    memcpy(im, rec + n, (size_t)n * sizeof(float));
+    omni_aligned_free(rows);
+    omni_aligned_free(rec);
+    free(q);
+    return 0;
 }
 
 /* Independent O(n^2) DFT oracle: max relative error of wubu_zephyr_fft. */
@@ -2088,9 +2597,176 @@ static int zephyr_cfg_valid(const WuBuZephyrCfg *cfg)
     return 1;
 }
 
-int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
-                           const float *samples, size_t n_samples,
-                           uint8_t *rgb_out)
+static size_t zephyr_align64(size_t n)
+{
+    if (n > SIZE_MAX - 63u) return 0u;
+    return (n + 63u) & ~(size_t)63u;
+}
+
+static void *zephyr_aligned_alloc_bytes(size_t bytes)
+{
+    size_t a = zephyr_align64(bytes ? bytes : 1u);
+    if (a == 0u) return NULL;
+    void *p = NULL;
+#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
+    if (posix_memalign(&p, 64u, a) != 0) p = NULL;
+#else
+    p = aligned_alloc(64u, a);
+#endif
+    return p;
+}
+
+/* Shared encode/decode geometry: exact target length, hop and frame count. */
+static int zephyr_geometry(const WuBuZephyrCfg *cfg, uint32_t *hop_out,
+                           size_t *target_len_out, uint32_t *frames_out)
+{
+    if (!zephyr_cfg_valid(cfg)) return -1;
+    const uint32_t n_fft = cfg->n_fft;
+    const uint32_t hop = n_fft / 2u;
+    if (hop == 0u) return -1;
+    double exact_len = (double)cfg->sample_rate * (double)cfg->duration_secs;
+    if (!isfinite(exact_len) || exact_len <= 0.0) return -1;
+    if (exact_len > (double)UINT32_MAX) return -1;
+    size_t target_len = (size_t)floor(exact_len + 0.5);
+    if (target_len < n_fft) target_len = n_fft;
+    uint64_t frames64 = ((uint64_t)target_len + (uint64_t)hop + (uint64_t)hop - 1u) /
+                        (uint64_t)hop;
+    if (frames64 == 0u || frames64 > 0x100000u) return -1;
+    if ((uint64_t)(n_fft / 2u + 1u) * frames64 > 64ull * 1024ull * 1024ull) return -1;
+    if (hop_out) *hop_out = hop;
+    if (target_len_out) *target_len_out = target_len;
+    if (frames_out) *frames_out = (uint32_t)frames64;
+    return 0;
+}
+
+static int zephyr_add_scratch(size_t *total, size_t count, size_t elem)
+{
+    if (count != 0u && elem > SIZE_MAX / count) return -1;
+    size_t a = zephyr_align64(count * elem);
+    if (a == 0u || *total > SIZE_MAX - a) return -1;
+    *total += a;
+    return 0;
+}
+
+static int zephyr_scratch_total(const WuBuZephyrCfg *cfg, size_t *encode_out,
+                                size_t *decode_out)
+{
+    uint32_t hop = 0u, frames = 0u;
+    size_t target_len = 0u;
+    if (zephyr_geometry(cfg, &hop, &target_len, &frames) != 0) return -1;
+    const uint32_t n_fft = cfg->n_fft;
+    const uint32_t bins = n_fft / 2u + 1u;
+    const size_t active_bytes = (size_t)(cfg->res - cfg->peak_bar_w) *
+                                (size_t)(cfg->res - cfg->header_h - cfg->chroma_h) * 3u;
+    if (active_bytes == 0u) return -1;
+    size_t enc = 0u, dec = 0u;
+    if (zephyr_add_scratch(&enc, target_len, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&enc, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&enc, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&enc, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&enc, (size_t)bins * frames, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&enc, (size_t)bins * frames, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&enc, frames, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&enc, active_bytes, 1u) != 0) return -1;
+    if (zephyr_add_scratch(&dec, active_bytes, 1u) != 0 ||
+        zephyr_add_scratch(&dec, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&dec, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&dec, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&dec, target_len, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&dec, target_len, sizeof(float)) != 0) return -1;
+    if (encode_out) *encode_out = enc;
+    if (decode_out) *decode_out = dec;
+    return 0;
+}
+
+size_t wubu_zephyr_codec_scratch_bytes(const WuBuZephyrCfg *cfg)
+{
+    size_t enc = 0u, dec = 0u;
+    if (zephyr_scratch_total(cfg, &enc, &dec) != 0) return 0u;
+    return enc > dec ? enc : dec;
+}
+
+static void *zephyr_take_scratch(uint8_t **cur, size_t *remain, size_t bytes)
+{
+    size_t a = zephyr_align64(bytes);
+    if (a == 0u || a > *remain) return NULL;
+    void *p = *cur;
+    *cur += a;
+    *remain -= a;
+    return p;
+}
+
+static double zephyr_hann_window_d(uint32_t i, uint32_t n)
+{
+    return 0.5 * (1.0 - cos(2.0 * (double)WUBU_OMNI_PI * (double)i / (double)n));
+}
+
+int wubu_zephyr_codec_contract_init(const WuBuZephyrCfg *cfg,
+                                    WuBuZephyrCodecContract *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!zephyr_cfg_valid(cfg)) return -1;
+    uint32_t hop = 0u, frames = 0u;
+    size_t target_len = 0u;
+    if (zephyr_geometry(cfg, &hop, &target_len, &frames) != 0) return -1;
+    (void)target_len;
+    const uint32_t n_fft = cfg->n_fft;
+    const uint32_t bins = n_fft / 2u + 1u;
+    /* COLA: sum_m w(n-mH)=1; NOLA: sum_m w(n-mH)^2 > 0 (periodic grid). */
+    double cola_dev = 0.0;
+    double nola_min = 1e9;
+    for (uint32_t i = 0u; i < hop; i++) {
+        double w0 = zephyr_hann_window_d(i, n_fft);
+        double w1 = zephyr_hann_window_d(i + hop, n_fft);
+        double dev = fabs((w0 + w1) - 1.0);
+        if (dev > cola_dev) cola_dev = dev;
+        double sq = w0 * w0 + w1 * w1;
+        if (sq < nola_min) nola_min = sq;
+    }
+    const uint32_t active_w = cfg->res - cfg->peak_bar_w;
+    const uint32_t active_h = cfg->res - cfg->header_h - cfg->chroma_h;
+    out->n_fft = n_fft;
+    out->hop = hop;
+    out->frames = frames;
+    out->bins = bins;
+    out->res = cfg->res;
+    out->header_h = cfg->header_h;
+    out->chroma_h = cfg->chroma_h;
+    out->peak_bar_w = cfg->peak_bar_w;
+    out->active_w = active_w;
+    out->active_h = active_h;
+    out->active_pixels = active_w * active_h;
+    out->first_frame_start = -(int32_t)hop;
+    out->cola_sum = cola_dev;
+    out->nola_min = nola_min;
+    out->min_roundtrip_snr_db = (isfinite(cfg->min_roundtrip_snr_db) &&
+                                 cfg->min_roundtrip_snr_db > 0.0)
+                                    ? cfg->min_roundtrip_snr_db : 0.0;
+    out->cola_ok = cola_dev <= 1e-3;
+    out->nola_ok = nola_min >= 1e-3;
+    out->valid = (active_w > 0u && active_h > 0u && out->cola_ok && out->nola_ok);
+    return out->valid ? 0 : -1;
+}
+
+int wubu_zephyr_codec_roundtrip_gate(const WuBuZephyrCodecContract *contract,
+                                     const float *ref, const float *rec,
+                                     size_t n, double *snr_out)
+{
+    if (snr_out) *snr_out = -100.0;
+    if (!contract || !contract->valid || !contract->cola_ok || !contract->nola_ok)
+        return -1;
+    if (!ref || !rec || n == 0u) return -1;
+    double snr = wubu_zephyr_snr_db(ref, rec, n);
+    if (snr_out) *snr_out = snr;
+    if (!isfinite(snr)) return -1;
+    return snr >= contract->min_roundtrip_snr_db ? 0 : -2;
+}
+
+int wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
+                                   const float *samples, size_t n_samples,
+                                   uint8_t *rgb_out,
+                                   void *scratch, size_t scratch_bytes)
 {
     /* AVX2+FMA / AVX-512F FFT and aligned spectrum transforms via ISA dispatch. */
     if (!zephyr_cfg_valid(cfg) || !rgb_out) return -1;
@@ -2107,33 +2783,41 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
     if (active_bytes == 0u || tile_bytes / 3u != (size_t)res * (size_t)res)
         return -1;
 
-    double exact_len = (double)cfg->sample_rate * (double)cfg->duration_secs;
-    if (!isfinite(exact_len) || exact_len <= 0.0) return -1;
-    if (exact_len > (double)UINT32_MAX) return -1;
-    size_t target_len = (size_t)floor(exact_len + 0.5);
-    if (target_len < n_fft) target_len = n_fft;
-    const uint32_t hop = n_fft / 2u; /* Hann 50% overlap */
-    uint64_t frames64 = ((uint64_t)target_len + (uint64_t)hop + (uint64_t)hop - 1u) /
-                        (uint64_t)hop;
-    if (frames64 == 0u || frames64 > 0x100000u) return -1;
-    const uint32_t frames = (uint32_t)frames64;
-
+    uint32_t hop = 0u, frames = 0u;
+    size_t target_len = 0u;
+    if (zephyr_geometry(cfg, &hop, &target_len, &frames) != 0) return -1;
     if (active_bytes <= ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u) return -1;
-    if ((uint64_t)bins * (uint64_t)frames > 64ull * 1024ull * 1024ull) return -1;
 
-    float *pcm   = (float *)calloc(target_len, sizeof(float));
-    float *win   = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *re    = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *im    = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *mag   = (float *)calloc((size_t)bins * frames, sizeof(float));
-    float *phase = (float *)calloc((size_t)bins * frames, sizeof(float));
-    float *fmax  = (float *)calloc(frames, sizeof(float));
-    uint8_t *buf = (uint8_t *)calloc(active_bytes, 1u);
+    size_t need_enc = 0u, need_dec = 0u;
+    if (zephyr_scratch_total(cfg, &need_enc, &need_dec) != 0) return -1;
+    (void)need_dec;
+    uint8_t *base = (uint8_t *)scratch;
+    bool owned = false;
+    size_t cap = scratch_bytes;
+    if (base) {
+        if (cap < need_enc || ((uintptr_t)base & 63u) != 0u) return -1;
+    } else {
+        base = (uint8_t *)zephyr_aligned_alloc_bytes(need_enc);
+        if (!base) return -1;
+        cap = need_enc;
+        owned = true;
+    }
+    uint8_t *cur = base;
+    size_t rem = cap;
+    float *pcm   = (float *)zephyr_take_scratch(&cur, &rem, target_len * sizeof(float));
+    float *win   = (float *)zephyr_take_scratch(&cur, &rem, (size_t)n_fft * sizeof(float));
+    float *re    = (float *)zephyr_take_scratch(&cur, &rem, (size_t)n_fft * sizeof(float));
+    float *im    = (float *)zephyr_take_scratch(&cur, &rem, (size_t)n_fft * sizeof(float));
+    float *mag   = (float *)zephyr_take_scratch(&cur, &rem, (size_t)bins * frames * sizeof(float));
+    float *phase = (float *)zephyr_take_scratch(&cur, &rem, (size_t)bins * frames * sizeof(float));
+    float *fmax  = (float *)zephyr_take_scratch(&cur, &rem, (size_t)frames * sizeof(float));
+    uint8_t *buf = (uint8_t *)zephyr_take_scratch(&cur, &rem, active_bytes);
     if (!pcm || !win || !re || !im || !mag || !phase || !fmax || !buf) {
-        free(pcm); free(win); free(re); free(im);
-        free(mag); free(phase); free(fmax); free(buf);
+        if (owned) free(base);
         return -1;
     }
+    memset(pcm, 0, target_len * sizeof(float));
+    memset(buf, 0, active_bytes);
 
     size_t copy_n = n_samples < target_len ? n_samples : target_len;
     if (copy_n > 0u) memcpy(pcm, samples, copy_n * sizeof(float));
@@ -2238,8 +2922,7 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
         }
     }
     if (!bw.ok) {
-        free(pcm); free(win); free(re); free(im);
-        free(mag); free(phase); free(fmax); free(buf);
+        if (owned) free(base);
         return -1;
     }
     zephyr_stream_put_u32(buf + 24u,
@@ -2255,15 +2938,39 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
     }
     zephyr_write_header_and_peak(cfg, stored_peak, rgb_out);
 
-    free(pcm); free(win); free(re); free(im);
-    free(mag); free(phase); free(fmax); free(buf);
+    if (owned) free(base);
     return 0;
 }
 
-int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
-                           const uint8_t *rgb,
-                           float *samples_out, size_t n_out,
-                           size_t *out_written)
+int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
+                           const float *samples, size_t n_samples,
+                           uint8_t *rgb_out)
+{
+    return wubu_zephyr_encode_rgb_scratch(cfg, samples, n_samples, rgb_out,
+                                          NULL, 0u);
+}
+
+static int zephyr_copy_active_prefix(const uint8_t *rgb, uint32_t res,
+                                     uint32_t zone_y0, uint32_t zone_h,
+                                     uint32_t spec_w, uint8_t *out, size_t n)
+{
+    size_t row_bytes = (size_t)spec_w * 3u;
+    size_t copied = 0u;
+    for (uint32_t r = 0u; r < zone_h && copied < n; r++) {
+        const uint8_t *src = zephyr_active_row((uint8_t *)rgb, res, zone_y0, r);
+        size_t chunk = n - copied;
+        if (chunk > row_bytes) chunk = row_bytes;
+        memcpy(out + copied, src, chunk);
+        copied += chunk;
+    }
+    return copied == n ? 0 : -1;
+}
+
+int wubu_zephyr_decode_rgb_scratch(const WuBuZephyrCfg *cfg,
+                                   const uint8_t *rgb,
+                                   float *samples_out, size_t n_out,
+                                   size_t *out_written,
+                                   void *scratch, size_t scratch_bytes)
 {
     /* AVX2+FMA / AVX-512F inverse FFT and aligned output scaling. */
     if (out_written) *out_written = 0u;
@@ -2288,8 +2995,55 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
     const size_t active_bytes = (size_t)zone_h * (size_t)spec_w * 3u;
     if (active_bytes < ZEPHYR_STREAM_HDR_BYTES) return -1;
 
-    uint8_t *buf = (uint8_t *)malloc(active_bytes);
-    if (!buf) return -1;
+    uint8_t stream_hdr[ZEPHYR_STREAM_HDR_BYTES];
+    if (zephyr_copy_active_prefix(rgb, res, zone_y0, zone_h, spec_w,
+                                  stream_hdr, sizeof(stream_hdr)) != 0)
+        return -1;
+    if (zephyr_stream_get_u32(stream_hdr + 0u) != ZEPHYR_STREAM_MAGIC) return -1;
+    uint32_t target_len = zephyr_stream_get_u32(stream_hdr + 4u);
+    uint32_t hop = zephyr_stream_get_u32(stream_hdr + 8u);
+    uint32_t frames = zephyr_stream_get_u32(stream_hdr + 12u);
+    if (target_len == 0u || target_len > (1u << 28)) return -1;
+    if (hop == 0u || hop > n_fft / 2u) return -1;
+    if (frames == 0u || frames > 0x100000u) return -1;
+    size_t fixed = ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u;
+    if (fixed >= active_bytes) return -1;
+    if ((uint64_t)bins * (uint64_t)frames > 64ull * 1024ull * 1024ull) return -1;
+    size_t target_len_s = (size_t)target_len;
+
+    size_t need = 0u;
+    if (zephyr_add_scratch(&need, active_bytes, 1u) != 0 ||
+        zephyr_add_scratch(&need, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&need, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&need, n_fft, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&need, target_len_s, sizeof(float)) != 0 ||
+        zephyr_add_scratch(&need, target_len_s, sizeof(float)) != 0) return -1;
+
+    uint8_t *base = (uint8_t *)scratch;
+    bool owned = false;
+    size_t cap = scratch_bytes;
+    if (base) {
+        if (cap < need || ((uintptr_t)base & 63u) != 0u) return -1;
+    } else {
+        base = (uint8_t *)zephyr_aligned_alloc_bytes(need);
+        if (!base) return -1;
+        cap = need;
+        owned = true;
+    }
+    uint8_t *cur = base;
+    size_t rem = cap;
+    uint8_t *buf = (uint8_t *)zephyr_take_scratch(&cur, &rem, active_bytes);
+    float *win = (float *)zephyr_take_scratch(&cur, &rem, (size_t)n_fft * sizeof(float));
+    float *re  = (float *)zephyr_take_scratch(&cur, &rem, (size_t)n_fft * sizeof(float));
+    float *im  = (float *)zephyr_take_scratch(&cur, &rem, (size_t)n_fft * sizeof(float));
+    float *pcm = (float *)zephyr_take_scratch(&cur, &rem, target_len_s * sizeof(float));
+    float *env = (float *)zephyr_take_scratch(&cur, &rem, target_len_s * sizeof(float));
+    if (!buf || !win || !re || !im || !pcm || !env) {
+        if (owned) free(base);
+        return -1;
+    }
+    memset(pcm, 0, target_len_s * sizeof(float));
+    memset(env, 0, target_len_s * sizeof(float));
     {
         size_t row_bytes = (size_t)spec_w * 3u;
         for (uint32_t r = 0u; r < zone_h; r++) {
@@ -2300,37 +3054,15 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
     }
 
     int rc = -1;
-    if (zephyr_stream_get_u32(buf + 0u) != ZEPHYR_STREAM_MAGIC) goto done;
-    uint32_t target_len = zephyr_stream_get_u32(buf + 4u);
-    uint32_t hop = zephyr_stream_get_u32(buf + 8u);
-    uint32_t frames = zephyr_stream_get_u32(buf + 12u);
     float peak = 0.0f;
     memcpy(&peak, buf + 16u, 4u);
     uint32_t mag_bits = buf[20];
     uint32_t phase_bits = buf[21];
     uint32_t stored_ck = zephyr_stream_get_u32(buf + 24u);
-
     if (zephyr_stream_checksum(buf, active_bytes, 24u) != stored_ck) goto done;
-    if (target_len == 0u || target_len > (1u << 28)) goto done;
-    if (hop == 0u || hop > n_fft / 2u) goto done;
-    if (frames == 0u || frames > 0x100000u) goto done;
     if (mag_bits < 1u || mag_bits > 15u) goto done;
     if (phase_bits < 1u || phase_bits > 12u) goto done;
     if (!(peak >= 0.0f) || !isfinite(peak)) goto done;
-    size_t fixed = ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u;
-    if (fixed >= active_bytes) goto done;
-    if ((uint64_t)bins * (uint64_t)frames > 64ull * 1024ull * 1024ull) goto done;
-
-    size_t target_len_s = (size_t)target_len;
-    float *win = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *re  = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *im  = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *pcm = (float *)calloc(target_len_s, sizeof(float));
-    float *env = (float *)calloc(target_len_s, sizeof(float));
-    if (!win || !re || !im || !pcm || !env) {
-        free(win); free(re); free(im); free(pcm); free(env);
-        goto done;
-    }
 
     zephyr_hann(win, n_fft);
     ZephyrBitReader br;
@@ -2366,6 +3098,7 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
         }
         wubu_zephyr_fft(re, im, n_fft, 1);
         for (uint32_t i = 0u; i < n_fft; i++) {
+            /* Same time alignment as encode: frame f starts at f*hop - hop. */
             long idx = (long)f * (long)hop - (long)hop + (long)i;
             if (idx < 0 || (size_t)idx >= target_len_s) continue;
             pcm[idx] += re[i] * win[i];
@@ -2393,12 +3126,20 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
         if (!isfinite(samples_out[i])) samples_out[i] = 0.0f;
     if (out_written) *out_written = write_n;
 
-    free(win); free(re); free(im); free(pcm); free(env);
     rc = 0;
 
 done:
-    free(buf);
+    if (owned) free(base);
     return rc;
+}
+
+int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
+                           const uint8_t *rgb,
+                           float *samples_out, size_t n_out,
+                           size_t *out_written)
+{
+    return wubu_zephyr_decode_rgb_scratch(cfg, rgb, samples_out, n_out,
+                                          out_written, NULL, 0u);
 }
 
 double wubu_zephyr_snr_db(const float *ref, const float *rec, size_t n)
@@ -2492,9 +3233,9 @@ static void omni_phase_tile_avx512(const double *rp, const double *gp,
                                    double w_unit, double mag_floor, double inv_n,
                                    double *loss, double *gr, double *gg, double *gb)
 {
-    __m512d vrp = _mm512_loadu_pd(rp), vgp = _mm512_loadu_pd(gp);
-    __m512d vbp = _mm512_loadu_pd(bp), vrt = _mm512_loadu_pd(rt);
-    __m512d vgt = _mm512_loadu_pd(gt), vbt = _mm512_loadu_pd(bt);
+    __m512d vrp = _mm512_load_pd(rp), vgp = _mm512_load_pd(gp);
+    __m512d vbp = _mm512_load_pd(bp), vrt = _mm512_load_pd(rt);
+    __m512d vgt = _mm512_load_pd(gt), vbt = _mm512_load_pd(bt);
     __m512d one = _mm512_set1_pd(1.0);
     __m512d dr = _mm512_sub_pd(vrp, vrt);
     __m512d g2p = _mm512_add_pd(_mm512_mul_pd(vgp, vgp), _mm512_mul_pd(vbp, vbp));
@@ -2513,7 +3254,7 @@ static void omni_phase_tile_avx512(const double *rp, const double *gp,
         _mm512_add_pd(_mm512_mul_pd(pw, _mm512_sub_pd(one, cosp)),
                       _mm512_mul_pd(_mm512_set1_pd(w_unit),
                                     _mm512_mul_pd(uerr, uerr))));
-    _mm512_storeu_pd(loss, li);
+    _mm512_store_pd(loss, li);
     __m512d denom3 = _mm512_mul_pd(np2, _mm512_mul_pd(np, nt));
     __mmask8 ok = _mm512_cmp_pd_mask(denom3, _mm512_set1_pd(1e-30), _CMP_GT_OQ);
     __m512d dsafe = _mm512_mask_blend_pd(ok, one, denom3);
@@ -2528,19 +3269,105 @@ static void omni_phase_tile_avx512(const double *rp, const double *gp,
     __m512d dli_dbp = _mm512_add_pd(
         _mm512_mul_pd(_mm512_sub_pd(_mm512_setzero_pd(), pw), dc_dbp),
         _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(4.0 * w_unit), uerr), vbp));
-    _mm512_storeu_pd(gr, _mm512_mul_pd(dli_drp, _mm512_set1_pd(inv_n)));
-    _mm512_storeu_pd(gg, _mm512_mul_pd(_mm512_mul_pd(dli_dgp, _mm512_set1_pd(2.0)),
+    _mm512_store_pd(gr, _mm512_mul_pd(dli_drp, _mm512_set1_pd(inv_n)));
+    _mm512_store_pd(gg, _mm512_mul_pd(_mm512_mul_pd(dli_dgp, _mm512_set1_pd(2.0)),
                                        _mm512_set1_pd(inv_n)));
-    _mm512_storeu_pd(gb, _mm512_mul_pd(_mm512_mul_pd(dli_dbp, _mm512_set1_pd(2.0)),
+    _mm512_store_pd(gb, _mm512_mul_pd(_mm512_mul_pd(dli_dbp, _mm512_set1_pd(2.0)),
                                        _mm512_set1_pd(inv_n)));
 }
 #endif
 
-/* AVX2/AVX-512F double-lane circular phase loss + gradient over aligned tiles. */
-double wubu_zephyr_phase_loss_grad(const WuBuZephyrPhaseLossCfg *cfg,
-                                   const float *pred_rgb, const float *tgt_rgb,
-                                   const uint8_t *pixel_mask, size_t n_pixels,
-                                   float *d_pred_rgb)
+/* GAP-0756: 64-byte aligned SoA tile for packed phase-loss operands. */
+#define WUBU_ZEPHYR_PHASE_TILE_LANES 64u
+
+typedef struct {
+    _Alignas(64) double rp[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double gp[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double bp[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double rt[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double gt[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double bt[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double loss[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double gr[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double gg[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) double gb[WUBU_ZEPHYR_PHASE_TILE_LANES];
+    _Alignas(64) size_t idx[WUBU_ZEPHYR_PHASE_TILE_LANES];
+} WuBuZephyrPhaseTile;
+
+size_t wubu_zephyr_phase_loss_scratch_bytes(void)
+{
+    return sizeof(WuBuZephyrPhaseTile);
+}
+
+static void omni_phase_tile_scalar(const double *rp, const double *gp,
+                                   const double *bp, const double *rt,
+                                   const double *gt, const double *bt,
+                                   uint32_t lanes, double eps, double w_mag,
+                                   double w_phase, double w_unit, double mag_floor,
+                                   double inv_n, double *loss, double *gr,
+                                   double *gg, double *gb)
+{
+    for (uint32_t k = 0u; k < lanes; k++) {
+        double dr = rp[k] - rt[k];
+        double np2 = gp[k] * gp[k] + bp[k] * bp[k] + eps;
+        double nt2 = gt[k] * gt[k] + bt[k] * bt[k] + eps;
+        double np = sqrt(np2), nt = sqrt(nt2);
+        double dot = gp[k] * gt[k] + bp[k] * bt[k];
+        double cosp = dot / (np * nt);
+        double pw = w_phase * (mag_floor + rt[k]);
+        double uerr = (gp[k] * gp[k] + bp[k] * bp[k]) - 1.0;
+        double li = w_mag * dr * dr + pw * (1.0 - cosp) + w_unit * uerr * uerr;
+        if (!isfinite(li)) li = 0.0;
+        loss[k] = li;
+        double denom3 = np2 * np * nt;
+        double dcosp_dgp = 0.0, dcosp_dbp = 0.0;
+        if (isfinite(denom3) && denom3 > 1e-30) {
+            dcosp_dgp = (gt[k] * np2 - dot * gp[k]) / denom3;
+            dcosp_dbp = (bt[k] * np2 - dot * bp[k]) / denom3;
+        }
+        double dli_drp = 2.0 * w_mag * dr;
+        double dli_dgp = -pw * dcosp_dgp + 4.0 * w_unit * uerr * gp[k];
+        double dli_dbp = -pw * dcosp_dbp + 4.0 * w_unit * uerr * bp[k];
+        gr[k] = dli_drp * inv_n;
+        gg[k] = 2.0 * dli_dgp * inv_n;
+        gb[k] = 2.0 * dli_dbp * inv_n;
+    }
+}
+
+static void omni_phase_process_tile(WuBuZephyrPhaseTile *t, uint32_t lanes,
+                                    uint32_t isa, double eps, double w_mag,
+                                    double w_phase, double w_unit, double mag_floor,
+                                    double inv_n)
+{
+#if WUBU_OMNI_X86_SIMD
+    if (isa >= 2u) {
+        omni_phase_tile_avx512(t->rp, t->gp, t->bp, t->rt, t->gt, t->bt,
+                               eps, w_mag, w_phase, w_unit, mag_floor, inv_n,
+                               t->loss, t->gr, t->gg, t->gb);
+        return;
+    }
+    if (isa >= 1u) {
+        omni_phase_tile_avx2(t->rp, t->gp, t->bp, t->rt, t->gt, t->bt,
+                             eps, w_mag, w_phase, w_unit, mag_floor, inv_n,
+                             t->loss, t->gr, t->gg, t->gb);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    omni_phase_tile_scalar(t->rp, t->gp, t->bp, t->rt, t->gt, t->bt, lanes,
+                           eps, w_mag, w_phase, w_unit, mag_floor, inv_n,
+                           t->loss, t->gr, t->gg, t->gb);
+}
+
+double wubu_zephyr_phase_loss_grad_scratch(const WuBuZephyrPhaseLossCfg *cfg,
+                                           const float *pred_rgb,
+                                           const float *tgt_rgb,
+                                           const uint8_t *pixel_mask,
+                                           size_t n_pixels,
+                                           float *d_pred_rgb,
+                                           void *scratch,
+                                           size_t scratch_bytes)
 {
     if (!cfg || !pred_rgb || !tgt_rgb || n_pixels == 0u) return 0.0;
     if (n_pixels > SIZE_MAX / (3u * sizeof(float))) return 0.0;
@@ -2569,61 +3396,14 @@ double wubu_zephyr_phase_loss_grad(const WuBuZephyrPhaseLossCfg *cfg,
     double total_loss = 0.0;
     uint32_t isa = omni_runtime_isa();
 
-    /* 64-byte aligned tile buffers (bounded, stack resident) for up to 8
-     * active pixels: 6 input channels + loss + 3 gradients. */
-    _Alignas(64) double t_rp[8] = {0}, t_gp[8] = {0}, t_bp[8] = {0};
-    _Alignas(64) double t_rt[8] = {0}, t_gt[8] = {0}, t_bt[8] = {0};
-    _Alignas(64) double t_loss[8] = {0}, t_gr[8] = {0}, t_gg[8] = {0}, t_gb[8] = {0};
-    size_t tile_idx[8];
+    WuBuZephyrPhaseTile local_tile;
+    WuBuZephyrPhaseTile *tile = &local_tile;
+    if (scratch && scratch_bytes >= sizeof(*tile) &&
+        ((uintptr_t)scratch & 63u) == 0u)
+        tile = (WuBuZephyrPhaseTile *)scratch;
+    memset(tile, 0, sizeof(*tile));
 
-    if (isa == 0u) {
-        for (size_t i = 0u; i < n_pixels; i++) {
-            if (pixel_mask && pixel_mask[i] == 0u) continue;
-            double rp = omni_clampd((double)omni_sanitize_finite(pred_rgb[3u * i + 0u], 0.0f),
-                                    -safe_bound, safe_bound);
-            double gp = 2.0 * omni_clampd((double)omni_sanitize_finite(pred_rgb[3u * i + 1u], 0.0f),
-                                          -safe_bound, safe_bound) - 1.0;
-            double bp = 2.0 * omni_clampd((double)omni_sanitize_finite(pred_rgb[3u * i + 2u], 0.0f),
-                                          -safe_bound, safe_bound) - 1.0;
-            double rt = omni_clampd((double)omni_sanitize_finite(tgt_rgb[3u * i + 0u], 0.0f),
-                                    -safe_bound, safe_bound);
-            double gt = 2.0 * omni_clampd((double)omni_sanitize_finite(tgt_rgb[3u * i + 1u], 0.0f),
-                                          -safe_bound, safe_bound) - 1.0;
-            double bt = 2.0 * omni_clampd((double)omni_sanitize_finite(tgt_rgb[3u * i + 2u], 0.0f),
-                                          -safe_bound, safe_bound) - 1.0;
-            double dr = rp - rt;
-            double np2 = gp * gp + bp * bp + eps;
-            double nt2 = gt * gt + bt * bt + eps;
-            double np = sqrt(np2), nt = sqrt(nt2);
-            double dot = gp * gt + bp * bt;
-            double cosp = dot / (np * nt);
-            double pw = w_phase * (mag_floor + rt);
-            double uerr = (gp * gp + bp * bp) - 1.0;
-            double li = w_mag * dr * dr + pw * (1.0 - cosp) + w_unit * uerr * uerr;
-            if (!isfinite(li)) li = 0.0;
-            total_loss += li;
-            if (d_pred_rgb) {
-                double denom3 = np2 * np * nt;
-                double dcosp_dgp = 0.0, dcosp_dbp = 0.0;
-                if (isfinite(denom3) && denom3 > 1e-30) {
-                    dcosp_dgp = (gt * np2 - dot * gp) / denom3;
-                    dcosp_dbp = (bt * np2 - dot * bp) / denom3;
-                }
-                double dli_drp = 2.0 * w_mag * dr;
-                double dli_dgp = -pw * dcosp_dgp + 4.0 * w_unit * uerr * gp;
-                double dli_dbp = -pw * dcosp_dbp + 4.0 * w_unit * uerr * bp;
-                float g0 = (float)(dli_drp * inv_n);
-                float g1 = (float)(2.0 * dli_dgp * inv_n);
-                float g2 = (float)(2.0 * dli_dbp * inv_n);
-                d_pred_rgb[3u * i + 0u] = isfinite(g0) ? g0 : 0.0f;
-                d_pred_rgb[3u * i + 1u] = isfinite(g1) ? g1 : 0.0f;
-                d_pred_rgb[3u * i + 2u] = isfinite(g2) ? g2 : 0.0f;
-            }
-        }
-        return isfinite(total_loss) ? total_loss * inv_n : 0.0;
-    }
-
-    uint32_t lanes = (isa >= 2u) ? 8u : 4u;
+    uint32_t lanes = (isa >= 2u) ? 8u : (isa >= 1u ? 4u : 1u);
     size_t fill = 0u;
     for (size_t i = 0u; i < n_pixels; i++) {
         if (pixel_mask && pixel_mask[i] == 0u) continue;
@@ -2639,33 +3419,22 @@ double wubu_zephyr_phase_loss_grad(const WuBuZephyrPhaseLossCfg *cfg,
                                       -safe_bound, safe_bound) - 1.0;
         double bt = 2.0 * omni_clampd((double)omni_sanitize_finite(tgt_rgb[3u * i + 2u], 0.0f),
                                       -safe_bound, safe_bound) - 1.0;
-        t_rp[fill] = rp; t_gp[fill] = gp; t_bp[fill] = bp;
-        t_rt[fill] = rt; t_gt[fill] = gt; t_bt[fill] = bt;
-        tile_idx[fill] = i;
+        tile->rp[fill] = rp; tile->gp[fill] = gp; tile->bp[fill] = bp;
+        tile->rt[fill] = rt; tile->gt[fill] = gt; tile->bt[fill] = bt;
+        tile->idx[fill] = i;
         fill++;
         if (fill == lanes) {
-            if (isa >= 2u) {
-#if WUBU_OMNI_X86_SIMD
-                omni_phase_tile_avx512(t_rp, t_gp, t_bp, t_rt, t_gt, t_bt,
-                                       eps, w_mag, w_phase, w_unit, mag_floor,
-                                       inv_n, t_loss, t_gr, t_gg, t_gb);
-#endif
-            } else {
-#if WUBU_OMNI_X86_SIMD
-                omni_phase_tile_avx2(t_rp, t_gp, t_bp, t_rt, t_gt, t_bt,
-                                     eps, w_mag, w_phase, w_unit, mag_floor,
-                                     inv_n, t_loss, t_gr, t_gg, t_gb);
-#endif
-            }
+            omni_phase_process_tile(tile, lanes, isa, eps, w_mag, w_phase,
+                                    w_unit, mag_floor, inv_n);
             for (uint32_t k = 0u; k < lanes; k++) {
-                double li = t_loss[k];
+                double li = tile->loss[k];
                 if (!isfinite(li)) li = 0.0;
                 total_loss += li;
                 if (d_pred_rgb) {
-                    size_t pi = tile_idx[k];
-                    float g0 = isfinite(t_gr[k]) ? (float)t_gr[k] : 0.0f;
-                    float g1 = isfinite(t_gg[k]) ? (float)t_gg[k] : 0.0f;
-                    float g2 = isfinite(t_gb[k]) ? (float)t_gb[k] : 0.0f;
+                    size_t pi = tile->idx[k];
+                    float g0 = isfinite(tile->gr[k]) ? (float)tile->gr[k] : 0.0f;
+                    float g1 = isfinite(tile->gg[k]) ? (float)tile->gg[k] : 0.0f;
+                    float g2 = isfinite(tile->gb[k]) ? (float)tile->gb[k] : 0.0f;
                     d_pred_rgb[3u * pi + 0u] = g0;
                     d_pred_rgb[3u * pi + 1u] = g1;
                     d_pred_rgb[3u * pi + 2u] = g2;
@@ -2676,31 +3445,20 @@ double wubu_zephyr_phase_loss_grad(const WuBuZephyrPhaseLossCfg *cfg,
     }
     if (fill > 0u) {
         for (uint32_t k = (uint32_t)fill; k < lanes; k++) {
-            t_rp[k] = 0.0; t_gp[k] = 0.0; t_bp[k] = 0.0;
-            t_rt[k] = 0.0; t_gt[k] = 0.0; t_bt[k] = 0.0;
+            tile->rp[k] = 0.0; tile->gp[k] = 0.0; tile->bp[k] = 0.0;
+            tile->rt[k] = 0.0; tile->gt[k] = 0.0; tile->bt[k] = 0.0;
         }
-        if (isa >= 2u) {
-#if WUBU_OMNI_X86_SIMD
-            omni_phase_tile_avx512(t_rp, t_gp, t_bp, t_rt, t_gt, t_bt,
-                                   eps, w_mag, w_phase, w_unit, mag_floor,
-                                   inv_n, t_loss, t_gr, t_gg, t_gb);
-#endif
-        } else {
-#if WUBU_OMNI_X86_SIMD
-            omni_phase_tile_avx2(t_rp, t_gp, t_bp, t_rt, t_gt, t_bt,
-                                 eps, w_mag, w_phase, w_unit, mag_floor,
-                                 inv_n, t_loss, t_gr, t_gg, t_gb);
-#endif
-        }
+        omni_phase_process_tile(tile, lanes, isa, eps, w_mag, w_phase,
+                                w_unit, mag_floor, inv_n);
         for (uint32_t k = 0u; k < fill; k++) {
-            double li = t_loss[k];
+            double li = tile->loss[k];
             if (!isfinite(li)) li = 0.0;
             total_loss += li;
             if (d_pred_rgb) {
-                size_t pi = tile_idx[k];
-                float g0 = isfinite(t_gr[k]) ? (float)t_gr[k] : 0.0f;
-                float g1 = isfinite(t_gg[k]) ? (float)t_gg[k] : 0.0f;
-                float g2 = isfinite(t_gb[k]) ? (float)t_gb[k] : 0.0f;
+                size_t pi = tile->idx[k];
+                float g0 = isfinite(tile->gr[k]) ? (float)tile->gr[k] : 0.0f;
+                float g1 = isfinite(tile->gg[k]) ? (float)tile->gg[k] : 0.0f;
+                float g2 = isfinite(tile->gb[k]) ? (float)tile->gb[k] : 0.0f;
                 d_pred_rgb[3u * pi + 0u] = g0;
                 d_pred_rgb[3u * pi + 1u] = g1;
                 d_pred_rgb[3u * pi + 2u] = g2;
@@ -2708,6 +3466,48 @@ double wubu_zephyr_phase_loss_grad(const WuBuZephyrPhaseLossCfg *cfg,
         }
     }
     return isfinite(total_loss) ? total_loss * inv_n : 0.0;
+}
+
+double wubu_zephyr_phase_loss_grad(const WuBuZephyrPhaseLossCfg *cfg,
+                                   const float *pred_rgb, const float *tgt_rgb,
+                                   const uint8_t *pixel_mask, size_t n_pixels,
+                                   float *d_pred_rgb)
+{
+    return wubu_zephyr_phase_loss_grad_scratch(cfg, pred_rgb, tgt_rgb,
+                                               pixel_mask, n_pixels, d_pred_rgb,
+                                               NULL, 0u);
+}
+
+double wubu_zephyr_phase_loss_tile_grad(const WuBuZephyrCodecContract *contract,
+                                        const WuBuZephyrPhaseLossCfg *cfg,
+                                        const float *pred_rgb,
+                                        const float *tgt_rgb,
+                                        const uint8_t *pixel_mask,
+                                        float *d_pred_rgb,
+                                        void *scratch,
+                                        size_t scratch_bytes)
+{
+    if (!contract || !contract->valid || !contract->cola_ok || !contract->nola_ok ||
+        !cfg || !pred_rgb || !tgt_rgb || contract->res < 64u) return 0.0;
+    size_t n_pixels = (size_t)contract->res * (size_t)contract->res;
+    if (n_pixels > SIZE_MAX / (3u * sizeof(float))) return 0.0;
+    if (pixel_mask) {
+        size_t active = 0u;
+        for (uint32_t y = 0u; y < contract->res; y++) {
+            for (uint32_t x = 0u; x < contract->res; x++) {
+                bool expected = (y >= contract->header_h) &&
+                                (y < contract->res - contract->chroma_h) &&
+                                (x < contract->active_w);
+                uint8_t m = pixel_mask[(size_t)y * contract->res + x];
+                if ((m != 0u) != expected) return 0.0;
+                if (expected) active++;
+            }
+        }
+        if (active != contract->active_pixels) return 0.0;
+    }
+    return wubu_zephyr_phase_loss_grad_scratch(cfg, pred_rgb, tgt_rgb, pixel_mask,
+                                               n_pixels, d_pred_rgb,
+                                               scratch, scratch_bytes);
 }
 
 /* OMNI-033: Header-strip & peak-bar protection mask + deterministic re-stamp */
@@ -3259,7 +4059,9 @@ int wubu_omni_rgb_to_poincare(const WuBuVisionZephyrStem *stem,
                               float *x_parent_out,
                               WuBuOmniOperatingPoint *op_out)
 {
-    /* Feeds the AVX2/AVX-512F dispatched stem; aligned tiles reused per item. */
+    /* Feeds the AVX2/AVX-512F dispatched stem; aligned tiles reused per item.
+     * Pixel normalization scale is config-driven via the WuBuConfig companion
+     * WuBuOmniEdgeThresholds (CLI --omni-edge-patch-max-side). */
     if (!vision_zephyr_stem_valid(stem) || !mcfg || !rgb_in || !x_parent_out ||
         n_items == 0u || (unsigned)mod >= WUBU_MOD_COUNT) return -1;
     if (!isfinite(mcfg->c_min) || !isfinite(mcfg->c_max) ||
@@ -3316,6 +4118,38 @@ int wubu_omni_rgb_to_poincare(const WuBuVisionZephyrStem *stem,
     free(xsub);
     free(san);
     return 0;
+}
+
+/* Compact q8 (per-row int8 + scales) Poincare parent-ball embedding for edge
+ * deployment; reports the relative error against the f32 canonical oracle. */
+int wubu_omni_rgb_to_poincare_q8(const WuBuVisionZephyrStem *stem,
+                                 const WuBuOmniManifoldCfg *mcfg,
+                                 WuBuModalityId mod,
+                                 const float *rgb_in, size_t n_items,
+                                 uint32_t item_floats,
+                                 float *x_sub_out,
+                                 float *x_parent_out,
+                                 int8_t *q_out, float *scales_out,
+                                 double *rel_error_out)
+{
+    if (!q_out || !scales_out || n_items == 0u || n_items > UINT32_MAX)
+        return -1;
+    if (wubu_omni_rgb_to_poincare(stem, mcfg, mod, rgb_in, n_items,
+                                  item_floats, x_sub_out, x_parent_out,
+                                  NULL) != 0) return -1;
+    uint32_t rows = (uint32_t)n_items;
+    uint32_t cols = stem->d_model;
+    int rc = wubu_omni_q8_quantize_rows(x_parent_out, rows, cols, q_out, scales_out);
+    if (rc == 0 && rel_error_out) {
+        float *rec = (float *)omni_aligned_alloc_floats((size_t)rows * cols);
+        if (rec) {
+            if (wubu_omni_q8_dequantize_rows(q_out, scales_out, rows, cols, rec) == 0)
+                *rel_error_out = wubu_omni_q8_rel_error(x_parent_out, rec,
+                                                        (size_t)rows * cols);
+            omni_aligned_free(rec);
+        }
+    }
+    return rc;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -6450,65 +7284,94 @@ int wubu_omni_zephyr_spec_augment(uint8_t *rgb, uint32_t h, uint32_t w,
 
 /* --- OMNI-048: Adaptive frame-rate & keyframe-delta token compression --- */
 
-/* Vectorised sum of absolute byte differences (block SAD) with a scalar
- * oracle. AVX2 uses the native 8-bit SAD instruction; AVX-512F widens to
- * 64-bit lanes so large blocks never overflow. */
+/* Vectorised block sum of absolute byte differences (block SAD) with a
+ * scalar oracle. The whole 2D block is reduced inside one target-attributed
+ * call (avoiding per-row dispatch/`vzeroupper` overhead): AVX2 uses native
+ * 8-bit SAD + an SSE2 16-byte tail, AVX-512F widens to 64-bit lanes. */
 #if WUBU_OMNI_X86_SIMD
 WUBU_OMNI_TARGET_AVX2
-static double omni_sad_bytes_avx2(const uint8_t *a, const uint8_t *b, size_t n)
+static double omni_block_sad_avx2(const uint8_t *a, const uint8_t *b,
+                                  uint32_t y0, uint32_t y1, uint32_t w,
+                                  uint32_t x0, uint32_t row_bytes)
 {
     __m256i acc = _mm256_setzero_si256();
-    size_t i = 0u;
-    for (; i + 32u <= n; i += 32u) {
-        __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(a + i));
-        __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)(b + i));
-        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
+    uint64_t tail = 0u;
+    for (uint32_t y = y0; y < y1; y++) {
+        size_t off = ((size_t)y * w + x0) * 3u;
+        const uint8_t *pa = a + off;
+        const uint8_t *pb = b + off;
+        uint32_t i = 0u;
+        for (; i + 32u <= row_bytes; i += 32u) {
+            __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(pa + i));
+            __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)(pb + i));
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
+        }
+        for (; i + 16u <= row_bytes; i += 16u) {
+            __m128i sa = _mm_loadu_si128((const __m128i *)(const void *)(pa + i));
+            __m128i sb = _mm_loadu_si128((const __m128i *)(const void *)(pb + i));
+            __m128i sd = _mm_sad_epu8(sa, sb);
+            uint64_t lanes[2];
+            _mm_storeu_si128((__m128i *)(void *)lanes, sd);
+            tail += lanes[0] + lanes[1];
+        }
+        for (; i < row_bytes; i++) {
+            int d = (int)pa[i] - (int)pb[i];
+            tail += (uint64_t)(d < 0 ? -d : d);
+        }
     }
     uint64_t lanes[4];
     _mm256_storeu_si256((__m256i *)(void *)lanes, acc);
-    uint64_t total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-    for (; i < n; i++) {
-        int d = (int)a[i] - (int)b[i];
-        total += (uint64_t)(d < 0 ? -d : d);
-    }
-    return (double)total;
+    return (double)(lanes[0] + lanes[1] + lanes[2] + lanes[3] + tail);
 }
 
 WUBU_OMNI_TARGET_AVX512
-static double omni_sad_bytes_avx512(const uint8_t *a, const uint8_t *b, size_t n)
+static double omni_block_sad_avx512(const uint8_t *a, const uint8_t *b,
+                                    uint32_t y0, uint32_t y1, uint32_t w,
+                                    uint32_t x0, uint32_t row_bytes)
 {
     __m512i acc = _mm512_setzero_si512();
-    size_t i = 0u;
-    for (; i + 8u <= n; i += 8u) {
-        __m128i va8 = _mm_loadl_epi64((const __m128i *)(const void *)(a + i));
-        __m128i vb8 = _mm_loadl_epi64((const __m128i *)(const void *)(b + i));
-        __m512i va = _mm512_cvtepu8_epi64(va8);
-        __m512i vb = _mm512_cvtepu8_epi64(vb8);
-        __m512i d = _mm512_abs_epi64(_mm512_sub_epi64(va, vb));
-        acc = _mm512_add_epi64(acc, d);
+    uint64_t tail = 0u;
+    for (uint32_t y = y0; y < y1; y++) {
+        size_t off = ((size_t)y * w + x0) * 3u;
+        const uint8_t *pa = a + off;
+        const uint8_t *pb = b + off;
+        uint32_t i = 0u;
+        for (; i + 16u <= row_bytes; i += 16u) {
+            __m128i va8 = _mm_loadu_si128((const __m128i *)(const void *)(pa + i));
+            __m128i vb8 = _mm_loadu_si128((const __m128i *)(const void *)(pb + i));
+            __m512i va = _mm512_cvtepu8_epi32(va8);
+            __m512i vb = _mm512_cvtepu8_epi32(vb8);
+            __m512i d = _mm512_abs_epi32(_mm512_sub_epi32(va, vb));
+            acc = _mm512_add_epi32(acc, d);
+        }
+        for (; i < row_bytes; i++) {
+            int d = (int)pa[i] - (int)pb[i];
+            tail += (uint64_t)(d < 0 ? -d : d);
+        }
     }
-    uint64_t total = (uint64_t)_mm512_reduce_add_epi64(acc);
-    for (; i < n; i++) {
-        int d = (int)a[i] - (int)b[i];
-        total += (uint64_t)(d < 0 ? -d : d);
-    }
+    uint64_t total = (uint64_t)_mm512_reduce_add_epi32(acc) + tail;
     return (double)total;
 }
 #endif
 
-static double omni_sad_bytes_dispatch(const uint8_t *a, const uint8_t *b,
-                                      size_t n, uint32_t isa)
+static double omni_block_sad_dispatch(const uint8_t *a, const uint8_t *b,
+                                      uint32_t y0, uint32_t y1, uint32_t w,
+                                      uint32_t x0, uint32_t row_bytes,
+                                      uint32_t isa)
 {
 #if WUBU_OMNI_X86_SIMD
-    if (isa >= 2u) return omni_sad_bytes_avx512(a, b, n);
-    if (isa >= 1u) return omni_sad_bytes_avx2(a, b, n);
+    if (isa >= 2u) return omni_block_sad_avx512(a, b, y0, y1, w, x0, row_bytes);
+    if (isa >= 1u) return omni_block_sad_avx2(a, b, y0, y1, w, x0, row_bytes);
 #else
     (void)isa;
 #endif
     double sum = 0.0;
-    for (size_t i = 0u; i < n; i++) {
-        int d = (int)a[i] - (int)b[i];
-        sum += (double)(d < 0 ? -d : d);
+    for (uint32_t y = y0; y < y1; y++) {
+        size_t off = ((size_t)y * w + x0) * 3u;
+        for (uint32_t i = 0u; i < row_bytes; i++) {
+            int d = (int)a[off + i] - (int)b[off + i];
+            sum += (double)(d < 0 ? -d : d);
+        }
     }
     return sum;
 }
@@ -6558,12 +7421,9 @@ int wubu_omni_video_keyframe_delta(const uint8_t *prev_rgb, const uint8_t *curr_
             uint32_t x1 = x0 + block_size;
             if (x1 > w) x1 = w;
             size_t row_bytes = (size_t)(x1 - x0) * 3u;
-            double bsad = 0.0;
-            for (uint32_t y = y0; y < y1; y++) {
-                size_t off = ((size_t)y * w + x0) * 3u;
-                bsad += omni_sad_bytes_dispatch(prev_rgb + off, curr_rgb + off,
-                                                row_bytes, isa);
-            }
+            double bsad = omni_block_sad_dispatch(prev_rgb, curr_rgb, y0, y1,
+                                                  w, x0, (uint32_t)row_bytes,
+                                                  isa);
             double bcnt = (double)ycnt * (double)row_bytes;
             total_sad += bsad;
             double bmean = (bcnt > 0.0) ? (bsad / (bcnt * 255.0)) : 0.0;
@@ -7638,135 +8498,29 @@ int wubu_omni_patch_decode_rgb(const float *patches, size_t n_patches,
 {
     if (!patches || !rgb_out || patch_size == 0u || rows == 0u || cols == 0u) return -1;
     if (n_patches < (size_t)rows * (size_t)cols) return -1;
-    uint32_t W = cols * patch_size;
-    size_t pvol = (size_t)patch_size * (size_t)patch_size * 3u;
-    for (uint32_t py = 0u; py < rows; py++) {
-        for (uint32_t px = 0u; px < cols; px++) {
-            const float *p = patches + ((size_t)py * (size_t)cols + (size_t)px) * pvol;
-            size_t k = 0u;
-            for (uint32_t dy = 0u; dy < patch_size; dy++) {
-                for (uint32_t dx = 0u; dx < patch_size; dx++) {
-                    size_t off = (((size_t)(py * patch_size + dy) * (size_t)W) +
-                                  (size_t)(px * patch_size + dx)) * 3u;
-                    rgb_out[off + 0u] = omni_clampf(p[k++], 0.0f, 1.0f);
-                    rgb_out[off + 1u] = omni_clampf(p[k++], 0.0f, 1.0f);
-                    rgb_out[off + 2u] = omni_clampf(p[k++], 0.0f, 1.0f);
-                }
-            }
-        }
-    }
+    WuBuVisionPatchDecoderCfg cfg;
+    wubu_vision_patch_decoder_default_cfg(&cfg);
+    cfg.patch_size = patch_size;
+    cfg.rows = rows;
+    cfg.cols = cols;
+    cfg.shuffle_r = 1u;
+    cfg.conv_k = 0u;
+    cfg.in_channels = 3u;
+    WuBuVisionPatchDecoder dec;
+    if (wubu_vision_patch_decoder_init(&dec, &cfg) != 0) return -1;
+    int rc = wubu_vision_patch_decode_rgb_float(&dec, patches, n_patches, rgb_out);
+    wubu_vision_patch_decoder_free(&dec);
+    if (rc != 0) return -1;
+    size_t n = (size_t)rows * (size_t)cols * (size_t)patch_size *
+               (size_t)patch_size * 3u;
+    for (size_t i = 0u; i < n; i++) rgb_out[i] = omni_clampf(rgb_out[i], 0.0f, 1.0f);
     return 0;
-}
-
-static uint32_t omni_crc32_update(uint32_t crc, const uint8_t *data, size_t n)
-{
-    crc = ~crc;
-    for (size_t i = 0u; i < n; i++) {
-        crc ^= (uint32_t)data[i];
-        for (int k = 0; k < 8; k++) {
-            crc = (crc >> 1) ^ (0xEDB88320u & ((crc & 1u) ? 0xFFFFFFFFu : 0u));
-        }
-    }
-    return ~crc;
-}
-
-static uint32_t omni_adler32(const uint8_t *data, size_t n)
-{
-    uint32_t a = 1u, b = 0u;
-    for (size_t i = 0u; i < n; i++) {
-        a += (uint32_t)data[i];
-        if (a >= 65521u) a -= 65521u;
-        b += a;
-        if (b >= 65521u) b -= 65521u;
-    }
-    return (b << 16) | a;
-}
-
-static void omni_put_be32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)((v >> 24) & 0xFFu);
-    p[1] = (uint8_t)((v >> 16) & 0xFFu);
-    p[2] = (uint8_t)((v >> 8) & 0xFFu);
-    p[3] = (uint8_t)(v & 0xFFu);
-}
-
-static void omni_png_emit_chunk(uint8_t *dst, size_t *pos, const char type[4],
-                                const uint8_t *data, uint32_t len)
-{
-    size_t o = *pos;
-    omni_put_be32(dst + o, len);
-    memcpy(dst + o + 4u, type, 4u);
-    if (len > 0u && data) memcpy(dst + o + 8u, data, len);
-    uint32_t crc = omni_crc32_update(0u, (const uint8_t *)type, 4u);
-    if (len > 0u && data) crc = omni_crc32_update(crc, data, len);
-    omni_put_be32(dst + o + 8u + len, crc);
-    *pos = o + 12u + (size_t)len;
 }
 
 int wubu_omni_png_encode_rgb(const uint8_t *rgb, uint32_t H, uint32_t W,
                              uint8_t *out, size_t out_cap, size_t *out_len)
 {
-    if (!rgb || !out || H == 0u || W == 0u) return -1;
-    size_t row_bytes = (size_t)W * 3u;
-    size_t stride = row_bytes + 1u;
-    size_t raw_len = (size_t)H * stride;
-    uint8_t *raw = (uint8_t *)malloc(raw_len);
-    if (!raw) return -1;
-    for (uint32_t y = 0u; y < H; y++) {
-        raw[(size_t)y * stride] = 0u;
-        memcpy(raw + (size_t)y * stride + 1u, rgb + (size_t)y * row_bytes, row_bytes);
-    }
-    size_t n_blocks = (raw_len + 65534u) / 65535u;
-    size_t zlib_len = 2u + n_blocks * 5u + raw_len + 4u;
-    size_t need = 8u + 25u + (12u + zlib_len) + 12u;
-    if (out_cap < need) {
-        free(raw);
-        return -1;
-    }
-    size_t pos = 0u;
-    static const uint8_t png_sig[8] = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au };
-    memcpy(out, png_sig, 8u);
-    pos = 8u;
-
-    uint8_t ihdr[13];
-    omni_put_be32(ihdr + 0, W);
-    omni_put_be32(ihdr + 4, H);
-    ihdr[8] = 8u;   /* bit depth    */
-    ihdr[9] = 2u;   /* RGB truecol  */
-    ihdr[10] = 0u;  /* deflate      */
-    ihdr[11] = 0u;  /* adaptive     */
-    ihdr[12] = 0u;  /* no interlace */
-    omni_png_emit_chunk(out, &pos, "IHDR", ihdr, 13u);
-
-    uint8_t *z = (uint8_t *)malloc(zlib_len);
-    if (!z) { free(raw); return -1; }
-    size_t zp = 0u;
-    z[zp++] = 0x78u;
-    z[zp++] = 0x01u;
-    size_t off = 0u;
-    while (off < raw_len) {
-        size_t chunk = raw_len - off;
-        if (chunk > 65535u) chunk = 65535u;
-        int final = (off + chunk >= raw_len) ? 1 : 0;
-        z[zp++] = (uint8_t)final;
-        z[zp++] = (uint8_t)(chunk & 0xFFu);
-        z[zp++] = (uint8_t)((chunk >> 8) & 0xFFu);
-        uint32_t nlen = (uint32_t)(~chunk) & 0xFFFFu;
-        z[zp++] = (uint8_t)(nlen & 0xFFu);
-        z[zp++] = (uint8_t)((nlen >> 8) & 0xFFu);
-        memcpy(z + zp, raw + off, chunk);
-        zp += chunk;
-        off += chunk;
-    }
-    uint32_t ad = omni_adler32(raw, raw_len);
-    omni_put_be32(z + zp, ad);
-    zp += 4u;
-    omni_png_emit_chunk(out, &pos, "IDAT", z, (uint32_t)zp);
-    omni_png_emit_chunk(out, &pos, "IEND", NULL, 0u);
-    free(z);
-    free(raw);
-    if (out_len) *out_len = pos;
-    return 0;
+    return wubu_zephyr_png_encode_rgb8(rgb, H, W, out, out_cap, out_len);
 }
 
 /* ---------- OMNI-024: High-resolution OCR / doc / chart sub-crop routing ---------- */

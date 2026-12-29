@@ -870,6 +870,79 @@ static void test_omni_135_smoke_and_live(void)
             CHECK(isfinite(snr) && snr >= 40.0,
                   "OMNI-135 Zephyr multi-tone/chirp roundtrip SNR >= 40 dB");
             CHECK(w == nz, "OMNI-135 Zephyr roundtrip writes every sample");
+
+            /* GAP-0756: one codec contract for encode/decode/phase loss:
+             * COLA/NOLA gate, shared time alignment, bounded scratch and SNR. */
+            WuBuZephyrCodecContract cc;
+            CHECK(wubu_zephyr_codec_contract_init(&z, &cc) == 0 &&
+                  cc.valid && cc.cola_ok && cc.nola_ok &&
+                  cc.cola_sum <= 1e-3 && cc.nola_min >= 1e-3,
+                  "GAP-0756 Hann COLA/NOLA contract gate passes");
+            CHECK(cc.first_frame_start == -(int32_t)cc.hop &&
+                  cc.hop == z.n_fft / 2u,
+                  "GAP-0756 encode/decode share frame time alignment");
+            size_t zbytes = (size_t)z.res * z.res * 3u;
+            size_t need = wubu_zephyr_codec_scratch_bytes(&z);
+            printf("[metric] GAP-0756 cola_err=%.3e nola_min=%.3f scratch_bytes=%zu\n",
+                   cc.cola_sum, cc.nola_min, need);
+            void *scr = NULL;
+            double gate_snr = -100.0;
+            uint8_t *zt2 = (uint8_t *)malloc(zbytes);
+            float *zr2 = (float *)malloc(nz * sizeof(float));
+            if (need > 0u && zt2 && zr2 &&
+                posix_memalign(&scr, 64u, need) == 0) {
+                size_t w2 = 0u;
+                int rc_e = wubu_omni_audio_rgb_encode_scratch(&z, zp, nz, zt2,
+                                                              scr, need);
+                int rc_d = wubu_omni_audio_rgb_decode_scratch(&z, zt2, zr2, nz,
+                                                              &w2, scr, need);
+                CHECK(rc_e == 0 && rc_d == 0 && w2 == nz,
+                      "GAP-0756 bounded-scratch encode/decode succeeds");
+                CHECK(memcmp(zt, zt2, zbytes) == 0,
+                      "GAP-0756 bounded-scratch container is byte-exact");
+                CHECK(wubu_zephyr_codec_roundtrip_gate(&cc, zp, zr2, nz,
+                                                       &gate_snr) == 0 &&
+                      wubu_omni_audio_roundtrip_gate(&z, zp, zr2, nz,
+                                                     &gate_snr) == 0,
+                      "GAP-0756 codec roundtrip SNR gate passes");
+                printf("[metric] GAP-0756 roundtrip_snr=%.2f dB gate=%.1f dB\n",
+                       gate_snr, cc.min_roundtrip_snr_db);
+            }
+            free(scr);
+            free(zt2);
+            free(zr2);
+
+            float *pred = (float *)malloc(zbytes * sizeof(float));
+            float *tgt = (float *)malloc(zbytes * sizeof(float));
+            float *grad = (float *)malloc(zbytes * sizeof(float));
+            uint8_t *mask = (uint8_t *)malloc((size_t)z.res * z.res);
+            void *pscr = NULL;
+            size_t pneed = wubu_zephyr_phase_loss_scratch_bytes();
+            if (pred && tgt && grad && mask && pneed > 0u &&
+                wubu_zephyr_build_protection_mask(&z, mask) == 0 &&
+                posix_memalign(&pscr, 64u, pneed) == 0) {
+                for (size_t i = 0u; i < zbytes; i++) {
+                    pred[i] = 0.5f + 0.25f * sinf((float)i * 0.017f);
+                    tgt[i] = 0.5f + 0.25f * cosf((float)i * 0.013f);
+                }
+                WuBuZephyrPhaseLossCfg plc;
+                wubu_zephyr_phase_loss_default_cfg(&plc);
+                double l1 = wubu_zephyr_phase_loss_tile_grad(&cc, &plc,
+                                        pred, tgt, mask, grad, pscr, pneed);
+                CHECK(isfinite(l1) && l1 >= 0.0,
+                      "GAP-0756 phase loss honors codec tile contract");
+                double l2 = wubu_zephyr_phase_loss_grad_scratch(&plc, pred, tgt,
+                                        mask, (size_t)z.res * z.res, grad,
+                                        pscr, pneed);
+                CHECK(fabs(l1 - l2) <= 1e-12,
+                      "GAP-0756 tile phase loss matches packed kernel");
+            }
+            free(pscr);
+            free(pred);
+            free(tgt);
+            free(grad);
+            free(mask);
+
             if (w > 0u) {
                 zt[24u + w * 2u - 1u] ^= 0xFFu;
                 CHECK(wubu_omni_audio_rgb_decode(&z, zt, zr, nz, &w) != 0,
