@@ -8,9 +8,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define WORLD_X86_SIMD 1
+#include <immintrin.h>
+#define WORLD_TARGET_AVX2   __attribute__((target("avx2,fma")))
+#define WORLD_TARGET_AVX512 __attribute__((target("avx512f,fma")))
+#else
+#define WORLD_X86_SIMD 0
+#define WORLD_TARGET_AVX2
+#define WORLD_TARGET_AVX512
+#endif
+
 /* Numerical guards only; every behavioral knob is a WuBuWorldCfg field. */
 #define WORLD_NUMERIC_FLOOR 1e-12
 #define WORLD_BALL_EPS      1e-6
+#define WORLD_ALIGN_BYTES   64u
+
+/* Tick-bounded stack scratch size; larger dims fall back to aligned heap. */
+#define WORLD_STACK_DIM     256u
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Small internal helpers
@@ -32,6 +47,148 @@ static double world_clamp(double value, double lo, double hi)
     if (value < lo) return lo;
     if (value > hi) return hi;
     return value;
+}
+
+/* Finite-value, curvature, and alignment guards shared by the lift path. */
+static int world_vec_finite(const double *x, size_t dim)
+{
+    if (!x) return 0;
+    for (size_t i = 0; i < dim; i++) {
+        if (!isfinite(x[i])) return 0;
+    }
+    return 1;
+}
+
+static double world_finite_or(double value, double fallback)
+{
+    return isfinite(value) ? value : fallback;
+}
+
+static double world_curvature_clamped(double c, double floor_c)
+{
+    floor_c = world_finite_or(floor_c, 0.0);
+    if (floor_c < 0.0) floor_c = 0.0;
+    c = world_finite_or(c, floor_c);
+    if (c < floor_c) c = floor_c;
+    return c;
+}
+
+/* Modified Gram-Schmidt row projection: keeps learned alignments orthonormal. */
+static int world_orthonormalize_rows(double *matrix, size_t dim)
+{
+    if (!matrix || dim == 0) return -1;
+    for (size_t i = 0; i < dim; i++) {
+        double *row = matrix + i * dim;
+        for (size_t j = 0; j < i; j++) {
+            const double *prev = matrix + j * dim;
+            double dot = 0.0;
+            for (size_t k = 0; k < dim; k++) dot += row[k] * prev[k];
+            if (!isfinite(dot)) return -1;
+            for (size_t k = 0; k < dim; k++) row[k] -= dot * prev[k];
+        }
+        double nsq = 0.0;
+        for (size_t k = 0; k < dim; k++) {
+            if (!isfinite(row[k])) return -1;
+            nsq += row[k] * row[k];
+        }
+        if (!(nsq > WORLD_NUMERIC_FLOOR)) return -1;
+        double inv = 1.0 / sqrt(nsq);
+        if (!isfinite(inv)) return -1;
+        for (size_t k = 0; k < dim; k++) row[k] *= inv;
+    }
+    return 0;
+}
+
+static void world_matvec_scalar(const double *matrix, const double *vec,
+                                double *out, size_t dim)
+{
+    for (size_t i = 0; i < dim; i++) {
+        const double *row = matrix + i * dim;
+        double acc = 0.0;
+        for (size_t j = 0; j < dim; j++) acc += row[j] * vec[j];
+        out[i] = acc;
+    }
+}
+
+#if WORLD_X86_SIMD
+static int world_simd_level(void)
+{
+    static int level = -1;
+    if (level < 0) {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2"))
+            level = 2;
+        else if (__builtin_cpu_supports("avx2"))
+            level = 1;
+        else
+            level = 0;
+    }
+    return level;
+}
+
+WORLD_TARGET_AVX2
+static void world_matvec_avx2(const double *matrix, const double *vec,
+                              double *out, size_t dim)
+{
+    for (size_t i = 0; i < dim; i++) {
+        const double *row = matrix + i * dim;
+        __m256d acc = _mm256_setzero_pd();
+        size_t j = 0;
+        for (; j + 4 <= dim; j += 4) {
+            acc = _mm256_fmadd_pd(_mm256_loadu_pd(row + j),
+                                  _mm256_loadu_pd(vec + j), acc);
+        }
+        double lanes[4];
+        _mm256_storeu_pd(lanes, acc);
+        double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+        for (; j < dim; j++) sum += row[j] * vec[j];
+        out[i] = sum;
+    }
+}
+
+WORLD_TARGET_AVX512
+static void world_matvec_avx512(const double *matrix, const double *vec,
+                                double *out, size_t dim)
+{
+    for (size_t i = 0; i < dim; i++) {
+        const double *row = matrix + i * dim;
+        __m512d acc = _mm512_setzero_pd();
+        size_t j = 0;
+        for (; j + 8 <= dim; j += 8) {
+            acc = _mm512_fmadd_pd(_mm512_loadu_pd(row + j),
+                                  _mm512_loadu_pd(vec + j), acc);
+        }
+        double sum = _mm512_reduce_add_pd(acc);
+        for (; j < dim; j++) sum += row[j] * vec[j];
+        out[i] = sum;
+    }
+}
+#endif
+
+static void world_matvec(const double *matrix, const double *vec,
+                         double *out, size_t dim)
+{
+#if WORLD_X86_SIMD
+    int level = world_simd_level();
+    if (level >= 2) {
+        world_matvec_avx512(matrix, vec, out, dim);
+        return;
+    }
+    if (level == 1) {
+        world_matvec_avx2(matrix, vec, out, dim);
+        return;
+    }
+#endif
+    world_matvec_scalar(matrix, vec, out, dim);
+}
+
+static double *world_scratch_alloc(size_t count)
+{
+    size_t bytes = count * sizeof(double);
+    if (bytes == 0) return NULL;
+    size_t aligned = ((bytes + WORLD_ALIGN_BYTES - 1u) / WORLD_ALIGN_BYTES) *
+                     WORLD_ALIGN_BYTES;
+    return (double *)aligned_alloc(WORLD_ALIGN_BYTES, aligned);
 }
 
 static int world_softmax(const double *logits, size_t n, double *probs)
@@ -493,34 +650,48 @@ void wubu_world_transport_cross(double c_child, double radius_scale,
                                 const double *rotation, double c_parent,
                                 const double *x, double *out, size_t dim)
 {
-    if (!x || !out || dim == 0) return;
-    double *tangent = (double *)calloc(dim, sizeof(double));
-    double *rotated = (double *)calloc(dim, sizeof(double));
-    double *lifted = (double *)calloc(dim, sizeof(double));
-    if (!tangent || !rotated || !lifted) {
-        free(tangent);
-        free(rotated);
-        free(lifted);
-        memcpy(out, x, dim * sizeof(double));
+    if (!out || dim == 0) return;
+    if (!x || !isfinite(c_child) || !isfinite(c_parent) ||
+        c_child < 0.0 || c_parent < 0.0 || !world_vec_finite(x, dim)) {
+        memset(out, 0, dim * sizeof(double));
         return;
     }
+    if (!isfinite(radius_scale)) radius_scale = 0.0;
+
+    double stack_buf[3 * WORLD_STACK_DIM];
+    double *buf = stack_buf;
+    if (dim > WORLD_STACK_DIM) {
+        buf = world_scratch_alloc(3u * dim);
+        if (!buf) {
+            memset(out, 0, dim * sizeof(double));
+            return;
+        }
+    }
+    double *tangent = buf;
+    double *rotated = buf + dim;
+    double *lifted  = buf + 2 * dim;
+    memset(buf, 0, 3u * dim * sizeof(double));
+
     wubu_world_log_zero(c_child, x, tangent, dim);
     if (rotation) {
-        for (size_t i = 0; i < dim; i++) {
-            double acc = 0.0;
-            for (size_t j = 0; j < dim; j++) {
-                acc += rotation[i * dim + j] * tangent[j];
-            }
-            rotated[i] = acc;
+        int rot_ok = world_vec_finite(rotation, dim * dim);
+        if (rot_ok) {
+            world_matvec(rotation, tangent, rotated, dim);
+            rot_ok = world_vec_finite(rotated, dim);
         }
+        if (!rot_ok) memcpy(rotated, tangent, dim * sizeof(double));
     } else {
         memcpy(rotated, tangent, dim * sizeof(double));
     }
     for (size_t i = 0; i < dim; i++) lifted[i] = radius_scale * rotated[i];
     wubu_world_exp_zero(c_parent, lifted, out, dim);
-    free(tangent);
-    free(rotated);
-    free(lifted);
+    if (buf != stack_buf) free(buf);
+
+    if (!world_vec_finite(out, dim)) {
+        memset(out, 0, dim * sizeof(double));
+        return;
+    }
+    wubu_world_project(c_parent, WORLD_BALL_EPS, out, dim);
 }
 
 int wubu_world_tree_init(WuBuWorldTree *tree, size_t parent_dim,
@@ -530,16 +701,49 @@ int wubu_world_tree_init(WuBuWorldTree *tree, size_t parent_dim,
     if (!tree || !cfg || parent_dim == 0) return -1;
     memset(tree, 0, sizeof(*tree));
     tree->parent_dim = parent_dim;
-    tree->parent_curvature = parent_curvature > 0.0 ? parent_curvature : cfg->parent_curvature;
-    tree->parent_radius_scale = parent_radius_scale > 0.0
-                                    ? parent_radius_scale
-                                    : cfg->parent_radius_scale;
+
+    double cfg_parent_c = world_curvature_clamped(cfg->parent_curvature, 0.0);
+    if (parent_curvature < 0.0) parent_curvature = 0.0;
+    tree->parent_curvature =
+        isfinite(parent_curvature) ? parent_curvature : cfg_parent_c;
+
+    double cfg_radius = world_finite_or(cfg->parent_radius_scale, 1.0);
+    if (!(cfg_radius > 0.0)) cfg_radius = 1.0;
+    tree->parent_radius_scale =
+        (isfinite(parent_radius_scale) && parent_radius_scale > 0.0)
+            ? parent_radius_scale
+            : cfg_radius;
+
+    const double inv_phi = 1.0 / ((1.0 + sqrt(5.0)) * 0.5);
     tree->n_balls = WUBU_WORLD_MAX_MODALITIES;
     for (size_t m = 0; m < tree->n_balls; m++) {
         WuBuWorldModalityBall *ball = &tree->balls[m];
         ball->modality = (WuBuWorldModality)m;
         ball->dim = parent_dim;
         ball->cfg = cfg->modality[m];
+
+        /* Per-modality curvature adaptation: clamp to the learned floor. */
+        ball->cfg.curvature_min =
+            world_curvature_clamped(ball->cfg.curvature_min, 0.0);
+        ball->cfg.curvature =
+            world_curvature_clamped(ball->cfg.curvature, ball->cfg.curvature_min);
+        ball->cfg.radius_scale =
+            world_finite_or(ball->cfg.radius_scale, 1.0);
+
+        double ratio = world_finite_or(ball->cfg.shell_ratio, inv_phi);
+        ball->cfg.shell_ratio = ratio > 0.0 ? ratio : inv_phi;
+
+        double bmin = world_finite_or(ball->cfg.tangent_beta_min, 0.0);
+        double bmax = world_finite_or(ball->cfg.tangent_beta_max, 1.0);
+        if (bmax < bmin) {
+            double swap = bmin;
+            bmin = bmax;
+            bmax = swap;
+        }
+        ball->cfg.tangent_beta_min = bmin;
+        ball->cfg.tangent_beta_max = bmax;
+        ball->cfg.tangent_beta_raw =
+            world_finite_or(ball->cfg.tangent_beta_raw, 0.0);
         ball->rotation = NULL;
     }
     return 0;
@@ -561,12 +765,18 @@ int wubu_world_tree_set_rotation(WuBuWorldTree *tree, WuBuWorldModality mod,
     if (!tree) return -1;
     WuBuWorldModalityBall *ball =
         (WuBuWorldModalityBall *)world_find_ball(tree, mod);
-    if (!ball) return -1;
+    if (!ball || ball->dim == 0) return -1;
+    if (ball->dim > SIZE_MAX / ball->dim) return -1;
     double *copy = NULL;
     if (rotation) {
-        copy = (double *)malloc(ball->dim * ball->dim * sizeof(double));
+        if (!world_vec_finite(rotation, ball->dim * ball->dim)) return -1;
+        copy = world_scratch_alloc(ball->dim * ball->dim);
         if (!copy) return -1;
         memcpy(copy, rotation, ball->dim * ball->dim * sizeof(double));
+        if (world_orthonormalize_rows(copy, ball->dim) != 0) {
+            free(copy);
+            return -1;
+        }
     }
     free(ball->rotation);
     ball->rotation = copy;
@@ -576,12 +786,35 @@ int wubu_world_tree_set_rotation(WuBuWorldTree *tree, WuBuWorldModality mod,
 int wubu_world_tree_lift(const WuBuWorldTree *tree, WuBuWorldModality mod,
                          const double *x_child, double *out_parent)
 {
-    if (!tree || !x_child || !out_parent) return -1;
+    if (!tree || !out_parent) return -1;
+    if (tree->parent_dim == 0) return -1;
+    memset(out_parent, 0, tree->parent_dim * sizeof(double));
+    if (!x_child) return -1;
+    if ((unsigned int)mod >= WUBU_WORLD_MAX_MODALITIES) return -2;
+    if (tree->n_balls == 0 || tree->n_balls > WUBU_WORLD_MAX_MODALITIES) return -2;
+    if (!isfinite(tree->parent_curvature) || tree->parent_curvature < 0.0) return -3;
+
     const WuBuWorldModalityBall *ball = world_find_ball(tree, mod);
-    if (!ball || ball->dim != tree->parent_dim) return -1;
-    wubu_world_transport_cross(ball->cfg.curvature, ball->cfg.radius_scale,
-                               ball->rotation, tree->parent_curvature,
-                               x_child, out_parent, tree->parent_dim);
+    if (!ball) return -3;
+    if (ball->dim == 0 || ball->dim != tree->parent_dim) return -4;
+    if (!world_vec_finite(x_child, ball->dim)) return -5;
+    if (!isfinite(ball->cfg.curvature) || !isfinite(ball->cfg.curvature_min))
+        return -6;
+    if (ball->rotation && ball->dim <= SIZE_MAX / ball->dim &&
+        !world_vec_finite(ball->rotation, ball->dim * ball->dim)) {
+        return -6;
+    }
+
+    double c_child = world_curvature_clamped(ball->cfg.curvature,
+                                             ball->cfg.curvature_min);
+    double radius_scale = world_finite_or(ball->cfg.radius_scale, 1.0);
+    wubu_world_transport_cross(c_child, radius_scale, ball->rotation,
+                               tree->parent_curvature, x_child, out_parent,
+                               tree->parent_dim);
+    if (!world_vec_finite(out_parent, tree->parent_dim)) {
+        memset(out_parent, 0, tree->parent_dim * sizeof(double));
+        return -7;
+    }
     return 0;
 }
 
@@ -589,17 +822,23 @@ int wubu_world_shell_schedule(const WuBuWorldModalityCfg *mcfg,
                               size_t n_shells, double *curvatures_out)
 {
     if (!mcfg || !curvatures_out || n_shells == 0 ||
-        n_shells > WUBU_WORLD_MAX_SHELLS || !(mcfg->shell_ratio > 0.0) ||
-        !isfinite(mcfg->shell_ratio) || !isfinite(mcfg->curvature) ||
-        !isfinite(mcfg->curvature_min)) {
+        n_shells > WUBU_WORLD_MAX_SHELLS) {
         return -1;
     }
+    if (!isfinite(mcfg->shell_ratio) || !(mcfg->shell_ratio > 0.0) ||
+        !isfinite(mcfg->curvature) || !isfinite(mcfg->curvature_min) ||
+        mcfg->curvature < 0.0 || mcfg->curvature_min < 0.0) {
+        return -1;
+    }
+    double floor_c = mcfg->curvature_min;
     double c = mcfg->curvature;
-    if (c < mcfg->curvature_min) c = mcfg->curvature_min;
+    if (c < floor_c) c = floor_c;
     curvatures_out[0] = c;
     for (size_t k = 1; k < n_shells; k++) {
-        c *= mcfg->shell_ratio;
-        if (c < mcfg->curvature_min) c = mcfg->curvature_min;
+        double next = c > 0.0 ? c * mcfg->shell_ratio : 0.0;
+        if (!isfinite(next)) next = c;
+        if (next < floor_c) next = floor_c;
+        c = next;
         curvatures_out[k] = c;
     }
     return 0;
@@ -607,53 +846,93 @@ int wubu_world_shell_schedule(const WuBuWorldModalityCfg *mcfg,
 
 double wubu_world_curvature_from_raw(double raw_alpha, double curvature_min)
 {
+    curvature_min = world_finite_or(curvature_min, 0.0);
     if (curvature_min < 0.0) curvature_min = 0.0;
+    if (!isfinite(raw_alpha)) return curvature_min;
     return curvature_min + world_softplus(raw_alpha);
 }
 
 double wubu_world_curvature_lr(double base_lr, const WuBuWorldModalityCfg *mcfg)
 {
     if (!mcfg) return base_lr;
-    return base_lr * mcfg->curvature_lr_scale;
+    double scale = world_finite_or(mcfg->curvature_lr_scale, 1.0);
+    return base_lr * scale;
 }
 
 double wubu_world_adaptive_beta(double raw, double beta_min, double beta_max)
 {
+    beta_min = world_finite_or(beta_min, 0.0);
+    beta_max = world_finite_or(beta_max, 1.0);
+    if (beta_max < beta_min) {
+        double swap = beta_min;
+        beta_min = beta_max;
+        beta_max = swap;
+    }
+    if (isnan(raw)) return 0.5 * (beta_min + beta_max);
     double sig = 1.0 / (1.0 + exp(-raw));
-    return beta_min + (beta_max - beta_min) * sig;
+    double beta = beta_min + (beta_max - beta_min) * sig;
+    if (!isfinite(beta)) return world_clamp(0.5 * (beta_min + beta_max),
+                                            beta_min, beta_max);
+    return world_clamp(beta, beta_min, beta_max);
 }
 
 void wubu_world_tangent_lift(double c, const double *vec, size_t dim,
                              double beta, double *out)
 {
-    if (!vec || !out || dim == 0) return;
-    double *scaled = (double *)malloc(dim * sizeof(double));
-    if (!scaled) {
+    if (!out || dim == 0) return;
+    if (!vec || !isfinite(c) || c < 0.0 || !isfinite(beta) ||
+        !world_vec_finite(vec, dim)) {
         memset(out, 0, dim * sizeof(double));
         return;
     }
+    double stack_buf[WORLD_STACK_DIM];
+    double *scaled = stack_buf;
+    if (dim > WORLD_STACK_DIM) {
+        scaled = world_scratch_alloc(dim);
+        if (!scaled) {
+            memset(out, 0, dim * sizeof(double));
+            return;
+        }
+    }
     for (size_t i = 0; i < dim; i++) scaled[i] = beta * vec[i];
     wubu_world_exp_zero(c, scaled, out, dim);
+    if (scaled != stack_buf) free(scaled);
+    if (!world_vec_finite(out, dim)) {
+        memset(out, 0, dim * sizeof(double));
+        return;
+    }
     wubu_world_project(c, WORLD_BALL_EPS, out, dim);
-    free(scaled);
 }
 
 void wubu_world_modality_lift(const WuBuWorldTree *tree, WuBuWorldModality mod,
                               const double *vec, double *out)
 {
-    if (!tree || !vec || !out) return;
+    if (!out || !tree || tree->parent_dim == 0) return;
+    if ((unsigned int)mod >= WUBU_WORLD_MAX_MODALITIES) {
+        memset(out, 0, tree->parent_dim * sizeof(double));
+        return;
+    }
     const WuBuWorldModalityBall *ball = world_find_ball(tree, mod);
-    if (!ball) return;
+    if (!ball || ball->dim == 0) {
+        memset(out, 0, tree->parent_dim * sizeof(double));
+        return;
+    }
+    if (!vec || !world_vec_finite(vec, ball->dim)) {
+        memset(out, 0, ball->dim * sizeof(double));
+        return;
+    }
+    double c = world_curvature_clamped(ball->cfg.curvature,
+                                       ball->cfg.curvature_min);
     double beta = wubu_world_adaptive_beta(ball->cfg.tangent_beta_raw,
                                            ball->cfg.tangent_beta_min,
                                            ball->cfg.tangent_beta_max);
-    wubu_world_tangent_lift(ball->cfg.curvature, vec, ball->dim, beta, out);
+    wubu_world_tangent_lift(c, vec, ball->dim, beta, out);
 }
 
 int wubu_world_tree_set_beta_raw(WuBuWorldTree *tree, WuBuWorldModality mod,
                                  double raw)
 {
-    if (!tree) return -1;
+    if (!tree || !isfinite(raw)) return -1;
     WuBuWorldModalityBall *ball =
         (WuBuWorldModalityBall *)world_find_ball(tree, mod);
     if (!ball) return -1;

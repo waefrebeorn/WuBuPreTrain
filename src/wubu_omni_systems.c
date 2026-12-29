@@ -10,6 +10,17 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#define WUBU_SYS_X86 1
+#include <immintrin.h>
+#define WUBU_SYS_TARGET_AVX2 __attribute__((target("avx2,fma")))
+#define WUBU_SYS_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,fma")))
+#else
+#define WUBU_SYS_X86 0
+#define WUBU_SYS_TARGET_AVX2
+#define WUBU_SYS_TARGET_AVX512
+#endif
+
 static const double kWuBuPi = 3.14159265358979323846264338327950288;
 
 static bool checked_mul_size(size_t a, size_t b, size_t *out)
@@ -1224,6 +1235,358 @@ int wubu_sys_contamination_check(const WuBuMediaFingerprint *train,
     return WUBU_SYS_OK;
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * OMNI-106/107/108 kernel shared infrastructure: runtime ISA dispatch,
+ * finite/norm guards, NHWC layout conversion helpers, and bounded counters.
+ * Every hot kernel keeps a scalar oracle and upgrades to AVX2 / AVX-512
+ * behind a runtime CPU probe so results stay independent of -march.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+enum {
+    WUBU_SYS_K_PATCHIFY  = 0,
+    WUBU_SYS_K_DEPTHWISE = 1,
+    WUBU_SYS_K_TUBELET   = 2,
+    WUBU_SYS_K_FFT       = 3,
+    WUBU_SYS_K_SLOTS     = 4
+};
+
+typedef struct {
+    uint64_t calls;
+    uint64_t errors;
+    uint64_t elements;
+    uint64_t simd_calls;
+} WuBuSysKernelCounters;
+
+static WuBuSysKernelCounters g_sys_kernel_counters[WUBU_SYS_K_SLOTS];
+
+/* Named deterministic saturation band + scale floor (no manifold constants). */
+static const float kWuBuSysKernelClamp = 1.0e30f;
+static const float kWuBuSysKernelEps   = 1.0e-12f;
+static const double kWuBuSysFftClamp   = 1.0e100;
+
+static int sys_isa_level(void)
+{
+    static int cached = 0;
+    int level = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (level != 0) {
+        return level;
+    }
+    level = 1;
+#if WUBU_SYS_X86
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+        level = 3;
+    } else if (__builtin_cpu_supports("avx2")) {
+        level = 2;
+    }
+#endif
+    __atomic_store_n(&cached, level, __ATOMIC_RELAXED);
+    return level;
+}
+
+static void sys_counter_record(uint32_t slot, uint64_t elements,
+                               uint64_t errors, bool simd)
+{
+    if (slot >= WUBU_SYS_K_SLOTS) {
+        return;
+    }
+    __atomic_fetch_add(&g_sys_kernel_counters[slot].calls, 1u,
+                       __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_sys_kernel_counters[slot].elements, elements,
+                       __ATOMIC_RELAXED);
+    if (errors != 0u) {
+        __atomic_fetch_add(&g_sys_kernel_counters[slot].errors, errors,
+                           __ATOMIC_RELAXED);
+    }
+    if (simd) {
+        __atomic_fetch_add(&g_sys_kernel_counters[slot].simd_calls, 1u,
+                           __ATOMIC_RELAXED);
+    }
+}
+
+static void sys_counter_reject(uint32_t slot)
+{
+    sys_counter_record(slot, 0u, 1u, false);
+}
+
+void wubu_sys_kernel_counters_reset(void)
+{
+    for (uint32_t s = 0u; s < WUBU_SYS_K_SLOTS; s++) {
+        __atomic_store_n(&g_sys_kernel_counters[s].calls, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sys_kernel_counters[s].errors, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sys_kernel_counters[s].elements, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sys_kernel_counters[s].simd_calls, 0u, __ATOMIC_RELAXED);
+    }
+}
+
+int wubu_sys_kernel_counters_snapshot(uint64_t *out, size_t n)
+{
+    if (out == NULL || n < (size_t)WUBU_SYS_K_SLOTS * 4u) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    for (uint32_t s = 0u; s < WUBU_SYS_K_SLOTS; s++) {
+        out[(size_t)s * 4u + 0u] =
+            __atomic_load_n(&g_sys_kernel_counters[s].calls, __ATOMIC_RELAXED);
+        out[(size_t)s * 4u + 1u] =
+            __atomic_load_n(&g_sys_kernel_counters[s].errors, __ATOMIC_RELAXED);
+        out[(size_t)s * 4u + 2u] =
+            __atomic_load_n(&g_sys_kernel_counters[s].elements, __ATOMIC_RELAXED);
+        out[(size_t)s * 4u + 3u] =
+            __atomic_load_n(&g_sys_kernel_counters[s].simd_calls, __ATOMIC_RELAXED);
+    }
+    return WUBU_SYS_OK;
+}
+
+static float sys_f32_finite(float v)
+{
+    if (v != v) {
+        return 0.0f;
+    }
+    if (v > kWuBuSysKernelClamp) {
+        return kWuBuSysKernelClamp;
+    }
+    if (v < -kWuBuSysKernelClamp) {
+        return -kWuBuSysKernelClamp;
+    }
+    return v;
+}
+
+static double sys_f64_finite(double v)
+{
+    if (v != v) {
+        return 0.0;
+    }
+    if (v > kWuBuSysFftClamp) {
+        return kWuBuSysFftClamp;
+    }
+    if (v < -kWuBuSysFftClamp) {
+        return -kWuBuSysFftClamp;
+    }
+    return v;
+}
+
+/* ── NHWC ↔ NCHW layout conversion helpers (batched, blocked) ─────────── */
+
+static int sys_layout_check(uint32_t channels, uint32_t height, uint32_t width,
+                            size_t *out_elems)
+{
+    if (channels == 0u || height == 0u || width == 0u) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    size_t plane = 0u;
+    size_t total = 0u;
+    if (!checked_mul_size((size_t)height, (size_t)width, &plane) ||
+        !checked_mul_size(plane, (size_t)channels, &total) ||
+        total > SIZE_MAX / sizeof(float)) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    *out_elems = total;
+    return WUBU_SYS_OK;
+}
+
+int wubu_sys_nhwc_to_nchw_f32(const float *in, uint32_t channels,
+                              uint32_t height, uint32_t width, float *out)
+{
+    size_t total = 0u;
+    int stat = sys_layout_check(channels, height, width, &total);
+    if (stat != WUBU_SYS_OK) {
+        return stat;
+    }
+    if (in == NULL || out == NULL) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    const size_t plane = (size_t)height * (size_t)width;
+    for (uint32_t c0 = 0u; c0 < channels; c0 += 16u) {
+        uint32_t c1 = c0 + 16u < channels ? c0 + 16u : channels;
+        for (uint32_t c = c0; c < c1; c++) {
+            float *dst = out + (size_t)c * plane;
+            for (size_t p = 0u; p < plane; p++) {
+                dst[p] = sys_f32_finite(in[p * channels + c]);
+            }
+        }
+    }
+    return WUBU_SYS_OK;
+}
+
+int wubu_sys_nchw_to_nhwc_f32(const float *in, uint32_t channels,
+                              uint32_t height, uint32_t width, float *out)
+{
+    size_t total = 0u;
+    int stat = sys_layout_check(channels, height, width, &total);
+    if (stat != WUBU_SYS_OK) {
+        return stat;
+    }
+    if (in == NULL || out == NULL) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    const size_t plane = (size_t)height * (size_t)width;
+    for (uint32_t c0 = 0u; c0 < channels; c0 += 16u) {
+        uint32_t c1 = c0 + 16u < channels ? c0 + 16u : channels;
+        for (size_t p = 0u; p < plane; p++) {
+            for (uint32_t c = c0; c < c1; c++) {
+                out[p * channels + c] = sys_f32_finite(in[(size_t)c * plane + p]);
+            }
+        }
+    }
+    return WUBU_SYS_OK;
+}
+
+int wubu_sys_nhwc_to_nchw_u8(const uint8_t *in, uint32_t channels,
+                             uint32_t height, uint32_t width, uint8_t *out)
+{
+    size_t total = 0u;
+    int stat = sys_layout_check(channels, height, width, &total);
+    if (stat != WUBU_SYS_OK) {
+        return stat;
+    }
+    if (in == NULL || out == NULL) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    const size_t plane = (size_t)height * (size_t)width;
+    for (uint32_t c0 = 0u; c0 < channels; c0 += 16u) {
+        uint32_t c1 = c0 + 16u < channels ? c0 + 16u : channels;
+        for (uint32_t c = c0; c < c1; c++) {
+            uint8_t *dst = out + (size_t)c * plane;
+            for (size_t p = 0u; p < plane; p++) {
+                dst[p] = in[p * channels + c];
+            }
+        }
+    }
+    return WUBU_SYS_OK;
+}
+
+int wubu_sys_nchw_to_nhwc_u8(const uint8_t *in, uint32_t channels,
+                             uint32_t height, uint32_t width, uint8_t *out)
+{
+    size_t total = 0u;
+    int stat = sys_layout_check(channels, height, width, &total);
+    if (stat != WUBU_SYS_OK) {
+        return stat;
+    }
+    if (in == NULL || out == NULL) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    const size_t plane = (size_t)height * (size_t)width;
+    for (uint32_t c0 = 0u; c0 < channels; c0 += 16u) {
+        uint32_t c1 = c0 + 16u < channels ? c0 + 16u : channels;
+        for (size_t p = 0u; p < plane; p++) {
+            for (uint32_t c = c0; c < c1; c++) {
+                out[p * channels + c] = in[(size_t)c * plane + p];
+            }
+        }
+    }
+    return WUBU_SYS_OK;
+}
+
+/* ── OMNI-106 patchify (SIMD row-conversion + NHWC native output) ─────── */
+
+static void sys_patchify_scalar(const uint8_t *rgb, uint32_t width,
+                                uint32_t ph, uint32_t pw, uint32_t ps,
+                                float inv, float *out)
+{
+    const size_t row_len = (size_t)ps * 3u;
+    const size_t patch_dim = row_len * ps;
+    const size_t src_stride = (size_t)width * 3u;
+    for (uint32_t py = 0u; py < ph; py++) {
+        for (uint32_t y = 0u; y < ps; y++) {
+            const uint8_t *src_row = rgb + (size_t)(py * ps + y) * src_stride;
+            size_t out_base = (size_t)py * pw * patch_dim +
+                              (size_t)y * row_len;
+            for (uint32_t px = 0u; px < pw; px++) {
+                const uint8_t *src = src_row + (size_t)px * row_len;
+                float *dst = out + out_base + (size_t)px * patch_dim;
+                for (size_t i = 0u; i < row_len; i++) {
+                    dst[i] = (float)src[i] * inv;
+                }
+            }
+        }
+    }
+}
+
+#if WUBU_SYS_X86
+static WUBU_SYS_TARGET_AVX2 void sys_patchify_avx2(
+    const uint8_t *rgb, uint32_t width, uint32_t ph, uint32_t pw, uint32_t ps,
+    float inv, float *out)
+{
+    const __m256 vscale = _mm256_set1_ps(inv);
+    const __m128 vscale4 = _mm256_castps256_ps128(vscale);
+    const size_t row_len = (size_t)ps * 3u;
+    const size_t patch_dim = row_len * ps;
+    const size_t src_stride = (size_t)width * 3u;
+    for (uint32_t py = 0u; py < ph; py++) {
+        for (uint32_t y = 0u; y < ps; y++) {
+            const uint8_t *src_row = rgb + (size_t)(py * ps + y) * src_stride;
+            size_t out_base = (size_t)py * pw * patch_dim +
+                              (size_t)y * row_len;
+            for (uint32_t px = 0u; px < pw; px++) {
+                const uint8_t *src = src_row + (size_t)px * row_len;
+                float *dst = out + out_base + (size_t)px * patch_dim;
+                size_t i = 0u;
+                for (; i + 8u <= row_len; i += 8u) {
+                    __m128i bytes = _mm_loadl_epi64(
+                        (const __m128i *)(const void *)(src + i));
+                    __m256 ivals = _mm256_cvtepi32_ps(
+                        _mm256_cvtepu8_epi32(bytes));
+                    _mm256_storeu_ps(dst + i, _mm256_mul_ps(ivals, vscale));
+                }
+                if (i + 4u <= row_len) {
+                    int raw = 0;
+                    memcpy(&raw, src + i, sizeof(raw));
+                    __m128i bytes = _mm_cvtsi32_si128(raw);
+                    __m128 ivals = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(bytes));
+                    _mm_storeu_ps(dst + i, _mm_mul_ps(ivals, vscale4));
+                    i += 4u;
+                }
+                for (; i < row_len; i++) {
+                    dst[i] = (float)src[i] * inv;
+                }
+            }
+        }
+    }
+}
+
+static WUBU_SYS_TARGET_AVX512 void sys_patchify_avx512(
+    const uint8_t *rgb, uint32_t width, uint32_t ph, uint32_t pw, uint32_t ps,
+    float inv, float *out)
+{
+    const __m512 vscale = _mm512_set1_ps(inv);
+    const __m128 vscale4 = _mm_set1_ps(inv);
+    const size_t row_len = (size_t)ps * 3u;
+    const size_t patch_dim = row_len * ps;
+    const size_t src_stride = (size_t)width * 3u;
+    for (uint32_t py = 0u; py < ph; py++) {
+        for (uint32_t y = 0u; y < ps; y++) {
+            const uint8_t *src_row = rgb + (size_t)(py * ps + y) * src_stride;
+            size_t out_base = (size_t)py * pw * patch_dim +
+                              (size_t)y * row_len;
+            for (uint32_t px = 0u; px < pw; px++) {
+                const uint8_t *src = src_row + (size_t)px * row_len;
+                float *dst = out + out_base + (size_t)px * patch_dim;
+                size_t i = 0u;
+                for (; i + 16u <= row_len; i += 16u) {
+                    __m128i bytes = _mm_loadu_si128(
+                        (const __m128i *)(const void *)(src + i));
+                    __m512 ivals = _mm512_cvtepi32_ps(
+                        _mm512_cvtepu8_epi32(bytes));
+                    _mm512_storeu_ps(dst + i, _mm512_mul_ps(ivals, vscale));
+                }
+                if (i + 4u <= row_len) {
+                    int raw = 0;
+                    memcpy(&raw, src + i, sizeof(raw));
+                    __m128i bytes = _mm_cvtsi32_si128(raw);
+                    __m128 ivals = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(bytes));
+                    _mm_storeu_ps(dst + i, _mm_mul_ps(ivals, vscale4));
+                    i += 4u;
+                }
+                for (; i < row_len; i++) {
+                    dst[i] = (float)src[i] * inv;
+                }
+            }
+        }
+    }
+}
+#endif
+
 int wubu_sys_kernel_patchify_rgb(const uint8_t *rgb, uint32_t height,
                                   uint32_t width,
                                   const WuBuPatchKernelCfg *cfg,
@@ -1232,8 +1595,11 @@ int wubu_sys_kernel_patchify_rgb(const uint8_t *rgb, uint32_t height,
 {
     if (rgb == NULL || cfg == NULL || patches_out == NULL ||
         n_patches_out == NULL || cfg->patch_size == 0u ||
-        !(cfg->normalize_scale > 0.0f) || height == 0u || width == 0u ||
-        height % cfg->patch_size != 0u || width % cfg->patch_size != 0u) {
+        height == 0u || width == 0u ||
+        height % cfg->patch_size != 0u || width % cfg->patch_size != 0u ||
+        !isfinite(cfg->normalize_scale) ||
+        cfg->normalize_scale < kWuBuSysKernelEps) {
+        sys_counter_reject(WUBU_SYS_K_PATCHIFY);
         return WUBU_SYS_ERR_INVALID;
     }
     uint32_t ph = height / cfg->patch_size;
@@ -1243,28 +1609,141 @@ int wubu_sys_kernel_patchify_rgb(const uint8_t *rgb, uint32_t height,
     if (!checked_mul_size(ph, pw, &n_patches) || n_patches > (size_t)UINT32_MAX ||
         !checked_mul_size(cfg->patch_size, cfg->patch_size, &patch_dim) ||
         !checked_mul_size(patch_dim, 3u, &patch_dim)) {
+        sys_counter_reject(WUBU_SYS_K_PATCHIFY);
         return WUBU_SYS_ERR_BOUNDS;
     }
     size_t needed = 0u;
     if (!checked_mul_size(n_patches, patch_dim, &needed) || needed > patch_cap) {
+        sys_counter_reject(WUBU_SYS_K_PATCHIFY);
         return WUBU_SYS_ERR_BOUNDS;
     }
     float inv = 1.0f / cfg->normalize_scale;
-    size_t out_idx = 0u;
-    for (uint32_t py = 0; py < ph; py++) {
-        for (uint32_t px = 0; px < pw; px++) {
-            for (uint32_t y = 0; y < cfg->patch_size; y++) {
-                for (uint32_t x = 0; x < cfg->patch_size; x++) {
-                    size_t src = ((size_t)(py * cfg->patch_size + y) * width +
-                                  (px * cfg->patch_size + x)) * 3u;
-                    patches_out[out_idx++] = (float)rgb[src + 0u] * inv;
-                    patches_out[out_idx++] = (float)rgb[src + 1u] * inv;
-                    patches_out[out_idx++] = (float)rgb[src + 2u] * inv;
+    if (!(inv > 0.0f) || !isfinite(inv)) {
+        sys_counter_reject(WUBU_SYS_K_PATCHIFY);
+        return WUBU_SYS_ERR_INVALID;
+    }
+    const int isa = sys_isa_level();
+#if WUBU_SYS_X86
+    if (isa >= 3) {
+        sys_patchify_avx512(rgb, width, ph, pw, cfg->patch_size, inv,
+                            patches_out);
+    } else if (isa >= 2) {
+        sys_patchify_avx2(rgb, width, ph, pw, cfg->patch_size, inv,
+                          patches_out);
+    } else
+#endif
+    {
+        sys_patchify_scalar(rgb, width, ph, pw, cfg->patch_size, inv,
+                            patches_out);
+    }
+    *n_patches_out = (uint32_t)n_patches;
+    sys_counter_record(WUBU_SYS_K_PATCHIFY, (uint64_t)needed, 0u, isa >= 2);
+    return WUBU_SYS_OK;
+}
+
+/* ── Compact int8 patchify variant with per-row scales (edge deployment) ─ */
+
+int wubu_sys_kernel_patchify_rgb_q8(const uint8_t *rgb, uint32_t height,
+                                     uint32_t width,
+                                     const WuBuPatchKernelCfg *cfg,
+                                     int8_t *patches_q8, float *row_scales,
+                                     size_t patch_cap,
+                                     uint32_t *n_patches_out)
+{
+    if (rgb == NULL || cfg == NULL || patches_q8 == NULL ||
+        row_scales == NULL || n_patches_out == NULL ||
+        cfg->patch_size == 0u || height == 0u || width == 0u ||
+        height % cfg->patch_size != 0u || width % cfg->patch_size != 0u ||
+        !isfinite(cfg->normalize_scale) ||
+        cfg->normalize_scale < kWuBuSysKernelEps) {
+        sys_counter_reject(WUBU_SYS_K_PATCHIFY);
+        return WUBU_SYS_ERR_INVALID;
+    }
+    uint32_t ph = height / cfg->patch_size;
+    uint32_t pw = width / cfg->patch_size;
+    size_t n_patches = 0u;
+    size_t patch_dim = 0u;
+    size_t needed = 0u;
+    if (!checked_mul_size(ph, pw, &n_patches) ||
+        n_patches > (size_t)UINT32_MAX ||
+        !checked_mul_size(cfg->patch_size, cfg->patch_size, &patch_dim) ||
+        !checked_mul_size(patch_dim, 3u, &patch_dim) ||
+        !checked_mul_size(n_patches, patch_dim, &needed)) {
+        sys_counter_reject(WUBU_SYS_K_PATCHIFY);
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    if (needed > patch_cap) {
+        sys_counter_reject(WUBU_SYS_K_PATCHIFY);
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    const size_t row_len = (size_t)cfg->patch_size * 3u;
+    const size_t src_stride = (size_t)width * 3u;
+    const float inv = 1.0f / cfg->normalize_scale;
+    size_t row_idx = 0u;
+    for (uint32_t py = 0u; py < ph; py++) {
+        for (uint32_t px = 0u; px < pw; px++) {
+            for (uint32_t y = 0u; y < cfg->patch_size; y++) {
+                const uint8_t *src = rgb +
+                    ((size_t)(py * cfg->patch_size + y) * src_stride +
+                     (size_t)px * row_len);
+                int8_t *dst = patches_q8 + row_idx * row_len;
+                float vmax = 0.0f;
+                for (size_t i = 0u; i < row_len; i++) {
+                    float v = (float)src[i] * inv;
+                    float a = fabsf(v);
+                    if (a > vmax) {
+                        vmax = a;
+                    }
                 }
+                float scale = vmax > 0.0f ? vmax / 127.0f : 1.0f;
+                row_scales[row_idx] = scale;
+                float inv_scale = 1.0f / scale;
+                for (size_t i = 0u; i < row_len; i++) {
+                    long q = lroundf(((float)src[i] * inv) * inv_scale);
+                    if (q < -127) {
+                        q = -127;
+                    }
+                    if (q > 127) {
+                        q = 127;
+                    }
+                    dst[i] = (int8_t)q;
+                }
+                row_idx++;
             }
         }
     }
     *n_patches_out = (uint32_t)n_patches;
+    sys_counter_record(WUBU_SYS_K_PATCHIFY, (uint64_t)needed, 0u, false);
+    return WUBU_SYS_OK;
+}
+
+int wubu_sys_kernel_patchify_dequant_q8(const int8_t *patches_q8,
+                                        const float *row_scales,
+                                        uint32_t height, uint32_t width,
+                                        uint32_t patch_size, float *out)
+{
+    if (patches_q8 == NULL || row_scales == NULL || out == NULL ||
+        height == 0u || width == 0u || patch_size == 0u ||
+        height % patch_size != 0u || width % patch_size != 0u) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    uint32_t ph = height / patch_size;
+    uint32_t pw = width / patch_size;
+    size_t row_len = (size_t)patch_size * 3u;
+    size_t n_rows = 0u;
+    if (!checked_mul_size(ph, pw, &n_rows) ||
+        !checked_mul_size(n_rows, patch_size, &n_rows)) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    for (size_t r = 0u; r < n_rows; r++) {
+        float scale = row_scales[r];
+        if (!isfinite(scale)) {
+            return WUBU_SYS_ERR_INVALID;
+        }
+        for (size_t i = 0u; i < row_len; i++) {
+            out[r * row_len + i] = (float)patches_q8[r * row_len + i] * scale;
+        }
+    }
     return WUBU_SYS_OK;
 }
 
@@ -1340,6 +1819,117 @@ int wubu_sys_kernel_pixel_unshuffle_rgb(const uint8_t *in, uint32_t height,
     return WUBU_SYS_OK;
 }
 
+/* Transpose channel-major depthwise weights into [k*k][channels] once per
+ * call so the inner SIMD loop streams contiguous channel blocks. */
+static void sys_dw_pack_weights(const float *weights, uint32_t k,
+                                uint32_t channels, float *wpack)
+{
+    const uint32_t kk = k * k;
+    for (uint32_t c = 0u; c < channels; c++) {
+        for (uint32_t t = 0u; t < kk; t++) {
+            wpack[(size_t)t * channels + c] =
+                weights[(size_t)c * kk + t];
+        }
+    }
+}
+
+static void sys_dw_row_scalar(const float *in, uint32_t height, uint32_t width,
+                              uint32_t channels, const float *wpack, uint32_t k,
+                              uint32_t stride, uint32_t padding, uint32_t oy,
+                              uint32_t out_w, float *out)
+{
+    for (uint32_t ox = 0u; ox < out_w; ox++) {
+        float *dst = out + (size_t)ox * channels;
+        for (uint32_t c = 0u; c < channels; c++) {
+            float acc = 0.0f;
+            for (uint32_t ky = 0u; ky < k; ky++) {
+                int64_t iy = (int64_t)oy * (int64_t)stride + (int64_t)ky -
+                             (int64_t)padding;
+                if (iy < 0 || iy >= (int64_t)height) {
+                    continue;
+                }
+                const float *in_row = in + (size_t)iy * width * channels;
+                const float *wrow = wpack + (size_t)ky * k * channels;
+                for (uint32_t kx = 0u; kx < k; kx++) {
+                    int64_t ix = (int64_t)ox * (int64_t)stride +
+                                 (int64_t)kx - (int64_t)padding;
+                    if (ix < 0 || ix >= (int64_t)width) {
+                        continue;
+                    }
+                    acc += in_row[(size_t)ix * channels + c] *
+                           wrow[(size_t)kx * channels + c];
+                }
+            }
+            dst[c] = sys_f32_finite(acc);
+        }
+    }
+}
+
+#if WUBU_SYS_X86
+static WUBU_SYS_TARGET_AVX2 void sys_dw_row_avx2(
+    const float *in, uint32_t height, uint32_t width, uint32_t channels,
+    const float *wpack, uint32_t k, uint32_t stride, uint32_t padding,
+    uint32_t oy, uint32_t out_w, float *out)
+{
+    const __m256 lo = _mm256_set1_ps(-kWuBuSysKernelClamp);
+    const __m256 hi = _mm256_set1_ps(kWuBuSysKernelClamp);
+    const __m256 zero = _mm256_setzero_ps();
+    for (uint32_t ox = 0u; ox < out_w; ox++) {
+        float *dst = out + (size_t)ox * channels;
+        uint32_t c0 = 0u;
+        for (; c0 + 8u <= channels; c0 += 8u) {
+            __m256 acc = zero;
+            for (uint32_t ky = 0u; ky < k; ky++) {
+                int64_t iy = (int64_t)oy * (int64_t)stride + (int64_t)ky -
+                             (int64_t)padding;
+                if (iy < 0 || iy >= (int64_t)height) {
+                    continue;
+                }
+                const float *in_row = in + (size_t)iy * width * channels;
+                const float *wrow = wpack + (size_t)ky * k * channels;
+                for (uint32_t kx = 0u; kx < k; kx++) {
+                    int64_t ix = (int64_t)ox * (int64_t)stride +
+                                 (int64_t)kx - (int64_t)padding;
+                    if (ix < 0 || ix >= (int64_t)width) {
+                        continue;
+                    }
+                    __m256 v = _mm256_loadu_ps(in_row + (size_t)ix * channels + c0);
+                    __m256 w = _mm256_loadu_ps(wrow + (size_t)kx * channels + c0);
+                    acc = _mm256_fmadd_ps(v, w, acc);
+                }
+            }
+            __m256 ord = _mm256_cmp_ps(acc, acc, _CMP_ORD_Q);
+            acc = _mm256_blendv_ps(zero, acc, ord);
+            acc = _mm256_max_ps(acc, lo);
+            acc = _mm256_min_ps(acc, hi);
+            _mm256_storeu_ps(dst + c0, acc);
+        }
+        for (; c0 < channels; c0++) {
+            float acc = 0.0f;
+            for (uint32_t ky = 0u; ky < k; ky++) {
+                int64_t iy = (int64_t)oy * (int64_t)stride + (int64_t)ky -
+                             (int64_t)padding;
+                if (iy < 0 || iy >= (int64_t)height) {
+                    continue;
+                }
+                const float *in_row = in + (size_t)iy * width * channels;
+                const float *wrow = wpack + (size_t)ky * k * channels;
+                for (uint32_t kx = 0u; kx < k; kx++) {
+                    int64_t ix = (int64_t)ox * (int64_t)stride +
+                                 (int64_t)kx - (int64_t)padding;
+                    if (ix < 0 || ix >= (int64_t)width) {
+                        continue;
+                    }
+                    acc += in_row[(size_t)ix * channels + c0] *
+                           wrow[(size_t)kx * channels + c0];
+                }
+            }
+            dst[c0] = sys_f32_finite(acc);
+        }
+    }
+}
+#endif
+
 int wubu_sys_kernel_depthwise_conv2d(const float *in, uint32_t height,
                                       uint32_t width, uint32_t channels,
                                       const float *weights,
@@ -1349,53 +1939,83 @@ int wubu_sys_kernel_depthwise_conv2d(const float *in, uint32_t height,
     if (in == NULL || weights == NULL || cfg == NULL || out == NULL ||
         height == 0u || width == 0u || channels == 0u ||
         cfg->kernel_size == 0u || cfg->stride == 0u) {
+        sys_counter_reject(WUBU_SYS_K_DEPTHWISE);
         return WUBU_SYS_ERR_INVALID;
     }
     uint64_t padded_h = (uint64_t)height + 2u * (uint64_t)cfg->padding;
     uint64_t padded_w = (uint64_t)width + 2u * (uint64_t)cfg->padding;
     if (padded_h < cfg->kernel_size || padded_w < cfg->kernel_size) {
+        sys_counter_reject(WUBU_SYS_K_DEPTHWISE);
         return WUBU_SYS_ERR_BOUNDS;
     }
     uint64_t out_h64 = (padded_h - cfg->kernel_size) / cfg->stride + 1u;
     uint64_t out_w64 = (padded_w - cfg->kernel_size) / cfg->stride + 1u;
     if (out_h64 == 0u || out_w64 == 0u ||
         out_h64 > (uint64_t)UINT32_MAX || out_w64 > (uint64_t)UINT32_MAX) {
+        sys_counter_reject(WUBU_SYS_K_DEPTHWISE);
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    size_t kk = 0u;
+    size_t w_elems = 0u;
+    size_t in_elems = 0u;
+    size_t out_elems = 0u;
+    if (!checked_mul_size(cfg->kernel_size, cfg->kernel_size, &kk) ||
+        !checked_mul_size(kk, channels, &w_elems) ||
+        !checked_mul_size((size_t)height, (size_t)width, &in_elems) ||
+        !checked_mul_size(in_elems, channels, &in_elems) ||
+        !checked_mul_size((size_t)out_h64, (size_t)out_w64, &out_elems) ||
+        !checked_mul_size(out_elems, channels, &out_elems) ||
+        w_elems > SIZE_MAX / sizeof(float) ||
+        in_elems > SIZE_MAX / sizeof(float) ||
+        out_elems > SIZE_MAX / sizeof(float)) {
+        sys_counter_reject(WUBU_SYS_K_DEPTHWISE);
         return WUBU_SYS_ERR_BOUNDS;
     }
     uint32_t out_h = (uint32_t)out_h64;
     uint32_t out_w = (uint32_t)out_w64;
     uint32_t k = cfg->kernel_size;
-    for (uint32_t y = 0; y < out_h; y++) {
-        for (uint32_t x = 0; x < out_w; x++) {
-            for (uint32_t c = 0; c < channels; c++) {
-                double sum = 0.0;
-                const float *wc = weights + (size_t)c * k * k;
-                for (uint32_t ky = 0; ky < k; ky++) {
-                    for (uint32_t kx = 0; kx < k; kx++) {
-                        int64_t iy = (int64_t)y * cfg->stride + ky -
-                                     (int64_t)cfg->padding;
-                        int64_t ix = (int64_t)x * cfg->stride + kx -
-                                     (int64_t)cfg->padding;
-                        if (iy >= 0 && iy < (int64_t)height &&
-                            ix >= 0 && ix < (int64_t)width) {
-                            size_t idx = ((size_t)iy * width + (size_t)ix) *
-                                             channels + c;
-                            sum += (double)in[idx] *
-                                   (double)wc[(size_t)ky * k + kx];
-                        }
-                    }
-                }
-                out[((size_t)y * out_w + x) * channels + c] = (float)sum;
-            }
-        }
+
+    float wstack[256];
+    float *wpack = w_elems <= 256u
+                       ? wstack
+                       : (float *)malloc(w_elems * sizeof(float));
+    if (wpack == NULL) {
+        sys_counter_reject(WUBU_SYS_K_DEPTHWISE);
+        return WUBU_SYS_ERR_NOMEM;
     }
+    sys_dw_pack_weights(weights, k, channels, wpack);
+
+    const int isa = sys_isa_level();
+    for (uint32_t oy = 0u; oy < out_h; oy++) {
+        float *out_row = out + (size_t)oy * out_w * channels;
+#if WUBU_SYS_X86
+        if (isa >= 2) {
+            sys_dw_row_avx2(in, height, width, channels, wpack, k,
+                            cfg->stride, cfg->padding, oy, out_w, out_row);
+            continue;
+        }
+#endif
+        sys_dw_row_scalar(in, height, width, channels, wpack, k,
+                          cfg->stride, cfg->padding, oy, out_w, out_row);
+    }
+    if (wpack != wstack) {
+        free(wpack);
+    }
+    sys_counter_record(WUBU_SYS_K_DEPTHWISE, (uint64_t)out_elems, 0u, isa >= 2);
     return WUBU_SYS_OK;
 }
 
 int wubu_sys_fft_radix2(double *re, double *im, size_t n, bool inverse)
 {
     if (re == NULL || im == NULL || n == 0u || (n & (n - 1u)) != 0u) {
+        sys_counter_reject(WUBU_SYS_K_FFT);
         return WUBU_SYS_ERR_INVALID;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        if (!isfinite(re[i]) || !isfinite(im[i])) {
+            sys_counter_reject(WUBU_SYS_K_FFT);
+            return WUBU_SYS_ERR_INVALID;
+        }
     }
     for (size_t i = 1u, j = 0u; i < n; i++) {
         size_t bit = n >> 1;
@@ -1439,11 +2059,16 @@ int wubu_sys_fft_radix2(double *re, double *im, size_t n, bool inverse)
     }
     if (inverse) {
         double inv_n = 1.0 / (double)n;
-        for (size_t i = 0; i < n; i++) {
+        for (size_t i = 0u; i < n; i++) {
             re[i] *= inv_n;
             im[i] *= inv_n;
         }
     }
+    for (size_t i = 0u; i < n; i++) {
+        re[i] = sys_f64_finite(re[i]);
+        im[i] = sys_f64_finite(im[i]);
+    }
+    sys_counter_record(WUBU_SYS_K_FFT, (uint64_t)n, 0u, false);
     return WUBU_SYS_OK;
 }
 
@@ -1535,6 +2160,78 @@ uint64_t wubu_sys_frame_sad_u8(const uint8_t *a, const uint8_t *b,
     return sad;
 }
 
+static void sys_tubelet_scalar(const float *video, uint32_t ti, uint32_t ty,
+                               uint32_t tx, uint32_t tube_t, uint32_t tube_h,
+                               uint32_t tube_w, uint32_t channels,
+                               uint32_t width, size_t frame_stride,
+                               float inv_denom, float *dst)
+{
+    for (uint32_t c = 0u; c < channels; c++) {
+        float acc = 0.0f;
+        for (uint32_t t = 0u; t < tube_t; t++) {
+            size_t fbase = (size_t)(ti * tube_t + t) * frame_stride;
+            for (uint32_t y = 0u; y < tube_h; y++) {
+                size_t row = fbase +
+                             (size_t)(ty * tube_h + y) * width * channels;
+                for (uint32_t x = 0u; x < tube_w; x++) {
+                    acc += video[row + (size_t)(tx * tube_w + x) * channels + c];
+                }
+            }
+        }
+        dst[c] = sys_f32_finite(acc * inv_denom);
+    }
+}
+
+#if WUBU_SYS_X86
+static WUBU_SYS_TARGET_AVX2 void sys_tubelet_avx2(
+    const float *video, uint32_t ti, uint32_t ty, uint32_t tx,
+    uint32_t tube_t, uint32_t tube_h, uint32_t tube_w, uint32_t channels,
+    uint32_t width, size_t frame_stride, float inv_denom, float *dst)
+{
+    const __m256 vden = _mm256_set1_ps(inv_denom);
+    const __m256 lo = _mm256_set1_ps(-kWuBuSysKernelClamp);
+    const __m256 hi = _mm256_set1_ps(kWuBuSysKernelClamp);
+    const __m256 zero = _mm256_setzero_ps();
+    uint32_t c0 = 0u;
+    for (; c0 + 8u <= channels; c0 += 8u) {
+        __m256 acc = zero;
+        for (uint32_t t = 0u; t < tube_t; t++) {
+            size_t fbase = (size_t)(ti * tube_t + t) * frame_stride;
+            for (uint32_t y = 0u; y < tube_h; y++) {
+                size_t row = fbase +
+                             (size_t)(ty * tube_h + y) * width * channels;
+                for (uint32_t x = 0u; x < tube_w; x++) {
+                    acc = _mm256_add_ps(
+                        acc, _mm256_loadu_ps(video + row +
+                                             (size_t)(tx * tube_w + x) *
+                                                 channels + c0));
+                }
+            }
+        }
+        acc = _mm256_mul_ps(acc, vden);
+        __m256 ord = _mm256_cmp_ps(acc, acc, _CMP_ORD_Q);
+        acc = _mm256_blendv_ps(zero, acc, ord);
+        acc = _mm256_max_ps(acc, lo);
+        acc = _mm256_min_ps(acc, hi);
+        _mm256_storeu_ps(dst + c0, acc);
+    }
+    for (; c0 < channels; c0++) {
+        float acc = 0.0f;
+        for (uint32_t t = 0u; t < tube_t; t++) {
+            size_t fbase = (size_t)(ti * tube_t + t) * frame_stride;
+            for (uint32_t y = 0u; y < tube_h; y++) {
+                size_t row = fbase +
+                             (size_t)(ty * tube_h + y) * width * channels;
+                for (uint32_t x = 0u; x < tube_w; x++) {
+                    acc += video[row + (size_t)(tx * tube_w + x) * channels + c0];
+                }
+            }
+        }
+        dst[c0] = sys_f32_finite(acc * inv_denom);
+    }
+}
+#endif
+
 int wubu_sys_tubelet_project_f32(const float *video, uint32_t n_frames,
                                   uint32_t height, uint32_t width,
                                   uint32_t channels, uint32_t tube_t,
@@ -1546,41 +2243,116 @@ int wubu_sys_tubelet_project_f32(const float *video, uint32_t n_frames,
         n_frames == 0u || height == 0u || width == 0u || channels == 0u ||
         tube_t == 0u || tube_h == 0u || tube_w == 0u ||
         n_frames < tube_t || height < tube_h || width < tube_w) {
+        sys_counter_reject(WUBU_SYS_K_TUBELET);
         return WUBU_SYS_ERR_INVALID;
+    }
+    size_t frame_stride = 0u;
+    size_t total = 0u;
+    if (!checked_mul_size((size_t)height, (size_t)width, &frame_stride) ||
+        !checked_mul_size(frame_stride, (size_t)channels, &frame_stride) ||
+        !checked_mul_size((size_t)n_frames, frame_stride, &total) ||
+        total > SIZE_MAX / sizeof(float)) {
+        sys_counter_reject(WUBU_SYS_K_TUBELET);
+        return WUBU_SYS_ERR_BOUNDS;
     }
     uint32_t nt = n_frames / tube_t;
     uint32_t ny = height / tube_h;
     uint32_t nx = width / tube_w;
     if ((uint64_t)nt * ny > UINT32_MAX / nx) {
+        sys_counter_reject(WUBU_SYS_K_TUBELET);
         return WUBU_SYS_ERR_BOUNDS;
     }
     uint32_t n_tubelets = nt * ny * nx;
+    if ((uint64_t)n_tubelets * channels > (uint64_t)SIZE_MAX / sizeof(float)) {
+        sys_counter_reject(WUBU_SYS_K_TUBELET);
+        return WUBU_SYS_ERR_BOUNDS;
+    }
     uint64_t denom = (uint64_t)tube_t * tube_h * tube_w;
-    uint32_t out_idx = 0u;
-    uint64_t frame_stride = (uint64_t)height * width * channels;
-    for (uint32_t ti = 0; ti < nt; ti++) {
-        for (uint32_t ty = 0; ty < ny; ty++) {
-            for (uint32_t tx = 0; tx < nx; tx++) {
-                for (uint32_t c = 0; c < channels; c++) {
-                    double sum = 0.0;
-                    for (uint32_t t = 0; t < tube_t; t++) {
-                        size_t frame_base = (size_t)(ti * tube_t + t) *
-                                                (size_t)frame_stride;
-                        for (uint32_t y = 0; y < tube_h; y++) {
-                            for (uint32_t x = 0; x < tube_w; x++) {
-                                size_t idx = frame_base +
-                                    ((size_t)(ty * tube_h + y) * width +
-                                     (tx * tube_w + x)) * channels + c;
-                                sum += (double)video[idx];
-                            }
-                        }
-                    }
-                    out_features[out_idx++] = (float)(sum / (double)denom);
+    float inv_denom = (float)(1.0 / (double)denom);
+    const int isa = sys_isa_level();
+    for (uint32_t ti = 0u; ti < nt; ti++) {
+        for (uint32_t ty = 0u; ty < ny; ty++) {
+            for (uint32_t tx = 0u; tx < nx; tx++) {
+                float *dst = out_features +
+                             (((size_t)ti * ny + ty) * nx + tx) * channels;
+#if WUBU_SYS_X86
+                if (isa >= 2) {
+                    sys_tubelet_avx2(video, ti, ty, tx, tube_t, tube_h,
+                                     tube_w, channels, width, frame_stride,
+                                     inv_denom, dst);
+                    continue;
                 }
+#endif
+                sys_tubelet_scalar(video, ti, ty, tx, tube_t, tube_h, tube_w,
+                                   channels, width, frame_stride, inv_denom,
+                                   dst);
             }
         }
     }
     *n_tubelets_out = n_tubelets;
+    sys_counter_record(WUBU_SYS_K_TUBELET,
+                       (uint64_t)n_tubelets * channels, 0u, isa >= 2);
+    return WUBU_SYS_OK;
+}
+
+/* ── CRC-protected self-describing kernel config checkpoint ───────────── */
+
+size_t wubu_sys_kernel_state_encode(const WuBuPatchKernelCfg *pcfg,
+                                    const WuBuDepthwiseConvCfg *dcfg,
+                                    uint8_t *buf, size_t buf_cap)
+{
+    if (pcfg == NULL || dcfg == NULL || buf == NULL || buf_cap < 32u) {
+        return 0u;
+    }
+    uint32_t scale_bits = 0u;
+    memcpy(&scale_bits, &pcfg->normalize_scale, sizeof(scale_bits));
+    buf[0] = 'W';
+    buf[1] = 'K';
+    buf[2] = 'C';
+    buf[3] = 'P';
+    put_u32le(buf + 4u, 1u);
+    put_u32le(buf + 8u, pcfg->patch_size);
+    put_u32le(buf + 12u, scale_bits);
+    put_u32le(buf + 16u, dcfg->kernel_size);
+    put_u32le(buf + 20u, dcfg->stride);
+    put_u32le(buf + 24u, dcfg->padding);
+    uint64_t h = wubu_sys_hash_bytes(buf, 28u, 1469598103934665603ULL);
+    put_u32le(buf + 28u, (uint32_t)(h ^ (h >> 32)));
+    return 32u;
+}
+
+int wubu_sys_kernel_state_decode(const uint8_t *buf, size_t len,
+                                 WuBuPatchKernelCfg *pcfg,
+                                 WuBuDepthwiseConvCfg *dcfg)
+{
+    if (buf == NULL || pcfg == NULL || dcfg == NULL || len < 32u) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    if (buf[0] != 'W' || buf[1] != 'K' || buf[2] != 'C' || buf[3] != 'P') {
+        return WUBU_SYS_ERR_CORRUPT;
+    }
+    uint64_t h = wubu_sys_hash_bytes(buf, 28u, 1469598103934665603ULL);
+    if (get_u32le(buf + 28u) != (uint32_t)(h ^ (h >> 32))) {
+        return WUBU_SYS_ERR_CORRUPT;
+    }
+    if (get_u32le(buf + 4u) != 1u) {
+        return WUBU_SYS_ERR_UNSUPPORTED;
+    }
+    WuBuPatchKernelCfg pc;
+    WuBuDepthwiseConvCfg dc;
+    pc.patch_size = get_u32le(buf + 8u);
+    uint32_t scale_bits = get_u32le(buf + 12u);
+    memcpy(&pc.normalize_scale, &scale_bits, sizeof(pc.normalize_scale));
+    dc.kernel_size = get_u32le(buf + 16u);
+    dc.stride = get_u32le(buf + 20u);
+    dc.padding = get_u32le(buf + 24u);
+    if (pc.patch_size == 0u || !isfinite(pc.normalize_scale) ||
+        pc.normalize_scale < kWuBuSysKernelEps || dc.kernel_size == 0u ||
+        dc.stride == 0u) {
+        return WUBU_SYS_ERR_CORRUPT;
+    }
+    *pcfg = pc;
+    *dcfg = dc;
     return WUBU_SYS_OK;
 }
 

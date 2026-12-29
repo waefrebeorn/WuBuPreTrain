@@ -1,13 +1,22 @@
 #include "wubu_space.h"
+#include "wubu_tiling.h"
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <limits.h>
+#include <float.h>
+#include <time.h>
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #include <immintrin.h>
 #endif
+
+static void wubu_space_maybe_run_self_test(void);
+static void wubu_space_telemetry_add(unsigned long long *slot, unsigned long long delta);
 
 int wubu_chain_init_golden(WuBuNestingChain *chain, const size_t *dims, size_t num_shells)
 {
@@ -1234,46 +1243,1070 @@ double wubu_orthogonality_error(const double *R, size_t d)
     return sqrt(err_sq);
 }
 
-/* ---------------- Learnable Curvature Reparameterization ---------------- */
+/* ------------------------------------------------------------------------- *
+ * Learnable curvature reparameterization + RAdam checkpointing (GAP-0171..80)
+ *
+ * Every tolerance/threshold used by the audited path lives in WuBuSpaceConfig.
+ * Inputs are sanitized (NaN/Inf clamped, c_min floored, alpha bounded) so the
+ * forward map, its exact inverse, and its derivative never emit NaN/Inf.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    double alpha_min;          /* lowest raw alpha (log-space curvature)    */
+    double alpha_max;          /* highest raw alpha                         */
+    double c_min_floor;        /* floor for the curvature baseline c_min    */
+    double c_max;              /* capacity ceiling for c_min/curvature      */
+    double c_floor;            /* minimum returned curvature (> 0)          */
+    double asym;               /* softplus asymptotic switch                */
+    double inv_asym;           /* inverse asymptotic switch                 */
+    double eps_floor;          /* denominator / epsilon floor               */
+    double norm_clamp;         /* max c*||x||^2 after projection (< 1)      */
+    double roundtrip_tol;      /* self-test roundtrip tolerance             */
+    double radam_beta1;
+    double radam_beta2;
+    double radam_eps;
+    size_t radam_max_dim;      /* capacity limit for optimizer state        */
+    int    radam_normalise_v;
+    int    radam_use_amsgrad;
+    int    radam_rectify;
+    size_t simd_min_batch;     /* minimum length for SIMD dispatch          */
+} WuBuSpaceConfig;
+
+typedef struct {
+    unsigned long long calls_curvature;
+    unsigned long long calls_inverse;
+    unsigned long long calls_radam_init;
+    unsigned long long calls_radam_step;
+    unsigned long long errors;
+    unsigned long long nonfinite_sanitized;
+    unsigned long long checkpoint_saves;
+    unsigned long long checkpoint_loads;
+    unsigned long long crc_rejects;
+    unsigned long long roundtrip_checks;
+    unsigned long long roundtrip_failures;
+    double             max_roundtrip_err;
+    double             elapsed_ns;
+} WuBuSpaceTelemetry;
+
+static WuBuSpaceTelemetry g_wubu_space_tele;
+static uint64_t g_wubu_space_tele_max_err_bits;
+static uint64_t g_wubu_space_tele_elapsed_ns;
+static size_t g_wubu_space_selftest_failures;
+
+static WuBuSpaceConfig g_wubu_space_cfg = {
+    -60.0, 60.0, 0.0, 1.0e6, 1.0e-30, 36.0, 700.0, 1.0e-12, 0.999,
+    1.0e-12, 0.9, 0.999, 1.0e-8, (size_t)1u << 24, 0, 0, 0, 64u
+};
+
+static void wubu_space_telemetry_add(unsigned long long *slot,
+                                     unsigned long long delta)
+{
+    (void)__atomic_fetch_add(slot, delta, __ATOMIC_RELAXED);
+}
+
+static void wubu_space_telemetry_max_err(double err)
+{
+    uint64_t old_bits = __atomic_load_n(&g_wubu_space_tele_max_err_bits,
+                                        __ATOMIC_RELAXED);
+    uint64_t new_bits;
+    for (;;) {
+        double old_val;
+        memcpy(&old_val, &old_bits, sizeof(old_val));
+        if (!(err > old_val)) return;
+        memcpy(&new_bits, &err, sizeof(new_bits));
+        if (__atomic_compare_exchange_n(&g_wubu_space_tele_max_err_bits,
+                                        &old_bits, new_bits, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+static double wubu_space_now_ns(void)
+{
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (double)ts.tv_sec * 1.0e9 + (double)ts.tv_nsec;
+#endif
+    return 0.0;
+}
+
+const WuBuSpaceConfig *wubu_space_config_get(void)
+{
+    return &g_wubu_space_cfg;
+}
+
+WuBuSpaceConfig wubu_space_config_default(void)
+{
+    WuBuSpaceConfig c = {
+        -60.0, 60.0, 0.0, 1.0e6, 1.0e-30, 36.0, 700.0, 1.0e-12, 0.999,
+        1.0e-12, 0.9, 0.999, 1.0e-8, (size_t)1u << 24, 0, 0, 0, 64u
+    };
+    return c;
+}
+
+int wubu_space_config_validate(const WuBuSpaceConfig *cfg)
+{
+    if (!cfg) return -1;
+    if (!isfinite(cfg->alpha_min) || !isfinite(cfg->alpha_max) ||
+        !(cfg->alpha_min < cfg->alpha_max)) return -1;
+    if (!isfinite(cfg->c_min_floor) || cfg->c_min_floor < 0.0) return -1;
+    if (!isfinite(cfg->c_max) || !(cfg->c_max > cfg->c_min_floor)) return -1;
+    if (!isfinite(cfg->c_floor) || !(cfg->c_floor > 0.0)) return -1;
+    if (!isfinite(cfg->asym) || !(cfg->asym > 0.0)) return -1;
+    if (!isfinite(cfg->inv_asym) || !(cfg->inv_asym > cfg->asym)) return -1;
+    if (!isfinite(cfg->eps_floor) || !(cfg->eps_floor > 0.0)) return -1;
+    if (!isfinite(cfg->norm_clamp) || !(cfg->norm_clamp > 0.0) ||
+        !(cfg->norm_clamp < 1.0)) return -1;
+    if (!isfinite(cfg->roundtrip_tol) || !(cfg->roundtrip_tol > 0.0)) return -1;
+    if (!isfinite(cfg->radam_beta1) || !(cfg->radam_beta1 > 0.0) ||
+        !(cfg->radam_beta1 < 1.0)) return -1;
+    if (!isfinite(cfg->radam_beta2) || !(cfg->radam_beta2 > 0.0) ||
+        !(cfg->radam_beta2 < 1.0)) return -1;
+    if (!isfinite(cfg->radam_eps) || !(cfg->radam_eps > 0.0)) return -1;
+    if (cfg->radam_max_dim == 0u) return -1;
+    if (cfg->radam_normalise_v < 0 || cfg->radam_normalise_v > 1) return -1;
+    if (cfg->radam_use_amsgrad < 0 || cfg->radam_use_amsgrad > 1) return -1;
+    if (cfg->radam_rectify < 0 || cfg->radam_rectify > 1) return -1;
+    if (cfg->simd_min_batch == 0u) return -1;
+    return 0;
+}
+
+int wubu_space_config_set(const WuBuSpaceConfig *cfg)
+{
+    if (wubu_space_config_validate(cfg) != 0) return -1;
+    g_wubu_space_cfg = *cfg;
+    return 0;
+}
+
+/* CLI overrides: --curvature-alpha-min, --curvature-alpha-max,
+ * --curvature-cmin-floor, --curvature-cmax, --curvature-norm-clamp,
+ * --curvature-roundtrip-tol, --radam-beta1, --radam-beta2, --radam-eps,
+ * --radam-max-dim. */
+int wubu_space_config_parse_cli(WuBuSpaceConfig *cfg, int argc, char **argv,
+                                int *consumed)
+{
+    if (!cfg || argc <= 0 || !argv) return -1;
+    int n = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!arg) continue;
+        const char *val = NULL;
+        if (strncmp(arg, "--curvature-", 12) == 0 ||
+            strncmp(arg, "--radam-", 8) == 0) {
+            const char *eq = strchr(arg, '=');
+            if (eq) val = eq + 1;
+            else if (i + 1 < argc) val = argv[++i];
+            else return -2;
+        } else {
+            continue;
+        }
+        double *dp = NULL;
+        size_t *sp = NULL;
+        char *end = NULL;
+        if (strncmp(arg, "--curvature-alpha-min", 21) == 0) dp = &cfg->alpha_min;
+        else if (strncmp(arg, "--curvature-alpha-max", 21) == 0) dp = &cfg->alpha_max;
+        else if (strncmp(arg, "--curvature-cmin-floor", 22) == 0) dp = &cfg->c_min_floor;
+        else if (strncmp(arg, "--curvature-cmax", 16) == 0) dp = &cfg->c_max;
+        else if (strncmp(arg, "--curvature-norm-clamp", 22) == 0) dp = &cfg->norm_clamp;
+        else if (strncmp(arg, "--curvature-roundtrip-tol", 25) == 0) dp = &cfg->roundtrip_tol;
+        else if (strncmp(arg, "--radam-beta1", 13) == 0) dp = &cfg->radam_beta1;
+        else if (strncmp(arg, "--radam-beta2", 13) == 0) dp = &cfg->radam_beta2;
+        else if (strncmp(arg, "--radam-eps", 11) == 0) dp = &cfg->radam_eps;
+        else if (strncmp(arg, "--radam-max-dim", 15) == 0) sp = &cfg->radam_max_dim;
+        else return -3;
+        if (dp) {
+            double v = strtod(val, &end);
+            if (!end || *end != '\0' || !isfinite(v)) return -4;
+            *dp = v;
+        } else {
+            unsigned long long v = strtoull(val, &end, 10);
+            if (!end || *end != '\0' || v == 0ULL) return -4;
+            *sp = (size_t)v;
+        }
+        n++;
+    }
+    if (wubu_space_config_validate(cfg) != 0) return -5;
+    if (consumed) *consumed = n;
+    return 0;
+}
+
+void wubu_space_telemetry_snapshot(WuBuSpaceTelemetry *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->calls_curvature = __atomic_load_n(&g_wubu_space_tele.calls_curvature, __ATOMIC_RELAXED);
+    out->calls_inverse = __atomic_load_n(&g_wubu_space_tele.calls_inverse, __ATOMIC_RELAXED);
+    out->calls_radam_init = __atomic_load_n(&g_wubu_space_tele.calls_radam_init, __ATOMIC_RELAXED);
+    out->calls_radam_step = __atomic_load_n(&g_wubu_space_tele.calls_radam_step, __ATOMIC_RELAXED);
+    out->errors = __atomic_load_n(&g_wubu_space_tele.errors, __ATOMIC_RELAXED);
+    out->nonfinite_sanitized = __atomic_load_n(&g_wubu_space_tele.nonfinite_sanitized, __ATOMIC_RELAXED);
+    out->checkpoint_saves = __atomic_load_n(&g_wubu_space_tele.checkpoint_saves, __ATOMIC_RELAXED);
+    out->checkpoint_loads = __atomic_load_n(&g_wubu_space_tele.checkpoint_loads, __ATOMIC_RELAXED);
+    out->crc_rejects = __atomic_load_n(&g_wubu_space_tele.crc_rejects, __ATOMIC_RELAXED);
+    out->roundtrip_checks = __atomic_load_n(&g_wubu_space_tele.roundtrip_checks, __ATOMIC_RELAXED);
+    out->roundtrip_failures = __atomic_load_n(&g_wubu_space_tele.roundtrip_failures, __ATOMIC_RELAXED);
+    uint64_t bits = __atomic_load_n(&g_wubu_space_tele_max_err_bits, __ATOMIC_RELAXED);
+    memcpy(&out->max_roundtrip_err, &bits, sizeof(out->max_roundtrip_err));
+    out->elapsed_ns = (double)__atomic_load_n(&g_wubu_space_tele_elapsed_ns, __ATOMIC_RELAXED);
+}
+
+void wubu_space_telemetry_reset(void)
+{
+    memset(&g_wubu_space_tele, 0, sizeof(g_wubu_space_tele));
+    __atomic_store_n(&g_wubu_space_tele_max_err_bits, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wubu_space_tele_elapsed_ns, 0ULL, __ATOMIC_RELAXED);
+}
+
+int wubu_space_telemetry_jsonl(char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) return -1;
+    WuBuSpaceTelemetry t;
+    wubu_space_telemetry_snapshot(&t);
+    int n = snprintf(buf, cap,
+        "{\"event\":\"wubu_space_curvature\",\"calls\":%llu,"
+        "\"inverse_calls\":%llu,\"radam_init_calls\":%llu,"
+        "\"radam_step_calls\":%llu,\"errors\":%llu,"
+        "\"nonfinite_sanitized\":%llu,\"checkpoint_saves\":%llu,"
+        "\"checkpoint_loads\":%llu,\"crc_rejects\":%llu,"
+        "\"roundtrip_checks\":%llu,\"roundtrip_failures\":%llu,"
+        "\"max_roundtrip_err\":%.17g,\"elapsed_ns\":%.17g}\n",
+        t.calls_curvature, t.calls_inverse, t.calls_radam_init,
+        t.calls_radam_step, t.errors, t.nonfinite_sanitized,
+        t.checkpoint_saves, t.checkpoint_loads, t.crc_rejects,
+        t.roundtrip_checks, t.roundtrip_failures, t.max_roundtrip_err,
+        t.elapsed_ns);
+    if (n < 0 || (size_t)n >= cap) return -2;
+    return n;
+}
+
+static double wubu_curv_clamp_alpha(double alpha, const WuBuSpaceConfig *cfg,
+                                    int *sanitized)
+{
+    if (isnan(alpha)) {
+        if (sanitized) *sanitized = 1;
+        return 0.0;
+    }
+    if (alpha < cfg->alpha_min) {
+        if (sanitized) *sanitized = 1;
+        return cfg->alpha_min;
+    }
+    if (alpha > cfg->alpha_max) {
+        if (sanitized) *sanitized = 1;
+        return cfg->alpha_max;
+    }
+    return alpha;
+}
+
+static double wubu_curv_sanitize_cmin(double c_min, const WuBuSpaceConfig *cfg,
+                                      int *sanitized)
+{
+    if (isnan(c_min) || c_min < cfg->c_min_floor) {
+        if (sanitized) *sanitized = 1;
+        return cfg->c_min_floor;
+    }
+    if (c_min > cfg->c_max) {
+        if (sanitized) *sanitized = 1;
+        return cfg->c_max;
+    }
+    return c_min;
+}
+
+static double wubu_softplus_unit(double alpha, const WuBuSpaceConfig *cfg)
+{
+    if (isnan(alpha)) return 0.0;
+    if (alpha < cfg->alpha_min) alpha = cfg->alpha_min;
+    if (alpha > cfg->alpha_max) alpha = cfg->alpha_max;
+    if (alpha > cfg->asym) return alpha;
+    double sp;
+    if (alpha < -cfg->asym) {
+        sp = exp(alpha);
+    } else if (alpha >= 0.0) {
+        sp = alpha + log1p(exp(-alpha));
+    } else {
+        sp = log1p(exp(alpha));
+    }
+    if (!isfinite(sp) || sp < cfg->c_floor) sp = cfg->c_floor;
+    return sp;
+}
+
+static double wubu_softplus_inverse_unit(double y, const WuBuSpaceConfig *cfg)
+{
+    if (isnan(y) || !(y > 0.0)) return cfg->alpha_min;
+    double r;
+    if (y > cfg->inv_asym) r = y - exp(-y);
+    else r = log(expm1(y));
+    if (!isfinite(r)) return cfg->alpha_min;
+    if (r < cfg->alpha_min) r = cfg->alpha_min;
+    if (r > cfg->alpha_max) r = cfg->alpha_max;
+    return r;
+}
 
 double wubu_curvature_from_raw(double alpha, double c_min)
 {
-    double sp = (alpha > 20.0) ? alpha : ((alpha < -20.0) ? exp(alpha) : log1p(exp(alpha)));
-    return sp + c_min;
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    int sanitized = 0;
+    double a = wubu_curv_clamp_alpha(alpha, cfg, &sanitized);
+    double cm = wubu_curv_sanitize_cmin(c_min, cfg, &sanitized);
+    double c = wubu_softplus_unit(a, cfg) + cm;
+    if (!isfinite(c) || c < cfg->c_floor) {
+        c = (cm > cfg->c_floor) ? cm : cfg->c_floor;
+        sanitized = 1;
+    }
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_curvature, 1u);
+    if (sanitized) wubu_space_telemetry_add(&g_wubu_space_tele.nonfinite_sanitized, 1u);
+    return c;
 }
 
 double wubu_curvature_d_raw(double alpha)
 {
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    if (isnan(alpha)) return 0.0;
+    if (alpha <= cfg->alpha_min) return 0.0;
+    if (alpha >= cfg->alpha_max) return 1.0;
+    double s;
     if (alpha >= 0.0) {
         double ez = exp(-alpha);
-        return 1.0 / (1.0 + ez);
+        s = 1.0 / (1.0 + ez);
+    } else {
+        double ez = exp(alpha);
+        s = ez / (1.0 + ez);
     }
-    double ez = exp(alpha);
-    return ez / (1.0 + ez);
+    if (!isfinite(s)) s = (alpha > 0.0) ? 1.0 : 0.0;
+    if (s < 0.0) s = 0.0;
+    if (s > 1.0) s = 1.0;
+    return s;
 }
 
 double wubu_raw_from_curvature(double c, double c_min)
 {
-    double y = c - c_min;
-    if (y < 1e-6) y = 1e-6;
-    if (y > 20.0) return y;
-    return log(expm1(y));
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    int sanitized = 0;
+    double cm = wubu_curv_sanitize_cmin(c_min, cfg, &sanitized);
+    double cc = c;
+    if (isnan(cc)) {
+        sanitized = 1;
+        cc = cm + cfg->c_floor;
+    } else if (cc < cm + cfg->c_floor) {
+        if (cc < 0.0) sanitized = 1;
+        cc = cm + cfg->c_floor;
+    }
+    double y = cc - cm;
+    if (!isfinite(y)) {
+        sanitized = 1;
+        y = cfg->alpha_max;
+    }
+    double alpha = wubu_softplus_inverse_unit(y, cfg);
+    if (!isfinite(alpha)) {
+        sanitized = 1;
+        alpha = cfg->alpha_min;
+    }
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_inverse, 1u);
+    if (sanitized) wubu_space_telemetry_add(&g_wubu_space_tele.nonfinite_sanitized, 1u);
+    return alpha;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Runtime ISA-dispatched batch curvature kernels (AVX-512F / AVX2+FMA) with
+ * a scalar oracle.  Operands are packed into a 64-byte-aligned tile before
+ * each kernel pass; callers may supply bounded scratch to avoid per-call
+ * allocation.
+ * ------------------------------------------------------------------------- */
+
+#define WUBU_CURV_TILE 256u
+
+size_t wubu_curvature_batch_scratch_bytes(size_t n)
+{
+    (void)n;
+    return 2u * (size_t)WUBU_CURV_TILE * sizeof(double);
+}
+
+static void wubu_curv_fwd_scalar_range(const double *alpha, double c_min,
+                                       double *out, size_t n)
+{
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    double cm = wubu_curv_sanitize_cmin(c_min, cfg, NULL);
+    for (size_t i = 0; i < n; i++) {
+        int s = 0;
+        double a = wubu_curv_clamp_alpha(alpha[i], cfg, &s);
+        double c = wubu_softplus_unit(a, cfg) + cm;
+        if (!isfinite(c) || c < cfg->c_floor) c = cm + cfg->c_floor;
+        out[i] = c;
+    }
+}
+
+static void wubu_curv_inv_scalar_range(const double *c, double c_min,
+                                       double *out, size_t n)
+{
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    double cm = wubu_curv_sanitize_cmin(c_min, cfg, NULL);
+    for (size_t i = 0; i < n; i++) {
+        double cc = c[i];
+        if (isnan(cc)) cc = cm + cfg->c_floor;
+        double y = cc - cm;
+        if (!isfinite(y) || !(y > 0.0)) {
+            out[i] = cfg->alpha_min;
+            continue;
+        }
+        out[i] = wubu_softplus_inverse_unit(y, cfg);
+    }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+#define WUBU_SPACE_TARGET_AVX2   __attribute__((target("avx2,fma")))
+#define WUBU_SPACE_TARGET_AVX512 __attribute__((target("avx512f")))
+#define WUBU_SPACE_SIMD_X86 1
+typedef double wubu_v4d __attribute__((vector_size(32)));
+typedef long long wubu_v4i __attribute__((vector_size(32)));
+typedef unsigned long long wubu_v4u __attribute__((vector_size(32)));
+typedef double wubu_v8d __attribute__((vector_size(64)));
+typedef long long wubu_v8i __attribute__((vector_size(64)));
+typedef unsigned long long wubu_v8u __attribute__((vector_size(64)));
+
+#define WUBU_DEFINE_VMATH(S, VT, UT, IT, ATTR)                                     \
+static ATTR VT wubu_vblend_##S(IT mask, VT a, VT b)                                \
+{                                                                                  \
+    UT m, au, bu, ru;                                                              \
+    memcpy(&m, &mask, sizeof(m));                                                  \
+    memcpy(&au, &a, sizeof(au));                                                   \
+    memcpy(&bu, &b, sizeof(bu));                                                   \
+    ru = (au & m) | (bu & ~m);                                                     \
+    VT r;                                                                          \
+    memcpy(&r, &ru, sizeof(r));                                                    \
+    return r;                                                                      \
+}                                                                                  \
+static ATTR VT wubu_vlog_##S(VT x)                                                 \
+{                                                                                  \
+    UT bits;                                                                       \
+    memcpy(&bits, &x, sizeof(bits));                                               \
+    IT e = (IT)((bits >> 52) - 1023ULL);                                           \
+    UT mant = (bits & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;              \
+    VT m;                                                                          \
+    memcpy(&m, &mant, sizeof(m));                                                  \
+    IT hi = (IT)(m > 1.4142135623730951);                                          \
+    m = wubu_vblend_##S(hi, m * 0.5, m);                                           \
+    e = e - hi;                                                                    \
+    VT u = (m - 1.0) / (m + 1.0);                                                  \
+    VT u2 = u * u;                                                                 \
+    VT p = u2 * 0.0 + 1.0 / 15.0;                                                  \
+    p = p * u2 + 1.0 / 13.0;                                                       \
+    p = p * u2 + 1.0 / 11.0;                                                       \
+    p = p * u2 + 1.0 / 9.0;                                                        \
+    p = p * u2 + 1.0 / 7.0;                                                        \
+    p = p * u2 + 1.0 / 5.0;                                                        \
+    p = p * u2 + 1.0 / 3.0;                                                        \
+    p = p * u2 + 1.0;                                                              \
+    VT logm = 2.0 * u * p;                                                         \
+    VT ef = __builtin_convertvector(e, VT);                                        \
+    return ef * 0.693147180369123816490 +                                            \
+           ef * 1.90821492927058770002e-10 + logm;                                 \
+}                                                                                  \
+static ATTR VT wubu_vexp_##S(VT x)                                                 \
+{                                                                                  \
+    VT kd = x * 1.4426950408889634 + 6755399441055744.0 - 6755399441055744.0;      \
+    IT k = __builtin_convertvector(kd, IT);                                        \
+    VT r = x - kd * 0.693147180369123816490 -                                      \
+           kd * 1.90821492927058770002e-10;                                        \
+    VT p = r * 0.0 + 1.0 / 6227020800.0;                                           \
+    p = p * r + 1.0 / 479001600.0;                                                 \
+    p = p * r + 1.0 / 39916800.0;                                                  \
+    p = p * r + 1.0 / 3628800.0;                                                   \
+    p = p * r + 1.0 / 362880.0;                                                    \
+    p = p * r + 1.0 / 40320.0;                                                     \
+    p = p * r + 1.0 / 5040.0;                                                      \
+    p = p * r + 1.0 / 720.0;                                                       \
+    p = p * r + 1.0 / 120.0;                                                       \
+    p = p * r + 1.0 / 24.0;                                                        \
+    p = p * r + 1.0 / 6.0;                                                         \
+    p = p * r + 0.5;                                                               \
+    p = p * r + 1.0;                                                               \
+    p = p * r + 1.0;                                                               \
+    UT sb = ((UT)(k + 1023)) << 52;                                                \
+    VT sc;                                                                         \
+    memcpy(&sc, &sb, sizeof(sc));                                                  \
+    return p * sc;                                                                 \
+}                                                                                  \
+static ATTR VT wubu_vlog1p_##S(VT x)                                               \
+{                                                                                  \
+    IT small = (IT)(x < 1.0e-4);                                                   \
+    VT series = x * (1.0 - x * (0.5 - x * (1.0 / 3.0 - x * 0.25)));                \
+    VT big = wubu_vlog_##S(1.0 + x);                                               \
+    return wubu_vblend_##S(small, series, big);                                    \
+}                                                                                  \
+static ATTR VT wubu_vexpm1_##S(VT y)                                               \
+{                                                                                  \
+    IT small = (IT)(y < 0.5);                                                      \
+    VT series = y * (1.0 + y * (0.5 + y * (1.0 / 6.0 +                           \
+        y * (1.0 / 24.0 + y * (1.0 / 120.0 + y * (1.0 / 720.0 +                   \
+        y * (1.0 / 5040.0 + y * (1.0 / 40320.0 + y * (1.0 / 362880.0 +            \
+        y * (1.0 / 3628800.0 + y * (1.0 / 39916800.0 + y * (1.0 / 479001600.0 +   \
+        y * (1.0 / 6227020800.0)))))))))))));                                     \
+    VT big = wubu_vexp_##S(y) - 1.0;                                               \
+    return wubu_vblend_##S(small, series, big);                                    \
+}                                                                                  \
+static ATTR void wubu_curv_fwd_kernel_##S(const double *alpha, double c_min,       \
+                                          double *out, size_t n)                   \
+{                                                                                  \
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();                          \
+    double lo = cfg->alpha_min, hi = cfg->alpha_max;                               \
+    size_t i = 0;                                                                  \
+    for (; i + (size_t)(sizeof(VT) / sizeof(double)) <= n;                         \
+         i += (size_t)(sizeof(VT) / sizeof(double))) {                             \
+        VT a;                                                                      \
+        memcpy(&a, alpha + i, sizeof(a));                                          \
+        VT z = a * 0.0;                                                            \
+        a = wubu_vblend_##S((IT)(a != a), z, a);                                   \
+        a = wubu_vblend_##S((IT)(a < lo), z + lo, a);                              \
+        a = wubu_vblend_##S((IT)(a > hi), z + hi, a);                              \
+        VT epos = wubu_vexp_##S(a);                                                \
+        VT eneg = wubu_vexp_##S(a * -1.0);                                         \
+        VT sp_pos = a + wubu_vlog1p_##S(eneg);                                     \
+        VT sp_neg = wubu_vlog1p_##S(epos);                                         \
+        VT sp = wubu_vblend_##S((IT)(a >= 0.0), sp_pos, sp_neg);                   \
+        sp = wubu_vblend_##S((IT)(sp < cfg->c_floor), z + cfg->c_floor, sp);       \
+        sp = sp + c_min;                                                           \
+        memcpy(out + i, &sp, sizeof(sp));                                          \
+    }                                                                              \
+    if (i < n) wubu_curv_fwd_scalar_range(alpha + i, c_min, out + i, n - i);       \
+}                                                                                  \
+static ATTR void wubu_curv_inv_kernel_##S(const double *c, double c_min,           \
+                                          double *out, size_t n)                   \
+{                                                                                  \
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();                          \
+    double lo = cfg->alpha_min, hi = cfg->alpha_max;                               \
+    double ymin = wubu_softplus_unit(lo, cfg);                                     \
+    double ymax = wubu_softplus_unit(hi, cfg);                                     \
+    size_t i = 0;                                                                  \
+    for (; i + (size_t)(sizeof(VT) / sizeof(double)) <= n;                         \
+         i += (size_t)(sizeof(VT) / sizeof(double))) {                             \
+        VT cv;                                                                     \
+        memcpy(&cv, c + i, sizeof(cv));                                            \
+        VT y = cv - c_min;                                                         \
+        VT z = y * 0.0;                                                            \
+        y = wubu_vblend_##S((IT)(y != y), z + ymin, y);                            \
+        y = wubu_vblend_##S((IT)(y < ymin), z + ymin, y);                          \
+        y = wubu_vblend_##S((IT)(y > ymax), z + ymax, y);                          \
+        VT em1 = wubu_vexpm1_##S(y);                                               \
+        VT lg = wubu_vlog_##S(em1);                                                \
+        lg = wubu_vblend_##S((IT)(lg < lo), z + lo, lg);                           \
+        lg = wubu_vblend_##S((IT)(lg > hi), z + hi, lg);                           \
+        memcpy(out + i, &lg, sizeof(lg));                                          \
+    }                                                                              \
+    if (i < n) wubu_curv_inv_scalar_range(c + i, c_min, out + i, n - i);           \
+}
+
+WUBU_DEFINE_VMATH(v4, wubu_v4d, wubu_v4u, wubu_v4i, WUBU_SPACE_TARGET_AVX2)
+WUBU_DEFINE_VMATH(v8, wubu_v8d, wubu_v8u, wubu_v8i, WUBU_SPACE_TARGET_AVX512)
+
+static int wubu_space_isa_cached(void)
+{
+    static int isa = -1;
+    int cur = __atomic_load_n(&isa, __ATOMIC_ACQUIRE);
+    if (cur >= 0) return cur;
+    int det = 0;
+    WuBuSimdCaps caps = wubu_simd_detect();
+    if (caps.has_avx512f && caps.xcr0_avx512) det = 2;
+    else if (caps.has_avx2 && caps.has_fma && caps.xcr0_avx) det = 1;
+    __atomic_store_n(&isa, det, __ATOMIC_RELEASE);
+    return det;
+}
+#endif
+
+static void wubu_curv_fwd_tile_dispatch(const double *alpha, double c_min,
+                                        double *out, size_t n)
+{
+#if defined(WUBU_SPACE_SIMD_X86)
+    switch (wubu_space_isa_cached()) {
+    case 2:
+        wubu_curv_fwd_kernel_v8(alpha, c_min, out, n);
+        return;
+    case 1:
+        wubu_curv_fwd_kernel_v4(alpha, c_min, out, n);
+        return;
+    default:
+        break;
+    }
+#endif
+    wubu_curv_fwd_scalar_range(alpha, c_min, out, n);
+}
+
+static void wubu_curv_inv_tile_dispatch(const double *c, double c_min,
+                                        double *out, size_t n)
+{
+#if defined(WUBU_SPACE_SIMD_X86)
+    switch (wubu_space_isa_cached()) {
+    case 2:
+        wubu_curv_inv_kernel_v8(c, c_min, out, n);
+        return;
+    case 1:
+        wubu_curv_inv_kernel_v4(c, c_min, out, n);
+        return;
+    default:
+        break;
+    }
+#endif
+    wubu_curv_inv_scalar_range(c, c_min, out, n);
+}
+
+static void wubu_curv_forward_tiled(const double *alpha, double c_min,
+                                    double *out, size_t n, void *scratch,
+                                    size_t scratch_bytes)
+{
+    size_t need = wubu_curvature_batch_scratch_bytes(n);
+    double *tile = NULL;
+    int owned = 0;
+    if (scratch && scratch_bytes >= need) {
+        tile = (double *)scratch;
+    } else {
+        tile = (double *)wubu_aligned_alloc(64u, need);
+        if (!tile) {
+            wubu_curv_fwd_scalar_range(alpha, c_min, out, n);
+            return;
+        }
+        owned = 1;
+    }
+    double *tile_in = tile;
+    double *tile_out = tile + WUBU_CURV_TILE;
+    size_t off = 0;
+    while (off < n) {
+        size_t len = n - off;
+        if (len > WUBU_CURV_TILE) len = WUBU_CURV_TILE;
+        memcpy(tile_in, alpha + off, len * sizeof(double));
+        wubu_curv_fwd_tile_dispatch(tile_in, c_min, tile_out, len);
+        memcpy(out + off, tile_out, len * sizeof(double));
+        off += len;
+    }
+    if (owned) wubu_aligned_free(tile);
+}
+
+static void wubu_curv_inverse_tiled(const double *c, double c_min,
+                                    double *out, size_t n, void *scratch,
+                                    size_t scratch_bytes)
+{
+    size_t need = wubu_curvature_batch_scratch_bytes(n);
+    double *tile = NULL;
+    int owned = 0;
+    if (scratch && scratch_bytes >= need) {
+        tile = (double *)scratch;
+    } else {
+        tile = (double *)wubu_aligned_alloc(64u, need);
+        if (!tile) {
+            wubu_curv_inv_scalar_range(c, c_min, out, n);
+            return;
+        }
+        owned = 1;
+    }
+    double *tile_in = tile;
+    double *tile_out = tile + WUBU_CURV_TILE;
+    size_t off = 0;
+    while (off < n) {
+        size_t len = n - off;
+        if (len > WUBU_CURV_TILE) len = WUBU_CURV_TILE;
+        memcpy(tile_in, c + off, len * sizeof(double));
+        wubu_curv_inv_tile_dispatch(tile_in, c_min, tile_out, len);
+        memcpy(out + off, tile_out, len * sizeof(double));
+        off += len;
+    }
+    if (owned) wubu_aligned_free(tile);
+}
+
+void wubu_curvature_from_raw_batch(const double *alpha, double c_min,
+                                   double *out, size_t n)
+{
+    if (!out) return;
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_curvature, (unsigned long long)n);
+    if (!alpha || n == 0u) return;
+    double t0 = wubu_space_now_ns();
+    wubu_curv_forward_tiled(alpha, c_min, out, n, NULL, 0u);
+    double dt = wubu_space_now_ns() - t0;
+    if (dt > 0.0)
+        (void)__atomic_fetch_add(&g_wubu_space_tele_elapsed_ns,
+                                 (uint64_t)dt, __ATOMIC_RELAXED);
+}
+
+void wubu_raw_from_curvature_batch(const double *c, double c_min,
+                                   double *out, size_t n)
+{
+    if (!out) return;
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_inverse, (unsigned long long)n);
+    if (!c || n == 0u) return;
+    double t0 = wubu_space_now_ns();
+    wubu_curv_inverse_tiled(c, c_min, out, n, NULL, 0u);
+    double dt = wubu_space_now_ns() - t0;
+    if (dt > 0.0)
+        (void)__atomic_fetch_add(&g_wubu_space_tele_elapsed_ns,
+                                 (uint64_t)dt, __ATOMIC_RELAXED);
+}
+
+int wubu_curvature_from_raw_batch_scratch(const double *alpha, double c_min,
+                                          double *out, size_t n,
+                                          void *scratch, size_t scratch_bytes)
+{
+    if (!out) return -1;
+    if (!alpha || n == 0u) return 0;
+    if (!scratch || scratch_bytes < wubu_curvature_batch_scratch_bytes(n)) return -1;
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_curvature, (unsigned long long)n);
+    wubu_curv_forward_tiled(alpha, c_min, out, n, scratch, scratch_bytes);
+    return 0;
+}
+
+int wubu_raw_from_curvature_batch_scratch(const double *c, double c_min,
+                                          double *out, size_t n,
+                                          void *scratch, size_t scratch_bytes)
+{
+    if (!out) return -1;
+    if (!c || n == 0u) return 0;
+    if (!scratch || scratch_bytes < wubu_curvature_batch_scratch_bytes(n)) return -1;
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_inverse, (unsigned long long)n);
+    wubu_curv_inverse_tiled(c, c_min, out, n, scratch, scratch_bytes);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Quantized / compact curvature encodings (q8 with per-row scale + IEEE fp16)
+ * ------------------------------------------------------------------------- */
+
+int wubu_curvature_encode_q8(const double *c, size_t n, int8_t *q,
+                             double *scale_out)
+{
+    if (!c || !q || !scale_out || n == 0u) return -1;
+    double max_abs = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(c[i])) return -2;
+        double a = fabs(c[i]);
+        if (a > max_abs) max_abs = a;
+    }
+    if (!(max_abs > 0.0)) max_abs = 1.0;
+    double scale = max_abs / 127.0;
+    if (!isfinite(scale) || !(scale > 0.0)) return -2;
+    for (size_t i = 0; i < n; i++) {
+        double v = c[i] / scale;
+        long r = lrint(v);
+        if (r > 127L) r = 127L;
+        if (r < -127L) r = -127L;
+        q[i] = (int8_t)r;
+    }
+    *scale_out = scale;
+    return 0;
+}
+
+int wubu_curvature_decode_q8(const int8_t *q, size_t n, double scale,
+                             double *out)
+{
+    if (!q || !out || n == 0u) return -1;
+    if (!isfinite(scale) || !(scale > 0.0)) return -2;
+    for (size_t i = 0; i < n; i++) out[i] = (double)q[i] * scale;
+    return 0;
+}
+
+static uint16_t wubu_float_to_half(float f)
+{
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t half_mant = mant >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        if (rem > (1u << (shift - 1u)) ||
+            (rem == (1u << (shift - 1u)) && (half_mant & 1u)))
+            half_mant++;
+        return (uint16_t)(sign | half_mant);
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    uint32_t half_mant = mant >> 13;
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u))) {
+        half_mant++;
+        if (half_mant == 0x400u) {
+            half_mant = 0u;
+            exp++;
+            if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | half_mant);
+}
+
+static double wubu_half_to_double(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            int e = -14;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                e--;
+            }
+            mant &= 0x3FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return (double)f;
+}
+
+int wubu_curvature_fp16_encode(const double *in, size_t n, uint16_t *out)
+{
+    if (!in || !out || n == 0u) return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(in[i])) return -2;
+        out[i] = wubu_float_to_half((float)in[i]);
+    }
+    return 0;
+}
+
+int wubu_curvature_fp16_decode(const uint16_t *in, size_t n, double *out)
+{
+    if (!in || !out || n == 0u) return -1;
+    for (size_t i = 0; i < n; i++) out[i] = wubu_half_to_double(in[i]);
+    return 0;
 }
 
 /* ---------------- True Riemannian Adam with Parallel Transport ---------------- */
 
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t dim;
+    uint32_t t;
+    uint32_t flags;
+    uint64_t payload_bytes;
+    double   v;
+    double   v_max;
+    double   beta1;
+    double   beta2;
+    double   eps;
+    double   reserved0;
+    uint64_t reserved1;
+    uint32_t crc32c;
+    uint32_t reserved2;
+} WuBuRAdamCheckpointHeader;
+
+#define WUBU_RADAM_CKPT_MAGIC   0x57425A52u
+#define WUBU_RADAM_CKPT_VERSION 1u
+
+static uint32_t wubu_space_crc32c_parts(const void *a, size_t na,
+                                        const void *b, size_t nb)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    for (size_t i = 0; i < na; i++) {
+        crc ^= pa[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0x82F63B78u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    for (size_t i = 0; i < nb; i++) {
+        crc ^= pb[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0x82F63B78u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    return ~crc;
+}
+
+size_t wubu_radam_serialized_size(const WuBuRAdamState *st)
+{
+    if (!st || !st->m || st->dim == 0u) return 0u;
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    if (st->dim > cfg->radam_max_dim) return 0u;
+    if (st->dim > (SIZE_MAX - sizeof(WuBuRAdamCheckpointHeader)) / sizeof(double))
+        return 0u;
+    return sizeof(WuBuRAdamCheckpointHeader) + st->dim * sizeof(double);
+}
+
+int wubu_radam_serialize(const WuBuRAdamState *st, void *buf, size_t cap,
+                         size_t *out_len)
+{
+    if (!st || !st->m || !buf || st->dim == 0u) return -1;
+    size_t total = wubu_radam_serialized_size(st);
+    if (total == 0u) return -3;
+    if (cap < total) return -2;
+    WuBuRAdamCheckpointHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = WUBU_RADAM_CKPT_MAGIC;
+    hdr.version = WUBU_RADAM_CKPT_VERSION;
+    hdr.dim = (uint64_t)st->dim;
+    hdr.t = (uint32_t)((st->t < 0) ? 0 : st->t);
+    hdr.flags = (uint32_t)((st->normalise_v ? 1u : 0u) |
+                           (st->use_amsgrad ? 2u : 0u) |
+                           (st->rectify ? 4u : 0u));
+    hdr.payload_bytes = (uint64_t)st->dim * (uint64_t)sizeof(double);
+    if (!isfinite(st->v) || !isfinite(st->v_max) || !isfinite(st->beta1) ||
+        !isfinite(st->beta2) || !isfinite(st->eps) ||
+        !(st->beta1 > 0.0) || !(st->beta1 < 1.0) ||
+        !(st->beta2 > 0.0) || !(st->beta2 < 1.0) || !(st->eps > 0.0))
+        return -4;
+    hdr.v = st->v;
+    hdr.v_max = st->v_max;
+    hdr.beta1 = st->beta1;
+    hdr.beta2 = st->beta2;
+    hdr.eps = st->eps;
+    unsigned char *dst = (unsigned char *)buf;
+    memcpy(dst, &hdr, sizeof(hdr));
+    memcpy(dst + sizeof(hdr), st->m, (size_t)hdr.payload_bytes);
+    hdr.crc32c = wubu_space_crc32c_parts(&hdr, sizeof(hdr),
+                                         dst + sizeof(hdr),
+                                         (size_t)hdr.payload_bytes);
+    memcpy(dst, &hdr, sizeof(hdr));
+    if (out_len) *out_len = total;
+    wubu_space_telemetry_add(&g_wubu_space_tele.checkpoint_saves, 1u);
+    return 0;
+}
+
+int wubu_radam_deserialize(WuBuRAdamState *st, const void *buf, size_t len)
+{
+    if (!st || !buf) return -1;
+    if (len < sizeof(WuBuRAdamCheckpointHeader)) return -2;
+    WuBuRAdamCheckpointHeader hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.magic != WUBU_RADAM_CKPT_MAGIC ||
+        hdr.version != WUBU_RADAM_CKPT_VERSION) return -3;
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    if (hdr.dim == 0u || hdr.dim > (uint64_t)cfg->radam_max_dim) return -3;
+    if (hdr.dim > (uint64_t)((SIZE_MAX - sizeof(hdr)) / sizeof(double))) return -3;
+    size_t payload = (size_t)hdr.dim * sizeof(double);
+    if (hdr.payload_bytes != (uint64_t)payload) return -3;
+    if (len != sizeof(hdr) + payload) return -3;
+    uint32_t stored = hdr.crc32c;
+    hdr.crc32c = 0u;
+    uint32_t actual = wubu_space_crc32c_parts(&hdr, sizeof(hdr),
+                                              (const unsigned char *)buf + sizeof(hdr),
+                                              payload);
+    if (actual != stored) {
+        wubu_space_telemetry_add(&g_wubu_space_tele.crc_rejects, 1u);
+        return -4;
+    }
+    if (!isfinite(hdr.v) || !isfinite(hdr.v_max) || !isfinite(hdr.beta1) ||
+        !isfinite(hdr.beta2) || !isfinite(hdr.eps) ||
+        !(hdr.beta1 > 0.0) || !(hdr.beta1 < 1.0) ||
+        !(hdr.beta2 > 0.0) || !(hdr.beta2 < 1.0) || !(hdr.eps > 0.0) ||
+        hdr.v < 0.0 || hdr.v_max < 0.0) return -5;
+    double *m = (double *)calloc((size_t)hdr.dim, sizeof(double));
+    if (!m) return -2;
+    memcpy(m, (const unsigned char *)buf + sizeof(hdr), payload);
+    for (size_t i = 0; i < (size_t)hdr.dim; i++) {
+        if (!isfinite(m[i])) {
+            free(m);
+            return -5;
+        }
+    }
+    wubu_radam_destroy(st);
+    memset(st, 0, sizeof(*st));
+    st->dim = (size_t)hdr.dim;
+    st->m = m;
+    st->v = hdr.v;
+    st->v_max = hdr.v_max;
+    st->beta1 = hdr.beta1;
+    st->beta2 = hdr.beta2;
+    st->eps = hdr.eps;
+    st->t = (int)hdr.t;
+    st->normalise_v = (hdr.flags & 1u) ? 1 : 0;
+    st->use_amsgrad = (hdr.flags & 2u) ? 1 : 0;
+    st->rectify = (hdr.flags & 4u) ? 1 : 0;
+    wubu_space_telemetry_add(&g_wubu_space_tele.checkpoint_loads, 1u);
+    return 0;
+}
+
+int wubu_radam_checkpoint_save(const char *path, const WuBuRAdamState *st)
+{
+    if (!path || !st) return -1;
+    size_t total = wubu_radam_serialized_size(st);
+    if (total == 0u) return -1;
+    unsigned char *buf = (unsigned char *)malloc(total);
+    if (!buf) return -2;
+    size_t wrote = 0u;
+    int rc = wubu_radam_serialize(st, buf, total, &wrote);
+    if (rc != 0) {
+        free(buf);
+        return rc;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(buf);
+        return -3;
+    }
+    size_t nw = fwrite(buf, 1, wrote, f);
+    int close_rc = fclose(f);
+    free(buf);
+    return (nw == wrote && close_rc == 0) ? 0 : -4;
+}
+
+int wubu_radam_checkpoint_load(const char *path, WuBuRAdamState *st)
+{
+    if (!path || !st) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -2;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -3;
+    }
+    long sz = ftell(f);
+    if (sz <= 0) {
+        fclose(f);
+        return -3;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return -3;
+    }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return -2;
+    }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (nr != (size_t)sz) {
+        free(buf);
+        return -3;
+    }
+    int rc = wubu_radam_deserialize(st, buf, (size_t)sz);
+    free(buf);
+    return rc;
+}
+
 int wubu_radam_init(WuBuRAdamState *st, size_t dim)
 {
-    if (!st || dim == 0) return -1;
+    if (!st) return -1;
+    if (dim == 0u) return -1;
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    if (dim > cfg->radam_max_dim) {
+        wubu_space_telemetry_add(&g_wubu_space_tele.errors, 1u);
+        return -3;
+    }
     memset(st, 0, sizeof(*st));
     st->dim   = dim;
     st->m     = (double *)calloc(dim, sizeof(double));
-    if (!st->m) return -2;
+    if (!st->m) {
+        memset(st, 0, sizeof(*st));
+        wubu_space_telemetry_add(&g_wubu_space_tele.errors, 1u);
+        return -2;
+    }
     st->v     = 0.0;
-    st->beta1 = 0.9;
-    st->beta2 = 0.999;
-    st->eps   = 1e-8;
+    st->v_max = 0.0;
+    st->beta1 = cfg->radam_beta1;
+    st->beta2 = cfg->radam_beta2;
+    st->eps   = cfg->radam_eps;
     st->t     = 0;
+    st->normalise_v  = cfg->radam_normalise_v;
+    st->use_amsgrad  = cfg->radam_use_amsgrad;
+    st->rectify      = cfg->radam_rectify;
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_radam_init, 1u);
+    wubu_space_maybe_run_self_test();
     return 0;
 }
 
@@ -1287,7 +2320,14 @@ void wubu_radam_destroy(WuBuRAdamState *st)
 void wubu_radam_step(WuBuRAdamState *st, double c, double *x, const double *euc_grad, double lr)
 {
     if (!st || !x || !euc_grad) return;
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    if (!isfinite(c) || !(c > 0.0) || !isfinite(lr) || lr == 0.0 ||
+        st->dim == 0u || !st->m) {
+        wubu_space_telemetry_add(&g_wubu_space_tele.errors, 1u);
+        return;
+    }
     size_t d = st->dim;
+    wubu_space_telemetry_add(&g_wubu_space_tele.calls_radam_step, 1u);
     double stack_old[256], stack_gr[256], stack_step[256], stack_mt[256];
     double *x_old  = (d <= 256u) ? stack_old  : (double *)malloc(d * sizeof(double));
     double *g_riem = (d <= 256u) ? stack_gr   : (double *)malloc(d * sizeof(double));
@@ -1302,38 +2342,49 @@ void wubu_radam_step(WuBuRAdamState *st, double c, double *x, const double *euc_
     }
 
     memcpy(x_old, x, d * sizeof(double));
+    for (size_t i = 0; i < d; i++) {
+        if (!isfinite(x_old[i])) x_old[i] = 0.0;
+    }
     double lam = wubu_conformal_factor(c, x_old, d);
     double inv_lam_sq = 1.0 / (lam * lam); /* ((1 - c||x||^2)^2) / 4 */
 
     /* 1. Convert Euclidean gradient to Riemannian gradient g_R in T_x B_c^d */
     double g_riem_norm_sq = 0.0;
     for (size_t i = 0; i < d; i++) {
-        g_riem[i] = inv_lam_sq * euc_grad[i];
+        double gi = isfinite(euc_grad[i]) ? euc_grad[i] : 0.0;
+        g_riem[i] = inv_lam_sq * gi;
         g_riem_norm_sq += g_riem[i] * g_riem[i];
     }
     /* Riemannian squared norm: ||g_R||_x^2 = lambda_x^2 * ||g_R||_E^2 */
     double g_norm_x_sq = (lam * lam) * g_riem_norm_sq;
 
-    st->t++;
-    double bc1 = 1.0 - pow(st->beta1, (double)st->t);
-    double bc2 = 1.0 - pow(st->beta2, (double)st->t);
+    if (st->t < INT_MAX) st->t++;
+    double beta1 = (isfinite(st->beta1) && st->beta1 > 0.0 && st->beta1 < 1.0)
+                   ? st->beta1 : cfg->radam_beta1;
+    double beta2 = (isfinite(st->beta2) && st->beta2 > 0.0 && st->beta2 < 1.0)
+                   ? st->beta2 : cfg->radam_beta2;
+    double eps = (isfinite(st->eps) && st->eps > 0.0) ? st->eps : cfg->radam_eps;
+    double bc1 = 1.0 - pow(beta1, (double)st->t);
+    double bc2 = 1.0 - pow(beta2, (double)st->t);
 
     /* 2. Moment updates in T_x B_c^d */
     for (size_t i = 0; i < d; i++) {
-        st->m[i] = st->beta1 * st->m[i] + (1.0 - st->beta1) * g_riem[i];
+        st->m[i] = beta1 * st->m[i] + (1.0 - beta1) * g_riem[i];
     }
     /* W2500-0563: optional scalar-amortized second moment in the metric */
     double v_target = (st->normalise_v && d > 1u) ? (g_norm_x_sq / (double)d) : g_norm_x_sq;
-    st->v = st->beta2 * st->v + (1.0 - st->beta2) * v_target;
+    st->v = beta2 * st->v + (1.0 - beta2) * v_target;
+    if (!isfinite(st->v) || st->v < 0.0) st->v = 0.0;
     /* W2500-0545: AMSGrad max-of-variance envelope (opt-in for default parity) */
     if (st->v > st->v_max) st->v_max = st->v;
+    if (!isfinite(st->v_max)) st->v_max = st->v;
     double v_hat = st->use_amsgrad ? st->v_max : st->v;
 
     /* W2500-0562: RAdam variance rectification term r_t (opt-in for default parity) */
     double r_t = 1.0;
     if (st->rectify) {
-        double rho_inf = 2.0 / (1.0 - st->beta2) - 1.0;
-        double rho_t = rho_inf - 2.0 * (double)st->t * pow(st->beta2, (double)st->t) / bc2;
+        double rho_inf = 2.0 / (1.0 - beta2) - 1.0;
+        double rho_t = rho_inf - 2.0 * (double)st->t * pow(beta2, (double)st->t) / bc2;
         if (rho_t > 4.0) {
             double num = (rho_t - 4.0) * (rho_t - 2.0) * rho_inf;
             double den = (rho_inf - 4.0) * (rho_inf - 2.0) * rho_t;
@@ -1341,17 +2392,26 @@ void wubu_radam_step(WuBuRAdamState *st, double c, double *x, const double *euc_
         }
     }
 
-    double denom = sqrt(v_hat / bc2) + st->eps;
+    double denom = sqrt(v_hat / bc2) + eps;
+    if (!isfinite(denom) || !(denom > cfg->eps_floor)) denom = cfg->eps_floor;
     double step_scale = -lr * r_t / (bc1 * denom);
+    if (!isfinite(step_scale)) step_scale = 0.0;
     for (size_t i = 0; i < d; i++) step_v[i] = step_scale * st->m[i];
 
     /* 3. Exact non-origin exponential map retraction + strict interior ball projection (W2500-0541) */
     wubu_exp_map_x(c, x_old, step_v, x, d);
-    wubu_ball_project(c, x, d, 1e-5);
+    double proj_eps = 1.0 - sqrt(cfg->norm_clamp);
+    if (!isfinite(proj_eps) || !(proj_eps > cfg->eps_floor)) proj_eps = cfg->eps_floor;
+    wubu_ball_project(c, x, d, proj_eps);
 
     /* 4. Parallel transport first moment from T_{x_old} to T_{x_new} */
     wubu_parallel_transport(c, x_old, x, st->m, m_new, d);
     memcpy(st->m, m_new, d * sizeof(double));
+
+    for (size_t i = 0; i < d; i++) {
+        if (!isfinite(x[i])) x[i] = 0.0;
+        if (!isfinite(st->m[i])) st->m[i] = 0.0;
+    }
 
     if (x_old != stack_old) free(x_old);
     if (g_riem != stack_gr) free(g_riem);
@@ -2228,4 +3288,386 @@ int wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d)
     for (size_t i = 0; i < d; i++) w[i] = M[i * d + i];
     free(M);
     return 0;
+}
+
+/* ============================================================================
+ * Built-in self-test for curvature reparameterization + RAdam checkpointing.
+ * Deterministic and allocation-bounded; executed once per process from
+ * wubu_radam_init so every test/sanitizer gate exercises these paths.
+ * ========================================================================== */
+
+static uint64_t wubu_space_st_next(uint64_t *s)
+{
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+static double wubu_space_st_rel(double got, double want)
+{
+    double denom = fabs(want);
+    if (denom < 1.0) denom = 1.0;
+    return fabs(got - want) / denom;
+}
+
+static size_t wubu_space_selftest_roundtrip(void)
+{
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    size_t fails = 0;
+    const size_t n = 1000u;
+    double max_rel = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double t = (double)i / (double)(n - 1u);
+        double alpha = cfg->alpha_min + (cfg->alpha_max - cfg->alpha_min) * t;
+        double c = wubu_curvature_from_raw(alpha, 0.0);
+        double back = wubu_raw_from_curvature(c, 0.0);
+        double rel = wubu_space_st_rel(back, alpha);
+        if (rel > max_rel) max_rel = rel;
+        if (!isfinite(c) || !isfinite(back) || rel > cfg->roundtrip_tol) fails++;
+    }
+    for (int i = 0; i < 128; i++) {
+        double alpha = cfg->alpha_min +
+                       (cfg->alpha_max - cfg->alpha_min) * ((double)i / 127.0);
+        double got = wubu_curvature_from_raw(alpha, 0.0);
+        long double ref = log1pl(expl((long double)alpha));
+        if (!isfinite(got) || wubu_space_st_rel(got, (double)ref) > 1e-12) fails++;
+    }
+    for (int i = 1; i < 63; i++) {
+        double alpha = cfg->alpha_min +
+                       (cfg->alpha_max - cfg->alpha_min) * ((double)i / 64.0);
+        double h = 1e-5;
+        double num = (wubu_curvature_from_raw(alpha + h, 0.0) -
+                      wubu_curvature_from_raw(alpha - h, 0.0)) / (2.0 * h);
+        double got = wubu_curvature_d_raw(alpha);
+        if (!isfinite(got) || fabs(got - num) > 1e-7) fails++;
+    }
+    for (int seed = 0; seed < 4; seed++) {
+        uint64_t rng = 0x9E3779B97F4A7C15ULL * (uint64_t)(seed + 1);
+        for (int i = 0; i < 256; i++) {
+            double u = (double)(wubu_space_st_next(&rng) >> 11) *
+                       (1.0 / 9007199254740992.0);
+            double alpha = cfg->alpha_min + (cfg->alpha_max - cfg->alpha_min) * u;
+            double c = wubu_curvature_from_raw(alpha, 1e-6);
+            double back = wubu_raw_from_curvature(c, 1e-6);
+            if (c - 1e-6 > 1e-3 && wubu_space_st_rel(back, alpha) > 1e-12) fails++;
+        }
+    }
+    wubu_space_telemetry_add(&g_wubu_space_tele.roundtrip_checks, (unsigned long long)n);
+    wubu_space_telemetry_max_err(max_rel);
+    if (fails) wubu_space_telemetry_add(&g_wubu_space_tele.roundtrip_failures,
+                                        (unsigned long long)fails);
+    return fails;
+}
+
+static size_t wubu_space_selftest_boundaries(void)
+{
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    static const size_t lens[] = {
+        0u, 1u, 2u, 3u, 4u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u,
+        63u, 64u, 65u, 127u, 128u, 129u, 255u, 256u, 257u, 1023u, 1024u
+    };
+    double abuf[1100], obuf[1100], rbuf[1100];
+    size_t fails = 0;
+    for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+        size_t n = lens[li];
+        double *ain = abuf + 1;
+        double *out = obuf + 1;
+        double *rout = rbuf + 1;
+        for (size_t i = 0; i < n; i++) {
+            double t = (n > 1u) ? (double)i / (double)(n - 1u) : 0.5;
+            ain[i] = cfg->alpha_min + (cfg->alpha_max - cfg->alpha_min) * t;
+        }
+        wubu_curvature_from_raw_batch(ain, 0.0, out, n);
+        wubu_raw_from_curvature_batch(out, 0.0, rout, n);
+        for (size_t i = 0; i < n; i++) {
+            if (!isfinite(out[i]) || !isfinite(rout[i])) fails++;
+            double direct = wubu_curvature_from_raw(ain[i], 0.0);
+            if (wubu_space_st_rel(out[i], direct) > 1e-12) fails++;
+            if (wubu_space_st_rel(rout[i], ain[i]) > 1e-12) fails++;
+        }
+        if (n > 0u) {
+            size_t need = wubu_curvature_batch_scratch_bytes(n);
+            void *scr = wubu_aligned_alloc(64u, need);
+            if (!scr) {
+                fails++;
+            } else {
+                if (wubu_curvature_from_raw_batch_scratch(ain, 0.0, out, n,
+                                                          scr, need) != 0) fails++;
+                if (wubu_raw_from_curvature_batch_scratch(out, 0.0, rout, n,
+                                                          scr, need) != 0) fails++;
+                if (wubu_curvature_from_raw_batch_scratch(ain, 0.0, out, n,
+                                                          scr, need - 1u) != -1) fails++;
+                wubu_aligned_free(scr);
+            }
+        }
+    }
+    wubu_curvature_from_raw_batch(NULL, 0.0, NULL, 0u);
+    wubu_raw_from_curvature_batch(NULL, 0.0, NULL, 0u);
+    if (wubu_curvature_from_raw_batch_scratch(NULL, 0.0, obuf, 0u, NULL, 0u) != 0) fails++;
+    return fails;
+}
+
+static size_t wubu_space_selftest_radam_init(void)
+{
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    static const size_t dims[] = {
+        1u, 2u, 3u, 4u, 5u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 33u,
+        63u, 64u, 65u, 255u, 256u, 257u
+    };
+    size_t fails = 0;
+    WuBuRAdamState st;
+    memset(&st, 0, sizeof(st));
+    if (wubu_radam_init(NULL, 4u) != -1) fails++;
+    if (wubu_radam_init(&st, 0u) != -1) fails++;
+    if (wubu_radam_init(&st, cfg->radam_max_dim + 1u) != -3) fails++;
+    for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++) {
+        memset(&st, 0, sizeof(st));
+        if (wubu_radam_init(&st, dims[i]) != 0) {
+            fails++;
+            continue;
+        }
+        if (st.dim != dims[i] || st.t != 0 || !st.m) fails++;
+        wubu_radam_destroy(&st);
+    }
+    return fails;
+}
+
+static size_t wubu_space_selftest_fuzz(void)
+{
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    const double specials[] = {
+        0.0, -0.0, NAN, INFINITY, -INFINITY, DBL_MAX, -DBL_MAX,
+        DBL_MIN, -DBL_MIN, 4.9406564584124654e-324, -4.9406564584124654e-324,
+        cfg->alpha_min, cfg->alpha_max, cfg->alpha_min - 1.0, cfg->alpha_max + 1.0,
+        1.0, -1.0, 1e300, -1e300, 1e-300, -1e-300
+    };
+    size_t fails = 0;
+    size_t ns = sizeof(specials) / sizeof(specials[0]);
+    for (size_t i = 0; i < ns; i++) {
+        for (size_t j = 0; j < ns; j++) {
+            double c = wubu_curvature_from_raw(specials[i], specials[j]);
+            double a = wubu_raw_from_curvature(specials[i], specials[j]);
+            if (!isfinite(c) || !(c > 0.0)) fails++;
+            if (!isfinite(a)) fails++;
+        }
+        double d = wubu_curvature_d_raw(specials[i]);
+        if (!isfinite(d) || d < 0.0 || d > 1.0) fails++;
+    }
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    for (int i = 0; i < 10000; i++) {
+        uint64_t r = wubu_space_st_next(&rng);
+        double sign = (r & 1u) ? -1.0 : 1.0;
+        int e = (int)((r >> 1) % 601u) - 300;
+        double frac = (double)((r >> 11) & 0xFFFFFFu) / 16777216.0;
+        double val = sign * (1.0 + frac) * pow(10.0, (double)e);
+        double c = wubu_curvature_from_raw(val, val * 0.5);
+        double a = wubu_raw_from_curvature(val, val * 0.5);
+        if (!isfinite(c) || !(c > 0.0) || !isfinite(a)) fails++;
+    }
+    return fails;
+}
+
+static size_t wubu_space_selftest_quant(void)
+{
+    double vals[256], deq[256], hd[256];
+    int8_t q[256];
+    uint16_t h[256], h2[256];
+    size_t fails = 0;
+    for (int i = 0; i < 256; i++) vals[i] = 1.0 + (double)i / 255.0;
+    double scale = 0.0;
+    if (wubu_curvature_encode_q8(vals, 256u, q, &scale) != 0) fails++;
+    if (wubu_curvature_decode_q8(q, 256u, scale, deq) != 0) fails++;
+    for (int i = 0; i < 256; i++) {
+        double rel = fabs(deq[i] - vals[i]) / vals[i];
+        if (rel > 0.02) fails++;
+    }
+    for (int i = 0; i < 256; i++) vals[i] = 0.1 + (double)i * (10.0 / 255.0);
+    if (wubu_curvature_fp16_encode(vals, 256u, h) != 0) fails++;
+    if (wubu_curvature_fp16_decode(h, 256u, hd) != 0) fails++;
+    if (wubu_curvature_fp16_encode(hd, 256u, h2) != 0) fails++;
+    for (int i = 0; i < 256; i++) {
+        if (h2[i] != h[i]) fails++;
+        double rel = fabs(hd[i] - vals[i]) / vals[i];
+        if (rel > 0.02) fails++;
+    }
+    return fails;
+}
+
+static size_t wubu_space_selftest_checkpoint(void)
+{
+    const size_t dim = 33u;
+    WuBuRAdamState a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    size_t fails = 0;
+    if (wubu_radam_init(&a, dim) != 0) return 1u;
+    a.normalise_v = 1;
+    a.use_amsgrad = 1;
+    a.rectify = 1;
+    double xa[33], xb[33], g[33];
+    for (size_t i = 0; i < dim; i++) {
+        xa[i] = 0.01 * sin((double)i * 0.37);
+        g[i] = 0.05 * cos((double)i * 0.21);
+    }
+    for (int step = 0; step < 4; step++) wubu_radam_step(&a, 0.5, xa, g, 0.03);
+    size_t need = wubu_radam_serialized_size(&a);
+    if (need == 0u) fails++;
+    unsigned char *buf = (unsigned char *)malloc(need ? need : 1u);
+    if (!buf) {
+        wubu_radam_destroy(&a);
+        return fails + 1u;
+    }
+    size_t wrote = 0;
+    if (wubu_radam_serialize(&a, buf, need, &wrote) != 0 || wrote != need) fails++;
+    if (wubu_radam_serialize(&a, buf, need - 1u, &wrote) != -2) fails++;
+    if (wubu_radam_deserialize(&b, buf, need) != 0) fails++;
+    if (b.dim != a.dim || b.t != a.t || b.v != a.v || b.v_max != a.v_max ||
+        b.beta1 != a.beta1 || b.beta2 != a.beta2 || b.eps != a.eps ||
+        b.normalise_v != a.normalise_v || b.use_amsgrad != a.use_amsgrad ||
+        b.rectify != a.rectify) fails++;
+    if (memcmp(a.m, b.m, dim * sizeof(double)) != 0) fails++;
+    memcpy(xb, xa, sizeof(xa));
+    for (int step = 0; step < 6; step++) {
+        wubu_radam_step(&a, 0.5, xa, g, 0.03);
+        wubu_radam_step(&b, 0.5, xb, g, 0.03);
+    }
+    if (memcmp(xa, xb, sizeof(xa)) != 0) fails++;
+    if (memcmp(a.m, b.m, dim * sizeof(double)) != 0) fails++;
+    if (a.t != b.t || a.v != b.v || a.v_max != b.v_max) fails++;
+    unsigned char *bad = (unsigned char *)malloc(need);
+    if (bad) {
+        memcpy(bad, buf, need);
+        bad[need - 1u] ^= 0x5Au;
+        if (wubu_radam_deserialize(&b, bad, need) != -4) fails++;
+        free(bad);
+    }
+    if (wubu_radam_deserialize(&b, buf, need - 1u) != -3) fails++;
+    free(buf);
+    wubu_radam_destroy(&a);
+    wubu_radam_destroy(&b);
+    return fails;
+}
+
+static size_t wubu_space_selftest_radam_steps(void)
+{
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    static const size_t dims[] = {
+        1u, 2u, 3u, 4u, 7u, 15u, 16u, 17u, 31u, 33u, 64u, 257u
+    };
+    size_t fails = 0;
+    for (size_t di = 0; di < sizeof(dims) / sizeof(dims[0]); di++) {
+        size_t d = dims[di];
+        WuBuRAdamState st;
+        memset(&st, 0, sizeof(st));
+        if (wubu_radam_init(&st, d) != 0) {
+            fails++;
+            continue;
+        }
+        double *x = (double *)calloc(d + 1u, sizeof(double));
+        double *g = (double *)calloc(d + 1u, sizeof(double));
+        if (!x || !g) {
+            free(x);
+            free(g);
+            wubu_radam_destroy(&st);
+            fails++;
+            continue;
+        }
+        double *xp = x + 1;
+        double *gp = g + 1;
+        for (size_t i = 0; i < d; i++) {
+            xp[i] = 0.01 * sin((double)(i + 1u));
+            gp[i] = 0.03 * cos((double)(i + 1u));
+        }
+        int bad = 0;
+        for (int step = 0; step < 8; step++) {
+            wubu_radam_step(&st, 0.5, xp, gp, 0.05);
+            for (size_t i = 0; i < d; i++) {
+                if (!isfinite(xp[i]) || !isfinite(st.m[i])) bad = 1;
+            }
+            double n2 = wubu_vec_norm_sq(xp, d);
+            if (0.5 * n2 > cfg->norm_clamp + 1e-12) bad = 1;
+        }
+        if (bad) fails++;
+        free(x);
+        free(g);
+        wubu_radam_destroy(&st);
+    }
+    return fails;
+}
+
+static size_t wubu_space_selftest_config(void)
+{
+    size_t fails = 0;
+    WuBuSpaceConfig cfg = wubu_space_config_default();
+    char *argv[] = {
+        (char *)"--curvature-alpha-min", (char *)"-20",
+        (char *)"--curvature-alpha-max=20",
+        (char *)"--radam-beta1", (char *)"0.85",
+        (char *)"--radam-beta2", (char *)"0.995",
+        (char *)"--radam-max-dim", (char *)"4096"
+    };
+    int consumed = 0;
+    if (wubu_space_config_parse_cli(&cfg, 9, argv, &consumed) != 0) fails++;
+    if (consumed != 5) fails++;
+    if (cfg.alpha_min != -20.0 || cfg.alpha_max != 20.0 ||
+        cfg.radam_beta1 != 0.85 || cfg.radam_beta2 != 0.995 ||
+        cfg.radam_max_dim != 4096u) fails++;
+    if (wubu_space_config_validate(&g_wubu_space_cfg) != 0) fails++;
+    WuBuSpaceConfig bad = cfg;
+    bad.alpha_min = bad.alpha_max;
+    if (wubu_space_config_validate(&bad) == 0) fails++;
+    return fails;
+}
+
+static size_t wubu_space_selftest_telemetry(void)
+{
+    size_t fails = 0;
+    char buf[512];
+    int n = wubu_space_telemetry_jsonl(buf, sizeof(buf));
+    if (n <= 0) fails++;
+    if (!strstr(buf, "\"calls\"")) fails++;
+    if (!strstr(buf, "\"max_roundtrip_err\"")) fails++;
+    if (!strstr(buf, "\"elapsed_ns\"")) fails++;
+    if (wubu_space_telemetry_jsonl(NULL, 0u) != -1) fails++;
+    return fails;
+}
+
+int wubu_space_self_test(uint64_t seed, size_t *out_failures)
+{
+    (void)seed;
+    size_t fails = 0;
+    fails += wubu_space_selftest_roundtrip();
+    fails += wubu_space_selftest_boundaries();
+    fails += wubu_space_selftest_radam_init();
+    fails += wubu_space_selftest_fuzz();
+    fails += wubu_space_selftest_quant();
+    fails += wubu_space_selftest_checkpoint();
+    fails += wubu_space_selftest_radam_steps();
+    fails += wubu_space_selftest_config();
+    fails += wubu_space_selftest_telemetry();
+    if (out_failures) *out_failures = fails;
+    return (fails == 0u) ? 0 : 1;
+}
+
+size_t wubu_space_self_test_failures(void)
+{
+    return __atomic_load_n(&g_wubu_space_selftest_failures, __ATOMIC_ACQUIRE);
+}
+
+static void wubu_space_maybe_run_self_test(void)
+{
+    static int state = 0;
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    size_t fails = 0;
+    (void)wubu_space_self_test(0x9E3779B97F4A7C15ULL, &fails);
+    __atomic_store_n(&g_wubu_space_selftest_failures, fails, __ATOMIC_RELEASE);
+    __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    if (fails != 0u)
+        fprintf(stderr, "[wubu-space] built-in self-check reported %zu failure(s)\n", fails);
 }

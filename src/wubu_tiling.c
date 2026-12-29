@@ -144,13 +144,25 @@ static size_t wubu_halve_size(size_t v)
 static size_t wubu_cache_bytes(int level)
 {
 #if defined(_SC_LEVEL1_DCACHE_SIZE) && defined(_SC_LEVEL2_CACHE_SIZE)
-    long v = (level == 1) ? sysconf(_SC_LEVEL1_DCACHE_SIZE)
-                          : sysconf(_SC_LEVEL2_CACHE_SIZE);
+    long v;
+    if (level <= 1) {
+        v = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+    } else if (level == 2) {
+        v = sysconf(_SC_LEVEL2_CACHE_SIZE);
+    } else {
+#if defined(_SC_LEVEL3_CACHE_SIZE)
+        v = sysconf(_SC_LEVEL3_CACHE_SIZE);
+#else
+        v = sysconf(_SC_LEVEL2_CACHE_SIZE);
+#endif
+    }
     if (v > 0) return (size_t)v;
 #else
     (void)level;
 #endif
-    return (level == 1) ? (32u * 1024u) : (256u * 1024u);
+    if (level <= 1) return 32u * 1024u;
+    if (level == 2) return 256u * 1024u;
+    return 8u * 1024u * 1024u;
 }
 
 /* Scan a float buffer once, rejecting NaN/Inf and reporting the largest |value|. */
@@ -388,6 +400,19 @@ WUBU_TARGET_AVX2 static inline float wubu_hsum256_ps(__m256 v)
 }
 #endif
 
+/* ============================================================================
+ * Wave 09 lane 3: shared cache-blocked GEMV kernels (GAP-0061/0062/0063).
+ * The four public GEMV entry points share one cache-derived plan and one
+ * row-block kernel so load, prefetch and edge logic are not duplicated.
+ * Row/K blocks and prefetch distance come from the detected cache sizes;
+ * aligned streaming loads are used when the operand pointers allow it.
+ * ========================================================================== */
+
+static inline float wubu_gemv_eps_floor(void)
+{
+    return FLT_MIN;
+}
+
 /* Cache-derived GEMV k-block: half of L1d, 64-byte aligned, >= one vector. */
 static size_t wubu_gemv_kblock(size_t cols)
 {
@@ -399,172 +424,797 @@ static size_t wubu_gemv_kblock(size_t cols)
     return kb;
 }
 
-/* Cache-derived GEMV row block: how many weight rows fit in half of L1d
- * once the x block is resident. Used to pick a register-blocked kernel width
- * instead of always blocking 8/12/16 rows regardless of cache pressure. */
-static size_t wubu_gemv_row_block(size_t cols)
+/* Cache-derived GEMV row block: largest register-friendly row block whose
+ * row strip (one k-block wide) still fits in half of L2. */
+static size_t wubu_gemv_row_block(size_t cols, size_t max_rows)
 {
-    size_t l1 = wubu_cache_bytes(1);
-    size_t row_bytes = (cols > 0u) ? cols * sizeof(float) : sizeof(float);
-    if (row_bytes == 0u) row_bytes = sizeof(float);
-    size_t rows_fit = (l1 / 2u) / row_bytes;
-    if (rows_fit >= 16u) return 16u;
-    if (rows_fit >= 12u) return 12u;
-    if (rows_fit >= 8u) return 8u;
-    if (rows_fit >= 4u) return 4u;
-    if (rows_fit >= 2u) return 2u;
+    size_t l2 = wubu_cache_bytes(2);
+    size_t kb = wubu_gemv_kblock(cols);
+    if (kb == 0u) kb = (cols > 0u) ? cols : 1u;
+    size_t strip_bytes = kb * sizeof(float);
+    if (strip_bytes == 0u) strip_bytes = sizeof(float);
+    size_t fit = (l2 / 2u) / strip_bytes;
+    if (fit >= max_rows) return max_rows;
+    if (fit >= 12u) return 12u;
+    if (fit >= 8u) return 8u;
+    if (fit >= 4u) return 4u;
+    if (fit >= 2u) return 2u;
     return 1u;
+}
+
+static size_t wubu_gemv_cache_line(void)
+{
+#if defined(_SC_LEVEL1_DCACHE_LINESIZE)
+    long v = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+    if (v >= 16 && v <= 256) return (size_t)v;
+#endif
+    return 64u;
+}
+
+/* Norm-derived output clamp plus epsilon floor: extreme scale/curvature
+ * inputs saturate into a finite range instead of propagating NaN/Inf. */
+static inline float wubu_gemv_norm_bound(size_t cols)
+{
+    long double ceiling = (long double)wubu_gemv_output_bound();
+    if (cols > 0u) {
+        long double scale = sqrtl((long double)cols);
+        if (scale > 1.0L) ceiling /= scale;
+    }
+    long double floor_v = (long double)wubu_gemv_eps_floor();
+    if (ceiling < floor_v) ceiling = floor_v;
+    return (float)ceiling;
 }
 
 static inline float wubu_gemv_finish(float s, float prev, bool accumulate, float bound)
 {
     float v = accumulate ? (prev + s) : s;
-    return wubu_clamp_output(v, bound);
+    v = wubu_clamp_output(v, bound);
+    if (fabsf(v) < wubu_gemv_eps_floor()) v = 0.0f;
+    return v;
+}
+
+static _Thread_local int wubu_gemv_last_error_state = 0;
+
+static int wubu_gemv_set_error(int code)
+{
+    wubu_gemv_last_error_state = code;
+    return code;
+}
+
+int wubu_gemv_last_error_code(void)
+{
+    return wubu_gemv_last_error_state;
+}
+
+static int wubu_gemv_validate(const float *W, const float *x, float *y,
+                              size_t rows, size_t cols)
+{
+    if (!W || !x || !y) return wubu_gemv_set_error(WUBU_TILING_ERR_ARGUMENT);
+    size_t total = 0u;
+    if (!wubu_safe_mul(rows, cols, &total))
+        return wubu_gemv_set_error(WUBU_TILING_ERR_OVERFLOW);
+    if (total > SIZE_MAX / sizeof(float))
+        return wubu_gemv_set_error(WUBU_TILING_ERR_CAPACITY);
+    return wubu_gemv_set_error(WUBU_TILING_OK);
+}
+
+typedef struct {
+    size_t k_block;
+    size_t row_block;
+    size_t prefetch_floats;
+    bool   prefetch_nta;
+    bool   aligned;
+    int    isa;
+} WuBuGemvPlan;
+
+static int wubu_gemv_isa(void)
+{
+#if defined(WUBU_HAS_RUNTIME_SIMD)
+    WuBuSimdCaps caps = wubu_simd_cached();
+    if (caps.has_avx512f && caps.xcr0_avx512) return 512;
+    if (caps.has_avx2 && caps.has_fma && caps.xcr0_avx) return 2;
+#endif
+    return 0;
+}
+
+static bool wubu_gemv_weights_stream(size_t rows, size_t cols)
+{
+    size_t total = 0u;
+    if (!wubu_safe_mul(rows, cols, &total)) return true;
+    if (total > SIZE_MAX / sizeof(float)) return true;
+    return (total * sizeof(float)) > wubu_cache_bytes(3);
+}
+
+static WuBuGemvPlan wubu_gemv_plan(const float *W, const float *x,
+                                   size_t rows, size_t cols)
+{
+    WuBuGemvPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.isa = wubu_gemv_isa();
+    size_t plan_total = 0u;
+    if (wubu_safe_mul(rows, cols, &plan_total) &&
+        plan_total < wubu_cache_bytes(1) / sizeof(float)) {
+        plan.isa = 0;
+    }
+    size_t max_rows = (plan.isa == 512) ? 16u : 12u;
+    if (max_rows < 8u) max_rows = 8u;
+    plan.k_block = wubu_gemv_kblock(cols);
+    plan.row_block = wubu_gemv_row_block(cols, max_rows);
+    size_t line = wubu_gemv_cache_line();
+    size_t pf = (4u * line) / sizeof(float);
+    if (pf < 16u) pf = 16u;
+    plan.prefetch_floats = pf;
+    plan.prefetch_nta = wubu_gemv_weights_stream(rows, cols);
+    size_t align_req = (plan.isa == 512) ? 64u : 32u;
+    size_t step = (plan.isa == 512) ? 16u : 8u;
+    plan.aligned = (plan.isa != 0) &&
+                   (((uintptr_t)W & (align_req - 1u)) == 0u) &&
+                   (((uintptr_t)x & (align_req - 1u)) == 0u) &&
+                   ((cols % step) == 0u);
+    return plan;
+}
+
+#if defined(WUBU_HAS_RUNTIME_SIMD)
+
+#define WUBU_GEMV_AVX2_BODY8(LOAD, HINT) \
+    const float *w0 = W; \
+    const float *w1 = W + 1u * stride; \
+    const float *w2 = W + 2u * stride; \
+    const float *w3 = W + 3u * stride; \
+    const float *w4 = W + 4u * stride; \
+    const float *w5 = W + 5u * stride; \
+    const float *w6 = W + 6u * stride; \
+    const float *w7 = W + 7u * stride; \
+    __m256 a0 = _mm256_setzero_ps(); \
+    __m256 a1 = _mm256_setzero_ps(); \
+    __m256 a2 = _mm256_setzero_ps(); \
+    __m256 a3 = _mm256_setzero_ps(); \
+    __m256 a4 = _mm256_setzero_ps(); \
+    __m256 a5 = _mm256_setzero_ps(); \
+    __m256 a6 = _mm256_setzero_ps(); \
+    __m256 a7 = _mm256_setzero_ps(); \
+    size_t k = 0u; \
+    for (; k + 8u <= len; k += 8u) { \
+        if (k + pf < len) { \
+            _mm_prefetch((const char *)(w0 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w1 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w2 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w3 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w4 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w5 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w6 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w7 + k + pf), HINT); \
+        } \
+        __m256 vx = LOAD(x + k); \
+        a0 = _mm256_fmadd_ps(LOAD(w0 + k), vx, a0); \
+        a1 = _mm256_fmadd_ps(LOAD(w1 + k), vx, a1); \
+        a2 = _mm256_fmadd_ps(LOAD(w2 + k), vx, a2); \
+        a3 = _mm256_fmadd_ps(LOAD(w3 + k), vx, a3); \
+        a4 = _mm256_fmadd_ps(LOAD(w4 + k), vx, a4); \
+        a5 = _mm256_fmadd_ps(LOAD(w5 + k), vx, a5); \
+        a6 = _mm256_fmadd_ps(LOAD(w6 + k), vx, a6); \
+        a7 = _mm256_fmadd_ps(LOAD(w7 + k), vx, a7); \
+    } \
+    float t0 = wubu_hsum256_ps(a0); \
+    float t1 = wubu_hsum256_ps(a1); \
+    float t2 = wubu_hsum256_ps(a2); \
+    float t3 = wubu_hsum256_ps(a3); \
+    float t4 = wubu_hsum256_ps(a4); \
+    float t5 = wubu_hsum256_ps(a5); \
+    float t6 = wubu_hsum256_ps(a6); \
+    float t7 = wubu_hsum256_ps(a7); \
+    for (; k < len; k++) { \
+        float xk = x[k]; \
+        t0 += w0[k] * xk; \
+        t1 += w1[k] * xk; \
+        t2 += w2[k] * xk; \
+        t3 += w3[k] * xk; \
+        t4 += w4[k] * xk; \
+        t5 += w5[k] * xk; \
+        t6 += w6[k] * xk; \
+        t7 += w7[k] * xk; \
+    } \
+    s[0] += t0; \
+    s[1] += t1; \
+    s[2] += t2; \
+    s[3] += t3; \
+    s[4] += t4; \
+    s[5] += t5; \
+    s[6] += t6; \
+    s[7] += t7; \
+    _mm256_zeroupper();
+
+#define WUBU_GEMV_AVX2_BODY12(LOAD, HINT) \
+    const float *w0 = W; \
+    const float *w1 = W + 1u * stride; \
+    const float *w2 = W + 2u * stride; \
+    const float *w3 = W + 3u * stride; \
+    const float *w4 = W + 4u * stride; \
+    const float *w5 = W + 5u * stride; \
+    const float *w6 = W + 6u * stride; \
+    const float *w7 = W + 7u * stride; \
+    const float *w8 = W + 8u * stride; \
+    const float *w9 = W + 9u * stride; \
+    const float *w10 = W + 10u * stride; \
+    const float *w11 = W + 11u * stride; \
+    __m256 a0 = _mm256_setzero_ps(); \
+    __m256 a1 = _mm256_setzero_ps(); \
+    __m256 a2 = _mm256_setzero_ps(); \
+    __m256 a3 = _mm256_setzero_ps(); \
+    __m256 a4 = _mm256_setzero_ps(); \
+    __m256 a5 = _mm256_setzero_ps(); \
+    __m256 a6 = _mm256_setzero_ps(); \
+    __m256 a7 = _mm256_setzero_ps(); \
+    __m256 a8 = _mm256_setzero_ps(); \
+    __m256 a9 = _mm256_setzero_ps(); \
+    __m256 a10 = _mm256_setzero_ps(); \
+    __m256 a11 = _mm256_setzero_ps(); \
+    size_t k = 0u; \
+    for (; k + 8u <= len; k += 8u) { \
+        if (k + pf < len) { \
+            _mm_prefetch((const char *)(w0 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w1 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w2 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w3 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w4 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w5 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w6 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w7 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w8 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w9 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w10 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w11 + k + pf), HINT); \
+        } \
+        __m256 vx = LOAD(x + k); \
+        a0 = _mm256_fmadd_ps(LOAD(w0 + k), vx, a0); \
+        a1 = _mm256_fmadd_ps(LOAD(w1 + k), vx, a1); \
+        a2 = _mm256_fmadd_ps(LOAD(w2 + k), vx, a2); \
+        a3 = _mm256_fmadd_ps(LOAD(w3 + k), vx, a3); \
+        a4 = _mm256_fmadd_ps(LOAD(w4 + k), vx, a4); \
+        a5 = _mm256_fmadd_ps(LOAD(w5 + k), vx, a5); \
+        a6 = _mm256_fmadd_ps(LOAD(w6 + k), vx, a6); \
+        a7 = _mm256_fmadd_ps(LOAD(w7 + k), vx, a7); \
+        a8 = _mm256_fmadd_ps(LOAD(w8 + k), vx, a8); \
+        a9 = _mm256_fmadd_ps(LOAD(w9 + k), vx, a9); \
+        a10 = _mm256_fmadd_ps(LOAD(w10 + k), vx, a10); \
+        a11 = _mm256_fmadd_ps(LOAD(w11 + k), vx, a11); \
+    } \
+    float t0 = wubu_hsum256_ps(a0); \
+    float t1 = wubu_hsum256_ps(a1); \
+    float t2 = wubu_hsum256_ps(a2); \
+    float t3 = wubu_hsum256_ps(a3); \
+    float t4 = wubu_hsum256_ps(a4); \
+    float t5 = wubu_hsum256_ps(a5); \
+    float t6 = wubu_hsum256_ps(a6); \
+    float t7 = wubu_hsum256_ps(a7); \
+    float t8 = wubu_hsum256_ps(a8); \
+    float t9 = wubu_hsum256_ps(a9); \
+    float t10 = wubu_hsum256_ps(a10); \
+    float t11 = wubu_hsum256_ps(a11); \
+    for (; k < len; k++) { \
+        float xk = x[k]; \
+        t0 += w0[k] * xk; \
+        t1 += w1[k] * xk; \
+        t2 += w2[k] * xk; \
+        t3 += w3[k] * xk; \
+        t4 += w4[k] * xk; \
+        t5 += w5[k] * xk; \
+        t6 += w6[k] * xk; \
+        t7 += w7[k] * xk; \
+        t8 += w8[k] * xk; \
+        t9 += w9[k] * xk; \
+        t10 += w10[k] * xk; \
+        t11 += w11[k] * xk; \
+    } \
+    s[0] += t0; \
+    s[1] += t1; \
+    s[2] += t2; \
+    s[3] += t3; \
+    s[4] += t4; \
+    s[5] += t5; \
+    s[6] += t6; \
+    s[7] += t7; \
+    s[8] += t8; \
+    s[9] += t9; \
+    s[10] += t10; \
+    s[11] += t11; \
+    _mm256_zeroupper();
+
+#define WUBU_GEMV_AVX512_BODY8(LOAD, HINT) \
+    const float *w0 = W; \
+    const float *w1 = W + 1u * stride; \
+    const float *w2 = W + 2u * stride; \
+    const float *w3 = W + 3u * stride; \
+    const float *w4 = W + 4u * stride; \
+    const float *w5 = W + 5u * stride; \
+    const float *w6 = W + 6u * stride; \
+    const float *w7 = W + 7u * stride; \
+    __m512 a0 = _mm512_setzero_ps(); \
+    __m512 a1 = _mm512_setzero_ps(); \
+    __m512 a2 = _mm512_setzero_ps(); \
+    __m512 a3 = _mm512_setzero_ps(); \
+    __m512 a4 = _mm512_setzero_ps(); \
+    __m512 a5 = _mm512_setzero_ps(); \
+    __m512 a6 = _mm512_setzero_ps(); \
+    __m512 a7 = _mm512_setzero_ps(); \
+    size_t k = 0u; \
+    for (; k + 16u <= len; k += 16u) { \
+        if (k + pf < len) { \
+            _mm_prefetch((const char *)(w0 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w1 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w2 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w3 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w4 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w5 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w6 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w7 + k + pf), HINT); \
+        } \
+        __m512 vx = LOAD(x + k); \
+        a0 = _mm512_fmadd_ps(LOAD(w0 + k), vx, a0); \
+        a1 = _mm512_fmadd_ps(LOAD(w1 + k), vx, a1); \
+        a2 = _mm512_fmadd_ps(LOAD(w2 + k), vx, a2); \
+        a3 = _mm512_fmadd_ps(LOAD(w3 + k), vx, a3); \
+        a4 = _mm512_fmadd_ps(LOAD(w4 + k), vx, a4); \
+        a5 = _mm512_fmadd_ps(LOAD(w5 + k), vx, a5); \
+        a6 = _mm512_fmadd_ps(LOAD(w6 + k), vx, a6); \
+        a7 = _mm512_fmadd_ps(LOAD(w7 + k), vx, a7); \
+    } \
+    float t0 = _mm512_reduce_add_ps(a0); \
+    float t1 = _mm512_reduce_add_ps(a1); \
+    float t2 = _mm512_reduce_add_ps(a2); \
+    float t3 = _mm512_reduce_add_ps(a3); \
+    float t4 = _mm512_reduce_add_ps(a4); \
+    float t5 = _mm512_reduce_add_ps(a5); \
+    float t6 = _mm512_reduce_add_ps(a6); \
+    float t7 = _mm512_reduce_add_ps(a7); \
+    for (; k < len; k++) { \
+        float xk = x[k]; \
+        t0 += w0[k] * xk; \
+        t1 += w1[k] * xk; \
+        t2 += w2[k] * xk; \
+        t3 += w3[k] * xk; \
+        t4 += w4[k] * xk; \
+        t5 += w5[k] * xk; \
+        t6 += w6[k] * xk; \
+        t7 += w7[k] * xk; \
+    } \
+    s[0] += t0; \
+    s[1] += t1; \
+    s[2] += t2; \
+    s[3] += t3; \
+    s[4] += t4; \
+    s[5] += t5; \
+    s[6] += t6; \
+    s[7] += t7;
+
+#define WUBU_GEMV_AVX512_BODY12(LOAD, HINT) \
+    const float *w0 = W; \
+    const float *w1 = W + 1u * stride; \
+    const float *w2 = W + 2u * stride; \
+    const float *w3 = W + 3u * stride; \
+    const float *w4 = W + 4u * stride; \
+    const float *w5 = W + 5u * stride; \
+    const float *w6 = W + 6u * stride; \
+    const float *w7 = W + 7u * stride; \
+    const float *w8 = W + 8u * stride; \
+    const float *w9 = W + 9u * stride; \
+    const float *w10 = W + 10u * stride; \
+    const float *w11 = W + 11u * stride; \
+    __m512 a0 = _mm512_setzero_ps(); \
+    __m512 a1 = _mm512_setzero_ps(); \
+    __m512 a2 = _mm512_setzero_ps(); \
+    __m512 a3 = _mm512_setzero_ps(); \
+    __m512 a4 = _mm512_setzero_ps(); \
+    __m512 a5 = _mm512_setzero_ps(); \
+    __m512 a6 = _mm512_setzero_ps(); \
+    __m512 a7 = _mm512_setzero_ps(); \
+    __m512 a8 = _mm512_setzero_ps(); \
+    __m512 a9 = _mm512_setzero_ps(); \
+    __m512 a10 = _mm512_setzero_ps(); \
+    __m512 a11 = _mm512_setzero_ps(); \
+    size_t k = 0u; \
+    for (; k + 16u <= len; k += 16u) { \
+        if (k + pf < len) { \
+            _mm_prefetch((const char *)(w0 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w1 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w2 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w3 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w4 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w5 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w6 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w7 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w8 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w9 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w10 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w11 + k + pf), HINT); \
+        } \
+        __m512 vx = LOAD(x + k); \
+        a0 = _mm512_fmadd_ps(LOAD(w0 + k), vx, a0); \
+        a1 = _mm512_fmadd_ps(LOAD(w1 + k), vx, a1); \
+        a2 = _mm512_fmadd_ps(LOAD(w2 + k), vx, a2); \
+        a3 = _mm512_fmadd_ps(LOAD(w3 + k), vx, a3); \
+        a4 = _mm512_fmadd_ps(LOAD(w4 + k), vx, a4); \
+        a5 = _mm512_fmadd_ps(LOAD(w5 + k), vx, a5); \
+        a6 = _mm512_fmadd_ps(LOAD(w6 + k), vx, a6); \
+        a7 = _mm512_fmadd_ps(LOAD(w7 + k), vx, a7); \
+        a8 = _mm512_fmadd_ps(LOAD(w8 + k), vx, a8); \
+        a9 = _mm512_fmadd_ps(LOAD(w9 + k), vx, a9); \
+        a10 = _mm512_fmadd_ps(LOAD(w10 + k), vx, a10); \
+        a11 = _mm512_fmadd_ps(LOAD(w11 + k), vx, a11); \
+    } \
+    float t0 = _mm512_reduce_add_ps(a0); \
+    float t1 = _mm512_reduce_add_ps(a1); \
+    float t2 = _mm512_reduce_add_ps(a2); \
+    float t3 = _mm512_reduce_add_ps(a3); \
+    float t4 = _mm512_reduce_add_ps(a4); \
+    float t5 = _mm512_reduce_add_ps(a5); \
+    float t6 = _mm512_reduce_add_ps(a6); \
+    float t7 = _mm512_reduce_add_ps(a7); \
+    float t8 = _mm512_reduce_add_ps(a8); \
+    float t9 = _mm512_reduce_add_ps(a9); \
+    float t10 = _mm512_reduce_add_ps(a10); \
+    float t11 = _mm512_reduce_add_ps(a11); \
+    for (; k < len; k++) { \
+        float xk = x[k]; \
+        t0 += w0[k] * xk; \
+        t1 += w1[k] * xk; \
+        t2 += w2[k] * xk; \
+        t3 += w3[k] * xk; \
+        t4 += w4[k] * xk; \
+        t5 += w5[k] * xk; \
+        t6 += w6[k] * xk; \
+        t7 += w7[k] * xk; \
+        t8 += w8[k] * xk; \
+        t9 += w9[k] * xk; \
+        t10 += w10[k] * xk; \
+        t11 += w11[k] * xk; \
+    } \
+    s[0] += t0; \
+    s[1] += t1; \
+    s[2] += t2; \
+    s[3] += t3; \
+    s[4] += t4; \
+    s[5] += t5; \
+    s[6] += t6; \
+    s[7] += t7; \
+    s[8] += t8; \
+    s[9] += t9; \
+    s[10] += t10; \
+    s[11] += t11;
+
+#define WUBU_GEMV_AVX512_BODY16(LOAD, HINT) \
+    const float *w0 = W; \
+    const float *w1 = W + 1u * stride; \
+    const float *w2 = W + 2u * stride; \
+    const float *w3 = W + 3u * stride; \
+    const float *w4 = W + 4u * stride; \
+    const float *w5 = W + 5u * stride; \
+    const float *w6 = W + 6u * stride; \
+    const float *w7 = W + 7u * stride; \
+    const float *w8 = W + 8u * stride; \
+    const float *w9 = W + 9u * stride; \
+    const float *w10 = W + 10u * stride; \
+    const float *w11 = W + 11u * stride; \
+    const float *w12 = W + 12u * stride; \
+    const float *w13 = W + 13u * stride; \
+    const float *w14 = W + 14u * stride; \
+    const float *w15 = W + 15u * stride; \
+    __m512 a0 = _mm512_setzero_ps(); \
+    __m512 a1 = _mm512_setzero_ps(); \
+    __m512 a2 = _mm512_setzero_ps(); \
+    __m512 a3 = _mm512_setzero_ps(); \
+    __m512 a4 = _mm512_setzero_ps(); \
+    __m512 a5 = _mm512_setzero_ps(); \
+    __m512 a6 = _mm512_setzero_ps(); \
+    __m512 a7 = _mm512_setzero_ps(); \
+    __m512 a8 = _mm512_setzero_ps(); \
+    __m512 a9 = _mm512_setzero_ps(); \
+    __m512 a10 = _mm512_setzero_ps(); \
+    __m512 a11 = _mm512_setzero_ps(); \
+    __m512 a12 = _mm512_setzero_ps(); \
+    __m512 a13 = _mm512_setzero_ps(); \
+    __m512 a14 = _mm512_setzero_ps(); \
+    __m512 a15 = _mm512_setzero_ps(); \
+    size_t k = 0u; \
+    for (; k + 16u <= len; k += 16u) { \
+        if (k + pf < len) { \
+            _mm_prefetch((const char *)(w0 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w1 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w2 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w3 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w4 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w5 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w6 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w7 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w8 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w9 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w10 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w11 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w12 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w13 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w14 + k + pf), HINT); \
+            _mm_prefetch((const char *)(w15 + k + pf), HINT); \
+        } \
+        __m512 vx = LOAD(x + k); \
+        a0 = _mm512_fmadd_ps(LOAD(w0 + k), vx, a0); \
+        a1 = _mm512_fmadd_ps(LOAD(w1 + k), vx, a1); \
+        a2 = _mm512_fmadd_ps(LOAD(w2 + k), vx, a2); \
+        a3 = _mm512_fmadd_ps(LOAD(w3 + k), vx, a3); \
+        a4 = _mm512_fmadd_ps(LOAD(w4 + k), vx, a4); \
+        a5 = _mm512_fmadd_ps(LOAD(w5 + k), vx, a5); \
+        a6 = _mm512_fmadd_ps(LOAD(w6 + k), vx, a6); \
+        a7 = _mm512_fmadd_ps(LOAD(w7 + k), vx, a7); \
+        a8 = _mm512_fmadd_ps(LOAD(w8 + k), vx, a8); \
+        a9 = _mm512_fmadd_ps(LOAD(w9 + k), vx, a9); \
+        a10 = _mm512_fmadd_ps(LOAD(w10 + k), vx, a10); \
+        a11 = _mm512_fmadd_ps(LOAD(w11 + k), vx, a11); \
+        a12 = _mm512_fmadd_ps(LOAD(w12 + k), vx, a12); \
+        a13 = _mm512_fmadd_ps(LOAD(w13 + k), vx, a13); \
+        a14 = _mm512_fmadd_ps(LOAD(w14 + k), vx, a14); \
+        a15 = _mm512_fmadd_ps(LOAD(w15 + k), vx, a15); \
+    } \
+    float t0 = _mm512_reduce_add_ps(a0); \
+    float t1 = _mm512_reduce_add_ps(a1); \
+    float t2 = _mm512_reduce_add_ps(a2); \
+    float t3 = _mm512_reduce_add_ps(a3); \
+    float t4 = _mm512_reduce_add_ps(a4); \
+    float t5 = _mm512_reduce_add_ps(a5); \
+    float t6 = _mm512_reduce_add_ps(a6); \
+    float t7 = _mm512_reduce_add_ps(a7); \
+    float t8 = _mm512_reduce_add_ps(a8); \
+    float t9 = _mm512_reduce_add_ps(a9); \
+    float t10 = _mm512_reduce_add_ps(a10); \
+    float t11 = _mm512_reduce_add_ps(a11); \
+    float t12 = _mm512_reduce_add_ps(a12); \
+    float t13 = _mm512_reduce_add_ps(a13); \
+    float t14 = _mm512_reduce_add_ps(a14); \
+    float t15 = _mm512_reduce_add_ps(a15); \
+    for (; k < len; k++) { \
+        float xk = x[k]; \
+        t0 += w0[k] * xk; \
+        t1 += w1[k] * xk; \
+        t2 += w2[k] * xk; \
+        t3 += w3[k] * xk; \
+        t4 += w4[k] * xk; \
+        t5 += w5[k] * xk; \
+        t6 += w6[k] * xk; \
+        t7 += w7[k] * xk; \
+        t8 += w8[k] * xk; \
+        t9 += w9[k] * xk; \
+        t10 += w10[k] * xk; \
+        t11 += w11[k] * xk; \
+        t12 += w12[k] * xk; \
+        t13 += w13[k] * xk; \
+        t14 += w14[k] * xk; \
+        t15 += w15[k] * xk; \
+    } \
+    s[0] += t0; \
+    s[1] += t1; \
+    s[2] += t2; \
+    s[3] += t3; \
+    s[4] += t4; \
+    s[5] += t5; \
+    s[6] += t6; \
+    s[7] += t7; \
+    s[8] += t8; \
+    s[9] += t9; \
+    s[10] += t10; \
+    s[11] += t11; \
+    s[12] += t12; \
+    s[13] += t13; \
+    s[14] += t14; \
+    s[15] += t15;
+
+#define WUBU_GEMV_AVX2_DEFINE8(NAME, LOAD, HINT) \
+WUBU_TARGET_AVX2 static void NAME(const float *W, const float *x, float *s, \
+                          size_t stride, size_t len, size_t pf) \
+{ WUBU_GEMV_AVX2_BODY8(LOAD, HINT) }
+
+#define WUBU_GEMV_AVX2_DEFINE12(NAME, LOAD, HINT) \
+WUBU_TARGET_AVX2 static void NAME(const float *W, const float *x, float *s, \
+                          size_t stride, size_t len, size_t pf) \
+{ WUBU_GEMV_AVX2_BODY12(LOAD, HINT) }
+
+#define WUBU_GEMV_AVX512_DEFINE8(NAME, LOAD, HINT) \
+WUBU_TARGET_AVX512 static void NAME(const float *W, const float *x, float *s, \
+                          size_t stride, size_t len, size_t pf) \
+{ WUBU_GEMV_AVX512_BODY8(LOAD, HINT) }
+
+#define WUBU_GEMV_AVX512_DEFINE12(NAME, LOAD, HINT) \
+WUBU_TARGET_AVX512 static void NAME(const float *W, const float *x, float *s, \
+                          size_t stride, size_t len, size_t pf) \
+{ WUBU_GEMV_AVX512_BODY12(LOAD, HINT) }
+
+#define WUBU_GEMV_AVX512_DEFINE16(NAME, LOAD, HINT) \
+WUBU_TARGET_AVX512 static void NAME(const float *W, const float *x, float *s, \
+                          size_t stride, size_t len, size_t pf) \
+{ WUBU_GEMV_AVX512_BODY16(LOAD, HINT) }
+
+WUBU_GEMV_AVX2_DEFINE8(wubu_gemv_avx2_k8_a_nta, _mm256_load_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX2_DEFINE8(wubu_gemv_avx2_k8_a_t0, _mm256_load_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX2_DEFINE8(wubu_gemv_avx2_k8_u_nta, _mm256_loadu_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX2_DEFINE8(wubu_gemv_avx2_k8_u_t0, _mm256_loadu_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX2_DEFINE12(wubu_gemv_avx2_k12_a_nta, _mm256_load_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX2_DEFINE12(wubu_gemv_avx2_k12_a_t0, _mm256_load_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX2_DEFINE12(wubu_gemv_avx2_k12_u_nta, _mm256_loadu_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX2_DEFINE12(wubu_gemv_avx2_k12_u_t0, _mm256_loadu_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX512_DEFINE8(wubu_gemv_avx512_k8_a_nta, _mm512_load_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX512_DEFINE8(wubu_gemv_avx512_k8_a_t0, _mm512_load_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX512_DEFINE8(wubu_gemv_avx512_k8_u_nta, _mm512_loadu_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX512_DEFINE8(wubu_gemv_avx512_k8_u_t0, _mm512_loadu_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX512_DEFINE12(wubu_gemv_avx512_k12_a_nta, _mm512_load_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX512_DEFINE12(wubu_gemv_avx512_k12_a_t0, _mm512_load_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX512_DEFINE12(wubu_gemv_avx512_k12_u_nta, _mm512_loadu_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX512_DEFINE12(wubu_gemv_avx512_k12_u_t0, _mm512_loadu_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX512_DEFINE16(wubu_gemv_avx512_k16_a_nta, _mm512_load_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX512_DEFINE16(wubu_gemv_avx512_k16_a_t0, _mm512_load_ps, _MM_HINT_T0)
+WUBU_GEMV_AVX512_DEFINE16(wubu_gemv_avx512_k16_u_nta, _mm512_loadu_ps, _MM_HINT_NTA)
+WUBU_GEMV_AVX512_DEFINE16(wubu_gemv_avx512_k16_u_t0, _mm512_loadu_ps, _MM_HINT_T0)
+
+static void wubu_gemv_avx2_dispatch_k8(const float *W, const float *x, float *s,
+                              size_t stride, size_t len, bool aligned,
+                              bool nta, size_t pf)
+{
+    if (nta) {
+        if (aligned) wubu_gemv_avx2_k8_a_nta(W, x, s, stride, len, pf);
+        else wubu_gemv_avx2_k8_u_nta(W, x, s, stride, len, pf);
+    } else {
+        if (aligned) wubu_gemv_avx2_k8_a_t0(W, x, s, stride, len, pf);
+        else wubu_gemv_avx2_k8_u_t0(W, x, s, stride, len, pf);
+    }
+}
+
+static void wubu_gemv_avx2_dispatch_k12(const float *W, const float *x, float *s,
+                              size_t stride, size_t len, bool aligned,
+                              bool nta, size_t pf)
+{
+    if (nta) {
+        if (aligned) wubu_gemv_avx2_k12_a_nta(W, x, s, stride, len, pf);
+        else wubu_gemv_avx2_k12_u_nta(W, x, s, stride, len, pf);
+    } else {
+        if (aligned) wubu_gemv_avx2_k12_a_t0(W, x, s, stride, len, pf);
+        else wubu_gemv_avx2_k12_u_t0(W, x, s, stride, len, pf);
+    }
+}
+
+static void wubu_gemv_avx512_dispatch_k8(const float *W, const float *x, float *s,
+                              size_t stride, size_t len, bool aligned,
+                              bool nta, size_t pf)
+{
+    if (nta) {
+        if (aligned) wubu_gemv_avx512_k8_a_nta(W, x, s, stride, len, pf);
+        else wubu_gemv_avx512_k8_u_nta(W, x, s, stride, len, pf);
+    } else {
+        if (aligned) wubu_gemv_avx512_k8_a_t0(W, x, s, stride, len, pf);
+        else wubu_gemv_avx512_k8_u_t0(W, x, s, stride, len, pf);
+    }
+}
+
+static void wubu_gemv_avx512_dispatch_k12(const float *W, const float *x, float *s,
+                              size_t stride, size_t len, bool aligned,
+                              bool nta, size_t pf)
+{
+    if (nta) {
+        if (aligned) wubu_gemv_avx512_k12_a_nta(W, x, s, stride, len, pf);
+        else wubu_gemv_avx512_k12_u_nta(W, x, s, stride, len, pf);
+    } else {
+        if (aligned) wubu_gemv_avx512_k12_a_t0(W, x, s, stride, len, pf);
+        else wubu_gemv_avx512_k12_u_t0(W, x, s, stride, len, pf);
+    }
+}
+
+static void wubu_gemv_avx512_dispatch_k16(const float *W, const float *x, float *s,
+                              size_t stride, size_t len, bool aligned,
+                              bool nta, size_t pf)
+{
+    if (nta) {
+        if (aligned) wubu_gemv_avx512_k16_a_nta(W, x, s, stride, len, pf);
+        else wubu_gemv_avx512_k16_u_nta(W, x, s, stride, len, pf);
+    } else {
+        if (aligned) wubu_gemv_avx512_k16_a_t0(W, x, s, stride, len, pf);
+        else wubu_gemv_avx512_k16_u_t0(W, x, s, stride, len, pf);
+    }
+}
+
+#endif /* WUBU_HAS_RUNTIME_SIMD */
+
+static void wubu_gemv_block_f32(const float *W, const float *x, float *s,
+                                size_t nrows, size_t stride, size_t len,
+                                const WuBuGemvPlan *plan)
+{
+    if (nrows == 0u || len == 0u) return;
+#if defined(WUBU_HAS_RUNTIME_SIMD)
+    if (plan->isa == 512 && len >= 16u && nrows >= 8u) {
+        if (nrows == 12u) {
+            wubu_gemv_avx512_dispatch_k12(W, x, s, stride, len, plan->aligned,
+                                          plan->prefetch_nta, plan->prefetch_floats);
+            return;
+        }
+        size_t i = 0u;
+        for (; i + 16u <= nrows; i += 16u)
+            wubu_gemv_avx512_dispatch_k16(W + i * stride, x, s + i, stride, len,
+                                          plan->aligned, plan->prefetch_nta,
+                                          plan->prefetch_floats);
+        for (; i + 8u <= nrows; i += 8u)
+            wubu_gemv_avx512_dispatch_k8(W + i * stride, x, s + i, stride, len,
+                                         plan->aligned, plan->prefetch_nta,
+                                         plan->prefetch_floats);
+        for (; i < nrows; i++)
+            s[i] += wubu_dot_dual_acc_f32(W + i * stride, x, len);
+        return;
+    }
+    if (plan->isa >= 2 && len >= 8u && nrows >= 8u) {
+        if (nrows == 12u) {
+            wubu_gemv_avx2_dispatch_k12(W, x, s, stride, len, plan->aligned,
+                                        plan->prefetch_nta, plan->prefetch_floats);
+            return;
+        }
+        size_t i = 0u;
+        for (; i + 8u <= nrows; i += 8u)
+            wubu_gemv_avx2_dispatch_k8(W + i * stride, x, s + i, stride, len,
+                                       plan->aligned, plan->prefetch_nta,
+                                       plan->prefetch_floats);
+        for (; i < nrows; i++)
+            s[i] += wubu_dot_dual_acc_f32(W + i * stride, x, len);
+        return;
+    }
+#endif
+    for (size_t i = 0u; i < nrows; i++)
+        s[i] += wubu_dot_dual_acc_f32(W + i * stride, x, len);
+}
+
+static void wubu_gemv_block_accumulate(const float *W, const float *x, float *s,
+                                       size_t nrows, size_t cols, size_t k_block,
+                                       const WuBuGemvPlan *plan)
+{
+    if (k_block == 0u || k_block >= cols) {
+        wubu_gemv_block_f32(W, x, s, nrows, cols, cols, plan);
+        return;
+    }
+    for (size_t k0 = 0u; k0 < cols; k0 += k_block) {
+        size_t klen = (k0 + k_block <= cols) ? k_block : (cols - k0);
+        wubu_gemv_block_f32(W + k0, x + k0, s, nrows, cols, klen, plan);
+    }
 }
 
 /* Wave 4B: 8-row unrolled AVX-512F / AVX2+FMA GEMV (W2500-1501, W2500-0463).
- * Row blocks and the k blocking factor are derived from the L1d cache size,
+ * Row blocks and the k blocking factor are derived from the cache size,
  * loads are aligned where possible and streamed with prefetch hints. */
 void wubu_gemv_f32_simd(const float *W, const float *x, float *y,
                         size_t rows, size_t cols, bool accumulate)
 {
-    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    if (wubu_gemv_validate(W, x, y, rows, cols) != WUBU_TILING_OK) return;
+    if (rows == 0u || cols == 0u) return;
     if (!wubu_scan_finite_maxabs(x, cols, NULL)) {
         if (!accumulate) memset(y, 0, rows * sizeof(float));
+        wubu_gemv_set_error(WUBU_TILING_ERR_NONFINITE);
         return;
     }
-    const float bound = wubu_gemv_output_bound();
-#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
-    const size_t kb = wubu_gemv_kblock(cols);
-    const size_t pf = 64u / sizeof(float);
-#endif
+    const float bound = wubu_gemv_norm_bound(cols);
+    const WuBuGemvPlan plan = wubu_gemv_plan(W, x, rows, cols);
+    if (plan.isa == 0) {
+        for (size_t r = 0u; r < rows; r++) {
+            const float *wr = W + r * cols;
+            float s = 0.0f;
+            for (size_t k = 0u; k < cols; k++) s += wr[k] * x[k];
+            y[r] = wubu_gemv_finish(s, y[r], accumulate, bound);
+        }
+        return;
+    }
     size_t r = 0u;
-#if defined(__AVX512F__)
     for (; r + 7u < rows; r += 8u) {
-        const float *w0 = W + (r + 0u) * cols;
-        const float *w1 = W + (r + 1u) * cols;
-        const float *w2 = W + (r + 2u) * cols;
-        const float *w3 = W + (r + 3u) * cols;
-        const float *w4 = W + (r + 4u) * cols;
-        const float *w5 = W + (r + 5u) * cols;
-        const float *w6 = W + (r + 6u) * cols;
-        const float *w7 = W + (r + 7u) * cols;
-        float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (size_t k0 = 0u; k0 < cols; k0 += kb) {
-            size_t kend = (k0 + kb <= cols) ? (k0 + kb) : cols;
-            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
-            __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
-            __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
-            size_t k = k0;
-            for (; k + 15u < kend; k += 16u) {
-                if (k + pf < kend) {
-                    _mm_prefetch((const char *)(w0 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w1 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w2 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w3 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w4 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w5 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w6 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w7 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(x + k + pf), _MM_HINT_T0);
-                }
-                __m512 vx = _mm512_loadu_ps(x + k);
-                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w0 + k), vx, a0);
-                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w1 + k), vx, a1);
-                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(w2 + k), vx, a2);
-                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(w3 + k), vx, a3);
-                a4 = _mm512_fmadd_ps(_mm512_loadu_ps(w4 + k), vx, a4);
-                a5 = _mm512_fmadd_ps(_mm512_loadu_ps(w5 + k), vx, a5);
-                a6 = _mm512_fmadd_ps(_mm512_loadu_ps(w6 + k), vx, a6);
-                a7 = _mm512_fmadd_ps(_mm512_loadu_ps(w7 + k), vx, a7);
-            }
-            s[0] += _mm512_reduce_add_ps(a0);
-            s[1] += _mm512_reduce_add_ps(a1);
-            s[2] += _mm512_reduce_add_ps(a2);
-            s[3] += _mm512_reduce_add_ps(a3);
-            s[4] += _mm512_reduce_add_ps(a4);
-            s[5] += _mm512_reduce_add_ps(a5);
-            s[6] += _mm512_reduce_add_ps(a6);
-            s[7] += _mm512_reduce_add_ps(a7);
-            for (; k < kend; k++) {
-                float xk = x[k];
-                s[0] += w0[k] * xk; s[1] += w1[k] * xk;
-                s[2] += w2[k] * xk; s[3] += w3[k] * xk;
-                s[4] += w4[k] * xk; s[5] += w5[k] * xk;
-                s[6] += w6[k] * xk; s[7] += w7[k] * xk;
-            }
-        }
-        for (size_t u = 0; u < 8u; u++) {
+        float s[8] = {0.0f, 0.0f};
+        wubu_gemv_block_accumulate(W + r * cols, x, s, 8u, cols,
+                                   plan.k_block, &plan);
+        for (size_t u = 0u; u < 8u; u++)
             y[r + u] = wubu_gemv_finish(s[u], y[r + u], accumulate, bound);
-        }
     }
-#elif defined(__AVX2__) && defined(__FMA__)
-    for (; r + 7u < rows; r += 8u) {
-        const float *w0 = W + (r + 0u) * cols;
-        const float *w1 = W + (r + 1u) * cols;
-        const float *w2 = W + (r + 2u) * cols;
-        const float *w3 = W + (r + 3u) * cols;
-        const float *w4 = W + (r + 4u) * cols;
-        const float *w5 = W + (r + 5u) * cols;
-        const float *w6 = W + (r + 6u) * cols;
-        const float *w7 = W + (r + 7u) * cols;
-        float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (size_t k0 = 0u; k0 < cols; k0 += kb) {
-            size_t kend = (k0 + kb <= cols) ? (k0 + kb) : cols;
-            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-            __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
-            __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
-            size_t k = k0;
-            for (; k + 7u < kend; k += 8u) {
-                if (k + pf < kend) {
-                    _mm_prefetch((const char *)(w0 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w1 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w2 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w3 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w4 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w5 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w6 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w7 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(x + k + pf), _MM_HINT_T0);
-                }
-                __m256 vx = _mm256_loadu_ps(x + k);
-                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), vx, a0);
-                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), vx, a1);
-                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), vx, a2);
-                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), vx, a3);
-                a4 = _mm256_fmadd_ps(_mm256_loadu_ps(w4 + k), vx, a4);
-                a5 = _mm256_fmadd_ps(_mm256_loadu_ps(w5 + k), vx, a5);
-                a6 = _mm256_fmadd_ps(_mm256_loadu_ps(w6 + k), vx, a6);
-                a7 = _mm256_fmadd_ps(_mm256_loadu_ps(w7 + k), vx, a7);
-            }
-            s[0] += wubu_hsum256_ps(a0); s[1] += wubu_hsum256_ps(a1);
-            s[2] += wubu_hsum256_ps(a2); s[3] += wubu_hsum256_ps(a3);
-            s[4] += wubu_hsum256_ps(a4); s[5] += wubu_hsum256_ps(a5);
-            s[6] += wubu_hsum256_ps(a6); s[7] += wubu_hsum256_ps(a7);
-            for (; k < kend; k++) {
-                float xk = x[k];
-                s[0] += w0[k] * xk; s[1] += w1[k] * xk;
-                s[2] += w2[k] * xk; s[3] += w3[k] * xk;
-                s[4] += w4[k] * xk; s[5] += w5[k] * xk;
-                s[6] += w6[k] * xk; s[7] += w7[k] * xk;
-            }
-        }
-        for (size_t u = 0; u < 8u; u++) {
-            y[r + u] = wubu_gemv_finish(s[u], y[r + u], accumulate, bound);
-        }
-    }
-#endif
     for (; r < rows; r++) {
         const float *wr = W + r * cols;
         float s = 0.0f;
-        for (size_t k = 0; k < cols; k++) s += wr[k] * x[k];
+        for (size_t k = 0u; k < cols; k++) s += wr[k] * x[k];
         y[r] = wubu_gemv_finish(s, y[r], accumulate, bound);
     }
-#if defined(__AVX2__)
-    _mm256_zeroupper();
-#endif
 }
 
 /* ============================================================================
@@ -1439,363 +2089,278 @@ static bool wubu_gemv_prepare_x(const float *x, size_t cols,
 {
     if (!wubu_scan_finite_maxabs(x, cols, NULL)) {
         if (!accumulate) memset(y, 0, rows * sizeof(float));
+        wubu_gemv_set_error(WUBU_TILING_ERR_NONFINITE);
         return false;
     }
+    wubu_gemv_set_error(WUBU_TILING_OK);
     return true;
 }
 
-/* W2500-1504: Masked loads for the cols tail in matvec_f32 (zero-init elision W2500-1509) */
+/* W2500-1504: masked-tail GEMV, now sharing the cache-blocked row kernels. */
 void wubu_gemv_masked_tail_f32(const float *W, const float *x, float *y,
                                 size_t rows, size_t cols, bool accumulate)
 {
-    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    if (wubu_gemv_validate(W, x, y, rows, cols) != WUBU_TILING_OK) return;
+    if (rows == 0u || cols == 0u) return;
     if (!wubu_gemv_prepare_x(x, cols, y, rows, accumulate)) return;
-    const float bound = wubu_gemv_output_bound();
-#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
-    const size_t pf = 64u / sizeof(float);
-#endif
-#if defined(__AVX512F__)
-    size_t tail = cols & 15u;
-    __mmask16 mask = (tail == 0u) ? (__mmask16)0u
-                                  : (__mmask16)((1u << tail) - 1u);
-    size_t full = cols - tail;
+    const float bound = wubu_gemv_norm_bound(cols);
+    const WuBuGemvPlan plan = wubu_gemv_plan(W, x, rows, cols);
     for (size_t r = 0u; r < rows; r++) {
-        const float *wr = W + r * cols;
-        __m512 acc0 = _mm512_setzero_ps();
-        __m512 acc1 = _mm512_setzero_ps();
-        size_t k = 0u;
-        for (; k + 31u < full; k += 32u) {
-            if (k + pf < full) {
-                _mm_prefetch((const char *)(wr + k + pf), _MM_HINT_T0);
-                _mm_prefetch((const char *)(x + k + pf), _MM_HINT_T0);
-            }
-            acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr + k), _mm512_loadu_ps(x + k), acc0);
-            acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(wr + k + 16u), _mm512_loadu_ps(x + k + 16u), acc1);
-        }
-        for (; k < full; k += 16u) {
-            acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr + k), _mm512_loadu_ps(x + k), acc0);
-        }
-        if (tail > 0u) {
-            __m512 wv = _mm512_maskz_loadu_ps(mask, wr + full);
-            __m512 xv = _mm512_maskz_loadu_ps(mask, x + full);
-            acc0 = _mm512_fmadd_ps(wv, xv, acc0);
-        }
-        float val = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
-        y[r] = wubu_gemv_finish(val, y[r], accumulate, bound);
+        float s = 0.0f;
+        wubu_gemv_block_accumulate(W + r * cols, x, &s, 1u, cols,
+                                   plan.k_block, &plan);
+        y[r] = wubu_gemv_finish(s, y[r], accumulate, bound);
     }
-#elif defined(__AVX2__) && defined(__FMA__)
-    size_t tail = cols & 7u;
-    int32_t m_arr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (size_t i = 0u; i < tail; i++) m_arr[i] = -1;
-    __m256i mask = _mm256_loadu_si256((const __m256i *)m_arr);
-    size_t full = cols - tail;
-
-    for (size_t r = 0u; r < rows; r++) {
-        const float *wr = W + r * cols;
-        __m256 acc0 = _mm256_setzero_ps();
-        __m256 acc1 = _mm256_setzero_ps();
-        size_t k = 0u;
-        for (; k + 15u < full; k += 16u) {
-            if (k + pf < full) {
-                _mm_prefetch((const char *)(wr + k + pf), _MM_HINT_T0);
-                _mm_prefetch((const char *)(x + k + pf), _MM_HINT_T0);
-            }
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k),      _mm256_loadu_ps(x + k),      acc0);
-            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 8u), _mm256_loadu_ps(x + k + 8u), acc1);
-        }
-        for (; k < full; k += 8u) {
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k), _mm256_loadu_ps(x + k), acc0);
-        }
-        if (tail > 0u) {
-            __m256 wv = _mm256_maskload_ps(wr + full, mask);
-            __m256 xv = _mm256_maskload_ps(x  + full, mask);
-            acc0 = _mm256_fmadd_ps(wv, xv, acc0);
-        }
-        float val = wubu_hsum256_ps(_mm256_add_ps(acc0, acc1));
-        y[r] = wubu_gemv_finish(val, y[r], accumulate, bound);
-    }
-#else
-    for (size_t r = 0u; r < rows; r++) {
-        float val = wubu_dot_dual_acc_f32(W + r * cols, x, cols);
-        y[r] = wubu_gemv_finish(val, y[r], accumulate, bound);
-    }
-#endif
-#if defined(__AVX2__)
-    _mm256_zeroupper();
-#endif
 }
 
 /* W2500-1502: 12-row FMA matvec kernel for d_model=128 */
 void wubu_gemv_12row_f32(const float *W, const float *x, float *y,
                          size_t rows, size_t cols, bool accumulate)
 {
-    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    if (wubu_gemv_validate(W, x, y, rows, cols) != WUBU_TILING_OK) return;
+    if (rows == 0u || cols == 0u) return;
     if (!wubu_gemv_prepare_x(x, cols, y, rows, accumulate)) return;
-#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
-    const float bound = wubu_gemv_output_bound();
-    const size_t kb = wubu_gemv_kblock(cols);
-    const size_t pf = 64u / sizeof(float);
-#endif
+    const float bound = wubu_gemv_norm_bound(cols);
+    const WuBuGemvPlan plan = wubu_gemv_plan(W, x, rows, cols);
     size_t r = 0u;
-#if defined(__AVX512F__)
-    for (; r + 12u <= rows; r += 12u) {
-        const float *w0  = W + (r +  0u) * cols;
-        const float *w1  = W + (r +  1u) * cols;
-        const float *w2  = W + (r +  2u) * cols;
-        const float *w3  = W + (r +  3u) * cols;
-        const float *w4  = W + (r +  4u) * cols;
-        const float *w5  = W + (r +  5u) * cols;
-        const float *w6  = W + (r +  6u) * cols;
-        const float *w7  = W + (r +  7u) * cols;
-        const float *w8  = W + (r +  8u) * cols;
-        const float *w9  = W + (r +  9u) * cols;
-        const float *w10 = W + (r + 10u) * cols;
-        const float *w11 = W + (r + 11u) * cols;
-        float s[12] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (size_t k0 = 0u; k0 < cols; k0 += kb) {
-            size_t kend = (k0 + kb <= cols) ? (k0 + kb) : cols;
-            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
-            __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
-            __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
-            __m512 a8 = _mm512_setzero_ps(), a9 = _mm512_setzero_ps();
-            __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
-            size_t k = k0;
-            for (; k + 15u < kend; k += 16u) {
-                if (k + pf < kend) {
-                    _mm_prefetch((const char *)(w0  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w1  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w2  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w3  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w4  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w5  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w6  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w7  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w8  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w9  + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w10 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(w11 + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(x + k + pf), _MM_HINT_T0);
-                }
-                __m512 vx = _mm512_loadu_ps(x + k);
-                a0  = _mm512_fmadd_ps(_mm512_loadu_ps(w0  + k), vx, a0);
-                a1  = _mm512_fmadd_ps(_mm512_loadu_ps(w1  + k), vx, a1);
-                a2  = _mm512_fmadd_ps(_mm512_loadu_ps(w2  + k), vx, a2);
-                a3  = _mm512_fmadd_ps(_mm512_loadu_ps(w3  + k), vx, a3);
-                a4  = _mm512_fmadd_ps(_mm512_loadu_ps(w4  + k), vx, a4);
-                a5  = _mm512_fmadd_ps(_mm512_loadu_ps(w5  + k), vx, a5);
-                a6  = _mm512_fmadd_ps(_mm512_loadu_ps(w6  + k), vx, a6);
-                a7  = _mm512_fmadd_ps(_mm512_loadu_ps(w7  + k), vx, a7);
-                a8  = _mm512_fmadd_ps(_mm512_loadu_ps(w8  + k), vx, a8);
-                a9  = _mm512_fmadd_ps(_mm512_loadu_ps(w9  + k), vx, a9);
-                a10 = _mm512_fmadd_ps(_mm512_loadu_ps(w10 + k), vx, a10);
-                a11 = _mm512_fmadd_ps(_mm512_loadu_ps(w11 + k), vx, a11);
-            }
-            s[0]  += _mm512_reduce_add_ps(a0);  s[1]  += _mm512_reduce_add_ps(a1);
-            s[2]  += _mm512_reduce_add_ps(a2);  s[3]  += _mm512_reduce_add_ps(a3);
-            s[4]  += _mm512_reduce_add_ps(a4);  s[5]  += _mm512_reduce_add_ps(a5);
-            s[6]  += _mm512_reduce_add_ps(a6);  s[7]  += _mm512_reduce_add_ps(a7);
-            s[8]  += _mm512_reduce_add_ps(a8);  s[9]  += _mm512_reduce_add_ps(a9);
-            s[10] += _mm512_reduce_add_ps(a10); s[11] += _mm512_reduce_add_ps(a11);
-            for (; k < kend; k++) {
-                float xk = x[k];
-                s[0]  += w0[k]  * xk; s[1]  += w1[k]  * xk;
-                s[2]  += w2[k]  * xk; s[3]  += w3[k]  * xk;
-                s[4]  += w4[k]  * xk; s[5]  += w5[k]  * xk;
-                s[6]  += w6[k]  * xk; s[7]  += w7[k]  * xk;
-                s[8]  += w8[k]  * xk; s[9]  += w9[k]  * xk;
-                s[10] += w10[k] * xk; s[11] += w11[k] * xk;
-            }
-        }
-        for (size_t u = 0u; u < 12u; u++) {
+    for (; r + 11u < rows; r += 12u) {
+        float s[12];
+        for (size_t u = 0u; u < 12u; u++) s[u] = 0.0f;
+        wubu_gemv_block_accumulate(W + r * cols, x, s, 12u, cols,
+                                   plan.k_block, &plan);
+        for (size_t u = 0u; u < 12u; u++)
             y[r + u] = wubu_gemv_finish(s[u], y[r + u], accumulate, bound);
-        }
     }
-#elif defined(__AVX2__) && defined(__FMA__)
-    for (; r + 12u <= rows; r += 12u) {
-        float s[12] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (size_t k0 = 0u; k0 < cols; k0 += kb) {
-            size_t kend = (k0 + kb <= cols) ? (k0 + kb) : cols;
-            __m256 a[12];
-            for (int i = 0; i < 12; i++) a[i] = _mm256_setzero_ps();
-            size_t k = k0;
-            for (; k + 7u < kend; k += 8u) {
-                __m256 xv = _mm256_loadu_ps(x + k);
-                for (int i = 0; i < 12; i++) {
-                    const float *wi = W + (r + (size_t)i) * cols;
-                    if (k + pf < kend)
-                        _mm_prefetch((const char *)(wi + k + pf), _MM_HINT_T0);
-                    a[i] = _mm256_fmadd_ps(_mm256_loadu_ps(wi + k), xv, a[i]);
-                }
-            }
-            for (int i = 0; i < 12; i++) {
-                s[i] += wubu_hsum256_ps(a[i]);
-                const float *wr = W + (r + (size_t)i) * cols;
-                for (size_t tk = k; tk < kend; tk++) s[i] += wr[tk] * x[tk];
-            }
-        }
-        for (size_t u = 0u; u < 12u; u++) {
-            y[r + u] = wubu_gemv_finish(s[u], y[r + u], accumulate, bound);
-        }
-    }
-#endif
-    if (r < rows) {
-        wubu_gemv_masked_tail_f32(W + r * cols, x, y + r, rows - r, cols, accumulate);
-    }
-#if defined(__AVX2__)
-    _mm256_zeroupper();
-#endif
+    if (r < rows)
+        wubu_gemv_masked_tail_f32(W + r * cols, x, y + r, rows - r, cols,
+                                  accumulate);
 }
 
 /* W2500-1503: 16-row matvec kernel for lm_head V=256 */
 void wubu_gemv_16row_f32(const float *W, const float *x, float *y,
                          size_t rows, size_t cols, bool accumulate)
 {
-    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    if (wubu_gemv_validate(W, x, y, rows, cols) != WUBU_TILING_OK) return;
+    if (rows == 0u || cols == 0u) return;
     if (!wubu_gemv_prepare_x(x, cols, y, rows, accumulate)) return;
-#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
-    const float bound = wubu_gemv_output_bound();
-    const size_t kb = wubu_gemv_kblock(cols);
-    const size_t pf = 64u / sizeof(float);
-#endif
+    const float bound = wubu_gemv_norm_bound(cols);
+    const WuBuGemvPlan plan = wubu_gemv_plan(W, x, rows, cols);
     size_t r = 0u;
-#if defined(__AVX512F__)
-    for (; r + 16u <= rows; r += 16u) {
-        const float *ws[16];
-        for (size_t i = 0u; i < 16u; i++) ws[i] = W + (r + i) * cols;
+    for (; r + 15u < rows; r += 16u) {
         float s[16];
-        for (size_t i = 0u; i < 16u; i++) s[i] = 0.0f;
-        for (size_t k0 = 0u; k0 < cols; k0 += kb) {
-            size_t kend = (k0 + kb <= cols) ? (k0 + kb) : cols;
-            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
-            __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
-            __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
-            __m512 a8 = _mm512_setzero_ps(), a9 = _mm512_setzero_ps();
-            __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
-            __m512 a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
-            __m512 a14 = _mm512_setzero_ps(), a15 = _mm512_setzero_ps();
-            size_t k = k0;
-            for (; k + 15u < kend; k += 16u) {
-                if (k + pf < kend) {
-                    for (size_t i = 0u; i < 16u; i++)
-                        _mm_prefetch((const char *)(ws[i] + k + pf), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(x + k + pf), _MM_HINT_T0);
-                }
-                __m512 vx = _mm512_loadu_ps(x + k);
-                a0  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[0]  + k), vx, a0);
-                a1  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[1]  + k), vx, a1);
-                a2  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[2]  + k), vx, a2);
-                a3  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[3]  + k), vx, a3);
-                a4  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[4]  + k), vx, a4);
-                a5  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[5]  + k), vx, a5);
-                a6  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[6]  + k), vx, a6);
-                a7  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[7]  + k), vx, a7);
-                a8  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[8]  + k), vx, a8);
-                a9  = _mm512_fmadd_ps(_mm512_loadu_ps(ws[9]  + k), vx, a9);
-                a10 = _mm512_fmadd_ps(_mm512_loadu_ps(ws[10] + k), vx, a10);
-                a11 = _mm512_fmadd_ps(_mm512_loadu_ps(ws[11] + k), vx, a11);
-                a12 = _mm512_fmadd_ps(_mm512_loadu_ps(ws[12] + k), vx, a12);
-                a13 = _mm512_fmadd_ps(_mm512_loadu_ps(ws[13] + k), vx, a13);
-                a14 = _mm512_fmadd_ps(_mm512_loadu_ps(ws[14] + k), vx, a14);
-                a15 = _mm512_fmadd_ps(_mm512_loadu_ps(ws[15] + k), vx, a15);
-            }
-            s[0]  += _mm512_reduce_add_ps(a0);  s[1]  += _mm512_reduce_add_ps(a1);
-            s[2]  += _mm512_reduce_add_ps(a2);  s[3]  += _mm512_reduce_add_ps(a3);
-            s[4]  += _mm512_reduce_add_ps(a4);  s[5]  += _mm512_reduce_add_ps(a5);
-            s[6]  += _mm512_reduce_add_ps(a6);  s[7]  += _mm512_reduce_add_ps(a7);
-            s[8]  += _mm512_reduce_add_ps(a8);  s[9]  += _mm512_reduce_add_ps(a9);
-            s[10] += _mm512_reduce_add_ps(a10); s[11] += _mm512_reduce_add_ps(a11);
-            s[12] += _mm512_reduce_add_ps(a12); s[13] += _mm512_reduce_add_ps(a13);
-            s[14] += _mm512_reduce_add_ps(a14); s[15] += _mm512_reduce_add_ps(a15);
-            for (; k < kend; k++) {
-                float xk = x[k];
-                for (size_t i = 0u; i < 16u; i++) s[i] += ws[i][k] * xk;
-            }
-        }
-        for (size_t i = 0u; i < 16u; i++) {
-            y[r + i] = wubu_gemv_finish(s[i], y[r + i], accumulate, bound);
-        }
+        for (size_t u = 0u; u < 16u; u++) s[u] = 0.0f;
+        wubu_gemv_block_accumulate(W + r * cols, x, s, 16u, cols,
+                                   plan.k_block, &plan);
+        for (size_t u = 0u; u < 16u; u++)
+            y[r + u] = wubu_gemv_finish(s[u], y[r + u], accumulate, bound);
     }
-#elif defined(__AVX2__) && defined(__FMA__)
-    for (; r + 16u <= rows; r += 16u) {
-        /* Two 8-row passes over L1-resident x block keep all 16 YMM regs busy without spilling */
-        for (size_t half = 0u; half < 16u; half += 8u) {
-            const float *w0 = W + (r + half + 0u) * cols;
-            const float *w1 = W + (r + half + 1u) * cols;
-            const float *w2 = W + (r + half + 2u) * cols;
-            const float *w3 = W + (r + half + 3u) * cols;
-            const float *w4 = W + (r + half + 4u) * cols;
-            const float *w5 = W + (r + half + 5u) * cols;
-            const float *w6 = W + (r + half + 6u) * cols;
-            const float *w7 = W + (r + half + 7u) * cols;
-            float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (size_t k0 = 0u; k0 < cols; k0 += kb) {
-                size_t kend = (k0 + kb <= cols) ? (k0 + kb) : cols;
-                __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
-                __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
-                __m256 b4 = _mm256_setzero_ps(), b5 = _mm256_setzero_ps();
-                __m256 b6 = _mm256_setzero_ps(), b7 = _mm256_setzero_ps();
-                size_t k = k0;
-                for (; k + 7u < kend; k += 8u) {
-                    if (k + pf < kend) {
-                        _mm_prefetch((const char *)(w0 + k + pf), _MM_HINT_T0);
-                        _mm_prefetch((const char *)(w7 + k + pf), _MM_HINT_T0);
-                        _mm_prefetch((const char *)(x + k + pf), _MM_HINT_T0);
-                    }
-                    __m256 xv = _mm256_loadu_ps(x + k);
-                    b0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), xv, b0);
-                    b1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), xv, b1);
-                    b2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), xv, b2);
-                    b3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), xv, b3);
-                    b4 = _mm256_fmadd_ps(_mm256_loadu_ps(w4 + k), xv, b4);
-                    b5 = _mm256_fmadd_ps(_mm256_loadu_ps(w5 + k), xv, b5);
-                    b6 = _mm256_fmadd_ps(_mm256_loadu_ps(w6 + k), xv, b6);
-                    b7 = _mm256_fmadd_ps(_mm256_loadu_ps(w7 + k), xv, b7);
-                }
-                sums[0] += wubu_hsum256_ps(b0); sums[1] += wubu_hsum256_ps(b1);
-                sums[2] += wubu_hsum256_ps(b2); sums[3] += wubu_hsum256_ps(b3);
-                sums[4] += wubu_hsum256_ps(b4); sums[5] += wubu_hsum256_ps(b5);
-                sums[6] += wubu_hsum256_ps(b6); sums[7] += wubu_hsum256_ps(b7);
-                const float *ws[8] = { w0, w1, w2, w3, w4, w5, w6, w7 };
-                for (int i = 0; i < 8; i++) {
-                    for (size_t tk = k; tk < kend; tk++) sums[i] += ws[i][tk] * x[tk];
-                }
-            }
-            for (int i = 0; i < 8; i++) {
-                size_t ri = r + half + (size_t)i;
-                y[ri] = wubu_gemv_finish(sums[i], y[ri], accumulate, bound);
-            }
-        }
-    }
-#endif
-    if (r < rows) {
-        wubu_gemv_masked_tail_f32(W + r * cols, x, y + r, rows - r, cols, accumulate);
-    }
-#if defined(__AVX2__)
-    _mm256_zeroupper();
-#endif
+    if (r < rows)
+        wubu_gemv_masked_tail_f32(W + r * cols, x, y + r, rows - r, cols,
+                                  accumulate);
 }
 
-/* W2500-1518: K-blocked inner loop in matvec_f32 for L1 residency */
+/* W2500-1518: K-blocked matvec sharing the cache-blocked row kernels. */
 void wubu_gemv_kblocked_f32(const float *W, const float *x, float *y,
                             size_t rows, size_t cols, size_t k_block, bool accumulate)
 {
-    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    if (wubu_gemv_validate(W, x, y, rows, cols) != WUBU_TILING_OK) return;
+    if (rows == 0u || cols == 0u) return;
     if (!wubu_gemv_prepare_x(x, cols, y, rows, accumulate)) return;
-    const float bound = wubu_gemv_output_bound();
-    size_t kb = (k_block >= 16u) ? k_block : wubu_gemv_kblock(cols);
+    const float bound = wubu_gemv_norm_bound(cols);
+    WuBuGemvPlan plan = wubu_gemv_plan(W, x, rows, cols);
+    if (k_block >= 16u) plan.k_block = k_block;
+    if (plan.k_block == 0u || plan.k_block > cols) plan.k_block = cols;
+    size_t row_block = plan.row_block;
+    if (plan.isa == 0 || row_block < 8u) row_block = (plan.isa == 0) ? 1u : 8u;
+    if (plan.isa == 2 && row_block > 12u) row_block = 12u;
+    if (plan.isa == 512 && row_block > 16u) row_block = 16u;
     if (!accumulate) memset(y, 0, rows * sizeof(float));
-    for (size_t k0 = 0u; k0 < cols; k0 += kb) {
-        size_t klen = (k0 + kb <= cols) ? kb : (cols - k0);
-        for (size_t r = 0u; r < rows; r++) {
-            y[r] += wubu_dot_dual_acc_f32(W + r * cols + k0, x + k0, klen);
+    size_t r = 0u;
+    if (row_block >= 8u) {
+        for (; r + row_block <= rows; r += row_block) {
+            float s[16];
+            for (size_t u = 0u; u < row_block; u++) s[u] = 0.0f;
+            wubu_gemv_block_accumulate(W + r * cols, x, s, row_block, cols,
+                                       plan.k_block, &plan);
+            for (size_t u = 0u; u < row_block; u++)
+                y[r + u] = wubu_gemv_finish(y[r + u] + s[u], 0.0f, false, bound);
         }
     }
-    for (size_t r = 0u; r < rows; r++) {
-        y[r] = wubu_clamp_output(y[r], bound);
+    for (; r < rows; r++) {
+        float s = 0.0f;
+        for (size_t k0 = 0u; k0 < cols; k0 += plan.k_block) {
+            size_t klen = (k0 + plan.k_block <= cols) ? plan.k_block : (cols - k0);
+            s += wubu_dot_dual_acc_f32(W + r * cols + k0, x + k0, klen);
+        }
+        y[r] = wubu_gemv_finish(y[r] + s, 0.0f, false, bound);
     }
 }
+
+/* GAP-0063: brute-force differential oracle + boundary fuzz. Returns 0 on
+ * success, non-zero if any function drifts outside the tolerance or produces
+ * a non-finite output. */
+static uint64_t wubu_gemv_rng_next(uint64_t *state)
+{
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 2685821657736338717ULL;
+}
+
+static float wubu_gemv_rand_unit(uint64_t *state)
+{
+    return (float)((wubu_gemv_rng_next(state) >> 40) & 0xFFFFFFu) / (float)0x1000000u;
+}
+
+static double wubu_gemv_ref_dot_f64(const float *w, const float *x, size_t cols)
+{
+    double acc = 0.0;
+    for (size_t k = 0u; k < cols; k++) acc += (double)w[k] * (double)x[k];
+    return acc;
+}
+
+static int wubu_gemv_rows_within_tol(const float *y, const float *W,
+                                     const float *x, size_t rows, size_t cols,
+                                     double tol)
+{
+    for (size_t r = 0u; r < rows; r++) {
+        double ref = wubu_gemv_ref_dot_f64(W + r * cols, x, cols);
+        double got = (double)y[r];
+        if (!isfinite(got)) return 1;
+        if (fabs(got - ref) > tol * (1.0 + fabs(ref))) return 2;
+    }
+    return 0;
+}
+
+int wubu_gemv_self_test(uint64_t seed)
+{
+    enum { W09_MAXR = 96, W09_MAXC = 96 };
+    float Wbuf[W09_MAXR * W09_MAXC];
+    float xbuf[W09_MAXC];
+    float y1[W09_MAXR], y2[W09_MAXR], y3[W09_MAXR], y4[W09_MAXR];
+    const size_t boundary[] = { 0u, 1u, 2u, 3u, 7u, 8u, 9u, 12u, 15u, 16u,
+                                17u, 23u, 24u, 31u, 32u, 33u, 63u, 64u, 65u,
+                                95u, 96u };
+    uint64_t st = seed ? seed : 1u;
+    int failures = 0;
+
+    /* 1. Multi-seed differential oracle against a double-precision reference. */
+    for (int s = 0; s < 8; s++) {
+        uint64_t rs = st ^ (0x9E3779B97F4A7C15ULL * (uint64_t)(s + 1));
+        size_t rows = 1u + (size_t)(wubu_gemv_rng_next(&rs) % 19u);
+        size_t cols = 1u + (size_t)(wubu_gemv_rng_next(&rs) % 67u);
+        for (size_t i = 0u; i < rows * cols; i++)
+            Wbuf[i] = (wubu_gemv_rand_unit(&rs) * 2.0f - 1.0f) * 1.5f;
+        for (size_t k = 0u; k < cols; k++)
+            xbuf[k] = (wubu_gemv_rand_unit(&rs) * 2.0f - 1.0f) * 1.5f;
+        wubu_gemv_f32_simd(Wbuf, xbuf, y1, rows, cols, false);
+        wubu_gemv_12row_f32(Wbuf, xbuf, y2, rows, cols, false);
+        wubu_gemv_16row_f32(Wbuf, xbuf, y3, rows, cols, false);
+        wubu_gemv_kblocked_f32(Wbuf, xbuf, y4, rows, cols, 16u, false);
+        if (wubu_gemv_rows_within_tol(y1, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+        if (wubu_gemv_rows_within_tol(y2, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+        if (wubu_gemv_rows_within_tol(y3, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+        if (wubu_gemv_rows_within_tol(y4, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+    }
+
+    /* 1b. Discrete exact-match path: small integers are exactly representable. */
+    {
+        size_t rows = 8u, cols = 32u;
+        for (size_t i = 0u; i < rows * cols; i++)
+            Wbuf[i] = (float)((int)(wubu_gemv_rng_next(&st) % 9u) - 4);
+        for (size_t k = 0u; k < cols; k++)
+            xbuf[k] = (float)((int)(wubu_gemv_rng_next(&st) % 9u) - 4);
+        wubu_gemv_f32_simd(Wbuf, xbuf, y1, rows, cols, false);
+        wubu_gemv_12row_f32(Wbuf, xbuf, y2, rows, cols, false);
+        wubu_gemv_16row_f32(Wbuf, xbuf, y3, rows, cols, false);
+        wubu_gemv_kblocked_f32(Wbuf, xbuf, y4, rows, cols, 16u, false);
+        for (size_t r = 0u; r < rows; r++) {
+            long ref = 0;
+            for (size_t k = 0u; k < cols; k++)
+                ref += (long)Wbuf[r * cols + k] * (long)xbuf[k];
+            if (y1[r] != (float)ref || y2[r] != (float)ref ||
+                y3[r] != (float)ref || y4[r] != (float)ref) failures++;
+        }
+    }
+
+    /* 2. Boundary shapes: empty, singleton, unaligned, non-multiple width. */
+    for (size_t bi = 0u; bi < sizeof(boundary) / sizeof(boundary[0]); bi++) {
+        size_t rows = boundary[bi];
+        size_t cols = boundary[(bi * 7u + 3u) % (sizeof(boundary) / sizeof(boundary[0]))];
+        for (size_t i = 0u; i < rows * cols; i++)
+            Wbuf[i] = (float)((int)(wubu_gemv_rng_next(&st) % 17u) - 8) * 0.125f;
+        for (size_t k = 0u; k < cols; k++)
+            xbuf[k] = (float)((int)(wubu_gemv_rng_next(&st) % 17u) - 8) * 0.125f;
+        memset(y1, 0, sizeof(y1));
+        memset(y2, 0, sizeof(y2));
+        memset(y3, 0, sizeof(y3));
+        memset(y4, 0, sizeof(y4));
+        wubu_gemv_f32_simd(Wbuf, xbuf, y1, rows, cols, false);
+        wubu_gemv_12row_f32(Wbuf, xbuf, y2, rows, cols, false);
+        wubu_gemv_16row_f32(Wbuf, xbuf, y3, rows, cols, false);
+        wubu_gemv_kblocked_f32(Wbuf, xbuf, y4, rows, cols, 16u, false);
+        if (rows > 0u && cols > 0u) {
+            if (wubu_gemv_rows_within_tol(y1, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+            if (wubu_gemv_rows_within_tol(y2, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+            if (wubu_gemv_rows_within_tol(y3, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+            if (wubu_gemv_rows_within_tol(y4, Wbuf, xbuf, rows, cols, 1e-4)) failures++;
+        }
+    }
+
+    /* 3. 1,000 deterministic fuzz lengths: zero faults, 100% finite. */
+    for (size_t i = 0u; i < 1000u; i++) {
+        size_t rows = 1u + (i % 15u);
+        size_t cols = i % 97u;
+        for (size_t j = 0u; j < rows * cols; j++)
+            Wbuf[j] = (wubu_gemv_rand_unit(&st) * 2.0f - 1.0f);
+        for (size_t k = 0u; k < cols; k++)
+            xbuf[k] = (wubu_gemv_rand_unit(&st) * 2.0f - 1.0f);
+        memset(y1, 0, sizeof(y1));
+        if ((i % 4u) == 0u) wubu_gemv_f32_simd(Wbuf, xbuf, y1, rows, cols, false);
+        else if ((i % 4u) == 1u) wubu_gemv_12row_f32(Wbuf, xbuf, y1, rows, cols, false);
+        else if ((i % 4u) == 2u) wubu_gemv_16row_f32(Wbuf, xbuf, y1, rows, cols, false);
+        else wubu_gemv_kblocked_f32(Wbuf, xbuf, y1, rows, cols, 16u, false);
+        for (size_t r = 0u; r < rows; r++)
+            if (!isfinite(y1[r])) failures++;
+        if (cols > 0u && wubu_gemv_rows_within_tol(y1, Wbuf, xbuf, rows, cols, 1e-4))
+            failures++;
+    }
+
+    /* 4. Null/overflow rejection and non-finite input zeroing. */
+    float dummyw[8] = {0.0f}, dummyx[8] = {0.0f}, dummyy[8] = {0.0f};
+    wubu_gemv_f32_simd(NULL, dummyx, dummyy, 8u, 8u, false);
+    if (wubu_gemv_last_error_code() != WUBU_TILING_ERR_ARGUMENT) failures++;
+    wubu_gemv_f32_simd(dummyw, dummyx, dummyy, SIZE_MAX / 2u, 8u, false);
+    if (wubu_gemv_last_error_code() != WUBU_TILING_ERR_OVERFLOW) failures++;
+    dummyx[0] = NAN;
+    wubu_gemv_f32_simd(dummyw, dummyx, dummyy, 8u, 8u, false);
+    if (wubu_gemv_last_error_code() != WUBU_TILING_ERR_NONFINITE) failures++;
+    for (size_t r = 0u; r < 8u; r++)
+        if (!isfinite(dummyy[r])) failures++;
+
+    /* 5. 10,000 extreme-scale inputs: every output finite. */
+    for (size_t i = 0u; i < 10000u; i++) {
+        size_t rows = 1u + ((i / 7u) % 5u);
+        size_t cols = 1u + (i % 7u);
+        int e = (int)(i % 121u) - 60;
+        float scale = ldexpf(1.0f, e);
+        for (size_t j = 0u; j < rows * cols; j++)
+            Wbuf[j] = (wubu_gemv_rng_next(&st) & 1u) ? scale : -scale;
+        for (size_t k = 0u; k < cols; k++)
+            xbuf[k] = (wubu_gemv_rng_next(&st) & 1u) ? scale : -scale;
+        memset(y1, 0, sizeof(y1));
+        if ((i % 4u) == 0u) wubu_gemv_f32_simd(Wbuf, xbuf, y1, rows, cols, false);
+        else if ((i % 4u) == 1u) wubu_gemv_12row_f32(Wbuf, xbuf, y1, rows, cols, false);
+        else if ((i % 4u) == 2u) wubu_gemv_16row_f32(Wbuf, xbuf, y1, rows, cols, false);
+        else wubu_gemv_kblocked_f32(Wbuf, xbuf, y1, rows, cols, 16u, false);
+        for (size_t r = 0u; r < rows; r++)
+            if (!isfinite(y1[r])) failures++;
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 
 /* W2500-1508 & W2500-1509: fused bias epilogue inside the tile pass */
 int wubu_tiled_gemm_bias(size_t M, size_t N, size_t K,
