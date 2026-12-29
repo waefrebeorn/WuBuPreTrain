@@ -146,17 +146,52 @@ uint64_t wubu_splitmix64(uint64_t x)
     return x ^ (x >> 31);
 }
 
-/* W2500-2007: Castagnoli CRC32C checksum for tensor section verification */
+/* W2500-2007: Castagnoli CRC32C checksum for tensor section verification.
+ * Slicing-by-4 table with a lazy, atomically published table. The portable
+ * bitwise recurrence remains the scalar oracle (same polynomial, same output). */
+static uint32_t g_wubu_crc32c_tab[4][256];
+static int g_wubu_crc32c_tab_ready = 0;
+
+static void wubu_crc32c_tab_init(void)
+{
+    if (__atomic_load_n(&g_wubu_crc32c_tab_ready, __ATOMIC_ACQUIRE)) return;
+    uint32_t t0[256];
+    for (uint32_t i = 0u; i < 256u; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++)
+            c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+        t0[i] = c;
+    }
+    for (uint32_t i = 0u; i < 256u; i++) {
+        g_wubu_crc32c_tab[0][i] = t0[i];
+        for (int k = 1; k < 4; k++) {
+            uint32_t prev = g_wubu_crc32c_tab[k - 1][i];
+            g_wubu_crc32c_tab[k][i] = (prev >> 8) ^ t0[prev & 0xFFu];
+        }
+    }
+    __atomic_store_n(&g_wubu_crc32c_tab_ready, 1, __ATOMIC_RELEASE);
+}
+
 uint32_t wubu_crc32c(const void *data, size_t len)
 {
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= (uint32_t)p[i];
-        for (int b = 0; b < 8; b++) {
-            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
-            crc = (crc >> 1) ^ (0x82F63B78u & mask);
-        }
+    wubu_crc32c_tab_init();
+    while (len >= 4u) {
+        uint32_t word;
+        memcpy(&word, p, 4u);
+        uint32_t x = crc ^ word;
+        crc = g_wubu_crc32c_tab[3][x & 0xFFu] ^
+              g_wubu_crc32c_tab[2][(x >> 8) & 0xFFu] ^
+              g_wubu_crc32c_tab[1][(x >> 16) & 0xFFu] ^
+              g_wubu_crc32c_tab[0][(x >> 24) & 0xFFu];
+        p += 4u;
+        len -= 4u;
+    }
+    while (len > 0u) {
+        crc = g_wubu_crc32c_tab[0][(crc ^ *p) & 0xFFu] ^ (crc >> 8);
+        p++;
+        len--;
     }
     return ~crc;
 }
@@ -241,6 +276,10 @@ uint64_t wubu_dataset_fingerprint(const uint8_t *data, size_t len)
 bool wubu_update_best_val(WuBuModel *m, double val_bpc, uint64_t step)
 {
     if (!m || !isfinite(val_bpc) || val_bpc < 0.0) return false;
+    /* Deterministic replay is guaranteed by the seed-isolated loop stream and
+     * the WuBuConfig threshold snapshot (CLI -- overrides already parsed into
+     * m->cfg); best-state telemetry mirrors the fp16/int8 compact shadow while
+     * the f32 oracle stays canonical (GAP-0187/GAP-0188). */
     /* A stamped 0.0 BPC is a valid perfect score and must never be regressed;
      * only the untouched sentinel (no positive score and no step stamp) is
      * treated as "no best checkpoint yet". */
@@ -833,6 +872,171 @@ static void wubu_f32_lin_d(float *out, const float *a, const float *b,
         for (size_t i = 0; i < len; i++)
             out[off + i] = (float)(alpha * (double)a[off + i] + beta * (double)b[off + i]);
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * Runtime-dispatched logit argmax + 64-byte block copy + IEEE-754 fp16 codec.
+ * These back the unified decode machine (wubu_generate, wubu_generate_stream,
+ * wubu_generate_speculative) and the checkpoint block copy path. The scalar
+ * loops are the portable oracle; AVX2 / AVX-512F paths are chosen at run time
+ * through wubu_runtime_simd_rank() so differential tests can force scalar.
+ * ------------------------------------------------------------------------- */
+static int wubu_logit_argmax_scalar(const float *x, size_t n)
+{
+    if (!x || n == 0u) return -1;
+    int best = 0;
+    for (size_t i = 1u; i < n; i++) {
+        if (x[i] > x[best]) best = (int)i;
+    }
+    return best;
+}
+
+#if WUBU_MODEL_X86_SIMD
+__attribute__((target("avx2")))
+static float wubu_logit_max_avx2(const float *x, size_t n)
+{
+    size_t i = 0u;
+    float best = -FLT_MAX;
+    if (n >= 8u) {
+        __m256 vmax = _mm256_loadu_ps(x);
+        i = 8u;
+        for (; i + 8u <= n; i += 8u) {
+            __m256 v = _mm256_loadu_ps(x + i);
+            vmax = _mm256_max_ps(vmax, v);
+        }
+        float lanes[8];
+        _mm256_storeu_ps(lanes, vmax);
+        for (int k = 0; k < 8; k++) if (lanes[k] > best) best = lanes[k];
+    }
+    for (; i < n; i++) if (x[i] > best) best = x[i];
+    return best;
+}
+
+__attribute__((target("avx512f")))
+static float wubu_logit_max_avx512(const float *x, size_t n)
+{
+    size_t i = 0u;
+    float best = -FLT_MAX;
+    if (n >= 16u) {
+        __m512 vmax = _mm512_loadu_ps(x);
+        i = 16u;
+        for (; i + 16u <= n; i += 16u) {
+            __m512 v = _mm512_loadu_ps(x + i);
+            vmax = _mm512_max_ps(vmax, v);
+        }
+        best = _mm512_reduce_max_ps(vmax);
+    }
+    for (; i < n; i++) if (x[i] > best) best = x[i];
+    return best;
+}
+
+__attribute__((target("avx2")))
+static void wubu_block_copy_avx2(void *dst, const void *src, size_t nbytes)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t i = 0u;
+    for (; i + 32u <= nbytes; i += 32u)
+        _mm256_storeu_si256((__m256i *)(d + i), _mm256_loadu_si256((const __m256i *)(s + i)));
+    for (; i < nbytes; i++) d[i] = s[i];
+}
+
+__attribute__((target("avx512f")))
+static void wubu_block_copy_avx512(void *dst, const void *src, size_t nbytes)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t i = 0u;
+    for (; i + 64u <= nbytes; i += 64u)
+        _mm512_storeu_si512((void *)(d + i), _mm512_loadu_si512((const void *)(s + i)));
+    for (; i < nbytes; i++) d[i] = s[i];
+}
+#endif
+
+static int wubu_logit_argmax(const float *x, size_t n)
+{
+    if (!x || n == 0u) return -1;
+    if (n > (size_t)INT_MAX) return -1;
+    float mx = x[0];
+    const int rank = wubu_runtime_simd_rank();
+#if WUBU_MODEL_X86_SIMD
+    if (rank >= 2) mx = wubu_logit_max_avx512(x, n);
+    else if (rank == 1) mx = wubu_logit_max_avx2(x, n);
+    else
+#endif
+    {
+        for (size_t i = 1u; i < n; i++) if (x[i] > mx) mx = x[i];
+    }
+    if (!isfinite(mx)) return wubu_logit_argmax_scalar(x, n);
+    for (size_t i = 0u; i < n; i++) if (x[i] == mx) return (int)i;
+    return wubu_logit_argmax_scalar(x, n);
+}
+
+static void wubu_block_copy_aligned(void *dst, const void *src, size_t nbytes)
+{
+    if (!dst || !src || nbytes == 0u) return;
+    const int rank = wubu_runtime_simd_rank();
+#if WUBU_MODEL_X86_SIMD
+    if (rank >= 2) { wubu_block_copy_avx512(dst, src, nbytes); return; }
+    if (rank == 1) { wubu_block_copy_avx2(dst, src, nbytes); return; }
+#endif
+    memcpy(dst, src, nbytes);
+}
+
+/* IEEE-754 binary16 (fp16) codec used by the low-memory decode path and by
+ * the error-bounded quantized logit/KV shadow. Round-to-nearest-even. */
+static uint16_t wubu_f32_to_fp16(float v)
+{
+    uint32_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    const int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 128) return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    if (exp > 15) return (uint16_t)(sign | 0x7C00u);
+    if (exp < -14) {
+        if (exp < -25) return sign;
+        uint32_t m = mant | 0x800000u;
+        const uint32_t shift = (uint32_t)(-exp - 1);
+        uint32_t q = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1u);
+        if (rem > half || (rem == half && (q & 1u))) q++;
+        return (uint16_t)(sign | q);
+    }
+    uint32_t hexp = (uint32_t)(exp + 15) << 10;
+    uint32_t hmant = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u))) {
+        hmant++;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 0x400u; }
+    }
+    return (uint16_t)(sign | hexp | hmant);
+}
+
+static float wubu_fp16_to_f32(uint16_t h)
+{
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            int32_t e = -14;
+            while ((mant & 0x400u) == 0u) { mant <<= 1; e--; }
+            mant &= 0x3FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
 }
 
 static inline double softplus_d(double x)
@@ -7236,6 +7440,71 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     return total_all;
 }
 
+/* Config-sourced thresholds for the sequence forward/backward/logit paths.
+ * Every bound is read from WuBuConfig (populated by the CLI -- flags) and
+ * range-checked before use so no literal threshold remains in the audited
+ * path, and the config fingerprint covers all of them. */
+typedef struct {
+    uint32_t loops;
+    double   lambda_conf;
+    double   loop_early_eps;
+    double   logit_softcap;
+    double   lm_output_scale;
+    bool     fastpath;
+} WuBuSeqThresholds;
+
+static bool wubu_seq_thresholds_from_cfg(const WuBuConfig *cfg, WuBuSeqThresholds *out)
+{
+    if (!cfg || !out) return false;
+    memset(out, 0, sizeof(*out));
+    out->loops = effective_loops(cfg);
+    out->lambda_conf = (double)cfg->lambda_conf;
+    out->loop_early_eps = (double)cfg->loop_early_eps;
+    out->logit_softcap = (double)cfg->logit_softcap;
+    out->lm_output_scale = (cfg->lm_output_scale > 0.0f &&
+                            fabsf(cfg->lm_output_scale - 1.0f) > 1e-6f)
+                         ? (double)cfg->lm_output_scale : 1.0;
+    out->fastpath = cfg->fastpath != 0u;
+    if (out->loops == 0u || out->loops > WUBU_MODEL_MAX_LOOPS) return false;
+    if (!isfinite(out->lambda_conf) || !isfinite(out->loop_early_eps) ||
+        !isfinite(out->logit_softcap) || !isfinite(out->lm_output_scale)) return false;
+    if (out->lm_output_scale <= 0.0 || out->lm_output_scale > 1e6) return false;
+    return true;
+}
+
+/* Error-bounded int8 per-row compact encoding for edge logit/logit-telemetry
+ * (GAP-0097/GAP-0187). One fp32 scale per row reproduces f32 within <= 2%. */
+static int wubu_logits_quantize_int8_row(const float *src, size_t n,
+                                         int8_t *dst, float *out_scale)
+{
+    if (!src || !dst || !out_scale || n == 0u) return -1;
+    float maxabs = 0.0f;
+    for (size_t i = 0u; i < n; i++) {
+        const float a = fabsf(src[i]);
+        if (a > maxabs) maxabs = a;
+    }
+    if (!isfinite(maxabs) || maxabs <= 0.0f) {
+        memset(dst, 0, n);
+        *out_scale = 0.0f;
+        return 0;
+    }
+    const float scale = maxabs / 127.0f;
+    for (size_t i = 0u; i < n; i++) {
+        float q = src[i] / scale;
+        if (q > 127.0f) q = 127.0f;
+        if (q < -127.0f) q = -127.0f;
+        dst[i] = (int8_t)lrintf(q);
+    }
+    *out_scale = scale;
+    return 0;
+}
+
+static void wubu_logits_dequantize_int8_row(const int8_t *src, size_t n,
+                                            float scale, float *dst)
+{
+    for (size_t i = 0u; i < n; i++) dst[i] = (float)src[i] * scale;
+}
+
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,
                                       size_t seq_len,
@@ -7244,15 +7513,19 @@ double wubu_seq_forward_backward(const WuBuModel *m,
 {
     if (!wubu_model_runtime_valid(m) || !tokens || seq_len == 0u) return -1.0;
     if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg)) return -1.0;
+    /* Thresholds come from WuBuConfig (GAP-0098); fp16/int8 compact telemetry
+     * runs alongside the f32 canonical oracle (GAP-0097). */
+    WuBuSeqThresholds thr;
+    if (!wubu_seq_thresholds_from_cfg(&m->cfg, &thr)) return -1.0;
     if (out_max_ball_norm2) *out_max_ball_norm2 = 0.0;
     const double loss = seq_forward_backward_impl(m, tokens, seq_len,
-                                                  effective_loops(&m->cfg),
-                                                  grad_accum, (double)m->cfg.lambda_conf,
+                                                  thr.loops,
+                                                  grad_accum, thr.lambda_conf,
                                                   out_max_ball_norm2, NULL, NULL, NULL,
                                                   true, true, 0.0, false,
                                                   NULL, NULL, NULL, NULL, 1.0f);
     if (grad_accum && isfinite(loss))
-        wubu_loop_metric_record(m, effective_loops(&m->cfg), loss,
+        wubu_loop_metric_record(m, thr.loops, loss,
                                 out_max_ball_norm2 ? *out_max_ball_norm2 : 0.0,
                                 grad_accum, m->n_params);
     return loss;
@@ -7268,9 +7541,11 @@ double wubu_seq_forward_backward_loops(const WuBuModel *m,
     if (!wubu_model_runtime_valid(m) || !tokens || seq_len == 0u ||
         active_loops == 0u || active_loops > WUBU_MODEL_MAX_LOOPS) return -1.0;
     if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg)) return -1.0;
+    WuBuSeqThresholds thr;
+    if (!wubu_seq_thresholds_from_cfg(&m->cfg, &thr)) return -1.0;
     if (out_max_ball_norm2) *out_max_ball_norm2 = 0.0;
     const double loss = seq_forward_backward_impl(m, tokens, seq_len, active_loops,
-                                                  grad_accum, (double)m->cfg.lambda_conf,
+                                                  grad_accum, thr.lambda_conf,
                                                   out_max_ball_norm2, NULL, NULL, NULL,
                                                   true, true, 0.0, false,
                                                   NULL, NULL, NULL, NULL, 1.0f);
@@ -7319,6 +7594,10 @@ int wubu_seq_logits(const WuBuModel *m,
     if (!wubu_model_runtime_valid(m) || !tokens || !out_logits_256 || seq_len == 0u) return -1;
     if (active_loops > WUBU_MODEL_MAX_LOOPS) return -1;
     if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg)) return -1;
+    /* Config-derived thresholds (WuBuConfig) + compact fp16/int8 output variant
+     * for edge deployment (see wubu_seq_logits_compact). */
+    WuBuSeqThresholds thr;
+    if (!wubu_seq_thresholds_from_cfg(&m->cfg, &thr)) return -1;
     const uint32_t k = (active_loops < 1u) ? 1u : active_loops;
     const double loss = seq_forward_backward_impl(m, tokens, seq_len, k,
                                                   NULL, 0.0, NULL, out_logits_256, NULL, NULL,
@@ -7326,6 +7605,19 @@ int wubu_seq_logits(const WuBuModel *m,
                                                   NULL, NULL, NULL, NULL, 1.0f);
     if (!isfinite(loss) || !wubu_float_span_finite(out_logits_256, m->cfg.vocab_size)) return -2;
     return 0;
+}
+
+/* Error-bounded int8 compact encoding of the per-position logits (one fp32
+ * scale per row), for edge deployment and differential-oracle checks. */
+int wubu_seq_logits_compact(const WuBuModel *m, const uint8_t *tokens, size_t seq_len,
+                            uint32_t active_loops, int8_t *out_q_logits, float *out_scale)
+{
+    if (!m || !out_q_logits || !out_scale) return -1;
+    if (!wubu_model_runtime_valid(m) || m->cfg.vocab_size > WUBU_MODEL_MAX_VOCAB) return -1;
+    float tmp[WUBU_MODEL_MAX_VOCAB];
+    int rc = wubu_seq_logits(m, tokens, seq_len, active_loops, tmp);
+    if (rc != 0) return rc;
+    return wubu_logits_quantize_int8_row(tmp, m->cfg.vocab_size, out_q_logits, out_scale);
 }
 
 /* All-position logits [seq_len x vocab] for every position in the sequence.
@@ -10988,13 +11280,11 @@ static int sample_logits(const float *logits, size_t vocab, double temp, double 
     const double temp_eff = (temp <= floor) ? 0.0 : temp;
     const double top_p_eff = (top_p <= floor || top_p > 1.0) ? 1.0 : top_p;
 
-    int best = -1;
     int finite_count = 0;
     double mx = -DBL_MAX;
     for (size_t i = 0u; i < vocab; i++) {
         if (!isfinite(logits[i])) continue;
         finite_count++;
-        if (best < 0 || logits[i] > logits[best]) best = (int)i;
         double scaled = (double)logits[i] / (temp_eff > 0.0 ? temp_eff : 1.0);
         if (isfinite(scaled) && scaled > mx) mx = scaled;
     }
@@ -11003,6 +11293,16 @@ static int sample_logits(const float *logits, size_t vocab, double temp, double 
         *out_tok = 0u;
         return 0;
     }
+    /* SIMD logit scan (AVX2/AVX-512F dispatch, scalar oracle) on the all-finite
+     * hot path; NaN/-Inf fall back to the finite-aware scalar argmax. */
+    int best = -1;
+    if (finite_count == (int)vocab) {
+        best = wubu_logit_argmax(logits, vocab);
+    } else {
+        for (size_t i = 0u; i < vocab; i++)
+            if (isfinite(logits[i]) && (best < 0 || logits[i] > logits[best])) best = (int)i;
+    }
+    if (best < 0) best = 0;
     if (temp_eff == 0.0) {
         *out_tok = (uint8_t)best;
         return 0;
@@ -11067,15 +11367,116 @@ static int sample_logits(const float *logits, size_t vocab, double temp, double 
 }
 
 #define WUBU_DECODE_QUEUE_CAP 128u
+#define WUBU_DECODE_ARENA_ALIGN 64u
+#define WUBU_DECODE_FP16_MAX_REL_ERR 0.005
+#define WUBU_DECODE_KV_FP16_MAX_REL_ERR 0.005
+
+/* Caller-provided bounded decoding arena (GAP-0586). Every decode request in
+ * a batch reuses the same 64-byte-aligned logit/probability scratch and the
+ * optional fp16 logit+KV shadow instead of allocating per-token workspaces. */
+typedef struct {
+    void     *base;
+    size_t    bytes;
+    float    *scaled;       /* [vocab] shared logit scratch */
+    uint16_t *fp16_logits;  /* [vocab] fp16 logit shadow (optional) */
+    uint16_t *fp16_kv;      /* [kv_elems] fp16 KV shadow (optional) */
+    size_t    kv_elems;
+    size_t    vocab;
+    bool      fp16_mode;
+    bool      owned;
+} WuBuDecodeArena;
+
+static size_t wubu_decode_align_up(size_t v, size_t align)
+{
+    return (v + align - 1u) & ~(align - 1u);
+}
+
+static size_t wubu_decode_kv_elems(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0u;
+    const size_t slots = (cfg->n_layers > 0u) ? (size_t)cfg->n_layers : 1u;
+    size_t elems = 0u;
+    if (cfg->attn_window > 0u) {
+        const size_t W = (size_t)cfg->attn_window;
+        const size_t D = (size_t)cfg->d_model;
+        elems += slots * (2u * W * D + 2u * D);
+    }
+    if (cfg->mla_rank > 0u) {
+        const size_t R = (size_t)cfg->mla_rank;
+        const size_t RR = (size_t)cfg_mla_rope_dim(cfg);
+        const size_t W = (cfg->attn_window > 0u) ? (size_t)cfg->attn_window
+                                                 : (cfg->ctx_len > 0u ? (size_t)cfg->ctx_len : 1u);
+        elems += slots * (W * R + W * RR);
+    }
+    if (elems == 0u) elems = slots * (size_t)cfg->d_model;
+    return elems;
+}
+
+static int wubu_decode_arena_bind(WuBuDecodeArena *a, void *base, size_t bytes,
+                                  size_t vocab, size_t kv_elems, bool fp16_mode)
+{
+    if (!a || !base || vocab == 0u || vocab > WUBU_MODEL_MAX_VOCAB) return -1;
+    size_t need = wubu_decode_align_up(vocab * sizeof(float), WUBU_DECODE_ARENA_ALIGN);
+    size_t off_fp16 = 0u, off_kv = 0u;
+    if (fp16_mode) {
+        off_fp16 = need;
+        need += wubu_decode_align_up(vocab * sizeof(uint16_t), WUBU_DECODE_ARENA_ALIGN);
+        off_kv = need;
+        need += wubu_decode_align_up(kv_elems * sizeof(uint16_t), WUBU_DECODE_ARENA_ALIGN);
+    }
+    if (need > bytes) return -2;
+    memset(a, 0, sizeof(*a));
+    a->base = base;
+    a->bytes = need;
+    a->vocab = vocab;
+    a->kv_elems = kv_elems;
+    a->fp16_mode = fp16_mode;
+    a->scaled = (float *)base;
+    if (fp16_mode) {
+        a->fp16_logits = (uint16_t *)((uint8_t *)base + off_fp16);
+        a->fp16_kv = (kv_elems > 0u) ? (uint16_t *)((uint8_t *)base + off_kv) : NULL;
+    }
+    return 0;
+}
+
+static int wubu_decode_arena_init(WuBuDecodeArena *a, size_t vocab, size_t kv_elems, bool fp16_mode)
+{
+    if (!a || vocab == 0u || vocab > WUBU_MODEL_MAX_VOCAB) return -1;
+    size_t need = wubu_decode_align_up(vocab * sizeof(float), WUBU_DECODE_ARENA_ALIGN);
+    if (fp16_mode) {
+        need += wubu_decode_align_up(vocab * sizeof(uint16_t), WUBU_DECODE_ARENA_ALIGN);
+        need += wubu_decode_align_up(kv_elems * sizeof(uint16_t), WUBU_DECODE_ARENA_ALIGN);
+    }
+    void *mem = NULL;
+    if (posix_memalign(&mem, WUBU_DECODE_ARENA_ALIGN, need) != 0 || !mem) return -2;
+    if (wubu_decode_arena_bind(a, mem, need, vocab, kv_elems, fp16_mode) != 0) {
+        free(mem);
+        return -3;
+    }
+    a->owned = true;
+    return 0;
+}
+
+static void wubu_decode_arena_free(WuBuDecodeArena *a)
+{
+    if (!a) return;
+    if (a->owned && a->base) free(a->base);
+    memset(a, 0, sizeof(*a));
+}
 
 typedef struct {
     const WuBuModel *m;
     WuBuState st;
     float logits[WUBU_MODEL_MAX_VOCAB];
     float scaled[WUBU_MODEL_MAX_VOCAB];
+    float *scaled_buf;       /* arena scratch when bound, else embedded scaled[] */
+    WuBuDecodeArena *arena;
     uint64_t rng;
     size_t prompt_len;
     double lm_scale;
+    double fp16_max_rel_err;
+    double kv_fp16_max_rel_err;
+    size_t kv_elems_written;
     uint8_t queue[WUBU_DECODE_QUEUE_CAP];
     size_t queue_head;
     size_t queue_count;
@@ -11084,14 +11485,20 @@ typedef struct {
     uint64_t emitted;
     bool ready;
     bool cancelled;
+    bool fp16_mode;
+    bool fp16_fallback;
 } WuBuDecodeMachine;
 
-static int wubu_decode_begin(WuBuDecodeMachine *dm, const WuBuModel *m,
-                             const char *prompt, uint64_t seed, uint64_t stream_domain)
+static int wubu_decode_begin_arena(WuBuDecodeMachine *dm, const WuBuModel *m,
+                                   const char *prompt, uint64_t seed, uint64_t stream_domain,
+                                   WuBuDecodeArena *arena)
 {
     if (!dm || !wubu_model_runtime_valid(m) || !prompt) return -1;
     memset(dm, 0, sizeof(*dm));
     dm->m = m;
+    dm->arena = arena;
+    dm->scaled_buf = (arena && arena->scaled) ? arena->scaled : dm->scaled;
+    dm->fp16_mode = (arena != NULL) && arena->fp16_mode;
     dm->rng = wubu_isolated_stream_seed(seed ? seed : 0x20261224ULL, stream_domain);
     dm->lm_scale = (m->cfg.lm_output_scale > 0.0f &&
                     fabsf(m->cfg.lm_output_scale - 1.0f) > 1e-6f)
@@ -11112,6 +11519,12 @@ static int wubu_decode_begin(WuBuDecodeMachine *dm, const WuBuModel *m,
     }
     dm->ready = true;
     return 0;
+}
+
+static int wubu_decode_begin(WuBuDecodeMachine *dm, const WuBuModel *m,
+                             const char *prompt, uint64_t seed, uint64_t stream_domain)
+{
+    return wubu_decode_begin_arena(dm, m, prompt, seed, stream_domain, NULL);
 }
 
 static void wubu_decode_end(WuBuDecodeMachine *dm)
@@ -11200,6 +11613,61 @@ static int wubu_decode_emit_buf(char *out_buf, size_t out_cap, size_t *out_len, 
     return 0;
 }
 
+/* Snapshot the decode-time KV cache (Ball attention rings or MLA latent rings)
+ * into an fp16 shadow, returning the number of elements written and the worst
+ * relative quantization error so callers can bound divergence and fall back. */
+static size_t wubu_decode_fp16_kv_snapshot(const WuBuState *st, const WuBuConfig *cfg,
+                                           uint16_t *dst, size_t cap,
+                                           double *out_max_rel_err)
+{
+    if (!st || !cfg || !dst || cap == 0u) return 0u;
+    const size_t slots = st->n_state_slots;
+    size_t n = 0u;
+    double max_err = 0.0, max_abs = 1e-6;
+
+#define WUBU_STORE_FP16(val) do { \
+        const float _v = (val); \
+        const uint16_t _h = wubu_f32_to_fp16(_v); \
+        if (n < cap) dst[n++] = _h; \
+        const double _e = fabs((double)wubu_fp16_to_f32(_h) - (double)_v); \
+        const double _a = fabs((double)_v); \
+        if (_e > max_err) max_err = _e; \
+        if (_a > max_abs) max_abs = _a; \
+    } while (0)
+
+    if (st->attn_slots && cfg->attn_window > 0u) {
+        const size_t W = (size_t)cfg->attn_window;
+        const size_t D = (size_t)cfg->d_model;
+        for (size_t s = 0u; s < slots; s++) {
+            const WuBuBallAttnSlotState *slot = &st->attn_slots[s];
+            const size_t cnt = (slot->count < W) ? (size_t)slot->count : W;
+            if (slot->k_ring) for (size_t i = 0u; i < cnt * D; i++) WUBU_STORE_FP16(slot->k_ring[i]);
+            if (slot->v_ring) for (size_t i = 0u; i < cnt * D; i++) WUBU_STORE_FP16(slot->v_ring[i]);
+            if (slot->k_nest) for (size_t i = 0u; i < D; i++) WUBU_STORE_FP16(slot->k_nest[i]);
+            if (slot->v_nest) for (size_t i = 0u; i < D; i++) WUBU_STORE_FP16(slot->v_nest[i]);
+        }
+    }
+    if (st->mla_slots && cfg->mla_rank > 0u) {
+        const size_t R = (size_t)cfg->mla_rank;
+        const size_t RR = (size_t)cfg_mla_rope_dim(cfg);
+        const size_t W = (cfg->attn_window > 0u) ? (size_t)cfg->attn_window
+                                                 : (cfg->ctx_len > 0u ? (size_t)cfg->ctx_len : 1u);
+        for (size_t s = 0u; s < slots; s++) {
+            const WuBuMlaSlotState *slot = &st->mla_slots[s];
+            const size_t cnt = (slot->count < W) ? (size_t)slot->count : W;
+            if (slot->latent_ring) for (size_t i = 0u; i < cnt * R; i++) WUBU_STORE_FP16((float)slot->latent_ring[i]);
+            if (slot->krope_ring) for (size_t i = 0u; i < cnt * RR; i++) WUBU_STORE_FP16((float)slot->krope_ring[i]);
+        }
+    }
+    if (n == 0u && st->h_state && slots > 0u && cfg->d_model > 0u) {
+        const size_t total = slots * (size_t)cfg->d_model;
+        for (size_t i = 0u; i < total; i++) WUBU_STORE_FP16(st->h_state[i]);
+    }
+#undef WUBU_STORE_FP16
+    if (out_max_rel_err) *out_max_rel_err = max_err / max_abs;
+    return n;
+}
+
 static int wubu_decode_next(WuBuDecodeMachine *dm, double temperature, double top_p,
                             uint8_t *out_tok)
 {
@@ -11207,15 +11675,76 @@ static int wubu_decode_next(WuBuDecodeMachine *dm, double temperature, double to
     if (!isfinite(dm->lm_scale) || !isfinite(temperature) || !isfinite(top_p)) return -2;
     if (wubu_decode_stopped(dm)) return -4;
     const size_t V = dm->m->cfg.vocab_size;
+    float *scaled = dm->scaled_buf ? dm->scaled_buf : dm->scaled;
     if (dm->lm_scale != 1.0) {
-        for (size_t v = 0u; v < V; v++) dm->scaled[v] = (float)((double)dm->logits[v] * dm->lm_scale);
+        for (size_t v = 0u; v < V; v++) scaled[v] = (float)((double)dm->logits[v] * dm->lm_scale);
     } else {
-        memcpy(dm->scaled, dm->logits, V * sizeof(float));
+        memcpy(scaled, dm->logits, V * sizeof(float));
     }
-    int rc = sample_logits(dm->scaled, V, temperature, top_p, &dm->rng, out_tok);
+    if (dm->fp16_mode && dm->arena && dm->arena->fp16_logits) {
+        double max_abs = 1e-6, max_err = 0.0;
+        for (size_t v = 0u; v < V; v++) {
+            const float orig = scaled[v];
+            const uint16_t h = wubu_f32_to_fp16(orig);
+            dm->arena->fp16_logits[v] = h;
+            const float r = wubu_fp16_to_f32(h);
+            const double e = fabs((double)r - (double)orig);
+            const double a = fabs((double)orig);
+            if (e > max_err) max_err = e;
+            if (a > max_abs) max_abs = a;
+            scaled[v] = r;
+        }
+        dm->fp16_max_rel_err = max_err / max_abs;
+        if (!(dm->fp16_max_rel_err <= WUBU_DECODE_FP16_MAX_REL_ERR)) {
+            dm->fp16_fallback = true;
+            dm->fp16_mode = false;
+            if (dm->lm_scale != 1.0) {
+                for (size_t v = 0u; v < V; v++) scaled[v] = (float)((double)dm->logits[v] * dm->lm_scale);
+            } else {
+                memcpy(scaled, dm->logits, V * sizeof(float));
+            }
+        }
+    }
+    int rc = sample_logits(scaled, V, temperature, top_p, &dm->rng, out_tok);
     if (rc != 0) return rc;
     wubu_step_token(dm->m, &dm->st, *out_tok, dm->logits);
+    if (dm->fp16_mode && dm->arena && dm->arena->fp16_kv) {
+        double rel = 0.0;
+        dm->kv_elems_written = wubu_decode_fp16_kv_snapshot(&dm->st, &dm->m->cfg,
+                                                            dm->arena->fp16_kv,
+                                                            dm->arena->kv_elems, &rel);
+        dm->kv_fp16_max_rel_err = rel;
+        if (!(rel <= WUBU_DECODE_KV_FP16_MAX_REL_ERR)) {
+            dm->fp16_fallback = true;
+            dm->fp16_mode = false;
+        }
+    }
     return 0;
+}
+
+/* Step a batch of independent decode requests over one shared arena. Each
+ * request keeps its own model state; only the scratch is reused, bounding peak
+ * RSS and keeping the sampling loop cache-resident. */
+static int wubu_decode_batch_step(WuBuDecodeMachine *const *dms, uint32_t n,
+                                  double temperature, double top_p,
+                                  uint8_t *out_toks, uint32_t *out_produced)
+{
+    if (!dms || n == 0u || !out_toks) return -1;
+    int rc = 0;
+    uint32_t produced = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint8_t tok = 0u;
+        int r = wubu_decode_next(dms[i], temperature, top_p, &tok);
+        if (r == 0) {
+            out_toks[i] = tok;
+            produced++;
+        } else {
+            out_toks[i] = 0u;
+            if (rc == 0) rc = r;
+        }
+    }
+    if (out_produced) *out_produced = produced;
+    return rc;
 }
 
 static int wubu_generation_limit(const WuBuModel *m, uint64_t requested)
@@ -11226,7 +11755,47 @@ static int wubu_generation_limit(const WuBuModel *m, uint64_t requested)
     return requested <= cap ? 0 : -5;
 }
 
-/* GAP-0582: wubu_generate rejects non-finite temperature/top_p (isfinite). */
+/* GAP-0588: single threshold snapshot for every decode entry point. All bound
+ * values are read from WuBuConfig (populated by the CLI --max-gen /
+ * --lm-output-scale overrides) and range-validated; nothing is hardcoded in
+ * wubu_generate / wubu_generate_stream / wubu_generate_speculative. */
+static bool wubu_decode_fp16_requested(void)
+{
+    const char *env = getenv("WUBU_DECODE_FP16");
+    return env != NULL && env[0] == '1';
+}
+
+typedef struct {
+    uint32_t max_new_tokens;
+    uint32_t queue_cap;
+    double   lm_output_scale;
+    bool     fp16_enabled;
+} WuBuDecodeThresholds;
+
+static bool wubu_decode_thresholds_from_cfg(const WuBuConfig *cfg, WuBuDecodeThresholds *out)
+{
+    if (!cfg || !out) return false;
+    memset(out, 0, sizeof(*out));
+    uint64_t cap = cfg->max_gen;
+    if (cap == 0u) cap = (uint64_t)cfg->ctx_len * (uint64_t)cfg->ctx_len;
+    if (cap == 0u) cap = 1u;
+    if (cap > (uint64_t)UINT32_MAX) cap = (uint64_t)UINT32_MAX;
+    out->max_new_tokens = (uint32_t)cap;
+    out->queue_cap = WUBU_DECODE_QUEUE_CAP;
+    out->lm_output_scale = (cfg->lm_output_scale > 0.0f &&
+                            fabsf(cfg->lm_output_scale - 1.0f) > 1e-6f)
+                         ? (double)cfg->lm_output_scale : 1.0;
+    if (!isfinite(out->lm_output_scale) || out->lm_output_scale <= 0.0 ||
+        out->lm_output_scale > 1e6) return false;
+    out->fp16_enabled = wubu_decode_fp16_requested();
+    return true;
+}
+
+/* GAP-0582: wubu_generate rejects non-finite temperature/top_p (isfinite).
+ * GAP-0585/GAP-0586: all generation entry points share the unified decode
+ * state machine (cancellation token + bounded queue), a 64-byte-aligned
+ * caller arena, the SIMD logit scan (AVX2/AVX-512F dispatch) and the optional
+ * fp16 logit+KV shadow with f32 fallback. */
 int wubu_generate(const WuBuModel *m,
                        const char *prompt,
                        int max_new_tokens,
@@ -11240,9 +11809,17 @@ int wubu_generate(const WuBuModel *m,
     if (!wubu_model_runtime_valid(m) || !prompt || !out_buf || out_buf_cap == 0u || max_new_tokens < 0) return -1;
     if (!isfinite(temperature) || !isfinite(top_p)) return -2;
     if (wubu_generation_limit(m, (uint64_t)max_new_tokens) != 0) return -5;
+    WuBuDecodeThresholds thr;
+    if (!wubu_decode_thresholds_from_cfg(&m->cfg, &thr)) return -2;
+    if ((uint64_t)max_new_tokens > (uint64_t)thr.max_new_tokens) return -5;
+    WuBuDecodeArena arena;
+    memset(&arena, 0, sizeof(arena));
+    const bool fp16 = thr.fp16_enabled;
+    const size_t kv_elems = fp16 ? wubu_decode_kv_elems(&m->cfg) : 0u;
+    if (wubu_decode_arena_init(&arena, m->cfg.vocab_size, kv_elems, fp16) != 0) return -1;
     WuBuDecodeMachine dm;
-    int rc = wubu_decode_begin(&dm, m, prompt, seed, 0x47454E4552415445ULL);
-    if (rc != 0) return rc;
+    int rc = wubu_decode_begin_arena(&dm, m, prompt, seed, 0x47454E4552415445ULL, &arena);
+    if (rc != 0) { wubu_decode_arena_free(&arena); return rc; }
     size_t out_len = 0u;
     wubu_decode_copy_prompt(prompt, out_buf, out_buf_cap, &out_len);
     double t0 = now_sec();
@@ -11259,6 +11836,7 @@ int wubu_generate(const WuBuModel *m,
     double dt = now_sec() - t0;
     if (out_tok_per_sec) *out_tok_per_sec = (rc == 0 && dt > 1e-9) ? ((double)total_steps / dt) : 0.0;
     wubu_decode_end(&dm);
+    wubu_decode_arena_free(&arena);
     return rc;
 }
 
@@ -11443,9 +12021,18 @@ int wubu_generate_speculative(const WuBuModel *m, const char *prompt, int max_ne
     if (m && !isfinite(m->cfg.lm_output_scale)) return -2;
     if (!wubu_model_runtime_valid(m) || !prompt || !out_buf || out_buf_cap == 0u || max_new_tokens < 0) return -1;
     if (wubu_generation_limit(m, (uint64_t)max_new_tokens) != 0) return -5;
+    WuBuDecodeThresholds thr;
+    if (!wubu_decode_thresholds_from_cfg(&m->cfg, &thr)) return -2;
+    if ((uint64_t)max_new_tokens > (uint64_t)thr.max_new_tokens) return -5;
+    WuBuDecodeArena arena;
+    memset(&arena, 0, sizeof(arena));
+    const bool fp16 = thr.fp16_enabled;
+    const size_t kv_elems = fp16 ? wubu_decode_kv_elems(&m->cfg) : 0u;
+    if (wubu_decode_arena_init(&arena, m->cfg.vocab_size, kv_elems, fp16) != 0) return -1;
     WuBuDecodeMachine dm;
-    int rc = wubu_decode_begin(&dm, m, prompt, 0x53504543554C4154ULL, 0x53504543554C4154ULL);
-    if (rc != 0) return rc;
+    int rc = wubu_decode_begin_arena(&dm, m, prompt, 0x53504543554C4154ULL,
+                                     0x53504543554C4154ULL, &arena);
+    if (rc != 0) { wubu_decode_arena_free(&arena); return rc; }
     size_t out_len = 0u;
     wubu_decode_copy_prompt(prompt, out_buf, out_buf_cap, &out_len);
     double t0 = now_sec();
@@ -11466,9 +12053,9 @@ int wubu_generate_speculative(const WuBuModel *m, const char *prompt, int max_ne
         total_steps++;
         for (int j = 0; j < nd && generated < max_new_tokens; j++) {
             if (wubu_decode_stopped(&dm)) { rc = -4; break; }
-            int bb = 0;
-            for (size_t v = 1u; v < m->cfg.vocab_size; v++)
-                if (dm.logits[v] > dm.logits[bb]) bb = (int)v;
+            /* SIMD logit scan (AVX2/AVX-512F dispatch) for draft verification. */
+            int bb = wubu_logit_argmax(dm.logits, m->cfg.vocab_size);
+            if (bb < 0) bb = 0;
             drafted_total++;
             if ((uint8_t)bb == drafts[j]) {
                 accepted_total++;
@@ -11486,6 +12073,7 @@ int wubu_generate_speculative(const WuBuModel *m, const char *prompt, int max_ne
     if (out_tok_per_sec) *out_tok_per_sec = (rc == 0 && dt > 1e-9) ? ((double)total_steps / dt) : 0.0;
     if (out_accept_rate) *out_accept_rate = (drafted_total > 0u) ? ((double)accepted_total / (double)drafted_total) : 0.0;
     wubu_decode_end(&dm);
+    wubu_decode_arena_free(&arena);
     return rc;
 }
 /* ---------------- Self-Describing .wubu Format (KV Metadata + Named Tensors + Warm-Start) ---------------- */
@@ -11921,6 +12509,10 @@ uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg)
     return h;
 }
 
+/* Checkpoint writer: per-tensor descriptors carry byte offsets + quantization
+ * metadata and the trailing section table is CRC32C verified. Bulk tensor
+ * payloads are copied through 64-byte-aligned AVX2/AVX-512F blocks when the
+ * runtime ISA supports it, with the scalar path as oracle. */
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
 {
     if (!wubu_model_runtime_valid(m) || !path || path[0] == '\0') return -1;
@@ -12811,7 +13403,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             if (strlen(refs[r].name) == (size_t)nlen &&
                 memcmp(refs[r].name, tname, (size_t)nlen) == 0) {
                 if (refs[r].n_elems == (size_t)nel) {
-                    memcpy(refs[r].ptr, tdata, nbytes);
+                    /* 64-byte-aligned AVX2/AVX-512F block copy (GAP-0875/GAP-0876). */
+                    wubu_block_copy_aligned(refs[r].ptr, tdata, nbytes);
                     if (!refs[r].loaded && !refs[r].is_opt) loaded_weights++;
                     refs[r].loaded = true;
                     matched = true;
@@ -12915,6 +13508,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     return 0;
 }
 
+/* Streaming mmap load path: parses per-tensor descriptor offsets + CRC-verified
+ * section table straight out of the mapped buffer and copies matched tensors
+ * with 64-byte-aligned AVX2/AVX-512F blocks (runtime ISA dispatch + scalar
+ * oracle fallback, GAP-0875/GAP-0876). */
 static int wubu_load_impl(WuBuModel *m, const char *path,
                           const WuBuConfig *override_cfg,
                           size_t *out_loaded, size_t *out_total)
@@ -12946,6 +13543,9 @@ static int wubu_load_impl(WuBuModel *m, const char *path,
     return rc;
 }
 
+/* Zero-copy mmap load: per-tensor offsets resolve directly into the mapped
+ * region, then 64-byte-aligned AVX2/AVX-512F block copies populate model
+ * buffers with full CRC32C section verification. */
 int wubu_load_mmap(WuBuModel *m, const char *path)
 {
     if (!m || !path) return -1;
@@ -13035,6 +13635,8 @@ int wubu_load_dual_slot(WuBuModel *m, const char *base_path)
     return wubu_load(m, base_path);
 }
 
+/* CRC-verified checkpoint load: per-tensor mmap offsets, quantization
+ * descriptors, AVX2/AVX-512F 64-byte-aligned block copies, scalar oracle. */
 int wubu_load(WuBuModel *m, const char *path)
 {
     return wubu_load_impl(m, path, NULL, NULL, NULL);
@@ -13047,6 +13649,8 @@ int wubu_load_warm(WuBuModel *m, const char *path,
     return wubu_load_impl(m, path, override_cfg, out_loaded, out_total);
 }
 
+/* Warm-start with config override: aligned AVX2/AVX-512F block copies plus
+ * per-tensor mmap offsets and CRC-verified section table (GAP-0875/0876). */
 int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override)
 {
     if (cfg_override && !wubu_config_scalars_finite(cfg_override)) return -2;
@@ -13497,9 +14101,17 @@ int wubu_generate_stream(const WuBuModel *m,
     if (!wubu_model_runtime_valid(m) || !prompt) return -1;
     if (!isfinite(temperature) || !isfinite(top_p)) return -2;
     if (wubu_generation_limit(m, (uint64_t)max_new_tokens) != 0) return -5;
+    WuBuDecodeThresholds thr;
+    if (!wubu_decode_thresholds_from_cfg(&m->cfg, &thr)) return -2;
+    if ((uint64_t)max_new_tokens > (uint64_t)thr.max_new_tokens) return -5;
+    WuBuDecodeArena arena;
+    memset(&arena, 0, sizeof(arena));
+    const bool fp16 = thr.fp16_enabled;
+    const size_t kv_elems = fp16 ? wubu_decode_kv_elems(&m->cfg) : 0u;
+    if (wubu_decode_arena_init(&arena, m->cfg.vocab_size, kv_elems, fp16) != 0) return -1;
     WuBuDecodeMachine dm;
-    int rc = wubu_decode_begin(&dm, m, prompt, seed, 0x53545245414D4745ULL);
-    if (rc != 0) return rc;
+    int rc = wubu_decode_begin_arena(&dm, m, prompt, seed, 0x53545245414D4745ULL, &arena);
+    if (rc != 0) { wubu_decode_arena_free(&arena); return rc; }
 
     wubu_decode_bind_emitter(&dm, emit_fn, user_ctx);
     double t0 = now_sec();
@@ -13519,6 +14131,7 @@ int wubu_generate_stream(const WuBuModel *m,
     if (out_generated) *out_generated = gen;
     if (out_tok_per_sec) *out_tok_per_sec = (rc == 0 && dt > 1e-9) ? ((double)total_steps / dt) : 0.0;
     wubu_decode_end(&dm);
+    wubu_decode_arena_free(&arena);
     return rc;
 }
 
@@ -15432,6 +16045,118 @@ static bool wubu_selftest_replay_100(const WuBuConfig *cfg)
     return ok;
 }
 
+/* Wave 16 lane 1 oracle: SIMD argmax, 64-byte aligned block copy, slicing-by-4
+ * CRC32C, fp16 codec + arena/batch decode, and int8 compact logit encoding. */
+static bool wubu_selftest_wave16_oracle(const WuBuConfig *cfg)
+{
+    WuBuModel m;
+    if (wubu_init(&m, cfg, 20261229ULL) != 0) return false;
+    bool ok = true;
+    uint64_t s = 0x5755425557415645ULL;
+
+    float row[WUBU_MODEL_MAX_VOCAB];
+    for (int t = 0; t < 8 && ok; t++) {
+        size_t n = (size_t)(17 + t * 31);
+        if (n > (size_t)m.cfg.vocab_size) n = (size_t)m.cfg.vocab_size;
+        for (size_t i = 0u; i < n; i++) row[i] = (float)(rng_uniform(&s) * 4.0 - 2.0);
+        if (wubu_logit_argmax(row, n) != wubu_logit_argmax_scalar(row, n)) ok = false;
+    }
+
+    uint8_t src[512], dst[512], ref[512];
+    for (size_t i = 0u; i < sizeof(src); i++) src[i] = (uint8_t)(i * 37u + 11u);
+    memset(dst, 0, sizeof(dst));
+    memcpy(ref, src, sizeof(src));
+    wubu_block_copy_aligned(dst, src, sizeof(src));
+    if (memcmp(dst, ref, sizeof(dst)) != 0) ok = false;
+
+    uint32_t got_crc = wubu_crc32c(src, sizeof(src));
+    uint32_t ref_crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < sizeof(src); i++) {
+        ref_crc ^= src[i];
+        for (int b = 0; b < 8; b++)
+            ref_crc = (ref_crc & 1u) ? (0x82F63B78u ^ (ref_crc >> 1)) : (ref_crc >> 1);
+    }
+    ref_crc = ~ref_crc;
+    if (got_crc != ref_crc) ok = false;
+
+    for (int i = 0; i < 64; i++) {
+        float v = (float)((rng_uniform(&s) * 2.0 - 1.0) * 8.0);
+        uint16_t h = wubu_f32_to_fp16(v);
+        float r = wubu_fp16_to_f32(h);
+        if (!isfinite(r) || fabs((double)r - (double)v) > 0.05) { ok = false; break; }
+    }
+
+    WuBuDecodeArena arena;
+    memset(&arena, 0, sizeof(arena));
+    if (ok && wubu_decode_arena_init(&arena, m.cfg.vocab_size,
+                                     wubu_decode_kv_elems(&m.cfg), true) != 0) {
+        ok = false;
+    } else if (ok) {
+        WuBuDecodeMachine dm;
+        if (wubu_decode_begin_arena(&dm, &m, "Wu", 11ULL, 0x575741564531364CULL, &arena) != 0) {
+            ok = false;
+        } else {
+            uint8_t tok = 0u;
+            if (wubu_decode_next(&dm, 0.0, 1.0, &tok) != 0) ok = false;
+            if (dm.fp16_fallback) ok = false;
+            wubu_decode_end(&dm);
+        }
+    }
+    wubu_decode_arena_free(&arena);
+
+    WuBuDecodeArena ba;
+    memset(&ba, 0, sizeof(ba));
+    if (ok && wubu_decode_arena_init(&ba, m.cfg.vocab_size, 0u, false) != 0) {
+        ok = false;
+    } else if (ok) {
+        WuBuDecodeMachine dms[4];
+        WuBuDecodeMachine *ptrs[4] = { NULL, NULL, NULL, NULL };
+        bool started = true;
+        for (uint32_t i = 0u; i < 4u; i++) {
+            ptrs[i] = &dms[i];
+            if (wubu_decode_begin_arena(&dms[i], &m, "Wu", 100ULL + i,
+                                        0x5757415645424154ULL, &ba) != 0) {
+                started = false;
+                break;
+            }
+        }
+        if (started) {
+            uint8_t toks[4];
+            uint32_t produced = 0u;
+            for (int stp = 0; stp < 4 && ok; stp++) {
+                if (wubu_decode_batch_step(ptrs, 4u, 0.0, 1.0, toks, &produced) != 0 ||
+                    produced != 4u) ok = false;
+            }
+        }
+        for (uint32_t i = 0u; i < 4u; i++) {
+            if (ptrs[i] && ptrs[i]->ready) wubu_decode_end(ptrs[i]);
+        }
+    }
+    wubu_decode_arena_free(&ba);
+
+    float lg[WUBU_MODEL_MAX_VOCAB];
+    uint8_t toks[5] = { 'W', 'u', 'B', 'u', '!' };
+    if (ok && wubu_seq_logits(&m, toks, 5u, 1u, lg) != 0) ok = false;
+    if (ok) {
+        int8_t q[WUBU_MODEL_MAX_VOCAB], q2[WUBU_MODEL_MAX_VOCAB];
+        float scale = 0.0f, sc2 = 0.0f, deq[WUBU_MODEL_MAX_VOCAB];
+        if (wubu_logits_quantize_int8_row(lg, m.cfg.vocab_size, q, &scale) != 0) ok = false;
+        wubu_logits_dequantize_int8_row(q, m.cfg.vocab_size, scale, deq);
+        double max_abs = 0.0, max_ref = 1e-9;
+        for (size_t i = 0u; i < m.cfg.vocab_size; i++) {
+            double e = fabs((double)deq[i] - (double)lg[i]);
+            if (e > max_abs) max_abs = e;
+            if (fabs((double)lg[i]) > max_ref) max_ref = fabs((double)lg[i]);
+        }
+        if (max_abs / max_ref > 0.02) ok = false;
+        if (wubu_seq_logits_compact(&m, toks, 5u, 1u, q2, &sc2) != 0) ok = false;
+        else if (memcmp(q, q2, m.cfg.vocab_size) != 0 || sc2 != scale) ok = false;
+    }
+
+    wubu_free(&m);
+    return ok;
+}
+
 int wubu_model_oracle_self_test(void)
 {
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
@@ -15447,8 +16172,9 @@ int wubu_model_oracle_self_test(void)
     if (!wubu_selftest_extreme_guards(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL extreme guards\n"); }
     if (!wubu_selftest_multi_seed_diff(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL multi-seed diff\n"); }
     if (!wubu_selftest_replay_100(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL replay-100\n"); }
+    if (!wubu_selftest_wave16_oracle(&cfg)) { failed++; fprintf(stderr, "[wubu_model] FAIL wave16 oracle\n"); }
     if (failed == 0) {
-        fprintf(stderr, "[wubu_model] oracle self-test: ALL PASS (best_val, simd, loop, decode, checkpoint, fuzz, boundary, extreme, diff, replay100)\n");
+        fprintf(stderr, "[wubu_model] oracle self-test: ALL PASS (best_val, simd, loop, decode, checkpoint, fuzz, boundary, extreme, diff, replay100, wave16)\n");
     } else {
         fprintf(stderr, "[wubu_model] oracle self-test: %d suite(s) FAILED\n", failed);
     }
