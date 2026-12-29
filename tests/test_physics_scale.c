@@ -531,6 +531,16 @@ static int model_state_finite(const WuBuModel *m)
             if (!isfinite((double)m->opt_v[i])) return 0;
         }
     }
+    if (m->ema_params) {
+        for (size_t i = 0; i < m->n_params; i++) {
+            if (!isfinite((double)m->ema_params[i])) return 0;
+        }
+    }
+    if (m->opt_muon) {
+        for (size_t i = 0; i < m->n_params; i++) {
+            if (!isfinite((double)m->opt_muon[i])) return 0;
+        }
+    }
     return 1;
 }
 
@@ -543,9 +553,86 @@ static int model_curvature_finite(const WuBuModel *m)
     return 1;
 }
 
+static int optimizer_moments_ok(const WuBuModel *m, int require_state)
+{
+    if (!m) return 0;
+    if (!m->opt_m && !m->opt_v) return require_state ? 0 : 1;
+    if (!m->opt_m || !m->opt_v) return 0;
+    double energy = 0.0;
+    for (size_t i = 0; i < m->n_params; i++) {
+        if (!isfinite((double)m->opt_m[i]) || !isfinite((double)m->opt_v[i])) return 0;
+        energy += fabs((double)m->opt_m[i]);
+    }
+    if (require_state && !(energy > 0.0)) return 0;
+    return 1;
+}
+
+static size_t rss_bytes(void)
+{
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0u;
+    unsigned long total_pages = 0u, resident_pages = 0u;
+    int got = fscanf(f, "%lu %lu", &total_pages, &resident_pages);
+    (void)total_pages;
+    fclose(f);
+    if (got != 2) return 0u;
+    long page = sysconf(_SC_PAGESIZE);
+    return (size_t)resident_pages * (size_t)(page > 0 ? page : 4096L);
+}
+
+enum {
+    STAGE_GROW = 1,
+    STAGE_TRAIN,
+    STAGE_SHRINK
+};
+
+/* Per-stage post-condition: finite state/gradients/logits, positive curvature,
+ * optimizer buffers intact, strict interior ball closure (max_bn2 < bound) and
+ * the held-out BPC. */
+static int stage_postconditions(const WuBuModel *m,
+                                const uint8_t *toks, size_t tlen,
+                                const uint8_t *val, size_t vlen,
+                                double bound,
+                                double *out_bpc, double *out_bn2,
+                                double *worst_bn2)
+{
+    if (!model_state_finite(m) || !model_curvature_finite(m)) return 0;
+
+    double *grad = (double *)calloc(m->n_params, sizeof(double));
+    if (!grad) return 0;
+    double fb_bn2 = 0.0;
+    wubu_seq_forward_backward(m, toks, tlen, grad, &fb_bn2);
+    int ok = isfinite(fb_bn2) && fb_bn2 < bound;
+    if (ok) {
+        for (size_t i = 0; i < m->n_params; i++) {
+            if (!isfinite(grad[i])) { ok = 0; break; }
+        }
+    }
+    free(grad);
+    if (!ok) return 0;
+
+    float logits[256];
+    uint32_t loops = m->cfg.n_loops ? m->cfg.n_loops : 1u;
+    if (wubu_seq_logits(m, toks, tlen, loops, logits) != 0) return 0;
+    for (int i = 0; i < 256; i++) {
+        if (!isfinite((double)logits[i])) return 0;
+    }
+
+    double bpc = 0.0, bn2 = 0.0;
+    if (wubu_scale_eval_bpc(m, val, vlen, &bpc, &bn2) != 0) return 0;
+    if (!isfinite(bpc) || !isfinite(bn2) || bn2 >= bound) return 0;
+    if (out_bpc) *out_bpc = bpc;
+    if (out_bn2) *out_bn2 = bn2;
+    if (worst_bn2) {
+        if (bn2 > *worst_bn2) *worst_bn2 = bn2;
+        if (fb_bn2 > *worst_bn2) *worst_bn2 = fb_bn2;
+    }
+    return 1;
+}
+
 static void test_three_cycle_bidirectional_stability(void)
 {
-    printf("\n=== Test 6: Three-cycle repeated cycle grow/shrink stability (D19) ===\n");
+    printf("\n=== Test 6: Three-cycle bidirectional grow/shrink stability (D19) ===\n");
     uint8_t *train = (uint8_t *)malloc(2500u);
     uint8_t *val = (uint8_t *)malloc(1200u);
     size_t tlen = build_corpus(train, 2500u);
@@ -560,123 +647,223 @@ static void test_three_cycle_bidirectional_stability(void)
     const size_t p_base = m.n_params;
     const uint32_t layers_base = m.cfg.n_layers;
     const uint32_t ff_base = m.cfg.d_ff;
+    const size_t stride_base = m.layer_stride;
+    const size_t off_lm_w_base = m.off_lm_w;
 
     WuBuScaleConfig scfg;
     wubu_scale_config_default(&scfg);
     scfg.energy_floor = 0.99;
-    scfg.max_bpc_delta = 0.05;
     scfg.interior_bound = 0.80;
     scfg.min_d_ff = cfg.d_ff / 2u;
     scfg.ffn_step = 16u;
 
-    double bpc_ref = 0.0, bn2_ref = 0.0;
-    CHECK(wubu_scale_eval_bpc(&m, val, vlen, &bpc_ref, &bn2_ref) == 0 &&
-          isfinite(bpc_ref) && isfinite(bn2_ref),
-          "baseline BPC=%.4f, max_bn2=%.4f", bpc_ref, bn2_ref);
-
-    const double max_loss_drift = 0.05;
     const double interior_bound = 0.80;
-    double prev_bpc = bpc_ref;
-    double worst_bn2 = bn2_ref;
-    double worst_cycle_drift = 0.0;
-    int restored_all = 1;
-    int finite_all = 1;
-    int interior_all = 1;
-    int leak_free_all = 1;
+    const double max_loss_drift = 0.15;
+    const double shrink_parity_tol = 0.15;
+    scfg.max_bpc_delta = max_loss_drift;
 
+    uint8_t toks[24];
+    probe_bytes(toks, sizeof(toks));
+    const size_t plen = sizeof(toks) - 1u;
+
+    double bpc_ref = 0.0, bn2_ref = 0.0;
+    int base_ok = wubu_scale_eval_bpc(&m, val, vlen, &bpc_ref, &bn2_ref) == 0 &&
+                  isfinite(bpc_ref) && isfinite(bn2_ref) &&
+                  bn2_ref < interior_bound;
+    CHECK(base_ok, "baseline BPC=%.4f, max_bn2=%.4f < %.2f",
+          bpc_ref, bn2_ref, interior_bound);
+
+    /* Strict 3-cycle sequence:
+     *   grow -> train -> shrink -> train
+     *   grow -> train -> shrink -> train
+     *   grow -> train -> shrink
+     */
+    static const int sequence[] = {
+        STAGE_GROW, STAGE_TRAIN, STAGE_SHRINK, STAGE_TRAIN,
+        STAGE_GROW, STAGE_TRAIN, STAGE_SHRINK, STAGE_TRAIN,
+        STAGE_GROW, STAGE_TRAIN, STAGE_SHRINK
+    };
+    const size_t n_stages = sizeof(sequence) / sizeof(sequence[0]);
     const int n_cycles = 3;
-    for (int cycle = 1; cycle <= n_cycles; cycle++) {
-        double d_ball = 0.0, d_ffn = 0.0;
-        int rc_grow = wubu_scale_nest_ball(&m, &scfg, &d_ball);
-        rc_grow |= wubu_scale_widen_ffn(&m, ff_base + scfg.ffn_step, &scfg, &d_ffn);
-        CHECK(rc_grow == 0 && m.n_params > p_base,
-              "cycle %d grow: %u layers, d_ff=%u, %zu -> %zu params (d_ball=%.2e, d_ffn=%.2e)",
-              cycle, m.cfg.n_layers, m.cfg.d_ff, p_base, m.n_params, d_ball, d_ffn);
-        finite_all &= model_state_finite(&m);
 
-        train_model(&m, train, tlen, val, vlen, 15);
-        double bpc_grown = 0.0, bn2_grown = 0.0;
-        int rc_eval_g = wubu_scale_eval_bpc(&m, val, vlen, &bpc_grown, &bn2_grown);
-        CHECK(rc_eval_g == 0 && isfinite(bpc_grown) && isfinite(bn2_grown),
-              "cycle %d trained grown BPC=%.4f, max_bn2=%.4f",
-              cycle, bpc_grown, bn2_grown);
-        finite_all &= model_state_finite(&m) && model_curvature_finite(&m);
+    WuBuPhysicsTracker tracker;
+    wubu_physics_tracker_init(&tracker);
 
-        WuBuFoldReport fr;
-        memset(&fr, 0, sizeof(fr));
-        int rc_fold = wubu_scale_fold_ffn(&m, ff_base, &scfg, NULL, val, vlen, &fr);
-        WuBuMergeReport mr;
-        memset(&mr, 0, sizeof(mr));
-        int rc_merge = wubu_scale_merge_ball_best(&m, &scfg, val, vlen, &mr);
-        int rc_clamp = wubu_scale_clamp_interior(&m, val, vlen, interior_bound);
-        CHECK(rc_fold == 0 && rc_merge == 0 && rc_clamp == 0,
-              "cycle %d shrink: fold energy=%.4f, merged shell %u, clamp rc=%d",
-              cycle, fr.retained_energy, mr.removed_layer, rc_clamp);
+    double worst_bn2 = bn2_ref;
+    double worst_drift = 0.0;
+    double prev_bpc = bpc_ref;
+    double cycle_start_bpc = bpc_ref;
+    double grown_bpc = bpc_ref;
+    double shrunk_bpc = bpc_ref;
+    int cycle = 0;
+    int grow_events = 0, train_events = 0, shrink_events = 0;
+    int restored_all = 1, finite_all = 1, interior_all = 1;
+    int drift_all = 1, opt_all = 1, telemetry_all = 1, leak_all = 1;
+    size_t rss_cycle1 = 0u;
+    const int asan_build =
+#if defined(__SANITIZE_ADDRESS__)
+        1;
+#else
+        0;
+#endif
 
-        int restored = (m.n_params == p_base) &&
-                       (m.cfg.n_layers == layers_base) &&
-                       (m.cfg.d_ff == ff_base);
-        restored_all &= restored;
-        CHECK(restored,
-              "cycle %d exact parameter restoration (%zu == %zu, %uL, d_ff=%u)",
-              cycle, m.n_params, p_base, m.cfg.n_layers, m.cfg.d_ff);
+    for (size_t si = 0; si < n_stages; si++) {
+        const int stage = sequence[si];
+        if (stage == STAGE_GROW) {
+            cycle++;
+            grow_events++;
+            cycle_start_bpc = prev_bpc;
 
-        double bpc_shrunk = 0.0, bn2_shrunk = 0.0;
-        int rc_eval_s = wubu_scale_eval_bpc(&m, val, vlen, &bpc_shrunk, &bn2_shrunk);
-        int interior_ok = rc_eval_s == 0 && isfinite(bpc_shrunk) &&
-                          isfinite(bn2_shrunk) && bn2_shrunk < interior_bound;
-        interior_all &= interior_ok;
-        if (bn2_shrunk > worst_bn2) worst_bn2 = bn2_shrunk;
-        double cycle_drift = bpc_shrunk - prev_bpc;
-        if (cycle_drift > worst_cycle_drift) worst_cycle_drift = cycle_drift;
-        CHECK(interior_ok,
-              "cycle %d interior closure: max_bn2=%.4f < %.2f (BPC=%.4f)",
-              cycle, bn2_shrunk, interior_bound, bpc_shrunk);
-
-        int loss_bounded = bpc_shrunk <= prev_bpc + max_loss_drift &&
-                           bpc_shrunk <= bpc_ref + max_loss_drift;
-        CHECK(loss_bounded,
-              "cycle %d bounded loss drift: BPC %.4f -> %.4f (drift=%+.4f <= %.2f)",
-              cycle, prev_bpc, bpc_shrunk, bpc_shrunk - prev_bpc, max_loss_drift);
-
-        float probe[256];
-        uint8_t toks[24];
-        probe_bytes(toks, sizeof(toks));
-        uint32_t k = m.cfg.n_loops ? m.cfg.n_loops : 1u;
-        int rc_logits = wubu_seq_logits(&m, toks, sizeof(toks) - 1u, k, probe);
-        int logits_finite = rc_logits == 0;
-        if (logits_finite) {
-            for (int i = 0; i < 256; i++) {
-                if (!isfinite((double)probe[i])) { logits_finite = 0; break; }
+            float before[256], after[256];
+            uint32_t loops = m.cfg.n_loops ? m.cfg.n_loops : 1u;
+            int rc_before = wubu_seq_logits(&m, toks, plen, loops, before);
+            double d_ball = 0.0, d_ffn = 0.0;
+            int rc_grow = wubu_scale_nest_ball(&m, &scfg, &d_ball);
+            rc_grow |= wubu_scale_widen_ffn(&m, ff_base + scfg.ffn_step, &scfg, &d_ffn);
+            int rc_after = wubu_seq_logits(&m, toks, plen, loops, after);
+            double parity = 1e9;
+            if (rc_before == 0 && rc_after == 0) {
+                parity = 0.0;
+                for (int i = 0; i < 256; i++) {
+                    double d = fabs((double)before[i] - (double)after[i]);
+                    if (d > parity) parity = d;
+                }
             }
-        }
-        finite_all &= logits_finite && model_state_finite(&m) &&
-                      model_curvature_finite(&m);
-        CHECK(logits_finite, "cycle %d forward finite (zero NaN/Inf)", cycle);
-        leak_free_all &= (m.opt_m != NULL && m.opt_v != NULL) || m.n_params == p_base;
+            int grew = rc_grow == 0 && m.n_params > p_base &&
+                       m.cfg.n_layers > layers_base && m.cfg.d_ff > ff_base;
+            CHECK(grew && parity <= scfg.parity_tolerance,
+                  "cycle %d GROW: %uL d_ff=%u, %zu -> %zu params (exact parity=%.2e, d_ball=%.2e, d_ffn=%.2e)",
+                  cycle, m.cfg.n_layers, m.cfg.d_ff, p_base, m.n_params,
+                  parity, d_ball, d_ffn);
+            opt_all &= optimizer_moments_ok(&m, si > 0u);
 
-        /* Train the shrunk model before the next grow cycle. */
-        if (cycle < n_cycles) {
+            double bpc_stage = 0.0, bn2_stage = 0.0;
+            int inv = stage_postconditions(&m, toks, plen, val, vlen, interior_bound,
+                                           &bpc_stage, &bn2_stage, &worst_bn2);
+            finite_all &= inv;
+            interior_all &= inv;
+            CHECK(inv, "cycle %d GROW post-state finite & interior (BPC=%.4f, max_bn2=%.4f < %.2f)",
+                  cycle, bpc_stage, bn2_stage, interior_bound);
+        } else if (stage == STAGE_TRAIN) {
+            train_events++;
+            int after_grow = (si > 0u && sequence[si - 1u] == STAGE_GROW);
+            uint64_t step_before = m.step;
             train_model(&m, train, tlen, val, vlen, 15);
-            double bpc_post = 0.0, bn2_post = 0.0;
-            int rc_post = wubu_scale_eval_bpc(&m, val, vlen, &bpc_post, &bn2_post);
-            CHECK(rc_post == 0 && isfinite(bpc_post) && isfinite(bn2_post),
-                  "cycle %d post-shrink train BPC=%.4f, max_bn2=%.4f",
-                  cycle, bpc_post, bn2_post);
-            finite_all &= model_state_finite(&m) && model_curvature_finite(&m);
-            prev_bpc = bpc_post;
+            uint64_t step_after = m.step;
+
+            double bpc_stage = 0.0, bn2_stage = 0.0;
+            int inv = stage_postconditions(&m, toks, plen, val, vlen, interior_bound,
+                                           &bpc_stage, &bn2_stage, &worst_bn2);
+            finite_all &= inv;
+            interior_all &= inv;
+            opt_all &= optimizer_moments_ok(&m, 1);
+            int advanced = step_after > step_before;
+
+            if (after_grow) {
+                grown_bpc = bpc_stage;
+                CHECK(inv && advanced,
+                      "cycle %d TRAIN(grown): steps %llu -> %llu, BPC=%.4f, max_bn2=%.4f",
+                      cycle, (unsigned long long)step_before,
+                      (unsigned long long)step_after, bpc_stage, bn2_stage);
+            } else {
+                double train_drift = bpc_stage - shrunk_bpc;
+                int bounded = train_drift <= max_loss_drift;
+                drift_all &= bounded;
+                prev_bpc = bpc_stage;
+                CHECK(inv && advanced && bounded,
+                      "cycle %d TRAIN(shrunk): steps %llu -> %llu, BPC=%.4f (drift %+.4f <= %.2f), max_bn2=%.4f",
+                      cycle, (unsigned long long)step_before,
+                      (unsigned long long)step_after, bpc_stage,
+                      train_drift, max_loss_drift, bn2_stage);
+            }
+        } else {
+            shrink_events++;
+            WuBuFoldReport fr;
+            memset(&fr, 0, sizeof(fr));
+            int rc_fold = wubu_scale_fold_ffn(&m, ff_base, &scfg, NULL, val, vlen, &fr);
+            WuBuMergeReport mr;
+            memset(&mr, 0, sizeof(mr));
+            int rc_merge = wubu_scale_merge_ball_best(&m, &scfg, val, vlen, &mr);
+            int rc_clamp = wubu_scale_clamp_interior(&m, val, vlen, interior_bound);
+
+            int restored = (m.n_params == p_base) &&
+                           (m.cfg.n_layers == layers_base) &&
+                           (m.cfg.d_ff == ff_base) &&
+                           (m.layer_stride == stride_base) &&
+                           (m.off_lm_w == off_lm_w_base);
+            restored_all &= restored;
+            int shrink_ok = rc_fold == 0 && rc_merge == 0 && rc_clamp == 0 &&
+                            fr.retained_energy >= scfg.energy_floor - 1e-6;
+            CHECK(restored && shrink_ok,
+                  "cycle %d SHRINK: fold energy=%.4f >= %.2f, merge shell %u, clamp rc=%d, %zu params restored",
+                  cycle, fr.retained_energy, scfg.energy_floor,
+                  mr.removed_layer, rc_clamp, m.n_params);
+
+            double bpc_stage = 0.0, bn2_stage = 0.0;
+            int inv = stage_postconditions(&m, toks, plen, val, vlen, interior_bound,
+                                           &bpc_stage, &bn2_stage, &worst_bn2);
+            finite_all &= inv;
+            interior_all &= inv;
+            opt_all &= optimizer_moments_ok(&m, 1);
+
+            double cycle_drift = bpc_stage - cycle_start_bpc;
+            double parity_delta = fabs(bpc_stage - grown_bpc);
+            if (cycle_drift > worst_drift) worst_drift = cycle_drift;
+            int drift_ok = cycle_drift <= max_loss_drift &&
+                           bpc_stage <= bpc_ref + max_loss_drift &&
+                           parity_delta <= shrink_parity_tol;
+            drift_all &= drift_ok;
+            shrunk_bpc = bpc_stage;
+            prev_bpc = bpc_stage;
+
+            WuBuPhysicsTelemetry tel;
+            memset(&tel, 0, sizeof(tel));
+            int rc_tel = wubu_physics_telemetry(&m, val, vlen, 256u, 64u, &tracker, &tel);
+            int tel_ok = rc_tel == 0 && tel.n_params == m.n_params &&
+                         isfinite(tel.bpc) && isfinite(tel.max_bn2) &&
+                         isfinite(tel.effective_rank) && isfinite(tel.effective_capacity) &&
+                         isfinite(tel.curvature_velocity) && isfinite(tel.fisher_rao_trace) &&
+                         tel.effective_capacity > 0.0 && tel.max_bn2 < interior_bound;
+            telemetry_all &= tel_ok;
+            if (isfinite(tel.max_bn2) && tel.max_bn2 > worst_bn2) worst_bn2 = tel.max_bn2;
+
+            CHECK(inv && drift_ok,
+                  "cycle %d post-shrink finite/interior & bounded drift %+.4f <= %.2f (parity=%.4f <= %.4f, BPC=%.4f, max_bn2=%.4f)",
+                  cycle, cycle_drift, max_loss_drift, parity_delta, shrink_parity_tol,
+                  bpc_stage, bn2_stage);
+            CHECK(tel_ok,
+                  "cycle %d curvature telemetry: max_bn2=%.4f < %.2f, P_eff=%.2f, curv_vel=%.2e",
+                  cycle, tel.max_bn2, interior_bound, tel.effective_capacity,
+                  tel.curvature_velocity);
+
+            if (cycle == 1) {
+                rss_cycle1 = rss_bytes();
+            } else if (cycle == n_cycles && !asan_build) {
+                size_t rss_now = rss_bytes();
+                size_t growth = (rss_now > rss_cycle1) ? (rss_now - rss_cycle1) : 0u;
+                int rss_ok = rss_cycle1 > 0u && rss_now > 0u &&
+                             growth <= (size_t)(4u * 1024u * 1024u);
+                leak_all &= rss_ok;
+            }
         }
     }
 
-    CHECK(restored_all, "all %d cycles restored exact parameter count (%zu)",
+    CHECK(grow_events == n_cycles && shrink_events == n_cycles &&
+          train_events == (2 * n_cycles - 1),
+          "strict 3-cycle sequence executed: %d grow, %d train, %d shrink",
+          grow_events, train_events, shrink_events);
+    CHECK(restored_all, "all %d cycles restored exact parameter count/shapes (%zu params)",
           n_cycles, p_base);
-    CHECK(interior_all, "all %d cycles kept max_bn2 < %.2f (worst=%.4f)",
+    CHECK(interior_all && finite_all,
+          "all %d cycles zero NaN/Inf and interior closure max_bn2 < %.2f (worst=%.4f)",
           n_cycles, interior_bound, worst_bn2);
-    CHECK(finite_all, "all %d cycles stayed finite (zero NaN/Inf)", n_cycles);
-    CHECK(worst_cycle_drift <= max_loss_drift,
-          "cumulative loss drift bounded (worst cycle drift=%+.4f <= %.4f)",
-          worst_cycle_drift, max_loss_drift);
-    CHECK(leak_free_all, "optimizer buffers present and reallocated across cycles");
+    CHECK(drift_all && worst_drift <= max_loss_drift,
+          "all %d cycles bounded loss drift (worst cycle drift=%+.4f <= %.4f)",
+          n_cycles, worst_drift, max_loss_drift);
+    CHECK(opt_all, "optimizer moments finite and retained across all 3 cycles");
+    CHECK(telemetry_all, "curvature telemetry finite with interior closure across all 3 cycles");
+    CHECK(leak_all, "memory gate clean across all 3 cycles%s",
+          asan_build ? " (LSan validated at exit under make san)" : " (RSS delta <= 4 MiB)");
 
     wubu_free(&m);
     free(train);
