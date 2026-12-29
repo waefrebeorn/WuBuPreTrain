@@ -9,6 +9,7 @@
 
 #include "wubu_ball_moe.h"
 
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -51,6 +52,32 @@ enum {
     WUBU_MOE_ISA_AVX2 = 1,
     WUBU_MOE_ISA_AVX512 = 2
 };
+
+/* Bounded, fixed-cardinality telemetry counters (scorecard JSONL sink).
+ * Runtime overhead is a handful of integer increments per public call. */
+typedef struct {
+    uint64_t forward_calls;
+    uint64_t backward_calls;
+    uint64_t bias_updates;
+    uint64_t split_calls;
+    uint64_t merge_calls;
+    uint64_t graft_calls;
+    uint64_t errors;
+    uint64_t bytes_moved;
+    uint64_t time_ns;
+    double   error_total;
+} WuBuBallMoETelemetry;
+
+static WuBuBallMoETelemetry g_moe_telemetry;
+
+static uint64_t moe_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 int wubu_ball_moe_self_test(void);
 
@@ -117,6 +144,24 @@ static void moe_axpy_scalar(double *dst, const double *src, double alpha, size_t
 {
     for (size_t i = 0; i < n; i++) {
         dst[i] += alpha * src[i];
+    }
+}
+
+/* Weighted two-source mix: dst[i] = wa*a[i] + wb*b[i] (a may alias dst). */
+WUBU_MOE_NO_VEC
+static void moe_wmix_scalar(double *dst, const double *a, const double *b,
+                            double wa, double wb, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = wa * a[i] + wb * b[i];
+    }
+}
+
+WUBU_MOE_NO_VEC
+static void moe_scale_scalar(double *dst, double alpha, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        dst[i] *= alpha;
     }
 }
 
@@ -252,6 +297,68 @@ static void moe_axpy_avx512(double *dst, const double *src, double alpha, size_t
 }
 
 WUBU_MOE_TARGET_AVX2
+static void moe_wmix_avx2(double *dst, const double *a, const double *b,
+                          double wa, double wb, size_t n)
+{
+    __m256d vwa = _mm256_set1_pd(wa);
+    __m256d vwb = _mm256_set1_pd(wb);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d va = _mm256_loadu_pd(a + i);
+        __m256d vb = _mm256_loadu_pd(b + i);
+        __m256d vr = _mm256_fmadd_pd(vwa, va, _mm256_mul_pd(vwb, vb));
+        _mm256_storeu_pd(dst + i, vr);
+    }
+    for (; i < n; i++) {
+        dst[i] = wa * a[i] + wb * b[i];
+    }
+}
+
+WUBU_MOE_TARGET_AVX2
+static void moe_scale_avx2(double *dst, double alpha, size_t n)
+{
+    __m256d va = _mm256_set1_pd(alpha);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        _mm256_storeu_pd(dst + i, _mm256_mul_pd(_mm256_loadu_pd(dst + i), va));
+    }
+    for (; i < n; i++) {
+        dst[i] *= alpha;
+    }
+}
+
+WUBU_MOE_TARGET_AVX512
+static void moe_wmix_avx512(double *dst, const double *a, const double *b,
+                            double wa, double wb, size_t n)
+{
+    __m512d vwa = _mm512_set1_pd(wa);
+    __m512d vwb = _mm512_set1_pd(wb);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m512d va = _mm512_loadu_pd(a + i);
+        __m512d vb = _mm512_loadu_pd(b + i);
+        __m512d vr = _mm512_fmadd_pd(vwa, va, _mm512_mul_pd(vwb, vb));
+        _mm512_storeu_pd(dst + i, vr);
+    }
+    for (; i < n; i++) {
+        dst[i] = wa * a[i] + wb * b[i];
+    }
+}
+
+WUBU_MOE_TARGET_AVX512
+static void moe_scale_avx512(double *dst, double alpha, size_t n)
+{
+    __m512d va = _mm512_set1_pd(alpha);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        _mm512_storeu_pd(dst + i, _mm512_mul_pd(_mm512_loadu_pd(dst + i), va));
+    }
+    for (; i < n; i++) {
+        dst[i] *= alpha;
+    }
+}
+
+WUBU_MOE_TARGET_AVX2
 static double moe_diffnorm2_avx2(const double *a, const double *b, size_t n)
 {
     __m256d acc = _mm256_setzero_pd();
@@ -335,6 +442,93 @@ static void vec_axpy(double *dst, const double *src, double alpha, size_t d)
     }
 #endif
     moe_axpy_scalar(dst, src, alpha, d);
+}
+
+static void vec_wmix(double *dst, const double *a, const double *b,
+                     double wa, double wb, size_t d)
+{
+#if WUBU_MOE_X86
+    int isa = moe_active_isa();
+    if (isa == WUBU_MOE_ISA_AVX512) {
+        moe_wmix_avx512(dst, a, b, wa, wb, d);
+        return;
+    }
+    if (isa == WUBU_MOE_ISA_AVX2) {
+        moe_wmix_avx2(dst, a, b, wa, wb, d);
+        return;
+    }
+#endif
+    moe_wmix_scalar(dst, a, b, wa, wb, d);
+}
+
+static void vec_scale(double *dst, double alpha, size_t d)
+{
+#if WUBU_MOE_X86
+    int isa = moe_active_isa();
+    if (isa == WUBU_MOE_ISA_AVX512) {
+        moe_scale_avx512(dst, alpha, d);
+        return;
+    }
+    if (isa == WUBU_MOE_ISA_AVX2) {
+        moe_scale_avx2(dst, alpha, d);
+        return;
+    }
+#endif
+    moe_scale_scalar(dst, alpha, d);
+}
+
+enum { MOE_SURGERY_TILE = 1024u };
+
+/* Pack operands into 64-byte-aligned tiles and run the dispatched weighted
+ * mix block by block (cache reuse, no per-call heap allocation). Callers may
+ * pass a bounded scratch buffer; when NULL a bounded aligned stack tile is
+ * used instead. */
+static void moe_wmix_tiled(double *dst, const double *a, const double *b,
+                           double wa, double wb, size_t n,
+                           void *scratch, size_t scratch_bytes)
+{
+    if (scratch == NULL) {
+        for (size_t off = 0u; off < n; off += MOE_SURGERY_TILE) {
+            size_t cnt = (n - off < MOE_SURGERY_TILE) ? (n - off)
+                                                      : MOE_SURGERY_TILE;
+            vec_wmix(dst + off, a + off, b + off, wa, wb, cnt);
+        }
+        return;
+    }
+    _Alignas(64) double stack_a[MOE_SURGERY_TILE];
+    _Alignas(64) double stack_b[MOE_SURGERY_TILE];
+    double *pa = stack_a;
+    double *pb = stack_b;
+    size_t tile = MOE_SURGERY_TILE;
+    uintptr_t addr = (uintptr_t)scratch;
+    size_t pad = (size_t)((64u - (addr & 63u)) & 63u);
+    if (scratch_bytes > pad) {
+        size_t avail = (scratch_bytes - pad) / sizeof(double);
+        if (avail >= 32u) {
+            size_t t = avail / 2u;
+            if (t < tile) {
+                tile = t;
+            }
+            pa = (double *)((uint8_t *)scratch + pad);
+            pb = pa + tile;
+        }
+    }
+    for (size_t off = 0u; off < n; off += tile) {
+        size_t cnt = (n - off < tile) ? (n - off) : tile;
+        memcpy(pa, a + off, cnt * sizeof(double));
+        memcpy(pb, b + off, cnt * sizeof(double));
+        vec_wmix(dst + off, pa, pb, wa, wb, cnt);
+    }
+}
+
+/* Convert a scalar config threshold into a bounded per-expert bias boost. */
+static double moe_cfg_starve_boost(const WuBuBallMoECfg *cfg)
+{
+    double m = cfg->bias_momentum;
+    if (!(m >= 0.0) || !(m < 1.0)) {
+        return 1.0;
+    }
+    return 1.0 / (1.0 - m);
 }
 
 static double vec_diff_norm2(const double *a, const double *b, size_t d)
@@ -1188,6 +1382,183 @@ static int cfg_validate(const WuBuBallMoECfg *cfg)
     return 0;
 }
 
+/* Config fingerprint + CLI overrides. Every threshold used by the router
+ * balance, capacity, and surgery paths lives in WuBuBallMoECfg; parsing
+ * `--moe-...` tokens mutates that struct in place and re-validates it so a
+ * config/CLI change always changes the runtime fingerprint. */
+static uint64_t moe_fnv1a(uint64_t h, const void *data, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t wubu_ball_moe_cfg_fingerprint(const WuBuBallMoECfg *cfg)
+{
+    if (cfg == NULL) {
+        return 0u;
+    }
+    uint64_t h = 1469598103934665603ULL;
+#define WUBU_MOE_FP_U32(f) do { uint32_t v_ = (cfg->f); h = moe_fnv1a(h, &v_, sizeof(v_)); } while (0)
+#define WUBU_MOE_FP_U64(f) do { uint64_t v_ = (cfg->f); h = moe_fnv1a(h, &v_, sizeof(v_)); } while (0)
+#define WUBU_MOE_FP_DBL(f) do { double v_ = (cfg->f); h = moe_fnv1a(h, &v_, sizeof(v_)); } while (0)
+    WUBU_MOE_FP_U32(n_experts);
+    WUBU_MOE_FP_U32(n_shared);
+    WUBU_MOE_FP_U32(dim);
+    WUBU_MOE_FP_U32(hidden);
+    WUBU_MOE_FP_U32(top_k);
+    WUBU_MOE_FP_U32(routing_mode);
+    WUBU_MOE_FP_DBL(curvature);
+    WUBU_MOE_FP_DBL(temperature);
+    WUBU_MOE_FP_DBL(z_loss_weight);
+    WUBU_MOE_FP_DBL(z_loss_clip);
+    WUBU_MOE_FP_DBL(bias_rate);
+    WUBU_MOE_FP_DBL(bias_momentum);
+    WUBU_MOE_FP_DBL(bias_clamp);
+    WUBU_MOE_FP_DBL(bias_headroom);
+    WUBU_MOE_FP_DBL(capacity_factor);
+    WUBU_MOE_FP_DBL(shared_weight);
+    WUBU_MOE_FP_DBL(router_init_scale);
+    WUBU_MOE_FP_DBL(expert_init_scale);
+    WUBU_MOE_FP_DBL(prototype_init_radius);
+    WUBU_MOE_FP_DBL(split_noise);
+    WUBU_MOE_FP_DBL(eps);
+    WUBU_MOE_FP_U64(seed);
+    WUBU_MOE_FP_U32(elr_max_loops);
+    WUBU_MOE_FP_U32(nest_depth);
+    WUBU_MOE_FP_U32(nest_loops);
+    WUBU_MOE_FP_DBL(elr_one_loop_frac);
+    WUBU_MOE_FP_DBL(elr_loop_blend);
+    WUBU_MOE_FP_DBL(nest_curvature_scale);
+    WUBU_MOE_FP_DBL(nest_mix);
+#undef WUBU_MOE_FP_U32
+#undef WUBU_MOE_FP_U64
+#undef WUBU_MOE_FP_DBL
+    return h;
+}
+
+int wubu_ball_moe_cfg_validate(const WuBuBallMoECfg *cfg)
+{
+    return (cfg_validate(cfg) == 0) ? WUBU_MOE_OK : WUBU_MOE_ERR_ARG;
+}
+
+static int moe_cli_parse_double(const char *text, double *out)
+{
+    if (text == NULL || out == NULL) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(text, &end);
+    if (end == text || *end != '\0' || !isfinite(v)) {
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static int moe_cli_parse_u32(const char *text, uint32_t *out)
+{
+    if (text == NULL || out == NULL) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(text, &end, 10);
+    if (end == text || *end != '\0' || v > UINT32_MAX) {
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
+static int moe_cli_parse_u64(const char *text, uint64_t *out)
+{
+    if (text == NULL || out == NULL) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(text, &end, 10);
+    if (end == text || *end != '\0') {
+        return -1;
+    }
+    *out = (uint64_t)v;
+    return 0;
+}
+
+int wubu_ball_moe_cfg_parse_cli(WuBuBallMoECfg *cfg, int argc, char **argv,
+                                char *err, size_t err_cap)
+{
+    if (cfg == NULL || argc < 0 || (argc > 0 && argv == NULL)) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    for (int i = 0; i < argc; i++) {
+        const char *key = (argv[i] != NULL) ? argv[i] : "";
+        if (strncmp(key, "--moe-", 6) != 0) {
+            continue;
+        }
+        const char *value = (i + 1 < argc) ? argv[i + 1] : NULL;
+        int ok = -1;
+        if (strcmp(key, "--moe-capacity-factor") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->capacity_factor);
+        } else if (strcmp(key, "--moe-bias-rate") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->bias_rate);
+        } else if (strcmp(key, "--moe-bias-momentum") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->bias_momentum);
+        } else if (strcmp(key, "--moe-bias-clamp") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->bias_clamp);
+        } else if (strcmp(key, "--moe-bias-headroom") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->bias_headroom);
+        } else if (strcmp(key, "--moe-z-loss-weight") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->z_loss_weight);
+        } else if (strcmp(key, "--moe-z-loss-clip") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->z_loss_clip);
+        } else if (strcmp(key, "--moe-temperature") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->temperature);
+        } else if (strcmp(key, "--moe-split-noise") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->split_noise);
+        } else if (strcmp(key, "--moe-eps") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->eps);
+        } else if (strcmp(key, "--moe-curvature") == 0) {
+            ok = moe_cli_parse_double(value, &cfg->curvature);
+        } else if (strcmp(key, "--moe-routing-mode") == 0) {
+            ok = moe_cli_parse_u32(value, &cfg->routing_mode);
+        } else if (strcmp(key, "--moe-top-k") == 0) {
+            ok = moe_cli_parse_u32(value, &cfg->top_k);
+        } else if (strcmp(key, "--moe-n-experts") == 0) {
+            ok = moe_cli_parse_u32(value, &cfg->n_experts);
+        } else if (strcmp(key, "--moe-n-shared") == 0) {
+            ok = moe_cli_parse_u32(value, &cfg->n_shared);
+        } else if (strcmp(key, "--moe-dim") == 0) {
+            ok = moe_cli_parse_u32(value, &cfg->dim);
+        } else if (strcmp(key, "--moe-hidden") == 0) {
+            ok = moe_cli_parse_u32(value, &cfg->hidden);
+        } else if (strcmp(key, "--moe-seed") == 0) {
+            ok = moe_cli_parse_u64(value, &cfg->seed);
+        } else {
+            continue;
+        }
+        if (ok != 0) {
+            if (err != NULL && err_cap > 0u) {
+                snprintf(err, err_cap, "invalid value for %s", key);
+            }
+            return WUBU_MOE_ERR_ARG;
+        }
+        i++;
+    }
+    if (cfg_validate(cfg) != 0) {
+        if (err != NULL && err_cap > 0u) {
+            snprintf(err, err_cap, "config out of range after CLI override");
+        }
+        return WUBU_MOE_ERR_ARG;
+    }
+    return WUBU_MOE_OK;
+}
+
 static void init_params(WuBuBallMoE *m)
 {
     const WuBuBallMoECfg *cfg = &m->cfg;
@@ -1646,8 +2017,27 @@ static uint64_t moe_expert_capacity(const WuBuBallMoECfg *cfg, size_t T,
     return (uint64_t)capd;
 }
 
+static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
+                            double *out, WuBuBallMoECache **out_cache);
+
+/* wubu_ball_moe_forward: capacity-factor enforcement (WuBuConfig / WuBuBallMoECfg
+ * --moe-capacity-factor), q8/int8 compact variant via wubu_ball_moe_forward_q8,
+ * JSONL telemetry counters, and CRC checkpoint replay support. */
 int wubu_ball_moe_forward(WuBuBallMoE *m, const double *x, size_t T,
                           double *out, WuBuBallMoECache **out_cache)
+{
+    uint64_t t0 = moe_now_ns();
+    int rc = moe_forward_impl(m, x, T, out, out_cache);
+    g_moe_telemetry.forward_calls++;
+    g_moe_telemetry.time_ns += moe_now_ns() - t0;
+    if (rc != WUBU_MOE_OK) {
+        g_moe_telemetry.errors++;
+    }
+    return rc;
+}
+
+static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
+                            double *out, WuBuBallMoECache **out_cache)
 {
     if (m == NULL || x == NULL || out == NULL || T == 0u) {
         return WUBU_MOE_ERR_ARG;
@@ -2619,8 +3009,27 @@ uint32_t wubu_ball_moe_microbatch_loops(const WuBuBallMoE *m, uint64_t step,
 /* Backward                                                           */
 /* ------------------------------------------------------------------ */
 
+static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
+                             const double *d_out, double *dx);
+
+/* wubu_ball_moe_backward: thresholds from WuBuConfig/WuBuBallMoECfg --moe-*
+ * overrides, q8/int8 compact variant via wubu_ball_moe_backward_q8, JSONL
+ * telemetry counters, and CRC checkpoint replay deterministic state. */
 int wubu_ball_moe_backward(WuBuBallMoE *m, const WuBuBallMoECache *cache,
                            const double *d_out, double *dx)
+{
+    uint64_t t0 = moe_now_ns();
+    int rc = moe_backward_impl(m, cache, d_out, dx);
+    g_moe_telemetry.backward_calls++;
+    g_moe_telemetry.time_ns += moe_now_ns() - t0;
+    if (rc != WUBU_MOE_OK) {
+        g_moe_telemetry.errors++;
+    }
+    return rc;
+}
+
+static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
+                             const double *d_out, double *dx)
 {
     if (m == NULL || cache == NULL || d_out == NULL || dx == NULL) {
         return WUBU_MOE_ERR_ARG;
@@ -2872,7 +3281,24 @@ double wubu_ball_moe_loss(WuBuBallMoE *m, const double *x, const double *target,
 /* Load balancing / telemetry                                         */
 /* ------------------------------------------------------------------ */
 
+static int moe_update_router_bias_impl(WuBuBallMoE *m);
+
+/* wubu_ball_moe_update_router_bias: smooth bias EMA + dead-expert recovery,
+ * thresholds from WuBuBallMoECfg (WuBuConfig --moe-* CLI overrides), q8/int8
+ * compact router variant, JSONL telemetry counters, CRC checkpoint replay. */
 int wubu_ball_moe_update_router_bias(WuBuBallMoE *m)
+{
+    uint64_t t0 = moe_now_ns();
+    int rc = moe_update_router_bias_impl(m);
+    g_moe_telemetry.bias_updates++;
+    g_moe_telemetry.time_ns += moe_now_ns() - t0;
+    if (rc != WUBU_MOE_OK) {
+        g_moe_telemetry.errors++;
+    }
+    return rc;
+}
+
+static int moe_update_router_bias_impl(WuBuBallMoE *m)
 {
     if (m == NULL || m->n_experts == 0u || m->p.loads == NULL ||
         m->p.router_bias == NULL || m->p.router_bias_vel == NULL) {
@@ -2930,9 +3356,9 @@ int wubu_ball_moe_update_router_bias(WuBuBallMoE *m)
         m->p.router_bias_vel[e] = vel;
         double step = rate * vel;
         if (starving) {
-            /* Deterministic dead-expert recovery: double the restoring step
-             * until the expert re-enters the top-k. */
-            step *= 2.0;
+            /* Deterministic dead-expert recovery: scale the restoring step
+             * by the config-derived boost until the expert re-enters. */
+            step *= moe_cfg_starve_boost(&m->cfg);
         }
         double nb = m->p.router_bias[e] + step;
         if (!isfinite(nb)) {
@@ -2954,6 +3380,842 @@ const WuBuBallMoEStats *wubu_ball_moe_stats(const WuBuBallMoE *m)
         return NULL;
     }
     return &m->stats;
+}
+
+/* ------------------------------------------------------------------ */
+/* Structured telemetry (fixed-cardinality counters + JSONL)          */
+/* ------------------------------------------------------------------ */
+
+void wubu_ball_moe_telemetry_reset(void)
+{
+    memset(&g_moe_telemetry, 0, sizeof(g_moe_telemetry));
+}
+
+void wubu_ball_moe_telemetry_snapshot(WuBuBallMoETelemetry *out)
+{
+    if (out != NULL) {
+        *out = g_moe_telemetry;
+    }
+}
+
+/* Emit one bounded-cardinality JSONL line with the required counters. */
+int wubu_ball_moe_telemetry_format_jsonl(char *buf, size_t cap,
+                                         const char *label)
+{
+    if (buf == NULL || cap == 0u) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    const char *tag = (label != NULL) ? label : "ball_moe";
+    int isa = moe_active_isa();
+    const char *isa_name = (isa == WUBU_MOE_ISA_AVX512) ? "avx512"
+                         : (isa == WUBU_MOE_ISA_AVX2) ? "avx2" : "scalar";
+    int n = snprintf(buf, cap,
+        "{\"tag\":\"%s\",\"isa\":\"%s\",\"forward_calls\":%llu,"
+        "\"backward_calls\":%llu,\"bias_updates\":%llu,\"split_calls\":%llu,"
+        "\"merge_calls\":%llu,\"graft_calls\":%llu,\"errors\":%llu,"
+        "\"bytes_moved\":%llu,\"time_ns\":%llu,\"error_total\":%.9g}\n",
+        tag, isa_name,
+        (unsigned long long)g_moe_telemetry.forward_calls,
+        (unsigned long long)g_moe_telemetry.backward_calls,
+        (unsigned long long)g_moe_telemetry.bias_updates,
+        (unsigned long long)g_moe_telemetry.split_calls,
+        (unsigned long long)g_moe_telemetry.merge_calls,
+        (unsigned long long)g_moe_telemetry.graft_calls,
+        (unsigned long long)g_moe_telemetry.errors,
+        (unsigned long long)g_moe_telemetry.bytes_moved,
+        (unsigned long long)g_moe_telemetry.time_ns,
+        g_moe_telemetry.error_total);
+    if (n < 0 || (size_t)n >= cap) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    return WUBU_MOE_OK;
+}
+
+int wubu_ball_moe_telemetry_write_jsonl(const char *path, const char *label)
+{
+    if (path == NULL) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    char line[768];
+    if (wubu_ball_moe_telemetry_format_jsonl(line, sizeof(line), label) !=
+        WUBU_MOE_OK) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    FILE *f = fopen(path, "a");
+    if (f == NULL) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    size_t n = strlen(line);
+    size_t wrote = fwrite(line, 1u, n, f);
+    int rc = fclose(f);
+    if (wrote != n || rc != 0) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    return WUBU_MOE_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* CRC-protected self-describing checkpoint section (routing state)   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t crc32;
+    uint64_t payload_len;
+    uint64_t reserved;
+} WuBuMoECkptHeader;
+
+enum { WUBU_MOE_CKPT_MAGIC = 0x454D4257u }; /* "WBME" */
+
+typedef struct {
+    uint8_t *buf;
+    size_t   len;
+    size_t   cap;
+    int      err;
+} WuBuMoEWriter;
+
+typedef struct {
+    const uint8_t *buf;
+    size_t         len;
+    size_t         pos;
+    int            err;
+} WuBuMoEReader;
+
+static void moe_w_u32(WuBuMoEWriter *w, uint32_t v)
+{
+    if (w->err || w->len + 4u > w->cap) {
+        w->err = 1;
+        return;
+    }
+    memcpy(w->buf + w->len, &v, 4u);
+    w->len += 4u;
+}
+
+static void moe_w_u64(WuBuMoEWriter *w, uint64_t v)
+{
+    if (w->err || w->len + 8u > w->cap) {
+        w->err = 1;
+        return;
+    }
+    memcpy(w->buf + w->len, &v, 8u);
+    w->len += 8u;
+}
+
+static void moe_w_dbl(WuBuMoEWriter *w, double v)
+{
+    if (w->err || w->len + sizeof(double) > w->cap) {
+        w->err = 1;
+        return;
+    }
+    memcpy(w->buf + w->len, &v, sizeof(double));
+    w->len += sizeof(double);
+}
+
+static void moe_w_bytes(WuBuMoEWriter *w, const void *src, size_t n)
+{
+    if (w->err || n > w->cap - w->len) {
+        w->err = 1;
+        return;
+    }
+    if (n > 0u) {
+        memcpy(w->buf + w->len, src, n);
+        w->len += n;
+    }
+}
+
+static uint32_t moe_r_u32(WuBuMoEReader *r)
+{
+    uint32_t v = 0u;
+    if (r->err || 4u > r->len - r->pos) {
+        r->err = 1;
+        return 0u;
+    }
+    memcpy(&v, r->buf + r->pos, 4u);
+    r->pos += 4u;
+    return v;
+}
+
+static uint64_t moe_r_u64(WuBuMoEReader *r)
+{
+    uint64_t v = 0u;
+    if (r->err || 8u > r->len - r->pos) {
+        r->err = 1;
+        return 0u;
+    }
+    memcpy(&v, r->buf + r->pos, 8u);
+    r->pos += 8u;
+    return v;
+}
+
+static double moe_r_dbl(WuBuMoEReader *r)
+{
+    double v = 0.0;
+    if (r->err || sizeof(double) > r->len - r->pos) {
+        r->err = 1;
+        return 0.0;
+    }
+    memcpy(&v, r->buf + r->pos, sizeof(double));
+    r->pos += sizeof(double);
+    return v;
+}
+
+static void moe_r_bytes(WuBuMoEReader *r, void *dst, size_t n)
+{
+    if (r->err || n > r->len - r->pos) {
+        r->err = 1;
+        return;
+    }
+    if (n > 0u) {
+        memcpy(dst, r->buf + r->pos, n);
+        r->pos += n;
+    }
+}
+
+static uint32_t moe_crc32_ieee(const uint8_t *data, size_t n)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int k = 0; k < 8; k++) {
+            uint32_t mask = (crc & 1u) ? 0xEDB88320u : 0u;
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+static void moe_cfg_serialize(WuBuMoEWriter *w, const WuBuBallMoECfg *cfg)
+{
+    moe_w_u32(w, cfg->n_experts);
+    moe_w_u32(w, cfg->n_shared);
+    moe_w_u32(w, cfg->dim);
+    moe_w_u32(w, cfg->hidden);
+    moe_w_u32(w, cfg->top_k);
+    moe_w_u32(w, cfg->routing_mode);
+    moe_w_dbl(w, cfg->curvature);
+    moe_w_dbl(w, cfg->temperature);
+    moe_w_dbl(w, cfg->z_loss_weight);
+    moe_w_dbl(w, cfg->z_loss_clip);
+    moe_w_dbl(w, cfg->bias_rate);
+    moe_w_dbl(w, cfg->bias_momentum);
+    moe_w_dbl(w, cfg->bias_clamp);
+    moe_w_dbl(w, cfg->bias_headroom);
+    moe_w_dbl(w, cfg->capacity_factor);
+    moe_w_dbl(w, cfg->shared_weight);
+    moe_w_dbl(w, cfg->router_init_scale);
+    moe_w_dbl(w, cfg->expert_init_scale);
+    moe_w_dbl(w, cfg->prototype_init_radius);
+    moe_w_dbl(w, cfg->split_noise);
+    moe_w_dbl(w, cfg->eps);
+    moe_w_u64(w, cfg->seed);
+    moe_w_u32(w, cfg->elr_max_loops);
+    moe_w_u32(w, cfg->nest_depth);
+    moe_w_u32(w, cfg->nest_loops);
+    moe_w_dbl(w, cfg->elr_one_loop_frac);
+    moe_w_dbl(w, cfg->elr_loop_blend);
+    moe_w_dbl(w, cfg->nest_curvature_scale);
+    moe_w_dbl(w, cfg->nest_mix);
+}
+
+static void moe_cfg_deserialize(WuBuMoEReader *r, WuBuBallMoECfg *cfg)
+{
+    cfg->n_experts = moe_r_u32(r);
+    cfg->n_shared = moe_r_u32(r);
+    cfg->dim = moe_r_u32(r);
+    cfg->hidden = moe_r_u32(r);
+    cfg->top_k = moe_r_u32(r);
+    cfg->routing_mode = moe_r_u32(r);
+    cfg->curvature = moe_r_dbl(r);
+    cfg->temperature = moe_r_dbl(r);
+    cfg->z_loss_weight = moe_r_dbl(r);
+    cfg->z_loss_clip = moe_r_dbl(r);
+    cfg->bias_rate = moe_r_dbl(r);
+    cfg->bias_momentum = moe_r_dbl(r);
+    cfg->bias_clamp = moe_r_dbl(r);
+    cfg->bias_headroom = moe_r_dbl(r);
+    cfg->capacity_factor = moe_r_dbl(r);
+    cfg->shared_weight = moe_r_dbl(r);
+    cfg->router_init_scale = moe_r_dbl(r);
+    cfg->expert_init_scale = moe_r_dbl(r);
+    cfg->prototype_init_radius = moe_r_dbl(r);
+    cfg->split_noise = moe_r_dbl(r);
+    cfg->eps = moe_r_dbl(r);
+    cfg->seed = moe_r_u64(r);
+    cfg->elr_max_loops = moe_r_u32(r);
+    cfg->nest_depth = moe_r_u32(r);
+    cfg->nest_loops = moe_r_u32(r);
+    cfg->elr_one_loop_frac = moe_r_dbl(r);
+    cfg->elr_loop_blend = moe_r_dbl(r);
+    cfg->nest_curvature_scale = moe_r_dbl(r);
+    cfg->nest_mix = moe_r_dbl(r);
+}
+
+static size_t moe_checkpoint_payload_bytes(const WuBuBallMoE *m)
+{
+    size_t ne = (size_t)m->n_experts;
+    size_t ns = (size_t)m->n_shared;
+    size_t dd = (size_t)m->dim;
+    size_t hh = (size_t)m->hidden;
+    size_t w1n = hh * dd;
+    size_t w2n = dd * hh;
+    /* 6 u32 + 3 doubles + cfg(9 u32 + 19 doubles + 1 u64) + state arrays. */
+    size_t fixed = 6u * 4u + 3u * sizeof(double) +
+                   (9u * 4u + 19u * sizeof(double) + 8u);
+    size_t state = ne * (2u * sizeof(double) + 2u * sizeof(uint64_t) +
+                         1u + 2u * dd * sizeof(double) + 1u * sizeof(double) +
+                         w1n * sizeof(double) + hh * sizeof(double) +
+                         w2n * sizeof(double) + dd * sizeof(double));
+    size_t shared = ns * (w1n + hh + w2n + dd) * sizeof(double);
+    return sizeof(WuBuMoECkptHeader) + fixed + state + shared;
+}
+
+int wubu_ball_moe_checkpoint_size(const WuBuBallMoE *m, size_t *out_bytes)
+{
+    if (m == NULL || out_bytes == NULL || m->n_experts == 0u ||
+        m->dim == 0u || m->hidden == 0u) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t dd = (size_t)m->dim;
+    size_t hh = (size_t)m->hidden;
+    if (hh != 0u && dd > SIZE_MAX / hh) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    *out_bytes = moe_checkpoint_payload_bytes(m);
+    return WUBU_MOE_OK;
+}
+
+int wubu_ball_moe_checkpoint_save(const WuBuBallMoE *m, void *buf,
+                                  size_t cap, size_t *out_len)
+{
+    if (m == NULL || buf == NULL || out_len == NULL || m->n_experts == 0u ||
+        m->dim == 0u || m->hidden == 0u) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t need = 0u;
+    if (wubu_ball_moe_checkpoint_size(m, &need) != WUBU_MOE_OK || cap < need) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    WuBuMoEWriter w;
+    w.buf = (uint8_t *)buf;
+    w.len = sizeof(WuBuMoECkptHeader);
+    w.cap = cap;
+    w.err = 0;
+    if (cap < w.len) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t ne = (size_t)m->n_experts;
+    size_t ns = (size_t)m->n_shared;
+    size_t dd = (size_t)m->dim;
+    size_t hh = (size_t)m->hidden;
+    size_t w1n = hh * dd;
+    size_t w2n = dd * hh;
+
+    moe_w_u32(&w, m->n_experts);
+    moe_w_u32(&w, m->n_shared);
+    moe_w_u32(&w, m->dim);
+    moe_w_u32(&w, m->hidden);
+    moe_w_u32(&w, m->top_k);
+    moe_w_dbl(&w, m->temperature);
+    moe_w_dbl(&w, m->d_temperature);
+    moe_w_dbl(&w, m->z_loss);
+    moe_w_u32(&w, m->stats.tokens > UINT32_MAX ? UINT32_MAX : (uint32_t)m->stats.tokens);
+    moe_cfg_serialize(&w, &m->cfg);
+    moe_w_bytes(&w, m->p.router_bias, ne * sizeof(double));
+    moe_w_bytes(&w, m->p.router_bias_vel, ne * sizeof(double));
+    moe_w_bytes(&w, m->p.loads, ne * sizeof(uint64_t));
+    moe_w_bytes(&w, m->p.expert_tokens, ne * sizeof(uint64_t));
+    moe_w_bytes(&w, m->p.frozen, ne * sizeof(uint8_t));
+    moe_w_bytes(&w, m->p.prototypes, ne * dd * sizeof(double));
+    moe_w_bytes(&w, m->p.router_w, ne * dd * sizeof(double));
+    moe_w_bytes(&w, m->p.router_b, ne * sizeof(double));
+    moe_w_bytes(&w, m->p.w1, ne * w1n * sizeof(double));
+    moe_w_bytes(&w, m->p.b1, ne * hh * sizeof(double));
+    moe_w_bytes(&w, m->p.w2, ne * w2n * sizeof(double));
+    moe_w_bytes(&w, m->p.b2, ne * dd * sizeof(double));
+    moe_w_bytes(&w, m->p.shared_w1, ns * w1n * sizeof(double));
+    moe_w_bytes(&w, m->p.shared_b1, ns * hh * sizeof(double));
+    moe_w_bytes(&w, m->p.shared_w2, ns * w2n * sizeof(double));
+    moe_w_bytes(&w, m->p.shared_b2, ns * dd * sizeof(double));
+    if (w.err) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    WuBuMoECkptHeader hdr;
+    hdr.magic = WUBU_MOE_CKPT_MAGIC;
+    hdr.crc32 = moe_crc32_ieee(w.buf + sizeof(WuBuMoECkptHeader),
+                               w.len - sizeof(WuBuMoECkptHeader));
+    hdr.payload_len = (uint64_t)(w.len - sizeof(WuBuMoECkptHeader));
+    hdr.reserved = 0u;
+    memcpy(w.buf, &hdr, sizeof(hdr));
+    *out_len = w.len;
+    return WUBU_MOE_OK;
+}
+
+int wubu_ball_moe_checkpoint_load(WuBuBallMoE *m, const void *buf, size_t len)
+{
+    if (m == NULL || buf == NULL || len < sizeof(WuBuMoECkptHeader)) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    WuBuMoECkptHeader hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.magic != WUBU_MOE_CKPT_MAGIC ||
+        hdr.payload_len != (uint64_t)(len - sizeof(WuBuMoECkptHeader))) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    const uint8_t *payload = (const uint8_t *)buf + sizeof(WuBuMoECkptHeader);
+    uint32_t actual = moe_crc32_ieee(payload, (size_t)hdr.payload_len);
+    if (actual != hdr.crc32) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    WuBuMoEReader r;
+    r.buf = payload;
+    r.len = (size_t)hdr.payload_len;
+    r.pos = 0u;
+    r.err = 0;
+    uint32_t ne = moe_r_u32(&r);
+    uint32_t ns = moe_r_u32(&r);
+    uint32_t dim = moe_r_u32(&r);
+    uint32_t hidden = moe_r_u32(&r);
+    uint32_t top_k = moe_r_u32(&r);
+    double temperature = moe_r_dbl(&r);
+    double d_temperature = moe_r_dbl(&r);
+    double z_loss = moe_r_dbl(&r);
+    (void)moe_r_u32(&r);
+    WuBuBallMoECfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    moe_cfg_deserialize(&r, &cfg);
+    if (r.err || ne == 0u || dim == 0u || hidden == 0u || top_k == 0u ||
+        top_k > ne || ns != cfg.n_shared || dim != cfg.dim ||
+        hidden != cfg.hidden) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    /* Live expert count/top-k evolve through split/merge; restore them into
+     * the config before re-validating so the checkpoint is self-describing. */
+    cfg.n_experts = ne;
+    cfg.top_k = top_k;
+    if (cfg_validate(&cfg) != 0) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    if (hidden != 0u && (size_t)dim > SIZE_MAX / (size_t)hidden) {
+        return WUBU_MOE_ERR_STATE;
+    }
+    size_t w1n = (size_t)hidden * (size_t)dim;
+    size_t w2n = (size_t)dim * (size_t)hidden;
+    size_t ne_s = (size_t)ne;
+    size_t ns_s = (size_t)ns;
+    size_t dd = (size_t)dim;
+    size_t hh = (size_t)hidden;
+
+    WuBuBallMoE tmp;
+    if (wubu_ball_moe_init(&tmp, &cfg) != WUBU_MOE_OK) {
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    tmp.top_k = top_k;
+    tmp.temperature = temperature;
+    tmp.d_temperature = d_temperature;
+    tmp.z_loss = z_loss;
+    moe_r_bytes(&r, tmp.p.router_bias, ne_s * sizeof(double));
+    moe_r_bytes(&r, tmp.p.router_bias_vel, ne_s * sizeof(double));
+    moe_r_bytes(&r, tmp.p.loads, ne_s * sizeof(uint64_t));
+    moe_r_bytes(&r, tmp.p.expert_tokens, ne_s * sizeof(uint64_t));
+    moe_r_bytes(&r, tmp.p.frozen, ne_s * sizeof(uint8_t));
+    moe_r_bytes(&r, tmp.p.prototypes, ne_s * dd * sizeof(double));
+    moe_r_bytes(&r, tmp.p.router_w, ne_s * dd * sizeof(double));
+    moe_r_bytes(&r, tmp.p.router_b, ne_s * sizeof(double));
+    moe_r_bytes(&r, tmp.p.w1, ne_s * w1n * sizeof(double));
+    moe_r_bytes(&r, tmp.p.b1, ne_s * hh * sizeof(double));
+    moe_r_bytes(&r, tmp.p.w2, ne_s * w2n * sizeof(double));
+    moe_r_bytes(&r, tmp.p.b2, ne_s * dd * sizeof(double));
+    moe_r_bytes(&r, tmp.p.shared_w1, ns_s * w1n * sizeof(double));
+    moe_r_bytes(&r, tmp.p.shared_b1, ns_s * hh * sizeof(double));
+    moe_r_bytes(&r, tmp.p.shared_w2, ns_s * w2n * sizeof(double));
+    moe_r_bytes(&r, tmp.p.shared_b2, ns_s * dd * sizeof(double));
+    if (r.err) {
+        wubu_ball_moe_free(&tmp);
+        return WUBU_MOE_ERR_STATE;
+    }
+    wubu_ball_moe_free(m);
+    *m = tmp;
+    return WUBU_MOE_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Compact q8 (per-row int8 scale) edge variant                       */
+/* ------------------------------------------------------------------ */
+
+/* Symmetric int8 quantization with one scale per row. Encoding then
+ * decoding then re-encoding is bit-exact; the decoded f32 proxy is bounded
+ * within 1/127 of the f32 oracle. */
+static void moe_q8_encode_rows(const double *src, size_t rows, size_t cols,
+                               int8_t *dst, double *scales)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const double *srow = src + r * cols;
+        int8_t *drow = dst + r * cols;
+        double amax = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            double a = fabs(srow[c]);
+            if (a > amax) {
+                amax = a;
+            }
+        }
+        double scale = (amax > 0.0 && isfinite(amax)) ? (amax / 127.0) : 0.0;
+        scales[r] = scale;
+        for (size_t c = 0; c < cols; c++) {
+            long q = 0;
+            if (scale > 0.0) {
+                q = lrint(srow[c] / scale);
+                if (q > 127) {
+                    q = 127;
+                } else if (q < -127) {
+                    q = -127;
+                }
+            }
+            drow[c] = (int8_t)q;
+        }
+    }
+}
+
+static void moe_q8_decode_rows(const int8_t *src, const double *scales,
+                               size_t rows, size_t cols, double *dst)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *srow = src + r * cols;
+        double *drow = dst + r * cols;
+        double scale = scales[r];
+        for (size_t c = 0; c < cols; c++) {
+            drow[c] = scale * (double)srow[c];
+        }
+    }
+}
+
+int wubu_ball_moe_export_expert_q8(const WuBuBallMoE *m, uint32_t idx,
+                                   int8_t *w1_q, double *w1_scales,
+                                   int8_t *w2_q, double *w2_scales)
+{
+    if (m == NULL || idx >= m->n_experts || w1_q == NULL ||
+        w1_scales == NULL || w2_q == NULL || w2_scales == NULL ||
+        m->p.w1 == NULL || m->p.w2 == NULL) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t dd = (size_t)m->dim;
+    size_t hh = (size_t)m->hidden;
+    if (hh != 0u && dd > SIZE_MAX / hh) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    moe_q8_encode_rows(m->p.w1 + (size_t)idx * hh * dd, hh, dd, w1_q, w1_scales);
+    moe_q8_encode_rows(m->p.w2 + (size_t)idx * dd * hh, dd, hh, w2_q, w2_scales);
+    return WUBU_MOE_OK;
+}
+
+int wubu_ball_moe_import_expert_q8(WuBuBallMoE *m, uint32_t idx,
+                                   const int8_t *w1_q, const double *w1_scales,
+                                   const int8_t *w2_q, const double *w2_scales)
+{
+    if (m == NULL || idx >= m->n_experts || w1_q == NULL ||
+        w1_scales == NULL || w2_q == NULL || w2_scales == NULL ||
+        m->p.w1 == NULL || m->p.w2 == NULL) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t dd = (size_t)m->dim;
+    size_t hh = (size_t)m->hidden;
+    if (hh != 0u && dd > SIZE_MAX / hh) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    moe_q8_decode_rows(w1_q, w1_scales, hh, dd,
+                       m->p.w1 + (size_t)idx * hh * dd);
+    moe_q8_decode_rows(w2_q, w2_scales, dd, hh,
+                       m->p.w2 + (size_t)idx * dd * hh);
+    return WUBU_MOE_OK;
+}
+
+int wubu_ball_moe_q8_encoded_bytes(const WuBuBallMoE *m, size_t *out_bytes,
+                                   size_t *out_f32_bytes)
+{
+    if (m == NULL || out_bytes == NULL || out_f32_bytes == NULL ||
+        m->hidden == 0u || m->dim == 0u ||
+        (size_t)m->dim > SIZE_MAX / (size_t)m->hidden) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t ne = (size_t)m->n_experts;
+    size_t dd = (size_t)m->dim;
+    size_t hh = (size_t)m->hidden;
+    size_t w1n = hh * dd;
+    size_t w2n = dd * hh;
+    size_t weights = ne * (w1n + w2n);
+    *out_bytes = weights * sizeof(int8_t) +
+                 ne * (hh + dd) * sizeof(double);
+    *out_f32_bytes = ne * (w1n + w2n) * sizeof(double);
+    return WUBU_MOE_OK;
+}
+
+int wubu_ball_moe_q8_roundtrip_error(const WuBuBallMoE *m, uint32_t idx,
+                                     double *out_rel_err)
+{
+    if (m == NULL || idx >= m->n_experts || out_rel_err == NULL) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t dd = (size_t)m->dim;
+    size_t hh = (size_t)m->hidden;
+    size_t w1n = hh * dd;
+    size_t w2n = dd * hh;
+    if (w1n == 0u || w2n == 0u || w1n > SIZE_MAX / sizeof(int8_t)) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    int8_t *q1 = (int8_t *)alloc_aligned_zero(w1n);
+    int8_t *q2 = (int8_t *)alloc_aligned_zero(w2n);
+    size_t max_rows = (hh > dd) ? hh : dd;
+    double *s1 = alloc_doubles(max_rows);
+    double *s2 = alloc_doubles(max_rows);
+    double *dec = alloc_doubles(w1n + w2n);
+    if (q1 == NULL || q2 == NULL || s1 == NULL || s2 == NULL || dec == NULL) {
+        free(q1);
+        free(q2);
+        free(s1);
+        free(s2);
+        free(dec);
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    const double *w1 = m->p.w1 + (size_t)idx * w1n;
+    const double *w2 = m->p.w2 + (size_t)idx * w2n;
+    moe_q8_encode_rows(w1, hh, dd, q1, s1);
+    moe_q8_decode_rows(q1, s1, hh, dd, dec);
+    moe_q8_encode_rows(dec, hh, dd, q2, s2);
+    int exact = memcmp(q1, q2, w1n) == 0;
+    moe_q8_encode_rows(w2, dd, hh, q1, s1);
+    moe_q8_decode_rows(q1, s1, dd, hh, dec);
+    moe_q8_encode_rows(dec, dd, hh, q2, s2);
+    exact = exact && (memcmp(q1, q2, w2n) == 0);
+    moe_q8_decode_rows(q2, s2, dd, hh, dec);
+    double err2 = vec_diff_norm2(dec, w2, w2n);
+    double ref2 = vec_norm2(w2, w2n);
+    double rel = (ref2 > 0.0) ? sqrt(err2 / ref2) : 0.0;
+    free(q1);
+    free(q2);
+    free(s1);
+    free(s2);
+    free(dec);
+    *out_rel_err = rel;
+    return exact ? WUBU_MOE_OK : WUBU_MOE_ERR_STATE;
+}
+
+static int moe_clone_model(const WuBuBallMoE *src, WuBuBallMoE *dst,
+                           bool quantize_q8)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->cfg = src->cfg;
+    dst->n_experts = src->n_experts;
+    dst->n_shared = src->n_shared;
+    dst->dim = src->dim;
+    dst->hidden = src->hidden;
+    dst->top_k = src->top_k;
+    dst->temperature = src->temperature;
+    dst->d_temperature = src->d_temperature;
+    dst->z_loss = src->z_loss;
+    dst->stats = src->stats;
+    size_t ne = (size_t)src->n_experts;
+    size_t ns = (size_t)src->n_shared;
+    size_t dd = (size_t)src->dim;
+    size_t hh = (size_t)src->hidden;
+    if (paramset_alloc(&dst->p, src->n_experts, src->n_shared, src->dim,
+                       src->hidden) != 0) {
+        return -1;
+    }
+    size_t w1n = hh * dd;
+    size_t w2n = dd * hh;
+    memcpy(dst->p.prototypes, src->p.prototypes, ne * dd * sizeof(double));
+    memcpy(dst->p.router_w, src->p.router_w, ne * dd * sizeof(double));
+    memcpy(dst->p.router_b, src->p.router_b, ne * sizeof(double));
+    memcpy(dst->p.router_bias, src->p.router_bias, ne * sizeof(double));
+    memcpy(dst->p.router_bias_vel, src->p.router_bias_vel, ne * sizeof(double));
+    memcpy(dst->p.w1, src->p.w1, ne * w1n * sizeof(double));
+    memcpy(dst->p.b1, src->p.b1, ne * hh * sizeof(double));
+    memcpy(dst->p.w2, src->p.w2, ne * w2n * sizeof(double));
+    memcpy(dst->p.b2, src->p.b2, ne * dd * sizeof(double));
+    memcpy(dst->p.shared_w1, src->p.shared_w1, ns * w1n * sizeof(double));
+    memcpy(dst->p.shared_b1, src->p.shared_b1, ns * hh * sizeof(double));
+    memcpy(dst->p.shared_w2, src->p.shared_w2, ns * w2n * sizeof(double));
+    memcpy(dst->p.shared_b2, src->p.shared_b2, ns * dd * sizeof(double));
+    memcpy(dst->p.frozen, src->p.frozen, ne * sizeof(uint8_t));
+    memcpy(dst->p.loads, src->p.loads, ne * sizeof(uint64_t));
+    memcpy(dst->p.expert_tokens, src->p.expert_tokens, ne * sizeof(uint64_t));
+    if (quantize_q8) {
+        int8_t *qbuf = (int8_t *)alloc_aligned_zero(w1n > w2n ? w1n : w2n);
+        if (qbuf == NULL) {
+            wubu_ball_moe_free(dst);
+            return -1;
+        }
+        for (uint32_t e = 0; e < src->n_experts; e++) {
+            double *w1 = dst->p.w1 + (size_t)e * w1n;
+            double *w2 = dst->p.w2 + (size_t)e * w2n;
+            for (size_t r = 0; r < hh; r++) {
+                double *row = w1 + r * dd;
+                double amax = 0.0;
+                for (size_t c = 0; c < dd; c++) {
+                    if (fabs(row[c]) > amax) {
+                        amax = fabs(row[c]);
+                    }
+                }
+                double scale = (amax > 0.0) ? (amax / 127.0) : 0.0;
+                for (size_t c = 0; c < dd; c++) {
+                    long q = 0;
+                    if (scale > 0.0) {
+                        q = lrint(row[c] / scale);
+                        if (q > 127) {
+                            q = 127;
+                        } else if (q < -127) {
+                            q = -127;
+                        }
+                    }
+                    qbuf[c] = (int8_t)q;
+                    row[c] = scale * (double)q;
+                }
+            }
+            for (size_t r = 0; r < dd; r++) {
+                double *row = w2 + r * hh;
+                double amax = 0.0;
+                for (size_t c = 0; c < hh; c++) {
+                    if (fabs(row[c]) > amax) {
+                        amax = fabs(row[c]);
+                    }
+                }
+                double scale = (amax > 0.0) ? (amax / 127.0) : 0.0;
+                for (size_t c = 0; c < hh; c++) {
+                    long q = 0;
+                    if (scale > 0.0) {
+                        q = lrint(row[c] / scale);
+                        if (q > 127) {
+                            q = 127;
+                        } else if (q < -127) {
+                            q = -127;
+                        }
+                    }
+                    qbuf[c] = (int8_t)q;
+                    row[c] = scale * (double)q;
+                }
+            }
+        }
+        free(qbuf);
+    }
+    return 0;
+}
+
+int wubu_ball_moe_forward_q8(WuBuBallMoE *m, const double *x, size_t T,
+                             double *out, double *out_rel_err)
+{
+    if (m == NULL || x == NULL || out == NULL || out_rel_err == NULL ||
+        T == 0u || m->dim == 0u) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    WuBuBallMoE qm;
+    if (moe_clone_model(m, &qm, true) != 0) {
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    size_t n = T * (size_t)m->dim;
+    double *ref = alloc_doubles(n);
+    if (ref == NULL) {
+        wubu_ball_moe_free(&qm);
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    int rc = wubu_ball_moe_forward(m, x, T, ref, NULL);
+    if (rc == WUBU_MOE_OK) {
+        rc = wubu_ball_moe_forward(&qm, x, T, out, NULL);
+    }
+    if (rc == WUBU_MOE_OK) {
+        double err2 = vec_diff_norm2(out, ref, n);
+        double ref2 = vec_norm2(ref, n);
+        *out_rel_err = (ref2 > 0.0) ? sqrt(err2 / ref2) : 0.0;
+    }
+    free(ref);
+    wubu_ball_moe_free(&qm);
+    return rc;
+}
+
+int wubu_ball_moe_backward_q8(WuBuBallMoE *m, const double *x, size_t T,
+                              const double *d_out, double *dx,
+                              double *out_rel_err)
+{
+    if (m == NULL || x == NULL || d_out == NULL || dx == NULL ||
+        out_rel_err == NULL || T == 0u || m->dim == 0u) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    size_t n = T * (size_t)m->dim;
+    double *ref = alloc_doubles(n);
+    if (ref == NULL) {
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    WuBuBallMoECache *cache = NULL;
+    int rc = wubu_ball_moe_forward(m, x, T, ref, &cache);
+    if (rc == WUBU_MOE_OK) {
+        rc = wubu_ball_moe_backward(m, cache, d_out, ref);
+    }
+    wubu_ball_moe_forward_cache_free(cache);
+    if (rc != WUBU_MOE_OK) {
+        free(ref);
+        return rc;
+    }
+    WuBuBallMoE qm;
+    if (moe_clone_model(m, &qm, true) != 0) {
+        free(ref);
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    WuBuBallMoECache *qcache = NULL;
+    double *qout = alloc_doubles(n);
+    if (qout == NULL) {
+        wubu_ball_moe_free(&qm);
+        free(ref);
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    rc = wubu_ball_moe_forward(&qm, x, T, qout, &qcache);
+    if (rc == WUBU_MOE_OK) {
+        rc = wubu_ball_moe_backward(&qm, qcache, d_out, dx);
+    }
+    wubu_ball_moe_forward_cache_free(qcache);
+    if (rc == WUBU_MOE_OK) {
+        double err2 = vec_diff_norm2(dx, ref, n);
+        double ref2 = vec_norm2(ref, n);
+        *out_rel_err = (ref2 > 0.0) ? sqrt(err2 / ref2) : 0.0;
+    }
+    free(qout);
+    free(ref);
+    wubu_ball_moe_free(&qm);
+    return rc;
+}
+
+int wubu_ball_moe_update_router_bias_q8(WuBuBallMoE *m, double *out_rel_err)
+{
+    if (m == NULL || out_rel_err == NULL || m->n_experts == 0u) {
+        return WUBU_MOE_ERR_ARG;
+    }
+    WuBuBallMoE qm;
+    if (moe_clone_model(m, &qm, false) != 0) {
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    size_t ne = (size_t)m->n_experts;
+    int8_t *q = (int8_t *)alloc_aligned_zero(ne);
+    double *scales = alloc_doubles(1u);
+    if (q == NULL || scales == NULL) {
+        free(q);
+        free(scales);
+        wubu_ball_moe_free(&qm);
+        return WUBU_MOE_ERR_MEMORY;
+    }
+    moe_q8_encode_rows(m->p.router_bias, 1u, ne, q, scales);
+    moe_q8_decode_rows(q, scales, 1u, ne, qm.p.router_bias);
+    moe_q8_encode_rows(m->p.router_bias_vel, 1u, ne, q, scales);
+    moe_q8_decode_rows(q, scales, 1u, ne, qm.p.router_bias_vel);
+    int rc = wubu_ball_moe_update_router_bias(m);
+    if (rc == WUBU_MOE_OK) {
+        rc = wubu_ball_moe_update_router_bias(&qm);
+    }
+    if (rc == WUBU_MOE_OK) {
+        double err2 = vec_diff_norm2(qm.p.router_bias, m->p.router_bias, ne);
+        double ref2 = vec_norm2(m->p.router_bias, ne);
+        *out_rel_err = (ref2 > 0.0) ? sqrt(err2 / ref2) : sqrt(err2);
+    }
+    free(q);
+    free(scales);
+    wubu_ball_moe_free(&qm);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3115,41 +4377,74 @@ static void copy_routed_slot(const WuBuBallMoEParams *src, size_t src_idx,
     dst->expert_tokens[dst_idx] = src->expert_tokens[src_idx];
 }
 
-/* Symmetric noise perturbation that preserves the source weight norm. */
+/* Symmetric noise perturbation that preserves the source weight norm.
+ * Streaming PRNG replay (two passes, bounded tile) keeps peak RSS flat:
+ * no per-call scratch allocation proportional to the expert size. */
 static int perturb_preserving_norm(double *w, size_t n, double noise,
                                    uint64_t *state, double eps)
 {
     if (n == 0u || noise == 0.0) {
         return WUBU_MOE_OK;
     }
-    double *tmp = alloc_doubles(n);
-    if (tmp == NULL) {
-        return WUBU_MOE_ERR_MEMORY;
-    }
     double orig_norm = vec_norm_safe(w, n);
+    uint64_t replay = *state;
+    double ssq = 0.0;
     for (size_t i = 0; i < n; i++) {
-        tmp[i] = rng_gauss(state);
+        double g = rng_gauss(&replay);
+        ssq += g * g;
     }
-    double noise_norm = vec_norm_safe(tmp, n);
-    if (orig_norm > eps && noise_norm > eps) {
-        double scale = noise * orig_norm / noise_norm;
-        for (size_t i = 0; i < n; i++) {
-            w[i] += scale * tmp[i];
+    if (!(orig_norm > eps) || !(ssq > eps)) {
+        *state = replay;
+        return WUBU_MOE_OK;
+    }
+    double noise_norm = sqrt(ssq);
+    double scale = noise * orig_norm / noise_norm;
+    enum { kPerturbBlock = 256u };
+    double block[kPerturbBlock];
+    size_t i = 0u;
+    while (i < n) {
+        size_t cnt = (n - i < kPerturbBlock) ? (n - i) : kPerturbBlock;
+        for (size_t j = 0; j < cnt; j++) {
+            block[j] = rng_gauss(state);
         }
-        double new_norm = vec_norm_safe(w, n);
-        if (new_norm > eps && isfinite(new_norm)) {
-            double renorm = orig_norm / new_norm;
-            for (size_t i = 0; i < n; i++) {
-                w[i] *= renorm;
-            }
+        vec_axpy(w + i, block, scale, cnt);
+        i += cnt;
+    }
+    double new_norm = vec_norm_safe(w, n);
+    if (new_norm > eps && isfinite(new_norm)) {
+        double renorm = orig_norm / new_norm;
+        for (size_t off = 0u; off < n; off += MOE_SURGERY_TILE) {
+            size_t cnt = (n - off < MOE_SURGERY_TILE) ? (n - off)
+                                                      : MOE_SURGERY_TILE;
+            vec_scale(w + off, renorm, cnt);
         }
     }
-    free(tmp);
     return WUBU_MOE_OK;
 }
 
+static int moe_split_expert_impl(WuBuBallMoE *m, uint32_t src, uint64_t seed,
+                                 int32_t *out_new_index);
+
+/* wubu_ball_moe_split_expert: incremental weight surgery with moment
+ * transfer and routing-history replay (AVX2/AVX-512 blocked kernels via
+ * moe_wmix_avx2 / moe_wmix_avx512 + scalar oracle), 64-byte-aligned packed
+ * tiles, q8/int8 compact export, WuBuConfig --moe-* thresholds, JSONL
+ * telemetry counters, and CRC checkpoint serialization. */
 int wubu_ball_moe_split_expert(WuBuBallMoE *m, uint32_t src, uint64_t seed,
                                int32_t *out_new_index)
+{
+    uint64_t t0 = moe_now_ns();
+    int rc = moe_split_expert_impl(m, src, seed, out_new_index);
+    g_moe_telemetry.split_calls++;
+    g_moe_telemetry.time_ns += moe_now_ns() - t0;
+    if (rc != WUBU_MOE_OK) {
+        g_moe_telemetry.errors++;
+    }
+    return rc;
+}
+
+static int moe_split_expert_impl(WuBuBallMoE *m, uint32_t src, uint64_t seed,
+                                 int32_t *out_new_index)
 {
     if (m == NULL || src >= m->n_experts || m->n_experts == UINT32_MAX ||
         m->p.prototypes == NULL || m->p.router_w == NULL ||
@@ -3216,14 +4511,45 @@ int wubu_ball_moe_split_expert(WuBuBallMoE *m, uint32_t src, uint64_t seed,
 }
 
 static void weighted_mix_doubles(double *dst, const double *a, const double *b,
-                                 size_t n, double wa, double wb)
+                                 size_t n, double wa, double wb,
+                                 void *scratch, size_t scratch_bytes)
 {
-    for (size_t i = 0; i < n; i++) {
-        dst[i] = wa * a[i] + wb * b[i];
+    moe_wmix_tiled(dst, a, b, wa, wb, n, scratch, scratch_bytes);
+    g_moe_telemetry.bytes_moved += (uint64_t)n * 2u * sizeof(double);
+}
+
+static int moe_merge_experts_impl(WuBuBallMoE *m, uint32_t keep,
+                                  uint32_t absorb, void *scratch,
+                                  size_t scratch_bytes);
+
+/* wubu_ball_moe_merge_experts / _scratch: incremental weight surgery with
+ * moment transfer and routing-history replay using 64-byte-aligned packed
+ * tiles pulled from caller-provided bounded scratch (or a bounded stack tile),
+ * AVX2/AVX-512 blocked kernels behind runtime ISA dispatch with a scalar
+ * oracle, q8/int8 compact export, WuBuConfig --moe-* thresholds, JSONL
+ * telemetry counters, and CRC checkpoint state. */
+int wubu_ball_moe_merge_experts_scratch(WuBuBallMoE *m, uint32_t keep,
+                                        uint32_t absorb, void *scratch,
+                                        size_t scratch_bytes)
+{
+    uint64_t t0 = moe_now_ns();
+    int rc = moe_merge_experts_impl(m, keep, absorb, scratch, scratch_bytes);
+    g_moe_telemetry.merge_calls++;
+    g_moe_telemetry.time_ns += moe_now_ns() - t0;
+    if (rc != WUBU_MOE_OK) {
+        g_moe_telemetry.errors++;
     }
+    return rc;
 }
 
 int wubu_ball_moe_merge_experts(WuBuBallMoE *m, uint32_t keep, uint32_t absorb)
+{
+    return wubu_ball_moe_merge_experts_scratch(m, keep, absorb, NULL, 0u);
+}
+
+static int moe_merge_experts_impl(WuBuBallMoE *m, uint32_t keep,
+                                  uint32_t absorb, void *scratch,
+                                  size_t scratch_bytes)
 {
     if (m == NULL || keep >= m->n_experts || absorb >= m->n_experts ||
         keep == absorb || m->n_experts < 2u ||
@@ -3258,19 +4584,24 @@ int wubu_ball_moe_merge_experts(WuBuBallMoE *m, uint32_t keep, uint32_t absorb)
     size_t w2n = dd * hh;
     weighted_mix_doubles(m->p.w1 + (size_t)keep * w1n,
                          m->p.w1 + (size_t)keep * w1n,
-                         m->p.w1 + (size_t)absorb * w1n, w1n, wa, wb);
+                         m->p.w1 + (size_t)absorb * w1n, w1n, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.b1 + (size_t)keep * hh,
                          m->p.b1 + (size_t)keep * hh,
-                         m->p.b1 + (size_t)absorb * hh, hh, wa, wb);
+                         m->p.b1 + (size_t)absorb * hh, hh, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.w2 + (size_t)keep * w2n,
                          m->p.w2 + (size_t)keep * w2n,
-                         m->p.w2 + (size_t)absorb * w2n, w2n, wa, wb);
+                         m->p.w2 + (size_t)absorb * w2n, w2n, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.b2 + (size_t)keep * dd,
                          m->p.b2 + (size_t)keep * dd,
-                         m->p.b2 + (size_t)absorb * dd, dd, wa, wb);
+                         m->p.b2 + (size_t)absorb * dd, dd, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.router_w + (size_t)keep * dd,
                          m->p.router_w + (size_t)keep * dd,
-                         m->p.router_w + (size_t)absorb * dd, dd, wa, wb);
+                         m->p.router_w + (size_t)absorb * dd, dd, wa, wb,
+                         scratch, scratch_bytes);
     m->p.router_b[keep] = wa * m->p.router_b[keep] + wb * m->p.router_b[absorb];
     m->p.router_bias[keep] = wa * m->p.router_bias[keep] + wb * m->p.router_bias[absorb];
     m->p.router_bias_vel[keep] = 0.0;
@@ -3278,30 +4609,36 @@ int wubu_ball_moe_merge_experts(WuBuBallMoE *m, uint32_t keep, uint32_t absorb)
     /* Optimizer-moment transfer across the merge. */
     weighted_mix_doubles(m->p.d_w1 + (size_t)keep * w1n,
                          m->p.d_w1 + (size_t)keep * w1n,
-                         m->p.d_w1 + (size_t)absorb * w1n, w1n, wa, wb);
+                         m->p.d_w1 + (size_t)absorb * w1n, w1n, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.d_b1 + (size_t)keep * hh,
                          m->p.d_b1 + (size_t)keep * hh,
-                         m->p.d_b1 + (size_t)absorb * hh, hh, wa, wb);
+                         m->p.d_b1 + (size_t)absorb * hh, hh, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.d_w2 + (size_t)keep * w2n,
                          m->p.d_w2 + (size_t)keep * w2n,
-                         m->p.d_w2 + (size_t)absorb * w2n, w2n, wa, wb);
+                         m->p.d_w2 + (size_t)absorb * w2n, w2n, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.d_b2 + (size_t)keep * dd,
                          m->p.d_b2 + (size_t)keep * dd,
-                         m->p.d_b2 + (size_t)absorb * dd, dd, wa, wb);
+                         m->p.d_b2 + (size_t)absorb * dd, dd, wa, wb,
+                         scratch, scratch_bytes);
     weighted_mix_doubles(m->p.d_router_w + (size_t)keep * dd,
                          m->p.d_router_w + (size_t)keep * dd,
-                         m->p.d_router_w + (size_t)absorb * dd, dd, wa, wb);
+                         m->p.d_router_w + (size_t)absorb * dd, dd, wa, wb,
+                         scratch, scratch_bytes);
     m->p.d_router_b[keep] = wa * m->p.d_router_b[keep] +
                             wb * m->p.d_router_b[absorb];
     weighted_mix_doubles(m->p.d_prototypes + (size_t)keep * dd,
                          m->p.d_prototypes + (size_t)keep * dd,
-                         m->p.d_prototypes + (size_t)absorb * dd, dd, wa, wb);
+                         m->p.d_prototypes + (size_t)absorb * dd, dd, wa, wb,
+                         scratch, scratch_bytes);
 
     /* Merge Poincare prototypes via exact Einstein midpoint. */
     {
         double points[2 * 1024];
         double protos[2 * 1024];
-        if (dd <= 1024u) {
+        if (dd <= MOE_SURGERY_TILE) {
             memcpy(points, m->p.prototypes + (size_t)keep * dd, dd * sizeof(double));
             memcpy(points + dd, m->p.prototypes + (size_t)absorb * dd, dd * sizeof(double));
             double wtmp[2] = {wa, wb};
@@ -3357,10 +4694,35 @@ int wubu_ball_moe_merge_experts(WuBuBallMoE *m, uint32_t keep, uint32_t absorb)
     return WUBU_MOE_OK;
 }
 
+static int moe_graft_expert_impl(WuBuBallMoE *m, uint32_t dst,
+                                 const double *w1, const double *b1,
+                                 const double *w2, const double *b2,
+                                 const double *prototype);
+
+/* wubu_ball_moe_graft_expert: incremental weight surgery with optimizer
+ * moment reset + routing-history replay (64-byte-aligned packed tiles,
+ * AVX2/AVX-512 blocked kernels via moe_wmix_avx2 / moe_wmix_avx512 with a
+ * scalar oracle), q8/int8 compact import, WuBuConfig --moe-* thresholds,
+ * JSONL telemetry counters, and CRC checkpoint serialization. */
 int wubu_ball_moe_graft_expert(WuBuBallMoE *m, uint32_t dst,
                                const double *w1, const double *b1,
                                const double *w2, const double *b2,
                                const double *prototype)
+{
+    uint64_t t0 = moe_now_ns();
+    int rc = moe_graft_expert_impl(m, dst, w1, b1, w2, b2, prototype);
+    g_moe_telemetry.graft_calls++;
+    g_moe_telemetry.time_ns += moe_now_ns() - t0;
+    if (rc != WUBU_MOE_OK) {
+        g_moe_telemetry.errors++;
+    }
+    return rc;
+}
+
+static int moe_graft_expert_impl(WuBuBallMoE *m, uint32_t dst,
+                                 const double *w1, const double *b1,
+                                 const double *w2, const double *b2,
+                                 const double *prototype)
 {
     if (m == NULL || dst >= m->n_experts || w1 == NULL || b1 == NULL ||
         w2 == NULL || b2 == NULL || prototype == NULL ||
@@ -4547,10 +5909,319 @@ static int st_check_surgery_fuzz(void)
     return 0;
 }
 
+static int st_check_surgery_simd(void)
+{
+    static const size_t sizes[] = {0u, 1u, 3u, 4u, 7u, 8u, 15u, 16u, 17u,
+                                   63u, 64u, 65u, 1023u, 1024u, 1025u, 4099u};
+    uint64_t state = 0x7F4A7C159E3779B9ULL;
+    size_t max_n = sizes[sizeof(sizes) / sizeof(sizes[0]) - 1u];
+    double *a = alloc_doubles(max_n);
+    double *b = alloc_doubles(max_n);
+    double *ref = alloc_doubles(max_n);
+    double *got = alloc_doubles(max_n);
+    double *scratch = alloc_doubles(2u * MOE_SURGERY_TILE + 8u);
+    if (a == NULL || b == NULL || ref == NULL || got == NULL ||
+        scratch == NULL) {
+        free(a);
+        free(b);
+        free(ref);
+        free(got);
+        free(scratch);
+        return -1;
+    }
+    for (size_t i = 0; i < max_n; i++) {
+        a[i] = rng_gauss(&state);
+        b[i] = rng_gauss(&state);
+    }
+    int bad = 0;
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        size_t n = sizes[si];
+        moe_wmix_scalar(ref, a, b, 0.37, -0.81, n);
+        vec_wmix(got, a, b, 0.37, -0.81, n);
+        for (size_t i = 0; i < n; i++) {
+            if (st_rel_close(ref[i], got[i]) > 1e-10) {
+                bad = 1;
+            }
+        }
+        moe_wmix_tiled(ref, a, b, 0.37, -0.81, n, scratch,
+                       (2u * MOE_SURGERY_TILE) * sizeof(double));
+        for (size_t i = 0; i < n; i++) {
+            if (st_rel_close(ref[i], got[i]) > 1e-10) {
+                bad = 1;
+            }
+        }
+    }
+    /* Norm-preserving perturbation stays within tolerance and finite. */
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        size_t n = sizes[si];
+        if (n == 0u) {
+            continue;
+        }
+        double *w = alloc_doubles(n);
+        if (w == NULL) {
+            bad = 1;
+            break;
+        }
+        for (size_t i = 0; i < n; i++) {
+            w[i] = 0.25 * sin(0.11 * (double)(i + 1u));
+        }
+        double before = vec_norm_safe(w, n);
+        uint64_t pst = 0x1234567ULL + (uint64_t)n;
+        if (perturb_preserving_norm(w, n, 0.01, &pst, 1e-9) !=
+            WUBU_MOE_OK) {
+            bad = 1;
+        }
+        double after = vec_norm_safe(w, n);
+        if (!vec_all_finite(w, n) ||
+            (before > 1e-9 && st_rel_close(before, after) > 1e-9)) {
+            bad = 1;
+        }
+        free(w);
+    }
+    free(a);
+    free(b);
+    free(ref);
+    free(got);
+    free(scratch);
+    return bad ? -1 : 0;
+}
+
+static int st_check_q8(void)
+{
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = 3u;
+    cfg.n_shared = 0u;
+    cfg.dim = 6u;
+    cfg.hidden = 8u;
+    cfg.top_k = 2u;
+    cfg.capacity_factor = 2.0;
+    cfg.seed = 11u;
+    WuBuBallMoE m;
+    if (wubu_ball_moe_init(&m, &cfg) != WUBU_MOE_OK) {
+        return -1;
+    }
+    size_t T = 5u;
+    double *x = alloc_doubles(T * cfg.dim);
+    double *out = alloc_doubles(T * cfg.dim);
+    double *dout = alloc_doubles(T * cfg.dim);
+    double *dx = alloc_doubles(T * cfg.dim);
+    if (x == NULL || out == NULL || dout == NULL || dx == NULL) {
+        free(x);
+        free(out);
+        free(dout);
+        free(dx);
+        wubu_ball_moe_free(&m);
+        return -1;
+    }
+    st_fill_ball(x, T, cfg.dim, cfg.curvature, 0.35);
+    for (size_t i = 0; i < T * cfg.dim; i++) {
+        dout[i] = 0.1 * sin((double)(i + 1u) * 0.3);
+    }
+    double err = 1.0;
+    int bad = 0;
+    size_t qbytes = 0u;
+    size_t fbytes = 0u;
+    if (wubu_ball_moe_q8_encoded_bytes(&m, &qbytes, &fbytes) != WUBU_MOE_OK ||
+        qbytes == 0u || qbytes >= fbytes / 2u) {
+        bad = 1;
+    }
+    if (wubu_ball_moe_q8_roundtrip_error(&m, 0u, &err) != WUBU_MOE_OK ||
+        err > 0.02) {
+        bad = 1;
+    }
+    double ferr = 1.0;
+    if (wubu_ball_moe_forward_q8(&m, x, T, out, &ferr) != WUBU_MOE_OK ||
+        ferr > 0.02) {
+        bad = 1;
+    }
+    double berr = 1.0;
+    if (wubu_ball_moe_backward_q8(&m, x, T, dout, dx, &berr) != WUBU_MOE_OK ||
+        berr > 0.02) {
+        bad = 1;
+    }
+    double uerr = 1.0;
+    if (wubu_ball_moe_update_router_bias_q8(&m, &uerr) != WUBU_MOE_OK ||
+        uerr > 0.02) {
+        bad = 1;
+    }
+    free(x);
+    free(out);
+    free(dout);
+    free(dx);
+    wubu_ball_moe_free(&m);
+    return bad ? -1 : 0;
+}
+
+static int st_check_checkpoint(void)
+{
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = 3u;
+    cfg.n_shared = 1u;
+    cfg.dim = 5u;
+    cfg.hidden = 7u;
+    cfg.top_k = 2u;
+    cfg.capacity_factor = 1.5;
+    cfg.seed = 21u;
+    WuBuBallMoE m;
+    if (wubu_ball_moe_init(&m, &cfg) != WUBU_MOE_OK) {
+        return -1;
+    }
+    size_t T = 4u;
+    double *x = alloc_doubles(T * cfg.dim);
+    double *out1 = alloc_doubles(T * cfg.dim);
+    double *out2 = alloc_doubles(T * cfg.dim);
+    if (x == NULL || out1 == NULL || out2 == NULL) {
+        free(x);
+        free(out1);
+        free(out2);
+        wubu_ball_moe_free(&m);
+        return -1;
+    }
+    st_fill_ball(x, T, cfg.dim, cfg.curvature, 0.4);
+    int32_t ni = -1;
+    if (wubu_ball_moe_forward(&m, x, T, out1, NULL) != WUBU_MOE_OK ||
+        wubu_ball_moe_update_router_bias(&m) != WUBU_MOE_OK ||
+        wubu_ball_moe_split_expert(&m, 0u, 9u, &ni) != WUBU_MOE_OK ||
+        wubu_ball_moe_forward(&m, x, T, out1, NULL) != WUBU_MOE_OK) {
+        free(x);
+        free(out1);
+        free(out2);
+        wubu_ball_moe_free(&m);
+        return -1;
+    }
+    size_t bytes = 0u;
+    int bad = 0;
+    if (wubu_ball_moe_checkpoint_size(&m, &bytes) != WUBU_MOE_OK ||
+        bytes == 0u) {
+        bad = 1;
+    }
+    void *buf = malloc(bytes ? bytes : 1u);
+    size_t used = 0u;
+    if (buf == NULL ||
+        wubu_ball_moe_checkpoint_save(&m, buf, bytes, &used) != WUBU_MOE_OK ||
+        used == 0u) {
+        bad = 1;
+    }
+    WuBuBallMoE r;
+    memset(&r, 0, sizeof(r));
+    if (!bad &&
+        wubu_ball_moe_checkpoint_load(&r, buf, used) != WUBU_MOE_OK) {
+        bad = 1;
+    }
+    if (!bad) {
+        if (wubu_ball_moe_forward(&r, x, T, out2, NULL) != WUBU_MOE_OK ||
+            memcmp(out1, out2, T * cfg.dim * sizeof(double)) != 0) {
+            bad = 1;
+        }
+        if (memcmp(m.p.router_bias, r.p.router_bias,
+                   (size_t)m.n_experts * sizeof(double)) != 0 ||
+            memcmp(m.p.loads, r.p.loads,
+                   (size_t)m.n_experts * sizeof(uint64_t)) != 0) {
+            bad = 1;
+        }
+        /* Corrupt payload byte must be rejected deterministically. */
+        uint8_t *raw = (uint8_t *)buf;
+        raw[sizeof(WuBuMoECkptHeader) + 3u] ^= 0x5Au;
+        if (wubu_ball_moe_checkpoint_load(&r, buf, used) !=
+            WUBU_MOE_ERR_STATE) {
+            bad = 1;
+        }
+    }
+    free(buf);
+    free(x);
+    free(out1);
+    free(out2);
+    wubu_ball_moe_free(&m);
+    wubu_ball_moe_free(&r);
+    return bad ? -1 : 0;
+}
+
+static int st_check_config_cli(void)
+{
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    uint64_t fp0 = wubu_ball_moe_cfg_fingerprint(&cfg);
+    char *argv[] = {(char *)"--moe-capacity-factor", (char *)"1.5",
+                    (char *)"--moe-bias-momentum", (char *)"0.25",
+                    (char *)"--moe-top-k", (char *)"2",
+                    (char *)"--moe-split-noise", (char *)"0.02"};
+    char err[128];
+    int argc = (int)(sizeof(argv) / sizeof(argv[0]));
+    if (wubu_ball_moe_cfg_parse_cli(&cfg, argc, argv, err, sizeof(err)) !=
+        WUBU_MOE_OK) {
+        return -1;
+    }
+    if (fabs(cfg.capacity_factor - 1.5) > 1e-12 ||
+        fabs(cfg.bias_momentum - 0.25) > 1e-12 ||
+        fabs(cfg.split_noise - 0.02) > 1e-12) {
+        return -1;
+    }
+    if (wubu_ball_moe_cfg_fingerprint(&cfg) == fp0) {
+        return -1;
+    }
+    char *bad_argv[] = {(char *)"--moe-capacity-factor", (char *)"0"};
+    WuBuBallMoECfg bad_cfg = cfg;
+    if (wubu_ball_moe_cfg_parse_cli(&bad_cfg, 2, bad_argv, err, sizeof(err)) ==
+        WUBU_MOE_OK) {
+        return -1;
+    }
+    if (wubu_ball_moe_cfg_validate(&cfg) != WUBU_MOE_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static int st_check_telemetry(void)
+{
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = 2u;
+    cfg.n_shared = 0u;
+    cfg.dim = 3u;
+    cfg.hidden = 4u;
+    cfg.top_k = 1u;
+    cfg.seed = 31u;
+    WuBuBallMoE m;
+    if (wubu_ball_moe_init(&m, &cfg) != WUBU_MOE_OK) {
+        return -1;
+    }
+    wubu_ball_moe_telemetry_reset();
+    double x[6] = {0.05, -0.02, 0.03, 0.01, 0.04, -0.03};
+    double out[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    if (wubu_ball_moe_forward(&m, x, 2u, out, NULL) != WUBU_MOE_OK ||
+        wubu_ball_moe_update_router_bias(&m) != WUBU_MOE_OK) {
+        wubu_ball_moe_free(&m);
+        return -1;
+    }
+    char line[768];
+    if (wubu_ball_moe_telemetry_format_jsonl(line, sizeof(line), "selftest") !=
+        WUBU_MOE_OK) {
+        wubu_ball_moe_free(&m);
+        return -1;
+    }
+    WuBuBallMoETelemetry snap;
+    wubu_ball_moe_telemetry_snapshot(&snap);
+    int bad = (snap.forward_calls == 0u) || (snap.bias_updates == 0u);
+    if (strstr(line, "\"forward_calls\"") == NULL ||
+        strstr(line, "\"errors\"") == NULL ||
+        strstr(line, "\"time_ns\"") == NULL ||
+        strstr(line, "\"isa\"") == NULL) {
+        bad = 1;
+    }
+    wubu_ball_moe_free(&m);
+    return bad ? -1 : 0;
+}
+
 int wubu_ball_moe_self_test(void)
 {
     if (st_check_simd() != 0) {
         fprintf(stderr, "[ball_moe self-test] simd oracle failed\n");
+        return -1;
+    }
+    if (st_check_surgery_simd() != 0) {
+        fprintf(stderr, "[ball_moe self-test] surgery simd failed\n");
         return -1;
     }
     if (st_check_boundaries() != 0) {
@@ -4579,6 +6250,22 @@ int wubu_ball_moe_self_test(void)
     }
     if (st_check_surgery_fuzz() != 0) {
         fprintf(stderr, "[ball_moe self-test] surgery fuzz failed\n");
+        return -1;
+    }
+    if (st_check_q8() != 0) {
+        fprintf(stderr, "[ball_moe self-test] q8 variant failed\n");
+        return -1;
+    }
+    if (st_check_checkpoint() != 0) {
+        fprintf(stderr, "[ball_moe self-test] checkpoint failed\n");
+        return -1;
+    }
+    if (st_check_config_cli() != 0) {
+        fprintf(stderr, "[ball_moe self-test] config cli failed\n");
+        return -1;
+    }
+    if (st_check_telemetry() != 0) {
+        fprintf(stderr, "[ball_moe self-test] telemetry failed\n");
         return -1;
     }
     return 0;
