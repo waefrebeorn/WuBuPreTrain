@@ -188,6 +188,11 @@ static void wizard_print_usage(FILE *out)
         "  --warm-start PATH           optional student checkpoint to warm-start\n"
         "  --save PATH                 distilled student checkpoint output\n"
         "  --report PATH               write the JSON report to PATH\n"
+        "  --receipt PATH              write a deterministic training receipt\n"
+        "  --trace-head HEX            verified trace head (64 hex chars)\n"
+        "  --verify-receipt PATH       verify a receipt offline (never trains)\n"
+        "  --expect-train-sha256 HEX   pin the expected corpus digest while verifying\n"
+        "  --expect-checkpoint-sha256 HEX  pin the expected checkpoint digest\n"
         "  --config PATH               key=value config file (CLI overrides it)\n"
         "  --layers N --d-model N --heads N --d-ff N --vocab N --ctx N\n"
         "  --teacher-dim N             synthesized teacher tensor width\n"
@@ -232,6 +237,10 @@ static int set_cfg_kv(WuBuWizardTrainConfig *cfg, const char *key, const char *v
     if (strcmp(key, "val") == 0) { cfg->val_path = val; return 0; }
     if (strcmp(key, "warm_start") == 0) { cfg->warm_start_path = val; return 0; }
     if (strcmp(key, "save") == 0) { cfg->save_path = val; return 0; }
+    if (strcmp(key, "receipt") == 0 || strcmp(key, "receipt_path") == 0) {
+        cfg->receipt_path = val; return 0;
+    }
+    if (strcmp(key, "trace_head") == 0) { cfg->trace_head = val; return 0; }
     if (strcmp(key, "n_layers") == 0 || strcmp(key, "layers") == 0) {
         if (parse_u64(val, &u) != 0) return -1;
         cfg->n_layers = (uint32_t)u; return 0;
@@ -447,7 +456,12 @@ static int write_report_json(const char *path, const WuBuWizardTrainConfig *cfg,
         "\"min_bpc_gain\":%.9g,\"min_absorb_bpc_gain\":%.9g,"
         "\"min_retention_bpc_gain\":%.9g,"
         "\"bn2_max\":%.9g,\"max_kl\":%.9g,"
-        "\"roundtrip_max_err_gate\":%.9g}\n",
+        "\"roundtrip_max_err_gate\":%.9g,"
+        "\"train_sha256\":\"%s\",\"val_sha256\":\"%s\","
+        "\"teacher_sha256\":\"%s\",\"warm_start_sha256\":\"%s\","
+        "\"checkpoint_sha256\":\"%s\",\"config_sha256\":\"%s\","
+        "\"trace_head\":\"%s\","
+        "\"train_synthetic\":%s,\"val_synthetic\":%s}\n",
         r->status, r->curvature,
         (unsigned long long)r->rows_absorbed,
         r->spectral_energy, r->cosine_corr,
@@ -465,7 +479,13 @@ static int write_report_json(const char *path, const WuBuWizardTrainConfig *cfg,
         (unsigned long long)r->nan_inf_count,
         cfg->min_bpc_gain, cfg->min_absorb_bpc_gain,
         cfg->min_retention_bpc_gain,
-        cfg->max_bn2, cfg->max_kl, cfg->roundtrip_max_err);
+        cfg->max_bn2, cfg->max_kl, cfg->roundtrip_max_err,
+        r->train_sha256, r->val_sha256,
+        r->teacher_sha256, r->warm_start_sha256,
+        r->checkpoint_sha256, r->config_sha256,
+        r->trace_head,
+        r->train_synthetic ? "true" : "false",
+        r->val_synthetic ? "true" : "false");
     if (fp != stdout) fclose(fp);
     return 0;
 }
@@ -1280,6 +1300,9 @@ int main(int argc, char **argv)
     const char *config_path = NULL;
     const char *make_teacher = NULL;
     const char *report_path = NULL;
+    const char *verify_receipt_path = NULL;
+    const char *expect_train_sha256 = NULL;
+    const char *expect_checkpoint_sha256 = NULL;
     WuBuShardDtype teacher_dtype = WUBU_SHARD_DTYPE_F32;
 
     /* First pass: locate --config so CLI overrides still win. */
@@ -1343,6 +1366,11 @@ int main(int argc, char **argv)
         }
 
         if (strcmp(key, "make_teacher") == 0) { make_teacher = val; continue; }
+        if (strcmp(key, "verify_receipt") == 0) { verify_receipt_path = val; continue; }
+        if (strcmp(key, "expect_train_sha256") == 0) { expect_train_sha256 = val; continue; }
+        if (strcmp(key, "expect_checkpoint_sha256") == 0) {
+            expect_checkpoint_sha256 = val; continue;
+        }
         if (strcmp(key, "teacher_dtype") == 0) {
             if (strcmp(val, "f32") == 0) teacher_dtype = WUBU_SHARD_DTYPE_F32;
             else if (strcmp(val, "f16") == 0) teacher_dtype = WUBU_SHARD_DTYPE_F16;
@@ -1401,6 +1429,19 @@ int main(int argc, char **argv)
         }
     }
 
+    if (verify_receipt_path) {
+        int vrc = wubu_wizard_train_verify_receipt(verify_receipt_path, &cfg,
+                                                   expect_train_sha256,
+                                                   expect_checkpoint_sha256);
+        if (vrc != 0) {
+            fprintf(stderr, "wubu_wizard_train: RECEIPT MISMATCH (%s)\n",
+                    verify_receipt_path);
+            return 1;
+        }
+        printf("MATCH %s\n", verify_receipt_path);
+        return 0;
+    }
+
     if (make_teacher) {
         if (wubu_wizard_train_synthesize_shard(make_teacher, &cfg, teacher_dtype) != 0) {
             fprintf(stderr, "wubu_wizard_train: failed to synthesize teacher shard: %s\n",
@@ -1443,6 +1484,14 @@ int main(int argc, char **argv)
                 cfg.roundtrip_max_err,
                 report.byte_exact_reload ? "true" : "false");
         return 1;
+    }
+    if (cfg.receipt_path && cfg.receipt_path[0]) {
+        if (wubu_wizard_train_write_receipt(&cfg, &report,
+                                            cfg.receipt_path) != 0) {
+            fprintf(stderr, "wubu_wizard_train: failed to write receipt: %s\n",
+                    cfg.receipt_path);
+            return 1;
+        }
     }
     return 0;
 }
