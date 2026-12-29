@@ -1852,6 +1852,8 @@ static void wubu_curv_forward_tiled(const double *alpha, double c_min,
                                     double *out, size_t n, void *scratch,
                                     size_t scratch_bytes)
 {
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    c_min = wubu_curv_sanitize_cmin(c_min, cfg, NULL);
     size_t need = wubu_curvature_batch_scratch_bytes(n);
     double *tile = NULL;
     int owned = 0;
@@ -1883,6 +1885,8 @@ static void wubu_curv_inverse_tiled(const double *c, double c_min,
                                     double *out, size_t n, void *scratch,
                                     size_t scratch_bytes)
 {
+    const WuBuSpaceConfig *cfg = wubu_space_config_get();
+    c_min = wubu_curv_sanitize_cmin(c_min, cfg, NULL);
     size_t need = wubu_curvature_batch_scratch_bytes(n);
     double *tile = NULL;
     int owned = 0;
