@@ -22,11 +22,15 @@
 #define WUBU_REG_X86 1
 #include <immintrin.h>
 #define WUBU_REG_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
+#define WUBU_REG_TARGET_AVX512F __attribute__((target("avx512f,fma,f16c")))
 #define WUBU_REG_TARGET_VNNI __attribute__((target("avx512f,avx512bw,avx512vnni,fma,f16c")))
+#define WUBU_REG_TARGET_AVX512_BMI2 __attribute__((target("avx512f,avx512bw,fma,f16c,bmi2")))
 #else
 #define WUBU_REG_X86 0
 #define WUBU_REG_TARGET_AVX2
+#define WUBU_REG_TARGET_AVX512F
 #define WUBU_REG_TARGET_VNNI
+#define WUBU_REG_TARGET_AVX512_BMI2
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -171,6 +175,15 @@ static bool reg_cpu_avx512f(void)
     return __builtin_cpu_supports("avx512f") &&
            __builtin_cpu_supports("fma") &&
            __builtin_cpu_supports("f16c");
+#else
+    return false;
+#endif
+}
+
+static bool reg_cpu_bmi2(void)
+{
+#if WUBU_REG_X86
+    return __builtin_cpu_supports("bmi2");
 #else
     return false;
 #endif
@@ -895,33 +908,32 @@ static int ternary_matvec_avx2_impl(const uint8_t *packed_W, const float *row_sc
     return WUBU_REG_OK;
 }
 
-WUBU_REG_TARGET_VNNI
+/* AVX-512 ternary matvec: extract the +/- bitplanes from each 16-trit word
+ * with BMI2 PEXT, then run the multiply-free masked add/sub inner loop
+ * (state-of-the-art bitplane ternary kernel; see docs/REGISTER_KERNELS.md). */
+WUBU_REG_TARGET_AVX512_BMI2
 static int ternary_matvec_avx512_impl(const uint8_t *packed_W, const float *row_scales,
                                       const float *x, float *y, size_t rows, size_t cols)
 {
     const size_t row_bytes = cols / 4u + ((cols % 4u) != 0u ? 1u : 0u);
-    const __m512i one = _mm512_set1_epi32(1);
-    const __m512i three = _mm512_set1_epi32(3);
-    const __m512i neg_one = _mm512_set1_epi32(-1);
+    const __m512 zero = _mm512_setzero_ps();
     for (size_t r = 0; r < rows; r++) {
         const uint8_t *pr = packed_W + r * row_bytes;
-        __m512 acc = _mm512_setzero_ps();
+        __m512 acc_pos = zero;
+        __m512 acc_neg = zero;
         size_t c = 0;
         for (; c + 15u < cols; c += 16u) {
-            size_t byte_idx = c >> 2;
-            __m128i bytes = _mm_set_epi32((int)reg_trit_codes_4(pr[byte_idx + 3u]),
-                                          (int)reg_trit_codes_4(pr[byte_idx + 2u]),
-                                          (int)reg_trit_codes_4(pr[byte_idx + 1u]),
-                                          (int)reg_trit_codes_4(pr[byte_idx]));
-            __m512i vcodes = _mm512_cvtepu8_epi32(bytes);
-            __mmask16 mp = _mm512_cmpeq_epi32_mask(vcodes, one);
-            __mmask16 mm = _mm512_cmpeq_epi32_mask(vcodes, three);
-            __m512i trits = _mm512_maskz_mov_epi32(mp, one);
-            trits = _mm512_mask_mov_epi32(trits, mm, neg_one);
-            __m512 w = _mm512_cvtepi32_ps(trits);
-            acc = _mm512_fmadd_ps(w, _mm512_loadu_ps(x + c), acc);
+            uint32_t word;
+            memcpy(&word, pr + (c >> 2), sizeof(word));
+            uint32_t bit0 = _pext_u32(word, 0x55555555u);
+            uint32_t bit1 = _pext_u32(word, 0xAAAAAAAAu);
+            __mmask16 plus_mask  = (__mmask16)(bit0 & ~bit1);
+            __mmask16 minus_mask = (__mmask16)(bit0 & bit1);
+            __m512 xv = _mm512_loadu_ps(x + c);
+            acc_pos = _mm512_mask_add_ps(acc_pos, plus_mask, acc_pos, xv);
+            acc_neg = _mm512_mask_add_ps(acc_neg, minus_mask, acc_neg, xv);
         }
-        double sum = (double)_mm512_reduce_add_ps(acc);
+        double sum = (double)_mm512_reduce_add_ps(_mm512_sub_ps(acc_pos, acc_neg));
         for (; c < cols; c++) {
             uint8_t code = (uint8_t)((pr[c >> 2] >> (2u * (c & 3u))) & 3u);
             if (code == 1u) sum += (double)x[c];
@@ -950,7 +962,7 @@ void wubu_ternary_matvec_avx2(const uint8_t *packed_W, const float *row_scales,
     }
     (void)d;
 #if WUBU_REG_X86
-    if (reg_cpu_avx512f()) {
+    if (reg_cpu_avx512f() && reg_cpu_bmi2()) {
         (void)ternary_matvec_avx512_impl(packed_W, row_scales, x, y, rows, cols);
         return;
     }
@@ -1188,89 +1200,127 @@ static int q4_0_matvec_scalar(const WuBuQ4_0Block *W_blocks, const float *x,
 }
 
 #if WUBU_REG_X86
+/* One full 32-weight Q4_0 block scaled into the accumulator.  Kept inline so
+ * the row loop holds two/four independent vector accumulators in registers
+ * and performs a single horizontal reduction per row instead of one per
+ * block (matching the state-of-the-art block-scaled AVX-512 GEMV structure). */
+WUBU_REG_TARGET_AVX512F
+static inline __m512 q4_0_block_dot_avx512(const WuBuQ4_0Block *blk, const float *xp)
+{
+    const __m128i vmask = _mm_set1_epi8(0x0F);
+    const __m512i v8 = _mm512_set1_epi32(8);
+    __m128i bytes = _mm_loadu_si128((const __m128i *)blk->qs);
+    __m128i lo = _mm_and_si128(bytes, vmask);
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), vmask);
+    __m128i qlo = _mm_unpacklo_epi8(lo, hi);
+    __m128i qhi = _mm_unpackhi_epi8(lo, hi);
+    __m512i v0 = _mm512_sub_epi32(_mm512_cvtepu8_epi32(qlo), v8);
+    __m512i v1 = _mm512_sub_epi32(_mm512_cvtepu8_epi32(qhi), v8);
+    __m512 s = _mm512_set1_ps(blk->scale);
+    __m512 x0 = _mm512_mul_ps(_mm512_loadu_ps(xp), s);
+    __m512 x1 = _mm512_mul_ps(_mm512_loadu_ps(xp + 16), s);
+    __m512 acc = _mm512_mul_ps(_mm512_cvtepi32_ps(v0), x0);
+    return _mm512_fmadd_ps(_mm512_cvtepi32_ps(v1), x1, acc);
+}
+
 WUBU_REG_TARGET_AVX2
 static int q4_0_matvec_avx2(const WuBuQ4_0Block *W_blocks, const float *x,
                             float *y, size_t rows, size_t cols)
 {
     const size_t n_blocks = cols / 32u + ((cols % 32u) != 0u ? 1u : 0u);
+    const size_t full_blocks = cols / 32u;
     for (size_t r = 0; r < rows; r++) {
         const WuBuQ4_0Block *rb = W_blocks + r * n_blocks;
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
         double row_sum = 0.0;
-        for (size_t b = 0; b < n_blocks; b++) {
+        size_t b = 0;
+        for (; b < full_blocks; b++) {
             if (!isfinite(rb[b].scale)) return WUBU_REG_ERR_NONFINITE;
             size_t base = b * 32u;
-            size_t len = (base + 32u <= cols) ? 32u : (cols - base);
-            if (len == 32u) {
-                float w32[32];
-                for (int i = 0; i < 16; i++) {
-                    w32[2 * i]     = (float)((int)(rb[b].qs[i] & 0x0Fu) - 8);
-                    w32[2 * i + 1] = (float)((int)(rb[b].qs[i] >> 4) - 8);
-                }
-                __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(w32 + 0),  _mm256_loadu_ps(x + base + 0));
-                __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(w32 + 8),  _mm256_loadu_ps(x + base + 8));
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 16), _mm256_loadu_ps(x + base + 16), s0);
-                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 24), _mm256_loadu_ps(x + base + 24), s1);
-                s0 = _mm256_add_ps(s0, s1);
-                __m128 lo4 = _mm256_castps256_ps128(s0);
-                __m128 hi4 = _mm256_extractf128_ps(s0, 1);
-                __m128 t4 = _mm_add_ps(lo4, hi4);
-                __m128 t2 = _mm_add_ps(t4, _mm_movehl_ps(t4, t4));
-                __m128 t1 = _mm_add_ss(t2, _mm_shuffle_ps(t2, t2, 1));
-                row_sum += (double)_mm_cvtss_f32(t1) * (double)rb[b].scale;
-            } else {
-                double blk_acc = 0.0;
-                for (size_t i = 0; i < 16u; i++) {
-                    size_t i0 = 2u * i;
-                    size_t i1 = 2u * i + 1u;
-                    uint8_t q = rb[b].qs[i];
-                    if (i0 < len) blk_acc += (double)((int)(q & 0x0Fu) - 8) * (double)x[base + i0];
-                    if (i1 < len) blk_acc += (double)((int)(q >> 4) - 8) * (double)x[base + i1];
-                }
-                row_sum += blk_acc * (double)rb[b].scale;
+            float w32[32];
+            for (int i = 0; i < 16; i++) {
+                w32[2 * i]     = (float)((int)(rb[b].qs[i] & 0x0Fu) - 8);
+                w32[2 * i + 1] = (float)((int)(rb[b].qs[i] >> 4) - 8);
             }
+            __m256 sc = _mm256_set1_ps(rb[b].scale);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 0),
+                                   _mm256_mul_ps(_mm256_loadu_ps(x + base + 0), sc), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 8),
+                                   _mm256_mul_ps(_mm256_loadu_ps(x + base + 8), sc), acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 16),
+                                   _mm256_mul_ps(_mm256_loadu_ps(x + base + 16), sc), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 24),
+                                   _mm256_mul_ps(_mm256_loadu_ps(x + base + 24), sc), acc1);
         }
+        if (b < n_blocks) {
+            size_t base = b * 32u;
+            size_t len = cols - base;
+            if (!isfinite(rb[b].scale)) return WUBU_REG_ERR_NONFINITE;
+            double blk_acc = 0.0;
+            for (size_t i = 0; i < 16u; i++) {
+                size_t i0 = 2u * i;
+                size_t i1 = 2u * i + 1u;
+                uint8_t q = rb[b].qs[i];
+                if (i0 < len) blk_acc += (double)((int)(q & 0x0Fu) - 8) * (double)x[base + i0];
+                if (i1 < len) blk_acc += (double)((int)(q >> 4) - 8) * (double)x[base + i1];
+            }
+            row_sum += blk_acc * (double)rb[b].scale;
+        }
+        __m256 sum8 = _mm256_add_ps(acc0, acc1);
+        __m128 lo4 = _mm256_castps256_ps128(sum8);
+        __m128 hi4 = _mm256_extractf128_ps(sum8, 1);
+        __m128 t4 = _mm_add_ps(lo4, hi4);
+        __m128 t2 = _mm_add_ps(t4, _mm_movehl_ps(t4, t4));
+        __m128 t1 = _mm_add_ss(t2, _mm_shuffle_ps(t2, t2, 1));
+        row_sum += (double)_mm_cvtss_f32(t1);
         y[r] = reg_clamp_finite_d(row_sum);
     }
     return WUBU_REG_OK;
 }
 
-WUBU_REG_TARGET_VNNI
+WUBU_REG_TARGET_AVX512F
 static int q4_0_matvec_avx512(const WuBuQ4_0Block *W_blocks, const float *x,
                               float *y, size_t rows, size_t cols)
 {
     const size_t n_blocks = cols / 32u + ((cols % 32u) != 0u ? 1u : 0u);
-    const __m128i vmask = _mm_set1_epi8(0x0F);
-    const __m512i v8 = _mm512_set1_epi32(8);
+    const size_t full_blocks = cols / 32u;
+    const __m512 zero = _mm512_setzero_ps();
     for (size_t r = 0; r < rows; r++) {
         const WuBuQ4_0Block *rb = W_blocks + r * n_blocks;
+        __m512 acc[4] = { zero, zero, zero, zero };
         double row_sum = 0.0;
-        for (size_t b = 0; b < n_blocks; b++) {
-            if (!isfinite(rb[b].scale)) return WUBU_REG_ERR_NONFINITE;
-            size_t base = b * 32u;
-            size_t len = (base + 32u <= cols) ? 32u : (cols - base);
-            if (len == 32u) {
-                __m128i bytes = _mm_loadu_si128((const __m128i *)rb[b].qs);
-                __m128i lo = _mm_and_si128(bytes, vmask);
-                __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), vmask);
-                __m128i qlo = _mm_unpacklo_epi8(lo, hi);
-                __m128i qhi = _mm_unpackhi_epi8(lo, hi);
-                __m512i v0 = _mm512_sub_epi32(_mm512_cvtepu8_epi32(qlo), v8);
-                __m512i v1 = _mm512_sub_epi32(_mm512_cvtepu8_epi32(qhi), v8);
-                __m512 acc = _mm512_mul_ps(_mm512_cvtepi32_ps(v0), _mm512_loadu_ps(x + base));
-                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(v1), _mm512_loadu_ps(x + base + 16), acc);
-                row_sum += (double)_mm512_reduce_add_ps(acc) * (double)rb[b].scale;
-            } else {
-                double blk_acc = 0.0;
-                for (size_t i = 0; i < 16u; i++) {
-                    size_t i0 = 2u * i;
-                    size_t i1 = 2u * i + 1u;
-                    uint8_t q = rb[b].qs[i];
-                    if (i0 < len) blk_acc += (double)((int)(q & 0x0Fu) - 8) * (double)x[base + i0];
-                    if (i1 < len) blk_acc += (double)((int)(q >> 4) - 8) * (double)x[base + i1];
-                }
-                row_sum += blk_acc * (double)rb[b].scale;
+        size_t b = 0;
+        for (; b + 3u < full_blocks; b += 4u) {
+            for (size_t k = 0; k < 4u; k++) {
+                size_t bi = b + k;
+                if (!isfinite(rb[bi].scale)) return WUBU_REG_ERR_NONFINITE;
+                acc[k] = _mm512_add_ps(acc[k],
+                    q4_0_block_dot_avx512(&rb[bi], x + bi * 32u));
             }
         }
+        for (; b < full_blocks; b++) {
+            if (!isfinite(rb[b].scale)) return WUBU_REG_ERR_NONFINITE;
+            acc[b & 3u] = _mm512_add_ps(acc[b & 3u],
+                q4_0_block_dot_avx512(&rb[b], x + b * 32u));
+        }
+        if (b < n_blocks) {
+            size_t base = b * 32u;
+            size_t len = cols - base;
+            if (!isfinite(rb[b].scale)) return WUBU_REG_ERR_NONFINITE;
+            double blk_acc = 0.0;
+            for (size_t i = 0; i < 16u; i++) {
+                size_t i0 = 2u * i;
+                size_t i1 = 2u * i + 1u;
+                uint8_t q = rb[b].qs[i];
+                if (i0 < len) blk_acc += (double)((int)(q & 0x0Fu) - 8) * (double)x[base + i0];
+                if (i1 < len) blk_acc += (double)((int)(q >> 4) - 8) * (double)x[base + i1];
+            }
+            row_sum += blk_acc * (double)rb[b].scale;
+        }
+        __m512 tot = _mm512_add_ps(_mm512_add_ps(acc[0], acc[1]),
+                                   _mm512_add_ps(acc[2], acc[3]));
+        row_sum += (double)_mm512_reduce_add_ps(tot);
         y[r] = reg_clamp_finite_d(row_sum);
     }
     return WUBU_REG_OK;
