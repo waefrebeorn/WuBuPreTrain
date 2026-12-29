@@ -35,10 +35,10 @@ cd "$ROOT_DIR"
 
 NPROC="$(nproc 2>/dev/null || echo 2)"
 STRICT_TIMELESS="${STRICT_TIMELESS:-0}"
-# Keep transient gate scratch inside the worktree: Gate N runs suites under a
-# private tmpfs mounted at /tmp, which would hide binaries residing in /tmp.
-mkdir -p "$ROOT_DIR/obj"
-REG_TMP="$(mktemp -d "${ROOT_DIR}/obj/gate_run.XXXXXX")"
+# Keep transient gate scratch inside the worktree (Gate N runs suites under a
+# private tmpfs mounted at /tmp, which would hide binaries residing in /tmp) but
+# OUTSIDE obj/ so a concurrent `make clean` cannot delete the runner's state.
+REG_TMP="${WUBU_REG_TMP:-$(mktemp -d "${ROOT_DIR}/.wubu_gate_run.XXXXXX")}"
 trap 'rm -rf "$REG_TMP"' EXIT
 
 LIB_DIR="${REG_TMP}/lib"
@@ -47,6 +47,7 @@ OUT_DIR="${REG_TMP}/gate_logs"
 mkdir -p "$LIB_DIR" "$RESULTS_DIR" "$OUT_DIR"
 LIB_PY="${LIB_DIR}/wubu_reg_lib.py"
 
+write_lib() {
 cat >"$LIB_PY" <<'PYLIB_EOF'
 #!/usr/bin/env python3
 """WuBu regression-runner helper library (config, schema, digest, oracle, self-test)."""
@@ -122,7 +123,7 @@ CONFIG_SPEC = {
     "gate_w_simd_speedup_min": {"default": 1.5,    "type": "float", "min": 1.0,   "max": 64.0},
     "gate_w_parity_max_rel":   {"default": 1e-5,   "type": "float", "min": 0.0,   "max": 1.0},
     "gate_w_scalar_transcendental_max_calls": {"default": 5, "type": "int", "min": 0, "max": 1000000},
-    "gate_w_trials":           {"default": 3,      "type": "int",   "min": 1,     "max": 64},
+    "gate_w_trials":           {"default": 5,      "type": "int",   "min": 1,     "max": 64},
     "gate_w_workers":          {"default": 4,      "type": "int",   "min": 1,     "max": 64},
     "gate_w_iters_1m":         {"default": 12,     "type": "int",   "min": 1,     "max": 10000},
     "gate_w_iters_8m":         {"default": 3,      "type": "int",   "min": 1,     "max": 10000},
@@ -1678,6 +1679,44 @@ def cmd_self_test(argv):
           config_fingerprint({"a": 1}) != config_fingerprint({"a": 2}), "")
     _ = bad_values
 
+    # Provenance: the resolved online/offline mode is carried through verbatim.
+    so, po = summarize_gates([_make_record("A1")], cfg, order, "online", 0.2)
+    check("mode.provenance", not po and so["net_mode"] == "online",
+          "net_mode not propagated into the summary")
+
+    # Determinism: finalizing the same results dir twice is byte-identical
+    # (GAP-0910 replayable manifest + byte-identical reruns).
+    import contextlib
+    import io
+    with tempfile.TemporaryDirectory() as tmp:
+        rdir = os.path.join(tmp, "results")
+        os.makedirs(rdir)
+        for gid in order:
+            with open(os.path.join(rdir, gid + ".json"), "w", encoding="utf-8") as handle:
+                handle.write(canonical(_make_record(gid)))
+        cfg_path = os.path.join(tmp, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as handle:
+            handle.write(canonical(cfg))
+        runs = []
+        for run_idx in range(2):
+            paths = {name: os.path.join(tmp, "%s_%d.json" % (name, run_idx))
+                     for name in ("summary", "jsonl", "manifest", "history")}
+            argv_final = ["--results-dir", rdir, "--config-json", cfg_path,
+                          "--order", ",".join(order), "--total-elapsed", "0.4",
+                          "--net-mode", "offline",
+                          "--out-summary", paths["summary"],
+                          "--out-jsonl", paths["jsonl"],
+                          "--out-manifest", paths["manifest"],
+                          "--out-history", paths["history"],
+                          "--root", os.getcwd()]
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = cmd_finalize(argv_final)
+            runs.append((rc, {name: open(p, "rb").read() for name, p in paths.items()}))
+        check("determinism.byte_identical",
+              runs[0][0] == 0 and runs[1][0] == 0 and runs[0][1] == runs[1][1],
+              "finalize artifacts differ across byte-identical reruns")
+
     result = {
         "schema": SCHEMA_SELFTEST,
         "checks": checks,
@@ -1722,8 +1761,26 @@ def main(argv):
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
 PYLIB_EOF
+}
 
+write_lib
 chmod +x "$LIB_PY"
+
+# Fail-closed recovery: if a concurrent build (`make clean`) wipes the scratch
+# tree mid-run, restore the directories and helper library instead of letting
+# every later gate fail with an opaque "can't open file" error.
+ensure_runner_state() {
+  if [ ! -d "$LIB_DIR" ] || [ ! -d "$RESULTS_DIR" ] || [ ! -d "$OUT_DIR" ]; then
+    mkdir -p "$LIB_DIR" "$RESULTS_DIR" "$OUT_DIR"
+    echo "[WARN] regression scratch directory vanished mid-run; restored" >&2
+  fi
+  if [ ! -f "$LIB_PY" ]; then
+    write_lib
+    chmod +x "$LIB_PY"
+  fi
+}
+
+ensure_runner_state
 
 if ! BOOTSTRAP_OUT="$(python3 "$LIB_PY" bootstrap "$REG_TMP" "$@")"; then
   exit 2
@@ -1837,6 +1894,7 @@ gate_begin() {
 gate_emit() {
   local id="$1" status="$2" rc="$3" message="$4" code="${5:-}"
   local t1 elapsed over
+  ensure_runner_state
   t1="$(date +%s.%N)"
   elapsed="$(awk -v a="$GATE_T0" -v b="$t1" 'BEGIN { printf "%.3f", (b - a) }')"
   over="$(awk -v e="$elapsed" -v b="$CFG_GATE_BUDGET_S" 'BEGIN { print (e > b) ? 1 : 0 }')"
@@ -4499,12 +4557,33 @@ gate_CO() {
   exec 8>"$TEST_GATE_LOCK"
   flock 8
   local ok=1
+  local venv_aetherhub="${WUBU_GPU_VENV:-/workspace/.venvs/wubu-gpu}/bin/aetherhub"
   make -j"$NPROC" wubu_gpu >"$log" 2>&1 || ok=0
   if [ "$ok" -eq 1 ]; then make -j"$NPROC" wubu_fast >>"$log" 2>&1 || ok=0; fi
   if [ "$ok" -eq 1 ]; then python3 scripts/wubu_aether_sync_gate.py --self-test >>"$log" 2>&1 || ok=0; fi
   if [ "$ok" -eq 1 ]; then python3 scripts/wubu_dory_ripper.py --offline-self-test >>"$log" 2>&1 || ok=0; fi
   if [ "$ok" -eq 1 ]; then python3 tests/test_wubu_dory_ripper.py >>"$log" 2>&1 || ok=0; fi
-  if [ "$ok" -eq 1 ]; then python3 tests/test_wubu_gpu_orchestrator.py >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then
+    if [ -x "$venv_aetherhub" ]; then
+      python3 tests/test_wubu_gpu_orchestrator.py >>"$log" 2>&1 || ok=0
+    else
+      echo "no live AetherHub CLI at $venv_aetherhub; running hermetic orchestrator subset only" >>"$log"
+      python3 -m unittest -v \
+        tests.test_wubu_gpu_orchestrator.ProviderRegistryTests \
+        tests.test_wubu_gpu_orchestrator.BundleTests \
+        tests.test_wubu_gpu_orchestrator.CheckpointBridgeTests \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_plan_end_to_end \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_launch_dry_run_end_to_end \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_launch_live_refused_without_validation \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_launch_zero_spend_circuit_breaker \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_sync_end_to_end_and_show_handoff \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_failover_end_to_end \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_release_dry_run \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_bundle_subcommand \
+        tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_status_end_to_end \
+        >>"$log" 2>&1 || ok=0
+    fi
+  fi
   if [ "$ok" -eq 1 ]; then
     gate_pass "Gate CO: GPU backend CPU-fallback build + AetherHub self-test + Dory ripper offline self-test + orchestrator contract passed" CO
   else
@@ -5230,6 +5309,11 @@ TOTAL_T1="$(date +%s.%N)"
 TOTAL_ELAPSED="$(awk -v a="$TOTAL_T0" -v b="$TOTAL_T1" 'BEGIN { printf "%.3f", (b - a) }')"
 ORDER_CSV="$(IFS=,; echo "${GATE_ORDER[*]}")"
 FINAL_RC=0
+ensure_runner_state
+if [ ! -f "$CFG_JSON_PATH" ]; then
+  echo "E_CONFIG: runner config vanished from scratch dir before finalize" >&2
+  exit 3
+fi
 FINAL_OUT="$(python3 "$LIB_PY" finalize \
   --results-dir "$RESULTS_DIR" \
   --config-json "$CFG_JSON_PATH" \
