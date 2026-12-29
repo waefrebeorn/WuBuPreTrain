@@ -30,6 +30,9 @@ extern "C" {
 #define WUBU_OS_EUNSAFE (-6)
 #define WUBU_OS_EPERF   (-7)
 #define WUBU_OS_EBUDGET (-8)
+#define WUBU_OS_SAFETY_PATH_MAX 512u
+
+#define WUBU_OS_ROOT_TASK_ID 1ull
 
 typedef enum {
     WUBU_OS_POLICY_ROUND_ROBIN = 0,
@@ -44,7 +47,9 @@ typedef enum {
     WUBU_OS_SYSCALL_KV_STORE = 3,
     WUBU_OS_SYSCALL_KV_FETCH = 4,
     WUBU_OS_SYSCALL_TOOL_EXEC = 5,
-    WUBU_OS_SYSCALL_SCHED_YIELD = 6
+    WUBU_OS_SYSCALL_SCHED_YIELD = 6,
+    WUBU_OS_SYSCALL_SHELL_EXEC = 7,
+    WUBU_OS_SYSCALL_EGRESS = 8
 } WuBuOSSyscallOp;
 
 typedef struct {
@@ -83,6 +88,8 @@ typedef struct {
     bool     kv_journal;
     bool     kv_sync;
     bool     kv_recover;
+    bool     safety_enabled;           /* core policy boundary enabled          */
+    char     safety_work_dir[WUBU_OS_SAFETY_PATH_MAX]; /* empty = temporary   */
     char     kv_dir[WUBU_KVFS_PAGER_PATH_MAX];
 } WuBuOSConfig;
 
@@ -93,6 +100,11 @@ typedef struct {
     uint64_t arg_u64;
     const char *expr;                  /* valid until wubu_os_run_pending       */
     size_t expr_len;
+    const char *task_id;               /* optional task scope                   */
+    const char *instruction_id;        /* optional reviewed provenance note     */
+    const char *target;                /* egress host for EGRESS/SHELL effects  */
+    uint16_t target_port;              /* egress port (0 = any)                 */
+    uint64_t effect_id;                /* optional trace id (0 = generated)     */
 } WuBuOSSyscall;
 
 typedef struct {
@@ -132,8 +144,18 @@ typedef struct {
     uint64_t tool_malformed_total;
     uint64_t tool_malformed_rejected;
     double   tool_reject_rate;
+    uint64_t safety_checks;
+    uint64_t safety_allowed;
+    uint64_t safety_denied;
+    uint64_t safety_permission_denied;
+    uint64_t safety_egress_denied;
+    uint64_t safety_taint_denied;
+    uint64_t safety_provenance_denied;
+    uint64_t safety_shell_denied;
     uint64_t result_digest;
 } WuBuOSStats;
+
+typedef struct WuBuOSSafety WuBuOSSafety;
 
 typedef struct {
     WuBuOSConfig cfg;
@@ -152,6 +174,7 @@ typedef struct {
     float *scratch_v;
     float *scratch_page_k;
     float *scratch_page_v;
+    WuBuOSSafety *safety;
     WuBuOSStats stats;
     bool ready;
 } WuBuOS;
@@ -194,6 +217,21 @@ int   wubu_os_smoke(WuBuOS *os, uint64_t total_syscalls,
                     WuBuOSSmokeReport *out);
 void  wubu_os_stats(const WuBuOS *os, WuBuOSStats *out);
 const char *wubu_os_policy_name(uint32_t policy);
+
+/* Runtime policy boundary helpers.  Policy state is core-owned and is
+ * consulted for every tool, shell and egress syscall. */
+int   wubu_os_safety_allow_egress(WuBuOS *os, const char *host, uint16_t port);
+int   wubu_os_safety_register_untrusted(WuBuOS *os, const char *task_id,
+                                        const void *data, size_t len);
+int   wubu_os_safety_review_effect(WuBuOS *os, const char *task_id,
+                                   const void *args, size_t len);
+int   wubu_os_safety_revoke(WuBuOS *os, uint64_t task_id);
+int   wubu_os_provenance_submit(WuBuOS *os, const char *note_id,
+                                const char *task_id, const char *content,
+                                const char *author, const char *source,
+                                const char *source_kind);
+int   wubu_os_provenance_review(WuBuOS *os, const char *note_id,
+                                const char *reviewer);
 
 #ifdef __cplusplus
 }

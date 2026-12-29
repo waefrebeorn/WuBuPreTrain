@@ -423,6 +423,150 @@ static void test_kv_journal_reopen(void)
     (void)rm_rf(dir);
 }
 
+static int run_call(WuBuOS *os, WuBuOSSyscall *call)
+{
+    int rc = wubu_os_submit(os, call);
+    if (rc != WUBU_OS_OK) return rc;
+    return wubu_os_run_pending(os, NULL);
+}
+
+static void test_core_safety_boundary(void)
+{
+    printf("[Test 8] core tool/effect safety boundary\n");
+    char dir[512];
+    make_test_dir(dir, sizeof(dir), "safety");
+    WuBuOSConfig cfg;
+    small_cfg(&cfg, dir);
+    WuBuOS os;
+    CHECK(wubu_os_init(&os, &cfg) == WUBU_OS_OK, "safety init");
+
+    WuBuOSSyscall call;
+    memset(&call, 0, sizeof(call));
+    call.op = WUBU_OS_SYSCALL_TOOL_EXEC;
+    call.expr = "2+3*4";
+    call.expr_len = strlen(call.expr);
+    call.task_id = "task-a";
+    call.effect_id = 1001u;
+    CHECK(run_call(&os, &call) == WUBU_OS_OK, "baseline tool dispatched");
+
+    WuBuOSStats st;
+    wubu_os_stats(&os, &st);
+    CHECK(st.tool_accepted == 1u && st.safety_allowed == 1u,
+          "tool allowed through permission/taint boundary");
+    CHECK(st.safety_checks >= 1u, "core safety checks recorded");
+
+    const char *tainted_expr = "11+22*33";
+    size_t tainted_len = strlen(tainted_expr);
+    CHECK(wubu_os_safety_register_untrusted(&os, "task-a",
+                                            tainted_expr, tainted_len) == WUBU_OS_OK,
+          "untrusted bytes registered");
+    uint64_t accepted_before = st.tool_accepted;
+    uint64_t denied_before = st.safety_denied;
+    call.expr = tainted_expr;
+    call.expr_len = tainted_len;
+    call.effect_id = 1002u;
+    CHECK(run_call(&os, &call) == WUBU_OS_OK, "tainted tool dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.tool_accepted == accepted_before && st.safety_denied == denied_before + 1u,
+          "tainted unreviewed tool denied");
+    CHECK(st.safety_taint_denied >= 1u, "taint denial recorded");
+
+    CHECK(wubu_os_safety_review_effect(&os, "task-a",
+                                       tainted_expr, tainted_len) == WUBU_OS_OK,
+          "operator reviewed effect");
+    accepted_before = st.tool_accepted;
+    call.effect_id = 1003u;
+    CHECK(run_call(&os, &call) == WUBU_OS_OK, "reviewed tool dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.tool_accepted == accepted_before + 1u, "reviewed tainted tool allowed");
+
+    WuBuOSSyscall egress;
+    memset(&egress, 0, sizeof(egress));
+    egress.op = WUBU_OS_SYSCALL_EGRESS;
+    egress.task_id = "task-b";
+    egress.target = "example.com";
+    egress.target_port = 443u;
+    egress.expr = "payload";
+    egress.expr_len = 7u;
+    egress.effect_id = 2001u;
+    denied_before = st.safety_denied;
+    CHECK(run_call(&os, &egress) == WUBU_OS_OK, "denied egress dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.safety_denied == denied_before + 1u && st.safety_egress_denied >= 1u,
+          "empty egress allowlist denies destination");
+    CHECK(wubu_os_safety_allow_egress(&os, "example.com", 443u) == WUBU_OS_OK,
+          "egress allowlist configured");
+    uint64_t failed_before = st.syscalls_failed;
+    egress.effect_id = 2002u;
+    CHECK(run_call(&os, &egress) == WUBU_OS_OK, "allowed egress dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.syscalls_failed == failed_before, "allowlisted egress passes");
+
+    WuBuOSSyscall shell;
+    memset(&shell, 0, sizeof(shell));
+    shell.op = WUBU_OS_SYSCALL_SHELL_EXEC;
+    shell.task_id = "task-c";
+    shell.expr = "echo core";
+    shell.expr_len = strlen(shell.expr);
+    shell.effect_id = 3001u;
+    failed_before = st.syscalls_failed;
+    CHECK(run_call(&os, &shell) == WUBU_OS_OK, "confined shell dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.syscalls_failed == failed_before, "confined shell command allowed");
+    shell.expr = "cd ..";
+    shell.expr_len = strlen(shell.expr);
+    shell.effect_id = 3002u;
+    CHECK(run_call(&os, &shell) == WUBU_OS_OK, "escape shell dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.safety_shell_denied >= 1u, "shell sandbox escape denied");
+
+    CHECK(wubu_os_provenance_submit(&os, "note-a", "task-d",
+                                    "use calculator", "agent-a",
+                                    "runbook", "document") == WUBU_OS_OK,
+          "provenance note quarantined");
+    WuBuOSSyscall tool;
+    memset(&tool, 0, sizeof(tool));
+    tool.op = WUBU_OS_SYSCALL_TOOL_EXEC;
+    tool.task_id = "task-d";
+    tool.instruction_id = "note-a";
+    tool.expr = "1+1";
+    tool.expr_len = 3u;
+    tool.effect_id = 4001u;
+    denied_before = st.safety_denied;
+    CHECK(run_call(&os, &tool) == WUBU_OS_OK, "unreviewed provenance tool dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.safety_denied == denied_before + 1u &&
+          st.safety_provenance_denied >= 1u,
+          "unreviewed provenance instruction denied");
+    CHECK(wubu_os_provenance_review(&os, "note-a", "operator-b") == WUBU_OS_OK,
+          "provenance note independently reviewed");
+    accepted_before = st.tool_accepted;
+    tool.effect_id = 4002u;
+    CHECK(run_call(&os, &tool) == WUBU_OS_OK, "reviewed provenance tool dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.tool_accepted == accepted_before + 1u,
+          "reviewed provenance instruction allowed");
+
+    CHECK(wubu_os_safety_revoke(&os, WUBU_OS_ROOT_TASK_ID) == WUBU_OS_OK,
+          "root capability revoked");
+    WuBuOSSyscall after_revoke;
+    memset(&after_revoke, 0, sizeof(after_revoke));
+    after_revoke.op = WUBU_OS_SYSCALL_TOOL_EXEC;
+    after_revoke.task_id = "task-e";
+    after_revoke.expr = "6*7";
+    after_revoke.expr_len = 3u;
+    after_revoke.effect_id = 5001u;
+    denied_before = st.safety_denied;
+    CHECK(run_call(&os, &after_revoke) == WUBU_OS_OK, "revoked tool dispatched");
+    wubu_os_stats(&os, &st);
+    CHECK(st.safety_denied == denied_before + 1u &&
+          st.safety_permission_denied >= 1u,
+          "revoked capability denies core tool effect");
+
+    wubu_os_destroy(&os);
+    (void)rm_rf(dir);
+}
+
 int main(void)
 {
     test_config_validation();
@@ -432,6 +576,7 @@ int main(void)
     test_policy_determinism();
     test_kv_budget_and_crc();
     test_kv_journal_reopen();
+    test_core_safety_boundary();
 
     printf("\nwubuos tests: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

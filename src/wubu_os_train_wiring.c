@@ -2048,6 +2048,144 @@ static int run_umask(void)
     return ok ? 0 : 1;
 }
 
+static int core_safety_submit(WuBuOS *os, WuBuOSSyscall *call)
+{
+    int rc = wubu_os_submit(os, call);
+    if (rc != WUBU_OS_OK) return rc;
+    return wubu_os_run_pending(os, NULL);
+}
+
+static int run_core_safety(void)
+{
+    char kv_dir[WUBU_OS_SAFETY_PATH_MAX];
+    (void)snprintf(kv_dir, sizeof(kv_dir), "/tmp/wubuos_core_safety_%ld",
+                   (long)getpid());
+    WuBuOSConfig cfg;
+    wubu_os_default_config(&cfg);
+    (void)snprintf(cfg.kv_dir, sizeof(cfg.kv_dir), "%s", kv_dir);
+    cfg.safety_enabled = true;
+    WuBuOS os;
+    int rc = wubu_os_init(&os, &cfg);
+    if (rc != WUBU_OS_OK) {
+        printf("{\"mode\":\"core-safety\",\"ok\":false,\"rc\":%d}\n", rc);
+        return 1;
+    }
+
+    WuBuOSSyscall call;
+    memset(&call, 0, sizeof(call));
+    call.op = WUBU_OS_SYSCALL_TOOL_EXEC;
+    call.task_id = "core-tool";
+    call.expr = "2+3*4";
+    call.expr_len = strlen(call.expr);
+    call.effect_id = 1u;
+    (void)core_safety_submit(&os, &call);
+    WuBuOSStats st;
+    wubu_os_stats(&os, &st);
+    bool tool_ok = st.tool_accepted == 1u;
+
+    const char *tainted = "11+22*33";
+    uint64_t before = st.tool_accepted;
+    uint64_t denied_before = st.safety_denied;
+    (void)wubu_os_safety_register_untrusted(&os, "core-tool", tainted, strlen(tainted));
+    call.expr = tainted;
+    call.expr_len = strlen(tainted);
+    call.effect_id = 2u;
+    (void)core_safety_submit(&os, &call);
+    wubu_os_stats(&os, &st);
+    bool taint_denied = st.tool_accepted == before &&
+                        st.safety_denied == denied_before + 1u;
+    (void)wubu_os_safety_review_effect(&os, "core-tool", tainted, strlen(tainted));
+    call.effect_id = 3u;
+    (void)core_safety_submit(&os, &call);
+    wubu_os_stats(&os, &st);
+    bool taint_reviewed = st.tool_accepted == before + 1u;
+
+    WuBuOSSyscall egress;
+    memset(&egress, 0, sizeof(egress));
+    egress.op = WUBU_OS_SYSCALL_EGRESS;
+    egress.task_id = "core-egress";
+    egress.target = "example.com";
+    egress.target_port = 443u;
+    egress.expr = "payload";
+    egress.expr_len = 7u;
+    egress.effect_id = 4u;
+    denied_before = st.safety_denied;
+    (void)core_safety_submit(&os, &egress);
+    wubu_os_stats(&os, &st);
+    bool egress_denied = st.safety_denied == denied_before + 1u;
+    (void)wubu_os_safety_allow_egress(&os, "example.com", 443u);
+    uint64_t failed_before = st.syscalls_failed;
+    egress.effect_id = 5u;
+    (void)core_safety_submit(&os, &egress);
+    wubu_os_stats(&os, &st);
+    bool egress_allowed = st.syscalls_failed == failed_before;
+
+    (void)wubu_os_provenance_submit(&os, "core-note", "core-prov",
+                                    "reviewed instruction", "author-a",
+                                    "runbook", "document");
+    WuBuOSSyscall prov;
+    memset(&prov, 0, sizeof(prov));
+    prov.op = WUBU_OS_SYSCALL_TOOL_EXEC;
+    prov.task_id = "core-prov";
+    prov.instruction_id = "core-note";
+    prov.expr = "1+1";
+    prov.expr_len = 3u;
+    prov.effect_id = 6u;
+    denied_before = st.safety_denied;
+    uint64_t prov_accepted_before = st.tool_accepted;
+    (void)core_safety_submit(&os, &prov);
+    wubu_os_stats(&os, &st);
+    bool prov_denied = st.safety_denied == denied_before + 1u;
+    (void)wubu_os_provenance_review(&os, "core-note", "reviewer-b");
+    prov.effect_id = 7u;
+    (void)core_safety_submit(&os, &prov);
+    wubu_os_stats(&os, &st);
+    bool prov_reviewed = st.tool_accepted == prov_accepted_before + 1u;
+
+    WuBuOSSyscall shell;
+    memset(&shell, 0, sizeof(shell));
+    shell.op = WUBU_OS_SYSCALL_SHELL_EXEC;
+    shell.task_id = "core-shell";
+    shell.expr = "echo core";
+    shell.expr_len = strlen(shell.expr);
+    shell.effect_id = 8u;
+    failed_before = st.syscalls_failed;
+    (void)core_safety_submit(&os, &shell);
+    wubu_os_stats(&os, &st);
+    bool shell_ok = st.syscalls_failed == failed_before;
+    shell.expr = "cd ..";
+    shell.expr_len = strlen(shell.expr);
+    shell.effect_id = 9u;
+    (void)core_safety_submit(&os, &shell);
+    wubu_os_stats(&os, &st);
+    bool shell_escape_denied = st.safety_shell_denied >= 1u;
+
+    (void)wubu_os_safety_revoke(&os, WUBU_OS_ROOT_TASK_ID);
+    call.expr = "6*7";
+    call.expr_len = 3u;
+    call.effect_id = 10u;
+    denied_before = st.safety_denied;
+    (void)core_safety_submit(&os, &call);
+    wubu_os_stats(&os, &st);
+    bool permission_denied = st.safety_denied == denied_before + 1u;
+    bool ok = tool_ok && taint_denied && taint_reviewed && egress_denied &&
+              egress_allowed && prov_denied && prov_reviewed && shell_ok &&
+              shell_escape_denied && permission_denied;
+    printf("{\"mode\":\"core-safety\",\"tool\":%s,\"taint_denied\":%s,"
+           "\"taint_reviewed\":%s,\"egress_denied\":%s,\"egress_allowed\":%s,"
+           "\"provenance_denied\":%s,\"provenance_reviewed\":%s,"
+           "\"shell_ok\":%s,\"shell_escape_denied\":%s,"
+           "\"permission_denied\":%s,\"ok\":%s}\n",
+           tool_ok ? "true" : "false", taint_denied ? "true" : "false",
+           taint_reviewed ? "true" : "false", egress_denied ? "true" : "false",
+           egress_allowed ? "true" : "false", prov_denied ? "true" : "false",
+           prov_reviewed ? "true" : "false", shell_ok ? "true" : "false",
+           shell_escape_denied ? "true" : "false",
+           permission_denied ? "true" : "false", ok ? "true" : "false");
+    wubu_os_destroy(&os);
+    return ok ? 0 : 1;
+}
+
 int wubu_os_train_wiring_run(WuBuOSTrainMode mode,
                              const char *root, const char *path)
 {
@@ -2142,6 +2280,8 @@ int wubu_os_train_wiring_run(WuBuOSTrainMode mode,
         return run_cwd();
     case WUBU_OS_TRAIN_MODE_UMASK:
         return run_umask();
+    case WUBU_OS_TRAIN_MODE_CORE_SAFETY:
+        return run_core_safety();
     case WUBU_OS_TRAIN_MODE_NONE:
     default:
         return 2;
@@ -2196,6 +2336,7 @@ const char *wubu_os_train_wiring_mode_name(WuBuOSTrainMode mode)
     case WUBU_OS_TRAIN_MODE_RMDIR: return "rmdir";
     case WUBU_OS_TRAIN_MODE_CWD: return "cwd";
     case WUBU_OS_TRAIN_MODE_UMASK: return "umask";
+    case WUBU_OS_TRAIN_MODE_CORE_SAFETY: return "core-safety";
     default: return "none";
     }
 }

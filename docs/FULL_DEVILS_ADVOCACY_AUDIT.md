@@ -225,7 +225,45 @@ So the production scheduler can enforce its own queue/pager bounds, but the
 egress, taint, permission, provenance, shell-confinement, and effect-outbox
 modules are not automatically enforcing the real agent loop. Calling all 72
 "wired into production execution" overstates the truth. The README caveat at
-`README.md:175` now records this distinction.
+`README.md:263` now records this distinction.
+
+**Resolution (FASTTRACK core safety boundary).** The core `WuBuOS` dispatch
+loop now enforces the mandatory policy at the actual tool/effect boundary:
+
+- `wubu_os_submit()` accepts `TOOL_EXEC`, `SHELL_EXEC`, and `EGRESS` syscalls;
+  `wubu_os_run_pending()` sends each through `os_safety_precheck()`
+  (`src/wubu_os.c:352`) and irreversible shell/egress effects through
+  `os_safety_commit_effect()` (`src/wubu_os.c:519`).
+- Permission is enforced with the shrinking capability delegator plus the
+  structured-field permission monitor; egress is checked against an explicit
+  allowlist; taint is pre-logged and gated; instruction provenance must load a
+  reviewed note; shell commands run inside the confined shell session; and
+  irreversible effects are staged and committed by the outbox.
+- The model binary path invokes this loop through `wubu --os-tool-rl`
+  (`safety_checks` is reported in `src/wubu_main.c:4009`). The integrated
+  regression is `wubuos --core-safety` (`run_core_safety`,
+  `src/wubu_os_train_wiring.c:2058`) and `test_wubu_os` test 8
+  (`tests/test_wubu_os.c:433`), covering denial and operator review for taint,
+  egress allowlisting, reviewed provenance, shell escape denial, and capability
+  revocation.
+
+This follows runtime-enforced least-privilege and tool authorization guidance
+from the [OWASP AI Agent Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html)
+and [NIST SP 800-53 AC-6](https://csrc.nist.gov/files/pubs/sp/800/53/a/r5/final/docs/sp800-53ar5-assessment-procedures.txt),
+explicit destination allowlisting for [SSRF](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html),
+untrusted-content handling for [indirect prompt injection](https://genai.owasp.org/llm2026/llm012026-prompt-injection),
+provenance records per [W3C PROV-DM](https://w3.org/TR/prov-dm/), and the
+[Linux seccomp](https://docs.kernel.org/userspace-api/seccomp_filter.html)
+caveat that syscall filters complement rather than replace other confinement.
+
+The other 16 `wubuos` modules in the inventory (`agent`, `fetched`, `fd_table`,
+`error_channel`, `fs_journal`, `mediate`, `restricted_view`, `resume`,
+`schedule_restore`, `skill_admit`, `step_perm`, `task_stop`, `token_quota`,
+`train_wiring`, `trusted_clock`, `versioned_memory`) are honestly classified as
+standalone CLI evidence demos in the merge-train harness, not automatic core
+runtime enforcement. They remain reachable and tested through their dedicated
+flags, but are not included in the claim that the core agent loop enforces
+them.
 
 ### MEDIUM — The gate-only allowlist is a permanent escape hatch
 

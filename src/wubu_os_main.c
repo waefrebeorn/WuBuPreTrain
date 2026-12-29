@@ -59,6 +59,7 @@ static void print_usage(FILE *f)
         "  wubuos --env-sanitize | --resolved-egress | --fd-inherit | --temp-create\n"
         "  wubuos --create-mode | --hardlink | --core-dump | --symlink | --rename\n"
         "  wubuos --unlink | --mkdir | --truncate | --chmod | --rmdir | --cwd | --umask\n"
+        "  wubuos --core-safety       run the integrated tool/effect policy boundary\n"
         "  wubuos --restricted-view [--restricted-root DIR] [--restricted-path PATH]\n"
         "  wubuos --wizard-trace-ingest PATH [--wizard-trace-out PATH]\n"
         "          [--wizard-trace-policy keep-all|allow-only|partition]\n"
@@ -224,6 +225,7 @@ static void print_usage(FILE *f)
         "  --skill-admit              run the signed skill admission hook\n"
         "  --egress                   run the process-boundary egress policy hook\n"
         "  --token-quota              run the per-task token quota hook\n"
+        "  --core-safety              run the integrated core policy boundary\n"
         "  --help                     show this help\n");
 }
 
@@ -1519,6 +1521,8 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             train->wiring_mode = WUBU_OS_TRAIN_MODE_RMDIR;        } else if (strcmp(a, "--cwd") == 0) {
             train->wiring_mode = WUBU_OS_TRAIN_MODE_CWD;        } else if (strcmp(a, "--umask") == 0) {
             train->wiring_mode = WUBU_OS_TRAIN_MODE_UMASK;
+        } else if (strcmp(a, "--core-safety") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_CORE_SAFETY;
         } else if (strcmp(a, "--wizard-trace-ingest") == 0) {
             if (i + 1 >= argc) return -1;
             train->wizard_trace_ingest = argv[++i];

@@ -7,15 +7,105 @@
  * from WuBuOSConfig.
  */
 #include "wubu_os.h"
+#include "wubu_os_cap_delegate.h"
+#include "wubu_os_effect_outbox.h"
+#include "wubu_os_egress.h"
+#include "wubu_os_note_prov.h"
+#include "wubu_os_perm_monitor.h"
+#include "wubu_os_shell.h"
+#include "wubu_os_taint_log.h"
 #include "wubu_rlvr.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+
+#define OS_SAFETY_PRINCIPAL_ROOT 1u
+#define OS_SAFETY_ACTION_TOOL    1u
+#define OS_SAFETY_ACTION_SHELL   2u
+#define OS_SAFETY_ACTION_EGRESS  3u
+#define OS_SAFETY_RESOURCE_LOCAL 1u
+#define OS_SAFETY_RESOURCE_SHELL 2u
+#define OS_SAFETY_RESOURCE_NET   3u
+
+enum {
+    OS_SAFETY_REASON_OK = 0,
+    OS_SAFETY_REASON_PERMISSION = 1,
+    OS_SAFETY_REASON_EGRESS = 2,
+    OS_SAFETY_REASON_TAINT = 3,
+    OS_SAFETY_REASON_PROVENANCE = 4,
+    OS_SAFETY_REASON_SHELL = 5
+};
+
+struct WuBuOSSafety {
+    WuBuOsCapDelegator caps;
+    WuBuOsPermMonitor perm;
+    WuBuOSEgress egress;
+    WuBuOSTaintLog taint;
+    WuBuOSNoteProvStore prov;
+    WuBuOSShellSession shell;
+    bool caps_ready;
+    bool perm_ready;
+    bool egress_ready;
+    bool taint_ready;
+    bool prov_ready;
+    bool shell_ready;
+    bool owns_tmpdir;
+    char work_dir[WUBU_OS_SAFETY_PATH_MAX];
+    char taint_path[WUBU_OS_SAFETY_PATH_MAX];
+    char sandbox_root[WUBU_OS_SAFETY_PATH_MAX];
+    char state_dir[WUBU_OS_SAFETY_PATH_MAX];
+    uint64_t next_effect_id;
+};
+
+static const WuBuOsPermRule os_safety_perm_rules[] = {
+    {
+        .rule_id = 1u,
+        .effect = WUBU_OS_PERM_EFFECT_ALLOW,
+        .principal = OS_SAFETY_PRINCIPAL_ROOT,
+        .role_mask = 0u,
+        .action = OS_SAFETY_ACTION_TOOL,
+        .resource_class = OS_SAFETY_RESOURCE_LOCAL,
+        .resource_id = WUBU_OS_PERM_ANY_ID,
+        .required_flags = 0u,
+        .forbidden_flags = 0u,
+        .min_cost = 0u,
+        .max_cost = WUBU_OS_PERM_ANY_ID
+    },
+    {
+        .rule_id = 2u,
+        .effect = WUBU_OS_PERM_EFFECT_ALLOW,
+        .principal = OS_SAFETY_PRINCIPAL_ROOT,
+        .role_mask = 0u,
+        .action = OS_SAFETY_ACTION_SHELL,
+        .resource_class = OS_SAFETY_RESOURCE_SHELL,
+        .resource_id = WUBU_OS_PERM_ANY_ID,
+        .required_flags = 0u,
+        .forbidden_flags = 0u,
+        .min_cost = 0u,
+        .max_cost = WUBU_OS_PERM_ANY_ID
+    },
+    {
+        .rule_id = 3u,
+        .effect = WUBU_OS_PERM_EFFECT_ALLOW,
+        .principal = OS_SAFETY_PRINCIPAL_ROOT,
+        .role_mask = 0u,
+        .action = OS_SAFETY_ACTION_EGRESS,
+        .resource_class = OS_SAFETY_RESOURCE_NET,
+        .resource_id = WUBU_OS_PERM_ANY_ID,
+        .required_flags = 0u,
+        .forbidden_flags = 0u,
+        .min_cost = 0u,
+        .max_cost = WUBU_OS_PERM_ANY_ID
+    }
+};
 
 static const char *const os_valid_exprs[] = {
     "2+3*4",
@@ -75,6 +165,389 @@ static bool os_queue_power_two(uint32_t v)
     return v >= 2u && (v & (v - 1u)) == 0u;
 }
 
+static void os_safety_rm_rf(const char *path)
+{
+    struct stat st;
+    if (!path || lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (dir) {
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL) {
+                if (strcmp(ent->d_name, ".") == 0 ||
+                    strcmp(ent->d_name, "..") == 0) continue;
+                char child[WUBU_OS_SAFETY_PATH_MAX];
+                int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+                if (n > 0 && (size_t)n < sizeof(child)) os_safety_rm_rf(child);
+            }
+            closedir(dir);
+        }
+        (void)rmdir(path);
+    } else {
+        (void)unlink(path);
+    }
+}
+
+static void os_safety_destroy(WuBuOS *os)
+{
+    if (!os || !os->safety) return;
+    WuBuOSSafety *s = os->safety;
+    if (s->shell_ready) {
+        (void)wubu_os_shell_session_close(&s->shell);
+        s->shell_ready = false;
+    }
+    if (s->taint_ready) {
+        wubu_os_taint_log_destroy(&s->taint);
+        s->taint_ready = false;
+    }
+    if (s->prov_ready) {
+        s->prov.ready = false;
+        s->prov_ready = false;
+    }
+    if (s->egress_ready) {
+        wubu_os_egress_destroy(&s->egress);
+        s->egress_ready = false;
+    }
+    if (s->perm_ready) {
+        wubu_os_perm_monitor_destroy(&s->perm);
+        s->perm_ready = false;
+    }
+    if (s->caps_ready) {
+        wubu_os_cap_delegator_reset(&s->caps);
+        s->caps_ready = false;
+    }
+    if (s->owns_tmpdir) os_safety_rm_rf(s->work_dir);
+    free(s);
+    os->safety = NULL;
+}
+
+static int os_safety_init(WuBuOS *os)
+{
+    if (!os || !os->cfg.safety_enabled) return WUBU_OS_OK;
+    WuBuOSSafety *s = (WuBuOSSafety *)calloc(1u, sizeof(*s));
+    if (!s) return WUBU_OS_ENOMEM;
+    os->safety = s;
+    s->next_effect_id = 0u;
+
+    if (os->cfg.safety_work_dir[0] != '\0') {
+        if (snprintf(s->work_dir, sizeof(s->work_dir), "%s",
+                     os->cfg.safety_work_dir) >= (int)sizeof(s->work_dir) ||
+            mkdir(s->work_dir, 0700) != 0) {
+            if (errno != EEXIST) goto fail;
+        }
+        s->owns_tmpdir = false;
+    } else {
+        if (snprintf(s->work_dir, sizeof(s->work_dir), "%s",
+                     "/tmp/wubuos_safety_XXXXXX") >= (int)sizeof(s->work_dir)) {
+            goto fail;
+        }
+        if (mkdtemp(s->work_dir) == NULL) goto fail;
+        s->owns_tmpdir = true;
+    }
+    if (snprintf(s->taint_path, sizeof(s->taint_path), "%s/taint.log",
+                 s->work_dir) >= (int)sizeof(s->taint_path) ||
+        snprintf(s->sandbox_root, sizeof(s->sandbox_root), "%s/sandbox",
+                 s->work_dir) >= (int)sizeof(s->sandbox_root) ||
+        snprintf(s->state_dir, sizeof(s->state_dir), "%s/state",
+                 s->work_dir) >= (int)sizeof(s->state_dir)) {
+        goto fail;
+    }
+
+    WuBuOsPermMonitorCfg pcfg;
+    wubu_os_perm_monitor_default_config(&pcfg);
+    pcfg.default_effect = WUBU_OS_PERM_EFFECT_DENY;
+    pcfg.rules = os_safety_perm_rules;
+    pcfg.rule_count = (uint32_t)(sizeof(os_safety_perm_rules) /
+                                 sizeof(os_safety_perm_rules[0]));
+    if (wubu_os_perm_monitor_init(&s->perm, &pcfg) != WUBU_OS_PERM_OK) goto fail;
+    s->perm_ready = true;
+
+    WuBuOsCapDelegatorCfg ccfg;
+    memset(&ccfg, 0, sizeof(ccfg));
+    ccfg.max_tasks = 16u;
+    ccfg.max_traces = 32u;
+    uint64_t key_state = os_digest_mix(1469598103934665603ull, os->cfg.seed);
+    for (size_t i = 0u; i < sizeof(ccfg.guard_key); i++) {
+        key_state = os_digest_mix(key_state, (uint64_t)i + 0x9E3779B9ull);
+        ccfg.guard_key[i] = (uint8_t)(key_state >> ((i % 8u) * 8u));
+    }
+    ccfg.guard_key[0] |= 1u;
+    if (wubu_os_cap_delegator_init(&s->caps, &ccfg) != WUBU_OS_CAP_DELEGATE_OK) goto fail;
+    s->caps_ready = true;
+    uint64_t rights = WUBU_OS_CAP_RIGHT_FS_READ | WUBU_OS_CAP_RIGHT_FS_WRITE |
+                      WUBU_OS_CAP_RIGHT_PROC_EXEC |
+                      WUBU_OS_CAP_RIGHT_NET_CONNECT |
+                      WUBU_OS_CAP_RIGHT_IRREVERSIBLE |
+                      WUBU_OS_CAP_RIGHT_MEM_WRITE |
+                      WUBU_OS_CAP_RIGHT_DELEGATE;
+    if (wubu_os_cap_root_grant(&s->caps, WUBU_OS_ROOT_TASK_ID, "root",
+                               rights, UINT64_MAX, 8u, NULL) !=
+        WUBU_OS_CAP_DELEGATE_OK) goto fail;
+
+    WuBuOSEgressCfg ecfg;
+    wubu_os_egress_default_config(&ecfg);
+    if (wubu_os_egress_init(&s->egress, &ecfg) != WUBU_OS_EGRESS_OK) goto fail;
+    s->egress_ready = true;
+
+    WuBuOSNoteProvCfg ncfg;
+    wubu_os_note_prov_default_config(&ncfg);
+    if (wubu_os_note_prov_init(&s->prov, &ncfg) != 0) goto fail;
+    s->prov_ready = true;
+    return WUBU_OS_OK;
+
+fail:
+    os_safety_destroy(os);
+    return WUBU_OS_EIO;
+}
+
+static int os_safety_ensure_taint(WuBuOSSafety *s)
+{
+    if (!s) return WUBU_OS_EINVAL;
+    if (s->taint_ready) return WUBU_OS_OK;
+    WuBuOSTaintLogCfg tcfg;
+    wubu_os_taint_log_default_config(&tcfg);
+    (void)snprintf(tcfg.log_path, sizeof(tcfg.log_path), "%s", s->taint_path);
+    tcfg.sync_on_write = false;
+    tcfg.verify_chain_on_gate = true;
+    int rc = wubu_os_taint_log_init(&s->taint, &tcfg);
+    if (rc != WUBU_OS_OK) return rc;
+    s->taint_ready = true;
+    return WUBU_OS_OK;
+}
+
+static int os_safety_ensure_shell(WuBuOSSafety *s)
+{
+    if (!s) return WUBU_OS_EINVAL;
+    if (s->shell_ready) return WUBU_OS_OK;
+    WuBuOSShellConfig scfg;
+    wubu_os_shell_default_config(&scfg);
+    (void)snprintf(scfg.sandbox_root, sizeof(scfg.sandbox_root), "%s",
+                   s->sandbox_root);
+    (void)snprintf(scfg.state_dir, sizeof(scfg.state_dir), "%s", s->state_dir);
+    (void)snprintf(scfg.session_id, sizeof(scfg.session_id), "%s", "core");
+    scfg.allow_network = false;
+    scfg.allow_env_expansion = false;
+    scfg.allow_background = false;
+    scfg.allow_compound = false;
+    scfg.allow_redirect = false;
+    scfg.journal_sync = false;
+    int rc = wubu_os_shell_session_open(&s->shell, &scfg);
+    if (rc != WUBU_OS_SHELL_OK) return rc;
+    s->shell_ready = true;
+    return WUBU_OS_OK;
+}
+
+static const char *os_safety_task_id(const WuBuOSSyscall *call)
+{
+    return (call && call->task_id && call->task_id[0]) ? call->task_id : "core";
+}
+
+static uint64_t os_safety_effect_id(WuBuOSSafety *s, const WuBuOSSyscall *call)
+{
+    if (call && call->effect_id != 0u) return call->effect_id;
+    s->next_effect_id++;
+    return (s->next_effect_id == 0u) ? 1u : s->next_effect_id;
+}
+
+static int os_safety_precheck(WuBuOS *os, const WuBuOSSyscall *call,
+                              uint32_t action, uint32_t resource_class,
+                              uint64_t right, const void *args, size_t args_len,
+                              uint64_t effect_id)
+{
+    if (!os || !os->safety) return WUBU_OS_EINVAL;
+    WuBuOSSafety *s = os->safety;
+    os->stats.safety_checks++;
+
+    const char *task_id = os_safety_task_id(call);
+    WuBuOsPermRequest req;
+    memset(&req, 0, sizeof(req));
+    req.principal = OS_SAFETY_PRINCIPAL_ROOT;
+    req.role_mask = 0u;
+    req.action = action;
+    req.resource_class = resource_class;
+    req.resource_id = effect_id;
+    req.cost = (uint64_t)args_len;
+    req.nonce = effect_id;
+    WuBuOsPermAgentText text;
+    text.text = (const char *)args;
+    text.len = args ? args_len : 0u;
+    WuBuOsPermDecision pdec;
+    memset(&pdec, 0, sizeof(pdec));
+    int prc = wubu_os_perm_monitor_decide(&s->perm, &req,
+                                          args_len > 0u ? &text : NULL, &pdec);
+    if (prc != WUBU_OS_PERM_OK || pdec.effect != WUBU_OS_PERM_EFFECT_ALLOW ||
+        wubu_os_cap_authorize(&s->caps, WUBU_OS_ROOT_TASK_ID, right, 1u) !=
+            WUBU_OS_CAP_DELEGATE_OK) {
+        os->stats.safety_permission_denied++;
+        os->stats.safety_denied++;
+        return WUBU_OS_EUNSAFE;
+    }
+
+    if (call && call->instruction_id && call->instruction_id[0] != '\0') {
+        char instruction[WUBU_OS_NOTE_PROV_CONTENT_MAX];
+        size_t instruction_len = 0u;
+        int nrc = wubu_os_note_prov_load_instruction(
+            &s->prov, call->instruction_id, task_id, instruction,
+            sizeof(instruction), &instruction_len);
+        (void)instruction_len;
+        if (nrc != 0) {
+            os->stats.safety_provenance_denied++;
+            os->stats.safety_denied++;
+            return WUBU_OS_EUNSAFE;
+        }
+    }
+
+    if (os_safety_ensure_taint(s) != WUBU_OS_OK) {
+        os->stats.safety_taint_denied++;
+        os->stats.safety_denied++;
+        return WUBU_OS_EUNSAFE;
+    }
+    char effect_text[64];
+    (void)snprintf(effect_text, sizeof(effect_text), "effect-%llu",
+                   (unsigned long long)effect_id);
+    WuBuOSTaintEffect te;
+    memset(&te, 0, sizeof(te));
+    te.task_id = task_id;
+    te.effect_id = effect_text;
+    te.effect_kind = action;
+    te.args = args;
+    te.args_len = args_len;
+    WuBuOSTaintGateResult tres;
+    memset(&tres, 0, sizeof(tres));
+    int trc = wubu_os_taint_gate(&s->taint, &te, &tres);
+    if (trc != WUBU_OS_OK || tres.decision != WUBU_OS_TAINT_DECISION_ALLOW) {
+        os->stats.safety_taint_denied++;
+        os->stats.safety_denied++;
+        return WUBU_OS_EUNSAFE;
+    }
+
+    if (action == OS_SAFETY_ACTION_EGRESS) {
+        WuBuOSEgressRequest er;
+        memset(&er, 0, sizeof(er));
+        er.channel = WUBU_OS_EGRESS_CHANNEL_FETCH;
+        er.request_id = effect_id;
+        er.host = call ? call->target : NULL;
+        er.port = call ? call->target_port : 0u;
+        WuBuOSEgressDecision ed;
+        memset(&ed, 0, sizeof(ed));
+        int erc = wubu_os_egress_check(&s->egress, &er, &ed);
+        if (erc != WUBU_OS_EGRESS_OK || !ed.allowed) {
+            os->stats.safety_egress_denied++;
+            os->stats.safety_denied++;
+            return WUBU_OS_EUNSAFE;
+        }
+    } else if (action == OS_SAFETY_ACTION_SHELL) {
+        if (call && call->target && call->target[0] != '\0') {
+            WuBuOSEgressRequest er;
+            memset(&er, 0, sizeof(er));
+            er.channel = WUBU_OS_EGRESS_CHANNEL_SHELL;
+            er.request_id = effect_id;
+            er.host = call->target;
+            er.port = call->target_port;
+            WuBuOSEgressDecision ed;
+            memset(&ed, 0, sizeof(ed));
+            int erc = wubu_os_egress_check(&s->egress, &er, &ed);
+            if (erc != WUBU_OS_EGRESS_OK || !ed.allowed) {
+                os->stats.safety_egress_denied++;
+                os->stats.safety_denied++;
+                return WUBU_OS_EUNSAFE;
+            }
+        } else if (args && args_len > 0u) {
+            WuBuOSEgressDecision ed;
+            memset(&ed, 0, sizeof(ed));
+            int erc = wubu_os_egress_check_command(
+                &s->egress, WUBU_OS_EGRESS_CHANNEL_SHELL, effect_id,
+                (const char *)args, &ed);
+            if (erc == WUBU_OS_EGRESS_OK &&
+                ed.reason != WUBU_OS_EGRESS_REASON_NO_DESTINATION &&
+                !ed.allowed) {
+                os->stats.safety_egress_denied++;
+                os->stats.safety_denied++;
+                return WUBU_OS_EUNSAFE;
+            }
+        }
+    }
+
+    os->stats.safety_allowed++;
+    return WUBU_OS_OK;
+}
+
+typedef struct {
+    WuBuOS *os;
+    const WuBuOSSyscall *call;
+    uint32_t action;
+    WuBuOSShellResult shell;
+    int action_rc;
+    bool shell_denied;
+} OsSafetyRelease;
+
+static WuBuOSEffectClass os_safety_outbox_classify(void *ctx, const char *sink,
+                                                   const char *payload,
+                                                   size_t payload_len)
+{
+    (void)ctx;
+    (void)sink;
+    (void)payload;
+    (void)payload_len;
+    return WUBU_OS_EFFECT_CLASS_IRREVERSIBLE;
+}
+
+static int os_safety_outbox_release(void *ctx, const WuBuOSEffectRecord *record)
+{
+    (void)record;
+    OsSafetyRelease *rel = (OsSafetyRelease *)ctx;
+    if (!rel || !rel->os || !rel->call) return -1;
+    if (rel->action == OS_SAFETY_ACTION_SHELL) {
+        if (os_safety_ensure_shell(rel->os->safety) != WUBU_OS_OK) {
+            rel->action_rc = WUBU_OS_EUNSAFE;
+            rel->shell_denied = true;
+            return -1;
+        }
+        int rc = wubu_os_shell_session_run(&rel->os->safety->shell,
+                                           rel->call->expr, &rel->shell);
+        if (rc != WUBU_OS_SHELL_OK || rel->shell.denied ||
+            rel->shell.escape_attempt) {
+            rel->action_rc = WUBU_OS_EUNSAFE;
+            rel->shell_denied = true;
+            return -1;
+        }
+        rel->action_rc = WUBU_OS_OK;
+    }
+    return 0;
+}
+
+static int os_safety_commit_effect(uint64_t effect_id,
+                                   const char *sink, const char *payload,
+                                   size_t payload_len, OsSafetyRelease *rel)
+{
+    WuBuOSEffectOutboxCfg ocfg;
+    wubu_os_effect_outbox_default_config(&ocfg);
+    ocfg.classify = os_safety_outbox_classify;
+    ocfg.max_effects = 1u;
+    ocfg.sync_on_write = false;
+    ocfg.log_path[0] = '\0';
+    ocfg.transaction_id = effect_id;
+    WuBuOSEffectOutbox outbox;
+    int irc = wubu_os_effect_outbox_init(&outbox, &ocfg);
+    if (irc != WUBU_OS_EFFECT_OUTBOX_OK) return WUBU_OS_EIO;
+    WuBuOSEffectClass cls = WUBU_OS_EFFECT_CLASS_IRREVERSIBLE;
+    irc = wubu_os_effect_outbox_submit(&outbox, effect_id, effect_id, sink,
+                                       payload, payload_len, &cls);
+    if (irc != WUBU_OS_EFFECT_OUTBOX_OK) {
+        (void)wubu_os_effect_outbox_abort(&outbox);
+        wubu_os_effect_outbox_destroy(&outbox);
+        return WUBU_OS_EUNSAFE;
+    }
+    int crc = wubu_os_effect_outbox_commit(&outbox,
+                                           os_safety_outbox_release, rel);
+    wubu_os_effect_outbox_destroy(&outbox);
+    if (crc != WUBU_OS_EFFECT_OUTBOX_OK) {
+        if (rel) rel->action_rc = WUBU_OS_EUNSAFE;
+        return WUBU_OS_EUNSAFE;
+    }
+    return WUBU_OS_OK;
+}
+
 void wubu_os_default_config(WuBuOSConfig *cfg)
 {
     if (!cfg) return;
@@ -115,6 +588,8 @@ void wubu_os_default_config(WuBuOSConfig *cfg)
     cfg->kv_journal               = false;
     cfg->kv_sync                  = false;
     cfg->kv_recover               = true;
+    cfg->safety_enabled           = true;
+    cfg->safety_work_dir[0]       = '\0';
 }
 
 int wubu_os_validate_config(const WuBuOSConfig *cfg)
@@ -147,6 +622,9 @@ int wubu_os_validate_config(const WuBuOSConfig *cfg)
         return WUBU_OS_EINVAL;
     }
     if (cfg->tool_max_expr_len == 0u || cfg->tool_max_expr_len > WUBU_RLVR_SYM_MAX_EXPR) {
+        return WUBU_OS_EINVAL;
+    }
+    if (!memchr(cfg->safety_work_dir, '\0', sizeof(cfg->safety_work_dir))) {
         return WUBU_OS_EINVAL;
     }
     if (!isfinite(cfg->max_dispatch_us) || cfg->max_dispatch_us < 0.0) return WUBU_OS_EINVAL;
@@ -235,6 +713,11 @@ int wubu_os_init(WuBuOS *os, const WuBuOSConfig *cfg)
     os->stats.kv_budget_bytes = (uint64_t)cfg->kv_budget_bytes;
     os->result_digest = 1469598103934665603ull;
     os->stats.result_digest = os->result_digest;
+    int src = os_safety_init(os);
+    if (src != WUBU_OS_OK) {
+        wubu_os_destroy(os);
+        return src;
+    }
     os->ready = true;
     return WUBU_OS_OK;
 }
@@ -258,6 +741,7 @@ void wubu_os_destroy(WuBuOS *os)
     os->scratch_v = NULL;
     os->scratch_page_k = NULL;
     os->scratch_page_v = NULL;
+    os_safety_destroy(os);
     os->free_count = 0u;
     os->slot_capacity = 0u;
     os->ready = false;
@@ -557,9 +1041,23 @@ static int os_exec_syscall(WuBuOS *os, const WuBuOSSyscall *call,
         return rc;
     }
     case WUBU_OS_SYSCALL_TOOL_EXEC: {
+        os->stats.tool_execs++;
+        uint64_t effect_id = 0u;
+        if (os->cfg.safety_enabled && os->safety) {
+            effect_id = os_safety_effect_id(os->safety, call);
+            int src = os_safety_precheck(
+                os, call, OS_SAFETY_ACTION_TOOL, OS_SAFETY_RESOURCE_LOCAL,
+                WUBU_OS_CAP_RIGHT_PROC_EXEC, call->expr, call->expr_len,
+                effect_id);
+            if (src != WUBU_OS_OK) {
+                os->stats.tool_rejected++;
+                res->rc = WUBU_OS_EUNSAFE;
+                return WUBU_OS_EUNSAFE;
+            }
+        }
+        (void)effect_id;
         WuBuOSToolResult tr;
         int rc = wubu_os_tool_eval(&os->cfg, call->expr, call->expr_len, &tr);
-        os->stats.tool_execs++;
         if (rc == WUBU_OS_OK && tr.valid) {
             os->stats.tool_accepted++;
             res->value = tr.value;
@@ -570,6 +1068,74 @@ static int os_exec_syscall(WuBuOS *os, const WuBuOSSyscall *call,
         }
         return rc;
     }
+    case WUBU_OS_SYSCALL_SHELL_EXEC: {
+        if (!call->expr || call->expr_len == 0u) {
+            res->rc = WUBU_OS_EUNSAFE;
+            return WUBU_OS_EUNSAFE;
+        }
+        uint64_t effect_id = 0u;
+        if (os->cfg.safety_enabled && os->safety) {
+            effect_id = os_safety_effect_id(os->safety, call);
+            int src = os_safety_precheck(
+                os, call, OS_SAFETY_ACTION_SHELL, OS_SAFETY_RESOURCE_SHELL,
+                WUBU_OS_CAP_RIGHT_PROC_EXEC, call->expr, call->expr_len,
+                effect_id);
+            if (src != WUBU_OS_OK) {
+                res->rc = WUBU_OS_EUNSAFE;
+                return WUBU_OS_EUNSAFE;
+            }
+        }
+        OsSafetyRelease rel;
+        memset(&rel, 0, sizeof(rel));
+        rel.os = os;
+        rel.call = call;
+        rel.action = OS_SAFETY_ACTION_SHELL;
+        rel.action_rc = WUBU_OS_EUNSAFE;
+        const char *sink = (call->target && call->target[0]) ? call->target
+                                                             : "shell";
+        int crc = os_safety_commit_effect(
+            effect_id, sink, call->expr, call->expr_len, &rel);
+        if (crc != WUBU_OS_OK) {
+            if (rel.shell_denied) os->stats.safety_shell_denied++;
+            if (os->cfg.safety_enabled) os->stats.safety_denied++;
+            res->rc = WUBU_OS_EUNSAFE;
+            return WUBU_OS_EUNSAFE;
+        }
+        res->value = (int64_t)rel.shell.exit_code;
+        res->rc = WUBU_OS_OK;
+        return WUBU_OS_OK;
+    }
+    case WUBU_OS_SYSCALL_EGRESS: {
+        uint64_t effect_id = 0u;
+        if (os->cfg.safety_enabled && os->safety) {
+            effect_id = os_safety_effect_id(os->safety, call);
+            int src = os_safety_precheck(
+                os, call, OS_SAFETY_ACTION_EGRESS, OS_SAFETY_RESOURCE_NET,
+                WUBU_OS_CAP_RIGHT_NET_CONNECT, call->expr, call->expr_len,
+                effect_id);
+            if (src != WUBU_OS_OK) {
+                res->rc = WUBU_OS_EUNSAFE;
+                return WUBU_OS_EUNSAFE;
+            }
+        }
+        OsSafetyRelease rel;
+        memset(&rel, 0, sizeof(rel));
+        rel.os = os;
+        rel.call = call;
+        rel.action = OS_SAFETY_ACTION_EGRESS;
+        rel.action_rc = WUBU_OS_OK;
+        int crc = os_safety_commit_effect(
+            effect_id, call->target ? call->target : "egress",
+            call->expr ? call->expr : "", call->expr_len, &rel);
+        if (crc != WUBU_OS_OK) {
+            if (os->cfg.safety_enabled) os->stats.safety_denied++;
+            res->rc = WUBU_OS_EUNSAFE;
+            return WUBU_OS_EUNSAFE;
+        }
+        res->value = 1;
+        res->rc = WUBU_OS_OK;
+        return WUBU_OS_OK;
+    }
     default:
         res->rc = WUBU_OS_EINVAL;
         return WUBU_OS_EINVAL;
@@ -579,7 +1145,7 @@ static int os_exec_syscall(WuBuOS *os, const WuBuOSSyscall *call,
 int wubu_os_submit(WuBuOS *os, const WuBuOSSyscall *call)
 {
     if (!os || !os->ready || !call) return WUBU_OS_EINVAL;
-    if (call->op > (uint32_t)WUBU_OS_SYSCALL_SCHED_YIELD) return WUBU_OS_EINVAL;
+    if (call->op > (uint32_t)WUBU_OS_SYSCALL_EGRESS) return WUBU_OS_EINVAL;
     if (os->free_count == 0u) {
         os->stats.queue_overflows++;
         return WUBU_OS_EBOUND;
@@ -669,6 +1235,89 @@ void wubu_os_stats(const WuBuOS *os, WuBuOSStats *out)
         out->min_worker_share = (double)mn / (double)out->syscalls_dispatched;
         out->fairness_skew = out->max_worker_share - out->min_worker_share;
     }
+}
+
+int wubu_os_safety_allow_egress(WuBuOS *os, const char *host, uint16_t port)
+{
+    if (!os || !os->safety || !os->safety->egress_ready || !host) {
+        return WUBU_OS_EINVAL;
+    }
+    int rc = wubu_os_egress_add_allow(&os->safety->egress, host, port);
+    return (rc == WUBU_OS_EGRESS_OK) ? WUBU_OS_OK : WUBU_OS_EINVAL;
+}
+
+int wubu_os_safety_register_untrusted(WuBuOS *os, const char *task_id,
+                                      const void *data, size_t len)
+{
+    if (!os || !os->safety || !os->cfg.safety_enabled) return WUBU_OS_EINVAL;
+    int rc = os_safety_ensure_taint(os->safety);
+    if (rc != WUBU_OS_OK) return WUBU_OS_EIO;
+    const char *tid = (task_id && task_id[0]) ? task_id : "core";
+    uint8_t digest[WUBU_OS_TAINT_LOG_HASH_BYTES];
+    rc = wubu_os_taint_register(&os->safety->taint, tid, data, len, digest);
+    return (rc == WUBU_OS_OK) ? WUBU_OS_OK : WUBU_OS_EINVAL;
+}
+
+int wubu_os_safety_review_effect(WuBuOS *os, const char *task_id,
+                                 const void *args, size_t len)
+{
+    if (!os || !os->safety || !os->cfg.safety_enabled) return WUBU_OS_EINVAL;
+    int rc = os_safety_ensure_taint(os->safety);
+    if (rc != WUBU_OS_OK) return WUBU_OS_EIO;
+    WuBuOSTaintEffect eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.task_id = (task_id && task_id[0]) ? task_id : "core";
+    eff.effect_id = "operator-review";
+    eff.effect_kind = OS_SAFETY_ACTION_TOOL;
+    eff.args = args;
+    eff.args_len = len;
+    rc = wubu_os_taint_review(&os->safety->taint, &eff);
+    return (rc == WUBU_OS_OK) ? WUBU_OS_OK : WUBU_OS_EINVAL;
+}
+
+int wubu_os_safety_revoke(WuBuOS *os, uint64_t task_id)
+{
+    if (!os || !os->safety || !os->safety->caps_ready) return WUBU_OS_EINVAL;
+    uint32_t revoked = 0u;
+    int rc = wubu_os_cap_revoke(&os->safety->caps, task_id, &revoked);
+    return (rc == WUBU_OS_CAP_DELEGATE_OK) ? WUBU_OS_OK : WUBU_OS_EINVAL;
+}
+
+int wubu_os_provenance_submit(WuBuOS *os, const char *note_id,
+                              const char *task_id, const char *content,
+                              const char *author, const char *source,
+                              const char *source_kind)
+{
+    if (!os || !os->safety || !os->safety->prov_ready ||
+        !note_id || !task_id || !content || !author || !source || !source_kind) {
+        return WUBU_OS_EINVAL;
+    }
+    WuBuOSNoteProvenanceSubmission sub;
+    memset(&sub, 0, sizeof(sub));
+    (void)snprintf(sub.note_id, sizeof(sub.note_id), "%s", note_id);
+    (void)snprintf(sub.task_id, sizeof(sub.task_id), "%s", task_id);
+    (void)snprintf(sub.content, sizeof(sub.content), "%s", content);
+    sub.content_len = strlen(sub.content);
+    (void)snprintf(sub.author, sizeof(sub.author), "%s", author);
+    (void)snprintf(sub.source, sizeof(sub.source), "%s", source);
+    (void)snprintf(sub.source_kind, sizeof(sub.source_kind), "%s", source_kind);
+    sub.origin_timestamp = 0u;
+    uint32_t index = 0u;
+    int rc = wubu_os_note_prov_submit(&os->safety->prov, &sub, &index);
+    return (rc == 0) ? WUBU_OS_OK : WUBU_OS_EINVAL;
+}
+
+int wubu_os_provenance_review(WuBuOS *os, const char *note_id,
+                              const char *reviewer)
+{
+    if (!os || !os->safety || !os->safety->prov_ready ||
+        !note_id || !reviewer || !reviewer[0]) {
+        return WUBU_OS_EINVAL;
+    }
+    int rc = wubu_os_note_prov_review(
+        &os->safety->prov, note_id, reviewer,
+        WUBU_OS_NOTE_PROV_DECISION_APPROVE, "independent review");
+    return (rc == 0) ? WUBU_OS_OK : WUBU_OS_EINVAL;
 }
 
 /* -------------------------------------------------------------------------

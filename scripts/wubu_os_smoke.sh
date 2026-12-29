@@ -194,3 +194,22 @@ then
 fi
 
 echo "wubuos tool rejection OK: ${#MALFORMED[@]} malformed expressions rejected, valid accepted"
+
+# Integrated core policy boundary: permission, taint, egress, provenance, shell.
+if ! "$BIN" --core-safety >"$WORK/core_safety.json" 2>"$WORK/core_safety.err"; then
+  cat "$WORK/core_safety.json" >&2 2>/dev/null || true
+  cat "$WORK/core_safety.err" >&2 2>/dev/null || true
+  echo "ERROR: wubuos core safety boundary failed" >&2
+  exit 1
+fi
+if ! python3 - "$WORK/core_safety.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if d.get("mode") != "core-safety" or d.get("ok") is not True:
+    print("FAIL: core safety boundary report invalid: %r" % (d,), file=sys.stderr)
+    sys.exit(1)
+PYEOF
+then
+  exit 1
+fi
+echo "wubuos core safety boundary OK: permission/taint/egress/provenance/shell"

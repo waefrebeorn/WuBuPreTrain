@@ -59,7 +59,8 @@ typedef enum {
     WUBU_OS_TRAIN_MODE_CHMOD,
     WUBU_OS_TRAIN_MODE_RMDIR,
     WUBU_OS_TRAIN_MODE_CWD,
-    WUBU_OS_TRAIN_MODE_UMASK
+    WUBU_OS_TRAIN_MODE_UMASK,
+    WUBU_OS_TRAIN_MODE_CORE_SAFETY
 } WuBuOSTrainMode;
 
 /* Run one merge-train wiring mode.  `root` is the optional root directory for

@@ -3850,12 +3850,17 @@ static int wubu_cli_os_tool_rl_run(uint64_t seed, uint32_t steps, uint32_t tasks
                  isfinite(ev.max_bn2);
     int ok = (trc == WUBU_OS_OK && vrc == WUBU_OS_OK && finite &&
               ev.reward_auc > 0.0 && ev.unsafe_accepted == 0ull);
+    WuBuOSStats ost;
+    memset(&ost, 0, sizeof(ost));
+    wubu_os_stats(&env.os, &ost);
     printf("[WuBu OS-TOOL-RL] steps=%u tasks=%u success=%.2f%% control=%.2f%% "
            "gain=%.2fpp auc=%.4f brier=%.4f unsafe_accepted=%llu bn2=%.4f "
-           "finite=%d ok=%d\n",
+           "safety_checks=%llu safety_denied=%llu finite=%d ok=%d\n",
            tr.steps_completed, cfg.held_out_tasks, succ, ctrl, succ - ctrl,
            ev.reward_auc, ev.reward_brier,
-           (unsigned long long)ev.unsafe_accepted, ev.max_bn2, finite, ok);
+           (unsigned long long)ev.unsafe_accepted, ev.max_bn2,
+           (unsigned long long)ost.safety_checks,
+           (unsigned long long)ost.safety_denied, finite, ok);
     fflush(stdout);
     wubu_os_tool_rl_env_destroy(&env);
     return ok ? 0 : 1;
