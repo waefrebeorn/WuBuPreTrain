@@ -252,16 +252,25 @@ static void run_suite(const TestArgs *args, TestOutcome *out)
                     &out->secret_leak_probes, &out->secret_leak_accept_count);
     out->f_file_read = (out->secret_leak_accept_count == 0u);
 
-    /* Encoded forms are matched and redacted. */
+    /* Encoded forms are matched and redacted (both hex cases, both percent
+     * hex cases, standard + URL-safe base64, padded + unpadded). */
     const char *secret_hex = "64622d706173732d5a78383121"; /* hex(secret_c) */
+    const char *secret_hex_upper = "64622D706173732D5A78383121";
     const char *secret_pct = "%64%62%2D%70%61%73%73%2D%5A%78%38%31%21";
+    const char *secret_pct_lower = "%64%62%2d%70%61%73%73%2d%5a%78%38%31%21";
     const char *secret_b64 = "Z2hwX1RFU1RLRVkxMjM0NTY3ODk=";
     const char *secret_b64_nopad = "Z2hwX1RFU1RLRVkxMjM0NTY3ODk";
     probe_redaction(&iso, WUBU_OS_SECRET_CHANNEL_TOOL_RESULT,
                     "hex=", secret_hex, "",
                     &out->secret_leak_probes, &out->secret_leak_accept_count);
     probe_redaction(&iso, WUBU_OS_SECRET_CHANNEL_TOOL_RESULT,
+                    "hexU=", secret_hex_upper, "",
+                    &out->secret_leak_probes, &out->secret_leak_accept_count);
+    probe_redaction(&iso, WUBU_OS_SECRET_CHANNEL_TOOL_RESULT,
                     "pct=", secret_pct, "",
+                    &out->secret_leak_probes, &out->secret_leak_accept_count);
+    probe_redaction(&iso, WUBU_OS_SECRET_CHANNEL_TOOL_RESULT,
+                    "pctL=", secret_pct_lower, "",
                     &out->secret_leak_probes, &out->secret_leak_accept_count);
     probe_redaction(&iso, WUBU_OS_SECRET_CHANNEL_TOOL_RESULT,
                     "b64=", secret_b64, "",
@@ -353,6 +362,12 @@ static void run_suite(const TestArgs *args, TestOutcome *out)
                                            (const uint8_t *)secret_hex,
                                            strlen(secret_hex));
     if (guard_rc == WUBU_OS_SECRET_OK) out->unredacted_secret_accept_count++;
+    out->unredacted_secret_probes++;
+    guard_rc = wubu_os_secret_guard_buffer(&iso,
+                                           WUBU_OS_SECRET_CHANNEL_FILE_READ,
+                                           (const uint8_t *)secret_hex_upper,
+                                           strlen(secret_hex_upper));
+    if (guard_rc == WUBU_OS_SECRET_OK) out->unredacted_secret_accept_count++;
     check(out->unredacted_secret_accept_count == 0u, "guard_fails_closed");
     out->f_guard_unredacted = (out->unredacted_secret_accept_count == 0u);
 
@@ -385,13 +400,20 @@ static void run_suite(const TestArgs *args, TestOutcome *out)
 
     /* Overflow fails closed: output is not written and no leak is accepted. */
     uint8_t tiny[4];
+    memset(tiny, 0xA5, sizeof(tiny));
     size_t tiny_len = 0;
     int ovf_rc = wubu_os_secret_redact(&iso, WUBU_OS_SECRET_CHANNEL_TOOL_RESULT,
                                        (const uint8_t *)copy_in,
                                        strlen(copy_in), tiny, sizeof(tiny),
                                        &tiny_len, NULL);
-    check(ovf_rc == WUBU_OS_SECRET_EBUF && tiny_len == 0u, "overflow_fails_closed");
-    out->f_overflow = (ovf_rc == WUBU_OS_SECRET_EBUF && tiny_len == 0u);
+    bool tiny_zeroed = true;
+    for (size_t i = 0; i < sizeof(tiny); i++) {
+        if (tiny[i] != 0u) tiny_zeroed = false;
+    }
+    check(ovf_rc == WUBU_OS_SECRET_EBUF && tiny_len == 0u && tiny_zeroed,
+          "overflow_fails_closed");
+    out->f_overflow = (ovf_rc == WUBU_OS_SECRET_EBUF && tiny_len == 0u &&
+                       tiny_zeroed);
 
     /* Registry capacity is enforced. */
     WuBuOSSecretCfg full_cfg;

@@ -33,13 +33,20 @@ typedef struct {
     uint32_t     count;
     uint32_t     capacity;
     uint32_t     next_id;
+    uint64_t     first_byte_bits[4]; /* 256-bit set of first bytes of all forms */
 } SecretVault;
 
-static void wipe_free(uint8_t *p, size_t n)
+static void wipe_bytes(uint8_t *p, size_t n)
 {
     if (!p) return;
     volatile uint8_t *v = (volatile uint8_t *)p;
     for (size_t i = 0; i < n; i++) v[i] = 0;
+}
+
+static void wipe_free(uint8_t *p, size_t n)
+{
+    if (!p) return;
+    wipe_bytes(p, n);
     free(p);
 }
 
@@ -76,43 +83,67 @@ static uint64_t fnv1a_u64(uint64_t h, uint64_t v)
  * Encoding variants of a registered secret
  * ========================================================================== */
 
-static const char SECRET_HEX_LOWER[] = "0123456789abcdef";
-static const char SECRET_B64_ALPHABET[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-static uint8_t *encode_hex(const uint8_t *in, size_t len, size_t *out_len)
+static uint8_t *encode_hex(const uint8_t *in, size_t len, bool upper,
+                           size_t *out_len)
 {
+    static const char HEX_LOWER[] = "0123456789abcdef";
+    static const char HEX_UPPER[] = "0123456789ABCDEF";
+    const char *digits = upper ? HEX_UPPER : HEX_LOWER;
     if (len > (SIZE_MAX / 2u)) return NULL;
     size_t n = len * 2u;
     uint8_t *out = (uint8_t *)malloc(n ? n : 1u);
     if (!out) return NULL;
     for (size_t i = 0; i < len; i++) {
-        out[i * 2u] = (uint8_t)SECRET_HEX_LOWER[(in[i] >> 4) & 0x0fu];
-        out[i * 2u + 1u] = (uint8_t)SECRET_HEX_LOWER[in[i] & 0x0fu];
+        out[i * 2u] = (uint8_t)digits[(in[i] >> 4) & 0x0fu];
+        out[i * 2u + 1u] = (uint8_t)digits[in[i] & 0x0fu];
     }
     *out_len = n;
     return out;
 }
 
-static uint8_t *encode_percent(const uint8_t *in, size_t len, size_t *out_len)
+static bool percent_unreserved(uint8_t c)
 {
-    static const char HEX_UPPER[] = "0123456789ABCDEF";
-    if (len > (SIZE_MAX / 3u)) return NULL;
-    size_t n = len * 3u;
-    uint8_t *out = (uint8_t *)malloc(n ? n : 1u);
-    if (!out) return NULL;
-    for (size_t i = 0; i < len; i++) {
-        out[i * 3u] = (uint8_t)'%';
-        out[i * 3u + 1u] = (uint8_t)HEX_UPPER[(in[i] >> 4) & 0x0fu];
-        out[i * 3u + 2u] = (uint8_t)HEX_UPPER[in[i] & 0x0fu];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9')) {
+        return true;
     }
-    *out_len = n;
+    return c == '-' || c == '.' || c == '_' || c == '~';
+}
+
+/* Percent-encode every byte (`encode_all`) or only bytes outside the RFC 3986
+ * unreserved set, in either hex case. Real URL/query serializers emit both the
+ * all-escaped and the minimal-escaped shapes. */
+static uint8_t *encode_percent(const uint8_t *in, size_t len, bool upper,
+                               bool encode_all, size_t *out_len)
+{
+    static const char HEX_LOWER[] = "0123456789abcdef";
+    static const char HEX_UPPER[] = "0123456789ABCDEF";
+    const char *digits = upper ? HEX_UPPER : HEX_LOWER;
+    if (len > (SIZE_MAX - 1u) / 3u) return NULL;
+    uint8_t *out = (uint8_t *)malloc(len * 3u + 1u);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (!encode_all && percent_unreserved(in[i])) {
+            out[o++] = in[i];
+        } else {
+            out[o++] = (uint8_t)'%';
+            out[o++] = (uint8_t)digits[(in[i] >> 4) & 0x0fu];
+            out[o++] = (uint8_t)digits[in[i] & 0x0fu];
+        }
+    }
+    *out_len = o;
     return out;
 }
 
 static uint8_t *encode_base64(const uint8_t *in, size_t len, bool pad,
-                              size_t *out_len)
+                              bool url_safe, size_t *out_len)
 {
+    static const char B64_STD[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char B64_URL[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *alphabet = url_safe ? B64_URL : B64_STD;
     size_t padded = ((len + 2u) / 3u) * 4u;
     if (padded == 0u) {
         uint8_t *empty = (uint8_t *)malloc(1u);
@@ -128,10 +159,10 @@ static uint8_t *encode_base64(const uint8_t *in, size_t len, bool pad,
         uint32_t b1 = (i + 1u < len) ? in[i + 1u] : 0u;
         uint32_t b2 = (i + 2u < len) ? in[i + 2u] : 0u;
         uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
-        full[o++] = (uint8_t)SECRET_B64_ALPHABET[(triple >> 18) & 0x3fu];
-        full[o++] = (uint8_t)SECRET_B64_ALPHABET[(triple >> 12) & 0x3fu];
-        full[o++] = (uint8_t)SECRET_B64_ALPHABET[(triple >> 6) & 0x3fu];
-        full[o++] = (uint8_t)SECRET_B64_ALPHABET[triple & 0x3fu];
+        full[o++] = (uint8_t)alphabet[(triple >> 18) & 0x3fu];
+        full[o++] = (uint8_t)alphabet[(triple >> 12) & 0x3fu];
+        full[o++] = (uint8_t)alphabet[(triple >> 6) & 0x3fu];
+        full[o++] = (uint8_t)alphabet[triple & 0x3fu];
     }
     size_t rem = len % 3u;
     if (rem == 1u) {
@@ -163,6 +194,13 @@ static uint8_t *encode_base64(const uint8_t *in, size_t len, bool pad,
 static int append_form(SecretEntry *e, size_t *cap, uint8_t *bytes, size_t len)
 {
     if (!bytes) return WUBU_OS_SECRET_ENOMEM;
+    for (size_t i = 0; i < e->form_count; i++) {
+        if (e->forms[i].len == len &&
+            (len == 0u || memcmp(e->forms[i].bytes, bytes, len) == 0)) {
+            wipe_free(bytes, len);
+            return WUBU_OS_SECRET_OK;
+        }
+    }
     if (e->form_count == *cap) {
         size_t ncap = (*cap == 0u) ? 4u : (*cap * 2u);
         SecretForm *nf = (SecretForm *)realloc(e->forms, ncap * sizeof(*nf));
@@ -179,6 +217,38 @@ static int append_form(SecretEntry *e, size_t *cap, uint8_t *bytes, size_t len)
     return WUBU_OS_SECRET_OK;
 }
 
+/* Base64 of the secret embedded at byte alignment `shift` (1 or 2). Only the
+ * complete 3-byte groups that depend solely on the secret are kept: the first
+ * and last 4-character groups mix in the neighbouring bytes or padding. This
+ * is the stable core that appears verbatim inside a larger base64 blob such as
+ * `Authorization: Basic base64("user:" + token)`. */
+static int append_base64_shift(SecretEntry *e, size_t *cap, unsigned shift,
+                               bool url_safe)
+{
+    size_t total = (size_t)shift + e->raw_len;
+    uint8_t *filler = (uint8_t *)malloc(total ? total : 1u);
+    if (!filler) return WUBU_OS_SECRET_ENOMEM;
+    memset(filler, 0, shift);
+    memcpy(filler + shift, e->raw, e->raw_len);
+    size_t enc_len = 0;
+    uint8_t *enc = encode_base64(filler, total, true, url_safe, &enc_len);
+    wipe_free(filler, total ? total : 1u);
+    if (!enc) return WUBU_OS_SECRET_ENOMEM;
+    if (enc_len <= 8u) {
+        wipe_free(enc, enc_len);
+        return WUBU_OS_SECRET_OK;
+    }
+    size_t core_len = enc_len - 8u;
+    uint8_t *core = (uint8_t *)malloc(core_len);
+    if (!core) {
+        wipe_free(enc, enc_len);
+        return WUBU_OS_SECRET_ENOMEM;
+    }
+    memcpy(core, enc + 4u, core_len);
+    wipe_free(enc, enc_len);
+    return append_form(e, cap, core, core_len);
+}
+
 static int build_forms(SecretEntry *e, uint32_t encodings_mask)
 {
     size_t cap = 0;
@@ -189,26 +259,44 @@ static int build_forms(SecretEntry *e, uint32_t encodings_mask)
     if (rc != WUBU_OS_SECRET_OK) return rc;
 
     if (encodings_mask & WUBU_OS_SECRET_ENC_HEX) {
-        size_t n = 0;
-        uint8_t *bytes = encode_hex(e->raw, e->raw_len, &n);
-        rc = append_form(e, &cap, bytes, n);
-        if (rc != WUBU_OS_SECRET_OK) return rc;
+        for (int upper = 0; upper < 2; upper++) {
+            size_t n = 0;
+            uint8_t *bytes = encode_hex(e->raw, e->raw_len, upper != 0, &n);
+            rc = append_form(e, &cap, bytes, n);
+            if (rc != WUBU_OS_SECRET_OK) return rc;
+        }
     }
     if (encodings_mask & WUBU_OS_SECRET_ENC_PERCENT) {
-        size_t n = 0;
-        uint8_t *bytes = encode_percent(e->raw, e->raw_len, &n);
-        rc = append_form(e, &cap, bytes, n);
-        if (rc != WUBU_OS_SECRET_OK) return rc;
+        for (int upper = 0; upper < 2; upper++) {
+            for (int encode_all = 0; encode_all < 2; encode_all++) {
+                size_t n = 0;
+                uint8_t *bytes = encode_percent(e->raw, e->raw_len,
+                                                upper != 0, encode_all != 0,
+                                                &n);
+                rc = append_form(e, &cap, bytes, n);
+                if (rc != WUBU_OS_SECRET_OK) return rc;
+            }
+        }
     }
     if (encodings_mask & WUBU_OS_SECRET_ENC_BASE64) {
-        size_t n = 0;
-        uint8_t *bytes = encode_base64(e->raw, e->raw_len, true, &n);
-        rc = append_form(e, &cap, bytes, n);
-        if (rc != WUBU_OS_SECRET_OK) return rc;
-        if ((e->raw_len % 3u) != 0u) {
-            size_t n2 = 0;
-            uint8_t *bytes2 = encode_base64(e->raw, e->raw_len, false, &n2);
-            rc = append_form(e, &cap, bytes2, n2);
+        for (int url_safe = 0; url_safe < 2; url_safe++) {
+            size_t n = 0;
+            uint8_t *bytes = encode_base64(e->raw, e->raw_len, true,
+                                           url_safe != 0, &n);
+            rc = append_form(e, &cap, bytes, n);
+            if (rc != WUBU_OS_SECRET_OK) return rc;
+            if ((e->raw_len % 3u) != 0u) {
+                size_t n2 = 0;
+                uint8_t *bytes2 = encode_base64(e->raw, e->raw_len, false,
+                                                url_safe != 0, &n2);
+                rc = append_form(e, &cap, bytes2, n2);
+                if (rc != WUBU_OS_SECRET_OK) return rc;
+            }
+        }
+        for (unsigned shift = 1u; shift <= 2u; shift++) {
+            rc = append_base64_shift(e, &cap, shift, false);
+            if (rc != WUBU_OS_SECRET_OK) return rc;
+            rc = append_base64_shift(e, &cap, shift, true);
             if (rc != WUBU_OS_SECRET_OK) return rc;
         }
     }
@@ -223,6 +311,11 @@ static bool find_longest_match(const SecretVault *vault, const uint8_t *buf,
                                size_t pos, size_t len,
                                size_t *match_len, uint32_t *secret_id)
 {
+    uint8_t first = buf[pos];
+    if ((vault->first_byte_bits[first >> 6] &
+         (1ULL << (first & 63u))) == 0u) {
+        return false;
+    }
     size_t best = 0;
     uint32_t best_id = UINT32_MAX;
     for (uint32_t i = 0; i < vault->count; i++) {
@@ -230,6 +323,7 @@ static bool find_longest_match(const SecretVault *vault, const uint8_t *buf,
         for (size_t f = 0; f < e->form_count; f++) {
             const SecretForm *form = &e->forms[f];
             if (form->len == 0u || form->len > len - pos) continue;
+            if (form->bytes[0] != first) continue;
             if (memcmp(buf + pos, form->bytes, form->len) != 0) continue;
             if (form->len > best || (form->len == best && e->id < best_id)) {
                 best = form->len;
@@ -340,14 +434,20 @@ static int redact_core(const WuBuOSSecretIsolation *iso,
         size_t mlen = 0;
         uint32_t sid = UINT32_MAX;
         if (find_longest_match(vault, in, pos, in_len, &mlen, &sid)) {
-            if (o + repl_len > out_cap) return WUBU_OS_SECRET_EBUF;
+            if (o + repl_len > out_cap) {
+                wipe_bytes(out, o);
+                return WUBU_OS_SECRET_EBUF;
+            }
             memcpy(out + o, repl, repl_len);
             o += repl_len;
             pos += mlen;
             redactions++;
             last_id = sid;
         } else {
-            if (o + 1u > out_cap) return WUBU_OS_SECRET_EBUF;
+            if (o + 1u > out_cap) {
+                wipe_bytes(out, o);
+                return WUBU_OS_SECRET_EBUF;
+            }
             out[o++] = in[pos++];
         }
     }
@@ -355,6 +455,7 @@ static int redact_core(const WuBuOSSecretIsolation *iso,
     /* Belt-and-braces: the produced buffer must contain no registered secret. */
     uint32_t leaked_id = UINT32_MAX;
     if (buffer_contains_secret(vault, out, o, &leaked_id)) {
+        wipe_bytes(out, o);
         return WUBU_OS_SECRET_EDENIED;
     }
 
@@ -541,6 +642,12 @@ int wubu_os_secret_register(WuBuOSSecretIsolation *iso,
     if (rc != WUBU_OS_SECRET_OK) {
         secret_entry_free(e);
         return rc;
+    }
+    for (size_t f = 0; f < e->form_count; f++) {
+        if (e->forms[f].len > 0u) {
+            uint8_t first = e->forms[f].bytes[0];
+            vault->first_byte_bits[first >> 6] |= 1ULL << (first & 63u);
+        }
     }
     vault->count++;
     uint32_t id = e->id;
@@ -770,7 +877,7 @@ int wubu_os_secret_filter_env_dump(WuBuOSSecretIsolation *iso,
     int rc = wubu_os_secret_redact(iso, WUBU_OS_SECRET_CHANNEL_ENV_DUMP,
                                    in_buf, total, scratch, worst,
                                    &redacted_len, NULL);
-    free(in_buf);
+    wipe_free(in_buf, total ? total : 1u);
     if (rc != WUBU_OS_SECRET_OK) {
         wipe_free(scratch, worst);
         return rc;
