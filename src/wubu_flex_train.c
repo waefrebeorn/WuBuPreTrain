@@ -137,11 +137,20 @@ static double flex_dot_avx512(const double *a, const double *b, size_t n) {
 
 __attribute__((target("avx2")))
 static double flex_scaled_sq_sum_avx2(const double *x, size_t n, double m) {
-    __m256d vm = _mm256_set1_pd(m);
+    double inv_m = 1.0 / m;
+    if (!isfinite(inv_m) || inv_m == 0.0) {
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double t = x[i] / m;
+            sum += t * t;
+        }
+        return sum;
+    }
+    __m256d vm = _mm256_set1_pd(inv_m);
     __m256d acc = _mm256_setzero_pd();
     size_t i = 0;
     for (; i + 4 <= n; i += 4) {
-        __m256d v = _mm256_div_pd(_mm256_loadu_pd(x + i), vm);
+        __m256d v = _mm256_mul_pd(_mm256_loadu_pd(x + i), vm);
         acc = _mm256_add_pd(acc, _mm256_mul_pd(v, v));
     }
     double lanes[4];
@@ -156,11 +165,20 @@ static double flex_scaled_sq_sum_avx2(const double *x, size_t n, double m) {
 
 __attribute__((target("avx512f")))
 static double flex_scaled_sq_sum_avx512(const double *x, size_t n, double m) {
-    __m512d vm = _mm512_set1_pd(m);
+    double inv_m = 1.0 / m;
+    if (!isfinite(inv_m) || inv_m == 0.0) {
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double t = x[i] / m;
+            sum += t * t;
+        }
+        return sum;
+    }
+    __m512d vm = _mm512_set1_pd(inv_m);
     __m512d acc = _mm512_setzero_pd();
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
-        __m512d v = _mm512_div_pd(_mm512_loadu_pd(x + i), vm);
+        __m512d v = _mm512_mul_pd(_mm512_loadu_pd(x + i), vm);
         acc = _mm512_add_pd(acc, _mm512_mul_pd(v, v));
     }
     double lanes[8];
@@ -179,14 +197,30 @@ __attribute__((target("avx2")))
 static void flex_scaled_reduce_avx2(const double *u, const double *v, size_t d,
                                     double m, double *out_u, double *out_v,
                                     double *out_d) {
-    __m256d vm = _mm256_set1_pd(m);
+    double inv_m = 1.0 / m;
+    if (!isfinite(inv_m) || inv_m == 0.0) {
+        double su = 0.0, sv = 0.0, sd = 0.0;
+        for (size_t i = 0; i < d; ++i) {
+            double x = u[i] / m;
+            double y = v[i] / m;
+            double t = x - y;
+            su += x * x;
+            sv += y * y;
+            sd += t * t;
+        }
+        *out_u = su;
+        *out_v = sv;
+        *out_d = sd;
+        return;
+    }
+    __m256d vm = _mm256_set1_pd(inv_m);
     __m256d au = _mm256_setzero_pd();
     __m256d av = _mm256_setzero_pd();
     __m256d ad = _mm256_setzero_pd();
     size_t i = 0;
     for (; i + 4 <= d; i += 4) {
-        __m256d x = _mm256_div_pd(_mm256_loadu_pd(u + i), vm);
-        __m256d y = _mm256_div_pd(_mm256_loadu_pd(v + i), vm);
+        __m256d x = _mm256_mul_pd(_mm256_loadu_pd(u + i), vm);
+        __m256d y = _mm256_mul_pd(_mm256_loadu_pd(v + i), vm);
         __m256d df = _mm256_sub_pd(x, y);
         au = _mm256_add_pd(au, _mm256_mul_pd(x, x));
         av = _mm256_add_pd(av, _mm256_mul_pd(y, y));
@@ -216,14 +250,30 @@ __attribute__((target("avx512f")))
 static void flex_scaled_reduce_avx512(const double *u, const double *v, size_t d,
                                       double m, double *out_u, double *out_v,
                                       double *out_d) {
-    __m512d vm = _mm512_set1_pd(m);
+    double inv_m = 1.0 / m;
+    if (!isfinite(inv_m) || inv_m == 0.0) {
+        double su = 0.0, sv = 0.0, sd = 0.0;
+        for (size_t i = 0; i < d; ++i) {
+            double x = u[i] / m;
+            double y = v[i] / m;
+            double t = x - y;
+            su += x * x;
+            sv += y * y;
+            sd += t * t;
+        }
+        *out_u = su;
+        *out_v = sv;
+        *out_d = sd;
+        return;
+    }
+    __m512d vm = _mm512_set1_pd(inv_m);
     __m512d au = _mm512_setzero_pd();
     __m512d av = _mm512_setzero_pd();
     __m512d ad = _mm512_setzero_pd();
     size_t i = 0;
     for (; i + 8 <= d; i += 8) {
-        __m512d x = _mm512_div_pd(_mm512_loadu_pd(u + i), vm);
-        __m512d y = _mm512_div_pd(_mm512_loadu_pd(v + i), vm);
+        __m512d x = _mm512_mul_pd(_mm512_loadu_pd(u + i), vm);
+        __m512d y = _mm512_mul_pd(_mm512_loadu_pd(v + i), vm);
         __m512d df = _mm512_sub_pd(x, y);
         au = _mm512_add_pd(au, _mm512_mul_pd(x, x));
         av = _mm512_add_pd(av, _mm512_mul_pd(y, y));
@@ -274,6 +324,168 @@ static void flex_scale_avx512(double *x, size_t d, double scale) {
     for (; i < d; ++i) x[i] *= scale;
 }
 
+/* Single-pass squared norm plus absmax: one sweep computes both sum(x^2) and
+ * max|x| so callers can skip the separate absmax pre-pass. The absmax lets
+ * callers detect a possible overflow and redo the sum with scaling. */
+__attribute__((target("avx2")))
+static double flex_sq_norm_avx2(const double *x, size_t n, double *out_max) {
+    __m256d acc = _mm256_setzero_pd();
+    __m256d vmax = _mm256_setzero_pd();
+    const __m256d signmask = _mm256_set1_pd(-0.0);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256d v = _mm256_loadu_pd(x + i);
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(v, v));
+        vmax = _mm256_max_pd(vmax, _mm256_andnot_pd(signmask, v));
+    }
+    double lanes[4], mx_lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    _mm256_storeu_pd(mx_lanes, vmax);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    double mx = mx_lanes[0] > mx_lanes[1] ? mx_lanes[0] : mx_lanes[1];
+    double mx2 = mx_lanes[2] > mx_lanes[3] ? mx_lanes[2] : mx_lanes[3];
+    if (mx2 > mx) mx = mx2;
+    for (; i < n; ++i) {
+        double v = x[i];
+        double a = fabs(v);
+        if (a > mx) mx = a;
+        sum += v * v;
+    }
+    if (out_max) *out_max = mx;
+    return sum;
+}
+
+__attribute__((target("avx512f")))
+static double flex_sq_norm_avx512(const double *x, size_t n, double *out_max) {
+    __m512d acc = _mm512_setzero_pd();
+    __m512d vmax = _mm512_setzero_pd();
+    const __m512i signmask = _mm512_set1_epi64((long long)0x7FFFFFFFFFFFFFFFLL);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512d v = _mm512_loadu_pd(x + i);
+        acc = _mm512_add_pd(acc, _mm512_mul_pd(v, v));
+        vmax = _mm512_max_pd(vmax, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(v), signmask)));
+    }
+    double lanes[8], mx_lanes[8];
+    _mm512_storeu_pd(lanes, acc);
+    _mm512_storeu_pd(mx_lanes, vmax);
+    double sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+               + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+    double mx = 0.0;
+    for (size_t l = 0; l < 8; ++l) {
+        if (mx_lanes[l] > mx) mx = mx_lanes[l];
+    }
+    for (; i < n; ++i) {
+        double v = x[i];
+        double a = fabs(v);
+        if (a > mx) mx = a;
+        sum += v * v;
+    }
+    if (out_max) *out_max = mx;
+    return sum;
+}
+
+/* One pass over both operands: sum(u^2), sum(v^2), sum((u-v)^2), max|.|. */
+__attribute__((target("avx2")))
+static void flex_pair_sq_reduce_avx2(const double *u, const double *v, size_t d,
+                                     double *out_u, double *out_v,
+                                     double *out_d, double *out_max) {
+    __m256d au = _mm256_setzero_pd();
+    __m256d av = _mm256_setzero_pd();
+    __m256d ad = _mm256_setzero_pd();
+    __m256d vmax = _mm256_setzero_pd();
+    const __m256d signmask = _mm256_set1_pd(-0.0);
+    size_t i = 0;
+    for (; i + 4 <= d; i += 4) {
+        __m256d x = _mm256_loadu_pd(u + i);
+        __m256d y = _mm256_loadu_pd(v + i);
+        __m256d df = _mm256_sub_pd(x, y);
+        au = _mm256_add_pd(au, _mm256_mul_pd(x, x));
+        av = _mm256_add_pd(av, _mm256_mul_pd(y, y));
+        ad = _mm256_add_pd(ad, _mm256_mul_pd(df, df));
+        vmax = _mm256_max_pd(vmax, _mm256_andnot_pd(signmask, x));
+        vmax = _mm256_max_pd(vmax, _mm256_andnot_pd(signmask, y));
+    }
+    double lu[4], lv[4], ld[4], lm[4];
+    _mm256_storeu_pd(lu, au);
+    _mm256_storeu_pd(lv, av);
+    _mm256_storeu_pd(ld, ad);
+    _mm256_storeu_pd(lm, vmax);
+    double su = (lu[0] + lu[1]) + (lu[2] + lu[3]);
+    double sv = (lv[0] + lv[1]) + (lv[2] + lv[3]);
+    double sd = (ld[0] + ld[1]) + (ld[2] + ld[3]);
+    double mx = lm[0] > lm[1] ? lm[0] : lm[1];
+    double mx2 = lm[2] > lm[3] ? lm[2] : lm[3];
+    if (mx2 > mx) mx = mx2;
+    for (; i < d; ++i) {
+        double x = u[i];
+        double y = v[i];
+        double t = x - y;
+        double ax = fabs(x), ay = fabs(y);
+        if (ax > mx) mx = ax;
+        if (ay > mx) mx = ay;
+        su += x * x;
+        sv += y * y;
+        sd += t * t;
+    }
+    *out_u = su;
+    *out_v = sv;
+    *out_d = sd;
+    if (out_max) *out_max = mx;
+}
+
+__attribute__((target("avx512f")))
+static void flex_pair_sq_reduce_avx512(const double *u, const double *v, size_t d,
+                                       double *out_u, double *out_v,
+                                       double *out_d, double *out_max) {
+    __m512d au = _mm512_setzero_pd();
+    __m512d av = _mm512_setzero_pd();
+    __m512d ad = _mm512_setzero_pd();
+    __m512d vmax = _mm512_setzero_pd();
+    const __m512i signmask = _mm512_set1_epi64((long long)0x7FFFFFFFFFFFFFFFLL);
+    size_t i = 0;
+    for (; i + 8 <= d; i += 8) {
+        __m512d x = _mm512_loadu_pd(u + i);
+        __m512d y = _mm512_loadu_pd(v + i);
+        __m512d df = _mm512_sub_pd(x, y);
+        au = _mm512_add_pd(au, _mm512_mul_pd(x, x));
+        av = _mm512_add_pd(av, _mm512_mul_pd(y, y));
+        ad = _mm512_add_pd(ad, _mm512_mul_pd(df, df));
+        vmax = _mm512_max_pd(vmax, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), signmask)));
+        vmax = _mm512_max_pd(vmax, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(y), signmask)));
+    }
+    double lu[8], lv[8], ld[8], lm[8];
+    _mm512_storeu_pd(lu, au);
+    _mm512_storeu_pd(lv, av);
+    _mm512_storeu_pd(ld, ad);
+    _mm512_storeu_pd(lm, vmax);
+    double su = ((lu[0] + lu[1]) + (lu[2] + lu[3]))
+              + ((lu[4] + lu[5]) + (lu[6] + lu[7]));
+    double sv = ((lv[0] + lv[1]) + (lv[2] + lv[3]))
+              + ((lv[4] + lv[5]) + (lv[6] + lv[7]));
+    double sd = ((ld[0] + ld[1]) + (ld[2] + ld[3]))
+              + ((ld[4] + ld[5]) + (ld[6] + ld[7]));
+    double mx = 0.0;
+    for (size_t l = 0; l < 8; ++l) {
+        if (lm[l] > mx) mx = lm[l];
+    }
+    for (; i < d; ++i) {
+        double x = u[i];
+        double y = v[i];
+        double t = x - y;
+        double ax = fabs(x), ay = fabs(y);
+        if (ax > mx) mx = ax;
+        if (ay > mx) mx = ay;
+        su += x * x;
+        sv += y * y;
+        sd += t * t;
+    }
+    *out_u = su;
+    *out_v = sv;
+    *out_d = sd;
+    if (out_max) *out_max = mx;
+}
+
 #endif /* WUBU_FLEX_X86_SIMD */
 
 static double flex_dot_dispatch(const double *a, const double *b, size_t n) {
@@ -287,6 +499,65 @@ static double flex_dot_dispatch(const double *a, const double *b, size_t n) {
     double acc = 0.0;
     for (size_t i = 0; i < n; ++i) acc += a[i] * b[i];
     return acc;
+}
+
+/* Single-pass squared norm plus absmax. The direct sum is exact unless it
+ * overflows; callers compare the returned absmax against the overflow bound
+ * and fall back to the scaled path (flex_scaled_sq_sum) when needed. */
+static double flex_sq_norm(const double *x, size_t n, double *out_max) {
+#if WUBU_FLEX_X86_SIMD
+    if (n >= 32) {
+        int level = flex_isa_level();
+        if (level == kFlexIsaAvx512) return flex_sq_norm_avx512(x, n, out_max);
+        if (level == kFlexIsaAvx2) return flex_sq_norm_avx2(x, n, out_max);
+    }
+#endif
+    double sum = 0.0;
+    double mx = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double v = x[i];
+        double a = fabs(v);
+        if (a > mx) mx = a;
+        sum += v * v;
+    }
+    if (out_max) *out_max = mx;
+    return sum;
+}
+
+/* Fused single-pass reduction for the Poincare distance. */
+static void flex_pair_sq_reduce(const double *u, const double *v, size_t d,
+                                double *out_u, double *out_v, double *out_d,
+                                double *out_max) {
+#if WUBU_FLEX_X86_SIMD
+    if (d >= 32) {
+        int level = flex_isa_level();
+        if (level == kFlexIsaAvx512) {
+            flex_pair_sq_reduce_avx512(u, v, d, out_u, out_v, out_d, out_max);
+            return;
+        }
+        if (level == kFlexIsaAvx2) {
+            flex_pair_sq_reduce_avx2(u, v, d, out_u, out_v, out_d, out_max);
+            return;
+        }
+    }
+#endif
+    double su = 0.0, sv = 0.0, sd = 0.0;
+    double mx = 0.0;
+    for (size_t i = 0; i < d; ++i) {
+        double x = u[i];
+        double y = v[i];
+        double t = x - y;
+        double ax = fabs(x), ay = fabs(y);
+        if (ax > mx) mx = ax;
+        if (ay > mx) mx = ay;
+        su += x * x;
+        sv += y * y;
+        sd += t * t;
+    }
+    *out_u = su;
+    *out_v = sv;
+    *out_d = sd;
+    if (out_max) *out_max = mx;
 }
 
 static void flex_scaled_reduce(const double *u, const double *v, size_t d,
@@ -339,8 +610,7 @@ static void flex_scale_array(double *x, size_t d, double scale) {
 /* Squared norm of the unit-scaled vector; *out_scale receives the factor that
  * was divided out so callers can project or rescale without intermediate
  * overflow at extreme scales. Non-finite components yield a zero sum. */
-static double flex_scaled_sq_sum(const double *x, size_t n, double *out_scale) {
-    double m = flex_absmax(x, n);
+static double flex_scaled_sq_sum(const double *x, size_t n, double *out_scale) {    double m = flex_absmax(x, n);
     if (out_scale) *out_scale = m;
     if (!(m > 0.0) || !isfinite(m)) return 0.0;
     double sum = 0.0;
@@ -957,17 +1227,26 @@ static int flex_ball_project_status(double c, double *x, size_t d,
         if (out_saturated) *out_saturated = 1;
         return recovered ? kFlexErrNonFinite : kFlexOk;
     }
+    /* Single-pass norm; the direct sum of squares is used whenever it cannot
+     * overflow, otherwise redo it with the overflow-safe scaled reduction. */
     double m = 0.0;
-    double sum = flex_scaled_sq_sum(x, d, &m);
-    if (!(m > 0.0) || !(sum > 0.0)) {
+    double norm_sq = flex_sq_norm(x, d, &m);
+    if (!(m > 0.0) || !(norm_sq > 0.0)) {
         return recovered ? kFlexErrNonFinite : kFlexOk;
     }
-    /* Scale-invariant comparison: only rescale when ||x||^2 > limit. */
-    double scale = sqrt(limit / sum) / m;
-    if (!isfinite(scale)) {
-        return recovered ? kFlexErrNonFinite : kFlexOk;
+    if (!isfinite(norm_sq) || m > 1e150) {
+        double sum = flex_scaled_sq_sum(x, d, &m);
+        if (!(m > 0.0) || !(sum > 0.0)) {
+            return recovered ? kFlexErrNonFinite : kFlexOk;
+        }
+        double lim = sqrt(DBL_MAX / sum);
+        norm_sq = (m > lim) ? DBL_MAX : sum * m * m;
     }
-    if (scale < 1.0) {
+    if (norm_sq > limit) {
+        double scale = sqrt(limit / norm_sq);
+        if (!isfinite(scale)) {
+            return recovered ? kFlexErrNonFinite : kFlexOk;
+        }
         flex_scale_array(x, d, scale);
         if (out_saturated) *out_saturated = 1;
     }
@@ -1007,29 +1286,33 @@ double wubu_flex_poincare_dist(double c, const double *u, const double *v, size_
     if (!isfinite(c) || !(c > 0.0)) {
         return flex_euclidean_dist(u, v, d);
     }
-    double m = 0.0;
-    for (size_t i = 0; i < d; ++i) {
-        double au = fabs(u[i]);
-        double av = fabs(v[i]);
-        if (au > m) m = au;
-        if (av > m) m = av;
-    }
+    /* One fused pass over both operands; fall back to the scaled reduction
+     * only when the direct sum of squares is at risk of overflowing. */
+    double m = 0.0, su = 0.0, sv = 0.0, sd = 0.0;
+    flex_pair_sq_reduce(u, v, d, &su, &sv, &sd, &m);
     if (!(m > 0.0)) return 0.0;
-    double su = 0.0, sv = 0.0, sd = 0.0;
-    flex_scaled_reduce(u, v, d, m, &su, &sv, &sd);
-    double cm = c * m;
-    double cuu = isfinite(cm) ? cm * m * su : INFINITY;
-    double cvv = isfinite(cm) ? cm * m * sv : INFINITY;
-    double au = 1.0 - cuu;
-    double av = 1.0 - cvv;
+    double csu, csv, csd;
+    if (isfinite(su) && isfinite(sv) && isfinite(sd) && m <= 1e150) {
+        csu = c * su;
+        csv = c * sv;
+        csd = c * sd;
+    } else {
+        flex_scaled_reduce(u, v, d, m, &su, &sv, &sd);
+        double cm = isfinite(c * m) ? c * m : INFINITY;
+        double scale2 = isfinite(cm) ? cm * m : INFINITY;
+        csu = scale2 * su;
+        csv = scale2 * sv;
+        csd = scale2 * sd;
+    }
+    double au = 1.0 - csu;
+    double av = 1.0 - csv;
     if (!(au > DBL_EPSILON)) au = DBL_EPSILON;
     if (!(av > DBL_EPSILON)) av = DBL_EPSILON;
     double den = au * av;
     if (!(den > DBL_MIN)) den = DBL_MIN;
     double alpha_m1 = 0.0;
-    double cm2 = isfinite(cm) ? cm * m : INFINITY;
-    if (isfinite(cm2)) {
-        alpha_m1 = 2.0 * cm2 * sd / den;
+    if (isfinite(csd)) {
+        alpha_m1 = 2.0 * csd / den;
     } else {
         alpha_m1 = DBL_MAX / 8.0;
     }
@@ -3351,9 +3634,11 @@ int wubu_grpo_kl_divergence(const double *p, const double *p_ref, size_t n,
 }
 
 /* Stable log-ratio KL: takes unnormalised log-probabilities for the current
- * policy and the reference policy, normalises the current log-probs with a
- * max-shift softmax (no underflow), and evaluates sum_i p_i (log p_i - log q_i).
- * Never squares or exponentiates the ratio, so extreme logits stay finite. */
+ * policy and the reference policy, normalises BOTH with a max-shift softmax
+ * (no underflow), and evaluates sum_i p_i (log p_i - log q_i). Because the
+ * reference is renormalised, the result is invariant to additive shifts in
+ * either argument and equals the KL of the softmax distributions. Never
+ * squares or exponentiates the ratio, so extreme logits stay finite. */
 int wubu_grpo_kl_log_ratio(const double *log_p, const double *log_p_ref,
                            size_t n, double *out_kl) {
     if (!log_p || !log_p_ref || !out_kl || n == 0) return kFlexErrArgs;
@@ -3364,22 +3649,30 @@ int wubu_grpo_kl_log_ratio(const double *log_p, const double *log_p_ref,
         }
     }
     double mx = log_p[0];
+    double mxr = log_p_ref[0];
     for (size_t i = 1; i < n; ++i) {
         if (log_p[i] > mx) mx = log_p[i];
+        if (log_p_ref[i] > mxr) mxr = log_p_ref[i];
     }
     double z = 0.0;
+    double zr = 0.0;
     for (size_t i = 0; i < n; ++i) {
         double e = exp(log_p[i] - mx);
         if (!isfinite(e)) return kFlexErrNumeric;
         z += e;
+        double er = exp(log_p_ref[i] - mxr);
+        if (!isfinite(er)) return kFlexErrNumeric;
+        zr += er;
     }
     if (!(z > 0.0) || !isfinite(z)) return kFlexErrNumeric;
+    if (!(zr > 0.0) || !isfinite(zr)) return kFlexErrNumeric;
     double log_z = mx + log(z);
+    double log_zr = mxr + log(zr);
     double kl = 0.0;
     for (size_t i = 0; i < n; ++i) {
         double p = exp(log_p[i] - log_z);
         if (!(p > 0.0) || !isfinite(p)) continue;
-        double diff = (log_p[i] - log_z) - log_p_ref[i];
+        double diff = (log_p[i] - log_z) - (log_p_ref[i] - log_zr);
         if (!isfinite(diff)) diff = diff > 0.0 ? 1024.0 : -1024.0;
         if (diff > 1024.0) diff = 1024.0;
         if (diff < -1024.0) diff = -1024.0;
@@ -4652,6 +4945,37 @@ int wubu_grpo_self_test(uint64_t seed, size_t *out_failures) {
         !isfinite(kl_log) || kl_log < 0.0) {
         failures++;
     }
+    /* The log-ratio KL must match the softmax KL oracle of both arguments and
+     * stay invariant to additive shifts in the logits. */
+    {
+        double shifted_p[16], shifted_q[16];
+        double pp[16], qq[16], pp_sum = 0.0, qq_sum = 0.0;
+        double max_p = lp[0], max_q = lq[0];
+        for (size_t i = 1; i < 16; ++i) {
+            if (lp[i] > max_p) max_p = lp[i];
+            if (lq[i] > max_q) max_q = lq[i];
+        }
+        for (size_t i = 0; i < 16; ++i) {
+            pp[i] = exp(lp[i] - max_p);
+            qq[i] = exp(lq[i] - max_q);
+            pp_sum += pp[i];
+            qq_sum += qq[i];
+            shifted_p[i] = lp[i] + 37.5;
+            shifted_q[i] = lq[i] - 12.25;
+        }
+        for (size_t i = 0; i < 16; ++i) {
+            pp[i] /= pp_sum;
+            qq[i] /= qq_sum;
+        }
+        double kl_soft = 0.0, kl_shift = 0.0;
+        if (wubu_grpo_kl_divergence_reference(pp, qq, 16, &kl_soft) != kFlexOk ||
+            wubu_grpo_kl_log_ratio(shifted_p, shifted_q, 16, &kl_shift) != kFlexOk) {
+            failures++;
+        } else {
+            if (fabs(kl_log - kl_soft) / (fabs(kl_soft) + 1e-12) > 1e-4) failures++;
+            if (fabs(kl_log - kl_shift) / (fabs(kl_log) + 1e-12) > 1e-9) failures++;
+        }
+    }
     double cur = 0.0;
     for (size_t step = 0; step < 10000; ++step) {
         double frac = (double)step / 10000.0;
@@ -4745,6 +5069,163 @@ int wubu_grpo_self_test(uint64_t seed, size_t *out_failures) {
         wubu_grpo_policy_destroy(&twin);
     }
     wubu_grpo_policy_destroy(&pol);
+    /* 5k-step high-LR saturation sweep: the ball projection guard keeps
+     * max_bn2 below 0.95 with a finite loss on every iteration. */
+    WuBuGrpoPolicyCfg hcfg;
+    wubu_grpo_policy_default_cfg(&hcfg);
+    hcfg.n_prompts = 4;
+    hcfg.n_values = 4;
+    hcfg.d_state = 8;
+    hcfg.c = 0.25;
+    hcfg.ball_radius_sq = 0.72;
+    hcfg.logit_scale = 2.0;
+    hcfg.init_std = 0.2;
+    WuBuGrpoPolicy hpol;
+    if (wubu_grpo_policy_init(&hpol, &hcfg, 31337u) != kFlexOk) {
+        failures++;
+    } else {
+        WuBuGrpoStageCfg hstage;
+        wubu_grpo_stage_default_cfg(&hstage);
+        hstage.group_size = 4;
+        hstage.ppo_epochs = 1;
+        hstage.lr = 25.0;
+        hstage.kl_coef = 0.01;
+        hstage.grad_clip = 50.0;
+        hstage.max_norm_sq = 0.72;
+        WuBuGrpoStats hs;
+        double worst_bn2 = 0.0;
+        int sweep_ok = 1;
+        for (size_t step = 0; step < 5000; ++step) {
+            if (wubu_grpo_update(&hpol, prompts, hcfg.n_prompts, &rcfg,
+                                 &hstage, NULL, NULL, &hs) != kFlexOk) {
+                sweep_ok = 0;
+                break;
+            }
+            if (!hs.finite || !isfinite(hs.loss)) {
+                sweep_ok = 0;
+                break;
+            }
+            if (hs.max_bn2 > worst_bn2) worst_bn2 = hs.max_bn2;
+        }
+        if (!sweep_ok || worst_bn2 > 0.95) failures++;
+        wubu_grpo_policy_destroy(&hpol);
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* Deterministic batched-rollout check: a multi-worker pthread rollout must
+ * reproduce the synchronous single-worker rollout bit-for-bit, honour the
+ * token-mask clamp, and expose finite entropy telemetry. */
+int wubu_grpo_rollout_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    WuBuGrpoPolicyCfg pcfg;
+    wubu_grpo_policy_default_cfg(&pcfg);
+    pcfg.n_prompts = 8;
+    pcfg.n_values = 4;
+    pcfg.d_state = 8;
+    pcfg.c = 0.25;
+    pcfg.ball_radius_sq = 0.72;
+    pcfg.logit_scale = 4.0;
+    pcfg.init_std = 0.1;
+    WuBuGrpoPolicy pol_sync, pol_batch;
+    if (wubu_grpo_policy_init(&pol_sync, &pcfg, seed ? seed : 9001u) != kFlexOk ||
+        wubu_grpo_policy_init(&pol_batch, &pcfg, seed ? seed : 9001u) != kFlexOk) {
+        wubu_grpo_policy_destroy(&pol_sync);
+        wubu_grpo_policy_destroy(&pol_batch);
+        if (out_failures) *out_failures = 1;
+        return kFlexErrAlloc;
+    }
+    WuBuRewardCfg rcfg;
+    wubu_reward_default_cfg(&rcfg);
+    rcfg.n_values = pcfg.n_values;
+    WuBuRlPrompt prompts[8];
+    for (size_t q = 0; q < pcfg.n_prompts; ++q) {
+        prompts[q].left = (uint32_t)(q % pcfg.n_values);
+        prompts[q].right = (uint32_t)((q * 3u + 1u) % pcfg.n_values);
+        prompts[q].op = (q & 1u) ? WUBU_REWARD_OP_SUB : WUBU_REWARD_OP_ADD;
+        prompts[q].target = wubu_reward_reference_value(&prompts[q],
+                                                         pcfg.n_values);
+    }
+    WuBuGrpoRolloutCfg c1;
+    wubu_grpo_rollout_default_cfg(&c1);
+    c1.group_size = 4;
+    c1.n_workers = 1;
+    WuBuGrpoRolloutCfg c4 = c1;
+    c4.n_workers = 4;
+    WuBuGrpoRolloutBatch b1, b4;
+    memset(&b1, 0, sizeof(b1));
+    memset(&b4, 0, sizeof(b4));
+    int rc1 = wubu_grpo_rollout_batch(&pol_sync, prompts, pcfg.n_prompts, &rcfg,
+                                      &c1, &b1);
+    int rc4 = wubu_grpo_rollout_batch(&pol_batch, prompts, pcfg.n_prompts, &rcfg,
+                                      &c4, &b4);
+    if (rc1 != kFlexOk || rc4 != kFlexOk) {
+        failures++;
+    } else {
+        if (b1.total != b4.total || b1.total != pcfg.n_prompts * c1.group_size) {
+            failures++;
+        }
+        for (size_t i = 0; i < b1.total; ++i) {
+            if (b1.actions[i] != b4.actions[i]) failures++;
+            if (b1.rewards[i] != b4.rewards[i]) failures++;
+            if (b1.old_logp[i] != b4.old_logp[i]) failures++;
+            if (b1.token_mask[i] != b4.token_mask[i]) failures++;
+        }
+        if (fabs(b1.mean_entropy - b4.mean_entropy) > 1e-12) failures++;
+        if (fabs(b1.mean_reward - b4.mean_reward) > 1e-12) failures++;
+        if (fabs(b1.max_bn2 - b4.max_bn2) > 1e-12) failures++;
+        if (!b1.finite || !b4.finite || !isfinite(b1.mean_entropy) ||
+            b1.mean_entropy < 0.0) {
+            failures++;
+        }
+        double ent_avg = 0.0;
+        for (size_t q = 0; q < pcfg.n_prompts; ++q) {
+            ent_avg += wubu_grpo_prompt_entropy(&pol_sync, prompts, q);
+        }
+        ent_avg /= (double)pcfg.n_prompts;
+        if (fabs(ent_avg - b1.mean_entropy) > 1e-9) failures++;
+    }
+    wubu_grpo_rollout_destroy(&b1);
+    wubu_grpo_rollout_destroy(&b4);
+    /* Token-mask clamp: negative, NaN, Inf and >1 entries are sanitised. */
+    const double raw_mask[8] = {0.0, -1.0, NAN, 0.25, 2.0, 0.5, INFINITY, 1.0};
+    const double want_mask[8] = {0.0, 0.0, 0.0, 0.25, 1.0, 0.5, 0.0, 1.0};
+    WuBuGrpoPolicyCfg mcfg = pcfg;
+    mcfg.n_prompts = 2;
+    WuBuGrpoPolicy pol_mask;
+    if (wubu_grpo_policy_init(&pol_mask, &mcfg, 77u) != kFlexOk) {
+        failures++;
+    } else {
+        WuBuGrpoRolloutCfg cm = c4;
+        cm.group_size = 4;
+        cm.token_mask = raw_mask;
+        WuBuGrpoRolloutBatch bm;
+        memset(&bm, 0, sizeof(bm));
+        if (wubu_grpo_rollout_batch(&pol_mask, prompts, 2, &rcfg, &cm, &bm) !=
+            kFlexOk) {
+            failures++;
+        } else {
+            for (size_t i = 0; i < 8; ++i) {
+                if (bm.token_mask[i] != want_mask[i]) failures++;
+            }
+            if (!bm.finite) failures++;
+        }
+        wubu_grpo_rollout_destroy(&bm);
+        wubu_grpo_policy_destroy(&pol_mask);
+    }
+    /* Boundary shapes return deterministic argument errors. */
+    WuBuGrpoRolloutBatch bad;
+    memset(&bad, 0, sizeof(bad));
+    if (wubu_grpo_rollout_batch(NULL, prompts, pcfg.n_prompts, &rcfg, &c1,
+                                &bad) == kFlexOk) failures++;
+    if (wubu_grpo_rollout_batch(&pol_sync, prompts, pcfg.n_prompts + 1, &rcfg,
+                                &c1, &bad) == kFlexOk) failures++;
+    if (wubu_grpo_rollout_batch(&pol_sync, prompts, pcfg.n_prompts, &rcfg, &c1,
+                                NULL) == kFlexOk) failures++;
+    wubu_grpo_policy_destroy(&pol_sync);
+    wubu_grpo_policy_destroy(&pol_batch);
     if (out_failures) *out_failures = failures;
     return failures == 0 ? kFlexOk : kFlexErrNumeric;
 }
@@ -6551,6 +7032,15 @@ int wubu_flex_train_self_test(uint64_t seed, size_t *out_failures) {
     if (wubu_mla_fuzz_smoke(seed, 512, &part) != kFlexOk) total += part ? part : 1;
     if (wubu_mtp_fuzz_smoke(seed, 512, &part) != kFlexOk) total += part ? part : 1;
     if (wubu_grpo_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_grpo_rollout_self_test(seed, &part) != kFlexOk) {
+        total += part ? part : 1;
+    }
+    for (size_t s = 0; s < 3; ++s) {
+        uint64_t derived = seed + 0x9E3779B97F4A7C15ULL * (uint64_t)(s + 1u);
+        if (wubu_grpo_self_test(derived, &part) != kFlexOk) {
+            total += part ? part : 1;
+        }
+    }
     if (wubu_grpo_fuzz_smoke(seed, 256, &part) != kFlexOk) total += part ? part : 1;
     if (wubu_reward_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
     if (wubu_sft_fuzz_smoke(seed, 256, &part) != kFlexOk) total += part ? part : 1;

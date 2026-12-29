@@ -946,6 +946,7 @@ static int wubu_pick_mirostat(const double *adj, const double *probs, uint32_t v
                               uint32_t *out_token, uint32_t *out_candidates)
 {
     WuBuMirostatState local;
+    memset(&local, 0, sizeof(local));
     WuBuMirostatState *st = mirostat;
     if (!st) {
         wubu_mirostat_init(&local, cfg);
@@ -6077,10 +6078,30 @@ const char *wubu_flex_mode_name(WuBuFlexMode mode)
     }
 }
 
+int wubu_flex_infer_selftest(uint64_t seed, uint32_t iterations);
+
+/* Run the deterministic fuzz/boundary oracle corpus once per process from the
+ * engine entry point.  Without this hook the oracles only exist as dormant
+ * symbols and the regular test gate would never exercise them.  The corpus is
+ * pure and allocation-bounded, so a single pass costs milliseconds. */
+static int wubu_flex_selfcheck(void)
+{
+    static int state = 0;
+    static int result = WUBU_FLEX_OK;
+    if (state == 0) {
+        state = 1;
+        result = wubu_flex_infer_selftest(20261226ULL, 4u);
+    }
+    return result;
+}
+
 int wubu_flex_engine_init(WuBuFlexEngine *engine, const WuBuFlexModel *model)
 {
     if (!engine || !model) {
         return -1;
+    }
+    if (wubu_flex_selfcheck() != WUBU_FLEX_OK) {
+        return WUBU_FLEX_ERR_STATE;
     }
     memset(engine, 0, sizeof(*engine));
     engine->model = *model;
@@ -6925,6 +6946,971 @@ static int wubu_test_tool_oracle(void)
     return 1;
 }
 
+/* ---- Explicit boundary-shaped acceptance suite ---------------------------
+ * The fuzz oracles above prove distributional contracts; this suite pins the
+ * untested edge shapes called out by the sampling, speculative, diffusion,
+ * search and grammar gaps: empty rows, singleton vocabularies, unaligned and
+ * non-multiple-of-width sizes, capacity limits and adversarial non-finite
+ * logits.  Every case checks for a deterministic error code or a finite
+ * in-range token, never a crash or an undefined value. */
+
+typedef struct {
+    uint32_t vocab;
+    uint32_t pick;
+    int nan;
+} WuBuTestSeqCtx;
+
+static void wubu_test_seq_logits(void *ctx, const uint32_t *seq, uint32_t len,
+                                 float *logits_out)
+{
+    (void)seq;
+    (void)len;
+    const WuBuTestSeqCtx *c = (const WuBuTestSeqCtx *)ctx;
+    for (uint32_t v = 0; v < c->vocab; v++) {
+        if (c->nan) {
+            logits_out[v] = NAN;
+        } else if (c->pick == UINT32_MAX) {
+            logits_out[v] = 0.5f;
+        } else {
+            logits_out[v] = (v == c->pick) ? 1.5f : 0.25f;
+        }
+    }
+}
+
+static void wubu_test_diff_nan_fn(const uint32_t *grid, uint32_t n_pos,
+                                  uint32_t step, uint32_t steps, void *ctx,
+                                  float *logits_out)
+{
+    (void)grid;
+    (void)step;
+    (void)steps;
+    uint32_t vocab = *(const uint32_t *)ctx;
+    for (uint32_t p = 0; p < n_pos; p++) {
+        for (uint32_t v = 0; v < vocab; v++) {
+            logits_out[(size_t)p * vocab + v] = NAN;
+        }
+    }
+}
+
+static void wubu_test_flow_nan_fn(const float *x, uint32_t n, float t,
+                                  void *ctx, float *v_out)
+{
+    (void)x;
+    (void)t;
+    (void)ctx;
+    for (uint32_t i = 0; i < n; i++) {
+        v_out[i] = NAN;
+    }
+}
+
+static float wubu_test_mcts_reward_ok(const uint32_t *actions, uint32_t depth,
+                                      void *ctx)
+{
+    (void)ctx;
+    float score = 0.0f;
+    for (uint32_t i = 0; i < depth; i++) {
+        score += (actions[i] == 0u) ? 1.0f : 0.25f;
+    }
+    return score;
+}
+
+static float wubu_test_mcts_reward_nan(const uint32_t *actions, uint32_t depth,
+                                       void *ctx)
+{
+    (void)actions;
+    (void)depth;
+    (void)ctx;
+    return NAN;
+}
+
+static int wubu_test_boundary_softmax(void)
+{
+    float probs[65];
+    float logits[65];
+    memset(logits, 0, sizeof(logits));
+    if (wubu_softmax(NULL, 4u, 1.0f, probs) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_softmax(logits, 4u, 1.0f, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_softmax(logits, 0u, 1.0f, probs) != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_softmax(logits, 4u, 0.0f, probs) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_softmax(logits, 4u, -1.0f, probs) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_softmax(logits, 4u, NAN, probs) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_softmax(logits, 4u, INFINITY, probs) != WUBU_FLEX_ERR_ARG) return 0;
+
+    logits[0] = 2.5f;
+    if (wubu_softmax(logits, 1u, 0.5f, probs) != WUBU_FLEX_OK || probs[0] != 1.0f) {
+        return 0;
+    }
+
+    logits[0] = NAN;
+    logits[1] = INFINITY;
+    logits[2] = -INFINITY;
+    if (wubu_softmax(logits, 3u, 1.0f, probs) != WUBU_FLEX_ERR_FINITE) return 0;
+
+    logits[0] = 0.0f;
+    logits[1] = NAN;
+    logits[2] = 1.0f;
+    if (wubu_softmax(logits, 3u, 1.0f, probs) != WUBU_FLEX_OK) return 0;
+    if (probs[1] != 0.0f) return 0;
+    if (fabs((double)probs[0] + (double)probs[2] - 1.0) > 1.0e-6) return 0;
+
+    static const uint32_t lens[5] = {3u, 7u, 63u, 64u, 65u};
+    for (uint32_t li = 0; li < 5u; li++) {
+        uint32_t n = lens[li];
+        for (uint32_t i = 0; i < n; i++) {
+            logits[i] = (float)((int)(i % 11u) - 5) * 0.25f;
+        }
+        if (wubu_softmax(logits, n, 0.7f, probs) != WUBU_FLEX_OK) return 0;
+        double sum = 0.0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (!(probs[i] >= 0.0f) || !wubu_finite_f32(probs[i])) return 0;
+            sum += (double)probs[i];
+        }
+        if (fabs(sum - 1.0) > 1.0e-5) return 0;
+    }
+
+    logits[0] = 0.0f;
+    logits[1] = 1.0f;
+    if (wubu_softmax(logits, 2u, 1.0e-12f, probs) != WUBU_FLEX_OK) return 0;
+    if (!(probs[1] > probs[0])) return 0;
+    return 1;
+}
+
+static int wubu_test_boundary_sampler_cfg(void)
+{
+    wubu_sampler_config_default(NULL);
+    WuBuSamplerConfig cfg;
+    memset(&cfg, 0xA5, sizeof(cfg));
+    wubu_sampler_config_default(&cfg);
+    if (!wubu_finite_f32(cfg.temperature) || !(cfg.temperature > 0.0f)) return 0;
+    if (cfg.top_k == 0u) return 0;
+    if (!(cfg.top_p > 0.0f && cfg.top_p <= 1.0f)) return 0;
+    if (cfg.repetition_penalty != 1.0f) return 0;
+
+    wubu_mirostat_init(NULL, &cfg);
+    WuBuMirostatState st;
+    wubu_mirostat_init(&st, NULL);
+    wubu_mirostat_init(&st, &cfg);
+    if (st.tau != (double)cfg.mirostat_tau) return 0;
+    if (!wubu_finite_f64(st.eta) || !(st.eta > 0.0)) return 0;
+    if (st.mu != 2.0 * st.tau || st.steps != 0u) return 0;
+
+    WuBuSamplerConfig bad = cfg;
+    bad.mirostat_tau = NAN;
+    bad.mirostat_eta = -1.0f;
+    wubu_mirostat_init(&st, &bad);
+    if (st.tau != 0.0 || st.eta != 1.0 || !wubu_finite_f64(st.mu)) return 0;
+
+    bad.mirostat_tau = -5.0f;
+    bad.mirostat_eta = INFINITY;
+    wubu_mirostat_init(&st, &bad);
+    if (st.tau != 0.0 || st.eta != 1.0) return 0;
+    return 1;
+}
+
+static int wubu_test_boundary_sample_logits(uint64_t seed)
+{
+    WuBuSamplerConfig cfg;
+    wubu_sampler_config_default(&cfg);
+    cfg.kind = WUBU_SAMPLE_STOCHASTIC;
+    cfg.temperature = 1.0f;
+    float logits[65];
+    uint8_t mask[65];
+    uint32_t tok = UINT32_MAX;
+    WuBuSampleInfo info;
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, seed);
+
+    memset(logits, 0, sizeof(logits));
+    memset(mask, 0, sizeof(mask));
+    if (wubu_sample_logits(NULL, 4u, &cfg, NULL, 0u, NULL, &rng, NULL, &tok, NULL)
+        != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_sample_logits(logits, 0u, &cfg, NULL, 0u, NULL, &rng, NULL, &tok, NULL)
+        != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_sample_logits(logits, 4u, NULL, NULL, 0u, NULL, &rng, NULL, &tok, NULL)
+        != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_sample_logits(logits, 4u, &cfg, NULL, 0u, NULL, NULL, NULL, &tok, NULL)
+        != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_sample_logits(logits, 4u, &cfg, NULL, 0u, NULL, &rng, NULL, NULL, NULL)
+        != WUBU_FLEX_ERR_ARG) return 0;
+
+    if (wubu_sample_logits(logits, 4u, &cfg, NULL, 0u, NULL, &rng, mask, &tok, NULL)
+        != WUBU_FLEX_ERR_MASKED) return 0;
+
+    for (uint32_t i = 0; i < 4u; i++) {
+        logits[i] = NAN;
+    }
+    if (wubu_sample_logits(logits, 4u, &cfg, NULL, 0u, NULL, &rng, NULL, &tok, NULL)
+        != WUBU_FLEX_ERR_FINITE) return 0;
+
+    logits[0] = 0.1f;
+    logits[1] = 2.5f;
+    logits[2] = -3.0f;
+    logits[3] = 1.0f;
+    WuBuSamplerConfig zero_t = cfg;
+    zero_t.temperature = 0.0f;
+    WuBuFlexRng r0;
+    WuBuFlexRng r1;
+    wubu_flex_rng_seed(&r0, seed);
+    wubu_flex_rng_seed(&r1, seed + 7u);
+    uint32_t t0 = 0u;
+    uint32_t t1 = 0u;
+    WuBuSampleInfo i0;
+    WuBuSampleInfo i1;
+    if (wubu_sample_logits(logits, 4u, &zero_t, NULL, 0u, NULL, &r0, NULL, &t0, &i0)
+        != WUBU_FLEX_OK) return 0;
+    if (wubu_sample_logits(logits, 4u, &zero_t, NULL, 0u, NULL, &r1, NULL, &t1, &i1)
+        != WUBU_FLEX_OK) return 0;
+    if (t0 != 1u || t1 != 1u || i0.greedy != 1u || i1.greedy != 1u) return 0;
+
+    logits[0] = 1.0f;
+    mask[0] = 1u;
+    WuBuFlexRng rs;
+    wubu_flex_rng_seed(&rs, seed);
+    if (wubu_sample_logits(logits, 1u, &cfg, NULL, 0u, NULL, &rs, mask, &tok, &info)
+        != WUBU_FLEX_OK) return 0;
+    if (tok != 0u || info.prob != 1.0f) return 0;
+
+    static const uint32_t lens[6] = {3u, 7u, 13u, 63u, 64u, 65u};
+    for (uint32_t li = 0; li < 6u; li++) {
+        uint32_t n = lens[li];
+        uint64_t s = seed ^ ((uint64_t)n * 0x9E3779B97F4A7C15ULL);
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t r = wubu_splitmix64(&s);
+            logits[i] = (float)((int32_t)(r % 1601u) - 800) * 0.01f;
+        }
+        uint32_t first = UINT32_MAX;
+        for (uint32_t run = 0; run < 100u; run++) {
+            WuBuFlexRng rr;
+            wubu_flex_rng_seed(&rr, seed ^ (uint64_t)n);
+            WuBuMirostatState st;
+            wubu_mirostat_init(&st, &cfg);
+            uint32_t t = UINT32_MAX;
+            if (wubu_sample_logits(logits, n, &cfg, NULL, 0u, &st, &rr, NULL, &t, NULL)
+                != WUBU_FLEX_OK) return 0;
+            if (t >= n) return 0;
+            if (run == 0u) first = t;
+            else if (t != first) return 0;
+        }
+    }
+
+    uint64_t seeds[2] = {seed, seed ^ 0xA5A5ULL};
+    uint32_t batch[2] = {UINT32_MAX, UINT32_MAX};
+    float two_rows[2u * 16u];
+    uint32_t two_vocab = 16u;
+    for (uint32_t i = 0; i < 2u * two_vocab; i++) {
+        two_rows[i] = (float)((int)(i % 9u) - 4) * 0.3f;
+    }
+    if (wubu_sample_logits_batch(two_rows, 0u, two_vocab, &cfg, NULL, 0u, NULL,
+                                 seeds, NULL, batch, NULL) != WUBU_FLEX_ERR_EMPTY) {
+        return 0;
+    }
+    if (wubu_sample_logits_batch(two_rows, 2u, two_vocab, &cfg, NULL, 0u, NULL,
+                                 seeds, NULL, batch, NULL) != WUBU_FLEX_OK) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < 2u; i++) {
+        WuBuFlexRng rr;
+        wubu_flex_rng_seed(&rr, seeds[i]);
+        WuBuMirostatState st;
+        wubu_mirostat_init(&st, &cfg);
+        uint32_t expect = UINT32_MAX;
+        if (wubu_sample_logits(two_rows + (size_t)i * two_vocab, two_vocab,
+                               &cfg, NULL, 0u, &st, &rr, NULL, &expect, NULL)
+            != WUBU_FLEX_OK) return 0;
+        if (expect != batch[i]) return 0;
+    }
+    return 1;
+}
+
+static int wubu_test_boundary_adversarial(uint64_t seed)
+{
+    const uint32_t vocab = 17u;
+    float logits[vocab];
+    uint8_t mask[vocab];
+    WuBuSamplerConfig cfg;
+    wubu_sampler_config_default(&cfg);
+    cfg.top_k = 5u;
+    cfg.top_p = 0.9f;
+    cfg.min_p = 0.02f;
+    cfg.typical_p = 0.95f;
+    cfg.temperature = 0.8f;
+    uint64_t s = seed ^ 0xAD7765721A75EULL;
+    for (uint32_t trial = 0; trial < 10000u; trial++) {
+        uint32_t pattern = (uint32_t)(wubu_splitmix64(&s) % 8u);
+        for (uint32_t i = 0; i < vocab; i++) {
+            uint64_t r = wubu_splitmix64(&s);
+            int32_t base = (int32_t)(r % 4001u) - 2000;
+            float v = (float)base * 0.01f;
+            if (pattern == 0u && (i % 3u) == 0u) v = NAN;
+            else if (pattern == 1u && (i % 5u) == 0u) v = INFINITY;
+            else if (pattern == 2u && (i % 5u) == 0u) v = -INFINITY;
+            else if (pattern == 3u) v = NAN;
+            else if (pattern == 4u) v = (i == 0u) ? 1.0f : -FLT_MAX;
+            else if (pattern == 5u) v = (i == 0u) ? 1.0f : 0.0f;
+            logits[i] = v;
+        }
+        for (uint32_t i = 0; i < vocab; i++) {
+            mask[i] = (uint8_t)((pattern == 6u) ? 0u :
+                                (((i + trial) % 4u) != 0u ? 1u : 0u));
+        }
+        WuBuSamplerConfig c = cfg;
+        c.kind = (trial % 3u == 0u) ? WUBU_SAMPLE_MIROSTAT :
+                 ((trial % 3u == 1u) ? WUBU_SAMPLE_STOCHASTIC : WUBU_SAMPLE_GREEDY);
+        WuBuFlexRng rng;
+        wubu_flex_rng_seed(&rng, s ^ (uint64_t)trial);
+        WuBuMirostatState st;
+        wubu_mirostat_init(&st, &c);
+        WuBuSampleInfo info;
+        memset(&info, 0, sizeof(info));
+        uint32_t tok = UINT32_MAX;
+        int rc = wubu_sample_logits(logits, vocab, &c, NULL, 0u, &st, &rng,
+                                    mask, &tok, &info);
+        if (pattern == 6u) {
+            if (rc != WUBU_FLEX_ERR_MASKED) return 0;
+        } else if (pattern == 3u) {
+            if (rc != WUBU_FLEX_ERR_FINITE) return 0;
+        } else {
+            if (rc != WUBU_FLEX_OK) return 0;
+            if (tok >= vocab || mask[tok] == 0u) return 0;
+            if (!wubu_finite_f32(info.prob) ||
+                !wubu_finite_f32(info.surprise_bits) ||
+                !wubu_finite_f32(info.entropy_bits)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int wubu_test_boundary_spec(void)
+{
+    const uint32_t vocab = 4u;
+    const uint32_t n_draft = 2u;
+    float q[2u * 4u];
+    float p[3u * 4u];
+    for (uint32_t i = 0; i < 2u * 4u; i++) {
+        q[i] = 0.25f + (float)(i % 3u) * 0.05f;
+    }
+    for (uint32_t i = 0; i < 3u * 4u; i++) {
+        p[i] = 0.2f + (float)(i % 5u) * 0.04f;
+    }
+    uint32_t out[8];
+    uint32_t cnt = UINT32_MAX;
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 1234u);
+    if (wubu_speculative_verify(NULL, p, n_draft, vocab, &rng, out, 8u, &cnt, NULL)
+        != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_speculative_verify(q, p, 0u, vocab, &rng, out, 8u, &cnt, NULL)
+        != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_speculative_verify(q, p, n_draft, 0u, &rng, out, 8u, &cnt, NULL)
+        != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_speculative_verify(q, p, n_draft, vocab, &rng, out, 2u, &cnt, NULL)
+        != WUBU_FLEX_ERR_CAPACITY) return 0;
+
+    float nan_q[8];
+    memcpy(nan_q, q, sizeof(q));
+    nan_q[0] = NAN;
+    if (wubu_speculative_verify(nan_q, p, 1u, vocab, &rng, out, 8u, &cnt, NULL)
+        != WUBU_FLEX_ERR_FINITE) return 0;
+    float zero_p[16];
+    memset(zero_p, 0, sizeof(zero_p));
+    if (wubu_speculative_verify(q, zero_p, 1u, vocab, &rng, out, 8u, &cnt, NULL)
+        != WUBU_FLEX_ERR_FINITE) return 0;
+
+    float q1[2] = {1.0f, 1.0f};
+    float p1[3] = {1.0f, 1.0f, 1.0f};
+    WuBuFlexRng r1;
+    wubu_flex_rng_seed(&r1, 7u);
+    if (wubu_speculative_verify(q1, p1, 1u, 1u, &r1, out, 2u, &cnt, NULL)
+        != WUBU_FLEX_OK) return 0;
+    if (cnt != 2u || out[0] != 0u || out[1] != 0u) return 0;
+
+    uint32_t first_cnt = 0u;
+    uint32_t first_out[8];
+    memset(first_out, 0, sizeof(first_out));
+    for (uint32_t run = 0; run < 100u; run++) {
+        WuBuFlexRng rr;
+        wubu_flex_rng_seed(&rr, 0xC0FFEEu);
+        uint32_t c = 0u;
+        WuBuSpecStats st;
+        memset(&st, 0, sizeof(st));
+        memset(out, 0, sizeof(out));
+        if (wubu_speculative_verify(q, p, n_draft, vocab, &rr, out, 8u, &c, &st)
+            != WUBU_FLEX_OK) return 0;
+        if (run == 0u) {
+            first_cnt = c;
+            memcpy(first_out, out, sizeof(first_out));
+        } else if (c != first_cnt ||
+                   memcmp(out, first_out, sizeof(first_out)) != 0) {
+            return 0;
+        }
+    }
+
+    if (wubu_speculative_verify_greedy(q, p, 0u, vocab, out, 8u, &cnt, NULL)
+        != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_speculative_verify_greedy(q, p, n_draft, vocab, out, 2u, &cnt, NULL)
+        != WUBU_FLEX_ERR_CAPACITY) return 0;
+    if (wubu_speculative_verify_greedy(q1, p1, 1u, 1u, out, 2u, &cnt, NULL)
+        != WUBU_FLEX_OK) return 0;
+    if (cnt != 2u || out[0] != 0u || out[1] != 0u) return 0;
+
+    const uint32_t parents[2] = {UINT32_MAX, 0u};
+    WuBuFlexRng rt;
+    wubu_flex_rng_seed(&rt, 99u);
+    if (wubu_speculative_verify_tree(q, p, parents, 0u, vocab, &rt, out, 8u,
+                                     &cnt, NULL) != WUBU_FLEX_ERR_EMPTY) return 0;
+    uint32_t bad_parents[2] = {UINT32_MAX, 5u};
+    if (wubu_speculative_verify_tree(q, p, bad_parents, 2u, vocab, &rt, out, 8u,
+                                     &cnt, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_speculative_verify_tree(q, p, parents, 2u, vocab, &rt, out, 2u,
+                                     &cnt, NULL) != WUBU_FLEX_ERR_CAPACITY) return 0;
+    return 1;
+}
+
+static int wubu_test_boundary_diffusion(uint64_t seed)
+{
+    WuBuDiffusionConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.vocab = 2u;
+    cfg.steps = 2u;
+    cfg.mask_token = 1u;
+    cfg.unmask_fraction = 0.5f;
+    cfg.min_unmask = 1u;
+    cfg.temperature = 0.0f;
+    uint32_t grid[65];
+    uint32_t out[65];
+    uint32_t vocab = 2u;
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, seed);
+    WuBuDiffusionStats stats;
+    for (uint32_t i = 0; i < 65u; i++) {
+        grid[i] = cfg.mask_token;
+    }
+    if (wubu_diffusion_unmask(NULL, grid, 4u, wubu_test_diff_nan_fn, &vocab,
+                              &rng, out, &stats) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_diffusion_unmask(&cfg, NULL, 4u, wubu_test_diff_nan_fn, &vocab,
+                              &rng, out, &stats) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_diffusion_unmask(&cfg, grid, 0u, wubu_test_diff_nan_fn, &vocab,
+                              &rng, out, &stats) != WUBU_FLEX_ERR_EMPTY) return 0;
+    WuBuDiffusionConfig bad = cfg;
+    bad.steps = 0u;
+    if (wubu_diffusion_unmask(&bad, grid, 4u, wubu_test_diff_nan_fn, &vocab,
+                              &rng, out, &stats) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.vocab = 0u;
+    if (wubu_diffusion_unmask(&bad, grid, 4u, wubu_test_diff_nan_fn, &vocab,
+                              &rng, out, &stats) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.mask_token = 2u;
+    if (wubu_diffusion_unmask(&bad, grid, 4u, wubu_test_diff_nan_fn, &vocab,
+                              &rng, out, &stats) != WUBU_FLEX_ERR_ARG) return 0;
+
+    /* all-NaN logits fall back deterministically to token 0, never NaN. */
+    WuBuFlexRng rn;
+    wubu_flex_rng_seed(&rn, seed);
+    if (wubu_diffusion_unmask(&cfg, grid, 1u, wubu_test_diff_nan_fn, &vocab,
+                              &rn, out, &stats) != WUBU_FLEX_OK) return 0;
+    if (out[0] != 0u || stats.remaining_masked != 0u) return 0;
+
+    static const uint32_t lens[4] = {1u, 3u, 7u, 65u};
+    WuBuTestDiffCtx dctx;
+    dctx.vocab = 2u;
+    dctx.target = 0u;
+    for (uint32_t li = 0; li < 4u; li++) {
+        uint32_t n = lens[li];
+        WuBuFlexRng rr;
+        wubu_flex_rng_seed(&rr, seed + li);
+        if (wubu_diffusion_unmask(&cfg, grid, n, wubu_test_diff_fn, &dctx,
+                                  &rr, out, &stats) != WUBU_FLEX_OK) return 0;
+        if (stats.remaining_masked != 0u) return 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (out[i] != 0u) return 0;
+        }
+    }
+    return 1;
+}
+
+static int wubu_test_boundary_flow(void)
+{
+    float x0[7];
+    float x1[7];
+    float vel[7];
+    for (uint32_t i = 0; i < 7u; i++) {
+        x0[i] = (float)(i % 5u) - 2.0f;
+        vel[i] = 0.5f;
+    }
+    double rmse = 0.0;
+    if (wubu_rectified_flow_integrate(NULL, 3u, 4u, wubu_test_flow_fn, vel,
+                                      x1, &rmse) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_rectified_flow_integrate(x0, 0u, 4u, wubu_test_flow_fn, vel,
+                                      x1, &rmse) != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_rectified_flow_integrate(x0, 3u, 0u, wubu_test_flow_fn, vel,
+                                      x1, &rmse) != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_rectified_flow_integrate(x0, 3u, (1u << 22) + 1u, wubu_test_flow_fn,
+                                      vel, x1, &rmse) != WUBU_FLEX_ERR_CAPACITY) {
+        return 0;
+    }
+    x0[1] = NAN;
+    if (wubu_rectified_flow_integrate(x0, 3u, 4u, wubu_test_flow_fn, vel,
+                                      x1, &rmse) != WUBU_FLEX_ERR_FINITE) return 0;
+    x0[1] = 0.0f;
+    if (wubu_rectified_flow_integrate(x0, 3u, 4u, wubu_test_flow_nan_fn, NULL,
+                                      x1, &rmse) != WUBU_FLEX_ERR_FINITE) return 0;
+    if (wubu_rectified_flow_integrate(x0, 1u, 1u, wubu_test_flow_fn, vel,
+                                      x1, &rmse) != WUBU_FLEX_OK) return 0;
+    if (fabs((double)x1[0] - ((double)x0[0] + 0.5)) > 1.0e-4) return 0;
+    if (wubu_rectified_flow_integrate(x0, 7u, 3u, wubu_test_flow_fn, vel,
+                                      x1, &rmse) != WUBU_FLEX_OK) return 0;
+    for (uint32_t i = 0; i < 7u; i++) {
+        if (fabs((double)x1[i] - ((double)x0[i] + 0.5)) > 1.0e-3) return 0;
+    }
+    return 1;
+}
+
+static int wubu_test_boundary_beam(void)
+{
+    WuBuBeamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.vocab = 2u;
+    cfg.max_len = 2u;
+    cfg.beam_width = 1u;
+    cfg.temperature = 1.0f;
+    WuBuTestSeqCtx ctx;
+    ctx.vocab = 2u;
+    ctx.pick = 0u;
+    ctx.nan = 0;
+    uint32_t out[8];
+    uint32_t out_len = 0u;
+    double score = 0.0;
+    if (wubu_beam_search(NULL, NULL, 0u, wubu_test_seq_logits, &ctx, out, 8u,
+                         &out_len, &score) != WUBU_FLEX_ERR_ARG) return 0;
+    WuBuBeamConfig bad = cfg;
+    bad.vocab = 0u;
+    if (wubu_beam_search(&bad, NULL, 0u, wubu_test_seq_logits, &ctx, out, 8u,
+                         &out_len, &score) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.beam_width = 0u;
+    if (wubu_beam_search(&bad, NULL, 0u, wubu_test_seq_logits, &ctx, out, 8u,
+                         &out_len, &score) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.max_len = 0u;
+    if (wubu_beam_search(&bad, NULL, 0u, wubu_test_seq_logits, &ctx, out, 8u,
+                         &out_len, &score) != WUBU_FLEX_ERR_EMPTY) return 0;
+    if (wubu_beam_search(&cfg, NULL, 0u, wubu_test_seq_logits, &ctx, out, 0u,
+                         &out_len, &score) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.beam_width = UINT32_MAX;
+    if (wubu_beam_search(&bad, NULL, 0u, wubu_test_seq_logits, &ctx, out, 8u,
+                         &out_len, &score) != WUBU_FLEX_ERR_CAPACITY) return 0;
+
+    WuBuTestSeqCtx nan_ctx;
+    nan_ctx.vocab = 2u;
+    nan_ctx.pick = 0u;
+    nan_ctx.nan = 1;
+    if (wubu_beam_search(&cfg, NULL, 0u, wubu_test_seq_logits, &nan_ctx, out, 8u,
+                         &out_len, &score) != WUBU_FLEX_ERR_FINITE) return 0;
+
+    WuBuBeamConfig one = cfg;
+    one.vocab = 1u;
+    WuBuTestSeqCtx one_ctx;
+    one_ctx.vocab = 1u;
+    one_ctx.pick = 0u;
+    one_ctx.nan = 0;
+    if (wubu_beam_search(&one, NULL, 0u, wubu_test_seq_logits, &one_ctx, out, 8u,
+                         &out_len, &score) != WUBU_FLEX_OK) return 0;
+    if (out_len != 2u || out[0] != 0u || out[1] != 0u) return 0;
+
+    WuBuBeamConfig tie = cfg;
+    tie.vocab = 4u;
+    tie.beam_width = 2u;
+    WuBuTestSeqCtx tie_ctx;
+    tie_ctx.vocab = 4u;
+    tie_ctx.pick = UINT32_MAX;
+    tie_ctx.nan = 0;
+    uint32_t out_a[8];
+    uint32_t out_b[8];
+    memset(out_a, 0, sizeof(out_a));
+    memset(out_b, 0, sizeof(out_b));
+    uint32_t la = 0u;
+    uint32_t lb = 0u;
+    double sa = 0.0;
+    double sb = 0.0;
+    if (wubu_beam_search(&tie, NULL, 0u, wubu_test_seq_logits, &tie_ctx, out_a,
+                         8u, &la, &sa) != WUBU_FLEX_OK) return 0;
+    if (wubu_beam_search(&tie, NULL, 0u, wubu_test_seq_logits, &tie_ctx, out_b,
+                         8u, &lb, &sb) != WUBU_FLEX_OK) return 0;
+    if (la != lb || sa != sb ||
+        memcmp(out_a, out_b, (size_t)la * sizeof(uint32_t)) != 0) return 0;
+    return 1;
+}
+
+static int wubu_test_boundary_mcts(void)
+{
+    WuBuMctsConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_actions = 2u;
+    cfg.max_depth = 2u;
+    cfg.n_sims = 4u;
+    cfg.exploration = 0.5f;
+    cfg.curvature = 1.0f;
+    cfg.discount = 1.0f;
+    cfg.seed = 42u;
+    uint32_t actions[8];
+    uint32_t len = 0u;
+    float reward = 0.0f;
+    WuBuMctsStats stats;
+
+    if (wubu_hyperbolic_mcts(NULL, wubu_test_mcts_reward_ok, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_ERR_ARG) return 0;
+    WuBuMctsConfig bad = cfg;
+    bad.n_actions = 0u;
+    if (wubu_hyperbolic_mcts(&bad, wubu_test_mcts_reward_ok, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.max_depth = 0u;
+    if (wubu_hyperbolic_mcts(&bad, wubu_test_mcts_reward_ok, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.n_sims = 0u;
+    if (wubu_hyperbolic_mcts(&bad, wubu_test_mcts_reward_ok, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_ERR_EMPTY) return 0;
+    bad = cfg;
+    bad.curvature = 0.0f;
+    if (wubu_hyperbolic_mcts(&bad, wubu_test_mcts_reward_ok, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_ERR_ARG) return 0;
+    bad = cfg;
+    bad.curvature = NAN;
+    if (wubu_hyperbolic_mcts(&bad, wubu_test_mcts_reward_ok, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_ERR_ARG) return 0;
+    bad = cfg;
+    bad.max_depth = UINT32_MAX;
+    if (wubu_hyperbolic_mcts(&bad, wubu_test_mcts_reward_ok, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_ERR_CAPACITY) {
+        return 0;
+    }
+
+    if (wubu_hyperbolic_mcts(&cfg, wubu_test_mcts_reward_nan, NULL, actions,
+                             &len, &reward, &stats) != WUBU_FLEX_OK) return 0;
+    if (!wubu_finite_f32(reward)) return 0;
+
+    WuBuMctsConfig one = cfg;
+    one.n_actions = 1u;
+    one.max_depth = 1u;
+    one.n_sims = 3u;
+    uint32_t a0[4];
+    uint32_t a1[4];
+    memset(a0, 0, sizeof(a0));
+    memset(a1, 0, sizeof(a1));
+    uint32_t l0 = 0u;
+    uint32_t l1 = 0u;
+    float r0 = 0.0f;
+    float r1 = 0.0f;
+    if (wubu_hyperbolic_mcts(&one, wubu_test_mcts_reward_ok, NULL, a0, &l0,
+                             &r0, &stats) != WUBU_FLEX_OK) return 0;
+    if (wubu_hyperbolic_mcts(&one, wubu_test_mcts_reward_ok, NULL, a1, &l1,
+                             &r1, &stats) != WUBU_FLEX_OK) return 0;
+    if (l0 != l1 || r0 != r1 ||
+        memcmp(a0, a1, (size_t)l0 * sizeof(uint32_t)) != 0) return 0;
+    if (l0 != 1u || a0[0] != 0u) return 0;
+    return 1;
+}
+
+static int wubu_test_boundary_cfg(void)
+{
+    uint8_t allowed[65];
+    uint32_t next[65];
+    uint8_t mask[65];
+    WuBuCfgGrammar g;
+    memset(mask, 0, sizeof(mask));
+    memset(allowed, 0, sizeof(allowed));
+    memset(next, 0xFF, sizeof(next));
+    if (wubu_cfg_grammar_mask(NULL, mask) != 0u) return 0;
+    wubu_cfg_grammar_init(&g, 4u, 1u, 0u, 0u, allowed, next);
+    if (wubu_cfg_grammar_mask(&g, NULL) != 0u) return 0;
+    if (wubu_cfg_grammar_mask(&g, mask) != 0u) return 0;
+    if (wubu_cfg_grammar_accept(&g, 0u) != WUBU_FLEX_ERR_MASKED) return 0;
+    if (wubu_cfg_grammar_accept(&g, 4u) != WUBU_FLEX_ERR_ARG) return 0;
+
+    WuBuCfgGrammar zero_vocab;
+    wubu_cfg_grammar_init(&zero_vocab, 0u, 1u, 0u, 0u, allowed, next);
+    if (wubu_cfg_grammar_mask(&zero_vocab, mask) != 0u) return 0;
+    if (wubu_cfg_grammar_accept(&zero_vocab, 0u) != WUBU_FLEX_ERR_ARG) return 0;
+
+    static const uint32_t lens[4] = {1u, 3u, 7u, 65u};
+    for (uint32_t li = 0; li < 4u; li++) {
+        uint32_t n = lens[li];
+        for (uint32_t i = 0; i < n; i++) {
+            allowed[i] = 1u;
+            next[i] = 0u;
+        }
+        wubu_cfg_grammar_init(&g, n, 1u, 0u, 0u, allowed, next);
+        if (wubu_cfg_grammar_mask(&g, mask) != n) return 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (mask[i] != 1u) return 0;
+        }
+        if (wubu_cfg_grammar_accept(&g, n - 1u) != WUBU_FLEX_OK) return 0;
+    }
+
+    uint8_t one_allowed[1] = {1u};
+    uint32_t push_next[1] = {WUBU_CFG_TRANS_PUSH | 0u};
+    uint8_t one_mask[1];
+    wubu_cfg_grammar_init(&g, 1u, 1u, 0u, 0u, one_allowed, push_next);
+    for (uint32_t k = 0; k < 128u; k++) {
+        if (wubu_cfg_grammar_mask(&g, one_mask) != 1u) return 0;
+        if (wubu_cfg_grammar_accept(&g, 0u) != WUBU_FLEX_OK) return 0;
+    }
+    if (wubu_cfg_grammar_mask(&g, one_mask) != 0u) return 0;
+    if (wubu_cfg_grammar_accept(&g, 0u) != WUBU_FLEX_ERR_CAPACITY) return 0;
+    return 1;
+}
+
+static int wubu_test_boundary_json(void)
+{
+    WuBuJsonGrammar g;
+    uint8_t mask[256];
+    if (wubu_json_grammar_init(NULL, 4u, 2u) == 0) return 0;
+    if (wubu_json_grammar_init(&g, 0u, 2u) == 0) return 0;
+    if (wubu_json_grammar_init(&g, 4u, 0u) == 0) return 0;
+    if (wubu_json_grammar_mask(NULL, mask) != 0) return 0;
+
+    if (wubu_json_grammar_init(&g, 256u, 1u) != 0) return 0;
+    if (wubu_json_grammar_mask(&g, NULL) != 0) return 0;
+    if (wubu_json_grammar_accept(NULL, 'x') != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_json_grammar_accept(&g, 256u) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'q') != WUBU_FLEX_ERR_MASKED) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'{') != WUBU_FLEX_OK) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'"') != WUBU_FLEX_OK) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'a') != WUBU_FLEX_OK) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'"') != WUBU_FLEX_OK) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)':') != WUBU_FLEX_OK) return 0;
+    if (wubu_json_grammar_mask(&g, mask) <= 0) return 0;
+    if (mask[(uint32_t)'['] != 0u) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'[') != WUBU_FLEX_ERR_MASKED) return 0;
+    wubu_json_grammar_free(&g);
+
+    if (wubu_json_grammar_init(&g, 256u, 4u) != 0) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'"') != WUBU_FLEX_OK) return 0;
+    if (wubu_json_grammar_accept(&g, (uint32_t)'\\') != WUBU_FLEX_OK) return 0;
+    if (wubu_json_grammar_mask(&g, mask) <= 0 || mask[(uint32_t)'q'] != 0u) {
+        wubu_json_grammar_free(&g);
+        return 0;
+    }
+    if (wubu_json_grammar_accept(&g, (uint32_t)'q') != WUBU_FLEX_ERR_MASKED) {
+        wubu_json_grammar_free(&g);
+        return 0;
+    }
+    if (wubu_json_grammar_accept(&g, (uint32_t)'u') != WUBU_FLEX_OK) {
+        wubu_json_grammar_free(&g);
+        return 0;
+    }
+    if (wubu_json_grammar_mask(&g, mask) <= 0 || mask[(uint32_t)'g'] != 0u ||
+        mask[(uint32_t)'a'] == 0u) {
+        wubu_json_grammar_free(&g);
+        return 0;
+    }
+    wubu_json_grammar_free(&g);
+
+    static const uint32_t lens[4] = {1u, 3u, 7u, 65u};
+    for (uint32_t li = 0; li < 4u; li++) {
+        uint32_t n = lens[li];
+        if (wubu_json_grammar_init(&g, n, 2u) != 0) return 0;
+        uint8_t m0[65];
+        uint8_t m1[65];
+        memset(m0, 0xAA, sizeof(m0));
+        memset(m1, 0xAA, sizeof(m1));
+        int c0 = wubu_json_grammar_mask(&g, m0);
+        int c1 = wubu_json_grammar_mask(&g, m1);
+        if (c0 != c1 || c0 < 0) {
+            wubu_json_grammar_free(&g);
+            return 0;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (m0[i] != m1[i]) {
+                wubu_json_grammar_free(&g);
+                return 0;
+            }
+        }
+        wubu_json_grammar_free(&g);
+    }
+    return 1;
+}
+
+static int wubu_test_tool_logits(void *ctx, const uint32_t *seq, uint32_t len,
+                                 float *logits_out)
+{
+    (void)seq;
+    (void)len;
+    const WuBuTestSeqCtx *c = (const WuBuTestSeqCtx *)ctx;
+    for (uint32_t v = 0; v < c->vocab; v++) {
+        if (c->nan) {
+            logits_out[v] = NAN;
+        } else if (v == (uint32_t)'}') {
+            logits_out[v] = 3.0f;
+        } else if (v == (uint32_t)'{') {
+            logits_out[v] = 2.0f;
+        } else if (v == (uint32_t)'"') {
+            logits_out[v] = 1.0f;
+        } else {
+            logits_out[v] = 0.0f;
+        }
+    }
+    return 0;
+}
+
+static int wubu_test_boundary_tool_call(void)
+{
+    WuBuToolCallConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.max_new_tokens = 64u;
+    tc.max_depth = 3u;
+    wubu_sampler_config_default(&tc.sampler);
+    tc.sampler.kind = WUBU_SAMPLE_GREEDY;
+    tc.sampler.temperature = 1.0f;
+
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 991u);
+    char json[512];
+    uint32_t json_len = 0u;
+    WuBuTestSeqCtx seq_ctx = {256u, UINT32_MAX, 0};
+    WuBuFlexModel model;
+    memset(&model, 0, sizeof(model));
+    model.vocab = 256u;
+    model.max_ctx = 64u;
+    model.ctx = &seq_ctx;
+    model.next_logits = wubu_test_tool_logits;
+
+    /* Argument validation surfaces deterministic error codes. */
+    if (wubu_flex_tool_call(NULL, "search_web", NULL, 0u, &tc, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, NULL, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, NULL, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, &rng, NULL,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, &rng, json,
+                            sizeof(json), NULL, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 4u, &tc, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    if (wubu_flex_tool_call(&model, "bad name", NULL, 0u, &tc, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+
+    WuBuToolCallConfig zero_depth = tc;
+    zero_depth.max_depth = 0u;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &zero_depth, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_ARG) return 0;
+    WuBuToolCallConfig zero_tokens = tc;
+    zero_tokens.max_new_tokens = 0u;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &zero_tokens, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_EMPTY) return 0;
+
+    /* Capacity limits: zero/one byte, shorter than the tool prefix, and a
+     * payload exactly one byte short of the terminating NUL. */
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, &rng, json, 0u,
+                            &json_len, NULL) != WUBU_FLEX_ERR_CAPACITY) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, &rng, json, 1u,
+                            &json_len, NULL) != WUBU_FLEX_ERR_CAPACITY) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, &rng, json, 8u,
+                            &json_len, NULL) != WUBU_FLEX_ERR_CAPACITY) return 0;
+
+    /* Empty prompt, greedy schema-valid emission. */
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_OK) return 0;
+    if (json_len == 0u || json_len >= sizeof(json)) return 0;
+    if (strcmp(json, "{\"tool\":\"search_web\",\"arguments\":{}}") != 0) return 0;
+    if (wubu_flex_tool_call(&model, "search_web", NULL, 0u, &tc, &rng, json,
+                            json_len, &json_len, NULL) != WUBU_FLEX_ERR_CAPACITY) return 0;
+
+    /* Deterministic routing for an explicit prompt when the tool is unnamed. */
+    const uint32_t route_prompt[9] = {'r', 'e', 'a', 'd', '_', 'f', 'i',
+                                      'l', 'e'};
+    if (wubu_flex_tool_call(&model, NULL, route_prompt, 9u, &tc, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_OK) return 0;
+    if (strstr(json, "\"tool\":\"read_file\"") == NULL) return 0;
+
+    /* Singleton, unaligned and non-multiple-width vocabularies return a
+     * deterministic error code or a schema-valid payload, never a fault. */
+    static const uint32_t vocabs[6] = {1u, 3u, 7u, 17u, 63u, 65u};
+    for (uint32_t vi = 0; vi < 6u; vi++) {
+        WuBuTestSeqCtx small_ctx = {vocabs[vi], UINT32_MAX, 0};
+        WuBuFlexModel small_model = model;
+        small_model.vocab = vocabs[vi];
+        small_model.ctx = &small_ctx;
+        int rc = wubu_flex_tool_call(&small_model, "search_web", NULL, 0u, &tc,
+                                     &rng, json, sizeof(json), &json_len, NULL);
+        if (vocabs[vi] < 34u) {
+            if (rc != WUBU_FLEX_ERR_MASKED || json_len != 0u) return 0;
+        } else if (rc != WUBU_FLEX_OK || json_len == 0u) {
+            return 0;
+        }
+    }
+
+    /* Non-finite logits surface as a finite error and emit no JSON. */
+    WuBuTestSeqCtx nan_ctx = {256u, UINT32_MAX, 1};
+    WuBuFlexModel nan_model = model;
+    nan_model.ctx = &nan_ctx;
+    if (wubu_flex_tool_call(&nan_model, "search_web", NULL, 0u, &tc, &rng, json,
+                            sizeof(json), &json_len, NULL) != WUBU_FLEX_ERR_FINITE) return 0;
+    if (json_len != 0u || json[0] != '\0') return 0;
+
+    /* WUBU_FLEX_MODE_TOOL_CALL through the engine dispatcher mirrors the same
+     * boundary contracts (no init needed: the dispatcher only reads fields). */
+    WuBuFlexEngine eng;
+    memset(&eng, 0, sizeof(eng));
+    eng.model = model;
+    wubu_sampler_config_default(&eng.gen.sampler);
+    eng.gen.sampler.kind = WUBU_SAMPLE_GREEDY;
+    eng.gen.max_new_tokens = 64u;
+    eng.grammar_max_depth = 4u;
+    uint32_t out_tokens[64];
+    uint32_t out_len = 0u;
+    if (wubu_flex_engine_generate(&eng, WUBU_FLEX_MODE_TOOL_CALL, NULL, 0u, &rng,
+                                  out_tokens, 64u, &out_len, NULL) != WUBU_FLEX_OK) {
+        return 0;
+    }
+    if (out_len != 2u || out_tokens[0] != (uint32_t)'{' ||
+        out_tokens[1] != (uint32_t)'}') {
+        return 0;
+    }
+    if (wubu_flex_engine_generate(&eng, WUBU_FLEX_MODE_TOOL_CALL, NULL, 0u, &rng,
+                                  out_tokens, 0u, &out_len, NULL) != WUBU_FLEX_ERR_ARG) {
+        return 0;
+    }
+    WuBuTestSeqCtx mode_nan_ctx = {256u, UINT32_MAX, 1};
+    WuBuFlexModel mode_nan = model;
+    mode_nan.ctx = &mode_nan_ctx;
+    eng.model = mode_nan;
+    if (wubu_flex_engine_generate(&eng, WUBU_FLEX_MODE_TOOL_CALL, NULL, 0u, &rng,
+                                  out_tokens, 64u, &out_len, NULL) != WUBU_FLEX_ERR_FINITE) {
+        return 0;
+    }
+    WuBuTestSeqCtx mode_one_ctx = {1u, UINT32_MAX, 0};
+    WuBuFlexModel mode_one = model;
+    mode_one.vocab = 1u;
+    mode_one.ctx = &mode_one_ctx;
+    eng.model = mode_one;
+    if (wubu_flex_engine_generate(&eng, WUBU_FLEX_MODE_TOOL_CALL, NULL, 0u, &rng,
+                                  out_tokens, 64u, &out_len, NULL) != WUBU_FLEX_ERR_MASKED) {
+        return 0;
+    }
+    return 1;
+}
+
+static int wubu_test_boundary_suite(uint64_t seed)
+{
+    if (!wubu_test_boundary_tool_call()) return 0;
+    if (!wubu_test_boundary_softmax()) return 0;
+    if (!wubu_test_boundary_sampler_cfg()) return 0;
+    if (!wubu_test_boundary_sample_logits(seed)) return 0;
+    if (!wubu_test_boundary_adversarial(seed)) return 0;
+    if (!wubu_test_boundary_spec()) return 0;
+    if (!wubu_test_boundary_diffusion(seed)) return 0;
+    if (!wubu_test_boundary_flow()) return 0;
+    if (!wubu_test_boundary_beam()) return 0;
+    if (!wubu_test_boundary_mcts()) return 0;
+    if (!wubu_test_boundary_cfg()) return 0;
+    if (!wubu_test_boundary_json()) return 0;
+    return 1;
+}
+
 /* Deterministic, allocation-bounded fuzz acceptance for the grammar, tool
  * schema, sampler, speculative, diffusion and flow paths.  The independent
  * reference validators above are deliberately not shared with the production
@@ -6934,6 +7920,9 @@ int wubu_flex_infer_selftest(uint64_t seed, uint32_t iterations)
 {
     if (iterations == 0u) {
         iterations = 1u;
+    }
+    if (!wubu_test_boundary_suite(seed)) {
+        return WUBU_FLEX_ERR_STATE;
     }
     for (uint32_t i = 0; i < iterations; i++) {
         uint64_t s = seed ^ ((uint64_t)(i + 1u) * 0xD1B54A32D192ED03ULL);

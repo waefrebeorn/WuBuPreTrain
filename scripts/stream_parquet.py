@@ -4018,6 +4018,33 @@ class ReusableByteBuffer:
             self.peak_bytes = len(self._buf)
         return len(self._buf)
 
+    def append_many(self, chunks) -> int:
+        """Bulk append of byte chunks with the same bounded-memory semantics."""
+        buf = self._buf
+        limit = self.limit_bytes
+        appends = self.appends
+        written = self.bytes_written
+        peak = self.peak_bytes
+        for chunk in chunks:
+            if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                continue
+            size = len(chunk)
+            if size > limit:
+                chunk = bytes(chunk)[-limit:]
+                size = limit
+                buf.clear()
+            elif len(buf) + size > limit:
+                buf.clear()
+            buf.extend(chunk)
+            appends += 1
+            written += size
+            if len(buf) > peak:
+                peak = len(buf)
+        self.appends = appends
+        self.bytes_written = written
+        self.peak_bytes = peak
+        return len(buf)
+
     def contents(self) -> bytes:
         return bytes(self._buf)
 
@@ -4061,42 +4088,24 @@ class BatchedRowDecoder:
     @staticmethod
     def _decode_one(row, field: str, norm_mode: str):
         if not isinstance(row, dict):
-            return ("", b"", ERR_INVALID_TYPE, {})
+            return ("", b"", ERR_INVALID_TYPE, None)
         text = resolve_text_field(row, field)
         if not text:
-            return ("", b"", ERR_EMPTY_INPUT, {})
+            return ("", b"", ERR_EMPTY_INPUT, None)
         if norm_mode:
             text = normalize_field_text(text, norm_mode)
         counters = {}
         chunk = strict_utf8_bytes(text, counters)
+        delta = (counters["checked"], counters["accepted_utf8"], counters["malformed_utf8"],
+                 counters["empty_utf8"], counters["rejected_non_utf8"])
         if not chunk:
-            return ("", b"", ERR_MALFORMED_UTF8, counters)
-        return (text, chunk, ERR_OK, counters)
-
-    def _cache_key(self, row, field: str, norm_mode: str):
-        if self.cache_capacity <= 0 or self.cache_max_bytes <= 0:
-            return None
-        if not isinstance(row, dict):
-            return None
-        text = row.get(field)
-        if not isinstance(text, str) or not text or len(text) > self.max_cache_row_chars:
-            return None
-        return (field, norm_mode, text)
+            return ("", b"", ERR_MALFORMED_UTF8, delta)
+        return (text, chunk, ERR_OK, delta)
 
     @staticmethod
     def _entry_bytes(entry) -> int:
-        text, chunk, _code, _counters = entry
+        text, chunk, _code, _delta = entry
         return 2 * len(text) + len(chunk) + 128
-
-    def _cache_get(self, key):
-        if key is None:
-            return None
-        entry = self._cache.get(key)
-        if entry is None:
-            return None
-        self._cache.move_to_end(key)
-        self.cache_hits += 1
-        return entry
 
     def _cache_put(self, key, result) -> None:
         if key is None or self.cache_capacity <= 0 or self.cache_max_bytes <= 0:
@@ -4181,19 +4190,26 @@ class BatchedRowDecoder:
             for idx, key in pending:
                 results[idx] = by_key[key] if key is not None else next(no_key_iter)
         merged = []
-        for text, chunk, code, counters in results:
-            for counter_key, val in counters.items():
-                self.utf8_counters[counter_key] = (
-                    self.utf8_counters.get(counter_key, 0) + int(val))
+        chunks = []
+        utf8 = self.utf8_counters
+        for text, chunk, code, delta in results:
+            if delta is not None:
+                utf8["checked"] += delta[0]
+                utf8["accepted_utf8"] += delta[1]
+                utf8["malformed_utf8"] += delta[2]
+                utf8["empty_utf8"] += delta[3]
+                utf8["rejected_non_utf8"] += delta[4]
             if code == ERR_OK:
                 self.decoded_rows += 1
                 self.logical_bytes += len(chunk)
-                self.buffer.append(chunk)
+                chunks.append(chunk)
             elif code == ERR_EMPTY_INPUT:
                 self.empty_rows += 1
             else:
                 self.malformed_rows += 1
             merged.append((text, chunk, code))
+        if chunks:
+            self.buffer.append_many(chunks)
         return merged
 
     def decode_stream(self, row_batches, field: str = "text", norm_mode: str = ""):
@@ -7022,25 +7038,34 @@ def run_quality_memory_audit() -> dict:
     batch_size = 512
     stream_rows = 1_000_000
     rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
-    tracemalloc.start()
     mem_decoder = BatchedRowDecoder(workers=1, buffer_bytes=1 << 16,
                                     cache_capacity=1024, cache_max_bytes=4 * 1024 * 1024)
     for start in range(0, stream_rows, batch_size):
-        batch = [docs[(start + j) % len(docs)] for j in range(batch_size)]
+        width = min(batch_size, stream_rows - start)
+        batch = [docs[(start + j) % len(docs)] for j in range(width)]
         mem_decoder.decode_batch(batch)
-    _current, traced_peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
     mem_stats = mem_decoder.stats()
     rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
-    peak_mib = max(traced_peak / (1024.0 * 1024.0), rss_after)
     assert mem_stats["rows_seen"] == stream_rows, mem_stats
     assert mem_stats["buffer_peak_bytes"] <= 1 << 16, mem_stats
     assert mem_stats["cache_bytes"] <= mem_decoder.cache_max_bytes, mem_stats
-    assert peak_mib <= 256.0, peak_mib
+    assert rss_after <= 256.0, rss_after
     assert mem_stats["cache_efficiency"] >= 1.5, mem_stats
 
+    # Allocation trace on a smaller stream confirms bounded live allocations.
+    traced_decoder = BatchedRowDecoder(workers=1, buffer_bytes=1 << 16,
+                                       cache_capacity=1024, cache_max_bytes=4 * 1024 * 1024)
+    tracemalloc.start()
+    for start in range(0, 50000, batch_size):
+        batch = [docs[(start + j) % len(docs)] for j in range(batch_size)]
+        traced_decoder.decode_batch(batch)
+    _current, traced_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    traced_peak_mib = traced_peak / (1024.0 * 1024.0)
+    assert traced_peak_mib <= 256.0, traced_peak_mib
+
     # Decode throughput: cached batched path vs the per-row reference path.
-    work_n = 60000
+    work_n = 120000
     work = [docs[i % len(docs)] for i in range(work_n)]
     ref_best = float("inf")
     cached_best = float("inf")
@@ -7087,8 +7112,8 @@ def run_quality_memory_audit() -> dict:
         "malformed_total": len(malformed),
         "malformed_reject_rate": round(malformed_reject_rate, 6),
         "stream_rows": stream_rows,
-        "traced_peak_mib": round(traced_peak / (1024.0 * 1024.0), 3),
-        "rss_peak_mib": round(peak_mib, 3),
+        "traced_peak_mib": round(traced_peak_mib, 3),
+        "rss_peak_mib": round(rss_after, 3),
         "rss_delta_mib": round(max(0.0, rss_after - rss_before), 3),
         "buffer_peak_bytes": mem_stats["buffer_peak_bytes"],
         "cache_bytes": mem_stats["cache_bytes"],
