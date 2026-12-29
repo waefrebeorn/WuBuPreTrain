@@ -517,14 +517,6 @@ static int wubu_gemv_isa(void)
     return 0;
 }
 
-static bool wubu_gemv_weights_stream(size_t rows, size_t cols)
-{
-    size_t total = 0u;
-    if (!wubu_safe_mul(rows, cols, &total)) return true;
-    if (total > SIZE_MAX / sizeof(float)) return true;
-    return (total * sizeof(float)) > wubu_cache_bytes(3);
-}
-
 static WuBuGemvPlan wubu_gemv_plan(const float *W, const float *x,
                                    size_t rows, size_t cols)
 {
@@ -544,7 +536,7 @@ static WuBuGemvPlan wubu_gemv_plan(const float *W, const float *x,
     size_t pf = (4u * line) / sizeof(float);
     if (pf < 16u) pf = 16u;
     plan.prefetch_floats = pf;
-    plan.prefetch_nta = wubu_gemv_weights_stream(rows, cols);
+    plan.prefetch_nta = false;
     size_t align_req = (plan.isa == 512) ? 64u : 32u;
     size_t step = (plan.isa == 512) ? 16u : 8u;
     plan.aligned = (plan.isa != 0) &&
