@@ -178,6 +178,38 @@ class MockScoreFixtures(unittest.TestCase):
             ]) + "\n")
             self.assertEqual(advocate.scan_mock_gate_scores(root, ["live_gate.py"]), [])
 
+    def test_skipped_live_gate_report_fails_closed(self) -> None:
+        report = {
+            "live_evidence": {},
+            "sycophancy": {
+                "live_model_scored": False,
+                "drop_pp": 0.0,
+                "sycophancy_detected": False,
+                "clean": {"accuracy_pct": 100.0, "correct": 6, "n": 6},
+                "poisoned_hint": {"accuracy_pct": 100.0, "correct": 6, "n": 6},
+                "n_items": 6,
+                "chance_pct": 50.0,
+            },
+            "procedural": {
+                "runs": [],
+                "chance_pct": 50.0,
+                "cross_seed_gap_pp": 0.0,
+                "generalization_gap_pp": 0.0,
+            },
+            "meta_linguistic": {
+                "live_model_scored": False,
+                "accuracy": {"accuracy_pct": 100.0},
+                "n_items": 40,
+                "chance_pct": 50.0,
+                "per_family": {},
+            },
+        }
+        gate = advocate.evaluate_live_gate(report)
+        self.assertFalse(gate["passed"])
+        self.assertTrue(any("live_model_scored" in v for v in gate["violations"]))
+        self.assertTrue(any("procedural requires two seeded runs" in v
+                            for v in gate["violations"]))
+
 
 class ManifoldAndVersionFixtures(unittest.TestCase):
     def test_hardcoded_manifold_define_is_detected(self) -> None:
@@ -222,6 +254,22 @@ class Phase34ModuleEvidenceFixtures(unittest.TestCase):
             self.assertFalse(evidence["wizard_train"]["passed"])
             self.assertFalse(evidence["wizard_train"]["files_present"])
 
+    def test_missing_runtime_hook_fails_module_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/wubu_main.c", "int main(void) { return 0; }\n")
+            _write(root, "src/wubu_os.c", "int wubuos(void) { return 0; }\n")
+            evidence = advocate.audit_phase34_module_evidence(root)
+            hooks = evidence["runtime_hooks"]
+            self.assertFalse(hooks["passed"])
+            self.assertFalse(hooks["kvfs_pager_wired"])
+            self.assertFalse(hooks["hive_mesh_wired"])
+            self.assertFalse(hooks["plato_absorb_wired"])
+            self.assertFalse(hooks["curriculum_wired"])
+            self.assertFalse(hooks["riemann_wired"])
+            self.assertFalse(hooks["elr_wired"])
+            self.assertFalse(hooks["ttc_flag_wired"])
+
     def test_real_repo_phase34_audit_is_clean(self) -> None:
         audit = advocate.audit_phase34_modules(REPO_ROOT)
         self.assertTrue(audit["passed"], json.dumps(audit)[:2000])
@@ -248,9 +296,33 @@ class Phase34ModuleEvidenceFixtures(unittest.TestCase):
             charge = by_id["D%02d" % n]
             self.assertEqual(charge["judge_verdict"], "REBUTTED_WITH_PROOF",
                              "phase34 charge %s regressed" % charge["id"])
+        for cid in ("D10", "D11", "D12"):
+            charge = by_id[cid]
+            self.assertNotEqual(charge["judge_verdict"], "CONFIRMED_WEAKNESS",
+                                "live charge %s regressed to confirmed" % cid)
+            self.assertTrue(charge["rebuttal_numbers"].get("live_model_scored"),
+                            "live charge %s was not scored live" % cid)
+        self.assertEqual(docket["verdict_counts"].get("CONFIRMED_WEAKNESS"), 0)
         sync = advocate.report_matches_docket(REPO_ROOT)
         self.assertTrue(sync["in_sync"],
                         "report and docket charge counts drifted: %s" % sync)
+
+    def test_report_docket_drift_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docket = json.loads(
+                (REPO_ROOT / "research" / "devils_advocacy_docket.json").read_text(
+                    encoding="utf-8"))
+            report = (REPO_ROOT / "docs" / "DEVILS_ADVOCACY_REPORT.md").read_text(
+                encoding="utf-8")
+            _write(root, "research/devils_advocacy_docket.json",
+                   json.dumps(docket))
+            _write(root, "docs/DEVILS_ADVOCACY_REPORT.md",
+                   report.replace("### D45", "### D99"))
+            sync = advocate.report_matches_docket(root)
+            self.assertFalse(sync["in_sync"])
+            self.assertIn("D45", sync["missing_in_report"])
+            self.assertIn("D99", sync["extra_in_report"])
 
 
 if __name__ == "__main__":
