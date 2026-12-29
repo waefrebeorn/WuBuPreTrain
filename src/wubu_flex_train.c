@@ -4016,6 +4016,7 @@ int wubu_grpo_cold_start(WuBuGrpoPolicy *policy,
         return kFlexErrAlloc;
     }
     int rc = kFlexOk;
+    double step_guard = 1.0;
     for (size_t step = 0; step < steps; ++step) {
         if (F > 0) memset(dfeature, 0, A * F * sizeof(double));
         memset(dstate, 0, P * d * sizeof(double));
@@ -4051,13 +4052,16 @@ int wubu_grpo_cold_start(WuBuGrpoPolicy *policy,
             }
         }
         if (rc != kFlexOk) break;
+        double step = lr * step_guard;
+        if (!isfinite(step)) step = 0.0;
         if (F > 0) {
-            flex_apply_update(policy->feature_w, dfeature, A * F, lr);
+            flex_apply_update(policy->feature_w, dfeature, A * F, step);
         } else {
-            flex_apply_update(policy->state, dstate, P * d, lr);
-            flex_apply_update(policy->action, daction, A * d, lr);
+            flex_apply_update(policy->state, dstate, P * d, step);
+            flex_apply_update(policy->action, daction, A * d, step);
         }
-        (void)grpo_project_policy(policy, max_norm_sq);
+        size_t saturated = grpo_project_policy(policy, max_norm_sq);
+        step_guard = (saturated > 0) ? 0.5 : 1.0;
         if (!wubu_grpo_policy_all_finite(policy)) { rc = kFlexErrNumeric; break; }
     }
     free(probs); free(logits); free(dstate); free(daction);
@@ -6357,14 +6361,31 @@ int wubu_mla_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
     for (size_t t = 0; t < trials; ++t) {
         size_t T = 1 + (size_t)(wubu_flex_splitmix64(&rng) % max_t);
         int malformed = (t % 9 == 0);
+        int extreme = !malformed && (t % 5 == 0);
         for (size_t i = 0; i < T * cfg.d_model; ++i) {
             h[i] = wubu_flex_gaussian(&rng);
         }
         if (malformed) h[(t % T) * cfg.d_model] = (t % 2 == 0) ? NAN : INFINITY;
+        if (extreme) h[(t % T) * cfg.d_model + (t % cfg.d_model)] =
+                         (t % 2 == 0) ? DBL_MAX : 1e300;
         double max_bn2 = 0.0;
         int rc = wubu_mla_forward(&mla, h, T, out, &max_bn2);
         if (malformed) {
             if (rc == 0) failures++;
+            continue;
+        }
+        if (extreme) {
+            /* Extreme-scale finite inputs must either succeed finitely or
+             * return a structured error; never leak NaN/Inf into the output. */
+            if (rc == 0) {
+                if (!wubu_flex_all_finite(out, T * cfg.d_model)) failures++;
+                if (!isfinite(max_bn2) ||
+                    max_bn2 > cfg.ball_radius_sq * 1.01 + 1e-9) {
+                    failures++;
+                }
+            } else if (rc < kFlexErrCap || rc > kFlexErrArgs) {
+                failures++;
+            }
             continue;
         }
         if (rc != 0) { failures++; continue; }
@@ -6423,6 +6444,12 @@ int wubu_mtp_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
             continue;
         }
         if (wubu_mtp_adam_step(&mtp, 1e-2, 0.9, 0.999, 1e-8, 0.0) != 0) {
+            failures++;
+        }
+        double lr_x = (t % 5 == 0) ? 1e100 : ((t % 7 == 0) ? 1e-300 : 1e-2);
+        double eps_x = (t % 3 == 0) ? 0.0 : 1e-8;
+        double wd_x = (t % 11 == 0) ? 1e10 : 0.0;
+        if (wubu_mtp_adam_step(&mtp, lr_x, 0.9, 0.999, eps_x, wd_x) != 0) {
             failures++;
         }
         if (!wubu_flex_all_finite(mtp.embed, cfg.vocab_size * cfg.d_model) ||
@@ -6520,6 +6547,9 @@ int wubu_flex_train_self_test(uint64_t seed, size_t *out_failures) {
     size_t total = 0;
     size_t part = 0;
     if (wubu_flex_simd_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_flex_numeric_fuzz_smoke(seed, 512, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_mla_fuzz_smoke(seed, 512, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_mtp_fuzz_smoke(seed, 512, &part) != kFlexOk) total += part ? part : 1;
     if (wubu_grpo_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
     if (wubu_grpo_fuzz_smoke(seed, 256, &part) != kFlexOk) total += part ? part : 1;
     if (wubu_reward_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
