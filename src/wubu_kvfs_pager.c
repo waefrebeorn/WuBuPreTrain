@@ -1994,9 +1994,13 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
     if (p->cfg.sync_on_write && !defer_sync) pager_fsync_dir(p->cfg.dir_path);
 
     if (p->cfg.journal_enabled) {
-        (void)pager_journal_append_ex(p, s->layer, s->page_idx,
-                                      PAGER_JOURNAL_ST_COMMIT, true,
-                                      defer_sync);
+        int jrc = pager_journal_append_ex(p, s->layer, s->page_idx,
+                                          PAGER_JOURNAL_ST_COMMIT, true,
+                                          defer_sync);
+        if (jrc != PAGER_OK) {
+            free(landmark);
+            return PAGER_EIO;
+        }
     }
 
     PagerLayer *l = &p->layers[s->layer].l;
@@ -2723,7 +2727,8 @@ int wubu_kvfs_pager_append_tokens(WuBuKVFSPager *p, uint32_t layer,
     }
     PagerLayer *l = &p->layers[layer].l;
     uint64_t start = l->total_tokens;
-    if ((uint64_t)n_tokens > (uint64_t)p->cfg.max_ctx - start) {
+    if (start > (uint64_t)p->cfg.max_ctx ||
+        (uint64_t)n_tokens > (uint64_t)p->cfg.max_ctx - start) {
         return PAGER_ECAPACITY;
     }
     if (out_pos) *out_pos = start;
