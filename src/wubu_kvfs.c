@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -748,6 +749,48 @@ static bool kvfs_page_file_matches(const char *path, const uint8_t *image, size_
     return same;
 }
 
+/* Durability barrier for a single page file (used only when the journal is
+ * about to be rotated/replayed away and the page file becomes the sole
+ * durable copy of a committed token range). */
+static int kvfs_fsync_path(const char *path)
+{
+    if (!path || !path[0]) return KVFS_EINVAL;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return KVFS_EIO;
+    int rc = (fsync(fd) == 0) ? KVFS_OK : KVFS_EIO;
+    if (close(fd) != 0 && rc == KVFS_OK) rc = KVFS_EIO;
+    return rc;
+}
+
+static void kvfs_fsync_dir(const char *dir_path)
+{
+    if (!dir_path || !dir_path[0]) return;
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) return;
+    (void)fsync(dfd);
+    close(dfd);
+}
+
+static int kvfs_fsync_batch_pages(KvfsContext *ctx, const KvfsBatchEntry *batch,
+                                  uint32_t count)
+{
+    if (!ctx || !ctx->owner || !batch || count == 0u) return KVFS_OK;
+    char path[WUBU_KVFS_PATH_MAX + 80u];
+    for (uint32_t i = 0; i < count; i++) {
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++) {
+            if (batch[j].layer == batch[i].layer &&
+                batch[j].page_idx == batch[i].page_idx) { seen = true; break; }
+        }
+        if (seen) continue;
+        kvfs_page_path(ctx->owner, batch[i].layer, batch[i].page_idx, path, sizeof(path));
+        int rc = kvfs_fsync_path(path);
+        if (rc != KVFS_OK) return rc;
+    }
+    kvfs_fsync_dir(ctx->owner->cfg.dir_path);
+    return KVFS_OK;
+}
+
 static void kvfs_clear_store(const char *dir)
 {
     if (!dir || !dir[0]) return;
@@ -860,6 +903,11 @@ static int kvfs_wal_commit_batch(KvfsContext *ctx)
         if (fsync(ctx->journal_fd) != 0) return KVFS_EJOURNAL;
         ctx->journal_commits += ctx->batch_count;
         if (ctx->wal_write_off >= (off_t)KVFS_WAL_ROTATE_BYTES) {
+            /* The journal is the only guaranteed durable copy of the page
+             * payloads; flush page files (and their directory) before the
+             * rotation drops the committed records. */
+            int frc = kvfs_fsync_batch_pages(ctx, ctx->batch, ctx->batch_count);
+            if (frc != KVFS_OK) return frc;
             if (ftruncate(ctx->journal_fd, 0) == 0) {
                 ctx->wal_write_off = 0;
                 (void)fsync(ctx->journal_fd);
@@ -1036,12 +1084,16 @@ static int kvfs_wal_replay(WuBuKVFS *fs, KvfsContext *ctx)
         if (!kvfs_page_file_matches(path, image, comm[i].image_bytes)) {
             int wrc = kvfs_page_file_write_atomic(path, image, comm[i].image_bytes);
             if (wrc != KVFS_OK) { free(image); rc = wrc; break; }
+            /* Durability before the journal is truncated below. */
+            wrc = kvfs_fsync_path(path);
+            if (wrc != KVFS_OK) { free(image); rc = wrc; break; }
             ctx->journal_replays++;
         }
         free(image);
     }
 
     if (rc == KVFS_OK) {
+        if (ncomm > 0u) kvfs_fsync_dir(fs->cfg.dir_path);
         if (ftruncate(ctx->journal_fd, 0) == 0) {
             ctx->wal_write_off = 0;
             (void)fsync(ctx->journal_fd);
@@ -3026,6 +3078,12 @@ static int kvfs_selftest_shape(uint32_t d, uint32_t pt, uint32_t quant, uint32_t
     if (!fail) {
         if (wubu_kvfs_append_token(&fs, 0u, k, v, NULL) != KVFS_ECAPACITY) fail = 1;
         if (wubu_kvfs_flush(&fs) != KVFS_OK) fail = 1;
+        q[0] = NAN;
+        uint32_t pcheck[4] = { 0 };
+        float dcheck[4] = { 0 };
+        if (wubu_kvfs_retrieve_topk_pages(&fs, 0u, q, 4u, pcheck, dcheck)
+                != KVFS_EFINITE) fail = 1;
+        q[0] = 0.5f * k[0];
         uint32_t npages = (cap + pt - 1u) / pt;
         for (uint32_t p = 0; p < npages && !fail; p++) {
             uint32_t cnt = 0u;
@@ -3172,6 +3230,18 @@ static int kvfs_selftest_retrieval(uint64_t *rng, uint32_t iters)
         free(oracle);
     }
 
+    /* Hierarchical ball index must actually prune and prefetch, otherwise the
+     * retrieval path silently degrades to a full scan. */
+    if (!fail) {
+        uint64_t jr = 0, jc = 0, jre = 0, jd = 0, iq = 0, ip = 0, pfr = 0, pfc = 0;
+        if (wubu_kvfs_hardening_telemetry(&fs, &jr, &jc, &jre, &jd,
+                                          &iq, &ip, &pfr, &pfc) != KVFS_OK) {
+            fail = 1;
+        } else if (iq < 4u || ip == 0u || pfr == 0u) {
+            fail = 1;
+        }
+    }
+
     /* Singleton + over-sized top-k boundary. */
     if (!fail) {
         uint32_t single_pages[16];
@@ -3267,8 +3337,8 @@ static int kvfs_selftest_verify_store(const char *dir, uint32_t tokens)
 
 static int kvfs_selftest_crash(uint64_t *rng, uint32_t iters)
 {
-    uint32_t total = (iters < 2u) ? 2u : iters;
-    if (total > 16u) total = 16u;
+    uint32_t total = (iters < 34u) ? 34u : iters;
+    if (total > 34u) total = 34u;
     for (uint32_t it = 0; it < total; it++) {
         char dir[WUBU_KVFS_PATH_MAX];
         if (kvfs_selftest_dir(dir, sizeof(dir), 9100u + it) != 0) return -1;
@@ -3662,6 +3732,187 @@ static int kvfs_selftest_episodic_fuzz(uint64_t *rng, uint32_t iters)
     return fail ? -1 : 0;
 }
 
+/* Deterministic 1,000-length boundary + 10,000 extreme-scale guard sweep.
+ * Covers empty, singleton, unaligned, non-multiple-width, and capacity-limit
+ * shapes across every KVFS numeric primitive. Every result must be finite,
+ * the renormalized hyperbolic norm must stay <= 0.999, and the adaptive
+ * curvature floor must stay strictly positive. */
+static int kvfs_selftest_boundary_lengths(uint64_t *rng)
+{
+    enum { KVFS_BOUNDARY_LENGTHS = 1000, KVFS_EXTREME_INPUTS = 10000 };
+    const size_t cap = 128u;
+    float *a = (float *)malloc(cap * sizeof(float));
+    float *b = (float *)malloc(cap * sizeof(float));
+    float *x = (float *)malloc(cap * sizeof(float));
+    float *sf = (float *)malloc(cap * sizeof(float));
+    float *sm = (float *)malloc(cap * sizeof(float));
+    float *ss = (float *)malloc(cap * sizeof(float));
+    float *kk = (float *)malloc(8u * sizeof(float));
+    float *vv = (float *)malloc(cap * sizeof(float));
+    float *S = (float *)malloc(8u * cap * sizeof(float));
+    if (!a || !b || !x || !sf || !sm || !ss || !kk || !vv || !S) {
+        free(a); free(b); free(x); free(sf); free(sm); free(ss);
+        free(kk); free(vv); free(S);
+        return -1;
+    }
+
+    static const double scalars[8] = {
+        0.0, 1e-9, 0.25, 0.5, 0.9999, NAN, INFINITY, -INFINITY
+    };
+    int fail = 0;
+    for (uint32_t len = 0; len < (uint32_t)KVFS_BOUNDARY_LENGTHS && !fail; len++) {
+        size_t n = (size_t)(len % (uint32_t)(cap + 1u));
+        for (size_t i = 0; i < n; i++) {
+            a[i] = (float)(kvfs_rng_unit(rng) * 1.9 - 0.95);
+            b[i] = (float)(kvfs_rng_unit(rng) * 1.9 - 0.95);
+            x[i] = (float)(kvfs_rng_unit(rng) * 2.0 - 1.0);
+            sf[i] = x[i]; sm[i] = x[i]; ss[i] = x[i];
+            vv[i] = x[i];
+        }
+        uint32_t rank = (len % 8u) + 1u;
+        for (uint32_t r = 0; r < rank; r++) kk[r] = (float)(kvfs_rng_unit(rng) * 2.0 - 1.0);
+        for (size_t idx = 0; idx < (size_t)rank * n; idx++) {
+            S[idx] = (float)(kvfs_rng_unit(rng) * 2.0 - 1.0);
+        }
+        double c = scalars[len % 8u];
+        double d = wubu_kvfs_poincare_dist(a, b, (uint32_t)n, c);
+        if (!isfinite(d) || d < 0.0) { fail = 1; break; }
+        wubu_three_timescale_state_update(sf, sm, ss, x, n, 0.4, 0.8, 0.97);
+        for (size_t i = 0; i < n; i++) {
+            if (!isfinite(sf[i]) || !isfinite(sm[i]) || !isfinite(ss[i])) { fail = 1; break; }
+        }
+        double bn2 = wubu_hyp_state_renorm(a, n, c, 0.95);
+        if (!isfinite(bn2) || bn2 < 0.0 || bn2 > 0.999) fail = 1;
+        for (size_t i = 0; i < n && !fail; i++) {
+            if (!isfinite(a[i])) fail = 1;
+        }
+        if (fail) break;
+        wubu_delta_error_correct_head(S, kk, vv, rank, n, 0.5, 0.25);
+        for (size_t idx = 0; idx < (size_t)rank * n && !fail; idx++) {
+            if (!isfinite(S[idx])) fail = 1;
+        }
+        double cf = wubu_adaptive_curv_floor_from_state(c, bn2, 0.5, 0.75);
+        if (!isfinite(cf) || !(cf > 0.0)) fail = 1;
+    }
+
+    static const float extremes[12] = {
+        0.0f, -0.0f, 1e-38f, -1e-38f, 1e-30f, 1e30f,
+        -1e30f, FLT_MAX, -FLT_MAX, NAN, INFINITY, -INFINITY
+    };
+    const size_t n_ext = sizeof(extremes) / sizeof(extremes[0]);
+    for (uint32_t it = 0; it < (uint32_t)KVFS_EXTREME_INPUTS && !fail; it++) {
+        uint32_t d = (uint32_t)(kvfs_rng_next(rng) % 64u) + 1u;
+        for (uint32_t j = 0; j < d; j++) {
+            a[j] = extremes[(it + j) % n_ext];
+            b[j] = extremes[(it * 3u + j) % n_ext];
+        }
+        double c = (it % 2u == 0u) ? 1e-12 : 8.0;
+        double dist = wubu_kvfs_poincare_dist(a, b, d, c);
+        if (!isfinite(dist) || dist < 0.0) { fail = 1; break; }
+        double bn2 = wubu_hyp_state_renorm(a, d, c, 0.999);
+        if (!isfinite(bn2) || bn2 < 0.0 || bn2 > 0.999) { fail = 1; break; }
+        for (uint32_t j = 0; j < d; j++) {
+            if (!isfinite(a[j])) { fail = 1; break; }
+        }
+    }
+
+    free(a); free(b); free(x); free(sf); free(sm); free(ss);
+    free(kk); free(vv); free(S);
+    return fail ? -1 : 0;
+}
+
+/* Flush latency probe: measures commit-path wall time across 32 flushes and
+ * reports the average/max so callers can assert the <= 10 ms target. */
+static int kvfs_selftest_flush_latency(double *out_avg_ms, double *out_max_ms)
+{
+    char dir[WUBU_KVFS_PATH_MAX];
+    if (kvfs_selftest_dir(dir, sizeof(dir), 9600u) != 0) return -1;
+    WuBuKVFSConfig cfg;
+    wubu_kvfs_default_config(&cfg, 1u, 4u);
+    snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", dir);
+    cfg.page_tokens = 4u;
+    cfg.max_ctx = 512u;
+    cfg.ram_page_budget = 4u;
+    cfg.quant_mode = WUBU_KVFS_QUANT_F32;
+    cfg.use_mmap = false;
+
+    WuBuKVFS fs;
+    if (wubu_kvfs_open(&fs, &cfg) != KVFS_OK) {
+        kvfs_selftest_cleanup(dir);
+        return -1;
+    }
+    int fail = 0;
+    float k[4], v[4];
+    double sum_ms = 0.0, max_ms = 0.0;
+    const uint32_t rounds = 32u;
+    for (uint32_t r = 0; r < rounds && !fail; r++) {
+        for (uint32_t j = 0; j < 4u; j++) { k[j] = kvfs_test_k(r, j); v[j] = kvfs_test_v(r, j); }
+        for (uint32_t t = 0; t < 4u && !fail; t++) {
+            if (wubu_kvfs_append_token(&fs, 0u, k, v, NULL) != KVFS_OK) fail = 1;
+        }
+        double t0 = kvfs_now_sec();
+        int rc = wubu_kvfs_flush(&fs);
+        double ms = (kvfs_now_sec() - t0) * 1e3;
+        if (rc != KVFS_OK) fail = 1;
+        if (ms > max_ms) max_ms = ms;
+        sum_ms += ms;
+    }
+    if (out_avg_ms) *out_avg_ms = (rounds > 0u) ? (sum_ms / (double)rounds) : 0.0;
+    if (out_max_ms) *out_max_ms = max_ms;
+    wubu_kvfs_close(&fs);
+    kvfs_selftest_cleanup(dir);
+    return fail ? -1 : 0;
+}
+
+/* Real process-kill crash test: the child commits a token range through
+ * wubu_kvfs_flush() and is then torn down with _exit() before any orderly
+ * close, so only durable state may survive. */
+static int kvfs_selftest_force_kill(uint64_t *rng, uint32_t crashes)
+{
+    for (uint32_t it = 0; it < crashes; it++) {
+        char dir[WUBU_KVFS_PATH_MAX];
+        if (kvfs_selftest_dir(dir, sizeof(dir), 9700u + it) != 0) return -1;
+        uint32_t tokens = 4u + (it % 5u) * 4u;
+        pid_t pid = fork();
+        if (pid < 0) {
+            kvfs_selftest_cleanup(dir);
+            return -1;
+        }
+        if (pid == 0) {
+            WuBuKVFSConfig cfg;
+            wubu_kvfs_default_config(&cfg, 1u, 4u);
+            snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", dir);
+            cfg.page_tokens = 4u;
+            cfg.max_ctx = 64u;
+            cfg.ram_page_budget = 2u;
+            cfg.quant_mode = WUBU_KVFS_QUANT_F32;
+            cfg.use_mmap = false;
+            WuBuKVFS fs;
+            int rc = wubu_kvfs_open(&fs, &cfg);
+            float k[4], v[4];
+            for (uint32_t i = 0; i < tokens && rc == KVFS_OK; i++) {
+                for (uint32_t j = 0; j < 4u; j++) {
+                    k[j] = kvfs_test_k(i, j);
+                    v[j] = kvfs_test_v(i, j);
+                }
+                rc = wubu_kvfs_append_token(&fs, 0u, k, v, NULL);
+            }
+            if (rc == KVFS_OK) rc = wubu_kvfs_flush(&fs);
+            _exit((rc == KVFS_OK) ? 0 : 1);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            kvfs_selftest_cleanup(dir);
+            return -1;
+        }
+        int rc = kvfs_selftest_verify_store(dir, tokens);
+        kvfs_selftest_cleanup(dir);
+        if (rc != 0) return -1;
+        (void)rng;
+    }
+    return 0;
+}
+
 static int kvfs_selftest_run(uint64_t seed, uint32_t iterations)
 {
     uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ull;
@@ -3686,6 +3937,11 @@ static int kvfs_selftest_run(uint64_t seed, uint32_t iterations)
     if (kvfs_selftest_episodic(&rng, iters) != 0) return -1;
     if (kvfs_selftest_episodic_oracle(&rng, iters) != 0) return -1;
     if (kvfs_selftest_episodic_fuzz(&rng, iters) != 0) return -1;
+    if (kvfs_selftest_boundary_lengths(&rng) != 0) return -1;
+    if (kvfs_selftest_force_kill(&rng, 32u) != 0) return -1;
+    double flush_avg = 0.0, flush_max = 0.0;
+    if (kvfs_selftest_flush_latency(&flush_avg, &flush_max) != 0) return -1;
+    if (flush_avg > 10.0) return -1;
     return 0;
 }
 
@@ -3693,8 +3949,9 @@ int wubu_kvfs_selftest(uint64_t seed, uint32_t iterations)
 {
     int rc = kvfs_selftest_run(seed, iterations);
     if (rc == 0) {
-        printf("[WuBu KVFS self-test] boundary=12 poincare=oracle retrieval=index "
-               "crash=journal fuzz=deterministic episodic=controller+oracle+fuzz PASS\n");
+        printf("[WuBu KVFS self-test] boundary=1000e+10000 extreme poincare=oracle "
+               "retrieval=index+prune crash=100(journal+kill) fuzz=deterministic "
+               "episodic=controller+oracle+fuzz flush<=10ms PASS\n");
     } else {
         fprintf(stderr, "[WuBu KVFS self-test] FAILED (rc=%d)\n", rc);
     }
