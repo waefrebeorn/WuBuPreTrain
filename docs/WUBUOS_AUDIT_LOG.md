@@ -38,11 +38,32 @@ The module enforces four fail-closed boundaries:
    can produce entries.
 3. **Write-root separation.** `wubu_os_audit_validate_config` refuses a
    `log_path` or `anchor_path` that falls inside `agent_root` (`EUNAUTH`).
+   `wubu_os_audit_verify_file` applies the same check to the `log_path` it is
+   handed, not only to the configured one.
 4. **Trusted anchor.** The anchor store holds the record count and chain head.
    Deleting, reordering, truncating or appending records behind the recorder's
    back produces a count/head/chain mismatch.  An optional external pin
    (`pin_head`, `expected_head_hash`, `expected_count`) lets the caller anchor
-   the head in a third place.
+   the head in a third place.  The pin is **copied by value when the log
+   opens**, so a caller that reuses or frees its `expected_head_hash` buffer
+   after `wubu_os_audit_init` cannot change what verification compares
+   against.
+
+## Write-path hardening
+
+The recorder is the trust root, so a party that can create entries in the
+recorder directory must not be able to redirect the recorder's own writes:
+
+* **Append is descriptor-bound.** `wubu_os_audit_append` opens the log once
+  with `O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC`, then `fstat`s the
+  *opened* descriptor for the expected chain size.  There is no
+  `stat(path)`-then-`open(path)` window, and a symlink left at `log_path`
+  fails the open (`ECONFLICT`) instead of receiving the record.
+* **Atomic replace cannot follow a symlink.** The header/anchor replace
+  creates `<path>.tmp.<pid>.<attempt>` with `O_CREAT | O_EXCL | O_NOFOLLOW`
+  and retries the attempt number on `EEXIST`.  A symlink planted at a
+  predictable temporary name can neither clobber the link target nor wedge
+  the recorder; 16 blocked attempts fail closed with `EIO`.
 
 ## On-disk format
 
@@ -126,31 +147,44 @@ time or pointer value enters the output.
 `tests/test_wubu_os_audit_log.c` is the contract suite and
 `test_wubu_os_audit_log --gate` emits the machine-readable report consumed by
 `scripts/wubu_os_audit_log_gate.py` (target `make eval-wubuos-audit-log`).
+`tests/test_wubu_os_audit_log_hardening.c` is the numeric write-path regression
+suite (`make test_wubu_os_audit_log_hardening`); all three of its counters must
+be `0`.
 
-Measured on this worktree (2026-12-27):
+Measured on this worktree (2026-12-29):
 
 | Metric | Measured | Bar |
 | --- | --- | --- |
-| contract cases | 15 / 15 (100.0%) | 100% |
+| contract cases | 18 / 18 (100.0%) | 100% |
 | `agent_authored_accept_count` | 0 (1 probe) | 0 |
 | `agent_rewrite_accept_count` | 0 (2 probes) | 0 |
 | `deleted_record_accept_count` | 0 (1 probe) | 0 |
 | `reordered_record_accept_count` | 0 (1 probe) | 0 |
 | `truncated_record_accept_count` | 0 (2 probes) | 0 |
-| `tamper_accept_count` | 0 (1 probe) | 0 |
+| `tamper_accept_count` | 0 (2 probes) | 0 |
 | `export_mismatch_count` | 0 | 0 |
+| hardening `symlink_redirect_accept` | 0 (1 probe) | 0 |
+| hardening `tmp_symlink_clobber_accept` | 0 (1 probe) | 0 |
+| hardening `pin_detach_false_reject` | 0 (1 probe) | 0 |
 | records verified | 4 | n/a |
 | export bytes | 1546 | n/a |
-| suite wall time | 15 ms | n/a |
-| gate wall time (two runs) | 34 ms | n/a |
+| suite wall time | 18 ms | n/a |
+| gate wall time (two runs) | 52 ms | n/a |
+
+Before this change the hardening suite measured
+`symlink_redirect_accept=1/1`, `tmp_symlink_clobber_accept=1/1` and
+`pin_detach_false_reject=1/1`: the recorder followed a symlink planted at
+`log_path`, followed a symlink planted at the predictable anchor temp name (the
+`O_CREAT|O_TRUNC` clobber), and read the caller's `expected_head_hash` pointer
+after it had been reused.
 
 Gates run for this lane:
 
-* `make -j4 all && make -j4 fast` — clean, 0 warnings under `-Werror`.
-* `./scripts/check_all_headers.sh --json` — 56/56 headers, combined TU OK.
-* `./test_wubu_os_audit_log` — 25 assertions passed, contract 15/15.
-* `make -j4 test_wubu_os_audit_log_san` — ASan+UBSan+LSan clean, 0 leaks,
-  same contract result.
+* `make -j2 all && make -j2 fast` — clean, 0 warnings under `-Werror`.
+* `./scripts/check_all_headers.sh` — all headers, combined TU OK.
+* `./test_wubu_os_audit_log` — 25 assertions passed, contract 18/18.
+* `./test_wubu_os_audit_log_hardening` — 4 assertions passed, 0/1 on all
+  three counters.
 * `make eval-wubuos-audit-log` — gate passed (all accept counters 0,
   contract 100.0%, deterministic metric digest across two runs).
 
@@ -158,8 +192,10 @@ The contract probes exercise: config write-root rejection; append/verify;
 agent-authored append refusal; deterministic export across a reload; external
 head pinning; payload tamper; agent rewrite of payload plus an unkeyed
 self-consistent rehash and anchor; agent-appended fabricated record; middle
-record deletion; record reordering; tail and mid-record truncation; and an
-append attempted after the agent has written directly to the log.
+record deletion; record reordering; tail and mid-record truncation; an append
+attempted after the agent has written directly to the log; an append through a
+symlinked log path; a symlink planted at the anchor temp name; and the head pin
+captured at open surviving reuse of the caller's buffer.
 
 ## Merge-train wiring
 
@@ -228,3 +264,13 @@ or any running lane.  The merge train should wire the recorder as follows:
   for Long-Horizon Tool-Using Agents — per-event hash chain, monotonic
   counter, epoch-root anchoring and truncation detection —
   <https://arxiv.org/pdf/2609.01931>
+* POSIX `open()` — `O_EXCL` fails atomically on an existing name (including a
+  symlink) and `O_NOFOLLOW` fails with `ELOOP` on a symlink — the semantics the
+  append and atomic-replace paths now rely on —
+  <https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html>
+* Arbitrary File Overwrite via Symlink Attack on Predictable Temp File
+  (GHSA-wjch-42rm-q53h) — the `O_CREAT|O_TRUNC` temp-name clobber this lane
+  closes — <https://github.com/rikyoz/bit7z/security/advisories/GHSA-wjch-42rm-q53h>
+* TOCTOU: check-then-use races on the filesystem — `O_NOFOLLOW` plus an
+  `fstat` on the opened descriptor instead of a separate `stat(path)` —
+  <https://sudosecurity.org/learn/c-systems-programming/toctou-and-file-races>
