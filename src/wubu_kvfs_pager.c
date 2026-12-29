@@ -42,6 +42,13 @@
 #define PAGER_JOURNAL_ST_COMMIT  1u
 #define PAGER_JOURNAL_OP_MASK   1u
 
+/* Page header flags.  ROW_SCALES marks an INT8 payload that prepends a compact
+ * per-row (per-token) min/step fp16 scale table for both K and V so high
+ * magnitude rows no longer dominate the page error budget. */
+#define PAGER_PAGE_FLAG_ROW_SCALES 1u
+#define PAGER_ROW_SCALE_BYTES      4u  /* fp16 min + fp16 step per row */
+#define PAGER_PAGE_FLAG_MASK       PAGER_PAGE_FLAG_ROW_SCALES
+
 /* Deterministic pager status codes (all failures are negative). */
 typedef enum {
     PAGER_OK        =  0,
@@ -815,11 +822,166 @@ static size_t pager_tensor_bytes(uint32_t token_count, uint32_t d, uint32_t quan
     return 0u;
 }
 
-static size_t pager_data_bytes(uint32_t token_count, uint32_t d, uint32_t quant_mode)
+static size_t pager_row_meta_bytes(uint32_t token_count, uint32_t flags)
+{
+    if ((flags & PAGER_PAGE_FLAG_ROW_SCALES) == 0u) return 0u;
+    return 2u * (size_t)token_count * PAGER_ROW_SCALE_BYTES;
+}
+
+static size_t pager_data_bytes_flags(uint32_t token_count, uint32_t d,
+                                     uint32_t quant_mode, uint32_t flags)
 {
     size_t lm = (size_t)d * sizeof(float);
     size_t t = pager_tensor_bytes(token_count, d, quant_mode);
-    return lm + 2u * t;
+    size_t rm = pager_row_meta_bytes(token_count, flags);
+    if (t == 0u) return 0u;
+    if (lm > SIZE_MAX - rm) return 0u;
+    if (t > (SIZE_MAX - lm - rm) / 2u) return 0u;
+    return lm + rm + 2u * t;
+}
+
+static size_t pager_data_bytes(uint32_t token_count, uint32_t d, uint32_t quant_mode)
+{
+    return pager_data_bytes_flags(token_count, d, quant_mode, 0u);
+}
+
+/* Per-row INT8 codec: each token row stores its own fp16 min/step pair in the
+ * compact meta table, then 8-bit levels.  Encoding quantizes against the
+ * fp16-reconstructed metadata so decode error is bounded by half the stored
+ * row step. */
+static int pager_encode_tensor_rows_i8(const float *src, uint32_t rows,
+                                       uint32_t cols, double curv_scale,
+                                       float *out_min, float *out_scale,
+                                       uint8_t *meta, uint8_t *dst)
+{
+    if (!out_min || !out_scale) return PAGER_EINVAL;
+    if (rows == 0u || cols == 0u) return PAGER_EINVAL;
+    if (!src || !meta || !dst) return PAGER_EINVAL;
+    if (!isfinite(curv_scale) || curv_scale <= 0.0) return PAGER_EFINITE;
+    double levels = (double)pager_quant_levels(WUBU_KVFS_PAGER_QUANT_INT8);
+    if (!(levels > 0.0)) return PAGER_EINVAL;
+    double gmin = (double)src[0];
+    double gmax = (double)src[0];
+    for (uint32_t r = 0u; r < rows; r++) {
+        const float *row = src + (size_t)r * (size_t)cols;
+        double rmin = (double)row[0];
+        double rmax = (double)row[0];
+        for (uint32_t j = 0u; j < cols; j++) {
+            double x = (double)row[j];
+            if (!isfinite(x)) return PAGER_EFINITE;
+            if (x < rmin) rmin = x;
+            if (x > rmax) rmax = x;
+        }
+        if (rmin < gmin) gmin = rmin;
+        if (rmax > gmax) gmax = rmax;
+        double range = rmax - rmin;
+        if (!isfinite(range) || range < 0.0) return PAGER_EFINITE;
+        double eps_floor = DBL_EPSILON * (fabs(rmin) + fabs(rmax) + 1.0);
+        double base = range / levels;
+        if (base < eps_floor) base = 0.0;
+        double step_meta = base / curv_scale;
+        if (!isfinite(step_meta)) step_meta = (double)FLT_MAX;
+        if (step_meta > (double)FLT_MAX) step_meta = (double)FLT_MAX;
+        uint16_t hmin = pager_f32_to_f16((float)rmin);
+        uint16_t hstep = pager_f32_to_f16((float)step_meta);
+        /* Quantize against the fp16 metadata actually persisted on disk. */
+        double mn = (double)pager_f16_to_f32(hmin);
+        double eff = (double)pager_f16_to_f32(hstep) * curv_scale;
+        uint8_t *mrow = meta + (size_t)r * PAGER_ROW_SCALE_BYTES;
+        mrow[0] = (uint8_t)(hmin & 0xFFu);
+        mrow[1] = (uint8_t)((hmin >> 8) & 0xFFu);
+        mrow[2] = (uint8_t)(hstep & 0xFFu);
+        mrow[3] = (uint8_t)((hstep >> 8) & 0xFFu);
+        uint8_t *qrow = dst + (size_t)r * (size_t)cols;
+        for (uint32_t j = 0u; j < cols; j++) {
+            double q = 0.0;
+            if (eff > 0.0 && isfinite(eff)) {
+                q = ((double)row[j] - mn) / eff;
+                if (q < 0.0) q = 0.0;
+                if (q > levels) q = levels;
+                q = floor(q + 0.5);
+            }
+            qrow[j] = (uint8_t)((uint32_t)q & 0xFFu);
+        }
+    }
+    double final_range = gmax - gmin;
+    if (!isfinite(final_range)) return PAGER_EFINITE;
+    double floor_g = DBL_EPSILON * (fabs(gmin) + fabs(gmax) + 1.0);
+    double base_g = final_range / levels;
+    if (base_g < floor_g) base_g = 0.0;
+    double scale_out = (base_g > 0.0) ? (base_g / curv_scale) : 0.0;
+    if (!isfinite(scale_out) || scale_out > (double)FLT_MAX) {
+        scale_out = (double)FLT_MAX;
+    }
+    *out_min = (float)gmin;
+    *out_scale = (float)scale_out;
+    return PAGER_OK;
+}
+
+static int pager_decode_tensor_rows_i8(const uint8_t *meta, uint32_t rows,
+                                       uint32_t cols, double curv_scale,
+                                       const uint8_t *src, float *dst)
+{
+    if (rows == 0u || cols == 0u) return PAGER_EINVAL;
+    if (!meta || !src || !dst) return PAGER_EINVAL;
+    if (!isfinite(curv_scale) || curv_scale <= 0.0) return PAGER_EFINITE;
+    for (uint32_t r = 0u; r < rows; r++) {
+        const uint8_t *mrow = meta + (size_t)r * PAGER_ROW_SCALE_BYTES;
+        uint16_t hmin = (uint16_t)((uint16_t)mrow[0] |
+                                   ((uint16_t)mrow[1] << 8));
+        uint16_t hstep = (uint16_t)((uint16_t)mrow[2] |
+                                    ((uint16_t)mrow[3] << 8));
+        double mn = (double)pager_f16_to_f32(hmin);
+        double st = (double)pager_f16_to_f32(hstep);
+        double eff = st * curv_scale;
+        if (!isfinite(mn) || !isfinite(st) || st < 0.0 || !isfinite(eff)) {
+            return PAGER_ECORRUPT;
+        }
+        const uint8_t *qrow = src + (size_t)r * (size_t)cols;
+        float *drow = dst + (size_t)r * (size_t)cols;
+        for (uint32_t j = 0u; j < cols; j++) {
+            double v = mn + (double)qrow[j] * eff;
+            if (!isfinite(v)) return PAGER_ECORRUPT;
+            drow[j] = (float)v;
+        }
+    }
+    return PAGER_OK;
+}
+
+static double pager_page_range(const float *k, const float *v, size_t elems,
+                               double *out_range);
+
+/* Error-aware packing choice: only spend the per-row scale table when the
+ * worst token row has a strictly smaller dynamic range than the whole page,
+ * i.e. when row scaling actually tightens the reconstruction error bound. */
+static bool pager_rows_need_scales(const float *k, const float *v,
+                                   uint32_t token_count, uint32_t d)
+{
+    if (token_count < 2u || d < 2u) return false;
+    double page_range = pager_page_range(k, v, (size_t)token_count * (size_t)d, NULL);
+    if (!(page_range > 0.0) || !isfinite(page_range)) return false;
+    double sum_ranges = 0.0;
+    for (uint32_t t = 0u; t < token_count; t++) {
+        const float *kr = k + (size_t)t * (size_t)d;
+        const float *vr = v + (size_t)t * (size_t)d;
+        double lo = (double)kr[0];
+        double hi = (double)kr[0];
+        for (uint32_t j = 0u; j < d; j++) {
+            double a = (double)kr[j];
+            double b = (double)vr[j];
+            if (a < lo) lo = a;
+            if (a > hi) hi = a;
+            if (b < lo) lo = b;
+            if (b > hi) hi = b;
+        }
+        double range = hi - lo;
+        if (!isfinite(range)) return false;
+        sum_ranges += range;
+    }
+    double levels = (double)pager_quant_levels(WUBU_KVFS_PAGER_QUANT_INT8);
+    double uniform = (double)token_count * page_range;
+    if (!(levels > 0.0) || !isfinite(sum_ranges)) return false;
+    return sum_ranges > 0.0 && sum_ranges < uniform * ((levels - 1.0) / levels);
 }
 
 /* Error-budget-driven mode choice: honour the configured mode unless the
@@ -2080,7 +2242,17 @@ static int pager_decode_view(const WuBuKVFSPagerConfig *cfg, uint32_t layer,
         if (crc_bad) *crc_bad = true;
         return -2;
     }
-    size_t expect_data = pager_data_bytes(h.token_count, h.d_model, h.quant_mode);
+    if ((h.flags & ~PAGER_PAGE_FLAG_MASK) != 0u) {
+        if (crc_bad) *crc_bad = true;
+        return PAGER_ECORRUPT;
+    }
+    if ((h.flags & PAGER_PAGE_FLAG_ROW_SCALES) != 0u &&
+        h.quant_mode != WUBU_KVFS_PAGER_QUANT_INT8) {
+        if (crc_bad) *crc_bad = true;
+        return PAGER_ECORRUPT;
+    }
+    size_t expect_data = pager_data_bytes_flags(h.token_count, h.d_model,
+                                                h.quant_mode, h.flags);
     if ((size_t)h.data_bytes != expect_data ||
         (size_t)h.payload_bytes != expect_data + PAGER_TRAILER_BYTES) {
         if (crc_bad) *crc_bad = true;
@@ -2132,22 +2304,36 @@ static int pager_decode_view(const WuBuKVFSPagerConfig *cfg, uint32_t layer,
     }
     if (out_k || out_v) {
         size_t tbytes = pager_tensor_bytes(h.token_count, h.d_model, h.quant_mode);
-        const uint8_t *k_ptr = payload + d * sizeof(float);
+        size_t rm_one = (size_t)h.token_count * PAGER_ROW_SCALE_BYTES;
+        bool row_scales = (h.flags & PAGER_PAGE_FLAG_ROW_SCALES) != 0u;
+        const uint8_t *k_meta = payload + d * sizeof(float);
+        const uint8_t *v_meta = k_meta + (row_scales ? rm_one : 0u);
+        const uint8_t *k_ptr = v_meta + (row_scales ? rm_one : 0u);
         const uint8_t *v_ptr = k_ptr + tbytes;
         size_t elems = (size_t)h.token_count * d;
         double cs = (double)h.curvature_scale;
         int drc = PAGER_OK;
         if (out_k) {
-            drc = pager_decode_tensor(k_ptr, elems, h.quant_mode, cs,
-                                      h.kmin, h.kscale, out_k);
+            if (row_scales) {
+                drc = pager_decode_tensor_rows_i8(k_meta, h.token_count,
+                                                  h.d_model, cs, k_ptr, out_k);
+            } else {
+                drc = pager_decode_tensor(k_ptr, elems, h.quant_mode, cs,
+                                          h.kmin, h.kscale, out_k);
+            }
             if (drc != PAGER_OK) {
                 if (crc_bad) *crc_bad = true;
                 return PAGER_ECORRUPT;
             }
         }
         if (out_v) {
-            drc = pager_decode_tensor(v_ptr, elems, h.quant_mode, cs,
-                                      h.vmin, h.vscale, out_v);
+            if (row_scales) {
+                drc = pager_decode_tensor_rows_i8(v_meta, h.token_count,
+                                                  h.d_model, cs, v_ptr, out_v);
+            } else {
+                drc = pager_decode_tensor(v_ptr, elems, h.quant_mode, cs,
+                                          h.vmin, h.vscale, out_v);
+            }
             if (drc != PAGER_OK) {
                 if (crc_bad) *crc_bad = true;
                 return PAGER_ECORRUPT;
@@ -2401,14 +2587,23 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
                                       p->cfg.curvature_scale_max);
 
     size_t lm_bytes = (size_t)d * sizeof(float);
+    uint32_t page_flags = 0u;
+    if (mode == WUBU_KVFS_PAGER_QUANT_INT8 &&
+        pager_rows_need_scales(s->k_buf, s->v_buf, T, d)) {
+        page_flags |= PAGER_PAGE_FLAG_ROW_SCALES;
+    }
     size_t tbytes = pager_tensor_bytes(T, d, mode);
     if (tbytes == 0u) {
         return PAGER_ECAPACITY;
     }
-    if (tbytes > (SIZE_MAX - lm_bytes - PAGER_TRAILER_BYTES) / 2u) {
+    size_t rm_bytes = pager_row_meta_bytes(T, page_flags);
+    if (lm_bytes > SIZE_MAX - rm_bytes) {
         return PAGER_ECAPACITY;
     }
-    size_t data_bytes = lm_bytes + 2u * tbytes;
+    if (tbytes > (SIZE_MAX - lm_bytes - rm_bytes - PAGER_TRAILER_BYTES) / 2u) {
+        return PAGER_ECAPACITY;
+    }
+    size_t data_bytes = lm_bytes + rm_bytes + 2u * tbytes;
     size_t payload_bytes = data_bytes + PAGER_TRAILER_BYTES;
     if (payload_bytes > UINT32_MAX) {
         return PAGER_ECAPACITY;
@@ -2421,11 +2616,26 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
     for (uint32_t j = 0; j < d; j++) pager_put_f32(payload + 4u * j, landmark[j]);
 
     float kmin = 0.0f, kscale = 0.0f, vmin = 0.0f, vscale = 0.0f;
-    int erc = pager_encode_tensor(s->k_buf, elems, mode, cs, &kmin, &kscale,
+    int erc = PAGER_OK;
+    if (page_flags & PAGER_PAGE_FLAG_ROW_SCALES) {
+        size_t meta_one = (size_t)T * PAGER_ROW_SCALE_BYTES;
+        uint8_t *k_meta = payload + lm_bytes;
+        uint8_t *v_meta = k_meta + meta_one;
+        uint8_t *k_data = v_meta + meta_one;
+        uint8_t *v_data = k_data + tbytes;
+        erc = pager_encode_tensor_rows_i8(s->k_buf, T, d, cs, &kmin, &kscale,
+                                          k_meta, k_data);
+        if (erc == PAGER_OK) {
+            erc = pager_encode_tensor_rows_i8(s->v_buf, T, d, cs, &vmin,
+                                              &vscale, v_meta, v_data);
+        }
+    } else {
+        erc = pager_encode_tensor(s->k_buf, elems, mode, cs, &kmin, &kscale,
                                   payload + lm_bytes);
-    if (erc == PAGER_OK) {
-        erc = pager_encode_tensor(s->v_buf, elems, mode, cs, &vmin, &vscale,
-                                  payload + lm_bytes + tbytes);
+        if (erc == PAGER_OK) {
+            erc = pager_encode_tensor(s->v_buf, elems, mode, cs, &vmin, &vscale,
+                                      payload + lm_bytes + tbytes);
+        }
     }
     if (erc != PAGER_OK) {
         return erc;
@@ -2446,7 +2656,7 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
     h.data_bytes      = (uint32_t)data_bytes;
     h.payload_bytes   = (uint32_t)payload_bytes;
     h.crc32c          = crc;
-    h.flags           = 0u;
+    h.flags           = page_flags;
     h.curvature       = (float)p->cfg.curvature;
     h.curvature_scale = (float)cs;
     h.kmin = kmin;
@@ -2790,6 +3000,227 @@ static int pager_config_apply_cli(WuBuKVFSPagerConfig *cfg, const char *arg)
     return PAGER_OK;
 }
 
+/* ---------------- CRC checkpoint section ----------------
+ * A self-describing checkpoint manifest (`checkpoint.wkvfc`) serializes the
+ * config fingerprint plus per-page metadata and payload CRC32C.  It is written
+ * atomically after a flush and replay-verified against the on-disk page files
+ * during scan; corrupt manifests are quarantined rather than trusted. */
+
+#define PAGER_CHECKPOINT_MAGIC        "WKVFMANI"
+#define PAGER_CHECKPOINT_HEADER_BYTES 48u
+#define PAGER_CHECKPOINT_ENTRY_BYTES  56u
+#define PAGER_CHECKPOINT_CRC_BYTES    4u
+#define PAGER_CHECKPOINT_MAX_BYTES    (64u * 1024u * 1024u)
+
+static void pager_checkpoint_path(const char *dir, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/checkpoint.wkvfc", dir);
+}
+
+static void pager_checkpoint_quarantine(const char *dir)
+{
+    char path[WUBU_KVFS_PAGER_PATH_MAX + 64u];
+    char qpath[WUBU_KVFS_PAGER_PATH_MAX + 96u];
+    pager_checkpoint_path(dir, path, sizeof(path));
+    snprintf(qpath, sizeof(qpath), "%s/checkpoint.wkvfc.quarantine", dir);
+    (void)rename(path, qpath);
+}
+
+static int pager_checkpoint_write(WuBuKVFSPager *p)
+{
+    if (!p || !p->opened || !p->layers) return PAGER_EINVAL;
+    uint32_t page_count = 0u;
+    for (uint32_t l = 0u; l < p->cfg.n_layers; l++) {
+        const PagerLayer *pl = &p->layers[l].l;
+        if (!pl->info) continue;
+        for (uint32_t i = 0u; i < pl->n_pages; i++) {
+            if (pl->info[i].token_count > 0u) page_count++;
+        }
+    }
+    if (page_count == 0u) return PAGER_OK;
+    size_t body = PAGER_CHECKPOINT_HEADER_BYTES +
+                  (size_t)page_count * PAGER_CHECKPOINT_ENTRY_BYTES;
+    if (body > PAGER_CHECKPOINT_MAX_BYTES) return PAGER_ECAPACITY;
+    size_t total = body + PAGER_CHECKPOINT_CRC_BYTES;
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return PAGER_ENOMEM;
+
+    memcpy(buf, PAGER_CHECKPOINT_MAGIC, 8u);
+    pager_put_u32(buf + 8u, PAGER_CHECKPOINT_HEADER_BYTES);
+    pager_put_u32(buf + 12u, 0u);
+    pager_put_u32(buf + 16u, p->cfg.n_layers);
+    pager_put_u32(buf + 20u, p->cfg.d_model);
+    pager_put_u32(buf + 24u, p->cfg.page_tokens);
+    pager_put_u32(buf + 28u, page_count);
+    uint64_t fp = pager_config_fingerprint(&p->cfg);
+    pager_put_u32(buf + 32u, (uint32_t)(fp & 0xFFFFFFFFu));
+    pager_put_u32(buf + 36u, (uint32_t)(fp >> 32));
+    pager_put_u32(buf + 40u, p->cfg.quant_mode);
+    pager_put_u32(buf + 44u, 0u);
+
+    size_t off = PAGER_CHECKPOINT_HEADER_BYTES;
+    for (uint32_t l = 0u; l < p->cfg.n_layers; l++) {
+        const PagerLayer *pl = &p->layers[l].l;
+        if (!pl->info) continue;
+        for (uint32_t i = 0u; i < pl->n_pages; i++) {
+            const WuBuKVFSPagerPageInfo *pi = &pl->info[i];
+            if (pi->token_count == 0u) continue;
+            uint8_t *e = buf + off;
+            pager_put_u32(e + 0u, l);
+            pager_put_u32(e + 4u, i);
+            pager_put_u32(e + 8u, pi->token_count);
+            pager_put_u32(e + 12u, pi->quant_mode);
+            pager_put_u32(e + 16u, pi->data_bytes);
+            pager_put_u32(e + 20u, pi->payload_bytes);
+            pager_put_f32(e + 24u, pi->kmin);
+            pager_put_f32(e + 28u, pi->kscale);
+            pager_put_f32(e + 32u, pi->vmin);
+            pager_put_f32(e + 36u, pi->vscale);
+            pager_put_f32(e + 40u, pi->curvature_scale);
+            pager_put_f32(e + 44u, pi->landmark_norm2);
+            pager_put_u32(e + 48u, pi->crc32c);
+            pager_put_u32(e + 52u, 0u);
+            off += PAGER_CHECKPOINT_ENTRY_BYTES;
+        }
+    }
+    uint32_t crc = wubu_kvfs_pager_crc32c(buf, body);
+    pager_put_u32(buf + body, crc);
+
+    char path[WUBU_KVFS_PAGER_PATH_MAX + 64u];
+    char tmp[WUBU_KVFS_PAGER_PATH_MAX + 80u];
+    pager_checkpoint_path(p->cfg.dir_path, path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int rc = (fd >= 0) ? pager_write_all(fd, buf, total) : -1;
+    if (fd >= 0 && rc == 0 && p->cfg.sync_on_write) (void)fsync(fd);
+    if (fd >= 0) (void)close(fd);
+    if (rc == 0 && rename(tmp, path) != 0) rc = -1;
+    if (rc != 0) (void)unlink(tmp);
+    free(buf);
+    return (rc == 0) ? PAGER_OK : PAGER_EIO;
+}
+
+/* Replay verification of the checkpoint against committed page files.  The
+ * manifest CRC is checked first, then every entry's payload CRC/size/quant
+ * metadata is matched to the page header on disk.  Returns PAGER_EBOUNDS when
+ * no checkpoint exists. */
+static int pager_checkpoint_verify(const WuBuKVFSPagerConfig *cfg,
+                                   uint32_t *out_entries)
+{
+    if (!cfg) return PAGER_EINVAL;
+    if (out_entries) *out_entries = 0u;
+    char path[WUBU_KVFS_PAGER_PATH_MAX + 64u];
+    pager_checkpoint_path(cfg->dir_path, path, sizeof(path));
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return PAGER_EBOUNDS;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)PAGER_CHECKPOINT_HEADER_BYTES ||
+        (uint64_t)st.st_size > (uint64_t)PAGER_CHECKPOINT_MAX_BYTES) {
+        (void)close(fd);
+        pager_checkpoint_quarantine(cfg->dir_path);
+        return PAGER_ECORRUPT;
+    }
+    size_t size = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf) {
+        (void)close(fd);
+        return PAGER_ENOMEM;
+    }
+    size_t got = 0u;
+    while (got < size) {
+        ssize_t r = read(fd, buf + got, size - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    (void)close(fd);
+    if (got != size || memcmp(buf, PAGER_CHECKPOINT_MAGIC, 8u) != 0) {
+        free(buf);
+        pager_checkpoint_quarantine(cfg->dir_path);
+        return PAGER_ECORRUPT;
+    }
+    uint32_t hdr_bytes = pager_get_u32(buf + 8u);
+    uint32_t n_layers = pager_get_u32(buf + 16u);
+    uint32_t d_model = pager_get_u32(buf + 20u);
+    uint32_t page_tokens = pager_get_u32(buf + 24u);
+    uint32_t page_count = pager_get_u32(buf + 28u);
+    uint64_t fp_lo = (uint64_t)pager_get_u32(buf + 32u);
+    uint64_t fp_hi = (uint64_t)pager_get_u32(buf + 36u);
+    uint32_t quant_mode = pager_get_u32(buf + 40u);
+    if (hdr_bytes != PAGER_CHECKPOINT_HEADER_BYTES ||
+        n_layers != cfg->n_layers || d_model != cfg->d_model ||
+        page_tokens != cfg->page_tokens ||
+        quant_mode != cfg->quant_mode) {
+        free(buf);
+        return PAGER_ECORRUPT;
+    }
+    uint64_t want_fp = pager_config_fingerprint(cfg);
+    if (fp_lo != (want_fp & 0xFFFFFFFFu) || fp_hi != (want_fp >> 32)) {
+        free(buf);
+        return PAGER_ECORRUPT;
+    }
+    if (page_count == 0u ||
+        (size_t)page_count > (SIZE_MAX - hdr_bytes) / PAGER_CHECKPOINT_ENTRY_BYTES) {
+        free(buf);
+        pager_checkpoint_quarantine(cfg->dir_path);
+        return PAGER_ECORRUPT;
+    }
+    size_t body = hdr_bytes +
+                  (size_t)page_count * PAGER_CHECKPOINT_ENTRY_BYTES;
+    if (size != body + PAGER_CHECKPOINT_CRC_BYTES) {
+        free(buf);
+        pager_checkpoint_quarantine(cfg->dir_path);
+        return PAGER_ECORRUPT;
+    }
+    uint32_t want_crc = wubu_kvfs_pager_crc32c(buf, body);
+    if (pager_get_u32(buf + body) != want_crc) {
+        free(buf);
+        pager_checkpoint_quarantine(cfg->dir_path);
+        return PAGER_ECRC;
+    }
+    for (uint32_t i = 0u; i < page_count; i++) {
+        const uint8_t *e = buf + hdr_bytes + (size_t)i * PAGER_CHECKPOINT_ENTRY_BYTES;
+        uint32_t layer = pager_get_u32(e + 0u);
+        uint32_t page_idx = pager_get_u32(e + 4u);
+        uint32_t tokens = pager_get_u32(e + 8u);
+        uint32_t qmode = pager_get_u32(e + 12u);
+        uint32_t data_bytes = pager_get_u32(e + 16u);
+        uint32_t crc = pager_get_u32(e + 48u);
+        char ppath[WUBU_KVFS_PAGER_PATH_MAX + 64u];
+        pager_page_path(cfg->dir_path, layer, page_idx, ppath, sizeof(ppath));
+        PagerFileView view;
+        if (pager_view_open(cfg, ppath, &view, NULL) != 0) {
+            free(buf);
+            pager_checkpoint_quarantine(cfg->dir_path);
+            return PAGER_ECORRUPT;
+        }
+        WuBuKVFSPagerPageHeader h;
+        bool ok = pager_unpack_header(view.data, view.size, &h) &&
+                  memcmp(h.magic, WUBU_KVFS_PAGER_MAGIC, 8u) == 0 &&
+                  h.layer_id == layer && h.page_idx == page_idx &&
+                  h.token_count == tokens && h.quant_mode == qmode &&
+                  h.data_bytes == data_bytes && h.crc32c == crc;
+        if (ok) {
+            const uint8_t *payload = view.data + PAGER_HEADER_BYTES;
+            uint32_t pcr = wubu_kvfs_pager_crc32c(payload, (size_t)h.data_bytes);
+            ok = (pcr == h.crc32c &&
+                  pager_get_u32(payload + h.data_bytes) == h.crc32c);
+        }
+        pager_view_close(&view);
+        if (!ok) {
+            free(buf);
+            pager_checkpoint_quarantine(cfg->dir_path);
+            return PAGER_ECORRUPT;
+        }
+    }
+    free(buf);
+    if (out_entries) *out_entries = page_count;
+    return PAGER_OK;
+}
+
 /* All thresholds come from cfg (WuBuConfig-style fields, overridable with
  * --kvfs-pager-* flags); open validates ranges before touching disk and
  * loads the quantized (INT4/INT8/FP16) page metadata from any existing files. */
@@ -2935,6 +3366,8 @@ int wubu_kvfs_pager_flush(WuBuKVFSPager *p)
         }
     }
     if (p->journal_fd >= 0 && p->cfg.sync_on_write) (void)fsync(p->journal_fd);
+    int ckrc = pager_checkpoint_write(p);
+    if (ckrc != PAGER_OK) return ckrc;
     if (p->cfg.sync_on_write) pager_fsync_dir(p->cfg.dir_path);
     return PAGER_OK;
 }
@@ -3011,6 +3444,13 @@ int wubu_kvfs_pager_scan(WuBuKVFSPager *p)
         }
         pl->total_tokens = total;
     }
+    /* Replay-verify the CRC checkpoint section against the scanned pages.
+     * A corrupt manifest is quarantined by the verifier; scan still succeeds
+     * because the directory itself remains the source of truth. */
+    uint32_t ck_entries = 0u;
+    int ckrc = pager_checkpoint_verify(&p->cfg, &ck_entries);
+    if (ckrc == PAGER_OK && ck_entries > 0u) p->stats.recoveries++;
+    else if (ckrc == PAGER_ECRC || ckrc == PAGER_ECORRUPT) p->stats.crc_errors++;
     return 0;
 }
 
@@ -3392,8 +3832,10 @@ static int pager_view_landmark_only(WuBuKVFSPager *p, uint32_t layer, uint32_t p
 }
 
 /* Append packs each completed page with the error-aware quantized page mode
- * (INT4/INT8/FP16) selected from the WuBuConfig-style thresholds; the
- * --kvfs-pager-quant CLI flag overrides the requested ceiling. */
+ * (INT4/INT8/FP16, plus per-row-scaled INT8) selected from the WuBuConfig-style
+ * thresholds; the --kvfs-pager-quant CLI flag overrides the requested ceiling.
+ * Journal commit records carry a filled CRC before I/O and every call updates
+ * the structured stats counters (tokens, pages, bytes, journal commits). */
 int wubu_kvfs_pager_append_tokens(WuBuKVFSPager *p, uint32_t layer,
                                   const float *k, const float *v,
                                   uint32_t n_tokens, uint64_t *out_pos)
@@ -4234,6 +4676,10 @@ typedef struct {
     uint32_t index_failures;
     uint32_t bench_cases;
     uint32_t bench_failures;
+    uint32_t row_scale_cases;
+    uint32_t row_scale_failures;
+    uint32_t checkpoint_cases;
+    uint32_t checkpoint_failures;
     uint32_t oracle_checked;
     uint32_t oracle_matches;
 } PagerBenchTelemetry;
@@ -5194,6 +5640,8 @@ static void pager_bench_emit_json(const WuBuKVFSPagerNeedleReport *rep,
            "\"append_cases\":%u,\"append_failures\":%u,"
            "\"index_cases\":%u,\"index_failures\":%u,"
            "\"bench_cases\":%u,\"bench_failures\":%u,"
+           "\"row_scale_cases\":%u,\"row_scale_failures\":%u,"
+           "\"checkpoint_cases\":%u,\"checkpoint_failures\":%u,"
            "\"oracle_checked\":%u,\"oracle_matches\":%u}\n",
            rep->haystack_tokens, rep->pages, rep->n_queries, rep->n_needles,
            pager_sanitize_double(t->p50_query_sec, 0.0),
@@ -5226,7 +5674,210 @@ static void pager_bench_emit_json(const WuBuKVFSPagerNeedleReport *rep,
            t->append_cases, t->append_failures,
            t->index_cases, t->index_failures,
            t->bench_cases, t->bench_failures,
+           t->row_scale_cases, t->row_scale_failures,
+           t->checkpoint_cases, t->checkpoint_failures,
            t->oracle_checked, t->oracle_matches);
+}
+
+/* Deterministic probe for the per-row-scaled INT8 compact variant: measures
+ * reconstruction error against the f32 oracle, checks bit-exact determinism,
+ * storage reduction and corrupt-metadata rejection. */
+static PagerProbeResult pager_row_scale_probe(const WuBuKVFSPagerConfig *base)
+{
+    enum { ROWS = 16u, COLS = 16u };
+    PagerProbeResult r;
+    memset(&r, 0, sizeof(r));
+    size_t elems = (size_t)ROWS * (size_t)COLS;
+    float *in = (float *)calloc(elems, sizeof(float));
+    float *out = (float *)calloc(elems, sizeof(float));
+    uint8_t *meta_a = (uint8_t *)calloc((size_t)ROWS * PAGER_ROW_SCALE_BYTES, 1u);
+    uint8_t *meta_b = (uint8_t *)calloc((size_t)ROWS * PAGER_ROW_SCALE_BYTES, 1u);
+    uint8_t *q_a = (uint8_t *)calloc(elems, 1u);
+    uint8_t *q_b = (uint8_t *)calloc(elems, 1u);
+    if (!in || !out || !meta_a || !meta_b || !q_a || !q_b) {
+        free(in); free(out); free(meta_a); free(meta_b); free(q_a); free(q_b);
+        pager_probe_record(&r, false);
+        return r;
+    }
+    uint64_t st = 0x243F6A8885A308D3ull;
+    for (uint32_t row = 0u; row < ROWS; row++) {
+        double amp = 0.01 + 0.02 * (double)row;
+        float *dst = in + (size_t)row * (size_t)COLS;
+        for (uint32_t j = 0u; j < COLS; j++) {
+            dst[j] = (float)(amp * (double)pager_rng_sym(&st));
+        }
+    }
+    float gmn = 0.0f, gsc = 0.0f;
+    int erc = pager_encode_tensor_rows_i8(in, ROWS, COLS, 1.0, &gmn, &gsc,
+                                          meta_a, q_a);
+    int erc2 = pager_encode_tensor_rows_i8(in, ROWS, COLS, 1.0, &gmn, &gsc,
+                                           meta_b, q_b);
+    bool det = (erc == PAGER_OK && erc2 == PAGER_OK &&
+                memcmp(meta_a, meta_b, (size_t)ROWS * PAGER_ROW_SCALE_BYTES) == 0 &&
+                memcmp(q_a, q_b, elems) == 0);
+    pager_probe_record(&r, det);
+    int drc = pager_decode_tensor_rows_i8(meta_a, ROWS, COLS, 1.0, q_a, out);
+    double err_sq = 0.0;
+    double sig_sq = 0.0;
+    bool finite = (drc == PAGER_OK);
+    for (size_t i = 0u; finite && i < elems; i++) {
+        double got = (double)out[i];
+        double want = (double)in[i];
+        if (!isfinite(got)) {
+            finite = false;
+            break;
+        }
+        double diff = got - want;
+        err_sq += diff * diff;
+        sig_sq += want * want;
+    }
+    double rel_rms = sqrt(err_sq / (sig_sq > 0.0 ? sig_sq : 1.0));
+    pager_probe_record(&r, finite && isfinite(rel_rms) && rel_rms <= 0.02);
+    size_t row_bytes = 2u * elems + 2u * (size_t)ROWS * PAGER_ROW_SCALE_BYTES;
+    size_t f32_bytes = 2u * elems * sizeof(float);
+    pager_probe_record(&r, row_bytes > 0u && f32_bytes >= 3u * row_bytes);
+
+    /* Corrupt per-row metadata (fp16 NaN min) must be rejected on decode. */
+    if ((size_t)ROWS * PAGER_ROW_SCALE_BYTES >= 2u) {
+        meta_a[0] = 0x00u;
+        meta_a[1] = 0x7Eu;
+        pager_probe_record(&r, pager_decode_tensor_rows_i8(meta_a, ROWS, COLS,
+                                                           1.0, q_a, out) == PAGER_ECORRUPT);
+    }
+    free(in); free(out); free(meta_a); free(meta_b); free(q_a); free(q_b);
+
+    /* Live page path: mixed row magnitudes must select the row-scale layout
+     * so small-magnitude rows keep sub-1% relative reconstruction error. */
+    if (base) {
+        char dir[WUBU_KVFS_PAGER_PATH_MAX];
+        pager_cache_probe_dir(base, "rowpage", 0x52u, dir, sizeof(dir));
+        WuBuKVFSPagerConfig cfg = *base;
+        cfg.n_layers = 1u;
+        cfg.d_model = 16u;
+        cfg.page_tokens = 4u;
+        cfg.max_ctx = 16u;
+        cfg.max_gen = 8u;
+        cfg.ram_page_budget = 2u;
+        cfg.prefetch_depth = 0u;
+        cfg.quant_mode = WUBU_KVFS_PAGER_QUANT_INT8;
+        cfg.journal_enabled = false;
+        cfg.sync_on_write = false;
+        cfg.recover_on_open = false;
+        snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", dir);
+        float kp[4u * 16u], vp[4u * 16u];
+        uint64_t sp = 0x452821E638D01377ull;
+        for (uint32_t t = 0u; t < 4u; t++) {
+            double amp = (t == 0u) ? 4.0 : 0.01;
+            for (uint32_t j = 0u; j < 16u; j++) {
+                kp[(size_t)t * 16u + j] = (float)(amp * (double)pager_rng_sym(&sp));
+                vp[(size_t)t * 16u + j] = (float)(amp * (double)pager_rng_sym(&sp));
+            }
+        }
+        float rk[4u * 16u], rv[4u * 16u];
+        WuBuKVFSPager p;
+        bool lok = wubu_kvfs_pager_open(&p, &cfg) == PAGER_OK;
+        if (lok) {
+            lok = wubu_kvfs_pager_append_tokens(&p, 0u, kp, vp, 4u, NULL) == PAGER_OK;
+            lok = lok && wubu_kvfs_pager_flush(&p) == PAGER_OK;
+            lok = lok && wubu_kvfs_pager_compact(&p) == PAGER_OK;
+            lok = lok && wubu_kvfs_pager_read_page(&p, 0u, 0u, rk, rv, NULL) == PAGER_OK;
+            wubu_kvfs_pager_close(&p);
+        }
+        if (lok) {
+            for (uint32_t t = 1u; t < 4u; t++) {
+                double e2 = 0.0, s2 = 0.0;
+                for (uint32_t j = 0u; j < 16u; j++) {
+                    size_t idx = (size_t)t * 16u + j;
+                    double ek = (double)rk[idx] - (double)kp[idx];
+                    double ev = (double)rv[idx] - (double)vp[idx];
+                    e2 += ek * ek + ev * ev;
+                    s2 += (double)kp[idx] * (double)kp[idx] +
+                          (double)vp[idx] * (double)vp[idx];
+                }
+                if (!(s2 > 0.0) || sqrt(e2 / s2) > 0.01) {
+                    lok = false;
+                    break;
+                }
+            }
+        }
+        pager_probe_record(&r, lok);
+        (void)pager_rm_rf(dir);
+    }
+    return r;
+}
+
+/* Deterministic probe for the CRC checkpoint section: write, verify, reload
+ * with bit-exact page roundtrip, corrupt-CRC rejection and quarantine. */
+static PagerProbeResult pager_checkpoint_probe(const WuBuKVFSPagerConfig *base)
+{
+    PagerProbeResult r;
+    memset(&r, 0, sizeof(r));
+    char dir[WUBU_KVFS_PAGER_PATH_MAX];
+    pager_cache_probe_dir(base, "ckpt", 0xC0FFEEu, dir, sizeof(dir));
+    WuBuKVFSPagerConfig cfg = *base;
+    cfg.n_layers = 1u;
+    cfg.d_model = 16u;
+    cfg.page_tokens = 4u;
+    cfg.max_ctx = 16u;
+    cfg.max_gen = 8u;
+    cfg.ram_page_budget = 4u;
+    cfg.prefetch_depth = 0u;
+    cfg.quant_mode = WUBU_KVFS_PAGER_QUANT_INT8;
+    cfg.journal_enabled = false;
+    cfg.sync_on_write = false;
+    cfg.recover_on_open = true;
+    snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", dir);
+
+    float k[8u * 16u], v[8u * 16u];
+    uint64_t st = 0xB7E151628AED2A6Bull;
+    for (size_t i = 0u; i < 8u * 16u; i++) {
+        k[i] = (float)pager_rng_sym(&st);
+        v[i] = (float)pager_rng_sym(&st);
+    }
+    float rk1[4u * 16u], rv1[4u * 16u], rk2[4u * 16u], rv2[4u * 16u];
+    WuBuKVFSPager p;
+    bool ok = wubu_kvfs_pager_open(&p, &cfg) == PAGER_OK;
+    if (ok) {
+        ok = wubu_kvfs_pager_append_tokens(&p, 0u, k, v, 8u, NULL) == PAGER_OK;
+        ok = ok && wubu_kvfs_pager_flush(&p) == PAGER_OK;
+        ok = ok && wubu_kvfs_pager_compact(&p) == PAGER_OK;
+        ok = ok && wubu_kvfs_pager_read_page(&p, 0u, 0u, rk1, rv1, NULL) == PAGER_OK;
+        wubu_kvfs_pager_close(&p);
+    }
+    uint32_t entries = 0u;
+    ok = ok && pager_checkpoint_verify(&cfg, &entries) == PAGER_OK &&
+         entries >= 2u;
+    pager_probe_record(&r, ok);
+
+    ok = wubu_kvfs_pager_open(&p, &cfg) == PAGER_OK;
+    if (ok) {
+        ok = wubu_kvfs_pager_read_page(&p, 0u, 0u, rk2, rv2, NULL) == PAGER_OK;
+        wubu_kvfs_pager_close(&p);
+    }
+    ok = ok && memcmp(rk1, rk2, sizeof(rk1)) == 0 &&
+         memcmp(rv1, rv2, sizeof(rv1)) == 0;
+    pager_probe_record(&r, ok);
+
+    char cpath[WUBU_KVFS_PAGER_PATH_MAX + 64u];
+    pager_checkpoint_path(cfg.dir_path, cpath, sizeof(cpath));
+    int fd = open(cpath, O_RDWR);
+    ok = fd >= 0;
+    if (fd >= 0) {
+        off_t off = (off_t)(PAGER_CHECKPOINT_HEADER_BYTES + 5u);
+        uint8_t b = 0u;
+        ok = pread(fd, &b, 1u, off) == 1;
+        b ^= 0x5Au;
+        ok = ok && pwrite(fd, &b, 1u, off) == 1;
+        (void)close(fd);
+    }
+    ok = ok && pager_checkpoint_verify(&cfg, &entries) == PAGER_ECRC;
+    char qpath[WUBU_KVFS_PAGER_PATH_MAX + 96u];
+    snprintf(qpath, sizeof(qpath), "%s/checkpoint.wkvfc.quarantine", dir);
+    ok = ok && access(qpath, F_OK) == 0;
+    ok = ok && pager_checkpoint_verify(&cfg, &entries) == PAGER_EBOUNDS;
+    pager_probe_record(&r, ok);
+    (void)pager_rm_rf(dir);
+    return r;
 }
 
 static int pager_bench_needle_impl(const WuBuKVFSPagerConfig *base_cfg,
@@ -5287,6 +5938,8 @@ static int pager_bench_needle_impl(const WuBuKVFSPagerConfig *base_cfg,
     PagerProbeResult append_probe;
     PagerProbeResult index_probe;
     PagerProbeResult bench_probe;
+    PagerProbeResult row_scale_probe;
+    PagerProbeResult checkpoint_probe;
     memset(&boundary_probe, 0, sizeof(boundary_probe));
     memset(&quant_oracle, 0, sizeof(quant_oracle));
     memset(&cache_oracle, 0, sizeof(cache_oracle));
@@ -5296,6 +5949,8 @@ static int pager_bench_needle_impl(const WuBuKVFSPagerConfig *base_cfg,
     memset(&append_probe, 0, sizeof(append_probe));
     memset(&index_probe, 0, sizeof(index_probe));
     memset(&bench_probe, 0, sizeof(bench_probe));
+    memset(&row_scale_probe, 0, sizeof(row_scale_probe));
+    memset(&checkpoint_probe, 0, sizeof(checkpoint_probe));
     uint32_t demand_faults = 0u;
     uint32_t prefetch_faults = 0u;
     if (top_level) {
@@ -5326,12 +5981,15 @@ static int pager_bench_needle_impl(const WuBuKVFSPagerConfig *base_cfg,
         append_probe = pager_append_boundary_probe(&cfg);
         index_probe = pager_index_boundary_probe(&cfg);
         bench_probe = pager_bench_boundary_probe(&cfg);
+        row_scale_probe = pager_row_scale_probe(&cfg);
+        checkpoint_probe = pager_checkpoint_probe(&cfg);
     }
     if (boundary_probe.failures > 0u || quant_oracle.failures > 0u ||
         cache_oracle.failures > 0u || finite_probe.failures > 0u ||
         journal_probe.failures > 0u || recovery_probe.failures > 0u ||
         append_probe.failures > 0u || index_probe.failures > 0u ||
-        bench_probe.failures > 0u) {
+        bench_probe.failures > 0u || row_scale_probe.failures > 0u ||
+        checkpoint_probe.failures > 0u) {
         return PAGER_EFINITE;
     }
 
@@ -5694,6 +6352,10 @@ static int pager_bench_needle_impl(const WuBuKVFSPagerConfig *base_cfg,
     telem.index_failures = index_probe.failures;
     telem.bench_cases = bench_probe.cases;
     telem.bench_failures = bench_probe.failures;
+    telem.row_scale_cases = row_scale_probe.cases;
+    telem.row_scale_failures = row_scale_probe.failures;
+    telem.checkpoint_cases = checkpoint_probe.cases;
+    telem.checkpoint_failures = checkpoint_probe.failures;
     telem.oracle_checked = oracle_checked;
     telem.oracle_matches = oracle_matches;
 
@@ -5819,6 +6481,9 @@ static PagerProbeResult pager_bench_boundary_probe(const WuBuKVFSPagerConfig *ba
     return r;
 }
 
+/* Needle benchmark over quantized INT8/FP16/INT4 pages: emits structured
+ * telemetry (p50/p99 latency, IO bytes, hit rate, recall) and all thresholds
+ * come from WuBuConfig-style cfg fields with --kvfs-pager-* CLI overrides. */
 int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
                                  const WuBuKVFSPagerNeedleConfig *ncfg,
                                  WuBuKVFSPagerNeedleReport *out)
