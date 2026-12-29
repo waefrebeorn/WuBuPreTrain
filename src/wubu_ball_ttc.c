@@ -874,6 +874,14 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
     if (!cfg || !candidates || count == 0u || !target ||
         wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         !ttc_finite(target, cfg->dim)) return -1;
+    if (count == 1u) {
+        if (!ttc_candidate_valid(cfg, candidates, target)) return -1;
+        double reward = wubu_ball_ttc_verifier_score(cfg, candidates, target);
+        if (!isfinite(reward)) return -1;
+        if (best_index) *best_index = 0u;
+        if (best_reward) *best_reward = ttc_reward_clamp(reward);
+        return 0;
+    }
     double *workspace = (double *)calloc((size_t)count * 2u, sizeof(double));
     if (!workspace) return -1;
     double *rewards = workspace;
@@ -2265,6 +2273,34 @@ int wubu_ball_ttc_benchmark(const WuBuBallTtcCfg *cfg, const double *target,
     return status;
 }
 
+static double ttc_reference_verifier_score(const WuBuBallTtcCfg *cfg,
+                                           const double *candidate,
+                                           const double *target)
+{
+    long double curvature = (long double)cfg->curvature;
+    long double difference = 0.0L;
+    long double candidate_norm = 0.0L;
+    long double target_norm = 0.0L;
+    for (uint32_t axis = 0u; axis < cfg->dim; axis++) {
+        long double delta = (long double)candidate[axis] -
+                            (long double)target[axis];
+        difference += delta * delta;
+        candidate_norm += (long double)candidate[axis] *
+                          (long double)candidate[axis];
+        target_norm += (long double)target[axis] *
+                       (long double)target[axis];
+    }
+    long double candidate_inside = 1.0L - curvature * candidate_norm;
+    long double target_inside = 1.0L - curvature * target_norm;
+    if (!(candidate_inside > 0.0L) || !(target_inside > 0.0L)) return NAN;
+    long double sinh_argument = sqrtl(
+        curvature * difference / (candidate_inside * target_inside));
+    long double distance = 2.0L * asinhl(sinh_argument) / sqrtl(curvature);
+    long double decay = expl(-(long double)cfg->verifier_beta * distance);
+    return (double)((long double)cfg->verifier_gain * decay +
+                    (long double)cfg->verifier_bias);
+}
+
 static int ttc_self_test_verifier_oracles(void)
 {
     const uint32_t dims[] = {1u, 2u, 3u, 5u, 7u, 8u};
@@ -2289,7 +2325,7 @@ static int ttc_self_test_verifier_oracles(void)
         }
         int failed = 0;
         double amplitude = 0.35 / sqrt((double)dim);
-        for (uint32_t trial = 0u; trial < 6u && !failed; trial++) {
+        for (uint32_t trial = 0u; trial < 12u && !failed; trial++) {
             for (uint32_t axis = 0u; axis < dim; axis++) {
                 rng = ttc_mix(rng + (uint64_t)axis + (uint64_t)trial);
                 candidate[axis] = amplitude * ttc_unit_signed(rng);
@@ -2297,7 +2333,11 @@ static int ttc_self_test_verifier_oracles(void)
                 target[axis] = amplitude * ttc_unit_signed(rng);
             }
             double score = wubu_ball_ttc_verifier_score(&cfg, candidate, target);
-            if (!isfinite(score) || score < 0.0 ||
+            double reference = ttc_reference_verifier_score(
+                &cfg, candidate, target);
+            if (!isfinite(score) || score < 0.0 || !isfinite(reference) ||
+                fabs(score - reference) /
+                    fmax(1.0, fabs(reference)) > 1e-4 ||
                 wubu_ball_ttc_verifier_grad(&cfg, candidate, target, analytic) != 0 ||
                 wubu_ball_ttc_verifier_fd_grad(
                     &cfg, candidate, target, cfg.verifier_fd_eps, numeric) != 0) {
@@ -3066,6 +3106,183 @@ static int ttc_self_test_fuzz_corpus(void)
     return 0;
 }
 
+static int ttc_self_test_reward_distribution_fuzz(void)
+{
+    const uint32_t dims[6] = {1u, 2u, 3u, 5u, 7u, 8u};
+    uint64_t rng = 0x243F6A8885A308D3ULL;
+    for (uint32_t trial = 0u; trial < 10000u; trial++) {
+        uint32_t dim = dims[trial % 6u];
+        uint32_t count = 1u + (trial % 8u);
+        WuBuBallTtcCfg cfg;
+        wubu_ball_ttc_default_cfg(&cfg, dim);
+        rng = ttc_mix(rng + (uint64_t)trial * 3u);
+        cfg.curvature = 0.25 + 3.75 *
+            ((double)(rng & 0xFFFFu) / 65536.0);
+        cfg.curvature_min = cfg.curvature * 0.5;
+        cfg.curvature_max = cfg.curvature * 1.5;
+        cfg.verifier_gain = pow(10.0, 3.0 * ttc_unit_signed(
+            ttc_mix(rng + 11u)));
+        cfg.verifier_beta = 0.25 + 4.0 *
+            ((double)((rng >> 17) & 0xFFFFu) / 65536.0);
+        cfg.verifier_bias = 25.0 * ttc_unit_signed(ttc_mix(rng + 23u));
+
+        double target[8] = {0.0};
+        double candidates[8u * 8u];
+        for (uint32_t axis = 0u; axis < dim; axis++) {
+            target[axis] = 0.06 * ttc_unit_signed(ttc_mix(rng + axis));
+        }
+        for (uint32_t index = 0u; index < count; index++) {
+            for (uint32_t axis = 0u; axis < dim; axis++) {
+                if ((trial % 10u == 0u) && index > 0u) {
+                    candidates[(size_t)index * dim + axis] =
+                        candidates[axis];
+                    continue;
+                }
+                candidates[(size_t)index * dim + axis] = 0.06 *
+                    ttc_unit_signed(ttc_mix(
+                        rng + (uint64_t)index * 23u + axis));
+            }
+        }
+        uint32_t chosen = 99u;
+        double reward = NAN;
+        if (wubu_ball_ttc_best_of_n(
+                &cfg, candidates, count, target, &chosen, &reward) != 0 ||
+            chosen >= count || !isfinite(reward)) {
+            return -1;
+        }
+        if (trial % 10u == 0u && chosen != 0u) return -1;
+        uint32_t confirm = 99u;
+        double confirm_reward = NAN;
+        if (wubu_ball_ttc_best_of_n(
+                &cfg, candidates, count, target,
+                &confirm, &confirm_reward) != 0 ||
+            confirm != chosen ||
+            confirm_reward != reward) {
+            return -1;
+        }
+        if (count > 1u && trial % 7u == 0u) {
+            WuBuBallTtcCfg scaled = cfg;
+            scaled.verifier_gain *= 16.0;
+            scaled.verifier_bias += 7.5;
+            uint32_t scaled_choice = 99u;
+            double scaled_reward = NAN;
+            if (wubu_ball_ttc_best_of_n(
+                    &scaled, candidates, count, target,
+                    &scaled_choice, &scaled_reward) != 0 ||
+                scaled_choice != chosen || !isfinite(scaled_reward)) {
+                return -1;
+            }
+        }
+        double gradient[8] = {0.0};
+        if (wubu_ball_ttc_verifier_grad(
+                &cfg, candidates, target, gradient) != 0 ||
+            !ttc_finite(gradient, dim)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int ttc_self_test_boundary_length_sweep(void)
+{
+    uint64_t rng = 0x13198A2E03707344ULL;
+    for (uint32_t shape = 0u; shape < 1000u; shape++) {
+        uint32_t dim = 1u + (shape % 37u);
+        uint32_t count = 1u + (shape % 9u);
+        WuBuBallTtcCfg cfg;
+        wubu_ball_ttc_default_cfg(&cfg, dim);
+        cfg.max_nodes = 8u;
+        cfg.max_depth = 2u;
+        cfg.max_children = 4u;
+        cfg.branching_factor = 4u;
+        cfg.rollout_depth = 2u;
+        double target[64] = {0.0};
+        double candidates[64u * 9u];
+        for (uint32_t axis = 0u; axis < dim; axis++) {
+            rng = ttc_mix(rng + (uint64_t)shape * 5u + axis);
+            target[axis] = 0.05 * ttc_unit_signed(rng);
+        }
+        for (uint32_t index = 0u; index < count; index++) {
+            for (uint32_t axis = 0u; axis < dim; axis++) {
+                rng = ttc_mix(rng + (uint64_t)index * 13u + axis);
+                candidates[(size_t)index * dim + axis] =
+                    (axis == 0u)
+                        ? 0.04 * (double)(index + 1u)
+                        : 0.02 * ttc_unit_signed(rng);
+            }
+        }
+        uint32_t chosen = 99u;
+        double reward = NAN;
+        if (wubu_ball_ttc_best_of_n(
+                &cfg, candidates, 0u, target, &chosen, &reward) != -1) {
+            return -1;
+        }
+        if (wubu_ball_ttc_best_of_n(
+                &cfg, candidates, 1u, target, &chosen, &reward) != 0 ||
+            chosen != 0u || !isfinite(reward)) {
+            return -1;
+        }
+        if (wubu_ball_ttc_best_of_n(
+                &cfg, candidates, count, target, &chosen, &reward) != 0 ||
+            chosen >= count || !isfinite(reward)) {
+            return -1;
+        }
+        double score = wubu_ball_ttc_verifier_score(
+            &cfg, candidates, target);
+        double reference = ttc_reference_verifier_score(
+            &cfg, candidates, target);
+        if (!isfinite(score) || !isfinite(reference) ||
+            fabs(score - reference) / fmax(1.0, fabs(reference)) > 1e-4) {
+            return -1;
+        }
+        double gradient[64] = {0.0};
+        if (wubu_ball_ttc_verifier_grad(
+                &cfg, candidates, target, gradient) != 0 ||
+            !ttc_finite(gradient, dim)) {
+            return -1;
+        }
+        uint32_t labels[9];
+        double weights[9];
+        for (uint32_t index = 0u; index < count; index++) {
+            labels[index] = index % 3u;
+            weights[index] = 1.0 + 0.1 * (double)index;
+        }
+        uint32_t winner = 99u;
+        double share = NAN;
+        if (wubu_ball_ttc_majority_vote(
+                labels, weights, count, 3u, &winner, &share) != 0 ||
+            winner >= 3u || !isfinite(share) ||
+            share < 0.0 || share > 1.0) {
+            return -1;
+        }
+        if (shape % 100u == 0u) {
+            WuBuBallTtcCfg tree_cfg = cfg;
+            tree_cfg.max_nodes = 4u;
+            tree_cfg.max_children = 2u;
+            tree_cfg.branching_factor = 2u;
+            WuBuBallTtcTree tree;
+            if (wubu_ball_ttc_tree_init(&tree_cfg, &tree, target) != 0) {
+                return -1;
+            }
+            double tangents[64u * 3u];
+            for (uint32_t index = 0u; index < 3u; index++) {
+                for (uint32_t axis = 0u; axis < dim; axis++) {
+                    tangents[(size_t)index * dim + axis] =
+                        (axis == 0u) ? 0.02 * (double)(index + 1u) : 0.0;
+                }
+            }
+            int expand_status = wubu_ball_ttc_expand(
+                &tree_cfg, &tree, 0, tangents, NULL, 3u);
+            if (expand_status == 0 || tree.count > tree.capacity) {
+                wubu_ball_ttc_tree_free(&tree);
+                return -1;
+            }
+            wubu_ball_ttc_tree_free(&tree);
+        }
+    }
+    return 0;
+}
+
 int wubu_ball_ttc_self_test(void)
 {
     if (ttc_self_test_verifier_oracles() != 0) return -1;
@@ -3076,5 +3293,7 @@ int wubu_ball_ttc_self_test(void)
     if (ttc_self_test_rollout_and_refine_oracles() != 0) return -1;
     if (ttc_self_test_best_of_n_oracles() != 0) return -1;
     if (ttc_self_test_fuzz_corpus() != 0) return -1;
+    if (ttc_self_test_reward_distribution_fuzz() != 0) return -1;
+    if (ttc_self_test_boundary_length_sweep() != 0) return -1;
     return 0;
 }
