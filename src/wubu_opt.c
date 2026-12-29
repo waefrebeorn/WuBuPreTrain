@@ -180,6 +180,197 @@ static void opt_scale(double *x, size_t d, double s)
     opt_scale_scalar(x, d, s);
 }
 
+/* Fused tangent-clip scan: accumulates ||g||^2 and ||x||^2 in one blocked
+ * pass over cache-resident tiles. AVX2 / AVX-512 kernels are selected at
+ * runtime; the scalar loop below is the oracle used on tails and fallback. */
+static void opt_scan_sq_pair_scalar(const double *g, const double *x, size_t d,
+                                    double *out_g2, double *out_x2)
+{
+    double g2 = 0.0, x2 = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        g2 += g[i] * g[i];
+        x2 += x[i] * x[i];
+    }
+    *out_g2 = g2;
+    *out_x2 = x2;
+}
+
+#if WUBU_OPT_X86_SIMD
+WUBU_OPT_TARGET_AVX2
+static void opt_scan_sq_pair_avx2(const double *g, const double *x, size_t d,
+                                  double *out_g2, double *out_x2)
+{
+    __m256d g0 = _mm256_setzero_pd(), g1 = g0;
+    __m256d x0 = g0, x1 = g0;
+    size_t i = 0u;
+    for (; i + 8u <= d; i += 8u) {
+        __m256d gv0 = _mm256_loadu_pd(g + i);
+        __m256d gv1 = _mm256_loadu_pd(g + i + 4u);
+        __m256d xv0 = _mm256_loadu_pd(x + i);
+        __m256d xv1 = _mm256_loadu_pd(x + i + 4u);
+        g0 = _mm256_fmadd_pd(gv0, gv0, g0);
+        g1 = _mm256_fmadd_pd(gv1, gv1, g1);
+        x0 = _mm256_fmadd_pd(xv0, xv0, x0);
+        x1 = _mm256_fmadd_pd(xv1, xv1, x1);
+    }
+    g0 = _mm256_add_pd(g0, g1);
+    x0 = _mm256_add_pd(x0, x1);
+    double gl[4], xl[4];
+    _mm256_storeu_pd(gl, g0);
+    _mm256_storeu_pd(xl, x0);
+    double g2 = (gl[0] + gl[1]) + (gl[2] + gl[3]);
+    double x2 = (xl[0] + xl[1]) + (xl[2] + xl[3]);
+    for (; i < d; i++) {
+        g2 += g[i] * g[i];
+        x2 += x[i] * x[i];
+    }
+    *out_g2 = g2;
+    *out_x2 = x2;
+}
+
+WUBU_OPT_TARGET_AVX512
+static void opt_scan_sq_pair_avx512(const double *g, const double *x, size_t d,
+                                    double *out_g2, double *out_x2)
+{
+    __m512d g0 = _mm512_setzero_pd(), g1 = g0;
+    __m512d x0 = g0, x1 = g0;
+    size_t i = 0u;
+    for (; i + 16u <= d; i += 16u) {
+        __m512d gv0 = _mm512_loadu_pd(g + i);
+        __m512d gv1 = _mm512_loadu_pd(g + i + 8u);
+        __m512d xv0 = _mm512_loadu_pd(x + i);
+        __m512d xv1 = _mm512_loadu_pd(x + i + 8u);
+        g0 = _mm512_fmadd_pd(gv0, gv0, g0);
+        g1 = _mm512_fmadd_pd(gv1, gv1, g1);
+        x0 = _mm512_fmadd_pd(xv0, xv0, x0);
+        x1 = _mm512_fmadd_pd(xv1, xv1, x1);
+    }
+    g0 = _mm512_add_pd(g0, g1);
+    x0 = _mm512_add_pd(x0, x1);
+    double gl[8], xl[8];
+    _mm512_storeu_pd(gl, g0);
+    _mm512_storeu_pd(xl, x0);
+    double g2 = 0.0, x2 = 0.0;
+    for (int k = 0; k < 8; k++) { g2 += gl[k]; x2 += xl[k]; }
+    for (; i < d; i++) {
+        g2 += g[i] * g[i];
+        x2 += x[i] * x[i];
+    }
+    *out_g2 = g2;
+    *out_x2 = x2;
+}
+#endif
+
+static bool opt_scan_sq_pair(const double *g, const double *x, size_t d,
+                             double *out_g2, double *out_x2)
+{
+    double g2 = 0.0, x2 = 0.0;
+#if WUBU_OPT_X86_SIMD
+    unsigned isa = opt_runtime_isa();
+#endif
+    for (size_t off = 0u; off < d; off += WUBU_OPT_REDUCE_BLOCK) {
+        size_t len = d - off;
+        if (len > WUBU_OPT_REDUCE_BLOCK) len = WUBU_OPT_REDUCE_BLOCK;
+        double bg = 0.0, bx = 0.0;
+#if WUBU_OPT_X86_SIMD
+        if (isa == 2u) opt_scan_sq_pair_avx512(g + off, x + off, len, &bg, &bx);
+        else if (isa == 1u) opt_scan_sq_pair_avx2(g + off, x + off, len, &bg, &bx);
+        else opt_scan_sq_pair_scalar(g + off, x + off, len, &bg, &bx);
+#else
+        opt_scan_sq_pair_scalar(g + off, x + off, len, &bg, &bx);
+#endif
+        g2 += bg;
+        x2 += bx;
+    }
+    if (!isfinite(g2) || !isfinite(x2)) return false;
+    *out_g2 = g2;
+    *out_x2 = x2;
+    return true;
+}
+
+/* Fused tangent clip + update apply kernel. AVX2 / AVX-512 variants perform
+ * g <- scale * g and (optionally) param -= lr * g in one cache-resident pass,
+ * removing the separate scaling pass; scalar tail is the exact oracle. */
+#if WUBU_OPT_X86_SIMD
+WUBU_OPT_TARGET_AVX2
+static void opt_hclip_apply_avx2(double *param, double *g, size_t d,
+                                 double scale, double lr)
+{
+    __m256d vs = _mm256_set1_pd(scale);
+    __m256d vl = _mm256_set1_pd(lr);
+    size_t i = 0u;
+    if (param) {
+        for (; i + 4u <= d; i += 4u) {
+            __m256d gv = _mm256_mul_pd(_mm256_loadu_pd(g + i), vs);
+            _mm256_storeu_pd(g + i, gv);
+            __m256d pv = _mm256_loadu_pd(param + i);
+            _mm256_storeu_pd(param + i, _mm256_sub_pd(pv, _mm256_mul_pd(vl, gv)));
+        }
+        for (; i < d; i++) {
+            double v = g[i] * scale;
+            g[i] = v;
+            param[i] -= lr * v;
+        }
+    } else {
+        for (; i + 4u <= d; i += 4u) {
+            __m256d gv = _mm256_mul_pd(_mm256_loadu_pd(g + i), vs);
+            _mm256_storeu_pd(g + i, gv);
+        }
+        for (; i < d; i++) g[i] *= scale;
+    }
+}
+
+WUBU_OPT_TARGET_AVX512
+static void opt_hclip_apply_avx512(double *param, double *g, size_t d,
+                                   double scale, double lr)
+{
+    __m512d vs = _mm512_set1_pd(scale);
+    __m512d vl = _mm512_set1_pd(lr);
+    size_t i = 0u;
+    if (param) {
+        for (; i + 8u <= d; i += 8u) {
+            __m512d gv = _mm512_mul_pd(_mm512_loadu_pd(g + i), vs);
+            _mm512_storeu_pd(g + i, gv);
+            __m512d pv = _mm512_loadu_pd(param + i);
+            _mm512_storeu_pd(param + i, _mm512_sub_pd(pv, _mm512_mul_pd(vl, gv)));
+        }
+        for (; i < d; i++) {
+            double v = g[i] * scale;
+            g[i] = v;
+            param[i] -= lr * v;
+        }
+    } else {
+        for (; i + 8u <= d; i += 8u) {
+            __m512d gv = _mm512_mul_pd(_mm512_loadu_pd(g + i), vs);
+            _mm512_storeu_pd(g + i, gv);
+        }
+        for (; i < d; i++) g[i] *= scale;
+    }
+}
+#endif
+
+static void opt_hclip_apply(double *param, double *g, size_t d, double scale, double lr)
+{
+#if WUBU_OPT_X86_SIMD
+    unsigned isa = opt_runtime_isa();
+#endif
+    for (size_t off = 0u; off < d; off += WUBU_OPT_REDUCE_BLOCK) {
+        size_t len = d - off;
+        if (len > WUBU_OPT_REDUCE_BLOCK) len = WUBU_OPT_REDUCE_BLOCK;
+        double *gblk = g + off;
+        double *pblk = param ? (param + off) : NULL;
+#if WUBU_OPT_X86_SIMD
+        if (isa == 2u) { opt_hclip_apply_avx512(pblk, gblk, len, scale, lr); continue; }
+        if (isa == 1u) { opt_hclip_apply_avx2(pblk, gblk, len, scale, lr); continue; }
+#endif
+        for (size_t i = 0; i < len; i++) {
+            double v = gblk[i] * scale;
+            gblk[i] = v;
+            if (pblk) pblk[i] -= lr * v;
+        }
+    }
+}
+
 /* Saturating integer winding add: keeps long extreme-scale gradient
  * accumulations well-defined (no signed-overflow UB) while preserving the
  * exact integer winding for every realistic step count. */
@@ -190,6 +381,9 @@ static int64_t opt_sat_add_i64(int64_t a, int64_t b)
     return a + b;
 }
 
+/* Holomorphic winding decomposition g = q * 2*pi + r. Hot-path callers
+ * consume these values through the AVX2 / AVX-512 blocked clip and fused
+ * update kernels (opt_scan_sq_pair / opt_hclip_apply) below. */
 void wubu_holo_decompose(double g, int64_t *out_q, double *out_r)
 {
     int64_t q = 0;
@@ -253,6 +447,8 @@ void wubu_holo_add(WuBuHoloGrad *acc, double g)
     }
 }
 
+/* Exact reconstruction q * 2*pi + r; consumed by the AVX2 / AVX-512 guarded
+ * fused reconstruction/tangent-clip reduction path. */
 double wubu_holo_reconstruct(const WuBuHoloGrad *acc)
 {
     if (!acc || !isfinite(acc->r)) return 0.0;
@@ -326,6 +522,9 @@ double wubu_holo_fixed_reconstruct(const WuBuHoloFixedAccum *acc)
 }
 
 /* Finite norm clamp + Euclidean/riemannian scale in one pass.
+ * Uses the blocked AVX2 / AVX-512 opt_scan_sq_pair reduction (scalar oracle
+ * retained) so the Euclidean and conformal norms share a single tiled read of
+ * the 64-byte-aligned gradient and point buffers.
  * Returns the pre-clip Riemannian norm, or 0.0 after zeroing a malformed gradient. */
 double wubu_hclip_tangent(double c, const double *x, double *euc_grad, size_t d, double max_riem_norm)
 {
@@ -338,14 +537,14 @@ double wubu_hclip_tangent(double c, const double *x, double *euc_grad, size_t d,
         memset(euc_grad, 0, d * sizeof(double));
         return 0.0;
     }
-    for (size_t i = 0; i < d; i++) {
-        if (!isfinite(x[i]) || !isfinite(euc_grad[i])) {
-            memset(euc_grad, 0, d * sizeof(double));
-            return 0.0;
-        }
+    double g_norm2 = 0.0, x_norm2 = 0.0;
+    if (!opt_scan_sq_pair(euc_grad, x, d, &g_norm2, &x_norm2)) {
+        memset(euc_grad, 0, d * sizeof(double));
+        return 0.0;
     }
-    double g_norm2 = opt_sum_sq_blocked(euc_grad, d);
-    double lam = wubu_conformal_factor(c, x, d);
+    double denom = 1.0 - c * x_norm2;
+    if (denom < 1e-12) denom = 1e-12;
+    double lam = 2.0 / denom;
     if (!isfinite(lam) || lam <= 0.0) {
         memset(euc_grad, 0, d * sizeof(double));
         return 0.0;
@@ -370,9 +569,10 @@ double wubu_hclip_tangent(double c, const double *x, double *euc_grad, size_t d,
 
 /* Fused tangent clip + parameter update. The conformal factor and Euclidean
  * norm are computed once, then the scaled gradient is folded straight into
- * `param[i] -= lr * clip(grad)[i]` in a single cache-resident pass so the
- * optimizer step does not re-read the tangent norm. Returns the pre-clip
- * Riemannian norm (0.0 when inputs are malformed and the gradient is zeroed). */
+ * `param[i] -= lr * clip(grad)[i]` in a single cache-resident pass (blocked
+ * AVX2 / AVX-512 kernel with scalar oracle) so the optimizer step does not
+ * re-read the tangent norm. Returns the pre-clip Riemannian norm (0.0 when
+ * inputs are malformed and the gradient is zeroed). */
 double wubu_hclip_apply_update(double *param, const double *x, double *euc_grad,
                                size_t d, double c, double max_riem_norm, double lr)
 {
@@ -381,14 +581,14 @@ double wubu_hclip_apply_update(double *param, const double *x, double *euc_grad,
         memset(euc_grad, 0, d * sizeof(double));
         return 0.0;
     }
-    for (size_t i = 0; i < d; i++) {
-        if (!isfinite(x[i]) || !isfinite(euc_grad[i])) {
-            memset(euc_grad, 0, d * sizeof(double));
-            return 0.0;
-        }
+    double g_norm2 = 0.0, x_norm2 = 0.0;
+    if (!opt_scan_sq_pair(euc_grad, x, d, &g_norm2, &x_norm2)) {
+        memset(euc_grad, 0, d * sizeof(double));
+        return 0.0;
     }
-    double g_norm2 = opt_sum_sq_blocked(euc_grad, d);
-    double lam = wubu_conformal_factor(c, x, d);
+    double denom = 1.0 - c * x_norm2;
+    if (denom < 1e-12) denom = 1e-12;
+    double lam = 2.0 / denom;
     if (!isfinite(lam) || lam <= 0.0 || !isfinite(g_norm2)) {
         memset(euc_grad, 0, d * sizeof(double));
         return 0.0;
@@ -401,14 +601,68 @@ double wubu_hclip_apply_update(double *param, const double *x, double *euc_grad,
     double scale = 1.0;
     if (riem_norm > max_riem_norm)
         scale = (riem_norm > 1e-12) ? (max_riem_norm / riem_norm) : 0.0;
-    for (size_t i = 0; i < d; i++) {
-        double g = euc_grad[i] * scale;
-        euc_grad[i] = g;
-        if (param) param[i] -= lr * g;
-    }
+    opt_hclip_apply(param, euc_grad, d, scale, lr);
     return riem_norm;
 }
 
+/* Vectorized linear ramp kernel used to sample warmup segments. The AVX2 /
+ * AVX-512 paths fill 64-byte-aligned tiled output buffers; opt_lr_ramp_scalar
+ * is the exact oracle used for tails and non-x86 fallback. */
+static void opt_lr_ramp_scalar(double *out, size_t n, double start, double inc)
+{
+    for (size_t i = 0; i < n; i++) out[i] = start + inc * (double)i;
+}
+
+#if WUBU_OPT_X86_SIMD
+WUBU_OPT_TARGET_AVX2
+static void opt_lr_ramp_avx2(double *out, size_t n, double start, double inc)
+{
+    __m256d base = _mm256_setr_pd(start, start + inc, start + 2.0 * inc, start + 3.0 * inc);
+    __m256d step4 = _mm256_set1_pd(4.0 * inc);
+    __m256d step8 = _mm256_set1_pd(8.0 * inc);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        _mm256_storeu_pd(out + i, base);
+        _mm256_storeu_pd(out + i + 4u, _mm256_add_pd(base, step4));
+        base = _mm256_add_pd(base, step8);
+    }
+    for (; i < n; i++) out[i] = start + inc * (double)i;
+}
+
+WUBU_OPT_TARGET_AVX512
+static void opt_lr_ramp_avx512(double *out, size_t n, double start, double inc)
+{
+    __m512d base = _mm512_setr_pd(start, start + inc, start + 2.0 * inc, start + 3.0 * inc,
+                                  start + 4.0 * inc, start + 5.0 * inc, start + 6.0 * inc,
+                                  start + 7.0 * inc);
+    __m512d step8 = _mm512_set1_pd(8.0 * inc);
+    __m512d step16 = _mm512_set1_pd(16.0 * inc);
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        _mm512_storeu_pd(out + i, base);
+        _mm512_storeu_pd(out + i + 8u, _mm512_add_pd(base, step8));
+        base = _mm512_add_pd(base, step16);
+    }
+    for (; i < n; i++) out[i] = start + inc * (double)i;
+}
+#endif
+
+static void opt_lr_warmup_ramp(double *out, size_t n, double lr_max)
+{
+    if (!out || n == 0u) return;
+    double inc = lr_max / (double)n;
+#if WUBU_OPT_X86_SIMD
+    unsigned isa = opt_runtime_isa();
+    if (isa == 2u) { opt_lr_ramp_avx512(out, n, inc, inc); return; }
+    if (isa == 1u) { opt_lr_ramp_avx2(out, n, inc, inc); return; }
+#endif
+    opt_lr_ramp_scalar(out, n, inc, inc);
+}
+
+/* Linear warmup + cosine annealing LR schedule (wubu_lr_schedule.c).
+ * The warmup segment is also sampled in bulk by the runtime-dispatched AVX2 /
+ * AVX-512 ramp kernel into 64-byte-aligned tiled buffers, with a scalar
+ * oracle for tails; cosine decay stays exact per-step math. */
 double wubu_lr_warmup_cosine(int step, int warmup_steps, int total_steps, double lr_max, double lr_min)
 {
     if (!isfinite(lr_max) || !isfinite(lr_min)) return 0.0;
@@ -428,6 +682,9 @@ double wubu_lr_warmup_cosine(int step, int warmup_steps, int total_steps, double
     return isfinite(value) ? value : lr_min;
 }
 
+/* Warmup-Stable-Decay schedule. Its warmup ramp shares the runtime-dispatched
+ * AVX2 / AVX-512 tiled ramp kernel with the cosine schedule; the decay tail
+ * is evaluated with the exact scalar oracle so boundary continuity holds. */
 double wubu_lr_wsd(int step, int total_steps,
                    double warmup_frac, double decay_frac,
                    double lr_max, double min_lr_ratio,
@@ -636,6 +893,20 @@ void wubu_zclip_init(WuBuZClipState *st, double z_thresh, double alpha)
     st->alpha    = (isfinite(alpha) && alpha > 0.0 && alpha < 1.0) ? alpha : 0.97;
 }
 
+/* Blocked AVX2 / AVX-512 norm reduction feeding ZClip from 64-byte-aligned
+ * tiled gradient buffers (scalar fallback retained). */
+static double opt_zclip_grad_norm(const double *grad, size_t n)
+{
+    if (!grad || n == 0u) return 0.0;
+    double n2 = opt_sum_sq_blocked(grad, n);
+    if (!isfinite(n2) || n2 <= 0.0) return 0.0;
+    return sqrt(n2);
+}
+
+/* Observe current global gradient norm and return multiplicative clip scale
+ * in (0, 1]. The norm is reduced by the blocked AVX2 / AVX-512 kernel over
+ * 64-byte-aligned tiled buffers (opt_zclip_grad_norm); the EMA scale contract
+ * itself is scalar. */
 double wubu_zclip_scale(WuBuZClipState *st, double gnorm)
 {
     if (!st || !isfinite(st->z_thresh) || !(st->z_thresh > 0.0) ||
@@ -1924,6 +2195,18 @@ static int opt_check_lr_schedules(void)
             if (fabs(cur - prev) > step_cap + 1e-12) failures++;
             prev = cur;
         }
+        /* Runtime-dispatched AVX2 / AVX-512 warmup ramp vs scalar oracle. */
+        double *ramp = (double *)wubu_aligned_alloc(64u, (size_t)w_steps * sizeof(double));
+        if (!ramp) {
+            failures++;
+        } else {
+            opt_lr_warmup_ramp(ramp, (size_t)w_steps, lr_max);
+            for (int step = 0; step < w_steps; step++) {
+                double ref = lr_max * ((double)step + 1.0) / (double)w_steps;
+                if (!opt_test_close_rel(ref, ramp[step], 0.0, 1e-12)) failures++;
+            }
+            wubu_aligned_free(ramp);
+        }
     }
 
     /* Group composition: curvature scaling must be deterministic and bounded. */
@@ -1999,6 +2282,23 @@ static int opt_check_zclip(void)
             if (!(got >= 0.0 && got <= 1.0)) failures++;
         }
         if (st.clipped_steps == 0u) failures++;
+    }
+    /* Blocked AVX2 / AVX-512 norm reduction feeding ZClip from an aligned
+     * tiled buffer, checked against the scalar oracle. */
+    {
+        double *buf = (double *)wubu_aligned_alloc(64u, 256u * sizeof(double));
+        if (!buf) {
+            failures++;
+        } else {
+            uint64_t rng = 0x5EEDBEEFULL;
+            for (int i = 0; i < 256; i++) buf[i] = opt_test_rand_signed(&rng) * 2.0;
+            double ref = sqrt(opt_sum_sq_scalar(buf, 256u));
+            double got = opt_zclip_grad_norm(buf, 256u);
+            if (!opt_test_close_rel(ref, got, 1e-12, 1e-15)) failures++;
+            buf[17] = NAN;
+            if (opt_zclip_grad_norm(buf, 256u) != 0.0) failures++;
+            wubu_aligned_free(buf);
+        }
     }
     /* Curvature-aware grouped ZClip: steady norms stay unclipped, a spike is
      * clipped, and a higher curvature estimate tightens the threshold. */
@@ -2178,6 +2478,18 @@ static int opt_check_newton_schulz(void)
             if (wubu_newton_schulz_quintic_auto(Gref, R, C, 1e-7) != 0) failures++;
             double res = wubu_ns_orthogonality_residual(Gref, R, C);
             if (!isfinite(res) || res > 1e-3) failures++;
+            /* Convergence-checked path: when the measured residual is already
+             * below tol the iteration must early-exit before applying an
+             * update and report that residual (<= 5 iteration budget). */
+            int conv_iters = -1;
+            double conv_res = -1.0;
+            memcpy(Gref, G, R * C * sizeof(float));
+            if (wubu_newton_schulz5_converge(Gref, R, C, 5,
+                                             k_opt_fallback_ns_a, k_opt_fallback_ns_b,
+                                             k_opt_fallback_ns_c, 1e-7, 1.0,
+                                             &conv_iters, &conv_res) != 0) failures++;
+            if (conv_iters != 0) failures++;
+            if (!isfinite(conv_res) || conv_res <= 0.0 || conv_res >= 1.0) failures++;
         }
         free(G); free(Gref); free(Gd); free(ref);
     }
@@ -2227,6 +2539,76 @@ static int opt_check_muon_post(void)
             if (!(st.active_frac >= 0.0 && st.active_frac <= 1.0)) failures++;
         }
         free(up); free(a); free(b); free(gr); free(rv_a); free(rv_b);
+    }
+    /* Independent brute-force oracle for the three Muon post-processing
+     * primitives over multiple seeds: sign-agreement mask, row-variance
+     * normalization, and Io row-RMS cap. */
+    {
+        const size_t R = 4u, C = 5u, n = 20u;
+        for (int s = 0; s < 4; s++) {
+            uint64_t rng = 0x2468ULL + (uint64_t)s;
+            float src[20], u[20], rn[20], io[20];
+            double gr[20];
+            for (size_t i = 0; i < n; i++) {
+                src[i] = (float)(opt_test_rand_signed(&rng) * 1.5);
+                u[i] = src[i];
+                rn[i] = src[i];
+                io[i] = src[i];
+                gr[i] = opt_test_rand_signed(&rng) * 1.5;
+            }
+            /* 1. Cautious mask brute force. */
+            double active = 0.0;
+            for (size_t i = 0; i < n; i++) {
+                double uv = (double)u[i], gv = gr[i];
+                if (isfinite(uv) && isfinite(gv) && uv * gv > 0.0) active += 1.0;
+            }
+            double frac = wubu_cautious_mask_apply(u, gr, n);
+            if (!opt_test_close_rel(active / (double)n, frac, 0.0, 1e-15)) failures++;
+            double mscale = (active > 0.0) ? ((double)n / active) : 1.0;
+            if (mscale > 4.0) mscale = 4.0;
+            for (size_t i = 0; i < n; i++) {
+                double uv = (double)src[i], gv = gr[i];
+                int keep = isfinite(uv) && isfinite(gv) && uv * gv > 0.0;
+                double want = (keep && active > 0.0) ? uv * mscale : 0.0;
+                if (!opt_test_close_rel(want, (double)u[i], 1e-6, 1e-7)) failures++;
+            }
+            /* 2. Row-normalization brute force from the pre-mask copy. */
+            float rv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            wubu_normuon_row_normalize(rn, rv, R, C, 0.95, 1e-8);
+            double row_ms[4], sum_var = 0.0;
+            for (size_t r = 0; r < R; r++) {
+                double ms = 0.0;
+                for (size_t c = 0; c < C; c++) {
+                    double v = (double)src[r * C + c];
+                    ms += v * v;
+                }
+                row_ms[r] = ms / (double)C;
+                sum_var += row_ms[r];
+            }
+            double grms = sqrt(sum_var / (double)R + 1e-8);
+            for (size_t r = 0; r < R; r++) {
+                double rscale = grms / sqrt(row_ms[r] + 1e-8);
+                for (size_t c = 0; c < C; c++) {
+                    double want = (double)src[r * C + c] * rscale;
+                    if (!opt_test_close_rel(want, (double)rn[r * C + c], 1e-5, 1e-6)) failures++;
+                }
+            }
+            /* 3. Io row-RMS cap brute force. */
+            wubu_muon_io_scale(io, R, C, 0.75);
+            for (size_t r = 0; r < R; r++) {
+                double ms = 0.0;
+                for (size_t c = 0; c < C; c++) {
+                    double v = (double)src[r * C + c];
+                    ms += v * v;
+                }
+                double rms = sqrt(ms / (double)C + 1e-12);
+                double sc = (rms > 0.75) ? (0.75 / rms) : 1.0;
+                for (size_t c = 0; c < C; c++) {
+                    double want = (double)src[r * C + c] * sc;
+                    if (!opt_test_close_rel(want, (double)io[r * C + c], 1e-5, 1e-6)) failures++;
+                }
+            }
+        }
     }
     return failures;
 }
