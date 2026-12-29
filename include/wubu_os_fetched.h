@@ -149,6 +149,24 @@ int  wubu_os_fetched_cleanup(WuBuOSFetchedStore *store,
                              WuBuOSFetchedCleanupReport *out);
 bool wubu_os_fetched_is_expired(const WuBuOSFetchedStore *store,
                                 uint64_t handle, uint64_t now_tick);
+/* Transform tags reported by wubu_os_fetched_normalize(). */
+#define WUBU_OS_FETCHED_NORM_STRIPPED     (1u << 0)
+#define WUBU_OS_FETCHED_NORM_CASE_FOLDED  (1u << 1)
+#define WUBU_OS_FETCHED_NORM_DECODED      (1u << 2)
+#define WUBU_OS_FETCHED_NORM_HOMOGLYPH    (1u << 3)
+#define WUBU_OS_FETCHED_NORM_LEETSPEAK    (1u << 4)
+
+/* Deterministic canonical view used before instruction-like matching.
+ *
+ * Strips ASCII whitespace/control, zero-width, bidi, tag and combining marks;
+ * folds fullwidth ASCII, common Cyrillic/Greek homoglyphs and leetspeak
+ * digits; decodes HTML entities, percent escapes and backslash escapes.
+ * Output never exceeds len bytes.  Returns the normalized length; writes at
+ * most out_cap bytes, so out == NULL queries the required length.  Optional
+ * out_transforms receives a bitmask of the WUBU_OS_FETCHED_NORM_* tags. */
+size_t wubu_os_fetched_normalize(const void *content, size_t len,
+                                 unsigned char *out, size_t out_cap,
+                                 uint32_t *out_transforms);
 bool wubu_os_fetched_is_instruction_like(const WuBuOSFetchedCfg *cfg,
                                          const void *content, size_t len);
 void wubu_os_fetched_stats(const WuBuOSFetchedStore *store,
