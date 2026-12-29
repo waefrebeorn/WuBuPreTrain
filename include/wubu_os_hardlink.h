@@ -7,10 +7,12 @@
  * allow/deny decision is appended to a deterministic, chained trace (and
  * optionally an NDJSON journal) usable later as a wizard-training signal.
  *
- * This module does not implement the rooted restricted file view, use-time
- * path revalidation, temporary-file creation or namespaces.  The harness
- * supplies already-canonical per-task view roots; this policy layer checks the
- * requested link against those roots and performs the mediated link(2).
+ * This module does not implement the rooted restricted file view, temporary
+ * file creation or namespaces.  The harness supplies already-canonical
+ * per-task view roots; this policy layer keeps an anchored descriptor for
+ * each root, walks every request component by component without following
+ * symlinks, and links from a pinned target descriptor into a pinned
+ * destination directory so a concurrent path swap cannot redirect the link.
  *
  * Every capacity and journal setting is carried by WuBuOSHardlinkCfg; nothing
  * policy-specific is compiled into the module.
@@ -85,7 +87,8 @@ typedef struct {
 
 typedef struct {
     char task_id[WUBU_OS_HARDLINK_ID_MAX];
-    char root[WUBU_OS_HARDLINK_PATH_MAX];
+    char root[WUBU_OS_HARDLINK_PATH_MAX]; /* canonical allowed view root    */
+    int  root_fd;                         /* anchored root descriptor       */
 } WuBuOSHardlinkRegisteredView;
 
 typedef struct {

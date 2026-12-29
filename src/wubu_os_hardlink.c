@@ -29,6 +29,20 @@
 #define PATH_MAX 4096
 #endif
 
+/* Linux O_PATH is not exposed by the strict POSIX feature macros above; the
+ * module still runs on kernels that lack it because every walk is anchored on
+ * a directory descriptor, not on a path. */
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
+
+typedef enum {
+    HL_WALK_OK = 0,
+    HL_WALK_MISSING = 1,  /* parent component does not exist / not a dir */
+    HL_WALK_SYMLINK = 2,  /* intermediate component is a symlink           */
+    HL_WALK_ERROR = 3
+} HlWalkStatus;
+
 /* ==========================================================================
  * Small deterministic helpers
  * ========================================================================== */
@@ -66,33 +80,174 @@ static const char *hl_basename(const char *path)
     return slash ? slash + 1 : path;
 }
 
-static bool hl_build_path(const char *root, const char *path, char *out,
-                          size_t cap)
+static size_t hl_root_len(const char *root)
 {
-    int n;
-    if (path[0] == '/') {
-        n = snprintf(out, cap, "%s", path);
-    } else {
-        n = snprintf(out, cap, "%s/%s", root, path);
-    }
-    return n > 0 && (size_t)n < cap;
+    size_t rlen = strlen(root);
+    while (rlen > 1u && root[rlen - 1u] == '/') rlen--;
+    return rlen;
 }
 
-static bool hl_split_path(const char *path, char *parent, size_t parent_cap,
-                          char *base, size_t base_cap)
+/* Validates and normalises a caller-supplied path that must stay inside the
+ * task view and writes the trailing components (no "." / "..", joined by
+ * single '/') into rel_out.  Absolute paths must already be under the view
+ * root; relative paths are interpreted relative to that root. */
+static int hl_relative_path(const char *root, const char *path, char *rel_out,
+                            size_t rel_cap, uint8_t *reason_out,
+                            uint8_t outside_reason)
 {
-    const char *slash = strrchr(path, '/');
-    if (!slash || slash == path || slash[1] == '\0') return false;
-    size_t parent_len = (size_t)(slash - path);
+    const char *rel = path;
+    if (path[0] == '/') {
+        if (!hl_path_within(root, path)) {
+            *reason_out = outside_reason;
+            return WUBU_OS_HARDLINK_EOUTSIDE;
+        }
+        size_t rlen = hl_root_len(root);
+        if (path[rlen] != '/') {
+            *reason_out = WUBU_OS_HARDLINK_REASON_INVALID;
+            return WUBU_OS_HARDLINK_EINVAL;
+        }
+        rel = path + rlen + 1u;
+    }
+    size_t plen = strlen(rel);
+    if (plen == 0u || rel[plen - 1u] == '/') {
+        *reason_out = WUBU_OS_HARDLINK_REASON_INVALID;
+        return WUBU_OS_HARDLINK_EINVAL;
+    }
+    size_t w = 0u;
+    const char *p = rel;
+    while (*p != '\0') {
+        const char *start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t clen = (size_t)(p - start);
+        if (clen == 1u && start[0] == '.') {
+            /* collapse "./" */
+        } else if (clen == 2u && start[0] == '.' && start[1] == '.') {
+            *reason_out = outside_reason;
+            return WUBU_OS_HARDLINK_EOUTSIDE;
+        } else if (clen > 0u) {
+            size_t need = w + (w > 0u ? 1u : 0u) + clen;
+            if (need >= rel_cap) {
+                *reason_out = WUBU_OS_HARDLINK_REASON_INVALID;
+                return WUBU_OS_HARDLINK_EINVAL;
+            }
+            if (w > 0u) rel_out[w++] = '/';
+            memcpy(rel_out + w, start, clen);
+            w += clen;
+        }
+        if (*p == '/') p++;
+    }
+    if (w == 0u) {
+        *reason_out = WUBU_OS_HARDLINK_REASON_INVALID;
+        return WUBU_OS_HARDLINK_EINVAL;
+    }
+    rel_out[w] = '\0';
+    return WUBU_OS_HARDLINK_OK;
+}
+
+static bool hl_split_relative(const char *rel, char *parent, size_t parent_cap,
+                              char *base, size_t base_cap)
+{
+    const char *slash = strrchr(rel, '/');
+    if (!slash) {
+        if (strlen(rel) >= base_cap) return false;
+        parent[0] = '\0';
+        snprintf(base, base_cap, "%s", rel);
+        return true;
+    }
+    size_t parent_len = (size_t)(slash - rel);
     if (parent_len >= parent_cap) return false;
-    memcpy(parent, path, parent_len);
-    parent[parent_len] = '\0';
     const char *name = slash + 1;
     size_t name_len = strlen(name);
     if (name_len == 0u || name_len >= base_cap) return false;
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    memcpy(parent, rel, parent_len);
+    parent[parent_len] = '\0';
     memcpy(base, name, name_len + 1u);
     return true;
+}
+
+static bool hl_join_display(const char *root, const char *rel, char *out,
+                            size_t cap)
+{
+    size_t rlen = hl_root_len(root);
+    bool root_is_slash = (rlen == 1u && root[0] == '/');
+    size_t rl = strlen(rel);
+    size_t need = rlen + (root_is_slash ? 0u : 1u) + rl;
+    if (need == 0u || need >= cap) return false;
+    memcpy(out, root, rlen);
+    size_t w = rlen;
+    if (!root_is_slash) out[w++] = '/';
+    memcpy(out + w, rel, rl);
+    out[w + rl] = '\0';
+    return true;
+}
+
+/* Opens the directory named by parent_rel component by component, anchored on
+ * the registered view root descriptor.  Intermediate symlinks are never
+ * followed, so a race that swaps a directory for a symlink after validation
+ * cannot redirect the walk.  The returned fd is owned by the caller. */
+static HlWalkStatus hl_walk_dir(int root_fd, const char *parent_rel,
+                                int *out_fd)
+{
+    if (!parent_rel || parent_rel[0] == '\0') {
+        int fd = openat(root_fd, ".",
+                        O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return HL_WALK_ERROR;
+        *out_fd = fd;
+        return HL_WALK_OK;
+    }
+    char work[WUBU_OS_HARDLINK_PATH_MAX];
+    size_t len = strlen(parent_rel);
+    if (len >= sizeof(work)) return HL_WALK_ERROR;
+    memcpy(work, parent_rel, len + 1u);
+
+    int cur = root_fd;
+    bool owned = false;
+    HlWalkStatus status = HL_WALK_OK;
+    char *p = work;
+    for (;;) {
+        char *slash = strchr(p, '/');
+        if (slash) *slash = '\0';
+        struct stat st;
+        if (fstatat(cur, p, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            int err = errno;
+            status = (err == ENOENT || err == ENOTDIR) ? HL_WALK_MISSING
+                                                       : HL_WALK_ERROR;
+            break;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            status = HL_WALK_SYMLINK;
+            break;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            status = HL_WALK_MISSING;
+            break;
+        }
+        int next = openat(cur, p,
+                          O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0) {
+            int err = errno;
+            if (err == ENOENT || err == ENOTDIR) {
+                status = HL_WALK_MISSING;
+            } else if (err == ELOOP) {
+                status = HL_WALK_SYMLINK;
+            } else {
+                status = HL_WALK_ERROR;
+            }
+            break;
+        }
+        if (owned) (void)close(cur);
+        cur = next;
+        owned = true;
+        if (!slash) break;
+        p = slash + 1;
+    }
+    if (status != HL_WALK_OK) {
+        if (owned) (void)close(cur);
+        *out_fd = -1;
+        return status;
+    }
+    *out_fd = cur;
+    return HL_WALK_OK;
 }
 
 static bool hl_canonical_existing(const char *path, char *out, size_t cap)
@@ -194,6 +349,14 @@ void wubu_os_hardlink_destroy(WuBuOSHardlinkEngine *engine)
         (void)close(engine->journal_fd);
         engine->journal_fd = -1;
     }
+    if (engine->views) {
+        for (uint32_t i = 0u; i < engine->view_count; i++) {
+            if (engine->views[i].root_fd >= 0) {
+                (void)close(engine->views[i].root_fd);
+                engine->views[i].root_fd = -1;
+            }
+        }
+    }
     free(engine->views);
     free(engine->inodes);
     free(engine->trace);
@@ -264,9 +427,18 @@ int wubu_os_hardlink_register_view(WuBuOSHardlinkEngine *engine,
         }
     }
 
+    int root_fd = open(resolved, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (root_fd < 0) return WUBU_OS_HARDLINK_EINVAL;
+    struct stat fst;
+    if (fstat(root_fd, &fst) != 0 || !S_ISDIR(fst.st_mode)) {
+        (void)close(root_fd);
+        return WUBU_OS_HARDLINK_EINVAL;
+    }
+
     WuBuOSHardlinkRegisteredView *slot = &engine->views[engine->view_count++];
     snprintf(slot->task_id, sizeof(slot->task_id), "%s", view->task_id);
     snprintf(slot->root, sizeof(slot->root), "%s", resolved);
+    slot->root_fd = root_fd;
     return WUBU_OS_HARDLINK_OK;
 }
 
@@ -471,28 +643,59 @@ static int hl_finish(WuBuOSHardlinkEngine *engine, WuBuOSHardlinkDecision *d,
 
 static int hl_check_regular_and_owner(WuBuOSHardlinkEngine *engine,
                                       const char *task_id,
-                                      const char *target_real,
-                                      struct stat *st_out, uint8_t *reason_out)
+                                      const struct stat *st,
+                                      uint8_t *reason_out)
 {
-    struct stat st;
-    if (lstat(target_real, &st) != 0) {
-        *reason_out = WUBU_OS_HARDLINK_REASON_TARGET_MISSING;
-        return WUBU_OS_HARDLINK_EIO;
-    }
-    if (!S_ISREG(st.st_mode)) {
+    if (!S_ISREG(st->st_mode)) {
         *reason_out = WUBU_OS_HARDLINK_REASON_NOT_REGULAR;
-        if (st_out) *st_out = st;
         return WUBU_OS_HARDLINK_ENOTREG;
     }
     const WuBuOSHardlinkInodeOwner *owner = hl_find_owner(
-        engine, (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+        engine, (uint64_t)st->st_dev, (uint64_t)st->st_ino);
     if (owner && strcmp(owner->task_id, task_id) != 0) {
         *reason_out = WUBU_OS_HARDLINK_REASON_CROSS_TASK;
-        if (st_out) *st_out = st;
         return WUBU_OS_HARDLINK_ECROSSTASK;
     }
-    if (st_out) *st_out = st;
     return WUBU_OS_HARDLINK_OK;
+}
+
+/* Creates the link from the already-opened target descriptor inside the
+ * already-opened destination directory.  Linking /proc/self/fd/<fd> with
+ * AT_SYMLINK_FOLLOW pins the inode identity, so a concurrent rename cannot
+ * substitute a different source file between the ownership check and linkat.
+ * When procfs is unavailable we fall back to an anchored linkat on the parent
+ * descriptors and verify the created link's inode afterwards. */
+static int hl_link_pinned(int target_fd, int target_parent_fd,
+                          const char *target_base, int link_parent_fd,
+                          const char *link_base, const struct stat *target_st)
+{
+    char proc_path[64];
+    int n = snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d",
+                     target_fd);
+    if (n > 0 && (size_t)n < sizeof(proc_path)) {
+        if (linkat(AT_FDCWD, proc_path, link_parent_fd, link_base,
+                   AT_SYMLINK_FOLLOW) == 0) {
+            return 0;
+        }
+        int perr = errno;
+        if (perr != ENOENT && perr != EPERM && perr != EACCES) {
+            errno = perr;
+            return -1;
+        }
+    }
+    if (linkat(target_parent_fd, target_base, link_parent_fd, link_base, 0) !=
+        0) {
+        return -1;
+    }
+    struct stat check;
+    if (fstatat(link_parent_fd, link_base, &check, AT_SYMLINK_NOFOLLOW) != 0 ||
+        check.st_dev != target_st->st_dev ||
+        check.st_ino != target_st->st_ino) {
+        (void)unlinkat(link_parent_fd, link_base, 0);
+        errno = EAGAIN;
+        return -1;
+    }
+    return 0;
 }
 
 int wubu_os_hardlink_create(WuBuOSHardlinkEngine *engine, const char *task_id,
@@ -523,124 +726,150 @@ int wubu_os_hardlink_create(WuBuOSHardlinkEngine *engine, const char *task_id,
                          WUBU_OS_HARDLINK_REASON_VIEW_UNKNOWN, out);
     }
 
-    char joined_target[WUBU_OS_HARDLINK_PATH_MAX * 2u];
-    if (!hl_build_path(view->root, target_path, joined_target,
-                       sizeof(joined_target))) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
-                         WUBU_OS_HARDLINK_REASON_INVALID, out);
-    }
-
-    char target_parent[WUBU_OS_HARDLINK_PATH_MAX * 2u];
-    char target_base[WUBU_OS_HARDLINK_PATH_MAX];
-    if (!hl_split_path(joined_target, target_parent, sizeof(target_parent),
-                       target_base, sizeof(target_base))) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
-                         WUBU_OS_HARDLINK_REASON_INVALID, out);
-    }
-    char target_parent_real[PATH_MAX];
-    if (realpath(target_parent, target_parent_real) == NULL) {
-        uint8_t reason = hl_path_within(view->root, joined_target)
-                             ? WUBU_OS_HARDLINK_REASON_TARGET_MISSING
-                             : WUBU_OS_HARDLINK_REASON_OUTSIDE_VIEW;
-        int rc = (reason == WUBU_OS_HARDLINK_REASON_OUTSIDE_VIEW)
-                     ? WUBU_OS_HARDLINK_EOUTSIDE
-                     : WUBU_OS_HARDLINK_EIO;
-        return hl_finish(engine, &d, rc, reason, out);
-    }
-    char target_real[WUBU_OS_HARDLINK_PATH_MAX];
-    int tn = snprintf(target_real, sizeof(target_real), "%s/%s",
-                      target_parent_real, target_base);
-    if (tn < 0 || (size_t)tn >= sizeof(target_real)) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
-                         WUBU_OS_HARDLINK_REASON_INVALID, out);
-    }
-    snprintf(d.target, sizeof(d.target), "%s", target_real);
-
-    if (hl_other_view_contains(engine, task_id, target_real)) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_ECROSSTASK,
-                         WUBU_OS_HARDLINK_REASON_CROSS_TASK, out);
-    }
-    if (!hl_path_within(view->root, target_real)) {
+    /* Classify absolute paths up front: a path that falls under another task's
+     * registered view is a cross-task attempt, anything else outside the
+     * caller's root is an outside-view escape. */
+    if (target_path[0] == '/' && !hl_path_within(view->root, target_path)) {
+        if (hl_other_view_contains(engine, task_id, target_path)) {
+            return hl_finish(engine, &d, WUBU_OS_HARDLINK_ECROSSTASK,
+                             WUBU_OS_HARDLINK_REASON_CROSS_TASK, out);
+        }
         return hl_finish(engine, &d, WUBU_OS_HARDLINK_EOUTSIDE,
                          WUBU_OS_HARDLINK_REASON_OUTSIDE_VIEW, out);
     }
-
-    char joined_link[WUBU_OS_HARDLINK_PATH_MAX * 2u];
-    if (!hl_build_path(view->root, link_path, joined_link,
-                       sizeof(joined_link))) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
-                         WUBU_OS_HARDLINK_REASON_INVALID, out);
-    }
-
-    char link_parent[WUBU_OS_HARDLINK_PATH_MAX * 2u];
-    char link_base[WUBU_OS_HARDLINK_PATH_MAX];
-    if (!hl_split_path(joined_link, link_parent, sizeof(link_parent),
-                       link_base, sizeof(link_base))) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
-                         WUBU_OS_HARDLINK_REASON_INVALID, out);
-    }
-    char parent_real[PATH_MAX];
-    if (realpath(link_parent, parent_real) == NULL) {
-        uint8_t reason = hl_path_within(view->root, joined_link)
-                             ? WUBU_OS_HARDLINK_REASON_LINK_PARENT_MISSING
-                             : WUBU_OS_HARDLINK_REASON_LINK_OUTSIDE_VIEW;
-        int rc = (reason == WUBU_OS_HARDLINK_REASON_LINK_OUTSIDE_VIEW)
-                     ? WUBU_OS_HARDLINK_EOUTSIDE
-                     : WUBU_OS_HARDLINK_EIO;
-        return hl_finish(engine, &d, rc, reason, out);
-    }
-
-    char link_real[WUBU_OS_HARDLINK_PATH_MAX];
-    int ln = snprintf(link_real, sizeof(link_real), "%s/%s", parent_real,
-                      link_base);
-    if (ln < 0 || (size_t)ln >= sizeof(link_real)) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
-                         WUBU_OS_HARDLINK_REASON_INVALID, out);
-    }
-    snprintf(d.link, sizeof(d.link), "%s", link_real);
-
-    if (hl_other_view_contains(engine, task_id, link_real)) {
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_ECROSSTASK,
-                         WUBU_OS_HARDLINK_REASON_CROSS_TASK, out);
-    }
-    if (!hl_path_within(view->root, link_real)) {
+    if (link_path[0] == '/' && !hl_path_within(view->root, link_path)) {
+        if (hl_other_view_contains(engine, task_id, link_path)) {
+            return hl_finish(engine, &d, WUBU_OS_HARDLINK_ECROSSTASK,
+                             WUBU_OS_HARDLINK_REASON_CROSS_TASK, out);
+        }
         return hl_finish(engine, &d, WUBU_OS_HARDLINK_EOUTSIDE,
                          WUBU_OS_HARDLINK_REASON_LINK_OUTSIDE_VIEW, out);
     }
 
+    char target_rel[WUBU_OS_HARDLINK_PATH_MAX];
+    char link_rel[WUBU_OS_HARDLINK_PATH_MAX];
+    uint8_t reason = WUBU_OS_HARDLINK_REASON_ALLOWED;
+    int rrc = hl_relative_path(view->root, target_path, target_rel,
+                               sizeof(target_rel), &reason,
+                               WUBU_OS_HARDLINK_REASON_OUTSIDE_VIEW);
+    if (rrc != WUBU_OS_HARDLINK_OK) {
+        return hl_finish(engine, &d, rrc, reason, out);
+    }
+    rrc = hl_relative_path(view->root, link_path, link_rel, sizeof(link_rel),
+                           &reason, WUBU_OS_HARDLINK_REASON_LINK_OUTSIDE_VIEW);
+    if (rrc != WUBU_OS_HARDLINK_OK) {
+        return hl_finish(engine, &d, rrc, reason, out);
+    }
+
+    char target_parent[WUBU_OS_HARDLINK_PATH_MAX];
+    char target_base[WUBU_OS_HARDLINK_PATH_MAX];
+    char link_parent[WUBU_OS_HARDLINK_PATH_MAX];
+    char link_base[WUBU_OS_HARDLINK_PATH_MAX];
+    if (!hl_split_relative(target_rel, target_parent, sizeof(target_parent),
+                           target_base, sizeof(target_base)) ||
+        !hl_split_relative(link_rel, link_parent, sizeof(link_parent),
+                           link_base, sizeof(link_base))) {
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
+                         WUBU_OS_HARDLINK_REASON_INVALID, out);
+    }
+    if (!hl_join_display(view->root, target_rel, d.target, sizeof(d.target)) ||
+        !hl_join_display(view->root, link_rel, d.link, sizeof(d.link))) {
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EINVAL,
+                         WUBU_OS_HARDLINK_REASON_INVALID, out);
+    }
+
+    int target_parent_fd = -1;
+    HlWalkStatus ws = hl_walk_dir(view->root_fd, target_parent,
+                                  &target_parent_fd);
+    if (ws != HL_WALK_OK) {
+        if (ws == HL_WALK_SYMLINK) {
+            return hl_finish(engine, &d, WUBU_OS_HARDLINK_EOUTSIDE,
+                             WUBU_OS_HARDLINK_REASON_OUTSIDE_VIEW, out);
+        }
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EIO,
+                         WUBU_OS_HARDLINK_REASON_TARGET_MISSING, out);
+    }
+
+    int target_fd = openat(target_parent_fd, target_base,
+                           O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (target_fd < 0) {
+        (void)close(target_parent_fd);
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EIO,
+                         WUBU_OS_HARDLINK_REASON_TARGET_MISSING, out);
+    }
+
     struct stat target_st;
     memset(&target_st, 0, sizeof(target_st));
-    uint8_t reason = WUBU_OS_HARDLINK_REASON_ALLOWED;
-    int prc = hl_check_regular_and_owner(engine, task_id, target_real,
-                                         &target_st, &reason);
+    if (fstat(target_fd, &target_st) != 0) {
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EIO,
+                         WUBU_OS_HARDLINK_REASON_SYSTEM_ERROR, out);
+    }
     d.target_dev = (uint64_t)target_st.st_dev;
     d.target_ino = (uint64_t)target_st.st_ino;
     d.target_mode = (uint64_t)target_st.st_mode;
+
+    reason = WUBU_OS_HARDLINK_REASON_ALLOWED;
+    int prc = hl_check_regular_and_owner(engine, task_id, &target_st, &reason);
     if (prc != WUBU_OS_HARDLINK_OK) {
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
         return hl_finish(engine, &d, prc, reason, out);
     }
 
-    struct stat link_st;
-    if (lstat(link_real, &link_st) == 0) {
-        if (link_st.st_dev == target_st.st_dev &&
-            link_st.st_ino == target_st.st_ino) {
-            return hl_finish(engine, &d, WUBU_OS_HARDLINK_EEXIST,
-                             WUBU_OS_HARDLINK_REASON_SAME_INODE, out);
+    int link_parent_fd = -1;
+    ws = hl_walk_dir(view->root_fd, link_parent, &link_parent_fd);
+    if (ws != HL_WALK_OK) {
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
+        if (ws == HL_WALK_SYMLINK) {
+            return hl_finish(engine, &d, WUBU_OS_HARDLINK_EOUTSIDE,
+                             WUBU_OS_HARDLINK_REASON_LINK_OUTSIDE_VIEW, out);
         }
-        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EEXIST,
-                         WUBU_OS_HARDLINK_REASON_LINK_EXISTS, out);
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EIO,
+                         WUBU_OS_HARDLINK_REASON_LINK_PARENT_MISSING, out);
+    }
+
+    struct stat link_st;
+    if (fstatat(link_parent_fd, link_base, &link_st,
+                AT_SYMLINK_NOFOLLOW) == 0) {
+        uint8_t lreason = (link_st.st_dev == target_st.st_dev &&
+                           link_st.st_ino == target_st.st_ino)
+                              ? WUBU_OS_HARDLINK_REASON_SAME_INODE
+                              : WUBU_OS_HARDLINK_REASON_LINK_EXISTS;
+        (void)close(link_parent_fd);
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EEXIST, lreason, out);
+    }
+    if (errno != ENOENT) {
+        (void)close(link_parent_fd);
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
+        return hl_finish(engine, &d, WUBU_OS_HARDLINK_EIO,
+                         WUBU_OS_HARDLINK_REASON_SYSTEM_ERROR, out);
     }
 
     if (hl_find_owner(engine, (uint64_t)target_st.st_dev,
                       (uint64_t)target_st.st_ino) == NULL &&
         engine->inode_count >= engine->cfg.max_inodes) {
+        (void)close(link_parent_fd);
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
         return hl_finish(engine, &d, WUBU_OS_HARDLINK_EBOUND,
                          WUBU_OS_HARDLINK_REASON_ALIAS_BOUND, out);
     }
 
-    if (link(target_real, link_real) != 0) {
-        int err = errno;
-        if (err == EEXIST) {
+    errno = 0;
+    int lrc = hl_link_pinned(target_fd, target_parent_fd, target_base,
+                             link_parent_fd, link_base, &target_st);
+    int lerr = errno;
+    if (lrc != 0) {
+        (void)close(link_parent_fd);
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
+        if (lerr == EEXIST) {
             return hl_finish(engine, &d, WUBU_OS_HARDLINK_EEXIST,
                              WUBU_OS_HARDLINK_REASON_LINK_EXISTS, out);
         }
@@ -651,13 +880,19 @@ int wubu_os_hardlink_create(WuBuOSHardlinkEngine *engine, const char *task_id,
     int arc = hl_attribute_inode(engine, (uint64_t)target_st.st_dev,
                                  (uint64_t)target_st.st_ino, task_id);
     if (arc != WUBU_OS_HARDLINK_OK) {
-        (void)unlink(link_real);
+        (void)unlinkat(link_parent_fd, link_base, 0);
+        (void)close(link_parent_fd);
+        (void)close(target_fd);
+        (void)close(target_parent_fd);
         uint8_t areason = (arc == WUBU_OS_HARDLINK_ECROSSTASK)
                               ? WUBU_OS_HARDLINK_REASON_CROSS_TASK
                               : WUBU_OS_HARDLINK_REASON_ALIAS_BOUND;
         return hl_finish(engine, &d, arc, areason, out);
     }
 
+    (void)close(link_parent_fd);
+    (void)close(target_fd);
+    (void)close(target_parent_fd);
     return hl_finish(engine, &d, WUBU_OS_HARDLINK_OK,
                      WUBU_OS_HARDLINK_REASON_ALLOWED, out);
 }
