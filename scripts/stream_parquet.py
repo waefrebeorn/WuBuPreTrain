@@ -1233,6 +1233,8 @@ def normalize_source(entry: dict, default_field: str = "text") -> dict:
         weight = float(entry.get("weight", 1.0))
     except (TypeError, ValueError):
         raise ValueError(f"invalid weight for {dataset}: {entry.get('weight')!r}")
+    if not math.isfinite(weight):
+        raise ValueError(f"non-finite weight for {dataset}: {entry.get('weight')!r}")
     if weight < 0.0:
         raise ValueError(f"negative weight for {dataset}: {weight}")
     try:
