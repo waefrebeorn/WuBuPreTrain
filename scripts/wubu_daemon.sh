@@ -95,6 +95,44 @@ run_periodic_qwen_eval() {
   disown 2>/dev/null || true
 }
 
+run_dory_mother_seed_graft() {
+  local cycle="$1"
+  [ -x "$REPO_DIR/wubu_fast" ] || return 0
+  [ -f "$CKPT" ] || return 0
+  [ -f "$REPO_DIR/scripts/wubu_dory_live_graft.py" ] || return 0
+  local work copy out
+  work=$(mktemp -d "${TMPDIR:-/tmp}/wubu_dory_graft.XXXXXX") || return 0
+  copy="$work/wubu.copy.wubu"
+  out="$work/dory_mother_seed_graft.json"
+  if ! cp "$CKPT" "$copy" 2>/dev/null; then
+    rm -rf -- "$work"
+    return 0
+  fi
+  local args=()
+  [ -n "$DORY_GRAFT_SHARD" ] && args+=(--shard "$DORY_GRAFT_SHARD")
+  if [ -n "$DORY_GRAFT_VAL" ] && [ -s "$DORY_GRAFT_VAL" ]; then
+    args+=(--val "$DORY_GRAFT_VAL")
+  elif [ -s "$VAL_FILE" ]; then
+    args+=(--val "$VAL_FILE")
+  fi
+  if python3 "$REPO_DIR/scripts/wubu_dory_live_graft.py" \
+       --live "${args[@]}" --checkpoint "$copy" \
+       --rows "$DORY_GRAFT_ROWS" --block-rows "$DORY_GRAFT_BLOCK_ROWS" \
+       --steps "$DORY_GRAFT_STEPS" --batch "$DORY_GRAFT_BATCH" \
+       --bn2-max "$DORY_GRAFT_BN2_MAX" \
+       --min-bpc-drop "$DORY_GRAFT_MIN_BPC_DROP" \
+       --graft-alpha "$DORY_GRAFT_ALPHA" \
+       --seed "$((1000 + cycle))" --out "$out" >> "$DAEMON_LOG" 2>&1; then
+    if cp "$copy" "$CKPT.dory.tmp" && mv -f "$CKPT.dory.tmp" "$CKPT"; then
+      echo "[daemon] cycle=$cycle dory mother-seed graft ACCEPTED (held-out BPC win over matched control)" >> "$DAEMON_LOG"
+    fi
+  else
+    echo "[daemon] cycle=$cycle dory mother-seed graft REJECTED (gate/rollback); live checkpoint unchanged" >> "$DAEMON_LOG"
+  fi
+  rm -rf -- "$work"
+  return 0
+}
+
 log_english_sample() {
   local cycle="$1"
   [ -f "$CKPT" ] || return 0
@@ -273,7 +311,24 @@ for k, flag, allowed in [
 extra_flags = " ".join(extra)
 mix_json = json.dumps(mix, separators=(",", ":"))
 stream_flags_str = " ".join(stream_flags)
-print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}")
+
+# Dory2.0 mother-seed graft into the live checkpoint: every knob is read
+# from loop_config["dory_mother_seed"], with conservative defaults.
+dory = cfg.get("dory_mother_seed") or {}
+if not isinstance(dory, dict):
+    dory = {}
+dory_enabled   = 1 if dory.get("enabled", False) else 0
+dory_every     = clamp_int(dory.get("every_cycles"), 1, 100000, 20)
+dory_shard     = str(dory.get("shard", "") or "").replace("|", "")
+dory_rows      = clamp_int(dory.get("rows"), 1, 1000000, 64)
+dory_block     = clamp_int(dory.get("block_rows"), 1, 1000000, 32)
+dory_steps     = clamp_int(dory.get("steps"), 1, 100000, 8)
+dory_batch     = clamp_int(dory.get("batch"), 1, 512, 4)
+dory_bn2_max   = clamp_float(dory.get("bn2_max"), 0.05, 0.999, 0.85)
+dory_min_drop  = clamp_float(dory.get("min_bpc_drop"), 0.0, 100.0, 0.001)
+dory_alpha     = clamp_float(dory.get("graft_alpha"), 0.0, 1.0, 0.5)
+dory_val       = str(dory.get("val", "") or "").replace("|", "")
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{dory_enabled}|{dory_every}|{dory_shard}|{dory_rows}|{dory_block}|{dory_steps}|{dory_batch}|{dory_bn2_max}|{dory_min_drop}|{dory_alpha}|{dory_val}")
 PYEOF
 }
 
@@ -541,7 +596,7 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS DORY_GRAFT DORY_GRAFT_EVERY DORY_GRAFT_SHARD DORY_GRAFT_ROWS DORY_GRAFT_BLOCK_ROWS DORY_GRAFT_STEPS DORY_GRAFT_BATCH DORY_GRAFT_BN2_MAX DORY_GRAFT_MIN_BPC_DROP DORY_GRAFT_ALPHA DORY_GRAFT_VAL <<< "$(read_cfg "$cycle")"
   EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
   DOREMI_ARG=""
@@ -561,6 +616,13 @@ while true; do
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
     write_sitrep_and_protect_best "healthy" "$eval_out" "$fw_eval_out" "$cycle" "$next_offset" "$DS_NAME" "$REPLAY_RATIO" "replay-mixed parquet chunk complete" "$RB_DELTA"
+
+    # Periodic gated Dory2.0 mother-seed graft into the live checkpoint. The
+    # driver works on a disposable copy and promotes it only when a held-out
+    # BPC win over a matched-budget control clears DORY_GRAFT_MIN_BPC_DROP.
+    if [ "$DORY_GRAFT" -eq 1 ] && [ "$DORY_GRAFT_EVERY" -gt 0 ] && [ $((cycle % DORY_GRAFT_EVERY)) -eq 0 ]; then
+      run_dory_mother_seed_graft "$cycle" || true
+    fi
 
     # If auto-rollback triggered, damp LR by 0.7x for safety. A healthy chunk
     # slowly restores the damping so a transient rollback never freezes training.

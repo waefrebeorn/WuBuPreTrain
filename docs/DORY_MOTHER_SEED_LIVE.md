@@ -92,6 +92,11 @@ or CLI — nothing about the manifold is baked in.
 - `run_live_graft` — invokes `wubu_fast --graft-mother-seed` (C streaming driver)
   and parses the measured `control_bpc` / `grafted_bpc` / `bpc_drop` /
   `max_bn2` / `pool_rows` metrics.
+- `graft_into_checkpoint` — grafts into an EXISTING checkpoint through
+  `wubu_fast --graft-mother-seed --load <ckpt>`; the C driver warm-starts both
+  the matched-budget control and the student from the same file, writes only a
+  candidate, and promotes it atomically only when `bpc_drop >= min_bpc_drop`.
+  On rejection the checkpoint is left byte-identical and `rolled_back` is set.
 - Teacher-pool bridge — calls `wubu_teacher_pool.run_embedding_workflow`
   (Gate AR rotation + redaction), projects to the ball via `exp_0`, writes a
   `teacher.ball_rows` safetensors file, and passes it to
@@ -108,13 +113,71 @@ python3 scripts/wubu_dory_live_graft.py --self-test \
 # Live: stream real Dory2.0 rows with HTTP Range, optionally query the pool.
 python3 scripts/wubu_dory_live_graft.py --live --rows 64 --block-rows 32 \
   --out obj/gate/dory_mother_seed_live_real.json
+
+# Graft into an EXISTING checkpoint (gated on a held-out BPC win + rollback).
+# Work on a copy; the checkpoint passed to --checkpoint is only replaced when
+# the gate passes, otherwise it stays byte-identical.
+python3 scripts/wubu_dory_live_graft.py --live \
+  --checkpoint /tmp/wubu.copy.wubu --rows 64 --block-rows 32 \
+  --steps 5 --batch 4 --bn2-max 0.85 --min-bpc-drop 0.001 \
+  --val /path/to/heldout.txt --out obj/gate/dory_existing_checkpoint.json
 ```
 
-### 5. Regression test + Gate AU
+### 5. Grafting into an existing trained checkpoint
 
-- `tests/test_mother_seed_live.c` (46 checks) — streaming iterator exactness and
+`wubu_fast --graft-mother-seed <shard> --load <ckpt> --save <out>` no longer
+compares an existing checkpoint against a fresh tiny model. When `--load` is
+given, both the matched-budget control and the grafted student are loaded from
+the same checkpoint (and inherit its geometry), so the only difference is the
+graft. The driver:
+
+1. trains the control for `--graft-steps` and the grafted student for the same
+   budget on the same corpus,
+2. requires `control_bpc - grafted_bpc >= --graft-min-bpc-drop` (a held-out
+   BPC win) and `max_bn2 < --graft-bn2-max`,
+3. writes to `<save>.candidate`, proves the reload is exact, then renames it
+   over `<save>`; a rejected gate never touches the target file and sets
+   `rolled_back=1`.
+
+The streamed seed is now geodesically blended into the destination rows via
+`--graft-alpha` (`exp_0((1-a)log_0(s) + a log_0(t))`) instead of blindly
+overwriting a trained embedding table.
+
+#### Exposing it through `scripts/wubu_daemon.sh` loop_config
+
+Add a `dory_mother_seed` block to `checkpoints/loop_config.json`:
+
+```json
+{
+  "dory_mother_seed": {
+    "enabled": true,
+    "every_cycles": 20,
+    "shard": "/path/to/local.safetensors",
+    "val": "/path/to/heldout.txt",
+    "rows": 64,
+    "block_rows": 32,
+    "steps": 8,
+    "batch": 4,
+    "bn2_max": 0.85,
+    "min_bpc_drop": 0.001,
+    "graft_alpha": 0.5
+  }
+}
+```
+
+Every value is clamped by `read_cfg`; `enabled=false` disables the hook. On a
+matching cycle the daemon copies `wubu.wubu` to a temp file, runs the gated
+driver, and atomically promotes the result only on acceptance; otherwise the
+live checkpoint is unchanged and the rejection is logged to `daemon.log`.
+
+### 6. Regression test + Gate AU
+
+- `tests/test_mother_seed_live.c` (70 checks) — streaming iterator exactness and
   auto block sizing, stream graft closure, geodesic ball-row blend, matched-
-  budget BPC drop, planted failures rejected (tight `bn2_max`, impossible drop).
+  budget BPC drop, planted failures rejected (tight `bn2_max`, impossible drop),
+  and existing-checkpoint warm start (control reproduces an independent
+  warm-start reference within 1e-3, gate matches the measured held-out drop,
+  rejected grafts are rolled back with the checkpoint byte-identical).
 - `scripts/wubu_regression_eval.sh` Gate `AS` — runs `test_mother_seed_live`
   (parsing `MOTHER_SEED_LIVE_GATE_JSON`) and then the Python self-test,
   asserting `bpc_drop >= gate_au_min_bpc_drop`, `max_bn2 < gate_au_bn2_max`,
@@ -123,17 +186,17 @@ python3 scripts/wubu_dory_live_graft.py --live --rows 64 --block-rows 32 \
 
 ## Verified results
 
-### C streaming driver (`./test_mother_seed_live`, 46/46 checks)
+### C streaming driver (`./test_mother_seed_live`, 70/70 checks)
 
 ```
 MOTHER_SEED_LIVE_GATE_JSON {"schema":"wubu.mother_seed_live_gate/1",
   "blocks_streamed":4,"rows_grafted":256,"dim_in":64,"dim_out":64,
   "spectral_energy":1.000000,"cosine_corr_min":1.000000,
   "absorb_max_bn2":0.722500,"max_bn2":0.722500,
-  "control_bpc":0.970622,"absorbed_bpc":8.192560,
-  "grafted_bpc":0.824648,"bpc_drop":0.145975,
+  "control_bpc":0.970622,"absorbed_bpc":8.222639,
+  "grafted_bpc":0.810513,"bpc_drop":0.160109,
   "interior_ok":true,"bpc_drop_ok":true,"reload_exact":true,
-  "finite":true,"checks_passed":46,"checks_failed":0}
+  "finite":true,"checks_passed":70,"checks_failed":0}
 ```
 
 | metric | value |
@@ -142,14 +205,14 @@ MOTHER_SEED_LIVE_GATE_JSON {"schema":"wubu.mother_seed_live_gate/1",
 | rows grafted | 256 |
 | spectral energy / cosine corr | 1.0000 / 1.0000 |
 | interior closure `max_bn2` | 0.7225 (< 0.85) |
-| control BPC → grafted BPC | 0.9706 → 0.8246 |
-| held-out BPC drop | 0.1460 (≥ 0.05 gate) |
+| control BPC → grafted BPC | 0.9706 → 0.8105 |
+| held-out BPC drop | 0.1601 (≥ 0.05 gate) |
 | reload | exact (`reload_exact=true`) |
 
 ### Python end-to-end self-test
 
 ```
-[self-test] PASS blocks=4 rows=256 bpc_drop=0.3496 max_bn2=0.7225 passed=True
+[self-test] PASS blocks=4 rows=256 bpc_drop=0.4306 max_bn2=0.7225 passed=True
 ```
 
 | metric | value |
@@ -157,10 +220,39 @@ MOTHER_SEED_LIVE_GATE_JSON {"schema":"wubu.mother_seed_live_gate/1",
 | streaming blocks / rows | 4 / 256 |
 | incremental checkpoint graft | 4 atomic blocks, 256 rows, max_bn2 0.7225 |
 | teacher-pool ball rows grafted | 6 (dim 24, pool max_bn2 0.81) |
-| control BPC → grafted BPC | 1.4964 → 1.1468 |
-| held-out BPC drop | 0.3496 (≥ 0.05 gate) |
+| control BPC → grafted BPC | 1.4964 → 1.0658 |
+| held-out BPC drop | 0.4306 (≥ 0.05 gate) |
 | interior closure `max_bn2` | 0.7225 (< 0.85) |
 | secret leaks | 0 |
+
+### Existing-checkpoint graft on a copy of `/workspace/wubu-live/checkpoints/wubu.best.wubu`
+
+```
+python3 scripts/wubu_dory_live_graft.py --live \
+  --checkpoint obj/gate/dory_seed/wubu.copy.wubu \
+  --rows 64 --block-rows 32 --steps 5 --batch 4 \
+  --bn2-max 0.85 --min-bpc-drop 0.001 \
+  --val /workspace/wubu-live/data/val_literature.txt \
+  --out obj/gate/dory_seed/dory_existing_checkpoint.json
+```
+
+```
+[live] FAIL rows=64 blocks=2 bpc_drop=-0.3553 max_bn2=0.7632 accepted=False rolled_back=True
+```
+
+| metric | value |
+| --- | --- |
+| copy sha256 before / after | `ae24d7e2...e04c6` (identical) |
+| streamed shape | `[64, 3072]` BF16, 5 HTTP requests / 503589 bytes |
+| control BPC (warm-started) | 2.9979 |
+| absorbed BPC | 2.8343 |
+| grafted BPC | 3.3532 |
+| held-out BPC drop | -0.3553 (gate rejected) |
+| `warm_started` / `rolled_back` | 1 / 1 |
+| interior closure `max_bn2` | 0.7632 (< 0.85) |
+
+The copied checkpoint was byte-identical after the rejected run; the gate
+refused to promote the graft because it lost to the matched-budget control.
 
 ### Live Dory2.0 HTTP-Range probe (2026-12-27)
 
@@ -194,9 +286,12 @@ redacted `pool_error` and continues without leaking credentials.
   tiny 2-layer `d=64` student. The BPC drop is a real held-out measurement for
   that fixture, not a quality claim about a full-size Dory2.0 student.
 - The live HTTP-Range probe streams a small `[64, 3072]` slice and reports a
-  much smaller drop (`0.018`) than the 40-step self-test (`0.1460` C /
-  `0.3496` Python). It proves the `Range` streaming path and closure, not the
+  much smaller drop (`0.018`) than the 40-step self-test (`0.1601` C /
+  `0.4306` Python). It proves the `Range` streaming path and closure, not the
   full-scale training benefit.
+- On a copy of the live `wubu.best.wubu` the 64-row Dory2.0 graft lost to the
+  warm-started matched control (`2.9979 -> 3.3532`, drop `-0.3553`) and was
+  rolled back. The gate does not claim a trained-checkpoint win here.
 - The live teacher-pool branch depends on the account's current embedding-model
   availability; a pool error is reported redacted and does not abort the C
   streaming path.

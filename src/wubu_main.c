@@ -7713,7 +7713,7 @@ int main(int argc, char **argv)
         printf("[WuBu mother-seed live] blocks=%llu rows_grafted=%llu pool_rows=%llu "
                "spectral=%.4f cos_corr_min=%.4f max_bn2=%.4f interior_ok=%d "
                "control_bpc=%.4f absorbed_bpc=%.4f grafted_bpc=%.4f bpc_drop=%.4f "
-               "bpc_drop_ok=%d reload_exact=%d status=%d\n",
+               "bpc_drop_ok=%d warm_started=%d rolled_back=%d reload_exact=%d status=%d\n",
                (unsigned long long)grep.blocks_streamed,
                (unsigned long long)grep.rows_grafted,
                (unsigned long long)grep.pool_rows_grafted,
@@ -7721,6 +7721,8 @@ int main(int argc, char **argv)
                grep.interior_ok ? 1 : 0,
                grep.control_bpc, grep.absorbed_bpc, grep.grafted_bpc,
                grep.bpc_drop, grep.bpc_drop_ok ? 1 : 0,
+               grep.warm_started ? 1 : 0,
+               grep.rolled_back ? 1 : 0,
                grep.reload_exact ? 1 : 0, grep.status);
         return (grc == 0) ? 0 : 1;
     }
