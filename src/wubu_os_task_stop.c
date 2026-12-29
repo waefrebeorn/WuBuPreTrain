@@ -279,14 +279,31 @@ static int identity_cmp(const void *a, const void *b)
 }
 
 /*
+ * A root only owns the wider scope it actually leads: its process group when
+ * it is the group leader, its session when it is the session leader.  The two
+ * scopes stay separate so a group leader inside a larger session does not pull
+ * in unrelated session members.
+ */
+static bool sample_in_scope(const WuBuOsProcSample *p,
+                            bool scan_pgrp, pid_t pgid,
+                            bool scan_sid, pid_t sid)
+{
+    if (scan_pgrp && p->pgrp == pgid) return true;
+    if (scan_sid && p->sid == sid) return true;
+    return false;
+}
+
+/*
  * Collect the live process tree rooted at the given identities.  Descendants
  * are reached by exact parent pid while the parent is included; when the root
- * leads its own process group/session, members of that scope are included too
- * so children reparented after a wrapper exits remain owned by the task.
+ * leads its own process group or session, members of that led scope are
+ * included too so children reparented after a wrapper exits remain owned by
+ * the task.  A scope the root does not lead is never scanned.
  */
 static int scan_tree(const WuBuOsTaskStopRegistry *reg,
                      const WuBuOsProcessIdentity *roots, uint32_t nroots,
-                     bool allow_group_scan, pid_t pgid, pid_t sid,
+                     bool scan_pgrp, pid_t pgid,
+                     bool scan_sid, pid_t sid,
                      uint64_t min_start, uint32_t max_members,
                      WuBuOsProcessIdentity **out_ids, uint32_t *out_n)
 {
@@ -318,9 +335,10 @@ static int scan_tree(const WuBuOsTaskStopRegistry *reg,
     }
 
     bool group_valid = false;
-    if (allow_group_scan) {
+    if (scan_pgrp || scan_sid) {
         for (size_t i = 0; i < nprocs; i++) {
-            if (included[i] && (procs[i].pgrp == pgid || procs[i].sid == sid)) {
+            if (included[i] &&
+                sample_in_scope(&procs[i], scan_pgrp, pgid, scan_sid, sid)) {
                 group_valid = true;
                 break;
             }
@@ -336,7 +354,7 @@ static int scan_tree(const WuBuOsTaskStopRegistry *reg,
             if (!proc_state_live(p->state)) continue;
             bool take = false;
             if (group_valid && p->start_ticks >= min_start &&
-                (p->pgrp == pgid || p->sid == sid)) {
+                sample_in_scope(p, scan_pgrp, pgid, scan_sid, sid)) {
                 take = true;
             }
             if (!take && p->ppid > 0) {
@@ -546,11 +564,12 @@ int wubu_os_task_stop_bind(WuBuOsTaskStopRegistry *reg, uint64_t task_id,
     root_ident.start_ticks = root_sample.start_ticks;
     memcpy(root_ident.boot_id, reg->boot_id, sizeof(root_ident.boot_id));
 
-    bool allow_group = (root_sample.pgrp == root_pid || root_sample.sid == root_pid);
+    bool scan_pgrp = (root_sample.pgrp == root_pid);
+    bool scan_sid = (root_sample.sid == root_pid);
     WuBuOsProcessIdentity *ids = NULL;
     uint32_t nids = 0u;
-    rc = scan_tree(reg, &root_ident, 1u, allow_group,
-                   root_sample.pgrp, root_sample.sid, root_sample.start_ticks,
+    rc = scan_tree(reg, &root_ident, 1u, scan_pgrp, root_sample.pgrp,
+                   scan_sid, root_sample.sid, root_sample.start_ticks,
                    reg->cfg.max_tree_members, &ids, &nids);
     if (rc != WUBU_OS_OK) return rc;
     if (nids == 0u || !ids) {
@@ -604,9 +623,11 @@ static int refresh_entry(WuBuOsTaskStopRegistry *reg,
     if (!entry || entry->member_count == 0u) return WUBU_OS_OK;
     WuBuOsProcessIdentity *ids = NULL;
     uint32_t nids = 0u;
-    bool allow_group = (entry->pgid == entry->root_pid || entry->sid == entry->root_pid);
-    int rc = scan_tree(reg, entry->members, entry->member_count, allow_group,
-                       entry->pgid, entry->sid, entry->root_ident.start_ticks,
+    bool scan_pgrp = (entry->pgid == entry->root_pid);
+    bool scan_sid = (entry->sid == entry->root_pid);
+    int rc = scan_tree(reg, entry->members, entry->member_count,
+                       scan_pgrp, entry->pgid, scan_sid, entry->sid,
+                       entry->root_ident.start_ticks,
                        entry->member_cap, &ids, &nids);
     if (rc != WUBU_OS_OK) return rc;
     free(entry->members);

@@ -34,9 +34,17 @@ Binding (`wubu_os_task_stop_bind`) expands the root pid into the live process
 tree:
 
 * descendants reached by exact parent identity (`ppid` resolved against the
-  included parent's `start_ticks`), and
-* members of the root's process group/session when the root leads one, so
-  descendants remain owned after a wrapper exits and is reparented.
+  included parent's `start_ticks`),
+* members of the root's process group when `pgrp == root_pid`, and
+* members of the root's session when `sid == root_pid`,
+
+so descendants remain owned after a wrapper exits and is reparented.
+
+The two led scopes are independent: a process-group leader that sits inside a
+larger session expands only to its own process group, never to unrelated
+members of that session. Before the scope fix the scan ORed the session into a
+process-group-only root and pulled in the session leader and bystander
+processes; `tests/test_wubu_os_task_stop_scope.c` locks that down.
 
 The deepest live descendant is recorded as the task's real process. A direct
 process with no descendants is its own real process.
@@ -92,17 +100,25 @@ The merge train should:
 
 ## Measured results
 
-Run in this worktree on the `feat/phase15-l3-wubuos-task-stop` branch:
+Scope-isolation regression (`tests/test_wubu_os_task_stop_scope.c`, pgrp-only
+root inside a wider session with a bystander):
 
-* `make -j4 all` and `make -j4 fast`: passed, 0 warnings under `-Werror`.
-* `./scripts/check_all_headers.sh --json`: `ok=true`, `headers_total=50`,
-  `headers_ok=50`, `combined_tu_ok=true`, `failures=[]`.
+| Variant | cases | observed members | extra members | unrelated kept | exit |
+| --- | --- | --- | --- | --- | --- |
+| before (ORed session scope) | 9/12 | 4 | 2 | 0/2 | 1 |
+| after (independent pgrp/session) | 12/12 | 2 | 0 | 2/2 | 0 |
+
+Run in this worktree on the `feat/swarm-l58-wubu-os-task-stop` branch:
+
+* `make -j2 all` and `make -j2 fast`: passed, 0 warnings under `-Werror`.
+* `./scripts/check_all_headers.sh`: passed.
 * `./test_wubu_os_task_stop --gate`: **73/73 contract cases (100.00%)**,
   `surviving_process_after_stop_count=0`,
   `wrapper_only_stop_accept_count=0`, `pid_reuse_misbind_count=0`,
   `determinism_diffs=0`, `stop_cases_executed=3`,
   `tree_members_terminated=5`, `trace_digest=455ce06286c31303`.
-* ASan+UBSan+LSan (`test_wubu_os_task_stop_san`): **73/73**, 0 leaks, 0 UB.
+* `./test_wubu_os_task_stop_scope`: **12/12**, `observed_members=2`,
+  `extra_members_included=0`, `unrelated_kept=2/2`.
 * `make eval-wubuos-task-stop`: `passed=true` with the same metrics.
 
 ## Honest caveats
