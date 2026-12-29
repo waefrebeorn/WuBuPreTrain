@@ -24,6 +24,11 @@ static int g_fail = 0;
     else { g_fail++; fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); } \
 } while (0)
 
+#define WUBU_TEST_IGNORE_RESULT(expr) do { \
+    ssize_t wubu_ign_result_ = (expr); \
+    (void)wubu_ign_result_; \
+} while (0)
+
 /* ---------------- Test helpers ---------------- */
 
 static int rm_rf(const char *path)
@@ -597,20 +602,20 @@ static void test_journal_and_recovery(void)
     int fd = open(p2, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         const char junk[] = "uncommitted-page";
-        (void)write(fd, junk, sizeof(junk) - 1u);
+        WUBU_TEST_IGNORE_RESULT(write(fd, junk, sizeof(junk) - 1u));
         (void)close(fd);
     }
     fd = open(tmp3, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         const char junk[] = "temp";
-        (void)write(fd, junk, sizeof(junk) - 1u);
+        WUBU_TEST_IGNORE_RESULT(write(fd, junk, sizeof(junk) - 1u));
         (void)close(fd);
     }
     uint8_t rec[32];
     journal_record(rec, 0u, 0u, 2u);
     fd = open(jpath, O_WRONLY | O_APPEND);
     if (fd >= 0) {
-        (void)write(fd, rec, sizeof(rec));
+        WUBU_TEST_IGNORE_RESULT(write(fd, rec, sizeof(rec)));
         (void)close(fd);
     }
 
@@ -683,9 +688,9 @@ static void test_crc_corruption_detection(void)
     CHECK(fd >= 0, "open page for corruption");
     if (fd >= 0) {
         uint8_t b = 0u;
-        (void)pread(fd, &b, 1u, 96);
+        WUBU_TEST_IGNORE_RESULT(pread(fd, &b, 1u, 96));
         b ^= 0xFFu;
-        (void)pwrite(fd, &b, 1u, 96);
+        WUBU_TEST_IGNORE_RESULT(pwrite(fd, &b, 1u, 96));
         (void)close(fd);
     }
 
