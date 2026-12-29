@@ -426,6 +426,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) | Bidirectional live atomic growth and shrinking |
 | [`docs/WUBU_MODEL_FAMILY.md`](docs/WUBU_MODEL_FAMILY.md) | Unified `~ WuBu ~` multi-size model family, scaling driver, manifests, and budget table |
 | [`docs/MTP_MLA_SPEC.md`](docs/MTP_MLA_SPEC.md) | Multi-Token Prediction (MTP), Multi-Head Latent Attention (MLA), and CanvasGPT nested balls |
+| [`docs/WAVE12C_FLEX_INFER.md`](docs/WAVE12C_FLEX_INFER.md) | Multi-mode inference engine and exact stochastic MTP gate (`test_flex_infer_mtp_exact`) |
 | [`docs/WUBU_GPU_FULL_SEND.md`](docs/WUBU_GPU_FULL_SEND.md) | GPU training backend and AetherHub free-pool launch plan |
 | [`docs/HF_PARQUET_MEGA_2000.md`](docs/HF_PARQUET_MEGA_2000.md) | Zero-download Hugging Face Parquet dataset catalog |
 | [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md) | Phase 7 Kevin Bacon + Lily Pad swarm roadmap |
