@@ -33,6 +33,10 @@ test_wubu_os_core_dump
 test_wubu_os_core_dump_san
 test_wubu_os_rename
 test_wubu_os_rename_san
+test_wubu_os_unlink
+test_wubu_os_unlink_san
+test_wubu_os_unlink_capture
+test_wubu_os_unlink_capture_san
 test_wubu_os_mkdir
 test_wubu_os_mkdir_san
 test_kvfs_pager

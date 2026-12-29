@@ -3,6 +3,9 @@
  *
  * See include/wubu_os_unlink.h and docs/WUBUOS_UNLINK.md.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
 #endif
@@ -15,12 +18,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #define UNLINK_FNV_OFFSET 14695981039346656037ULL
 #define UNLINK_FNV_PRIME  1099511628211ULL
 #define UNLINK_CFG_CEILING (1u << 20)
+
+/* renameat2(2) flag, Linux/openat2-era; a local copy keeps this translation
+ * unit buildable on hosts whose headers predate it and on non-Linux hosts. */
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1u << 0)
+#endif
 
 /* ==========================================================================
  * Small helpers
@@ -448,6 +458,86 @@ static void record_decision(WuBuOSUnlinkEngine *engine,
 }
 
 /* ==========================================================================
+ * Private capture directory (closes the leaf-swap window)
+ * ========================================================================== */
+
+/* Return a captured, verified object to the leaf name.  Never clobbers a name
+ * that raced into place: when the platform has no no-replace rename the
+ * object stays in the private capture directory instead, so a swapped-in
+ * replacement is not hidden by a restore. */
+static void restore_capture(WuBuOSUnlinkEngine *engine, const char *token,
+                            int parent_fd, const char *leaf)
+{
+    (void)engine;
+    (void)token;
+    (void)parent_fd;
+    (void)leaf;
+#if defined(SYS_renameat2)
+    if (syscall(SYS_renameat2, engine->quarantine_fd, token, parent_fd, leaf,
+                RENAME_NOREPLACE) == 0) {
+        engine->stats.capture_restores++;
+    }
+#endif
+}
+
+/* Move the leaf into the harness-owned capture directory with an atomic
+ * renameat(2), verify the captured object's identity there, and only then
+ * unlink it *inside* that directory.  A concurrent writer in the leaf's parent
+ * directory can no longer swap a different object into the name between the
+ * identity check and the unlink: the swapped object is captured, fails the
+ * identity check, and is restored instead of being deleted. */
+static int capture_unlink(WuBuOSUnlinkEngine *engine, int parent_fd,
+                          const char *leaf,
+                          const WuBuOSUnlinkOwnedEntry *own,
+                          WuBuOSUnlinkDecision *d)
+{
+    char token[64];
+    int n = snprintf(token, sizeof(token), "wubu.%016llx",
+                     (unsigned long long)(engine->seq + 1u));
+    if (n < 0 || (size_t)n >= sizeof(token)) {
+        d->verdict = WUBU_OS_UNLINK_VERDICT_DENY;
+        d->reason = WUBU_OS_UNLINK_REASON_IO_ERROR;
+        return WUBU_OS_UNLINK_EIO;
+    }
+    if (renameat(parent_fd, leaf, engine->quarantine_fd, token) != 0) {
+        int err = errno;
+        d->verdict = WUBU_OS_UNLINK_VERDICT_DENY;
+        if (err == ENOENT) {
+            d->reason = WUBU_OS_UNLINK_REASON_NOT_FOUND;
+            return WUBU_OS_UNLINK_ENOENT;
+        }
+        d->reason = WUBU_OS_UNLINK_REASON_IO_ERROR;
+        return WUBU_OS_UNLINK_EIO;
+    }
+
+    struct stat captured;
+    bool matched = fstatat(engine->quarantine_fd, token, &captured,
+                           AT_SYMLINK_NOFOLLOW) == 0 &&
+                   S_ISREG(captured.st_mode) &&
+                   (uint64_t)captured.st_dev == own->dev &&
+                   (uint64_t)captured.st_ino == own->ino;
+    if (!matched) {
+        engine->stats.capture_mismatches++;
+        restore_capture(engine, token, parent_fd, leaf);
+        d->verdict = WUBU_OS_UNLINK_VERDICT_DENY;
+        d->reason = WUBU_OS_UNLINK_REASON_IDENTITY_CHANGED;
+        return WUBU_OS_UNLINK_ECHANGED;
+    }
+
+    if (unlinkat(engine->quarantine_fd, token, 0) != 0) {
+        int err = errno;
+        restore_capture(engine, token, parent_fd, leaf);
+        d->verdict = WUBU_OS_UNLINK_VERDICT_DENY;
+        d->reason = (err == ENOENT) ? WUBU_OS_UNLINK_REASON_NOT_FOUND
+                                    : WUBU_OS_UNLINK_REASON_IO_ERROR;
+        return (err == ENOENT) ? WUBU_OS_UNLINK_ENOENT : WUBU_OS_UNLINK_EIO;
+    }
+    engine->stats.capture_unlinks++;
+    d->applied = true;
+    return WUBU_OS_UNLINK_OK;
+}
+
+/* ==========================================================================
  * Core evaluation
  * ========================================================================== */
 
@@ -591,7 +681,11 @@ static int evaluate(WuBuOSUnlinkEngine *engine, uint32_t task_id,
     code = WUBU_OS_UNLINK_OK;
 
     if (apply) {
-        if (unlinkat(parent_fd, leaf, 0) != 0) {
+        if (engine->quarantine_fd >= 0) {
+            code = capture_unlink(engine, parent_fd, leaf, own, &d);
+            if (code == WUBU_OS_UNLINK_OK && by_path)
+                release_owned_by_path(engine, abs);
+        } else if (unlinkat(parent_fd, leaf, 0) != 0) {
             int err = errno;
             code = map_errno(err);
             d.verdict = WUBU_OS_UNLINK_VERDICT_DENY;
@@ -645,6 +739,8 @@ int wubu_os_unlink_validate_cfg(const WuBuOSUnlinkCfg *cfg)
         return WUBU_OS_UNLINK_EINVAL;
     if (cfg->journal_enabled && cfg->journal_path[0] == '\0')
         return WUBU_OS_UNLINK_EINVAL;
+    if (cfg->quarantine_enabled && cfg->quarantine_path[0] == '\0')
+        return WUBU_OS_UNLINK_EINVAL;
     return WUBU_OS_UNLINK_OK;
 }
 
@@ -654,6 +750,7 @@ int wubu_os_unlink_init(WuBuOSUnlinkEngine *engine,
     if (!engine || !cfg) return WUBU_OS_UNLINK_EINVAL;
     memset(engine, 0, sizeof(*engine));
     engine->journal_fd = -1;
+    engine->quarantine_fd = -1;
 
     int rc = wubu_os_unlink_validate_cfg(cfg);
     if (rc != WUBU_OS_UNLINK_OK) return rc;
@@ -680,6 +777,23 @@ int wubu_os_unlink_init(WuBuOSUnlinkEngine *engine,
             return WUBU_OS_UNLINK_EJOURNAL;
         }
     }
+    if (cfg->quarantine_enabled) {
+        int qfd = open(cfg->quarantine_path,
+                       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        struct stat qfd_st;
+        struct stat path_st;
+        bool ok = qfd >= 0 && fstat(qfd, &qfd_st) == 0 &&
+                  S_ISDIR(qfd_st.st_mode) &&
+                  stat(cfg->quarantine_path, &path_st) == 0 &&
+                  qfd_st.st_dev == path_st.st_dev &&
+                  qfd_st.st_ino == path_st.st_ino;
+        if (!ok) {
+            if (qfd >= 0) (void)close(qfd);
+            wubu_os_unlink_destroy(engine);
+            return WUBU_OS_UNLINK_EQUARANTINE;
+        }
+        engine->quarantine_fd = qfd;
+    }
     engine->chain_digest = UNLINK_FNV_OFFSET;
     engine->stats.chain_digest = engine->chain_digest;
     engine->ready = true;
@@ -700,11 +814,16 @@ void wubu_os_unlink_destroy(WuBuOSUnlinkEngine *engine)
         (void)close(engine->journal_fd);
         engine->journal_fd = -1;
     }
+    if (engine->quarantine_fd >= 0) {
+        (void)close(engine->quarantine_fd);
+        engine->quarantine_fd = -1;
+    }
     free(engine->tasks);
     free(engine->owned);
     free(engine->trace);
     memset(engine, 0, sizeof(*engine));
     engine->journal_fd = -1;
+    engine->quarantine_fd = -1;
 }
 
 int wubu_os_unlink_task_register(WuBuOSUnlinkEngine *engine, uint32_t task_id,
