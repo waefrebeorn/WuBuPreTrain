@@ -82,6 +82,16 @@ If the process dies before `COMMITTED`, the next open sees `PREPARED` and
 rolls every target back from the private backups, so a crash can never leave a
 half-applied multi-file commit. A crash after `COMMITTED` only needs cleanup.
 
+`commit.plan` is read after a crash by a process that did not write it, so
+recovery treats it as untrusted input: every recorded path is normalized against
+the canonical workspace root, every existing path component is checked with
+`lstat` and any symbolic link or non-regular target is refused, and temp names
+must be a single bare component. A malformed, escaped, or symlinked plan fails
+closed — `wubu_os_fs_journal_recover` returns `WUBU_OS_FS_EIO`, leaves the
+offending plan and marker in place, and increments `stats.recovery_rejections`
+without touching any target. Recovery writes also use `O_NOFOLLOW` on the
+temporary file create to avoid following a pre-planted symlink.
+
 ### Audit journal and secret redaction
 
 `<journal_dir>/journal.log` is the human- and training-readable trace. It
@@ -127,19 +137,22 @@ Environment: CPU-only, Linux, strict C11 build (`-Wall -Wextra -Werror`).
 |---|---|
 | Build: `make clean && make -j4 all && make -j4 fast` | 0 warnings under `-Werror`; all artifacts non-empty |
 | Header isolation: `./scripts/check_all_headers.sh --json` | `headers_ok = 49/49`, `combined_tu_ok = true` |
-| Contract suite: `./test_wubu_os_fs_journal` | 76 unit assertions passed, 0 failed; 5/5 contract cases |
+| Contract suite: `./test_wubu_os_fs_journal` | 92 unit assertions passed, 0 failed; 5/5 contract cases |
 | `denied_escape_count` | **0** (dotdot, absolute-outside, and symlink-outside attempts all denied) |
 | `undo_mismatch_count` | **0** (binary snapshot/undo restored exact byte sequence and length) |
 | `partial_commit_count` | **0** (fault after first apply; recovery restored both files) |
 | `secret_redaction_failures` | **0** (`.ssh/id_rsa` path and secret bytes absent from `journal.log`) |
 | `contract_cases_passed` | **5 / 5 = 100%** |
 | Targeted gate: `make eval-wubuos-fs-journal` | PASS (`obj/gate/wubuos_fs_journal_gate.json`) |
-| ASan+UBSan+LSan: `make test_wubu_os_fs_journal_san` | 76/76 passed, 0 leaks, 0 UB |
+| ASan+UBSan+LSan: `make test_wubu_os_fs_journal_san` | 92/92 passed, 0 leaks, 0 UB |
 | Built-in contract wall time | ~0.035 s (test binary), ~0.013 s (`wubuos_fast` CLI) on this box |
 
 The contract cases cover: fail-closed gate + three escape vectors; staged writes
 invisible until commit; snapshot/undo byte-exactness including binary data and
 travel-forward; simulated mid-commit crash + recovery; and secret redaction.
+The unit suite additionally covers untrusted `commit.plan` recovery: dotdot and
+symlinked-component plan entries are rejected with `WUBU_OS_FS_EIO` and the
+outside file is byte-unchanged (`stats.recovery_rejections == 2`).
 
 ## Honest caveats
 
@@ -154,7 +167,10 @@ travel-forward; simulated mid-commit crash + recovery; and secret redaction.
   `journal.log`, status JSON, and CLI output. The private `commit.plan` and
   `commit_backup.*` files inside the 0700 journal directory necessarily contain
   target paths (not file bytes) so crash recovery can restore them; they are not
-  encrypted. Do not point the journal directory at shared storage.
+  encrypted. Do not point the journal directory at shared storage. Recovery now
+  validates every plan path (normalization, `lstat` symlink refusal, bare temp
+  names) and fails closed on a poisoned plan, but a raced link between the check
+  and the rename remains possible without `openat`/`renameat` on directory fds.
 - **Staged state and runtime rules are not durable across process restart.** If
   a process exits without committing, the base filesystem is untouched and
   staged mutations, snapshots, and progressive rules are lost. Snapshots live
@@ -183,3 +199,7 @@ travel-forward; simulated mid-commit crash + recovery; and secret redaction.
 - Same work (HTML edition): *Don't Let AI Agents YOLO Your Files: Shifting
   Information and Control to Filesystems for Agent Safety and Autonomy.*
   <https://arxiv.org/html/2604.13536v2>
+- noxid-semantic-transactions, `repair_journal` module documentation — recovery
+  treats the on-disk journal as untrusted input (`O_NOFOLLOW` containment,
+  fail-closed refusal, poisoned-journal inspection).
+  <https://docs.rs/noxid-semantic-transactions/latest/noxid_semantic_transactions/repair_journal>
