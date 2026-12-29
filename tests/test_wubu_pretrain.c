@@ -8,6 +8,7 @@
 #include "wubu_bench.h"
 #include "wubu_model.h"
 #include "wubu_omni.h"
+#include "wubu_vision.h"
 #include "wubu_kernels.h"
 #include "wubu_kvfs.h"
 
@@ -9320,6 +9321,196 @@ static void test_wave1_model_gap_boundaries(void)
     wubu_free(&m);
 }
 
+static void test_omni_021_vision_png(void)
+{
+    printf("\n--- OMNI-021: patch decoder + Zephyr zero-dependency PNG RGB8 codec ---\n");
+
+    /* 1. Lossless RGB8 PNG round-trip, compression, and malformed rejection. */
+    {
+        uint32_t H = 16u, W = 24u;
+        size_t n = (size_t)H * W * 3u;
+        uint8_t *rgb = (uint8_t *)malloc(n);
+        CHECK(rgb != NULL, "OMNI-021 RGB buffer");
+        if (rgb) {
+            for (size_t i = 0u; i < n; i++)
+                rgb[i] = (uint8_t)((i * 29u + (i >> 4) * 7u) & 0xFFu);
+            size_t cap = wubu_zephyr_png_rgb8_cap(H, W);
+            uint8_t *png = (uint8_t *)malloc(cap);
+            CHECK(png != NULL && cap > 100u, "OMNI-021 PNG cap");
+            if (png) {
+                size_t plen = 0u;
+                CHECK(wubu_zephyr_png_encode_rgb8(rgb, H, W, png, cap, &plen) == 0 &&
+                      plen > 57u, "OMNI-021 PNG encode (%zu bytes)", plen);
+                CHECK(plen < n, "OMNI-021 PNG DEFLATE compresses (%zu < %zu)", plen, n);
+                uint8_t *dec = NULL;
+                uint32_t dH = 0u, dW = 0u;
+                CHECK(wubu_zephyr_png_decode_rgb8(png, plen, &dec, &dH, &dW) == 0 &&
+                      dH == H && dW == W && memcmp(dec, rgb, n) == 0,
+                      "OMNI-021 PNG lossless decode round-trip");
+                free(dec);
+                uint8_t *bad = (uint8_t *)malloc(plen);
+                if (bad) {
+                    memcpy(bad, png, plen);
+                    bad[plen / 2u] ^= 0xFFu;
+                    dec = NULL;
+                    CHECK(wubu_zephyr_png_decode_rgb8(bad, plen, &dec, &dH, &dW) != 0,
+                          "OMNI-021 PNG rejects CRC-corrupted chunk");
+                    bad[0] = 0u;
+                    CHECK(wubu_zephyr_png_decode_rgb8(bad, plen, &dec, &dH, &dW) != 0,
+                          "OMNI-021 PNG rejects bad signature");
+                    free(bad);
+                }
+                dec = NULL;
+                CHECK(wubu_zephyr_png_decode_rgb8(png, 20u, &dec, &dH, &dW) != 0,
+                      "OMNI-021 PNG rejects truncated stream");
+                free(png);
+            }
+            free(rgb);
+        }
+    }
+
+    /* 2. Decode an externally produced dynamic-Huffman PNG using all 5 filters. */
+    {
+        static const uint8_t fixture[216] = {
+            0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au, 0x00u, 0x00u, 0x00u, 0x0Du,
+            0x49u, 0x48u, 0x44u, 0x52u, 0x00u, 0x00u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u, 0x08u,
+            0x08u, 0x02u, 0x00u, 0x00u, 0x00u, 0x4Bu, 0x6Du, 0x29u, 0xDCu, 0x00u, 0x00u, 0x00u,
+            0x9Fu, 0x49u, 0x44u, 0x41u, 0x54u, 0x78u, 0xDAu, 0x63u, 0x60u, 0x90u, 0xB5u, 0x12u,
+            0xD4u, 0xF3u, 0x56u, 0xB2u, 0x8Fu, 0x31u, 0x0Eu, 0xC8u, 0x75u, 0x49u, 0xACu, 0x0Bu,
+            0x2Du, 0xEAu, 0x4Fu, 0x6Bu, 0x5Eu, 0x50u, 0x3Eu, 0x65u, 0x23u, 0xA3u, 0x69u, 0x50u,
+            0xBEu, 0x10u, 0x06u, 0xE0u, 0xE6u, 0xE6u, 0x66u, 0x32u, 0x35u, 0x35u, 0x35u, 0x33u,
+            0x33u, 0x33u, 0x37u, 0x37u, 0xB7u, 0xB0u, 0xB0u, 0x30u, 0x32u, 0x32u, 0x32u, 0x36u,
+            0x36u, 0x36u, 0x31u, 0x31u, 0x01u, 0x0Au, 0x32u, 0x67u, 0x55u, 0xB6u, 0xABu, 0xAAu,
+            0xAAu, 0xAAu, 0xA9u, 0xA9u, 0xC9u, 0xCBu, 0xCFu, 0x57u, 0x57u, 0x5Fu, 0xAEu, 0xB0u,
+            0x60u, 0x81u, 0xCAu, 0x12u, 0x95u, 0x85u, 0x0Bu, 0x15u, 0x59u, 0x80u, 0x92u, 0xA2u,
+            0xA2u, 0xA2u, 0x7Cu, 0x7Cu, 0x06u, 0x20u, 0xD2u, 0x88u, 0x0Fu, 0x48u, 0x9Au, 0xF0u,
+            0x81u, 0x00u, 0x03u, 0xA7u, 0x9Au, 0xB3u, 0xBCu, 0x4Du, 0xA4u, 0x9Eu, 0x77u, 0x86u,
+            0x6Du, 0x54u, 0x79u, 0x70u, 0x41u, 0x6Fu, 0x52u, 0xFDu, 0x9Cu, 0xC2u, 0xBEu, 0xD5u,
+            0x0Du, 0x73u, 0x77u, 0x31u, 0xDAu, 0x45u, 0x57u, 0x88u, 0x8Bu, 0x8Bu, 0x0Bu, 0x60u,
+            0x00u, 0x90u, 0xE5u, 0xFAu, 0xFAu, 0xFAu, 0x06u, 0x06u, 0x06u, 0x86u, 0x86u, 0x86u,
+            0xC8u, 0x96u, 0x03u, 0x00u, 0x41u, 0x0Bu, 0x2Au, 0x7Bu, 0x87u, 0x23u, 0x63u, 0xC0u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x49u, 0x45u, 0x4Eu, 0x44u, 0xAEu, 0x42u, 0x60u, 0x82u,
+        };
+        static const uint8_t expect[192] = {
+            0x00u, 0x1Du, 0x3Au, 0x11u, 0x2Eu, 0x4Bu, 0x22u, 0x3Fu, 0x5Cu, 0x33u, 0x50u, 0x6Du,
+            0x44u, 0x61u, 0x7Eu, 0x55u, 0x72u, 0x8Fu, 0x66u, 0x83u, 0xA0u, 0x77u, 0x94u, 0xB1u,
+            0x35u, 0x52u, 0x6Fu, 0x47u, 0x64u, 0x81u, 0x59u, 0x76u, 0x93u, 0x6Bu, 0x88u, 0xA5u,
+            0x7Du, 0x9Au, 0xB7u, 0x8Fu, 0xACu, 0xC9u, 0xA1u, 0xBEu, 0xDBu, 0xACu, 0xC9u, 0xE6u,
+            0x6Au, 0x87u, 0xA4u, 0x7Du, 0x9Au, 0xB7u, 0x90u, 0xADu, 0xCAu, 0xA3u, 0xC0u, 0xDDu,
+            0xAFu, 0xCCu, 0xE9u, 0xC2u, 0xDFu, 0xFCu, 0xD5u, 0xF2u, 0x0Fu, 0xE1u, 0xFEu, 0x1Bu,
+            0x9Fu, 0xBCu, 0xD9u, 0xB3u, 0xD0u, 0xEDu, 0xC7u, 0xE4u, 0x01u, 0xD4u, 0xF1u, 0x0Eu,
+            0xE8u, 0x05u, 0x22u, 0xF5u, 0x12u, 0x2Fu, 0x09u, 0x26u, 0x43u, 0x16u, 0x33u, 0x50u,
+            0xD4u, 0xF1u, 0x0Eu, 0xE9u, 0x06u, 0x23u, 0xF7u, 0x14u, 0x31u, 0x0Cu, 0x29u, 0x46u,
+            0x1Au, 0x37u, 0x54u, 0x2Fu, 0x4Cu, 0x69u, 0x3Du, 0x5Au, 0x77u, 0x4Bu, 0x68u, 0x85u,
+            0x09u, 0x26u, 0x43u, 0x1Fu, 0x3Cu, 0x59u, 0x2Eu, 0x4Bu, 0x68u, 0x3Du, 0x5Au, 0x77u,
+            0x53u, 0x70u, 0x8Du, 0x62u, 0x7Fu, 0x9Cu, 0x71u, 0x8Eu, 0xABu, 0x80u, 0x9Du, 0xBAu,
+            0x3Eu, 0x5Bu, 0x78u, 0x55u, 0x72u, 0x8Fu, 0x65u, 0x82u, 0x9Fu, 0x75u, 0x92u, 0xAFu,
+            0x85u, 0xA2u, 0xBFu, 0x95u, 0xB2u, 0xCFu, 0xA5u, 0xC2u, 0xDFu, 0xB5u, 0xD2u, 0xEFu,
+            0x73u, 0x90u, 0xADu, 0x84u, 0xA1u, 0xBEu, 0x95u, 0xB2u, 0xCFu, 0xA6u, 0xC3u, 0xE0u,
+            0xB7u, 0xD4u, 0xF1u, 0xC8u, 0xE5u, 0x02u, 0xD9u, 0xF6u, 0x13u, 0xEAu, 0x07u, 0x24u,
+        };
+        uint8_t *dec = NULL;
+        uint32_t dH = 0u, dW = 0u;
+        CHECK(wubu_zephyr_png_decode_rgb8(fixture, sizeof(fixture), &dec, &dH, &dW) == 0 &&
+              dH == 8u && dW == 8u && memcmp(dec, expect, sizeof(expect)) == 0,
+              "OMNI-021 decodes dynamic-Huffman PNG with all 5 filters");
+        free(dec);
+    }
+
+    /* 3. Pixel-shuffle latent round-trip and PNG emission. */
+    {
+        WuBuVisionPatchDecoderCfg cfg;
+        wubu_vision_patch_decoder_default_cfg(&cfg);
+        cfg.patch_size = 4u;
+        cfg.rows = 2u;
+        cfg.cols = 3u;
+        cfg.shuffle_r = 2u;
+        cfg.in_channels = 0u;
+        WuBuVisionPatchDecoder dec;
+        CHECK(wubu_vision_patch_decoder_init(&dec, &cfg) == 0,
+              "OMNI-021 pixel-shuffle decoder init");
+        uint32_t side = wubu_vision_patch_decode_side(&cfg);
+        uint32_t IH = cfg.rows * side, IW = cfg.cols * side;
+        CHECK(side == 8u && IH == 16u && IW == 24u, "OMNI-021 pixel-shuffle geometry");
+        size_t n = (size_t)IH * IW * 3u;
+        uint8_t *img = (uint8_t *)malloc(n);
+        uint8_t *back = (uint8_t *)malloc(n);
+        size_t nlat = (size_t)cfg.rows * cfg.cols * cfg.patch_size * cfg.patch_size *
+                      dec.cfg.in_channels;
+        float *lat = (float *)malloc(nlat * sizeof(float));
+        if (img && back && lat) {
+            for (size_t i = 0u; i < n; i++) img[i] = (uint8_t)((i * 41u + 9u) & 0xFFu);
+            CHECK(wubu_vision_patch_encode_rgb8(&dec, img, IH, IW, lat, nlat) == 0,
+                  "OMNI-021 pixel-unshuffle encode");
+            CHECK(wubu_vision_patch_decode_rgb8(&dec, lat, (size_t)cfg.rows * cfg.cols,
+                                                back) == 0 && memcmp(img, back, n) == 0,
+                  "OMNI-021 pixel-shuffle lossless round-trip");
+            size_t pcap = wubu_zephyr_png_rgb8_cap(IH, IW);
+            uint8_t *ppng = (uint8_t *)malloc(pcap);
+            size_t plen = 0u;
+            if (ppng) {
+                CHECK(wubu_vision_patch_decode_png(&dec, lat, (size_t)cfg.rows * cfg.cols,
+                                                   ppng, pcap, &plen) == 0,
+                      "OMNI-021 decode_png emit (%zu bytes)", plen);
+                uint8_t *rd = NULL;
+                uint32_t rh = 0u, rw = 0u;
+                CHECK(wubu_zephyr_png_decode_rgb8(ppng, plen, &rd, &rh, &rw) == 0 &&
+                      rh == IH && rw == IW && memcmp(rd, img, n) == 0,
+                      "OMNI-021 decode_png round-trips to source pixels");
+                free(rd);
+                free(ppng);
+            }
+        }
+        free(lat);
+        free(back);
+        free(img);
+        wubu_vision_patch_decoder_free(&dec);
+    }
+
+    /* 4. Transposed-conv decoder matches a naive reference. */
+    {
+        WuBuVisionPatchDecoderCfg cfg;
+        wubu_vision_patch_decoder_default_cfg(&cfg);
+        cfg.patch_size = 2u;
+        cfg.rows = 1u;
+        cfg.cols = 1u;
+        cfg.shuffle_r = 2u;
+        cfg.conv_k = 2u;
+        cfg.in_channels = 1u;
+        cfg.out_channels = 3u;
+        cfg.seed = 7u;
+        WuBuVisionPatchDecoder dec;
+        CHECK(wubu_vision_patch_decoder_init(&dec, &cfg) == 0,
+              "OMNI-021 transposed-conv decoder init");
+        uint32_t side = wubu_vision_patch_decode_side(&cfg);
+        CHECK(side == 4u, "OMNI-021 transposed-conv geometry");
+        float pat[4] = { 0.25f, -0.5f, 0.75f, 1.25f };
+        float got[4u * 4u * 3u];
+        float ref[4u * 4u * 3u];
+        memset(ref, 0, sizeof(ref));
+        for (uint32_t iy = 0u; iy < 2u; iy++)
+            for (uint32_t ix = 0u; ix < 2u; ix++)
+                for (uint32_t ky = 0u; ky < 2u; ky++)
+                    for (uint32_t kx = 0u; kx < 2u; kx++)
+                        for (uint32_t oc = 0u; oc < 3u; oc++) {
+                            size_t o = ((size_t)(iy * 2u + ky) * 4u + ix * 2u + kx) * 3u + oc;
+                            ref[o] += pat[iy * 2u + ix] * dec.conv_w[(oc * 1u * 4u) + ky * 2u + kx];
+                        }
+        for (size_t i = 0u; i < 4u * 4u; i++)
+            for (uint32_t oc = 0u; oc < 3u; oc++)
+                ref[i * 3u + oc] += dec.conv_b[oc];
+        CHECK(wubu_vision_patch_decode_rgb_float(&dec, pat, 1u, got) == 0,
+              "OMNI-021 transposed-conv decode");
+        double maxd = 0.0;
+        for (size_t i = 0u; i < 4u * 4u * 3u; i++) {
+            double d = fabs((double)got[i] - (double)ref[i]);
+            if (d > maxd) maxd = d;
+        }
+        CHECK(maxd < 1e-6, "OMNI-021 transposed-conv matches naive reference (max=%.2e)", maxd);
+        wubu_vision_patch_decoder_free(&dec);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -9352,6 +9543,7 @@ int main(void)
     test_wave5c_infra();
     test_wave6c_infra();
     test_wave6a_omni_expansion();
+    test_omni_021_vision_png();
     test_wave6b_core();
     test_sweep1_boundary_stability();
     test_config_fingerprint_legacy_resume();
