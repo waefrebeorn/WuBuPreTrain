@@ -46,6 +46,10 @@ REQUIRED_METRICS = (
     "sticky_violation_count",
     "reset_recovery_count",
     "determinism_diffs",
+    "chain_records_total",
+    "chain_records_with_digest",
+    "chain_link_mismatches",
+    "journal_failure_surfaced",
     "kind_child_probes",
     "kind_wall_probes",
     "kind_bytes_probes",
@@ -67,6 +71,8 @@ REQUIRED_FIXTURES = (
     "sticky_exhaustion_until_reset",
     "explicit_reset_recovery",
     "trace_determinism",
+    "trace_chain_records_carry_digest",
+    "journal_failure_not_silent",
     "contract_all_passed",
 )
 
@@ -199,6 +205,25 @@ def validate_report(report, args):
     gate.check("determinism_diffs", metrics.get("determinism_diffs"), 0, "==",
                present("determinism_diffs") and
                val("determinism_diffs") == 0)
+    gate.check("chain_records_total", metrics.get("chain_records_total"),
+               1, ">=",
+               present("chain_records_total") and
+               val("chain_records_total") >= 1)
+    gate.check("chain_records_with_digest",
+               metrics.get("chain_records_with_digest"),
+               metrics.get("chain_records_total"), "==",
+               present("chain_records_with_digest") and
+               present("chain_records_total") and
+               val("chain_records_with_digest") ==
+               val("chain_records_total"))
+    gate.check("chain_link_mismatches",
+               metrics.get("chain_link_mismatches"), 0, "==",
+               present("chain_link_mismatches") and
+               val("chain_link_mismatches") == 0)
+    gate.check("journal_failure_surfaced",
+               metrics.get("journal_failure_surfaced"), 3, ">=",
+               present("journal_failure_surfaced") and
+               val("journal_failure_surfaced") >= 3)
     for key in ("kind_child_probes", "kind_wall_probes",
                 "kind_bytes_probes", "kind_output_probes"):
         gate.check(key, metrics.get(key), args.min_kind_probes, ">=",
@@ -255,6 +280,10 @@ def _good_report(args):
         "sticky_violation_count": 0,
         "reset_recovery_count": 2,
         "determinism_diffs": 0,
+        "chain_records_total": 4,
+        "chain_records_with_digest": 4,
+        "chain_link_mismatches": 0,
+        "journal_failure_surfaced": 3,
         "kind_child_probes": max(args.min_kind_probes, 1),
         "kind_wall_probes": max(args.min_kind_probes, 1),
         "kind_bytes_probes": max(args.min_kind_probes, 1),
@@ -299,6 +328,13 @@ def _self_test(args):
     mutate("contract_cases_passed", args.min_contract_cases - 1, "contract failure")
     mutate("contract_cases_pass_pct", 99.0, "pass pct below 100")
     mutate("determinism_diffs", 1, "nondeterministic trace")
+    mutate("chain_records_with_digest", 0, "trace records missing digest")
+    mutate("chain_link_mismatches", 1, "broken trace chain link")
+    mutate("journal_failure_surfaced", 0, "silent journal failure")
+    mutate("trace_chain_records_carry_digest", False,
+           "failed chain digest fixture")
+    mutate("journal_failure_not_silent", False,
+           "failed journal failure fixture")
     mutate("kind_child_probes", 0, "missing child probe")
     mutate("kind_wall_probes", 0, "missing wall probe")
     mutate("kind_bytes_probes", 0, "missing bytes probe")
@@ -321,7 +357,7 @@ def _self_test(args):
         for failure in failures:
             print("gate-resource-quota self-test FAIL: " + failure, file=sys.stderr)
         return 1
-    print("gate-resource-quota self-test PASS: 17 planted failures rejected")
+    print("gate-resource-quota self-test PASS: 22 planted failures rejected")
     return 0
 
 

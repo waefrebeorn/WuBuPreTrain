@@ -180,7 +180,10 @@ int  wubu_os_resource_quota_task_get(const WuBuOSResourceQuotaEngine *engine,
 
 /* Charge every non-zero field of request atomically.  Either all fields are
  * debited or none are; a refusal never mutates usage and marks the offending
- * kinds sticky-exhausted until task_reset(). */
+ * kinds sticky-exhausted until task_reset().  When a journal is configured and
+ * its write fails the decision is still applied and traced for refusals and
+ * allows, and the call returns WUBU_OS_RESOURCE_QUOTA_EJOURNAL instead of
+ * OK/EREFUSED so persistence failures are never silent. */
 int  wubu_os_resource_quota_request(WuBuOSResourceQuotaEngine *engine,
                                     uint64_t task_id,
                                     const WuBuOSResourceRequest *request,
@@ -203,6 +206,11 @@ const WuBuOSResourceQuotaDecision *
                                       uint32_t index);
 uint32_t wubu_os_resource_quota_trace_count(const WuBuOSResourceQuotaEngine *engine);
 uint64_t wubu_os_resource_quota_trace_digest(const WuBuOSResourceQuotaEngine *engine);
+/* One step of the trace hash chain: returns the digest through `decision`
+ * given the previous chain digest.  Mirrors decision->chain_digest for every
+ * traced record so callers can verify a retained trace independently. */
+uint64_t wubu_os_resource_quota_chain_digest(
+    uint64_t prev_digest, const WuBuOSResourceQuotaDecision *decision);
 void wubu_os_resource_quota_stats(const WuBuOSResourceQuotaEngine *engine,
                                   WuBuOSResourceQuotaStats *out);
 
