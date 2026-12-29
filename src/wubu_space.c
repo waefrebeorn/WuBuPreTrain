@@ -1238,7 +1238,9 @@ double wubu_orthogonality_error(const double *R, size_t d)
 
 double wubu_curvature_from_raw(double alpha, double c_min)
 {
-    double sp = (alpha > 20.0) ? alpha : ((alpha < -20.0) ? exp(alpha) : log1p(exp(alpha)));
+    /* Switch at +-40 so the softplus approximation is exact to double
+     * precision on both branches (this makes the inverse roundtrip exact). */
+    double sp = (alpha > 40.0) ? alpha : ((alpha < -40.0) ? exp(alpha) : log1p(exp(alpha)));
     return sp + c_min;
 }
 
@@ -1255,8 +1257,11 @@ double wubu_curvature_d_raw(double alpha)
 double wubu_raw_from_curvature(double c, double c_min)
 {
     double y = c - c_min;
-    if (y < 1e-6) y = 1e-6;
-    if (y > 20.0) return y;
+    /* Keep the clamp tiny so the inverse of softplus stays recoverable down to
+     * the subnormal curvature range (the old 1e-6 floor capped inverse alpha
+     * at ~ -13.8 and silently distorted extreme-low-curvature configs). */
+    if (!(y > 0.0)) y = 1e-300;
+    if (y > 700.0) return y;
     return log(expm1(y));
 }
 
@@ -2032,7 +2037,7 @@ void wubu_exp_map_zero_bounded(double c, const double *v, double *out, size_t d)
     double sc = sqrt(c);
     double n = sqrt(wubu_vec_norm_sq(v, d));
     if (sc < 1e-12) {
-        for (size_t i = 0; i < d; i++) out[i] = tanh(v[i]);
+        memcpy(out, v, d * sizeof(double));
         return;
     }
     if (n < 1e-15) {
@@ -2131,75 +2136,35 @@ double wubu_curvature_upper_clamp(double c, double c_max_base, double ratio, uin
     return (c > c_max) ? c_max : c;
 }
 
-/* W2500-0578: symmetric positive-definite inverse square root via Newton iteration */
-int wubu_matrix_inv_sqrt_sym(const double *A, double *out, size_t d, int iters)
-{
-    if (!A || !out || d == 0u) return -1;
-    if (iters <= 0) iters = 12;
-    double *Y = (double *)calloc(d * d, sizeof(double));
-    double *Y2 = (double *)calloc(d * d, sizeof(double));
-    double *AY2 = (double *)calloc(d * d, sizeof(double));
-    double *Yn = (double *)calloc(d * d, sizeof(double));
-    if (!Y || !Y2 || !AY2 || !Yn) {
-        free(Y); free(Y2); free(AY2); free(Yn);
-        return -2;
-    }
-    double scale = 0.0;
-    for (size_t i = 0; i < d; i++) {
-        double rs = 0.0;
-        for (size_t j = 0; j < d; j++) rs += fabs(A[i * d + j]);
-        if (rs > scale) scale = rs;
-    }
-    if (scale <= 1e-30) {
-        free(Y); free(Y2); free(AY2); free(Yn);
-        return -3;
-    }
-    double inv_sqrt = 1.0 / sqrt(scale);
-    for (size_t i = 0; i < d; i++) Y[i * d + i] = inv_sqrt;
-    for (int it = 0; it < iters; it++) {
-        for (size_t i = 0; i < d; i++)
-            for (size_t j = 0; j < d; j++) {
-                double acc = 0.0;
-                for (size_t k = 0; k < d; k++) acc += Y[i * d + k] * Y[k * d + j];
-                Y2[i * d + j] = acc;
-            }
-        /* E = 3I - A Y^2 */
-        for (size_t i = 0; i < d; i++)
-            for (size_t j = 0; j < d; j++) {
-                double acc = 0.0;
-                for (size_t k = 0; k < d; k++) acc += A[i * d + k] * Y2[k * d + j];
-                AY2[i * d + j] = ((i == j) ? 3.0 : 0.0) - acc;
-            }
-        /* Y_new = 0.5 * Y * E */
-        for (size_t i = 0; i < d; i++)
-            for (size_t j = 0; j < d; j++) {
-                double acc = 0.0;
-                for (size_t k = 0; k < d; k++) acc += Y[i * d + k] * AY2[k * d + j];
-                Yn[i * d + j] = 0.5 * acc;
-            }
-        memcpy(Y, Yn, d * d * sizeof(double));
-    }
-    memcpy(out, Y, d * d * sizeof(double));
-    free(Y); free(Y2); free(AY2); free(Yn);
-    return 0;
-}
-
-/* W2500-0581: cyclic Jacobi symmetric eigensolver for SOAP eigenbases */
-int wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d)
+/* Cyclic Jacobi symmetric eigensolver core (W2500-0581).
+ * Converges on a relative off-diagonal criterion instead of an absolute 1e-14
+ * floor so tiny eigenvalues (ill-conditioned SPD matrices) are resolved too. */
+static int jacobi_eigh_sym_sweeps(const double *A, double *V, double *w,
+                                  size_t d, int max_sweeps)
 {
     if (!A || !V || !w || d == 0u) return -1;
+    if (max_sweeps <= 0) max_sweeps = 32;
     double *M = (double *)malloc(d * d * sizeof(double));
     if (!M) return -2;
     memcpy(M, A, d * d * sizeof(double));
     for (size_t i = 0; i < d; i++)
         for (size_t j = 0; j < d; j++) V[i * d + j] = (i == j) ? 1.0 : 0.0;
-    for (int sweep = 0; sweep < 8; sweep++) {
+
+    double scale = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double rs = 0.0;
+        for (size_t j = 0; j < d; j++) rs += fabs(M[i * d + j]);
+        if (rs > scale) scale = rs;
+    }
+    double tol = (scale > 0.0 && isfinite(scale)) ? 1e-30 * scale * scale : 0.0;
+
+    for (int sweep = 0; sweep < max_sweeps; sweep++) {
         double off = 0.0;
         for (size_t p = 0; p < d; p++) {
             for (size_t q = p + 1u; q < d; q++) {
                 double apq = M[p * d + q];
                 off += apq * apq;
-                if (fabs(apq) < 1e-14) continue;
+                if (apq == 0.0) continue;
                 double app = M[p * d + p];
                 double aqq = M[q * d + q];
                 double tau = (aqq - app) / (2.0 * apq);
@@ -2223,9 +2188,47 @@ int wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d)
                 }
             }
         }
-        if (off < 1e-14) break;
+        if (off <= tol) break;
     }
     for (size_t i = 0; i < d; i++) w[i] = M[i * d + i];
     free(M);
     return 0;
+}
+
+/* W2500-0578: symmetric positive-definite inverse square root.
+ * Computed from the exact Jacobi eigendecomposition A = V diag(w) V^T as
+ * A^{-1/2} = V diag(1/sqrt(w)) V^T.  The previous scaled Newton-Schulz
+ * iteration Y <- 0.5 Y (3I - A Y^2) is unstable for ill-conditioned SPD
+ * matrices in double precision: round-off in the small-eigenvalue components
+ * grows by sqrt(lambda_max/lambda_min) per step, driving Y to overflow/NaN
+ * for condition numbers >= 1e4.  `iters` bounds the Jacobi sweeps (<= 0 uses
+ * the default).  Returns -3 when A is not positive definite. */
+int wubu_matrix_inv_sqrt_sym(const double *A, double *out, size_t d, int iters)
+{
+    if (!A || !out || d == 0u) return -1;
+    double *V = (double *)malloc(d * d * sizeof(double));
+    double *w = (double *)malloc(d * sizeof(double));
+    if (!V || !w) { free(V); free(w); return -2; }
+
+    int rc = jacobi_eigh_sym_sweeps(A, V, w, d, iters > 0 ? iters : 32);
+    if (rc != 0) { free(V); free(w); return rc; }
+    for (size_t i = 0; i < d; i++) {
+        if (!(w[i] > 0.0) || !isfinite(w[i])) { free(V); free(w); return -3; }
+        w[i] = 1.0 / sqrt(w[i]);
+    }
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < d; k++) s += V[i * d + k] * w[k] * V[j * d + k];
+            out[i * d + j] = s;
+        }
+    }
+    free(V); free(w);
+    return 0;
+}
+
+/* W2500-0581: cyclic Jacobi symmetric eigensolver for SOAP eigenbases */
+int wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d)
+{
+    return jacobi_eigh_sym_sweeps(A, V, w, d, 32);
 }

@@ -1,0 +1,238 @@
+/*
+ * test_wubu_space.c -- Deterministic numeric regression tests for src/wubu_space.c.
+ * Pure C11 (-O2 -Wall -Wextra -Werror).
+ *
+ * Covers three confirmed weaknesses fixed in this lane:
+ *   1. Curvature reparameterization inverse roundtrip at extreme alpha
+ *      (wubu_raw_from_curvature used to clamp at 1e-6, capping inverse alpha
+ *      at ~ -13.8 and returning 54% relative error at alpha = -30).
+ *   2. SPD inverse square root (wubu_matrix_inv_sqrt_sym) used to run the
+ *      naive scaled Newton-Schulz iteration, which is numerically unstable for
+ *      ill-conditioned SPD matrices: ||A Y^2 - I||_inf = 0.25 at cond=1e4,
+ *      overflow/NaN by 28 iterations. Replaced by a Jacobi eigendecomposition.
+ *   3. wubu_exp_map_zero_bounded tiny-curvature branch returned elementwise
+ *      tanh(v) instead of v when sqrt(c) < 1e-12.
+ */
+#include "wubu_space.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, fmt, ...)                                                  \
+    do {                                                                       \
+        if (cond) {                                                            \
+            g_pass++;                                                          \
+        } else {                                                               \
+            g_fail++;                                                          \
+            fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__,     \
+                    ##__VA_ARGS__);                                            \
+        }                                                                      \
+    } while (0)
+
+static double max_abs_diff(const double *a, const double *b, size_t n)
+{
+    double m = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double e = fabs(a[i] - b[i]);
+        if (!isfinite(e)) return INFINITY;
+        if (e > m) m = e;
+    }
+    return m;
+}
+
+static void test_curvature_roundtrip(void)
+{
+    printf("[1] curvature reparameterization roundtrip\n");
+
+    double max_rel_c0 = 0.0;
+    for (int i = 0; i < 1000; i++) {
+        double alpha = -300.0 + 600.0 * ((double)i / 999.0);
+        double c = wubu_curvature_from_raw(alpha, 0.0);
+        double back = wubu_raw_from_curvature(c, 0.0);
+        double denom = fabs(alpha) > 1.0 ? fabs(alpha) : 1.0;
+        double rel = fabs(back - alpha) / denom;
+        if (rel > max_rel_c0) max_rel_c0 = rel;
+    }
+    printf("    c_min=0  alpha in [-300,300] max roundtrip rel err = %.3e\n", max_rel_c0);
+    CHECK(max_rel_c0 < 1e-12, "curvature roundtrip (c_min=0) max rel err %.3e < 1e-12", max_rel_c0);
+
+    /* Realistic c_min=0.05 (the model default): subtraction rounding bounds
+     * the recoverable range to alpha >= ~ -8. */
+    double max_rel_cmin = 0.0;
+    for (int i = 0; i < 200; i++) {
+        double alpha = -8.0 + 48.0 * ((double)i / 199.0);
+        double c = wubu_curvature_from_raw(alpha, 0.05);
+        double back = wubu_raw_from_curvature(c, 0.05);
+        double denom = fabs(alpha) > 1.0 ? fabs(alpha) : 1.0;
+        double rel = fabs(back - alpha) / denom;
+        if (rel > max_rel_cmin) max_rel_cmin = rel;
+    }
+    printf("    c_min=0.05 alpha in [-8,40]  max roundtrip rel err = %.3e\n", max_rel_cmin);
+    CHECK(max_rel_cmin < 1e-12, "curvature roundtrip (c_min=0.05) max rel err %.3e < 1e-12", max_rel_cmin);
+
+    /* Derivative oracle: wubu_curvature_d_raw vs central FD. */
+    const double alphas[7] = { -25.0, -10.0, -1.0, 0.0, 1.0, 10.0, 25.0 };
+    double max_deriv_err = 0.0;
+    for (int i = 0; i < 7; i++) {
+        double a = alphas[i];
+        double h = 1e-6 * (fabs(a) > 1.0 ? fabs(a) : 1.0);
+        double fd = (wubu_curvature_from_raw(a + h, 0.0) -
+                     wubu_curvature_from_raw(a - h, 0.0)) / (2.0 * h);
+        double ana = wubu_curvature_d_raw(a);
+        double rel = fabs(fd - ana) / (fabs(ana) > 1e-12 ? fabs(ana) : 1.0);
+        if (rel > max_deriv_err) max_deriv_err = rel;
+    }
+    printf("    curvature derivative max FD rel err = %.3e\n", max_deriv_err);
+    CHECK(max_deriv_err < 1e-5, "curvature_d_raw FD rel err %.3e < 1e-5", max_deriv_err);
+}
+
+static void test_bounded_expmap_tiny_c(void)
+{
+    printf("[2] bounded origin exp-map at tiny curvature\n");
+    const double c = 1e-26; /* sqrt(c) = 1e-13 < 1e-12 */
+    const double v[4] = { 0.3, -0.7, 1.1, 0.2 };
+    double out[4] = { 0.0, 0.0, 0.0, 0.0 };
+    wubu_exp_map_zero_bounded(c, v, out, 4u);
+    double err = max_abs_diff(out, v, 4u);
+    printf("    |exp_0^c(v) - v| at c=1e-26 = %.3e\n", err);
+    CHECK(err < 1e-12, "tiny-c bounded expmap identity err %.3e < 1e-12", err);
+
+    /* Moderate curvature: clamped map stays inside the ball and agrees with
+     * the unbounded map whenever the result is already interior. */
+    const double c2 = 0.8;
+    const double v2[5] = { 0.10, -0.15, 0.05, 0.12, -0.03 };
+    double o2[5], ref[5];
+    wubu_exp_map_zero_bounded(c2, v2, o2, 5u);
+    wubu_exp_map_zero(c2, v2, ref, 5u);
+    double d2 = max_abs_diff(o2, ref, 5u);
+    CHECK(wubu_ball_contains(c2, o2, 5u) && d2 < 1e-12,
+          "moderate-c bounded expmap parity err %.3e < 1e-12", d2);
+
+    const double big[5] = { 3.0, -2.0, 1.5, 4.0, -1.0 };
+    double ob[5];
+    wubu_exp_map_zero_bounded(c2, big, ob, 5u);
+    CHECK(wubu_ball_contains(c2, ob, 5u) &&
+          c2 * wubu_vec_norm_sq(ob, 5u) <= 1.0,
+          "bounded expmap stays inside Poincare ball");
+}
+
+/* Deterministic orthogonal Q via Cayley, then A = Q diag(lambda) Q^T. */
+static void build_spd(double *A, size_t d, double cond)
+{
+    double P[256], Q[256];
+    for (size_t i = 0; i < d * d; i++) P[i] = 0.3 * sin((double)(i * 7u + 3u));
+    wubu_cayley_so_forward(P, Q, d);
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < d; k++) {
+                double lam = (k == 0u) ? 1.0 : pow(cond, -(double)k / (double)(d - 1u));
+                s += Q[i * d + k] * lam * Q[j * d + k];
+            }
+            A[i * d + j] = s;
+        }
+    }
+}
+
+static double inv_sqrt_residual(const double *A, const double *Y, size_t d)
+{
+    double Y2[256], worst = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < d; k++) s += Y[i * d + k] * Y[k * d + j];
+            Y2[i * d + j] = s;
+        }
+    }
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < d; k++) s += A[i * d + k] * Y2[k * d + j];
+            double err = fabs(s - ((i == j) ? 1.0 : 0.0));
+            if (!isfinite(err)) return INFINITY;
+            if (err > worst) worst = err;
+        }
+    }
+    return worst;
+}
+
+static void test_inv_sqrt_spd(void)
+{
+    printf("[3] SPD inverse square root & Jacobi eigensolver\n");
+    const size_t dims[3] = { 4u, 8u, 16u };
+    const double conds[4] = { 1e2, 1e4, 1e6, 1e8 };
+
+    double max_res = 0.0;
+    double max_eig_res = 0.0;
+    double max_ortho = 0.0;
+    int all_ok = 1;
+
+    for (int di = 0; di < 3; di++) {
+        size_t d = dims[di];
+        for (int ci = 0; ci < 4; ci++) {
+            double A[256], Y[256], V[256], w[16];
+            build_spd(A, d, conds[ci]);
+
+            int rc = wubu_matrix_inv_sqrt_sym(A, Y, d, 0);
+            if (rc != 0) { all_ok = 0; continue; }
+            double res = inv_sqrt_residual(A, Y, d);
+            if (!(res < 1e-8)) all_ok = 0;
+            if (res > max_res) max_res = res;
+
+            double sym_err = 0.0;
+            for (size_t i = 0; i < d; i++)
+                for (size_t j = 0; j < d; j++) {
+                    double e = fabs(Y[i * d + j] - Y[j * d + i]);
+                    if (e > sym_err) sym_err = e;
+                }
+            if (!(sym_err < 1e-10)) all_ok = 0;
+
+            int jrc = wubu_jacobi_eigh_sym(A, V, w, d);
+            if (jrc != 0) { all_ok = 0; continue; }
+            double eig_res = 0.0, ortho = 0.0;
+            for (size_t i = 0; i < d; i++) {
+                for (size_t j = 0; j < d; j++) {
+                    double s = 0.0;
+                    for (size_t k = 0; k < d; k++) s += A[i * d + k] * V[k * d + j];
+                    double e = fabs(s - V[i * d + j] * w[j]);
+                    if (e > eig_res) eig_res = e;
+                    double o = 0.0;
+                    for (size_t k = 0; k < d; k++) o += V[k * d + i] * V[k * d + j];
+                    double oe = fabs(o - ((i == j) ? 1.0 : 0.0));
+                    if (oe > ortho) ortho = oe;
+                }
+            }
+            if (!(eig_res < 1e-9) || !(ortho < 1e-9)) all_ok = 0;
+            if (eig_res > max_eig_res) max_eig_res = eig_res;
+            if (ortho > max_ortho) max_ortho = ortho;
+        }
+    }
+    printf("    max ||A Y^2 - I||_inf = %.3e (d<=16, cond<=1e8)\n", max_res);
+    printf("    max Jacobi eig residual = %.3e, max orthogonality err = %.3e\n",
+           max_eig_res, max_ortho);
+    CHECK(all_ok && max_res < 1e-8,
+          "SPD inv-sqrt residual %.3e < 1e-8 across cond<=1e8", max_res);
+    CHECK(max_eig_res < 1e-9 && max_ortho < 1e-9,
+          "Jacobi eigh residual %.3e ortho %.3e < 1e-9", max_eig_res, max_ortho);
+
+    /* Non-SPD must be rejected with -3 instead of returning NaNs. */
+    double bad[4] = { 1.0, 0.0, 0.0, -1.0 };
+    double bad_out[4];
+    int brc = wubu_matrix_inv_sqrt_sym(bad, bad_out, 2u, 0);
+    CHECK(brc == -3, "non-SPD matrix rejected with -3 (got %d)", brc);
+}
+
+int main(void)
+{
+    test_curvature_roundtrip();
+    test_bounded_expmap_tiny_c();
+    test_inv_sqrt_spd();
+
+    printf("[summary] pass=%d fail=%d total=%d\n", g_pass, g_fail, g_pass + g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
