@@ -8691,6 +8691,79 @@ static void test_wave1_omni_gap_boundaries(void)
               "GAP-0741 empty config boundary");
     }
 
+    /* GAP-0736: deterministic keyframe/latent-delta ring roundtrip and bound. */
+    {
+        const uint32_t H = 16u, W = 16u;
+        WuBuOmniCanvasLayout lay = { H, W, 1u, 1u };
+        WuBuOmniMovieState mv;
+        CHECK(wubu_omni_movie_init(&mv, NULL, &lay, 16u, 0.5, 736ULL) == 0,
+              "GAP-0736 movie init");
+        const size_t F = (size_t)H * W * 3u;
+        static float frames[12][16 * 16 * 3];
+        for (uint32_t t = 0u; t < 12u; t++) {
+            for (uint32_t i = 0u; i < F; i++) {
+                float base = 0.35f + 0.002f * (float)(i % 37u);
+                if (t >= 6u) base = 0.62f + 0.001f * (float)(i % 41u);
+                if ((t % 4u) == 0u) base += 0.001f * (float)t;
+                frames[t][i] = base;
+            }
+        }
+        float xt[16], dec[16 * 16 * 3];
+        for (uint32_t t = 0u; t < 12u; t++)
+            CHECK(wubu_omni_movie_push_frame(&mv, frames[t], H, W, (int32_t)t,
+                                             xt, NULL, NULL) == 0,
+                  "GAP-0736 push frame %u", t);
+        uint32_t cached = 0u, ring = 0u;
+        size_t cached_bytes = 0u, raw_bytes = 0u;
+        CHECK(wubu_omni_movie_cache_stats(&mv, &cached, &ring,
+                                          &cached_bytes, &raw_bytes) == 0 &&
+              cached == 4u && ring == 4u,
+              "GAP-0736 bounded ring capacity (%u/%u)", cached, ring);
+        CHECK(raw_bytes > 0u && cached_bytes <= raw_bytes &&
+              cached_bytes * 4ull <= (uint64_t)ring * (uint64_t)raw_bytes,
+              "GAP-0736 memory bound (cached=%zu raw=%zu)",
+              cached_bytes, raw_bytes);
+        double max_err = 0.0;
+        for (uint32_t t = 8u; t < 12u; t++) {
+            CHECK(wubu_omni_movie_decode_frame(&mv, xt, (int32_t)t, dec,
+                                               H, W) == 0,
+                  "GAP-0736 decode frame %u", t);
+            for (uint32_t i = 0u; i < F; i++) {
+                double e = fabs((double)dec[i] - (double)frames[t][i]);
+                if (e > max_err) max_err = e;
+            }
+        }
+        CHECK(max_err <= 0.01, "GAP-0736 ring roundtrip error <= 1%% (%.5f)",
+              max_err);
+        WuBuOmniMovieState mv2;
+        CHECK(wubu_omni_movie_init(&mv2, NULL, &lay, 16u, 0.5, 736ULL) == 0,
+              "GAP-0736 replay init");
+        for (uint32_t t = 0u; t < 12u; t++)
+            CHECK(wubu_omni_movie_push_frame(&mv2, frames[t], H, W,
+                                             (int32_t)t, NULL, NULL, NULL) == 0,
+                  "GAP-0736 replay push %u", t);
+        uint32_t c2 = 0u, r2 = 0u;
+        size_t b2 = 0u, raw2 = 0u;
+        CHECK(wubu_omni_movie_cache_stats(&mv2, &c2, &r2, &b2, &raw2) == 0 &&
+              c2 == cached && r2 == ring && b2 == cached_bytes &&
+              raw2 == raw_bytes,
+              "GAP-0736 deterministic policy");
+        wubu_omni_movie_free(&mv);
+        wubu_omni_movie_free(&mv2);
+
+        uint8_t pa[7 * 5 * 3], pb[7 * 5 * 3];
+        memset(pa, 40, sizeof(pa));
+        memcpy(pb, pa, sizeof(pa));
+        for (int i = 0; i < 15; i++) pb[i * 5 + 2] = (uint8_t)(50 + i);
+        bool kf = true;
+        size_t nch = 99u;
+        float msad = 1.0f;
+        CHECK(wubu_omni_video_keyframe_delta(pa, pb, 7u, 5u, 3u, 0.25f, 0.05f,
+                                             &kf, NULL, &nch, &msad) == 0 &&
+              isfinite(msad) && msad >= 0.0f && msad <= 1.0f,
+              "GAP-0736 packed keyframe delta unaligned width");
+    }
+
     wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_AUTO);
 }
 
@@ -9321,6 +9394,327 @@ static void test_wave1_model_gap_boundaries(void)
     wubu_free(&m);
 }
 
+static uint64_t rf_test_splitmix(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void rf_test_normal(float *out, size_t n, uint64_t *s)
+{
+    for (size_t i = 0u; i < n; i += 2u) {
+        uint64_t a = rf_test_splitmix(s) >> 11;
+        uint64_t b = rf_test_splitmix(s) >> 11;
+        double u1 = ((double)a + 1.0) / 9007199254740993.0;
+        double u2 = (double)b / 9007199254740992.0;
+        double r = sqrt(-2.0 * log(u1));
+        double th = 6.283185307179586476925286766559 * u2;
+        out[i] = (float)(r * cos(th));
+        if (i + 1u < n) out[i + 1u] = (float)(r * sin(th));
+    }
+}
+
+static void test_omni_020_rectified_flow(void)
+{
+    printf("\n--- OMNI-020: Rectified-Flow velocity head + AdaLN-Zero + Euler/Heun ODE ---\n");
+
+    /* 1. AdaLN-Zero zero-init + finite velocity + invalid guards. */
+    {
+        WuBuRectifiedFlowCfg cfg;
+        wubu_rectified_flow_default_cfg(&cfg, 16u, 12u, 3u);
+        cfg.n_blocks = 2u;
+        cfg.n_freq = 4u;
+        cfg.steps = 6u;
+        WuBuRectifiedFlowHead head;
+        CHECK(wubu_rectified_flow_head_init(&head, &cfg) == 0,
+              "OMNI-020 velocity head init");
+        int finite = 1, zero_ada = 1, zero_skip = 1;
+        for (size_t i = 0u; i < head.n_params; i++)
+            if (!isfinite(head.params[i])) finite = 0;
+        for (uint32_t b = 0u; b < cfg.n_blocks; b++) {
+            size_t bp = head.off_blocks + (size_t)b * head.block_stride;
+            for (uint32_t i = 0u; i < 6u * cfg.hidden * cfg.hidden +
+                                            6u * cfg.hidden; i++) {
+                if (head.params[bp + i] != 0.0f) zero_ada = 0;
+            }
+        }
+        for (uint32_t i = 0u; i < 2u * cfg.hidden * cfg.hidden +
+                                        2u * cfg.hidden; i++) {
+            if (head.params[head.off_out_ada_w + i] != 0.0f) zero_ada = 0;
+        }
+        for (uint32_t i = 0u; i < cfg.dim; i++)
+            if (head.params[head.off_skip_w + i] != 0.0f) zero_skip = 0;
+        CHECK(finite, "OMNI-020 default parameters finite");
+        CHECK(zero_ada, "OMNI-020 AdaLN-Zero shift/scale/gate zero-init");
+        CHECK(zero_skip, "OMNI-020 residual skip zero-init");
+
+        float xv[16], cv[3] = { 0.1f, -0.2f, 0.3f }, vout[16];
+        for (uint32_t i = 0u; i < 16u; i++) xv[i] = (float)i * 0.05f - 0.4f;
+        CHECK(wubu_rectified_flow_velocity(&head, xv, 0.37, cv, vout) == 0,
+              "OMNI-020 velocity forward");
+        int vfin = 1;
+        for (uint32_t i = 0u; i < 16u; i++) if (!isfinite(vout[i])) vfin = 0;
+        CHECK(vfin, "OMNI-020 velocity finite");
+        double bad = wubu_rectified_flow_loss_grad(&head, xv, xv, 0.37, cv,
+                                                   NULL, NULL, NULL, NULL);
+        CHECK(isfinite(bad), "OMNI-020 loss on finite inputs");
+        CHECK(!isfinite(wubu_rectified_flow_loss_grad(&head, xv, xv, NAN, cv,
+                                                      NULL, NULL, NULL, NULL)),
+              "OMNI-020 loss rejects NaN timestep");
+        CHECK(wubu_rectified_flow_velocity(&head, xv, NAN, cv, vout) == -1,
+              "OMNI-020 velocity rejects NaN timestep");
+        float nanx[16];
+        memcpy(nanx, xv, sizeof(nanx));
+        nanx[0] = NAN;
+        CHECK(wubu_rectified_flow_sample(&head, nanx, cv, 4u,
+                                         WUBU_RECTIFIED_FLOW_HEUN, vout) == -1,
+              "OMNI-020 sample rejects NaN init");
+
+        /* Analytic ODE order: v = 0.5*x gives dx/dt = 0.5x, x(1)=x0*e^0.5. */
+        WuBuRectifiedFlowHead ah;
+        WuBuRectifiedFlowCfg acfg;
+        wubu_rectified_flow_default_cfg(&acfg, 4u, 4u, 0u);
+        acfg.n_blocks = 1u;
+        acfg.n_freq = 2u;
+        CHECK(wubu_rectified_flow_head_init(&ah, &acfg) == 0,
+              "OMNI-020 analytic ODE head init");
+        memset(ah.params + ah.off_out_w, 0,
+               (size_t)acfg.dim * acfg.hidden * sizeof(float));
+        memset(ah.params + ah.off_out_b, 0,
+               (size_t)acfg.dim * sizeof(float));
+        for (uint32_t i = 0u; i < acfg.dim; i++)
+            ah.params[ah.off_skip_w + i] = 0.5f;
+        float y0[4] = { 1.0f, 2.0f, -1.0f, 0.5f }, ye[4], yh[4];
+        CHECK(wubu_rectified_flow_sample(&ah, y0, NULL, 4u,
+                                         WUBU_RECTIFIED_FLOW_EULER, ye) == 0 &&
+              wubu_rectified_flow_sample(&ah, y0, NULL, 4u,
+                                         WUBU_RECTIFIED_FLOW_HEUN, yh) == 0,
+              "OMNI-020 Euler and Heun sample");
+        double e_euler = 0.0, e_heun = 0.0;
+        for (uint32_t i = 0u; i < 4u; i++) {
+            double ex = (double)y0[i] * exp(0.5);
+            e_euler += fabs((double)ye[i] - ex);
+            e_heun += fabs((double)yh[i] - ex);
+        }
+        CHECK(e_heun < 0.2 * e_euler && e_heun < 1e-2,
+              "OMNI-020 Heun higher-order accuracy (euler=%.4f heun=%.5f)",
+              e_euler, e_heun);
+        wubu_rectified_flow_head_free(&ah);
+
+        /* 2. Gradient check after AdaLN gates are active. */
+        float x1t[16], d_x0[16], d_x1[16], d_c[3];
+        for (uint32_t i = 0u; i < 16u; i++) x1t[i] = 0.5f + 0.2f * sinf((float)i);
+        double fl = 0.0;
+        CHECK(wubu_rectified_flow_fit(&head, x1t, cv, 25u, 999u, &fl) == 0 &&
+              isfinite(fl), "OMNI-020 warm-up fit");
+        float *gp = (float *)calloc(head.n_params, sizeof(float));
+        if (gp) {
+            double l0 = wubu_rectified_flow_loss_grad(&head, xv, x1t, 0.37,
+                                                       cv, d_x0, d_x1, d_c, gp);
+            double maxabs = 0.0;
+            for (size_t idx = 0u; idx < head.n_params; idx += 41u) {
+                float orig = head.params[idx];
+                float eps = 2e-3f;
+                head.params[idx] = orig + eps;
+                double lp = wubu_rectified_flow_loss_grad(&head, xv, x1t, 0.37,
+                                                          cv, NULL, NULL, NULL, NULL);
+                head.params[idx] = orig - eps;
+                double lm = wubu_rectified_flow_loss_grad(&head, xv, x1t, 0.37,
+                                                          cv, NULL, NULL, NULL, NULL);
+                head.params[idx] = orig;
+                double fd = (lp - lm) / (2.0 * eps);
+                double ad = fabs(fd - (double)gp[idx]);
+                if (ad > maxabs) maxabs = ad;
+            }
+            CHECK(isfinite(l0) && maxabs < 5e-3,
+                  "OMNI-020 Rectified-Flow parameter gradient (maxabs=%.2e)",
+                  maxabs);
+            CHECK(isfinite(d_x0[0]) && isfinite(d_x1[0]) && isfinite(d_c[0]),
+                  "OMNI-020 input/condition gradients finite");
+            free(gp);
+        } else {
+            CHECK(0, "OMNI-020 gradient buffer");
+        }
+        wubu_rectified_flow_head_free(&head);
+    }
+
+    /* 3. Natural RGB image synthesis + lossless PNG round-trip. */
+    {
+        const uint32_t IH = 8u, IW = 8u, ID = IH * IW * 3u;
+        WuBuRectifiedFlowCfg cfg;
+        wubu_rectified_flow_default_cfg(&cfg, ID, 24u, 0u);
+        cfg.n_blocks = 2u;
+        cfg.n_freq = 4u;
+        cfg.steps = 10u;
+        cfg.lr = 0.002f;
+        cfg.grad_clip = 0.0f;
+        cfg.train_t_max = 0.85f;
+        cfg.image_h = IH;
+        cfg.image_w = IW;
+        WuBuRectifiedFlowHead head;
+        CHECK(wubu_rectified_flow_head_init(&head, &cfg) == 0,
+              "OMNI-020 image head init");
+        float *target = (float *)malloc((size_t)ID * sizeof(float));
+        float *noise = (float *)malloc((size_t)ID * sizeof(float));
+        float *out = (float *)malloc((size_t)ID * sizeof(float));
+        if (target && noise && out) {
+            for (uint32_t y = 0u; y < IH; y++) {
+                for (uint32_t x = 0u; x < IW; x++) {
+                    size_t k = ((size_t)y * IW + x) * 3u;
+                    float fy = (float)y / (float)(IH - 1u);
+                    float fx = (float)x / (float)(IW - 1u);
+                    float sun = ((fx - 0.75f) * (fx - 0.75f) +
+                                 (fy - 0.30f) * (fy - 0.30f) < 0.03f) ? 1.0f : 0.0f;
+                    target[k + 0u] = 0.15f + 0.6f * fy + 0.4f * sun;
+                    target[k + 1u] = 0.25f + 0.3f * (1.0f - fy) + 0.35f * sun;
+                    target[k + 2u] = 0.75f - 0.5f * fy + 0.1f * sun;
+                    for (uint32_t c = 0u; c < 3u; c++)
+                        if (target[k + c] > 1.0f) target[k + c] = 1.0f;
+                }
+            }
+            double fl = 0.0;
+            CHECK(wubu_rectified_flow_fit(&head, target, NULL, 500u, 12345u,
+                                          &fl) == 0 && isfinite(fl),
+                  "OMNI-020 image flow fit (loss=%.3f)", fl);
+            uint64_t rng = 777u;
+            rf_test_normal(noise, ID, &rng);
+            CHECK(wubu_rectified_flow_synth_rgb(&head, noise, NULL, 10u,
+                                                WUBU_RECTIFIED_FLOW_HEUN,
+                                                out) == 0,
+                  "OMNI-020 RGB image synthesis");
+            int fin = 1;
+            for (uint32_t i = 0u; i < ID; i++) {
+                if (!isfinite(out[i]) || out[i] < 0.0f || out[i] > 1.0f) fin = 0;
+            }
+            CHECK(fin, "OMNI-020 RGB output finite and clamped");
+            size_t cap = wubu_zephyr_png_rgb8_cap(IH, IW);
+            uint8_t *png = (uint8_t *)malloc(cap);
+            size_t plen = 0u;
+            if (png) {
+                CHECK(wubu_rectified_flow_synth_png(&head, noise, NULL, 10u,
+                                                    WUBU_RECTIFIED_FLOW_HEUN,
+                                                    png, cap, &plen) == 0 &&
+                      plen > 57u,
+                      "OMNI-020 synth_png emits PNG (%zu bytes)", plen);
+                uint8_t *dec = NULL;
+                uint32_t dh = 0u, dw = 0u;
+                CHECK(wubu_zephyr_png_decode_rgb8(png, plen, &dec, &dh, &dw) == 0 &&
+                      dh == IH && dw == IW,
+                      "OMNI-020 synthesized PNG decodes");
+                free(dec);
+                free(png);
+            }
+            float nan_in = noise[0];
+            noise[0] = NAN;
+            CHECK(wubu_rectified_flow_synth_rgb(&head, noise, NULL, 4u,
+                                                WUBU_RECTIFIED_FLOW_HEUN,
+                                                out) == -1,
+                  "OMNI-020 RGB synthesis rejects NaN init");
+            noise[0] = nan_in;
+        } else {
+            CHECK(0, "OMNI-020 image buffers");
+        }
+        free(target); free(noise); free(out);
+        wubu_rectified_flow_head_free(&head);
+    }
+
+    /* 4. WuBuZephyr audio tile synthesis + codec round-trip SNR. */
+    {
+        WuBuZephyrCfg zcfg;
+        wubu_zephyr_microtile_cfg(&zcfg, 16000u, 200u, 128u);
+        size_t tile_n = (size_t)zcfg.res * zcfg.res * 3u;
+        size_t n_samp = (size_t)((double)zcfg.sample_rate * (double)zcfg.duration_secs);
+        WuBuRectifiedFlowCfg cfg;
+        wubu_rectified_flow_default_cfg(&cfg, (uint32_t)n_samp, 16u, 0u);
+        cfg.n_blocks = 1u;
+        cfg.n_freq = 4u;
+        cfg.steps = 10u;
+        WuBuRectifiedFlowHead head;
+        CHECK(wubu_rectified_flow_head_init(&head, &cfg) == 0,
+              "OMNI-020 Zephyr flow head init");
+        uint8_t *tile = (uint8_t *)calloc(tile_n, 1u);
+        float *noise = (float *)malloc(n_samp * sizeof(float));
+        float *pcm = (float *)calloc(n_samp, sizeof(float));
+        if (tile && noise && pcm) {
+            uint64_t rng = 2468u;
+            rf_test_normal(noise, n_samp, &rng);
+            size_t written = 0u;
+            CHECK(wubu_rectified_flow_synth_zephyr_tile(&head, noise, NULL,
+                                                        10u,
+                                                        WUBU_RECTIFIED_FLOW_HEUN,
+                                                        zcfg.res, 16000u, 200u,
+                                                        tile, pcm, n_samp,
+                                                        &written) == 0 &&
+                  written == n_samp,
+                  "OMNI-020 Zephyr tile synthesis/decode (%zu samples)", written);
+            int pfin = 1;
+            for (size_t i = 0u; i < written; i++)
+                if (!isfinite(pcm[i])) pfin = 0;
+            CHECK(pfin, "OMNI-020 decoded Zephyr PCM finite");
+            WuBuZephyrHeader hdr;
+            CHECK(wubu_zephyr_read_header(tile, zcfg.res, zcfg.header_h,
+                                          zcfg.peak_bar_w, &hdr) == 0 &&
+                  hdr.valid,
+                  "OMNI-020 synthesized tile has valid ZS header");
+            double snr = 0.0;
+            CHECK(wubu_rectified_flow_zephyr_roundtrip_snr(tile, zcfg.res,
+                                                           16000u, 200u,
+                                                           &snr) == 0 &&
+                  isfinite(snr) && snr > 20.0,
+                  "OMNI-020 Zephyr codec round-trip SNR=%.2f dB", snr);
+        } else {
+            CHECK(0, "OMNI-020 Zephyr buffers");
+        }
+        free(tile); free(noise); free(pcm);
+        wubu_rectified_flow_head_free(&head);
+    }
+
+    /* 5. Transfusion model-hidden conditioning bridge. */
+    {
+        WuBuConfig mcfg = wubu_preset(WUBU_SCALE_TINY);
+        WuBuModel m;
+        if (wubu_init(&m, &mcfg, 1234ULL) == 0) {
+            size_t D = (size_t)m.cfg.d_model;
+            float *cond = (float *)calloc(D, sizeof(float));
+            if (cond) {
+                const uint8_t prompt[4] = { 'o', 'm', 'n', 'i' };
+                CHECK(wubu_model_rectified_flow_condition(&m, prompt, 4u,
+                                                          cond, D) == 0,
+                      "OMNI-020 WuBu hidden condition");
+                int cfin = 1;
+                for (size_t i = 0u; i < D; i++)
+                    if (!isfinite(cond[i])) cfin = 0;
+                CHECK(cfin, "OMNI-020 WuBu hidden condition finite");
+                WuBuRectifiedFlowCfg fcfg;
+                wubu_rectified_flow_default_cfg(&fcfg, 12u, 8u, (uint32_t)D);
+                fcfg.steps = 4u;
+                WuBuRectifiedFlowHead fh;
+                if (wubu_rectified_flow_head_init(&fh, &fcfg) == 0) {
+                    float xv[12], vout[12];
+                    for (uint32_t i = 0u; i < 12u; i++) xv[i] = (float)i * 0.1f - 0.5f;
+                    CHECK(wubu_model_rectified_flow_velocity(&m, &fh, xv, 0.5,
+                                                             prompt, 4u,
+                                                             vout) == 0,
+                          "OMNI-020 model-conditioned velocity");
+                    int vak = 1;
+                    for (uint32_t i = 0u; i < 12u; i++)
+                        if (!isfinite(vout[i])) vak = 0;
+                    CHECK(vak, "OMNI-020 model-conditioned velocity finite");
+                    wubu_rectified_flow_head_free(&fh);
+                } else {
+                    CHECK(0, "OMNI-020 model-conditioned flow head init");
+                }
+                free(cond);
+            }
+            wubu_free(&m);
+        } else {
+            CHECK(0, "OMNI-020 tiny WuBu init");
+        }
+    }
+}
+
 static void test_omni_021_vision_png(void)
 {
     printf("\n--- OMNI-021: patch decoder + Zephyr zero-dependency PNG RGB8 codec ---\n");
@@ -9543,6 +9937,7 @@ int main(void)
     test_wave5c_infra();
     test_wave6c_infra();
     test_wave6a_omni_expansion();
+    test_omni_020_rectified_flow();
     test_omni_021_vision_png();
     test_wave6b_core();
     test_sweep1_boundary_stability();
