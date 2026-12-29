@@ -38,6 +38,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wubu_ball_linsep.h"
 #include "wubu_space.h"
 
 #define WUBU_SPHERE_MAX_LAYERS    8u
@@ -85,6 +86,19 @@ typedef struct {
     double   total_loss;
     double   max_bn2;
 } WuBuSphereStepReport;
+
+/* Nested-shell recognizer/prototype router.  Queries are encoded by the
+ * sphere stack and classified with the Poincare-ball linear-separability
+ * feature/argmin path (packed class hyperplanes). */
+typedef struct {
+    const WuBuSphereStack *stack;
+    WuBuBallLinsep         bl;
+    uint32_t               registered;
+    uint32_t               n_classes;
+    uint64_t               classifications;
+    uint64_t               routes;
+    double                 max_bn2;
+} WuBuSphereRecognizer;
 
 typedef struct {
     uint32_t dim;
@@ -140,6 +154,21 @@ int  wubu_sphere_stack_async_merge(WuBuSphereStack *stack,
                                    WuBuSphereStepReport *report);
 int  wubu_sphere_stack_sync_merge(WuBuSphereStack *stack,
                                   WuBuSphereStepReport *report);
+
+/* Nested-shell classification and hierarchical prototype routing. */
+int  wubu_sphere_recognizer_init(WuBuSphereRecognizer *rec,
+                                 const WuBuSphereStack *stack,
+                                 uint32_t n_classes, uint32_t n_features,
+                                 const char *seed);
+void wubu_sphere_recognizer_free(WuBuSphereRecognizer *rec);
+int  wubu_sphere_recognizer_register(WuBuSphereRecognizer *rec,
+                                     const double *points, const int *labels,
+                                     uint32_t n_samples, double ridge);
+int  wubu_sphere_recognizer_classify(WuBuSphereRecognizer *rec,
+                                     const double *x, double *feat_out,
+                                     double *scores_out);
+int  wubu_sphere_recognizer_route(WuBuSphereRecognizer *rec, const double *x,
+                                  double *feat_out, double *scores_out);
 
 /* Equivariant interacting-particle swarm on the Poincare ball. */
 void wubu_sphere_swarm_default_cfg(WuBuSphereSwarmCfg *cfg, uint32_t dim,

@@ -9,6 +9,7 @@
  *   arXiv:2606.30634  PipeDream-2BW one-step gradient delay (commit ecdfc19).
  */
 #include "wubu_sphere_layers.h"
+#include "wubu_ball_linsep.h"
 #include "wubu_space.h"
 
 #include <math.h>
@@ -361,6 +362,110 @@ int wubu_sphere_stack_sync_merge(WuBuSphereStack *stack,
                                  WuBuSphereStepReport *report)
 {
     return sphere_merge_impl(stack, report, 0);
+}
+
+static int sphere_recognizer_embed(const WuBuSphereRecognizer *rec,
+                                   const double *x, double *out)
+{
+    if (!rec || !rec->stack || !x || !out) return -1;
+    if (wubu_sphere_stack_encode(rec->stack, x, out, NULL) != 0) return -1;
+    double limit = sphere_closure_limit(rec->stack->cfg.c,
+                                        rec->stack->cfg.max_bn2);
+    if (limit > WUBU_BALL_LINSEP_BOUNDARY_RATIO) {
+        limit = WUBU_BALL_LINSEP_BOUNDARY_RATIO;
+    }
+    double r2 = sphere_norm2(out, rec->stack->cfg.dim);
+    if (r2 > limit && r2 > 0.0) {
+        double scale = sqrt(limit / r2) * 0.999;
+        for (uint32_t i = 0u; i < rec->stack->cfg.dim; ++i) out[i] *= scale;
+        r2 = sphere_norm2(out, rec->stack->cfg.dim);
+    }
+    return r2 < WUBU_SPHERE_DEFAULT_MAX_BN2 ? 0 : -1;
+}
+
+int wubu_sphere_recognizer_init(WuBuSphereRecognizer *rec,
+                                const WuBuSphereStack *stack,
+                                uint32_t n_classes, uint32_t n_features,
+                                const char *seed)
+{
+    if (!rec || !stack || n_classes == 0u ||
+        n_classes > stack->cfg.n_layers) {
+        return -1;
+    }
+    memset(rec, 0, sizeof(*rec));
+    rec->stack = stack;
+    rec->n_classes = n_classes;
+    if (wubu_ball_linsep_init(&rec->bl, (size_t)stack->cfg.dim,
+                              stack->cfg.c, (size_t)n_features,
+                              (size_t)n_classes, seed) != 0) {
+        memset(rec, 0, sizeof(*rec));
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_sphere_recognizer_free(WuBuSphereRecognizer *rec)
+{
+    if (!rec) return;
+    wubu_ball_linsep_free(&rec->bl);
+    memset(rec, 0, sizeof(*rec));
+}
+
+int wubu_sphere_recognizer_register(WuBuSphereRecognizer *rec,
+                                    const double *points, const int *labels,
+                                    uint32_t n_samples, double ridge)
+{
+    if (!rec || !rec->stack || !points || !labels || n_samples == 0u) {
+        return -1;
+    }
+    uint32_t dim = rec->stack->cfg.dim;
+    size_t count = (size_t)n_samples * dim;
+    double *encoded = (double *)calloc(count, sizeof(double));
+    if (!encoded) return -1;
+    int rc = 0;
+    for (uint32_t s = 0u; s < n_samples; ++s) {
+        double *row = encoded + (size_t)s * dim;
+        if (sphere_recognizer_embed(rec, points + (size_t)s * dim, row) != 0) {
+            rc = -1;
+            break;
+        }
+        double r2 = sphere_norm2(row, dim);
+        if (r2 > rec->max_bn2) rec->max_bn2 = r2;
+    }
+    if (rc == 0) {
+        rc = wubu_ball_linsep_fit(&rec->bl, encoded, labels, n_samples, ridge);
+    }
+    if (rc == 0) rec->registered = n_samples;
+    free(encoded);
+    return rc;
+}
+
+int wubu_sphere_recognizer_classify(WuBuSphereRecognizer *rec,
+                                    const double *x, double *feat_out,
+                                    double *scores_out)
+{
+    if (!rec || !rec->stack || !x || rec->registered == 0u) return -1;
+    double emb[WUBU_SPHERE_MAX_DIM];
+    if (sphere_recognizer_embed(rec, x, emb) != 0) return -1;
+    double r2 = sphere_norm2(emb, rec->stack->cfg.dim);
+    if (r2 >= WUBU_SPHERE_DEFAULT_MAX_BN2) return -1;
+    if (r2 > rec->max_bn2) rec->max_bn2 = r2;
+    double feat_check[WUBU_BALL_LINSEP_MAX_FEATURES];
+    if (wubu_ball_linsep_features(&rec->bl, emb, feat_check) != 0) return -1;
+    int pred = wubu_ball_linsep_classify(&rec->bl, emb, feat_out, scores_out);
+    if (pred < 0) return -1;
+    rec->classifications++;
+    return pred;
+}
+
+int wubu_sphere_recognizer_route(WuBuSphereRecognizer *rec, const double *x,
+                                 double *feat_out, double *scores_out)
+{
+    if (!rec || !rec->stack || !x) return -1;
+    int pred = wubu_sphere_recognizer_classify(rec, x, feat_out, scores_out);
+    if (pred < 0 || (uint32_t)pred >= rec->stack->cfg.n_layers) return -1;
+    rec->routes++;
+    return pred;
 }
 
 void wubu_sphere_swarm_default_cfg(WuBuSphereSwarmCfg *cfg, uint32_t dim,

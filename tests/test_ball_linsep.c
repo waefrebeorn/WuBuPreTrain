@@ -774,6 +774,132 @@ static void test_sphere_layers_chain(void)
     free(sx); free(sy); free(enc);
 }
 
+static void test_sphere_recognizer(void)
+{
+    printf("[Test 5] nested-ball recognizer: registered shell prototypes + routing\n");
+    enum { N_PER = 32u, TRAIN_PER = 20u, TEST_PER = 12u };
+    double shell_r2[N_CLASSES] = { 0.12, 0.30, 0.50, 0.68 };
+    WuBuSphereStackCfg scfg;
+    wubu_sphere_stack_default_cfg(&scfg, DIM, N_CLASSES, shell_r2);
+    scfg.c = 1.0;
+    scfg.max_bn2 = 0.80;
+    WuBuSphereStack stack;
+    CHECK(wubu_sphere_stack_init(&stack, &scfg, 0x5150C1A5ULL) == 0,
+          "recognizer sphere stack init");
+
+    size_t n_train = (size_t)N_CLASSES * TRAIN_PER;
+    size_t n_test = (size_t)N_CLASSES * TEST_PER;
+    double *train_x = (double *)calloc(n_train * DIM, sizeof(double));
+    double *test_x = (double *)calloc(n_test * DIM, sizeof(double));
+    int *train_y = (int *)calloc(n_train, sizeof(int));
+    int *test_y = (int *)calloc(n_test, sizeof(int));
+    if (!train_x || !test_x || !train_y || !test_y) {
+        CHECK(0, "recognizer data allocation");
+        free(train_x); free(test_x); free(train_y); free(test_y);
+        return;
+    }
+    g_rng = 0x9E3779B97F4A7C15ULL;
+    size_t tr = 0u, te = 0u;
+    for (size_t cls = 0u; cls < N_CLASSES; ++cls) {
+        double radius = sqrt(shell_r2[cls]);
+        for (size_t s = 0u; s < N_PER; ++s) {
+            double x[DIM];
+            do {
+                for (size_t i = 0u; i < DIM; ++i) x[i] = next_uniform_signed();
+                normalize_vector(x, DIM);
+            } while (wubu_vec_norm_sq(x, DIM) < 1e-12);
+            for (size_t i = 0u; i < DIM; ++i) x[i] *= radius;
+            if (s < TRAIN_PER) {
+                memcpy(train_x + tr * DIM, x, sizeof(x));
+                train_y[tr++] = (int)cls;
+            } else {
+                memcpy(test_x + te * DIM, x, sizeof(x));
+                test_y[te++] = (int)cls;
+            }
+        }
+    }
+
+    WuBuSphereRecognizer rec;
+    CHECK(wubu_sphere_recognizer_init(&rec, &stack, N_CLASSES,
+                                      WUBU_BALL_LINSEP_MAX_FEATURES,
+                                      NULL) == 0,
+          "recognizer init");
+    CHECK(wubu_sphere_recognizer_classify(&rec, test_x, NULL, NULL) < 0,
+          "unregistered recognizer rejects classify");
+    CHECK(wubu_sphere_recognizer_register(&rec, train_x, train_y,
+                                          (uint32_t)n_train, 1e-4) == 0,
+          "registered nested-shell prototypes");
+    CHECK(rec.registered == (uint32_t)n_train,
+          "registered prototype count (got %u, want %zu)",
+          rec.registered, n_train);
+
+    int correct = 0;
+    double feat[WUBU_BALL_LINSEP_MAX_FEATURES];
+    double scores[N_CLASSES];
+    for (size_t s = 0u; s < n_test; ++s) {
+        int pred = wubu_sphere_recognizer_classify(&rec, test_x + s * DIM,
+                                                   feat, scores);
+        if (pred == test_y[s]) correct++;
+    }
+    CHECK(rec.classifications == (uint64_t)n_test,
+          "classification count (got %llu, want %zu)",
+          (unsigned long long)rec.classifications, n_test);
+    CHECK(rec.max_bn2 < 0.80,
+          "recognizer embeddings inside closure (%.6f)", rec.max_bn2);
+    CHECK(correct == (int)n_test,
+          "recognizer test accuracy (%d/%zu)", correct, n_test);
+    printf("METRIC sphere_recognizer_registered=%u\n", rec.registered);
+    printf("METRIC sphere_recognizer_classifications=%llu\n",
+           (unsigned long long)rec.classifications);
+    printf("METRIC sphere_recognizer_max_bn2=%.6f\n", rec.max_bn2);
+    printf("METRIC sphere_recognizer_test_acc=%.6f\n",
+           (double)correct / (double)n_test);
+
+    char seed[WUBU_BALL_LINSEP_MAX_SEED];
+    int seed_len = wubu_ball_linsep_pack_seed(&rec.bl, seed, sizeof(seed));
+    CHECK(seed_len > 0, "recognizer packed seed (%d bytes)", seed_len);
+    WuBuSphereRecognizer rec_seed;
+    CHECK(wubu_sphere_recognizer_init(&rec_seed, &stack, N_CLASSES,
+                                      WUBU_BALL_LINSEP_MAX_FEATURES,
+                                      seed) == 0,
+          "seed-expanded recognizer init");
+    rec_seed.registered = rec.registered;
+    int seed_correct = 0;
+    for (size_t s = 0u; s < n_test; ++s) {
+        int pred = wubu_sphere_recognizer_classify(&rec_seed,
+                                                   test_x + s * DIM,
+                                                   feat, scores);
+        if (pred == test_y[s]) seed_correct++;
+    }
+    CHECK(seed_correct == (int)n_test,
+          "seed-expanded recognizer accuracy (%d/%zu)", seed_correct, n_test);
+    CHECK(rec_seed.classifications == (uint64_t)n_test,
+          "seed-expanded classification count (%llu)",
+          (unsigned long long)rec_seed.classifications);
+
+    uint64_t pretest = rec.classifications;
+    int route_ok = 1;
+    for (size_t s = 0u; s < n_test; ++s) {
+        int route = wubu_sphere_recognizer_route(&rec, test_x + s * DIM,
+                                                 feat, scores);
+        if (route != test_y[s] || route < 0 || route >= (int)N_CLASSES) {
+            route_ok = 0;
+        }
+    }
+    CHECK(route_ok == 1, "hierarchical shell routing matches prototype");
+    CHECK(rec.routes == (uint64_t)n_test,
+          "routing count (got %llu, want %zu)",
+          (unsigned long long)rec.routes, n_test);
+    CHECK(rec.classifications == pretest + (uint64_t)n_test,
+          "routed queries counted as classifications");
+    CHECK(rec.max_bn2 < 0.80,
+          "routed embeddings inside closure (%.6f)", rec.max_bn2);
+
+    wubu_sphere_recognizer_free(&rec);
+    wubu_sphere_recognizer_free(&rec_seed);
+    free(train_x); free(test_x); free(train_y); free(test_y);
+}
+
 static void test_edge_cases(void)
 {
     printf("[Test 2] validator and boundary-shape checks\n");
@@ -810,6 +936,7 @@ int main(void)
     test_edge_cases();
     test_sphere_layers();
     test_sphere_layers_chain();
+    test_sphere_recognizer();
     printf("\nball_linsep: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
