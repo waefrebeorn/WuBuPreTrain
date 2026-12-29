@@ -44,6 +44,9 @@ extern "C" {
 #define WUBU_OS_SECCOMP_MAX_DENY   64u
 #define WUBU_OS_SECCOMP_MAX_PROG   640u
 #define WUBU_OS_SECCOMP_NAME_MAX   32u
+/* SECCOMP_RET_ERRNO passes data as the errno; the kernel caps it at
+ * MAX_ERRNO (4095) and data 0 makes the denied syscall return 0 (success). */
+#define WUBU_OS_SECCOMP_MAX_ERRNO  4095u
 
 typedef enum {
     WUBU_OS_SECCOMP_ACTION_ALLOW = 0,
