@@ -960,6 +960,27 @@ static void canvas_cond_loglik_fn(const uint32_t *grid, uint32_t n_pos,
     }
 }
 
+typedef struct {
+    uint32_t vocab;
+} CanvasFlatOracle;
+
+static void canvas_flat_fn(const uint32_t *grid, uint32_t n_pos,
+                           uint32_t step, uint32_t steps,
+                           void *ctx, float *logits_out)
+{
+    (void)grid;
+    (void)step;
+    (void)steps;
+    const CanvasFlatOracle *o = (const CanvasFlatOracle *)ctx;
+    const uint32_t vocab = o->vocab;
+    for (uint32_t pos = 0; pos < n_pos; pos++) {
+        float *row = logits_out + (size_t)pos * (size_t)vocab;
+        for (uint32_t tok = 0; tok < vocab; tok++) {
+            row[tok] = 0.0f;
+        }
+    }
+}
+
 static void test_canvas_diffusion_loglik_monotone(void)
 {
     const uint32_t rows = 4u;
@@ -1036,6 +1057,95 @@ static void test_canvas_diffusion_loglik_monotone(void)
         printf(" %.6f", dstats.step_cond_loglik[h]);
     }
     printf(" mean=%.6f\n", dstats.mean_cond_loglik);
+
+    /* Per-step histogram integrity: unmask counts must sum to every masked
+     * cell, remaining cells must strictly shrink, and the reported overall
+     * mean must equal the unmask-count-weighted mean of the step means. */
+    uint32_t weight = 0u;
+    double weighted = 0.0;
+    int shrinks = 1;
+    int logprob_bound = 1;
+    for (uint32_t h = 0; h < dstats.history_len; h++) {
+        uint32_t unm = dstats.step_unmasked[h];
+        weight += unm;
+        weighted += dstats.step_cond_loglik[h] * (double)unm;
+        if (unm == 0u) {
+            shrinks = 0;
+        }
+        if (h > 0u && dstats.step_remaining[h] >= dstats.step_remaining[h - 1u]) {
+            shrinks = 0;
+        }
+        if (dstats.step_cond_loglik[h] > 1.0e-9) {
+            logprob_bound = 0;
+        }
+    }
+    CHECK(weight == n_cells, "canvas diffusion unmasks every cell exactly once");
+    CHECK(shrinks, "canvas diffusion remaining masked cells strictly shrink");
+    CHECK(logprob_bound, "per-step conditional log-likelihood is a log probability");
+    CHECK(fabs(weighted / (double)weight - dstats.mean_cond_loglik) < 1.0e-9,
+          "mean conditional log-likelihood weights per-step means by unmask count");
+
+    /* Anti-tautology control: a context-blind model (flat logits) can never
+     * satisfy the strict-improvement gate, so the monotone check is
+     * discriminating rather than satisfied by construction of the metric. */
+    {
+        WuBuDiffusionConfig fcfg = dcfg;
+        WuBuDiffusionStats fstats;
+        uint32_t flat_page[16];
+        WuBuFlexRng frng;
+        CanvasFlatOracle flat;
+        flat.vocab = vocab;
+        for (uint32_t i = 0; i < n_cells; i++) {
+            flat_page[i] = mask_token;
+        }
+        wubu_flex_rng_seed(&frng, 4242u);
+        memset(&fstats, 0, sizeof(fstats));
+        CHECK(wubu_canvas_diffusion_unmask(&fcfg, flat_page, canvas_flat_fn,
+                                           &flat, &frng, flat_page, &fstats) == 0,
+              "flat-model canvas diffusion completes");
+        double flat_span = fstats.step_cond_loglik[fstats.history_len - 1u] -
+                           fstats.step_cond_loglik[0];
+        CHECK(fabs(flat_span) < 1.0e-9,
+              "context-blind model cannot fabricate conditional log-likelihood gains");
+        uint32_t flat_correct = 0u;
+        for (uint32_t i = 0; i < n_cells; i++) {
+            if (flat_page[i] == target[i]) {
+                flat_correct++;
+            }
+        }
+        CHECK(flat_correct < n_cells,
+              "context-blind model fails to reconstruct the target page");
+    }
+
+    /* Stochastic sampling must still record unit-temperature conditional
+     * log-likelihoods (scoring cannot depend on the sampling temperature). */
+    {
+        WuBuDiffusionConfig scfg = dcfg;
+        WuBuDiffusionStats sstats;
+        uint32_t st_page[16];
+        WuBuFlexRng srng;
+        scfg.temperature = 0.5f;
+        scfg.confidence_mode = 1u;
+        for (uint32_t i = 0; i < n_cells; i++) {
+            st_page[i] = mask_token;
+        }
+        wubu_flex_rng_seed(&srng, 99u);
+        memset(&sstats, 0, sizeof(sstats));
+        CHECK(wubu_canvas_diffusion_unmask(&scfg, st_page, canvas_cond_loglik_fn,
+                                           &oracle, &srng, st_page, &sstats) == 0,
+              "stochastic canvas diffusion completes");
+        CHECK(sstats.remaining_masked == 0u,
+              "stochastic canvas diffusion unmasks every cell");
+        CHECK(sstats.steps_used == sstats.history_len,
+              "stochastic canvas diffusion records one log-likelihood per step");
+        int sfinite = 1;
+        for (uint32_t h = 0; h < sstats.history_len; h++) {
+            if (!isfinite(sstats.step_cond_loglik[h])) {
+                sfinite = 0;
+            }
+        }
+        CHECK(sfinite, "stochastic per-step conditional log-likelihood finite");
+    }
 }
 
 /* ======================================================================== */
