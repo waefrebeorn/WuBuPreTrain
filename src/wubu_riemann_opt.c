@@ -1805,6 +1805,8 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
         return -1;
     if (!riem_finite_vec(X, n) || !riem_finite_vec(euc_grad, n)) return -3;
     if (!riem_finite_vec(st->L, rows * rows) || !riem_finite_vec(st->R, cols * cols) ||
+        !riem_finite_vec(st->QL, rows * rows) || !riem_finite_vec(st->QR, cols * cols) ||
+        !riem_finite_vec(st->wL, rows) || !riem_finite_vec(st->wR, cols) ||
         !riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n)) return -3;
 
     double stack_buf[6u * RIEM_STACK_CAP];
@@ -1931,10 +1933,10 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
         Y[i] = riem_clamp_finite(mhat / denom);
     }
     for (size_t r = 0; r < rows; r++) {
-        double a = pow(st->wL[r] + st->cfg.damping, -st->cfg.power);
+        double a = pow(st->wL[r] + st->cfg.damping, -1.0 / st->cfg.power);
         if (!isfinite(a) || a < 0.0) a = 0.0;
         for (size_t q = 0; q < cols; q++) {
-            double b = pow(st->wR[q] + st->cfg.damping, -st->cfg.power);
+            double b = pow(st->wR[q] + st->cfg.damping, -1.0 / st->cfg.power);
             if (!isfinite(b) || b < 0.0) b = 0.0;
             Y[r * cols + q] = riem_clamp_finite(Y[r * cols + q] * a * b);
         }
