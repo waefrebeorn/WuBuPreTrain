@@ -336,6 +336,8 @@ int wubu_omni_pack_streams(const WuBuOmniStream *inputs, size_t n_inputs,
             if ((unsigned)tk->modality >= WUBU_MOD_COUNT) return -1;
             if (tk->continuous != NULL) {
                 if (tk->continuous_dim == 0u) return -1;
+                for (uint32_t ci = 0u; ci < tk->continuous_dim; ci++)
+                    if (!isfinite(tk->continuous[ci])) return -1;
             } else if (tk->continuous_dim > 0u) {
                 return -1;
             }
@@ -644,6 +646,16 @@ void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *c
 {
     /* Runtime AVX-512F / AVX2+FMA bulk rotation dispatch with scalar oracle. */
     if (!cfg || !coord || !in || !out || head_dim == 0u) return;
+    if (!isfinite(cfg->theta_base) || !isfinite(cfg->scale_t) ||
+        !isfinite(cfg->scale_y) || !isfinite(cfg->scale_x)) {
+        WuBuOmniTMRoPECfg safe = *cfg;
+        if (!isfinite(safe.theta_base)) safe.theta_base = 10000.0;
+        if (!isfinite(safe.scale_t)) safe.scale_t = 1.0;
+        if (!isfinite(safe.scale_y)) safe.scale_y = 1.0;
+        if (!isfinite(safe.scale_x)) safe.scale_x = 1.0;
+        wubu_omni_tmrope_apply(&safe, coord, head_dim, in, out);
+        return;
+    }
     if (in != out) memcpy(out, in, (size_t)head_dim * sizeof(float));
     for (uint32_t i = 0u; i < head_dim; i++)
         if (!isfinite(out[i])) out[i] = 0.0f;
@@ -664,6 +676,16 @@ void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord
 {
     /* Runtime AVX-512F / AVX2+FMA adjoint rotation dispatch (scalar oracle). */
     if (!cfg || !coord || !d_out || !d_in || head_dim == 0u) return;
+    if (!isfinite(cfg->theta_base) || !isfinite(cfg->scale_t) ||
+        !isfinite(cfg->scale_y) || !isfinite(cfg->scale_x)) {
+        WuBuOmniTMRoPECfg safe = *cfg;
+        if (!isfinite(safe.theta_base)) safe.theta_base = 10000.0;
+        if (!isfinite(safe.scale_t)) safe.scale_t = 1.0;
+        if (!isfinite(safe.scale_y)) safe.scale_y = 1.0;
+        if (!isfinite(safe.scale_x)) safe.scale_x = 1.0;
+        wubu_omni_tmrope_backward(&safe, coord, head_dim, d_out, d_in);
+        return;
+    }
     if (d_out != d_in) memcpy(d_in, d_out, (size_t)head_dim * sizeof(float));
     for (uint32_t i = 0u; i < head_dim; i++)
         if (!isfinite(d_in[i])) d_in[i] = 0.0f;
@@ -3380,6 +3402,12 @@ void wubu_omni_movie_free(WuBuOmniMovieState *st)
     memset(st, 0, sizeof(*st));
 }
 
+static bool omni_movie_finite(const float *v, uint32_t n)
+{
+    for (uint32_t i = 0u; i < n; i++) if (!isfinite(v[i])) return false;
+    return true;
+}
+
 int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
                                const float *rgb_canvas,
                                uint32_t H, uint32_t W,
@@ -3395,7 +3423,7 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
         !st->temporal_ball || !st->enc_w || !st->dec_w || !st->dec_b) return -1;
     const uint32_t D = st->d_model;
     const uint32_t F = st->frame_floats;
-    if (!omni_floats_finite(rgb_canvas, F)) return -1;
+    if (!omni_movie_finite(rgb_canvas, F)) return -1;
     if (st->frame_count == UINT32_MAX) return -1;
     const double c_pix  = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_PIXEL],    st->mcfg.c_min, st->mcfg.c_max);
     const double c_temp = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_TEMPORAL], st->mcfg.c_min, st->mcfg.c_max);
@@ -3488,7 +3516,7 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
     const uint32_t F = st->frame_floats;
     if (D == 0u || F == 0u || (uint64_t)H * (uint64_t)W * 3ull != F ||
         !st->dec_w || !st->dec_b) return -1;
-    if (!omni_floats_finite(x_temporal, D)) return -1;
+    if (!omni_movie_finite(x_temporal, D)) return -1;
     const OmniMovieCache *cache = omni_movie_cache_find(st);
     if (cache && omni_movie_cache_peek(cache, frame_idx, rgb_out) == 0) return 0;
     const double c_can = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_CANVAS], st->mcfg.c_min, st->mcfg.c_max);
@@ -4110,14 +4138,14 @@ static void spin_axpy_dispatch(float w, const float *v, float *dst, uint32_t d)
 
 int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_len,
                                 const float *x_in, const WuBuOmniCoord *coords,
-                                float *x_out, WuBuOmniBallSpinCache *cache)
-{
-    /* AVX-512F / AVX2+FMA matvec, dot and axpy kernels via runtime ISA dispatch. */
+                                float *x_out, WuBuOmniBallSpinCache *cache) {
     if (!blk || !x_in || !x_out || seq_len == 0u) return -1;
+    if (!blk->c_spin || !isfinite(blk->c_spin[0]) || !(blk->c_spin[0] > 0.0)) return -1;
+    /* AVX-512F / AVX2+FMA matvec, dot and axpy kernels via runtime ISA dispatch. */
     uint32_t D = blk->cfg.d_model;
     uint32_t S = blk->cfg.max_spins;
     if (D == 0u || S == 0u || S > WUBU_OMNI_MAX_SPINS) return -1;
-    if (!blk->c_spin || !blk->wq || !blk->wk || !blk->wv ||
+    if (!blk->wq || !blk->wk || !blk->wv ||
         !blk->wo || !blk->wd_gate || !blk->wd_val) return -1;
     if ((uint64_t)seq_len * (uint64_t)D > (uint64_t)(SIZE_MAX / sizeof(float))) return -1;
     for (uint32_t k = 0u; k < S; k++) {
@@ -4705,9 +4733,21 @@ int wubu_omni_fsq_init(WuBuOmniFSQCfg *cfg, const uint32_t *levels, uint32_t n_d
     return 0;
 }
 
+static bool omni_fsq_f32_finite(const float *v, uint32_t n)
+{
+    for (uint32_t i = 0u; i < n; i++) if (!isfinite(v[i])) return false;
+    return true;
+}
+
 uint32_t wubu_omni_fsq_encode(const WuBuOmniFSQCfg *cfg, const float *z_in, float *z_quant_out)
 {
     if (!cfg || !z_in || !omni_fsq_config_valid(cfg)) return 0u;
+    if (!omni_fsq_f32_finite(z_in, cfg->n_dims)) {
+        float cleaned[8];
+        for (uint32_t i = 0u; i < cfg->n_dims; i++)
+            cleaned[i] = omni_sanitize_finite(z_in[i], 0.0f);
+        return wubu_omni_fsq_encode(cfg, cleaned, z_quant_out);
+    }
     omni_fsq_runtime_bind(cfg);
     uint64_t product = 1u;
     uint64_t code = 0u;
@@ -4762,6 +4802,16 @@ void wubu_omni_fsq_backward_ste(const WuBuOmniFSQCfg *cfg, const float *z_in,
 {
     if (!cfg || !z_in || !dz_quant || !dz_in || !omni_fsq_config_valid(cfg))
         return;
+    if (!omni_fsq_f32_finite(z_in, cfg->n_dims) ||
+        !omni_fsq_f32_finite(dz_quant, cfg->n_dims)) {
+        float zi[8], dzi[8];
+        for (uint32_t i = 0u; i < cfg->n_dims; i++) {
+            zi[i] = omni_sanitize_finite(z_in[i], 0.0f);
+            dzi[i] = omni_sanitize_finite(dz_quant[i], 0.0f);
+        }
+        wubu_omni_fsq_backward_ste(cfg, zi, dzi, dz_in);
+        return;
+    }
     double temp = 1.0;
     if (omni_fsq_rt.active && omni_fsq_rt.n_dims == cfg->n_dims &&
         omni_fsq_rt.codebook_size == cfg->codebook_size) {
