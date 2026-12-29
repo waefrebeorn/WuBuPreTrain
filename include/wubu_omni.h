@@ -602,6 +602,150 @@ double wubu_omni_rgb_head_loss_grad(const WuBuOmniRGBHead *head,
                                     float *d_h_seq /* [N, d_model], optional */);
 
 /* ═══════════════════════════════════════════════════════════════════════════
+ * 9b. WUBU-0901..0905: Config-Guarded Tokens-as-RGB UTF-8 Byte Encoder
+ *     Research basis: Pixel is All You Need (arXiv:2611.22820). Prior work
+ *     credit: @summerAI_O / Summer110622 Pixel (tokens-as-RGB reference,
+ *     backup fork https://github.com/waefrebeorn/pixel-ref, README line 489).
+ *     Adds config-selected limits, fail-closed error codes, golden-fixture
+ *     parity, NDJSON telemetry, .wubu metadata, and fault injection.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+typedef enum {
+    WUBU_OMNI_RGB_FMT_RGB8 = 0
+} WuBuOmniRgbFormat;
+
+typedef enum {
+    WUBU_OMNI_RGB_OK = 0,
+    WUBU_OMNI_RGB_ERR_INVALID_ARG = 1,
+    WUBU_OMNI_RGB_ERR_MISSING_TENSOR = 2,
+    WUBU_OMNI_RGB_ERR_INVALID_MODALITY = 3,
+    WUBU_OMNI_RGB_ERR_UNSUPPORTED_FORMAT = 4,
+    WUBU_OMNI_RGB_ERR_TOO_LARGE = 5,
+    WUBU_OMNI_RGB_ERR_TRUNCATED = 6,
+    WUBU_OMNI_RGB_ERR_NONFINITE = 7,
+    WUBU_OMNI_RGB_ERR_INVALID_UTF8 = 8,
+    WUBU_OMNI_RGB_ERR_MISSING_CHANNEL = 9,
+    WUBU_OMNI_RGB_ERR_CONFIG_MISMATCH = 10,
+    WUBU_OMNI_RGB_ERR_CORRUPT_META = 11
+} WuBuOmniRgbErr;
+
+typedef struct {
+    uint32_t format;                 /* WuBuOmniRgbFormat, only RGB8      */
+    uint32_t max_input_bytes;        /* hard limit on UTF-8 byte count   */
+    uint32_t max_pixels;             /* hard limit on RGB pixels         */
+    uint32_t budget_tokens;          /* max RGB tokens emitted           */
+    uint32_t channels;               /* must be 3 (RGB)                  */
+    uint32_t allowed_modality_mask;  /* bit mask of WuBuModalityId       */
+    uint8_t  allow_partial;          /* pad final triplet with -100      */
+    uint8_t  strict_utf8;            /* validate UTF-8 sequences         */
+    uint8_t  fail_on_nonfinite;      /* decode rejects NaN/Inf samples   */
+    uint8_t  reserved;
+} WuBuOmniTokensRgbCfg;
+
+void     wubu_omni_tokens_rgb_default_cfg(WuBuOmniTokensRgbCfg *cfg);
+uint64_t wubu_omni_tokens_rgb_config_digest(const WuBuOmniTokensRgbCfg *cfg);
+const char *wubu_omni_tokens_rgb_err_name(WuBuOmniRgbErr err);
+
+int wubu_omni_tokens_rgb_encode(const WuBuOmniTokensRgbCfg *cfg,
+                                WuBuModalityId modality,
+                                const uint8_t *bytes, size_t byte_length,
+                                WuBuOmniPixelText *out,
+                                WuBuOmniRgbErr *err_out);
+int wubu_omni_tokens_rgb_decode(const WuBuOmniTokensRgbCfg *cfg,
+                                WuBuModalityId modality,
+                                const float *rgb, size_t n_pixels,
+                                size_t byte_length,
+                                uint8_t *bytes_out, size_t out_cap,
+                                WuBuOmniRgbErr *err_out);
+int wubu_omni_tokens_rgb_stream_encode(const WuBuOmniTokensRgbCfg *cfg,
+                                       WuBuModalityId modality,
+                                       const uint8_t *bytes, size_t byte_length,
+                                       uint32_t span_id, uint32_t item_id,
+                                       WuBuOmniStream *stream,
+                                       WuBuOmniRgbErr *err_out);
+
+/* --- WUBU-0903: NDJSON telemetry --- */
+#define WUBU_OMNI_TOKENS_RGB_LAT_CAP 256u
+
+typedef struct {
+    uint64_t input_bytes;
+    uint64_t token_count;
+    uint64_t modality_counts[WUBU_MOD_COUNT];
+    uint64_t failures;
+    uint64_t samples;
+    double   queue_delay_ms;
+    double   boundary_norm;
+    double   latencies_ms[WUBU_OMNI_TOKENS_RGB_LAT_CAP];
+    uint32_t latency_count;
+    uint32_t latency_pos;
+} WuBuOmniTokensRgbTelemetry;
+
+void   wubu_omni_tokens_rgb_telemetry_init(WuBuOmniTokensRgbTelemetry *t);
+void   wubu_omni_tokens_rgb_telemetry_observe(WuBuOmniTokensRgbTelemetry *t,
+                                              WuBuModalityId modality,
+                                              size_t input_bytes,
+                                              size_t token_count,
+                                              double latency_ms,
+                                              double queue_delay_ms,
+                                              double boundary_norm,
+                                              WuBuOmniRgbErr status);
+double wubu_omni_tokens_rgb_telemetry_percentile(const WuBuOmniTokensRgbTelemetry *t,
+                                                 double p);
+uint64_t wubu_omni_tokens_rgb_replay_hash(const float *rgb, size_t n_pixels,
+                                          size_t byte_length);
+int    wubu_omni_tokens_rgb_telemetry_emit_ndjson(const WuBuOmniTokensRgbTelemetry *t,
+                                                  uint64_t seed,
+                                                  const WuBuOmniTokensRgbCfg *cfg,
+                                                  uint64_t replay_hash,
+                                                  bool replay_hash_match,
+                                                  char *line_out, size_t line_cap);
+
+/* --- WUBU-0904: config and .wubu metadata --- */
+#define WUBU_OMNI_RGB_META_MAGIC   0x57424752u /* 'R','G','B','W' */
+#define WUBU_OMNI_RGB_META_VERSION 1u
+#define WUBU_OMNI_RGB_META_BYTES   64u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t format;
+    uint32_t modality;
+    uint32_t channels;
+    uint32_t max_input_bytes;
+    uint32_t max_pixels;
+    uint32_t budget_tokens;
+    uint32_t flags;
+    uint64_t config_digest;
+    uint64_t seed;
+    uint32_t crc32;
+    uint32_t allowed_modality_mask;
+} WuBuOmniTokensRgbMeta;
+
+void     wubu_omni_tokens_rgb_meta_default(WuBuOmniTokensRgbMeta *meta,
+                                           const WuBuOmniTokensRgbCfg *cfg,
+                                           WuBuModalityId modality,
+                                           uint64_t seed);
+uint32_t wubu_omni_tokens_rgb_crc32(const uint8_t *buf, size_t len);
+int      wubu_omni_tokens_rgb_meta_serialize(const WuBuOmniTokensRgbMeta *meta,
+                                             uint8_t *out, size_t out_cap,
+                                             size_t *written);
+int      wubu_omni_tokens_rgb_meta_deserialize(const uint8_t *buf, size_t len,
+                                               WuBuOmniTokensRgbMeta *meta,
+                                               WuBuOmniRgbErr *err_out);
+int      wubu_omni_tokens_rgb_meta_partial_load(const uint8_t *buf, size_t len,
+                                                WuBuOmniTokensRgbCfg *cfg,
+                                                uint64_t *seed_out,
+                                                bool *loaded_out,
+                                                WuBuOmniRgbErr *err_out);
+int      wubu_omni_tokens_rgb_meta_warm_start(const uint8_t *buf, size_t len,
+                                              WuBuOmniTokensRgbCfg *cfg,
+                                              uint64_t *seed_out,
+                                              WuBuOmniRgbErr *err_out);
+int      wubu_omni_tokens_rgb_meta_verify(const WuBuOmniTokensRgbMeta *meta,
+                                          const WuBuOmniTokensRgbCfg *cfg,
+                                          WuBuOmniRgbErr *err_out);
+
+/* ═══════════════════════════════════════════════════════════════════════════
  * 10. Unified RGB-on-Poincare Canvas (VBI + HBI + Visible)
  *     Credit: WuBuMath/include/wubu_canvas.h (VBI + HBI + Visible raster)
  *             + @summerAI_O Pixel (Text-as-RGB)
@@ -697,6 +841,13 @@ int  wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
                                   int32_t frame_idx,
                                   float *rgb_out,
                                   uint32_t H, uint32_t W);
+
+/* Bounded ring-buffer diagnostics for the movie frame cache. */
+int  wubu_omni_movie_cache_stats(const WuBuOmniMovieState *st,
+                                 uint32_t *frames_cached_out,
+                                 uint32_t *ring_capacity_out,
+                                 size_t *cached_bytes_out,
+                                 size_t *raw_frame_bytes_out);
 
 #ifdef __cplusplus
 }

@@ -10,6 +10,7 @@
 
 #include <math.h>
 #include <float.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -4128,6 +4129,637 @@ double wubu_omni_rgb_head_loss_grad(const WuBuOmniRGBHead *head,
     }
     free(dh_buf);
     return total_nll * inv_c;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 9b. WUBU-0901..0905: Config-Guarded Tokens-as-RGB UTF-8 Byte Encoder
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static uint64_t omnirgb_fnv1a64(uint64_t h, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static int omnirgb_fail(WuBuOmniRgbErr *err_out, WuBuOmniRgbErr err)
+{
+    if (err_out) *err_out = err;
+    return -1;
+}
+
+void wubu_omni_tokens_rgb_default_cfg(WuBuOmniTokensRgbCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->format = (uint32_t)WUBU_OMNI_RGB_FMT_RGB8;
+    cfg->max_input_bytes = 1u << 20;
+    cfg->max_pixels = 1u << 19;
+    cfg->budget_tokens = 1u << 19;
+    cfg->channels = 3u;
+    cfg->allowed_modality_mask = (1u << WUBU_MOD_COUNT) - 1u;
+    cfg->allow_partial = 1u;
+    cfg->strict_utf8 = 0u;
+    cfg->fail_on_nonfinite = 1u;
+}
+
+uint64_t wubu_omni_tokens_rgb_config_digest(const WuBuOmniTokensRgbCfg *cfg)
+{
+    if (!cfg) return 0u;
+    uint64_t h = 1469598103934665603ull;
+    uint32_t fields[6];
+    fields[0] = cfg->format;
+    fields[1] = cfg->max_input_bytes;
+    fields[2] = cfg->max_pixels;
+    fields[3] = cfg->budget_tokens;
+    fields[4] = cfg->channels;
+    fields[5] = cfg->allowed_modality_mask;
+    for (size_t i = 0; i < 6u; i++) {
+        uint8_t le[4] = { (uint8_t)(fields[i] & 0xFFu),
+                          (uint8_t)((fields[i] >> 8) & 0xFFu),
+                          (uint8_t)((fields[i] >> 16) & 0xFFu),
+                          (uint8_t)((fields[i] >> 24) & 0xFFu) };
+        h = omnirgb_fnv1a64(h, le, sizeof(le));
+    }
+    uint8_t flags[4] = { cfg->allow_partial ? 1u : 0u,
+                         cfg->strict_utf8 ? 1u : 0u,
+                         cfg->fail_on_nonfinite ? 1u : 0u,
+                         cfg->reserved };
+    h = omnirgb_fnv1a64(h, flags, sizeof(flags));
+    return h;
+}
+
+const char *wubu_omni_tokens_rgb_err_name(WuBuOmniRgbErr err)
+{
+    switch (err) {
+        case WUBU_OMNI_RGB_OK: return "ok";
+        case WUBU_OMNI_RGB_ERR_INVALID_ARG: return "invalid_arg";
+        case WUBU_OMNI_RGB_ERR_MISSING_TENSOR: return "missing_tensor";
+        case WUBU_OMNI_RGB_ERR_INVALID_MODALITY: return "invalid_modality";
+        case WUBU_OMNI_RGB_ERR_UNSUPPORTED_FORMAT: return "unsupported_format";
+        case WUBU_OMNI_RGB_ERR_TOO_LARGE: return "too_large";
+        case WUBU_OMNI_RGB_ERR_TRUNCATED: return "truncated";
+        case WUBU_OMNI_RGB_ERR_NONFINITE: return "nonfinite";
+        case WUBU_OMNI_RGB_ERR_INVALID_UTF8: return "invalid_utf8";
+        case WUBU_OMNI_RGB_ERR_MISSING_CHANNEL: return "missing_channel";
+        case WUBU_OMNI_RGB_ERR_CONFIG_MISMATCH: return "config_mismatch";
+        case WUBU_OMNI_RGB_ERR_CORRUPT_META: return "corrupt_meta";
+        default: return "unknown";
+    }
+}
+
+static bool omnirgb_valid_utf8(const uint8_t *s, size_t n)
+{
+    if (n == 0u) return true;
+    if (!s) return false;
+    size_t i = 0;
+    while (i < n) {
+        uint8_t c = s[i];
+        if (c < 0x80u) { i++; continue; }
+        size_t need;
+        uint32_t cp;
+        if ((c & 0xE0u) == 0xC0u) {
+            need = 1u; cp = (uint32_t)(c & 0x1Fu);
+            if (cp < 2u) return false;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            need = 2u; cp = (uint32_t)(c & 0x0Fu);
+        } else if ((c & 0xF8u) == 0xF0u) {
+            need = 3u; cp = (uint32_t)(c & 0x07u);
+        } else {
+            return false;
+        }
+        if (i + need >= n) return false;
+        for (size_t k = 1u; k <= need; k++) {
+            uint8_t cc = s[i + k];
+            if ((cc & 0xC0u) != 0x80u) return false;
+            cp = (cp << 6) | (uint32_t)(cc & 0x3Fu);
+        }
+        if (need == 2u && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)))
+            return false;
+        if (need == 3u && (cp < 0x10000u || cp > 0x10FFFFu))
+            return false;
+        i += need + 1u;
+    }
+    return true;
+}
+
+static uint8_t omnirgb_quant(float v)
+{
+    float c = omni_clampf(v, 0.0f, 1.0f);
+    int iv = (int)floorf(c * 255.0f + 0.5f);
+    if (iv < 0) iv = 0;
+    if (iv > 255) iv = 255;
+    return (uint8_t)iv;
+}
+
+int wubu_omni_tokens_rgb_encode(const WuBuOmniTokensRgbCfg *cfg,
+                                WuBuModalityId modality,
+                                const uint8_t *bytes, size_t byte_length,
+                                WuBuOmniPixelText *out,
+                                WuBuOmniRgbErr *err_out)
+{
+    if (err_out) *err_out = WUBU_OMNI_RGB_OK;
+    if (!out) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    memset(out, 0, sizeof(*out));
+    if (!cfg) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    if (cfg->format != (uint32_t)WUBU_OMNI_RGB_FMT_RGB8)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_UNSUPPORTED_FORMAT);
+    if ((unsigned)modality >= WUBU_MOD_COUNT ||
+        (cfg->allowed_modality_mask & (1u << (unsigned)modality)) == 0u)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_MODALITY);
+    if (cfg->channels != 3u)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_CHANNEL);
+    if (byte_length > 0u && !bytes)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_TENSOR);
+    if (byte_length > (size_t)cfg->max_input_bytes)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TOO_LARGE);
+    if (byte_length % 3u != 0u && !cfg->allow_partial)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TRUNCATED);
+    size_t n_px = (byte_length + 2u) / 3u;
+    if (n_px > (size_t)cfg->max_pixels || n_px > (size_t)cfg->budget_tokens)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TOO_LARGE);
+    if (cfg->strict_utf8 && !omnirgb_valid_utf8(bytes, byte_length))
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_UTF8);
+
+    out->byte_length = byte_length;
+    out->n_pixels = n_px;
+    if (n_px == 0u) return 0;
+
+    out->rgb = (float *)calloc(n_px * 3u, sizeof(float));
+    out->targets = (int32_t *)malloc(n_px * 3u * sizeof(int32_t));
+    if (!out->rgb || !out->targets) {
+        wubu_omni_pixel_text_free(out);
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    }
+    for (size_t i = 0u; i < n_px * 3u; i++) {
+        if (i < byte_length) {
+            uint8_t b = bytes[i];
+            out->rgb[i] = (float)b * (1.0f / 255.0f);
+            out->targets[i] = (int32_t)b;
+        } else {
+            out->rgb[i] = 0.0f;
+            out->targets[i] = WUBU_OMNI_IGNORE_TARGET;
+        }
+    }
+    return 0;
+}
+
+int wubu_omni_tokens_rgb_decode(const WuBuOmniTokensRgbCfg *cfg,
+                                WuBuModalityId modality,
+                                const float *rgb, size_t n_pixels,
+                                size_t byte_length,
+                                uint8_t *bytes_out, size_t out_cap,
+                                WuBuOmniRgbErr *err_out)
+{
+    if (err_out) *err_out = WUBU_OMNI_RGB_OK;
+    if (!cfg) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    if (cfg->format != (uint32_t)WUBU_OMNI_RGB_FMT_RGB8)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_UNSUPPORTED_FORMAT);
+    if ((unsigned)modality >= WUBU_MOD_COUNT ||
+        (cfg->allowed_modality_mask & (1u << (unsigned)modality)) == 0u)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_MODALITY);
+    if (cfg->channels != 3u)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_CHANNEL);
+    if (byte_length > (size_t)cfg->max_input_bytes)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TOO_LARGE);
+    if (n_pixels > (size_t)cfg->max_pixels || n_pixels > SIZE_MAX / 3u)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TOO_LARGE);
+    if (byte_length > 0u && !rgb)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_TENSOR);
+    if (byte_length > 0u && !bytes_out)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_TENSOR);
+    if (out_cap < byte_length)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TOO_LARGE);
+    if (n_pixels * 3u < byte_length)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_CHANNEL);
+    if (byte_length == 0u) return 0;
+    if (cfg->fail_on_nonfinite) {
+        for (size_t i = 0u; i < byte_length; i++) {
+            if (!isfinite(rgb[i]))
+                return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_NONFINITE);
+        }
+    }
+    for (size_t i = 0u; i < byte_length; i++)
+        bytes_out[i] = omnirgb_quant(rgb[i]);
+    return (int)byte_length;
+}
+
+int wubu_omni_tokens_rgb_stream_encode(const WuBuOmniTokensRgbCfg *cfg,
+                                       WuBuModalityId modality,
+                                       const uint8_t *bytes, size_t byte_length,
+                                       uint32_t span_id, uint32_t item_id,
+                                       WuBuOmniStream *stream,
+                                       WuBuOmniRgbErr *err_out)
+{
+    if (err_out) *err_out = WUBU_OMNI_RGB_OK;
+    if (!stream) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    WuBuOmniPixelText pt;
+    if (wubu_omni_tokens_rgb_encode(cfg, modality, bytes, byte_length, &pt,
+                                    err_out) != 0)
+        return -1;
+    size_t n_px = pt.n_pixels;
+    for (size_t i = 0u; i < n_px; i++) {
+        WuBuOmniCoord c;
+        c.t = 0;
+        c.y = 0;
+        c.x = (int32_t)i;
+        if (wubu_omni_stream_push_continuous(stream, modality, span_id, item_id,
+                                             &pt.rgb[i * 3u], 3u, c) != 0) {
+            wubu_omni_pixel_text_free(&pt);
+            return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+        }
+    }
+    wubu_omni_pixel_text_free(&pt);
+    return (int)n_px;
+}
+
+void wubu_omni_tokens_rgb_telemetry_init(WuBuOmniTokensRgbTelemetry *t)
+{
+    if (t) memset(t, 0, sizeof(*t));
+}
+
+void wubu_omni_tokens_rgb_telemetry_observe(WuBuOmniTokensRgbTelemetry *t,
+                                            WuBuModalityId modality,
+                                            size_t input_bytes,
+                                            size_t token_count,
+                                            double latency_ms,
+                                            double queue_delay_ms,
+                                            double boundary_norm,
+                                            WuBuOmniRgbErr status)
+{
+    if (!t) return;
+    if ((unsigned)modality < WUBU_MOD_COUNT)
+        t->modality_counts[(unsigned)modality]++;
+    t->input_bytes += (uint64_t)input_bytes;
+    t->token_count += (uint64_t)token_count;
+    if (status != WUBU_OMNI_RGB_OK) {
+        t->failures++;
+        return;
+    }
+    t->samples++;
+    if (isfinite(queue_delay_ms) && queue_delay_ms > 0.0)
+        t->queue_delay_ms += queue_delay_ms;
+    if (isfinite(boundary_norm) && boundary_norm > t->boundary_norm)
+        t->boundary_norm = boundary_norm;
+    t->latencies_ms[t->latency_pos] = isfinite(latency_ms) ? latency_ms : 0.0;
+    t->latency_pos = (t->latency_pos + 1u) % WUBU_OMNI_TOKENS_RGB_LAT_CAP;
+    if (t->latency_count < WUBU_OMNI_TOKENS_RGB_LAT_CAP)
+        t->latency_count++;
+}
+
+double wubu_omni_tokens_rgb_telemetry_percentile(const WuBuOmniTokensRgbTelemetry *t,
+                                                 double p)
+{
+    if (!t || t->latency_count == 0u) return 0.0;
+    double tmp[WUBU_OMNI_TOKENS_RGB_LAT_CAP];
+    uint32_t n = t->latency_count;
+    if (n > WUBU_OMNI_TOKENS_RGB_LAT_CAP) n = WUBU_OMNI_TOKENS_RGB_LAT_CAP;
+    for (uint32_t i = 0u; i < n; i++) tmp[i] = t->latencies_ms[i];
+    for (uint32_t i = 1u; i < n; i++) {
+        double v = tmp[i];
+        uint32_t j = i;
+        while (j > 0u && tmp[j - 1u] > v) {
+            tmp[j] = tmp[j - 1u];
+            j--;
+        }
+        tmp[j] = v;
+    }
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    double idx = p * (double)(n - 1u);
+    uint32_t lo = (uint32_t)idx;
+    uint32_t hi = (lo + 1u < n) ? lo + 1u : lo;
+    double frac = idx - (double)lo;
+    return tmp[lo] + (tmp[hi] - tmp[lo]) * frac;
+}
+
+uint64_t wubu_omni_tokens_rgb_replay_hash(const float *rgb, size_t n_pixels,
+                                          size_t byte_length)
+{
+    if (!rgb) return 0u;
+    uint64_t h = 1469598103934665603ull;
+    size_t n_floats = n_pixels * 3u;
+    for (size_t i = 0u; i < n_floats; i++) {
+        uint32_t bits = 0u;
+        memcpy(&bits, &rgb[i], sizeof(bits));
+        uint8_t le[4] = { (uint8_t)(bits & 0xFFu),
+                          (uint8_t)((bits >> 8) & 0xFFu),
+                          (uint8_t)((bits >> 16) & 0xFFu),
+                          (uint8_t)((bits >> 24) & 0xFFu) };
+        h = omnirgb_fnv1a64(h, le, sizeof(le));
+    }
+    uint64_t bl = (uint64_t)byte_length;
+    uint8_t le8[8];
+    for (uint32_t i = 0u; i < 8u; i++)
+        le8[i] = (uint8_t)((bl >> (8u * i)) & 0xFFu);
+    h = omnirgb_fnv1a64(h, le8, sizeof(le8));
+    return h;
+}
+
+static int omnirgb_appendf(char *buf, size_t cap, size_t *pos,
+                           const char *fmt, ...)
+{
+    if (*pos >= cap) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *pos) return -1;
+    *pos += (size_t)n;
+    return 0;
+}
+
+int wubu_omni_tokens_rgb_telemetry_emit_ndjson(const WuBuOmniTokensRgbTelemetry *t,
+                                               uint64_t seed,
+                                               const WuBuOmniTokensRgbCfg *cfg,
+                                               uint64_t replay_hash,
+                                               bool replay_hash_match,
+                                               char *line_out, size_t line_cap)
+{
+    if (!t || !cfg || !line_out || line_cap == 0u) return -1;
+    uint64_t digest = wubu_omni_tokens_rgb_config_digest(cfg);
+    double p50 = wubu_omni_tokens_rgb_telemetry_percentile(t, 0.50);
+    double p95 = wubu_omni_tokens_rgb_telemetry_percentile(t, 0.95);
+    size_t pos = 0u;
+    int rc = 0;
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          "{\"schema\":\"wubu.omni_tokens_rgb.telemetry/1\"");
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"seed\":%llu", (unsigned long long)seed);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"config_digest\":\"%016llx\"",
+                          (unsigned long long)digest);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"input_bytes\":%llu",
+                          (unsigned long long)t->input_bytes);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"token_count\":%llu",
+                          (unsigned long long)t->token_count);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos, ",\"modality_mix\":{");
+    for (int m = 0; m < WUBU_MOD_COUNT; m++) {
+        rc |= omnirgb_appendf(line_out, line_cap, &pos, "%s\"%s\":%llu",
+                              (m == 0 ? "" : ","),
+                              wubu_omni_modality_name((WuBuModalityId)m),
+                              (unsigned long long)t->modality_counts[m]);
+    }
+    rc |= omnirgb_appendf(line_out, line_cap, &pos, "}");
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"queue_delay_ms\":%.6f", t->queue_delay_ms);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"latency_p50_ms\":%.6f", p50);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"latency_p95_ms\":%.6f", p95);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"failures\":%llu",
+                          (unsigned long long)t->failures);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"boundary_norm\":%.9f", t->boundary_norm);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"replay_hash\":\"%016llx\"",
+                          (unsigned long long)replay_hash);
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"replay_hash_match\":%s",
+                          replay_hash_match ? "true" : "false");
+    rc |= omnirgb_appendf(line_out, line_cap, &pos,
+                          ",\"telemetry_fields_complete\":1.0}");
+    if (rc != 0) return -1;
+    return (int)pos;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * WUBU-0904: .wubu metadata serialization (fixed 64-byte little-endian blob)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static void omnirgb_put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t omnirgb_get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void omnirgb_put_le64(uint8_t *p, uint64_t v)
+{
+    for (uint32_t i = 0u; i < 8u; i++)
+        p[i] = (uint8_t)((v >> (8u * i)) & 0xFFu);
+}
+
+static uint64_t omnirgb_get_le64(const uint8_t *p)
+{
+    uint64_t v = 0u;
+    for (uint32_t i = 0u; i < 8u; i++)
+        v |= (uint64_t)p[i] << (8u * i);
+    return v;
+}
+
+uint32_t wubu_omni_tokens_rgb_crc32(const uint8_t *buf, size_t len)
+{
+    if (!buf) return 0u;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)buf[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+void wubu_omni_tokens_rgb_meta_default(WuBuOmniTokensRgbMeta *meta,
+                                       const WuBuOmniTokensRgbCfg *cfg,
+                                       WuBuModalityId modality,
+                                       uint64_t seed)
+{
+    if (!meta) return;
+    memset(meta, 0, sizeof(*meta));
+    WuBuOmniTokensRgbCfg local;
+    if (cfg) local = *cfg;
+    else wubu_omni_tokens_rgb_default_cfg(&local);
+    meta->magic = WUBU_OMNI_RGB_META_MAGIC;
+    meta->version = WUBU_OMNI_RGB_META_VERSION;
+    meta->format = local.format;
+    meta->modality = (uint32_t)modality;
+    meta->channels = local.channels;
+    meta->max_input_bytes = local.max_input_bytes;
+    meta->max_pixels = local.max_pixels;
+    meta->budget_tokens = local.budget_tokens;
+    meta->flags = (local.allow_partial ? 1u : 0u) |
+                  (local.strict_utf8 ? 2u : 0u) |
+                  (local.fail_on_nonfinite ? 4u : 0u);
+    meta->config_digest = wubu_omni_tokens_rgb_config_digest(&local);
+    meta->seed = seed;
+    meta->crc32 = 0u;
+    meta->allowed_modality_mask = local.allowed_modality_mask;
+}
+
+int wubu_omni_tokens_rgb_meta_serialize(const WuBuOmniTokensRgbMeta *meta,
+                                        uint8_t *out, size_t out_cap,
+                                        size_t *written)
+{
+    if (!meta || !out || out_cap < WUBU_OMNI_RGB_META_BYTES) return -1;
+    uint8_t buf[WUBU_OMNI_RGB_META_BYTES];
+    memset(buf, 0, sizeof(buf));
+    omnirgb_put_le32(buf + 0, meta->magic);
+    omnirgb_put_le32(buf + 4, meta->version);
+    omnirgb_put_le32(buf + 8, meta->format);
+    omnirgb_put_le32(buf + 12, meta->modality);
+    omnirgb_put_le32(buf + 16, meta->channels);
+    omnirgb_put_le32(buf + 20, meta->max_input_bytes);
+    omnirgb_put_le32(buf + 24, meta->max_pixels);
+    omnirgb_put_le32(buf + 28, meta->budget_tokens);
+    omnirgb_put_le32(buf + 32, meta->flags);
+    omnirgb_put_le64(buf + 36, meta->config_digest);
+    omnirgb_put_le64(buf + 44, meta->seed);
+    omnirgb_put_le32(buf + 52, meta->allowed_modality_mask);
+    omnirgb_put_le32(buf + 56, 0u);
+    uint32_t crc = wubu_omni_tokens_rgb_crc32(buf, 56u);
+    omnirgb_put_le32(buf + 56, crc);
+    omnirgb_put_le32(buf + 60, meta->crc32);
+    memcpy(out, buf, sizeof(buf));
+    if (written) *written = sizeof(buf);
+    return 0;
+}
+
+int wubu_omni_tokens_rgb_meta_deserialize(const uint8_t *buf, size_t len,
+                                          WuBuOmniTokensRgbMeta *meta,
+                                          WuBuOmniRgbErr *err_out)
+{
+    if (err_out) *err_out = WUBU_OMNI_RGB_OK;
+    if (!meta) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    memset(meta, 0, sizeof(*meta));
+    if (!buf) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_TENSOR);
+    if (len < WUBU_OMNI_RGB_META_BYTES)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TRUNCATED);
+    uint32_t magic = omnirgb_get_le32(buf + 0);
+    uint32_t version = omnirgb_get_le32(buf + 4);
+    if (magic != WUBU_OMNI_RGB_META_MAGIC || version != WUBU_OMNI_RGB_META_VERSION)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_CORRUPT_META);
+    uint32_t stored_crc = omnirgb_get_le32(buf + 56);
+    uint32_t calc_crc = wubu_omni_tokens_rgb_crc32(buf, 56u);
+    if (stored_crc != calc_crc)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_CORRUPT_META);
+    meta->magic = magic;
+    meta->version = version;
+    meta->format = omnirgb_get_le32(buf + 8);
+    meta->modality = omnirgb_get_le32(buf + 12);
+    meta->channels = omnirgb_get_le32(buf + 16);
+    meta->max_input_bytes = omnirgb_get_le32(buf + 20);
+    meta->max_pixels = omnirgb_get_le32(buf + 24);
+    meta->budget_tokens = omnirgb_get_le32(buf + 28);
+    meta->flags = omnirgb_get_le32(buf + 32);
+    meta->config_digest = omnirgb_get_le64(buf + 36);
+    meta->seed = omnirgb_get_le64(buf + 44);
+    meta->allowed_modality_mask = omnirgb_get_le32(buf + 52);
+    meta->crc32 = stored_crc;
+    return 0;
+}
+
+int wubu_omni_tokens_rgb_meta_partial_load(const uint8_t *buf, size_t len,
+                                           WuBuOmniTokensRgbCfg *cfg,
+                                           uint64_t *seed_out,
+                                           bool *loaded_out,
+                                           WuBuOmniRgbErr *err_out)
+{
+    if (err_out) *err_out = WUBU_OMNI_RGB_OK;
+    if (loaded_out) *loaded_out = false;
+    if (!cfg || !buf) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    if (len < 20u) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_TRUNCATED);
+    uint32_t magic = omnirgb_get_le32(buf + 0);
+    uint32_t version = omnirgb_get_le32(buf + 4);
+    if (magic != WUBU_OMNI_RGB_META_MAGIC || version != WUBU_OMNI_RGB_META_VERSION)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_CORRUPT_META);
+    uint32_t format = omnirgb_get_le32(buf + 8);
+    uint32_t channels = omnirgb_get_le32(buf + 16);
+    if (format != (uint32_t)WUBU_OMNI_RGB_FMT_RGB8)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_UNSUPPORTED_FORMAT);
+    if (channels != 3u)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_MISSING_CHANNEL);
+    cfg->format = format;
+    cfg->channels = channels;
+    if (len >= 32u) {
+        uint32_t mib = omnirgb_get_le32(buf + 20);
+        uint32_t mpx = omnirgb_get_le32(buf + 24);
+        uint32_t btk = omnirgb_get_le32(buf + 28);
+        if (mib == 0u || mpx == 0u || btk == 0u)
+            return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+        cfg->max_input_bytes = mib;
+        cfg->max_pixels = mpx;
+        cfg->budget_tokens = btk;
+    }
+    if (len >= 36u) {
+        uint32_t fl = omnirgb_get_le32(buf + 32);
+        cfg->allow_partial = (uint8_t)(fl & 1u);
+        cfg->strict_utf8 = (uint8_t)((fl >> 1) & 1u);
+        cfg->fail_on_nonfinite = (uint8_t)((fl >> 2) & 1u);
+    }
+    if (len >= 56u) {
+        uint32_t stored_crc = omnirgb_get_le32(buf + 56);
+        if (stored_crc != wubu_omni_tokens_rgb_crc32(buf, 56u))
+            return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_CORRUPT_META);
+        cfg->allowed_modality_mask = omnirgb_get_le32(buf + 52);
+    }
+    if (len >= 44u &&
+        omnirgb_get_le64(buf + 36) != wubu_omni_tokens_rgb_config_digest(cfg))
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_CONFIG_MISMATCH);
+    if (len >= 52u && seed_out) *seed_out = omnirgb_get_le64(buf + 44);
+    if (loaded_out) *loaded_out = true;
+    return 0;
+}
+
+int wubu_omni_tokens_rgb_meta_warm_start(const uint8_t *buf, size_t len,
+                                         WuBuOmniTokensRgbCfg *cfg,
+                                         uint64_t *seed_out,
+                                         WuBuOmniRgbErr *err_out)
+{
+    if (err_out) *err_out = WUBU_OMNI_RGB_OK;
+    if (!cfg) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    WuBuOmniTokensRgbMeta meta;
+    if (wubu_omni_tokens_rgb_meta_deserialize(buf, len, &meta, err_out) != 0)
+        return -1;
+    wubu_omni_tokens_rgb_default_cfg(cfg);
+    cfg->format = meta.format;
+    cfg->channels = meta.channels;
+    cfg->max_input_bytes = meta.max_input_bytes;
+    cfg->max_pixels = meta.max_pixels;
+    cfg->budget_tokens = meta.budget_tokens;
+    cfg->allowed_modality_mask = meta.allowed_modality_mask;
+    cfg->allow_partial = (uint8_t)(meta.flags & 1u);
+    cfg->strict_utf8 = (uint8_t)((meta.flags >> 1) & 1u);
+    cfg->fail_on_nonfinite = (uint8_t)((meta.flags >> 2) & 1u);
+    if (wubu_omni_tokens_rgb_meta_verify(&meta, cfg, err_out) != 0)
+        return -1;
+    if (seed_out) *seed_out = meta.seed;
+    return 0;
+}
+
+int wubu_omni_tokens_rgb_meta_verify(const WuBuOmniTokensRgbMeta *meta,
+                                     const WuBuOmniTokensRgbCfg *cfg,
+                                     WuBuOmniRgbErr *err_out)
+{
+    if (err_out) *err_out = WUBU_OMNI_RGB_OK;
+    if (!meta || !cfg) return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_INVALID_ARG);
+    if (meta->magic != WUBU_OMNI_RGB_META_MAGIC ||
+        meta->version != WUBU_OMNI_RGB_META_VERSION)
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_CORRUPT_META);
+    uint32_t flags = (cfg->allow_partial ? 1u : 0u) |
+                     (cfg->strict_utf8 ? 2u : 0u) |
+                     (cfg->fail_on_nonfinite ? 4u : 0u);
+    if (meta->format != cfg->format || meta->channels != cfg->channels ||
+        meta->max_input_bytes != cfg->max_input_bytes ||
+        meta->max_pixels != cfg->max_pixels ||
+        meta->budget_tokens != cfg->budget_tokens || meta->flags != flags ||
+        meta->allowed_modality_mask != cfg->allowed_modality_mask ||
+        meta->config_digest != wubu_omni_tokens_rgb_config_digest(cfg))
+        return omnirgb_fail(err_out, WUBU_OMNI_RGB_ERR_CONFIG_MISMATCH);
+    return 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
