@@ -169,6 +169,7 @@ MANIFEST = {
         "wubu_rl_curriculum.h",
         "wubu_rlvr.h",
         "wubu_space.h",
+        "wubu_sphere_layers.h",
         "wubu_tiling.h",
         "wubu_wizard_distill.h",
         "wubu_wizard_shard.h",
