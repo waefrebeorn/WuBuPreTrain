@@ -423,7 +423,8 @@ static int journal_fixture(uint64_t *out_committed, uint64_t *out_mismatches,
             uint8_t b = 0u;
             if (pread(cfd, &b, 1u, 24) == 1) {
                 b ^= 0xFFu;
-                (void)pwrite(cfd, &b, 1u, 24);
+                ssize_t wubu_tool_io_ = pwrite(cfd, &b, 1u, 24);
+                (void)wubu_tool_io_;
             }
             close(cfd);
         }

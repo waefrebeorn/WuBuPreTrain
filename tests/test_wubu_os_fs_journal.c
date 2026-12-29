@@ -174,7 +174,8 @@ static void test_config_and_gate(void)
     (void)write_file(outside, "outside", 7u);
     char escape[WUBU_OS_FS_PATH_MAX];
     join_path(escape, sizeof(escape), root, "escape_link");
-    (void)symlink(outside, escape);
+    int wubu_fsj_sym_ = symlink(outside, escape);
+    (void)wubu_fsj_sym_;
 
     uint64_t before_denies = j.stats.denied_escapes;
     CHECK(wubu_os_fs_journal_check(&j, "../outside", WUBU_OS_FS_ACCESS_READ, &perm)

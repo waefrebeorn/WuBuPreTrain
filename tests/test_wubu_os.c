@@ -358,9 +358,11 @@ static void test_kv_budget_and_crc(void)
     CHECK(fd >= 0, "open page file for corruption");
     if (fd >= 0) {
         uint8_t b = 0u;
-        (void)pread(fd, &b, 1u, 96);
+        ssize_t wubu_os_io_ = pread(fd, &b, 1u, 96);
+        (void)wubu_os_io_;
         b ^= 0xFFu;
-        (void)pwrite(fd, &b, 1u, 96);
+        wubu_os_io_ = pwrite(fd, &b, 1u, 96);
+        (void)wubu_os_io_;
         (void)close(fd);
     }
     CHECK(wubu_kvfs_pager_compact(&os.pager) == 0, "compact after corruption");

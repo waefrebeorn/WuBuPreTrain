@@ -254,8 +254,10 @@ static void test_creation_policy(const char *base)
     char link_inner[WUBU_OS_MKDIR_PATH_MAX];
     (void)join_path(link_escape, sizeof(link_escape), view, "escape_link");
     (void)join_path(link_inner, sizeof(link_inner), view, "inner_link");
-    (void)symlink(outside, link_escape);
-    (void)symlink("alpha", link_inner);
+    int wubu_mk_sym_a_ = symlink(outside, link_escape);
+    (void)wubu_mk_sym_a_;
+    int wubu_mk_sym_b_ = symlink("alpha", link_inner);
+    (void)wubu_mk_sym_b_;
 
     char leak[WUBU_OS_MKDIR_PATH_MAX];
     (void)join_path(leak, sizeof(leak), outside, "leak");

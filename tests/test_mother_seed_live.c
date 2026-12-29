@@ -301,9 +301,9 @@ static void test_live_run(const char *tmpdir)
         uint8_t *va = (uint8_t *)malloc(2048u);
         if (tr && va) {
             FILE *f = fopen(train_path, "rb");
-            if (f) { (void)fread(tr, 1u, 8192u, f); fclose(f); }
+            if (f) { size_t wubu_mseed_read_ = fread(tr, 1u, 8192u, f); (void)wubu_mseed_read_; fclose(f); }
             f = fopen(val_path, "rb");
-            if (f) { (void)fread(va, 1u, 2048u, f); fclose(f); }
+            if (f) { size_t wubu_mseed_read_ = fread(va, 1u, 2048u, f); (void)wubu_mseed_read_; fclose(f); }
             WuBuTrainConfig tc;
             memset(&tc, 0, sizeof(tc));
             tc.steps = 80;

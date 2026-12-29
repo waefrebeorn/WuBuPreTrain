@@ -196,8 +196,10 @@ static void run_sequence(const char *root, const char *journal_path,
     }
     (void)unlink(escape_link);
     (void)unlink(inside_link);
-    (void)symlink("../outside/target.txt", escape_link);
-    (void)symlink("owned.txt", inside_link);
+    int wubu_tr_sym_a_ = symlink("../outside/target.txt", escape_link);
+    (void)wubu_tr_sym_a_;
+    int wubu_tr_sym_b_ = symlink("owned.txt", inside_link);
+    (void)wubu_tr_sym_b_;
     (void)mkdir(subdir, 0700);
 
     WuBuOSTruncateCfg cfg;

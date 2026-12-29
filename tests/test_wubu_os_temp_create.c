@@ -311,7 +311,8 @@ static void test_cross_task_open_and_replacement(void)
     CHECK(rc == WUBU_OS_TEMP_OK && fd >= 0, "owner creates shared temp");
     int keep_fd = fd;
     if (fd >= 0) {
-        (void)write(fd, "owned", 5u);
+        ssize_t wubu_temp_io_ = write(fd, "owned", 5u);
+        (void)wubu_temp_io_;
     }
 
     fd = -1;

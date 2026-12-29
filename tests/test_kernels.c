@@ -1637,6 +1637,7 @@ static void test_benchmarks(void)
     const int reps_dot_l1 = 1000 / scale > 0 ? 1000 / scale : 1;
     const int reps_axpy = 8 / scale > 0 ? 8 / scale : 1;
     const int reps_hyp = 200 / scale > 0 ? 200 / scale : 1;
+    const int reps_exp = 10000 / scale > 0 ? 10000 / scale : 1;
     const int reps_q = 200 / scale > 0 ? 200 / scale : 1;
     const int reps_gemm = 4 / scale > 0 ? 4 / scale : 1;
     const int reps_act = 40 / scale > 0 ? 40 / scale : 1;
@@ -1674,7 +1675,7 @@ static void test_benchmarks(void)
                  wubu_kfused_rmsnorm_swiglu_f32(a, wgt, gat, upp, act_out, nact, 1e-5f));
     BENCH_KERNEL(BK_FASTTANH, reps_act,
                  wubu_kfast_tanh_vec_f32(a, act_out, nact));
-    BENCH_KERNEL(BK_EXP, reps_hyp, wubu_kexp_map_zero_f32(0.6f, u, o, dh));
+    BENCH_KERNEL(BK_EXP, reps_exp, wubu_kexp_map_zero_f32(0.6f, u, o, dh));
 
     printf("%-18s %10s", "kernel", "scalar_us");
     for (int ti = 1; ti < n_targets; ti++) {
