@@ -2,6 +2,7 @@
 #include "wubu_space.h"
 #include "wubu_tiling.h"
 #include "wubu_kernels.h"
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -616,7 +617,8 @@ void wubu_zclip_init(WuBuZClipState *st, double z_thresh, double alpha)
 
 double wubu_zclip_scale(WuBuZClipState *st, double gnorm)
 {
-    if (!st || !(st->z_thresh > 0.0) || !(gnorm > 0.0) || !isfinite(gnorm)) return 1.0;
+    if (!st || !isfinite(st->z_thresh) || !(st->z_thresh > 0.0) ||
+        !(gnorm > 0.0) || !isfinite(gnorm)) return 1.0;
     if (!isfinite(st->alpha) || st->alpha <= 0.0 || st->alpha >= 1.0) st->alpha = 0.97;
     if (!isfinite(st->ema_mean) || !isfinite(st->ema_var) || st->ema_var < 0.0) {
         st->ema_mean = 0.0;
@@ -707,7 +709,8 @@ double wubu_zclip_grouped_scale(WuBuZClipGrouped *st, size_t group,
                                 double grad_norm, double layer_rms, double curvature)
 {
     if (!st || !st->groups || group >= st->n_groups) return 1.0;
-    if (!(st->z_thresh > 0.0) || !(grad_norm > 0.0) || !isfinite(grad_norm)) return 1.0;
+    if (!isfinite(st->z_thresh) || !(st->z_thresh > 0.0) ||
+        !(grad_norm > 0.0) || !isfinite(grad_norm)) return 1.0;
     if (!isfinite(st->alpha) || st->alpha <= 0.0 || st->alpha >= 1.0) st->alpha = 0.97;
     if (!isfinite(st->curvature_beta) || st->curvature_beta <= 0.0 || st->curvature_beta > 1.0)
         st->curvature_beta = 0.95;
@@ -1038,7 +1041,8 @@ double wubu_cautious_mask_apply(float *update, const double *grad, size_t n)
     /* Cap scale at 4.0f to prevent amplifying tiny active subsets */
     if (!isfinite(scale) || scale > 4.0f) scale = 4.0f;
     for (size_t i = 0; i < n; i++) {
-        update[i] *= scale;
+        double scaled = (double)update[i] * (double)scale;
+        update[i] = isfinite(scaled) ? (float)scaled : 0.0f;
     }
     return (double)active / (double)n;
 }
@@ -1068,6 +1072,7 @@ void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t co
             ? (double)row_var[r] : 0.0;
         double v_new = (prev > 0.0) ? (beta2 * prev + (1.0 - beta2) * ms) : ms;
         if (!isfinite(v_new) || v_new < 0.0) v_new = 0.0;
+        if (v_new > (double)FLT_MAX) v_new = (double)FLT_MAX;
         row_var[r] = (float)v_new;
         sum_var += v_new;
     }
@@ -1079,7 +1084,8 @@ void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t co
         float scale = (r_rms > 0.0) ? (float)(global_rms / r_rms) : 1.0f;
         float *row = G + r * cols;
         for (size_t c = 0; c < cols; c++) {
-            row[c] *= scale;
+            double scaled = (double)row[c] * (double)scale;
+            row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
         }
     }
 }
@@ -1359,7 +1365,8 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
         float *row = update + r * cols;
         double ms = 0.0;
         for (size_t c = 0u; c < cols; c++) {
-            row[c] *= mask_scale;
+            double scaled = (double)row[c] * (double)mask_scale;
+            row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
             double v = (double)row[c];
             ms += v * v;
         }
@@ -1368,6 +1375,7 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
             ? (double)row_var[r] : 0.0;
         double v_new = (prev > 0.0) ? (beta2 * prev + (1.0 - beta2) * ms) : ms;
         if (!isfinite(v_new) || v_new < 0.0) v_new = 0.0;
+        if (v_new > (double)FLT_MAX) v_new = (double)FLT_MAX;
         row_var[r] = (float)v_new;
         sum_var += v_new;
     }
@@ -1385,7 +1393,8 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
         float rscale = (r_rms > 0.0) ? (float)(global_rms / r_rms) : 1.0f;
         double ms = 0.0;
         for (size_t c = 0u; c < cols; c++) {
-            row[c] *= rscale;
+            double scaled = (double)row[c] * (double)rscale;
+            row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
             double v = (double)row[c];
             ms += v * v;
         }
@@ -1397,7 +1406,10 @@ int wubu_muon_post_fused(float *update, const double *grad, float *row_var,
             } else if (rms > max_row_rms) {
                 float sc = (float)(max_row_rms / rms);
                 if (!isfinite(sc)) sc = 0.0f;
-                for (size_t c = 0u; c < cols; c++) row[c] *= sc;
+                for (size_t c = 0u; c < cols; c++) {
+                    double scaled = (double)row[c] * (double)sc;
+                    row[c] = isfinite(scaled) ? (float)scaled : 0.0f;
+                }
                 rms = max_row_rms;
                 rows_scaled++;
             }
@@ -1450,7 +1462,7 @@ int wubu_ns_gram_f64_accum(const float *A, size_t rows, size_t cols,
                 for (size_t r = 0; r < rows; r++) {
                     acc += (double)A[r * cols + i] * (double)A[r * cols + j];
                 }
-                if (!isfinite(acc)) {
+                if (!isfinite(acc) || fabs(acc) > (double)FLT_MAX) {
                     memset(out_gram, 0, cols * cols * sizeof(float));
                     return -1;
                 }
@@ -1469,7 +1481,7 @@ int wubu_ns_gram_f64_accum(const float *A, size_t rows, size_t cols,
                 for (size_t k = 0; k < cols; k++) {
                     acc += (double)ri[k] * (double)rj[k];
                 }
-                if (!isfinite(acc)) {
+                if (!isfinite(acc) || fabs(acc) > (double)FLT_MAX) {
                     memset(out_gram, 0, rows * rows * sizeof(float));
                     return -1;
                 }
