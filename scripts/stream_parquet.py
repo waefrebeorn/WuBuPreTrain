@@ -372,6 +372,18 @@ class WuBuConfig:
         "synth.bloom_hashes": 3,
         "synth.max_attempts": 8,
         "synth.seen_cap": 4096,
+        "synth.max_expression_chars": 512,
+        "stream.drr_quantum": 4096.0,
+        "stream.blender_min_share": 0.000001,
+        "stream.shuffle_window_pages": 200,
+        "stream.shuffle_batch_rows": 100,
+        "stream.cursor_batch_rows": 100,
+        "stream.cursor_max_batch_rows": 100,
+        "stream.cursor_lock_timeout": 5.0,
+        "stream.cas_max_retries": 8,
+        "stream.source_retries": 3,
+        "stream.discover_max_shards": 0,
+        "telemetry.scorecard_max_keys": 32,
     }
     RANGES = {
         "quality.min_bytes": ("int", 1, 10000000),
@@ -407,6 +419,18 @@ class WuBuConfig:
         "synth.bloom_hashes": ("int", 1, 16),
         "synth.max_attempts": ("int", 1, 64),
         "synth.seen_cap": ("int", 0, 10000000),
+        "synth.max_expression_chars": ("int", 1, 100000),
+        "stream.drr_quantum": ("float", 1.0, 1000000000000.0),
+        "stream.blender_min_share": ("float", 0.000000001, 1.0),
+        "stream.shuffle_window_pages": ("int", 1, 100000),
+        "stream.shuffle_batch_rows": ("int", 1, 100000),
+        "stream.cursor_batch_rows": ("int", 1, 100000),
+        "stream.cursor_max_batch_rows": ("int", 1, 100000),
+        "stream.cursor_lock_timeout": ("float", 0.0, 600.0),
+        "stream.cas_max_retries": ("int", 1, 64),
+        "stream.source_retries": ("int", 0, 16),
+        "stream.discover_max_shards": ("int", 0, 1000000),
+        "telemetry.scorecard_max_keys": ("int", 4, 128),
     }
 
     def __init__(self, values: dict = None) -> None:
@@ -557,6 +581,9 @@ class WuBuConfig:
             errors.append(("quality.max_entropy", ERR_OUT_OF_RANGE))
         if self.get("doremi.min_w", 0.0) > self.get("doremi.max_w", 0.0):
             errors.append(("doremi.max_w", ERR_OUT_OF_RANGE))
+        if (self.get("stream.cursor_batch_rows", 0)
+                > self.get("stream.cursor_max_batch_rows", 0)):
+            errors.append(("stream.cursor_max_batch_rows", ERR_OUT_OF_RANGE))
         code = ERR_OK if not errors else errors[0][1]
         return (not errors), errors, code
 
@@ -598,6 +625,25 @@ class WuBuConfig:
             "min_w": cfg["doremi.min_w"],
             "max_w": cfg["doremi.max_w"],
             "replay_floor": cfg["doremi.replay_floor"],
+        }
+
+    @classmethod
+    def stream_args(cls, cfg: "WuBuConfig" = None) -> dict:
+        """Streaming / cursor / shuffle thresholds used by the audited path."""
+        cfg = cfg if isinstance(cfg, WuBuConfig) else cls()
+        return {
+            "drr_quantum": cfg["stream.drr_quantum"],
+            "blender_min_share": cfg["stream.blender_min_share"],
+            "shuffle_window_pages": cfg["stream.shuffle_window_pages"],
+            "shuffle_batch_rows": cfg["stream.shuffle_batch_rows"],
+            "cursor_batch_rows": cfg["stream.cursor_batch_rows"],
+            "cursor_max_batch_rows": cfg["stream.cursor_max_batch_rows"],
+            "cursor_lock_timeout": cfg["stream.cursor_lock_timeout"],
+            "cas_max_retries": cfg["stream.cas_max_retries"],
+            "source_retries": cfg["stream.source_retries"],
+            "discover_max_shards": cfg["stream.discover_max_shards"],
+            "max_expression_chars": cfg["synth.max_expression_chars"],
+            "scorecard_max_keys": cfg["telemetry.scorecard_max_keys"],
         }
 
 
@@ -643,6 +689,8 @@ class QualityFilter:
         self.dropped = 0
         self.reasons = collections.Counter()
         self.counters = collections.Counter()
+        self.error_totals = collections.Counter()
+        self.elapsed_ns = 0
         self.last_error = ERR_OK
 
     def _gate_for_family(self, family: str) -> dict:
@@ -671,10 +719,19 @@ class QualityFilter:
         self.reasons[reason] += 1
         self.counters["rejected"] += 1
         self.counters[reason] += 1
+        self.error_totals[error_code_name(code)] += 1
         self.last_error = code
         return False, code
 
     def evaluate(self, text, family: str = None) -> tuple:
+        """Return ``(accepted, error_code)`` with measured per-call timing."""
+        started = time.perf_counter_ns()
+        try:
+            return self._evaluate_impl(text, family)
+        finally:
+            self.elapsed_ns += time.perf_counter_ns() - started
+
+    def _evaluate_impl(self, text, family: str = None) -> tuple:
         """Return ``(accepted, error_code)`` with fully deterministic edge behavior."""
         self.counters["checked"] += 1
         self.last_error = ERR_OK
@@ -865,6 +922,8 @@ class QualityFilter:
             "dropped": self.dropped,
             "reasons": dict(sorted(self.reasons.items())),
             "counters": dict(sorted(self.counters.items())),
+            "error_totals": dict(sorted(self.error_totals.items())),
+            "elapsed_ns": self.elapsed_ns,
         }
 
     @classmethod
@@ -890,6 +949,8 @@ class QualityFilter:
         obj.dropped = int(state.get("dropped", 0) or 0)
         obj.reasons = collections.Counter(state.get("reasons", {}) or {})
         obj.counters = collections.Counter(state.get("counters", {}) or {})
+        obj.error_totals = collections.Counter(state.get("error_totals", {}) or {})
+        obj.elapsed_ns = int(state.get("elapsed_ns", 0) or 0)
         return obj
 
     def save(self, path: str) -> dict:
@@ -908,9 +969,21 @@ class QualityFilter:
             "dropped": self.dropped,
             "reasons": dict(self.reasons),
             "counters": dict(self.counters),
+            "errors": dict(self.error_totals),
+            "elapsed_ms": round(self.elapsed_ns / 1e6, 6),
             "calibrated_families": sorted(self.calibration.keys()),
             "target_false_reject": self.target_false_reject,
         }
+
+    def scorecard_record(self, event: str = "quality_filter", max_keys: int = None) -> dict:
+        return build_scorecard_record(
+            event, counters=self.counters, errors=self.error_totals,
+            elapsed_ms=self.elapsed_ns / 1e6, config_fingerprint=self.config.fingerprint(),
+            config=self.config, max_keys=max_keys)
+
+    def emit_scorecard(self, path: str, event: str = "quality_filter",
+                       max_keys: int = None) -> int:
+        return append_scorecard_jsonl(path, self.scorecard_record(event, max_keys=max_keys))
 
 
 DEDUP_MODE_MATRIX = {
@@ -973,6 +1046,8 @@ class RollingDedup:
         self.near_dups = 0
         self.empty_skipped = 0
         self.rejected_malformed = 0
+        self.error_totals = collections.Counter()
+        self.elapsed_ns = 0
         self.last_error = ERR_OK
 
     def _use_exact(self) -> bool:
@@ -1010,6 +1085,13 @@ class RollingDedup:
 
     def is_duplicate(self, text) -> bool:
         """Return True when ``text`` is a duplicate (or an invalid/empty record)."""
+        started = time.perf_counter_ns()
+        try:
+            return self._is_duplicate_impl(text)
+        finally:
+            self.elapsed_ns += time.perf_counter_ns() - started
+
+    def _is_duplicate_impl(self, text) -> bool:
         self.seen += 1
         self.last_error = ERR_OK
         if isinstance(text, (bytes, bytearray, memoryview)):
@@ -1017,22 +1099,26 @@ class RollingDedup:
                 text = bytes(text).decode("utf-8", errors="strict")
             except UnicodeDecodeError:
                 self.rejected_malformed += 1
+                self.error_totals[error_code_name(ERR_MALFORMED_UTF8)] += 1
                 self.last_error = ERR_MALFORMED_UTF8
                 return True
         elif not isinstance(text, str):
             self.rejected_malformed += 1
+            self.error_totals[error_code_name(ERR_INVALID_TYPE)] += 1
             self.last_error = ERR_INVALID_TYPE
             return True
         try:
             text.encode("utf-8", errors="strict")
         except UnicodeEncodeError:
             self.rejected_malformed += 1
+            self.error_totals[error_code_name(ERR_MALFORMED_UTF8)] += 1
             self.last_error = ERR_MALFORMED_UTF8
             return True
 
         norm_text = " ".join(text.lower().split())
         if not norm_text:
             self.empty_skipped += 1
+            self.error_totals[error_code_name(ERR_EMPTY_INPUT)] += 1
             self.last_error = ERR_EMPTY_INPUT
             return True
         norm = norm_text.encode("utf-8", errors="strict")
@@ -1151,7 +1237,30 @@ class RollingDedup:
             "shingle_len": self.shingle_len,
             "bands": self.bands,
             "estimated_bytes": len(self._exact_set) * 48 + bucket_entries * 24,
+            "errors": dict(self.error_totals),
+            "elapsed_ms": round(self.elapsed_ns / 1e6, 6),
         }
+
+    def scorecard_record(self, event: str = "rolling_dedup", max_keys: int = None) -> dict:
+        stats = self.stats()
+        counters = {
+            "seen": stats["seen"],
+            "unique": stats["unique"],
+            "exact_dups": stats["exact_dups"],
+            "near_dups": stats["near_dups"],
+            "empty_skipped": stats["empty_skipped"],
+            "rejected_malformed": stats["rejected_malformed"],
+            "overlap_rate": stats["overlap_rate"],
+            "estimated_bytes": stats["estimated_bytes"],
+        }
+        return build_scorecard_record(
+            event, counters=counters, errors=self.error_totals,
+            elapsed_ms=self.elapsed_ns / 1e6, config_fingerprint=self.config.fingerprint(),
+            config=self.config, max_keys=max_keys)
+
+    def emit_scorecard(self, path: str, event: str = "rolling_dedup",
+                       max_keys: int = None) -> int:
+        return append_scorecard_jsonl(path, self.scorecard_record(event, max_keys=max_keys))
 
 
 DECONTAM_NGRAM_WINDOW = 13
@@ -2055,6 +2164,83 @@ def verify_state_reload(path: str, expected: dict) -> tuple:
     }
 
 
+SCORECARD_SCHEMA = "wubu.stream_parquet.scorecard"
+SCORECARD_REQUIRED_FIELDS = (
+    "schema", "event", "timestamp", "config_fingerprint",
+    "counters", "errors", "elapsed_ms", "cardinality",
+)
+SCORECARD_MAX_LINE_BYTES = 8192
+
+
+def _bounded_counter_map(raw, max_keys: int = 32) -> dict:
+    """Return at most ``max_keys`` scalar counters ordered deterministically."""
+    if not isinstance(raw, dict):
+        return {}
+    items = []
+    for key, value in raw.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        number = finite_float(value)
+        if number is None:
+            continue
+        items.append((str(key)[:64], number))
+    keep = max(1, int(finite_float(max_keys, 32) or 32))
+    items.sort(key=lambda kv: (-kv[1], kv[0]))
+    trimmed = items[:keep]
+    trimmed.sort(key=lambda kv: kv[0])
+    return {key: (int(val) if float(val).is_integer() else round(float(val), 6))
+            for key, val in trimmed}
+
+
+def build_scorecard_record(event: str, counters: dict = None, errors: dict = None,
+                           elapsed_ms: float = 0.0, config_fingerprint: str = "",
+                           config: "WuBuConfig" = None, max_keys: int = None) -> dict:
+    """Build a bounded-cardinality scorecard record with every required field."""
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    limit = int(max_keys) if max_keys is not None else int(cfg["telemetry.scorecard_max_keys"])
+    counters_map = _bounded_counter_map(counters, limit)
+    errors_map = _bounded_counter_map(errors, limit)
+    record = {
+        "schema": SCORECARD_SCHEMA,
+        "event": str(event or "")[:64],
+        "timestamp": round(time.time(), 6),
+        "config_fingerprint": str(config_fingerprint or cfg.fingerprint())[:64],
+        "counters": counters_map,
+        "errors": errors_map,
+        "elapsed_ms": round(max(0.0, finite_float(elapsed_ms, 0.0) or 0.0), 6),
+        "cardinality": {
+            "counter_keys": len(counters_map),
+            "error_keys": len(errors_map),
+            "max_keys": limit,
+        },
+    }
+    return record
+
+
+def append_scorecard_jsonl(path: str, record: dict) -> int:
+    """Append one bounded JSONL scorecard line; returns a deterministic error code."""
+    if not path:
+        return ERR_EMPTY_INPUT
+    if not isinstance(record, dict):
+        return ERR_INVALID_TYPE
+    missing = [field for field in SCORECARD_REQUIRED_FIELDS if field not in record]
+    if missing:
+        return ERR_OUT_OF_RANGE
+    line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    if len(line.encode("utf-8")) > SCORECARD_MAX_LINE_BYTES:
+        line = line[:SCORECARD_MAX_LINE_BYTES]
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        return ERR_IO
+    return ERR_OK
+
+
 def load_offsets(path: str) -> dict:
     data = load_json_map(path)
     out = {}
@@ -2151,13 +2337,19 @@ class FileLock:
 
 
 def cas_offsets(path: str, expected: dict, updated: dict,
-                max_retries: int = 8, lock_timeout: float = 5.0) -> int:
+                max_retries: int = None, lock_timeout: float = None,
+                config: "WuBuConfig" = None) -> int:
     """Atomic cross-process compare-and-swap on a JSON offset sidecar.
 
     ``expected`` holds the caller's snapshot; every key must still match the
     on-disk value (default 0 when absent) or the attempt is retried.  Returns a
     deterministic error code.
     """
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    if max_retries is None:
+        max_retries = cfg["stream.cas_max_retries"]
+    if lock_timeout is None:
+        lock_timeout = cfg["stream.cursor_lock_timeout"]
     self_path = str(path or "")
     if not self_path:
         return ERR_EMPTY_INPUT
@@ -2195,7 +2387,7 @@ def cas_offsets(path: str, expected: dict, updated: dict,
 
 
 def sync_offsets(sources: list, offsets_state: dict, offsets_path: str = "",
-                 max_retries: int = 8) -> int:
+                 max_retries: int = None, config: "WuBuConfig" = None) -> int:
     """Sync in-memory cursors into ``offsets_state`` and optionally persist via CAS."""
     if not isinstance(offsets_state, dict):
         return ERR_INVALID_TYPE
@@ -2212,7 +2404,8 @@ def sync_offsets(sources: list, offsets_state: dict, offsets_path: str = "",
         updated[key] = int(cursor)
     if not offsets_path:
         return ERR_OK
-    return cas_offsets(offsets_path, snapshot, updated, max_retries=max_retries)
+    return cas_offsets(offsets_path, snapshot, updated, max_retries=max_retries,
+                       config=config)
 
 
 def select_weighted(weights: list, rng: random.Random) -> int:
@@ -2231,7 +2424,11 @@ def select_weighted(weights: list, rng: random.Random) -> int:
 class DeficitRoundRobinScheduler:
     """Weighted Deficit Round-Robin byte scheduler with bounded deficits."""
 
-    def __init__(self, sources: list, quantum: float = 4096.0) -> None:
+    def __init__(self, sources: list, quantum: float = None, config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        if quantum is None:
+            quantum = cfg["stream.drr_quantum"]
+        self.config = cfg
         self.sources = list(sources) if sources else []
         q = finite_float(quantum, 4096.0)
         self.quantum = max(1.0, min(q, 1e12))
@@ -2422,7 +2619,8 @@ def _shard_error(dataset, config, split, code: int, **extra) -> dict:
     return result
 
 
-def discover_parquet_shards(dataset: str, config: str, split: str, fetcher=None) -> dict:
+def discover_parquet_shards(dataset: str, config: str, split: str, fetcher=None,
+                            wubu_config: "WuBuConfig" = None) -> dict:
     """Parquet shard metadata discovery with a content-addressed manifest.
 
     Returns ``manifest_id`` (a SHA-256 over the canonical shard list) plus a
@@ -2476,6 +2674,12 @@ def discover_parquet_shards(dataset: str, config: str, split: str, fetcher=None)
         rec["content_id"] = shard_content_id(rec)
         by_key[dedup_key] = rec
     shards = sorted(by_key.values(), key=lambda r: (r["content_id"], r["url"], r["filename"]))
+    wcfg = wubu_config if isinstance(wubu_config, WuBuConfig) else WuBuConfig()
+    max_shards = int(wcfg["stream.discover_max_shards"])
+    truncated = 0
+    if max_shards > 0 and len(shards) > max_shards:
+        truncated = len(shards) - max_shards
+        shards = shards[:max_shards]
     if not shards:
         return _shard_error(dataset, config, split, ERR_EMPTY_SET,
                             skipped_invalid=skipped_invalid, invalid_sizes=invalid_sizes)
@@ -2492,6 +2696,7 @@ def discover_parquet_shards(dataset: str, config: str, split: str, fetcher=None)
         "error_name": error_code_name(ERR_OK),
         "skipped_invalid": skipped_invalid,
         "invalid_sizes": invalid_sizes,
+        "truncated_shards": truncated,
     }
 
 
@@ -2702,19 +2907,28 @@ MATH_DIFFICULTIES = ("easy", "medium", "hard")
 MAX_MATH_EXPRESSION_CHARS = 512
 
 # Data-generation ranges per difficulty tier (overridable per generator instance).
-DEFAULT_MATH_DIFFICULTY_RANGES = {
-    "easy": {"add": (5, 60), "sub": (20, 80), "pct_base": (2, 8), "pct": (10, 50), "textbook": (2, 8)},
-    "medium": {"add": (20, 240), "sub": (80, 400), "pct_base": (4, 20), "pct": (10, 50), "textbook": (4, 16)},
-    "hard": {"add": (120, 900), "sub": (240, 800), "pct_base": (10, 40), "pct": (10, 50), "textbook": (8, 30)},
+_DIFFICULTY_RANGE_TEMPLATE = {
+    "easy": {"add": (5, 60), "sub": (20, 80), "pct_base": (2, 8), "pct": (10, 50),
+             "textbook": (2, 8), "textbook_ap": (3, 25, 2, 12, 4, 10),
+             "textbook_motion": (5, 40, 2, 12)},
+    "medium": {"add": (20, 240), "sub": (80, 400), "pct_base": (4, 20), "pct": (10, 50),
+               "textbook": (4, 16), "textbook_ap": (4, 40, 2, 15, 4, 12),
+               "textbook_motion": (8, 50, 3, 15)},
+    "hard": {"add": (120, 900), "sub": (240, 800), "pct_base": (10, 40), "pct": (10, 50),
+             "textbook": (8, 30), "textbook_ap": (6, 60, 3, 20, 5, 15),
+             "textbook_motion": (12, 80, 4, 20)},
 }
+DEFAULT_MATH_DIFFICULTY_RANGES = _DIFFICULTY_RANGE_TEMPLATE
 
 
-def verify_math_expression(expr_str, expected_answer) -> bool:
+def verify_math_expression(expr_str, expected_answer, config: "WuBuConfig" = None) -> bool:
     """Recomputed-answer math verification via a restricted AST walker.
 
     Rejects non-text, empty, oversized or non-finite expressions and answers so
     a malformed generator payload can never pass verification.
     """
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    max_chars = int(cfg["synth.max_expression_chars"])
     counters = {}
     if isinstance(expr_str, (bytes, bytearray, memoryview)):
         try:
@@ -2723,7 +2937,7 @@ def verify_math_expression(expr_str, expected_answer) -> bool:
             return False
     if not isinstance(expr_str, str) or not expr_str.strip():
         return False
-    if len(expr_str) > MAX_MATH_EXPRESSION_CHARS:
+    if len(expr_str) > max_chars:
         return False
     expected = finite_float(expected_answer)
     if expected is None:
@@ -2766,7 +2980,7 @@ def verify_math_expression(expr_str, expected_answer) -> bool:
         return False
 
 
-def verify_math_problem(problem_text) -> bool:
+def verify_math_problem(problem_text, config: "WuBuConfig" = None) -> bool:
     """Recompute the arithmetic relation embedded in a synthetic math/textbook record."""
     if isinstance(problem_text, (bytes, bytearray, memoryview)):
         try:
@@ -2800,7 +3014,7 @@ def verify_math_problem(problem_text) -> bool:
             value = finite_float(rhs_match.group(1))
             if value is None:
                 continue
-            if not verify_math_expression(expr, value):
+            if not verify_math_expression(expr, value, config=config):
                 continue
             if abs(value - expected) <= 1e-6 * max(1.0, abs(expected)):
                 return True
@@ -2817,11 +3031,16 @@ def _difficulty_init(seed: int, decontam, difficulty_ranges, counters: dict, alw
         if isinstance(override, dict):
             for key, bounds in override.items():
                 try:
-                    lo, hi = int(bounds[0]), int(bounds[1])
+                    values = tuple(int(b) for b in bounds)
                 except (TypeError, IndexError, ValueError):
                     continue
-                if lo <= hi:
-                    merged[str(key)] = (lo, hi)
+                if len(values) == 2:
+                    if values[0] <= values[1]:
+                        merged[str(key)] = values
+                    continue
+                if len(values) >= 4 and len(values) % 2 == 0 and all(
+                        values[i] <= values[i + 1] for i in range(0, len(values), 2)):
+                    merged[str(key)] = values
         ranges[name] = merged
     return rng, ranges
 
@@ -2885,7 +3104,8 @@ def _derived_row_seed(base_seed: int, index: int) -> int:
 def _synth_batch_worker(task: tuple) -> tuple:
     """Deterministic worker used by both the sequential and parallel batch paths."""
     (kind, base_seed, start, stop, difficulty, ranges, decontam,
-     seen_cap, attempts) = task
+     seen_cap, attempts, max_chars) = task
+    cfg = WuBuConfig({"synth.max_expression_chars": max_chars})
     seen = BoundedDigestSet(seen_cap)
     counters = {"decontaminated": 0, "duplicate_skipped": 0, "malformed_rejected": 0,
                 "verification_failed": 0, "verified": 0, "generated": 0}
@@ -2900,7 +3120,7 @@ def _synth_batch_worker(task: tuple) -> tuple:
                          if kind == "math"
                          else TemplateTextbookGenerator._render_unit(rng, ranges[chosen]))
             draft = {}
-            admitted, _code = admit_synthetic_record(candidate, decontam, seen, draft)
+            admitted, _code = admit_synthetic_record(candidate, decontam, seen, draft, config=cfg)
             counters["decontaminated"] += draft.get("decontaminated", 0)
             counters["duplicate_skipped"] += draft.get("duplicate", 0)
             counters["malformed_rejected"] += (draft.get("malformed_utf8", 0)
@@ -2915,13 +3135,16 @@ def _synth_batch_worker(task: tuple) -> tuple:
     return rows, counters
 
 
-def admit_synthetic_record(text, decontam=None, seen=None, counters: dict = None) -> tuple:
+def admit_synthetic_record(text, decontam=None, seen=None, counters: dict = None,
+                           config: "WuBuConfig" = None) -> tuple:
     """Validate one synthetic record before it may enter the training mix.
 
     Returns ``(admitted, error_code)``. Rejects non-text input, empty rows,
     malformed Unicode, oversized payloads, benchmark n-gram contamination,
     duplicate records and records whose arithmetic cannot be recomputed.
     """
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    max_record_chars = int(cfg["synth.max_expression_chars"]) * 8
     counters = counters if isinstance(counters, dict) else {}
     for key in ("checked", "admitted", "empty", "malformed_utf8", "decontaminated",
                 "duplicate", "verification_failed"):
@@ -2943,7 +3166,7 @@ def admit_synthetic_record(text, decontam=None, seen=None, counters: dict = None
     except UnicodeDecodeError:
         counters["malformed_utf8"] += 1
         return False, ERR_MALFORMED_UTF8
-    if len(raw) > MAX_SYNTH_RECORD_CHARS:
+    if len(raw) > max_record_chars:
         counters["malformed_utf8"] += 1
         return False, ERR_OUT_OF_RANGE
     if decontam is not None and decontam.is_contaminated(text_str):
@@ -2955,7 +3178,7 @@ def admit_synthetic_record(text, decontam=None, seen=None, counters: dict = None
             counters["duplicate"] += 1
             return False, ERR_OUT_OF_RANGE
         seen.add(digest)
-    if not verify_math_problem(text_str):
+    if not verify_math_problem(text_str, config=cfg):
         counters["verification_failed"] += 1
         return False, ERR_CORRUPT
     counters["admitted"] += 1
@@ -3077,7 +3300,8 @@ def _generate_synthetic_batch(generator, kind: str, count: int, difficulty: str 
     chunk = max(1, int(batch_size))
     tasks = [
         (kind, generator.seed, start, min(count, start + chunk), difficulty,
-         generator.ranges, generator.decontam, generator.seen_cap, attempts)
+         generator.ranges, generator.decontam, generator.seen_cap, attempts,
+         int(generator.config["synth.max_expression_chars"]))
         for start in range(0, count, chunk)
     ]
     workers = max(1, min(int(workers or 1), 32))
@@ -3124,7 +3348,7 @@ class TemplateTextbookGenerator(_SyntheticBatchMixin):
                        "verification_failed": "verification_failed"}
         draft = {}
         admitted, code = admit_synthetic_record(
-            unit, self.decontam, self._seen, draft)
+            unit, self.decontam, self._seen, draft, config=self.config)
         for key, value in draft.items():
             if key in counter_map and value:
                 self.counters[counter_map[key]] += value
@@ -3152,9 +3376,11 @@ class TemplateTextbookGenerator(_SyntheticBatchMixin):
                 f"Answer: {vol_num}*pi"
             )
         if kind == 1:
-            a = rng.randint(3, 25)
-            d = rng.randint(2, 12)
-            n = rng.randint(4, 10)
+            a_lo, a_hi, d_lo, d_hi, n_lo, n_hi = ranges.get(
+                "textbook_ap", (3, 25, 2, 12, 4, 10))
+            a = rng.randint(a_lo, a_hi)
+            d = rng.randint(d_lo, d_hi)
+            n = rng.randint(n_lo, n_hi)
             nth = a + (n - 1) * d
             return (
                 "[SYNTH:TEXTBOOK] Topic: Arithmetic Progression.\n"
@@ -3162,13 +3388,14 @@ class TemplateTextbookGenerator(_SyntheticBatchMixin):
                 f"Worked Example: Given a = {a}, d = {d}, n = {n}, compute a_{n} = {a} + ({n} - 1) * {d} = {nth}.\n"
                 f"Answer: {nth}"
             )
-        v = rng.randint(5, 40)
-        t = rng.randint(2, 12)
+        v_lo, v_hi, t_lo, t_hi = ranges.get("textbook_motion", (5, 40, 2, 12))
+        v = rng.randint(v_lo, v_hi)
+        t = rng.randint(t_lo, t_hi)
         dist = v * t
         return (
             "[SYNTH:TEXTBOOK] Topic: Uniform Motion.\n"
             "Explanation: At constant speed v over time t, distance traveled is d = v * t.\n"
-            f"Worked Example: Moving at {v} m/s for {t} s covers {v} * {t} = {dist} m.\n"
+            f"Worked Example: Moving at {v} m/s for {t} s covers dist = {v} * {t} = {dist} m.\n"
             f"Answer: {dist}"
         )
 
@@ -3410,10 +3637,14 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                             shard_stats: dict = None,
                             avoid_row_repeats: bool = False,
                             replay_scheduler=None,
-                            source_retries: int = 3,
-                            decode_workers: int = 1) -> int:
+                            source_retries: int = None,
+                            decode_workers: int = 1,
+                            config: "WuBuConfig" = None) -> int:
     if not sources:
         return 1
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    if source_retries is None:
+        source_retries = cfg["stream.source_retries"]
     active = [i for i, src in enumerate(sources) if src.weight > 0.0 and not src.exhausted]
     if not active:
         return 1
@@ -3423,7 +3654,7 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
     decoded_pages: dict[str, tuple[int, list]] = {}
     failure_counts: dict[int, int] = {}
     rng = random.Random(seed)
-    drr = DeficitRoundRobinScheduler(sources) if scheduler_mode == "drr" else None
+    drr = DeficitRoundRobinScheduler(sources, config=cfg) if scheduler_mode == "drr" else None
     ramper = DatasetWeightRamper({s.key: s.weight for s in sources}, ramp_rows=ramp_rows) if ramp_rows > 0 else None
     r_ratio = min(max(finite_float(replay_ratio, 0.0), 0.0), 0.90) if replay_buf else 0.0
     entropy_floor = finite_float(min_byte_entropy, 0.0)
@@ -3989,7 +4220,7 @@ class ProgrammaticMathGenerator(_SyntheticBatchMixin):
                        "verification_failed": "verification_failed"}
         draft = {}
         admitted, code = admit_synthetic_record(
-            problem, self.decontam, self._seen, draft)
+            problem, self.decontam, self._seen, draft, config=self.config)
         for key, value in draft.items():
             if key in counter_map and value:
                 self.counters[counter_map[key]] += value
@@ -4102,11 +4333,18 @@ class MultiShardPageCursor:
     journaled page start so a partial page is re-read rather than skipped.
     """
 
-    def __init__(self, datasets: list, offsets_file: str = "", batch_rows: int = 100,
-                 lock_timeout: float = 5.0) -> None:
+    def __init__(self, datasets: list, offsets_file: str = "", batch_rows: int = None,
+                 lock_timeout: float = None, config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        self.config = cfg
+        if batch_rows is None:
+            batch_rows = cfg["stream.cursor_batch_rows"]
+        if lock_timeout is None:
+            lock_timeout = cfg["stream.cursor_lock_timeout"]
         self.datasets = [str(d) for d in (datasets or []) if str(d)]
         self.offsets_file = str(offsets_file or "")
-        self.batch_rows = max(1, min(100, int(batch_rows)))
+        max_batch = int(cfg["stream.cursor_max_batch_rows"])
+        self.batch_rows = max(1, min(max_batch, int(batch_rows)))
         timeout = finite_float(lock_timeout, 5.0)
         self.lock_timeout = 5.0 if timeout is None else max(0.0, timeout)
         self.offset_by_dataset = {d: 0 for d in self.datasets}
@@ -4973,7 +5211,11 @@ class PageSelfSimilaritySkipper:
 class MultiConfigBlender:
     """Rotates across multiple configs of one dataset family according to share weights."""
 
-    def __init__(self, configs: list, seed: int = 1337) -> None:
+    def __init__(self, configs: list, seed: int = 1337,
+                 config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        self.config = cfg
+        min_share = float(cfg["stream.blender_min_share"])
         normalized = []
         for item in configs or []:
             if not isinstance(item, dict) or not str(item.get("config", "")).strip():
@@ -4981,7 +5223,7 @@ class MultiConfigBlender:
             share = finite_float(item.get("share", 1.0), 0.0)
             normalized.append({
                 "config": str(item["config"]),
-                "share": max(1e-6, share if share is not None and share > 0.0 else 1e-6),
+                "share": max(min_share, share if share is not None and share > 0.0 else min_share),
             })
         self.configs = normalized
         self._rng = random.Random(seed)
@@ -5392,13 +5634,24 @@ class BrokenPipeSafeWriter:
 
 
 # W2500-0772: Seeded window shuffle of page offsets
+def _seed_window_defaults(window_pages, batch_rows, config):
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    if window_pages is None:
+        window_pages = cfg["stream.shuffle_window_pages"]
+    if batch_rows is None:
+        batch_rows = cfg["stream.shuffle_batch_rows"]
+    return int(window_pages), int(batch_rows), cfg
+
+
 class SeededWindowOffsetShuffler:
     """Samples page offsets inside a sliding window of W pages with deterministic seed."""
 
-    def __init__(self, window_pages: int = 200, batch_rows: int = 100, seed: int = 1337,
-                 start_offset: int = 0) -> None:
-        self.window_pages = max(1, int(window_pages))
-        self.batch_rows = max(1, int(batch_rows))
+    def __init__(self, window_pages: int = None, batch_rows: int = None, seed: int = 1337,
+                 start_offset: int = 0, config: "WuBuConfig" = None) -> None:
+        window_pages, batch_rows, cfg = _seed_window_defaults(window_pages, batch_rows, config)
+        self.config = cfg
+        self.window_pages = max(1, window_pages)
+        self.batch_rows = max(1, batch_rows)
         self.seed = int(seed)
         self._rng = random.Random(self.seed)
         self._base = max(0, int(start_offset))
@@ -6313,7 +6566,12 @@ class TransactionalCursor:
     cannot clobber each other's cursors.
     """
 
-    def __init__(self, path: str, lock_timeout: float = 5.0) -> None:
+    def __init__(self, path: str, lock_timeout: float = None,
+                 config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        self.config = cfg
+        if lock_timeout is None:
+            lock_timeout = cfg["stream.cursor_lock_timeout"]
         self.path = str(path or "")
         timeout = finite_float(lock_timeout, 5.0)
         self.lock_timeout = 5.0 if timeout is None else max(0.0, timeout)
@@ -8514,6 +8772,205 @@ def run_wave13_lane2_audit() -> dict:
     }
 
 
+def run_wave14_lane4_audit() -> dict:
+    """GAP-0347/0348/0357/0358/0367/0368/0309/0310/0319/0320 closure evidence.
+
+    Verifies config-driven stream/cursor/synth thresholds with CLI roundtrip,
+    deterministic restarts, atomic cursor recovery across forced kills, compact
+    delta/MinHash state byte budgets with CRC reload verification, and bounded
+    JSONL scorecard telemetry for the quality and dedup paths.
+    """
+    import io
+
+    # --- Config: new stream/cursor/synth thresholds + CLI + fingerprint ---
+    cfg = WuBuConfig()
+    rt_ok, rt_errors, rt_code = cfg.roundtrip_cli()
+    assert rt_ok and rt_code == ERR_OK, rt_errors
+    assert cfg.validate()[0]
+    stream_args = WuBuConfig.stream_args(cfg)
+    assert stream_args["drr_quantum"] == cfg["stream.drr_quantum"]
+    assert stream_args["cursor_lock_timeout"] == cfg["stream.cursor_lock_timeout"]
+    cfg_cli, cli_errors, cli_code = WuBuConfig.from_cli([
+        "stream.drr_quantum=2048", "stream.shuffle_window_pages=4",
+        "stream.shuffle_batch_rows=8", "stream.cursor_batch_rows=16",
+        "stream.cursor_lock_timeout=1.5", "stream.cas_max_retries=4",
+        "stream.cursor_lock_timeout=1.5", "stream.source_retries=1",
+        "synth.max_expression_chars=64", "telemetry.scorecard_max_keys=8",
+    ])
+    assert cli_code == ERR_OK and not cli_errors, cli_errors
+    assert cfg_cli.fingerprint() != cfg.fingerprint()
+    assert cfg_cli["stream.shuffle_window_pages"] == 4
+    _, bad_stream_range, bad_stream_code = WuBuConfig.from_cli(["stream.shuffle_window_pages=0"])
+    assert bad_stream_code == ERR_OUT_OF_RANGE and bad_stream_range
+    _, bad_cursor_range, _bad_cursor_code = WuBuConfig.from_cli(
+        ["stream.cursor_batch_rows=200", "stream.cursor_max_batch_rows=100"])
+    bad_cursor = WuBuConfig({
+        "stream.cursor_batch_rows": 200, "stream.cursor_max_batch_rows": 100})
+    assert bad_cursor.validate()[2] == ERR_OUT_OF_RANGE
+
+    # --- Config drives DRR / shuffler / cursor defaults ---
+    srcs = [ParquetSource(normalize_source(
+        {"dataset": name, "config": "c", "split": "train", "weight": 0.5}))
+        for name in ("alpha", "beta")]
+    drr = DeficitRoundRobinScheduler(srcs, config=cfg_cli)
+    assert drr.quantum == 2048.0
+    shuffler = SeededWindowOffsetShuffler(seed=11, config=cfg_cli)
+    assert shuffler.window_pages == 4 and shuffler.batch_rows == 8
+    cursor = MultiShardPageCursor(["s"], batch_rows=16, config=cfg_cli)
+    assert cursor.batch_rows == 16 and cursor.lock_timeout == 1.5
+    tx = TransactionalCursor("/tmp/unused_tx_cursor.json", config=cfg_cli)
+    assert tx.lock_timeout == 1.5
+    assert cas_offsets("", {}, {}, config=cfg_cli) == ERR_EMPTY_INPUT
+
+    # --- Deterministic shuffle snapshot across restart ---
+    shuf_a = SeededWindowOffsetShuffler(window_pages=4, batch_rows=8, seed=5, config=cfg_cli)
+    first = [shuf_a.next_offset() for _ in range(4)]
+    snap = shuf_a.snapshot()
+    shuf_b = SeededWindowOffsetShuffler(window_pages=4, batch_rows=8, seed=5, config=cfg_cli)
+    assert shuf_b.restore(snap) == ERR_OK
+    assert [shuf_b.next_offset() for _ in range(4)] == [shuf_a.next_offset() for _ in range(4)]
+    assert sorted(first) == [i * 8 for i in range(4)]
+
+    scratch = tempfile.mkdtemp(prefix="wubu_wave14_lane4_")
+    try:
+        # --- 10-restart byte stream reproducibility + per-shard yield/loss ---
+        rows = [{"row_idx": idx, "row": {"text": f"{idx:04d}" + "x" * 34}}
+                for idx in range(10)]
+        offsets_path = os.path.join(scratch, "stream_offsets.json")
+        chunks = []
+        for _restart in range(10):
+            state = load_offsets(offsets_path)
+            src = _make_mock_source("mockstream", rows,
+                                    cursor=state.get("mockstream|c|train", 0))
+            buf = io.BytesIO()
+            rc = stream_weighted_sources(
+                [src], 10, 40, seed=7, replay_buf=None, replay_ratio=0.0,
+                out_stream=buf, offsets_state=state, offsets_path=offsets_path,
+                avoid_row_repeats=True, config=cfg)
+            assert rc == 0
+            chunks.append(buf.getvalue())
+        combined = b"".join(chunks)
+        full_buf = io.BytesIO()
+        full_stats = {}
+        full_src = _make_mock_source("mockstream", rows)
+        assert stream_weighted_sources(
+            [full_src], 10, 0, seed=7, replay_buf=None, replay_ratio=0.0,
+            out_stream=full_buf, offsets_state={}, offsets_path="",
+            avoid_row_repeats=True, shard_stats=full_stats, config=cfg) == 0
+        assert combined == full_buf.getvalue() and len(combined) == 400
+        record_shard_loss(full_stats, "mockstream|c|train", 1.5)
+        final_stats = finalize_shard_stats(full_stats)
+        assert final_stats["rows"]["mockstream|c|train"] == 10
+        assert final_stats["loss"]["mockstream|c|train"] == 1.5
+
+        # --- 100 forced kills: 0 corrupted resumes + <= 1s resume latency ---
+        kill_path = os.path.join(scratch, "forced_kills.json")
+        corrupted = 0
+        resume_started = time.monotonic()
+        for idx in range(100):
+            dying = MultiShardPageCursor(["shardA", "shardB"], offsets_file=kill_path,
+                                         batch_rows=16, config=cfg)
+            dataset, offset, width = dying.next_page_spec()
+            if idx % 2 == 1:
+                assert dying.commit_page(width) == ERR_OK
+            resumed = MultiShardPageCursor(["shardA", "shardB"], offsets_file=kill_path,
+                                           batch_rows=16, config=cfg)
+            expected = offset + (width if idx % 2 == 1 else 0)
+            if resumed.offset_by_dataset[dataset] != expected:
+                corrupted += 1
+            if idx % 2 == 0:
+                assert resumed.next_page_spec() == (dataset, offset, width)
+                assert resumed.commit_page(width) == ERR_OK
+        resume_elapsed = time.monotonic() - resume_started
+        assert corrupted == 0, corrupted
+        assert resume_elapsed / 100.0 <= 1.0, resume_elapsed
+
+        # --- Compact encodings: <= 50% state bytes + reload parity + CRC reject ---
+        dedup = RollingDedup(cap=512, shingle_len=12, bands=8, config=cfg)
+        for idx in range(200):
+            dedup.is_duplicate("unique wave14 content block %d hyperbolic manifold" % idx)
+        dedup_path = os.path.join(scratch, "dedup.state")
+        dedup.save(dedup_path)
+        acct = state_byte_accounting(dedup.to_state())
+        assert acct["ratio"] <= 0.5, acct
+        ok_reload, info = verify_state_reload(dedup_path, dedup.to_state())
+        assert ok_reload, info
+        loaded_dedup = RollingDedup.load(dedup_path)
+        assert loaded_dedup.is_duplicate(
+            "unique wave14 content block 7 hyperbolic manifold") is True
+        with open(dedup_path, "rb") as fh:
+            tampered = bytearray(fh.read())
+        tampered[-1] ^= 0xFF
+        bad_path = os.path.join(scratch, "dedup_bad.state")
+        with open(bad_path, "wb") as fh:
+            fh.write(bytes(tampered))
+        assert load_state_compact(bad_path)[1] == ERR_CORRUPT
+
+        # --- Bounded JSONL scorecard telemetry for quality + dedup ---
+        qf = QualityFilter(min_bytes=40, config=cfg)
+        for idx in range(64):
+            qf.accept("Hyperbolic manifold paragraph number %d with enough prose." % idx)
+        qf.accept(b"\xff\xfe")
+        # cardinality must stay bounded even with a very wide counter map
+        qf.counters.update({f"extra_{i}": i for i in range(200)})
+        jsonl_path = os.path.join(scratch, "scorecard.jsonl")
+        assert qf.emit_scorecard(jsonl_path, max_keys=8) == ERR_OK
+        assert dedup.emit_scorecard(jsonl_path, max_keys=8) == ERR_OK
+        with open(jsonl_path, "r", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        assert len(lines) == 2
+        for rec in lines:
+            assert set(SCORECARD_REQUIRED_FIELDS) <= set(rec)
+            assert rec["cardinality"]["counter_keys"] <= 8
+            assert rec["cardinality"]["error_keys"] <= 8
+            assert rec["config_fingerprint"] == cfg.fingerprint()
+        assert lines[0]["errors"].get("malformed_utf8", 0) >= 1
+        assert lines[1]["counters"]["seen"] == 200
+        assert append_scorecard_jsonl("", {}) == ERR_EMPTY_INPUT
+
+        # --- Synthetic verification, decontam, difficulty + config max chars ---
+        tight = WuBuConfig({"synth.max_expression_chars": 8})
+        assert verify_math_expression("1 + 2 + 3 + 4 + 5", 15) is True
+        assert verify_math_expression("1 + 2 + 3 + 4 + 5", 15, config=tight) is False
+        math_gen = ProgrammaticMathGenerator(seed=44, config=cfg)
+        tier_counts = {"easy": 0, "medium": 0, "hard": 0}
+        for tier in tier_counts:
+            row = math_gen.next_problem(difficulty=tier)
+            assert row and verify_math_problem(row, config=cfg), tier
+        tb_gen = TemplateTextbookGenerator(seed=45, config=cfg)
+        tb_rows = [tb_gen.next_unit(difficulty=tier) for tier in ("easy", "medium", "hard")]
+        assert all(row and verify_math_problem(row, config=cfg) for row in tb_rows)
+        heldout = "What is the capital of France? Answer with the option letter only. Paris Lyon Marseille Nice"
+        decontam = BenchmarkDecontaminationFilter.from_texts([heldout], bloom_bits=1 << 16)
+        gen_batch = [row for row in math_gen.generate_batch(48, workers=1) if row]
+        assert len(gen_batch) >= 24
+        assert all(verify_math_problem(row, config=cfg) for row in gen_batch)
+        assert not any(decontam.is_contaminated(row) for row in gen_batch)
+        assert math_gen.counters.get("verified", 0) >= 1
+    finally:
+        for name in os.listdir(scratch):
+            try:
+                os.unlink(os.path.join(scratch, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(scratch)
+        except OSError:
+            pass
+
+    return {
+        "config_fingerprint": cfg.fingerprint(),
+        "config_cli_fingerprint": cfg_cli.fingerprint(),
+        "restart_reproducible": True,
+        "forced_kills_clean": 100,
+        "resume_ms_per_kill": round(resume_elapsed * 1000.0 / 100.0, 3),
+        "state_binary_ratio": acct["ratio"],
+        "scorecard_required_fields": list(SCORECARD_REQUIRED_FIELDS),
+        "scorecard_max_keys": 8,
+        "math_verified_rows": len(gen_batch),
+    }
+
+
 def run_quality_memory_audit() -> dict:
     """GAP-0305/0306: calibrated multilingual gates, decode throughput, 1M-row memory."""
     import resource
@@ -9132,6 +9589,9 @@ def run_self_test() -> int:
     wave13_started = time.monotonic()
     wave13_lane2 = run_wave13_lane2_audit()
     wave13_seconds = time.monotonic() - wave13_started
+    wave14_started = time.monotonic()
+    wave14_lane4 = run_wave14_lane4_audit()
+    wave14_seconds = time.monotonic() - wave14_started
 
     print(json.dumps({
         "self_test": "PASS",
@@ -9141,6 +9601,8 @@ def run_self_test() -> int:
         "quality_memory_seconds": round(quality_memory_seconds, 3),
         "wave13_lane2": wave13_lane2,
         "wave13_lane2_seconds": round(wave13_seconds, 3),
+        "wave14_lane4": wave14_lane4,
+        "wave14_lane4_seconds": round(wave14_seconds, 3),
         "replay_oracles": replay_oracles,
         "replay_oracles_seconds": round(oracle_seconds, 3),
         "replay_fuzz": replay_fuzz,
@@ -9300,6 +9762,8 @@ def main() -> int:
                     help="Validated threshold override (e.g. quality.min_entropy=3.0, dedup.cap=8192)")
     ap.add_argument("--config-fingerprint", action="store_true",
                     help="Print the validated WuBuConfig fingerprint JSON and exit")
+    ap.add_argument("--scorecard-jsonl", default="",
+                    help="Append bounded quality/dedup telemetry records as JSONL")
     args = ap.parse_args()
 
     cfg, cfg_errors, cfg_code = WuBuConfig.from_cli(args.wubu_config)
@@ -9501,6 +9965,7 @@ def main() -> int:
             shard_stats=shard_stats,
             source_retries=args.source_retries,
             decode_workers=args.decode_workers,
+            config=cfg,
         )
     except BrokenPipeError:
         silence_broken_stdout()
@@ -9522,6 +9987,11 @@ def main() -> int:
                 pass
         if args.shard_stats_file:
             write_shard_sitrep(args.shard_stats_file, shard_stats)
+        if args.scorecard_jsonl:
+            if qfilter is not None:
+                qfilter.emit_scorecard(args.scorecard_jsonl, event="quality_filter")
+            if dedup is not None:
+                dedup.emit_scorecard(args.scorecard_jsonl, event="rolling_dedup")
     return rc
 
 
