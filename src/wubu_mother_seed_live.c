@@ -7,7 +7,7 @@
  *   2. project each block onto the student's interior Poincare ball with
  *      Plato's Key (randomized-SVD spectral projection + geodesic exp_0)
  *   3. optionally geodesically blend externally supplied teacher-pool ball
- *      rows into the embedding table via exp_0((1-a)log_0(s) + a log_0(t))
+ *      rows into the embedding table via exp_s(a log_s(t))
  *   4. train a matched-budget control and the grafted student, measure the
  *      held-out BPC drop, and fail closed unless max_bn2 < bn2_max
  *   5. save the checkpoint atomically and prove the reload is exact
@@ -324,6 +324,51 @@ int wubu_mother_seed_graft_stream(WuBuModel *model,
  * Geodesic graft of external teacher-pool ball rows
  * ------------------------------------------------------------------------- */
 
+/* True Poincare geodesic interpolant between two points s, t in B_c^dim:
+ *   gamma(alpha) = exp_s(alpha * log_s(t))
+ *                = s (+) (alpha (x) ((-s) (+) t))
+ * with Mobius addition (+) and gyrovector scaling
+ *   alpha (x) u = (1/sqrt(c)) * tanh(alpha * atanh(sqrt(c) * ||u||)) * u/||u||.
+ * Unlike tangent-space interpolation at the origin this traces the actual
+ * hyperbolic geodesic, so d(s, gamma(alpha)) = alpha * d(s, t). */
+static int live_geodesic_interp(const double *s, const double *t, uint32_t dim,
+                                double c, double alpha, double rmax, double eps,
+                                double *out)
+{
+    if (!s || !t || !out || dim == 0u || !(c > 0.0) ||
+        !(alpha >= 0.0) || !(alpha <= 1.0) ||
+        !(rmax > 0.0) || !(rmax < 1.0) ||
+        !(eps > 0.0) || !(eps < 1.0)) return -1;
+
+    double *neg_s = (double *)malloc((size_t)dim * sizeof(double));
+    double *u     = (double *)malloc((size_t)dim * sizeof(double));
+    double *w     = (double *)malloc((size_t)dim * sizeof(double));
+    if (!neg_s || !u || !w) { free(neg_s); free(u); free(w); return -1; }
+
+    for (uint32_t j = 0u; j < dim; j++) neg_s[j] = -s[j];
+    /* Intermediate mobius_add uses 1-eps so only the final blend is clamped
+     * to the requested interior ratio rmax. */
+    int rc = wubu_absorb_mobius_add(neg_s, t, dim, c, 1.0 - eps, eps, u);
+    if (rc == 0) {
+        double un2 = 0.0;
+        for (uint32_t j = 0u; j < dim; j++) un2 += u[j] * u[j];
+        double un = sqrt(un2);
+        double sc = sqrt(c);
+        double scale = 0.0;
+        if (un > 0.0 && alpha > 0.0) {
+            double arg = sc * un;
+            double lim = 1.0 - eps;
+            if (arg > lim) arg = lim;
+            scale = tanh(alpha * atanh(arg)) / (sc * un);
+        }
+        for (uint32_t j = 0u; j < dim; j++) w[j] = u[j] * scale;
+        rc = wubu_absorb_mobius_add(s, w, dim, c, 1.0 - eps, eps, out);
+    }
+    if (rc == 0) rc = wubu_absorb_clamp(out, dim, c, rmax, eps);
+    free(neg_s); free(u); free(w);
+    return rc;
+}
+
 int wubu_mother_seed_graft_ball_rows(WuBuModel *model,
                                      const float *ball_rows, size_t n_rows,
                                      uint32_t dim, uint64_t row_offset,
@@ -348,15 +393,11 @@ int wubu_mother_seed_graft_ball_rows(WuBuModel *model,
     if (cfg->bn2_max > 0.0 && rmax * rmax >= cfg->bn2_max) return -1;
 
     uint32_t dm = (dim > D) ? D : dim;
-    double *t_src = (double *)malloc((size_t)dim * sizeof(double));
-    double *t_tan = (double *)malloc((size_t)dim * sizeof(double));
-    double *s_row = (double *)malloc((size_t)D * sizeof(double));
-    double *s_tan = (double *)malloc((size_t)D * sizeof(double));
-    double *blend = (double *)malloc((size_t)D * sizeof(double));
+    double *t_lift  = (double *)malloc((size_t)D * sizeof(double));
+    double *s_row   = (double *)malloc((size_t)D * sizeof(double));
     double *out_row = (double *)malloc((size_t)D * sizeof(double));
-    if (!t_src || !t_tan || !s_row || !s_tan || !blend || !out_row) {
-        free(t_src); free(t_tan); free(s_row); free(s_tan);
-        free(blend); free(out_row);
+    if (!t_lift || !s_row || !out_row) {
+        free(t_lift); free(s_row); free(out_row);
         return -1;
     }
 
@@ -364,22 +405,19 @@ int wubu_mother_seed_graft_ball_rows(WuBuModel *model,
     double worst = 0.0;
     int rc = 0;
     for (size_t i = 0u; i < n_rows && rc == 0; i++) {
+        /* Isometrically lift the source ball row into the D-dimensional ball:
+         * leading coordinates are kept, the remainder is zero-padded. */
         const float *src = ball_rows + i * (size_t)dim;
-        for (uint32_t j = 0u; j < dim; j++) t_src[j] = (double)src[j];
-        if (wubu_absorb_clamp(t_src, dim, c, rmax, eps) != 0) { rc = -1; break; }
-        if (wubu_absorb_log0(t_src, dim, c, eps, t_tan) != 0) { rc = -1; break; }
+        for (uint32_t j = 0u; j < D; j++)
+            t_lift[j] = (j < dm) ? (double)src[j] : 0.0;
+        if (wubu_absorb_clamp(t_lift, D, c, rmax, eps) != 0) { rc = -1; break; }
 
         float *dst = emb + (row_offset + (uint64_t)i) * (size_t)D;
         for (uint32_t j = 0u; j < D; j++) s_row[j] = (double)dst[j];
         if (wubu_absorb_clamp(s_row, D, c, rmax, eps) != 0) { rc = -1; break; }
-        if (wubu_absorb_log0(s_row, D, c, eps, s_tan) != 0) { rc = -1; break; }
 
-        for (uint32_t j = 0u; j < D; j++) {
-            double tv = (j < dm) ? t_tan[j] : 0.0;
-            blend[j] = (1.0 - alpha) * s_tan[j] + alpha * tv;
-        }
-        if (wubu_absorb_exp0(blend, D, c, rmax, eps, out_row) != 0) { rc = -1; break; }
-        if (wubu_absorb_clamp(out_row, D, c, rmax, eps) != 0) { rc = -1; break; }
+        if (live_geodesic_interp(s_row, t_lift, D, c, alpha, rmax, eps,
+                                 out_row) != 0) { rc = -1; break; }
 
         double r2 = 0.0;
         for (uint32_t j = 0u; j < D; j++) r2 += out_row[j] * out_row[j];
@@ -390,8 +428,7 @@ int wubu_mother_seed_graft_ball_rows(WuBuModel *model,
         for (uint32_t j = 0u; j < D; j++) dst[j] = (float)out_row[j];
     }
 
-    free(t_src); free(t_tan); free(s_row); free(s_tan);
-    free(blend); free(out_row);
+    free(t_lift); free(s_row); free(out_row);
     if (rc != 0) return rc;
     if (out_max_bn2) *out_max_bn2 = worst;
     return 0;
@@ -518,8 +555,14 @@ int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
         live_fill_corpus(val, val_len, cfg->seed ^ UINT64_C(0x0F1E2D3C4B5A6978));
     }
 
-    /* Matched-budget control: same init, identical training, no graft. */
-    if (wubu_init(&control, &scfg, cfg->seed) != 0) goto cleanup;
+    /* Matched-budget control: same starting point (fresh init or the same
+     * warm-start checkpoint), identical training, no graft. */
+    const bool warm_start = (cfg->warm_start_path && cfg->warm_start_path[0]);
+    if (warm_start) {
+        if (wubu_load(&control, cfg->warm_start_path) != 0) goto cleanup;
+    } else if (wubu_init(&control, &scfg, cfg->seed) != 0) {
+        goto cleanup;
+    }
     control_ok = true;
     double control_bpc = 0.0, control_bn2 = 0.0;
     if (live_train_matched(&control, train, train_len, val, val_len, cfg,
@@ -527,8 +570,8 @@ int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
     local.control_bpc = control_bpc;
     if (control_bn2 > local.max_bn2) local.max_bn2 = control_bn2;
 
-    /* Student: identical init, warm-start when supplied, then stream-graft. */
-    if (cfg->warm_start_path && cfg->warm_start_path[0]) {
+    /* Student: identical starting point, then stream-graft. */
+    if (warm_start) {
         if (wubu_load(&student, cfg->warm_start_path) != 0) goto cleanup;
     } else if (wubu_init(&student, &scfg, cfg->seed) != 0) {
         goto cleanup;
