@@ -18,6 +18,7 @@
 #include "wubu_wizard_trace_ingest.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -883,16 +884,60 @@ static int trace_write_file_atomic(const char *path, const uint8_t *buf, size_t 
 {
     if (!path || path[0] == '\0') return WUBU_WIZARD_TRACE_EINVAL;
     size_t plen = strlen(path);
-    char *tmp = (char *)malloc(plen + 32u);
+    /* Suffix room for ".tmp." + pid + optional ".<attempt>" + NUL. */
+    char *tmp = (char *)malloc(plen + 64u);
     if (!tmp) return WUBU_WIZARD_TRACE_ENOMEM;
-    snprintf(tmp, plen + 32u, "%s.tmp.%ld", path, (long)getpid());
 
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) { free(tmp); return WUBU_WIZARD_TRACE_EIO; }
-    size_t put = (len > 0u) ? fwrite(buf, 1u, len, fp) : 0u;
-    int rc = (put == len) ? WUBU_WIZARD_TRACE_OK : WUBU_WIZARD_TRACE_EIO;
-    if (fflush(fp) != 0 && rc == WUBU_WIZARD_TRACE_OK) rc = WUBU_WIZARD_TRACE_EIO;
-    if (fclose(fp) != 0 && rc == WUBU_WIZARD_TRACE_OK) rc = WUBU_WIZARD_TRACE_EIO;
+    /*
+     * Stage through an exclusive, non-following temp file in the target
+     * directory.  A predictable "<path>.tmp.<pid>" alone is unsafe: a
+     * pre-planted symlink there would be followed by fopen(), and a
+     * pre-existing regular file would be truncated before rename().  O_EXCL
+     * refuses to reuse any existing name (symlink or not); on collision we
+     * advance to the next suffix instead of clobbering another writer.
+     */
+    int fd = -1;
+    for (unsigned attempt = 0u; attempt < 1024u; attempt++) {
+        if (attempt == 0u) {
+            snprintf(tmp, plen + 64u, "%s.tmp.%ld", path, (long)getpid());
+        } else {
+            snprintf(tmp, plen + 64u, "%s.tmp.%ld.%u", path,
+                     (long)getpid(), attempt);
+        }
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                  0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            free(tmp);
+            return WUBU_WIZARD_TRACE_EIO;
+        }
+    }
+    if (fd < 0) {
+        free(tmp);
+        return WUBU_WIZARD_TRACE_EIO;
+    }
+
+    int rc = WUBU_WIZARD_TRACE_OK;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = WUBU_WIZARD_TRACE_EIO;
+            break;
+        }
+        if (n == 0) {
+            rc = WUBU_WIZARD_TRACE_EIO;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (rc == WUBU_WIZARD_TRACE_OK && fsync(fd) != 0) {
+        rc = WUBU_WIZARD_TRACE_EIO;
+    }
+    if (close(fd) != 0 && rc == WUBU_WIZARD_TRACE_OK) {
+        rc = WUBU_WIZARD_TRACE_EIO;
+    }
     if (rc == WUBU_WIZARD_TRACE_OK) {
         if (rename(tmp, path) != 0) rc = WUBU_WIZARD_TRACE_EIO;
     }
