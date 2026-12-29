@@ -222,7 +222,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_seccomp_hardening wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_seccomp_hardening wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_resolved_egress_hardening wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -862,6 +862,9 @@ eval-wubuos-resolved-egress: test_wubu_os_resolved_egress
 	python3 scripts/wubu_os_resolved_egress_gate.py \
 	  --binary ./test_wubu_os_resolved_egress \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_resolved_egress_gate.json
+# Resolved-egress hardening: IPv6 transition + non-global allowlist regression.
+eval-wubuos-resolved-egress-hardening: test_wubu_os_resolved_egress_hardening
+	./test_wubu_os_resolved_egress_hardening
 # Verified wubuos checkpoint resume + provenance replay export.
 eval-wubuos-resume: test_wubu_os_resume
 	python3 scripts/wubu_os_resume_gate.py --binary ./test_wubu_os_resume \
