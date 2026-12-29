@@ -32,7 +32,7 @@ them explicitly.
 | OMNI-067 | Cross-modal Einstein-midpoint fusion | `wubu_world_einstein_midpoint` | `test_omni_067_to_069_and_074` |
 | OMNI-068 | Hyperbolic pairwise SigLIP contrastive head | `wubu_world_siglip_pair_loss`, `wubu_world_siglip_loss` | `test_omni_067_to_069_and_074` |
 | OMNI-069 | Shared hyperbolic prototype anchors with Riemannian EMA + modality dropout/reconstruction | `wubu_world_prototype_*`, `wubu_world_modality_dropout`, `wubu_world_reconstruction_loss` | `test_omni_067_to_069_and_074` |
-| OMNI-070 | Thomas-gyration cross-modal relational composition | `wubu_world_gyration`, `wubu_world_gyro_compose` | `test_omni_070_to_072` |
+| OMNI-070 | Thomas-gyration cross-modal relational composition | `wubu_world_gyration`, `wubu_world_gyro_compose` | `test_omni_070_to_072`, `test_omni_world_gyration` |
 | OMNI-071 | Per-modality adaptive tangent-lift beta with smooth bounds | `wubu_world_adaptive_beta`, `wubu_world_tangent_lift`, `wubu_world_modality_lift` | `test_omni_070_to_072` |
 | OMNI-072 | Product-of-manifolds head split (hyperbolic + Euclidean + spherical) | `wubu_world_head_project` | `test_omni_070_to_072` |
 | OMNI-073 | Cross-modal ball attention with modality-pair relative bias | `wubu_world_attn_bias_default`, `wubu_world_cross_modal_attention` | `test_omni_073_attention` |
@@ -99,3 +99,22 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 ```
 
 Result: `pass=195 fail=0 total=195`, 0 leaks, 0 UB, 0 ASan errors.
+
+## OMNI-070 gyro-composition correctness fix
+
+`wubu_world_gyro_compose()` previously evaluated `a (+) (b (+) gyr[a,b]c)`,
+which violates the Möbius left gyroassociative law
+`a (+) (b (+) c) = (a (+) b) (+) gyr[a,b]c`. It now computes
+`(a (+) b) (+) gyr[a,b]c`, the canonical three-way gyro-sum.
+
+Hard numeric regression: `tests/test_omni_world_gyration.c` (24 assertions).
+
+- Before: max composition identity error `1.014e-02` (dim=4, c=1; gated
+  `3.709e-03`), 4 failing assertions.
+- After: max composition identity error `1.110e-16`, gated error `0.000e+00`,
+  24/24 pass, and `a (+) b (+) c` equals `a (+) (b (+) c)` at `1.11e-16`.
+
+References: left gyroassociative law in Möbius gyrovector spaces (Ungar;
+Hyperbolic Neural Networks++ <https://arxiv.org/html/2006.08210v3>;
+hyperbolic-composition survey <https://arxiv.org/pdf/2611.36639>;
+geoopt Poincare ball gyrogroup <https://geoopt.readthedocs.io/en/latest/extended/stereographic.html>).
