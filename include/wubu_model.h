@@ -25,6 +25,7 @@
 #include "wubu_ball_attn.h"
 #include "wubu_opt.h"
 #include "wubu_sphere_layers.h"
+#include "wubu_vision.h"
 
 #define WUBU_MAGIC      "WUBUWUBU"
 #define WUBU_MODEL_CONV_K     4u
@@ -590,6 +591,20 @@ int wubu_seq_logits_all(const WuBuModel *m,
                         size_t seq_len,
                         uint32_t active_loops,
                         float *out_logits_all);
+
+/* OMNI-020: expose the final ln_f hidden state as a Rectified-Flow condition
+ * vector (class/prompt embedding) for the vision velocity head. */
+int wubu_model_rectified_flow_condition(const WuBuModel *m,
+                                        const uint8_t *tokens, size_t seq_len,
+                                        float *cond_out, size_t cond_cap);
+
+/* OMNI-020: evaluate the vision velocity head conditioned on this model's
+ * hidden state for a token/context sequence (Transfusion bridge). */
+int wubu_model_rectified_flow_velocity(const WuBuModel *m,
+                                       const WuBuRectifiedFlowHead *head,
+                                       const float *x_t, double t,
+                                       const uint8_t *tokens, size_t seq_len,
+                                       float *v_out);
 
 /* Geometric boundary pressure (max c_h ||h||^2 over the hyperbolic state). */
 int wubu_probe_geometric_bn2(const WuBuModel *m,

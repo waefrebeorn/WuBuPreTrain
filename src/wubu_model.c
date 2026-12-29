@@ -15454,3 +15454,60 @@ int wubu_model_oracle_self_test(void)
     }
     return failed;
 }
+
+/* =========================================================================
+ * OMNI-020: Transfusion bridge to the Rectified-Flow velocity head
+ * =========================================================================
+ * Runs the WuBu trunk over a token/context sequence and returns its final
+ * ln_f hidden state (D = d_model) as a conditional embedding for the
+ * AdaLN-Zero velocity head.  The velocity head can then synthesize RGB
+ * images and WuBuZephyr tiles while being conditioned on the language
+ * model's hidden representation (Transfusion-style joint AR + flow).
+ */
+int wubu_model_rectified_flow_condition(const WuBuModel *m,
+                                        const uint8_t *tokens, size_t seq_len,
+                                        float *cond_out, size_t cond_cap)
+{
+    if (!m || !tokens || seq_len == 0u || !cond_out) return -1;
+    if (!wubu_model_runtime_valid(m) || !wubu_model_params_finite(m)) return -1;
+    size_t D = (size_t)m->cfg.d_model;
+    if (D == 0u || cond_cap < D) return -1;
+
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -1;
+    float logits[WUBU_MODEL_MAX_VOCAB];
+    for (size_t i = 0u; i < seq_len; i++) {
+        wubu_step_token(m, &st, tokens[i], logits);
+    }
+    int rc = 0;
+    if (!st.last_hidden) {
+        rc = -1;
+    } else {
+        memcpy(cond_out, st.last_hidden, D * sizeof(float));
+        for (size_t i = 0u; i < D; i++) {
+            if (!isfinite(cond_out[i])) { rc = -1; break; }
+        }
+    }
+    wubu_state_free(&st);
+    return rc;
+}
+
+int wubu_model_rectified_flow_velocity(const WuBuModel *m,
+                                       const WuBuRectifiedFlowHead *head,
+                                       const float *x_t, double t,
+                                       const uint8_t *tokens, size_t seq_len,
+                                       float *v_out)
+{
+    if (!head || !head->params || !x_t || !v_out) return -1;
+    if (head->cfg.cond_dim == 0u) {
+        return wubu_rectified_flow_velocity(head, x_t, t, NULL, v_out);
+    }
+    if (!m || head->cfg.cond_dim != m->cfg.d_model) return -1;
+    size_t D = (size_t)m->cfg.d_model;
+    float *cond = (float *)malloc(D * sizeof(float));
+    if (!cond) return -1;
+    int rc = wubu_model_rectified_flow_condition(m, tokens, seq_len, cond, D);
+    if (rc == 0) rc = wubu_rectified_flow_velocity(head, x_t, t, cond, v_out);
+    free(cond);
+    return rc;
+}
