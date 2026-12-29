@@ -144,6 +144,7 @@ def _good_aj_report() -> dict:
             "max_merge_bpc_delta": 0.02,
             "bn2_max": 0.80,
             "max_sniff_regress_pp": 0.50,
+            "distill_rollback_bpc_tol": 0.02,
         },
         "metrics": {
             "base_bpc": 8.039464451,
@@ -153,6 +154,10 @@ def _good_aj_report() -> dict:
             "bpc_gain": 8.039464451 - 2.38446246,
             "bpc_gap": 2.38446246 - 2.18256876,
             "merge_bpc_delta": 8.037473899 - 8.039464451,
+            "distill_bpc_delta": 2.38446246 - 8.037473899,
+            "distill_rollback_triggered": False,
+            "distill_rollback_restored": False,
+            "distill_rollback_bytes_differ": 0,
             "teacher_agreement": 0.827776,
             "cont_accuracy": 0.796875,
             "max_bn2": 0.5418466281,
