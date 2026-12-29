@@ -137,6 +137,18 @@ double wubu_bitball_matrix_zero_ratio(const WuBuBitBallMatrix *matrix);
 int wubu_bitball_matrix_scale_stats(const WuBuBitBallMatrix *matrix,
                                     double *min_out, double *max_out,
                                     double *mean_out);
+double wubu_bitball_zero_density(const double *values, size_t count);
+WuBuBitBallEncoding wubu_bitball_select_encoding(const double *values,
+                                                 size_t count,
+                                                 double zero_density_threshold);
+int wubu_bitball_matrix_group_error_budget(const WuBuBitBallMatrix *matrix,
+                                           const double *weights,
+                                           double budget,
+                                           size_t *violations,
+                                           double *max_relative_error);
+int wubu_bitball_matrix_calibrate(WuBuBitBallMatrix *matrix,
+                                  const double *calibration,
+                                  uint32_t calib_rows);
 
 int wubu_bitball_gemv_dense(const double *weights, uint32_t rows,
                             uint32_t cols, const double *x, double *y);
