@@ -248,12 +248,14 @@ static int rlcur_fill_d11(uint64_t *rng, const WuBuRlCurriculumCfg *cfg,
     return 0;
 }
 
-/* Emits one complete bidirectional pair; returns number written (0..2). */
+/* Emits one complete bidirectional pair; returns 2 (both written) or 0.
+ * A D12 item is never emitted as a lone half-pair: reversal training needs
+ * both directions, so a capacity that cannot hold the pair yields nothing. */
 static int rlcur_fill_d12_pair(uint64_t *rng, const WuBuRlCurriculumCfg *cfg,
                                uint32_t pair_seq, WuBuRlCurriculumItem *item,
                                size_t capacity)
 {
-    if (capacity == 0u) return 0;
+    if (capacity < 2u) return 0;
     uint64_t base_seed = cfg->seed;
     item->family = WUBU_RL_CURRICULUM_D12;
     item->has_hint = false;
@@ -280,7 +282,6 @@ static int rlcur_fill_d12_pair(uint64_t *rng, const WuBuRlCurriculumCfg *cfg,
                  "Fact: %lld+%lld=%lld. Fill the blank: %lld+%lld=? ",
                  (long long)a, (long long)b, (long long)c,
                  (long long)a, (long long)b);
-        if (capacity < 2u) return 1;
         WuBuRlCurriculumItem *rev = item + 1;
         memset(rev, 0, sizeof(*rev));
         rev->family = WUBU_RL_CURRICULUM_D12;
@@ -318,7 +319,6 @@ static int rlcur_fill_d12_pair(uint64_t *rng, const WuBuRlCurriculumCfg *cfg,
     snprintf(item->prompt, sizeof(item->prompt),
              "Rule: limit=%lld. Revision: add %lld. New limit=? ",
              (long long)oldv, (long long)delta);
-    if (capacity < 2u) return 1;
     WuBuRlCurriculumItem *rev = item + 1;
     memset(rev, 0, sizeof(*rev));
     rev->family = WUBU_RL_CURRICULUM_D12;
@@ -389,27 +389,32 @@ static int rlcur_build_excluding(const WuBuRlCurriculumCfg *cfg,
                 continue;
             out[n++] = item;
         } else {
+            size_t cap_left = target - n;
+            if (cap_left < 2u) {
+                /* D12 items are emitted only as complete forward/reverse
+                 * pairs.  A single remaining slot cannot hold a pair; break
+                 * when D12 is the only enabled family (fail closed) or let
+                 * another family fill the slot. */
+                if (n_enabled == 1u) break;
+                continue;
+            }
             WuBuRlCurriculumItem pair[2];
             memset(pair, 0, sizeof(pair));
             pair[0].seed = cfg->seed;
             pair[1].seed = cfg->seed;
-            size_t cap_left = target - n;
-            int wrote = rlcur_fill_d12_pair(&rng, cfg, pair_seq, pair, cap_left);
+            int wrote = rlcur_fill_d12_pair(&rng, cfg, pair_seq, pair, 2u);
             pair_seq++;
-            if (wrote <= 0) continue;
+            if (wrote != 2) continue;
             if (cfg->dedupe && rlcur_prompt_seen(out, n, pair[0].prompt)) continue;
             if (exclude && rlcur_prompt_seen(exclude, exclude_n, pair[0].prompt))
                 continue;
-            if (wrote == 2 &&
-                ((cfg->dedupe && rlcur_prompt_seen(out, n, pair[1].prompt)) ||
-                 (exclude && rlcur_prompt_seen(exclude, exclude_n, pair[1].prompt))))
+            if ((cfg->dedupe && rlcur_prompt_seen(out, n, pair[1].prompt)) ||
+                (exclude && rlcur_prompt_seen(exclude, exclude_n, pair[1].prompt)))
                 continue;
             pair[0].index = (uint32_t)n;
             out[n++] = pair[0];
-            if (wrote == 2) {
-                pair[1].index = (uint32_t)n;
-                out[n++] = pair[1];
-            }
+            pair[1].index = (uint32_t)n;
+            out[n++] = pair[1];
         }
     }
     *out_n = n;

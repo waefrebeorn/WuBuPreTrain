@@ -84,7 +84,10 @@ Families (stable enum ids, no version suffixes):
   `value_max`.
 * `WUBU_RL_CURRICULUM_D12` — explicit forward/reverse pairs with a shared
   `pair_id`: `A+B=C` ↔ `C-B=A`, and `limit -> limit+delta` ↔
-  `new limit -> original limit`. `reverse` records the direction.
+  `new limit -> original limit`. `reverse` records the direction. Pairs are
+  emitted atomically: a dedupe rejection or a single remaining slot never
+  yields a lone half-pair (a D12-only odd `n_items` request fails closed with
+  `-1`).
 
 The Python mirror ([`scripts/wubu_rl_curriculum.py`](../scripts/wubu_rl_curriculum.py))
 reproduces the C11 SplitMix64 stream and draw order byte-for-byte. The
@@ -99,7 +102,29 @@ make eval-rl-curriculum
 ```
 
 Both generators are exercised by `tests/test_rl_curriculum.c` and
-`tests/test_rl_curriculum.py`.
+`tests/test_rl_curriculum.py`, and D12 pair integrity by the dedicated
+`tests/test_rl_curriculum_pairs.c` (`make eval-rl-curriculum-pairs`).
+
+### D12 pair-integrity fix (measured)
+
+A D12 pair could previously be emitted as a lone forward item when the last
+free slot held one item or when a dedupe rejection shifted the family cursor
+onto D12 at an odd position (e.g. `seed=7, value_max=5, n_items=60, families=7`
+emitted `rev_7_17` once). Reversal training needs both directions of the same
+fact, so a half-pair is a silent data-quality loss. The generator now requires
+a two-slot capacity before drawing a D12 pair and fails closed when D12 is the
+only enabled family and the target is odd.
+
+Matrix measurement (seeds `1,3,7,11,42` × `value_max 3,5,7,9` × `n_items
+12..96` × `family_mask 4,7`; 215 successful builds):
+
+| | configs with a lone half-pair | unpaired D12 items |
+| --- | --- | --- |
+| before | 14 | 14 |
+| after | 0 | 0 |
+
+D12-only odd targets (`n_items = 3,5,7`) now return `-1` with only complete
+pairs emitted, instead of returning `0` with a truncated half-pair.
 
 ### Wiring into the GRPO trainer
 
