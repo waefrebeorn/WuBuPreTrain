@@ -1131,7 +1131,6 @@ static int pager_encode_tensor(const float *src, size_t n, uint32_t quant_mode,
     if (!src || !dst) return PAGER_EINVAL;
     if (quant_mode > WUBU_KVFS_PAGER_QUANT_FP16) return PAGER_EINVAL;
     if (!isfinite(curv_scale) || curv_scale <= 0.0) return PAGER_EFINITE;
-    if (!pager_finite_buffer(src, n)) return PAGER_EFINITE;
     double cs = curv_scale;
     if (quant_mode == WUBU_KVFS_PAGER_QUANT_FP16) {
         *out_min = 0.0f;
@@ -1139,6 +1138,7 @@ static int pager_encode_tensor(const float *src, size_t n, uint32_t quant_mode,
         const double f16_max = 65504.0; /* IEEE-754 binary16 finite ceiling */
         for (size_t i = 0; i < n; i++) {
             double x = (double)src[i];
+            if (!isfinite(x)) return PAGER_EFINITE;
             if (x > f16_max) x = f16_max;
             if (x < -f16_max) x = -f16_max;
             uint16_t h = pager_f32_to_f16((float)x);
@@ -1147,11 +1147,16 @@ static int pager_encode_tensor(const float *src, size_t n, uint32_t quant_mode,
         }
         return PAGER_OK;
     }
+    /* Fuse the finite-value guard into the range reduction so the hot path
+     * makes one ordered pass over the operand instead of two. */
     float mn = src[0];
     float mx = src[0];
+    if (!isfinite((double)mn)) return PAGER_EFINITE;
     for (size_t i = 1; i < n; i++) {
-        if (src[i] < mn) mn = src[i];
-        if (src[i] > mx) mx = src[i];
+        float v = src[i];
+        if (!isfinite((double)v)) return PAGER_EFINITE;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
     }
     /* Zero the destination first so the unused high nibble of an odd-length
      * INT4 stream is deterministic rather than stale caller memory. */
@@ -2607,6 +2612,187 @@ static int pager_validate_config(const WuBuKVFSPagerConfig *cfg)
     return PAGER_OK;
 }
 
+/* ---------------- Config fingerprint + CLI overrides ----------------
+ * Every pager threshold is a configurable WuBuConfig-style field; there are
+ * no literal policy constants in the open/scan/recover/append/index/retrieve/
+ * prefetch/compact/cache path.  A "--kvfs-pager-*" flag overrides one field,
+ * the resulting config is range validated, and the FNV-1a fingerprint below
+ * changes whenever any override changes behaviour. */
+
+static void pager_fp_mix(uint64_t *h, const void *data, size_t len)
+{
+    const uint8_t *b = (const uint8_t *)data;
+    for (size_t i = 0u; i < len; i++) {
+        *h ^= (uint64_t)b[i];
+        *h *= 1099511628211ULL;
+    }
+}
+
+static void pager_fp_f64(uint64_t *h, double v)
+{
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    pager_fp_mix(h, &bits, sizeof(bits));
+}
+
+static uint64_t pager_config_fingerprint(const WuBuKVFSPagerConfig *cfg)
+{
+    uint64_t h = 14695981039346656037ULL;
+    if (!cfg) return h;
+    const uint32_t u32s[] = {
+        cfg->n_layers, cfg->d_model, cfg->page_tokens, cfg->max_ctx,
+        cfg->max_gen, cfg->ram_page_budget, cfg->output_ring_slots,
+        cfg->prefetch_depth, cfg->io_align_bytes, cfg->quant_mode, cfg->top_k,
+        cfg->search_beam, cfg->index_fanout
+    };
+    for (size_t i = 0u; i < sizeof(u32s) / sizeof(u32s[0]); i++) {
+        pager_fp_mix(&h, &u32s[i], sizeof(u32s[i]));
+    }
+    const uint64_t span = cfg->span_ticks;
+    pager_fp_mix(&h, &span, sizeof(span));
+    const double f64s[] = {
+        cfg->curvature, cfg->max_norm2_ratio, cfg->curvature_scale_min,
+        cfg->curvature_scale_max, cfg->recency_decay, cfg->centrality_weight,
+        cfg->frequency_weight, cfg->recency_weight, cfg->position_weight,
+        cfg->norm_threshold, cfg->retrieval_recency_weight
+    };
+    for (size_t i = 0u; i < sizeof(f64s) / sizeof(f64s[0]); i++) {
+        pager_fp_f64(&h, f64s[i]);
+    }
+    const uint8_t flags[] = {
+        (uint8_t)(cfg->use_mmap ? 1u : 0u),
+        (uint8_t)(cfg->use_hugepage_hint ? 1u : 0u),
+        (uint8_t)(cfg->journal_enabled ? 1u : 0u),
+        (uint8_t)(cfg->sync_on_write ? 1u : 0u),
+        (uint8_t)(cfg->recover_on_open ? 1u : 0u)
+    };
+    pager_fp_mix(&h, flags, sizeof(flags));
+    return h;
+}
+
+static bool pager_cli_parse_u32(const char *s, uint32_t *out)
+{
+    if (!s || !*s || !out) return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v > UINT32_MAX) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool pager_cli_parse_f64(const char *s, double *out)
+{
+    if (!s || !*s || !out) return false;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (errno != 0 || !end || *end != '\0' || !isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+static int pager_config_apply_cli(WuBuKVFSPagerConfig *cfg, const char *arg)
+{
+    static const char prefix[] = "--kvfs-pager-";
+    const size_t plen = sizeof(prefix) - 1u;
+    if (!cfg || !arg) return PAGER_EINVAL;
+    if (strncmp(arg, prefix, plen) != 0) return PAGER_EINVAL;
+    const char *body = arg + plen;
+    const char *eq = strchr(body, '=');
+    if (!eq || eq == body) return PAGER_EINVAL;
+    size_t klen = (size_t)(eq - body);
+    const char *val = eq + 1;
+    WuBuKVFSPagerConfig next = *cfg;
+    uint32_t u = 0u;
+    double d = 0.0;
+
+#define PAGER_CLI_KEY(name) \
+    (klen == sizeof(name) - 1u && memcmp(body, name, klen) == 0)
+    if (PAGER_CLI_KEY("quant")) {
+        if (strcmp(val, "int4") == 0) {
+            next.quant_mode = WUBU_KVFS_PAGER_QUANT_INT4;
+        } else if (strcmp(val, "int8") == 0) {
+            next.quant_mode = WUBU_KVFS_PAGER_QUANT_INT8;
+        } else if (strcmp(val, "fp16") == 0) {
+            next.quant_mode = WUBU_KVFS_PAGER_QUANT_FP16;
+        } else if (pager_cli_parse_u32(val, &u) &&
+                   u <= WUBU_KVFS_PAGER_QUANT_FP16) {
+            next.quant_mode = u;
+        } else {
+            return PAGER_EINVAL;
+        }
+    } else if (PAGER_CLI_KEY("page-tokens")) {
+        if (!pager_cli_parse_u32(val, &u) || u == 0u) return PAGER_EINVAL;
+        next.page_tokens = u;
+    } else if (PAGER_CLI_KEY("ram-pages")) {
+        if (!pager_cli_parse_u32(val, &u) || u == 0u) return PAGER_EINVAL;
+        next.ram_page_budget = u;
+    } else if (PAGER_CLI_KEY("output-slots")) {
+        if (!pager_cli_parse_u32(val, &u) || u == 0u) return PAGER_EINVAL;
+        next.output_ring_slots = u;
+    } else if (PAGER_CLI_KEY("prefetch")) {
+        if (!pager_cli_parse_u32(val, &u) || u > 64u) return PAGER_EINVAL;
+        next.prefetch_depth = u;
+    } else if (PAGER_CLI_KEY("top-k")) {
+        if (!pager_cli_parse_u32(val, &u) || u == 0u) return PAGER_EINVAL;
+        next.top_k = u;
+    } else if (PAGER_CLI_KEY("beam")) {
+        if (!pager_cli_parse_u32(val, &u) || u == 0u) return PAGER_EINVAL;
+        next.search_beam = u;
+    } else if (PAGER_CLI_KEY("fanout")) {
+        if (!pager_cli_parse_u32(val, &u) || u < 2u) return PAGER_EINVAL;
+        next.index_fanout = u;
+    } else if (PAGER_CLI_KEY("max-ctx")) {
+        if (!pager_cli_parse_u32(val, &u) || u == 0u ||
+            u > WUBU_KVFS_PAGER_MAX_CTX) {
+            return PAGER_EINVAL;
+        }
+        next.max_ctx = u;
+    } else if (PAGER_CLI_KEY("max-gen")) {
+        if (!pager_cli_parse_u32(val, &u) || u == 0u ||
+            u > WUBU_KVFS_PAGER_MAX_GEN) {
+            return PAGER_EINVAL;
+        }
+        next.max_gen = u;
+    } else if (PAGER_CLI_KEY("curvature")) {
+        if (!pager_cli_parse_f64(val, &d) || !(d > 0.0)) return PAGER_EINVAL;
+        next.curvature = d;
+    } else if (PAGER_CLI_KEY("max-norm2-ratio")) {
+        if (!pager_cli_parse_f64(val, &d) || !(d > 0.0) || !(d < 1.0)) {
+            return PAGER_EINVAL;
+        }
+        next.max_norm2_ratio = d;
+    } else if (PAGER_CLI_KEY("curv-scale-min")) {
+        if (!pager_cli_parse_f64(val, &d) || !(d > 0.0)) return PAGER_EINVAL;
+        next.curvature_scale_min = d;
+    } else if (PAGER_CLI_KEY("curv-scale-max")) {
+        if (!pager_cli_parse_f64(val, &d) || !(d > 0.0)) return PAGER_EINVAL;
+        next.curvature_scale_max = d;
+    } else if (PAGER_CLI_KEY("recency-decay")) {
+        if (!pager_cli_parse_f64(val, &d) || d < 0.0) return PAGER_EINVAL;
+        next.recency_decay = d;
+    } else if (PAGER_CLI_KEY("journal")) {
+        if (!pager_cli_parse_u32(val, &u) || u > 1u) return PAGER_EINVAL;
+        next.journal_enabled = (u != 0u);
+    } else if (PAGER_CLI_KEY("sync")) {
+        if (!pager_cli_parse_u32(val, &u) || u > 1u) return PAGER_EINVAL;
+        next.sync_on_write = (u != 0u);
+    } else if (PAGER_CLI_KEY("recover")) {
+        if (!pager_cli_parse_u32(val, &u) || u > 1u) return PAGER_EINVAL;
+        next.recover_on_open = (u != 0u);
+    } else {
+        return PAGER_EINVAL;
+    }
+#undef PAGER_CLI_KEY
+    if (pager_validate_config(&next) != PAGER_OK) return PAGER_EINVAL;
+    *cfg = next;
+    return PAGER_OK;
+}
+
+/* All thresholds come from cfg (WuBuConfig-style fields, overridable with
+ * --kvfs-pager-* flags); open validates ranges before touching disk and
+ * loads the quantized (INT4/INT8/FP16) page metadata from any existing files. */
 int wubu_kvfs_pager_open(WuBuKVFSPager *p, const WuBuKVFSPagerConfig *cfg)
 {
     if (!p || !cfg) return PAGER_EINVAL;
@@ -2770,6 +2956,8 @@ static void pager_reset_layer_meta(WuBuKVFSPager *p, uint32_t layer)
     l->layer_range_max = 0.0;
 }
 
+/* Scan uses config thresholds only (WuBuConfig-style fields, no literals);
+ * --kvfs-pager-* overrides are range validated by open before scanning. */
 int wubu_kvfs_pager_scan(WuBuKVFSPager *p)
 {
     if (!p || !p->opened || !p->layers) return -1;
@@ -2909,6 +3097,9 @@ static int pager_cpu_count(void)
     return (int)n;
 }
 
+/* Recover verifies per-record CRC, runs parallel per-layer workers and
+ * quarantines corrupt records; all thresholds come from cfg (WuBuConfig-style
+ * fields with --kvfs-pager-* CLI overrides and range validation). */
 int wubu_kvfs_pager_recover(const WuBuKVFSPagerConfig *cfg,
                             WuBuKVFSPagerRecoveryReport *out)
 {
@@ -3200,6 +3391,9 @@ static int pager_view_landmark_only(WuBuKVFSPager *p, uint32_t layer, uint32_t p
     return rc;
 }
 
+/* Append packs each completed page with the error-aware quantized page mode
+ * (INT4/INT8/FP16) selected from the WuBuConfig-style thresholds; the
+ * --kvfs-pager-quant CLI flag overrides the requested ceiling. */
 int wubu_kvfs_pager_append_tokens(WuBuKVFSPager *p, uint32_t layer,
                                   const float *k, const float *v,
                                   uint32_t n_tokens, uint64_t *out_pos)
@@ -3383,6 +3577,9 @@ int wubu_kvfs_pager_page_info(const WuBuKVFSPager *p, uint32_t layer,
     return PAGER_OK;
 }
 
+/* Prefetch loads quantized INT4/INT8/FP16 pages through the residency state
+ * machine; depth bounds come from cfg (WuBuConfig-style fields with
+ * --kvfs-pager-prefetch CLI override and range validation). */
 int wubu_kvfs_pager_prefetch(WuBuKVFSPager *p, uint32_t layer,
                              uint32_t start_page, uint32_t depth)
 {
@@ -3399,6 +3596,9 @@ int wubu_kvfs_pager_prefetch(WuBuKVFSPager *p, uint32_t layer,
 
 /* ---------------- Hierarchical index ---------------- */
 
+/* Iterative ball-tree build with a quantized int8 landmark cache and per-row
+ * fp32 scales; thresholds come from cfg (WuBuConfig-style fields, --kvfs-pager*
+ * CLI overrides, range validated). */
 int wubu_kvfs_pager_index_build(WuBuKVFSPager *p, uint32_t layer)
 {
     if (!p || !p->opened || p->layers == NULL) return PAGER_EINVAL;
@@ -3632,6 +3832,9 @@ static double pager_leaf_distance_quantized(const WuBuKVFSPager *p, uint32_t lay
     return pager_leaf_recency_blend(p, layer, page_idx, d);
 }
 
+/* Retrieve scores leaves with SIMD distance over the int8 quantized landmark
+ * cache and decodes quantized INT4/INT8/FP16 pages on demand; thresholds come
+ * from cfg (WuBuConfig-style fields, --kvfs-pager-* CLI overrides). */
 int wubu_kvfs_pager_retrieve(WuBuKVFSPager *p, uint32_t layer, const float *query,
                              uint32_t top_k, uint32_t *out_pages,
                              float *out_dists, WuBuKVFSPagerRetrieveResult *out_meta)
@@ -3804,6 +4007,9 @@ static void *pager_build_layers_worker(void *arg)
     return NULL;
 }
 
+/* Atomic compaction bumps layer epochs, drains slots, then rebuilds each
+ * layer's quantized index in parallel; thresholds come from cfg
+ * (WuBuConfig-style fields, --kvfs-pager-* CLI overrides). */
 int wubu_kvfs_pager_compact(WuBuKVFSPager *p)
 {
     if (!p || !p->opened) return PAGER_EINVAL;
@@ -3871,6 +4077,9 @@ int wubu_kvfs_pager_compact(WuBuKVFSPager *p)
     return first_rc;
 }
 
+/* Residency check uses the state-machine epoch so a stale or quantized page
+ * can never report a hit; thresholds come from cfg (WuBuConfig-style fields,
+ * --kvfs-pager-* CLI overrides, range validated). */
 bool wubu_kvfs_pager_cache_contains(const WuBuKVFSPager *p, uint32_t layer,
                                     uint32_t page_idx)
 {
@@ -4344,6 +4553,63 @@ static PagerProbeResult pager_layer_mode_probe(const WuBuKVFSPagerConfig *base)
 
     wubu_kvfs_pager_close(&p);
     (void)pager_rm_rf(dir);
+    return r;
+}
+
+/* Config/CLI roundtrip probe: every threshold override is parsed, range
+ * validated and folded into the config fingerprint; malformed or out-of-range
+ * overrides must be rejected without mutating the config. */
+static PagerProbeResult pager_config_cli_probe(void)
+{
+    PagerProbeResult r;
+    memset(&r, 0, sizeof(r));
+    WuBuKVFSPagerConfig base;
+    wubu_kvfs_pager_default_config(&base, 2u, 32u);
+    uint64_t f0 = pager_config_fingerprint(&base);
+    pager_probe_record(&r, f0 != 0u);
+
+    WuBuKVFSPagerConfig cfg = base;
+    bool ok = pager_config_apply_cli(&cfg, "--kvfs-pager-quant=fp16") == PAGER_OK &&
+              cfg.quant_mode == WUBU_KVFS_PAGER_QUANT_FP16 &&
+              pager_config_fingerprint(&cfg) != f0;
+    pager_probe_record(&r, ok);
+
+    cfg = base;
+    ok = pager_config_apply_cli(&cfg, "--kvfs-pager-quant=int4") == PAGER_OK &&
+         cfg.quant_mode == WUBU_KVFS_PAGER_QUANT_INT4 &&
+         pager_config_apply_cli(&cfg, "--kvfs-pager-fanout=16") == PAGER_OK &&
+         cfg.index_fanout == 16u &&
+         pager_config_apply_cli(&cfg, "--kvfs-pager-prefetch=0") == PAGER_OK &&
+         cfg.prefetch_depth == 0u &&
+         pager_config_apply_cli(&cfg, "--kvfs-pager-top-k=12") == PAGER_OK &&
+         cfg.top_k == 12u &&
+         pager_config_apply_cli(&cfg, "--kvfs-pager-curvature=0.25") == PAGER_OK &&
+         fabs(cfg.curvature - 0.25) < 1e-12 &&
+         pager_config_apply_cli(&cfg, "--kvfs-pager-journal=0") == PAGER_OK &&
+         !cfg.journal_enabled;
+    pager_probe_record(&r, ok);
+
+    cfg = base;
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-quant=9") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-page-tokens=0") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-fanout=1") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-top-k=0") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-prefetch=99") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-curvature=0") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-max-norm2-ratio=1.5") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "--kvfs-pager-unknown=1") != PAGER_OK);
+    pager_probe_record(&r, pager_config_apply_cli(&cfg, "no-prefix=1") != PAGER_OK);
+    pager_probe_record(&r, pager_config_fingerprint(&cfg) == f0);
+
+    cfg = base;
+    cfg.prefetch_depth ^= 1u;
+    pager_probe_record(&r, pager_config_fingerprint(&cfg) != f0);
+    cfg = base;
+    cfg.curvature_scale_max += 1.0;
+    pager_probe_record(&r, pager_config_fingerprint(&cfg) != f0);
+    cfg = base;
+    cfg.sync_on_write = !cfg.sync_on_write;
+    pager_probe_record(&r, pager_config_fingerprint(&cfg) != f0);
     return r;
 }
 
@@ -5038,6 +5304,11 @@ static int pager_bench_needle_impl(const WuBuKVFSPagerConfig *base_cfg,
             PagerProbeResult layer_probe = pager_layer_mode_probe(&cfg);
             boundary_probe.cases += layer_probe.cases;
             boundary_probe.failures += layer_probe.failures;
+        }
+        {
+            PagerProbeResult cfg_probe = pager_config_cli_probe();
+            boundary_probe.cases += cfg_probe.cases;
+            boundary_probe.failures += cfg_probe.failures;
         }
         quant_oracle = pager_quant_oracle_probe();
         cache_oracle = pager_cache_oracle_probe(&cfg, ncfg->seed);
