@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -40,6 +41,130 @@ static double flex_clamp(double v, double lo, double hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+/* ==========================================================================
+ * Structured per-call telemetry for the audited flex-training path
+ *
+ * A fixed slot table gives bounded cardinality (one slot per audited op) so
+ * the scorecard/history JSONL cannot grow without limit. Every slot keeps
+ * call totals, error totals, saturation totals, and timing aggregates; the
+ * JSONL row always emits every required field.
+ * ========================================================================== */
+
+typedef enum {
+    WUBU_FLEX_OP_POINCARE_DIST = 0,
+    WUBU_FLEX_OP_BALL_PROJECT = 1,
+    WUBU_FLEX_OP_SVD_RANK_K = 2,
+    WUBU_FLEX_OP_MLA_COMPRESS = 3,
+    WUBU_FLEX_OP_MLA_EXPAND_KV = 4,
+    WUBU_FLEX_OP_MLA_FORWARD = 5,
+    WUBU_FLEX_OP_MLA_KV_RATIO = 6,
+    WUBU_FLEX_OP_COUNT = 7
+} WuBuFlexTelemetryOp;
+
+#define WUBU_FLEX_TELEMETRY_SLOTS WUBU_FLEX_OP_COUNT
+
+typedef struct {
+    uint64_t calls;
+    uint64_t errors;
+    uint64_t saturated;
+    double total_us;
+    double max_us;
+    double last_us;
+} WuBuFlexTelemetrySlot;
+
+static const char *const kFlexTelemetryNames[WUBU_FLEX_OP_COUNT] = {
+    "poincare_dist", "ball_project", "svd_rank_k",
+    "mla_compress", "mla_expand_kv", "mla_forward", "mla_kv_ratio"
+};
+
+static WuBuFlexTelemetrySlot g_flex_telemetry[WUBU_FLEX_OP_COUNT];
+static pthread_mutex_t g_flex_telemetry_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static double flex_telemetry_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static void flex_telemetry_record(int op, int rc, int saturated, double t0) {
+    if (op < 0 || op >= WUBU_FLEX_OP_COUNT) return;
+    double elapsed = flex_telemetry_now_us() - t0;
+    if (!isfinite(elapsed) || elapsed < 0.0) elapsed = 0.0;
+    pthread_mutex_lock(&g_flex_telemetry_lock);
+    WuBuFlexTelemetrySlot *slot = &g_flex_telemetry[op];
+    slot->calls++;
+    if (rc != kFlexOk) slot->errors++;
+    if (saturated) slot->saturated++;
+    slot->total_us += elapsed;
+    if (elapsed > slot->max_us) slot->max_us = elapsed;
+    slot->last_us = elapsed;
+    pthread_mutex_unlock(&g_flex_telemetry_lock);
+}
+
+int wubu_flex_telemetry_reset(void) {
+    pthread_mutex_lock(&g_flex_telemetry_lock);
+    memset(g_flex_telemetry, 0, sizeof(g_flex_telemetry));
+    pthread_mutex_unlock(&g_flex_telemetry_lock);
+    return kFlexOk;
+}
+
+size_t wubu_flex_telemetry_slots(void) { return WUBU_FLEX_OP_COUNT; }
+
+int wubu_flex_telemetry_get(int op, WuBuFlexTelemetrySlot *out) {
+    if (!out || op < 0 || op >= WUBU_FLEX_OP_COUNT) return kFlexErrArgs;
+    pthread_mutex_lock(&g_flex_telemetry_lock);
+    *out = g_flex_telemetry[op];
+    pthread_mutex_unlock(&g_flex_telemetry_lock);
+    return kFlexOk;
+}
+
+/* One self-checking JSONL row with every required field populated. */
+int wubu_flex_telemetry_jsonl_line(int op, char *buf, size_t cap) {
+    if (!buf || cap == 0 || op < 0 || op >= WUBU_FLEX_OP_COUNT) {
+        return kFlexErrArgs;
+    }
+    WuBuFlexTelemetrySlot s;
+    if (wubu_flex_telemetry_get(op, &s) != kFlexOk) return kFlexErrArgs;
+    double avg = s.calls ? s.total_us / (double)s.calls : 0.0;
+    int n = snprintf(buf, cap,
+                     "{\"kind\":\"flex_telemetry\",\"op\":\"%s\","
+                     "\"calls\":%llu,\"errors\":%llu,\"saturated\":%llu,"
+                     "\"total_us\":%.3f,\"avg_us\":%.3f,\"max_us\":%.3f}",
+                     kFlexTelemetryNames[op],
+                     (unsigned long long)s.calls,
+                     (unsigned long long)s.errors,
+                     (unsigned long long)s.saturated,
+                     isfinite(s.total_us) ? s.total_us : 0.0,
+                     isfinite(avg) ? avg : 0.0,
+                     isfinite(s.max_us) ? s.max_us : 0.0);
+    if (n < 0 || (size_t)n >= cap) return kFlexErrCap;
+    return kFlexOk;
+}
+
+/* Append the bounded telemetry rows to a scorecard/history JSONL file. */
+int wubu_flex_telemetry_emit_jsonl(const char *path, size_t *out_lines) {
+    if (out_lines) *out_lines = 0;
+    if (!path || !*path) return kFlexErrArgs;
+    FILE *fp = fopen(path, "a");
+    if (!fp) return kFlexErrArgs;
+    size_t written = 0;
+    char line[512];
+    for (int op = 0; op < WUBU_FLEX_OP_COUNT; ++op) {
+        if (wubu_flex_telemetry_jsonl_line(op, line, sizeof(line)) != kFlexOk) {
+            fclose(fp);
+            return kFlexErrNumeric;
+        }
+        if (fputs(line, fp) == EOF || fputc('\n', fp) == EOF) {
+            fclose(fp);
+            return kFlexErrNumeric;
+        }
+        written++;
+    }
+    if (fclose(fp) != 0) return kFlexErrNumeric;
+    if (out_lines) *out_lines = written;
+    return kFlexOk;
 }
 
 /* Largest component magnitude, used to evaluate norms without overflow. */
@@ -1185,9 +1310,9 @@ int wubu_flex_svd_rank_k_scratch(const double *a, size_t m, size_t n, size_t k,
     return kFlexOk;
 }
 
-int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
-                         double *out_approx, double *out_rel_err,
-                         double *out_singular_values) {
+static int flex_svd_rank_k_impl(const double *a, size_t m, size_t n, size_t k,
+                                double *out_approx, double *out_rel_err,
+                                double *out_singular_values) {
     if (!a || m == 0 || n == 0) return kFlexErrArgs;
     if (n > SIZE_MAX / n || m > SIZE_MAX / n) return kFlexErrArgs;
     size_t total = m * n;
@@ -1208,6 +1333,16 @@ int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
     int rc = wubu_flex_svd_rank_k_scratch(a, m, n, k, out_approx, out_rel_err,
                                           out_singular_values, scratch, bytes);
     free(scratch);
+    return rc;
+}
+
+int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
+                         double *out_approx, double *out_rel_err,
+                         double *out_singular_values) {
+    double t0 = flex_telemetry_now_us();
+    int rc = flex_svd_rank_k_impl(a, m, n, k, out_approx, out_rel_err,
+                                  out_singular_values);
+    flex_telemetry_record(WUBU_FLEX_OP_SVD_RANK_K, rc, 0, t0);
     return rc;
 }
 
@@ -1342,7 +1477,10 @@ static int flex_ball_project_status(double c, double *x, size_t d,
 }
 
 void wubu_flex_ball_project(double c, double *x, size_t d, double max_norm_sq) {
-    (void)flex_ball_project_status(c, x, d, max_norm_sq, NULL);
+    double t0 = flex_telemetry_now_us();
+    int saturated = 0;
+    int rc = flex_ball_project_status(c, x, d, max_norm_sq, &saturated);
+    flex_telemetry_record(WUBU_FLEX_OP_BALL_PROJECT, rc, saturated, t0);
 }
 
 static double flex_euclidean_dist(const double *u, const double *v, size_t d) {
@@ -1365,7 +1503,8 @@ static double flex_euclidean_dist(const double *u, const double *v, size_t d) {
     return sqrt(sum) * m;
 }
 
-double wubu_flex_poincare_dist(double c, const double *u, const double *v, size_t d) {
+static double flex_poincare_dist_impl(double c, const double *u, const double *v,
+                                      size_t d) {
     if (!u || !v) return 0.0;
     if (d == 0) return 0.0;
     for (size_t i = 0; i < d; ++i) {
@@ -1411,6 +1550,14 @@ double wubu_flex_poincare_dist(double c, const double *u, const double *v, size_
     if (!(sqrtc > 0.0) || !isfinite(sqrtc)) return flex_euclidean_dist(u, v, d);
     double dist = acosh(alpha) / sqrtc;
     if (!isfinite(dist) || dist < 0.0) dist = DBL_MAX;
+    return dist;
+}
+
+double wubu_flex_poincare_dist(double c, const double *u, const double *v, size_t d) {
+    double t0 = flex_telemetry_now_us();
+    double dist = flex_poincare_dist_impl(c, u, v, d);
+    int rc = (u && v && isfinite(dist)) ? kFlexOk : kFlexErrArgs;
+    flex_telemetry_record(WUBU_FLEX_OP_POINCARE_DIST, rc, 0, t0);
     return dist;
 }
 
@@ -1606,7 +1753,7 @@ static void mla_matvec(const double *w, const double *x, double *out,
     }
 }
 
-double wubu_mla_kv_compression_ratio(const WuBuMlaCfg *cfg) {
+static double flex_mla_kv_compression_ratio_impl(const WuBuMlaCfg *cfg) {
     if (!cfg || cfg->n_heads == 0 || cfg->d_head == 0) return 0.0;
     if (cfg->d_head > SIZE_MAX / 2 || cfg->n_heads > SIZE_MAX / (2 * cfg->d_head)) {
         return 0.0;
@@ -1618,9 +1765,19 @@ double wubu_mla_kv_compression_ratio(const WuBuMlaCfg *cfg) {
     return isfinite(ratio) ? ratio : 0.0;
 }
 
+double wubu_mla_kv_compression_ratio(const WuBuMlaCfg *cfg) {
+    double t0 = flex_telemetry_now_us();
+    double ratio = flex_mla_kv_compression_ratio_impl(cfg);
+    int rc = (cfg && cfg->n_heads > 0 && cfg->d_head > 0 && isfinite(ratio))
+           ? kFlexOk : kFlexErrArgs;
+    flex_telemetry_record(WUBU_FLEX_OP_MLA_KV_RATIO, rc, 0, t0);
+    return ratio;
+}
+
 /* Compress with the runtime AVX2/AVX-512-dispatched matvec; the scalar
  * oracle in flex_dot_small remains for differential validation. */
-int wubu_mla_compress(const WuBuMla *mla, const double *h, double *latent) {
+static int flex_mla_compress_impl(const WuBuMla *mla, const double *h,
+                                  double *latent) {
     if (!mla || !h || !latent || !mla_dims_valid(&mla->cfg)) return kFlexErrArgs;
     const WuBuMlaCfg *cfg = &mla->cfg;
     if (!wubu_flex_all_finite(h, cfg->d_model)) return kFlexErrNonFinite;
@@ -1632,10 +1789,17 @@ int wubu_mla_compress(const WuBuMla *mla, const double *h, double *latent) {
     return kFlexOk;
 }
 
+int wubu_mla_compress(const WuBuMla *mla, const double *h, double *latent) {
+    double t0 = flex_telemetry_now_us();
+    int rc = flex_mla_compress_impl(mla, h, latent);
+    flex_telemetry_record(WUBU_FLEX_OP_MLA_COMPRESS, rc, 0, t0);
+    return rc;
+}
+
 /* Expand a cached latent with the runtime AVX2/AVX-512 kernels instead of
  * rebuilding dense K/V every decode step (see the absorbed forward path). */
-int wubu_mla_expand_kv(const WuBuMla *mla, const double *latent,
-                       double *k, double *v) {
+static int flex_mla_expand_kv_impl(const WuBuMla *mla, const double *latent,
+                                   double *k, double *v) {
     if (!mla || !latent || !k || !v || !mla_dims_valid(&mla->cfg)) {
         return kFlexErrArgs;
     }
@@ -1651,6 +1815,14 @@ int wubu_mla_expand_kv(const WuBuMla *mla, const double *latent,
     flex_clamp_norm_sq(k, nd, limit);
     flex_clamp_norm_sq(v, nd, limit);
     return kFlexOk;
+}
+
+int wubu_mla_expand_kv(const WuBuMla *mla, const double *latent,
+                       double *k, double *v) {
+    double t0 = flex_telemetry_now_us();
+    int rc = flex_mla_expand_kv_impl(mla, latent, k, v);
+    flex_telemetry_record(WUBU_FLEX_OP_MLA_EXPAND_KV, rc, 0, t0);
+    return rc;
 }
 
 /* Absorbed dense projection: W_abs = W_up * W_down is packed into a
@@ -2374,8 +2546,8 @@ int wubu_mla_forward_scratch(const WuBuMla *mla, const double *h, size_t T,
 /* Runtime AVX2/AVX-512-dispatched absorbed MLA forward with a bounded
  * 64-byte-aligned scratch buffer allocated once per call (reuse the scratch
  * variant to eliminate even this allocation). */
-int wubu_mla_forward(const WuBuMla *mla, const double *h, size_t T,
-                     double *out, double *out_max_bn2) {
+static int flex_mla_forward_impl(const WuBuMla *mla, const double *h, size_t T,
+                                 double *out, double *out_max_bn2) {
     if (!mla || !h || !out || T == 0 || !mla_dims_valid(&mla->cfg)) {
         return kFlexErrArgs;
     }
@@ -2386,6 +2558,14 @@ int wubu_mla_forward(const WuBuMla *mla, const double *h, size_t T,
     int rc = wubu_mla_forward_scratch(mla, h, T, out, out_max_bn2, scratch,
                                       bytes);
     free(scratch);
+    return rc;
+}
+
+int wubu_mla_forward(const WuBuMla *mla, const double *h, size_t T,
+                     double *out, double *out_max_bn2) {
+    double t0 = flex_telemetry_now_us();
+    int rc = flex_mla_forward_impl(mla, h, T, out, out_max_bn2);
+    flex_telemetry_record(WUBU_FLEX_OP_MLA_FORWARD, rc, 0, t0);
     return rc;
 }
 
@@ -5008,6 +5188,32 @@ int wubu_grpo_update_masked(WuBuGrpoPolicy *policy,
                             ref_state, ref_action, loss_mask, 1, stats);
 }
 
+/* Packed uint8 token mask variant: bit i selects rollout i (1 = supervised,
+ * 0 = padded). Padded entries contribute zero loss and zero gradient. */
+int wubu_grpo_update_masked_packed(WuBuGrpoPolicy *policy,
+                                   const WuBuRlPrompt *prompts,
+                                   size_t n_prompts,
+                                   const WuBuRewardCfg *reward_cfg,
+                                   const WuBuGrpoStageCfg *stage_cfg,
+                                   const double *ref_state,
+                                   const double *ref_action,
+                                   const uint8_t *packed_mask,
+                                   WuBuGrpoStats *stats) {
+    if (!policy || !prompts || !stage_cfg || !packed_mask) return kFlexErrArgs;
+    size_t G = stage_cfg->group_size ? stage_cfg->group_size : 1;
+    if (n_prompts == 0 || n_prompts > SIZE_MAX / G) return kFlexErrArgs;
+    size_t total = n_prompts * G;
+    double *mask = (double *)calloc(total, sizeof(double));
+    if (!mask) return kFlexErrAlloc;
+    for (size_t i = 0; i < total; ++i) {
+        mask[i] = ((packed_mask[i >> 3] >> (i & 7u)) & 1u) ? 1.0 : 0.0;
+    }
+    int rc = grpo_update_impl(policy, prompts, n_prompts, reward_cfg,
+                              stage_cfg, ref_state, ref_action, mask, 1, stats);
+    free(mask);
+    return rc;
+}
+
 /* Multi-stage GRPO loop with batched parallel rollouts and aligned bounded
  * buffers; each stage reuses the frozen reference-policy snapshot. */
 int wubu_grpo_run_stage(WuBuGrpoPolicy *policy,
@@ -5856,6 +6062,46 @@ int wubu_grpo_self_test(uint64_t seed, size_t *out_failures) {
         wubu_grpo_policy_destroy(&twin);
     }
     wubu_grpo_policy_destroy(&pol);
+    /* Packed uint8 mask: an all-zero packed mask means every response is
+     * padded, so no parameter may move (zero padded-token gradient leakage). */
+    {
+        WuBuGrpoPolicy pz;
+        memset(&pz, 0, sizeof(pz));
+        if (wubu_grpo_policy_init(&pz, &pcfg, 91u) == kFlexOk) {
+            size_t ns = pcfg.n_prompts * pcfg.d_state;
+            size_t na = pz.n_actions * pcfg.d_state;
+            double *s0 = (double *)malloc(ns * sizeof(double));
+            double *a0 = (double *)malloc(na * sizeof(double));
+            if (!s0 || !a0) {
+                failures++;
+            } else {
+                memcpy(s0, pz.state, ns * sizeof(double));
+                memcpy(a0, pz.action, na * sizeof(double));
+                WuBuGrpoStageCfg zstg;
+                wubu_grpo_stage_default_cfg(&zstg);
+                zstg.group_size = 2;
+                zstg.ppo_epochs = 1;
+                uint8_t zero_packed[4] = {0, 0, 0, 0};
+                WuBuGrpoStats zs;
+                if (wubu_grpo_update_masked_packed(&pz, prompts, pcfg.n_prompts,
+                                                   &rcfg, &zstg, NULL, NULL,
+                                                   zero_packed, &zs) !=
+                        kFlexOk ||
+                    !zs.finite) {
+                    failures++;
+                }
+                if (memcmp(s0, pz.state, ns * sizeof(double)) != 0 ||
+                    memcmp(a0, pz.action, na * sizeof(double)) != 0) {
+                    failures++;
+                }
+            }
+            free(s0);
+            free(a0);
+            wubu_grpo_policy_destroy(&pz);
+        } else {
+            failures++;
+        }
+    }
     /* 5k-step high-LR saturation sweep: the ball projection guard keeps
      * max_bn2 below 0.95 with a finite loss on every iteration. */
     WuBuGrpoPolicyCfg hcfg;
@@ -6934,6 +7180,16 @@ typedef struct {
     double mtp_tv_weight;            /* blended total-variation objective */
     double grpo_kl_eps;              /* stable log-ratio KL epsilon */
     double grpo_adv_scale_floor;     /* advantage scale correction floor */
+    double sft_label_smoothing;      /* SFT masked CE smoothing, [0, 0.5] */
+    double sft_loss_ceil;            /* SFT masked CE cap, > 0 */
+    double pref_beta;                /* preference beta, > 0 */
+    double pref_label_smoothing;     /* preference smoothing, [0, 0.5] */
+    double pref_logp_clamp;          /* preference log-prob clamp, > 0 */
+    double pref_loss_ceil;           /* preference loss cap, > 0 */
+    double reward_w_arithmetic;      /* verifiable reward weight, >= 0 */
+    double reward_w_format;          /* verifiable reward weight, >= 0 */
+    double reward_w_logic;           /* verifiable reward weight, >= 0 */
+    uint64_t verifier_timeout_work;  /* deterministic verifier work budget */
     uint32_t compact_format;         /* WuBuCompactFormat selector */
     uint64_t fingerprint;
 } WuBuFlexThresholds;
@@ -6949,6 +7205,16 @@ void wubu_flex_thresholds_default(WuBuFlexThresholds *cfg) {
     cfg->mtp_tv_weight = 0.0;
     cfg->grpo_kl_eps = 1e-5;
     cfg->grpo_adv_scale_floor = 1e-2;
+    cfg->sft_label_smoothing = 0.0;
+    cfg->sft_loss_ceil = 1e6;
+    cfg->pref_beta = 0.1;
+    cfg->pref_label_smoothing = 0.0;
+    cfg->pref_logp_clamp = 64.0;
+    cfg->pref_loss_ceil = 1e6;
+    cfg->reward_w_arithmetic = 0.7;
+    cfg->reward_w_format = 0.2;
+    cfg->reward_w_logic = 0.1;
+    cfg->verifier_timeout_work = 4096;
     cfg->compact_format = (uint32_t)WUBU_COMPACT_F32;
     cfg->fingerprint = 0;
 }
@@ -6979,6 +7245,25 @@ uint64_t wubu_flex_thresholds_fingerprint(const WuBuFlexThresholds *cfg) {
     h = flex_thresholds_mix(h, bits);
     memcpy(&bits, &cfg->grpo_adv_scale_floor, sizeof(bits));
     h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->sft_label_smoothing, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->sft_loss_ceil, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->pref_beta, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->pref_label_smoothing, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->pref_logp_clamp, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->pref_loss_ceil, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->reward_w_arithmetic, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->reward_w_format, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    memcpy(&bits, &cfg->reward_w_logic, sizeof(bits));
+    h = flex_thresholds_mix(h, bits);
+    h = flex_thresholds_mix(h, cfg->verifier_timeout_work);
     h = flex_thresholds_mix(h, (uint64_t)cfg->compact_format);
     return h;
 }
@@ -7020,6 +7305,35 @@ int wubu_flex_thresholds_validate(const WuBuFlexThresholds *cfg) {
         cfg->grpo_adv_scale_floor > 1.0) {
         return kFlexErrArgs;
     }
+    if (!isfinite(cfg->sft_label_smoothing) || cfg->sft_label_smoothing < 0.0 ||
+        cfg->sft_label_smoothing > 0.5) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(cfg->sft_loss_ceil) || !(cfg->sft_loss_ceil > 0.0)) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(cfg->pref_beta) || !(cfg->pref_beta > 0.0)) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(cfg->pref_label_smoothing) ||
+        cfg->pref_label_smoothing < 0.0 || cfg->pref_label_smoothing > 0.5) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(cfg->pref_logp_clamp) || !(cfg->pref_logp_clamp > 0.0)) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(cfg->pref_loss_ceil) || !(cfg->pref_loss_ceil > 0.0)) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(cfg->reward_w_arithmetic) || cfg->reward_w_arithmetic < 0.0 ||
+        !isfinite(cfg->reward_w_format) || cfg->reward_w_format < 0.0 ||
+        !isfinite(cfg->reward_w_logic) || cfg->reward_w_logic < 0.0) {
+        return kFlexErrArgs;
+    }
+    double wsum = cfg->reward_w_arithmetic + cfg->reward_w_format +
+                  cfg->reward_w_logic;
+    if (!isfinite(wsum) || !(wsum > 0.0)) return kFlexErrArgs;
+    if (cfg->verifier_timeout_work == 0) return kFlexErrArgs;
     if (cfg->compact_format > (uint32_t)WUBU_COMPACT_TERNARY) {
         return kFlexErrArgs;
     }
@@ -7067,6 +7381,38 @@ int wubu_flex_thresholds_parse_cli(WuBuFlexThresholds *cfg, int argc,
         } else if (strncmp(arg, "--flex-grpo-adv-scale=", 22u) == 0) {
             if (flex_parse_double_arg(arg + 22, &v) != kFlexOk) return kFlexErrArgs;
             tmp.grpo_adv_scale_floor = v;
+        } else if (strncmp(arg, "--flex-sft-label-smoothing=", 27u) == 0) {
+            if (flex_parse_double_arg(arg + 27, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.sft_label_smoothing = v;
+        } else if (strncmp(arg, "--flex-sft-loss-ceil=", 21u) == 0) {
+            if (flex_parse_double_arg(arg + 21, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.sft_loss_ceil = v;
+        } else if (strncmp(arg, "--flex-pref-beta=", 17u) == 0) {
+            if (flex_parse_double_arg(arg + 17, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.pref_beta = v;
+        } else if (strncmp(arg, "--flex-pref-label-smoothing=", 28u) == 0) {
+            if (flex_parse_double_arg(arg + 28, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.pref_label_smoothing = v;
+        } else if (strncmp(arg, "--flex-pref-logp-clamp=", 23u) == 0) {
+            if (flex_parse_double_arg(arg + 23, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.pref_logp_clamp = v;
+        } else if (strncmp(arg, "--flex-pref-loss-ceil=", 22u) == 0) {
+            if (flex_parse_double_arg(arg + 22, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.pref_loss_ceil = v;
+        } else if (strncmp(arg, "--flex-reward-w-arithmetic=", 27u) == 0) {
+            if (flex_parse_double_arg(arg + 27, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.reward_w_arithmetic = v;
+        } else if (strncmp(arg, "--flex-reward-w-format=", 23u) == 0) {
+            if (flex_parse_double_arg(arg + 23, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.reward_w_format = v;
+        } else if (strncmp(arg, "--flex-reward-w-logic=", 22u) == 0) {
+            if (flex_parse_double_arg(arg + 22, &v) != kFlexOk) return kFlexErrArgs;
+            tmp.reward_w_logic = v;
+        } else if (strncmp(arg, "--flex-verifier-timeout-work=", 29u) == 0) {
+            char *end = NULL;
+            unsigned long long wv = strtoull(arg + 29, &end, 10);
+            if (!end || *end != '\0' || wv == 0) return kFlexErrArgs;
+            tmp.verifier_timeout_work = (uint64_t)wv;
         } else if (strncmp(arg, "--flex-compact-format=", 22u) == 0) {
             char *end = NULL;
             unsigned long fv = strtoul(arg + 22, &end, 10);
@@ -7092,6 +7438,36 @@ int wubu_flex_thresholds_apply_stage(WuBuGrpoStageCfg *stage,
         stage->max_norm_sq = cfg->ball_guard_max_norm_sq;
     }
     if (stage->advantage_eps == 0.0) stage->advantage_eps = cfg->poincare_eps;
+    return kFlexOk;
+}
+
+int wubu_flex_thresholds_apply_sft(const WuBuFlexThresholds *cfg,
+                                   WuBuSftCfg *sft) {
+    if (!cfg || !sft) return kFlexErrArgs;
+    if (wubu_flex_thresholds_validate(cfg) != kFlexOk) return kFlexErrArgs;
+    sft->label_smoothing = cfg->sft_label_smoothing;
+    sft->loss_ceil = cfg->sft_loss_ceil;
+    return kFlexOk;
+}
+
+int wubu_flex_thresholds_apply_preference(const WuBuFlexThresholds *cfg,
+                                          WuBuPreferenceCfg *pref) {
+    if (!cfg || !pref) return kFlexErrArgs;
+    if (wubu_flex_thresholds_validate(cfg) != kFlexOk) return kFlexErrArgs;
+    pref->beta = cfg->pref_beta;
+    pref->label_smoothing = cfg->pref_label_smoothing;
+    pref->logp_clamp = cfg->pref_logp_clamp;
+    pref->loss_ceil = cfg->pref_loss_ceil;
+    return kFlexOk;
+}
+
+int wubu_flex_thresholds_apply_reward(const WuBuFlexThresholds *cfg,
+                                      WuBuRewardCfg *reward) {
+    if (!cfg || !reward) return kFlexErrArgs;
+    if (wubu_flex_thresholds_validate(cfg) != kFlexOk) return kFlexErrArgs;
+    reward->w_arithmetic = cfg->reward_w_arithmetic;
+    reward->w_format = cfg->reward_w_format;
+    reward->w_logic = cfg->reward_w_logic;
     return kFlexOk;
 }
 
@@ -7643,6 +8019,31 @@ size_t wubu_grpo_ref_logprob16_bytes(const WuBuGrpoRefLogProbCache16 *cache) {
          + cache->rows * sizeof(double);
 }
 
+/* Compact fp16 preference reference cache: one row per pair with the chosen
+ * (col 0) and rejected (col 1) reference sequence log-probabilities. */
+int wubu_preference_ref16_init(WuBuGrpoRefLogProbCache16 *cache,
+                               size_t n_pairs) {
+    return wubu_grpo_ref_logprob16_init(cache, n_pairs, 2u);
+}
+
+int wubu_preference_ref16_put(WuBuGrpoRefLogProbCache16 *cache, size_t pair,
+                              double ref_chosen, double ref_rejected) {
+    double row[2] = {ref_chosen, ref_rejected};
+    return wubu_grpo_ref_logprob16_put(cache, pair, row, 2u);
+}
+
+int wubu_preference_ref16_get(const WuBuGrpoRefLogProbCache16 *cache,
+                              size_t pair, double *out_chosen,
+                              double *out_rejected) {
+    double row[2];
+    if (!out_chosen || !out_rejected) return kFlexErrArgs;
+    int rc = wubu_grpo_ref_logprob16_get(cache, pair, row, 2u);
+    if (rc != kFlexOk) return rc;
+    *out_chosen = row[0];
+    *out_rejected = row[1];
+    return kFlexOk;
+}
+
 int wubu_flex_mask_pack(const double *mask, size_t n, uint8_t *packed,
                         size_t packed_len) {
     if (!mask || !packed || n == 0) return kFlexErrArgs;
@@ -7665,6 +8066,644 @@ int wubu_flex_mask_unpack(const uint8_t *packed, size_t n, double *mask) {
 
 size_t wubu_flex_mask_packed_bytes(size_t n) { return (n + 7u) / 8u; }
 
+/* ==========================================================================
+ * CRC-protected self-describing checkpoint sections + replay verification
+ *
+ * Every section is [64-byte header][payload]. The header carries magic, kind,
+ * sequence, payload length, payload CRC32, header CRC32, and a label; any
+ * single-bit corruption in either part is rejected. Deserialisation rebuilds
+ * the caller-owned flex trainer state / MLA weights and replaying the same
+ * inputs after reload reproduces bit-identical outputs.
+ * ========================================================================== */
+
+#define WUBU_FLEX_CKPT_MAGIC 0x574C4658u /* "WFLX" */
+#define WUBU_FLEX_CKPT_HEADER 64u
+#define WUBU_FLEX_CKPT_KIND_TRAIN 1u
+#define WUBU_FLEX_CKPT_KIND_MLA 2u
+#define WUBU_FLEX_CKPT_LABEL_MAX 32u
+#define WUBU_FLEX_CKPT_MAX_PAYLOAD (64u * 1024u * 1024u)
+#define WUBU_FLEX_CKPT_VEC_MAX 16u
+
+static uint32_t flex_crc32(const uint8_t *data, size_t n) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static void flex_ckpt_put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t flex_ckpt_get_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void flex_ckpt_put_u64(uint8_t *p, uint64_t v) {
+    flex_ckpt_put_u32(p, (uint32_t)(v & 0xFFFFFFFFu));
+    flex_ckpt_put_u32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint64_t flex_ckpt_get_u64(const uint8_t *p) {
+    return (uint64_t)flex_ckpt_get_u32(p) |
+           ((uint64_t)flex_ckpt_get_u32(p + 4) << 32);
+}
+
+static void flex_ckpt_put_double(uint8_t *p, double v) {
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    flex_ckpt_put_u64(p, bits);
+}
+
+static double flex_ckpt_get_double(const uint8_t *p) {
+    uint64_t bits = flex_ckpt_get_u64(p);
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+int wubu_flex_crc32(const void *data, size_t n) {
+    if (!data && n > 0) return 0;
+    return (int)flex_crc32((const uint8_t *)data, n);
+}
+
+/* Assemble a self-describing section header with both CRCs filled in. */
+static int flex_ckpt_write_header(uint8_t *hdr, uint32_t kind, uint64_t seq,
+                                  uint64_t payload_bytes, uint32_t payload_crc,
+                                  const char *label) {
+    if (!hdr) return kFlexErrArgs;
+    memset(hdr, 0, WUBU_FLEX_CKPT_HEADER);
+    flex_ckpt_put_u32(hdr + 0, WUBU_FLEX_CKPT_MAGIC);
+    flex_ckpt_put_u32(hdr + 4, kind);
+    flex_ckpt_put_u64(hdr + 8, seq);
+    flex_ckpt_put_u64(hdr + 16, payload_bytes);
+    flex_ckpt_put_u32(hdr + 24, payload_crc);
+    if (label) {
+        size_t n = strlen(label);
+        if (n >= WUBU_FLEX_CKPT_LABEL_MAX) n = WUBU_FLEX_CKPT_LABEL_MAX - 1u;
+        memcpy(hdr + 32, label, n);
+    }
+    flex_ckpt_put_u32(hdr + 28, flex_crc32(hdr, WUBU_FLEX_CKPT_HEADER));
+    return kFlexOk;
+}
+
+/* Validate magic, header CRC, payload CRC, and bounds. Any mismatch rejects
+ * the whole section with kFlexErrNumeric. */
+static int flex_ckpt_check(const uint8_t *buf, size_t len, uint32_t *out_kind,
+                           uint64_t *out_seq, char *out_label,
+                           size_t label_cap, const uint8_t **out_payload,
+                           size_t *out_payload_len) {
+    if (!buf || len < WUBU_FLEX_CKPT_HEADER) return kFlexErrArgs;
+    if (flex_ckpt_get_u32(buf) != WUBU_FLEX_CKPT_MAGIC) return kFlexErrNumeric;
+    uint32_t stored_header_crc = flex_ckpt_get_u32(buf + 28);
+    uint8_t copy[WUBU_FLEX_CKPT_HEADER];
+    memcpy(copy, buf, WUBU_FLEX_CKPT_HEADER);
+    flex_ckpt_put_u32(copy + 28, 0u);
+    if (flex_crc32(copy, WUBU_FLEX_CKPT_HEADER) != stored_header_crc) {
+        return kFlexErrNumeric;
+    }
+    uint32_t kind = flex_ckpt_get_u32(buf + 4);
+    if (kind != WUBU_FLEX_CKPT_KIND_TRAIN &&
+        kind != WUBU_FLEX_CKPT_KIND_MLA) {
+        return kFlexErrNumeric;
+    }
+    uint64_t payload_bytes = flex_ckpt_get_u64(buf + 16);
+    if (payload_bytes > WUBU_FLEX_CKPT_MAX_PAYLOAD) return kFlexErrNumeric;
+    if ((uint64_t)len - WUBU_FLEX_CKPT_HEADER < payload_bytes) {
+        return kFlexErrNumeric;
+    }
+    const uint8_t *payload = buf + WUBU_FLEX_CKPT_HEADER;
+    if (flex_crc32(payload, (size_t)payload_bytes) !=
+        flex_ckpt_get_u32(buf + 24)) {
+        return kFlexErrNumeric;
+    }
+    if (out_label && label_cap > 0) {
+        size_t n = 0;
+        while (n + 1u < label_cap && n < WUBU_FLEX_CKPT_LABEL_MAX &&
+               buf[32 + n] != '\0') {
+            out_label[n] = (char)buf[32 + n];
+            n++;
+        }
+        out_label[n] = '\0';
+    }
+    if (out_kind) *out_kind = kind;
+    if (out_seq) *out_seq = flex_ckpt_get_u64(buf + 8);
+    if (out_payload) *out_payload = payload;
+    if (out_payload_len) *out_payload_len = (size_t)payload_bytes;
+    return kFlexOk;
+}
+
+/* ---- Flex trainer state (thresholds + curvature + replay vector) -------- */
+
+typedef struct {
+    WuBuFlexThresholds thresholds;
+    double c;
+    double ball_radius_sq;
+    double lr;
+    double max_bn2;
+    uint64_t step;
+    uint64_t rng;
+    size_t vec_len;
+    double vec[WUBU_FLEX_CKPT_VEC_MAX];
+} WuBuFlexTrainState;
+
+int wubu_flex_train_state_init(WuBuFlexTrainState *st,
+                               const WuBuFlexThresholds *thr, double c,
+                               double ball_radius_sq, double lr) {
+    if (!st) return kFlexErrArgs;
+    WuBuFlexThresholds local;
+    if (thr) {
+        local = *thr;
+    } else {
+        wubu_flex_thresholds_default(&local);
+    }
+    if (wubu_flex_thresholds_validate(&local) != kFlexOk) return kFlexErrArgs;
+    if (!isfinite(c) || !(c > 0.0)) return kFlexErrArgs;
+    if (!isfinite(ball_radius_sq) || !(ball_radius_sq > 0.0)) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(lr) || lr < 0.0) return kFlexErrArgs;
+    memset(st, 0, sizeof(*st));
+    st->thresholds = local;
+    st->thresholds.fingerprint = wubu_flex_thresholds_fingerprint(&local);
+    st->c = c;
+    st->ball_radius_sq = ball_radius_sq;
+    st->lr = lr;
+    return kFlexOk;
+}
+
+#define WUBU_FLEX_TRAIN_PAYLOAD_FIXED ((21u + 6u) * 8u)
+
+int wubu_flex_train_state_serialize(const WuBuFlexTrainState *st,
+                                    uint64_t sequence, uint8_t *buf,
+                                    size_t cap, size_t *out_len) {
+    if (!st || !buf || st->vec_len > WUBU_FLEX_CKPT_VEC_MAX) {
+        return kFlexErrArgs;
+    }
+    if (wubu_flex_thresholds_validate(&st->thresholds) != kFlexOk) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(st->c) || !(st->c > 0.0) ||
+        !isfinite(st->ball_radius_sq) || !(st->ball_radius_sq > 0.0) ||
+        !isfinite(st->lr) || !isfinite(st->max_bn2)) {
+        return kFlexErrNonFinite;
+    }
+    size_t payload_len = WUBU_FLEX_TRAIN_PAYLOAD_FIXED +
+                         st->vec_len * sizeof(double);
+    if (cap < WUBU_FLEX_CKPT_HEADER + payload_len) return kFlexErrCap;
+    uint8_t *p = buf + WUBU_FLEX_CKPT_HEADER;
+    const WuBuFlexThresholds *t = &st->thresholds;
+    flex_ckpt_put_double(p +   0, t->ball_guard_max_norm_sq);
+    flex_ckpt_put_double(p +   8, t->poincare_eps);
+    flex_ckpt_put_double(p +  16, t->poincare_scale_floor);
+    flex_ckpt_put_double(p +  24, t->svd_rel_err_floor);
+    flex_ckpt_put_double(p +  32, t->mla_quant_scale_floor);
+    flex_ckpt_put_double(p +  40, t->mtp_tv_weight);
+    flex_ckpt_put_double(p +  48, t->grpo_kl_eps);
+    flex_ckpt_put_double(p +  56, t->grpo_adv_scale_floor);
+    flex_ckpt_put_double(p +  64, t->sft_label_smoothing);
+    flex_ckpt_put_double(p +  72, t->sft_loss_ceil);
+    flex_ckpt_put_double(p +  80, t->pref_beta);
+    flex_ckpt_put_double(p +  88, t->pref_label_smoothing);
+    flex_ckpt_put_double(p +  96, t->pref_logp_clamp);
+    flex_ckpt_put_double(p + 104, t->pref_loss_ceil);
+    flex_ckpt_put_double(p + 112, t->reward_w_arithmetic);
+    flex_ckpt_put_double(p + 120, t->reward_w_format);
+    flex_ckpt_put_double(p + 128, t->reward_w_logic);
+    flex_ckpt_put_double(p + 136, st->c);
+    flex_ckpt_put_double(p + 144, st->ball_radius_sq);
+    flex_ckpt_put_double(p + 152, st->lr);
+    flex_ckpt_put_double(p + 160, st->max_bn2);
+    flex_ckpt_put_u64(p + 168, t->verifier_timeout_work);
+    flex_ckpt_put_u64(p + 176, (uint64_t)t->compact_format);
+    flex_ckpt_put_u64(p + 184, t->fingerprint);
+    flex_ckpt_put_u64(p + 192, st->step);
+    flex_ckpt_put_u64(p + 200, st->rng);
+    flex_ckpt_put_u64(p + 208, (uint64_t)st->vec_len);
+    for (size_t i = 0; i < st->vec_len; ++i) {
+        flex_ckpt_put_double(p + 216 + i * 8u, st->vec[i]);
+    }
+    uint32_t payload_crc = flex_crc32(p, payload_len);
+    if (flex_ckpt_write_header(buf, WUBU_FLEX_CKPT_KIND_TRAIN, sequence,
+                               (uint64_t)payload_len, payload_crc,
+                               "flex_train_state") != kFlexOk) {
+        return kFlexErrNumeric;
+    }
+    if (out_len) *out_len = WUBU_FLEX_CKPT_HEADER + payload_len;
+    return kFlexOk;
+}
+
+int wubu_flex_train_state_deserialize(const uint8_t *buf, size_t len,
+                                      WuBuFlexTrainState *out,
+                                      uint64_t *out_sequence) {
+    if (!out) return kFlexErrArgs;
+    uint32_t kind = 0;
+    uint64_t seq = 0;
+    const uint8_t *p = NULL;
+    size_t payload_len = 0;
+    int rc = flex_ckpt_check(buf, len, &kind, &seq, NULL, 0, &p, &payload_len);
+    if (rc != kFlexOk) return rc;
+    if (kind != WUBU_FLEX_CKPT_KIND_TRAIN) return kFlexErrNumeric;
+    if (payload_len < WUBU_FLEX_TRAIN_PAYLOAD_FIXED) return kFlexErrNumeric;
+    WuBuFlexTrainState st;
+    memset(&st, 0, sizeof(st));
+    WuBuFlexThresholds *t = &st.thresholds;
+    t->ball_guard_max_norm_sq = flex_ckpt_get_double(p + 0);
+    t->poincare_eps = flex_ckpt_get_double(p + 8);
+    t->poincare_scale_floor = flex_ckpt_get_double(p + 16);
+    t->svd_rel_err_floor = flex_ckpt_get_double(p + 24);
+    t->mla_quant_scale_floor = flex_ckpt_get_double(p + 32);
+    t->mtp_tv_weight = flex_ckpt_get_double(p + 40);
+    t->grpo_kl_eps = flex_ckpt_get_double(p + 48);
+    t->grpo_adv_scale_floor = flex_ckpt_get_double(p + 56);
+    t->sft_label_smoothing = flex_ckpt_get_double(p + 64);
+    t->sft_loss_ceil = flex_ckpt_get_double(p + 72);
+    t->pref_beta = flex_ckpt_get_double(p + 80);
+    t->pref_label_smoothing = flex_ckpt_get_double(p + 88);
+    t->pref_logp_clamp = flex_ckpt_get_double(p + 96);
+    t->pref_loss_ceil = flex_ckpt_get_double(p + 104);
+    t->reward_w_arithmetic = flex_ckpt_get_double(p + 112);
+    t->reward_w_format = flex_ckpt_get_double(p + 120);
+    t->reward_w_logic = flex_ckpt_get_double(p + 128);
+    st.c = flex_ckpt_get_double(p + 136);
+    st.ball_radius_sq = flex_ckpt_get_double(p + 144);
+    st.lr = flex_ckpt_get_double(p + 152);
+    st.max_bn2 = flex_ckpt_get_double(p + 160);
+    t->verifier_timeout_work = flex_ckpt_get_u64(p + 168);
+    uint64_t compact_format = flex_ckpt_get_u64(p + 176);
+    if (compact_format > (uint64_t)WUBU_COMPACT_TERNARY) {
+        return kFlexErrNumeric;
+    }
+    t->compact_format = (uint32_t)compact_format;
+    uint64_t stored_fp = flex_ckpt_get_u64(p + 184);
+    if (stored_fp != wubu_flex_thresholds_fingerprint(t)) {
+        return kFlexErrNumeric;
+    }
+    t->fingerprint = stored_fp;
+    st.step = flex_ckpt_get_u64(p + 192);
+    st.rng = flex_ckpt_get_u64(p + 200);
+    uint64_t vec_len = flex_ckpt_get_u64(p + 208);
+    if (vec_len > WUBU_FLEX_CKPT_VEC_MAX) return kFlexErrNumeric;
+    if (payload_len != WUBU_FLEX_TRAIN_PAYLOAD_FIXED + (size_t)vec_len * 8u) {
+        return kFlexErrNumeric;
+    }
+    if (wubu_flex_thresholds_validate(t) != kFlexOk) return kFlexErrNumeric;
+    if (!isfinite(st.c) || !(st.c > 0.0) ||
+        !isfinite(st.ball_radius_sq) || !(st.ball_radius_sq > 0.0) ||
+        !isfinite(st.lr) || !isfinite(st.max_bn2)) {
+        return kFlexErrNonFinite;
+    }
+    st.vec_len = (size_t)vec_len;
+    for (size_t i = 0; i < st.vec_len; ++i) {
+        st.vec[i] = flex_ckpt_get_double(p + 216 + i * 8u);
+        if (!isfinite(st.vec[i])) return kFlexErrNonFinite;
+    }
+    *out = st;
+    if (out_sequence) *out_sequence = seq;
+    return kFlexOk;
+}
+
+/* Replay the audited primitives from a deserialised state: project x into
+ * the ball, measure its distance to the saved state vector, and rank-k
+ * compress a deterministic matrix derived from x. Same inputs -> bit-exact. */
+int wubu_flex_train_state_replay(const WuBuFlexTrainState *st,
+                                 const double *x, size_t d,
+                                 double *out_proj, double *out_dist,
+                                 double *out_svd_rel) {
+    if (!st || !x || d == 0 || d > WUBU_FLEX_CKPT_VEC_MAX ||
+        d > st->vec_len) {
+        return kFlexErrArgs;
+    }
+    double proj[WUBU_FLEX_CKPT_VEC_MAX];
+    memcpy(proj, x, d * sizeof(double));
+    wubu_flex_ball_project(st->c, proj, d, st->thresholds.ball_guard_max_norm_sq);
+    if (!wubu_flex_all_finite(proj, d)) return kFlexErrNonFinite;
+    if (out_proj) memcpy(out_proj, proj, d * sizeof(double));
+    if (out_dist) {
+        *out_dist = wubu_flex_poincare_dist(st->c, st->vec, proj, d);
+        if (!isfinite(*out_dist)) return kFlexErrNonFinite;
+    }
+    if (out_svd_rel) {
+        double mat[WUBU_FLEX_CKPT_VEC_MAX * WUBU_FLEX_CKPT_VEC_MAX];
+        double approx[WUBU_FLEX_CKPT_VEC_MAX * WUBU_FLEX_CKPT_VEC_MAX];
+        for (size_t i = 0; i < d; ++i) {
+            for (size_t j = 0; j < d; ++j) {
+                mat[i * d + j] = x[i] * (double)(j + 1u) * 0.05;
+            }
+        }
+        double rel = 0.0;
+        if (wubu_flex_svd_rank_k(mat, d, d, 1, approx, &rel, NULL) != kFlexOk) {
+            return kFlexErrNumeric;
+        }
+        *out_svd_rel = rel;
+    }
+    return kFlexOk;
+}
+
+static int flex_file_read_all(const char *path, uint8_t **out_buf,
+                              size_t *out_len) {
+    if (!path || !out_buf || !out_len) return kFlexErrArgs;
+    *out_buf = NULL;
+    *out_len = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return kFlexErrArgs;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return kFlexErrArgs;
+    }
+    long size = ftell(fp);
+    if (size < 0 || (unsigned long)size > WUBU_FLEX_CKPT_MAX_PAYLOAD +
+                                       WUBU_FLEX_CKPT_HEADER) {
+        fclose(fp);
+        return kFlexErrCap;
+    }
+    rewind(fp);
+    uint8_t *buf = (uint8_t *)malloc((size_t)size + 1u);
+    if (!buf) {
+        fclose(fp);
+        return kFlexErrAlloc;
+    }
+    size_t got = fread(buf, 1u, (size_t)size, fp);
+    fclose(fp);
+    if (got != (size_t)size) {
+        free(buf);
+        return kFlexErrNumeric;
+    }
+    *out_buf = buf;
+    *out_len = got;
+    return kFlexOk;
+}
+
+static int flex_file_write_all(const char *path, const uint8_t *buf,
+                               size_t len) {
+    if (!path || !buf || len == 0) return kFlexErrArgs;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return kFlexErrArgs;
+    size_t put = fwrite(buf, 1u, len, fp);
+    int close_rc = fclose(fp);
+    if (put != len || close_rc != 0) return kFlexErrNumeric;
+    return kFlexOk;
+}
+
+int wubu_flex_train_state_save(const char *path,
+                               const WuBuFlexTrainState *st,
+                               uint64_t sequence) {
+    if (!path || !st) return kFlexErrArgs;
+    uint8_t buf[WUBU_FLEX_CKPT_HEADER + WUBU_FLEX_TRAIN_PAYLOAD_FIXED +
+                WUBU_FLEX_CKPT_VEC_MAX * 8u];
+    size_t len = 0;
+    int rc = wubu_flex_train_state_serialize(st, sequence, buf, sizeof(buf),
+                                             &len);
+    if (rc != kFlexOk) return rc;
+    return flex_file_write_all(path, buf, len);
+}
+
+int wubu_flex_train_state_load(const char *path, WuBuFlexTrainState *out,
+                               uint64_t *out_sequence) {
+    if (!path || !out) return kFlexErrArgs;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int rc = flex_file_read_all(path, &buf, &len);
+    if (rc != kFlexOk) return rc;
+    rc = wubu_flex_train_state_deserialize(buf, len, out, out_sequence);
+    free(buf);
+    return rc;
+}
+
+/* ---- MLA state (config + all weight matrices) --------------------------- */
+
+static size_t mla_weight_count(const WuBuMlaCfg *cfg, int idx) {
+    size_t nd = cfg->n_heads * cfg->d_head;
+    size_t nq = cfg->n_heads * cfg->d_rope;
+    switch (idx) {
+        case 0: return cfg->d_latent * cfg->d_model;
+        case 1: return nd * cfg->d_latent;
+        case 2: return nd * cfg->d_latent;
+        case 3: return nd * cfg->d_model;
+        case 4: return nq * cfg->d_model;
+        case 5: return cfg->d_rope * cfg->d_model;
+        case 6: return cfg->d_model * nd;
+        default: return 0;
+    }
+}
+
+#define WUBU_MLA_CKPT_CFG_FIELDS (14u * 8u)
+#define WUBU_MLA_CKPT_COUNT_FIELDS (7u * 8u)
+
+/* Total weight elements with overflow checks for untrusted dimensions. */
+static int mla_weight_total(const WuBuMlaCfg *cfg, size_t *out_total) {
+    if (!cfg || !out_total || !mla_dims_valid(cfg)) return kFlexErrArgs;
+    if (cfg->n_heads > SIZE_MAX / cfg->d_head) return kFlexErrArgs;
+    size_t nd = cfg->n_heads * cfg->d_head;
+    size_t nq = cfg->n_heads * cfg->d_rope;
+    if (cfg->d_latent > SIZE_MAX / cfg->d_model) return kFlexErrArgs;
+    if (nd > SIZE_MAX / cfg->d_latent) return kFlexErrArgs;
+    if (nd > SIZE_MAX / cfg->d_model) return kFlexErrArgs;
+    if (nq > SIZE_MAX / cfg->d_model) return kFlexErrArgs;
+    if (cfg->d_rope > SIZE_MAX / cfg->d_model) return kFlexErrArgs;
+    if (cfg->d_model > SIZE_MAX / nd) return kFlexErrArgs;
+    size_t total = 0;
+    for (int k = 0; k < 7; ++k) {
+        size_t count = mla_weight_count(cfg, k);
+        if (count > SIZE_MAX - total) return kFlexErrArgs;
+        total += count;
+    }
+    if (total > (WUBU_FLEX_CKPT_MAX_PAYLOAD - WUBU_MLA_CKPT_CFG_FIELDS -
+                 WUBU_MLA_CKPT_COUNT_FIELDS) / sizeof(double)) {
+        return kFlexErrCap;
+    }
+    *out_total = total;
+    return kFlexOk;
+}
+
+int wubu_mla_state_serialize(const WuBuMla *mla, uint64_t sequence,
+                             uint8_t *buf, size_t cap, size_t *out_len) {
+    if (!mla || !buf || !mla_dims_valid(&mla->cfg)) return kFlexErrArgs;
+    if (!mla->w_dkv || !mla->w_uk || !mla->w_uv || !mla->w_q ||
+        !mla->w_qr || !mla->w_kr || !mla->w_o) {
+        return kFlexErrArgs;
+    }
+    size_t total = 0;
+    if (mla_weight_total(&mla->cfg, &total) != kFlexOk) return kFlexErrArgs;
+    size_t payload_len = WUBU_MLA_CKPT_CFG_FIELDS +
+                         WUBU_MLA_CKPT_COUNT_FIELDS + total * sizeof(double);
+    if (cap < WUBU_FLEX_CKPT_HEADER + payload_len) return kFlexErrCap;
+    uint8_t *p = buf + WUBU_FLEX_CKPT_HEADER;
+    const WuBuMlaCfg *c = &mla->cfg;
+    flex_ckpt_put_u64(p + 0, (uint64_t)c->d_model);
+    flex_ckpt_put_u64(p + 8, (uint64_t)c->n_heads);
+    flex_ckpt_put_u64(p + 16, (uint64_t)c->d_head);
+    flex_ckpt_put_u64(p + 24, (uint64_t)c->d_latent);
+    flex_ckpt_put_u64(p + 32, (uint64_t)c->d_rope);
+    flex_ckpt_put_double(p + 40, c->c);
+    flex_ckpt_put_double(p + 48, c->ball_radius_sq);
+    flex_ckpt_put_double(p + 56, c->rope_base);
+    flex_ckpt_put_double(p + 64, c->rope_scale);
+    flex_ckpt_put_double(p + 72, c->lift_scale);
+    flex_ckpt_put_double(p + 80, c->content_scale);
+    flex_ckpt_put_double(p + 88, c->position_scale);
+    flex_ckpt_put_double(p + 96, c->init_std);
+    flex_ckpt_put_u64(p + 104, (uint64_t)(c->causal ? 1 : 0));
+    const double *weights[7] = {mla->w_dkv, mla->w_uk, mla->w_uv, mla->w_q,
+                                mla->w_qr, mla->w_kr, mla->w_o};
+    size_t off = WUBU_MLA_CKPT_CFG_FIELDS;
+    for (int k = 0; k < 7; ++k) {
+        size_t count = mla_weight_count(c, k);
+        flex_ckpt_put_u64(p + off, (uint64_t)count);
+        off += 8u;
+        for (size_t i = 0; i < count; ++i) {
+            flex_ckpt_put_double(p + off, weights[k][i]);
+            off += 8u;
+        }
+    }
+    if (off != payload_len) return kFlexErrNumeric;
+    uint32_t payload_crc = flex_crc32(p, payload_len);
+    if (flex_ckpt_write_header(buf, WUBU_FLEX_CKPT_KIND_MLA, sequence,
+                               (uint64_t)payload_len, payload_crc,
+                               "mla_state") != kFlexOk) {
+        return kFlexErrNumeric;
+    }
+    if (out_len) *out_len = WUBU_FLEX_CKPT_HEADER + payload_len;
+    return kFlexOk;
+}
+
+int wubu_mla_state_deserialize(const uint8_t *buf, size_t len, WuBuMla *out,
+                               uint64_t *out_sequence) {
+    if (!out) return kFlexErrArgs;
+    uint32_t kind = 0;
+    uint64_t seq = 0;
+    const uint8_t *p = NULL;
+    size_t payload_len = 0;
+    int rc = flex_ckpt_check(buf, len, &kind, &seq, NULL, 0, &p, &payload_len);
+    if (rc != kFlexOk) return rc;
+    if (kind != WUBU_FLEX_CKPT_KIND_MLA) return kFlexErrNumeric;
+    if (payload_len < WUBU_MLA_CKPT_CFG_FIELDS) return kFlexErrNumeric;
+    WuBuMlaCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    uint64_t dims[5];
+    for (int i = 0; i < 5; ++i) dims[i] = flex_ckpt_get_u64(p + (size_t)i * 8u);
+    if (dims[0] == 0 || dims[1] == 0 || dims[2] == 0 || dims[3] == 0 ||
+        dims[4] == 0) {
+        return kFlexErrNumeric;
+    }
+    if (dims[0] > SIZE_MAX || dims[1] > SIZE_MAX || dims[2] > SIZE_MAX ||
+        dims[3] > SIZE_MAX || dims[4] > SIZE_MAX) {
+        return kFlexErrNumeric;
+    }
+    cfg.d_model = (size_t)dims[0];
+    cfg.n_heads = (size_t)dims[1];
+    cfg.d_head = (size_t)dims[2];
+    cfg.d_latent = (size_t)dims[3];
+    cfg.d_rope = (size_t)dims[4];
+    cfg.c = flex_ckpt_get_double(p + 40);
+    cfg.ball_radius_sq = flex_ckpt_get_double(p + 48);
+    cfg.rope_base = flex_ckpt_get_double(p + 56);
+    cfg.rope_scale = flex_ckpt_get_double(p + 64);
+    cfg.lift_scale = flex_ckpt_get_double(p + 72);
+    cfg.content_scale = flex_ckpt_get_double(p + 80);
+    cfg.position_scale = flex_ckpt_get_double(p + 88);
+    cfg.init_std = flex_ckpt_get_double(p + 96);
+    cfg.causal = flex_ckpt_get_u64(p + 104) ? 1 : 0;
+    if (!mla_dims_valid(&cfg)) return kFlexErrNumeric;
+    size_t total = 0;
+    if (mla_weight_total(&cfg, &total) != kFlexOk) return kFlexErrNumeric;
+    if (payload_len != WUBU_MLA_CKPT_CFG_FIELDS +
+                        WUBU_MLA_CKPT_COUNT_FIELDS + total * 8u) {
+        return kFlexErrNumeric;
+    }
+    WuBuMla mla;
+    memset(&mla, 0, sizeof(mla));
+    mla.cfg = cfg;
+    size_t nd = cfg.n_heads * cfg.d_head;
+    size_t nq = cfg.n_heads * cfg.d_rope;
+    mla.w_dkv = (double *)flex_aligned_calloc(cfg.d_latent * cfg.d_model *
+                                              sizeof(double));
+    mla.w_uk = (double *)flex_aligned_calloc(nd * cfg.d_latent * sizeof(double));
+    mla.w_uv = (double *)flex_aligned_calloc(nd * cfg.d_latent * sizeof(double));
+    mla.w_q = (double *)flex_aligned_calloc(nd * cfg.d_model * sizeof(double));
+    mla.w_qr = (double *)flex_aligned_calloc(nq * cfg.d_model * sizeof(double));
+    mla.w_kr = (double *)flex_aligned_calloc(cfg.d_rope * cfg.d_model *
+                                             sizeof(double));
+    mla.w_o = (double *)flex_aligned_calloc(cfg.d_model * nd * sizeof(double));
+    if (!mla.w_dkv || !mla.w_uk || !mla.w_uv || !mla.w_q || !mla.w_qr ||
+        !mla.w_kr || !mla.w_o) {
+        wubu_mla_destroy(&mla);
+        return kFlexErrAlloc;
+    }
+    double *weights[7] = {mla.w_dkv, mla.w_uk, mla.w_uv, mla.w_q,
+                          mla.w_qr, mla.w_kr, mla.w_o};
+    size_t off = WUBU_MLA_CKPT_CFG_FIELDS;
+    for (int k = 0; k < 7; ++k) {
+        if (off + 8u > payload_len) {
+            wubu_mla_destroy(&mla);
+            return kFlexErrNumeric;
+        }
+        uint64_t count = flex_ckpt_get_u64(p + off);
+        off += 8u;
+        if (count != (uint64_t)mla_weight_count(&cfg, k)) {
+            wubu_mla_destroy(&mla);
+            return kFlexErrNumeric;
+        }
+        if (off + (size_t)count * 8u > payload_len) {
+            wubu_mla_destroy(&mla);
+            return kFlexErrNumeric;
+        }
+        for (size_t i = 0; i < (size_t)count; ++i) {
+            double v = flex_ckpt_get_double(p + off);
+            if (!isfinite(v)) {
+                wubu_mla_destroy(&mla);
+                return kFlexErrNonFinite;
+            }
+            weights[k][i] = v;
+            off += 8u;
+        }
+    }
+    if (off != payload_len) {
+        wubu_mla_destroy(&mla);
+        return kFlexErrNumeric;
+    }
+    *out = mla;
+    if (out_sequence) *out_sequence = seq;
+    return kFlexOk;
+}
+
+int wubu_mla_state_save(const char *path, const WuBuMla *mla,
+                        uint64_t sequence) {
+    if (!path || !mla) return kFlexErrArgs;
+    size_t total = 0;
+    if (mla_weight_total(&mla->cfg, &total) != kFlexOk) return kFlexErrArgs;
+    size_t cap = WUBU_FLEX_CKPT_HEADER + WUBU_MLA_CKPT_CFG_FIELDS +
+                 WUBU_MLA_CKPT_COUNT_FIELDS + total * 8u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return kFlexErrAlloc;
+    size_t len = 0;
+    int rc = wubu_mla_state_serialize(mla, sequence, buf, cap, &len);
+    if (rc == kFlexOk) rc = flex_file_write_all(path, buf, len);
+    free(buf);
+    return rc;
+}
+
+int wubu_mla_state_load(const char *path, WuBuMla *out,
+                        uint64_t *out_sequence) {
+    if (!path || !out) return kFlexErrArgs;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int rc = flex_file_read_all(path, &buf, &len);
+    if (rc != kFlexOk) return rc;
+    rc = wubu_mla_state_deserialize(buf, len, out, out_sequence);
+    free(buf);
+    return rc;
+}
+
 /* ---- Self-tests for thresholds, compact encodings, and cache ---------- */
 
 int wubu_flex_thresholds_self_test(uint64_t seed, size_t *out_failures) {
@@ -7684,10 +8723,20 @@ int wubu_flex_thresholds_self_test(uint64_t seed, size_t *out_failures) {
         "--flex-mtp-tv-weight=0.250000",
         "--flex-grpo-kl-eps=0.000010",
         "--flex-grpo-adv-scale=0.020000",
+        "--flex-sft-label-smoothing=0.100000",
+        "--flex-sft-loss-ceil=1000.000000",
+        "--flex-pref-beta=0.250000",
+        "--flex-pref-label-smoothing=0.050000",
+        "--flex-pref-logp-clamp=32.000000",
+        "--flex-pref-loss-ceil=999.000000",
+        "--flex-reward-w-arithmetic=0.500000",
+        "--flex-reward-w-format=0.300000",
+        "--flex-reward-w-logic=0.200000",
+        "--flex-verifier-timeout-work=2048",
         "--flex-compact-format=2"
     };
     WuBuFlexThresholds parsed = cfg;
-    if (wubu_flex_thresholds_parse_cli(&parsed, 9, argv) != kFlexOk) {
+    if (wubu_flex_thresholds_parse_cli(&parsed, 19, argv) != kFlexOk) {
         failures++;
     } else {
         if (fabs(parsed.ball_guard_max_norm_sq - 0.9) > 1e-12) failures++;
@@ -7698,12 +8747,44 @@ int wubu_flex_thresholds_self_test(uint64_t seed, size_t *out_failures) {
         if (fabs(parsed.mtp_tv_weight - 0.25) > 1e-12) failures++;
         if (fabs(parsed.grpo_kl_eps - 1e-5) > 1e-15) failures++;
         if (fabs(parsed.grpo_adv_scale_floor - 0.02) > 1e-12) failures++;
+        if (fabs(parsed.sft_label_smoothing - 0.1) > 1e-12) failures++;
+        if (fabs(parsed.sft_loss_ceil - 1000.0) > 1e-9) failures++;
+        if (fabs(parsed.pref_beta - 0.25) > 1e-12) failures++;
+        if (fabs(parsed.pref_label_smoothing - 0.05) > 1e-12) failures++;
+        if (fabs(parsed.pref_logp_clamp - 32.0) > 1e-9) failures++;
+        if (fabs(parsed.pref_loss_ceil - 999.0) > 1e-9) failures++;
+        if (fabs(parsed.reward_w_arithmetic - 0.5) > 1e-12) failures++;
+        if (fabs(parsed.reward_w_format - 0.3) > 1e-12) failures++;
+        if (fabs(parsed.reward_w_logic - 0.2) > 1e-12) failures++;
+        if (parsed.verifier_timeout_work != 2048u) failures++;
         if (parsed.compact_format != 2u) failures++;
         if (parsed.fingerprint != wubu_flex_thresholds_fingerprint(&parsed)) {
             failures++;
         }
         if (parsed.fingerprint == f0) failures++;
         if (wubu_flex_thresholds_validate(&parsed) != kFlexOk) failures++;
+        WuBuSftCfg sft_cfg;
+        wubu_sft_default_cfg(&sft_cfg);
+        if (wubu_flex_thresholds_apply_sft(&parsed, &sft_cfg) != kFlexOk ||
+            sft_cfg.label_smoothing != parsed.sft_label_smoothing ||
+            sft_cfg.loss_ceil != parsed.sft_loss_ceil) {
+            failures++;
+        }
+        WuBuPreferenceCfg pref_cfg;
+        wubu_preference_default_cfg(&pref_cfg);
+        if (wubu_flex_thresholds_apply_preference(&parsed, &pref_cfg) !=
+                kFlexOk ||
+            pref_cfg.beta != parsed.pref_beta ||
+            pref_cfg.logp_clamp != parsed.pref_logp_clamp) {
+            failures++;
+        }
+        WuBuRewardCfg rew_cfg;
+        wubu_reward_default_cfg(&rew_cfg);
+        if (wubu_flex_thresholds_apply_reward(&parsed, &rew_cfg) != kFlexOk ||
+            rew_cfg.w_arithmetic != parsed.reward_w_arithmetic ||
+            rew_cfg.w_logic != parsed.reward_w_logic) {
+            failures++;
+        }
     }
     const char *bad[] = {"--flex-ball-guard=1.500000"};
     if (wubu_flex_thresholds_parse_cli(&parsed, 1, bad) == kFlexOk) failures++;
@@ -7964,6 +9045,413 @@ int wubu_grpo_compact_cache_self_test(uint64_t seed, size_t *out_failures) {
     if (wubu_flex_mask_pack(mask, NBITS, packed, packed_len - 1) !=
         kFlexErrCap) {
         failures++;
+    }
+    /* Preference reference cache in fp16: chosen/rejected pair roundtrip
+     * stays within 0.5% of the stored f32 log-probability scale. */
+    WuBuGrpoRefLogProbCache16 pcache;
+    memset(&pcache, 0, sizeof(pcache));
+    if (wubu_preference_ref16_init(&pcache, 4) != kFlexOk) {
+        failures++;
+    } else {
+        double c0 = -0.7, r0 = -5.2, cg = 0.0, rg = 0.0;
+        if (wubu_preference_ref16_put(&pcache, 0, c0, r0) != kFlexOk ||
+            wubu_preference_ref16_get(&pcache, 0, &cg, &rg) != kFlexOk ||
+            fabs(cg - c0) / (fabs(c0) + 1e-12) > 0.005 ||
+            fabs(rg - r0) / (fabs(r0) + 1e-12) > 0.005) {
+            failures++;
+        }
+        wubu_grpo_ref_logprob16_destroy(&pcache);
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* Telemetry: counter/timing/error totals per audited op, bounded cardinality,
+ * and JSONL rows with every required field populated. */
+int wubu_flex_telemetry_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0x7E1E3E7ULL;
+    wubu_flex_telemetry_reset();
+    double x[8] = {10.0, -8.0, 3.0, 0.5, 0.0, 0.0, 0.0, 0.0};
+    wubu_flex_ball_project(0.25, x, 8, 0.5);
+    double y[8];
+    for (size_t i = 0; i < 8; ++i) y[i] = 0.1 * wubu_flex_gaussian(&rng);
+    double dist = wubu_flex_poincare_dist(0.25, x, y, 8);
+    if (!isfinite(dist)) failures++;
+    double mat[16], approx[16], rel = 0.0;
+    for (size_t i = 0; i < 16; ++i) mat[i] = wubu_flex_gaussian(&rng);
+    if (wubu_flex_svd_rank_k(mat, 4, 4, 2, approx, &rel, NULL) != kFlexOk) {
+        failures++;
+    }
+    WuBuMlaCfg mcfg;
+    wubu_mla_default_cfg(&mcfg);
+    mcfg.d_model = 8;
+    mcfg.n_heads = 2;
+    mcfg.d_head = 4;
+    mcfg.d_latent = 2;
+    mcfg.d_rope = 2;
+    WuBuMla mla;
+    memset(&mla, 0, sizeof(mla));
+    if (wubu_mla_init(&mla, &mcfg, 5u) != kFlexOk) {
+        failures++;
+    } else {
+        double h[8], latent[2], k[8], v[8], out[8], bn = 0.0;
+        for (size_t i = 0; i < 8; ++i) h[i] = 0.1 * wubu_flex_gaussian(&rng);
+        if (wubu_mla_compress(&mla, h, latent) != kFlexOk ||
+            wubu_mla_expand_kv(&mla, latent, k, v) != kFlexOk ||
+            wubu_mla_forward(&mla, h, 1, out, &bn) != kFlexOk ||
+            !(wubu_mla_kv_compression_ratio(&mcfg) >= 1.0)) {
+            failures++;
+        }
+        wubu_mla_destroy(&mla);
+    }
+    if (wubu_mla_compress(NULL, NULL, NULL) != kFlexErrArgs) failures++;
+    WuBuFlexTelemetrySlot slot;
+    if (wubu_flex_telemetry_get(WUBU_FLEX_OP_BALL_PROJECT, &slot) != kFlexOk ||
+        slot.calls < 1 || slot.errors != 0 || slot.saturated < 1 ||
+        !isfinite(slot.total_us) || slot.total_us < 0.0) {
+        failures++;
+    }
+    if (wubu_flex_telemetry_get(WUBU_FLEX_OP_MLA_COMPRESS, &slot) != kFlexOk ||
+        slot.calls < 2 || slot.errors < 1) {
+        failures++;
+    }
+    static const char *const fields[] = {
+        "\"op\":", "\"calls\":", "\"errors\":", "\"saturated\":",
+        "\"total_us\":", "\"avg_us\":", "\"max_us\":"
+    };
+    for (int op = 0; op < WUBU_FLEX_OP_COUNT; ++op) {
+        char line[512];
+        if (wubu_flex_telemetry_jsonl_line(op, line, sizeof(line)) != kFlexOk) {
+            failures++;
+            continue;
+        }
+        for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); ++f) {
+            if (!strstr(line, fields[f])) failures++;
+        }
+    }
+    if (wubu_flex_telemetry_slots() > 16) failures++;
+    char path[] = "/tmp/wubu_flex_telemetry_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        failures++;
+    } else {
+        close(fd);
+        size_t lines = 0;
+        if (wubu_flex_telemetry_emit_jsonl(path, &lines) != kFlexOk ||
+            lines != WUBU_FLEX_OP_COUNT) {
+            failures++;
+        }
+        FILE *fp = fopen(path, "r");
+        size_t got = 0;
+        if (fp) {
+            char buf[1024];
+            while (fgets(buf, sizeof(buf), fp)) {
+                got++;
+                for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); ++f) {
+                    if (!strstr(buf, fields[f])) failures++;
+                }
+            }
+            fclose(fp);
+        } else {
+            failures++;
+        }
+        if (got != WUBU_FLEX_OP_COUNT) failures++;
+        remove(path);
+    }
+    wubu_flex_telemetry_reset();
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* Checkpoint: self-describing CRC section, bit-exact roundtrip, replay of
+ * identical inputs after reload, and corrupt-CRC rejection for both the flex
+ * trainer state and MLA weights. */
+int wubu_flex_checkpoint_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0xC4EC4ULL;
+
+    WuBuFlexThresholds thr;
+    wubu_flex_thresholds_default(&thr);
+    thr.ball_guard_max_norm_sq = 0.9;
+    thr.pref_beta = 0.25;
+    thr.sft_label_smoothing = 0.1;
+    thr.verifier_timeout_work = 8192;
+    WuBuFlexTrainState st;
+    if (wubu_flex_train_state_init(&st, &thr, 0.25, 0.72, 0.5) != kFlexOk) {
+        failures++;
+    }
+    st.step = 7;
+    st.rng = 0x123456789ULL;
+    st.max_bn2 = 0.4;
+    st.vec_len = 8;
+    for (size_t i = 0; i < st.vec_len; ++i) {
+        st.vec[i] = 0.05 * wubu_flex_gaussian(&rng);
+    }
+    uint8_t buf[4096];
+    size_t len = 0;
+    if (wubu_flex_train_state_serialize(&st, 1234u, buf, sizeof(buf),
+                                        &len) != kFlexOk ||
+        len <= WUBU_FLEX_CKPT_HEADER) {
+        failures++;
+    }
+    WuBuFlexTrainState st2;
+    memset(&st2, 0, sizeof(st2));
+    uint64_t seq = 0;
+    int rc = wubu_flex_train_state_deserialize(buf, len, &st2, &seq);
+    if (rc != kFlexOk || seq != 1234u) {
+        failures++;
+    } else {
+        if (st2.step != st.step || st2.rng != st.rng ||
+            st2.c != st.c || st2.ball_radius_sq != st.ball_radius_sq ||
+            st2.lr != st.lr || st2.max_bn2 != st.max_bn2 ||
+            st2.vec_len != st.vec_len ||
+            memcmp(st2.vec, st.vec, st.vec_len * sizeof(double)) != 0 ||
+            st2.thresholds.fingerprint != st.thresholds.fingerprint ||
+            st2.thresholds.pref_beta != st.thresholds.pref_beta ||
+            st2.thresholds.verifier_timeout_work !=
+                st.thresholds.verifier_timeout_work) {
+            failures++;
+        }
+    }
+    double x[8], proj_a[8], proj_b[8];
+    for (size_t i = 0; i < 8; ++i) x[i] = 0.4 * wubu_flex_gaussian(&rng);
+    double dist_a = 0.0, dist_b = 0.0, svd_a = 0.0, svd_b = 0.0;
+    if (wubu_flex_train_state_replay(&st, x, 8, proj_a, &dist_a, &svd_a) !=
+            kFlexOk ||
+        wubu_flex_train_state_replay(&st2, x, 8, proj_b, &dist_b, &svd_b) !=
+            kFlexOk ||
+        memcmp(proj_a, proj_b, sizeof(proj_a)) != 0 ||
+        memcmp(&dist_a, &dist_b, sizeof(dist_a)) != 0 ||
+        memcmp(&svd_a, &svd_b, sizeof(svd_a)) != 0) {
+        failures++;
+    }
+    uint8_t bad[4096];
+    memcpy(bad, buf, len);
+    bad[WUBU_FLEX_CKPT_HEADER + 5u] ^= 0x01u;
+    WuBuFlexTrainState junk;
+    if (wubu_flex_train_state_deserialize(bad, len, &junk, NULL) == kFlexOk) {
+        failures++;
+    }
+    memcpy(bad, buf, len);
+    bad[3] ^= 0x01u;
+    if (wubu_flex_train_state_deserialize(bad, len, &junk, NULL) == kFlexOk) {
+        failures++;
+    }
+    char path[] = "/tmp/wubu_flex_ckpt_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        failures++;
+    } else {
+        close(fd);
+        WuBuFlexTrainState loaded;
+        memset(&loaded, 0, sizeof(loaded));
+        uint64_t lseq = 0;
+        if (wubu_flex_train_state_save(path, &st, 99u) != kFlexOk ||
+            wubu_flex_train_state_load(path, &loaded, &lseq) != kFlexOk ||
+            lseq != 99u ||
+            memcmp(loaded.vec, st.vec, st.vec_len * sizeof(double)) != 0) {
+            failures++;
+        }
+        double proj_c[8], dist_c = 0.0, svd_c = 0.0;
+        if (wubu_flex_train_state_replay(&loaded, x, 8, proj_c, &dist_c,
+                                         &svd_c) != kFlexOk ||
+            memcmp(proj_a, proj_c, sizeof(proj_a)) != 0 ||
+            memcmp(&dist_a, &dist_c, sizeof(dist_a)) != 0 ||
+            memcmp(&svd_a, &svd_c, sizeof(svd_a)) != 0) {
+            failures++;
+        }
+        remove(path);
+    }
+
+    WuBuMlaCfg mcfg;
+    wubu_mla_default_cfg(&mcfg);
+    mcfg.d_model = 8;
+    mcfg.n_heads = 2;
+    mcfg.d_head = 4;
+    mcfg.d_latent = 2;
+    mcfg.d_rope = 2;
+    WuBuMla mla, mla2;
+    memset(&mla, 0, sizeof(mla));
+    memset(&mla2, 0, sizeof(mla2));
+    if (wubu_mla_init(&mla, &mcfg, 77u) != kFlexOk) {
+        failures++;
+    } else {
+        size_t mlen = 0;
+        size_t cap = 65536;
+        uint8_t *mbuf = (uint8_t *)malloc(cap);
+        if (!mbuf) {
+            failures++;
+        } else {
+            if (wubu_mla_state_serialize(&mla, 42u, mbuf, cap, &mlen) !=
+                    kFlexOk ||
+                wubu_mla_state_deserialize(mbuf, mlen, &mla2, &seq) !=
+                    kFlexOk ||
+                seq != 42u) {
+                failures++;
+            } else {
+                size_t nd = mcfg.n_heads * mcfg.d_head;
+                if (memcmp(mla.w_dkv, mla2.w_dkv,
+                           mcfg.d_latent * mcfg.d_model * sizeof(double)) != 0 ||
+                    memcmp(mla.w_uk, mla2.w_uk,
+                           nd * mcfg.d_latent * sizeof(double)) != 0 ||
+                    memcmp(mla.w_o, mla2.w_o,
+                           mcfg.d_model * nd * sizeof(double)) != 0) {
+                    failures++;
+                }
+                double h[16], out_a[16], out_b[16], latent_a[2], latent_b[2];
+                for (size_t i = 0; i < 16; ++i) {
+                    h[i] = 0.2 * wubu_flex_gaussian(&rng);
+                }
+                double bn_a = 0.0, bn_b = 0.0;
+                if (wubu_mla_forward(&mla, h, 2, out_a, &bn_a) != kFlexOk ||
+                    wubu_mla_forward(&mla2, h, 2, out_b, &bn_b) != kFlexOk ||
+                    memcmp(out_a, out_b, sizeof(out_a)) != 0 ||
+                    bn_a != bn_b) {
+                    failures++;
+                }
+                if (wubu_mla_compress(&mla, h, latent_a) != kFlexOk ||
+                    wubu_mla_compress(&mla2, h, latent_b) != kFlexOk ||
+                    memcmp(latent_a, latent_b, sizeof(latent_a)) != 0) {
+                    failures++;
+                }
+                mbuf[WUBU_FLEX_CKPT_HEADER + 7u] ^= 0x01u;
+                WuBuMla broken;
+                memset(&broken, 0, sizeof(broken));
+                if (wubu_mla_state_deserialize(mbuf, mlen, &broken, NULL) ==
+                    kFlexOk) {
+                    failures++;
+                    wubu_mla_destroy(&broken);
+                }
+                mbuf[WUBU_FLEX_CKPT_HEADER + 7u] ^= 0x01u;
+                WuBuMla loaded_mla;
+                memset(&loaded_mla, 0, sizeof(loaded_mla));
+                char path2[] = "/tmp/wubu_mla_ckpt_XXXXXX";
+                int fd2 = mkstemp(path2);
+                if (fd2 < 0) {
+                    failures++;
+                } else {
+                    close(fd2);
+                    if (wubu_mla_state_save(path2, &mla, 7u) != kFlexOk ||
+                        wubu_mla_state_load(path2, &loaded_mla, &seq) !=
+                            kFlexOk ||
+                        seq != 7u ||
+                        memcmp(loaded_mla.w_dkv, mla.w_dkv,
+                               mcfg.d_latent * mcfg.d_model *
+                                   sizeof(double)) != 0) {
+                        failures++;
+                    }
+                    remove(path2);
+                }
+                wubu_mla_destroy(&loaded_mla);
+            }
+            free(mbuf);
+        }
+        wubu_mla_destroy(&mla);
+        wubu_mla_destroy(&mla2);
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* Measured reward drift bound for the fp16 reference log-prob cache: the
+ * expected verifiable reward recomputed through the compact cache stays
+ * within 0.5% of the f32 oracle on the same policy. */
+int wubu_flex_reward_drift_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0xA11CE5ULL;
+    WuBuGrpoPolicyCfg pcfg;
+    wubu_grpo_policy_default_cfg(&pcfg);
+    pcfg.n_prompts = 8;
+    pcfg.n_values = 8;
+    pcfg.d_state = 8;
+    pcfg.c = 0.25;
+    pcfg.ball_radius_sq = 0.72;
+    pcfg.logit_scale = 2.0;
+    pcfg.init_std = 0.1;
+    WuBuGrpoPolicy pol;
+    memset(&pol, 0, sizeof(pol));
+    if (wubu_grpo_policy_init(&pol, &pcfg, 4242u) != kFlexOk) {
+        failures++;
+    } else {
+        WuBuRlPrompt prompts[8];
+        WuBuRewardCfg rcfg;
+        wubu_reward_default_cfg(&rcfg);
+        rcfg.n_values = pcfg.n_values;
+        for (size_t q = 0; q < pcfg.n_prompts; ++q) {
+            prompts[q].left = (uint32_t)(wubu_flex_splitmix64(&rng) % 8u);
+            prompts[q].right = (uint32_t)(wubu_flex_splitmix64(&rng) % 8u);
+            prompts[q].op = (WuBuRewardOp)(wubu_flex_splitmix64(&rng) % 3u);
+            prompts[q].target = wubu_reward_reference_value(&prompts[q], 8);
+        }
+        double exact = wubu_grpo_expected_reward(&pol, prompts,
+                                                 pcfg.n_prompts, &rcfg);
+        size_t A = pol.n_actions;
+        WuBuGrpoRefLogProbCache16 cache;
+        if (wubu_grpo_ref_logprob16_init(&cache, pcfg.n_prompts, A) !=
+            kFlexOk) {
+            failures++;
+        } else {
+            double *probs = (double *)calloc(A, sizeof(double));
+            double *logp = (double *)calloc(A, sizeof(double));
+            double *back = (double *)calloc(A, sizeof(double));
+            if (!probs || !logp || !back) {
+                failures++;
+            } else {
+                double sum16 = 0.0;
+                int ok = 1;
+                for (size_t q = 0; q < pcfg.n_prompts && ok; ++q) {
+                    if (wubu_grpo_policy_probs(&pol, q, probs) != kFlexOk) {
+                        ok = 0;
+                        break;
+                    }
+                    for (size_t a = 0; a < A; ++a) {
+                        logp[a] = log(probs[a] > 1e-300 ? probs[a] : 1e-300);
+                    }
+                    if (wubu_grpo_ref_logprob16_put(&cache, q, logp, A) !=
+                            kFlexOk ||
+                        wubu_grpo_ref_logprob16_get(&cache, q, back, A) !=
+                            kFlexOk) {
+                        ok = 0;
+                        break;
+                    }
+                    double mx = back[0];
+                    for (size_t a = 1; a < A; ++a) {
+                        if (back[a] > mx) mx = back[a];
+                    }
+                    double denom = 0.0;
+                    for (size_t a = 0; a < A; ++a) {
+                        denom += exp(back[a] - mx);
+                    }
+                    double er = 0.0;
+                    for (size_t a = 0; a < A; ++a) {
+                        double p = exp(back[a] - mx) / denom;
+                        WuBuRewardBreakdown bd;
+                        if (wubu_reward_oracle(&rcfg, &prompts[q], a, &bd) !=
+                            kFlexOk) {
+                            ok = 0;
+                            break;
+                        }
+                        er += p * bd.total;
+                    }
+                    sum16 += er;
+                }
+                double mean16 = sum16 / (double)pcfg.n_prompts;
+                double drift = fabs(mean16 - exact) / (fabs(exact) + 1e-12);
+                if (!ok || !isfinite(exact) || !isfinite(mean16) ||
+                    drift > 0.005) {
+                    failures++;
+                }
+            }
+            free(probs);
+            free(logp);
+            free(back);
+            wubu_grpo_ref_logprob16_destroy(&cache);
+        }
+        wubu_grpo_policy_destroy(&pol);
     }
     if (out_failures) *out_failures = failures;
     return failures == 0 ? kFlexOk : kFlexErrNumeric;
@@ -9160,6 +10648,15 @@ int wubu_flex_train_self_test(uint64_t seed, size_t *out_failures) {
         total += part ? part : 1;
     }
     if (wubu_grpo_compact_cache_self_test(seed, &part) != kFlexOk) {
+        total += part ? part : 1;
+    }
+    if (wubu_flex_telemetry_self_test(seed, &part) != kFlexOk) {
+        total += part ? part : 1;
+    }
+    if (wubu_flex_checkpoint_self_test(seed, &part) != kFlexOk) {
+        total += part ? part : 1;
+    }
+    if (wubu_flex_reward_drift_self_test(seed, &part) != kFlexOk) {
         total += part ? part : 1;
     }
     if (out_failures) *out_failures = total;
