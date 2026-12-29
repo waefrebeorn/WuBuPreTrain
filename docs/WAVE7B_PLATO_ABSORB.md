@@ -32,7 +32,10 @@ and no hardcoded manifold hyperparameters exist in the implementation.
    out-of-ball vectors onto `√c‖x‖ = max_norm_ratio` without rotating them.
 7. **Hyperbolic Fréchet (Karcher) mean** — `wubu_absorb_frechet_mean` performs a
    non-origin `exp`/`log` fixed-point flow, initialised from the clamped
-   Euclidean mean, and never increases total squared geodesic dispersion.
+   Euclidean mean, with an Armijo-style backtracking line search on total
+   squared geodesic dispersion. The line search makes the dispersion
+   monotonically non-increasing and converges to the Karcher minimizer even on
+   dispersed point sets (a unit-step flow can oscillate between iterates).
 
 ### Log-map alignment and Riemannian Procrustes (8–17)
 

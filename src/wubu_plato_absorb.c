@@ -357,6 +357,21 @@ int wubu_absorb_mobius_add(const double *x, const double *y, uint32_t dim,
     return rc;
 }
 
+/* Sum of squared geodesic distances from a candidate mean to every point.
+ * The Fréchet objective is this quantity divided by n, so monotone decrease
+ * here is monotone decrease of the Karcher objective. */
+static double frechet_dispersion(const double *pts, size_t n, uint32_t dim,
+                                 const double *m, double c, double eps)
+{
+    double acc = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double d = dist_raw(m, pts + i * dim, dim, c, eps);
+        if (!(d >= 0.0)) return -1.0;
+        acc += d * d;
+    }
+    return acc;
+}
+
 int wubu_absorb_frechet_mean(const double *pts, size_t n, uint32_t dim,
                              double c, double eps, size_t max_iter,
                              double *mean_out)
@@ -368,12 +383,13 @@ int wubu_absorb_frechet_mean(const double *pts, size_t n, uint32_t dim,
     if (!absorb_mul_ok(n, (size_t)dim, &nd)) return -1;
     if (!arr_finite(pts, nd)) return -1;
 
-    double *m   = (double *)malloc((size_t)dim * sizeof(double));
-    double *acc = (double *)malloc((size_t)dim * sizeof(double));
-    double *lg  = (double *)malloc((size_t)dim * sizeof(double));
-    double *mn  = (double *)malloc((size_t)dim * sizeof(double));
-    if (!m || !acc || !lg || !mn) {
-        free(m); free(acc); free(lg); free(mn);
+    double *m    = (double *)malloc((size_t)dim * sizeof(double));
+    double *acc  = (double *)malloc((size_t)dim * sizeof(double));
+    double *lg   = (double *)malloc((size_t)dim * sizeof(double));
+    double *mn   = (double *)malloc((size_t)dim * sizeof(double));
+    double *step = (double *)malloc((size_t)dim * sizeof(double));
+    if (!m || !acc || !lg || !mn || !step) {
+        free(m); free(acc); free(lg); free(mn); free(step);
         return -1;
     }
 
@@ -385,31 +401,61 @@ int wubu_absorb_frechet_mean(const double *pts, size_t n, uint32_t dim,
     for (uint32_t j = 0u; j < dim; j++) m[j] /= (double)n;
     double ratio = 1.0 - eps;
     if (wubu_absorb_clamp(m, dim, c, ratio, eps) != 0) {
-        free(m); free(acc); free(lg); free(mn);
+        free(m); free(acc); free(lg); free(mn); free(step);
+        return -1;
+    }
+
+    double disp = frechet_dispersion(pts, n, dim, m, c, eps);
+    if (disp < 0.0) {
+        free(m); free(acc); free(lg); free(mn); free(step);
         return -1;
     }
 
     for (size_t it = 0u; it < max_iter; it++) {
+        /* The Riemannian gradient of 0.5 * sum_i d_c(m, p_i)^2 is
+         * -sum_i log_m(p_i), so the mean log is a descent direction. */
         for (uint32_t j = 0u; j < dim; j++) acc[j] = 0.0;
         for (size_t i = 0u; i < n; i++) {
             if (ball_log_at(m, pts + i * dim, dim, c, eps, lg) != 0) {
-                free(m); free(acc); free(lg); free(mn);
+                free(m); free(acc); free(lg); free(mn); free(step);
                 return -1;
             }
             for (uint32_t j = 0u; j < dim; j++) acc[j] += lg[j];
         }
         for (uint32_t j = 0u; j < dim; j++) acc[j] /= (double)n;
         double step_norm = vec_norm(acc, dim);
-        if (ball_exp_at(m, acc, dim, c, ratio, eps, mn) != 0) {
-            free(m); free(acc); free(lg); free(mn);
-            return -1;
-        }
-        memcpy(m, mn, (size_t)dim * sizeof(double));
         if (step_norm <= eps) break;
+
+        /* Armijo-style backtracking keeps the geodesic dispersion
+         * monotonically non-increasing. A unit Karcher step can overshoot
+         * and oscillate forever for dispersed point sets, returning a
+         * non-minimizing iterate. */
+        bool accepted = false;
+        double alpha = 1.0;
+        for (int ls = 0; ls < 60; ls++) {
+            for (uint32_t j = 0u; j < dim; j++) step[j] = alpha * acc[j];
+            if (ball_exp_at(m, step, dim, c, ratio, eps, mn) != 0) {
+                free(m); free(acc); free(lg); free(mn); free(step);
+                return -1;
+            }
+            double cand = frechet_dispersion(pts, n, dim, mn, c, eps);
+            if (cand < 0.0) {
+                free(m); free(acc); free(lg); free(mn); free(step);
+                return -1;
+            }
+            if (cand <= disp) {
+                memcpy(m, mn, (size_t)dim * sizeof(double));
+                disp = cand;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if (!accepted) break;
     }
 
     memcpy(mean_out, m, (size_t)dim * sizeof(double));
-    free(m); free(acc); free(lg); free(mn);
+    free(m); free(acc); free(lg); free(mn); free(step);
     return 0;
 }
 
