@@ -2826,7 +2826,8 @@ static void print_usage(const char *prog)
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
-           "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--muon-lr F] [--muon-mom F]\n"
+           "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
+           "             [--muon-lr F] [--muon-mom F]\n"
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
@@ -5471,7 +5472,8 @@ int main(int argc, char **argv)
             if (pretrain_ov.z_loss < 0.0) pretrain_ov.z_loss = 0.0;
             pretrain_ov.has_z_loss = true;
         }
-        else if (strcmp(argv[i], "--opt") == 0 && i + 1 < argc) {
+        else if ((strcmp(argv[i], "--opt") == 0 || strcmp(argv[i], "--opt-mode") == 0) &&
+                 i + 1 < argc) {
             const char *v = argv[++i];
             if (strcmp(v, "muon") == 0) pretrain_ov.opt_type = WUBU_OPT_MUON;
             else if (strcmp(v, "riemann-muon") == 0 || strcmp(v, "riemann_muon") == 0)

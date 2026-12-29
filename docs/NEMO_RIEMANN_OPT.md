@@ -104,8 +104,8 @@ trajectory. A flipped payload byte fails the checksum (fixture-tested).
 ./wubu_fast --nemo-opt --train docs/NEMO_WUBU_SLERM_BLUEPRINT.md \
   --val docs/NEMO_WUBU_SLERM_BLUEPRINT.md --scale tiny --steps 24 --batch 2 \
   --seed 42 --nemo-lr 0.03 --nemo-manifest /tmp/nemo_run.json
-# [WuBu nemo-opt] mode=riemann-muon steps=24 tokens=3072 bpc=8.2188->4.9897
-#   max_bn2=0.2039 skipped=0 lr=0.03 curvature=0.00309586 ns_steps=12
+# [WuBu nemo-opt] mode=riemann-muon steps=24 tokens=3072 bpc=8.2815->4.7732
+#   max_bn2=0.2044 skipped=0 lr=0.03 curvature=0.00309586 ns_steps=12
 ```
 
 ## 5. Measured Gate AM numbers (this worktree)
@@ -118,9 +118,9 @@ trajectory. A flipped payload byte fails the checksum (fixture-tested).
 | Newton-Schulz `‖UᵀU − I‖_F` (12×12, 16 iters, cubic) | `9.928233e-16` |
 | Muon quadratic loss (200 steps) | `0.357418 -> 0.009071` |
 | Muon quadratic `max_bn2` | `0.024156` |
-| Real-corpus BPC (Riemannian Muon, 24 steps / 768 tokens) | `8.077721 -> 5.458451` |
-| Real-corpus BPC (compute-matched AdamW baseline) | `8.077721 -> 5.408413` |
-| Interior closure `max_bn2` (real corpus) | `0.208900` |
+| Real-corpus BPC (Riemannian Muon, 24 steps / 768 tokens) | `8.040285 -> 5.511021` |
+| Real-corpus BPC (compute-matched AdamW baseline) | `8.040285 -> 5.371389` |
+| Interior closure `max_bn2` (real corpus) | `0.209370` |
 | Planted fixtures | NaN `-3`, Inf `-3`, escaping retraction `-4`, validator rejects |
 | `.wubu` warm-start round-trip | exact continuation (err `0`) |
 
@@ -128,19 +128,19 @@ trajectory. A flipped payload byte fails the checksum (fixture-tested).
 
 | Optimizer | BPC |
 |---|---|
-| Riemannian Muon | `8.077721 -> 4.836207` |
-| AdamW baseline | `8.077721 -> 5.231294` |
-| Muon `max_bn2` | `0.239366` |
+| Riemannian Muon | `8.040285 -> 4.950239` |
+| AdamW baseline | `8.040285 -> 5.277688` |
+| Muon `max_bn2` | `0.248188` |
 
 `wubu_fast --nemo-opt` on `docs/NEMO_WUBU_SLERM_BLUEPRINT.md` (`--scale tiny`,
 seed 42, batch 2):
 
 | Run | Steps | BPC |
 |---|---|---|
-| `--nemo-opt` (Riemannian Muon) | 12 | `8.2188 -> 5.3477` |
-| `--nemo-opt --nemo-adam-baseline` | 12 | `8.2188 -> 5.4782` |
-| `--nemo-opt` (Riemannian Muon) | 24 | `8.2188 -> 4.9897` |
-| `--opt-mode riemann-muon` (existing model path) | 8 | best val `6.3992` BPC |
+| `--nemo-opt` (Riemannian Muon) | 12 | `8.2815 -> 5.2520` |
+| `--nemo-opt --nemo-adam-baseline` | 12 | `8.2815 -> 5.4917` |
+| `--nemo-opt` (Riemannian Muon) | 24 | `8.2815 -> 4.7732` |
+| `--opt-mode riemann-muon` (existing model path) | 8 | best val `6.8590` BPC |
 
 Gate AM thresholds are configurable in `scripts/wubu_regression_eval.sh`
 (`gate_am_steps`, `gate_am_seed`, `gate_am_fd_tol`, `gate_am_ortho_tol`,
@@ -152,8 +152,8 @@ Gate AM thresholds are configurable in `scripts/wubu_regression_eval.sh`
   1 layer, `ctx_len=16`, 1-2 seeds) and a small slice of repository Markdown;
   they prove the optimizer is wired and learning, not that Riemannian Muon
   dominates AdamW. At 24 steps the compute-matched AdamW baseline is slightly
-  better (`5.408` vs `5.458` BPC); at 64 steps Muon is better (`4.836` vs
-  `5.231`). Results are seed- and step-budget-sensitive.
+  better (`5.371` vs `5.511` BPC); at 64 steps Muon is better (`4.950` vs
+  `5.278`). Results are seed- and step-budget-sensitive.
 * The `--nemo-opt` driver orthogonalizes the six per-layer FFN blocks
   (`w_in`, `w_decay`, `w_out`, `w_gate`, `w_up`, `w_down`). Attention `w_q/k/v/o`
   blocks are only orthogonalized through the existing `--opt-mode riemann-muon`
