@@ -67,6 +67,7 @@ MANIFEST = {
 
         "wubu_aether_sync.h",
         "wubu_ball_attn.h",
+        "wubu_ball_linsep.h",
         "wubu_ball_moe.h",
         "wubu_ball_ssm.h",
         "wubu_ball_ttc.h",
