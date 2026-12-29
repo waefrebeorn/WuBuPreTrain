@@ -7,7 +7,7 @@
  * execution is routed through wubu_os_kv_store(), wubu_os_kv_fetch(),
  * wubu_os_submit() + wubu_os_run_pending() and wubu_os_tool_eval().
  *
- * The layer adds three CAMG-style capabilities:
+ * The layer adds three MemGPT-style capabilities:
  *
  *   1. Filesystem-as-memory across context resets: a bounded continuation
  *      file lives in an episode-persistent workspace directory and can be

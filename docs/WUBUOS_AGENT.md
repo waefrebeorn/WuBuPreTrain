@@ -29,7 +29,7 @@ Every bound, budget and interior-ball limit lives in `WuBuOSAgentCfg`:
 | `journal_enabled` / `sync_on_write` | atomic state journal controls |
 | `os` | embedded `WuBuOSConfig` (KV dir is derived from the workspace) |
 
-## Filesystem-as-memory across context resets (CAMG pattern)
+## Filesystem-as-memory across context resets (MemGPT pattern)
 
 The continuation file is the agent's durable memory:
 
