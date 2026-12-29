@@ -210,7 +210,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 
 TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl \
-               math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
+               math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_guard_bn2_ceiling nemo_gym nemo_opt \
                nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
