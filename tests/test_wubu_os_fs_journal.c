@@ -407,6 +407,66 @@ static void test_secret_redaction(void)
     (void)rm_rf(root);
 }
 
+static void test_recovery_rejects_untrusted_plan(void)
+{
+    printf("[Test 7] recovery rejects untrusted commit.plan paths\n");
+    char base[WUBU_OS_FS_PATH_MAX];
+    make_test_dir(base, sizeof(base), "plan");
+    char root[WUBU_OS_FS_PATH_MAX];
+    join_path(root, sizeof(root), base, "workspace");
+    CHECK(mkdir(root, 0755) == 0, "make workspace root");
+    char outside[WUBU_OS_FS_PATH_MAX];
+    join_path(outside, sizeof(outside), base, "outside.txt");
+    const char *outside_text = "outside-do-not-touch";
+    CHECK(write_file(outside, outside_text, strlen(outside_text)) == 0,
+          "seed outside file");
+
+    WuBuOSFsConfig cfg;
+    base_cfg(&cfg, root, "plan");
+    cfg.recover_on_open = false;
+    WuBuOSFsJournal j;
+    CHECK(wubu_os_fs_journal_init(&j, &cfg) == WUBU_OS_FS_OK, "init without recovery");
+
+    char plan_path[WUBU_OS_FS_PATH_MAX];
+    join_path(plan_path, sizeof(plan_path), cfg.journal_dir, "commit.plan");
+    char marker_path[WUBU_OS_FS_PATH_MAX];
+    join_path(marker_path, sizeof(marker_path), cfg.journal_dir, "commit.marker");
+    char plan_text[512];
+    snprintf(plan_text, sizeof(plan_text),
+             "0\t0\t../outside.txt\toutside.txt\n");
+    CHECK(write_file(plan_path, plan_text, strlen(plan_text)) == 0,
+          "write tampered plan");
+    CHECK(write_file(marker_path, "PREPARED\n", 9u) == 0, "write prepared marker");
+
+    uint64_t rolled = 0u;
+    int rc = wubu_os_fs_journal_recover(&j, &rolled);
+    CHECK(rc == WUBU_OS_FS_EIO, "recovery refuses escaped plan (got %d)", rc);
+    CHECK(rolled == 0u, "no rollback performed on rejected plan");
+    CHECK(j.stats.recovery_rejections == 1u, "recovery rejection counted");
+    CHECK(file_equals(outside, outside_text, strlen(outside_text)),
+          "outside file untouched by tampered plan");
+    CHECK(access(plan_path, F_OK) == 0, "poisoned plan left in place");
+
+    /* Symlinked component inside the root must also be refused on recovery. */
+    char link_path[WUBU_OS_FS_PATH_MAX];
+    join_path(link_path, sizeof(link_path), root, "escape_dir");
+    CHECK(symlink(base, link_path) == 0, "make symlinked component");
+    snprintf(plan_text, sizeof(plan_text),
+             "0\t0\tescape_dir/outside.txt\ttmpname\n");
+    CHECK(write_file(plan_path, plan_text, strlen(plan_text)) == 0,
+          "write symlink plan");
+    CHECK(write_file(marker_path, "PREPARED\n", 9u) == 0, "rewrite marker");
+    rolled = 0u;
+    rc = wubu_os_fs_journal_recover(&j, &rolled);
+    CHECK(rc == WUBU_OS_FS_EIO, "recovery refuses symlinked component (got %d)", rc);
+    CHECK(j.stats.recovery_rejections == 2u, "second rejection counted");
+    CHECK(file_equals(outside, outside_text, strlen(outside_text)),
+          "outside file untouched by symlink plan");
+
+    wubu_os_fs_journal_destroy(&j);
+    (void)rm_rf(base);
+}
+
 static void test_builtin_contract(void)
 {
     printf("[Test 6] built-in contract runner\n");
@@ -429,6 +489,7 @@ int main(void)
     test_snapshot_undo_exact();
     test_crash_atomicity();
     test_secret_redaction();
+    test_recovery_rejects_untrusted_plan();
     test_builtin_contract();
 
     WuBuOSFsContractReport rep;
