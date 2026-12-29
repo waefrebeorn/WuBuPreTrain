@@ -2064,6 +2064,18 @@ int wubu_mtp_adam_step(WuBuMtp *m, double lr, double beta1, double beta2,
     return wubu_mtp_zero_grad(m);
 }
 
+/* Read the per-horizon MTP telemetry recorded by the last forward pass:
+ * expected rejection-sampling acceptance (mean p_target), prediction entropy
+ * and total-variation gap. Returns kFlexErrArgs for an out-of-range horizon. */
+int wubu_mtp_telemetry_get(size_t head, double *out_acceptance,
+                           double *out_entropy, double *out_tv) {
+    if (head >= 32 || head >= g_mtp_telemetry.n_heads) return kFlexErrArgs;
+    if (out_acceptance) *out_acceptance = g_mtp_telemetry.acceptance[head];
+    if (out_entropy) *out_entropy = g_mtp_telemetry.entropy[head];
+    if (out_tv) *out_tv = g_mtp_telemetry.tv[head];
+    return kFlexOk;
+}
+
 /* ==========================================================================
  * GRPO RL: verifiable reward oracle
  * ========================================================================== */
@@ -2094,6 +2106,14 @@ int wubu_reward_oracle(const WuBuRewardCfg *cfg, const WuBuRlPrompt *prompt,
                        size_t action, WuBuRewardBreakdown *out) {
     if (!cfg || !prompt || !out || cfg->n_values == 0) return kFlexErrArgs;
     if (cfg->n_values > SIZE_MAX / 2) return kFlexErrArgs;
+    if (!isfinite(cfg->w_arithmetic) || !isfinite(cfg->w_format) ||
+        !isfinite(cfg->w_logic)) {
+        out->arithmetic = 0.0;
+        out->format = 0.0;
+        out->logic = 0.0;
+        out->total = 0.0;
+        return kFlexErrNonFinite;
+    }
     size_t A = 2 * cfg->n_values;
     if (action >= A) return kFlexErrArgs;
     /* Boundary: empty action space / degenerate weights fall back to zeros. */
@@ -3739,6 +3759,7 @@ static int grpo_update_impl(WuBuGrpoPolicy *policy,
     double stat_loss = 0.0, stat_kl = 0.0, stat_clip = 0.0, stat_entropy = 0.0;
     const double invP = 1.0 / (double)P;
     const double invG = 1.0 / (double)G;
+    double step_guard = 1.0;
 
     for (size_t ep = 0; ep < epochs; ++ep) {
         memset(dstate, 0, P * d * sizeof(double));
@@ -3859,7 +3880,7 @@ static int grpo_update_impl(WuBuGrpoPolicy *policy,
         } else if (grad_clip > 0.0 && gnorm > grad_clip) {
             gscale = grad_clip / gnorm;
         }
-        double step = stage_cfg->lr * gscale;
+        double step = stage_cfg->lr * gscale * step_guard;
         if (!isfinite(step)) step = 0.0;
         if (F > 0) {
             flex_apply_update(policy->feature_w, dfeature, A * F, step);
@@ -3868,7 +3889,9 @@ static int grpo_update_impl(WuBuGrpoPolicy *policy,
             flex_apply_update(policy->action, daction, A * d, step);
         }
         size_t saturated = grpo_project_policy(policy, max_norm);
-        (void)saturated;
+        /* Boundary saturation guard: when the projection clamps at the rim,
+         * halve the next epoch's step so updates stop slamming the boundary. */
+        step_guard = (saturated > 0) ? 0.5 : 1.0;
 
         stat_loss += ep_loss;
         stat_kl += ep_kl;
