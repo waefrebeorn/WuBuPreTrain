@@ -1118,7 +1118,22 @@ int wubu_riem_adam_step(WuBuRiemAdam *st, double c, double *x,
 
     wubu_riem_parallel_transport(c, x_old, x_new, st->m, m_new, d);
     wubu_riem_parallel_transport(c, x_old, x_new, v_pre, v_new, d);
-    if (!riem_finite_vec(m_new, d) || !riem_finite_vec(v_new, d)) {
+    if (st->use_amsgrad) {
+        for (size_t i = 0; i < d; i++) {
+            double vm = st->v_max[i];
+            if (!(vm > 0.0) || !isfinite(vm)) {
+                step[i] = 0.0;
+            } else {
+                double root = sqrt(vm);
+                step[i] = (v_pre[i] < 0.0) ? -root : root;
+            }
+        }
+        wubu_riem_parallel_transport(c, x_old, x_new, step, v_pre, d);
+        for (size_t i = 0; i < d; i++)
+            st->v_max[i] = riem_clamp_finite(v_pre[i] * v_pre[i]);
+    }
+    if (!riem_finite_vec(m_new, d) || !riem_finite_vec(v_new, d) ||
+        !riem_finite_vec(st->v_max, d)) {
         if (buf_heap) free(buf);
         return -3;
     }
