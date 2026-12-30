@@ -814,7 +814,6 @@ def build_train_commands(repo_root: Path, node: str, start_ckpt: str,
         "--scale-check-every", str(args.scale_check_every),
         "--schedule", "wsd",
         "--wsd-decay-frac", "0",
-        "--ffn-act", "geglu",
         "--seed", str(seed),
     ]
     if args.scale_max_params > 0:

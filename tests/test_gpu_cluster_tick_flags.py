@@ -331,7 +331,7 @@ class SeedAndExportTests(unittest.TestCase):
                 epoch=0,
                 checkpoint_bytes=latest_bytes,
                 state={
-                    "weights_sha256": "",
+                    "weights_sha256": hashlib.sha256(latest_bytes).hexdigest(),
                     "optimizer_state": True,
                     "rng_state": 0,
                     "step": 5,
@@ -401,7 +401,7 @@ class SeedAndExportTests(unittest.TestCase):
                 epoch=0,
                 checkpoint_bytes=latest_bytes,
                 state={
-                    "weights_sha256": "",
+                    "weights_sha256": hashlib.sha256(latest_bytes).hexdigest(),
                     "optimizer_state": True,
                     "rng_state": 0,
                     "step": 5,
@@ -456,7 +456,7 @@ class SeedAndExportTests(unittest.TestCase):
                 epoch=0,
                 checkpoint_bytes=latest_bytes,
                 state={
-                    "weights_sha256": "",
+                    "weights_sha256": hashlib.sha256(latest_bytes).hexdigest(),
                     "optimizer_state": True,
                     "rng_state": 0,
                     "step": 5,
@@ -528,7 +528,7 @@ class SeedAndExportTests(unittest.TestCase):
                 epoch=0,
                 checkpoint_bytes=latest_bytes,
                 state={
-                    "weights_sha256": "",
+                    "weights_sha256": hashlib.sha256(latest_bytes).hexdigest(),
                     "optimizer_state": True,
                     "rng_state": 0,
                     "step": 5,

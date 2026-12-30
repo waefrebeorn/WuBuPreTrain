@@ -43,7 +43,7 @@ real `.wubu` files via `wubu_load`/`wubu_save`.
 | --- | --- |
 | `tools/gpu_cluster/aether_outer.c` | C helper: loads base + worker `.wubu` checkpoints, computes `delta = local - base` over real parameters, runs `wubu_aether_sync_outer_step` (Nesterov + staleness decay + optional consensus), applies the merged update and saves a checksum-valid `.wubu`; validates shape/finiteness/poison. |
 | `tools/gpu_cluster/protocol.py` | Wire schemas, state layout, atomic IO, checksums, training/outer specs, one-account-per-provider check. |
-| `tools/gpu_cluster/transport.py` | Pluggable `Transport` with `LocalDirTransport` and `HuggingFaceRepoTransport` (token from env only). |
+| `tools/gpu_cluster/transport.py` | Pluggable `Transport` with `LocalDirTransport` and `HuggingFaceRepoTransport` (token from env only); HF `list_keys` uses the recursive tree endpoint with `path=` prefix and Link-header pagination so `peers/` directories are discoverable. |
 | `tools/gpu_cluster/ckpt.py` | `.wubu` inspection/validation via `scripts/wubu_ckpt_tool.py` (checksum, NaN/Inf, geometry/shape, per-tensor and global norm poison checks). |
 | `tools/gpu_cluster/outer.py` | Wrapper invoking `wubu_aether_outer`. |
 | `tools/gpu_cluster/coordinator.py` | `init`, `run`, `status`: sharding, leases/heartbeats, round manifests, delta validation, outer merge, held-out BPC gate + rollback, final report. |

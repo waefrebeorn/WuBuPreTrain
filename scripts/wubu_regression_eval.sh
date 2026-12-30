@@ -4784,6 +4784,7 @@ gate_DC() {
   mkdir -p "$dir"
   {
     python3 tests/test_gpu_cluster_tick_chaos.py
+    python3 tests/test_gpu_cluster_wire_fixes.py
     python3 tests/test_gpu_resilience.py
   } >"$log" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then

@@ -40,7 +40,8 @@ tests) is the shared state.
    so this is not a disjoint shard. `wubu_fast` runs with
    `--gpu-backend auto --physics-scale grow`; the
    growth ceiling `--scale-max-params` is derived from free VRAM reported by
-   `nvidia-smi` when a GPU is present. A RAM-resident replay store is written
+   `nvidia-smi` when a GPU is present. Training does not override the resumed
+   checkpoint's FFN activation, so SwiGLU checkpoints stay trainable on CUDA. A RAM-resident replay store is written
    under `/dev/shm` sized from `MemAvailable` (25% by default, capped at
    256 MiB, `--replay-fraction` / `--replay-cap-bytes` / `--replay-bytes`).
 6. **Publish on verified improvement only.** After the chunk, the candidate is

@@ -297,6 +297,7 @@ class FullSendSessionBackend:
         scale: str = "base",
         seed: int = 42,
         step_timeout_sec: float = 120.0,
+        cluster_transport: str | None = None,
     ) -> None:
         self.root = Path(root)
         self.kaggle = kaggle if kaggle is not None else us_mod.KaggleBackend()
@@ -310,6 +311,38 @@ class FullSendSessionBackend:
         self.scale = str(scale)
         self.seed = int(seed)
         self.step_timeout_sec = float(step_timeout_sec)
+        self.cluster_transport = cluster_transport
+
+    def _remote_paths(
+        self, node: DesiredNode, *, root: str | None = None
+    ) -> dict[str, str]:
+        """Remote paths shared by the launch env and the stop/collector code."""
+        if node.provider == us_mod.KAGGLE_PROVIDER_KEY:
+            stop = f"{us_mod.KAGGLE_REMOTE}/run/STOP"
+            shared = f"{us_mod.KAGGLE_REMOTE}/checkpoints"
+        else:
+            base = root or us_mod.COLAB_REMOTE
+            stop = us_mod.colab_abs_path(COLAB_STOP_RELATIVE, root=base)
+            shared = us_mod.colab_abs_path("checkpoints", root=base)
+        return {"stop": stop, "shared": shared}
+
+    def _bootstrap_env(
+        self, node: DesiredNode, *, root: str | None = None
+    ) -> dict[str, str]:
+        paths = self._remote_paths(node, root=root)
+        transport = (
+            self.cluster_transport
+            or os.environ.get("WUBU_CLUSTER_TRANSPORT")
+            or f"local:{paths['shared']}/transport"
+        )
+        return {
+            "WUBU_PROVIDER_KEY": node.provider,
+            "WUBU_CLUSTER_TRANSPORT": transport,
+            "WUBU_CLUSTER_NODE_ID": node.node_id,
+            "WUBU_CLUSTER_SHARD": node.shard,
+            "WUBU_SHARED_CHECKPOINT_DIR": paths["shared"],
+            "WUBU_STOP_FILE": paths["stop"],
+        }
 
     def available(self, provider: str) -> tuple[bool, str]:
         if provider not in DESIRED_PROVIDERS:
@@ -397,6 +430,7 @@ class FullSendSessionBackend:
                 resume_remote=resume_remote,
                 save_remote=save_remote,
                 run_timeout_sec=remaining,
+                env=self._bootstrap_env(node),
             )
             session_id = session.kernel_ref
             descriptor = asdict(session)
@@ -448,6 +482,7 @@ class FullSendSessionBackend:
                     argv=argv,
                     save_path=save_remote,
                     resume_path=resume_remote,
+                    env=self._bootstrap_env(node, root=root),
                 ),
                 timeout=self.step_timeout_sec,
             )
@@ -589,11 +624,14 @@ class FullSendSessionBackend:
 
     def request_stop(self, handle: SessionHandle) -> dict[str, Any]:
         if handle.provider != us_mod.COLAB_PROVIDER_KEY:
-            # Kaggle kernels cannot be sent a stop marker; they stop at the
-            # pre-deadline handoff budget baked into the bootstrap argv.
+            # Kaggle kernels expose no shared filesystem, so the only real stop
+            # channel is deleting the running kernel (which also cancels it).
+            result = self.kaggle.release(self._kaggle_session(handle))
+            stopped = bool(result.get("kernel_deleted", False))
             return {
-                "stop_requested": False,
-                "channel": "kaggle_deadline_only",
+                "stop_requested": stopped,
+                "channel": "kaggle_kernel_delete",
+                "release": result,
             }
         session = self._colab_session(handle)
         root = session.remote
@@ -618,6 +656,47 @@ def checkpoint_fingerprint(checkpoint_bytes: bytes) -> str:
     return hashlib.sha256(checkpoint_bytes).hexdigest()
 
 
+def merge_checkpoint_files(
+    base_path: str | os.PathLike[str],
+    delta_paths: Sequence[str | os.PathLike[str]],
+    out_path: str | os.PathLike[str],
+    *,
+    outer_bin: str | os.PathLike[str],
+    round_id: int = 0,
+    step_add: int = 0,
+    tokens_add: int = 0,
+) -> dict[str, Any]:
+    """Merge same-shape checkpoints through the DiLoCo outer optimizer."""
+    from tools.gpu_cluster.outer import run_outer
+    from tools.gpu_cluster.protocol import OuterSpec
+
+    out = Path(out_path)
+    deltas = [
+        {"path": str(path), "weight": 1.0, "staleness": 0.0}
+        for path in delta_paths
+    ]
+    report = run_outer(
+        outer_bin,
+        base_path=str(base_path),
+        deltas=deltas,
+        out_path=str(out),
+        outer=OuterSpec(),
+        step_add=int(step_add),
+        tokens_add=int(tokens_add),
+        round_id=int(round_id),
+    )
+    if not out.is_file() or out.stat().st_size == 0:
+        raise RuntimeError("outer optimizer produced no merged artifact")
+    data = out.read_bytes()
+    return {
+        "merged": True,
+        "path": str(out),
+        "sha256": checkpoint_fingerprint(data),
+        "bytes": len(data),
+        "report": report,
+    }
+
+
 def validate_checkpoint_state(
     state: Mapping[str, Any],
     checkpoint_bytes: bytes,
@@ -637,8 +716,12 @@ def validate_checkpoint_state(
             "checkpoint bytes lack the self-describing .wubu magic header"
         )
     digest = checkpoint_fingerprint(checkpoint_bytes)
-    expected = str(state.get("weights_sha256") or "")
-    if expected and expected != digest:
+    expected = str(state.get("weights_sha256") or "").strip()
+    if not expected:
+        raise CheckpointCorruption(
+            "checkpoint state missing weights_sha256 (refusing an unverifiable upload)"
+        )
+    if expected != digest:
         raise CheckpointCorruption(
             f"checkpoint sha256 mismatch: manifest {expected} != bytes {digest}"
         )
@@ -718,14 +801,34 @@ class ClusterCheckpointStore:
         )
         return json.loads(state_path.read_text(encoding="utf-8"))
 
-    def latest_weights_bytes(self) -> bytes | None:
-        manifest = self.latest()
-        if manifest is None:
-            return None
-        path = self.manager._generation_dir(manifest.generation) / "weights.wubu"
-        if not path.is_file():
-            return None
-        return path.read_bytes()
+    @staticmethod
+    def _resumable_for_shard(
+        state: Mapping[str, Any], shard: str | None
+    ) -> bool:
+        if shard is None:
+            return True
+        if bool(state.get("merged")):
+            return True
+        owner = str(state.get("shard") or "")
+        if owner in ("merged", "seed"):
+            return True
+        return owner == str(shard)
+
+    def latest_weights_bytes(self, *, shard: str | None = None) -> bytes | None:
+        for generation in reversed(self.manager.list_generations()):
+            generation_dir = self.manager._generation_dir(generation)
+            weights_path = generation_dir / "weights.wubu"
+            state_path = generation_dir / "state.json"
+            if not weights_path.is_file() or not state_path.is_file():
+                continue
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not self._resumable_for_shard(state, shard):
+                continue
+            return weights_path.read_bytes()
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1241,6 +1344,146 @@ class ClusterSupervisor:
 
     # -- merging --------------------------------------------------------
 
+    def _latest_per_shard(self) -> dict[str, dict[str, Any]]:
+        """Return the newest non-merged checkpoint bytes for each shard."""
+        found: dict[str, dict[str, Any]] = {}
+        for generation in reversed(self.checkpoint_store.manager.list_generations()):
+            generation_dir = self.checkpoint_store.manager._generation_dir(generation)
+            state_path = generation_dir / "state.json"
+            weights_path = generation_dir / "weights.wubu"
+            if not weights_path.is_file() or not state_path.is_file():
+                continue
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            owner = str(state.get("shard") or "")
+            if bool(state.get("merged")) or owner in ("", "merged", "seed"):
+                continue
+            if owner in found:
+                continue
+            found[owner] = {
+                "generation": int(generation),
+                "state": state,
+                "path": str(weights_path),
+                "bytes": weights_path.read_bytes(),
+            }
+            if len(found) >= len(self.desired):
+                break
+        return found
+
+    def _merged_group_exists(self, group_key: str) -> bool:
+        for generation in reversed(self.checkpoint_store.manager.list_generations()):
+            generation_dir = self.checkpoint_store.manager._generation_dir(generation)
+            state_path = generation_dir / "state.json"
+            if not state_path.is_file():
+                continue
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if bool(state.get("merged")) and str(state.get("merged_from") or "") == group_key:
+                return True
+        return False
+
+    def _perform_merge(
+        self,
+        commits: Mapping[str, Mapping[str, Any]],
+        *,
+        round_id: int,
+        now: float,
+    ) -> dict[str, Any]:
+        shards = sorted(commits)
+        if len(shards) < 2:
+            return {
+                "merged": False,
+                "reason": "need_two_shards",
+                "shards": shards,
+            }
+        outer_bin = self.root / "wubu_aether_outer"
+        if not outer_bin.is_file():
+            return {
+                "merged": False,
+                "reason": "outer_binary_missing",
+                "shards": shards,
+            }
+        group_key = ":".join(
+            checkpoint_fingerprint(commits[shard]["bytes"])[:16] for shard in shards
+        )
+        if self._merged_group_exists(group_key):
+            return {
+                "merged": False,
+                "reason": "already_merged",
+                "shards": shards,
+                "merged_from": group_key,
+            }
+        with tempfile.TemporaryDirectory(prefix="wubu_cluster_merge_") as tmp:
+            out_path = Path(tmp) / "merged.wubu"
+            try:
+                report = merge_checkpoint_files(
+                    commits[shards[0]]["path"],
+                    [commits[shard]["path"] for shard in shards[1:]],
+                    out_path,
+                    outer_bin=outer_bin,
+                    round_id=int(round_id),
+                )
+            except Exception as exc:  # noqa: BLE001 - never claim a merge that failed
+                return {
+                    "merged": False,
+                    "reason": f"merge_failed:{type(exc).__name__}",
+                    "detail": str(exc)[:200],
+                    "shards": shards,
+                }
+            merged_bytes = out_path.read_bytes()
+        offsets: dict[str, int] = {}
+        for shard in shards:
+            for key, value in (commits[shard]["state"].get("data_offsets") or {}).items():
+                try:
+                    offsets[str(key)] = max(offsets.get(str(key), 0), int(value))
+                except (TypeError, ValueError):
+                    continue
+        step = max(int(commits[shard]["state"].get("step") or 0) for shard in shards)
+        token_offset = max(
+            int(offsets.get(shard, 0)) for shard in shards
+        ) if offsets else 0
+        state = {
+            "schema": SCHEMA_CHECKPOINT_STATE,
+            "weights_sha256": checkpoint_fingerprint(merged_bytes),
+            "optimizer_state": True,
+            "rng_state": commits[shards[0]]["state"].get("rng_state", 0),
+            "step": step,
+            "data_offsets": offsets or {shard: 0 for shard in shards},
+            "provider": "merge",
+            "shard": "merged",
+            "shards": shards,
+            "merged": True,
+            "merged_from": group_key,
+        }
+        latest = self.checkpoint_store.latest()
+        generation = max(
+            int(self.coordinator.generation),
+            int(latest.generation) if latest is not None else 0,
+        ) + 1
+        manifest = self.checkpoint_store.commit(
+            generation=generation,
+            step=step,
+            token_offset=token_offset,
+            epoch=int(self.coordinator.epoch),
+            checkpoint_bytes=merged_bytes,
+            state=state,
+            now=now,
+        )
+        self.coordinator.generation = manifest.generation
+        return {
+            "merged": True,
+            "generation": manifest.generation,
+            "shards": shards,
+            "sha256": state["weights_sha256"],
+            "bytes": len(merged_bytes),
+            "artifacts": len(shards),
+            "report": report,
+        }
+
     def merge_round(
         self,
         *,
@@ -1260,6 +1503,8 @@ class ClusterSupervisor:
                 "duplicate": True,
                 "merged": False,
             }
+        commits = self._latest_per_shard()
+        merge = self._perform_merge(commits, round_id=int(step), now=now)
         ledger = {
             "schema": SCHEMA_MERGE_LEDGER,
             "provider": provider,
@@ -1269,17 +1514,30 @@ class ClusterSupervisor:
             "token_offset": int(token_offset),
             "generation": int(manifest.generation),
             "manifest_sha256": manifest.manifest_sha256(),
+            "merged": bool(merge.get("merged")),
+            "merge": {
+                key: value
+                for key, value in merge.items()
+                if key in ("reason", "generation", "shards", "sha256", "bytes", "artifacts")
+            },
             "merged_at": float(now),
         }
         bridge_mod.atomic_write_json(ledger_path, ledger)
-        return {
+        result = {
             "provider": provider,
             "round": round_key,
             "duplicate": False,
-            "merged": True,
+            "merged": bool(merge.get("merged")),
             "step": int(step),
             "token_offset": int(token_offset),
         }
+        if merge.get("merged"):
+            result["merged_generation"] = int(merge["generation"])
+            result["shards"] = list(merge.get("shards") or [])
+            result["sha256"] = merge.get("sha256")
+        elif merge.get("reason"):
+            result["reason"] = merge.get("reason")
+        return result
 
     # -- reconciliation --------------------------------------------------
 
@@ -1336,6 +1594,15 @@ class ClusterSupervisor:
             handle = self.load_handle(node.provider)
             if handle is None:
                 reports.append({"provider": node.provider, "action": "none"})
+                continue
+            if handle.stop_requested:
+                reports.append(
+                    {
+                        "provider": node.provider,
+                        "action": "already_stop_requested",
+                        "session": handle.public_dict(),
+                    }
+                )
                 continue
             if not self.live:
                 reports.append(
@@ -1559,9 +1826,14 @@ class ClusterSupervisor:
             "tokens_per_second": tokens_per_second,
         }
         commit_started = self.clock.now()
+        latest_before = self.checkpoint_store.latest()
+        next_generation = max(
+            int(self.coordinator.generation),
+            int(latest_before.generation) if latest_before is not None else 0,
+        ) + 1
         try:
             manifest = self.checkpoint_store.commit(
-                generation=self.coordinator.generation + 1,
+                generation=next_generation,
                 step=step,
                 token_offset=token_offset,
                 epoch=self.coordinator.epoch,
@@ -1693,7 +1965,7 @@ class ClusterSupervisor:
             max_seconds = 0.0
         horizon = self._lr_horizon()
         session_steps = self._session_steps(max_seconds, max(1, horizon - int(self.coordinator.step)))
-        resume_bytes = self.checkpoint_store.latest_weights_bytes()
+        resume_bytes = self.checkpoint_store.latest_weights_bytes(shard=node.shard)
         if resume_bytes is None and self.seed_ckpt is not None and self.seed_ckpt.is_file():
             try:
                 resume_bytes = self.seed_ckpt.read_bytes()
