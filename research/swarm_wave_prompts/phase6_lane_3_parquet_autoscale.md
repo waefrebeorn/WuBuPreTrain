@@ -4,13 +4,13 @@ Owned files (disjoint): `scripts/wubu_parquet_autoscale.py` (new), `tests/test_p
 Shared hot-file anchors (append-only, unique to this lane): `Makefile` phony target `eval-autoscale`; `scripts/wubu_regression_eval.sh` Gate `AC` (`gate_AC`, `[AC]="E"`, `GATE_ORDER`/`SCHEDULE_ORDER`/`GATE_DEPS` entry) and `CONFIG_SPEC` keys `gate_ac_*`.
 
 Goal:
-1. Build a live autoscaling controller that drives the *existing* physics-bounded scaling surface (`include/wubu_physics_scale.h` / `WuBuScaleConfig`, CLI `--physics-scale auto`, `--scale-*` flags in `src/wubu_main.c`) over a real Parquet token stream produced by `scripts/stream_parquet.py | ./wubu_fast --stream-stdin`.
-2. The controller must implement **both directions**:
-   - **Grow** on a real loss-curvature stall: `loss_stall_window` consecutive steps with `|bpc_slope| < loss_floor` and `eff_rank_fraction >= eff_rank_high` => emit a grow event (widen FFN / nest ball / spin loop per `wubu_scale_apply` decision).
-   - **Shrink** on degradation or boundary pressure: `max_bn2 >= bn2_thresh`, or `bpc_slope > 0` for `degrade_window` steps => emit a shrink event (fold FFN / merge ball / relax loop) and auto-rollback if the BPC delta exceeds the configured bound.
-3. Every threshold (`loss_stall_window`, `loss_floor`, `degrade_window`, `eff_rank_high/low`, `bn2_thresh`, `fisher_high/low`, `energy_floor`, `max_bpc_delta`, `min_params`, `max_params`, `check_every`) is config/CLI driven; no literal threshold inside the controller. An out-of-range hint (`min_params > max_params`, negative budget) must fail closed before any training step.
+1. Build a live autoscaling controller that drives the existing physics-bounded scaling surface (`include/wubu_physics_scale.h` / `WuBuScaleConfig`, CLI `--physics-scale auto`, `--scale-*` flags in `src/wubu_main.c`) over a real Parquet token stream produced by `scripts/stream_parquet.py | ./wubu_fast --stream-stdin`.
+2. Implement **both directions**:
+   - **Grow** on a real loss-curvature stall: `loss_stall_window` consecutive steps with `abs(bpc_slope) < loss_floor` and `eff_rank_fraction >= eff_rank_high` => emit a grow event (widen FFN / nest ball / spin loop via `wubu_scale_apply`).
+   - **Shrink** on degradation or boundary pressure: `max_bn2 >= bn2_thresh`, `fisher_fraction <= fisher_low`, or `bpc_slope > 0` for `degrade_window` steps => emit a shrink event (fold FFN / merge ball / relax loop) and auto-rollback if post-event BPC delta exceeds the configured bound.
+3. Every threshold (`loss_stall_window`, `loss_floor`, `degrade_window`, `eff_rank_high/low`, `bn2_thresh`, `fisher_high/low`, `energy_floor`, `max_bpc_delta`, `min_params`, `max_params`, `check_every`) is config/CLI driven; no literal threshold inside the controller. Out-of-range config (`min_params > max_params`, negative budget, non-finite threshold) must fail closed before any training step.
 4. Provide deterministic fixtures: a seeded flat-loss phase that must trigger growth, and a seeded degradation phase that must trigger shrink; plus a real no-download Parquet slice probe when the network is online (skip only the network probe, never the numeric gates, and report `offline` provenance honestly).
-5. `scripts/wubu_autoscale_gate.py` consumes the controller report and fails the gate on any missing/non-finite metric or violated threshold.
+5. Emit per-step telemetry (`step`, `bpc`, `bpc_slope`, `eff_rank_fraction`, `fisher_fraction`, `max_bn2`, `param_count`, `event`, `rollback`). `scripts/wubu_autoscale_gate.py` consumes the report and fails on any missing/non-finite metric or violated threshold.
 
 Strict numeric failing gates (fail loudly, never warn):
 - The deterministic stream must produce at least `gate_ac_min_grows` (default `1`) grow events AND at least `gate_ac_min_shrinks` (default `1`) shrink events; `0` events of either kind is FAIL.
@@ -18,18 +18,14 @@ Strict numeric failing gates (fail loudly, never warn):
 - Post-event held-out BPC degradation must be `<= gate_ac_max_bpc_delta` (default `0.02`) after any grow/shrink event; a worse regression is FAIL.
 - `max_bn2 <= gate_ac_bn2_max` (default `0.80`) at every telemetry sample.
 - Autoscaled runtime must be `<= gate_ac_max_runtime_ratio` (default `3.0`) times the fixed-schedule baseline measured in the same run.
-- Parameter counts must never leave `[gate_ac_min_params, gate_ac_max_params]` (defaults `wubu` CLI bounds; both overridable, 0 = no bound).
+- Parameter counts must never leave `[gate_ac_min_params, gate_ac_max_params]` (defaults `0` = no external bound, per existing CLI bounds; both overridable).
 - Malformed/out-of-range scale config must be rejected with a non-zero exit (a reject fixture must exist).
+- Any missing or non-finite metric in the gate JSON must fail the gate.
 
-Sources / graph-hop (all URLs from live `keenable` calls on 2026-12-26):
-- GradMax: growing neural networks using gradient information — https://arxiv.org/html/2201.05125v3
-- GradMax ICLR 2024 camera-ready — https://proceedings.iclr.cc/paper_files/paper/2024/file/d848cb2c84f0bba7f1f73cf232734c40-Paper-Conference.pdf
-- Staged training (progressive sizing) — https://arxiv.org/pdf/2203.06211
-- Loss deceleration in language model training — https://aclanthology.org/2025.acl-long.1366.pdf
-- Does LLM Pre-Training Typically Occur at the Edge of Stability? — https://arxiv.org/html/2610.36778
-- A Scalable Measure of Loss Landscape Curvature — https://arxiv.org/pdf/2601.16979v2
-- Taming Curvature: Architecture Warm-Up — https://arxiv.org/pdf/2606.16768v1
-- SPARKLING (width-progressive learning) — https://arxiv.org/html/2602.02472
-- When is Warmstarting Effective for Scaling Language Models? — https://arxiv.org/pdf/2605.13405v1
+Sources / graph-hop (live-verified 2026-12-29 via web search/fetch; requested keenable/fxread binaries are absent in this container):
+- GradMax: Growing Neural Networks using Gradient Information — https://arxiv.org/abs/2201.05125
+- Staged Training for Transformer Language Models — https://arxiv.org/abs/2203.06211
+- Gradient Descent on Neural Networks Typically Occurs at the Edge of Stability — https://arxiv.org/abs/2103.00065
+- Taming Curvature: Architecture Warm-Up for Stable Transformer Training — https://arxiv.org/abs/2606.16768
 
 Exit criteria: `make clean && make -j4 all && make -j4 fast` (0 warnings under `-Werror`), `make -j4 test` (100% pass), `make -j4 san` (ASan+UBSan+LSan 100% pass, 0 leaks, 0 UB), and `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` 100% PASS with Gate `AC` green; commit cleanly on branch. Do not implement anything outside the owned files and shared hot-file anchors.

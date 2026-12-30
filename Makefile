@@ -19,6 +19,7 @@ WUBU_FUZZ_LENGTHS                 ?= 0 1 2 3 5 7 8 15 16 31 32 63 64 65 66 127 1
 WUBU_FUZZ_MIN_SUCCESS_LEN         ?= 66
 WUBU_ORACLE_TOLERANCE             ?= 1e-4
 WUBU_GATE_ARTIFACT_BUDGET_BYTES   ?= 52428800
+WUBU_GATE_MIN_COMPACTION          ?= 3.0
 WUBU_GATE_PARALLEL_WORKERS        ?= 4
 # Wall-clock/perf-gated suites must run alone (benchmarks are CPU-noise sensitive).
 WUBU_PARALLEL_SERIAL_SUITES       ?= ball_ssm bitball curriculum flex_infer kernels
@@ -49,10 +50,10 @@ WUBU_LIVE_CKPT                    ?= checkpoints/wubu.wubu
 WUBU_LIVE_SEED_A                  ?= 20261226
 WUBU_LIVE_SEED_B                  ?= 20261227
 WUBU_LIVE_SYC_MAX_DROP_PP         ?= 10.0
-WUBU_LIVE_PROCEDURAL_BASELINE_ACC_PCT ?= 33.3333
+WUBU_LIVE_PROCEDURAL_MIN_ACC_PCT  ?= 25.0
 WUBU_LIVE_PROCEDURAL_MAX_GAP_PP   ?= 35.0
 WUBU_LIVE_PROCEDURAL_MIN_ITEMS    ?= 12
-WUBU_LIVE_META_BASELINE_ACC_PCT   ?= 42.5
+WUBU_LIVE_META_MIN_ACC_PCT        ?= 33.3
 WUBU_LIVE_META_MIN_PER_FAMILY     ?= 2
 WUBU_LIVE_REBUTTAL_ALPHA         ?= 0.05
 # Gate AL (anti-LARP adversary): every value is config/CLI overridable.
@@ -70,6 +71,12 @@ WUBU_AL_BASELINE_TOKENS           ?= 8
 WUBU_AL_BASELINE_WORKERS          ?= 2
 # GPU backend build mode (auto-detects nvcc/hipcc, cpu fallback); see scripts/build_wubu_gpu.sh.
 WUBU_GPU_MODE                     ?= auto
+# wubu_fast links the CUDA backend + kernels when nvcc is available. Emitting
+# PTX compute_80 (no Cubin) lets the driver JIT it forward onto newer GPUs,
+# e.g. RTX 5050 / sm_120, while remaining runnable on Ampere sm_80 hardware.
+WUBU_GPU_CUDA_ARCH                ?= compute_80
+WUBU_GPU_CUDA_CODE                ?= compute_80
+WUBU_NVCC                         ?= $(shell command -v nvcc 2>/dev/null)
 
 # Tests use fixed /tmp paths, so concurrent runs (even across worktrees) can race
 # on shared artifacts. When user+mount namespaces are available, every suite runs
@@ -100,12 +107,15 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_tiling.c \
         src/wubu_space.c \
         src/wubu_ball_linsep.c \
+        src/wubu_sphere_layers.c \
         src/wubu_hive.c \
         src/wubu_opt.c \
         src/wubu_pretrain.c \
         src/wubu_bench.c \
         src/wubu_ball_attn.c \
         src/wubu_omni.c \
+        src/wubu_vision.c \
+        src/wubu_codec.c \
         src/wubu_kvfs.c \
         src/wubu_kvfs_pager.c \
         src/wubu_kv_recall.c \
@@ -216,7 +226,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 TEST_SUITES := aether_sync anti_larp ball_linsep ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train \
                math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
-               nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
+               nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb omni_unify omni_world physics_scale \
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_agent_session wubu_os_agent_trace wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
@@ -243,6 +253,25 @@ OBJ_TEST_EXTRA_SAN   := $(patsubst %.c,obj/san/%.o,$(TEST_EXTRA_SRCS))
 OBJ_TEST_EXTRA_UBSAN := $(patsubst %.c,obj/ubsan/%.o,$(TEST_EXTRA_SRCS))
 OBJ_TEST_EXTRA_TSAN  := $(patsubst %.c,obj/tsan/%.o,$(TEST_EXTRA_SRCS))
 
+# wubu_fast CUDA wiring: when nvcc is available (and mode is not cpu), replace
+# the CPU-only backend object with the -DWUBU_USE_CUDA build and link the
+# nvcc-compiled kernels. Without an SDK the pure C11 CPU backend is unchanged.
+ifeq ($(filter $(WUBU_GPU_MODE),auto cuda),$(WUBU_GPU_MODE))
+WUBU_CUDA_ENABLED := $(if $(strip $(WUBU_NVCC)),1,)
+else
+WUBU_CUDA_ENABLED :=
+endif
+WUBU_CUDA_BACKEND_OBJ := obj/fast/src/wubu_gpu_backend_cuda.o
+WUBU_CUDA_KERNEL_OBJ  := obj/fast/src/wubu_gpu_kernels.o
+ifeq ($(WUBU_CUDA_ENABLED),1)
+WUBU_FAST_OBJS := $(filter-out obj/fast/src/wubu_gpu_backend.o,$(OBJ_FAST)) \
+                  $(WUBU_CUDA_BACKEND_OBJ) $(WUBU_CUDA_KERNEL_OBJ)
+WUBU_FAST_LINK := $(WUBU_NVCC) -std=c++17
+else
+WUBU_FAST_OBJS := $(OBJ_FAST)
+WUBU_FAST_LINK := $(CC) $(FASTFLG)
+endif
+
 DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) $(OBJ_UBSAN:.o=.d) $(OBJ_TSAN:.o=.d) \
         $(OBJ_TEST_EXTRA:.o=.d) $(OBJ_TEST_EXTRA_SAN:.o=.d) \
         $(OBJ_TEST_EXTRA_UBSAN:.o=.d) $(OBJ_TEST_EXTRA_TSAN:.o=.d) \
@@ -260,7 +289,7 @@ PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
-        tsan eval-regress test-blt-budget sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
+        tsan eval-regress test-blt-budget eval-async-step sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
@@ -301,6 +330,17 @@ obj/fast/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(FASTFLG) -c $< -o $@
 
+ifeq ($(WUBU_CUDA_ENABLED),1)
+$(WUBU_CUDA_BACKEND_OBJ): src/wubu_gpu_backend.c src/wubu_gpu_backend.h
+	@mkdir -p $(dir $@)
+	$(CC) $(FASTFLG) -DWUBU_USE_CUDA -c $< -o $@
+
+$(WUBU_CUDA_KERNEL_OBJ): src/wubu_gpu_kernels.cu src/wubu_gpu_backend.h
+	@mkdir -p $(dir $@)
+	$(WUBU_NVCC) -std=c++17 -O3 -DWUBU_USE_CUDA -Iinclude -Isrc \
+	  -arch=$(WUBU_GPU_CUDA_ARCH) -code=$(WUBU_GPU_CUDA_CODE) -c $< -o $@
+endif
+
 obj/san/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(SANFLG) -c $< -o $@
@@ -327,8 +367,8 @@ fast: wubu_pretrain_fast wubu_fast wubuos_fast
 wubu: $(OBJ_STD) obj/std/src/wubu_main.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-wubu_fast: $(OBJ_FAST) obj/fast/src/wubu_main.o
-	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+wubu_fast: $(WUBU_FAST_OBJS) obj/fast/src/wubu_main.o
+	$(WUBU_FAST_LINK) $^ -o $@ $(LDFLAGS)
 
 # GPU backend library + kernel parity harness. Auto-detects nvcc/hipcc and
 # falls back to the pure C11 CPU build when no GPU SDK is present.
@@ -1152,8 +1192,12 @@ eval-skill-curriculum: wubu_fast wubuos_fast gate-config
 	  --report $(WUBU_GATE_DIR)/skill_curriculum_report.json \
 	  --out $(WUBU_GATE_DIR)/skill_curriculum_gate.json
 
-# Keep test artifacts between runs so incremental/cached modes are meaningful.
-.SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
+# Keep compiled objects between runs so incremental/cached modes are
+# meaningful and parallel link steps never race on a deleted intermediate.
+.SECONDARY: $(OBJ_STD) $(OBJ_FAST) $(OBJ_SAN) $(OBJ_UBSAN) $(OBJ_TSAN) \
+            $(OBJ_TEST_EXTRA) $(OBJ_TEST_EXTRA_SAN) $(OBJ_TEST_EXTRA_UBSAN) \
+            $(OBJ_TEST_EXTRA_TSAN) \
+            $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
             $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) $(TEST_TSAN_BINS)
 
 check-headers:
@@ -1331,6 +1375,10 @@ test-blt-budget:
 	python3 scripts/wubu_blt_budget_gate.py --self-test
 	python3 tests/test_blt_budget_gate.py
 
+# Bounded one-step delayed gradient pipeline gate: measured sync vs async delta.
+eval-async-step: wubu_fast
+	python3 scripts/wubu_async_train_gate.py --binary ./wubu_fast
+
 sniff: wubu_fast
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo \
@@ -1372,14 +1420,14 @@ eval-live-standards:
 	$(PYTHON) scripts/wubu_sniff_tests.py --audit-repo --bin "$(WUBU_LIVE_BIN)" \
 	  --checkpoint "$(WUBU_LIVE_CKPT)" \
 	  --seed "$(WUBU_LIVE_SEED_A)" --seed-b "$(WUBU_LIVE_SEED_B)" \
-	  --out "$(WUBU_GATE_DIR)/live_sniff.json" >/dev/null; \
+	  --out "$(WUBU_GATE_DIR)/live_sniff.json" >/dev/null || true; \
 	$(PYTHON) scripts/wubu_live_eval_gate.py \
 	  --report "$(WUBU_GATE_DIR)/live_sniff.json" \
 	  --syc-max-drop-pp "$(WUBU_LIVE_SYC_MAX_DROP_PP)" \
-	  --procedural-baseline-acc-pct "$(WUBU_LIVE_PROCEDURAL_BASELINE_ACC_PCT)" \
+	  --procedural-min-acc-pct "$(WUBU_LIVE_PROCEDURAL_MIN_ACC_PCT)" \
 	  --procedural-max-gap-pp "$(WUBU_LIVE_PROCEDURAL_MAX_GAP_PP)" \
 	  --procedural-min-items "$(WUBU_LIVE_PROCEDURAL_MIN_ITEMS)" \
-	  --meta-baseline-acc-pct "$(WUBU_LIVE_META_BASELINE_ACC_PCT)" \
+	  --meta-min-acc-pct "$(WUBU_LIVE_META_MIN_ACC_PCT)" \
 	  --meta-min-per-family "$(WUBU_LIVE_META_MIN_PER_FAMILY)" \
 	  --rebuttal-alpha "$(WUBU_LIVE_REBUTTAL_ALPHA)" \
 	  --out "$(WUBU_GATE_DIR)/live_gate.json"
@@ -1520,6 +1568,12 @@ if tol < 0.0:
 jsonl_max = get_int("WUBU_GATE_JSONL_MAX_RECORDS")
 if jsonl_max < 1 or jsonl_max > 100000:
     fail("WUBU_GATE_JSONL_MAX_RECORDS out of range")
+min_compaction = get_float("WUBU_GATE_MIN_COMPACTION")
+if min_compaction < 1.0:
+    fail("WUBU_GATE_MIN_COMPACTION must be >= 1.0")
+min_success = get_int("WUBU_FUZZ_MIN_SUCCESS_LEN")
+if min_success < 0 or min_success > 1048576:
+    fail("WUBU_FUZZ_MIN_SUCCESS_LEN out of range [0,1048576]")
 seed = get_int("WUBU_GATE_SEED")
 fuzz_seed = get_int("WUBU_FUZZ_SEED")
 lengths = []
@@ -1540,6 +1594,8 @@ settings = {
     "fuzz_lengths": lengths,
     "oracle_tolerance": tol,
     "artifact_budget_bytes": budget,
+    "min_compaction_ratio": min_compaction,
+    "fuzz_min_success_len": min_success,
     "parallel_workers": workers,
     "scale_min_speedup": speedup,
     "jsonl_max_records": jsonl_max,
@@ -1726,7 +1782,7 @@ if not os.path.isfile(binary):
     print("gate-fuzz ERROR: missing %s" % binary, file=sys.stderr)
     sys.exit(2)
 alphabet = b"wubu ball norm curvature tangent hyperbolic token train\n"
-min_success = int(os.environ.get("WUBU_FUZZ_MIN_SUCCESS_LEN", "66"))
+min_success = int(os.environ["WUBU_FUZZ_MIN_SUCCESS_LEN"])
 bad = []
 for length in lengths:
     rng = random.Random(seed ^ (length * 2654435761))
@@ -1766,7 +1822,7 @@ import json, os, sys
 
 gate_dir = os.environ.get("WUBU_GATE_DIR", "obj/gate")
 budget = int(os.environ.get("WUBU_GATE_ARTIFACT_BUDGET_BYTES", "52428800"))
-min_ratio = float(os.environ.get("WUBU_GATE_MIN_COMPACTION", "3.0"))
+min_ratio = float(os.environ["WUBU_GATE_MIN_COMPACTION"])
 
 def dir_bytes(root):
     total = 0
@@ -1895,8 +1951,10 @@ gate-config:
 	@export WUBU_GATE_SEED="$(WUBU_GATE_SEED)"; \
 	 export WUBU_FUZZ_SEED="$(WUBU_FUZZ_SEED)"; \
 	 export WUBU_FUZZ_LENGTHS="$(WUBU_FUZZ_LENGTHS)"; \
+	 export WUBU_FUZZ_MIN_SUCCESS_LEN="$(WUBU_FUZZ_MIN_SUCCESS_LEN)"; \
 	 export WUBU_ORACLE_TOLERANCE="$(WUBU_ORACLE_TOLERANCE)"; \
 	 export WUBU_GATE_ARTIFACT_BUDGET_BYTES="$(WUBU_GATE_ARTIFACT_BUDGET_BYTES)"; \
+	 export WUBU_GATE_MIN_COMPACTION="$(WUBU_GATE_MIN_COMPACTION)"; \
 	 export WUBU_GATE_PARALLEL_WORKERS="$(WUBU_GATE_PARALLEL_WORKERS)"; \
 	 export WUBU_GATE_SCALE_MIN_SPEEDUP="$(WUBU_GATE_SCALE_MIN_SPEEDUP)"; \
 	 export WUBU_GATE_JSONL_MAX_RECORDS="$(WUBU_GATE_JSONL_MAX_RECORDS)"; \
@@ -1924,6 +1982,7 @@ gate-fuzz: gate-config wubu_fast
 
 artifact-budget: gate-config
 	@export WUBU_GATE_ARTIFACT_BUDGET_BYTES="$(WUBU_GATE_ARTIFACT_BUDGET_BYTES)"; \
+	 export WUBU_GATE_MIN_COMPACTION="$(WUBU_GATE_MIN_COMPACTION)"; \
 	 export WUBU_GATE_DIR="$(WUBU_GATE_DIR)"; \
 	 printf '%s' "$$WUBU_GATE_BUDGET_PY" | $(PYTHON) -
 

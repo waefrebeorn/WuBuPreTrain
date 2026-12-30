@@ -121,6 +121,7 @@ jobs:
           from __future__ import annotations
 
           import concurrent.futures
+          import multiprocessing
           import hashlib
           import json
           import math
@@ -543,6 +544,14 @@ jobs:
               return digest.hexdigest()
 
 
+          def worker_context():
+              """Prefer fork for deterministic, low-overhead worker start-up."""
+              try:
+                  return multiprocessing.get_context("fork")
+              except (ValueError, AttributeError):
+                  return None
+
+
           def scaling_suite(seed: int) -> dict:
               chunks = 16
               rounds = 50000
@@ -556,7 +565,9 @@ jobs:
                   result = None
                   for _ in range(2):
                       start = time.perf_counter()
-                      with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                      with concurrent.futures.ProcessPoolExecutor(
+                          max_workers=workers, mp_context=worker_context()
+                      ) as pool:
                           result = list(pool.map(_hash_worker, work))
                       elapsed = time.perf_counter() - start
                       best = elapsed if best is None else min(best, elapsed)
@@ -1477,6 +1488,22 @@ jobs:
                       fail("E_CORRUPT", gate + " artifact hash mismatch " + entry["name"])
               gates[gate] = obj
 
+          binary_hashes = {}
+          for bundle, names in (
+              ("wubu-build-std", ("wubu", "wubu_pretrain")),
+              ("wubu-build-fast", ("wubu_fast", "wubu_pretrain_fast")),
+          ):
+              for name in names:
+                  binary = root / bundle / name
+                  if not binary.is_file():
+                      fail("E_MISSING", "build artifact bundle " + bundle + " missing " + name)
+                  binary_hashes[name] = {
+                      "bytes": binary.stat().st_size,
+                      "sha256": sha256_hex(binary.read_bytes()),
+                  }
+          if not binary_hashes:
+              fail("E_MISSING", "binary hash archive is empty")
+
           manifest_path = root / "wubu-contract" / "manifest.json"
           manifest = read_json(manifest_path)
           finite_check(manifest, "contract-manifest")
@@ -1569,12 +1596,19 @@ jobs:
               "source_hash": source_hash,
               "contract_digest": manifest["contract_digest"],
               "gates": {gate: gates[gate]["status"] for gate in sorted(gates)},
+              "binary_hashes": {name: entry["sha256"] for name, entry in sorted(binary_hashes.items())},
+              "seeds": {"fuzz": seed},
+              "thresholds": thresholds,
           }
           summary = {
               "schema": "wubu-ci-summary/v1",
               "status": "pass",
               "source_hash": source_hash,
               "summary_digest": sha256_hex(canonical(summary_body).encode("utf-8")),
+              "binary_hashes": binary_hashes,
+              "seeds": {"fuzz": seed},
+              "thresholds": thresholds,
+              "toolchain": toolchain,
               "gates": {gate: {"status": gates[gate]["status"], "duration_ms": gates[gate]["duration_ms"]}
                         for gate in sorted(gates)},
               "contract": {
@@ -1589,7 +1623,30 @@ jobs:
               "artifact_bytes": total_bytes,
               "artifact_budget_bytes": budget_bytes,
           }
-          (out / "summary.json").write_text(canonical(summary) + "\n", encoding="utf-8")
+          summary_text = canonical(summary) + "\n"
+          (out / "summary.json").write_text(summary_text, encoding="utf-8")
+          archive = {
+              "schema": "wubu-ci-archive/v1",
+              "source_hash": source_hash,
+              "toolchain": toolchain,
+              "binary_hashes": binary_hashes,
+              "seeds": {"fuzz": seed},
+              "thresholds": thresholds,
+              "gates": {gate: {"status": gates[gate]["status"],
+                               "duration_ms": gates[gate]["duration_ms"],
+                               "artifact_bytes": gates[gate]["artifact_bytes"]}
+                        for gate in sorted(gates)},
+              "source_hash_replay": manifest["source_hash"],
+              "contract_digest": manifest["contract_digest"],
+              "manifest_digest": manifest["summary_digest"],
+              "replay_ok": replay.get("replay_ok") is True,
+              "artifacts": [
+                  {"name": "summary.json", "bytes": len(summary_text.encode("utf-8")),
+                   "sha256": sha256_hex(summary_text.encode("utf-8"))},
+              ],
+              "archive_digest": sha256_hex(canonical(summary_body).encode("utf-8")),
+          }
+          (out / "manifest.json").write_text(canonical(archive) + "\n", encoding="utf-8")
           (out / "scorecard.jsonl").write_text(
               "".join(canonical({"schema": "wubu-ci-gate-scorecard/v1", "gate": gate,
                                  "status": gates[gate]["status"],
@@ -1606,6 +1663,7 @@ jobs:
           path: |
             ci-out/summary.json
             ci-out/scorecard.jsonl
+            ci-out/manifest.json
           if-no-files-found: error
           retention-days: 7
           compression-level: 9
