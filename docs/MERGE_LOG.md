@@ -11,3 +11,5 @@
 - 2026-12-30: folded into main: feat/swarm-l109-async-config-fix.
 
 - 2026-12-30: folded into main: feat/swarm-l111-cuda-train, swarm-l112-us-free-gpu-fix.
+
+- 2026-12-30: folded into main: feat/swarm-l108-seed7-fix.
