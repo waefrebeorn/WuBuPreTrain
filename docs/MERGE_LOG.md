@@ -70,3 +70,5 @@
 - 2026-12-30: folded into main: swarm-l142-hermes-8219414900.
 
 - 2026-12-30: folded into main: swarm-l138-cuda-real-model, swarm-l145-audit-A2-1798627613.
+
+- 2026-12-30: folded into main: swarm-l138-cuda-real-model, cuda-scratch-fix.

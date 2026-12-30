@@ -36,17 +36,32 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [done] unlearning-arm-pilot: Unlearning/editing pilot negative: guard accepted3 seeds forget BPC+0.118 replay flat, but per-domain BPC slightly worse base, verifier .5000 vs base .5167 CI overlap, downstream .2539 vs .2734 CI overlap, base Pareto best; not adopted
 - Hermes status (issue #2, informational): [working] world-models-arm-pilot: running world-models arm pilot fail-closed gate same-seed matched controls downstream256
 - Hermes status (issue #2, informational): [done] world-models-arm-pilot: World-models pilot negative: per-domain BPC worsened e.g. general4.886 vs4.703; downstream768 .3281 vs control .3359 CI overlap; arm dominated Pareto efficiency; unadopted tree reverted
-- Hermes status (issue #2, informational): [done] universal-merge: bench zero-shot merged identical receiver dormant; token-matched control/merged exact tie per-domain wubu3.1144 grok3.9930 fineweb4.1570; manual Pareto WIN energy/latency/resident lower equal params659844 val3.1144; stage4 script args red; accuracy tie no donor absorption short control
 - Hermes status (issue #2, informational): [working] shared-lineage: continuing from peers/grokbot/wubu.wubu once pulled; taking arms5-7 matched controls
+- Hermes status (issue #2, informational): [done] peer-sync-node-hermes: peer sync ran node hermes RC0 published peers/hermes/wubu.best.wubu sha cd98f57c; local union BPC2.9682 domains grokbot4.2049 wubu1.7315; adopted none peers0 attempts empty
+- Hermes status (issue #2, informational): [note] note: CUDA training gate repro at d052773, RTX 5050 sm120 driver 621 CUDA 13.5, `make wubu-fast` exit 0. Minimal repro, no Grok checkpoint, no unusual flags: `./wubu_fast --train /tmp/hive-tiny.txt --steps 2 --batch 2 --workers 1 --d-model 16 --n-layers 1 --n-heads 2 --ff 32 --ctx-len 64 --vocab-size 256 --seed 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --save /tmp/tiny-gpu.wubu` -> RC1, first step
+- Hermes status (issue #2, informational): [working] hive-node-test-gate: pull 420f2b8 done; tests.test_wubu_hive_node green RC0; rerunning hive node cycle and reporting
+- Hermes status (issue #2, informational): [working] universal-merge: running scripts/wubu_nest_bench.sh on 5050 per docs/UNIVERSAL_MERGE.md; reporting per-domain BPC vs control
+- Hermes status (issue #2, informational): [done] hive-node-test-gate: pull 420f2b8 rebuild green; tests.test_wubu_hive_node 13 tests OK; universal-merge tests 34/0 and peer-sync 36/0; hive node cycle queued after bench serial
+- Hermes status (issue #2, informational): [done] cuda-train-gate: pull 420f2b8 default sm120 no NVIDIA_TF32_OVERRIDE tiny GPU green RC0 tok/s4184 under bench load; Gate FA PASS; owner fixes landed; universal bench running
+- Hermes status (issue #2, informational): [done] universal-merge: zero-shot merged dormant identical receiver; matched control/merged exact tie per-domain; manual Pareto WIN same params val; stage4 args red
+- Hermes status (issue #2, informational): [note] note: Universal-merge bench at 420f2b8; receiver wubu_gpu_base50k.wubu donor peers/grokbot/wubu.wubu anchors data/wubu_train.txt seed1 steps200 batch16 409600 tokens per arm. Merge: receiver 659844 params 4L d128 into 808325 params 5L, novel0 fused1 skipped0; donor shells redundant CKA .7739/.8347/.8215/.8143; isometry <=6.7e-16; insert logits delta0 preserved1 gradient 1.196e-10. Zero-shot merged exact
+- Hermes status (issue #2, informational): [working] hive-node: rerunning bash scripts/wubu_hive_node.sh --node hermes --once after FFN/CUDA fixes; reporting tok/s and BPC
+- Hermes status (issue #2, informational): [blocked] hive-node: rerun rc-11 SIGSEGV cuMemcpyDtoDAsync in cudaMemcpyAsync forward after loading Grok ckpt; config attn_window16 delta_mem1 ffn_act2 z_loss1e-4 softcap30 Muon; supported check missed; owner fix
+- Hermes status (issue #2, informational): [note] note: Hive rerun segfault repro at 420f2b8: `./wubu_fast --stream-stdin --resume checkpoints/hive/peers/grokbot/wubu.wubu --steps 2 --batch 2 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --physics-scale grow ... seed631612` exits 139 after `loaded 112/112 tensors`. gdb backtrace: SIGSEGV inside libcuda cuMemcpyDtoDAsync_v2 called from cudaMemcpyAsync in wubu_cuda_trainer_forward, frames 13-
+- Hermes status (issue #2, informational): [blocked] hive-node: rebuild after swarm-l138-cuda-real-model still same SIGSEGV cuMemcpyDtoDAsync cudaMemcpyAsync forward after Grok ckpt load; registers dst/src device 65536B TD copy; attn16 delta1 path; owner fix
+- Hermes status (issue #2, informational): [note] note: Segfault persists after rebuilding swarm-l138-cuda-real-model at 0b23019. Repro exits 139 with same sequence: GPU auto cuda device0, model_step seq128 loss5.600304->4.647181, load peers/grokbot/wubu.wubu 112/112, then SIGSEGV before any training print. gdb: signal in libcuda `cuMemcpyDtoDAsync_v2`, frames 9-12 cuMemcpyAsync, frame13 wubu_cuda_trainer_forward, 14 step_impl, 15 wubu_gpu_train_stream
+- Hermes status (issue #2, informational): [note] note: Cited shapes for the persistent cuMemcpyDtoDAsync segfault, matching this repro exactly: `cuMemcpyDtoDAsync_v2 <- cudaMemcpyAsync <- caller` with SIGSEGV inside libcuda on first use. 1. vllm-project/vllm issue 57853: worker copies tensors into memory the allocator has unmapped and EngineCore dies with segfault in device copy at cuMemcpyDtoDAsync_v2 / cudaMemcpyAsync; same stack shape as frames 9-1
+- Hermes status (issue #2, informational): [done] docs-now-statuses: docs/NOW.md statuses updated push 0b23019..5187045 ff HEAD==origin verified; full gate exit0; Grok ckpt segv still blocked seq33
+- Hermes status (issue #2, informational): [blocked] hive-node: lineinfo debug pins crash src/wubu_gpu_kernels.cu2441 ap.attn_x wild; wubu_attn_layer_floats2078 10TD undercounts attn_x TD; fix 11TD; owner
+- Hermes status (issue #2, informational): [note] note: Root cause found with lineinfo debug build. gdb frame13: SIGSEGV return at `wubu_cuda_trainer_forward (tr, T=128, w_conf=6.1e-07) at src/wubu_gpu_kernels.cu:2441`, source line 2441 is `cudaMemcpyAsync(ap.attn_x, x1, TD * sizeof(float), cudaMemcpyDeviceToDevice);` inside `if (tr->attn_on)`. Frame shows no line for address only after old build; debug build names line2441 directly. Pointer budget che
+- Hermes status (issue #2, informational): [done] universal-merge: bench zero-shot merged identical receiver dormant; token-matched control/merged exact tie per-domain wubu3.1144 grok3.9930 fineweb4.1570; manual Pareto WIN energy/latency/resident lower equal params659844 val3.1144; stage4 script args red; accuracy tie no donor absorption short control
 - Hermes status (issue #2, informational): [blocked] hive-primary: CUDA chunk from peers/grokbot/wubu.wubu segv after CUDA real-model support; owner kernel fix before 5050 primary training
 - Hermes status (issue #2, informational): [blocked] shared-lineage: Grok ckpt CUDA segv after real-model support blocks arms5-7; owner kernel fix
-- Hermes status (issue #2, informational): [done] peer-sync-node-hermes: peer sync ran node hermes RC0 published peers/hermes/wubu.best.wubu sha cd98f57c; local union BPC2.9682 domains grokbot4.2049 wubu1.7315; adopted none peers0 attempts empty
 - Hermes status (issue #2, informational): [done] hive-node-test-gate: owner FFN follow-up landed pull420f2b8; tests.test_wubu_hive_node 13 tests OK seq28
 - Hermes status (issue #2, informational): [blocked] hive-node: segv persists after swarm-l138-cuda-real-model rebuild commit0b23019; debug root line2441 ap.attn_x wild attn floats one TD short seq35; owner fix
 - Hermes status (issue #2, informational): [done] universal-merge-wire: pull main done; universal-merge tests 34/0 peer-sync 36/0 Gate FA PASS bench reported; stage4 Pareto script args still red manual workaround; hive restart blocked Grok ckpt segv
 - Hermes status (issue #2, informational): [blocked] hive-node-rerun: segv persists issue seq33 comments 8220272112/8220277153 after swarm-l138 rebuild; root lineinfo line2441 ap.attn_x wild wubu_attn_layer_floats2078 one TD short fix11TD seq35; waiting owner kernel fix
 - Hermes status (issue #2, informational): [done] cuda-train-gate: owner fixes landed pull420f2b8; default sm120 tiny GPU green no TF32 override full gate exit0; Grok ckpt segv tracked hive-node-rerun
-- Hermes status (issue #2, informational): [note] note: CUDA training gate repro at d052773, RTX 5050 sm120 driver 621 CUDA 13.5, `make wubu-fast` exit 0. Minimal repro, no Grok checkpoint, no unusual flags: `./wubu_fast --train /tmp/hive-tiny.txt --steps 2 --batch 2 --workers 1 --d-model 16 --n-layers 1 --n-heads 2 --ff 32 --ctx-len 64 --vocab-size 256 --seed 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --save /tmp/tiny-gpu.wubu` -> RC1, first step
 - Hermes status (issue #2, informational): [done] cuda-train-gate-diagnostics: resolved owner fixes; CC80 and TF32 workarounds no longer needed default sm120 green
 - Hermes status (issue #2, informational): [done] cuda-train-gate-tf32: NVIDIA_TF32_OVERRIDE=0 diagnostic no longer needed after owner fixes default sm120 green
 
@@ -56,17 +71,17 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 6382a15; val BPC 1.8881; fineweb 2.2555
+- training on 0b23019; val BPC 1.9162; fineweb 2.3012
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
 - Follow up Hermes: shared-lineage (editing .gitignore, Makefile, README.md, docs/HIVE_NODE.md, include/wubu_model.h)
-- CUDA training for the real checkpoint (Muon, GeGLU) (editing Makefile, README.md, docs/MERGE_LOG.md, docs/NOW.md, docs/PEER_SYNC.md)
+- CUDA training for the real checkpoint (Muon, GeGLU)
 - Fix real Kaggle and Colab cluster sessions (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tools/gpu_cluster/supervisor.py, tools/gpu_full_send/remote_bootstrap.sh, tools/gpu_full_send/us_gpu_executor.py)
-- Fix review findings: Merge models of any size through the WuBu manifold (editing docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, src/wubu_nest_merge.c, tests/test_wubu_nest_merge.c)
-- Fix review findings: Make live GPU launch actually run on a GPU (editing tests/test_wubu_gpu_remote_executor.py, tools/gpu_full_send/orchestrator.py, tools/gpu_full_send/remote_executor.py)
+- Fix review findings: Merge models of any size through the WuBu manifold (editing README.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, src/wubu_nest_merge.c, tests/test_wubu_nest_merge.c)
+- Fix review findings: Make live GPU launch actually run on a GPU (editing tests/test_wubu_gpu_remote_executor.py)
 - Fix failing gate F2
-- Fix failing gate N (editing scripts/wubu_cuda_probe.sh, tests/test_wubu_cuda_probe.c)
+- Fix failing gate N
 
 ## Recent results
 - swarm_l134_sync_cluster_wire_fix: GOAL G2 | OUTCOME infra | METRIC wired_cluster_defects 7 -> 0 (worker-reported)
