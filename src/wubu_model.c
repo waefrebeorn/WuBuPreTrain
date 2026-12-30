@@ -9535,6 +9535,39 @@ int wubu_model_mp2s_ensure(WuBuModel *m)
     return m->mp2s_ctx ? 0 : -1;
 }
 
+/* Hand a loaded checkpoint to a different optimizer. The AdamW moments are
+ * cleared unconditionally because the previous optimizer's segments never
+ * updated them; Muon/MP-2S buffers are kept only when the target uses them.
+ * A following optimizer step therefore starts from a clean, deterministic
+ * state instead of stale momentum from the old optimizer. */
+int wubu_model_convert_optimizer(WuBuModel *m, WuBuOptType opt_type)
+{
+    if (!m) return -1;
+    const uint32_t target = (uint32_t)opt_type;
+    if (target == m->cfg.opt_type) return 0;
+
+    if (m->opt_m) memset(m->opt_m, 0, m->n_params * sizeof(float));
+    if (m->opt_v) memset(m->opt_v, 0, m->n_params * sizeof(float));
+
+    const bool target_uses_muon = (opt_type == WUBU_OPT_MUON ||
+                                   opt_type == WUBU_OPT_RIEMANN_MUON);
+    if (target_uses_muon) {
+        if (m->opt_muon) memset(m->opt_muon, 0, m->n_params * sizeof(float));
+    } else if (m->opt_muon) {
+        free(m->opt_muon);
+        m->opt_muon = NULL;
+    }
+
+    if (opt_type != WUBU_OPT_MP2S && m->mp2s_ctx) {
+        wubu_mp2s_state_destroy((WuBuMp2sState *)m->mp2s_ctx);
+        m->mp2s_ctx = NULL;
+    }
+    if (opt_type != WUBU_OPT_MP2S) m->cfg.mp2s = 0u;
+
+    m->cfg.opt_type = target;
+    return 0;
+}
+
 /* Two-sided Kronecker MP-2S(p=1/2) 2D-matrix step: replaces the Muon-style
  * orthogonalized step for the six hidden matrices per layer while keeping the
  * same Muon LR / muP width-ratio schedule.  Raw X^T X and GY^T GY second

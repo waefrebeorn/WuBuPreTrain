@@ -662,3 +662,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l143-universal-merge-wire-fix.
 
 - 2026-12-30: folded into main: swarm-l141-hermes-8218237786-fix.
+
+- CUDA trainer resumes Muon checkpoints via a deterministic AdamW handoff (`wubu_model_convert_optimizer`, momentum reset) ([docs/HIVE_NODE.md](docs/HIVE_NODE.md)).
