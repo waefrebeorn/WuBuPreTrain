@@ -470,6 +470,50 @@ class CrossShardResumeTests(unittest.TestCase):
             # shard-0 must not resume a foreign shard's unmerged weights.
             self.assertEqual(launches["kaggle_dual_t4"]["resumed_from"], 0)
 
+    def test_real_outer_merge_produces_a_healthy_checkpoint(self) -> None:
+        binary = REPO_ROOT / "wubu_fast"
+        outer_bin = REPO_ROOT / "wubu_aether_outer"
+        if not binary.is_file() or not outer_bin.is_file():
+            self.skipTest("wubu_fast / wubu_aether_outer not built")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus.txt"
+            corpus.write_text("merge geometry corpus line\n" * 100, encoding="utf-8")
+            checkpoints = []
+            for index, seed in enumerate((7, 9)):
+                out = root / f"shard-{index}.wubu"
+                proc = subprocess.run(
+                    [
+                        str(binary),
+                        "--train", str(corpus),
+                        "--val", str(corpus),
+                        "--scale", "tiny",
+                        "--steps", "2",
+                        "--batch", "4",
+                        "--workers", "2",
+                        "--seed", str(seed),
+                        "--save", str(out),
+                    ],
+                    capture_output=True, text=True, timeout=180,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+                checkpoints.append(out)
+            merged = root / "merged.wubu"
+            report = supervisor_mod.merge_checkpoint_files(
+                checkpoints[0],
+                [checkpoints[1]],
+                merged,
+                outer_bin=outer_bin,
+                round_id=1,
+            )
+            self.assertTrue(report["merged"])
+            self.assertTrue(merged.is_file())
+            from tools.gpu_full_send.write_sitrep import read_checkpoint_kv
+
+            kv = read_checkpoint_kv(merged)
+            self.assertIn("sampler_rng", kv)
+            self.assertGreater(merged.stat().st_size, 0)
+
     def test_merge_commits_a_real_merged_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             harness = _ClusterHarness(Path(tmp))
