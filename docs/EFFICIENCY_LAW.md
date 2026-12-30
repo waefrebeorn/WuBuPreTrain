@@ -26,8 +26,11 @@ and efficiency-only headlines are not wins.
    runs `warmups` (default 10) warm-up iterations plus `trials` (default 50)
    measured iterations. Each iteration times:
    - prefill: one stateful pass over the first `prefill_tokens` bytes of the
-     validation file through `wubu_step_token` (builds the recurrent state;
-     `prefill_ms_per_token = ms / prefill_tokens`);
+     validation file through `wubu_step_token`, **one token at a time**
+     (builds the recurrent state; `prefill_ms_per_token = ms / prefill_tokens`).
+     There is no batched prefill path, so both the bench JSON and the record
+     label this honestly as
+     `prefill.mode = "sequential_single_token"` / `prefill.batched = false`;
    - decode: `decode_tokens` successive single-token `wubu_step_token` steps
      after the prefill state (`decode_ms_per_token = ms / decode_tokens`).
 
@@ -52,6 +55,12 @@ and efficiency-only headlines are not wins.
    `OVERALL val (…): … BPC=…` -> `val_bpc`. The validation file digest and byte
    count are recorded.
 8. **Provenance.** `git.commit` / `git.dirty` are captured at measurement time.
+   The checkpoint's actual training `tokens_seen` is read from the `.wubu`
+   header (or a `.meta.json` sidecar) and recorded as `budget.tokens_seen`; a
+   recorded training seed (explicit `train_seed` KV, or a non-zero
+   `shuffle_seed` fallback) is recorded as `budget.train_seed`. Both live under
+   `checkpoint_meta` with their source; values that were never recorded stay
+   `null` rather than being guessed.
 
 ### Pareto compare
 
@@ -59,15 +68,25 @@ and efficiency-only headlines are not wins.
 python3 scripts/wubu_efficiency_pareto.py compare record_a.json record_b.json
 ```
 
-- Refuses (exit 2) unless all records share the same budget tuple
-  `(seed, tokens, params_budget, prefill_tokens, decode_tokens, warmups, trials)`.
+- Refuses (exit 2) unless all records have a complete budget block sharing
+  `(seed, tokens, params_budget, prefill_tokens, decode_tokens, warmups, trials)`,
+  the checkpoint's actual training `tokens_seen`, any recorded training seed,
+  and the same validation file `sha256`/size. A missing budget field is refused.
 - Pareto dimensions (all lower-is-better): `val_bpc`, `energy_per_token`,
   `latency_per_token`, `resident_bytes`.
-- A record is `WIN` only if it Pareto-dominates at least one other record at
-  matched budget (no worse on all four dims, strictly better on at least one).
+- A candidate is `WIN` **only** by Pareto-dominating the chosen `--baseline`
+  record at matched budget (no worse on all four dims, strictly better on at
+  least one). Dominating a third arm never makes a WIN, and the baseline itself
+  is never a `WIN`.
+- Noise tolerance: each record stores robust per-trial relative spreads
+  (`1.4826 * MAD / median` of the raw prefill/decode samples; plus the explicit
+  `noise.relative` map). Comparison uses `tol = --noise-sigma * max(spread_a,
+  spread_b)` (default 2.0, `0` disables) so a rerun of the same checkpoint is
+  treated as a tie rather than a spurious WIN or loss.
 - A record that only improves accuracy is `NOT A WIN (accuracy-only)`; one that
   only improves efficiency is `NOT A WIN (efficiency-only)`; a mixed tradeoff
-  with no dominance is `NOT A WIN (mixed tradeoff …)`.
+  with no dominance is `NOT A WIN (mixed tradeoff …)`; a tie inside tolerance
+  is `NOT A WIN (within noise tolerance …)`.
 
 ## Measured record — `wubu.best.wubu` (live checkpoint, read-only copy)
 

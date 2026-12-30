@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Strict tests for the WuBu efficiency/Pareto harness.
 
-Covers: matched-budget refusal, dominance + WIN/NOT-A-WIN classification,
-the >2-sigma outlier filter, honest estimate labelling for energy and
-pinning/governor controls, and a live run on a tiny checkpoint trained in a
-temp dir with the real ``wubu_fast`` binary.
+Covers: matched-budget refusal (including the checkpoint's actual
+``tokens_seen``/recorded training seed and validation file digest), baseline-
+only Pareto dominance + WIN/NOT-A-WIN classification, trial-spread noise
+tolerance for reruns, the >2-sigma outlier filter, honest estimate labelling
+for energy, honest sequential-prefill labelling, pinning/governor controls,
+and a live run on a tiny checkpoint trained in a temp dir with the real
+``wubu_fast`` binary.
 """
 
 from __future__ import annotations
@@ -72,8 +75,11 @@ def _train_checkpoint(directory: Path, steps: int = 2) -> Path:
 
 
 def _synthetic_record(label: str, val_bpc: float, energy: float, latency: float,
-                      resident: int, seed: int = 42, tokens: int = 16) -> dict:
-    return {
+                      resident: int, seed: int = 42, tokens: int = 16,
+                      tokens_seen: int = 1024, train_seed: int | None = None,
+                      val_sha: str = "a" * 64, decode_raw: list | None = None,
+                      prefill_raw: list | None = None) -> dict:
+    record = {
         "schema": eff.SCHEMA_RECORD,
         "label": label,
         "budget": {
@@ -84,12 +90,21 @@ def _synthetic_record(label: str, val_bpc: float, energy: float, latency: float,
             "decode_tokens": tokens,
             "warmups": 10,
             "trials": 50,
+            "tokens_seen": tokens_seen,
+            "train_seed": train_seed,
         },
+        "val": {"sha256": val_sha, "bytes": 1024},
         "val_bpc": val_bpc,
         "energy_per_token": energy,
         "latency_per_token": latency,
         "resident_bytes": resident,
     }
+    if decode_raw is not None or prefill_raw is not None:
+        record["latency"] = {
+            "decode_ms_per_token_raw": decode_raw if decode_raw is not None else [latency] * 5,
+            "prefill_ms_per_token_raw": prefill_raw if prefill_raw is not None else [latency] * 5,
+        }
+    return record
 
 
 class OutlierFilterTests(unittest.TestCase):
@@ -170,6 +185,147 @@ class DominanceTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("budget mismatch", proc.stderr)
+
+
+class BaselineWinTests(unittest.TestCase):
+    def test_third_arm_dominance_is_not_a_win(self) -> None:
+        base = _synthetic_record("base", 1.0, 0.02, 1.0, 100)
+        cand = _synthetic_record("cand", 0.9, 0.03, 1.0, 100)
+        third = _synthetic_record("third", 1.1, 0.04, 1.2, 120)
+        report = eff.compare_records([base, cand, third])
+        verdicts = {r["label"]: r for r in report["results"]}
+        self.assertEqual(verdicts["cand"]["status"], "NOT A WIN")
+        self.assertIn("third", verdicts["cand"]["dominates"])
+        self.assertEqual(verdicts["base"]["status"], "NOT A WIN")
+
+    def test_baseline_is_never_a_win_even_when_dominating(self) -> None:
+        base = _synthetic_record("base", 0.8, 0.01, 0.5, 50)
+        cand = _synthetic_record("cand", 1.0, 0.02, 1.0, 100)
+        report = eff.compare_records([base, cand])
+        verdicts = {r["label"]: r for r in report["results"]}
+        self.assertEqual(verdicts["base"]["status"], "NOT A WIN")
+        self.assertIn("baseline", verdicts["base"]["reason"])
+        self.assertEqual(verdicts["cand"]["status"], "NOT A WIN")
+        self.assertIn("dominated by baseline", verdicts["cand"]["reason"])
+
+    def test_explicit_baseline_index_controls_win(self) -> None:
+        strong = _synthetic_record("strong", 0.8, 0.01, 0.5, 50)
+        weak = _synthetic_record("weak", 1.0, 0.02, 1.0, 100)
+        report = eff.compare_records([strong, weak], baseline_index=1)
+        verdicts = {r["label"]: r for r in report["results"]}
+        self.assertEqual(verdicts["weak"]["status"], "NOT A WIN")
+        self.assertEqual(verdicts["strong"]["status"], "WIN")
+        self.assertIn("dominates baseline", verdicts["strong"]["reason"])
+
+
+class NoiseToleranceTests(unittest.TestCase):
+    @staticmethod
+    def _rerun_pair() -> tuple[dict, dict]:
+        base_raw = [1.0, 1.01, 0.99, 1.0, 1.02, 0.98, 1.0, 1.005]
+        cand_raw = [0.999, 1.009, 0.989, 0.999, 1.019, 0.979, 0.999, 1.004]
+        base = _synthetic_record("base", 1.2, 0.01, 1.0, 1000,
+                                 decode_raw=base_raw, prefill_raw=base_raw)
+        cand = _synthetic_record("base-rerun", 1.2, 0.01, 0.999, 1000,
+                                 decode_raw=cand_raw, prefill_raw=cand_raw)
+        return base, cand
+
+    def test_trial_spread_suppresses_spurious_rerun_win(self) -> None:
+        base, cand = self._rerun_pair()
+        strict = eff.compare_records([base, cand], noise_sigma=0.0)
+        verdicts = {r["label"]: r for r in strict["results"]}
+        self.assertEqual(verdicts["base-rerun"]["status"], "WIN")
+
+        tolerant = eff.compare_records([base, cand], noise_sigma=2.0)
+        verdicts = {r["label"]: r for r in tolerant["results"]}
+        self.assertEqual(verdicts["base-rerun"]["status"], "NOT A WIN")
+        self.assertIn("noise", verdicts["base-rerun"]["reason"])
+        self.assertEqual(verdicts["base-rerun"]["dominated_by"], [])
+
+    def test_trial_spread_suppresses_spurious_loss(self) -> None:
+        base, cand = self._rerun_pair()
+        report = eff.compare_records([cand, base], noise_sigma=2.0)
+        verdicts = {r["label"]: r for r in report["results"]}
+        self.assertEqual(verdicts["base"]["status"], "NOT A WIN")
+        self.assertEqual(verdicts["base"]["dominated_by"], [])
+        self.assertIn("noise", verdicts["base"]["reason"])
+
+    def test_noise_sigma_is_configurable_via_cli(self) -> None:
+        base, cand = self._rerun_pair()
+        with tempfile.TemporaryDirectory(prefix="wubu_eff_noise_") as tmp:
+            tmp_path = Path(tmp)
+            pb, pc = tmp_path / "base.json", tmp_path / "cand.json"
+            pb.write_text(json.dumps(base), encoding="utf-8")
+            pc.write_text(json.dumps(cand), encoding="utf-8")
+            cmd = [sys.executable, str(SCRIPT), "compare", str(pb), str(pc)]
+            strict = subprocess.run(
+                cmd + ["--noise-sigma", "0"], cwd=REPO_ROOT, encoding="utf-8",
+                errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            tolerant = subprocess.run(
+                cmd, cwd=REPO_ROOT, encoding="utf-8",
+                errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(strict.returncode, 0, strict.stderr)
+            self.assertEqual(tolerant.returncode, 0, tolerant.stderr)
+            self.assertIn("WIN: dominates baseline", strict.stdout)
+            self.assertIn("within noise tolerance", tolerant.stdout)
+
+    def test_robust_relative_spread_is_mad_over_median(self) -> None:
+        spread = eff.robust_relative_spread([1.0, 1.01, 0.99, 1.0, 1.02, 0.98])
+        self.assertGreater(spread, 0.0)
+        self.assertEqual(eff.robust_relative_spread([1.0, 1.0, 1.0]), 0.0)
+        self.assertEqual(eff.robust_relative_spread([]), 0.0)
+
+
+class BudgetProvenanceTests(unittest.TestCase):
+    def test_tokens_seen_mismatch_refused(self) -> None:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100, tokens_seen=1024)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90, tokens_seen=2048)
+        with self.assertRaises(eff.BudgetMismatch) as ctx:
+            eff.compare_records([a, b])
+        self.assertIn("tokens_seen", str(ctx.exception))
+
+    def test_train_seed_mismatch_refused(self) -> None:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100, train_seed=7)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90, train_seed=8)
+        with self.assertRaises(eff.BudgetMismatch) as ctx:
+            eff.compare_records([a, b])
+        self.assertIn("train_seed", str(ctx.exception))
+
+    def test_train_seed_present_on_only_one_record_refused(self) -> None:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100, train_seed=7)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90, train_seed=None)
+        with self.assertRaises(eff.BudgetMismatch):
+            eff.compare_records([a, b])
+
+    def test_missing_budget_field_refused(self) -> None:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90)
+        del a["budget"]["trials"]
+        with self.assertRaises(eff.BudgetMismatch) as ctx:
+            eff.compare_records([a, b])
+        self.assertIn("trials", str(ctx.exception))
+
+    def test_null_tokens_seen_refused(self) -> None:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100, tokens_seen=None)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90, tokens_seen=None)
+        with self.assertRaises(eff.BudgetMismatch) as ctx:
+            eff.compare_records([a, b])
+        self.assertIn("tokens_seen", str(ctx.exception))
+
+    def test_validation_file_mismatch_refused(self) -> None:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100, val_sha="a" * 64)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90, val_sha="b" * 64)
+        with self.assertRaises(eff.BudgetMismatch) as ctx:
+            eff.compare_records([a, b])
+        self.assertIn("validation file differs", str(ctx.exception))
+
+    def test_missing_validation_digest_refused(self) -> None:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90)
+        del b["val"]
+        with self.assertRaises(eff.BudgetMismatch):
+            eff.compare_records([a, b])
 
 
 class LiveMeasureTests(unittest.TestCase):
@@ -267,6 +423,35 @@ class LiveMeasureTests(unittest.TestCase):
         self.assertIsInstance(gov["applied"], bool)
         self.assertFalse(gov["applied"])  # no --governor requested
         self.assertIsInstance(gov["readable"], bool)
+
+    def test_checkpoint_provenance_comes_from_checkpoint(self) -> None:
+        self.assertIsNotNone(self.record)
+        meta = eff.read_checkpoint_metadata(self.checkpoint)
+        self.assertIsNotNone(meta["tokens_seen"])
+        self.assertGreater(meta["tokens_seen"], 0)
+        self.assertEqual(self.record["budget"]["tokens_seen"], meta["tokens_seen"])
+        self.assertEqual(self.record["checkpoint_meta"]["tokens_seen"], meta["tokens_seen"])
+        self.assertEqual(self.record["budget"]["train_seed"], meta["train_seed"])
+
+    def test_prefill_is_labelled_sequential_single_token(self) -> None:
+        self.assertIsNotNone(self.record)
+        prefill = self.record["prefill"]
+        self.assertEqual(prefill["mode"], "sequential_single_token")
+        self.assertFalse(prefill["batched"])
+        self.assertIn("sequential", prefill["note"])
+
+    def test_noise_block_reflects_trial_spread(self) -> None:
+        self.assertIsNotNone(self.record)
+        noise = self.record["noise"]
+        self.assertIn("MAD", noise["method"])
+        rel = noise["relative"]
+        self.assertEqual(rel["val_bpc"], 0.0)
+        self.assertEqual(rel["resident_bytes"], 0.0)
+        self.assertGreaterEqual(rel["latency_per_token"], 0.0)
+        self.assertAlmostEqual(
+            rel["energy_per_token"],
+            max(noise["decode_rel_spread"], noise["prefill_rel_spread"]),
+        )
 
     def test_compare_identical_records_prints_not_a_win(self) -> None:
         self.assertIsNotNone(self.record)

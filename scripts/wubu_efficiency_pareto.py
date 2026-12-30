@@ -25,11 +25,19 @@ Two modes:
 
 ``compare``
     Given 2+ records, refuse (nonzero exit) unless they share the same
-    ``seed`` / ``tokens`` / ``params_budget`` budget, then report Pareto
+    ``seed`` / ``tokens`` / ``params_budget`` measurement budget, the
+    checkpoint's actual training ``tokens_seen`` (and recorded training seed
+    when present), and the same validation file digest. Then report Pareto
     dominance on ``(val_bpc, energy_per_token, latency_per_token,
-    resident_bytes)`` (all lower-is-better). An arm only "wins" if it
-    dominates another arm at matched budget; accuracy-only and efficiency-only
-    improvements print ``NOT A WIN``.
+    resident_bytes)`` (all lower-is-better) against the chosen baseline. A
+    candidate only "wins" by dominating that baseline -- dominating a third
+    arm is never enough, and the baseline is never a WIN. Each dimension is
+    compared with a configurable relative tolerance (``--noise-sigma``) derived
+    from the robust per-trial spread so rerunning the same checkpoint does not
+    produce a spurious WIN or loss.
+
+Prefill is reported as ``sequential_single_token`` because ``wubu_fast`` has
+no batched prefill path and steps one byte at a time through ``wubu_step_token``.
 
 Stdlib Python 3 only.
 """
@@ -45,6 +53,7 @@ import re
 import resource
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -56,8 +65,17 @@ SCHEMA_COMPARE = "wubu.efficiency_pareto.compare/1"
 SCHEMA_BENCH = "wubu.bench_json/1"
 
 PARETO_DIMS = ("val_bpc", "energy_per_token", "latency_per_token", "resident_bytes")
-BUDGET_FIELDS = ("seed", "tokens", "params_budget", "prefill_tokens", "decode_tokens",
-                 "warmups", "trials")
+REQUIRED_BUDGET_FIELDS = ("seed", "tokens", "prefill_tokens", "decode_tokens",
+                          "warmups", "trials", "tokens_seen")
+OPTIONAL_BUDGET_FIELDS = ("params_budget", "train_seed")
+BUDGET_FIELDS = REQUIRED_BUDGET_FIELDS + OPTIONAL_BUDGET_FIELDS
+
+WUBU_CKPT_MAGIC = b"WUBUWUBU"
+WUBU_CKPT_HEADER_FMT = "<8sIIQQddQ"
+WUBU_CKPT_HEADER_SIZE = struct.calcsize(WUBU_CKPT_HEADER_FMT)
+WUBU_KV_U64 = 5
+TRAIN_SEED_KEYS = ("train_seed", "training_seed", "init_seed", "model_seed", "seed")
+FALLBACK_TRAIN_SEED_KEYS = ("shuffle_seed",)
 
 DEFAULT_BIN = "./wubu_fast"
 DEFAULT_SEED = 42
@@ -66,6 +84,7 @@ DEFAULT_PREFILL_TOKENS = 64
 DEFAULT_WARMUPS = 10
 DEFAULT_TRIALS = 50
 DEFAULT_SIGMA = 2.0
+DEFAULT_NOISE_SIGMA = 2.0
 DEFAULT_WATTS_PER_CORE = 15.0
 DEFAULT_CORES = 1
 
@@ -83,6 +102,99 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _read_seed_kvs(handle, n_kv: int) -> dict[str, int]:
+    seeds: dict[str, int] = {}
+    wanted = set(TRAIN_SEED_KEYS) | set(FALLBACK_TRAIN_SEED_KEYS)
+    for _ in range(n_kv):
+        raw_len = handle.read(4)
+        if len(raw_len) != 4:
+            break
+        (klen,) = struct.unpack("<I", raw_len)
+        key = handle.read(klen).decode("utf-8", errors="replace")
+        meta = handle.read(8)
+        if len(meta) != 8:
+            break
+        vtype, vlen = struct.unpack("<II", meta)
+        if key in wanted and vtype == WUBU_KV_U64 and vlen == 8:
+            payload = handle.read(8)
+            if len(payload) == 8:
+                seeds[key] = int(struct.unpack("<Q", payload)[0])
+        else:
+            handle.seek(vlen, os.SEEK_CUR)
+    return seeds
+
+
+def read_checkpoint_metadata(path: Path) -> dict:
+    """Read the checkpoint's recorded training provenance without loading weights.
+
+    ``tokens_seen`` comes from the fixed .wubu header (or a ``.meta.json``
+    sidecar when no .wubu header is present). A recorded training seed is
+    looked up in the KV metadata, preferring explicit ``train_seed`` keys and
+    falling back to a non-zero ``shuffle_seed``. Fields that were never
+    recorded stay ``None`` rather than being guessed.
+    """
+    meta = {
+        "tokens_seen": None,
+        "train_seed": None,
+        "train_seed_key": None,
+        "source": None,
+    }
+    if not path.is_file():
+        return meta
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(WUBU_CKPT_HEADER_SIZE)
+            if len(header) == WUBU_CKPT_HEADER_SIZE:
+                (magic, n_kv, _n_tensors, _step, tokens_seen, _best_bpc,
+                 _last_loss, _checksum) = struct.unpack(WUBU_CKPT_HEADER_FMT, header)
+                if magic == WUBU_CKPT_MAGIC:
+                    meta["tokens_seen"] = int(tokens_seen)
+                    meta["source"] = "wubu_header_kv"
+                    seeds = _read_seed_kvs(handle, int(n_kv))
+                    for key in TRAIN_SEED_KEYS + FALLBACK_TRAIN_SEED_KEYS:
+                        value = seeds.get(key)
+                        if value:
+                            meta["train_seed"] = int(value)
+                            meta["train_seed_key"] = key
+                            break
+    except (OSError, struct.error):
+        pass
+
+    sidecar = Path(str(path) + ".meta.json")
+    if meta["tokens_seen"] is None or meta["train_seed"] is None:
+        try:
+            doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, dict):
+            if meta["tokens_seen"] is None and isinstance(doc.get("tokens_seen"), int):
+                meta["tokens_seen"] = int(doc["tokens_seen"])
+                meta["source"] = "sidecar"
+            if meta["train_seed"] is None:
+                for key in TRAIN_SEED_KEYS + FALLBACK_TRAIN_SEED_KEYS:
+                    value = doc.get(key)
+                    if isinstance(value, int) and value:
+                        meta["train_seed"] = int(value)
+                        meta["train_seed_key"] = key
+                        break
+    return meta
+
+
+def robust_relative_spread(samples: list[float]) -> float:
+    """Robust relative trial spread: ``1.4826 * MAD / median``.
+
+    Returns 0.0 for fewer than three finite samples or a non-positive median.
+    """
+    vals = [float(v) for v in samples if math.isfinite(float(v))]
+    if len(vals) < 3:
+        return 0.0
+    med = statistics.median(vals)
+    if med <= 0.0:
+        return 0.0
+    mad = statistics.median([abs(v - med) for v in vals])
+    return (1.4826 * mad) / med
 
 
 def parse_cpu_list(text: str) -> list[int]:
@@ -363,6 +475,7 @@ def measure(checkpoint: Path, binary: Path, val: Path, repo: Path, seed: int,
     workdir = Path(tempfile.mkdtemp(prefix="wubu_efficiency_"))
     try:
         staged_ckpt, ckpt_sha, ckpt_bytes = _stage_checkpoint(checkpoint, workdir)
+        ckpt_meta = read_checkpoint_metadata(staged_ckpt)
 
         bench_cmd = [
             str(binary), "--bench-json", "--load", str(staged_ckpt),
@@ -417,6 +530,10 @@ def measure(checkpoint: Path, binary: Path, val: Path, repo: Path, seed: int,
             energy_joules = energy_per_token * measured_tokens
 
         binary_bytes = binary.stat().st_size
+        prefill_mode = str(bench_doc.get("prefill_mode", "sequential_single_token"))
+        prefill_batched = bool(bench_doc.get("prefill_batched", False))
+        prefill_rel_spread = robust_relative_spread(bench_doc["prefill_ms_per_token"])
+        decode_rel_spread = robust_relative_spread(bench_doc["decode_ms_per_token"])
         record = {
             "schema": SCHEMA_RECORD,
             "label": label or checkpoint.name,
@@ -433,6 +550,7 @@ def measure(checkpoint: Path, binary: Path, val: Path, repo: Path, seed: int,
                 "bytes": ckpt_bytes,
                 "read_only_copy": True,
             },
+            "checkpoint_meta": ckpt_meta,
             "val": {
                 "path": str(val),
                 "sha256": sha256_file(val),
@@ -446,6 +564,29 @@ def measure(checkpoint: Path, binary: Path, val: Path, repo: Path, seed: int,
                 "decode_tokens": tokens,
                 "warmups": warmups,
                 "trials": trials,
+                "tokens_seen": ckpt_meta["tokens_seen"],
+                "train_seed": ckpt_meta["train_seed"],
+            },
+            "prefill": {
+                "mode": prefill_mode,
+                "batched": prefill_batched,
+                "tokens": prefill_tokens,
+                "note": (
+                    "batched prefill forward pass"
+                    if prefill_batched
+                    else "sequential single-token stateful steps (wubu_step_token); not a batched forward pass"
+                ),
+            },
+            "noise": {
+                "method": "1.4826 * MAD / median over raw per-trial samples",
+                "decode_rel_spread": decode_rel_spread,
+                "prefill_rel_spread": prefill_rel_spread,
+                "relative": {
+                    "val_bpc": 0.0,
+                    "energy_per_token": max(decode_rel_spread, prefill_rel_spread),
+                    "latency_per_token": decode_rel_spread,
+                    "resident_bytes": 0.0,
+                },
             },
             "params": int(bench_doc["params"]),
             "val_bpc": val_bpc,
@@ -516,63 +657,180 @@ def _pareto_vector(record: dict) -> dict[str, float]:
     return vector
 
 
-def dominates(a: dict, b: dict) -> bool:
-    """True iff ``a`` is no worse than ``b`` on every dim and strictly better on one."""
+def _record_rel_spread(record: dict, dim: str) -> float:
+    """Relative per-dimension noise derived from stored trial spread."""
+    noise = record.get("noise")
+    if isinstance(noise, dict):
+        rel = noise.get("relative")
+        if isinstance(rel, dict):
+            value = rel.get(dim)
+            if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                return max(0.0, float(value))
+    latency = record.get("latency")
+    if isinstance(latency, dict):
+        if dim == "latency_per_token":
+            raw = latency.get("decode_ms_per_token_raw")
+            if isinstance(raw, list):
+                return robust_relative_spread(raw)
+        if dim == "energy_per_token":
+            spreads = []
+            for key in ("decode_ms_per_token_raw", "prefill_ms_per_token_raw"):
+                raw = latency.get(key)
+                if isinstance(raw, list):
+                    spreads.append(robust_relative_spread(raw))
+            if spreads:
+                return max(spreads)
+    return 0.0
+
+
+def _pair_rel_tolerance(a: dict, b: dict, dim: str, noise_sigma: float) -> float:
+    if noise_sigma <= 0.0:
+        return 0.0
+    return float(noise_sigma) * max(_record_rel_spread(a, dim), _record_rel_spread(b, dim))
+
+
+def dominates(a: dict, b: dict, noise_sigma: float = DEFAULT_NOISE_SIGMA) -> bool:
+    """True iff ``a`` is no worse than ``b`` on every dim and strictly better on one.
+
+    Each dimension is compared with a relative tolerance derived from the
+    trial spread recorded in ``noise`` (or the raw per-trial latency arrays):
+    ``a`` must be better than ``b * (1 - tol)`` to count as strictly better and
+    worse than ``b * (1 + tol)`` to count as worse. ``noise_sigma = 0`` reduces
+    this to exact numeric dominance.
+    """
     va, vb = _pareto_vector(a), _pareto_vector(b)
-    no_worse = all(va[key] <= vb[key] for key in PARETO_DIMS)
-    strictly_better = any(va[key] < vb[key] for key in PARETO_DIMS)
+    no_worse = True
+    strictly_better = False
+    for key in PARETO_DIMS:
+        tol = _pair_rel_tolerance(a, b, key, noise_sigma)
+        if va[key] > vb[key] * (1.0 + tol):
+            no_worse = False
+        if va[key] < vb[key] * (1.0 - tol):
+            strictly_better = True
     return no_worse and strictly_better
+
+
+def _dim_signal(record: dict, base: dict, dim: str, noise_sigma: float) -> str:
+    value = float(record[dim])
+    base_value = float(base[dim])
+    tol = _pair_rel_tolerance(record, base, dim, noise_sigma)
+    if value < base_value * (1.0 - tol):
+        return "better"
+    if value > base_value * (1.0 + tol):
+        return "worse"
+    return "same"
 
 
 def check_matched_budget(records: list[dict]) -> None:
     if len(records) < 2:
         raise BudgetMismatch("compare needs at least 2 records")
-    base = records[0].get("budget", {})
+    for record in records:
+        budget = record.get("budget")
+        if not isinstance(budget, dict):
+            raise BudgetMismatch("record %s has no budget block" % _record_label(record))
+        for field in BUDGET_FIELDS:
+            if field not in budget:
+                raise BudgetMismatch(
+                    "budget field missing: %s is absent from record %s"
+                    % (field, _record_label(record))
+                )
+        for field in REQUIRED_BUDGET_FIELDS:
+            if budget.get(field) is None:
+                raise BudgetMismatch(
+                    "budget field missing: %s is null in record %s"
+                    % (field, _record_label(record))
+                )
+    base = records[0]["budget"]
     for record in records[1:]:
-        budget = record.get("budget", {})
+        budget = record["budget"]
         for field in BUDGET_FIELDS:
             if budget.get(field) != base.get(field):
                 raise BudgetMismatch(
-                    "budget mismatch on %s: %r vs %r (records must share seed/tokens/params budget)"
+                    "budget mismatch on %s: %r vs %r (records must match measurement "
+                    "budget, checkpoint tokens_seen and recorded training seed)"
                     % (field, base.get(field), budget.get(field))
                 )
+    base_val = records[0].get("val")
+    if not isinstance(base_val, dict) or not base_val.get("sha256"):
+        raise BudgetMismatch(
+            "record %s has no validation file digest" % _record_label(records[0])
+        )
+    for record in records[1:]:
+        val = record.get("val")
+        if (not isinstance(val, dict) or not val.get("sha256")
+                or val.get("sha256") != base_val.get("sha256")
+                or val.get("bytes") != base_val.get("bytes")):
+            raise BudgetMismatch(
+                "validation file differs: %r (%r bytes) vs %r (%r bytes)"
+                % (base_val.get("sha256"), base_val.get("bytes"),
+                   val.get("sha256") if isinstance(val, dict) else None,
+                   val.get("bytes") if isinstance(val, dict) else None)
+            )
 
 
-def compare_records(records: list[dict], baseline_index: int = 0) -> dict:
-    """Pareto-compare matched-budget records; return a structured verdict."""
+def compare_records(records: list[dict], baseline_index: int = 0,
+                    noise_sigma: float = DEFAULT_NOISE_SIGMA) -> dict:
+    """Pareto-compare matched-budget records against the chosen baseline.
+
+    A candidate is a ``WIN`` only when it Pareto-dominates the chosen baseline
+    (dominating a third arm is never sufficient), and the baseline itself is
+    never a ``WIN``. Differences smaller than the trial-spread-derived noise
+    tolerance are treated as ties.
+    """
     check_matched_budget(records)
     n = len(records)
     for record in records:
         _pareto_vector(record)
     if not (0 <= baseline_index < n):
         raise ValueError("baseline index out of range")
+    base = records[baseline_index]
 
     results = []
     for i, record in enumerate(records):
-        dominated_by = [j for j in range(n) if j != i and dominates(records[j], record)]
-        dominates_list = [j for j in range(n) if j != i and dominates(record, records[j])]
-        if dominated_by:
+        dominated_by = [j for j in range(n)
+                        if j != i and dominates(records[j], record, noise_sigma)]
+        dominates_list = [j for j in range(n)
+                          if j != i and dominates(record, records[j], noise_sigma)]
+        if i == baseline_index:
             status = "NOT A WIN"
-            reason = "dominated by %s" % ", ".join(_record_label(records[j]) for j in dominated_by)
-        elif dominates_list:
-            status = "WIN"
-            reason = "dominates %s" % ", ".join(_record_label(records[j]) for j in dominates_list)
-        else:
-            base = records[baseline_index]
-            vb, vbase = _pareto_vector(record), _pareto_vector(base)
-            accuracy_better = vb["val_bpc"] < vbase["val_bpc"]
-            efficiency_better = any(
-                vb[key] < vbase[key]
-                for key in ("energy_per_token", "latency_per_token", "resident_bytes")
-            )
-            if all(vb[key] == vbase[key] for key in PARETO_DIMS):
-                status, reason = "NOT A WIN", "no measurable difference vs %s" % _record_label(base)
-            elif accuracy_better and not efficiency_better:
-                status, reason = "NOT A WIN", "accuracy-only (no efficiency improvement vs %s)" % _record_label(base)
-            elif efficiency_better and not accuracy_better:
-                status, reason = "NOT A WIN", "efficiency-only (no accuracy improvement vs %s)" % _record_label(base)
+            if dominated_by:
+                reason = "baseline (never a WIN); dominated by %s" % ", ".join(
+                    _record_label(records[j]) for j in dominated_by)
             else:
-                status, reason = "NOT A WIN", "mixed tradeoff (no Pareto dominance vs %s)" % _record_label(base)
+                reason = "baseline (never a WIN)"
+        else:
+            beats_baseline = dominates(record, base, noise_sigma)
+            loses_to_baseline = dominates(base, record, noise_sigma)
+            if beats_baseline:
+                status = "WIN"
+                reason = "dominates baseline %s" % _record_label(base)
+            elif loses_to_baseline:
+                status = "NOT A WIN"
+                reason = "dominated by baseline %s" % _record_label(base)
+            else:
+                signals = {dim: _dim_signal(record, base, dim, noise_sigma)
+                           for dim in PARETO_DIMS}
+                efficiency_dims = ("energy_per_token", "latency_per_token", "resident_bytes")
+                accuracy_better = signals["val_bpc"] == "better"
+                efficiency_better = any(signals[dim] == "better" for dim in efficiency_dims)
+                any_better = any(signal == "better" for signal in signals.values())
+                any_worse = any(signal == "worse" for signal in signals.values())
+                if not any_better and not any_worse:
+                    status = "NOT A WIN"
+                    reason = ("within noise tolerance vs %s (no measurable difference)"
+                              % _record_label(base))
+                elif accuracy_better and not efficiency_better:
+                    status = "NOT A WIN"
+                    reason = ("accuracy-only (no efficiency improvement beyond noise vs %s)"
+                              % _record_label(base))
+                elif efficiency_better and not accuracy_better:
+                    status = "NOT A WIN"
+                    reason = ("efficiency-only (no accuracy improvement beyond noise vs %s)"
+                              % _record_label(base))
+                else:
+                    status = "NOT A WIN"
+                    reason = ("mixed tradeoff (no Pareto dominance vs %s)"
+                              % _record_label(base))
         results.append({
             "label": _record_label(record),
             "status": status,
@@ -587,6 +845,8 @@ def compare_records(records: list[dict], baseline_index: int = 0) -> dict:
         "schema": SCHEMA_COMPARE,
         "dims": list(PARETO_DIMS),
         "lower_is_better": True,
+        "baseline": _record_label(base),
+        "noise_sigma": float(noise_sigma),
         "budget": records[0].get("budget", {}),
         "pareto_front": front,
         "results": results,
@@ -657,7 +917,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 print("compare ERROR: unknown baseline %r" % args.baseline, file=sys.stderr)
                 return 2
     try:
-        report = compare_records(records, baseline_index=baseline_index)
+        report = compare_records(records, baseline_index=baseline_index,
+                                 noise_sigma=args.noise_sigma)
     except BudgetMismatch as exc:
         print("compare ERROR: %s" % exc, file=sys.stderr)
         return 2
@@ -665,8 +926,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print("Pareto compare (lower is better): %s" % ", ".join(PARETO_DIMS))
     budget = report["budget"]
     print("matched budget: seed=%s tokens=%s params_budget=%s prefill_tokens=%s "
-          "decode_tokens=%s warmups=%s trials=%s"
+          "decode_tokens=%s warmups=%s trials=%s tokens_seen=%s train_seed=%s"
           % tuple(budget.get(field) for field in BUDGET_FIELDS))
+    print("baseline=%s noise_sigma=%.3g" % (report["baseline"], report["noise_sigma"]))
     for res in report["results"]:
         vec = res["vector"]
         print("%-32s val_bpc=%.5f energy_per_token=%.6g latency_per_token=%.5g ms "
@@ -708,6 +970,9 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("compare", help="Pareto-compare matched-budget records")
     c.add_argument("records", nargs="+")
     c.add_argument("--baseline", default=None)
+    c.add_argument("--noise-sigma", type=float, default=DEFAULT_NOISE_SIGMA,
+                   help="multiplier on the robust trial-spread relative noise "
+                        "tolerance; 0 disables tolerance (default %.1f)" % DEFAULT_NOISE_SIGMA)
     c.add_argument("--out", default=None)
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_compare)
