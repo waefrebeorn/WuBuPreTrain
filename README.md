@@ -48,6 +48,7 @@ Verified offline on CPU. `scripts/wubu_hive_node.sh` resolves its hub repo from 
 notebook-gateway executor (allocate → upload bundle+resume → bootstrap →
 poll → fetch checkpoint → release) and fails closed with no working executor.
 The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools/gpu_full_send/us_gpu_executor.py`, and `1 account(s)` counts as authenticated. Colab transfers share one `/content/wubu-full-send` root (parent dirs created first), Kaggle release reports leaked datasets, and plan auth delegates to `KaggleCLI.available()`.
+The CUDA probe test compiles under Gate N via a relative backend include and hardware-skips when CUDA is absent, while `wubu_cuda_probe.sh` still requires CUDA (`WUBU_PROBE_REQUIRE_CUDA=1`).
 Live GPU dispatch still requires a free pool to be authenticated through the
 isolated AetherHub CLI
 (`/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json`; the wheel exposes a

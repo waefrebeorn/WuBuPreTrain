@@ -540,5 +540,8 @@ What changed:
   (not the full `-O3` `wubu-fast`), verifies primitive parity/bench/dispatch on
   CUDA, compares CPU vs CUDA loss/params, reloads a CUDA-written `.wubu`
   checkpoint on the CPU path, and fails unless CUDA beats CPU tokens/s. It
-  prints `CUDA_PROBE PASS` or `CUDA_PROBE FAIL` as its last line.
+  prints `CUDA_PROBE PASS` or `CUDA_PROBE FAIL` as its last line. The test
+  binary includes the backend header via `../src/` so Gate N can compile it,
+  and hardware-skips when CUDA is unavailable unless the probe script sets
+  `WUBU_PROBE_REQUIRE_CUDA=1`.
 - Marker: `tools/gpu_full_send/cuda_train.ok`.
