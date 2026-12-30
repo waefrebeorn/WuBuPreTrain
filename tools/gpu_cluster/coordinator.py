@@ -765,6 +765,7 @@ class Coordinator:
                 json_out=outer_report_path,
                 tokens_per_worker=tokens_per_worker,
                 inner_steps=training.steps,
+                shape_agnostic=bool(cluster.get("shape_agnostic_merge", False)),
                 timeout=float(cluster.get("outer_timeout", 300.0)),
             )
         except outer_mod.OuterError as exc:

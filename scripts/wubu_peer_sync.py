@@ -48,7 +48,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.gpu_cluster import ckpt as ckpt_mod
-from tools.gpu_cluster import outer as outer_mod
+from scripts import wubu_universal_merge as universal_merge_mod
 from tools.gpu_cluster.protocol import OuterSpec, sha256_file
 from tools.gpu_cluster.transport import (
     LocalDirTransport,
@@ -346,25 +346,25 @@ def _find_outer_bin(binary: str) -> str | None:
     return shutil.which("wubu_aether_outer")
 
 
-def _try_merge(outer_bin: str, local_best: Path, peer_ckpt: Path, workdir: Path) -> Path | None:
+def _try_merge(outer_bin: str, local_best: Path, peer_ckpt: Path,
+               workdir: Path) -> tuple[Path | None, dict[str, Any]]:
     merged = workdir / "outer_merge.wubu"
     spec = OuterSpec(outer_lr=0.5, momentum=0.0, staleness_decay=0.0, consensus_blend=0.0)
-    try:
-        outer_mod.run_outer(
-            outer_bin,
-            base_path=local_best,
-            deltas=[{"path": peer_ckpt, "weight": 1.0, "staleness": 0.0}],
-            out_path=merged,
-            outer=spec,
-            step_add=0,
-            tokens_add=0,
-            round_id=0,
-            json_out=workdir / "outer_merge.json",
-            timeout=600.0,
-        )
-    except (outer_mod.OuterError, OSError):
-        return None
-    return merged if merged.is_file() else None
+    result = universal_merge_mod.merge(
+        local_best,
+        [{"path": peer_ckpt, "weight": 1.0, "staleness": 0.0}],
+        merged,
+        outer_bin=outer_bin,
+        outer_spec=spec,
+        step_add=0,
+        tokens_add=0,
+        round_id=0,
+        json_out=workdir / "outer_merge.json",
+        timeout=600.0,
+    )
+    if not result.get("accepted"):
+        return None, result
+    return (merged if merged.is_file() else None), result
 
 
 def _backup_and_adopt(ckpt_dir: Path, source: Path, local_best: Path) -> Path:
@@ -448,9 +448,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 record["reason"] = "checkpoint_parse_failed"
                 continue
             reasons = _compatible(local_summary, peer_summary)
+            shape_only = False
             if reasons:
+                map_reasons = universal_merge_mod.shape_mapping_reasons(
+                    local_summary, peer_summary)
+                if map_reasons:
+                    record["reason"] = "incompatible:" + ",".join(
+                        reasons + [f"shape_mapping:{r}" for r in map_reasons])
+                    continue
+                shape_only = True
                 record["reason"] = "incompatible:" + ",".join(reasons)
-                continue
             union_vals = _resolve_vals(transport, peer, val_records, workdir / "vals")
             if not union_vals:
                 record["reason"] = "validation_files_unavailable"
@@ -466,7 +473,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             record["domains_local"] = local_union["domains"]
             record["domains_peer"] = peer_union["domains"]
             ok, why = _accepts(local_union, peer_union, tolerance)
-            if ok:
+            if ok and not shape_only:
                 record["status"] = "accepted"
                 record["reason"] = "peer_better"
                 candidates.append({
@@ -477,11 +484,15 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     "mode": "peer",
                 })
                 continue
-            record["reason"] = why
+            if shape_only:
+                record["merge_required"] = "shape_mismatch"
+            else:
+                record["reason"] = why
             if outer_bin and _common_ancestor(state, peer, local_sha, peer_sha):
-                merged = _try_merge(outer_bin, best, peer_ckpt, workdir)
+                merged, merge_result = _try_merge(outer_bin, best, peer_ckpt, workdir)
                 if merged is None:
-                    record["merge"] = "outer_failed"
+                    reasons_txt = ",".join(merge_result.get("reasons") or [])
+                    record["merge"] = "rejected:" + (reasons_txt or "unknown")
                     continue
                 try:
                     merged_summary = ckpt_mod.summarize_checkpoint(merged)
@@ -499,9 +510,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     continue
                 mok, mwhy = _accepts(local_union, merged_eval, tolerance)
                 record["merged_bpc"] = merged_eval["bpc"]
+                record["merge_mode"] = merge_result.get("mode", "native")
                 if mok:
                     record["status"] = "accepted"
-                    record["reason"] = "outer_merge_better"
+                    record["reason"] = (
+                        "universal_merge_better"
+                        if merge_result.get("mode") == "resampled"
+                        else "outer_merge_better"
+                    )
                     candidates.append({
                         "peer": peer_node,
                         "source": merged,
