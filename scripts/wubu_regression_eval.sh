@@ -5425,8 +5425,27 @@ PYSCANDB
   then
     ok=0
   fi
+  if ! python3 - >>"$log" 2>&1 <<'PYPROBECONTRACT'
+probe = open("tests/test_wubu_cuda_probe.c").read()
+assert probe.index("wubu_gpu_trainer_sync") < probe.index("/* Parameter parity */"), \
+    "probe compares host parameters before syncing device weights"
+loop = open("src/wubu_gpu_train_loop.c").read()
+assert "wubu_gpu_trainer_step_batch" in loop, "batch/grad-accum not wired to device"
+assert "gpu_train_backend_name" in loop and "backend=cuda" not in loop, \
+    "GPU training telemetry still hardcodes CUDA"
+assert "out_stats->curvatures[l] = wubu_layer_curvature" in loop, \
+    "GPU training stats still drop learned curvature"
+assert "stream_bytes += (uint64_t)n" in loop and "fread(ring + write_pos" in loop, \
+    "streaming ring does not refill or count bytes"
+bootstrap = open("tools/gpu_full_send/remote_bootstrap.sh").read()
+assert "has no ROCm device trainer" in bootstrap, \
+    "ROCm request must fail explicitly instead of becoming CUDA"
+PYPROBECONTRACT
+  then
+    ok=0
+  fi
   if [ "$ok" -eq 1 ]; then
-    gate_pass "Gate DB: standalone CUDA kernel TU resolves all wubu_* calls (header-inline wubu_adamw_config_default links+values)" DB
+    gate_pass "Gate DB: standalone CUDA kernel TU resolves all wubu_* calls and probe/train-loop contracts hold (header-inline wubu_adamw_config_default links+values)" DB
   else
     tail -n 20 "$log" >&2
     gate_fail DB "Gate DB: CUDA kernel standalone link contract broken" E_CUDA_LINK

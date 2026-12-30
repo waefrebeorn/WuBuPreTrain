@@ -175,6 +175,25 @@ The C suites `test_dory_mother_seed` (`.wubu` 0.00e+00 logits parity) and
 
 ---
 
+## 5b. CUDA T4 probe repair (`swarm-l114`)
+
+The real Colab T4 probe failed during link, before the model probe ran:
+
+| Before | After |
+|---|---|
+| `undefined reference to wubu_adamw_config_default()` from the standalone CUDA link | `wubu_adamw_config_default()` is a header-inline helper shared by C and CUDA translation units |
+| Probe compared host parameters before calling `wubu_gpu_trainer_sync()` | Probe syncs device weights first, then checks parameter parity and host finiteness |
+| Streaming loop read the ring once and never refilled it; `stream_bytes` counted only the initial read | Ring refills per step, wraps safely, and reports cumulative bytes actually read |
+| `backend=cuda` was hardcoded; a requested ROCm run could fall back to CUDA/CPU | Backend telemetry is dynamic, and bootstrap/CLI reject unsupported ROCm device training explicitly |
+| `finite` was set unconditionally after a successful step | A device scan checks parameter finiteness before reporting it |
+| GPU loop dropped `weight_decay`, LR schedule, `batch`/`grad_accum`, and reported zero curvatures | AdamW weight decay, all shared LR schedules, multi-window gradient accumulation, and learned curvature readback are wired; unhandled options fail closed |
+
+The lane runner retests the committed revision on a real T4; this CPU-only
+host has no `nvcc`/GPU. The pass criteria are unchanged: on-device training,
+CPU parity, and faster-than-CPU tokens/s.
+
+---
+
 ## 6. Honest readiness status
 
 | Area | Status |

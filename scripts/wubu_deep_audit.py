@@ -90,7 +90,9 @@ def probe_gemm(repo: Path) -> dict:
 def probe_physics_scale(repo: Path) -> dict:
     """Grow/train/shrink cycle coverage, optimizer moment transfer, rollback."""
     test = _read(repo / "tests" / "test_physics_scale.c")
-    src = _read(repo / "src" / "wubu_physics_scale.c")
+    src = "".join(
+        _read(path) for path in sorted((repo / "src").glob("wubu_physics_scale_*.c"))
+    )
     return {
         "optimizer_transfer_asserted": "AdamW m/v transferred intact" in test,
         "rollback_path_present": "rollback" in src and "wubu_model_snapshot_alloc" in src,

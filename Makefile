@@ -146,7 +146,20 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_ball_moe.c \
         src/wubu_bitball.c \
         src/wubu_fastgemm.c \
-        src/wubu_physics_scale.c \
+        src/wubu_physics_scale_util.c \
+        src/wubu_physics_scale_layout.c \
+        src/wubu_physics_scale_snapshot.c \
+        src/wubu_physics_scale_gradmax.c \
+        src/wubu_physics_scale_calib.c \
+        src/wubu_physics_scale_probe.c \
+        src/wubu_physics_scale_grow.c \
+        src/wubu_physics_scale_shrink.c \
+        src/wubu_physics_scale_eval.c \
+        src/wubu_physics_scale_telemetry.c \
+        src/wubu_physics_scale_config.c \
+        src/wubu_physics_scale_decide.c \
+        src/wubu_physics_scale_family.c \
+        src/wubu_physics_scale_lora.c \
         src/wubu_wizard_shard.c \
         src/wubu_wizard_train.c \
         src/wubu_wizard_distill.c \

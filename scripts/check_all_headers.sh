@@ -167,6 +167,7 @@ MANIFEST = {
         "wubu_os_unlink.h",
         "wubu_os_versioned_memory.h",
         "wubu_physics_scale.h",
+        "wubu_physics_scale_internal.h",
         "wubu_plato_absorb.h",
         "wubu_plato_key.h",
         "wubu_pretrain.h",

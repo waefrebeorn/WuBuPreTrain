@@ -175,6 +175,14 @@ int wubu_gpu_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
                           size_t seq_len, double lr, double grad_clip,
                           const WuBuAdamWConfig *adamw_cfg,
                           WuBuGpuModelStepResult *out);
+/* Accumulates gradients over `n_windows` consecutive `seq_len + 1` byte
+ * sequences from `tokens` before performing one optimizer update. This is the
+ * device equivalent of one batch x grad-accumulation step. */
+int wubu_gpu_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
+                                size_t n_windows, size_t seq_len,
+                                double lr, double grad_clip,
+                                const WuBuAdamWConfig *adamw_cfg,
+                                WuBuGpuModelStepResult *out);
 /* Copies device params/opt_m/opt_v back into the model (call before save). */
 int wubu_gpu_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m);
 int wubu_gpu_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out);
@@ -308,6 +316,11 @@ int wubu_cuda_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
                            size_t seq_len, double lr, double grad_clip,
                            const WuBuAdamWConfig *adamw_cfg,
                            WuBuGpuModelStepResult *out);
+int wubu_cuda_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
+                                 size_t n_windows, size_t seq_len,
+                                 double lr, double grad_clip,
+                                 const WuBuAdamWConfig *adamw_cfg,
+                                 WuBuGpuModelStepResult *out);
 int wubu_cuda_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m);
 int wubu_cuda_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out);
 void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr);
