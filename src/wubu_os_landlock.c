@@ -45,10 +45,6 @@
 #define PR_SET_NO_NEW_PRIVS 38
 #endif
 
-#ifndef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
-#define LANDLOCK_ACCESS_FS_RESOLVE_UNIX (1ULL << 16)
-#endif
-
 #ifndef SYS_landlock_create_ruleset
 #define SYS_landlock_create_ruleset 444
 #endif
