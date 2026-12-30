@@ -1,0 +1,11 @@
+WuBu CUDA training wiring complete (lane G2 / feat/swarm-l111-cuda-train).
+
+- T4 sm_75 gencode auto-detected in Makefile + scripts/build_wubu_gpu.sh.
+- Every CUDA launch checked with cudaGetLastError().
+- Device-resident WuBu default-graph trainer: params/grads/AdamW/activations on
+  GPU; only token window H2D and loss/grad scalars D2H per step.
+- CLI --gpu-backend cuda routes wubu_train/wubu_train_stream through the GPU
+  trainer; unsupported configs fail (-3) instead of falling back to CPU.
+- remote_bootstrap.sh passes --gpu-backend, verifies on_device=yes, records the
+  backend that actually ran, and fails on silent fallback.
+- Probe: scripts/wubu_cuda_probe.sh (prints CUDA_PROBE PASS|FAIL).

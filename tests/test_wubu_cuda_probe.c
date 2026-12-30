@@ -1,0 +1,246 @@
+/*
+ * test_wubu_cuda_probe.c -- end-to-end CUDA training probe.
+ *
+ * Confirms that the full WuBu default training step runs on the GPU with
+ * parameters resident in device memory, that the loss trajectory matches the
+ * CPU trainer, that the checkpoint written through wubu_save() reloads on the
+ * CPU path, and that device throughput beats the CPU. Exits non-zero and
+ * prints CUDA_PROBE FAIL on any gate miss.
+ */
+#include "wubu_model.h"
+#include "wubu_gpu_backend.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int g_probe_fail = 0;
+
+#define PROBE_CHECK(cond, msg)                                                \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "[cuda-probe] FAIL: %s\n", msg);                  \
+            g_probe_fail++;                                                   \
+        }                                                                     \
+    } while (0)
+
+static double probe_now(void)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int cpu_train_step(WuBuModel *m, const uint8_t *tokens, size_t T,
+                          double lr, double grad_clip,
+                          const WuBuAdamWConfig *ac,
+                          WuBuGpuModelStepResult *out)
+{
+    double *grad = (double *)calloc(m->n_params, sizeof(double));
+    if (!grad) return -1;
+    double bn2 = 0.0;
+    double loss_before = wubu_seq_forward_backward(m, tokens, T, grad, &bn2);
+    if (!isfinite(loss_before) || !isfinite(bn2)) { free(grad); return -1; }
+    double gn2 = 0.0;
+    for (size_t i = 0; i < m->n_params; i++) gn2 += grad[i] * grad[i];
+    double gnorm = sqrt(gn2);
+    if (!isfinite(gnorm)) { free(grad); return -1; }
+    double clip = 1.0;
+    if (grad_clip > 0.0 && gnorm > grad_clip) clip = grad_clip / gnorm;
+    m->step += 1u;
+    wubu_model_adamw_update(m, grad, lr, clip, ac, false, false, 1.0, 1.0, false);
+    memset(grad, 0, m->n_params * sizeof(double));
+    double bn2_after = 0.0;
+    double loss_after = wubu_seq_forward_backward(m, tokens, T, grad, &bn2_after);
+    free(grad);
+    if (!isfinite(loss_after) || !isfinite(bn2_after)) return -1;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->seq_len = T;
+        out->loss_before = loss_before;
+        out->loss_after = loss_after;
+        out->grad_norm = gnorm;
+        out->max_bn2 = (bn2 > bn2_after) ? bn2 : bn2_after;
+        out->finite = true;
+        out->decreased = (loss_after < loss_before);
+    }
+    return 0;
+}
+
+int main(void)
+{
+    const char *scale_env = getenv("WUBU_PROBE_SCALE");
+    const char *steps_env = getenv("WUBU_PROBE_STEPS");
+    int scale = scale_env ? atoi(scale_env) : (int)WUBU_SCALE_BASE;
+    int n_steps = steps_env ? atoi(steps_env) : 3;
+    if (n_steps < 2) n_steps = 2;
+    const uint64_t seed = 20261230ULL;
+
+    WuBuGpuDeviceInfo info;
+    memset(&info, 0, sizeof(info));
+    int sel = wubu_gpu_select_backend("cuda", 0, &info);
+    if (sel != 0 || info.kind != WUBU_GPU_CUDA) {
+        fprintf(stderr, "[cuda-probe] CUDA backend unavailable (%d)\n", sel);
+        printf("CUDA_PROBE FAIL\n");
+        return 1;
+    }
+    printf("[cuda-probe] device=%s compute=%d.%d mem=%.2fGiB\n",
+           info.name, info.compute_major, info.compute_minor,
+           (double)info.global_mem_bytes / (1024.0 * 1024.0 * 1024.0));
+
+    WuBuConfig cfg = wubu_preset((WuBuScalePreset)scale);
+    WuBuModel cpu_m, gpu_m;
+    memset(&cpu_m, 0, sizeof(cpu_m));
+    memset(&gpu_m, 0, sizeof(gpu_m));
+    if (wubu_init(&cpu_m, &cfg, seed) != 0 || wubu_init(&gpu_m, &cfg, seed) != 0) {
+        fprintf(stderr, "[cuda-probe] model init failed\n");
+        printf("CUDA_PROBE FAIL\n");
+        return 1;
+    }
+    if (!cpu_m.opt_m) cpu_m.opt_m = (float *)calloc(cpu_m.n_params, sizeof(float));
+    if (!cpu_m.opt_v) cpu_m.opt_v = (float *)calloc(cpu_m.n_params, sizeof(float));
+    if (!gpu_m.opt_m) gpu_m.opt_m = (float *)calloc(gpu_m.n_params, sizeof(float));
+    if (!gpu_m.opt_v) gpu_m.opt_v = (float *)calloc(gpu_m.n_params, sizeof(float));
+
+    const size_t T = (size_t)cfg.ctx_len;
+    uint8_t *tokens = (uint8_t *)malloc(T + 1u);
+    if (!tokens) return 1;
+    for (size_t i = 0; i < T + 1u; i++)
+        tokens[i] = (uint8_t)(32u + ((i * 37u + 11u) % 90u));
+
+    const char *why = NULL;
+    if (!wubu_gpu_trainer_supported(&gpu_m, &why)) {
+        fprintf(stderr, "[cuda-probe] config unsupported: %s\n", why ? why : "?");
+        printf("CUDA_PROBE FAIL\n");
+        return 1;
+    }
+    int create_rc = 0;
+    WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&gpu_m, &create_rc);
+    if (!tr) {
+        fprintf(stderr, "[cuda-probe] trainer create failed (%d)\n", create_rc);
+        printf("CUDA_PROBE FAIL\n");
+        return 1;
+    }
+
+    const double lr = 1e-3;
+    const double grad_clip = 1.0;
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+
+    /* CPU reference run */
+    WuBuGpuModelStepResult cpu_res[8], gpu_res[8];
+    double cpu_t0 = probe_now();
+    for (int s = 0; s < n_steps && s < 8; s++) {
+        if (cpu_train_step(&cpu_m, tokens, T, lr, grad_clip, &ac, &cpu_res[s]) != 0) {
+            fprintf(stderr, "[cuda-probe] CPU step %d failed\n", s);
+            g_probe_fail++;
+            break;
+        }
+    }
+    double cpu_elapsed = probe_now() - cpu_t0;
+
+    /* CUDA run */
+    double gpu_t0 = probe_now();
+    for (int s = 0; s < n_steps && s < 8; s++) {
+        int rc = wubu_gpu_trainer_step(tr, tokens, T, lr, grad_clip, &ac, &gpu_res[s]);
+        if (rc != 0) {
+            fprintf(stderr, "[cuda-probe] CUDA step %d failed rc=%d\n", s, rc);
+            g_probe_fail++;
+            break;
+        }
+    }
+    double gpu_elapsed = probe_now() - gpu_t0;
+
+    WuBuGpuTrainStats st;
+    memset(&st, 0, sizeof(st));
+    wubu_gpu_trainer_stats(tr, &st);
+    PROBE_CHECK(st.on_device, "trainer did not record on-device execution");
+    PROBE_CHECK(st.steps == (size_t)n_steps, "trainer step count mismatch");
+    PROBE_CHECK(st.device_bytes > 0, "no device residency reported");
+    unsigned long long init_h2d = 3ull * gpu_m.n_params * sizeof(float);
+    PROBE_CHECK(st.h2d_bytes <= init_h2d + (unsigned long long)n_steps * (T + 1u) + 64ull,
+                "per-step host->device traffic exceeds token window");
+    PROBE_CHECK(st.d2h_bytes <= (unsigned long long)n_steps * 4096ull + 64ull,
+                "per-step device->host traffic exceeds scalar budget");
+
+    /* Loss parity */
+    for (int s = 0; s < n_steps && s < 8; s++) {
+        double ref = cpu_res[s].loss_before > 1.0 ? cpu_res[s].loss_before : 1.0;
+        double rel = fabs(cpu_res[s].loss_before - gpu_res[s].loss_before) / ref;
+        printf("[cuda-probe] step=%d cpu_before=%.6f gpu_before=%.6f rel=%.3e\n",
+               s, cpu_res[s].loss_before, gpu_res[s].loss_before, rel);
+        PROBE_CHECK(rel < 5e-3, "loss_before diverges from CPU");
+        PROBE_CHECK(gpu_res[s].finite, "CUDA step non-finite");
+        PROBE_CHECK(gpu_res[s].decreased, "CUDA step did not decrease loss");
+    }
+    double tail_cpu = cpu_res[n_steps - 1].loss_after;
+    double tail_gpu = gpu_res[n_steps - 1].loss_after;
+    double tail_rel = fabs(tail_cpu - tail_gpu) / (tail_cpu > 1.0 ? tail_cpu : 1.0);
+    printf("[cuda-probe] after %d steps cpu_loss=%.6f gpu_loss=%.6f rel=%.3e\n",
+           n_steps, tail_cpu, tail_gpu, tail_rel);
+    PROBE_CHECK(tail_rel < 1e-2, "final loss diverges from CPU");
+
+    /* Parameter parity */
+    double perr2 = 0.0, pref2 = 0.0;
+    for (size_t i = 0; i < gpu_m.n_params; i++) {
+        double d = (double)cpu_m.params[i] - (double)gpu_m.params[i];
+        perr2 += d * d;
+        pref2 += (double)gpu_m.params[i] * (double)gpu_m.params[i];
+    }
+    double prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
+    printf("[cuda-probe] param_rel_l2=%.3e\n", prel);
+    PROBE_CHECK(prel < 2e-2, "parameters diverge from CPU trainer");
+
+    /* Sync + checkpoint interchangeability */
+    PROBE_CHECK(wubu_gpu_trainer_sync(tr, &gpu_m) == 0, "device->host sync failed");
+    wubu_gpu_trainer_destroy(tr);
+
+    const char *ckpt = "/tmp/wubu_cuda_probe.wubu";
+    remove(ckpt);
+    PROBE_CHECK(wubu_save(&gpu_m, ckpt, true) == 0, "checkpoint save failed");
+    WuBuModel loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    PROBE_CHECK(wubu_load(&loaded, ckpt) == 0, "CPU wubu_load rejected CUDA checkpoint");
+    PROBE_CHECK(loaded.step == gpu_m.step, "reloaded step mismatch");
+    PROBE_CHECK(loaded.tokens_seen == gpu_m.tokens_seen, "reloaded tokens_seen mismatch");
+    double max_diff = 0.0;
+    if (loaded.n_params == gpu_m.n_params) {
+        for (size_t i = 0; i < loaded.n_params; i++) {
+            double d = fabs((double)loaded.params[i] - (double)gpu_m.params[i]);
+            if (d > max_diff) max_diff = d;
+        }
+    }
+    printf("[cuda-probe] checkpoint_load max_param_diff=%.3e\n", max_diff);
+    PROBE_CHECK(loaded.n_params == gpu_m.n_params, "reloaded parameter count mismatch");
+    PROBE_CHECK(max_diff <= 1e-6, "reloaded parameters differ from saved model");
+    if (loaded.n_params == gpu_m.n_params) {
+        double bn2 = 0.0;
+        double reload_loss = wubu_seq_forward_backward(&loaded, tokens, T, NULL, &bn2);
+        double rel = fabs(reload_loss - tail_gpu) / (tail_gpu > 1.0 ? tail_gpu : 1.0);
+        printf("[cuda-probe] cpu_forward(reloaded)=%.6f rel_to_gpu=%.3e\n",
+               reload_loss, rel);
+        PROBE_CHECK(isfinite(reload_loss) && rel < 1e-3,
+                    "CPU eval of CUDA checkpoint disagrees with GPU loss");
+    }
+    wubu_free(&loaded);
+
+    /* Tokens/s gate */
+    double cpu_tps = (double)(n_steps * T) / (cpu_elapsed > 1e-9 ? cpu_elapsed : 1e-9);
+    double gpu_tps = (double)(n_steps * T) / (gpu_elapsed > 1e-9 ? gpu_elapsed : 1e-9);
+    printf("[cuda-probe] cpu_tok_s=%.1f gpu_tok_s=%.1f speedup=%.2fx\n",
+           cpu_tps, gpu_tps, gpu_tps / cpu_tps);
+    PROBE_CHECK(gpu_tps > cpu_tps, "CUDA training did not beat CPU tokens/s");
+
+    wubu_free(&cpu_m);
+    wubu_free(&gpu_m);
+    free(tokens);
+    remove(ckpt);
+
+    if (g_probe_fail == 0) {
+        printf("CUDA_PROBE PASS\n");
+        return 0;
+    }
+    printf("CUDA_PROBE FAIL\n");
+    return 1;
+}

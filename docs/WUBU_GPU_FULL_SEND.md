@@ -498,3 +498,47 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 - `scripts/wubu_gpu_full_send.sh` — venv-aware wrapper.
 - `tests/test_wubu_gpu_orchestrator.py` — end-to-end test suite.
 - `tests/test_wubu_gpu_us_executor.py` — fake-only US executor tests.
+
+## 15. CUDA training wiring (T4 probe)
+
+The first Colab T4 probe (`/home/box/wubu_swarm_ctl/gpu_probe/colab/out`) built
+the kernels but failed at runtime: the build hardcoded `compute_80` PTX (Turing
+T4 is `sm_75`, so PTX is not backward-compatible), kernel launches were not
+checked with `cudaGetLastError()`, the parity/bench suites were still running on
+the CPU backend, `wubu_gpu_run_step` left `grad_norm=0` with an unchanged loss,
+and `remote_bootstrap.sh` never passed `--gpu-backend` — training stayed on the
+CPU while the result JSON said `backend=cuda`.
+
+What changed:
+
+- **Arch detection** (`Makefile`, `scripts/build_wubu_gpu.sh`) queries
+  `nvidia-smi --query-gpu=compute_cap` and emits
+  `-gencode arch=compute_CC,code=sm_CC` plus forward-compatible PTX for the
+  local GPU (default 75 when no GPU is visible). `compute_80` PTX never runs on
+  `sm_75`.
+- **Launch error checks**: every CUDA kernel launch is followed by
+  `cudaGetLastError()` before `cudaDeviceSynchronize()`.
+- **Tests really exercise the device**: `test_wubu_gpu_backend.c` runs the
+  benchmark on CUDA when available and leaves CUDA active so the numerical
+  parity suite and dispatch step run on the device; the parity summary line now
+  prints the backend.
+- **Device-resident trainer** (`src/wubu_gpu_kernels.cu`,
+  `wubu_gpu_trainer_*` ABI in `src/wubu_gpu_backend.h`): parameters,
+  gradients, AdamW moments, activations and the default WuBu Ball-SSM graph
+  (embedding, RMSNorm, causal conv+SiLU, Poincare recurrence, SwiGLU FFN,
+  LM head, cross-entropy, backward, decoupled AdamW) all run on the GPU. Only
+  the token window is staged host->device per step and the loss/grad scalars
+  return device->host; parameters are uploaded once and synced back only for
+  checkpointing. Unsupported configs fail with `-3` and a reason instead of
+  silently running on the CPU.
+- **CLI + bootstrap**: `--gpu-backend cuda` routes `wubu_train()` /
+  `wubu_train_stream()` through the device trainer; `remote_bootstrap.sh`
+  passes `--gpu-backend`, checks the `[WuBu GPU TRAIN] backend=... on_device=yes`
+  line, fails on silent fallback, and records the backend that actually ran in
+  `bootstrap_result.json`.
+- **Probe**: `scripts/wubu_cuda_probe.sh` builds only the probe units at `-O2`
+  (not the full `-O3` `wubu-fast`), verifies primitive parity/bench/dispatch on
+  CUDA, compares CPU vs CUDA loss/params, reloads a CUDA-written `.wubu`
+  checkpoint on the CPU path, and fails unless CUDA beats CPU tokens/s. It
+  prints `CUDA_PROBE PASS` or `CUDA_PROBE FAIL` as its last line.
+- Marker: `tools/gpu_full_send/cuda_train.ok`.

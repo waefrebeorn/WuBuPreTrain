@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wubu_model.h"
+#include "wubu_gpu_backend.h"
 #include "wubu_byte_patch.h"
 #include "wubu_kernels.h"
 #include "wubu_fastpath.h"
@@ -9652,6 +9653,10 @@ int wubu_train(WuBuModel *m,
 {
     if (!m || !train_data || !tcfg ||
         train_len <= wubu_effective_byte_window(&m->cfg) + 1u) return -1;
+    if (wubu_gpu_training_requested()) {
+        return wubu_gpu_train_buffer(m, train_data, train_len, val_data, val_len,
+                                     tcfg, out_stats);
+    }
 
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
@@ -10283,6 +10288,10 @@ int wubu_train_stream(WuBuModel *m,
                            WuBuTrainStats *out_stats)
 {
     if (!m || !stream_in || !tcfg) return -1;
+    if (wubu_gpu_training_requested()) {
+        return wubu_gpu_train_stream(m, stream_in, ring_bytes, val_data, val_len,
+                                     tcfg, out_stats);
+    }
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
         m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S) {

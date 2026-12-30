@@ -7008,6 +7008,11 @@ int main(int argc, char **argv)
                gpu_info.multiprocessor_count,
                gpu_info.probe_library[0] ? gpu_info.probe_library : "-");
         fflush(stdout);
+        /* Route wubu_train()/wubu_train_stream() through the device-resident
+         * trainer; an unsupported config is an error, never a silent CPU run. */
+        if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+            wubu_gpu_set_training_requested(1);
+        }
 
         WuBuConfig gpu_cfg = wubu_preset(scale);
         if (has_c_min_base && c_min_base > 0.0) gpu_cfg.c_min_base = (float)c_min_base;

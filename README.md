@@ -46,8 +46,12 @@ The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools
 Live GPU dispatch still requires a free pool to be authenticated through the
 isolated AetherHub CLI
 (`/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json`; the wheel exposes a
-CLI, not an importable `aetherhub` module). Exact verified commands, build
-fixes, checkpoint round-trip evidence, and honest readiness status:
+CLI, not an importable `aetherhub` module). `--gpu-backend cuda` now runs the
+full default WuBu training step on device (params/grads/AdamW resident; `sm_75`
+T4 build) and fails instead of silently falling back; `scripts/wubu_cuda_probe.sh`
+gates parity, checkpoint interchange and CPU-vs-CUDA tok/s on a real T4. Exact
+verified commands, build fixes, checkpoint round-trip evidence, and honest
+readiness status:
 [`docs/GPU_AND_DORY_READINESS.md`](docs/GPU_AND_DORY_READINESS.md).
 
 ---

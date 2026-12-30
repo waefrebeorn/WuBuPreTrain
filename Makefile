@@ -71,11 +71,16 @@ WUBU_AL_BASELINE_TOKENS           ?= 8
 WUBU_AL_BASELINE_WORKERS          ?= 2
 # GPU backend build mode (auto-detects nvcc/hipcc, cpu fallback); see scripts/build_wubu_gpu.sh.
 WUBU_GPU_MODE                     ?= auto
-# wubu_fast links the CUDA backend + kernels when nvcc is available. Emitting
-# PTX compute_80 (no Cubin) lets the driver JIT it forward onto newer GPUs,
-# e.g. RTX 5050 / sm_120, while remaining runnable on Ampere sm_80 hardware.
-WUBU_GPU_CUDA_ARCH                ?= compute_80
-WUBU_GPU_CUDA_CODE                ?= compute_80
+# wubu_fast links the CUDA backend + kernels when nvcc is available.
+# Detect the local GPU compute capability (e.g. Tesla T4 = 7.5 -> 75) and emit
+# matching SASS plus forward-compatible PTX for that capability. Older PTX
+# (compute_80) cannot run on Turing sm_75, so a hardcoded arch silently fails
+# every kernel launch on a T4. When no GPU is visible we default to 75 (Turing)
+# so the probe binary still runs on a T4; the PTX is JIT'd on newer GPUs.
+WUBU_GPU_CUDA_CC                  ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '. ')
+ifeq ($(strip $(WUBU_GPU_CUDA_CC)),)
+WUBU_GPU_CUDA_CC := 75
+endif
 WUBU_NVCC                         ?= $(shell command -v nvcc 2>/dev/null)
 
 # Tests use fixed /tmp paths, so concurrent runs (even across worktrees) can race
@@ -220,6 +225,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_proc_group.c \
         src/wubu_os_landlock.c \
         src/wubu_gpu_backend.c \
+        src/wubu_gpu_train_loop.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
         src/wubu_flex_train.c \
@@ -376,7 +382,9 @@ $(WUBU_CUDA_BACKEND_OBJ): src/wubu_gpu_backend.c src/wubu_gpu_backend.h
 $(WUBU_CUDA_KERNEL_OBJ): src/wubu_gpu_kernels.cu src/wubu_gpu_backend.h
 	@mkdir -p $(dir $@)
 	$(WUBU_NVCC) -std=c++17 -O3 -DWUBU_USE_CUDA -Iinclude -Isrc \
-	  -arch=$(WUBU_GPU_CUDA_ARCH) -code=$(WUBU_GPU_CUDA_CODE) -c $< -o $@
+	  -gencode arch=compute_$(WUBU_GPU_CUDA_CC),code=sm_$(WUBU_GPU_CUDA_CC) \
+	  -gencode arch=compute_$(WUBU_GPU_CUDA_CC),code=compute_$(WUBU_GPU_CUDA_CC) \
+	  -c $< -o $@
 endif
 
 obj/san/%.o: %.c

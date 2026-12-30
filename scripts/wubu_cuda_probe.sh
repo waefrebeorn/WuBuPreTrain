@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# wubu_cuda_probe.sh -- self-contained CUDA training probe (T4-class GPU).
+#
+# Builds only the pieces needed for the device trainer (never the full
+# `wubu-fast` graph at -O3, which exceeds the Colab 2-vCPU build budget) and
+# checks:
+#   1. primitive kernel parity + dispatch step + bench really run on CUDA
+#   2. the full WuBu default model training step runs on device (weights,
+#      gradients, AdamW moments and activations resident on the GPU)
+#   3. the CUDA loss / parameters match the CPU trainer
+#   4. a CUDA-written checkpoint reloads on the CPU path
+#   5. CUDA training beats CPU tokens/s
+#
+# Exits 0 and prints CUDA_PROBE PASS only if every gate holds; otherwise prints
+# CUDA_PROBE FAIL and exits non-zero.
+set -uo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+fail() {
+  echo "[cuda-probe] ERROR: $*" >&2
+  echo "CUDA_PROBE FAIL"
+  exit 1
+}
+
+if ! command -v nvcc >/dev/null 2>&1; then
+  fail "nvcc not found"
+fi
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+  fail "no NVIDIA GPU device visible"
+fi
+
+JOBS="${WUBU_PROBE_JOBS:-$(nproc 2>/dev/null || echo 2)}"
+if [ "$JOBS" -gt 4 ]; then JOBS=4; fi
+SCALE="${WUBU_PROBE_SCALE:-1}"
+STEPS="${WUBU_PROBE_STEPS:-3}"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/wubu_cuda_probe.XXXXXX")"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+
+echo "[cuda-probe] nvcc=$(command -v nvcc) jobs=$JOBS scale=$SCALE steps=$STEPS"
+nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null \
+  | sed 's/^/[cuda-probe] gpu: /'
+
+# --- 1. Standalone backend parity + dispatch step on CUDA --------------------
+echo "[cuda-probe] building kernel parity harness (CUDA)"
+if ! ./scripts/build_wubu_gpu.sh --mode cuda >"$WORK/kernels.log" 2>&1; then
+  tail -n 40 "$WORK/kernels.log" >&2
+  fail "kernel parity harness failed"
+fi
+grep -E '^\[(parity|bench|dispatch-step)\]' "$WORK/kernels.log" || true
+grep -q '^\[parity\] backend=cuda' "$WORK/kernels.log" \
+  || fail "parity suite did not run on CUDA"
+grep -q '^\[bench\] backend=cuda' "$WORK/kernels.log" \
+  || fail "bench did not run on CUDA"
+grep -q '^\[dispatch-step\] backend=cuda' "$WORK/kernels.log" \
+  || fail "dispatch step did not run on CUDA"
+
+# --- 2. Fast model-level CUDA probe -----------------------------------------
+SRCS=(
+  src/wubu_model.c
+  src/wubu_space.c
+  src/wubu_ball_attn.c
+  src/wubu_opt.c
+  src/wubu_kernels.c
+  src/wubu_hive.c
+  src/wubu_plato_key.c
+  src/wubu_mp2s.c
+  src/wubu_ball_ssm.c
+  src/wubu_sphere_layers.c
+  src/wubu_loxorel.c
+  src/wubu_fastpath.c
+  src/wubu_byte_patch.c
+  src/wubu_tiling.c
+  src/wubu_vision.c
+  src/wubu_riemann_opt.c
+  src/wubu_register.c
+  src/wubu_fastgemm.c
+  src/wubu_ball_linsep.c
+  src/wubu_ball_moe.c
+  src/wubu_physics_scale.c
+  src/wubu_bitball.c
+  src/wubu_json_util.c
+  src/wubu_codec.c
+  src/wubu_omni.c
+  src/wubu_omni_unify.c
+  src/wubu_gpu_train_loop.c
+)
+CFLAGS=(-std=c11 -O2 -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -Wno-unused-result)
+OBJ_DIR="$WORK/obj"
+mkdir -p "$OBJ_DIR"
+
+echo "[cuda-probe] compiling model probe (${#SRCS[@]} C units + CUDA trainer)"
+build_failed=0
+pids=()
+for src in "${SRCS[@]}"; do
+  base="$(basename "$src" .c)"
+  obj="$OBJ_DIR/$base.o"
+  ( gcc "${CFLAGS[@]}" -c "$src" -o "$obj" >"$obj.log" 2>&1 ) &
+  pids+=($!)
+  if [ "${#pids[@]}" -ge "$JOBS" ]; then
+    for pid in "${pids[@]}"; do wait "$pid" || build_failed=1; done
+    pids=()
+  fi
+done
+( gcc "${CFLAGS[@]}" -DWUBU_USE_CUDA -c src/wubu_gpu_backend.c -o "$OBJ_DIR/wubu_gpu_backend.o" >"$OBJ_DIR/wubu_gpu_backend.log" 2>&1 ) &
+pids+=($!)
+( gcc "${CFLAGS[@]}" -c tests/test_wubu_cuda_probe.c -o "$OBJ_DIR/test_wubu_cuda_probe.o" >"$OBJ_DIR/test_wubu_cuda_probe.log" 2>&1 ) &
+pids+=($!)
+if [ -n "${WUBU_GPU_CUDA_CC:-}" ]; then
+  CUDA_CC="$WUBU_GPU_CUDA_CC"
+elif command -v nvidia-smi >/dev/null 2>&1; then
+  CUDA_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '. ')"
+fi
+if [ -z "${CUDA_CC:-}" ]; then CUDA_CC="75"; fi
+( nvcc -std=c++17 -O2 -DWUBU_USE_CUDA -Iinclude -Isrc \
+    -gencode "arch=compute_${CUDA_CC},code=sm_${CUDA_CC}" \
+    -gencode "arch=compute_${CUDA_CC},code=compute_${CUDA_CC}" \
+    -c src/wubu_gpu_kernels.cu -o "$OBJ_DIR/wubu_gpu_kernels.o" \
+    >"$OBJ_DIR/wubu_gpu_kernels.log" 2>&1 ) &
+pids+=($!)
+
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then build_failed=1; fi
+done
+if [ "$build_failed" -ne 0 ]; then
+  for f in "$OBJ_DIR"/*.log; do
+    if [ -s "$f" ]; then echo "--- $f" >&2; tail -n 20 "$f" >&2; fi
+  done
+  fail "probe compile failed"
+fi
+
+echo "[cuda-probe] linking"
+if ! nvcc -std=c++17 -O2 "$OBJ_DIR"/*.o -lm -lpthread -o "$WORK/test_wubu_cuda_probe" \
+    >"$WORK/link.log" 2>&1; then
+  tail -n 40 "$WORK/link.log" >&2
+  fail "probe link failed"
+fi
+
+echo "[cuda-probe] running model probe"
+WUBU_PROBE_SCALE="$SCALE" WUBU_PROBE_STEPS="$STEPS" \
+  "$WORK/test_wubu_cuda_probe" 2>&1 | tee "$WORK/probe.log"
+probe_rc=${PIPESTATUS[0]}
+if [ "$probe_rc" -ne 0 ]; then
+  fail "model probe exited $probe_rc"
+fi
+if ! tail -n 1 "$WORK/probe.log" | grep -q '^CUDA_PROBE PASS$'; then
+  fail "model probe did not report CUDA_PROBE PASS"
+fi
+
+echo "CUDA_PROBE PASS"
+exit 0
