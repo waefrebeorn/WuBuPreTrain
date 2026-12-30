@@ -138,12 +138,29 @@ reloads and trains on CPU or CUDA:
 ```bash
 ./wubu_fast --nest-into RECEIVER --nest-from DONOR [--nest-from DONOR2] \
     --nest-anchors TRAIN.txt --save OUT.wubu \
-    [--nest-match-cka F] [--nest-max-anchors N] [--nest-dry-run]
+    [--nest-match-cka F] [--nest-max-anchors N] [--nest-wake SCALE] \
+    [--nest-allow-partial-attn] [--nest-dry-run]
 ./wubu_fast --nest-merge-selftest
 
 python3 scripts/wubu_universal_merge.py --receiver R --donor D [--donor D2] \
-    --anchors TRAIN.txt [--val V] [--val V2] --out O [--gpu]
+    --anchors TRAIN.txt [--val V] [--val V2] --out O [--gpu] \
+    [--wake-scale SCALE] [--allow-partial-attn]
 ```
+
+`--nest-wake SCALE` is the opt-in donor activation path: instead of zeroing the
+inserted shell's output projections (`w_down`, `w_out`, `w_o`, `delta_wo`), the
+transferred/fused projections are kept and scaled by `SCALE` (a small gain,
+calibrated on a held-out slice of the training anchors, never on validation).
+`wake_scale == 0` (the default) keeps the function-preserving dormant insert
+that Gate FA checks (`logits_delta <= 1e-4`); a woken merge reports the measured
+`logits_delta` and `preserved=0` honestly.
+
+`--nest-allow-partial-attn` lets a donor shell that carries a windowed attention
+block be nested into a receiver whose layer layout has no attention block. The
+attention tensors cannot be laid out in the receiver and are skipped; the count
+is reported as `attn_skipped=`. Without the flag the merge stays fail-closed
+(the attention-presence mismatch is an error). Attention head-count mismatch
+always fails closed.
 
 `scripts/wubu_universal_merge.py` serves both callers: this `--receiver/--donor/--anchors` nest CLI, and the fail-closed `merge()` / `shape_mapping_reasons()` API used by peer sync and the outer optimizer (`docs/PEER_SYNC.md`).
 
@@ -151,8 +168,12 @@ The wrapper reports receiver / donor / merged per-domain held-out BPC.
 `scripts/wubu_nest_bench.sh` is the full RTX 5050 experiment for the real pair
 (`wubu_gpu_base50k.wubu` + `mine.wubu` in WuBuHermes' live directory): it runs
 the nest merge, per-domain BPC on both validation corpora, a token-matched
-control (same tokens/seed fine-tune of receiver vs. nested checkpoint), and the
-efficiency Pareto comparison via `scripts/wubu_efficiency_pareto.py`.
+control (`--resume` fine-tune of receiver vs. nested checkpoint; `--load` would
+train from scratch and make the control meaningless), the efficiency Pareto
+comparison, and a strict acceptance gate
+(`merged_trained` must beat the control by `ACCEPT_MARGIN = 0.02` BPC on a
+donor-stronger domain and regress no domain by more than the margin; the script
+exits 3 on REJECT).
 
 ## 7. Gate FA (no loosening)
 
@@ -180,6 +201,27 @@ efficiency Pareto comparison via `scripts/wubu_efficiency_pareto.py`.
 - The merged shells start **dormant** (zero residual projections). This is the
   function-preserving insert; the merged model only uses a new shell after
   further training turns its projections on. It is not a zero-shot accuracy win.
+- **Measured real pair** (`wubu_gpu_base50k.wubu` receiver + `mine.wubu` donor,
+  anchors = Hermes `wubu_train.txt`, token-matched `--resume` fine-tune
+  200 steps x batch 16 x 128 tok, seed 1, `--eval-stride 1`, `--wake-scale 0.1`):
+
+  | checkpoint | hermes `wubu_val.txt` | `wubu-live/data/wubu_val.txt` | `val_fineweb_edu.txt` |
+  |---|---|---|---|
+  | receiver | 0.6763 | 5.6740 | 4.4663 |
+  | donor | 2.8665 | 1.9809 | 2.3617 |
+  | merged, dormant (wake 0) | 0.6763 | 5.6740 | 4.4663 |
+  | merged, wake 0.1 (zero-shot) | 0.6763 | 5.6648 | 4.4567 |
+  | token-matched control | 0.6643 | 5.6735 | 4.4834 |
+  | merged wake 0.1 + matched train | 0.6637 | 5.6725 | 4.4843 |
+
+  The dormancy makes the zero-shot merge exactly equal to the receiver. Waking
+  the fused donor shell moves the donor-stronger domains by ~0.009 BPC
+  zero-shot, and the matched fine-tune erases even that (best delta -0.0010
+  BPC); the strict acceptance gate therefore REJECTS transfer. This pair is
+  also a partial transfer: the donor's windowed attention cannot be laid out in
+  the attention-less receiver (`attn_skipped=4`) and the donor's DeltaNet memory
+  is not transferable at all, which is the honest limit of the nesting path for
+  these two checkpoints.
 - Quality is only a claim after the token-matched control in
   `scripts/wubu_nest_bench.sh` is run on the RTX 5050; this host does not run
   long training, so no BPC win is claimed here.

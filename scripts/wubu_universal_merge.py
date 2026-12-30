@@ -751,13 +751,14 @@ def run(cmd: list[str], timeout: float | None = None) -> tuple[int, str]:
 
 
 MERGE_RE = {
-    "new_shells": re.compile(r"novel=(\d+)\s+fused=(\d+)\s+skipped=(\d+)"),
+    "new_shells": re.compile(
+        r"novel=(\d+)\s+fused=(\d+)\s+skipped=(\d+)(?:\s+attn_skipped=(\d+))?"),
     "isometry": re.compile(
         r"isometry: bn2=([0-9.eE+-]+) conf=([0-9.eE+-]+) "
         r"dist=([0-9.eE+-]+) scale=([0-9.eE+-]+) ok=(\d)"),
     "insert": re.compile(
         r"insert: logits_delta=([0-9.eE+-]+) preserved=(\d) "
-        r"gradient_err=([0-9.eE+-]+)"),
+        r"gradient_err=([0-9.eE+-]+)(?: wake_scale=([0-9.eE+-]+))?"),
     "efficiency": re.compile(
         r"efficiency: params (\d+) -> (\d+) \| max_bn2 ([0-9.eE+-]+) -> ([0-9.eE+-]+)"),
     "shells": re.compile(r"shells: layers (\d+) -> (\d+)"),
@@ -777,6 +778,7 @@ def parse_merge(stdout: str) -> dict:
         out["novel_shells"] = int(m.group(1))
         out["fused_shells"] = int(m.group(2))
         out["skipped_shells"] = int(m.group(3))
+        out["skipped_attn_shells"] = int(m.group(4)) if m.group(4) else 0
         out["new_shells"] = out["novel_shells"] + out["fused_shells"]
     m = MERGE_RE["isometry"].search(stdout)
     if m:
@@ -793,6 +795,7 @@ def parse_merge(stdout: str) -> dict:
             "logits_max_abs_delta": float(m.group(1)),
             "function_preserved": bool(int(m.group(2))),
             "gradient_max_abs_err": float(m.group(3)),
+            "wake_scale": float(m.group(4)) if m.group(4) else 0.0,
         }
     m = MERGE_RE["efficiency"].search(stdout)
     if m:
@@ -833,6 +836,12 @@ def main() -> int:
     ap.add_argument("--eval-stride", type=int, default=1)
     ap.add_argument("--match-cka", type=float, default=None)
     ap.add_argument("--max-anchors", type=int, default=None)
+    ap.add_argument("--wake-scale", type=float, default=0.0,
+                    help="activate inserted donor shells with this output gain "
+                         "(0 = dormant function-preserving insert)")
+    ap.add_argument("--allow-partial-attn", action="store_true",
+                    help="allow donor shells with attention into an attention-less "
+                         "receiver; skipped attention blocks are counted, not hidden")
     ap.add_argument("--skip-eval", action="store_true")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
@@ -854,6 +863,10 @@ def main() -> int:
         cmd += ["--nest-match-cka", str(args.match_cka)]
     if args.max_anchors is not None:
         cmd += ["--nest-max-anchors", str(args.max_anchors)]
+    if args.wake_scale and args.wake_scale > 0.0:
+        cmd += ["--nest-wake", f"{args.wake_scale:g}"]
+    if args.allow_partial_attn:
+        cmd += ["--nest-allow-partial-attn"]
 
     rc, merge_out = run(cmd)
     sys.stdout.write(merge_out)
@@ -867,6 +880,7 @@ def main() -> int:
         "anchors": args.anchors,
         "out": args.out,
         "gpu_requested": bool(args.gpu),
+        "wake_scale": float(args.wake_scale),
         "merge": parse_merge(merge_out),
         "bpc": {},
     }
