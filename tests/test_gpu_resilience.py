@@ -386,6 +386,21 @@ class QuotaTests(unittest.TestCase):
         with self.assertRaises(MultiAccountError):
             self.ledger.register_account("kaggle_dual_t4", "another-account")
 
+    def test_cancel_session_start_refunds_without_cooldown(self) -> None:
+        self.ledger.record_session_start("kaggle_dual_t4", now=0.0)
+        entry = self.ledger.entries["kaggle_dual_t4"]
+        self.assertEqual(entry.sessions_used, 1)
+        self.assertIsNotNone(entry.active_started_at)
+        self.ledger.cancel_session_start("kaggle_dual_t4", now=0.0)
+        self.assertEqual(entry.sessions_used, 0)
+        self.assertIsNone(entry.active_started_at)
+        self.assertIsNone(entry.last_release_at)
+        self.assertEqual(entry.gpu_seconds_used, 0.0)
+        self.assertTrue(self.ledger.can_start("kaggle_dual_t4", now=0.0))
+        # Never goes negative.
+        self.ledger.cancel_session_start("kaggle_dual_t4", now=0.0)
+        self.assertEqual(entry.sessions_used, 0)
+
     def test_staggered_providers_have_distinct_phases(self) -> None:
         scheduler = StaggeredScheduler(self.providers, self.clock)
         scheduler.set_origin(0.0)
@@ -507,6 +522,50 @@ class RelaunchTests(unittest.TestCase):
         self.manager.confirm_handback("colab_t4")
         self.assertFalse(self.manager.on_cpu_fallback)
         self.assertIsNone(self.manager.plan_handback(["kaggle_dual_t4"]))
+
+    def test_capacity_wait_defers_without_failure_budget(self) -> None:
+        delay = self.manager.on_capacity_wait("kaggle_dual_t4", now=0.0, delay_sec=30.0)
+        self.assertEqual(delay, 30.0)
+        self.assertEqual(self.manager.attempts["kaggle_dual_t4"], 0)
+        self.assertEqual(self.manager.breaker("kaggle_dual_t4").failures, 0)
+        self.assertEqual(self.manager.breaker("kaggle_dual_t4").state(), "closed")
+        waiting = self.manager.plan_relaunch(["kaggle_dual_t4"], now=1.0)
+        self.assertEqual(waiting.provider, "kaggle_dual_t4")
+        self.assertEqual(waiting.reason, "capacity_wait")
+        self.assertFalse(self.manager.on_cpu_fallback)
+        self.assertAlmostEqual(waiting.delay_sec, 29.0)
+        # A ready peer still launches immediately while the blocked one waits.
+        peer = self.manager.plan_relaunch(["kaggle_dual_t4", "colab_t4"], now=1.0)
+        self.assertEqual(peer.provider, "colab_t4")
+        self.assertEqual(peer.reason, "relaunch_provider")
+        # With both providers blocked, the planner yields capacity_wait, not CPU.
+        self.manager.on_capacity_wait("colab_t4", now=1.0, delay_sec=5.0)
+        both = self.manager.plan_relaunch(["kaggle_dual_t4", "colab_t4"], now=1.0)
+        self.assertEqual(both.reason, "capacity_wait")
+        self.assertFalse(self.manager.on_cpu_fallback)
+        self.assertEqual(self.manager.plan_relaunch([], now=1.0).reason, "cpu_fallback")
+        ready = self.manager.plan_relaunch(["kaggle_dual_t4"], now=30.0)
+        self.assertEqual(ready.provider, "kaggle_dual_t4")
+        self.assertEqual(ready.reason, "relaunch_provider")
+        self.assertNotIn("kaggle_dual_t4", self.manager.capacity_retry_at)
+
+    def test_capacity_wait_releases_half_open_probe_and_clears_fallback(self) -> None:
+        for _ in range(3):
+            self.manager.on_provider_failure("kaggle_dual_t4", now=0.0)
+        self.clock.advance(101.0)
+        breaker = self.manager.breaker("kaggle_dual_t4")
+        self.assertEqual(breaker.state(), "half_open")
+        probe = self.manager.plan_relaunch(["kaggle_dual_t4"], now=101.0)
+        self.assertEqual(probe.reason, "relaunch_provider")
+        self.manager.on_capacity_wait("kaggle_dual_t4", now=101.0, delay_sec=5.0)
+        self.assertIsNone(breaker.probe_started_at)
+        self.assertEqual(breaker.state(), "half_open")
+        again = self.manager.plan_relaunch(["kaggle_dual_t4"], now=101.0)
+        self.assertEqual(again.reason, "capacity_wait")
+        # A successful launch on GPU clears a stale CPU fallback flag.
+        self.manager.on_cpu_fallback = True
+        self.manager.clear_cpu_fallback()
+        self.assertFalse(self.manager.on_cpu_fallback)
 
 
 class AssignmentTests(unittest.TestCase):

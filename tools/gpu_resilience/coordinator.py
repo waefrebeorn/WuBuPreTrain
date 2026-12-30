@@ -378,6 +378,11 @@ class ResilienceCoordinator:
         if self.lease is not None:
             self.persist(now=now)
 
+    def cancel_session_start(self, provider: str, now: float | None = None) -> None:
+        self.quota.cancel_session_start(provider, now=now)
+        if self.lease is not None:
+            self.persist(now=now)
+
     def record_session_end(self, provider: str, now: float | None = None) -> float:
         seconds = self.quota.record_session_end(provider, now=now)
         if self.lease is not None:

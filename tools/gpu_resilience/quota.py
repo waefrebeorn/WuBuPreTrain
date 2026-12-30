@@ -183,6 +183,19 @@ class QuotaLedger:
         entry.sessions_used += 1
         entry.active_started_at = when
 
+    def cancel_session_start(self, provider: str, now: float | None = None) -> None:
+        """Undo a start reservation that never became a running session.
+
+        A launch that fails on temporary provider capacity must not consume a
+        session slot or start a cooldown, so the reserved slot is returned and
+        no GPU seconds are charged.
+        """
+        when = self.clock.now() if now is None else float(now)
+        entry = self._entry(provider, when)
+        if entry.sessions_used > 0:
+            entry.sessions_used -= 1
+        entry.active_started_at = None
+
     def record_session_end(
         self,
         provider: str,

@@ -58,12 +58,12 @@ def _summary(path, **_kwargs):
     }
 
 
-def _config(state_dir: Path) -> ResilienceConfig:
+def _config(state_dir: Path, *, max_sessions: int = 100) -> ResilienceConfig:
     base = ResilienceConfig()
     providers = (
         ProviderQuota(
             provider="kaggle_dual_t4",
-            max_sessions=100,
+            max_sessions=max_sessions,
             max_gpu_hours=1000.0,
             window_sec=base.provider("kaggle_dual_t4").window_sec,
             cooldown_sec=0.0,
@@ -72,7 +72,7 @@ def _config(state_dir: Path) -> ResilienceConfig:
         ),
         ProviderQuota(
             provider="colab_t4",
-            max_sessions=100,
+            max_sessions=max_sessions,
             max_gpu_hours=1000.0,
             window_sec=base.provider("colab_t4").window_sec,
             cooldown_sec=0.0,
@@ -108,6 +108,7 @@ def _config(state_dir: Path) -> ResilienceConfig:
         backoff_base_sec=0.0,
         backoff_max_sec=0.0,
         backoff_jitter=0.0,
+        capacity_retry_sec=30.0,
         breaker_failure_threshold=50,
         breaker_open_sec=0.0,
     )
@@ -123,6 +124,7 @@ class FakeBackend:
         self.launches = 0
         self.released = 0
         self.available_now = True
+        self.launch_error: Exception | None = None
         self.collect_result = {
             "checkpoint_bytes": None,
             "sitrep": {},
@@ -137,6 +139,8 @@ class FakeBackend:
                resume_bytes, now):
         self.launches += 1
         self.calls.append(("launch", node.provider))
+        if self.launch_error is not None:
+            raise self.launch_error
         return SessionHandle(
             provider=node.provider,
             node_id=node.node_id,
@@ -467,6 +471,134 @@ class RemoteRecoveryTests(unittest.TestCase):
             self.assertFalse(launch["launched"])
             self.assertEqual(launch["reason"], "hold_after_failures")
             self.assertEqual(backend.launches, launches_before)
+
+    def test_capacity_errors_wait_without_failure_and_return_to_gpu(self) -> None:
+        cases = (
+            (
+                "kaggle_dual_t4",
+                "kaggle",
+                RuntimeError(
+                    "RemoteRunError: kaggle kernels push failed: Kernel push "
+                    "error: Maximum batch GPU session count of 2 reached."
+                ),
+            ),
+            (
+                "colab_t4",
+                "colab",
+                RuntimeError(
+                    'ExecutorError: colab helper failed (2): {"ok": false, '
+                    '"error": "TooManyAssignmentsError: Failed to issue request '
+                    'POST https://colab.research.google.com/tun/m/assign: '
+                    'Precondition Failed"}'
+                ),
+            ),
+        )
+        for provider, node_id, error in cases:
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_dir = root / "state"
+                state_dir.mkdir()
+                clock = FakeClock(0.0)
+                backend = FakeBackend()
+                backend.launch_error = error
+                node = DesiredNode(
+                    node_id=node_id, provider=provider, shard="shard-0"
+                )
+                supervisor = ClusterSupervisor(
+                    root,
+                    state_dir,
+                    backends=backend,
+                    clock=clock,
+                    config=_config(state_dir, max_sessions=1),
+                    desired=(node,),
+                    live=True,
+                )
+                first = supervisor.tick()
+                launch = first["nodes"][0]["launch"]
+                self.assertEqual(launch["reason"], "capacity_wait")
+                self.assertEqual(launch["delay_sec"], 30.0)
+                self.assertFalse((state_dir / "cluster" / "HOLD").is_file())
+                self.assertEqual(backend.launches, 1)
+                entry = supervisor.coordinator.quota.entries[provider]
+                self.assertEqual(entry.sessions_used, 0)
+                self.assertIsNone(entry.active_started_at)
+                self.assertTrue(
+                    supervisor.coordinator.quota.can_start(provider, now=0.0)
+                )
+                self.assertEqual(
+                    supervisor.coordinator.relaunch.attempts[provider], 0
+                )
+                self.assertEqual(
+                    supervisor.coordinator.relaunch.breaker(provider).state(),
+                    "closed",
+                )
+                self.assertEqual(
+                    self._last_outcome(state_dir)["outcome"], "capacity_wait"
+                )
+                record = self._last_outcome(state_dir)
+                self.assertTrue(record["temporary"])
+                self.assertFalse(record["held"])
+                self.assertEqual(record["consecutive_failures"], 0)
+
+                # Capacity still blocked inside the delay: no new launch attempt.
+                clock.advance(10.0)
+                still = supervisor.tick()
+                self.assertEqual(
+                    still["nodes"][0]["launch"]["reason"], "capacity_wait"
+                )
+                self.assertEqual(backend.launches, 1)
+
+                # Capacity frees up: the GPU returns without any failure budget.
+                backend.launch_error = None
+                supervisor.coordinator.relaunch.on_cpu_fallback = True
+                clock.advance(25.0)
+                recovered = supervisor.tick()
+                launch = recovered["nodes"][0]["launch"]
+                self.assertTrue(launch["launched"])
+                self.assertEqual(backend.launches, 2)
+                self.assertFalse(supervisor.coordinator.relaunch.on_cpu_fallback)
+                self.assertFalse((state_dir / "cluster" / "HOLD").is_file())
+                self.assertEqual(entry.sessions_used, 1)
+
+    def test_permanent_launch_errors_still_count_and_hold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            clock = FakeClock(0.0)
+            backend = FakeBackend()
+            backend.launch_error = RuntimeError("AuthError: invalid kaggle token")
+            supervisor = ClusterSupervisor(
+                root,
+                state_dir,
+                backends=backend,
+                clock=clock,
+                config=_config(state_dir),
+                desired=_single_node(),
+                live=True,
+            )
+            for _ in range(3):
+                report = supervisor.tick()
+                self.assertEqual(
+                    report["nodes"][0]["launch"]["reason"], "launch_failed"
+                )
+                clock.advance(5.0)
+            self.assertTrue((state_dir / "cluster" / "HOLD").is_file())
+            self.assertEqual(
+                supervisor._training_state["consecutive_failures"], 3
+            )
+            self.assertEqual(
+                supervisor.coordinator.relaunch.attempts["kaggle_dual_t4"], 3
+            )
+
+    @staticmethod
+    def _last_outcome(state_dir: Path) -> dict:
+        lines = (
+            (state_dir / "cluster" / "outcomes.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        return json.loads(lines[-1])
 
     def test_three_consecutive_failures_hold_relaunches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

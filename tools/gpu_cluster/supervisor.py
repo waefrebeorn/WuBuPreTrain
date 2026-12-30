@@ -161,6 +161,23 @@ class CheckpointCorruption(SupervisorError):
     """A fetched remote checkpoint failed integrity or schema checks."""
 
 
+CAPACITY_ERROR_MARKERS = (
+    "maximum batch gpu session count",
+    "toomanyassignmentserror",
+    "too many assignments",
+)
+
+
+def is_capacity_error(detail: str) -> bool:
+    """True when a launch failed because the free provider is temporarily full.
+
+    These are admission-control refusals (GPU slot concurrency reached), not
+    permanent errors: they must wait and retry without spending failure budget.
+    """
+    text = str(detail).lower()
+    return any(marker in text for marker in CAPACITY_ERROR_MARKERS)
+
+
 @dataclass(frozen=True)
 class DesiredNode:
     """One desired GPU node: provider, shard and single account."""
@@ -2148,7 +2165,7 @@ class ClusterSupervisor:
         if decision.delay_sec > 0.0:
             return {
                 "launched": False,
-                "reason": "backoff",
+                "reason": decision.reason,
                 "delay_sec": decision.delay_sec,
             }
         remaining = self.coordinator.quota.remaining(node.provider, now=now)
@@ -2235,12 +2252,43 @@ class ClusterSupervisor:
             )
         except Exception as exc:  # noqa: BLE001 - record failure and back off
             self.clear_handle(node.provider)
+            detail = f"{type(exc).__name__}: {exc}"
+            if is_capacity_error(detail):
+                # The provider refused admission (slot concurrency limit).
+                # Refund the reserved slot, wait, and leave the breaker and
+                # failure counter untouched so this never creates a HOLD.
+                try:
+                    self.coordinator.cancel_session_start(node.provider, now=now)
+                except Exception:  # noqa: BLE001 - quota refund is best effort
+                    pass
+                delay = self.coordinator.relaunch.on_capacity_wait(
+                    node.provider, now=now
+                )
+                self._record_outcome(
+                    node.provider,
+                    {
+                        "outcome": "capacity_wait",
+                        "temporary": True,
+                        "failure_reason": detail[:400],
+                        "delay_sec": delay,
+                        "consecutive_failures": int(
+                            self._training_state.get("consecutive_failures", 0)
+                        ),
+                        "held": self._hold_reason() is not None,
+                        "at": now,
+                    },
+                )
+                return {
+                    "launched": False,
+                    "reason": "capacity_wait",
+                    "delay_sec": delay,
+                    "detail": detail,
+                }
             try:
                 self._record_session_end(node.provider, now=now, gpu_seconds=0.0)
             except Exception:  # noqa: BLE001
                 pass
             self.coordinator.relaunch.on_provider_failure(node.provider, now=now)
-            detail = f"{type(exc).__name__}: {exc}"
             attempts = self._register_failure(node.provider, "launch_failed")
             self._record_outcome(
                 node.provider,
@@ -2260,6 +2308,7 @@ class ClusterSupervisor:
                 "held": self._hold_reason() is not None,
             }
         self.save_handle(launched)
+        self.coordinator.relaunch.clear_cpu_fallback()
         entry = launched.public_dict()
         result.launched.append(entry)
         return {"launched": True, "session": entry}
