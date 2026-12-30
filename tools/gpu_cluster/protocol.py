@@ -174,6 +174,7 @@ class TrainingSpec:
     n_heads: int = 2
     ctx_len: int = 32
     d_ff: int = 64
+    checkpoint_every_steps: int = 0
     extra_args: list[str] = field(default_factory=list)
 
     def geometry_args(self) -> list[str]:

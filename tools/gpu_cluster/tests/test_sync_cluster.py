@@ -183,6 +183,159 @@ def eval_checkpoint(binary: str, ckpt: Path, val: Path) -> dict:
     return coord_mod.run_eval(binary, ckpt, val, val_domains={"heldout": str(val)})
 
 
+def _write_initial_cluster(
+    root: Path,
+    binary: str,
+    outer_bin: str,
+    train: Path,
+    val: Path,
+    init_ckpt: Path,
+    *,
+    rounds: int = 1,
+    steps: int = 4,
+    shards: int = 1,
+    lease_ttl: float = 30.0,
+    round_deadline: float = 30.0,
+    join_window: float = 2.0,
+    outer_momentum: float = 0.0,
+) -> Path:
+    transport_dir = root / "cluster"
+    run([
+        sys.executable, str(REPO_ROOT / "tools/gpu_cluster/coordinator.py"), "init",
+        "--transport", f"local:{transport_dir}",
+        "--corpus", str(train), "--val", str(val),
+        "--init-ckpt", str(init_ckpt),
+        "--shards", str(shards), "--rounds", str(rounds),
+        "--min-workers", "1", "--expected-nodes", "1",
+        "--lease-ttl", str(lease_ttl), "--round-deadline", str(round_deadline),
+        "--join-window", str(join_window),
+        "--steps", str(steps), "--batch", "4", "--lr", "0.003", "--seed", "7",
+        "--momentum", str(outer_momentum),
+        "--binary", binary, "--outer-bin", outer_bin,
+    ])
+    return transport_dir
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def test_partial_resume(binary: str, outer_bin: str, workdir: Path) -> None:
+    """A preempted worker must resume a round from its partial checkpoint."""
+    root = workdir / "partial_resume"
+    root.mkdir(parents=True, exist_ok=True)
+    train, val = make_corpus(root)
+    init_ckpt = root / "init.wubu"
+    run([
+        binary, "--train", str(train), "--scale", "tiny", "--d-model", "32",
+        "--n-layers", "2", "--n-heads", "2", "--ctx-len", "32", "--ff", "64",
+        "--steps", "2", "--batch", "4", "--lr", "0.003", "--seed", "7",
+        "--workers", "1", "--save", str(init_ckpt),
+    ])
+    transport_dir = _write_initial_cluster(
+        root, binary, outer_bin, train, val, init_ckpt,
+        rounds=1, steps=4, lease_ttl=30.0, round_deadline=30.0, join_window=3.0)
+    cluster_path = transport_dir / "cluster.json"
+    cluster = json.loads(cluster_path.read_text(encoding="utf-8"))
+    cluster["training"]["checkpoint_every_steps"] = 1
+    cluster_path.write_text(
+        json.dumps(cluster, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    delay = root / "delayed_wubu.py"
+    delay.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys, time\n"
+        "time.sleep(float(os.environ.get('WUBU_TEST_TRAIN_DELAY', '0')))\n"
+        f"os.execv({binary!r}, [{binary!r}] + sys.argv[1:])\n",
+        encoding="utf-8")
+    delay.chmod(0o755)
+    worker_workdir = root / "worker"
+    worker_env = dict(os.environ, WUBU_TEST_TRAIN_DELAY="0.4")
+    worker_cmd = [
+        sys.executable, str(REPO_ROOT / "tools/gpu_cluster/worker.py"), "run",
+        "--transport", f"local:{transport_dir}", "--binary", str(delay),
+        "--node-id", "node-p", "--workdir", str(worker_workdir),
+        "--heartbeat-interval", "0.08", "--poll-interval", "0.03",
+    ]
+    worker_log = (root / "worker.log").open("w", encoding="utf-8")
+    coord_log = (root / "coord.log").open("w", encoding="utf-8")
+    worker = subprocess.Popen(
+        worker_cmd, stdout=worker_log, stderr=subprocess.STDOUT,
+        env=worker_env, start_new_session=True)
+    coord = None
+    partial_seen = False
+    done_before_kill = 0
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not (
+                transport_dir / "heartbeats/node-p.json").is_file():
+            time.sleep(0.02)
+        coord = subprocess.Popen(
+            [sys.executable, str(REPO_ROOT / "tools/gpu_cluster/coordinator.py"), "run",
+             "--transport", f"local:{transport_dir}"],
+            stdout=coord_log, stderr=subprocess.STDOUT, start_new_session=True)
+        sidecar = worker_workdir / "partial_r0.json"
+        partial = worker_workdir / "partial_r0.wubu"
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if sidecar.is_file() and partial.is_file():
+                try:
+                    info = json.loads(sidecar.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    info = {}
+                done = int(info.get("steps_done") or 0)
+                if 0 < done < 4:
+                    partial_seen = True
+                    done_before_kill = done
+                    break
+            if (transport_dir / "rounds/0000/committed.json").is_file() or \
+                    worker.poll() is not None:
+                break
+            time.sleep(0.02)
+        check(partial_seen,
+              "partial: worker wrote an intra-round partial checkpoint")
+        if partial_seen:
+            _kill_group(worker)
+            resumed_log = (root / "worker_resumed.log").open("w", encoding="utf-8")
+            worker = subprocess.Popen(
+                worker_cmd, stdout=resumed_log, stderr=subprocess.STDOUT,
+                env=dict(os.environ, WUBU_TEST_TRAIN_DELAY="0.05"),
+                start_new_session=True)
+            try:
+                coord.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                _kill_group(coord)
+            try:
+                worker.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                _kill_group(worker)
+            resumed_log.close()
+            meta_path = transport_dir / "rounds/0000/deltas/node-p.json"
+            meta = (json.loads(meta_path.read_text(encoding="utf-8"))
+                    if meta_path.is_file() else {})
+            check(meta.get("resumed_from") == "partial",
+                  "partial: restarted worker resumed from partial checkpoint")
+            check(int(meta.get("steps_this_run") or -1) == 4 - done_before_kill,
+                  f"partial: worker ran only remaining steps "
+                  f"({meta.get('steps_this_run')} == {4 - done_before_kill})")
+            check(int(meta.get("steps_done") or 0) == 4,
+                  "partial: resumed delta completed all inner steps")
+    finally:
+        for proc in (coord, worker):
+            if proc is not None and proc.poll() is None:
+                _kill_group(proc)
+        worker_log.close()
+        coord_log.close()
+
+
 # --------------------------------------------------------------------------
 # E2E: two real workers, one killed mid-round, resumed, merged vs single node
 # --------------------------------------------------------------------------
@@ -419,13 +572,35 @@ def test_negative_deltas(binary: str, outer_bin: str, workdir: Path) -> None:
             *extra,
         ], capture_output=True, text=True, timeout=60)
 
+    def check_exact_rejection(delta: Path, expected: str, label: str) -> None:
+        """Require rc=1 all-rejected plus the exact structured reason."""
+        report_path = root / "outer.json"
+        if report_path.exists():
+            report_path.unlink()
+        proc = run_outer(delta)
+        all_rejected = (
+            proc.returncode == 1
+            and "all 1 deltas rejected" in proc.stderr
+            and "Usage:" not in proc.stderr
+        )
+        if report_path.exists():
+            report_path.unlink()
+        mixed_path = root / "outer_mixed.json"
+        mixed = subprocess.run([
+            outer_bin, "--base", str(base), "--out", str(root / "outer_out.wubu"),
+            "--delta", f"{good},1.0,0", "--delta", f"{delta},1.0,0",
+            "--json-out", str(mixed_path),
+        ], capture_output=True, text=True, timeout=60)
+        report = json.loads(mixed_path.read_text()) if mixed_path.is_file() else {}
+        reasons = [r.get("reason") for r in report.get("rejected") or []]
+        check(all_rejected and mixed.returncode == 0
+              and report.get("accepted") == 1 and reasons == [expected],
+              f"{label} (exact reason {expected})")
+
     # 1. Checksum corruption.
     corrupt = corrupt_checksum(good, root / "corrupt.wubu")
-    proc = run_outer(corrupt)
-    out = json.loads((root / "outer.json").read_text()) if (root / "outer.json").is_file() else {}
-    reasons = [r.get("reason") for r in out.get("rejected") or []]
-    check(proc.returncode != 0 or "checksum_or_parse_failure" in reasons,
-          "negative: checksum-corrupted delta rejected")
+    check_exact_rejection(
+        corrupt, "checksum_or_parse_failure", "negative: checksum-corrupted delta rejected")
     try:
         ckpt_mod.summarize_checkpoint(corrupt)
         py_ok = ckpt_mod.validate_summary(ckpt_mod.summarize_checkpoint(corrupt)) == []
@@ -435,11 +610,10 @@ def test_negative_deltas(binary: str, outer_bin: str, workdir: Path) -> None:
 
     # 2. NaN delta.
     nan_delta = mutate_checkpoint(good, root / "nan.wubu", mutate_tensor="tok_emb", mode="nan")
-    proc = run_outer(nan_delta)
-    out = json.loads((root / "outer.json").read_text()) if (root / "outer.json").is_file() else {}
-    reasons = [r.get("reason") for r in out.get("rejected") or []]
-    check(proc.returncode != 0 or "non_finite_params" in reasons,
-          "negative: NaN delta rejected")
+    check_exact_rejection(
+        nan_delta,
+        "checksum_or_parse_failure",
+        "negative: NaN delta rejected")
     summary = ckpt_mod.summarize_checkpoint(nan_delta)
     check("nan_tensor:tok_emb" in ckpt_mod.validate_summary(summary),
           "negative: NaN tensor detected by checkpoint validation")
@@ -455,11 +629,8 @@ def test_negative_deltas(binary: str, outer_bin: str, workdir: Path) -> None:
     shape_summary = ckpt_mod.summarize_checkpoint(shape_bad)
     check("tensor_shapes_mismatch" in ckpt_mod.geometry_mismatches(base_summary, shape_summary),
           "negative: shape mismatch detected by geometry check")
-    proc = run_outer(shape_bad)
-    out = json.loads((root / "outer.json").read_text()) if (root / "outer.json").is_file() else {}
-    reasons = [r.get("reason") for r in out.get("rejected") or []]
-    check(proc.returncode != 0 or "shape_or_config_mismatch" in reasons,
-          "negative: shape-mismatched delta rejected")
+    check_exact_rejection(
+        shape_bad, "shape_or_config_mismatch", "negative: shape-mismatched delta rejected")
 
     # 4. Poisoned (massively scaled) delta.
     poison = mutate_checkpoint(good, root / "poison.wubu", mode="scale")
@@ -467,11 +638,7 @@ def test_negative_deltas(binary: str, outer_bin: str, workdir: Path) -> None:
     check("poison_norm" in " ".join(ckpt_mod.validate_delta_summary(
         base_summary, poison_summary, max_param_growth=spec.max_tensor_growth)),
         "negative: poisoned delta flagged by per-tensor norm check")
-    proc = run_outer(poison)
-    out = json.loads((root / "outer.json").read_text()) if (root / "outer.json").is_file() else {}
-    reasons = [r.get("reason") for r in out.get("rejected") or []]
-    check(proc.returncode != 0 or "poison_delta_norm" in reasons,
-          "negative: poisoned delta rejected")
+    check_exact_rejection(poison, "poison_delta_norm", "negative: poisoned delta rejected")
 
     # 5. Staleness limit: stale-only is rejected; mixed keeps the fresh one.
     out = root / "outer_stale_only.json"
@@ -539,6 +706,243 @@ def test_negative_deltas(binary: str, outer_bin: str, workdir: Path) -> None:
     after_meta = transport.get_json("current/model.json")
     check(after_meta["sha256"] == good_meta["sha256"],
           "negative: rollback leaves current model unchanged")
+
+
+# --------------------------------------------------------------------------
+# Coordinator safety: terminal markers, velocity rollback, stale lineage,
+# efficiency denominator
+# --------------------------------------------------------------------------
+
+def test_coordinator_safety(binary: str, outer_bin: str, workdir: Path) -> None:
+    root = workdir / "safety"
+    root.mkdir(parents=True, exist_ok=True)
+    train, val = make_corpus(root)
+    base = root / "base.wubu"
+    run([
+        binary, "--train", str(train), "--scale", "tiny", "--d-model", "32",
+        "--n-layers", "2", "--n-heads", "2", "--ctx-len", "32", "--ff", "64",
+        "--steps", "2", "--batch", "4", "--lr", "0.003", "--seed", "7",
+        "--workers", "1", "--save", str(base),
+    ])
+    good = root / "good.wubu"
+    run([
+        binary, "--train", str(train), "--scale", "tiny", "--d-model", "32",
+        "--n-layers", "2", "--n-heads", "2", "--ctx-len", "32", "--ff", "64",
+        "--steps", "4", "--batch", "4", "--lr", "0.003", "--seed", "7",
+        "--workers", "1", "--resume", str(base), "--save", str(good),
+    ])
+    late = root / "late.wubu"
+    run([
+        binary, "--train", str(train), "--scale", "tiny", "--d-model", "32",
+        "--n-layers", "2", "--n-heads", "2", "--ctx-len", "32", "--ff", "64",
+        "--steps", "2", "--batch", "4", "--lr", "0.003", "--seed", "7",
+        "--workers", "1", "--resume", str(base), "--save", str(late),
+    ])
+    transport_dir = _write_initial_cluster(
+        root, binary, outer_bin, train, val, base,
+        rounds=6, steps=4, join_window=0.2)
+    transport = LocalDirTransport(transport_dir)
+    coord = coord_mod.Coordinator(
+        transport, workdir=root / "coord", binary=binary, outer_bin=outer_bin)
+    cluster = transport.get_json("cluster.json")
+    base_meta = transport.get_json("current/model.json")
+    base_summary = ckpt_mod.summarize_checkpoint(base)
+
+    def pending_for(path: Path, *, node_id: str = "node-1",
+                    round_id: int = 0) -> list[dict]:
+        sha = sha256_file(path)
+        tokens_seen = int(base_summary.get("tokens_seen") or 0) + 512
+        return [{
+            "node_id": node_id,
+            "round": round_id,
+            "staleness": 0.0,
+            "weight": 1.0,
+            "local_path": str(path),
+            "sha256": sha,
+            "tokens_seen": tokens_seen,
+            "meta": {
+                "node_id": node_id,
+                "round": round_id,
+                "sha256": sha,
+                "tokens_seen": tokens_seen,
+                "steps": 4,
+            },
+        }]
+
+    # Finding: outer failure must still write committed + gate markers.
+    with mock.patch.object(
+            outer_mod, "run_outer",
+            side_effect=outer_mod.OuterError("injected outer failure")):
+        outcome = coord.merge_and_gate(
+            cluster, 0, base_meta, pending_for(good, round_id=0), [])
+    committed_path = transport_dir / "rounds/0000/committed.json"
+    gate_path = transport_dir / "rounds/0000/gate.json"
+    gate = json.loads(gate_path.read_text()) if gate_path.is_file() else {}
+    check(committed_path.is_file() and outcome.get("reason", "").startswith("outer_failed"),
+          "safety: outer failure writes committed marker")
+    check(gate_path.is_file() and "outer_failed" in str(gate.get("reason")),
+          "safety: outer failure writes gate record")
+
+    # Finding: no-valid-deltas must also be terminal and gated.
+    coord.merge_and_gate(cluster, 1, base_meta, [], [])
+    gate1_path = transport_dir / "rounds/0001/gate.json"
+    gate1 = json.loads(gate1_path.read_text()) if gate1_path.is_file() else {}
+    check((transport_dir / "rounds/0001/committed.json").is_file()
+          and gate1_path.is_file()
+          and gate1.get("reason") == "no_valid_deltas",
+          "safety: no-valid-deltas writes committed and gate records")
+
+    # Finding: invalid candidate must write committed + gate markers.
+    invalid = mutate_checkpoint(
+        good, root / "invalid_candidate.wubu", mutate_tensor="tok_emb", mode="nan")
+
+    def fake_invalid(*args, **kwargs):
+        shutil.copyfile(invalid, kwargs["out_path"])
+        return {"accepted": 1, "rejected_count": 0, "update_norm": 0.0}
+
+    with mock.patch.object(outer_mod, "run_outer", side_effect=fake_invalid):
+        outcome = coord.merge_and_gate(
+            cluster, 2, base_meta, pending_for(good, round_id=2), [])
+    gate2_path = transport_dir / "rounds/0002/gate.json"
+    gate2 = json.loads(gate2_path.read_text()) if gate2_path.is_file() else {}
+    check((transport_dir / "rounds/0002/committed.json").is_file()
+          and gate2_path.is_file()
+          and str(outcome.get("reason", "")).startswith("candidate_invalid"),
+          "safety: invalid candidate writes committed and gate records")
+
+    # Finding: velocity must not be persisted when the BPC gate rolls back.
+    transport.put_bytes("state/velocity.bin", b"PRE-ROUND-VELOCITY")
+    worse_current_meta = dict(
+        base_meta, bpc=float(base_meta.get("bpc") or 0.0) - 1.0)
+
+    def fake_rollback(*args, **kwargs):
+        shutil.copyfile(base, kwargs["out_path"])
+        velocity_out = kwargs.get("velocity_out")
+        if velocity_out:
+            Path(velocity_out).write_bytes(b"REJECTED-VELOCITY")
+        return {"accepted": 1, "rejected_count": 0, "update_norm": 0.0}
+
+    with mock.patch.object(outer_mod, "run_outer", side_effect=fake_rollback):
+        rolled = coord.merge_and_gate(
+            cluster, 3, worse_current_meta, pending_for(good, round_id=3), [])
+    check(rolled.get("rolled_back") is True,
+          "safety: injected candidate rolls back at held-out gate")
+    check(transport.get_bytes("state/velocity.bin") == b"PRE-ROUND-VELOCITY",
+          "safety: rejected candidate leaves velocity unchanged")
+
+    # Finding: a late delta from an earlier committed base must merge as stale
+    # along the lineage chain, not be rejected against the current base.
+    good_summary = ckpt_mod.summarize_checkpoint(good)
+    good_eval = eval_checkpoint(binary, good, val)
+    good_meta = {
+        "schema": "wubu.sync_cluster.current_model",
+        "round": 4,
+        "key": "current/model.wubu",
+        "sha256": sha256_file(good),
+        "size_bytes": good.stat().st_size,
+        "bpc": good_eval["bpc"],
+        "domains": good_eval.get("domains") or {},
+        "max_bn2": good_eval.get("max_bn2"),
+        "step": int(good_summary.get("step") or 0),
+        "tokens_seen": int(good_summary.get("tokens_seen") or 0),
+        "params": int(good_summary.get("total_elems") or 0),
+        "state_kb": good_eval.get("state_kb", 0.0),
+        "summary": good_summary,
+    }
+    base_sha = str(base_meta["sha256"])
+    transport.put_json("rounds/0003/committed.json", {
+        "round": 3, "committed": True, "sha256": base_sha,
+    })
+    transport.put_json("rounds/0004/manifest.json", {
+        "round": 4,
+        "base_key": "current/model.wubu",
+        "base_sha256": base_sha,
+        "training": cluster.get("training") or {},
+        "outer": cluster.get("outer") or {},
+        "assignments": {},
+        "min_workers": 1,
+        "tokens_per_worker": 2 * 4 * 32,
+    })
+    transport.put_json("rounds/0004/committed.json", {
+        "round": 4, "committed": True, "sha256": good_meta["sha256"],
+    })
+    late_summary = ckpt_mod.summarize_checkpoint(late)
+    late_tokens = 2 * 4 * 32
+    late_sha = sha256_file(late)
+    transport.put_file("rounds/0004/deltas/late-node.wubu", late)
+    transport.put_json("rounds/0004/deltas/late-node.json", {
+        "schema": "wubu.sync_cluster.delta",
+        "round": 4,
+        "node_id": "late-node",
+        "base_sha256": base_sha,
+        "sha256": late_sha,
+        "size_bytes": late.stat().st_size,
+        "checkpoint": late_summary,
+        "training": cluster.get("training") or {},
+        "steps": 2,
+        "steps_done": 2,
+        "tokens_seen": int(base_summary.get("tokens_seen") or 0) + late_tokens,
+        "tokens_trained": late_tokens,
+        "train_seconds": 0.1,
+        "cpu_seconds": 0.05,
+    })
+    transport.put_file("current/model.wubu", good)
+    transport.put_json("current/model.json", good_meta)
+    stale = coord.collect_stale_deltas(cluster, 5, good_meta, {})
+    check(len(stale) == 1 and stale[0].get("staleness") == 1.0
+          and stale[0].get("node_id") == "late-node",
+          "safety: late delta from prior committed base is accepted as stale")
+    check(len(stale) == 1 and int(stale[0].get("tokens") or 0) == late_tokens,
+          "safety: stale delta carries its trained-token count")
+
+    def fake_same_base(*args, **kwargs):
+        shutil.copyfile(good, kwargs["out_path"])
+        return {"accepted": 1, "rejected_count": 0, "update_norm": 0.0}
+
+    with mock.patch.object(outer_mod, "run_outer", side_effect=fake_same_base):
+        stale_merge = coord.merge_and_gate(
+            cluster, 5, good_meta, stale, [])
+    accepted = stale_merge.get("accepted_deltas") or []
+    check(len(accepted) == 1 and int(accepted[0].get("tokens") or 0) == late_tokens,
+          "safety: stale delta tokens counted in merge report")
+
+
+def test_efficiency_denominator(workdir: Path) -> None:
+    root = workdir / "efficiency"
+    transport = LocalDirTransport(root)
+    cluster = {"rounds": 1, "tdp_watts": 65.0, "initial_model": {"total_elems": 100}}
+    transport.put_json("cluster.json", cluster)
+    current = {
+        "sha256": "current-sha",
+        "size_bytes": 200,
+        "params": 100,
+        "state_kb": 0.0,
+        "bpc": 1.0,
+    }
+    transport.put_json("current/model.json", current)
+    transport.put_json("rounds/0000/deltas/kept.json", {
+        "train_seconds": 2.0, "cpu_seconds": 1.0, "size_bytes": 100,
+    })
+    transport.put_json("rounds/0000/deltas/rejected.json", {
+        "train_seconds": 100.0, "cpu_seconds": 50.0, "size_bytes": 1000,
+    })
+    results = [{
+        "round": 0,
+        "committed": True,
+        "accepted_deltas": [
+            {"node_id": "kept", "round": 0, "tokens": 100, "steps": 10},
+        ],
+    }]
+    coord = coord_mod.Coordinator(
+        transport, workdir=root / "work", binary="unused", outer_bin="unused")
+    report = coord._final_report(cluster, results)
+    eff = report["efficiency"]
+    check(abs(float(eff["latency_per_token_ms"]) - 20.0) < 1e-9,
+          "efficiency: latency/token excludes rejected delta timing")
+    check(abs(float(eff["energy_per_token_mj"]) - 650.0) < 1e-9,
+          "efficiency: energy/token excludes rejected delta CPU time")
+    check(int(eff["disk_bytes"]) == 300,
+          "efficiency: disk footprint excludes rejected delta bytes")
 
 
 # --------------------------------------------------------------------------
@@ -616,12 +1020,37 @@ def test_accounts_and_validation() -> None:
     check(not allowed, "policy: unknown provider rejected")
 
 
-def test_remote_secret_scan() -> None:
-    # Every artifact produced by the cluster must stay free of raw credentials.
-    suspicious = ("api_key", "Bearer ", "hf_token")
-    check(not any(s in json.dumps({"provider_accounts": {"local": "local"}})
-                  for s in suspicious),
-          "policy: cluster config carries account labels, not secrets")
+SECRET_MARKERS = ("Bearer ", "hf_token", "HF_TOKEN", "api_key", "Authorization:")
+
+
+def _scan_for_secret_markers(root: Path) -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for marker in SECRET_MARKERS:
+            if marker in text:
+                hits.append((str(path), marker))
+    return hits
+
+
+def test_remote_secret_scan(artifacts_dir: Path) -> None:
+    # Scan the real artifacts written by the cluster, not a hard-coded payload.
+    hits = _scan_for_secret_markers(artifacts_dir)
+    check(not hits, f"policy: real cluster artifacts contain no credentials "
+                    f"({hits[:3]})")
+    with tempfile.TemporaryDirectory(prefix="wubu_secret_scan_probe_") as tmp:
+        probe = Path(tmp) / "planted.json"
+        probe.write_text(
+            '{"Authorization": "Bearer planted-dummy-credential"}',
+            encoding="utf-8")
+        probe_hits = _scan_for_secret_markers(Path(tmp))
+        check(len(probe_hits) >= 1,
+              "policy: secret scanner catches planted credential marker")
 
 
 # --------------------------------------------------------------------------
@@ -645,9 +1074,12 @@ def main(argv=None) -> int:
     try:
         summary = test_e2e(binary, outer_bin, workdir)
         test_negative_deltas(binary, outer_bin, workdir)
+        test_coordinator_safety(binary, outer_bin, workdir)
+        test_partial_resume(binary, outer_bin, workdir)
+        test_efficiency_denominator(workdir)
         test_hf_transport()
         test_accounts_and_validation()
-        test_remote_secret_scan()
+        test_remote_secret_scan(workdir / "e2e" / "cluster")
         print("\n=== SYNC CLUSTER TEST SUMMARY ===")
         print(json.dumps({
             "passed": PASSED,

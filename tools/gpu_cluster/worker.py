@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,6 +30,7 @@ if __package__ in (None, ""):
         Layout,
         TrainingSpec,
         account_allowed,
+        atomic_write_json,
         finite,
         make_delta_meta,
         make_heartbeat,
@@ -45,6 +47,7 @@ else:
         Layout,
         TrainingSpec,
         account_allowed,
+        atomic_write_json,
         finite,
         make_delta_meta,
         make_heartbeat,
@@ -207,7 +210,14 @@ class Worker:
             return False
         return sha256_file(local) == meta.get("sha256")
 
-    def _partial_ready(self, round_id: int, base_sha: str, steps: int) -> tuple[Path | None, int]:
+    def _partial_ready(
+        self,
+        round_id: int,
+        base_sha: str,
+        shard_sha: str,
+        steps: int,
+        base_summary: dict[str, Any],
+    ) -> tuple[Path | None, int]:
         part = self.workdir / f"partial_r{round_id}.wubu"
         side = self.workdir / f"partial_r{round_id}.json"
         if not part.is_file() or not side.is_file():
@@ -218,14 +228,18 @@ class Worker:
             return None, 0
         if info.get("base_sha256") != base_sha:
             return None, 0
-        done = int(info.get("steps_done") or 0)
-        if done <= 0 or done >= steps:
+        if info.get("shard_sha256") != shard_sha:
             return None, 0
         try:
             summary = ckpt_mod.summarize_checkpoint(part)
         except ckpt_mod.CheckpointError:
             return None, 0
         if ckpt_mod.validate_summary(summary):
+            return None, 0
+        inferred = (int(summary.get("step") or 0)
+                    - int(base_summary.get("step") or 0))
+        done = max(int(info.get("steps_done") or 0), inferred)
+        if done <= 0 or done > steps:
             return None, 0
         return part, done
 
@@ -266,33 +280,58 @@ class Worker:
         self._download(shard_key, shard_local, shard_sha)
 
         training = TrainingSpec.from_dict(manifest.get("training") or {})
-        partial, done_steps = self._partial_ready(round_id, base_sha, training.steps)
-        resume_from = partial if partial is not None else base_local
-        steps_to_run = max(1, int(training.steps) - int(done_steps))
+        partial_path = self.workdir / f"partial_r{round_id}.wubu"
+        partial_side = self.workdir / f"partial_r{round_id}.json"
+        _, done_steps = self._partial_ready(
+            round_id, base_sha, shard_sha, int(training.steps), base_summary)
+        initial_done = int(done_steps)
+        resume_label = "partial" if initial_done > 0 else "base"
         out_local = self.workdir / f"delta_r{round_id}.wubu"
-        cmd = [
-            self.binary,
-            *training.train_args(
-                str(shard_local), str(out_local),
-                resume_path=str(resume_from),
-                steps=steps_to_run,
-            ),
-        ]
         log_path = self.workdir / f"train_r{round_id}.log"
+        checkpoint_every = int(training.checkpoint_every_steps or 0)
         t0 = time.monotonic()
         cpu0 = _child_cpu_seconds()
-        with log_path.open("w", encoding="utf-8") as log:
-            proc = subprocess.run(
-                cmd, stdout=log, stderr=subprocess.STDOUT,
-                text=True, timeout=self.train_timeout,
-            )
+        with log_path.open("w", encoding="utf-8"):
+            pass
+        while done_steps < int(training.steps):
+            remaining = int(training.steps) - int(done_steps)
+            chunk = (remaining if checkpoint_every <= 0
+                     else min(checkpoint_every, remaining))
+            resume_path = partial_path if done_steps > 0 else base_local
+            cmd = [
+                self.binary,
+                *training.train_args(
+                    str(shard_local), str(partial_path),
+                    resume_path=str(resume_path),
+                    steps=chunk,
+                ),
+            ]
+            with log_path.open("a", encoding="utf-8") as log:
+                proc = subprocess.run(
+                    cmd, stdout=log, stderr=subprocess.STDOUT,
+                    text=True, timeout=self.train_timeout,
+                )
+            if proc.returncode != 0:
+                with self._lock:
+                    self.status = "train_failed"
+                raise RuntimeError(
+                    f"wubu_fast training failed rc={proc.returncode}; "
+                    f"see {log_path}")
+            done_steps += chunk
+            atomic_write_json(partial_side, {
+                "round": round_id,
+                "node_id": self.node_id,
+                "base_sha256": base_sha,
+                "shard_sha256": shard_sha,
+                "steps_done": int(done_steps),
+                "checkpoint_sha256": sha256_file(partial_path),
+                "updated_at": utc_now(),
+            })
         train_seconds = time.monotonic() - t0
         cpu_seconds = max(0.0, _child_cpu_seconds() - cpu0)
-        if proc.returncode != 0:
-            with self._lock:
-                self.status = "train_failed"
-            raise RuntimeError(
-                f"wubu_fast training failed rc={proc.returncode}; see {log_path}")
+        if not partial_path.is_file():
+            raise RuntimeError("training produced no checkpoint")
+        shutil.copyfile(partial_path, out_local)
 
         summary = ckpt_mod.summarize_checkpoint(out_local)
         reasons = ckpt_mod.validate_summary(summary)
@@ -328,7 +367,7 @@ class Worker:
             shard_sha256=shard_sha,
             summary=summary,
             training=training,
-            steps=steps_to_run,
+            steps=int(training.steps),
             tokens_seen=int(summary.get("tokens_seen", 0)),
             steps_done=int(training.steps),
             train_seconds=train_seconds,
@@ -336,8 +375,12 @@ class Worker:
             pid=os.getpid(),
             provider=self.provider,
             account=self.account,
-            resumed_from=("partial" if partial is not None else "base"),
+            resumed_from=resume_label,
         )
+        meta["steps_this_run"] = max(0, int(training.steps) - int(initial_done))
+        meta["tokens_trained"] = max(
+            0, int(summary.get("tokens_seen", 0))
+            - int(base_summary.get("tokens_seen", 0)))
         self.transport.put_file(Layout.delta(round_id, self.node_id), out_local)
         self.transport.put_json(Layout.delta_meta(round_id, self.node_id), meta)
         with self._lock:

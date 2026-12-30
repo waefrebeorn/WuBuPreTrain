@@ -47,7 +47,7 @@ real `.wubu` files via `wubu_load`/`wubu_save`.
 | `tools/gpu_cluster/ckpt.py` | `.wubu` inspection/validation via `scripts/wubu_ckpt_tool.py` (checksum, NaN/Inf, geometry/shape, per-tensor and global norm poison checks). |
 | `tools/gpu_cluster/outer.py` | Wrapper invoking `wubu_aether_outer`. |
 | `tools/gpu_cluster/coordinator.py` | `init`, `run`, `status`: sharding, leases/heartbeats, round manifests, delta validation, outer merge, held-out BPC gate + rollback, final report. |
-| `tools/gpu_cluster/worker.py` | Worker: joins, heartbeats, renews leases, runs `wubu_fast` on its assigned shard, uploads the delta, resumes after preemption. |
+| `tools/gpu_cluster/worker.py` | Worker: joins, heartbeats, renews leases, runs `wubu_fast` on its assigned shard, writes optional intra-round partial checkpoints (`--checkpoint-every-steps`), resumes after preemption, uploads the delta. |
 | `tools/gpu_cluster/tests/test_sync_cluster.py` | Two real local worker processes, killed worker + resume, merged vs single-node BPC, negative delta cases, rollback gate, HF transport unit test. |
 
 `tools/gpu_full_send` is untouched; `checkpoint_bridge` is not required by
@@ -75,28 +75,36 @@ this package's state format (the same atomic JSON/byte patterns are used).
 4. **Train**: each worker downloads the base `.wubu` and its shard (both
    SHA-256-verified), runs real `wubu_fast --resume base --train shard` for the
    configured inner steps, and uploads `rounds/RRRR/deltas/<node>.wubu` plus
-   metadata. If a partial `.wubu` for the same round/base exists after a
-   preemption restart, training resumes from it for the remaining steps;
-   otherwise the deterministic round is re-run from the base.
+   metadata. When `checkpoint_every_steps > 0`, the worker runs the inner steps
+   in chunks, saving `partial_rRRRR.wubu` and its base/shard-bound
+   `partial_rRRRR.json` sidecar after every chunk. A preempted worker restarts
+   from that partial for only the remaining steps; the delta metadata records
+   `resumed_from`, `steps_this_run`, and total `steps_done`. `0` (default) runs
+   the round in one invocation to preserve the full-round LR schedule.
 5. **Validate**: the coordinator verifies the delta metadata, file SHA-256,
    base SHA, `.wubu` checksum, finiteness (NaN/Inf), tensor geometry and shape,
    and poison guards (global `||delta||/||base||` via `max_delta_ratio`, plus
    per-tensor norm growth `max_tensor_growth` with a configurable absolute
    `max_tensor_floor`). Stale deltas beyond `max_staleness` are rejected;
-   unconsumed deltas within the limit from earlier rounds are folded in with
-   their staleness value.
+   unconsumed late deltas from earlier rounds within the limit are accepted
+   only when their `base_sha256` matches their source round's base on the
+   committed lineage chain, and are folded in with their staleness value and
+   trained-token count.
 6. **Outer sync**: valid deltas are merged with `wubu_aether_outer`, which runs
    the shared C `wubu_aether_sync` outer step on the real parameter delta
-   vector. Momentum/velocity is persisted across rounds (`state/velocity.bin`).
+   vector. Outer velocity is written to a round-local temp file and promoted to
+   `state/velocity.bin` only when the round passes candidate validation and the
+   held-out BPC gate; rolled-back candidates cannot contaminate later rounds.
 7. **Held-out gate**: the candidate is evaluated with `wubu_fast --eval` on the
    held-out validation text (per-domain BPC recorded). If
    `candidate_bpc > current_bpc + gate_tolerance`, the round is rolled back:
    the current model stays authoritative, and the gate record shows why. The
    gate tolerance defaults to `0.0` (strict: any regression rolls back).
-8. **Idempotency**: rounds are keyed by round number and base SHA. A committed
-   round is skipped on replay; the current model, gate record, committed record
-   and used-delta ledger are written atomically. Re-running the coordinator
-   does not re-merge.
+8. **Idempotency**: rounds are keyed by round number and base SHA. Every exit
+   path (outer failure, invalid candidate, no valid deltas, BPC rollback, or
+   success) writes both `gate.json` and `committed.json` atomically, so a
+   failed round is never re-executed on replay. Final efficiency metrics use
+   the accepted-token denominator consistently for latency, energy and disk.
 
 ## Transports and credentials
 
@@ -122,6 +130,7 @@ python3 tools/gpu_cluster/coordinator.py init \
   --transport local:/tmp/wubu_cluster \
   --corpus train.txt --val val.txt --init-ckpt seed.wubu \
   --shards 2 --rounds 2 --min-workers 1 --steps 8 --batch 4 --seed 7 \
+  --checkpoint-every-steps 4 \
   --binary ./wubu_fast --outer-bin ./wubu_aether_outer
 
 # 2. coordinator
