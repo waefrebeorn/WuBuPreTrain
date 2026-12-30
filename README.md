@@ -609,3 +609,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - Restored the GPU cluster schema constants lost in an automatic merge.
 
 - GPU cluster commands load again after the constants fix.
+
+- 2026-12-30: folded into main: feat/swarm-l94-beat-chance.

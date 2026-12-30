@@ -33,11 +33,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Checkpoints are not shared between the two machines yet.
 
 ## Live training
-- updating to e69dbb3; val BPC 1.9062; fineweb 2.2774
+- training on e69dbb3; val BPC 1.9043; fineweb 2.2856
 - CUDA: round 0 failed
 
 ## In progress (Grok Bot swarm)
-- Scorecard above 28.58% random baseline (editing README.md, docs/PUBLIC_BENCHMARKS.md, scripts/check_all_headers.sh, scripts/eval_scorecard.py, scripts/hf_omni_catalog.py)
 - Fix review findings: Wire ball scorer and sphere layers into training (editing README.md, docs/BALL_LINSEP_SHELL_ROUTER.md, include/wubu_ball_linsep.h, include/wubu_model.h, scripts/check_all_headers.sh)
 - Reconcile auto-resolved merge conflicts (editing tools/gpu_cluster/__init__.py)
 - Fix CUDA failures from real T4 run 1 (editing README.md, docs/GPU_AND_DORY_READINESS.md, scripts/wubu_regression_eval.sh, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h)
