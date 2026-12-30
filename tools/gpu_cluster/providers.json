@@ -1,0 +1,418 @@
+{
+  "schema": "wubu.gpu_cluster.providers",
+  "generated": "2026-12-30",
+  "region_scope": "US",
+  "status_vocabulary": {
+    "verified": "Free GPU access currently available from the US with no credit card and no application; signup only.",
+    "needs_card": "Free quota exists but a payment method must be on file.",
+    "needs_application": "Free quota exists but requires an application/approval or eligibility gate.",
+    "unsuitable": "No free GPU quota for training, or the service is inference/contribution-only.",
+    "discontinued": "No longer offered to new customers."
+  },
+  "research_method": "Official pricing/docs pages fetched 2026-12-30 via keenable; no signups performed; no unverified sources recorded.",
+  "providers": [
+    {
+      "id": "lightning_ai",
+      "name": "Lightning AI",
+      "status": "verified",
+      "official_domains": ["lightning.ai", "code.lightning.ai", "api.lightning.ai"],
+      "region": "us",
+      "gpu_types": ["NVIDIA T4", "NVIDIA L4", "NVIDIA L40S", "NVIDIA RTX PRO 6000", "NVIDIA A100", "NVIDIA H100", "NVIDIA H200"],
+      "vram": "16-141 GB",
+      "free_quota": "Free plan: up to 30 promotional credits (up to ~80 GPU-hours on qualifying interruptible hardware) after phone verification; 1 free CPU Studio running 24/7 with 4-hour restarts",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://lightning.ai/pricing",
+        "https://code.lightning.ai/pricing",
+        "https://lightning.ai/docs/platform/overview/faq/billing",
+        "https://api.lightning.ai/docs/overview/ai-studio"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Credits are promotional and can change or expire. No credit card; phone number verification is required for free GPU hours. Pricing lists 'Unlimited background execution' and SSH/CLI access."
+    },
+    {
+      "id": "modal",
+      "name": "Modal",
+      "status": "needs_card",
+      "official_domains": ["modal.com"],
+      "region": "us",
+      "gpu_types": ["NVIDIA T4", "NVIDIA L4", "NVIDIA A10", "NVIDIA L40S", "NVIDIA A100 40GB", "NVIDIA A100 80GB", "NVIDIA RTX PRO 6000", "NVIDIA H100", "NVIDIA H200", "NVIDIA B200", "NVIDIA B300"],
+      "vram": "16-288 GB",
+      "free_quota": "$30 free compute per month on the $0 Starter plan (per-second GPU, CPU and memory billing); 3 seats, 250 containers, 10 GPU concurrency",
+      "recurring": true,
+      "credit_card_required": true,
+      "application_required": false,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://modal.com/pricing",
+        "https://modal.com/docs/guide/gpu",
+        "https://modal.com/signup"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Official GPU guide: 'Using a GPU requires having a valid payment method on file.' Python/TypeScript/Go SDK, scheduled and web functions, serverless jobs."
+    },
+    {
+      "id": "huggingface_zerogpu",
+      "name": "Hugging Face ZeroGPU",
+      "status": "verified",
+      "official_domains": ["huggingface.co"],
+      "region": "us",
+      "gpu_types": ["NVIDIA RTX Pro 6000 Blackwell (half)", "NVIDIA RTX Pro 6000 Blackwell (full)"],
+      "vram": "48 GB (large) / 96 GB (xlarge)",
+      "free_quota": "5 minutes per day for signed-in free accounts (2 minutes unauthenticated, 40 minutes PRO); free accounts in good standing (verified email, older than 30 days) can host up to 2 ZeroGPU Spaces",
+      "recurring": true,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "limited",
+      "cli_api": "limited",
+      "source_urls": [
+        "https://huggingface.co/docs/hub/spaces-zerogpu",
+        "https://huggingface.co/docs/hub/spaces-api-endpoints"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Gradio-only Spaces using the @spaces.GPU decorator (default 60 s per call, custom duration allowed). Not a general SSH/CLI training server; the daily quota is shared and account-age gated for hosting."
+    },
+    {
+      "id": "intel_tiber_ai_cloud",
+      "name": "Intel Tiber AI Cloud",
+      "status": "verified",
+      "official_domains": ["ai.cloud.intel.com", "console.cloud.intel.com", "cloud.intel.com"],
+      "region": "us",
+      "gpu_types": ["Intel Gaudi 2", "Intel Data Center GPU Max"],
+      "vram": "shared partition (unspecified)",
+      "free_quota": "Standard account free tier: shared JupyterLab access to Gaudi 2 AI accelerators and Data Center GPU Max series plus Xeon CPUs; no published hourly quota",
+      "recurring": true,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "limited",
+      "cli_api": "limited",
+      "source_urls": [
+        "https://ai.cloud.intel.com/solutions/developers",
+        "https://console.cloud.intel.com/docs/guides/accounts.html",
+        "https://console.cloud.intel.com/docs/tutorials/jupyter_training.html"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Standard account holders consume free-tier products only; adding a payment method upgrades to Premium. Free hardware is shared for learning/prototyping via JupyterLab; dedicated/VM instances are paid."
+    },
+    {
+      "id": "paperspace_gradient",
+      "name": "Paperspace Gradient",
+      "status": "verified",
+      "official_domains": ["paperspace.com", "gradient.paperspace.com", "docs.paperspace.com"],
+      "region": "us",
+      "gpu_types": ["NVIDIA Quadro M4000"],
+      "vram": "8 GB",
+      "free_quota": "Free-GPU+ tier for Gradient Community Notebooks: 6 hours max per session (auto-shutdown), 1 free notebook running at a time, 5 GB persistent storage, notebooks are public",
+      "recurring": true,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "limited",
+      "cli_api": "limited",
+      "source_urls": [
+        "https://docs.paperspace.com/gradient/instances/instance-types/free-instances",
+        "https://gradient.paperspace.com/free-gpu",
+        "https://www.paperspace.com/pricing"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Limited free pool with queueing; free notebooks auto-shutdown after 6 hours and cannot be made private. CLI/API exists for Gradient but the free tier is notebook-oriented."
+    },
+    {
+      "id": "saturn_cloud",
+      "name": "Saturn Cloud",
+      "status": "verified",
+      "official_domains": ["saturncloud.io"],
+      "region": "us",
+      "gpu_types": ["unspecified single GPU (free-plan option)"],
+      "vram": "unspecified",
+      "free_quota": "30 hours per month of either 8 CPUs + 64 GB RAM or 4 CPUs + 1 GPU (Hosted Free), no credit card required",
+      "recurring": true,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "limited",
+      "cli_api": "limited",
+      "source_urls": [
+        "https://saturncloud.io/alternatives/highly-opinionated-teams",
+        "https://saturncloud.io/plans/hosted/",
+        "https://saturncloud.io/plans/saturn_cloud_plans/"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Free 30 h/month GPU allowance is documented on Saturn Cloud's official comparison pages (published 2026-11-18); the current pricing page now emphasizes paid dedicated inference endpoints. Workspaces support auto-shutoff."
+    },
+    {
+      "id": "amd_developer_cloud",
+      "name": "AMD Developer Cloud",
+      "status": "needs_application",
+      "official_domains": ["amd.com"],
+      "region": "us",
+      "gpu_types": ["AMD Instinct MI300X"],
+      "vram": "192 GB (1x GPU) / 1536 GB (8x GPU)",
+      "free_quota": "Complimentary credit for approved applicants: $100 (about 50 MI300X hours) per current page; older FAQ quotes 25 hours (~$50). Credit expires 10 days after deposit",
+      "recurring": false,
+      "credit_card_required": true,
+      "application_required": true,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://amd.com/en/developer/resources/cloud-access/amd-developer-cloud.html",
+        "https://amd.com/en/developer/resources/cloud-access.html"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Requires an AMD AI Developer Program account and a 'Request Credit' application; a valid credit card is required at account creation to access complimentary hours; credit is discretionary and expires."
+    },
+    {
+      "id": "prime_intellect",
+      "name": "Prime Intellect",
+      "status": "needs_card",
+      "official_domains": ["primeintellect.ai"],
+      "region": "us",
+      "gpu_types": ["NVIDIA H100", "NVIDIA A100", "NVIDIA RTX 4090"],
+      "vram": "24-80 GB",
+      "free_quota": "Limited-time 3 hours of free compute on the first H100/A100/RTX 4090 deployment ('expiring soon')",
+      "recurring": false,
+      "credit_card_required": true,
+      "application_required": false,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://primeintellect.ai/compute/nvidia-h100s-multinode",
+        "https://primeintellect.ai/compute/nvidia-a100s",
+        "https://primeintellect.ai/compute/nvidia-rtx4090"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Credits are deducted per minute while a pod runs and pods are deleted when credits run out; a funded billing account is required after the short trial."
+    },
+    {
+      "id": "thunder_compute_students",
+      "name": "Thunder Compute (students)",
+      "status": "needs_application",
+      "official_domains": ["thundercompute.com"],
+      "region": "us",
+      "gpu_types": ["NVIDIA RTX A6000"],
+      "vram": "48 GB",
+      "free_quota": "$20 free GPU credit for students enrolled at US universities (signup with university email)",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": true,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://thundercompute.com/students"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Only students enrolled at US universities qualify; eligibility is verified via university email."
+    },
+    {
+      "id": "nairr_pilot",
+      "name": "NAIRR Pilot",
+      "status": "needs_application",
+      "official_domains": ["nairrpilot.org", "nairr.org"],
+      "region": "us",
+      "gpu_types": ["varies by partner resource (GPUs and AI accelerators from NSF, DOE and industry partners)"],
+      "vram": "varies",
+      "free_quota": "Proposal-based access to partner HPC/AI resources; no fixed quota published",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": true,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://nairrpilot.org/",
+        "https://nairrpilot.org/nairr-pilot-proposal-instructions"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Requires a project description of no more than 3 pages; uses NSF ACCESS accounts; aimed at US research and education."
+    },
+    {
+      "id": "google_tpu_research_cloud",
+      "name": "Google TPU Research Cloud",
+      "status": "needs_application",
+      "official_domains": ["sites.research.google", "tensorflow.org"],
+      "region": "us",
+      "gpu_types": ["Google Cloud TPU (not a GPU)"],
+      "vram": "n/a",
+      "free_quota": "Free Cloud TPU access for accepted research projects; invitations on a rolling basis",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": true,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://sites.research.google/trc/about",
+        "https://sites.research.google/trc/faq"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "TPU-only (no GPU); requires an accepted research application."
+    },
+    {
+      "id": "nvidia_brev",
+      "name": "NVIDIA Brev",
+      "status": "unsuitable",
+      "official_domains": ["nvidia.com", "docs.nvidia.com", "brev.nvidia.com"],
+      "region": "us",
+      "gpu_types": ["NVIDIA L4", "NVIDIA T4", "NVIDIA A100", "NVIDIA H100 (via partner clouds)"],
+      "vram": "16-80 GB",
+      "free_quota": "none",
+      "recurring": false,
+      "credit_card_required": true,
+      "application_required": false,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://docs.nvidia.com/ai-workbench/reference/faq",
+        "https://nvidia.com/en-us/launchables/pricing"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Official FAQ: 'Is Brev Free? No. ... You need a credit card to provision an instance.' Startup cloud credits exist via NVIDIA Inception."
+    },
+    {
+      "id": "beam_cloud",
+      "name": "Beam",
+      "status": "unsuitable",
+      "official_domains": ["beam.cloud"],
+      "region": "us",
+      "gpu_types": ["NVIDIA RTX 4090", "NVIDIA H100", "NVIDIA H200", "NVIDIA B200", "NVIDIA B300"],
+      "vram": "24-288 GB",
+      "free_quota": "none",
+      "recurring": false,
+      "credit_card_required": true,
+      "application_required": false,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://www.beam.cloud/pricing"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "No free tier on the pricing page; GPU tasks are billed per second."
+    },
+    {
+      "id": "cerebrium",
+      "name": "Cerebrium",
+      "status": "unsuitable",
+      "official_domains": ["cerebrium.ai"],
+      "region": "us",
+      "gpu_types": ["NVIDIA T4", "NVIDIA L4", "NVIDIA A10", "NVIDIA L40S", "NVIDIA A100", "NVIDIA RTX PRO 6000", "NVIDIA H100", "NVIDIA H200", "NVIDIA B200"],
+      "vram": "16-180 GB",
+      "free_quota": "none — the Hobby plan has a $0 plan fee but compute is billed per second",
+      "recurring": false,
+      "credit_card_required": true,
+      "application_required": false,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://www.cerebrium.ai/pricing",
+        "https://cerebrium.ai/pricing"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "First 100 GB storage free; no included GPU compute credit on the Hobby plan."
+    },
+    {
+      "id": "ai_horde",
+      "name": "AI Horde",
+      "status": "unsuitable",
+      "official_domains": ["aihorde.net"],
+      "region": "us",
+      "gpu_types": ["volunteer worker GPUs (various)"],
+      "vram": "varies",
+      "free_quota": "kudos-based inference queue, not GPU allocation",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "no",
+      "cli_api": "limited",
+      "source_urls": [
+        "https://aihorde.net/contribute/workers",
+        "https://aihorde.net/mission"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "Crowdsourced text/image generation inference; you contribute your GPU as a worker; no GPU allocation for training."
+    },
+    {
+      "id": "psyche_network",
+      "name": "Psyche Network",
+      "status": "unsuitable",
+      "official_domains": ["psyche.network", "docs.psyche.network"],
+      "region": "us",
+      "gpu_types": ["participant-supplied GPUs"],
+      "vram": "varies",
+      "free_quota": "none — distributed training network where compute is contributed by providers",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "limited",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://docs.psyche.network/",
+        "https://docs.psyche.network/enduser/quickstart-compute-provider.html"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "You run the run-manager to provide compute to NousNet training runs; it is not a source of free GPUs."
+    },
+    {
+      "id": "gensyn",
+      "name": "Gensyn",
+      "status": "unsuitable",
+      "official_domains": ["gensyn.ai", "docs.gensyn.ai"],
+      "region": "us",
+      "gpu_types": ["participant-supplied GPUs"],
+      "vram": "varies",
+      "free_quota": "none",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "no",
+      "cli_api": "limited",
+      "source_urls": [
+        "https://www.gensyn.ai/contribute"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "RL Swarm runs locally on a laptop or dedicated GPUs; participants contribute compute to the testnet."
+    },
+    {
+      "id": "shadeform",
+      "name": "Shadeform",
+      "status": "unsuitable",
+      "official_domains": ["shadeform.com", "shadeform.ai", "docs.shadeform.ai"],
+      "region": "us",
+      "gpu_types": ["various partner-cloud GPUs"],
+      "vram": "varies",
+      "free_quota": "none (platform is free; GPUs are paid)",
+      "recurring": false,
+      "credit_card_required": true,
+      "application_required": false,
+      "unattended_training": "yes",
+      "cli_api": "yes",
+      "source_urls": [
+        "https://shadeform.com/prices"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "No GPU trial credit; the platform fee is $0 and you pay provider rates."
+    },
+    {
+      "id": "sagemaker_studio_lab",
+      "name": "Amazon SageMaker Studio Lab",
+      "status": "discontinued",
+      "official_domains": ["studiolab.sagemaker.aws", "docs.aws.amazon.com", "aws.amazon.com"],
+      "region": "us",
+      "gpu_types": ["NVIDIA T4"],
+      "vram": "16 GB",
+      "free_quota": "No longer open to new customers; existing accounts keep 4-hour GPU sessions capped at 4 hours per 24 hours and 15 GB storage / 16 GB RAM",
+      "recurring": false,
+      "credit_card_required": false,
+      "application_required": false,
+      "unattended_training": "limited",
+      "cli_api": "no",
+      "source_urls": [
+        "https://docs.aws.amazon.com/us_en/sagemaker/latest/dg/studio-lab-availability-change.html",
+        "https://docs.aws.amazon.com/us_en/sagemaker/latest/dg/studio-lab-overview.html",
+        "https://studiolab.sagemaker.aws/"
+      ],
+      "verified_at": "2026-12-30",
+      "notes": "AWS note: 'Amazon SageMaker Studio Lab is no longer open to new customers. Existing customers can continue to use the service as normal.'"
+    }
+  ]
+}

@@ -368,6 +368,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`MODEL_CARD.md`](MODEL_CARD.md) | Hugging Face model card and quickstart |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | CPU microkernel, hyperbolic hierarchy, and TinyShakespeare benchmark protocols |
 | [`docs/PUBLIC_BENCHMARKS.md`](docs/PUBLIC_BENCHMARKS.md) | One-command public show-and-tell: step/token-matched Poincaré vs Euclidean BPC (with equal-wall-clock caveat), exact KV bytes/token + recall, live `wubuos` tool turns, sealed JSON + Markdown reports |
+| [`docs/US_FREE_GPU_SOURCES.md`](docs/US_FREE_GPU_SOURCES.md) | Verified US free-GPU providers beyond Kaggle/Colab (quota, card/application gates, unattended-training and CLI/API stance) with machine-readable `tools/gpu_cluster/providers.json` |
 | [`GAPS_FIXED.md`](GAPS_FIXED.md) | Mathematical audit trail and closed implementation gaps |
 | [`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md) | Automated Devil's Advocacy Board live docket & sniff-test results |
 | [`docs/FULL_DEVILS_ADVOCACY_AUDIT.md`](docs/FULL_DEVILS_ADVOCACY_AUDIT.md) | Whole-repo adversarial audit: claims, wiring, weak gates, live performance, and the Top-10 "Be Better" plan |
