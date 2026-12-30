@@ -76,6 +76,7 @@ interchangeable.
 ## Tests
 
 ```sh
+make -j2 wubu_fast wubu_aether_outer
 python3 tools/gpu_cluster/tests/test_peer_sync.py ./wubu_fast
 python3 tools/gpu_cluster/tests/test_universal_merge.py ./wubu_fast ./wubu_aether_outer
 ```
@@ -88,3 +89,8 @@ The tests build real tiny `.wubu` checkpoints, exercise same-shape and
 width-mismatched merges, assert per-axis row/column resampling on embedding and
 FFN matrices, reject NaN peers before evaluation, assert structural mismatches
 are rejected, and verify that wrapper rejection leaves no output behind.
+width-mismatched merges, assert structural mismatches are rejected, and verify
+that wrapper rejection leaves no output behind. Both require `wubu_fast` and
+`wubu_aether_outer` to be built first; Gate `FB` in
+`scripts/wubu_regression_eval.sh` runs them together and asserts `0 failed`
+(measured 76 + 36 passing cases).

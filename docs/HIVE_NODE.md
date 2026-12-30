@@ -44,10 +44,11 @@ tests) is the shared state.
    checkpoint's FFN activation, so SwiGLU checkpoints stay trainable on CUDA. A RAM-resident replay store is written
    under `/dev/shm` sized from `MemAvailable` (25% by default, capped at
    256 MiB, `--replay-fraction` / `--replay-cap-bytes` / `--replay-bytes`).
-   The CUDA device trainer is AdamW-only: if the resumed checkpoint stored a
-   Muon / Riemannian-Muon / MP-2S optimizer, the trainer hands the optimizer
-   state over to AdamW deterministically (`wubu_model_convert_optimizer`,
-   momentum buffers reset) instead of refusing the chunk.
+   The CUDA device trainer runs AdamW and Muon natively. If the resumed
+   checkpoint stored an optimizer it cannot run (Riemannian-Muon / MP-2S),
+   the trainer hands the optimizer state over to AdamW deterministically
+   (`wubu_model_convert_optimizer`, momentum buffers reset) instead of
+   refusing the chunk.
 6. **Publish on verified improvement only.** After the chunk, the candidate is
    scored again on the same union. Only if its union BPC beats the previous
    best (`--min-bpc-delta`, default 0.0) does the node upload
@@ -58,7 +59,9 @@ tests) is the shared state.
 
 - `--local-dir DIR` (or `WUBU_HIVE_LOCAL_DIR`): use a local directory in place
   of Hugging Face. Nothing is uploaded. This is how the tests run.
-- Otherwise the repo comes from `--repo` (default `WaefreBeorn/WuBu-v0.01`).
+- Otherwise the repo comes from `--repo`, then `WUBU_HF_REPO`, then the
+  single-line config data file `config/hive_hub_repo` (kept out of code so
+  timeless gates stay clean).
 - `huggingface_hub` is used for listing/downloading/uploading when installed.
 - Without `huggingface_hub`, the script speaks the Hub API directly with
   stdlib `urllib`: files under 1 MiB use the base64 NDJSON commit endpoint;

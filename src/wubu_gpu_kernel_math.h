@@ -252,6 +252,624 @@ WUBU_KMATH_QUAL float wubu_kmath_gemm_epilogue(float alpha, float acc,
 }
 
 /* ------------------------------------------------------------------------- */
+/* FFN activations (SwiGLU / ReGLU / GeGLU / ReLU^2 / fast SiLU)              */
+/* ------------------------------------------------------------------------- */
+/* Kind codes match the CUDA trainer: 0=SwiGLU, 1=ReGLU, 2=GeGLU, 3=ReLU^2,
+ * 4=fast rational SiLU. Every branch reproduces the CPU trainer's double
+ * precision reference (wubu_model.c) so device and host stay bit-close. */
+
+WUBU_KMATH_QUAL double wubu_kmath_gelu_tanh(double x)
+{
+    const double k = 0.7978845608028654; /* sqrt(2/pi) */
+    double x3 = x * x * x;
+    double t = tanh(k * (x + 0.044715 * x3));
+    return 0.5 * x * (1.0 + t);
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_gelu_tanh_deriv(double x)
+{
+    const double k = 0.7978845608028654;
+    double x3 = x * x * x;
+    double t = tanh(k * (x + 0.044715 * x3));
+    double dt = 1.0 - t * t;
+    double dinner = k * (1.0 + 3.0 * 0.044715 * x * x);
+    return 0.5 * (1.0 + t) + 0.5 * x * dt * dinner;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_fast_sigmoid_rational(double g, double *deriv_out)
+{
+    double y = 0.5 * g;
+    int clamped = 0;
+    if (y > 4.97) { y = 4.97; clamped = 1; }
+    else if (y < -4.97) { y = -4.97; clamped = 1; }
+    double y2 = y * y;
+    double N = y * (135135.0 + y2 * (17325.0 + y2 * (378.0 + y2)));
+    double D = 135135.0 + y2 * (62370.0 + y2 * (3150.0 + y2 * 28.0));
+    double t = N / D;
+    if (deriv_out) {
+        if (clamped) {
+            *deriv_out = 0.0;
+        } else {
+            double Np = 135135.0 + y2 * (51975.0 + y2 * (1890.0 + 7.0 * y2));
+            double Dp = y * (124740.0 + y2 * (12600.0 + 168.0 * y2));
+            *deriv_out = 0.25 * (Np * D - N * Dp) / (D * D);
+        }
+    }
+    return 0.5 + 0.5 * t;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_ffn_act_fwd(int kind, double g, double up)
+{
+    if (kind == 1) {
+        double r = (g > 0.0) ? g : 0.0;
+        return r * up;
+    }
+    if (kind == 2) return wubu_kmath_gelu_tanh(g) * up;
+    if (kind == 3) {
+        double r = (g > 0.0) ? g : 0.0;
+        return r * r * up;
+    }
+    if (kind == 4) {
+        double s = wubu_kmath_fast_sigmoid_rational(g, NULL);
+        return g * s * up;
+    }
+    double sg = 1.0 / (1.0 + exp(-g));
+    return g * sg * up;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_ffn_act_bwd(int kind, double g, double up,
+                                            double dm, double *df_gate,
+                                            double *df_up)
+{
+    if (kind == 1) {
+        double r = (g > 0.0) ? g : 0.0;
+        double dr = (g > 0.0) ? 1.0 : 0.0;
+        *df_up = dm * r;
+        *df_gate = dm * up * dr;
+        return;
+    }
+    if (kind == 2) {
+        *df_up = dm * wubu_kmath_gelu_tanh(g);
+        *df_gate = dm * up * wubu_kmath_gelu_tanh_deriv(g);
+        return;
+    }
+    if (kind == 3) {
+        double r = (g > 0.0) ? g : 0.0;
+        *df_up = dm * r * r;
+        *df_gate = dm * up * 2.0 * r;
+        return;
+    }
+    if (kind == 4) {
+        double ds = 0.0;
+        double s = wubu_kmath_fast_sigmoid_rational(g, &ds);
+        *df_up = dm * g * s;
+        *df_gate = dm * up * (s + g * ds);
+        return;
+    }
+    double sg = 1.0 / (1.0 + exp(-g));
+    double sl = g * sg;
+    double dsl = sg + sl * (1.0 - sg);
+    *df_up = dm * sl;
+    *df_gate = dm * up * dsl;
+}
+
+/* Row-wise top-k magnitude mask: exactly the CPU rule in wubu_ffn_topk_mask
+ * (k passes selecting the largest |x|, ties keep the earliest index). */
+WUBU_KMATH_QUAL void wubu_kmath_topk_mask_row(const float *row, size_t cols,
+                                              size_t k, unsigned char *mask)
+{
+    for (size_t j = 0; j < cols; j++) mask[j] = 0;
+    if (k == 0u || k >= cols) {
+        for (size_t j = 0; j < cols; j++) mask[j] = 1;
+        return;
+    }
+    for (size_t it = 0; it < k; it++) {
+        size_t arg = 0u;
+        float best = -1.0f;
+        int found = 0;
+        for (size_t j = 0; j < cols; j++) {
+            if (mask[j]) continue;
+            float a = fabsf(row[j]);
+            if (!found || a > best) { best = a; arg = j; found = 1; }
+        }
+        if (!found) break;
+        mask[arg] = 1u;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Double-precision Poincare ball + ball-attention math                       */
+/* (mirrors wubu_space.c and wubu_ball_attn.c used by the CPU trainer)        */
+/* ------------------------------------------------------------------------- */
+
+WUBU_KMATH_QUAL double wubu_kmath_norm2_f64(const double *a, size_t d)
+{
+    double s = 0.0;
+    for (size_t j = 0; j < d; j++) s += a[j] * a[j];
+    return s;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_dot_f64(const double *a, const double *b, size_t d)
+{
+    double s = 0.0;
+    for (size_t j = 0; j < d; j++) s += a[j] * b[j];
+    return s;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_expmap0_f64(double c, const double *v,
+                                            double *out, size_t d)
+{
+    if (!(c > 0.0)) {
+        for (size_t j = 0; j < d; j++) out[j] = v[j];
+        return;
+    }
+    double sc = sqrt(c);
+    double n = sqrt(wubu_kmath_norm2_f64(v, d));
+    if (n < 1e-12) {
+        for (size_t j = 0; j < d; j++) out[j] = v[j];
+        return;
+    }
+    double factor = wubu_kmath_tanh_over_u(sc * n);
+    for (size_t j = 0; j < d; j++) out[j] = factor * v[j];
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_logmap0_f64(double c, const double *y,
+                                            double *out, size_t d)
+{
+    if (!(c > 0.0)) {
+        for (size_t j = 0; j < d; j++) out[j] = y[j];
+        return;
+    }
+    double sc = sqrt(c);
+    double n = sqrt(wubu_kmath_norm2_f64(y, d));
+    if (n < 1e-12) {
+        for (size_t j = 0; j < d; j++) out[j] = y[j];
+        return;
+    }
+    double arg = sc * n;
+    if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+    double factor = wubu_kmath_atanh_over_u(arg);
+    for (size_t j = 0; j < d; j++) out[j] = factor * y[j];
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_expmap0_bwd_f64(double c, const double *v,
+                                                const double *dy, double *dv,
+                                                double *dc, size_t d)
+{
+    if (!(c > 0.0)) {
+        for (size_t j = 0; j < d; j++) dv[j] = dy[j];
+        if (dc) *dc = 0.0;
+        return;
+    }
+    double sc = sqrt(c);
+    double r = sqrt(wubu_kmath_norm2_f64(v, d));
+    if (r < 1e-8) {
+        for (size_t j = 0; j < d; j++) dv[j] = dy[j];
+        if (dc) *dc = 0.0;
+        return;
+    }
+    double u = sc * r;
+    double g = wubu_kmath_tanh_over_u(u);
+    double gp = wubu_kmath_tanh_over_u_deriv(u);
+    double dot = wubu_kmath_dot_f64(dy, v, d);
+    double coef = (gp * sc / r) * dot;
+    for (size_t j = 0; j < d; j++) dv[j] = g * dy[j] + coef * v[j];
+    if (dc) *dc = gp * (r / (2.0 * sc)) * dot;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_logmap0_bwd_f64(double c, const double *y,
+                                                const double *dv, double *dy,
+                                                double *dc, size_t d)
+{
+    if (!(c > 0.0)) {
+        for (size_t j = 0; j < d; j++) dy[j] = dv[j];
+        if (dc) *dc = 0.0;
+        return;
+    }
+    double sc = sqrt(c);
+    double r = sqrt(wubu_kmath_norm2_f64(y, d));
+    if (r < 1e-8) {
+        for (size_t j = 0; j < d; j++) dy[j] = dv[j];
+        if (dc) *dc = 0.0;
+        return;
+    }
+    double u = sc * r;
+    if (u >= 1.0 - 1e-10) u = 1.0 - 1e-10;
+    double h = wubu_kmath_atanh_over_u(u);
+    double hp = wubu_kmath_atanh_over_u_deriv(u);
+    double dot = wubu_kmath_dot_f64(dv, y, d);
+    double coef = (hp * sc / r) * dot;
+    for (size_t j = 0; j < d; j++) dy[j] = h * dv[j] + coef * y[j];
+    if (dc) *dc = hp * (r / (2.0 * sc)) * dot;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_clamp_ball(double c, double *p, size_t d,
+                                                double bound)
+{
+    double r2 = wubu_kmath_norm2_f64(p, d);
+    if (!isfinite(r2)) return;
+    double q = c * r2;
+    if (q > bound) {
+        double s = sqrt(bound / q);
+        for (size_t j = 0; j < d; j++) p[j] *= s;
+    }
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_lift_fwd(double c, double tau,
+                                              const double *u, double *p,
+                                              size_t d, double bound)
+{
+    double u2 = wubu_kmath_norm2_f64(u, d);
+    if (!isfinite(u2)) {
+        for (size_t j = 0; j < d; j++) p[j] = 0.0;
+        return;
+    }
+    double denom = 1.0 + tau * u2;
+    double inv_s = (denom > 0.0 && isfinite(denom)) ? 1.0 / sqrt(denom) : 0.0;
+    double w[64];
+    if (d > 64u) {
+        for (size_t j = 0; j < d; j++) p[j] = 0.0;
+        return;
+    }
+    for (size_t j = 0; j < d; j++) w[j] = u[j] * inv_s;
+    wubu_kmath_expmap0_f64(c, w, p, d);
+    wubu_kmath_attn_clamp_ball(c, p, d, bound);
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_lift_bwd(double c, double tau,
+                                              const double *u, const double *dp,
+                                              double *du, double *dc, size_t d)
+{
+    double u2 = wubu_kmath_norm2_f64(u, d);
+    double s = sqrt(1.0 + tau * u2);
+    double inv_s = 1.0 / s;
+    double w[64], dw[64];
+    if (d > 64u) {
+        for (size_t j = 0; j < d; j++) du[j] = 0.0;
+        return;
+    }
+    for (size_t j = 0; j < d; j++) w[j] = u[j] * inv_s;
+    double dc_exp = 0.0;
+    wubu_kmath_expmap0_bwd_f64(c, w, dp, dw, &dc_exp, d);
+    *dc += dc_exp;
+    double udw = 0.0;
+    for (size_t j = 0; j < d; j++) udw += u[j] * dw[j];
+    double inv_s3 = inv_s * inv_s * inv_s;
+    for (size_t j = 0; j < d; j++)
+        du[j] = inv_s * dw[j] - tau * inv_s3 * udw * u[j];
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_midpoint_fwd(double c, const double *const *pts,
+                                                  const double *w, int n, double *out,
+                                                  size_t d, double meps, double bound)
+{
+    double mK[64];
+    if (d > 64u) {
+        for (size_t j = 0; j < d; j++) out[j] = 0.0;
+        return;
+    }
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0;
+    double S = 0.0;
+    for (int i = 0; i < n; i++) {
+        const double *p = pts[i];
+        double r2 = wubu_kmath_norm2_f64(p, d);
+        double a = 1.0 - c * r2;
+        if (a < meps) a = meps;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        S += wi * gamma;
+        double scale = 2.0 * wi / a;
+        for (size_t j = 0; j < d; j++) mK[j] += scale * p[j];
+    }
+    if (fabs(S) < 1e-15) S = 1e-15;
+    double invS = 1.0 / S;
+    double k2 = 0.0;
+    for (size_t j = 0; j < d; j++) { mK[j] *= invS; k2 += mK[j] * mK[j]; }
+    double inside = 1.0 - c * k2;
+    if (inside < 1e-15) inside = 1e-15;
+    double denom = 1.0 + sqrt(inside);
+    for (size_t j = 0; j < d; j++) out[j] = mK[j] / denom;
+    wubu_kmath_attn_clamp_ball(c, out, d, bound);
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_midpoint_bwd(double c, const double *const *pts,
+                                                  const double *w, int n,
+                                                  const double *dmP, double *const *dpts,
+                                                  double *dw, double *dc,
+                                                  size_t d, double meps)
+{
+    double mK[64], gK[64];
+    if (d > 64u) return;
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0;
+    double S = 0.0;
+    for (int i = 0; i < n; i++) {
+        const double *p = pts[i];
+        double r2 = wubu_kmath_norm2_f64(p, d);
+        double a = 1.0 - c * r2;
+        if (a < meps) a = meps;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        S += wi * gamma;
+        double scale = 2.0 * wi / a;
+        for (size_t j = 0; j < d; j++) mK[j] += scale * p[j];
+    }
+    if (fabs(S) < 1e-15) S = 1e-15;
+    double invS = 1.0 / S;
+    for (size_t j = 0; j < d; j++) mK[j] *= invS;
+
+    double k2 = wubu_kmath_norm2_f64(mK, d);
+    double inside = 1.0 - c * k2;
+    if (inside < 1e-15) inside = 1e-15;
+    double rad = sqrt(inside);
+    double q = 1.0 + rad;
+
+    double gdotM = wubu_kmath_dot_f64(dmP, mK, d);
+    double A = 1.0 / q;
+    double B = c / (q * q * (rad > 1e-15 ? rad : 1e-15));
+    for (size_t j = 0; j < d; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
+
+    *dc += gdotM * k2 / (2.0 * rad * q * q);
+
+    double hdotM = wubu_kmath_dot_f64(gK, mK, d);
+    for (int i = 0; i < n; i++) {
+        const double *p = pts[i];
+        double r2 = wubu_kmath_norm2_f64(p, d);
+        double a = 1.0 - c * r2;
+        if (a < meps) a = meps;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        double hdotv = wubu_kmath_dot_f64(gK, p, d);
+        double diff = hdotv - hdotM;
+        if (dw) {
+            double t = 0.0;
+            for (size_t j = 0; j < d; j++)
+                t += gK[j] * ((2.0 / a) * p[j] - gamma * mK[j]);
+            dw[i] += t * invS;
+        }
+        double vcoef = 4.0 * c * wi / (a * a);
+        double acc_coef = 2.0 * wi / a;
+        for (size_t j = 0; j < d; j++)
+            dpts[i][j] += invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+        *dc += invS * (2.0 * wi * r2 / (a * a)) * diff;
+    }
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_attn_geo_score_fwd(double c, double beta,
+                                                     const double *q, const double *k,
+                                                     size_t d, double deps)
+{
+    double diff2 = 0.0, q2 = 0.0, k2 = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        double dq = q[j] - k[j];
+        diff2 += dq * dq;
+        q2 += q[j] * q[j];
+        k2 += k[j] * k[j];
+    }
+    if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0)) return 0.0;
+    double d1 = 1.0 - c * q2;
+    if (d1 < deps) d1 = deps;
+    double d2 = 1.0 - c * k2;
+    if (d2 < deps) d2 = deps;
+    double delta = 2.0 * c * diff2 / (d1 * d2);
+    if (!isfinite(delta)) delta = 1e300;
+    double f;
+    if (delta < 1e-6) {
+        f = 2.0 * delta * (1.0 - delta / 6.0);
+    } else {
+        double a = acosh(1.0 + delta);
+        f = a * a;
+    }
+    double D2 = f / c;
+    double s = -0.5 * beta * D2 / sqrt((double)d);
+    return isfinite(s) ? s : 0.0;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_geo_score_bwd(double c, double beta,
+                                                   const double *q, const double *k,
+                                                   size_t d, double dL_ds,
+                                                   double *dq, double *dk,
+                                                   double *dc, double *dbeta,
+                                                   double deps)
+{
+    double diff2 = 0.0, q2 = 0.0, k2 = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        double dq_v = q[j] - k[j];
+        diff2 += dq_v * dq_v;
+        q2 += q[j] * q[j];
+        k2 += k[j] * k[j];
+    }
+    if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0) ||
+        !isfinite(dL_ds)) return;
+    double d1 = 1.0 - c * q2;
+    if (d1 < deps) d1 = deps;
+    double d2 = 1.0 - c * k2;
+    if (d2 < deps) d2 = deps;
+    double delta = 2.0 * c * diff2 / (d1 * d2);
+    if (!isfinite(delta)) delta = 1e300;
+    double f, fp;
+    if (delta < 1e-6) {
+        f = 2.0 * delta * (1.0 - delta / 6.0);
+        fp = 2.0 * (1.0 - delta / 3.0);
+    } else {
+        double a = acosh(1.0 + delta);
+        f = a * a;
+        fp = 2.0 * a / (sqrt(delta) * sqrt(delta + 2.0));
+    }
+    double D2 = f / c;
+    double sqD = sqrt((double)d);
+    double s_delta = -0.5 * beta * fp / (c * sqD);
+    double pdelta_pc = delta / c
+                     + 2.0 * c * diff2 * (q2 * d2 + k2 * d1) / ((d1 * d2) * (d1 * d2));
+    double s_c = 0.5 * beta * f / (sqD * c * c);
+    double s_beta = -0.5 * D2 / sqD;
+
+    double L_delta = dL_ds * s_delta;
+    *dc += dL_ds * s_c + L_delta * pdelta_pc;
+    *dbeta += dL_ds * s_beta;
+
+    double g = 4.0 * c / (d1 * d2);
+    double cdiff_d1 = c * diff2 / d1;
+    double cdiff_d2 = c * diff2 / d2;
+    for (size_t j = 0; j < d; j++) {
+        double qk = q[j] - k[j];
+        dq[j] += L_delta * g * (qk + cdiff_d1 * q[j]);
+        dk[j] += L_delta * g * (-qk + cdiff_d2 * k[j]);
+    }
+}
+
+/* Gated DeltaNet-2 single-token state step (basic rule, no slow/surprise
+ * extensions). Mirrors delta_block_forward / delta_block_backward. */
+WUBU_KMATH_QUAL void wubu_kmath_delta_step_fwd(const double *kraw, const double *qraw,
+                                               const double *v, double za, double zb,
+                                               const float *state_prev, float *state_out,
+                                               double *o_out, double *alpha_out,
+                                               double *beta_out, size_t R, double eps)
+{
+    double k[64], q[64], e[64];
+    double nk = eps, nq = eps;
+    for (size_t r = 0; r < R; r++) {
+        nk += kraw[r] * kraw[r];
+        nq += qraw[r] * qraw[r];
+    }
+    double rk_n = 1.0 / sqrt(nk);
+    double rq_n = 1.0 / sqrt(nq);
+    for (size_t r = 0; r < R; r++) {
+        k[r] = kraw[r] * rk_n;
+        q[r] = qraw[r] * rq_n;
+    }
+    double alpha = 1.0 / (1.0 + exp(-za));
+    double beta = 1.0 / (1.0 + exp(-zb));
+    for (size_t i = 0; i < R; i++) {
+        double pi = 0.0;
+        if (state_prev) {
+            for (size_t j = 0; j < R; j++)
+                pi += (double)state_prev[i * R + j] * k[j];
+        }
+        e[i] = v[i] - alpha * pi;
+    }
+    for (size_t i = 0; i < R; i++) {
+        for (size_t j = 0; j < R; j++) {
+            double prev = state_prev ? (double)state_prev[i * R + j] : 0.0;
+            state_out[i * R + j] = (float)(alpha * prev + beta * e[i] * k[j]);
+        }
+    }
+    for (size_t i = 0; i < R; i++) {
+        double acc = 0.0;
+        for (size_t j = 0; j < R; j++) acc += (double)state_out[i * R + j] * q[j];
+        o_out[i] = acc;
+    }
+    if (alpha_out) *alpha_out = alpha;
+    if (beta_out) *beta_out = beta;
+}
+
+/* Reverse-mode single-step gradient of the delta rule. G is the running
+ * dS (R x R, double). On return: dk/dq/dv/dza/dzb are ACCUMULATED and G holds
+ * the gradient wrt the previous state. */
+WUBU_KMATH_QUAL void wubu_kmath_delta_step_bwd(const double *kraw, const double *qraw,
+                                               const double *v, double alpha, double beta,
+                                               const float *state_prev, const float *state_cur,
+                                               const double *dout, double *d_kraw,
+                                               double *d_qraw, double *dv,
+                                               double *dza, double *dzb,
+                                               double G[64 * 64], size_t R, double eps)
+{
+    double k[64], q[64], p[64], e[64], dq[64], de[64], dk[64], hk[64];
+    double nk = eps, nq = eps;
+    for (size_t r = 0; r < R; r++) {
+        nk += kraw[r] * kraw[r];
+        nq += qraw[r] * qraw[r];
+    }
+    double rk_n = 1.0 / sqrt(nk);
+    double rq_n = 1.0 / sqrt(nq);
+    for (size_t r = 0; r < R; r++) {
+        k[r] = kraw[r] * rk_n;
+        q[r] = qraw[r] * rq_n;
+    }
+
+    /* o_t = S_t q_t, G += do_t q_t^T, dq = S_t^T do_t */
+    for (size_t j = 0; j < R; j++) dq[j] = 0.0;
+    for (size_t i = 0; i < R; i++) {
+        const float *St_i = state_cur + i * R;
+        double doi = dout[i];
+        double *G_i = G + i * R;
+        for (size_t j = 0; j < R; j++) {
+            G_i[j] += doi * q[j];
+            dq[j] += (double)St_i[j] * doi;
+        }
+    }
+
+    /* p_t = S_{t-1} k_t, e_t = v_t - alpha * p_t */
+    for (size_t i = 0; i < R; i++) {
+        double pi = 0.0;
+        if (state_prev) {
+            const float *Sp_i = state_prev + i * R;
+            for (size_t j = 0; j < R; j++) pi += (double)Sp_i[j] * k[j];
+        }
+        p[i] = pi;
+        e[i] = v[i] - alpha * pi;
+    }
+
+    double dalpha = 0.0, dbeta = 0.0;
+    for (size_t j = 0; j < R; j++) dk[j] = 0.0;
+    for (size_t i = 0; i < R; i++) {
+        const double *G_i = G + i * R;
+        double hki = 0.0;
+        if (state_prev) {
+            const float *Sp_i = state_prev + i * R;
+            for (size_t j = 0; j < R; j++) {
+                hki += G_i[j] * k[j];
+                dalpha += G_i[j] * (double)Sp_i[j];
+            }
+        } else {
+            for (size_t j = 0; j < R; j++) hki += G_i[j] * k[j];
+        }
+        hk[i] = hki;
+        dbeta += e[i] * hki;
+    }
+    for (size_t i = 0; i < R; i++) {
+        const double *G_i = G + i * R;
+        de[i] = beta * hk[i];
+        double dp_i = -alpha * de[i];
+        dalpha -= de[i] * p[i];
+        double bei = beta * e[i];
+        if (state_prev) {
+            const float *Sp_i = state_prev + i * R;
+            for (size_t j = 0; j < R; j++)
+                dk[j] += G_i[j] * bei + (double)Sp_i[j] * dp_i;
+        } else {
+            for (size_t j = 0; j < R; j++) dk[j] += G_i[j] * bei;
+        }
+    }
+
+    /* Propagate G to S_{t-1}: G_{t-1} = alpha G_t + dp_t k_t^T */
+    for (size_t i = 0; i < R; i++) {
+        double *G_i = G + i * R;
+        double dp_i = -alpha * de[i];
+        for (size_t j = 0; j < R; j++) G_i[j] = alpha * G_i[j] + dp_i * k[j];
+    }
+
+    /* Normalization backward (writes absolute gradients into d_kraw/d_qraw/dv) */
+    double kdotdk = 0.0, qdotdq = 0.0;
+    for (size_t r = 0; r < R; r++) {
+        kdotdk += kraw[r] * dk[r];
+        qdotdq += qraw[r] * dq[r];
+    }
+    double rk3 = rk_n * rk_n * rk_n;
+    double rq3 = rq_n * rq_n * rq_n;
+    for (size_t r = 0; r < R; r++) {
+        d_kraw[r] = rk_n * dk[r] - rk3 * kdotdk * kraw[r];
+        d_qraw[r] = rq_n * dq[r] - rq3 * qdotdq * qraw[r];
+        dv[r] = de[r];
+    }
+
+    double sa = alpha * (1.0 - alpha);
+    double sb = beta * (1.0 - beta);
+    *dza = dalpha * sa;
+    *dzb = dbeta * sb;
+}
+
+
+/* ------------------------------------------------------------------------- */
 /* Host row-level drivers (parity gate only; never compiled into device code) */
 /* ------------------------------------------------------------------------- */
 

@@ -278,3 +278,50 @@ make -j4 test_wubu_gpu_adamw_parity
 make -j4 test_wubu_gpu_muon_parity
 ./test_wubu_gpu_muon_parity
 ```
+
+---
+
+## 8. Device trainer feature parity — Muon, GeGLU/top-k FFN, softcap/z-loss, ball attention, DeltaNet-2
+
+The live checkpoint `live/hermes/mine.wubu` (opt_type=1 Muon, ffn_act=2 GeGLU,
+logit_softcap=30, z_loss=1e-4, attn_window=16 with nested shell, delta_mem=1
+rank 8) and the hive training flags (`--ffn-act geglu`) could not run on the
+device trainer, which only accepted AdamW + SwiGLU with attention and memory
+disabled.
+
+The CUDA trainer now implements, on device and mirrored by host-compilable
+helpers in `src/wubu_gpu_kernel_math.h`:
+
+- FFN activations: SwiGLU, ReGLU, GeGLU (tanh-GELU), ReLU^2 and fast rational
+  SiLU, plus the row-wise top-k magnitude mask (`wubu_ffn_topk_mask`).
+- Cross-entropy with logit softcap and z-loss.
+- Muon: Nesterov momentum + the production quintic Newton-Schulz
+  (`wubu_newton_schulz5`: Frobenius pre-scale, transpose for rows > cols,
+  orthogonality early exit, aspect scale) over the six hidden matrices per
+  layer; AdamW still updates every other segment.
+- Ball attention (windowed geodesic scores, nested shell midpoint, softmax,
+  Einstein-midpoint readout, log-map) with exact forward/backward matching
+  `wubu_ball_attn_forward`; qk-norm/diff/mix/GQA/MLA/score-softcap/evict stay
+  rejected fail-closed.
+- Gated DeltaNet-2 memory (rank R, normalized keys/queries, alpha/beta gates,
+  state recurrence and full reverse-mode BPTT); slow/surprise/clip/decoupled
+  variants stay rejected fail-closed.
+
+The device ``wubu_cuda_trainer_config_supported`` gate now accepts those
+configs (rejecting only the unsupported sub-variants), ``wubu_gpu_train_loop``
+accepts Muon and no longer refuses z-loss, and ``wubu_cuda_trainer_sync`` copies
+the Muon momentum buffer back alongside the AdamW moments.
+
+Measured parity (host parity gate, no GPU required):
+``test_wubu_gpu_kernel_parity`` adds FFN forward/backward (all five kinds),
+top-k mask, a full ball-attention forward vs ``wubu_ball_attn_forward``
+(max_abs 8.9e-8), attention lift/score finite-difference checks (<= 1e-10),
+and the DeltaNet step reverse-mode gradient vs central differences.
+``scripts/wubu_cuda_probe.sh`` now also trains a small model with the
+live-checkpoint feature set (Muon + GeGLU + top-k + softcap + z-loss +
+attention window + DeltaNet) and fails unless the trainer reports
+``on_device=yes`` and its loss/parameter trajectory matches the CPU reference.
+
+## Per-layer scratch sizing
+
+The attention scratch slab holds 11 `T*D` float buffers per layer and the delta-memory slab holds 8 `T*DR` float buffers per layer. Both were one buffer short, which crashed CUDA training on checkpoints with ball attention enabled. `tests/test_cuda_scratch_layout.py` compiles the layout code on the host and checks that each allocation matches what is carved from it. It runs in Gate DB and at the start of `scripts/wubu_cuda_probe.sh`.

@@ -74,19 +74,19 @@ static WuBuAdamWConfig gpu_train_adamw_config(const WuBuTrainConfig *tcfg)
     return ac;
 }
 
-/* Hand a resumed checkpoint's optimizer over to AdamW when it was trained
- * with Muon / Riemannian-Muon / MP-2S. The device trainer is AdamW-only, so
- * convert instead of refusing to train; wubu_model_convert_optimizer resets
- * the incompatible momentum buffers so the handoff is deterministic. */
+/* Hand a resumed checkpoint's optimizer over to AdamW when it uses an
+ * optimizer the device trainer cannot run (Riemannian-Muon / MP-2S; plain
+ * Muon runs natively on the device). wubu_model_convert_optimizer resets the
+ * incompatible momentum buffers so the handoff is deterministic. */
 static void gpu_train_handoff_optimizer(WuBuModel *m)
 {
     if (!m) return;
     const uint32_t opt = m->cfg.opt_type;
-    if (opt == (uint32_t)WUBU_OPT_ADAMW) return;
+    if (opt == (uint32_t)WUBU_OPT_ADAMW || opt == (uint32_t)WUBU_OPT_MUON) return;
     if (wubu_model_convert_optimizer(m, WUBU_OPT_ADAMW) == 0) {
         fprintf(stderr,
                 "[WuBu GPU TRAIN] optimizer handoff: opt_type=%u -> AdamW "
-                "(device trainer is AdamW-only; momentum buffers reset)\n",
+                "(device trainer cannot run this optimizer; momentum buffers reset)\n",
                 (unsigned)opt);
     }
 }
@@ -95,15 +95,19 @@ static int gpu_train_validate_config(WuBuModel *m, const WuBuTrainConfig *tcfg,
                                      size_t *out_windows)
 {
     if (!m || !tcfg || !out_windows) return -1;
-    /* The device trainer only implements decoupled AdamW. Muon/Riemannian-Muon
-     * and MP-2S checkpoints are handed over to AdamW before this check, so a
-     * non-AdamW model here means the handoff did not run. */
-    if (m->cfg.opt_type != (uint32_t)WUBU_OPT_ADAMW) {
-        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW only\n");
+    /* The device trainer implements decoupled AdamW and Muon. Checkpoints
+     * trained with other optimizers are handed over to AdamW before this
+     * check (gpu_train_handoff_optimizer). */
+    if (m->cfg.opt_type != (uint32_t)WUBU_OPT_ADAMW &&
+        m->cfg.opt_type != (uint32_t)WUBU_OPT_MUON) {
+        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW/Muon only\n");
         return -3;
     }
-    if (tcfg->z_loss > 0.0) {
-        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: z_loss is not implemented by the CUDA trainer\n");
+        tcfg->muon_polar_express || tcfg->cautious_opt || tcfg->normuon ||
+        tcfg->muon_gram_ns || tcfg->muon_soft_alpha > 0.0 ||
+        tcfg->muon_aspect_scale || tcfg->muon_io_clip > 0.0) {
+        fprintf(stderr,
+                "[WuBu GPU TRAIN] ERROR: requested Muon variant is not wired to the CUDA trainer\n");
         return -3;
     }
     if (tcfg->stoch_loops || tcfg->ema_decay > 0.0 || tcfg->async_step ||

@@ -10,8 +10,12 @@
 # plus manifest.json after a verified BPC improvement.
 set -euo pipefail
 
+REPO_DIR="${WUBU_REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+REPO="${WUBU_HF_REPO:-}"
+if [ -z "$REPO" ] && [ -r "$REPO_DIR/config/hive_hub_repo" ]; then
+  REPO="$(tr -d '[:space:]' < "$REPO_DIR/config/hive_hub_repo")"
+fi
 NODE=""
-REPO="WaefreBeorn/WuBu-v0.01"
 ONCE=0
 INTERVAL="${WUBU_HIVE_INTERVAL:-30}"
 SKIP_PULL="${WUBU_HIVE_SKIP_PULL:-0}"
@@ -19,12 +23,12 @@ SKIP_BUILD="${WUBU_HIVE_SKIP_BUILD:-0}"
 PASSTHRU=()
 
 usage() {
-  cat <<'USAGE'
+  cat <<USAGE
 Usage: bash scripts/wubu_hive_node.sh --node NAME [--repo OWNER/REPO] [--once]
 
 Options handled by this wrapper:
   --node NAME        node name (published under peers/NAME/)        [required]
-  --repo OWNER/REPO  Hugging Face repo acting as the hive hub       [WaefreBeorn/WuBu-v0.01]
+  --repo OWNER/REPO  Hugging Face repo acting as the hive hub       [${REPO:-unset}]
   --once             run a single cycle and exit
   --interval SEC     sleep between cycles                           [30]
   --no-pull          skip git pull main
@@ -56,7 +60,6 @@ if [ -z "$NODE" ]; then
   exit 2
 fi
 
-REPO_DIR="${WUBU_REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 cd "$REPO_DIR"
 mkdir -p checkpoints/hive
 
