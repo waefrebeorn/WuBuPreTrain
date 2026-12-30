@@ -34,9 +34,11 @@ tests) is the shared state.
    Parquet mix the daemon uses (`hf_omni_catalog.stream_profile_specs("default")`,
    falling back to the daemon's four-basin default), streamed by
    `scripts/stream_parquet.py` (DRR scheduler, quality filter, dedup).
-   Each node adds its own deterministic row offset (`node_data_offset(NAME)`,
-   overridable with `--data-offset`) so the two machines train on disjoint
-   data. `wubu_fast` runs with `--gpu-backend auto --physics-scale grow`; the
+   Each node adds its own deterministic, bounded hash-slot row offset
+   (`node_data_offset(NAME)`, overridable with `--data-offset`) to decorrelate
+   the two machines' streams. Slots can collide and ranges can still overlap,
+   so this is not a disjoint shard. `wubu_fast` runs with
+   `--gpu-backend auto --physics-scale grow`; the
    growth ceiling `--scale-max-params` is derived from free VRAM reported by
    `nvidia-smi` when a GPU is present. Training does not override the resumed
    checkpoint's FFN activation, so SwiGLU checkpoints stay trainable on CUDA. A RAM-resident replay store is written
@@ -78,7 +80,8 @@ All other flags go to `scripts/wubu_hive_node.py`: `--no-train`,
 `--no-publish`, `--no-merge`, `--steps`, `--batch`, `--workers`, `--lr`,
 `--seed`, `--max-bytes`, `--gpu-backend`, `--physics-scale`,
 `--scale-check-every`, `--scale-max-params`, `--data-offset`,
-`--replay-fraction`, `--replay-cap-bytes`, `--min-bpc-delta`.
+`--replay-fraction`, `--replay-cap-bytes`, `--min-bpc-delta`,
+`--doremi-weights PATH`.
 
 Per-cycle telemetry lands in `<work-dir>/cycle_report.json` (default
 `checkpoints/hive/cycle_report.json`) and the training log in

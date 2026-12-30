@@ -51,8 +51,9 @@ from typing import Any, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+for _path in (REPO_ROOT, SCRIPTS_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 HF_ENDPOINT = "https://huggingface.co"
 WUBU_MAGIC = b"WUBUWUBU"
@@ -740,10 +741,16 @@ def default_mix_spec(node_offset: int = 0) -> list[dict[str, Any]]:
     return mix
 
 
-def node_data_offset(node: str, span_rows: int = 100000) -> int:
-    """Deterministic disjoint data offset per node."""
+def node_data_offset(node: str, slots: int = 256, stride_rows: int = 500) -> int:
+    """Deterministic per-node row offset (best-effort stream decorrelation).
+
+    The offset is derived from a bounded hash slot, so two nodes normally
+    start at different rows. Slots can collide and streams can still overlap:
+    this is not a disjoint shard.
+    """
     digest = hashlib.sha256(node.encode("utf-8")).hexdigest()
-    return (int(digest[:8], 16) % max(1, span_rows - 1) + 1) * 1000
+    slot = int(digest[:8], 16) % max(1, slots)
+    return slot * max(0, stride_rows)
 
 
 def vram_param_budget(bytes_per_param: int = 24,
@@ -791,8 +798,7 @@ def build_train_commands(repo_root: Path, node: str, start_ckpt: str,
         if args.dedup:
             stream_cmd.append("--dedup")
         if args.doremi_weights and os.path.isfile(args.doremi_weights):
-            stream_cmd += ["--doremi-weights-file", args.doremi_weights,
-                           "--update-doremi-weights"]
+            stream_cmd += ["--doremi-weights-file", args.doremi_weights]
     wubu_cmd = [
         str(repo_root / "wubu_fast"),
         "--stream-stdin",
@@ -958,7 +964,13 @@ def run_cycle(args: argparse.Namespace) -> int:
             if merged_score.get("bpc") is not None and merged_score["bpc"] < best["bpc"]:
                 best = merged_score | {"peer": f"merge:{args.node}",
                                        "hub_key": str(merged_path)}
-                report["best"]["merge_adopted"] = True
+                report["best"] = {
+                    "checkpoint": best.get("hub_key"),
+                    "peer": best.get("peer"),
+                    "bpc": best["bpc"],
+                    "shape": best.get("shape"),
+                    "merge_adopted": True,
+                }
     if args.merge:
         for shape, members in groups.items():
             if shape == best_shape or len(members) < 2:
@@ -970,7 +982,13 @@ def run_cycle(args: argparse.Namespace) -> int:
                 if merged_score.get("bpc") is not None and merged_score["bpc"] < best["bpc"]:
                     best = merged_score | {"peer": f"universal:{members[0].get('peer')}",
                                            "hub_key": str(merged_path)}
-                    report["best"]["universal_merge_adopted"] = True
+                    report["best"] = {
+                        "checkpoint": best.get("hub_key"),
+                        "peer": best.get("peer"),
+                        "bpc": best["bpc"],
+                        "shape": best.get("shape"),
+                        "universal_merge_adopted": True,
+                    }
                 break
 
     if args.no_train:

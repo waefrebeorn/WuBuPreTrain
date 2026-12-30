@@ -40,7 +40,7 @@ python3 scripts/wubu_dory_ripper.py --offline-self-test
 python3 -m tools.gpu_cluster.registry --json && ./scripts/wubu_gpu_full_send.sh providers --eligible --json  # strict US free-GPU registry + runtime selection
 
 # Two-machine hive node (score peers on union val, merge, stream-train, publish best):
-bash scripts/wubu_hive_node.sh --node NAME [--repo WaefreBeorn/WuBu-v0.01] [--once]  # see docs/HIVE_NODE.md
+bash scripts/wubu_hive_node.sh --node NAME [--repo WaefreBeorn/WuBu-v0.01] [--once]  # see docs/HIVE_NODE.md; bounded node offsets, same-shape outer merge, DoReMi weights
 # Peer discovery now lists HF `peers/` recursively (paginated): nested peer manifests are found instead of reported as `peers=0`.
 ```
 
