@@ -95,6 +95,50 @@ run_periodic_qwen_eval() {
   disown 2>/dev/null || true
 }
 
+# Synthetic long-context retrieval (NIAH) training stage. Generates a fresh
+# multi-needle key/value corpus and continues training from the live checkpoint
+# with a context window that covers the whole haystack + question example.
+run_longctx_retrieval_training() {
+  local cycle="$1" steps="$2" examples="$3" val_examples="$4"
+  local doc_bytes="$5" needles="$6" lr="$7" batch="$8" window="$9"
+  [ -f "$REPO_DIR/scripts/wubu_longctx_train.py" ] || return 0
+  [ -x "$REPO_DIR/wubu_fast" ] || return 0
+  [ -f "$CKPT" ] || return 0
+  local work_dir="$REPO_DIR/checkpoints/longctx"
+  local train_txt="$work_dir/niah_train.txt"
+  local val_txt="$work_dir/niah_val.txt"
+  local tmp_ckpt="${CKPT}.longctx.tmp"
+  local seed=$((20261229 + cycle))
+  mkdir -p "$work_dir"
+  if ! python3 "$REPO_DIR/scripts/wubu_longctx_train.py" \
+      --out "$train_txt" --val-out "$val_txt" \
+      --examples "$examples" --val-examples "$val_examples" \
+      --document-bytes "$doc_bytes" --needles "$needles" \
+      --seed "$seed" --window-bytes "$window" >> "$DAEMON_LOG" 2>&1; then
+    echo "[daemon] longctx corpus generation failed (cycle=$cycle)" >> "$DAEMON_LOG"
+    return 1
+  fi
+  rm -f "$tmp_ckpt"
+  if ! "$REPO_DIR/wubu_fast" --train "$train_txt" --val "$val_txt" \
+      --resume "$CKPT" --save "$tmp_ckpt" --steps "$steps" \
+      --batch "$batch" --workers "${WORKERS:-4}" --lr "$lr" \
+      --ctx-len "$window" --attn-window "$window" >> "$DAEMON_LOG" 2>&1; then
+    rm -f "$tmp_ckpt"
+    echo "[daemon] longctx retrieval training failed (cycle=$cycle)" >> "$DAEMON_LOG"
+    return 1
+  fi
+  if [ -f "$REPO_DIR/scripts/wubu_ckpt_tool.py" ] && \
+     ! python3 "$REPO_DIR/scripts/wubu_ckpt_tool.py" verify "$tmp_ckpt" >> "$DAEMON_LOG" 2>&1; then
+    rm -f "$tmp_ckpt"
+    echo "[daemon] longctx checkpoint verify failed (cycle=$cycle)" >> "$DAEMON_LOG"
+    return 1
+  fi
+  mv -f "$tmp_ckpt" "$CKPT"
+  printf -- '[%s] cycle=%s status=longctx steps=%s examples=%s doc=%s needles=%s window=%s lr=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cycle" "$steps" "$examples" \
+    "$doc_bytes" "$needles" "$window" "$lr" >> "$LOG_MD"
+}
+
 log_english_sample() {
   local cycle="$1"
   [ -f "$CKPT" ] || return 0
@@ -198,6 +242,19 @@ sc_every    = clamp_int(cfg.get("scorecard_every_cycles"), 0, 1000, 10)
 sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 200)
 qwen_every  = clamp_int(cfg.get("qwen_eval_every_cycles"), 0, 10000, 20)
 sample_every = clamp_int(cfg.get("sample_every_cycles"), 0, 10000, 5)
+# Synthetic long-context retrieval (NIAH) training. Runs periodically by
+# default (0 disables it); the training window must cover the whole
+# haystack+question example or the needle and query never co-occur in a
+# context window (wubu_longctx_train.py fails closed on that mismatch).
+longctx_every   = clamp_int(cfg.get("longctx_every_cycles"), 0, 10000, 20)
+longctx_steps   = clamp_int(cfg.get("longctx_steps"), 0, 100000, 200)
+longctx_examples = clamp_int(cfg.get("longctx_examples"), 1, 50000, 200)
+longctx_val_examples = clamp_int(cfg.get("longctx_val_examples"), 1, 10000, 24)
+longctx_doc_bytes = clamp_int(cfg.get("longctx_document_bytes"), 64, 8192, 128)
+longctx_needles = clamp_int(cfg.get("longctx_needles"), 1, 16, 2)
+longctx_lr      = clamp_float(cfg.get("longctx_lr"), 1e-6, 0.1, 0.001)
+longctx_batch   = clamp_int(cfg.get("longctx_batch"), 1, 128, 4)
+longctx_window  = clamp_int(cfg.get("longctx_window_bytes"), 64, 8192, 512)
 scheduler   = str(cfg.get("scheduler", "drr")).lower()
 if scheduler not in ("weighted", "drr"):
     scheduler = "weighted"
@@ -273,7 +330,7 @@ for k, flag, allowed in [
 extra_flags = " ".join(extra)
 mix_json = json.dumps(mix, separators=(",", ":"))
 stream_flags_str = " ".join(stream_flags)
-print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}")
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{longctx_every}|{longctx_steps}|{longctx_examples}|{longctx_val_examples}|{longctx_doc_bytes}|{longctx_needles}|{longctx_lr}|{longctx_batch}|{longctx_window}")
 PYEOF
 }
 
@@ -541,7 +598,7 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS LONGCTX_EVERY LONGCTX_STEPS LONGCTX_EXAMPLES LONGCTX_VAL_EXAMPLES LONGCTX_DOC_BYTES LONGCTX_NEEDLES LONGCTX_LR LONGCTX_BATCH LONGCTX_WINDOW <<< "$(read_cfg "$cycle")"
   EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
   DOREMI_ARG=""
@@ -623,6 +680,13 @@ PYEOF
     # Periodic lightweight Qwen3-standards eval on a snapshot (single-flight)
     if [ "$QWEN_EVERY" -gt 0 ] && [ $((cycle % QWEN_EVERY)) -eq 0 ]; then
       run_periodic_qwen_eval "$cycle" || true
+    fi
+
+    # Periodic synthetic long-context retrieval (NIAH) training
+    if [ "$LONGCTX_EVERY" -gt 0 ] && [ $((cycle % LONGCTX_EVERY)) -eq 0 ]; then
+      run_longctx_retrieval_training "$cycle" "$LONGCTX_STEPS" "$LONGCTX_EXAMPLES" \
+        "$LONGCTX_VAL_EXAMPLES" "$LONGCTX_DOC_BYTES" "$LONGCTX_NEEDLES" \
+        "$LONGCTX_LR" "$LONGCTX_BATCH" "$LONGCTX_WINDOW" || true
     fi
   else
     stream_rc=$?
