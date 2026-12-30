@@ -96,7 +96,7 @@ static void run_real_ckpt_bench(void)
     WuBuAdamWConfig ac = wubu_adamw_config_default();
     WuBuGpuModelStepResult res;
     memset(&res, 0, sizeof(res));
-    PROBE_CHECK(wubu_gpu_trainer_step(tr, tok, T, 0.0, 1.0, &ac, &res) == 0, "bench parity step failed");
+    PROBE_CHECK(wubu_gpu_trainer_step(tr, tok, T, 1e-6, 1.0, &ac, &res) == 0, "bench parity step failed");
     double rel = fabs(res.loss_before - cpu_loss) / (cpu_loss > 1.0 ? cpu_loss : 1.0);
     printf("[cuda-probe] real-ckpt loss cpu=%.6f gpu=%.6f rel=%.3e\n", cpu_loss, res.loss_before, rel);
     PROBE_CHECK(isfinite(rel) && rel < 5e-3, "real checkpoint loss diverges from CPU");
