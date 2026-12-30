@@ -932,6 +932,7 @@ static void self_teacher_print_usage(FILE *out)
         "  --teacher-gate-compatibility 0|1  also require the teacher KL step to reduce oracle CE\n"
         "  --distill-empty-step-noop 0|1     skip the student update when no target was kept\n"
         "  --teacher-target-oracle 0|1       gated positions use a hard oracle-byte target\n"
+        "  --oracle-target-gap F             oracle-vs-zero logit gap at temperature 1\n"
         "  --consensus-samples N      tutor rollouts per question (k; <2 disables)\n"
         "  --consensus-threshold F    required modal answer fraction in (0,1]\n"
         "  --teacher-adapt-steps N    privileged teacher adaptation updates per step\n"
@@ -1110,6 +1111,10 @@ static int self_teacher_set_kv(WuBuWizardSelfTeacherConfig *cfg,
     if (strcmp(key, "teacher_target_oracle") == 0) {
         if (parse_u64(val, &u) != 0) return -1;
         cfg->teacher_target_oracle = (uint32_t)(u != 0u); return 0;
+    }
+    if (strcmp(key, "oracle_target_gap") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->oracle_target_gap = d; return 0;
     }
     if (strcmp(key, "consensus_samples") == 0) {
         if (parse_u64(val, &u) != 0) return -1;

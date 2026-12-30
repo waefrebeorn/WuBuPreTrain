@@ -21,6 +21,8 @@
 
 static int g_pass = 0;
 static int g_fail = 0;
+static bool g_seed7_measured = false;
+static WuBuWizardSelfTeacherReport g_seed7_rep;
 
 #define CHECK(cond, fmt, ...) do { \
     if (cond) { g_pass++; } \
@@ -55,6 +57,8 @@ static void test_defaults(void)
               cfg.distill_empty_step_noop == 0u &&
               cfg.teacher_target_oracle == 0u,
           "new gates default off to preserve the Lane 16 default path");
+    CHECK(isfinite(cfg.oracle_target_gap) && cfg.oracle_target_gap > 0.0,
+          "default oracle_target_gap > 0 (%.3f)", cfg.oracle_target_gap);
 }
 
 static void test_view_isolation(void)
@@ -1168,7 +1172,7 @@ static void test_oracle_target_row(void)
     printf("[20] hard oracle target row is a temperature-scaled one-hot\n");
     float row[8];
     for (uint32_t v = 0u; v < 8u; v++) row[v] = 123.0f;
-    CHECK(wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 2.0),
+    CHECK(wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 2.0, 40.0),
           "oracle target row built");
     CHECK(row[3] == 80.0f, "oracle byte peak scales with temperature (%.3f)",
           row[3]);
@@ -1177,14 +1181,35 @@ static void test_oracle_target_row(void)
         if (v != 3u && row[v] != 0.0f) others_zero = false;
     }
     CHECK(others_zero, "every non-oracle logit is zero");
-    CHECK(!wubu_wizard_self_teacher_oracle_target_row(NULL, 8u, 3u, 2.0),
+    CHECK(wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 2.0, 10.0),
+          "oracle target row built with a non-default configured gap");
+    CHECK(row[3] == 20.0f,
+          "configured logit gap is honored, not hardcoded (%.3f)", row[3]);
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(NULL, 8u, 3u, 2.0, 40.0),
           "NULL row fails closed");
-    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 8u, 2.0),
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 8u, 2.0, 40.0),
           "out-of-vocabulary oracle byte fails closed");
-    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 0.0),
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 0.0, 40.0),
           "zero temperature fails closed");
-    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, NAN),
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, NAN, 40.0),
           "non-finite temperature fails closed");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 2.0, 0.0),
+          "zero logit gap fails closed");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 2.0, NAN),
+          "non-finite logit gap fails closed");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 1.0e-50, 40.0),
+          "temperature whose logit peak underflows to zero fails closed");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 1.0, 1.0e-50),
+          "gap whose logit peak underflows to zero fails closed");
+
+    WuBuWizardSelfTeacherConfig bad;
+    wubu_wizard_self_teacher_default_cfg(&bad);
+    bad.teacher_target_oracle = 1u;
+    bad.oracle_target_gap = 0.0;
+    WuBuWizardSelfTeacherReport badrep;
+    memset(&badrep, 0, sizeof(badrep));
+    CHECK(wubu_wizard_self_teacher_run(&bad, &badrep) != 0,
+          "oracle mode rejects a non-positive configured gap");
 }
 
 /* Strict numeric regression for the Phase 21 Lane 21 seed-7 loss:
@@ -1221,6 +1246,7 @@ static void test_seed7_oracle_target_numeric(void)
     cfg.teacher_gate_compatibility = 1u;
     cfg.distill_empty_step_noop = 1u;
     cfg.teacher_target_oracle = 1u;
+    cfg.oracle_target_gap = 40.0;
     cfg.eval_tokens = 20000u;
     cfg.seed = 7u;
     cfg.min_bpc_gain = 0.0;
@@ -1230,6 +1256,8 @@ static void test_seed7_oracle_target_numeric(void)
     WuBuWizardSelfTeacherReport rep;
     memset(&rep, 0, sizeof(rep));
     int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    g_seed7_rep = rep;
+    g_seed7_measured = true;
     printf("    seed7: rc=%d baseline=%.10f student=%.10f gain=%.10f "
            "kept=%zu/%zu\n",
            rc, rep.baseline_bpc, rep.student_bpc, rep.bpc_gain,
@@ -1248,6 +1276,42 @@ static void test_seed7_oracle_target_numeric(void)
           rep.teacher_gate_positions_kept);
 }
 
+/* Parse one numeric row of the Lane 97 "measured before/after" table:
+ *   | seed | arm | `baseline_bpc` | `student_bpc` | `bpc_gain` | `kept / positions` |
+ * Returns false if the row is absent or malformed, so the doc test fails
+ * closed instead of matching a number that merely appears somewhere. */
+static bool parse_oracle_sweep_row(const char *section, int seed,
+                                   const char *arm, double *baseline,
+                                   double *student, double *gain,
+                                   int *kept, int *positions)
+{
+    if (!section || !arm) return false;
+    char needle[80];
+    snprintf(needle, sizeof(needle), "| %d | %s |", seed, arm);
+    const char *p = strstr(section, needle);
+    if (!p) return false;
+    const char *eol = strchr(p, '\n');
+    size_t len = eol ? (size_t)(eol - p) : strlen(p);
+    char line[256];
+    if (len == 0u || len >= sizeof(line)) return false;
+    memcpy(line, p, len);
+    line[len] = '\0';
+    int got_seed = 0;
+    char arm_buf[32];
+    double b = 0.0, s = 0.0, g = 0.0;
+    int k = 0, pos = 0;
+    int n = sscanf(line,
+                   "| %d | %31s | `%lf` | `%lf` | `%lf` | `%d / %d` |",
+                   &got_seed, arm_buf, &b, &s, &g, &k, &pos);
+    if (n != 7 || got_seed != seed || strcmp(arm_buf, arm) != 0) return false;
+    if (baseline) *baseline = b;
+    if (student) *student = s;
+    if (gain) *gain = g;
+    if (kept) *kept = k;
+    if (positions) *positions = pos;
+    return true;
+}
+
 static void test_doc_truthfulness(void)
 {
     printf("[9] seed-sweep docs record the remaining baseline losses\n");
@@ -1256,6 +1320,78 @@ static void test_doc_truthfulness(void)
     CHECK(wt_doc != NULL, "docs/WIZARD_PRIVILEGED_SELF_TEACHER.md readable");
     CHECK(readme != NULL, "README.md readable");
     if (wt_doc) {
+        /* Lane 97 numeric truthfulness: parse the table rows and recompute
+         * bpc_gain from baseline/student instead of substring matching. */
+        const char *l97 = strstr(
+            wt_doc, "## Hard oracle targets for gated positions (Lane 97)");
+        CHECK(l97 != NULL, "self-teacher doc has the Lane 97 section");
+        if (l97) {
+            const int sweep_seeds[5] = { 42, 43, 44, 7, 99 };
+            for (int i = 0; i < 5; i++) {
+                double bb = 0.0, bs = 0.0, bg = 0.0;
+                int bk = 0, bp = 0;
+                bool have_before = parse_oracle_sweep_row(
+                    l97, sweep_seeds[i], "before", &bb, &bs, &bg, &bk, &bp);
+                CHECK(have_before,
+                      "Lane 97 doc has a numeric before row for seed %d",
+                      sweep_seeds[i]);
+                if (have_before) {
+                    CHECK(fabs((bb - bs) - bg) < 1.0e-8,
+                          "seed-%d before row is internally consistent "
+                          "(baseline-student=%.10f gain=%.10f)",
+                          sweep_seeds[i], bb - bs, bg);
+                }
+                if (sweep_seeds[i] == 7 && have_before) {
+                    CHECK(fabs(bb - 0.9452495576) < 1.0e-8,
+                          "doc seed-7 baseline matches the documented run "
+                          "(%.10f)", bb);
+                    CHECK(bg < 0.0 && fabs(bg + 0.0008304083) < 1.0e-9,
+                          "doc seed-7 before gain is the confirmed loss "
+                          "(%.10f)", bg);
+                }
+                double ab = 0.0, as = 0.0, ag = 0.0;
+                int ak = 0, ap = 0;
+                bool have_oracle = parse_oracle_sweep_row(
+                    l97, sweep_seeds[i], "oracle", &ab, &as, &ag, &ak, &ap);
+                CHECK(have_oracle,
+                      "Lane 97 doc has a numeric oracle row for seed %d",
+                      sweep_seeds[i]);
+                if (have_oracle) {
+                    CHECK(fabs((ab - as) - ag) < 1.0e-8,
+                          "seed-%d oracle row is internally consistent "
+                          "(baseline-student=%.10f gain=%.10f)",
+                          sweep_seeds[i], ab - as, ag);
+                    CHECK(ag >= 0.0,
+                          "doc seed-%d oracle gain is non-negative (%.10f)",
+                          sweep_seeds[i], ag);
+                }
+            }
+            if (g_seed7_measured) {
+                double hb = 0.0, hs = 0.0, hg = 0.0;
+                int hk = 0, hp = 0;
+                bool have = parse_oracle_sweep_row(
+                    l97, 7, "oracle", &hb, &hs, &hg, &hk, &hp);
+                CHECK(have, "seed-7 oracle row parseable for live cross-check");
+                if (have) {
+                    CHECK(fabs(hb - g_seed7_rep.baseline_bpc) < 1.0e-8,
+                          "doc seed-7 baseline equals the live run "
+                          "(doc=%.10f live=%.10f)", hb,
+                          g_seed7_rep.baseline_bpc);
+                    CHECK(fabs(hg - g_seed7_rep.bpc_gain) < 1.0e-8,
+                          "doc seed-7 gain equals the live run "
+                          "(doc=%.10f live=%.10f)", hg,
+                          g_seed7_rep.bpc_gain);
+                    CHECK((size_t)hk == g_seed7_rep.teacher_gate_positions_kept &&
+                              (size_t)hp == g_seed7_rep.oracle_nll_positions,
+                          "doc seed-7 kept/positions equals the live run "
+                          "(doc=%d/%d live=%zu/%zu)", hk, hp,
+                          g_seed7_rep.teacher_gate_positions_kept,
+                          g_seed7_rep.oracle_nll_positions);
+                }
+            }
+            CHECK(strstr(l97, "at the same Pareto position") == NULL,
+                  "doc makes no unsupported 'same Pareto position' claim");
+        }
         CHECK(strstr(wt_doc, "-0.001490430") != NULL,
               "self-teacher doc records the seed-43 baseline loss");
         CHECK(strstr(wt_doc, "-0.000093462") != NULL,
