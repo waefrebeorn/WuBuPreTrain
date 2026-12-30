@@ -41,8 +41,8 @@ static double scale_urand(uint64_t *s)
     return ((double)(z >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
 }
 
-static size_t min_size(size_t a, size_t b) { return (a < b) ? a : b; }
-static double clamp_d(double x, double lo, double hi)
+static size_t scale_min_size(size_t a, size_t b) { return (a < b) ? a : b; }
+static double scale_clamp_d(double x, double lo, double hi)
 {
     return (x < lo) ? lo : ((x > hi) ? hi : x);
 }
@@ -175,20 +175,20 @@ static void scale_copy_global_blocks(float *dst, const WuBuModel *dm,
     scale_copy_block(dst, dm->off_lm_b, src, sm->off_lm_b, V);
 
     if (dm->off_loop_res_w != SIZE_MAX && sm->off_loop_res_w != SIZE_MAX) {
-        size_t n = min_size((size_t)dm->cfg.n_loops, (size_t)sm->cfg.n_loops);
+        size_t n = scale_min_size((size_t)dm->cfg.n_loops, (size_t)sm->cfg.n_loops);
         scale_copy_block(dst, dm->off_loop_res_w, src, sm->off_loop_res_w, n);
     }
     if (dm->cfg.mtp_steps > 1u && sm->cfg.mtp_steps > 1u) {
-        size_t hd = min_size((size_t)dm->cfg.mtp_steps, (size_t)sm->cfg.mtp_steps) - 1u;
-        size_t stride = min_size(dm->mtp_stride, sm->mtp_stride);
+        size_t hd = scale_min_size((size_t)dm->cfg.mtp_steps, (size_t)sm->cfg.mtp_steps) - 1u;
+        size_t stride = scale_min_size(dm->mtp_stride, sm->mtp_stride);
         scale_copy_block(dst, dm->off_mtp, src, sm->off_mtp, hd * stride);
     }
     if (dm->cfg.patch_size > 1u && sm->cfg.patch_size > 1u) {
-        size_t plen = min_size(scale_patch_block_len(dm), scale_patch_block_len(sm));
+        size_t plen = scale_min_size(scale_patch_block_len(dm), scale_patch_block_len(sm));
         scale_copy_block(dst, dm->off_patch_enc_w_in, src, sm->off_patch_enc_w_in, plen);
     }
     if (dm->off_ngram_emb != SIZE_MAX && sm->off_ngram_emb != SIZE_MAX) {
-        size_t nb = min_size((size_t)dm->cfg.ngram_buckets, (size_t)sm->cfg.ngram_buckets);
+        size_t nb = scale_min_size((size_t)dm->cfg.ngram_buckets, (size_t)sm->cfg.ngram_buckets);
         scale_copy_block(dst, dm->off_ngram_emb, src, sm->off_ngram_emb, 3u * nb * D);
     }
 }
@@ -572,7 +572,7 @@ static ScaleCalib *scale_collect_calib(const WuBuModel *m,
     bool need_fallback = false;
     for (uint32_t l = 0; l < L; l++) if (cal[l].rows < 4u) need_fallback = true;
     if (need_fallback) {
-        size_t n_tok = min_size(data_len, max_tokens);
+        size_t n_tok = scale_min_size(data_len, max_tokens);
         WuBuState st;
         if (wubu_state_init(&st, &m->cfg) == 0) {
             float logits[256];
@@ -653,7 +653,7 @@ static double scale_eval_fit(const double *M, const double *Y, size_t rows,
     if (out_y_energy) *out_y_energy = y2;
     if (y2 <= 1e-18) return 0.0;
     double ret = 1.0 - err2 / y2;
-    return clamp_d(ret, 0.0, 1.0);
+    return scale_clamp_d(ret, 0.0, 1.0);
 }
 
 /* Optimal least-squares folding of an FFN layer onto the kept neuron basis.
@@ -1270,8 +1270,8 @@ int wubu_scale_merge_ball(WuBuModel *m, uint32_t layer,
     double e_parent = scale_layer_residual_energy(m, victim > 0u ? victim - 1u : 0u);
     double near_identity = e_child / (e_parent + e_child + 1e-18);
     double absorb_base = (cfg && cfg->merge_absorb >= 0.0)
-                       ? clamp_d(cfg->merge_absorb, 0.0, 1.0) : 1.0;
-    const double absorb = absorb_base * clamp_d(near_identity, 0.0, 1.0);
+                       ? scale_clamp_d(cfg->merge_absorb, 0.0, 1.0) : 1.0;
+    const double absorb = absorb_base * scale_clamp_d(near_identity, 0.0, 1.0);
 
     WuBuConfig nc = m->cfg;
     nc.n_layers = L0 - 1u;
@@ -1441,12 +1441,12 @@ int wubu_scale_clamp_interior(WuBuModel *m,
 {
     if (!m || !data || data_len == 0u) return -1;
     if (boundary <= 0.0) return 0;
-    const size_t probe_n = min_size(data_len, 128u);
+    const size_t probe_n = scale_min_size(data_len, 128u);
     for (int it = 0; it < 16; it++) {
         double mx = scale_probe_max_bn2(m, data, probe_n);
         if (mx < boundary) return 0;
         if (it < 8) {
-            double factor = clamp_d((boundary * 0.97) / mx, 0.05, 0.99);
+            double factor = scale_clamp_d((boundary * 0.97) / mx, 0.05, 0.99);
             double cum_prev = 0.0;
             for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
                 float *lp = m->params + m->off_layers + (size_t)l * m->layer_stride;
@@ -1512,7 +1512,7 @@ static double scale_shell_redundancy(const WuBuModel *m)
         if (e > mx) mx = e;
     }
     if (mx <= 1e-18) return 0.0;
-    return clamp_d(1.0 - mn / mx, 0.0, 1.0);
+    return scale_clamp_d(1.0 - mn / mx, 0.0, 1.0);
 }
 
 int wubu_physics_telemetry(const WuBuModel *m,
@@ -1532,7 +1532,7 @@ int wubu_physics_telemetry(const WuBuModel *m,
     double entropy_sum = 0.0, max_bn2 = 0.0;
     size_t n_tok = 0u;
     if (data && data_len > 0u) {
-        size_t n = min_size(data_len, max_bytes ? max_bytes : data_len);
+        size_t n = scale_min_size(data_len, max_bytes ? max_bytes : data_len);
         WuBuState st;
         if (wubu_state_init(&st, &m->cfg) != 0) { free(cov); return -3; }
         float logits[256];
@@ -1563,14 +1563,14 @@ int wubu_physics_telemetry(const WuBuModel *m,
 
     out->effective_rank = pr;
     out->effective_rank_fraction = (D > 0u) ? pr / (double)D : 0.0;
-    out->null_space_ratio = clamp_d(1.0 - out->effective_rank_fraction, 0.0, 1.0);
+    out->null_space_ratio = scale_clamp_d(1.0 - out->effective_rank_fraction, 0.0, 1.0);
     out->entropy = (n_tok > 0u) ? entropy_sum / (double)n_tok : 0.0;
     out->max_bn2 = max_bn2;
     out->shell_redundancy = scale_shell_redundancy(m);
 
     /* Empirical Fisher-Rao trace from a live gradient probe. */
     if (data && data_len >= 2u && grad_bytes >= 2u && m->n_params > 0u) {
-        size_t gn = min_size(data_len - 1u, grad_bytes);
+        size_t gn = scale_min_size(data_len - 1u, grad_bytes);
         double *grad = (double *)calloc(m->n_params, sizeof(double));
         if (grad) {
             double fb_bn2 = 0.0;
@@ -1586,7 +1586,7 @@ int wubu_physics_telemetry(const WuBuModel *m,
     /* Held-out BPC probe. */
     if (data && data_len > (size_t)m->cfg.ctx_len + 1u) {
         double bpc = 0.0, bn2 = 0.0;
-        if (wubu_scale_eval_bpc(m, data, min_size(data_len, (size_t)m->cfg.ctx_len * 8u + 2u),
+        if (wubu_scale_eval_bpc(m, data, scale_min_size(data_len, (size_t)m->cfg.ctx_len * 8u + 2u),
                                 &bpc, &bn2) == 0) {
             out->bpc = bpc;
             if (bn2 > out->max_bn2) out->max_bn2 = bn2;
@@ -1600,7 +1600,7 @@ int wubu_physics_telemetry(const WuBuModel *m,
         if (tracker->has_prev) {
             if (m->step > tracker->prev_step) dt = (double)(m->step - tracker->prev_step);
             double vel = 0.0;
-            uint32_t ncmp = min_size(tracker->n_curv, nl);
+            uint32_t ncmp = scale_min_size(tracker->n_curv, nl);
             for (uint32_t l = 0; l < ncmp; l++) {
                 double c = wubu_layer_curvature(m, l);
                 double d = fabs(c - tracker->prev_curv[l]) / dt;
@@ -1871,7 +1871,7 @@ static uint32_t scale_round_ffn(uint32_t f)
 static double scale_conf_excess(double val, double thresh, double span)
 {
     if (span <= 1e-12) return 1.0;
-    return clamp_d((val - thresh) / span, 0.0, 1.0);
+    return scale_clamp_d((val - thresh) / span, 0.0, 1.0);
 }
 
 static WuBuScaleDecision scale_make(WuBuScaleDecisionKind kind,
@@ -1994,7 +1994,7 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
         if (cfg->min_params == 0u ||
             wubu_scale_predicted_params(m, WUBU_SCALE_SHRINK_LOOP, 0u, 0u, tl) >= cfg->min_params) {
             double conf = sig_ent_lo
-                ? clamp_d((cfg->entropy_low - tel->entropy) /
+                ? scale_clamp_d((cfg->entropy_low - tel->entropy) /
                           ((cfg->entropy_low > 1e-6) ? cfg->entropy_low : 1e-6), 0.0, 1.0)
                 : 0.5;
             return scale_make(WUBU_SCALE_SHRINK_LOOP, m, cfg, tel, 0u, L, tl, conf,
@@ -2012,7 +2012,7 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
             tf = (tf >= min_ff + 8u) ? (tf - 8u) : tf;
         if (tf < F && tf >= 8u) {
             double conf = sig_rank_lo
-                ? clamp_d((cfg->eff_rank_low - tel->effective_rank_fraction) /
+                ? scale_clamp_d((cfg->eff_rank_low - tel->effective_rank_fraction) /
                           ((cfg->eff_rank_low > 1e-6) ? cfg->eff_rank_low : 1e-6), 0.0, 1.0)
                 : 0.5;
             return scale_make(WUBU_SCALE_SHRINK_FFN, m, cfg, tel, tf, L, K, conf,
@@ -2027,7 +2027,7 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
         if (cfg->min_params == 0u ||
             wubu_scale_predicted_params(m, WUBU_SCALE_SHRINK_BALL, 0u, tl, 0u) >= cfg->min_params) {
             return scale_make(WUBU_SCALE_SHRINK_BALL, m, cfg, tel, 0u, tl, K,
-                              clamp_d(tel->shell_redundancy, 0.0, 1.0),
+                              scale_clamp_d(tel->shell_redundancy, 0.0, 1.0),
                               "redundant shell -> fuse ball");
         }
     }
@@ -2037,7 +2037,7 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
 static double scale_rel_confidence(double dev, double margin)
 {
     if (!isfinite(dev) || !isfinite(margin) || margin <= 1e-12) return 0.0;
-    return clamp_d((dev - margin) / margin, 0.0, 1.0);
+    return scale_clamp_d((dev - margin) / margin, 0.0, 1.0);
 }
 
 WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
@@ -2250,7 +2250,7 @@ int wubu_scale_apply(WuBuModel *m, const WuBuScaleDecision *dec,
                 double *grad = (double *)calloc(m->n_params, sizeof(double));
                 fisher = (double *)calloc(m->n_params, sizeof(double));
                 if (grad && fisher) {
-                    size_t gl = min_size(val_len - 1u, 64u);
+                    size_t gl = scale_min_size(val_len - 1u, 64u);
                     double fb_bn2 = 0.0;
                     (void)wubu_seq_forward_backward(m, val_data, gl, grad, &fb_bn2);
                     for (size_t i = 0; i < m->n_params; i++) fisher[i] = grad[i] * grad[i];
@@ -2285,7 +2285,7 @@ int wubu_scale_apply(WuBuModel *m, const WuBuScaleDecision *dec,
     /* Exact growth morphisms must preserve the function; reject any drift. */
     if (have_val && cfg->logit_parity_tol > 0.0 &&
         (dec->kind == WUBU_SCALE_GROW_BALL || dec->kind == WUBU_SCALE_GROW_FFN)) {
-        size_t n = min_size(val_len, (size_t)m->cfg.ctx_len);
+        size_t n = scale_min_size(val_len, (size_t)m->cfg.ctx_len);
         double delta = 0.0;
         if (n > 0u &&
             wubu_scale_logits_delta(&snap, m, val_data, n, &delta) == 0 &&
