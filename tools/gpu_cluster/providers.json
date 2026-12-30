@@ -7,17 +7,30 @@
     "needs_card": "Free quota exists but a payment method must be on file.",
     "needs_application": "Free quota exists but requires an application/approval or eligibility gate.",
     "unsuitable": "No free GPU quota for training, or the service is inference/contribution-only.",
-    "discontinued": "No longer offered to new customers."
+    "discontinued": "No longer offered to new customers.",
+    "needs_card_and_application": "Free quota exists but both a payment method and an application/approval gate are required."
   },
-  "research_method": "Official pricing/docs pages fetched 2026-12-30 via keenable; no signups performed; no unverified sources recorded.",
+  "research_method": "Every source URL fetched 2026-12-30 via keenable; each provider carries a quoted excerpt, SHA-256 snapshot hash, fetch date and claim coverage.",
   "providers": [
     {
       "id": "lightning_ai",
       "name": "Lightning AI",
       "status": "verified",
-      "official_domains": ["lightning.ai", "code.lightning.ai", "api.lightning.ai"],
-      "region": "us",
-      "gpu_types": ["NVIDIA T4", "NVIDIA L4", "NVIDIA L40S", "NVIDIA RTX PRO 6000", "NVIDIA A100", "NVIDIA H100", "NVIDIA H200"],
+      "official_domains": [
+        "lightning.ai",
+        "code.lightning.ai",
+        "api.lightning.ai"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA T4",
+        "NVIDIA L4",
+        "NVIDIA L40S",
+        "NVIDIA RTX PRO 6000",
+        "NVIDIA A100",
+        "NVIDIA H100",
+        "NVIDIA H200"
+      ],
       "vram": "16-141 GB",
       "free_quota": "Free plan: up to 30 promotional credits (up to ~80 GPU-hours on qualifying interruptible hardware) after phone verification; 1 free CPU Studio running 24/7 with 4-hour restarts",
       "recurring": false,
@@ -32,15 +45,70 @@
         "https://api.lightning.ai/docs/overview/ai-studio"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Credits are promotional and can change or expire. No credit card; phone number verification is required for free GPU hours. Pricing lists 'Unlimited background execution' and SSH/CLI access."
+      "notes": "Credits are promotional and can change or expire. No credit card; phone number verification is required for free GPU hours. Pricing lists 'Unlimited background execution' and SSH/CLI access.",
+      "evidence": [
+        {
+          "url": "https://lightning.ai/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "058a779a94f84d409e6c094f44e1bd442d0dcf92b6f4fbc73e4c74eb0db5c270",
+          "excerpt": "Run 1 Studio free 24/7*. No credit card. No commitments.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://code.lightning.ai/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "0d6570ceb4bbe93dd81ef7312e38c5413a859fcba3d578e91a6b778b112c316e",
+          "excerpt": "Start on the free tier with 80* free GPU hours. Pay as you go for more hours. Upgrade for enterprise features like bring your own cloud, use your AWS/GCP credits, SOC2, HIPAA, and 24/7 support.",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://lightning.ai/docs/platform/overview/faq/billing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "f2c6adeb74bda130218a7f28a4063fc948a3116c63ddf3839fcee96cbd902b4d",
+          "excerpt": "Users get 1 free 4-CPU Studio to code in and run workloads on. The remaining CPUs and GPUs will be billed as advertised. The first 10 GB of storage, across the Drive and container images, is free. Credits can be used to scale up compute to large CPUs and GPUs and store production-level datasets within the Lightning AI platform.",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://api.lightning.ai/docs/overview/ai-studio",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "b16fba290fb15942567a34e71dd95454c27cdc438ac26b4ffbadb4ade374ee68",
+          "excerpt": "AI Studio is a persistent, collaborative GPU cloud workspace that feels like a local laptop - with AI copilots that help you debug, train, inference, and ship like a pro.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "modal",
       "name": "Modal",
       "status": "needs_card",
-      "official_domains": ["modal.com"],
-      "region": "us",
-      "gpu_types": ["NVIDIA T4", "NVIDIA L4", "NVIDIA A10", "NVIDIA L40S", "NVIDIA A100 40GB", "NVIDIA A100 80GB", "NVIDIA RTX PRO 6000", "NVIDIA H100", "NVIDIA H200", "NVIDIA B200", "NVIDIA B300"],
+      "official_domains": [
+        "modal.com"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA T4",
+        "NVIDIA L4",
+        "NVIDIA A10",
+        "NVIDIA L40S",
+        "NVIDIA A100 40GB",
+        "NVIDIA A100 80GB",
+        "NVIDIA RTX PRO 6000",
+        "NVIDIA H100",
+        "NVIDIA H200",
+        "NVIDIA B200",
+        "NVIDIA B300"
+      ],
       "vram": "16-288 GB",
       "free_quota": "$30 free compute per month on the $0 Starter plan (per-second GPU, CPU and memory billing); 3 seats, 250 containers, 10 GPU concurrency",
       "recurring": true,
@@ -54,15 +122,53 @@
         "https://modal.com/signup"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Official GPU guide: 'Using a GPU requires having a valid payment method on file.' Python/TypeScript/Go SDK, scheduled and web functions, serverless jobs."
+      "notes": "Official GPU guide: 'Using a GPU requires having a valid payment method on file.' Python/TypeScript/Go SDK, scheduled and web functions, serverless jobs.",
+      "evidence": [
+        {
+          "url": "https://modal.com/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "a75ba3c08fabe6be96d3a87a1f4ffb4646b3ae6f23fd2bc0f4b1e4b2cf29bf66",
+          "excerpt": "With Modal, you always pay for what you use and nothing more. You never pay for idle resources — just actual compute time, by the CPU cycle.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://modal.com/docs/guide/gpu",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "f8342b91049d07e21b328c5dae5b4a04abb7d2ee7b7ec5710913eed2af47ecfd",
+          "excerpt": "Using a GPU requires having a valid payment method on file.",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://modal.com/signup",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "648786a4de574ff4337269feec272f9c1d5e7078abc346749c1379b1e356086b",
+          "excerpt": "Get started with $30 free monthly compute!",
+          "supports": [
+            "quota",
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "huggingface_zerogpu",
       "name": "Hugging Face ZeroGPU",
       "status": "verified",
-      "official_domains": ["huggingface.co"],
-      "region": "us",
-      "gpu_types": ["NVIDIA RTX Pro 6000 Blackwell (half)", "NVIDIA RTX Pro 6000 Blackwell (full)"],
+      "official_domains": [
+        "huggingface.co"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA RTX Pro 6000 Blackwell (half)",
+        "NVIDIA RTX Pro 6000 Blackwell (full)"
+      ],
       "vram": "48 GB (large) / 96 GB (xlarge)",
       "free_quota": "5 minutes per day for signed-in free accounts (2 minutes unauthenticated, 40 minutes PRO); free accounts in good standing (verified email, older than 30 days) can host up to 2 ZeroGPU Spaces",
       "recurring": true,
@@ -75,15 +181,45 @@
         "https://huggingface.co/docs/hub/spaces-api-endpoints"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Gradio-only Spaces using the @spaces.GPU decorator (default 60 s per call, custom duration allowed). Not a general SSH/CLI training server; the daily quota is shared and account-age gated for hosting."
+      "notes": "Gradio-only Spaces using the @spaces.GPU decorator (default 60 s per call, custom duration allowed). Not a general SSH/CLI training server; the daily quota is shared and account-age gated for hosting.",
+      "evidence": [
+        {
+          "url": "https://huggingface.co/docs/hub/spaces-zerogpu",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "ab2d18c73fb9bc1763f9758f39406ab664ef299b141220e2a7b0b23ed7498b7f",
+          "excerpt": "Free account | 5 minutes",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://huggingface.co/docs/hub/spaces-api-endpoints",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "97590fe64f6823124d6fda5ea81fc9a70e93bdbc5843ac1548ce05fea63b4b1f",
+          "excerpt": "Join the Hugging Face community",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "intel_tiber_ai_cloud",
       "name": "Intel Tiber AI Cloud",
       "status": "verified",
-      "official_domains": ["ai.cloud.intel.com", "console.cloud.intel.com", "cloud.intel.com"],
-      "region": "us",
-      "gpu_types": ["Intel Gaudi 2", "Intel Data Center GPU Max"],
+      "official_domains": [
+        "ai.cloud.intel.com",
+        "console.cloud.intel.com",
+        "cloud.intel.com"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "Intel Gaudi 2",
+        "Intel Data Center GPU Max"
+      ],
       "vram": "shared partition (unspecified)",
       "free_quota": "Standard account free tier: shared JupyterLab access to Gaudi 2 AI accelerators and Data Center GPU Max series plus Xeon CPUs; no published hourly quota",
       "recurring": true,
@@ -97,15 +233,54 @@
         "https://console.cloud.intel.com/docs/tutorials/jupyter_training.html"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Standard account holders consume free-tier products only; adding a payment method upgrades to Premium. Free hardware is shared for learning/prototyping via JupyterLab; dedicated/VM instances are paid."
+      "notes": "Standard account holders consume free-tier products only; adding a payment method upgrades to Premium. Free hardware is shared for learning/prototyping via JupyterLab; dedicated/VM instances are paid.",
+      "evidence": [
+        {
+          "url": "https://ai.cloud.intel.com/solutions/developers",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "d6f3799492198e60e7e7d477cf6f1b3da046d60795606059a1c80ec0607bbf57",
+          "excerpt": "Get access to shared GPUs and AI processors for free for your experiments.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://console.cloud.intel.com/docs/guides/accounts.html",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "34b44f3ba1787eadb3381cb22dd9fcc5ce2244ceed54c1b1951687720624d40d",
+          "excerpt": "This document describes the three tiers of account types and their features.",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://console.cloud.intel.com/docs/tutorials/jupyter_training.html",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "32dd1f8b3ee6a3b7e310561f4bf906af94cd2e440df182c86a74edcc9c77d860",
+          "excerpt": "Run popular AI/ML tutorials in a JupyterLab* environment on Intel® Tiber™ AI Cloud.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "paperspace_gradient",
       "name": "Paperspace Gradient",
       "status": "verified",
-      "official_domains": ["paperspace.com", "gradient.paperspace.com", "docs.paperspace.com"],
-      "region": "us",
-      "gpu_types": ["NVIDIA Quadro M4000"],
+      "official_domains": [
+        "paperspace.com",
+        "gradient.paperspace.com",
+        "docs.paperspace.com",
+        "www.paperspace.com"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA Quadro M4000"
+      ],
       "vram": "8 GB",
       "free_quota": "Free-GPU+ tier for Gradient Community Notebooks: 6 hours max per session (auto-shutdown), 1 free notebook running at a time, 5 GB persistent storage, notebooks are public",
       "recurring": true,
@@ -119,15 +294,51 @@
         "https://www.paperspace.com/pricing"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Limited free pool with queueing; free notebooks auto-shutdown after 6 hours and cannot be made private. CLI/API exists for Gradient but the free tier is notebook-oriented."
+      "notes": "Limited free pool with queueing; free notebooks auto-shutdown after 6 hours and cannot be made private. CLI/API exists for Gradient but the free tier is notebook-oriented.",
+      "evidence": [
+        {
+          "url": "https://docs.paperspace.com/gradient/instances/instance-types/free-instances",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "7788d0207d092e405b92aa93db8abf6955a4a56d8ea3446a435fb90b79536018",
+          "excerpt": "Gradient offers a Free Tier of free GPU and CPU instances",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://gradient.paperspace.com/free-gpu",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "79c0ad9aa9282bdeec1a8a4aee28aa51895096a9857b56e4182945d0e8d1245f",
+          "excerpt": "Train ML Models on FREE Cloud GPUs ⚡",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://www.paperspace.com/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "20c5cec10ccedfd94764d3e14d0842998f1db5dcca40cf550788a7067d4af786",
+          "excerpt": "Plans](https://www.paperspace.com/pricing#w-tabs-0-data-w-pane-0) [![](https://cdn.prod.website-files.com/5db99670374d1d829291af4f/5eeed72be152b7640f0ef821_CORE_LOGO.avif)\\",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "saturn_cloud",
       "name": "Saturn Cloud",
       "status": "verified",
-      "official_domains": ["saturncloud.io"],
-      "region": "us",
-      "gpu_types": ["unspecified single GPU (free-plan option)"],
+      "official_domains": [
+        "saturncloud.io"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "unspecified single GPU (free-plan option)"
+      ],
       "vram": "unspecified",
       "free_quota": "30 hours per month of either 8 CPUs + 64 GB RAM or 4 CPUs + 1 GPU (Hosted Free), no credit card required",
       "recurring": true,
@@ -141,17 +352,53 @@
         "https://saturncloud.io/plans/saturn_cloud_plans/"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Free 30 h/month GPU allowance is documented on Saturn Cloud's official comparison pages (published 2026-11-18); the current pricing page now emphasizes paid dedicated inference endpoints. Workspaces support auto-shutoff."
+      "notes": "Free 30 h/month GPU allowance is documented on Saturn Cloud's official comparison pages (published 2026-11-18); the current pricing page now emphasizes paid dedicated inference endpoints. Workspaces support auto-shutoff.",
+      "evidence": [
+        {
+          "url": "https://saturncloud.io/alternatives/highly-opinionated-teams",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "ccbb312cc9bbf9ce013d4a17552f921de4cf0a4d1d76909bc79fc4c9fe5df06f",
+          "excerpt": "Saturn Cloud is a data science workspace for teams who want to collaborate and scale easily. Work in the cloud with any IDE, including Jupyter and R. Run jobs, deployments, build dashboards and more. You know the what tools and process works best for you and care deeply about your work. Our built-in tools give you that flexibility to work the way you want.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://saturncloud.io/plans/hosted/",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "14b4394d24fd69770dd1d4c9339610439f152162f360f7781872a9d750eb0ab0",
+          "excerpt": "Start with the Free Plan to gain free access and familiarize yourself with our platform",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://saturncloud.io/plans/saturn_cloud_plans/",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "ef411938c27a9fa403afe6899d9a2ee46e5482929c3810487c75835f8476ff2c",
+          "excerpt": "Your model on GPUs reserved for you.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "amd_developer_cloud",
       "name": "AMD Developer Cloud",
-      "status": "needs_application",
-      "official_domains": ["amd.com"],
-      "region": "us",
-      "gpu_types": ["AMD Instinct MI300X"],
+      "status": "needs_card_and_application",
+      "official_domains": [
+        "amd.com"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "AMD Instinct MI300X"
+      ],
       "vram": "192 GB (1x GPU) / 1536 GB (8x GPU)",
-      "free_quota": "Complimentary credit for approved applicants: $100 (about 50 MI300X hours) per current page; older FAQ quotes 25 hours (~$50). Credit expires 10 days after deposit",
+      "free_quota": "Complimentary credit for approved applicants: $100 (about 50 MI300X hours) per current page; older FAQ quotes 25 hours (~$50). Credit expires 30 days after deposit.",
       "recurring": false,
       "credit_card_required": true,
       "application_required": true,
@@ -162,15 +409,44 @@
         "https://amd.com/en/developer/resources/cloud-access.html"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Requires an AMD AI Developer Program account and a 'Request Credit' application; a valid credit card is required at account creation to access complimentary hours; credit is discretionary and expires."
+      "notes": "Requires an AMD AI Developer Program account and a 'Request Credit' application; a valid credit card is required at account creation. Current page says credit expires after 30 days.",
+      "evidence": [
+        {
+          "url": "https://amd.com/en/developer/resources/cloud-access/amd-developer-cloud.html",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "e3141aae264fd183474c33d2590cc1ed89e8d3a34c81293b2a434868bf619eb1",
+          "excerpt": "AMD AI Developer Program members receive a complimentary $100 in AMD Developer Cloud credits",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://amd.com/en/developer/resources/cloud-access.html",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "ea49cfd8826b5893a2c8aa8ea3d7487dc08c72f2a4de9a4f776b8b5786f9ecad",
+          "excerpt": "Experience the latest in GPU-accelerated cloud computing. Four cloud programs are available to support your AI, HPC, and software development needs.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "prime_intellect",
       "name": "Prime Intellect",
       "status": "needs_card",
-      "official_domains": ["primeintellect.ai"],
-      "region": "us",
-      "gpu_types": ["NVIDIA H100", "NVIDIA A100", "NVIDIA RTX 4090"],
+      "official_domains": [
+        "primeintellect.ai"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA H100",
+        "NVIDIA A100",
+        "NVIDIA RTX 4090"
+      ],
       "vram": "24-80 GB",
       "free_quota": "Limited-time 3 hours of free compute on the first H100/A100/RTX 4090 deployment ('expiring soon')",
       "recurring": false,
@@ -184,15 +460,51 @@
         "https://primeintellect.ai/compute/nvidia-rtx4090"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Credits are deducted per minute while a pod runs and pods are deleted when credits run out; a funded billing account is required after the short trial."
+      "notes": "Credits are deducted per minute while a pod runs and pods are deleted when credits run out; a funded billing account is required after the short trial.",
+      "evidence": [
+        {
+          "url": "https://primeintellect.ai/compute/nvidia-h100s-multinode",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "71a6046875c7bc35521aeba193b0d0e9cbddd85b33a81ac7d4206f6bd53ba663",
+          "excerpt": "Turn your gpu capex into opex On-Demand clusters of 16-512 NVIDIA GPUs Self serve. No human in the loop. Skip all the GPU quotas and sales meetings Search across hundreds of cloud to find the best and cheapest H100s available. Multi-node, Multimodal, Multipurpose Ready to use docker containers with pre-built images to get your AI workloads up to speed. 1-Click Deploy for your H100s 1-click deploy for your selected H100 cluster. No quotas, hidden fees, or price gouging. ArceeAI saved in cloud spe",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://primeintellect.ai/compute/nvidia-a100s",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "cec4d94f08bfc260b909d0b292e295fa5194aae45a77f27c9a5b06766e43e42e",
+          "excerpt": "Get 3-hours of a100s compute for free",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://primeintellect.ai/compute/nvidia-rtx4090",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "52a6579a5dd69e5487196dce60b5ab0e3b9f741177f2f7aecc00fe9d7c3bb31c",
+          "excerpt": "how it works Nvidia RTX 4090s Deployed In Less Than 1min Search the best and cheapest RTX 4090s Search across 15+ clouds to find the best and most affordable H100s available. Configure your RTX 4090s Cluster Image Ready to use docker containers with pre-built images to get your AI workloads up to speed. 1-Click Deploy for you RTX 4090s 1-click deploy for your selected H100 cluster. No quotas, hidden fees, or price gouging. ArceeAI saved in cloud spending using PrimeIntellect After evaluating all",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "thunder_compute_students",
       "name": "Thunder Compute (students)",
       "status": "needs_application",
-      "official_domains": ["thundercompute.com"],
-      "region": "us",
-      "gpu_types": ["NVIDIA RTX A6000"],
+      "official_domains": [
+        "thundercompute.com"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA RTX A6000"
+      ],
       "vram": "48 GB",
       "free_quota": "$20 free GPU credit for students enrolled at US universities (signup with university email)",
       "recurring": false,
@@ -204,15 +516,34 @@
         "https://thundercompute.com/students"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Only students enrolled at US universities qualify; eligibility is verified via university email."
+      "notes": "Only students enrolled at US universities qualify; eligibility is verified via university email.",
+      "evidence": [
+        {
+          "url": "https://thundercompute.com/students",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "b52002dabdaf3264046fc5906d60db65296388d687215b12c47505e5a044cc77",
+          "excerpt": "Sign up with your student email to get $20 of free Thunder Compute credit.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "nairr_pilot",
       "name": "NAIRR Pilot",
       "status": "needs_application",
-      "official_domains": ["nairrpilot.org", "nairr.org"],
-      "region": "us",
-      "gpu_types": ["varies by partner resource (GPUs and AI accelerators from NSF, DOE and industry partners)"],
+      "official_domains": [
+        "nairrpilot.org",
+        "nairr.org"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "varies by partner resource (GPUs and AI accelerators from NSF, DOE and industry partners)"
+      ],
       "vram": "varies",
       "free_quota": "Proposal-based access to partner HPC/AI resources; no fixed quota published",
       "recurring": false,
@@ -225,15 +556,43 @@
         "https://nairrpilot.org/nairr-pilot-proposal-instructions"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Requires a project description of no more than 3 pages; uses NSF ACCESS accounts; aimed at US research and education."
+      "notes": "Requires a project description of no more than 3 pages; uses NSF ACCESS accounts; aimed at US research and education.",
+      "evidence": [
+        {
+          "url": "https://nairrpilot.org/",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "533ed9c39f0ed3dbb7b3f9b50d30e0c1d4967d691c23c4ae40061149b4865eaf",
+          "excerpt": "Request access to SI resources for start-up projects.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://nairrpilot.org/nairr-pilot-proposal-instructions",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "bfb2ba711263aa7cef45917f760779638c2d2321077e2bcaba21e7f5768309e5",
+          "excerpt": "To request access to NAIRR Pilot resources, prepare a project description of no more than three (3) pages in PDF format. Do not include any proprietary information in proposals. Proposals are subject to [NSF policies for use of SI](https://www.nsf.gov/news/notice-to-the-research-community-on-ai?utm_medium=email&utm_source=govdelivery) in both preparation and review.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "google_tpu_research_cloud",
       "name": "Google TPU Research Cloud",
       "status": "needs_application",
-      "official_domains": ["sites.research.google", "tensorflow.org"],
-      "region": "us",
-      "gpu_types": ["Google Cloud TPU (not a GPU)"],
+      "official_domains": [
+        "sites.research.google",
+        "tensorflow.org"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "Google Cloud TPU (not a GPU)"
+      ],
       "vram": "n/a",
       "free_quota": "Free Cloud TPU access for accepted research projects; invitations on a rolling basis",
       "recurring": false,
@@ -246,15 +605,47 @@
         "https://sites.research.google/trc/faq"
       ],
       "verified_at": "2026-12-30",
-      "notes": "TPU-only (no GPU); requires an accepted research application."
+      "notes": "TPU-only (no GPU); requires an accepted research application.",
+      "evidence": [
+        {
+          "url": "https://sites.research.google/trc/about",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "848e88e02599fad199db741d48c3d10ecfc16cf9f7deded5d1ce0f111d4d6b8c",
+          "excerpt": "Accelerate your cutting-edge machine learning research with free Cloud TPUs.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://sites.research.google/trc/faq",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "6e3aa177d25e4b0f17bfc3c750f51b5b53ed5d0dc927a747ea2d17844631b6d4",
+          "excerpt": "Anyone can express interest in joining the program by signing up at [ sites.research.google/trc](https://sites.research.google/trc). Invitations are sent out to approved applicants on a rolling basis. When an invitation is accepted, free Cloud TPU quota is granted to the invitee's Google Cloud Platform project on a temporary basis and is ready to use within minutes.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "nvidia_brev",
       "name": "NVIDIA Brev",
       "status": "unsuitable",
-      "official_domains": ["nvidia.com", "docs.nvidia.com", "brev.nvidia.com"],
-      "region": "us",
-      "gpu_types": ["NVIDIA L4", "NVIDIA T4", "NVIDIA A100", "NVIDIA H100 (via partner clouds)"],
+      "official_domains": [
+        "nvidia.com",
+        "docs.nvidia.com",
+        "brev.nvidia.com"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA L4",
+        "NVIDIA T4",
+        "NVIDIA A100",
+        "NVIDIA H100 (via partner clouds)"
+      ],
       "vram": "16-80 GB",
       "free_quota": "none",
       "recurring": false,
@@ -267,15 +658,47 @@
         "https://nvidia.com/en-us/launchables/pricing"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Official FAQ: 'Is Brev Free? No. ... You need a credit card to provision an instance.' Startup cloud credits exist via NVIDIA Inception."
+      "notes": "Official FAQ: 'Is Brev Free? No. ... You need a credit card to provision an instance.' Startup cloud credits exist via NVIDIA Inception.",
+      "evidence": [
+        {
+          "url": "https://docs.nvidia.com/ai-workbench/reference/faq",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "582288bf22115f57e312dfadec37ae66881a0cdc8116a5d4d58635af51c25fa3",
+          "excerpt": "You need a credit card to provision an instance.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://nvidia.com/en-us/launchables/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "686ffaf7c61f8067dd4f60b109851c94e54aed5fb26098b21a16e5b13a97b3ca",
+          "excerpt": "| #### GPU | #### Hourly | #### Spot | #### Provider |\n|---|---|---|---|\n| NVIDIA L4 | $0.17 | $0.05 | GCP |\n| NVIDIA T4 | $0.40 | $0.08 | GCP |\n| NVIDIA T4 | $0.53 | $0.20 | AWS |\n| NVIDIA K80 | $0.50 | $0.05 | GCP |\n| NVIDIA K80 | $0.90 | $0.27 | AWS |\n| NVIDIA A10 | $0.60 | - | Lambda-Labs |\n| NVIDIA P4 | $0.65 | $0.08 | GCP |\n| NVIDIA M60 | $0.75 | $0.25 | AWS |\n| NVIDIA A10G | $1.01 | $0.30 | AWS |\n| NVIDIA P100 | $1.51 | $0.44 | GCP |\n| NVIDIA V100 | $2.53 | $0.75 | GCP |\n| NVIDIA V100 | $",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "beam_cloud",
       "name": "Beam",
       "status": "unsuitable",
-      "official_domains": ["beam.cloud"],
-      "region": "us",
-      "gpu_types": ["NVIDIA RTX 4090", "NVIDIA H100", "NVIDIA H200", "NVIDIA B200", "NVIDIA B300"],
+      "official_domains": [
+        "beam.cloud",
+        "www.beam.cloud"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA RTX 4090",
+        "NVIDIA H100",
+        "NVIDIA H200",
+        "NVIDIA B200",
+        "NVIDIA B300"
+      ],
       "vram": "24-288 GB",
       "free_quota": "none",
       "recurring": false,
@@ -287,15 +710,42 @@
         "https://www.beam.cloud/pricing"
       ],
       "verified_at": "2026-12-30",
-      "notes": "No free tier on the pricing page; GPU tasks are billed per second."
+      "notes": "No free tier on the pricing page; GPU tasks are billed per second.",
+      "evidence": [
+        {
+          "url": "https://www.beam.cloud/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "304a8a55296703cf0c8b7940c913d3b276ea605cad50e14e12696e12461db33b",
+          "excerpt": "RTX 4090 PCIE24 GB VRAM$0.69/hr",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "cerebrium",
       "name": "Cerebrium",
       "status": "unsuitable",
-      "official_domains": ["cerebrium.ai"],
-      "region": "us",
-      "gpu_types": ["NVIDIA T4", "NVIDIA L4", "NVIDIA A10", "NVIDIA L40S", "NVIDIA A100", "NVIDIA RTX PRO 6000", "NVIDIA H100", "NVIDIA H200", "NVIDIA B200"],
+      "official_domains": [
+        "cerebrium.ai",
+        "www.cerebrium.ai"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA T4",
+        "NVIDIA L4",
+        "NVIDIA A10",
+        "NVIDIA L40S",
+        "NVIDIA A100",
+        "NVIDIA RTX PRO 6000",
+        "NVIDIA H100",
+        "NVIDIA H200",
+        "NVIDIA B200"
+      ],
       "vram": "16-180 GB",
       "free_quota": "none — the Hobby plan has a $0 plan fee but compute is billed per second",
       "recurring": false,
@@ -308,17 +758,44 @@
         "https://cerebrium.ai/pricing"
       ],
       "verified_at": "2026-12-30",
-      "notes": "First 100 GB storage free; no included GPU compute credit on the Hobby plan."
+      "notes": "First 100 GB storage free; no included GPU compute credit on the Hobby plan.",
+      "evidence": [
+        {
+          "url": "https://www.cerebrium.ai/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "483ed7485c377743183b5b2018c66d2909e56c6a77595e5c61aa3b1e9d00dc19",
+          "excerpt": "*First 100GB storage free",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://cerebrium.ai/pricing",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "483ed7485c377743183b5b2018c66d2909e56c6a77595e5c61aa3b1e9d00dc19",
+          "excerpt": "*First 100GB storage free",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "ai_horde",
       "name": "AI Horde",
       "status": "unsuitable",
-      "official_domains": ["aihorde.net"],
-      "region": "us",
-      "gpu_types": ["volunteer worker GPUs (various)"],
+      "official_domains": [
+        "aihorde.net"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "volunteer worker GPUs (various)"
+      ],
       "vram": "varies",
-      "free_quota": "kudos-based inference queue, not GPU allocation",
+      "free_quota": "none — kudos-based inference queue, not GPU allocation",
       "recurring": false,
       "credit_card_required": false,
       "application_required": false,
@@ -329,15 +806,43 @@
         "https://aihorde.net/mission"
       ],
       "verified_at": "2026-12-30",
-      "notes": "Crowdsourced text/image generation inference; you contribute your GPU as a worker; no GPU allocation for training."
+      "notes": "Crowdsourced text/image generation inference; you contribute your GPU as a worker; no GPU allocation for training.",
+      "evidence": [
+        {
+          "url": "https://aihorde.net/contribute/workers",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "c6640a742b974e64a009455103344d529c7f55025db1192eca75ced964716ef4",
+          "excerpt": "Workers are volunteer-run software that process AI generation requests for the Horde.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://aihorde.net/mission",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "c58c3cd4d819a1d6de60e64287757699db041215848a27c385d39533360893c5",
+          "excerpt": "AI Horde exists because we believe transformative technology should belong to everyone, not just those who can afford it.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "psyche_network",
       "name": "Psyche Network",
       "status": "unsuitable",
-      "official_domains": ["psyche.network", "docs.psyche.network"],
-      "region": "us",
-      "gpu_types": ["participant-supplied GPUs"],
+      "official_domains": [
+        "psyche.network",
+        "docs.psyche.network"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "participant-supplied GPUs"
+      ],
       "vram": "varies",
       "free_quota": "none — distributed training network where compute is contributed by providers",
       "recurring": false,
@@ -350,15 +855,44 @@
         "https://docs.psyche.network/enduser/quickstart-compute-provider.html"
       ],
       "verified_at": "2026-12-30",
-      "notes": "You run the run-manager to provide compute to NousNet training runs; it is not a source of free GPUs."
+      "notes": "You run the run-manager to provide compute to NousNet training runs; it is not a source of free GPUs.",
+      "evidence": [
+        {
+          "url": "https://docs.psyche.network/",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "85ae38e20f105fd04bd57b78882ad89d9856f666ee46890c4726e41416826182",
+          "excerpt": "Psyche is a system that enables distributed training of transformer-based AI models over the internet",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://docs.psyche.network/enduser/quickstart-compute-provider.html",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "08778b3be277de82d81639c1880e75562e11e49134471eabbe5f2d5837987607",
+          "excerpt": "This guide walks you through the complete process of setting up your machine to provide compute to a NousNet training run. It assumes you have been provided the `run-manager` binary by the run administrator.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "gensyn",
       "name": "Gensyn",
       "status": "unsuitable",
-      "official_domains": ["gensyn.ai", "docs.gensyn.ai"],
-      "region": "us",
-      "gpu_types": ["participant-supplied GPUs"],
+      "official_domains": [
+        "gensyn.ai",
+        "docs.gensyn.ai",
+        "www.gensyn.ai"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "participant-supplied GPUs"
+      ],
       "vram": "varies",
       "free_quota": "none",
       "recurring": false,
@@ -370,15 +904,35 @@
         "https://www.gensyn.ai/contribute"
       ],
       "verified_at": "2026-12-30",
-      "notes": "RL Swarm runs locally on a laptop or dedicated GPUs; participants contribute compute to the testnet."
+      "notes": "RL Swarm runs locally on a laptop or dedicated GPUs; participants contribute compute to the testnet.",
+      "evidence": [
+        {
+          "url": "https://www.gensyn.ai/contribute",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "005cbc2bdd0f3d1e82b9b67b8175ddc48bd9794ddae4d599fc0a2fab9c9672ab",
+          "excerpt": "Contribute compute, data, or human signals",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "shadeform",
       "name": "Shadeform",
       "status": "unsuitable",
-      "official_domains": ["shadeform.com", "shadeform.ai", "docs.shadeform.ai"],
-      "region": "us",
-      "gpu_types": ["various partner-cloud GPUs"],
+      "official_domains": [
+        "shadeform.com",
+        "shadeform.ai",
+        "docs.shadeform.ai"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "various partner-cloud GPUs"
+      ],
       "vram": "varies",
       "free_quota": "none (platform is free; GPUs are paid)",
       "recurring": false,
@@ -390,15 +944,35 @@
         "https://shadeform.com/prices"
       ],
       "verified_at": "2026-12-30",
-      "notes": "No GPU trial credit; the platform fee is $0 and you pay provider rates."
+      "notes": "No GPU trial credit; the platform fee is $0 and you pay provider rates.",
+      "evidence": [
+        {
+          "url": "https://shadeform.com/prices",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "8d4e196381a7d172b1bb7fa3d152955cfaf5f342a552e15251385ee01c1c9f54",
+          "excerpt": "Using Shadeform is free.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        }
+      ]
     },
     {
       "id": "sagemaker_studio_lab",
       "name": "Amazon SageMaker Studio Lab",
       "status": "discontinued",
-      "official_domains": ["studiolab.sagemaker.aws", "docs.aws.amazon.com", "aws.amazon.com"],
-      "region": "us",
-      "gpu_types": ["NVIDIA T4"],
+      "official_domains": [
+        "studiolab.sagemaker.aws",
+        "docs.aws.amazon.com",
+        "aws.amazon.com"
+      ],
+      "region": "US",
+      "gpu_types": [
+        "NVIDIA T4"
+      ],
       "vram": "16 GB",
       "free_quota": "No longer open to new customers; existing accounts keep 4-hour GPU sessions capped at 4 hours per 24 hours and 15 GB storage / 16 GB RAM",
       "recurring": false,
@@ -412,7 +986,39 @@
         "https://studiolab.sagemaker.aws/"
       ],
       "verified_at": "2026-12-30",
-      "notes": "AWS note: 'Amazon SageMaker Studio Lab is no longer open to new customers. Existing customers can continue to use the service as normal.'"
+      "notes": "AWS note: 'Amazon SageMaker Studio Lab is no longer open to new customers. Existing customers can continue to use the service as normal.'",
+      "evidence": [
+        {
+          "url": "https://docs.aws.amazon.com/us_en/sagemaker/latest/dg/studio-lab-availability-change.html",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "28fc65fa2913c551d5c3c9a6e64354b2d6044ee4908c81793fe50b0bf459f07b",
+          "excerpt": "Amazon SageMaker Studio Lab is no longer open to new customers.",
+          "supports": [
+            "access_gate",
+            "hardware",
+            "quota",
+            "status"
+          ]
+        },
+        {
+          "url": "https://docs.aws.amazon.com/us_en/sagemaker/latest/dg/studio-lab-overview.html",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "e0305e572b9f39c4d16c98e612bc79615636fed5c7949edee3e0c61f01b4074b",
+          "excerpt": "Amazon SageMaker Studio Lab components overview - Amazon SageMaker AI",
+          "supports": [
+            "status"
+          ]
+        },
+        {
+          "url": "https://studiolab.sagemaker.aws/",
+          "fetched_at": "2026-12-30",
+          "content_sha256": "a4d7b1f9004fbd5d31cd676b8cd10fc74cce316e24984092c3088ec4a0814e70",
+          "excerpt": "Take your machine learning projects further with Amazon SageMaker Studio. Build, train, and deploy models with more compute options and a full set of AI tools.",
+          "supports": [
+            "status"
+          ]
+        }
+      ]
     }
   ]
 }

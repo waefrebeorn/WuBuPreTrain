@@ -8,6 +8,16 @@ readable mirror: `tools/gpu_cluster/providers.json` (validated by
 Scope: a US-based owner with no China accounts, needing free GPU capacity that
 can plausibly run unattended WuBu training from a CLI/API.
 
+## Validation and runtime selection
+
+Gate DB now uses exact official-host matching, a complete 19-provider ID set,
+bidirectional status/card/application/quota rules, SHA-256 evidence snapshots
+with `fetched_at` freshness within 90 days, and a field-for-field Markdown table
+check with stale-URL rejection. The registry is consumed at runtime by
+`./scripts/wubu_gpu_full_send.sh providers --eligible --json`, which returns
+only verified providers with no card or application gate and full unattended
+CLI/API support.
+
 ## Status semantics
 
 | Status | Meaning |
@@ -15,32 +25,35 @@ can plausibly run unattended WuBu training from a CLI/API.
 | `verified` | Free GPU access is available now from the US with signup only (no card, no application). |
 | `needs_card` | Free quota exists, but a payment method must be on file. |
 | `needs_application` | Free quota exists but requires an application, approval or eligibility gate. |
+| `needs_card_and_application` | Free quota exists but requires both a payment method and an application/approval gate. |
 | `unsuitable` | No free GPU quota for training, or inference/contribution-only. |
 | `discontinued` | No longer offered to new customers. |
 
 ## Summary table
 
-| Provider | Status | GPU / VRAM | Free quota | Recurs | Card | Application | Unattended training | CLI/API | Source |
+This table is generated from `tools/gpu_cluster/providers.json` and checked field-for-field by Gate DB.
+
+| Provider | ID | Status | Recurring | Card | Application | Unattended | CLI/API | Free quota | Sources |
 |---|---|---|---|---|---|---|---|---|---|
-| Lightning AI | verified | T4 16GB … H200 141GB | Up to 30 promotional credits (~80 GPU-h); 1 free CPU Studio | no | no (phone verify) | no | yes ("Unlimited background execution") | yes | https://lightning.ai/pricing |
-| Modal | needs_card | T4 16GB … B300 288GB | $30 compute/month on $0 Starter plan | yes | yes | no | yes (serverless functions/crons) | yes | https://modal.com/pricing |
-| Hugging Face ZeroGPU | verified | RTX Pro 6000 Blackwell 48/96GB | 5 min/day (free acct); host up to 2 Spaces | yes | no | no (acct >30 days to host) | limited (Gradio call, 60 s default) | limited | https://huggingface.co/docs/hub/spaces-zerogpu |
-| Intel Tiber AI Cloud | verified | Gaudi 2 / Data Center GPU Max (shared) | Shared JupyterLab free tier | yes | no | no | limited (shared interactive) | limited | https://ai.cloud.intel.com/solutions/developers |
-| Paperspace Gradient | verified | Quadro M4000 8GB | Free-GPU+ notebook, 6 h/session, 1 at a time, public | yes | no | no | limited (6 h auto-shutdown) | limited | https://docs.paperspace.com/gradient/instances/instance-types/free-instances |
-| Saturn Cloud | verified | single GPU (free-plan option, VRAM unspecified) | 30 h/month (8 CPU+64GB or 4 CPU+1 GPU) | yes | no | no | limited | limited | https://saturncloud.io/alternatives/highly-opinionated-teams |
-| AMD Developer Cloud | needs_application | Instinct MI300X 192GB | $100 credit (~50 h); expires 10 days | no | yes | yes | yes | yes | https://amd.com/en/developer/resources/cloud-access/amd-developer-cloud.html |
-| Prime Intellect | needs_card | H100 80GB / A100 / RTX 4090 | Limited-time 3 h trial | no | yes | no | yes | yes | https://primeintellect.ai/compute/nvidia-h100s-multinode |
-| Thunder Compute (students) | needs_application | RTX A6000 48GB | $20 credit for US university students | no | no | yes (student email) | yes | yes | https://thundercompute.com/students |
-| NAIRR Pilot | needs_application | varies (NSF/DOE/industry GPUs) | proposal-based, no fixed quota | no | no | yes (≤3-page proposal) | yes | yes | https://nairrpilot.org/ |
-| Google TPU Research Cloud | needs_application | Cloud TPU (not GPU) | free TPUs for accepted research | no | no | yes | yes | yes | https://sites.research.google/trc/about |
-| NVIDIA Brev | unsuitable | L4/T4/A100/H100 via partner clouds | none | no | yes | no | yes | yes | https://docs.nvidia.com/ai-workbench/reference/faq |
-| Beam | unsuitable | RTX 4090 … B300 | none | no | yes | no | yes | yes | https://www.beam.cloud/pricing |
-| Cerebrium | unsuitable | T4 … B200 | none (Hobby has $0 plan fee, compute billed) | no | yes | no | yes | yes | https://www.cerebrium.ai/pricing |
-| AI Horde | unsuitable | volunteer GPUs | inference kudos, not GPU allocation | no | no | no | no | limited | https://aihorde.net/contribute/workers |
-| Psyche Network | unsuitable | participant-supplied GPUs | none (you contribute) | no | no | no | limited | yes | https://docs.psyche.network/ |
-| Gensyn | unsuitable | participant-supplied GPUs | none (you contribute) | no | no | no | no | limited | https://www.gensyn.ai/contribute |
-| Shadeform | unsuitable | partner-cloud GPUs | none (platform free, GPUs paid) | no | yes | no | yes | yes | https://shadeform.com/prices |
-| SageMaker Studio Lab | discontinued | T4 16GB | closed to new customers (existing: 4 h GPU / 24 h) | no | no | no | limited | no | https://docs.aws.amazon.com/us_en/sagemaker/latest/dg/studio-lab-availability-change.html |
+| Lightning AI | lightning_ai | verified | no | no | no | yes | yes | Free plan: up to 30 promotional credits (up to ~80 GPU-hours on qualifying interruptible hardware) after phone verification; 1 free CPU Studio running 24/7 with 4-hour restarts | https://lightning.ai/pricing<br>https://code.lightning.ai/pricing<br>https://lightning.ai/docs/platform/overview/faq/billing<br>https://api.lightning.ai/docs/overview/ai-studio |
+| Modal | modal | needs_card | yes | yes | no | yes | yes | $30 free compute per month on the $0 Starter plan (per-second GPU, CPU and memory billing); 3 seats, 250 containers, 10 GPU concurrency | https://modal.com/pricing<br>https://modal.com/docs/guide/gpu<br>https://modal.com/signup |
+| Hugging Face ZeroGPU | huggingface_zerogpu | verified | yes | no | no | limited | limited | 5 minutes per day for signed-in free accounts (2 minutes unauthenticated, 40 minutes PRO); free accounts in good standing (verified email, older than 30 days) can host up to 2 ZeroGPU Spaces | https://huggingface.co/docs/hub/spaces-zerogpu<br>https://huggingface.co/docs/hub/spaces-api-endpoints |
+| Intel Tiber AI Cloud | intel_tiber_ai_cloud | verified | yes | no | no | limited | limited | Standard account free tier: shared JupyterLab access to Gaudi 2 AI accelerators and Data Center GPU Max series plus Xeon CPUs; no published hourly quota | https://ai.cloud.intel.com/solutions/developers<br>https://console.cloud.intel.com/docs/guides/accounts.html<br>https://console.cloud.intel.com/docs/tutorials/jupyter_training.html |
+| Paperspace Gradient | paperspace_gradient | verified | yes | no | no | limited | limited | Free-GPU+ tier for Gradient Community Notebooks: 6 hours max per session (auto-shutdown), 1 free notebook running at a time, 5 GB persistent storage, notebooks are public | https://docs.paperspace.com/gradient/instances/instance-types/free-instances<br>https://gradient.paperspace.com/free-gpu<br>https://www.paperspace.com/pricing |
+| Saturn Cloud | saturn_cloud | verified | yes | no | no | limited | limited | 30 hours per month of either 8 CPUs + 64 GB RAM or 4 CPUs + 1 GPU (Hosted Free), no credit card required | https://saturncloud.io/alternatives/highly-opinionated-teams<br>https://saturncloud.io/plans/hosted/<br>https://saturncloud.io/plans/saturn_cloud_plans/ |
+| AMD Developer Cloud | amd_developer_cloud | needs_card_and_application | no | yes | yes | yes | yes | Complimentary credit for approved applicants: $100 (about 50 MI300X hours) per current page; older FAQ quotes 25 hours (~$50). Credit expires 30 days after deposit. | https://amd.com/en/developer/resources/cloud-access/amd-developer-cloud.html<br>https://amd.com/en/developer/resources/cloud-access.html |
+| Prime Intellect | prime_intellect | needs_card | no | yes | no | yes | yes | Limited-time 3 hours of free compute on the first H100/A100/RTX 4090 deployment ('expiring soon') | https://primeintellect.ai/compute/nvidia-h100s-multinode<br>https://primeintellect.ai/compute/nvidia-a100s<br>https://primeintellect.ai/compute/nvidia-rtx4090 |
+| Thunder Compute (students) | thunder_compute_students | needs_application | no | no | yes | yes | yes | $20 free GPU credit for students enrolled at US universities (signup with university email) | https://thundercompute.com/students |
+| NAIRR Pilot | nairr_pilot | needs_application | no | no | yes | yes | yes | Proposal-based access to partner HPC/AI resources; no fixed quota published | https://nairrpilot.org/<br>https://nairrpilot.org/nairr-pilot-proposal-instructions |
+| Google TPU Research Cloud | google_tpu_research_cloud | needs_application | no | no | yes | yes | yes | Free Cloud TPU access for accepted research projects; invitations on a rolling basis | https://sites.research.google/trc/about<br>https://sites.research.google/trc/faq |
+| NVIDIA Brev | nvidia_brev | unsuitable | no | yes | no | yes | yes | none | https://docs.nvidia.com/ai-workbench/reference/faq<br>https://nvidia.com/en-us/launchables/pricing |
+| Beam | beam_cloud | unsuitable | no | yes | no | yes | yes | none | https://www.beam.cloud/pricing |
+| Cerebrium | cerebrium | unsuitable | no | yes | no | yes | yes | none — the Hobby plan has a $0 plan fee but compute is billed per second | https://www.cerebrium.ai/pricing<br>https://cerebrium.ai/pricing |
+| AI Horde | ai_horde | unsuitable | no | no | no | no | limited | none — kudos-based inference queue, not GPU allocation | https://aihorde.net/contribute/workers<br>https://aihorde.net/mission |
+| Psyche Network | psyche_network | unsuitable | no | no | no | limited | yes | none — distributed training network where compute is contributed by providers | https://docs.psyche.network/<br>https://docs.psyche.network/enduser/quickstart-compute-provider.html |
+| Gensyn | gensyn | unsuitable | no | no | no | no | limited | none | https://www.gensyn.ai/contribute |
+| Shadeform | shadeform | unsuitable | no | yes | no | yes | yes | none (platform is free; GPUs are paid) | https://shadeform.com/prices |
+| Amazon SageMaker Studio Lab | sagemaker_studio_lab | discontinued | no | no | no | limited | no | No longer open to new customers; existing accounts keep 4-hour GPU sessions capped at 4 hours per 24 hours and 15 GB storage / 16 GB RAM | https://docs.aws.amazon.com/us_en/sagemaker/latest/dg/studio-lab-availability-change.html<br>https://docs.aws.amazon.com/us_en/sagemaker/latest/dg/studio-lab-overview.html<br>https://studiolab.sagemaker.aws/ |
 
 ## Notes per provider
 
@@ -96,7 +109,7 @@ can plausibly run unattended WuBu training from a CLI/API.
   page quotes $100 in AMD Developer Cloud credits for AMD AI Developer Program
   members (~50 h); older FAQ quotes an initial 25 hours (~$50). Requires an
   application ("Request Credit"), a valid credit card at account creation, and
-  credits expire 10 days after deposit.
+  credits expire 30 days after deposit.
   Sources: https://amd.com/en/developer/resources/cloud-access/amd-developer-cloud.html ,
   https://amd.com/en/developer/resources/cloud-access.html
 - **Prime Intellect** — Limited-time 3 h free trial on first H100/A100/RTX 4090

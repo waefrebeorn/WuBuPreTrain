@@ -25,12 +25,14 @@ from typing import Any, Iterable, Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools.gpu_cluster import registry as provider_sources
     from tools.gpu_full_send import bundle as bundle_mod
     from tools.gpu_full_send import checkpoint_bridge as bridge_mod
     from tools.gpu_full_send import provider_registry as registry
     from tools.gpu_full_send import remote_executor as executor_mod
     from tools.gpu_full_send import us_gpu_executor as us_executor_mod
 else:
+    from tools.gpu_cluster import registry as provider_sources
     from . import bundle as bundle_mod
     from . import checkpoint_bridge as bridge_mod
     from . import provider_registry as registry
@@ -426,6 +428,52 @@ def doctor_report(root: Path, state_dir: Path) -> dict[str, Any]:
         "budget_cap_usd": registry.default_budget_cap_usd(),
         "validation": validation,
         "checks": checks,
+    }
+
+
+def provider_sources_report(
+    root: Path,
+    *,
+    eligible_only: bool = False,
+    exclude: Sequence[str] = (),
+) -> dict[str, Any]:
+    relpath = Path("tools") / "gpu_cluster" / "providers.json"
+    try:
+        data = provider_sources.load_provider_registry(root / relpath)
+    except provider_sources.ProviderRegistryError as exc:
+        return {"ok": False, "registry": relpath.as_posix(), "error": str(exc)}
+    errors = provider_sources.validate_provider_registry(data)
+    if errors:
+        return {
+            "ok": False,
+            "registry": relpath.as_posix(),
+            "errors": errors,
+        }
+    selected = provider_sources.select_providers(
+        data, eligible_only=eligible_only, exclude=exclude
+    )
+    fields = (
+        "id",
+        "name",
+        "status",
+        "gpu_types",
+        "vram",
+        "free_quota",
+        "recurring",
+        "credit_card_required",
+        "application_required",
+        "unattended_training",
+        "cli_api",
+        "source_urls",
+        "verified_at",
+    )
+    return {
+        "ok": True,
+        "schema": "wubu.gpu_cluster.selection",
+        "registry": relpath.as_posix(),
+        "generated": data["generated"],
+        "count": len(selected),
+        "providers": [{name: provider[name] for name in fields} for provider in selected],
     }
 
 
@@ -1198,6 +1246,22 @@ def _print_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
 
 
+def _cmd_provider_sources(args: argparse.Namespace, root: Path, state_dir: Path) -> int:
+    del state_dir
+    report = provider_sources_report(
+        root, eligible_only=args.eligible, exclude=args.exclude
+    )
+    if args.json:
+        _print_json(report)
+    elif report.get("ok"):
+        for provider in report["providers"]:
+            print(f"{provider['id']}: {provider['status']} ({provider['vram']})")
+    else:
+        for error in report.get("errors", [report.get("error", "unknown error")]):
+            print(error, file=sys.stderr)
+    return 0 if report.get("ok") else 1
+
+
 def _cmd_status(args: argparse.Namespace, root: Path, state_dir: Path) -> int:
     report = status_report(root, state_dir)
     if args.json:
@@ -1426,6 +1490,18 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p = sub.add_parser("doctor", help="Check local environment, AetherHub CLI, and auth status")
     doctor_p.add_argument("--json", action="store_true")
     doctor_p.set_defaults(func=_cmd_doctor)
+
+    sources_p = sub.add_parser(
+        "providers", help="Select providers from the validated US free-GPU registry"
+    )
+    sources_p.add_argument(
+        "--eligible",
+        action="store_true",
+        help="Only verified, no-card, unattended CLI/API providers",
+    )
+    sources_p.add_argument("--exclude", action="append", default=[])
+    sources_p.add_argument("--json", action="store_true")
+    sources_p.set_defaults(func=_cmd_provider_sources)
 
     plan_p = sub.add_parser("plan", help="Show the free-GPU failover plan")
     plan_p.add_argument("--json", action="store_true")

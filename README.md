@@ -37,6 +37,7 @@ make -j4 wubu_fast && make wubu_gpu                  # auto: cuda/hip if SDK pre
 python3 scripts/wubu_aether_sync_gate.py --self-test
 python3 scripts/wubu_dory_live_graft.py --self-test
 python3 scripts/wubu_dory_ripper.py --offline-self-test
+python3 -m tools.gpu_cluster.registry --json && ./scripts/wubu_gpu_full_send.sh providers --eligible --json  # strict US free-GPU registry + runtime selection
 ```
 
 Verified offline on CPU. `launch --live` now runs the real AetherHub
