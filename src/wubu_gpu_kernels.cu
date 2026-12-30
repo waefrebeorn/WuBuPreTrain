@@ -2075,7 +2075,7 @@ typedef struct {
 
 static size_t wubu_attn_layer_floats(size_t T, size_t D, size_t H, size_t max_slots)
 {
-    return 10u * T * D + T + T * H * max_slots;
+    return 11u * T * D + T + T * H * max_slots;
 }
 
 static size_t wubu_attn_layer_doubles(size_t T, size_t D, size_t nnest, size_t H)
@@ -2126,7 +2126,7 @@ typedef struct {
 
 static size_t wubu_delta_layer_floats(size_t T, size_t DR, size_t H, size_t R)
 {
-    return 7u * T * DR + 6u * T * H + T * H * R * R;
+    return 8u * T * DR + 6u * T * H + T * H * R * R;
 }
 
 static void wubu_delta_layer_ptrs(WuBuGpuTrainer *tr, size_t l, WuBuDeltaLayerDev *p)
