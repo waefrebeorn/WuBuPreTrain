@@ -15,3 +15,5 @@
 - 2026-12-30: folded into main: feat/swarm-l108-seed7-fix.
 
 - 2026-12-30: folded into main: feat/swarm-l95-niah.
+
+- 2026-12-30: folded into main: swarm-l114-cuda-retest-1.

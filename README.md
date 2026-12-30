@@ -596,3 +596,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - Shared live state for every agent: [docs/NOW.md](docs/NOW.md). All work goes directly on main.
 
 - 2026-12-30: folded into main: feat/swarm-l95-niah.
+
+- 2026-12-30: folded into main: swarm-l114-cuda-retest-1.
