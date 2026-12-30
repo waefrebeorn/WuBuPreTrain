@@ -90,7 +90,8 @@ CRC32C trailer.
 
 The emitted JSON report contains:
 
-- `avg_dispatch_us` — average dispatch microseconds per syscall
+- `avg_dispatch_us` — average dispatch microseconds per syscall, measured on the
+  thread CPU clock so host preemption cannot inflate the smoke gate
 - `queue_max_depth` / `queue_violations` — queue bound evidence
 - `fairness_skew` — max worker share minus min worker share
 - `retained_kv_bytes` / `peak_kv_bytes` / `kv_budget_violations`

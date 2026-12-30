@@ -153,6 +153,13 @@ static uint64_t os_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t os_thread_cpu_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return os_now_ns();
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static uint64_t os_digest_mix(uint64_t h, uint64_t v)
 {
     h ^= v;
@@ -1219,7 +1226,7 @@ int wubu_os_run_pending(WuBuOS *os, uint64_t *out_dispatched)
 {
     if (!os || !os->ready) return WUBU_OS_EINVAL;
     uint64_t dispatched = 0u;
-    uint64_t t0 = os_now_ns();
+    uint64_t t0 = os_thread_cpu_ns();
     WuBuMeshBatch batch;
     while (wubu_mesh_mpsc_pop(&os->queue, &batch)) {
         uint32_t q = wubu_mesh_mpsc_count(&os->queue);
@@ -1246,7 +1253,7 @@ int wubu_os_run_pending(WuBuOS *os, uint64_t *out_dispatched)
         os->result_digest = os_digest_mix(os->result_digest, mix);
         dispatched++;
     }
-    uint64_t t1 = os_now_ns();
+    uint64_t t1 = os_thread_cpu_ns();
     os->dispatch_window_ns += (t1 >= t0) ? (t1 - t0) : 0u;
     os->dispatch_window_count += dispatched;
     if (os->dispatch_window_count > 0u) {
