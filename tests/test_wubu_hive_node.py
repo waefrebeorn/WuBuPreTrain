@@ -102,6 +102,19 @@ class HiveNodeTest(unittest.TestCase):
         self.assertIn("hermes_wubu_val", out["domains"])
         self.assertAlmostEqual(out["domains"]["hermes_wubu_val"]["bpc"], 7.9415, places=4)
 
+    def test_replay_sources_never_include_validation(self) -> None:
+        union_val = self.workdir / "union_val.txt"
+        union_val.write_text("held-out validation text\n")
+        train_file = self.workdir / "train.txt"
+        train_file.write_text("in-domain training text\n")
+        repo = self.workdir / "repo"
+        (repo / "data").mkdir(parents=True)
+        (repo / "data" / "wubu_train.txt").write_text("local replay text\n")
+        sources = hive.hive_replay_sources(repo, str(train_file))
+        self.assertIn(str(repo / "data" / "wubu_train.txt"), sources)
+        self.assertIn(str(train_file), sources)
+        self.assertNotIn(str(union_val), sources)
+
     def test_build_train_commands_preserves_checkpoint_ffn_act(self) -> None:
         args = SimpleNamespace(
             train_file=None, seed=1, max_bytes=1024, scheduler="drr",

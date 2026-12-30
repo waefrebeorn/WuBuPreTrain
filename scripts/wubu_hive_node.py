@@ -679,6 +679,17 @@ def replay_store_size(available: int, fraction: float = 0.25,
     return max(size, min(floor_bytes, available))
 
 
+def hive_replay_sources(repo_root: Path, train_file: str = "") -> list[str]:
+    """Return training-only replay sources; validation data is never replayed."""
+    sources: list[str] = []
+    local_replay = repo_root / "data" / "wubu_train.txt"
+    if local_replay.is_file():
+        sources.append(str(local_replay))
+    if train_file and os.path.isfile(train_file):
+        sources.append(str(train_file))
+    return sources
+
+
 def build_ram_replay_store(node: str, sources: Iterable[str], budget_bytes: int,
                            ram_dir: str = "/dev/shm") -> Path:
     """Write a RAM-resident replay corpus sized from free memory."""
@@ -1048,10 +1059,7 @@ def run_cycle(args: argparse.Namespace) -> int:
     available = ram_available_bytes()
     budget = int(args.replay_bytes) if args.replay_bytes > 0 else replay_store_size(
         available, fraction=args.replay_fraction, cap_bytes=args.replay_cap_bytes)
-    replay_sources = [str(union_val)]
-    local_replay = repo_root / "data" / "wubu_train.txt"
-    if local_replay.is_file():
-        replay_sources.insert(0, str(local_replay))
+    replay_sources = hive_replay_sources(repo_root, args.train_file)
     replay_path = build_ram_replay_store(
         args.node, replay_sources, budget, ram_dir=args.ram_dir)
     report["replay"] = {"path": str(replay_path), "bytes": replay_path.stat().st_size,
