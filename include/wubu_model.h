@@ -17,6 +17,10 @@
 #ifndef WUBU_MODEL_H
 #define WUBU_MODEL_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -1126,5 +1130,9 @@ void   wubu_state_magnitude_telemetry(const float *state, size_t n,
                                       double *out_mean_abs, double *out_max_abs);
 void   wubu_delta_per_head_decay(const float *raw_logits, double *out_decay,
                                  size_t n_heads);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* WUBU_MODEL_H */

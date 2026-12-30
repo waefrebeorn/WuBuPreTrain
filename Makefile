@@ -118,6 +118,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_mp2s.c \
         src/wubu_loxorel.c \
         src/wubu_huginn.c \
+        src/wubu_llb.c \
         src/wubu_pretrain.c \
         src/wubu_bench.c \
         src/wubu_ball_attn.c \

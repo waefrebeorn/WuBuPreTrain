@@ -25,7 +25,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Two-node DiLoCo sync on a tiny model: 5.314 BPC vs 5.276 single-node at matched tokens (7d6ec34).
 - Huginn medium same-seed follow-up: mixed axes, not adopted (63c662f, docs/HUGINN_MEDIUM_FOLLOWUP.md).
 - Peer machine: WuBuHermes also trains, on a Linux Mint laptop with 96 GB RAM and an RTX 5050 (8 GB VRAM, sm_120). Training and GPU changes should work there too and keep checkpoints interchangeable.
-- Spin Transformer True LLB interior integrator: negative mixed-axes closure from Hermes (f9a8078).
+- Spin Transformer True LLB interior integrator: negative mixed-axes, downstream regressed, not adopted (f9a8078, docs/LLB_PILOT.md).
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
