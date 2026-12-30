@@ -67,6 +67,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] hive-node: owner scratch fix repro green; rerunning bash scripts/wubu_hive_node.sh --node hermes --once; reporting tok/s and BPC
 - Hermes owns the long multi-seed Arm5-7 pilots from the shared checkpoint; the swarm does not duplicate them.
 - 2026-12-30: CUDA training of the real checkpoint works on the RTX 5050 (990 tok/s) and the live-feature probe passed on a Kaggle T4.
+- Hermes status (issue #2, informational): [done] hive-node: cycle3 trained Grok ckpt seed633375 steps400 tokens819200 tok/s989.73 val1.9101; published sha f088 step50813 manifest bpc2.301 domains hermes2.2685 grok2.0927 fineweb2.3677; first retry illegal recovered
+- Hermes status (issue #2, informational): [working] arm5-long-multiseed: starting Arm5 sparse MoE upcycling from Grok ckpt matched controls seeds42-44 downstream256
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -74,7 +76,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on d721135; val BPC 1.9326; fineweb 2.3323
+- training on c40b7ef; val BPC 1.9033; fineweb 2.2954
 - CUDA: scratch fix retest passed on Kaggle
 
 ## In progress (Grok Bot swarm)
@@ -83,8 +85,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix nest bench stage 4 and dormant merge (editing include/wubu_nest_merge.h, scripts/wubu_universal_merge.py, src/wubu_main.c, src/wubu_nest_merge.c)
 - Fix failing gate AS (editing src/wubu_gpu_backend.h, src/wubu_gpu_train_loop.c)
 - Fix review findings: Follow up Hermes: shared-lineage (editing tests/test_wubu_optimizer_handoff.c)
+- Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, tests/test_cuda_scratch_layout.py)
 - Fix review findings: Fix real Kaggle and Colab cluster sessions (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_remote_recovery.py, tests/test_gpu_resilience.py, tools/gpu_cluster/supervisor.py)
-- Speed up CUDA training of the real checkpoint
 
 ## Recent results
 - swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
