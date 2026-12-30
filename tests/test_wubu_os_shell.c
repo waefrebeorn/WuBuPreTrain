@@ -33,11 +33,6 @@ static int g_fail = 0;
 static uint32_t g_cases_total = 0;
 static uint32_t g_cases_passed = 0;
 
-#define CHECK(cond, fmt, ...) do { \
-    if (cond) { g_pass++; } \
-    else { g_fail++; fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); } \
-} while (0)
-
 #define CASE(cond, name) do { \
     g_cases_total++; \
     if (cond) { g_cases_passed++; g_pass++; } \

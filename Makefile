@@ -162,6 +162,19 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_mkdir.c \
         src/wubu_os_tool_rl.c \
         src/wubu_os_shell.c \
+        src/wubu_os_shell_run.c \
+        src/wubu_os_shell_config.c \
+        src/wubu_os_shell_util.c \
+        src/wubu_os_shell_exec_allow.c \
+        src/wubu_os_shell_json.c \
+        src/wubu_os_shell_redact.c \
+        src/wubu_os_shell_tokenize.c \
+        src/wubu_os_shell_policy.c \
+        src/wubu_os_shell_journal.c \
+        src/wubu_os_shell_telemetry.c \
+        src/wubu_os_shell_commit.c \
+        src/wubu_os_shell_reap.c \
+        src/wubu_os_shell_exec.c \
         src/wubu_os_step_perm.c \
         src/wubu_os_principal.c \
         src/wubu_os_schema_contract.c \
