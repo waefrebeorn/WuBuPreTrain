@@ -55,17 +55,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on a986aec; val BPC 1.9416; fineweb 2.3169
+- training on 6382a15; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
 - Follow up Hermes: shared-lineage (editing .gitignore, Makefile, README.md, docs/HIVE_NODE.md, include/wubu_model.h)
-- CUDA training for the real checkpoint (Muon, GeGLU)
+- CUDA training for the real checkpoint (Muon, GeGLU) (editing Makefile, README.md, docs/MERGE_LOG.md, docs/NOW.md, docs/PEER_SYNC.md)
 - Fix real Kaggle and Colab cluster sessions (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tools/gpu_cluster/supervisor.py, tools/gpu_full_send/remote_bootstrap.sh, tools/gpu_full_send/us_gpu_executor.py)
-- Fix review findings: Merge models of any size through the WuBu manifold (editing include/wubu_nest_merge.h, src/wubu_nest_merge.c, tests/test_wubu_nest_merge.c)
+- Fix review findings: Merge models of any size through the WuBu manifold (editing docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, src/wubu_nest_merge.c, tests/test_wubu_nest_merge.c)
+- Fix review findings: Make live GPU launch actually run on a GPU (editing tests/test_wubu_gpu_remote_executor.py, tools/gpu_full_send/orchestrator.py, tools/gpu_full_send/remote_executor.py)
+- Fix failing gate F2
+- Fix failing gate N (editing scripts/wubu_cuda_probe.sh, tests/test_wubu_cuda_probe.c)
 
 ## Recent results
-- swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
 - swarm_l134_sync_cluster_wire_fix: GOAL G2 | OUTCOME infra | METRIC wired_cluster_defects 7 -> 0 (worker-reported)
 - swarm_l135_hermes_8218418268: GOAL G4 | OUTCOME infra | METRIC hive_cuda_ffn_train_rc 253 -> 0 (worker-reported)
 - swarm_l136_hermes_8218237786: GOAL G4 | OUTCOME win | METRIC hf_peer_discovery_nested_files 0 -> 2 (worker-reported)
@@ -75,3 +77,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l141_hermes_8218237786_fix: GOAL G4 | OUTCOME win | METRIC peer_sync_merge_defects 3 -> 0 (worker-reported)
 - swarm_l142_hermes_8219414900: GOAL G4 | OUTCOME win | METRIC regression_gates_covering_universal_merge 0 -> 1 (worker-reported)
 - swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
+- swarm_l145_audit_A2_1798627613: GOAL G5 | OUTCOME win | METRIC gate_A2_version_coded_hits 3 -> 0 (worker-reported)
