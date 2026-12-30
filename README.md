@@ -643,3 +643,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - Universal WuBu merge: `wubu_fast --nest-into R --nest-from D --nest-anchors TRAIN.txt --save OUT` nests shells by geodesic CKA + `R o T` transition (function-preserving insert), fuses redundant shells by Einstein midpoint ([docs/UNIVERSAL_MERGE.md](docs/UNIVERSAL_MERGE.md), Gate FA).
 
 - 2026-12-30: folded into main: swarm-l124-universal-merge.
+
+- 2026-12-30: folded into main: swarm-l129-universal-merge-wire.

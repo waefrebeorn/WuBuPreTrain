@@ -50,3 +50,5 @@
 - 2026-12-30: folded into main: swarm-l130-beat-chance-fix.
 
 - 2026-12-30: folded into main: swarm-l124-universal-merge.
+
+- 2026-12-30: folded into main: swarm-l129-universal-merge-wire.
