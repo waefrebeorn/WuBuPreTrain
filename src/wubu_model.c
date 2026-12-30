@@ -15,6 +15,7 @@
 #include "wubu_mp2s.h"
 #include "wubu_loxorel.h"
 #include "wubu_huginn.h"
+#include "wubu_llb.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -248,7 +249,42 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->loxorel_gamma) && isfinite(cfg->loxorel_eta) &&
            isfinite(cfg->loxorel_omega) && isfinite(cfg->loxorel_beta) &&
            isfinite(cfg->huginn_gamma_m) && isfinite(cfg->huginn_gamma_a) &&
-           isfinite(cfg->huginn_lambda_anc) && isfinite(cfg->huginn_bridge_angle);
+           isfinite(cfg->huginn_lambda_anc) && isfinite(cfg->huginn_bridge_angle) &&
+           isfinite(cfg->llb_dt) && isfinite(cfg->llb_omega) &&
+           isfinite(cfg->llb_vtilde_max) && isfinite(cfg->llb_gamma_h) &&
+           isfinite(cfg->llb_lambda_anc) && isfinite(cfg->llb_lambda_par) &&
+           isfinite(cfg->llb_m_e2_raw) && isfinite(cfg->llb_e_cap) &&
+           isfinite(cfg->llb_q_max) && isfinite(cfg->llb_stem_r0);
+}
+
+static void wubu_llb_params_from_cfg(const WuBuConfig *cfg, double c_h,
+                                     WuBuLlbParams *out)
+{
+    out->c_h = c_h;
+    double lam_anc = (double)cfg->llb_lambda_anc;
+    if (!(lam_anc >= 0.0)) lam_anc = 0.0;
+    out->lambda_anc = lam_anc;
+    double gam = (double)cfg->llb_gamma_h;
+    if (!(gam > 0.0)) gam = WUBU_LLB_GAMMA_H_DEF;
+    out->gamma_h = gam;
+    double omega = (double)cfg->llb_omega;
+    double dt = (double)cfg->llb_dt;
+    if (!(dt > 0.0)) dt = 1.0;
+    out->r_omega = omega * dt;
+    out->dt = dt;
+    double vmax = (double)cfg->llb_vtilde_max;
+    if (!(vmax > 0.0 && vmax < 1.0)) vmax = WUBU_LLB_VTILDE_MAX_DEF;
+    out->vtilde_max = vmax;
+    out->m_e2 = wubu_llb_m_e2_from_raw((double)cfg->llb_m_e2_raw);
+    double lpar = (double)cfg->llb_lambda_par;
+    if (!(lpar > 0.0)) lpar = WUBU_LLB_LAMBDA_PAR_DEF;
+    out->lambda_par = lpar;
+    double ecap = (double)cfg->llb_e_cap;
+    if (!(ecap > 0.0)) ecap = WUBU_LLB_E_CAP_DEF;
+    out->e_cap = ecap;
+    double qmax = (double)cfg->llb_q_max;
+    if (!(qmax > 0.0 && qmax < 1.0)) qmax = WUBU_LLB_Q_MAX_DEF;
+    out->q_max = qmax;
 }
 
 static bool wubu_model_params_finite(const WuBuModel *m)
@@ -2279,6 +2315,17 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.huginn_bptt = 2u;
     c.huginn_bridge = 0u;
     c.huginn_bridge_angle = 0.0f;
+    c.llb = 0u;
+    c.llb_dt = 1.0f;
+    c.llb_omega = 1.0f;
+    c.llb_vtilde_max = 0.40f;
+    c.llb_gamma_h = 1.0f;
+    c.llb_lambda_anc = 0.25f;
+    c.llb_lambda_par = 0.15f;
+    c.llb_m_e2_raw = 0.0f;
+    c.llb_e_cap = 4.0f;
+    c.llb_q_max = 0.90f;
+    c.llb_stem_r0 = 0.75f;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -5741,6 +5788,36 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         }
                     }
                     const double r = r_sum * inv_dh;
+                    if (m->cfg.llb != 0u && !euc_head) {
+                        double x0_llb[DH], x1_llb[DH], f_llb[DH];
+                        double x2_llb[DH], read_llb[DH];
+                        WuBuLlbParams lp_llb;
+                        wubu_llb_params_from_cfg(&m->cfg, c_h, &lp_llb);
+                        if (wubu_llb_anchor_stem(c_h, (double)m->cfg.llb_stem_r0,
+                                                 (double)m->cfg.llb_q_max, x0_llb, DH) == 0) {
+                            for (size_t j = 0; j < DH; j++) {
+                                x1_llb[j] = prev_t ? (double)prev_t[base + j] : 0.0;
+                                f_llb[j] = (1.0 - r) * (double)ut[base + j];
+                            }
+                            if (wubu_llb_step_forward(&lp_llb, x0_llb, x1_llb, f_llb,
+                                                      x2_llb, read_llb, DH) == 0) {
+                                double hn2_llb = 0.0;
+                                for (size_t j = 0; j < DH; j++) {
+                                    ht[base + j] = (float)x2_llb[j];
+                                    yt[base + j] = (float)read_llb[j];
+                                    hn2_llb += x2_llb[j] * x2_llb[j];
+                                }
+                                double bn2_llb = c_h * hn2_llb;
+                                if (bn2_llb > max_bn2) max_bn2 = bn2_llb;
+                                if (w_conf > 0.0) {
+                                    double denom = 1.0 - bn2_llb;
+                                    if (denom < 1e-6) denom = 1e-6;
+                                    conf_reg_loss -= w_conf * log(denom);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     const bool uses_prev = (prev_t != NULL && pn2 > 0.0);
                     double lam = 0.0;
                     if (uses_prev) {
@@ -7223,6 +7300,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                             (uint32_t)l)
                         : c);
                     const size_t base = h * DH;
+                    if (m->cfg.llb != 0u && !euc_head) continue;
                     double hn2 = 0.0, dot_hy = 0.0;
                     for (size_t j = 0; j < DH; j++) {
                         double hv = (double)ht[base + j];
@@ -7298,6 +7376,73 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         : c);
                     const double sqrt_c_h = (m->cfg.per_head_curv != 0u) ? sqrt(c_h) : sqrt_c;
                     const size_t base = h * DH;
+                    if (m->cfg.llb != 0u && !euc_head) {
+                        double x0_llb[DH], x1_llb[DH], f_llb[DH];
+                        double x2_llb[DH], read_llb[DH];
+                        double dx2_llb[DH], dread_llb[DH];
+                        double dx0_llb[DH], dx1_llb[DH], dF_llb[DH];
+                        double r_sum_llb = 0.0;
+                        for (size_t j = 0; j < DH; j++) r_sum_llb += (double)at[base + j];
+                        double r_llb = r_sum_llb * inv_dh;
+                        WuBuLlbParams lp_llb;
+                        wubu_llb_params_from_cfg(&m->cfg, c_h, &lp_llb);
+                        int llb_ok = (wubu_llb_anchor_stem(c_h, (double)m->cfg.llb_stem_r0,
+                                                           (double)m->cfg.llb_q_max,
+                                                           x0_llb, DH) == 0);
+                        if (llb_ok) {
+                            for (size_t j = 0; j < DH; j++) {
+                                x1_llb[j] = prev_t ? (double)prev_t[base + j] : 0.0;
+                                f_llb[j] = (1.0 - r_llb) * (double)ut[base + j];
+                            }
+                            if (wubu_llb_step_forward(&lp_llb, x0_llb, x1_llb, f_llb,
+                                                      x2_llb, read_llb, DH) != 0)
+                                llb_ok = 0;
+                        }
+                        if (llb_ok) {
+                            double hn2_llb = 0.0;
+                            for (size_t j = 0; j < DH; j++) {
+                                dx2_llb[j] = dh_next[base + j];
+                                dread_llb[j] = (double)dhot[base + j];
+                                hn2_llb += x2_llb[j] * x2_llb[j];
+                            }
+                            double d_c_conf = 0.0;
+                            if (w_conf > 0.0) {
+                                double denom = 1.0 - c_h * hn2_llb;
+                                if (denom < 1e-6) denom = 1e-6;
+                                double rc = 2.0 * w_conf * c_h / denom;
+                                for (size_t j = 0; j < DH; j++)
+                                    dx2_llb[j] += rc * x2_llb[j];
+                                d_c_conf = w_conf * hn2_llb / denom;
+                            }
+                            WuBuLlbGradParams gg;
+                            if (wubu_llb_step_backward(&lp_llb, x0_llb, x1_llb, f_llb,
+                                                       dx2_llb, dread_llb,
+                                                       dx0_llb, dx1_llb, dF_llb,
+                                                       &gg, DH) == 0) {
+                                if (prev_t) {
+                                    for (size_t j = 0; j < DH; j++)
+                                        dh_next[base + j] = dx1_llb[j];
+                                } else {
+                                    for (size_t j = 0; j < DH; j++)
+                                        dh_next[base + j] = 0.0;
+                                }
+                                double fscale = 1.0 - r_llb;
+                                double d_r = 0.0;
+                                for (size_t j = 0; j < DH; j++) {
+                                    dut[base + j] = (float)(fscale * dF_llb[j]);
+                                    d_r -= dF_llb[j] * (double)ut[base + j];
+                                }
+                                for (size_t j = 0; j < DH; j++) {
+                                    double aj = (double)at[base + j];
+                                    double dg = d_r * inv_dh * aj * (1.0 - aj);
+                                    dgt[base + j] = (float)dg;
+                                    glp[m->lo_b_decay + base + j] += dg;
+                                }
+                                d_c_h[h] += gg.d_c_h + d_c_conf;
+                                continue;
+                            }
+                        }
+                    }
                     double p_vec[DH], w_vec[DH], q_vec[DH], dht[DH];
                     double dp_vec[DH], dq_vec[DH], dw_vec[DH];
                     double r_sum = 0.0, pn2 = 0.0, u_n2 = 0.0;
@@ -11571,6 +11716,25 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                     pn2 += pv * pv;
                 }
                 double r = r_sum * inv_dh;
+                if (m->cfg.llb != 0u && !euc_head) {
+                    double x0_llb[DH], x1_llb[DH], f_llb[DH];
+                    double x2_llb[DH], read_llb[DH];
+                    WuBuLlbParams lp_llb;
+                    wubu_llb_params_from_cfg(&m->cfg, c_h, &lp_llb);
+                    if (wubu_llb_anchor_stem(c_h, (double)m->cfg.llb_stem_r0,
+                                             (double)m->cfg.llb_q_max, x0_llb, DH) == 0) {
+                        for (size_t j = 0; j < DH; j++) {
+                            x1_llb[j] = (double)hl[base + j];
+                            f_llb[j] = (1.0 - r) * (double)u[base + j];
+                        }
+                        if (wubu_llb_step_forward(&lp_llb, x0_llb, x1_llb, f_llb,
+                                                  x2_llb, read_llb, DH) == 0) {
+                            for (size_t j = 0; j < DH; j++)
+                                hl[base + j] = (float)x2_llb[j];
+                            continue;
+                        }
+                    }
+                }
                 if (pn2 > 0.0) {
                     double s = sqrt_c_h * sqrt(pn2);
                     if (s > 1.0 - 1e-7) s = 1.0 - 1e-7;
@@ -11630,6 +11794,15 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                         (uint32_t)l)
                     : c;
                 const size_t base = h * DH;
+                const bool euc_head_llb = (m->cfg.product_head_split > 0u &&
+                                           h < (size_t)m->cfg.product_head_split);
+                if (m->cfg.llb != 0u && !euc_head_llb) {
+                    double xb[DH], yb[DH];
+                    for (size_t j = 0; j < DH; j++) xb[j] = (double)hl[base + j];
+                    wubu_log_map_zero(c_h, xb, yb, DH);
+                    for (size_t j = 0; j < DH; j++) a[base + j] = (float)yb[j];
+                    continue;
+                }
                 double hn2 = wubu_compact_head_ball_f32(hl + base, DH, &m->cfg, c_h);
                 double f = 1.0 + c_h * hn2;
                 if (readout_exp_on) {
@@ -13454,6 +13627,17 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "huginn_bptt",           WUBU_KV_U32, &m->cfg.huginn_bptt,         4u, &n_kv);
     err |= bb_append_kv(&payload, "huginn_bridge",         WUBU_KV_U32, &m->cfg.huginn_bridge,       4u, &n_kv);
     err |= bb_append_kv(&payload, "huginn_bridge_angle",   WUBU_KV_F32, &m->cfg.huginn_bridge_angle, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb",                   WUBU_KV_U32, &m->cfg.llb,                  4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_dt",                WUBU_KV_F32, &m->cfg.llb_dt,               4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_omega",             WUBU_KV_F32, &m->cfg.llb_omega,            4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_vtilde_max",        WUBU_KV_F32, &m->cfg.llb_vtilde_max,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_gamma_h",           WUBU_KV_F32, &m->cfg.llb_gamma_h,          4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_lambda_anc",        WUBU_KV_F32, &m->cfg.llb_lambda_anc,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_lambda_par",        WUBU_KV_F32, &m->cfg.llb_lambda_par,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_m_e2_raw",          WUBU_KV_F32, &m->cfg.llb_m_e2_raw,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_e_cap",             WUBU_KV_F32, &m->cfg.llb_e_cap,            4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_q_max",             WUBU_KV_F32, &m->cfg.llb_q_max,            4u, &n_kv);
+    err |= bb_append_kv(&payload, "llb_stem_r0",           WUBU_KV_F32, &m->cfg.llb_stem_r0,          4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -13968,6 +14152,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("huginn_pre_max")) cfg.huginn_pre_max = u;
                 else if (!override_cfg && MATCH_KEY("huginn_bptt")) cfg.huginn_bptt = u;
                 else if (!override_cfg && MATCH_KEY("huginn_bridge")) cfg.huginn_bridge = u;
+                else if (!override_cfg && MATCH_KEY("llb")) cfg.llb = u;
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
@@ -14025,6 +14210,16 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("loxorel_eta"))       cfg.loxorel_eta       = f;
                 else if (MATCH_KEY("loxorel_omega"))     cfg.loxorel_omega     = f;
                 else if (MATCH_KEY("loxorel_beta"))      cfg.loxorel_beta      = f;
+                else if (MATCH_KEY("llb_dt"))            cfg.llb_dt            = f;
+                else if (MATCH_KEY("llb_omega"))         cfg.llb_omega         = f;
+                else if (MATCH_KEY("llb_vtilde_max"))    cfg.llb_vtilde_max    = f;
+                else if (MATCH_KEY("llb_gamma_h"))       cfg.llb_gamma_h       = f;
+                else if (MATCH_KEY("llb_lambda_anc"))    cfg.llb_lambda_anc    = f;
+                else if (MATCH_KEY("llb_lambda_par"))    cfg.llb_lambda_par    = f;
+                else if (MATCH_KEY("llb_m_e2_raw"))      cfg.llb_m_e2_raw      = f;
+                else if (MATCH_KEY("llb_e_cap"))         cfg.llb_e_cap         = f;
+                else if (MATCH_KEY("llb_q_max"))         cfg.llb_q_max         = f;
+                else if (MATCH_KEY("llb_stem_r0"))       cfg.llb_stem_r0       = f;
                 else if (MATCH_KEY("huginn_gamma_m"))    cfg.huginn_gamma_m    = f;
                 else if (MATCH_KEY("huginn_gamma_a"))    cfg.huginn_gamma_a    = f;
                 else if (MATCH_KEY("huginn_lambda_anc")) cfg.huginn_lambda_anc = f;

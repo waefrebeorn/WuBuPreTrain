@@ -199,6 +199,17 @@ typedef struct WuBuConfig {
     uint32_t huginn_bptt;        /* fixed full-BPTT core cycles r_bptt (default 2) */
     uint32_t huginn_bridge;      /* 1 = stationary SO(d_head) cycle bridge enabled */
     float    huginn_bridge_angle;/* bridge Givens angle in radians (0 = identity) */
+    uint32_t llb;                /* 1 = opt-in Spin Transformer Sec4 LLB interior integrator (default 0) */
+    float    llb_dt;             /* LLB integration step dt (default 1.0) */
+    float    llb_omega;          /* gyroscopic precession rate omega (default 1.0) */
+    float    llb_vtilde_max;     /* boost tangent cap vtilde_max (default 0.40) */
+    float    llb_gamma_h;        /* boost field gain gamma_h (default 1.0) */
+    float    llb_lambda_anc;     /* anchor coupling lambda_anc (default 0.25) */
+    float    llb_lambda_par;     /* longitudinal relaxation rate lambda_par (default 0.15) */
+    float    llb_m_e2_raw;       /* raw logit for equilibrium squared purity (init 0.45) */
+    float    llb_e_cap;          /* exponent cap E_cap (default 4.0) */
+    float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
+    float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
 } WuBuConfig;
 
 typedef struct WuBuModel {
