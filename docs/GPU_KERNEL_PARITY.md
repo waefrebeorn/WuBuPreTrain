@@ -325,3 +325,7 @@ attention window + DeltaNet) and fails unless the trainer reports
 ## Per-layer scratch sizing
 
 The attention scratch slab holds 11 `T*D` float buffers per layer and the delta-memory slab holds 8 `T*DR` float buffers per layer. Both were one buffer short, which crashed CUDA training on checkpoints with ball attention enabled. `tests/test_cuda_scratch_layout.py` compiles the layout code on the host and checks that each allocation matches what is carved from it. It runs in Gate DB and at the start of `scripts/wubu_cuda_probe.sh`.
+
+## Real-checkpoint throughput
+
+Set `WUBU_PROBE_CKPT` to a checkpoint path when running `scripts/wubu_cuda_probe.sh`. The probe then checks its loss against the CPU and reports training tokens/s at batch 16. `WUBU_PROBE_MIN_TOK_S` optionally makes a minimum throughput required.
