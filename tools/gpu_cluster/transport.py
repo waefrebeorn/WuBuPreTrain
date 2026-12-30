@@ -17,8 +17,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Callable
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import SCHEMA_TRANSPORT
@@ -186,6 +188,25 @@ class LocalDirTransport(Transport):
 def _now() -> float:
     import time
     return time.time()
+
+
+def _next_link_url(current_url: str, headers: Any) -> str | None:
+    """Return the rel=next URL from an RFC 8288 Link header, if present."""
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if getter is None:
+        return None
+    raw = getter("Link") or getter("link") or ""
+    for part in str(raw).split(","):
+        cleaned = part.replace('"', "").replace("'", "")
+        tokens = cleaned.strip().split(";")
+        if not any(token.strip() == "rel=next" for token in tokens[1:]):
+            continue
+        match = re.search(r"<([^>]+)>", part)
+        if match:
+            return urllib.parse.urljoin(current_url, match.group(1))
+    return None
 
 
 class HuggingFaceRepoTransport(Transport):
@@ -447,22 +468,44 @@ class HuggingFaceRepoTransport(Transport):
             return False
 
     def list_keys(self, prefix: str = "") -> list[str]:
-        url = f"{self.endpoint}/api/models/{self.repo_id}/tree/{self.revision}"
+        # The Hub tree endpoint only returns direct children unless asked to
+        # recurse, and children of ``peers/`` are directories. Follow the
+        # Link-header cursor so large peer prefixes stay complete.
+        url = (
+            f"{self.endpoint}/api/models/{self.repo_id}/tree/{self.revision}"
+            f"?recursive=true&expand=false"
+        )
         if prefix:
-            url += "/" + prefix.strip("/")
-        response = self._request("GET", url, headers={"Accept": "application/json"})
-        try:
-            payload = json.loads(response.read().decode("utf-8"))
-        finally:
-            close = getattr(response, "close", None)
-            if close:
-                close()
-        keys = []
-        if isinstance(payload, list):
-            for item in payload:
-                if isinstance(item, dict) and item.get("type") == "file" and item.get("path"):
-                    keys.append(str(item["path"]))
-        return sorted(keys)
+            url += "&path=" + urllib.parse.quote(prefix.strip("/"))
+        keys: list[str] = []
+        seen_urls: set[str] = set()
+        while url and url not in seen_urls:
+            seen_urls.add(url)
+            response = self._request("GET", url, headers={"Accept": "application/json"})
+            try:
+                next_url = _next_link_url(url, getattr(response, "headers", None))
+                payload = json.loads(response.read().decode("utf-8"))
+            finally:
+                close = getattr(response, "close", None)
+                if close:
+                    close()
+            if isinstance(payload, dict):
+                items = payload.get("files") or payload.get("tree") or []
+                cursor = payload.get("nextCursor") or payload.get("cursor")
+                if cursor and not next_url:
+                    sep = "&" if "?" in url else "?"
+                    next_url = f"{url}{sep}cursor={urllib.parse.quote(str(cursor))}"
+            else:
+                items = payload
+            if isinstance(items, list):
+                for item in items:
+                    if not (isinstance(item, dict) and item.get("type") == "file"):
+                        continue
+                    path = str(item.get("path") or "")
+                    if path and (not prefix or path.startswith(prefix)):
+                        keys.append(path)
+            url = next_url
+        return sorted(set(keys))
 
     def delete(self, key: str) -> None:
         raise TransportError("HF backend does not support single-key delete")

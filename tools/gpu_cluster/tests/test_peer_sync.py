@@ -204,6 +204,58 @@ def test_hf_lfs_upload() -> None:
           "hf lfs: no inline base64 entry for an LFS file")
 
 
+def test_hf_list_keys_recursive() -> None:
+    """HF tree listing must recurse into peer directories and follow cursors."""
+    sys.path.insert(0, str(REPO_ROOT))
+    from tools.gpu_cluster.transport import HuggingFaceRepoTransport
+
+    class _Resp:
+        def __init__(self, body: bytes, headers: dict | None = None):
+            self._body = body
+            self.headers = headers or {}
+
+        def read(self) -> bytes:
+            return self._body
+
+        def close(self) -> None:
+            return None
+
+    calls: list[str] = []
+    next_link = (
+        '<https://huggingface.co/api/models/owner/repo/tree/main'
+        '?recursive=true&expand=false&path=peers&cursor=page2>; rel="next"'
+    )
+
+    def opener(request, timeout=60.0):
+        calls.append(request.full_url)
+        if "cursor=page2" in request.full_url:
+            return _Resp(json.dumps([
+                {"type": "file", "path": "peers/hermes/manifest.json"},
+                {"type": "file", "path": "peers/hermes/wubu.best.wubu"},
+                {"type": "file", "path": "other/ignore.json"},
+            ]).encode())
+        if "recursive=true" in request.full_url:
+            return _Resp(
+                json.dumps([{"type": "directory", "path": "peers/hermes"}]).encode(),
+                headers={"Link": next_link},
+            )
+        return _Resp(b"[]")
+
+    os.environ["WUBU_TEST_LIST_TOKEN"] = "secret-test-token"
+    try:
+        transport = HuggingFaceRepoTransport(
+            "owner/repo", token_env="WUBU_TEST_LIST_TOKEN", opener=opener)
+        keys = transport.list_keys("peers/")
+    finally:
+        os.environ.pop("WUBU_TEST_LIST_TOKEN", None)
+    check(keys == ["peers/hermes/manifest.json", "peers/hermes/wubu.best.wubu"],
+          f"hf list: recursive listing finds nested peer files ({keys})")
+    check(any("recursive=true" in url for url in calls),
+          "hf list: tree request asks for recursive listing")
+    check(any("cursor=page2" in url for url in calls),
+          "hf list: next page followed via Link header")
+
+
 def main() -> int:
     global PASSED, FAILED
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (REPO_ROOT / "wubu_fast")
@@ -213,6 +265,7 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="wubu_peer_sync_test_"))
     try:
         test_hf_lfs_upload()
+        test_hf_list_keys_recursive()
         fake_bin = work / "fake_eval.py"
         fake_bin.write_text(FAKE_EVAL, encoding="utf-8")
         fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)

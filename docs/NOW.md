@@ -48,7 +48,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on c56e0b6; val BPC 1.9257; fineweb 2.3019
+- training on c0d7c24; val BPC 1.9137; fineweb 2.3041
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
@@ -58,7 +58,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix gates failing on main 0f3be5e
 - Fix review findings: Wire resilient Kaggle+Colab sync cluster (editing tests/test_gpu_cluster_wire_fixes.py)
 - Follow up Hermes: hive-node-test-gate (editing README.md, docs/HIVE_NODE.md, scripts/wubu_hive_node.py, tests/test_wubu_hive_node.py)
-- Follow up Hermes: peer-sync-node-hermes (editing scripts/wubu_peer_sync.py, tools/gpu_cluster/tests/test_peer_sync.py, tools/gpu_cluster/transport.py)
+- Follow up Hermes: peer-sync-node-hermes (editing scripts/wubu_universal_merge.py)
 - Follow up Hermes: shared-lineage
 
 ## Recent results
