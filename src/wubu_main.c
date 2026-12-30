@@ -3060,6 +3060,7 @@ static void print_usage(const char *prog)
            "             [--eval-stride N] [--dual-slot] [--mmap-load]\n"
            "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n"
            "             [--physics-scale off|auto|grow|shrink] [--scale-check-every N]\n"
+           "             [--scale-apply-first] (apply the forced grow/shrink before training)\n"
            "             [--scale-min-params N] [--scale-max-params N] [--scale-eff-rank-high F]\n"
            "             [--scale-eff-rank-low F] [--scale-bn2-thresh F] [--scale-energy-floor F]\n"
            "             [--scale-max-bpc-delta F] [--scale-parity-tol F] [--scale-json <out.json>]\n"
@@ -5318,6 +5319,7 @@ int main(int argc, char **argv)
     bool   sweep_loops        = false;
     bool   slop_gate          = false;
     const char *physics_scale_mode = "off";
+    bool   scale_apply_first  = false;
     const char *gpu_backend_cli = NULL;
     int    gpu_device_cli = -1;
     bool   gpu_device_set = false;
@@ -6420,6 +6422,8 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--physics-scale") == 0 && i + 1 < argc) {
             physics_scale_mode = argv[++i];
             physics_scale_set = true;
+        } else if (strcmp(argv[i], "--scale-apply-first") == 0) {
+            scale_apply_first = true;
         } else if (strcmp(argv[i], "--scale-check-every") == 0 && i + 1 < argc) {
             scale_check_every = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--scale-min-params") == 0 && i + 1 < argc) {
@@ -8483,22 +8487,30 @@ int main(int argc, char **argv)
                 int remaining = steps;
                 uint64_t total_steps = 0u, total_tokens = 0u;
                 double total_elapsed = 0.0;
+                bool precheck_pending =
+                    scale_apply_first &&
+                    (scale_cfg.mode == WUBU_SCALE_MODE_GROW ||
+                     scale_cfg.mode == WUBU_SCALE_MODE_SHRINK);
                 while (remaining > 0 && rc == 0) {
+                    bool precheck = precheck_pending;
                     int chunk = (int)scale_cfg.check_every;
                     if (chunk <= 0) chunk = 50;
+                    if (precheck) chunk = 0;
                     if (chunk > remaining) chunk = remaining;
                     tc.steps = chunk;
                     WuBuTrainStats cst;
                     memset(&cst, 0, sizeof(cst));
-                    rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &cst);
-                    if (rc != 0) break;
+                    if (chunk > 0) {
+                        rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &cst);
+                        if (rc != 0) break;
+                    }
                     total_steps += cst.steps_done;
                     total_tokens += cst.total_tokens;
                     total_elapsed += cst.elapsed_sec;
                     summary.flops_total += (double)cst.total_tokens *
                                            wubu_scale_estimate_flops_per_token(&m.cfg);
                     remaining -= chunk;
-                    st = cst;
+                    if (!precheck) st = cst;
 
                     const uint8_t *probe = (val_buf && val_len > (size_t)m.cfg.ctx_len + 1u)
                                          ? val_buf : train_buf;
@@ -8594,6 +8606,10 @@ int main(int argc, char **argv)
                                m.cfg.n_loops ? m.cfg.n_loops : 1u,
                                scale_cfg.energy_floor, max_logit_delta, eff.reason);
                         fflush(stdout);
+                    }
+                    if (precheck) {
+                        precheck_pending = false;
+                        scale_cfg.mode = WUBU_SCALE_MODE_OFF;
                     }
                 }
                 summary.params_final = m.n_params;

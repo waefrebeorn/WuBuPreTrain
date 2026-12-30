@@ -44,11 +44,16 @@ tests) is the shared state.
    checkpoint's FFN activation, so SwiGLU checkpoints stay trainable on CUDA. A RAM-resident replay store is written
    under `/dev/shm` sized from `MemAvailable` (25% by default, capped at
    256 MiB, `--replay-fraction` / `--replay-cap-bytes` / `--replay-bytes`).
+   Replay is built only from training data (`data/wubu_train.txt` and
+   `--train-file`); the union validation set is never replayed.
    The CUDA device trainer runs AdamW and Muon natively. If the resumed
    checkpoint stored an optimizer it cannot run (Riemannian-Muon / MP-2S),
    the trainer hands the optimizer state over to AdamW deterministically
    (`wubu_model_convert_optimizer`, momentum buffers reset) instead of
-   refusing the chunk.
+   refusing the chunk. If a GPU training chunk still fails (for example an
+   illegal memory access), the node logs the GPU error, retries the same chunk
+   with `--gpu-backend cpu`, and records `gpu_fallback: true` plus
+   `gpu_failure_hint` in `cycle_report.json`.
 6. **Publish on verified improvement only.** After the chunk, the candidate is
    scored again on the same union. Only if its union BPC beats the previous
    best (`--min-bpc-delta`, default 0.0) does the node upload

@@ -100,10 +100,11 @@ done
 mkdir -p "$LOG_DIR" "$(dirname "$SAVE")"
 
 RESULT_PATH="$LOG_DIR/bootstrap_result.json"
+RESULT_COMMITTED=0
 TRAIN_LOG_FOR_RESULT="$LOG_DIR/wubu_remote_train.log"
 write_failure_result() {
   rc="$1"
-  if [ "$rc" -eq 0 ] || [ -f "$RESULT_PATH" ]; then
+  if [ "$rc" -eq 0 ] || [ "$RESULT_COMMITTED" = "1" ]; then
     return 0
   fi
   python3 - "$RESULT_PATH" "$rc" "$SAVE" "$TRAIN_LOG_FOR_RESULT" <<'PYEOF' 2>/dev/null || true
@@ -130,9 +131,11 @@ payload = {
     "log_tail": tail,
     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }
-with open(path, "w", encoding="utf-8") as handle:
+tmp_path = f"{path}.tmp.{os.getpid()}"
+with open(tmp_path, "w", encoding="utf-8") as handle:
     json.dump(payload, handle, indent=2, sort_keys=True)
     handle.write("\n")
+os.replace(tmp_path, path)
 PYEOF
 }
 trap 'write_failure_result $?' EXIT
@@ -437,12 +440,19 @@ if [ "$TRAIN_RC" -eq 0 ] && [ "$BACKEND" != "cpu" ]; then
   fi
 fi
 
-python3 tools/gpu_full_send/write_sitrep.py \
+TMP_RESULT="${RESULT_PATH}.tmp.$$"
+if python3 tools/gpu_full_send/write_sitrep.py \
   --save "$SAVE" --train-log "$TRAIN_LOG" --backend "$BACKEND" \
   --requested-backend "$GPU_REQUESTED" --cpu-features "$CPU_FEATURES" \
   --steps "$STEPS" --stage "$STAGE" --train-rc "$TRAIN_RC" \
   --attempts "$ATTEMPT" --gpu-util "$GPU_UTIL" --checkpoint-sha "$CHECKPOINT_SHA" \
   --shard "${CLUSTER_SHARD:-shard-0}" --seed "$SEED" \
-  >"$LOG_DIR/bootstrap_result.json"
+  >"$TMP_RESULT"; then
+  mv -f "$TMP_RESULT" "$RESULT_PATH"
+  RESULT_COMMITTED=1
+else
+  rm -f "$TMP_RESULT"
+  exit 1
+fi
 echo "[bootstrap] done; checkpoint=$SAVE log=$TRAIN_LOG"
 exit "$TRAIN_RC"

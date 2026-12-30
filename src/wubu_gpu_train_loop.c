@@ -11,6 +11,7 @@
  * so the regular wubu_save() produces a checkpoint indistinguishable from the
  * CPU trainer's.
  */
+#include "wubu_gpu_train_loop.h"
 #include "wubu_gpu_backend.h"
 #include "wubu_opt.h"
 

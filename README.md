@@ -53,6 +53,7 @@ before starting a bootstrap and fails on nonzero remote exit codes even when a
 status record was emitted.
 The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools/gpu_full_send/us_gpu_executor.py`, and `1 account(s)` counts as authenticated. Colab transfers share one `/content/wubu-full-send` root (parent dirs created first), Kaggle release reports leaked datasets, and plan auth delegates to `KaggleCLI.available()`.
 The CUDA probe test compiles under Gate N via a relative backend include and hardware-skips when CUDA is absent, while `wubu_cuda_probe.sh` still requires CUDA (`WUBU_PROBE_REQUIRE_CUDA=1`).
+`wubu_cuda_probe.sh` also gates the live Hermes checkpoint geometry (d128 4L 16H ff256 ctx128, attn_window 16, delta_mem, GeGLU, Muon, z-loss 1e-4, softcap 30); a failed GPU hive chunk logs the error, retries on CPU, and records `gpu_fallback` in `cycle_report.json`.
 Live GPU dispatch still requires a free pool to be authenticated through the
 isolated AetherHub CLI
 (`/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json`; the wheel exposes a
@@ -63,6 +64,8 @@ gates parity, checkpoint interchange and CPU-vs-CUDA tok/s on a real T4. Exact
 verified commands, build fixes, checkpoint round-trip evidence, and honest
 readiness status:
 [`docs/GPU_AND_DORY_READINESS.md`](docs/GPU_AND_DORY_READINESS.md).
+
+The device training loop exports through `src/wubu_gpu_train_loop.h` so the plumber call graph credits it: 146/146 modules wired (`python3 scripts/wubu_plumber_check.py`).
 
 ---
 
@@ -177,7 +180,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Hyperbolic ProRL Gym / Auto-Experimenter / Agent Hardener (`Gate AN`)** — [`docs/NEMO_HYPERBOLIC_GYM.md`](docs/NEMO_HYPERBOLIC_GYM.md): held-out task gym, geodesic advantage shaping, sign-test-verified auto-experiments, and Devil's Advocacy hardener (`src/wubu_nemo_gym.c`).
 - **Fused BitBall GEMM & Flash-Hyperbolic Attention (`Gate AB`)** — [`docs/FASTGEMM_HYPERBOLIC.md`](docs/FASTGEMM_HYPERBOLIC.md): hardware-aware BitBall GEMM + hyperbolic attention microkernels (`src/wubu_fastgemm.c`).
 - **Elastic WuBuHive Mesh Speculative Draft-Tree Verification** — [`docs/WAVE9B_HIVE_MESH.md`](docs/WAVE9B_HIVE_MESH.md): one-pass compressed child-index verification is bit-identical to the previous full-rescan oracle and raises matched-draft throughput from 11.9M to 20.4M tokens/s (~1.7x) on a depth-4/branch-2 tree (`src/wubu_hive_mesh.c`, `tests/test_hive_mesh_tree_verify.c`).
-- **Bidirectional Parquet Autoscaling (`Gate AC`)** — [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md): physics-bounded grow/shrink policy driven by live telemetry (`scripts/wubu_parquet_autoscale.py`).
+- **Bidirectional Parquet Autoscaling (`Gate AC`)** — [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md): physics-bounded grow/shrink policy driven by live telemetry (`scripts/wubu_parquet_autoscale.py`), with `--scale-apply-first` actuation at the decision step.
 - **`wubuos` Persistent Agentic Filesystem KV-Cache & Tool Use (`Gate AD`)** — [`docs/WUBUOS.md`](docs/WUBUOS.md), [`docs/WUBUOS_AGENT.md`](docs/WUBUOS_AGENT.md): filesystem-backed KV paging and multi-turn agentic tool loop (`src/wubu_os_agent.c`, `wubuos`).
 - **`wubuos` Bounded-Load Affinity Scheduler** — [`docs/WUBUOS.md`](docs/WUBUOS.md): full-identity affinity hashing plus load-bounded spillover drops 1024-syscall affinity skew from `0.65625` to `<= 0.05` (`test_wubu_os_scheduler`).
 - **`wubuos` Dispatch Overhead Meter** — [`docs/WUBUOS.md`](docs/WUBUOS.md): `avg_dispatch_us` now uses per-thread CPU time so host preemption cannot flake `test_wubu_os` / Gate F1 at the unchanged 50 µs gate.
@@ -192,7 +195,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Synchronized Training Cluster** — [`docs/SYNC_CLUSTER.md`](docs/SYNC_CLUSTER.md): real `wubu_fast` shard workers + DiLoCo-style outer sync over `.wubu` checkpoints, leases/heartbeats, configurable intra-round partial resume, lineage-aware stale deltas, terminal gate/commit markers, held-out BPC rollback, and accepted-delta-only efficiency reporting (`make eval-sync-cluster`).
 - **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (fail-closed axis-aware resampling + `wubu_aether_outer`), adopting only after a held-out BPC win; structural mismatches still reject.
 - **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (per-axis width resampling + fail-closed invalid-checkpoint rejection + `wubu_aether_outer`), adopting only after a held-out BPC win; peer-sync and universal-merge suites run in `make eval-sync-cluster` and Gate DC.
-- **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (fail-closed axis-aware resampling + `wubu_aether_outer`), adopting only after a held-out BPC win; structural mismatches still reject. Gate `FB` runs both suites (universal merge resample API + peer-sync adoption) against real tiny `.wubu` checkpoints.
+- **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (fail-closed axis-aware resampling including equal-element width transpositions + `wubu_aether_outer`), adopting only after a held-out BPC win; Gate `FB` runs both suites against real tiny `.wubu` checkpoints.
 - **Universal Shell Nesting Merge Hardening (`Gate FA`)** — [`docs/UNIVERSAL_MERGE.md`](docs/UNIVERSAL_MERGE.md): explicit per-layer anchor row stride, measured shell scales across pad/truncate transitions, finite-difference gradient check of the geodesic CKA anchor loss, verified cross-width donor-weight transfer, fail-closed attention head mismatches, and complete N-donor fusion.
 - **Nest Bench Transfer + Strict Gate (`Gate FA`)** — [`docs/UNIVERSAL_MERGE.md`](docs/UNIVERSAL_MERGE.md): `wubu_nest_bench.sh` now resumes the checkpoint for the token-matched control (was `--load`, i.e. from scratch), uses the real Pareto `measure`/`compare` arguments, and adds opt-in `--nest-wake SCALE` / `--nest-allow-partial-attn` donor activation with an `ACCEPT_MARGIN` gate that honestly rejects the real pair (best `-0.0010` BPC).
 - **Two-Regime Long-Context Paged-KV Recall (`Gate AG`)** — [`docs/KV_RECALL.md`](docs/KV_RECALL.md): resident local window plus a query-key similarity gate that pulls top-k evicted pages from the hierarchical WuBuKVFS pager only for retrieval heads, with corrupt/truncated-page and always-emit guard fixtures (`src/wubu_kv_recall.c`, `scripts/wubu_kv_recall_gate.py`, `eval-kv-recall`).
@@ -386,6 +389,7 @@ We do not paper over weak or unwired gates. Independent red-team audits ([`resea
 - **External frontier gauntlet (`scripts/wubu_frontier_gauntlet.py`, `make eval-frontier-gauntlet`)** seals the checkpoint, records SHA-256 provenance plus exact Wilson 95% bounds and planted random/constant controls, and writes a deterministic JSONL scorecard. External harnesses are not installed in this tree; the measured tiny-checkpoint Qwen-standard smoke baseline (all rows rejected by the planted gate, no frontier score claimed) is recorded in [`docs/FRONTIER_GAUNTLET_BASELINE.md`](docs/FRONTIER_GAUNTLET_BASELINE.md). D10/D11/D12 and NIAH remain `CONFIRMED_WEAKNESS`.
 - **Phase 20 Lane 11 red-team of the unmerged frontier-baseline commit (`b8aecbd`)** confirmed six weaknesses in its statistical plumbing: the frontier validator never recomputes the Wilson interval from `correct/n`, the `lm_eval` adapter copies the random baseline into the constant-answer control, the planted gate is bypassable via an empty `planted_failure` or `statistical: false`, Qwen `multipl_e` reports a macro score against a micro Wilson denominator, Qwen JSONL scorecard rows carry no checkpoint digest, and `replay_manifest` ignores the checkpoint binding. See [`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md) and `tests/test_frontier_gauntlet_redteam.py`.
 - **Phase 20 Lane 15 frontier-gauntlet fixes (from the Lane 11 red-team of `b8aecbd`)** recompute the Wilson interval from `correct/n`, derive a distinct constant-answer control, report Qwen `multipl_e` as a Bonferroni macro Wilson interval over per-language counts, and bind Qwen JSONL scorecard rows and `replay_manifest` to the checkpoint digest (mutated or deleted checkpoints fail replay). An independent Lane 17 red-team found four residual holes and closed them with strict regressions: the frontier planted gate still accepted `{"gate_passed": true}` with no controls/rejection verdict and accepted `statistical: false` on a scored metric relabeled `source: "wubuos_smoke"`; Qwen accepted `multipl_e` rows missing `language_counts` (micro fallback) or with a score not equal to the per-language macro mean; and the Lane 15 fixture alignment had weakened the score-outside-interval regression. Now 13 red-team tests and 5 contract tests pass; no frontier score is claimed. D10/D11/D12 and long-context NIAH (2/4 = 50%, `p = 0.2617`) remain `CONFIRMED_WEAKNESS`. See [`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md).
+- **Scorecard parallel-cache self-test (Gate L)**: serial/parallel timing is now best-of-5 wall-clock (`min` over interleaved rounds) instead of a single noisy sample, so loaded hosts no longer trip the unchanged `speedup >= 1.8` bar (`scripts/eval_scorecard.py`).
 - **Scorecard beat-chance (Gate DB)**: HumanEval stub/superset distractors (7.32%) were replaced by length-matched cross-item canonical solutions (`25.00%`, chance) and the daemon default mix now streams answer-bearing columns (`query+synthetic_reasoning+synthetic_answer`, `problem+solution+answer`); the macro remains at chance, so no beat-chance claim is made. Gate DB now enforces the 64-byte choice spread on a live-scale 164-row pool (worst live spread 289 → 62), resolves `+` specs by exact column name only (no fallback aliasing), checks gold content rather than `gold == canonical_index`, and recomputes the published macro. See [`docs/PUBLIC_BENCHMARKS.md`](docs/PUBLIC_BENCHMARKS.md).
 
 ---
@@ -682,3 +686,31 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l147-audit-N-1798630957, swarm-l139-cluster-live-debug.
 
 - 2026-12-30: folded into main: swarm-l147-audit-N-1798630957.
+
+- 2026-12-30: cluster recovery hardening: independent per-provider backoff, atomic bootstrap failure result overwriting stale files, no-checkpoint failures counted toward HOLD, malformed remote JSON no longer drops logs ([docs/GPU_RESILIENCE_PLAN.md](docs/GPU_RESILIENCE_PLAN.md)).
+
+- 2026-12-30: folded into main: swarm-l153-audit-L-retry.
+
+- 2026-12-30: folded into main: swarm-l150-hermes-8219414900-fix.
+
+- 2026-12-30: folded into main: cuda-real-bench.
+
+- 2026-12-30: folded into main: swarm-l148-cuda-coverage.
+
+- 2026-12-30: folded into main: swarm-l151-audit-AS-1798633223.
+
+- 2026-12-30: hive replay store excludes union validation data (training-only replay) ([docs/HIVE_NODE.md](docs/HIVE_NODE.md)).
+
+- 2026-12-30: folded into main: swarm-l156-hive-quality.
+
+- 2026-12-30: folded into main: swarm-l154-cluster-live-debug-fix.
+
+- G7 usable-model design: [`docs/USABLE_MODEL_DESIGN.md`](docs/USABLE_MODEL_DESIGN.md), machine-readable targets in [`config/usable_targets.json`](config/usable_targets.json), and `make eval-usable-scorecard` (`scripts/wubu_usable_scorecard.py`) reporting real-path current vs target with pass/fail/unmeasured.
+
+- 2026-12-30: folded into main: swarm-l158-audit-AC-1798630993.
+
+- 2026-12-30: folded into main: swarm-l159-audit-S-1798628175.
+
+- 2026-12-30: folded into main: cuda-bench-lr.
+
+- 2026-12-30: folded into main: swarm-l161-usable-design.

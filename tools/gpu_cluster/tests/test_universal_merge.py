@@ -9,6 +9,7 @@ decisions are reproducible without training a full model.
 from __future__ import annotations
 
 import array
+import errno
 import hashlib
 import json
 import os
@@ -80,7 +81,8 @@ print("\n".join(lines))
 
 
 def make_checkpoint(binary: Path, workdir: Path, name: str, *,
-                    d_model: int, n_layers: int = 2, steps: int = 1) -> Path:
+                    d_model: int, n_layers: int = 2, steps: int = 1,
+                    d_ff: int | None = None) -> Path:
     train = workdir / "train.txt"
     if not train.is_file():
         train.write_text(
@@ -92,7 +94,8 @@ def make_checkpoint(binary: Path, workdir: Path, name: str, *,
             str(binary), "--train", str(train), "--scale", "tiny",
             "--d-model", str(d_model), "--n-layers", str(n_layers),
             "--n-heads", "2", "--ctx-len", "32",
-            "--ff", str(d_model * 2), "--steps", str(steps),
+            "--ff", str(d_ff if d_ff is not None else d_model * 2),
+            "--steps", str(steps),
             "--batch", "4", "--lr", "0.003", "--seed", "7", "--workers", "1",
             "--save", str(out),
         ],
@@ -165,6 +168,228 @@ def test_width_mapping(base: Path, wide: Path, work: Path) -> None:
           "width-map: FFN matrix uses per-axis bilinear interpolation")
     check(len(out_arrays["L0.w_gate"]) == base_ff * base_d == len(base_arrays["L0.w_gate"]),
           "width-map: FFN matrix has base geometry")
+
+
+def _synthetic_summary(geometry: dict, tensors: list[dict]) -> dict:
+    return {
+        "healthy": True,
+        "checksum_ok": True,
+        "crc32c_ok": True,
+        "n_tensors": len(tensors),
+        "total_nans": 0,
+        "total_infs": 0,
+        "trailing_bytes": 0,
+        "errors": [],
+        "geometry": geometry,
+        "tensors": tensors,
+    }
+
+
+def test_geometry_fail_closed_unit() -> None:
+    geometry = {key: 1 for key in ckpt_mod.GEOMETRY_KV_KEYS}
+    geometry.update({"d_model": 32, "d_ff": 64, "vocab_size": 256, "n_heads": 2})
+    wide_geometry = dict(geometry)
+    wide_geometry.update({"d_model": 48, "d_ff": 96})
+    base_tensors = [{"name": "tok_emb", "n_elems": 256 * 32}]
+    wide_tensors = [{"name": "tok_emb", "n_elems": 256 * 48}]
+
+    missing = universal_merge.shape_mapping_reasons(
+        _synthetic_summary({}, base_tensors),
+        _synthetic_summary({}, wide_tensors),
+    )
+    check(any(r.startswith("missing_geometry:") for r in missing),
+          "geometry: missing metadata is rejected instead of width-mapped")
+
+    missing_locked = dict(wide_geometry)
+    missing_locked.pop("n_heads")
+    reasons = universal_merge.shape_mapping_reasons(
+        _synthetic_summary(geometry, base_tensors),
+        _synthetic_summary(missing_locked, wide_tensors),
+    )
+    check("missing_geometry:n_heads" in reasons,
+          "geometry: any absent locked key rejects width mapping")
+
+    valid = universal_merge.shape_mapping_reasons(
+        _synthetic_summary(geometry, base_tensors),
+        _synthetic_summary(wide_geometry, wide_tensors),
+    )
+    check(valid == [], f"geometry: complete width-only metadata still maps ({valid})")
+
+    ambiguous = universal_merge.shape_mapping_reasons(
+        _synthetic_summary(geometry, [{"name": "mystery.tensor", "n_elems": 12}]),
+        _synthetic_summary(wide_geometry,
+                           [{"name": "mystery.tensor", "n_elems": 18}]),
+    )
+    check("tensor_axis_ambiguous:mystery.tensor" in ambiguous,
+          f"geometry: unknown tensor orientation fails closed ({ambiguous})")
+
+    swapped_geometry = dict(geometry)
+    swapped_geometry.update({"d_model": 64, "d_ff": 32})
+    swapped = universal_merge.shape_mapping_reasons(
+        _synthetic_summary(geometry, [{"name": "L0.w_down", "n_elems": 2048}]),
+        _synthetic_summary(swapped_geometry,
+                           [{"name": "L0.w_down", "n_elems": 2048}]),
+    )
+    check(swapped == [],
+          f"geometry: equal-element axial transposition maps unconditionally ({swapped})")
+
+    ambiguous_equal = universal_merge.shape_mapping_reasons(
+        _synthetic_summary(geometry, [{"name": "mystery.tensor", "n_elems": 12}]),
+        _synthetic_summary(swapped_geometry,
+                           [{"name": "mystery.tensor", "n_elems": 12}]),
+    )
+    check("tensor_axis_ambiguous:mystery.tensor" in ambiguous_equal,
+          f"geometry: unknown equal-element orientation fails closed ({ambiguous_equal})")
+
+
+def test_axis_resampling_unit() -> None:
+    src = array.array("f", [1.0, 2.0, 3.0, 4.0])
+    got = universal_merge._resample_2d(src, (2, 2), (2, 3))
+    check(list(got) == [1.0, 1.5, 2.0, 3.0, 3.5, 4.0],
+          "axis: row-wise resampling does not cross row boundaries")
+    grown = universal_merge._resample_2d(src, (2, 2), (3, 2))
+    check(list(grown) == [1.0, 2.0, 2.0, 3.0, 3.0, 4.0],
+          "axis: column-wise resampling preserves column semantics")
+    swapped = universal_merge._resample_2d(
+        array.array("f", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        (2, 4), (4, 2))
+    expected_swapped = _per_axis_bilinear(
+        array.array("f", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        (2, 4), (4, 2))
+    check(_close_enough(swapped, expected_swapped)
+          and not _close_enough(
+              swapped,
+              array.array("f", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])),
+          "axis: equal-element axis swap resamples rather than raw copy")
+
+
+def test_tensor_axis_shapes_unit() -> None:
+    geometry = {
+        "d_model": 32, "d_ff": 64, "vocab_size": 256, "n_heads": 2,
+    }
+    check(universal_merge.infer_tensor_shape(
+        "L0.w_gate", geometry, 64 * 32) == (64, 32),
+        "axis: L0.w_gate is (d_ff, d_model)")
+    check(universal_merge.infer_tensor_shape(
+        "L0.w_down", geometry, 32 * 64) == (32, 64),
+        "axis: L0.w_down is (d_model, d_ff)")
+    check(universal_merge.infer_tensor_shape(
+        "tok_emb", geometry, 256 * 32) == (256, 32),
+        "axis: tok_emb is (vocab, d_model)")
+    check(universal_merge.infer_tensor_shape(
+        "unknown.tensor", geometry, 12) is None,
+        "axis: unknown tensor orientation is ambiguous")
+
+
+def test_strict_counts_unit() -> None:
+    if not hasattr(universal_merge, "_strict_nonnegative_int"):
+        check(False, "schema: strict accepted counter validator exists")
+        return
+    for bad in (True, False, "1", 1.0, None, -1):
+        check(not universal_merge._strict_nonnegative_int(bad),
+              f"schema: malformed accepted count {bad!r} is rejected")
+    check(universal_merge._strict_nonnegative_int(2),
+          "schema: non-negative integer accepted count is required")
+
+
+def test_outer_default_report_unit(work: Path) -> None:
+    out_path = work / "default_reject.wubu"
+    expected = Path(str(out_path) + ".outer.json")
+    rejected = {
+        "accepted": False,
+        "reasons": ["forced_rejection"],
+        "mode": "rejected",
+    }
+    raised = False
+    with mock.patch.object(universal_merge, "merge", return_value=rejected):
+        try:
+            outer_mod.run_outer(
+                "dummy-outer",
+                base_path=work / "base.wubu",
+                deltas=[{"path": work / "delta.wubu"}],
+                out_path=out_path,
+                outer=OuterSpec(),
+                shape_agnostic=True,
+            )
+        except outer_mod.OuterError:
+            raised = True
+    check(raised, "outer: shape-agnostic rejection raises OuterError")
+    check(expected.is_file(),
+          "outer: shape-agnostic rejection persists the default report")
+    if expected.is_file():
+        payload = json.loads(expected.read_text(encoding="utf-8"))
+        check(payload.get("accepted") == 0
+              and payload.get("reasons") == ["forced_rejection"],
+              "outer: persisted rejection report records zero accepted deltas")
+
+
+def test_stage_output_unit(work: Path) -> None:
+    if not hasattr(universal_merge, "_stage_merge_output"):
+        check(False, "staging: same-filesystem output staging helper exists")
+        return
+    src = work / "stage_source.wubu"
+    src.write_bytes(b"payload")
+    out = work / "stage_target" / "out.wubu"
+    seen: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def spy_replace(source: object, target: object) -> None:
+        seen.append((Path(source), Path(target)))
+        real_replace(source, target)
+
+    with mock.patch.object(universal_merge.os, "replace", spy_replace):
+        universal_merge._stage_merge_output(src, out)
+    check(out.read_bytes() == b"payload", "staging: output bytes are moved")
+    check(bool(seen) and seen[-1][0].parent == out.parent,
+          "staging: temporary file lives beside the output mount")
+
+    fail_out = work / "stage_fail" / "out.wubu"
+
+    def fail_cross_device(source: object, target: object) -> None:
+        if Path(target) == fail_out:
+            raise OSError(errno.EXDEV, "simulated cross-device replace")
+        real_replace(source, target)
+
+    raised = False
+    with mock.patch.object(universal_merge.os, "replace", fail_cross_device):
+        try:
+            universal_merge._stage_merge_output(src, fail_out)
+        except OSError:
+            raised = True
+    check(raised and not fail_out.exists(),
+          "staging: cross-device failure leaves no output")
+    check(not list(fail_out.parent.glob("*.staged")),
+          "staging: failed staging file is cleaned up")
+
+
+def test_swapped_width_mapping(base: Path, swapped: Path, work: Path) -> None:
+    base_summary = ckpt_mod.summarize_checkpoint(base)
+    swapped_summary = ckpt_mod.summarize_checkpoint(swapped)
+    base_d = int(base_summary["geometry"]["d_model"])
+    base_ff = int(base_summary["geometry"]["d_ff"])
+    swapped_d = int(swapped_summary["geometry"]["d_model"])
+    swapped_ff = int(swapped_summary["geometry"]["d_ff"])
+    check(base_d * base_ff == swapped_d * swapped_ff and base_d != swapped_d,
+          "swapped-map: fixture has equal element counts with transposed widths")
+
+    map_reasons = universal_merge.shape_mapping_reasons(
+        base_summary, swapped_summary)
+    check(map_reasons == [],
+          f"swapped-map: equal-element axial transposition maps ({map_reasons})")
+
+    out = work / "swapped_resampled.wubu"
+    stats = universal_merge.resample_checkpoint(base, swapped, out)
+    out_arrays = ckpt_mod.load_tensor_arrays(out)
+    swapped_arrays = ckpt_mod.load_tensor_arrays(swapped)
+    expected_down = _per_axis_bilinear(
+        swapped_arrays["L0.w_down"], (swapped_d, swapped_ff), (base_d, base_ff))
+    check(stats["resampled_tensors"] > 0,
+          "swapped-map: resample_checkpoint reports changed tensors")
+    check(_close_enough(out_arrays["L0.w_down"], expected_down),
+          "swapped-map: L0.w_down is resampled per axis, not raw-copied")
+    check(not _close_enough(out_arrays["L0.w_down"],
+                            swapped_arrays["L0.w_down"]),
+          "swapped-map: resampled L0.w_down differs from raw transposed bytes")
 
 
 def test_outer_boundary(outer_bin: Path, base: Path, wide: Path, work: Path) -> None:
@@ -554,12 +779,15 @@ def main() -> int:
         test_stage_output_unit(work)
         base = make_checkpoint(binary, work, "base", d_model=32, steps=1)
         wide = make_checkpoint(binary, work, "wide", d_model=48, steps=3)
+        swapped = make_checkpoint(binary, work, "swapped", d_model=64,
+                                  d_ff=32, steps=3)
         deep = make_checkpoint(binary, work, "deep", d_model=32, n_layers=3, steps=1)
         local_ckpt = make_checkpoint(binary, work, "local", d_model=32, steps=2)
         peer_ckpt = make_checkpoint(binary, work, "peer", d_model=48, steps=4)
 
         test_outer_boundary(outer_bin, base, wide, work)
         test_width_mapping(base, wide, work)
+        test_swapped_width_mapping(base, swapped, work)
         test_wrapper(outer_bin, base, wide, deep, work)
         test_wrapper_regressions(outer_bin, base, wide, work)
         test_peer_sync_integration(binary, outer_bin, local_ckpt, peer_ckpt, work)

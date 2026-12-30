@@ -13,6 +13,9 @@
 #   6. a small model with the live checkpoint feature set (Muon + GeGLU +
 #      top-k FFN + logit softcap + z-loss + ball attention window + DeltaNet-2
 #      memory) trains on device and matches a CPU reference step
+#   7. the exact live Hermes checkpoint geometry (d128 4L 16H ff256 ctx128,
+#      attn_window 16, delta_mem 1, GeGLU, Muon, z_loss 1e-4, softcap 30)
+#      trains on device and matches a CPU reference step
 #
 # Exits 0 and prints CUDA_PROBE PASS only if every gate holds; otherwise prints
 # CUDA_PROBE FAIL and exits non-zero.
@@ -54,7 +57,7 @@ if ! ./scripts/build_wubu_gpu.sh --mode cuda >"$WORK/kernels.log" 2>&1; then
   tail -n 40 "$WORK/kernels.log" >&2
   fail "kernel parity harness failed"
 fi
-grep -E '^\[(parity|bench|dispatch-step)\]' "$WORK/kernels.log" || true
+grep -E '^\[(parity|bench|dispatch-step)\]' "$WORK/kernels.log"
 grep -q '^\[parity\] backend=cuda' "$WORK/kernels.log" \
   || fail "parity suite did not run on CUDA"
 grep -q '^\[bench\] backend=cuda' "$WORK/kernels.log" \
@@ -175,6 +178,12 @@ if ! grep -q '^\[cuda-probe\] live-features ' "$WORK/probe.log"; then
 fi
 if ! grep -q '^\[cuda-probe\] live-features .*on_device=yes' "$WORK/probe.log"; then
   fail "live-feature training did not run on device"
+fi
+if ! grep -q '^\[cuda-probe\] live-checkpoint ' "$WORK/probe.log"; then
+  fail "live-checkpoint geometry (d128 4L 16H ctx128 attn16 delta GeGLU Muon) probe did not run"
+fi
+if ! grep -q '^\[cuda-probe\] live-checkpoint .*on_device=yes' "$WORK/probe.log"; then
+  fail "live-checkpoint geometry training did not run on device"
 fi
 
 echo "CUDA_PROBE PASS"

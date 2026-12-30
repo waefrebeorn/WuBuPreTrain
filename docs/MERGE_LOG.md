@@ -80,3 +80,25 @@
 - 2026-12-30: folded into main: swarm-l147-audit-N-1798630957, swarm-l139-cluster-live-debug.
 
 - 2026-12-30: folded into main: swarm-l147-audit-N-1798630957.
+
+- 2026-12-30: folded into main: swarm-l153-audit-L-retry.
+
+- 2026-12-30: folded into main: swarm-l150-hermes-8219414900-fix.
+
+- 2026-12-30: folded into main: cuda-real-bench.
+
+- 2026-12-30: folded into main: swarm-l148-cuda-coverage.
+
+- 2026-12-30: folded into main: swarm-l151-audit-AS-1798633223.
+
+- 2026-12-30: folded into main: swarm-l156-hive-quality.
+
+- 2026-12-30: folded into main: swarm-l154-cluster-live-debug-fix.
+
+- 2026-12-30: folded into main: swarm-l158-audit-AC-1798630993.
+
+- 2026-12-30: folded into main: swarm-l159-audit-S-1798628175.
+
+- 2026-12-30: folded into main: cuda-bench-lr.
+
+- 2026-12-30: folded into main: swarm-l161-usable-design.

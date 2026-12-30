@@ -679,6 +679,17 @@ def replay_store_size(available: int, fraction: float = 0.25,
     return max(size, min(floor_bytes, available))
 
 
+def hive_replay_sources(repo_root: Path, train_file: str = "") -> list[str]:
+    """Return training-only replay sources; validation data is never replayed."""
+    sources: list[str] = []
+    local_replay = repo_root / "data" / "wubu_train.txt"
+    if local_replay.is_file():
+        sources.append(str(local_replay))
+    if train_file and os.path.isfile(train_file):
+        sources.append(str(train_file))
+    return sources
+
+
 def build_ram_replay_store(node: str, sources: Iterable[str], budget_bytes: int,
                            ram_dir: str = "/dev/shm") -> Path:
     """Write a RAM-resident replay corpus sized from free memory."""
@@ -847,6 +858,47 @@ def run_training(stream_cmd: list[str], wubu_cmd: list[str],
         return proc.returncode
 
 
+def _gpu_failure_hint(log_path: Path) -> str:
+    """Return the last line naming a GPU/CUDA failure from the training log."""
+    needles = ("cuda", "illegal memory", "sigsegv", "segmentation", "hip", "rocm")
+    try:
+        lines = log_path.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines[-40:]):
+        low = line.lower()
+        if any(n in low for n in needles):
+            return line.strip()[:200]
+    return ""
+
+
+def run_training_with_gpu_fallback(stream_cmd: list[str], wubu_cmd: list[str],
+                                   log_path: Path) -> tuple[int, bool, str]:
+    """Run one training chunk, retrying on CPU when a GPU backend fails.
+
+    Returns (rc, used_cpu_fallback, gpu_failure_hint). The retry only happens
+    when a non-CPU backend was requested; the failure is always written to the
+    log and stderr so a GPU outage is visible instead of silent.
+    """
+    rc = run_training(stream_cmd, wubu_cmd, log_path)
+    if rc == 0 or "--gpu-backend" not in wubu_cmd:
+        return rc, False, ""
+    idx = wubu_cmd.index("--gpu-backend")
+    backend = wubu_cmd[idx + 1] if idx + 1 < len(wubu_cmd) else ""
+    if not backend or backend == "cpu":
+        return rc, False, ""
+    hint = _gpu_failure_hint(log_path)
+    message = (f"[hive] GPU training failed rc={rc} backend={backend}"
+               + (f" ({hint})" if hint else "")
+               + "; retrying on CPU")
+    print(message, file=sys.stderr)
+    with open(log_path, "ab") as handle:
+        handle.write(("\n" + message + "\n").encode())
+    cpu_cmd = list(wubu_cmd)
+    cpu_cmd[idx + 1] = "cpu"
+    return run_training(stream_cmd, cpu_cmd, log_path), True, hint
+
+
 # --------------------------------------------------------------------------
 # Publish
 # --------------------------------------------------------------------------
@@ -1007,10 +1059,7 @@ def run_cycle(args: argparse.Namespace) -> int:
     available = ram_available_bytes()
     budget = int(args.replay_bytes) if args.replay_bytes > 0 else replay_store_size(
         available, fraction=args.replay_fraction, cap_bytes=args.replay_cap_bytes)
-    replay_sources = [str(union_val)]
-    local_replay = repo_root / "data" / "wubu_train.txt"
-    if local_replay.is_file():
-        replay_sources.insert(0, str(local_replay))
+    replay_sources = hive_replay_sources(repo_root, args.train_file)
     replay_path = build_ram_replay_store(
         args.node, replay_sources, budget, ram_dir=args.ram_dir)
     report["replay"] = {"path": str(replay_path), "bytes": replay_path.stat().st_size,
@@ -1025,9 +1074,14 @@ def run_cycle(args: argparse.Namespace) -> int:
         repo_root, args.node, start_ckpt, str(next_ckpt), mix_path, replay_path,
         offsets_path, args)
     log_path = workdir / f"train_{args.node}.log"
-    rc = run_training(stream_cmd, wubu_cmd, log_path)
-    report["trained"] = rc == 0 and next_ckpt.is_file()
+    rc, gpu_fallback, gpu_hint = run_training_with_gpu_fallback(
+        stream_cmd, wubu_cmd, log_path)
     report["train_rc"] = rc
+    report["trained"] = rc == 0 and next_ckpt.is_file()
+    if gpu_fallback:
+        report["gpu_fallback"] = True
+        if gpu_hint:
+            report["gpu_failure_hint"] = gpu_hint
     if not report["trained"]:
         with open(workdir / "cycle_report.json", "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2, sort_keys=True)
@@ -1071,7 +1125,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--token", default=None, help="override token (defaults to HF_TOKEN/file)")
     ap.add_argument("--repo-root", default=str(REPO_ROOT))
     ap.add_argument("--work-dir", default=str(REPO_ROOT / "checkpoints" / "hive"))
-    ap.add_argument("--once", action="store_true", help="unused by python; handled by wrapper")
     ap.add_argument("--no-train", action="store_true")
     ap.add_argument("--no-publish", action="store_true")
     ap.add_argument("--no-share-val", action="store_true")

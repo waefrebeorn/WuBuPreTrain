@@ -18,7 +18,7 @@
 
 static int g_probe_fail = 0;
 
-#define PROBE_CHECK(cond, msg)                                                \
+#define CHECK(cond, msg)                                                      \
     do {                                                                      \
         if (!(cond)) {                                                        \
             fprintf(stderr, "[cuda-probe] FAIL: %s\n", msg);                  \
@@ -74,40 +74,61 @@ static int cpu_train_step(WuBuModel *m, const uint8_t *tokens, size_t T,
  * + gated DeltaNet-2 memory. Fails unless the trainer reports on-device
  * execution and the loss/parameter trajectory agrees with an independent
  * CPU reference step. */
+/* Throughput on the real checkpoint named by WUBU_PROBE_CKPT. Optional
+ * WUBU_PROBE_MIN_TOK_S turns the measurement into a gate. */
+static void run_real_ckpt_bench(void)
+{
+    const char *path = getenv("WUBU_PROBE_CKPT");
+    if (!path || !*path) return;
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_load(&m, path) != 0) { PROBE_CHECK(0, "bench checkpoint load failed"); return; }
+    const size_t T = (size_t)m.cfg.ctx_len, B = 16u, n = B * (T + 1u);
+    uint8_t *tok = (uint8_t *)malloc(n);
+    if (!tok) { PROBE_CHECK(0, "bench alloc failed"); wubu_free(&m); return; }
+    const char *txt = "the quick brown fox jumps over the lazy dog and keeps running. ";
+    for (size_t i = 0; i < n; i++) tok[i] = (uint8_t)txt[(i + i / 97u) % strlen(txt)];
+    double bn2 = 0.0;
+    double cpu_loss = wubu_seq_forward_backward(&m, tok, T, NULL, &bn2);
+    int crc = 0;
+    WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&m, &crc);
+    if (!tr) { PROBE_CHECK(0, "bench trainer create failed"); free(tok); wubu_free(&m); return; }
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    WuBuGpuModelStepResult res;
+    memset(&res, 0, sizeof(res));
+    PROBE_CHECK(wubu_gpu_trainer_step(tr, tok, T, 1e-6, 1.0, &ac, &res) == 0, "bench parity step failed");
+    double rel = fabs(res.loss_before - cpu_loss) / (cpu_loss > 1.0 ? cpu_loss : 1.0);
+    printf("[cuda-probe] real-ckpt loss cpu=%.6f gpu=%.6f rel=%.3e\n", cpu_loss, res.loss_before, rel);
+    PROBE_CHECK(isfinite(rel) && rel < 5e-3, "real checkpoint loss diverges from CPU");
+    PROBE_CHECK(wubu_gpu_trainer_step_batch(tr, tok, B, T, 1e-4, 1.0, &ac, &res) == 0, "bench warmup failed");
+    double first = res.loss_before, t0 = probe_now(), el = 0.0;
+    int steps = 0;
+    while (steps < 200 && (steps < 3 || el < 20.0)) {
+        if (wubu_gpu_trainer_step_batch(tr, tok, B, T, 1e-4, 1.0, &ac, &res) != 0 || !res.finite) {
+            PROBE_CHECK(0, "bench step failed"); break;
+        }
+        steps++;
+        el = probe_now() - t0;
+    }
+    double tps = el > 0.0 ? (double)steps * (double)(B * T) / el : 0.0;
+    printf("[cuda-probe] real-ckpt batch=%zu steps=%d tok_s=%.1f loss=%.4f->%.4f\n", B, steps, tps, first, res.loss_before);
+    const char *mn = getenv("WUBU_PROBE_MIN_TOK_S");
+    if (mn && *mn) PROBE_CHECK(tps >= atof(mn), "real checkpoint throughput below target");
+    wubu_gpu_trainer_destroy(tr);
+    free(tok);
+    wubu_free(&m);
+}
+
 static int run_live_feature_probe(void)
 {
     const int before = g_probe_fail;
-    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
-    cfg.n_layers = 2u;
-    cfg.d_model = 32u;
-    cfg.n_heads = 4u;
-    cfg.d_ff = 64u;
-    cfg.ctx_len = 32u;
-    cfg.attn_window = 8u;
-    cfg.attn_c_min = 1e-3f;
-    cfg.attn_c_max = 4.0f;
-    cfg.attn_tangent_beta = 0.25f;
-    cfg.attn_nest_decay = 0.5f;
-    cfg.delta_mem = 1u;
-    cfg.delta_rank = 8u;
-    cfg.ffn_act = 2u;          /* GeGLU */
-    cfg.ffn_topk = 8u;         /* sparse top-k FFN */
-    cfg.logit_softcap = 30.0f;
-    cfg.z_loss = 1e-4f;
-    cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
-    cfg.muon_lr = 0.02f;
-    cfg.muon_beta = 0.95f;
-    cfg.ns_steps = 5u;
-    cfg.ns_a = 3.4445f;
-    cfg.ns_b = -4.7750f;
-    cfg.ns_c = 2.0315f;
+    WuBuConfig cfg = *cfg_in;
 
-    const uint64_t seed = 20261231ULL;
     WuBuModel cpu_m, gpu_m;
     memset(&cpu_m, 0, sizeof(cpu_m));
     memset(&gpu_m, 0, sizeof(gpu_m));
     if (wubu_init(&cpu_m, &cfg, seed) != 0 || wubu_init(&gpu_m, &cfg, seed) != 0) {
-        fprintf(stderr, "[cuda-probe] live-feature model init failed\n");
+        fprintf(stderr, "[cuda-probe] %s model init failed\n", tag);
         g_probe_fail++;
         return -1;
     }
@@ -119,7 +140,7 @@ static int run_live_feature_probe(void)
 
     const char *why = NULL;
     if (!wubu_gpu_trainer_supported(&gpu_m, &why)) {
-        fprintf(stderr, "[cuda-probe] live-feature config unsupported: %s\n",
+        fprintf(stderr, "[cuda-probe] %s config unsupported: %s\n", tag,
                 why ? why : "?");
         printf("CUDA_PROBE FAIL\n");
         g_probe_fail++;
@@ -154,8 +175,8 @@ static int run_live_feature_probe(void)
     int create_rc = 0;
     WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&gpu_m, &create_rc);
     if (!tr) {
-        fprintf(stderr, "[cuda-probe] live-feature trainer create failed (%d)\n",
-                create_rc);
+        fprintf(stderr, "[cuda-probe] %s trainer create failed (%d)\n",
+                tag, create_rc);
         g_probe_fail++;
         free(tokens);
         return -1;
@@ -166,22 +187,22 @@ static int run_live_feature_probe(void)
     WuBuGpuTrainStats st;
     memset(&st, 0, sizeof(st));
     wubu_gpu_trainer_stats(tr, &st);
-    printf("[cuda-probe] live-features muon=1 geglu=1 topk=%u softcap=%.1f "
+    printf("[cuda-probe] %s muon=1 geglu=1 topk=%u softcap=%.1f "
            "zl=%.5f attn_w=%u delta_r=%u on_device=%s device_bytes=%zu\n",
-           (unsigned)cfg.ffn_topk, (double)cfg.logit_softcap,
+           tag, (unsigned)cfg.ffn_topk, (double)cfg.logit_softcap,
            (double)cfg.z_loss, (unsigned)cfg.attn_window,
            (unsigned)cfg.delta_rank, st.on_device ? "yes" : "no",
            st.device_bytes);
-    PROBE_CHECK(rc == 0, "live-feature CUDA step failed");
-    PROBE_CHECK(st.on_device, "live-feature trainer did not run on device");
-    PROBE_CHECK(st.steps == 1u, "live-feature step count mismatch");
-    PROBE_CHECK(st.device_bytes > 0, "live-feature device residency missing");
-    PROBE_CHECK(res.finite, "live-feature CUDA step returned non-finite values");
+    CHECK(rc == 0, "live-feature CUDA step failed");
+    CHECK(st.on_device, "live-feature trainer did not run on device");
+    CHECK(st.steps == 1u, "live-feature step count mismatch");
+    CHECK(st.device_bytes > 0, "live-feature device residency missing");
+    CHECK(res.finite, "live-feature CUDA step returned non-finite values");
     double rel_loss = fabs(res.loss_before - cpu_loss) /
                       (cpu_loss > 1.0 ? cpu_loss : 1.0);
-    printf("[cuda-probe] live-features loss cpu=%.6f gpu=%.6f rel=%.3e\n",
-           cpu_loss, res.loss_before, rel_loss);
-    PROBE_CHECK(isfinite(res.loss_before) && rel_loss < 5e-3,
+    printf("[cuda-probe] %s loss cpu=%.6f gpu=%.6f rel=%.3e\n",
+           tag, cpu_loss, res.loss_before, rel_loss);
+    CHECK(isfinite(res.loss_before) && rel_loss < 5e-3,
                 "live-feature loss diverges from CPU");
 
     if (wubu_gpu_trainer_sync(tr, &gpu_m) == 0) {
@@ -192,17 +213,118 @@ static int run_live_feature_probe(void)
             pref2 += (double)gpu_m.params[i] * (double)gpu_m.params[i];
         }
         double prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
-        printf("[cuda-probe] live-features param_rel_l2=%.3e\n", prel);
-        PROBE_CHECK(prel < 3e-2,
+        printf("[cuda-probe] %s param_rel_l2=%.3e\n", tag, prel);
+        CHECK(prel < 3e-2,
                     "live-feature parameters diverge from CPU Muon step");
     } else {
-        PROBE_CHECK(0, "live-feature device->host sync failed");
+        CHECK(0, "live-feature device->host sync failed");
     }
     wubu_gpu_trainer_destroy(tr);
     wubu_free(&cpu_m);
     wubu_free(&gpu_m);
     free(tokens);
     return (g_probe_fail == before) ? 0 : -1;
+}
+
+/* Throughput on the real checkpoint named by WUBU_PROBE_CKPT. Optional
+ * WUBU_PROBE_MIN_TOK_S turns the measurement into a gate. */
+static void run_real_ckpt_bench(void)
+{
+    const char *path = getenv("WUBU_PROBE_CKPT");
+    if (!path || !*path) return;
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_load(&m, path) != 0) { CHECK(0, "bench checkpoint load failed"); return; }
+    const size_t T = (size_t)m.cfg.ctx_len, B = 16u, n = B * (T + 1u);
+    uint8_t *tok = (uint8_t *)malloc(n);
+    if (!tok) { CHECK(0, "bench alloc failed"); wubu_free(&m); return; }
+    const char *txt = "the quick brown fox jumps over the lazy dog and keeps running. ";
+    for (size_t i = 0; i < n; i++) tok[i] = (uint8_t)txt[(i + i / 97u) % strlen(txt)];
+    double bn2 = 0.0;
+    double cpu_loss = wubu_seq_forward_backward(&m, tok, T, NULL, &bn2);
+    int crc = 0;
+    WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&m, &crc);
+    if (!tr) { CHECK(0, "bench trainer create failed"); free(tok); wubu_free(&m); return; }
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    WuBuGpuModelStepResult res;
+    memset(&res, 0, sizeof(res));
+    CHECK(wubu_gpu_trainer_step(tr, tok, T, 0.0, 1.0, &ac, &res) == 0, "bench parity step failed");
+    double rel = fabs(res.loss_before - cpu_loss) / (cpu_loss > 1.0 ? cpu_loss : 1.0);
+    printf("[cuda-probe] real-ckpt loss cpu=%.6f gpu=%.6f rel=%.3e\n", cpu_loss, res.loss_before, rel);
+    CHECK(isfinite(rel) && rel < 5e-3, "real checkpoint loss diverges from CPU");
+    CHECK(wubu_gpu_trainer_step_batch(tr, tok, B, T, 1e-4, 1.0, &ac, &res) == 0, "bench warmup failed");
+    double first = res.loss_before, t0 = probe_now(), el = 0.0;
+    int steps = 0;
+    while (steps < 200 && (steps < 3 || el < 20.0)) {
+        if (wubu_gpu_trainer_step_batch(tr, tok, B, T, 1e-4, 1.0, &ac, &res) != 0 || !res.finite) {
+            CHECK(0, "bench step failed"); break;
+        }
+        steps++;
+        el = probe_now() - t0;
+    }
+    double tps = el > 0.0 ? (double)steps * (double)(B * T) / el : 0.0;
+    printf("[cuda-probe] real-ckpt batch=%zu steps=%d tok_s=%.1f loss=%.4f->%.4f\n", B, steps, tps, first, res.loss_before);
+    const char *mn = getenv("WUBU_PROBE_MIN_TOK_S");
+    if (mn && *mn) CHECK(tps >= atof(mn), "real checkpoint throughput below target");
+    wubu_gpu_trainer_destroy(tr);
+    free(tok);
+    wubu_free(&m);
+}
+
+static int run_live_feature_probe(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 4u;
+    cfg.d_ff = 64u;
+    cfg.ctx_len = 32u;
+    cfg.attn_window = 8u;
+    cfg.attn_c_min = 1e-3f;
+    cfg.attn_c_max = 4.0f;
+    cfg.attn_tangent_beta = 0.25f;
+    cfg.attn_nest_decay = 0.5f;
+    cfg.delta_mem = 1u;
+    cfg.delta_rank = 8u;
+    cfg.ffn_act = 2u;          /* GeGLU */
+    cfg.ffn_topk = 8u;         /* sparse top-k FFN */
+    cfg.logit_softcap = 30.0f;
+    cfg.z_loss = 1e-4f;
+    cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
+    cfg.muon_lr = 0.02f;
+    cfg.muon_beta = 0.95f;
+    cfg.ns_steps = 5u;
+    cfg.ns_a = 3.4445f;
+    cfg.ns_b = -4.7750f;
+    cfg.ns_c = 2.0315f;
+    return run_live_config_probe(&cfg, "live-features", 20261231ULL);
+}
+
+/* Exact geometry and flags of the live Hermes checkpoint (mine.wubu):
+ * d128 4L 16H ff256 ctx128, ball attention window 16 + nest, DeltaNet memory
+ * at the default rank d_model/n_heads, GeGLU, Muon, z-loss 1e-4, softcap 30. */
+static int run_live_checkpoint_probe(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+    cfg.attn_window = 16u;
+    cfg.attn_c_min = 1e-3f;
+    cfg.attn_c_max = 4.0f;
+    cfg.attn_tangent_beta = 0.25f;
+    cfg.attn_nest_decay = 0.5f;
+    cfg.delta_mem = 1u;
+    cfg.delta_rank = 0u;       /* auto: d_model / n_heads, as in mine.wubu */
+    cfg.ffn_act = 2u;          /* GeGLU */
+    cfg.logit_softcap = 30.0f;
+    cfg.z_loss = 1e-4f;
+    cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
+    cfg.muon_curv = 1.0f / 1024.0f;
+    cfg.muon_lr = 0.02f;
+    cfg.muon_beta = 0.95f;
+    cfg.ns_steps = 5u;
+    cfg.ns_a = 3.4445f;
+    cfg.ns_b = -4.7750f;
+    cfg.ns_c = 2.0315f;
+    return run_live_config_probe(&cfg, "live-checkpoint", 20261232ULL);
 }
 
 int main(void)
@@ -296,13 +418,13 @@ int main(void)
     WuBuGpuTrainStats st;
     memset(&st, 0, sizeof(st));
     wubu_gpu_trainer_stats(tr, &st);
-    PROBE_CHECK(st.on_device, "trainer did not record on-device execution");
-    PROBE_CHECK(st.steps == (size_t)n_steps, "trainer step count mismatch");
-    PROBE_CHECK(st.device_bytes > 0, "no device residency reported");
+    CHECK(st.on_device, "trainer did not record on-device execution");
+    CHECK(st.steps == (size_t)n_steps, "trainer step count mismatch");
+    CHECK(st.device_bytes > 0, "no device residency reported");
     unsigned long long init_h2d = 3ull * gpu_m.n_params * sizeof(float);
-    PROBE_CHECK(st.h2d_bytes <= init_h2d + (unsigned long long)n_steps * (T + 1u) + 64ull,
+    CHECK(st.h2d_bytes <= init_h2d + (unsigned long long)n_steps * (T + 1u) + 64ull,
                 "per-step host->device traffic exceeds token window");
-    PROBE_CHECK(st.d2h_bytes <= (unsigned long long)n_steps * 4096ull + 64ull,
+    CHECK(st.d2h_bytes <= (unsigned long long)n_steps * 4096ull + 64ull,
                 "per-step device->host traffic exceeds scalar budget");
 
     /* Loss parity */
@@ -311,24 +433,24 @@ int main(void)
         double rel = fabs(cpu_res[s].loss_before - gpu_res[s].loss_before) / ref;
         printf("[cuda-probe] step=%d cpu_before=%.6f gpu_before=%.6f rel=%.3e\n",
                s, cpu_res[s].loss_before, gpu_res[s].loss_before, rel);
-        PROBE_CHECK(rel < 5e-3, "loss_before diverges from CPU");
-        PROBE_CHECK(isfinite(gpu_res[s].loss_before) &&
+        CHECK(rel < 5e-3, "loss_before diverges from CPU");
+        CHECK(isfinite(gpu_res[s].loss_before) &&
                     isfinite(gpu_res[s].loss_after) &&
                     isfinite(gpu_res[s].grad_norm) &&
                     isfinite(gpu_res[s].max_bn2),
                     "CUDA step returned non-finite scalars");
-        PROBE_CHECK(gpu_res[s].finite, "CUDA parameter scan found non-finite values");
-        PROBE_CHECK(gpu_res[s].decreased, "CUDA step did not decrease loss");
+        CHECK(gpu_res[s].finite, "CUDA parameter scan found non-finite values");
+        CHECK(gpu_res[s].decreased, "CUDA step did not decrease loss");
     }
     double tail_cpu = cpu_res[n_steps - 1].loss_after;
     double tail_gpu = gpu_res[n_steps - 1].loss_after;
     double tail_rel = fabs(tail_cpu - tail_gpu) / (tail_cpu > 1.0 ? tail_cpu : 1.0);
     printf("[cuda-probe] after %d steps cpu_loss=%.6f gpu_loss=%.6f rel=%.3e\n",
            n_steps, tail_cpu, tail_gpu, tail_rel);
-    PROBE_CHECK(tail_rel < 1e-2, "final loss diverges from CPU");
+    CHECK(tail_rel < 1e-2, "final loss diverges from CPU");
 
     /* Sync the device-trained weights before comparing parameters. */
-    PROBE_CHECK(wubu_gpu_trainer_sync(tr, &gpu_m) == 0, "device->host sync failed");
+    CHECK(wubu_gpu_trainer_sync(tr, &gpu_m) == 0, "device->host sync failed");
 
     /* Parameter parity */
     int gpu_params_finite = 1;
@@ -341,20 +463,20 @@ int main(void)
     }
     double prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
     printf("[cuda-probe] param_rel_l2=%.3e\n", prel);
-    PROBE_CHECK(gpu_params_finite, "synced GPU parameters contain non-finite values");
-    PROBE_CHECK(prel < 2e-2, "parameters diverge from CPU trainer");
+    CHECK(gpu_params_finite, "synced GPU parameters contain non-finite values");
+    CHECK(prel < 2e-2, "parameters diverge from CPU trainer");
 
     /* Sync + checkpoint interchangeability */
     wubu_gpu_trainer_destroy(tr);
 
     const char *ckpt = "/tmp/wubu_cuda_probe.wubu";
     remove(ckpt);
-    PROBE_CHECK(wubu_save(&gpu_m, ckpt, true) == 0, "checkpoint save failed");
+    CHECK(wubu_save(&gpu_m, ckpt, true) == 0, "checkpoint save failed");
     WuBuModel loaded;
     memset(&loaded, 0, sizeof(loaded));
-    PROBE_CHECK(wubu_load(&loaded, ckpt) == 0, "CPU wubu_load rejected CUDA checkpoint");
-    PROBE_CHECK(loaded.step == gpu_m.step, "reloaded step mismatch");
-    PROBE_CHECK(loaded.tokens_seen == gpu_m.tokens_seen, "reloaded tokens_seen mismatch");
+    CHECK(wubu_load(&loaded, ckpt) == 0, "CPU wubu_load rejected CUDA checkpoint");
+    CHECK(loaded.step == gpu_m.step, "reloaded step mismatch");
+    CHECK(loaded.tokens_seen == gpu_m.tokens_seen, "reloaded tokens_seen mismatch");
     double max_diff = 0.0;
     if (loaded.n_params == gpu_m.n_params) {
         for (size_t i = 0; i < loaded.n_params; i++) {
@@ -363,15 +485,15 @@ int main(void)
         }
     }
     printf("[cuda-probe] checkpoint_load max_param_diff=%.3e\n", max_diff);
-    PROBE_CHECK(loaded.n_params == gpu_m.n_params, "reloaded parameter count mismatch");
-    PROBE_CHECK(max_diff <= 1e-6, "reloaded parameters differ from saved model");
+    CHECK(loaded.n_params == gpu_m.n_params, "reloaded parameter count mismatch");
+    CHECK(max_diff <= 1e-6, "reloaded parameters differ from saved model");
     if (loaded.n_params == gpu_m.n_params) {
         double bn2 = 0.0;
         double reload_loss = wubu_seq_forward_backward(&loaded, tokens, T, NULL, &bn2);
         double rel = fabs(reload_loss - tail_gpu) / (tail_gpu > 1.0 ? tail_gpu : 1.0);
         printf("[cuda-probe] cpu_forward(reloaded)=%.6f rel_to_gpu=%.3e\n",
                reload_loss, rel);
-        PROBE_CHECK(isfinite(reload_loss) && rel < 1e-3,
+        CHECK(isfinite(reload_loss) && rel < 1e-3,
                     "CPU eval of CUDA checkpoint disagrees with GPU loss");
     }
     wubu_free(&loaded);
@@ -381,7 +503,7 @@ int main(void)
     double gpu_tps = (double)(n_steps * T) / (gpu_elapsed > 1e-9 ? gpu_elapsed : 1e-9);
     printf("[cuda-probe] cpu_tok_s=%.1f gpu_tok_s=%.1f speedup=%.2fx\n",
            cpu_tps, gpu_tps, gpu_tps / cpu_tps);
-    PROBE_CHECK(gpu_tps > cpu_tps, "CUDA training did not beat CPU tokens/s");
+    CHECK(gpu_tps > cpu_tps, "CUDA training did not beat CPU tokens/s");
 
     wubu_free(&cpu_m);
     wubu_free(&gpu_m);
@@ -389,6 +511,8 @@ int main(void)
     remove(ckpt);
 
     if (run_live_feature_probe() != 0) g_probe_fail++;
+    if (run_live_checkpoint_probe() != 0) g_probe_fail++;
+    run_real_ckpt_bench();
 
     if (g_probe_fail == 0) {
         printf("CUDA_PROBE PASS\n");
