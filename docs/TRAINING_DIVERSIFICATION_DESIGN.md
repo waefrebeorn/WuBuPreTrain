@@ -123,6 +123,15 @@ Already covered by async-training recipes; do not adopt unbounded async. Every a
 - clip gradients under async delays; discard/downweight stale updates by age; ordered local momentum aggregation; rescale worker stepsizes to worker speed; bound weight-version inconsistency PACI/FRESCO; couple staleness budgets to task difficulty; off-policy corrections for stale rollouts.
 Gate: same-seed sync baseline, async-EF BPC delta, speedup, staleness-age discard effectiveness.
 
+Status (measured on the live `wubu_fast` training path): runtime controls landed as `--async-delay 1|2`,
+`--async-max-staleness`, `--async-stale-decay`, `--async-grad-clip`, `--async-ef`. Gate:
+`scripts/wubu_async_train_gate.py`. At 5 steps seed 42: sync 4.6369 train / 6.5838 BPC, async one-step
+4.9308 / 6.7628 BPC (+0.179), async+EF 4.8401 / 6.7246 BPC (+0.141), measured throughput speedup
+1.13x async and 1.02x async+EF in the recorded run (re-runs 0.9-1.3x; noise-level at 5 steps). EF
+recovers ~0.038 BPC of the gap but async remains worse than sync; `delay=2` with `max_staleness=1`
+dropped 1 of 4 gradients. The earlier 23dd4be finding (-0.1007 BPC at scale) stands: Arm 8 is not a
+quality win. See `docs/ASYNC_STALENESS_CONTROLS.md`.
+
 ## Cross-cutting rules
 
 - Measure chance before model; large suites n240 independent seeds far-distractor control; per-family and CI beside pooled p; locks move only live gate agrees with large suites.

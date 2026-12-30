@@ -564,6 +564,10 @@ Full details and measured numbers live in [`docs/LIVE_CLI_WIRING.md`](docs/LIVE_
 #          --wizard-max-sniff-regress-pp F, --wizard-distill-rollback-tol F
 ```
 
+# Async pipeline + staleness controls (Arm 8): --async-step [--async-delay 1|2]
+#   [--async-max-staleness N] [--async-stale-decay F] [--async-grad-clip F] [--async-ef];
+#   gate: python3 scripts/wubu_async_train_gate.py (sync vs async vs async+EF BPC delta + speedup)
+
 Verification: `make -j4 all && make -j4 fast`, `./scripts/check_all_headers.sh --json`,
 `./scripts/wubu_live_wiring_test.sh ./wubu_fast`, and
 `WUBU_LIVE_SAN=1 ./scripts/wubu_live_wiring_test.sh ./wubu_fast` (ASan+UBSan+LSan CLI pass).
