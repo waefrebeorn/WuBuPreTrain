@@ -3032,7 +3032,15 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->ns_max_mn = 0u;
     tr->ns_max_mm = 0u;
     {
-        WuBuMuonConfig mc = wubu_muon_config_default(&m->cfg);
+        WuBuMuonConfig mc;
+        memset(&mc, 0, sizeof(mc));
+        mc.muon_lr = (double)m->cfg.muon_lr;
+        mc.muon_beta = (double)m->cfg.muon_beta;
+        mc.ns_steps = (int)m->cfg.ns_steps;
+        mc.ns_a = (double)m->cfg.ns_a;
+        mc.ns_b = (double)m->cfg.ns_b;
+        mc.ns_c = (double)m->cfg.ns_c;
+        mc.mup_base_width = m->cfg.mup_base_width;
         tr->muon_lr = mc.muon_lr;
         tr->muon_beta = mc.muon_beta;
         tr->ns_steps = mc.ns_steps;
