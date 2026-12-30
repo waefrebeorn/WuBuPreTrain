@@ -598,46 +598,81 @@ def _make_gsm8k_item(question, answer_value, item_index):
     return _mc_item(prompt, choices, gold_index)
 
 
-def _humaneval_distractors(canonical, item_index):
-    base = canonical.rstrip("\n")
-    candidates = [
-        "    pass\n",
-        "    raise NotImplementedError\n",
-        base + "\n    return None\n",
-    ]
-    mutation_pairs = (
-        (" + ", " - "),
-        (" == ", " != "),
-        (" > ", " < "),
-        (" < ", " > "),
-    )
-    mutated = canonical
-    for old, new in mutation_pairs[item_index % len(mutation_pairs):] + mutation_pairs[:item_index % len(mutation_pairs)]:
-        if old in mutated:
-            mutated = mutated.replace(old, new, 1)
-            break
-    if mutated == canonical:
-        mutated = "    return None\n"
-    if not mutated.endswith("\n"):
-        mutated += "\n"
-    candidates.append(mutated)
+# Operator/structure mutations used to build length-matched HumanEval
+# distractors.  A one-line stub ("pass" / "raise NotImplementedError") or a
+# superset of the gold (canonical + unreachable ``return None``) is either far
+# outside the gold's byte-length bucket or still a correct solution, so
+# byte-normalised ``mean_logp`` cannot rank those options fairly.
+_HUMANEVAL_MUTATION_RULES = (
+    ("<=", ">="), (">=", "<="), ("==", "!="), ("!=", "=="),
+    (" + ", " - "), (" - ", " + "), (" * ", " / "), (" // ", " / "),
+    (" % ", " // "), (" > ", " < "), (" < ", " > "),
+    ("True", "False"), ("False", "True"),
+    (" and ", " or "), (" or ", " and "),
+    ("return True", "return False"), ("return False", "return True"),
+    ("range(", "reversed(range("), (" +=", " -="), (" -= ", " += "),
+    ("if ", "if not "), (" in ", " not in "),
+    ("[:-1]", "[:-2]"), ("[-1]", "[-2]"),
+    ("max(", "min("), ("min(", "max("), ("sorted(", "reversed("),
+    ("None", "False"),
+)
 
-    result = []
-    seen = {canonical}
-    for candidate in candidates:
-        if candidate not in seen:
-            result.append(candidate)
-            seen.add(candidate)
-        if len(result) == 3:
-            return result
-    suffix = 1
-    while len(result) < 3:
-        candidate = "    return None  # distractor %d\n" % suffix
-        if candidate not in seen:
-            result.append(candidate)
-            seen.add(candidate)
-        suffix += 1
-    return result
+_HUMANEVAL_EARLY_EXITS = (
+    "    return None\n",
+    "    return 0\n",
+    "    return False\n",
+    "    raise NotImplementedError\n",
+)
+
+
+def _humaneval_distractors(canonical, item_index):
+    """Return three wrong, same-structure mutations of a canonical solution.
+
+    Distractors stay within the gold's byte-length bucket so the primary
+    ``acc_norm`` score (mean log-probability per byte) compares comparable
+    continuations.  A distractor is never a functionally-equivalent superset
+    of the gold: ``canonical + "\\n    return None"`` is still a correct
+    solution and is never emitted.
+    """
+    body = canonical.rstrip("\n")
+    mutants = []
+
+    def _add(candidate):
+        if candidate != canonical and candidate not in mutants:
+            mutants.append(candidate)
+
+    rules = _HUMANEVAL_MUTATION_RULES
+    shift = (item_index * 7) % len(rules)
+    rules = rules[shift:] + rules[:shift]
+
+    def _normalize(text):
+        return text if text.endswith("\n") else text + "\n"
+
+    for old, new in rules:
+        if old in body:
+            _add(_normalize(body.replace(old, new, 1)))
+        if len(mutants) >= 3:
+            return mutants[:3]
+
+    # Compose two mutations for short bodies with fewer single-rule hits.
+    for old, new in rules:
+        if old not in body:
+            continue
+        once = body.replace(old, new, 1)
+        for old2, new2 in rules:
+            if old2 in once:
+                _add(_normalize(once.replace(old2, new2, 1)))
+                break
+        if len(mutants) >= 3:
+            return mutants[:3]
+
+    # Degenerate bodies: prepend an early wrong exit to the canonical body so
+    # every option still carries the full function body instead of a stub.
+    for early in _HUMANEVAL_EARLY_EXITS:
+        _add(early + body + "\n")
+        if len(mutants) >= 3:
+            break
+    return mutants[:3]
 
 
 def _make_humaneval_item(prompt, canonical, item_index):
@@ -700,12 +735,60 @@ def _convert_gsm8k_row(row, item_index):
     return _make_gsm8k_item(row["question"], answer_value, item_index)
 
 
+def _build_humaneval_items(rows):
+    """Build length-matched multiple-choice items with cross-item distractors.
+
+    The gold continuation is the canonical solution; the three distractors are
+    other items' canonical solutions picked from the closest byte-length
+    bucket.  Cross-item distractors do not carry the lexical prior of a
+    mutated sibling (``==`` is more frequent than ``!=`` in code), so a model
+    without function-specific knowledge lands near the 25% chance baseline
+    instead of being biased away from the gold.
+    """
+    if not rows:
+        return []
+    golds = [str(row["canonical_solution"]) for row in rows]
+    n = len(rows)
+    items = []
+    for index, row in enumerate(rows):
+        gold = golds[index]
+        pool = sorted(
+            (abs(len(golds[j]) - len(gold)), j)
+            for j in range(n)
+            if j != index
+        )
+        distractors = []
+        for _delta, j in pool:
+            candidate = golds[j]
+            if candidate != gold and candidate not in distractors:
+                distractors.append(candidate)
+            if len(distractors) == 3:
+                break
+        for fallback in _humaneval_distractors(gold, index):
+            if len(distractors) >= 3:
+                break
+            if fallback != gold and fallback not in distractors:
+                distractors.append(fallback)
+        choices = [gold] + distractors[:3]
+        rng = random.Random(2026123 + index * 3571)
+        rng.shuffle(choices)
+        gold_index = choices.index(gold)
+        items.append({
+            "prompt": _clip(str(row["prompt"]), MAX_PROMPT_CHARS),
+            "choices": choices,
+            "gold": gold_index,
+            "canonical_index": gold_index,
+            "continuation_prefix": "",
+        })
+    return items
+
+
 def _convert_humaneval_row(row, item_index):
-    return _make_humaneval_item(
-        str(row["prompt"]).rstrip() + "\n",
-        str(row["canonical_solution"]),
-        item_index,
-    )
+    return {
+        "prompt": str(row["prompt"]).rstrip() + "\n",
+        "canonical_solution": str(row["canonical_solution"]),
+        "item_index": item_index,
+    }
 
 
 def _read_json_url(url, timeout):
@@ -846,7 +929,7 @@ def _load_live_items(name, n_samples, timeout):
             _convert_gsm8k_row,
         )
     if name == "humaneval":
-        return _collect_hf_items(
+        raw_items = _collect_hf_items(
             "openai/openai_humaneval",
             "openai_humaneval",
             "test",
@@ -854,6 +937,7 @@ def _load_live_items(name, n_samples, timeout):
             timeout,
             _convert_humaneval_row,
         )
+        return _build_humaneval_items(raw_items)
     if name == "niah_single":
         return _offline_niah_single_items()
     if name == "niah_multi":
@@ -1104,10 +1188,10 @@ def _offline_items(name):
             for index, (question, answer) in enumerate(_offline_gsm8k_rows())
         ]
     if name == "humaneval":
-        return [
-            _make_humaneval_item(prompt + "\n", solution, index)
-            for index, (prompt, solution) in enumerate(_offline_humaneval_rows())
-        ]
+        return _build_humaneval_items([
+            {"prompt": prompt + "\n", "canonical_solution": solution}
+            for prompt, solution in _offline_humaneval_rows()
+        ])
     raise ValueError("unknown benchmark %s" % name)
 
 

@@ -17,3 +17,14 @@
 - 2026-12-30: folded into main: feat/swarm-l95-niah.
 
 - 2026-12-30: added `src/wubu_llb.c` to the Makefile source list; 4d9bc0f had not included it.
+- 2026-12-30: folded into main: swarm-l114-cuda-retest-1.
+
+- 2026-12-30: folded into main: carry/971867bd48, swarm-l115-reconcile-efe420d-0, swarm-l113-sync-cluster-wire.
+
+- 2026-12-30: restored `tools/gpu_cluster/__init__.py` constants. Landing now also checks that key tools still load.
+
+- 2026-12-30: 644b210 missed the constants; this commit includes them.
+
+- 2026-12-30: folded into main: feat/swarm-l94-beat-chance.
+
+- 2026-12-30: gate ids reassigned: EA CUDA link contract, EB NIAH retrieval training, EC US GPU provider registry, ED Arm4 matched budget. Restored DC, DD, DQ. Merges now keep every gate.

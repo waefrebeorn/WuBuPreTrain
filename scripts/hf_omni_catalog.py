@@ -1167,8 +1167,20 @@ STREAM_PROFILES: dict[str, tuple[tuple[str, float], ...]] = {
 }
 
 
+# Text columns that carry supervision next to the prompt.  Prompt-only
+# columns (``query`` / ``problem``) teach the model to ask questions without
+# ever seeing an answer, so the stream prefers the full answer-bearing spec.
+STREAM_FIELD_OVERRIDES: dict[str, str] = {
+    "PleIAs/SYNTH": "query+synthetic_reasoning+synthetic_answer",
+    "open-r1/OpenR1-Math-220k": "problem+solution+answer",
+}
+
+
 def stream_field(basin: Basin) -> str:
-    """Pick the first text field that stream_parquet.py can resolve."""
+    """Pick the text-field spec that stream_parquet.py can resolve."""
+    override = STREAM_FIELD_OVERRIDES.get(basin.dataset)
+    if override:
+        return override
     for name in basin.text_fields:
         if name in ("text", "content", "document", "markdown"):
             return name

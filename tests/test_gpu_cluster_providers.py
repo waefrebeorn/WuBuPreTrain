@@ -1,6 +1,6 @@
 """Validator for the US free-GPU provider registry and its documentation.
 
-Gate DC: refuses to pass unless tools/gpu_cluster/providers.json is schema-clean,
+Gate EC: refuses to pass unless tools/gpu_cluster/providers.json is schema-clean,
 status-consistent, sourced from official HTTPS pages, and mirrored in
 docs/US_FREE_GPU_SOURCES.md.
 """
@@ -312,18 +312,18 @@ class ProviderDocsSyncTests(unittest.TestCase):
 
 
 class RegressionGateWiringTests(unittest.TestCase):
-    def test_gate_dc_runs_provider_validator_and_is_manifested(self) -> None:
+    def test_gate_ec_runs_provider_validator_and_is_manifested(self) -> None:
         regression = (REPO_ROOT / "scripts" / "wubu_regression_eval.sh").read_text(encoding="utf-8")
-        self.assertIn("gate_DC()", regression)
-        dc_body = regression[regression.index("gate_DC() {"):]
-        dc_body = dc_body[:dc_body.index("\n}\n")]
-        self.assertIn("tests/test_gpu_cluster_providers.py", dc_body)
-        self.assertRegex(regression, r"GATE_ORDER=\([^)]*\bDC\b[^)]*\)")
-        self.assertRegex(regression, r"SCHEDULE_ORDER=\([^)]*\bDC\b[^)]*\)")
+        self.assertIn("gate_EC()", regression)
+        ec_body = regression[regression.index("gate_EC() {"):]
+        ec_body = ec_body[:ec_body.index("\n}\n")]
+        self.assertIn("tests/test_gpu_cluster_providers.py", ec_body)
+        self.assertRegex(regression, r"GATE_ORDER=\([^)]*\bEC\b[^)]*\)")
+        self.assertRegex(regression, r"SCHEDULE_ORDER=\([^)]*\bEC\b[^)]*\)")
         manifest = (REPO_ROOT / "scripts" / "check_all_headers.sh").read_text(encoding="utf-8")
         gates_block = manifest[manifest.index('"regression_gates": ['):]
         gates_block = gates_block[:gates_block.index("]")]
-        self.assertIn('"DC"', gates_block)
+        self.assertIn('"EC"', gates_block)
 
 
 if __name__ == "__main__":

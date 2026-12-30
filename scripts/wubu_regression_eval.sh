@@ -289,6 +289,7 @@ CONFIG_SPEC = {
     "gate_at_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
     "gate_at_max_bn2":         {"default": 1.0,    "type": "float", "min": 0.000001, "max": 10.0},
     "gate_at_max_kl":          {"default": 1.0,    "type": "float", "min": 0.000001, "max": 1000.0},
+    "gate_db_defaults_tol":    {"default": 1e-12,  "type": "float", "min": 0.0,    "max": 1.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -920,6 +921,7 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AT_SEED": values["gate_at_seed"],
         "CFG_GATE_AT_MAX_BN2": values["gate_at_max_bn2"],
         "CFG_GATE_AT_MAX_KL": values["gate_at_max_kl"],
+        "CFG_GATE_DB_DEFAULTS_TOL": values["gate_db_defaults_tol"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1666,6 +1668,7 @@ def cmd_self_test(argv):
                  "gate_at_steps": 4, "gate_at_seed": 7,
                  "gate_au_steps": 4, "gate_au_seed": 7,
                  "gate_at_max_bn2": 0.8, "gate_at_max_kl": 0.9,
+                 "gate_db_defaults_tol": 1e-9,
                  "artifact_budget_mb": 10.0,
                  "history_max_records": 5, "seed": 7, "fuzz_lengths": 10,
                  "fuzz_seed": 9, "offline": "online"}
@@ -4764,27 +4767,90 @@ gate_DB() {
   exec 8>"$TEST_GATE_LOCK"
   flock 8
   gate_begin DB local
-  local log="${GATE_TMP}/longctx_train.log"
-  reset_test_scratch
-  if python3 tests/test_longctx_train.py >"$log" 2>&1; then
-    gate_pass "Gate DB: synthetic NIAH retrieval training + strict numeric gate passed" DB
+  local log="${GATE_TMP}/beat_chance.log"
+  if python3 tests/test_eval_scorecard_beat_chance.py >"$log" 2>&1; then
+    gate_pass "Gate DB: scorecard beat-chance construction and stream supervision passed" DB
   else
-    tail -n 40 "$log" >&2
-    gate_fail DB "Gate DB: synthetic NIAH retrieval training gate failed" E_LONGCTX_NIAH
+    tail -n 20 "$log" >&2
+    gate_fail DB "Gate DB: scorecard beat-chance gate failed" E_SCORECARD
   fi
 }
 
 gate_DC() {
-  exec 8>"$TEST_GATE_LOCK"
-  flock 8
   gate_begin DC local
-  local log="${GATE_TMP}/gpu_cluster_providers.log"
-  reset_test_scratch
-  if python3 tests/test_gpu_cluster_providers.py >"$log" 2>&1; then
-    gate_pass "Gate DC: US free GPU provider registry schema, status consistency, official sources, and doc mirror verified" DC
+  local dir="${GATE_TMP}/dc"
+  local log="${dir}/gpu_cluster_tick_chaos.log"
+  local rc=0
+  mkdir -p "$dir"
+  {
+    python3 tests/test_gpu_cluster_tick_chaos.py
+    python3 tests/test_gpu_resilience.py
+  } >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    gate_pass "Gate DC: GPU cluster tick reconcile, fenced node coordinator, and chaos test passed (no duplicate sessions or merges; bounded lost steps)" DC
   else
     tail -n 40 "$log" >&2
-    gate_fail DC "Gate DC: US free GPU provider registry validator failed" E_DC_PROVIDERS
+    gate_fail DC "Gate DC: GPU cluster tick/liveness chaos test failed" E_DC_CLUSTER_TICK
+  fi
+}
+
+gate_EB() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin EB local
+  local log="${GATE_TMP}/longctx_train.log"
+  reset_test_scratch
+  if python3 tests/test_longctx_train.py >"$log" 2>&1; then
+    gate_pass "Gate EB: synthetic NIAH retrieval training + strict numeric gate passed" EB
+  else
+    tail -n 40 "$log" >&2
+    gate_fail EB "Gate EB: synthetic NIAH retrieval training gate failed" E_LONGCTX_NIAH
+  fi
+}
+
+gate_EC() {
+  gate_begin EC local
+  local dir="${GATE_TMP}/db"
+  local log="${dir}/gpu_cluster_providers.log"
+  local rc=0
+  mkdir -p "$dir"
+  python3 tests/test_gpu_cluster_providers.py >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    gate_pass "Gate EC: US free GPU provider registry schema, status consistency, official sources, and doc mirror verified" EC
+  else
+    tail -n 40 "$log" >&2
+    gate_fail EC "Gate EC: US free GPU provider registry validator failed" E_DB_PROVIDERS
+  fi
+}
+
+gate_ED() {
+  gate_begin ED local
+  local log="${GATE_TMP}/db.log"
+  if python3 tests/test_arm4_matched_budget.py >"$log" 2>&1; then
+    gate_pass "Gate ED: Arm-4 token/compute budget matching and Wilson CI gate passed" ED
+  else
+    cat "$log" >&2
+    gate_fail ED "Gate ED: Arm-4 matched-budget gate failed" E_ARM4_MATCH
+  fi
+}
+
+gate_DD() {
+  gate_wubuos_run DD wubu_os_fs_journal wubu_os_fs_journal_gate.py \
+    wubu.os_fs_journal_gate_result/1 \
+    "Gate DD: wubuos crash-recovery journal path validation passed"
+}
+
+gate_DQ() {
+  gate_begin DQ local
+  local log="${GATE_TMP}/dq.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if python3 tests/test_wubu_gpu_remote_executor.py >"$log" 2>&1; then
+    gate_pass "Gate DQ: real AetherHub notebook-gateway remote executor lifecycle, fail-closed launch and zero-spend budget contract passed" DQ
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail DQ "Gate DQ: GPU remote executor gate failed" E_GPU_REMOTE_EXEC
   fi
 }
 
@@ -5308,20 +5374,79 @@ gate_BL() {
     --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
 }
 
+gate_EA() {
+  gate_begin EA local
+  local log="${GATE_TMP}/db.log"
+  local src="${GATE_TMP}/cuda_kernel_link_contract.cpp"
+  local bin="${GATE_TMP}/cuda_kernel_link_contract"
+  cat >"$src" <<'CPPDB'
+#include "wubu_gpu_backend.h"
+#include "wubu_gpu_kernel_math.h"
+#include <cstdio>
+int main(void)
+{
+    WuBuAdamWConfig cfg = wubu_adamw_config_default();
+    std::printf("%.17g %.17g %.17g %.17g\n",
+                cfg.beta1, cfg.beta2, cfg.eps, cfg.weight_decay);
+    return 0;
+}
+CPPDB
+  local ok=1
+  if ! g++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Isrc "$src" -o "$bin" >"$log" 2>&1; then
+    ok=0
+  elif ! "$bin" >"${GATE_TMP}/db_values.txt" 2>>"$log"; then
+    ok=0
+  elif ! python3 - "${GATE_TMP}/db_values.txt" "$CFG_GATE_DB_DEFAULTS_TOL" >>"$log" 2>&1 <<'PYDB'
+import sys
+vals = [float(x) for x in open(sys.argv[1]).read().split()]
+tol = float(sys.argv[2])
+want = [0.9, 0.95, 1e-8, 0.01]
+assert len(vals) == 4, vals
+for got, exp in zip(vals, want):
+    assert abs(got - exp) <= tol, (got, exp, tol)
+PYDB
+  then
+    ok=0
+  fi
+  if ! python3 - >>"$log" 2>&1 <<'PYSCANDB'
+import glob
+import re
+cu = open("src/wubu_gpu_kernels.cu").read()
+calls = set(re.findall(r"\b(wubu_[A-Za-z0-9_]+)\s*\(", cu))
+defs = set(re.findall(r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{", cu))
+inline = set()
+for path in glob.glob("include/*.h") + glob.glob("src/*.h"):
+    text = open(path).read()
+    inline.update(re.findall(
+        r"\b(?:static\s+inline|WUBU_KMATH_QUAL)[^;{]*?\b(wubu_[A-Za-z0-9_]+)\s*\(", text))
+missing = sorted(calls - defs - inline)
+assert not missing, "unresolved wubu_* symbols in wubu_gpu_kernels.cu: %s" % missing
+PYSCANDB
+  then
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate DB: standalone CUDA kernel TU resolves all wubu_* calls (header-inline wubu_adamw_config_default links+values)" DB
+  else
+    tail -n 20 "$log" >&2
+    gate_fail DB "Gate DB: CUDA kernel standalone link contract broken" E_CUDA_LINK
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 # The four gates below execute C test binaries that share a single serialized
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
 # its own work instead of waiting on another gate's lock hold.
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]="" [DC]=""
+  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB DC)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB DC)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ)
 
 deps_done() {
   local id="$1" dep

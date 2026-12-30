@@ -35,6 +35,8 @@ DEFAULT_INCLUDE: tuple[str, ...] = (
     "include",
     "scripts",
     "tools/gpu_full_send",
+    "tools/gpu_cluster",
+    "tools/gpu_resilience",
     MEGA_CATALOG,
 )
 

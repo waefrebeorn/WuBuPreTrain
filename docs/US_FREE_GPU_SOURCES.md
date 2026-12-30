@@ -3,14 +3,14 @@
 Status: verified 2026-12-30 from official pricing/docs pages fetched live with
 Keenable. No accounts were created and no signup flows were completed. Machine
 readable mirror: `tools/gpu_cluster/providers.json` (validated by
-`tests/test_gpu_cluster_providers.py`, regression gate `DC`).
+`tests/test_gpu_cluster_providers.py`, regression gate `EC`).
 
 Scope: a US-based owner with no China accounts, needing free GPU capacity that
 can plausibly run unattended WuBu training from a CLI/API.
 
 ## Validation and runtime selection
 
-Gate DC now uses exact official-host matching, a complete 19-provider ID set,
+Gate EC now uses exact official-host matching, a complete 19-provider ID set,
 bidirectional status/card/application/quota rules, SHA-256 evidence snapshots
 with `fetched_at` freshness within 90 days, and a field-for-field Markdown table
 check with stale-URL rejection. The registry is consumed at runtime by
@@ -31,7 +31,7 @@ CLI/API support.
 
 ## Summary table
 
-This table is generated from `tools/gpu_cluster/providers.json` and checked field-for-field by Gate DC.
+This table is generated from `tools/gpu_cluster/providers.json` and checked field-for-field by Gate EC.
 
 | Provider | ID | Status | Recurring | Card | Application | Unattended | CLI/API | Free quota | Sources |
 |---|---|---|---|---|---|---|---|---|---|

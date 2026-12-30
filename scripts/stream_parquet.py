@@ -2582,7 +2582,23 @@ def resolve_text_column(row: dict, primary_field: str = "text") -> str:
 
 
 def resolve_text_field(row: dict, primary_field: str = "text") -> str:
-    """W2500-0753: Fallback text-field chain resolution."""
+    """W2500-0753: Fallback text-field chain resolution.
+
+    A ``+``-joined field spec (e.g. ``"problem+solution"`` or
+    ``"query+synthetic_answer"``) concatenates every present text column so
+    prompt-only corpora do not lose their answer-bearing columns.
+    """
+    spec = str(primary_field or "").strip()
+    if "+" in spec:
+        parts = []
+        for part in spec.split("+"):
+            part = part.strip()
+            if not part:
+                continue
+            value = resolve_text_field(row, part)
+            if value:
+                parts.append(value)
+        return "\n\n".join(parts)
     column = resolve_text_column(row, primary_field)
     if not column:
         return ""
@@ -3458,6 +3474,8 @@ class ParquetSource:
         if self.field_probed or not isinstance(rows, list):
             return self.field
         self.field_probed = True
+        if "+" in str(self.field):
+            return self.field
         columns = []
         for item in rows[:8]:
             row = item.get("row") if isinstance(item, dict) else None
