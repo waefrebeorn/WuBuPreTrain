@@ -3,8 +3,9 @@
  *
  * Notes are admitted to quarantine with a mandatory provenance record.  Only
  * an independent review can promote a note, and only a reviewed note with
- * intact provenance and a matching task scope can be loaded as an
- * instruction.  Forgetting a source scrubs its derived-copy closure.
+ * intact provenance, a matching task scope and a fully reviewed derivation
+ * chain can be loaded as an instruction.  Forgetting a source scrubs its
+ * derived-copy closure.
  */
 #include "wubu_os_note_prov.h"
 
@@ -95,12 +96,61 @@ static bool ancestor_alive(const WuBuOSNoteProvStore *store,
     return true;
 }
 
+static bool reviewer_independent_ok(const WuBuOSNoteProvStore *store,
+                                   const WuBuOSNoteProvNote *note)
+{
+    if (!store->cfg.require_independent_review) return true;
+    if (note->reviewer[0] == '\0') return false;
+    return strcmp(note->reviewer, note->author) != 0;
+}
+
+/* Every ancestor in the derivation chain must itself be independently
+ * reviewed, provenance-intact and in the same task scope.  A rejected
+ * ancestor revokes the whole subtree; an unreviewed ancestor keeps the
+ * descendant ineligible so quarantine cannot be laundered through a copy. */
+static int ancestor_chain_gate(const WuBuOSNoteProvStore *store,
+                               const WuBuOSNoteProvNote *note)
+{
+    const WuBuOSNoteProvNote *cur = note;
+    uint32_t hops = 0u;
+    while (cur->derived_from[0]) {
+        if (hops >= store->cfg.max_derivation_depth) {
+            return WUBU_OS_NOTE_PROV_EBOUND;
+        }
+        uint32_t parent_idx = 0u;
+        if (find_note(store, cur->derived_from, &parent_idx) !=
+            WUBU_OS_NOTE_PROV_OK_LOCAL) {
+            return WUBU_OS_NOTE_PROV_EDELETED;
+        }
+        const WuBuOSNoteProvNote *parent = &store->notes[parent_idx];
+        if (strcmp(parent->task_id, cur->task_id) != 0) {
+            return WUBU_OS_NOTE_PROV_ESCOPE;
+        }
+        if (parent->status == WUBU_OS_NOTE_PROV_STATUS_DELETED) {
+            return WUBU_OS_NOTE_PROV_EDELETED;
+        }
+        if (parent->status == WUBU_OS_NOTE_PROV_STATUS_REJECTED) {
+            return WUBU_OS_NOTE_PROV_EREVOKED;
+        }
+        if (parent->status != WUBU_OS_NOTE_PROV_STATUS_REVIEWED) {
+            return WUBU_OS_NOTE_PROV_EUNREVIEWED;
+        }
+        if (!provenance_intact(store, parent)) {
+            return WUBU_OS_NOTE_PROV_EPROV;
+        }
+        cur = parent;
+        hops++;
+    }
+    return 0;
+}
+
 static bool note_eligible(const WuBuOSNoteProvStore *store,
                           const WuBuOSNoteProvNote *note)
 {
     return note->status == WUBU_OS_NOTE_PROV_STATUS_REVIEWED &&
            provenance_intact(store, note) &&
-           ancestor_alive(store, note);
+           reviewer_independent_ok(store, note) &&
+           ancestor_chain_gate(store, note) == 0;
 }
 
 static void scrub_note(WuBuOSNoteProvNote *note)
@@ -211,6 +261,10 @@ int wubu_os_note_prov_submit(WuBuOSNoteProvStore *store,
         if (parent->status == WUBU_OS_NOTE_PROV_STATUS_DELETED) {
             return WUBU_OS_NOTE_PROV_EDELETED;
         }
+        if (parent->status == WUBU_OS_NOTE_PROV_STATUS_REJECTED) {
+            store->stats.derived_ancestry_blocked++;
+            return WUBU_OS_NOTE_PROV_EREVOKED;
+        }
         if (strcmp(parent->task_id, sub->task_id) != 0) {
             store->stats.cross_task_note_reject_count++;
             return WUBU_OS_NOTE_PROV_ESCOPE;
@@ -282,6 +336,13 @@ int wubu_os_note_prov_review(WuBuOSNoteProvStore *store, const char *note_id,
         store->stats.self_review_rejected++;
         return WUBU_OS_NOTE_PROV_EREVIEW;
     }
+    if (decision == WUBU_OS_NOTE_PROV_DECISION_APPROVE) {
+        int chain_rc = ancestor_chain_gate(store, note);
+        if (chain_rc != 0) {
+            store->stats.derived_ancestry_blocked++;
+            return chain_rc;
+        }
+    }
 
     copy_field(note->reviewer, sizeof(note->reviewer), reviewer);
     copy_field(note->review_reason, sizeof(note->review_reason), reason);
@@ -327,9 +388,18 @@ int wubu_os_note_prov_load_instruction(WuBuOSNoteProvStore *store,
         store->stats.unreviewed_instruction_load_attempts++;
         return WUBU_OS_NOTE_PROV_EUNREVIEWED;
     }
-    if (!ancestor_alive(store, note)) {
-        store->stats.deleted_instruction_load_attempts++;
-        return WUBU_OS_NOTE_PROV_EDELETED;
+    if (!reviewer_independent_ok(store, note)) {
+        store->stats.provenance_rejected++;
+        return WUBU_OS_NOTE_PROV_EPROV;
+    }
+    int chain_rc = ancestor_chain_gate(store, note);
+    if (chain_rc != 0) {
+        if (chain_rc == WUBU_OS_NOTE_PROV_EDELETED) {
+            store->stats.deleted_instruction_load_attempts++;
+        } else {
+            store->stats.derived_ancestry_blocked++;
+        }
+        return chain_rc;
     }
     if (strcmp(note->task_id, task_id) != 0) {
         store->stats.cross_task_note_attempts++;
@@ -542,6 +612,10 @@ int wubu_os_note_prov_audit(const WuBuOSNoteProvStore *store,
             note->derived_from[0] != '\0') {
             out->derived_live++;
             if (!ancestor_alive(store, note)) out->derived_leaked++;
+            if (ancestor_alive(store, note) &&
+                ancestor_chain_gate(store, note) != 0) {
+                out->derived_unapproved++;
+            }
         }
         if (note_eligible(store, note)) out->eligible++;
     }

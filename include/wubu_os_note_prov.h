@@ -5,7 +5,9 @@
  * scope, origin timestamp, content digest, optional derivation parent).  Notes
  * are always admitted to quarantine; only an explicit review by someone other
  * than the author can promote a note to reviewed, and only a reviewed note can
- * be loaded later as an instruction.
+ * be loaded later as an instruction.  A derived note is loadable only when its
+ * entire derivation chain has been independently reviewed, so quarantine or
+ * rejection cannot be laundered through a copy.
  *
  * Cross-task instruction loads are refused, and derivations may never widen
  * the task scope of their parent.  Forgetting a source deletes the whole
@@ -44,6 +46,7 @@ extern "C" {
 #define WUBU_OS_NOTE_PROV_EDUPLICATE  (-14)
 #define WUBU_OS_NOTE_PROV_EREVIEW     (-15)
 #define WUBU_OS_NOTE_PROV_EIO         (-16)
+#define WUBU_OS_NOTE_PROV_EREVOKED    (-17)
 
 typedef enum {
     WUBU_OS_NOTE_PROV_STATUS_EMPTY       = 0,
@@ -130,6 +133,7 @@ typedef struct {
     uint32_t deleted;
     uint32_t derived_live;
     uint32_t derived_leaked;            /* derived note live with dead ancestor  */
+    uint32_t derived_unapproved;        /* derived note live with non-reviewed ancestry */
     uint32_t deleted_content_leaks;     /* deleted note still holding content    */
     uint32_t eligible;                  /* reviewed, provenance-valid, scope-safe*/
     bool     invariant_ok;
@@ -157,6 +161,7 @@ typedef struct {
     uint64_t derived_notes;
     uint64_t derived_delete_propagations;
     uint64_t derived_copies_deleted;
+    uint64_t derived_ancestry_blocked;            /* approvals/loads refused: ancestor not reviewed */
     uint64_t derived_copy_leak_count;             /* must remain 0 */
     uint64_t traces_exported;
 } WuBuOSNoteProvStats;
