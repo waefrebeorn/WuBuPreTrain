@@ -108,6 +108,7 @@ SAN_ENV := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stac
 
 SRCS := src/wubu_plato_key.c \
         src/wubu_plato_absorb.c \
+        src/wubu_nest_merge.c \
         src/wubu_register.c \
         src/wubu_tiling.c \
         src/wubu_space.c \
