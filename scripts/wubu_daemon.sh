@@ -95,6 +95,34 @@ run_periodic_qwen_eval() {
   disown 2>/dev/null || true
 }
 
+run_periodic_rl_curriculum() {
+  # Periodic D10/D11/D12 verifiable curriculum.  The helper builds a
+  # fresh-seeded corpus from wubu_rl_curriculum.py, drops every prompt that
+  # matches an evaluation item (wubu_sniff_tests.py), blends it with real
+  # replay text, and promotes a trained snapshot only when the checkpoint is
+  # healthy and the validation BPC stays inside the rollback budget.
+  local cycle="$1" seed_base="$2" items="$3" steps="$4" lr="$5"
+  local batch="$6" workers="$7" vmax="$8" blend_ratio="$9" max_bpc="${10}"
+  [ -f "$REPO_DIR/scripts/wubu_rl_curriculum_daemon.py" ] || return 0
+  [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ] || return 0
+  local seed=$((seed_base + cycle))
+  local blend_arg=""
+  local blend_file="${WUBU_RL_CURRICULUM_BLEND_FILE:-$REPLAY_FILE}"
+  if [ -s "$blend_file" ]; then
+    blend_arg="--blend-file $blend_file --blend-ratio $blend_ratio"
+  fi
+  local val_arg="$VAL_FILE"
+  [ -s "$val_arg" ] || val_arg="$FW_VAL_FILE"
+  python3 "$REPO_DIR/scripts/wubu_rl_curriculum_daemon.py" \
+    --repo "$REPO_DIR" --bin "$REPO_DIR/wubu_fast" --checkpoint "$CKPT" \
+    --seed "$seed" --items "$items" --value-max "$vmax" \
+    --steps "$steps" --batch "$batch" --workers "$workers" --lr "$lr" \
+    $blend_arg --val-file "$val_arg" --max-bpc-regression "$max_bpc" \
+    --work-dir "$REPO_DIR/checkpoints/rl_curriculum" \
+    --report "$REPO_DIR/checkpoints/rl_curriculum_report.json" \
+    --log "$DAEMON_LOG" >> "$DAEMON_LOG" 2>&1 || true
+}
+
 log_english_sample() {
   local cycle="$1"
   [ -f "$CKPT" ] || return 0
@@ -124,6 +152,18 @@ cfg = {
     "scorecard_samples": 200,
     "qwen_eval_every_cycles": 20,
     "sample_every_cycles": 5,
+    # Periodic D10/D11/D12 verifiable curriculum (scripts/wubu_rl_curriculum.py
+    # via scripts/wubu_rl_curriculum_daemon.py).  0 disables.
+    "rl_curriculum_every_cycles": 5,
+    "rl_curriculum_seed_base": 700000,
+    "rl_curriculum_items": 96,
+    "rl_curriculum_steps": 64,
+    "rl_curriculum_lr": 0.0002,
+    "rl_curriculum_batch": 8,
+    "rl_curriculum_workers": 2,
+    "rl_curriculum_value_max": 19,
+    "rl_curriculum_blend_ratio": 0.10,
+    "rl_curriculum_max_bpc_regression": 0.15,
     "scheduler": "drr",
     "quality_filter": True,
     "dedup": True,
@@ -198,6 +238,16 @@ sc_every    = clamp_int(cfg.get("scorecard_every_cycles"), 0, 1000, 10)
 sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 200)
 qwen_every  = clamp_int(cfg.get("qwen_eval_every_cycles"), 0, 10000, 20)
 sample_every = clamp_int(cfg.get("sample_every_cycles"), 0, 10000, 5)
+rl_every    = clamp_int(cfg.get("rl_curriculum_every_cycles"), 0, 10000, 5)
+rl_seed_base = clamp_int(cfg.get("rl_curriculum_seed_base"), 1, 2000000000, 700000)
+rl_items    = clamp_int(cfg.get("rl_curriculum_items"), 16, 512, 96)
+rl_steps    = clamp_int(cfg.get("rl_curriculum_steps"), 1, 10000, 64)
+rl_lr       = clamp_float(cfg.get("rl_curriculum_lr"), 1e-6, 1.0, 0.0002)
+rl_batch    = clamp_int(cfg.get("rl_curriculum_batch"), 1, 256, 8)
+rl_workers  = clamp_int(cfg.get("rl_curriculum_workers"), 1, 64, 2)
+rl_vmax     = clamp_int(cfg.get("rl_curriculum_value_max"), 1, 32, 19)
+rl_blend    = clamp_float(cfg.get("rl_curriculum_blend_ratio"), 0.0, 1.0, 0.10)
+rl_max_bpc  = clamp_float(cfg.get("rl_curriculum_max_bpc_regression"), 0.0, 10.0, 0.15)
 scheduler   = str(cfg.get("scheduler", "drr")).lower()
 if scheduler not in ("weighted", "drr"):
     scheduler = "weighted"
@@ -273,7 +323,7 @@ for k, flag, allowed in [
 extra_flags = " ".join(extra)
 mix_json = json.dumps(mix, separators=(",", ":"))
 stream_flags_str = " ".join(stream_flags)
-print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}")
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{rl_every}|{rl_seed_base}|{rl_items}|{rl_steps}|{rl_lr}|{rl_batch}|{rl_workers}|{rl_vmax}|{rl_blend}|{rl_max_bpc}")
 PYEOF
 }
 
@@ -541,7 +591,7 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS RL_CURR_EVERY RL_CURR_SEED_BASE RL_CURR_ITEMS RL_CURR_STEPS RL_CURR_LR RL_CURR_BATCH RL_CURR_WORKERS RL_CURR_VALUE_MAX RL_CURR_BLEND_RATIO RL_CURR_MAX_BPC <<< "$(read_cfg "$cycle")"
   EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
   DOREMI_ARG=""
@@ -561,6 +611,13 @@ while true; do
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
     write_sitrep_and_protect_best "healthy" "$eval_out" "$fw_eval_out" "$cycle" "$next_offset" "$DS_NAME" "$REPLAY_RATIO" "replay-mixed parquet chunk complete" "$RB_DELTA"
+
+    # Periodic D10/D11/D12 verifiable curriculum (evaluation-disjoint, BPC-guarded).
+    if [ "$RL_CURR_EVERY" -gt 0 ] && [ $((cycle % RL_CURR_EVERY)) -eq 0 ]; then
+      run_periodic_rl_curriculum "$cycle" "$RL_CURR_SEED_BASE" "$RL_CURR_ITEMS" \
+        "$RL_CURR_STEPS" "$RL_CURR_LR" "$RL_CURR_BATCH" "$RL_CURR_WORKERS" \
+        "$RL_CURR_VALUE_MAX" "$RL_CURR_BLEND_RATIO" "$RL_CURR_MAX_BPC" || true
+    fi
 
     # If auto-rollback triggered, damp LR by 0.7x for safety. A healthy chunk
     # slowly restores the damping so a transient rollback never freezes training.
