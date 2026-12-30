@@ -28,6 +28,14 @@ The controller runs a small state machine over the live telemetry samples
   merges / relaxes, re-evaluates held-out BPC, and rolls back if the post-event
   BPC delta exceeds `max_bpc_delta`.
 
+A grow/shrink decision is actuated with `wubu_fast --scale-apply-first`: the
+forced morphism is applied once at the start of the resumed segment (at the
+step where the telemetry decision was made) instead of after an extra
+`check_every` training chunk, and the segment then trains under `HOLD`.  Each
+actuation segment runs one `check_every` chunk, so one event applies exactly
+one morphism and the architecture returns to its starting size after the
+matching shrink.
+
 Reference telemetry sample:
 
 ```
@@ -133,13 +141,15 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 Measured with the tiny preset (`2L, d=64, H=8, d_ff=128`) and the default
 configuration:
 
-* Grow event at step 15: `GROW_FFN` `107842 -> 110914`, held-out BPC delta
-  `-0.3660` (function-preserving widen, so no BPC regression).
+* Grow event at step 20: `GROW_FFN` `107842 -> 110914`, held-out BPC delta
+  `-0.1129` (trigger `loss_stall`).
 * Shrink event at step 40: `SHRINK_FFN` `110914 -> 107842`, held-out BPC delta
-  `-0.3487` (guarded fold inside `max_bpc_delta = 0.02`).
-* `max_bn2 = 0.4987 <= 0.80` across all telemetry samples.
-* Autoscale runtime ratio `1.39 <= 3.0` (fixed-schedule pinned baseline).
-* Parameter range observed `[104770, 113986]` (no bound configured).
+  `-0.1486` (trigger `bpc_degradation`).
+* `max_bn2 = 0.5074 <= 0.80` across all telemetry samples.
+* Autoscale runtime ratio `1.38 <= 3.0` (fixed-schedule pinned baseline,
+  4.92 s vs 3.56 s).
+* Parameter range observed `[107842, 110914]` (symmetric grow/shrink, no
+  bound configured).
 * Config reject fixture exits with code 2.
 
 ## Red-team caveats
