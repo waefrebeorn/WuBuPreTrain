@@ -21,8 +21,9 @@ static float fb[1]; static double db[1];
 #define CHK(n, u, h) do { size_t U = (u), A = (h); if (U != A) { \
   printf("%s: layout uses %zu, allocation holds %zu\\n", n, U, A); bad++; } } while (0)
 int main(void) {
-  int bad = 0; size_t cfg[][6] = {{128,128,16,16,4,8},{64,32,4,8,0,4},{256,96,6,32,3,16}};
-  for (int i = 0; i < 3; i++) {
+  int bad = 0; size_t cfg[][6] = {{128,128,16,16,4,8},{64,32,4,8,0,4},{256,96,6,32,3,16},
+                                 {128,128,16,17,112,8}};
+  for (int i = 0; i < 4; i++) {
     WuBuGpuTrainer t = {cfg[i][0],cfg[i][1],cfg[i][2],cfg[i][3],cfg[i][4],cfg[i][5],
                         cfg[i][2]*cfg[i][5], fb, fb, db, db};
     WuBuAttnLayerDev ap; WuBuDeltaLayerDev dp;

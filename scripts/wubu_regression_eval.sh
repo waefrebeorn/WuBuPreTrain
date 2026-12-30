@@ -5602,6 +5602,14 @@ PYSCANDB
 probe = open("tests/test_wubu_cuda_probe.c").read()
 assert probe.index("wubu_gpu_trainer_sync") < probe.index("/* Parameter parity */"), \
     "probe compares host parameters before syncing device weights"
+assert "run_live_checkpoint_probe" in probe and "live-checkpoint" in probe, \
+    "probe does not train the real Hermes checkpoint geometry"
+probe_sh = open("scripts/wubu_cuda_probe.sh").read()
+assert "live-checkpoint" in probe_sh, \
+    "probe script does not require the real checkpoint geometry gate"
+hive_py = open("scripts/wubu_hive_node.py").read()
+assert "run_training_with_gpu_fallback" in hive_py, \
+    "hive node does not fall back to CPU or report GPU training failures"
 loop = open("src/wubu_gpu_train_loop.c").read()
 assert "wubu_gpu_trainer_step_batch" in loop, "batch/grad-accum not wired to device"
 assert "gpu_train_backend_name" in loop and "backend=cuda" not in loop, \

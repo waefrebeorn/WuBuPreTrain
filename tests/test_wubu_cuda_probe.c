@@ -69,45 +69,22 @@ static int cpu_train_step(WuBuModel *m, const uint8_t *tokens, size_t T,
     return 0;
 }
 
-/* Trains a small model with the live-checkpoint feature set on device:
- * Muon + GeGLU + top-k FFN + logit softcap + z-loss + ball attention window
- * + gated DeltaNet-2 memory. Fails unless the trainer reports on-device
- * execution and the loss/parameter trajectory agrees with an independent
- * CPU reference step. */
-static int run_live_feature_probe(void)
+/* Trains a model with the live-checkpoint feature set on device:
+ * Muon + FFN activation (GeGLU) + optional top-k FFN + logit softcap +
+ * z-loss + ball attention window + gated DeltaNet-2 memory. Fails unless the
+ * trainer reports on-device execution and the loss/parameter trajectory
+ * agrees with an independent CPU reference step. */
+static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
+                                 uint64_t seed)
 {
     const int before = g_probe_fail;
-    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
-    cfg.n_layers = 2u;
-    cfg.d_model = 32u;
-    cfg.n_heads = 4u;
-    cfg.d_ff = 64u;
-    cfg.ctx_len = 32u;
-    cfg.attn_window = 8u;
-    cfg.attn_c_min = 1e-3f;
-    cfg.attn_c_max = 4.0f;
-    cfg.attn_tangent_beta = 0.25f;
-    cfg.attn_nest_decay = 0.5f;
-    cfg.delta_mem = 1u;
-    cfg.delta_rank = 8u;
-    cfg.ffn_act = 2u;          /* GeGLU */
-    cfg.ffn_topk = 8u;         /* sparse top-k FFN */
-    cfg.logit_softcap = 30.0f;
-    cfg.z_loss = 1e-4f;
-    cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
-    cfg.muon_lr = 0.02f;
-    cfg.muon_beta = 0.95f;
-    cfg.ns_steps = 5u;
-    cfg.ns_a = 3.4445f;
-    cfg.ns_b = -4.7750f;
-    cfg.ns_c = 2.0315f;
+    WuBuConfig cfg = *cfg_in;
 
-    const uint64_t seed = 20261231ULL;
     WuBuModel cpu_m, gpu_m;
     memset(&cpu_m, 0, sizeof(cpu_m));
     memset(&gpu_m, 0, sizeof(gpu_m));
     if (wubu_init(&cpu_m, &cfg, seed) != 0 || wubu_init(&gpu_m, &cfg, seed) != 0) {
-        fprintf(stderr, "[cuda-probe] live-feature model init failed\n");
+        fprintf(stderr, "[cuda-probe] %s model init failed\n", tag);
         g_probe_fail++;
         return -1;
     }
@@ -119,7 +96,7 @@ static int run_live_feature_probe(void)
 
     const char *why = NULL;
     if (!wubu_gpu_trainer_supported(&gpu_m, &why)) {
-        fprintf(stderr, "[cuda-probe] live-feature config unsupported: %s\n",
+        fprintf(stderr, "[cuda-probe] %s config unsupported: %s\n", tag,
                 why ? why : "?");
         printf("CUDA_PROBE FAIL\n");
         g_probe_fail++;
@@ -154,8 +131,8 @@ static int run_live_feature_probe(void)
     int create_rc = 0;
     WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&gpu_m, &create_rc);
     if (!tr) {
-        fprintf(stderr, "[cuda-probe] live-feature trainer create failed (%d)\n",
-                create_rc);
+        fprintf(stderr, "[cuda-probe] %s trainer create failed (%d)\n",
+                tag, create_rc);
         g_probe_fail++;
         free(tokens);
         return -1;
@@ -166,9 +143,9 @@ static int run_live_feature_probe(void)
     WuBuGpuTrainStats st;
     memset(&st, 0, sizeof(st));
     wubu_gpu_trainer_stats(tr, &st);
-    printf("[cuda-probe] live-features muon=1 geglu=1 topk=%u softcap=%.1f "
+    printf("[cuda-probe] %s muon=1 geglu=1 topk=%u softcap=%.1f "
            "zl=%.5f attn_w=%u delta_r=%u on_device=%s device_bytes=%zu\n",
-           (unsigned)cfg.ffn_topk, (double)cfg.logit_softcap,
+           tag, (unsigned)cfg.ffn_topk, (double)cfg.logit_softcap,
            (double)cfg.z_loss, (unsigned)cfg.attn_window,
            (unsigned)cfg.delta_rank, st.on_device ? "yes" : "no",
            st.device_bytes);
@@ -179,8 +156,8 @@ static int run_live_feature_probe(void)
     PROBE_CHECK(res.finite, "live-feature CUDA step returned non-finite values");
     double rel_loss = fabs(res.loss_before - cpu_loss) /
                       (cpu_loss > 1.0 ? cpu_loss : 1.0);
-    printf("[cuda-probe] live-features loss cpu=%.6f gpu=%.6f rel=%.3e\n",
-           cpu_loss, res.loss_before, rel_loss);
+    printf("[cuda-probe] %s loss cpu=%.6f gpu=%.6f rel=%.3e\n",
+           tag, cpu_loss, res.loss_before, rel_loss);
     PROBE_CHECK(isfinite(res.loss_before) && rel_loss < 5e-3,
                 "live-feature loss diverges from CPU");
 
@@ -192,7 +169,7 @@ static int run_live_feature_probe(void)
             pref2 += (double)gpu_m.params[i] * (double)gpu_m.params[i];
         }
         double prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
-        printf("[cuda-probe] live-features param_rel_l2=%.3e\n", prel);
+        printf("[cuda-probe] %s param_rel_l2=%.3e\n", tag, prel);
         PROBE_CHECK(prel < 3e-2,
                     "live-feature parameters diverge from CPU Muon step");
     } else {
@@ -203,6 +180,62 @@ static int run_live_feature_probe(void)
     wubu_free(&gpu_m);
     free(tokens);
     return (g_probe_fail == before) ? 0 : -1;
+}
+
+static int run_live_feature_probe(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 4u;
+    cfg.d_ff = 64u;
+    cfg.ctx_len = 32u;
+    cfg.attn_window = 8u;
+    cfg.attn_c_min = 1e-3f;
+    cfg.attn_c_max = 4.0f;
+    cfg.attn_tangent_beta = 0.25f;
+    cfg.attn_nest_decay = 0.5f;
+    cfg.delta_mem = 1u;
+    cfg.delta_rank = 8u;
+    cfg.ffn_act = 2u;          /* GeGLU */
+    cfg.ffn_topk = 8u;         /* sparse top-k FFN */
+    cfg.logit_softcap = 30.0f;
+    cfg.z_loss = 1e-4f;
+    cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
+    cfg.muon_lr = 0.02f;
+    cfg.muon_beta = 0.95f;
+    cfg.ns_steps = 5u;
+    cfg.ns_a = 3.4445f;
+    cfg.ns_b = -4.7750f;
+    cfg.ns_c = 2.0315f;
+    return run_live_config_probe(&cfg, "live-features", 20261231ULL);
+}
+
+/* Exact geometry and flags of the live Hermes checkpoint (mine.wubu):
+ * d128 4L 16H ff256 ctx128, ball attention window 16 + nest, DeltaNet memory
+ * at the default rank d_model/n_heads, GeGLU, Muon, z-loss 1e-4, softcap 30. */
+static int run_live_checkpoint_probe(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+    cfg.attn_window = 16u;
+    cfg.attn_c_min = 1e-3f;
+    cfg.attn_c_max = 4.0f;
+    cfg.attn_tangent_beta = 0.25f;
+    cfg.attn_nest_decay = 0.5f;
+    cfg.delta_mem = 1u;
+    cfg.delta_rank = 0u;       /* auto: d_model / n_heads, as in mine.wubu */
+    cfg.ffn_act = 2u;          /* GeGLU */
+    cfg.logit_softcap = 30.0f;
+    cfg.z_loss = 1e-4f;
+    cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
+    cfg.muon_curv = 1.0f / 1024.0f;
+    cfg.muon_lr = 0.02f;
+    cfg.muon_beta = 0.95f;
+    cfg.ns_steps = 5u;
+    cfg.ns_a = 3.4445f;
+    cfg.ns_b = -4.7750f;
+    cfg.ns_c = 2.0315f;
+    return run_live_config_probe(&cfg, "live-checkpoint", 20261232ULL);
 }
 
 int main(void)
@@ -389,6 +422,7 @@ int main(void)
     remove(ckpt);
 
     if (run_live_feature_probe() != 0) g_probe_fail++;
+    if (run_live_checkpoint_probe() != 0) g_probe_fail++;
 
     if (g_probe_fail == 0) {
         printf("CUDA_PROBE PASS\n");
