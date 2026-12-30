@@ -216,7 +216,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
-               wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
+               wubu_os_versioned_memory wubu_os_note_prov wubu_os_note_prov_ancestry wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
                wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
@@ -262,7 +262,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-poincare-redteam \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
-        eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
+        eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-note-prov-ancestry eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
         eval-wubuos-egress eval-wubuos-seccomp eval-wubuos-exec-allow eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu eval-rl-curriculum eval-dory-ripper eval-wubuos-umask
@@ -814,6 +814,12 @@ eval-wubuos-versioned-memory: test_wubu_os_versioned_memory
 eval-wubuos-note-prov: test_wubu_os_note_prov
 	python3 scripts/wubu_os_note_prov_gate.py --binary ./test_wubu_os_note_prov \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_note_prov_gate.json
+# Derivation-chain review inheritance: a quarantined or rejected ancestor must
+# never launder into a loadable derived instruction.
+eval-wubuos-note-prov-ancestry: test_wubu_os_note_prov_ancestry
+	python3 scripts/wubu_os_note_prov_ancestry_gate.py \
+	  --binary ./test_wubu_os_note_prov_ancestry \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_note_prov_ancestry_gate.json
 # Gate for the wubuos rooted restricted file view. All thresholds are CLI
 # variables; none is hardcoded in the recipe.
 WUBU_RV_MIN_CONTRACT_PCT      ?= 100.0
