@@ -652,3 +652,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - Hive training preserves the resumed checkpoint FFN activation instead of forcing GeGLU, unblocking CUDA SwiGLU hive cycles.
 
 - 2026-12-30: folded into main: swarm-l134-sync-cluster-wire-fix, swarm-l135-hermes-8218418268.
+- Fixed Gate F2: san build warning in wubu_llb.c, ASan-inflated VBMI throughput assert, and F2 failure log now prints FAIL lines.

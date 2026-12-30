@@ -2158,6 +2158,7 @@ gate_F2() {
   if [ "$rc" -eq 0 ]; then
     gate_pass "Gate F2: make san (ASan + UBSan) passed 100% clean"
   else
+    grep -E 'FAIL|failed|Error|error:' "$log" | tail -n 20 >&2 || true
     tail -n 30 "$log" >&2
     gate_fail F2 "Gate F2: make san failed" E_SAN
   fi

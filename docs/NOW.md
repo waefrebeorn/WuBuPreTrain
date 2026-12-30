@@ -56,6 +56,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Merge models of any size through the WuBu manifold
 - Fix failing gate F2
+- Fold feat/swarm-l110-linsep-sphere-wire-fix into main
+- Use universal merge in peer sync and the GPU cluster (editing scripts/wubu_peer_sync.py, tools/gpu_cluster/coordinator.py, tools/gpu_cluster/outer.py)
+- Fix failing gate F2 (editing README.md, docs/NOW.md, scripts/wubu_regression_eval.sh, src/wubu_llb.c, tests/test_bitball.c)
 - Fix review findings: Make the laptop GPU the primary hive trainer (editing README.md, docs/HIVE_NODE.md, scripts/wubu_hive_node.py, tests/test_wubu_hive_node.py)
 - Follow up Hermes: shared-lineage (editing Makefile, include/wubu_model.h, scripts/wubu_hive_node.py, src/wubu_gpu_train_loop.c, src/wubu_main.c)
 - CUDA training for the real checkpoint (Muon, GeGLU)
@@ -72,3 +75,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l134_sync_cluster_wire_fix: GOAL G2 | OUTCOME infra | METRIC wired_cluster_defects 7 -> 0 (worker-reported)
 - swarm_l135_hermes_8218418268: GOAL G4 | OUTCOME infra | METRIC hive_cuda_ffn_train_rc 253 -> 0 (worker-reported)
 - swarm_l136_hermes_8218237786: GOAL G4 | OUTCOME win | METRIC hf_peer_discovery_nested_files 0 -> 2 (worker-reported)
+- swarm_l131_audit_F2: GOAL G5 | OUTCOME win | METRIC gate_F2_san_build_and_bitball_fail 1 -> 0 (worker-reported)
