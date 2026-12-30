@@ -52,6 +52,86 @@ def _run(cmd, timeout):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+HOST_SOURCE_VARS = ("SRCS", "TEST_EXTRA_SRCS", "WUBU_HOST_SRCS")
+DEVICE_SOURCES = ("wubu_gpu_kernels.cu", "wubu_gpu_kernels.hip")
+HOST_COMPILER_RE = re.compile(r"^(?:\$\((?:CC|CXX)\)|\$\(FASTCC\)|gcc|g\+\+|cc|clang|clang\+\+)(?:\s|$)")
+NVCC_COMPILER_RE = re.compile(r"^\$\(WUBU_NVCC\)(?:\s|$)")
+
+
+def _logical_makefile_lines(lines):
+    out, cur = [], ""
+    for raw in lines:
+        stripped = raw.rstrip()
+        if stripped.endswith("\\"):
+            cur += stripped[:-1] + " "
+        else:
+            out.append(cur + stripped)
+            cur = ""
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _device_source_contract(makefile: str):
+    """The device sources must never be compiled by the host C toolchain.
+
+    The Makefile legitimately names `src/wubu_gpu_kernels.cu` as the target of
+    the `$(WUBU_NVCC)` rule, and `wubu_gpu_kernels` appears inside
+    `WUBU_CUDA_KERNEL_OBJ`. What must not happen is the device source landing
+    in a host source list (`SRCS`, `TEST_EXTRA_SRCS`) or being compiled by
+    `$(CC)`/`gcc`, which would silently build the kernels without nvcc.
+    """
+    lines = makefile.splitlines()
+    logical = _logical_makefile_lines(lines)
+
+    host_var_hits = []
+    for line in logical:
+        m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[:+?]?=\s*(.*)$", line)
+        if not m:
+            continue
+        var, rhs = m.group(1), m.group(2)
+        if var not in HOST_SOURCE_VARS:
+            continue
+        for src in DEVICE_SOURCES:
+            if src in rhs:
+                host_var_hits.append("%s:=%s" % (var, rhs.strip()))
+
+    cc_device_builds = []
+    nvcc_device_builds = []
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not any(src in stripped for src in DEVICE_SOURCES):
+            continue
+        if raw.startswith("\t"):
+            if HOST_COMPILER_RE.match(stripped):
+                cc_device_builds.append(stripped)
+            elif NVCC_COMPILER_RE.match(stripped):
+                nvcc_device_builds.append(stripped)
+            continue
+        m = re.match(r"^([^:=]+):(?!=)(.*)$", stripped)
+        if not m or not any(src in m.group(2) for src in DEVICE_SOURCES):
+            continue
+        j = idx + 1
+        while j < len(lines) and (not lines[j].strip() or lines[j].startswith("\t")):
+            recipe = lines[j].strip()
+            if recipe and not recipe.startswith("#"):
+                if HOST_COMPILER_RE.match(recipe):
+                    cc_device_builds.append(recipe)
+                elif NVCC_COMPILER_RE.match(recipe):
+                    nvcc_device_builds.append(recipe)
+            j += 1
+
+    ok = (not host_var_hits) and (not cc_device_builds) and bool(nvcc_device_builds)
+    return {
+        "ok": ok,
+        "host_source_lists": host_var_hits,
+        "host_compiler_builds": cc_device_builds,
+        "nvcc_builds": nvcc_device_builds,
+    }
+
+
 def _source_contract(root: Path):
     checks = []
 
@@ -70,14 +150,9 @@ def _source_contract(root: Path):
         })
 
     makefile = (root / "Makefile").read_text(encoding="utf-8")
-    host_mentions = [
-        line.strip() for line in makefile.splitlines()
-        if "wubu_gpu_kernels" in line
-    ]
     checks.append({
         "id": "device_sources_not_in_host_build",
-        "ok": len(host_mentions) == 0,
-        "makefile_mentions": host_mentions,
+        **_device_source_contract(makefile),
     })
 
     for rel in ("src/wubu_gpu_kernel_math.h", "tests/test_wubu_gpu_kernel_parity.c",

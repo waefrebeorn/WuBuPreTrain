@@ -69,13 +69,43 @@ static int cpu_train_step(WuBuModel *m, const uint8_t *tokens, size_t T,
     return 0;
 }
 
-/* Trains a model with the live-checkpoint feature set on device:
- * Muon + FFN activation (GeGLU) + optional top-k FFN + logit softcap +
- * z-loss + ball attention window + gated DeltaNet-2 memory. Fails unless the
- * trainer reports on-device execution and the loss/parameter trajectory
- * agrees with an independent CPU reference step. */
+/* One independent CPU reference step: forward/backward, then the same
+ * Muon+AdamW / AdamW split the CLI uses for the active optimizer. */
+static int cpu_reference_step(WuBuModel *m, const uint8_t *tokens, size_t T,
+                              double lr, double grad_clip,
+                              const WuBuAdamWConfig *ac,
+                              const WuBuMuonConfig *mc, int use_muon,
+                              double *out_loss_before, double *out_gnorm)
+{
+    double *grad = (double *)calloc(m->n_params, sizeof(double));
+    if (!grad) return -1;
+    double bn2 = 0.0;
+    double loss_before = wubu_seq_forward_backward(m, tokens, T, grad, &bn2);
+    if (!isfinite(loss_before) || !isfinite(bn2)) { free(grad); return -1; }
+    double gn2 = 0.0;
+    for (size_t i = 0; i < m->n_params; i++) gn2 += grad[i] * grad[i];
+    double gnorm = sqrt(gn2);
+    if (!isfinite(gnorm)) { free(grad); return -1; }
+    double clip = (grad_clip > 0.0 && gnorm > grad_clip) ? grad_clip / gnorm : 1.0;
+    m->step += 1u;
+    if (use_muon)
+        wubu_model_muon_update(m, grad, lr, clip, ac->weight_decay, mc);
+    wubu_model_adamw_update(m, grad, lr, clip, ac, use_muon != 0, false,
+                            1.0, 1.0, false);
+    free(grad);
+    if (out_loss_before) *out_loss_before = loss_before;
+    if (out_gnorm) *out_gnorm = gnorm;
+    return 0;
+}
+
+/* Trains a model with one feature configuration on device and compares a
+ * multi-step trajectory against the independent CPU reference. Fails unless
+ * the trainer reports on-device execution and the per-step loss, gradient
+ * norm, and final parameters agree within the caller's bounds. */
 static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
-                                 uint64_t seed)
+                                 uint64_t seed, int n_steps,
+                                 double max_rel_loss, double max_rel_gnorm,
+                                 double max_param_rel)
 {
     const int before = g_probe_fail;
     WuBuConfig cfg = *cfg_in;
@@ -111,22 +141,10 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
     if (!gpu_m.opt_v) gpu_m.opt_v = (float *)calloc(gpu_m.n_params, sizeof(float));
     if (!gpu_m.opt_muon) gpu_m.opt_muon = (float *)calloc(gpu_m.n_params, sizeof(float));
 
-    /* Independent CPU reference step (same Muon + AdamW split as the CLI). */
-    double *grad = (double *)calloc(cpu_m.n_params, sizeof(double));
-    if (!grad) { g_probe_fail++; free(tokens); return -1; }
-    double bn2 = 0.0;
-    double cpu_loss = wubu_seq_forward_backward(&cpu_m, tokens, T, grad, &bn2);
-    double gn2 = 0.0;
-    for (size_t i = 0; i < cpu_m.n_params; i++) gn2 += grad[i] * grad[i];
-    double gnorm = sqrt(gn2);
-    double clip = (gnorm > 1.0) ? 1.0 / gnorm : 1.0;
     WuBuAdamWConfig ac = wubu_adamw_config_default();
     WuBuMuonConfig mc = wubu_muon_config_default(&cfg);
     const double lr = 1e-3;
-    cpu_m.step += 1u;
-    wubu_model_muon_update(&cpu_m, grad, lr, clip, ac.weight_decay, &mc);
-    wubu_model_adamw_update(&cpu_m, grad, lr, clip, &ac, true, false, 1.0, 1.0, false);
-    free(grad);
+    const int use_muon = (cfg.opt_type == (uint32_t)WUBU_OPT_MUON);
 
     int create_rc = 0;
     WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&gpu_m, &create_rc);
@@ -137,29 +155,56 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
         free(tokens);
         return -1;
     }
+
+    double worst_rel_loss = 0.0, worst_rel_gnorm = 0.0;
     WuBuGpuModelStepResult res;
     memset(&res, 0, sizeof(res));
-    int rc = wubu_gpu_trainer_step(tr, tokens, T, lr, 1.0, &ac, &res);
+    for (int s = 0; s < n_steps; s++) {
+        double cpu_loss = 0.0, cpu_gnorm = 0.0;
+        if (cpu_reference_step(&cpu_m, tokens, T, lr, 1.0, &ac, &mc,
+                               use_muon, &cpu_loss, &cpu_gnorm) != 0) {
+            fprintf(stderr, "[cuda-probe] %s CPU step %d failed\n", tag, s);
+            g_probe_fail++;
+            break;
+        }
+        int rc = wubu_gpu_trainer_step(tr, tokens, T, lr, 1.0, &ac, &res);
+        if (rc != 0) {
+            fprintf(stderr, "[cuda-probe] %s CUDA step %d failed rc=%d\n",
+                    tag, s, rc);
+            g_probe_fail++;
+            break;
+        }
+        double rel_loss = fabs(res.loss_before - cpu_loss) /
+                          (cpu_loss > 1.0 ? cpu_loss : 1.0);
+        double gdenom = cpu_gnorm > 1.0 ? cpu_gnorm : 1.0;
+        double rel_gnorm = fabs(res.grad_norm - cpu_gnorm) / gdenom;
+        if (rel_loss > worst_rel_loss) worst_rel_loss = rel_loss;
+        if (rel_gnorm > worst_rel_gnorm) worst_rel_gnorm = rel_gnorm;
+        printf("[cuda-probe] %s step=%d loss cpu=%.6f gpu=%.6f rel=%.3e "
+               "gnorm cpu=%.4f gpu=%.4f rel=%.3e\n",
+               tag, s, cpu_loss, res.loss_before, rel_loss,
+               cpu_gnorm, res.grad_norm, rel_gnorm);
+        PROBE_CHECK(isfinite(res.loss_before) && rel_loss < max_rel_loss,
+                    "feature loss diverges from CPU");
+        PROBE_CHECK(isfinite(res.grad_norm) && rel_gnorm < max_rel_gnorm,
+                    "feature gradient norm diverges from CPU");
+        PROBE_CHECK(res.finite, "feature CUDA step returned non-finite values");
+    }
     WuBuGpuTrainStats st;
     memset(&st, 0, sizeof(st));
     wubu_gpu_trainer_stats(tr, &st);
-    printf("[cuda-probe] %s muon=1 geglu=1 topk=%u softcap=%.1f "
-           "zl=%.5f attn_w=%u delta_r=%u on_device=%s device_bytes=%zu\n",
-           tag, (unsigned)cfg.ffn_topk, (double)cfg.logit_softcap,
+    printf("[cuda-probe] %s muon=%d geglu=%u topk=%u softcap=%.1f "
+           "zl=%.5f attn_w=%u delta_r=%u steps=%d worst_loss_rel=%.3e "
+           "worst_gnorm_rel=%.3e on_device=%s device_bytes=%zu\n",
+           tag, use_muon, (unsigned)(cfg.ffn_act == 2u),
+           (unsigned)cfg.ffn_topk, (double)cfg.logit_softcap,
            (double)cfg.z_loss, (unsigned)cfg.attn_window,
-           (unsigned)cfg.delta_rank, st.on_device ? "yes" : "no",
-           st.device_bytes);
-    PROBE_CHECK(rc == 0, "live-feature CUDA step failed");
-    PROBE_CHECK(st.on_device, "live-feature trainer did not run on device");
-    PROBE_CHECK(st.steps == 1u, "live-feature step count mismatch");
-    PROBE_CHECK(st.device_bytes > 0, "live-feature device residency missing");
-    PROBE_CHECK(res.finite, "live-feature CUDA step returned non-finite values");
-    double rel_loss = fabs(res.loss_before - cpu_loss) /
-                      (cpu_loss > 1.0 ? cpu_loss : 1.0);
-    printf("[cuda-probe] %s loss cpu=%.6f gpu=%.6f rel=%.3e\n",
-           tag, cpu_loss, res.loss_before, rel_loss);
-    PROBE_CHECK(isfinite(res.loss_before) && rel_loss < 5e-3,
-                "live-feature loss diverges from CPU");
+           (unsigned)cfg.delta_rank, n_steps, worst_rel_loss,
+           worst_rel_gnorm, st.on_device ? "yes" : "no", st.device_bytes);
+    PROBE_CHECK(st.on_device, "feature trainer did not run on device");
+    PROBE_CHECK(st.steps == (size_t)n_steps,
+                "feature step count mismatch");
+    PROBE_CHECK(st.device_bytes > 0, "feature device residency missing");
 
     if (wubu_gpu_trainer_sync(tr, &gpu_m) == 0) {
         double perr2 = 0.0, pref2 = 0.0;
@@ -170,10 +215,10 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
         }
         double prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
         printf("[cuda-probe] %s param_rel_l2=%.3e\n", tag, prel);
-        PROBE_CHECK(prel < 3e-2,
-                    "live-feature parameters diverge from CPU Muon step");
+        PROBE_CHECK(prel < max_param_rel,
+                    "feature parameters diverge from CPU step");
     } else {
-        PROBE_CHECK(0, "live-feature device->host sync failed");
+        PROBE_CHECK(0, "feature device->host sync failed");
     }
     wubu_gpu_trainer_destroy(tr);
     wubu_free(&cpu_m);
@@ -227,7 +272,11 @@ static void run_real_ckpt_bench(void)
     wubu_free(&m);
 }
 
-static int run_live_feature_probe(void)
+/* Small matched configuration shared by the per-feature parity ablations:
+ * 2 layers, d=32, 4 heads, ff=64, ctx=32. Every feature is off unless the
+ * case turns it on, so an ablation isolates exactly one feature's arithmetic
+ * and optimizer coverage. */
+static WuBuConfig probe_base_cfg(void)
 {
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
     cfg.n_layers = 2u;
@@ -235,25 +284,66 @@ static int run_live_feature_probe(void)
     cfg.n_heads = 4u;
     cfg.d_ff = 64u;
     cfg.ctx_len = 32u;
-    cfg.attn_window = 8u;
     cfg.attn_c_min = 1e-3f;
     cfg.attn_c_max = 4.0f;
     cfg.attn_tangent_beta = 0.25f;
     cfg.attn_nest_decay = 0.5f;
-    cfg.delta_mem = 1u;
-    cfg.delta_rank = 8u;
-    cfg.ffn_act = 2u;          /* GeGLU */
-    cfg.ffn_topk = 8u;         /* sparse top-k FFN */
-    cfg.logit_softcap = 30.0f;
-    cfg.z_loss = 1e-4f;
-    cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
     cfg.muon_lr = 0.02f;
     cfg.muon_beta = 0.95f;
     cfg.ns_steps = 5u;
     cfg.ns_a = 3.4445f;
     cfg.ns_b = -4.7750f;
     cfg.ns_c = 2.0315f;
-    return run_live_config_probe(&cfg, "live-features", 20261231ULL);
+    return cfg;
+}
+
+typedef struct {
+    const char *tag;
+    unsigned ffn_act;
+    unsigned ffn_topk;
+    unsigned attn_window;
+    unsigned delta_rank;    /* 0 keeps DeltaNet memory off */
+    int softcap_zl;
+    int use_muon;
+    double max_rel_loss;
+    double max_rel_gnorm;
+    double max_param_rel;
+} ProbeFeatureCase;
+
+/* Per-feature GPU/CPU parity ablations: baseline, then one feature at a time,
+ * then the combined live-checkpoint feature set. */
+static int run_feature_parity_suite(int n_steps)
+{
+    const ProbeFeatureCase cases[] = {
+        { "feature-base",   0u, 0u, 0u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
+        { "feature-geglu",  2u, 0u, 0u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
+        { "feature-topk",   0u, 8u, 0u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
+        { "feature-attn",   0u, 0u, 8u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
+        { "feature-delta",  0u, 0u, 0u, 8u, 0, 0, 5e-6, 5e-5, 5e-5 },
+        { "feature-muon",   0u, 0u, 0u, 0u, 0, 1, 5e-6, 5e-5, 5e-5 },
+        { "live-features",  2u, 8u, 8u, 8u, 1, 1, 5e-5, 1e-4, 1e-4 },
+    };
+    int rc = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const ProbeFeatureCase *c = &cases[i];
+        WuBuConfig cfg = probe_base_cfg();
+        cfg.ffn_act = c->ffn_act;
+        cfg.ffn_topk = c->ffn_topk;
+        cfg.attn_window = c->attn_window;
+        cfg.delta_mem = c->delta_rank > 0u ? 1u : 0u;
+        cfg.delta_rank = c->delta_rank;
+        if (c->softcap_zl) {
+            cfg.logit_softcap = 30.0f;
+            cfg.z_loss = 1e-4f;
+        }
+        cfg.opt_type = c->use_muon ? (uint32_t)WUBU_OPT_MUON
+                                   : (uint32_t)WUBU_OPT_ADAMW;
+        if (run_live_config_probe(&cfg, c->tag, 20261231ULL + i, n_steps,
+                                  c->max_rel_loss, c->max_rel_gnorm,
+                                  c->max_param_rel) != 0)
+            rc = -1;
+    }
+    return rc;
 }
 
 /* Exact geometry and flags of the live Hermes checkpoint (mine.wubu):
@@ -280,7 +370,8 @@ static int run_live_checkpoint_probe(void)
     cfg.ns_a = 3.4445f;
     cfg.ns_b = -4.7750f;
     cfg.ns_c = 2.0315f;
-    return run_live_config_probe(&cfg, "live-checkpoint", 20261232ULL);
+    return run_live_config_probe(&cfg, "live-checkpoint", 20261232ULL,
+                                 2, 5e-4, 1e-3, 1e-3);
 }
 
 int main(void)
@@ -466,7 +557,7 @@ int main(void)
     free(tokens);
     remove(ckpt);
 
-    if (run_live_feature_probe() != 0) g_probe_fail++;
+    if (run_feature_parity_suite(3) != 0) g_probe_fail++;
     if (run_live_checkpoint_probe() != 0) g_probe_fail++;
     run_real_ckpt_bench();
 

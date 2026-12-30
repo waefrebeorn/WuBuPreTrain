@@ -632,6 +632,78 @@ static void test_attention_grads(void)
     CHECK(worst2 < 1e-5);
 }
 
+/* Attention midpoint forward/backward: finite-difference check of the score
+ * path (dp) and the mixture weights (dw). A backward that drops dp (the CUDA
+ * row kernel used to pass NULL for dw) fails this check immediately. */
+static double attn_midpoint_loss(double c, const double *const *pts,
+                                 const double *w, int n, size_t d,
+                                 const double *dmP, double meps,
+                                 double bound)
+{
+    double out[16];
+    wubu_kmath_attn_midpoint_fwd(c, pts, w, n, out, d, meps, bound);
+    double l = 0.0;
+    for (size_t j = 0; j < d; j++) l += dmP[j] * out[j];
+    return l;
+}
+
+static void test_attn_midpoint_grads(void)
+{
+    enum { N = 4, DH = 8 };
+    const double c = 0.3;
+    const double meps = 1e-12, bound = 0.998;
+    unsigned int st = 8123u;
+    double pts_data[N][DH];
+    double w[N], dmP[DH];
+    const double *pts[N];
+    double dpts_data[N][DH];
+    double *dpts[N];
+    for (int i = 0; i < N; i++) {
+        for (size_t j = 0; j < DH; j++)
+            pts_data[i][j] = rng_signed(&st) * 0.2;
+        pts[i] = pts_data[i];
+        dpts[i] = dpts_data[i];
+        for (size_t j = 0; j < DH; j++) dpts_data[i][j] = 0.0;
+        w[i] = 0.2 + rng_unit(&st);
+    }
+    for (size_t j = 0; j < DH; j++) dmP[j] = rng_signed(&st);
+
+    double dw[N];
+    for (int i = 0; i < N; i++) dw[i] = 0.0;
+    double dc = 0.0;
+    wubu_kmath_attn_midpoint_bwd(c, pts, w, N, dmP, dpts, dw, &dc, DH, meps);
+
+    double worst = 0.0;
+    /* dw finite difference */
+    for (int i = 0; i < N; i++) {
+        double wp[N], wm[N];
+        for (int k = 0; k < N; k++) { wp[k] = w[k]; wm[k] = w[k]; }
+        const double h = 1e-6;
+        wp[i] += h;
+        wm[i] -= h;
+        double lp = attn_midpoint_loss(c, pts, wp, N, DH, dmP, meps, bound);
+        double lm = attn_midpoint_loss(c, pts, wm, N, DH, dmP, meps, bound);
+        double e = fabs((lp - lm) / (2.0 * h) - dw[i]);
+        if (e > worst) worst = e;
+    }
+    /* dpts finite difference on a few coordinates */
+    for (int i = 0; i < N; i++) {
+        for (size_t j = 0; j < DH; j += 3u) {
+            double save = pts_data[i][j];
+            const double h = 1e-6;
+            pts_data[i][j] = save + h;
+            double lp = attn_midpoint_loss(c, pts, w, N, DH, dmP, meps, bound);
+            pts_data[i][j] = save - h;
+            double lm = attn_midpoint_loss(c, pts, w, N, DH, dmP, meps, bound);
+            pts_data[i][j] = save;
+            double e = fabs((lp - lm) / (2.0 * h) - dpts_data[i][j]);
+            if (e > worst) worst = e;
+        }
+    }
+    printf("[parity] attn-midpoint-bwd  max_abs=%.3e\n", worst);
+    CHECK(worst < 1e-5);
+}
+
 static double delta_loss(const double *kr, const double *qr, const double *vv,
                          double za, double zb, const float *sp, double *o,
                          const double *dout, size_t R)
@@ -726,6 +798,7 @@ int main(void)
     test_topk_mask();
     test_attention_math();
     test_attention_grads();
+    test_attn_midpoint_grads();
     test_delta_grads();
 
     wubu_gpu_global_shutdown();
