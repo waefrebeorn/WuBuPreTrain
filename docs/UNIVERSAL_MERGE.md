@@ -1,0 +1,176 @@
+# Universal WuBu Merge — Nesting Shells, Not Averaging Weights
+
+A WuBu model is a **nesting of shells** (`H^{n_1}_{c_1,s_1} ⊃ H^{n_2}_{c_2,s_2} ⊃ ...`),
+one shell per transformer layer, each carrying its own Poincaré-ball curvature
+`c_l` and scale `s_l` with `c_l * s_l^2 = 1`. Merging two models means **nesting
+one model's shells inside the other's shells** — never averaging their weights.
+The unit of exchange is the `(shell, ball)` pair, so width and depth stop
+mattering.
+
+## 1. Grounding in the owner's sources
+
+- `wubu-nesting-gift/README.md`, `c11/test_wubu_nesting_isometry.c`,
+  `GAPS.md`, `lean/WuBuNestingGift.lean` — the `R ∘ T` inter-level transition
+  (pad, rescale by `sqrt(c_i/c_j)`, orthogonal rotation `R`) and its proven
+  invariants: strict ball closure `c*||x||^2 < 1`, conformal factor
+  `λ_c(x) = 2/(1 - c||x||^2)`, hyperbolic distance `d_c`, and the
+  scale-normalized distance `(1/s_i) d_{c_i}`.
+- `WuBuMath/include/wubu_nested_encoder.h`, `docs/theory/WuBu_Nesting.md`,
+  `lean/WubuProofs/NestedHyperbolicSpaces.lean` — nested hyperbolic levels with
+  learnable curvature/scale and tangent-space rotations.
+- `WuBuHIVE/README.md`, `WuBuHIVE/include` — Einstein-midpoint consensus on the
+  manifold and stable-address merging.
+- `wubu-register-stacking/README.md` — packed register arithmetic (the parameter
+  blocks are treated as registers and renamed by the same rotations).
+- `WuBuCore/README.md`, `JOINING.md` — structural joining; a merge is a join of
+  shells, not a blob concatenation.
+- This tree: `include/wubu_plato_key.h` (`c_i * s_i^2 = 1` golden invariant),
+  `include/wubu_plato_absorb.h` (`wubu_absorb_dist`, `wubu_absorb_cka`,
+  `wubu_absorb_log0/exp0`), `include/wubu_sphere_layers.h` (nested sphere
+  layers), `include/wubu_aether_sync.h` (donor absorption through the geodesic
+  manifold), `include/wubu_hive.h` (Einstein midpoint aggregation), and the
+  existing `--graft-mother-seed` / `--aether-sync` paths in `src/wubu_main.c`
+  and `src/wubu_aether_sync.c`.
+
+## 2. The WuBu nesting transition `R ∘ T`
+
+For a point `x ∈ B_{c_i}^{d_i}` and a target shell `(d_j, c_j)`:
+
+```
+T(x) = sqrt(c_i / c_j) · pad_or_truncate(x, d_j)
+R(y) = R · y,   R ∈ SO(d_j)
+```
+
+`src/wubu_nest_merge.c: wubu_nest_transition()` implements this. When
+`d_j >= d_i` (small into large) the scaled point is zero-padded and rotated.
+When `d_i > d_j` (large into small) the point is truncated after scaling — this
+is the inverse transition; the lost subspace is recovered through distillation
+during fine-tuning (`scripts/wubu_universal_merge.py` / `wubu_nest_bench.sh`).
+
+With `s_i = 1/sqrt(c_i)` the transition satisfies:
+
+- `c_j ||R T(x)||^2 = c_i ||x||^2` (strict ball closure)
+- `λ_{c_j}(R T(x)) = λ_{c_i}(x)` (conformal factor)
+- `(1/s_j) d_{c_j}(R T(x), R T(y)) = (1/s_i) d_{c_i}(x, y)` (scale-normalized geodesic isometry)
+- `c_i * s_i^2 = 1` on every shell
+
+Gate FA runs `wubu_nest_isometry_check()` across `d ∈ {4,8,16,32}` and
+`c ∈ {0.05, 0.25, 1.0, 2.5}`; see §7 for the measured errors.
+
+## 3. Shell signatures on shared anchor bytes
+
+Anchors come from **training text only** (`--nest-anchors`); validation text is
+never used as an anchor.
+
+For each model we capture the pre-FFN shell representation at every layer on the
+same anchor chunks (`wubu_probe_begin_ffn_capture`), then lift each row into its
+own shell ball `B_{c_l}^{D}` by normalizing to a bounded interior radius
+(`wubu_nest_merge.c: nest_capture_shells`, `nest_lift_row`). The lifted rows are
+the shell signature `A_l ∈ B_{c_l}^{D}` (one matrix per shell, same anchor rows
+for receiver and donor).
+
+## 4. Matching by geodesic CKA
+
+Donor shell `j` and receiver shell `i` are compared with the geodesic-RBF CKA of
+their anchor signatures:
+
+```
+k_c(x, y) = exp(-d_c(x, y)^2 / (2 σ^2))
+CKA(X, Y) = HSIC(K_X, K_Y) / sqrt(HSIC(K_X, K_X) HSIC(K_Y, K_Y))
+```
+
+using `wubu_absorb_cka(..., geodesic_gram=true)` from `wubu_plato_absorb.h`
+(`wubu_nest_geodesic_cka` in `src/wubu_nest_merge.c`). Because CKA works on the
+`n × n` Gram matrix, the comparison is **dimension-free**: donor and receiver
+shells of different width and curvature are matched by their relational
+structure on the shared anchors. `σ` is the median pairwise geodesic distance of
+the receiver shell.
+
+Every donor shell picks its best receiver shell. The threshold `--nest-match-cka`
+(default `0.60`) splits the decision:
+
+- `CKA < threshold` → **novel** donor shell, nested as a new shell with its own
+  curvature;
+- `CKA >= threshold` → **redundant** donor shell, fused with the matched
+  receiver shell by the gyrovector Einstein midpoint.
+
+## 5. Nesting policy (N donors, both directions)
+
+`src/wubu_nest_merge.c: wubu_nest_merge()`:
+
+1. Capture receiver and all `N` donor shell signatures.
+2. Match every donor shell to its best receiver shell by geodesic CKA.
+3. Order candidates: novel shells first (least CKA first), then redundant groups
+   (strongest match first). Redundant donor shells matching the same receiver
+   shell collapse into **one fused shell**.
+4. `wubu_grow_depth` appends the new shells (bounded by `WUBU_MODEL_MAX_LAYERS`).
+5. Each novel shell is transferred through `R ∘ T` tensor-by-tensor
+   (vectors scale+rotate, square matrices conjugate `R P W P^T R^T`, gate/up
+   consume `T^{-1}`, down/output emit `T`) and keeps its donor curvature.
+6. Each fused shell is the **coordinate-wise Einstein midpoint** of the receiver
+   shell and all redundant donor shells transferred into receiver coordinates
+   (`nest_fuse_blocks`): Lorentz lift `y_0 = (1+c||x||²)/(1-c||x||²)`,
+   `y_t = 2√c x/(1-c||x||²)`, weighted Lorentz mean, inverse map.
+7. All inserted shells carry their own curvature (`nest_set_layer_curvature`).
+8. **Function-preserving insert / gate:** the inserted shell's residual output
+   projections (`w_out`, `w_down`, `w_o`, `delta_wo`) are zeroed
+   (`nest_dormant_shell`). The shell is a **dormant, curvature-adaptive route**:
+   the receiver's logits are exactly unchanged at insert, and the shell's own
+   curvature and transition supply the route as training turns the zeroed
+   projections on. Gate FA measures the logits delta at insert.
+
+Merging works in both directions: small into large pads through `R ∘ T`; large
+into small uses the inverse transition (truncate) plus distillation.
+
+## 6. Saving, training and CLI
+
+The result is written with `wubu_save`, i.e. a normal `.wubu` checkpoint that
+reloads and trains on CPU or CUDA:
+
+```bash
+./wubu_fast --nest-into RECEIVER --nest-from DONOR [--nest-from DONOR2] \
+    --nest-anchors TRAIN.txt --save OUT.wubu \
+    [--nest-match-cka F] [--nest-max-anchors N] [--nest-dry-run]
+./wubu_fast --nest-merge-selftest
+
+python3 scripts/wubu_universal_merge.py --receiver R --donor D [--donor D2] \
+    --anchors TRAIN.txt [--val V] [--val V2] --out O [--gpu]
+```
+
+The wrapper reports receiver / donor / merged per-domain held-out BPC.
+`scripts/wubu_nest_bench.sh` is the full RTX 5050 experiment for the real pair
+(`wubu_gpu_base50k.wubu` + `mine.wubu` in WuBuHermes' live directory): it runs
+the nest merge, per-domain BPC on both validation corpora, a token-matched
+control (same tokens/seed fine-tune of receiver vs. nested checkpoint), and the
+efficiency Pareto comparison via `scripts/wubu_efficiency_pareto.py`.
+
+## 7. Gate FA (no loosening)
+
+`tests/test_wubu_nest_merge.c`, wired into `scripts/wubu_regression_eval.sh`
+(gate id `FA`) and the header manifest in `scripts/check_all_headers.sh`:
+
+| check | threshold |
+|---|---|
+| transition ball-closure error | `< 1e-9` |
+| conformal factor relative error | `< 1e-9` |
+| scale-normalized distance error | `< 1e-9` |
+| `c_i * s_i^2 = 1` error | `< 1e-9` |
+| geodesic-loss gradient vs finite difference | `< 1e-5` |
+| logits delta at insert | `<= 1e-4` |
+| new shells inserted | `>= 1` |
+| checkpoint save/load round-trip | exact params |
+
+## 8. Honest caveats
+
+- The merged shells start **dormant** (zero residual projections). This is the
+  function-preserving insert; the merged model only uses a new shell after
+  further training turns its projections on. It is not a zero-shot accuracy win.
+- Quality is only a claim after the token-matched control in
+  `scripts/wubu_nest_bench.sh` is run on the RTX 5050; this host does not run
+  long training, so no BPC win is claimed here.
+- Large-into-small merging truncates the donor shell's subspace; the inverse
+  transition plus distillation is the documented recovery path.
+- The Einstein midpoint fusion is applied coordinate-wise in the shell ball
+  after a fit into `B_c^1` per parameter tensor element; it is a gyrovector
+  fusion, not an average, but it is not a claim of an isometry on parameter
+  space.

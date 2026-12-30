@@ -2,6 +2,7 @@
 #include "wubu_model.h"
 #include "wubu_omni.h"
 #include "wubu_plato_key.h"
+#include "wubu_nest_merge.h"
 #include "wubu_kvfs.h"
 #include "wubu_kvfs_pager.h"
 #include "wubu_kv_recall.h"
@@ -3167,6 +3168,9 @@ static void print_usage(const char *prog)
     printf("  Graft:  %s --graft-mother-seed <shard.safetensors> [--graft-block-rows N]\n"
            "             [--graft-teacher-balls <balls.safetensors>] [--val <val.txt>]\n"
            "             [--graft-steps N] [--graft-bn2-max B] [--save <out.wubu>]\n", prog);
+    printf("  Nest:   %s --nest-into <receiver.wubu> --nest-from <donor.wubu> [--nest-from <donor2.wubu>]\n"
+           "             --nest-anchors <train.txt> [--nest-match-cka F] [--nest-max-anchors N]\n"
+           "             [--nest-dry-run] [--save <out.wubu>] | --nest-merge-selftest\n", prog);
 }
 
 /* ── Phase 11 Lane 3: live 1M-context paged-KV and 512K streaming output ── */
@@ -4333,6 +4337,114 @@ static int wubu_plumber_local_grad(const double *w, size_t dim, void *ctx,
     return 0;
 }
 
+static int run_nest_merge_mode(const char *into_path,
+                               const char *const *from_paths, size_t n_from,
+                               const char *anchors_path, const char *out_path,
+                               bool save_opt, double match_cka,
+                               uint64_t max_anchors, bool dry_run, uint64_t seed)
+{
+    if (!into_path || !from_paths || n_from == 0u || n_from > WUBU_NEST_MAX_DONORS ||
+        !anchors_path) {
+        fprintf(stderr, "ERROR: --nest-into, --nest-from and --nest-anchors are required\n");
+        return 1;
+    }
+    if (!dry_run && (!out_path || !out_path[0])) {
+        fprintf(stderr, "ERROR: --nest-into requires --save <out.wubu>\n");
+        return 1;
+    }
+
+    WuBuModel recv;
+    memset(&recv, 0, sizeof(recv));
+    if (wubu_load(&recv, into_path) != 0) {
+        fprintf(stderr, "ERROR: cannot load receiver checkpoint %s\n", into_path);
+        return 1;
+    }
+    WuBuModel don[WUBU_NEST_MAX_DONORS];
+    memset(don, 0, sizeof(don));
+    WuBuModel *donors[WUBU_NEST_MAX_DONORS];
+    size_t loaded = 0u;
+    for (size_t d = 0u; d < n_from; d++) {
+        if (wubu_load(&don[d], from_paths[d]) != 0) {
+            fprintf(stderr, "ERROR: cannot load donor checkpoint %s\n", from_paths[d]);
+            for (size_t k = 0u; k < loaded; k++) wubu_free(&don[k]);
+            wubu_free(&recv);
+            return 1;
+        }
+        donors[d] = &don[d];
+        loaded++;
+    }
+
+    size_t anchors_len = 0u;
+    uint8_t *anchors = read_entire_file(anchors_path, &anchors_len);
+    if (!anchors || anchors_len == 0u) {
+        fprintf(stderr, "ERROR: cannot read anchor text %s\n", anchors_path);
+        free(anchors);
+        for (size_t k = 0u; k < loaded; k++) wubu_free(&don[k]);
+        wubu_free(&recv);
+        return 1;
+    }
+
+    WuBuNestCfg ncfg;
+    wubu_nest_default_cfg(&ncfg);
+    if (match_cka > 0.0) ncfg.match_cka = match_cka;
+    if (max_anchors > 0u) ncfg.max_anchors = (size_t)max_anchors;
+    ncfg.dry_run = dry_run;
+    if (seed) ncfg.seed = seed;
+
+    printf("[WuBu NEST] into=%s (%uL, d=%u, params=%zu) donors=%zu anchors=%s bytes=%zu\n",
+           into_path, recv.cfg.n_layers, recv.cfg.d_model, recv.n_params,
+           n_from, anchors_path, anchors_len);
+    for (size_t d = 0u; d < n_from; d++) {
+        printf("[WuBu NEST] donor[%zu]=%s (%uL, d=%u, params=%zu)\n", d,
+               from_paths[d], donors[d]->cfg.n_layers, donors[d]->cfg.d_model,
+               donors[d]->n_params);
+    }
+
+    WuBuNestReport rep;
+    if (wubu_nest_merge(&recv, donors, n_from, anchors, anchors_len, &ncfg, &rep) != 0) {
+        fprintf(stderr, "ERROR: universal nest merge failed\n");
+        free(anchors);
+        for (size_t k = 0u; k < loaded; k++) wubu_free(&don[k]);
+        wubu_free(&recv);
+        return 1;
+    }
+
+    for (size_t d = 0u; d < n_from; d++) {
+        for (uint32_t j = 0u; j < rep.donor_layers[d]; j++) {
+            printf("[WuBu NEST] donor[%zu].shell[%u] best_recv=%u cka=%.4f %s\n",
+                   d, j, rep.best_receiver[d][j], rep.best_cka[d][j],
+                   rep.is_novel[d][j] ? "novel" : "redundant");
+        }
+    }
+    printf("[WuBu NEST] shells: layers %u -> %u | novel=%u fused=%u skipped=%u\n",
+           rep.receiver_layers, recv.cfg.n_layers,
+           rep.novel_shells, rep.fused_shells, rep.skipped_shells);
+    printf("[WuBu NEST] isometry: bn2=%.3e conf=%.3e dist=%.3e scale=%.3e ok=%d\n",
+           rep.isometry_bn2_err, rep.isometry_conf_err, rep.isometry_dist_err,
+           rep.isometry_scale_err, rep.isometry_ok ? 1 : 0);
+    printf("[WuBu NEST] insert: logits_delta=%.3e preserved=%d gradient_err=%.3e\n",
+           rep.logits_max_abs_delta, rep.function_preserved ? 1 : 0,
+           rep.gradient_max_abs_err);
+    printf("[WuBu NEST] efficiency: params %llu -> %llu | max_bn2 %.4f -> %.4f\n",
+           (unsigned long long)rep.params_before,
+           (unsigned long long)rep.params_after,
+           rep.max_bn2_before, rep.max_bn2_after);
+
+    int rc = 0;
+    if (!dry_run) {
+        if (wubu_save(&recv, out_path, save_opt) != 0) {
+            fprintf(stderr, "ERROR: failed to save nested checkpoint %s\n", out_path);
+            rc = 1;
+        } else {
+            printf("[WuBu NEST] saved %s\n", out_path);
+        }
+    }
+    free(anchors);
+    for (size_t k = 0u; k < loaded; k++) wubu_free(&don[k]);
+    wubu_free(&recv);
+    return rc;
+}
+
 static int run_aether_sync_mode(uint64_t seed)
 {
     const uint32_t dim = 8u;
@@ -5253,6 +5365,14 @@ int main(int argc, char **argv)
     double   graft_bn2_max = 0.0;
     double   graft_min_bpc_drop = -1.0;
     double   graft_alpha = -1.0;
+    const char *nest_into_path = NULL;
+    const char *nest_from_paths[WUBU_NEST_MAX_DONORS];
+    size_t   nest_from_count = 0u;
+    const char *nest_anchors_path = NULL;
+    double   nest_match_cka = 0.0;
+    uint64_t nest_max_anchors = 0u;
+    bool     nest_dry_run = false;
+    bool     nest_self_test = false;
     int    mtp_warmup_steps = 0;
     /* Wave 5B: KVFS + 1M context + 512K max-gen + Domain 01/02/05 CLI flags */
     const char *kvfs_dir = NULL;
@@ -5912,6 +6032,18 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--absorb-mother-seed") == 0 && i + 1 < argc) absorb_mother_seed_path = argv[++i];
         else if (strcmp(argv[i], "--absorb-row-offset") == 0 && i + 1 < argc) absorb_row_offset = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--graft-mother-seed") == 0 && i + 1 < argc) graft_mother_seed_path = argv[++i];
+        else if (strcmp(argv[i], "--nest-into") == 0 && i + 1 < argc) nest_into_path = argv[++i];
+        else if (strcmp(argv[i], "--nest-from") == 0 && i + 1 < argc) {
+            if (nest_from_count < WUBU_NEST_MAX_DONORS)
+                nest_from_paths[nest_from_count++] = argv[++i];
+            else
+                ++i;
+        }
+        else if (strcmp(argv[i], "--nest-anchors") == 0 && i + 1 < argc) nest_anchors_path = argv[++i];
+        else if (strcmp(argv[i], "--nest-match-cka") == 0 && i + 1 < argc) nest_match_cka = atof(argv[++i]);
+        else if (strcmp(argv[i], "--nest-max-anchors") == 0 && i + 1 < argc) nest_max_anchors = strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--nest-dry-run") == 0) nest_dry_run = true;
+        else if (strcmp(argv[i], "--nest-merge-selftest") == 0) nest_self_test = true;
         else if (strcmp(argv[i], "--graft-teacher-balls") == 0 && i + 1 < argc) graft_teacher_balls_path = argv[++i];
         else if (strcmp(argv[i], "--graft-block-rows") == 0 && i + 1 < argc) graft_block_rows = (uint64_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--graft-max-rows") == 0 && i + 1 < argc) graft_max_rows = (uint64_t)strtoull(argv[++i], NULL, 10);
@@ -8655,6 +8787,15 @@ int main(int argc, char **argv)
 
     if (plato_key_selftest) {
         return wubu_plato_key_selftest();
+    }
+    if (nest_self_test) {
+        return wubu_nest_merge_selftest();
+    }
+    if (nest_into_path) {
+        return run_nest_merge_mode(nest_into_path, nest_from_paths, nest_from_count,
+                                   nest_anchors_path, save_path, save_opt,
+                                   nest_match_cka, nest_max_anchors,
+                                   nest_dry_run, seed);
     }
 
     if (aether_sync_cli)     return run_aether_sync_mode(seed);
