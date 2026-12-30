@@ -514,6 +514,9 @@ int wubu_os_core_dump_child_apply(const WuBuOSCoreDumpCfg *cfg)
         if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
             return WUBU_OS_CORE_DUMP_EAPPLY;
         }
+        if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+            return WUBU_OS_CORE_DUMP_EVERIFY;
+        }
     }
 #endif
     return WUBU_OS_CORE_DUMP_OK;
@@ -536,6 +539,21 @@ static const char *artifact_dir_of(const WuBuOSCoreDumpEngine *engine)
 {
     if (engine->cfg.artifact_dir[0] != '\0') {
         return engine->cfg.artifact_dir;
+    }
+    return ".";
+}
+
+/* A relative core_pattern is resolved against the crashing process's cwd.
+ * When the caller gives spawn() a cwd and leaves artifact_dir empty, the
+ * effective artifact directory is that child cwd, not the parent's ".". */
+static const char *spawn_artifact_dir_of(const WuBuOSCoreDumpEngine *engine,
+                                         const char *cwd)
+{
+    if (engine->cfg.artifact_dir[0] != '\0') {
+        return engine->cfg.artifact_dir;
+    }
+    if (cwd && cwd[0] != '\0') {
+        return cwd;
     }
     return ".";
 }
@@ -564,12 +582,12 @@ static int baseline_push(WuBuOSCoreDumpEngine *engine, const char *name)
     return WUBU_OS_CORE_DUMP_OK;
 }
 
-int wubu_os_core_dump_snapshot_artifacts(WuBuOSCoreDumpEngine *engine)
+static int snapshot_artifacts_in_dir(WuBuOSCoreDumpEngine *engine,
+                                     const char *dir_path)
 {
-    if (!engine || !engine->ready) return WUBU_OS_CORE_DUMP_EINVAL;
     baseline_free(engine);
 
-    DIR *dir = opendir(artifact_dir_of(engine));
+    DIR *dir = opendir(dir_path);
     if (!dir) return WUBU_OS_CORE_DUMP_EIO;
     struct dirent *ent;
     int rc = WUBU_OS_CORE_DUMP_OK;
@@ -586,13 +604,19 @@ int wubu_os_core_dump_snapshot_artifacts(WuBuOSCoreDumpEngine *engine)
     return rc;
 }
 
-static int scan_new_artifacts(WuBuOSCoreDumpEngine *engine, char *found,
-                              size_t found_cap, uint32_t *count)
+int wubu_os_core_dump_snapshot_artifacts(WuBuOSCoreDumpEngine *engine)
+{
+    if (!engine || !engine->ready) return WUBU_OS_CORE_DUMP_EINVAL;
+    return snapshot_artifacts_in_dir(engine, artifact_dir_of(engine));
+}
+
+static int scan_new_artifacts(WuBuOSCoreDumpEngine *engine, const char *dir_path,
+                              char *found, size_t found_cap, uint32_t *count)
 {
     *count = 0u;
     if (found && found_cap > 0u) found[0] = '\0';
 
-    DIR *dir = opendir(artifact_dir_of(engine));
+    DIR *dir = opendir(dir_path);
     if (!dir) return WUBU_OS_CORE_DUMP_EIO;
     struct dirent *ent;
     int rc = WUBU_OS_CORE_DUMP_OK;
@@ -611,13 +635,13 @@ static int scan_new_artifacts(WuBuOSCoreDumpEngine *engine, char *found,
     return rc;
 }
 
-int wubu_os_core_dump_check_artifacts(WuBuOSCoreDumpEngine *engine,
-                                      WuBuOSCoreDumpDecision *out,
-                                      char *artifact_name,
-                                      size_t artifact_name_cap,
-                                      uint32_t *new_artifact_count)
+static int check_artifacts_in_dir(WuBuOSCoreDumpEngine *engine,
+                                  const char *dir_path,
+                                  WuBuOSCoreDumpDecision *out,
+                                  char *artifact_name,
+                                  size_t artifact_name_cap,
+                                  uint32_t *new_artifact_count)
 {
-    if (!engine || !engine->ready) return WUBU_OS_CORE_DUMP_EINVAL;
     if (artifact_name && artifact_name_cap > 0u) artifact_name[0] = '\0';
     if (new_artifact_count) *new_artifact_count = 0u;
 
@@ -631,7 +655,7 @@ int wubu_os_core_dump_check_artifacts(WuBuOSCoreDumpEngine *engine,
     char found[WUBU_OS_CORE_DUMP_NAME_MAX];
     found[0] = '\0';
     uint32_t count = 0u;
-    int rc = scan_new_artifacts(engine, found, sizeof(found), &count);
+    int rc = scan_new_artifacts(engine, dir_path, found, sizeof(found), &count);
     if (rc != WUBU_OS_CORE_DUMP_OK) {
         d.reason = WUBU_OS_CORE_DUMP_REASON_ARTIFACT_UNREADABLE;
         engine->stats.artifact_rejections++;
@@ -658,6 +682,18 @@ int wubu_os_core_dump_check_artifacts(WuBuOSCoreDumpEngine *engine,
     return WUBU_OS_CORE_DUMP_OK;
 }
 
+int wubu_os_core_dump_check_artifacts(WuBuOSCoreDumpEngine *engine,
+                                      WuBuOSCoreDumpDecision *out,
+                                      char *artifact_name,
+                                      size_t artifact_name_cap,
+                                      uint32_t *new_artifact_count)
+{
+    if (!engine || !engine->ready) return WUBU_OS_CORE_DUMP_EINVAL;
+    return check_artifacts_in_dir(engine, artifact_dir_of(engine), out,
+                                  artifact_name, artifact_name_cap,
+                                  new_artifact_count);
+}
+
 /* ==========================================================================
  * Spawn helper: launch check -> child hook -> execve -> artifact check
  * ========================================================================== */
@@ -677,7 +713,8 @@ int wubu_os_core_dump_spawn(WuBuOSCoreDumpEngine *engine,
     out->launch_rc = rc;
     if (rc != WUBU_OS_CORE_DUMP_OK) return rc;
 
-    rc = wubu_os_core_dump_snapshot_artifacts(engine);
+    const char *artifact_dir = spawn_artifact_dir_of(engine, cwd);
+    rc = snapshot_artifacts_in_dir(engine, artifact_dir);
     if (rc != WUBU_OS_CORE_DUMP_OK) return rc;
 
     pid_t pid = fork();
@@ -732,9 +769,9 @@ int wubu_os_core_dump_spawn(WuBuOSCoreDumpEngine *engine,
 
     WuBuOSCoreDumpDecision ad;
     uint32_t new_count = 0u;
-    rc = wubu_os_core_dump_check_artifacts(engine, &ad, out->artifact_name,
-                                           sizeof(out->artifact_name),
-                                           &new_count);
+    rc = check_artifacts_in_dir(engine, artifact_dir, &ad,
+                                out->artifact_name,
+                                sizeof(out->artifact_name), &new_count);
     out->artifact_rc = rc;
     out->new_artifact_count = new_count;
     if (out->core_dumped) {
