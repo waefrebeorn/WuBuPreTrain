@@ -7,8 +7,13 @@ bootstrap script. No credentials are read and no remote session is launched.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
+import signal
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +37,44 @@ from tests.test_gpu_cluster_tick_chaos import (
     _ClusterHarness,
     _encode_checkpoint,
 )
+
+WUBU_MAGIC = supervisor_mod.WUBU_MAGIC
+
+
+def _fixture_summarize(path, **_kwargs):
+    """Parse the JSON fake checkpoint used by the chaos harness."""
+    data = Path(path).read_bytes()
+    if not data.startswith(WUBU_MAGIC):
+        raise supervisor_mod.ckpt_mod.CheckpointError("invalid fixture magic")
+    payload = json.loads(data[len(WUBU_MAGIC) :].decode("utf-8"))
+    return {
+        "healthy": True,
+        "checksum_ok": True,
+        "step": int(payload.get("step", 0)),
+        "tokens_seen": int(payload.get("tokens", 0)),
+        "n_tensors": 1,
+        "total_elems": 1,
+        "tensors": [{"name": "w", "n_elems": 1}],
+        "geometry": dict(SCALE_PRESETS["base"]),
+    }
+
+
+_FIXTURE_PATCH: mock._patch | None = None
+
+
+def setUpModule() -> None:
+    global _FIXTURE_PATCH
+    _FIXTURE_PATCH = mock.patch.object(
+        supervisor_mod.ckpt_mod,
+        "summarize_checkpoint",
+        side_effect=_fixture_summarize,
+    )
+    _FIXTURE_PATCH.start()
+
+
+def tearDownModule() -> None:
+    if _FIXTURE_PATCH is not None:
+        _FIXTURE_PATCH.stop()
 
 
 class TickCliFlagTests(unittest.TestCase):
@@ -111,6 +154,56 @@ class SessionSizingTests(unittest.TestCase):
             self.assertEqual(harness.backend.lr_horizon, 500)
             self.assertGreater(harness.backend.max_seconds, 0.0)
             self.assertLessEqual(harness.backend.max_seconds, 120.0)
+
+    def test_session_steps_are_sized_from_session_minutes(self) -> None:
+        def relaunch_steps(minutes: float) -> tuple[int, float]:
+            with tempfile.TemporaryDirectory() as tmp:
+                harness = _ClusterHarness(Path(tmp))
+                supervisor = ClusterSupervisor(
+                    harness.root,
+                    harness.state_dir,
+                    backends=harness.backend,
+                    clock=harness.clock,
+                    config=harness.config,
+                    live=True,
+                    session_minutes=minutes,
+                )
+                supervisor.tick()
+                harness.advance(60.0)
+                session = next(
+                    iter(harness.providers["kaggle_dual_t4"].sessions.values())
+                )
+                harness.providers["kaggle_dual_t4"].complete(session.session_id)
+                supervisor.tick()
+                return harness.backend.steps, harness.backend.max_seconds
+
+        one_minute, max_one = relaunch_steps(1.0)
+        two_minutes, max_two = relaunch_steps(2.0)
+        # The fake provider trains at exactly 1 step/sec, so the measured
+        # rate turns the wall-time window minus margin into the step budget.
+        self.assertEqual(one_minute, 54)
+        self.assertEqual(two_minutes, 108)
+        self.assertAlmostEqual(max_one, 54.0, places=6)
+        self.assertAlmostEqual(max_two, 108.0, places=6)
+
+    def test_max_seconds_never_exceeds_short_session_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ClusterHarness(Path(tmp))
+            supervisor = ClusterSupervisor(
+                harness.root,
+                harness.state_dir,
+                backends=harness.backend,
+                clock=harness.clock,
+                config=harness.config,
+                live=True,
+                session_minutes=0.005,
+            )
+            report = supervisor.tick()
+            self.assertEqual(len(report["launched"]), 2)
+            for entry in report["launched"]:
+                window = entry["deadline_epoch"] - entry["started_at"]
+                self.assertAlmostEqual(window, 0.3, places=6)
+                self.assertLessEqual(harness.backend.max_seconds, window)
 
     def test_backend_bootstrap_argv_forwards_horizon_and_wall_cap(self) -> None:
         backend = FullSendSessionBackend(
@@ -255,9 +348,13 @@ class SeedAndExportTests(unittest.TestCase):
             def fake_summarize(path, **_kwargs):
                 data = Path(path).read_bytes()
                 return {
-                    "sha256": __import__("hashlib").sha256(data).hexdigest(),
+                    "sha256": hashlib.sha256(data).hexdigest(),
                     "step": 9,
                     "tokens_seen": 900,
+                    "n_tensors": 1,
+                    "total_elems": 1,
+                    "tensors": [{"name": "w", "n_elems": 1}],
+                    "geometry": dict(SCALE_PRESETS["base"]),
                 }
 
             supervisor = ClusterSupervisor(
@@ -337,6 +434,201 @@ class SeedAndExportTests(unittest.TestCase):
                 supervisor.checkpoint_store.latest_weights_bytes(), latest_bytes
             )
 
+    def test_seed_with_incompatible_geometry_is_not_adopted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            val = root / "data" / "wubu_val.txt"
+            val.parent.mkdir(parents=True)
+            val.write_text("validation bytes\n", encoding="utf-8")
+            (root / "wubu_fast").write_text("#!/bin/sh\n", encoding="utf-8")
+            harness = _ClusterHarness(root)
+            latest_bytes = _encode_checkpoint(5, 500, "latest")
+            seed_bytes = _encode_checkpoint(9, 900, "seed")
+            seed = root / "seed.wubu"
+            seed.write_bytes(seed_bytes)
+            store = ClusterCheckpointStore(
+                harness.state_dir / "cluster" / "checkpoints", clock=harness.clock
+            )
+            store.commit(
+                generation=1,
+                step=5,
+                token_offset=500,
+                epoch=0,
+                checkpoint_bytes=latest_bytes,
+                state={
+                    "weights_sha256": "",
+                    "optimizer_state": True,
+                    "rng_state": 0,
+                    "step": 5,
+                    "data_offsets": {"shard-0": 500},
+                },
+                now=0.0,
+            )
+
+            def fake_eval(_binary, checkpoint, _val, **_kwargs):
+                data = Path(checkpoint).read_bytes()
+                return {"bpc": 1.0 if b"seed" in data else 2.0, "tokens": 1024}
+
+            def fake_summarize(path, **_kwargs):
+                data = Path(path).read_bytes()
+                return {
+                    "step": 9 if b"seed" in data else 5,
+                    "tokens_seen": 900 if b"seed" in data else 500,
+                    "n_tensors": 1,
+                    "total_elems": 1,
+                    "tensors": [{"name": "w", "n_elems": 1}],
+                    "geometry": dict(
+                        SCALE_PRESETS["tiny"] if b"seed" in data else SCALE_PRESETS["base"]
+                    ),
+                }
+
+            supervisor = ClusterSupervisor(
+                root,
+                harness.state_dir,
+                backends=harness.backend,
+                clock=harness.clock,
+                config=harness.config,
+                live=False,
+                seed_ckpt=seed,
+            )
+            with mock.patch(
+                "tools.gpu_cluster.coordinator.run_eval", side_effect=fake_eval
+            ), mock.patch.object(
+                supervisor_mod.ckpt_mod,
+                "summarize_checkpoint",
+                side_effect=fake_summarize,
+            ):
+                report = supervisor.tick()
+            adoption = report["metrics"]["seed_adoption"]
+            self.assertFalse(adoption["adopted"])
+            self.assertEqual(adoption["reason"], "incompatible_geometry")
+            self.assertEqual(
+                supervisor.checkpoint_store.latest_weights_bytes(), latest_bytes
+            )
+
+    def test_seed_with_unknown_geometry_is_not_adopted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            val = root / "data" / "wubu_val.txt"
+            val.parent.mkdir(parents=True)
+            val.write_text("validation bytes\n", encoding="utf-8")
+            (root / "wubu_fast").write_text("#!/bin/sh\n", encoding="utf-8")
+            harness = _ClusterHarness(root)
+            latest_bytes = _encode_checkpoint(5, 500, "latest")
+            seed_bytes = _encode_checkpoint(9, 900, "seed")
+            seed = root / "seed.wubu"
+            seed.write_bytes(seed_bytes)
+            store = ClusterCheckpointStore(
+                harness.state_dir / "cluster" / "checkpoints", clock=harness.clock
+            )
+            store.commit(
+                generation=1,
+                step=5,
+                token_offset=500,
+                epoch=0,
+                checkpoint_bytes=latest_bytes,
+                state={
+                    "weights_sha256": "",
+                    "optimizer_state": True,
+                    "rng_state": 0,
+                    "step": 5,
+                    "data_offsets": {"shard-0": 500},
+                },
+                now=0.0,
+            )
+
+            def fake_eval(_binary, checkpoint, _val, **_kwargs):
+                data = Path(checkpoint).read_bytes()
+                return {"bpc": 1.0 if b"seed" in data else 2.0, "tokens": 1024}
+
+            def fake_summarize(path, **_kwargs):
+                data = Path(path).read_bytes()
+                geometry = (
+                    {"n_layers": 4} if b"seed" in data else dict(SCALE_PRESETS["base"])
+                )
+                return {
+                    "step": 9 if b"seed" in data else 5,
+                    "tokens_seen": 900 if b"seed" in data else 500,
+                    "geometry": geometry,
+                }
+
+            supervisor = ClusterSupervisor(
+                root,
+                harness.state_dir,
+                backends=harness.backend,
+                clock=harness.clock,
+                config=harness.config,
+                live=False,
+                seed_ckpt=seed,
+            )
+            with mock.patch(
+                "tools.gpu_cluster.coordinator.run_eval", side_effect=fake_eval
+            ), mock.patch.object(
+                supervisor_mod.ckpt_mod,
+                "summarize_checkpoint",
+                side_effect=fake_summarize,
+            ):
+                report = supervisor.tick()
+            adoption = report["metrics"]["seed_adoption"]
+            self.assertFalse(adoption["adopted"])
+            self.assertEqual(adoption["reason"], "unknown_geometry")
+            self.assertEqual(
+                supervisor.checkpoint_store.latest_weights_bytes(), latest_bytes
+            )
+
+
+class FailClosedCheckpointTests(unittest.TestCase):
+    def test_corrupt_seed_checkpoint_blocks_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed.wubu"
+            seed.write_bytes(b"not a wubu checkpoint")
+            harness = _ClusterHarness(root)
+            supervisor = ClusterSupervisor(
+                root,
+                harness.state_dir,
+                backends=harness.backend,
+                clock=harness.clock,
+                config=harness.config,
+                live=True,
+                seed_ckpt=seed,
+            )
+            report = supervisor.tick()
+            self.assertEqual(report["launched"], [])
+            reasons = {
+                node["provider"]: (node.get("launch") or {}).get("reason")
+                for node in report["nodes"]
+            }
+            self.assertEqual(set(reasons.values()), {"checkpoint_unreadable"})
+
+    def test_unknown_checkpoint_geometry_blocks_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed.wubu"
+            seed.write_bytes(_encode_checkpoint(3, 300, "seed"))
+            harness = _ClusterHarness(root)
+            supervisor = ClusterSupervisor(
+                root,
+                harness.state_dir,
+                backends=harness.backend,
+                clock=harness.clock,
+                config=harness.config,
+                live=True,
+                seed_ckpt=seed,
+            )
+            with mock.patch.object(
+                supervisor_mod.ckpt_mod,
+                "summarize_checkpoint",
+                return_value={"geometry": {"n_layers": 4}, "step": 3},
+            ):
+                report = supervisor.tick()
+            self.assertEqual(report["launched"], [])
+            reasons = {
+                node["provider"]: (node.get("launch") or {}).get("reason")
+                for node in report["nodes"]
+            }
+            self.assertEqual(set(reasons.values()), {"unknown_checkpoint_geometry"})
+
 
 class ScaleAndBootstrapTests(unittest.TestCase):
     def test_scale_is_derived_from_checkpoint_geometry(self) -> None:
@@ -345,18 +637,90 @@ class ScaleAndBootstrapTests(unittest.TestCase):
         self.assertIsNone(scale_from_geometry({"n_layers": 3, "d_model": 64}))
         self.assertIsNone(scale_from_geometry({}))
 
-    def test_remote_bootstrap_trains_on_gpu_backend_and_lr_horizon(self) -> None:
-        script = (
-            REPO_ROOT / "tools" / "gpu_full_send" / "remote_bootstrap.sh"
-        ).read_text(encoding="utf-8")
-        # Main training invocation must pass the detected GPU backend, not
-        # rely on --gpu-backend auto defaults.
-        main_start = script.index("--stream-stdin")
-        main_block = script[main_start : main_start + 600]
-        self.assertIn('--gpu-backend "$BACKEND"', main_block)
-        self.assertIn('--lr-horizon "$LR_HORIZON"', main_block)
-        self.assertIn("requested_backend = sys.argv[8:14]", script)
-        self.assertIn('"requested_backend": requested_backend', script)
+    def test_scale_from_geometry_rejects_partial_or_malformed_geometry(self) -> None:
+        full = dict(SCALE_PRESETS["base"])
+        self.assertIsNone(scale_from_geometry({"n_layers": 4}))
+        self.assertIsNone(scale_from_geometry({"d_model": 128}))
+        partial = {key: value for key, value in full.items() if key != "ctx_len"}
+        self.assertIsNone(scale_from_geometry(partial))
+        self.assertIsNone(scale_from_geometry(dict(full, n_heads=None)))
+        self.assertIsNone(scale_from_geometry(dict(full, d_model="not-an-int")))
+
+    def test_remote_bootstrap_fails_closed_when_device_training_stalls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / "bin"
+            bindir.mkdir()
+            argv_log = root / "argv.log"
+            for name, body in (
+                (
+                    "make",
+                    "#!/bin/sh\n"
+                    'for arg in "$@"; do case "$arg" in '
+                    "wubu_gpu|wubu_cuda|wubu_rocm) exit 1;; esac; done\n"
+                    "exit 0\n",
+                ),
+                ("nvidia-smi", "#!/bin/sh\nexit 0\n"),
+                ("nvcc", "#!/bin/sh\nexit 0\n"),
+            ):
+                target = bindir / name
+                target.write_text(body, encoding="utf-8")
+                target.chmod(
+                    target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+                )
+            wubu = root / "wubu_fast"
+            wubu.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{argv_log}"\n'
+                "echo 'tok/s BPC 12.3'\n"
+                "echo '[WuBu GPU] backend=cuda'\n"
+                'case "$*" in\n'
+                "  *--stream-stdin*) ;;\n"
+                "  *--train*) echo '[WuBu GPU TRAIN] backend=cuda on_device=yes' ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            wubu.chmod(wubu.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            stream_dir = root / "scripts"
+            stream_dir.mkdir()
+            (stream_dir / "stream_parquet.py").write_text(
+                "import sys\n", encoding="utf-8"
+            )
+            script = REPO_ROOT / "tools" / "gpu_full_send" / "remote_bootstrap.sh"
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}:{env.get('PATH', '/usr/bin:/bin')}"
+            env["WUBU_BUNDLE_ROOT"] = str(root)
+            env["WUBU_GPU_BACKEND"] = "cuda"
+            env["WUBU_SANITY_STEPS"] = "2"
+            env["WUBU_STREAM_RETRIES"] = "1"
+            env["WUBU_LOG_DIR"] = str(root / "logs")
+            env["WUBU_SAVE"] = str(root / "out.wubu")
+            output_path = root / "bootstrap.out"
+            with open(output_path, "wb") as handle:
+                proc = subprocess.Popen(
+                    ["bash", str(script), "--lr-horizon", "777", "--steps", "5"],
+                    env=env,
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    returncode = proc.wait(timeout=30)
+                finally:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            output = output_path.read_text(encoding="utf-8")
+            self.assertNotEqual(returncode, 0)
+            self.assertIn("training did not run on device", output)
+            argv_lines = argv_log.read_text(encoding="utf-8").splitlines()
+            stream_line = next(
+                line for line in argv_lines if "--stream-stdin" in line
+            )
+            self.assertIn("--gpu-backend cuda", stream_line)
+            self.assertIn("--lr-horizon 777", stream_line)
 
 
 if __name__ == "__main__":

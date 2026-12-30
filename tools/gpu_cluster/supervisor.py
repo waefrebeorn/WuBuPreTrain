@@ -99,24 +99,42 @@ SCALE_GEOMETRY_KEYS = ("n_layers", "d_model", "d_ff", "n_heads", "ctx_len")
 
 
 def scale_from_geometry(geometry: Mapping[str, Any]) -> str | None:
-    """Return the scale preset whose geometry matches the checkpoint."""
+    """Return the scale preset matching the full checkpoint geometry.
+
+    A partial or malformed geometry is never treated as a preset match: the
+    caller must fail closed rather than launch an unknown architecture.
+    """
     if not geometry:
         return None
-    present = []
+    parsed: dict[str, int] = {}
     for key in SCALE_GEOMETRY_KEYS:
-        if key in geometry and geometry[key] is not None:
-            try:
-                present.append((key, int(geometry[key])))
-            except (TypeError, ValueError):
-                continue
-    if not present:
-        return None
+        if key not in geometry or geometry[key] is None:
+            return None
+        try:
+            parsed[key] = int(geometry[key])
+        except (TypeError, ValueError):
+            return None
     matches: list[str] = []
     for name, preset in SCALE_PRESETS.items():
-        if all(preset[key] == value for key, value in present):
+        if all(preset[key] == parsed[key] for key in SCALE_GEOMETRY_KEYS):
             matches.append(name)
     if len(matches) == 1:
         return matches[0]
+    return None
+
+
+def seed_geometry_reason(
+    seed_summary: Mapping[str, Any], latest_summary: Mapping[str, Any]
+) -> str | None:
+    """Reject a seed whose architecture is unknown or differs from latest."""
+    seed_scale = scale_from_geometry(dict(seed_summary.get("geometry") or {}))
+    latest_scale = scale_from_geometry(dict(latest_summary.get("geometry") or {}))
+    if seed_scale is None or latest_scale is None:
+        return "unknown_geometry"
+    if seed_scale != latest_scale:
+        return "incompatible_geometry"
+    if ckpt_mod.geometry_mismatches(dict(latest_summary), dict(seed_summary)):
+        return "incompatible_geometry"
     return None
 
 
@@ -910,26 +928,45 @@ class ClusterSupervisor:
             self._save_training_state()
         return horizon
 
-    def _scale_for_bytes(self, checkpoint_bytes: bytes | None) -> str | None:
+    def _scale_for_bytes(
+        self, checkpoint_bytes: bytes | None
+    ) -> tuple[str | None, dict[str, Any] | None, str | None]:
+        """Return ``(scale, summary, error_reason)`` for a checkpoint payload.
+
+        Unreadable checkpoints and geometries outside the known presets fail
+        closed (``error_reason`` set) instead of silently falling back.
+        """
         if not checkpoint_bytes:
-            return None
+            return None, None, None
         digest = hashlib.sha256(checkpoint_bytes).hexdigest()
         cache = self._training_state.setdefault("scale_by_sha", {})
         cached = cache.get(digest)
         if isinstance(cached, str) and cached:
-            return cached
+            return cached, None, None
         try:
             with tempfile.TemporaryDirectory(prefix="wubu_scale_probe_") as tmp:
                 probe = Path(tmp) / "probe.wubu"
                 probe.write_bytes(checkpoint_bytes)
                 summary = ckpt_mod.summarize_checkpoint(probe)
-        except Exception:  # noqa: BLE001 - non-wubu fixture bytes keep configured scale
-            return None
+        except Exception:  # noqa: BLE001 - fail closed on corrupt checkpoints
+            return None, None, "checkpoint_unreadable"
         scale = scale_from_geometry(summary.get("geometry") or {})
-        if scale is not None:
-            cache[digest] = scale
-            self._save_training_state()
-        return scale
+        if scale is None:
+            return None, summary, "unknown_checkpoint_geometry"
+        cache[digest] = scale
+        self._save_training_state()
+        return scale, summary, None
+
+    def _session_steps(self, max_seconds: float, horizon_remaining: int) -> int:
+        """Size a session's step count from ``--session-minutes`` and the measured rate."""
+        remaining = max(1, int(horizon_remaining))
+        if self.session_minutes is None or max_seconds <= 0.0:
+            return remaining
+        rate = float(self._training_state.get("steps_per_second") or 0.0)
+        if not math.isfinite(rate) or rate <= 0.0:
+            return remaining
+        budgeted = max(1, int(math.floor(max_seconds * rate)))
+        return min(remaining, budgeted)
 
     def _configure_backend(
         self,
@@ -1031,9 +1068,29 @@ class ClusterSupervisor:
                 latest_path = Path(tmp) / "latest.wubu"
                 seed_path.write_bytes(seed_bytes)
                 latest_path.write_bytes(latest_bytes)
+                try:
+                    seed_summary = ckpt_mod.summarize_checkpoint(seed_path)
+                    latest_summary = ckpt_mod.summarize_checkpoint(latest_path)
+                except Exception as exc:  # noqa: BLE001 - fail closed
+                    return {
+                        "adopted": False,
+                        "reason": f"checkpoint_unreadable:{type(exc).__name__}",
+                    }
+                geometry_reason = seed_geometry_reason(seed_summary, latest_summary)
+                if geometry_reason is not None:
+                    decision = {
+                        "adopted": False,
+                        "seed_sha256": seed_sha,
+                        "latest_sha256": latest_sha,
+                        "val_sha256": val_sha,
+                        "at": float(now),
+                        "reason": geometry_reason,
+                    }
+                    decisions[key] = decision
+                    self._save_training_state()
+                    return decision
                 seed_eval = run_eval(binary, seed_path, val_path)
                 latest_eval = run_eval(binary, latest_path, val_path)
-                seed_summary = ckpt_mod.summarize_checkpoint(seed_path)
         except Exception as exc:  # noqa: BLE001 - evaluation must never kill the tick
             return {"adopted": False, "reason": f"eval_failed:{type(exc).__name__}"}
         seed_bpc = float(seed_eval.get("bpc", float("nan")))
@@ -1451,6 +1508,13 @@ class ClusterSupervisor:
         self.coordinator.relaunch.on_provider_success(node.provider, now=now)
 
         step = int(sitrep.get("step", handle.step))
+        elapsed = max(0.0, now - handle.started_at)
+        step_delta = max(0, step - int(handle.step))
+        if elapsed > 1e-6 and step_delta > 0:
+            rate = step_delta / elapsed
+            if math.isfinite(rate) and rate > 0.0:
+                self._training_state["steps_per_second"] = rate
+                self._save_training_state()
         token_offset = int(
             sitrep.get("tokens_seen", sitrep.get("token_offset", handle.token_offset))
         )
@@ -1624,35 +1688,31 @@ class ClusterSupervisor:
         window = max(0.0, float(window))
         if self.session_minutes is not None:
             margin = min(180.0, window * 0.1)
-            max_seconds = max(1.0, window - margin)
+            max_seconds = max(0.0, window - margin)
         else:
             max_seconds = 0.0
         horizon = self._lr_horizon()
-        session_steps = max(1, horizon - int(self.coordinator.step))
+        session_steps = self._session_steps(max_seconds, max(1, horizon - int(self.coordinator.step)))
         resume_bytes = self.checkpoint_store.latest_weights_bytes()
         if resume_bytes is None and self.seed_ckpt is not None and self.seed_ckpt.is_file():
             try:
                 resume_bytes = self.seed_ckpt.read_bytes()
             except OSError:
                 resume_bytes = None
-        derived_scale = self._scale_for_bytes(resume_bytes)
+        derived_scale, resume_summary, scale_error = self._scale_for_bytes(resume_bytes)
+        if scale_error is not None:
+            # A real checkpoint must be readable and map to a known preset;
+            # refuse to launch a mismatched architecture and burn GPU quota.
+            return {
+                "launched": False,
+                "reason": scale_error,
+                "geometry": (resume_summary or {}).get("geometry") or {},
+            }
         scale = derived_scale if derived_scale is not None else self.scale
-        if derived_scale is None and resume_bytes is not None:
-            # A real checkpoint must map to a known preset; refuse to launch a
-            # mismatched architecture and burn GPU quota on a fresh model.
-            try:
-                with tempfile.TemporaryDirectory(prefix="wubu_scale_check_") as tmp:
-                    probe = Path(tmp) / "probe.wubu"
-                    probe.write_bytes(resume_bytes)
-                    geometry = ckpt_mod.summarize_checkpoint(probe).get("geometry") or {}
-            except Exception:  # noqa: BLE001 - fixture bytes are not real checkpoints
-                geometry = {}
-            if geometry:
-                return {
-                    "launched": False,
-                    "reason": "unknown_checkpoint_geometry",
-                    "geometry": geometry,
-                }
+        latest = self.checkpoint_store.latest()
+        resume_step = int(latest.step) if latest is not None else 0
+        if resume_summary:
+            resume_step = max(resume_step, int(resume_summary.get("step") or 0))
         self._configure_backend(
             steps=session_steps,
             lr_horizon=horizon,
@@ -1673,6 +1733,7 @@ class ClusterSupervisor:
             account=node.account,
             status="launching",
             last_heartbeat=now,
+            step=resume_step,
         )
         try:
             self.coordinator.record_session_start(node.provider, now=now)
