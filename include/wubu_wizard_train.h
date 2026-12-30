@@ -19,6 +19,9 @@
 #include "wubu_model.h"
 #include "wubu_wizard_shard.h"
 
+/* Length of a lowercase SHA-256 hex digest (without the NUL terminator). */
+#define WUBU_WIZARD_DIGEST_HEX_CHARS 64u
+
 typedef struct {
     /* Inputs / outputs. All optional except teacher_path for a wizard run. */
     const char *teacher_path;    /* safetensors teacher shard */
@@ -79,6 +82,10 @@ typedef struct {
     double   bn2_guard_margin;   /* guard stays this far below max_bn2 */
     double   max_kl;
     double   roundtrip_max_err;
+
+    /* Provenance receipt (optional; NULL/empty disables the feature). */
+    const char *trace_head;      /* verified trace head, SHA-256 hex (64 chars) */
+    const char *receipt_path;    /* deterministic JSON receipt output path */
 } WuBuWizardTrainConfig;
 
 typedef struct {
@@ -114,6 +121,19 @@ typedef struct {
     bool     roundtrip_exact;
     bool     byte_exact_reload;
 
+    /* Provenance receipt: exact input digests, config digest and output digest.
+     * All digests are lowercase hex. A zero digest means the input was
+     * synthetic or absent and is flagged explicitly below. */
+    char     train_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char     val_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char     teacher_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char     warm_start_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char     checkpoint_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char     config_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char     trace_head[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    bool     train_synthetic;
+    bool     val_synthetic;
+
     /* 0 when every hard gate passed; negative code otherwise. */
     int      status;
 } WuBuWizardTrainReport;
@@ -146,5 +166,31 @@ int  wubu_wizard_train_absorb(WuBuModel *student,
  * gate passes and the distilled checkpoint reloads byte-exactly. */
 int  wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
                            WuBuWizardTrainReport *report);
+
+/* SHA-256 hex digest helpers (lowercase hex, 64 chars + NUL). */
+int  wubu_wizard_sha256_bytes(const uint8_t *data, size_t len,
+                              char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u]);
+int  wubu_wizard_sha256_file(const char *path,
+                             char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u]);
+
+/* Canonical SHA-256 over every resolved numeric config field and the seed. */
+int  wubu_wizard_config_sha256(const WuBuWizardTrainConfig *cfg,
+                               char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u]);
+
+/* Write a deterministic JSON training receipt (schema "wubu_wizard_train").
+ * Fixed key order, no wall-clock timestamps, no locale-dependent formatting.
+ * Refuses to write unless the report status is 0. */
+int  wubu_wizard_train_write_receipt(const WuBuWizardTrainConfig *cfg,
+                                     const WuBuWizardTrainReport *report,
+                                     const char *path);
+
+/* Fail-closed offline receipt verification. Recomputes every digest from the
+ * files named by cfg (train_path, val_path, teacher_path, warm_start_path,
+ * save_path) and rejects any missing file, malformed receipt, non-finite
+ * value, digest mismatch or trace-head disagreement. Never trains. */
+int  wubu_wizard_train_verify_receipt(const char *receipt_path,
+                                      const WuBuWizardTrainConfig *cfg,
+                                      const char *expect_train_sha256,
+                                      const char *expect_checkpoint_sha256);
 
 #endif /* WUBU_WIZARD_TRAIN_H */

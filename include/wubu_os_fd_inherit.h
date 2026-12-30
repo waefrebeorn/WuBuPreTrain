@@ -190,7 +190,13 @@ int  wubu_os_fd_inherit_enforce_process(WuBuOSFdInheritEngine *engine,
 
 /* Fork, enforce the plan in the child, and execve(path, argv, envp).  The
  * child starts with only the pass-list descriptors; the launch fails closed
- * with ELEAK when any forbidden descriptor would remain open. */
+ * with ELEAK when any forbidden descriptor would remain open.
+ *
+ * spawn() is asynchronous: on success it returns OK as soon as execve() has
+ * closed the CLOEXEC status channel and does NOT wait for the child to exit.
+ * The caller owns *out_pid and must reap it; *out_status is 0.  On a
+ * fail-closed error the aborted child is reaped before returning, *out_pid is
+ * the reaped pid and *out_status holds its wait status. */
 int  wubu_os_fd_inherit_spawn(WuBuOSFdInheritEngine *engine,
                               const WuBuOSFdInheritPlan *plan,
                               const char *path, char *const argv[],

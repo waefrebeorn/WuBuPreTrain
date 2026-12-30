@@ -154,6 +154,25 @@ Contract fixtures exercised by `tests/test_wubu_os_taint_log.c`:
 This is a contract-level CLI hook; the module is not yet composed into the
 live agent enforcement path, and its gate numbers remain deterministic
 synthetic-fixture measurements.
+
+**Phase 21 Lane 32 composition (persistent shell effect boundary):** the gate
+is now called on the real command-execution boundary of
+`wubu_os_shell_session_run()` via
+`wubu_os_shell_session_attach_taint(session, WuBuOSTaintLog *log, const char *task_id)`.
+After the lexical policy and `wubu_os_exec_allow` checks and before
+`shell_exec_command()` the shell builds the typed effect (canonical command
+bytes, resolved cwd, configured interpreter, task id; bounded by
+`WuBuOSTaintLogCfg`), calls `wubu_os_taint_gate()`, and on deny journals
+`deny_taint`, increments `WuBuOSShellStats.taint_denied`, returns
+`WUBU_OS_SHELL_ETAINT` and never launches the interpreter. A review covering
+the exact serialized arguments (built with
+`wubu_os_shell_serialize_taint_args()`) allows the same command. Measured on
+this lane: tainted command denied `rc=-8` with
+`taint_checked=1 taint_denied=1 allowed=0` and no artifact; after review the
+same command ran (`rc=0`, `taint_checked=2 taint_denied=1 allowed=1`). The
+`wubuos --shell-cmd` CLI path stays unattached, so its behavior is unchanged.
+This is userspace composition, not kernel enforcement.
+
 This lane is disjoint from `src/wubu_os_main.c`, so it ships as a library plus
 contract gate. The merge train should:
 
@@ -175,9 +194,12 @@ contract gate. The merge train should:
 
 ## Honest Caveats
 
-* **Not yet wired into the live CLI** (`src/wubu_os_main.c` is owned by the
-  merge train). The measured numbers come from the dedicated contract test,
-  not from a live agent session.
+* **Not yet wired into the live `wubuos --shell-cmd` CLI**
+  (`src/wubu_os_main.c` is owned by the merge train). The shell session API is
+  composed via `wubu_os_shell_session_attach_taint()`, but the CLI does not
+  attach it; the measured gate numbers come from the dedicated contract tests
+  and the library-level before/after reproduction, not from a live agent
+  session.
 * **Taint bytes are in-memory only.** Effect decisions and reviews are durable
   in the chain, but registered taint buffers must be re-established after a
   restart by the fetched-content lane; only the review registry and decision

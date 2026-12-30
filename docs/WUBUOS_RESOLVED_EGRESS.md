@@ -59,7 +59,11 @@ Header: `include/wubu_os_resolved_egress.h` — implementation:
   (or `cfg.resolver` supplies them). Every candidate is parsed, normalized and
   classified. If any candidate is blocked, the whole destination fails closed
   and no pin is issued. On success the accepted address set is pinned and
-  registered under a deterministic `pin_id`.
+  registered under a deterministic `pin_id`. A resolver that reports more than
+  `WUBU_OS_RESOLVED_EGRESS_MAX_ADDRS` candidates fails closed with
+  `WUBU_OS_RESOLVED_EGRESS_REASON_TOO_MANY_ADDRESSES` instead of silently
+  truncating the answer (a truncated answer could hide a blocked address in
+  the dropped tail).
 - `wubu_os_resolved_egress_connect(re, pin, connect, decision)` is the
   connect-time gate. It re-validates the pin against the issued-pin registry,
   then requires the dialed address to be byte-identical to one of the pinned
@@ -90,11 +94,29 @@ default config blocks every class below. There is no compiled-in bypass and no
 | CGNAT | `100.64.0.0/10` | — |
 | Multicast | `224.0.0.0/4` | `ff00::/8` |
 | Broadcast | `255.255.255.255` | — |
+| Reserved | `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `240.0.0.0/4` | `2001::/23`, `2001:db8::/32`, `3fff::/20`, `100::/64`, `2002::/16`, `64:ff9b:1::/48` |
 
-IPv4-mapped (`::ffff:127.0.0.1`), IPv4-compatible (`::127.0.0.1`) and NAT64
-(`64:ff9b::169.254.169.254`) IPv6 forms are normalized to their embedded IPv4
-form before classification and comparison, so an alternate coat cannot slip
-past the loopback/private check or fail to match a pinned IPv4 address.
+`WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED` covers the IANA special-purpose
+ranges that are not globally routable unicast, plus the deprecated IPv6
+transition prefixes. The state of the art for SSRF guards is an allowlist
+(only globally routable unicast passes), not an enumerated deny-list: the
+2026 symfony and toolhive advisories
+([GHSA-38cx-cq6f-5755](https://github.com/symfony/symfony/security/advisories/GHSA-38cx-cq6f-5755),
+[GHSA-7pf9-83c6-cx2w](https://github.com/stacklok/toolhive/security/advisories/GHSA-7pf9-83c6-cx2w))
+both exploit guards that omitted transition addresses to reach loopback,
+RFC1918 and the metadata endpoint.
+
+IPv4-mapped (`::ffff:127.0.0.1`), IPv4-compatible (`::127.0.0.1`),
+IPv4-translated (`::ffff:0:127.0.0.1`) and NAT64 (`64:ff9b::169.254.169.254`)
+IPv6 forms are normalized to their embedded IPv4 form before classification
+and comparison. The embedders that stay IPv6 are classified by their payload:
+6to4 (`2002::/16`) extracts the IPv4 in bits 16–47 and ORs that class into the
+mask, and local-use NAT64 (`64:ff9b:1::/48`) extracts the low 32 bits; Teredo
+(`2001::/32`) is blocked wholesale because its embedded client address is
+obfuscated. All of these also carry `CLASS_RESERVED`, so they fail closed by
+default yet remain unblockable via `blocked_classes` when a caller
+deliberately wants them (a 6to4 address embedding loopback stays denied even
+then, because the embedded `LOOPBACK` bit is still set).
 
 ## Deterministic decision trace
 
@@ -142,6 +164,32 @@ accept, a rebound accept, a non-100% contract rate, nondeterminism, a zero
 trace digest, no denied resolutions, non-finite metrics, a failing verdict,
 a malformed metric and a wrong schema).
 
+`tests/test_wubu_os_resolved_egress_hardening.c` is the numeric regression for
+the IPv6 transition and non-global allowlist weakness (measured before the
+fix: `18/18` planted addresses accepted; after: `0`). `make
+eval-wubuos-resolved-egress-hardening` runs it.
+
+Measured results (`seed = 42`, default thresholds, 2026-12-28):
+
+| Metric | Before | After | Bar |
+|---|---|---|---|
+| transition/special addresses accepted | `18/18` | `0/21` | `== 0` |
+| `transition_cases` / `transition_accepted` | — | `8` / `0` | `== 0` |
+| `special_cases` / `special_accepted` | — | `13` / `0` | `== 0` |
+| `resolver_overflow_accepts` | `1` | `0` | `== 0` |
+| `positive_controls_allowed` | `2` | `2` | `== 2` |
+| hardening suite checks / failures | — | `99` / `0` | `0` failures |
+
+The hardening suite pins: 6to4 embedding loopback/private/metadata (mask
+contains the embedded class plus `RESERVED`), Teredo blocked wholesale,
+local-use NAT64 embedding loopback/metadata, IPv4-translated loopback,
+`240.0.0.0/4`, benchmarking, TEST-NET-1/2/3, IETF `192.0.0.0/24`, deprecated
+6to4 relay, `2001::/23`, `2001:db8::/32`, `3fff::/20`, `100::/64`; global
+IPv4/IPv6 stay allowed; unblocking `CLASS_RESERVED` via `blocked_classes`
+allows a benign reserved address while 6to4 loopback stays denied; an
+overflowing resolver fails closed with `TOO_MANY_ADDRESSES` and an exact-max
+resolver still passes.
+
 ## Merge-train wiring
 
 No live CLI hook was added in this lane to stay disjoint from
@@ -170,14 +218,18 @@ should keep the name check and the address check as two sequential gates:
   proxies or `NO_PROXY`-style client bypasses. AgentVisor records the same
   `NO_PROXY` client-side bypass caveat, and the merge train must ensure a
   redirect or proxy hop is re-checked.
-- The classifier distinguishes link-local and private ranges but does not
-  block every IANA special-purpose range (for example TEST-NET or benchmarking
-  ranges); callers can add those with
-  `wubu_os_resolved_egress_add_block_cidr()`.
+- The default classifier is an allowlist-correct set of the IANA
+  special-purpose ranges plus the IPv6 transition embedders (see the class
+  table); it is not derived from the live IANA registries, so new allocations
+  must be added here or by callers with
+  `wubu_os_resolved_egress_add_block_cidr()`. The well-known NAT64 prefix is
+  normalized (its embedded IPv4 is classified), while 6to4 and local-use NAT64
+  stay IPv6 and inherit the embedded IPv4 class; Teredo is blocked wholesale
+  because its client address is XOR-obfuscated.
 - `wubu_os_resolved_egress_system_resolve()` uses `getaddrinfo()` and returns
   whatever the local resolver reports; it has no timeout or DNSSEC validation.
   A caller that needs either should supply its own resolver callback.
 - The full strict regression suite was intentionally not run in this lane; it
   belongs to the single merge train. This lane ran the build, the header
-  isolation gate, its own contract + sanitizer suites and the targeted
-  resolved-egress gate.
+  isolation gate, its own contract + hardening + sanitizer suites and the
+  targeted resolved-egress gates.

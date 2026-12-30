@@ -1514,7 +1514,12 @@ static int mesh_spec_emit_bonus(const double *bonus_probs, uint32_t bonus_vocab,
     return 1;
 }
 
+/* Per-tree child index scratch limit; larger trees fall back to the heap. */
+#define WUBU_MESH_SPEC_SCRATCH_NODES 256u
+
 static int mesh_spec_verify_root(const WuBuMeshSpecTree *tree, uint32_t root,
+                                 const uint32_t *child_begin,
+                                 const uint32_t *child_list,
                                  WuBuMeshRng *rng, double eps,
                                  const double *bonus_probs, uint32_t bonus_vocab,
                                  uint32_t *out_tokens, uint32_t out_cap,
@@ -1527,22 +1532,21 @@ static int mesh_spec_verify_root(const WuBuMeshSpecTree *tree, uint32_t root,
     for (;;) {
         if (*out_emitted >= out_cap) break;
         if (++hops > hop_limit) return -1; /* cyclic / malformed causal chain */
-        uint32_t n_children = 0u;
-        double qsum = 0.0;
-        double psum = 0.0;
-        for (uint32_t i = 0u; i < tree->count; i++) {
-            const WuBuMeshSpecNode *n = &tree->nodes[i];
-            if (n->parent != current) continue;
-            if (n->depth != tree->nodes[current].depth + 1u) return -1;
-            n_children++;
-            qsum += n->draft_prob;
-            psum += n->target_prob;
-            if (!mesh_finite(qsum) || !mesh_finite(psum)) return -1;
-        }
+        uint32_t c_begin = child_begin[current];
+        uint32_t c_end = child_begin[current + 1u];
+        uint32_t n_children = c_end - c_begin;
         if (n_children == 0u) {
             mesh_spec_emit_bonus(bonus_probs, bonus_vocab, rng, out_tokens,
                                  out_cap, out_emitted, stats);
             break;
+        }
+        double qsum = 0.0;
+        double psum = 0.0;
+        for (uint32_t ci = c_begin; ci < c_end; ci++) {
+            const WuBuMeshSpecNode *n = &tree->nodes[child_list[ci]];
+            qsum += n->draft_prob;
+            psum += n->target_prob;
+            if (!mesh_finite(qsum) || !mesh_finite(psum)) return -1;
         }
         if (qsum <= eps) {
             /* Zero-probability draft tail: mask-aware fallback. */
@@ -1556,9 +1560,8 @@ static int mesh_spec_verify_root(const WuBuMeshSpecTree *tree, uint32_t root,
         if (p_other < 0.0) p_other = 0.0;
         double s_accept = 0.0;
         double resid_total = p_other;
-        for (uint32_t i = 0u; i < tree->count; i++) {
-            const WuBuMeshSpecNode *n = &tree->nodes[i];
-            if (n->parent != current) continue;
+        for (uint32_t ci = c_begin; ci < c_end; ci++) {
+            const WuBuMeshSpecNode *n = &tree->nodes[child_list[ci]];
             double qn = n->draft_prob / qsum;
             double p = n->target_prob;
             s_accept += (p < qn) ? p : qn;
@@ -1575,9 +1578,9 @@ static int mesh_spec_verify_root(const WuBuMeshSpecTree *tree, uint32_t root,
             double acc = 0.0;
             uint32_t chosen = UINT32_MAX;
             uint32_t last_pos = UINT32_MAX;
-            for (uint32_t i = 0u; i < tree->count; i++) {
+            for (uint32_t ci = c_begin; ci < c_end; ci++) {
+                uint32_t i = child_list[ci];
                 const WuBuMeshSpecNode *n = &tree->nodes[i];
-                if (n->parent != current) continue;
                 double qn = n->draft_prob / qsum;
                 double p = n->target_prob;
                 double w = (p < qn) ? p : qn;
@@ -1598,9 +1601,9 @@ static int mesh_spec_verify_root(const WuBuMeshSpecTree *tree, uint32_t root,
             double r = wubu_mesh_rng_uniform(rng) * resid_total;
             double acc = 0.0;
             uint32_t chosen = UINT32_MAX;
-            for (uint32_t i = 0u; i < tree->count; i++) {
+            for (uint32_t ci = c_begin; ci < c_end; ci++) {
+                uint32_t i = child_list[ci];
                 const WuBuMeshSpecNode *n = &tree->nodes[i];
-                if (n->parent != current) continue;
                 double qn = n->draft_prob / qsum;
                 double p = n->target_prob;
                 double w = (p > qn) ? (p - qn) : 0.0;
@@ -1640,19 +1643,57 @@ int wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
     }
     if (tree->count == 0u) return -1;
 
-    /* Causal-mask and stale-snapshot validation in one pass. Nodes above the
-     * configured depth bound or with a broken parent link are rejected. */
+    /* Child adjacency (CSR) scratch. Verification per hop then touches only
+     * the children of the current node, so a fixed tree costs O(nodes) to
+     * index plus O(branch * emitted) to verify instead of an O(nodes) rescan
+     * at every hop. Children stay in ascending node-index order, matching the
+     * sequential RNG draw order exactly. */
+    uint32_t stack_scratch[WUBU_MESH_SPEC_SCRATCH_NODES * 3u + 1u];
+    uint32_t *scratch_heap = NULL;
+    uint32_t *base = stack_scratch;
+    if (tree->count > WUBU_MESH_SPEC_SCRATCH_NODES) {
+        scratch_heap = (uint32_t *)malloc(((size_t)tree->count * 3u + 1u) *
+                                          sizeof(uint32_t));
+        if (!scratch_heap) return -1;
+        base = scratch_heap;
+    }
+    uint32_t *child_begin = base;
+    uint32_t *child_cursor = base + (tree->count + 1u);
+    uint32_t *child_list = child_cursor + tree->count;
+    memset(child_begin, 0, (size_t)(tree->count + 1u) * sizeof(uint32_t));
+
+    /* Causal-mask and stale-snapshot validation in one pass. The same pass
+     * accumulates per-parent child counts for the adjacency index. Nodes above
+     * the configured depth bound or with a broken parent link are rejected. */
     for (uint32_t i = 0u; i < tree->count; i++) {
         const WuBuMeshSpecNode *n = &tree->nodes[i];
         if (!mesh_finite(n->draft_prob) || !mesh_finite(n->target_prob) ||
-            n->draft_prob < 0.0 || n->target_prob < 0.0) return -1;
-        if (n->depth > tree->depth) return -1;
-        if (n->parent == UINT32_MAX) {
-            if (n->depth != 0u) return -1;
-        } else {
-            if (n->parent >= tree->count || n->parent >= i) return -1;
-            if (tree->nodes[n->parent].depth + 1u != n->depth) return -1;
+            n->draft_prob < 0.0 || n->target_prob < 0.0 ||
+            n->depth > tree->depth) {
+            free(scratch_heap);
+            return -1;
         }
+        if (n->parent == UINT32_MAX) {
+            if (n->depth != 0u) {
+                free(scratch_heap);
+                return -1;
+            }
+        } else {
+            if (n->parent >= tree->count || n->parent >= i ||
+                tree->nodes[n->parent].depth + 1u != n->depth) {
+                free(scratch_heap);
+                return -1;
+            }
+            child_begin[n->parent + 1u]++;
+        }
+    }
+    for (uint32_t i = 0u; i < tree->count; i++) {
+        child_begin[i + 1u] += child_begin[i];
+    }
+    memcpy(child_cursor, child_begin, (size_t)tree->count * sizeof(uint32_t));
+    for (uint32_t i = 0u; i < tree->count; i++) {
+        uint32_t p = tree->nodes[i].parent;
+        if (p != UINT32_MAX) child_list[child_cursor[p]++] = i;
     }
 
     uint32_t emitted = 0u;
@@ -1663,19 +1704,32 @@ int wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
         for (uint32_t i = 0u; i < tree->count; i++) {
             if (tree->nodes[i].parent != UINT32_MAX) continue;
             n_roots++;
-            int rc = mesh_spec_verify_root(tree, i, rng, eps, bonus_probs,
-                                           bonus_vocab, out_tokens, out_cap,
-                                           &emitted, stats);
-            if (rc != 0) return rc;
+            int rc = mesh_spec_verify_root(tree, i, child_begin, child_list,
+                                           rng, eps, bonus_probs, bonus_vocab,
+                                           out_tokens, out_cap, &emitted, stats);
+            if (rc != 0) {
+                free(scratch_heap);
+                return rc;
+            }
         }
-        if (n_roots == 0u) return -1;
+        if (n_roots == 0u) {
+            free(scratch_heap);
+            return -1;
+        }
     } else {
-        if (root >= tree->count) return -1;
-        int rc = mesh_spec_verify_root(tree, root, rng, eps, bonus_probs,
-                                       bonus_vocab, out_tokens, out_cap,
-                                       &emitted, stats);
-        if (rc != 0) return rc;
+        if (root >= tree->count) {
+            free(scratch_heap);
+            return -1;
+        }
+        int rc = mesh_spec_verify_root(tree, root, child_begin, child_list,
+                                       rng, eps, bonus_probs, bonus_vocab,
+                                       out_tokens, out_cap, &emitted, stats);
+        if (rc != 0) {
+            free(scratch_heap);
+            return rc;
+        }
     }
+    free(scratch_heap);
 
     *out_len = emitted;
     stats->rounds++;

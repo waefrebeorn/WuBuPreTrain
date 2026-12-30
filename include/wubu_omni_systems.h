@@ -388,6 +388,8 @@ int wubu_sys_swarm_schedule(const WuBuSwarmCfg *cfg,
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * OMNI-115: fused tangent lift + 3D TMRoPE + Poincare exp_0
+ * TMRoPE sections use contiguous rotary frequency slices over the full
+ * half-dimension (standard M-RoPE layout, no per-axis reset to index 0).
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 typedef struct {

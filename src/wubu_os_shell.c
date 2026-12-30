@@ -235,6 +235,54 @@ int wubu_os_shell_session_attach_proc_group(WuBuOSShellSession *session,
     return WUBU_OS_SHELL_OK;
 }
 
+int wubu_os_shell_session_attach_taint(WuBuOSShellSession *session,
+                                       WuBuOSTaintLog *log,
+                                       const char *task_id)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    if (!log) {
+        session->taint_log = NULL;
+        memset(session->taint_task_id, 0, sizeof(session->taint_task_id));
+        return WUBU_OS_SHELL_OK;
+    }
+    if (!log->ready || !task_id || task_id[0] == '\0') {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    if (strlen(task_id) >= sizeof(session->taint_task_id)) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    session->taint_log = log;
+    memset(session->taint_task_id, 0, sizeof(session->taint_task_id));
+    snprintf(session->taint_task_id, sizeof(session->taint_task_id), "%s",
+             task_id);
+    return WUBU_OS_SHELL_OK;
+}
+
+int wubu_os_shell_session_attach_approval(WuBuOSShellSession *session,
+                                          WuBuOSApprovalEngine *engine,
+                                          const WuBuOSShellApprovalConfig *cfg)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    if (!engine) {
+        session->approval_engine = NULL;
+        memset(&session->approval_cfg, 0, sizeof(session->approval_cfg));
+        return WUBU_OS_SHELL_OK;
+    }
+    if (!cfg || !engine->ready || cfg->effect_kind == 0u ||
+        !cfg->classify || !cfg->lookup) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    if (!memchr(cfg->approver, '\0', WUBU_OS_APPROVAL_NAME_MAX)) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    if (cfg->require_approver && cfg->approver[0] == '\0') {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    session->approval_engine = engine;
+    session->approval_cfg = *cfg;
+    return WUBU_OS_SHELL_OK;
+}
+
 int wubu_os_shell_session_cancel(WuBuOSShellSession *session)
 {
     if (!session) return WUBU_OS_SHELL_EINVAL;
@@ -264,6 +312,10 @@ int wubu_os_shell_session_close(WuBuOSShellSession *session)
     session->landlock_domain = NULL;
     session->proc_group = NULL;
     session->proc_group_task_id = 0u;
+    session->taint_log = NULL;
+    memset(session->taint_task_id, 0, sizeof(session->taint_task_id));
+    session->approval_engine = NULL;
+    memset(&session->approval_cfg, 0, sizeof(session->approval_cfg));
     session->exec_path_ready = false;
     session->ready = false;
     return WUBU_OS_SHELL_OK;

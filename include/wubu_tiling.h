@@ -4,6 +4,8 @@
  * Aligned with waefrebeorn/WuBuTiling:
  *   - Tile-grid traversal order (Row-Major vs Quadtree Z-Order / Morton) as a first-class knob.
  *   - Tile walk OUTSIDE, k-slice loop INSIDE so C_tile stays cache-resident.
+ *   - max_scratch_bytes bounds the allocated A/B panel scratch; the C tile is
+ *     bounded separately by a cache-derived cap and is not charged as scratch.
  *   - Strict working-set byte budget enforcement via WuBuNamedBudget.
  *   - Memory-budgeted micro-batching / activation checkpointing sizing helper.
  */

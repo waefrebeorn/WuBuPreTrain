@@ -76,7 +76,16 @@ if `bpc_after - bpc_before > --scale-max-bpc-delta`.
 Optimizer state (`opt_m`, `opt_v`, `opt_muon`, EMA) is transferred through the
 same layout-aware tensor mapping on surviving parameters, and self-describing
 `.wubu` checkpoints reload with exact logits parity after both growth and
-shrink.
+shrink. Newly created blocks (a nested shell, added FFN rows/columns) start
+with zero moments and an EMA shadow equal to their fresh parameters. Blocks
+whose parameters are rewritten by a morphism (the ridge-refit FFN `w_down`, or
+the residual projections absorbed into a surviving shell on merge) drop their
+stale moments and re-sync their EMA shadow to the new weights, so the next
+evaluation cannot read a zeroed or mismatched shadow. This is pinned by
+`tests/test_physics_scale_state.c` (33 checks): before the fix, `nest_ball`
+zeroed the EMA shadow and Muon buffer (embedding EMA L1 `522.57 → 0`, Muon
+`2048.64 → 0`) and EMA-evaluated BPC jumped `3.8956 → 8.0000`; after the fix
+EMA-evaluated BPC is unchanged (`3.8956 → 3.8956`) across grow and shrink.
 
 ## Global-Attention Ball-LoRA
 

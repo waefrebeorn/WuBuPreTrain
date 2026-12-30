@@ -24,6 +24,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "wubu_os_approval_bind.h"
+#include "wubu_os_taint_log.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,6 +61,11 @@ typedef enum {
 #define WUBU_OS_SHELL_EFULL      (-5)
 #define WUBU_OS_SHELL_ESTATE     (-6)
 #define WUBU_OS_SHELL_EINVAL     (-7)
+#define WUBU_OS_SHELL_ETAINT     (-8)
+#define WUBU_OS_SHELL_EAPPROVAL  (-9)
+
+/* Operation tag recorded for a shell effect in the taint log. */
+#define WUBU_OS_SHELL_TAINT_EFFECT_KIND 0x5348u
 
 typedef struct {
     char     sandbox_root[WUBU_OS_SHELL_PATH_MAX]; /* canonical command root */
@@ -119,6 +127,10 @@ typedef struct {
     uint64_t allowed;
     uint64_t denied;
     uint64_t exec_denied;
+    uint64_t taint_checked;
+    uint64_t taint_denied;
+    uint64_t approval_checked;
+    uint64_t approval_denied;
     uint64_t sandbox_escapes;
     uint64_t timeouts;
     uint64_t cancellations;
@@ -144,6 +156,39 @@ typedef struct {
     bool     corruption_detected;
     char     cwd_rel[WUBU_OS_SHELL_PATH_MAX];
 } WuBuOSShellReplayReport;
+
+/* Caller-supplied irreversible-effect classifier.  Returns true when the
+ * resolved command must clear the approval gate before execution. */
+typedef bool (*WuBuOSShellIrreversibleFn)(void *ctx,
+                                          const char *command,
+                                          const char *cwd_abs,
+                                          const char *interpreter);
+
+/* Caller-supplied approval source.  Given the exact effect descriptor the
+ * shell is about to execute, supply the candidate approval record and the
+ * trusted-clock tick used for its validity window.  Return 0 when a candidate
+ * exists (it may still be rejected by the engine); non-zero means missing. */
+typedef int (*WuBuOSShellApprovalLookupFn)(void *ctx,
+                                           const WuBuOSApprovalEffect *effect,
+                                           WuBuOSApproval *out_approval,
+                                           uint64_t *out_now);
+
+/* Caller-supplied approval policy for the shell boundary.  Every identity,
+ * policy digest, validity window and classification predicate lives here;
+ * nothing is compiled into the manager. */
+typedef struct {
+    uint32_t effect_kind;       /* caller-defined operation tag (non-zero)    */
+    uint32_t target_kind;       /* caller-defined target tag                  */
+    uint64_t max_validity_window; /* 0 = defer to the approval engine config  */
+    bool     require_approver;  /* require approval.approver == approver      */
+    char     approver[WUBU_OS_APPROVAL_NAME_MAX];
+    bool     require_policy_digest;
+    uint8_t  policy_digest[WUBU_OS_APPROVAL_SHA256_BYTES];
+    WuBuOSShellIrreversibleFn classify;
+    void    *classify_ctx;
+    WuBuOSShellApprovalLookupFn lookup;
+    void    *lookup_ctx;
+} WuBuOSShellApprovalConfig;
 
 void wubu_os_shell_default_config(WuBuOSShellConfig *cfg);
 int  wubu_os_shell_validate_config(const WuBuOSShellConfig *cfg);
@@ -174,6 +219,41 @@ int  wubu_os_shell_session_attach_landlock(WuBuOSShellSession *session,
 int  wubu_os_shell_session_attach_proc_group(WuBuOSShellSession *session,
                                              WuBuOSProcGroup *group,
                                              uint64_t task_id);
+/* Attach (or clear with NULL) a caller-owned pre-effect taint gate for
+ * `task_id`.  When attached, every command effect is gated before launch and
+ * a denial records `deny_taint`, increments `taint_denied` and returns
+ * WUBU_OS_SHELL_ETAINT.  The log and task id are caller-owned. */
+int  wubu_os_shell_session_attach_taint(WuBuOSShellSession *session,
+                                        WuBuOSTaintLog *log,
+                                        const char *task_id);
+/* Attach (or clear with NULL engine) a caller-owned effect-bound approval
+ * gate.  The classification predicate, approver identity, policy digest and
+ * validity window are supplied in `cfg`.  A denial records `deny_approval`,
+ * increments `approval_denied` and returns WUBU_OS_SHELL_EAPPROVAL.  The
+ * engine and cfg contents are copied; nothing is destroyed on close. */
+int  wubu_os_shell_session_attach_approval(WuBuOSShellSession *session,
+                                           WuBuOSApprovalEngine *engine,
+                                           const WuBuOSShellApprovalConfig *cfg);
+/* Build the exact approval effect descriptor for `command` in this session.
+ * Exposed so an approver can issue an approval bound to the same digest the
+ * shell will check immediately before execution.  `effect_id` is derived from
+ * the canonical effect content, so identical commands produce the same
+ * descriptor on every invocation. */
+int  wubu_os_shell_build_effect(const WuBuOSShellSession *session,
+                                const WuBuOSShellApprovalConfig *cfg,
+                                const char *command,
+                                WuBuOSApprovalEffect *out);
+/* Format the effect id the taint gate will use for the next command. */
+int  wubu_os_shell_next_effect_id(const WuBuOSShellSession *session,
+                                  char *buf, size_t cap);
+/* Serialize the canonical typed arguments for a shell taint effect.  Returns
+ * WUBU_OS_SHELL_OK and writes the byte count to *out_len; when `buf` is NULL
+ * or too small, writes the required size and returns WUBU_OS_SHELL_EFULL.
+ * Exposed so an operator can review exactly the bytes the shell gate checks. */
+int  wubu_os_shell_serialize_taint_args(const WuBuOSShellSession *session,
+                                        const char *command,
+                                        void *buf, size_t cap,
+                                        size_t *out_len);
 int  wubu_os_shell_session_cancel(WuBuOSShellSession *session);
 int  wubu_os_shell_session_close(WuBuOSShellSession *session);
 void wubu_os_shell_session_destroy(WuBuOSShellSession *session);

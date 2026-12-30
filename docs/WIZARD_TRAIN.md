@@ -231,6 +231,164 @@ documented losses in
 [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md)
 remain `CONFIRMED_WEAKNESS`.
 
+## Training Receipt (Phase 21 Lane 33)
+
+`wubu_wizard_train` now emits a deterministic SHA-256 receipt that binds a
+wizard training run to the exact bytes it consumed and produced. The receipt
+records the `base_bpc -> absorbed_bpc -> student_bpc` chain added by Lane 27.
+
+### Report fields
+
+`WuBuWizardTrainReport` (and therefore `write_report_json()`) now carries:
+
+| Field | Meaning |
+| --- | --- |
+| `train_sha256` / `val_sha256` | SHA-256 of the exact `--train` / `--val` bytes read; all-zero when the corpus is synthesized (`train_synthetic` / `val_synthetic` = `true`) |
+| `teacher_sha256` | SHA-256 of the `--teacher` safetensors shard file |
+| `warm_start_sha256` | SHA-256 of the `--warm-start` checkpoint; all-zero when absent |
+| `checkpoint_sha256` | SHA-256 of the `--save` checkpoint bytes actually written |
+| `config_sha256` | SHA-256 over the canonical serialization of every resolved numeric config field plus `seed` |
+| `trace_head` | lowercase hex verified trace head carried from `--trace-head` (empty when none) |
+| `train_synthetic` / `val_synthetic` | `true` when the corpus was synthesized rather than read from a file |
+
+All existing numeric report fields and gate decisions are unchanged; the new
+fields are appended to the report JSON and the no-receipt path emits identical
+numeric values (measured below).
+
+### Receipt schema
+
+`--receipt PATH` writes one deterministic JSON line (fixed key order, no
+timestamps, no locale-dependent formatting):
+
+```json
+{"schema":"wubu_wizard_train","status":0,"seed":42,"control_bpc":0,"base_bpc":0,"absorb_bpc_gain":0,"absorbed_bpc":0,"student_bpc":0,"bpc_gain":0,"retention_bpc_gain":0,"train_synthetic":false,"val_synthetic":false,"train_sha256":"...","val_sha256":"...","teacher_sha256":"...","warm_start_sha256":"...","checkpoint_sha256":"...","config_sha256":"...","trace_head":"..."}
+```
+
+A receipt is only written for a passing run (`status = 0`).
+
+### CLI flags
+
+| Flag | Config key | Meaning |
+| --- | --- | --- |
+| `--receipt PATH` | `receipt` | write the deterministic receipt after a passing run |
+| `--trace-head HEX` | `trace_head` | verified trace head (64 hex chars, stored lowercase) |
+| `--verify-receipt PATH` | — | offline verification mode; never trains |
+| `--expect-train-sha256 HEX` | — | pin the expected training corpus digest while verifying |
+| `--expect-checkpoint-sha256 HEX` | — | pin the expected checkpoint digest while verifying |
+
+Verification reuses the training flags (`--teacher`, `--train`, `--val`,
+`--warm-start`, `--save`, plus the numeric config/CLI fields) so the verifier
+can recompute every digest from the files on disk and reconstruct
+`config_sha256`.
+
+### Verification contract (fail closed)
+
+`--verify-receipt` recomputes every digest from the files on disk and exits 0
+printing `MATCH <receipt>` only when all of the following hold:
+
+- the receipt parses strictly (flat object, exact required keys, no duplicates,
+  no trailing comma, unknown keys rejected, every number finite);
+- `schema == "wubu_wizard_train"` and `status == 0`;
+- `seed` equals the verifying config seed and the synthetic flags match the
+  provided `--train` / `--val` paths;
+- the chain identities hold (`absorb_bpc_gain = base_bpc - absorbed_bpc`,
+  `retention_bpc_gain = absorbed_bpc - student_bpc`,
+  `bpc_gain = control_bpc - student_bpc`);
+- `train_sha256`, `val_sha256`, `teacher_sha256`, `warm_start_sha256`,
+  `checkpoint_sha256` and `config_sha256` equal the digests recomputed from the
+  files on disk (including `--save`);
+- if `--trace-head` is supplied, it must equal the receipt's `trace_head`;
+- if `--expect-train-sha256` / `--expect-checkpoint-sha256` are supplied, they
+  must equal the receipt's digests.
+
+Any mismatch, missing file, malformed receipt or non-finite value prints
+`RECEIPT MISMATCH` and exits non-zero. Verification never trains.
+
+The merge train fixed one-shot CLI propagation of `--trace-head`: the flag is
+now forwarded both to trace ingestion and to the training config, so the report
+and receipt carry the pinned head instead of an empty value. Gate X rejects a
+report whose `trace_head` disagrees with the requested pin, and its self-test
+locks that regression with a planted empty-head fixture.
+
+### Before / after measurement
+
+Reproduction (tiny geometry, seed 42, deterministic known-byte corpora):
+
+```sh
+W=/tmp/l33_repro
+mkdir -p "$W"
+python3 - <<'PY'
+data = ("wubu ball curve tangent loop plato key distill student teacher "
+        "shard manifold geodesic token batch seed\n" * 12)[:1024]
+open("/tmp/l33_repro/train.txt", "w").write(data)
+open("/tmp/l33_repro/val.txt", "w").write(data[::-1][:512])
+PY
+./wubu_wizard_train --make-teacher "$W/teacher.safetensors" --teacher-dtype f32 \
+    --seed 42 --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64
+./wubu_wizard_train --teacher "$W/teacher.safetensors" \
+    --train "$W/train.txt" --val "$W/val.txt" \
+    --save "$W/student.wubu" --report "$W/report.json" \
+    --steps 200 --seed 42 --curvature 0.5 \
+    --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64 \
+    --batch 2 --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001 \
+    --min-bpc-gain 0.05 --bn2-max 0.80 --max-kl 100 --roundtrip-max-err 1e-6
+```
+
+| | Before (`cba4939`) | After |
+| --- | --- | --- |
+| report digests | none | `train_sha256=54da5865…b2d615`, `val_sha256=8c4664e1…8155017`, `teacher_sha256=4daadd27…5fa9eec`, `checkpoint_sha256=eddade72…13073e`, `config_sha256=c2c86a96…b486b1f` |
+| `trace_head` | absent | carried from `--trace-head` (lowercase) |
+| `control_bpc` | `8.23117123` | `8.23117123` (unchanged) |
+| `base_bpc` | `8.23117123` | `8.23117123` (unchanged) |
+| `absorbed_bpc` | `8.15963518` | `8.15963518` (unchanged) |
+| `student_bpc` | `4.71760166` | `4.71760166` (unchanged) |
+| `bpc_gain` | `3.51356957` | `3.51356957` (unchanged) |
+| `absorb_bpc_gain` | `0.0715360454` | `0.0715360454` (unchanged) |
+| `retention_bpc_gain` | `3.44203352` | `3.44203352` (unchanged) |
+| checkpoint provenance | `created_unix` only | checkpoint bytes hashed into report + receipt |
+
+The digests were cross-checked with Python `hashlib.sha256` over the same
+files (`train.txt`, `val.txt`, `teacher.safetensors`, `student.wubu`). The
+checkpoint digest is specific to the saved artifact (the checkpoint still
+records `created_unix`), so a re-run produces a different `checkpoint_sha256`;
+the receipt binds the exact bytes of the checkpoint that was written.
+
+Add `--receipt "$W/receipt.json" --trace-head <64-hex>` to the train command and
+verify offline:
+
+```sh
+TRACE_HEAD=8493d501c96f69ddaed48681c499fb59ae5f4ef071d21e9853d70d391d223f02
+./wubu_wizard_train ... --receipt "$W/receipt.json" --trace-head "$TRACE_HEAD"
+./wubu_wizard_train --verify-receipt "$W/receipt.json" \
+    --teacher "$W/teacher.safetensors" --train "$W/train.txt" \
+    --val "$W/val.txt" --save "$W/student.wubu" \
+    --trace-head "$TRACE_HEAD" ...same numeric flags...
+# MATCH /tmp/l33_repro/receipt.json   (exit 0)
+```
+
+Planted mismatches (each exits 1 with `RECEIPT MISMATCH`):
+
+| Planted change | Result |
+| --- | --- |
+| flip one byte of `train.txt` | exit 1, `RECEIPT MISMATCH` |
+| flip one byte of `student.wubu` | exit 1, `RECEIPT MISMATCH` |
+| verify with a different `--trace-head` | exit 1, `RECEIPT MISMATCH` |
+| verify with wrong `--expect-train-sha256` | exit 1, `RECEIPT MISMATCH` |
+| flip one byte of `teacher.safetensors` | exit 1, `RECEIPT MISMATCH` (test suite) |
+
+The default gate (`make eval-wizard-train`) still reports the unchanged
+numbers (`control_bpc = 8.1257`, `student_bpc = 3.3519`, `bpc_gain = 4.7738`,
+`max_bn2 = 0.5828`, `mean_kl = 0.0384`) and now prints
+`receipt=MATCH checkpoint_sha256=…` after the binary verifies the receipt it
+wrote and rejects a planted tampered checkpoint.
+
+**Honest caveat:** this is a deterministic SHA-256 manifest over the input
+bytes, resolved config, verified trace head and output checkpoint. It is not a
+cryptographic training proof and it does not prove that the optimizer actually
+followed the declared config. D10/D11/D12 and the long-context NIAH result
+(`2/4 = 50%`, one-sided `p = 0.2617`) remain `CONFIRMED_WEAKNESS`; this
+provenance change makes no model-quality claim.
+
 ## Privileged Self-Teacher (`--self-teacher`)
 
 The same binary also exposes a privileged self-teacher mode

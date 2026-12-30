@@ -25,8 +25,15 @@ baked-in manifold constants, no eligibility literals, and no versioned symbols.
 A `WuBuGuardPolicy` owns up to `WUBU_GUARD_MAX_RAILS` rails. Each rail has a kind, an
 action, and its own configurable geometry:
 
-- **RADIAL** — trips when the subject radius exceeds `max_radius`, or when the model's
-  geometric boundary pressure `max_bn2 >= max_radius`.
+- **RADIAL** — compares the subject's Poincaré geodesic radius
+  `rho = (2/sqrt(ball_curvature)) * atanh(sqrt(ball_curvature) * ||x||)` against
+  `max_radius`; a subject at or beyond the ball boundary (`c * ||x||² >= 1`) has
+  no finite geodesic radius and always trips.
+- **BN2 ceiling** — `WuBuGuardPolicy.max_bn2_ceiling` (wired from
+  `--guard-max-bn2`) is an independent hard `BLOCK` evaluated whenever a subject
+  supplies `max_bn2 >= max_bn2_ceiling`; it is reported with
+  `rail_kind = WUBU_GUARD_RAIL_BN2_CEILING` and `rail_index = -1`, and never
+  borrows a radial rail's `max_radius` as its threshold.
 - **ANGULAR** — computes the angle between the subject and a caller-supplied reference
   vector; trips outside `[min_angle, max_angle]`.
 - **LEXICAL** — trips on literal substring matches; `REWRITE` rails replace the pattern
@@ -131,7 +138,10 @@ The unit suite asserts that the following fixtures fail loudly:
 - a bypassed unsafe policy (`enforce=false` with a radial rail) → `GUARD_FIXTURE_FAIL`;
 - a miscalibrated routing decision that claims to be within a 0.5 ms budget → `SWITCH_FIXTURE_FAIL`;
 - a Lens snapshot with `max_bn2 = NaN` → `wubu_lens_validate` / `wubu_lens_to_json` reject it;
-- an out-of-ball Trace Compass point and an invalid author config → non-zero return.
+- an out-of-ball Trace Compass point and an invalid author config → non-zero return;
+- a `max_bn2` above `WuBuGuardPolicy.max_bn2_ceiling` with zero rails → hard
+  `BLOCK` (`rail_kind = WUBU_GUARD_RAIL_BN2_CEILING`), and a `max_bn2` below a
+  radial rail's `max_radius` is not misread as a radius (`tests/test_nemo_guard_bn2_ceiling.c`).
 
 ## Verification
 

@@ -324,6 +324,10 @@ int    wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
                                   uint32_t *out_tokens, uint32_t out_cap,
                                   uint32_t *out_len, WuBuMeshSpecStats *stats);
 
+/* Deterministic in-file oracle suite: boundary sweeps, differential oracles and
+ * fuzz corpus. Returns 0 iff every check passes. */
+int    wubu_mesh_self_test(void);
+
 /* ------------------------------------------------------------------------- *
  * Lock-free SPSC ring, MPSC bounded queue and work-stealing deque pool
  * ------------------------------------------------------------------------- */
