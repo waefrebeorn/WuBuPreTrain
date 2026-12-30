@@ -183,6 +183,8 @@ typedef struct WuBuConfig {
     float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
     uint32_t fastpath;      /* 0 = scalar baseline hot path, 1 = fused fastpath dispatch */
     float    curv_init_frac; /* curvature init as a fraction of the bounded upper limit (0 = legacy 2*floor) */
+    uint32_t mp2s;           /* 1 = two-sided Kronecker MP-2S(p=1/2) 2D-matrix optimizer (opt-in) */
+    float    mp2s_crms;      /* MP-2S Moonlight RMS scale (default 0.45) */
 } WuBuConfig;
 
 typedef struct WuBuModel {
@@ -194,6 +196,7 @@ typedef struct WuBuModel {
     float         *ema_params;
     uint64_t       ema_steps;
     float         *opt_muon;    /* lazily allocated momentum buffer for Muon 2D hidden matrices */
+    void          *mp2s_ctx;    /* lazily allocated MP-2S two-sided Kronecker state */
     uint64_t       step;
     uint64_t       tokens_seen;
     uint64_t       sampler_rng;         /* W2500-1754: persisted sampler RNG cursor */
@@ -400,6 +403,8 @@ typedef struct {
     bool           sphere_sync;      /* sync ablation for the sphere-stack per-layer merge */
     const char    *eval_history_path;/* W2500-2273: optional JSONL path for per-tick eval history */
     uint64_t       shuffle_seed;     /* W2500-1757: data-order permutation seed */
+    bool           mp2s;             /* opt-in two-sided Kronecker MP-2S(p=1/2) 2D optimizer */
+    double         mp2s_crms;        /* MP-2S Moonlight RMS scale (default 0.45) */
 } WuBuTrainConfig;
 
 /* Shared AdamW hyperparameters for the production CPU optimizer and the GPU
@@ -688,6 +693,13 @@ void wubu_model_muon_update(WuBuModel *m, const double *grad, double lr,
                             const WuBuMuonConfig *cfg);
 void wubu_model_riem_muon_update(WuBuModel *m, const double *grad, double lr,
                                  double clip_scale, const WuBuMuonConfig *cfg);
+/* MP-2S(p=1/2) two-sided Kronecker 2D-matrix step. Consumes the raw
+ * activation/output-gradient second moments captured by the forward/backward
+ * pass; shares the Muon LR/width-ratio schedule. */
+void wubu_model_mp2s_update(WuBuModel *m, const double *grad, double lr,
+                            double clip_scale, double weight_decay,
+                            const WuBuMuonConfig *cfg);
+int  wubu_model_mp2s_ensure(WuBuModel *m);
 
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,

@@ -1546,6 +1546,121 @@ int wubu_newton_schulz_polar_express(float *G, size_t rows, size_t cols, int ste
     return 0;
 }
 
+/* Higham coupled Newton-Schulz inverse square root for SPD A (n x n).
+ * alpha_F = ||A||_F in FP64, alpha = alpha_F/2, Y0 = A/alpha, Z0 = I,
+ * Tk = 0.5*(3I - Zk Yk), Y_{k+1} = Yk Tk, Z_{k+1} = Tk Zk,
+ * P = 1/(2 sqrt(alpha)) * (Z_K + Z_K^T).  Fail-closed on empty, non-finite,
+ * non-square/overflow, asymmetric or non-positive-definite input. */
+int wubu_ns_inv_sqrt(const double *A, size_t n, double *out,
+                     int iters, double tol)
+{
+    if (!A || !out || n == 0u) return -1;
+    if (n > SIZE_MAX / n) return -1;
+    const size_t nn = n * n;
+    double fro2 = 0.0;
+    for (size_t i = 0; i < nn; i++) {
+        double v = A[i];
+        if (!isfinite(v)) return -1;
+        fro2 += v * v;
+    }
+    if (!isfinite(fro2) || fro2 <= 1e-30) return -1;
+    const double alpha = 0.5 * sqrt(fro2);
+    if (!(alpha > 0.0) || !isfinite(alpha)) return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (!(A[i * n + i] > 0.0)) return -1;
+        for (size_t j = i + 1u; j < n; j++) {
+            double sym = 0.5 * (A[i * n + j] + A[j * n + i]);
+            double dif = fabs(A[i * n + j] - A[j * n + i]);
+            if (dif > 1e-6 * (fabs(sym) + 1e-12)) return -1;
+        }
+    }
+    if (iters <= 0) iters = (n <= 64u) ? 8 : ((n <= 128u) ? 12 : 16);
+    if (iters > 48) iters = 48;
+    if (!(tol > 0.0) || !isfinite(tol)) tol = 1e-9;
+
+    double *Y = (double *)malloc(nn * sizeof(double));
+    double *Z = (double *)malloc(nn * sizeof(double));
+    double *T = (double *)malloc(nn * sizeof(double));
+    double *P = (double *)malloc(nn * sizeof(double));
+    double *N = (double *)malloc(nn * sizeof(double));
+    if (!Y || !Z || !T || !P || !N) {
+        free(Y); free(Z); free(T); free(P); free(N);
+        return -1;
+    }
+
+    /* k = 0 fast path: Z0 = I so T0 = 0.5*(3I - Y0) and Z1 = T0. */
+    for (size_t i = 0; i < nn; i++) Y[i] = A[i] / alpha;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < n; j++) {
+            T[i * n + j] = 0.5 * (((i == j) ? 3.0 : 0.0) - Y[i * n + j]);
+        }
+    }
+    for (size_t i = 0; i < nn; i++) Z[i] = T[i];
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < n; j++) {
+            double acc = 0.0;
+            for (size_t k = 0; k < n; k++) acc += Y[i * n + k] * T[k * n + j];
+            P[i * n + j] = acc;
+        }
+    }
+    memcpy(Y, P, nn * sizeof(double));
+
+    for (int it = 1; it < iters; it++) {
+        /* P = Z Y */
+        for (size_t i = 0; i < n; i++) {
+            for (size_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < n; k++) acc += Z[i * n + k] * Y[k * n + j];
+                P[i * n + j] = acc;
+            }
+        }
+        double res2 = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            for (size_t j = 0; j < n; j++) {
+                double d = P[i * n + j] - ((i == j) ? 1.0 : 0.0);
+                res2 += d * d;
+            }
+        }
+        if (!isfinite(res2)) break;
+        if (sqrt(res2) <= tol) break;
+        for (size_t i = 0; i < n; i++) {
+            for (size_t j = 0; j < n; j++) {
+                T[i * n + j] = 0.5 * (((i == j) ? 3.0 : 0.0) - P[i * n + j]);
+            }
+        }
+        /* Z_{k+1} = T Z */
+        for (size_t i = 0; i < n; i++) {
+            for (size_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < n; k++) acc += T[i * n + k] * Z[k * n + j];
+                N[i * n + j] = acc;
+            }
+        }
+        memcpy(Z, N, nn * sizeof(double));
+        /* Y_{k+1} = Y T */
+        for (size_t i = 0; i < n; i++) {
+            for (size_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < n; k++) acc += Y[i * n + k] * T[k * n + j];
+                N[i * n + j] = acc;
+            }
+        }
+        memcpy(Y, N, nn * sizeof(double));
+    }
+
+    const double inv2sqrt = 0.5 / sqrt(alpha);
+    int finite = 1;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < n; j++) {
+            double v = inv2sqrt * (Z[i * n + j] + Z[j * n + i]);
+            if (!isfinite(v)) finite = 0;
+            out[i * n + j] = v;
+        }
+    }
+    free(Y); free(Z); free(T); free(P); free(N);
+    return finite ? 0 : -1;
+}
+
 double wubu_cautious_mask_apply(float *update, const double *grad, size_t n)
 {
     if (!update || !grad || n == 0u) return 1.0;
@@ -3645,12 +3760,77 @@ static int opt_check_compact_and_scratch(void)
     return failures;
 }
 
+static int opt_check_ns_inv_sqrt(void)
+{
+    int failures = 0;
+    const size_t n = 4u;
+    double A[16], P[16];
+    /* Identity */
+    memset(A, 0, sizeof(A));
+    for (size_t i = 0; i < n; i++) A[i * n + i] = 1.0;
+    if (wubu_ns_inv_sqrt(A, n, P, 0, 1e-12) != 0) failures++;
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++)
+            if (!opt_test_close_rel((i == j) ? 1.0 : 0.0, P[i * n + j], 1e-8, 1e-8))
+                failures++;
+    /* Diagonal SPD */
+    const double d[4] = { 1.0, 4.0, 9.0, 16.0 };
+    memset(A, 0, sizeof(A));
+    for (size_t i = 0; i < n; i++) A[i * n + i] = d[i];
+    if (wubu_ns_inv_sqrt(A, n, P, 0, 1e-12) != 0) failures++;
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++) {
+            double ref = (i == j) ? 1.0 / sqrt(d[i]) : 0.0;
+            if (!opt_test_close_rel(ref, P[i * n + j], 1e-5, 1e-5)) failures++;
+        }
+    /* Random SPD A = M^T M + 0.25 I */
+    double M[16], AP[16], PAP[16];
+    uint64_t rng = 0x5A5A1234ULL;
+    for (size_t i = 0; i < 16; i++) M[i] = opt_test_rand_signed(&rng);
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < n; k++) s += M[k * n + i] * M[k * n + j];
+            A[i * n + j] = s + ((i == j) ? 0.25 : 0.0);
+        }
+    if (wubu_ns_inv_sqrt(A, n, P, 0, 1e-13) != 0) failures++;
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < n; k++) s += P[i * n + k] * A[k * n + j];
+            AP[i * n + j] = s;
+        }
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < n; k++) s += AP[i * n + k] * P[k * n + j];
+            PAP[i * n + j] = s;
+            double ref = (i == j) ? 1.0 : 0.0;
+            if (!opt_test_close_rel(ref, PAP[i * n + j], 1e-5, 1e-5)) failures++;
+        }
+    /* Fail-closed: empty, NULL, zero, non-finite, asymmetric */
+    if (wubu_ns_inv_sqrt(NULL, n, P, 0, 1e-9) != -1) failures++;
+    if (wubu_ns_inv_sqrt(A, 0u, P, 0, 1e-9) != -1) failures++;
+    if (wubu_ns_inv_sqrt(A, n, NULL, 0, 1e-9) != -1) failures++;
+    memset(M, 0, sizeof(M));
+    if (wubu_ns_inv_sqrt(M, n, P, 0, 1e-9) != -1) failures++;
+    A[3] = NAN;
+    if (wubu_ns_inv_sqrt(A, n, P, 0, 1e-9) != -1) failures++;
+    A[3] = 0.0; A[1] = 1.0;
+    memset(A, 0, sizeof(A));
+    for (size_t i = 0; i < n; i++) A[i * n + i] = 1.0;
+    A[1] = 1.0;
+    if (wubu_ns_inv_sqrt(A, n, P, 0, 1e-9) != -1) failures++;
+    return failures;
+}
+
 int wubu_opt_selftest(void)
 {
     int failures = 0;
     failures += opt_check_lr_schedules();
     failures += opt_check_zclip();
     failures += opt_check_newton_schulz();
+    failures += opt_check_ns_inv_sqrt();
     failures += opt_check_muon_post();
     failures += opt_check_holo_and_clip();
     failures += opt_check_compact_and_scratch();

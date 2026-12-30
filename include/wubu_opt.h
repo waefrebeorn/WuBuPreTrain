@@ -31,7 +31,8 @@ typedef enum {
 typedef enum {
     WUBU_OPT_ADAMW = 0,
     WUBU_OPT_MUON  = 1,
-    WUBU_OPT_RIEMANN_MUON = 2
+    WUBU_OPT_RIEMANN_MUON = 2,
+    WUBU_OPT_MP2S = 3
 } WuBuOptType;
 
 /* Holographic gradient cell: exact value = q * 2*pi + r, r in (-pi, pi] */
@@ -94,6 +95,11 @@ int wubu_newton_schulz5(float *G, size_t rows, size_t cols,
 /* Per-step Polar Express optimal quintic Newton-Schulz orthogonalization (W2500-0503). */
 int wubu_newton_schulz_polar_express(float *G, size_t rows, size_t cols, int steps, double eps);
 
+/* Higham coupled Newton-Schulz inverse square root for SPD A (n x n):
+ * returns P = A^{-1/2} in FP64. Fail-closed on empty/non-finite/non-SPD input.
+ * Used by the MP-2S two-sided Kronecker preconditioner refresh. */
+int wubu_ns_inv_sqrt(const double *A, size_t n, double *out, int iters, double tol);
+
 /* Cautious Optimizer sign-agreement mask (W2500-0515):
  * Zeroes coordinates where update[i] and grad[i] disagree in sign, rescaling by n / max(1, active).
  * Returns fraction of surviving coordinates in [0, 1]. */
@@ -128,5 +134,8 @@ double wubu_ns_orthogonality_residual(const float *G, size_t rows, size_t cols);
 double wubu_muon_effective_lr_accum(double acc, double lr, size_t rows, size_t cols, const float *u);
 int    wubu_newton_schulz_small_sym(float *G, size_t n, int steps, double a, double b, double c);
 double wubu_ns_spectral_clamp(float *G, size_t rows, size_t cols, double spec_cap);
+
+/* Built-in optimizer/Newton-Schulz self-test; returns number of failures. */
+int    wubu_opt_selftest(void);
 
 #endif /* WUBU_OPT_H */

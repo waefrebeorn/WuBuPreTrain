@@ -239,6 +239,10 @@ typedef struct {
     double         ssm_curvature;
     bool           has_muon_curv;
     double         muon_curv;
+    bool           has_mp2s;
+    bool           mp2s;
+    bool           has_mp2s_crms;
+    double         mp2s_crms;
     const char    *ssm_layers_spec;
 } WuBuCliTrainOverrides;
 
@@ -298,6 +302,8 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_ssm_mask)         cfg->ssm_mask       = o->ssm_mask;
     if (o->has_ssm_curvature)    cfg->ssm_curvature  = (float)o->ssm_curvature;
     if (o->has_muon_curv)        cfg->muon_curv      = (float)o->muon_curv;
+    if (o->has_mp2s)             cfg->mp2s           = o->mp2s ? 1u : 0u;
+    if (o->has_mp2s_crms)        cfg->mp2s_crms      = (float)o->mp2s_crms;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
 }
 
@@ -5462,12 +5468,24 @@ int main(int argc, char **argv)
             if (strcmp(v, "muon") == 0) pretrain_ov.opt_type = WUBU_OPT_MUON;
             else if (strcmp(v, "riemann-muon") == 0 || strcmp(v, "riemann_muon") == 0)
                 pretrain_ov.opt_type = WUBU_OPT_RIEMANN_MUON;
+            else if (strcmp(v, "mp2s") == 0) pretrain_ov.opt_type = WUBU_OPT_MP2S;
             else pretrain_ov.opt_type = WUBU_OPT_ADAMW;
             pretrain_ov.has_opt_type = true;
         }
         else if (strcmp(argv[i], "--muon-curv") == 0 && i + 1 < argc) {
             pretrain_ov.muon_curv = atof(argv[++i]);
             pretrain_ov.has_muon_curv = true;
+        }
+        else if (strcmp(argv[i], "--mp2s") == 0) {
+            pretrain_ov.mp2s = true;
+            pretrain_ov.has_mp2s = true;
+            pretrain_ov.opt_type = WUBU_OPT_MP2S;
+            pretrain_ov.has_opt_type = true;
+        }
+        else if (strcmp(argv[i], "--mp2s-crms") == 0 && i + 1 < argc) {
+            pretrain_ov.mp2s_crms = atof(argv[++i]);
+            if (pretrain_ov.mp2s_crms <= 0.0) pretrain_ov.mp2s_crms = 0.45;
+            pretrain_ov.has_mp2s_crms = true;
         }
         else if (strcmp(argv[i], "--ssm-layers") == 0 && i + 1 < argc) {
             pretrain_ov.ssm_layers_spec = argv[++i];
@@ -7098,6 +7116,8 @@ int main(int argc, char **argv)
         tc.z_loss         = (double)m.cfg.z_loss;
         tc.opt_type       = (WuBuOptType)m.cfg.opt_type;
         tc.muon_lr        = (double)m.cfg.muon_lr;
+        tc.mp2s           = (m.cfg.mp2s != 0u) || (m.cfg.opt_type == (uint32_t)WUBU_OPT_MP2S);
+        tc.mp2s_crms      = (double)m.cfg.mp2s_crms;
         tc.muon_beta      = (double)m.cfg.muon_beta;
         tc.ns_steps       = (int)m.cfg.ns_steps;
         tc.ns_a           = (double)m.cfg.ns_a;

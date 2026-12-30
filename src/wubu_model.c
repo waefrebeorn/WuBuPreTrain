@@ -11,6 +11,7 @@
 #include "wubu_register.h"
 #include "wubu_ball_ssm.h"
 #include "wubu_riemann_opt.h"
+#include "wubu_mp2s.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -2254,6 +2255,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.ssm_mask = 0u;
     c.ssm_curvature = 0.0f;
     c.muon_curv = 0.0f;
+    c.mp2s = 0u;
+    c.mp2s_crms = 0.45f;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -3003,6 +3006,10 @@ void wubu_free(WuBuModel *m)
     free(m->opt_v);
     free(m->opt_muon);
     free(m->ema_params);
+    if (m->mp2s_ctx) {
+        wubu_mp2s_state_destroy((WuBuMp2sState *)m->mp2s_ctx);
+        m->mp2s_ctx = NULL;
+    }
     wubu_model_distill_detach(m);
     memset(m, 0, sizeof(*m));
 }
@@ -5436,9 +5443,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         } else {
             wubu_model_gemm(TB, D, D, xc_l, false, w_in, true, u_l, false, &tcfg, NULL);
         }
+        if (m->mp2s_ctx)
+            wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_IN,
+                                  xc_l, TB, D);
         rope_rotate_inplace(u_l, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
                             m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
         wubu_model_gemm(TB, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
+        if (m->mp2s_ctx)
+            wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_DECAY,
+                                  xc_l, TB, D);
         for (size_t t = 0; t < TB; t++) {
             float *at = a_l + t * D;
 #if WUBU_MODEL_USE_KERNELS
@@ -5628,6 +5641,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
         wubu_model_gemm(TB, D, D, dt1_bk, false, w_out, true, x1_l, false, &tcfg, NULL);
+        if (m->mp2s_ctx)
+            wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_OUT,
+                                  dt1_bk, TB, D);
         if (rscale_on) {
             const float *rssm = lp + m->lo_res_ssm;
             float *sout = ssm_out_all + s * TDb;
@@ -5761,6 +5777,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         wubu_model_gemm(TB, F, D, xn2_l, false, w_gate, true, g_l,  false, &tcfg, NULL);
         wubu_model_gemm(TB, F, D, xn2_l, false, w_up,   true, up_l, false, &tcfg, NULL);
+        if (m->mp2s_ctx) {
+            wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_GATE,
+                                  xn2_l, TB, D);
+            wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_UP,
+                                  xn2_l, TB, D);
+        }
         if (m->cfg.ffn_act == 1u) {
             for (size_t i = 0; i < TFb; i++) {
                 float gv = g_l[i];
@@ -5784,6 +5806,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
         wubu_model_gemm(TB, D, F, m_l, false, w_down, true, x_next, false, &tcfg, NULL);
+        if (m->mp2s_ctx)
+            wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_DOWN,
+                                  m_l, TB, F);
         if (rscale_on) {
             const float *rffn = lp + m->lo_res_ffn;
             float *fout = ffn_out_all + s * TDb;
@@ -6640,6 +6665,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         wubu_model_gemm(D, F, TB, dx_ffn, true, m_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_down, dw_tmp, D * F);
+        if (m->mp2s_ctx)
+            wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_DOWN,
+                                   dx_ffn, TB, D);
         wubu_model_gemm(TB, F, D, dx_ffn, false, w_down, false, df1_bk, false, &tcfg, NULL);
 
         if (m->cfg.ffn_act == 1u) {
@@ -6676,6 +6704,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         accum_f32_to_f64(glp + m->lo_w_gate, dw_tmp, F * D);
         wubu_model_gemm(F, D, TB, df2_bk, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_up, dw_tmp, F * D);
+        if (m->mp2s_ctx) {
+            wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_GATE,
+                                   df1_bk, TB, F);
+            wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_UP,
+                                   df2_bk, TB, F);
+        }
 
         wubu_model_gemm(TB, D, F, df1_bk, false, w_gate, false, dt1, false, &tcfg, NULL);
         wubu_model_gemm(TB, D, F, df2_bk, false, w_up,   false, dt1, true,  &tcfg, NULL);
@@ -6875,6 +6909,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         wubu_model_gemm(D, D, TB, dx_ssm, true, y_wout_in, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_out, dw_tmp, D * D);
+        if (m->mp2s_ctx)
+            wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_OUT,
+                                   dx_ssm, TB, D);
         wubu_model_gemm(TB, D, D, dx_ssm, false, w_out, false, dt1, false, &tcfg, NULL);
         if (m->lo_shell_gate_w != SIZE_MAX) {
             double sw[H];
@@ -7195,6 +7232,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
         wubu_model_gemm(D, D, TB, dt3, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_decay, dw_tmp, D * D);
+        if (m->mp2s_ctx) {
+            wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_IN,
+                                   dt2, TB, D);
+            wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_DECAY,
+                                   dt3, TB, D);
+        }
 
         wubu_model_gemm(TB, D, D, dt2, false, w_in,    false, dt1, false, &tcfg, NULL);
         wubu_model_gemm(TB, D, D, dt3, false, w_decay, false, dt1, true,  &tcfg, NULL);
@@ -9003,6 +9046,46 @@ void wubu_model_riem_muon_update(WuBuModel *m, const double *grad, double lr,
     free(rbuf);
 }
 
+int wubu_model_mp2s_ensure(WuBuModel *m)
+{
+    if (!m) return -1;
+    if (m->mp2s_ctx) return 0;
+    const size_t L_phys = wubu_phys_layers(&m->cfg);
+    m->mp2s_ctx = wubu_mp2s_state_create(L_phys, m->cfg.d_model, m->cfg.d_ff);
+    return m->mp2s_ctx ? 0 : -1;
+}
+
+/* Two-sided Kronecker MP-2S(p=1/2) 2D-matrix step: replaces the Muon-style
+ * orthogonalized step for the six hidden matrices per layer while keeping the
+ * same Muon LR / muP width-ratio schedule.  Raw X^T X and GY^T GY second
+ * moments were captured by the forward/backward pass during the step. */
+void wubu_model_mp2s_update(WuBuModel *m, const double *grad, double lr,
+                            double clip_scale, double weight_decay,
+                            const WuBuMuonConfig *cfg)
+{
+    if (!m || !grad || !cfg) return;
+    if (wubu_model_mp2s_ensure(m) != 0) return;
+    WuBuMp2sState *st = (WuBuMp2sState *)m->mp2s_ctx;
+    WuBuMp2sCfg mcfg;
+    wubu_mp2s_cfg_default(&mcfg);
+    mcfg.c_rms = (m->cfg.mp2s_crms > 0.0f && isfinite((double)m->cfg.mp2s_crms))
+                 ? (double)m->cfg.mp2s_crms : 0.45;
+    mcfg.mu = (isfinite(cfg->muon_beta) && cfg->muon_beta >= 0.0 &&
+               cfg->muon_beta < 1.0) ? cfg->muon_beta : 0.95;
+    const size_t L_phys = wubu_phys_layers(&m->cfg);
+    const double mup_width_scale = muon_width_scale(m, cfg);
+    const double lr_ratio = (cfg->lr_max > 0.0) ? (lr / cfg->lr_max) : 1.0;
+    const double step_muon_lr = cfg->muon_lr * mup_width_scale * lr_ratio;
+    const double wd = (isfinite(weight_decay) && weight_decay > 0.0) ? weight_decay : 0.0;
+    for (size_t l = 0; l < L_phys; l++) {
+        for (int k = 0; k < (int)WUBU_MP2S_N_MATS; k++) {
+            size_t off = muon_matrix_offset(m, l, k);
+            (void)wubu_mp2s_step(st, l, k, m->params + off, grad + off,
+                                 clip_scale, step_muon_lr, wd, m->step, &mcfg);
+        }
+    }
+}
+
 static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
                                      WuBuZClipState *zclip_st,
                                      double lr, double weight_decay, double grad_clip,
@@ -9074,7 +9157,8 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
     const WuBuOptType opt = tcfg ? tcfg->opt_type : WUBU_OPT_ADAMW;
     const bool use_muon = (opt == WUBU_OPT_MUON);
     const bool use_riem_muon = (opt == WUBU_OPT_RIEMANN_MUON);
-    const bool muon_active = use_muon || use_riem_muon;
+    const bool use_mp2s = (opt == WUBU_OPT_MP2S);
+    const bool muon_active = use_muon || use_riem_muon || use_mp2s;
 
     /* muP width-ratio factor (W2500-0529, W2500-0669) */
     const uint32_t mup_w0 = (tcfg && tcfg->mup_base_width > 0u) ? tcfg->mup_base_width : m->cfg.mup_base_width;
@@ -9089,6 +9173,9 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
         }
         if (use_riem_muon) {
             wubu_model_riem_muon_update(m, grad, lr, clip_scale, &muon_cfg);
+        }
+        if (use_mp2s) {
+            wubu_model_mp2s_update(m, grad, lr, clip_scale, weight_decay, &muon_cfg);
         }
     }
 
@@ -9221,6 +9308,10 @@ int wubu_train(WuBuModel *m,
         train_len <= wubu_effective_byte_window(&m->cfg) + 1u) return -1;
 
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
+    if (tcfg->opt_type == WUBU_OPT_MP2S ||
+        m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S) {
+        if (wubu_model_mp2s_ensure(m) != 0) return -1;
+    }
 
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
@@ -9717,6 +9808,10 @@ int wubu_train_stream(WuBuModel *m,
 {
     if (!m || !stream_in || !tcfg) return -1;
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
+    if (tcfg->opt_type == WUBU_OPT_MP2S ||
+        m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S) {
+        if (wubu_model_mp2s_ensure(m) != 0) return -1;
+    }
     const size_t min_ring = (size_t)m->cfg.ctx_len * 4u + 1024u;
     if (ring_bytes < min_ring) ring_bytes = 256u * 1024u;
 
