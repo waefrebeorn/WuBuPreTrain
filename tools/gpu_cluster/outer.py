@@ -91,8 +91,42 @@ def run_outer(
     last_train_loss: float | None = None,
     tokens_per_worker: int | None = None,
     inner_steps: int | None = None,
+    shape_agnostic: bool = False,
     timeout: float = 300.0,
 ) -> dict[str, Any]:
+    if shape_agnostic:
+        try:
+            from scripts import wubu_universal_merge as universal_merge
+        except ImportError as exc:
+            raise OuterError(
+                f"shape-agnostic merge wrapper unavailable: {exc}") from exc
+        result = universal_merge.merge(
+            base_path,
+            deltas,
+            out_path,
+            outer_bin=outer_bin,
+            outer_spec=outer,
+            step_add=step_add,
+            tokens_add=tokens_add,
+            round_id=round_id,
+            velocity_in=velocity_in,
+            velocity_out=velocity_out,
+            json_out=json_out,
+            best_val_bpc=best_val_bpc,
+            last_train_loss=last_train_loss,
+            tokens_per_worker=tokens_per_worker,
+            inner_steps=inner_steps,
+            timeout=timeout,
+        )
+        if not result.get("accepted"):
+            reasons = ",".join(str(r) for r in result.get("reasons") or [])
+            raise OuterError(f"shape-agnostic merge rejected: {reasons}")
+        report = result.get("report")
+        if not isinstance(report, dict):
+            report = {"accepted": len(deltas), "rejected_count": 0}
+        report = dict(report)
+        report["merge_mode"] = result.get("mode")
+        return report
     report_path = Path(json_out) if json_out else Path(str(out_path) + ".outer.json")
     cmd = build_outer_command(
         outer_bin,

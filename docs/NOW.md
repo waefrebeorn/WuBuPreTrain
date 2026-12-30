@@ -48,24 +48,27 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 35599c6; val BPC 1.8881; fineweb 2.2555
+- training on c56e0b6; val BPC 1.9257; fineweb 2.3019
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
 - Merge models of any size through the WuBu manifold
-- Fix failing gate F2 (editing src/wubu_llb.c, tests/test_bitball.c)
-- Fix review findings: Make the laptop GPU the primary hive trainer
+- Fix failing gate F2 (editing README.md, docs/NOW.md, scripts/wubu_regression_eval.sh, src/wubu_llb.c, tests/test_bitball.c)
+- Fix review findings: Make the laptop GPU the primary hive trainer (editing README.md, docs/HIVE_NODE.md, scripts/wubu_hive_node.py, tests/test_wubu_hive_node.py)
 - Fix gates failing on main 0f3be5e
-- Fix review findings: Wire resilient Kaggle+Colab sync cluster (editing README.md, docs/GPU_RESILIENCE_PLAN.md, scripts/wubu_regression_eval.sh, tests/test_gpu_cluster_tick_chaos.py, tests/test_gpu_cluster_tick_flags.py)
+- Fix review findings: Wire resilient Kaggle+Colab sync cluster (editing tests/test_gpu_cluster_wire_fixes.py)
+- Follow up Hermes: hive-node-test-gate (editing README.md, docs/HIVE_NODE.md, scripts/wubu_hive_node.py, tests/test_wubu_hive_node.py)
+- Follow up Hermes: peer-sync-node-hermes (editing scripts/wubu_peer_sync.py, tools/gpu_cluster/tests/test_peer_sync.py, tools/gpu_cluster/transport.py)
+- Follow up Hermes: shared-lineage
 
 ## Recent results
 - swarm_l114_cuda_retest_1: GOAL G2 | OUTCOME infra | METRIC cuda_probe_undefined_symbols 1 -> 0 (worker-reported)
 - swarm_l120_cluster_seed_live: GOAL G2 | OUTCOME win | METRIC wasted_startup_steps_per_restart 500 -> 0 (worker-reported)
 - swarm_l123_audit_AL_1798620470: GOAL G5 | OUTCOME win | METRIC gate_al_checks_passed 27 -> 28 (worker-reported)
-- swarm_l127_port_db524e6f: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
 - swarm_l126_audit_N_1798624452: GOAL G5 | OUTCOME win | METRIC gate_n_scheduler_tests_failed 3 -> 0 (worker-reported)
-- swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
 - swarm_l122_audit_F1_1798620355: GOAL G5 | OUTCOME win | METRIC avg_dispatch_us_max 10.997 -> 2.570 (worker-reported)
 - swarm_l125_hive_node: GOAL G2 | OUTCOME win | METRIC hive_node_tests_passed 0 -> 9 (worker-reported)
 - swarm_l128_cluster_seed_live_fix: GOAL G2 | OUTCOME win | METRIC gpu_cluster_tick_defects 6 -> 0 (worker-reported)
 - swarm_l130_beat_chance_fix: GOAL G1 | OUTCOME neutral | METRIC macro_acc_norm 25.62 -> 25.62 (worker-reported)
+- swarm_l127_port_db524e6f: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
+- swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
