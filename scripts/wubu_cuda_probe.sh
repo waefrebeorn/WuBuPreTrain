@@ -70,6 +70,8 @@ SRCS=(
   src/wubu_ball_ssm.c
   src/wubu_sphere_layers.c
   src/wubu_loxorel.c
+  src/wubu_huginn.c
+  src/wubu_llb.c
   src/wubu_fastpath.c
   src/wubu_byte_patch.c
   src/wubu_tiling.c
