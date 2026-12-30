@@ -791,7 +791,6 @@ def main(argv=None) -> int:
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--json-out", default="checkpoints/arm1_curriculum_pilot/report.json")
     parser.add_argument("--markdown-out", default="docs/ARM1_CURRICULUM_PILOT.md")
-    parser.add_argument("--print-only", action="store_true", help="print markdown/JSON summary only")
     parser.add_argument("--self-test", action="store_true", help="run deterministic signal/schedule self-test")
     args = parser.parse_args(argv)
 
