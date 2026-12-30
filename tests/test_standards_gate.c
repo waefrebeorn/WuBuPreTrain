@@ -22,6 +22,7 @@
 #include "wubu_space.h"
 #include "wubu_kernels.h"
 
+#include <assert.h>
 #include <ctype.h>
 #include <errno.h>
 #include <float.h>
@@ -3065,5 +3066,6 @@ int main(int argc, char **argv)
     std_sb_free(&manifest);
     std_sb_free(&verbose);
 
+    assert(g_fail == 0);
     return (g_fail == 0 && g_core_total == 38) ? 0 : 1;
 }

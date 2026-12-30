@@ -2588,7 +2588,7 @@ def _self_test(repo_root) -> dict:
         {"id": "D05", "category": "silent_fallback",
          "critic_charge": "x", "evidence_path": "x",
          "defender_rebuttal": "y", "rebuttal_numbers": {"swallowed_bench_exits": 0}},
-        {"id": "D03", "category": "long_context",
+        {"id": "D04", "category": "memory_evidence",
          "critic_charge": "x", "evidence_path": "x",
          "defender_rebuttal": "y", "rebuttal_numbers": {}},
     ]

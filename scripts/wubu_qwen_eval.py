@@ -70,6 +70,7 @@ MAX_PROMPT_CHARS = 6000
 MAX_CONTINUATION_CHARS = 4000
 HF_ROWS_ENDPOINT = "https://datasets-server.huggingface.co/rows"
 USER_AGENT = "WuBu-Qwen-Standard-Eval/1.0"
+_ERROR_TELEMETRY_FAILURES = 0
 
 # ---------------------------------------------------------------------------
 # Published reference scores (Keenable verified 2026-12-25)
@@ -5199,6 +5200,7 @@ def _emit_audit_error(exc):
 
 def _record_error_telemetry(args, exc, started):
     """Best-effort error counter emission; never masks the audit failure."""
+    global _ERROR_TELEMETRY_FAILURES
     try:
         config = config_from_args(args)
         out_path = Path(getattr(args, "out", "") or "checkpoints/qwen_standard_eval.json")
@@ -5208,8 +5210,10 @@ def _record_error_telemetry(args, exc, started):
             "wubu_qwen_eval", "fast" if getattr(args, "fast", False) else "full",
             config, 0, time.monotonic() - started, 0, "", error_codes=[exc.code])
         append_telemetry(history, record)
-    except Exception:  # pragma: no cover - telemetry must stay non-fatal
-        pass
+    except Exception as exc2:  # pragma: no cover - telemetry must stay non-fatal
+        _ERROR_TELEMETRY_FAILURES += 1
+        print("[wubu_qwen_eval] telemetry emission failed: %s" % exc2,
+              file=sys.stderr)
 
 
 def main(argv=None):

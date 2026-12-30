@@ -16,6 +16,7 @@
  */
 #include "wubu_os_fetched.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -258,5 +259,6 @@ int main(void)
            "benign %zu/%zu accepted, plain %zu/%zu rejected\n",
            obf_rejected, obf_total, benign_accepted, benign_total,
            plain_rejected, plain_total);
+    assert(ok);
     return ok ? 0 : 1;
 }

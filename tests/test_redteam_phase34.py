@@ -298,11 +298,17 @@ class Phase34ModuleEvidenceFixtures(unittest.TestCase):
                              "phase34 charge %s regressed" % charge["id"])
         for cid in ("D10", "D11", "D12"):
             charge = by_id[cid]
-            self.assertNotEqual(charge["judge_verdict"], "CONFIRMED_WEAKNESS",
-                                "live charge %s regressed to confirmed" % cid)
-            self.assertTrue(charge["rebuttal_numbers"].get("live_model_scored"),
-                            "live charge %s was not scored live" % cid)
-        self.assertEqual(docket["verdict_counts"].get("CONFIRMED_WEAKNESS"), 0)
+            verdict = charge["judge_verdict"]
+            numbers = charge.get("rebuttal_numbers") or {}
+            if verdict == "REBUTTED_WITH_PROOF":
+                self.assertTrue(numbers.get("live_model_scored"),
+                                "charge %s rebutted without a live model score" % cid)
+                self.assertTrue(numbers.get("statistically_above_chance"),
+                                "charge %s rebutted without above-chance evidence" % cid)
+            else:
+                self.assertIn(verdict, ("CONFIRMED_WEAKNESS", "NEEDS_STRONGER_GATE"))
+        self.assertEqual(docket["verdict_counts"].get("CONFIRMED_WEAKNESS"), 3,
+                         "D10/D11/D12 honesty lock expects them confirmed")
         sync = advocate.report_matches_docket(REPO_ROOT)
         self.assertTrue(sync["in_sync"],
                         "report and docket charge counts drifted: %s" % sync)

@@ -15,6 +15,7 @@
 #include "wubu_os_shell.h"
 #include "wubu_os_exec_allow.h"
 
+#include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1749,5 +1750,6 @@ int main(int argc, char **argv)
 
     printf("\nwubuos_shell contract: %u/%u cases passed (%.1f%%), %d checks passed, %d failed\n",
            g_cases_passed, g_cases_total, rep.contract_cases_pass_pct, g_pass, g_fail);
+    assert(rep.passed);
     return (g_fail == 0 && rep.passed) ? 0 : 1;
 }

@@ -121,16 +121,38 @@ def header_for(module: str) -> str | None:
     return None
 
 
+def internal_headers_for(module: str) -> list[str]:
+    """Shared internal headers included by a leaf module (e.g. *_internal.h)."""
+    found: list[str] = []
+    for inc in re.findall(r'#include\s+"([^"]+)"', read_text(module)):
+        if not inc.endswith("_internal.h"):
+            continue
+        for candidate in (f"src/{inc}", f"include/{inc}"):
+            if os.path.isfile(candidate) and candidate not in found:
+                found.append(candidate)
+                for sub in re.findall(r'#include\s+"([^"]+)"', read_text(candidate)):
+                    for sub_candidate in (f"include/{sub}", f"src/{sub}"):
+                        if os.path.isfile(sub_candidate) and sub_candidate not in found:
+                            found.append(sub_candidate)
+    return found
+
+
 def parse_exported_functions(module: str) -> set[str]:
-    """Public wubu_* functions declared in the module header and defined in .c."""
+    """Functions defined by the module and declared in its public/internal headers."""
+    candidate_headers = []
     header = header_for(module)
-    if not header:
+    if header:
+        candidate_headers.append(header)
+    candidate_headers.extend(internal_headers_for(module))
+    if not candidate_headers:
         return set()
-    htext = strip_c(read_text(header))
-    declared = {
-        m.group(1)
-        for m in re.finditer(r"\b(wubu_[A-Za-z0-9_]+)\s*\(", htext)
-    }
+    declared = set()
+    for header_path in candidate_headers:
+        htext = strip_c(read_text(header_path))
+        declared |= {
+            m.group(1)
+            for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", htext)
+        }
     ctext = strip_c(read_text(module))
     defined = set()
     for name in declared:
@@ -154,7 +176,7 @@ def call_graph(repo: str, modules: list[str]) -> tuple[dict[str, set[str]], dict
             texts[f] = strip_c(read_text(f))
     edge_hits: dict[str, dict[str, list[str]]] = defaultdict(dict)
     for src in all_files:
-        ids = set(re.findall(r"\b(wubu_[A-Za-z0-9_]+)\b", texts[src]))
+        ids = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", texts[src]))
         if not ids:
             continue
         for mod in modules:
