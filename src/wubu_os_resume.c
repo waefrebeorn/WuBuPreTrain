@@ -36,6 +36,7 @@
  * manifest or record hash (EHASH); identity and step bounds are checked
  * against the caller's config (EOWNER/ETASK/EBOUND).
  */
+#include "wubu_json_util.h"
 #include "wubu_os_resume.h"
 
 #include <errno.h>
@@ -864,30 +865,6 @@ int wubu_os_resume_replay(const WuBuOSResumeLog *log,
     return WUBU_OS_RESUME_OK;
 }
 
-static void resume_json_escape(FILE *fp, const char *s)
-{
-    fputc('"', fp);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"': fputs("\\\"", fp); break;
-        case '\\': fputs("\\\\", fp); break;
-        case '\b': fputs("\\b", fp); break;
-        case '\f': fputs("\\f", fp); break;
-        case '\n': fputs("\\n", fp); break;
-        case '\r': fputs("\\r", fp); break;
-        case '\t': fputs("\\t", fp); break;
-        default:
-            if (*p < 0x20u) {
-                fprintf(fp, "\\u%04x", (unsigned)*p);
-            } else {
-                fputc((int)*p, fp);
-            }
-            break;
-        }
-    }
-    fputc('"', fp);
-}
-
 int wubu_os_resume_export_fp(const WuBuOSResumeLog *log, FILE *fp)
 {
     if (!log || !fp) return WUBU_OS_RESUME_EINVAL;
@@ -903,26 +880,26 @@ int wubu_os_resume_export_fp(const WuBuOSResumeLog *log, FILE *fp)
                            hash_hex, sizeof(hash_hex));
 
         fputs("{\"detail\":", fp);
-        resume_json_escape(fp, rec->detail);
+        wubu_json_write_quoted(fp, rec->detail);
         fputs(",\"hash\":", fp);
-        resume_json_escape(fp, hash_hex);
+        wubu_json_write_quoted(fp, hash_hex);
         fputs(",\"kind\":", fp);
-        resume_json_escape(fp, wubu_os_resume_kind_name(rec->kind));
+        wubu_json_write_quoted(fp, wubu_os_resume_kind_name(rec->kind));
         fprintf(fp, ",\"latency_us\":%llu", (unsigned long long)rec->latency_us);
         fputs(",\"outcome\":", fp);
-        resume_json_escape(fp, wubu_os_resume_outcome_name(rec->outcome));
+        wubu_json_write_quoted(fp, wubu_os_resume_outcome_name(rec->outcome));
         fputs(",\"owner\":", fp);
-        resume_json_escape(fp, log->owner);
+        wubu_json_write_quoted(fp, log->owner);
         fputs(",\"prev_hash\":", fp);
-        resume_json_escape(fp, prev_hex);
+        wubu_json_write_quoted(fp, prev_hex);
         fputs(",\"schema\":\"wubu_wizard_trace\"", fp);
         fprintf(fp, ",\"seq\":%llu,\"step\":%llu",
                 (unsigned long long)rec->seq,
                 (unsigned long long)rec->step);
         fputs(",\"task_id\":", fp);
-        resume_json_escape(fp, log->task_id);
+        wubu_json_write_quoted(fp, log->task_id);
         fputs(",\"tool\":", fp);
-        resume_json_escape(fp, rec->tool);
+        wubu_json_write_quoted(fp, rec->tool);
         fprintf(fp, ",\"value\":%llu}\n", (unsigned long long)rec->value);
     }
     if (ferror(fp)) return WUBU_OS_RESUME_EIO;

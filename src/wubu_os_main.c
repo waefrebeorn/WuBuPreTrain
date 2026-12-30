@@ -4,6 +4,7 @@
  * Runs a deterministic bounded syscall workload (or a single trapped tool
  * expression) and emits a machine-readable report for the smoke gate.
  */
+#include "wubu_json_util.h"
 #include "wubu_nemo_gym.h"
 #include "wubu_nemo_guard_eval.h"
 #include "wubu_nemo_data.h"
@@ -305,24 +306,6 @@ static int parse_quant(const char *s, uint32_t *out)
         return 0;
     }
     return -1;
-}
-
-static void json_escape(FILE *f, const char *s)
-{
-    if (!s) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"':  fputs("\\\"", f); break;
-        case '\\': fputs("\\\\", f); break;
-        case '\n': fputs("\\n", f); break;
-        case '\r': fputs("\\r", f); break;
-        case '\t': fputs("\\t", f); break;
-        default:
-            if (*p < 0x20u) fprintf(f, "\\u%04x", (unsigned)*p);
-            else fputc((int)*p, f);
-            break;
-        }
-    }
 }
 
 #define FS_CLI_MAX_RULES 16
@@ -707,7 +690,7 @@ static int run_fs_journal_mode(const WuBuOSFsCli *fs)
             printf("\"<redacted>\"");
         } else {
             putchar('"');
-            json_escape(stdout, (const char *)buf);
+            wubu_json_escape_fp(stdout, (const char *)buf);
             putchar('"');
         }
         printf(",\"stats\":");
@@ -1672,7 +1655,7 @@ static void emit_agent_turn_json(const char *expr,
             (unsigned long long)tstats->records, trace_head_hex);
     if (train && train->agent_trace_out && train->agent_trace_out[0] != '\0') {
         fputs(",\"trace_out\":\"", stdout);
-        json_escape(stdout, train->agent_trace_out);
+        wubu_json_escape_fp(stdout, train->agent_trace_out);
         fputc('"', stdout);
     }
     fprintf(stdout,
@@ -1686,7 +1669,7 @@ static void emit_agent_turn_json(const char *expr,
             (unsigned long long)rec->rolled_back,
             (unsigned long long)rec->truncated_bytes,
             rec->corruption_detected ? "true" : "false");
-    if (workspace) json_escape(stdout, workspace);
+    if (workspace) wubu_json_escape_fp(stdout, workspace);
     fputs("\"}\n", stdout);
 }
 
@@ -2074,7 +2057,7 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
         printf("  \"corruption_detected\": %s,\n",
                rep.corruption_detected ? "true" : "false");
         printf("  \"cwd\": \"");
-        json_escape(stdout, rep.cwd_rel);
+        wubu_json_escape_fp(stdout, rep.cwd_rel);
         printf("\",\n");
         printf("  \"state_hash\": \"%016llx\"\n",
                (unsigned long long)rep.state_hash);
@@ -2120,10 +2103,10 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
     printf("  \"proc_group\": %s,\n",
            conf->proc_group_enabled ? "true" : "false");
     printf("  \"artifact_path\": \"");
-    json_escape(stdout, res.artifact_path);
+    wubu_json_escape_fp(stdout, res.artifact_path);
     printf("\",\n");
     printf("  \"output_preview\": \"");
-    json_escape(stdout, res.output);
+    wubu_json_escape_fp(stdout, res.output);
     printf("\"\n}\n");
 
     (void)wubu_os_shell_session_destroy(session);
@@ -2308,7 +2291,7 @@ int main(int argc, char **argv)
             printf("{\"valid\":%s,\"value\":%lld,\"error\":\"",
                    (rc == WUBU_OS_OK && tr.valid) ? "true" : "false",
                    (long long)tr.value);
-            json_escape(stdout, tr.error);
+            wubu_json_escape_fp(stdout, tr.error);
             printf("\"}\n");
         } else if (rc == WUBU_OS_OK && tr.valid) {
             printf("%lld\n", (long long)tr.value);

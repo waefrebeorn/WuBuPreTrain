@@ -3,6 +3,7 @@
  *
  * See include/wubu_os_mkdir.h and docs/WUBUOS_MKDIR.md.
  */
+#include "wubu_json_util.h"
 #include "wubu_os_mkdir.h"
 
 #include <dirent.h>
@@ -79,38 +80,6 @@ static int write_all(int fd, const char *buf, size_t len)
         done += (size_t)n;
     }
     return 0;
-}
-
-static size_t json_escape(char *dst, size_t cap, const char *src)
-{
-    size_t out = 0u;
-    if (!dst || cap == 0u) return 0u;
-    for (const unsigned char *p = (const unsigned char *)src; p && *p; p++) {
-        const char *rep = NULL;
-        char buf[8];
-        switch (*p) {
-        case '"': rep = "\\\""; break;
-        case '\\': rep = "\\\\"; break;
-        case '\b': rep = "\\b"; break;
-        case '\f': rep = "\\f"; break;
-        case '\n': rep = "\\n"; break;
-        case '\r': rep = "\\r"; break;
-        case '\t': rep = "\\t"; break;
-        default:
-            if (*p < 0x20u) {
-                (void)snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)*p);
-                rep = buf;
-            }
-            break;
-        }
-        size_t rl = rep ? strlen(rep) : 1u;
-        if (out + rl + 1u > cap) break;
-        if (rep) memcpy(dst + out, rep, rl);
-        else dst[out] = (char)*p;
-        out += rl;
-    }
-    dst[out] = '\0';
-    return out;
 }
 
 /* ==========================================================================
@@ -221,8 +190,8 @@ static void journal_record(WuBuOSMkdirPolicy *policy,
     if (policy->journal_fd < 0) return;
     char escaped_view[WUBU_OS_MKDIR_VIEW_ID_MAX * 2u + 2u];
     char escaped_path[WUBU_OS_MKDIR_PATH_MAX * 2u + 2u];
-    (void)json_escape(escaped_view, sizeof(escaped_view), d->view_id);
-    (void)json_escape(escaped_path, sizeof(escaped_path), d->path);
+    (void)wubu_json_escape_buf(escaped_view, sizeof(escaped_view), d->view_id);
+    (void)wubu_json_escape_buf(escaped_path, sizeof(escaped_path), d->path);
     char line[WUBU_OS_MKDIR_PATH_MAX * 2u + 1024u];
     int n = snprintf(line, sizeof(line),
                      "{\"seq\":%" PRIu64 ",\"view\":\"%s\",\"path\":\"%s\","
@@ -655,8 +624,8 @@ int wubu_os_mkdir_status_json(FILE *f, const WuBuOSMkdirPolicy *policy)
     if (!f || !policy) return WUBU_OS_MKDIR_EINVAL;
     char view_id[WUBU_OS_MKDIR_VIEW_ID_MAX * 2u + 2u];
     char view_root[WUBU_OS_MKDIR_PATH_MAX * 2u + 2u];
-    (void)json_escape(view_id, sizeof(view_id), policy->cfg.view_id);
-    (void)json_escape(view_root, sizeof(view_root), policy->cfg.view_root);
+    (void)wubu_json_escape_buf(view_id, sizeof(view_id), policy->cfg.view_id);
+    (void)wubu_json_escape_buf(view_root, sizeof(view_root), policy->cfg.view_root);
     int n = fprintf(f,
                     "{\"ready\":%s,\"view_id\":\"%s\",\"view_root\":\"%s\","
                     "\"mode_ceiling\":%u,\"forbidden_mode_bits\":%u,"

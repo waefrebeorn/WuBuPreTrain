@@ -6,6 +6,7 @@
  * and coverage targets are supplied by the caller. The module never bakes a
  * manifold constant or a version tag into a symbol.
  */
+#include "wubu_json_util.h"
 #include "wubu_nemo_guard_eval.h"
 
 #include <ctype.h>
@@ -1704,30 +1705,6 @@ int wubu_eval_author_scan(const WuBuEvalAuthorCfg *cfg,
     return 0;
 }
 
-static void wubu_eval_json_escape(const char *src, char *dst, size_t cap)
-{
-    if (!dst || cap == 0u) return;
-    size_t w = 0u;
-    if (!src) src = "";
-    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
-        char buf[8];
-        size_t n = 0u;
-        if (*p == '"') { buf[0] = '\\'; buf[1] = '"'; n = 2u; }
-        else if (*p == '\\') { buf[0] = '\\'; buf[1] = '\\'; n = 2u; }
-        else if (*p == '\n') { buf[0] = '\\'; buf[1] = 'n'; n = 2u; }
-        else if (*p == '\r') { buf[0] = '\\'; buf[1] = 'r'; n = 2u; }
-        else if (*p == '\t') { buf[0] = '\\'; buf[1] = 't'; n = 2u; }
-        else if (*p < 0x20u) {
-            snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)*p);
-            n = 6u;
-        } else { buf[0] = (char)*p; n = 1u; }
-        if (w + n + 1u >= cap) break;
-        memcpy(dst + w, buf, n);
-        w += n;
-    }
-    dst[w] = '\0';
-}
-
 int wubu_eval_author_write_jsonl(const WuBuEvalAuthorCfg *cfg,
                                  const WuBuEvalGap *gaps,
                                  size_t gap_count,
@@ -1745,14 +1722,14 @@ int wubu_eval_author_write_jsonl(const WuBuEvalAuthorCfg *cfg,
         char kind[128];
         char why[WUBU_EVAL_STR_CAP * 2];
         char prompt[WUBU_EVAL_PROMPT_CAP * 2];
-        wubu_eval_json_escape(g->family, fam, sizeof(fam));
-        wubu_eval_json_escape(g->kind, kind, sizeof(kind));
-        wubu_eval_json_escape(g->rationale, why, sizeof(why));
+        wubu_json_escape_buf(fam, sizeof(fam), g->family);
+        wubu_json_escape_buf(kind, sizeof(kind), g->kind);
+        wubu_json_escape_buf(why, sizeof(why), g->rationale);
         snprintf(prompt, sizeof(prompt),
                  "Author a new %s example targeting coverage gap %s at difficulty %.3f.",
                  g->family[0] ? g->family : "general", g->kind, g->difficulty);
         char prompt_esc[WUBU_EVAL_PROMPT_CAP * 2];
-        wubu_eval_json_escape(prompt, prompt_esc, sizeof(prompt_esc));
+        wubu_json_escape_buf(prompt_esc, sizeof(prompt_esc), prompt);
         int n = fprintf(fp,
                         "{\"id\":\"gap-%zu\",\"family\":\"%s\",\"kind\":\"%s\","
                         "\"rationale\":\"%s\",\"observed\":%u,\"target\":%u,"

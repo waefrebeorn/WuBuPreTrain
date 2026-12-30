@@ -7,6 +7,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "wubu_json_util.h"
 #include "wubu_os_truncate.h"
 
 #include <errno.h>
@@ -224,30 +225,6 @@ static void trace_push(WuBuOSTruncateMediator *m,
     m->stats.journal_records++;
 }
 
-static bool json_escape(const char *in, char *out, size_t cap)
-{
-    size_t o = 0u;
-    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
-        char enc[8];
-        size_t n;
-        if (*p == '"' || *p == '\\') {
-            enc[0] = '\\';
-            enc[1] = (char)*p;
-            n = 2u;
-        } else if (*p < 0x20u) {
-            n = (size_t)snprintf(enc, sizeof(enc), "\\u%04x", (unsigned)*p);
-        } else {
-            enc[0] = (char)*p;
-            n = 1u;
-        }
-        if (o + n >= cap) return false;
-        memcpy(out + o, enc, n);
-        o += n;
-    }
-    out[o] = '\0';
-    return true;
-}
-
 static int write_all(int fd, const void *buf, size_t len)
 {
     const uint8_t *p = (const uint8_t *)buf;
@@ -272,8 +249,8 @@ static int journal_write(WuBuOSTruncateMediator *m,
     }
     char task_esc[WUBU_OS_TRUNCATE_TASK_MAX * 2u];
     char path_esc[WUBU_OS_TRUNCATE_PATH_MAX * 2u];
-    if (!json_escape(d->task, task_esc, sizeof(task_esc)) ||
-        !json_escape(d->path, path_esc, sizeof(path_esc))) {
+    if (!wubu_json_escape_buf(task_esc, sizeof(task_esc), d->task) ||
+        !wubu_json_escape_buf(path_esc, sizeof(path_esc), d->path)) {
         m->stats.journal_write_failures++;
         return WUBU_OS_TRUNCATE_EJOURNAL;
     }

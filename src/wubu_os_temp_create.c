@@ -9,6 +9,7 @@
  * All decisions are retained in an ordered trace and optionally an NDJSON
  * journal for later wizard-training signal.
  */
+#include "wubu_json_util.h"
 #include "wubu_os_temp_create.h"
 
 #include <errno.h>
@@ -118,34 +119,6 @@ static bool temp_name_valid(const char *name)
     return strchr(name, '/') == NULL;
 }
 
-static void json_escape(const char *src, char *dst, size_t cap)
-{
-    size_t out = 0u;
-    if (cap == 0u) return;
-    for (const unsigned char *p = (const unsigned char *)src; p && *p; p++) {
-        const char *esc = NULL;
-        char one[8];
-        if (*p == '"') esc = "\\\"";
-        else if (*p == '\\') esc = "\\\\";
-        else if (*p == '\n') esc = "\\n";
-        else if (*p == '\r') esc = "\\r";
-        else if (*p == '\t') esc = "\\t";
-        else if (*p < 0x20u) {
-            snprintf(one, sizeof(one), "\\u%04x", (unsigned)*p);
-            esc = one;
-        }
-        size_t need = esc ? strlen(esc) : 1u;
-        if (out + need + 1u > cap) break;
-        if (esc) {
-            memcpy(dst + out, esc, need);
-            out += need;
-        } else {
-            dst[out++] = (char)*p;
-        }
-    }
-    dst[out] = '\0';
-}
-
 /* ==========================================================================
  * Config
  * ========================================================================== */
@@ -217,8 +190,8 @@ static int journal_write_decision(WuBuOSTempCreator *creator,
     }
     char task_esc[WUBU_OS_TEMP_TASK_MAX * 6u + 1u];
     char name_esc[WUBU_OS_TEMP_NAME_MAX * 6u + 1u];
-    json_escape(d->task_id, task_esc, sizeof(task_esc));
-    json_escape(d->name, name_esc, sizeof(name_esc));
+    wubu_json_escape_buf(task_esc, sizeof(task_esc), d->task_id);
+    wubu_json_escape_buf(name_esc, sizeof(name_esc), d->name);
     const char *verdict = d->verdict == WUBU_OS_TEMP_VERDICT_ALLOW ? "allow" : "deny";
     char line[1024];
     int n = snprintf(line, sizeof(line),

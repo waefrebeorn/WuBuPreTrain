@@ -167,6 +167,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_shell_util.c \
         src/wubu_os_shell_exec_allow.c \
         src/wubu_os_shell_json.c \
+        src/wubu_json_util.c \
         src/wubu_os_shell_redact.c \
         src/wubu_os_shell_tokenize.c \
         src/wubu_os_shell_policy.c \

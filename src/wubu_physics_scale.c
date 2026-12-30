@@ -8,6 +8,7 @@
  * absorption. Every decision is bounded by configurable physics thresholds
  * and a held-out BPC rollback guard.
  */
+#include "wubu_json_util.h"
 #include "wubu_physics_scale.h"
 #include "wubu_ball_lora.h"
 #include "wubu_model.h"
@@ -1795,25 +1796,6 @@ size_t wubu_process_peak_rss_bytes(void)
     return 0u;
 }
 
-static void scale_json_escape(FILE *fp, const char *s)
-{
-    fputc('"', fp);
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        switch (*p) {
-            case '"':  fputs("\\\"", fp); break;
-            case '\\': fputs("\\\\", fp); break;
-            case '\n': fputs("\\n", fp); break;
-            case '\r': fputs("\\r", fp); break;
-            case '\t': fputs("\\t", fp); break;
-            default:
-                if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned int)*p);
-                else fputc((int)*p, fp);
-                break;
-        }
-    }
-    fputc('"', fp);
-}
-
 int wubu_scale_write_json(const char *path, const char *mode,
                           const WuBuScaleSummary *summary,
                           const WuBuScaleEvent *events, size_t n_events)
@@ -1825,7 +1807,7 @@ int wubu_scale_write_json(const char *path, const char *mode,
     fprintf(fp, "{\n");
     fprintf(fp, "  \"schema\": \"wubu.physics_scale.live/1\",\n");
     fprintf(fp, "  \"mode\": ");
-    scale_json_escape(fp, mstr);
+    wubu_json_write_quoted(fp, mstr);
     fprintf(fp, ",\n");
     fprintf(fp, "  \"params_start\": %zu,\n", summary->params_start);
     fprintf(fp, "  \"params_final\": %zu,\n", summary->params_final);
@@ -1846,7 +1828,7 @@ int wubu_scale_write_json(const char *path, const char *mode,
         const WuBuScaleEvent *e = &events[i];
         fprintf(fp, "%s\n    {\"step\": %llu, \"kind\": ", (i == 0u) ? "" : ",",
                 (unsigned long long)e->step);
-        scale_json_escape(fp, e->kind);
+        wubu_json_write_quoted(fp, e->kind);
         fprintf(fp, ", \"params_before\": %zu, \"params_after\": %zu, "
                     "\"max_logit_delta\": %.9e, \"bpc_before\": %.6f, "
                     "\"bpc_after\": %.6f, \"max_bn2\": %.6f, "
@@ -1857,7 +1839,7 @@ int wubu_scale_write_json(const char *path, const char *mode,
                 e->bpc_before, e->bpc_after, e->max_bn2,
                 e->effective_rank_fraction, e->null_space_ratio,
                 e->fisher_rao_trace, e->entropy, e->loops);
-        scale_json_escape(fp, e->reason);
+        wubu_json_write_quoted(fp, e->reason);
         fputc('}', fp);
     }
     fprintf(fp, "%s]\n}\n", (n_events > 0u) ? "\n  " : "");

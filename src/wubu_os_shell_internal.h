@@ -172,7 +172,6 @@ bool              shell_lexical_join(const char *cwd_abs, const char *token,
                                      char *out, size_t cap);
 
 /* ---- JSON helpers (wubu_os_shell_json.c) ---- */
-size_t shell_json_escape(char *out, size_t cap, const char *src);
 int    shell_hex_val(char c);
 bool   shell_json_get_str(const char *line, const char *key,
                           char *out, size_t cap);

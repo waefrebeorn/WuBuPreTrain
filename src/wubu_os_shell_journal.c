@@ -4,6 +4,7 @@
  * Leaf of the wubu_os_shell session manager; cross-leaf contracts
  * live in wubu_os_shell_internal.h.
  */
+#include "wubu_json_util.h"
 #include "wubu_os_shell_internal.h"
 
 #include <errno.h>
@@ -37,8 +38,8 @@ int shell_record_build(const ShellRecord *r, char *line, size_t cap)
 {
     char cwd_esc[2u * WUBU_OS_SHELL_PATH_MAX];
     char cmd_esc[2u * WUBU_OS_SHELL_CMD_MAX];
-    shell_json_escape(cwd_esc, sizeof(cwd_esc), r->cwd);
-    shell_json_escape(cmd_esc, sizeof(cmd_esc), r->cmd);
+    wubu_json_escape_buf(cwd_esc, sizeof(cwd_esc), r->cwd);
+    wubu_json_escape_buf(cmd_esc, sizeof(cmd_esc), r->cmd);
     int n = snprintf(line, cap,
         "{\"seq\":%llu,\"cwd\":\"%s\",\"cmd\":\"%s\",\"policy\":%d,\"escape\":%d,"
         "\"exit\":%d,\"sig\":%d,\"timed_out\":%d,\"cancelled\":%d,\"dur_us\":%llu,"

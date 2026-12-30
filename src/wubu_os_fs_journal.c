@@ -12,6 +12,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "wubu_json_util.h"
 #include "wubu_os_fs_journal.h"
 #include "wubu_os_agent.h"
 
@@ -1411,24 +1412,6 @@ const char *wubu_os_fs_journal_perm_name(WuBuOSFsPermission perm)
     }
 }
 
-static void fs_json_escape(FILE *f, const char *s)
-{
-    if (!s) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"':  fputs("\\\"", f); break;
-        case '\\': fputs("\\\\", f); break;
-        case '\n': fputs("\\n", f); break;
-        case '\r': fputs("\\r", f); break;
-        case '\t': fputs("\\t", f); break;
-        default:
-            if (*p < 0x20u) fprintf(f, "\\u%04x", (unsigned)*p);
-            else fputc((int)*p, f);
-            break;
-        }
-    }
-}
-
 int wubu_os_fs_journal_status_json(FILE *f, const WuBuOSFsJournal *j)
 {
     if (!f || !j) return WUBU_OS_FS_EINVAL;
@@ -1437,7 +1420,7 @@ int wubu_os_fs_journal_status_json(FILE *f, const WuBuOSFsJournal *j)
         const WuBuOSFsMutation *m = &j->mutations[i];
         if (i > 0u) fputc(',', f);
         fputs("{\"path\":\"", f);
-        fs_json_escape(f, m->secret ? "<redacted>" : m->path);
+        wubu_json_escape_fp(f, m->secret ? "<redacted>" : m->path);
         fprintf(f, "\",\"secret\":%s,\"kind\":\"%s\",\"deleted\":%s,"
                    "\"existed_before\":%s,\"before_len\":%zu,"
                    "\"after_len\":%zu,\"before_sha\":\"%s\","
@@ -1453,7 +1436,7 @@ int wubu_os_fs_journal_status_json(FILE *f, const WuBuOSFsJournal *j)
         if (i > 0u) fputc(',', f);
         fprintf(f, "{\"id\":%llu,\"label\":\"",
                 (unsigned long long)j->snapshots[i].id);
-        fs_json_escape(f, j->snapshots[i].label);
+        wubu_json_escape_fp(f, j->snapshots[i].label);
         fprintf(f, "\",\"mutations\":%zu}", j->snapshots[i].mutation_count);
     }
     fprintf(f, "],\"stats\":{\"staged_writes\":%llu,\"staged_deletes\":%llu,"

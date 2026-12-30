@@ -2,6 +2,7 @@
  * wubu_rl_curriculum.c -- deterministic procedural verifiable curriculum for
  *                          D10 / D11 / D12.
  */
+#include "wubu_json_util.h"
 #include "wubu_rl_curriculum.h"
 
 #include <stdio.h>
@@ -463,16 +464,6 @@ int wubu_rl_curriculum_verify(const WuBuRlCurriculumItem *item, int64_t answer)
  * JSONL writer
  * ========================================================================== */
 
-static void rlcur_json_escape(FILE *f, const char *s)
-{
-    fputc('"', f);
-    for (const char *p = s; p && *p; p++) {
-        if (*p == '"' || *p == '\\') fputc('\\', f);
-        fputc(*p, f);
-    }
-    fputc('"', f);
-}
-
 int wubu_rl_curriculum_write_jsonl(const char *path,
                                    const WuBuRlCurriculumCfg *cfg)
 {
@@ -491,7 +482,7 @@ int wubu_rl_curriculum_write_jsonl(const char *path,
         const WuBuRlCurriculumItem *it = &items[i];
         fprintf(f, "{\"index\":%u,\"family\":%u,\"family_name\":",
                 it->index, it->family);
-        rlcur_json_escape(f, wubu_rl_curriculum_family_name(it->family));
+        wubu_json_write_quoted(f, wubu_rl_curriculum_family_name(it->family));
         fprintf(f, ",\"kind\":%u,\"seed\":%llu,\"expected\":%lld,",
                 it->kind, (unsigned long long)it->seed,
                 (long long)it->expected);
@@ -499,11 +490,11 @@ int wubu_rl_curriculum_write_jsonl(const char *path,
                 it->has_hint ? "true" : "false", (long long)it->hint,
                 it->reverse ? "true" : "false");
         fprintf(f, "\"pair_id\":");
-        rlcur_json_escape(f, it->pair_id);
+        wubu_json_write_quoted(f, it->pair_id);
         fprintf(f, ",\"prompt\":");
-        rlcur_json_escape(f, it->prompt);
+        wubu_json_write_quoted(f, it->prompt);
         fprintf(f, ",\"verify_expr\":");
-        rlcur_json_escape(f, it->verify_expr);
+        wubu_json_write_quoted(f, it->verify_expr);
         fprintf(f, "}\n");
     }
     if (fclose(f) != 0) { free(items); return -1; }

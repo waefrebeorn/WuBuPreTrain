@@ -17,6 +17,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "wubu_json_util.h"
 #include "wubu_os_audit_log.h"
 #include "wubu_os_agent.h"
 
@@ -900,24 +901,6 @@ void wubu_os_audit_hex(const uint8_t *bytes, size_t len, char *out, size_t cap)
     out[pos] = '\0';
 }
 
-static void audit_json_escape(FILE *fp, const char *s)
-{
-    if (!fp || !s) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"': fputs("\\\"", fp); break;
-        case '\\': fputs("\\\\", fp); break;
-        case '\n': fputs("\\n", fp); break;
-        case '\r': fputs("\\r", fp); break;
-        case '\t': fputs("\\t", fp); break;
-        default:
-            if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned)*p);
-            else fputc((int)*p, fp);
-            break;
-        }
-    }
-}
-
 int wubu_os_audit_export_fp(FILE *fp, const WuBuOSAuditLog *log)
 {
     if (!fp || !log || !log->ready) return WUBU_OS_AUDIT_EINVAL;
@@ -930,25 +913,25 @@ int wubu_os_audit_export_fp(FILE *fp, const WuBuOSAuditLog *log)
         wubu_os_audit_hex(r->hash, WUBU_OS_AUDIT_SHA256_BYTES,
                           hash_hex, sizeof(hash_hex));
         fputs("{\"actor\":\"", fp);
-        audit_json_escape(fp, r->actor);
+        wubu_json_escape_fp(fp, r->actor);
         fputs("\",\"agent\":\"", fp);
-        audit_json_escape(fp, log->cfg.agent_id);
+        wubu_json_escape_fp(fp, log->cfg.agent_id);
         fputs("\",\"detail\":\"", fp);
-        audit_json_escape(fp, r->detail);
+        wubu_json_escape_fp(fp, r->detail);
         fputs("\",\"hash\":\"", fp);
         fputs(hash_hex, fp);
         fprintf(fp, "\",\"kind\":%u,\"prev_hash\":\"%s\",\"principal\":\"",
                 (unsigned)r->kind, prev_hex);
-        audit_json_escape(fp, log->cfg.principal);
+        wubu_json_escape_fp(fp, log->cfg.principal);
         fputs("\",\"recorder\":\"", fp);
-        audit_json_escape(fp, log->cfg.recorder_id);
+        wubu_json_escape_fp(fp, log->cfg.recorder_id);
         fprintf(fp,
                 "\",\"schema\":\"wubu_audit_trace\",\"seq\":%llu,"
                 "\"target\":%llu,\"tick\":%llu,\"tool\":\"",
                 (unsigned long long)r->seq,
                 (unsigned long long)r->target,
                 (unsigned long long)r->tick);
-        audit_json_escape(fp, r->tool);
+        wubu_json_escape_fp(fp, r->tool);
         fputs("\",\"verdict\":\"", fp);
         fputs(wubu_os_audit_verdict_name(r->verdict), fp);
         fputs("\"}\n", fp);

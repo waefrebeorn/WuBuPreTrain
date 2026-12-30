@@ -14,6 +14,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "wubu_json_util.h"
 #include "wubu_os_cwd.h"
 
 #include <dirent.h>
@@ -589,32 +590,15 @@ const char *wubu_os_cwd_reason_name(uint8_t reason)
     }
 }
 
-static void cwd_json_escape(FILE *f, const char *s)
-{
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-            case '"':  fputs("\\\"", f); break;
-            case '\\': fputs("\\\\", f); break;
-            case '\n': fputs("\\n", f); break;
-            case '\r': fputs("\\r", f); break;
-            case '\t': fputs("\\t", f); break;
-            default:
-                if (*p < 0x20u) fprintf(f, "\\u%04x", (unsigned)*p);
-                else fputc((int)*p, f);
-                break;
-        }
-    }
-}
-
 int wubu_os_cwd_status_json(const WuBuOSCwdSession *session, FILE *f)
 {
     if (!session || !f) return WUBU_OS_CWD_EINVAL;
     fputs("{\"ready\":", f);
     fputs(session->ready ? "true" : "false", f);
     fputs(",\"view_root\":\"", f);
-    cwd_json_escape(f, session->view_root);
+    wubu_json_escape_fp(f, session->view_root);
     fputs("\",\"cwd\":\"", f);
-    cwd_json_escape(f, session->cwd);
+    wubu_json_escape_fp(f, session->cwd);
     fprintf(f, "\",\"trace_count\":%u,\"seq\":%llu,\"chain_digest\":%llu,"
                "\"stats\":{\"chdir_requests\":%llu,\"chdir_allowed\":%llu,"
                "\"chdir_denied\":%llu,\"launch_requests\":%llu,"
@@ -658,9 +642,9 @@ int wubu_os_cwd_export_trace_jsonl(const WuBuOSCwdSession *session,
                 wubu_os_cwd_op_name(d->op),
                 d->verdict == WUBU_OS_CWD_VERDICT_ALLOW ? "allow" : "deny",
                 wubu_os_cwd_reason_name(d->reason));
-        cwd_json_escape(f, d->requested);
+        wubu_json_escape_fp(f, d->requested);
         fputs("\",\"resolved\":\"", f);
-        cwd_json_escape(f, d->resolved);
+        wubu_json_escape_fp(f, d->resolved);
         fprintf(f, "\",\"digest\":\"%016llx\"}\n",
                 (unsigned long long)d->chain_digest);
     }

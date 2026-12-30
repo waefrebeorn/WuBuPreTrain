@@ -7,6 +7,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "wubu_json_util.h"
 #include "wubu_os_rmdir.h"
 
 #include <dirent.h>
@@ -436,41 +437,18 @@ static uint64_t rmdir_chain_append(uint64_t chain, const WuBuOSRmdirDecision *d)
     return h;
 }
 
-static void rmdir_json_escape(FILE *fp, const char *s)
-{
-    if (!s) s = "";
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"':  fputs("\\\"", fp); break;
-        case '\\': fputs("\\\\", fp); break;
-        case '\b': fputs("\\b", fp);  break;
-        case '\f': fputs("\\f", fp);  break;
-        case '\n': fputs("\\n", fp);  break;
-        case '\r': fputs("\\r", fp);  break;
-        case '\t': fputs("\\t", fp);  break;
-        default:
-            if (*p < 0x20u) {
-                fprintf(fp, "\\u%04x", (unsigned)*p);
-            } else {
-                fputc((int)*p, fp);
-            }
-            break;
-        }
-    }
-}
-
 static void rmdir_emit_json(FILE *fp, const WuBuOSRmdirDecision *d)
 {
     fputs("{\"schema\":\"wubu_wizard_trace\",\"kind\":\"fs_rmdir\"", fp);
     fprintf(fp, ",\"seq\":%llu", (unsigned long long)d->seq);
     fputs(",\"task\":\"", fp);
-    rmdir_json_escape(fp, d->task_id);
+    wubu_json_escape_fp(fp, d->task_id);
     fputs("\",\"path\":\"", fp);
-    rmdir_json_escape(fp, d->path);
+    wubu_json_escape_fp(fp, d->path);
     fputs("\",\"verdict\":\"", fp);
-    rmdir_json_escape(fp, wubu_os_rmdir_verdict_name(d->verdict));
+    wubu_json_escape_fp(fp, wubu_os_rmdir_verdict_name(d->verdict));
     fputs("\",\"reason\":\"", fp);
-    rmdir_json_escape(fp, wubu_os_rmdir_reason_name(d->reason));
+    wubu_json_escape_fp(fp, wubu_os_rmdir_reason_name(d->reason));
     fprintf(fp, "\",\"error\":%d,\"digest\":%llu}\n",
             (int)d->error, (unsigned long long)d->digest);
 }

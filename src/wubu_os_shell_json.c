@@ -4,6 +4,7 @@
  * Leaf of the wubu_os_shell session manager; cross-leaf contracts
  * live in wubu_os_shell_internal.h.
  */
+#include "wubu_json_util.h"
 #include "wubu_os_shell_internal.h"
 
 #include <errno.h>
@@ -15,40 +16,6 @@
 /* ------------------------------------------------------------------------- */
 /* JSON string helpers                                                       */
 /* ------------------------------------------------------------------------- */
-
-size_t shell_json_escape(char *out, size_t cap, const char *src)
-{
-    size_t pos = 0u;
-    if (!src) src = "";
-    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
-        const char *rep = NULL;
-        char esc[8];
-        switch (*p) {
-        case '"':  rep = "\\\""; break;
-        case '\\': rep = "\\\\"; break;
-        case '\n': rep = "\\n"; break;
-        case '\r': rep = "\\r"; break;
-        case '\t': rep = "\\t"; break;
-        default:
-            if (*p < 0x20u) {
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
-                rep = esc;
-            }
-            break;
-        }
-        if (rep) {
-            size_t rlen = strlen(rep);
-            if (pos + rlen + 1u >= cap) break;
-            memcpy(out + pos, rep, rlen);
-            pos += rlen;
-        } else {
-            if (pos + 1u >= cap) break;
-            out[pos++] = (char)*p;
-        }
-    }
-    out[pos] = '\0';
-    return pos;
-}
 
 int shell_hex_val(char c)
 {

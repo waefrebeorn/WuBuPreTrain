@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "wubu_json_util.h"
 #include "wubu_omni_systems.h"
 
 #include <errno.h>
@@ -229,40 +230,6 @@ static void draw_text_rgb(uint8_t *image, uint32_t width, uint32_t height,
     }
 }
 
-static int json_escape(const char *src, char *dst, size_t cap)
-{
-    size_t out = 0;
-    for (size_t i = 0; src[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c == '"' || c == '\\') {
-            if (out + 2u >= cap) {
-                return WUBU_SYS_ERR_BOUNDS;
-            }
-            dst[out++] = '\\';
-            dst[out++] = (char)c;
-        } else if (c < 0x20u) {
-            if (out + 6u >= cap) {
-                return WUBU_SYS_ERR_BOUNDS;
-            }
-            int n = snprintf(dst + out, cap - out, "\\u%04x", (unsigned)c);
-            if (n < 0) {
-                return WUBU_SYS_ERR_INVALID;
-            }
-            out += (size_t)n;
-        } else {
-            if (out + 1u >= cap) {
-                return WUBU_SYS_ERR_BOUNDS;
-            }
-            dst[out++] = (char)c;
-        }
-    }
-    if (out >= cap) {
-        return WUBU_SYS_ERR_BOUNDS;
-    }
-    dst[out] = '\0';
-    return WUBU_SYS_OK;
-}
-
 static const char *synth_doc_kind_name(WuBuSynthDocKind kind)
 {
     switch (kind) {
@@ -423,7 +390,7 @@ int wubu_sys_synth_doc_generate(const WuBuSynthDocCfg *cfg, const char *text,
 
     if (ground_truth != NULL && ground_truth_cap > 0u) {
         char escaped[256];
-        if (json_escape(text, escaped, sizeof(escaped)) != WUBU_SYS_OK) {
+        if (!wubu_json_escape_buf(escaped, sizeof(escaped), text)) {
             return WUBU_SYS_ERR_BOUNDS;
         }
         int n = snprintf(ground_truth, ground_truth_cap,

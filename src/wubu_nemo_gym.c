@@ -6,6 +6,7 @@
  * through WuBuNemoGymConfig or WuBuGymKnobs; no literal threshold lives in the
  * loop bodies.
  */
+#include "wubu_json_util.h"
 #include "wubu_nemo_gym.h"
 
 #include <math.h>
@@ -1119,24 +1120,6 @@ int wubu_gym_harden(const WuBuNemoGymConfig *cfg, const WuBuGymKnobs *knobs,
  * JSON writers (CLI reports + Devil's Advocacy docket)
  * ========================================================================== */
 
-static void gym_json_escape(FILE *f, const char *s)
-{
-    if (!s) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"': fputs("\\\"", f); break;
-        case '\\': fputs("\\\\", f); break;
-        case '\n': fputs("\\n", f); break;
-        case '\r': fputs("\\r", f); break;
-        case '\t': fputs("\\t", f); break;
-        default:
-            if (*p < 0x20u) fprintf(f, "\\u%04x", (unsigned)*p);
-            else fputc((int)*p, f);
-            break;
-        }
-    }
-}
-
 static double gym_json_num(double v)
 {
     return isfinite(v) ? v : 0.0;
@@ -1217,13 +1200,13 @@ int wubu_gym_write_harden_json(FILE *f, const WuBuGymHardenReport *rep)
     for (uint32_t i = 0u; i < rep->n_charges && i < WUBU_GYM_MAX_CHARGES; i++) {
         const WuBuGymHardenCharge *ch = &rep->charges[i];
         fprintf(f, "    {\n");
-        fprintf(f, "      \"id\": \""); gym_json_escape(f, ch->id); fprintf(f, "\",\n");
-        fprintf(f, "      \"category\": \""); gym_json_escape(f, ch->category); fprintf(f, "\",\n");
-        fprintf(f, "      \"critic_charge\": \""); gym_json_escape(f, ch->critic_charge); fprintf(f, "\",\n");
-        fprintf(f, "      \"evidence_path\": \""); gym_json_escape(f, ch->evidence_path); fprintf(f, "\",\n");
-        fprintf(f, "      \"defender_rebuttal\": \""); gym_json_escape(f, ch->defender_rebuttal); fprintf(f, "\",\n");
-        fprintf(f, "      \"judge_verdict\": \""); gym_json_escape(f, ch->judge_verdict); fprintf(f, "\",\n");
-        fprintf(f, "      \"recommended_fix\": \""); gym_json_escape(f, ch->recommended_fix); fprintf(f, "\",\n");
+        fprintf(f, "      \"id\": \""); wubu_json_escape_fp(f, ch->id); fprintf(f, "\",\n");
+        fprintf(f, "      \"category\": \""); wubu_json_escape_fp(f, ch->category); fprintf(f, "\",\n");
+        fprintf(f, "      \"critic_charge\": \""); wubu_json_escape_fp(f, ch->critic_charge); fprintf(f, "\",\n");
+        fprintf(f, "      \"evidence_path\": \""); wubu_json_escape_fp(f, ch->evidence_path); fprintf(f, "\",\n");
+        fprintf(f, "      \"defender_rebuttal\": \""); wubu_json_escape_fp(f, ch->defender_rebuttal); fprintf(f, "\",\n");
+        fprintf(f, "      \"judge_verdict\": \""); wubu_json_escape_fp(f, ch->judge_verdict); fprintf(f, "\",\n");
+        fprintf(f, "      \"recommended_fix\": \""); wubu_json_escape_fp(f, ch->recommended_fix); fprintf(f, "\",\n");
         fprintf(f, "      \"clean_reward\": %.9g,\n", gym_json_num(ch->clean_reward));
         fprintf(f, "      \"perturbed_reward\": %.9g,\n", gym_json_num(ch->perturbed_reward));
         fprintf(f, "      \"hardened_reward\": %.9g,\n", gym_json_num(ch->hardened_reward));

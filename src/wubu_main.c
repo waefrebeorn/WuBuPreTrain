@@ -1,3 +1,4 @@
+#include "wubu_json_util.h"
 #include "wubu_model.h"
 #include "wubu_omni.h"
 #include "wubu_plato_key.h"
@@ -436,27 +437,6 @@ typedef struct {
     bool     save_opt;
 } WuBuFamilyScaleCli;
 
-static void family_json_escape(FILE *fp, const char *s)
-{
-    fputc('"', fp);
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-            switch (*p) {
-                case '"':  fputs("\\\"", fp); break;
-                case '\\': fputs("\\\\", fp); break;
-                case '\n': fputs("\\n", fp);  break;
-                case '\r': fputs("\\r", fp);  break;
-                case '\t': fputs("\\t", fp);  break;
-                default:
-                    if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned int)*p);
-                    else fputc((int)*p, fp);
-                    break;
-            }
-        }
-    }
-    fputc('"', fp);
-}
-
 static int family_write_scale_report(const char *path,
                                      const WuBuFamilyScaleCli *a,
                                      const WuBuFamilyPlan *plan,
@@ -475,9 +455,9 @@ static int family_write_scale_report(const char *path,
                     rep->growth_parity_ok && rep->bpc_guard_ok && rep->interior_ok;
     fprintf(fp, "{\n");
     fprintf(fp, "  \"schema\": \"wubu.family.scale.report\",\n");
-    fprintf(fp, "  \"input\": "); family_json_escape(fp, a->load_path); fprintf(fp, ",\n");
-    fprintf(fp, "  \"output\": "); family_json_escape(fp, a->save_path); fprintf(fp, ",\n");
-    fprintf(fp, "  \"validation\": "); family_json_escape(fp, a->val_path); fprintf(fp, ",\n");
+    fprintf(fp, "  \"input\": "); wubu_json_write_quoted(fp, a->load_path); fprintf(fp, ",\n");
+    fprintf(fp, "  \"output\": "); wubu_json_write_quoted(fp, a->save_path); fprintf(fp, ",\n");
+    fprintf(fp, "  \"validation\": "); wubu_json_write_quoted(fp, a->val_path); fprintf(fp, ",\n");
     fprintf(fp, "  \"ok\": %s,\n", ok ? "true" : "false");
     fprintf(fp, "  \"returncode\": %d,\n", rc);
     fprintf(fp, "  \"target\": {\"params\": %zu, \"layers\": %u, \"ff\": %u, \"loops\": %u},\n",
@@ -525,7 +505,7 @@ static int family_write_scale_report(const char *path,
     fprintf(fp, "  \"reload_bpc\": %.8f,\n", reload_bpc);
     fprintf(fp, "  \"reload_max_bn2\": %.8f,\n", reload_bn2);
     fprintf(fp, "  \"reload_bpc_delta\": %.8f,\n", reload_bpc_delta);
-    fprintf(fp, "  \"error\": "); family_json_escape(fp, rep->error); fprintf(fp, "\n");
+    fprintf(fp, "  \"error\": "); wubu_json_write_quoted(fp, rep->error); fprintf(fp, "\n");
     fprintf(fp, "}\n");
     int close_rc = fclose(fp);
     return close_rc == 0 ? 0 : -1;

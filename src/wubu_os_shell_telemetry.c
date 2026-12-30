@@ -4,6 +4,7 @@
  * Leaf of the wubu_os_shell session manager; cross-leaf contracts
  * live in wubu_os_shell_internal.h.
  */
+#include "wubu_json_util.h"
 #include "wubu_os_shell_internal.h"
 
 #include <errno.h>
@@ -21,7 +22,7 @@ int shell_write_telemetry(WuBuOSShellSession *s, const ShellTelemetry *t)
     if (s->telemetry_events >= s->cfg.max_telemetry_records) return WUBU_OS_SHELL_OK;
 
     char cmd_esc[2u * WUBU_OS_SHELL_CMD_MAX];
-    shell_json_escape(cmd_esc, sizeof(cmd_esc), t->cmd_redacted);
+    wubu_json_escape_buf(cmd_esc, sizeof(cmd_esc), t->cmd_redacted);
     char line[WUBU_OS_SHELL_LINE_MAX];
     int n = snprintf(line, sizeof(line),
         "{\"session_id\":\"%s\",\"seq\":%llu,\"action\":\"%s\","

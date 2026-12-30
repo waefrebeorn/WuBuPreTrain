@@ -7,6 +7,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "wubu_json_util.h"
 #include "wubu_os_unlink.h"
 
 #include <errno.h>
@@ -327,25 +328,6 @@ static void release_owned_by_path(WuBuOSUnlinkEngine *engine,
  * Decision trace and journal
  * ========================================================================== */
 
-static void json_escape(const char *src, char *dst, size_t cap)
-{
-    size_t pos = 0u;
-    if (!dst || cap == 0u) return;
-    for (const unsigned char *p = (const unsigned char *)src;
-         p && *p && pos + 7u < cap; p++) {
-        if (*p == '"' || *p == '\\') {
-            dst[pos++] = '\\';
-            dst[pos++] = (char)*p;
-        } else if (*p < 0x20u) {
-            pos += (size_t)snprintf(dst + pos, cap - pos, "\\u%04x",
-                                    (unsigned int)*p);
-        } else {
-            dst[pos++] = (char)*p;
-        }
-    }
-    dst[pos < cap ? pos : cap - 1u] = '\0';
-}
-
 static void journal_write_decision(WuBuOSUnlinkEngine *engine,
                                    const WuBuOSUnlinkDecision *d)
 {
@@ -354,8 +336,8 @@ static void journal_write_decision(WuBuOSUnlinkEngine *engine,
         ? "allow" : "deny";
     char esc_path[WUBU_OS_UNLINK_PATH_MAX * 2u];
     char esc_rel[WUBU_OS_UNLINK_PATH_MAX * 2u];
-    json_escape(d->path, esc_path, sizeof(esc_path));
-    json_escape(d->relative, esc_rel, sizeof(esc_rel));
+    wubu_json_escape_buf(esc_path, sizeof(esc_path), d->path);
+    wubu_json_escape_buf(esc_rel, sizeof(esc_rel), d->relative);
 
     char line[WUBU_OS_UNLINK_PATH_MAX * 4u + 256u];
     int n = snprintf(line, sizeof(line),

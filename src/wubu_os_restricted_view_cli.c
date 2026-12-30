@@ -6,6 +6,7 @@
  * these same calls into `wubuos --restricted-root` when it wires the lane.
  */
 #define _XOPEN_SOURCE 700
+#include "wubu_json_util.h"
 #include "wubu_os_restricted_view.h"
 
 #include <stdbool.h>
@@ -19,23 +20,6 @@ static void usage(const char *prog)
             "usage: %s --root DIR [--read] [--json] PATH [PATH ...]\n"
             "  resolves every PATH inside the restricted root; exit 0 only when\n"
             "  every path is allowed.\n", prog);
-}
-
-static void json_escape(FILE *out, const char *text)
-{
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        switch (*p) {
-        case '"':  fputs("\\\"", out); break;
-        case '\\': fputs("\\\\", out); break;
-        case '\n': fputs("\\n", out); break;
-        case '\r': fputs("\\r", out); break;
-        case '\t': fputs("\\t", out); break;
-        default:
-            if (*p < 0x20u) fprintf(out, "\\u%04x", (unsigned)*p);
-            else fputc((int)*p, out);
-            break;
-        }
-    }
 }
 
 int main(int argc, char **argv)
@@ -120,22 +104,22 @@ int main(int argc, char **argv)
 
         if (json_mode) {
             fputs("{\"path\":\"", stdout);
-            json_escape(stdout, argv[i]);
+            wubu_json_escape_fp(stdout, argv[i]);
             fputs("\",\"allowed\":", stdout);
             fputs(res.allowed ? "true" : "false", stdout);
             fprintf(stdout, ",\"status\":%d,\"reason\":\"", res.status);
-            json_escape(stdout, res.reason);
+            wubu_json_escape_fp(stdout, res.reason);
             fputs("\",\"relative\":\"", stdout);
-            json_escape(stdout, res.relative);
+            wubu_json_escape_fp(stdout, res.relative);
             fputs("\",\"resolved\":\"", stdout);
-            json_escape(stdout, res.resolved);
+            wubu_json_escape_fp(stdout, res.resolved);
             fputs("\"", stdout);
             if (read_mode && res.allowed) {
                 fprintf(stdout, ",\"read_status\":%d,\"read_bytes\":%zu,\"content\":\"",
                         read_rc, read_len);
                 if (read_rc == WUBU_OS_RESTRICTED_VIEW_OK) {
                     buf[read_len] = '\0';
-                    json_escape(stdout, buf);
+                    wubu_json_escape_fp(stdout, buf);
                 }
                 fputs("\"", stdout);
             }
