@@ -47,6 +47,8 @@ test_plato_absorb
 test_plato_absorb_san
 test_flex_train
 test_flex_train_san
+test_flex_infer_mtp_exact
+test_flex_infer_mtp_exact_san
 *.o
 *.a
 *.d
