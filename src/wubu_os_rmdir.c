@@ -78,6 +78,7 @@ static uint8_t rmdir_status_to_reason(int status)
     case WUBU_OS_RMDIR_EBOUND:    return WUBU_OS_RMDIR_REASON_BOUND;
     case WUBU_OS_RMDIR_EINVAL:    return WUBU_OS_RMDIR_REASON_INVALID;
     case WUBU_OS_RMDIR_EIO:       return WUBU_OS_RMDIR_REASON_IO;
+    case WUBU_OS_RMDIR_EIDENTITY: return WUBU_OS_RMDIR_REASON_IDENTITY_CHANGED;
     default:                      return WUBU_OS_RMDIR_REASON_INVALID;
     }
 }
@@ -363,6 +364,19 @@ static int rmdir_find_owned(const WuBuOSRmdirContext *ctx, const char *abs,
     return WUBU_OS_RMDIR_ENOENT;
 }
 
+static int rmdir_find_owned_by_inode(const WuBuOSRmdirContext *ctx,
+                                     uint64_t dev, uint64_t ino,
+                                     uint32_t *out_index)
+{
+    for (uint32_t i = 0u; i < ctx->owned_count; i++) {
+        if (ctx->owned[i].dev == dev && ctx->owned[i].ino == ino) {
+            if (out_index) *out_index = i;
+            return WUBU_OS_RMDIR_OK;
+        }
+    }
+    return WUBU_OS_RMDIR_ENOENT;
+}
+
 static void rmdir_remove_owned(WuBuOSRmdirContext *ctx, uint32_t index)
 {
     if (index >= ctx->owned_count) return;
@@ -399,10 +413,22 @@ int wubu_os_rmdir_register(WuBuOSRmdirContext *ctx, const char *task_id,
 
     uint32_t idx = 0u;
     if (rmdir_find_owned(ctx, abs, &idx) == WUBU_OS_RMDIR_OK) {
-        if (strcmp(ctx->owned[idx].task_id, task_id) == 0) {
-            return WUBU_OS_RMDIR_OK;
+        if (strcmp(ctx->owned[idx].task_id, task_id) != 0) {
+            return WUBU_OS_RMDIR_ECROSS;
         }
-        return WUBU_OS_RMDIR_ECROSS;
+        if (ctx->owned[idx].dev != (uint64_t)st.st_dev ||
+            ctx->owned[idx].ino != (uint64_t)st.st_ino) {
+            return WUBU_OS_RMDIR_EIDENTITY;
+        }
+        return WUBU_OS_RMDIR_OK;
+    }
+    if (rmdir_find_owned_by_inode(ctx, (uint64_t)st.st_dev,
+                                  (uint64_t)st.st_ino, &idx) ==
+        WUBU_OS_RMDIR_OK) {
+        if (strcmp(ctx->owned[idx].task_id, task_id) != 0) {
+            return WUBU_OS_RMDIR_ECROSS;
+        }
+        return WUBU_OS_RMDIR_OK;
     }
     if (ctx->owned_count >= ctx->cfg.max_owned_dirs) {
         return WUBU_OS_RMDIR_EBOUND;
@@ -410,6 +436,8 @@ int wubu_os_rmdir_register(WuBuOSRmdirContext *ctx, const char *task_id,
 
     WuBuOSRmdirOwnedDir *e = &ctx->owned[ctx->owned_count++];
     memset(e, 0, sizeof(*e));
+    e->dev = (uint64_t)st.st_dev;
+    e->ino = (uint64_t)st.st_ino;
     if (rmdir_copy_str(e->task_id, sizeof(e->task_id), task_id) != 0 ||
         rmdir_copy_str(e->path, sizeof(e->path), abs) != 0) {
         ctx->owned_count--;
@@ -535,6 +563,34 @@ static int rmdir_finish_deny(WuBuOSRmdirContext *ctx, const char *task_id,
     return status;
 }
 
+static int rmdir_resolve_owned(const WuBuOSRmdirContext *ctx,
+                               const char *abs, const struct stat *st,
+                               const char *task_id, uint32_t *out_index)
+{
+    uint32_t idx = 0u;
+    if (rmdir_find_owned(ctx, abs, &idx) == WUBU_OS_RMDIR_OK) {
+        if (strcmp(ctx->owned[idx].task_id, task_id) != 0) {
+            return WUBU_OS_RMDIR_ECROSS;
+        }
+        if (ctx->owned[idx].dev != (uint64_t)st->st_dev ||
+            ctx->owned[idx].ino != (uint64_t)st->st_ino) {
+            return WUBU_OS_RMDIR_EIDENTITY;
+        }
+        *out_index = idx;
+        return WUBU_OS_RMDIR_OK;
+    }
+    if (rmdir_find_owned_by_inode(ctx, (uint64_t)st->st_dev,
+                                  (uint64_t)st->st_ino, &idx) ==
+        WUBU_OS_RMDIR_OK) {
+        if (strcmp(ctx->owned[idx].task_id, task_id) != 0) {
+            return WUBU_OS_RMDIR_ECROSS;
+        }
+        *out_index = idx;
+        return WUBU_OS_RMDIR_OK;
+    }
+    return WUBU_OS_RMDIR_ENOTOWNED;
+}
+
 int wubu_os_rmdir_remove(WuBuOSRmdirContext *ctx, const char *task_id,
                          const char *path, WuBuOSRmdirDecision *out)
 {
@@ -586,15 +642,11 @@ int wubu_os_rmdir_remove(WuBuOSRmdirContext *ctx, const char *task_id,
     }
 
     uint32_t owned_idx = 0u;
-    if (rmdir_find_owned(ctx, abs, &owned_idx) != WUBU_OS_RMDIR_OK) {
+    rc = rmdir_resolve_owned(ctx, abs, &st, task_id, &owned_idx);
+    if (rc != WUBU_OS_RMDIR_OK) {
+        probe_cross = (rc == WUBU_OS_RMDIR_ECROSS);
         close(parent);
-        return rmdir_finish_deny(ctx, task_id, path, WUBU_OS_RMDIR_ENOTOWNED,
-                                 false, false, false, out);
-    }
-    if (strcmp(ctx->owned[owned_idx].task_id, task_id) != 0) {
-        probe_cross = true;
-        close(parent);
-        return rmdir_finish_deny(ctx, task_id, path, WUBU_OS_RMDIR_ECROSS,
+        return rmdir_finish_deny(ctx, task_id, path, rc,
                                  false, probe_cross, false, out);
     }
 
@@ -692,6 +744,7 @@ const char *wubu_os_rmdir_reason_name(uint8_t reason)
     case WUBU_OS_RMDIR_REASON_INVALID:       return "invalid";
     case WUBU_OS_RMDIR_REASON_BOUND:         return "bound";
     case WUBU_OS_RMDIR_REASON_IO:            return "io";
+    case WUBU_OS_RMDIR_REASON_IDENTITY_CHANGED: return "identity_changed";
     default:                                 return "unknown";
     }
 }
@@ -719,6 +772,7 @@ const char *wubu_os_rmdir_status_name(int status)
     case WUBU_OS_RMDIR_ESYMLINK:  return "symlink";
     case WUBU_OS_RMDIR_EBOUND:    return "bound";
     case WUBU_OS_RMDIR_EIO:       return "io";
+    case WUBU_OS_RMDIR_EIDENTITY: return "identity_changed";
     default:                      return "unknown";
     }
 }

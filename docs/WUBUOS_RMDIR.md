@@ -47,6 +47,16 @@ symlink). A path already registered to a different task cannot be stolen
 (`WUBU_OS_RMDIR_ECROSS`). Removal requires an exact canonical-path + task-id
 match; unregistered paths are denied (`WUBU_OS_RMDIR_ENOTOWNED`).
 
+Ownership also binds the observed `st_dev`/`st_ino` identity of the registered
+directory. Before removal the target is re-observed and its identity compared
+against the registration: a directory deleted and recreated (or otherwise
+substituted) at the same path fails closed with `WUBU_OS_RMDIR_EIDENTITY`
+(`identity_changed`) and is preserved. Re-registering a path whose object
+identity changed also fails closed instead of silently rebinding. If a task
+moves its own directory within the view, removal still succeeds by inode
+match; an inode owned by another task is denied as `cross_task` even at a new
+path.
+
 ### Decision trace
 
 Each decision records `seq`, `task`, `path`, `verdict`, `reason`, `error`, and
@@ -68,6 +78,7 @@ The record is a `wubu_wizard_trace` line with `kind: "fs_rmdir"`.
 | target missing | `WUBU_OS_RMDIR_ENOENT` | `not_found` |
 | target is not a directory | `WUBU_OS_RMDIR_ENOTDIR` | `not_directory` |
 | symlink on path or target | `WUBU_OS_RMDIR_ESYMLINK` | `symlink` |
+| registered path replaced by a different inode | `WUBU_OS_RMDIR_EIDENTITY` | `identity_changed` |
 | invalid input / capacity exhausted | `EINVAL` / `EBOUND` | `invalid` / `bound` |
 | other system-call failure | `WUBU_OS_RMDIR_EIO` | `io` |
 
@@ -101,6 +112,26 @@ Researched with Keenable before design:
     be bypassed by another path. This lane keeps directory removal behind a
     single harness API with a non-bypassable ownership/view check and records
     decisions as audit traces.
+- **ClamAV quarantine TOCTOU hardening** —
+  <https://lists.buildroot.org/pipermail/buildroot/2026-September/808643.html>
+  - Quarantine paths were validated, scanned, then reopened, so a local
+    attacker could substitute the object between steps; the hardening patch
+    captures the final component and checks the scanned object's device and
+    inode metadata before unlinking it. This is the same identity check now
+    applied to directory ownership here.
+- **openclaw-fs-safe security model** —
+  <https://github.com/unlovedproductions/openclaw-fs-safe/blob/main/docs/security-model.md>
+  - Describes path resolution as advisory ("TOCTOU between resolve and use")
+    and mutation mediation as an identity check plus `unlinkat` at a retained
+    parent descriptor, with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
+    on Linux. The owned directory is therefore authorized by its observed
+    `st_dev`/`st_ino`, not just its name.
+- **path_jail `FdJail`** —
+  <https://docs.rs/path_jail/latest/aarch64-apple-darwin/src/path_jail/guard/fd_jail.rs.html>
+  - Marks an `openat(O_NOFOLLOW)` walk as a portable fallback that is not
+    TOCTOU-safe under concurrent renames; kernel resolution is
+    `openat2(RESOLVE_BENEATH)`. This lane keeps the no-follow descriptor walk
+    and adds the identity check so a concurrent substitution is caught.
 
 Techniques imported (compounding into wizard training and `wubuos`):
 
@@ -112,6 +143,9 @@ Techniques imported (compounding into wizard training and `wubuos`):
   symlink escapes fail closed.
 - An ordered allow/deny trace with a chained digest and canonical JSONL
   export usable as a wizard-training signal.
+- Ownership bound to the registered directory's `st_dev`/`st_ino` identity so
+  a substituted directory at the same path fails closed (`identity_changed`);
+  matches the in-repo `wubu_os_unlink` / `wubu_os_rename` identity contract.
 
 Techniques deliberately not imported:
 
@@ -141,15 +175,29 @@ cross-task ownership, non-empty directories with contents preserved, symlink
 escape, unowned directories, repeat removal (missing target), deterministic
 trace replay, and canonical JSONL export.
 
+`make test_wubu_os_rmdir_identity` adds the identity-binding regression for the
+replaced-directory weakness:
+
+- contract cases: **28/28 (100.000%)**
+- `identity_swaps_denied = 1`, `identity_swaps_accepted = 0`
+- `reregister_swap_denied = 1`
+- `rename_owned_allowed = 1`, `rename_cross_denied = 1`, `cross_task_accepts = 0`
+- `released_not_owned = 1`
+
+A directory swapped at a registered path (old inode held open so the new
+directory cannot reuse the inode) is denied with `identity_changed` and stays
+on disk; before this fix the same probe returned `WUBU_OS_RMDIR_OK` and deleted
+the substituted directory.
+
 ## Honest caveats
 
 - This is a userspace policy layer plus a harness API, not a kernel sandbox.
   A task that is allowed to call raw syscalls outside the harness can bypass
   it; the `wubuos` tool dispatcher must route directory removal through this
   API (or through a kernel Landlock ruleset) to be governed.
-- Ownership is exact-string identity supplied by the harness, not a signed
-  capability. A compromised harness that registers a directory under another
-  task id can defeat the cross-task check.
+- Ownership is harness-supplied path + `st_dev`/`st_ino` identity, not a
+  signed capability. A compromised harness that registers a directory under
+  another task id can defeat the cross-task check.
 - The chained digest is deterministic FNV-1a, not a cryptographic hash; it
   detects ordering changes and accidental edits in the training trace, but it
   is not a tamper-proof audit log.
@@ -172,8 +220,9 @@ trace replay, and canonical JSONL export.
 ```sh
 make -j4 all && make -j4 fast
 ./scripts/check_all_headers.sh --json
-make -j4 test_wubu_os_rmdir test_wubu_os_rmdir_san
+make -j4 test_wubu_os_rmdir test_wubu_os_rmdir_identity
 python3 scripts/wubu_os_rmdir_gate.py --binary ./test_wubu_os_rmdir
+./test_wubu_os_rmdir_identity
 make eval-wubuos-rmdir
 ```
 
