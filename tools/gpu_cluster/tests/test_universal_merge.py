@@ -8,6 +8,8 @@ decisions are reproducible without training a full model.
 """
 from __future__ import annotations
 
+import array
+import errno
 import hashlib
 import json
 import os
@@ -17,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -101,6 +104,160 @@ def make_checkpoint(binary: Path, workdir: Path, name: str, *,
     return out
 
 
+def test_geometry_fail_closed_unit() -> None:
+    geometry = {key: 1 for key in ckpt_mod.GEOMETRY_KV_KEYS}
+    geometry.update({"d_model": 32, "d_ff": 64, "vocab_size": 256, "n_heads": 2})
+    wide_geometry = dict(geometry)
+    wide_geometry.update({"d_model": 48, "d_ff": 96})
+    base_tensors = [{"name": "tok_emb", "n_elems": 256 * 32}]
+    wide_tensors = [{"name": "tok_emb", "n_elems": 256 * 48}]
+
+    missing = universal_merge.shape_mapping_reasons(
+        {"geometry": {}, "tensors": base_tensors},
+        {"geometry": {}, "tensors": wide_tensors},
+    )
+    check(any(r.startswith("missing_geometry:") for r in missing),
+          "geometry: missing metadata is rejected instead of width-mapped")
+
+    missing_locked = dict(wide_geometry)
+    missing_locked.pop("n_heads")
+    reasons = universal_merge.shape_mapping_reasons(
+        {"geometry": geometry, "tensors": base_tensors},
+        {"geometry": missing_locked, "tensors": wide_tensors},
+    )
+    check("missing_geometry:n_heads" in reasons,
+          "geometry: any absent locked key rejects width mapping")
+
+    valid = universal_merge.shape_mapping_reasons(
+        {"geometry": geometry, "tensors": base_tensors},
+        {"geometry": wide_geometry, "tensors": wide_tensors},
+    )
+    check(valid == [], "geometry: complete width-only metadata still maps")
+
+    ambiguous = universal_merge.shape_mapping_reasons(
+        {"geometry": geometry, "tensors": [{"name": "mystery.tensor", "n_elems": 12}]},
+        {"geometry": wide_geometry,
+         "tensors": [{"name": "mystery.tensor", "n_elems": 18}]},
+    )
+    check("tensor_axis_ambiguous:mystery.tensor" in ambiguous,
+          "geometry: unknown tensor orientation fails closed")
+
+
+def test_axis_resampling_unit() -> None:
+    if not hasattr(universal_merge, "_resample_array_2d"):
+        check(False, "axis: rank-2 resampler exists")
+        return
+    src = array.array("f", [1.0, 2.0, 3.0, 4.0])
+    got = universal_merge._resample_array_2d(src, (2, 2), (2, 3))
+    check(list(got) == [1.0, 1.5, 2.0, 3.0, 3.5, 4.0],
+          "axis: row-wise resampling does not cross row boundaries")
+    grown = universal_merge._resample_array_2d(src, (2, 2), (3, 2))
+    check(list(grown) == [1.0, 2.0, 2.0, 3.0, 3.0, 4.0],
+          "axis: column-wise resampling preserves column semantics")
+
+
+def test_tensor_axis_shapes_unit() -> None:
+    if not hasattr(universal_merge, "_tensor_axis_shape"):
+        check(False, "axis: tensor shape inference exists")
+        return
+    geometry = {
+        "d_model": 32, "d_ff": 64, "vocab_size": 256, "n_heads": 2,
+    }
+    check(universal_merge._tensor_axis_shape(
+        "L0.w_gate", geometry, 64 * 32) == (64, 32),
+        "axis: L0.w_gate is (d_ff, d_model)")
+    check(universal_merge._tensor_axis_shape(
+        "L0.w_down", geometry, 32 * 64) == (32, 64),
+        "axis: L0.w_down is (d_model, d_ff)")
+    check(universal_merge._tensor_axis_shape(
+        "tok_emb", geometry, 256 * 32) == (256, 32),
+        "axis: tok_emb is (vocab, d_model)")
+    check(universal_merge._tensor_axis_shape(
+        "unknown.tensor", geometry, 12) is None,
+        "axis: unknown tensor orientation is ambiguous")
+
+
+def test_strict_counts_unit() -> None:
+    if not hasattr(universal_merge, "_strict_nonnegative_int"):
+        check(False, "schema: strict accepted counter validator exists")
+        return
+    for bad in (True, False, "1", 1.0, None, -1):
+        check(not universal_merge._strict_nonnegative_int(bad),
+              f"schema: malformed accepted count {bad!r} is rejected")
+    check(universal_merge._strict_nonnegative_int(2),
+          "schema: non-negative integer accepted count is required")
+
+
+def test_outer_default_report_unit(work: Path) -> None:
+    out_path = work / "default_reject.wubu"
+    expected = Path(str(out_path) + ".outer.json")
+    rejected = {
+        "accepted": False,
+        "reasons": ["forced_rejection"],
+        "mode": "rejected",
+    }
+    raised = False
+    with mock.patch.object(universal_merge, "merge", return_value=rejected):
+        try:
+            outer_mod.run_outer(
+                "dummy-outer",
+                base_path=work / "base.wubu",
+                deltas=[{"path": work / "delta.wubu"}],
+                out_path=out_path,
+                outer=OuterSpec(),
+                shape_agnostic=True,
+            )
+        except outer_mod.OuterError:
+            raised = True
+    check(raised, "outer: shape-agnostic rejection raises OuterError")
+    check(expected.is_file(),
+          "outer: shape-agnostic rejection persists the default report")
+    if expected.is_file():
+        payload = json.loads(expected.read_text(encoding="utf-8"))
+        check(payload.get("accepted") == 0
+              and payload.get("reasons") == ["forced_rejection"],
+              "outer: persisted rejection report records zero accepted deltas")
+
+
+def test_stage_output_unit(work: Path) -> None:
+    if not hasattr(universal_merge, "_stage_merge_output"):
+        check(False, "staging: same-filesystem output staging helper exists")
+        return
+    src = work / "stage_source.wubu"
+    src.write_bytes(b"payload")
+    out = work / "stage_target" / "out.wubu"
+    seen: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def spy_replace(source: object, target: object) -> None:
+        seen.append((Path(source), Path(target)))
+        real_replace(source, target)
+
+    with mock.patch.object(universal_merge.os, "replace", spy_replace):
+        universal_merge._stage_merge_output(src, out)
+    check(out.read_bytes() == b"payload", "staging: output bytes are moved")
+    check(bool(seen) and seen[-1][0].parent == out.parent,
+          "staging: temporary file lives beside the output mount")
+
+    fail_out = work / "stage_fail" / "out.wubu"
+
+    def fail_cross_device(source: object, target: object) -> None:
+        if Path(target) == fail_out:
+            raise OSError(errno.EXDEV, "simulated cross-device replace")
+        real_replace(source, target)
+
+    raised = False
+    with mock.patch.object(universal_merge.os, "replace", fail_cross_device):
+        try:
+            universal_merge._stage_merge_output(src, fail_out)
+        except OSError:
+            raised = True
+    check(raised and not fail_out.exists(),
+          "staging: cross-device failure leaves no output")
+    check(not list(fail_out.parent.glob("*.staged")),
+          "staging: failed staging file is cleaned up")
+
+
 def test_outer_boundary(outer_bin: Path, base: Path, wide: Path, work: Path) -> None:
     out_native = work / "outer_native.wubu"
     raised = False
@@ -128,12 +285,34 @@ def test_outer_boundary(outer_bin: Path, base: Path, wide: Path, work: Path) -> 
           "outer: shape_agnostic=True writes merged checkpoint")
     check(report.get("merge_mode") == "resampled",
           "outer: report records resampled merge mode")
+    default_report = Path(str(out_agnostic) + ".outer.json")
+    check(default_report.is_file(),
+          "outer: shape-agnostic success writes the default report")
     base_summary = ckpt_mod.summarize_checkpoint(base)
     merged_summary = ckpt_mod.summarize_checkpoint(out_agnostic)
     check(not ckpt_mod.validate_summary(merged_summary),
           "outer: resampled output is a valid checkpoint")
     check(not ckpt_mod.geometry_mismatches(base_summary, merged_summary),
           "outer: resampled output matches base geometry")
+
+    reject_out = work / "outer_reject_default.wubu"
+    reject_report = Path(str(reject_out) + ".outer.json")
+    rejected = False
+    try:
+        outer_mod.run_outer(
+            outer_bin, base_path=base, deltas=[], out_path=reject_out,
+            outer=OuterSpec(outer_lr=0.5), step_add=0, tokens_add=0,
+            round_id=0, shape_agnostic=True,
+        )
+    except outer_mod.OuterError:
+        rejected = True
+    check(rejected, "outer: shape-agnostic rejection raises OuterError")
+    check(reject_report.is_file(),
+          "outer: shape-agnostic rejection persists the default report")
+    if reject_report.is_file():
+        payload = json.loads(reject_report.read_text(encoding="utf-8"))
+        check(payload.get("accepted") == 0 and bool(payload.get("reasons")),
+              "outer: default rejection report has zero accepted and reasons")
 
 
 def test_wrapper(outer_bin: Path, base: Path, wide: Path, deep: Path,
@@ -198,6 +377,113 @@ def test_wrapper(outer_bin: Path, base: Path, wide: Path, deep: Path,
           "wrapper: missing outer binary fails closed")
     check(not bad_outer_out.exists(),
           "wrapper: missing outer binary leaves no output")
+
+
+def test_wrapper_regressions(outer_bin: Path, base: Path, wide: Path,
+                             work: Path) -> None:
+    base_summary = ckpt_mod.summarize_checkpoint(base)
+    wide_summary = ckpt_mod.summarize_checkpoint(wide)
+
+    missing_geo_base = dict(base_summary)
+    missing_geo_wide = dict(wide_summary)
+    missing_geo_base["geometry"] = {}
+    missing_geo_wide["geometry"] = {}
+    reasons = universal_merge.shape_mapping_reasons(
+        missing_geo_base, missing_geo_wide)
+    check(any(r.startswith("missing_geometry:") for r in reasons),
+          "wrapper: absent geometry metadata fails closed")
+
+    axis_out = work / "axis_resampled.wubu"
+    axis_info = universal_merge.resample_checkpoint(
+        base, wide, axis_out,
+        base_summary=base_summary, delta_summary=wide_summary)
+    wide_arrays = ckpt_mod.load_tensor_arrays(wide)
+    axis_arrays = ckpt_mod.load_tensor_arrays(axis_out)
+    src_row0 = array.array("f", wide_arrays["L0.w_in"][:48])
+    expected_row0 = universal_merge._resample_array(src_row0, 32)
+    got_row0 = axis_arrays["L0.w_in"][:32]
+    check(axis_info["resampled_tensors"] > 0,
+          "wrapper: resample_checkpoint reports changed tensors")
+    check(all(abs(float(got_row0[i]) - float(expected_row0[i])) < 1e-5
+              for i in range(32)),
+          "wrapper: resampled matrix row 0 depends only on source row 0")
+
+    malformed_out = work / "malformed_outer.wubu"
+    with mock.patch.object(
+            universal_merge.outer_mod, "run_outer",
+            return_value={"accepted": True, "rejected_count": 0}):
+        malformed = universal_merge.merge(
+            base, [{"path": base}], malformed_out,
+            outer_bin=outer_bin, outer_spec=OuterSpec(outer_lr=0.5),
+        )
+    check(not malformed["accepted"]
+          and "outer_report_malformed" in malformed["reasons"],
+          "wrapper: boolean accepted count is rejected as malformed")
+    check(not malformed_out.exists(),
+          "wrapper: malformed outer report leaves no output")
+
+    poison_out = work / "poison_outer.wubu"
+    with mock.patch.object(
+            universal_merge.ckpt_mod, "poison_reasons",
+            return_value=["poison_norm:tok_emb"]):
+        poison = universal_merge.merge(
+            base, [{"path": base}], poison_out,
+            outer_bin=outer_bin, outer_spec=OuterSpec(outer_lr=0.5),
+        )
+    check(not poison["accepted"]
+          and any("merge_poison" in reason for reason in poison["reasons"]),
+          "wrapper: poisoned merge is rejected")
+    check(not poison_out.exists(),
+          "wrapper: poisoned merge leaves no output")
+
+    stage_out = work / "stage_target" / "merged.wubu"
+    stage_report = work / "stage_target" / "merged.json"
+    real_replace = universal_merge.os.replace
+    staged_paths: list[Path] = []
+
+    def spy_replace(source: object, target: object) -> None:
+        if Path(target) == stage_out:
+            staged_paths.append(Path(source))
+        real_replace(source, target)
+
+    with mock.patch.object(universal_merge.os, "replace", spy_replace):
+        staged = universal_merge.merge(
+            base, [{"path": base}], stage_out,
+            outer_bin=outer_bin, outer_spec=OuterSpec(outer_lr=0.5),
+            json_out=stage_report,
+        )
+    check(staged["accepted"], "wrapper: staged output is accepted")
+    check(bool(staged_paths) and staged_paths[-1].parent == stage_out.parent,
+          "wrapper: staged output lives beside the final checkpoint")
+    check(stage_report.is_file(),
+          "wrapper: accepted merge writes the requested report")
+
+    fail_out = work / "stage_failure" / "merged.wubu"
+    fail_report = work / "stage_failure" / "merged.json"
+
+    def fail_cross_device(source: object, target: object) -> None:
+        if Path(target) == fail_out:
+            raise OSError(errno.EXDEV, "simulated cross-device replace")
+        real_replace(source, target)
+
+    try:
+        with mock.patch.object(
+                universal_merge.os, "replace", fail_cross_device):
+            failed = universal_merge.merge(
+                base, [{"path": base}], fail_out,
+                outer_bin=outer_bin, outer_spec=OuterSpec(outer_lr=0.5),
+                json_out=fail_report,
+            )
+    except OSError as exc:
+        failed = {"accepted": False, "reasons": [f"uncaught:{exc}"]}
+    check(not failed["accepted"],
+          "wrapper: output staging failure rejects the merge")
+    check(not fail_report.exists(),
+          "wrapper: failed output staging does not write a report first")
+    check(not fail_out.exists(),
+          "wrapper: failed output staging leaves no checkpoint")
+    check(not list(fail_out.parent.glob("*.staged")),
+          "wrapper: failed output staging cleans the temporary file")
 
 
 def run_peer_sync(transport_root: Path, node: str, ckpt_dir: Path,
@@ -327,6 +613,19 @@ def test_cli_flags() -> None:
 
 
 def main() -> int:
+    if "--unit" in sys.argv:
+        work = Path(tempfile.mkdtemp(prefix="wubu_universal_merge_unit_"))
+        try:
+            test_geometry_fail_closed_unit()
+            test_axis_resampling_unit()
+            test_tensor_axis_shapes_unit()
+            test_strict_counts_unit()
+            test_outer_default_report_unit(work)
+            test_stage_output_unit(work)
+            print(f"\n{PASSED} passed, {FAILED} failed")
+            return 0 if FAILED == 0 else 1
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (REPO_ROOT / "wubu_fast")
     outer_bin = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2
                  else (REPO_ROOT / "wubu_aether_outer"))
@@ -338,6 +637,12 @@ def main() -> int:
         return 2
     work = Path(tempfile.mkdtemp(prefix="wubu_universal_merge_test_"))
     try:
+        test_geometry_fail_closed_unit()
+        test_axis_resampling_unit()
+        test_tensor_axis_shapes_unit()
+        test_strict_counts_unit()
+        test_outer_default_report_unit(work)
+        test_stage_output_unit(work)
         base = make_checkpoint(binary, work, "base", d_model=32, steps=1)
         wide = make_checkpoint(binary, work, "wide", d_model=48, steps=3)
         deep = make_checkpoint(binary, work, "deep", d_model=32, n_layers=3, steps=1)
@@ -346,6 +651,7 @@ def main() -> int:
 
         test_outer_boundary(outer_bin, base, wide, work)
         test_wrapper(outer_bin, base, wide, deep, work)
+        test_wrapper_regressions(outer_bin, base, wide, work)
         test_peer_sync_integration(binary, outer_bin, local_ckpt, peer_ckpt, work)
         test_cli_flags()
 

@@ -37,15 +37,25 @@ whose width differs (`d_model`/`d_ff`), so a peer no longer has to be skipped
 just because its tensors have a different size:
 
 - Identical geometry is passed straight to `wubu_aether_outer`.
-- A width-only mismatch is mapped onto the base tensor layout by deterministic
-  linear resampling of every tensor, re-sealed with the base config
-  fingerprint, and handed to the outer optimizer.
+- A width-only mismatch is positively established from complete geometry
+  metadata (every locked field present and equal). It is mapped onto the base
+  tensor layout by deterministic axis-aware resampling of each tensor, so row
+  and embedding-axis boundaries are preserved; ambiguous tensor orientations
+  reject instead of flattening across axes. The resampled checkpoint is
+  re-sealed with the base config fingerprint and handed to the outer optimizer.
 - Structural mismatches (tensor names/layer count, vocabulary, context length,
   head count, loops, MLA/SSM/memory/MTP flags, tied embeddings, FFN activation)
-  are rejected without producing an output file.
-- The wrapper accepts only when the outer binary accepts every delta and the
+  and missing or incomplete geometry metadata are rejected without producing an
+  output file.
+- The wrapper accepts only when the outer binary reports exact non-negative
+  integer counters (`accepted == len(prepared)`, `rejected_count == 0`) and the
   merged checkpoint passes checksum, finiteness, geometry and poison checks.
-  Peer sync then applies the same held-out BPC acceptance test before adopting.
+  Output is staged beside the destination and the JSON report is written only
+  after the checkpoint has been atomically moved into place.
+- `tools/gpu_cluster/outer.py:run_outer` always uses
+  `<out>.outer.json` when `json_out` is omitted, including rejected
+  `shape_agnostic=True` merges.
+- Peer sync then applies the same held-out BPC acceptance test before adopting.
 
 `tools/gpu_cluster/outer.py:run_outer` exposes the same path via the
 `shape_agnostic=True` keyword (default `False`, so existing callers and CLI
