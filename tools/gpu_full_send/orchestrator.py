@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -27,10 +28,14 @@ if __package__ in (None, ""):
     from tools.gpu_full_send import bundle as bundle_mod
     from tools.gpu_full_send import checkpoint_bridge as bridge_mod
     from tools.gpu_full_send import provider_registry as registry
+    from tools.gpu_full_send import remote_executor as executor_mod
+    from tools.gpu_full_send import us_gpu_executor as us_executor_mod
 else:
     from . import bundle as bundle_mod
     from . import checkpoint_bridge as bridge_mod
     from . import provider_registry as registry
+    from . import remote_executor as executor_mod
+    from . import us_gpu_executor as us_executor_mod
 
 DEFAULT_AETHERHUB_PATHS = ("/workspace/.venvs/wubu-gpu/bin/aetherhub",)
 BUNDLE_DEFAULT_RELPATH = Path("dist") / bundle_mod.BUNDLE_NAME
@@ -45,7 +50,8 @@ REQUIRED_SOURCE_FILES = (
     "tools/gpu_full_send/remote_bootstrap.sh",
 )
 
-AUTH_READY_VALUES = {"configured", "ready", "ok", "valid", "authenticated"}
+AUTH_READY_VALUES = {"configured", "ready", "ok", "valid", "authenticated", "1 account(s)"}
+AUTH_ACCOUNT_PATTERN = re.compile(r"^[1-9]\d*\s+account\(s\)$")
 
 
 @dataclass
@@ -186,10 +192,13 @@ class AetherHubAdapter:
 
     def provider_auth_map(self) -> dict[str, str | None]:
         auth = self.auth_status()
+        kaggle = auth.get("kaggle")
+        if not AetherHubAdapter.is_authenticated(kaggle) and us_executor_mod.kaggle_credentials_present():
+            kaggle = "configured"
         mapping = {
             "modelscope_amd": auth.get("modelscope"),
             "radeon_cloud": auth.get("radeon"),
-            "kaggle_dual_t4": auth.get("kaggle"),
+            "kaggle_dual_t4": kaggle,
             "modelscope_nvidia_a10": auth.get("modelscope"),
             "colab_t4": auth.get("colab"),
         }
@@ -199,7 +208,10 @@ class AetherHubAdapter:
     def is_authenticated(value: str | None) -> bool:
         if not value:
             return False
-        return value.strip().lower() in AUTH_READY_VALUES
+        text = value.strip().lower()
+        if text in AUTH_READY_VALUES:
+            return True
+        return AUTH_ACCOUNT_PATTERN.match(text) is not None
 
     def ensure_server(self) -> CommandResult:
         if self.binary is None:
@@ -718,6 +730,8 @@ def launch_plan(
     estimated_cost_usd: float = 0.0,
     force_unvalidated: bool = False,
     bundle_path: str | None = None,
+    executor: Any | None = None,
+    allocator: Any | None = None,
 ) -> tuple[int, dict[str, Any]]:
     validation = validation_status(root, state_dir)
     if live and not validation["validated"] and not force_unvalidated:
@@ -892,6 +906,8 @@ def launch_plan(
     report["dispatch_path"] = str(dispatch_path)
 
     remote_hook = os.environ.get("WUBU_GPU_REMOTE_LAUNCH_CMD")
+    state_path = state_dir / "state.json"
+    executor_result: dict[str, Any] | None = None
     if remote_hook:
         command_line = remote_hook.format(
             bundle=bundle_info["path"],
@@ -902,25 +918,119 @@ def launch_plan(
         )
         hook_result = run_command(["bash", "-lc", command_line], timeout=600)
         report["remote_hook"] = hook_result.as_dict()
+        report["executor"] = {"kind": "hook", "ok": hook_result.returncode == 0}
         if hook_result.returncode != 0:
+            state = _read_json_if_present(state_path) or {}
+            state.update(
+                {
+                    "run_id": resolved_run_id,
+                    "provider": selected.key,
+                    "aetherhub_provider": selected.aetherhub_provider,
+                    "status": "failed",
+                    "updated_at": utc_now(),
+                }
+            )
+            bridge_mod.atomic_write_json(state_path, state)
+            report["status"] = "failed"
             return 6, {**report, "ok": False, "error": "remote launch hook failed"}
+    else:
+        if executor is not None:
+            exec_obj = executor
+        elif selected.key in us_executor_mod.US_SUPPORTED_PROVIDERS:
+            exec_obj = us_executor_mod.USGPUExecutor(root, state_dir)
+        else:
+            exec_obj = executor_mod.RemoteExecutor(root, state_dir, allocator=allocator)
+        executor_kind = getattr(exec_obj, "kind", "aetherhub-notebook-gateway")
+        available, reason = exec_obj.available(selected.key)
+        if not available:
+            state = _read_json_if_present(state_path) or {}
+            state.update(
+                {
+                    "run_id": resolved_run_id,
+                    "provider": selected.key,
+                    "aetherhub_provider": selected.aetherhub_provider,
+                    "status": "executor_unavailable",
+                    "updated_at": utc_now(),
+                    "executor_error": reason,
+                }
+            )
+            bridge_mod.atomic_write_json(state_path, state)
+            report["executor"] = {
+                "kind": executor_kind,
+                "available": False,
+                "reason": reason,
+            }
+            report["status"] = "refused"
+            return 6, {
+                **report,
+                "ok": False,
+                "error": f"no working remote executor for {selected.key}: {reason}",
+            }
 
-    state = _read_json_if_present(state_dir / "state.json") or {}
+        try:
+            executor_result = exec_obj.execute(
+                selected,
+                run_id=resolved_run_id,
+                bundle_info=bundle_info,
+                resume_info=resume_info,
+                bootstrap_argv=bootstrap_argv,
+                steps=steps,
+                batch=batch,
+                workers=workers,
+                scale=scale,
+                estimated_cost_usd=estimated_cost_usd,
+                budget_cap_usd=float(breaker.budget_cap_usd),
+            )
+        except executor_mod.ExecutorError as exc:
+            state = _read_json_if_present(state_path) or {}
+            state.update(
+                {
+                    "run_id": resolved_run_id,
+                    "provider": selected.key,
+                    "aetherhub_provider": selected.aetherhub_provider,
+                    "status": "failed",
+                    "updated_at": utc_now(),
+                    "executor_error": str(exc),
+                }
+            )
+            bridge_mod.atomic_write_json(state_path, state)
+            report["executor"] = {
+                "kind": executor_kind,
+                "available": True,
+                "ok": False,
+                "error": str(exc),
+            }
+            report["status"] = "failed"
+            return 6, {**report, "ok": False, "error": f"remote execution failed: {exc}"}
+
+        report["executor"] = executor_result
+        report["handoff"] = executor_result.get("handoff")
+
+    state = _read_json_if_present(state_path) or {}
     state.update(
         {
             "run_id": resolved_run_id,
             "provider": selected.key,
             "aetherhub_provider": selected.aetherhub_provider,
-            "status": "launched",
+            "status": "completed",
             "updated_at": utc_now(),
             "bundle_sha256": bundle_info["sha256"],
             "resume_step": report["resume"]["step"] if report["resume"] else 0,
         }
     )
-    bridge_mod.atomic_write_json(state_dir / "state.json", state)
+    if executor_result and isinstance(executor_result.get("handoff"), dict):
+        handoff = executor_result["handoff"]
+        state.update(
+            {
+                "handoff_run_id": handoff.get("run_id"),
+                "handoff_step": handoff.get("step"),
+                "handoff_checkpoint_sha256": handoff.get("checkpoint_sha256"),
+            }
+        )
+    bridge_mod.atomic_write_json(state_path, state)
 
     report["executed"] = True
-    report["status"] = "launched"
+    report["status"] = "completed"
     return 0, report
 
 

@@ -545,17 +545,20 @@ class OrchestratorEndToEndTests(unittest.TestCase):
         self._state_tmp = tempfile.TemporaryDirectory(prefix="wubu_orch_state_")
         self.state_dir = Path(self._state_tmp.name)
         self._home_tmp = tempfile.TemporaryDirectory(prefix="wubu_orch_home_")
-        home_dir = Path(self._home_tmp.name)
+        home = Path(self._home_tmp.name)
         self._env = mock.patch.dict(
             os.environ,
             {
+                "HOME": str(home),
                 "AETHERHUB_BIN": str(VENV_AETHERHUB),
                 "WUBU_GPU_FULL_SEND_STATE": "",
                 "WUBU_GPU_VALIDATED_STAMP": "",
                 "WUBU_GPU_BUDGET_CAP_USD": "",
-                "HOME": str(home_dir),
-                "XDG_CONFIG_HOME": str(home_dir / ".config"),
-                "KAGGLE_CONFIG_DIR": str(home_dir / ".kaggle"),
+                "WUBU_KAGGLE_CREDENTIALS": str(home / "absent-kaggle-credentials.json"),
+                "AETHERHUB_COLAB_CONFIG_DIR": str(home / "absent-colab-cli"),
+                "WUBU_COLAB_ACCOUNT": "token.account1.json",
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "KAGGLE_CONFIG_DIR": str(home / ".kaggle"),
             },
             clear=False,
         )
@@ -750,10 +753,12 @@ class OrchestratorEndToEndTests(unittest.TestCase):
                     state_dir=self.state_dir,
                 )
             )
-        self.assertEqual(code, 0, out)
+        # colab_t4 has no notebook-gateway executor: fail closed, never report launched.
+        self.assertEqual(code, 6, out)
         report = json.loads(out)
-        self.assertTrue(report["executed"])
-        self.assertTrue(report["live"])
+        self.assertFalse(report["ok"])
+        self.assertIn("no working remote executor", report["error"])
+        self.assertFalse(report.get("executed", False))
         self.assertEqual(report["provider"]["key"], "colab_t4")
         self.assertTrue(report["provider"]["authenticated"])
         dispatch_path = Path(report["dispatch_path"])
@@ -762,8 +767,8 @@ class OrchestratorEndToEndTests(unittest.TestCase):
         self.assertEqual(dispatch["run_id"], "live-test")
         self.assertEqual(dispatch["provider"]["key"], "colab_t4")
         state = json.loads((self.state_dir / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(state["status"], "launched")
-        self.assertEqual(state["provider"], "colab_t4")
+        self.assertEqual(state["status"], "executor_unavailable")
+        self.assertNotEqual(state["status"], "launched")
 
     def test_launch_live_refuses_unauthenticated_provider(self) -> None:
         orchestrator.write_validation_stamp(REPO_ROOT, self.state_dir)
