@@ -45,7 +45,13 @@ step scales each contribution by `weight / (1 + staleness_decay * staleness)`.
 3. blends in the weighted `wubu_riem_einstein_midpoint` consensus;
 4. absorbs the tangent update through `wubu_riem_exp_map` from the shared
    checkpoint (geodesic, never Euclidean averaging);
-5. clamps the result inside `max_bn2` and records the maximum boundary ratio.
+5. clamps the result inside `max_bn2` and records the maximum boundary ratio;
+6. broadcasts the new shared checkpoint back into every online replica
+   (DiLoCo/SNOO fast-weight sync) and clears its pseudo-gradient, so the next
+   round's delta measures only that round's local trajectory. Without this
+   broadcast the tangent delta accumulates drift from all earlier rounds and
+   feeds stale directions into the Nesterov velocity buffer
+   (`tests/test_aether_sync_broadcast.c` is the strict numeric regression).
 
 A pool that drops mid-round (`wubu_aether_sync_set_pool_online(..., false)`) is
 removed from the weight numerator and denominator; the outer step still
@@ -156,6 +162,9 @@ each numeric threshold and reject them.
 Research inputs (live `keenable` lookups on 2026-12-26):
 
 - DiLoCo: Distributed Low-Communication Training — <https://arxiv.org/abs/2311.08105>
+- SNOO: Step-K Nesterov Outer Optimizer — <https://arxiv.org/html/2510.15830>
+- Cosine-Gated Adam-Decay: staleness-aware outer optimization for Decoupled DiLoCo — <https://arxiv.org/html/2605.09126v1>
+- MaxText DiLoCo theory (per-round fast-weight sync) — <https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/493d592/docs/reference/core_concepts/diloco.md>
 - Decoupled DiLoCo for Resilient Distributed Pre-training — <https://arxiv.org/html/2604.21428v1>
 - HeLoCo: asynchronous low-communication under data and device heterogeneity — <https://arxiv.org/abs/2606.00271>
 - Scalable Decentralized Training on Heterogeneous GPU Clusters — <https://arxiv.org/abs/2612.39911>
