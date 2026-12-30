@@ -134,6 +134,72 @@ run_periodic_qwen_eval() {
   disown 2>/dev/null || true
 }
 
+run_dory_mother_seed_graft() {
+  local cycle="$1"
+  [ -x "$REPO_DIR/wubu_fast" ] || return 0
+  [ -f "$CKPT" ] || return 0
+  [ -f "$REPO_DIR/scripts/wubu_dory_live_graft.py" ] || return 0
+  local work copy out
+  work=$(mktemp -d "${TMPDIR:-/tmp}/wubu_dory_graft.XXXXXX") || return 0
+  copy="$work/wubu.copy.wubu"
+  out="$work/dory_mother_seed_graft.json"
+  if ! cp "$CKPT" "$copy" 2>/dev/null; then
+    rm -rf -- "$work"
+    return 0
+  fi
+  local args=()
+  [ -n "$DORY_GRAFT_SHARD" ] && args+=(--shard "$DORY_GRAFT_SHARD")
+  if [ -n "$DORY_GRAFT_VAL" ] && [ -s "$DORY_GRAFT_VAL" ]; then
+    args+=(--val "$DORY_GRAFT_VAL")
+  elif [ -s "$VAL_FILE" ]; then
+    args+=(--val "$VAL_FILE")
+  fi
+  if python3 "$REPO_DIR/scripts/wubu_dory_live_graft.py" \
+       --live "${args[@]}" --checkpoint "$copy" \
+       --rows "$DORY_GRAFT_ROWS" --block-rows "$DORY_GRAFT_BLOCK_ROWS" \
+       --steps "$DORY_GRAFT_STEPS" --batch "$DORY_GRAFT_BATCH" \
+       --bn2-max "$DORY_GRAFT_BN2_MAX" \
+       --min-bpc-drop "$DORY_GRAFT_MIN_BPC_DROP" \
+       --graft-alpha "$DORY_GRAFT_ALPHA" \
+       --seed "$((1000 + cycle))" --out "$out" >> "$DAEMON_LOG" 2>&1; then
+    if cp "$copy" "$CKPT.dory.tmp" && mv -f "$CKPT.dory.tmp" "$CKPT"; then
+      echo "[daemon] cycle=$cycle dory mother-seed graft ACCEPTED (held-out BPC win over matched control)" >> "$DAEMON_LOG"
+    fi
+  else
+    echo "[daemon] cycle=$cycle dory mother-seed graft REJECTED (gate/rollback); live checkpoint unchanged" >> "$DAEMON_LOG"
+  fi
+  rm -rf -- "$work"
+  return 0
+}
+
+run_periodic_rl_curriculum() {
+  # Periodic D10/D11/D12 verifiable curriculum.  The helper builds a
+  # fresh-seeded corpus from wubu_rl_curriculum.py, drops every prompt that
+  # matches an evaluation item (wubu_sniff_tests.py), blends it with real
+  # replay text, and promotes a trained snapshot only when the checkpoint is
+  # healthy and the validation BPC stays inside the rollback budget.
+  local cycle="$1" seed_base="$2" items="$3" steps="$4" lr="$5"
+  local batch="$6" workers="$7" vmax="$8" blend_ratio="$9" max_bpc="${10}"
+  [ -f "$REPO_DIR/scripts/wubu_rl_curriculum_daemon.py" ] || return 0
+  [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ] || return 0
+  local seed=$((seed_base + cycle))
+  local blend_arg=""
+  local blend_file="${WUBU_RL_CURRICULUM_BLEND_FILE:-$REPLAY_FILE}"
+  if [ -s "$blend_file" ]; then
+    blend_arg="--blend-file $blend_file --blend-ratio $blend_ratio"
+  fi
+  local val_arg="$VAL_FILE"
+  [ -s "$val_arg" ] || val_arg="$FW_VAL_FILE"
+  python3 "$REPO_DIR/scripts/wubu_rl_curriculum_daemon.py" \
+    --repo "$REPO_DIR" --bin "$REPO_DIR/wubu_fast" --checkpoint "$CKPT" \
+    --seed "$seed" --items "$items" --value-max "$vmax" \
+    --steps "$steps" --batch "$batch" --workers "$workers" --lr "$lr" \
+    $blend_arg --val-file "$val_arg" --max-bpc-regression "$max_bpc" \
+    --work-dir "$REPO_DIR/checkpoints/rl_curriculum" \
+    --report "$REPO_DIR/checkpoints/rl_curriculum_report.json" \
+    --log "$DAEMON_LOG" >> "$DAEMON_LOG" 2>&1 || true
+}
+
 # Synthetic long-context retrieval (NIAH) training stage. Generates a fresh
 # multi-needle key/value corpus and continues training from the live checkpoint
 # with a context window that covers the whole haystack + question example.
@@ -293,6 +359,16 @@ sc_every    = clamp_int(cfg.get("scorecard_every_cycles"), 0, 1000, 10)
 sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 200)
 qwen_every  = clamp_int(cfg.get("qwen_eval_every_cycles"), 0, 10000, 20)
 sample_every = clamp_int(cfg.get("sample_every_cycles"), 0, 10000, 5)
+rl_every    = clamp_int(cfg.get("rl_curriculum_every_cycles"), 0, 10000, 5)
+rl_seed_base = clamp_int(cfg.get("rl_curriculum_seed_base"), 1, 2000000000, 700000)
+rl_items    = clamp_int(cfg.get("rl_curriculum_items"), 16, 512, 96)
+rl_steps    = clamp_int(cfg.get("rl_curriculum_steps"), 1, 10000, 64)
+rl_lr       = clamp_float(cfg.get("rl_curriculum_lr"), 1e-6, 1.0, 0.0002)
+rl_batch    = clamp_int(cfg.get("rl_curriculum_batch"), 1, 256, 8)
+rl_workers  = clamp_int(cfg.get("rl_curriculum_workers"), 1, 64, 2)
+rl_vmax     = clamp_int(cfg.get("rl_curriculum_value_max"), 1, 32, 19)
+rl_blend    = clamp_float(cfg.get("rl_curriculum_blend_ratio"), 0.0, 1.0, 0.10)
+rl_max_bpc  = clamp_float(cfg.get("rl_curriculum_max_bpc_regression"), 0.0, 10.0, 0.15)
 # Synthetic long-context retrieval (NIAH) training. Runs periodically by
 # default (0 disables it); the training window must cover the whole
 # haystack+question example or the needle and query never co-occur in a
@@ -381,7 +457,23 @@ for k, flag, allowed in [
 extra_flags = " ".join(extra)
 mix_json = json.dumps(mix, separators=(",", ":"))
 stream_flags_str = " ".join(stream_flags)
-print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{longctx_every}|{longctx_steps}|{longctx_examples}|{longctx_val_examples}|{longctx_doc_bytes}|{longctx_needles}|{longctx_lr}|{longctx_batch}|{longctx_window}")
+# Dory2.0 mother-seed graft into the live checkpoint: every knob is read
+# from loop_config["dory_mother_seed"], with conservative defaults.
+dory = cfg.get("dory_mother_seed") or {}
+if not isinstance(dory, dict):
+    dory = {}
+dory_enabled   = 1 if dory.get("enabled", False) else 0
+dory_every     = clamp_int(dory.get("every_cycles"), 1, 100000, 20)
+dory_shard     = str(dory.get("shard", "") or "").replace("|", "")
+dory_rows      = clamp_int(dory.get("rows"), 1, 1000000, 64)
+dory_block     = clamp_int(dory.get("block_rows"), 1, 1000000, 32)
+dory_steps     = clamp_int(dory.get("steps"), 1, 100000, 8)
+dory_batch     = clamp_int(dory.get("batch"), 1, 512, 4)
+dory_bn2_max   = clamp_float(dory.get("bn2_max"), 0.05, 0.999, 0.85)
+dory_min_drop  = clamp_float(dory.get("min_bpc_drop"), 0.0, 100.0, 0.001)
+dory_alpha     = clamp_float(dory.get("graft_alpha"), 0.0, 1.0, 0.5)
+dory_val       = str(dory.get("val", "") or "").replace("|", "")
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{rl_every}|{rl_seed_base}|{rl_items}|{rl_steps}|{rl_lr}|{rl_batch}|{rl_workers}|{rl_vmax}|{rl_blend}|{rl_max_bpc}|{dory_enabled}|{dory_every}|{dory_shard}|{dory_rows}|{dory_block}|{dory_steps}|{dory_batch}|{dory_bn2_max}|{dory_min_drop}|{dory_alpha}|{dory_val}|{longctx_every}|{longctx_steps}|{longctx_examples}|{longctx_val_examples}|{longctx_doc_bytes}|{longctx_needles}|{longctx_lr}|{longctx_batch}|{longctx_window}")
 PYEOF
 }
 
@@ -693,7 +785,7 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS LONGCTX_EVERY LONGCTX_STEPS LONGCTX_EXAMPLES LONGCTX_VAL_EXAMPLES LONGCTX_DOC_BYTES LONGCTX_NEEDLES LONGCTX_LR LONGCTX_BATCH LONGCTX_WINDOW <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS RL_CURR_EVERY RL_CURR_SEED_BASE RL_CURR_ITEMS RL_CURR_STEPS RL_CURR_LR RL_CURR_BATCH RL_CURR_WORKERS RL_CURR_VALUE_MAX RL_CURR_BLEND_RATIO RL_CURR_MAX_BPC DORY_GRAFT DORY_GRAFT_EVERY DORY_GRAFT_SHARD DORY_GRAFT_ROWS DORY_GRAFT_BLOCK_ROWS DORY_GRAFT_STEPS DORY_GRAFT_BATCH DORY_GRAFT_BN2_MAX DORY_GRAFT_MIN_BPC_DROP DORY_GRAFT_ALPHA DORY_GRAFT_VAL LONGCTX_EVERY LONGCTX_STEPS LONGCTX_EXAMPLES LONGCTX_VAL_EXAMPLES LONGCTX_DOC_BYTES LONGCTX_NEEDLES LONGCTX_LR LONGCTX_BATCH LONGCTX_WINDOW <<< "$(read_cfg "$cycle")"
   EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
   DOREMI_ARG=""

@@ -225,7 +225,7 @@ Before/after summary:
 | paged resident (after) | 0 / 2 (`0.0%`) | 1.0 | `CONFIRMED_WEAKNESS` |
 | paged evicted reload (after) | 0 / 2 (`0.0%`) | 1.0 | `CONFIRMED_WEAKNESS` |
 
-## 6. Synthetic long-context retrieval training (`Gate DB`)
+## 6. Synthetic long-context retrieval training (`Gate EB`)
 
 Synthetic context extension is the standard recipe for installing a retrieval
 circuit before real long-context use: fine-tuning on templated key/value
@@ -262,7 +262,7 @@ Synthetic Context Extension via Retrieval Heads,
   re-derives the one-sided binomial p-value at the 25% four-choice chance
   rate and fails closed unless `n_queries >= 12`, `accuracy_pct >= 50` and
   `p < 0.05` (rejecting forged p-values).
-* `tests/test_longctx_train.py` is regression gate **DB** (wired into
+* `tests/test_longctx_train.py` is regression gate **EB** (wired into
   `scripts/wubu_regression_eval.sh` and the `scripts/check_all_headers.sh`
   gate manifest): generator determinism, the window guard, the numeric gate's
   reject/accept cases, the daemon's config field wiring, and an optional live
