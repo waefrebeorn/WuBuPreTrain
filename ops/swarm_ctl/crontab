@@ -1,0 +1,9 @@
+SHELL=/bin/bash
+PATH=/home/box/.cargo/bin:/home/box/.local/bin:/usr/local/bin:/usr/bin:/bin
+*/2 * * * * /home/box/wubu_swarm_ctl/orchestrator.sh >> /home/box/wubu_swarm_ctl/cron.err 2>&1
+*/5 * * * * python3 /home/box/wubu_swarm_ctl/kanban.py && python3 /home/box/wubu_swarm_ctl/alert.py >> /home/box/wubu_swarm_ctl/alert.err 2>&1
+*/30 * * * * /home/box/wubu_swarm_ctl/cleanup.sh >> /home/box/wubu_swarm_ctl/cron.err 2>&1
+*/5 * * * * /home/box/wubu_swarm_ctl/live.sh >> /home/box/wubu_swarm_ctl/live/err 2>&1
+*/5 * * * * /home/box/wubu_swarm_ctl/push.sh >> /home/box/wubu_swarm_ctl/push.err 2>&1
+*/5 * * * * /home/box/wubu_swarm_ctl/backup.sh >> /home/box/wubu_swarm_ctl/backup.err 2>&1
+*/10 * * * * setsid nohup /home/box/wubu_swarm_ctl/heartbeat.sh >/dev/null 2>&1 < /dev/null &
