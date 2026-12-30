@@ -171,7 +171,12 @@ int main(void)
         printf("[cuda-probe] step=%d cpu_before=%.6f gpu_before=%.6f rel=%.3e\n",
                s, cpu_res[s].loss_before, gpu_res[s].loss_before, rel);
         PROBE_CHECK(rel < 5e-3, "loss_before diverges from CPU");
-        PROBE_CHECK(gpu_res[s].finite, "CUDA step non-finite");
+        PROBE_CHECK(isfinite(gpu_res[s].loss_before) &&
+                    isfinite(gpu_res[s].loss_after) &&
+                    isfinite(gpu_res[s].grad_norm) &&
+                    isfinite(gpu_res[s].max_bn2),
+                    "CUDA step returned non-finite scalars");
+        PROBE_CHECK(gpu_res[s].finite, "CUDA parameter scan found non-finite values");
         PROBE_CHECK(gpu_res[s].decreased, "CUDA step did not decrease loss");
     }
     double tail_cpu = cpu_res[n_steps - 1].loss_after;
@@ -181,19 +186,24 @@ int main(void)
            n_steps, tail_cpu, tail_gpu, tail_rel);
     PROBE_CHECK(tail_rel < 1e-2, "final loss diverges from CPU");
 
+    /* Sync the device-trained weights before comparing parameters. */
+    PROBE_CHECK(wubu_gpu_trainer_sync(tr, &gpu_m) == 0, "device->host sync failed");
+
     /* Parameter parity */
+    int gpu_params_finite = 1;
     double perr2 = 0.0, pref2 = 0.0;
     for (size_t i = 0; i < gpu_m.n_params; i++) {
+        if (!isfinite(gpu_m.params[i])) gpu_params_finite = 0;
         double d = (double)cpu_m.params[i] - (double)gpu_m.params[i];
         perr2 += d * d;
         pref2 += (double)gpu_m.params[i] * (double)gpu_m.params[i];
     }
     double prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
     printf("[cuda-probe] param_rel_l2=%.3e\n", prel);
+    PROBE_CHECK(gpu_params_finite, "synced GPU parameters contain non-finite values");
     PROBE_CHECK(prel < 2e-2, "parameters diverge from CPU trainer");
 
     /* Sync + checkpoint interchangeability */
-    PROBE_CHECK(wubu_gpu_trainer_sync(tr, &gpu_m) == 0, "device->host sync failed");
     wubu_gpu_trainer_destroy(tr);
 
     const char *ckpt = "/tmp/wubu_cuda_probe.wubu";

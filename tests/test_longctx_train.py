@@ -110,6 +110,9 @@ def main() -> int:
     check("daemon_has_longctx_stage",
           "run_longctx_retrieval_training" in daemon_text
           and "wubu_longctx_train.py" in daemon_text)
+    check("daemon_keeps_dory_and_rl_stages",
+          "run_dory_mother_seed_graft" in daemon_text
+          and "run_periodic_rl_curriculum" in daemon_text)
     read_cfg_fn = daemon_text[daemon_text.index("read_cfg() {"):
                                daemon_text.index("\nPYEOF\n}", daemon_text.index("read_cfg() {")) + len("\nPYEOF\n}")]
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -119,14 +122,15 @@ def main() -> int:
         proc = subprocess.run(["bash", "-c", script],
                               capture_output=True, text=True, check=False)
         fields = proc.stdout.strip().split("|")
-        check("daemon_cfg_field_count", len(fields) == 29,
+        check("daemon_cfg_field_count", len(fields) == 50,
               "fields=%d stderr=%s" % (len(fields), proc.stderr[-200:]))
-        if len(fields) == 29:
-            check("daemon_cfg_longctx_every", fields[20] == "3", fields[20])
+        if len(fields) == 50:
+            check("daemon_cfg_rl_every_default", fields[20] == "5", fields[20])
+            check("daemon_cfg_longctx_every", fields[41] == "3", fields[41])
             check("daemon_cfg_longctx_defaults",
-                  fields[21:29] == ["200", "200", "24", "128", "2",
+                  fields[42:50] == ["200", "200", "24", "128", "2",
                                     "0.001", "4", "512"],
-                  ",".join(fields[21:29]))
+                  ",".join(fields[42:50]))
 
     # Optional live numeric regression: set WUBU_LONGCTX_MEASURE_CKPT to a
     # checkpoint that has gone through long-context retrieval training.

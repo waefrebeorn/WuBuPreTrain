@@ -1320,6 +1320,8 @@ int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
     }
 #endif
 
+    if (wubu_gpu_active_kind() != WUBU_GPU_NONE_CPU) return -3;
+
     double *grad = (double *)calloc(m->n_params, sizeof(double));
     if (!grad) return -1;
 
@@ -1405,6 +1407,23 @@ int wubu_gpu_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
 #endif
     (void)tr; (void)tokens; (void)seq_len; (void)lr; (void)grad_clip;
     (void)adamw_cfg; (void)out;
+    return -2;
+}
+
+int wubu_gpu_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
+                                size_t n_windows, size_t seq_len,
+                                double lr, double grad_clip,
+                                const WuBuAdamWConfig *adamw_cfg,
+                                WuBuGpuModelStepResult *out)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_trainer_step_batch(tr, tokens, n_windows, seq_len, lr,
+                                            grad_clip, adamw_cfg, out);
+    }
+#endif
+    (void)tr; (void)tokens; (void)n_windows; (void)seq_len; (void)lr;
+    (void)grad_clip; (void)adamw_cfg; (void)out;
     return -2;
 }
 

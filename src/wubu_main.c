@@ -7098,8 +7098,9 @@ int main(int argc, char **argv)
                gpu_info.probe_library[0] ? gpu_info.probe_library : "-");
         fflush(stdout);
         /* Route wubu_train()/wubu_train_stream() through the device-resident
-         * trainer; an unsupported config is an error, never a silent CPU run. */
-        if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+         * trainer; an unsupported backend or config is an error, never a
+         * silent CPU run. */
+        if (wubu_gpu_active_kind() != WUBU_GPU_NONE_CPU) {
             wubu_gpu_set_training_requested(1);
         }
 

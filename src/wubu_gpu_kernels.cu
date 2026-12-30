@@ -1341,6 +1341,26 @@ __global__ void wubu_t_grad_norm_kernel(const float *grad, size_t n, double *out
     if (threadIdx.x == 0) atomicAdd(out_sum, total);
 }
 
+__global__ void wubu_t_grad_accum_kernel(const float *src, float *dst,
+                                         size_t n, double scale)
+{
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += (size_t)gridDim.x * blockDim.x) {
+        dst[i] = (float)((double)dst[i] + scale * (double)src[i]);
+    }
+}
+
+__global__ void wubu_t_nonfinite_count_kernel(const float *p, size_t n,
+                                              double *out_bad)
+{
+    double bad = 0.0;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += (size_t)gridDim.x * blockDim.x) {
+        if (!isfinite((double)p[i])) bad += 1.0;
+    }
+    if (bad > 0.0) atomicAdd(out_bad, bad);
+}
+
 /* --- decoupled AdamW segment update -------------------------------------- */
 __global__ void wubu_t_adamw_kernel(float *params, float *om, float *ov,
                                     const float *grad, size_t n,
@@ -1408,7 +1428,7 @@ struct WuBuGpuTrainer {
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
     float rope_base, ctx_scale;
 
-    float *d_params, *d_grad, *d_m, *d_v;
+    float *d_params, *d_grad, *d_grad_acc, *d_m, *d_v;
     uint8_t *d_tok;
     float *d_x;        /* (L+1) * T * D */
     float *d_xn1;      /* L * T * D */
@@ -1473,7 +1493,8 @@ static int wubu_cuda_dev_gemm(const float *dA, const float *dB, float *dC,
 #define WUBU_CUDA_GRID(n, block) \
     (unsigned int)(((size_t)(n) + (size_t)(block) - 1u) / (size_t)(block))
 
-static int wubu_cuda_adamw_seg(WuBuGpuTrainer *tr, size_t off, size_t len,
+static int wubu_cuda_adamw_seg(WuBuGpuTrainer *tr, const float *grad,
+                               size_t off, size_t len,
                                double clip_scale, double beta1, double beta2,
                                double inv_bc2, double step_lr, double eps,
                                double wd_mul, int do_wd)
@@ -1483,7 +1504,7 @@ static int wubu_cuda_adamw_seg(WuBuGpuTrainer *tr, size_t off, size_t len,
     unsigned int grid = WUBU_CUDA_GRID(len, block);
     if (grid > 65535u) grid = 65535u;
     wubu_t_adamw_kernel<<<grid, block>>>(
-        tr->d_params + off, tr->d_m + off, tr->d_v + off, tr->d_grad + off, len,
+        tr->d_params + off, tr->d_m + off, tr->d_v + off, grad + off, len,
         clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
     return cuda_launch_checked();
 }
@@ -1905,7 +1926,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         + 9u * TD                    /* d_dx d_dy d_dt1 d_dt2 d_dt3 d_dxf d_dxn2 d_dxc d_dxn1 */
         + 3u * TF;                   /* d_dm d_df1 d_df2 */
 
-    void *allocs[12];
+    void *allocs[13];
     int n_alloc = 0;
     float *slab = NULL;
     if (cudaMalloc((void **)&slab, float_elems * sizeof(float)) != cudaSuccess) goto fail;
@@ -1916,6 +1937,8 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     allocs[n_alloc++] = tr->d_params;
     if (cudaMalloc((void **)&tr->d_grad, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
     allocs[n_alloc++] = tr->d_grad;
+    if (cudaMalloc((void **)&tr->d_grad_acc, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
+    allocs[n_alloc++] = tr->d_grad_acc;
     if (cudaMalloc((void **)&tr->d_m, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
     allocs[n_alloc++] = tr->d_m;
     if (cudaMalloc((void **)&tr->d_v, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
@@ -1926,7 +1949,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     allocs[n_alloc++] = tr->d_ch;
     if (cudaMalloc((void **)&tr->d_scalar, 4u * sizeof(double)) != cudaSuccess) goto fail;
     allocs[n_alloc++] = tr->d_scalar;
-    tr->device_bytes += 4u * tr->n_params * sizeof(float) + (T + 1u)
+    tr->device_bytes += 5u * tr->n_params * sizeof(float) + (T + 1u)
                       + H * sizeof(double) + 4u * sizeof(double);
 
     {
@@ -1984,44 +2007,69 @@ fail:
     return NULL;
 }
 
-extern "C" int wubu_cuda_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
-                                      size_t seq_len, double lr, double grad_clip,
-                                      const WuBuAdamWConfig *adamw_cfg,
-                                      WuBuGpuModelStepResult *out)
+static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
+                                       const uint8_t *tokens, size_t n_windows,
+                                       size_t seq_len, double lr, double grad_clip,
+                                       const WuBuAdamWConfig *adamw_cfg,
+                                       WuBuGpuModelStepResult *out)
 {
-    if (!tr || !tokens || !out) return -1;
+    if (!tr || !tokens || !out || n_windows == 0u) return -1;
     memset(out, 0, sizeof(*out));
     if (!isfinite(lr) || !(lr > 0.0)) return -1;
     if (seq_len < 2u || seq_len > tr->T) return -1;
     const size_t T = seq_len;
+    const size_t window = T + 1u;
+    if (n_windows > SIZE_MAX / window) return -1;
 
     WuBuAdamWConfig ac = adamw_cfg ? *adamw_cfg : wubu_adamw_config_default();
     const double w_conf = (tr->lambda_conf > 0.0)
         ? (tr->lambda_conf / (double)(tr->L * T * tr->H)) : 0.0;
-
-    if (cudaMemcpy(tr->d_tok, tokens, T + 1u, cudaMemcpyHostToDevice) != cudaSuccess)
+    const double inv_windows = 1.0 / (double)n_windows;
+    const int accumulate = (n_windows > 1u);
+    if (accumulate &&
+        cudaMemset(tr->d_grad_acc, 0, tr->n_params * sizeof(float)) != cudaSuccess)
         return -1;
-    tr->h2d_bytes += (unsigned long long)(T + 1u);
-    if (cudaMemset(tr->d_grad, 0, tr->n_params * sizeof(float)) != cudaSuccess) return -1;
-    if (cudaMemset(tr->d_scalar, 0, 4u * sizeof(double)) != cudaSuccess) return -1;
 
-    if (wubu_cuda_trainer_forward(tr, T, w_conf) != 0) return -1;
     double loss_before = 0.0, bn2_before = 0.0;
-    if (cudaMemcpy(&loss_before, tr->d_scalar, sizeof(double),
-                   cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-    if (cudaMemcpy(&bn2_before, tr->d_scalar + 1, sizeof(double),
-                   cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-    tr->d2h_bytes += 2u * sizeof(double);
-    if (!isfinite(loss_before) || !isfinite(bn2_before)) return -2;
+    for (size_t w = 0; w < n_windows; w++) {
+        if (cudaMemcpy(tr->d_tok, tokens + w * window, window,
+                       cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+        tr->h2d_bytes += (unsigned long long)window;
+        if (cudaMemset(tr->d_grad, 0, tr->n_params * sizeof(float)) != cudaSuccess)
+            return -1;
+        if (cudaMemset(tr->d_scalar, 0, 4u * sizeof(double)) != cudaSuccess)
+            return -1;
 
-    if (wubu_cuda_trainer_backward(tr, T, w_conf) != 0) return -1;
+        if (wubu_cuda_trainer_forward(tr, T, w_conf) != 0) return -1;
+        double loss_w = 0.0, bn2_w = 0.0;
+        if (cudaMemcpy(&loss_w, tr->d_scalar, sizeof(double),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+        if (cudaMemcpy(&bn2_w, tr->d_scalar + 1, sizeof(double),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+        tr->d2h_bytes += 2u * sizeof(double);
+        if (!isfinite(loss_w) || !isfinite(bn2_w)) return -2;
+        loss_before += loss_w;
+        if (bn2_w > bn2_before) bn2_before = bn2_w;
 
+        if (wubu_cuda_trainer_backward(tr, T, w_conf) != 0) return -1;
+        if (accumulate) {
+            unsigned int block = 256u;
+            unsigned int grid = WUBU_CUDA_GRID(tr->n_params, block);
+            if (grid > 65535u) grid = 65535u;
+            wubu_t_grad_accum_kernel<<<grid, block>>>(
+                tr->d_grad, tr->d_grad_acc, tr->n_params, inv_windows);
+            if (cuda_launch_checked() != 0) return -1;
+        }
+    }
+    loss_before *= inv_windows;
+
+    float *active_grad = accumulate ? tr->d_grad_acc : tr->d_grad;
     if (cudaMemset(tr->d_scalar + 2, 0, sizeof(double)) != cudaSuccess) return -1;
     {
         unsigned int block = 256u;
         unsigned int grid = WUBU_CUDA_GRID(tr->n_params, block);
         if (grid > 65535u) grid = 65535u;
-        wubu_t_grad_norm_kernel<<<grid, block>>>(tr->d_grad, tr->n_params,
+        wubu_t_grad_norm_kernel<<<grid, block>>>(active_grad, tr->n_params,
                                                  tr->d_scalar + 2);
         if (cuda_launch_checked() != 0) return -1;
     }
@@ -2042,40 +2090,50 @@ extern "C" int wubu_cuda_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
     const double wd_mul = (ac.weight_decay > 0.0) ? (1.0 - lr * ac.weight_decay) : 1.0;
     const int do_wd = (ac.weight_decay > 0.0) ? 1 : 0;
 
-    if (wubu_cuda_adamw_seg(tr, tr->off_emb, tr->off_layers - tr->off_emb,
-                            clip_scale, beta1, beta2, inv_bc2, step_lr, eps,
-                            1.0, 0) != 0) return -1;
+    if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_emb,
+                            tr->off_layers - tr->off_emb, clip_scale, beta1,
+                            beta2, inv_bc2, step_lr, eps, 1.0, 0) != 0)
+        return -1;
     for (size_t l = 0; l < tr->L; l++) {
         size_t base = tr->off_layers + l * tr->layer_stride;
-        if (wubu_cuda_adamw_seg(tr, base, tr->lo_w_in, clip_scale, beta1, beta2,
-                                inv_bc2, step_lr, eps, 1.0, 0) != 0) return -1;
-        if (wubu_cuda_adamw_seg(tr, base + tr->lo_w_in,
-                                tr->lo_b_decay - tr->lo_w_in, clip_scale, beta1, beta2,
-                                inv_bc2, step_lr, eps, wd_mul, do_wd) != 0) return -1;
-        if (wubu_cuda_adamw_seg(tr, base + tr->lo_b_decay,
-                                tr->lo_w_out - tr->lo_b_decay, clip_scale, beta1, beta2,
-                                inv_bc2, step_lr, eps, 1.0, 0) != 0) return -1;
-        if (wubu_cuda_adamw_seg(tr, base + tr->lo_w_out,
-                                tr->lo_alpha_c - tr->lo_w_out, clip_scale, beta1, beta2,
-                                inv_bc2, step_lr, eps, wd_mul, do_wd) != 0) return -1;
-        if (wubu_cuda_adamw_seg(tr, base + tr->lo_alpha_c, 1u, clip_scale, beta1, beta2,
-                                inv_bc2, step_lr, eps, 1.0, 0) != 0) return -1;
-        if (wubu_cuda_adamw_seg(tr, base + tr->lo_ln2,
-                                tr->lo_w_gate - tr->lo_ln2, clip_scale, beta1, beta2,
-                                inv_bc2, step_lr, eps, 1.0, 0) != 0) return -1;
-        if (wubu_cuda_adamw_seg(tr, base + tr->lo_w_gate,
-                                tr->lo_w_down + tr->D * tr->F - tr->lo_w_gate,
-                                clip_scale, beta1, beta2, inv_bc2, step_lr, eps,
+        if (wubu_cuda_adamw_seg(tr, active_grad, base, tr->lo_w_in,
+                                clip_scale, beta1, beta2, inv_bc2, step_lr,
+                                eps, 1.0, 0) != 0) return -1;
+        if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_in,
+                                tr->lo_b_decay - tr->lo_w_in, clip_scale,
+                                beta1, beta2, inv_bc2, step_lr, eps,
                                 wd_mul, do_wd) != 0) return -1;
+        if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_b_decay,
+                                tr->lo_w_out - tr->lo_b_decay, clip_scale,
+                                beta1, beta2, inv_bc2, step_lr, eps,
+                                1.0, 0) != 0) return -1;
+        if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_out,
+                                tr->lo_alpha_c - tr->lo_w_out, clip_scale,
+                                beta1, beta2, inv_bc2, step_lr, eps,
+                                wd_mul, do_wd) != 0) return -1;
+        if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_alpha_c, 1u,
+                                clip_scale, beta1, beta2, inv_bc2, step_lr,
+                                eps, 1.0, 0) != 0) return -1;
+        if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_ln2,
+                                tr->lo_w_gate - tr->lo_ln2, clip_scale,
+                                beta1, beta2, inv_bc2, step_lr, eps,
+                                1.0, 0) != 0) return -1;
+        if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_gate,
+                                tr->lo_w_down + tr->D * tr->F - tr->lo_w_gate,
+                                clip_scale, beta1, beta2, inv_bc2, step_lr,
+                                eps, wd_mul, do_wd) != 0) return -1;
     }
-    if (wubu_cuda_adamw_seg(tr, tr->off_ln_f, tr->D, clip_scale, beta1, beta2,
-                            inv_bc2, step_lr, eps, 1.0, 0) != 0) return -1;
-    if (wubu_cuda_adamw_seg(tr, tr->off_lm_w, tr->off_lm_b - tr->off_lm_w,
-                            clip_scale, beta1, beta2, inv_bc2, step_lr, eps,
-                            wd_mul, do_wd) != 0) return -1;
-    if (wubu_cuda_adamw_seg(tr, tr->off_lm_b, tr->n_params - tr->off_lm_b,
-                            clip_scale, beta1, beta2, inv_bc2, step_lr, eps,
-                            1.0, 0) != 0) return -1;
+    if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_ln_f, tr->D,
+                            clip_scale, beta1, beta2, inv_bc2, step_lr,
+                            eps, 1.0, 0) != 0) return -1;
+    if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_w,
+                            tr->off_lm_b - tr->off_lm_w, clip_scale, beta1,
+                            beta2, inv_bc2, step_lr, eps, wd_mul, do_wd) != 0)
+        return -1;
+    if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_b,
+                            tr->n_params - tr->off_lm_b, clip_scale, beta1,
+                            beta2, inv_bc2, step_lr, eps, 1.0, 0) != 0)
+        return -1;
 
     {
         unsigned int block = 64u;
@@ -2087,29 +2145,75 @@ extern "C" int wubu_cuda_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
         if (cuda_launch_checked() != 0) return -1;
     }
 
-    /* Recompute loss after the optimizer step (forward only). */
-    if (cudaMemset(tr->d_scalar, 0, 2u * sizeof(double)) != cudaSuccess) return -1;
-    if (wubu_cuda_trainer_forward(tr, T, w_conf) != 0) return -1;
+    /* Recompute the post-update loss over the same batch of windows. */
     double loss_after = 0.0, bn2_after = 0.0;
-    if (cudaMemcpy(&loss_after, tr->d_scalar, sizeof(double),
+    for (size_t w = 0; w < n_windows; w++) {
+        if (w + 1u != n_windows) {
+            if (cudaMemcpy(tr->d_tok, tokens + w * window, window,
+                           cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+            tr->h2d_bytes += (unsigned long long)window;
+        }
+        if (cudaMemset(tr->d_scalar, 0, 4u * sizeof(double)) != cudaSuccess)
+            return -1;
+        if (wubu_cuda_trainer_forward(tr, T, w_conf) != 0) return -1;
+        double loss_w = 0.0, bn2_w = 0.0;
+        if (cudaMemcpy(&loss_w, tr->d_scalar, sizeof(double),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+        if (cudaMemcpy(&bn2_w, tr->d_scalar + 1, sizeof(double),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+        tr->d2h_bytes += 2u * sizeof(double);
+        if (!isfinite(loss_w) || !isfinite(bn2_w)) return -2;
+        loss_after += loss_w;
+        if (bn2_w > bn2_after) bn2_after = bn2_w;
+    }
+    loss_after *= inv_windows;
+
+    if (cudaMemset(tr->d_scalar + 3, 0, sizeof(double)) != cudaSuccess) return -1;
+    {
+        unsigned int block = 256u;
+        unsigned int grid = WUBU_CUDA_GRID(tr->n_params, block);
+        if (grid > 65535u) grid = 65535u;
+        wubu_t_nonfinite_count_kernel<<<grid, block>>>(
+            tr->d_params, tr->n_params, tr->d_scalar + 3);
+        if (cuda_launch_checked() != 0) return -1;
+    }
+    double bad_params = 0.0;
+    if (cudaMemcpy(&bad_params, tr->d_scalar + 3, sizeof(double),
                    cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-    if (cudaMemcpy(&bn2_after, tr->d_scalar + 1, sizeof(double),
-                   cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-    tr->d2h_bytes += 2u * sizeof(double);
-    if (!isfinite(loss_after) || !isfinite(bn2_after)) return -2;
+    tr->d2h_bytes += sizeof(double);
 
     out->seq_len = T;
     out->loss_before = loss_before;
     out->loss_after = loss_after;
     out->grad_norm = gnorm;
     out->max_bn2 = (bn2_before > bn2_after) ? bn2_before : bn2_after;
-    out->finite = true;
+    out->finite = (bad_params == 0.0);
     out->decreased = (loss_after < loss_before);
 
     tr->steps += 1u;
-    tr->tokens += T;
+    tr->tokens += n_windows * T;
     tr->on_device = true;
     return 0;
+}
+
+extern "C" int wubu_cuda_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
+                                      size_t seq_len, double lr, double grad_clip,
+                                      const WuBuAdamWConfig *adamw_cfg,
+                                      WuBuGpuModelStepResult *out)
+{
+    return wubu_cuda_trainer_step_impl(tr, tokens, 1u, seq_len, lr, grad_clip,
+                                       adamw_cfg, out);
+}
+
+extern "C" int wubu_cuda_trainer_step_batch(WuBuGpuTrainer *tr,
+                                            const uint8_t *tokens,
+                                            size_t n_windows, size_t seq_len,
+                                            double lr, double grad_clip,
+                                            const WuBuAdamWConfig *adamw_cfg,
+                                            WuBuGpuModelStepResult *out)
+{
+    return wubu_cuda_trainer_step_impl(tr, tokens, n_windows, seq_len, lr,
+                                       grad_clip, adamw_cfg, out);
 }
 
 extern "C" int wubu_cuda_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m)
@@ -2145,6 +2249,7 @@ extern "C" void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr)
     if (!tr) return;
     if (tr->d_params) cudaFree(tr->d_params);
     if (tr->d_grad) cudaFree(tr->d_grad);
+    if (tr->d_grad_acc) cudaFree(tr->d_grad_acc);
     if (tr->d_m) cudaFree(tr->d_m);
     if (tr->d_v) cudaFree(tr->d_v);
     if (tr->d_tok) cudaFree(tr->d_tok);
