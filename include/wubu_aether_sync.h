@@ -140,7 +140,10 @@ int  wubu_aether_sync_run_local(WuBuAetherSyncState *st,
                                 void *ctx);
 
 /* Outer step: effective-weight aggregation, Nesterov momentum, Einstein
- * midpoint consensus and geodesic absorption into the shared checkpoint. */
+ * midpoint consensus and geodesic absorption into the shared checkpoint.
+ * Every online replica is then broadcast back to the shared checkpoint
+ * (DiLoCo/SNOO fast-weight sync), so the next round's pseudo-gradient measures
+ * only that round's local trajectory rather than accumulated prior drift. */
 int  wubu_aether_sync_outer_step(WuBuAetherSyncState *st,
                                  const WuBuAetherSyncCfg *cfg,
                                  WuBuAetherRoundReport *report);

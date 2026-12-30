@@ -16,7 +16,34 @@ headers.
 
 The kernel is deliberately single-address-space and deterministic: the queue is
 a bounded power-of-two MPSC ring, dispatch order is FIFO, and worker selection
-is a pure function of the configured policy and dispatch sequence.
+is a pure function of the configured policy, dispatch sequence, and syscall
+identity.
+
+## Worker routing
+
+- `round_robin` — worker `seq % workers`.
+- `least_loaded` — the worker with the fewest dispatched syscalls.
+- `affinity` — hashes the full syscall identity (`op`, `arg_a`, `arg_b`,
+  `arg_u64`, and expression bytes) with FNV-1a followed by a 64-bit avalanche
+  finalizer, then prefers that worker. If accepting the preferred worker would
+  push `max_worker_share - min_worker_share` above `max_fairness_skew`, the
+  syscall spills to the least-loaded worker instead. Set
+  `max_fairness_skew = 1.0` to recover strict sticky affinity, at the cost of
+  unbounded skew on skewed key distributions.
+
+Before this change the affinity hash covered only `(op, arg_a, arg_b)` and took
+the raw FNV low bits modulo the worker count. Syscalls that differed only in
+`arg_u64` or expression text collapsed onto one worker: the 1024-syscall smoke
+workload measured a fairness skew of `0.65625` against the `0.05` gate
+(`ok=false`). The `test_wubu_os_scheduler` suite now enforces
+`skew <= max_fairness_skew` for 2/4/8 workers plus deterministic,
+policy-invariant result digests.
+
+## KV error classification
+
+`wubu_os_kv_store` / `wubu_os_kv_fetch` compare the pager CRC counter before and
+after the pager call, so a real CRC corruption maps to `WUBU_OS_ECRC` while
+bounds or I/O failures stay `WUBU_OS_EIO` even after an earlier CRC error.
 
 ## Configuration
 
@@ -91,3 +118,9 @@ gate; there are no warnings-only paths.
   <https://arxiv.org/html/2606.03895v1>
 - ModelOS: elevating large models to first-class OS abstractions —
   <https://arxiv.org/html/2612.35986>
+- SGLang Model Gateway bounded-load routing-key affinity —
+  <https://github.com/sgl-project/sglang/issues/33625>
+- CheckCo: Checkpoint-Coordinated Load Balancing for Skewed Event Streams —
+  <https://arxiv.org/html/2611.22476>
+- Parallel Stream Processing Against Workload Skewness and Variance —
+  <https://arxiv.org/html/1610.05121v2>

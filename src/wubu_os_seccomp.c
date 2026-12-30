@@ -34,6 +34,9 @@
 #ifndef CLONE_NEWNS
 #define CLONE_NEWNS 0x00020000u
 #endif
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME 0x00000080u
+#endif
 #ifndef CLONE_NEWCGROUP
 #define CLONE_NEWCGROUP 0x02000000u
 #endif
@@ -57,8 +60,8 @@
 #endif
 
 #define WUBU_OS_SECCOMP_CLONE_NS_MASK \
-    ((uint32_t)(CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | \
-                CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET))
+    ((uint32_t)(CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | \
+                CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET))
 
 typedef struct {
     const char *name;
@@ -743,6 +746,11 @@ static bool seccomp_action_valid(uint32_t action)
     return action <= WUBU_OS_SECCOMP_ACTION_TRAP;
 }
 
+static bool seccomp_errno_valid(uint32_t errno_value)
+{
+    return errno_value >= 1u && errno_value <= WUBU_OS_SECCOMP_MAX_ERRNO;
+}
+
 static int seccomp_deny_nr_errno(WuBuOSSeccompPolicy *policy, uint32_t nr,
                                  uint32_t errno_value);
 
@@ -790,6 +798,8 @@ int wubu_os_seccomp_init(WuBuOSSeccompPolicy *policy, const WuBuOSSeccompCfg *cf
     if (cfg) {
         if (cfg->max_allow > WUBU_OS_SECCOMP_MAX_ALLOW ||
             cfg->max_deny > WUBU_OS_SECCOMP_MAX_DENY ||
+            cfg->deny_errno == 0u ||
+            cfg->deny_errno > WUBU_OS_SECCOMP_MAX_ERRNO ||
             !seccomp_action_valid(cfg->default_action)) {
             return WUBU_OS_SECCOMP_EINVAL;
         }
@@ -864,6 +874,9 @@ static int seccomp_deny_nr_errno(WuBuOSSeccompPolicy *policy, uint32_t nr,
                                  uint32_t errno_value)
 {
     if (!policy) {
+        return WUBU_OS_SECCOMP_EINVAL;
+    }
+    if (errno_value != 0u && !seccomp_errno_valid(errno_value)) {
         return WUBU_OS_SECCOMP_EINVAL;
     }
     for (uint32_t i = 0u; i < policy->deny_count; i++) {
@@ -1066,6 +1079,17 @@ int wubu_os_seccomp_compile(const WuBuOSSeccompPolicy *policy,
     }
     if (!seccomp_action_valid(policy->cfg.default_action)) {
         return WUBU_OS_SECCOMP_EINVAL;
+    }
+    if (!seccomp_errno_valid(policy->cfg.deny_errno) ||
+        policy->allow_count > WUBU_OS_SECCOMP_MAX_ALLOW ||
+        policy->deny_count > WUBU_OS_SECCOMP_MAX_DENY) {
+        return WUBU_OS_SECCOMP_EINVAL;
+    }
+    for (uint32_t i = 0u; i < policy->deny_count; i++) {
+        if (policy->deny[i].errno_value != 0u &&
+            !seccomp_errno_valid(policy->deny[i].errno_value)) {
+            return WUBU_OS_SECCOMP_EINVAL;
+        }
     }
     uint32_t arch = wubu_os_seccomp_kernel_arch();
     if (arch == 0u) {

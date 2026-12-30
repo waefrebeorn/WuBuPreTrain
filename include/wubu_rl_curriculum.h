@@ -75,6 +75,9 @@ typedef struct {
 void wubu_rl_curriculum_default_cfg(WuBuRlCurriculumCfg *cfg);
 
 /* Build `n_items` deterministic procedural items into `out` (capacity `cap`).
+ * D12 items are always emitted as complete forward/reverse pairs; a request
+ * that cannot hold a pair (e.g. D12-only with odd `n_items`) fails closed by
+ * returning -1 with *out_n < n_items, never a lone half-pair.
  * Returns 0 on success and writes the number generated to *out_n. */
 int wubu_rl_curriculum_build(const WuBuRlCurriculumCfg *cfg,
                              WuBuRlCurriculumItem *out, size_t cap,

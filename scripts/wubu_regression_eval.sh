@@ -305,8 +305,8 @@ CONFIG_SPEC = {
     "gate_v_meta_baseline_acc_pct": {"default": 37.5, "type": "float", "min": 0.0,   "max": 100.0},
     "gate_v_meta_min_per_family": {"default": 2,   "type": "int",   "min": 1,     "max": 10000},
     "gate_v_rebuttal_alpha":   {"default": 0.05,   "type": "float", "min": 0.0000001, "max": 0.5},
-    "gate_v_procedural_min_acc_pct": {"default": 25.0, "type": "float", "min": 0.0, "max": 100.0},
-    "gate_v_meta_min_acc_pct": {"default": 33.3,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_v_procedural_min_acc_pct": {"default": 33.3333, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_v_meta_min_acc_pct": {"default": 37.5,   "type": "float", "min": 0.0,   "max": 100.0},
     "gate_v_seed_a":           {"default": 20261226, "type": "int", "min": 0,     "max": 2147483647},
     "gate_v_seed_b":           {"default": 20261227, "type": "int", "min": 0,     "max": 2147483647},
     "gate_af_train_seed":      {"default": 20261220, "type": "int", "min": 0,     "max": 2147483647},
@@ -4085,6 +4085,8 @@ gate_S() {
   gate_begin S local
   local dir="${GATE_TMP}/s"
   mkdir -p "$dir"
+  local docket="${dir}/devils_advocacy_docket.json"
+  local report="${dir}/DEVILS_ADVOCACY_REPORT.md"
   local -a board_live_args=(--bin "$FAST_BIN")
   if [ -s "$LIVE_BOARD_CKPT" ]; then
     board_live_args+=(--checkpoint "$LIVE_BOARD_CKPT")
@@ -4092,6 +4094,7 @@ gate_S() {
   if python3 scripts/wubu_sniff_tests.py --self-test >"$dir/sniff.json" 2>&1 && \
      python3 scripts/wubu_devils_advocate.py --self-test --audit-repo \
        ${board_live_args[@]+"${board_live_args[@]}"} \
+       --docket "$docket" --report "$report" \
        --train-steps "$CFG_SNIFF_TRAIN_STEPS" \
        --min-sycophancy-collapse-ratio "$CFG_MIN_SYCOPHANCY_COLLAPSE_RATIO" \
        --max-sycophancy-drop-pp "$CFG_MAX_SYCOPHANCY_DROP_PP" \
@@ -4099,7 +4102,8 @@ gate_S() {
        --max-reversal-gap-pp "$CFG_MAX_REVERSAL_GAP_PP" \
        >"$dir/board.json" 2>&1 && \
      python3 - "$dir/sniff.json" "$dir/board.json" \
-       "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" <<'PYEOF'
+       "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" \
+       "$docket" <<'PYEOF'
 import json, sys
 
 sniff = json.load(open(sys.argv[1]))
@@ -4111,7 +4115,7 @@ assert sniff.get("passed") is True, "sniff self-test failed"
 assert sniff.get("n_checks", 0) >= min_sniff, "sniff self-test coverage too small"
 assert board.get("passed") is True, "devils advocate self-test failed"
 assert board.get("n_checks", 0) >= min_board, "devils advocate self-test coverage too small"
-docket = json.load(open("research/devils_advocacy_docket.json"))
+docket = json.load(open(sys.argv[6]))
 assert docket.get("n_charges", 0) >= min_docket, "docket too small"
 assert sum(docket["verdict_counts"].values()) == docket["n_charges"]
 required = ("id", "category", "critic_charge", "evidence_path",
@@ -4280,7 +4284,8 @@ gate_X() {
     gate_fail X "Gate X: wubu_wizard_train build failed" E_BUILD
     return
   fi
-  if python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
+  if python3 scripts/wubu_wizard_distill_gate.py --self-test >>"$log" 2>&1 && \
+     python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
        --steps "$CFG_GATE_X_STEPS" \
        --min-bpc-gain "$CFG_GATE_X_MIN_BPC_GAIN" \
        --bn2-max "$CFG_GATE_X_BN2_MAX" \
@@ -4725,8 +4730,10 @@ gate_CW() {
 gate_CX() {
   gate_wubuos_run CX wubu_os_shell wubu_os_shell_gate.py \
     "wubu.os_shell_gate_result/1" "Gate CX: wubuos shell session confinement passed" \
-    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 17 \
-    --min-escape-attempts 8 --min-exec-denied 1
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 21 \
+    --min-escape-attempts 8 --min-exec-denied 1 \
+    --min-taint-denied 1 --min-taint-reviewed 1 \
+    --min-approval-denied 1 --min-approval-allowed 1
 }
 
 gate_CY() {
@@ -4749,6 +4756,99 @@ gate_DA() {
     --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 15 \
     --max-escape-reads 0 --max-escape-writes 0
 }
+
+# ---- Phase 21 Lane 30-50 merge train gates --------------------------------
+
+gate_DB() {
+  gate_begin DB local
+  local log="${GATE_TMP}/db.log"
+  local out="${GATE_TMP}/wubuos_agent_cli_audit_gate.json"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if ! make -j"$NPROC" wubuos >"$log" 2>&1; then
+    tail -n 20 "$log" >&2
+    gate_fail DB "Gate DB: wubuos build failed" E_BUILD
+    return
+  fi
+  if python3 scripts/wubu_os_agent_cli_audit_gate.py --cli ./wubuos \
+       --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --json-out "$out" >>"$log" 2>&1 && \
+     [ -s "$out" ] && python3 - "$out" <<'PYDB'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.os_agent_cli_audit_gate_result/1"
+assert doc.get("passed") is True
+PYDB
+  then
+    gate_pass "Gate DB: wubuos one-shot agent audit chain and external pin passed" DB
+  else
+    tail -n 40 "$log" >&2
+    gate_fail DB "Gate DB: wubuos agent audit CLI gate failed" E_WUBUOS
+  fi
+}
+
+gate_DC() {
+  gate_begin DC local
+  local log="${GATE_TMP}/dc.log"
+  local out="${GATE_TMP}/wizard_shard_gate.json"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if ! make -j"$NPROC" test_wizard_shard >"$log" 2>&1; then
+    tail -n 20 "$log" >&2
+    gate_fail DC "Gate DC: test_wizard_shard build failed" E_BUILD
+    return
+  fi
+  if python3 scripts/wubu_wizard_shard_gate.py --self-test --binary ./test_wizard_shard \
+       --json-out "$out" >>"$log" 2>&1 && [ -s "$out" ] && \
+     python3 - "$out" <<'PYDC'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.wizard_shard_gate"
+assert doc.get("passed") is True
+PYDC
+  then
+    gate_pass "Gate DC: wizard teacher-shard fail-closed validation passed" DC
+  else
+    tail -n 40 "$log" >&2
+    gate_fail DC "Gate DC: wizard teacher-shard validation failed" E_WIZARD
+  fi
+}
+
+gate_DD() {
+  gate_wubuos_run DD wubu_os_fs_journal wubu_os_fs_journal_gate.py \
+    wubu.os_fs_journal_gate_result/1 \
+    "Gate DD: wubuos crash-recovery journal path validation passed"
+}
+
+gate_strict_test() {
+  local id="$1" suite="$2" message="$3"
+  gate_begin "$id" local
+  local log="${GATE_TMP}/${id}.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if make -j"$NPROC" "test_${suite}" >"$log" 2>&1 && \
+     "./test_${suite}" >>"$log" 2>&1; then
+    gate_pass "$message" "$id"
+  else
+    tail -n 40 "$log" >&2
+    gate_fail "$id" "Gate ${id}: ${suite} strict regression failed" E_TEST
+  fi
+}
+
+gate_DE() { gate_strict_test DE hive_mesh_tree_verify "Gate DE: hive mesh child-index tree verification parity passed"; }
+gate_DF() { gate_strict_test DF ball_attn "Gate DF: ball attention windowed/masked/step feature parity passed"; }
+gate_DG() { gate_strict_test DG physics_scale_state "Gate DG: physics-scale Muon/EMA morphism state continuity passed"; }
+gate_DH() { gate_strict_test DH nemo_guard_bn2_ceiling "Gate DH: NeMo guardrail max_bn2 ceiling and Poincare radial metric passed"; }
+gate_DI() { gate_strict_test DI wubu_os_scheduler "Gate DI: wubuos affinity scheduler skew bound passed"; }
+gate_DJ() { gate_strict_test DJ wubu_os_seccomp_hardening "Gate DJ: wubuos seccomp deny_errno and CLONE_NEWTIME hardening passed"; }
+gate_DK() { gate_strict_test DK wubu_tiling "Gate DK: wubu tiling cache-cap and finite-guard regression passed"; }
+gate_DL() { gate_strict_test DL wubu_os_rename_pin "Gate DL: wubuos rename parent-dir pinning TOCTOU regression passed"; }
+gate_DM() { gate_strict_test DM wubu_os_resolved_egress_hardening "Gate DM: resolved-egress IPv6 transition and special-purpose block passed"; }
+gate_DN() { gate_strict_test DN nemo_speech_codec "Gate DN: NeMo speech FFT DCT codec parity and memory regression passed"; }
+gate_DO() { gate_strict_test DO wubu_os_fd_inherit_spawn "Gate DO: wubuos fd-inherit asynchronous spawn regression passed"; }
+gate_DP() { gate_strict_test DP omni_systems_tmrope "Gate DP: TMRoPE frequency continuity numeric regression passed"; }
 
 # ---- Scheduler ---------------------------------------------------------------
 
@@ -5158,6 +5258,7 @@ PYWU
       CY) gate_pass "Gate CY: wubuos seccomp-BPF syscall boundary passed" CY ;;
       CZ) gate_pass "Gate CZ: wubuos process-group signal confinement passed" CZ ;;
       DA) gate_pass "Gate DA: wubuos Landlock filesystem path boundary passed" DA ;;
+      DD) gate_pass "Gate DD: wubuos crash-recovery journal path validation passed" DD ;;
     esac
   else
     tail -n 40 "$log" >&2
@@ -5278,11 +5379,11 @@ declare -A GATE_DEPS=(
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]=""
+  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]="" [DC]="" [DD]="" [DE]="" [DF]="" [DG]="" [DH]="" [DI]="" [DJ]="" [DK]="" [DL]="" [DM]="" [DN]="" [DO]="" [DP]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB DC DD DE DF DG DH DI DJ DK DL DM DN DO DP)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB DC DD DE DF DG DH DI DJ DK DL DM DN DO DP)
 
 deps_done() {
   local id="$1" dep

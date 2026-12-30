@@ -16552,7 +16552,9 @@ static bool wubu_selftest_wave16_oracle(const WuBuConfig *cfg)
         if (wubu_logit_argmax(row, n) != wubu_logit_argmax_scalar(row, n)) ok = false;
     }
 
-    uint8_t src[512], dst[512], ref[512];
+    enum { ORACLE_SCRATCH_BYTES = 512 };
+    uint8_t src[ORACLE_SCRATCH_BYTES], dst[ORACLE_SCRATCH_BYTES],
+            ref[ORACLE_SCRATCH_BYTES];
     for (size_t i = 0u; i < sizeof(src); i++) src[i] = (uint8_t)(i * 37u + 11u);
     memset(dst, 0, sizeof(dst));
     memcpy(ref, src, sizeof(src));

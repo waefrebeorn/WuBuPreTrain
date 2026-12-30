@@ -73,6 +73,21 @@ Live web research was performed with `keenable search` / `keenable fetch`
     ambient authority for every child unless a controller removes it.  The
     per-decision trace gives a later wizard-training policy an explicit
     (task, fd, owner, decision, reason) record to learn from.
+- **The Agent Runs in Ring 3: An Operating System Kernel for LLM Agents
+  (AaOS)** -- <https://arxiv.org/pdf/2612.14107>
+  - Process-level mediation confines typed tools, shells, and child processes
+    to one kernel-controlled boundary, and capabilities only shrink under
+    delegation.  A spawn helper that returns only after the child exits (or
+    that trusts the child's exit status as the launch result) cannot mediate
+    long-lived shells; the launch must be asynchronous and fail closed at
+    `execve()`.
+- **fork() in Multithreaded Programs** --
+  <https://wanglong.cv/articles/fork-multithread-risks>
+  - After `fork()` in a multithreaded process the child may only perform
+    async-signal-safe operations before `exec`; a hand-written `fork` + `exec`
+    path should hand off to `execve()` as soon as enforcement is done and must
+    not block on child lifetime.  This is the source of the asynchronous-spawn
+    regression below.
 
 Techniques kept for WuBuOS (compounding into wizard training):
 
@@ -152,7 +167,13 @@ plus a 64-bit digest) and is re-checked against the launch task before use.
 - `wubu_os_fd_inherit_spawn()` forks, runs the process-level enforcement in the
   child, and only then `execve()`s the caller's `path`/`argv`/`envp`.  If
   enforcement fails, the child exits with code 126 before `execve()` and the
-  parent returns `WUBU_OS_FD_INHERIT_ELEAK`.
+  parent returns `WUBU_OS_FD_INHERIT_ELEAK`.  The spawn is **asynchronous**:
+  the status pipe is `FD_CLOEXEC`, so a successful `execve()` closes it and
+  the parent returns `WUBU_OS_FD_INHERIT_OK` immediately without waiting for
+  the new image to terminate.  `*out_pid` is the live child pid and the caller
+  owns reaping it (`*out_status` is 0).  On a fail-closed error the aborted
+  child is reaped before returning, `*out_pid` is the reaped pid and
+  `*out_status` holds its wait status (exit 126).
 
 The four mandated numeric bars are:
 
@@ -198,6 +219,29 @@ Additional verification:
 - `python3 scripts/wubu_os_fd_inherit_gate.py --self-test` -- 20/20 planted
   failures rejected.
 
+### Asynchronous spawn regression (measured before/after)
+
+`wubu_os_fd_inherit_spawn()` previously called `waitpid(pid, &status, 0)`
+unconditionally after reading the `CLOEXEC` status pipe, so every launch blocked
+until the child terminated.  A timing probe against `sleep 2` measured:
+
+```
+before: spawn_ms=2002.2  child_alive_after_spawn=0
+after:  spawn_ms=0.419   child_alive_after_spawn=1
+```
+
+The regression is locked in by `tests/test_wubu_os_fd_inherit_spawn.c` (a
+dedicated numeric suite, 15 cases): it launches `/bin/sleep <child-sleep-ms>`
+and requires `spawn_ms <= max_spawn_ms` while the child is still alive, then
+verifies the success path returns a caller-reapable pid and the fail-closed
+leak path still reaps the aborted child (exit 126) with no zombie left behind.
+
+```
+$ make -j2 test_wubu_os_fd_inherit_spawn && ./test_wubu_os_fd_inherit_spawn --gate
+fd_inherit spawn: passed=15/15 failures=0 spawn_ms=0.4 max_spawn_ms=1000 child_alive_after_spawn=1
+WUBU_OS_FD_INHERIT_SPAWN_GATE_JSON {"schema":"wubu.os_fd_inherit_spawn_gate/1","metrics":{"cases_total":15,"cases_failed":0,"spawn_ms":0.419,"max_spawn_ms":1000,"child_sleep_ms":2000,"child_alive_after_spawn":1},"passed":true}
+```
+
 The real-child fixture opens a file owned by the launching task, a file owned
 by a second task, and a pipe whose write end is marked `FD_CLOEXEC`, passes
 only the pipe write end, then forks/executes the test binary in report mode.
@@ -213,6 +257,10 @@ child exits 126 without `execve()`.
   container sandbox.  It does not implement a per-task descriptor cap,
   environment sanitization, process mediation or namespaces; those belong to
   the adjacent lanes and must be composed by the caller.
+- `wubu_os_fd_inherit_spawn()` is asynchronous on success: it returns once
+  `execve()` has closed the status pipe and does not wait for the child.  The
+  caller must reap `*out_pid`; `out_status` is only meaningful for a
+  fail-closed launch, which is reaped before the call returns.
 - The real-launch path forks and then scans `/proc/self/fd` in the child.  The
   module assumes the launching thread can serialize descriptor creation during
   the launch window (single-threaded harness, or a lock held across the fork /

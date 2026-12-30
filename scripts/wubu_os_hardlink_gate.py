@@ -56,6 +56,10 @@ REQUIRED_METRICS = (
     "journal_file_records",
     "trace_digest",
     "determinism_diffs",
+    "toctou_race_attempts",
+    "toctou_race_allowed",
+    "toctou_outside_links_created",
+    "toctou_inside_links_created",
     "finite",
 )
 
@@ -74,6 +78,7 @@ REQUIRED_FIXTURES = (
     "trace_ring_bounded",
     "trace_deterministic",
     "journal_trace_recorded",
+    "toctou_destination_swap_denied",
 )
 
 BOOL_METRICS = ("finite",)
@@ -255,6 +260,18 @@ def validate_report(report, args):
     gate.check("determinism_diffs", metrics.get("determinism_diffs"), 0, "==",
                present("determinism_diffs") and
                val("determinism_diffs") == 0)
+    gate.check("toctou_outside_links_created",
+               metrics.get("toctou_outside_links_created"), 0, "==",
+               present("toctou_outside_links_created") and
+               val("toctou_outside_links_created") == 0)
+    gate.check("toctou_race_attempts", metrics.get("toctou_race_attempts"),
+               args.min_toctou_attempts, ">=",
+               present("toctou_race_attempts") and
+               val("toctou_race_attempts") >= args.min_toctou_attempts)
+    gate.check("toctou_inside_links_created",
+               metrics.get("toctou_inside_links_created"), 1, ">=",
+               present("toctou_inside_links_created") and
+               val("toctou_inside_links_created") >= 1)
     gate.check("finite", metrics.get("finite"), True, "==",
                metrics.get("finite") is True)
 
@@ -314,6 +331,10 @@ def _good_report(args):
             "journal_file_records": 14,
             "trace_digest": "0123456789abcdef",
             "determinism_diffs": 0,
+            "toctou_race_attempts": max(args.min_toctou_attempts, 1000),
+            "toctou_race_allowed": 1,
+            "toctou_outside_links_created": 0,
+            "toctou_inside_links_created": 1,
             "finite": True,
         },
         "fixtures": {key: True for key in REQUIRED_FIXTURES},
@@ -358,6 +379,10 @@ def _self_test(args):
     mutate("journal_file_records", 3, "journal file mismatch")
     mutate("trace_digest", "0000000000000000", "zero trace digest")
     mutate("determinism_diffs", 1, "nondeterministic trace")
+    mutate("toctou_outside_links_created", 1, "TOCTOU escape link created")
+    mutate("toctou_race_attempts", 0, "no TOCTOU race attempts")
+    mutate("toctou_inside_links_created", 0, "TOCTOU race vacuous")
+    mutate("toctou_destination_swap_denied", False, "failed TOCTOU fixture")
     mutate("finite", False, "non-finite")
     mutate("outside_target_denied", False, "failed fixture")
 
@@ -379,7 +404,7 @@ def _self_test(args):
             print("gate-hardlink self-test FAIL: " + failure,
                   file=sys.stderr)
         return 1
-    print("gate-hardlink self-test PASS: 19 planted failures rejected")
+    print("gate-hardlink self-test PASS: 23 planted failures rejected")
     return 0
 
 
@@ -393,6 +418,7 @@ def main(argv=None):
     parser.add_argument("--min-outside-attempts", type=int, default=1)
     parser.add_argument("--min-directory-attempts", type=int, default=1)
     parser.add_argument("--min-cross-task-attempts", type=int, default=2)
+    parser.add_argument("--min-toctou-attempts", type=int, default=1000)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 

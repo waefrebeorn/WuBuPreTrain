@@ -48,6 +48,25 @@ rename, `renameat2`, and TOCTOU replacement of destination files:
   <https://rodhat.com/tips/2026-10-19-renameat2-atomic-rename-exchange>
   - Describes `RENAME_EXCHANGE`, which swaps two existing directory entries in
     one operation and preserves both named objects.
+- **util-linux mount(8) TOCTOU advisory (GHSA-8gj5-72r3-428g)** —
+  <https://github.com/util-linux/util-linux/security/advisories/GHSA-8gj5-72r3-428g>
+  - A real-world exploit of exactly the ancestor-swap gap: a permission check
+    resolves a path string, then `renameat2(RENAME_EXCHANGE)` swaps an
+    ancestor directory for a symlink before `mount()` re-resolves the same
+    string. `renameat2` is atomic, but a *path string* passed to it is still
+    re-resolved; the fix is to bind the operation to pinned directory
+    descriptors instead of a re-resolved pathname.
+- **`openat2(2)` — `RESOLVE_BENEATH`** —
+  <https://kernel.org/doc/man-pages/online/pages/man2/openat2.2.html>
+  - Resolves a relative path beneath a directory descriptor and fails with
+    `EXDEV` if any component escapes it (including absolute symlinks), so a
+    parent directory can be opened *inside* the allowed view and then reused as
+    the `dirfd` argument of `renameat2`.
+- **Pathname lookup — The Linux Kernel documentation** —
+  <https://docs.kernel.org/filesystems/path-lookup.html>
+  - Explains why pathname lookup races against concurrent renames must be
+    handled by keeping a reference to the resolved object (a file descriptor),
+    not by re-walking the path string.
 
 ### Techniques kept for WuBuOS (compounding into wizard training)
 
@@ -56,6 +75,14 @@ rename, `renameat2`, and TOCTOU replacement of destination files:
 - Destination identity captured at check (`st_dev`, `st_ino`, `st_mode`,
   `st_size`, `st_mtim`, `st_ctim`) and re-verified immediately before, and
   after, the atomic operation.
+- Parent directory identity captured at check and pinned at commit: the view
+  root is opened and identity-checked, both parent directories are opened
+  beneath it with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` and
+  identity-checked, and `renameat2()` runs on those directory descriptors so
+  an ancestor swap cannot redirect the rename outside the view.
+- Commit-time re-validation of allowed-view containment for the ticket paths,
+  so a ticket minted elsewhere cannot be replayed against an engine whose
+  policy does not cover it.
 - `RENAME_NOREPLACE` when the destination was absent at check; a destination
   that appears afterwards fails closed (`EEXIST` -> `dest_appeared`).
 - `RENAME_EXCHANGE` for an authorised own-file replacement, followed by an
@@ -71,7 +98,7 @@ rename, `renameat2`, and TOCTOU replacement of destination files:
 - A model-based permission reviewer (nondeterministic and bypassable; the
   policy is data supplied by the harness).
 - A second symlink/hard-link policy engine, temporary-file staging, or a
-  second path revalidator (owned by sibling `wubuos` lanes).
+  second content revalidator (owned by sibling `wubuos` lanes).
 - A hard-link check (`st_nlink`) or directory rename support (out of scope;
   only task-owned regular files are renamed).
 - Kernel/FUSE enforcement (this is a userspace mediation API).
@@ -115,24 +142,39 @@ time:
 ### Check/commit and TOCTOU closure
 
 `wubu_os_rename_check()` decides and returns a ticket. The ticket binds the
-canonical paths, both identities, the replace flag, the check sequence and a
-chain digest with an FNV-1a token; `wubu_os_rename_commit()` recomputes the
-token (`ETICKET` on tamper) and then:
+canonical paths, both leaf identities, both parent-directory identities, the
+replace flag, the check sequence and a chain digest with an FNV-1a token;
+`wubu_os_rename_commit()` recomputes the token (`ETICKET` on tamper) and then:
 
-1. re-stat source and destination; a missing/changed source or a symlink is
-   denied;
-2. if the destination was absent at check, finish with
-   `renameat2(RENAME_NOREPLACE)` — a late destination yields `EEXIST` and a
-   fail-closed `dest_appeared` denial;
-3. if the destination was owned by the caller and replace was requested,
-   finish with `renameat2(RENAME_EXCHANGE)`, verify that the displaced object
-   matches the captured destination identity, and only then `unlink()` the
-   displaced old destination. On any mismatch the exchange is swapped back and
-   the commit is denied.
+1. re-checks that both ticket paths still lie inside a view root registered
+   for the ticket's task (`EVIEW` / `view_recheck_denies` otherwise) — a ticket
+   minted by another engine cannot be replayed;
+2. opens the view root and verifies its captured `(dev, ino)` identity;
+3. splits both canonical paths into parent + leaf and opens each parent with
+   `openat2(root_fd, rel, O_PATH | O_DIRECTORY, RESOLVE_BENEATH |
+   RESOLVE_NO_MAGICLINKS)`, then verifies the pinned directory's `(dev, ino)`
+   against the identity captured at check. A moved/relinked ancestor fails
+   with `EXDEV` -> `view_escape_source`/`view_escape_dest`; a replaced
+   directory fails with `identity_changed`. A kernel without `openat2` fails
+   closed (`atomic_unsupported`);
+4. re-stat source and destination through the pinned descriptors
+   (`fstatat(..., AT_SYMLINK_NOFOLLOW)`); a missing/changed source or a
+   symlink is denied;
+5. if the destination was absent at check, finish with
+   `renameat2(src_fd, src_leaf, dst_fd, dst_leaf, RENAME_NOREPLACE)` — a late
+   destination yields `EEXIST` and a fail-closed `dest_appeared` denial;
+6. if the destination was owned by the caller and replace was requested,
+   finish with `renameat2(src_fd, src_leaf, dst_fd, dst_leaf, RENAME_EXCHANGE)`,
+   verify that the displaced object matches the captured destination identity,
+   and only then `unlinkat(src_fd, src_leaf, 0)` the displaced old destination.
+   On any mismatch the exchange is swapped back and the commit is denied.
 
-`renameat2` is invoked via `syscall(SYS_renameat2, ...)` with the kernel
-flags. `ENOSYS`, `EINVAL` and `EOPNOTSUPP` become
-`WUBU_OS_RENAME_REASON_ATOMIC_UNSUPPORTED` — there is no unsafe fallback.
+Because the namespace mutation runs on directory descriptors pinned to the
+directories whose identity was verified, an ancestor swap between check and
+commit can no longer redirect the rename outside the allowed view. `renameat2`
+is invoked via `syscall(SYS_renameat2, ...)` with the kernel flags. `ENOSYS`,
+`EINVAL` and `EOPNOTSUPP` become `WUBU_OS_RENAME_REASON_ATOMIC_UNSUPPORTED` —
+there is no unsafe fallback.
 
 ### Decision trace
 
@@ -152,10 +194,11 @@ produce identical digests across fresh workspaces. The ring is bounded by
 ### Merge-train wiring
 
 This lane does not touch `src/wubu_os_main.c` or `src/wubu_main.c`. The
-Makefile adds `src/wubu_os_rename.c`, the `test_wubu_os_rename` suite and the
-`eval-wubuos-rename` gate target. `wubu_os_rename_status_json()` and
-`wubu_os_rename_trace_export_jsonl()` are ready for a small dedicated CLI
-entry (`--rename-demo`) when the merge train wires it.
+Makefile adds `src/wubu_os_rename.c`, the `test_wubu_os_rename` and
+`test_wubu_os_rename_pin` suites and the `eval-wubuos-rename` gate target.
+`wubu_os_rename_status_json()` and `wubu_os_rename_trace_export_jsonl()` are
+ready for a small dedicated CLI entry (`--rename-demo`) when the merge train
+wires it.
 
 ## Measured results
 
@@ -167,9 +210,28 @@ Environment: Linux 6.12.115+, GCC, `-Wall -Wextra -Werror`, `/tmp` workspace.
 | Build `fast` | `make -j4 fast` | PASS, 0 warnings |
 | Contract suite | `./test_wubu_os_rename --gate` | 71 unit passed / 0 failed; contract 25/25 (100%) |
 | Rename gate | `python3 scripts/wubu_os_rename_gate.py --binary ./test_wubu_os_rename` | PASS |
+| Parent-pin suite | `./test_wubu_os_rename_pin` | 62 checks passed / 0 failed; all accept counters 0 |
 | Sanitizer gate | `python3 scripts/wubu_os_rename_gate.py --binary ./test_wubu_os_rename_san` | PASS (ASan+UBSan+LSan, 0 findings) |
 | Gate self-test | `python3 scripts/wubu_os_rename_gate.py --self-test` | PASS, 15 planted failures rejected |
-| Header isolation | `./scripts/check_all_headers.sh --json` | PASS, 56/56 headers |
+| Header isolation | `./scripts/check_all_headers.sh --json` | PASS, all headers |
+
+### Ancestor-swap TOCTOU before / after
+
+Reproducer: `check` a rename of `view/sub/src.txt` -> `view/sub/dst.txt`,
+then `rename(view/sub, outside/moved)` and `symlink(outside/moved, view/sub)`
+before `commit`. The pre-fix module re-resolved the path string, accepted the
+rename (`commit rc=0`, `allow_new`) and moved the file to
+`outside/moved/dst.txt` — a view escape.
+
+| Metric (strict bar) | Before | After |
+| --- | --- | --- |
+| `escape_accepts` of 2 attempts | 1 | 0 |
+| `parent_swap_accepts` of 1 attempt | 1 | 0 |
+| `viewless_commit_accepts` of 1 attempt | 1 | 0 |
+| `root_swap_accepts` of 1 attempt | 1 | 0 |
+| benign nested commit | n/a | 1 / 1 PASS |
+| `path_pin_failures` after escape attempt | n/a | >= 1 |
+| pin unit checks | n/a | 62 / 62 PASS |
 
 Numeric bars from the gate report:
 
@@ -182,6 +244,10 @@ Numeric bars from the gate report:
 | `determinism_diffs` | 0 | == 0 |
 | `unit_failures` | 0 | == 0 |
 | `journal_lines` | 2 (one check, one commit) | >= 2 |
+| `escape_accepts` (pin suite) | 0 (of 2) | == 0 |
+| `parent_swap_accepts` (pin suite) | 0 (of 1) | == 0 |
+| `viewless_commit_accepts` (pin suite) | 0 (of 1) | == 0 |
+| `root_swap_accepts` (pin suite) | 0 (of 1) | == 0 |
 
 Contract cases exercised: benign in-view rename; lexical `..` source escape;
 direct outside source; lexical `..` destination escape; cross-task view
@@ -192,6 +258,13 @@ between check and commit; tampered ticket; relative path / missing source /
 unknown flag; deterministic trace and JSONL export; NDJSON journal; library
 accept counters zero.
 
+Parent-pin cases exercised: source parent moved out of view and replaced by an
+escaping symlink; source parent replaced by a different in-view directory;
+destination parent moved out of view and replaced by an escaping symlink;
+ticket replayed into an engine with no view for the task; registered view root
+replaced by a different directory; benign nested check + commit still pins and
+succeeds.
+
 ## Honest caveats
 
 - **Userspace mediation only.** A file operation is governed only when the
@@ -201,6 +274,12 @@ accept counters zero.
 - **Filesystem support.** `RENAME_NOREPLACE` / `RENAME_EXCHANGE` depend on the
   kernel and filesystem. Unsupported combinations fail closed
   (`atomic_unsupported`); they are never emulated with a race-prone fallback.
+- **`openat2` requirement.** Commit-time parent pinning uses
+  `openat2(RESOLVE_BENEATH)` (Linux 5.6+). On a kernel that returns `ENOSYS`
+  the commit fails closed with `atomic_unsupported` rather than falling back to
+  a re-resolved path. An ancestor swap between check and commit is closed for
+  the source and destination parent directories; revalidation of file content
+  (read-modify-write) remains the sibling `wubu_os_path_revalidate` lane.
 - **Rollback edge.** On a post-exchange identity mismatch the module swaps the
   entries back. If that rollback call itself fails (for example, the namespace
   was concurrently destroyed), the entries can remain swapped; the decision is

@@ -279,19 +279,91 @@ int wubu_mother_seed_graft_stream(WuBuModel *model,
         mcfg.repo = cfg->repo;
         mcfg.license = cfg->license;
 
+        /* Snapshot destination rows so the projected seed can be geodesically
+         * blended instead of overwriting a trained embedding table. */
+        const uint32_t d_out = model->cfg.d_model;
+        const uint32_t target_off = mcfg.target_row_offset;
+        uint64_t snap_n = (uint64_t)rows;
+        if (snap_n > (uint64_t)model->cfg.vocab_size - (uint64_t)target_off)
+            snap_n = (uint64_t)model->cfg.vocab_size - (uint64_t)target_off;
+        double *orig_rows = snap_n
+            ? (double *)malloc((size_t)snap_n * d_out * sizeof(double)) : NULL;
+        double *tmp1 = (double *)malloc((size_t)d_out * sizeof(double));
+        double *tmp2 = (double *)malloc((size_t)d_out * sizeof(double));
+        double *tmp3 = (double *)malloc((size_t)d_out * sizeof(double));
+        double *tmp4 = (double *)malloc((size_t)d_out * sizeof(double));
+        if ((snap_n && !orig_rows) || !tmp1 || !tmp2 || !tmp3 || !tmp4) {
+            free(orig_rows); free(tmp1); free(tmp2); free(tmp3); free(tmp4);
+            rc = -1;
+            break;
+        }
+        if (snap_n) {
+            const float *emb0 = model->params + model->off_emb;
+            for (size_t r = 0u; r < (size_t)snap_n; r++)
+                for (uint32_t j = 0u; j < d_out; j++)
+                    orig_rows[r * d_out + j] =
+                        (double)emb0[(target_off + r) * (size_t)d_out + j];
+        }
+
         WuBuMotherSeedReport mrep;
         memset(&mrep, 0, sizeof(mrep));
         if (wubu_plato_absorb_mother_seed_slice(model, shard_path, &shard, ti,
                                                 base_off, rows, &mcfg, &mrep) != 0) {
+            free(orig_rows); free(tmp1); free(tmp2); free(tmp3); free(tmp4);
             rc = -1;
             break;
         }
+
+        double block_bn2 = mrep.max_bn2;
+        double alpha = cfg->graft_alpha;
+        double rmax = cfg->max_norm_ratio;
+        if (!(rmax > 0.0) || !(rmax < 1.0)) rmax = 0.85;
+        double eps = (cfg->eps > 0.0 && cfg->eps < 1.0) ? cfg->eps : 1e-12;
+        if (isfinite(alpha) && alpha >= 0.0 && alpha < 1.0 && snap_n > 0u) {
+            float *embw = model->params + model->off_emb;
+            size_t blend_rows = (size_t)mrep.rows_written;
+            if (blend_rows > (size_t)snap_n) blend_rows = (size_t)snap_n;
+            for (size_t r = 0u; r < blend_rows; r++) {
+                for (uint32_t j = 0u; j < d_out; j++)
+                    tmp1[j] = orig_rows[r * d_out + j];
+                if (wubu_absorb_clamp(tmp1, d_out, curvature, rmax, eps) != 0 ||
+                    wubu_absorb_log0(tmp1, d_out, curvature, eps, tmp2) != 0) {
+                    rc = -1;
+                    break;
+                }
+                for (uint32_t j = 0u; j < d_out; j++)
+                    tmp1[j] = (double)embw[(target_off + r) * (size_t)d_out + j];
+                if (wubu_absorb_clamp(tmp1, d_out, curvature, rmax, eps) != 0 ||
+                    wubu_absorb_log0(tmp1, d_out, curvature, eps, tmp3) != 0) {
+                    rc = -1;
+                    break;
+                }
+                for (uint32_t j = 0u; j < d_out; j++)
+                    tmp1[j] = (1.0 - alpha) * tmp2[j] + alpha * tmp3[j];
+                if (wubu_absorb_exp0(tmp1, d_out, curvature, rmax, eps, tmp4) != 0 ||
+                    wubu_absorb_clamp(tmp4, d_out, curvature, rmax, eps) != 0) {
+                    rc = -1;
+                    break;
+                }
+                double r2 = 0.0;
+                for (uint32_t j = 0u; j < d_out; j++) {
+                    embw[(target_off + r) * (size_t)d_out + j] = (float)tmp4[j];
+                    r2 += tmp4[j] * tmp4[j];
+                }
+                double bn2 = curvature * r2;
+                if (!isfinite(bn2)) { rc = -1; break; }
+                if (bn2 > block_bn2) block_bn2 = bn2;
+            }
+        }
+        free(orig_rows); free(tmp1); free(tmp2); free(tmp3); free(tmp4);
+        if (rc != 0) break;
+
         blocks += 1u;
         rows_streamed += take;
         rows_grafted += mrep.rows_written;
         energy_sum += mrep.spectral_energy * (double)mrep.rows_written;
         if (mrep.cosine_corr < corr_min) corr_min = mrep.cosine_corr;
-        if (mrep.max_bn2 > max_bn2) max_bn2 = mrep.max_bn2;
+        if (block_bn2 > max_bn2) max_bn2 = block_bn2;
         if (dim_in == 0u) dim_in = mrep.dim_in;
         dim_out = mrep.dim_out;
         if (!isfinite(max_bn2) || max_bn2 >= cfg->bn2_max) { rc = -1; break; }
@@ -490,7 +562,17 @@ int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
     if (!(cfg->min_bpc_drop >= 0.0)) return -1;
 
     WuBuConfig scfg;
-    if (live_config_to_model(cfg, &scfg) != 0) return -1;
+    if (cfg->warm_start_path && cfg->warm_start_path[0]) {
+        /* An existing trained checkpoint defines the geometry for BOTH the
+         * matched-budget control and the grafted student. */
+        WuBuModel tpl;
+        memset(&tpl, 0, sizeof(tpl));
+        if (wubu_load(&tpl, cfg->warm_start_path) != 0) return -1;
+        scfg = tpl.cfg;
+        wubu_free(&tpl);
+    } else if (live_config_to_model(cfg, &scfg) != 0) {
+        return -1;
+    }
 
     uint8_t *train = NULL;
     uint8_t *val = NULL;
@@ -518,8 +600,14 @@ int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
         live_fill_corpus(val, val_len, cfg->seed ^ UINT64_C(0x0F1E2D3C4B5A6978));
     }
 
-    /* Matched-budget control: same init, identical training, no graft. */
-    if (wubu_init(&control, &scfg, cfg->seed) != 0) goto cleanup;
+    /* Matched-budget control. With a warm start both sides load the same
+     * existing checkpoint, so only the graft differs. */
+    if (cfg->warm_start_path && cfg->warm_start_path[0]) {
+        if (wubu_load(&control, cfg->warm_start_path) != 0) goto cleanup;
+        local.warm_started = true;
+    } else if (wubu_init(&control, &scfg, cfg->seed) != 0) {
+        goto cleanup;
+    }
     control_ok = true;
     double control_bpc = 0.0, control_bn2 = 0.0;
     if (live_train_matched(&control, train, train_len, val, val_len, cfg,
@@ -527,7 +615,7 @@ int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
     local.control_bpc = control_bpc;
     if (control_bn2 > local.max_bn2) local.max_bn2 = control_bn2;
 
-    /* Student: identical init, warm-start when supplied, then stream-graft. */
+    /* Student: identical start (warm start or seed), then stream-graft. */
     if (cfg->warm_start_path && cfg->warm_start_path[0]) {
         if (wubu_load(&student, cfg->warm_start_path) != 0) goto cleanup;
     } else if (wubu_init(&student, &scfg, cfg->seed) != 0) {
@@ -630,17 +718,7 @@ int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
         if (emb_bn2 > local.max_bn2) local.max_bn2 = emb_bn2;
     }
 
-    /* Save and prove the reload is exact. */
-    if (cfg->save_path && cfg->save_path[0]) {
-        if (wubu_save(&student, cfg->save_path, false) != 0) goto cleanup;
-        if (live_verify_reload(&student, cfg->save_path,
-                               &local.reloaded_params, &local.reload_exact) != 0)
-            goto cleanup;
-    } else {
-        local.reload_exact = true;
-        local.reloaded_params = (uint64_t)student.n_params;
-    }
-
+    /* Gate BEFORE any save: a rejected graft must leave save_path untouched. */
     local.interior_ok = (local.max_bn2 > 0.0) && (local.max_bn2 < cfg->bn2_max);
     local.bpc_drop_ok = isfinite(local.bpc_drop) && (local.bpc_drop >= cfg->min_bpc_drop);
 
@@ -649,9 +727,37 @@ int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
         !isfinite(local.max_bn2)) {
         goto cleanup;
     }
-    if (!local.interior_ok) goto cleanup;
-    if (!local.bpc_drop_ok) goto cleanup;
-    if (!local.reload_exact) goto cleanup;
+    if (!local.interior_ok || !local.bpc_drop_ok) {
+        local.rolled_back = true;
+        goto cleanup;
+    }
+
+    /* Save to a candidate path, prove the reload is exact, then promote
+     * atomically so the existing checkpoint survives a rejected graft. */
+    if (cfg->save_path && cfg->save_path[0]) {
+        char cand[1024];
+        int n = snprintf(cand, sizeof(cand), "%s.candidate", cfg->save_path);
+        if (n <= 0 || (size_t)n >= sizeof(cand)) goto cleanup;
+        if (wubu_save(&student, cand, false) != 0) goto cleanup;
+        if (live_verify_reload(&student, cand,
+                               &local.reloaded_params, &local.reload_exact) != 0) {
+            remove(cand);
+            local.rolled_back = true;
+            goto cleanup;
+        }
+        if (rename(cand, cfg->save_path) != 0) {
+            remove(cand);
+            local.rolled_back = true;
+            goto cleanup;
+        }
+    } else {
+        local.reload_exact = true;
+        local.reloaded_params = (uint64_t)student.n_params;
+    }
+    if (!local.reload_exact) {
+        local.rolled_back = true;
+        goto cleanup;
+    }
 
     local.status = 0;
     goto done;

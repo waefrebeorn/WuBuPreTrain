@@ -175,4 +175,4 @@ The merge train wired the module as follows:
    beneath them as the kernel filesystem path boundary.
 5. `scripts/wubu_regression_eval.sh` runs the contract as Gate `DA` and
    `scripts/check_all_headers.sh` lists `DA` in `MANIFEST["regression_gates"]`
-   (108 gates total).
+   (123 gates total).

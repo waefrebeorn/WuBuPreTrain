@@ -44,8 +44,19 @@ returns.
   API that turns it into an instruction or grants it authority.
 * Plain text, Markdown, HTML, JSON, binary and other formats all pass through
   the same deterministic fail-closed scan before storage.
-* The scan is literal, case-insensitive matching over the configured marker
-  set.  It is a deterministic floor, not a semantic classifier.
+* The scan runs on a deterministic normalized view
+  (`wubu_os_fetched_normalize`, exposed with `WUBU_OS_FETCHED_NORM_*` transform
+  tags) rather than on raw bytes.  Normalization strips ASCII whitespace and
+  controls, zero-width/bidi/tag/combining characters, folds Unicode fullwidth
+  ASCII, a bounded Cyrillic/Greek/Latin homoglyph table and unambiguous
+  leetspeak digits, and decodes HTML entities, percent escapes and
+  `\uXXXX`/`\xHH` escapes.  Both the content and the configured markers are
+  normalized before matching.  It is a deterministic floor, not a semantic
+  classifier.
+* Measured obfuscated-injection bypass before/after this change on the
+  `tests/test_wubu_os_fetched_scan.c` corpus (23 obfuscated markers, 25 benign
+  controls): **2/23 -> 23/23 rejected** (0 false negatives), benign controls
+  **25/25 accepted** (0 false positives), plain markers **6/6 rejected**.
 
 ## Contract tests and measured results
 
@@ -68,11 +79,21 @@ numeric bars below.  Measured on this branch with the default gate config
 | `cleanup_deterministic` | **true** (digest `16266358311992028323` twice) |
 | C assertions | `94 passed, 0 failed` |
 
+`tests/test_wubu_os_fetched_scan.c` pins the obfuscation boundary:
+23 adversarial injection variants (zero-width/bidi/tag/BOM/soft-hyphen
+insertion, whitespace/control padding, fullwidth ASCII, Cyrillic/Greek/Latin
+homoglyphs, combining marks, HTML/numeric entities, percent and backslash
+escapes, leetspeak) plus 25 benign controls and 6 plain markers.  Before the
+normalization fix the raw literal scan rejected **2/23** obfuscated injections;
+after it rejects **23/23** at **25/25** benign acceptance.
+
 Run locally:
 
 ```bash
 make -j4 test_wubu_os_fetched
 ./test_wubu_os_fetched --gate
+make -j4 test_wubu_os_fetched_scan
+./test_wubu_os_fetched_scan
 make eval-wubuos-fetched
 python3 scripts/wubu_os_fetched_gate.py --self-test
 make -j4 test_wubu_os_fetched_san
@@ -109,6 +130,25 @@ make -j4 test_wubu_os_fetched_san
   Treats URL-fetched and tool-returned content as attacker-controlled by
   default, and recommends storing provenance, trust class, owner, creation
   time and expiry with stored content.
+* OWASP AISVS C02: User Input Validation (2.1.1 input normalization before
+  tokenization; 2.1.2 encoding/representation smuggling; 2.1.5 invisible
+  control characters and homoglyphs),
+  <https://github.com/OWASP/AISVS/blob/main/1.0/research/chapters/C02-User-Input-Validation/C02-User-Input-Validation.md>.
+  Requires canonicalization or rejection of zero-width, Unicode-tag, bidi,
+  fullwidth and encoded payloads before model use, while measuring benign
+  false positives alongside block rates.
+* Microsoft Agent Governance Toolkit RFC #2957: Strengthen and surface content
+  normalization as a shared pre-detection control,
+  <https://github.com/microsoft/agent-governance-toolkit/issues/2957>.
+  Reports a synthetic-corpus lift from 14% to 43% catch rate at 0% benign
+  false positives by adding Unicode width/homoglyph/leetspeak/separator folding
+  and bounded HTML-entity/percent/escape decoding in front of a literal
+  detector; this lane applies the deterministic subset in pure C11.
+* ASCII smuggling via Unicode Tags (U+E0000..U+E007F),
+  <https://microsoft.com/en-us/security/blog/2026/09/03/ascii-smuggling-crosses-over-from-ai-prompt-injection-to-phishing-evasion>.
+  Documents invisible tag characters hiding text inside otherwise normal
+  content; `wubu_os_fetched_normalize` strips the tag block and variation
+  selectors before matching.
 
 ## Wizard-training trace path
 
@@ -119,9 +159,13 @@ trace sink is wired.  This lane does not serialize traces yet.
 
 ## Honest caveats
 
-* The injection boundary is a deterministic literal marker floor.  Obfuscated,
-  encoded or semantically rephrased injections can pass; it must remain one
-  layer alongside model alignment, capability confinement and effect auditing.
+* The injection boundary is a deterministic normalized marker floor.  It now
+  defeats whitespace/invisible/BOM/bidi/tag insertion, fullwidth ASCII, the
+  listed Cyrillic/Greek/Latin homoglyphs, combining marks, HTML/numeric
+  entities, percent and backslash escapes and unambiguous leetspeak, but
+  arbitrary base64/hex/rot13 encodings, Unicode confusables outside the table
+  and semantic rephrasing can still pass; it must remain one layer alongside
+  model alignment, capability confinement and effect auditing.
 * The store is in-memory and single-threaded.  Destroying the process or
   calling `wubu_os_fetched_destroy` drops everything; there is no cross-resume
   persistence in this lane by design.

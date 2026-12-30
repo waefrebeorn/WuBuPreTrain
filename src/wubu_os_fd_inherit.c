@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -781,28 +782,47 @@ int wubu_os_fd_inherit_spawn(WuBuOSFdInheritEngine *engine,
 
     (void)close(pfd[1]);
     int child_rc = 0;
-    ssize_t got = read(pfd[0], &child_rc, sizeof(child_rc));
+    ssize_t got;
+    do {
+        got = read(pfd[0], &child_rc, sizeof(child_rc));
+    } while (got < 0 && errno == EINTR);
     (void)close(pfd[0]);
 
-    int status = 0;
-    pid_t waited = waitpid(pid, &status, 0);
-    if (out_pid) *out_pid = pid;
-    if (out_status) *out_status = status;
-    if (waited < 0) {
-        fail_deny(engine, -1, engine->cfg.task_id, WUBU_OS_FD_STAGE_SPAWN,
-                  WUBU_OS_FD_INHERIT_REASON_INVALID);
-        return WUBU_OS_FD_INHERIT_ESYS;
-    }
     if (got > 0) {
-        /* Child reported a fail-closed error before reaching execve(). */
+        /* Child reported a fail-closed error before reaching execve().  The
+         * child exits 126 immediately, so reaping it cannot block. */
+        int status = 0;
+        pid_t waited = waitpid(pid, &status, 0);
+        if (out_pid) *out_pid = pid;
+        if (out_status) *out_status = status;
+        if (waited < 0) {
+            fail_deny(engine, -1, engine->cfg.task_id, WUBU_OS_FD_STAGE_SPAWN,
+                      WUBU_OS_FD_INHERIT_REASON_INVALID);
+            return WUBU_OS_FD_INHERIT_ESYS;
+        }
         engine->stats.fail_closed++;
         trace_append(engine, UINT32_MAX, engine->cfg.task_id,
                      WUBU_OS_FD_STAGE_SPAWN, WUBU_OS_FD_ACTION_DENY,
                      WUBU_OS_FD_INHERIT_REASON_LEAK);
         return (child_rc < 0) ? child_rc : WUBU_OS_FD_INHERIT_ECHILD;
     }
+    if (got < 0) {
+        /* Status channel read failed: fail closed and destroy the child so
+         * it cannot linger unreaped. */
+        (void)kill(pid, SIGKILL);
+        int status = 0;
+        (void)waitpid(pid, &status, 0);
+        if (out_pid) *out_pid = pid;
+        if (out_status) *out_status = status;
+        fail_deny(engine, -1, engine->cfg.task_id, WUBU_OS_FD_STAGE_SPAWN,
+                  WUBU_OS_FD_INHERIT_REASON_INVALID);
+        return WUBU_OS_FD_INHERIT_ESYS;
+    }
     /* EOF on the CLOEXEC status pipe means execve() closed it: the new
-     * program image is running, whatever exit status it later produces. */
+     * program image is running.  spawn() is asynchronous and must not wait
+     * for the child to terminate; the caller owns *out_pid and reaps it. */
+    if (out_pid) *out_pid = pid;
+    if (out_status) *out_status = 0;
     engine->stats.spawns++;
     trace_append(engine, UINT32_MAX, engine->cfg.task_id,
                  WUBU_OS_FD_STAGE_SPAWN, WUBU_OS_FD_ACTION_ALLOW,

@@ -158,6 +158,15 @@ static uint32_t classify_v4(const uint8_t bytes[4])
     if (value == 0xa9fea9feu || value == 0xa9feaa02u) {
         mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_METADATA;
     }
+    if ((value & 0xffffff00u) == 0xc0000000u ||   /* 192.0.0.0/24 IETF      */
+        (value & 0xffffff00u) == 0xc0000200u ||   /* 192.0.2.0/24 TEST-NET1 */
+        (value & 0xffffff00u) == 0xc0586300u ||   /* 192.88.99.0/24 6to4    */
+        (value & 0xfffe0000u) == 0xc6120000u ||   /* 198.18.0.0/15 bench    */
+        (value & 0xffffff00u) == 0xc6336400u ||   /* 198.51.100.0/24 TEST2  */
+        (value & 0xffffff00u) == 0xcb007100u ||   /* 203.0.113.0/24 TEST3   */
+        (value & 0xf0000000u) == 0xf0000000u) {   /* 240.0.0.0/4 reserved   */
+        mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
+    }
     if ((value & 0xffffffc0u) == 0x64400000u) {
         mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_CGNAT;
     }
@@ -192,6 +201,32 @@ static uint32_t classify_v6(const uint8_t bytes[16])
         bytes[3] == 0xc2u && all_zero(bytes + 4, 10u) &&
         bytes[14] == 0x02u && bytes[15] == 0x54u) {
         mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_METADATA;
+    }
+    if (bytes[0] == 0x20u && bytes[1] == 0x01u &&
+        (bytes[2] & 0xfeu) == 0x00u) {                /* 2001::/23 IETF      */
+        mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
+    }
+    if (bytes[0] == 0x20u && bytes[1] == 0x01u &&
+        bytes[2] == 0x0du && bytes[3] == 0xb8u) {     /* 2001:db8::/32 doc   */
+        mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
+    }
+    if (bytes[0] == 0x3fu && bytes[1] == 0xffu &&
+        (bytes[2] & 0xf0u) == 0x00u) {                /* 3fff::/20 doc       */
+        mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
+    }
+    if (bytes[0] == 0x01u && bytes[1] == 0x00u &&
+        all_zero(bytes + 2, 6u)) {                    /* 100::/64 discard    */
+        mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
+    }
+    if (bytes[0] == 0x20u && bytes[1] == 0x02u) {     /* 2002::/16 6to4      */
+        mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
+        mask |= classify_v4(bytes + 2);
+    }
+    if (bytes[0] == 0x00u && bytes[1] == 0x64u && bytes[2] == 0xffu &&
+        bytes[3] == 0x9bu && bytes[4] == 0x00u && bytes[5] == 0x01u) {
+        /* 64:ff9b:1::/48 local-use NAT64 embeds IPv4 in the low 32 bits. */
+        mask |= WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
+        mask |= classify_v4(bytes + 12);
     }
     return mask;
 }
@@ -268,10 +303,12 @@ int wubu_os_resolved_egress_parse_address(const char *text,
         return WUBU_OS_RESOLVED_EGRESS_OK;
     }
     bool mapped = all_zero(v6, 10u) && v6[10] == 0xffu && v6[11] == 0xffu;
+    bool translated = all_zero(v6, 8u) && v6[8] == 0xffu && v6[9] == 0xffu &&
+                      v6[10] == 0x00u && v6[11] == 0x00u;
     bool compatible = all_zero(v6, 12u);
     bool nat64 = v6[0] == 0x00u && v6[1] == 0x64u && v6[2] == 0xffu &&
                  v6[3] == 0x9bu && all_zero(v6 + 4, 8u);
-    if (mapped || compatible || nat64) {
+    if (mapped || translated || compatible || nat64) {
         out->family = 4u;
         memcpy(out->bytes, v6 + 12, 4u);
     } else {
@@ -507,7 +544,8 @@ void wubu_os_resolved_egress_default_config(WuBuOSResolvedEgressCfg *cfg)
         WUBU_OS_RESOLVED_EGRESS_CLASS_UNSPECIFIED |
         WUBU_OS_RESOLVED_EGRESS_CLASS_CGNAT |
         WUBU_OS_RESOLVED_EGRESS_CLASS_MULTICAST |
-        WUBU_OS_RESOLVED_EGRESS_CLASS_BROADCAST;
+        WUBU_OS_RESOLVED_EGRESS_CLASS_BROADCAST |
+        WUBU_OS_RESOLVED_EGRESS_CLASS_RESERVED;
     cfg->seed = 0x9e3779b97f4a7c15ull;
 }
 
@@ -617,7 +655,11 @@ int wubu_os_resolved_egress_check(WuBuOSResolvedEgress *re,
             return WUBU_OS_RESOLVED_EGRESS_OK;
         }
         if (got > WUBU_OS_RESOLVED_EGRESS_MAX_ADDRS) {
-            got = WUBU_OS_RESOLVED_EGRESS_MAX_ADDRS;
+            finalize(re, WUBU_OS_RESOLVED_EGRESS_PHASE_CHECK,
+                     request->request_id, host_digest, 0u, request->port,
+                     0u, got, false,
+                     WUBU_OS_RESOLVED_EGRESS_REASON_TOO_MANY_ADDRESSES, decision);
+            return WUBU_OS_RESOLVED_EGRESS_OK;
         }
         for (uint32_t index = 0; index < got; index++) {
             local_ptrs[index] = resolved[index];

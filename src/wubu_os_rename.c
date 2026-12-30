@@ -26,6 +26,22 @@
 #define RENAME_EXCHANGE (1u << 1)
 #endif
 
+/* openat2(2) resolve flags (linux/openat2.h).  The argument block layout is
+ * stable and passed by size, so a local copy keeps this translation unit
+ * buildable on hosts whose libc headers predate the syscall. */
+#ifndef RESOLVE_NO_MAGICLINKS
+#define RESOLVE_NO_MAGICLINKS 0x02u
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH 0x08u
+#endif
+
+struct rename_open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+
 #define RENAME_TRACE_MAGIC   0x57425552454E414Du /* "WBURENAM" */
 
 typedef enum {
@@ -87,12 +103,15 @@ static bool path_within(const char *root, const char *path)
  * Atomic namespace operations (never fall back to non-atomic rename)
  * ========================================================================== */
 
-static int rename_at2(const char *src, const char *dst, unsigned int flags)
+static int rename_at2(int src_fd, const char *src, int dst_fd,
+                      const char *dst, unsigned int flags)
 {
 #if defined(SYS_renameat2)
-    return (int)syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, flags);
+    return (int)syscall(SYS_renameat2, src_fd, src, dst_fd, dst, flags);
 #else
+    (void)src_fd;
     (void)src;
+    (void)dst_fd;
     (void)dst;
     (void)flags;
     errno = ENOSYS;
@@ -174,13 +193,17 @@ static bool identity_matches_swapped(const WuBuOSRenameIdentity *id,
 /*
  * Canonicalise the existing parent directory with realpath(), attach the
  * literal leaf and capture the leaf's identity with lstat() (never following
- * a symlink at the leaf).  A missing leaf is not an error; a missing parent
- * is ENOENT and an existing symlink leaf is ESYMLINK.
+ * a symlink at the leaf).  The canonical parent's directory identity is
+ * captured as well so the commit phase can prove it pinned the same
+ * directory object.  A missing leaf is not an error; a missing parent is
+ * ENOENT and an existing symlink leaf is ESYMLINK.
  */
 static int rename_canonicalize(const char *path, char *out, size_t cap,
-                               WuBuOSRenameIdentity *identity)
+                               WuBuOSRenameIdentity *identity,
+                               WuBuOSRenameIdentity *parent_identity)
 {
     memset(identity, 0, sizeof(*identity));
+    if (parent_identity) memset(parent_identity, 0, sizeof(*parent_identity));
     if (!path || path[0] != '/') return WUBU_OS_RENAME_EINVAL;
     size_t len = strlen(path);
     if (len < 2u || len >= cap) return WUBU_OS_RENAME_EINVAL;
@@ -208,6 +231,11 @@ static int rename_canonicalize(const char *path, char *out, size_t cap,
     if (realpath(parent, parent_real) == NULL) {
         return errno == ENOENT ? WUBU_OS_RENAME_ENOENT : WUBU_OS_RENAME_EINVAL;
     }
+    struct stat parent_st;
+    if (stat(parent_real, &parent_st) != 0 || !S_ISDIR(parent_st.st_mode)) {
+        return errno == ENOENT ? WUBU_OS_RENAME_ENOENT : WUBU_OS_RENAME_EINVAL;
+    }
+    if (parent_identity) identity_from_stat(parent_identity, &parent_st);
     if (!join_path(out, cap, parent_real, leaf)) return WUBU_OS_RENAME_EINVAL;
 
     struct stat st;
@@ -323,6 +351,20 @@ static RenameViewState rename_view_state(const WuBuOSRenameEngine *engine,
     return has_view ? RENAME_VIEW_OUTSIDE : RENAME_VIEW_NONE;
 }
 
+/* Return the registered view root that contains `path` for `task_id`. */
+static const WuBuOSRenameRoot *
+rename_view_root_find(const WuBuOSRenameEngine *engine, const char *task_id,
+                      const char *path)
+{
+    for (uint32_t i = 0; i < engine->root_count; i++) {
+        if (strcmp(engine->roots[i].task_id, task_id) != 0) continue;
+        if (path_within(engine->roots[i].root, path)) {
+            return &engine->roots[i];
+        }
+    }
+    return NULL;
+}
+
 int wubu_os_rename_add_view(WuBuOSRenameEngine *engine,
                             const char *task_id, const char *root)
 {
@@ -359,6 +401,8 @@ int wubu_os_rename_add_view(WuBuOSRenameEngine *engine,
     memset(slot, 0, sizeof(*slot));
     (void)copy_cstr(slot->task_id, sizeof(slot->task_id), task_id);
     (void)copy_cstr(slot->root, sizeof(slot->root), root_real);
+    slot->dev = (uint64_t)st.st_dev;
+    slot->ino = (uint64_t)st.st_ino;
     return WUBU_OS_RENAME_OK;
 }
 
@@ -420,7 +464,7 @@ int wubu_os_rename_register_owner(WuBuOSRenameEngine *engine,
 
     char canon[WUBU_OS_RENAME_PATH_MAX];
     WuBuOSRenameIdentity identity;
-    int rc = rename_canonicalize(path, canon, sizeof(canon), &identity);
+    int rc = rename_canonicalize(path, canon, sizeof(canon), &identity, NULL);
     if (rc == WUBU_OS_RENAME_ESYMLINK) return WUBU_OS_RENAME_ESYMLINK;
     if (rc != WUBU_OS_RENAME_OK) {
         return rc == WUBU_OS_RENAME_ENOENT ? WUBU_OS_RENAME_EVIEW
@@ -628,28 +672,30 @@ static int rename_finalize(WuBuOSRenameEngine *engine,
  * Ticket binding
  * ========================================================================== */
 
+static uint64_t rename_identity_hash(uint64_t hash,
+                                     const WuBuOSRenameIdentity *id)
+{
+    uint64_t fields[7];
+    fields[0] = id->present ? 1u : 0u;
+    fields[1] = id->dev;
+    fields[2] = id->ino;
+    fields[3] = id->mode;
+    fields[4] = id->size;
+    fields[5] = id->mtime_ns;
+    fields[6] = id->ctime_ns;
+    return fnv64_update(hash, fields, sizeof(fields));
+}
+
 static uint64_t rename_ticket_token(const WuBuOSRenameTicket *t)
 {
     uint64_t hash = RENAME_TRACE_MAGIC ^ 1469598103934665603ULL;
     hash = fnv64_update(hash, t->task_id, strlen(t->task_id));
     hash = fnv64_update(hash, t->src, strlen(t->src));
     hash = fnv64_update(hash, t->dst, strlen(t->dst));
-    uint64_t ids[14];
-    ids[0] = t->src_identity.present ? 1u : 0u;
-    ids[1] = t->src_identity.dev;
-    ids[2] = t->src_identity.ino;
-    ids[3] = t->src_identity.mode;
-    ids[4] = t->src_identity.size;
-    ids[5] = t->src_identity.mtime_ns;
-    ids[6] = t->src_identity.ctime_ns;
-    ids[7] = t->dst_identity.present ? 1u : 0u;
-    ids[8] = t->dst_identity.dev;
-    ids[9] = t->dst_identity.ino;
-    ids[10] = t->dst_identity.mode;
-    ids[11] = t->dst_identity.size;
-    ids[12] = t->dst_identity.mtime_ns;
-    ids[13] = t->dst_identity.ctime_ns;
-    hash = fnv64_update(hash, ids, sizeof(ids));
+    hash = rename_identity_hash(hash, &t->src_identity);
+    hash = rename_identity_hash(hash, &t->dst_identity);
+    hash = rename_identity_hash(hash, &t->src_parent_identity);
+    hash = rename_identity_hash(hash, &t->dst_parent_identity);
     uint64_t meta[3];
     meta[0] = t->replace_requested ? 1u : 0u;
     meta[1] = t->check_seq;
@@ -661,6 +707,124 @@ static uint64_t rename_ticket_token(const WuBuOSRenameTicket *t)
 static bool rename_ticket_ok(const WuBuOSRenameTicket *t)
 {
     return rename_ticket_token(t) == t->token;
+}
+
+/* ==========================================================================
+ * Commit-time parent pinning (closes the ancestor-swap TOCTOU)
+ * ========================================================================== */
+
+/*
+ * Split a canonical absolute path into its parent directory and literal leaf.
+ * rename_canonicalize() already rejected trailing slashes and "." / ".."
+ * leaves, so the last path component is always a plain name.
+ */
+static bool rename_split_parent(const char *path, char *parent, size_t cap,
+                                const char **leaf_out)
+{
+    if (!path || path[0] != '/' || !parent || cap == 0u) return false;
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash[1] == '\0') return false;
+    size_t plen = (size_t)(slash - path);
+    if (plen == 0u) {
+        if (cap < 2u) return false;
+        parent[0] = '/';
+        parent[1] = '\0';
+    } else {
+        if (plen >= cap) return false;
+        memcpy(parent, path, plen);
+        parent[plen] = '\0';
+    }
+    *leaf_out = slash + 1;
+    return true;
+}
+
+/*
+ * Open `parent` beneath the registered view root as a pinned directory
+ * descriptor.  The root is opened by path and its captured identity is
+ * checked, then openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS) resolves the
+ * relative parent path inside that root, so a symlinked ancestor that leaves
+ * the view is rejected with EXDEV.  The pinned directory's identity must
+ * match the directory observed at check time; any swap or move fails closed.
+ */
+static int rename_open_pinned_parent(const WuBuOSRenameRoot *root,
+                                     const char *parent,
+                                     const WuBuOSRenameIdentity *expect,
+                                     int *out_fd)
+{
+    *out_fd = -1;
+    if (!root || !parent || !expect) return WUBU_OS_RENAME_EINVAL;
+    size_t rlen = strlen(root->root);
+    if (rlen == 0u || strncmp(parent, root->root, rlen) != 0) {
+        return WUBU_OS_RENAME_EVIEW;
+    }
+    if (parent[rlen] != '\0' && parent[rlen] != '/') {
+        return WUBU_OS_RENAME_EVIEW;
+    }
+    const char *rel = parent + rlen;
+    while (*rel == '/') rel++;
+    if (*rel == '\0') rel = ".";
+
+    int root_fd = open(root->root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (root_fd < 0) return WUBU_OS_RENAME_EVIEW;
+    struct stat root_st;
+    if (fstat(root_fd, &root_st) != 0 || !S_ISDIR(root_st.st_mode) ||
+        (uint64_t)root_st.st_dev != root->dev ||
+        (uint64_t)root_st.st_ino != root->ino) {
+        (void)close(root_fd);
+        return WUBU_OS_RENAME_EVIEW;
+    }
+
+#ifdef SYS_openat2
+    struct rename_open_how how;
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(O_PATH | O_DIRECTORY | O_CLOEXEC);
+    how.resolve = (uint64_t)(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
+    int fd = (int)syscall(SYS_openat2, root_fd, rel, &how, sizeof(how));
+#else
+    int fd = -1;
+    errno = ENOSYS;
+#endif
+    int saved = errno;
+    (void)close(root_fd);
+    if (fd < 0) {
+        if (saved == ENOSYS || saved == EINVAL) return WUBU_OS_RENAME_ENOSYS;
+        if (saved == EXDEV || saved == ELOOP) return WUBU_OS_RENAME_EVIEW;
+        if (saved == ENOENT || saved == ENOTDIR) return WUBU_OS_RENAME_ENOENT;
+        return WUBU_OS_RENAME_EIO;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        (void)close(fd);
+        return WUBU_OS_RENAME_EIO;
+    }
+    if (expect->present &&
+        ((uint64_t)st.st_dev != expect->dev ||
+         (uint64_t)st.st_ino != expect->ino)) {
+        (void)close(fd);
+        return WUBU_OS_RENAME_EIDENTITY;
+    }
+    *out_fd = fd;
+    return WUBU_OS_RENAME_OK;
+}
+
+static uint32_t rename_pin_reason(int pin, bool source_side)
+{
+    if (pin == WUBU_OS_RENAME_EIDENTITY) {
+        return WUBU_OS_RENAME_REASON_IDENTITY_CHANGED;
+    }
+    if (pin == WUBU_OS_RENAME_ENOSYS) {
+        return WUBU_OS_RENAME_REASON_ATOMIC_UNSUPPORTED;
+    }
+    if (pin == WUBU_OS_RENAME_EVIEW) {
+        return source_side ? WUBU_OS_RENAME_REASON_VIEW_ESCAPE_SOURCE
+                           : WUBU_OS_RENAME_REASON_VIEW_ESCAPE_DEST;
+    }
+    if (pin == WUBU_OS_RENAME_ENOENT) {
+        return source_side ? WUBU_OS_RENAME_REASON_SOURCE_MISSING
+                           : WUBU_OS_RENAME_REASON_DEST_MISSING;
+    }
+    return WUBU_OS_RENAME_REASON_INVALID;
 }
 
 /* ==========================================================================
@@ -700,9 +864,11 @@ int wubu_os_rename_check(WuBuOSRenameEngine *engine,
     char dst_canon[WUBU_OS_RENAME_PATH_MAX];
     WuBuOSRenameIdentity src_id;
     WuBuOSRenameIdentity dst_id;
+    WuBuOSRenameIdentity src_parent_id;
+    WuBuOSRenameIdentity dst_parent_id;
 
     int rc = rename_canonicalize(request->src, src_canon, sizeof(src_canon),
-                                 &src_id);
+                                 &src_id, &src_parent_id);
     if (rc == WUBU_OS_RENAME_OK) {
         (void)copy_cstr(d.src, sizeof(d.src), src_canon);
     } else if (rc == WUBU_OS_RENAME_ESYMLINK) {
@@ -720,7 +886,7 @@ int wubu_os_rename_check(WuBuOSRenameEngine *engine,
     }
 
     rc = rename_canonicalize(request->dst, dst_canon, sizeof(dst_canon),
-                             &dst_id);
+                             &dst_id, &dst_parent_id);
     if (rc == WUBU_OS_RENAME_OK) {
         (void)copy_cstr(d.dst, sizeof(d.dst), dst_canon);
     } else if (rc == WUBU_OS_RENAME_ESYMLINK) {
@@ -852,6 +1018,8 @@ int wubu_os_rename_check(WuBuOSRenameEngine *engine,
         (void)copy_cstr(out_ticket->dst, sizeof(out_ticket->dst), dst_canon);
         out_ticket->src_identity = src_id;
         out_ticket->dst_identity = dst_id;
+        out_ticket->src_parent_identity = src_parent_id;
+        out_ticket->dst_parent_identity = dst_parent_id;
     }
 
     int status = rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_ALLOW,
@@ -862,6 +1030,177 @@ int wubu_os_rename_check(WuBuOSRenameEngine *engine,
         out_ticket->token = rename_ticket_token(out_ticket);
     }
     return status;
+}
+
+static int rename_commit_pinned(WuBuOSRenameEngine *engine,
+                                WuBuOSRenameTicket *ticket,
+                                int src_fd, int dst_fd,
+                                const char *src_leaf, const char *dst_leaf,
+                                WuBuOSRenameDecision *d,
+                                WuBuOSRenameDecision *out_decision)
+{
+    struct stat src_st;
+    if (fstatat(src_fd, src_leaf, &src_st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_SOURCE_MISSING,
+                               WUBU_OS_RENAME_ENOENT, out_decision);
+    }
+    if (S_ISLNK(src_st.st_mode)) {
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_SYMLINK,
+                               WUBU_OS_RENAME_ESYMLINK, out_decision);
+    }
+    if (!S_ISREG(src_st.st_mode)) {
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_INVALID,
+                               WUBU_OS_RENAME_EINVAL, out_decision);
+    }
+    if (!identity_matches(&ticket->src_identity, &src_st)) {
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_SOURCE_CHANGED,
+                               WUBU_OS_RENAME_EIDENTITY, out_decision);
+    }
+
+    struct stat dst_st;
+    bool dst_now = fstatat(dst_fd, dst_leaf, &dst_st, AT_SYMLINK_NOFOLLOW) == 0;
+    if (dst_now) {
+        if (S_ISLNK(dst_st.st_mode)) {
+            return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                                   WUBU_OS_RENAME_REASON_SYMLINK,
+                                   WUBU_OS_RENAME_ESYMLINK, out_decision);
+        }
+        if (!S_ISREG(dst_st.st_mode)) {
+            return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                                   WUBU_OS_RENAME_REASON_INVALID,
+                                   WUBU_OS_RENAME_EINVAL, out_decision);
+        }
+    }
+
+    if (!ticket->dst_identity.present) {
+        if (dst_now) {
+            engine->stats.replaced_destination_attempts++;
+            return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                                   WUBU_OS_RENAME_REASON_DEST_APPEARED,
+                                   WUBU_OS_RENAME_EIDENTITY, out_decision);
+        }
+        int rc = rename_at2(src_fd, src_leaf, dst_fd, dst_leaf,
+                            RENAME_NOREPLACE);
+        if (rc != 0) {
+            int err = errno;
+            if (err == EEXIST) {
+                engine->stats.replaced_destination_attempts++;
+                return rename_finalize(engine, d,
+                                       WUBU_OS_RENAME_VERDICT_DENY,
+                                       WUBU_OS_RENAME_REASON_DEST_APPEARED,
+                                       WUBU_OS_RENAME_EIDENTITY, out_decision);
+            }
+            if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
+                return rename_finalize(engine, d,
+                                       WUBU_OS_RENAME_VERDICT_DENY,
+                                       WUBU_OS_RENAME_REASON_ATOMIC_UNSUPPORTED,
+                                       WUBU_OS_RENAME_ENOSYS, out_decision);
+            }
+            return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                                   WUBU_OS_RENAME_REASON_INVALID,
+                                   WUBU_OS_RENAME_EIO, out_decision);
+        }
+        rename_owner_remove(engine, ticket->src);
+        (void)rename_owner_set(engine, ticket->task_id, ticket->dst,
+                               (uint64_t)src_st.st_dev,
+                               (uint64_t)src_st.st_ino);
+        if (engine->cfg.sync_on_write) {
+            rename_sync_parent(ticket->dst);
+            rename_sync_parent(ticket->src);
+        }
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_ALLOW,
+                               WUBU_OS_RENAME_REASON_ALLOW_NEW,
+                               WUBU_OS_RENAME_OK, out_decision);
+    }
+
+    if (!ticket->replace_requested) {
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_DEST_EXISTS,
+                               WUBU_OS_RENAME_EEXIST, out_decision);
+    }
+    if (!dst_now) {
+        engine->stats.replaced_destination_attempts++;
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_DEST_MISSING,
+                               WUBU_OS_RENAME_EIDENTITY, out_decision);
+    }
+    if (!identity_matches(&ticket->dst_identity, &dst_st)) {
+        engine->stats.replaced_destination_attempts++;
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_IDENTITY_CHANGED,
+                               WUBU_OS_RENAME_EIDENTITY, out_decision);
+    }
+
+    int dst_owner = rename_owner_find(engine, ticket->dst);
+    if (dst_owner < 0) {
+        engine->stats.foreign_replace_attempts++;
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_UNOWNED_DEST,
+                               WUBU_OS_RENAME_EFOREIGN, out_decision);
+    }
+    if (strcmp(engine->owners[dst_owner].task_id, ticket->task_id) != 0) {
+        engine->stats.foreign_replace_attempts++;
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_FOREIGN_DEST_OWNER,
+                               WUBU_OS_RENAME_EFOREIGN, out_decision);
+    }
+
+    int rc = rename_at2(src_fd, src_leaf, dst_fd, dst_leaf, RENAME_EXCHANGE);
+    if (rc != 0) {
+        int err = errno;
+        if (err == ENOENT) {
+            engine->stats.replaced_destination_attempts++;
+            return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                                   WUBU_OS_RENAME_REASON_DEST_MISSING,
+                                   WUBU_OS_RENAME_EIDENTITY, out_decision);
+        }
+        if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
+            return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                                   WUBU_OS_RENAME_REASON_ATOMIC_UNSUPPORTED,
+                                   WUBU_OS_RENAME_ENOSYS, out_decision);
+        }
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_INVALID,
+                               WUBU_OS_RENAME_EIO, out_decision);
+    }
+
+    /* After the exchange, the displaced destination is at src_leaf. */
+    struct stat swapped;
+    bool swapped_match = (fstatat(src_fd, src_leaf, &swapped,
+                                  AT_SYMLINK_NOFOLLOW) == 0) &&
+                         identity_matches_swapped(&ticket->dst_identity, &swapped);
+    if (!swapped_match) {
+        (void)rename_at2(src_fd, src_leaf, dst_fd, dst_leaf, RENAME_EXCHANGE);
+        engine->stats.replaced_destination_attempts++;
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_IDENTITY_CHANGED,
+                               WUBU_OS_RENAME_EIDENTITY, out_decision);
+    }
+    if (unlinkat(src_fd, src_leaf, 0) != 0) {
+        (void)rename_at2(src_fd, src_leaf, dst_fd, dst_leaf, RENAME_EXCHANGE);
+        return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_DENY,
+                               WUBU_OS_RENAME_REASON_INVALID,
+                               WUBU_OS_RENAME_EIO, out_decision);
+    }
+
+    rename_owner_remove(engine, ticket->src);
+    (void)rename_owner_set(engine, ticket->task_id, ticket->dst,
+                           (uint64_t)src_st.st_dev,
+                           (uint64_t)src_st.st_ino);
+    engine->stats.own_replaces++;
+    if (engine->cfg.sync_on_write) {
+        rename_sync_parent(ticket->dst);
+        rename_sync_parent(ticket->src);
+    }
+    d->dst_present = true;
+    d->replaced = true;
+    return rename_finalize(engine, d, WUBU_OS_RENAME_VERDICT_ALLOW,
+                           WUBU_OS_RENAME_REASON_ALLOW_REPLACE_OWN,
+                           WUBU_OS_RENAME_OK, out_decision);
 }
 
 int wubu_os_rename_commit(WuBuOSRenameEngine *engine,
@@ -891,166 +1230,70 @@ int wubu_os_rename_commit(WuBuOSRenameEngine *engine,
                                WUBU_OS_RENAME_ETICKET, out_decision);
     }
 
-    struct stat src_st;
-    if (lstat(ticket->src, &src_st) != 0) {
+    const WuBuOSRenameRoot *src_root =
+        rename_view_root_find(engine, ticket->task_id, ticket->src);
+    if (!src_root) {
+        engine->stats.view_recheck_denies++;
+        engine->stats.escaping_rename_attempts++;
         return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_SOURCE_MISSING,
-                               WUBU_OS_RENAME_ENOENT, out_decision);
+                               WUBU_OS_RENAME_REASON_VIEW_ESCAPE_SOURCE,
+                               WUBU_OS_RENAME_EVIEW, out_decision);
     }
-    if (S_ISLNK(src_st.st_mode)) {
+    const WuBuOSRenameRoot *dst_root =
+        rename_view_root_find(engine, ticket->task_id, ticket->dst);
+    if (!dst_root) {
+        engine->stats.view_recheck_denies++;
+        engine->stats.escaping_rename_attempts++;
         return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_SYMLINK,
-                               WUBU_OS_RENAME_ESYMLINK, out_decision);
+                               WUBU_OS_RENAME_REASON_VIEW_ESCAPE_DEST,
+                               WUBU_OS_RENAME_EVIEW, out_decision);
     }
-    if (!S_ISREG(src_st.st_mode)) {
+
+    char src_parent[WUBU_OS_RENAME_PATH_MAX];
+    char dst_parent[WUBU_OS_RENAME_PATH_MAX];
+    const char *src_leaf = NULL;
+    const char *dst_leaf = NULL;
+    if (!rename_split_parent(ticket->src, src_parent, sizeof(src_parent),
+                             &src_leaf) ||
+        !rename_split_parent(ticket->dst, dst_parent, sizeof(dst_parent),
+                             &dst_leaf)) {
         return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
                                WUBU_OS_RENAME_REASON_INVALID,
                                WUBU_OS_RENAME_EINVAL, out_decision);
     }
-    if (!identity_matches(&ticket->src_identity, &src_st)) {
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_SOURCE_CHANGED,
-                               WUBU_OS_RENAME_EIDENTITY, out_decision);
-    }
 
-    struct stat dst_st;
-    bool dst_now = lstat(ticket->dst, &dst_st) == 0;
-    if (dst_now) {
-        if (S_ISLNK(dst_st.st_mode)) {
-            return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                                   WUBU_OS_RENAME_REASON_SYMLINK,
-                                   WUBU_OS_RENAME_ESYMLINK, out_decision);
-        }
-        if (!S_ISREG(dst_st.st_mode)) {
-            return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                                   WUBU_OS_RENAME_REASON_INVALID,
-                                   WUBU_OS_RENAME_EINVAL, out_decision);
-        }
-    }
-
-    if (!ticket->dst_identity.present) {
-        if (dst_now) {
-            engine->stats.replaced_destination_attempts++;
-            return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                                   WUBU_OS_RENAME_REASON_DEST_APPEARED,
-                                   WUBU_OS_RENAME_EIDENTITY, out_decision);
-        }
-        int rc = rename_at2(ticket->src, ticket->dst, RENAME_NOREPLACE);
-        if (rc != 0) {
-            int err = errno;
-            if (err == EEXIST) {
-                engine->stats.replaced_destination_attempts++;
-                return rename_finalize(engine, &d,
-                                       WUBU_OS_RENAME_VERDICT_DENY,
-                                       WUBU_OS_RENAME_REASON_DEST_APPEARED,
-                                       WUBU_OS_RENAME_EIDENTITY, out_decision);
-            }
-            if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
-                return rename_finalize(engine, &d,
-                                       WUBU_OS_RENAME_VERDICT_DENY,
-                                       WUBU_OS_RENAME_REASON_ATOMIC_UNSUPPORTED,
-                                       WUBU_OS_RENAME_ENOSYS, out_decision);
-            }
-            return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                                   WUBU_OS_RENAME_REASON_INVALID,
-                                   WUBU_OS_RENAME_EIO, out_decision);
-        }
-        rename_owner_remove(engine, ticket->src);
-        (void)rename_owner_set(engine, ticket->task_id, ticket->dst,
-                               (uint64_t)src_st.st_dev,
-                               (uint64_t)src_st.st_ino);
-        if (engine->cfg.sync_on_write) {
-            rename_sync_parent(ticket->dst);
-            rename_sync_parent(ticket->src);
-        }
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_ALLOW,
-                               WUBU_OS_RENAME_REASON_ALLOW_NEW,
-                               WUBU_OS_RENAME_OK, out_decision);
-    }
-
-    if (!ticket->replace_requested) {
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_DEST_EXISTS,
-                               WUBU_OS_RENAME_EEXIST, out_decision);
-    }
-    if (!dst_now) {
-        engine->stats.replaced_destination_attempts++;
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_DEST_MISSING,
-                               WUBU_OS_RENAME_EIDENTITY, out_decision);
-    }
-    if (!identity_matches(&ticket->dst_identity, &dst_st)) {
-        engine->stats.replaced_destination_attempts++;
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_IDENTITY_CHANGED,
-                               WUBU_OS_RENAME_EIDENTITY, out_decision);
-    }
-
-    int dst_owner = rename_owner_find(engine, ticket->dst);
-    if (dst_owner < 0) {
-        engine->stats.foreign_replace_attempts++;
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_UNOWNED_DEST,
-                               WUBU_OS_RENAME_EFOREIGN, out_decision);
-    }
-    if (strcmp(engine->owners[dst_owner].task_id, ticket->task_id) != 0) {
-        engine->stats.foreign_replace_attempts++;
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_FOREIGN_DEST_OWNER,
-                               WUBU_OS_RENAME_EFOREIGN, out_decision);
-    }
-
-    int rc = rename_at2(ticket->src, ticket->dst, RENAME_EXCHANGE);
-    if (rc != 0) {
-        int err = errno;
-        if (err == ENOENT) {
-            engine->stats.replaced_destination_attempts++;
-            return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                                   WUBU_OS_RENAME_REASON_DEST_MISSING,
-                                   WUBU_OS_RENAME_EIDENTITY, out_decision);
-        }
-        if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
-            return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                                   WUBU_OS_RENAME_REASON_ATOMIC_UNSUPPORTED,
-                                   WUBU_OS_RENAME_ENOSYS, out_decision);
+    int src_fd = -1;
+    int dst_fd = -1;
+    int pin = rename_open_pinned_parent(src_root, src_parent,
+                                        &ticket->src_parent_identity, &src_fd);
+    if (pin != WUBU_OS_RENAME_OK) {
+        engine->stats.path_pin_failures++;
+        if (pin == WUBU_OS_RENAME_EVIEW) {
+            engine->stats.escaping_rename_attempts++;
         }
         return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_INVALID,
-                               WUBU_OS_RENAME_EIO, out_decision);
+                               rename_pin_reason(pin, true), pin,
+                               out_decision);
     }
-
-    /* After the exchange, the displaced destination is at ticket->src. */
-    struct stat swapped;
-    bool swapped_match = (lstat(ticket->src, &swapped) == 0) &&
-                         identity_matches_swapped(&ticket->dst_identity, &swapped);
-    if (!swapped_match) {
-        (void)rename_at2(ticket->src, ticket->dst, RENAME_EXCHANGE);
-        engine->stats.replaced_destination_attempts++;
+    pin = rename_open_pinned_parent(dst_root, dst_parent,
+                                    &ticket->dst_parent_identity, &dst_fd);
+    if (pin != WUBU_OS_RENAME_OK) {
+        (void)close(src_fd);
+        engine->stats.path_pin_failures++;
+        if (pin == WUBU_OS_RENAME_EVIEW) {
+            engine->stats.escaping_rename_attempts++;
+        }
         return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_IDENTITY_CHANGED,
-                               WUBU_OS_RENAME_EIDENTITY, out_decision);
+                               rename_pin_reason(pin, false), pin,
+                               out_decision);
     }
-    if (unlink(ticket->src) != 0) {
-        (void)rename_at2(ticket->src, ticket->dst, RENAME_EXCHANGE);
-        return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_DENY,
-                               WUBU_OS_RENAME_REASON_INVALID,
-                               WUBU_OS_RENAME_EIO, out_decision);
-    }
+    engine->stats.path_pin_successes++;
 
-    rename_owner_remove(engine, ticket->src);
-    (void)rename_owner_set(engine, ticket->task_id, ticket->dst,
-                           (uint64_t)src_st.st_dev,
-                           (uint64_t)src_st.st_ino);
-    engine->stats.own_replaces++;
-    if (engine->cfg.sync_on_write) {
-        rename_sync_parent(ticket->dst);
-        rename_sync_parent(ticket->src);
-    }
-    d.dst_present = true;
-    d.replaced = true;
-    return rename_finalize(engine, &d, WUBU_OS_RENAME_VERDICT_ALLOW,
-                           WUBU_OS_RENAME_REASON_ALLOW_REPLACE_OWN,
-                           WUBU_OS_RENAME_OK, out_decision);
+    int status = rename_commit_pinned(engine, ticket, src_fd, dst_fd,
+                                      src_leaf, dst_leaf, &d, out_decision);
+    (void)close(src_fd);
+    (void)close(dst_fd);
+    return status;
 }
 
 int wubu_os_rename_apply(WuBuOSRenameEngine *engine,
@@ -1149,6 +1392,9 @@ int wubu_os_rename_status_json(FILE *f, const WuBuOSRenameEngine *engine)
             "\"replaced_destination_accept_count\":%llu,"
             "\"trace_records\":%llu,\"trace_dropped\":%llu,"
             "\"journal_write_failures\":%llu,"
+            "\"view_recheck_denies\":%llu,"
+            "\"path_pin_successes\":%llu,"
+            "\"path_pin_failures\":%llu,"
             "\"chain_digest\":\"%016llx\"}\n",
             engine->ready ? "true" : "false",
             engine->root_count, engine->owner_count,
@@ -1166,6 +1412,9 @@ int wubu_os_rename_status_json(FILE *f, const WuBuOSRenameEngine *engine)
             (unsigned long long)s->trace_records,
             (unsigned long long)s->trace_dropped,
             (unsigned long long)s->journal_write_failures,
+            (unsigned long long)s->view_recheck_denies,
+            (unsigned long long)s->path_pin_successes,
+            (unsigned long long)s->path_pin_failures,
             (unsigned long long)engine->chain_digest);
     return WUBU_OS_RENAME_OK;
 }

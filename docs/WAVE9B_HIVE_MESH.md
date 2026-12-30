@@ -147,7 +147,7 @@ with host load; the assertions are deterministic and do not depend on timing.
 | Tree all-reduce (32 workers x 1024 doubles x 100 rounds) | 3.39 ms -> **7.4 GB/s** (ring ~1.8x faster on this host) |
 | Einstein midpoint (64 points x dim 64 x 2000 iterations) | 12.0 ms -> **~166,000 midpoints/s** (closed form, no iteration) |
 | Top-k compression (dim 4096, top_k 410, 100 rounds) | **6.66x** byte reduction at **90.0%** sparsity |
-| Speculative verification (depth 4, branch 2, 5000 rounds, matched draft) | **100.0%** acceptance, **5.00 tokens/round** (5x yield per verify round), ~4.5M tokens/s |
+| Speculative verification (depth 4, branch 2, 5000 rounds, matched draft) | **100.0%** acceptance, **5.00 tokens/round** (5x yield per verify round), ~20.4M tokens/s (child-indexed hot path; 11.9M before) |
 | Lossless distribution test (30,000 rounds, target 0.5/0.3/0.2) | empirical 0.5/0.3/0.2 within 0.02 absolute error |
 | SPSC ring (500,000 push+pop pairs) | ~74M push+pop/s |
 | MPSC queue (500,000 push+pop pairs) | ~27M push+pop/s |
@@ -156,9 +156,39 @@ with host load; the assertions are deterministic and do not depend on timing.
 
 ## Verification
 
-- `tests/test_hive_mesh.c`: 4048 assertions, 0 failures at
+- `tests/test_hive_mesh.c`: 4079 assertions, 0 failures at
   `-O2 -Wall -Wextra -Werror` and under
   `-fsanitize=address,undefined,leak` (0 leaks, 0 UB).
+- `tests/test_hive_mesh_tree_verify.c`: 36 assertions, 0 failures. It compares
+  `wubu_mesh_spec_verify_tree` against an in-test reference copy of the previous
+  full-rescan verifier (token-for-token, statistics-for-statistics, multi-root
+  and 511-node heap-scratch paths) and prints the measured before/after
+  throughput.
 - Full repository gates: `make clean && make -j4 all && make -j4 fast`,
   `make -j4 test`, `make -j4 san` and
   `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` all pass (15/15 gates).
+
+## Speculative Verification Hot Path (child index)
+
+`wubu_mesh_spec_verify_tree` previously rescanned all `tree->count` nodes at
+every hop (up to four full passes per accepted token), which is O(nodes ×
+emitted) per verify call. The validation pass now also accumulates per-parent
+child counts and builds a compressed child adjacency (CSR) once per call;
+the per-hop acceptance/residual loops touch only the current node's children.
+Children remain in ascending node-index order, so the RNG draw order and the
+emitted token stream are bit-identical for a fixed seed. Stack scratch covers
+trees up to 256 nodes; larger trees fall back to the heap.
+
+Measured on the same host with `tests/test_hive_mesh_tree_verify.c` (volatile
+function pointer calls on both sides, best of 3 trials):
+
+| Tree | Before (full rescan) | After (child index) | Speedup |
+| --- | --- | --- | --- |
+| branch 2, depth 4 (31 nodes) | 3.45M rounds/s | 4.71M rounds/s | 1.36x |
+| branch 4, depth 3 (85 nodes) | 1.75M rounds/s | 2.36M rounds/s | 1.35x |
+| branch 4, depth 4 (341 nodes) | 0.44M rounds/s | 0.69M rounds/s | 1.56x |
+
+The matched-draft benchmark in `tests/test_hive_mesh.c` (100% acceptance, full
+depth-4 traversal) improves from ~11.9M to ~20.4M tokens/s (~1.7x). The in-file
+`wubu_mesh_self_test()` oracle is now declared in the public header and invoked
+by `test_hive_mesh_tree_verify` so the deterministic boundary/fuzz suite runs.

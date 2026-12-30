@@ -33,6 +33,7 @@
 
 #include "wubu_kvfs_pager.h"
 #include "wubu_os.h"
+#include "wubu_os_audit_log.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +47,7 @@ extern "C" {
 #define WUBU_OS_AGENT_ENOTFOUND  (-9)
 #define WUBU_OS_AGENT_ECORRUPT   (-10)
 #define WUBU_OS_AGENT_EFORMAT    (-11)
+#define WUBU_OS_AGENT_EAUDIT     (-12)
 
 typedef enum {
     WUBU_OS_AGENT_MUT_APPEND = 1,
@@ -68,6 +70,10 @@ typedef struct {
     uint64_t seed;                                     /* deterministic seed       */
     bool     journal_enabled;                          /* atomic state journal     */
     bool     sync_on_write;                            /* fsync journal/file writes*/
+    bool     audit_enabled;                            /* recorder-authored audit  */
+    WuBuOSAuditConfig audit;                           /* recorder configuration   */
+    uint32_t audit_kind;                               /* audit event kind         */
+    uint64_t audit_target;                             /* audit event target       */
 } WuBuOSAgentCfg;
 
 typedef struct {
@@ -87,6 +93,9 @@ typedef struct {
     uint64_t truncated_bytes;
     uint64_t continuation_bytes;
     uint8_t  state_sha256[WUBU_OS_AGENT_SHA256_BYTES];
+    uint64_t audit_records;
+    uint8_t  audit_head[WUBU_OS_AGENT_SHA256_BYTES];
+    bool     audit_verified;
     bool     torn_tail;
     bool     corruption_detected;
     bool     applied;
@@ -121,8 +130,12 @@ typedef struct {
     uint64_t kv_stores;
     uint64_t kv_fetches;
     uint64_t last_value;
+    uint64_t audit_records;
+    uint64_t audit_appended;
     double   max_bn2;
     uint8_t  state_sha256[WUBU_OS_AGENT_SHA256_BYTES];
+    uint8_t  audit_head[WUBU_OS_AGENT_SHA256_BYTES];
+    bool     audit_verified;
     bool     recovered;
 } WuBuOSAgentStats;
 
@@ -143,6 +156,8 @@ typedef struct {
     uint32_t resets;
     uint64_t journal_seq;
     int    journal_fd;
+    WuBuOSAuditLog audit;
+    bool   audit_ready;
     uint8_t state_sha256[WUBU_OS_AGENT_SHA256_BYTES];
     WuBuOSAgentStats stats;
     bool   ready;

@@ -130,7 +130,7 @@ The merge train wired the module into the live `wubuos` shell path:
    never reaches `kill(2)`.
 4. `scripts/wubu_regression_eval.sh` runs the contract as Gate `CZ` and
    `scripts/check_all_headers.sh` lists `CZ` in `MANIFEST["regression_gates"]`
-   (108 gates total).
+   (123 gates total).
 
 **Honest scope:** shell-internal `kill` builtins executed inside an
 allow-listed interpreter are not intercepted by this C hook; the module

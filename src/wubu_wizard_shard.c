@@ -236,6 +236,7 @@ static int parse_tensor_obj(JCur *c, WuBuShardTensorInfo *t)
     t->numel = numel;
     uint64_t esz = wubu_shard_dtype_size(t->dtype);
     if (esz == 0u || t->data_offsets[1] < t->data_offsets[0]) return -1;
+    if (numel > UINT64_MAX / esz) return -1;
     if (t->data_offsets[1] - t->data_offsets[0] != numel * esz) return -1;
     return 0;
 }
@@ -247,7 +248,85 @@ void wubu_shard_free(WuBuShard *s)
     memset(s, 0, sizeof(*s));
 }
 
-int wubu_shard_parse_header_buf(const uint8_t *buf, size_t len, WuBuShard *out)
+void wubu_shard_validation_default_cfg(WuBuShardValidationCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->max_header_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg->max_values_scan = 0u;
+    cfg->require_finite = true;
+    cfg->reject_duplicate_names = true;
+    cfg->reject_overlapping_spans = true;
+    cfg->reject_out_of_bounds = true;
+}
+
+void wubu_shard_validation_report_init(WuBuShardValidationReport *report)
+{
+    if (!report) return;
+    memset(report, 0, sizeof(*report));
+    report->ok = true;
+}
+
+static int validate_tensor_table(const WuBuShard *shard,
+                                 const WuBuShardValidationCfg *cfg,
+                                 WuBuShardValidationReport *report)
+{
+    int rc = 0;
+    for (size_t i = 0u; i < shard->count; i++) {
+        const WuBuShardTensorInfo *a = &shard->tensors[i];
+        for (size_t j = 0u; j < i; j++) {
+            const WuBuShardTensorInfo *b = &shard->tensors[j];
+            if (strcmp(a->name, b->name) == 0) {
+                report->duplicate_names++;
+                if (cfg->reject_duplicate_names) rc = -1;
+                break;
+            }
+        }
+        if (a->data_offsets[1] < a->data_offsets[0]) continue;
+        for (size_t j = 0u; j < i; j++) {
+            const WuBuShardTensorInfo *b = &shard->tensors[j];
+            if (b->data_offsets[1] < b->data_offsets[0]) continue;
+            if (a->data_offsets[0] < a->data_offsets[1] &&
+                b->data_offsets[0] < b->data_offsets[1] &&
+                a->data_offsets[0] < b->data_offsets[1] &&
+                b->data_offsets[0] < a->data_offsets[1]) {
+                report->overlapping_spans++;
+                if (cfg->reject_overlapping_spans) rc = -1;
+                break;
+            }
+        }
+    }
+    return rc;
+}
+
+static int validate_bounds(const WuBuShard *shard, uint64_t file_size,
+                           const WuBuShardValidationCfg *cfg,
+                           WuBuShardValidationReport *report)
+{
+    int rc = 0;
+    for (size_t i = 0u; i < shard->count; i++) {
+        const WuBuShardTensorInfo *t = &shard->tensors[i];
+        bool oob = false;
+        if (t->data_offsets[1] < t->data_offsets[0]) {
+            oob = true;
+        } else if (shard->data_base > UINT64_MAX - t->data_offsets[1]) {
+            oob = true;
+        } else if (shard->data_base + t->data_offsets[1] > file_size) {
+            oob = true;
+        }
+        if (t->data_len > UINT64_MAX - t->data_begin ||
+            t->data_begin + t->data_len > file_size) {
+            oob = true;
+        }
+        if (oob) {
+            report->out_of_bounds_spans++;
+            if (cfg->reject_out_of_bounds) rc = -1;
+        }
+    }
+    return rc;
+}
+
+static int parse_header_buf_raw(const uint8_t *buf, size_t len, WuBuShard *out)
 {
     if (!buf || !out || len < 8u) return -1;
     memset(out, 0, sizeof(*out));
@@ -263,6 +342,7 @@ int wubu_shard_parse_header_buf(const uint8_t *buf, size_t len, WuBuShard *out)
     c.end = c.p + hlen;
     if (!j_peek(&c, '{')) { wubu_shard_free(out); return -1; }
 
+    bool have_metadata = false;
     size_t cap = 0u;
     for (;;) {
         j_ws(&c);
@@ -273,14 +353,24 @@ int wubu_shard_parse_header_buf(const uint8_t *buf, size_t len, WuBuShard *out)
         if (c.p >= c.end || *c.p != ':') { wubu_shard_free(out); return -1; }
         c.p++;
         if (strcmp(key, "__metadata__") == 0) {
+            if (have_metadata) { wubu_shard_free(out); return -1; }
+            j_ws(&c);
+            if (c.p >= c.end || *c.p != '{') { wubu_shard_free(out); return -1; }
             if (j_skip(&c) != 0) { wubu_shard_free(out); return -1; }
+            have_metadata = true;
         } else {
             WuBuShardTensorInfo t;
             memset(&t, 0, sizeof(t));
             snprintf(t.name, sizeof(t.name), "%s", key);
             if (parse_tensor_obj(&c, &t) != 0) { wubu_shard_free(out); return -1; }
+            if (out->data_base > UINT64_MAX - t.data_offsets[0]) {
+                wubu_shard_free(out); return -1;
+            }
             t.data_begin = out->data_base + t.data_offsets[0];
             t.data_len   = t.data_offsets[1] - t.data_offsets[0];
+            if (t.data_len > UINT64_MAX - t.data_begin) {
+                wubu_shard_free(out); return -1;
+            }
             if (out->count == cap) {
                 size_t ncap = cap ? cap * 2u : 16u;
                 WuBuShardTensorInfo *nt = (WuBuShardTensorInfo *)realloc(
@@ -302,32 +392,106 @@ int wubu_shard_parse_header_buf(const uint8_t *buf, size_t len, WuBuShard *out)
     return 0;
 }
 
-int wubu_shard_load_header(const char *path, WuBuShard *out)
+int wubu_shard_parse_header_buf(const uint8_t *buf, size_t len, WuBuShard *out)
+{
+    if (parse_header_buf_raw(buf, len, out) != 0) return -1;
+    WuBuShardValidationCfg cfg;
+    wubu_shard_validation_default_cfg(&cfg);
+    WuBuShardValidationReport report;
+    wubu_shard_validation_report_init(&report);
+    if (validate_tensor_table(out, &cfg, &report) != 0 || !report.ok) {
+        wubu_shard_free(out);
+        return -1;
+    }
+    return 0;
+}
+
+int wubu_shard_validate_manifest(const WuBuShard *shard, uint64_t file_size,
+                                 const WuBuShardValidationCfg *cfg,
+                                 WuBuShardValidationReport *report)
+{
+    if (!shard) return -1;
+    WuBuShardValidationCfg def;
+    if (!cfg) {
+        wubu_shard_validation_default_cfg(&def);
+        cfg = &def;
+    }
+    WuBuShardValidationReport local;
+    if (!report) {
+        wubu_shard_validation_report_init(&local);
+        report = &local;
+    }
+    report->header_bytes = shard->header_len;
+    report->tensors_checked = shard->count;
+    int rc = 0;
+    if (cfg->max_header_bytes > 0u && shard->header_len > cfg->max_header_bytes) rc = -1;
+    if (validate_tensor_table(shard, cfg, report) != 0) rc = -1;
+    if (validate_bounds(shard, file_size, cfg, report) != 0) rc = -1;
+    if (rc != 0) report->ok = false;
+    return (rc == 0 && report->ok) ? 0 : -1;
+}
+
+int wubu_shard_load_header_cfg(const char *path,
+                               const WuBuShardValidationCfg *cfg,
+                               WuBuShard *out,
+                               WuBuShardValidationReport *report)
 {
     if (!path || !out) return -1;
+    WuBuShardValidationCfg def;
+    if (!cfg) {
+        wubu_shard_validation_default_cfg(&def);
+        cfg = &def;
+    }
+    WuBuShardValidationReport local;
+    if (!report) {
+        wubu_shard_validation_report_init(&local);
+        report = &local;
+    }
+    memset(out, 0, sizeof(*out));
+
     FILE *fp = fopen(path, "rb");
-    if (!fp) return -1;
+    if (!fp) { report->ok = false; return -1; }
+    if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); report->ok = false; return -1; }
+    off_t fsz_off = ftello(fp);
+    if (fsz_off < 0) { fclose(fp); report->ok = false; return -1; }
+    uint64_t file_size = (uint64_t)fsz_off;
+    if (file_size < 8u) { fclose(fp); report->ok = false; return -1; }
+    if (fseeko(fp, 0, SEEK_SET) != 0) { fclose(fp); report->ok = false; return -1; }
+
     uint8_t lenb[8];
-    if (fread(lenb, 1u, 8u, fp) != 8u) { fclose(fp); return -1; }
+    if (fread(lenb, 1u, 8u, fp) != 8u) { fclose(fp); report->ok = false; return -1; }
     uint64_t hlen = 0u;
     for (int i = 0; i < 8; i++) hlen |= ((uint64_t)lenb[i]) << (8 * i);
-    if (hlen > (64ULL * 1024ULL * 1024ULL)) { fclose(fp); return -1; }
+    report->header_bytes = hlen;
+    if (cfg->max_header_bytes > 0u && hlen > cfg->max_header_bytes) {
+        fclose(fp); report->ok = false; return -1;
+    }
+    if (hlen > file_size - 8u) { fclose(fp); report->ok = false; return -1; }
+    if (hlen > (uint64_t)(SIZE_MAX - 8u)) { fclose(fp); report->ok = false; return -1; }
+
     size_t total = (size_t)(8u + hlen);
     uint8_t *buf = (uint8_t *)malloc(total);
-    if (!buf) { fclose(fp); return -1; }
+    if (!buf) { fclose(fp); report->ok = false; return -1; }
     memcpy(buf, lenb, 8u);
     if (fread(buf + 8u, 1u, (size_t)hlen, fp) != (size_t)hlen) {
-        free(buf); fclose(fp); return -1;
-    }
-    int rc = wubu_shard_parse_header_buf(buf, total, out);
-    free(buf);
-    if (rc != 0) { fclose(fp); return rc; }
-    if (fseeko(fp, 0, SEEK_END) == 0) {
-        off_t fsz = ftello(fp);
-        if (fsz >= 0) out->file_size = (uint64_t)fsz;
+        free(buf); fclose(fp); report->ok = false; return -1;
     }
     fclose(fp);
+
+    int rc = parse_header_buf_raw(buf, total, out);
+    free(buf);
+    if (rc != 0) { report->ok = false; return rc; }
+    out->file_size = file_size;
+    if (wubu_shard_validate_manifest(out, file_size, cfg, report) != 0) {
+        wubu_shard_free(out);
+        return -1;
+    }
     return 0;
+}
+
+int wubu_shard_load_header(const char *path, WuBuShard *out)
+{
+    return wubu_shard_load_header_cfg(path, NULL, out, NULL);
 }
 
 const WuBuShardTensorInfo *wubu_shard_find(const WuBuShard *s, const char *name)
@@ -378,10 +542,14 @@ int wubu_shard_read_tensor_slice(const char *path, const WuBuShard *shard,
                                  const uint64_t *start, const uint64_t *count,
                                  float *out, size_t out_cap, size_t *out_count)
 {
-    (void)shard;
     if (!path || !tensor || !out) return -1;
     uint64_t esz64 = wubu_shard_dtype_size(tensor->dtype);
     if (esz64 == 0u) return -1;
+    if (tensor->numel > UINT64_MAX / esz64) return -1;
+    if (tensor->numel * esz64 != tensor->data_len) return -1;
+    if (tensor->data_len > UINT64_MAX - tensor->data_begin) return -1;
+    uint64_t data_end = tensor->data_begin + tensor->data_len;
+    if (shard && data_end > shard->file_size) return -1;
     size_t esz = (size_t)esz64;
     uint32_t rank = tensor->rank;
 
@@ -463,6 +631,182 @@ int wubu_shard_read_tensor_full(const char *path, const WuBuShard *shard,
     }
     return wubu_shard_read_tensor_slice(path, shard, tensor, start, count,
                                         out, out_cap, out_count);
+}
+
+static void count_nonfinite_f32(const float *buf, size_t n,
+                                uint64_t *nan_count, uint64_t *inf_count)
+{
+    for (size_t i = 0u; i < n; i++) {
+        if (isnan(buf[i])) (*nan_count)++;
+        else if (isinf(buf[i])) (*inf_count)++;
+    }
+}
+
+static int scan_tensor_values(const char *path, const WuBuShard *shard,
+                              const WuBuShardTensorInfo *tensor,
+                              float *buf, size_t scan_cap,
+                              WuBuShardValidationReport *report)
+{
+    if (tensor->numel == 0u) return 0;
+    if (tensor->rank == 0u) {
+        size_t got = 0u;
+        if (wubu_shard_read_tensor_slice(path, shard, tensor, NULL, NULL,
+                                         buf, 1u, &got) != 0 || got != 1u) {
+            return -1;
+        }
+        report->values_scanned += (uint64_t)got;
+        count_nonfinite_f32(buf, got, &report->nan_values, &report->inf_values);
+        return 0;
+    }
+
+    uint64_t last = tensor->shape[tensor->rank - 1u];
+    if (last == 0u) return 0;
+    uint64_t rows_dim = (tensor->rank >= 2u) ? tensor->shape[tensor->rank - 2u] : 1u;
+    if (rows_dim == 0u) return 0;
+    if (rows_dim > UINT64_MAX / last) return -1;
+    uint64_t row_block = rows_dim * last;
+    uint64_t lead_total = tensor->numel / row_block;
+    if (lead_total * row_block != tensor->numel) return -1;
+
+    uint64_t start[WUBU_SHARD_MAX_RANK];
+    uint64_t count[WUBU_SHARD_MAX_RANK];
+
+    for (uint64_t lead = 0u; lead < lead_total; lead++) {
+        for (uint32_t i = 0u; i < WUBU_SHARD_MAX_RANK; i++) {
+            start[i] = 0u;
+            count[i] = 1u;
+        }
+        uint64_t rem = lead;
+        for (int i = (int)tensor->rank - 3; i >= 0; i--) {
+            uint64_t dim = tensor->shape[i];
+            if (dim == 0u) return -1;
+            start[i] = rem % dim;
+            rem /= dim;
+        }
+        if (rem != 0u) return -1;
+
+        if (tensor->rank == 1u) {
+            for (uint64_t off = 0u; off < last; ) {
+                uint64_t remain = last - off;
+                size_t n = (remain < (uint64_t)scan_cap) ? (size_t)remain : scan_cap;
+                start[0] = off;
+                count[0] = (uint64_t)n;
+                size_t got = 0u;
+                if (wubu_shard_read_tensor_slice(path, shard, tensor, start, count,
+                                                 buf, scan_cap, &got) != 0 ||
+                    got != n) {
+                    return -1;
+                }
+                report->values_scanned += (uint64_t)got;
+                count_nonfinite_f32(buf, got, &report->nan_values, &report->inf_values);
+                off += (uint64_t)n;
+            }
+            continue;
+        }
+
+        if (last <= (uint64_t)scan_cap) {
+            uint64_t max_rows = (uint64_t)scan_cap / last;
+            if (max_rows == 0u) max_rows = 1u;
+            for (uint64_t row = 0u; row < rows_dim; ) {
+                uint64_t take = rows_dim - row;
+                if (take > max_rows) take = max_rows;
+                start[tensor->rank - 2u] = row;
+                start[tensor->rank - 1u] = 0u;
+                count[tensor->rank - 2u] = take;
+                count[tensor->rank - 1u] = last;
+                uint64_t need = take * last;
+                size_t got = 0u;
+                if (wubu_shard_read_tensor_slice(path, shard, tensor, start, count,
+                                                 buf, scan_cap, &got) != 0 ||
+                    (uint64_t)got != need) {
+                    return -1;
+                }
+                report->values_scanned += (uint64_t)got;
+                count_nonfinite_f32(buf, got, &report->nan_values, &report->inf_values);
+                row += take;
+            }
+        } else {
+            for (uint64_t row = 0u; row < rows_dim; row++) {
+                start[tensor->rank - 2u] = row;
+                count[tensor->rank - 2u] = 1u;
+                for (uint64_t off = 0u; off < last; ) {
+                    uint64_t remain = last - off;
+                    size_t n = (remain < (uint64_t)scan_cap) ? (size_t)remain : scan_cap;
+                    start[tensor->rank - 1u] = off;
+                    count[tensor->rank - 1u] = (uint64_t)n;
+                    size_t got = 0u;
+                    if (wubu_shard_read_tensor_slice(path, shard, tensor, start, count,
+                                                     buf, scan_cap, &got) != 0 ||
+                        got != n) {
+                        return -1;
+                    }
+                    report->values_scanned += (uint64_t)got;
+                    count_nonfinite_f32(buf, got, &report->nan_values, &report->inf_values);
+                    off += (uint64_t)n;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int wubu_shard_validate_values(const char *path,
+                               const WuBuShard *shard,
+                               const WuBuShardTensorInfo *tensor,
+                               const WuBuShardValidationCfg *cfg,
+                               WuBuShardValidationReport *report)
+{
+    if (!path || !shard) return -1;
+    WuBuShardValidationCfg def;
+    if (!cfg) {
+        wubu_shard_validation_default_cfg(&def);
+        cfg = &def;
+    }
+    WuBuShardValidationReport local;
+    if (!report) {
+        wubu_shard_validation_report_init(&local);
+        report = &local;
+    }
+
+    if (tensor) {
+        if (report->tensors_checked == 0u) report->tensors_checked = 1u;
+    } else if (report->tensors_checked < shard->count) {
+        report->tensors_checked = shard->count;
+    }
+    if (report->header_bytes == 0u) report->header_bytes = shard->header_len;
+
+    size_t scan_cap = (size_t)(WUBU_SHARD_SLICE_BUF_BYTES / sizeof(float));
+    if (scan_cap == 0u) scan_cap = 1u;
+    float *buf = (float *)malloc(scan_cap * sizeof(float));
+    if (!buf) { report->ok = false; return -1; }
+
+    int rc = 0;
+    if (tensor) {
+        if (cfg->max_values_scan > 0u && tensor->numel > cfg->max_values_scan) {
+            rc = -1;
+        } else if (scan_tensor_values(path, shard, tensor, buf, scan_cap, report) != 0) {
+            rc = -1;
+        }
+    } else {
+        for (size_t i = 0u; i < shard->count; i++) {
+            const WuBuShardTensorInfo *t = &shard->tensors[i];
+            if (cfg->max_values_scan > 0u && t->numel > cfg->max_values_scan) {
+                rc = -1;
+                break;
+            }
+            if (scan_tensor_values(path, shard, t, buf, scan_cap, report) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+    }
+    free(buf);
+    if (rc != 0) report->ok = false;
+    if (cfg->require_finite && (report->nan_values > 0u || report->inf_values > 0u)) {
+        report->ok = false;
+        rc = -1;
+    }
+    return (rc == 0 && report->ok) ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------------- *

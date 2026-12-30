@@ -189,6 +189,7 @@ MANIFEST = {
         "BM", "BN", "BO", "BP", "BQ", "BR", "BS", "BT", "BU", "BV", "BW", "BX", "BY", "BZ",
         "CA", "CB", "CC", "CD", "CE", "CF", "CG", "CH", "CI", "CJ", "CK", "CL", "CM",
         "CN", "CO", "CP", "CQ", "CR", "CS", "CT", "CU", "CV", "CW", "CX", "CY", "CZ", "DA",
+        "DB", "DC", "DD", "DE", "DF", "DG", "DH", "DI", "DJ", "DK", "DL", "DM", "DN", "DO", "DP",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
@@ -354,7 +355,7 @@ def detect_headers():
 def detect_regression_gates():
     text = REGRESSION_SCRIPT.read_text(encoding="utf-8")
     seen = []
-    for match in re.finditer(r'gate_pass "Gate ([A-Z]+[0-9]*):', text):
+    for match in re.finditer(r'^gate_([A-Z]+[0-9]*)\(\)', text, re.M):
         gate = match.group(1)
         if gate not in seen:
             seen.append(gate)

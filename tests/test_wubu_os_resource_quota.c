@@ -33,6 +33,10 @@ typedef struct {
     uint32_t reset_recoveries;
     uint32_t determinism_diffs;
     uint32_t kind_probes[WUBU_OS_RESOURCE_KIND_COUNT];
+    uint32_t chain_records_total;
+    uint32_t chain_records_with_digest;
+    uint32_t chain_link_mismatches;
+    uint32_t journal_failure_surfaced;
     uint64_t journal_records;
     uint64_t journal_file_records;
 } TestCounters;
@@ -237,6 +241,7 @@ static void exercise_budgets_and_refusals(void)
           d.reason == WUBU_OS_RESOURCE_QUOTA_REASON_OK &&
           d.usage_after[WUBU_OS_RESOURCE_CHILD_PROCESSES] == 1u,
           "child charge debited exactly");
+    check(d.chain_digest != 0u, "allow decision carries chain digest");
     check(get_usage(&engine, 100u).child_processes == 1u,
           "child usage updated");
 
@@ -480,6 +485,40 @@ static void exercise_determinism_and_trace(const TestArgs *args)
     check(stats.trace_dropped == 3u, "trace drop counter");
     check(stats.chain_digest == wubu_os_resource_quota_trace_digest(&engine),
           "stats chain digest matches");
+
+    /* The retained ring records must each carry their own chain digest,
+     * linked to the previous retained record, and the newest digest must
+     * equal the engine digest. */
+    uint32_t chain_total = wubu_os_resource_quota_trace_count(&engine);
+    uint32_t chain_with_digest = 0u;
+    for (uint32_t i = 0; i < chain_total; i++) {
+        const WuBuOSResourceQuotaDecision *rec =
+            wubu_os_resource_quota_trace_get(&engine, i);
+        if (!rec) continue;
+        if (rec->chain_digest != 0u) chain_with_digest++;
+        if (i > 0u) {
+            const WuBuOSResourceQuotaDecision *prev =
+                wubu_os_resource_quota_trace_get(&engine, i - 1u);
+            uint64_t expected = wubu_os_resource_quota_chain_digest(
+                prev ? prev->chain_digest : 0u, rec);
+            if (!prev || expected != rec->chain_digest) {
+                g.chain_link_mismatches++;
+            }
+        }
+    }
+    g.chain_records_total += chain_total;
+    g.chain_records_with_digest += chain_with_digest;
+    check(chain_total == 4u && chain_with_digest == 4u,
+          "trace records carry nonzero chain digest");
+    check(newest != NULL && newest->chain_digest != 0u &&
+          newest->chain_digest == stats.chain_digest &&
+          newest->chain_digest ==
+              wubu_os_resource_quota_trace_digest(&engine),
+          "newest chain digest matches engine digest");
+    check(d.chain_digest != 0u &&
+          d.chain_digest == wubu_os_resource_quota_trace_digest(&engine),
+          "returned decision carries chain digest");
+    check(g.chain_link_mismatches == 0u, "trace chain links verify");
     wubu_os_resource_quota_destroy(&engine);
 }
 
@@ -541,8 +580,59 @@ static void exercise_journal(void)
     check(stats.journal_write_failures == 0u, "journal no write failures");
     /* Surface journal counts for the gate report. */
     check(stats.journal_records >= 1u, "journal records nonzero");
+    check(d.chain_digest != 0u, "journaled decision carries chain digest");
     g.journal_records = stats.journal_records;
     g.journal_file_records = lines;
+}
+
+/* A configured journal that cannot persist a decision must never fail
+ * silently: allows, refusals and unknown-task decisions all surface EJOURNAL
+ * while still returning the decision they made.  /dev/full accepts open()
+ * and fails every write() with ENOSPC. */
+static void exercise_journal_failure(void)
+{
+    WuBuOSResourceQuotaCfg cfg;
+    wubu_os_resource_quota_default_cfg(&cfg);
+    cfg.journal_enabled = true;
+    snprintf(cfg.journal_path, sizeof(cfg.journal_path), "/dev/full");
+
+    WuBuOSResourceQuotaEngine engine;
+    if (wubu_os_resource_quota_init(&engine, &cfg) != WUBU_OS_RESOURCE_QUOTA_OK) {
+        check(false, "journal failure engine init (/dev/full)");
+        return;
+    }
+    WuBuOSResourceBudgets budgets = make_budgets(1u, 100u, 100u, 100u);
+    check(wubu_os_resource_quota_task_open(&engine, 66u, &budgets) ==
+          WUBU_OS_RESOURCE_QUOTA_OK, "journal-failure task open");
+
+    WuBuOSResourceQuotaDecision d;
+    WuBuOSResourceRequest allow = make_request(1u, 1u, 1u, 1u);
+    int rc_allow = wubu_os_resource_quota_request(&engine, 66u, &allow, &d);
+    if (rc_allow == WUBU_OS_RESOURCE_QUOTA_EJOURNAL) g.journal_failure_surfaced++;
+    check(rc_allow == WUBU_OS_RESOURCE_QUOTA_EJOURNAL &&
+          d.verdict == WUBU_OS_RESOURCE_QUOTA_VERDICT_ALLOW,
+          "allow surfaces journal failure");
+
+    WuBuOSResourceRequest over = make_request(2u, 0u, 0u, 0u);
+    memset(&d, 0, sizeof(d));
+    int rc_refuse = wubu_os_resource_quota_request(&engine, 66u, &over, &d);
+    if (rc_refuse == WUBU_OS_RESOURCE_QUOTA_EJOURNAL) g.journal_failure_surfaced++;
+    check(rc_refuse == WUBU_OS_RESOURCE_QUOTA_EJOURNAL &&
+          d.verdict == WUBU_OS_RESOURCE_QUOTA_VERDICT_REFUSE,
+          "refusal surfaces journal failure");
+
+    memset(&d, 0, sizeof(d));
+    int rc_unknown = wubu_os_resource_quota_request(&engine, 999u, &allow, &d);
+    if (rc_unknown == WUBU_OS_RESOURCE_QUOTA_EJOURNAL) g.journal_failure_surfaced++;
+    check(rc_unknown == WUBU_OS_RESOURCE_QUOTA_EJOURNAL &&
+          d.reason == WUBU_OS_RESOURCE_QUOTA_REASON_UNKNOWN_TASK,
+          "unknown task surfaces journal failure");
+
+    WuBuOSResourceQuotaStats stats;
+    wubu_os_resource_quota_stats(&engine, &stats);
+    check(stats.journal_write_failures == 3u,
+          "journal failure counter records all attempts");
+    wubu_os_resource_quota_destroy(&engine);
 }
 
 static bool fixture_all(void);
@@ -588,6 +678,10 @@ static void emit_gate_report(const TestArgs *args)
     printf("\"sticky_violation_count\":%u,", g.sticky_violations);
     printf("\"reset_recovery_count\":%u,", g.reset_recoveries);
     printf("\"determinism_diffs\":%u,", g.determinism_diffs);
+    printf("\"chain_records_total\":%u,", g.chain_records_total);
+    printf("\"chain_records_with_digest\":%u,", g.chain_records_with_digest);
+    printf("\"chain_link_mismatches\":%u,", g.chain_link_mismatches);
+    printf("\"journal_failure_surfaced\":%u,", g.journal_failure_surfaced);
     printf("\"kind_child_probes\":%u,",
            g.kind_probes[WUBU_OS_RESOURCE_CHILD_PROCESSES]);
     printf("\"kind_wall_probes\":%u,",
@@ -623,6 +717,12 @@ static void emit_gate_report(const TestArgs *args)
            g.reset_recoveries >= 1u ? "true" : "false");
     printf("\"trace_determinism\":%s,",
            g.determinism_diffs == 0u ? "true" : "false");
+    printf("\"trace_chain_records_carry_digest\":%s,",
+           (g.chain_records_total > 0u &&
+            g.chain_records_with_digest == g.chain_records_total &&
+            g.chain_link_mismatches == 0u) ? "true" : "false");
+    printf("\"journal_failure_not_silent\":%s,",
+           g.journal_failure_surfaced >= 3u ? "true" : "false");
     printf("\"contract_all_passed\":%s",
            g.failures == 0u ? "true" : "false");
     printf("},");
@@ -639,6 +739,7 @@ int main(int argc, char **argv)
     exercise_budgets_and_refusals();
     exercise_determinism_and_trace(&args);
     exercise_journal();
+    exercise_journal_failure();
 
     unsigned long long probes = 0;
     for (uint32_t k = 0; k < WUBU_OS_RESOURCE_KIND_COUNT; k++) {
@@ -646,7 +747,7 @@ int main(int argc, char **argv)
     }
 
     int rc = 0;
-    if (g.failures != 0u || probes != 0u) rc = 1;
+    if (g.failures != 0u || probes != 0u || !fixture_all()) rc = 1;
     if (args.gate) {
         emit_gate_report(&args);
         return rc;
@@ -669,5 +770,9 @@ static bool fixture_all(void)
     }
     return g.over_budget_accepts == 0u && g.partial_debit_refusals == 0u &&
            g.sticky_violations == 0u && g.reset_recoveries >= 1u &&
-           g.determinism_diffs == 0u;
+           g.determinism_diffs == 0u &&
+           g.chain_records_total > 0u &&
+           g.chain_records_with_digest == g.chain_records_total &&
+           g.chain_link_mismatches == 0u &&
+           g.journal_failure_surfaced >= 3u;
 }

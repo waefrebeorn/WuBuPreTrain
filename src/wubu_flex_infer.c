@@ -3369,6 +3369,102 @@ static void wubu_spec_stats_commit(WuBuSpecStats *stats, uint32_t emitted)
  * from the validated WuBuConfig overlay (--spec-early-stop CLI override)
  * rather than hardcoded literal constants.  An fp16 row path is exposed by
  * wubu_speculative_verify_fp16 below with an f32 fallback. */
+/* Exact rejection-sampling verifier for an already-drawn draft chain.
+ *
+ * Each proposal was sampled from the draft row that was itself conditioned on
+ * the same verified prefix, so accepting it with probability min(1, p/q) and
+ * repairing a rejection from the residual max(0, p - q) makes the emitted
+ * sequence distributed exactly as the target model.  ``wubu_speculative_verify``
+ * draws its own proposals from the supplied rows; this variant consumes the
+ * chain the caller actually rolled forward, which is what a multi-step draft
+ * model requires. */
+static int wubu_spec_verify_proposed(const uint32_t *proposals,
+                                     const float *draft_probs,
+                                     const float *target_probs,
+                                     uint32_t n_draft,
+                                     uint32_t vocab,
+                                     WuBuFlexRng *rng,
+                                     uint32_t *out_tokens,
+                                     uint32_t out_cap,
+                                     uint32_t *out_count,
+                                     WuBuSpecStats *stats)
+{
+    if (!proposals || !draft_probs || !target_probs || !rng ||
+        !out_tokens || !out_count) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    *out_count = 0u;
+    if (n_draft == 0u || vocab == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (n_draft == UINT32_MAX || out_cap < n_draft + 1u) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+
+    uint32_t emitted = 0u;
+    for (uint32_t i = 0; i < n_draft; i++) {
+        const float *q = draft_probs + (size_t)i * (size_t)vocab;
+        const float *p = target_probs + (size_t)i * (size_t)vocab;
+        if (!wubu_spec_row_ok(q, vocab) || !wubu_spec_row_ok(p, vocab)) {
+            return WUBU_FLEX_ERR_FINITE;
+        }
+        uint32_t tok = proposals[i];
+        if (tok >= vocab) {
+            return WUBU_FLEX_ERR_STATE;
+        }
+        double qd = (double)q[tok];
+        double pd = (double)p[tok];
+        double accept_prob = 0.0;
+        if (qd > 0.0 && wubu_finite_f64(pd) && pd >= 0.0) {
+            accept_prob = pd / qd;
+        }
+        if (!wubu_finite_f64(accept_prob)) {
+            accept_prob = 0.0;
+        }
+        if (accept_prob > 1.0) {
+            accept_prob = 1.0;
+        }
+        if (accept_prob < 0.0) {
+            accept_prob = 0.0;
+        }
+        if (wubu_flex_rng_f64(rng) < accept_prob) {
+            out_tokens[emitted++] = tok;
+            if (stats) {
+                stats->accepted++;
+                stats->draft_tokens++;
+            }
+        } else {
+            uint32_t replacement = 0u;
+            if (wubu_sample_residual(p, q, vocab, rng, &replacement) != WUBU_FLEX_OK) {
+                return WUBU_FLEX_ERR_FINITE;
+            }
+            out_tokens[emitted++] = replacement;
+            if (stats) {
+                stats->rejected++;
+                stats->draft_tokens++;
+            }
+            *out_count = emitted;
+            wubu_spec_stats_commit(stats, emitted);
+            return WUBU_FLEX_OK;
+        }
+    }
+
+    if (emitted >= out_cap) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    const float *p_bonus = target_probs + (size_t)n_draft * (size_t)vocab;
+    if (!wubu_spec_row_ok(p_bonus, vocab)) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    uint32_t bonus = 0u;
+    if (wubu_sample_probs(p_bonus, vocab, rng, &bonus) != WUBU_FLEX_OK) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    out_tokens[emitted++] = bonus;
+    *out_count = emitted;
+    wubu_spec_stats_commit(stats, emitted);
+    return WUBU_FLEX_OK;
+}
 int wubu_speculative_verify(const float *draft_probs,
                             const float *target_probs,
                             uint32_t n_draft,
@@ -3895,8 +3991,9 @@ int wubu_mtp_spec_decode(const WuBuFlexModel *target,
     float *target_probs = (float *)calloc(((size_t)n_draft + 1u) * (size_t)vocab, sizeof(float));
     float *logits = (float *)calloc((size_t)vocab, sizeof(float));
     uint32_t *tmp_out = (uint32_t *)calloc((size_t)n_draft + 1u, sizeof(uint32_t));
+    uint32_t *proposals = (uint32_t *)calloc((size_t)n_draft, sizeof(uint32_t));
     int rc = WUBU_FLEX_OK;
-    if (!ctx_buf || !draft_probs || !target_probs || !logits || !tmp_out) {
+    if (!ctx_buf || !draft_probs || !target_probs || !logits || !tmp_out || !proposals) {
         rc = WUBU_FLEX_ERR_NOMEM;
         goto done;
     }
@@ -3937,10 +4034,18 @@ int wubu_mtp_spec_decode(const WuBuFlexModel *target,
                 break;
             }
             uint32_t d_tok = 0u;
-            if (wubu_argmax(q_row, vocab, &d_tok) != 0) {
-                rc = WUBU_FLEX_ERR_FINITE;
-                break;
+            if (cfg->greedy) {
+                if (wubu_argmax(q_row, vocab, &d_tok) != 0) {
+                    rc = WUBU_FLEX_ERR_FINITE;
+                    break;
+                }
+            } else {
+                if (wubu_sample_probs(q_row, vocab, rng, &d_tok) != WUBU_FLEX_OK) {
+                    rc = WUBU_FLEX_ERR_FINITE;
+                    break;
+                }
             }
+            proposals[i] = d_tok;
             ctx_buf[ctx_len] = d_tok;
             drafted++;
         }
@@ -4022,9 +4127,9 @@ int wubu_mtp_spec_decode(const WuBuFlexModel *target,
                                                vocab, tmp_out, n_draft + 1u,
                                                &n_out, &vstats);
         } else {
-            rc = wubu_speculative_verify(draft_probs, target_probs, n_verify,
-                                         vocab, rng, tmp_out, n_draft + 1u,
-                                         &n_out, &vstats);
+            rc = wubu_spec_verify_proposed(proposals, draft_probs, target_probs,
+                                           n_verify, vocab, rng, tmp_out,
+                                           n_draft + 1u, &n_out, &vstats);
         }
         if (rc != WUBU_FLEX_OK) {
             break;
@@ -4084,6 +4189,7 @@ done:
     free(target_probs);
     free(logits);
     free(tmp_out);
+    free(proposals);
     return rc;
 }
 
