@@ -72,3 +72,7 @@
 - 2026-12-30: folded into main: swarm-l138-cuda-real-model, swarm-l145-audit-A2-1798627613.
 
 - 2026-12-30: folded into main: swarm-l138-cuda-real-model, cuda-scratch-fix.
+
+- 2026-12-30: folded into main: swarm-l147-audit-N-1798630957, swarm-l137-hermes-8218218916.
+
+- 2026-12-30: folded into main: swarm-l147-audit-N-1798630957, swarm-l137-hermes-8218218916, swarm-l144-gpu-real-launch-fix, carry/aa88e21d53, swarm-l140-universal-merge-fix.

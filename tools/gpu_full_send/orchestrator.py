@@ -984,6 +984,21 @@ def launch_plan(
             bridge_mod.atomic_write_json(state_path, state)
             report["status"] = "failed"
             return 6, {**report, "ok": False, "error": "remote launch hook failed"}
+        state = _read_json_if_present(state_path) or {}
+        state.update(
+            {
+                "run_id": resolved_run_id,
+                "provider": selected.key,
+                "aetherhub_provider": selected.aetherhub_provider,
+                "status": "launched",
+                "updated_at": utc_now(),
+                "bundle_sha256": bundle_info["sha256"],
+            }
+        )
+        bridge_mod.atomic_write_json(state_path, state)
+        report["status"] = "launched"
+        report["executed"] = False
+        return 0, report
     else:
         if executor is not None:
             exec_obj = executor

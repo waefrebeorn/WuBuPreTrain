@@ -52,10 +52,11 @@ With `s_i = 1/sqrt(c_i)` the transition satisfies:
 - `c_j ||R T(x)||^2 = c_i ||x||^2` (strict ball closure)
 - `λ_{c_j}(R T(x)) = λ_{c_i}(x)` (conformal factor)
 - `(1/s_j) d_{c_j}(R T(x), R T(y)) = (1/s_i) d_{c_i}(x, y)` (scale-normalized geodesic isometry)
-- `c_i * s_i^2 = 1` on every shell
+- `s(c)` equals the scale realized by the transition into the unit-curvature ball (measured, not plugged back in)
 
-Gate FA runs `wubu_nest_isometry_check()` across `d ∈ {4,8,16,32}` and
-`c ∈ {0.05, 0.25, 1.0, 2.5}`; see §7 for the measured errors.
+Gate FA runs `wubu_nest_isometry_check()` across `d_from, d_to ∈ {4,8,16,32}`
+(same width, pad `d_from < d_to`, and lossless truncate `d_from > d_to` with a
+zero tail) and `c ∈ {0.05, 0.25, 1.0, 2.5}`; see §7 for the measured errors.
 
 ## 3. Shell signatures on shared anchor bytes
 
@@ -67,7 +68,9 @@ same anchor chunks (`wubu_probe_begin_ffn_capture`), then lift each row into its
 own shell ball `B_{c_l}^{D}` by normalizing to a bounded interior radius
 (`wubu_nest_merge.c: nest_capture_shells`, `nest_lift_row`). The lifted rows are
 the shell signature `A_l ∈ B_{c_l}^{D}` (one matrix per shell, same anchor rows
-for receiver and donor).
+for receiver and donor). Rows are stored with an explicit `row_stride = max_anchors`
+per layer, so a short capture (`n_rows < max_anchors`) still indexes layers
+correctly (checked by `wubu_nest_anchor_stats()` in Gate FA).
 
 ## 4. Matching by geodesic CKA
 
@@ -110,7 +113,9 @@ Every donor shell picks its best receiver shell. The threshold `--nest-match-cka
 6. Each fused shell is the **coordinate-wise Einstein midpoint** of the receiver
    shell and all redundant donor shells transferred into receiver coordinates
    (`nest_fuse_blocks`): Lorentz lift `y_0 = (1+c||x||²)/(1-c||x||²)`,
-   `y_t = 2√c x/(1-c||x||²)`, weighted Lorentz mean, inverse map.
+   `y_t = 2√c x/(1-c||x||²)`, weighted Lorentz mean, inverse map. The block
+   list is dynamically sized for every candidate, so all redundant donor blocks
+   are fused and the count is reported in `fused_donor_blocks`.
 7. All inserted shells carry their own curvature (`nest_set_layer_curvature`).
 8. **Function-preserving insert / gate:** the inserted shell's residual output
    projections (`w_out`, `w_down`, `w_o`, `delta_wo`) are zeroed
@@ -118,6 +123,9 @@ Every donor shell picks its best receiver shell. The threshold `--nest-match-cka
    the receiver's logits are exactly unchanged at insert, and the shell's own
    curvature and transition supply the route as training turns the zeroed
    projections on. Gate FA measures the logits delta at insert.
+9. **Fail-closed geometry:** if receiver and donor disagree on attention
+   presence or head count, the merge returns an error instead of silently
+   inserting a shell with zeroed attention.
 
 Merging works in both directions: small into large pads through `R ∘ T`; large
 into small uses the inverse transition (truncate) plus distillation.
@@ -153,12 +161,17 @@ efficiency Pareto comparison via `scripts/wubu_efficiency_pareto.py`.
 
 | check | threshold |
 |---|---|
-| transition ball-closure error | `< 1e-9` |
+| transition ball-closure error (same width, pad, lossless truncate) | `< 1e-9` |
 | conformal factor relative error | `< 1e-9` |
 | scale-normalized distance error | `< 1e-9` |
-| `c_i * s_i^2 = 1` error | `< 1e-9` |
-| geodesic-loss gradient vs finite difference | `< 1e-5` |
+| realized shell scale vs `1/sqrt(c)` via the transition | `< 1e-9` |
+| geodesic CKA anchor-loss gradient vs finite difference | `< 1e-5` |
+| geodesic CKA symmetry / rotation / transition invariance | `< 1e-9` |
+| short capture `n_rows < max_anchors` uses explicit row stride | non-zero per-layer CKA |
 | logits delta at insert | `<= 1e-4` |
+| cross-width donor weights survive `R ∘ T` | transfer diff `< 1e-4` |
+| attention head mismatch | merge fails closed (rc != 0) |
+| N-donor fusion | every redundant block fused (`fused_donor_blocks`) |
 | new shells inserted | `>= 1` |
 | checkpoint save/load round-trip | exact params |
 

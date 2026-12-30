@@ -47,6 +47,10 @@ bash scripts/wubu_hive_node.sh --node NAME [--repo WaefreBeorn/WuBu-v0.01] [--on
 Verified offline on CPU. `scripts/wubu_hive_node.sh` resolves its hub repo from `--repo`, `WUBU_HF_REPO`, or `config/hive_hub_repo`. `launch --live` now runs the real AetherHub
 notebook-gateway executor (allocate → upload bundle+resume → bootstrap →
 poll → fetch checkpoint → release) and fails closed with no working executor.
+A zero-exit `WUBU_GPU_REMOTE_LAUNCH_CMD` hook is only recorded as `launched`
+(never `completed`), the executor clears stale `run/bootstrap_result.json`
+before starting a bootstrap and fails on nonzero remote exit codes even when a
+status record was emitted.
 The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools/gpu_full_send/us_gpu_executor.py`, and `1 account(s)` counts as authenticated. Colab transfers share one `/content/wubu-full-send` root (parent dirs created first), Kaggle release reports leaked datasets, and plan auth delegates to `KaggleCLI.available()`.
 The CUDA probe test compiles under Gate N via a relative backend include and hardware-skips when CUDA is absent, while `wubu_cuda_probe.sh` still requires CUDA (`WUBU_PROBE_REQUIRE_CUDA=1`).
 Live GPU dispatch still requires a free pool to be authenticated through the
@@ -188,6 +192,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (fail-closed axis-aware resampling + `wubu_aether_outer`), adopting only after a held-out BPC win; structural mismatches still reject.
 - **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (per-axis width resampling + fail-closed invalid-checkpoint rejection + `wubu_aether_outer`), adopting only after a held-out BPC win; peer-sync and universal-merge suites run in `make eval-sync-cluster` and Gate DC.
 - **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (fail-closed axis-aware resampling + `wubu_aether_outer`), adopting only after a held-out BPC win; structural mismatches still reject. Gate `FB` runs both suites (universal merge resample API + peer-sync adoption) against real tiny `.wubu` checkpoints.
+- **Universal Shell Nesting Merge Hardening (`Gate FA`)** — [`docs/UNIVERSAL_MERGE.md`](docs/UNIVERSAL_MERGE.md): explicit per-layer anchor row stride, measured shell scales across pad/truncate transitions, finite-difference gradient check of the geodesic CKA anchor loss, verified cross-width donor-weight transfer, fail-closed attention head mismatches, and complete N-donor fusion.
 - **Two-Regime Long-Context Paged-KV Recall (`Gate AG`)** — [`docs/KV_RECALL.md`](docs/KV_RECALL.md): resident local window plus a query-key similarity gate that pulls top-k evicted pages from the hierarchical WuBuKVFS pager only for retrieval heads, with corrupt/truncated-page and always-emit guard fixtures (`src/wubu_kv_recall.c`, `scripts/wubu_kv_recall_gate.py`, `eval-kv-recall`).
 - **Live 1M-Context Paged-KV + 512K Streaming Output (Phase 11 Lane 3)** — [`docs/LONGCTX_1M_LIVE.md`](docs/LONGCTX_1M_LIVE.md): `wubu_fast` exposes `--kv-recall-bench`, `--kvfs-bench`, `--kvfs-ckpt-pager` and bounded-ring `--stream-gen` (up to 512K tokens), with a live long-context runner (`scripts/wubu_longctx_1m_live.py`, `make eval-longctx-live`) that reports multi-needle NIAH/RULER accuracy, a paged NIAH harness, KV bytes/token vs recall, Gate AG and streaming telemetry. Measured on a 20-step tiny checkpoint: unpaged NIAH **2/4 = 50%** (one-sided `p = 0.2617`); the paged harness (real disk pages, eviction, reload) reports **resident 0/2, evicted 0/2** (`p = 1.0`, `evictions = 15`, `reloads = 2`, `paging_executed = true`) — both `CONFIRMED_WEAKNESS`, not a pass.
 - **Long-Context NIAH Retrieval: Paged-KV Retention + Hyperbolic YaRN/NTK Scaling** — [`docs/LONGCTX_NIAH_RETRIEVAL.md`](docs/LONGCTX_NIAH_RETRIEVAL.md): fixes the `--eval-logprobs` context/YaRN override bug, adds hyperbolic YaRN/NTK positional scoring and salience-preserving paged-KV page/token retention (`src/wubu_kv_recall.c`), replaces the depth-label `evicted_paged` proxy with a real paged NIAH execution harness, and adds 10%/50%/90% multi-depth + distractor tests. Measured Gate AG `1.000 / 1.000` recall, `paged_kv_bytes_per_token=38.5`, and salience-budget retention `retained_kv_bytes_per_token 38.5 -> 9.625` at recall `1.000`; live NIAH stays honestly `CONFIRMED_WEAKNESS` (unpaged 2/4, `p=0.2617`; paged resident 0/2, evicted 0/2, `p=1.0`; 10/50/90: 2/6, `p=0.466`).
@@ -665,9 +670,9 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-30: folded into main: swarm-l141-hermes-8218237786-fix.
 
-- 2026-12-30: folded into main: swarm-l142-hermes-8219414900.
+- Optimizer handoff on resume (`wubu_model_convert_optimizer`) resets momentum state when switching optimizers; CUDA resume hands unsupported optimizers (Riemannian-Muon / MP-2S) to AdamW instead of refusing the chunk ([docs/HIVE_NODE.md](docs/HIVE_NODE.md)).
 - 2026-12-30: CUDA device trainer now runs Muon, GeGLU/top-k FFN, logit softcap/z-loss, ball attention and DeltaNet-2 memory with CPU parity ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md), swarm-l138-cuda-real-model).
 
-- 2026-12-30: folded into main: swarm-l138-cuda-real-model, swarm-l145-audit-A2-1798627613.
+- 2026-12-30: folded into main: swarm-l147-audit-N-1798630957, swarm-l137-hermes-8218218916.
 
-- 2026-12-30: folded into main: swarm-l138-cuda-real-model, cuda-scratch-fix.
+- 2026-12-30: folded into main: swarm-l147-audit-N-1798630957, swarm-l137-hermes-8218218916, swarm-l144-gpu-real-launch-fix, carry/aa88e21d53, swarm-l140-universal-merge-fix.

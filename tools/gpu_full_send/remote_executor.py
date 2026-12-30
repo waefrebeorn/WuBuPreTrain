@@ -366,6 +366,12 @@ class NotebookGateway:
                     output += str(packet[1])
                 match = re.search(re.escape(marker) + r":(\d+)", output)
                 if match:
+                    exit_code = int(match.group(1))
+                    if exit_code != 0:
+                        raise RemoteRunError(
+                            f"remote command exited with status {exit_code}: "
+                            + output[-400:].strip()
+                        )
                     records = re.findall(r"WORKBENCH_JSON=(\{[^\r\n]*\})", output)
                     if not records:
                         raise RemoteRunError("remote step did not return a status record")
@@ -801,6 +807,7 @@ class RemoteExecutor:
                 save_path=save_path,
                 resume_path=remote_resume,
             )
+            gateway.delete(BOOTSTRAP_RESULT_REMOTE_NAME)
             started_result = gateway.run_script(start_code, timeout=self.step_timeout_sec)
             bootstrap_started = bool(started_result.get("started"))
             if not bootstrap_started:
@@ -840,6 +847,12 @@ class RemoteExecutor:
             if isinstance(expected_size, int) and expected_size != len(checkpoint_bytes):
                 raise FetchError(
                     f"checkpoint size mismatch: remote said {expected_size}, fetched {len(checkpoint_bytes)}"
+                )
+            expected_remote_sha = str(poll_result.get("checkpoint_sha256") or "")
+            if expected_remote_sha and sha256_bytes(checkpoint_bytes) != expected_remote_sha:
+                raise FetchError(
+                    "checkpoint SHA-256 mismatch: remote said "
+                    f"{expected_remote_sha}, fetched {sha256_bytes(checkpoint_bytes)}"
                 )
 
             sitrep_bytes: bytes | None = None
@@ -980,6 +993,10 @@ def _bootstrap_start_code(
         f"root=pathlib.Path({remote!r})\n"
         "log_dir=root/'run'\n"
         "log_dir.mkdir(parents=True,exist_ok=True)\n"
+        "for stale in (log_dir/'bootstrap_result.json',log_dir/'sitrep.json',"
+        f"pathlib.Path({save_path!r})):\n"
+        " if stale.is_file():\n"
+        "  stale.unlink()\n"
         f"argv={full_argv!r}\n"
         "log=(log_dir/'bootstrap.log').open('wb')\n"
         "env=os.environ.copy()\n"
