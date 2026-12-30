@@ -19,6 +19,10 @@ union of validation files, and adopts a replacement only into `DIR/peer_adopt.wu
 (after backing up the local best to `DIR/peer_backup.wubu`). `DIR/wubu.wubu` is
 never touched directly.
 
+Peer discovery lists the HF `peers/` prefix with the recursive tree endpoint
+(`recursive=true`, `path=`, Link-header pagination), so nested manifests like
+`peers/hermes/manifest.json` are found instead of reporting `peers=0`.
+
 ## Same-shape merge
 
 When a peer is not directly better and shares a common ancestor with the

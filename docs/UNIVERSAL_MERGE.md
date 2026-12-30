@@ -137,6 +137,8 @@ python3 scripts/wubu_universal_merge.py --receiver R --donor D [--donor D2] \
     --anchors TRAIN.txt [--val V] [--val V2] --out O [--gpu]
 ```
 
+`scripts/wubu_universal_merge.py` serves both callers: this `--receiver/--donor/--anchors` nest CLI, and the fail-closed `merge()` / `shape_mapping_reasons()` API used by peer sync and the outer optimizer (`docs/PEER_SYNC.md`).
+
 The wrapper reports receiver / donor / merged per-domain held-out BPC.
 `scripts/wubu_nest_bench.sh` is the full RTX 5050 experiment for the real pair
 (`wubu_gpu_base50k.wubu` + `mine.wubu` in WuBuHermes' live directory): it runs
