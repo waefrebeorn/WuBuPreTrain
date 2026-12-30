@@ -44,24 +44,26 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 77a9be0; val BPC 1.926; fineweb 2.3344
+- updating to 1907d35; val BPC 1.9451; fineweb 2.3047
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F1
 - Merge models of any size through the WuBu manifold (editing Makefile, README.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
-- Make the laptop GPU the primary hive trainer
-- Fold feat/swarm-l110-linsep-sphere-wire-fix into main (editing README.md, docs/BALL_LINSEP_SHELL_ROUTER.md, include/wubu_ball_linsep.h, include/wubu_model.h, scripts/check_all_headers.sh)
-- Fix review findings: Seed the GPU cluster from the live checkpoint (editing tests/test_gpu_cluster_tick_chaos.py, tests/test_gpu_cluster_tick_flags.py, tools/gpu_cluster/supervisor.py)
+- Fold feat/swarm-l110-linsep-sphere-wire-fix into main
+- Fix review findings: Seed the GPU cluster from the live checkpoint (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_tick_chaos.py, tests/test_gpu_cluster_tick_flags.py, tools/gpu_cluster/supervisor.py)
+- Use universal merge in peer sync and the GPU cluster
+- Fix failing gate F2
+- Fix review findings: Scorecard above 28.58% random baseline (editing scripts/eval_scorecard.py, scripts/stream_parquet.py, tests/test_eval_scorecard_beat_chance.py)
 
 ## Recent results
-- swarm_l109_async_config_fix: GOAL G4 | OUTCOME neutral | METRIC async_bpc_delta +0.1790 -> +0.1790 (worker-reported)
 - swarm_l111_cuda_train: GOAL G2 | OUTCOME win | METRIC cuda_ondevice_train_path 0 -> 1 (worker-reported)
 - swarm_l112_us_free_gpu_fix: GOAL G2 | OUTCOME neutral | METRIC runtime_provider_consumers 0 -> 1 (worker-reported)
 - swarm_l108_seed7_fix: GOAL G4 | OUTCOME win | METRIC seed7_bpc_gain -0.0008304083 -> +0.0020673432 (worker-reported)
 - swarm_l113_sync_cluster_wire: GOAL G2 | OUTCOME infra | METRIC wired_concurrent_free_gpu_nodes 0 -> 2 (worker-reported)
 - swarm_l110_linsep_sphere_wire_fix: GOAL G3 | OUTCOME neutral | METRIC linsep_router_pareto_win 0 -> 0 (worker-reported)
 - swarm_l114_cuda_retest_1: GOAL G2 | OUTCOME infra | METRIC cuda_probe_undefined_symbols 1 -> 0 (worker-reported)
+- swarm_l125_hive_node: GOAL G2 | OUTCOME win | METRIC hive_node_tests_passed 0 -> 9 (worker-reported)
 - swarm_l120_cluster_seed_live: GOAL G2 | OUTCOME win | METRIC wasted_startup_steps_per_restart 500 -> 0 (worker-reported)
 - swarm_l123_audit_AL_1798620470: GOAL G5 | OUTCOME win | METRIC gate_al_checks_passed 27 -> 28 (worker-reported)
 - swarm_l126_audit_N_1798624452: GOAL G5 | OUTCOME win | METRIC gate_n_scheduler_tests_failed 3 -> 0 (worker-reported)

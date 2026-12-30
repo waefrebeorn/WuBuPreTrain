@@ -631,3 +631,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l122-audit-F1-1798620355.
 
 - 2026-12-30: folded into main: swarm-l126-audit-N-1798624452.
+
+- 2026-12-30: folded into main: swarm-l125-hive-node.
