@@ -42,12 +42,13 @@ with `curvature_velocity >= --scale-stall-curv-vel`; it grows capacity.
 **Loss degradation** (`bpc_slope >= --scale-degrade-slope`) shrinks.
 
 These absolute-threshold semantics are unchanged for the live training loop.
-The interaction-time continual path additionally supports a baseline-calibrated
-relative mode (`wubu_scale_calibrate()` + `wubu_scale_decide_calibrated()`):
-`--continual-scale-calibrate` compares live telemetry against the session's
-own captured baseline and returns `HOLD` on a neutral model, with a
-LACE-style sustained-loss trigger. The calibration-off path still calls
-`wubu_scale_decide()` unchanged. See
+The interaction-time continual path uses a baseline-calibrated relative mode
+by default (`wubu_scale_calibrate()` + `wubu_scale_decide_calibrated()`):
+it compares live telemetry against the session's own captured baseline and
+returns `HOLD` on a neutral model, with a LACE-style sustained-loss trigger.
+`--continual-scale-calibrate` remains accepted as an explicit request and
+`--no-continual-scale-calibrate` restores the legacy `wubu_scale_decide()`
+absolute-threshold path. See
 [`CONTINUAL_INTERACTION_TRAINING.md`](CONTINUAL_INTERACTION_TRAINING.md) and
 [`PHYSICS_BOUNDED_SCALING.md`](PHYSICS_BOUNDED_SCALING.md) for the measured
 before/after tables and margins.

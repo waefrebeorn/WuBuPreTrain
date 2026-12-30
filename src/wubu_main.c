@@ -2875,7 +2875,8 @@ static void print_usage(const char *prog)
            "             [--continual-canary <file|->] [--continual-locality-canary <file|->]\n"
            "             [--continual-reward F]\n"
            "             [--continual-report <out.json>] [--save <out.wubu>]\n"
-           "             [--continual-scale-calibrate] [--continual-scale-rank-high-margin F]\n"
+           "             [--continual-scale-calibrate|--no-continual-scale-calibrate]\n"
+           "             [--continual-scale-rank-high-margin F]\n"
            "             [--continual-scale-rank-low-margin F] [--continual-scale-entropy-high-margin F]\n"
            "             [--continual-scale-entropy-low-margin F] [--continual-scale-fisher-high-factor F]\n"
            "             [--continual-scale-fisher-low-factor F] [--continual-scale-bn2-margin F]\n"
@@ -4904,7 +4905,7 @@ int main(int argc, char **argv)
     double       continual_reward  = 1.0;
     bool         continual_reward_set = false;
     bool         physics_scale_set = false;
-    bool         continual_scale_calibrate = false;
+    bool         continual_scale_calibrate = true;
     double       continual_rank_high_margin = -1.0;
     double       continual_rank_low_margin = -1.0;
     double       continual_entropy_high_margin = -1.0;
@@ -6078,6 +6079,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--continual-scale-calibrate") == 0) {
             continual_scale_calibrate = true;
         }
+        else if (strcmp(argv[i], "--no-continual-scale-calibrate") == 0) {
+            continual_scale_calibrate = false;
+        }
         else if (strcmp(argv[i], "--continual-scale-rank-high-margin") == 0 && i + 1 < argc) {
             continual_rank_high_margin = atof(argv[++i]);
         }
@@ -6689,7 +6693,7 @@ int main(int argc, char **argv)
     if (family_tolerance >= 0.0) scale_cfg.target_tolerance = family_tolerance;
     if (family_parity_tol >= 0.0) scale_cfg.parity_tolerance = family_parity_tol;
     if (scale_cfg.check_every == 0u) scale_cfg.check_every = 50u;
-    if (continual_scale_calibrate) scale_cfg.calibrate = true;
+    scale_cfg.calibrate = continual_scale_calibrate;
     if (continual_rank_high_margin >= 0.0)
         scale_cfg.rank_high_margin = continual_rank_high_margin;
     if (continual_rank_low_margin >= 0.0)
