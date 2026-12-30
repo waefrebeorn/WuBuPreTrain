@@ -455,7 +455,7 @@ out = args[args.index("--out") + 1]
 shutil.copy2(os.environ["FAKE_OUTER_SOURCE"], out)
 if "--json-out" in args:
     with open(args[args.index("--json-out") + 1], "w", encoding="utf-8") as handle:
-        json.dump({"ok": True}, handle)
+        json.dump({"accepted": 1, "rejected_count": 0}, handle)
 ''', encoding="utf-8")
         fake_outer.chmod(fake_outer.stat().st_mode | stat.S_IEXEC)
         proc = run_sync(t7, "hermes", local7, val, fake_bin, env_map,

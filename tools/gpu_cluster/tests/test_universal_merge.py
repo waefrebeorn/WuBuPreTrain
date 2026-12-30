@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Tests for scripts/wubu_universal_merge.py and its peer-sync wiring.
+
+Everything runs offline against real tiny ``.wubu`` checkpoints built by
+``wubu_fast`` and the real ``wubu_aether_outer`` helper.  The evaluation binary
+used by the peer-sync test is a deterministic sha256 -> BPC map so adoption
+decisions are reproducible without training a full model.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.gpu_cluster import ckpt as ckpt_mod
+from tools.gpu_cluster import outer as outer_mod
+from tools.gpu_cluster.protocol import OuterSpec
+from scripts import wubu_universal_merge as universal_merge
+
+PEER_SCRIPT = REPO_ROOT / "scripts" / "wubu_peer_sync.py"
+PASSED = 0
+FAILED = 0
+
+
+def check(cond: bool, message: str) -> None:
+    global PASSED, FAILED
+    if cond:
+        PASSED += 1
+        print(f"[PASS] {message}")
+    else:
+        FAILED += 1
+        print(f"[FAIL] {message}")
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+FAKE_EVAL = r'''#!/usr/bin/env python3
+import hashlib, json, os, sys
+
+args = sys.argv[1:]
+ckpt = args[args.index("--eval") + 1]
+spec = args[args.index("--val-domains") + 1]
+domains = []
+for item in spec.split(","):
+    name, _, path = item.partition(":")
+    domains.append((name, path))
+with open(os.environ["FAKE_EVAL_MAP"], "r", encoding="utf-8") as handle:
+    mapping = json.load(handle)
+key = hashlib.sha256(open(ckpt, "rb").read()).hexdigest()
+entry = mapping.get(key)
+if entry is None:
+    print("no fake bpc for " + key, file=sys.stderr)
+    sys.exit(3)
+total = 0.0
+lines = []
+for name, _path in domains:
+    bpc = float(entry.get("domains", {}).get(name, entry["bpc"]))
+    total += bpc
+    lines.append(
+        "  domain %-16s (100 tok): loss=0.0000  BPC=%.4f  PPL=1.00" % (name, bpc)
+    )
+print("  OVERALL val (100 tok): loss=0.0000  BPC=%.4f  PPL=1.00  max_bn2=0.50000" % (
+    total / len(domains)))
+print("\n".join(lines))
+'''
+
+
+def make_checkpoint(binary: Path, workdir: Path, name: str, *,
+                    d_model: int, n_layers: int = 2, steps: int = 1) -> Path:
+    train = workdir / "train.txt"
+    if not train.is_file():
+        train.write_text(
+            "the quick brown fox jumps over the lazy dog\n" * 64,
+            encoding="utf-8")
+    out = workdir / f"{name}.wubu"
+    proc = subprocess.run(
+        [
+            str(binary), "--train", str(train), "--scale", "tiny",
+            "--d-model", str(d_model), "--n-layers", str(n_layers),
+            "--n-heads", "2", "--ctx-len", "32",
+            "--ff", str(d_model * 2), "--steps", str(steps),
+            "--batch", "4", "--lr", "0.003", "--seed", "7", "--workers", "1",
+            "--save", str(out),
+        ],
+        capture_output=True, text=True, timeout=300,
+    )
+    if proc.returncode != 0 or not out.is_file():
+        raise RuntimeError(f"wubu_fast could not build {name}: {proc.stderr[-800:]}")
+    return out
+
+
+def test_outer_boundary(outer_bin: Path, base: Path, wide: Path, work: Path) -> None:
+    out_native = work / "outer_native.wubu"
+    raised = False
+    try:
+        outer_mod.run_outer(
+            outer_bin, base_path=base,
+            deltas=[{"path": wide, "weight": 1.0, "staleness": 0.0}],
+            out_path=out_native, outer=OuterSpec(outer_lr=0.5),
+            step_add=0, tokens_add=0, round_id=0,
+        )
+    except outer_mod.OuterError:
+        raised = True
+    check(raised, "outer: default rejects width-mismatched delta")
+    check(not out_native.exists(),
+          "outer: rejected merge produces no output")
+
+    out_agnostic = work / "outer_agnostic.wubu"
+    report = outer_mod.run_outer(
+        outer_bin, base_path=base,
+        deltas=[{"path": wide, "weight": 1.0, "staleness": 0.0}],
+        out_path=out_agnostic, outer=OuterSpec(outer_lr=0.5),
+        step_add=0, tokens_add=0, round_id=0, shape_agnostic=True,
+    )
+    check(out_agnostic.is_file(),
+          "outer: shape_agnostic=True writes merged checkpoint")
+    check(report.get("merge_mode") == "resampled",
+          "outer: report records resampled merge mode")
+    base_summary = ckpt_mod.summarize_checkpoint(base)
+    merged_summary = ckpt_mod.summarize_checkpoint(out_agnostic)
+    check(not ckpt_mod.validate_summary(merged_summary),
+          "outer: resampled output is a valid checkpoint")
+    check(not ckpt_mod.geometry_mismatches(base_summary, merged_summary),
+          "outer: resampled output matches base geometry")
+
+
+def test_wrapper(outer_bin: Path, base: Path, wide: Path, deep: Path,
+                 work: Path) -> None:
+    out = work / "wrapper_merged.wubu"
+    result = universal_merge.merge(
+        base, [{"path": wide, "weight": 1.0, "staleness": 0.0}], out,
+        outer_bin=outer_bin, outer_spec=OuterSpec(outer_lr=0.5),
+    )
+    check(result["accepted"], f"wrapper: accepts width-mismatched delta ({result['reasons']})")
+    check(result["mode"] == "resampled",
+          "wrapper: reports resampled mode")
+    check(result["resampled_tensors"] > 0,
+          "wrapper: records resampled tensor count")
+    check(out.is_file(), "wrapper: writes accepted checkpoint")
+    check(result["merged_sha256"] == sha256_file(out),
+          "wrapper: merged sha matches output file")
+    base_summary = ckpt_mod.summarize_checkpoint(base)
+    merged_summary = ckpt_mod.summarize_checkpoint(out)
+    check(not ckpt_mod.validate_summary(merged_summary),
+          "wrapper: merged checkpoint validates")
+    check([t["name"] for t in merged_summary["tensors"]]
+          == [t["name"] for t in base_summary["tensors"]],
+          "wrapper: merged tensor names match base")
+    check(not ckpt_mod.geometry_mismatches(base_summary, merged_summary),
+          "wrapper: merged geometry matches base")
+
+    map_reasons = universal_merge.shape_mapping_reasons(
+        base_summary, ckpt_mod.summarize_checkpoint(wide))
+    check(map_reasons == [],
+          "wrapper: width-only mismatch is shape-mappable")
+
+    deep_out = work / "deep_merged.wubu"
+    deep_result = universal_merge.merge(
+        base, [{"path": deep, "weight": 1.0, "staleness": 0.0}], deep_out,
+        outer_bin=outer_bin, outer_spec=OuterSpec(outer_lr=0.5),
+    )
+    check(not deep_result["accepted"],
+          "wrapper: layer-count mismatch is rejected")
+    check(any("tensor_names_mismatch" in reason
+              for reason in deep_result["reasons"]),
+          "wrapper: layer-count rejection names tensor_names_mismatch")
+    check(not deep_out.exists(),
+          "wrapper: rejected structural merge leaves no output")
+
+    missing_out = work / "missing_merged.wubu"
+    missing_result = universal_merge.merge(
+        base, [{"path": work / "does_not_exist.wubu"}], missing_out,
+        outer_bin=outer_bin, outer_spec=OuterSpec(outer_lr=0.5),
+    )
+    check(not missing_result["accepted"],
+          "wrapper: missing delta is rejected")
+    check(not missing_out.exists(),
+          "wrapper: missing delta leaves no output")
+
+    bad_outer_out = work / "no_outer.wubu"
+    bad_outer = universal_merge.merge(
+        base, [{"path": wide}], bad_outer_out,
+        outer_bin=work / "no_such_outer",
+    )
+    check(not bad_outer["accepted"] and "outer_bin_unavailable" in bad_outer["reasons"],
+          "wrapper: missing outer binary fails closed")
+    check(not bad_outer_out.exists(),
+          "wrapper: missing outer binary leaves no output")
+
+
+def run_peer_sync(transport_root: Path, node: str, ckpt_dir: Path,
+                  val: Path, fake_bin: Path, env_map: Path,
+                  outer_bin: Path) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["WUBU_PEER_SYNC_TRANSPORT"] = f"local:{transport_root}"
+    env["FAKE_EVAL_MAP"] = str(env_map)
+    env["WUBU_PEER_SYNC_OUTER_BIN"] = str(outer_bin)
+    return subprocess.run(
+        [
+            sys.executable, str(PEER_SCRIPT), "sync",
+            "--repo", "owner/repo", "--node", node,
+            "--ckpt-dir", str(ckpt_dir), "--bin", str(fake_bin),
+            "--val", str(val),
+        ],
+        capture_output=True, text=True, env=env, timeout=300,
+    )
+
+
+def write_manifest(transport_root: Path, node: str, ckpt: Path,
+                   val_record: dict, *, base_sha: str) -> None:
+    peer_dir = transport_root / "peers" / node
+    peer_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ckpt, peer_dir / "wubu.best.wubu")
+    manifest = {
+        "schema": "wubu.peer_sync.manifest",
+        "node": node,
+        "git_commit": "deadbeef",
+        "step": 1,
+        "tokens_seen": 100,
+        "sha256": sha256_file(ckpt),
+        "size_bytes": ckpt.stat().st_size,
+        "bpc": 2.0,
+        "domains": {"val": 2.0},
+        "val_files": [val_record],
+        "checkpoint_key": f"peers/{node}/wubu.best.wubu",
+        "base_sha256": base_sha,
+        "lineage": [base_sha],
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    (peer_dir / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8")
+
+
+def test_peer_sync_integration(binary: Path, outer_bin: Path,
+                               local_ckpt: Path, peer_ckpt: Path,
+                               work: Path) -> None:
+    spec = OuterSpec(outer_lr=0.5, momentum=0.0, staleness_decay=0.0,
+                     consensus_blend=0.0)
+    premerged = work / "premerged.wubu"
+    pre = universal_merge.merge(
+        local_ckpt,
+        [{"path": peer_ckpt, "weight": 1.0, "staleness": 0.0}],
+        premerged,
+        outer_bin=outer_bin, outer_spec=spec,
+        step_add=0, tokens_add=0, round_id=0,
+    )
+    if not pre["accepted"]:
+        check(False, f"peer-sync: precompute merge failed {pre['reasons']}")
+        return
+
+    fake_bin = work / "fake_eval.py"
+    fake_bin.write_text(FAKE_EVAL, encoding="utf-8")
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    val = work / "val.txt"
+    val.write_text("the quick brown fox jumps over the lazy dog\n" * 32,
+                   encoding="utf-8")
+    val_record = {
+        "name": "val",
+        "sha256": sha256_file(val),
+        "bytes": val.stat().st_size,
+    }
+    bpc_map = {
+        sha256_file(local_ckpt): {"bpc": 2.5, "domains": {"val": 2.5}},
+        sha256_file(peer_ckpt): {"bpc": 2.0, "domains": {"val": 2.0}},
+        pre["merged_sha256"]: {"bpc": 1.8, "domains": {"val": 1.8}},
+    }
+    env_map = work / "fake_eval_map.json"
+    env_map.write_text(json.dumps(bpc_map), encoding="utf-8")
+
+    transport = work / "transport"
+    shared_base = "a" * 64
+    write_manifest(transport, "grokbot", peer_ckpt, val_record,
+                   base_sha=shared_base)
+    (transport / "val").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(val, transport / f"val/{val_record['sha256']}.txt")
+
+    local_dir = work / "local"
+    local_dir.mkdir()
+    shutil.copy2(local_ckpt, local_dir / "wubu.best.wubu")
+    (local_dir / "peer_sync_state.json").write_text(json.dumps({
+        "base_sha256": shared_base,
+        "lineage": [shared_base, sha256_file(local_ckpt)],
+    }), encoding="utf-8")
+
+    proc = run_peer_sync(transport, "hermes", local_dir, val, fake_bin,
+                         env_map, outer_bin)
+    check(proc.returncode == 0,
+          f"peer-sync: exits 0 ({proc.stderr[-200:]})")
+    adopt = local_dir / "peer_adopt.wubu"
+    check(adopt.is_file(),
+          "peer-sync: adopts the shape-agnostic merged checkpoint")
+    if adopt.is_file():
+        check(sha256_file(adopt) == pre["merged_sha256"],
+              "peer-sync: adopted bytes match the wrapper output")
+    result = json.loads((local_dir / "peer_sync_result.json").read_text())
+    check(result.get("adopted") and result["adopted"].get("mode") == "merge",
+          "peer-sync: result records merge adoption")
+    attempt = next((a for a in result.get("attempts") or []
+                    if a.get("peer") == "grokbot"), {})
+    check(attempt.get("merge_mode") == "resampled",
+          "peer-sync: attempt records resampled merge mode")
+    check(attempt.get("status") == "accepted",
+          "peer-sync: shape-agnostic candidate is accepted only via merge")
+
+
+def test_cli_flags() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(PEER_SCRIPT), "sync", "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    help_text = proc.stdout
+    check(proc.returncode == 0, "cli: peer-sync --help exits 0")
+    for flag in ("--repo", "--node", "--ckpt-dir", "--bin", "--val"):
+        check(flag in help_text, f"cli: existing flag {flag} preserved")
+
+
+def main() -> int:
+    binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (REPO_ROOT / "wubu_fast")
+    outer_bin = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2
+                 else (REPO_ROOT / "wubu_aether_outer"))
+    if not binary.is_file():
+        print(f"missing binary: {binary}")
+        return 2
+    if not outer_bin.is_file():
+        print(f"missing outer binary: {outer_bin}")
+        return 2
+    work = Path(tempfile.mkdtemp(prefix="wubu_universal_merge_test_"))
+    try:
+        base = make_checkpoint(binary, work, "base", d_model=32, steps=1)
+        wide = make_checkpoint(binary, work, "wide", d_model=48, steps=3)
+        deep = make_checkpoint(binary, work, "deep", d_model=32, n_layers=3, steps=1)
+        local_ckpt = make_checkpoint(binary, work, "local", d_model=32, steps=2)
+        peer_ckpt = make_checkpoint(binary, work, "peer", d_model=48, steps=4)
+
+        test_outer_boundary(outer_bin, base, wide, work)
+        test_wrapper(outer_bin, base, wide, deep, work)
+        test_peer_sync_integration(binary, outer_bin, local_ckpt, peer_ckpt, work)
+        test_cli_flags()
+
+        print(f"\n{PASSED} passed, {FAILED} failed")
+        return 0 if FAILED == 0 else 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
