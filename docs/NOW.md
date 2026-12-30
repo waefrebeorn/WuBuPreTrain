@@ -87,15 +87,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on ca67fa0; val BPC 1.8881; fineweb 2.2555
+- training on 4557bec; val BPC 1.9426; fineweb 2.3575
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
 - Tighten live-feature CUDA parity
 - Fix failing gate AF
-- Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
-- Fix review findings: Stop continued training from degrading the checkpoint
+- Speed up CUDA training of the real checkpoint (editing README.md, docs/GPU_KERNEL_PARITY.md, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h)
+- Fix review findings: Stop continued training from degrading the checkpoint (editing scripts/wubu_hive_lr_sweep.py)
 - Make long context usable in the real model (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 - Make 256K-token output usable (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 

@@ -736,3 +736,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: Gate F2 san: fixed token-buffer T+1 contract in test_huginn and test_wubu_distill_threadsafe (ASan stack/global overflow).
 
 - 2026-12-30: folded into main: swarm-l146-audit-F2-1798628129, swarm-l162-hive-quality-fix.
+
+- 2026-12-30: folded into main: swarm-l160-audit-AF-budget.
