@@ -29,6 +29,14 @@
 #include <string.h>
 #include <unistd.h>
 
+#define CHECK(cond, msg)                                                       \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "[FAIL] %s\n", msg);                               \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
 static uint8_t *make_anchors(size_t n)
 {
     uint8_t *b = (uint8_t *)malloc(n);
@@ -429,10 +437,8 @@ int main(void)
     }
     printf("[Gate FA] isometry_bn2_err=%.3e isometry_conf_err=%.3e "
            "isometry_dist_err=%.3e isometry_scale_err=%.3e\n", eb, ec, ed, es);
-    if (eb >= 1e-9 || ec >= 1e-9 || ed >= 1e-9 || es >= 1e-9) {
-        fprintf(stderr, "[FAIL] isometry invariants exceeded tolerance\n");
-        failures++;
-    }
+    CHECK(eb < 1e-9 && ec < 1e-9 && ed < 1e-9 && es < 1e-9,
+          "isometry invariants exceeded tolerance");
 
     double ge = 0.0;
     if (wubu_nest_gradient_check(&ge) != 0) {
@@ -440,31 +446,14 @@ int main(void)
         return 1;
     }
     printf("[Gate FA] gradient_max_abs_err=%.3e\n", ge);
-    if (ge >= 1e-5) {
-        fprintf(stderr, "[FAIL] gradient check exceeded tolerance\n");
-        failures++;
-    }
+    CHECK(ge < 1e-5, "gradient check exceeded tolerance");
 
-    if (test_width_transitions() != 0) {
-        fprintf(stderr, "[FAIL] width transition isometry failed\n");
-        failures++;
-    }
-    if (test_geodesic_cka_properties() != 0) {
-        fprintf(stderr, "[FAIL] geodesic CKA properties failed\n");
-        failures++;
-    }
-    if (test_anchor_row_stride() != 0) {
-        fprintf(stderr, "[FAIL] anchor row stride regression failed\n");
-        failures++;
-    }
-    if (test_ndonnor_fusion_complete() != 0) {
-        fprintf(stderr, "[FAIL] N-donor fusion completeness failed\n");
-        failures++;
-    }
-    if (test_attention_head_mismatch_fails_closed() != 0) {
-        fprintf(stderr, "[FAIL] attention head-mismatch fail-closed failed\n");
-        failures++;
-    }
+    CHECK(test_width_transitions() == 0, "width transition isometry failed");
+    CHECK(test_geodesic_cka_properties() == 0, "geodesic CKA properties failed");
+    CHECK(test_anchor_row_stride() == 0, "anchor row stride regression failed");
+    CHECK(test_ndonnor_fusion_complete() == 0, "N-donor fusion completeness failed");
+    CHECK(test_attention_head_mismatch_fails_closed() == 0,
+          "attention head-mismatch fail-closed failed");
 
     /* Tiny end-to-end merge: tiny receiver, tiny donor. */
     WuBuConfig tcfg = wubu_preset(WUBU_SCALE_TINY);
