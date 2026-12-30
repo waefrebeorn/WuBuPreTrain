@@ -56,6 +56,16 @@ family), the same audit reports **50 / 50** wired (per-binary: `wubu_fast`
 45/50, `wubuos` 26/50, `wubu_pretrain` 9/50, `wubu_wizard_train` 17/50;
 union = 50/50, 0 unwired).
 
+Current tree (Gate AS repair): `src/wubu_gpu_train_loop.c` declared its four
+entry points (`wubu_gpu_train_buffer`, `wubu_gpu_train_stream`,
+`wubu_gpu_set_training_requested`, `wubu_gpu_training_requested`) only in the
+shared `src/wubu_gpu_backend.h`, so the plumber's per-module export scan saw no
+exports and reported it unwired. Those declarations now live in
+`src/wubu_gpu_train_loop.h` (included by the module and re-exported from
+`src/wubu_gpu_backend.h`), so the call graph from `wubu_main.c` /
+`wubu_model.c` reaches the module. Audit reports **146 / 146** wired with 0 CLI
+flag problems; `make -j2 wubu-fast` and `./scripts/check_all_headers.sh` pass.
+
 Modules wired in this pass (all now reachable from a real CLI switch with real
 runtime execution):
 
