@@ -15,6 +15,11 @@ or process-level mediation. It is the check/use gate those layers call before
 applying a path-scoped effect, and it records a deterministic decision trace
 that can be consumed later as a wizard-training signal.
 
+For effects that can run on a read-only descriptor, `apply_fd` hands the
+effect the descriptor opened during revalidation, so the post-check path is
+never reopened. The older path-only `apply` callback remains for callers that
+must reopen by path; it keeps the final path-based window documented below.
+
 ## Catalog mapping
 
 | Requirement | Where |
@@ -22,8 +27,10 @@ that can be consumed later as a wizard-training signal.
 | Bind an allowed path to the inode and digest observed at check time | `wubu_os_path_revalidate_bind`, `WuBuOSPathLease` |
 | Revalidate at use time and reject replaced inode, swapped symlink, changed bytes | `wubu_os_path_revalidate_use`, `classify_change` |
 | Do not apply the effect when revalidation fails | `wubu_os_path_revalidate_apply` |
+| Apply the effect on the verified, pinned descriptor (no path reopen) | `wubu_os_path_revalidate_apply_fd`, `WuBuOSPathEffectFdFn` |
 | Deterministic decision trace usable for wizard training | `WuBuOSPathRevalidateDecision` ring + optional NDJSON journal |
 | Contract suite: zero acceptances on inode/symlink/bytes swaps | `tests/test_wubu_os_path_revalidate.c` |
+| Descriptor-pinned contract suite | `tests/test_wubu_os_path_revalidate_fd.c` |
 | Numeric gate and docs | `scripts/wubu_os_path_revalidate_gate.py`, this document |
 
 ## Research basis
@@ -60,6 +67,19 @@ symlink replacement between check and use:
     protections are missing, that file protections sit in individual tools
     rather than in a mediated process, and that a concurrent change can be
     overwritten.
+- **TOCTOU — time-of-check vs time-of-use races** —
+  <https://cmagic.dev/lessons/toctou-races>
+  - States that a filename is a label and a file descriptor is the identity
+    once opened: "the attacker can rename or replace the path all they like —
+    your descriptor keeps pointing at the object you opened."
+- **POS35-C. Avoid race conditions while checking for the existence of a
+  symbolic link** — <https://wiki.sei.cmu.edu/confluence/x/0tUxBQ>
+  - Certifies the `lstat`/`open`/`fstat` pattern and requires comparing
+    `st_dev` and `st_ino` so a substituted file is detected before use.
+- **Safe Path Handling: Why Secure Filesystem Operations Are Harder Than You
+  Think** — <https://snyk.io/articles/safe-path-handling>
+  - Recommends opening the final file descriptor and using the `f*` syscall
+    family for all subsequent operations so the path is never re-resolved.
 
 Techniques kept because they compound into wizard training and `wubuos`:
 
@@ -70,6 +90,9 @@ Techniques kept because they compound into wizard training and `wubuos`:
   symlink target and the bound inode before hashing.
 - Fail closed on every difference and expose an `apply` callback that is only
   invoked after a matching revalidation.
+- Retain the descriptor opened during revalidation and pass it to the effect
+  (`wubu_os_path_revalidate_apply_fd`) so a path swap after the check cannot
+  redirect the effect; the effect operates on `fstat`/`read` of that inode.
 - Record every bind and revalidation decision (including `exp_*`/`obs_*`
   inode, size and digest) in an ordered, chained trace for later training.
 
@@ -128,6 +151,28 @@ the binding and a replay is denied with `LEASE_CONSUMED`.
 the caller's effect callback only on an allow decision. Every denied
 revalidation increments `effects_suppressed` and the callback is never called.
 
+### Descriptor-pinned effect apply (`apply_fd`)
+
+`wubu_os_path_revalidate_apply_fd` closes the post-revalidation path window
+for read- and metadata-effects. The shared revalidation core keeps the
+descriptor it opened (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`) instead of closing
+it after hashing, rewinds it to offset 0, and calls the effect with
+`(lease, fd, user)` only on an allow decision:
+
+```c
+static int effect(const WuBuOSPathLease *lease, int fd, void *user) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (uint64_t)st.st_ino != lease->ino) return 1;
+    return consume_fd(fd, user);
+}
+```
+
+Because the descriptor is pinned to the inode that was validated, a rename or
+symlink swap at the path after the check cannot redirect the effect. On any
+denial the callback is not called and the descriptor is closed; on an allow
+the engine closes it after the callback returns (the callback must not close
+it). The same decision/trace record and single-use consumption apply.
+
 ### Decision trace and journal
 
 Every bind, bind failure and revalidation appends a
@@ -165,15 +210,33 @@ contract suite `./test_wubu_os_path_revalidate --gate`.
 | `trace_digest` | non-zero (inode dependent) | non-zero |
 | Suite wall time | ~0.008–0.016 s | — |
 
+Descriptor-pinned suite `./test_wubu_os_path_revalidate_fd`:
+
+| Metric | Measured | Bar |
+| --- | --- | --- |
+| `cases_passed / cases_total` | **33 / 33 (100.0%)** | 100% |
+| `applied_on_mismatch` | **0** (inode swap, byte swap, symlink swap) | == 0 |
+| `path_swap_redirect_count` | **0** (path swapped inside the effect callback) | == 0 |
+| `fd_leak_count` | **0** (16 denied probes, `/proc/self/fd` delta) | == 0 |
+| `benign_apply_fd_allow_count` | **1** | >= 1 |
+| `pinned_fd_content_matches` | **1** (fd still read the bound bytes after swap) | >= 1 |
+
+Before/after for this improvement: the legacy contract suite was 65/65 with
+`effect_applied_on_mismatch = 0` before and after (unchanged behavior); the
+new descriptor-pinned suite adds 33 checks and quantifies the previously
+unmeasured post-check path-swap window at `path_swap_redirect_count = 0`.
+
 Verification run in this worktree:
 
-- `make -j4 all && make -j4 fast` — clean (0 warnings under `-Werror`).
-- `make -j4 test_wubu_os_path_revalidate` — 65/65 contract cases, all bars met.
-- `make -j4 test_wubu_os_path_revalidate_san` — ASan + UBSan + LSan clean
+- `make -j2 all && make -j2 fast` — clean (0 warnings under `-Werror`).
+- `make -j2 test_wubu_os_path_revalidate` — 65/65 contract cases, all bars met.
+- `make -j2 test_wubu_os_path_revalidate_fd` — 33/33 cases, 0 mismatches,
+  0 path-swap redirects, 0 descriptor leaks.
+- `make -j2 test_wubu_os_path_revalidate_san` — ASan + UBSan + LSan clean
   (0 leaks, 0 UB), 65/65 cases.
 - `./scripts/check_all_headers.sh --json` — `ok: true`, 56/56 public headers
   compile standalone and together.
-- `make -j4 eval-wubuos-path-revalidate` — gate PASS
+- `make -j2 eval-wubuos-path-revalidate` — gate PASS
   (`obj/gate/wubuos_path_revalidate_gate.json`).
 - `python3 scripts/wubu_os_path_revalidate_gate.py --self-test` — 24 planted
   failures rejected.
@@ -196,8 +259,12 @@ To wire it into the live `wubuos` CLI on the merge train:
    `wubu_os_path_revalidate_bind(engine, path, &lease)` and carry `lease.lease_id`
    with the tool request.
 2. Immediately before applying the path-scoped effect, call
-   `wubu_os_path_revalidate_apply(engine, lease.lease_id, effect, user, &decision)`.
-   The effect callback is not invoked on a denial.
+   `wubu_os_path_revalidate_apply(engine, lease.lease_id, effect, user, &decision)`
+   or, when the effect can run on a read-only descriptor,
+   `wubu_os_path_revalidate_apply_fd(engine, lease.lease_id, effect_fd, user, &decision)`.
+   The effect callback is not invoked on a denial. Prefer `apply_fd`: it
+   operates on the exact inode that was validated, so the final path is never
+   reopened.
 3. Append the `WuBuOSPathRevalidateDecision` to the same wizard-training stream
    used by the step-permission and resume-provenance traces.
 4. Provide a small dedicated CLI hook for the merge train rather than editing
@@ -205,13 +272,18 @@ To wire it into the live `wubuos` CLI on the merge train:
 
 ## Honest caveats
 
-- **Userspace gate, not kernel mediation.** Revalidation and effect application
-  are two steps. An attacker who can mutate the directory tree during the
-  window after revalidation and before the effect can still race the effect if
-  the effect reopens by path. For an airtight write, the merge-train caller
-  should perform the effect on a descriptor opened with `O_NOFOLLOW` (or
-  `openat2` resolution flags) for the bound resolved path. The probe tests
-  cover the documented check/use window, not a kernel-grade race attacker.
+- **Userspace gate, not kernel mediation.** Revalidation and effect
+  application are two steps, but `wubu_os_path_revalidate_apply_fd` passes the
+  effect the descriptor opened during revalidation, so the effect does not
+  re-resolve the path and a post-check swap cannot redirect it. The path-only
+  `apply` callback still has that window and should not be used when a
+  descriptor-based effect is possible. The descriptor handed to `apply_fd` is
+  `O_RDONLY`, so write effects still need a writable descriptor opened at
+  check time (not provided by this module), and neither path closes a race
+  inside the kernel between `open` and `fstat`.
+- **Descriptor offset is reset.** `apply_fd` rewinds the descriptor to offset
+  0 before invoking the effect (after hashing); a callback that needs
+  positional I/O should use `pread`/`pwrite` or seek explicitly.
 - **Regular files only.** Directories, devices and special files are rejected
   (`NOT_REGULAR`); digesting arbitrary special files is outside this lane.
 - **`realpath` on the host.** Resolution follows the host's mount namespace

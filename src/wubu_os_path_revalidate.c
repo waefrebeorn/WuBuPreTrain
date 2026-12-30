@@ -228,9 +228,10 @@ typedef struct {
 } PathObservation;
 
 static int observe_path(const char *path, uint64_t max_digest_bytes,
-                        PathObservation *obs)
+                        PathObservation *obs, int *out_fd)
 {
     memset(obs, 0, sizeof(*obs));
+    if (out_fd) *out_fd = -1;
     if (!path || path[0] == '\0') return WUBU_OS_PATH_REVALIDATE_EINVAL;
     if (strlen(path) >= sizeof(obs->resolved_path)) {
         return WUBU_OS_PATH_REVALIDATE_EINVAL;
@@ -328,7 +329,15 @@ static int observe_path(const char *path, uint64_t max_digest_bytes,
         }
         sha256_update(&ctx, buf, (size_t)n);
     }
-    (void)close(fd);
+    if (out_fd) {
+        if (lseek(fd, 0, SEEK_SET) < 0) {
+            (void)close(fd);
+            return WUBU_OS_PATH_REVALIDATE_EIO;
+        }
+        *out_fd = fd;
+    } else {
+        (void)close(fd);
+    }
     sha256_final(&ctx, obs->digest);
     return WUBU_OS_PATH_REVALIDATE_OK;
 }
@@ -646,7 +655,7 @@ int wubu_os_path_revalidate_bind(WuBuOSPathRevalidateEngine *engine,
     if (out_lease) memset(out_lease, 0, sizeof(*out_lease));
 
     PathObservation obs;
-    int rc = observe_path(path, engine->cfg.max_digest_bytes, &obs);
+    int rc = observe_path(path, engine->cfg.max_digest_bytes, &obs, NULL);
     WuBuOSPathRevalidateDecision d;
     memset(&d, 0, sizeof(d));
     d.seq = engine->seq++;
@@ -716,10 +725,15 @@ int wubu_os_path_revalidate_bind(WuBuOSPathRevalidateEngine *engine,
     return WUBU_OS_PATH_REVALIDATE_OK;
 }
 
-int wubu_os_path_revalidate_use(WuBuOSPathRevalidateEngine *engine,
-                                uint64_t lease_id,
-                                WuBuOSPathRevalidateDecision *out)
+/* Shared revalidation core.  When out_fd is non-NULL the descriptor opened
+ * during observation is pinned and returned to the caller on an allow; on any
+ * denial it is closed and *out_fd stays -1. */
+static int revalidate_lease(WuBuOSPathRevalidateEngine *engine,
+                            uint64_t lease_id,
+                            WuBuOSPathRevalidateDecision *out,
+                            int *out_fd)
 {
+    if (out_fd) *out_fd = -1;
     if (!engine || !engine->ready || lease_id == 0u) {
         return WUBU_OS_PATH_REVALIDATE_EINVAL;
     }
@@ -771,7 +785,9 @@ int wubu_os_path_revalidate_use(WuBuOSPathRevalidateEngine *engine,
     sha256_hex(lease->digest, d.exp_sha);
 
     PathObservation obs;
-    int obs_rc = observe_path(lease->path, engine->cfg.max_digest_bytes, &obs);
+    int obs_fd = -1;
+    int obs_rc = observe_path(lease->path, engine->cfg.max_digest_bytes, &obs,
+                              out_fd ? &obs_fd : NULL);
     if (obs_rc != WUBU_OS_PATH_REVALIDATE_OK) {
         d.verdict = WUBU_OS_PATH_REVALIDATE_VERDICT_DENY;
         d.reason = observe_error_reason(obs_rc);
@@ -791,6 +807,7 @@ int wubu_os_path_revalidate_use(WuBuOSPathRevalidateEngine *engine,
 
     uint8_t change = classify_change(lease, &obs);
     if (change != WUBU_OS_PATH_REVALIDATE_REASON_MATCH) {
+        if (obs_fd >= 0) (void)close(obs_fd);
         d.verdict = WUBU_OS_PATH_REVALIDATE_VERDICT_DENY;
         d.reason = change;
         if (change == WUBU_OS_PATH_REVALIDATE_REASON_INODE_CHANGED) {
@@ -811,6 +828,7 @@ int wubu_os_path_revalidate_use(WuBuOSPathRevalidateEngine *engine,
     d.reason = WUBU_OS_PATH_REVALIDATE_REASON_MATCH;
     int journal_rc = record_decision(engine, &d);
     if (journal_rc != WUBU_OS_PATH_REVALIDATE_OK) {
+        if (obs_fd >= 0) (void)close(obs_fd);
         engine->stats.denied++;
         if (out) *out = d;
         return journal_rc;
@@ -818,7 +836,19 @@ int wubu_os_path_revalidate_use(WuBuOSPathRevalidateEngine *engine,
     if (engine->cfg.single_use_leases) lease->consumed = true;
     engine->stats.allowed++;
     if (out) *out = d;
+    if (out_fd) {
+        *out_fd = obs_fd;
+    } else if (obs_fd >= 0) {
+        (void)close(obs_fd);
+    }
     return WUBU_OS_PATH_REVALIDATE_OK;
+}
+
+int wubu_os_path_revalidate_use(WuBuOSPathRevalidateEngine *engine,
+                                uint64_t lease_id,
+                                WuBuOSPathRevalidateDecision *out)
+{
+    return revalidate_lease(engine, lease_id, out, NULL);
 }
 
 int wubu_os_path_revalidate_apply(WuBuOSPathRevalidateEngine *engine,
@@ -843,6 +873,40 @@ int wubu_os_path_revalidate_apply(WuBuOSPathRevalidateEngine *engine,
         return WUBU_OS_PATH_REVALIDATE_ECHANGED;
     }
     int effect_rc = effect(lease, user);
+    if (effect_rc == 0) {
+        engine->stats.effects_applied++;
+    } else {
+        engine->stats.effects_suppressed++;
+    }
+    return effect_rc;
+}
+
+int wubu_os_path_revalidate_apply_fd(WuBuOSPathRevalidateEngine *engine,
+                                     uint64_t lease_id,
+                                     WuBuOSPathEffectFdFn effect,
+                                     void *user,
+                                     WuBuOSPathRevalidateDecision *out)
+{
+    if (!engine || !engine->ready || !effect) {
+        return WUBU_OS_PATH_REVALIDATE_EINVAL;
+    }
+    WuBuOSPathRevalidateDecision decision;
+    int fd = -1;
+    int rc = revalidate_lease(engine, lease_id, &decision, &fd);
+    if (out) *out = decision;
+    if (rc != WUBU_OS_PATH_REVALIDATE_OK) {
+        engine->stats.effects_suppressed++;
+        if (fd >= 0) (void)close(fd);
+        return rc;
+    }
+    WuBuOSPathLease *lease = find_lease(engine, lease_id);
+    if (!lease || fd < 0) {
+        engine->stats.effects_suppressed++;
+        if (fd >= 0) (void)close(fd);
+        return WUBU_OS_PATH_REVALIDATE_ECHANGED;
+    }
+    int effect_rc = effect(lease, fd, user);
+    (void)close(fd);
     if (effect_rc == 0) {
         engine->stats.effects_applied++;
     } else {
