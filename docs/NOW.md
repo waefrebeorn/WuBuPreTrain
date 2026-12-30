@@ -8,7 +8,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## Goals
 - G1 Real model quality: Live wubu_fast scorecard above chance at p<0.05 and lower per-domain val BPC; clear D10/D11/D12 and NIAH.
-- G2 GPU cluster that survives outages: Train concurrently on the owner's Kaggle and Colab accounts at $0, with complete resumable saves, no idle GPU time, and CPU fallback. No China-only providers.
+- G2 GPU cluster that survives outages: One WuBu hive: the RTX 5050 laptop is the primary trainer, Kaggle and Colab add capacity at $0, and models of any size merge by nesting shells. Complete resumable saves, no idle GPU time. No China-only providers.
 - G3 Efficiency: Only Pareto wins over the baseline at matched tokens, params and seed count. Prefer cheap fixed feature maps and packed tables (wubu_ball_linsep) where they hold accuracy.
 - G4 Diversified training: Test Arms 2, 5, 6, 7 and 8 of docs/TRAINING_DIVERSIFICATION_DESIGN.md against matched controls. Absorb training discourse per docs/TRAINING_DISCOURSE_ABSORPTION.md and use the wizard tools for absorption and pretraining.
 - G6 All modalities and memory: Text, image, video and audio in and out through one unified embedding space (Plato key, tokens-as-RGB credited to @summerAI_O, audio-as-image), plus WuBuMemory recall, each measured on real data.
@@ -32,33 +32,31 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] arm3-long-multiseed: taking Arm3 longer multi-seed synthetic/distillation after physics-split lane; seeds42-44 same-seed matched controls downstream256
 - Hermes status (issue #2, informational): [done] arm3-long-multiseed: Arm3 longer multi-seed negative: student_mixed BPC worse all seeds +0.142/+0.152/+0.093; downstream768 tie 281/768 exact baseline; not adopted
 - Cross-eval of checkpoints (same binary, 32768 tokens): Hermes 0.66M-param code model scores 1.807 on its own C-code val, 4.308 on grokbot val, 4.165 on fineweb. grokbot model scores 2.554 on Hermes val, 1.888 on its own, 2.256 on fineweb. Shapes differ, so weights cannot be swapped or merged directly.
+- Hermes status (issue #2, informational): [done] arm1-long-multiseed: Arm1 longer multi-seed negative: all5 curricula BPC worse baseline every seed steps-to-base not reached; downstream768 overlap baseline .344 vs best .350; not adopted
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
-- Checkpoints are not shared between the two machines yet.
+- The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 5ea5f91; val BPC 1.9143; fineweb 2.3012
+- updating to 9f04011; val BPC 1.926; fineweb 2.3344
 - CUDA: round 1 running on Kaggle
 
 ## In progress (Grok Bot swarm)
-- Reconcile auto-resolved merge conflicts (editing tests/test_gpu_cluster_providers.py)
-- Reconcile auto-resolved merge conflicts
-- Share checkpoints between Grok Bot and Hermes (editing Makefile, tools/gpu_cluster/transport.py)
-- Seed the GPU cluster from the live checkpoint (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_wubu_gpu_us_executor.py, tools/gpu_cluster/coordinator.py)
-- Fix failing gate L (editing README.md, docs/NOW.md, scripts/eval_scorecard.py)
-- Fix failing gate F1
-- Fix failing gate AL
+- Share checkpoints between Grok Bot and Hermes (editing Makefile, README.md, docs/NOW.md, scripts/build_wubu_gpu.sh, scripts/wubu_cuda_probe.sh)
+- Fix failing gate F1 (editing README.md, docs/WUBUOS.md, src/wubu_os.c)
+- Merge models of any size through the WuBu manifold
+- Make the laptop GPU the primary hive trainer
 
 ## Recent results
-- swarm_l103_async_config: GOAL G4 | OUTCOME negative | METRIC async_val_bpc_delta_vs_sync +0.1790 (async+EF +0.1408) (worker-reported)
-- swarm_l104_linsep_sphere_wire: GOAL G3 | OUTCOME neutral | METRIC ball_linsep_real_router_class_acc 0.729037(current_path) -> 0.430245(scorer_off_by_default) (worker-reported)
 - swarm_l107_sync_cluster_fix: GOAL G2 | OUTCOME win | METRIC sync_cluster_checks_failed 12 -> 0 (worker-reported)
 - swarm_l109_async_config_fix: GOAL G4 | OUTCOME neutral | METRIC async_bpc_delta +0.1790 -> +0.1790 (worker-reported)
 - swarm_l111_cuda_train: GOAL G2 | OUTCOME win | METRIC cuda_ondevice_train_path 0 -> 1 (worker-reported)
 - swarm_l112_us_free_gpu_fix: GOAL G2 | OUTCOME neutral | METRIC runtime_provider_consumers 0 -> 1 (worker-reported)
 - swarm_l108_seed7_fix: GOAL G4 | OUTCOME win | METRIC seed7_bpc_gain -0.0008304083 -> +0.0020673432 (worker-reported)
 - swarm_l113_sync_cluster_wire: GOAL G2 | OUTCOME infra | METRIC wired_concurrent_free_gpu_nodes 0 -> 2 (worker-reported)
+- swarm_l120_cluster_seed_live: GOAL G2 | OUTCOME win | METRIC wasted_startup_steps_per_restart 500 -> 0 (worker-reported)
+- swarm_l123_audit_AL_1798620470: GOAL G5 | OUTCOME win | METRIC gate_al_checks_passed 27 -> 28 (worker-reported)
 - swarm_l110_linsep_sphere_wire_fix: GOAL G3 | OUTCOME neutral | METRIC linsep_router_pareto_win 0 -> 0 (worker-reported)
 - swarm_l114_cuda_retest_1: GOAL G2 | OUTCOME infra | METRIC cuda_probe_undefined_symbols 1 -> 0 (worker-reported)

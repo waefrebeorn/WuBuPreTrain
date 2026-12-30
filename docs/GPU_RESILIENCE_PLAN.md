@@ -80,6 +80,18 @@ executor in `tools/gpu_full_send` (`KaggleBackend` / `ColabBackend` from
   token all guard the launch. Dry-run is the default (matching
   `orchestrator.py launch`); `--live` is required to allocate/stop sessions so
   a stray CLI invocation cannot burn free GPU quota.
+- **Resume knobs**: `--seed-ckpt PATH` seeds an empty store and is adopted
+  later only when its `wubu_fast` val BPC beats the cluster latest on the
+  same validation bytes/token count; `--export-ckpt PATH` atomically
+  temp+fsync+rename exports the latest accepted checkpoint; `--session-minutes
+  N` bounds each session by wall time (with `--max-seconds` sized from the
+  deadline so the trainer saves before it). The LR horizon is persisted in
+  `cluster/training.json` and passed as `--lr-horizon` on every resume so the
+  schedule never re-warms; `--scale` is derived from the checkpoint geometry.
+  Remote bootstrap forces `--gpu-backend "$BACKEND"` and fails closed unless
+  `[WuBu GPU TRAIN] backend=... on_device=yes` is logged; provider CLIs get
+  `/workspace/.venvs/wubu-gpu/bin` (or `$WUBU_GPU_VENV/bin`) on `PATH`, and
+  Kaggle dataset metadata now includes the required `licenses` entry.
 - **Stop file**: `STOP` under the state dir (or `--stop-file`) blocks every
   launch and asks live sessions to stop (Colab `STOP` marker; Kaggle stops at
   its pre-deadline bootstrap budget).
@@ -162,6 +174,7 @@ wiring does not claim it yet.
 ```bash
 python3 -m unittest tests.test_gpu_resilience -v          # 37 tests, deterministic FakeClock
 python3 -m unittest tests.test_gpu_cluster_tick_chaos -v  # 13 chaos/tick tests (Gate DC)
+python3 -m unittest tests.test_gpu_cluster_tick_flags -v  # seed/export/session/LR-horizon/scale flags
 python3 tools/gpu_cluster/coordinator.py tick --state-dir DIR   # dry-run reconcile
 make -j2 wubu-fast                                        # required build check
 ./scripts/check_all_headers.sh                            # header isolation gate

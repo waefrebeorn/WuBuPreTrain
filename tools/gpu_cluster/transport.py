@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -264,26 +265,12 @@ class HuggingFaceRepoTransport(Transport):
             if close:
                 close()
 
-    def put_bytes(self, key: str, data: bytes) -> None:
+    def _commit_entries(self, entries: list[dict[str, Any]]) -> None:
         token = self._token()
-        header = {
-            "key": "header",
-            "value": {"summary": f"wubu sync cluster: {key}", "description": ""},
-        }
-        body = [
-            json.dumps(header) + "\n",
-            json.dumps({
-                "key": "file",
-                "value": {
-                    "path": key,
-                    "encoding": "base64",
-                    "content": base64.b64encode(data).decode("ascii"),
-                },
-            }) + "\n",
-        ]
+        body = "".join(json.dumps(entry) + "\n" for entry in entries).encode("utf-8")
         request = urllib.request.Request(
             f"{self.endpoint}/api/models/{self.repo_id}/commit/{self.revision}",
-            data="".join(body).encode("utf-8"),
+            data=body,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/x-ndjson",
@@ -299,6 +286,155 @@ class HuggingFaceRepoTransport(Transport):
             raise TransportError(f"HF upload failed: HTTP {exc.code}") from None
         except urllib.error.URLError as exc:
             raise TransportError(f"HF upload failed: {exc.reason}") from None
+
+    def _preupload_mode(self, key: str, data: bytes) -> str | None:
+        """Ask the Hub whether ``key`` should be a git blob or an LFS object.
+
+        Returns ``"lfs"``/``"regular"`` or ``None`` when the preupload endpoint
+        is unavailable (older servers, mocks); callers then use the legacy
+        inline base64 commit.
+        """
+        payload = {
+            "files": [{
+                "path": key,
+                "sample": base64.b64encode(data[:256]).decode("ascii"),
+                "size": len(data),
+            }]
+        }
+        request = urllib.request.Request(
+            f"{self.endpoint}/api/models/{self.repo_id}/preupload/{self.revision}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self._token()}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            response = self._open(request)
+            try:
+                parsed = json.loads(response.read().decode("utf-8"))
+            finally:
+                close = getattr(response, "close", None)
+                if close:
+                    close()
+        except (urllib.error.HTTPError, urllib.error.URLError, ValueError):
+            return None
+        files = parsed.get("files") if isinstance(parsed, dict) else None
+        if not isinstance(files, list):
+            return None
+        for item in files:
+            if isinstance(item, dict) and item.get("path") == key:
+                mode = item.get("uploadMode")
+                return mode if mode in ("lfs", "regular") else None
+        return None
+
+    def _lfs_upload(self, key: str, data: bytes) -> None:
+        """Upload one object through the git-lfs batch protocol, then commit it."""
+        oid = hashlib.sha256(data).hexdigest()
+        size = len(data)
+        batch = {
+            "operation": "upload",
+            "transfers": ["basic"],
+            "objects": [{"oid": oid, "size": size}],
+            "hash_algo": "sha256",
+            "ref": {"name": self.revision},
+        }
+        lfs_headers = {
+            "Accept": "application/vnd.git-lfs+json",
+            "Content-Type": "application/vnd.git-lfs+json",
+            "Authorization": f"Bearer {self._token()}",
+        }
+        request = urllib.request.Request(
+            f"{self.endpoint}/{self.repo_id}.git/info/lfs/objects/batch",
+            data=json.dumps(batch).encode("utf-8"),
+            headers=lfs_headers,
+            method="POST",
+        )
+        try:
+            response = self._open(request)
+            try:
+                info = json.loads(response.read().decode("utf-8"))
+            finally:
+                close = getattr(response, "close", None)
+                if close:
+                    close()
+        except urllib.error.HTTPError as exc:
+            raise TransportError(f"HF LFS batch failed: HTTP {exc.code}") from None
+        except urllib.error.URLError as exc:
+            raise TransportError(f"HF LFS batch failed: {exc.reason}") from None
+        objects = info.get("objects") if isinstance(info, dict) else None
+        if not isinstance(objects, list) or not objects:
+            raise TransportError("HF LFS batch returned no objects")
+        obj = objects[0]
+        if not isinstance(obj, dict) or "error" in obj:
+            raise TransportError("HF LFS batch rejected the object")
+        actions = obj.get("actions") or {}
+        upload = actions.get("upload")
+        if isinstance(upload, dict) and upload.get("href"):
+            put_headers = dict(upload.get("header") or {})
+            put_headers.setdefault("Content-Type", "application/octet-stream")
+            put = urllib.request.Request(
+                str(upload["href"]), data=data, headers=put_headers, method="PUT")
+            try:
+                response = self._open(put)
+                close = getattr(response, "close", None)
+                if close:
+                    close()
+            except urllib.error.HTTPError as exc:
+                raise TransportError(f"HF LFS upload failed: HTTP {exc.code}") from None
+            except urllib.error.URLError as exc:
+                raise TransportError(f"HF LFS upload failed: {exc.reason}") from None
+            verify = actions.get("verify")
+            if isinstance(verify, dict) and verify.get("href"):
+                vreq = urllib.request.Request(
+                    str(verify["href"]),
+                    data=json.dumps({"oid": oid, "size": size}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {self._token()}",
+                    },
+                    method="POST",
+                )
+                try:
+                    response = self._open(vreq)
+                    close = getattr(response, "close", None)
+                    if close:
+                        close()
+                except urllib.error.HTTPError as exc:
+                    raise TransportError(f"HF LFS verify failed: HTTP {exc.code}") from None
+                except urllib.error.URLError as exc:
+                    raise TransportError(f"HF LFS verify failed: {exc.reason}") from None
+        self._commit_entries([
+            {
+                "key": "header",
+                "value": {"summary": f"wubu sync cluster: {key}", "description": ""},
+            },
+            {
+                "key": "lfsFile",
+                "value": {"path": key, "algo": "sha256", "oid": oid, "size": size},
+            },
+        ])
+
+    def put_bytes(self, key: str, data: bytes) -> None:
+        mode = self._preupload_mode(key, data)
+        if mode == "lfs":
+            self._lfs_upload(key, data)
+            return
+        self._commit_entries([
+            {
+                "key": "header",
+                "value": {"summary": f"wubu sync cluster: {key}", "description": ""},
+            },
+            {
+                "key": "file",
+                "value": {
+                    "path": key,
+                    "encoding": "base64",
+                    "content": base64.b64encode(data).decode("ascii"),
+                },
+            },
+        ])
 
     def exists(self, key: str) -> bool:
         try:

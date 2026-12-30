@@ -4865,7 +4865,9 @@ gate_AL() {
   local out="${dir}/anti_larp_gate.json"
   mkdir -p "$dir"
   reset_test_scratch
-  if ! make -j"$NPROC" test_anti_larp wubu_fast wubu_wizard_train >"$log" 2>&1; then
+  # Build every production entrypoint the wiring audit walks (wubu, wubu_pretrain,
+  # wubuos, wizard) so reachability never depends on artifacts from parallel gates.
+  if ! make -j"$NPROC" test_anti_larp wubu_fast wubu_pretrain_fast wubuos_fast wubu_wizard_train >"$log" 2>&1; then
     tail -n 20 "$log" >&2
     gate_fail AL "Gate AL: test_anti_larp / wubu_fast build failed" E_BUILD
     return

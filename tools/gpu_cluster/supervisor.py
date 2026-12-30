@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -34,6 +35,7 @@ if __package__ in (None, ""):
     from tools.gpu_full_send import bundle as bundle_mod
     from tools.gpu_full_send import checkpoint_bridge as bridge_mod
     from tools.gpu_full_send import us_gpu_executor as us_mod
+    from tools.gpu_cluster import ckpt as ckpt_mod
     from tools.gpu_resilience import (
         CheckpointManifest,
         CheckpointManager,
@@ -48,6 +50,7 @@ else:
     from tools.gpu_full_send import bundle as bundle_mod
     from tools.gpu_full_send import checkpoint_bridge as bridge_mod
     from tools.gpu_full_send import us_gpu_executor as us_mod
+    from . import ckpt as ckpt_mod
     from tools.gpu_resilience import (
         CheckpointManifest,
         CheckpointManager,
@@ -83,6 +86,38 @@ REQUIRED_CHECKPOINT_KEYS = (
 )
 COLAB_STOP_RELATIVE = "STOP"
 COLAB_PID_RELATIVE = "run/bootstrap.pid"
+
+# Mirrors the C presets in src/wubu_model.c so a resumed checkpoint picks the
+# exact same architecture without re-typing hyperparameters on each tick.
+SCALE_PRESETS: dict[str, dict[str, int]] = {
+    "tiny": {"n_layers": 2, "d_model": 64, "n_heads": 8, "d_ff": 128, "ctx_len": 64},
+    "base": {"n_layers": 4, "d_model": 128, "n_heads": 16, "d_ff": 256, "ctx_len": 128},
+    "cluster": {"n_layers": 8, "d_model": 256, "n_heads": 32, "d_ff": 512, "ctx_len": 256},
+    "thin16": {"n_layers": 16, "d_model": 96, "n_heads": 6, "d_ff": 256, "ctx_len": 64},
+}
+SCALE_GEOMETRY_KEYS = ("n_layers", "d_model", "d_ff", "n_heads", "ctx_len")
+
+
+def scale_from_geometry(geometry: Mapping[str, Any]) -> str | None:
+    """Return the scale preset whose geometry matches the checkpoint."""
+    if not geometry:
+        return None
+    present = []
+    for key in SCALE_GEOMETRY_KEYS:
+        if key in geometry and geometry[key] is not None:
+            try:
+                present.append((key, int(geometry[key])))
+            except (TypeError, ValueError):
+                continue
+    if not present:
+        return None
+    matches: list[str] = []
+    for name, preset in SCALE_PRESETS.items():
+        if all(preset[key] == value for key, value in present):
+            matches.append(name)
+    if len(matches) == 1:
+        return matches[0]
+    return None
 
 
 class SupervisorError(RuntimeError):
@@ -237,6 +272,8 @@ class FullSendSessionBackend:
         colab: Any | None = None,
         bundle_path: str | os.PathLike[str] | None = None,
         steps: int = 500,
+        lr_horizon: int = 0,
+        max_seconds: float = 0.0,
         batch: int = 16,
         workers: int = 4,
         scale: str = "base",
@@ -248,6 +285,8 @@ class FullSendSessionBackend:
         self.colab = colab if colab is not None else us_mod.ColabBackend(self.root)
         self.bundle_path = Path(bundle_path) if bundle_path else None
         self.steps = int(steps)
+        self.lr_horizon = int(lr_horizon)
+        self.max_seconds = float(max_seconds)
         self.batch = int(batch)
         self.workers = int(workers)
         self.scale = str(scale)
@@ -293,6 +332,10 @@ class FullSendSessionBackend:
             "--save",
             save_remote,
         ]
+        if self.lr_horizon > 0:
+            argv.extend(["--lr-horizon", str(self.lr_horizon)])
+        if self.max_seconds > 0.0:
+            argv.extend(["--max-seconds", str(int(self.max_seconds))])
         if resume_remote:
             argv.extend(["--resume", resume_remote])
         return argv
@@ -723,6 +766,9 @@ class ClusterSupervisor:
         config: ResilienceConfig | None = None,
         host_id: str | None = None,
         live: bool = False,
+        seed_ckpt: str | os.PathLike[str] | None = None,
+        export_ckpt: str | os.PathLike[str] | None = None,
+        session_minutes: float | None = None,
     ) -> None:
         self.root = Path(root)
         self.state_dir = Path(state_dir)
@@ -744,6 +790,18 @@ class ClusterSupervisor:
         self.run_id = run_id or "wubu-cluster"
         self.host_id = host_id or f"{os.uname().nodename}:{os.getpid()}"
         self.live = bool(live)
+        self.steps = int(steps)
+        self.scale = str(scale)
+        self.seed_ckpt = Path(seed_ckpt) if seed_ckpt else None
+        self.export_ckpt = Path(export_ckpt) if export_ckpt else None
+        self.session_minutes = (
+            float(session_minutes)
+            if session_minutes is not None and float(session_minutes) > 0.0
+            else None
+        )
+        self.training_state_path = self.cluster_dir / "training.json"
+        self._training_state = self._load_training_state()
+        self.last_scale: str | None = None
 
         self.backends = backends or FullSendSessionBackend(
             self.root,
@@ -826,6 +884,241 @@ class ClusterSupervisor:
             providers=providers,
             nodes=nodes,
         )
+
+    # -- training state / checkpoint helpers ----------------------------
+
+    def _load_training_state(self) -> dict[str, Any]:
+        if self.training_state_path.is_file():
+            try:
+                payload = json.loads(self.training_state_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    return payload
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def _save_training_state(self) -> None:
+        self.training_state_path.parent.mkdir(parents=True, exist_ok=True)
+        bridge_mod.atomic_write_json(self.training_state_path, self._training_state)
+
+    def _lr_horizon(self) -> int:
+        """Fixed LR schedule horizon persisted across sessions and resumes."""
+        horizon = int(self._training_state.get("lr_horizon") or 0)
+        if horizon <= 0:
+            horizon = max(1, int(self.steps))
+            self._training_state["lr_horizon"] = horizon
+            self._save_training_state()
+        return horizon
+
+    def _scale_for_bytes(self, checkpoint_bytes: bytes | None) -> str | None:
+        if not checkpoint_bytes:
+            return None
+        digest = hashlib.sha256(checkpoint_bytes).hexdigest()
+        cache = self._training_state.setdefault("scale_by_sha", {})
+        cached = cache.get(digest)
+        if isinstance(cached, str) and cached:
+            return cached
+        try:
+            with tempfile.TemporaryDirectory(prefix="wubu_scale_probe_") as tmp:
+                probe = Path(tmp) / "probe.wubu"
+                probe.write_bytes(checkpoint_bytes)
+                summary = ckpt_mod.summarize_checkpoint(probe)
+        except Exception:  # noqa: BLE001 - non-wubu fixture bytes keep configured scale
+            return None
+        scale = scale_from_geometry(summary.get("geometry") or {})
+        if scale is not None:
+            cache[digest] = scale
+            self._save_training_state()
+        return scale
+
+    def _configure_backend(
+        self,
+        *,
+        steps: int,
+        lr_horizon: int,
+        scale: str,
+        max_seconds: float,
+    ) -> None:
+        for attr, value in (
+            ("steps", int(steps)),
+            ("lr_horizon", int(lr_horizon)),
+            ("scale", str(scale)),
+            ("max_seconds", float(max_seconds)),
+        ):
+            try:
+                setattr(self.backends, attr, value)
+            except Exception:  # noqa: BLE001 - fake backends may be frozen
+                pass
+        self.last_scale = str(scale)
+
+    def _validation_path(self) -> Path | None:
+        for candidate in (
+            self.cluster_dir / "val.txt",
+            self.root / "data" / "wubu_val.txt",
+        ):
+            try:
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return candidate
+            except OSError:
+                continue
+        return None
+
+    def _export_latest(self) -> dict[str, Any] | None:
+        if self.export_ckpt is None:
+            return None
+        data = self.checkpoint_store.latest_weights_bytes()
+        if data is None:
+            return None
+        self.export_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.export_ckpt.with_name(
+            f".{self.export_ckpt.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        )
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.export_ckpt)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        return {
+            "path": str(self.export_ckpt),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data),
+        }
+
+    def _maybe_adopt_seed(self, now: float, result: TickResult) -> dict[str, Any] | None:
+        """Adopt --seed-ckpt when it beats the cluster latest on the same val set."""
+        if self.seed_ckpt is None:
+            return None
+        if not self.seed_ckpt.is_file():
+            return {"adopted": False, "reason": "seed_missing"}
+        latest = self.checkpoint_store.latest()
+        latest_bytes = self.checkpoint_store.latest_weights_bytes()
+        if latest is None or latest_bytes is None:
+            return {"adopted": False, "reason": "store_empty"}
+        try:
+            seed_bytes = self.seed_ckpt.read_bytes()
+        except OSError as exc:
+            return {"adopted": False, "reason": f"seed_unreadable:{type(exc).__name__}"}
+        if seed_bytes == latest_bytes:
+            return {"adopted": False, "reason": "already_latest"}
+        val_path = self._validation_path()
+        binary = self.root / "wubu_fast"
+        if val_path is None:
+            return {"adopted": False, "reason": "no_validation_data"}
+        if not binary.is_file():
+            return {"adopted": False, "reason": "no_binary"}
+        val_sha = hashlib.sha256(val_path.read_bytes()).hexdigest()
+        seed_sha = hashlib.sha256(seed_bytes).hexdigest()
+        latest_sha = hashlib.sha256(latest_bytes).hexdigest()
+        key = f"{seed_sha}:{latest_sha}:{val_sha}"
+        decisions = self._training_state.setdefault("seed_adoption", {})
+        previous = decisions.get(key)
+        if isinstance(previous, dict):
+            return previous
+        try:
+            from tools.gpu_cluster.coordinator import run_eval
+        except Exception as exc:  # noqa: BLE001
+            return {"adopted": False, "reason": f"eval_import_failed:{type(exc).__name__}"}
+        try:
+            with tempfile.TemporaryDirectory(prefix="wubu_adopt_eval_") as tmp:
+                seed_path = Path(tmp) / "seed.wubu"
+                latest_path = Path(tmp) / "latest.wubu"
+                seed_path.write_bytes(seed_bytes)
+                latest_path.write_bytes(latest_bytes)
+                seed_eval = run_eval(binary, seed_path, val_path)
+                latest_eval = run_eval(binary, latest_path, val_path)
+                seed_summary = ckpt_mod.summarize_checkpoint(seed_path)
+        except Exception as exc:  # noqa: BLE001 - evaluation must never kill the tick
+            return {"adopted": False, "reason": f"eval_failed:{type(exc).__name__}"}
+        seed_bpc = float(seed_eval.get("bpc", float("nan")))
+        latest_bpc = float(latest_eval.get("bpc", float("nan")))
+        decision: dict[str, Any] = {
+            "adopted": False,
+            "seed_sha256": seed_sha,
+            "latest_sha256": latest_sha,
+            "val_sha256": val_sha,
+            "seed_tokens": int(seed_eval.get("tokens", 0)),
+            "latest_tokens": int(latest_eval.get("tokens", 0)),
+            "seed_bpc": seed_bpc,
+            "latest_bpc": latest_bpc,
+            "at": float(now),
+        }
+        same_val = (
+            decision["seed_tokens"] > 0
+            and decision["seed_tokens"] == decision["latest_tokens"]
+            and math.isfinite(seed_bpc)
+            and math.isfinite(latest_bpc)
+        )
+        better = same_val and seed_bpc < latest_bpc - 1e-9
+        if not better:
+            decision["reason"] = "not_better" if same_val else "incomparable"
+            decisions[key] = decision
+            self._save_training_state()
+            return decision
+        state = {
+            "schema": SCHEMA_CHECKPOINT_STATE,
+            "weights_sha256": seed_sha,
+            "optimizer_state": True,
+            "rng_state": 0,
+            "step": int(seed_summary.get("step") or 0),
+            "data_offsets": {"seed": int(seed_summary.get("tokens_seen") or 0)},
+            "provider": "seed",
+            "shard": "seed",
+            "source": "seed_adoption",
+            "validation_bpc": seed_bpc,
+            "validation_sha256": val_sha,
+        }
+        try:
+            manifest = self.checkpoint_store.commit(
+                generation=max(self.coordinator.generation, latest.generation) + 1,
+                step=int(state["step"]),
+                token_offset=int(seed_summary.get("tokens_seen") or 0),
+                epoch=self.coordinator.epoch,
+                checkpoint_bytes=seed_bytes,
+                state=state,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001
+            decision["reason"] = f"commit_failed:{type(exc).__name__}"
+            decisions[key] = decision
+            self._save_training_state()
+            return decision
+        self.coordinator.generation = manifest.generation
+        self.coordinator.step = max(self.coordinator.step, int(state["step"]))
+        self.coordinator.token_offset = max(
+            self.coordinator.token_offset, int(seed_summary.get("tokens_seen") or 0)
+        )
+        exported = self._export_latest()
+        if exported is not None:
+            decision["export"] = exported
+        decision["adopted"] = True
+        decision["reason"] = "better_bpc"
+        decisions[key] = decision
+        self._save_training_state()
+        self._record_outcome(
+            "seed",
+            {
+                "outcome": "seed_adopted",
+                "seed_bpc": seed_bpc,
+                "latest_bpc": latest_bpc,
+                "at": now,
+            },
+        )
+        result.merges.append(
+            {
+                "provider": "seed",
+                "seed_sha256": seed_sha,
+                "adopted": True,
+                "generation": manifest.generation,
+            }
+        )
+        return decision
 
     # -- durable node state ---------------------------------------------
 
@@ -960,11 +1253,14 @@ class ClusterSupervisor:
                 return result.as_dict()
             result.leader = True
 
+            adoption = self._maybe_adopt_seed(when, result)
             for node in self.desired:
                 node_result = self._reconcile_node(node, when, result)
                 result.nodes.append(node_result)
             self.coordinator.persist(now=when)
             result.metrics = self._metrics()
+            if adoption is not None:
+                result.metrics["seed_adoption"] = adoption
             return result.as_dict()
         except Exception as exc:  # noqa: BLE001 - fail closed with a report
             result.ok = False
@@ -1269,6 +1565,7 @@ class ClusterSupervisor:
                 )
             except Exception:  # noqa: BLE001 - quorum bookkeeping is best effort
                 pass
+        exported = self._export_latest()
         self._record_outcome(
             node.provider,
             {
@@ -1285,6 +1582,7 @@ class ClusterSupervisor:
             "merge": merge,
             "generation": manifest.generation,
             "step": step,
+            **({"export": exported} if exported is not None else {}),
         }
 
     def _maybe_launch(
@@ -1320,6 +1618,47 @@ class ClusterSupervisor:
 
         attempt = self.next_attempt(node.provider)
         attempt_token = f"{node.provider}-{attempt}-{uuid.uuid4().hex[:8]}"
+        window = min(node.max_session_sec, remaining.gpu_seconds_left)
+        if self.session_minutes is not None:
+            window = min(window, self.session_minutes * 60.0)
+        window = max(0.0, float(window))
+        if self.session_minutes is not None:
+            margin = min(180.0, window * 0.1)
+            max_seconds = max(1.0, window - margin)
+        else:
+            max_seconds = 0.0
+        horizon = self._lr_horizon()
+        session_steps = max(1, horizon - int(self.coordinator.step))
+        resume_bytes = self.checkpoint_store.latest_weights_bytes()
+        if resume_bytes is None and self.seed_ckpt is not None and self.seed_ckpt.is_file():
+            try:
+                resume_bytes = self.seed_ckpt.read_bytes()
+            except OSError:
+                resume_bytes = None
+        derived_scale = self._scale_for_bytes(resume_bytes)
+        scale = derived_scale if derived_scale is not None else self.scale
+        if derived_scale is None and resume_bytes is not None:
+            # A real checkpoint must map to a known preset; refuse to launch a
+            # mismatched architecture and burn GPU quota on a fresh model.
+            try:
+                with tempfile.TemporaryDirectory(prefix="wubu_scale_check_") as tmp:
+                    probe = Path(tmp) / "probe.wubu"
+                    probe.write_bytes(resume_bytes)
+                    geometry = ckpt_mod.summarize_checkpoint(probe).get("geometry") or {}
+            except Exception:  # noqa: BLE001 - fixture bytes are not real checkpoints
+                geometry = {}
+            if geometry:
+                return {
+                    "launched": False,
+                    "reason": "unknown_checkpoint_geometry",
+                    "geometry": geometry,
+                }
+        self._configure_backend(
+            steps=session_steps,
+            lr_horizon=horizon,
+            scale=scale,
+            max_seconds=max_seconds,
+        )
         # Reserve before the network call so a concurrent tick can never
         # launch a second session for the same provider.
         reservation = SessionHandle(
@@ -1330,7 +1669,7 @@ class ClusterSupervisor:
             attempt=attempt,
             attempt_token=attempt_token,
             started_at=now,
-            deadline_epoch=now + min(node.max_session_sec, remaining.gpu_seconds_left),
+            deadline_epoch=now + window,
             account=node.account,
             status="launching",
             last_heartbeat=now,
@@ -1340,7 +1679,6 @@ class ClusterSupervisor:
         except Exception as exc:  # noqa: BLE001 - quota refused
             return {"launched": False, "reason": "quota_exhausted", "detail": str(exc)}
         self.save_handle(reservation)
-        resume_bytes = self.checkpoint_store.latest_weights_bytes()
         try:
             launched = self.backends.launch(
                 node,
@@ -1451,6 +1789,9 @@ def run_tick(
     backends: Any | None = None,
     clock: Any | None = None,
     live: bool = False,
+    seed_ckpt: str | os.PathLike[str] | None = None,
+    export_ckpt: str | os.PathLike[str] | None = None,
+    session_minutes: float | None = None,
 ) -> dict[str, Any]:
     supervisor = ClusterSupervisor(
         root,
@@ -1466,5 +1807,8 @@ def run_tick(
         seed=seed,
         bundle_path=bundle_path,
         live=live,
+        seed_ckpt=seed_ckpt,
+        export_ckpt=export_ckpt,
+        session_minutes=session_minutes,
     )
     return supervisor.tick()
