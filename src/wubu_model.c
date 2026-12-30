@@ -12,6 +12,7 @@
 #include "wubu_ball_ssm.h"
 #include "wubu_riemann_opt.h"
 #include "wubu_mp2s.h"
+#include "wubu_loxorel.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -240,7 +241,9 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->z_loss) && isfinite(cfg->rope_base) && isfinite(cfg->ctx_scale) &&
            isfinite(cfg->logit_softcap) && isfinite(cfg->gyro_norm_clip) &&
            isfinite(cfg->loop_curv_exp) && isfinite(cfg->conf_readout_exp) &&
-           isfinite(cfg->curv_init_frac);
+           isfinite(cfg->curv_init_frac) && isfinite(cfg->loxorel_eps) &&
+           isfinite(cfg->loxorel_gamma) && isfinite(cfg->loxorel_eta) &&
+           isfinite(cfg->loxorel_omega) && isfinite(cfg->loxorel_beta);
 }
 
 static bool wubu_model_params_finite(const WuBuModel *m)
@@ -2257,6 +2260,12 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.muon_curv = 0.0f;
     c.mp2s = 0u;
     c.mp2s_crms = 0.45f;
+    c.loxorel = 0u;
+    c.loxorel_eps = 1e-3f;
+    c.loxorel_gamma = 0.1f;
+    c.loxorel_eta = 0.0f;
+    c.loxorel_omega = 1.0f;
+    c.loxorel_beta = 1.0f;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -2662,6 +2671,29 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     } else {
         m->cfg.mla_rope_dim = 0u;
     }
+    if (m->cfg.loxorel != 0u) {
+        const uint32_t lh = m->cfg.n_heads;
+        const uint32_t ldh = m->cfg.d_model / lh;
+        if (ldh < 2u || (ldh & 1u) != 0u) return -1;
+        const size_t lm = (size_t)lh * (ldh / 2u);
+        m->loxo_gamma = (double *)calloc(lh, sizeof(double));
+        m->loxo_eta   = (double *)calloc(lm, sizeof(double));
+        m->loxo_omega = (double *)calloc(lm, sizeof(double));
+        if (!m->loxo_gamma || !m->loxo_eta || !m->loxo_omega) {
+            free(m->loxo_gamma); free(m->loxo_eta); free(m->loxo_omega);
+            m->loxo_gamma = m->loxo_eta = m->loxo_omega = NULL;
+            return -1;
+        }
+        if (wubu_loxorel_params_from_rope(lh, ldh,
+                (m->cfg.rope_base > 1.0f) ? (double)m->cfg.rope_base : 10000.0,
+                (double)m->cfg.loxorel_gamma, (double)m->cfg.loxorel_eta,
+                (double)m->cfg.loxorel_omega,
+                m->loxo_gamma, m->loxo_eta, m->loxo_omega) != 0) {
+            free(m->loxo_gamma); free(m->loxo_eta); free(m->loxo_omega);
+            m->loxo_gamma = m->loxo_eta = m->loxo_omega = NULL;
+            return -1;
+        }
+    }
     compute_layout(m);
     m->best_val_bpc = 1e9;
     m->last_train_loss = 0.0;
@@ -3010,6 +3042,9 @@ void wubu_free(WuBuModel *m)
         wubu_mp2s_state_destroy((WuBuMp2sState *)m->mp2s_ctx);
         m->mp2s_ctx = NULL;
     }
+    free(m->loxo_gamma);
+    free(m->loxo_eta);
+    free(m->loxo_omega);
     wubu_model_distill_detach(m);
     memset(m, 0, sizeof(*m));
 }
@@ -5130,6 +5165,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (rscale_on) act_floats += 2u * S * TDb + TDb;
     if (ploc_on)   act_floats += 4u * TD;
     if (ssm_on)    act_floats += S * TDb;
+    if (m->cfg.loxorel != 0u) act_floats += S * TDb + TDb;
     if (act_floats < 16u) act_floats = 16u;
 
     float *buf = NULL;
@@ -5175,6 +5211,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     float *dt1_bk  = buf + pos; pos += TDb;
     float *dt2_bk  = buf + pos; pos += TDb;
     float *dt3_bk  = buf + pos; pos += TDb;
+    float *u_raw_all = NULL;
+    float *loxo_tmp  = NULL;
+    if (m->cfg.loxorel != 0u) {
+        u_raw_all = buf + pos; pos += S * TDb;
+        loxo_tmp  = buf + pos; pos += TDb;
+    }
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -5446,8 +5488,23 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         if (m->mp2s_ctx)
             wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_IN,
                                   xc_l, TB, D);
-        rope_rotate_inplace(u_l, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
-                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
+        if (m->cfg.loxorel != 0u && u_raw_all && m->loxo_gamma) {
+            float *u_raw = u_raw_all + s * TDb;
+            memcpy(u_raw, u_l, TDb * sizeof(float));
+            WuBuLoxoRelCfg lcfg;
+            lcfg.n_heads = (uint32_t)H;
+            lcfg.d_head  = (uint32_t)DH;
+            lcfg.eps_rel = (double)m->cfg.loxorel_eps;
+            lcfg.gamma   = m->loxo_gamma;
+            lcfg.eta     = m->loxo_eta;
+            lcfg.omega   = m->loxo_omega;
+            const double lbeta = (double)m->cfg.loxorel_beta / sqrt((double)DH);
+            if (wubu_loxorel_sequence_forward(&lcfg, lbeta, u_raw, TB, 0u, u_l) != 0)
+                memcpy(u_l, u_raw, TDb * sizeof(float));
+        } else {
+            rope_rotate_inplace(u_l, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
+                                m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
+        }
         wubu_model_gemm(TB, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
         if (m->mp2s_ctx)
             wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_DECAY,
@@ -7226,8 +7283,24 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
 
-        rope_rotate_inplace(dt2, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
-                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, true);
+        if (m->cfg.loxorel != 0u && u_raw_all && loxo_tmp && m->loxo_gamma) {
+            WuBuLoxoRelCfg lcfg;
+            lcfg.n_heads = (uint32_t)H;
+            lcfg.d_head  = (uint32_t)DH;
+            lcfg.eps_rel = (double)m->cfg.loxorel_eps;
+            lcfg.gamma   = m->loxo_gamma;
+            lcfg.eta     = m->loxo_eta;
+            lcfg.omega   = m->loxo_omega;
+            const double lbeta = (double)m->cfg.loxorel_beta / sqrt((double)DH);
+            memcpy(loxo_tmp, dt2, TDb * sizeof(float));
+            memset(dt2, 0, TDb * sizeof(float));
+            if (wubu_loxorel_sequence_backward(&lcfg, lbeta, u_raw_all + s * TDb, TB, 0u,
+                                               loxo_tmp, dt2) != 0)
+                memcpy(dt2, loxo_tmp, TDb * sizeof(float));
+        } else {
+            rope_rotate_inplace(dt2, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
+                                m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, true);
+        }
         wubu_model_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
         wubu_model_gemm(D, D, TB, dt3, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
@@ -10322,16 +10395,25 @@ int wubu_state_init(WuBuState *st, const WuBuConfig *cfg)
             if (!st->delta_slow_state) { wubu_state_free(st); return -1; }
         }
     }
-    st->scratch    = (float *)calloc(7u * D + 2u * F + DR, sizeof(float));
+    st->scratch    = (float *)calloc(7u * D + 2u * F + DR + (cfg->loxorel != 0u ? D : 0u),
+                                     sizeof(float));
     st->loop_prev  = (float *)calloc(D, sizeof(float));
     st->last_hidden = (float *)calloc(D, sizeof(float));
     if (cfg->n_loops > 1u && cfg->loop_attn_res != 0u) {
         uint32_t Kc = effective_loops(cfg);
         st->loop_out = (float *)calloc((size_t)Kc * D, sizeof(float));
     }
+    if (cfg->loxorel != 0u) {
+        size_t cap = (cfg->ctx_len > 0u) ? (size_t)cfg->ctx_len : 1u;
+        if (cap > 4096u) cap = 4096u;
+        st->loxo_cap = (uint32_t)cap;
+        st->loxo_ring = (float *)calloc(S * cap * D, sizeof(float));
+        st->loxo_count = (uint32_t *)calloc(S, sizeof(uint32_t));
+    }
     if (!st->h_state || !st->conv_state || !st->scratch || !st->loop_prev || !st->last_hidden ||
         (cfg->n_loops > 1u && cfg->loop_attn_res != 0u && !st->loop_out) ||
-        (delta_on && !st->delta_state)) {
+        (delta_on && !st->delta_state) ||
+        (cfg->loxorel != 0u && (!st->loxo_ring || !st->loxo_count))) {
         wubu_state_free(st);
         return -1;
     }
@@ -10429,6 +10511,14 @@ void wubu_state_reset(WuBuState *st)
         memset(st->loop_out, 0, (size_t)effective_loops(&st->cfg) * (size_t)st->cfg.d_model * sizeof(float));
     }
     if (st->last_hidden) memset(st->last_hidden, 0, (size_t)st->cfg.d_model * sizeof(float));
+    if (st->loxo_ring) {
+        size_t slots = st->n_state_slots ? st->n_state_slots : (size_t)st->cfg.n_layers;
+        memset(st->loxo_ring, 0, slots * (size_t)st->loxo_cap * (size_t)st->cfg.d_model * sizeof(float));
+    }
+    if (st->loxo_count) {
+        size_t slots = st->n_state_slots ? st->n_state_slots : (size_t)st->cfg.n_layers;
+        memset(st->loxo_count, 0, slots * sizeof(uint32_t));
+    }
     st->prev_tok = 0u;
     st->ngram_hist_len = 0u;
     memset(st->ngram_hist, 0, sizeof(st->ngram_hist));
@@ -10467,6 +10557,8 @@ void wubu_state_free(WuBuState *st)
     free(st->loop_out);
     free(st->loop_prev);
     free(st->last_hidden);
+    free(st->loxo_ring);
+    free(st->loxo_count);
     memset(st, 0, sizeof(*st));
 }
 
@@ -10739,6 +10831,20 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
     const size_t DR = H * R;
     const double inv_dh = 1.0 / (double)DH;
     float *d_o       = x_mid + D;
+    WuBuLoxoRelCfg lcfg;
+    const bool loxo_on = (m->cfg.loxorel != 0u && m->loxo_gamma != NULL &&
+                          st->loxo_ring != NULL && st->loxo_count != NULL &&
+                          st->loxo_cap > 0u);
+    if (loxo_on) {
+        lcfg.n_heads = (uint32_t)H;
+        lcfg.d_head  = (uint32_t)DH;
+        lcfg.eps_rel = (double)m->cfg.loxorel_eps;
+        lcfg.gamma   = m->loxo_gamma;
+        lcfg.eta     = m->loxo_eta;
+        lcfg.omega   = m->loxo_omega;
+    }
+    const double loxo_beta = loxo_on ? ((double)m->cfg.loxorel_beta / sqrt((double)DH)) : 0.0;
+    float *loxo_step = loxo_on ? (d_o + DR) : NULL;
     float v0_step[D];
     if (m->cfg.value_res != 0u) memset(v0_step, 0, D * sizeof(float));
 
@@ -10864,8 +10970,23 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
         }
         matvec_f32(w_in,    xc, u, D, D);
-        rope_rotate_inplace(u, 1u, H, DH, st->pos, m->cfg.rope_base, m->cfg.ctx_scale,
-                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
+        if (loxo_on) {
+            const size_t cap = (size_t)st->loxo_cap;
+            float *ring = st->loxo_ring + s * cap * D;
+            size_t cnt = (size_t)st->loxo_count[s];
+            if (cnt >= cap) {
+                memmove(ring, ring + D, (cap - 1u) * D * sizeof(float));
+                cnt = cap - 1u;
+            }
+            memcpy(ring + cnt * D, u, D * sizeof(float));
+            cnt++;
+            st->loxo_count[s] = (uint32_t)cnt;
+            if (wubu_loxorel_step_forward(&lcfg, loxo_beta, ring, cnt, H, DH, loxo_step) == 0)
+                memcpy(u, loxo_step, D * sizeof(float));
+        } else {
+            rope_rotate_inplace(u, 1u, H, DH, st->pos, m->cfg.rope_base, m->cfg.ctx_scale,
+                                m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
+        }
         matvec_f32(w_decay, xc, a, D, D);
 
         if (euc) {
@@ -11135,6 +11256,10 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         if (st->delta_state && m->cfg.delta_mem != 0u) {
             size_t R = effective_delta_rank(&m->cfg);
             memset(st->delta_state, 0, S_rst * m->cfg.n_heads * R * R * sizeof(float));
+        }
+        if (st->loxo_count && st->loxo_ring) {
+            memset(st->loxo_count, 0, S_rst * sizeof(uint32_t));
+            memset(st->loxo_ring, 0, S_rst * (size_t)st->loxo_cap * D * sizeof(float));
         }
         st->prev_tok = 0u;
         st->ngram_hist_len = 0u;
@@ -12767,6 +12892,12 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "delta_decay_write_scale",WUBU_KV_U32,&m->cfg.delta_decay_write_scale,4u,&n_kv);
     err |= bb_append_kv(&payload, "attn_mix_gate",        WUBU_KV_U32, &m->cfg.attn_mix_gate,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_hyp_evict",       WUBU_KV_U32, &m->cfg.attn_hyp_evict,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "loxorel",               WUBU_KV_U32, &m->cfg.loxorel,             4u, &n_kv);
+    err |= bb_append_kv(&payload, "loxorel_eps",           WUBU_KV_F32, &m->cfg.loxorel_eps,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "loxorel_gamma",         WUBU_KV_F32, &m->cfg.loxorel_gamma,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "loxorel_eta",           WUBU_KV_F32, &m->cfg.loxorel_eta,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "loxorel_omega",         WUBU_KV_F32, &m->cfg.loxorel_omega,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "loxorel_beta",          WUBU_KV_F32, &m->cfg.loxorel_beta,        4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -13276,6 +13407,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("delta_decay_write_scale")) cfg.delta_decay_write_scale = u;
                 else if (MATCH_KEY("attn_mix_gate"))         cfg.attn_mix_gate         = u;
                 else if (MATCH_KEY("attn_hyp_evict"))        cfg.attn_hyp_evict        = u;
+                else if (!override_cfg && MATCH_KEY("loxorel")) cfg.loxorel            = u;
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
@@ -13328,6 +13460,11 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("attn_tangent_beta")) cfg.attn_tangent_beta = f;
                 else if (MATCH_KEY("attn_nest_decay"))   cfg.attn_nest_decay   = f;
                 else if (MATCH_KEY("z_loss"))            cfg.z_loss            = f;
+                else if (MATCH_KEY("loxorel_eps"))       cfg.loxorel_eps       = f;
+                else if (MATCH_KEY("loxorel_gamma"))     cfg.loxorel_gamma     = f;
+                else if (MATCH_KEY("loxorel_eta"))       cfg.loxorel_eta       = f;
+                else if (MATCH_KEY("loxorel_omega"))     cfg.loxorel_omega     = f;
+                else if (MATCH_KEY("loxorel_beta"))      cfg.loxorel_beta      = f;
                 else if (MATCH_KEY("muon_lr"))           cfg.muon_lr           = f;
                 else if (MATCH_KEY("muon_beta"))         cfg.muon_beta         = f;
                 else if (MATCH_KEY("muon_curv"))         cfg.muon_curv         = f;
@@ -13847,6 +13984,22 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
     if (!wubu_config_scalars_finite(cfg)) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "config contains non-finite scalar");
         return -13;
+    }
+    if (cfg->loxorel != 0u) {
+        uint32_t dh = cfg->d_model / cfg->n_heads;
+        if (dh < 2u || (dh & 1u) != 0u) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap, "loxorel requires even d_head >= 2 (got %u)", dh);
+            return -14;
+        }
+        if (!(cfg->loxorel_eps > 0.0f)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "loxorel_eps must be > 0");
+            return -15;
+        }
+        if (!(cfg->loxorel_gamma >= 0.0f)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "loxorel_gamma must be >= 0");
+            return -16;
+        }
     }
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     return 0;

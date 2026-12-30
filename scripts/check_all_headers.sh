@@ -92,6 +92,7 @@ MANIFEST = {
         "wubu_kvfs.h",
         "wubu_kvfs_pager.h",
         "wubu_live_rl.h",
+        "wubu_loxorel.h",
         "wubu_model.h",
         "wubu_mother_seed_live.h",
         "wubu_mp2s.h",

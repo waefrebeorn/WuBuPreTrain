@@ -243,6 +243,18 @@ typedef struct {
     bool           mp2s;
     bool           has_mp2s_crms;
     double         mp2s_crms;
+    bool           has_loxorel;
+    bool           loxorel;
+    bool           has_loxorel_eps;
+    double         loxorel_eps;
+    bool           has_loxorel_gamma;
+    double         loxorel_gamma;
+    bool           has_loxorel_eta;
+    double         loxorel_eta;
+    bool           has_loxorel_omega;
+    double         loxorel_omega;
+    bool           has_loxorel_beta;
+    double         loxorel_beta;
     const char    *ssm_layers_spec;
 } WuBuCliTrainOverrides;
 
@@ -304,6 +316,12 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_muon_curv)        cfg->muon_curv      = (float)o->muon_curv;
     if (o->has_mp2s)             cfg->mp2s           = o->mp2s ? 1u : 0u;
     if (o->has_mp2s_crms)        cfg->mp2s_crms      = (float)o->mp2s_crms;
+    if (o->has_loxorel)          cfg->loxorel        = o->loxorel ? 1u : 0u;
+    if (o->has_loxorel_eps)      cfg->loxorel_eps    = (float)o->loxorel_eps;
+    if (o->has_loxorel_gamma)    cfg->loxorel_gamma  = (float)o->loxorel_gamma;
+    if (o->has_loxorel_eta)      cfg->loxorel_eta    = (float)o->loxorel_eta;
+    if (o->has_loxorel_omega)    cfg->loxorel_omega  = (float)o->loxorel_omega;
+    if (o->has_loxorel_beta)     cfg->loxorel_beta   = (float)o->loxorel_beta;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
 }
 
@@ -5486,6 +5504,32 @@ int main(int argc, char **argv)
             pretrain_ov.mp2s_crms = atof(argv[++i]);
             if (pretrain_ov.mp2s_crms <= 0.0) pretrain_ov.mp2s_crms = 0.45;
             pretrain_ov.has_mp2s_crms = true;
+        }
+        else if (strcmp(argv[i], "--loxorel") == 0) {
+            pretrain_ov.loxorel = true;
+            pretrain_ov.has_loxorel = true;
+        }
+        else if (strcmp(argv[i], "--loxorel-eps") == 0 && i + 1 < argc) {
+            pretrain_ov.loxorel_eps = atof(argv[++i]);
+            if (pretrain_ov.loxorel_eps <= 0.0) pretrain_ov.loxorel_eps = 1e-3;
+            pretrain_ov.has_loxorel_eps = true;
+        }
+        else if (strcmp(argv[i], "--loxorel-gamma") == 0 && i + 1 < argc) {
+            pretrain_ov.loxorel_gamma = atof(argv[++i]);
+            if (pretrain_ov.loxorel_gamma < 0.0) pretrain_ov.loxorel_gamma = 0.0;
+            pretrain_ov.has_loxorel_gamma = true;
+        }
+        else if (strcmp(argv[i], "--loxorel-eta") == 0 && i + 1 < argc) {
+            pretrain_ov.loxorel_eta = atof(argv[++i]);
+            pretrain_ov.has_loxorel_eta = true;
+        }
+        else if (strcmp(argv[i], "--loxorel-omega") == 0 && i + 1 < argc) {
+            pretrain_ov.loxorel_omega = atof(argv[++i]);
+            pretrain_ov.has_loxorel_omega = true;
+        }
+        else if (strcmp(argv[i], "--loxorel-beta") == 0 && i + 1 < argc) {
+            pretrain_ov.loxorel_beta = atof(argv[++i]);
+            pretrain_ov.has_loxorel_beta = true;
         }
         else if (strcmp(argv[i], "--ssm-layers") == 0 && i + 1 < argc) {
             pretrain_ov.ssm_layers_spec = argv[++i];

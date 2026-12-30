@@ -185,6 +185,12 @@ typedef struct WuBuConfig {
     float    curv_init_frac; /* curvature init as a fraction of the bounded upper limit (0 = legacy 2*floor) */
     uint32_t mp2s;           /* 1 = two-sided Kronecker MP-2S(p=1/2) 2D-matrix optimizer (opt-in) */
     float    mp2s_crms;      /* MP-2S Moonlight RMS scale (default 0.45) */
+    uint32_t loxorel;        /* 1 = opt-in passive epsilon-Loxo-Rel causal transport (default 0) */
+    float    loxorel_eps;    /* mixed-state floor eps_rel > 0 (default 1e-3) */
+    float    loxorel_gamma;  /* isotropic decay Gamma_h >= 0 (default 0.1) */
+    float    loxorel_eta;    /* per-plane rapidity scale, |eta| <= Gamma (default 0.0) */
+    float    loxorel_omega;  /* rotary frequency scale vs RoPE base (default 1.0) */
+    float    loxorel_beta;   /* attention inverse temperature (default 1.0) */
 } WuBuConfig;
 
 typedef struct WuBuModel {
@@ -197,6 +203,9 @@ typedef struct WuBuModel {
     uint64_t       ema_steps;
     float         *opt_muon;    /* lazily allocated momentum buffer for Muon 2D hidden matrices */
     void          *mp2s_ctx;    /* lazily allocated MP-2S two-sided Kronecker state */
+    double        *loxo_gamma;  /* [n_heads] Loxo-Rel Gamma_h (loxorel only) */
+    double        *loxo_eta;    /* [n_heads * d_head/2] per-plane rapidity */
+    double        *loxo_omega;  /* [n_heads * d_head/2] per-plane rotary frequency */
     uint64_t       step;
     uint64_t       tokens_seen;
     uint64_t       sampler_rng;         /* W2500-1754: persisted sampler RNG cursor */
@@ -521,6 +530,9 @@ typedef struct {
     float         *loop_out;         /* n_loops * D scratch for loop attention residual */
     float         *loop_prev;        /* D snapshot for loop early-exit check */
     float         *last_hidden;      /* D ln_f-normalized trunk output (speculative drafting) */
+    float         *loxo_ring;        /* [n_state_slots * loxo_cap * D] raw keys (loxorel only) */
+    uint32_t      *loxo_count;       /* [n_state_slots] filled slots (loxorel only) */
+    uint32_t       loxo_cap;         /* ring capacity per slot (ctx_len) */
 } WuBuState;
 
 WuBuConfig wubu_preset(WuBuScalePreset preset);
