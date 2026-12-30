@@ -258,6 +258,22 @@ Geodesic mapping:
 - Report retrieval collapse probe, retriever/generator cost ledger, KB update cost, traceability.
 - External knowledge stays module; parametric absorption default only if same-seed gate says otherwise.
 
+## 22. Neuro-symbolic training
+
+Absorbed discourse:
+- Neurosymbolic LLM survey limited systematic understanding how symbolic AI effectively integrated; taxonomy symbolic integration roadmap; fewer studies target early intervention pretraining training tightly integrated algorithm-level; pretraining/fine-tuning symbolic information can influence learning objectives or task-specific adaptation; inference/post-training preserve params shape retrieval verification reasoning control; training/post-training LLMs symbolic encoders/decoders constructing symbolic resources knowledge graphs logic embeddings. (https://link.springer.com/article/10.1007/s10796-026-10794-4)
+- Neuro-symbolic survey 2020-mid2026 four themes performance understandability reliability ethics; three structural patterns training-time coupling I2 symbolic rules constraints KGs ontologies shape training or learned representations via loss regularizer compiler accounts largest share measured performance gains; cost overhead artifact-validity risk mis-specified stale knowledge propagating learned representations. (https://neurosymbolic-ai-journal.com/system/files/nai-paper-981_0.pdf)
+- Task-directed survey frameworks rule mining rule enforcement program synthesis; FedNSL federated DocRE; variational expectation maximization constrains rule search space reducing training rounds competitive. (https://arxiv.org/pdf/2603.03177)
+- Neuro-symbolic pathways AGI NSV Loop compositional reasoning trustworthy deployment formal guarantees safety-critical; differentiable neural perception discrete symbolic computation; examples accuracy and data reduction industry accuracy improvement symbolic validation nonpeer D. (https://link.springer.com/article/10.1007/s13748-026-00463-7)
+- Neuro-symbolic NLP taxonomy Kautz integration types injective federative; federative architectures consistently outperform injective but underexplored; F-G symbolic modules training data generators neural components symbolic generator ensures generated data satisfies formal requirements neural learns verified dataset; injective approaches small gains1-2% vanish more training data. (https://pmc.ncbi.nlm.nih.gov/articles/PMC13236960/)
+- LLM NSC taxonomy neural models support symbolic reasoning symbolic mechanisms guide neural collaborative systems during learning/inference; integration data-level augmentation symbolic supervision inference-time augmentation reasoning tools representation-level formal symbolic languages. (https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7182798)
+- Mathematical reasoning integrated survey AlphaGeometry neural proposer specialized symbolic engine; coupling LLMs decision procedures SMT solvers computer-algebra underexplored early LLM+Z3 SageMath Lean-hammer substantial gains pure-LLM baselines; reward hacking RLVR training. (https://arxiv.org/html/2606.08728)
+
+Geodesic mapping:
+- Neuro-symbolic training arm only federative architectures or training-time coupling with artifact-validity gate; injective small gains alone not adoption.
+- Symbolic generator verified dataset gate before neural learns; stale/mis-specified knowledge probe.
+- Math reasoning verified discovery arm separate reward-hacking gate.
+
 ## Absorption discipline
 
 - External surveys are reference only. Reimplement scoring composition ledger executor argv in C11 behind `make test_<name>` fail-closed.
