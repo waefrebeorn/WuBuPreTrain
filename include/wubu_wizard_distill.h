@@ -356,6 +356,8 @@ typedef struct {
     double   teacher_gate_margin;   /* required oracle-NLL gain to distill a position */
     uint32_t teacher_gate_compatibility; /* also require KL grad compatible with oracle CE */
     uint32_t distill_empty_step_noop;    /* skip student update when no target was kept    */
+    uint32_t teacher_target_oracle;      /* gated positions use a hard oracle-byte target  */
+    double   oracle_target_gap;          /* oracle-vs-zero logit gap at temperature 1     */
     uint32_t consensus_samples;     /* k tutor rollouts per question; <2 => gate off */
     double   consensus_threshold;   /* required modal answer fraction in (0,1]      */
     bool     drift_control;         /* measure the matched zero-kept control run  */
@@ -503,6 +505,18 @@ bool wubu_wizard_self_teacher_gate_position(
 bool wubu_wizard_self_teacher_target_compatible(
     const float *student_logits, const float *teacher_logits,
     uint32_t vocab_size, uint8_t oracle_byte, double temperature);
+
+/* Hard oracle target for a gated answer position.  Writes a one-hot teacher
+ * distribution centred on the oracle byte into `row` (a [vocab_size] logit
+ * vector) so the distillation gradient is the oracle-byte cross-entropy
+ * gradient instead of the privileged teacher's off-support full distribution.
+ * The peak is `logit_gap * temperature` so the target stays one-hot after the
+ * temperature-scaled softmax.  `logit_gap` is caller-configured (no hardcoded
+ * hyperparameter).  Fails closed (false) on invalid input, including a
+ * temperature so small that the peak underflows to a zero float. */
+bool wubu_wizard_self_teacher_oracle_target_row(
+    float *row, uint32_t vocab_size, uint8_t oracle_byte, double temperature,
+    double logit_gap);
 
 /* Consensus gate over k sampled tutor answers.  A question passes when its
  * modal answer group covers at least consensus_threshold * consensus_samples

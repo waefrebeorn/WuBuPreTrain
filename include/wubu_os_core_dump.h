@@ -16,7 +16,9 @@
  *      It is meant to be called after fork() and before execve().
  *   3. Artifact check: before a launch the artifact directory is snapshotted;
  *      after the child exits any newly appeared dump artifact is rejected and
- *      never treated as an allowed artifact.
+ *      never treated as an allowed artifact.  When `artifact_dir` is empty a
+ *      spawn scans the child's working directory, where a relative
+ *      `core_pattern` writes the dump.
  *
  * Every decision is recorded in an ordered, chained trace that is
  * deterministic for a fixed sequence of decisions and can be exported as

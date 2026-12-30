@@ -86,6 +86,7 @@ MANIFEST = {
         "wubu_flex_train.h",
         "wubu_hive.h",
         "wubu_hive_mesh.h",
+        "wubu_huginn.h",
         "wubu_hyper_rl.h",
         "wubu_kernels.h",
         "wubu_kv_recall.h",
@@ -353,7 +354,7 @@ def detect_headers():
 def detect_regression_gates():
     text = REGRESSION_SCRIPT.read_text(encoding="utf-8")
     seen = []
-    for match in re.finditer(r'gate_pass "Gate ([A-Z]+[0-9]*):', text):
+    for match in re.finditer(r'^gate_([A-Z]+[0-9]*)\(\)', text, re.M):
         gate = match.group(1)
         if gate not in seen:
             seen.append(gate)

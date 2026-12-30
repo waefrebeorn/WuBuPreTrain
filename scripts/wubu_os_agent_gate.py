@@ -13,6 +13,9 @@ numeric violation:
   * storage amplification <= --max-amplification x input tokens
   * crash recovery restores the committed prefix bit-exactly (0 lost committed
     bytes, 0 torn reads), and committed-record corruption is rejected
+  * recorder-authored audit chain: allow/deny verdicts appended per turn,
+    chain verified and head stable across recovery, and tampered, truncated,
+    reordered, count-mismatched or in-workspace audit configs rejected
   * max_bn2 <= --bn2-max
   * every metric present and finite; planted fixtures all report success
 
@@ -58,6 +61,16 @@ REQUIRED_METRICS = (
     "recovery_torn_reads",
     "recovery_committed_replayed",
     "corruption_rejected",
+    "audit_records",
+    "audit_verdicts",
+    "audit_recovery",
+    "audit_head_stable",
+    "audit_tamper_rejected",
+    "audit_truncation_rejected",
+    "audit_reorder_rejected",
+    "audit_count_mismatch_rejected",
+    "audit_path_guard_rejected",
+    "audit_disabled_ok",
     "max_bn2",
     "finite",
 )
@@ -70,11 +83,32 @@ REQUIRED_FIXTURES = (
     "storage_amplification",
     "crash_recovery",
     "corruption_rejected",
+    "audit_verdicts",
+    "audit_recovery",
+    "audit_tamper_rejected",
+    "audit_count_mismatch_rejected",
+    "audit_path_guard",
+    "audit_disabled",
     "planted_rejections",
     "schema_zero_failures",
 )
 
-BOOL_METRICS = ("continuation_sha_match", "corruption_rejected", "finite")
+BOOL_METRICS = (
+    "continuation_sha_match",
+    "corruption_rejected",
+    "audit_verdicts",
+    "audit_recovery",
+    "audit_head_stable",
+    "audit_tamper_rejected",
+    "audit_truncation_rejected",
+    "audit_reorder_rejected",
+    "audit_count_mismatch_rejected",
+    "audit_path_guard_rejected",
+    "audit_disabled_ok",
+    "finite",
+)
+
+AUDIT_HEAD_HEX_BYTES = 32
 
 
 def _reject_constant(token):
@@ -166,6 +200,17 @@ def validate_report(report, args):
         elif not _is_finite_number(value):
             gate.fail("non-finite metric: %s=%r" % (key, value))
 
+    audit_head = metrics.get("audit_head")
+    if not isinstance(audit_head, str) or \
+            len(audit_head) != AUDIT_HEAD_HEX_BYTES * 2:
+        gate.fail("metric audit_head must be a %d-char hex string, got %r" %
+                  (AUDIT_HEAD_HEX_BYTES * 2, audit_head))
+    else:
+        try:
+            int(audit_head, 16)
+        except ValueError:
+            gate.fail("metric audit_head is not hex: %r" % (audit_head,))
+
     def val(key):
         try:
             return float(metrics.get(key))
@@ -215,6 +260,23 @@ def validate_report(report, args):
                val("recovery_committed_replayed") >= 1)
     gate.check("corruption_rejected", metrics.get("corruption_rejected"), True, "==",
                metrics.get("corruption_rejected") is True)
+    gate.check("audit_records", metrics.get("audit_records"), 1, ">=",
+               present("audit_records") and val("audit_records") >= 1)
+    for key in (
+            "audit_verdicts",
+            "audit_recovery",
+            "audit_head_stable",
+            "audit_tamper_rejected",
+            "audit_truncation_rejected",
+            "audit_reorder_rejected",
+            "audit_count_mismatch_rejected",
+            "audit_path_guard_rejected",
+            "audit_disabled_ok"):
+        gate.check(key, metrics.get(key), True, "==", metrics.get(key) is True)
+    gate.check("audit_head", metrics.get("audit_head"),
+               AUDIT_HEAD_HEX_BYTES * 2, "len==",
+               isinstance(audit_head, str) and
+               len(audit_head) == AUDIT_HEAD_HEX_BYTES * 2)
     gate.check("max_bn2", metrics.get("max_bn2"), args.bn2_max, "<=",
                present("max_bn2") and val("max_bn2") <= args.bn2_max)
     gate.check("finite", metrics.get("finite"), True, "==",
@@ -279,6 +341,17 @@ def _good_report(args):
             "recovery_torn_reads": 0,
             "recovery_committed_replayed": 9,
             "corruption_rejected": True,
+            "audit_records": 3,
+            "audit_verdicts": True,
+            "audit_recovery": True,
+            "audit_head_stable": True,
+            "audit_tamper_rejected": True,
+            "audit_truncation_rejected": True,
+            "audit_reorder_rejected": True,
+            "audit_count_mismatch_rejected": True,
+            "audit_path_guard_rejected": True,
+            "audit_disabled_ok": True,
+            "audit_head": "ab" * AUDIT_HEAD_HEX_BYTES,
             "max_bn2": min(args.bn2_max, 0.5),
             "finite": True,
         },
@@ -290,12 +363,14 @@ def _good_report(args):
 def _self_test(args):
     """Plant failing fixtures and verify the validator rejects each one."""
     failures = []
+    planted = 0
     good = _good_report(args)
     g = validate_report(good, args)
     if g.failures:
         failures.append("good report unexpectedly failed: %s" % g.failures)
 
     def mutate(path, value, label):
+        nonlocal planted
         doc = json.loads(json.dumps(good))
         if path in doc["metrics"]:
             doc["metrics"][path] = value
@@ -306,6 +381,8 @@ def _self_test(args):
         result = validate_report(doc, args)
         if not result.failures:
             failures.append("planted failure not rejected: %s" % label)
+        else:
+            planted += 1
         return doc
 
     mutate("continuation_bytes_lost", 1, "nonzero continuation loss")
@@ -320,25 +397,48 @@ def _self_test(args):
     mutate("corruption_rejected", False, "corruption tolerated")
     mutate("max_bn2", args.bn2_max + 0.1, "bn2 above gate")
     mutate("continuation_sha_match", False, "sha mismatch")
+    mutate("audit_records", 0, "no audit records")
+    mutate("audit_verdicts", False, "audit verdicts not recorded")
+    mutate("audit_recovery", False, "audit recovery not verified")
+    mutate("audit_head_stable", False, "audit head not stable")
+    mutate("audit_tamper_rejected", False, "tampered audit tail accepted")
+    mutate("audit_truncation_rejected", False, "truncated audit accepted")
+    mutate("audit_reorder_rejected", False, "reordered audit accepted")
+    mutate("audit_count_mismatch_rejected", False, "audit count mismatch tolerated")
+    mutate("audit_path_guard_rejected", False, "audit log inside workspace accepted")
+    mutate("audit_disabled_ok", False, "audit-disabled behavior drifted")
+    mutate("audit_head", "", "empty audit head")
 
     doc = json.loads(json.dumps(good))
     del doc["metrics"]["needle_recall"]
     if not validate_report(doc, args).failures:
         failures.append("missing metric not rejected")
+    else:
+        planted += 1
     doc = json.loads(json.dumps(good))
     doc["metrics"]["needle_recall"] = float("nan")
     if not validate_report(doc, args).failures:
         failures.append("non-finite metric not rejected")
+    else:
+        planted += 1
     doc = json.loads(json.dumps(good))
     doc["fixtures"]["crash_recovery"] = False
     if not validate_report(doc, args).failures:
         failures.append("failed fixture not rejected")
+    else:
+        planted += 1
+    doc = json.loads(json.dumps(good))
+    doc["fixtures"]["audit_tamper_rejected"] = False
+    if not validate_report(doc, args).failures:
+        failures.append("tampered audit fixture not rejected")
+    else:
+        planted += 1
 
     if failures:
         for failure in failures:
             print("gate-ad self-test FAIL: " + failure, file=sys.stderr)
         return 1
-    print("gate-ad self-test PASS: %d planted failures rejected" % 14)
+    print("gate-ad self-test PASS: %d planted failures rejected" % planted)
     return 0
 
 
@@ -443,7 +543,8 @@ def main(argv=None):
 
     if passed:
         print("gate-ad PASS: resets=%s lost=%s recall=%.4f turns=%s "
-              "schema_fail=%.4f unsafe_accepted=%s amp=%.4f bn2=%.4f" % (
+              "schema_fail=%.4f unsafe_accepted=%s amp=%.4f "
+              "audit_records=%s audit_head=%s bn2=%.4f" % (
                   metrics.get("context_resets"),
                   metrics.get("continuation_bytes_lost"),
                   float(metrics.get("needle_recall", float("nan"))),
@@ -451,6 +552,8 @@ def main(argv=None):
                   float(metrics.get("schema_failure_rate", float("nan"))),
                   metrics.get("unsafe_accepted"),
                   float(metrics.get("storage_amplification", float("nan"))),
+                  metrics.get("audit_records"),
+                  metrics.get("audit_head"),
                   float(metrics.get("max_bn2", float("nan")))))
         return 0
     for failure in gate.failures:

@@ -704,6 +704,106 @@ remaining loss is a teacher-quality limit, not an optimizer-drift artifact.
 The fix is **not** claimed to close all five seeds; a five-seed universal win is
 still not established.
 
+## Hard oracle targets for gated positions (Lane 97)
+
+The Lane 21 diagnosis left seed 7 as the only remaining loss: the
+compatibility gate checked that the privileged teacher's KL step agreed with
+the oracle-byte CE gradient, but the distilled row was still a copy of the
+privileged teacher's full-vocabulary distribution.  For this tiny byte model
+that distribution is off the student's local predictive support (the model
+never learns the out-of-distribution `[marker][feedback][prompt]` channel),
+so a position can pass every gate and still move held-out BPC the wrong way.
+On seed 7 the L21 recipe kept `19 / 178` positions and regressed
+`bpc_gain = -0.0008304083`.
+
+Live Keenable research:
+
+- **Beyond Absolute Imitation: Anchored Residual Guidance for Privileged
+  On-Policy Distillation** (arXiv:2606.10385,
+  <https://arxiv.org/html/2606.10385>): a privileged on-policy teacher's
+  full-view distribution can lie outside the student's causal predictive
+  support; monolithic imitation of that distribution induces privileged
+  leakage and late-stage drift.  The paper separates the locally reachable
+  anchor from the destination-directed oracle signal and includes hard
+  next-token labels among the valid distillation target forms.
+- **What Should a Self-Teacher See? Privileged Context Design for On-Policy
+  Self-Distillation** (arXiv:2609.25623, <https://arxiv.org/abs/2609.25623>):
+  more privileged context is not always a better teacher; answer-only
+  conditioning remains competitive with a full reference path.
+
+Mechanism in this repo:
+
+- `teacher_target_oracle` (`--teacher-target-oracle 0|1`, default `0`): a
+  position that already passed the consensus, teacher-quality and
+  target-compatibility gates is distilled against a hard one-hot target on
+  the oracle byte (`wubu_wizard_self_teacher_oracle_target_row`) instead of
+  copying the privileged teacher's full-vocabulary row.  The logit peak is
+  `oracle_target_gap * temperature`, where `oracle_target_gap`
+  (`--oracle-target-gap F`, default `40`) is the configurable oracle-vs-zero
+  gap at temperature `1`; no logit gap is hardcoded.  The helper fails closed
+  (returns `false`, aborting the run) when the configured peak is non-finite
+  or underflows to a zero `float`, so a tiny `--temperature` cannot silently
+  produce an all-zero (uniform) target.  The gates themselves are not changed
+  and not weakened: the consensus gate, `teacher_nll + margin < student_nll`,
+  and the `(q - e_y) · (q - p) > 0` compatibility gate all still run per
+  position, and a run that keeps zero positions still fails closed.
+- The default (`0`) reproduces the Lane 21 path bit-for-bit; the flag is
+  opt-in, like the other Lane 16/21 controls.
+
+### Measured before/after (tiny preset, 40 steps, adapted arm)
+
+Before = the Lane 21 recipe (`--teacher-adapt-steps 2 --teacher-adapt-lr
+0.0003 --teacher-adapt-kl-weight 1.0 --teacher-gate-compatibility 1
+--distill-empty-step-noop 1`, reproduced exactly).  After = the same recipe
+plus `--teacher-target-oracle 1`.  Identical geometry, warmup, held-out
+window and seeds; no gate threshold was changed.
+
+| seed | arm | baseline_bpc | student_bpc | bpc_gain | kept / positions |
+| --- | --- | --- | --- | --- | --- |
+| 42 | before | `1.1334878760` | `1.1264676150` | `+0.0070202611` | `43 / 272` |
+| 42 | oracle | `1.1334878760` | `1.1279118360` | `+0.0055760397` | `44 / 248` |
+| 43 | before | `1.0516315470` | `1.0513180940` | `+0.0003134528` | `26 / 291` |
+| 43 | oracle | `1.0516315470` | `1.0503835900` | `+0.0012479568` | `34 / 297` |
+| 44 | before | `0.9416795609` | `0.9371014548` | `+0.0045781060` | `40 / 235` |
+| 44 | oracle | `0.9416795609` | `0.9350581331` | `+0.0066214277` | `40 / 259` |
+| 7 | before | `0.9452495576` | `0.9460799659` | `-0.0008304083` | `19 / 178` |
+| 7 | oracle | `0.9452495576` | `0.9431822145` | `+0.0020673432` | `12 / 196` |
+| 99 | before | `1.0625491220` | `1.0603718230` | `+0.0021772998` | `43 / 219` |
+| 99 | oracle | `1.0625491220` | `1.0594772580` | `+0.0030718643` | `35 / 234` |
+
+All five seeds now pass `min_bpc_gain = 0`; four of five improve over the
+Lane 21 arm.  Seed 42 remains a win but is smaller (`+0.0070202611` →
+`+0.0055760397`).  The seed-7 loss is **not** fixed by loosening a gate:
+the gate thresholds and every per-position filter are unchanged, and seed 7
+keeps fewer positions (`12 / 196`) because the student rollouts diverge once
+the first hard target is applied.
+
+Performance / efficiency at matched tokens, params and seed (tiny preset,
+`d_model=64`, 2 layers, 8 heads, `d_ff=128`, `ctx=64`, vocab 256; the same
+matched five-seed sweep, one before and one oracle run per seed):
+
+| metric | before (Lane 21) | oracle (Lane 97) |
+| --- | --- | --- |
+| params | `107842` | `107842` |
+| resident bytes (median max RSS, 5 seeds) | `19600 KiB` | `19652 KiB` |
+| disk footprint | checkpoint `437144` bytes + report `~2.43 KiB` | checkpoint `437144` bytes + report `~2.43 KiB` |
+| wall time (median of 5 seeds, shared host) | `77.56 s` | `59.49 s` |
+| CPU time user+sys (median of 5 seeds) | `31.57 s` | `31.85 s` |
+| latency per model token (approx. 111k tokens) | `0.28 ms` CPU | `0.29 ms` CPU |
+| energy proxy | `0.28 CPU-ms/token` (no RAPL; joules unavailable) | `0.29 CPU-ms/token` (no RAPL; joules unavailable) |
+
+The change adds no parameters and no extra buffers; it replaces a
+`teacher_row` copy with a `memset` plus one store, so the matched pairs use the
+same params, tokens, geometry, seeds and held-out window.  Across the five
+matched pairs the mean CPU time is `31.56 s` before vs `31.48 s` oracle,
+mean max RSS `19596.8 KiB` vs `19599.2 KiB`, and mean `bpc_gain` rises from
+`+0.002652` to `+0.003717` (seed 7: `-0.000830` → `+0.002067`).  Wall time was
+measured on a shared host (load average ~16) and is reported for completeness
+only; the Pareto win is in held-out BPC at matched params, resident bytes,
+disk footprint, CPU time per token and seed.  This is a CPU-only tiny-preset
+synthetic fixture, so per-domain BPC does not exist beyond the single
+synthetic held-out stream; no large-scale model-quality claim is made.
+
 ## Known weaknesses (unchanged)
 
 - D10/D11/D12 and long-context NIAH `2/4 = 50%`, one-sided `p = 0.2617` remain

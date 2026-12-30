@@ -63,7 +63,7 @@ Design:
 4. Prefer teacher-prefix scaffolding early, then speculative self-reuse; reuse rollout metadata.
 5. Anti-hacking gates: hidden tests, KL early stop, group degeneracy guard.
 
-Gate: verifier accuracy on held-out tasks, reward hacking probes, KL to reference, rollout token cost.
+Gate: verifier accuracy on held-out tasks with Wilson 95% CIs, reward hacking probes, KL to reference, rollout token cost; token- and compute-matched non-teacher controls over at least 3 seeds with teacher train+inference cost counted separately, per-domain BPC, and efficiency (`params`, resident bytes, disk footprint, energy/token, latency/token); the gate fails on unmatched budgets.
 
 ## Arm 5 — capacity growth through sparse MoE and upcycling, not only dense scaling
 
@@ -122,6 +122,16 @@ Already covered by async-training recipes; do not adopt unbounded async. Every a
 - one-step delay with Error Feedback before claiming speed; same-seed sync versus async-EF gate and quote both BPC delta and speedup.
 - clip gradients under async delays; discard/downweight stale updates by age; ordered local momentum aggregation; rescale worker stepsizes to worker speed; bound weight-version inconsistency PACI/FRESCO; couple staleness budgets to task difficulty; off-policy corrections for stale rollouts.
 Gate: same-seed sync baseline, async-EF BPC delta, speedup, staleness-age discard effectiveness.
+
+Status (measured on the live `wubu_fast` training path): runtime controls landed as `--async-delay 1|2`,
+`--async-max-staleness`, `--async-stale-decay`, `--async-grad-clip`, `--async-ef`. Gate:
+`scripts/wubu_async_train_gate.py` (same-seed sync/async/EF plus control checks for EF banner,
+staleness drop, stale decay and gradient clipping). At 5 steps seed 42: sync 4.6369 train / 6.5838
+BPC, async one-step 4.9308 / 6.7628 BPC (+0.179), async+EF 4.8401 / 6.7246 BPC (+0.141), measured
+throughput speedup 0.8-1.2x across reruns (noise-level at 5 steps). EF recovers ~0.038 BPC of the
+gap but async remains worse than sync; `delay=2` with `max_staleness=1` dropped 1 of 4 gradients.
+The earlier 23dd4be finding (-0.1007 BPC at scale) stands: Arm 8 is not a quality win. See
+`docs/ASYNC_STALENESS_CONTROLS.md`.
 
 ## Cross-cutting rules
 

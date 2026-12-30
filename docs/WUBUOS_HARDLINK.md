@@ -82,7 +82,9 @@ Techniques deliberately not imported:
 The root is canonicalized and must be a directory. Registration fails closed on
 a duplicate `task_id`, a zero/broken capacity, or a root that overlaps another
 task's root (either direction). Overlapping task views would make cross-task
-aliasing undecidable, so they are rejected up front.
+aliasing undecidable, so they are rejected up front.  Registration also keeps
+an anchored `root_fd` for the view so every later request is resolved relative
+to the directory that was validated, not to a path string.
 
 ### Mediated link decision
 
@@ -91,21 +93,46 @@ evaluates a request in this order:
 
 1. Validate arguments and find the registered task view (`VIEW_UNKNOWN` /
    `INVALID` otherwise).
-2. Resolve the target's parent directory with `realpath` and join the final
-   component **without** following a final symlink. Reject a target inside a
-   different task's view (`CROSS_TASK`) or outside the caller's view
-   (`OUTSIDE_VIEW`).
-3. `lstat` the target. Reject anything that is not a regular file
-   (`NOT_REGULAR`; directory and symlink attempts are counted separately).
-   Reject an inode already attributed to a different task (`CROSS_TASK`).
-4. Resolve the destination parent and final component. Reject a parent outside
-   the caller's view (`LINK_OUTSIDE_VIEW`), a missing parent, or an existing
-   destination (`LINK_EXISTS` / `SAME_INODE`).
-5. Check inode-ownership capacity before mutating the filesystem
-   (`ALIAS_BOUND`), then perform `link(2)`.
-6. Attribute the target inode to the requesting task and emit an `ALLOW`
-   decision. Any syscall failure (including `EXDEV` across filesystems) is
+2. Classify absolute inputs: a target or link under another task's view is
+   `CROSS_TASK`; one outside every view is `OUTSIDE_VIEW` (target) or
+   `LINK_OUTSIDE_VIEW` (link). Relative inputs are normalised under the view
+   root; `..` components are rejected (`OUTSIDE_VIEW` / `LINK_OUTSIDE_VIEW`)
+   and `.` components are collapsed.
+3. Walk the target's parent directory component by component from `root_fd`
+   with `openat(..., O_PATH | O_DIRECTORY | O_NOFOLLOW)`.  An intermediate
+   symlink fails the walk closed (`OUTSIDE_VIEW`).  Open the final component
+   with `openat(..., O_PATH | O_NOFOLLOW)` so a final symlink is observed as an
+   `S_ISLNK` inode rather than followed, and `fstat(2)` that descriptor.
+4. Reject anything that is not a regular file (`NOT_REGULAR`; directory and
+   symlink attempts are counted separately).  Reject an inode already
+   attributed to a different task (`CROSS_TASK`).
+5. Walk and pin the destination parent directory the same way.  Reject a
+   missing parent (`LINK_PARENT_MISSING`), an intermediate symlink
+   (`LINK_OUTSIDE_VIEW`), or an existing destination (`LINK_EXISTS` /
+   `SAME_INODE`).
+6. Check inode-ownership capacity before mutating the filesystem
+   (`ALIAS_BOUND`), then create the link **from the pinned target
+   descriptor** via `linkat("/proc/self/fd/<target_fd>", ..., link_parent_fd,
+   link_base, AT_SYMLINK_FOLLOW)` (anchored `linkat` on the parent descriptors
+   plus a post-check as the procfs fallback).
+7. Attribute the target inode to the requesting task and emit an `ALLOW`
+   decision.  Any syscall failure (including `EXDEV` across filesystems) is
    reported as `SYSTEM_ERROR` and fails closed.
+
+Because the destination parent and the target inode are pinned by file
+descriptors, swapping an intermediate directory for a symlink between the
+policy check and the link creation cannot redirect the new link outside the
+view: the walk either fails closed or the link lands in the directory object
+that was opened inside the view.
+
+### TOCTOU regression
+
+`tests/test_wubu_os_hardlink.c` contains a deterministic-length race harness:
+a forked child repeatedly renames the destination directory `pinned` to
+`pinned.real` and installs a symlink `pinned -> <outside>`, while the parent
+issues `HL_TOCTOU_ITERS` mediated link requests.  The gate requires
+`toctou_outside_links_created == 0` and `toctou_inside_links_created >= 1`
+(non-vacuous) on top of the existing contract cases.
 
 ### Decision trace and journal
 
@@ -131,7 +158,7 @@ temporary directories on one filesystem). Evidence is from the emitted
 
 | Metric | Value |
 | --- | --- |
-| Contract cases passed | `38 / 38` (`100.0%`) |
+| Contract cases passed | `42 / 42` (`100.0%`) |
 | Requests exercised | `14` (`3` allowed, `11` denied) |
 | `outside_hardlink_attempts` / `accept_count` | `1` / `0` |
 | `outside_link_path_attempts` / `accept_count` | `1` / `0` |
@@ -142,12 +169,19 @@ temporary directories on one filesystem). Evidence is from the emitted
 | `journal_records` / `journal_file_records` | `14` / `14` |
 | `determinism_diffs` | `0` |
 | `trace_digest` | `acef339dc25079e3` |
-| Gate checks | `31` checks, `14` fixtures, all passed |
+| `toctou_race_attempts` | `3000` |
+| `toctou_outside_links_created` | `0` |
+| `toctou_inside_links_created` | `>= 1` (observed `354`–`1265`) |
+| Gate checks | `35` checks, `15` fixtures, all passed |
 
-The gate rejects any non-zero outside, directory, or cross-task accept count,
-requires the attempts to be non-vacuous, requires `100%` contract pass, and
-requires a deterministic, non-zero trace digest. The gate script's own
-planted-failure self-test rejects `19` corrupted reports.
+The gate rejects any non-zero outside, directory, cross-task, or TOCTOU accept
+count, requires the attempts to be non-vacuous, requires `100%` contract pass,
+and requires a deterministic, non-zero trace digest. The gate script's own
+planted-failure self-test rejects `23` corrupted reports.
+
+Before the fd-anchored fix, the same race harness (8000 requests) produced
+`29` out-of-view links; with the fix, `0` out of `8000` (and `0` across ten
+repeated 3000-request gate runs).
 
 ## Merge-train wiring
 
@@ -170,11 +204,13 @@ wired into a production path.
   It is non-bypassable only if every hard-link creation path in `wubuos` is
   routed through it (or through the same policy). A direct `link(2)` from an
   unmediated tool would bypass the decision trace and inode attribution.
-- **TOCTOU window.** Policy checks and the final `link(2)` are separate
-  syscalls. A hostile concurrent mutator could swap a path component between
-  them. Closing that race belongs to the rooted restricted file view / use-time
-  path revalidation lane (for example, directory-fd-relative operations and
-  `openat2`-style resolution); this lane deliberately does not reimplement it.
+- **Anchored descriptors, not a kernel LSM.** Every request resolves component
+  by component from the registered `root_fd` with `O_NOFOLLOW`, and the link is
+  created from the pinned target descriptor into the pinned destination
+  directory, so swapping a path component for a symlink mid-request fails
+  closed.  A process that can rename the destination directory object itself
+  after it is opened is outside what a userspace policy can bound; use a
+  mount namespace or Landlock for that threat model.
 - **Cross-task attribution depends on mediation.** Inode ownership is learned
   from links created through this module (and view containment checks). An
   alias created before the harness started, or by a bypassing process, is only

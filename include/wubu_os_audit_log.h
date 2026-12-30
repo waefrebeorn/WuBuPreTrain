@@ -153,6 +153,9 @@ typedef struct {
 
 typedef struct {
     WuBuOSAuditConfig cfg;
+    /* The head pin is captured by value when the log opens, so the caller's
+     * expected_head_hash buffer is never dereferenced after init. */
+    uint8_t  expected_head_hash[WUBU_OS_AUDIT_SHA256_BYTES];
     uint8_t  header_mac[WUBU_OS_AUDIT_SHA256_BYTES];
     uint8_t  head_hash[WUBU_OS_AUDIT_SHA256_BYTES];
     uint64_t record_count;

@@ -62,6 +62,18 @@ compares it against central differences and must stay below `1e-6`.
 5. **Real-time factor**: feed/flush processing time is measured with
    `CLOCK_MONOTONIC`; Gate AQ requires RTF `< 0.10` on the standard build.
 
+### Fast FFT-backed DCT (O(N log N))
+
+The orthonormal DCT-II / DCT-III pair is computed through Makhoul's reduction to
+a `2N`-point radix-2 FFT, so the hot path is `O(N log N)` time and `O(N)`
+memory instead of a naive `N*N` cosine table (`32 MB` at the maximum supported
+`frame_len = 2048`, with RTF growing linearly in `frame_len` to `0.083`). The
+stream keeps only `frame_len`-sized cosine/sine tables and a `2N` FFT buffer;
+`wubu_speech_dct_forward()` / `wubu_speech_dct_inverse()` expose the transform
+for numerical parity tests. Measured on the standard build: RTF `0.0098 ->
+0.0041` at `frame_len = 256` and `0.0828 -> 0.0046` at `frame_len = 2048`,
+with identical reconstruction SNR.
+
 ## Causal VAD and barge-in
 
 The VAD is strictly causal: it updates from the current frame only, with
@@ -110,6 +122,17 @@ configurable `vad_energy_floor`, `vad_threshold`, `vad_adapt_rate`,
 - acoustic-token to `wubuos` tool turn acceptance,
 - planted failures: corrupt low-SNR codec, NaN frame, stalled barge-in.
 
+`tests/test_nemo_speech_codec.c` (dedicated fast-DCT regression) verifies:
+
+- FFT-backed DCT-II matches a naive `O(N^2)` reference to `< 1e-9` for
+  `frame_len` in `{16, 64, 256, 1024}`,
+- DCT-II -> DCT-III round-trip error `< 1e-11`,
+- a `frame_len = 2048` stream stays O(N) in memory (RSS delta `< 4 MiB`; the
+  old `N^2` table was `32 MiB`),
+- RTF at `frame_len = 2048` stays `< 0.10` and the `rtf_2048 / rtf_256` ratio
+  stays `< 4.0` (the naive `O(N^2)` DCT scaled `~8.4x`),
+- 8-bit lossy codec SNR stays in `[30, 80)` dB at both `frame_len` sizes.
+
 Gate `AQ` in [`scripts/wubu_regression_eval.sh`](../scripts/wubu_regression_eval.sh)
 exposes `gate_aq_*` config keys and enforces every threshold above.
 
@@ -117,6 +140,7 @@ Run locally:
 
 ```bash
 make test_nemo_speech && ./test_nemo_speech
+make test_nemo_speech_codec && ./test_nemo_speech_codec
 make test_nemo_speech_san && ./test_nemo_speech_san
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
@@ -124,13 +148,19 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ## Status and caveats
 
 - Latest measured Gate AQ headline (128 seeded synthetic frames, seed `20261227`,
-  CPU only): reconstruction SNR `281.1 dB`, finite-difference gradient error
-  `2.36e-9`, interior closure `max_bn2 = 0.7993 < 0.85`, real-time factor
-  `0.021`, barge-in latency `2` frames, and `1/1` acoustic-token `wubuos`
-  tool turns accepted.
+  CPU only): 8-bit lossy DCT codec reconstruction SNR `44.96 dB` (`256 kbps`),
+  finite-difference gradient error `2.36e-9`, interior closure
+  `max_bn2 = 0.7993 < 0.85`, real-time factor `0.0041`, barge-in latency `2`
+  frames, and `1/1` acoustic-token `wubuos` tool turns accepted.
+- The FFT-backed DCT keeps the real-time factor bounded as `frame_len` grows
+  (`rtf 0.0041 -> 0.0046` from `frame_len 256` to `2048`) and drops the
+  per-stream cosine table from `32 MiB` to `O(N)` memory.
 - The signals are seeded synthetic frames, not recorded speech corpora, so the
   SNR and RTF numbers characterize the codec/streaming implementation rather
   than speech quality.
-- The module is compiled into the library and linked into `wubu_fast`, but
-  voice turns are not yet wired into the live chat loop or a CLI flag.
-- Gate AQ has not yet received an independent red-team audit.
+- The module is wired into `wubu_fast`/`wubuos_fast` via `--nemo-speech` and
+  into `wubuos` via `--voice-turn`, but voice turns are not yet wired into the
+  live chat loop.
+- The Phase 9 red-team findings on Gate AQ (identity-SNR codec, unwired module)
+  were closed in Phase 10 L4; the transformation-level and synthetic-fixture
+  caveats above remain.

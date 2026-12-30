@@ -467,10 +467,14 @@ static int run_schedule_restore(void)
     return ok ? 0 : 1;
 }
 
-static int run_trusted_clock(void)
+static int run_trusted_clock(int64_t max_wall_mono_skew_ns)
 {
     WuBuOSTrustedClockConfig cfg;
     wubu_os_clock_default_config(&cfg);
+    if (max_wall_mono_skew_ns > 0) {
+        cfg.mono_ns_fn = wubu_os_clock_host_monotonic_ns;
+        cfg.max_wall_mono_skew_ns = max_wall_mono_skew_ns;
+    }
     WuBuOSTrustedClock clk;
     int rc = wubu_os_clock_init(&clk, &cfg);
     if (rc != 0) {
@@ -491,6 +495,11 @@ static int run_trusted_clock(void)
            dec.allow ? "true" : "false", ok ? "true" : "false");
     wubu_os_clock_destroy(&clk);
     return ok ? 0 : 1;
+}
+
+int wubu_os_train_wiring_run_trusted_clock(int64_t max_wall_mono_skew_ns)
+{
+    return run_trusted_clock(max_wall_mono_skew_ns);
 }
 
 static int run_task_stop(void)
@@ -2211,7 +2220,7 @@ int wubu_os_train_wiring_run(WuBuOSTrainMode mode,
     case WUBU_OS_TRAIN_MODE_SCHEDULE_RESTORE:
         return run_schedule_restore();
     case WUBU_OS_TRAIN_MODE_TRUSTED_CLOCK:
-        return run_trusted_clock();
+        return run_trusted_clock(0);
     case WUBU_OS_TRAIN_MODE_TASK_STOP:
         return run_task_stop();
     case WUBU_OS_TRAIN_MODE_ERROR_CHANNEL:

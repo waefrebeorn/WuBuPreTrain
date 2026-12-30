@@ -130,8 +130,14 @@ int wubu_nemo_newton_schulz(double *G, size_t rows, size_t cols,
 
     double nrm = sqrt(nemo_norm2(G, mn));
     if (!isfinite(nrm)) return -3;
-    if (nrm <= 1e-15) return 0;
-    double inv_norm = 1.0 / (nrm + eps);
+    /* `eps` is a pure divide-by-zero floor: once the Frobenius norm clears
+     * it, normalize by the true norm so the polar map stays scale-invariant.
+     * Adding eps into the denominator instead (the old prelude) pushed
+     * small-norm inputs far below the Newton-Schulz singularity band and
+     * silently produced a non-orthogonal matrix (NeMo Emerging-Optimizers
+     * issue #229).  Below the floor the input is a documented no-op. */
+    if (!(nrm > eps)) return 0;
+    double inv_norm = 1.0 / nrm;
 
     /* Work on the smaller Gram orientation so the m x m products stay tiny. */
     const int transposed = (rows > cols);
@@ -287,7 +293,7 @@ void wubu_nemo_muon_cfg_default(WuBuNemoMuonCfg *cfg)
     cfg->ns_a              = 1.5;
     cfg->ns_b              = -0.5;
     cfg->ns_c              = 0.0;
-    cfg->ns_eps            = 1e-7;
+    cfg->ns_eps            = 1e-15;
     cfg->use_holo          = 1;
     cfg->holo_winding_keep = 1.0;
     cfg->weight_decay      = 0.0;

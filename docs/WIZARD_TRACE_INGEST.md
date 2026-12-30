@@ -370,6 +370,29 @@ The targeted Python gate parses the contract binary JSON and the live
 `wubuos --wizard-trace-ingest` JSON for keep-all, allow-only and partition,
 and its `--self-test` plants failure modes (kept-count mismatch, deny line in
 an allow-only corpus, equal digests, accepted tamper, non-zero empty accept).
+## Atomic corpus writes (symlink-safe)
+
+`wubu_wizard_trace_ingest_to_file` stages the corpus in the target directory
+with `open(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600)` and commits it
+with `rename(2)`. The previous writer used `fopen("<corpus>.tmp.<pid>", "wb")`,
+which follows a pre-planted symlink at that predictable name (CWE-377/CWE-59):
+a local attacker could redirect the corpus into an arbitrary file, and a
+pre-existing regular temp file from another writer was truncated. The exclusive
+open refuses any existing name; collisions advance to
+`<corpus>.tmp.<pid>.<attempt>` without touching the existing object. The temp
+file is `fsync`ed before the rename.
+
+Regression: `tests/test_wizard_trace_ingest_atomic.c` (dedicated, numeric gate).
+
+| Atomic-write gate | Before | After |
+| --- | --- | --- |
+| `symlink_temp_probes` / `symlink_temp_followed` | `2` / `2` | `2` / `0` |
+| `regular_temp_probes` / `regular_temp_clobbered` | `1` / `1` | `1` / `0` |
+| `corpus_regular` (committed regular files / writes) | `2` / `4` | `4` / `4` |
+| Assertions | `18` passed, `5` failed | `23` passed, `0` failed |
+
+References: [Rule: insecure temporary file handling (CWE-377/CWE-59)](https://github.com/usnistgov/macos_security/issues/826),
+[Symlink and TOCTOU races in privileged file handling](https://onlysecurity.com/blog/ksec_worldwide/symlink-and-toctou-races-in-privileged-file-handling-a-linux-checklist).
 
 ## Phase 20 Lane 10 red-team audit
 

@@ -14,7 +14,9 @@ Three cooperating stages:
   3. ``run_live_graft`` invokes ``wubu_fast --graft-mother-seed`` which streams
      the local slice in C, geodesically grafts teacher-pool ball rows, trains a
      matched-budget control, and verifies the held-out BPC drop and interior
-     closure (``max_bn2 < --bn2-max``).
+     closure (``max_bn2 < --bn2-max``). With ``--checkpoint`` both the control
+     and the student warm-start from the same existing checkpoint and the
+     candidate is promoted only on a held-out BPC win (rollback otherwise).
 
 Teacher/embedding vectors come from the Gate AR rotating pool
 (``wubu_teacher_pool.py``); keys are read strictly from
@@ -413,6 +415,7 @@ def run_live_graft(
     min_bpc_drop: float,
     graft_alpha: float,
     seed: int,
+    checkpoint: str | None = None,
     secrets: Iterable[str] = (),
 ) -> dict[str, Any]:
     cmd = [wubu_bin, "--graft-mother-seed", shard_path, "--scale", scale,
@@ -422,6 +425,8 @@ def run_live_graft(
            "--graft-min-bpc-drop", "%.6f" % min_bpc_drop,
            "--graft-alpha", "%.6f" % graft_alpha,
            "--seed", str(seed)]
+    if checkpoint:
+        cmd += ["--load", checkpoint]
     if block_rows > 0:
         cmd += ["--graft-block-rows", str(block_rows)]
     if max_rows > 0:
@@ -435,6 +440,53 @@ def run_live_graft(
     fields["returncode"] = rc
     fields["stderr_tail"] = output[-400:]
     return fields
+
+
+def graft_into_checkpoint(
+    wubu_bin: str,
+    checkpoint: str,
+    shard_path: str,
+    *,
+    scale: str,
+    val_path: str | None,
+    ball_path: str | None,
+    block_rows: int,
+    max_rows: int,
+    steps: int,
+    batch: int,
+    bn2_max: float,
+    min_bpc_drop: float,
+    graft_alpha: float,
+    seed: int,
+    secrets: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Graft a mother-seed shard into an EXISTING checkpoint, gated on a
+    held-out BPC win over a matched-budget control.
+
+    The C driver warm-starts both the control and the student from the same
+    checkpoint, writes only a candidate file, and promotes it atomically only
+    when the gate passes. On rejection the existing checkpoint is left byte
+    identical and ``rolled_back`` is set.
+    """
+    if not os.path.exists(checkpoint):
+        raise StreamError("checkpoint does not exist: %s" % checkpoint)
+    candidate = checkpoint + ".dory_candidate"
+    live = run_live_graft(
+        wubu_bin, shard_path, candidate, scale=scale, val_path=val_path,
+        ball_path=ball_path, block_rows=block_rows, max_rows=max_rows,
+        steps=steps, batch=batch, bn2_max=bn2_max,
+        min_bpc_drop=min_bpc_drop, graft_alpha=graft_alpha, seed=seed,
+        checkpoint=checkpoint, secrets=secrets)
+    accepted = (int(live.get("returncode", 1)) == 0
+                and int(live.get("bpc_drop_ok", 0)) == 1
+                and os.path.exists(candidate))
+    if accepted:
+        os.replace(candidate, checkpoint)
+    elif os.path.exists(candidate):
+        os.remove(candidate)
+    live["accepted"] = accepted
+    live["rolled_back"] = not accepted
+    return live
 
 
 # ---------------------------------------------------------------------------
@@ -716,7 +768,12 @@ def run_self_test(wubu_bin: str, out_path: str | None, scale: str,
 def run_live_mode(wubu_bin: str, out_path: str | None, repo: str, revision: str,
                   rows: int, block_rows: int, scale: str, bn2_max: float,
                   steps: int, batch: int, seed: int,
-                  use_pool: bool, pool_model: str) -> int:
+                  use_pool: bool, pool_model: str,
+                  checkpoint: str | None = None,
+                  shard_path: str | None = None,
+                  val_path: str | None = None,
+                  min_bpc_drop: float = 0.0,
+                  graft_alpha: float = 0.5) -> int:
     started = time.time()
     work = tempfile.mkdtemp(prefix="wubu_dory_live_")
     failures: list[str] = []
@@ -724,10 +781,16 @@ def run_live_mode(wubu_bin: str, out_path: str | None, repo: str, revision: str,
     secrets: list[str] = []
     try:
         stats = ripper.HttpStats()
-        streamer = SafetensorsStreamer(repo=repo, revision=revision,
-                                       tensor=DEFAULT_TENSOR,
-                                       block_rows=block_rows, max_rows=rows,
-                                       stats=stats)
+        if shard_path:
+            streamer = SafetensorsStreamer(shard_path=shard_path,
+                                           tensor=DEFAULT_TENSOR,
+                                           block_rows=block_rows,
+                                           max_rows=rows, stats=stats)
+        else:
+            streamer = SafetensorsStreamer(repo=repo, revision=revision,
+                                           tensor=DEFAULT_TENSOR,
+                                           block_rows=block_rows, max_rows=rows,
+                                           stats=stats)
         slice_path = os.path.join(work, "dory_slice.safetensors")
         streamed_rows = 0
         blocks = 0
@@ -773,17 +836,37 @@ def run_live_mode(wubu_bin: str, out_path: str | None, repo: str, revision: str,
                     metrics["pool_error"] = pool_mod.redact_text(str(exc), secrets)
                     ball_path = None
 
-        val_path = os.path.join(work, "val.txt")
-        write_corpus(val_path, 2048, seed ^ 0x5678)
-        final_ckpt = os.path.join(work, "dory_live.wubu")
-        live = run_live_graft(
-            wubu_bin, slice_path, final_ckpt, scale=scale, val_path=val_path,
-            ball_path=ball_path, block_rows=block_rows, max_rows=0,
-            steps=steps, batch=batch, bn2_max=bn2_max, min_bpc_drop=0.0,
-            graft_alpha=0.5, seed=seed, secrets=secrets)
+        val_path = val_path or os.path.join(work, "val.txt")
+        if not os.path.exists(val_path):
+            write_corpus(val_path, 2048, seed ^ 0x5678)
+        if checkpoint:
+            live = graft_into_checkpoint(
+                wubu_bin, checkpoint, slice_path, scale=scale,
+                val_path=val_path, ball_path=ball_path,
+                block_rows=block_rows, max_rows=0, steps=steps, batch=batch,
+                bn2_max=bn2_max, min_bpc_drop=min_bpc_drop,
+                graft_alpha=graft_alpha, seed=seed, secrets=secrets)
+            metrics["checkpoint"] = checkpoint
+            metrics["accepted"] = bool(live.get("accepted"))
+            metrics["rolled_back"] = bool(live.get("rolled_back"))
+            if not live.get("accepted"):
+                failures.append(
+                    "BPC gate rejected graft (bpc_drop=%s < %s): rolled back"
+                    % (live.get("bpc_drop"), min_bpc_drop))
+        else:
+            final_ckpt = os.path.join(work, "dory_live.wubu")
+            live = run_live_graft(
+                wubu_bin, slice_path, final_ckpt, scale=scale, val_path=val_path,
+                ball_path=ball_path, block_rows=block_rows, max_rows=0,
+                steps=steps, batch=batch, bn2_max=bn2_max, min_bpc_drop=0.0,
+                graft_alpha=graft_alpha, seed=seed, secrets=secrets)
         metrics["live"] = live
-        if live.get("returncode") != 0:
-            failures.append("live graft failed: %s" % live.get("stderr_tail", ""))
+        if not checkpoint:
+            if live.get("returncode") != 0:
+                failures.append("live graft failed: %s" % live.get("stderr_tail", ""))
+            elif float(live.get("max_bn2", 1.0)) >= bn2_max:
+                failures.append("interior closure violated: max_bn2 %.6f >= %.6f" %
+                                (float(live.get("max_bn2", 1.0)), bn2_max))
         elif float(live.get("max_bn2", 1.0)) >= bn2_max:
             failures.append("interior closure violated: max_bn2 %.6f >= %.6f" %
                             (float(live.get("max_bn2", 1.0)), bn2_max))
@@ -804,9 +887,10 @@ def run_live_mode(wubu_bin: str, out_path: str | None, repo: str, revision: str,
                                         context="live report")
         if out_path:
             atomic_write_json(out_path, report)
-        print("[live] %s rows=%d blocks=%d bpc_drop=%s max_bn2=%s" % (
+        print("[live] %s rows=%d blocks=%d bpc_drop=%s max_bn2=%s accepted=%s rolled_back=%s" % (
             "PASS" if report["passed"] else "FAIL", streamed_rows, blocks,
-            live.get("bpc_drop"), live.get("max_bn2")))
+            live.get("bpc_drop"), live.get("max_bn2"),
+            live.get("accepted"), live.get("rolled_back")))
         return 0 if report["passed"] else 1
     finally:
         for name in os.listdir(work):
@@ -843,6 +927,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="live mode: query the Gate AR teacher pool")
     ap.add_argument("--pool-model", default=pool_mod.DEFAULT_EMBED_MODEL,
                     help="embedding model id served by the Gate AR pool")
+    ap.add_argument("--checkpoint", default=None,
+                    help="live mode: graft into this EXISTING checkpoint; the "
+                         "candidate is promoted only on a held-out BPC win "
+                         "over a matched-budget control, otherwise rolled back")
+    ap.add_argument("--shard", default=None,
+                    help="live mode: read a local safetensors shard instead of "
+                         "streaming Dory2.0 over HTTP")
+    ap.add_argument("--val", default=None,
+                    help="live mode: held-out validation corpus path")
+    ap.add_argument("--graft-alpha", type=float, default=0.5,
+                    help="geodesic blend weight for the streamed seed and "
+                         "teacher-pool ball rows")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--live", action="store_true")
     args = ap.parse_args(argv)
@@ -855,7 +951,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_live_mode(args.wubu_bin, args.out, args.repo, args.revision,
                              args.rows, args.block_rows, args.scale,
                              args.bn2_max, args.steps, args.batch, args.seed,
-                             args.use_pool, args.pool_model)
+                             args.use_pool, args.pool_model,
+                             checkpoint=args.checkpoint, shard_path=args.shard,
+                             val_path=args.val,
+                             min_bpc_drop=args.min_bpc_drop,
+                             graft_alpha=args.graft_alpha)
     ap.print_help()
     return 2
 

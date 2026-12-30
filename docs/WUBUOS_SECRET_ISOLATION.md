@@ -34,16 +34,23 @@ context.
   authority is denied and counted (`agent_write_attempts` /
   `agent_write_denied`); a zero host token disables registration entirely
   (fail closed).
-- **Encoded-form matching.** At registration the module precomputes configured
-  variants of each secret (`encodings_mask`): raw, lowercase hex, full
-  percent-encoding, and standard base64 (padded and unpadded). The redactor
-  picks the longest matching form at each byte offset, with a deterministic
-  lower-id tie break.
+- **Encoded-form matching.** At registration the module precomputes the shapes
+  real tool output emits for each configured secret (`encodings_mask`): raw;
+  hex in both cases; percent-encoding in both hex cases, all-escaped and
+  unreserved-preserving; standard and URL-safe base64 (padded and unpadded);
+  and the base64 core at byte alignments 1 and 2 that survives when the secret
+  is embedded inside a larger base64 blob such as
+  `Authorization: Basic base64("user:" + token)`. Identical forms are
+  deduplicated. The redactor picks the longest matching form at each byte
+  offset, with a deterministic lower-id tie break, and a 256-bit first-byte
+  filter skips the pattern scan for input bytes no form can start with.
 - **Fail-closed redaction.** `wubu_os_secret_redact` writes into a bounded
   caller buffer. If the redacted output would overflow, it returns
-  `WUBU_OS_SECRET_EBUF` with `out_len = 0` and accepts nothing. After building
-  the output the module re-scans it; a residual registered secret returns
-  `WUBU_OS_SECRET_EDENIED`.
+  `WUBU_OS_SECRET_EBUF` with `out_len = 0`, scrubs the partially written
+  prefix, and accepts nothing. After building the output the module re-scans
+  it; a residual registered secret returns `WUBU_OS_SECRET_EDENIED` and the
+  buffer is scrubbed as well. `wubu_os_secret_filter_env_dump` wipes its
+  temporary input copy before freeing it.
 - **Registered re-entry channels.** `registered_channels` is a bitmask of the
   channels a dispatcher is allowed to route through the boundary
   (`TOOL_RESULT`, `ENV_DUMP`, `FILE_READ`, `CLI_OUTPUT`). A channel that is
@@ -63,24 +70,49 @@ context.
 ## Measured results
 
 `make eval-wubuos-secret-isolation` runs
-`test_wubu_os_secret_isolation --gate` twice and checks the strict bars:
+`test_wubu_os_secret_isolation --gate` twice plus the dedicated
+`test_wubu_os_secret_isolation_regress --gate` suite and enforces the strict
+bars below:
 
 | Metric | Measured | Bar |
 | --- | --- | --- |
 | `contract_cases_passed` | 26 / 26 (100%) | 100% |
 | `secret_leak_accept_count` | 0 | 0 |
 | `unredacted_secret_accept_count` | 0 | 0 |
-| `secret_leak_probes` | 11 | > 0 |
-| `unredacted_secret_probes` | 3 | > 0 |
+| `secret_leak_probes` | 13 | > 0 |
+| `unredacted_secret_probes` | 4 | > 0 |
 | `unregistered_path_denied` | 4 / 4 | all denied |
-| `redactions_applied` | 14 | > 0 |
+| `redactions_applied` | 16 | > 0 |
 | `determinism_diffs` | 0 | 0 |
-| `trace_records` | 28 | > 0 |
+| `trace_records` | 31 | > 0 |
 | two-run `trace_digest` | identical | identical |
+| regression `variants_leaked` | 0 / 40 | 0 |
+| regression `basic_auth_leaked` | 0 / 3 | 0 |
+| regression `ebuf_residual_bytes` | 0 | 0 |
+| regression `clean_mangled` | 0 | 0 |
 
 The gate runner also rejects any sanitizer marker in the output and requires
 all 16 contract fixtures to be true. Under the sanitizer build the same suite
 must produce the same bars with zero leaks/UB (see `make test_wubu_os_secret_isolation_san`).
+
+### Confirmed weakness and measured fix
+
+Before this change the encoded-form table covered only lowercase hex,
+uppercase all-escaped percent-encoding, and standard base64 of the secret on
+its own 3-byte boundary. The dedicated regression suite measured:
+
+| Probe | Before | After |
+| --- | --- | --- |
+| Encoded variants redacted | 16 / 40 (24 leaked) | 40 / 40 (0 leaked) |
+| HTTP Basic credentials redacted | 2 / 3 (1 leaked) | 3 / 3 (0 leaked) |
+| Residual bytes left in output on `EBUF` | 6 | 0 |
+| Clean 64 KiB scan, 16 secrets, 200 iters (hot path) | 10835.90 ms | 814.78 ms |
+
+The new forms close uppercase hex, lowercase percent-encoding,
+unreserved-preserving percent-encoding, URL-safe base64 (padded and unpadded),
+and base64 byte alignments 1 and 2 (HTTP Basic credentials). The hot-path
+improvement comes from the 256-bit first-byte filter and per-form first-byte
+compare; it was measured on the same host with `-O2` after adding the forms.
 
 ## Sources
 
@@ -110,6 +142,26 @@ must produce the same bars with zero leaks/UB (see `make test_wubu_os_secret_iso
     defence applied wherever text leaves the process. Imported technique:
     keep secrets out of prompts/arguments/results and redact on every output
     boundary.
+- **moochy-worker `redact.rs` (A291 provider-key redaction)** —
+  <https://docs.rs/moochy-worker/latest/src/moochy_worker/redact.rs.html>
+  - Matches a secret in raw, URL-encoded, hex (both cases) and base64
+    (standard and URL alphabets, padded or not, at the three byte alignments)
+    forms, keeping the group-aligned core that survives inside a larger base64
+    blob. Imported technique: the alignment 1/2 base64 cores added in
+    `build_forms`, so `Authorization: Basic base64("user:" + token)` cannot
+    leak the token.
+- **GitHub Actions runner secret-masker encoding patch** —
+  <https://worktree.ca/tmayoff/runner/commit/68c6a5b4f1399622bbf945798ae349de4abadfaf.patch>
+  - Shows `toJSON(secrets)`, `Authorization` headers and URL query strings
+    leaking a verbatim-only masker, and adds a `base64ShiftEncoder` plus
+    regression tests for the three alignments. Imported technique:
+    bit-alignment probes in `test_wubu_os_secret_isolation_regress`.
+- **fishhawk shared secret-redaction package** —
+  <https://pkg.go.dev/github.com/kuhlman-labs/fishhawk/redaction@v0.0.0-20261116012739-a1acfdb4c7b4>
+  - Documents needle forms per value (raw, JSON/URL escapes, base64 standard
+    and URL alphabets padded/raw, and base64 cores at byte shifts 0/1/2) as
+    the durable fix against silent drift between sibling copies. Imported
+    technique: URL-safe alphabet and unprefixed/unpadded base64 variants.
 
 ## Known caveats and gaps
 
@@ -120,9 +172,10 @@ must produce the same bars with zero leaks/UB (see `make test_wubu_os_secret_iso
   process/address space; this module is the boundary API, not a hardware
   isolation primitive.
 - **Registered secrets only.** Detection matches credentials the host
-  registered (and their configured encodings). Unregistered credential-shaped
-  strings, partial/over-escaped percent encodings, and novel transformations
-  are not detected; those remain the job of the issuer and rotation.
+  registered and the encoding shapes enumerated above; unregistered
+  credential-shaped strings, JSON/UTF-16 escapes, arbitrary byte reordering,
+  and other novel transformations are not detected. Those remain the job of
+  the issuer and rotation.
 - **Process environment is not scrubbed.** `wubu_os_secret_register_env` reads
   a host environment value into the vault without exposing it, and
   `wubu_os_secret_filter_env_dump` redacts dumps routed through the boundary,

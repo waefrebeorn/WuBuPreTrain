@@ -49,6 +49,32 @@ typedef struct {
     uint64_t             file_size;
 } WuBuShard;
 
+/* Caller-supplied validation policy. Defaults live only in
+ * wubu_shard_validation_default_cfg(); callers may override every field. */
+typedef struct {
+    uint64_t max_header_bytes;          /* 0 => no header-size cap */
+    uint64_t max_values_scan;           /* 0 => scan all tensor values */
+    bool     require_finite;            /* finite-scan rejects NaN / +-Inf */
+    bool     reject_duplicate_names;    /* reject duplicate tensor keys */
+    bool     reject_overlapping_spans;  /* reject overlapping data_offsets */
+    bool     reject_out_of_bounds;      /* reject spans past file_size */
+} WuBuShardValidationCfg;
+
+typedef struct {
+    uint64_t tensors_checked;
+    uint64_t duplicate_names;
+    uint64_t overlapping_spans;
+    uint64_t out_of_bounds_spans;
+    uint64_t values_scanned;
+    uint64_t nan_values;
+    uint64_t inf_values;
+    uint64_t header_bytes;
+    bool     ok;
+} WuBuShardValidationReport;
+
+void wubu_shard_validation_default_cfg(WuBuShardValidationCfg *cfg);
+void wubu_shard_validation_report_init(WuBuShardValidationReport *report);
+
 uint32_t    wubu_shard_dtype_size(WuBuShardDtype dt);
 const char *wubu_shard_dtype_name(WuBuShardDtype dt);
 
@@ -61,12 +87,29 @@ uint16_t wubu_f32_to_f16(float f);
 /* Parse a safetensors header (8-byte LE header_len + JSON tensor table). */
 int  wubu_shard_parse_header_buf(const uint8_t *buf, size_t len, WuBuShard *out);
 int  wubu_shard_load_header(const char *path, WuBuShard *out);
+
+/* Config-driven header load. Uses the real file size, rejects headers larger
+ * than cfg->max_header_bytes, and validates every tensor span against EOF. */
+int  wubu_shard_load_header_cfg(const char *path,
+                                const WuBuShardValidationCfg *cfg,
+                                WuBuShard *out,
+                                WuBuShardValidationReport *report);
+
+/* Validate a parsed tensor manifest against a known file size. Duplicate
+ * names, overlapping [begin,end) spans, and out-of-bounds spans are counted;
+ * the cfg switches decide whether each class fails closed. */
+int  wubu_shard_validate_manifest(const WuBuShard *shard,
+                                  uint64_t file_size,
+                                  const WuBuShardValidationCfg *cfg,
+                                  WuBuShardValidationReport *report);
+
 void wubu_shard_free(WuBuShard *s);
 const WuBuShardTensorInfo *wubu_shard_find(const WuBuShard *s, const char *name);
 
 /* Read an arbitrary N-D block of a tensor into a float32 row-major buffer.
  * The reader streams in <= 16 MiB chunks (bounded memory). Returns 0 and sets
- * *out_count on success. */
+ * *out_count on success. When `shard` is non-NULL, tensor spans are checked
+ * against shard->file_size before any read. */
 int wubu_shard_read_tensor_slice(const char *path, const WuBuShard *shard,
                                  const WuBuShardTensorInfo *tensor,
                                  const uint64_t *start, const uint64_t *count,
@@ -76,6 +119,17 @@ int wubu_shard_read_tensor_slice(const char *path, const WuBuShard *shard,
 int wubu_shard_read_tensor_full(const char *path, const WuBuShard *shard,
                                 const WuBuShardTensorInfo *tensor,
                                 float *out, size_t out_cap, size_t *out_count);
+
+/* Streaming finite-value scan for one tensor (tensor != NULL) or every tensor
+ * in the shard (tensor == NULL). Values are decoded through the bounded slice
+ * reader in WUBU_SHARD_SLICE_BUF_BYTES-bounded chunks. Counts NaN and +-Inf;
+ * fails closed when cfg->require_finite is set. `report` accumulates counters
+ * (initialize with wubu_shard_validation_report_init). */
+int wubu_shard_validate_values(const char *path,
+                               const WuBuShard *shard,
+                               const WuBuShardTensorInfo *tensor,
+                               const WuBuShardValidationCfg *cfg,
+                               WuBuShardValidationReport *report);
 
 /* ------------------------------------------------------------------------- *
  * Bounded-memory row-block streaming iterator

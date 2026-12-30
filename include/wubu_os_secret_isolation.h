@@ -48,7 +48,12 @@ extern "C" {
 #define WUBU_OS_SECRET_CHANNEL_FILE_READ   (1u << 2)
 #define WUBU_OS_SECRET_CHANNEL_CLI_OUTPUT  (1u << 3)
 
-/* Encodings of a registered secret that the redactor also matches. */
+/* Encodings of a registered secret that the redactor also matches.  Each
+ * enabled encoding expands to the shapes real tool output emits: hex in both
+ * cases, percent-encoding in both hex cases (all-escaped and
+ * unreserved-preserving), standard and URL-safe base64 (padded and unpadded),
+ * and the base64 core at byte alignments 1 and 2 for a secret embedded in a
+ * larger base64 blob (e.g. an HTTP Basic credential). */
 #define WUBU_OS_SECRET_ENC_RAW      (1u << 0)
 #define WUBU_OS_SECRET_ENC_HEX      (1u << 1)
 #define WUBU_OS_SECRET_ENC_PERCENT  (1u << 2)

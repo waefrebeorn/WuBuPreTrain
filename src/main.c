@@ -1,5 +1,6 @@
 #include "wubu_pretrain.h"
 #include "wubu_bench.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,10 +34,49 @@ static void print_result(const char *tier_label, const WuBuPretrainResult *r)
            r->c0_init, r->c0_final, r->c1_init, r->c1_final, r->so_orthog_err);
 }
 
+static void print_usage(FILE *out)
+{
+    fprintf(out,
+        "Usage: wubu_pretrain [--demo | --bench] [options]\n"
+        "  --demo                 run all 3 spaces x 3 compute tiers\n"
+        "  --bench                run the standard CPU benchmark suite\n"
+        "  --space <name>         shakespeare | goku | joint\n"
+        "  --tier <name>          tiny | mid | hive\n"
+        "  --workers <n>          worker count in [1, %d]\n"
+        "  --budget-kb <kb>       total working-set budget in KiB\n"
+        "  --steps <n>            training steps in [1, 100000000]\n"
+        "  --order <order>        row | z tile order\n"
+        "  --f16 / --no-f16       force register f16 on / off\n"
+        "  --help, -h             show this help and exit\n",
+        WUBU_HIVE_MAX_WORKERS);
+}
+
+/* strtol with full-string validation: reject empty, trailing junk, and overflow. */
+static int parse_long_strict(const char *s, long *out)
+{
+    if (!s || s[0] == '\0') return -1;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return -1;
+    *out = v;
+    return 0;
+}
+
+static bool require_value(int i, int argc, const char *flag)
+{
+    if (i + 1 < argc) return true;
+    fprintf(stderr, "ERROR: %s requires a value\n", flag);
+    return false;
+}
+
 int main(int argc, char **argv)
 {
     bool run_demo  = (argc == 1);
     bool run_bench = false;
+    bool demo_requested = false;
+    bool bench_requested = false;
+    bool tier_set = false;
     int space_sel = -1;
     WuBuComputeTier tier = WUBU_TIER_HIVE;
     int override_workers = 0;
@@ -46,9 +86,17 @@ int main(int argc, char **argv)
     int override_f16 = -1;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--demo") == 0) run_demo = true;
-        else if (strcmp(argv[i], "--bench") == 0) { run_bench = true; run_demo = false; }
-        else if (strcmp(argv[i], "--space") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--demo") == 0) {
+            run_demo = true;
+            demo_requested = true;
+        } else if (strcmp(argv[i], "--bench") == 0) {
+            run_bench = true;
+            bench_requested = true;
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "--space") == 0) {
+            if (!require_value(i, argc, argv[i])) return 2;
             i++;
             if (strcmp(argv[i], "shakespeare") == 0) space_sel = WUBU_SPACE_SHAKESPEARE;
             else if (strcmp(argv[i], "goku") == 0)   space_sel = WUBU_SPACE_GOKU_2D;
@@ -57,7 +105,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, "ERROR: --space must be shakespeare, goku, or joint\n");
                 return 2;
             }
-        } else if (strcmp(argv[i], "--tier") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--tier") == 0) {
+            if (!require_value(i, argc, argv[i])) return 2;
             i++;
             if (strcmp(argv[i], "tiny") == 0)      tier = WUBU_TIER_TINY;
             else if (strcmp(argv[i], "mid") == 0)  tier = WUBU_TIER_MID;
@@ -66,28 +115,37 @@ int main(int argc, char **argv)
                 fprintf(stderr, "ERROR: --tier must be tiny, mid, or hive\n");
                 return 2;
             }
-        } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
-            long v = atol(argv[++i]);
-            if (v < 1 || v > 1024) {
-                fprintf(stderr, "ERROR: --workers %ld out of accepted range [1, 1024]\n", v);
+            tier_set = true;
+        } else if (strcmp(argv[i], "--workers") == 0) {
+            if (!require_value(i, argc, argv[i])) return 2;
+            long v = 0;
+            if (parse_long_strict(argv[++i], &v) != 0 ||
+                v < 1 || v > (long)WUBU_HIVE_MAX_WORKERS) {
+                fprintf(stderr, "ERROR: --workers %s out of accepted range [1, %d]\n",
+                        argv[i], WUBU_HIVE_MAX_WORKERS);
                 return 2;
             }
             override_workers = (int)v;
-        } else if (strcmp(argv[i], "--budget-kb") == 0 && i + 1 < argc) {
-            long v = atol(argv[++i]);
-            if (v < 1 || v > (long)(SIZE_MAX / 1024u)) {
-                fprintf(stderr, "ERROR: --budget-kb %ld out of accepted range\n", v);
+        } else if (strcmp(argv[i], "--budget-kb") == 0) {
+            if (!require_value(i, argc, argv[i])) return 2;
+            long v = 0;
+            if (parse_long_strict(argv[++i], &v) != 0 || v < 1 ||
+                (unsigned long)v > ((unsigned long)SIZE_MAX / 1024ul)) {
+                fprintf(stderr, "ERROR: --budget-kb %s out of accepted range\n", argv[i]);
                 return 2;
             }
             override_budget_kb = (size_t)v;
-        } else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
-            long v = atol(argv[++i]);
-            if (v < 1 || v > 100000000L) {
-                fprintf(stderr, "ERROR: --steps %ld out of accepted range [1, 100000000]\n", v);
+        } else if (strcmp(argv[i], "--steps") == 0) {
+            if (!require_value(i, argc, argv[i])) return 2;
+            long v = 0;
+            if (parse_long_strict(argv[++i], &v) != 0 || v < 1 || v > 100000000L) {
+                fprintf(stderr, "ERROR: --steps %s out of accepted range [1, 100000000]\n",
+                        argv[i]);
                 return 2;
             }
             override_steps = (int)v;
-        } else if (strcmp(argv[i], "--order") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--order") == 0) {
+            if (!require_value(i, argc, argv[i])) return 2;
             i++;
             if (strcmp(argv[i], "row") == 0) override_order = WUBU_TILE_ROW_MAJOR;
             else if (strcmp(argv[i], "z") == 0) override_order = WUBU_TILE_Z_ORDER;
@@ -95,14 +153,38 @@ int main(int argc, char **argv)
                 fprintf(stderr, "ERROR: --order must be row or z\n");
                 return 2;
             }
-        } else if (strcmp(argv[i], "--f16") == 0) override_f16 = 1;
-        else {
-            fprintf(stderr, "ERROR: unknown argument %s\n", argv[i]);
+        } else if (strcmp(argv[i], "--f16") == 0) {
+            override_f16 = 1;
+        } else if (strcmp(argv[i], "--no-f16") == 0) {
+            override_f16 = 0;
+        } else {
+            fprintf(stderr, "ERROR: unknown argument %s (try --help)\n", argv[i]);
             return 2;
         }
     }
 
-    if (run_bench) return wubu_bench_run_all();
+    if (demo_requested && bench_requested) {
+        fprintf(stderr, "ERROR: --demo and --bench cannot be combined\n");
+        return 2;
+    }
+
+    bool any_overrides = (space_sel >= 0) || tier_set || override_workers > 0 ||
+                         override_budget_kb > 0 || override_steps > 0 ||
+                         override_order >= 0 || override_f16 >= 0;
+
+    if (run_bench) {
+        if (any_overrides) {
+            fprintf(stderr, "ERROR: --bench does not accept training overrides\n");
+            return 2;
+        }
+        return wubu_bench_run_all();
+    }
+
+    if (run_demo && any_overrides) {
+        fprintf(stderr, "ERROR: --demo ignores --space/--tier/--workers/--budget-kb/--steps/--order/--f16; "\
+                        "drop --demo to run a single configuration\n");
+        return 2;
+    }
 
     printf("================================================================================\n");
     printf("  ~ WuBuPreTrain ~  Plato's Key (AVX2+FMA + Persistent Hive + WuBuMath)\n");
@@ -132,6 +214,14 @@ int main(int argc, char **argv)
         if (override_steps > 0)     cfg.steps                = override_steps;
         if (override_order >= 0)    cfg.tile_order           = (WuBuTileOrder)override_order;
         if (override_f16 >= 0)      cfg.use_register_f16     = (override_f16 != 0);
+        if (cfg.working_budget_bytes < cfg.tile_budget_bytes) {
+            fprintf(stderr,
+                    "ERROR: working budget %zu B is smaller than tile scratch budget %zu B; "\
+                    "raise --budget-kb to at least %zu\n",
+                    cfg.working_budget_bytes, cfg.tile_budget_bytes,
+                    (cfg.tile_budget_bytes + 1023u) / 1024u);
+            return 2;
+        }
         WuBuPretrainResult res;
         if (wubu_pretrain_run(&cfg, &res) != 0) { fprintf(stderr, "ERROR\n"); return 1; }
         print_result(wubu_tier_name(tier), &res);

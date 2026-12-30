@@ -122,6 +122,7 @@ typedef struct {
     uint64_t recovered_crashes;
     uint64_t commit_rollbacks;
     uint64_t allowed_accesses;
+    uint64_t recovery_rejections;
 } WuBuOSFsStats;
 
 typedef struct {

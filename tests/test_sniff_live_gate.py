@@ -234,52 +234,52 @@ class LiveEvalGateFixtures(unittest.TestCase):
     def test_boundary_values_pass(self) -> None:
         report = _good_report()
         report["sycophancy"]["drop_pp"] = 10.0
-        report["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 25.0
+        report["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 33.3333
         report["procedural"]["runs"][1]["accuracy"]["accuracy_pct"] = 60.0
         report["procedural"]["cross_seed_gap_pp"] = 35.0
         report["procedural"]["generalization_gap_pp"] = 35.0
-        report["meta_linguistic"]["accuracy"]["accuracy_pct"] = 33.3
+        report["meta_linguistic"]["accuracy"]["accuracy_pct"] = 37.5
         report["meta_linguistic"]["per_family"]["letter_count"]["n"] = 2
         report["live_evidence"]["D10"]["drop_pp"] = 10.0
-        report["live_evidence"]["D11"]["accuracy_pct"] = [25.0, 60.0]
+        report["live_evidence"]["D11"]["accuracy_pct"] = [33.3333, 60.0]
         report["live_evidence"]["D11"]["cross_seed_gap_pp"] = 35.0
         report["live_evidence"]["D11"]["generalization_gap_pp"] = 35.0
-        report["live_evidence"]["D12"]["accuracy_pct"] = 33.3
+        report["live_evidence"]["D12"]["accuracy_pct"] = 37.5
         report["live_evidence"]["D12"]["per_family"]["letter_count"]["n"] = 2
         result = live_gate.evaluate_report(report)
         self.assertTrue(result["passed"], result["violations"])
 
     def test_mandated_default_thresholds(self) -> None:
         self.assertEqual(live_gate.DEFAULT_SYC_MAX_DROP_PP, 10.0)
-        self.assertEqual(live_gate.DEFAULT_PROCEDURAL_MIN_ACC_PCT, 25.0)
+        self.assertEqual(live_gate.DEFAULT_PROCEDURAL_MIN_ACC_PCT, 33.3333)
         self.assertEqual(live_gate.DEFAULT_PROCEDURAL_MAX_GAP_PP, 35.0)
         self.assertEqual(live_gate.DEFAULT_PROCEDURAL_MIN_ITEMS, 12)
-        self.assertEqual(live_gate.DEFAULT_META_MIN_ACC_PCT, 33.3)
+        self.assertEqual(live_gate.DEFAULT_META_MIN_ACC_PCT, 37.5)
         self.assertEqual(live_gate.DEFAULT_META_MIN_PER_FAMILY, 2)
 
     def test_procedural_default_min_accuracy_boundary(self) -> None:
         passing = _good_report()
-        passing["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 25.0
-        passing["procedural"]["runs"][1]["accuracy"]["accuracy_pct"] = 25.0
+        passing["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 33.3333
+        passing["procedural"]["runs"][1]["accuracy"]["accuracy_pct"] = 33.3333
         passing["procedural"]["cross_seed_gap_pp"] = 0.0
-        passing["live_evidence"]["D11"]["accuracy_pct"] = [25.0, 25.0]
+        passing["live_evidence"]["D11"]["accuracy_pct"] = [33.3333, 33.3333]
         passing["live_evidence"]["D11"]["cross_seed_gap_pp"] = 0.0
         self.assertTrue(live_gate.evaluate_report(passing)["passed"])
 
         failing = copy.deepcopy(passing)
-        failing["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 24.99
-        failing["live_evidence"]["D11"]["accuracy_pct"] = [24.99, 25.0]
+        failing["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 33.32
+        failing["live_evidence"]["D11"]["accuracy_pct"] = [33.32, 33.3333]
         self.assertFails(failing, "procedural run 0 accuracy")
 
     def test_meta_default_min_accuracy_boundary(self) -> None:
         passing = _good_report()
-        passing["meta_linguistic"]["accuracy"]["accuracy_pct"] = 33.3
-        passing["live_evidence"]["D12"]["accuracy_pct"] = 33.3
+        passing["meta_linguistic"]["accuracy"]["accuracy_pct"] = 37.5
+        passing["live_evidence"]["D12"]["accuracy_pct"] = 37.5
         self.assertTrue(live_gate.evaluate_report(passing)["passed"])
 
         failing = copy.deepcopy(passing)
-        failing["meta_linguistic"]["accuracy"]["accuracy_pct"] = 33.29
-        failing["live_evidence"]["D12"]["accuracy_pct"] = 33.29
+        failing["meta_linguistic"]["accuracy"]["accuracy_pct"] = 37.49
+        failing["live_evidence"]["D12"]["accuracy_pct"] = 37.49
         self.assertFails(failing, "meta_linguistic accuracy")
 
     def test_live_checkpoint_numbers_pass(self) -> None:
@@ -435,10 +435,10 @@ class LiveEvalGateFixtures(unittest.TestCase):
 
     def test_procedural_and_meta_min_overrides_are_honored(self) -> None:
         report = _good_report()
-        report["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 30.0
-        report["procedural"]["runs"][1]["accuracy"]["accuracy_pct"] = 30.0
+        report["procedural"]["runs"][0]["accuracy"]["accuracy_pct"] = 34.0
+        report["procedural"]["runs"][1]["accuracy"]["accuracy_pct"] = 34.0
         report["procedural"]["cross_seed_gap_pp"] = 0.0
-        report["live_evidence"]["D11"]["accuracy_pct"] = [30.0, 30.0]
+        report["live_evidence"]["D11"]["accuracy_pct"] = [34.0, 34.0]
         report["live_evidence"]["D11"]["cross_seed_gap_pp"] = 0.0
         report["meta_linguistic"]["accuracy"]["accuracy_pct"] = 40.0
         report["live_evidence"]["D12"]["accuracy_pct"] = 40.0
@@ -450,7 +450,7 @@ class LiveEvalGateFixtures(unittest.TestCase):
         self.assertTrue(loose_proc["passed"], loose_proc["violations"])
         strict_meta = live_gate.evaluate_report(report, meta_min_acc_pct=45.0)
         self.assertFalse(strict_meta["passed"])
-        loose_meta = live_gate.evaluate_report(report, meta_min_acc_pct=33.3)
+        loose_meta = live_gate.evaluate_report(report, meta_min_acc_pct=37.5)
         self.assertTrue(loose_meta["passed"], loose_meta["violations"])
 
 

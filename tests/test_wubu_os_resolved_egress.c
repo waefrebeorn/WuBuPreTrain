@@ -471,7 +471,7 @@ static void test_custom_blocks(void)
     }
     record_case("custom_cidr_v6_denied", custom_v6);
 
-    static const char *const outside[] = {"198.51.100.7"};
+    static const char *const outside[] = {"8.8.8.8"};
     bool outside_ok = check_resolution(&re, "docs.example.com", 443u, 52u, true,
                                        outside, 1u, &decision, &pin) &&
                       decision.allowed;

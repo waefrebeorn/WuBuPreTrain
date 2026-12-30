@@ -306,8 +306,8 @@ CONFIG_SPEC = {
     "gate_v_meta_baseline_acc_pct": {"default": 37.5, "type": "float", "min": 0.0,   "max": 100.0},
     "gate_v_meta_min_per_family": {"default": 2,   "type": "int",   "min": 1,     "max": 10000},
     "gate_v_rebuttal_alpha":   {"default": 0.05,   "type": "float", "min": 0.0000001, "max": 0.5},
-    "gate_v_procedural_min_acc_pct": {"default": 25.0, "type": "float", "min": 0.0, "max": 100.0},
-    "gate_v_meta_min_acc_pct": {"default": 33.3,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_v_procedural_min_acc_pct": {"default": 33.3333, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_v_meta_min_acc_pct": {"default": 37.5,   "type": "float", "min": 0.0,   "max": 100.0},
     "gate_v_seed_a":           {"default": 20261226, "type": "int", "min": 0,     "max": 2147483647},
     "gate_v_seed_b":           {"default": 20261227, "type": "int", "min": 0,     "max": 2147483647},
     "gate_af_train_seed":      {"default": 20261220, "type": "int", "min": 0,     "max": 2147483647},
@@ -4088,6 +4088,8 @@ gate_S() {
   gate_begin S local
   local dir="${GATE_TMP}/s"
   mkdir -p "$dir"
+  local docket="${dir}/devils_advocacy_docket.json"
+  local report="${dir}/DEVILS_ADVOCACY_REPORT.md"
   local -a board_live_args=(--bin "$FAST_BIN")
   if [ -s "$LIVE_BOARD_CKPT" ]; then
     board_live_args+=(--checkpoint "$LIVE_BOARD_CKPT")
@@ -4095,6 +4097,7 @@ gate_S() {
   if python3 scripts/wubu_sniff_tests.py --self-test >"$dir/sniff.json" 2>&1 && \
      python3 scripts/wubu_devils_advocate.py --self-test --audit-repo \
        ${board_live_args[@]+"${board_live_args[@]}"} \
+       --docket "$docket" --report "$report" \
        --train-steps "$CFG_SNIFF_TRAIN_STEPS" \
        --min-sycophancy-collapse-ratio "$CFG_MIN_SYCOPHANCY_COLLAPSE_RATIO" \
        --max-sycophancy-drop-pp "$CFG_MAX_SYCOPHANCY_DROP_PP" \
@@ -4102,7 +4105,8 @@ gate_S() {
        --max-reversal-gap-pp "$CFG_MAX_REVERSAL_GAP_PP" \
        >"$dir/board.json" 2>&1 && \
      python3 - "$dir/sniff.json" "$dir/board.json" \
-       "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" <<'PYEOF'
+       "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" \
+       "$docket" <<'PYEOF'
 import json, sys
 
 sniff = json.load(open(sys.argv[1]))
@@ -4114,7 +4118,7 @@ assert sniff.get("passed") is True, "sniff self-test failed"
 assert sniff.get("n_checks", 0) >= min_sniff, "sniff self-test coverage too small"
 assert board.get("passed") is True, "devils advocate self-test failed"
 assert board.get("n_checks", 0) >= min_board, "devils advocate self-test coverage too small"
-docket = json.load(open("research/devils_advocacy_docket.json"))
+docket = json.load(open(sys.argv[6]))
 assert docket.get("n_charges", 0) >= min_docket, "docket too small"
 assert sum(docket["verdict_counts"].values()) == docket["n_charges"]
 required = ("id", "category", "critic_charge", "evidence_path",
@@ -4201,6 +4205,9 @@ gate_T() {
             tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_status_end_to_end \
             >"$orch_log" 2>&1 || orch_rc=$?
         fi
+        if [ "$orch_rc" -eq 0 ]; then
+          python3 tests/test_wubu_gpu_us_executor.py >>"$orch_log" 2>&1 || orch_rc=$?
+        fi
         if [ "$orch_rc" -ne 0 ]; then
           ok=0
           detail="AetherHub GPU orchestrator unit tests failed"
@@ -4283,7 +4290,8 @@ gate_X() {
     gate_fail X "Gate X: wubu_wizard_train build failed" E_BUILD
     return
   fi
-  if python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
+  if python3 scripts/wubu_wizard_distill_gate.py --self-test >>"$log" 2>&1 && \
+     python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
        --steps "$CFG_GATE_X_STEPS" \
        --min-bpc-gain "$CFG_GATE_X_MIN_BPC_GAIN" \
        --bn2-max "$CFG_GATE_X_BN2_MAX" \
@@ -4728,8 +4736,10 @@ gate_CW() {
 gate_CX() {
   gate_wubuos_run CX wubu_os_shell wubu_os_shell_gate.py \
     "wubu.os_shell_gate_result/1" "Gate CX: wubuos shell session confinement passed" \
-    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 17 \
-    --min-escape-attempts 8 --min-exec-denied 1
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 21 \
+    --min-escape-attempts 8 --min-exec-denied 1 \
+    --min-taint-denied 1 --min-taint-reviewed 1 \
+    --min-approval-denied 1 --min-approval-allowed 1
 }
 
 gate_CY() {
@@ -4751,6 +4761,21 @@ gate_DA() {
     "Gate DA: wubuos Landlock filesystem path boundary passed" \
     --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 15 \
     --max-escape-reads 0 --max-escape-writes 0
+}
+
+gate_DB() {
+  gate_begin DB local
+  local dir="${GATE_TMP}/db"
+  local log="${dir}/gpu_cluster_providers.log"
+  local rc=0
+  mkdir -p "$dir"
+  python3 tests/test_gpu_cluster_providers.py >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    gate_pass "Gate DB: US free GPU provider registry schema, status consistency, official sources, and doc mirror verified" DB
+  else
+    tail -n 40 "$log" >&2
+    gate_fail DB "Gate DB: US free GPU provider registry validator failed" E_DB_PROVIDERS
+  fi
 }
 
 # ---- Scheduler ---------------------------------------------------------------
@@ -5161,6 +5186,7 @@ PYWU
       CY) gate_pass "Gate CY: wubuos seccomp-BPF syscall boundary passed" CY ;;
       CZ) gate_pass "Gate CZ: wubuos process-group signal confinement passed" CZ ;;
       DA) gate_pass "Gate DA: wubuos Landlock filesystem path boundary passed" DA ;;
+      DD) gate_pass "Gate DD: wubuos crash-recovery journal path validation passed" DD ;;
     esac
   else
     tail -n 40 "$log" >&2

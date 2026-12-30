@@ -43,6 +43,8 @@ int    wubu_absorb_clamp(double *x, uint32_t dim, double c,
 int    wubu_absorb_mobius_add(const double *x, const double *y, uint32_t dim,
                               double c, double max_norm_ratio, double eps,
                               double *out);
+/* Fréchet (Karcher) mean via line-searched Riemannian gradient descent;
+ * monotone in total squared geodesic dispersion. Returns 0 or -1. */
 int    wubu_absorb_frechet_mean(const double *pts, size_t n, uint32_t dim,
                                 double c, double eps, size_t max_iter,
                                 double *mean_out);

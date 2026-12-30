@@ -531,18 +531,30 @@ int wubu_os_vmem_rollback(WuBuOsVersionedMemory *m, const char *key,
         return WUBU_OS_VMEM_ENOHISTORY;
     }
     uint8_t restored_digest[WUBU_OS_VMEM_DIGEST_BYTES];
-    vmem_sha256(snap.value_len > 0u ? snap.value : NULL, snap.value_len,
-                restored_digest);
-    bool mismatch = memcmp(restored_digest, snap.digest,
-                           WUBU_OS_VMEM_DIGEST_BYTES) != 0;
+    bool corrupt = snap.value_len > 0u && snap.value == NULL;
+    if (!corrupt) {
+        vmem_sha256(snap.value_len > 0u ? snap.value : NULL, snap.value_len,
+                    restored_digest);
+        corrupt = memcmp(restored_digest, snap.digest,
+                         WUBU_OS_VMEM_DIGEST_BYTES) != 0;
+    }
+    if (corrupt) {
+        /* Fail closed: a snapshot whose bytes do not match the digest it was
+         * stored with must never become the live value. */
+        free(snap.value);
+        m->stats.rollback_mismatch_count++;
+        m->stats.rollback_reject_count++;
+        vmem_trace_append(m, WUBU_OS_VMEM_OP_ROLLBACK, WUBU_OS_VMEM_DECISION_REJECT,
+                          WUBU_OS_VMEM_REASON_CORRUPT, key, key_len,
+                          expected_version, observed, observed,
+                          r->value, r->value_len);
+        return WUBU_OS_VMEM_ECORRUPT;
+    }
     free(r->value);
     r->value = snap.value;
     r->value_len = snap.value_len;
-    memcpy(r->digest, snap.digest, WUBU_OS_VMEM_DIGEST_BYTES);
+    memcpy(r->digest, restored_digest, WUBU_OS_VMEM_DIGEST_BYTES);
     r->version = ++m->next_version;
-    if (mismatch) {
-        m->stats.rollback_mismatch_count++;
-    }
     m->stats.rollback_accept_count++;
     m->stats.commits++;
     if (out_version) *out_version = r->version;
@@ -647,6 +659,7 @@ static const char *vmem_reason_name(uint32_t reason)
         case WUBU_OS_VMEM_REASON_BOUND: return "bound";
         case WUBU_OS_VMEM_REASON_BUFFER: return "buffer";
         case WUBU_OS_VMEM_REASON_NOMEM: return "nomem";
+        case WUBU_OS_VMEM_REASON_CORRUPT: return "corrupt";
         default: return "unknown";
     }
 }

@@ -314,9 +314,21 @@ void wubu_os_agent_default_config(WuBuOSAgentCfg *cfg)
     cfg->seed                   = 1u;
     cfg->journal_enabled        = true;
     cfg->sync_on_write          = false;
+    cfg->audit_enabled          = false;
+    wubu_os_audit_default_config(&cfg->audit);
+    cfg->audit_kind             = 0u;
+    cfg->audit_target           = 0u;
     cfg->os.kv_journal          = true;
     cfg->os.kv_sync             = false;
     cfg->os.kv_recover          = true;
+}
+
+static void agent_audit_config(const WuBuOSAgentCfg *cfg,
+                               WuBuOSAuditConfig *out)
+{
+    *out = cfg->audit;
+    snprintf(out->agent_root, sizeof(out->agent_root), "%s",
+             cfg->workspace_root);
 }
 
 int wubu_os_agent_validate_config(const WuBuOSAgentCfg *cfg)
@@ -335,6 +347,13 @@ int wubu_os_agent_validate_config(const WuBuOSAgentCfg *cfg)
     if (cfg->continuation_max_bytes < 64u) return WUBU_OS_EINVAL;
     if ((uint64_t)cfg->continuation_max_bytes > (uint64_t)AGENT_REC_MAX_PAYLOAD) {
         return WUBU_OS_EINVAL;
+    }
+    if (cfg->audit_enabled) {
+        WuBuOSAuditConfig audit;
+        agent_audit_config(cfg, &audit);
+        int arc = wubu_os_audit_validate_config(&audit);
+        if (arc != WUBU_OS_AUDIT_OK) return arc;
+        if (cfg->audit_kind == 0u) return WUBU_OS_EINVAL;
     }
     return wubu_os_validate_config(&cfg->os);
 }
@@ -548,6 +567,23 @@ int wubu_os_agent_recover(WuBuOSAgent *a, WuBuOSAgentRecoveryReport *out)
     memset(&rep, 0, sizeof(rep));
 
     if (!a->cfg.journal_enabled) {
+        if (a->cfg.audit_enabled) {
+            WuBuOSAuditInfo info;
+            memset(&info, 0, sizeof(info));
+            int av = wubu_os_audit_verify(&a->audit, &info);
+            rep.audit_records = info.record_count;
+            memcpy(rep.audit_head, info.head_hash, WUBU_OS_AGENT_SHA256_BYTES);
+            if (av != WUBU_OS_AUDIT_OK || info.record_count != 0u) {
+                rep.audit_verified = false;
+                if (out) *out = rep;
+                return WUBU_OS_AGENT_EAUDIT;
+            }
+            rep.audit_verified = true;
+            a->stats.audit_records = info.record_count;
+            memcpy(a->stats.audit_head, info.head_hash,
+                   WUBU_OS_AGENT_SHA256_BYTES);
+            a->stats.audit_verified = true;
+        }
         if (out) *out = rep;
         return WUBU_OS_OK;
     }
@@ -663,6 +699,28 @@ int wubu_os_agent_recover(WuBuOSAgent *a, WuBuOSAgentRecoveryReport *out)
         return WUBU_OS_ECRC;
     }
 
+    if (a->cfg.audit_enabled) {
+        WuBuOSAuditInfo info;
+        memset(&info, 0, sizeof(info));
+        int av = wubu_os_audit_verify(&a->audit, &info);
+        rep.audit_records = info.record_count;
+        memcpy(rep.audit_head, info.head_hash, WUBU_OS_AGENT_SHA256_BYTES);
+        if (av != WUBU_OS_AUDIT_OK ||
+            info.record_count != (uint64_t)state.turn) {
+            free(state.buf);
+            (void)close(fd);
+            rep.records_scanned = off;
+            rep.committed_replayed = committed;
+            rep.torn_tail = torn;
+            rep.audit_verified = false;
+            rep.corruption_detected = false;
+            rep.applied = false;
+            if (out) *out = rep;
+            return WUBU_OS_AGENT_EAUDIT;
+        }
+        rep.audit_verified = true;
+    }
+
     uint64_t rolled = 0u;
     uint64_t truncated = 0u;
     if (torn) {
@@ -699,6 +757,12 @@ int wubu_os_agent_recover(WuBuOSAgent *a, WuBuOSAgentRecoveryReport *out)
     a->journal_seq = committed;
     a->stats.journal_replayed += committed;
     a->stats.journal_rollbacks += rolled;
+    if (a->cfg.audit_enabled) {
+        a->stats.audit_records = rep.audit_records;
+        memcpy(a->stats.audit_head, rep.audit_head,
+               WUBU_OS_AGENT_SHA256_BYTES);
+        a->stats.audit_verified = true;
+    }
     a->stats.recovered = true;
 
     rep.records_scanned = committed + rolled;
@@ -977,6 +1041,33 @@ int wubu_os_agent_turn(WuBuOSAgent *a, const char *expr,
                                   payload, sizeof(payload));
     if (jrc != WUBU_OS_OK) return jrc;
 
+    if (a->cfg.audit_enabled) {
+        WuBuOSAuditEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.tick = (uint64_t)res.turn;
+        ev.kind = a->cfg.audit_kind;
+        ev.verdict = os_accepted ? (uint32_t)WUBU_OS_AUDIT_VERDICT_ALLOW
+                                 : (uint32_t)WUBU_OS_AUDIT_VERDICT_DENY;
+        ev.target = a->cfg.audit_target;
+        size_t audit_tool = len;
+        if (audit_tool >= sizeof(ev.tool)) audit_tool = sizeof(ev.tool) - 1u;
+        if (audit_tool > 0u) memcpy(ev.tool, expr, audit_tool);
+        if (res.tool_valid) {
+            snprintf(ev.detail, sizeof(ev.detail), "turn=%u value=%llu",
+                     res.turn, (unsigned long long)res.value);
+        } else {
+            snprintf(ev.detail, sizeof(ev.detail), "turn=%u error=%s",
+                     res.turn, res.error);
+        }
+        int arc = wubu_os_audit_append(&a->audit, &ev);
+        if (arc != WUBU_OS_AUDIT_OK) return arc;
+        a->stats.audit_appended++;
+        a->stats.audit_records = a->audit.record_count;
+        memcpy(a->stats.audit_head, a->audit.head_hash,
+               WUBU_OS_AGENT_SHA256_BYTES);
+        a->stats.audit_verified = true;
+    }
+
     a->turn = res.turn;
     if (os_accepted) {
         a->accepted = next_accepted;
@@ -1011,6 +1102,10 @@ static void agent_release(WuBuOSAgent *a)
         (void)close(a->journal_fd);
         a->journal_fd = -1;
     }
+    if (a->audit_ready) {
+        wubu_os_audit_destroy(&a->audit);
+        a->audit_ready = false;
+    }
     if (a->ready) {
         wubu_os_destroy(&a->os);
     }
@@ -1041,6 +1136,20 @@ int wubu_os_agent_init(WuBuOSAgent *a, const WuBuOSAgentCfg *cfg)
 
     int mrc = agent_mkdir_p(a->workspace_dir);
     if (mrc != WUBU_OS_OK) return mrc;
+
+    if (cfg->audit_enabled) {
+        WuBuOSAuditConfig acfg;
+        agent_audit_config(cfg, &acfg);
+        int arc = wubu_os_audit_init(&a->audit, &acfg);
+        if (arc != WUBU_OS_AUDIT_OK) {
+            agent_release(a);
+            return arc;
+        }
+        a->audit_ready = true;
+        a->stats.audit_records = a->audit.record_count;
+        memcpy(a->stats.audit_head, a->audit.head_hash,
+               WUBU_OS_AGENT_SHA256_BYTES);
+    }
 
     a->continuation_cap = (size_t)cfg->continuation_max_bytes;
     a->continuation = (char *)calloc(a->continuation_cap, 1u);

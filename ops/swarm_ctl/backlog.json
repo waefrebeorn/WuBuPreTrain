@@ -1,0 +1,68 @@
+[
+ {
+  "id": "daemon-fix",
+  "title": "Fix training daemon best-checkpoint tracking",
+  "after": "verified-merge",
+  "task": "Fix scripts/wubu_daemon.sh: (1) best_val_bpc=1.9281 was a stale value from a missing checkpoint, so wubu.best.wubu (measured 1.9633) was never replaced by the better wubu.wubu (1.9431). Anchor best_val_bpc on a fresh measurement of wubu.best.wubu at startup. (2) Only promote on healthy cycles, and require fineweb BPC not to regress. (3) Scope pkill of stream_parquet.py and pgrep of wubu_fast to this REPO_DIR. (4) Resume the cycle counter from loop_state.json. Add a regression test."
+ },
+ {
+  "id": "devils-addenda",
+  "title": "Stop Gate S erasing Devil's Advocacy addenda",
+  "after": "verified-merge",
+  "task": "scripts/wubu_devils_advocate.py regenerates docs/DEVILS_ADVOCACY_REPORT.md and drops later addenda, and the regression run rewrites research/devils_advocacy_docket.json. Make the regression run leave tracked files unchanged (write outputs to an ignored path or preserve addenda). Add a regression test that the tree stays clean."
+ },
+ {
+  "id": "resume-training",
+  "title": "Keep real CPU training running",
+  "after": "",
+  "job": "live"
+ },
+ {
+  "id": "gpu-stamp",
+  "title": "Validate and launch AetherHub GPU training",
+  "after": "verified-merge",
+  "job": "gpu"
+ },
+ {
+  "id": "dory-seed",
+  "title": "Dory2.0 4B mother-seed grafting",
+  "after": "verified-merge",
+  "task": "Wire Dory2.0 mother-seed grafting (scripts/wubu_dory_live_graft.py, wubu_fast --graft-mother-seed/--absorb-mother-seed) so it can graft into an EXISTING trained checkpoint instead of only a fresh tiny model. Gate acceptance on a held-out BPC win over a matched-budget control, with rollback. Test on a copy of /workspace/wubu-live/checkpoints/wubu.best.wubu (never modify the original). Expose it through scripts/wubu_daemon.sh loop_config so the live trainer can use it."
+ },
+ {
+  "id": "beat-chance",
+  "title": "Scorecard above 28.58% random baseline",
+  "after": "verified-merge",
+  "task": "Find why the eval_scorecard.py macro acc_norm (25.27%) is below the 28.58% random baseline on /workspace/wubu-live/checkpoints/wubu.best.wubu. Check scoring bugs (length normalization, prompt formatting, label alignment) first, then training. Prove any fix on a copy of that checkpoint with a held-out scorecard gain, and wire the training change into scripts/wubu_daemon.sh loop_config."
+ },
+ {
+  "id": "d10-d12",
+  "title": "Clear D10/D11/D12 at p<0.05",
+  "after": "verified-merge",
+  "task": "Improve D10 sycophancy, D11 procedural overfitting and D12 meta-linguistic results measured by scripts/wubu_sniff_tests.py. Wire a training curriculum (see scripts/wubu_rl_curriculum.py) into scripts/wubu_daemon.sh that does not leak the evaluation items. Measure before and after on a copy of /workspace/wubu-live/checkpoints/wubu.best.wubu."
+ },
+ {
+  "id": "niah",
+  "title": "Clear NIAH weakness (2/4, p=0.2617)",
+  "after": "verified-merge",
+  "task": "Improve NIAH retrieval (currently 2/4, p=0.2617; see scripts/wubu_longctx_1m_live.py). Wire long-context retrieval training into scripts/wubu_daemon.sh and measure before and after on a copy of /workspace/wubu-live/checkpoints/wubu.best.wubu with enough trials for a meaningful p-value."
+ },
+ {
+  "id": "seed7",
+  "title": "Fix wizard self-teacher seed 7 loss",
+  "task": "Fix the wizard self-teacher seed 7 loss (bpc_gain=-0.0008304082648 in feat/phase21-l21-wizard-seed-losses). Measure seeds 7, 42, 43, 44, 99 before and after. Do not weaken the gate.",
+  "after": "verified-merge"
+ },
+ {
+  "id": "calibrated-scale",
+  "title": "Make calibrated scaling the default",
+  "task": "Make calibrated physics scaling (--continual-scale-calibrate) the safe default so a neutral tiny model no longer triggers GROW_LOOP and relies on BPC rollback. Measure before and after.",
+  "after": "verified-merge"
+ },
+ {
+  "id": "roadmap-sync",
+  "title": "Sync mindpalace and ROADMAP_TO_OPUS55",
+  "after": "verified-merge",
+  "task": "Update docs/ROADMAP_TO_OPUS55.md to reflect the current merged state, using /workspace/WuBuPreTrain/docs/ROADMAP_TO_OPUS55.md as the starting text. Only claim what is verified. Also copy /workspace/WuBuPreTrain/scripts/wubu_cpu_gate_lock.sh into the repo if missing."
+ }
+]

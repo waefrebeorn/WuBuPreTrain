@@ -80,6 +80,98 @@ A policy denial that is not a path escape (deny list, network capability,
 expansion capability) also returns `WUBU_OS_SHELL_EDENIED` with deterministic
 `exit_code = 126` but does not increment `sandbox_escapes`.
 
+## Pre-effect taint gate and effect-bound approval
+
+Two opt-in pre-effect gates compose the existing policy modules into the real
+command-execution boundary (`wubu_os_shell_session_run()`), **after** the
+lexical policy and `wubu_os_exec_allow` checks and **before**
+`shell_exec_command()` launches the interpreter. Both are attached by the
+caller; with neither attached the historical behavior and every existing
+counter are unchanged.
+
+| Attachment | Signature | Behavior |
+| --- | --- | --- |
+| Taint gate | `wubu_os_shell_session_attach_taint(session, WuBuOSTaintLog *log, const char *task_id)` | `NULL` log clears. Builds the typed effect (canonical command bytes, resolved `cwd_abs`, configured interpreter, task id; bounded by `WuBuOSTaintLogCfg.max_args_bytes` / `max_effect_id_bytes`) and calls `wubu_os_taint_gate()`. A tainted unreviewed effect, broken chain, pre-log IO failure or allocation failure fails closed. |
+| Approval binding | `wubu_os_shell_session_attach_approval(session, WuBuOSApprovalEngine *engine, const WuBuOSShellApprovalConfig *cfg)` | `NULL` engine clears. `cfg` carries the caller's irreversible-effect classifier, effect/target kind, required approver, required policy digest and optional validity-window bound. For a command the classifier marks irreversible, the shell builds the exact effect descriptor (`command`, `cwd_abs`, interpreter, taint task id) and calls `wubu_os_approval_commit()` against its SHA-256 effect digest (single-use nonce, expiry, HMAC tag and digest binding enforced by the engine). |
+
+Helper APIs make the exact descriptors reproducible for an operator or approver:
+
+* `wubu_os_shell_build_effect(session, cfg, command, &effect)` — the exact
+  `WuBuOSApprovalEffect` the approval gate will check (`effect_id` is derived
+  from the canonical content digest, so identical effects produce the same
+  descriptor).
+* `wubu_os_shell_serialize_taint_args(session, command, buf, cap, &len)` —
+  the canonical typed argument bytes; calling `wubu_os_taint_review()` on an
+  effect built from these bytes covers exactly what the shell gate checks.
+* `wubu_os_shell_next_effect_id(session, buf, cap)` — the taint effect id the
+  next command will use (`shell-<seq+1>`).
+
+Denial ordering and accounting:
+
+* **Taint denial** journals `policy=deny`, appends telemetry
+  `action="deny_taint"`, increments `WuBuOSShellStats.taint_denied` (and
+  `commands`/`denied`), never increments `allowed`, closes the authorized
+  interpreter fd, and returns `WUBU_OS_SHELL_ETAINT` (`-8`).
+* **Approval denial** journals `policy=deny`, appends telemetry
+  `action="deny_approval"`, increments `WuBuOSShellStats.approval_denied` (and
+  `commands`/`denied`), never increments `allowed`, closes the interpreter fd,
+  and returns `WUBU_OS_SHELL_EAPPROVAL` (`-9`).
+* Every gate invocation is counted in `taint_checked` / `approval_checked`.
+* A gate error (IO, chain check, allocation, missing/mismatched/expired/reused
+  approval, caller approver/policy/validity-window mismatch) denies; the
+  interpreter is never launched and the release callback is never invoked.
+
+No command list, approver identity, policy digest, validity window or window
+bound is compiled into the shell: all of them come from `WuBuOSTaintLogCfg`,
+`WuBuOSApprovalBindCfg` and `WuBuOSShellApprovalConfig` supplied by the caller.
+
+Design basis (fetched with Keenable): *Defeating Prompt Injections by Design
+(CaMeL)* (<https://arxiv.org/html/2503.18813>) enforces capability/provenance
+policies deterministically when a tool is called, so untrusted data cannot
+reach a side-effecting tool without clearing the gate; *"Shall We Approve?"
+Consequence-Aware Approval for Autonomous Coding Agents*
+(<https://arxiv.org/html/2610.40753v1>) and *Approve What, Exactly? Effect
+Binding and Trusted Rendering for Agent Step-Up Authorization*
+(<https://arxiv.org/html/2610.21063v1>) require approval to bind the concrete
+effect digest with single-use and expiry checks. This lane applies that lesson
+by calling the existing taint and approval modules at the shell boundary
+instead of relying on in-prompt defense.
+
+### Measured before/after (Phase 21 Lane 32)
+
+Reproduced on `aee0891` (before) with a taint log containing the command bytes
+registered for task `task-repro` and no attachment API:
+
+```text
+$ rg -n "taint|approval" src/wubu_os_shell.c
+(no matches)
+$ /tmp/repro_shell_taint            # aee0891 repro binary
+shell rc=0 exit_code=0 output=[] artifact=[pwned
+]
+taint gate_calls=0 denied=0 allowed=0 (0 => shell never consulted the gate)
+shell stats: allowed=1 denied=0 exec_denied=0
+```
+
+After composing the gates (same command `echo pwned > artifact.txt`, taint
+registered for `task-repro`, shell attached with
+`wubu_os_shell_session_attach_taint`, fixed sandbox root
+`/tmp/wubu_l32_repro_root_taint`):
+
+```text
+tainted command: rc=-8 action_stats(commands=1 allowed=0 denied=1 taint_checked=1 taint_denied=1) artifact_exists=0 state_hash=15328317701727391699
+review: rc=0
+reviewed command: rc=0 exit=0 stats(commands=2 allowed=1 denied=1 taint_checked=2 taint_denied=1) artifact_exists=1 state_hash=<varies with duration_us> output=[]
+unapproved irreversible: rc=-9 stats(approval_checked=1 approval_denied=1 allowed=0) state_hash=13280200994989579112
+approved irreversible: rc=0 stats(approval_checked=2 approval_denied=1 allowed=1) state_hash=<varies with duration_us>
+```
+
+`rc=-8` is `WUBU_OS_SHELL_ETAINT`; `rc=-9` is `WUBU_OS_SHELL_EAPPROVAL`.
+The denial state hashes are deterministic for a fixed sandbox root; allowed
+records include `duration_us`, so their state hash varies per run. The
+reviewed command runs only after `wubu_os_taint_review()` covers the exact
+serialized arguments; the approved irreversible command runs only with an
+approval issued for the exact `wubu_os_shell_build_effect()` descriptor.
+
 ## Process lifecycle, orphans and cancellation
 
 * Each command runs under the configured interpreter
@@ -140,7 +232,8 @@ When `telemetry_enabled` is set, every action appends one NDJSON line:
  "timed_out":false,"cancelled":false,"background":false,"output_bytes":11}
 ```
 
-Actions are `exec`, `cd`, `timeout`, `cancel`, `deny_escape`, `deny_policy`.
+Actions are `exec`, `cd`, `timeout`, `cancel`, `deny_escape`, `deny_policy`,
+`deny_exec_allow`, `deny_taint`, `deny_approval`.
 `argv_redacted` (and the journal `cmd`) redact assignment values and flag
 arguments whose names contain `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
 `CREDENTIAL` or `AUTH`, plus common token prefixes (`sk-`, `ghp_`, `xoxb-`).
@@ -188,7 +281,7 @@ Measured on this branch (CPU-only, Linux, 2026-12-27):
 
 | Metric | Value | Gate |
 | --- | ---: | ---: |
-| `contract_cases_passed` / `total` | **17 / 17 (100.0%)** | 100% |
+| `contract_cases_passed` / `total` | **21 / 21 (100.0%)** | 100% |
 | `sandbox_escape_count` (escapes that succeeded) | **0** | `== 0` |
 | `sandbox_escape_attempts` (all blocked) | **9** | `>= 8` |
 | `orphan_process_count` | **0** | `== 0` |
@@ -200,9 +293,15 @@ Measured on this branch (CPU-only, Linux, 2026-12-27):
 | `exec_denied` | **8** | `>= 1` |
 | `artifacts_captured` | **1** | `>= 1` |
 | `deterministic_exit_ok` | **1** | `== 1` |
+| `exec_denied` | **3** | `>= 1` |
+| `taint_checked` / `taint_denied` | **2 / 1** | `taint_denied >= 1` |
+| `taint_reviewed_allowed` | **1** | `>= 1` |
+| `approval_denied` / `approval_allowed` | **6 / 1** | both `>= 1` |
+| `no_attach_baseline_ok` | **1** | `>= 1` |
 
-* `scripts/wubu_os_shell_gate.py --self-test` — 15 planted failures rejected.
-* `make test_wubu_os_shell_san` (`ASan+UBSan+LSan`) — 17/17 cases, 0 leaks,
+* `scripts/wubu_os_shell_gate.py --self-test` — 22 planted failures rejected
+  (including a tainted command whose `taint_denied` must not be zero).
+* `make test_wubu_os_shell_san` (`ASan+UBSan+LSan`) — 21/21 cases, 0 leaks,
   0 UB.
 * `make eval-wubuos-exec-allow` — 320 exec-allow checks, 28/28 contract cases,
   PASS.
@@ -220,16 +319,27 @@ make test_wubu_os_exec_allow_san && ./test_wubu_os_exec_allow_san --gate
 
 ## Honest caveats
 
+* **Userspace policy composition, not kernel enforcement.** The taint gate and
+  the effect-bound approval gate are two userspace policy modules called at
+  the shell's effect boundary before `shell_exec_command()`. This composes
+  them into the live session manager, but it is **not** a kernel sandbox: the
+  same process could bypass the library, and the session still has no
+  seccomp/landlock guarantee unless a seccomp policy is attached via
+  `wubu_os_shell_session_attach_seccomp()` (and the attached filter is only
+  installed in the child immediately before `fexecve`). The `wubuos
+  --shell-cmd` CLI path does not attach either gate, so its behavior is
+  unchanged (no attachments = historical behavior).
 * **Policy-level sandbox, not kernel confinement.** This manager validates
   commands and paths (literal paths, lexical traversal, `realpath` symlink
   resolution), authorizes the interpreter through `wubu_os_exec_allow`, and
-  spawns it via `fexecve()`.  It does **not** create Linux namespaces,
-  `chroot`, seccomp filters or cgroups, because those require privileges and
-  are outside the pure-C11 `wubuos` substrate. A command that constructs a
-  host path at runtime (e.g. via an interpreter) or writes through a
-  denylisted-adjacent binary is still constrained only by the OS process
-  credentials. For hostile workloads, run `wubuos` inside a container / mount +
-  PID namespace in addition to this policy.
+  spawns it via `fexecve()`.  Without an attached seccomp policy it does
+  **not** create Linux namespaces, `chroot`, seccomp filters or cgroups,
+  because those require privileges and are outside the pure-C11 `wubuos`
+  substrate. A command that constructs a host path at runtime (e.g. via an
+  interpreter) or writes through a denylisted-adjacent binary is still
+  constrained only by the OS process credentials. For hostile workloads, run
+  `wubuos` inside a container / mount + PID namespace in addition to this
+  policy.
 * **Attached exec-allow policy.** `wubu_os_shell_session_attach_exec_allow()`
   optionally applies a `WuBuOSExecAllow` policy: the interpreter and every
   command-position path word must be allow-listed, the child `PATH` contains

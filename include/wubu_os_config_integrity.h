@@ -9,10 +9,16 @@
  *
  * This module verifies those bytes against a caller-supplied integrity key
  * using HMAC-SHA256 domain-separated per artifact kind and name.  A seal
- * records the content MAC, the content length and the author that produced
- * it.  An owner-wide seal is trusted only when the keyed MAC matches; a seal
- * written by the agent is always rejected as agent-rewritten, even when the
- * MAC matches.  A missing seal or a mismatched MAC is rejected as untrusted.
+ * records the content MAC, the content length, a monotonic owner generation
+ * and the author that produced it.  An owner-wide seal is trusted only when
+ * the keyed MAC matches; a seal written by the agent is always rejected as
+ * agent-rewritten, even when the MAC matches.  A missing seal or a mismatched
+ * MAC is rejected as untrusted.
+ *
+ * A seal also carries a caller-owned monotonic generation.  The verifier
+ * compares it against a caller-supplied freshness floor and rejects anything
+ * below that floor as rolled back, so restoring an older legitimately
+ * owner-sealed artifact is not trusted startup state.
  *
  * Every verification produces a deterministic WuBuOSConfigIntegrityDecision
  * (and a session trace digest) so the decision can be replayed as a
@@ -44,6 +50,7 @@ extern "C" {
 #define WUBU_OS_CONFIG_INTEGRITY_EMISSING   (-22)
 #define WUBU_OS_CONFIG_INTEGRITY_ETAMPER    (-23)
 #define WUBU_OS_CONFIG_INTEGRITY_EREWRITTEN (-24)
+#define WUBU_OS_CONFIG_INTEGRITY_EROLLBACK  (-25)
 
 typedef enum {
     WUBU_OS_CONFIG_INTEGRITY_KIND_CONFIG = 1,
@@ -61,7 +68,8 @@ typedef enum {
     WUBU_OS_CONFIG_INTEGRITY_DECISION_REWRITTEN = 3,
     WUBU_OS_CONFIG_INTEGRITY_DECISION_TAMPERED = 4,
     WUBU_OS_CONFIG_INTEGRITY_DECISION_BAD_KEY = 5,
-    WUBU_OS_CONFIG_INTEGRITY_DECISION_BAD_FORMAT = 6
+    WUBU_OS_CONFIG_INTEGRITY_DECISION_BAD_FORMAT = 6,
+    WUBU_OS_CONFIG_INTEGRITY_DECISION_ROLLED_BACK = 7
 } WuBuOSConfigIntegrityDecisionCode;
 
 /* Caller-supplied key bytes; never stored or copied into a seal. */
@@ -74,6 +82,7 @@ typedef struct {
 typedef struct {
     uint32_t kind;                                     /* WuBuOSConfigIntegrityKind  */
     uint32_t author;                                   /* WuBuOSConfigIntegrityAuthor*/
+    uint64_t generation;                               /* monotonic owner generation */
     uint64_t content_len;                              /* sealed artifact byte length*/
     uint8_t  content_mac[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES];
     uint8_t  seal_mac[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES];
@@ -86,6 +95,7 @@ typedef struct {
     uint32_t code;                                     /* decision code            */
     uint32_t author;
     bool     trusted;
+    uint64_t generation;
     uint64_t content_len;
     uint8_t  expected_mac[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES];
     uint8_t  actual_mac[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES];
@@ -96,12 +106,14 @@ typedef struct {
     size_t config_len;
     const char *config_name;
     const WuBuOSConfigIntegritySeal *config_seal;      /* NULL means missing       */
+    uint64_t config_min_generation;                    /* freshness floor, 0 = none*/
 
     bool memory_present;
     const void *memory_bytes;
     size_t memory_len;
     const char *memory_name;
     const WuBuOSConfigIntegritySeal *memory_seal;      /* NULL means missing       */
+    uint64_t memory_min_generation;                    /* freshness floor, 0 = none*/
 } WuBuOSConfigIntegritySessionInput;
 
 typedef struct {
@@ -124,12 +136,23 @@ int wubu_os_config_integrity_mac(const WuBuOSConfigIntegrityKey *key,
                                  uint8_t out[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES]);
 
 /* Create a seal for the supplied bytes.  The author is recorded verbatim;
- * the session-start loader rejects agent-authored seals by design. */
+ * the session-start loader rejects agent-authored seals by design.  The
+ * seal is minted at generation 0 (no freshness claim). */
 int wubu_os_config_integrity_seal(const WuBuOSConfigIntegrityKey *key,
                                   uint32_t kind, uint32_t author,
                                   const char *name,
                                   const void *bytes, size_t len,
                                   WuBuOSConfigIntegritySeal *out);
+
+/* Create a seal at a caller-chosen monotonic owner generation.  The
+ * generation is bound into both keyed MACs so it cannot be edited without
+ * the key. */
+int wubu_os_config_integrity_seal_generation(const WuBuOSConfigIntegrityKey *key,
+                                             uint32_t kind, uint32_t author,
+                                             uint64_t generation,
+                                             const char *name,
+                                             const void *bytes, size_t len,
+                                             WuBuOSConfigIntegritySeal *out);
 
 /* Verify one artifact.  Fills a deterministic decision for every outcome,
  * including missing seals, key errors and malformed inputs. */
@@ -138,6 +161,16 @@ int wubu_os_config_integrity_verify(const WuBuOSConfigIntegrityKey *key,
                                     const void *bytes, size_t len,
                                     const WuBuOSConfigIntegritySeal *seal,
                                     WuBuOSConfigIntegrityDecision *out);
+
+/* Verify one artifact against a freshness floor.  A seal whose generation is
+ * below min_generation is rejected as rolled_back even when both MACs are
+ * valid; min_generation 0 accepts any generation. */
+int wubu_os_config_integrity_verify_fresh(const WuBuOSConfigIntegrityKey *key,
+                                          uint32_t kind, const char *name,
+                                          const void *bytes, size_t len,
+                                          const WuBuOSConfigIntegritySeal *seal,
+                                          uint64_t min_generation,
+                                          WuBuOSConfigIntegrityDecision *out);
 
 /* Session-start loader: verifies configuration (required) and memory
  * (optional when memory_present is false) before trusting startup state. */

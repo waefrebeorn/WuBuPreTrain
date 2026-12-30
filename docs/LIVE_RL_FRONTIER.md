@@ -13,6 +13,7 @@ The implementation is timeless and config-driven:
 | `include/wubu_live_rl.h` | Public API + config/report structs |
 | `src/wubu_live_rl.c` | Task suites, exact verifiers, GRPO loop, rollback, report |
 | `tests/test_live_rl.c` | Unit + live integration + planted rollback fixtures |
+| `tests/test_live_rl_gradcheck.c` | Finite-difference check of the digit-restricted policy gradient |
 | `scripts/wubu_live_rl_gate.py` | Gate AT numeric gate |
 | `src/wubu_main.c` | `--rl-train` / `--rl-eval` CLI wiring in `wubu` / `wubu_fast` |
 
@@ -64,9 +65,14 @@ unsafe OS expression is rejected outright (`WUBU_LIVE_RL_ERR_VERIFIER`).
 3. The exact verifier scores each rollout; per-position (digit) rewards are
    group-normalised with `wubu_rlvr_group_advantages`.
 4. `ppo_epochs` clipped-surrogate passes are applied with a frozen reference
-   policy (`ref_copy`) supplying the KL penalty; gradients come from
-   `wubu_seq_last_token_loss_grad` and are applied with a config-driven AdamW
-   step and global gradient clip.
+   policy (`ref_copy`) supplying the KL penalty.  The ratio and the k3 KL are
+   defined over the digit-restricted policy `p_digit = softmax('0'..'9')`, so
+   the gradient is `∇(-log p_digit(a))`, computed by
+   `wubu_live_rl_digit_policy_grad()` from
+   `wubu_seq_last_token_loss_grad()` plus the digit-renormalisation correction
+   `-Σ_d p_digit(d) ∇(-log p_full(d))` (the raw full-vocabulary CE gradient is
+   not the gradient of the policy being optimised).  Gradients are applied
+   with a config-driven AdamW step and global gradient clip.
 5. Stability guards track the per-step KL estimate and the maximum ball norm
    (`max_bn2`) returned by every gradient call. Any KL / ball-norm /
    non-finite violation restores the best snapshot and stops the run.
@@ -114,34 +120,55 @@ randomly initialised 1-layer `d_model=32` tiny model (`--scale tiny --seed
 
 | Run | Held-out exact before | Held-out exact after | Per-domain after (math / code / os) | Steps (of 100) | Rollbacks | Params changed | max_bn2 | mean KL |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| seed 11 / holdout 71 | 0/12 = 0.0000 | **3/12 = 0.2500** | 0.25 / 0.25 / 0.25 | 80 | 1 | 93,250 | 0.7383 | 0.1849 |
-| seed 13 / holdout 77 | 0/12 = 0.0000 | **4/12 = 0.3333** | 0.25 / 0.25 / 0.50 | 60 | 1 | 93,314 | 0.7336 | 0.1840 |
+| seed 11 / holdout 71 | 0/12 = 0.0000 | **2/12 = 0.1667** | 0.00 / 0.25 / 0.25 | 40 | 1 | 77,506 | 0.7419 | 0.1408 |
+| seed 13 / holdout 77 | 0/12 = 0.0000 | **2/12 = 0.1667** | 0.25 / 0.25 / 0.00 | 40 | 1 | 77,570 | 0.7235 | 0.2290 |
+
+(Run with the corrected digit-restricted policy gradient.  Before that fix the
+same two seeds reported `0.2500` and `0.3333`; across six seeds the corrected
+run is statistically indistinguishable — mean held-out exact 0.153 vs 0.167 —
+so the fix is a correctness fix, not an accuracy claim.)
 
 Run 1 report (`--rl-report`):
 
 ```text
-[WuBu LIVE-RL] steps=80 tasks=160 rollouts=1280 rollbacks=1
-heldout 0.0000->0.2500 (math 0.0000->0.2500 code 0.0000->0.2500 os 0.0000->0.2500)
-loss=0.0037 kl=0.1849 max_kl=31.9714 max_bn2=0.7383 changed=93250 finite=1
+[WuBu LIVE-RL] steps=40 tasks=80 rollouts=640 rollbacks=1
+heldout 0.0000->0.1667 (math 0.0000->0.0000 code 0.0000->0.2500 os 0.0000->0.2500)
+loss=0.0028 kl=0.1408 max_kl=10.0868 max_bn2=0.7419 changed=77506 finite=1
 ```
 
-The saved checkpoint re-evaluates identically with `--rl-eval --load`:
+Run 2 (seed 13) report:
 
 ```text
-[wubu_load] /tmp/wubu_live_rl_best.wubu: loaded 28/28 tensors, 0 newly initialized
-[WuBu LIVE-RL-EVAL] tasks=12 exact=3 overall=0.2500 math=0.2500 code=0.2500 os=0.2500 finite=1
-```
-
-Run 2 (seed 13) saved checkpoint re-evaluation:
-
-```text
-[WuBu LIVE-RL-EVAL] tasks=12 exact=4 overall=0.3333 math=0.2500 code=0.2500 os=0.5000 finite=1
+[WuBu LIVE-RL] steps=40 tasks=80 rollouts=640 rollbacks=1
+heldout 0.0000->0.1667 (math 0.0000->0.2500 code 0.0000->0.2500 os 0.0000->0.0000)
+loss=0.0046 kl=0.2290 max_kl=48.2745 max_bn2=0.7235 changed=77570 finite=1
 ```
 
 Both runs end with `rollbacks=1`: an evaluation point regressed past
 `max_drop_pp = 5.0` pp, the best snapshot was restored, and training stopped
 early; the reported "after" accuracy and the saved checkpoint are the best
 snapshot, not the regressed state.
+
+## Digit-policy gradient check
+
+The GRPO ratio and the k3 KL are defined over the digit-restricted policy
+`p_digit = softmax('0'..'9' logits)`.  `wubu_seq_last_token_loss_grad()`
+returns the gradient of the *full-vocabulary* cross-entropy, whose gradient
+differs by the digit renormaliser
+`Z = Σ_d p_full('0' + d)`: `∇(-log p_digit(a)) = ∇(-log p_full(a)) - Σ_d
+p_digit(d) ∇(-log p_full(d))`.  Using the raw full-vocabulary gradient makes
+the update scale with `Z` (about 0.045 for a byte-vocab model) and leaks
+probability mass onto non-digit tokens: on the tiny test model the old
+direction has cosine 0.678 with the correct one.
+
+`wubu_live_rl_digit_policy_grad()` applies the correction and is covered by
+`tests/test_live_rl_gradcheck.c` (`make test_live_rl_gradcheck`), which
+central-differences `-log p_digit(action | prompt)` over the model parameters:
+
+- corrected gradient max relative error `1.12e-2` / `7.92e-3` over 2039 / 1428
+  significant parameters (float32 finite-difference noise floor);
+- the uncorrected full-vocabulary CE gradient fails the same check with max
+  relative error `2.53e6` / `3.55e6`, so a revert of the fix is caught.
 
 ## Gate AT
 

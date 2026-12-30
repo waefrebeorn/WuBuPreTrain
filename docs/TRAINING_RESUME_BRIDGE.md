@@ -132,6 +132,37 @@ and the explicit CLI overrides emit the expected config-hash warning because
 they intentionally differ from the checkpoint's stored config. The production
 daemon only passes flags present in `checkpoints/loop_config.json`.
 
+### Best-checkpoint anchoring, healthy-cycle promotion, and process scoping
+
+Confirmed weakness (Lane 83): `best_val_bpc` was read straight from
+`sitrep.json`, so a stale `1.9281` recorded for a now-missing checkpoint blocked
+the better current checkpoint (`wubu.wubu` measured `1.9431`) from replacing
+`wubu.best.wubu` (freshly re-measured `1.9633`). Promotion also ran on
+non-healthy cycles and did not check FineWeb regression, `pkill`/`pgrep`
+matched processes in every worktree on the host, and the cycle counter always
+restarted at `0`.
+
+Fixed in `scripts/wubu_daemon.sh`:
+
+- startup re-evaluates `wubu.best.wubu` on both validation files and anchors
+  `best_val_bpc`/`best_fineweb_val_bpc` on that fresh measurement (`None` when
+  the checkpoint is absent, so the next verified healthy checkpoint can promote);
+- promotion runs only when `status == "healthy"`, checkpoint verify passes,
+  `max_bn2 < 0.99`, the slop gate passes, and FineWeb BPC does not regress vs
+  the incumbent best (a missing FineWeb measurement holds promotion);
+  `best_val_bpc` is updated only after the copy succeeds;
+- `stream_parquet.py` sweeps and `wubu_fast` manual-run detection are scoped to
+  `$REPO_DIR` via `/proc/<pid>/cmdline` and `/proc/<pid>/exe`;
+- the cycle counter resumes from `checkpoints/loop_state.json`.
+
+Regression: `python3 tests/test_wubu_daemon.py` drives the real script against a
+deterministic stub repo (5 cases: startup anchor + healthy promotion + cycle
+resume, FineWeb no-regression hold, non-healthy `stream_retry` hold, process
+scoping, in-repo manual `wubu_fast` yield). Measured before the fix: 4/5 failed
+(stale anchor `1.9281`, promoted a FineWeb-regressing checkpoint, promoted on
+`stream_retry`, out-of-repo `wubu_fast` blocked training). After the fix: 5/5
+passed.
+
 ## 4. AetherHub GPU bridge (`scripts/wubu_gpu_full_send.sh`)
 
 `bash scripts/wubu_gpu_full_send.sh --dry-run` was executed on this worktree

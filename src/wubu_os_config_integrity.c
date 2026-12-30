@@ -296,7 +296,7 @@ int wubu_os_config_integrity_mac(const WuBuOSConfigIntegrityKey *key,
 /* ------------------------------------------------------------------------- */
 
 static void integ_content_mac(const WuBuOSConfigIntegrityKey *key,
-                              uint32_t kind, uint32_t author,
+                              uint32_t kind, uint32_t author, uint64_t generation,
                               const char *name, size_t name_len,
                               const void *bytes, size_t len,
                               uint8_t out[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES])
@@ -304,10 +304,11 @@ static void integ_content_mac(const WuBuOSConfigIntegrityKey *key,
     IntegHmac hm;
     integ_hmac_init(&hm, key->bytes, key->len);
     integ_hmac_update(&hm, INTEG_DOMAIN_CONTENT, sizeof(INTEG_DOMAIN_CONTENT) - 1u);
-    uint8_t hdr[16];
+    uint8_t hdr[24];
     integ_put_u32_le(hdr, kind);
     integ_put_u32_le(hdr + 4, author);
-    integ_put_u64_le(hdr + 8, (uint64_t)len);
+    integ_put_u64_le(hdr + 8, generation);
+    integ_put_u64_le(hdr + 16, (uint64_t)len);
     integ_hmac_update(&hm, hdr, sizeof(hdr));
     uint8_t name_hdr[4];
     integ_put_u32_le(name_hdr, (uint32_t)name_len);
@@ -318,7 +319,8 @@ static void integ_content_mac(const WuBuOSConfigIntegrityKey *key,
 }
 
 static void integ_seal_mac(const WuBuOSConfigIntegrityKey *key,
-                           uint32_t kind, uint32_t author, uint64_t content_len,
+                           uint32_t kind, uint32_t author, uint64_t generation,
+                           uint64_t content_len,
                            const uint8_t content_mac[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES],
                            const char *name, size_t name_len,
                            uint8_t out[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES])
@@ -326,10 +328,11 @@ static void integ_seal_mac(const WuBuOSConfigIntegrityKey *key,
     IntegHmac hm;
     integ_hmac_init(&hm, key->bytes, key->len);
     integ_hmac_update(&hm, INTEG_DOMAIN_SEAL, sizeof(INTEG_DOMAIN_SEAL) - 1u);
-    uint8_t hdr[16];
+    uint8_t hdr[24];
     integ_put_u32_le(hdr, kind);
     integ_put_u32_le(hdr + 4, author);
-    integ_put_u64_le(hdr + 8, content_len);
+    integ_put_u64_le(hdr + 8, generation);
+    integ_put_u64_le(hdr + 16, content_len);
     integ_hmac_update(&hm, hdr, sizeof(hdr));
     integ_hmac_update(&hm, content_mac, WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES);
     uint8_t name_hdr[4];
@@ -351,11 +354,12 @@ static bool integ_name_matches(const char seal_name[WUBU_OS_CONFIG_INTEGRITY_NAM
     return false;
 }
 
-int wubu_os_config_integrity_seal(const WuBuOSConfigIntegrityKey *key,
-                                  uint32_t kind, uint32_t author,
-                                  const char *name,
-                                  const void *bytes, size_t len,
-                                  WuBuOSConfigIntegritySeal *out)
+int wubu_os_config_integrity_seal_generation(const WuBuOSConfigIntegrityKey *key,
+                                             uint32_t kind, uint32_t author,
+                                             uint64_t generation,
+                                             const char *name,
+                                             const void *bytes, size_t len,
+                                             WuBuOSConfigIntegritySeal *out)
 {
     if (out == NULL) return WUBU_OS_CONFIG_INTEGRITY_EFORMAT;
     memset(out, 0, sizeof(*out));
@@ -380,19 +384,32 @@ int wubu_os_config_integrity_seal(const WuBuOSConfigIntegrityKey *key,
 
     out->kind = kind;
     out->author = author;
+    out->generation = generation;
     out->content_len = (uint64_t)len;
     memcpy(out->name, n, name_len + 1u);
-    integ_content_mac(key, kind, author, n, name_len, bytes, len, out->content_mac);
-    integ_seal_mac(key, kind, author, out->content_len, out->content_mac,
-                   n, name_len, out->seal_mac);
+    integ_content_mac(key, kind, author, generation, n, name_len, bytes, len,
+                      out->content_mac);
+    integ_seal_mac(key, kind, author, generation, out->content_len,
+                   out->content_mac, n, name_len, out->seal_mac);
     return WUBU_OS_CONFIG_INTEGRITY_OK;
 }
 
-int wubu_os_config_integrity_verify(const WuBuOSConfigIntegrityKey *key,
-                                    uint32_t kind, const char *name,
-                                    const void *bytes, size_t len,
-                                    const WuBuOSConfigIntegritySeal *seal,
-                                    WuBuOSConfigIntegrityDecision *out)
+int wubu_os_config_integrity_seal(const WuBuOSConfigIntegrityKey *key,
+                                  uint32_t kind, uint32_t author,
+                                  const char *name,
+                                  const void *bytes, size_t len,
+                                  WuBuOSConfigIntegritySeal *out)
+{
+    return wubu_os_config_integrity_seal_generation(key, kind, author, 0u, name,
+                                                    bytes, len, out);
+}
+
+int wubu_os_config_integrity_verify_fresh(const WuBuOSConfigIntegrityKey *key,
+                                          uint32_t kind, const char *name,
+                                          const void *bytes, size_t len,
+                                          const WuBuOSConfigIntegritySeal *seal,
+                                          uint64_t min_generation,
+                                          WuBuOSConfigIntegrityDecision *out)
 {
     if (out == NULL) return WUBU_OS_CONFIG_INTEGRITY_EFORMAT;
     memset(out, 0, sizeof(*out));
@@ -422,25 +439,27 @@ int wubu_os_config_integrity_verify(const WuBuOSConfigIntegrityKey *key,
     }
 
     if (seal == NULL) {
-        integ_content_mac(key, kind, 0u, n, name_len, bytes, len, out->actual_mac);
+        integ_content_mac(key, kind, 0u, 0u, n, name_len, bytes, len,
+                          out->actual_mac);
         out->code = WUBU_OS_CONFIG_INTEGRITY_DECISION_MISSING;
         return WUBU_OS_CONFIG_INTEGRITY_EMISSING;
     }
 
     out->author = seal->author;
+    out->generation = seal->generation;
     memcpy(out->expected_mac, seal->content_mac, WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES);
 
     if (seal->kind != kind ||
         seal->content_len != (uint64_t)len ||
         !integ_name_matches(seal->name, n, name_len)) {
-        integ_content_mac(key, kind, seal->author, n, name_len, bytes, len,
-                          out->actual_mac);
+        integ_content_mac(key, kind, seal->author, seal->generation, n, name_len,
+                          bytes, len, out->actual_mac);
         out->code = WUBU_OS_CONFIG_INTEGRITY_DECISION_TAMPERED;
         return WUBU_OS_CONFIG_INTEGRITY_ETAMPER;
     }
 
-    integ_content_mac(key, kind, seal->author, n, name_len, bytes, len,
-                      out->actual_mac);
+    integ_content_mac(key, kind, seal->author, seal->generation, n, name_len,
+                      bytes, len, out->actual_mac);
 
     /* An agent-authored seal is never trusted startup state, even if the
      * content MAC is internally consistent. */
@@ -454,8 +473,9 @@ int wubu_os_config_integrity_verify(const WuBuOSConfigIntegrityKey *key,
     }
 
     uint8_t expected_seal_mac[WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES];
-    integ_seal_mac(key, seal->kind, seal->author, seal->content_len,
-                   seal->content_mac, n, name_len, expected_seal_mac);
+    integ_seal_mac(key, seal->kind, seal->author, seal->generation,
+                   seal->content_len, seal->content_mac, n, name_len,
+                   expected_seal_mac);
 
     bool content_ok = integ_ct_equal(out->actual_mac, seal->content_mac,
                                      WUBU_OS_CONFIG_INTEGRITY_MAC_BYTES);
@@ -466,9 +486,28 @@ int wubu_os_config_integrity_verify(const WuBuOSConfigIntegrityKey *key,
         return WUBU_OS_CONFIG_INTEGRITY_ETAMPER;
     }
 
+    /* Both MACs are valid, so this is a real owner-sealed artifact.  It is
+     * still not trusted startup state when it predates the caller's
+     * freshness floor: replaying an older owner-sealed revision must not
+     * re-open a rule the owner has since revoked. */
+    if (seal->generation < min_generation) {
+        out->code = WUBU_OS_CONFIG_INTEGRITY_DECISION_ROLLED_BACK;
+        return WUBU_OS_CONFIG_INTEGRITY_EROLLBACK;
+    }
+
     out->code = WUBU_OS_CONFIG_INTEGRITY_DECISION_TRUSTED;
     out->trusted = true;
     return WUBU_OS_CONFIG_INTEGRITY_OK;
+}
+
+int wubu_os_config_integrity_verify(const WuBuOSConfigIntegrityKey *key,
+                                    uint32_t kind, const char *name,
+                                    const void *bytes, size_t len,
+                                    const WuBuOSConfigIntegritySeal *seal,
+                                    WuBuOSConfigIntegrityDecision *out)
+{
+    return wubu_os_config_integrity_verify_fresh(key, kind, name, bytes, len,
+                                                 seal, 0u, out);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -506,6 +545,9 @@ int wubu_os_config_integrity_trace_digest(const WuBuOSConfigIntegritySessionResu
         rec[14] = 0u;
         rec[15] = 0u;
         integ_sha256_update(&ctx, rec, sizeof(rec));
+        uint8_t genbuf[8];
+        integ_put_u64_le(genbuf, d->generation);
+        integ_sha256_update(&ctx, genbuf, sizeof(genbuf));
         uint8_t lenbuf[8];
         integ_put_u64_le(lenbuf, d->content_len);
         integ_sha256_update(&ctx, lenbuf, sizeof(lenbuf));
@@ -525,18 +567,19 @@ int wubu_os_config_integrity_session_start(const WuBuOSConfigIntegrityKey *key,
     if (in == NULL || out == NULL) return WUBU_OS_CONFIG_INTEGRITY_EFORMAT;
     memset(out, 0, sizeof(*out));
 
-    int config_rc = wubu_os_config_integrity_verify(
+    int config_rc = wubu_os_config_integrity_verify_fresh(
         key, WUBU_OS_CONFIG_INTEGRITY_KIND_CONFIG, in->config_name,
-        in->config_bytes, in->config_len, in->config_seal, &out->decisions[0]);
+        in->config_bytes, in->config_len, in->config_seal,
+        in->config_min_generation, &out->decisions[0]);
     out->decision_count = 1u;
     out->config_trusted = out->decisions[0].trusted;
 
     int memory_rc = WUBU_OS_CONFIG_INTEGRITY_OK;
     if (in->memory_present) {
-        memory_rc = wubu_os_config_integrity_verify(
+        memory_rc = wubu_os_config_integrity_verify_fresh(
             key, WUBU_OS_CONFIG_INTEGRITY_KIND_MEMORY, in->memory_name,
             in->memory_bytes, in->memory_len, in->memory_seal,
-            &out->decisions[1]);
+            in->memory_min_generation, &out->decisions[1]);
         out->decision_count = 2u;
         out->memory_trusted = out->decisions[1].trusted;
     } else {
@@ -563,6 +606,7 @@ const char *wubu_os_config_integrity_decision_name(uint32_t code)
     case WUBU_OS_CONFIG_INTEGRITY_DECISION_TAMPERED:  return "tampered";
     case WUBU_OS_CONFIG_INTEGRITY_DECISION_BAD_KEY:   return "bad_key";
     case WUBU_OS_CONFIG_INTEGRITY_DECISION_BAD_FORMAT:return "bad_format";
+    case WUBU_OS_CONFIG_INTEGRITY_DECISION_ROLLED_BACK:return "rolled_back";
     default:                                          return "unknown";
     }
 }

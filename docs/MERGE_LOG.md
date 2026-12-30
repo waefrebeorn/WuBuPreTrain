@@ -1,0 +1,15 @@
+# Merge Log
+
+- 2026-12-30 `merge/train-auto-3`: landed f5d2879 (combined train), f0065a3/0c6e5d1 (GPU resilience), 1cbf6be/a050441 (GPU auth-detect + real launch), 0281bf2 (efficiency Pareto), 83e1815 (WUBUOS core dump), e5695c2 (mother-seed geodesic grafting), 0b1d489 (task stop), 6eaad4e (register kernels), d0e58ba (model-distill concurrency); Gate V floors unchanged at 33.3333%/37.5%, colliding gates renumbered `DQ`/`DR`.
+
+- 2026-12-30: folded into main: merge/train-auto-3, feat/phase4-l3-wizard-native-train, feat/phase5-l3-redteam-convergence-audit, merge/phase3-l6, feat/swarm-l79-wubu-nemo-opt, feat/swarm-l81-wubu-os-truncate, feat/swarm-l73-wubu-ball-ssm, feat/swarm-l82-wubu-os-trusted-clock, backup/swarm-control, feat/swarm-l70-wubu-os-resume, feat/swarm-l62-wubu-os-path-revalidate, feat/swarm-l61-main, feat/swarm-l64-wubu-os-versioned-memory, feat/swarm-l66-wubu-omni-world, feat/swarm-l63-wubu-os-unlink.
+
+- 2026-12-30: folded into main: feat/swarm-l65-wubu-plato-absorb, feat/swarm-l67-wubu-hyper-rl, feat/swarm-l68-wubu-hive, feat/swarm-l71-wubu-wizard-trace-ingest, feat/swarm-l72-wubu-os-secret-isolation, feat/swarm-l74-wubu-os-rmdir, feat/swarm-l69-wubu-os-config-integrity, feat/swarm-l76-wubu-os-perm-monitor, feat/swarm-l75-wubu-os-audit-log, feat/swarm-l77-wubu-os-temp-create, feat/swarm-l78-wubu-live-rl, feat/swarm-l80-wubu-os-note-prov, feat/swarm-l92-pareto-harden, feat/swarm-l93-arm4-matched, feat/swarm-l98-us-free-gpu.
+
+- 2026-12-30: folded into main: feat/swarm-l97-seed7, feat/swarm-l99-sync-cluster, feat/swarm-l106-gpu-auth-detect-fix, feat/swarm-l103-async-config, feat/swarm-l104-linsep-sphere-wire, feat/swarm-l107-sync-cluster-fix.
+
+- 2026-12-30: folded into main: feat/swarm-l109-async-config-fix.
+
+- 2026-12-30: folded into main: feat/swarm-l111-cuda-train, swarm-l112-us-free-gpu-fix.
+
+- 2026-12-30: folded into main: feat/swarm-l108-seed7-fix.

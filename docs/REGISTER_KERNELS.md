@@ -1,0 +1,81 @@
+# WuBuRegister Kernel Hot Paths and Strict Regression Suite
+
+`src/wubu_register.c` (Level 0 of Plato's Key) packs values into 64-bit
+registers and exposes exact IEEE-754 f16 conversion, group quantization, and
+quantized matvec kernels used for weight storage. This note records the
+measured improvement to the two slowest kernels (ternary 2-bit and Q4_0
+block-32) and the dedicated regression suite (`tests/test_register.c`,
+`make test_register`).
+
+## Measured before / after
+
+Single-core, `gcc -std=c11 -O3 -march=native`, 64 rows x 1024 columns, median
+of 5 runs, 20,000 matvec iterations per timing (same binary and data before and
+after the change):
+
+| Kernel | Before | After | Speedup | Throughput (packed bytes) |
+|---|---:|---:|---:|---:|
+| `wubu_ternary_matvec_avx2` | 12,600 ns | 5,350 ns | 2.35x | 1.3 -> 3.0 GB/s |
+| `wubu_q4_0_matvec_simd` | 11,200 ns | 7,600 ns | 1.47x | 3.6 -> 5.4 GB/s |
+| `wubu_int8_matvec_simd` (unchanged) | 1,560 ns | 1,560 ns | 1.00x | 42.1 GB/s |
+| scalar f32 GEMV reference (same shape) | 39,000 ns | 39,000 ns | - | 6.7 GB/s |
+
+The optimized ternary kernel is ~7.3x faster than the scalar f32 GEMV and the
+Q4_0 kernel ~5.1x; both stay behind the VNNI int8 kernel, which uses
+`vpdpbusd` on 64 weights per instruction.
+
+## What changed
+
+- **Ternary 2-bit matvec (`WUBU_REG_TARGET_AVX512_BMI2`)** — each 32-bit word
+  of the existing packed layout holds 16 trits. BMI2 `pext` extracts the two
+  bitplanes directly (`0x55555555` / `0xAAAAAAAA`), giving the 16-bit `+1`
+  (`01`) and `-1` (`11`) masks without a code->float conversion or multiply.
+  The inner loop is two masked 512-bit adds into separate positive/negative
+  accumulators, reduced once per row. This mirrors the bitplane-mask ternary
+  kernel structure used by state-of-the-art CPU ternary engines (e.g.
+  `ternary_kernel.c`: "no multiplication at all — just masked add/subtract")
+  while keeping the existing 2-bit-packed row layout. Dispatch requires
+  `avx512f + bmi2`; otherwise the previous AVX2 or scalar path runs unchanged.
+- **Q4_0 block-32 matvec (AVX-512 and AVX2)** — the old loops reduced every
+  32-weight block horizontally, creating a serial dependency per block. The
+  new loops keep four (AVX-512) / two (AVX2) independent vector accumulators
+  across blocks, fold the block scale into the activation vector before the
+  FMA, and perform a single horizontal reduction per row. Block scales are
+  still validated per block; partial tail blocks still use the scalar oracle.
+- No API, layout, or header changes. Scalar fallbacks remain the exact
+  reference.
+
+## Verification
+
+```
+make -j2 all && make -j2 fast          # -Wall -Wextra -Werror
+./scripts/check_all_headers.sh
+make test_register                     # 229,175 assertions, 0 failures
+./test_register
+```
+
+`tests/test_register.c` covers:
+
+- all 65,536 f16 bit patterns against an independent `ldexp`-based reference,
+  plus ties-to-even and overflow cases;
+- 4x f16, 8x symmetric int8 and 8x asymmetric uint8 register pack/unpack error
+  bounds and `wubu_reg_dot8_i8` / `wubu_reg_dot_f16` exact oracles;
+- all five matvec kernels (`packed_f16`, `int8`, `u8_i8`, `ternary`, `q4_0`)
+  against independent double-precision oracles over 23 edge widths
+  (1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+  257, 1023, 1024, 1025), exercising the unrolled block loops, vector tails and
+  scalar remainders;
+- the Q4_0 quantizer error bound `|w - dequant| <= 0.5 * scale` on every
+  weight and the ternary absmean/2-bit encoding fixture;
+- NaN/Inf inputs, NULL/zero-shape guards, stacking byte contract and a
+  pack->scale->unpack `wubu_nest_execute` round trip.
+
+## Caveats
+
+- Throughput was measured on one host with AVX-512F/BW and BMI2; the AVX2 and
+  scalar paths are correct but were not timed separately after the change.
+- The tuned kernels accumulate in float vector lanes (before, one accumulator
+  per block, now per row), so results differ from the double-precision oracle
+  at the ~1e-8 relative level; the strict suite bound is 1e-4 relative.
+- The tuned kernels are library-level matvec implementations; the training
+  front-end still calls the ternary *quantizer* only (see `src/wubu_model.c`).

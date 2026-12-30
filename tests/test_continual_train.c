@@ -414,6 +414,7 @@ static void force_grow_config(WuBuContinualCfg *cfg)
     wubu_continual_train_default_cfg(cfg);
     cfg->scale_enabled = true;
     cfg->scale_cfg.mode = WUBU_SCALE_MODE_AUTO;
+    cfg->scale_cfg.calibrate = false;
     cfg->scale_cfg.eff_rank_high = 0.0;   /* always saturated for the test */
     cfg->scale_cfg.eff_rank_low = -1.0;
     cfg->scale_cfg.bn2_thresh = 2.0;
@@ -441,6 +442,7 @@ static void force_shrink_config(WuBuContinualCfg *cfg, uint32_t min_ff)
     wubu_continual_train_default_cfg(cfg);
     cfg->scale_enabled = true;
     cfg->scale_cfg.mode = WUBU_SCALE_MODE_SHRINK;
+    cfg->scale_cfg.calibrate = false;
     cfg->scale_cfg.eff_rank_low = 1.0;    /* always low-pressure for the test */
     cfg->scale_cfg.ffn_step = 16u;
     cfg->scale_cfg.min_d_ff = min_ff;
@@ -549,7 +551,7 @@ static int fixture_scaling(double *out_max_bn2, double *out_canary_reg,
 
 static int fixture_calibrated_regression(CalRegression *out)
 {
-    printf("\n=== Test 4: calibration-off reproduction + calibrated neutral HOLD ===\n");
+    printf("\n=== Test 4: calibrated default HOLD + calibration-off reproduction ===\n");
     memset(out, 0, sizeof(*out));
     WuBuModel m;
     init_tiny(&m, 42u);
@@ -585,15 +587,16 @@ static int fixture_calibrated_regression(CalRegression *out)
     WuBuScaleConfig classic;
     wubu_scale_config_default(&classic);
     classic.mode = WUBU_SCALE_MODE_AUTO;
+    classic.calibrate = false;
     WuBuScaleDecision d_classic = wubu_scale_decide(&m, &classic, &tel);
     CHECK(d_classic.kind == WUBU_SCALE_GROW_LOOP,
-          "calibration-off default selects GROW_LOOP on neutral tiny model (kind=%d, %s)",
+          "legacy absolute thresholds select GROW_LOOP on neutral tiny model (kind=%d, %s)",
           (int)d_classic.kind, d_classic.reason);
 
     WuBuScaleConfig cal;
     wubu_scale_config_default(&cal);
+    CHECK(cal.calibrate, "wubu_scale_config_default enables calibration");
     cal.mode = WUBU_SCALE_MODE_AUTO;
-    cal.calibrate = true;
     WuBuScaleBaseline base;
     wubu_scale_baseline_init(&base);
     WuBuPhysicsTracker cal_tr;
@@ -612,13 +615,14 @@ static int fixture_calibrated_regression(CalRegression *out)
           "neutral telemetry reproduced: eff_rank=%.6f entropy=%.6f bn2=%.6f bpc=%.6f",
           tel.effective_rank_fraction, tel.entropy, tel.max_bn2, tel.bpc);
 
-    /* Full interaction path with calibration off: false-positive GROW_LOOP
-       attempt, rejected by the existing BPC guard. */
+    /* Explicit calibration opt-out: the legacy false-positive GROW_LOOP still
+       fires and is rejected by the existing BPC guard. */
     WuBuModel m2;
     init_tiny(&m2, 42u);
     const size_t params2 = m2.n_params;
     WuBuContinualCfg cfg2;
     wubu_continual_train_default_cfg(&cfg2);
+    cfg2.scale_cfg.calibrate = false;
     WuBuContinualSession sess2;
     wubu_continual_session_init(&sess2);
     WuBuContinualResult res2;
@@ -634,12 +638,12 @@ static int fixture_calibrated_regression(CalRegression *out)
           "calibration-off full path false-positive GROW_LOOP rolled back (%s)",
           res2.scale_reason);
 
-    /* Full interaction path with calibration on: baseline captured, HOLD. */
+    /* Default cfg (no calibration override): baseline captured, HOLD with zero
+       scale attempts on the neutral tiny model. */
     WuBuModel m3;
     init_tiny(&m3, 42u);
     WuBuContinualCfg cfg3;
     wubu_continual_train_default_cfg(&cfg3);
-    cfg3.scale_cfg.calibrate = true;
     WuBuContinualSession sess3;
     wubu_continual_session_init(&sess3);
     WuBuContinualResult res3;
@@ -648,12 +652,22 @@ static int fixture_calibrated_regression(CalRegression *out)
                                  (const uint8_t *)k_canary_text,
                                  strlen(k_canary_text), NULL, 0u, &sess3, &res3);
     int calibrated_hold = rc == WUBU_CONTINUAL_TRAIN_OK && res3.committed &&
+                          cfg3.scale_cfg.calibrate &&
                           !res3.scale_attempted && !res3.scale_committed &&
+                          !res3.scale_rolled_back &&
                           res3.params_after == res3.params_before &&
-                          sess3.scale_baseline.valid;
+                          res3.params_before == 107842u &&
+                          sess3.scale_baseline.valid &&
+                          fabs(sess3.scale_baseline.tel.effective_rank_fraction -
+                               0.093513) < 1e-3 &&
+                          fabs(sess3.scale_baseline.tel.bpc - 7.172492) < 1e-2 &&
+                          sess3.scale_baseline.tel.n_params == 107842u;
     CHECK(calibrated_hold,
-          "calibrated full path HOLDs on neutral model (attempted=%d baseline=%d)",
-          res3.scale_attempted, sess3.scale_baseline.valid);
+          "default calibrated full path HOLDs on neutral model "
+          "(attempted=%d baseline=%d rank=%.6f bpc=%.6f)",
+          res3.scale_attempted, sess3.scale_baseline.valid,
+          sess3.scale_baseline.tel.effective_rank_fraction,
+          sess3.scale_baseline.tel.bpc);
 
     out->disabled_exact = exact;
     out->classic_grow_loop = d_classic.kind == WUBU_SCALE_GROW_LOOP;
@@ -1157,6 +1171,7 @@ static void force_grow_loop_config(WuBuContinualCfg *cfg)
     wubu_continual_train_default_cfg(cfg);
     cfg->scale_enabled = true;
     cfg->scale_cfg.mode = WUBU_SCALE_MODE_AUTO;
+    cfg->scale_cfg.calibrate = false;
     cfg->scale_cfg.eff_rank_high = 2.0;
     cfg->scale_cfg.eff_rank_low = -1.0;
     cfg->scale_cfg.bn2_thresh = 2.0;

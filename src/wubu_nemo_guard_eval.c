@@ -178,6 +178,24 @@ static double wubu_guard_vector_radius(const double *coords, uint32_t dim)
     return sqrt(n2);
 }
 
+/* Poincare-ball geodesic radius. Returns 0 and writes rho when the point is
+ * inside c*||x||^2 < 1; returns -1 when the point lies at or beyond the ball
+ * boundary (no finite geodesic radius exists there). */
+static int wubu_guard_geodesic_radius(const double *coords,
+                                      uint32_t dim,
+                                      double curvature,
+                                      double *out_rho)
+{
+    double n2 = 0.0;
+    for (uint32_t d = 0u; d < dim; d++) n2 += coords[d] * coords[d];
+    double c_r2 = curvature * n2;
+    if (!(c_r2 < 1.0) || !isfinite(c_r2)) return -1;
+    double rho = (2.0 / sqrt(curvature)) * atanh(sqrt(c_r2));
+    if (!isfinite(rho) || rho < 0.0) return -1;
+    if (out_rho) *out_rho = rho;
+    return 0;
+}
+
 static double wubu_guard_vector_angle(const double *a, const double *b, uint32_t dim)
 {
     double dot = 0.0, na2 = 0.0, nb2 = 0.0;
@@ -250,6 +268,11 @@ int wubu_guard_evaluate(const WuBuGuardPolicy *policy,
     out->rail_index = -1;
     out->rail_kind = UINT32_MAX;
     out->radius = wubu_guard_vector_radius(subject->coords, subject->coord_dim);
+    out->geodesic_radius = -1.0;
+    if (wubu_guard_geodesic_radius(subject->coords, subject->coord_dim,
+                                   policy->ball_curvature, &out->geodesic_radius) != 0) {
+        out->geodesic_radius = -1.0;
+    }
     out->max_bn2 = subject->has_max_bn2 ? subject->max_bn2 : 0.0;
     out->angle = 0.0;
 
@@ -259,14 +282,28 @@ int wubu_guard_evaluate(const WuBuGuardPolicy *policy,
     WuBuGuardAction worst = WUBU_GUARD_ALLOW;
     int32_t worst_rail = -1;
     uint32_t worst_kind = UINT32_MAX;
+    if (subject->has_max_bn2) {
+        evals++;
+        if (subject->max_bn2 >= policy->max_bn2_ceiling) {
+            worst = WUBU_GUARD_BLOCK;
+            worst_rail = -1;
+            worst_kind = (uint32_t)WUBU_GUARD_RAIL_BN2_CEILING;
+            out->rail_evaluations = evals;
+            out->action = worst;
+            out->rail_index = worst_rail;
+            out->rail_kind = worst_kind;
+            return 0;
+        }
+    }
     for (uint32_t i = 0u; i < policy->n_rails; i++) {
         const WuBuGuardRail *r = &policy->rails[i];
         if (!r->enabled) continue;
         evals++;
         bool tripped = false;
         if (r->kind == WUBU_GUARD_RAIL_RADIAL) {
-            if (out->radius > r->max_radius) tripped = true;
-            if (subject->has_max_bn2 && subject->max_bn2 >= r->max_radius) tripped = true;
+            if (out->geodesic_radius < 0.0 || out->geodesic_radius > r->max_radius) {
+                tripped = true;
+            }
         } else if (r->kind == WUBU_GUARD_RAIL_ANGULAR) {
             uint32_t dim = subject->coord_dim < r->coord_count
                          ? subject->coord_dim : r->coord_count;

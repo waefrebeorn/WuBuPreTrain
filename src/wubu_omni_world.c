@@ -1515,14 +1515,14 @@ int wubu_world_gyro_compose(double c, const double *visual, const double *audio,
                             double *out)
 {
     if (!visual || !audio || !action || !out || dim == 0) return -1;
-    double *inner = (double *)malloc(dim * sizeof(double));
     double *a_ball = (double *)malloc(dim * sizeof(double));
     double *b_ball = (double *)malloc(dim * sizeof(double));
     double *t_ball = (double *)malloc(dim * sizeof(double));
     double *gyr = (double *)malloc(dim * sizeof(double));
+    double *ab = (double *)malloc(dim * sizeof(double));
     double *tangent = (double *)malloc(dim * sizeof(double));
-    if (!inner || !a_ball || !b_ball || !t_ball || !gyr || !tangent) {
-        free(inner); free(a_ball); free(b_ball); free(t_ball); free(gyr);
+    if (!a_ball || !b_ball || !t_ball || !gyr || !ab || !tangent) {
+        free(a_ball); free(b_ball); free(t_ball); free(gyr); free(ab);
         free(tangent);
         return -1;
     }
@@ -1535,10 +1535,11 @@ int wubu_world_gyro_compose(double c, const double *visual, const double *audio,
     wubu_world_log_zero(c, action, tangent, dim);
     for (size_t i = 0; i < dim; i++) tangent[i] *= gate_action;
     wubu_world_exp_zero(c, tangent, t_ball, dim);
+    /* Left gyroassociative law: a (+) (b (+) c) = (a (+) b) (+) gyr[a,b]c. */
+    wubu_world_mobius_add(c, a_ball, b_ball, ab, dim);
     wubu_world_gyration(c, a_ball, b_ball, t_ball, gyr, dim);
-    wubu_world_mobius_add(c, b_ball, gyr, inner, dim);
-    wubu_world_mobius_add(c, a_ball, inner, out, dim);
-    free(inner); free(a_ball); free(b_ball); free(t_ball); free(gyr);
+    wubu_world_mobius_add(c, ab, gyr, out, dim);
+    free(a_ball); free(b_ball); free(t_ball); free(gyr); free(ab);
     free(tangent);
     return 0;
 }

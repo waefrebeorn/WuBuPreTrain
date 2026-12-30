@@ -2430,8 +2430,11 @@ int wubu_sys_tmrope_apply(const WuBuFusedManifoldCfg *cfg,
     for (uint32_t axis = 0; axis < 3u; axis++) {
         for (uint32_t p = 0; p < counts[axis]; p++) {
             uint32_t pair = pair_start + p;
+            /* Contiguous frequency slices across the full rotary half-dim,
+             * matching M-RoPE/TMRoPE sectioning instead of restarting at
+             * frequency index 0 on every axis. */
             double freq = pow(cfg->theta_base,
-                              (double)(2u * p) / (double)head_dim);
+                              (double)(2u * pair) / (double)head_dim);
             double angle = (double)coords[axis] * scales[axis] / freq;
             double c = cos(angle);
             double s = sin(angle);

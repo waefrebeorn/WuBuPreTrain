@@ -87,6 +87,9 @@ void wubu_os_clock_default_config(WuBuOSTrustedClockConfig *cfg)
     cfg->source = WUBU_OS_CLOCK_SOURCE_REALTIME;
     cfg->now_ns_fn = NULL;
     cfg->now_ctx = NULL;
+    cfg->mono_ns_fn = NULL;
+    cfg->mono_ctx = NULL;
+    cfg->max_wall_mono_skew_ns = 0;
     cfg->max_trace_entries = 512u;
     cfg->max_untrusted_entries = 64u;
     cfg->enforce_monotonic = true;
@@ -105,6 +108,12 @@ int wubu_os_clock_validate_config(const WuBuOSTrustedClockConfig *cfg)
         return WUBU_OS_CLOCK_EINVAL;
     }
     if (cfg->max_trace_entries == 0u || cfg->max_untrusted_entries == 0u) {
+        return WUBU_OS_CLOCK_EINVAL;
+    }
+    if (cfg->max_wall_mono_skew_ns < 0) {
+        return WUBU_OS_CLOCK_EINVAL;
+    }
+    if ((cfg->max_wall_mono_skew_ns > 0) != (cfg->mono_ns_fn != NULL)) {
         return WUBU_OS_CLOCK_EINVAL;
     }
     return WUBU_OS_CLOCK_OK;
@@ -203,6 +212,8 @@ static void clock_untrusted_push(WuBuOSTrustedClock *clk, uint64_t source_id,
 int wubu_os_clock_host_now(WuBuOSTrustedClock *clk, int64_t *out_unix_ns)
 {
     int64_t now = 0;
+    int64_t mono = 0;
+    bool sideband;
     int rc;
 
     if (!clk || !out_unix_ns || !clk->ready) {
@@ -226,10 +237,47 @@ int wubu_os_clock_host_now(WuBuOSTrustedClock *clk, int64_t *out_unix_ns)
     } else {
         return WUBU_OS_CLOCK_ESOURCE;
     }
+    if (now < 0) {
+        return WUBU_OS_CLOCK_ESOURCE;
+    }
     if (clk->cfg.enforce_monotonic && clk->has_last_trusted &&
         now < clk->last_trusted_ns) {
         clk->stats.monotonic_violations++;
         return WUBU_OS_CLOCK_EMONO;
+    }
+    sideband = clk->cfg.mono_ns_fn != NULL &&
+               clk->cfg.max_wall_mono_skew_ns > 0;
+    if (sideband) {
+        rc = clk->cfg.mono_ns_fn(clk->cfg.mono_ctx, &mono);
+        if (rc != 0 || mono < 0) {
+            return WUBU_OS_CLOCK_ESOURCE;
+        }
+        clk->stats.wall_mono_skew_checks++;
+        if (!clk->has_last_mono) {
+            clk->last_mono_ns = mono;
+            clk->has_last_mono = true;
+        } else {
+            uint64_t wall_delta;
+            uint64_t mono_delta;
+            uint64_t skew;
+
+            if (mono < clk->last_mono_ns || now < clk->last_trusted_ns) {
+                clk->stats.wall_mono_skew_violations++;
+                return WUBU_OS_CLOCK_ESKEW;
+            }
+            wall_delta = (uint64_t)now - (uint64_t)clk->last_trusted_ns;
+            mono_delta = (uint64_t)mono - (uint64_t)clk->last_mono_ns;
+            skew = wall_delta >= mono_delta ? wall_delta - mono_delta
+                                            : mono_delta - wall_delta;
+            if (skew > clk->stats.max_wall_mono_skew_ns) {
+                clk->stats.max_wall_mono_skew_ns = skew;
+            }
+            if (skew > (uint64_t)clk->cfg.max_wall_mono_skew_ns) {
+                clk->stats.wall_mono_skew_violations++;
+                return WUBU_OS_CLOCK_ESKEW;
+            }
+            clk->last_mono_ns = mono;
+        }
     }
     clk->last_trusted_ns = now;
     clk->has_last_trusted = true;

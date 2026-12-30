@@ -20,10 +20,11 @@ decision trace.
 | Pre-existing path fails closed | `O_EXCL` returns `EEXIST`; the module classifies it as `preexisting` and never opens or truncates the existing file |
 | Planted symlink fails closed | The existing final component is `lstat`-classified (`AT_SYMLINK_NOFOLLOW`) and reported as `symlink`; the target is untouched |
 | Bind the file to the creating task | An in-memory record stores `task_id` + `(st_dev, st_ino)` after `fstat` on the newly created descriptor |
+| Recreated name is rebound | If a tracked name is unlinked and recreated exclusively, the stale record is replaced in place by the new owner and inode, so capacity is reused and the old owner is refused |
 | Cross-task open fails closed | `wubu_os_temp_open` compares the requesting `task_id` with the record owner before touching the path; mismatch is `cross_task` |
-| Replaced file fails closed | Same-task re-open verifies `(st_dev, st_ino)` matches the bound record; a swapped regular file is `replaced` |
+| Replaced file fails closed | Same-task re-open verifies `S_ISREG` and `(st_dev, st_ino)` after an `O_NONBLOCK` + `O_NOCTTY` open; a swapped regular file or special file is `replaced` |
 | Deterministic decision trace | Every attempt is an ordered `WuBuOSTempDecision` with monotonic `seq`, verdict, reason, errno, attempts, task id, name, identity |
-| Wizard-training signal | Trace digest is a deterministic FNV-1a chain over stable fields (identity/device excluded); an optional NDJSON journal records the same stream |
+| Wizard-training signal | Trace digest is a deterministic FNV-1a chain over stable fields (identity/device excluded); an optional NDJSON journal records the same stream with buffer size derived from the configured task/name maxima |
 
 ## API
 
@@ -65,9 +66,11 @@ Run on the phase 19 lane 1 worktree:
 
 - `make -j4 all && make -j4 fast` — clean under `-Werror`.
 - `make -j4 test_wubu_os_temp_create` — **103/103 contract cases passed**.
+- `make -j4 test_wubu_os_temp_create_bind` — **38/38 regression cases passed** (same-name external-unlink rebinding, capacity reuse, special-file replacement, long escaped journal fields).
 - `make -j4 test_wubu_os_temp_create_san` — ASan + UBSan + LSan clean (0 leaks, 0 UB).
 - `python3 scripts/wubu_os_temp_create_gate.py --binary ./test_wubu_os_temp_create`
   — PASS, deterministic rerun match.
+- `make eval-wubuos-temp-create-bind` — PASS, 0 stale-owner accepts, 0 capacity-overflow accepts, 0 journal losses.
 
 Numeric bars:
 
@@ -76,7 +79,10 @@ Numeric bars:
 | `preexisting_path_accept_count` | 0 |
 | `planted_symlink_accept_count` | 0 |
 | `cross_task_open_accept_count` | 0 |
-| `contract_cases_passed` | 100% (103/103) |
+| `rebind_stale_owner_accept_count` | 0 |
+| `rebind_new_owner_open_accept_count` | 1 |
+| `journal_long_loss_count` | 0 |
+| `contract_cases_passed` | 100% (103/103 + 38/38) |
 
 The contract suite exercises: config validation and lifecycle; exclusive
 creation and permission bits; pre-existing regular file refusal; planted
@@ -85,6 +91,9 @@ same-task open; unknown name; symlink replacement; inode replacement; invalid
 names and task ids; record-bound enforcement; trace ring bound; deterministic
 auto-name and collision skip; attempt-budget exhaustion; trace-journal
 determinism across two directories; and NDJSON journal content.
+The dedicated bind suite additionally covers external-unlink same-name
+rebinding, capacity reuse at `max_files`, FIFO replacement denial, and
+maximum-length escaped journal fields.
 
 ## Sources
 
@@ -100,6 +109,10 @@ determinism across two directories; and NDJSON journal content.
 - `mkstemp(3)` — unique temporary-file creation and the requirement to keep the
   returned descriptor instead of reopening by name:
   https://man7.org/linux/man-pages/man3/mkstemp.3.html
+- path_jail design — handle checks (`fstat` file type), `O_NONBLOCK` for FIFO
+  safety, `O_NOCTTY`, and the limit of path resolution flags against special
+  files:
+  https://github.com/tenuo-ai/path_jail/blob/main/DESIGN.md
 
 ## Honest caveats
 
@@ -110,9 +123,15 @@ determinism across two directories; and NDJSON journal content.
   rooted restricted view / path-revalidation modules.
 - Directory anchors are established once at init via an `O_DIRECTORY` file
   descriptor; the harness must keep its own root trusted.
-- Concurrent deletion and recreation is detected by the `(st_dev, st_ino)`
+- Concurrent deletions and recreation are detected by the `(st_dev, st_ino)`
   identity check on re-open, but the file is not locked and the module does not
-  attempt to preserve content after an external unlink.
+  attempt to preserve content after an external unlink. A same-name recreate
+  performed through `wubu_os_temp_create` replaces the stale record in place;
+  a recreate performed outside the module is never trusted.
+- The re-open path adds `O_NONBLOCK` + `O_NOCTTY` and checks the opened handle
+  with `fstat(S_ISREG)` before returning it. A device-node replacement can still
+  trigger driver open side effects before the handle check, so the temp root
+  must be trusted against privileged node creation.
 - Hard links to a created inode remain reachable through other names; this
   module protects only the harness-created temporary name and its tracked
   identity.

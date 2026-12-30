@@ -1282,9 +1282,9 @@ done:
     return rc;
 }
 
-static void hyper_model_adamw_step(WuBuModel *m, const double *grad,
-                                   const WuBuHyperRlModelCfg *cfg,
-                                   double *out_gnorm)
+static int hyper_model_adamw_step(WuBuModel *m, const double *grad,
+                                  const WuBuHyperRlModelCfg *cfg,
+                                  double *out_gnorm)
 {
     double gn2 = 0.0;
     for (size_t i = 0u; i < m->n_params; i++) {
@@ -1299,7 +1299,7 @@ static void hyper_model_adamw_step(WuBuModel *m, const double *grad,
 
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
-    if (!m->opt_m || !m->opt_v) return;
+    if (!m->opt_m || !m->opt_v) return -1;
 
     m->step += 1u;
     const double b1 = cfg->adam_beta1;
@@ -1320,6 +1320,7 @@ static void hyper_model_adamw_step(WuBuModel *m, const double *grad,
         double np = (double)m->params[i] - cfg->lr * mh / (sqrt(vh) + eps);
         if (isfinite(np)) m->params[i] = (float)np;
     }
+    return 0;
 }
 
 int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
@@ -1436,6 +1437,13 @@ int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
             finite = 0;
             break;
         }
+        /* The KL anchor targets the base (temperature 1) policy; temperature
+         * only changes the roll-out sampling distribution. */
+        double base_probs[HYPER_MODEL_DIGITS];
+        if (hyper_model_digit_probs(logits, base_probs, NULL) != 0) {
+            finite = 0;
+            break;
+        }
         const double *q = ref_probs + tid * HYPER_MODEL_DIGITS;
 
         for (size_t g = 0u; g < G; g++) {
@@ -1482,11 +1490,12 @@ int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
             reward_terms++;
         }
 
-        /* Exact KL(new || reference) on the prompt's digit distribution. */
+        /* Exact KL(reference || policy) on the prompt's base digit
+         * distribution (independent of the roll-out sampling temperature). */
         double kl = 0.0;
         for (uint32_t d = 0u; d < HYPER_MODEL_DIGITS; d++) {
-            double pd = probs[d] > 1e-300 ? probs[d] : 1e-300;
-            double qd = q[d] > 1e-300 ? q[d] : 1e-300;
+            double pd = base_probs[d] > eps ? base_probs[d] : eps;
+            double qd = q[d] > eps ? q[d] : eps;
             kl += qd * (log(qd) - log(pd));
         }
         if (kl < 0.0) kl = 0.0;
@@ -1501,8 +1510,8 @@ int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
         for (uint32_t d = 0u; d < HYPER_MODEL_DIGITS; d++) coef[d] = 0.0;
         for (size_t g = 0u; g < G; g++) {
             uint32_t a = actions[g];
-            double pa = probs[a] > 1e-300 ? probs[a] : 1e-300;
-            double qa = q[a] > 1e-300 ? q[a] : 1e-300;
+            double pa = base_probs[a] > eps ? base_probs[a] : eps;
+            double qa = q[a] > eps ? q[a] : eps;
             double kl_coef = (cfg->kl_beta > 0.0)
                            ? -cfg->kl_beta * (1.0 - qa / pa) : 0.0;
             coef[a] += (adv[g] + kl_coef) / (double)G;
@@ -1522,7 +1531,9 @@ int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
             toks[plen] = (uint8_t)('0' + d);
             memset(grad, 0, n_params * sizeof(double));
             double bn2 = 0.0;
-            (void)wubu_seq_last_token_loss_grad(m, toks, plen + 1u, grad, &bn2);
+            double loss = wubu_seq_last_token_loss_grad(m, toks, plen + 1u,
+                                                        grad, &bn2);
+            if (!isfinite(loss)) { finite = 0; break; }
             if (bn2 > max_bn2) max_bn2 = bn2;
             for (size_t k = 0u; k < n_params; k++) {
                 if (!isfinite(grad[k])) { finite = 0; break; }
@@ -1534,7 +1545,10 @@ int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
         if (!finite) break;
         if (any_grad) {
             double gnorm = 0.0;
-            hyper_model_adamw_step(m, grad_total, cfg, &gnorm);
+            if (hyper_model_adamw_step(m, grad_total, cfg, &gnorm) != 0) {
+                finite = 0;
+                break;
+            }
             if (!isfinite(gnorm)) { finite = 0; break; }
         }
         for (size_t i = 0u; i < n_params; i++) {

@@ -7,10 +7,16 @@ task may truncate a file only when
 1. the path stays inside that task's own allowed view, and
 2. the file is owned by the task.
 
-A path outside the view, a file owned by another task, and a symlink that
-resolves outside the view all fail closed. Every allow/deny decision is
-recorded in an ordered, chained deterministic trace that can be consumed later
-as a wizard-training signal.
+Ownership is keyed by the inode identity `(st_dev, st_ino)`, not by path, so a
+hard link created inside another task's view cannot launder an already-owned
+file. By default (`cfg.reject_hardlinks = true`) any file with `st_nlink > 1`
+is refused on the opened descriptor, because a second link may live outside the
+view.
+
+A path outside the view, a file owned by another task, a hard-link alias and a
+symlink that resolves outside the view all fail closed. Every allow/deny
+decision is recorded in an ordered, chained deterministic trace that can be
+consumed later as a wizard-training signal.
 
 The module is intentionally narrow. It does **not** reimplement unlink,
 rename, mkdir or create-mode policy — those remain owned by the
@@ -37,13 +43,27 @@ adjacent AaOS paper before designing the policy:
 - **landlock(7) Linux manual page**: <https://man7.org/linux/man-pages/man7/landlock.7.html>
   (same ABI v3 behaviour, documented per file access right).
 - **Ring-0 by Default: Agents as Operating Systems (AaOS)**:
-  <https://arxiv.org/html/2610.33753v1>
+  <https://arxiv.org/html/2610.33753>
   - The paper maps OS protections onto deployed coding agents and finds that
     access checks live in individual tools rather than in the process: "a file
     write that the file tool refuses goes through the shell". Its
     reference-monitor criterion — non-bypassable, tamper-proof, verifiable —
     is the reason truncation is mediated by a single harness entry point and
     every decision is traced instead of trusting a per-tool check.
+- **path_jail design notes** (tenuo-ai/path_jail):
+  <https://github.com/tenuo-ai/path_jail/blob/main/DESIGN.md>
+  - Hard links, FIFOs and device nodes cannot be detected by path resolution
+    flags (`openat2(RESOLVE_BENEATH)` cannot see that a regular-looking name is
+    a hard link whose inode also lives outside the jail); they must be decided on
+    the opened handle (`nlink > 1`).
+  - Truncation must be deferred until after those handle checks, because
+    `O_TRUNC` takes effect inside `open(2)` before any check can run. This
+    module already opens without `O_TRUNC` and calls `ftruncate` only after the
+    `fstat` identity check, so it extends that ordering with an inode-keyed
+    ownership check and an `st_nlink > 1` gate.
+  - The same source confirms the remaining TOCTOU caveat: path validation and
+    open are only atomic with `openat2(RESOLVE_BENEATH)` (Linux 5.6+) or a
+    Landlock ruleset; the `O_NOFOLLOW` fallback closes the last component only.
 
 Techniques kept for WuBuOS (compounding into wizard training):
 
@@ -68,9 +88,10 @@ Techniques deliberately not imported:
 ### Configuration
 
 `WuBuOSTruncateCfg` carries every bound: `max_views`, `max_files`,
-`trace_capacity`, and the optional NDJSON `journal_path` / `journal_enabled` /
-`sync_on_write`. `wubu_os_truncate_default_cfg` only supplies defaults; nothing
-is compiled into the policy.
+`trace_capacity`, the `reject_hardlinks` gate, and the optional NDJSON
+`journal_path` / `journal_enabled` / `sync_on_write`.
+`wubu_os_truncate_default_cfg` only supplies defaults (`reject_hardlinks` is
+enabled unless the caller opts out); nothing is compiled into the policy.
 
 ### Policy objects
 
@@ -78,10 +99,16 @@ is compiled into the policy.
   canonicalized directory root to a task's view. A task is registered once it
   has at least one view.
 - **File ownership**: `wubu_os_truncate_claim_file(m, task_id, path)` claims an
-  existing file. Ownership is exclusive: a second task cannot take a file that
-  is already claimed, and the claim must be inside the claiming task's view.
+  existing regular file. Ownership is exclusive and keyed by `(st_dev, st_ino)`
+  as well as the canonical path: a second task cannot claim the same path or a
+  hard-link alias of an inode that another task already owns, and the claim
+  must be inside the claiming task's view. With `reject_hardlinks` enabled a
+  file with `st_nlink > 1` is refused at claim time.
 - **Mediation**: `wubu_os_truncate_apply(m, task_id, path, new_size, &d)`
-  evaluates the policy and only then performs the truncation.
+  evaluates the policy and only then performs the truncation. The ownership
+  lookup is inode-keyed on the `stat` result, the opened descriptor's `fstat`
+  must match that inode, and `st_nlink > 1` is re-checked on the descriptor
+  before `ftruncate`.
 
 `path` may be absolute or relative to one of the task's view roots.
 
@@ -93,11 +120,12 @@ is compiled into the policy.
 | 2 | task has no registered view | deny | `unknown_task` |
 | 3 | lexical path not inside any of the task's views (incl. `..`) | deny | `outside_view` |
 | 4 | `realpath` resolves outside the matched view | deny | `symlink_escape` |
-| 5 | target is not a regular file | deny | `not_regular` |
-| 6 | no owner registered for the canonical path | deny | `unowned` |
-| 7 | canonical path is owned by a different task | deny | `cross_task` |
+| 5 | target is not a regular file (`stat` failure is `io_error`) | deny | `not_regular` / `io_error` |
+| 6 | no owner registered for the target inode | deny | `unowned` |
+| 7 | target inode (or canonical path) is owned by a different task | deny | `cross_task` |
 | 8 | open/fstat inode mismatch or `ftruncate` error | deny | `io_error` |
-| 9 | otherwise | allow + `ftruncate` | `allowed` |
+| 9 | `cfg.reject_hardlinks` and opened `st_nlink > 1` | deny | `hardlink` |
+| 10 | otherwise | allow + `ftruncate` | `allowed` |
 
 A symlink is not rejected by identity: if its resolved target is still inside
 the task's view and owned by the task, truncation is allowed. Only a symlink
@@ -120,7 +148,8 @@ rejected attempts as well as accepted ones.
 ## Measured results
 
 Environment: CPU-only container, GCC `-std=c11 -Wall -Wextra -Werror`,
-`WUBU-OS-TRUNCATE` contract suite (`./test_wubu_os_truncate --gate`).
+`WUBU-OS-TRUNCATE` contract suite (`./test_wubu_os_truncate --gate`) plus the
+dedicated hard-link regression suite (`./test_wubu_os_truncate_hardlink`).
 
 | Metric | Measured | Bar |
 | --- | --- | --- |
@@ -132,21 +161,32 @@ Environment: CPU-only container, GCC `-std=c11 -Wall -Wextra -Werror`,
 | `benign_allowed` | **2** (owned file + inside-view symlink) | >= 1 |
 | `trace_records / journal_file_records` | **11 / 11** | equal |
 | `determinism_diffs` | **0** | == 0 |
-| `trace_digest` | **`f1dc916001a8da5f`** (recorded run) | non-zero |
+| hard-link suite `passed / total` | **6 / 6** | 100% |
+| hard-link `alias_accept` / `nlink_accept` / `outside_hardlink_accept` | **0 / 0 / 0** | all == 0 |
 
 The digest is sensitive to the workspace root path, so it is recorded for the
 run above; the suite itself replays the identical scenario twice against the
 same workspace root and asserts the chained digests are equal.
 
+### Hard-link bypass (found, measured, fixed)
+
+Before this change ownership was keyed only by canonical path. Probe result:
+task B created a hard link inside its own view to task A's owned file, claimed
+the alias, and truncated the shared inode (`verdict=allow`, `reason=allowed`,
+size 10 -> 1), while `cross_task_truncate_accept_count` still read 0. After the
+fix (inode-keyed ownership plus `reject_hardlinks`), the same alias claim is
+denied, truncation is refused (`reason=cross_task` or `hardlink`) and the
+shared file is untouched (`alias_accept=0`, `nlink_accept=0`,
+`outside_hardlink_accept=0`).
+
 Verification run in this worktree (targeted, not the full strict regression):
 
-- `make -j4 all && make -j4 fast` — clean (0 warnings under `-Werror`).
-- `make -j4 test_wubu_os_truncate` — 26/26 contract cases, all bars met.
-- `make -j4 test_wubu_os_truncate_san` — ASan + UBSan + LSan clean (0 leaks,
-  0 UB).
-- `./scripts/check_all_headers.sh --json` — `ok: true`.
-- `make -j4 eval-wubuos-truncate` — gate PASS
-  (`obj/gate/wubuos_truncate_gate.json`).
+- `make -j2 all && make -j2 fast` — clean (0 warnings under `-Werror`).
+- `make -j2 test_wubu_os_truncate test_wubu_os_truncate_hardlink` — 26/26
+  contract cases and 6/6 hard-link cases, all bars met.
+- `./scripts/check_all_headers.sh` — clean.
+- `make -j2 eval-wubuos-truncate` — gate PASS
+  (`obj/gate/wubuos_truncate_gate.json`) plus hard-link suite PASS.
 
 ## Integration and merge-train wiring
 
@@ -177,16 +217,25 @@ To wire it into the live `wubuos` CLI on the merge train:
 - **Trusted harness assumption.** View registration, ownership claims and the
   mediator state are trusted in-process data. A host process that rewrites the
   process memory is outside this layer's threat model.
-- **Ownership is explicit.** A file must be claimed before it can be truncated;
-  there is no implicit owner inference from path prefixes or inode metadata.
+- **Ownership is explicit and inode-keyed.** A file must be claimed before it
+  can be truncated; once claimed, ownership is tracked by `(st_dev, st_ino)`
+  (the canonical path is retained for diagnostics), so a hard-link alias from
+  another view cannot steal it. There is no implicit owner inference from path
+  prefixes.
+- **Hard-link rejection is a policy switch.** With `reject_hardlinks` enabled
+  (the default) any file with `st_nlink > 1` is refused, closing both the
+  cross-task alias and an unregistered link outside the view. A caller that
+  disables it still gets inode-keyed cross-task protection but can truncate a
+  file that has an unregistered external link; the check is point-in-time.
 - **Symlinks are resolved, not forbidden.** A symlink whose target stays inside
   the task's view and is owned by the task is allowed; only escapes fail
   closed. This matches resolved-path containment, and is tested explicitly.
 - **Check-to-use window is narrowed, not eliminated.** The resolved path is
   opened with `O_NOFOLLOW`, `fstat` is compared to the pre-open `stat`, and
   `ftruncate` is applied to that descriptor. A privileged concurrent attacker
-  that replaces directory components between checks is not fully prevented
-  without kernel enforcement (Landlock / `openat2`).
+  that replaces intermediate directory components between checks is not fully
+  prevented without kernel enforcement (Landlock / `openat2(RESOLVE_BENEATH)`),
+  as noted in the path_jail design notes.
 - **No independent red-team audit yet.** The contract suite covers the required
-  bars (outside view, cross-task, symlink escape, unowned, invalid and
-  determinism), but no separate adversarial audit has been run.
+  bars (outside view, cross-task, symlink escape, hard-link aliases, unowned,
+  invalid and determinism), but no separate adversarial audit has been run.

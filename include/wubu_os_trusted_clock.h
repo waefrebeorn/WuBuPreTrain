@@ -28,6 +28,7 @@ extern "C" {
 #define WUBU_OS_CLOCK_EMONO     (-3)
 #define WUBU_OS_CLOCK_EOVERFLOW (-4)
 #define WUBU_OS_CLOCK_ESOURCE   (-5)
+#define WUBU_OS_CLOCK_ESKEW     (-6)
 
 /* Signature of a host-supplied clock callback (Unix epoch nanoseconds). */
 typedef int (*WuBuOSClockSourceFn)(void *ctx, int64_t *out_unix_ns);
@@ -49,6 +50,9 @@ typedef struct {
     WuBuOSClockSource   source;              /* host source selector          */
     WuBuOSClockSourceFn now_ns_fn;           /* injected host clock (if any)  */
     void               *now_ctx;
+    WuBuOSClockSourceFn mono_ns_fn;          /* optional paired monotonic     */
+    void               *mono_ctx;
+    int64_t             max_wall_mono_skew_ns;/* >0 enables skew rejection    */
     uint32_t            max_trace_entries;   /* bounded trace ring capacity   */
     uint32_t            max_untrusted_entries;/* bounded untrusted ring        */
     bool                enforce_monotonic;   /* fail closed on backward host  */
@@ -91,6 +95,9 @@ typedef struct {
 typedef struct {
     uint64_t host_samples;
     uint64_t monotonic_violations;
+    uint64_t wall_mono_skew_checks;
+    uint64_t wall_mono_skew_violations;
+    uint64_t max_wall_mono_skew_ns;
     uint64_t untrusted_recorded;
     uint64_t untrusted_rejected;
     uint64_t forged_authority_accepts; /* tool time became authority: must be 0 */
@@ -121,7 +128,9 @@ typedef struct {
     uint64_t                 seq;
     uint64_t                 untrusted_seq;
     int64_t                  last_trusted_ns;
+    int64_t                  last_mono_ns;
     bool                     has_last_trusted;
+    bool                     has_last_mono;
     uint64_t                 trace_digest;
     WuBuOSTrustedClockStats  stats;
     bool                     ready;

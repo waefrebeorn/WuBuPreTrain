@@ -1,0 +1,7 @@
+# Merge Gate AO NeMo curator/SDG (phase8_l3) onto current main
+
+Work in worktree /workspace/WuBuPreTrain-merge-phase8-l3 on branch merge/phase8-l3 (created off current main ca71960, which already contains Gates AF/AG/AH/AI/AJ/AM/AQ/AR).
+Merge feat/phase8-l3-nemo-curator-sdg (commit 5ae6b22; it was verified against older main e194283) with `git merge --no-ff`. Resolve every conflict in shared hot files (Makefile, scripts/wubu_regression_eval.sh, scripts/check_all_headers.sh, scripts/wubu_sniff_tests.py, README.md, docs/, src/wubu_main.c) as a UNION: keep every existing gate, CONFIG_SPEC key, Makefile target, and CLI flag, and add this lane's work. Other merge lanes (phase8_l2 Gate AN, phase8_l4 Gate AP) are landing concurrently; keep your edits append-only so later merges stay easy.
+Update README.md (accurate gate count/list, this lane's module, honest caveats including any CONFIRMED_WEAKNESS results) and the relevant docs/ files.
+Run all gates: make clean && make -j4 all && make -j4 fast (0 warnings under -Werror), make -j4 test, make -j4 san, scripts/check_all_headers.sh --json, and STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh. All must pass. If a gate flakes because of a /tmp collision with another agent, use unique temp dirs and rerun.
+Make sure git diff main...HEAD contains no secrets, and remove untracked binaries. Commit on merge/phase8-l3. Do NOT push and do NOT touch /workspace/WuBuPreTrain main. Write the final report to /tmp/wubu_swarm/merge_phase8_l3/final_report.md.

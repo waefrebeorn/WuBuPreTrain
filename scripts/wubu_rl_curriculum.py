@@ -170,7 +170,8 @@ def _fill_d11(rng: SplitMix64, vmax: int, slot: int) -> dict:
 
 def _fill_d12_pair(rng: SplitMix64, vmax: int, seed: int, pair_seq: int,
                    capacity: int) -> list[dict]:
-    if capacity <= 0:
+    if capacity < 2:
+        # D12 items are only emitted as complete forward/reverse pairs.
         return []
     pair_id = "rev_%d_%d" % (seed, pair_seq)
     if pair_seq % 2 == 0:
@@ -219,7 +220,7 @@ def _fill_d12_pair(rng: SplitMix64, vmax: int, seed: int, pair_seq: int,
             "prompt": "Rule: limit=%d after adding %d. Original limit=? " % (newv, delta),
             "verify_expr": "%d-%d" % (newv, delta),
         }
-    return [fwd, rev][:capacity]
+    return [fwd, rev]
 
 
 def generate(seed: int, n_items: int, family_mask: int = 7, value_max: int = 9,
@@ -259,6 +260,12 @@ def generate(seed: int, n_items: int, family_mask: int = 7, value_max: int = 9,
                 continue
             items.append(item)
         else:
+            if n_items - len(items) < 2:
+                # A lone half-pair is never emitted; if D12 is the only
+                # enabled family the request fails closed below.
+                if len(enabled) == 1:
+                    break
+                continue
             cap_left = n_items - len(items)
             pair = _fill_d12_pair(rng, value_max, seed, pair_seq, cap_left)
             pair_seq += 1

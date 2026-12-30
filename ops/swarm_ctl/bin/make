@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Limit concurrent builds across the swarm. Merge trains and the live trainer skip the queue.
+L=/home/box/wubu_swarm_ctl/locks
+if [ -n "${WUBU_BUILD_HELD:-}" ]; then exec /usr/bin/make "$@"; fi
+args=()
+for a in "$@"; do
+  case "$a" in -j[0-9]*) args+=(-j2);; -j) args+=(-j2);; *) args+=("$a");; esac
+done
+case "$PWD" in *merge-train*|/workspace/wubu-live*) WUBU_BUILD_HELD=1 exec /usr/bin/make "${args[@]}";; esac
+while true; do
+  for i in 1 2; do
+    exec 9>"$L/build.$i"
+    if flock -n 9; then
+      WUBU_BUILD_HELD=1 nice -n 10 /usr/bin/make "${args[@]}" 9>&-
+      exit $?
+    fi
+    exec 9>&-
+  done
+  sleep 2
+done

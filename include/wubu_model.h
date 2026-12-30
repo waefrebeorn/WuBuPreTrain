@@ -191,6 +191,14 @@ typedef struct WuBuConfig {
     float    loxorel_eta;    /* per-plane rapidity scale, |eta| <= Gamma (default 0.0) */
     float    loxorel_omega;  /* rotary frequency scale vs RoPE base (default 1.0) */
     float    loxorel_beta;   /* attention inverse temperature (default 1.0) */
+    uint32_t huginn;             /* 1 = opt-in Huginn fixed-point loop training (default 0) */
+    float    huginn_gamma_m;     /* per-cycle main-state relaxation gamma_m (default 1.0) */
+    float    huginn_gamma_a;     /* per-cycle anchor relaxation gamma_a (default 1.0) */
+    float    huginn_lambda_anc;  /* per-cycle anchor coupling lambda_anc (default 0.25) */
+    uint32_t huginn_pre_max;     /* max detached pre-loop cycles r_pre (default 5) */
+    uint32_t huginn_bptt;        /* fixed full-BPTT core cycles r_bptt (default 2) */
+    uint32_t huginn_bridge;      /* 1 = stationary SO(d_head) cycle bridge enabled */
+    float    huginn_bridge_angle;/* bridge Givens angle in radians (0 = identity) */
 } WuBuConfig;
 
 typedef struct WuBuModel {
@@ -348,6 +356,10 @@ void   wubu_model_distill_detach(WuBuModel *m);
 bool   wubu_model_distill_active(const WuBuModel *m);
 double wubu_model_distill_last_loss(const WuBuModel *m, double *out_kl,
                                     double *out_infonce);
+/* Snapshot of the learned tangent alignment projection [d_student x d_teacher].
+ * These are diagnostic accessors; both are safe to call while hive workers run. */
+size_t wubu_model_distill_proj_elems(const WuBuModel *m);
+int    wubu_model_distill_proj_read(const WuBuModel *m, float *out, size_t out_len);
 
 typedef struct {
     int    steps;
@@ -407,7 +419,12 @@ typedef struct {
     double         max_bn2_guard;       /* Hard max_ball_norm2 guard threshold in (0,1) (<=0 disables, W2500-0731) */
     int            mtp_warmup_steps; /* Linearly ramp effective mtp_weight 0->cfg.mtp_weight */
     int            accum_steps;      /* W2500-1802: explicit micro-step count (overrides grad_accum if >1) */
-    bool           async_step;       /* constant one-step delayed gradient pipeline (PipeDream-2BW style) */
+    bool           async_step;       /* bounded delayed gradient pipeline (PipeDream-2BW style) */
+    int            async_delay;      /* pipeline depth in parameter versions (1 or 2) */
+    int            async_max_staleness; /* drop delayed gradients older than this many versions */
+    double         async_stale_decay;   /* per-version downweight factor for stale gradients (1.0 = none) */
+    double         async_grad_clip;     /* gradient clip under delay (<=0 falls back to grad_clip) */
+    bool           async_ef;         /* optimizer-agnostic Error Feedback update correction */
     bool           sphere_layers;    /* per-layer sphere-stack learning over WUBU_MAX_SHELLS layers */
     bool           sphere_sync;      /* sync ablation for the sphere-stack per-layer merge */
     const char    *eval_history_path;/* W2500-2273: optional JSONL path for per-tick eval history */
@@ -415,6 +432,17 @@ typedef struct {
     bool           mp2s;             /* opt-in two-sided Kronecker MP-2S(p=1/2) 2D optimizer */
     double         mp2s_crms;        /* MP-2S Moonlight RMS scale (default 0.45) */
 } WuBuTrainConfig;
+
+/* Resolve the Arm-8 async staleness budget. A zero-initialized config uses the
+ * documented default of one version so programmatic callers match the CLI; a
+ * negative field explicitly disables staleness dropping. */
+static inline int wubu_async_max_staleness_resolve(const WuBuTrainConfig *tcfg)
+{
+    if (!tcfg) return 0;
+    if (tcfg->async_max_staleness < 0) return 0;
+    if (tcfg->async_max_staleness == 0) return 1;
+    return tcfg->async_max_staleness;
+}
 
 /* Shared AdamW hyperparameters for the production CPU optimizer and the GPU
  * model step. Every field is config/CLI supplied; wubu_adamw_config_default()

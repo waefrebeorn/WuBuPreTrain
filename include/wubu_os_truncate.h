@@ -44,6 +44,7 @@ typedef struct {
     char     journal_path[WUBU_OS_TRUNCATE_PATH_MAX]; /* optional NDJSON    */
     bool     journal_enabled;  /* persist decision trace to disk            */
     bool     sync_on_write;    /* fsync each decision record                */
+    bool     reject_hardlinks; /* fail closed when st_nlink > 1             */
 } WuBuOSTruncateCfg;
 
 /* ==========================================================================
@@ -64,7 +65,8 @@ typedef enum {
     WUBU_OS_TRUNCATE_REASON_UNOWNED        = 5,
     WUBU_OS_TRUNCATE_REASON_INVALID        = 6,
     WUBU_OS_TRUNCATE_REASON_NOT_REGULAR    = 7,
-    WUBU_OS_TRUNCATE_REASON_IO_ERROR       = 8
+    WUBU_OS_TRUNCATE_REASON_IO_ERROR       = 8,
+    WUBU_OS_TRUNCATE_REASON_HARDLINK       = 9
 } WuBuOSTruncateReason;
 
 typedef struct {
@@ -108,6 +110,8 @@ typedef struct {
 typedef struct {
     char path[WUBU_OS_TRUNCATE_PATH_MAX];      /* realpath-canonicalized */
     char owner[WUBU_OS_TRUNCATE_TASK_MAX];
+    uint64_t dev;                              /* inode identity (authoritative) */
+    uint64_t ino;
 } WuBuOSTruncateOwner;
 
 typedef struct {

@@ -154,6 +154,18 @@ int  wubu_live_rl_validate_cfg(const WuBuLiveRlCfg *cfg);
 int  wubu_live_rl_evaluate(const WuBuModel *m, const WuBuLiveRlTask *tasks,
                            size_t n_tasks, WuBuLiveRlEval *out);
 
+/* Analytic gradient of the digit-restricted policy log-likelihood for one
+ * sampled action:
+ *   L(theta) = -log p_digit(action | tokens[0..prefix_len-1]),
+ *   p_digit  = softmax over the '0'..'9' logits only.
+ * `tokens` must hold at least prefix_len bytes (the prompt prefix).  The PPO
+ * ratio and the k3 KL in wubu_live_rl_train() are defined over p_digit, so this
+ * is the gradient they multiply; it is exported so tests can finite-difference
+ * check it directly.  `grad_out` receives m->n_params doubles. */
+int  wubu_live_rl_digit_policy_grad(const WuBuModel *m, const uint8_t *tokens,
+                                    size_t prefix_len, uint32_t action,
+                                    double *grad_out, double *out_max_bn2);
+
 /* Live GRPO/RLVR loop over the train split with held-out evaluation before,
  * periodically and after.  Regressions beyond max_drop_pp (or a KL / ball-norm
  * / non-finite violation) restore the best snapshot in place. */

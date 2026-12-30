@@ -29,7 +29,7 @@ The literature consulted for this lane is listed under **Sources** below.
 | `wubu_os_vmem_init` / `reset` / `destroy` | Allocate, clear and release a store from `WuBuOsVersionedMemoryCfg`. |
 | `wubu_os_vmem_read` | Return the current bytes plus the observed version. `out == NULL` queries only length and version. |
 | `wubu_os_vmem_write` | Conditional write. `expected_version == 0` means create-only; any non-zero value must equal the current version or the call returns `WUBU_OS_VMEM_ECONFLICT`. |
-| `wubu_os_vmem_rollback` | Restore the latest prior snapshot, guarded by the current version, and commit it under a fresh monotonic version. |
+| `wubu_os_vmem_rollback` | Restore the latest prior snapshot, guarded by the current version, and commit it under a fresh monotonic version. The snapshot digest is re-verified before any mutation; a corrupt snapshot fails closed with `WUBU_OS_VMEM_ECORRUPT` and the live record is untouched. |
 | `wubu_os_vmem_state_digest` | Deterministic SHA-256 over live records sorted by key. |
 | `wubu_os_vmem_trace_count` / `trace_at` / `export_traces_jsonl` | Bounded decision log and deterministic JSONL export. |
 | `wubu_os_vmem_stats` | Counters for stale attempts/accepts, lost updates, rollbacks and mismatches. |
@@ -47,9 +47,13 @@ All capacities, key/value bounds, history depth and trace capacity come from
   untouched, increments `stale_write_attempt_count`, and never increments
   `stale_write_accept_count`.
 - **Bounded rollback history.** Each record retains `history_depth` prior
-  snapshots.  Rollback pops the newest snapshot, verifies its digest, restores
-  the bytes, and advances the version.  History older than the bound is
-  dropped, and rollback with no snapshot returns `WUBU_OS_VMEM_ENOHISTORY`.
+  snapshots.  Rollback pops the newest snapshot, recomputes its SHA-256 digest
+  and checks it against the stored digest **before** any mutation.  On a match
+  it restores the bytes and advances the version; on a mismatch (or a
+  non-zero-length snapshot with a NULL payload) it drops the snapshot, leaves
+  the live bytes and version untouched, records a `corrupt` reject trace and
+  returns `WUBU_OS_VMEM_ECORRUPT`.  History older than the bound is dropped,
+  and rollback with no snapshot returns `WUBU_OS_VMEM_ENOHISTORY`.
 - **Wizard-training traces.** Every read, write and rollback decision appends a
   trace record with a sequence number, operation, decision, reason, FNV-1a key
   hash, expected/observed/new version, value length and SHA-256 value digest.
@@ -98,6 +102,55 @@ python3 scripts/wubu_os_versioned_memory_gate.py --binary ./test_wubu_os_version
 
 ASan+UBSan+LSan reported no leaks and no diagnostics; the header isolation gate
 passed 50/50 headers plus the combined translation unit.
+
+## Integrity hardening: rollback snapshot fails closed
+
+**Confirmed weakness (before).** `wubu_os_vmem_rollback` recomputed the SHA-256
+digest of the popped history snapshot and set a `mismatch` flag, but then
+committed the snapshot anyway and returned `WUBU_OS_VMEM_OK`.  The digest check
+was decorative on the write path: a corrupt snapshot silently replaced the live
+bytes and advanced the version.
+
+Measured with a probe compiled against the unfixed module
+(`src/wubu_os_versioned_memory.c` at `aee0891`):
+
+```text
+before: rollback_rc=0 accepted_ok=1 bytes=v1 version_changed=1 mismatch=1 rollback_accept=1 rollback_reject=0
+```
+
+**Fix.** The digest is now recomputed and compared before any mutation.  A
+mismatch (or `value_len > 0` with a NULL snapshot payload) drops the snapshot,
+leaves the live bytes and version untouched, records a reject trace with
+`reason="corrupt"`, and returns the new `WUBU_OS_VMEM_ECORRUPT` error.  A
+successful rollback stores the recomputed digest so the live digest always
+agrees with the live bytes.
+
+Dedicated numeric regression: `tests/test_wubu_os_versioned_memory_integrity.c`
+(binary `test_wubu_os_versioned_memory_integrity`, in `TEST_SUITES`).  It
+injects corrupt snapshot digests, a NULL snapshot payload, and checks recovery
+to the healthy snapshot underneath:
+
+| Metric | Before (probe) | After | Bar |
+| --- | --- | --- | --- |
+| Corrupt rollback accepted (`OK`) | 1 | **0** | == 0 |
+| Corrupt rollback rejected (`ECORRUPT`) | 0 | **3** | == injected (3) |
+| Live bytes/version mutated by corrupt rollback | 1 | **0** | == 0 |
+| `corrupt` reject traces | 0 | **3** | == rejects |
+| Healthy rollback after corrupt snapshot dropped | 0 | **1** | == 1 |
+| Integrity assertions failed | — | **0** (37 passed) | == 0 |
+
+The original contract fixtures and Gate AZ are unchanged and still pass
+(127 checks, 10/10 fixtures, `rollback_mismatch_count == 0`).
+
+Verification for this change:
+
+```sh
+make -j2 all && make -j2 fast
+./scripts/check_all_headers.sh
+make -j2 test_wubu_os_versioned_memory test_wubu_os_versioned_memory_integrity
+./test_wubu_os_versioned_memory_integrity
+python3 scripts/wubu_os_versioned_memory_gate.py --binary ./test_wubu_os_versioned_memory
+```
 
 ## Merge-train wiring
 

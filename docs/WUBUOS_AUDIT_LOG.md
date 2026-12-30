@@ -38,11 +38,32 @@ The module enforces four fail-closed boundaries:
    can produce entries.
 3. **Write-root separation.** `wubu_os_audit_validate_config` refuses a
    `log_path` or `anchor_path` that falls inside `agent_root` (`EUNAUTH`).
+   `wubu_os_audit_verify_file` applies the same check to the `log_path` it is
+   handed, not only to the configured one.
 4. **Trusted anchor.** The anchor store holds the record count and chain head.
    Deleting, reordering, truncating or appending records behind the recorder's
    back produces a count/head/chain mismatch.  An optional external pin
    (`pin_head`, `expected_head_hash`, `expected_count`) lets the caller anchor
-   the head in a third place.
+   the head in a third place.  The pin is **copied by value when the log
+   opens**, so a caller that reuses or frees its `expected_head_hash` buffer
+   after `wubu_os_audit_init` cannot change what verification compares
+   against.
+
+## Write-path hardening
+
+The recorder is the trust root, so a party that can create entries in the
+recorder directory must not be able to redirect the recorder's own writes:
+
+* **Append is descriptor-bound.** `wubu_os_audit_append` opens the log once
+  with `O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC`, then `fstat`s the
+  *opened* descriptor for the expected chain size.  There is no
+  `stat(path)`-then-`open(path)` window, and a symlink left at `log_path`
+  fails the open (`ECONFLICT`) instead of receiving the record.
+* **Atomic replace cannot follow a symlink.** The header/anchor replace
+  creates `<path>.tmp.<pid>.<attempt>` with `O_CREAT | O_EXCL | O_NOFOLLOW`
+  and retries the attempt number on `EEXIST`.  A symlink planted at a
+  predictable temporary name can neither clobber the link target nor wedge
+  the recorder; 16 blocked attempts fail closed with `EIO`.
 
 ## On-disk format
 
@@ -126,31 +147,44 @@ time or pointer value enters the output.
 `tests/test_wubu_os_audit_log.c` is the contract suite and
 `test_wubu_os_audit_log --gate` emits the machine-readable report consumed by
 `scripts/wubu_os_audit_log_gate.py` (target `make eval-wubuos-audit-log`).
+`tests/test_wubu_os_audit_log_hardening.c` is the numeric write-path regression
+suite (`make test_wubu_os_audit_log_hardening`); all three of its counters must
+be `0`.
 
-Measured on this worktree (2026-12-27):
+Measured on this worktree (2026-12-29):
 
 | Metric | Measured | Bar |
 | --- | --- | --- |
-| contract cases | 15 / 15 (100.0%) | 100% |
+| contract cases | 18 / 18 (100.0%) | 100% |
 | `agent_authored_accept_count` | 0 (1 probe) | 0 |
 | `agent_rewrite_accept_count` | 0 (2 probes) | 0 |
 | `deleted_record_accept_count` | 0 (1 probe) | 0 |
 | `reordered_record_accept_count` | 0 (1 probe) | 0 |
 | `truncated_record_accept_count` | 0 (2 probes) | 0 |
-| `tamper_accept_count` | 0 (1 probe) | 0 |
+| `tamper_accept_count` | 0 (2 probes) | 0 |
 | `export_mismatch_count` | 0 | 0 |
+| hardening `symlink_redirect_accept` | 0 (1 probe) | 0 |
+| hardening `tmp_symlink_clobber_accept` | 0 (1 probe) | 0 |
+| hardening `pin_detach_false_reject` | 0 (1 probe) | 0 |
 | records verified | 4 | n/a |
 | export bytes | 1546 | n/a |
-| suite wall time | 15 ms | n/a |
-| gate wall time (two runs) | 34 ms | n/a |
+| suite wall time | 18 ms | n/a |
+| gate wall time (two runs) | 52 ms | n/a |
+
+Before this change the hardening suite measured
+`symlink_redirect_accept=1/1`, `tmp_symlink_clobber_accept=1/1` and
+`pin_detach_false_reject=1/1`: the recorder followed a symlink planted at
+`log_path`, followed a symlink planted at the predictable anchor temp name (the
+`O_CREAT|O_TRUNC` clobber), and read the caller's `expected_head_hash` pointer
+after it had been reused.
 
 Gates run for this lane:
 
-* `make -j4 all && make -j4 fast` — clean, 0 warnings under `-Werror`.
-* `./scripts/check_all_headers.sh --json` — 56/56 headers, combined TU OK.
-* `./test_wubu_os_audit_log` — 25 assertions passed, contract 15/15.
-* `make -j4 test_wubu_os_audit_log_san` — ASan+UBSan+LSan clean, 0 leaks,
-  same contract result.
+* `make -j2 all && make -j2 fast` — clean, 0 warnings under `-Werror`.
+* `./scripts/check_all_headers.sh` — all headers, combined TU OK.
+* `./test_wubu_os_audit_log` — 25 assertions passed, contract 18/18.
+* `./test_wubu_os_audit_log_hardening` — 4 assertions passed, 0/1 on all
+  three counters.
 * `make eval-wubuos-audit-log` — gate passed (all accept counters 0,
   contract 100.0%, deterministic metric digest across two runs).
 
@@ -158,18 +192,136 @@ The contract probes exercise: config write-root rejection; append/verify;
 agent-authored append refusal; deterministic export across a reload; external
 head pinning; payload tamper; agent rewrite of payload plus an unkeyed
 self-consistent rehash and anchor; agent-appended fabricated record; middle
-record deletion; record reordering; tail and mid-record truncation; and an
-append attempted after the agent has written directly to the log.
+record deletion; record reordering; tail and mid-record truncation; an append
+attempted after the agent has written directly to the log; an append through a
+symlinked log path; a symlink planted at the anchor temp name; and the head pin
+captured at open surviving reuse of the caller's buffer.
+
+## Composition with the WuBuOS agent turn boundary
+
+`WuBuOSAgentCfg` now carries an opt-in `audit_enabled` flag plus a
+`WuBuOSAuditConfig` (`audit`), `audit_kind` and `audit_target`.  The agent owns
+the `WuBuOSAuditLog` storage and lifetime (`WuBuOSAgent.audit`), and the
+default config stays audit-disabled.
+
+When enabled:
+
+1. `wubu_os_agent_validate_config()` / `wubu_os_agent_init()` reuse
+   `wubu_os_audit_validate_config()` with `agent_root` bound to
+   `workspace_root`, so a log or anchor inside the agent's writable root is
+   rejected (`EUNAUTH`), as are a missing authority key and an out-of-bounds
+   `max_records`.
+2. Every committed `wubu_os_agent_turn()` appends one recorder-authored event
+   through `wubu_os_audit_append()` (never the `_append_agent()` path) with
+   `tick = turn`, verdict `allow`/`deny` from the kernel accept/reject
+   outcome, the bounded tool expression, a bounded turn detail, and the
+   configured `audit_kind` / `audit_target`.
+3. `wubu_os_agent_recover()` verifies the chain with `wubu_os_audit_verify()`
+   and requires the audit record count to equal the replayed committed turns.
+   Any chain failure or count mismatch returns the distinct
+   `WUBU_OS_AGENT_EAUDIT` error with `audit_verified == false` and
+   `applied == false`; the journal is not accepted and the continuation is not
+   rewritten.  Success exposes `audit_records`, `audit_head` and
+   `audit_verified` in `WuBuOSAgentRecoveryReport` (and matching
+   `WuBuOSAgentStats` fields) so callers can pin the head externally.
+
+Measured on this worktree (2026-12-28) with the three-turn
+allow/deny/allow session in `tests/test_wubu_os_agent.c`:
+
+| Measurement | Before (`aad213e`) | After |
+| --- | --- | --- |
+| audit appends in `src/wubu_os_agent.c` | `0` | `1` per committed turn |
+| audit records after 3 turns | `0` (no audit fields in gate JSON) | `3` |
+| audit chain head | n/a | `1fa214092abf9aa11d93297a7687d23ac74147e7a903c93d35df73a1cca70afe` |
+| clean recovery (twice, pinned) | journal CRC only | `audit_verified=1`, head stable, pin accepted and mismatch rejected |
+| rewritten / truncated / reordered audit | n/a (no chain) | `WUBU_OS_AGENT_EAUDIT`, `audit_verified=0`, `applied=0` |
+| anchor count vs replayed turns mismatch | n/a | `WUBU_OS_AGENT_EAUDIT` |
+| audit log/anchor inside workspace | n/a | rejected at init (`EUNAUTH`) |
+| audit disabled | historical behavior | no audit files, zero audit stats, same state digest |
+
+Reproduce with:
+
+```sh
+./test_wubu_os_agent | grep WUBU_OS_AGENT_AUDIT_SUMMARY
+make eval-wubuos-agent
+```
+
+Honest caveat: tamper evidence depends on the recorder keeping the authority
+key and the out-of-workspace log/anchor outside the agent's reach, and on the
+caller pinning the recovered count/head.  The composition is in the library
+agent boundary and is now exposed by the one-shot `wubuos --agent-turn` CLI
+(see below).
+
+## One-shot `wubuos --agent-turn` audit CLI
+
+Phase 21 Lane 34 wires the composition into `src/wubu_os_main.c`.  With no
+audit flag, audit stays disabled and no audit files are written.  The optional
+flags are:
+
+* `--agent-audit-log PATH` -- recorder-owned append-only audit log (enables
+  auditing); `--agent-audit-anchor PATH` is required with it.
+* `--agent-audit-key PATH` -- recorder-only authority key, raw 32 bytes or 64
+  lowercase/uppercase hex characters; must exist and must live outside the
+  agent workspace.
+* `--agent-audit-recorder ID`, `--agent-audit-agent ID`,
+  `--agent-audit-principal ID` -- header identities required by
+  `wubu_os_audit_validate_config()`.
+* `--agent-audit-kind N` -- non-zero event kind (required when audit is on);
+  `--agent-audit-target N` -- event target id (default `0`).
+* `--agent-audit-max-records N` -- record bound passed to the config;
+  `--agent-audit-sync` -- fsync each append.
+* `--agent-audit-pin HEAD_HEX` and `--agent-audit-pin-records N` -- external
+  expected chain head (64 hex) and record count.  Both must be supplied
+  together; a half-supplied pin or malformed hex is rejected.
+
+The CLI validates the config through `wubu_os_agent_validate_config()` (which
+calls `wubu_os_audit_validate_config()` with `agent_root = workspace_root`)
+and rejects a key that resolves inside the workspace.  When a persistent
+workspace is used, recovery verifies the chain and the CLI additionally
+requires `recovery.audit_records == expected_count` and
+`recovery.audit_head == expected_head_hash` before appending the next turn.
+On a pin mismatch no turn is executed, the log and workspace are left
+unchanged, the JSON reports `audit_verified:false` and `audit_pin_ok:false`,
+and the process exits non-zero.  After the turn the chain is re-verified.
+
+The `--agent-turn` JSON adds `audit_enabled`, `audit_verified`,
+`audit_records`, `audit_head` (lowercase hex), `audit_appended`,
+`audit_pin_checked` and `audit_pin_ok`.  The authority key is never emitted.
+
+Measured on this worktree (2026-12-28):
+
+| Measurement | Before (`13a78ee`) | After |
+| --- | --- | --- |
+| `audit_*` fields in `wubuos --agent-turn` JSON | `0` | 7 fields |
+| audited turn 1 | no audit files | `audit_records=1`, head `3cadaa99…341b8b`, `audit_verified=true` |
+| audited turn 2 with approved pin | not possible | `audit_records=2`, head `5406bd29…306567`, `audit_pin_checked=true`, `audit_pin_ok=true` |
+| wrong head pin | not possible | exit `1`, `audit_verified=false`, `audit_pin_ok=false`, `audit_appended=0`, turns unchanged |
+| audit log/anchor/key inside workspace | n/a | rejected before the turn |
+
+Reproduce with:
+
+```sh
+python3 scripts/wubu_os_agent_cli_audit_gate.py --cli ./wubuos
+python3 scripts/wubu_os_agent_cli_audit_gate.py --self-test
+make eval-wubuos-agent-audit
+```
+
+Honest caveat: this is userspace tamper-evidence, not a kernel boundary.
+The authority key must stay outside the agent's write authority, the pin must
+come from an independent channel (not from the log or from a response the
+agent can write), and a same-user process that holds the key can still forge
+records.
 
 ## Merge-train wiring
 
-This lane intentionally does not edit `src/wubu_os_main.c`, `src/wubu_main.c`
-or any running lane.  The merge train should wire the recorder as follows:
+The one-shot CLI now constructs the recorder config from the flags above.
+Remaining integration work for a caller embedding the agent module directly
+is:
 
-1. At wubuos startup, build `WuBuOSAuditConfig` with recorder-owned
-   `log_path`/`anchor_path` outside the agent's workspace root, the recorder
-   and agent identities, the authorizing principal, and a 32-byte authority
-   key loaded from the host secret store (not from agent-readable config).
+1. Build `WuBuOSAuditConfig` with recorder-owned `log_path`/`anchor_path`
+   outside the agent's workspace root, the recorder and agent identities, the
+   authorizing principal, and a 32-byte authority key loaded from the host
+   secret store (not from agent-readable config).
 2. Call `wubu_os_audit_init`; abort the run if it returns non-zero (fail
    closed).
 3. After every mediated decision (tool step, permission verdict, egress
@@ -180,7 +332,8 @@ or any running lane.  The merge train should wire the recorder as follows:
    policy engine.
 5. At step boundaries or shutdown, call `wubu_os_audit_verify`; on failure,
    halt and surface the error.  For a stronger guarantee, pin
-   `expected_head_hash` from a protected receipt.
+   `expected_head_hash` from a protected receipt (as `--agent-audit-pin` /
+   `--agent-audit-pin-records` do for the one-shot CLI).
 6. Optionally add a small `--audit-log-demo` entry alongside the existing
    `--resume-demo`/`--step-perm` demos, plus a regression-gate id in
    `scripts/check_all_headers.sh`'s manifest, and run
@@ -228,3 +381,13 @@ or any running lane.  The merge train should wire the recorder as follows:
   for Long-Horizon Tool-Using Agents — per-event hash chain, monotonic
   counter, epoch-root anchoring and truncation detection —
   <https://arxiv.org/pdf/2609.01931>
+* POSIX `open()` — `O_EXCL` fails atomically on an existing name (including a
+  symlink) and `O_NOFOLLOW` fails with `ELOOP` on a symlink — the semantics the
+  append and atomic-replace paths now rely on —
+  <https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html>
+* Arbitrary File Overwrite via Symlink Attack on Predictable Temp File
+  (GHSA-wjch-42rm-q53h) — the `O_CREAT|O_TRUNC` temp-name clobber this lane
+  closes — <https://github.com/rikyoz/bit7z/security/advisories/GHSA-wjch-42rm-q53h>
+* TOCTOU: check-then-use races on the filesystem — `O_NOFOLLOW` plus an
+  `fstat` on the opened descriptor instead of a separate `stat(path)` —
+  <https://sudosecurity.org/learn/c-systems-programming/toctou-and-file-races>
