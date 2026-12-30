@@ -7823,16 +7823,19 @@ int main(int argc, char **argv)
             }
             {
                 const uint32_t loaded_opt = m.cfg.opt_type;
+                const bool opt_override = pretrain_ov.has_opt_type;
                 apply_pretrain_overrides(&m.cfg, &pretrain_ov);
-                if (pretrain_ov.has_opt_type && m.cfg.opt_type != loaded_opt) {
-                    if (wubu_model_convert_optimizer(&m, (WuBuOptType)m.cfg.opt_type) != 0) {
+                const uint32_t target_opt = m.cfg.opt_type;
+                if (opt_override && target_opt != loaded_opt) {
+                    m.cfg.opt_type = loaded_opt;
+                    if (wubu_model_convert_optimizer(&m, (WuBuOptType)target_opt) != 0) {
                         fprintf(stderr, "ERROR: failed to hand off optimizer state on resume\n");
                         free(val_buf);
                         wubu_free(&m);
                         return 1;
                     }
                     printf("[WuBu] Optimizer handoff on resume: opt_type %u -> %u (moments reset)\n",
-                           (unsigned)loaded_opt, (unsigned)m.cfg.opt_type);
+                           (unsigned)loaded_opt, (unsigned)target_opt);
                 }
             }
             if (ctx_len_cli > 0) {

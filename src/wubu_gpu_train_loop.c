@@ -79,7 +79,7 @@ static WuBuAdamWConfig gpu_train_adamw_config(const WuBuTrainConfig *tcfg)
  * optimizer the device trainer cannot run (Riemannian-Muon / MP-2S; plain
  * Muon runs natively on the device). wubu_model_convert_optimizer resets the
  * incompatible momentum buffers so the handoff is deterministic. */
-static void gpu_train_handoff_optimizer(WuBuModel *m)
+static void gpu_train_handoff_optimizer(WuBuModel *m, WuBuTrainConfig *tcfg)
 {
     if (!m) return;
     const uint32_t opt = m->cfg.opt_type;
@@ -89,6 +89,8 @@ static void gpu_train_handoff_optimizer(WuBuModel *m)
                 "[WuBu GPU TRAIN] optimizer handoff: opt_type=%u -> AdamW "
                 "(device trainer cannot run this optimizer; momentum buffers reset)\n",
                 (unsigned)opt);
+        if (tcfg && (uint32_t)tcfg->opt_type == opt)
+            tcfg->opt_type = WUBU_OPT_ADAMW;
     }
 }
 
@@ -99,9 +101,17 @@ static int gpu_train_validate_config(WuBuModel *m, const WuBuTrainConfig *tcfg,
     /* The device trainer implements decoupled AdamW and Muon. Checkpoints
      * trained with other optimizers are handed over to AdamW before this
      * check (gpu_train_handoff_optimizer). */
-    if (m->cfg.opt_type != (uint32_t)WUBU_OPT_ADAMW &&
-        m->cfg.opt_type != (uint32_t)WUBU_OPT_MUON) {
+    const uint32_t model_opt = m->cfg.opt_type;
+    if (model_opt != (uint32_t)WUBU_OPT_ADAMW &&
+        model_opt != (uint32_t)WUBU_OPT_MUON) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW/Muon only\n");
+        return -3;
+    }
+    if ((uint32_t)tcfg->opt_type != model_opt) {
+        fprintf(stderr,
+                "[WuBu GPU TRAIN] ERROR: requested optimizer (%u) does not match "
+                "model optimizer (%u)\n",
+                (unsigned)tcfg->opt_type, (unsigned)model_opt);
         return -3;
     }
     if (tcfg->muon_mom_warmup > 0 || tcfg->muon_rms_match ||
@@ -217,7 +227,9 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
                           const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats)
 {
     if (!m || !train_data || !tcfg) return -1;
-    gpu_train_handoff_optimizer(m);
+    WuBuTrainConfig local_cfg = *tcfg;
+    gpu_train_handoff_optimizer(m, &local_cfg);
+    tcfg = &local_cfg;
     size_t n_windows = 0u;
     int cfg_rc = gpu_train_validate_config(m, tcfg, &n_windows);
     if (cfg_rc != 0) return cfg_rc;
@@ -319,7 +331,9 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
                           const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats)
 {
     if (!m || !stream_in || !tcfg) return -1;
-    gpu_train_handoff_optimizer(m);
+    WuBuTrainConfig local_cfg = *tcfg;
+    gpu_train_handoff_optimizer(m, &local_cfg);
+    tcfg = &local_cfg;
     size_t n_windows = 0u;
     int cfg_rc = gpu_train_validate_config(m, tcfg, &n_windows);
     if (cfg_rc != 0) return cfg_rc;
