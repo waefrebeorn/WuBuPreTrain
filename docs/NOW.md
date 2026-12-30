@@ -87,8 +87,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on cf08547; val BPC 1.9277; fineweb 2.3444
-- CUDA: scratch fix retest passed on Kaggle
+- training on 2deb8aa; val BPC 1.9337; fineweb 2.3277
+- CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2 (editing tests/test_huginn.c)
@@ -110,5 +110,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l153_audit_L_retry: GOAL G5 | OUTCOME win | METRIC gate_L_parallel_speedup 1.75x single-sample -> >=1.8x best-of-5 wall (worker-reported)
 - swarm_l148_cuda_coverage: GOAL G2 | OUTCOME win | METRIC cuda_delta_gradient_index_bugs 2 -> 0 (worker-reported)
 - swarm_l151_audit_AS_1798633223: GOAL G5 | OUTCOME win | METRIC plumber_modules_wired 145/146 -> 146/146 (worker-reported)
-- swarm_l158_audit_AC_1798630993: GOAL G5 | OUTCOME win | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
 - swarm_l154_cluster_live_debug_fix: GOAL G2 | OUTCOME win | METRIC verified_recovery_defects 4 -> 0 (worker-reported)
+- swarm_l158_audit_AC_1798630993: GOAL G5 | OUTCOME win | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
