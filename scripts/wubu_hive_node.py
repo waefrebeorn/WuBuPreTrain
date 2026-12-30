@@ -1134,7 +1134,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--steps", type=int, default=400)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--lr", type=float, default=0.0008)
+    ap.add_argument("--lr", type=float, default=0.0001)
     ap.add_argument("--seed", type=int, default=-1)
     ap.add_argument("--max-bytes", type=int, default=4 * 1024 * 1024)
     ap.add_argument("--scheduler", default="drr", choices=("drr", "weighted"))

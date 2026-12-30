@@ -265,7 +265,7 @@ read_cfg() {
 import json, sys, os
 cfg_path, cycle = sys.argv[1], int(sys.argv[2])
 cfg = {
-    "chunk_steps": 400, "batch": 16, "workers": 4, "lr": 0.0008,
+    "chunk_steps": 400, "batch": 16, "workers": 4, "lr": 0.0001,
     "max_bytes": 4194304, "row_stride": 500, "sleep_sec": 10,
     "replay_ratio": 0.50,
     "rollback_bpc_delta": 0.75,
@@ -349,7 +349,7 @@ def clamp_float(v, lo, hi, default):
 chunk_steps = clamp_int(cfg.get("chunk_steps"), 1, 100000, 400)
 batch       = clamp_int(cfg.get("batch"), 1, 512, 16)
 workers     = clamp_int(cfg.get("workers"), 1, 64, 4)
-lr          = clamp_float(cfg.get("lr"), 1e-6, 0.1, 0.0008)
+lr          = clamp_float(cfg.get("lr"), 1e-6, 0.1, 0.0001)
 max_bytes   = clamp_int(cfg.get("max_bytes"), 65536, 1073741824, 4194304)
 row_stride  = clamp_int(cfg.get("row_stride"), 1, 100000, 500)
 sleep_sec   = clamp_int(cfg.get("sleep_sec"), 1, 3600, 10)
