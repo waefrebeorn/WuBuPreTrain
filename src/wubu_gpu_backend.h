@@ -309,6 +309,7 @@ int wubu_cuda_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
                                  const WuBuAdamWConfig *adamw_cfg,
                                  WuBuGpuModelStepResult *out);
 int wubu_cuda_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m);
+int wubu_cuda_trainer_copy_grad(WuBuGpuTrainer *tr, float *out, size_t n);
 int wubu_cuda_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out);
 void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr);
 #endif
