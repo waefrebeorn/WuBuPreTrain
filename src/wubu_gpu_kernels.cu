@@ -2441,7 +2441,9 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, double w_conf
             cudaMemcpyAsync(ap.attn_x, x1, TD * sizeof(float),
                             cudaMemcpyDeviceToDevice);
             float alpha_f = 0.0f;
-            cudaMemcpy(&alpha_f, alpha_c, sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&alpha_f,
+                       tr->d_params + base + tr->lo_alpha_c_attn,
+                       sizeof(float), cudaMemcpyDeviceToHost);
             tr->d2h_bytes += sizeof(float);
             double ac = wubu_host_softplus_clamp_curv(tr->attn_c_min, tr->attn_c_max,
                                                       (double)alpha_f);
@@ -2628,7 +2630,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, double w_con
             const float *w_o = tr->d_params + base + tr->lo_w_o;
             const float *log_beta = tr->d_params + base + tr->lo_log_beta_attn;
             float alpha_f = 0.0f;
-            cudaMemcpy(&alpha_f, alpha_c, sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&alpha_f,
+                       tr->d_params + base + tr->lo_alpha_c_attn,
+                       sizeof(float), cudaMemcpyDeviceToHost);
             tr->d2h_bytes += sizeof(float);
             double ac = wubu_host_softplus_clamp_curv(tr->attn_c_min, tr->attn_c_max,
                                                       (double)alpha_f);
