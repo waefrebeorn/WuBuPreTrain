@@ -246,7 +246,7 @@ TEST_SUITES := aether_sync aether_sync_broadcast anti_larp arm3_self_teacher arm
                omni_bridge omni_reason omni_systems omni_tokens_rgb omni_unify omni_world physics_scale physics_bidir_live \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_os_agent_session wubu_os_agent_trace wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl wubu_os_shell \
-               wubu_os_step_perm wubu_pretrain fastpath plumber_e2e wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
+               wubu_os_step_perm wubu_pretrain fastpath plumber_e2e wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_fetched_scan wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop \
                wubu_os_error_channel wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity \
                wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind \
