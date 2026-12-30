@@ -7,3 +7,5 @@
 - 2026-12-30: folded into main: feat/swarm-l65-wubu-plato-absorb, feat/swarm-l67-wubu-hyper-rl, feat/swarm-l68-wubu-hive, feat/swarm-l71-wubu-wizard-trace-ingest, feat/swarm-l72-wubu-os-secret-isolation, feat/swarm-l74-wubu-os-rmdir, feat/swarm-l69-wubu-os-config-integrity, feat/swarm-l76-wubu-os-perm-monitor, feat/swarm-l75-wubu-os-audit-log, feat/swarm-l77-wubu-os-temp-create, feat/swarm-l78-wubu-live-rl, feat/swarm-l80-wubu-os-note-prov, feat/swarm-l92-pareto-harden, feat/swarm-l93-arm4-matched, feat/swarm-l98-us-free-gpu.
 
 - 2026-12-30: folded into main: feat/swarm-l97-seed7, feat/swarm-l99-sync-cluster, feat/swarm-l106-gpu-auth-detect-fix, feat/swarm-l103-async-config, feat/swarm-l104-linsep-sphere-wire, feat/swarm-l107-sync-cluster-fix.
+
+- 2026-12-30: folded into main: feat/swarm-l109-async-config-fix.
