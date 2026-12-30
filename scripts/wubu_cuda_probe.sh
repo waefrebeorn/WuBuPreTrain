@@ -154,7 +154,7 @@ if ! nvcc -std=c++17 -O2 "$OBJ_DIR"/*.o -lm -lpthread -o "$WORK/test_wubu_cuda_p
 fi
 
 echo "[cuda-probe] running model probe"
-WUBU_PROBE_SCALE="$SCALE" WUBU_PROBE_STEPS="$STEPS" \
+WUBU_PROBE_REQUIRE_CUDA=1 WUBU_PROBE_SCALE="$SCALE" WUBU_PROBE_STEPS="$STEPS" \
   "$WORK/test_wubu_cuda_probe" 2>&1 | tee "$WORK/probe.log"
 probe_rc=${PIPESTATUS[0]}
 if [ "$probe_rc" -ne 0 ]; then
