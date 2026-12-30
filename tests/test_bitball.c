@@ -1455,11 +1455,13 @@ static void test_gap_boundary_sweep(void)
     free(bench_packed);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
     if (__builtin_cpu_supports("avx512vbmi") && unpack_gbps > 0.0) {
         CHECK(unpack_gbps >= 10.0,
               "GAP-0801 VBMI unpack throughput %.2f GB/s >= 10",
               unpack_gbps);
     }
+#endif
 #endif
 
     printf("EVIDENCE GAP-0801 boundary_cases=%zu lengths=1..1000 encodings=2 "

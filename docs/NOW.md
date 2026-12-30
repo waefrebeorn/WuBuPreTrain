@@ -53,6 +53,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Merge models of any size through the WuBu manifold
+- Fold feat/swarm-l110-linsep-sphere-wire-fix into main
+- Use universal merge in peer sync and the GPU cluster (editing scripts/wubu_peer_sync.py, tools/gpu_cluster/coordinator.py, tools/gpu_cluster/outer.py)
 - Fix failing gate F2 (editing README.md, docs/NOW.md, scripts/wubu_regression_eval.sh, src/wubu_llb.c, tests/test_bitball.c)
 - Fix review findings: Make the laptop GPU the primary hive trainer (editing README.md, docs/HIVE_NODE.md, scripts/wubu_hive_node.py, tests/test_wubu_hive_node.py)
 - Fix gates failing on main 0f3be5e
@@ -72,3 +74,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l130_beat_chance_fix: GOAL G1 | OUTCOME neutral | METRIC macro_acc_norm 25.62 -> 25.62 (worker-reported)
 - swarm_l127_port_db524e6f: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
 - swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
+- swarm_l131_audit_F2: GOAL G5 | OUTCOME win | METRIC gate_F2_san_build_and_bitball_fail 1 -> 0 (worker-reported)

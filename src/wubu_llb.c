@@ -144,14 +144,11 @@ static void llb_rotate_field(const double *Ftot, double n, double theta,
         memcpy(x_gyro, x1, dh * sizeof(double));
         return;
     }
-    double axis[dh];
-    for (size_t j = 0; j < dh; j++) axis[j] = Ftot[j] / n;
-    double a = llb_dot(axis, x1, dh);
-    double perp[dh];
+    double a = llb_dot(Ftot, x1, dh) / n;
     double b2 = 0.0;
     for (size_t j = 0; j < dh; j++) {
-        perp[j] = x1[j] - a * axis[j];
-        b2 += perp[j] * perp[j];
+        double perp = x1[j] - a * (Ftot[j] / n);
+        b2 += perp * perp;
     }
     double b = sqrt(b2);
     if (!(b > 1e-12)) {
@@ -163,7 +160,8 @@ static void llb_rotate_field(const double *Ftot, double n, double theta,
     double n2 = llb_norm2(x1, dh);
     double coef = st / b;
     for (size_t j = 0; j < dh; j++)
-        x_gyro[j] = ct * x1[j] + coef * (a * x1[j] - n2 * axis[j]);
+        x_gyro[j] =
+            ct * x1[j] + coef * (a * x1[j] - n2 * (Ftot[j] / n));
 }
 
 static int llb_s_llb(const WuBuLlbParams *p, double q, double *s_llb_out,
