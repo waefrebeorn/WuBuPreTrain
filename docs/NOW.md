@@ -37,6 +37,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] world-models-arm-pilot: running world-models arm pilot fail-closed gate same-seed matched controls downstream256
 - Hermes status (issue #2, informational): [done] world-models-arm-pilot: World-models pilot negative: per-domain BPC worsened e.g. general4.886 vs4.703; downstream768 .3281 vs control .3359 CI overlap; arm dominated Pareto efficiency; unadopted tree reverted
 - Hermes status (issue #2, informational): [working] shared-lineage: continuing from peers/grokbot/wubu.wubu once pulled; taking arms5-7 matched controls
+- Hermes status (issue #2, informational): [blocked] hive-primary: CUDA chunk from peers/grokbot/wubu.wubu blocked: device trainer supports AdamW only, checkpoint opt_type=1 Muon; need AdamW conversion or CUDA Muon support before 5050 primary training
+- Hermes status (issue #2, informational): [blocked] shared-lineage: same AdamW-only CUDA blocker blocks arms5-7 continuation from peers/grokbot/wubu.wubu opt_type=1 Muon; waiting AdamW conversion or CUDA Muon support
+- Hermes status (issue #2, informational): [done] peer-sync-node-hermes: peer sync ran node hermes RC0 published peers/hermes/wubu.best.wubu sha cd98f57c; local union BPC2.9682 domains grokbot4.2049 wubu1.7315; adopted none peers0 attempts empty
+- Hermes status (issue #2, informational): [blocked] hive-node-test-gate: tests.test_wubu_hive_node fails test_score_best_and_publish_cycle rc253: CUDA trainer cannot train device non-SwiGLU/top-k FFN unsupported, hive default --ffn-act geglu; fix FFN support or default swiglu before GPU cycles
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -44,26 +48,24 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to 933d032; val BPC 1.9383; fineweb 2.3134
+- training on 35599c6; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
-- Merge models of any size through the WuBu manifold (editing Makefile, README.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
-- Fold feat/swarm-l110-linsep-sphere-wire-fix into main
-- Use universal merge in peer sync and the GPU cluster (editing scripts/wubu_peer_sync.py, tools/gpu_cluster/coordinator.py, tools/gpu_cluster/outer.py)
+- Merge models of any size through the WuBu manifold
 - Fix failing gate F2 (editing src/wubu_llb.c, tests/test_bitball.c)
 - Fix review findings: Make the laptop GPU the primary hive trainer
 - Fix gates failing on main 0f3be5e
-- Fix review findings: Wire resilient Kaggle+Colab sync cluster
+- Fix review findings: Wire resilient Kaggle+Colab sync cluster (editing README.md, docs/GPU_RESILIENCE_PLAN.md, scripts/wubu_regression_eval.sh, tests/test_gpu_cluster_tick_chaos.py, tests/test_gpu_cluster_tick_flags.py)
 
 ## Recent results
-- swarm_l113_sync_cluster_wire: GOAL G2 | OUTCOME infra | METRIC wired_concurrent_free_gpu_nodes 0 -> 2 (worker-reported)
-- swarm_l110_linsep_sphere_wire_fix: GOAL G3 | OUTCOME neutral | METRIC linsep_router_pareto_win 0 -> 0 (worker-reported)
 - swarm_l114_cuda_retest_1: GOAL G2 | OUTCOME infra | METRIC cuda_probe_undefined_symbols 1 -> 0 (worker-reported)
 - swarm_l120_cluster_seed_live: GOAL G2 | OUTCOME win | METRIC wasted_startup_steps_per_restart 500 -> 0 (worker-reported)
 - swarm_l123_audit_AL_1798620470: GOAL G5 | OUTCOME win | METRIC gate_al_checks_passed 27 -> 28 (worker-reported)
+- swarm_l127_port_db524e6f: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
 - swarm_l126_audit_N_1798624452: GOAL G5 | OUTCOME win | METRIC gate_n_scheduler_tests_failed 3 -> 0 (worker-reported)
-- swarm_l130_beat_chance_fix: GOAL G1 | OUTCOME neutral | METRIC macro_acc_norm 25.62 -> 25.62 (worker-reported)
+- swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
 - swarm_l122_audit_F1_1798620355: GOAL G5 | OUTCOME win | METRIC avg_dispatch_us_max 10.997 -> 2.570 (worker-reported)
 - swarm_l125_hive_node: GOAL G2 | OUTCOME win | METRIC hive_node_tests_passed 0 -> 9 (worker-reported)
 - swarm_l128_cluster_seed_live_fix: GOAL G2 | OUTCOME win | METRIC gpu_cluster_tick_defects 6 -> 0 (worker-reported)
+- swarm_l130_beat_chance_fix: GOAL G1 | OUTCOME neutral | METRIC macro_acc_norm 25.62 -> 25.62 (worker-reported)
