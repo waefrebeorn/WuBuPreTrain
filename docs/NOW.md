@@ -87,18 +87,18 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 2deb8aa; val BPC 1.9337; fineweb 2.3277
+- training on 4d2d179; val BPC 1.9232; fineweb 2.3337
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2 (editing tests/test_huginn.c)
-- Fix nest bench stage 4 and dormant merge (editing include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh, scripts/wubu_universal_merge.py, src/wubu_main.c, src/wubu_nest_merge.c)
+- Fix nest bench stage 4 and dormant merge (editing README.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh, scripts/wubu_universal_merge.py)
 - Fix review findings: Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, src/wubu_gpu_train_loop.c, src/wubu_main.c)
 - Stop continued training from degrading the checkpoint
 - Tighten live-feature CUDA parity
 - Fix failing gate S
 - Fix failing gate AF
-- Design WuBu for usable sizes (editing Makefile, README.md)
+- Design WuBu for usable sizes
 - Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
 
 ## Recent results
