@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -425,6 +426,51 @@ def main() -> int:
         res6 = json.loads((local6 / "peer_sync_result.json").read_text())
         check(res6["attempts"] and res6["attempts"][0]["reason"].startswith("incompatible:"),
               "incompatible: rejected with a geometry reason")
+
+        # ---------------------------------------------------------------- #
+        # 6b. NaN + width-mismatched peer rejected before evaluation
+        # ---------------------------------------------------------------- #
+        sys.path.insert(0, str(REPO_ROOT))
+        from scripts import wubu_universal_merge as universal_merge
+
+        nan_wide = work / "other_shape_nan.wubu"
+        container = universal_merge._parse_container(other_shape)
+        payloads = []
+        corrupted = False
+        for tensor_name, nel, data in container["tensors"]:
+            if tensor_name == "tok_emb" and not corrupted:
+                buf = bytearray(data)
+                buf[0:4] = struct.pack("<f", float("nan"))
+                data = bytes(buf)
+                corrupted = True
+            payloads.append((tensor_name, nel, data))
+        nan_wide.write_bytes(universal_merge._encode_checkpoint(
+            container, payloads,
+            step=container["step"],
+            tokens_seen=container["tokens_seen"],
+            best_val_bpc=container["best_val_bpc"],
+            last_train_loss=container["last_train_loss"]))
+        bpc_map[sha256_file(nan_wide)] = {"bpc": 1.0, "domains": {"val": 1.0}}
+        env_map.write_text(json.dumps(bpc_map), encoding="utf-8")
+        t6b = work / "t6b"
+        write_manifest(t6b, "grokbot", nan_wide, 1.0, [val_record])
+        (t6b / "val").mkdir(parents=True)
+        shutil.copy2(val, t6b / f"val/{val_sha}.txt")
+        local6b = work / "local6b"
+        local6b.mkdir()
+        shutil.copy2(better, local6b / "wubu.best.wubu")
+        proc = run_sync(t6b, "hermes", local6b, val, fake_bin, env_map)
+        check(proc.returncode == 0, "nan-peer: sync exits 0")
+        check(not (local6b / "peer_adopt.wubu").exists(),
+              "nan-peer: invalid checkpoint is not adopted")
+        res6b = json.loads((local6b / "peer_sync_result.json").read_text())
+        att6b = [a for a in res6b["attempts"] if a["peer"] == "grokbot"]
+        check(att6b and "nan_tensor" in att6b[0]["reason"],
+              "nan-peer: rejected with nan_tensor reason")
+        check(att6b and "merge_required" not in att6b[0],
+              "nan-peer: invalid checkpoint is not treated as shape-only")
+        check(att6b and "local_bpc" not in att6b[0],
+              "nan-peer: invalid checkpoint is never evaluated")
 
         # ---------------------------------------------------------------- #
         # 7. outer merge path (existing aether_outer helper, fake binary here)

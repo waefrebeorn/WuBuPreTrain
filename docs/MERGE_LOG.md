@@ -64,3 +64,7 @@
 - 2026-12-30: folded into main: swarm-l124-universal-merge.
 
 - 2026-12-30: folded into main: swarm-l143-universal-merge-wire-fix.
+
+- 2026-12-30: folded into main: swarm-l141-hermes-8218237786-fix.
+
+- 2026-12-30: folded into main: swarm-l142-hermes-8219414900.

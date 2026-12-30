@@ -425,6 +425,9 @@ wubu_aether_outer: $(WUBU_FAST_OBJS) obj/fast/tools/gpu_cluster/aether_outer.o
 eval-sync-cluster: wubu-fast wubu_aether_outer
 	python3 tools/gpu_cluster/tests/test_sync_cluster.py \
 	  --binary ./wubu_fast --outer ./wubu_aether_outer
+	python3 tools/gpu_cluster/tests/test_peer_sync.py ./wubu_fast
+	python3 tools/gpu_cluster/tests/test_universal_merge.py \
+	  ./wubu_fast ./wubu_aether_outer
 
 # GPU backend library + kernel parity harness. Auto-detects nvcc/hipcc and
 # falls back to the pure C11 CPU build when no GPU SDK is present.

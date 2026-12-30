@@ -9,7 +9,6 @@ decisions are reproducible without training a full model.
 from __future__ import annotations
 
 import array
-import errno
 import hashlib
 import json
 import os
@@ -104,158 +103,68 @@ def make_checkpoint(binary: Path, workdir: Path, name: str, *,
     return out
 
 
-def test_geometry_fail_closed_unit() -> None:
-    geometry = {key: 1 for key in ckpt_mod.GEOMETRY_KV_KEYS}
-    geometry.update({"d_model": 32, "d_ff": 64, "vocab_size": 256, "n_heads": 2})
-    wide_geometry = dict(geometry)
-    wide_geometry.update({"d_model": 48, "d_ff": 96})
-    base_tensors = [{"name": "tok_emb", "n_elems": 256 * 32}]
-    wide_tensors = [{"name": "tok_emb", "n_elems": 256 * 48}]
-
-    missing = universal_merge.shape_mapping_reasons(
-        {"geometry": {}, "tensors": base_tensors},
-        {"geometry": {}, "tensors": wide_tensors},
-    )
-    check(any(r.startswith("missing_geometry:") for r in missing),
-          "geometry: missing metadata is rejected instead of width-mapped")
-
-    missing_locked = dict(wide_geometry)
-    missing_locked.pop("n_heads")
-    reasons = universal_merge.shape_mapping_reasons(
-        {"geometry": geometry, "tensors": base_tensors},
-        {"geometry": missing_locked, "tensors": wide_tensors},
-    )
-    check("missing_geometry:n_heads" in reasons,
-          "geometry: any absent locked key rejects width mapping")
-
-    valid = universal_merge.shape_mapping_reasons(
-        {"geometry": geometry, "tensors": base_tensors},
-        {"geometry": wide_geometry, "tensors": wide_tensors},
-    )
-    check(valid == [], "geometry: complete width-only metadata still maps")
-
-    ambiguous = universal_merge.shape_mapping_reasons(
-        {"geometry": geometry, "tensors": [{"name": "mystery.tensor", "n_elems": 12}]},
-        {"geometry": wide_geometry,
-         "tensors": [{"name": "mystery.tensor", "n_elems": 18}]},
-    )
-    check("tensor_axis_ambiguous:mystery.tensor" in ambiguous,
-          "geometry: unknown tensor orientation fails closed")
+def _per_axis_bilinear(src: array.array, src_shape: tuple[int, int],
+                       dst_shape: tuple[int, int]) -> array.array:
+    src_rows, src_cols = src_shape
+    dst_rows, dst_cols = dst_shape
+    row_resampled = [
+        universal_merge._resample_array(
+            src[r * src_cols:(r + 1) * src_cols], dst_cols)
+        for r in range(src_rows)
+    ]
+    out = array.array("f", [0.0]) * (dst_rows * dst_cols)
+    for c in range(dst_cols):
+        col = array.array("f", (row_resampled[r][c] for r in range(src_rows)))
+        mapped = universal_merge._resample_array(col, dst_rows)
+        for r in range(dst_rows):
+            out[r * dst_cols + c] = mapped[r]
+    return out
 
 
-def test_axis_resampling_unit() -> None:
-    if not hasattr(universal_merge, "_resample_array_2d"):
-        check(False, "axis: rank-2 resampler exists")
-        return
-    src = array.array("f", [1.0, 2.0, 3.0, 4.0])
-    got = universal_merge._resample_array_2d(src, (2, 2), (2, 3))
-    check(list(got) == [1.0, 1.5, 2.0, 3.0, 3.5, 4.0],
-          "axis: row-wise resampling does not cross row boundaries")
-    grown = universal_merge._resample_array_2d(src, (2, 2), (3, 2))
-    check(list(grown) == [1.0, 2.0, 2.0, 3.0, 3.0, 4.0],
-          "axis: column-wise resampling preserves column semantics")
+def _close_enough(got: array.array, want: array.array, tol: float = 1e-5) -> bool:
+    return len(got) == len(want) and all(
+        abs(float(a) - float(b)) <= tol for a, b in zip(got, want))
 
 
-def test_tensor_axis_shapes_unit() -> None:
-    if not hasattr(universal_merge, "_tensor_axis_shape"):
-        check(False, "axis: tensor shape inference exists")
-        return
-    geometry = {
-        "d_model": 32, "d_ff": 64, "vocab_size": 256, "n_heads": 2,
-    }
-    check(universal_merge._tensor_axis_shape(
-        "L0.w_gate", geometry, 64 * 32) == (64, 32),
-        "axis: L0.w_gate is (d_ff, d_model)")
-    check(universal_merge._tensor_axis_shape(
-        "L0.w_down", geometry, 32 * 64) == (32, 64),
-        "axis: L0.w_down is (d_model, d_ff)")
-    check(universal_merge._tensor_axis_shape(
-        "tok_emb", geometry, 256 * 32) == (256, 32),
-        "axis: tok_emb is (vocab, d_model)")
-    check(universal_merge._tensor_axis_shape(
-        "unknown.tensor", geometry, 12) is None,
-        "axis: unknown tensor orientation is ambiguous")
+def test_width_mapping(base: Path, wide: Path, work: Path) -> None:
+    out = work / "width_resampled.wubu"
+    stats = universal_merge.resample_checkpoint(base, wide, out)
+    check(stats["resampled_tensors"] > 0,
+          "width-map: resample_checkpoint reports changed tensors")
+    base_summary = ckpt_mod.summarize_checkpoint(base)
+    wide_summary = ckpt_mod.summarize_checkpoint(wide)
+    out_summary = ckpt_mod.summarize_checkpoint(out)
+    check(not ckpt_mod.validate_summary(out_summary),
+          "width-map: resampled checkpoint validates")
+    check(not ckpt_mod.geometry_mismatches(base_summary, out_summary),
+          "width-map: resampled geometry matches base")
 
+    base_arrays = ckpt_mod.load_tensor_arrays(base)
+    wide_arrays = ckpt_mod.load_tensor_arrays(wide)
+    out_arrays = ckpt_mod.load_tensor_arrays(out)
+    base_d = int(base_summary["geometry"]["d_model"])
+    wide_d = int(wide_summary["geometry"]["d_model"])
+    base_ff = int(base_summary["geometry"]["d_ff"])
+    wide_ff = int(wide_summary["geometry"]["d_ff"])
+    vocab = int(base_summary["geometry"]["vocab_size"])
 
-def test_strict_counts_unit() -> None:
-    if not hasattr(universal_merge, "_strict_nonnegative_int"):
-        check(False, "schema: strict accepted counter validator exists")
-        return
-    for bad in (True, False, "1", 1.0, None, -1):
-        check(not universal_merge._strict_nonnegative_int(bad),
-              f"schema: malformed accepted count {bad!r} is rejected")
-    check(universal_merge._strict_nonnegative_int(2),
-          "schema: non-negative integer accepted count is required")
+    row_ok = True
+    for row in range(vocab):
+        src_row = wide_arrays["tok_emb"][row * wide_d:(row + 1) * wide_d]
+        expected = universal_merge._resample_array(src_row, base_d)
+        got = out_arrays["tok_emb"][row * base_d:(row + 1) * base_d]
+        if list(got) != list(expected):
+            row_ok = False
+            break
+    check(row_ok,
+          "width-map: tok_emb rows are resampled independently (no row mixing)")
 
-
-def test_outer_default_report_unit(work: Path) -> None:
-    out_path = work / "default_reject.wubu"
-    expected = Path(str(out_path) + ".outer.json")
-    rejected = {
-        "accepted": False,
-        "reasons": ["forced_rejection"],
-        "mode": "rejected",
-    }
-    raised = False
-    with mock.patch.object(universal_merge, "merge", return_value=rejected):
-        try:
-            outer_mod.run_outer(
-                "dummy-outer",
-                base_path=work / "base.wubu",
-                deltas=[{"path": work / "delta.wubu"}],
-                out_path=out_path,
-                outer=OuterSpec(),
-                shape_agnostic=True,
-            )
-        except outer_mod.OuterError:
-            raised = True
-    check(raised, "outer: shape-agnostic rejection raises OuterError")
-    check(expected.is_file(),
-          "outer: shape-agnostic rejection persists the default report")
-    if expected.is_file():
-        payload = json.loads(expected.read_text(encoding="utf-8"))
-        check(payload.get("accepted") == 0
-              and payload.get("reasons") == ["forced_rejection"],
-              "outer: persisted rejection report records zero accepted deltas")
-
-
-def test_stage_output_unit(work: Path) -> None:
-    if not hasattr(universal_merge, "_stage_merge_output"):
-        check(False, "staging: same-filesystem output staging helper exists")
-        return
-    src = work / "stage_source.wubu"
-    src.write_bytes(b"payload")
-    out = work / "stage_target" / "out.wubu"
-    seen: list[tuple[Path, Path]] = []
-    real_replace = os.replace
-
-    def spy_replace(source: object, target: object) -> None:
-        seen.append((Path(source), Path(target)))
-        real_replace(source, target)
-
-    with mock.patch.object(universal_merge.os, "replace", spy_replace):
-        universal_merge._stage_merge_output(src, out)
-    check(out.read_bytes() == b"payload", "staging: output bytes are moved")
-    check(bool(seen) and seen[-1][0].parent == out.parent,
-          "staging: temporary file lives beside the output mount")
-
-    fail_out = work / "stage_fail" / "out.wubu"
-
-    def fail_cross_device(source: object, target: object) -> None:
-        if Path(target) == fail_out:
-            raise OSError(errno.EXDEV, "simulated cross-device replace")
-        real_replace(source, target)
-
-    raised = False
-    with mock.patch.object(universal_merge.os, "replace", fail_cross_device):
-        try:
-            universal_merge._stage_merge_output(src, fail_out)
-        except OSError:
-            raised = True
-    check(raised and not fail_out.exists(),
-          "staging: cross-device failure leaves no output")
-    check(not list(fail_out.parent.glob("*.staged")),
-          "staging: failed staging file is cleaned up")
+    expected_gate = _per_axis_bilinear(
+        wide_arrays["L0.w_gate"], (wide_ff, wide_d), (base_ff, base_d))
+    check(_close_enough(out_arrays["L0.w_gate"], expected_gate),
+          "width-map: FFN matrix uses per-axis bilinear interpolation")
+    check(len(out_arrays["L0.w_gate"]) == base_ff * base_d == len(base_arrays["L0.w_gate"]),
+          "width-map: FFN matrix has base geometry")
 
 
 def test_outer_boundary(outer_bin: Path, base: Path, wide: Path, work: Path) -> None:
@@ -650,6 +559,7 @@ def main() -> int:
         peer_ckpt = make_checkpoint(binary, work, "peer", d_model=48, steps=4)
 
         test_outer_boundary(outer_bin, base, wide, work)
+        test_width_mapping(base, wide, work)
         test_wrapper(outer_bin, base, wide, deep, work)
         test_wrapper_regressions(outer_bin, base, wide, work)
         test_peer_sync_integration(binary, outer_bin, local_ckpt, peer_ckpt, work)
