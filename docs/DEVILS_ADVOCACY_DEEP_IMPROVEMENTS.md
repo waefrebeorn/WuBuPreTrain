@@ -82,6 +82,22 @@ flips to `CONFIRMED_WEAKNESS` rather than being silently accepted.
   weakness. The row-time fallback prevents a crash, but determinism is weaker
   than recording the column schema.
 
+## 2026-12-30 — Gate S static honesty findings cleared
+
+Gate S failed with `no_unrelated_confirmed_weakness: D05,D07,D08`.
+
+- D05: `scripts/wubu_cuda_probe.sh` used `grep ... || true`; the explicit
+  `grep -q` gates below still enforce the lines, so the swallowed exit is gone.
+- D07: `scripts/wubu_hive_node.py` declared an unused `--once` flag; the shell
+  wrapper consumes it, so the dead parser option was removed.
+- D08: `tests/test_async_config.c`, `tests/test_wubu_cuda_probe.c` and
+  `tests/test_wubu_nest_merge.c` now route failures through a canonical
+  `CHECK(...)` macro with the same assertions.
+
+Measured: `wubu_sniff_tests.audit_code_honesty` unrelated findings 6 -> 1
+(remaining `self_comparison_assert` is outside the D05/D07/D08 charges), Gate S
+board self-test 13/14 -> 14/14, and D10/D11/D12 remain `CONFIRMED_WEAKNESS`.
+
 ## Reproduce
 
 ```sh
