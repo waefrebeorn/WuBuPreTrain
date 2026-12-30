@@ -378,6 +378,7 @@ int    wubu_model_distill_proj_read(const WuBuModel *m, float *out, size_t out_l
 
 typedef struct {
     int    steps;
+    int    lr_horizon;        /* Total LR schedule horizon across resumes (0 => steps) */
     double max_seconds;
     int    batch_size;
     int    num_workers;

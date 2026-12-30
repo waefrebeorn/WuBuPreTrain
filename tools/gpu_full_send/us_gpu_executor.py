@@ -72,6 +72,7 @@ KAGGLE_RESUME_NAME = "resume.wubu"
 KAGGLE_RESULT_NAME = "bootstrap_result.json"
 KAGGLE_CHECKPOINT_NAME = "wubu_remote.wubu"
 KAGGLE_SITREP_NAME = "sitrep.json"
+KAGGLE_DATASET_LICENSE = "other"
 
 COLAB_CONFIG_ENV = "AETHERHUB_COLAB_CONFIG_DIR"
 COLAB_ACCOUNT_ENV = "WUBU_COLAB_ACCOUNT"
@@ -166,6 +167,35 @@ def discover_aetherhub_python() -> Path | None:
     return None
 
 
+WUBU_GPU_VENV_DEFAULT = "/workspace/.venvs/wubu-gpu"
+
+
+def provider_path_entries() -> list[str]:
+    """Venv bin directories that must be on PATH for provider CLIs."""
+    entries: list[str] = []
+    env_venv = os.environ.get("WUBU_GPU_VENV")
+    if env_venv:
+        entries.append(str(Path(env_venv) / "bin"))
+    entries.append(str(Path(WUBU_GPU_VENV_DEFAULT) / "bin"))
+    return entries
+
+
+def provider_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for provider CLIs with the GPU venv bin prepended to PATH."""
+    env = dict(os.environ if base is None else base)
+    current = env.get("PATH", "")
+    parts = [part for part in current.split(os.pathsep) if part]
+    prepend: list[str] = []
+    for entry in provider_path_entries():
+        if entry in parts or entry in prepend:
+            continue
+        if Path(entry).is_dir():
+            prepend.append(entry)
+    if prepend:
+        env["PATH"] = os.pathsep.join(prepend + parts)
+    return env
+
+
 # ---------------------------------------------------------------------------
 # Generic CLI plumbing
 # ---------------------------------------------------------------------------
@@ -231,7 +261,7 @@ class KaggleCLI:
             sibling = venv_python.parent / "kaggle"
             if sibling.is_file() and os.access(sibling, os.X_OK):
                 return sibling
-        found = shutil.which("kaggle")
+        found = shutil.which("kaggle", path=provider_env().get("PATH"))
         return Path(found) if found else None
 
     def available(self) -> tuple[bool, str]:
@@ -248,7 +278,9 @@ class KaggleCLI:
         if self.binary is None:
             raise ExecutorError("kaggle CLI not found")
         argv = [str(self.binary), *[str(arg) for arg in args]]
-        return self._runner(argv, timeout=timeout or self.timeout)
+        return self._runner(
+            argv, timeout=timeout or self.timeout, env=provider_env()
+        )
 
     def whoami(self) -> str:
         result = self.run(["config", "view"], timeout=30.0)
@@ -311,6 +343,22 @@ class KaggleBackend:
         bundle_bytes: bytes,
         resume_bytes: bytes | None,
     ) -> dict[str, Any]:
+        expected_ref = f"{session.username}/{session.slug}-data"
+        if session.dataset_ref != expected_ref:
+            raise UploadError(
+                f"invalid Kaggle dataset ref {session.dataset_ref!r}: expected {expected_ref!r}"
+            )
+        if not re.fullmatch(r"[a-z0-9]+(?:[_-][a-z0-9]+)*", session.slug):
+            raise UploadError(f"invalid Kaggle dataset slug {session.slug!r}")
+        metadata = {
+            "id": session.dataset_ref,
+            "title": session.slug,
+            # The Kaggle JSON schema requires exactly one license entry and
+            # rejects a create payload without it; privacy is the CLI default.
+            "licenses": [{"name": KAGGLE_DATASET_LICENSE}],
+        }
+        if not metadata["id"] or not metadata["title"]:
+            raise UploadError("Kaggle dataset metadata requires id and title")
         with tempfile.TemporaryDirectory(prefix="wubu_kaggle_dataset_") as tmp:
             stage = Path(tmp)
             (stage / KAGGLE_BUNDLE_NAME).write_bytes(bundle_bytes)
@@ -318,11 +366,6 @@ class KaggleBackend:
             if resume_bytes is not None:
                 (stage / KAGGLE_RESUME_NAME).write_bytes(resume_bytes)
                 uploads += 1
-            metadata = {
-                "id": session.dataset_ref,
-                "title": session.slug,
-                "isPrivate": True,
-            }
             (stage / "dataset-metadata.json").write_text(
                 json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8"
             )
@@ -621,7 +664,7 @@ class ColabBackend:
         if not ok:
             raise ExecutorUnavailable(reason)
         argv = [str(self.python), str(self.helper), *[str(a) for a in args]]
-        result = self._runner(argv, timeout=timeout)
+        result = self._runner(argv, timeout=timeout, env=provider_env())
         payload: dict[str, Any] = {}
         text = (result.stdout or "").strip()
         if text:

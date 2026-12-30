@@ -9035,15 +9035,16 @@ static const char *const k_muon_matrix_names[6] = {
 static double compute_step_lr(int step, const WuBuTrainConfig *tcfg, const WuBuConfig *cfg)
 {
     (void)cfg;
+    const int horizon = (tcfg->lr_horizon > 0) ? tcfg->lr_horizon : tcfg->steps;
     if (tcfg->lr_schedule == WUBU_LR_ONE_MINUS_SQRT) {
-        return wubu_lr_one_minus_sqrt(step, tcfg->steps, tcfg->warmup_frac, tcfg->decay_frac,
+        return wubu_lr_one_minus_sqrt(step, horizon, tcfg->warmup_frac, tcfg->decay_frac,
                                       tcfg->lr_max, tcfg->min_lr_ratio, tcfg->anneal_only);
     }
     if (tcfg->lr_schedule == WUBU_LR_WSD || tcfg->anneal_only) {
-        return wubu_lr_wsd(step, tcfg->steps, tcfg->warmup_frac, tcfg->decay_frac,
+        return wubu_lr_wsd(step, horizon, tcfg->warmup_frac, tcfg->decay_frac,
                            tcfg->lr_max, tcfg->min_lr_ratio, tcfg->anneal_only);
     }
-    return wubu_lr_warmup_cosine(step, tcfg->warmup_steps, tcfg->steps, tcfg->lr_max, tcfg->lr_min);
+    return wubu_lr_warmup_cosine(step, tcfg->warmup_steps, horizon, tcfg->lr_max, tcfg->lr_min);
 }
 
 static size_t muon_matrix_offset(const WuBuModel *m, size_t layer, int which)
