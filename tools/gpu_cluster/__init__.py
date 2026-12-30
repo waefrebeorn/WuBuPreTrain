@@ -5,6 +5,8 @@ Coordinates real ``wubu_fast`` training across free/preemptible nodes
 over actual ``.wubu`` checkpoints, a pluggable transport
 (local directory or Hugging Face repo), leases/heartbeats, staleness limits,
 delta validation and a held-out BPC rollback gate.
+
+Also hosts the G2 free-GPU provider registry and selection helpers.
 """
 
 SCHEMA_CLUSTER = "wubu.sync_cluster.cluster"
@@ -18,5 +20,3 @@ SCHEMA_GATE = "wubu.sync_cluster.gate"
 SCHEMA_RESULT = "wubu.sync_cluster.result"
 SCHEMA_REPORT = "wubu.sync_cluster.final_report"
 SCHEMA_TRANSPORT = "wubu.sync_cluster.transport"
-
-# Also hosts the G2 free-GPU provider registry and selection helpers.
