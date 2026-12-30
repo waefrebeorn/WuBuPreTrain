@@ -254,6 +254,17 @@ TEST_SUITES := aether_sync anti_larp arm3_self_teacher arm4_distill_first ball_l
               wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity aether_sync_broadcast \
               flex_infer_mtp_exact wubu_os_fetched_scan rl_curriculum_pairs ball_attn hive_mesh_tree_verify nemo_guard_bn2_ceiling nemo_speech_codec omni_systems_tmrope physics_scale_state wizard_shard wubu_os_scheduler wubu_tiling \
               wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn wubu_os_rename_pin wubu_space register wubu_distill_threadsafe
+TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
+               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl \
+               math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
+               nemo_opt_ns_scale nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
+               physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
+               wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
+               wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
+               wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
+               wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
+               wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
