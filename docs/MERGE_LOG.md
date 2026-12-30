@@ -20,3 +20,5 @@
 - 2026-12-30: folded into main: swarm-l114-cuda-retest-1.
 
 - 2026-12-30: folded into main: carry/971867bd48, swarm-l115-reconcile-efe420d-0, swarm-l113-sync-cluster-wire.
+
+- 2026-12-30: restored `tools/gpu_cluster/__init__.py` constants. Landing now also checks that key tools still load.
