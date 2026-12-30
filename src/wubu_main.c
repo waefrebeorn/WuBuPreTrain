@@ -5933,7 +5933,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--async-max-staleness") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
-            async_max_staleness_cli = (v < 0) ? 0 : v;
+            async_max_staleness_cli = (v < 0) ? -1 : v;
         }
         else if (strcmp(argv[i], "--async-stale-decay") == 0 && i + 1 < argc) {
             double v = atof(argv[++i]);

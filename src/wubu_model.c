@@ -9211,6 +9211,15 @@ static void wubu_sphere_observe_model(const WuBuModel *m,
     }
 }
 
+static void wubu_async_storage_free(double *ring1, float *stash,
+                                    float *ef_prev, float *ef_before)
+{
+    free(ef_prev);
+    free(ef_before);
+    free(ring1);
+    free(stash);
+}
+
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,
                     const uint8_t *val_data,   size_t val_len,
@@ -9334,8 +9343,7 @@ int wubu_train(WuBuModel *m,
     const bool async_step = (tcfg->async_step != 0);
     const int async_delay = (tcfg->async_delay >= 1 && tcfg->async_delay <= 2)
                                 ? tcfg->async_delay : 1;
-    const int async_max_staleness = (tcfg->async_max_staleness > 0)
-                                        ? tcfg->async_max_staleness : 0;
+    const int async_max_staleness = wubu_async_max_staleness_resolve(tcfg);
     const double async_stale_decay =
         (tcfg->async_stale_decay > 0.0 && tcfg->async_stale_decay < 1.0)
             ? tcfg->async_stale_decay : 1.0;
@@ -9357,8 +9365,9 @@ int wubu_train(WuBuModel *m,
     memset(&async_snap, 0, sizeof(async_snap));
 
     if (async_step) {
-        printf("[WuBu ASYNC] bounded delayed gradient pipeline (delay=%d max_staleness=%d stale_decay=%.3f ef=%s)\n",
+        printf("[WuBu ASYNC] bounded delayed gradient pipeline (delay=%d max_staleness=%d stale_decay=%.3f grad_clip=%.4f ef=%s)\n",
                async_delay, async_max_staleness, async_stale_decay,
+               (tcfg->async_grad_clip > 0.0) ? tcfg->async_grad_clip : 0.0,
                tcfg->async_ef ? "on" : "off");
         fflush(stdout);
         async_stash = (float *)malloc(m->n_params * sizeof(float));
@@ -9420,7 +9429,8 @@ int wubu_train(WuBuModel *m,
         if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &hctx0) != 0 ||
             wubu_compute_hive_wait(&hive, &pending_loss) != 0) {
             if (dh_active) wubu_dist_hive_destroy(&dh);
-            free(async_stash);
+            wubu_async_storage_free(async_ring[1], async_stash,
+                                    async_ef_prev, async_ef_before);
             free(accum_grad);
             wubu_compute_hive_destroy(&hive);
             free(last_good_params);
@@ -9482,7 +9492,8 @@ int wubu_train(WuBuModel *m,
                 async_hctx.accum_steps           = grad_accum;
                 if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &async_hctx) != 0) {
                     if (dh_active) wubu_dist_hive_destroy(&dh);
-                    free(async_stash);
+                    wubu_async_storage_free(async_ring[1], async_stash,
+                                            async_ef_prev, async_ef_before);
                     free(accum_grad);
                     wubu_compute_hive_destroy(&hive);
                     free(last_good_params);
@@ -9713,7 +9724,8 @@ int wubu_train(WuBuModel *m,
             double next_loss = 0.0;
             if (wubu_compute_hive_wait(&hive, &next_loss) != 0) {
                 if (dh_active) wubu_dist_hive_destroy(&dh);
-                free(async_stash);
+                wubu_async_storage_free(async_ring[1], async_stash,
+                                        async_ef_prev, async_ef_before);
                 free(accum_grad);
                 wubu_compute_hive_destroy(&hive);
                 free(last_good_params);
@@ -9942,8 +9954,7 @@ int wubu_train_stream(WuBuModel *m,
     const bool async_step = (tcfg->async_step != 0);
     const int async_delay = (tcfg->async_delay >= 1 && tcfg->async_delay <= 2)
                                 ? tcfg->async_delay : 1;
-    const int async_max_staleness = (tcfg->async_max_staleness > 0)
-                                        ? tcfg->async_max_staleness : 0;
+    const int async_max_staleness = wubu_async_max_staleness_resolve(tcfg);
     const double async_stale_decay =
         (tcfg->async_stale_decay > 0.0 && tcfg->async_stale_decay < 1.0)
             ? tcfg->async_stale_decay : 1.0;
@@ -9965,8 +9976,9 @@ int wubu_train_stream(WuBuModel *m,
     memset(&async_snap, 0, sizeof(async_snap));
 
     if (async_step) {
-        printf("[WuBu ASYNC] bounded delayed gradient pipeline (delay=%d max_staleness=%d stale_decay=%.3f ef=%s)\n",
+        printf("[WuBu ASYNC] bounded delayed gradient pipeline (delay=%d max_staleness=%d stale_decay=%.3f grad_clip=%.4f ef=%s)\n",
                async_delay, async_max_staleness, async_stale_decay,
+               (tcfg->async_grad_clip > 0.0) ? tcfg->async_grad_clip : 0.0,
                tcfg->async_ef ? "on" : "off");
         fflush(stdout);
         async_stash = (float *)malloc(m->n_params * sizeof(float));
@@ -10027,7 +10039,8 @@ int wubu_train_stream(WuBuModel *m,
         if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &hctx0) != 0 ||
             wubu_compute_hive_wait(&hive, &pending_loss) != 0) {
             if (dh_active) wubu_dist_hive_destroy(&dh);
-            free(async_stash);
+            wubu_async_storage_free(async_ring[1], async_stash,
+                                    async_ef_prev, async_ef_before);
             free(accum_grad);
             wubu_compute_hive_destroy(&hive);
             for (int w = 0; w < 64; w++) free(worker_scratch[w]);
@@ -10125,7 +10138,8 @@ int wubu_train_stream(WuBuModel *m,
                 async_hctx.accum_steps           = grad_accum;
                 if (wubu_compute_hive_launch(&hive, hive_model_worker_accum, &async_hctx) != 0) {
                     if (dh_active) wubu_dist_hive_destroy(&dh);
-                    free(async_stash);
+                    wubu_async_storage_free(async_ring[1], async_stash,
+                                            async_ef_prev, async_ef_before);
                     free(accum_grad);
                     wubu_compute_hive_destroy(&hive);
                     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
@@ -10293,7 +10307,8 @@ int wubu_train_stream(WuBuModel *m,
             double next_loss = 0.0;
             if (wubu_compute_hive_wait(&hive, &next_loss) != 0) {
                 if (dh_active) wubu_dist_hive_destroy(&dh);
-                free(async_stash);
+                wubu_async_storage_free(async_ring[1], async_stash,
+                                        async_ef_prev, async_ef_before);
                 free(accum_grad);
                 wubu_compute_hive_destroy(&hive);
                 for (int w = 0; w < 64; w++) free(worker_scratch[w]);
