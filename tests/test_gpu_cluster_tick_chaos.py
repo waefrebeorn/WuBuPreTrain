@@ -19,11 +19,13 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.gpu_cluster import supervisor as supervisor_mod
 from tools.gpu_cluster.node_runtime import NodeRuntime
 from tools.gpu_cluster.supervisor import (
     CheckpointCorruption,
@@ -31,6 +33,7 @@ from tools.gpu_cluster.supervisor import (
     ClusterSupervisor,
     DesiredNode,
     ProviderPolicyError,
+    SCALE_PRESETS,
     SessionHandle,
     default_desired_nodes,
     validate_desired_nodes,
@@ -60,6 +63,42 @@ def _decode_checkpoint(data: bytes) -> dict:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _fixture_summarize(path, **_kwargs):
+    """Decode the JSON fake checkpoint so geometry checks see a real preset."""
+    data = Path(path).read_bytes()
+    if not data.startswith(WUBU_MAGIC):
+        raise supervisor_mod.ckpt_mod.CheckpointError("invalid fixture magic")
+    payload = json.loads(data[len(WUBU_MAGIC) :].decode("utf-8"))
+    return {
+        "healthy": True,
+        "checksum_ok": True,
+        "step": int(payload.get("step", 0)),
+        "tokens_seen": int(payload.get("tokens", 0)),
+        "n_tensors": 1,
+        "total_elems": 1,
+        "tensors": [{"name": "w", "n_elems": 1}],
+        "geometry": dict(SCALE_PRESETS["base"]),
+    }
+
+
+_FIXTURE_PATCH: mock._patch | None = None
+
+
+def setUpModule() -> None:
+    global _FIXTURE_PATCH
+    _FIXTURE_PATCH = mock.patch.object(
+        supervisor_mod.ckpt_mod,
+        "summarize_checkpoint",
+        side_effect=_fixture_summarize,
+    )
+    _FIXTURE_PATCH.start()
+
+
+def tearDownModule() -> None:
+    if _FIXTURE_PATCH is not None:
+        _FIXTURE_PATCH.stop()
 
 
 @dataclass
