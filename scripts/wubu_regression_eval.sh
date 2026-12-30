@@ -4762,12 +4762,16 @@ gate_DA() {
 
 gate_DB() {
   gate_begin DB local
-  local log="${GATE_TMP}/db.log"
-  if python3 tests/test_arm4_matched_budget.py >"$log" 2>&1; then
-    gate_pass "Gate DB: Arm-4 token/compute budget matching and Wilson CI gate passed" DB
+  local dir="${GATE_TMP}/db"
+  local log="${dir}/gpu_cluster_providers.log"
+  local rc=0
+  mkdir -p "$dir"
+  python3 tests/test_gpu_cluster_providers.py >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    gate_pass "Gate DB: US free GPU provider registry schema, status consistency, official sources, and doc mirror verified" DB
   else
-    cat "$log" >&2
-    gate_fail DB "Gate DB: Arm-4 matched-budget gate failed" E_ARM4_MATCH
+    tail -n 40 "$log" >&2
+    gate_fail DB "Gate DB: US free GPU provider registry validator failed" E_DB_PROVIDERS
   fi
 }
 
@@ -5300,7 +5304,7 @@ declare -A GATE_DEPS=(
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]="" [DC]="" [DD]="" [DE]="" [DF]="" [DG]="" [DH]="" [DI]="" [DJ]="" [DK]="" [DL]="" [DM]="" [DN]="" [DO]="" [DP]="" [DQ]="" [DR]=""
+  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
 GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB)
