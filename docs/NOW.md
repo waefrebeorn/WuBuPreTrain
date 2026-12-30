@@ -87,22 +87,18 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 518f2db; val BPC 1.8881; fineweb 2.2555
+- training on 3fcbd9c; val BPC 1.9407; fineweb 2.3566
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate F2 (editing tests/test_huginn.c)
-- Fix nest bench stage 4 and dormant merge
+- Fix failing gate F2 (editing tests/test_huginn.c, tests/test_wubu_distill_threadsafe.c)
 - Fix review findings: Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, src/wubu_gpu_train_loop.c, src/wubu_main.c)
 - Tighten live-feature CUDA parity
 - Fix failing gate S
 - Fix failing gate AF
-- Design WuBu for usable sizes
 - Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
 
 ## Recent results
-- swarm_l138_cuda_real_model: GOAL G2 | OUTCOME win | METRIC live_ckpt_cuda_features_supported 0/6 -> 6/6 (worker-reported)
-- swarm_l139_cluster_live_debug: GOAL G2 | OUTCOME win | METRIC cluster_failed_run_logs_and_seed_commit 0 -> 1 (worker-reported)
 - swarm_l147_audit_N_1798630957: GOAL G5 | OUTCOME win | METRIC gate_N_test_compile_failure 1 -> 0 (worker-reported)
 - swarm_l150_hermes_8219414900_fix: GOAL G4 | OUTCOME win | METRIC universal_merge_suite_passed 0 -> 90 (worker-reported)
 - swarm_l153_audit_L_retry: GOAL G5 | OUTCOME win | METRIC gate_L_parallel_speedup 1.75x single-sample -> >=1.8x best-of-5 wall (worker-reported)
@@ -111,3 +107,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l154_cluster_live_debug_fix: GOAL G2 | OUTCOME win | METRIC verified_recovery_defects 4 -> 0 (worker-reported)
 - swarm_l158_audit_AC_1798630993: GOAL G5 | OUTCOME win | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
 - swarm_l156_hive_quality: GOAL G1 | OUTCOME win | METRIC matched_200step_overall_bpc 2.4830 -> 2.4511 (worker-reported)
+- swarm_l149_nest_bench_stage4: GOAL G2 | OUTCOME neutral | METRIC stage4_pareto_args_valid 0 -> 1 (worker-reported)
+- swarm_l161_usable_design: GOAL G7 | OUTCOME infra | METRIC usable_targets_measured 0 -> 12 (6 pass, 6 fail, 28 unmeasured; 40 targets defined) (worker-reported)
