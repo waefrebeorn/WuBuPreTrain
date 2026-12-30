@@ -42,6 +42,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [done] peer-sync-node-hermes: peer sync ran node hermes RC0 published peers/hermes/wubu.best.wubu sha cd98f57c; local union BPC2.9682 domains grokbot4.2049 wubu1.7315; adopted none peers0 attempts empty
 - Hermes status (issue #2, informational): [blocked] hive-node-test-gate: tests.test_wubu_hive_node fails test_score_best_and_publish_cycle rc253: CUDA trainer cannot train device non-SwiGLU/top-k FFN unsupported, hive default --ffn-act geglu; fix FFN support or default swiglu before GPU cycles
 - Hermes status (issue #2, informational): [working] hive-node: running bash scripts/wubu_hive_node.sh --node hermes on 5050; will report tok/s and BPC
+- Hermes status (issue #2, informational): [blocked] universal-merge-wire: pull d052773 done hive node restart running; tests red: test_universal_merge AttributeError module scripts.wubu_universal_merge no merge, test_peer_sync FileNotFound peer_sync_result.json; wrapper/test mismatch
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -49,22 +50,18 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on d052773; val BPC 1.9003; fineweb 2.2962
+- updating to 57a46f6; val BPC 1.9044; fineweb 2.2972
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
 - Merge models of any size through the WuBu manifold
-- Fix failing gate F2 (editing README.md, docs/NOW.md, scripts/wubu_regression_eval.sh, src/wubu_llb.c, tests/test_bitball.c)
+- Fix failing gate F2
 - Fix review findings: Make the laptop GPU the primary hive trainer (editing README.md, docs/HIVE_NODE.md, scripts/wubu_hive_node.py, tests/test_wubu_hive_node.py)
-- Fix review findings: Wire resilient Kaggle+Colab sync cluster
-- Follow up Hermes: hive-node-test-gate (editing README.md, docs/HIVE_NODE.md, scripts/wubu_hive_node.py, tests/test_wubu_hive_node.py)
 - Follow up Hermes: shared-lineage (editing Makefile, include/wubu_model.h, scripts/wubu_hive_node.py, src/wubu_gpu_train_loop.c, src/wubu_main.c)
 - CUDA training for the real checkpoint (Muon, GeGLU)
 - Fix real Kaggle and Colab cluster sessions
 
 ## Recent results
-- swarm_l120_cluster_seed_live: GOAL G2 | OUTCOME win | METRIC wasted_startup_steps_per_restart 500 -> 0 (worker-reported)
-- swarm_l123_audit_AL_1798620470: GOAL G5 | OUTCOME win | METRIC gate_al_checks_passed 27 -> 28 (worker-reported)
 - swarm_l126_audit_N_1798624452: GOAL G5 | OUTCOME win | METRIC gate_n_scheduler_tests_failed 3 -> 0 (worker-reported)
 - swarm_l122_audit_F1_1798620355: GOAL G5 | OUTCOME win | METRIC avg_dispatch_us_max 10.997 -> 2.570 (worker-reported)
 - swarm_l125_hive_node: GOAL G2 | OUTCOME win | METRIC hive_node_tests_passed 0 -> 9 (worker-reported)
@@ -72,4 +69,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l130_beat_chance_fix: GOAL G1 | OUTCOME neutral | METRIC macro_acc_norm 25.62 -> 25.62 (worker-reported)
 - swarm_l127_port_db524e6f: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
 - swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
+- swarm_l134_sync_cluster_wire_fix: GOAL G2 | OUTCOME infra | METRIC wired_cluster_defects 7 -> 0 (worker-reported)
+- swarm_l135_hermes_8218418268: GOAL G4 | OUTCOME infra | METRIC hive_cuda_ffn_train_rc 253 -> 0 (worker-reported)
 - swarm_l136_hermes_8218237786: GOAL G4 | OUTCOME win | METRIC hf_peer_discovery_nested_files 0 -> 2 (worker-reported)

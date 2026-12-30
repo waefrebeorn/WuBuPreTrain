@@ -56,3 +56,5 @@
 - 2026-12-30: folded into main: swarm-l134-sync-cluster-wire-fix, swarm-l136-hermes-8218237786.
 
 - 2026-12-30: folded into main: swarm-l136-hermes-8218237786.
+
+- 2026-12-30: folded into main: swarm-l134-sync-cluster-wire-fix, swarm-l135-hermes-8218418268.
