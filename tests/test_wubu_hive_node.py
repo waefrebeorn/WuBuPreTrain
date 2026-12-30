@@ -102,6 +102,11 @@ class HiveNodeTest(unittest.TestCase):
         self.assertIn("hermes_wubu_val", out["domains"])
         self.assertAlmostEqual(out["domains"]["hermes_wubu_val"]["bpc"], 7.9415, places=4)
 
+    def test_default_lr_keeps_matched_continual_win(self) -> None:
+        args = hive.build_arg_parser().parse_args(["--node", "tester"])
+        self.assertEqual(args.lr, 1e-4)
+        self.assertEqual(args.replay_ratio, 0.5)
+
     def test_replay_sources_never_include_validation(self) -> None:
         union_val = self.workdir / "union_val.txt"
         union_val.write_text("held-out validation text\n")
