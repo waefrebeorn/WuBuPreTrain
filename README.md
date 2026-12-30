@@ -719,3 +719,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
 
 - 2026-12-30: folded into main: swarm-l149-nest-bench-stage4.
+- 2026-12-30: Gate S static honesty findings D05/D07/D08 cleared; board self-test 14/14, D10-D12 still confirmed weak ([docs/DEVILS_ADVOCACY_DEEP_IMPROVEMENTS.md](docs/DEVILS_ADVOCACY_DEEP_IMPROVEMENTS.md)).
