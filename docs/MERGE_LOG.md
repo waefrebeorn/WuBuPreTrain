@@ -104,3 +104,5 @@
 - 2026-12-30: folded into main: swarm-l161-usable-design.
 
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
+
+- 2026-12-30: folded into main: swarm-l149-nest-bench-stage4.

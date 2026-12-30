@@ -717,3 +717,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: hive/daemon default LR lowered 8e-4 -> 1e-4 after 3-seed matched CPU win (0.0319 BPC, all domains); replay leak fixed ([docs/HIVE_NODE.md](docs/HIVE_NODE.md)).
 
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
+
+- 2026-12-30: folded into main: swarm-l149-nest-bench-stage4.
