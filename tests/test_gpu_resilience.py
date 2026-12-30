@@ -468,6 +468,18 @@ class RelaunchTests(unittest.TestCase):
         recovered = self.manager.plan_relaunch(["kaggle_dual_t4"], now=102.0)
         self.assertEqual(recovered.target, "kaggle_dual_t4")
 
+    def test_backoff_of_one_provider_does_not_block_ready_peer(self) -> None:
+        self.manager.on_provider_failure("kaggle_dual_t4", now=0.0)
+        only_blocked = self.manager.plan_relaunch(["kaggle_dual_t4"], now=1.0)
+        self.assertEqual(only_blocked.reason, "backoff")
+        self.assertGreater(only_blocked.delay_sec, 0.0)
+        peer = self.manager.plan_relaunch(
+            ["kaggle_dual_t4", "colab_t4"], now=1.0
+        )
+        self.assertEqual(peer.provider, "colab_t4")
+        self.assertEqual(peer.reason, "relaunch_provider")
+        self.assertEqual(peer.delay_sec, 0.0)
+
     def test_backoff_elapses_before_relaunch(self) -> None:
         self.manager.on_provider_failure("kaggle_dual_t4", now=0.0)
         waiting = self.manager.plan_relaunch(["kaggle_dual_t4"], now=1.0)

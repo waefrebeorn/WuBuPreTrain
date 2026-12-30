@@ -98,6 +98,17 @@ SCALE_PRESETS: dict[str, dict[str, int]] = {
 SCALE_GEOMETRY_KEYS = ("n_layers", "d_model", "d_ff", "n_heads", "ctx_len")
 
 
+def _read_json_object(path: Path) -> tuple[dict[str, Any], str | None]:
+    """Parse a remote JSON artifact, returning ({}, error) instead of raising."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {}, f"{path.name}: {type(exc).__name__}"
+    if not isinstance(value, dict):
+        return {}, f"{path.name}: not_object"
+    return value, None
+
+
 def scale_from_geometry(geometry: Mapping[str, Any]) -> str | None:
     """Return the scale preset matching the full checkpoint geometry.
 
@@ -583,16 +594,21 @@ class FullSendSessionBackend:
         sitrep: dict[str, Any] = {}
         bootstrap: dict[str, Any] = {}
         logs: list[dict[str, str]] = []
+        parse_errors: list[str] = []
         if handle.provider == us_mod.KAGGLE_PROVIDER_KEY:
             self.kaggle.download(self._kaggle_session(handle), dest_dir)
             for path in dest_dir.rglob(us_mod.KAGGLE_CHECKPOINT_NAME):
                 checkpoint_bytes = path.read_bytes()
                 break
             for path in dest_dir.rglob(us_mod.KAGGLE_SITREP_NAME):
-                sitrep = json.loads(path.read_text(encoding="utf-8"))
+                sitrep, error = _read_json_object(path)
+                if error:
+                    parse_errors.append(error)
                 break
             for path in dest_dir.rglob(us_mod.KAGGLE_RESULT_NAME):
-                bootstrap = json.loads(path.read_text(encoding="utf-8"))
+                bootstrap, error = _read_json_object(path)
+                if error:
+                    parse_errors.append(error)
                 break
             for path in sorted(dest_dir.rglob("*")):
                 if not path.is_file():
@@ -614,6 +630,7 @@ class FullSendSessionBackend:
                 "sitrep": sitrep,
                 "bootstrap_result": bootstrap,
                 "logs": logs,
+                "parse_errors": parse_errors,
             }
         session = self._colab_session(handle)
         root = session.remote
@@ -1967,6 +1984,7 @@ class ClusterSupervisor:
         )
 
         if checkpoint_bytes is None:
+            attempts = self._register_failure(node.provider, "no_checkpoint")
             self._record_outcome(
                 node.provider,
                 {
@@ -1974,6 +1992,9 @@ class ClusterSupervisor:
                     "failure_reason": log_info.get("failure_reason")
                     or "remote_checkpoint_missing",
                     "log_path": log_info.get("log_path"),
+                    "log_tail": log_info.get("log_tail", ""),
+                    "consecutive_failures": attempts,
+                    "held": self._hold_reason() is not None,
                     "at": now,
                     "step": step,
                 },

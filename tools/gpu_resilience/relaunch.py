@@ -220,18 +220,14 @@ class RelaunchManager:
     ) -> LaunchDecision:
         when = self.clock.now() if now is None else float(now)
         available = set(available_providers)
+        backed_off: list[tuple[float, str]] = []
         for provider in self.gpu_providers:
             if provider not in available:
                 continue
             delay = self._remaining_backoff(provider, when)
             if delay > 0.0:
-                return LaunchDecision(
-                    target=provider,
-                    provider=provider,
-                    delay_sec=delay,
-                    attempt=self.attempts.get(provider, 0),
-                    reason="backoff",
-                )
+                backed_off.append((delay, provider))
+                continue
             breaker = self.breaker(provider)
             if breaker.try_acquire_probe(when):
                 attempt = self.attempts.get(provider, 0)
@@ -242,6 +238,15 @@ class RelaunchManager:
                     attempt=attempt,
                     reason="relaunch_provider",
                 )
+        if backed_off:
+            delay, provider = min(backed_off, key=lambda item: (item[0], item[1]))
+            return LaunchDecision(
+                target=provider,
+                provider=provider,
+                delay_sec=delay,
+                attempt=self.attempts.get(provider, 0),
+                reason="backoff",
+            )
         self.on_cpu_fallback = True
         return LaunchDecision(
             target=self.cpu_provider,

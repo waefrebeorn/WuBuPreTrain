@@ -208,7 +208,15 @@ so a queued/running kernel is not misread as `failed` and deleted, and relaunch
 backoff now uses a per-provider retry deadline so it actually elapses instead
 of blocking every future tick.
 Regression coverage: `python3 -m unittest tests.test_gpu_cluster_remote_recovery -v`
-(6 tests).
+(9 tests).
+
+Audit follow-ups: relaunch backoff is now evaluated per provider so a
+backed-off Kaggle slot no longer suppresses a ready Colab provider;
+`remote_bootstrap.sh` writes `bootstrap_result.json` atomically and its EXIT
+trap overwrites stale/empty result files on any nonzero exit; a completed
+session with no checkpoint counts toward the three-failure `HOLD`; and Kaggle
+`collect` tolerates malformed `sitrep.json`/`bootstrap_result.json` without
+dropping already-downloaded `bootstrap.log`.
 
 ## Verification
 
