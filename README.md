@@ -47,6 +47,10 @@ bash scripts/wubu_hive_node.sh --node NAME [--repo WaefreBeorn/WuBu-v0.01] [--on
 Verified offline on CPU. `scripts/wubu_hive_node.sh` resolves its hub repo from `--repo`, `WUBU_HF_REPO`, or `config/hive_hub_repo`. `launch --live` now runs the real AetherHub
 notebook-gateway executor (allocate → upload bundle+resume → bootstrap →
 poll → fetch checkpoint → release) and fails closed with no working executor.
+A zero-exit `WUBU_GPU_REMOTE_LAUNCH_CMD` hook is only recorded as `launched`
+(never `completed`), the executor clears stale `run/bootstrap_result.json`
+before starting a bootstrap and fails on nonzero remote exit codes even when a
+status record was emitted.
 The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools/gpu_full_send/us_gpu_executor.py`, and `1 account(s)` counts as authenticated. Colab transfers share one `/content/wubu-full-send` root (parent dirs created first), Kaggle release reports leaked datasets, and plan auth delegates to `KaggleCLI.available()`.
 Live GPU dispatch still requires a free pool to be authenticated through the
 isolated AetherHub CLI
