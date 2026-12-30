@@ -2581,12 +2581,36 @@ def resolve_text_column(row: dict, primary_field: str = "text") -> str:
     return ""
 
 
+def _resolve_named_text_column(row: dict, name: str) -> str:
+    """Resolve a column by explicit name only, never via the fallback chain.
+
+    A ``+``-joined spec names exact source columns. Falling back to the
+    heuristic text-column chain would silently alias a missing part (e.g.
+    ``"problem+missing"``) onto an unrelated column such as ``answer``.
+    """
+    if not isinstance(row, dict):
+        return ""
+    exact = row.get(name)
+    if isinstance(exact, str) and exact.strip():
+        return name
+    lowered = name.lower()
+    for key in row:
+        if str(key).lower() != lowered:
+            continue
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return str(key)
+    return ""
+
+
 def resolve_text_field(row: dict, primary_field: str = "text") -> str:
     """W2500-0753: Fallback text-field chain resolution.
 
     A ``+``-joined field spec (e.g. ``"problem+solution"`` or
     ``"query+synthetic_answer"``) concatenates every present text column so
-    prompt-only corpora do not lose their answer-bearing columns.
+    prompt-only corpora do not lose their answer-bearing columns. Each named
+    part is resolved by exact column name only; missing parts contribute
+    nothing instead of aliasing unrelated text columns.
     """
     spec = str(primary_field or "").strip()
     if "+" in spec:
@@ -2595,8 +2619,11 @@ def resolve_text_field(row: dict, primary_field: str = "text") -> str:
             part = part.strip()
             if not part:
                 continue
-            value = resolve_text_field(row, part)
-            if value:
+            column = _resolve_named_text_column(row, part)
+            if not column:
+                continue
+            value = row.get(column)
+            if isinstance(value, str) and value:
                 parts.append(value)
         return "\n\n".join(parts)
     column = resolve_text_column(row, primary_field)
