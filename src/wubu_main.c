@@ -2545,8 +2545,10 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
 /* ── Efficiency / Pareto benchmark JSON mode (--bench-json) ──────────────────
  * Fixed-shape latency probe for scripts/wubu_efficiency_pareto.py.
  * For ``warmups + trials`` repetitions it times a stateful prefill (feeding
- * ``prefill_tokens`` prompt bytes through wubu_step_token) followed by a
- * stateful decode pass (``decode_tokens`` single-token wubu_step_token calls).
+ * ``prefill_tokens`` prompt bytes through ``wubu_step_token`` one token at a
+ * time -- there is no batched prefill path, and the JSON labels it
+ * ``prefill_mode = "sequential_single_token"``) followed by a stateful decode
+ * pass (``decode_tokens`` single-token wubu_step_token calls).
  * Per-trial per-token milliseconds are emitted raw; the harness applies the
  * >2-sigma outlier filter and medians so the statistics stay auditable. Peak
  * RSS and process CPU seconds come from getrusage. */
@@ -2671,6 +2673,7 @@ static int run_bench_json(const WuBuModel *m, const char *prompt, const char *va
 
     printf("{\"schema\": \"wubu.bench_json/1\", \"seed\": %llu, \"warmups\": %u, "
            "\"trials\": %u, \"prefill_tokens\": %u, \"decode_tokens\": %u, "
+           "\"prefill_mode\": \"sequential_single_token\", \"prefill_batched\": false, "
            "\"params\": %zu, \"peak_rss_bytes\": %llu, \"cpu_seconds\": %.9f, "
            "\"wall_seconds\": %.9f, \"finite\": %s, \"prefill_ms_per_token\": [",
            (unsigned long long)seed, warmups, trials, P, D,
