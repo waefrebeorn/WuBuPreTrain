@@ -55,24 +55,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to a986aec; val BPC 1.9416; fineweb 2.3169
+- training on a986aec; val BPC 1.9416; fineweb 2.3169
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
-- Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, include/wubu_model.h, scripts/wubu_hive_node.py)
-- CUDA training for the real checkpoint (Muon, GeGLU) (editing tests/test_wubu_cuda_probe.c)
-- Fix real Kaggle and Colab cluster sessions (editing tools/gpu_cluster/supervisor.py, tools/gpu_full_send/remote_bootstrap.sh, tools/gpu_full_send/us_gpu_executor.py, tools/gpu_full_send/write_sitrep.py)
-- Fix review findings: Merge models of any size through the WuBu manifold (editing include/wubu_nest_merge.h, src/wubu_nest_merge.c)
-- Follow up Hermes: universal-merge-wire
+- Follow up Hermes: shared-lineage (editing .gitignore, Makefile, README.md, docs/HIVE_NODE.md, include/wubu_model.h)
+- CUDA training for the real checkpoint (Muon, GeGLU)
+- Fix real Kaggle and Colab cluster sessions (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tools/gpu_cluster/supervisor.py, tools/gpu_full_send/remote_bootstrap.sh, tools/gpu_full_send/us_gpu_executor.py)
+- Fix review findings: Merge models of any size through the WuBu manifold (editing include/wubu_nest_merge.h, src/wubu_nest_merge.c, tests/test_wubu_nest_merge.c)
 
 ## Recent results
-- swarm_l127_port_db524e6f: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
 - swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
 - swarm_l134_sync_cluster_wire_fix: GOAL G2 | OUTCOME infra | METRIC wired_cluster_defects 7 -> 0 (worker-reported)
 - swarm_l135_hermes_8218418268: GOAL G4 | OUTCOME infra | METRIC hive_cuda_ffn_train_rc 253 -> 0 (worker-reported)
 - swarm_l136_hermes_8218237786: GOAL G4 | OUTCOME win | METRIC hf_peer_discovery_nested_files 0 -> 2 (worker-reported)
 - swarm_l124_universal_merge: GOAL G2 | OUTCOME win | METRIC nest_merge_gate_fa_pass 0 -> 1 (worker-reported)
 - swarm_l131_audit_F2_1798622086: GOAL G5 | OUTCOME win | METRIC gate_F2_san_failures 2 -> 0 (worker-reported)
-- swarm_l141_hermes_8218237786_fix: GOAL G4 | OUTCOME win | METRIC peer_sync_merge_defects 3 -> 0 (worker-reported)
-- swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
 - swarm_l132_hive_node_fix: GOAL G2 | OUTCOME win | METRIC hive_node_review_defects 5 -> 0 (worker-reported)
+- swarm_l141_hermes_8218237786_fix: GOAL G4 | OUTCOME win | METRIC peer_sync_merge_defects 3 -> 0 (worker-reported)
+- swarm_l142_hermes_8219414900: GOAL G4 | OUTCOME win | METRIC regression_gates_covering_universal_merge 0 -> 1 (worker-reported)
+- swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
