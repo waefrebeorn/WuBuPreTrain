@@ -425,9 +425,13 @@ static void test_topk_mask(void)
                 got_kept += got[r * COLS + c] ? 1u : 0u;
         }
         CHECK(ref_kept == got_kept);
-        for (size_t i = 0; i < ROWS * COLS; i++) CHECK(ref[i] == got[i]);
+        static float ref_f[ROWS * COLS], got_f[ROWS * COLS];
+        for (size_t i = 0; i < ROWS * COLS; i++) {
+            ref_f[i] = ref[i] ? 1.0f : 0.0f;
+            got_f[i] = got[i] ? 1.0f : 0.0f;
+        }
+        check_parity("topk-mask", ref_f, got_f, ROWS * COLS);
     }
-    g_cases++;
 }
 
 static void test_attention_math(void)
@@ -564,10 +568,7 @@ static void test_attention_math(void)
         }
     }
     wubu_kmath_host_gemm(1.0f, 0.0f, 0, 1, yg, wo, out_got, T, D, D, D, D, D);
-    double err = max_abs_diff(out_got, out_ref, T * D);
-    printf("[parity] attn-forward       max_abs=%.3e\n", err);
-    g_cases++;
-    CHECK(err < 2e-5);
+    check_parity("attn-forward", out_ref, out_got, T * D);
 }
 
 static double fd_attn_lift_loss(double c, double tau, double bound,
