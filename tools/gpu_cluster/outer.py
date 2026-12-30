@@ -94,12 +94,14 @@ def run_outer(
     shape_agnostic: bool = False,
     timeout: float = 300.0,
 ) -> dict[str, Any]:
+    report_path = Path(json_out) if json_out else Path(str(out_path) + ".outer.json")
     if shape_agnostic:
         try:
             from scripts import wubu_universal_merge as universal_merge
         except ImportError as exc:
             raise OuterError(
                 f"shape-agnostic merge wrapper unavailable: {exc}") from exc
+        report_path.parent.mkdir(parents=True, exist_ok=True)
         result = universal_merge.merge(
             base_path,
             deltas,
@@ -111,7 +113,7 @@ def run_outer(
             round_id=round_id,
             velocity_in=velocity_in,
             velocity_out=velocity_out,
-            json_out=json_out,
+            json_out=report_path,
             best_val_bpc=best_val_bpc,
             last_train_loss=last_train_loss,
             tokens_per_worker=tokens_per_worker,
@@ -119,15 +121,29 @@ def run_outer(
             timeout=timeout,
         )
         if not result.get("accepted"):
-            reasons = ",".join(str(r) for r in result.get("reasons") or [])
-            raise OuterError(f"shape-agnostic merge rejected: {reasons}")
+            reasons = [str(r) for r in result.get("reasons") or []]
+            payload = {
+                key: value for key, value in result.items() if key != "report"
+            }
+            payload["accepted"] = 0
+            payload["rejected_count"] = len(deltas)
+            payload["reasons"] = reasons
+            try:
+                tmp_report = report_path.with_name(f".{report_path.name}.tmp")
+                tmp_report.write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+                os.replace(tmp_report, report_path)
+            except OSError:
+                pass
+            raise OuterError(
+                f"shape-agnostic merge rejected: {','.join(reasons)}")
         report = result.get("report")
         if not isinstance(report, dict):
             report = {"accepted": len(deltas), "rejected_count": 0}
         report = dict(report)
         report["merge_mode"] = result.get("mode")
         return report
-    report_path = Path(json_out) if json_out else Path(str(out_path) + ".outer.json")
     cmd = build_outer_command(
         outer_bin,
         base_path=base_path,
