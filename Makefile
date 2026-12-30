@@ -260,6 +260,8 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                nemo_opt_ns_scale nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world omni_world_gyration physics_scale \
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
+               nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
+               physics_bidir_live plato_absorb plato_absorb_frechet riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain wubu_pretrain_cli fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \

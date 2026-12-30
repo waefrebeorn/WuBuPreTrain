@@ -451,6 +451,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/FASTPATH.md`](docs/FASTPATH.md) | Runtime-dispatched hot-path fusion (RMSNorm/softmax/BitBall) and Gate AH benchmarks |
 | [`docs/HYPER_RL.md`](docs/HYPER_RL.md) | Hyperbolic GRPO / RLVR geodesic reward shaping |
 | [`docs/WIZARD_TRAIN.md`](docs/WIZARD_TRAIN.md) | Wizard-native teacher shard synthesis, Poincaré distillation, and Gate X |
+| [`docs/WAVE7B_PLATO_ABSORB.md`](docs/WAVE7B_PLATO_ABSORB.md) | Plato's Key manifold absorption, hyperbolic distillation, and line-searched Fréchet mean |
 | [`docs/WIZARD_DISTILL.md`](docs/WIZARD_DISTILL.md) | Wizard teacher-shard merge-once geodesic distillation, bit-exact rollback, and Gate AJ |
 | [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md) | Physics-bounded bidirectional Parquet autoscaling and Gate AC |
 | [`docs/AETHER_SYNC_OMNI.md`](docs/AETHER_SYNC_OMNI.md) | Multi-pool AetherHub synchronization, Omni curation, and Gate AE |
