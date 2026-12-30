@@ -24,16 +24,26 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Epsilon-Loxo-Rel: -0.096 BPC on one tiny seed but about 2x latency, so not a Pareto win (5a3640d).
 - Two-node DiLoCo sync on a tiny model: 5.314 BPC vs 5.276 single-node at matched tokens (7d6ec34).
 - Huginn medium same-seed follow-up: mixed axes, not adopted (63c662f, docs/HUGINN_MEDIUM_FOLLOWUP.md).
+- Peer machine: WuBuHermes also trains, on a Linux Mint laptop with 96 GB RAM and an RTX 5050 (8 GB VRAM, sm_120). Training and GPU changes should work there too and keep checkpoints interchangeable.
+- Spin Transformer True LLB interior integrator: negative mixed-axes closure from Hermes (f9a8078).
+
+## Machines
+- grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
+- wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
+- Checkpoints are not shared between the two machines yet.
 
 ## Live training
-- updating to 5ca9937; val BPC 1.8881; fineweb 2.2555
+- training on 971867b; val BPC 1.8881; fineweb 2.2555
 - CUDA: round 0 failed
 
 ## In progress (Grok Bot swarm)
 - Scorecard above 28.58% random baseline (editing scripts/check_all_headers.sh, scripts/eval_scorecard.py, scripts/hf_omni_catalog.py, scripts/stream_parquet.py, scripts/wubu_daemon.sh)
-- Fix review findings: Wire ball scorer and sphere layers into training (editing include/wubu_ball_linsep.h, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_ball_linsep.c)
-- Wire resilient Kaggle+Colab sync cluster (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, tools/gpu_cluster/coordinator.py, tools/gpu_full_send/bundle.py, tools/gpu_full_send/remote_bootstrap.sh)
+- Fix review findings: Wire ball scorer and sphere layers into training (editing README.md, docs/BALL_LINSEP_SHELL_ROUTER.md, include/wubu_ball_linsep.h, include/wubu_model.h, scripts/check_all_headers.sh)
+- Wire resilient Kaggle+Colab sync cluster (editing README.md, docs/GPU_RESILIENCE_PLAN.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, tools/gpu_cluster/coordinator.py)
 - Reconcile auto-resolved merge conflicts (editing tools/gpu_cluster/__init__.py)
+- Fix CUDA failures from real T4 run 1 (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, src/wubu_main.c)
+- Reconcile auto-resolved merge conflicts (editing README.md, docs/US_FREE_GPU_SOURCES.md, scripts/check_all_headers.sh, scripts/wubu_daemon.sh, scripts/wubu_regression_eval.sh)
+- Share checkpoints between Grok Bot and Hermes
 
 ## Recent results
 - swarm_l106_gpu_auth_detect_fix: GOAL G2 | OUTCOME win | METRIC colab_path_contract_defects 4 -> 0 (worker-reported)

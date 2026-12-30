@@ -596,3 +596,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - Shared live state for every agent: [docs/NOW.md](docs/NOW.md). All work goes directly on main.
 
 - 2026-12-30: folded into main: feat/swarm-l95-niah.
+
+- Training runs on two machines, the Grok Bot cloud host and the WuBuHermes laptop; see docs/NOW.md.
