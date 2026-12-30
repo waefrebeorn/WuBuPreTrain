@@ -619,3 +619,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l114-cuda-retest-1.
 
 - 2026-12-30: folded into main: swarm-l117-reconcile-bc6f1a7-0.
+
+- 2026-12-30: folded into main: swarm-l118-hermes-ckpt-exchange, swarm-l120-cluster-seed-live.
