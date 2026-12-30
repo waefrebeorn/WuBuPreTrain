@@ -1661,7 +1661,7 @@ void wubu_scale_config_default(WuBuScaleConfig *cfg)
     cfg->min_d_ff = 0u;
     cfg->ball_step = 1u;
     cfg->max_loops = WUBU_MODEL_MAX_LOOPS;
-    cfg->calibrate = false;
+    cfg->calibrate = true;
     cfg->rank_high_margin = 0.05;
     cfg->rank_low_margin = 0.03;
     cfg->entropy_high_margin = 0.25;

@@ -200,8 +200,10 @@ after the verified interaction commit (`bpc 7.172492`).
 
 The calibrated pressure probe grew `107842 -> 113986` and the low-pressure
 probe folded `113986 -> 107842`, both with zero target/canary BPC change and
-`max_bn2 = 0.437666 < 0.80`. With calibration off the same neutral model still
-selects `GROW_LOOP` and rolls back under the existing BPC guard.
+`max_bn2 = 0.437666 < 0.80`. The calibrated path is the default (neutral
+model returns `HOLD`, zero scale attempts); with calibration explicitly off
+the same neutral model still selects `GROW_LOOP` and rolls back under the
+existing BPC guard.
 
 ### Sources
 

@@ -356,7 +356,7 @@ def planted_failure_self_tests(min_seeds, max_bn2, max_canary_reg,
     mutated(lambda r: r["fixtures"].__setitem__("calibrated_neutral_hold", 0),
             "calibrated neutral false positive")
     mutated(lambda r: r["fixtures"].__setitem__("calibrated_default_grow_loop", 0),
-            "default GROW_LOOP regression missing")
+            "legacy calibration-off GROW_LOOP regression missing")
     mutated(lambda r: r["fixtures"].__setitem__("calibrated_disabled_exact", 0),
             "calibration-off reproduction broke")
     mutated(lambda r: r["fixtures"].__setitem__("calibrated_invalid_margin_rejected", 0),
