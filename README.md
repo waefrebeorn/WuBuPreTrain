@@ -665,3 +665,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l141-hermes-8218237786-fix.
 
 - 2026-12-30: folded into main: swarm-l142-hermes-8219414900.
+- 2026-12-30: CUDA device trainer now runs Muon, GeGLU/top-k FFN, logit softcap/z-loss, ball attention and DeltaNet-2 memory with CPU parity ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md), swarm-l138-cuda-real-model).
