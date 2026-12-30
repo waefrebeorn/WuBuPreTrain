@@ -614,6 +614,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-30: folded into main: feat/swarm-l111-cuda-train, swarm-l112-us-free-gpu-fix.
 - 2026-12-30: CUDA probe repair (`swarm-l114`): header-inline AdamW fixes the T4 link, and the GPU trainer now syncs before parity, refills streaming rings, scans parameter finiteness, fails ROCm explicitly, and wires batch/grad-accum/LR/weight-decay settings while reporting real curvatures.
+- 2026-12-30: CUDA training throughput (`swarm-l155-hive-gpu-throughput`): batched all windows into one row space, parallelized ball-attention / nest / DeltaNet forward+backward across heads (warp per head) and time (block per head), and kept Muon's norm/Newton-Schulz loop on device — Kaggle T4 real-ckpt batch-16 training 586.7 -> 30686 tok/s (52.3x), `CUDA_PROBE PASS`.
 
 - 2026-12-30: folded into main: feat/swarm-l108-seed7-fix.
 

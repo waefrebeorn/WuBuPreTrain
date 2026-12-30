@@ -277,6 +277,7 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         }
         double lr = gpu_train_lr(tcfg, s);
         WuBuGpuModelStepResult res;
+        wubu_gpu_trainer_set_recompute_loss(tr, (s + 1 == steps) ? 1 : 0);
         int src = wubu_gpu_trainer_step_batch(tr, windows, n_windows, T, lr,
                                               tcfg->grad_clip, &ac, &res);
         if (src != 0) {
@@ -285,7 +286,7 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
             rc = src;
             break;
         }
-        last_loss = res.loss_after;
+        last_loss = (res.loss_after > 0.0) ? res.loss_after : res.loss_before;
         last_gnorm = res.grad_norm;
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;
@@ -410,6 +411,7 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         }
         double lr = gpu_train_lr(tcfg, s);
         WuBuGpuModelStepResult res;
+        wubu_gpu_trainer_set_recompute_loss(tr, (s + 1 == steps) ? 1 : 0);
         int src = wubu_gpu_trainer_step_batch(tr, windows, n_windows, T, lr,
                                               tcfg->grad_clip, &ac, &res);
         if (src != 0) {
@@ -418,7 +420,7 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
             rc = src;
             break;
         }
-        last_loss = res.loss_after;
+        last_loss = (res.loss_after > 0.0) ? res.loss_after : res.loss_before;
         last_gnorm = res.grad_norm;
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;

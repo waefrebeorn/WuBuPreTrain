@@ -870,6 +870,532 @@ WUBU_KMATH_QUAL void wubu_kmath_delta_step_bwd(const double *kraw, const double 
 
 
 /* ------------------------------------------------------------------------- */
+/* Single-precision hot-path mirrors                                        */
+/*                                                                          */
+/* The recurrence / ball-attention samplers run on the GPU tensor core path  */
+/* once per token and are arithmetic-latency bound; T4-class parts execute   */
+/* fp64 at 1/32 of fp32. These mirror the f64 helpers in float, keeping the  */
+/* same branch structure and clamps so the math is unchanged up to rounding. */
+/* ------------------------------------------------------------------------- */
+
+WUBU_KMATH_QUAL float wubu_kmath_tanh_over_u_f32(float u)
+{
+    float u2 = u * u;
+    if (u2 < 1e-6f) return 1.0f - u2 / 3.0f;
+    return tanhf(u) / u;
+}
+
+WUBU_KMATH_QUAL float wubu_kmath_tanh_over_u_deriv_f32(float u)
+{
+    float u2 = u * u;
+    if (u2 < 1e-6f) return -2.0f * u / 3.0f;
+    float th = tanhf(u);
+    return (u * (1.0f - th * th) - th) / u2;
+}
+
+WUBU_KMATH_QUAL float wubu_kmath_atanh_over_u_f32(float u)
+{
+    float u2 = u * u;
+    if (u2 < 1e-6f) return 1.0f + u2 / 3.0f;
+    return atanhf(u) / u;
+}
+
+WUBU_KMATH_QUAL float wubu_kmath_atanh_over_u_deriv_f32(float u)
+{
+    float u2 = u * u;
+    if (u2 < 1e-6f) return 2.0f * u / 3.0f;
+    float a = atanhf(u);
+    return (u / (1.0f - u2) - a) / u2;
+}
+
+WUBU_KMATH_QUAL float wubu_kmath_norm2_f32(const float *a, size_t d)
+{
+    float s = 0.0f;
+    for (size_t j = 0; j < d; j++) s += a[j] * a[j];
+    return s;
+}
+
+WUBU_KMATH_QUAL float wubu_kmath_dot_f32(const float *a, const float *b, size_t d)
+{
+    float s = 0.0f;
+    for (size_t j = 0; j < d; j++) s += a[j] * b[j];
+    return s;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_expmap0_f32(float c, const float *v,
+                                            float *out, size_t d)
+{
+    if (!(c > 0.0f)) {
+        for (size_t j = 0; j < d; j++) out[j] = v[j];
+        return;
+    }
+    float sc = sqrtf(c);
+    float n = sqrtf(wubu_kmath_norm2_f32(v, d));
+    if (n < 1e-7f) {
+        for (size_t j = 0; j < d; j++) out[j] = v[j];
+        return;
+    }
+    float factor = wubu_kmath_tanh_over_u_f32(sc * n);
+    for (size_t j = 0; j < d; j++) out[j] = factor * v[j];
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_logmap0_f32(float c, const float *y,
+                                            float *out, size_t d)
+{
+    if (!(c > 0.0f)) {
+        for (size_t j = 0; j < d; j++) out[j] = y[j];
+        return;
+    }
+    float sc = sqrtf(c);
+    float n = sqrtf(wubu_kmath_norm2_f32(y, d));
+    if (n < 1e-7f) {
+        for (size_t j = 0; j < d; j++) out[j] = y[j];
+        return;
+    }
+    float arg = sc * n;
+    if (arg >= 1.0f - 1e-6f) arg = 1.0f - 1e-6f;
+    float factor = wubu_kmath_atanh_over_u_f32(arg);
+    for (size_t j = 0; j < d; j++) out[j] = factor * y[j];
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_expmap0_bwd_f32(float c, const float *v,
+                                                const float *dy, float *dv,
+                                                float *dc, size_t d)
+{
+    if (!(c > 0.0f)) {
+        for (size_t j = 0; j < d; j++) dv[j] = dy[j];
+        if (dc) *dc = 0.0f;
+        return;
+    }
+    float sc = sqrtf(c);
+    float r = sqrtf(wubu_kmath_norm2_f32(v, d));
+    if (r < 1e-6f) {
+        for (size_t j = 0; j < d; j++) dv[j] = dy[j];
+        if (dc) *dc = 0.0f;
+        return;
+    }
+    float u = sc * r;
+    float g = wubu_kmath_tanh_over_u_f32(u);
+    float gp = wubu_kmath_tanh_over_u_deriv_f32(u);
+    float dot = wubu_kmath_dot_f32(dy, v, d);
+    float coef = (gp * sc / r) * dot;
+    for (size_t j = 0; j < d; j++) dv[j] = g * dy[j] + coef * v[j];
+    if (dc) *dc = gp * (r / (2.0f * sc)) * dot;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_logmap0_bwd_f32(float c, const float *y,
+                                                const float *dv, float *dy,
+                                                float *dc, size_t d)
+{
+    if (!(c > 0.0f)) {
+        for (size_t j = 0; j < d; j++) dy[j] = dv[j];
+        if (dc) *dc = 0.0f;
+        return;
+    }
+    float sc = sqrtf(c);
+    float r = sqrtf(wubu_kmath_norm2_f32(y, d));
+    if (r < 1e-6f) {
+        for (size_t j = 0; j < d; j++) dy[j] = dv[j];
+        if (dc) *dc = 0.0f;
+        return;
+    }
+    float u = sc * r;
+    if (u >= 1.0f - 1e-6f) u = 1.0f - 1e-6f;
+    float h = wubu_kmath_atanh_over_u_f32(u);
+    float hp = wubu_kmath_atanh_over_u_deriv_f32(u);
+    float dot = wubu_kmath_dot_f32(dv, y, d);
+    float coef = (hp * sc / r) * dot;
+    for (size_t j = 0; j < d; j++) dy[j] = h * dv[j] + coef * y[j];
+    if (dc) *dc = hp * (r / (2.0f * sc)) * dot;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_clamp_ball_f32(float c, float *p, size_t d,
+                                                    float bound)
+{
+    float r2 = wubu_kmath_norm2_f32(p, d);
+    if (!isfinite(r2)) return;
+    float q = c * r2;
+    if (q > bound) {
+        float s = sqrtf(bound / q);
+        for (size_t j = 0; j < d; j++) p[j] *= s;
+    }
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_lift_fwd_f32(float c, float tau,
+                                                  const float *u, float *p,
+                                                  size_t d, float bound)
+{
+    float u2 = wubu_kmath_norm2_f32(u, d);
+    if (!isfinite(u2)) {
+        for (size_t j = 0; j < d; j++) p[j] = 0.0f;
+        return;
+    }
+    float denom = 1.0f + tau * u2;
+    float inv_s = (denom > 0.0f && isfinite(denom)) ? 1.0f / sqrtf(denom) : 0.0f;
+    float w[64];
+    if (d > 64u) {
+        for (size_t j = 0; j < d; j++) p[j] = 0.0f;
+        return;
+    }
+    for (size_t j = 0; j < d; j++) w[j] = u[j] * inv_s;
+    wubu_kmath_expmap0_f32(c, w, p, d);
+    wubu_kmath_attn_clamp_ball_f32(c, p, d, bound);
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_lift_bwd_f32(float c, float tau,
+                                                  const float *u, const float *dp,
+                                                  float *du, float *dc, size_t d)
+{
+    float u2 = wubu_kmath_norm2_f32(u, d);
+    float s = sqrtf(1.0f + tau * u2);
+    float inv_s = 1.0f / s;
+    float w[64], dw[64];
+    if (d > 64u) {
+        for (size_t j = 0; j < d; j++) du[j] = 0.0f;
+        return;
+    }
+    for (size_t j = 0; j < d; j++) w[j] = u[j] * inv_s;
+    float dc_exp = 0.0f;
+    wubu_kmath_expmap0_bwd_f32(c, w, dp, dw, &dc_exp, d);
+    *dc += dc_exp;
+    float udw = 0.0f;
+    for (size_t j = 0; j < d; j++) udw += u[j] * dw[j];
+    float inv_s3 = inv_s * inv_s * inv_s;
+    for (size_t j = 0; j < d; j++)
+        du[j] = inv_s * dw[j] - tau * inv_s3 * udw * u[j];
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_midpoint_fwd_f32(float c,
+                                                      const float *const *pts,
+                                                      const float *w, int n,
+                                                      float *out, size_t d,
+                                                      float meps, float bound)
+{
+    float mK[64];
+    if (d > 64u) {
+        for (size_t j = 0; j < d; j++) out[j] = 0.0f;
+        return;
+    }
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0f;
+    float S = 0.0f;
+    for (int i = 0; i < n; i++) {
+        const float *p = pts[i];
+        float r2 = wubu_kmath_norm2_f32(p, d);
+        float a = 1.0f - c * r2;
+        if (a < meps) a = meps;
+        float gamma = 2.0f / a - 1.0f;
+        float wi = w ? w[i] : 1.0f;
+        S += wi * gamma;
+        float scale = 2.0f * wi / a;
+        for (size_t j = 0; j < d; j++) mK[j] += scale * p[j];
+    }
+    if (fabsf(S) < 1e-12f) S = 1e-12f;
+    float invS = 1.0f / S;
+    float k2 = 0.0f;
+    for (size_t j = 0; j < d; j++) { mK[j] *= invS; k2 += mK[j] * mK[j]; }
+    float inside = 1.0f - c * k2;
+    if (inside < 1e-12f) inside = 1e-12f;
+    float denom = 1.0f + sqrtf(inside);
+    for (size_t j = 0; j < d; j++) out[j] = mK[j] / denom;
+    wubu_kmath_attn_clamp_ball_f32(c, out, d, bound);
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_midpoint_bwd_f32(float c,
+                                                      const float *const *pts,
+                                                      const float *w, int n,
+                                                      const float *dmP,
+                                                      float *const *dpts,
+                                                      float *dw, float *dc,
+                                                      size_t d, float meps)
+{
+    float mK[64], gK[64];
+    if (d > 64u) return;
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0f;
+    float S = 0.0f;
+    for (int i = 0; i < n; i++) {
+        const float *p = pts[i];
+        float r2 = wubu_kmath_norm2_f32(p, d);
+        float a = 1.0f - c * r2;
+        if (a < meps) a = meps;
+        float gamma = 2.0f / a - 1.0f;
+        float wi = w ? w[i] : 1.0f;
+        S += wi * gamma;
+        float scale = 2.0f * wi / a;
+        for (size_t j = 0; j < d; j++) mK[j] += scale * p[j];
+    }
+    if (fabsf(S) < 1e-12f) S = 1e-12f;
+    float invS = 1.0f / S;
+    for (size_t j = 0; j < d; j++) mK[j] *= invS;
+
+    float k2 = wubu_kmath_norm2_f32(mK, d);
+    float inside = 1.0f - c * k2;
+    if (inside < 1e-12f) inside = 1e-12f;
+    float rad = sqrtf(inside);
+    float q = 1.0f + rad;
+
+    float gdotM = wubu_kmath_dot_f32(dmP, mK, d);
+    float A = 1.0f / q;
+    float B = c / (q * q * (rad > 1e-12f ? rad : 1e-12f));
+    for (size_t j = 0; j < d; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
+
+    *dc += gdotM * k2 / (2.0f * rad * q * q);
+
+    float hdotM = wubu_kmath_dot_f32(gK, mK, d);
+    for (int i = 0; i < n; i++) {
+        const float *p = pts[i];
+        float r2 = wubu_kmath_norm2_f32(p, d);
+        float a = 1.0f - c * r2;
+        if (a < meps) a = meps;
+        float gamma = 2.0f / a - 1.0f;
+        float wi = w ? w[i] : 1.0f;
+        float hdotv = wubu_kmath_dot_f32(gK, p, d);
+        float diff = hdotv - hdotM;
+        if (dw) {
+            float t = 0.0f;
+            for (size_t j = 0; j < d; j++)
+                t += gK[j] * ((2.0f / a) * p[j] - gamma * mK[j]);
+            dw[i] += t * invS;
+        }
+        float vcoef = 4.0f * c * wi / (a * a);
+        float acc_coef = 2.0f * wi / a;
+        for (size_t j = 0; j < d; j++)
+            dpts[i][j] += invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+        *dc += invS * (2.0f * wi * r2 / (a * a)) * diff;
+    }
+}
+
+WUBU_KMATH_QUAL float wubu_kmath_attn_geo_score_fwd_f32(float c, float beta,
+                                                        const float *q,
+                                                        const float *k,
+                                                        size_t d, float deps)
+{
+    float diff2 = 0.0f, q2 = 0.0f, k2 = 0.0f;
+    for (size_t j = 0; j < d; j++) {
+        float dq = q[j] - k[j];
+        diff2 += dq * dq;
+        q2 += q[j] * q[j];
+        k2 += k[j] * k[j];
+    }
+    if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0f)) return 0.0f;
+    float d1 = 1.0f - c * q2;
+    if (d1 < deps) d1 = deps;
+    float d2 = 1.0f - c * k2;
+    if (d2 < deps) d2 = deps;
+    float delta = 2.0f * c * diff2 / (d1 * d2);
+    if (!isfinite(delta)) delta = 1e30f;
+    float f;
+    if (delta < 1e-6f) {
+        f = 2.0f * delta * (1.0f - delta / 6.0f);
+    } else {
+        float a = acoshf(1.0f + delta);
+        f = a * a;
+    }
+    float D2 = f / c;
+    float s = -0.5f * beta * D2 / sqrtf((float)d);
+    return isfinite(s) ? s : 0.0f;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_attn_geo_score_bwd_f32(float c, float beta,
+                                                       const float *q,
+                                                       const float *k,
+                                                       size_t d, float dL_ds,
+                                                       float *dq, float *dk,
+                                                       float *dc, float *dbeta,
+                                                       float deps)
+{
+    float diff2 = 0.0f, q2 = 0.0f, k2 = 0.0f;
+    for (size_t j = 0; j < d; j++) {
+        float dq_v = q[j] - k[j];
+        diff2 += dq_v * dq_v;
+        q2 += q[j] * q[j];
+        k2 += k[j] * k[j];
+    }
+    if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0f) ||
+        !isfinite(dL_ds)) return;
+    float d1 = 1.0f - c * q2;
+    if (d1 < deps) d1 = deps;
+    float d2 = 1.0f - c * k2;
+    if (d2 < deps) d2 = deps;
+    float delta = 2.0f * c * diff2 / (d1 * d2);
+    if (!isfinite(delta)) delta = 1e30f;
+    float f, fp;
+    if (delta < 1e-6f) {
+        f = 2.0f * delta * (1.0f - delta / 6.0f);
+        fp = 2.0f * (1.0f - delta / 3.0f);
+    } else {
+        float a = acoshf(1.0f + delta);
+        f = a * a;
+        fp = 2.0f * a / (sqrtf(delta) * sqrtf(delta + 2.0f));
+    }
+    float D2 = f / c;
+    float sqD = sqrtf((float)d);
+    float s_delta = -0.5f * beta * fp / (c * sqD);
+    float pdelta_pc = delta / c
+                    + 2.0f * c * diff2 * (q2 * d2 + k2 * d1) / ((d1 * d2) * (d1 * d2));
+    float s_c = 0.5f * beta * f / (sqD * c * c);
+    float s_beta = -0.5f * D2 / sqD;
+
+    float L_delta = dL_ds * s_delta;
+    *dc += dL_ds * s_c + L_delta * pdelta_pc;
+    *dbeta += dL_ds * s_beta;
+
+    float g = 4.0f * c / (d1 * d2);
+    float cdiff_d1 = c * diff2 / d1;
+    float cdiff_d2 = c * diff2 / d2;
+    for (size_t j = 0; j < d; j++) {
+        float qk = q[j] - k[j];
+        dq[j] += L_delta * g * (qk + cdiff_d1 * q[j]);
+        dk[j] += L_delta * g * (-qk + cdiff_d2 * k[j]);
+    }
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_delta_step_fwd_f32(const float *kraw,
+                                                   const float *qraw,
+                                                   const float *v, float za,
+                                                   float zb, const float *state_prev,
+                                                   float *state_out, float *o_out,
+                                                   float *alpha_out,
+                                                   float *beta_out, size_t R,
+                                                   float eps)
+{
+    float k[64], q[64], e[64];
+    float nk = eps, nq = eps;
+    for (size_t r = 0; r < R; r++) {
+        nk += kraw[r] * kraw[r];
+        nq += qraw[r] * qraw[r];
+    }
+    float rk_n = 1.0f / sqrtf(nk);
+    float rq_n = 1.0f / sqrtf(nq);
+    for (size_t r = 0; r < R; r++) {
+        k[r] = kraw[r] * rk_n;
+        q[r] = qraw[r] * rq_n;
+    }
+    float alpha = 1.0f / (1.0f + expf(-za));
+    float beta = 1.0f / (1.0f + expf(-zb));
+    for (size_t i = 0; i < R; i++) {
+        float pi = 0.0f;
+        if (state_prev) {
+            for (size_t j = 0; j < R; j++) pi += state_prev[i * R + j] * k[j];
+        }
+        e[i] = v[i] - alpha * pi;
+    }
+    for (size_t i = 0; i < R; i++) {
+        for (size_t j = 0; j < R; j++) {
+            float prev = state_prev ? state_prev[i * R + j] : 0.0f;
+            state_out[i * R + j] = alpha * prev + beta * e[i] * k[j];
+        }
+    }
+    for (size_t i = 0; i < R; i++) {
+        float acc = 0.0f;
+        for (size_t j = 0; j < R; j++) acc += state_out[i * R + j] * q[j];
+        o_out[i] = acc;
+    }
+    if (alpha_out) *alpha_out = alpha;
+    if (beta_out) *beta_out = beta;
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_delta_step_bwd_f32(const float *kraw,
+                                                   const float *qraw,
+                                                   const float *v, float alpha,
+                                                   float beta, const float *state_prev,
+                                                   const float *state_cur,
+                                                   const float *dout, float *d_kraw,
+                                                   float *d_qraw, float *dv,
+                                                   float *dza, float *dzb,
+                                                   float *G, size_t R, float eps)
+{
+    float k[64], q[64], p[64], e[64], dq[64], de[64], dk[64], hk[64];
+    float nk = eps, nq = eps;
+    for (size_t r = 0; r < R; r++) {
+        nk += kraw[r] * kraw[r];
+        nq += qraw[r] * qraw[r];
+    }
+    float rk_n = 1.0f / sqrtf(nk);
+    float rq_n = 1.0f / sqrtf(nq);
+    for (size_t r = 0; r < R; r++) {
+        k[r] = kraw[r] * rk_n;
+        q[r] = qraw[r] * rq_n;
+    }
+
+    for (size_t j = 0; j < R; j++) dq[j] = 0.0f;
+    for (size_t i = 0; i < R; i++) {
+        const float *St_i = state_cur + i * R;
+        float doi = dout[i];
+        float *G_i = G + i * R;
+        for (size_t j = 0; j < R; j++) {
+            G_i[j] += doi * q[j];
+            dq[j] += St_i[j] * doi;
+        }
+    }
+
+    for (size_t i = 0; i < R; i++) {
+        float pi = 0.0f;
+        if (state_prev) {
+            const float *Sp_i = state_prev + i * R;
+            for (size_t j = 0; j < R; j++) pi += Sp_i[j] * k[j];
+        }
+        p[i] = pi;
+        e[i] = v[i] - alpha * pi;
+    }
+
+    float dalpha = 0.0f, dbeta = 0.0f;
+    for (size_t j = 0; j < R; j++) dk[j] = 0.0f;
+    for (size_t i = 0; i < R; i++) {
+        const float *G_i = G + i * R;
+        float hki = 0.0f;
+        if (state_prev) {
+            const float *Sp_i = state_prev + i * R;
+            for (size_t j = 0; j < R; j++) {
+                hki += G_i[j] * k[j];
+                dalpha += G_i[j] * Sp_i[j];
+            }
+        } else {
+            for (size_t j = 0; j < R; j++) hki += G_i[j] * k[j];
+        }
+        hk[i] = hki;
+        dbeta += e[i] * hki;
+    }
+    for (size_t i = 0; i < R; i++) {
+        const float *G_i = G + i * R;
+        de[i] = beta * hk[i];
+        float dp_i = -alpha * de[i];
+        dalpha -= de[i] * p[i];
+        float bei = beta * e[i];
+        if (state_prev) {
+            const float *Sp_i = state_prev + i * R;
+            for (size_t j = 0; j < R; j++)
+                dk[j] += G_i[j] * bei + Sp_i[j] * dp_i;
+        } else {
+            for (size_t j = 0; j < R; j++) dk[j] += G_i[j] * bei;
+        }
+    }
+
+    for (size_t i = 0; i < R; i++) {
+        float *G_i = G + i * R;
+        float dp_i = -alpha * de[i];
+        for (size_t j = 0; j < R; j++) G_i[j] = alpha * G_i[j] + dp_i * k[j];
+    }
+
+    float kdotdk = 0.0f, qdotdq = 0.0f;
+    for (size_t r = 0; r < R; r++) {
+        kdotdk += kraw[r] * dk[r];
+        qdotdq += qraw[r] * dq[r];
+    }
+    float rk3 = rk_n * rk_n * rk_n;
+    float rq3 = rq_n * rq_n * rq_n;
+    for (size_t r = 0; r < R; r++) {
+        d_kraw[r] = rk_n * dk[r] - rk3 * kdotdk * kraw[r];
+        d_qraw[r] = rq_n * dq[r] - rq3 * qdotdq * qraw[r];
+        dv[r] = de[r];
+    }
+
+    float sa = alpha * (1.0f - alpha);
+    float sb = beta * (1.0f - beta);
+    *dza = dalpha * sa;
+    *dzb = dbeta * sb;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Host row-level drivers (parity gate only; never compiled into device code) */
 /* ------------------------------------------------------------------------- */
 

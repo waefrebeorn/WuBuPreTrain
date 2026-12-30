@@ -1427,6 +1427,17 @@ int wubu_gpu_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
     return -2;
 }
 
+int wubu_gpu_trainer_set_recompute_loss(WuBuGpuTrainer *tr, int enabled)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_trainer_set_after_loss(tr, enabled);
+    }
+#endif
+    (void)tr; (void)enabled;
+    return -2;
+}
+
 int wubu_gpu_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m)
 {
 #if defined(WUBU_USE_CUDA)
