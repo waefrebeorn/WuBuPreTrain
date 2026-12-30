@@ -8,6 +8,8 @@ wubuos_fast
 wubu_wizard_train
 test_wubu_pretrain
 test_wubu_pretrain_san
+test_wubu_pretrain_cli
+test_wubu_pretrain_cli_san
 test_wizard_train
 test_wizard_train_san
 test_wizard_self_teacher

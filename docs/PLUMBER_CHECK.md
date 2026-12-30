@@ -97,3 +97,24 @@ not as isolated toys:
 
 It is part of `TEST_SUITES`, so it runs under `make test`, `make san` and
 `make eval-plumber`.
+
+## `wubu_pretrain` CLI fail-closed parsing (`tests/test_wubu_pretrain_cli.c`)
+
+The `wubu_pretrain` front-end (`src/main.c`) no longer relies on `atol` or
+silently drops flags:
+
+- numeric options (`--workers`, `--budget-kb`, `--steps`) use a strict
+  `strtol` check (empty, trailing junk, and overflow are rejected with exit 2);
+- `--workers` is bounded by `WUBU_HIVE_MAX_WORKERS` (64), so the CLI can no
+  longer accept a value the hive would silently clamp to 1 worker;
+- `--demo` / `--bench` reject training override flags instead of ignoring them,
+  and `--demo --bench` is rejected as ambiguous;
+- missing option values report `requires a value`; `--help`/`-h` prints usage;
+  `--f16`/`--no-f16` toggle register-f16 explicitly;
+- a working budget smaller than the tile scratch budget is rejected instead of
+  producing a `[OVER]` run.
+
+Regression: `make test_wubu_pretrain_cli && ./test_wubu_pretrain_cli`
+(40 assertions, 0 failures). Before the fix: `--steps 10abc` exited 0 with 1
+step, `--workers 100` exited 0 with a hive fallback to 1 worker, and
+`--demo --space goku` / `--bench --steps 1` exited 0 while ignoring the flag.

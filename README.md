@@ -502,6 +502,7 @@ make fast && make bench      # Native AVX2+FMA build + full standard benchmark s
 ./scripts/wubu_public_showcase.sh --quick  # One-command public show-and-tell (builds, trains, evals, seals reports)
 make sniff                   # Live Gate S sniff gates for D10/D11/D12 (newest checkpoint, else curriculum-trained fallback; fails at/below chance)
 ./wubu_pretrain_fast --demo  # 3 Spaces x 3 Compute Tiers (Tiny 32KB / Mid / 4-Core Hive)
+./wubu_pretrain --help       # strict fail-closed CLI: rejects junk numbers, >64 workers, ignored demo/bench overrides
 ```
 
 ### Live CLI switches (`wubu_fast`)

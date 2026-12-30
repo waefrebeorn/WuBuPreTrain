@@ -260,7 +260,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                nemo_opt_ns_scale nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
-               wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
+               wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain wubu_pretrain_cli fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
@@ -459,6 +459,13 @@ test_%_ubsan: $(OBJ_UBSAN) $(OBJ_TEST_EXTRA_UBSAN) obj/ubsan/tests/test_%.o
 
 test_%_tsan: $(OBJ_TSAN) $(OBJ_TEST_EXTRA_TSAN) obj/tsan/tests/test_%.o
 	$(CC) $(TSANFLG) $^ -o $@ $(LDFLAGS)
+
+# The CLI regression suite execs the built binary from the repo root (order-only
+# prerequisite so $^ does not feed the binary into the link line).
+test_wubu_pretrain_cli: | wubu_pretrain
+test_wubu_pretrain_cli_san: | wubu_pretrain
+test_wubu_pretrain_cli_ubsan: | wubu_pretrain
+test_wubu_pretrain_cli_tsan: | wubu_pretrain
 
 # D16 scaling proof: explicitly invoked, never part of the default test/san path.
 scaling-gate: test_kernels
