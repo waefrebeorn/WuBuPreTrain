@@ -12,6 +12,7 @@
  * CPU trainer's.
  */
 #include "wubu_gpu_backend.h"
+#include "wubu_opt.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -40,26 +41,81 @@ static double gpu_train_now_sec(void)
 
 static double gpu_train_lr(const WuBuTrainConfig *tcfg, int step)
 {
-    const double pi = 3.14159265358979323846;
-    double lr_max = (tcfg->lr_max > 0.0) ? tcfg->lr_max : 1e-3;
-    double lr_min = (tcfg->lr_min >= 0.0) ? tcfg->lr_min : lr_max * 0.05;
-    int warmup = (tcfg->warmup_steps > 0) ? tcfg->warmup_steps : 0;
-    if (warmup > 0 && step < warmup)
-        return lr_max * ((double)(step + 1) / (double)warmup);
-    int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
-    int decay = steps - warmup;
-    if (decay <= 1) return lr_max;
-    double progress = (double)(step - warmup) / (double)(decay - 1);
-    if (progress < 0.0) progress = 0.0;
-    if (progress > 1.0) progress = 1.0;
-    double cosine = 0.5 * (1.0 + cos(pi * progress));
-    return lr_min + (lr_max - lr_min) * cosine;
+    if (tcfg->lr_schedule == WUBU_LR_ONE_MINUS_SQRT) {
+        return wubu_lr_one_minus_sqrt(step, tcfg->steps, tcfg->warmup_frac,
+                                      tcfg->decay_frac, tcfg->lr_max,
+                                      tcfg->min_lr_ratio, tcfg->anneal_only);
+    }
+    if (tcfg->lr_schedule == WUBU_LR_WSD || tcfg->anneal_only) {
+        return wubu_lr_wsd(step, tcfg->steps, tcfg->warmup_frac,
+                           tcfg->decay_frac, tcfg->lr_max,
+                           tcfg->min_lr_ratio, tcfg->anneal_only);
+    }
+    return wubu_lr_warmup_cosine(step, tcfg->warmup_steps, tcfg->steps,
+                                 tcfg->lr_max, tcfg->lr_min);
+}
+
+static int gpu_train_window_count(const WuBuTrainConfig *tcfg, size_t *out)
+{
+    if (!tcfg || !out) return -1;
+    int batch = (tcfg->batch_size > 0) ? tcfg->batch_size : 1;
+    int accum = (tcfg->accum_steps > 1) ? tcfg->accum_steps
+                                       : ((tcfg->grad_accum > 1) ? tcfg->grad_accum : 1);
+    if (batch < 1 || accum < 1) return -1;
+    if ((size_t)batch > SIZE_MAX / (size_t)accum) return -1;
+    *out = (size_t)batch * (size_t)accum;
+    return 0;
+}
+
+static WuBuAdamWConfig gpu_train_adamw_config(const WuBuTrainConfig *tcfg)
+{
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    ac.weight_decay = (tcfg && tcfg->weight_decay > 0.0) ? tcfg->weight_decay : 0.0;
+    return ac;
+}
+
+static int gpu_train_validate_config(WuBuModel *m, const WuBuTrainConfig *tcfg,
+                                     size_t *out_windows)
+{
+    if (!m || !tcfg || !out_windows) return -1;
+    if (tcfg->opt_type != WUBU_OPT_ADAMW ||
+        m->cfg.opt_type != (uint32_t)WUBU_OPT_ADAMW) {
+        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW only\n");
+        return -3;
+    }
+    if (tcfg->z_loss > 0.0) {
+        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: z_loss is not implemented by the CUDA trainer\n");
+        return -3;
+    }
+    if (tcfg->stoch_loops || tcfg->ema_decay > 0.0 || tcfg->async_step ||
+        tcfg->sphere_layers || tcfg->mp2s || tcfg->hive_world > 1) {
+        fprintf(stderr,
+                "[WuBu GPU TRAIN] ERROR: requested training feature is not wired to the CUDA trainer\n");
+        return -3;
+    }
+    if (gpu_train_window_count(tcfg, out_windows) != 0) {
+        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: invalid batch/grad-accum configuration\n");
+        return -1;
+    }
+    return 0;
 }
 
 static uint64_t gpu_train_rng_next(uint64_t *state)
 {
     *state = (*state) * 6364136223846793005ULL + 1442695040888963407ULL;
     return *state;
+}
+
+static void gpu_train_ring_copy(uint8_t *dst, const uint8_t *ring,
+                                size_t ring_bytes, size_t off, size_t n)
+{
+    size_t first = ring_bytes - off;
+    if (first >= n) {
+        memcpy(dst, ring + off, n);
+    } else {
+        memcpy(dst, ring + off, first);
+        memcpy(dst + first, ring, n - first);
+    }
 }
 
 static void gpu_train_fill_stats(WuBuTrainStats *out_stats, const WuBuTrainConfig *tcfg,
@@ -87,7 +143,7 @@ static void gpu_train_fill_stats(WuBuTrainStats *out_stats, const WuBuTrainConfi
     out_stats->last_grad_norm = last_gnorm;
     if (m) {
         for (uint32_t l = 0; l < m->cfg.n_layers && l < WUBU_MODEL_MAX_LAYERS; l++)
-            out_stats->curvatures[l] = 0.0;
+            out_stats->curvatures[l] = wubu_layer_curvature(m, l);
     }
     (void)tcfg;
 }
@@ -106,13 +162,23 @@ static int gpu_train_eval(const WuBuModel *m, const uint8_t *val_data, size_t va
     return 0;
 }
 
+static const char *gpu_train_backend_name(void)
+{
+    switch (wubu_gpu_active_kind()) {
+    case WUBU_GPU_CUDA: return "cuda";
+    case WUBU_GPU_HIP:  return "rocm";
+    default:            return "cpu";
+    }
+}
+
 static void gpu_train_report(const char *tag, const WuBuGpuTrainStats *st,
                              const WuBuModel *m, double tok_per_sec,
                              double val_bpc, double last_loss)
 {
     fprintf(stdout,
-            "[WuBu GPU TRAIN] backend=cuda on_device=%s steps=%zu tokens=%zu "
+            "[WuBu GPU TRAIN] backend=%s on_device=%s steps=%zu tokens=%zu "
             "tok/s=%.2f loss=%.6f val_bpc=%.4f device_bytes=%zu h2d=%llu d2h=%llu\n",
+            gpu_train_backend_name(),
             (st && st->on_device) ? "yes" : "no",
             st ? st->steps : 0, st ? st->tokens : 0, tok_per_sec, last_loss,
             val_bpc, st ? st->device_bytes : 0,
@@ -126,6 +192,9 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
                           const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats)
 {
     if (!m || !train_data || !tcfg) return -1;
+    size_t n_windows = 0u;
+    int cfg_rc = gpu_train_validate_config(m, tcfg, &n_windows);
+    if (cfg_rc != 0) return cfg_rc;
     const char *why = NULL;
     if (!wubu_gpu_trainer_supported(m, &why)) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: cannot train on device: %s\n",
@@ -137,14 +206,19 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: training data shorter than context\n");
         return -1;
     }
+    const size_t win_stride = T + 1u;
+    if (n_windows > SIZE_MAX / win_stride) return -1;
+    uint8_t *windows = (uint8_t *)malloc(n_windows * win_stride);
+    if (!windows) return -1;
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
-    if (!m->opt_m || !m->opt_v) return -1;
+    if (!m->opt_m || !m->opt_v) { free(windows); return -1; }
 
     int create_rc = 0;
     WuBuGpuTrainer *tr = wubu_gpu_trainer_create(m, &create_rc);
     if (!tr) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer create failed (%d)\n", create_rc);
+        free(windows);
         return create_rc ? create_rc : -1;
     }
 
@@ -152,18 +226,21 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
     uint64_t run_steps = 0, run_tokens = 0;
     double last_loss = 0.0, last_gnorm = 0.0, max_bn2 = 0.0;
-    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
 
     for (int s = 0; s < steps; s++) {
         if (tcfg->max_seconds > 0.0 && (gpu_train_now_sec() - t0) >= tcfg->max_seconds) break;
-        size_t span = train_len - (T + 1u);
-        size_t off = span ? (size_t)(gpu_train_rng_next(&rng) % (uint64_t)span) : 0u;
+        size_t span = train_len - win_stride;
+        for (size_t w = 0u; w < n_windows; w++) {
+            size_t off = span ? (size_t)(gpu_train_rng_next(&rng) % (uint64_t)span) : 0u;
+            memcpy(windows + w * win_stride, train_data + off, win_stride);
+        }
         double lr = gpu_train_lr(tcfg, s);
         WuBuGpuModelStepResult res;
-        int src = wubu_gpu_trainer_step(tr, train_data + off, T, lr,
-                                        tcfg->grad_clip, &ac, &res);
+        int src = wubu_gpu_trainer_step_batch(tr, windows, n_windows, T, lr,
+                                              tcfg->grad_clip, &ac, &res);
         if (src != 0) {
             fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device step failed (rc=%d) at step %d\n",
                     src, s);
@@ -174,8 +251,9 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         last_gnorm = res.grad_norm;
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;
-        run_tokens += T;
+        run_tokens += n_windows * T;
     }
+    free(windows);
 
     if (rc == 0 && wubu_gpu_trainer_sync(tr, m) != 0) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device->host parameter sync failed\n");
@@ -215,6 +293,9 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
                           const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats)
 {
     if (!m || !stream_in || !tcfg) return -1;
+    size_t n_windows = 0u;
+    int cfg_rc = gpu_train_validate_config(m, tcfg, &n_windows);
+    if (cfg_rc != 0) return cfg_rc;
     const char *why = NULL;
     if (!wubu_gpu_trainer_supported(m, &why)) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: cannot train on device: %s\n",
@@ -223,24 +304,29 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     }
     const size_t T = (size_t)m->cfg.ctx_len;
     if (T < 2u) return -1;
+    const size_t win_stride = T + 1u;
+    if (n_windows > SIZE_MAX / win_stride) return -1;
     size_t min_ring = T * 4u + 1024u;
     if (ring_bytes < min_ring) ring_bytes = min_ring;
     uint8_t *ring = (uint8_t *)malloc(ring_bytes);
-    if (!ring) return -1;
+    uint8_t *windows = (uint8_t *)malloc(n_windows * win_stride);
+    if (!ring || !windows) { free(ring); free(windows); return -1; }
     size_t fill = fread(ring, 1, ring_bytes, stream_in);
-    if (fill < T + 1u) {
+    if (fill < win_stride) {
         free(ring);
+        free(windows);
         return -1;
     }
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
-    if (!m->opt_m || !m->opt_v) { free(ring); return -1; }
+    if (!m->opt_m || !m->opt_v) { free(ring); free(windows); return -1; }
 
     int create_rc = 0;
     WuBuGpuTrainer *tr = wubu_gpu_trainer_create(m, &create_rc);
     if (!tr) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer create failed (%d)\n", create_rc);
         free(ring);
+        free(windows);
         return create_rc ? create_rc : -1;
     }
 
@@ -248,21 +334,43 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
     uint64_t run_steps = 0, run_tokens = 0;
     uint64_t stream_bytes = (uint64_t)fill;
+    size_t write_pos = fill % ring_bytes;
+    bool eof_hit = (feof(stream_in) != 0);
     double last_loss = 0.0, last_gnorm = 0.0, max_bn2 = 0.0;
-    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
-    uint8_t *tokens = (uint8_t *)malloc(T + 1u);
-    if (!tokens) { wubu_gpu_trainer_destroy(tr); free(ring); return -1; }
 
     for (int s = 0; s < steps; s++) {
         if (tcfg->max_seconds > 0.0 && (gpu_train_now_sec() - t0) >= tcfg->max_seconds) break;
-        size_t span = fill - (T + 1u);
-        size_t off = span ? (size_t)(gpu_train_rng_next(&rng) % (uint64_t)span) : 0u;
-        memcpy(tokens, ring + off, T + 1u);
+        if (s > 0 && !eof_hit) {
+            size_t pull = n_windows * T;
+            if (pull > ring_bytes) pull = ring_bytes;
+            size_t got_total = 0u;
+            while (got_total < pull) {
+                size_t chunk = ring_bytes - write_pos;
+                if (chunk > pull - got_total) chunk = pull - got_total;
+                size_t n = fread(ring + write_pos, 1, chunk, stream_in);
+                if (n == 0u) { eof_hit = true; break; }
+                write_pos = (write_pos + n) % ring_bytes;
+                if (fill < ring_bytes) {
+                    fill += n;
+                    if (fill > ring_bytes) fill = ring_bytes;
+                }
+                got_total += n;
+                stream_bytes += (uint64_t)n;
+            }
+        }
+        size_t span = fill - win_stride;
+        for (size_t w = 0u; w < n_windows; w++) {
+            size_t off = span ? (size_t)(gpu_train_rng_next(&rng) % (uint64_t)span) : 0u;
+            gpu_train_ring_copy(windows + w * win_stride, ring, ring_bytes,
+                                off, win_stride);
+        }
         double lr = gpu_train_lr(tcfg, s);
         WuBuGpuModelStepResult res;
-        int src = wubu_gpu_trainer_step(tr, tokens, T, lr, tcfg->grad_clip, &ac, &res);
+        int src = wubu_gpu_trainer_step_batch(tr, windows, n_windows, T, lr,
+                                              tcfg->grad_clip, &ac, &res);
         if (src != 0) {
             fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device step failed (rc=%d) at step %d\n",
                     src, s);
@@ -273,9 +381,9 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         last_gnorm = res.grad_norm;
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;
-        run_tokens += T;
+        run_tokens += n_windows * T;
     }
-    free(tokens);
+    free(windows);
 
     if (rc == 0 && wubu_gpu_trainer_sync(tr, m) != 0) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device->host parameter sync failed\n");

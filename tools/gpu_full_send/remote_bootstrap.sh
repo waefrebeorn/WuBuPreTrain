@@ -99,8 +99,13 @@ if [ "$GPU_REQUESTED" = "cuda" ]; then
     exit 1
   fi
   BACKEND="cuda"
-elif command -v hipcc >/dev/null 2>&1 && [ "${WUBU_GPU_BACKEND:-auto}" != "cpu" ]; then
-  BACKEND="rocm"
+elif [ "$GPU_REQUESTED" = "rocm" ] || [ "$GPU_REQUESTED" = "hip" ]; then
+  if ! command -v hipcc >/dev/null 2>&1; then
+    echo "[bootstrap] ERROR: WUBU_GPU_BACKEND=$GPU_REQUESTED requested but hipcc is not present" >&2
+    exit 1
+  fi
+  echo "[bootstrap] ERROR: WUBU_GPU_BACKEND=$GPU_REQUESTED requested but this tree has no ROCm device trainer" >&2
+  exit 1
 elif [ "$GPU_NVIDIA" = "1" ] && command -v nvcc >/dev/null 2>&1; then
   BACKEND="cuda"
 fi
