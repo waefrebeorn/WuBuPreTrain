@@ -111,3 +111,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l161_usable_design: GOAL G7 | OUTCOME infra | METRIC usable_targets_measured 0 -> 12 (6 pass, 6 fail, 28 unmeasured; 40 targets defined) (worker-reported)
 - swarm_l159_audit_S_1798628175: GOAL G5 | OUTCOME win | METRIC gate_S_unrelated_confirmed_weaknesses 3 -> 0 (worker-reported)
 - swarm_l152_hermes_8218218916_fix: GOAL G4 | OUTCOME win | METRIC optimizer_handoff_test_failures 20 -> 0 (worker-reported)
+- swarm_l146_audit_F2_1798628129: GOAL G5 | OUTCOME win | METRIC gate_F2_san_test_failures 2 -> 0 (worker-reported)
