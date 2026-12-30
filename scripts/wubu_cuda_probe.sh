@@ -10,6 +10,9 @@
 #   3. the CUDA loss / parameters match the CPU trainer
 #   4. a CUDA-written checkpoint reloads on the CPU path
 #   5. CUDA training beats CPU tokens/s
+#   6. a small model with the live checkpoint feature set (Muon + GeGLU +
+#      top-k FFN + logit softcap + z-loss + ball attention window + DeltaNet-2
+#      memory) trains on device and matches a CPU reference step
 #
 # Exits 0 and prints CUDA_PROBE PASS only if every gate holds; otherwise prints
 # CUDA_PROBE FAIL and exits non-zero.
@@ -162,6 +165,14 @@ if [ "$probe_rc" -ne 0 ]; then
 fi
 if ! tail -n 1 "$WORK/probe.log" | grep -q '^CUDA_PROBE PASS$'; then
   fail "model probe did not report CUDA_PROBE PASS"
+fi
+
+# --- 3. Live-checkpoint feature training must have run on device ------------
+if ! grep -q '^\[cuda-probe\] live-features ' "$WORK/probe.log"; then
+  fail "live-feature (Muon/GeGLU/top-k/attention/delta) probe did not run"
+fi
+if ! grep -q '^\[cuda-probe\] live-features .*on_device=yes' "$WORK/probe.log"; then
+  fail "live-feature training did not run on device"
 fi
 
 echo "CUDA_PROBE PASS"

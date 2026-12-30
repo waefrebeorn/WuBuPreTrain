@@ -331,5 +331,25 @@ class HiveNodeTest(unittest.TestCase):
         self.assertFalse((self.hub / "peers" / "tester" / "manifest.json").exists())
 
 
+class HubRepoConfigTest(unittest.TestCase):
+    def test_default_hub_repo_from_config_and_env_override(self) -> None:
+        configured = (REPO_ROOT / "config" / "hive_hub_repo").read_text(
+            encoding="utf-8").strip()
+        saved = os.environ.pop("WUBU_HF_REPO", None)
+        try:
+            self.assertEqual(hive.default_hub_repo(), configured)
+            self.assertEqual(
+                hive.build_arg_parser().parse_args(["--node", "t"]).repo, configured)
+            os.environ["WUBU_HF_REPO"] = "owner/override"
+            self.assertEqual(hive.default_hub_repo(), "owner/override")
+            self.assertEqual(
+                hive.build_arg_parser().parse_args(["--node", "t"]).repo,
+                "owner/override")
+        finally:
+            os.environ.pop("WUBU_HF_REPO", None)
+            if saved is not None:
+                os.environ["WUBU_HF_REPO"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()
