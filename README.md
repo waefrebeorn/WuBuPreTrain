@@ -547,3 +547,5 @@ Verification: `make -j4 all && make -j4 fast`, `./scripts/check_all_headers.sh -
 `WUBU_LIVE_SAN=1 ./scripts/wubu_live_wiring_test.sh ./wubu_fast` (ASan+UBSan+LSan CLI pass).
 
 Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, backup fork [`waefrebeorn/pixel-ref`](https://github.com/waefrebeorn/pixel-ref)).
+
+- 2026-12-30: folded into main: merge/train-auto-3, feat/phase4-l3-wizard-native-train, feat/phase5-l3-redteam-convergence-audit, merge/phase3-l6, feat/swarm-l79-wubu-nemo-opt, feat/swarm-l81-wubu-os-truncate, feat/swarm-l73-wubu-ball-ssm, feat/swarm-l82-wubu-os-trusted-clock, backup/swarm-control, feat/swarm-l70-wubu-os-resume, feat/swarm-l62-wubu-os-path-revalidate, feat/swarm-l61-main, feat/swarm-l64-wubu-os-versioned-memory, feat/swarm-l66-wubu-omni-world, feat/swarm-l63-wubu-os-unlink.
