@@ -448,7 +448,7 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         "D21", "rollback_leak",
         "A rejected scale morphism could fail to restore every tensor, optimizer "
         "moment and curvature, or leak memory.",
-        "src/wubu_physics_scale.c",
+        "src/wubu_physics_scale_decide.c",
         {
             "rollback_path_present": rb_ok,
             "rollback_restores_optimizer": ps["rollback_restores_optimizer"],
