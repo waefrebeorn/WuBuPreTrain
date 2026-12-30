@@ -63,7 +63,7 @@ Design:
 4. Prefer teacher-prefix scaffolding early, then speculative self-reuse; reuse rollout metadata.
 5. Anti-hacking gates: hidden tests, KL early stop, group degeneracy guard.
 
-Gate: verifier accuracy on held-out tasks, reward hacking probes, KL to reference, rollout token cost.
+Gate: verifier accuracy on held-out tasks with Wilson 95% CIs, reward hacking probes, KL to reference, rollout token cost; token- and compute-matched non-teacher controls over at least 3 seeds with teacher train+inference cost counted separately, per-domain BPC, and efficiency (`params`, resident bytes, disk footprint, energy/token, latency/token); the gate fails on unmatched budgets.
 
 ## Arm 5 — capacity growth through sparse MoE and upcycling, not only dense scaling
 

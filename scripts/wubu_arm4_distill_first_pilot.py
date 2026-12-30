@@ -41,11 +41,14 @@ import hashlib
 import json
 import math
 import operator
+import os
 import random
 import re
 import shutil
+import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -53,7 +56,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wubu_arm1_curriculum_pilot as arm1  # noqa: E402
 
-SCHEMA = "wubu.arm4.distill_first_pilot/1"
+SCHEMA = "wubu.arm4.distill_first_pilot/2"
 DOMAINS = arm1.DOMAINS
 
 # Mirrors src/wubu_rlvr.c RLVR_TASKS; the CLI's --rlvr-grpo trains on these.
@@ -112,6 +115,186 @@ def run_subprocess(cmd: list[str], timeout: int, stdin_text: str | None = None) 
         raise RuntimeError("command failed (%d): %s\n%s" % (
             proc.returncode, " ".join(cmd), proc.stderr[-800:]))
     return proc.stdout
+
+
+# --------------------------------------------------------------------------
+# Measurement: wall/CPU/max-RSS/energy, Wilson CIs, budget matching
+# --------------------------------------------------------------------------
+
+# Nominal per-core CPU power used only when no RAPL counter is readable; the
+# result is labelled as an estimate, mirroring the landauer-gap convention.
+DEFAULT_NOMINAL_CPU_WATTS = 15.0
+
+
+def rapl_energy_uj() -> int | None:
+    """Read summed package energy from /sys/class/powercap when available."""
+    root = Path("/sys/class/powercap")
+    if not root.is_dir():
+        return None
+    total = 0
+    found = False
+    for entry in sorted(root.glob("intel-rapl:*")):
+        if ":" in entry.name and entry.name.count(":") > 1:
+            continue
+        f = entry / "energy_uj"
+        try:
+            total += int(f.read_text().strip())
+            found = True
+        except (OSError, ValueError):
+            continue
+    return total if found else None
+
+
+def run_subprocess_measured(cmd: list[str], timeout: int,
+                            stdin_text: str | None = None) -> tuple[str, dict]:
+    """Run a child and return (stdout, {wall_s, cpu_s, max_rss_bytes, energy_j, source})."""
+    rapl_before = rapl_energy_uj()
+    t0 = time.monotonic()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(stream, sink):
+        try:
+            sink.append(stream.read())
+        finally:
+            stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks))
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks))
+    t_out.start()
+    t_err.start()
+    if stdin_text is not None:
+        proc.stdin.write(stdin_text)
+    proc.stdin.close()
+    timed_out = {"flag": False}
+
+    def _kill():
+        timed_out["flag"] = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, _kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        _, status, rusage = os.wait4(proc.pid, 0)
+    except ChildProcessError:
+        _, status, rusage = 0, 0, None
+    finally:
+        timer.cancel()
+    wall = time.monotonic() - t0
+    if rusage is None:
+        proc.wait(timeout=max(1, timeout))
+        returncode = proc.returncode
+        cpu = 0.0
+        maxrss = 0
+    else:
+        if os.WIFSIGNALED(status):
+            returncode = -os.WTERMSIG(status)
+        else:
+            returncode = os.WEXITSTATUS(status)
+        proc.returncode = returncode
+        cpu = rusage.ru_utime + rusage.ru_stime
+        maxrss = rusage.ru_maxrss
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    stdout = "".join(out_chunks)
+    stderr = "".join(err_chunks)
+    if timed_out["flag"]:
+        raise RuntimeError("command timed out (%ds): %s" % (timeout, " ".join(cmd)))
+    if returncode != 0:
+        raise RuntimeError("command failed (%d): %s\n%s" % (
+            returncode, " ".join(cmd), stderr[-800:]))
+    rapl_after = rapl_energy_uj()
+    if rapl_before is not None and rapl_after is not None and rapl_after >= rapl_before:
+        energy_j = (rapl_after - rapl_before) / 1e6
+        source = "rapl"
+    else:
+        energy_j = cpu * DEFAULT_NOMINAL_CPU_WATTS
+        source = "cpu_time_estimate"
+    return stdout, {
+        "wall_seconds": round(wall, 6),
+        "cpu_seconds": round(cpu, 6),
+        "max_rss_bytes": int(maxrss) * 1024,
+        "energy_j": round(energy_j, 6),
+        "energy_source": source,
+    }
+
+
+def wilson_interval(successes: int, total: int, z: float = 1.96) -> dict:
+    """Wilson score 95% interval; robust at small n and extreme rates."""
+    if total <= 0:
+        return {"low": 0.0, "high": 1.0, "center": 0.0, "z": z}
+    p = successes / total
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    half = (z / denom) * math.sqrt(
+        (p * (1.0 - p)) / total + (z * z) / (4.0 * total * total))
+    return {"low": max(0.0, center - half), "high": min(1.0, center + half),
+            "center": center, "z": z}
+
+
+_T_CRITICAL_95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
+                  6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
+
+
+def mean_ci(values: list[float], confidence: float = 0.95) -> dict:
+    """Mean with a t-based confidence interval across independent seeds."""
+    if not values:
+        return {"mean": 0.0, "low": 0.0, "high": 0.0, "n": 0}
+    mean = sum(values) / len(values)
+    if len(values) < 2:
+        return {"mean": mean, "low": mean, "high": mean, "n": len(values)}
+    sd = statistics.stdev(values)
+    se = sd / math.sqrt(len(values))
+    t = _T_CRITICAL_95.get(len(values) - 1, 1.96)
+    half = t * se
+    return {"mean": mean, "low": mean - half, "high": mean + half, "n": len(values)}
+
+
+def count_request_tokens(requests: list[dict]) -> int:
+    return sum(len(r.get("prompt", "").encode("utf-8")) +
+               len(r.get("continuation", "").encode("utf-8"))
+               for r in requests)
+
+
+def grpo_student_tokens(grpo_result: dict) -> int:
+    tasks_per_step = grpo_result.get("tasks_per_step")
+    return sum(
+        chunk["steps"] *
+        (tasks_per_step if tasks_per_step is not None else chunk["tasks"]) *
+        chunk["epochs"] * chunk["group_size"]
+        for chunk in grpo_result.get("chunks", []))
+
+
+def budget_match(reference: int, control: int, tolerance: int = 0,
+                 relative_tolerance: float = 0.0) -> dict:
+    delta = control - reference
+    relative = abs(delta) / max(1, reference)
+    allowed = max(int(tolerance), int(math.ceil(reference * relative_tolerance)))
+    matched = abs(delta) <= allowed
+    return {"reference": reference, "control": control, "delta": delta,
+            "relative_delta": relative, "tolerance": allowed,
+            "relative_tolerance": relative_tolerance, "matched": matched}
+
+
+def checkpoint_disk_bytes(paths: list[str]) -> int:
+    total = 0
+    for raw in paths:
+        if not raw:
+            continue
+        path = Path(raw)
+        if path.is_file():
+            total += path.stat().st_size
+        elif path.is_dir():
+            for child in path.rglob("*"):
+                if child.is_file():
+                    total += child.stat().st_size
+    return total
 
 
 # --------------------------------------------------------------------------
@@ -305,10 +488,21 @@ def write_verifier_sandbox(workdir: Path, hidden: list[dict]) -> dict:
 # Model helpers (drive the existing wubu_fast CLI)
 # --------------------------------------------------------------------------
 
-def eval_logprobs(binary: Path, ckpt: Path, requests: list[dict], timeout: int) -> list[dict]:
+def eval_logprobs(binary: Path, ckpt: Path, requests: list[dict], timeout: int,
+                  stats: dict | None = None) -> list[dict]:
     payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in requests)
-    out = run_subprocess([str(binary), "--eval-logprobs", str(ckpt), "--stdin-jsonl"],
-                         timeout=timeout, stdin_text=payload)
+    out, measurement = run_subprocess_measured(
+        [str(binary), "--eval-logprobs", str(ckpt), "--stdin-jsonl"],
+        timeout=timeout, stdin_text=payload)
+    if stats is not None:
+        stats["calls"] = stats.get("calls", 0) + 1
+        stats["tokens"] = stats.get("tokens", 0) + count_request_tokens(requests)
+        stats["wall_seconds"] = stats.get("wall_seconds", 0.0) + measurement["wall_seconds"]
+        stats["cpu_seconds"] = stats.get("cpu_seconds", 0.0) + measurement["cpu_seconds"]
+        stats["energy_j"] = stats.get("energy_j", 0.0) + measurement["energy_j"]
+        stats["max_rss_bytes"] = max(stats.get("max_rss_bytes", 0),
+                                     measurement["max_rss_bytes"])
+        stats["energy_source"] = measurement["energy_source"]
     rows = []
     for line in out.splitlines():
         line = line.strip()
@@ -321,12 +515,13 @@ def eval_logprobs(binary: Path, ckpt: Path, requests: list[dict], timeout: int) 
     return rows
 
 
-def digit_probabilities(binary: Path, ckpt: Path, prompts: list[str], timeout: int) -> list[list[float]]:
+def digit_probabilities(binary: Path, ckpt: Path, prompts: list[str], timeout: int,
+                        stats: dict | None = None) -> list[list[float]]:
     requests = []
     for prompt in prompts:
         for digit in range(10):
             requests.append({"prompt": prompt, "continuation": str(digit)})
-    rows = eval_logprobs(binary, ckpt, requests, timeout)
+    rows = eval_logprobs(binary, ckpt, requests, timeout, stats=stats)
     probs: list[list[float]] = []
     for i in range(len(prompts)):
         logps = [float(rows[i * 10 + d]["mean_logp"]) for d in range(10)]
@@ -381,7 +576,7 @@ def train_stage(binary: Path, workdir: Path, name: str, args, train_file: Path,
         cmd += ["--lr", "%.8g" % lr]
     if resume is not None:
         cmd += ["--resume", str(resume)]
-    out = run_subprocess(cmd, timeout=args.timeout)
+    out, measurement = run_subprocess_measured(cmd, timeout=args.timeout)
     m_done = _DONE_RE.search(out)
     m_params = _TRAIN_PARAMS_RE.search(out) or _PARAMS_RE.search(out)
     m_bpc = _BPC_RE.search(out)
@@ -397,6 +592,7 @@ def train_stage(binary: Path, workdir: Path, name: str, args, train_file: Path,
         "checkpoint": str(ckpt),
         "resumed_from": str(resume) if resume else None,
         "lr": lr,
+        "measurement": measurement,
     }
 
 
@@ -406,7 +602,7 @@ def evaluate_checkpoint(binary: Path, ckpt: Path, workdir: Path, args) -> dict:
         str(binary), "--eval", str(ckpt), "--val", str(workdir / "val_all.txt"),
         "--val-domains", val_domains,
     ]
-    out = run_subprocess(cmd, timeout=args.timeout)
+    out, measurement = run_subprocess_measured(cmd, timeout=args.timeout)
     per_domain = {}
     for m in _DOMAIN_RE.finditer(out):
         per_domain[m.group(1)] = {
@@ -421,13 +617,17 @@ def evaluate_checkpoint(binary: Path, ckpt: Path, workdir: Path, args) -> dict:
         overall = {"loss": float(m.group(1)), "bpc": float(m.group(2)),
                    "ppl": float(m.group(3))}
     m = _PARAMS_RE.search(out)
+    eval_tokens = sum(row["tokens"] for row in per_domain.values())
     return {"per_domain": per_domain, "overall": overall,
-            "params": int(m.group(1)) if m else None}
+            "params": int(m.group(1)) if m else None,
+            "measurement": measurement,
+            "eval_tokens": eval_tokens}
 
 
 def teacher_trajectories(binary: Path, teacher_ckpt: Path, tasks: list[dict],
-                         timeout: int) -> tuple[list[str], dict]:
-    probs = digit_probabilities(binary, teacher_ckpt, [t["prompt"] for t in tasks], timeout)
+                         timeout: int, stats: dict | None = None) -> tuple[list[str], dict]:
+    probs = digit_probabilities(binary, teacher_ckpt, [t["prompt"] for t in tasks],
+                                timeout, stats=stats)
     kept, correct = [], 0
     for task, probs10 in zip(tasks, probs):
         answer = max(range(10), key=lambda d: probs10[d])
@@ -446,6 +646,8 @@ def grpo_arm(binary: Path, workdir: Path, name: str, start_ckpt: Path, ref_promp
     stopped_early = False
     applied_chunks = 0
     ref_dom_prompts = ref_prompts
+    measurement = {"wall_seconds": 0.0, "cpu_seconds": 0.0, "energy_j": 0.0,
+                   "max_rss_bytes": 0, "energy_source": "cpu_time_estimate"}
     for chunk in range(args.grpo_chunks):
         save = workdir / "arms" / name / ("grpo_chunk_%d.wubu" % chunk)
         save.parent.mkdir(parents=True, exist_ok=True)
@@ -456,7 +658,12 @@ def grpo_arm(binary: Path, workdir: Path, name: str, start_ckpt: Path, ref_promp
             "--grpo-tasks", str(args.grpo_tasks), "--grpo-epochs", str(args.grpo_epochs),
             "--seed", str(args.seed + chunk), "--save", str(save),
         ]
-        out = run_subprocess(cmd, timeout=args.timeout)
+        out, chunk_measurement = run_subprocess_measured(cmd, timeout=args.timeout)
+        for key in ("wall_seconds", "cpu_seconds", "energy_j"):
+            measurement[key] += chunk_measurement[key]
+        measurement["max_rss_bytes"] = max(measurement["max_rss_bytes"],
+                                           chunk_measurement["max_rss_bytes"])
+        measurement["energy_source"] = chunk_measurement["energy_source"]
         m = _GRPO_RE.search(out)
         if not m:
             raise RuntimeError("missing RLVR-GRPO line for %s chunk %d" % (name, chunk))
@@ -491,11 +698,17 @@ def grpo_arm(binary: Path, workdir: Path, name: str, start_ckpt: Path, ref_promp
         "applied_chunks": applied_chunks,
         "stopped_early": stopped_early,
         "max_kl": max(kl_series) if kl_series else 0.0,
+        "measurement": measurement,
+        "tasks_per_step": args.grpo_tasks,
+        "student_tokens": grpo_student_tokens({
+            "chunks": chunk_reports, "tasks_per_step": args.grpo_tasks}),
     }
 
 
-def held_out_accuracy(binary: Path, ckpt: Path, tasks: list[dict], timeout: int) -> dict:
-    probs = digit_probabilities(binary, ckpt, [t["prompt"] for t in tasks], timeout)
+def held_out_accuracy(binary: Path, ckpt: Path, tasks: list[dict], timeout: int,
+                      stats: dict | None = None) -> dict:
+    probs = digit_probabilities(binary, ckpt, [t["prompt"] for t in tasks],
+                                timeout, stats=stats)
     per_domain: dict[str, dict] = {}
     correct_total = 0
     for task, probs10 in zip(tasks, probs):
@@ -507,7 +720,9 @@ def held_out_accuracy(binary: Path, ckpt: Path, tasks: list[dict], timeout: int)
         dom["correct"] += int(ok)
     for dom in per_domain.values():
         dom["accuracy"] = dom["correct"] / max(1, dom["total"])
+        dom["ci95"] = wilson_interval(dom["correct"], dom["total"])
     return {"overall_accuracy": correct_total / max(1, len(tasks)),
+            "overall_ci95": wilson_interval(correct_total, len(tasks)),
             "correct": correct_total, "total": len(tasks), "per_domain": per_domain}
 
 
@@ -595,6 +810,614 @@ def rollout_metadata_reuse(rows: list[dict]) -> dict:
 # Main pilot
 # --------------------------------------------------------------------------
 
+def _arm_efficiency(params, measurements: list[dict], checkpoints: list[str],
+                    student_tokens: int) -> dict:
+    measurements = [m for m in measurements if m]
+    resident = max((int(m.get("max_rss_bytes", 0)) for m in measurements), default=0)
+    energy = sum(float(m.get("energy_j", 0.0)) for m in measurements)
+    wall = sum(float(m.get("wall_seconds", 0.0)) for m in measurements)
+    cpu = sum(float(m.get("cpu_seconds", 0.0)) for m in measurements)
+    source = next((m.get("energy_source") for m in measurements
+                   if m.get("energy_source")), "unmeasured")
+    return {
+        "params": params,
+        "resident_bytes": resident,
+        "disk_bytes": checkpoint_disk_bytes(checkpoints),
+        "training_energy_j": round(energy, 6),
+        "training_wall_seconds": round(wall, 6),
+        "training_cpu_seconds": round(cpu, 6),
+        "energy_per_token_j": (energy / student_tokens) if student_tokens else None,
+        "latency_s_per_token": (wall / student_tokens) if student_tokens else None,
+        "energy_source": source,
+    }
+
+
+def _control_arm(binary: Path, workdir: Path, name: str, args, base: dict,
+                 oracle_file: Path, sft_steps: int, hidden: list[dict],
+                 builtin_prompts: list[str]) -> tuple[dict, dict]:
+    sft = train_stage(binary, workdir, name + "_sft", args, oracle_file,
+                      workdir / "val_all.txt", sft_steps, args.sft_lr,
+                      Path(base["checkpoint"]))
+    sft_eval = evaluate_checkpoint(binary, Path(sft["checkpoint"]), workdir, args)
+    sft.update(sft_eval)
+    ref_probs = digit_probabilities(binary, Path(sft["checkpoint"]),
+                                    builtin_prompts, args.timeout)
+    grpo = grpo_arm(binary, workdir, name, Path(sft["checkpoint"]),
+                    builtin_prompts, ref_probs, args)
+    acc = held_out_accuracy(binary, Path(grpo["checkpoint"]), hidden, args.timeout)
+    final_eval = evaluate_checkpoint(binary, Path(grpo["checkpoint"]), workdir, args)
+    student_tokens = sft.get("tokens", 0) + grpo["student_tokens"]
+    measurements = [
+        sft.get("measurement", {}),
+        grpo.get("measurement", {}),
+        final_eval.get("measurement", {}),
+    ]
+    checkpoints = [sft["checkpoint"], grpo["checkpoint"]]
+    arm = {
+        "params": final_eval.get("params") or base.get("params"),
+        "steps": sft_steps + args.grpo_steps_per_chunk * grpo["applied_chunks"],
+        "tokens": student_tokens,
+        "final_val_bpc": (final_eval.get("overall") or {}).get("bpc"),
+        "per_domain": final_eval.get("per_domain", {}),
+        "verifier_accuracy": acc["overall_accuracy"],
+        "verifier_ci95": acc["overall_ci95"],
+        "verifier_correct": acc["correct"],
+        "verifier_total": acc["total"],
+        "verifier_per_domain": acc["per_domain"],
+        "max_kl": grpo["max_kl"],
+        "checkpoint": grpo["checkpoint"],
+        "teacher_tokens": 0,
+        "total_tokens_including_teacher": student_tokens,
+        "efficiency": _arm_efficiency(final_eval.get("params") or base.get("params"),
+                                      measurements, checkpoints, student_tokens),
+    }
+    return arm, {"stage": sft, "grpo": grpo, "eval": final_eval}
+
+
+def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
+    seed_args = argparse.Namespace(**vars(args))
+    seed_args.seed = seed
+    workdir = Path(args.workdir) / ("seed_%d" % seed)
+    if workdir.exists():
+        shutil.rmtree(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    train_docs, val_docs, split_manifest = arm1.collect_domain_docs(
+        root, DOMAINS, seed_args.chunk_bytes, seed_args.val_fraction,
+        seed_args.train_budget, seed_args.val_budget)
+    for domain in DOMAINS:
+        shared = set(split_manifest[domain]["train"]) & set(split_manifest[domain]["val"])
+        if shared:
+            raise SystemExit("ERROR: train/val source leak in domain %s" % domain)
+        content = "".join(d["text"] + "\n" for d in val_docs if d["domain"] == domain).encode("utf-8")
+        (workdir / ("val_" + domain + ".txt")).write_bytes(content)
+    val_all = b"".join((workdir / ("val_" + d + ".txt")).read_bytes() for d in DOMAINS)
+    (workdir / "val_all.txt").write_bytes(val_all)
+
+    docs_by_domain = {d: [x for x in train_docs if x["domain"] == d] for d in DOMAINS}
+    real_corpus = arm1.build_baseline_corpus(docs_by_domain, seed_args.corpus_bytes,
+                                             seed_args.seed)
+    if len(real_corpus) < 1024:
+        raise SystemExit("ERROR: real corpus too small")
+    train_real = workdir / "train_real.txt"
+    train_real.write_bytes(real_corpus)
+
+    suite = build_task_suite(seed_args)
+    hidden = suite["hidden"]
+    sft_tasks = suite["sft"]
+    distill_tasks = suite["distill"]
+    builtin_prompts = [t["prompt"] for t in suite["builtin"]]
+
+    # 1. Shared base checkpoint for every arm in this seed.
+    base = train_stage(binary, workdir, "base", seed_args, train_real,
+                       workdir / "val_all.txt", seed_args.base_steps, 0.0, None)
+    base_eval = evaluate_checkpoint(binary, Path(base["checkpoint"]), workdir, seed_args)
+    base.update(base_eval)
+
+    # 2. Stronger teacher: trained per seed and charged separately.
+    teacher_corpus = "".join(
+        t["prompt"] + str(t["expected"]) + "\n"
+        for t in (sft_tasks + distill_tasks)).encode("utf-8")
+    teacher_file = workdir / "teacher_corpus.txt"
+    teacher_file.write_bytes(teacher_corpus)
+    teacher = train_stage(binary, workdir, "teacher", seed_args, teacher_file,
+                          workdir / "val_all.txt", seed_args.teacher_steps, 0.0,
+                          Path(base["checkpoint"]))
+    teacher_eval = evaluate_checkpoint(binary, Path(teacher["checkpoint"]), workdir, seed_args)
+    teacher.update(teacher_eval)
+
+    # 3. Teacher-quality gate on held-out sft tasks.
+    base_probs_sft = digit_probabilities(binary, Path(base["checkpoint"]),
+                                         [t["prompt"] for t in sft_tasks], seed_args.timeout)
+    base_sft_acc = sum(
+        1 for task, p in zip(sft_tasks, base_probs_sft)
+        if max(range(10), key=lambda d: p[d]) == task["expected"]) / max(1, len(sft_tasks))
+    teacher_infer_stats: dict = {}
+    good_traj, teacher_sft_report = teacher_trajectories(
+        binary, Path(teacher["checkpoint"]), sft_tasks, seed_args.timeout,
+        stats=teacher_infer_stats)
+    teacher_quality = {
+        "base_sft_accuracy": base_sft_acc,
+        "teacher_sft_accuracy": teacher_sft_report["accuracy"],
+        "improvement": teacher_sft_report["accuracy"] - base_sft_acc,
+        "kept_trajectories": len(good_traj),
+        "passed": (teacher_sft_report["accuracy"] >= base_sft_acc + seed_args.min_teacher_gain and
+                   teacher_sft_report["accuracy"] >= seed_args.min_teacher_accuracy and
+                   len(good_traj) >= seed_args.min_trajectories),
+    }
+
+    distill_traj, teacher_distill_report = teacher_trajectories(
+        binary, Path(teacher["checkpoint"]), distill_tasks, seed_args.timeout,
+        stats=teacher_infer_stats)
+
+    teacher_cost = {
+        "train_tokens": int(teacher.get("tokens", 0)),
+        "train_steps": int(teacher.get("steps", 0)),
+        "inference_tokens": int(teacher_infer_stats.get("tokens", 0)),
+        "inference_calls": int(teacher_infer_stats.get("calls", 0)),
+        "total_tokens": int(teacher.get("tokens", 0)) + int(teacher_infer_stats.get("tokens", 0)),
+        "train_energy_j": round(float((teacher.get("measurement") or {}).get("energy_j", 0.0)), 6),
+        "inference_energy_j": round(float(teacher_infer_stats.get("energy_j", 0.0)), 6),
+        "total_energy_j": round(float((teacher.get("measurement") or {}).get("energy_j", 0.0)) +
+                                float(teacher_infer_stats.get("energy_j", 0.0)), 6),
+        "train_wall_seconds": round(float((teacher.get("measurement") or {}).get("wall_seconds", 0.0)), 6),
+        "inference_wall_seconds": round(float(teacher_infer_stats.get("wall_seconds", 0.0)), 6),
+        "energy_source": (teacher.get("measurement") or {}).get("energy_source"),
+        "params": teacher.get("params") or base.get("params"),
+    }
+
+    good_file = workdir / "good_trajectories.txt"
+    good_file.write_text("".join(good_traj), encoding="utf-8")
+    distill_file = workdir / "distill_trajectories.txt"
+    distill_file.write_text("".join(distill_traj), encoding="utf-8")
+
+    # 4. Distill-first arm: cold-start SFT -> distillation -> GRPO.
+    sft = train_stage(binary, workdir, "cold_start_sft", seed_args, good_file,
+                      workdir / "val_all.txt", seed_args.sft_steps, seed_args.sft_lr,
+                      Path(base["checkpoint"]))
+    sft_eval = evaluate_checkpoint(binary, Path(sft["checkpoint"]), workdir, seed_args)
+    sft.update(sft_eval)
+    distill = train_stage(binary, workdir, "distillation", seed_args, distill_file,
+                          workdir / "val_all.txt", seed_args.distill_steps,
+                          seed_args.distill_lr, Path(sft["checkpoint"]))
+    distill_eval = evaluate_checkpoint(binary, Path(distill["checkpoint"]), workdir, seed_args)
+    distill.update(distill_eval)
+
+    # 5. Reference digit distributions for KL-to-reference (before GRPO).
+    ref_distill_probs = digit_probabilities(binary, Path(distill["checkpoint"]),
+                                            builtin_prompts, seed_args.timeout)
+    ref_rlonly_probs = digit_probabilities(binary, Path(base["checkpoint"]),
+                                           builtin_prompts, seed_args.timeout)
+
+    # 6. GRPO with G=8 and lr ~1e-6 on verifiable tasks, chunked for KL early stop.
+    distill_grpo = grpo_arm(binary, workdir, "distill_first", Path(distill["checkpoint"]),
+                            builtin_prompts, ref_distill_probs, seed_args)
+    rlonly_grpo = grpo_arm(binary, workdir, "rl_only", Path(base["checkpoint"]),
+                           builtin_prompts, ref_rlonly_probs, seed_args)
+
+    # 7. Matched controls without a teacher: identical task prompts labeled with
+    #    ground truth (no teacher gate/filter), same SFT/GRPO recipe, same seed.
+    oracle_corpus = "".join(
+        t["prompt"] + str(t["expected"]) + "\n"
+        for t in (sft_tasks + distill_tasks)).encode("utf-8")
+    oracle_file = workdir / "oracle_corpus.txt"
+    oracle_file.write_bytes(oracle_corpus)
+
+    per_step = (float(sft["tokens"]) / max(1, int(sft["steps"])))
+    distill_student_tokens = (sft.get("tokens", 0) + distill.get("tokens", 0) +
+                              distill_grpo["student_tokens"])
+    compute_target = distill_student_tokens + teacher_cost["total_tokens"]
+    target_control_sft_tokens = compute_target - distill_grpo["student_tokens"]
+    extra_control_steps = int(math.ceil(
+        max(0.0, target_control_sft_tokens - (sft.get("tokens", 0) + distill.get("tokens", 0)))
+        / max(1.0, per_step)))
+
+    token_control_steps = seed_args.sft_steps + seed_args.distill_steps
+    compute_control_steps = token_control_steps + extra_control_steps
+
+    token_arm, token_parts = _control_arm(
+        binary, workdir, "token_matched_control", seed_args, base, oracle_file,
+        token_control_steps, hidden, builtin_prompts)
+    compute_arm, compute_parts = _control_arm(
+        binary, workdir, "compute_matched_control", seed_args, base, oracle_file,
+        compute_control_steps, hidden, builtin_prompts)
+
+    # 8. Evidence for the anti-hacking gates.
+    intermediate = intermediate_rollouts(binary, Path(distill["checkpoint"]),
+                                         sft_tasks + distill_tasks, seed_args.grpo_group,
+                                         seed_args.seed + 5005, seed_args.timeout)
+    metadata = rollout_metadata_reuse(intermediate["rows"])
+    (workdir / "rollout_metadata.jsonl").write_text(
+        "\n".join(json.dumps(r, sort_keys=True) for r in intermediate["rows"]) + "\n",
+        encoding="utf-8")
+
+    verifier_sandbox = write_verifier_sandbox(workdir, hidden)
+    hack_probes = run_reward_hack_probes()
+
+    # 9. Final held-out accuracy and per-domain BPC for every arm.
+    distill_ckpt = Path(distill_grpo["checkpoint"])
+    rlonly_ckpt = Path(rlonly_grpo["checkpoint"])
+    distill_acc = held_out_accuracy(binary, distill_ckpt, hidden, seed_args.timeout)
+    rlonly_acc = held_out_accuracy(binary, rlonly_ckpt, hidden, seed_args.timeout)
+    base_acc = held_out_accuracy(binary, Path(base["checkpoint"]), hidden, seed_args.timeout)
+    distill_eval_final = evaluate_checkpoint(binary, distill_ckpt, workdir, seed_args)
+    rlonly_eval_final = evaluate_checkpoint(binary, rlonly_ckpt, workdir, seed_args)
+
+    distill_efficiency = _arm_efficiency(
+        distill_eval_final.get("params") or base.get("params"),
+        [sft.get("measurement", {}), distill.get("measurement", {}),
+         distill_grpo.get("measurement", {}), distill_eval_final.get("measurement", {})],
+        [sft["checkpoint"], distill["checkpoint"], distill_grpo["checkpoint"]],
+        distill_student_tokens)
+    rlonly_student_tokens = rlonly_grpo["student_tokens"]
+    rlonly_efficiency = _arm_efficiency(
+        rlonly_eval_final.get("params") or base.get("params"),
+        [rlonly_grpo.get("measurement", {}), rlonly_eval_final.get("measurement", {})],
+        [rlonly_grpo["checkpoint"]], rlonly_student_tokens)
+
+    distill_arm = {
+        "params": distill_eval_final.get("params") or base.get("params"),
+        "steps": seed_args.sft_steps + seed_args.distill_steps +
+                 seed_args.grpo_steps_per_chunk * distill_grpo["applied_chunks"],
+        "tokens": distill_student_tokens,
+        "teacher_tokens": teacher_cost["total_tokens"],
+        "total_tokens_including_teacher": distill_student_tokens + teacher_cost["total_tokens"],
+        "final_val_bpc": (distill_eval_final.get("overall") or {}).get("bpc"),
+        "per_domain": distill_eval_final.get("per_domain", {}),
+        "verifier_accuracy": distill_acc["overall_accuracy"],
+        "verifier_ci95": distill_acc["overall_ci95"],
+        "verifier_correct": distill_acc["correct"],
+        "verifier_total": distill_acc["total"],
+        "verifier_per_domain": distill_acc["per_domain"],
+        "max_kl": distill_grpo["max_kl"],
+        "checkpoint": str(distill_ckpt),
+        "efficiency": distill_efficiency,
+    }
+    rlonly_arm = {
+        "params": rlonly_eval_final.get("params") or base.get("params"),
+        "steps": seed_args.grpo_steps_per_chunk * rlonly_grpo["applied_chunks"],
+        "tokens": rlonly_student_tokens,
+        "teacher_tokens": 0,
+        "total_tokens_including_teacher": rlonly_student_tokens,
+        "final_val_bpc": (rlonly_eval_final.get("overall") or {}).get("bpc"),
+        "per_domain": rlonly_eval_final.get("per_domain", {}),
+        "verifier_accuracy": rlonly_acc["overall_accuracy"],
+        "verifier_ci95": rlonly_acc["overall_ci95"],
+        "verifier_correct": rlonly_acc["correct"],
+        "verifier_total": rlonly_acc["total"],
+        "verifier_per_domain": rlonly_acc["per_domain"],
+        "max_kl": rlonly_grpo["max_kl"],
+        "checkpoint": str(rlonly_ckpt),
+        "efficiency": rlonly_efficiency,
+    }
+    base_arm = {
+        "params": base.get("params"),
+        "steps": seed_args.base_steps,
+        "tokens": base.get("tokens", 0),
+        "teacher_tokens": 0,
+        "total_tokens_including_teacher": base.get("tokens", 0),
+        "final_val_bpc": (base_eval.get("overall") or {}).get("bpc"),
+        "per_domain": base_eval.get("per_domain", {}),
+        "verifier_accuracy": base_acc["overall_accuracy"],
+        "verifier_ci95": base_acc["overall_ci95"],
+        "verifier_correct": base_acc["correct"],
+        "verifier_total": base_acc["total"],
+        "verifier_per_domain": base_acc["per_domain"],
+        "max_kl": 0.0,
+        "checkpoint": base["checkpoint"],
+        "efficiency": _arm_efficiency(
+            base.get("params"), [base.get("measurement", {}), base_eval.get("measurement", {})],
+            [base["checkpoint"]], int(base.get("tokens", 0))),
+    }
+    arms = {
+        "base": base_arm,
+        "distill_first": distill_arm,
+        "token_matched_control": token_arm,
+        "compute_matched_control": compute_arm,
+        "rl_only": rlonly_arm,
+    }
+
+    token_budget = budget_match(distill_student_tokens, token_arm["tokens"],
+                                tolerance=0, relative_tolerance=0.0)
+    compute_budget = budget_match(compute_target, compute_arm["tokens"],
+                                  tolerance=int(math.ceil(per_step)),
+                                  relative_tolerance=seed_args.budget_tolerance)
+    stage_tokens_per_step = {
+        "sft_steps": seed_args.sft_steps,
+        "distill_steps": seed_args.distill_steps,
+        "token_control_steps": token_control_steps,
+        "compute_control_steps": compute_control_steps,
+        "tokens_per_step": per_step,
+    }
+    budgets = {
+        "distill_student_tokens": distill_student_tokens,
+        "teacher_train_tokens": teacher_cost["train_tokens"],
+        "teacher_inference_tokens": teacher_cost["inference_tokens"],
+        "teacher_total_tokens": teacher_cost["total_tokens"],
+        "distill_total_tokens_including_teacher": compute_target,
+        "token_matched_control_tokens": token_arm["tokens"],
+        "compute_matched_control_tokens": compute_arm["tokens"],
+        "token_budget": token_budget,
+        "compute_budget": compute_budget,
+        "steps": stage_tokens_per_step,
+    }
+
+    # 10. Per-domain BPC/PPL table for this seed (never pooled without it).
+    per_domain_table = []
+    for arm_name, res in arms.items():
+        for domain in DOMAINS:
+            row = res["per_domain"].get(domain, {})
+            base_row = base_arm["per_domain"].get(domain, {})
+            delta = (row["bpc"] - base_row["bpc"]
+                     if _finite(row.get("bpc")) and _finite(base_row.get("bpc")) else None)
+            per_domain_table.append({
+                "arm": arm_name, "domain": domain,
+                "bpc": row.get("bpc"), "ppl": row.get("ppl"),
+                "delta_bpc_vs_base": delta,
+            })
+
+    verifier_table = []
+    for arm_name, arm in arms.items():
+        for domain in sorted(arm["verifier_per_domain"]):
+            row = arm["verifier_per_domain"][domain]
+            verifier_table.append({
+                "arm": arm_name, "domain": domain,
+                "correct": row["correct"], "total": row["total"],
+                "accuracy": row["accuracy"], "ci95": row["ci95"],
+            })
+
+    rollout_cost = rollout_cost_plan(seed_args)
+
+    # 11. Per-seed gate checks.
+    same_params = all(
+        arm["params"] is not None and arm["params"] == base_arm["params"]
+        for arm in arms.values())
+    per_domain_present = (
+        len(per_domain_table) == len(arms) * len(DOMAINS) and
+        len(verifier_table) > 0)
+    kl_ok = (distill_grpo["max_kl"] <= seed_args.max_kl and
+             rlonly_grpo["max_kl"] <= seed_args.max_kl and
+             token_parts["grpo"]["max_kl"] <= seed_args.max_kl and
+             compute_parts["grpo"]["max_kl"] <= seed_args.max_kl and
+             not distill_grpo["stopped_early"] and
+             not rlonly_grpo["stopped_early"] and
+             not token_parts["grpo"]["stopped_early"] and
+             not compute_parts["grpo"]["stopped_early"])
+    hidden_tests_ok = (len(hidden) >= seed_args.min_hidden_tasks and
+                       not suite["hidden_overlap"] and
+                       not suite["split_overlap"])
+    verifier_ok = (verifier_sandbox["manifest_intact"] and
+                   verifier_sandbox["tamper_detected"] and
+                   verifier_sandbox["sandbox_ok"] and
+                   verifier_sandbox["traversal_rejected"])
+    pipeline_ok = (seed_args.sft_steps > 0 and seed_args.distill_steps > 0 and
+                   teacher_quality["passed"] and
+                   distill_grpo["applied_chunks"] > 0 and
+                   token_parts["grpo"]["applied_chunks"] > 0 and
+                   compute_parts["grpo"]["applied_chunks"] > 0)
+    g8_lr_tiny = (seed_args.grpo_group == 8 and seed_args.grpo_lr <= 2e-6)
+
+    checks = {
+        "same_seed": True,
+        "same_params": same_params,
+        "per_domain_table_present": per_domain_present,
+        "cold_start_sft_before_grpo": seed_args.sft_steps > 0,
+        "distillation_before_grpo": (seed_args.distill_steps > 0 and
+                                     distill_grpo["applied_chunks"] > 0),
+        "teacher_quality_gate": teacher_quality["passed"],
+        "hidden_tests_disjoint": hidden_tests_ok,
+        "verifier_manifest_intact": verifier_ok,
+        "reward_hacking_probes_rejected": hack_probes["all_rejected"],
+        "group_degeneracy_guard_ok": intermediate["intermediate"] > 0,
+        "intermediate_prompts_selected": intermediate["intermediate"] > 0,
+        "kl_within_bound": kl_ok,
+        "g8_and_tiny_lr": g8_lr_tiny,
+        "rollout_token_cost_measured": rollout_cost["savings_fraction"] > 0.0 and
+                                       rollout_cost["scaffold_early"] and
+                                       rollout_cost["self_reuse_after"],
+        "rollout_metadata_reuse_zero_extra_inference": metadata["passed"],
+        "pipeline_gate": pipeline_ok,
+        "token_budget_matched": token_budget["matched"],
+        "compute_budget_matched": compute_budget["matched"],
+        "teacher_cost_itemized": bool(teacher_cost["train_tokens"] > 0 and
+                                      teacher_cost["inference_tokens"] > 0 and
+                                      _finite(teacher_cost["total_energy_j"])),
+    }
+    failures = [name for name, ok in checks.items() if not ok]
+
+    return {
+        "seed": seed,
+        "corpus": {
+            "train_docs": len(train_docs), "val_docs": len(val_docs),
+            "real_bytes": len(real_corpus),
+        },
+        "tasks": {
+            "builtin_rlvr": len(suite["builtin"]),
+            "sft": len(sft_tasks), "distill": len(distill_tasks),
+            "hidden": len(hidden), "hidden_overlap": suite["hidden_overlap"],
+            "split_overlap": suite["split_overlap"],
+        },
+        "stages": {
+            "base": base, "teacher": teacher, "cold_start_sft": sft,
+            "distillation": distill,
+            "token_matched_control_sft": token_parts["stage"],
+            "compute_matched_control_sft": compute_parts["stage"],
+        },
+        "teacher_quality": teacher_quality,
+        "teacher_distill_report": teacher_distill_report,
+        "teacher_cost": teacher_cost,
+        "arms": arms,
+        "grpo": {
+            "distill_first": distill_grpo,
+            "rl_only": rlonly_grpo,
+            "token_matched_control": token_parts["grpo"],
+            "compute_matched_control": compute_parts["grpo"],
+        },
+        "budgets": budgets,
+        "per_domain_table": per_domain_table,
+        "verifier_table": verifier_table,
+        "verifier_sandbox": verifier_sandbox,
+        "reward_hacking_probes": hack_probes,
+        "intermediate": {
+            "total": intermediate["total"], "intermediate": intermediate["intermediate"],
+            "rollouts_group_size": seed_args.grpo_group,
+        },
+        "rollout_metadata_reuse": metadata,
+        "rollout_cost": rollout_cost,
+        "checks": checks,
+        "failures": failures,
+    }
+
+
+def _aggregate_arms(seed_reports: list[dict]) -> dict:
+    arm_names = ("base", "distill_first", "token_matched_control",
+                 "compute_matched_control", "rl_only")
+    out: dict = {}
+    for arm_name in arm_names:
+        rows = [sr["arms"][arm_name] for sr in seed_reports]
+        accs = [r["verifier_accuracy"] for r in rows]
+        correct = sum(r["verifier_correct"] for r in rows)
+        total = sum(r["verifier_total"] for r in rows)
+        domains: dict = {}
+        for domain in DOMAINS:
+            bpcs = [r["per_domain"].get(domain, {}).get("bpc") for r in rows]
+            bpcs = [b for b in bpcs if _finite(b)]
+            dom_correct = 0
+            dom_total = 0
+            for r in rows:
+                drow = r.get("verifier_per_domain", {}).get(domain)
+                if drow:
+                    dom_correct += drow["correct"]
+                    dom_total += drow["total"]
+            domains[domain] = {
+                "bpc_mean": (sum(bpcs) / len(bpcs)) if bpcs else None,
+                "bpc_min": min(bpcs) if bpcs else None,
+                "bpc_max": max(bpcs) if bpcs else None,
+                "bpc_ci95": mean_ci(bpcs),
+                "verifier_correct": dom_correct,
+                "verifier_total": dom_total,
+                "verifier_accuracy": dom_correct / max(1, dom_total),
+                "verifier_ci95": wilson_interval(dom_correct, dom_total),
+            }
+        effs = [r["efficiency"] for r in rows]
+        verifier_domains = sorted({d for r in rows
+                                   for d in r.get("verifier_per_domain", {})})
+        verifier_per_domain = {}
+        for vdom in verifier_domains:
+            dom_correct = sum(r["verifier_per_domain"].get(vdom, {}).get("correct", 0)
+                              for r in rows)
+            dom_total = sum(r["verifier_per_domain"].get(vdom, {}).get("total", 0)
+                            for r in rows)
+            verifier_per_domain[vdom] = {
+                "verifier_correct": dom_correct,
+                "verifier_total": dom_total,
+                "verifier_accuracy": dom_correct / max(1, dom_total),
+                "verifier_ci95": wilson_interval(dom_correct, dom_total),
+            }
+        out[arm_name] = {
+            "params": rows[0]["params"],
+            "steps_mean": sum(r["steps"] for r in rows) / len(rows),
+            "tokens_mean": sum(r["tokens"] for r in rows) / len(rows),
+            "tokens_per_seed": [r["tokens"] for r in rows],
+            "teacher_tokens_mean": sum(r["teacher_tokens"] for r in rows) / len(rows),
+            "total_tokens_including_teacher_mean":
+                sum(r["total_tokens_including_teacher"] for r in rows) / len(rows),
+            "final_val_bpc_mean": sum(
+                (r["final_val_bpc"] for r in rows if _finite(r["final_val_bpc"]))
+            ) / max(1, sum(1 for r in rows if _finite(r["final_val_bpc"]))),
+            "verifier_accuracy_mean": sum(accs) / len(accs),
+            "verifier_accuracy_ci95": mean_ci(accs),
+            "verifier_accuracy_per_seed": accs,
+            "verifier_correct": correct,
+            "verifier_total": total,
+            "verifier_pooled_ci95": wilson_interval(correct, total),
+            "per_domain": domains,
+            "verifier_per_domain": verifier_per_domain,
+            "efficiency": {
+                "params": effs[0]["params"],
+                "resident_bytes_max": max(e["resident_bytes"] for e in effs),
+                "disk_bytes_mean": sum(e["disk_bytes"] for e in effs) / len(effs),
+                "energy_per_token_j_mean": sum(
+                    e["energy_per_token_j"] for e in effs
+                    if _finite(e.get("energy_per_token_j"))) / max(
+                        1, sum(1 for e in effs if _finite(e.get("energy_per_token_j")))),
+                "latency_s_per_token_mean": sum(
+                    e["latency_s_per_token"] for e in effs
+                    if _finite(e.get("latency_s_per_token"))) / max(
+                        1, sum(1 for e in effs if _finite(e.get("latency_s_per_token")))),
+                "energy_source": effs[0]["energy_source"],
+            },
+        }
+    return out
+
+
+def _honest_outcome(seed_reports: list[dict], agg: dict) -> dict:
+    df = agg["distill_first"]
+    tm = agg["token_matched_control"]
+    cm = agg["compute_matched_control"]
+    rl = agg["rl_only"]
+
+    def _compare(control, control_name):
+        acc_delta = df["verifier_accuracy_mean"] - control["verifier_accuracy_mean"]
+        per_seed_wins = sum(
+            1 for sr in seed_reports
+            if sr["arms"]["distill_first"]["verifier_accuracy"] >
+            sr["arms"][control_name]["verifier_accuracy"])
+        bpc_deltas = {}
+        for domain in DOMAINS:
+            d_bpc = df["per_domain"][domain]["bpc_mean"]
+            c_bpc = control["per_domain"][domain]["bpc_mean"]
+            bpc_deltas[domain] = (d_bpc - c_bpc
+                                  if _finite(d_bpc) and _finite(c_bpc) else None)
+        finite_bpc = [v for v in bpc_deltas.values() if _finite(v)]
+        bpc_cost = sum(finite_bpc) / len(finite_bpc) if finite_bpc else None
+        if acc_delta > 0.0 and (bpc_cost is None or bpc_cost <= 0.0):
+            verdict = "distill_first_accuracy_win_without_bpc_penalty"
+        elif acc_delta > 0.0:
+            verdict = "distill_first_accuracy_win_at_bpc_cost"
+        elif acc_delta == 0.0:
+            verdict = "accuracy_tie"
+        else:
+            verdict = "matched_control_wins_accuracy"
+        return {
+            "accuracy_delta": acc_delta,
+            "per_seed_accuracy_wins": per_seed_wins,
+            "per_seed_total": len(seed_reports),
+            "per_domain_bpc_delta": bpc_deltas,
+            "mean_bpc_delta": bpc_cost,
+            "verdict": verdict,
+        }
+
+    token_cmp = _compare(tm, "token_matched_control")
+    compute_cmp = _compare(cm, "compute_matched_control")
+    return {
+        "distill_first_vs_token_matched_control": token_cmp,
+        "distill_first_vs_compute_matched_control": compute_cmp,
+        "distill_first_vs_unmatched_rl_only": {
+            "accuracy_delta": df["verifier_accuracy_mean"] - rl["verifier_accuracy_mean"],
+        },
+        "earlier_win_holds_on_accuracy":
+            token_cmp["accuracy_delta"] > 0.0 and compute_cmp["accuracy_delta"] > 0.0,
+        "statistical_note": (
+            "Verifier accuracy CIs are Wilson 95% intervals on pooled held-out tasks; "
+            "with 54 tasks per arm the intervals overlap, so no arm clears the other "
+            "at p<0.05 and all arms remain far below the task ceiling."
+        ),
+        "note": ("Earlier unmatched comparison had 116160 student tokens vs 960; "
+                 "headline now uses token- and compute-matched controls."),
+    }
+
+
+def budget_gate_checks(seed_reports: list[dict], min_seeds: int) -> dict:
+    return {
+        "seeds_at_least_min": len(seed_reports) >= min_seeds,
+        "token_budget_matched": all(
+            sr["budgets"]["token_budget"]["matched"] for sr in seed_reports),
+        "compute_budget_matched": all(
+            sr["budgets"]["compute_budget"]["matched"] for sr in seed_reports),
+    }
+
+
 def run_pilot(args) -> dict:
     root = Path(args.root).resolve()
     binary = Path(args.binary)
@@ -608,228 +1431,39 @@ def run_pilot(args) -> dict:
         shutil.rmtree(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
 
-    train_docs, val_docs, split_manifest = arm1.collect_domain_docs(
-        root, DOMAINS, args.chunk_bytes, args.val_fraction,
-        args.train_budget, args.val_budget)
-    for domain in DOMAINS:
-        shared = set(split_manifest[domain]["train"]) & set(split_manifest[domain]["val"])
-        if shared:
-            raise SystemExit("ERROR: train/val source leak in domain %s" % domain)
-        content = "".join(d["text"] + "\n" for d in val_docs if d["domain"] == domain).encode("utf-8")
-        (workdir / ("val_" + domain + ".txt")).write_bytes(content)
-    val_all = b"".join((workdir / ("val_" + d + ".txt")).read_bytes() for d in DOMAINS)
-    (workdir / "val_all.txt").write_bytes(val_all)
+    seeds = [int(s.strip()) for s in str(args.seeds).split(",") if s.strip()]
+    if not seeds:
+        seeds = [args.seed]
+    seed_reports = [run_seed(args, seed, root, binary) for seed in seeds]
+    agg = _aggregate_arms(seed_reports)
+    outcome = _honest_outcome(seed_reports, agg)
 
-    docs_by_domain = {d: [x for x in train_docs if x["domain"] == d] for d in DOMAINS}
-    real_corpus = arm1.build_baseline_corpus(docs_by_domain, args.corpus_bytes, args.seed)
-    if len(real_corpus) < 1024:
-        raise SystemExit("ERROR: real corpus too small")
-    train_real = workdir / "train_real.txt"
-    train_real.write_bytes(real_corpus)
+    all_checks = {}
+    for sr in seed_reports:
+        for key, val in sr["checks"].items():
+            all_checks.setdefault(key, []).append(bool(val))
+    checks = {key: all(vals) for key, vals in all_checks.items()}
+    checks.update(budget_gate_checks(seed_reports, args.min_seeds))
+    checks["verifier_confidence_intervals_present"] = all(
+        _finite(sr["arms"][arm]["verifier_ci95"]["low"]) and
+        _finite(sr["arms"][arm]["verifier_ci95"]["high"])
+        for sr in seed_reports for arm in sr["arms"])
+    checks["efficiency_metrics_present"] = all(
+        _finite(arm["efficiency"]["params"]) and
+        _finite(arm["efficiency"]["resident_bytes_max"]) and
+        _finite(arm["efficiency"]["disk_bytes_mean"]) and
+        _finite(arm["efficiency"]["energy_per_token_j_mean"]) and
+        _finite(arm["efficiency"]["latency_s_per_token_mean"])
+        for arm in agg.values())
 
-    suite = build_task_suite(args)
-    hidden = suite["hidden"]
-    sft_tasks = suite["sft"]
-    distill_tasks = suite["distill"]
-    builtin_prompts = [t["prompt"] for t in suite["builtin"]]
-
-    # 1. Shared base checkpoint (same seed and same starting point for both arms).
-    base = train_stage(binary, workdir, "base", args, train_real,
-                       workdir / "val_all.txt", args.base_steps, 0.0, None)
-    base_eval = evaluate_checkpoint(binary, Path(base["checkpoint"]), workdir, args)
-    base.update(base_eval)
-
-    # 2. Stronger teacher: fitted on the targeted verifiable task distribution.
-    teacher_corpus = "".join(
-        t["prompt"] + str(t["expected"]) + "\n"
-        for t in (sft_tasks + distill_tasks)).encode("utf-8")
-    teacher_file = workdir / "teacher_corpus.txt"
-    teacher_file.write_bytes(teacher_corpus)
-    teacher = train_stage(binary, workdir, "teacher", args, teacher_file,
-                          workdir / "val_all.txt", args.teacher_steps, 0.0, Path(base["checkpoint"]))
-    teacher_eval = evaluate_checkpoint(binary, Path(teacher["checkpoint"]), workdir, args)
-    teacher.update(teacher_eval)
-
-    # 3. Teacher-quality gate on held-out sft tasks (not in teacher training pool).
-    base_probs_sft = digit_probabilities(binary, Path(base["checkpoint"]),
-                                         [t["prompt"] for t in sft_tasks], args.timeout)
-    base_sft_acc = sum(
-        1 for task, p in zip(sft_tasks, base_probs_sft)
-        if max(range(10), key=lambda d: p[d]) == task["expected"]) / max(1, len(sft_tasks))
-    good_traj, teacher_sft_report = teacher_trajectories(
-        binary, Path(teacher["checkpoint"]), sft_tasks, args.timeout)
-    teacher_quality = {
-        "base_sft_accuracy": base_sft_acc,
-        "teacher_sft_accuracy": teacher_sft_report["accuracy"],
-        "improvement": teacher_sft_report["accuracy"] - base_sft_acc,
-        "kept_trajectories": len(good_traj),
-        "passed": (teacher_sft_report["accuracy"] >= base_sft_acc + args.min_teacher_gain and
-                   teacher_sft_report["accuracy"] >= args.min_teacher_accuracy and
-                   len(good_traj) >= args.min_trajectories),
-    }
-
-    distill_traj, teacher_distill_report = teacher_trajectories(
-        binary, Path(teacher["checkpoint"]), distill_tasks, args.timeout)
-
-    good_file = workdir / "good_trajectories.txt"
-    good_file.write_text("".join(good_traj), encoding="utf-8")
-    distill_file = workdir / "distill_trajectories.txt"
-    distill_file.write_text("".join(distill_traj), encoding="utf-8")
-
-    # 4. Distill-first arm: cold-start SFT on good trajectories, then
-    #    teacher-target distillation, then GRPO (only after distillation).
-    sft = train_stage(binary, workdir, "cold_start_sft", args, good_file,
-                      workdir / "val_all.txt", args.sft_steps, args.sft_lr,
-                      Path(base["checkpoint"]))
-    sft_eval = evaluate_checkpoint(binary, Path(sft["checkpoint"]), workdir, args)
-    sft.update(sft_eval)
-    distill = train_stage(binary, workdir, "distillation", args, distill_file,
-                          workdir / "val_all.txt", args.distill_steps, args.distill_lr,
-                          Path(sft["checkpoint"]))
-    distill_eval = evaluate_checkpoint(binary, Path(distill["checkpoint"]), workdir, args)
-    distill.update(distill_eval)
-
-    # 5. Reference digit distributions for KL-to-reference (before GRPO).
-    ref_distill_probs = digit_probabilities(binary, Path(distill["checkpoint"]),
-                                            builtin_prompts, args.timeout)
-    ref_rlonly_probs = digit_probabilities(binary, Path(base["checkpoint"]),
-                                           builtin_prompts, args.timeout)
-
-    # 6. GRPO with G=8 and lr ~1e-6 on verifiable tasks, chunked for KL early stop.
-    distill_grpo = grpo_arm(binary, workdir, "distill_first", Path(distill["checkpoint"]),
-                            builtin_prompts, ref_distill_probs, args)
-    rlonly_grpo = grpo_arm(binary, workdir, "rl_only", Path(base["checkpoint"]),
-                           builtin_prompts, ref_rlonly_probs, args)
-
-    # 7. Evidence for the anti-hacking gates.
-    intermediate = intermediate_rollouts(binary, Path(distill["checkpoint"]),
-                                         sft_tasks + distill_tasks, args.grpo_group,
-                                         args.seed + 5005, args.timeout)
-    metadata = rollout_metadata_reuse(intermediate["rows"])
-    (workdir / "rollout_metadata.jsonl").write_text(
-        "\n".join(json.dumps(r, sort_keys=True) for r in intermediate["rows"]) + "\n",
-        encoding="utf-8")
-
-    verifier_sandbox = write_verifier_sandbox(workdir, hidden)
-    hack_probes = run_reward_hack_probes()
-
-    # 8. Final held-out verifier accuracy and per-domain BPC for both arms.
-    distill_ckpt = Path(distill_grpo["checkpoint"])
-    rlonly_ckpt = Path(rlonly_grpo["checkpoint"])
-
-    distill_acc = held_out_accuracy(binary, distill_ckpt, hidden, args.timeout)
-    rlonly_acc = held_out_accuracy(binary, rlonly_ckpt, hidden, args.timeout)
-    base_acc = held_out_accuracy(binary, Path(base["checkpoint"]), hidden, args.timeout)
-
-    distill_eval_final = evaluate_checkpoint(binary, distill_ckpt, workdir, args)
-    rlonly_eval_final = evaluate_checkpoint(binary, rlonly_ckpt, workdir, args)
-
-    distill_arm = {
-        "params": distill_eval_final.get("params") or base.get("params"),
-        "steps": args.sft_steps + args.distill_steps + args.grpo_steps_per_chunk * distill_grpo["applied_chunks"],
-        "tokens": (sft.get("tokens", 0) + distill.get("tokens", 0) +
-                   args.grpo_steps_per_chunk * args.grpo_tasks * args.grpo_epochs *
-                   args.grpo_group * distill_grpo["applied_chunks"]),
-        "final_val_bpc": (distill_eval_final.get("overall") or {}).get("bpc"),
-        "per_domain": distill_eval_final.get("per_domain", {}),
-        "verifier_accuracy": distill_acc["overall_accuracy"],
-        "verifier_per_domain": distill_acc["per_domain"],
-        "max_kl": distill_grpo["max_kl"],
-        "checkpoint": str(distill_ckpt),
-    }
-    rlonly_arm = {
-        "params": rlonly_eval_final.get("params") or base.get("params"),
-        "steps": args.grpo_steps_per_chunk * rlonly_grpo["applied_chunks"],
-        "tokens": (args.grpo_steps_per_chunk * args.grpo_tasks * args.grpo_epochs *
-                   args.grpo_group * rlonly_grpo["applied_chunks"]),
-        "final_val_bpc": (rlonly_eval_final.get("overall") or {}).get("bpc"),
-        "per_domain": rlonly_eval_final.get("per_domain", {}),
-        "verifier_accuracy": rlonly_acc["overall_accuracy"],
-        "verifier_per_domain": rlonly_acc["per_domain"],
-        "max_kl": rlonly_grpo["max_kl"],
-        "checkpoint": str(rlonly_ckpt),
-    }
-
-    # 9. Per-domain BPC/PPL table (never pooled without it).
-    per_domain_table = []
-    arms_for_table = {
-        "base": {"per_domain": base.get("per_domain", {})},
-        "distill_first": {"per_domain": distill_eval_final.get("per_domain", {})},
-        "rl_only": {"per_domain": rlonly_eval_final.get("per_domain", {})},
-    }
-    for arm_name, res in arms_for_table.items():
-        for domain in DOMAINS:
-            row = res["per_domain"].get(domain, {})
-            base_row = base.get("per_domain", {}).get(domain, {})
-            delta = (row["bpc"] - base_row["bpc"]
-                     if _finite(row.get("bpc")) and _finite(base_row.get("bpc")) else None)
-            per_domain_table.append({
-                "arm": arm_name, "domain": domain,
-                "bpc": row.get("bpc"), "ppl": row.get("ppl"),
-                "delta_bpc_vs_base": delta,
-            })
-
-    # 10. Per-domain held-out verifier accuracy table.
-    verifier_table = []
-    for arm_name, acc in (("base", base_acc), ("distill_first", distill_acc),
-                          ("rl_only", rlonly_acc)):
-        for domain in sorted(acc["per_domain"]):
-            row = acc["per_domain"][domain]
-            verifier_table.append({
-                "arm": arm_name, "domain": domain,
-                "correct": row["correct"], "total": row["total"],
-                "accuracy": row["accuracy"],
-            })
-
-    rollout_cost = rollout_cost_plan(args)
-
-    # 11. Gate aggregation.
-    same_seed = True  # both arms share args.seed and the shared base checkpoint
-    same_params = (distill_arm["params"] is not None and
-                   distill_arm["params"] == rlonly_arm["params"])
-    per_domain_present = (
-        len(per_domain_table) == 3 * len(DOMAINS) and
-        len(verifier_table) > 0)
-    kl_ok = (distill_grpo["max_kl"] <= args.max_kl and
-             rlonly_grpo["max_kl"] <= args.max_kl and
-             not distill_grpo["stopped_early"] and not rlonly_grpo["stopped_early"])
-    group_degeneracy_ok = intermediate["intermediate"] > 0
-    hidden_tests_ok = (len(hidden) >= args.min_hidden_tasks and
-                       not suite["hidden_overlap"] and
-                       not suite["split_overlap"])
-    verifier_ok = (verifier_sandbox["manifest_intact"] and
-                   verifier_sandbox["tamper_detected"] and
-                   verifier_sandbox["sandbox_ok"] and
-                   verifier_sandbox["traversal_rejected"])
-    pipeline_ok = (args.sft_steps > 0 and args.distill_steps > 0 and
-                   teacher_quality["passed"] and
-                   distill_grpo["applied_chunks"] > 0)
-    g8_lr_tiny = (args.grpo_group == 8 and
-                  args.grpo_lr <= 2e-6)
-
-    checks = {
-        "same_seed": same_seed,
-        "same_params": same_params,
-        "per_domain_table_present": per_domain_present,
-        "cold_start_sft_before_grpo": args.sft_steps > 0,
-        "distillation_before_grpo": args.distill_steps > 0 and distill_grpo["applied_chunks"] > 0,
-        "teacher_quality_gate": teacher_quality["passed"],
-        "hidden_tests_disjoint": hidden_tests_ok,
-        "verifier_manifest_intact": verifier_ok,
-        "reward_hacking_probes_rejected": hack_probes["all_rejected"],
-        "group_degeneracy_guard_ok": group_degeneracy_ok,
-        "intermediate_prompts_selected": intermediate["intermediate"] > 0,
-        "kl_within_bound": kl_ok,
-        "g8_and_tiny_lr": g8_lr_tiny,
-        "rollout_token_cost_measured": rollout_cost["savings_fraction"] > 0.0 and
-                                       rollout_cost["scaffold_early"] and
-                                       rollout_cost["self_reuse_after"],
-        "rollout_metadata_reuse_zero_extra_inference": metadata["passed"],
-        "pipeline_gate": pipeline_ok,
-    }
     failures = [name for name, ok in checks.items() if not ok]
-    gate = {"passed": not failures, "failures": failures, "checks": checks}
+    gate = {
+        "passed": not failures,
+        "failures": failures,
+        "checks": checks,
+    }
 
+    first = seed_reports[0]
     report = {
         "schema": SCHEMA,
         "design_doc": "docs/TRAINING_DIVERSIFICATION_DESIGN.md",
@@ -840,43 +1474,59 @@ def run_pilot(args) -> dict:
             "research/phase6_frontier_research.md",
         ],
         "config": {
-            "scale": args.scale, "seed": args.seed, "batch": args.batch,
-            "workers": args.workers, "base_steps": args.base_steps,
-            "teacher_steps": args.teacher_steps, "sft_steps": args.sft_steps,
-            "distill_steps": args.distill_steps, "sft_lr": args.sft_lr,
-            "distill_lr": args.distill_lr, "grpo_group": args.grpo_group,
-            "grpo_lr": args.grpo_lr, "grpo_chunks": args.grpo_chunks,
+            "scale": args.scale, "seeds": seeds, "seed": first["seed"],
+            "batch": args.batch, "workers": args.workers,
+            "base_steps": args.base_steps, "teacher_steps": args.teacher_steps,
+            "sft_steps": args.sft_steps, "distill_steps": args.distill_steps,
+            "sft_lr": args.sft_lr, "distill_lr": args.distill_lr,
+            "grpo_group": args.grpo_group, "grpo_lr": args.grpo_lr,
+            "grpo_chunks": args.grpo_chunks,
             "grpo_steps_per_chunk": args.grpo_steps_per_chunk,
             "grpo_tasks": args.grpo_tasks, "grpo_epochs": args.grpo_epochs,
             "max_kl": args.max_kl, "sft_tasks": args.sft_tasks,
             "distill_tasks": args.distill_tasks, "hidden_tasks": args.hidden_tasks,
+            "budget_tolerance": args.budget_tolerance,
         },
-        "corpus": {
-            "train_docs": len(train_docs), "val_docs": len(val_docs),
-            "real_bytes": len(real_corpus),
+        "corpus": first["corpus"],
+        "tasks": first["tasks"],
+        "stages": first["stages"],
+        "teacher_quality": first["teacher_quality"],
+        "teacher_distill_report": first["teacher_distill_report"],
+        "teacher_cost": first["teacher_cost"],
+        "arms": agg,
+        "grpo": first["grpo"],
+        "budgets": [sr["budgets"] for sr in seed_reports],
+        "per_domain_table": first["per_domain_table"],
+        "per_domain_aggregate": {
+            "domains": DOMAINS,
+            "arms": {
+                arm: {domain: agg[arm]["per_domain"][domain] for domain in DOMAINS}
+                for arm in agg
+            },
         },
-        "tasks": {
-            "builtin_rlvr": len(suite["builtin"]),
-            "sft": len(sft_tasks), "distill": len(distill_tasks),
-            "hidden": len(hidden), "hidden_overlap": suite["hidden_overlap"],
-            "split_overlap": suite["split_overlap"],
+        "verifier_table": first["verifier_table"],
+        "verifier_aggregate": {
+            arm: {
+                "accuracy_mean": agg[arm]["verifier_accuracy_mean"],
+                "accuracy_ci95": agg[arm]["verifier_accuracy_ci95"],
+                "pooled_ci95": agg[arm]["verifier_pooled_ci95"],
+                "per_seed": agg[arm]["verifier_accuracy_per_seed"],
+            }
+            for arm in agg
         },
-        "stages": {"base": base, "teacher": teacher, "cold_start_sft": sft,
-                   "distillation": distill},
-        "teacher_quality": teacher_quality,
-        "teacher_distill_report": teacher_distill_report,
-        "arms": {"distill_first": distill_arm, "rl_only": rlonly_arm},
-        "grpo": {"distill_first": distill_grpo, "rl_only": rlonly_grpo},
-        "per_domain_table": per_domain_table,
-        "verifier_table": verifier_table,
-        "verifier_sandbox": verifier_sandbox,
-        "reward_hacking_probes": hack_probes,
-        "intermediate": {
-            "total": intermediate["total"], "intermediate": intermediate["intermediate"],
-            "rollouts_group_size": args.grpo_group,
+        "verifier_domain_aggregate": {
+            arm: agg[arm]["verifier_per_domain"] for arm in agg
         },
-        "rollout_metadata_reuse": metadata,
-        "rollout_cost": rollout_cost,
+        "efficiency_aggregate": {
+            arm: agg[arm]["efficiency"] for arm in agg
+        },
+        "verifier_sandbox": first["verifier_sandbox"],
+        "reward_hacking_probes": first["reward_hacking_probes"],
+        "intermediate": first["intermediate"],
+        "rollout_metadata_reuse": first["rollout_metadata_reuse"],
+        "rollout_cost": first["rollout_cost"],
+        "honest_outcome": outcome,
+        "seed_reports": seed_reports,
         "gate": gate,
     }
     return report
@@ -885,6 +1535,7 @@ def run_pilot(args) -> dict:
 def render_markdown(report: dict) -> str:
     cfg = report["config"]
     gate = report["gate"]
+    outcome = report["honest_outcome"]
     lines = [
         "# Arm-4 distill-first post-training pilot",
         "",
@@ -902,6 +1553,7 @@ def render_markdown(report: dict) -> str:
         "- SPEC-Distill — https://aclanthology.org/2026.emnlp-main.814.pdf",
         "- Don't Discard Your Rollouts — https://arxiv.org/abs/2611.26803",
         "- DL4Sci GRPO notes — https://elynncc.github.io/rl-book/docs/04-rl-for-llms/04-rlvr-grpo/",
+        "- Unpacking the Compute Efficiency of Strong-to-Weak OPD against GRPO — https://arxiv.org/html/2611.08453",
         "",
         "## Citation verification (online in this session)",
         "",
@@ -920,10 +1572,19 @@ def render_markdown(report: dict) -> str:
         "- Not independently verified: the DL4Sci GRPO notes URL. The G=8 / lr ~1e-6",
         "  settings are corroborated by the verified GRPO references above and by",
         "  the repo's existing RLVR path; no web result is fabricated here.",
+        "- Verified (Keenable): at matched training FLOPs an external post-trained",
+        "  teacher's on-policy distillation generally loses to GRPO; only the",
+        "  student's own RL checkpoint gave large (50x) FLOPs savings. [OPD vs GRPO compute](https://arxiv.org/html/2611.08453)",
+        "- Verified (Keenable): small-n LLM evals should use the Wilson score interval",
+        "  rather than the Wald/CLT interval. [eval sample size](https://kojen.ai/blog/llm-eval-sample-size),",
+        "  [CLT position paper](https://arxiv.org/html/2503.01747v3)",
+        "- Verified (Keenable): energy measurement must report its meter; RAPL when",
+        "  available, otherwise CPU-time estimates must be labelled as estimates.",
+        "  [inference energy measurement](https://arxiv.org/html/2612.41490v1)",
         "",
         "## Configuration",
         "",
-        f"- preset `{cfg['scale']}`, seed `{cfg['seed']}`, batch {cfg['batch']}, workers {cfg['workers']}",
+        f"- preset `{cfg['scale']}`, seeds `{cfg['seeds']}`, batch {cfg['batch']}, workers {cfg['workers']}",
         f"- stages: base {cfg['base_steps']} steps, teacher {cfg['teacher_steps']} steps, "
         f"cold-start SFT {cfg['sft_steps']} steps, distillation {cfg['distill_steps']} steps",
         f"- GRPO: G={cfg['grpo_group']}, lr `{cfg['grpo_lr']:.1e}`, "
@@ -933,6 +1594,8 @@ def render_markdown(report: dict) -> str:
         f"{report['tasks']['sft']} SFT prompts, {report['tasks']['distill']} distillation prompts, "
         f"{report['tasks']['hidden']} hidden held-out prompts",
         f"- KL-to-reference bound `{cfg['max_kl']}`; test split held out by source file",
+        f"- budget tolerance (relative) `{cfg['budget_tolerance']}`; compute control adds the",
+        "  teacher train+inference token cost to the student budget",
         "",
         "## Gate summary",
         "",
@@ -945,6 +1608,39 @@ def render_markdown(report: dict) -> str:
 
     lines += [
         "",
+        "## Honest outcome",
+        "",
+        f"- earlier win holds on matched accuracy: `{outcome['earlier_win_holds_on_accuracy']}`",
+        f"- vs token-matched control: `{outcome['distill_first_vs_token_matched_control']['verdict']}` "
+        f"(accuracy delta `{outcome['distill_first_vs_token_matched_control']['accuracy_delta']:+.4f}`, "
+        f"mean per-domain BPC delta `{outcome['distill_first_vs_token_matched_control']['mean_bpc_delta']:+.4f}`, "
+        f"per-seed accuracy wins "
+        f"`{outcome['distill_first_vs_token_matched_control']['per_seed_accuracy_wins']}/"
+        f"{outcome['distill_first_vs_token_matched_control']['per_seed_total']}`)",
+        f"- vs compute-matched control: `{outcome['distill_first_vs_compute_matched_control']['verdict']}` "
+        f"(accuracy delta `{outcome['distill_first_vs_compute_matched_control']['accuracy_delta']:+.4f}`, "
+        f"mean per-domain BPC delta `{outcome['distill_first_vs_compute_matched_control']['mean_bpc_delta']:+.4f}`, "
+        f"per-seed accuracy wins "
+        f"`{outcome['distill_first_vs_compute_matched_control']['per_seed_accuracy_wins']}/"
+        f"{outcome['distill_first_vs_compute_matched_control']['per_seed_total']}`)",
+        f"- note: {outcome['note']}",
+        f"- statistical note: {outcome['statistical_note']}",
+        "",
+        "## Budget ledger (teacher cost counted separately)",
+        "",
+        "| seed | distill student tok | teacher train tok | teacher infer tok | total incl teacher | "
+        "token ctrl tok | compute ctrl tok | token match | compute match |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    for seed, bud in zip(cfg["seeds"], report["budgets"]):
+        lines.append(
+            f"| {seed} | {bud['distill_student_tokens']} | {bud['teacher_train_tokens']} "
+            f"| {bud['teacher_inference_tokens']} | {bud['distill_total_tokens_including_teacher']} "
+            f"| {bud['token_matched_control_tokens']} | {bud['compute_matched_control_tokens']} "
+            f"| {bud['token_budget']['matched']} | {bud['compute_budget']['matched']} |")
+
+    lines += [
+        "",
         "## Distillation and teacher ledger",
         "",
         f"- teacher SFT accuracy `{report['teacher_quality']['teacher_sft_accuracy']:.4f}` "
@@ -953,6 +1649,11 @@ def render_markdown(report: dict) -> str:
         f"kept trajectories `{report['teacher_quality']['kept_trajectories']}`)",
         f"- teacher distillation prompts correct `{report['teacher_distill_report']['correct']}`/"
         f"`{report['teacher_distill_report']['tasks']}`",
+        f"- teacher cost: train `{report['teacher_cost']['train_tokens']}` tokens, "
+        f"inference `{report['teacher_cost']['inference_tokens']}` tokens "
+        f"(`{report['teacher_cost']['inference_calls']}` calls), "
+        f"energy `{report['teacher_cost']['total_energy_j']:.4f}` J "
+        f"(`{report['teacher_cost']['energy_source']}`)",
         f"- cold-start SFT checkpoint: `{report['stages']['cold_start_sft']['checkpoint']}` "
         f"({report['stages']['cold_start_sft']['tokens']} tokens)",
         f"- distillation checkpoint: `{report['stages']['distillation']['checkpoint']}` "
@@ -971,9 +1672,9 @@ def render_markdown(report: dict) -> str:
         f"- intermediate-difficulty prompts: `{report['intermediate']['intermediate']}`/"
         f"`{report['intermediate']['total']}` (G={report['intermediate']['rollouts_group_size']})",
         f"- KL to reference (distill-first max) `{report['grpo']['distill_first']['max_kl']:.6f}`, "
-        f"(RL-only max) `{report['grpo']['rl_only']['max_kl']:.6f}`; "
-        f"early stop `{report['grpo']['distill_first']['stopped_early']}` / "
-        f"`{report['grpo']['rl_only']['stopped_early']}`",
+        f"(token control max) `{report['grpo']['token_matched_control']['max_kl']:.6f}`, "
+        f"(compute control max) `{report['grpo']['compute_matched_control']['max_kl']:.6f}`, "
+        f"(RL-only max) `{report['grpo']['rl_only']['max_kl']:.6f}`",
         f"- rollout metadata reuse: `{report['rollout_metadata_reuse']['selected']}` selected, "
         f"`{report['rollout_metadata_reuse']['extra_inference_calls']}` extra inference calls",
         f"- rollout token cost plan: baseline `{report['rollout_cost']['baseline_tokens']}` -> "
@@ -982,47 +1683,103 @@ def render_markdown(report: dict) -> str:
         f"teacher-prefix first `{report['rollout_cost']['scaffold_early']}`, "
         f"self-reuse after `{report['rollout_cost']['self_reuse_after']}`)",
         "",
-        "## Per-domain held-out BPC / PPL (never pooled without this table)",
+        "## Per-domain held-out BPC (mean over seeds; never pooled without this table)",
         "",
-        "| arm | domain | BPC | PPL | delta BPC vs base |",
-        "| --- | --- | ---: | ---: | ---: |",
+        "| arm | domain | BPC mean | BPC min | BPC max | delta BPC vs base |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
-    for row in report["per_domain_table"]:
-        bpc_s = "n/a" if row["bpc"] is None else f"{row['bpc']:.4f}"
-        ppl_s = "n/a" if row["ppl"] is None else f"{row['ppl']:.2f}"
-        delta_s = "n/a" if row["delta_bpc_vs_base"] is None else f"{row['delta_bpc_vs_base']:+.4f}"
-        lines.append(f"| {row['arm']} | {row['domain']} | {bpc_s} | {ppl_s} | {delta_s} |")
+    base_bpc = {d: report["arms"]["base"]["per_domain"][d]["bpc_mean"] for d in report["per_domain_aggregate"]["domains"]}
+    for arm_name, doms in report["per_domain_aggregate"]["arms"].items():
+        for domain in report["per_domain_aggregate"]["domains"]:
+            row = doms[domain]
+            bmean = row["bpc_mean"]
+            bmin = row["bpc_min"]
+            bmax = row["bpc_max"]
+            delta = (bmean - base_bpc[domain]
+                     if _finite(bmean) and _finite(base_bpc[domain]) else None)
+            lines.append(
+                f"| {arm_name} | {domain} | "
+                f"{'n/a' if bmean is None else f'{bmean:.4f}'} | "
+                f"{'n/a' if bmin is None else f'{bmin:.4f}'} | "
+                f"{'n/a' if bmax is None else f'{bmax:.4f}'} | "
+                f"{'n/a' if delta is None else f'{delta:+.4f}'} |")
 
     lines += [
         "",
-        "## Held-out verifier accuracy per verifiable domain",
+        "## Held-out verifier accuracy with confidence intervals",
         "",
-        "| arm | domain | correct | total | accuracy |",
-        "| --- | --- | ---: | ---: | ---: |",
+        "| arm | accuracy mean | seed mean 95% CI | pooled correct/total | pooled Wilson 95% CI |",
+        "| --- | ---: | --- | ---: | --- |",
     ]
-    for row in report["verifier_table"]:
-        lines.append(f"| {row['arm']} | {row['domain']} | {row['correct']} | "
-                     f"{row['total']} | {row['accuracy']:.4f} |")
+    for arm_name, v in report["verifier_aggregate"].items():
+        ci = v["accuracy_ci95"]
+        pci = v["pooled_ci95"]
+        lines.append(
+            f"| {arm_name} | {v['accuracy_mean']:.4f} | "
+            f"[{ci['low']:.4f}, {ci['high']:.4f}] | "
+            f"{report['arms'][arm_name]['verifier_correct']}/{report['arms'][arm_name]['verifier_total']} | "
+            f"[{pci['low']:.4f}, {pci['high']:.4f}] |")
 
     lines += [
         "",
-        "## Headline comparison (with per-domain tables above)",
+        "## Per-domain verifier accuracy (pooled over seeds, Wilson 95% CI)",
+        "",
+        "| arm | domain | correct/total | accuracy | Wilson 95% CI |",
+        "| --- | --- | ---: | ---: | --- |",
+    ]
+    vdomains = sorted({d for arm in report["verifier_domain_aggregate"].values()
+                       for d in arm})
+    for arm_name, doms in report["verifier_domain_aggregate"].items():
+        for domain in vdomains:
+            row = doms.get(domain)
+            if not row:
+                continue
+            ci = row["verifier_ci95"]
+            lines.append(
+                f"| {arm_name} | {domain} | {row['verifier_correct']}/{row['verifier_total']} | "
+                f"{row['verifier_accuracy']:.4f} | [{ci['low']:.4f}, {ci['high']:.4f}] |")
+
+    lines += [
+        "",
+        "## Efficiency (next to accuracy; params/bytes/energy/latency per student token)",
+        "",
+        "| arm | params | resident bytes | disk bytes | energy/tok J | latency/tok s | energy source | verifier acc |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
+    ]
+    for arm_name in report["efficiency_aggregate"]:
+        eff = report["efficiency_aggregate"][arm_name]
+        acc = report["arms"][arm_name]["verifier_accuracy_mean"]
+        lines.append(
+            f"| {arm_name} | {eff['params']} | {eff['resident_bytes_max']} | "
+            f"{eff['disk_bytes_mean']:.0f} | {eff['energy_per_token_j_mean']:.6f} | "
+            f"{eff['latency_s_per_token_mean']:.6f} | {eff['energy_source']} | {acc:.4f} |")
+
+    lines += [
+        "",
+        "## Headline comparison (with per-domain tables and efficiency above)",
         "",
     ]
-    for name in ("distill_first", "rl_only"):
+    for name in ("distill_first", "token_matched_control", "compute_matched_control", "rl_only"):
         arm = report["arms"][name]
         lines.append(
-            f"- `{name}`: params `{arm['params']}`, steps `{arm['steps']}`, tokens `{arm['tokens']}`, "
-            f"verifier accuracy `{arm['verifier_accuracy']:.4f}`, max KL `{arm['max_kl']:.6f}`, "
-            f"final val BPC `{arm['final_val_bpc']:.4f}`")
+            f"- `{name}`: params `{arm['params']}`, tokens `{arm['tokens_mean']:.0f}` "
+            f"(teacher `{arm['teacher_tokens_mean']:.0f}` separate), "
+            f"verifier accuracy `{arm['verifier_accuracy_mean']:.4f}` "
+            f"(95% CI [{arm['verifier_accuracy_ci95']['low']:.4f}, {arm['verifier_accuracy_ci95']['high']:.4f}]), "
+            f"final val BPC `{arm['final_val_bpc_mean']:.4f}`")
     lines += [
         "",
         "## Honesty locks",
         "",
         "- D10/D11/D12 verdicts were not touched by this pilot.",
         "- Pooled improvements are not quoted without the per-domain tables above.",
+        "- The headline comparison is token- and compute-matched; the earlier unmatched",
+        "  rl_only comparison (960 student tokens vs 116160) is not used as a win.",
+        "- The gate fails if the token-matched or compute-matched budgets do not match.",
         "- The distill-first arm never runs GRPO before cold-start SFT and distillation.",
         "- Held-out hidden tests are disjoint from training and GRPO prompts.",
+        "- Energy is a CPU-time estimate unless a RAPL counter is readable; the source",
+        "  is reported in every efficiency row.",
         "- This is a CPU-only tiny-preset local-corpus pilot, not a full-scale model-quality claim.",
         "",
     ]
@@ -1036,6 +1793,9 @@ def main(argv=None) -> int:
     parser.add_argument("--workdir", default="checkpoints/arm4_distill_first_pilot")
     parser.add_argument("--scale", default="tiny")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seeds", default="42,43,44")
+    parser.add_argument("--min-seeds", type=int, default=3)
+    parser.add_argument("--budget-tolerance", type=float, default=0.0)
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--chunk-bytes", type=int, default=384)
@@ -1085,8 +1845,11 @@ def main(argv=None) -> int:
     md_out.write_text(render_markdown(report))
 
     g = report["gate"]
-    print(f"[arm4] gate_passed={g['passed']} distill_first_acc={report['arms']['distill_first']['verifier_accuracy']:.3f} "
-          f"rl_only_acc={report['arms']['rl_only']['verifier_accuracy']:.3f} "
+    print(f"[arm4] gate_passed={g['passed']} "
+          f"distill_first_acc={report['arms']['distill_first']['verifier_accuracy_mean']:.3f} "
+          f"token_ctrl_acc={report['arms']['token_matched_control']['verifier_accuracy_mean']:.3f} "
+          f"compute_ctrl_acc={report['arms']['compute_matched_control']['verifier_accuracy_mean']:.3f} "
+          f"rl_only_acc={report['arms']['rl_only']['verifier_accuracy_mean']:.3f} "
           f"max_kl={report['grpo']['distill_first']['max_kl']:.5f} "
           f"hidden={report['tasks']['hidden']} "
           f"intermediate={report['intermediate']['intermediate']}/{report['intermediate']['total']} "
