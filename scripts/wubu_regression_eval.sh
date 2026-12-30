@@ -4198,6 +4198,9 @@ gate_T() {
             tests.test_wubu_gpu_orchestrator.OrchestratorEndToEndTests.test_status_end_to_end \
             >"$orch_log" 2>&1 || orch_rc=$?
         fi
+        if [ "$orch_rc" -eq 0 ]; then
+          python3 tests/test_wubu_gpu_us_executor.py >>"$orch_log" 2>&1 || orch_rc=$?
+        fi
         if [ "$orch_rc" -ne 0 ]; then
           ok=0
           detail="AetherHub GPU orchestrator unit tests failed"

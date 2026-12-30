@@ -544,13 +544,21 @@ class OrchestratorEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
         self._state_tmp = tempfile.TemporaryDirectory(prefix="wubu_orch_state_")
         self.state_dir = Path(self._state_tmp.name)
+        # Isolate from the host's real OAuth credentials: aetherhub doctor reads
+        # ~/.kaggle and ~/.config/colab-cli straight from HOME.
+        self._home_tmp = tempfile.TemporaryDirectory(prefix="wubu_orch_home_")
+        home = Path(self._home_tmp.name)
         self._env = mock.patch.dict(
             os.environ,
             {
+                "HOME": str(home),
                 "AETHERHUB_BIN": str(VENV_AETHERHUB),
                 "WUBU_GPU_FULL_SEND_STATE": "",
                 "WUBU_GPU_VALIDATED_STAMP": "",
                 "WUBU_GPU_BUDGET_CAP_USD": "",
+                "WUBU_KAGGLE_CREDENTIALS": str(home / "absent-kaggle-credentials.json"),
+                "AETHERHUB_COLAB_CONFIG_DIR": str(home / "absent-colab-cli"),
+                "WUBU_COLAB_ACCOUNT": "token.account1.json",
             },
             clear=False,
         )
@@ -558,6 +566,7 @@ class OrchestratorEndToEndTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._env.stop()
+        self._home_tmp.cleanup()
         self._state_tmp.cleanup()
 
     def test_doctor_end_to_end(self) -> None:

@@ -28,6 +28,12 @@ and a hard validation preflight gate before any `--live` launch.
             ├── remote_executor.py       real notebook-gateway executor: allocate → upload
             │                            bundle+resume → run bootstrap → poll → fetch
             │                            checkpoint → always release (fails closed)
+            ├── us_gpu_executor.py       USA executor for kaggle_dual_t4 (kaggle CLI
+            │                            private GPU kernel) and colab_t4 (AetherHub
+            │                            compute/colab + colab_runtime helpers)
+            ├── us_colab_session.py      helper run under the AetherHub venv: allocates a
+            │                            Colab T4 runtime, moves files via the runtime
+            │                            proxy, runs scripts, and unassigns
             ├── aetherhub_session.py     helper run under the AetherHub venv: allocates a
             │                            free session via AetherHub's provider adapters
             └── AetherHubAdapter         wraps /workspace/.venvs/wubu-gpu/bin/aetherhub
@@ -181,6 +187,12 @@ logs, bundle, or commits.
   aetherhub auth kaggle --key-file /path/outside/repo/kaggle.json
   ```
 - Or env: `KAGGLE_USERNAME` + `KAGGLE_KEY`.
+- `us_gpu_executor.py` drives a private dual-T4 GPU kernel through the
+  installed Kaggle CLI: it reads the Kaggle CLI OAuth credentials at
+  `~/.kaggle/credentials.json` (override with `WUBU_KAGGLE_CREDENTIALS`),
+  stages the bundle + resume checkpoint in a private dataset, pushes
+  `kernels push --accelerator NvidiaTeslaT4`, polls `kaggle kernels status`,
+  and fetches `kaggle kernels output` before deleting the kernel and dataset.
 
 ### Google Colab T4 (15 GB; Pro/Ultra: L4/A100/H100/G4)
 - Account: Google account with Colab access.
@@ -192,6 +204,14 @@ logs, bundle, or commits.
 - On Pro/Ultra, pick higher-VRAM GPUs in AetherHub's compute settings
   (`gpu_order` in Colab settings) before launching.
 - AetherHub applies a 60-minute idle release and a 2.0 CCU low-balance floor.
+- `us_gpu_executor.py` reads `~/.config/colab-cli/token.account1.json`
+  (override with `WUBU_COLAB_ACCOUNT` / `AETHERHUB_COLAB_CONFIG_DIR`) through
+  AetherHub's `compute/colab.py` + `compute/colab_runtime.py` helpers run in
+  the AetherHub venv; the plain `colab --auth adc` path rejects that file.
+  It allocates a T4 runtime, uploads via the runtime contents proxy, runs the
+  bootstrap with `execute_script`, polls, fetches the checkpoint, and always
+  unassigns the runtime. `aetherhub doctor --json` reports Colab accounts as
+  `N account(s)`, which the orchestrator now treats as authenticated.
 
 Verify all providers after login:
 
@@ -391,6 +411,10 @@ the zero-spend breaker, bundle round-trip, and the validation stamp.
 | `WUBU_REPO_ROOT` | Repository root override |
 | `MODELSCOPE_API_TOKEN` | ModelScope auth env |
 | `KAGGLE_USERNAME` / `KAGGLE_KEY` | Kaggle auth env |
+| `WUBU_KAGGLE_CREDENTIALS` | Kaggle OAuth credentials path (default `~/.kaggle/credentials.json`) |
+| `KAGGLE_BIN` | Explicit `kaggle` CLI path (default: AetherHub venv sibling or PATH) |
+| `WUBU_COLAB_ACCOUNT` | Colab token filename (default `token.account1.json`) |
+| `AETHERHUB_COLAB_CONFIG_DIR` | Colab token directory (default `~/.config/colab-cli`) |
 | `COLAB_CREDENTIALS` | Colab credentials env (if used) |
 
 ---
@@ -424,6 +448,7 @@ the zero-spend breaker, bundle round-trip, and the validation stamp.
   -p "test_wubu_gpu_orchestrator.py" -v
 python3 -m unittest discover -s tests -p "test_wubu_gpu_orchestrator.py" -v
 python3 tests/test_wubu_gpu_remote_executor.py -v   # fake AetherHub server lifecycle (Gate DB)
+python3 tests/test_wubu_gpu_us_executor.py -v       # fake Kaggle CLI + fake Colab runtime
 
 # CLI smoke checks
 ./scripts/wubu_gpu_full_send.sh doctor
@@ -446,6 +471,11 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
   publish, verify, resumable transfer, handoff.
 - `tools/gpu_full_send/remote_executor.py` — real notebook-gateway executor
   (allocate, upload, run, poll, fetch, always release; fails closed).
+- `tools/gpu_full_send/us_gpu_executor.py` — real Kaggle Dual T4 + Colab T4
+  executors (allocate, upload, run bootstrap, poll, fetch checkpoint through
+  the bridge, always release).
+- `tools/gpu_full_send/us_colab_session.py` — AetherHub-venv helper for the
+  Colab runtime (compute/colab.py + compute/colab_runtime.py).
 - `tools/gpu_full_send/aetherhub_session.py` — AetherHub-venv helper that
   allocates/releases the free session through AetherHub's provider adapters.
 - `tools/gpu_full_send/orchestrator.py` — the full-send CLI.
@@ -453,3 +483,4 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 - `tools/gpu_full_send/config.template.json` — registry override template.
 - `scripts/wubu_gpu_full_send.sh` — venv-aware wrapper.
 - `tests/test_wubu_gpu_orchestrator.py` — end-to-end test suite.
+- `tests/test_wubu_gpu_us_executor.py` — fake-only US executor tests.

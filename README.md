@@ -42,6 +42,7 @@ python3 scripts/wubu_dory_ripper.py --offline-self-test
 Verified offline on CPU. `launch --live` now runs the real AetherHub
 notebook-gateway executor (allocate → upload bundle+resume → bootstrap →
 poll → fetch checkpoint → release) and fails closed with no working executor.
+The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools/gpu_full_send/us_gpu_executor.py`, and `1 account(s)` counts as authenticated.
 Live GPU dispatch still requires a free pool to be authenticated through the
 isolated AetherHub CLI
 (`/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json`; the wheel exposes a

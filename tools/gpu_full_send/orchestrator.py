@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -28,11 +29,13 @@ if __package__ in (None, ""):
     from tools.gpu_full_send import checkpoint_bridge as bridge_mod
     from tools.gpu_full_send import provider_registry as registry
     from tools.gpu_full_send import remote_executor as executor_mod
+    from tools.gpu_full_send import us_gpu_executor as us_executor_mod
 else:
     from . import bundle as bundle_mod
     from . import checkpoint_bridge as bridge_mod
     from . import provider_registry as registry
     from . import remote_executor as executor_mod
+    from . import us_gpu_executor as us_executor_mod
 
 DEFAULT_AETHERHUB_PATHS = ("/workspace/.venvs/wubu-gpu/bin/aetherhub",)
 BUNDLE_DEFAULT_RELPATH = Path("dist") / bundle_mod.BUNDLE_NAME
@@ -47,7 +50,8 @@ REQUIRED_SOURCE_FILES = (
     "tools/gpu_full_send/remote_bootstrap.sh",
 )
 
-AUTH_READY_VALUES = {"configured", "ready", "ok", "valid", "authenticated"}
+AUTH_READY_VALUES = {"configured", "ready", "ok", "valid", "authenticated", "1 account(s)"}
+AUTH_ACCOUNT_PATTERN = re.compile(r"^[1-9]\d*\s+account\(s\)$")
 
 
 @dataclass
@@ -188,10 +192,13 @@ class AetherHubAdapter:
 
     def provider_auth_map(self) -> dict[str, str | None]:
         auth = self.auth_status()
+        kaggle = auth.get("kaggle")
+        if not AetherHubAdapter.is_authenticated(kaggle) and us_executor_mod.kaggle_credentials_present():
+            kaggle = "configured"
         mapping = {
             "modelscope_amd": auth.get("modelscope"),
             "radeon_cloud": auth.get("radeon"),
-            "kaggle_dual_t4": auth.get("kaggle"),
+            "kaggle_dual_t4": kaggle,
             "modelscope_nvidia_a10": auth.get("modelscope"),
             "colab_t4": auth.get("colab"),
         }
@@ -201,7 +208,10 @@ class AetherHubAdapter:
     def is_authenticated(value: str | None) -> bool:
         if not value:
             return False
-        return value.strip().lower() in AUTH_READY_VALUES
+        text = value.strip().lower()
+        if text in AUTH_READY_VALUES:
+            return True
+        return AUTH_ACCOUNT_PATTERN.match(text) is not None
 
     def ensure_server(self) -> CommandResult:
         if self.binary is None:
@@ -924,11 +934,13 @@ def launch_plan(
             report["status"] = "failed"
             return 6, {**report, "ok": False, "error": "remote launch hook failed"}
     else:
-        exec_obj = (
-            executor
-            if executor is not None
-            else executor_mod.RemoteExecutor(root, state_dir, allocator=allocator)
-        )
+        if executor is not None:
+            exec_obj = executor
+        elif selected.key in us_executor_mod.US_SUPPORTED_PROVIDERS:
+            exec_obj = us_executor_mod.USGPUExecutor(root, state_dir)
+        else:
+            exec_obj = executor_mod.RemoteExecutor(root, state_dir, allocator=allocator)
+        executor_kind = getattr(exec_obj, "kind", "aetherhub-notebook-gateway")
         available, reason = exec_obj.available(selected.key)
         if not available:
             state = _read_json_if_present(state_path) or {}
@@ -944,7 +956,7 @@ def launch_plan(
             )
             bridge_mod.atomic_write_json(state_path, state)
             report["executor"] = {
-                "kind": "aetherhub-notebook-gateway",
+                "kind": executor_kind,
                 "available": False,
                 "reason": reason,
             }
@@ -983,7 +995,7 @@ def launch_plan(
             )
             bridge_mod.atomic_write_json(state_path, state)
             report["executor"] = {
-                "kind": "aetherhub-notebook-gateway",
+                "kind": executor_kind,
                 "available": True,
                 "ok": False,
                 "error": str(exc),
