@@ -84,3 +84,5 @@
 - 2026-12-30: folded into main: swarm-l153-audit-L-retry.
 
 - 2026-12-30: folded into main: swarm-l150-hermes-8219414900-fix.
+
+- 2026-12-30: folded into main: cuda-real-bench.
