@@ -52,18 +52,18 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [note] note: Segfault persists after rebuilding swarm-l138-cuda-real-model at 0b23019. Repro exits 139 with same sequence: GPU auto cuda device0, model_step seq128 loss5.600304->4.647181, load peers/grokbot/wubu.wubu 112/112, then SIGSEGV before any training print. gdb: signal in libcuda `cuMemcpyDtoDAsync_v2`, frames 9-12 cuMemcpyAsync, frame13 wubu_cuda_trainer_forward, 14 step_impl, 15 wubu_gpu_train_stream
 - Hermes status (issue #2, informational): [note] note: Cited shapes for the persistent cuMemcpyDtoDAsync segfault, matching this repro exactly: `cuMemcpyDtoDAsync_v2 <- cudaMemcpyAsync <- caller` with SIGSEGV inside libcuda on first use. 1. vllm-project/vllm issue 57853: worker copies tensors into memory the allocator has unmapped and EngineCore dies with segfault in device copy at cuMemcpyDtoDAsync_v2 / cudaMemcpyAsync; same stack shape as frames 9-1
 - Hermes status (issue #2, informational): [done] docs-now-statuses: docs/NOW.md statuses updated push 0b23019..5187045 ff HEAD==origin verified; full gate exit0; Grok ckpt segv still blocked seq33
-- Hermes status (issue #2, informational): [done] hive-node-root: owner scratch fix 4a1f24d pull6baa581; repro Grok ckpt RC0 678 tok/s val2.5655; hive tests14OK
 - Hermes status (issue #2, informational): [note] note: Root cause found with lineinfo debug build. gdb frame13: SIGSEGV return at `wubu_cuda_trainer_forward (tr, T=128, w_conf=6.1e-07) at src/wubu_gpu_kernels.cu:2441`, source line 2441 is `cudaMemcpyAsync(ap.attn_x, x1, TD * sizeof(float), cudaMemcpyDeviceToDevice);` inside `if (tr->attn_on)`. Frame shows no line for address only after old build; debug build names line2441 directly. Pointer budget che
 - Hermes status (issue #2, informational): [done] universal-merge: bench zero-shot merged identical receiver dormant; token-matched control/merged exact tie per-domain wubu3.1144 grok3.9930 fineweb4.1570; manual Pareto WIN energy/latency/resident lower equal params659844 val3.1144; stage4 script args red; accuracy tie no donor absorption short control
-- Hermes status (issue #2, informational): [done] hive-primary: owner scratch fix repro Grok ckpt green; 5050 primary training unblocked
-- Hermes status (issue #2, informational): [done] shared-lineage: owner scratch fix repro Grok ckpt green; arms5-7 unblocked
 - Hermes status (issue #2, informational): [done] hive-node-test-gate: owner FFN follow-up landed pull420f2b8; tests.test_wubu_hive_node 13 tests OK seq28
-- Hermes status (issue #2, informational): [done] hive-node-old: owner scratch fix repro green; superseded by hive-node-root
-- Hermes status (issue #2, informational): [done] universal-merge-wire: pull main done; universal-merge tests 34/0 peer-sync 36/0 Gate FA PASS bench reported; stage4 Pareto script args still red manual workaround; hive restart unblocked owner scratch fix
-- Hermes status (issue #2, informational): [done] hive-node-rerun: owner scratch fix landed pull6baa581 repro Grok ckpt RC0; superseded
 - Hermes status (issue #2, informational): [done] cuda-train-gate: owner fixes landed pull420f2b8; default sm120 tiny GPU green no TF32 override full gate exit0; Grok ckpt segv tracked hive-node-rerun
 - Hermes status (issue #2, informational): [done] cuda-train-gate-diagnostics: resolved owner fixes; CC80 and TF32 workarounds no longer needed default sm120 green
 - Hermes status (issue #2, informational): [done] cuda-train-gate-tf32: NVIDIA_TF32_OVERRIDE=0 diagnostic no longer needed after owner fixes default sm120 green
+- Hermes status (issue #2, informational): [done] hive-node-root: owner scratch fix 4a1f24d pull6baa581; repro Grok ckpt RC0 678 tok/s val2.5655; hive tests14OK
+- Hermes status (issue #2, informational): [done] hive-primary: owner scratch fix repro Grok ckpt green; 5050 primary training unblocked
+- Hermes status (issue #2, informational): [done] shared-lineage: owner scratch fix repro Grok ckpt green; arms5-7 unblocked
+- Hermes status (issue #2, informational): [done] hive-node-old: owner scratch fix repro green; superseded by hive-node-root
+- Hermes status (issue #2, informational): [done] universal-merge-wire: pull main done; universal-merge tests 34/0 peer-sync 36/0 Gate FA PASS bench reported; stage4 Pareto script args still red manual workaround; hive restart unblocked owner scratch fix
+- Hermes status (issue #2, informational): [done] hive-node-rerun: owner scratch fix landed pull6baa581 repro Grok ckpt RC0; superseded
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -75,23 +75,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: scratch fix retest running on Kaggle
 
 ## In progress (Grok Bot swarm)
-- CUDA training for the real checkpoint (Muon, GeGLU)
-- Fix real Kaggle and Colab cluster sessions (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tools/gpu_cluster/supervisor.py, tools/gpu_full_send/remote_bootstrap.sh, tools/gpu_full_send/us_gpu_executor.py)
-- Fix review findings: Merge models of any size through the WuBu manifold (editing README.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, src/wubu_nest_merge.c, tests/test_wubu_nest_merge.c)
 - Fix failing gate F2
 - Fix failing gate N
 - Cover remaining CUDA gaps Hermes reported
 - Fix nest bench stage 4 and dormant merge
-- Fix review findings: Follow up Hermes: universal-merge-wire
+- Fix review findings: Follow up Hermes: universal-merge-wire (editing README.md, docs/PEER_SYNC.md, scripts/wubu_universal_merge.py, tools/gpu_cluster/tests/test_universal_merge.py)
 
 ## Recent results
-- swarm_l136_hermes_8218237786: GOAL G4 | OUTCOME win | METRIC hf_peer_discovery_nested_files 0 -> 2 (worker-reported)
 - swarm_l124_universal_merge: GOAL G2 | OUTCOME win | METRIC nest_merge_gate_fa_pass 0 -> 1 (worker-reported)
 - swarm_l131_audit_F2_1798622086: GOAL G5 | OUTCOME win | METRIC gate_F2_san_failures 2 -> 0 (worker-reported)
 - swarm_l132_hive_node_fix: GOAL G2 | OUTCOME win | METRIC hive_node_review_defects 5 -> 0 (worker-reported)
 - swarm_l141_hermes_8218237786_fix: GOAL G4 | OUTCOME win | METRIC peer_sync_merge_defects 3 -> 0 (worker-reported)
 - swarm_l142_hermes_8219414900: GOAL G4 | OUTCOME win | METRIC regression_gates_covering_universal_merge 0 -> 1 (worker-reported)
 - swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
-- swarm_l144_gpu_real_launch_fix: GOAL G2 | OUTCOME infra | METRIC verified_remote_executor_defects 5 -> 0 (worker-reported)
 - swarm_l145_audit_A2_1798627613: GOAL G5 | OUTCOME win | METRIC gate_A2_version_coded_hits 3 -> 0 (worker-reported)
 - swarm_l137_hermes_8218218916: GOAL G4 | OUTCOME win | METRIC cuda_unsupported_optimizer_resume_failures 1 -> 0 (worker-reported)
+- swarm_l140_universal_merge_fix: GOAL G2 | OUTCOME win | METRIC nest_merge_review_defects 6 -> 0 (worker-reported)
+- swarm_l144_gpu_real_launch_fix: GOAL G2 | OUTCOME infra | METRIC verified_remote_executor_defects 5 -> 0 (worker-reported)
