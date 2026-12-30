@@ -8925,16 +8925,6 @@ static void muon_matrix_dims(const WuBuModel *m, int which, size_t *rows, size_t
     }
 }
 
-WuBuAdamWConfig wubu_adamw_config_default(void)
-{
-    WuBuAdamWConfig cfg;
-    cfg.beta1 = 0.9;
-    cfg.beta2 = 0.95;
-    cfg.eps = 1e-8;
-    cfg.weight_decay = 0.01;
-    return cfg;
-}
-
 /* Production AdamW update over the model's parameter-segment layout. Shared by
  * apply_optimizer_update (CPU training loop) and gpu_model_optimizer_step (GPU
  * dispatch path) so both apply the same bias correction and decoupled weight

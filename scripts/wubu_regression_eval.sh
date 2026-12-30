@@ -289,6 +289,7 @@ CONFIG_SPEC = {
     "gate_at_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
     "gate_at_max_bn2":         {"default": 1.0,    "type": "float", "min": 0.000001, "max": 10.0},
     "gate_at_max_kl":          {"default": 1.0,    "type": "float", "min": 0.000001, "max": 1000.0},
+    "gate_db_defaults_tol":    {"default": 1e-12,  "type": "float", "min": 0.0,    "max": 1.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -920,6 +921,7 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AT_SEED": values["gate_at_seed"],
         "CFG_GATE_AT_MAX_BN2": values["gate_at_max_bn2"],
         "CFG_GATE_AT_MAX_KL": values["gate_at_max_kl"],
+        "CFG_GATE_DB_DEFAULTS_TOL": values["gate_db_defaults_tol"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1666,6 +1668,7 @@ def cmd_self_test(argv):
                  "gate_at_steps": 4, "gate_at_seed": 7,
                  "gate_au_steps": 4, "gate_au_seed": 7,
                  "gate_at_max_bn2": 0.8, "gate_at_max_kl": 0.9,
+                 "gate_db_defaults_tol": 1e-9,
                  "artifact_budget_mb": 10.0,
                  "history_max_records": 5, "seed": 7, "fuzz_lengths": 10,
                  "fuzz_seed": 9, "offline": "online"}
@@ -5292,6 +5295,65 @@ gate_BL() {
   gate_wubuos_run BL wubu_os_token_quota wubu_os_token_quota_gate.py \
     wubu.os_token_quota_gate_result "Gate BL: wubuos per-task token quota passed" \
     --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_DB() {
+  gate_begin DB local
+  local log="${GATE_TMP}/db.log"
+  local src="${GATE_TMP}/cuda_kernel_link_contract.cpp"
+  local bin="${GATE_TMP}/cuda_kernel_link_contract"
+  cat >"$src" <<'CPPDB'
+#include "wubu_gpu_backend.h"
+#include "wubu_gpu_kernel_math.h"
+#include <cstdio>
+int main(void)
+{
+    WuBuAdamWConfig cfg = wubu_adamw_config_default();
+    std::printf("%.17g %.17g %.17g %.17g\n",
+                cfg.beta1, cfg.beta2, cfg.eps, cfg.weight_decay);
+    return 0;
+}
+CPPDB
+  local ok=1
+  if ! g++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Isrc "$src" -o "$bin" >"$log" 2>&1; then
+    ok=0
+  elif ! "$bin" >"${GATE_TMP}/db_values.txt" 2>>"$log"; then
+    ok=0
+  elif ! python3 - "${GATE_TMP}/db_values.txt" "$CFG_GATE_DB_DEFAULTS_TOL" >>"$log" 2>&1 <<'PYDB'
+import sys
+vals = [float(x) for x in open(sys.argv[1]).read().split()]
+tol = float(sys.argv[2])
+want = [0.9, 0.95, 1e-8, 0.01]
+assert len(vals) == 4, vals
+for got, exp in zip(vals, want):
+    assert abs(got - exp) <= tol, (got, exp, tol)
+PYDB
+  then
+    ok=0
+  fi
+  if ! python3 - >>"$log" 2>&1 <<'PYSCANDB'
+import glob
+import re
+cu = open("src/wubu_gpu_kernels.cu").read()
+calls = set(re.findall(r"\b(wubu_[A-Za-z0-9_]+)\s*\(", cu))
+defs = set(re.findall(r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{", cu))
+inline = set()
+for path in glob.glob("include/*.h") + glob.glob("src/*.h"):
+    text = open(path).read()
+    inline.update(re.findall(
+        r"\b(?:static\s+inline|WUBU_KMATH_QUAL)[^;{]*?\b(wubu_[A-Za-z0-9_]+)\s*\(", text))
+missing = sorted(calls - defs - inline)
+assert not missing, "unresolved wubu_* symbols in wubu_gpu_kernels.cu: %s" % missing
+PYSCANDB
+  then
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate DB: standalone CUDA kernel TU resolves all wubu_* calls (header-inline wubu_adamw_config_default links+values)" DB
+  else
+    tail -n 20 "$log" >&2
+    gate_fail DB "Gate DB: CUDA kernel standalone link contract broken" E_CUDA_LINK
+  fi
 }
 
 # ---- Scheduler ---------------------------------------------------------------
