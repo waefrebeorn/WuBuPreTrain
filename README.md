@@ -598,3 +598,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: feat/swarm-l95-niah.
 
 - Training runs on two machines, the Grok Bot cloud host and the WuBuHermes laptop; see docs/NOW.md.
+
+- The build now links the LLB module (`src/wubu_llb.c`).
