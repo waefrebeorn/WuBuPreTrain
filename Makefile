@@ -256,6 +256,7 @@ TEST_SUITES := aether_sync anti_larp arm3_self_teacher arm4_distill_first ball_l
               wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn wubu_os_rename_pin wubu_space register wubu_distill_threadsafe
 TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train frontier_gauntlet_redteam hive hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl \
+               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl live_rl_gradcheck \
                math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
                nemo_opt_ns_scale nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world omni_world_gyration physics_scale \

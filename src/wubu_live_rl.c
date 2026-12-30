@@ -756,6 +756,65 @@ int wubu_live_rl_validate_cfg(const WuBuLiveRlCfg *cfg)
     return WUBU_LIVE_RL_OK;
 }
 
+/* PPO/GRPO ratio and k3 KL are defined over the digit-restricted policy
+ * p_digit = softmax over '0'..'9'.  wubu_seq_last_token_loss_grad() returns
+ * the gradient of the full-vocabulary cross-entropy, which also pulls on the
+ * digit renormaliser Z = sum_d p_full('0' + d):
+ *   -log p_digit(a) = -log p_full(a) + log Z
+ *   grad(-log p_digit(a)) = grad(-log p_full(a))
+ *                         - sum_d p_digit(d) * grad(-log p_full(d))
+ * Without the renormalisation correction the update is scaled by Z (tiny for
+ * byte-vocabulary models) and leaks probability mass onto non-digit tokens. */
+static int live_digit_policy_grad(const WuBuModel *m, uint8_t *toks,
+                                  size_t prefix_len, uint32_t action,
+                                  const double *p_digit,
+                                  double *grad_out, double *grad_tmp,
+                                  double *out_max_bn2)
+{
+    if (!m || !toks || !p_digit || !grad_out || !grad_tmp) return -1;
+    const size_t n_params = m->n_params;
+    memset(grad_out, 0, n_params * sizeof(double));
+    for (uint32_t d = 0u; d < WUBU_LIVE_RL_ACTION_VOCAB; d++) {
+        const double weight = (d == action ? 1.0 : 0.0) - p_digit[d];
+        if (fabs(weight) < 1e-15) continue;
+        toks[prefix_len] = (uint8_t)('0' + d);
+        memset(grad_tmp, 0, n_params * sizeof(double));
+        double bn2 = 0.0;
+        (void)wubu_seq_last_token_loss_grad(m, toks, prefix_len + 1u,
+                                            grad_tmp, &bn2);
+        if (out_max_bn2 && bn2 > *out_max_bn2) *out_max_bn2 = bn2;
+        for (size_t k = 0u; k < n_params; k++) {
+            if (!isfinite(grad_tmp[k])) return -1;
+            grad_out[k] += weight * grad_tmp[k];
+        }
+    }
+    toks[prefix_len] = (uint8_t)('0' + action);
+    return 0;
+}
+
+int wubu_live_rl_digit_policy_grad(const WuBuModel *m, const uint8_t *tokens,
+                                   size_t prefix_len, uint32_t action,
+                                   double *grad_out, double *out_max_bn2)
+{
+    if (!m || !tokens || !grad_out || m->n_params == 0u) return WUBU_LIVE_RL_ERR_ARG;
+    if (action >= WUBU_LIVE_RL_ACTION_VOCAB || prefix_len == 0u ||
+        prefix_len >= WUBU_LIVE_RL_PROMPT_MAX) return WUBU_LIVE_RL_ERR_ARG;
+    uint8_t toks[WUBU_LIVE_RL_PROMPT_MAX + WUBU_LIVE_RL_DIGITS_MAX];
+    memcpy(toks, tokens, prefix_len);
+    toks[prefix_len] = (uint8_t)('0' + action);
+    float logits[WUBU_MODEL_VOCAB];
+    if (wubu_seq_logits(m, toks, prefix_len, live_active_loops(m), logits) != 0)
+        return WUBU_LIVE_RL_ERR_VERIFIER;
+    double p_digit[WUBU_LIVE_RL_ACTION_VOCAB];
+    live_digit_probs(logits, p_digit);
+    double *tmp = (double *)malloc(m->n_params * sizeof(double));
+    if (!tmp) return WUBU_LIVE_RL_ERR_NOMEM;
+    int rc = live_digit_policy_grad(m, toks, prefix_len, action, p_digit,
+                                    grad_out, tmp, out_max_bn2);
+    free(tmp);
+    return rc == 0 ? WUBU_LIVE_RL_OK : WUBU_LIVE_RL_ERR_VERIFIER;
+}
+
 /* ==========================================================================
  * Live GRPO/RLVR policy update for a single task group
  * ========================================================================== */
@@ -765,6 +824,7 @@ static int live_task_update(WuBuModel *m, const WuBuModel *ref,
                             LiveRollout *rollouts, uint32_t group,
                             const double *pos_adv, const WuBuLiveRlCfg *cfg,
                             double *grad_total, double *grad_one,
+                            double *grad_mix,
                             double *sum_loss, double *sum_kl, uint64_t *kl_terms,
                             double *max_kl, double *max_bn2, double *last_gnorm)
 {
@@ -822,16 +882,12 @@ static int live_task_update(WuBuModel *m, const WuBuModel *ref,
 
                 double coef = adv_i * rho_eff - cfg->beta * (1.0 - kl_ratio);
                 if (fabs(coef) > 1e-12) {
-                    toks[plen + j] = (uint8_t)('0' + a);
-                    memset(grad_one, 0, n_params * sizeof(double));
-                    double bn2 = 0.0;
-                    (void)wubu_seq_last_token_loss_grad(m, toks, plen + j + 1u,
-                                                        grad_one, &bn2);
-                    if (bn2 > *max_bn2) *max_bn2 = bn2;
-                    for (size_t k = 0u; k < n_params; k++) {
-                        if (!isfinite(grad_one[k])) return -1;
+                    if (live_digit_policy_grad(m, toks, plen + j, a, p,
+                                               grad_one, grad_mix,
+                                               max_bn2) != 0)
+                        return -1;
+                    for (size_t k = 0u; k < n_params; k++)
                         grad_total[k] += coef * grad_one[k];
-                    }
                 }
                 /* Keep the sampled prefix byte for the next token position. */
                 toks[plen + j] = (uint8_t)('0' + rollouts[i].digits[j]);
@@ -906,11 +962,12 @@ int wubu_live_rl_train(WuBuModel *m, const WuBuLiveRlCfg *cfg,
     double *pos_adv = (double *)calloc(POS_CAP, sizeof(double));
     double *grad_total = (double *)calloc(m->n_params, sizeof(double));
     double *grad_one = (double *)calloc(m->n_params, sizeof(double));
+    double *grad_mix = (double *)calloc(m->n_params, sizeof(double));
     float *ref_copy = (float *)malloc(m->n_params * sizeof(float));
     if (!rollouts || !pos_rewards || !pos_adv ||
-        !grad_total || !grad_one || !ref_copy) {
+        !grad_total || !grad_one || !grad_mix || !ref_copy) {
         free(rollouts); free(pos_rewards); free(pos_adv);
-        free(grad_total); free(grad_one); free(ref_copy);
+        free(grad_total); free(grad_one); free(grad_mix); free(ref_copy);
         live_snapshot_free(&origin); live_snapshot_free(&best);
         wubu_live_rl_suite_free(&suite);
         return WUBU_LIVE_RL_ERR_NOMEM;
@@ -966,6 +1023,7 @@ int wubu_live_rl_train(WuBuModel *m, const WuBuLiveRlCfg *cfg,
 
             int urc = live_task_update(m, &ref, task, rollouts, (uint32_t)G,
                                        pos_adv, cfg, grad_total, grad_one,
+                                       grad_mix,
                                        &sum_loss, &sum_kl, &kl_terms,
                                        &max_kl, &max_bn2, &last_gnorm);
             if (urc == WUBU_LIVE_RL_ERR_UNSTABLE) { unstable = true; break; }
@@ -1012,7 +1070,7 @@ int wubu_live_rl_train(WuBuModel *m, const WuBuLiveRlCfg *cfg,
     if (wubu_live_rl_evaluate(m, suite.held, suite.n_held, &ev_after) !=
         WUBU_LIVE_RL_OK) {
         free(rollouts); free(pos_rewards); free(pos_adv);
-        free(grad_total); free(grad_one); free(ref_copy);
+        free(grad_total); free(grad_one); free(grad_mix); free(ref_copy);
         live_snapshot_free(&origin); live_snapshot_free(&best);
         wubu_live_rl_suite_free(&suite);
         return WUBU_LIVE_RL_ERR_VERIFIER;
@@ -1043,6 +1101,7 @@ int wubu_live_rl_train(WuBuModel *m, const WuBuLiveRlCfg *cfg,
     free(pos_adv);
     free(grad_total);
     free(grad_one);
+    free(grad_mix);
     free(ref_copy);
     live_snapshot_free(&origin);
     live_snapshot_free(&best);
