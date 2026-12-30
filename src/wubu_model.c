@@ -9332,14 +9332,34 @@ int wubu_train(WuBuModel *m,
     double spike_lr_mult = 1.0;
 
     const bool async_step = (tcfg->async_step != 0);
+    const int async_delay = (tcfg->async_delay >= 1 && tcfg->async_delay <= 2)
+                                ? tcfg->async_delay : 1;
+    const int async_max_staleness = (tcfg->async_max_staleness > 0)
+                                        ? tcfg->async_max_staleness : 0;
+    const double async_stale_decay =
+        (tcfg->async_stale_decay > 0.0 && tcfg->async_stale_decay < 1.0)
+            ? tcfg->async_stale_decay : 1.0;
     double pending_loss = 0.0;
     uint32_t pending_active_loops = 1u;
     float *async_stash = NULL;
+    double *async_ring[2] = { accum_grad, NULL };
+    uint64_t async_ring_ver[2] = { 0u, 0u };
+    double async_ring_loss[2] = { 0.0, 0.0 };
+    uint32_t async_ring_loops[2] = { 1u, 1u };
+    int async_ring_count = 0;
+    float *async_ef_prev = NULL;
+    float *async_ef_before = NULL;
+    bool async_ef_primed = false;
+    uint64_t async_stale_dropped = 0u;
+    uint64_t async_steps_applied = 0u;
+    uint64_t async_launch_version = m->step;
     WuBuModel async_snap;
     memset(&async_snap, 0, sizeof(async_snap));
 
     if (async_step) {
-        printf("[WuBu ASYNC] bounded one-step delayed gradient pipeline (delay=1) enabled\n");
+        printf("[WuBu ASYNC] bounded delayed gradient pipeline (delay=%d max_staleness=%d stale_decay=%.3f ef=%s)\n",
+               async_delay, async_max_staleness, async_stale_decay,
+               tcfg->async_ef ? "on" : "off");
         fflush(stdout);
         async_stash = (float *)malloc(m->n_params * sizeof(float));
         if (!async_stash) {
@@ -9348,6 +9368,32 @@ int wubu_train(WuBuModel *m,
             wubu_compute_hive_destroy(&hive);
             free(last_good_params);
             return -1;
+        }
+        if (async_delay > 1) {
+            async_ring[1] = (double *)calloc(m->n_params, sizeof(double));
+            if (!async_ring[1]) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(async_stash);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                free(last_good_params);
+                return -1;
+            }
+        }
+        if (tcfg->async_ef) {
+            async_ef_prev = (float *)calloc(m->n_params, sizeof(float));
+            async_ef_before = (float *)malloc(m->n_params * sizeof(float));
+            if (!async_ef_prev || !async_ef_before) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(async_ef_prev);
+                free(async_ef_before);
+                free(async_ring[1]);
+                free(async_stash);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                free(last_good_params);
+                return -1;
+            }
         }
         /* Prologue: gradient at step 0 before any update is applied. */
         const uint64_t seed0 = rng_next(&rng) ^ (m->step + 1u);
@@ -9389,7 +9435,11 @@ int wubu_train(WuBuModel *m,
                         (unsigned long long)(m->step + 1u), w, hctx0.max_bn2_per_worker[w]);
             }
         }
-        memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
+        memcpy(async_ring[0], hive.agg_grad, m->n_params * sizeof(double));
+        async_ring_ver[0] = m->step;
+        async_ring_loss[0] = pending_loss;
+        async_ring_loops[0] = pending_active_loops;
+        async_ring_count = 1;
     }
 
     for (int s = 0; s < tcfg->steps; s++) {
@@ -9408,6 +9458,7 @@ int wubu_train(WuBuModel *m,
              * step-s update (gradient delayed by one step) runs on the optimizer. */
             if (s + 1 < tcfg->steps) {
                 uint64_t next_seed = rng_next(&rng) ^ (m->step + 2u);
+                async_launch_version = m->step;
                 next_active_loops = sample_active_loops(m, tcfg->stoch_loops, next_seed);
                 double next_mtp_w = (double)m->cfg.mtp_weight;
                 if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
@@ -9492,8 +9543,26 @@ int wubu_train(WuBuModel *m,
             step_loss *= inv_ga;
         }
 
+        double *apply_grad = accum_grad;
+        double async_stale_weight = 1.0;
+        bool async_stale_drop = false;
+        bool async_popped = false;
+        if (async_step && async_ring_count >= async_delay) {
+            apply_grad = async_ring[0];
+            uint64_t age = (m->step >= async_ring_ver[0])
+                               ? (m->step - async_ring_ver[0]) : 0u;
+            step_loss = async_ring_loss[0];
+            active_loops = async_ring_loops[0];
+            async_popped = true;
+            if (async_max_staleness > 0 && age > (uint64_t)async_max_staleness) {
+                async_stale_drop = true;
+            } else if (age > 0u && async_stale_decay < 1.0) {
+                async_stale_weight = pow(async_stale_decay, (double)age);
+            }
+        }
+
         if (dh_active) {
-            wubu_dist_hive_allreduce_f64(&dh, accum_grad, m->n_params, true);
+            wubu_dist_hive_allreduce_f64(&dh, apply_grad, m->n_params, true);
             wubu_dist_hive_allreduce_f64(&dh, &step_loss, 1u, true);
         }
 
@@ -9529,11 +9598,41 @@ int wubu_train(WuBuModel *m,
         int sched_step = (int)((uint64_t)s + sched_offset);
         double lr = compute_step_lr(sched_step, tcfg, &m->cfg) * spike_lr_mult;
         uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)wubu_effective_byte_window(&m->cfg);
-        if (!spike_triggered) {
-            last_gnorm = apply_optimizer_update(m, accum_grad, holo_c, &zclip_st, lr, tcfg->weight_decay,
-                                                tcfg->grad_clip, tcfg->hclip_riem, step_toks,
+        if (async_stale_drop) async_stale_dropped++;
+        const bool async_skip_apply = async_step && (!async_popped || async_stale_drop);
+        if (!spike_triggered && !async_skip_apply) {
+            const bool ef_active = async_step && tcfg->async_ef &&
+                                   async_ef_prev && async_ef_before;
+            if (ef_active) {
+                memcpy(async_ef_before, m->params, m->n_params * sizeof(float));
+            }
+            const double eff_grad_clip =
+                (async_step && tcfg->async_grad_clip > 0.0) ? tcfg->async_grad_clip
+                                                            : tcfg->grad_clip;
+            const double eff_lr = lr * async_stale_weight;
+            last_gnorm = apply_optimizer_update(m, apply_grad, holo_c, &zclip_st, eff_lr, tcfg->weight_decay,
+                                                eff_grad_clip, tcfg->hclip_riem, step_toks,
                                                 step_loss, tcfg);
+            if (ef_active) {
+                /* Update-level Error Feedback (arXiv:2606.30634): apply
+                 * p <- p_before - 2 u_t + u_{t-1} for Muon and AdamW alike. */
+                if (async_ef_primed) {
+                    for (size_t i = 0; i < m->n_params; i++) {
+                        double u = (double)async_ef_before[i] - (double)m->params[i];
+                        m->params[i] = (float)((double)async_ef_before[i] - 2.0 * u +
+                                               (double)async_ef_prev[i]);
+                        async_ef_prev[i] = (float)u;
+                    }
+                } else {
+                    for (size_t i = 0; i < m->n_params; i++) {
+                        async_ef_prev[i] = (float)((double)async_ef_before[i] -
+                                                   (double)m->params[i]);
+                    }
+                    async_ef_primed = true;
+                }
+            }
             m->schedule_steps_done++;
+            async_steps_applied++;
             if (sphere_active) {
                 double obs[WUBU_SPHERE_MAX_LAYERS];
                 wubu_sphere_observe_model(m, obs);
@@ -9630,9 +9729,26 @@ int wubu_train(WuBuModel *m,
                             (unsigned long long)(m->step + 1u), w, async_hctx.max_bn2_per_worker[w]);
                 }
             }
-            memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
             pending_loss = next_loss;
             pending_active_loops = next_active_loops;
+            if (async_popped) {
+                for (int k = 1; k < async_ring_count; k++) {
+                    memcpy(async_ring[k - 1], async_ring[k],
+                           m->n_params * sizeof(double));
+                    async_ring_ver[k - 1] = async_ring_ver[k];
+                    async_ring_loss[k - 1] = async_ring_loss[k];
+                    async_ring_loops[k - 1] = async_ring_loops[k];
+                }
+                async_ring_count--;
+            }
+            if (async_ring_count < async_delay) {
+                memcpy(async_ring[async_ring_count], hive.agg_grad,
+                       m->n_params * sizeof(double));
+                async_ring_ver[async_ring_count] = async_launch_version;
+                async_ring_loss[async_ring_count] = next_loss;
+                async_ring_loops[async_ring_count] = next_active_loops;
+                async_ring_count++;
+            }
         }
     }
 
@@ -9668,6 +9784,14 @@ int wubu_train(WuBuModel *m,
         fflush(stdout);
     }
 
+    if (async_step) {
+        printf("[WuBu ASYNC] steps_applied=%llu stale_dropped=%llu ef=%s\n",
+               (unsigned long long)async_steps_applied,
+               (unsigned long long)async_stale_dropped,
+               tcfg->async_ef ? "on" : "off");
+        fflush(stdout);
+    }
+
     double elapsed = now_sec() - t0;
     if (out_stats) {
         memset(out_stats, 0, sizeof(*out_stats));
@@ -9700,6 +9824,9 @@ int wubu_train(WuBuModel *m,
 
     free(last_good_params);
     if (dh_active) wubu_dist_hive_destroy(&dh);
+    free(async_ef_prev);
+    free(async_ef_before);
+    free(async_ring[1]);
     free(async_stash);
     free(accum_grad);
     wubu_compute_hive_destroy(&hive);
@@ -9813,14 +9940,34 @@ int wubu_train_stream(WuBuModel *m,
     g_wubu_stop_requested = 0;
 
     const bool async_step = (tcfg->async_step != 0);
+    const int async_delay = (tcfg->async_delay >= 1 && tcfg->async_delay <= 2)
+                                ? tcfg->async_delay : 1;
+    const int async_max_staleness = (tcfg->async_max_staleness > 0)
+                                        ? tcfg->async_max_staleness : 0;
+    const double async_stale_decay =
+        (tcfg->async_stale_decay > 0.0 && tcfg->async_stale_decay < 1.0)
+            ? tcfg->async_stale_decay : 1.0;
     double pending_loss = 0.0;
     uint32_t pending_active_loops = 1u;
     float *async_stash = NULL;
+    double *async_ring[2] = { accum_grad, NULL };
+    uint64_t async_ring_ver[2] = { 0u, 0u };
+    double async_ring_loss[2] = { 0.0, 0.0 };
+    uint32_t async_ring_loops[2] = { 1u, 1u };
+    int async_ring_count = 0;
+    float *async_ef_prev = NULL;
+    float *async_ef_before = NULL;
+    bool async_ef_primed = false;
+    uint64_t async_stale_dropped = 0u;
+    uint64_t async_steps_applied = 0u;
+    uint64_t async_launch_version = m->step;
     WuBuModel async_snap;
     memset(&async_snap, 0, sizeof(async_snap));
 
     if (async_step) {
-        printf("[WuBu ASYNC] bounded one-step delayed gradient pipeline (delay=1) enabled\n");
+        printf("[WuBu ASYNC] bounded delayed gradient pipeline (delay=%d max_staleness=%d stale_decay=%.3f ef=%s)\n",
+               async_delay, async_max_staleness, async_stale_decay,
+               tcfg->async_ef ? "on" : "off");
         fflush(stdout);
         async_stash = (float *)malloc(m->n_params * sizeof(float));
         if (!async_stash) {
@@ -9829,6 +9976,32 @@ int wubu_train_stream(WuBuModel *m,
             wubu_compute_hive_destroy(&hive);
             free(ring);
             return -1;
+        }
+        if (async_delay > 1) {
+            async_ring[1] = (double *)calloc(m->n_params, sizeof(double));
+            if (!async_ring[1]) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(async_stash);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                free(ring);
+                return -1;
+            }
+        }
+        if (tcfg->async_ef) {
+            async_ef_prev = (float *)calloc(m->n_params, sizeof(float));
+            async_ef_before = (float *)malloc(m->n_params * sizeof(float));
+            if (!async_ef_prev || !async_ef_before) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(async_ef_prev);
+                free(async_ef_before);
+                free(async_ring[1]);
+                free(async_stash);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                free(ring);
+                return -1;
+            }
         }
         const uint64_t seed0 = rng_next(&rng) ^ (m->step + 1u);
         pending_active_loops = sample_active_loops(m, tcfg->stoch_loops, seed0);
@@ -9869,7 +10042,11 @@ int wubu_train_stream(WuBuModel *m,
                         (unsigned long long)(m->step + 1u), w, hctx0.max_bn2_per_worker[w]);
             }
         }
-        memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
+        memcpy(async_ring[0], hive.agg_grad, m->n_params * sizeof(double));
+        async_ring_ver[0] = m->step;
+        async_ring_loss[0] = pending_loss;
+        async_ring_loops[0] = pending_active_loops;
+        async_ring_count = 1;
     }
 
     for (int s = 0; s < tcfg->steps; s++) {
@@ -9924,6 +10101,7 @@ int wubu_train_stream(WuBuModel *m,
                     }
                 }
                 uint64_t next_seed = rng_next(&rng) ^ (m->step + 2u);
+                async_launch_version = m->step;
                 next_active_loops = sample_active_loops(m, tcfg->stoch_loops, next_seed);
                 double next_mtp_w = (double)m->cfg.mtp_weight;
                 if (tcfg->mtp_warmup_steps > 0 && m->cfg.mtp_steps > 1u) {
@@ -10008,16 +10186,65 @@ int wubu_train_stream(WuBuModel *m,
             step_loss *= inv_ga;
         }
 
+        double *apply_grad = accum_grad;
+        double async_stale_weight = 1.0;
+        bool async_stale_drop = false;
+        bool async_popped = false;
+        if (async_step && async_ring_count >= async_delay) {
+            apply_grad = async_ring[0];
+            uint64_t age = (m->step >= async_ring_ver[0])
+                               ? (m->step - async_ring_ver[0]) : 0u;
+            step_loss = async_ring_loss[0];
+            active_loops = async_ring_loops[0];
+            async_popped = true;
+            if (async_max_staleness > 0 && age > (uint64_t)async_max_staleness) {
+                async_stale_drop = true;
+            } else if (age > 0u && async_stale_decay < 1.0) {
+                async_stale_weight = pow(async_stale_decay, (double)age);
+            }
+        }
+
         if (dh_active) {
-            wubu_dist_hive_allreduce_f64(&dh, accum_grad, m->n_params, true);
+            wubu_dist_hive_allreduce_f64(&dh, apply_grad, m->n_params, true);
             wubu_dist_hive_allreduce_f64(&dh, &step_loss, 1u, true);
         }
 
         double lr = compute_step_lr(s, tcfg, &m->cfg);
         uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)wubu_effective_byte_window(&m->cfg);
-        last_gnorm = apply_optimizer_update(m, accum_grad, holo_c, &zclip_st, lr, tcfg->weight_decay,
-                                            tcfg->grad_clip, tcfg->hclip_riem, step_toks,
-                                            step_loss, tcfg);
+        if (async_stale_drop) async_stale_dropped++;
+        const bool async_skip_apply = async_step && (!async_popped || async_stale_drop);
+        if (!async_skip_apply) {
+            const bool ef_active = async_step && tcfg->async_ef &&
+                                   async_ef_prev && async_ef_before;
+            if (ef_active) {
+                memcpy(async_ef_before, m->params, m->n_params * sizeof(float));
+            }
+            const double eff_grad_clip =
+                (async_step && tcfg->async_grad_clip > 0.0) ? tcfg->async_grad_clip
+                                                            : tcfg->grad_clip;
+            const double eff_lr = lr * async_stale_weight;
+            last_gnorm = apply_optimizer_update(m, apply_grad, holo_c, &zclip_st, eff_lr,
+                                                tcfg->weight_decay, eff_grad_clip,
+                                                tcfg->hclip_riem, step_toks,
+                                                step_loss, tcfg);
+            if (ef_active) {
+                if (async_ef_primed) {
+                    for (size_t i = 0; i < m->n_params; i++) {
+                        double u = (double)async_ef_before[i] - (double)m->params[i];
+                        m->params[i] = (float)((double)async_ef_before[i] - 2.0 * u +
+                                               (double)async_ef_prev[i]);
+                        async_ef_prev[i] = (float)u;
+                    }
+                } else {
+                    for (size_t i = 0; i < m->n_params; i++) {
+                        async_ef_prev[i] = (float)((double)async_ef_before[i] -
+                                                   (double)m->params[i]);
+                    }
+                    async_ef_primed = true;
+                }
+            }
+            async_steps_applied++;
+        }
         update_ema_weights(m, tcfg->ema_decay);
         run_steps++;
         run_tokens += step_toks;
@@ -10082,9 +10309,26 @@ int wubu_train_stream(WuBuModel *m,
                             (unsigned long long)(m->step + 1u), w, async_hctx.max_bn2_per_worker[w]);
                 }
             }
-            memcpy(accum_grad, hive.agg_grad, m->n_params * sizeof(double));
             pending_loss = next_loss;
             pending_active_loops = next_active_loops;
+            if (async_popped) {
+                for (int k = 1; k < async_ring_count; k++) {
+                    memcpy(async_ring[k - 1], async_ring[k],
+                           m->n_params * sizeof(double));
+                    async_ring_ver[k - 1] = async_ring_ver[k];
+                    async_ring_loss[k - 1] = async_ring_loss[k];
+                    async_ring_loops[k - 1] = async_ring_loops[k];
+                }
+                async_ring_count--;
+            }
+            if (async_ring_count < async_delay) {
+                memcpy(async_ring[async_ring_count], hive.agg_grad,
+                       m->n_params * sizeof(double));
+                async_ring_ver[async_ring_count] = async_launch_version;
+                async_ring_loss[async_ring_count] = next_loss;
+                async_ring_loops[async_ring_count] = next_active_loops;
+                async_ring_count++;
+            }
         }
     }
 
@@ -10104,6 +10348,14 @@ int wubu_train_stream(WuBuModel *m,
     if (tcfg->save_path) {
         if (tcfg->dual_slot_save) wubu_save_dual_slot(m, tcfg->save_path, tcfg->save_opt_state);
         else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
+    }
+
+    if (async_step) {
+        printf("[WuBu ASYNC] steps_applied=%llu stale_dropped=%llu ef=%s\n",
+               (unsigned long long)async_steps_applied,
+               (unsigned long long)async_stale_dropped,
+               tcfg->async_ef ? "on" : "off");
+        fflush(stdout);
     }
 
     double elapsed = now_sec() - t0;
@@ -10132,6 +10384,9 @@ int wubu_train_stream(WuBuModel *m,
     }
 
     if (dh_active) wubu_dist_hive_destroy(&dh);
+    free(async_ef_prev);
+    free(async_ef_before);
+    free(async_ring[1]);
     free(async_stash);
     free(accum_grad);
     wubu_budget_release(rb, ring_bytes);

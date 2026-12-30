@@ -2812,7 +2812,7 @@ static void print_usage(const char *prog)
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
-           "             [--grad-accum N] [--accum-steps N] [--async-step] [--sphere-layers] [--sphere-layers-sync] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
+           "             [--grad-accum N] [--accum-steps N] [--async-step] [--async-delay 1|2] [--async-max-staleness N] [--async-stale-decay F] [--async-grad-clip F] [--async-ef] [--sphere-layers] [--sphere-layers-sync] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
            "             [--rope-base F] [--rope-scale F] [--rope-yarn-scale S] [--rope-yarn-orig-ctx N]\n"
            "             [--delta-state-clip F] [--doc-reset-byte B]\n"
            "             [--loop-curv-exp F] [--conf-readout-exp F] [--curv-delta-res] [--gyro-norm-clip F]\n"
@@ -4756,6 +4756,11 @@ int main(int argc, char **argv)
     int        grad_accum      = 1;
     int         accum_steps = 0;
     bool       async_step_cli = false;
+    int        async_delay_cli = 1;
+    int        async_max_staleness_cli = 1;
+    double     async_stale_decay_cli = 1.0;
+    double     async_grad_clip_cli = 0.0;
+    bool       async_ef_cli = false;
     bool       sphere_layers_cli = false;
     bool       sphere_layers_sync_cli = false;
     const char *eval_history_path = NULL;
@@ -5921,6 +5926,26 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--async-step") == 0) {
             async_step_cli = true;
         }
+        else if (strcmp(argv[i], "--async-delay") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            async_delay_cli = (v < 1) ? 1 : (v > 2 ? 2 : v);
+            async_step_cli = true;
+        }
+        else if (strcmp(argv[i], "--async-max-staleness") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            async_max_staleness_cli = (v < 0) ? 0 : v;
+        }
+        else if (strcmp(argv[i], "--async-stale-decay") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            async_stale_decay_cli = (v > 0.0 && v <= 1.0) ? v : 1.0;
+        }
+        else if (strcmp(argv[i], "--async-grad-clip") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            async_grad_clip_cli = (v > 0.0) ? v : 0.0;
+        }
+        else if (strcmp(argv[i], "--async-ef") == 0) {
+            async_ef_cli = true;
+        }
         else if (strcmp(argv[i], "--sphere-layers") == 0) {
             sphere_layers_cli = true;
         }
@@ -7078,6 +7103,11 @@ int main(int argc, char **argv)
         tc.grad_accum     = grad_accum;
         tc.accum_steps    = accum_steps;
         tc.async_step     = async_step_cli;
+        tc.async_delay    = async_delay_cli;
+        tc.async_max_staleness = async_max_staleness_cli;
+        tc.async_stale_decay   = async_stale_decay_cli;
+        tc.async_grad_clip     = async_grad_clip_cli;
+        tc.async_ef            = async_ef_cli;
         tc.sphere_layers  = sphere_layers_cli;
         tc.sphere_sync    = sphere_layers_sync_cli;
         tc.eval_history_path = eval_history_path;
