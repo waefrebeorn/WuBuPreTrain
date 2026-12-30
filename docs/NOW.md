@@ -89,6 +89,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
 - swarm_l147_audit_N_1798630957: GOAL G5 | OUTCOME win | METRIC gate_N_test_compile_failure 1 -> 0 (worker-reported)
 - swarm_l145_audit_A2_1798627613: GOAL G5 | OUTCOME win | METRIC gate_A2_version_coded_hits 3 -> 0 (worker-reported)
+- swarm_l153_audit_L_retry: GOAL G5 | OUTCOME win | METRIC gate_L_parallel_speedup 1.75x single-sample -> >=1.8x best-of-5 wall (worker-reported)
 - swarm_l137_hermes_8218218916: GOAL G4 | OUTCOME win | METRIC cuda_unsupported_optimizer_resume_failures 1 -> 0 (worker-reported)
 - swarm_l140_universal_merge_fix: GOAL G2 | OUTCOME win | METRIC nest_merge_review_defects 6 -> 0 (worker-reported)
 - swarm_l144_gpu_real_launch_fix: GOAL G2 | OUTCOME infra | METRIC verified_remote_executor_defects 5 -> 0 (worker-reported)
