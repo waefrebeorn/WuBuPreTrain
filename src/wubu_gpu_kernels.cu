@@ -3501,6 +3501,19 @@ extern "C" int wubu_cuda_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m)
     return 0;
 }
 
+/* Test/diagnostic hook: copy the device gradient of the last step so a probe
+ * can compare per-segment gradients against the CPU reference before the
+ * post-update forward overwrites the next step. */
+extern "C" int wubu_cuda_trainer_copy_grad(WuBuGpuTrainer *tr, float *out, size_t n)
+{
+    if (!tr || !out) return -1;
+    if (n > tr->n_params) n = tr->n_params;
+    if (cudaMemcpy(out, tr->d_grad, n * sizeof(float),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+    tr->d2h_bytes += n * sizeof(float);
+    return 0;
+}
+
 extern "C" int wubu_cuda_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out)
 {
     if (!tr || !out) return -1;

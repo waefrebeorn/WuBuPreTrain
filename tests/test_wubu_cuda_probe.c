@@ -75,7 +75,8 @@ static int cpu_reference_step(WuBuModel *m, const uint8_t *tokens, size_t T,
                               double lr, double grad_clip,
                               const WuBuAdamWConfig *ac,
                               const WuBuMuonConfig *mc, int use_muon,
-                              double *out_loss_before, double *out_gnorm)
+                              double *out_loss_before, double *out_gnorm,
+                              float *out_grad)
 {
     double *grad = (double *)calloc(m->n_params, sizeof(double));
     if (!grad) return -1;
@@ -86,6 +87,9 @@ static int cpu_reference_step(WuBuModel *m, const uint8_t *tokens, size_t T,
     for (size_t i = 0; i < m->n_params; i++) gn2 += grad[i] * grad[i];
     double gnorm = sqrt(gn2);
     if (!isfinite(gnorm)) { free(grad); return -1; }
+    if (out_grad) {
+        for (size_t i = 0; i < m->n_params; i++) out_grad[i] = (float)grad[i];
+    }
     double clip = (grad_clip > 0.0 && gnorm > grad_clip) ? grad_clip / gnorm : 1.0;
     m->step += 1u;
     if (use_muon)
@@ -96,6 +100,21 @@ static int cpu_reference_step(WuBuModel *m, const uint8_t *tokens, size_t T,
     if (out_loss_before) *out_loss_before = loss_before;
     if (out_gnorm) *out_gnorm = gnorm;
     return 0;
+}
+
+/* Relative L2 difference between a CPU and a GPU gradient segment. */
+static void probe_grad_seg(const char *tag, const char *name,
+                           const float *cg, const float *gg,
+                           size_t off, size_t len)
+{
+    double e2 = 0.0, r2 = 0.0;
+    for (size_t i = 0; i < len; i++) {
+        double d = (double)cg[off + i] - (double)gg[off + i];
+        e2 += d * d;
+        r2 += (double)cg[off + i] * (double)cg[off + i];
+    }
+    printf("[cuda-probe] %s grad %s rel=%.3e\n", tag, name,
+           r2 > 0.0 ? sqrt(e2 / r2) : 0.0);
 }
 
 /* Trains a model with one feature configuration on device and compares a
@@ -157,12 +176,15 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
     }
 
     double worst_rel_loss = 0.0, worst_rel_gnorm = 0.0;
+    float *cpu_grad0 = (float *)malloc(cpu_m.n_params * sizeof(float));
+    float *gpu_grad0 = (float *)malloc(gpu_m.n_params * sizeof(float));
     WuBuGpuModelStepResult res;
     memset(&res, 0, sizeof(res));
     for (int s = 0; s < n_steps; s++) {
         double cpu_loss = 0.0, cpu_gnorm = 0.0;
         if (cpu_reference_step(&cpu_m, tokens, T, lr, 1.0, &ac, &mc,
-                               use_muon, &cpu_loss, &cpu_gnorm) != 0) {
+                               use_muon, &cpu_loss, &cpu_gnorm,
+                               s == 0 ? cpu_grad0 : NULL) != 0) {
             fprintf(stderr, "[cuda-probe] %s CPU step %d failed\n", tag, s);
             g_probe_fail++;
             break;
@@ -173,6 +195,62 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
                     tag, s, rc);
             g_probe_fail++;
             break;
+        }
+        if (s == 0 && cpu_grad0 && gpu_grad0 &&
+            wubu_gpu_trainer_copy_grad(tr, gpu_grad0, gpu_m.n_params) == 0) {
+            for (size_t l = 0; l < gpu_m.cfg.n_layers; l++) {
+                size_t base = gpu_m.off_layers + l * gpu_m.layer_stride;
+                char nm[64];
+                const size_t D = (size_t)gpu_m.cfg.d_model;
+                const size_t F = (size_t)gpu_m.cfg.d_ff;
+                snprintf(nm, sizeof(nm), "l%zu ln1", l);
+                probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                               base + gpu_m.lo_ln1, D);
+                snprintf(nm, sizeof(nm), "l%zu w_in", l);
+                probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                               base + gpu_m.lo_w_in, D * D);
+                snprintf(nm, sizeof(nm), "l%zu w_out", l);
+                probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                               base + gpu_m.lo_w_out, D * D);
+                snprintf(nm, sizeof(nm), "l%zu w_gate", l);
+                probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                               base + gpu_m.lo_w_gate, F * D);
+                if (gpu_m.cfg.attn_window > 0u && gpu_m.lo_ln_attn != SIZE_MAX) {
+                    snprintf(nm, sizeof(nm), "l%zu ln_attn", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_ln_attn, D);
+                    snprintf(nm, sizeof(nm), "l%zu w_q", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_w_q, D * D);
+                    snprintf(nm, sizeof(nm), "l%zu w_k", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_w_k, D * D);
+                    snprintf(nm, sizeof(nm), "l%zu w_v", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_w_v, D * D);
+                    snprintf(nm, sizeof(nm), "l%zu w_o", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_w_o, D * D);
+                    snprintf(nm, sizeof(nm), "l%zu log_beta", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_log_beta_attn,
+                                   gpu_m.cfg.n_heads);
+                    snprintf(nm, sizeof(nm), "l%zu alpha_attn", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_alpha_c_attn, 1u);
+                }
+                if (gpu_m.cfg.delta_mem != 0u && gpu_m.lo_delta_wk != SIZE_MAX) {
+                    size_t R = gpu_m.cfg.delta_rank;
+                    if (R == 0u) R = D / gpu_m.cfg.n_heads;
+                    const size_t DR = (size_t)gpu_m.cfg.n_heads * R;
+                    snprintf(nm, sizeof(nm), "l%zu delta_wk", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_delta_wk, DR * D);
+                    snprintf(nm, sizeof(nm), "l%zu delta_wo", l);
+                    probe_grad_seg(tag, nm, cpu_grad0, gpu_grad0,
+                                   base + gpu_m.lo_delta_wo, D * DR);
+                }
+            }
         }
         double rel_loss = fabs(res.loss_before - cpu_loss) /
                           (cpu_loss > 1.0 ? cpu_loss : 1.0);
@@ -273,6 +351,8 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
         PROBE_CHECK(0, "feature device->host sync failed");
     }
     wubu_gpu_trainer_destroy(tr);
+    free(cpu_grad0);
+    free(gpu_grad0);
     wubu_free(&cpu_m);
     wubu_free(&gpu_m);
     free(tokens);
