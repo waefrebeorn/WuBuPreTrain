@@ -614,3 +614,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: feat/swarm-l94-beat-chance.
 
 - Restored six regression gates lost in merges and gave colliding gates unique ids (EA-ED).
+
+- 2026-12-30: folded into main: swarm-l114-cuda-retest-1.

@@ -33,18 +33,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Checkpoints are not shared between the two machines yet.
 
 ## Live training
-- training on e69dbb3; val BPC 1.9043; fineweb 2.2856
+- training on 7887c5d; val BPC 1.9021; fineweb 2.2862
 - CUDA: round 0 failed
 
 ## In progress (Grok Bot swarm)
-- Fix review findings: Wire ball scorer and sphere layers into training (editing README.md, docs/BALL_LINSEP_SHELL_ROUTER.md, include/wubu_ball_linsep.h, include/wubu_model.h, scripts/check_all_headers.sh)
-- Reconcile auto-resolved merge conflicts (editing tools/gpu_cluster/__init__.py)
-- Fix CUDA failures from real T4 run 1 (editing README.md, docs/GPU_AND_DORY_READINESS.md, scripts/wubu_regression_eval.sh, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h)
-- Reconcile auto-resolved merge conflicts (editing README.md, docs/US_FREE_GPU_SOURCES.md, scripts/check_all_headers.sh, scripts/wubu_daemon.sh, scripts/wubu_regression_eval.sh)
-- Share checkpoints between Grok Bot and Hermes (editing tools/gpu_cluster/transport.py)
+- Reconcile auto-resolved merge conflicts (editing tests/test_gpu_cluster_providers.py)
+- Reconcile auto-resolved merge conflicts (editing README.md, docs/GPU_RESILIENCE_PLAN.md, docs/MERGE_LOG.md, docs/NOW.md, docs/PUBLIC_BENCHMARKS.md)
+- Share checkpoints between Grok Bot and Hermes (editing Makefile, tools/gpu_cluster/transport.py)
+- Seed the GPU cluster from the live checkpoint (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_wubu_gpu_us_executor.py, tools/gpu_cluster/coordinator.py)
+- Fix failing gate L (editing README.md, docs/NOW.md, scripts/eval_scorecard.py)
+- Fix failing gate F1
+- Fix failing gate AL
 
 ## Recent results
-- swarm_l106_gpu_auth_detect_fix: GOAL G2 | OUTCOME win | METRIC colab_path_contract_defects 4 -> 0 (worker-reported)
 - swarm_l103_async_config: GOAL G4 | OUTCOME negative | METRIC async_val_bpc_delta_vs_sync +0.1790 (async+EF +0.1408) (worker-reported)
 - swarm_l104_linsep_sphere_wire: GOAL G3 | OUTCOME neutral | METRIC ball_linsep_real_router_class_acc 0.729037(current_path) -> 0.430245(scorer_off_by_default) (worker-reported)
 - swarm_l107_sync_cluster_fix: GOAL G2 | OUTCOME win | METRIC sync_cluster_checks_failed 12 -> 0 (worker-reported)
@@ -53,3 +54,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l112_us_free_gpu_fix: GOAL G2 | OUTCOME neutral | METRIC runtime_provider_consumers 0 -> 1 (worker-reported)
 - swarm_l108_seed7_fix: GOAL G4 | OUTCOME win | METRIC seed7_bpc_gain -0.0008304083 -> +0.0020673432 (worker-reported)
 - swarm_l113_sync_cluster_wire: GOAL G2 | OUTCOME infra | METRIC wired_concurrent_free_gpu_nodes 0 -> 2 (worker-reported)
+- swarm_l110_linsep_sphere_wire_fix: GOAL G3 | OUTCOME neutral | METRIC linsep_router_pareto_win 0 -> 0 (worker-reported)
+- swarm_l114_cuda_retest_1: GOAL G2 | OUTCOME infra | METRIC cuda_probe_undefined_symbols 1 -> 0 (worker-reported)
