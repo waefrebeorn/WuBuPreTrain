@@ -8,10 +8,11 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## Goals
 - G1 Real model quality: Live wubu_fast scorecard above chance at p<0.05 and lower per-domain val BPC; clear D10/D11/D12 and NIAH.
+- G7 Usable model at real scale: 1M-token usable context and 256K-token coherent output through the real model path; agentic usability (tool calls, multi-step tasks, instruction following); a knowledge base with measured factual recall. Targets and measurements live in docs/USABLE_MODEL_DESIGN.md.
 - G2 GPU cluster that survives outages: One WuBu hive: the RTX 5050 laptop is the primary trainer, Kaggle and Colab add capacity at $0, and models of any size merge by nesting shells. Complete resumable saves, no idle GPU time. No China-only providers.
 - G3 Efficiency: Only Pareto wins over the baseline at matched tokens, params and seed count. Prefer cheap fixed feature maps and packed tables (wubu_ball_linsep) where they hold accuracy.
 - G4 Diversified training: Test Arms 2, 5, 6, 7 and 8 of docs/TRAINING_DIVERSIFICATION_DESIGN.md against matched controls. Absorb training discourse per docs/TRAINING_DISCOURSE_ABSORPTION.md and use the wizard tools for absorption and pretraining.
-- G6 All modalities and memory: Text, image, video and audio in and out through one unified embedding space (Plato key, tokens-as-RGB credited to @summerAI_O, audio-as-image), plus WuBuMemory recall, each measured on real data.
+- G6 All modalities and memory: Text, image, video and audio in and out through one trained encoder-decoder in a single shared manifold, so all data is absorbed into the same space and can grok together (Plato key, tokens-as-RGB credited to @summerAI_O, audio-as-image), plus WuBuMemory recall. Each direction has a measured recognition or generation target on real data.
 - G5 Trustworthy, wired system: Every module is wired into the live path with a failing numeric gate; docs match reality.
 
 ## Findings
@@ -69,6 +70,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - 2026-12-30: CUDA training of the real checkpoint works on the RTX 5050 (990 tok/s) and the live-feature probe passed on a Kaggle T4.
 - Hermes status (issue #2, informational): [done] hive-node: cycle3 trained Grok ckpt seed633375 steps400 tokens819200 tok/s989.73 val1.9101; published sha f088 step50813 manifest bpc2.301 domains hermes2.2685 grok2.0927 fineweb2.3677; first retry illegal recovered
 - Hermes status (issue #2, informational): [working] arm5-long-multiseed: starting Arm5 sparse MoE upcycling from Grok ckpt matched controls seeds42-44 downstream256
+- 2026-12-30: the live model is byte-level with ctx_len 128 and attn_window 16; WUBU_MODEL_MAX_VOCAB=320 and MAX_LAYERS=16. The existing 1M context and 512K output support is mostly side benchmarks and a streaming loop, not usable long context in the trained model.
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -76,17 +78,17 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 92d8ac1; val BPC 1.9299; fineweb 2.3147
+- training on 1ffa468; val BPC 1.9378; fineweb 2.3269
 - CUDA: scratch fix retest passed on Kaggle
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
 - Fix nest bench stage 4 and dormant merge (editing include/wubu_nest_merge.h, scripts/wubu_universal_merge.py, src/wubu_main.c, src/wubu_nest_merge.c)
 - Fix review findings: Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, src/wubu_gpu_train_loop.c, src/wubu_main.c)
-- Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, tests/test_cuda_scratch_layout.py)
-- Fix review findings: Fix real Kaggle and Colab cluster sessions (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_remote_recovery.py, tests/test_gpu_resilience.py, tools/gpu_cluster/supervisor.py)
+- Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
+- Fix review findings: Fix real Kaggle and Colab cluster sessions
 - Stop continued training from degrading the checkpoint
-- Tighten live-feature CUDA parity
+- Tighten live-feature CUDA parity (editing scripts/wubu_gpu_kernel_parity_gate.py, src/wubu_gpu_kernels.cu)
 - Fix failing gate AC
 - Fix failing gate S
 - Fix failing gate AF

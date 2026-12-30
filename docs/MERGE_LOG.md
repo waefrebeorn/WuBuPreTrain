@@ -92,3 +92,5 @@
 - 2026-12-30: folded into main: swarm-l151-audit-AS-1798633223.
 
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
+
+- 2026-12-30: folded into main: swarm-l154-cluster-live-debug-fix.
