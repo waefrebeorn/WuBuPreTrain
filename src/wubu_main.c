@@ -7808,7 +7808,20 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
-            apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+            {
+                const uint32_t loaded_opt = m.cfg.opt_type;
+                apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+                if (pretrain_ov.has_opt_type && m.cfg.opt_type != loaded_opt) {
+                    if (wubu_model_convert_optimizer(&m, (WuBuOptType)m.cfg.opt_type) != 0) {
+                        fprintf(stderr, "ERROR: failed to hand off optimizer state on resume\n");
+                        free(val_buf);
+                        wubu_free(&m);
+                        return 1;
+                    }
+                    printf("[WuBu] Optimizer handoff on resume: opt_type %u -> %u (moments reset)\n",
+                           (unsigned)loaded_opt, (unsigned)m.cfg.opt_type);
+                }
+            }
             if (ctx_len_cli > 0) {
                 uint32_t old_ctx = m.cfg.ctx_len;
                 m.cfg.ctx_len = (uint32_t)ctx_len_cli;

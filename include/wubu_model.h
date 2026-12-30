@@ -777,6 +777,12 @@ void wubu_model_mp2s_update(WuBuModel *m, const double *grad, double lr,
                             const WuBuMuonConfig *cfg);
 int  wubu_model_mp2s_ensure(WuBuModel *m);
 
+/* Hand a loaded checkpoint to a different optimizer (for example a Muon
+ * checkpoint resumed on the AdamW-only CUDA device trainer). Resets the
+ * surviving AdamW moments and drops optimizer state that the target cannot
+ * use, so the handoff is deterministic. Returns 0 on success. */
+int  wubu_model_convert_optimizer(WuBuModel *m, WuBuOptType opt_type);
+
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,
                     const uint8_t *val_data,   size_t val_len,
