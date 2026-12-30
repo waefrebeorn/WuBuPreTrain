@@ -686,6 +686,8 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-30: folded into main: swarm-l147-audit-N-1798630957.
 
+- 2026-12-30: cluster recovery hardening: independent per-provider backoff, atomic bootstrap failure result overwriting stale files, no-checkpoint failures counted toward HOLD, malformed remote JSON no longer drops logs ([docs/GPU_RESILIENCE_PLAN.md](docs/GPU_RESILIENCE_PLAN.md)).
+
 - 2026-12-30: folded into main: swarm-l153-audit-L-retry.
 
 - 2026-12-30: folded into main: swarm-l150-hermes-8219414900-fix.

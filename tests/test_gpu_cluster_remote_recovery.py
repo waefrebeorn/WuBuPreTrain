@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -339,6 +341,132 @@ class RemoteRecoveryTests(unittest.TestCase):
                 supervisor.checkpoint_store.latest_weights_bytes(shard="shard-0"),
                 seed_bytes,
             )
+
+    def test_kaggle_collect_survives_malformed_artifacts(self) -> None:
+        class FakeKaggle:
+            def download(self, session, dest_dir) -> None:
+                root = Path(dest_dir)
+                (root / us_mod.KAGGLE_RESULT_NAME).write_text(
+                    '{"returncode": 1, "failure', encoding="utf-8"
+                )
+                (root / us_mod.KAGGLE_SITREP_NAME).write_text(
+                    '{"step": 4,', encoding="utf-8"
+                )
+                (root / "bootstrap.log").write_text(
+                    "remote trace: compile failed\n", encoding="utf-8"
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = FullSendSessionBackend(
+                Path(tmp), kaggle=FakeKaggle(), colab=object()
+            )
+            handle = SessionHandle(
+                provider=us_mod.KAGGLE_PROVIDER_KEY,
+                node_id="kaggle",
+                shard="shard-0",
+                session_id="tester/slug",
+                attempt=1,
+                attempt_token="tok",
+                started_at=0.0,
+                deadline_epoch=1000.0,
+                step=0,
+                descriptor={
+                    "provider_key": us_mod.KAGGLE_PROVIDER_KEY,
+                    "username": "tester",
+                    "slug": "slug",
+                    "kernel_ref": "tester/slug",
+                    "dataset_ref": "tester/slug-data",
+                },
+            )
+            dest = Path(tmp) / "download"
+            payload = backend.collect(handle, dest)
+            self.assertEqual(payload["bootstrap_result"], {})
+            self.assertEqual(payload["sitrep"], {})
+            names = [entry["name"] for entry in payload["logs"]]
+            self.assertIn("bootstrap.log", names)
+            text = {entry["name"]: entry["text"] for entry in payload["logs"]}
+            self.assertIn("compile failed", text["bootstrap.log"])
+
+    def test_remote_bootstrap_failure_trap_overwrites_stale_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_dir = root / "logs"
+            log_dir.mkdir()
+            result_path = log_dir / "bootstrap_result.json"
+            result_path.write_text("", encoding="utf-8")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            stub_make = bin_dir / "make"
+            stub_make.write_text(
+                "#!/usr/bin/env bash\necho 'stub make: compile failure' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            stub_make.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                    "WUBU_BUNDLE_ROOT": str(root),
+                    "WUBU_LOG_DIR": str(log_dir),
+                    "WUBU_GPU_BACKEND": "cpu",
+                }
+            )
+            script = REPO_ROOT / "tools" / "gpu_full_send" / "remote_bootstrap.sh"
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    "--no-sanity",
+                    "--save",
+                    str(root / "ckpt.wubu"),
+                ],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["returncode"], proc.returncode)
+            self.assertEqual(
+                payload["failure_reason"], f"bootstrap_exit_{proc.returncode}"
+            )
+
+    def test_no_checkpoint_failures_increment_and_hold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            clock = FakeClock(0.0)
+            backend = FakeBackend()
+            backend.session_state = ["complete"]
+            backend.collect_result = {
+                "checkpoint_bytes": None,
+                "sitrep": {},
+                "bootstrap_result": {"returncode": 0},
+                "logs": backend.logs,
+            }
+            supervisor = ClusterSupervisor(
+                root,
+                state_dir,
+                backends=backend,
+                clock=clock,
+                config=_config(state_dir),
+                desired=_single_node(),
+                live=True,
+            )
+            for _ in range(3):
+                supervisor.tick()
+                supervisor.tick()
+                clock.advance(5.0)
+            self.assertTrue((state_dir / "cluster" / "HOLD").is_file())
+            launches_before = backend.launches
+            held = supervisor.tick()
+            launch = held["nodes"][0]["launch"]
+            self.assertFalse(launch["launched"])
+            self.assertEqual(launch["reason"], "hold_after_failures")
+            self.assertEqual(backend.launches, launches_before)
 
     def test_three_consecutive_failures_hold_relaunches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
