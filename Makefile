@@ -334,7 +334,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
-        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-wubuos-agent-audit eval-aether-sync eval-wubuos-tool-rl \
+        eval-longctx-live eval-usable-scorecard eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-wubuos-agent-audit eval-aether-sync eval-wubuos-tool-rl \
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-aether-sync eval-wubuos-tool-rl \
         eval-sync-cluster \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
@@ -768,6 +768,12 @@ eval-longctx-live: wubu_fast
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_longctx_1m_live.py --bin ./wubu_fast \
 	  --out $(WUBU_GATE_DIR)/longctx_1m_live.json
+
+# G7 usable-model scorecard: prints current vs target and pass/fail/unmeasured.
+eval-usable-scorecard: wubu_fast
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_usable_scorecard.py --bin ./wubu_fast \
+	  --json-out $(WUBU_GATE_DIR)/usable_scorecard.json
 # Gate AS: wubuos irreversible-effect outbox contract gate.
 WUBU_EFFECT_OUTBOX_MAX_VIOLATIONS   ?= 0
 WUBU_EFFECT_OUTBOX_MIN_CONTRACT_PCT ?= 100.0

@@ -703,3 +703,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
 
 - 2026-12-30: folded into main: swarm-l154-cluster-live-debug-fix.
+
+- G7 usable-model design: [`docs/USABLE_MODEL_DESIGN.md`](docs/USABLE_MODEL_DESIGN.md), machine-readable targets in [`config/usable_targets.json`](config/usable_targets.json), and `make eval-usable-scorecard` (`scripts/wubu_usable_scorecard.py`) reporting real-path current vs target with pass/fail/unmeasured.
