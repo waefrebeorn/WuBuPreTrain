@@ -134,7 +134,7 @@ Budgets and constraints:
   chunked (e.g. 8K-token chunks) with state carried across chunks.
 - **Compute:** local-window attention is `O(N * W)`; retrieval is
   `O(N * top_k)` page reads; recurrent state is `O(N * L * d)` and constant
-  memory. At a practical 2,000 tok/s prefill, a 1M prompt takes ~8.3 min on
+  memory. At a practical 2,000 tok/s prefill, a 1M prompt takes ~8.7 min on
   the 5050; that is the design budget, measured per change under the
   efficiency law (see §6).
 
