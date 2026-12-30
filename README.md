@@ -732,3 +732,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 >>>>>>> Stashed changes
 
 - 2026-12-30: folded into main: swarm-l163-cluster-busy-gpu.
+
+- 2026-12-30: Gate F2 san: fixed token-buffer T+1 contract in test_huginn and test_wubu_distill_threadsafe (ASan stack/global overflow).

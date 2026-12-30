@@ -378,7 +378,7 @@ static void test_model_huginn_split(void)
     if (m.params == NULL) return;
     m.step = 7u;
 
-    const uint8_t toks[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    const uint8_t toks[17] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17 };
     double *g1 = (double *)calloc(m.n_params, sizeof(double));
     double *g2 = (double *)calloc(m.n_params, sizeof(double));
     double bn2 = 0.0;

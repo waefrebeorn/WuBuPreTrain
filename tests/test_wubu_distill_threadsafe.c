@@ -142,7 +142,7 @@ static void test_concurrent_projection_outcomes(void)
 
     CHECK(wubu_model_distill_proj_read(&ref, p0, ne) == 0, "read initial projection");
 
-    static const uint8_t tokens[8] = { 'w','u','b','u',' ','b','a','l' };
+    static const uint8_t tokens[9] = { 'w','u','b','u',' ','b','a','l','l' };
     const size_t T = 8u;
     double bn2_1 = 0.0, bn2_2 = 0.0;
     double loss1 = wubu_seq_distill_grad(&ref, tokens, T, 1u, grad_ref,

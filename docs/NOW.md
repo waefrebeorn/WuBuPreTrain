@@ -110,3 +110,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l163_cluster_busy_gpu: GOAL G2 | OUTCOME win | METRIC capacity_errors_counted_as_failures 2 -> 0 (worker-reported)
 - swarm_l159_audit_S_1798628175: GOAL G5 | OUTCOME win | METRIC gate_S_unrelated_confirmed_weaknesses 3 -> 0 (worker-reported)
 - swarm_l152_hermes_8218218916_fix: GOAL G4 | OUTCOME win | METRIC optimizer_handoff_test_failures 20 -> 0 (worker-reported)
+- swarm_l146_audit_F2_1798628129: GOAL G5 | OUTCOME win | METRIC gate_F2_san_test_failures 2 -> 0 (worker-reported)
