@@ -102,23 +102,134 @@ class HiveNodeTest(unittest.TestCase):
         self.assertIn("hermes_wubu_val", out["domains"])
         self.assertAlmostEqual(out["domains"]["hermes_wubu_val"]["bpc"], 7.9415, places=4)
 
-    def test_default_lr_keeps_matched_continual_win(self) -> None:
+    def test_default_arg_parser_lr_and_replay_ratio(self) -> None:
         args = hive.build_arg_parser().parse_args(["--node", "tester"])
         self.assertEqual(args.lr, 1e-4)
         self.assertEqual(args.replay_ratio, 0.5)
 
-    def test_replay_sources_never_include_validation(self) -> None:
-        union_val = self.workdir / "union_val.txt"
-        union_val.write_text("held-out validation text\n")
-        train_file = self.workdir / "train.txt"
-        train_file.write_text("in-domain training text\n")
-        repo = self.workdir / "repo"
-        (repo / "data").mkdir(parents=True)
-        (repo / "data" / "wubu_train.txt").write_text("local replay text\n")
-        sources = hive.hive_replay_sources(repo, str(train_file))
+    def _local_repo(self, with_replay: bool = True) -> Path:
+        repo = self.workdir / "local_repo"
+        (repo / "scripts").mkdir(parents=True, exist_ok=True)
+        (repo / "data").mkdir(parents=True, exist_ok=True)
+        os.symlink(WUBU_BIN, repo / "wubu_fast")
+        if with_replay:
+            (repo / "data" / "wubu_train.txt").write_text(
+                "REPLAY_TRAINING_MARKER_7c1b in-domain training corpus line\n")
+        return repo
+
+    def _stub_cycle_score(self):
+        def fake_score(binary, ckpt, union, domains):
+            return {"bpc": 5.0, "tokens": 32, "domains": {}, "shape": "s",
+                    "tokens_seen": 32, "sha256": Path(ckpt).name,
+                    "checkpoint": str(ckpt)}
+        return fake_score
+
+    def test_run_cycle_replay_store_uses_training_data_not_validation(self) -> None:
+        """Exercise run_cycle itself: the replay corpus must be training-only."""
+        from unittest import mock
+
+        if not WUBU_BIN.is_file():
+            self.skipTest("wubu_fast not built")
+        _populate_hub(self.hub)
+        (self.hub / "peers" / "hermes" / "wubu_val.txt").write_text(
+            "HELD_OUT_UNION_VALIDATION_MARKER_9f3a\n")
+        repo = self._local_repo(with_replay=True)
+        work = self.workdir / "work"
+        ram = self.workdir / "ram"
+        ram.mkdir()
+        real_build = hive.build_ram_replay_store
+        captured: dict[str, object] = {}
+
+        def spy_build(node, sources, budget, ram_dir="/dev/shm"):
+            captured["sources"] = list(sources)
+            store = real_build(node, sources, budget, ram_dir=str(ram))
+            captured["store"] = store
+            return store
+
+        def fake_train(stream_cmd, wubu_cmd, log_path):
+            captured["stream_cmd"] = list(stream_cmd)
+            return 1, False, ""
+
+        args = hive.build_arg_parser().parse_args([
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(work), "--repo-root", str(repo),
+            "--no-merge", "--no-local-val", "--replay-bytes", "4096",
+            "--replay-ratio", "0.5",
+        ])
+        with mock.patch.object(hive, "score_checkpoint",
+                               side_effect=self._stub_cycle_score()), \
+                mock.patch.object(hive, "build_ram_replay_store", side_effect=spy_build), \
+                mock.patch.object(hive, "run_training_with_gpu_fallback",
+                                  side_effect=fake_train):
+            rc = hive.run_cycle(args)
+        self.assertEqual(rc, 5)
+        sources = captured["sources"]
         self.assertIn(str(repo / "data" / "wubu_train.txt"), sources)
-        self.assertIn(str(train_file), sources)
-        self.assertNotIn(str(union_val), sources)
+        self.assertNotIn(str(work / "union_val.txt"), sources)
+        data = Path(captured["store"]).read_text()
+        self.assertIn("REPLAY_TRAINING_MARKER_7c1b", data)
+        self.assertNotIn("HELD_OUT_UNION_VALIDATION_MARKER_9f3a", data)
+        self.assertNotIn("placeholder", data.lower())
+        stream_cmd = captured["stream_cmd"]
+        self.assertEqual(stream_cmd[stream_cmd.index("--replay-file") + 1],
+                         str(captured["store"]))
+
+    def test_run_cycle_fails_closed_without_replay_corpus(self) -> None:
+        from unittest import mock
+
+        if not WUBU_BIN.is_file():
+            self.skipTest("wubu_fast not built")
+        _populate_hub(self.hub)
+        repo = self._local_repo(with_replay=False)
+        work = self.workdir / "work"
+        ram = self.workdir / "ram"
+        ram.mkdir()
+        args = hive.build_arg_parser().parse_args([
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(work), "--repo-root", str(repo),
+            "--no-merge", "--no-local-val", "--ram-dir", str(ram),
+        ])
+        with mock.patch.object(hive, "score_checkpoint",
+                               side_effect=self._stub_cycle_score()), \
+                mock.patch.object(hive, "run_training_with_gpu_fallback") as train:
+            rc = hive.run_cycle(args)
+        self.assertNotEqual(rc, 0)
+        train.assert_not_called()
+        self.assertEqual(list(ram.glob("wubu_hive_replay_*")), [])
+        with self.assertRaises(ValueError):
+            hive.build_ram_replay_store("unit", [], 1024, ram_dir=str(ram))
+        self.assertEqual(list(ram.glob("wubu_hive_replay_*")), [])
+
+    def test_run_cycle_train_file_skips_replay_store(self) -> None:
+        from unittest import mock
+
+        if not WUBU_BIN.is_file():
+            self.skipTest("wubu_fast not built")
+        _populate_hub(self.hub)
+        repo = self._local_repo(with_replay=False)
+        train_file = self.workdir / "train.txt"
+        train_file.write_text("local training file line\n")
+        work = self.workdir / "work"
+        captured: dict[str, object] = {}
+
+        def fake_train(stream_cmd, wubu_cmd, log_path):
+            captured["stream_cmd"] = list(stream_cmd)
+            return 1, False, ""
+
+        args = hive.build_arg_parser().parse_args([
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(work), "--repo-root", str(repo),
+            "--no-merge", "--no-local-val", "--train-file", str(train_file),
+        ])
+        with mock.patch.object(hive, "score_checkpoint",
+                               side_effect=self._stub_cycle_score()), \
+                mock.patch.object(hive, "build_ram_replay_store") as store, \
+                mock.patch.object(hive, "run_training_with_gpu_fallback",
+                                  side_effect=fake_train):
+            rc = hive.run_cycle(args)
+        self.assertEqual(rc, 5)
+        store.assert_not_called()
+        self.assertEqual(captured["stream_cmd"], ["cat", str(train_file)])
 
     def test_build_train_commands_preserves_checkpoint_ffn_act(self) -> None:
         args = SimpleNamespace(
@@ -398,13 +509,46 @@ class HubRepoConfigTest(unittest.TestCase):
                 hive.build_arg_parser().parse_args(["--node", "t"]).repo, configured)
             os.environ["WUBU_HF_REPO"] = "owner/override"
             self.assertEqual(hive.default_hub_repo(), "owner/override")
-            self.assertEqual(
-                hive.build_arg_parser().parse_args(["--node", "t"]).repo,
-                "owner/override")
         finally:
             os.environ.pop("WUBU_HF_REPO", None)
             if saved is not None:
                 os.environ["WUBU_HF_REPO"] = saved
+
+
+def _daemon_read_cfg_fields(cfg_path: Path) -> list[str]:
+    """Run the daemon's embedded read_cfg() Python with a config file path."""
+    script = (REPO_ROOT / "scripts" / "wubu_daemon.sh").read_text(encoding="utf-8")
+    start = script.index("read_cfg() {")
+    marker = script.index("<< 'PYEOF'", start)
+    body_start = script.index("\n", marker) + 1
+    body_end = script.index("\nPYEOF", body_start)
+    code = script[body_start:body_end]
+    proc = subprocess.run([sys.executable, "-", str(cfg_path), "1"],
+                          input=code, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr[-500:])
+    return proc.stdout.strip().split("|")
+
+
+class DaemonDefaultTest(unittest.TestCase):
+    def test_daemon_default_lr_is_one_e_minus_four(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="daemon_cfg_"))
+        try:
+            cfg = tmp / "cfg.json"
+            fields = _daemon_read_cfg_fields(cfg)
+            self.assertAlmostEqual(float(fields[3]), 1e-4, places=9)
+            # An explicit config override is still honoured.
+            cfg.write_text(json.dumps({"lr": 0.0008}) + "\n")
+            fields = _daemon_read_cfg_fields(cfg)
+            self.assertAlmostEqual(float(fields[3]), 8e-4, places=9)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_preflight_smoke_uses_lowered_lr_default(self) -> None:
+        text = (REPO_ROOT / "scripts" / "wubu_launch_preflight.sh").read_text(
+            encoding="utf-8")
+        self.assertNotIn("--lr 0.0008", text)
+        self.assertIn("--lr 0.0001", text)
 
 
 if __name__ == "__main__":

@@ -195,7 +195,7 @@ else
   timeout 300 "$ROOT_DIR/wubu_fast" \
     --train "$WORK/train.txt" --val "$WORK/val.txt" \
     --resume "$WORK/smoke.wubu" --save "$WORK/smoke.wubu" \
-    --steps "$STEPS" --batch 4 --workers 2 --lr 0.0008 --seed "$SEED" \
+    --steps "$STEPS" --batch 4 --workers 2 --lr 0.0001 --seed "$SEED" \
     >"$WORK/smoke.log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     record smoke_train fail "10-step smoke train exited $rc: $(tail -c 300 "$WORK/smoke.log" | tr '\n' ' ')"
