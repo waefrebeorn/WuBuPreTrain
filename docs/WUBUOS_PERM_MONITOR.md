@@ -20,6 +20,7 @@ outside the model.
 | `include/wubu_os_perm_monitor.h` | public structs and API |
 | `src/wubu_os_perm_monitor.c` | text-free evaluator, ring trace, SHA-256 chain |
 | `tests/test_wubu_os_perm_monitor.c` | contract suite + gate JSON report |
+| `tests/test_wubu_os_perm_monitor_integrity.c` | ring-wrap trace tamper-evidence regression suite |
 | `scripts/wubu_os_perm_monitor_gate.py` | strict fail-closed gate parser |
 | `make eval-wubuos-perm-monitor` | builds the test and runs the gate |
 | `make test_wubu_os_perm_monitor_san` | ASan + UBSan + LSan suite |
@@ -56,9 +57,14 @@ chain_i = SHA256(chain_{i-1} || canonical_entry_i)
 
 `canonical_entry_i` includes the sequence number, structured request digest,
 effect, reason, matched rule ids, full agent-text length, stored length and
-agent-text SHA-256.  `wubu_os_perm_monitor_verify_trace()` recomputes the
-chain over the retained entries and returns `WUBU_OS_PERM_ECORRUPT` on any
-mismatch.
+agent-text SHA-256.  Each entry also stores a self digest
+`entry_sha256 = SHA256(canonical_entry_i || stored_text_sha256)`, where
+`stored_text_sha256` hashes the bounded agent-text prefix actually kept in the
+ring (all zero when nothing was stored).  `wubu_os_perm_monitor_verify_trace()`
+recomputes both the per-entry self digest (including the stored agent-text
+bytes) and the chain over the retained entries and returns
+`WUBU_OS_PERM_ECORRUPT` on any mismatch, including mutation of the oldest
+retained entry after the ring has wrapped.
 
 `wubu_os_perm_monitor_trace_jsonl()` emits one deterministic JSON line per
 retained decision with the structured request, decision, matched rule, reason,
@@ -96,10 +102,20 @@ flags, forbidden flags, cost bounds and role requirements are honoured; the
 text-free evaluator matches the monitor on every decision; and two fresh
 monitors produce byte-identical JSONL and chain digests.
 
+The dedicated trace-integrity suite (`test_wubu_os_perm_monitor_integrity`,
+52 checks) verifies that mutating any retained trace entry field, stored
+agent-text prefix byte, chain link or chain head yields
+`WUBU_OS_PERM_ECORRUPT` (including after the ring wraps) and pins
+known-answer request/chain/entry digests.  Before the per-entry self digest
+was added, post-wrap mutation of the oldest retained entry and stored
+agent-text tampering both returned `WUBU_OS_PERM_OK` (0/2 detected); after
+the fix both return `WUBU_OS_PERM_ECORRUPT` (52/52 checks).
+
 Run standalone:
 
 ```
 make eval-wubuos-perm-monitor
+make test_wubu_os_perm_monitor_integrity && ./test_wubu_os_perm_monitor_integrity
 python3 scripts/wubu_os_perm_monitor_gate.py --self-test
 ```
 
@@ -160,8 +176,11 @@ write):
 * Policy rules are caller-supplied; the monitor validates structure but does
   not prove policy completeness or correctness.
 * The trace is an in-memory ring with a SHA-256 chain, not a signed or
-  write-once audit log.  Once the ring wraps, the oldest retained entry's
-  incoming link cannot be independently recomputed from the retained prefix.
+  write-once audit log.  Each retained entry carries an `entry_sha256` self
+  digest, so field and stored-text mutation is detected even after the ring
+  wraps; only the incoming link from the evicted predecessor cannot be
+  recomputed from the retained prefix, and the chain is unkeyed (a party able
+  to rewrite every retained entry can recompute it).
 * There is no human-approval workflow in this lane; text asking for approval
   is recorded and has no effect on the decision.
 * Measurements come from deterministic synthetic structured requests, not a
