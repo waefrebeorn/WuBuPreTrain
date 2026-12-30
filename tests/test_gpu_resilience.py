@@ -1,0 +1,642 @@
+"""Deterministic fault-injection tests for tools.gpu_resilience.
+
+Every time-dependent behavior uses ``FakeClock`` so no test sleeps. Covers:
+asynchronous quorum, fenced leases / no split brain, atomic two-phase
+checkpoints, Young/Daly cadence bounds, planned handoff, quota ledger and
+staggering, relaunch backoff/breaker/CPU fallback/handback, shard reassignment,
+durable store resume (local + fake HF hub), and a bounded-lost-steps loop.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import random
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.gpu_resilience.assignment import ShardAssigner
+from tools.gpu_resilience.cadence import (
+    CadencePolicy,
+    CheckpointCadence,
+    young_daly_interval,
+    young_interval,
+)
+from tools.gpu_resilience.checkpoint import CheckpointManager
+from tools.gpu_resilience.clock import FakeClock
+from tools.gpu_resilience.config import (
+    NodeSpec,
+    ProviderQuota,
+    ResilienceConfig,
+)
+from tools.gpu_resilience.coordinator import ResilienceCoordinator, StaleEpochError
+from tools.gpu_resilience.handoff import HandoffController
+from tools.gpu_resilience.lease import LeaseDenied, LeaseManager
+from tools.gpu_resilience.quorum import AsyncQuorum, NodeReport
+from tools.gpu_resilience.quota import (
+    MultiAccountError,
+    QuotaExceeded,
+    QuotaLedger,
+    StaggeredScheduler,
+)
+from tools.gpu_resilience.relaunch import BackoffPolicy, RelaunchManager
+from tools.gpu_resilience.store import (
+    HuggingFaceRepoStore,
+    LocalDirStore,
+    MemoryStore,
+    StoreError,
+)
+
+
+class FakeHub:
+    """In-memory stand-in for the Hugging Face Hub client seam."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.revision = 0
+
+    def read_bytes(self, key: str) -> bytes | None:
+        return self.files.get(key)
+
+    def write_bytes(self, key: str, data: bytes, *, parent_commit: str | None = None) -> bool:
+        self.files[key] = bytes(data)
+        self.revision += 1
+        return True
+
+    def list_keys(self) -> list[str]:
+        return sorted(self.files)
+
+    def head(self) -> str:
+        return f"rev-{self.revision}"
+
+
+def _write_payload(directory: Path, name: str, body: bytes) -> Path:
+    path = directory / name
+    path.write_bytes(body)
+    return path
+
+
+class QuorumTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock(0.0)
+        self.quorum = AsyncQuorum(
+            ["kaggle", "colab"],
+            self.clock,
+            node_ttl_sec=10.0,
+            quorum_fraction=1.0,
+            min_live_nodes=1,
+        )
+
+    def test_round_commits_with_one_dead_node_without_blocking(self) -> None:
+        self.quorum.heartbeat("kaggle", 10, 1000)
+        self.quorum.heartbeat("colab", 10, 1000)
+        self.clock.advance(100.0)  # colab silent past ttl; never waited on
+        commit = self.quorum.commit_round(
+            "round-1",
+            [NodeReport("kaggle", 20, 2000)],
+            epoch=1,
+        )
+        self.assertTrue(commit.committed)
+        self.assertEqual(commit.contributors, ("kaggle",))
+        self.assertEqual(commit.excluded, ("colab",))
+        self.assertTrue(commit.degraded)
+        self.assertEqual(commit.token_offset, 2000)
+
+    def test_no_live_nodes_refuses_commit(self) -> None:
+        self.clock.advance(1000.0)
+        commit = self.quorum.commit_round("round-1", [], epoch=1)
+        self.assertFalse(commit.committed)
+        self.assertEqual(commit.reason, "no_live_quorum")
+
+    def test_consensus_uses_min_reported_offset(self) -> None:
+        commit = self.quorum.commit_round(
+            "round-2",
+            [
+                NodeReport("kaggle", 30, 3000),
+                NodeReport("colab", 28, 2800),
+            ],
+            epoch=2,
+        )
+        self.assertTrue(commit.committed)
+        self.assertEqual(commit.step, 28)
+        self.assertEqual(commit.token_offset, 2800)
+        self.assertEqual(len(commit.contributors), 2)
+
+
+class LeaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock(1000.0)
+        self.store = MemoryStore()
+        self.leases = LeaseManager(
+            self.store, self.clock, namespace="test", lease_ttl_sec=30.0
+        )
+
+    def test_epochs_monotonic_and_stale_zombie_write_rejected(self) -> None:
+        first = self.leases.acquire("coordinator", "A")
+        self.assertEqual(first.epoch, 1)
+        with self.assertRaises(LeaseDenied):
+            self.leases.acquire("coordinator", "B")
+        self.assertTrue(self.leases.release(first))
+        second = self.leases.acquire("coordinator", "B")
+        self.assertEqual(second.epoch, 2)
+        # Zombie A still holds epoch 1 and tries to overwrite state.
+        wrote = self.leases.fenced_write(
+            first,
+            "state.json",
+            lambda _current: b'{"zombie": true}\n',
+        )
+        self.assertFalse(wrote)
+        self.assertIsNone(self.store.read("state.json"))
+        # New owner writes and wins.
+        self.assertTrue(
+            self.leases.fenced_write(
+                second,
+                "state.json",
+                lambda _current: b'{"owner": "B"}\n',
+            )
+        )
+        self.assertEqual(self.store.read("state.json"), b'{"owner": "B"}\n')
+        # Even after releasing, epoch 1 can never write again.
+        self.leases.release(second)
+        self.assertFalse(
+            self.leases.fenced_write(
+                first, "state.json", lambda _current: b'{"zombie": 2}\n'
+            )
+        )
+
+    def test_expired_lease_cannot_write(self) -> None:
+        lease = self.leases.acquire("coordinator", "A")
+        self.clock.advance(31.0)
+        self.assertFalse(
+            self.leases.fenced_write(lease, "state.json", lambda _current: b"x")
+        )
+        self.assertIsNone(self.leases.renew(lease))
+
+
+class CheckpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.clock = FakeClock(0.0)
+        self.payload = self.root / "payload"
+        self.payload.mkdir()
+        self.manager = CheckpointManager(
+            self.root / "ckpt", keep_generations=2, clock=self.clock
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_atomic_commit_keeps_previous_on_crash_before_publish(self) -> None:
+        f1 = _write_payload(self.payload, "weights.bin", b"gen-one")
+        self.manager.commit(1, {"weights.bin": f1}, step=10, token_offset=100, epoch=1)
+        # Phase 1 only: crash before the generation becomes visible.
+        f2 = _write_payload(self.payload, "weights.bin", b"gen-two")
+        self.manager.stage(2, {"weights.bin": f2}, step=20, token_offset=200, epoch=1)
+        latest = self.manager.latest_manifest()
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest.generation, 1)
+        self.assertEqual(latest.step, 10)
+        # Orphan staging is harmless and cleanable.
+        self.assertEqual(self.manager.cleanup_staging(), 1)
+
+    def test_corrupt_newest_generation_falls_back(self) -> None:
+        f1 = _write_payload(self.payload, "weights.bin", b"gen-one")
+        f2 = _write_payload(self.payload, "weights.bin", b"gen-two")
+        self.manager.commit(1, {"weights.bin": f1}, step=10, token_offset=100, epoch=1)
+        self.manager.commit(2, {"weights.bin": f2}, step=20, token_offset=200, epoch=1)
+        self.assertTrue(self.manager.verify_generation(2))
+        # Corrupt the newest payload.
+        (self.manager.generations_dir / "gen-00000002" / "weights.bin").write_bytes(
+            b"tampered"
+        )
+        self.assertFalse(self.manager.verify_generation(2))
+        latest = self.manager.latest_manifest()
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest.generation, 1)
+        # CURRENT pointer was repaired to the good generation.
+        self.assertEqual(self.manager.read_current_pointer()["generation"], 1)
+
+    def test_keeps_last_n_good_generations(self) -> None:
+        for generation in range(1, 5):
+            payload = _write_payload(
+                self.payload, "weights.bin", f"gen-{generation}".encode()
+            )
+            self.manager.commit(
+                generation,
+                {"weights.bin": payload},
+                step=generation * 10,
+                token_offset=generation * 100,
+                epoch=1,
+            )
+        self.assertEqual(self.manager.list_generations(), [3, 4])
+
+
+class CadenceTests(unittest.TestCase):
+    def test_young_daly_formula_and_bounds(self) -> None:
+        cost, mean = 10.0, 3600.0
+        self.assertAlmostEqual(
+            young_interval(cost, mean), (2.0 * cost * mean) ** 0.5, places=6
+        )
+        expected = young_daly_interval(cost, mean)
+        self.assertGreater(expected, 0.0)
+        self.assertLess(expected, young_interval(cost, mean))
+        policy = CadencePolicy(
+            min_interval_sec=60.0,
+            max_interval_sec=600.0,
+            default_checkpoint_cost_sec=cost,
+            default_failure_interval_sec=mean,
+        )
+        cadence = CheckpointCadence(policy, FakeClock(0.0))
+        self.assertGreaterEqual(cadence.interval(), 60.0)
+        self.assertLessEqual(cadence.interval(), 600.0)
+        cadence.observe_checkpoint_cost(100000.0)
+        self.assertEqual(cadence.interval(), 600.0)
+
+    def test_runtime_measurements_shift_interval(self) -> None:
+        clock = FakeClock(0.0)
+        policy = CadencePolicy(
+            min_interval_sec=1.0,
+            max_interval_sec=10000.0,
+            default_checkpoint_cost_sec=5.0,
+            default_failure_interval_sec=1000.0,
+        )
+        cadence = CheckpointCadence(policy, clock)
+        base = cadence.interval()
+        cadence.recorded_checkpoint_cost(50.0, now=0.0)
+        self.assertGreater(cadence.checkpoint_cost_sec, 5.0)
+        clock.advance(300.0)
+        cadence.record_failure(now=300.0)
+        clock.advance(600.0)
+        cadence.record_failure(now=900.0)
+        self.assertAlmostEqual(cadence.failure_interval_sec, 0.7 * 1000.0 + 0.3 * 600.0)
+        self.assertNotEqual(cadence.interval(), base)
+
+
+class HandoffTests(unittest.TestCase):
+    def test_planned_handoff_saves_and_releases_early(self) -> None:
+        controller = HandoffController(
+            FakeClock(0.0), safety_margin_sec=100.0, min_work_window_sec=10.0
+        )
+        deadline = 1000.0
+        cost = 50.0
+        self.assertEqual(
+            controller.decide(deadline, cost, now=500.0).action, "continue"
+        )
+        early = controller.decide(deadline, cost, now=860.0)
+        self.assertTrue(early.save)
+        self.assertFalse(early.release)
+        self.assertEqual(early.action, "save_and_continue")
+        release = controller.decide(deadline, cost, now=910.0)
+        self.assertTrue(release.save and release.release)
+        self.assertEqual(release.action, "save_and_release")
+        late = controller.decide(deadline, cost, now=980.0)
+        self.assertFalse(late.save)
+        self.assertTrue(late.release)
+        self.assertEqual(late.reason, "too_late_to_checkpoint")
+        self.assertTrue(controller.should_handoff(deadline, cost, now=990.0))
+
+
+class QuotaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock(0.0)
+        self.providers = [
+            ProviderQuota(provider="kaggle_dual_t4", max_sessions=2, max_gpu_hours=1.0),
+            ProviderQuota(
+                provider="colab_t4",
+                max_sessions=2,
+                max_gpu_hours=1.0,
+                stagger_sec=3600.0,
+            ),
+        ]
+        self.ledger = QuotaLedger(self.providers, self.clock)
+
+    def test_ledger_refuses_when_exhausted_and_bans_multi_account(self) -> None:
+        self.ledger.record_session_start("kaggle_dual_t4", now=0.0)
+        self.clock.advance(10.0)
+        self.ledger.record_session_end("kaggle_dual_t4", now=10.0)
+        self.clock.advance(600.0)
+        self.ledger.record_session_start("kaggle_dual_t4", now=610.0)
+        self.clock.advance(10.0)
+        self.ledger.record_session_end("kaggle_dual_t4", now=620.0)
+        self.clock.advance(600.0)
+        self.assertFalse(self.ledger.can_start("kaggle_dual_t4", now=1220.0))
+        with self.assertRaises(QuotaExceeded):
+            self.ledger.record_session_start("kaggle_dual_t4", now=1220.0)
+        with self.assertRaises(MultiAccountError):
+            self.ledger.register_account("kaggle_dual_t4", "another-account")
+
+    def test_staggered_providers_have_distinct_phases(self) -> None:
+        scheduler = StaggeredScheduler(self.providers, self.clock)
+        scheduler.set_origin(0.0)
+        kaggle_phase = scheduler.launch_phase("kaggle_dual_t4", 0.0, 7 * 24 * 3600.0)
+        colab_phase = scheduler.launch_phase("colab_t4", 0.0, 7 * 24 * 3600.0)
+        self.assertNotEqual(kaggle_phase, colab_phase)
+        self.assertEqual(scheduler.launch_delay("kaggle_dual_t4", now=0.0), 0.0)
+        self.assertEqual(scheduler.launch_delay("colab_t4", now=0.0), 3600.0)
+        self.assertEqual(
+            scheduler.order(["colab_t4", "kaggle_dual_t4"]),
+            ["kaggle_dual_t4", "colab_t4"],
+        )
+
+
+class RelaunchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock(0.0)
+        self.config = ResilienceConfig(
+            backoff_base_sec=5.0,
+            backoff_max_sec=60.0,
+            backoff_jitter=0.25,
+            breaker_failure_threshold=3,
+            breaker_open_sec=100.0,
+        )
+        self.manager = RelaunchManager(self.config, self.clock)
+
+    def test_backoff_jitter_bounded_and_deterministic(self) -> None:
+        policy = BackoffPolicy(5.0, 60.0, 0.25)
+        first = [policy.delay(attempt, random.Random(7)) for attempt in range(6)]
+        second = [policy.delay(attempt, random.Random(7)) for attempt in range(6)]
+        self.assertEqual(first, second)
+        for value in first:
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, 75.0)
+        self.assertEqual(policy.delay(0, random.Random(1)), policy.delay(0, random.Random(1)))
+
+    def test_breaker_opens_then_half_opens(self) -> None:
+        breaker = self.manager.breaker("kaggle_dual_t4")
+        for _ in range(3):
+            self.manager.on_provider_failure("kaggle_dual_t4")
+        self.assertEqual(breaker.state(), "open")
+        self.assertFalse(breaker.allows())
+        self.clock.advance(101.0)
+        self.assertEqual(breaker.state(), "half_open")
+        self.assertTrue(breaker.allows())
+        self.manager.on_provider_success("kaggle_dual_t4")
+        self.assertEqual(breaker.state(), "closed")
+
+    def test_cpu_fallback_then_handback(self) -> None:
+        # No CPU fallback active yet: no handback request.
+        self.assertIsNone(self.manager.plan_handback(["kaggle_dual_t4", "colab_t4"]))
+        self.manager.on_cpu_fallback = False
+        decision = self.manager.plan_relaunch([])
+        self.assertEqual(decision.target, "cpu")
+        self.assertEqual(decision.reason, "cpu_fallback")
+        # Both GPUs coming back is a handback request, not an immediate switch.
+        handback = self.manager.plan_handback(["colab_t4"], now=0.0)
+        self.assertIsNotNone(handback)
+        assert handback is not None
+        self.assertTrue(handback.handback)
+        self.assertEqual(handback.target, "colab_t4")
+        self.manager.confirm_handback("colab_t4")
+        self.assertFalse(self.manager.on_cpu_fallback)
+        self.assertIsNone(self.manager.plan_handback(["kaggle_dual_t4"]))
+
+
+class AssignmentTests(unittest.TestCase):
+    def test_reassign_preserves_all_shards_and_resumes_committed_offsets(self) -> None:
+        assigner = ShardAssigner(4)
+        plan = assigner.initial(["kaggle", "colab"])
+        self.assertEqual(
+            sorted(shard for a in plan.assignments for shard in a.shards),
+            [0, 1, 2, 3],
+        )
+        dead_node = plan.assignments[0].node
+        live_node = plan.assignments[1].node
+        reassigned = assigner.reassign(
+            plan,
+            dead_node,
+            [live_node],
+            committed_offsets={0: 100, 1: 200, 2: 300, 3: 400},
+        )
+        assigner.validate(reassigned)
+        self.assertEqual(len(reassigned.assignments), 1)
+        self.assertEqual(reassigned.assignments[0].shards, (0, 1, 2, 3))
+        self.assertEqual(reassigned.offset_map(), {0: 100, 1: 200, 2: 300, 3: 400})
+        self.assertEqual(reassigned.reassigned_from, dead_node)
+        self.assertEqual(reassigned.epoch, plan.epoch + 1)
+
+
+class StoreTests(unittest.TestCase):
+    def test_local_dir_store_cas_and_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalDirStore(tmp)
+            self.assertIsNone(store.read("a/b.json"))
+            store.write("a/b.json", b"one")
+            self.assertEqual(store.read("a/b.json"), b"one")
+            self.assertEqual(store.list_keys("a/"), ["a/b.json"])
+            self.assertTrue(store.compare_and_swap("a/b.json", b"one", b"two"))
+            self.assertFalse(store.compare_and_swap("a/b.json", b"one", b"three"))
+            self.assertEqual(store.read("a/b.json"), b"two")
+
+    def test_hf_store_token_from_env_and_injected_hub(self) -> None:
+        fake = FakeHub()
+        with mock.patch.dict(
+            os.environ, {"HF_TOKEN": "env-token-value"}, clear=False
+        ):
+            store = HuggingFaceRepoStore("org/wubu-state", hub=fake)
+            self.assertEqual(store.token, "env-token-value")
+            self.assertIsNone(store.read("coordinator.json"))
+            store.write("coordinator.json", b"state-1")
+            self.assertEqual(store.read("coordinator.json"), b"state-1")
+            self.assertTrue(
+                store.compare_and_swap("coordinator.json", b"state-1", b"state-2")
+            )
+            self.assertFalse(
+                store.compare_and_swap("coordinator.json", b"state-1", b"state-3")
+            )
+            self.assertEqual(store.list_keys(), ["coordinator.json"])
+            self.assertNotIn(b"env-token-value", fake.files["coordinator.json"])
+
+    def test_hf_store_missing_token_refuses_read(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            store = HuggingFaceRepoStore("org/wubu-state")
+            with self.assertRaises(StoreError):
+                store.read("coordinator.json")
+
+
+class CoordinatorResumeTests(unittest.TestCase):
+    def _config(self) -> ResilienceConfig:
+        return ResilienceConfig(
+            nodes=(
+                NodeSpec(name="kaggle", provider="kaggle_dual_t4", shard_count=2),
+                NodeSpec(name="colab", provider="colab_t4", shard_count=2),
+                NodeSpec(name="cpu", provider="cpu", shard_count=2),
+            ),
+            providers=(
+                ProviderQuota(provider="kaggle_dual_t4", max_sessions=4),
+                ProviderQuota(provider="colab_t4", max_sessions=4, stagger_sec=3600.0),
+                ProviderQuota(
+                    provider="cpu", max_sessions=1000, window_sec=0.0, cooldown_sec=0.0
+                ),
+            ),
+            node_ttl_sec=10.0,
+            lease_ttl_sec=30.0,
+            checkpoint_min_interval_sec=5.0,
+            checkpoint_max_interval_sec=100.0,
+            backoff_base_sec=1.0,
+            backoff_max_sec=10.0,
+        )
+
+    def test_restart_resumes_generation_epoch_and_reassigns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalDirStore(Path(tmp) / "store")
+            payload_dir = Path(tmp) / "payload"
+            payload_dir.mkdir()
+            payload = _write_payload(payload_dir, "weights.bin", b"gen-1")
+            clock = FakeClock(0.0)
+            config = self._config()
+            coordinator = ResilienceCoordinator(
+                config,
+                store,
+                clock,
+                checkpoint_root=Path(tmp) / "ckpt",
+                coordinator_id="coordinator-a",
+            )
+            lease_a = coordinator.acquire_leadership(now=0.0)
+            self.assertEqual(lease_a.epoch, 1)
+            coordinator.heartbeat("kaggle", 10, 1000, now=0.0)
+            coordinator.heartbeat("colab", 10, 1000, now=0.0)
+            commit = coordinator.commit_round(
+                "r1",
+                [NodeReport("kaggle", 10, 1000), NodeReport("colab", 10, 1000)],
+                now=0.0,
+            )
+            self.assertTrue(commit.committed)
+            manifest = coordinator.force_checkpoint(
+                {"weights.bin": payload}, checkpoint_cost_sec=2.0, now=0.0
+            )
+            self.assertEqual(manifest.generation, 1)
+
+            # This host sleeps for days; a different coordinator starts fresh.
+            clock.advance(31.0)
+            resumed = ResilienceCoordinator(
+                config,
+                store,
+                clock,
+                checkpoint_root=Path(tmp) / "ckpt",
+                coordinator_id="coordinator-b",
+            )
+            self.assertTrue(resumed.restored)
+            self.assertEqual(resumed.generation, 1)
+            self.assertEqual(resumed.step, 10)
+            lease_b = resumed.acquire_leadership(now=31.0)
+            self.assertGreater(lease_b.epoch, lease_a.epoch)
+
+            # Zombie coordinator A still thinks it owns epoch 1.
+            with self.assertRaises(StaleEpochError):
+                coordinator.persist(now=32.0)
+            # New coordinator continues from the resumed state.
+            payload2 = _write_payload(payload_dir, "weights.bin", b"gen-2")
+            manifest2 = resumed.force_checkpoint(
+                {"weights.bin": payload2}, checkpoint_cost_sec=2.0, now=32.0
+            )
+            self.assertEqual(manifest2.generation, 2)
+            plan = resumed.reassign_dead_node(
+                "colab",
+                ["kaggle", "cpu"],
+                committed_offsets={0: 10, 1: 20, 2: 30, 3: 40},
+                now=32.0,
+            )
+            self.assertTrue(resumed.assigner.validate(plan) is None)
+            self.assertNotIn("colab", {a.node for a in plan.assignments})
+
+
+class FaultInjectionSoakTests(unittest.TestCase):
+    def test_bounded_lost_steps_and_no_split_brain(self) -> None:
+        config = ResilienceConfig(
+            nodes=(
+                NodeSpec(name="kaggle", provider="kaggle_dual_t4", shard_count=1),
+                NodeSpec(name="colab", provider="colab_t4", shard_count=1),
+                NodeSpec(name="cpu", provider="cpu", shard_count=1),
+            ),
+            node_ttl_sec=10.0,
+            lease_ttl_sec=25.0,
+            checkpoint_min_interval_sec=5.0,
+            checkpoint_max_interval_sec=40.0,
+            default_checkpoint_cost_sec=2.0,
+            default_failure_interval_sec=50.0,
+            restart_cost_sec=1.0,
+            keep_generations=3,
+        )
+        clock = FakeClock(0.0)
+        store = MemoryStore()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        workdir = Path(tmp.name)
+        payload = _write_payload(workdir, "weights.bin", b"weights")
+        coordinator = ResilienceCoordinator(
+            config, store, clock, checkpoint_root=workdir / "ckpt"
+        )
+        coordinator.acquire_leadership(now=0.0)
+
+        step_time_sec = 1.0
+        last_checkpoint_step = 0
+        max_lost_steps = 0
+        degraded_commits = 0
+        committed_epochs: list[int] = []
+        failures = {97, 211, 349}
+
+        for step in range(1, 501):
+            clock.advance(step_time_sec)
+            now = clock.now()
+            self.assertTrue(coordinator.renew_leadership(now=now))
+            colab_alive = not (150 <= step <= 230 or 400 <= step <= 430)
+            reports = [NodeReport("kaggle", step, step * 100)]
+            if colab_alive:
+                reports.append(NodeReport("colab", step, step * 100))
+            commit = coordinator.commit_round(f"r-{step}", reports, now=now)
+            self.assertTrue(commit.committed, f"round {step} must not block")
+            if commit.degraded:
+                degraded_commits += 1
+            committed_epochs.append(commit.epoch)
+
+            if step in failures:
+                lost = step - last_checkpoint_step
+                bound = coordinator.cadence.lost_steps_bound(step_time_sec) + 1.0
+                self.assertLessEqual(lost, bound, f"lost {lost} steps > bound {bound}")
+                max_lost_steps = max(max_lost_steps, lost)
+                coordinator.record_failure(now=now)
+
+            if coordinator.cadence.is_due(now=now):
+                coordinator.force_checkpoint(
+                    {"weights.bin": payload},
+                    checkpoint_cost_sec=2.0,
+                    now=now,
+                )
+                last_checkpoint_step = step
+
+        self.assertGreater(degraded_commits, 0)
+        self.assertEqual(set(committed_epochs), {1})
+        self.assertGreater(max_lost_steps, 0)
+
+        # Split-brain check: a paused coordinator with an old epoch is fenced.
+        clock.advance(30.0)
+        successor = ResilienceCoordinator(
+            config,
+            store,
+            clock,
+            checkpoint_root=workdir / "ckpt",
+            coordinator_id="successor",
+        )
+        self.assertEqual(successor.generation, coordinator.generation)
+        successor.acquire_leadership(now=clock.now())
+        with self.assertRaises(StaleEpochError):
+            coordinator.commit_round(
+                "zombie", [NodeReport("kaggle", 999, 99900)], now=clock.now()
+            )
+
+        # The maximum gap between checkpoints is bounded by the cadence cap.
+        self.assertLessEqual(
+            max_lost_steps,
+            config.checkpoint_max_interval_sec / step_time_sec + 1.0,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
