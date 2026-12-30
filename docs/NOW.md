@@ -87,22 +87,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 35194b2; val BPC 1.9407; fineweb 2.3566
+- training on 9c5feab; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2 (editing tests/test_huginn.c, tests/test_wubu_distill_threadsafe.c)
-- Fix review findings: Follow up Hermes: shared-lineage
-- Tighten live-feature CUDA parity
+- Tighten live-feature CUDA parity (editing tests/test_wubu_gpu_kernel_parity.c)
 - Fix failing gate AF
 - Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
-- Fix review findings: Stop continued training from degrading the checkpoint (editing tests/test_wubu_hive_node.py)
+- Fix review findings: Stop continued training from degrading the checkpoint
 - Treat busy GPUs as temporary in the cluster (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_remote_recovery.py, tests/test_gpu_resilience.py, tools/gpu_cluster/supervisor.py)
 - Make long context usable in the real model
-- Make 256K-token output usable
+- Make 256K-token output usable (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
-- swarm_l150_hermes_8219414900_fix: GOAL G4 | OUTCOME win | METRIC universal_merge_suite_passed 0 -> 90 (worker-reported)
 - swarm_l153_audit_L_retry: GOAL G5 | OUTCOME win | METRIC gate_L_parallel_speedup 1.75x single-sample -> >=1.8x best-of-5 wall (worker-reported)
 - swarm_l148_cuda_coverage: GOAL G2 | OUTCOME win | METRIC cuda_delta_gradient_index_bugs 2 -> 0 (worker-reported)
 - swarm_l151_audit_AS_1798633223: GOAL G5 | OUTCOME win | METRIC plumber_modules_wired 145/146 -> 146/146 (worker-reported)
@@ -112,3 +110,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l149_nest_bench_stage4: GOAL G2 | OUTCOME neutral | METRIC stage4_pareto_args_valid 0 -> 1 (worker-reported)
 - swarm_l161_usable_design: GOAL G7 | OUTCOME infra | METRIC usable_targets_measured 0 -> 12 (6 pass, 6 fail, 28 unmeasured; 40 targets defined) (worker-reported)
 - swarm_l159_audit_S_1798628175: GOAL G5 | OUTCOME win | METRIC gate_S_unrelated_confirmed_weaknesses 3 -> 0 (worker-reported)
+- swarm_l152_hermes_8218218916_fix: GOAL G4 | OUTCOME win | METRIC optimizer_handoff_test_failures 20 -> 0 (worker-reported)
