@@ -74,6 +74,51 @@ static int cpu_train_step(WuBuModel *m, const uint8_t *tokens, size_t T,
  * + gated DeltaNet-2 memory. Fails unless the trainer reports on-device
  * execution and the loss/parameter trajectory agrees with an independent
  * CPU reference step. */
+/* Throughput on the real checkpoint named by WUBU_PROBE_CKPT. Optional
+ * WUBU_PROBE_MIN_TOK_S turns the measurement into a gate. */
+static void run_real_ckpt_bench(void)
+{
+    const char *path = getenv("WUBU_PROBE_CKPT");
+    if (!path || !*path) return;
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_load(&m, path) != 0) { PROBE_CHECK(0, "bench checkpoint load failed"); return; }
+    const size_t T = (size_t)m.cfg.ctx_len, B = 16u, n = B * (T + 1u);
+    uint8_t *tok = (uint8_t *)malloc(n);
+    if (!tok) { PROBE_CHECK(0, "bench alloc failed"); wubu_free(&m); return; }
+    const char *txt = "the quick brown fox jumps over the lazy dog and keeps running. ";
+    for (size_t i = 0; i < n; i++) tok[i] = (uint8_t)txt[(i + i / 97u) % strlen(txt)];
+    double bn2 = 0.0;
+    double cpu_loss = wubu_seq_forward_backward(&m, tok, T, NULL, &bn2);
+    int crc = 0;
+    WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&m, &crc);
+    if (!tr) { PROBE_CHECK(0, "bench trainer create failed"); free(tok); wubu_free(&m); return; }
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    WuBuGpuModelStepResult res;
+    memset(&res, 0, sizeof(res));
+    PROBE_CHECK(wubu_gpu_trainer_step(tr, tok, T, 0.0, 1.0, &ac, &res) == 0, "bench parity step failed");
+    double rel = fabs(res.loss_before - cpu_loss) / (cpu_loss > 1.0 ? cpu_loss : 1.0);
+    printf("[cuda-probe] real-ckpt loss cpu=%.6f gpu=%.6f rel=%.3e\n", cpu_loss, res.loss_before, rel);
+    PROBE_CHECK(isfinite(rel) && rel < 5e-3, "real checkpoint loss diverges from CPU");
+    PROBE_CHECK(wubu_gpu_trainer_step_batch(tr, tok, B, T, 1e-4, 1.0, &ac, &res) == 0, "bench warmup failed");
+    double first = res.loss_before, t0 = probe_now(), el = 0.0;
+    int steps = 0;
+    while (steps < 200 && (steps < 3 || el < 20.0)) {
+        if (wubu_gpu_trainer_step_batch(tr, tok, B, T, 1e-4, 1.0, &ac, &res) != 0 || !res.finite) {
+            PROBE_CHECK(0, "bench step failed"); break;
+        }
+        steps++;
+        el = probe_now() - t0;
+    }
+    double tps = el > 0.0 ? (double)steps * (double)(B * T) / el : 0.0;
+    printf("[cuda-probe] real-ckpt batch=%zu steps=%d tok_s=%.1f loss=%.4f->%.4f\n", B, steps, tps, first, res.loss_before);
+    const char *mn = getenv("WUBU_PROBE_MIN_TOK_S");
+    if (mn && *mn) PROBE_CHECK(tps >= atof(mn), "real checkpoint throughput below target");
+    wubu_gpu_trainer_destroy(tr);
+    free(tok);
+    wubu_free(&m);
+}
+
 static int run_live_feature_probe(void)
 {
     const int before = g_probe_fail;
@@ -389,6 +434,7 @@ int main(void)
     remove(ckpt);
 
     if (run_live_feature_probe() != 0) g_probe_fail++;
+    run_real_ckpt_bench();
 
     if (g_probe_fail == 0) {
         printf("CUDA_PROBE PASS\n");
