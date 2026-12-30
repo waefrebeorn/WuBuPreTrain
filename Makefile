@@ -851,6 +851,10 @@ eval-wubuos-fd-inherit: test_wubu_os_fd_inherit
 eval-wubuos-temp-create: test_wubu_os_temp_create
 	python3 scripts/wubu_os_temp_create_gate.py --binary ./test_wubu_os_temp_create \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_temp_create_gate.json
+# Same-name temp rebinding after external unlink, capacity reuse, and long
+# escaped journal fields.
+eval-wubuos-temp-create-bind: test_wubu_os_temp_create_bind
+	./test_wubu_os_temp_create_bind --gate
 # Harness-controlled file-creation mode policy for wubuos agents.
 eval-wubuos-create-mode: test_wubu_os_create_mode
 	python3 scripts/wubu_os_create_mode_gate.py --binary ./test_wubu_os_create_mode \
