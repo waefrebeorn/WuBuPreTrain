@@ -251,6 +251,44 @@ class HiveNodeTest(unittest.TestCase):
         self.assertIn("bpc", report.get("merge", {}),
                       "same-shape merge was silently skipped when run as a script")
 
+    def test_gpu_training_failure_falls_back_to_cpu(self) -> None:
+        from unittest import mock
+
+        log = self.workdir / "train.log"
+        calls = []
+
+        def fake_run(cmd, wubu_cmd, log_path):
+            calls.append(list(wubu_cmd))
+            if len(calls) == 1:
+                with open(log_path, "ab") as handle:
+                    handle.write(b"[WuBu CUDA] kernel launch error: an illegal "
+                                 b"memory access was encountered\n")
+                return 1
+            return 0
+
+        wubu_cmd = ["wubu_fast", "--gpu-backend", "auto", "--steps", "1"]
+        with mock.patch.object(hive, "run_training", side_effect=fake_run):
+            rc, fell_back, hint = hive.run_training_with_gpu_fallback(
+                ["cat", "tiny.txt"], wubu_cmd, log)
+        self.assertEqual(rc, 0)
+        self.assertTrue(fell_back)
+        self.assertIn("illegal memory", hint)
+        self.assertEqual(calls[0][calls[0].index("--gpu-backend") + 1], "auto")
+        self.assertEqual(calls[1][calls[1].index("--gpu-backend") + 1], "cpu")
+        self.assertIn(b"retrying on CPU", log.read_bytes())
+
+    def test_cpu_training_failure_does_not_retry(self) -> None:
+        from unittest import mock
+
+        log = self.workdir / "train_cpu.log"
+        with mock.patch.object(hive, "run_training", return_value=1) as run:
+            rc, fell_back, hint = hive.run_training_with_gpu_fallback(
+                ["cat", "tiny.txt"], ["wubu_fast", "--gpu-backend", "cpu"], log)
+        self.assertEqual(rc, 1)
+        self.assertFalse(fell_back)
+        self.assertEqual(hint, "")
+        self.assertEqual(run.call_count, 1)
+
     def test_build_train_commands_doremi_weights_valid(self) -> None:
         """--doremi-weights must produce a parsable streaming command."""
         weights = self.workdir / "doremi.json"

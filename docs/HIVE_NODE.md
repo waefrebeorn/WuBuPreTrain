@@ -48,7 +48,10 @@ tests) is the shared state.
    checkpoint stored an optimizer it cannot run (Riemannian-Muon / MP-2S),
    the trainer hands the optimizer state over to AdamW deterministically
    (`wubu_model_convert_optimizer`, momentum buffers reset) instead of
-   refusing the chunk.
+   refusing the chunk. If a GPU training chunk still fails (for example an
+   illegal memory access), the node logs the GPU error, retries the same chunk
+   with `--gpu-backend cpu`, and records `gpu_fallback: true` plus
+   `gpu_failure_hint` in `cycle_report.json`.
 6. **Publish on verified improvement only.** After the chunk, the candidate is
    scored again on the same union. Only if its union BPC beats the previous
    best (`--min-bpc-delta`, default 0.0) does the node upload

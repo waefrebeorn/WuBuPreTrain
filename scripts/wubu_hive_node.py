@@ -847,6 +847,47 @@ def run_training(stream_cmd: list[str], wubu_cmd: list[str],
         return proc.returncode
 
 
+def _gpu_failure_hint(log_path: Path) -> str:
+    """Return the last line naming a GPU/CUDA failure from the training log."""
+    needles = ("cuda", "illegal memory", "sigsegv", "segmentation", "hip", "rocm")
+    try:
+        lines = log_path.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines[-40:]):
+        low = line.lower()
+        if any(n in low for n in needles):
+            return line.strip()[:200]
+    return ""
+
+
+def run_training_with_gpu_fallback(stream_cmd: list[str], wubu_cmd: list[str],
+                                   log_path: Path) -> tuple[int, bool, str]:
+    """Run one training chunk, retrying on CPU when a GPU backend fails.
+
+    Returns (rc, used_cpu_fallback, gpu_failure_hint). The retry only happens
+    when a non-CPU backend was requested; the failure is always written to the
+    log and stderr so a GPU outage is visible instead of silent.
+    """
+    rc = run_training(stream_cmd, wubu_cmd, log_path)
+    if rc == 0 or "--gpu-backend" not in wubu_cmd:
+        return rc, False, ""
+    idx = wubu_cmd.index("--gpu-backend")
+    backend = wubu_cmd[idx + 1] if idx + 1 < len(wubu_cmd) else ""
+    if not backend or backend == "cpu":
+        return rc, False, ""
+    hint = _gpu_failure_hint(log_path)
+    message = (f"[hive] GPU training failed rc={rc} backend={backend}"
+               + (f" ({hint})" if hint else "")
+               + "; retrying on CPU")
+    print(message, file=sys.stderr)
+    with open(log_path, "ab") as handle:
+        handle.write(("\n" + message + "\n").encode())
+    cpu_cmd = list(wubu_cmd)
+    cpu_cmd[idx + 1] = "cpu"
+    return run_training(stream_cmd, cpu_cmd, log_path), True, hint
+
+
 # --------------------------------------------------------------------------
 # Publish
 # --------------------------------------------------------------------------
@@ -1025,9 +1066,14 @@ def run_cycle(args: argparse.Namespace) -> int:
         repo_root, args.node, start_ckpt, str(next_ckpt), mix_path, replay_path,
         offsets_path, args)
     log_path = workdir / f"train_{args.node}.log"
-    rc = run_training(stream_cmd, wubu_cmd, log_path)
-    report["trained"] = rc == 0 and next_ckpt.is_file()
+    rc, gpu_fallback, gpu_hint = run_training_with_gpu_fallback(
+        stream_cmd, wubu_cmd, log_path)
     report["train_rc"] = rc
+    report["trained"] = rc == 0 and next_ckpt.is_file()
+    if gpu_fallback:
+        report["gpu_fallback"] = True
+        if gpu_hint:
+            report["gpu_failure_hint"] = gpu_hint
     if not report["trained"]:
         with open(workdir / "cycle_report.json", "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2, sort_keys=True)

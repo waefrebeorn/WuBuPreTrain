@@ -2746,7 +2746,7 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, double w_con
             wubu_delta_layer_ptrs(tr, l, &dp);
             if (wubu_cuda_dev_gemm(tr->d_dx,
                                    tr->d_params + base + tr->lo_delta_wo,
-                                   dp.dout, T, DR, D, false, false, D, D, DR,
+                                   dp.dout, T, DR, D, false, false, D, DR, DR,
                                    1.0f, 0.0f) != 0) return -1;
             if (cudaMemset(dp.dba, 0, H * sizeof(double)) != cudaSuccess) return -1;
             if (cudaMemset(dp.dbb, 0, H * sizeof(double)) != cudaSuccess) return -1;
@@ -2760,7 +2760,7 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, double w_con
                 tr->d_grad + base + tr->lo_delta_ba,
                 tr->d_grad + base + tr->lo_delta_bb, H);
             if (cuda_launch_checked() != 0) return -1;
-            if (wubu_cuda_dev_gemm(dp.dout, dp.o_all,
+            if (wubu_cuda_dev_gemm(tr->d_dx, dp.o_all,
                                    tr->d_grad + base + tr->lo_delta_wo,
                                    D, DR, T, true, false, D, DR, DR,
                                    1.0f, 1.0f) != 0) return -1;
