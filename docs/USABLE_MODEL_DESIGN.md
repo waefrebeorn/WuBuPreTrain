@@ -1,0 +1,484 @@
+# WuBu Usable-Model Design (G7)
+
+Status: **design + machine-readable targets, not a claim that a usable model
+already exists.** The live model is a ~1.2M-parameter byte-level model with
+`ctx_len=128` and `attn_window=16`; the 1M-context and 512K-output paths in
+[`LONGCTX_1M_LIVE.md`](LONGCTX_1M_LIVE.md) are side benchmarks and a streaming
+loop, not trained long-context behavior. Every target below is measured by
+`scripts/wubu_usable_scorecard.py` from
+[`config/usable_targets.json`](../config/usable_targets.json); an unmeasured
+target is never a pass.
+
+The scorecard prints the current value next to the target with a
+`PASS` / `FAIL` / `UNMEASURED` badge:
+
+```sh
+make eval-usable-scorecard
+# or
+python3 scripts/wubu_usable_scorecard.py --bin ./wubu_fast \
+  --json-out obj/gate/usable_scorecard.json
+```
+
+## 0. Current measured snapshot
+
+Run on 2026-12-30 against a short smoke checkpoint that reproduces the live
+architecture (`d_model=128`, `4` layers, byte vocab `256`, `ctx_len=128`,
+`attn_window=16`; the smoke checkpoint has 922,536 params before the live
+checkpoint's extra memory weights; the live daemon checkpoint is ~1.2M).
+Values below come from the real `wubu_fast` path; see
+`scripts/wubu_usable_scorecard.py` for how each is produced.
+
+| Metric | Current | Target | Status |
+| --- | ---: | ---: | --- |
+| Native context window | 128 tokens | 1,048,576 | **FAIL** |
+| Attention window | 16 tokens | 1,024 | **FAIL** |
+| Streaming generation capacity | 524,288 tokens | 262,144 | PASS (capacity only) |
+| Streaming throughput (this CPU host, two runs under swarm load) | 104.5–942.9 tok/s | >= 200 on the 5050 | load-dependent; see note |
+| Streaming ring bounded | 1 | 1 | PASS |
+| KVFS pager top-k needle recall @1M (synthetic) | 1.000 | >= 0.99 | PASS (synthetic) |
+| KVFS pager payload verified @1M (synthetic) | 1 | 1 | PASS (synthetic) |
+| Checkpoint parameters | 922,536 | 600,000,000 | **FAIL** |
+| Resident fp32 weights | 3.69 MB | <= 8 GiB | PASS |
+| `WUBU_MODEL_MAX_LAYERS` | 16 | >= 36 | **FAIL** |
+| `WUBU_MODEL_MAX_VOCAB` | 320 | >= 32,768 | **FAIL** |
+| `WUBU_CKPT_MAX_BYTES` | 2 GiB | >= 16 GiB | **FAIL** |
+| 1M NIAH / RULER / BPC context gain | not run | see §1 | UNMEASURED |
+| 256K coherence / repetition / consistency | not run | see §2 | UNMEASURED |
+| Agentic / knowledge / modality targets | not run | see §3–§5 | UNMEASURED |
+
+`D10` (sycophancy), `D11` (procedural overfitting) and `D12`
+(meta-linguistic) and NIAH remain **CONFIRMED_WEAKNESS** until a real trained
+checkpoint clears chance at `p < 0.05`; this design never lowers that rule.
+
+## 1. 1M-token context
+
+### 1.1 Token unit: state both
+
+WuBu currently tokenizes **bytes**: 1 token = 1 UTF-8 byte. The target is
+stated in the model's native unit and in the two units a reader may mean:
+
+| Unit | Definition | 1M-token equivalence |
+| --- | --- | --- |
+| **Byte token (live)** | 1 token = 1 byte | 1,048,576 bytes = 1 MiB (~200k English words at 5 bytes/word) |
+| **Subword token (target tokenizer)** | 1 BPE/SentencePiece merge | 1,048,576 tokens ~ 4 MiB English (~750k words at ~1.33 tokens/word) |
+| **Patch token (multimodal)** | `patch_size` bytes (default 16) or one 16x16 image patch | 1,048,576 patches = 16 MiB of bytes at `patch_size=16` |
+
+The G7 target is **1,048,576 native model tokens**, whichever unit the trained
+tokenizer uses. A byte model must therefore genuinely attend to / retrieve over
+1 MiB; a subword model must do the same over ~4 MiB. Reporting "1M context"
+while only running a side benchmark does not count.
+
+### 1.2 Architecture that can actually use it
+
+Three complementary mechanisms, all already present in the code base or its
+design lineage, must be trained together rather than benchmarked in isolation:
+
+1. **Recurrent ball / delta state (O(1) memory).** The live model already has
+   `--delta-mem` (Gated DeltaNet-style associative state), `--delta-rank`,
+   dual fast/slow state EMA (`delta_slow_decay`, `delta_slow_mix`) and a
+   surprise gate (`delta_surprise_gate`). The state is
+   `O(n_layers * d_model)` regardless of context length. This alone cannot
+   store 1M tokens, but it carries the running summary and document state.
+   Sparse Delta Memory shows that scaling an explicit sparse state improves
+   long-context recall at matched compute
+   ([Sparse Delta Memory](https://arxiv.org/pdf/2607.07386v2)).
+2. **Hierarchical compression.** WuBuKVFS pages tokens into curvature-aware
+   quantized pages with bounded RAM (`--kvfs-page-tokens`,
+   `--kvfs-ram-pages`, `--kvfs-pager-quant int4|int8|fp16`), and nested
+   Poincaré shells act as hierarchical summary balls (per-shell curvature and
+   attention nest decay in `WuBuConfig`). Summary pages are the "middle
+   tier": cheap to scan, expanded only when a query routes to them.
+3. **Retrieval over nested shells.** The two-regime paged-KV recall path
+   (Gate AG, `wubu_kv_recall`) pages out old K/V, keeps a resident tail, and
+   scores evicted pages only after a real disk read. A NoteBank-style sparse
+   episodic memory retrieves selected evidence and replays it through the
+   backbone rather than forcing the recurrent state to hold everything:
+   at 1M tokens it raised Gated DeltaNet's mean RULER retrieval accuracy from
+   1.7% to 70.3% with ~1/2600 of a full MHA KV cache's persistent storage
+   ([NoteBank](https://arxiv.org/pdf/2610.15715v2)). WuBu's paged-KV recall
+   module is the same shape already wired in `wubu_fast`.
+
+Training must exercise all three on long inputs: recurrent state plus
+retrieval at 1M, with local attention over a long-enough window to assemble
+multi-hop evidence after retrieval.
+
+### 1.3 Memory and compute budget at 8 GB VRAM / 96 GB RAM
+
+The RTX 5050 has 8 GB VRAM; the host has 96 GB RAM. Sizing rules:
+
+| Item | Formula | At 16 layers, d=512 | At 36 layers, d=1024 |
+| --- | --- | ---: | ---: |
+| Full MHA KV, fp32 | `L * 2 * d * 4` bytes/token | 64 KiB/token -> **64 GiB @1M** | 288 KiB/token -> **288 GiB @1M** |
+| Local-window KV, W=1024, fp32 | `L * 2 * d * 4 * W` | 64 MiB | 288 MiB |
+| Recurrent state (fast+slow) | `2 * L * d * 4` bytes | 64 KiB | 288 KiB |
+| Paged KV, measured | LONGCTX measured `8.47–16.53` B/token at 1M | 8.5–16.5 MiB @1M | same per-token order |
+| Weights, fp32 | `params * 4` bytes | 0.6B -> 2.4 GB | 4B -> 16 GB (> 8 GB VRAM) |
+| Optimizer Adam m+v, fp32 | `2 * params * 4` bytes | 0.6B -> 4.8 GB | 4B -> 32 GB (must shard/offload/quantize) |
+
+Budgets and constraints:
+
+- **Never materialize full MHA KV at 1M.** Even 64 GiB at the small rung
+  exceeds both the 8 GB VRAM and 96 GB RAM budgets once activations and
+  optimizer state are included. Use a local attention window (`W >= 1024`)
+  plus recurrent state plus the paged KV store (`~8.5–16.5 MiB` at 1M,
+  measured in [`LONGCTX_1M_LIVE.md`](LONGCTX_1M_LIVE.md)).
+- **8 GB VRAM training rung:** fp32/bf16 weights + optimizer + activations.
+  At 600M parameters, fp32 weights alone are 2.4 GB and Adam m+v add 4.8 GB;
+  training through the 5050 therefore requires bf16/fp16 weights with
+  fp32 master + gradient checkpointing + 8-bit/shared optimizer state or
+  host offload. 4B training is offline only: 96 GB host RAM can hold
+  optimizer + activations while the GPU holds the active layers, but VRAM
+  cannot hold the full model.
+- **96 GB RAM** holds the pager page store (16.5 MiB at 1M), tokenized
+  datasets and CPU-offloaded optimizer shards. Long-context prefill must be
+  chunked (e.g. 8K-token chunks) with state carried across chunks.
+- **Compute:** local-window attention is `O(N * W)`; retrieval is
+  `O(N * top_k)` page reads; recurrent state is `O(N * L * d)` and constant
+  memory. At a practical 2,000 tok/s prefill, a 1M prompt takes ~8.7 min on
+  the 5050; that is the design budget, measured per change under the
+  efficiency law (see §6).
+
+### 1.4 Staged long-context curriculum
+
+Train short first, then stretch the effective context while keeping each stage
+gated. Gemma 3 pretrained at 32K and then rescaled RoPE up to 128K with a
+scaling factor of 8, interleaving local (span 1024) and global attention
+([Gemma 3 Technical Report](https://arxiv.org/html/2503.19786v1)); WuBu can
+follow the same controlled staircase instead of training 1M from scratch.
+
+| Stage | Native context | RoPE / phase | Share of long-ctx phase | Advance gate (real checkpoint, p<0.05) |
+| ---: | ---: | --- | ---: | --- |
+| 0 | 2K | current RoPE | 10% | NIAH >= 0.95; held-out BPC baseline recorded |
+| 1 | 8K | YaRN/NTK scale on, doc-reset byte | 15% | NIAH >= 0.92; multi-hop >= 0.85 |
+| 2 | 32K | RoPE scale 2x | 20% | NIAH >= 0.92; RULER avg >= 0.85 |
+| 3 | 128K | RoPE scale 8x (Gemma-style rescale) | 25% | NIAH >= 0.90; RULER avg >= 0.85; BPC improves over 2K |
+| 4 | 1M (1,048,576) | chunked prefill + paged retrieval | 30% | NIAH >= 0.90; multi-hop >= 0.80; RULER avg >= 0.80; BPC monotonic |
+
+Each stage reports held-out BPC at the same evaluation slice so the
+context gain is not confounded by more tokens or a new corpus. The stage
+sizes are config values (`--rope-yarn-scale`, `--rope-yarn-orig-ctx`,
+`--doc-reset-byte`, chunk size) and are never baked into C.
+
+### 1.5 Targets (from `config/usable_targets.json`)
+
+- `context.native_window_tokens`: trained context length `>= 1,048,576`.
+- `context.attn_window_tokens`: layer attention/streaming window `>= 1,024`.
+- `context.multi_needle_niah_1m`: multi-needle NIAH accuracy `>= 0.90`
+  at 1M, 4-way chance 0.25, also `p < 0.05` by one-sided binomial test.
+- `context.multi_hop_ruler_1m`: multi-hop tracing / variable tracking
+  accuracy `>= 0.80` at 1M ([RULER](https://github.com/NVIDIA/RULER)).
+- `context.ruler_13task_avg_1m`: RULER 13-task average `>= 0.80` at 1M.
+  Reference: Qwen3-4B reports 85.2 average with effective length 64K and
+  Qwen3-8B 89.1 at 64K; Qwen2.5-14B-Instruct-1M reports 95.7 average up to
+  128K ([RULER](https://github.com/NVIDIA/RULER)).
+- `context.bpc_gain_32k_vs_2k`: held-out BPC at 2K minus BPC at 32K `>= 0.05`.
+- `context.bpc_monotonic_2k_to_1m`: BPC non-increasing across
+  2K/8K/32K/128K/1M for the same checkpoint.
+- `context.pager_needle_topk_1m` and `context.pager_payload_verified_1m`:
+  the synthetic pager path at 1M must keep working (not a trained recall
+  claim; labeled synthetic).
+
+## 2. 256K-token output
+
+Long generation must be coherent and bounded-memory. The live path already
+supports `--stream-gen` with a bounded output ring and up to
+`WUBU_KVFS_PAGER_MAX_GEN = 524,288` tokens; the ring stayed bounded and
+throughput measured on the smoke checkpoint is in §0. What is unmeasured is
+**coherence at 262,144 tokens**.
+
+Design: decode with the recurrent ball state carrying the running context,
+paged KV evicting old pages, and a fixed-size output ring (no full-output
+buffer). Reference probes are scored during the run, not from a saved
+262K-byte buffer.
+
+| Target | Metric | Threshold |
+| --- | --- | --- |
+| `output.max_generation_tokens` | streaming capacity | >= 262,144 |
+| `output.stream_ring_bounded` | `ring_count <= slots` | true |
+| `output.stream_throughput_tok_s` | real `--stream-gen` throughput on the 5050 | >= 200 tok/s (256K in <= 21.8 min) |
+| `output.repetition_rate_256k` | fraction of repeated 10-grams in a 256K run | <= 0.05 |
+| `output.early_consistency_256k` | recall of a statement from the first 4K tokens, probed after 256K | >= 0.80 |
+
+A coherence win also needs: no monotonic growth in resident memory beyond the
+ring/page budget (documented <= 64 MiB), and the same output scored with the
+same seeds and prompts as a matched shorter-context control.
+
+## 3. Agentic usability
+
+### 3.1 Format and contracts
+
+One chat template with explicit roles (`system`, `user`, `assistant`, `tool`)
+and a single JSON tool-call object:
+
+```json
+{"tool": "calculator", "arguments": {"expression": "2 + 3 * 4"}}
+```
+
+- Tool calls must validate against the tool schema before execution.
+- A malformed call returns a structured error to the model; the next turn must
+  recover (retry or repair).
+- Multi-step tasks run through an environment loop that logs every call,
+  result and failure.
+
+### 3.2 Public benchmarks and targets
+
+Competitor anchors found via Keenable:
+
+- **Qwen3-0.6B** (smallest Qwen): BFCL v3 overall **46.4%**, IFEval
+  release-reported **64.2%** ([Village LLM Atlas](https://atlas.village.dev/models/qwen3-0-6b)).
+- **Gemma 3 4B** (E4B): IFEval 0-shot **90.2%**
+  ([Gemma 3 model card](https://ai.google.dev/gemma/docs/core/model_card_3)),
+  BFCL v4 overall **19.6%**
+  ([AIMap](https://aimap.page/en/benchmarks/model/gemma-3-4b)).
+
+| Target | Benchmark / protocol | Threshold |
+| --- | --- | --- |
+| `agentic.bfcl_v3_overall` | BFCL v3 overall, prompt-based, held-out | >= 50.0% (beats Qwen3-0.6B 46.4%) |
+| `agentic.ifeval_strict_prompt` | IFEval strict prompt | >= 64.2% (matches Qwen3-0.6B; stretch 90.2% Gemma 3 4B) |
+| `agentic.structured_call_valid_rate` | schema-valid tool calls | >= 0.99 |
+| `agentic.multi_step_tool_success` | BFCL multi-turn / API-Bank-style held-out | >= 0.50 |
+| `agentic.error_recovery_rate` | injected malformed result / transient error | >= 0.50 |
+
+Every number reports n and a Wilson 95% CI; sample sizes below `min_n` in the
+config stay `UNMEASURED`. Contamination-check every prompt against training
+data before scoring.
+
+## 4. Knowledge base
+
+Two separate sources of factual recall must be measured:
+
+1. **In weights** — closed-book public QA.
+2. **WuBuMemory retrieval** — the same checkpoint with a memory store, scored
+   on the same questions.
+
+Competitor anchors:
+
+- Qwen3-0.6B-Base: **MMLU 52.81** (5-shot), MMLU-Redux 51.26, MMLU-Pro 24.74
+  ([Qwen3 Technical Report](https://arxiv.org/abs/2505.09388)).
+- Gemma 3 4B: **MMLU 59.6**, TriviaQA 65.8 (5-shot), ARC-c 56.2 (25-shot),
+  ARC-e 82.4 (0-shot)
+  ([Gemma 3 4B model card](https://huggingface.co/google/gemma-3-4b-it),
+  [Gemma 3 4B](https://ollama.com/library/gemma3:4b)).
+
+| Target | Benchmark | Threshold |
+| --- | --- | --- |
+| `knowledge.mmlu_5shot` | MMLU 5-shot | >= 52.81% (match Qwen3-0.6B-Base; stretch 59.6% Gemma 3 4B) |
+| `knowledge.arc_c` | ARC-c 25-shot | >= 56.2% |
+| `knowledge.arc_e` | ARC-e 0-shot | >= 82.4% |
+| `knowledge.triviaqa_5shot` | TriviaQA 5-shot | >= 65.8% |
+| `knowledge.calibration_ece` | expected calibration error | <= 0.05 |
+| `knowledge.abstention_auroc` | unanswerable-question detection | >= 0.80 |
+| `knowledge.retrieval_gain_pp` | WuBuMemory vs weights-only, same questions | >= +5.0 pp |
+
+Calibration and abstention are mandatory: a model that hallucinates a
+confident wrong answer fails even if raw accuracy is high. The abstention set
+is drawn from held-out questions with the supporting evidence removed.
+
+### 4.1 Capacity estimate
+
+Chinchilla puts compute-optimal training at roughly **20 tokens per
+parameter** ([Hoffmann et al.](https://arxiv.org/abs/2203.15556)); small
+models are often trained far past that (SmolLM2: 135M on 2T, 360M on 4T,
+1.7B on ~11T tokens,
+[SmolLM2](https://arxiv.org/pdf/2502.02737)). Qwen3-0.6B-Base has ~0.6B
+parameters and was trained on a 36T-token-scale corpus
+([Qwen3 Technical Report](https://arxiv.org/abs/2505.09388)).
+
+An order-of-magnitude capacity estimate: facts stored in weights are
+typically bounded by a few bits per parameter. At ~2 bits/parameter:
+
+| Params | Raw bit capacity (~2 bits/param) | Reference MMLU |
+| ---: | ---: | ---: |
+| 1.2M (live) | ~0.3 MB | far below Qwen3-0.6B |
+| 50M | ~12.5 MB | below the 0.6B reference |
+| 600M | ~150 MB | Qwen3-0.6B-Base target 52.81% |
+| 4B | ~1 GB | Gemma 3 4B target 59.6% |
+
+So the **weights-only knowledge ladder needs at least a 0.6B-parameter
+smallest-rung model** to match the smallest Qwen; Gemma-3-4B-class recall
+needs the 4B rung. WuBuMemory can close the practical gap at lower parameter
+counts, but its retrieval gain is scored separately and may not be used to
+claim weights-only fact recall.
+
+## 5. Modalities
+
+One trained encoder-decoder: text, image, video and audio all encode into and
+decode from the same shared nested Poincaré manifold, trained jointly so the
+representations absorb all data and can grok together. The project's existing
+`omni` modules (nested modality balls, temporal transport, fusion, prototype
+heads) and the live `--omni-encode-wav` / `--omni-encode-rgb` entry points are
+plumbing until a checkpoint is trained on real data. Tokens-as-RGB is credited
+to **@summerAI_O**.
+
+Joint training: modality-balanced batches, shared manifold with per-modality
+adapters and a common reconstruction/contrastive objective, so a representation
+learned for one modality is usable by the others. Reference: Qwen3-Omni is one
+model evaluated across 36 audio and audio-visual benchmarks
+([Qwen3-Omni](https://arxiv.org/pdf/2509.17765)).
+
+| Modality | Recognition target | Generation target | Alignment target |
+| --- | --- | --- | --- |
+| Image | VQAv2 val >= 62.4% (Gemma 3 4B IT 62.4 ([model card](https://ai.google.dev/gemma/docs/core/model_card_3))) | CIFAR-10 FID <= 30.0 | image->text Recall@1 >= 0.50 on paired held-out data |
+| Video | UCF-101 top-1 >= 70.0% | MSR-VTT caption CIDEr >= 40.0 | video->text Recall@1 >= 0.40 |
+| Audio | LibriSpeech test-clean WER <= 10.0% (Mamba speech 100h 6.3%; [Mamba speech](https://arxiv.org/html/2406.16808v1)) | LJSpeech MOS >= 3.70 (Mamba-FastSpeech2 3.76) | audio->text Recall@1 >= 0.40 |
+| Text | MMLU/ARC/TriviaQA targets in §4 | coherence targets in §2 | image/text/audio/video retrieval |
+
+These are the exact targets in `config/usable_targets.json`
+(`modality.*`); each reports a real dataset, metric, n and Wilson CI.
+
+### 5.1 Grokking criterion (held-out generalization jump)
+
+Following the standard grokking definition, record `T_train` as the first step
+where training accuracy reaches 99%, and `T_grok` as the first step where
+held-out accuracy reaches the target; the delay is `T_grok - T_train`
+([Systematic Empirical Study of Grokking](https://arxiv.org/pdf/2603.25009)).
+A joint-manifold run counts as grokking only if:
+
+- held-out accuracy jumps by `>= 10 pp` within a bounded window after
+  memorization (`modality.grokking_heldout_jump_pp`),
+- the jump is sustained through the end of the run
+  (`modality.grokking_sustained`), and
+- held-out accuracy clears chance at `p < 0.05`.
+
+## 6. Capacity ladder, code limits, and the CUDA trainer
+
+### 6.1 Physics-driven ladder
+
+The existing physics scaling module
+([`PHYSICS_BOUNDED_SCALING.md`](PHYSICS_BOUNDED_SCALING.md)) grows capacity
+along the rank-nullity boundary `P_eff(N) = d_int * M_anc` with
+function-preserving morphisms (nest a ball shell, widen FFN, spin loop depth)
+and shrink/compress morphisms, plus the `--family-scale` family controller.
+Use it to climb rungs instead of training each from scratch:
+
+| Rung | Params | Shape / growth | Resident fp32 | Context path | Purpose |
+| ---: | ---: | --- | ---: | --- | --- |
+| 0 (live) | ~1.2M | 4L, d=128, byte vocab | 4.8 MB | ctx 128, window 16 | current |
+| 1 | 10M | grow shells + FFN | 40 MB | 8K curriculum | cheap pipeline proof |
+| 2 | 50M | d=384, 8L | 200 MB | 32K | calibration/agentic pilot |
+| 3 | 250M | d=768, 12L | 1 GB | 128K | knowledge-slice pilot |
+| 4 | 600M | d=1024, 28L | 2.4 GB | 1M paged | beat Qwen3-0.6B |
+| 5 | 4B | d=2560+, 36L | 16 GB (int8 4 GB) | 1M paged | beat Gemma 3 4B |
+
+Every rung is gated on matched tokens, params and seed with the efficiency
+measurements below; a rung does not graduate on parameter count alone.
+
+### 6.2 Code limits blocking the ladder (file and symbol)
+
+| Limit | Location | Current | What it blocks |
+| --- | --- | ---: | --- |
+| `WUBU_MODEL_MAX_VOCAB` | [`include/wubu_model.h:37`](../include/wubu_model.h) | 320 | subword tokenizer (32K+); every subword logits operation |
+| `WUBU_MODEL_MAX_LAYERS` | [`include/wubu_model.h:38`](../include/wubu_model.h) | 16 | 28-layer Qwen3-0.6B / 36-layer Gemma 3 4B depth |
+| `WUBU_MODEL_MAX_LOOPS` | [`include/wubu_model.h:39`](../include/wubu_model.h) | 8 | deep looped recurrence |
+| `WUBU_CKPT_MAX_BYTES` | [`include/wubu_model.h:43`](../include/wubu_model.h) | 2 GiB | a 4B fp32 checkpoint (16 GiB) |
+| `curvatures[WUBU_MODEL_MAX_LAYERS]` | [`include/wubu_model.h:517`](../include/wubu_model.h) | 16 | per-layer learned curvatures beyond 16 layers |
+| `WUBU_KVFS_MAX_CTX_LIMIT` | [`include/wubu_kvfs.h:21`](../include/wubu_kvfs.h) | 1,048,576 | contexts above 1M |
+| `WUBU_KVFS_MAX_GEN_LIMIT` | [`include/wubu_kvfs.h:22`](../include/wubu_kvfs.h) | 524,288 | outputs above 512K |
+| `WUBU_KVFS_PAGER_MAX_CTX` / `MAX_GEN` | [`include/wubu_kvfs_pager.h:31`](../include/wubu_kvfs_pager.h) | 1,048,576 / 524,288 | pager caps |
+| Stack logits arrays `float logits[WUBU_MODEL_MAX_VOCAB]` | [`src/wubu_main.c`](../src/wubu_main.c) lines 2546, 2711, 2833, 3800, 4907 | 320 | subword vocab would overflow fixed-size stack arrays |
+
+Reducing these is not cosmetic: they are the reason a subword or 4B model
+cannot even be allocated in the live path. Making them config-driven (and
+heap-backed where size is variable) is a prerequisite for rung 4–5.
+
+### 6.3 What the CUDA trainer must support
+
+`src/wubu_gpu_kernels.cu` is being rewritten by another lane; this lane only
+records what the rewrite must cover for the ladder:
+
+- `vocab_size` beyond `WUBU_MODEL_MAX_VOCAB` (subword softmax, loss and
+  logits without 320-wide on-stack buffers).
+- `n_layers` beyond `WUBU_MODEL_MAX_LAYERS` (28–36 layers) and the matching
+  per-layer curvature arrays.
+- `head_dim` 128 and `attn_window > 64` (local span 1024 + global layers).
+  Current guards reject `attn_window > 64` and `delta_rank > 64`; the
+  kernels define `WUBU_TRAIN_MAX_DH 64`, `WUBU_TRAIN_ATTN_MAX_DH 64` and
+  `WUBU_TRAIN_DELTA_MAX_R 64`.
+- Paged KV / retrieval hooks for 1M context and chunked prefill with state
+  carry across chunks.
+- Mixed precision (bf16/fp16 weights + fp32 master), gradient checkpointing,
+  and optimizer state that fits 8 GB VRAM with host offload for the 4B rung.
+- Checkpoints larger than 2 GiB.
+
+### 6.4 Efficiency law
+
+Any training or model change reports **params**, **resident bytes**, **disk
+footprint**, **energy per token**, **latency per token** and **per-domain
+BPC** next to accuracy, and counts as a win only at matched tokens, params
+and seed via `scripts/wubu_efficiency_pareto.py`
+([`EFFICIENCY_LAW.md`](EFFICIENCY_LAW.md)).
+
+## 7. Measurement contract and artifacts
+
+`scripts/wubu_usable_scorecard.py`:
+
+1. reads `config/usable_targets.json`;
+2. resolves a checkpoint (`--checkpoint` -> newest `checkpoints/*.wubu` ->
+   a 4-step smoke checkpoint reproducing the live architecture);
+3. reads checkpoint metadata (`ctx_len`, `attn_window`, `vocab_size`,
+   `n_layers`, `d_model`, ...);
+4. runs `wubu_fast --eval --scorecard-json`, `wubu_fast --stream-gen` and
+   `wubu_fast --kvfs-bench`;
+5. parses compile-time limits from the headers;
+6. merges collected measurement artifacts (`--measurements FILE`, default
+   `obj/gate/usable_measurements.json`) for the trained-model targets;
+7. prints per-target current value, target and `PASS` / `FAIL` /
+   `UNMEASURED` and writes the JSON report.
+
+Never mark an unmeasured target as passing: missing artifacts, missing JSON
+fields, and n below `min_n` all stay `UNMEASURED`. `--check` exits 1 unless
+every required target is measured and passes.
+
+Artifact schema for the real trained-model runs (keys consumed by the
+`artifact` measurements in the config):
+
+```json
+{
+  "context": {
+    "niah_1m": {"accuracy": 0.0, "n": 0},
+    "ruler_multi_hop_1m": {"accuracy": 0.0, "n": 0},
+    "ruler_13task_1m": {"avg_accuracy": 0.0, "n_tasks": 13},
+    "bpc_context_gain": {
+      "bpc_2k_minus_bpc_32k": 0.0, "monotonic": 0, "n_points": 5
+    }
+  },
+  "output": {"generation_256k": {"tokens": 0, "repetition_rate": 0.0,
+                                  "early_consistency": 0.0}},
+  "agentic": {
+    "bfcl_v3": {"overall_accuracy": 0.0, "n": 0},
+    "ifeval": {"strict_prompt": 0.0, "n": 0},
+    "structured_calls": {"valid_rate": 0.0, "n": 0},
+    "multi_step": {"success_rate": 0.0, "n": 0},
+    "error_recovery": {"success_rate": 0.0, "n": 0}
+  },
+  "knowledge": {
+    "mmlu": {"accuracy": 0.0, "n": 0},
+    "arc_c": {"accuracy": 0.0, "n": 0},
+    "arc_e": {"accuracy": 0.0, "n": 0},
+    "triviaqa": {"accuracy": 0.0, "n": 0},
+    "calibration": {"ece": 0.0, "n": 0},
+    "abstention": {"auroc": 0.0, "n": 0},
+    "retrieval": {"gain_pp": 0.0, "n": 0}
+  },
+  "modalities": {
+    "image": {"recognition": {"vqav2_val": 0.0, "n": 0},
+              "generation": {"fid_cifar10": 0.0, "n": 0}},
+    "video": {"recognition": {"ucf101_top1": 0.0, "n": 0},
+              "generation": {"cider_msrvtt": 0.0, "n": 0}},
+    "audio": {"recognition": {"wer_test_clean": 0.0, "n": 0},
+              "generation": {"mos_ljsspeech": 0.0, "n": 0}},
+    "alignment": {"image_text_r1": 0.0, "n": 0},
+    "grokking": {"heldout_jump_pp": 0.0, "sustained": 0, "n_runs": 0}
+  }
+}
+```
+
+## 8. Verification
+
+```sh
+make -j2 wubu-fast
+./scripts/check_all_headers.sh
+python3 -m unittest tests.test_usable_scorecard -v
+python3 scripts/wubu_usable_scorecard.py --bin ./wubu_fast \
+  --json-out obj/gate/usable_scorecard.json
+```

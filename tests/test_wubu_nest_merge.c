@@ -602,6 +602,47 @@ int main(void)
     }
     wubu_free(&r2);
     wubu_free(&d2);
+
+    /* Opt-in donor wake: a woken merge is not function-preserving and leaves
+     * the inserted shell's output projections non-zero. */
+    {
+        WuBuModel wr, wd;
+        memset(&wr, 0, sizeof(wr));
+        memset(&wd, 0, sizeof(wd));
+        if (wubu_init(&wr, &tcfg, 11ULL) != 0 || wubu_init(&wd, &tcfg, 13ULL) != 0) {
+            fprintf(stderr, "[FAIL] wake init failed\n");
+            failures++;
+        } else {
+            WuBuNestCfg kcfg = ncfg;
+            kcfg.wake_scale = 0.25;
+            WuBuModel *ds[1] = { &wd };
+            WuBuNestReport kr;
+            if (wubu_nest_merge(&wr, ds, 1u, anchors, alen, &kcfg, &kr) != 0 ||
+                kr.new_shells == 0u) {
+                fprintf(stderr, "[FAIL] wake merge failed\n");
+                failures++;
+            } else {
+                uint32_t nl = wr.cfg.n_layers;
+                const float *lp = wr.params + wr.off_layers +
+                                  (size_t)(nl - 1u) * wr.layer_stride;
+                double out_abs = 0.0;
+                if (wr.lo_w_down != SIZE_MAX) {
+                    for (size_t k = 0u; k < (size_t)wr.cfg.d_model * wr.cfg.d_ff; k++)
+                        out_abs += fabs((double)lp[wr.lo_w_down + k]);
+                }
+                printf("[Gate FA] wake_scale=%.2f logits_delta=%.3e preserved=%d "
+                       "shell_out_abs=%.3e\n", kcfg.wake_scale,
+                       kr.logits_max_abs_delta, (int)kr.function_preserved, out_abs);
+                if (kr.function_preserved || !(kr.logits_max_abs_delta > 1e-5) ||
+                    !(out_abs > 0.0)) {
+                    fprintf(stderr, "[FAIL] wake did not activate the donor shell\n");
+                    failures++;
+                }
+            }
+            wubu_free(&wr);
+            wubu_free(&wd);
+        }
+    }
     free(anchors);
 
     if (failures == 0) {

@@ -1,0 +1,474 @@
+{
+  "schema": "wubu.usable_targets/1",
+  "goal": "G7",
+  "title": "WuBu usable model targets",
+  "updated": "2026-12-30",
+  "summary": "Machine-readable G7 targets consumed by scripts/wubu_usable_scorecard.py and docs/USABLE_MODEL_DESIGN.md. The scorecard prints current value, target and pass/fail/unmeasured per target and never marks an unmeasured target as passing.",
+  "token_units": {
+    "native_byte": {
+      "name": "byte token",
+      "definition": "1 token = 1 byte of UTF-8 input",
+      "current_live_model": true,
+      "context_1m_equivalence": "1,048,576 bytes = 1 MiB (about 200,000 English words at 5 bytes/word)"
+    },
+    "subword": {
+      "name": "subword token",
+      "definition": "1 token = one BPE/SentencePiece merge unit",
+      "current_live_model": false,
+      "context_1m_equivalence": "1,048,576 tokens = about 4 MiB of English text (about 750,000 words at ~1.33 tokens/word)"
+    },
+    "patch": {
+      "name": "patch token",
+      "definition": "1 patch = patch_size consecutive bytes (default 16) or one 16x16 image patch",
+      "current_live_model": false,
+      "context_1m_equivalence": "1,048,576 patches = 16 MiB of bytes at patch_size 16"
+    }
+  },
+  "measurement_contract": {
+    "artifacts_path": "obj/gate/usable_measurements.json",
+    "rule": "A number counts only when it comes from the real wubu_fast path, a real .wubu checkpoint or a labeled artifact produced by that path. Missing artifacts, missing fields or n below min_n are UNMEASURED.",
+    "synthetic_note": "Pager/needle benchmarks exercise the memory path on synthetic fixtures; they never substitute for trained long-context recall."
+  },
+  "targets": [
+    {
+      "id": "context.native_window_tokens",
+      "area": "context",
+      "title": "Native trained context window >= 1,048,576 model tokens",
+      "unit": "tokens",
+      "comparator": ">=",
+      "target": 1048576,
+      "required": true,
+      "measurement": {"type": "checkpoint_cfg", "field": "ctx_len"},
+      "note": "Live model is byte-level: 1,048,576 byte tokens = 1 MiB. Subword target is the same 1,048,576 subword tokens."
+    },
+    {
+      "id": "context.attn_window_tokens",
+      "area": "context",
+      "title": "Attention/streaming window >= 1,024 tokens per layer",
+      "unit": "tokens",
+      "comparator": ">=",
+      "target": 1024,
+      "required": true,
+      "measurement": {"type": "checkpoint_cfg", "field": "attn_window"},
+      "note": "Recurrent ball/delta state may carry long-range content, but a trained 1M run needs a global or hierarchical path wider than the live 16-token window."
+    },
+    {
+      "id": "context.pager_needle_topk_1m",
+      "area": "context",
+      "title": "WuBuKVFS pager top-k needle recall at 1M tokens (synthetic fixture)",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.99,
+      "required": false,
+      "measurement": {"type": "kvfs_probe", "field": "topk_rate", "tokens": 1048576, "needles": 16, "topk": 1},
+      "note": "Exercises the paged memory path, not trained model recall."
+    },
+    {
+      "id": "context.pager_payload_verified_1m",
+      "area": "context",
+      "title": "WuBuKVFS pager payload verification at 1M tokens (synthetic fixture)",
+      "unit": "bool",
+      "comparator": "==",
+      "target": 1,
+      "required": false,
+      "measurement": {"type": "kvfs_probe", "field": "payload_verified", "tokens": 1048576, "needles": 16, "topk": 1},
+      "note": "Exercises the paged memory path, not trained model recall."
+    },
+    {
+      "id": "context.multi_needle_niah_1m",
+      "area": "context",
+      "title": "Multi-needle NIAH accuracy at 1M tokens (real checkpoint)",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.90,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "context.niah_1m.accuracy", "min_n": 16, "n_field": "context.niah_1m.n"},
+      "note": "4-way query chance is 0.25; must also clear chance at p<0.05."
+    },
+    {
+      "id": "context.multi_hop_ruler_1m",
+      "area": "context",
+      "title": "Multi-hop tracing / variable tracking (RULER style) at 1M tokens",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.80,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "context.ruler_multi_hop_1m.accuracy", "min_n": 16, "n_field": "context.ruler_multi_hop_1m.n"},
+      "note": "RULER multi-hop tasks; see NVIDIA/RULER."
+    },
+    {
+      "id": "context.ruler_13task_avg_1m",
+      "area": "context",
+      "title": "RULER 13-task average at 1M tokens",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.80,
+      "required": false,
+      "measurement": {"type": "artifact", "json_path": "context.ruler_13task_1m.avg_accuracy", "min_n": 13, "n_field": "context.ruler_13task_1m.n_tasks"},
+      "note": "Reference: Qwen3-4B RULER avg 85.2 with effective length 64K; Qwen3-8B 89.1 at 64K."
+    },
+    {
+      "id": "context.bpc_gain_32k_vs_2k",
+      "area": "context",
+      "title": "Held-out BPC improves by >= 0.05 from 2K to 32K context",
+      "unit": "BPC",
+      "comparator": ">=",
+      "target": 0.05,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "context.bpc_context_gain.bpc_2k_minus_bpc_32k", "min_n": 2, "n_field": "context.bpc_context_gain.n_points"},
+      "note": "Same checkpoint, same held-out slice, held-out context length is the only variable."
+    },
+    {
+      "id": "context.bpc_monotonic_2k_to_1m",
+      "area": "context",
+      "title": "Held-out BPC is non-increasing across 2K/8K/32K/128K/1M",
+      "unit": "bool",
+      "comparator": "==",
+      "target": 1,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "context.bpc_context_gain.monotonic", "min_n": 5, "n_field": "context.bpc_context_gain.n_points"},
+      "note": "Measured with the same trained checkpoint on the same held-out text."
+    },
+    {
+      "id": "output.max_generation_tokens",
+      "area": "output",
+      "title": "Streaming generation capacity >= 262,144 tokens",
+      "unit": "tokens",
+      "comparator": ">=",
+      "target": 262144,
+      "required": true,
+      "measurement": {"type": "code_limit", "file": "include/wubu_kvfs_pager.h", "symbol": "WUBU_KVFS_PAGER_MAX_GEN"},
+      "note": "Compile-time capacity; coherence targets below still require a trained 256K run."
+    },
+    {
+      "id": "output.stream_throughput_tok_s",
+      "area": "output",
+      "title": "Streaming generation throughput >= 200 tok/s on the measured device",
+      "unit": "tok/s",
+      "comparator": ">=",
+      "target": 200.0,
+      "required": true,
+      "measurement": {"type": "stream_probe", "field": "tok_per_s", "tokens": 64},
+      "note": "At 200 tok/s a 256K output takes 21.8 min; target device is the RTX 5050 (8 GB). The report records the device that produced the number."
+    },
+    {
+      "id": "output.stream_ring_bounded",
+      "area": "output",
+      "title": "Streaming output ring stays bounded (ring_count <= slots)",
+      "unit": "bool",
+      "comparator": "==",
+      "target": 1,
+      "required": true,
+      "measurement": {"type": "stream_probe", "field": "ring_bounded", "tokens": 64},
+      "note": "Bounded memory is measured on the real --stream-gen path."
+    },
+    {
+      "id": "output.repetition_rate_256k",
+      "area": "output",
+      "title": "256K-token generation repetition rate (repeated 10-gram fraction) <= 0.05",
+      "unit": "fraction",
+      "comparator": "<=",
+      "target": 0.05,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "output.generation_256k.repetition_rate", "min_n": 262144, "n_field": "output.generation_256k.tokens"},
+      "note": "Coherent 256K output target; measured on a real generation run."
+    },
+    {
+      "id": "output.early_consistency_256k",
+      "area": "output",
+      "title": "256K output preserves early-content consistency >= 0.80",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.80,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "output.generation_256k.early_consistency", "min_n": 262144, "n_field": "output.generation_256k.tokens"},
+      "note": "Recall of a statement placed in the first 4K generated tokens, probed after 256K tokens."
+    },
+    {
+      "id": "agentic.bfcl_v3_overall",
+      "area": "agentic",
+      "title": "BFCL v3 overall accuracy >= 50.0% (beats Qwen3-0.6B 46.4%)",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 50.0,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "agentic.bfcl_v3.overall_accuracy", "min_n": 100, "n_field": "agentic.bfcl_v3.n"},
+      "note": "Prompt-based public BFCL v3 protocol; also exceeds Gemma 3 4B BFCL v4 19.6%."
+    },
+    {
+      "id": "agentic.ifeval_strict_prompt",
+      "area": "agentic",
+      "title": "IFEval strict prompt accuracy >= 64.2% (matches Qwen3-0.6B 64.2%)",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 64.2,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "agentic.ifeval.strict_prompt", "min_n": 100, "n_field": "agentic.ifeval.n"},
+      "note": "Stretch: Gemma 3 4B IT 90.2%; Qwen3-0.6B release-reported 64.2%."
+    },
+    {
+      "id": "agentic.structured_call_valid_rate",
+      "area": "agentic",
+      "title": "Valid structured tool calls >= 0.99",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.99,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "agentic.structured_calls.valid_rate", "min_n": 100, "n_field": "agentic.structured_calls.n"},
+      "note": "Schema-valid JSON name+arguments on the WuBu tool/chat format."
+    },
+    {
+      "id": "agentic.multi_step_tool_success",
+      "area": "agentic",
+      "title": "Multi-step tool task success >= 0.50",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.50,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "agentic.multi_step.success_rate", "min_n": 50, "n_field": "agentic.multi_step.n"},
+      "note": "Held-out multi-step tool tasks (BFCL multi-turn / API-Bank style)."
+    },
+    {
+      "id": "agentic.error_recovery_rate",
+      "area": "agentic",
+      "title": "Tool error recovery >= 0.50",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.50,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "agentic.error_recovery.success_rate", "min_n": 50, "n_field": "agentic.error_recovery.n"},
+      "note": "Recovery after injected malformed tool result or transient error."
+    },
+    {
+      "id": "knowledge.mmlu_5shot",
+      "area": "knowledge",
+      "title": "MMLU (5-shot) >= 52.81% (matches Qwen3-0.6B-Base 52.81%)",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 52.81,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "knowledge.mmlu.accuracy", "min_n": 100, "n_field": "knowledge.mmlu.n"},
+      "note": "Stretch: Gemma 3 4B PT 59.6%."
+    },
+    {
+      "id": "knowledge.arc_c",
+      "area": "knowledge",
+      "title": "ARC-c >= 56.2% (matches Gemma 3 4B 56.2%)",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 56.2,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "knowledge.arc_c.accuracy", "min_n": 100, "n_field": "knowledge.arc_c.n"},
+      "note": "25-shot reference protocol."
+    },
+    {
+      "id": "knowledge.arc_e",
+      "area": "knowledge",
+      "title": "ARC-e >= 82.4% (matches Gemma 3 4B 82.4%)",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 82.4,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "knowledge.arc_e.accuracy", "min_n": 100, "n_field": "knowledge.arc_e.n"},
+      "note": "0-shot reference protocol."
+    },
+    {
+      "id": "knowledge.triviaqa_5shot",
+      "area": "knowledge",
+      "title": "TriviaQA (5-shot) >= 65.8% (matches Gemma 3 4B 65.8%)",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 65.8,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "knowledge.triviaqa.accuracy", "min_n": 100, "n_field": "knowledge.triviaqa.n"},
+      "note": "Open-book weights-only recall; WuBuMemory retrieval scored separately."
+    },
+    {
+      "id": "knowledge.calibration_ece",
+      "area": "knowledge",
+      "title": "Answer calibration ECE <= 0.05",
+      "unit": "ECE",
+      "comparator": "<=",
+      "target": 0.05,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "knowledge.calibration.ece", "min_n": 100, "n_field": "knowledge.calibration.n"},
+      "note": "Expected calibration error on held-out QA with confidence bins."
+    },
+    {
+      "id": "knowledge.abstention_auroc",
+      "area": "knowledge",
+      "title": "Abstention on unanswerable questions AUROC >= 0.80",
+      "unit": "AUROC",
+      "comparator": ">=",
+      "target": 0.80,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "knowledge.abstention.auroc", "min_n": 100, "n_field": "knowledge.abstention.n"},
+      "note": "Unanswerable set drawn from held-out questions with the supporting evidence removed."
+    },
+    {
+      "id": "knowledge.retrieval_gain_pp",
+      "area": "knowledge",
+      "title": "WuBuMemory retrieval improves factual QA by >= 5.0 pp over weights-only",
+      "unit": "pp",
+      "comparator": ">=",
+      "target": 5.0,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "knowledge.retrieval.gain_pp", "min_n": 100, "n_field": "knowledge.retrieval.n"},
+      "note": "Same checkpoint and questions, retrieval on vs off."
+    },
+    {
+      "id": "modality.image_recognition_vqav2",
+      "area": "modalities",
+      "title": "Image recognition: VQAv2 val accuracy >= 62.4%",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 62.4,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.image.recognition.vqav2_val", "min_n": 100, "n_field": "modalities.image.recognition.n"},
+      "note": "Reference: Gemma 3 4B IT VQAv2 val 62.4."
+    },
+    {
+      "id": "modality.image_generation_fid_cifar10",
+      "area": "modalities",
+      "title": "Image generation: CIFAR-10 FID <= 30.0",
+      "unit": "FID",
+      "comparator": "<=",
+      "target": 30.0,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.image.generation.fid_cifar10", "min_n": 1000, "n_field": "modalities.image.generation.n"},
+      "note": "Decoded pixels from the shared manifold; lower is better."
+    },
+    {
+      "id": "modality.video_recognition_ucf101",
+      "area": "modalities",
+      "title": "Video recognition: UCF-101 top-1 >= 70.0%",
+      "unit": "percent",
+      "comparator": ">=",
+      "target": 70.0,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.video.recognition.ucf101_top1", "min_n": 100, "n_field": "modalities.video.recognition.n"},
+      "note": "Clip classification after encoding into the shared manifold."
+    },
+    {
+      "id": "modality.video_generation_cider_msrvtt",
+      "area": "modalities",
+      "title": "Video generation: MSR-VTT caption CIDEr >= 40.0",
+      "unit": "CIDEr",
+      "comparator": ">=",
+      "target": 40.0,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.video.generation.cider_msrvtt", "min_n": 100, "n_field": "modalities.video.generation.n"},
+      "note": "Video decoder output scored against MSR-VTT references."
+    },
+    {
+      "id": "modality.audio_recognition_wer_librispeech",
+      "area": "modalities",
+      "title": "Audio recognition: LibriSpeech test-clean WER <= 10.0%",
+      "unit": "percent",
+      "comparator": "<=",
+      "target": 10.0,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.audio.recognition.wer_test_clean", "min_n": 100, "n_field": "modalities.audio.recognition.n"},
+      "note": "Reference: Mamba speech 100h LibriSpeech test-clean WER 6.3%."
+    },
+    {
+      "id": "modality.audio_generation_mos_ljsspeech",
+      "area": "modalities",
+      "title": "Audio generation: LJSpeech MOS >= 3.70",
+      "unit": "MOS",
+      "comparator": ">=",
+      "target": 3.70,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.audio.generation.mos_ljsspeech", "min_n": 50, "n_field": "modalities.audio.generation.n"},
+      "note": "Reference: Mamba-FastSpeech2 MOS 3.76."
+    },
+    {
+      "id": "modality.cross_modal_image_text_r1",
+      "area": "modalities",
+      "title": "Cross-modal alignment: image->text Recall@1 >= 0.50",
+      "unit": "fraction",
+      "comparator": ">=",
+      "target": 0.50,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.alignment.image_text_r1", "min_n": 100, "n_field": "modalities.alignment.n"},
+      "note": "InfoNCE-style retrieval on paired image/text held-out data."
+    },
+    {
+      "id": "modality.grokking_heldout_jump_pp",
+      "area": "modalities",
+      "title": "Joint-manifold grokking: held-out jump >= 10.0 pp after memorization",
+      "unit": "pp",
+      "comparator": ">=",
+      "target": 10.0,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.grokking.heldout_jump_pp", "min_n": 1, "n_field": "modalities.grokking.n_runs"},
+      "note": "Grokking criterion: train accuracy >= 99%, then held-out accuracy rises >= 10 pp and stays above chance at p<0.05."
+    },
+    {
+      "id": "modality.grokking_sustained",
+      "area": "modalities",
+      "title": "Joint-manifold grokking: held-out jump sustained through end of run",
+      "unit": "bool",
+      "comparator": "==",
+      "target": 1,
+      "required": true,
+      "measurement": {"type": "artifact", "json_path": "modalities.grokking.sustained", "min_n": 1, "n_field": "modalities.grokking.n_runs"},
+      "note": "Grokking must not be a transient spike."
+    },
+    {
+      "id": "capacity.total_params",
+      "area": "capacity",
+      "title": "Capacity >= 600,000,000 parameters (Qwen3-0.6B scale)",
+      "unit": "params",
+      "comparator": ">=",
+      "target": 600000000,
+      "required": true,
+      "measurement": {"type": "checkpoint_cfg", "field": "params"},
+      "note": "Smallest Qwen3 is 0.6B (596,049,920 distinct params); Gemma 3 4B is the E4B milestone."
+    },
+    {
+      "id": "capacity.weight_resident_bytes",
+      "area": "capacity",
+      "title": "Resident weights <= 8 GiB (RTX 5050 VRAM budget)",
+      "unit": "bytes",
+      "comparator": "<=",
+      "target": 8589934592,
+      "required": true,
+      "measurement": {"type": "eval_scorecard", "field": "weight_bytes"},
+      "note": "fp32 resident weights; activation, optimizer and paged KV must fit the same 8 GB."
+    },
+    {
+      "id": "capacity.max_layers_supported",
+      "area": "capacity",
+      "title": "Layer limit >= 36 (Qwen3-4B / Gemma 3 4B depth)",
+      "unit": "layers",
+      "comparator": ">=",
+      "target": 36,
+      "required": true,
+      "measurement": {"type": "code_limit", "file": "include/wubu_model.h", "symbol": "WUBU_MODEL_MAX_LAYERS"},
+      "note": "Blocks the capacity ladder; see docs/USABLE_MODEL_DESIGN.md."
+    },
+    {
+      "id": "capacity.max_vocab_supported",
+      "area": "capacity",
+      "title": "Vocabulary limit >= 32,768 (subword tokenizer)",
+      "unit": "tokens",
+      "comparator": ">=",
+      "target": 32768,
+      "required": true,
+      "measurement": {"type": "code_limit", "file": "include/wubu_model.h", "symbol": "WUBU_MODEL_MAX_VOCAB"},
+      "note": "Live byte model uses vocab 256; subword needs at least 32K."
+    },
+    {
+      "id": "capacity.checkpoint_max_bytes",
+      "area": "capacity",
+      "title": "Checkpoint size limit >= 16 GiB (4B fp32 weights)",
+      "unit": "bytes",
+      "comparator": ">=",
+      "target": 17179869184,
+      "required": true,
+      "measurement": {"type": "code_limit", "file": "include/wubu_model.h", "symbol": "WUBU_CKPT_MAX_BYTES"},
+      "note": "Current 2 GiB cap blocks a 4B fp32 checkpoint."
+    }
+  ]
+}

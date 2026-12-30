@@ -100,3 +100,11 @@
 - 2026-12-30: folded into main: swarm-l159-audit-S-1798628175.
 
 - 2026-12-30: folded into main: cuda-bench-lr.
+
+- 2026-12-30: folded into main: swarm-l161-usable-design.
+
+- 2026-12-30: folded into main: swarm-l156-hive-quality.
+
+- 2026-12-30: folded into main: swarm-l149-nest-bench-stage4.
+
+- 2026-12-30: folded into main: swarm-l161-usable-design, swarm-l159-audit-S-1798628175.

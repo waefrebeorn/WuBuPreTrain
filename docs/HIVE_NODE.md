@@ -46,6 +46,11 @@ tests) is the shared state.
    256 MiB, `--replay-fraction` / `--replay-cap-bytes` / `--replay-bytes`).
    Replay is built only from training data (`data/wubu_train.txt` and
    `--train-file`); the union validation set is never replayed.
+   Matched-token CPU continuations from the shared checkpoint (200 steps,
+   batch 8, replay 0.5, three seeds) showed `--lr 1e-4` improves overall
+   held-out BPC by 0.0319 over `8e-4` with every domain and seed improving;
+   the default LR is `1e-4` in both the hive node and `wubu_daemon.sh`.
+   Lower replay (0 or 0.25) and a longer `--lr-horizon` warmup did not win.
    The CUDA device trainer runs AdamW and Muon natively. If the resumed
    checkpoint stored an optimizer it cannot run (Riemannian-Muon / MP-2S),
    the trainer hands the optimizer state over to AdamW deterministically
