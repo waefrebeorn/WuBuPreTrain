@@ -16,8 +16,15 @@
  * Every allow/deny decision is appended to an ordered, chained decision trace
  * (optionally mirrored as NDJSON) that can be consumed later as a wizard
  * training signal.  All structural limits (task count, owned-file count, trace
- * capacity, journal path) come from WuBuOSUnlinkCfg; no policy constant is
- * compiled into the module.
+ * capacity, journal path, capture directory) come from WuBuOSUnlinkCfg; no
+ * policy constant is compiled into the module.
+ *
+ * When a private capture directory is configured the unlink is no longer a
+ * bare check-then-unlink: the leaf is moved into that directory with an atomic
+ * renameat(2), the captured object's device/inode is verified there, and only
+ * then is it unlinked inside the private directory.  A process that can write
+ * the leaf's parent directory can therefore no longer swap a different object
+ * into the name between the identity check and the unlink.
  *
  * This module does not re-implement rename policy, symlink creation, hard-link
  * policy, temporary-file creation or general path revalidation.
@@ -53,6 +60,7 @@ extern "C" {
 #define WUBU_OS_UNLINK_EOWNED    (-14)
 #define WUBU_OS_UNLINK_ETASK     (-15)
 #define WUBU_OS_UNLINK_EDUP      (-16)
+#define WUBU_OS_UNLINK_EQUARANTINE (-17)
 
 typedef enum {
     WUBU_OS_UNLINK_VERDICT_DENY  = 0,
@@ -85,6 +93,8 @@ typedef struct {
     char     journal_path[WUBU_OS_UNLINK_PATH_MAX]; /* optional NDJSON     */
     bool     journal_enabled;  /* mirror decisions to journal_path         */
     bool     sync_on_write;    /* fsync after each journal record          */
+    char     quarantine_path[WUBU_OS_UNLINK_PATH_MAX]; /* private capture    */
+    bool     quarantine_enabled; /* unlink through the capture directory   */
 } WuBuOSUnlinkCfg;
 
 /* ==========================================================================
@@ -117,6 +127,9 @@ typedef struct {
     uint64_t not_owned_denied;
     uint64_t directory_denied;
     uint64_t identity_changed_denied;
+    uint64_t capture_unlinks;       /* unlinks applied via capture dir      */
+    uint64_t capture_mismatches;    /* captured object failed identity check */
+    uint64_t capture_restores;      /* mismatched captures put back         */
     uint64_t trace_records;
     uint64_t trace_dropped;
     uint64_t journal_records;
@@ -155,6 +168,7 @@ typedef struct WuBuOSUnlinkEngine {
     uint64_t seq;
     uint64_t chain_digest;
     int journal_fd;
+    int quarantine_fd;
     WuBuOSUnlinkStats stats;
     bool ready;
 } WuBuOSUnlinkEngine;
@@ -191,7 +205,12 @@ int  wubu_os_unlink_check(WuBuOSUnlinkEngine *engine, uint32_t task_id,
 
 /* Policy decision followed by unlinkat(2) of the leaf when allowed.  Records
  * one trace entry reflecting the actual outcome and releases the ownership
- * record on success. */
+ * record on success.  When cfg.quarantine_enabled is set the leaf is moved
+ * into the private capture directory and re-verified there before it is
+ * unlinked, which closes the leaf-swap race against writers in the parent
+ * directory; a captured object that does not match the claim is restored (or
+ * left in the capture directory when no-replace rename is unavailable) and
+ * the decision is denied as IDENTITY_CHANGED. */
 int  wubu_os_unlink_execute(WuBuOSUnlinkEngine *engine, uint32_t task_id,
                             const char *path, WuBuOSUnlinkDecision *out);
 

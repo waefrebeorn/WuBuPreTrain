@@ -9,6 +9,13 @@ an escaping symlink fails closed and leaves the filesystem untouched. Every
 allow/deny decision is appended to an ordered, chained decision trace that can
 be consumed later as a wizard-training signal.
 
+A check-then-unlink sequence is not atomic: a writer in the leaf's parent
+directory can swap a different object into the name between the identity check
+and the `unlinkat(2)`. With a harness-owned private capture directory
+configured (`cfg.quarantine_enabled`) the leaf is moved into that directory by
+an atomic `renameat(2)`, re-verified there, and only then unlinked inside the
+private directory, which closes that window.
+
 The module is self-contained and deliberately does not re-implement rename
 policy, symlink creation, hard-link policy, temporary-file creation, or general
 path revalidation. Those live in their own lanes.
@@ -19,9 +26,11 @@ path revalidation. Those live in their own lanes.
 | --- | --- |
 | Allow unlink only for an owned regular file inside the caller's view | `wubu_os_unlink_execute`, `wubu_os_unlink_check` |
 | Reject outside paths, cross-task files and escaping symlinks (fail closed) | anchored `openat`/`fstatat` walk + ownership table |
+| Close the leaf-swap race with a private capture directory | `cfg.quarantine_path`, `capture_unlink`, `renameat(2)` + identity re-check |
 | Deterministic decision trace | `WuBuOSUnlinkDecision`, `wubu_os_unlink_trace_get`, chained `trace_digest` |
 | Optional NDJSON wizard-training trace | `WuBuOSUnlinkCfg.journal_path` / `journal_enabled` |
 | Contract suite + numeric gate | `tests/test_wubu_os_unlink.c`, `scripts/wubu_os_unlink_gate.py`, `make eval-wubuos-unlink` |
+| Leaf-swap race regression | `tests/test_wubu_os_unlink_capture.c`, `make test_wubu_os_unlink_capture` |
 | Measured results and caveats | this document |
 
 ## Research basis
@@ -63,6 +72,21 @@ Researched with Keenable (`/home/box/.cargo/bin/keenable search` / `fetch`):
     same ownership-shaped rule at the harness level but make it explicit and
     per-task (`task_id` + claimed device/inode) instead of relying on host UID
     collisions between agent tasks.
+- **ClamAV quarantine TOCTOU hardening (Buildroot patch review)** —
+  <https://lists.buildroot.org/pipermail/buildroot/2026-September/808643.html>
+  - Describes the private-capture pattern adopted here: "remove captures the
+    final path component into a private directory before deleting it. Device
+    and inode metadata from the scanned file are checked before unlinking",
+    and "Mismatched private captures are restored only when the platform
+    supports no-replace rename. That conservative behavior avoids hiding a
+    replacement object when a writable directory races the action path."
+    The capture directory is opened and pinned once so later operations are
+    relative to the validated descriptor.
+- **Secure-File-Shredder** — <https://github.com/osmankaankars/Secure-File-Shredder>
+  - A worked example of the same sequence: "atomically moves it into the
+    pinned quarantine directory, verifies the moved identity, then unlinks it
+    inside that directory", with the quarantine directory's own identity
+    checked against the opened descriptor before use.
 - **Ring-0 by Default: Agents as Operating Systems (AaOS)** —
   <https://arxiv.org/html/2610.33753v1>
   - Argues that deployed agents behave as operating systems but lack the
@@ -100,6 +124,8 @@ Techniques deliberately not imported:
 | `journal_path` | optional NDJSON destination for training traces |
 | `journal_enabled` | mirror decisions to `journal_path` |
 | `sync_on_write` | `fsync` after each journal record |
+| `quarantine_path` | optional private capture directory (same filesystem) |
+| `quarantine_enabled` | route allowed unlinks through the capture directory |
 
 No threshold or policy limit is compiled into the engine. The default config is
 a convenience only; every field is caller-overridable.
@@ -146,6 +172,40 @@ denied with `WUBU_OS_UNLINK_ECROSS` (`cross_task`), including hard-link aliases
 of another task's inode. A file inside the view that no task owns is denied with
 `WUBU_OS_UNLINK_ENOTOWNED` (`not_owned`).
 
+### Leaf-swap race and the private capture directory
+
+The decision and the unlink are two separate steps, so without help a writer in
+the leaf's parent directory can swap a different object into the name between
+the `fstatat(..., AT_SYMLINK_NOFOLLOW)` identity check and the
+`unlinkat(2)` call. That window is real and reproducible: a fork-based
+exchanger (`renameat2(..., RENAME_EXCHANGE)`) swapping the claimed leaf with an
+unclaimed neighbour caused the unclaimed inode to be deleted in **5 of 5** runs
+of the baseline harness.
+
+`wubu_os_unlink_execute` closes it when `cfg.quarantine_enabled` is set:
+
+1. `wubu_os_unlink_init` opens `cfg.quarantine_path` with
+   `O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW` and verifies the opened
+   descriptor is the configured directory (`st_dev`/`st_ino` against `stat`).
+   A missing directory, a regular file or a symlink fails closed with
+   `WUBU_OS_UNLINK_EQUARANTINE`.
+2. An allowed leaf is moved into the private directory with
+   `renameat(parent_fd, leaf, quarantine_fd, token)`.
+3. The captured object is `fstatat`-checked *there* for `S_ISREG` and the
+   claimed `(st_dev, st_ino)` before it is unlinked inside the private
+   directory.
+4. A captured object that does not match is put back with
+   `renameat2(..., RENAME_NOREPLACE)` and the decision is denied as
+   `identity_changed`. On platforms without a no-replace rename the captured
+   object is left in the private directory rather than risk clobbering an
+   object that raced into the leaf name.
+
+The token is derived from the engine's monotonic decision sequence
+(`wubu.<seq>`), so the trace stays deterministic. The quarantine directory must
+be on the same filesystem as the views; a cross-device capture fails closed
+with `WUBU_OS_UNLINK_EIO`. Stats `capture_unlinks`, `capture_mismatches` and
+`capture_restores` expose the capture path.
+
 ### Trace
 
 Every `check`/`execute` call records one `WuBuOSUnlinkDecision`:
@@ -176,12 +236,29 @@ build (`test_wubu_os_unlink_san`):
 | trace records / journal records | 14 / 14 |
 | `determinism_diffs` | **0** |
 
-Re-run the gate with:
+Leaf-swap race before/after (200-cycle fork-based `RENAME_EXCHANGE` harness,
+claimed leaf swapped with an unclaimed decoy):
+
+| Metric | Before (`quarantine_enabled=false`) | After (`quarantine_enabled=true`) |
+| --- | --- | --- |
+| unclaimed decoy inodes unlinked | **1 per run, 5/5 runs** | **0** (5/5 runs) |
+| race attempts per run | — | 90k–310k |
+| captured objects rejected by identity check | — | 24–61 per run |
+| `race_decoy_unlinks` gate metric | n/a | **0** |
+
+Covered by `tests/test_wubu_os_unlink_capture.c`: **25/25** contract cases
+including capture configuration validation, capture-path fail-closed init,
+benign capture unlink, check-only no-move, identity swap, outside/cross-task/
+symlink-escape/directory denials, determinism and the race regression above.
+
+Re-run the gates with:
 
 ```sh
 make -j4 test_wubu_os_unlink
 python3 scripts/wubu_os_unlink_gate.py --binary ./test_wubu_os_unlink
 make eval-wubuos-unlink
+make -j4 test_wubu_os_unlink_capture
+./test_wubu_os_unlink_capture --gate
 ```
 
 ## Merge-train wiring note
@@ -209,10 +286,17 @@ binary) for the policy to apply.
   monitor only if a dispatcher actually routes every unlink through it. A tool
   that calls `unlink(2)` directly bypasses it; kernel enforcement (Landlock,
   seccomp, mount namespaces) remains the host's responsibility.
-- **Not atomic compare-and-unlink.** The leaf is `fstatat`-checked and then
-  unlinked via the anchored parent descriptor. A racing process with write
-  access to the same parent directory could swap the entry in that window;
-  closing it needs a kernel facility or a directory lock owned by the harness.
+- **Leaf-swap race only closed with a capture directory.** Without
+  `cfg.quarantine_enabled` the leaf is still `fstatat`-checked and then unlinked
+  via the anchored parent descriptor, leaving the check-then-unlink window
+  against a writer in the same parent directory. With the capture directory
+  enabled the object is moved and re-verified before the unlink; the capture
+  directory must be a private, harness-owned directory on the same filesystem
+  as the views, and a cross-device capture fails closed.
+- **Capture token collisions after a crash.** Capture tokens are derived from
+  the per-engine decision sequence so the trace stays deterministic; a stale
+  capture left in the private directory by a crash is replaced by the next
+  capture that reuses the same sequence number.
 - **Local filesystems assumed.** Identity binding uses `st_dev`/`st_ino`. On
   filesystems with unstable inode numbers or network reconnects, claims may need
   to be re-established by the harness.

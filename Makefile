@@ -1126,10 +1126,11 @@ eval-wubuos-rename: test_wubu_os_rename
 	  --json-out $(WUBU_GATE_DIR)/wubuos_rename_gate.json
 
 # Harness-mediated wubuos unlink/deletion policy: view confinement + ownership.
-eval-wubuos-unlink: test_wubu_os_unlink
+eval-wubuos-unlink: test_wubu_os_unlink test_wubu_os_unlink_capture
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_unlink_gate.py --binary ./test_wubu_os_unlink \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_unlink_gate.json
+	./test_wubu_os_unlink_capture --gate
 
 # Harness-mediated wubuos directory removal policy.
 eval-wubuos-rmdir: test_wubu_os_rmdir
