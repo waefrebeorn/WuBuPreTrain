@@ -606,3 +606,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: carry/971867bd48, swarm-l115-reconcile-efe420d-0, swarm-l113-sync-cluster-wire.
 
 - Restored the GPU cluster schema constants lost in an automatic merge.
+
+- GPU cluster commands load again after the constants fix.
