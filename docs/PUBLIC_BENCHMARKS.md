@@ -269,3 +269,23 @@ token is not measurable here.
 Gate **DB** (`tests/test_eval_scorecard_beat_chance.py`) pins both fixes:
 HumanEval choices are unique, stub-free, length-matched, and the default
 stream profile carries answer-bearing fields.
+
+### Scoring audit fixes (Gate DB hardening)
+
+- `_build_humaneval_items` now enforces `MAX_CHOICE_SPREAD_BYTES = 64` over the
+  chosen set, not just offline rows. On the live 164-row HumanEval pool the
+  worst choice spread was **289 bytes (4 items over 64)** before the cap and
+  **62 bytes (0 over)** after; every item still has 4 unique choices.
+- `resolve_text_field` resolves each `+`-spec part by exact (case-insensitive)
+  column name only. Missing parts (`"problem+missing"`) contribute nothing
+  instead of aliasing unrelated columns like `answer`/`query`; the old behavior
+  duplicated text.
+- The HumanEval gate checks `choices[gold]` against the source
+  `canonical_solution` rather than the tautological `gold == canonical_index`.
+  The degenerate-body fallback is exercised through the live
+  `_build_humaneval_items` path; the dead `_make_humaneval_item` helper was
+  removed.
+- A macro-arithmetic gate recomputes `25.62`/`28.14` from the seven published
+  rows, catching the `mmlu_redux` before-value discrepancy (`23.00` in this
+  table is the reproducible value; a report quoting `25.00 -> 23.00` was
+  stale).

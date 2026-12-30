@@ -124,6 +124,7 @@ REFERENCE_SOURCES = {
 }
 
 MAX_PROMPT_CHARS = 6000
+MAX_CHOICE_SPREAD_BYTES = 64
 MAX_CONTINUATION_CHARS = 4000
 SCORE_BATCH_ITEMS = 8
 SCORE_BATCH_REQUESTS = 64
@@ -675,21 +676,6 @@ def _humaneval_distractors(canonical, item_index):
     return mutants[:3]
 
 
-def _make_humaneval_item(prompt, canonical, item_index):
-    distractors = _humaneval_distractors(canonical, item_index)
-    choices = [canonical] + distractors
-    rng = random.Random(2026123 + item_index * 3571)
-    rng.shuffle(choices)
-    canonical_index = choices.index(canonical)
-    return {
-        "prompt": _clip(prompt, MAX_PROMPT_CHARS),
-        "choices": choices,
-        "gold": canonical_index,
-        "canonical_index": canonical_index,
-        "continuation_prefix": "",
-    }
-
-
 def _convert_arc_row(row):
     choices_obj = row["choices"]
     texts = choices_obj["text"]
@@ -755,20 +741,33 @@ def _build_humaneval_items(rows):
         pool = sorted(
             (abs(len(golds[j]) - len(gold)), j)
             for j in range(n)
-            if j != index
+            if j != index and abs(len(golds[j]) - len(gold)) <= MAX_CHOICE_SPREAD_BYTES
         )
         distractors = []
+        low = high = len(gold)
         for _delta, j in pool:
             candidate = golds[j]
-            if candidate != gold and candidate not in distractors:
-                distractors.append(candidate)
+            if candidate == gold or candidate in distractors:
+                continue
+            candidate_low = min(low, len(candidate))
+            candidate_high = max(high, len(candidate))
+            if candidate_high - candidate_low > MAX_CHOICE_SPREAD_BYTES:
+                continue
+            distractors.append(candidate)
+            low, high = candidate_low, candidate_high
             if len(distractors) == 3:
                 break
         for fallback in _humaneval_distractors(gold, index):
             if len(distractors) >= 3:
                 break
-            if fallback != gold and fallback not in distractors:
-                distractors.append(fallback)
+            if fallback == gold or fallback in distractors:
+                continue
+            candidate_low = min(low, len(fallback))
+            candidate_high = max(high, len(fallback))
+            if candidate_high - candidate_low > MAX_CHOICE_SPREAD_BYTES:
+                continue
+            distractors.append(fallback)
+            low, high = candidate_low, candidate_high
         choices = [gold] + distractors[:3]
         rng = random.Random(2026123 + index * 3571)
         rng.shuffle(choices)
