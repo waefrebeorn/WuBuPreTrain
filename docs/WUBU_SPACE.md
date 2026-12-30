@@ -29,11 +29,14 @@ stopped before resolving tiny eigenvalues (d=32, cond=1e8 residual `5.31e-10` ->
 `wubu_raw_from_curvature` clamped the inverse softplus input at `1e-6`, capping the
 recoverable raw curvature at `alpha ~ -13.8` (relative roundtrip error 54% at `alpha = -30`).
 The clamp is now `1e-300` (and the `alpha > +-20` switch moved to `+-40` so the forward
-softplus is exact in double precision there).
+softplus is exact in double precision there). The merge train keeps the config-driven
+sanitization (`WuBuSpaceConfig.alpha_min`/`alpha_max`, default `[-60, 60]`; defaults are
+configurable via `--curvature-alpha-*`), so the regression suite exercises the configured
+range and checks out-of-range clamping.
 
 | Alpha range | Before max roundtrip rel err | After max roundtrip rel err |
 |---|---:|---:|
-| `c_min=0`, alpha in `[-300, 300]` | 5.4e-01 | 2.2e-16 |
+| `c_min=0`, alpha in `[-60, 60]` (configured range) | 8.0e-01 (outside old clamp) | 3.3e-16 |
 | `c_min=0.05`, alpha in `[-8, 40]` | 1.3e-02 | 8.9e-16 |
 
 ## 3. Bounded origin exp-map tiny curvature (`wubu_exp_map_zero_bounded`)
@@ -50,5 +53,5 @@ make -j2 test_wubu_space && ./test_wubu_space
 make -j2 test_math_plato_distill && ./test_math_plato_distill
 ```
 
-`test_wubu_space`: 9/9 checks. `test_math_plato_distill`: 436/436 checks,
+`test_wubu_space`: 10/10 checks. `test_math_plato_distill`: 436/436 checks,
 global FD max rel error (vector) `3.985e-10`, `dL/dc` `1.982e-08` (unchanged).
