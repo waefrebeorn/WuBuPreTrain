@@ -27,6 +27,8 @@ fail() {
   exit 1
 }
 
+python3 tests/test_cuda_scratch_layout.py || fail "CUDA scratch layout mismatch"
+
 if ! command -v nvcc >/dev/null 2>&1; then
   fail "nvcc not found"
 fi

@@ -5595,6 +5595,9 @@ PYSCANDB
   then
     ok=0
   fi
+  if ! python3 tests/test_cuda_scratch_layout.py >>"$log" 2>&1; then
+    ok=0
+  fi
   if ! python3 - >>"$log" 2>&1 <<'PYPROBECONTRACT'
 probe = open("tests/test_wubu_cuda_probe.c").read()
 assert probe.index("wubu_gpu_trainer_sync") < probe.index("/* Parameter parity */"), \
