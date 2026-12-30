@@ -8212,11 +8212,18 @@ int main(int argc, char **argv)
         return rc == WUBU_LIVE_RL_OK ? 0 : 1;
     }
 
-    if (rlvr_grpo && !train_path && !stream_stdin && !eval_path && !load_path) {
+    if (rlvr_grpo && !train_path && !stream_stdin && !eval_path) {
         WuBuModel m;
+        memset(&m, 0, sizeof(m));
         WuBuConfig cfg = wubu_preset(scale);
         if (has_fastpath_cli) cfg.fastpath = fastpath_cli;
-        if (wubu_init(&m, &cfg, seed) != 0) {
+        if (load_path) {
+            if (load_model_with_attn(&m, load_path, &ao) != 0) {
+                fprintf(stderr, "ERROR: cannot load checkpoint %s for --rlvr-grpo\n", load_path);
+                return 1;
+            }
+            if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        } else if (wubu_init(&m, &cfg, seed) != 0) {
             fprintf(stderr, "ERROR: model init failed for --rlvr-grpo\n");
             return 1;
         }

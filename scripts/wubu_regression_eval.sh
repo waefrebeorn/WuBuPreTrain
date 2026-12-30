@@ -3704,23 +3704,25 @@ gate_N() {
   local expected count actual
   expected="$(find tests -maxdepth 1 -name 'test_*.c' | wc -l | tr -d ' ')"
   local EXTRA_OBJS=()
-  local helper_src="tests/arm3_self_teacher_primitives.c"
-  if [ -f "$helper_src" ]; then
-    local extra_obj="${gate_dir}/arm3_self_teacher_primitives.o"
-    if gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
-         -c "$helper_src" -o "$extra_obj" >"$log" 2>&1; then
-      EXTRA_OBJS=("$extra_obj")
-    else
-      echo "Gate N: helper compile failed: $helper_src" >&2
-      cat "$log" >&2
-      GATE_N_OK=0
+  local helper_src
+  for helper_src in tests/arm3_self_teacher_primitives.c tests/arm4_distill_first_primitives.c; do
+    if [ -f "$helper_src" ]; then
+      local extra_obj="${gate_dir}/$(basename "$helper_src" .c).o"
+      if gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+           -c "$helper_src" -o "$extra_obj" >"$log" 2>&1; then
+        EXTRA_OBJS+=("$extra_obj")
+      else
+        echo "Gate N: helper compile failed: $helper_src" >&2
+        cat "$log" >&2
+        GATE_N_OK=0
+      fi
+      if grep -qi 'warning:' "$log"; then
+        echo "Gate N: compiler warning in $helper_src" >&2
+        cat "$log" >&2
+        GATE_N_OK=0
+      fi
     fi
-    if grep -qi 'warning:' "$log"; then
-      echo "Gate N: compiler warning in $helper_src" >&2
-      cat "$log" >&2
-      GATE_N_OK=0
-    fi
-  fi
+  done
   count=0
   if [ "$GATE_N_OK" -eq 1 ]; then
     (

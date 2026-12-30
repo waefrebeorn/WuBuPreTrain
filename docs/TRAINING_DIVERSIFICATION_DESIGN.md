@@ -51,7 +51,7 @@ Gate: same-seed student BPC and downstream score versus supervised-pretraining-o
 ## Arm 4 — post-training staged as distill-first, then verifiable RL
 
 Research basis:
-- Small model and bigger model already does task well -> distill first, RL later; DeepSeek distillation into small models beat direct RL; Qwen3 on-policy distillation beat RL for 8B at ~1/10 GPU hours (LLM Field Guide 18, https://pkhamdee.blog/2026/11/05/llm-field-guide-18-alignment-rl/; Hitchhiker's Guide, https://arxiv.org/html/2606.24937v2).
+- Small model and bigger model already does task well -> distill first, RL later; DeepSeek distillation into small models beat direct RL; Qwen3-8B on-policy distillation beat RL by 7-10 points at ~1/10 compute (LLM Field Guide 08, https://pongsak.dev/2026/11/06/llm-field-guide-08-adapting-a-model/; Hitchhiker's Guide, https://arxiv.org/abs/2606.24937).
 - GRPO verifier tasks: curate prompts current model solves sometimes; G=8 balances variance and cost (DL4Sci GRPO notes, https://elynncc.github.io/rl-book/docs/04-rl-for-llms/04-rlvr-grpo/).
 - SPEC-Distill teacher prefixes as early scaffold then speculative self-reuse cut online rollout tokens ~60% and rollout time 10.90->7.06 hours on Qwen3-4B (https://aclanthology.org/2026.emnlp-main.814.pdf).
 - Rollout reuse from GRPO metadata matches canonical distillation across maths/coding (arXiv 2611.26803 above).
