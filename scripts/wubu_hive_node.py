@@ -1051,11 +1051,21 @@ def run_cycle(args: argparse.Namespace) -> int:
     return 0
 
 
+def default_hub_repo() -> str:
+    env = os.environ.get("WUBU_HF_REPO", "").strip()
+    if env:
+        return env
+    try:
+        return (REPO_ROOT / "config" / "hive_hub_repo").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="WuBuHive node cycle runner")
     ap.add_argument("--node", required=True, help="this node's name under peers/")
-    ap.add_argument("--repo", default="WaefreBeorn/WuBu-v0.01",
-                    help="Hugging Face model repo for the hive hub")
+    ap.add_argument("--repo", default=default_hub_repo(),
+                    help="Hugging Face model repo for the hive hub (WUBU_HF_REPO or config/hive_hub_repo)")
     ap.add_argument("--local-dir", default=os.environ.get("WUBU_HIVE_LOCAL_DIR"),
                     help="local directory standing in for the Hugging Face hub")
     ap.add_argument("--token", default=None, help="override token (defaults to HF_TOKEN/file)")
