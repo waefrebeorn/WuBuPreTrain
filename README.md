@@ -671,3 +671,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - Optimizer handoff on resume (`wubu_model_convert_optimizer`) resets momentum state when switching optimizers; CUDA resume hands unsupported optimizers (Riemannian-Muon / MP-2S) to AdamW instead of refusing the chunk ([docs/HIVE_NODE.md](docs/HIVE_NODE.md)).
 - 2026-12-30: CUDA device trainer now runs Muon, GeGLU/top-k FFN, logit softcap/z-loss, ball attention and DeltaNet-2 memory with CPU parity ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md), swarm-l138-cuda-real-model).
+
+- 2026-12-30: folded into main: swarm-l147-audit-N-1798630957, swarm-l137-hermes-8218218916.
