@@ -53,6 +53,7 @@ before starting a bootstrap and fails on nonzero remote exit codes even when a
 status record was emitted.
 The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools/gpu_full_send/us_gpu_executor.py`, and `1 account(s)` counts as authenticated. Colab transfers share one `/content/wubu-full-send` root (parent dirs created first), Kaggle release reports leaked datasets, and plan auth delegates to `KaggleCLI.available()`.
 The CUDA probe test compiles under Gate N via a relative backend include and hardware-skips when CUDA is absent, while `wubu_cuda_probe.sh` still requires CUDA (`WUBU_PROBE_REQUIRE_CUDA=1`).
+`wubu_cuda_probe.sh` also gates the live Hermes checkpoint geometry (d128 4L 16H ff256 ctx128, attn_window 16, delta_mem, GeGLU, Muon, z-loss 1e-4, softcap 30); a failed GPU hive chunk logs the error, retries on CPU, and records `gpu_fallback` in `cycle_report.json`.
 Live GPU dispatch still requires a free pool to be authenticated through the
 isolated AetherHub CLI
 (`/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json`; the wheel exposes a
