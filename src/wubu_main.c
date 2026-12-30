@@ -2544,12 +2544,12 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
 
 /* ── Efficiency / Pareto benchmark JSON mode (--bench-json) ──────────────────
  * Fixed-shape latency probe for scripts/wubu_efficiency_pareto.py.
- * For ``warmups + trials`` repetitions it times a full-sequence prefill
- * (wubu_seq_logits over ``prefill_tokens`` bytes) and a stateful decode pass
- * (``decode_tokens`` single-token wubu_step_token calls). Per-trial per-token
- * milliseconds are emitted raw; the harness applies the >2-sigma outlier
- * filter and medians so the statistics stay auditable. Peak RSS and process
- * CPU seconds come from getrusage. */
+ * For ``warmups + trials`` repetitions it times a stateful prefill (feeding
+ * ``prefill_tokens`` prompt bytes through wubu_step_token) followed by a
+ * stateful decode pass (``decode_tokens`` single-token wubu_step_token calls).
+ * Per-trial per-token milliseconds are emitted raw; the harness applies the
+ * >2-sigma outlier filter and medians so the statistics stay auditable. Peak
+ * RSS and process CPU seconds come from getrusage. */
 typedef struct {
     uint32_t warmups;
     uint32_t trials;
@@ -2626,7 +2626,6 @@ static int run_bench_json(const WuBuModel *m, const char *prompt, const char *va
     }
     float logits[WUBU_MODEL_MAX_VOCAB];
     memset(logits, 0, sizeof(logits));
-    const uint32_t loops = (m->cfg.n_loops > 0u) ? m->cfg.n_loops : 1u;
     bool finite = true;
 
     double cpu_seconds = 0.0, wall_seconds = 0.0;
@@ -2637,21 +2636,10 @@ static int run_bench_json(const WuBuModel *m, const char *prompt, const char *va
 
         wubu_state_reset(&st);
         double f0 = bench_monotonic_sec();
-        int rc = wubu_seq_logits(m, prompt_buf, P, loops, logits);
-        double f1 = bench_monotonic_sec();
-        if (rc != 0) {
-            fprintf(stderr, "ERROR: --bench-json prefill forward failed (rc=%d)\n", rc);
-            finite = false;
-            break;
-        }
-        for (uint32_t v = 0u; v < WUBU_MODEL_MAX_VOCAB; v++) {
-            if (!isfinite((double)logits[v])) { finite = false; break; }
-        }
-
-        wubu_state_reset(&st);
         for (uint32_t i = 0u; i < P; i++) {
             wubu_step_token(m, &st, prompt_buf[i], logits);
         }
+        double f1 = bench_monotonic_sec();
 
         double d0 = bench_monotonic_sec();
         for (uint32_t j = 0u; j < D; j++) {
@@ -2664,6 +2652,9 @@ static int run_bench_json(const WuBuModel *m, const char *prompt, const char *va
         double d1 = bench_monotonic_sec();
         double cpu_t1 = bench_process_cpu_sec();
 
+        for (uint32_t v = 0u; v < WUBU_MODEL_MAX_VOCAB; v++) {
+            if (!isfinite((double)logits[v])) { finite = false; break; }
+        }
         if (timed) {
             cpu_seconds += (cpu_t1 >= cpu_t0) ? (cpu_t1 - cpu_t0) : 0.0;
             wall_seconds += (d1 >= wall_t0) ? (d1 - wall_t0) : 0.0;
