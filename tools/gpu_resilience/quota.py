@@ -234,7 +234,8 @@ class StaggeredScheduler:
         quota = self.quotas.get(provider)
         if quota is None or quota.stagger_sec <= 0:
             return 0.0
-        return float(quota.stagger_sec)
+        origin = self._ensure_origin(when)
+        return max(0.0, origin + float(quota.stagger_sec) - when)
 
     def quota_window_anchor(self, provider: str, now: float) -> float:
         """Anchored quota-window start, offset by the provider's stagger."""
@@ -245,9 +246,9 @@ class StaggeredScheduler:
         candidate = origin + offset
         if cycle <= 0:
             return candidate
-        if when < candidate:
+        if now < candidate:
             return candidate
-        steps = int((when - candidate) // cycle)
+        steps = int((now - candidate) // cycle)
         return candidate + steps * cycle
 
     def launch_phase(self, provider: str, now: float, cycle_sec: float) -> float:

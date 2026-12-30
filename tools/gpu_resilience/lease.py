@@ -1,14 +1,16 @@
 """Fenced leases with monotonically increasing epochs.
 
 Safety property: the durable store remembers the highest epoch ever issued for
-a resource. A write that carries an older epoch is rejected even if its holder
-was alive when the write was queued (a zombie or a paused-asleep coordinator
-cannot overwrite newer state). Acquiring a lease always advances the epoch, so
-two coordinators can never both believe they own the same epoch.
+a resource. Every fenced write is stamped with the writer's epoch on the target
+record itself, so a write carrying an older epoch is rejected even if its
+holder was alive when the write was queued (a zombie or a paused-asleep
+coordinator cannot overwrite newer state). Acquiring a lease always advances
+the epoch, so two coordinators can never both believe they own the same epoch.
 """
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 import json
 from typing import Any, Callable
@@ -18,6 +20,7 @@ from .store import StateStore
 
 
 LEASE_SCHEMA = "wubu.gpu_resilience.lease"
+FENCE_SCHEMA = "wubu.gpu_resilience.fenced"
 
 
 class LeaseError(RuntimeError):
@@ -211,6 +214,14 @@ class LeaseManager:
                 f"stale epoch {epoch} for {resource}; highest is {self.highest_epoch(resource)}"
             )
 
+    def read_fenced(self, key: str) -> bytes | None:
+        """Read the payload written by :meth:`fenced_write` (strips the epoch guard)."""
+        raw = self.store.read(key)
+        if raw is None:
+            return None
+        _, payload = _decode_fenced(raw)
+        return payload
+
     def fenced_write(
         self,
         lease: Lease,
@@ -221,21 +232,61 @@ class LeaseManager:
     ) -> bool:
         """Atomically read-modify-write ``key`` only while ``lease`` is current.
 
-        ``writer`` receives the current bytes (or ``None``) and returns the new
-        bytes. Returns ``False`` when the lease is stale/expired or the CAS
-        loses a race, which is how a zombie writer is fenced out.
+        ``writer`` receives the current payload (or ``None``) and returns the
+        new payload. Every payload is stamped with the writer's epoch so the
+        target record itself remembers the highest epoch that wrote it: a
+        zombie whose lease check raced a takeover cannot overwrite state that
+        a newer epoch already committed. Returns ``False`` when the lease is
+        stale/expired, the target is guarded by a newer epoch, or the CAS loses
+        a race; that is how zombies are fenced out.
         """
         when = self.clock.now() if now is None else now
-        record = self._load(lease.resource)
-        if int(record.get("epoch", 0)) != lease.epoch:
-            return False
-        if record.get("holder") != lease.holder or record.get("released"):
-            return False
-        if when >= float(record.get("expires_at", 0.0)):
-            return False
-        current = self.store.read(key)
-        new = writer(current)
-        return self.store.compare_and_swap(key, current, new)
+        for _ in range(self.max_cas_attempts):
+            record = self._load(lease.resource)
+            if int(record.get("epoch", 0)) != lease.epoch:
+                return False
+            if record.get("holder") != lease.holder or record.get("released"):
+                return False
+            if when >= float(record.get("expires_at", 0.0)):
+                return False
+            current = self.store.read(key)
+            if current is None:
+                current_payload = None
+                current_epoch = 0
+            else:
+                current_epoch, current_payload = _decode_fenced(current)
+            if current_epoch > lease.epoch:
+                return False
+            new = _encode_fenced(lease.epoch, writer(current_payload))
+            latest = self._load(lease.resource)
+            if (
+                int(latest.get("epoch", 0)) != lease.epoch
+                or latest.get("holder") != lease.holder
+                or latest.get("released")
+            ):
+                return False
+            if self.store.compare_and_swap(key, current, new):
+                return True
+        return False
+
+
+def _encode_fenced(epoch: int, payload: bytes) -> bytes:
+    record = {
+        "schema": FENCE_SCHEMA,
+        "epoch": int(epoch),
+        "payload": base64.b64encode(payload).decode("ascii"),
+    }
+    return (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _decode_fenced(raw: bytes) -> tuple[int, bytes]:
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 0, raw
+    if isinstance(record, dict) and record.get("schema") == FENCE_SCHEMA:
+        return int(record.get("epoch", 0)), base64.b64decode(record.get("payload", ""))
+    return 0, raw
 
 
 def _dump(payload: dict[str, Any]) -> bytes:

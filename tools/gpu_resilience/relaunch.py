@@ -43,7 +43,7 @@ class BackoffPolicy:
         generator = rng or random.Random()
         jitter_amount = capped * self.jitter
         value = capped + generator.uniform(-jitter_amount, jitter_amount)
-        return max(0.0, min(self.max_sec * (1.0 + self.jitter), value))
+        return max(0.0, min(self.max_sec, value))
 
 
 @dataclass
@@ -54,16 +54,19 @@ class CircuitBreaker:
     clock: Clock
     failures: int = 0
     opened_at: float | None = None
+    probe_started_at: float | None = None
 
     def record_failure(self, now: float | None = None) -> None:
         when = self.clock.now() if now is None else float(now)
         self.failures += 1
+        self.probe_started_at = None
         if self.failures >= self.failure_threshold:
             self.opened_at = when
 
     def record_success(self, now: float | None = None) -> None:
         self.failures = 0
         self.opened_at = None
+        self.probe_started_at = None
 
     def state(self, now: float | None = None) -> str:
         when = self.clock.now() if now is None else float(now)
@@ -79,6 +82,19 @@ class CircuitBreaker:
     def allows(self, now: float | None = None) -> bool:
         return self.state(now=now) != "open"
 
+    def try_acquire_probe(self, now: float | None = None) -> bool:
+        """Admit one attempt: always when closed, once when half-open."""
+        when = self.clock.now() if now is None else float(now)
+        current = self.state(now=when)
+        if current == "closed":
+            return True
+        if current == "open":
+            return False
+        if self.probe_started_at is not None:
+            return False
+        self.probe_started_at = when
+        return True
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
@@ -86,6 +102,7 @@ class CircuitBreaker:
             "open_sec": self.open_sec,
             "failures": self.failures,
             "opened_at": self.opened_at,
+            "probe_started_at": self.probe_started_at,
         }
 
     @classmethod
@@ -98,6 +115,11 @@ class CircuitBreaker:
             failures=int(payload.get("failures", 0)),
             opened_at=(
                 None if payload.get("opened_at") is None else float(payload["opened_at"])
+            ),
+            probe_started_at=(
+                None
+                if payload.get("probe_started_at") is None
+                else float(payload["probe_started_at"])
             ),
         )
 
@@ -190,7 +212,7 @@ class RelaunchManager:
         available = set(available_providers)
         for provider in self.gpu_providers:
             breaker = self.breaker(provider)
-            if provider in available and breaker.allows(when):
+            if provider in available and breaker.try_acquire_probe(when):
                 attempt = self.attempts.get(provider, 0)
                 delay = 0.0 if attempt == 0 else self.backoff.delay(attempt, self.rng)
                 return LaunchDecision(
