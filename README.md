@@ -65,6 +65,8 @@ verified commands, build fixes, checkpoint round-trip evidence, and honest
 readiness status:
 [`docs/GPU_AND_DORY_READINESS.md`](docs/GPU_AND_DORY_READINESS.md).
 
+The device training loop exports through `src/wubu_gpu_train_loop.h` so the plumber call graph credits it: 146/146 modules wired (`python3 scripts/wubu_plumber_check.py`).
+
 ---
 
 ## Show-and-Tell: One Command, Live Numbers
