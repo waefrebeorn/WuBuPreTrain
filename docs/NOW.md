@@ -71,7 +71,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 6baa581; val BPC 1.9189; fineweb 2.3096
+- training on 69bebc3; val BPC 1.8881; fineweb 2.2555
 - CUDA: scratch fix retest running on Kaggle
 
 ## In progress (Grok Bot swarm)
@@ -82,8 +82,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Follow up Hermes: universal-merge-wire (editing README.md, docs/PEER_SYNC.md, scripts/wubu_universal_merge.py, tools/gpu_cluster/tests/test_universal_merge.py)
 
 ## Recent results
-- swarm_l124_universal_merge: GOAL G2 | OUTCOME win | METRIC nest_merge_gate_fa_pass 0 -> 1 (worker-reported)
-- swarm_l131_audit_F2_1798622086: GOAL G5 | OUTCOME win | METRIC gate_F2_san_failures 2 -> 0 (worker-reported)
 - swarm_l132_hive_node_fix: GOAL G2 | OUTCOME win | METRIC hive_node_review_defects 5 -> 0 (worker-reported)
 - swarm_l141_hermes_8218237786_fix: GOAL G4 | OUTCOME win | METRIC peer_sync_merge_defects 3 -> 0 (worker-reported)
 - swarm_l142_hermes_8219414900: GOAL G4 | OUTCOME win | METRIC regression_gates_covering_universal_merge 0 -> 1 (worker-reported)
@@ -92,3 +90,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l137_hermes_8218218916: GOAL G4 | OUTCOME win | METRIC cuda_unsupported_optimizer_resume_failures 1 -> 0 (worker-reported)
 - swarm_l140_universal_merge_fix: GOAL G2 | OUTCOME win | METRIC nest_merge_review_defects 6 -> 0 (worker-reported)
 - swarm_l144_gpu_real_launch_fix: GOAL G2 | OUTCOME infra | METRIC verified_remote_executor_defects 5 -> 0 (worker-reported)
+- swarm_l138_cuda_real_model: GOAL G2 | OUTCOME win | METRIC live_ckpt_cuda_features_supported 0/6 -> 6/6 (worker-reported)
+- swarm_l139_cluster_live_debug: GOAL G2 | OUTCOME win | METRIC cluster_failed_run_logs_and_seed_commit 0 -> 1 (worker-reported)
