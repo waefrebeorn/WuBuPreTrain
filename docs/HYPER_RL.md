@@ -115,6 +115,24 @@ The independent Phase 6 audit ([`research/REDTEAM_PHASE6.md`](../research/REDTEA
 - `wubu_hyper_rl.c` is not called by the `wubu_fast` training runtime;
 - the on-policy distillation term defaults off (`distill_weight = 0.0`, no teacher tensor), so Gate AA does not establish a distillation gain.
 
+## Live model trainer: KL anchor temperature + gradient safety
+
+`wubu_hyper_rl_model_train` now measures and applies the KL anchor on the base
+(temperature 1) policy: the roll-out sampling temperature only changes the
+exploration distribution, so `mean_kl`/`max_kl` and the anchor gradient are
+temperature-independent. The analytic last-token NLL gradient is checked for a
+finite returned loss, and an optimizer allocation failure fails the run instead
+of silently skipping the update.
+
+`tests/test_hyper_rl_model.c` (`make test_hyper_rl_model`) adds:
+
+* central finite-difference verification of `wubu_seq_last_token_loss_grad` on
+  a tiny `WuBuModel` (24 parameter probes, max relative error <= 5e-2);
+* policy-gradient sign regression: 64 training steps raise the verified digit
+  probability on a trained prompt;
+* KL anchor regression: reported `mean_kl` at `temperature = 0.01` is 0 (60.22
+  before the fix), and `kl_beta = 0.5` does not increase reference KL.
+
 ## References
 
 * Latent Poincare shaping for agentic RL (LaPha) — https://arxiv.org/pdf/2602.09375v1
