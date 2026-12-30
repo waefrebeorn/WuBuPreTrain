@@ -90,6 +90,13 @@ static uint64_t fnv64_chain_decision(uint64_t hash,
     return out;
 }
 
+uint64_t wubu_os_resource_quota_chain_digest(
+    uint64_t prev_digest, const WuBuOSResourceQuotaDecision *decision)
+{
+    if (!decision) return prev_digest;
+    return fnv64_chain_decision(prev_digest, decision);
+}
+
 static int write_all(int fd, const void *buf, size_t len)
 {
     const uint8_t *p = (const uint8_t *)buf;
@@ -140,9 +147,13 @@ int wubu_os_resource_quota_validate_cfg(const WuBuOSResourceQuotaCfg *cfg)
  * Trace and journal
  * ========================================================================== */
 
-static void trace_push(WuBuOSResourceQuotaEngine *engine,
-                       const WuBuOSResourceQuotaDecision *decision)
+static uint64_t trace_push(WuBuOSResourceQuotaEngine *engine,
+                           WuBuOSResourceQuotaDecision *decision)
 {
+    uint64_t digest = fnv64_chain_decision(engine->chain_digest, decision);
+    engine->chain_digest = digest;
+    engine->stats.chain_digest = digest;
+    decision->chain_digest = digest;
     if (engine->trace_cap > 0u && engine->trace) {
         if (engine->trace_count < engine->trace_cap) {
             uint32_t pos = (engine->trace_head + engine->trace_count) % engine->trace_cap;
@@ -154,9 +165,8 @@ static void trace_push(WuBuOSResourceQuotaEngine *engine,
             engine->stats.trace_dropped++;
         }
     }
-    engine->chain_digest = fnv64_chain_decision(engine->chain_digest, decision);
-    engine->stats.chain_digest = engine->chain_digest;
     engine->stats.trace_records++;
+    return digest;
 }
 
 static int journal_write_decision(WuBuOSResourceQuotaEngine *engine,
@@ -452,11 +462,12 @@ int wubu_os_resource_quota_request(WuBuOSResourceQuotaEngine *engine,
         }
         engine->stats.unknown_task_requests++;
         engine->stats.refused++;
-        trace_push(engine, &d);
-        (void)journal_write_decision(engine, &d);
+        (void)trace_push(engine, &d);
+        int jrc = journal_write_decision(engine, &d);
         engine->seq++;
         if (out) *out = d;
-        return WUBU_OS_RESOURCE_QUOTA_ETASK;
+        return jrc == WUBU_OS_RESOURCE_QUOTA_OK ? WUBU_OS_RESOURCE_QUOTA_ETASK
+                                                : WUBU_OS_RESOURCE_QUOTA_EJOURNAL;
     }
 
     uint8_t over = 0u, sticky = 0u;
@@ -473,11 +484,12 @@ int wubu_os_resource_quota_request(WuBuOSResourceQuotaEngine *engine,
             engine->stats.over_budget_refusals++;
         }
         engine->stats.refused++;
-        trace_push(engine, &d);
-        (void)journal_write_decision(engine, &d);
+        (void)trace_push(engine, &d);
+        int jrc = journal_write_decision(engine, &d);
         engine->seq++;
         if (out) *out = d;
-        return WUBU_OS_RESOURCE_QUOTA_EREFUSED;
+        return jrc == WUBU_OS_RESOURCE_QUOTA_OK ? WUBU_OS_RESOURCE_QUOTA_EREFUSED
+                                                : WUBU_OS_RESOURCE_QUOTA_EJOURNAL;
     }
 
     /* All budgets admit the full request; debit atomically. */

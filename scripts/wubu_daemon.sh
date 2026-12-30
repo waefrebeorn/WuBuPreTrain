@@ -8,6 +8,8 @@
 set -euo pipefail
 
 REPO_DIR="${WUBU_REPO_DIR:-/workspace/WuBuPreTrain}"
+REPO_DIR="${REPO_DIR%/}"
+[ -n "$REPO_DIR" ] || REPO_DIR="/"
 CKPT="$REPO_DIR/checkpoints/wubu.wubu"
 BEST_CKPT="$REPO_DIR/checkpoints/wubu.best.wubu"
 BEST_MANIFEST="$REPO_DIR/checkpoints/wubu.best.manifest.json"
@@ -64,8 +66,45 @@ cleanup() {
 trap cleanup EXIT INT TERM
 write_pidfile
 
+proc_cmdline() {
+  local pid="$1"
+  if [ -r "/proc/$pid/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true
+  fi
+}
+
+kill_repo_streamers() {
+  # Scope the sweep to this REPO_DIR so a live daemon in another worktree is
+  # never killed by this one.
+  local pid cmd
+  for pid in $(pgrep -f "scripts/stream_parquet.py" 2>/dev/null || true); do
+    [ "$pid" = "$$" ] && continue
+    cmd="$(proc_cmdline "$pid")"
+    case "$cmd" in
+      *"$REPO_DIR/scripts/stream_parquet.py"*) kill -TERM "$pid" 2>/dev/null || true ;;
+    esac
+  done
+}
+
+wubu_fast_running_in_repo() {
+  # Only a manual wubu_fast from THIS repo should make the daemon yield; a run
+  # in another worktree must not stall training here.
+  local want pid exe cmd
+  want="$(readlink -f "$REPO_DIR/wubu_fast" 2>/dev/null || printf '%s' "$REPO_DIR/wubu_fast")"
+  for pid in $(pgrep -x wubu_fast 2>/dev/null || true); do
+    [ "$pid" = "$$" ] && continue
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+    [ -n "$exe" ] && [ "$exe" = "$want" ] && return 0
+    cmd="$(proc_cmdline "$pid")"
+    case "$cmd" in
+      "$REPO_DIR/wubu_fast"*|*"$REPO_DIR/wubu_fast "*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 sweep_stale() {
-  pkill -TERM -f "scripts/stream_parquet.py" 2>/dev/null || true
+  kill_repo_streamers
   reap_children
 }
 
@@ -93,6 +132,72 @@ run_periodic_qwen_eval() {
       --train-data "$REPLAY_FILE" >> "$DAEMON_LOG" 2>&1
   ) >> "$DAEMON_LOG" 2>&1 &
   disown 2>/dev/null || true
+}
+
+run_dory_mother_seed_graft() {
+  local cycle="$1"
+  [ -x "$REPO_DIR/wubu_fast" ] || return 0
+  [ -f "$CKPT" ] || return 0
+  [ -f "$REPO_DIR/scripts/wubu_dory_live_graft.py" ] || return 0
+  local work copy out
+  work=$(mktemp -d "${TMPDIR:-/tmp}/wubu_dory_graft.XXXXXX") || return 0
+  copy="$work/wubu.copy.wubu"
+  out="$work/dory_mother_seed_graft.json"
+  if ! cp "$CKPT" "$copy" 2>/dev/null; then
+    rm -rf -- "$work"
+    return 0
+  fi
+  local args=()
+  [ -n "$DORY_GRAFT_SHARD" ] && args+=(--shard "$DORY_GRAFT_SHARD")
+  if [ -n "$DORY_GRAFT_VAL" ] && [ -s "$DORY_GRAFT_VAL" ]; then
+    args+=(--val "$DORY_GRAFT_VAL")
+  elif [ -s "$VAL_FILE" ]; then
+    args+=(--val "$VAL_FILE")
+  fi
+  if python3 "$REPO_DIR/scripts/wubu_dory_live_graft.py" \
+       --live "${args[@]}" --checkpoint "$copy" \
+       --rows "$DORY_GRAFT_ROWS" --block-rows "$DORY_GRAFT_BLOCK_ROWS" \
+       --steps "$DORY_GRAFT_STEPS" --batch "$DORY_GRAFT_BATCH" \
+       --bn2-max "$DORY_GRAFT_BN2_MAX" \
+       --min-bpc-drop "$DORY_GRAFT_MIN_BPC_DROP" \
+       --graft-alpha "$DORY_GRAFT_ALPHA" \
+       --seed "$((1000 + cycle))" --out "$out" >> "$DAEMON_LOG" 2>&1; then
+    if cp "$copy" "$CKPT.dory.tmp" && mv -f "$CKPT.dory.tmp" "$CKPT"; then
+      echo "[daemon] cycle=$cycle dory mother-seed graft ACCEPTED (held-out BPC win over matched control)" >> "$DAEMON_LOG"
+    fi
+  else
+    echo "[daemon] cycle=$cycle dory mother-seed graft REJECTED (gate/rollback); live checkpoint unchanged" >> "$DAEMON_LOG"
+  fi
+  rm -rf -- "$work"
+  return 0
+}
+
+run_periodic_rl_curriculum() {
+  # Periodic D10/D11/D12 verifiable curriculum.  The helper builds a
+  # fresh-seeded corpus from wubu_rl_curriculum.py, drops every prompt that
+  # matches an evaluation item (wubu_sniff_tests.py), blends it with real
+  # replay text, and promotes a trained snapshot only when the checkpoint is
+  # healthy and the validation BPC stays inside the rollback budget.
+  local cycle="$1" seed_base="$2" items="$3" steps="$4" lr="$5"
+  local batch="$6" workers="$7" vmax="$8" blend_ratio="$9" max_bpc="${10}"
+  [ -f "$REPO_DIR/scripts/wubu_rl_curriculum_daemon.py" ] || return 0
+  [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ] || return 0
+  local seed=$((seed_base + cycle))
+  local blend_arg=""
+  local blend_file="${WUBU_RL_CURRICULUM_BLEND_FILE:-$REPLAY_FILE}"
+  if [ -s "$blend_file" ]; then
+    blend_arg="--blend-file $blend_file --blend-ratio $blend_ratio"
+  fi
+  local val_arg="$VAL_FILE"
+  [ -s "$val_arg" ] || val_arg="$FW_VAL_FILE"
+  python3 "$REPO_DIR/scripts/wubu_rl_curriculum_daemon.py" \
+    --repo "$REPO_DIR" --bin "$REPO_DIR/wubu_fast" --checkpoint "$CKPT" \
+    --seed "$seed" --items "$items" --value-max "$vmax" \
+    --steps "$steps" --batch "$batch" --workers "$workers" --lr "$lr" \
+    $blend_arg --val-file "$val_arg" --max-bpc-regression "$max_bpc" \
+    --work-dir "$REPO_DIR/checkpoints/rl_curriculum" \
+    --report "$REPO_DIR/checkpoints/rl_curriculum_report.json" \
+    --log "$DAEMON_LOG" >> "$DAEMON_LOG" 2>&1 || true
 }
 
 log_english_sample() {
@@ -124,6 +229,18 @@ cfg = {
     "scorecard_samples": 200,
     "qwen_eval_every_cycles": 20,
     "sample_every_cycles": 5,
+    # Periodic D10/D11/D12 verifiable curriculum (scripts/wubu_rl_curriculum.py
+    # via scripts/wubu_rl_curriculum_daemon.py).  0 disables.
+    "rl_curriculum_every_cycles": 5,
+    "rl_curriculum_seed_base": 700000,
+    "rl_curriculum_items": 96,
+    "rl_curriculum_steps": 64,
+    "rl_curriculum_lr": 0.0002,
+    "rl_curriculum_batch": 8,
+    "rl_curriculum_workers": 2,
+    "rl_curriculum_value_max": 19,
+    "rl_curriculum_blend_ratio": 0.10,
+    "rl_curriculum_max_bpc_regression": 0.15,
     "scheduler": "drr",
     "quality_filter": True,
     "dedup": True,
@@ -198,6 +315,16 @@ sc_every    = clamp_int(cfg.get("scorecard_every_cycles"), 0, 1000, 10)
 sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 200)
 qwen_every  = clamp_int(cfg.get("qwen_eval_every_cycles"), 0, 10000, 20)
 sample_every = clamp_int(cfg.get("sample_every_cycles"), 0, 10000, 5)
+rl_every    = clamp_int(cfg.get("rl_curriculum_every_cycles"), 0, 10000, 5)
+rl_seed_base = clamp_int(cfg.get("rl_curriculum_seed_base"), 1, 2000000000, 700000)
+rl_items    = clamp_int(cfg.get("rl_curriculum_items"), 16, 512, 96)
+rl_steps    = clamp_int(cfg.get("rl_curriculum_steps"), 1, 10000, 64)
+rl_lr       = clamp_float(cfg.get("rl_curriculum_lr"), 1e-6, 1.0, 0.0002)
+rl_batch    = clamp_int(cfg.get("rl_curriculum_batch"), 1, 256, 8)
+rl_workers  = clamp_int(cfg.get("rl_curriculum_workers"), 1, 64, 2)
+rl_vmax     = clamp_int(cfg.get("rl_curriculum_value_max"), 1, 32, 19)
+rl_blend    = clamp_float(cfg.get("rl_curriculum_blend_ratio"), 0.0, 1.0, 0.10)
+rl_max_bpc  = clamp_float(cfg.get("rl_curriculum_max_bpc_regression"), 0.0, 10.0, 0.15)
 scheduler   = str(cfg.get("scheduler", "drr")).lower()
 if scheduler not in ("weighted", "drr"):
     scheduler = "weighted"
@@ -273,7 +400,23 @@ for k, flag, allowed in [
 extra_flags = " ".join(extra)
 mix_json = json.dumps(mix, separators=(",", ":"))
 stream_flags_str = " ".join(stream_flags)
-print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}")
+# Dory2.0 mother-seed graft into the live checkpoint: every knob is read
+# from loop_config["dory_mother_seed"], with conservative defaults.
+dory = cfg.get("dory_mother_seed") or {}
+if not isinstance(dory, dict):
+    dory = {}
+dory_enabled   = 1 if dory.get("enabled", False) else 0
+dory_every     = clamp_int(dory.get("every_cycles"), 1, 100000, 20)
+dory_shard     = str(dory.get("shard", "") or "").replace("|", "")
+dory_rows      = clamp_int(dory.get("rows"), 1, 1000000, 64)
+dory_block     = clamp_int(dory.get("block_rows"), 1, 1000000, 32)
+dory_steps     = clamp_int(dory.get("steps"), 1, 100000, 8)
+dory_batch     = clamp_int(dory.get("batch"), 1, 512, 4)
+dory_bn2_max   = clamp_float(dory.get("bn2_max"), 0.05, 0.999, 0.85)
+dory_min_drop  = clamp_float(dory.get("min_bpc_drop"), 0.0, 100.0, 0.001)
+dory_alpha     = clamp_float(dory.get("graft_alpha"), 0.0, 1.0, 0.5)
+dory_val       = str(dory.get("val", "") or "").replace("|", "")
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{rl_every}|{rl_seed_base}|{rl_items}|{rl_steps}|{rl_lr}|{rl_batch}|{rl_workers}|{rl_vmax}|{rl_blend}|{rl_max_bpc}|{dory_enabled}|{dory_every}|{dory_shard}|{dory_rows}|{dory_block}|{dory_steps}|{dory_batch}|{dory_bn2_max}|{dory_min_drop}|{dory_alpha}|{dory_val}")
 PYEOF
 }
 
@@ -307,6 +450,23 @@ print(0)
 PYEOF
 }
 
+get_resumed_cycle() {
+  python3 - "$REPO_DIR/checkpoints/loop_state.json" << 'PYEOF'
+import json, sys, os
+path = sys.argv[1]
+try:
+    if os.path.exists(path):
+        with open(path) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("cycle") is not None:
+            print(max(0, int(data["cycle"])))
+            sys.exit(0)
+except Exception:
+    pass
+print(0)
+PYEOF
+}
+
 write_sitrep_and_protect_best() {
   local status="$1"
   local eval_out="$2"
@@ -317,11 +477,14 @@ write_sitrep_and_protect_best() {
   local replay_ratio="$7"
   local note="$8"
   local rb_delta="${9:-0.75}"
-  python3 - "$SITREP_JSON" "$LOG_MD" "$EVAL_HIST_JSONL" "$CKPT" "$BEST_CKPT" "$BEST_MANIFEST" "$REPO_DIR/scripts/wubu_ckpt_tool.py" "$status" "$cycle" "$offset" "$dataset" "$replay_ratio" "$note" "$$" "$rb_delta" << 'PYEOF' "$eval_out" "$fw_eval_out"
+  local best_eval_out="${10:-}"
+  local best_fw_eval_out="${11:-}"
+  python3 - "$SITREP_JSON" "$LOG_MD" "$EVAL_HIST_JSONL" "$CKPT" "$BEST_CKPT" "$BEST_MANIFEST" "$REPO_DIR/scripts/wubu_ckpt_tool.py" "$status" "$cycle" "$offset" "$dataset" "$replay_ratio" "$note" "$$" "$rb_delta" << 'PYEOF' "$eval_out" "$fw_eval_out" "$best_eval_out" "$best_fw_eval_out"
 import json, math, re, sys, os, shutil, subprocess, datetime
 
 (sitrep_path, log_md, eval_hist_path, ckpt_path, best_ckpt_path, best_manifest_path, ckpt_tool,
- status, cycle, offset, dataset, replay_ratio, note, pid, rb_delta, eval_out, fw_eval_out) = sys.argv[1:18]
+ status, cycle, offset, dataset, replay_ratio, note, pid, rb_delta, eval_out, fw_eval_out,
+ best_eval_out, best_fw_eval_out) = sys.argv[1:20]
 now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 rb_delta_f = float(rb_delta)
 
@@ -333,6 +496,8 @@ step     = grab(eval_out, r"step=(\d+)")
 tokens   = grab(eval_out, r"tokens=(\d+)")
 val_bpc  = grab(eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
 fw_bpc   = grab(fw_eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
+best_val_anchor = grab(best_eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
+best_fw_anchor = grab(best_fw_eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
 max_bn2  = grab(eval_out, r"max_bn2=([0-9]+\.[0-9]+)")
 tok_s    = grab(eval_out, r"([0-9]+(?:\.[0-9]+)?)\s*tok/s")
 curv     = grab(eval_out, r"Learned curvatures c_l:\s*(\[[^\]]+\])")
@@ -345,7 +510,23 @@ if os.path.exists(sitrep_path):
     except Exception:
         prev = {}
 
-best_bpc = prev.get("best_val_bpc")
+def as_float(value):
+    try:
+        f = float(value)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+# Anchor the incumbent best on a fresh measurement at startup. A persisted
+# best_val_bpc can outlive the checkpoint it described (missing wubu.best.wubu),
+# which would otherwise block every genuinely better checkpoint forever.
+if status == "starting":
+    best_bpc = as_float(best_val_anchor)
+    best_fw_bpc = as_float(best_fw_anchor)
+else:
+    best_bpc = as_float(prev.get("best_val_bpc"))
+    best_fw_bpc = as_float(prev.get("best_fineweb_val_bpc"))
+
 rollback_count = int(prev.get("rollback_count") or 0)
 rolled_back = False
 best_updated = False
@@ -357,23 +538,20 @@ if status == "healthy" and os.path.exists(ckpt_path) and os.path.exists(ckpt_too
     ckpt_healthy = (chk.returncode == 0)
 
 # W2500-1786: Auto-rollback on NaN/unhealthy checkpoint or sharp BPC spike
-vb = float(val_bpc) if val_bpc is not None else None
+vb = as_float(val_bpc)
+fb = as_float(fw_bpc)
 prev_val_bpc = prev.get("val_bpc")
 prev_fw_bpc = prev.get("fineweb_val_bpc")
 if vb is None and status == "healthy":
     # Telemetry hygiene: a healthy cycle must never log null val_bpc.
-    try:
-        vb = float(prev_val_bpc) if prev_val_bpc is not None else None
-    except (TypeError, ValueError):
-        vb = None
+    vb = as_float(prev_val_bpc)
 spike = (
     status == "healthy"
     and best_bpc is not None
     and (
         not ckpt_healthy
         or vb is None
-        or not math.isfinite(vb)
-        or (vb > float(best_bpc) + rb_delta_f)
+        or (vb > best_bpc + rb_delta_f)
     )
 )
 if spike and os.path.exists(best_ckpt_path):
@@ -384,46 +562,50 @@ if spike and os.path.exists(best_ckpt_path):
     rolled_back = True
     status = "auto_rollback"
     note = f"{note} [AUTO-ROLLBACK to best_bpc={float(best_bpc):.4f} after spike/unhealthy val_bpc={vb}]"
-elif vb is not None and math.isfinite(vb) and ckpt_healthy:
-    if best_bpc is None or vb < float(best_bpc) or not os.path.exists(best_ckpt_path):
-        if best_bpc is None or vb < float(best_bpc):
-            best_bpc = vb
-        if os.path.exists(ckpt_path):
-            # W2500-2399 & W2500-2478: Gate promotion on eval gate + checkpoint verify + slop floor
-            eval_gate_ok = True
-            if os.path.exists(ckpt_tool):
-                vr = subprocess.run([sys.executable, ckpt_tool, "verify", ckpt_path], capture_output=True, text=True, timeout=30)
-                if vr.returncode != 0:
-                    eval_gate_ok = False
-                    note = f"{note} [PROMOTION HELD: ckpt verify failed]"
-            if eval_gate_ok and max_bn2 is not None and float(max_bn2) >= 0.99:
+elif (status == "healthy" and vb is not None and ckpt_healthy
+      and os.path.exists(ckpt_path)
+      and (best_bpc is None or vb < best_bpc or not os.path.exists(best_ckpt_path))):
+    # Promotion is only allowed on a healthy cycle whose FineWeb BPC does not
+    # regress relative to the incumbent best checkpoint.
+    promote = True
+    if fb is None:
+        promote = False
+        note = f"{note} [PROMOTION HELD: fineweb BPC unavailable]"
+    elif best_fw_bpc is not None and fb > best_fw_bpc:
+        promote = False
+        note = f"{note} [PROMOTION HELD: fineweb BPC regressed {fb:.4f} > best {best_fw_bpc:.4f}]"
+    if promote:
+        # W2500-2399 & W2500-2478: Gate promotion on eval gate + checkpoint verify + slop floor
+        eval_gate_ok = True
+        if os.path.exists(ckpt_tool):
+            vr = subprocess.run([sys.executable, ckpt_tool, "verify", ckpt_path], capture_output=True, text=True, timeout=30)
+            if vr.returncode != 0:
                 eval_gate_ok = False
-                note = f"{note} [PROMOTION HELD: max_bn2={max_bn2} >= 0.99]"
-            slop_ok = eval_gate_ok
-            wubu_bin = os.path.join(os.path.dirname(os.path.dirname(ckpt_path)) or ".", "wubu_fast")
-            if slop_ok and os.path.isfile(wubu_bin) and os.access(wubu_bin, os.X_OK):
-                sr = subprocess.run([wubu_bin, "--eval", ckpt_path, "--slop-gate"], capture_output=True, text=True, timeout=30)
-                if sr.returncode == 2:
-                    slop_ok = False
-                    note = f"{note} [PROMOTION HELD: slop_gate failed]"
-            if slop_ok:
-                tmp_best = best_ckpt_path + ".tmp"
-                shutil.copy2(ckpt_path, tmp_best)
-                os.replace(tmp_best, best_ckpt_path)
-                best_updated = True
-                # W2500-2378: Seal best checkpoint with atomic SHA-256 manifest
-                if os.path.exists(ckpt_tool):
-                    subprocess.run(
-                        [sys.executable, ckpt_tool, "manifest", best_ckpt_path, "--write", best_manifest_path],
-                        capture_output=True,
-                        text=True,
-                    )
-
-best_fw_bpc = prev.get("best_fineweb_val_bpc")
-if fw_bpc is not None:
-    fb = float(fw_bpc)
-    if best_fw_bpc is None or fb < float(best_fw_bpc):
-        best_fw_bpc = fb
+                note = f"{note} [PROMOTION HELD: ckpt verify failed]"
+        if eval_gate_ok and max_bn2 is not None and float(max_bn2) >= 0.99:
+            eval_gate_ok = False
+            note = f"{note} [PROMOTION HELD: max_bn2={max_bn2} >= 0.99]"
+        slop_ok = eval_gate_ok
+        wubu_bin = os.path.join(os.path.dirname(os.path.dirname(ckpt_path)) or ".", "wubu_fast")
+        if slop_ok and os.path.isfile(wubu_bin) and os.access(wubu_bin, os.X_OK):
+            sr = subprocess.run([wubu_bin, "--eval", ckpt_path, "--slop-gate"], capture_output=True, text=True, timeout=30)
+            if sr.returncode == 2:
+                slop_ok = False
+                note = f"{note} [PROMOTION HELD: slop_gate failed]"
+        if slop_ok:
+            tmp_best = best_ckpt_path + ".tmp"
+            shutil.copy2(ckpt_path, tmp_best)
+            os.replace(tmp_best, best_ckpt_path)
+            best_updated = True
+            best_bpc = vb
+            best_fw_bpc = fb
+            # W2500-2378: Seal best checkpoint with atomic SHA-256 manifest
+            if os.path.exists(ckpt_tool):
+                subprocess.run(
+                    [sys.executable, ckpt_tool, "manifest", best_ckpt_path, "--write", best_manifest_path],
+                    capture_output=True,
+                    text=True,
+                )
 
 parquet_offsets = {}
 offsets_path = os.path.join(os.path.dirname(sitrep_path) or ".", "parquet_offsets.json")
@@ -453,7 +635,7 @@ data = {
     "tokens_seen": int(tokens) if tokens else prev.get("tokens_seen"),
     "val_bpc": vb if (vb is not None and not rolled_back) else prev.get("val_bpc"),
     "best_val_bpc": best_bpc,
-    "fineweb_val_bpc": float(fw_bpc) if fw_bpc else prev.get("fineweb_val_bpc"),
+    "fineweb_val_bpc": fb if fb is not None else prev.get("fineweb_val_bpc"),
     "best_fineweb_val_bpc": best_fw_bpc,
     "best_ckpt_protected": os.path.exists(best_ckpt_path),
     "best_manifest_sealed": os.path.exists(best_manifest_path),
@@ -495,7 +677,7 @@ if eval_out:
         "tokens_seen": data["tokens_seen"],
         "val_bpc": vb if vb is not None else prev_val_bpc,
         "best_val_bpc": best_bpc,
-        "fineweb_val_bpc": float(fw_bpc) if fw_bpc else prev_fw_bpc,
+        "fineweb_val_bpc": fb if fb is not None else prev_fw_bpc,
         "max_bn2": data["max_bn2"],
         "rolled_back": rolled_back,
     }
@@ -509,14 +691,19 @@ PYEOF
 
 ensure_fw_val
 
+cycle=$(get_resumed_cycle)
+
 if [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ]; then
   init_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
   init_fw_eval=""
   [ -s "$FW_VAL_FILE" ] && init_fw_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
-  write_sitrep_and_protect_best "starting" "$init_eval" "$init_fw_eval" "0" "$(get_offset)" "baseline" "0.50" "baseline eval recorded" "0.75"
+  init_best_eval=""
+  [ -f "$BEST_CKPT" ] && init_best_eval=$("$REPO_DIR/wubu_fast" --eval "$BEST_CKPT" --val "$VAL_FILE" 2>&1 || true)
+  init_best_fw_eval=""
+  [ -f "$BEST_CKPT" ] && [ -s "$FW_VAL_FILE" ] && init_best_fw_eval=$("$REPO_DIR/wubu_fast" --eval "$BEST_CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
+  write_sitrep_and_protect_best "starting" "$init_eval" "$init_fw_eval" "$cycle" "$(get_offset)" "baseline" "0.50" "baseline eval recorded" "0.75" "$init_best_eval" "$init_best_fw_eval"
 fi
 
-cycle=0
 lr_damp_factor="1.0"
 stream_retry_streak=0
 retry_sleep=0
@@ -535,13 +722,13 @@ while true; do
     sleep 60
     continue
   fi
-  if pgrep -x wubu_fast >/dev/null 2>&1; then
+  if wubu_fast_running_in_repo; then
     write_sitrep_and_protect_best "yielding_to_manual_run" "" "" "$cycle" "$(get_offset)" "none" "0.50" "manual wubu_fast active" "0.75"
     sleep 30
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS RL_CURR_EVERY RL_CURR_SEED_BASE RL_CURR_ITEMS RL_CURR_STEPS RL_CURR_LR RL_CURR_BATCH RL_CURR_WORKERS RL_CURR_VALUE_MAX RL_CURR_BLEND_RATIO RL_CURR_MAX_BPC DORY_GRAFT DORY_GRAFT_EVERY DORY_GRAFT_SHARD DORY_GRAFT_ROWS DORY_GRAFT_BLOCK_ROWS DORY_GRAFT_STEPS DORY_GRAFT_BATCH DORY_GRAFT_BN2_MAX DORY_GRAFT_MIN_BPC_DROP DORY_GRAFT_ALPHA DORY_GRAFT_VAL <<< "$(read_cfg "$cycle")"
   EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
   DOREMI_ARG=""
@@ -561,6 +748,19 @@ while true; do
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
     write_sitrep_and_protect_best "healthy" "$eval_out" "$fw_eval_out" "$cycle" "$next_offset" "$DS_NAME" "$REPLAY_RATIO" "replay-mixed parquet chunk complete" "$RB_DELTA"
+
+    # Periodic gated Dory2.0 mother-seed graft into the live checkpoint. The
+    # driver works on a disposable copy and promotes it only when a held-out
+    # BPC win over a matched-budget control clears DORY_GRAFT_MIN_BPC_DROP.
+    if [ "$DORY_GRAFT" -eq 1 ] && [ "$DORY_GRAFT_EVERY" -gt 0 ] && [ $((cycle % DORY_GRAFT_EVERY)) -eq 0 ]; then
+      run_dory_mother_seed_graft "$cycle" || true
+    fi
+    # Periodic D10/D11/D12 verifiable curriculum (evaluation-disjoint, BPC-guarded).
+    if [ "$RL_CURR_EVERY" -gt 0 ] && [ $((cycle % RL_CURR_EVERY)) -eq 0 ]; then
+      run_periodic_rl_curriculum "$cycle" "$RL_CURR_SEED_BASE" "$RL_CURR_ITEMS" \
+        "$RL_CURR_STEPS" "$RL_CURR_LR" "$RL_CURR_BATCH" "$RL_CURR_WORKERS" \
+        "$RL_CURR_VALUE_MAX" "$RL_CURR_BLEND_RATIO" "$RL_CURR_MAX_BPC" || true
+    fi
 
     # If auto-rollback triggered, damp LR by 0.7x for safety. A healthy chunk
     # slowly restores the damping so a transient rollback never freezes training.

@@ -92,6 +92,8 @@ typedef struct {
 
     uint64_t reloaded_params;
     bool     reload_exact;
+    bool     warm_started;         /* control + student both loaded from warm start */
+    bool     rolled_back;          /* BPC gate rejected the graft; no save was kept */
     bool     interior_ok;
     bool     bpc_drop_ok;
     int      status;
@@ -109,18 +111,24 @@ int wubu_mother_seed_graft_stream(WuBuModel *model,
                                   WuBuMotherSeedLiveReport *report);
 
 /* Geodesic graft of externally supplied ball rows: each destination row is
- * exp_0((1 - alpha) * log_0(s) + alpha * log_0(t)) and clamped inside
- * max_norm_ratio. Destination width is model.cfg.d_model; a wider source is
- * truncated to its leading tangent coordinates. */
+ * the true curvature-c geodesic interpolant exp_s(alpha * log_s(t)) =
+ * s (+) (alpha (x) ((-s) (+) t)) (Mobius addition + gyrovector scaling),
+ * so d(s, gamma(alpha)) = alpha * d(s, t) and the midpoint is equidistant.
+ * Source width `dim` is isometrically lifted into model.cfg.d_model (leading
+ * coordinates kept, rest zero-padded) and the result is clamped inside
+ * max_norm_ratio. */
 int wubu_mother_seed_graft_ball_rows(WuBuModel *model,
                                      const float *ball_rows, size_t n_rows,
                                      uint32_t dim, uint64_t row_offset,
                                      const WuBuMotherSeedLiveCfg *cfg,
                                      double *out_max_bn2);
 
-/* End-to-end driver: init control + student, stream-graft the shard, graft
- * pool ball rows when supplied, train both with a matched budget, measure the
- * held-out BPC drop, verify interior closure and exact reload, then save. */
+/* End-to-end driver: init control + student (or, with warm_start_path, load
+ * both from the same existing checkpoint), stream-graft the shard, graft pool
+ * ball rows when supplied, train both with a matched budget, measure the
+ * held-out BPC drop, verify interior closure and exact reload, then save.
+ * save_path is only written after every gate passes; a rejected graft leaves
+ * the existing checkpoint untouched and sets rolled_back. */
 int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
                               WuBuMotherSeedLiveReport *report);
 

@@ -24,6 +24,7 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7985,6 +7986,9 @@ typedef struct {
     double              last_kl;
     double              last_infonce;
     double              last_total;
+    /* Hive workers call wubu_seq_distill_grad on the same model concurrently.
+     * The alignment projection and the last-loss telemetry are shared state. */
+    pthread_mutex_t     mu;
 } WuBuDistillState;
 
 static uint64_t distill_splitmix64(uint64_t *state)
@@ -8033,6 +8037,7 @@ int wubu_model_distill_attach(WuBuModel *m, const WuBuModel *teacher,
     const size_t Dt = (size_t)teacher->cfg.d_model;
     ds->proj = (float *)calloc(Ds * Dt, sizeof(float));
     if (!ds->proj) { free(ds); return -1; }
+    if (pthread_mutex_init(&ds->mu, NULL) != 0) { free(ds->proj); free(ds); return -1; }
 
     uint64_t rng = UINT64_C(0x5755425544495354) ^ (uint64_t)(Ds * 1315423911u + Dt * 2654435761u);
     double scale = 1.0 / sqrt((double)Dt);
@@ -8059,6 +8064,7 @@ void wubu_model_distill_detach(WuBuModel *m)
 {
     if (!m || !m->distill) return;
     WuBuDistillState *ds = (WuBuDistillState *)m->distill;
+    pthread_mutex_destroy(&ds->mu);
     free(ds->proj);
     free(ds);
     m->distill = NULL;
@@ -8066,11 +8072,39 @@ void wubu_model_distill_detach(WuBuModel *m)
 
 double wubu_model_distill_last_loss(const WuBuModel *m, double *out_kl, double *out_infonce)
 {
-    const WuBuDistillState *ds = (m && m->distill) ? (const WuBuDistillState *)m->distill : NULL;
-    double total = ds ? ds->last_total : 0.0;
-    if (out_kl) *out_kl = ds ? ds->last_kl : 0.0;
-    if (out_infonce) *out_infonce = ds ? ds->last_infonce : 0.0;
+    const WuBuDistillState *cds = (m && m->distill) ? (const WuBuDistillState *)m->distill : NULL;
+    double total = 0.0, kl = 0.0, infonce = 0.0;
+    if (cds) {
+        WuBuDistillState *ds = (WuBuDistillState *)cds;
+        pthread_mutex_lock(&ds->mu);
+        total = ds->last_total;
+        kl = ds->last_kl;
+        infonce = ds->last_infonce;
+        pthread_mutex_unlock(&ds->mu);
+    }
+    if (out_kl) *out_kl = kl;
+    if (out_infonce) *out_infonce = infonce;
     return total;
+}
+
+size_t wubu_model_distill_proj_elems(const WuBuModel *m)
+{
+    const WuBuDistillState *ds = (m && m->distill) ? (const WuBuDistillState *)m->distill : NULL;
+    if (!ds || !ds->teacher) return 0u;
+    return (size_t)m->cfg.d_model * (size_t)ds->teacher->cfg.d_model;
+}
+
+int wubu_model_distill_proj_read(const WuBuModel *m, float *out, size_t out_len)
+{
+    const WuBuDistillState *cds = (m && m->distill) ? (const WuBuDistillState *)m->distill : NULL;
+    if (!cds || !cds->teacher || !out) return -1;
+    const size_t n = (size_t)m->cfg.d_model * (size_t)cds->teacher->cfg.d_model;
+    if (out_len < n) return -1;
+    WuBuDistillState *ds = (WuBuDistillState *)cds;
+    pthread_mutex_lock(&ds->mu);
+    memcpy(out, ds->proj, n * sizeof(float));
+    pthread_mutex_unlock(&ds->mu);
+    return 0;
 }
 
 /* Forward-only pass that also returns every position's logits and the final
@@ -8222,6 +8256,7 @@ double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t s
 
     /* ---- Hyperbolic InfoNCE over hidden states (learned alignment) ---- */
     if (cfg->infonce > 0.0) {
+        const size_t proj_n = D * Dt;
         double *us = (double *)calloc(T * D, sizeof(double));
         double *up = (double *)calloc(T * D, sizeof(double));
         double *sb = (double *)calloc(T * D, sizeof(double));
@@ -8231,9 +8266,18 @@ double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t s
         size_t n_neg = cfg->infonce_neg;
         if (n_neg + 1u > T) n_neg = (T > 1u) ? (T - 1u) : 0u;
         double *nball = (double *)calloc(T * (n_neg ? n_neg : 1u) * D, sizeof(double));
-        if (!us || !up || !sb || !pb || !gsb || !gpb || !nball) {
+        /* Hive workers share one distillation state, so the alignment
+         * projection is snapshotted once per call and updates are committed
+         * atomically after the call instead of being written in place. */
+        float  *proj_snap  = (float *)malloc(proj_n * sizeof(float));
+        double *proj_delta = (double *)calloc(proj_n, sizeof(double));
+        if (!us || !up || !sb || !pb || !gsb || !gpb || !nball || !proj_snap || !proj_delta) {
             free(us); free(up); free(sb); free(pb); free(gsb); free(gpb); free(nball);
+            free(proj_snap); free(proj_delta);
         } else {
+            pthread_mutex_lock(&ds->mu);
+            memcpy(proj_snap, ds->proj, proj_n * sizeof(float));
+            pthread_mutex_unlock(&ds->mu);
             double hscale = 1.0 / sqrt((double)D);
             for (size_t t = 0; t < T; t++) {
                 const float *h = hs + t * D;
@@ -8241,7 +8285,7 @@ double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t s
                 /* projection: up[t] = P * ht[t] */
                 for (size_t i = 0; i < D; i++) {
                     double acc = 0.0;
-                    const float *prow = ds->proj + i * Dt;
+                    const float *prow = proj_snap + i * Dt;
                     const float *hrow = ht + t * Dt;
                     for (size_t j = 0; j < Dt; j++) acc += (double)prow[j] * (double)hrow[j];
                     up[t * D + i] = acc;
@@ -8283,19 +8327,25 @@ double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t s
                         clip = sqrt(clip);
                         double pscale = (clip > 4.0) ? (4.0 / clip) : 1.0;
                         for (size_t i = 0; i < D; i++) {
-                            float *prow = ds->proj + i * Dt;
                             double gi = cfg->proj_lr * pscale * cfg->infonce * v2[i];
                             const float *hrow = ht + t * Dt;
+                            double *pdelta = proj_delta + i * Dt;
                             for (size_t j = 0; j < Dt; j++) {
-                                prow[j] = (float)((double)prow[j] - gi * (double)hrow[j]);
+                                pdelta[j] += gi * (double)hrow[j];
                             }
                         }
                         if (v1 != gu_s) free(v1);
                         if (v2 != gu_p) free(v2);
                     }
+                    pthread_mutex_lock(&ds->mu);
+                    for (size_t i = 0; i < proj_n; i++) {
+                        ds->proj[i] = (float)((double)ds->proj[i] - proj_delta[i]);
+                    }
+                    pthread_mutex_unlock(&ds->mu);
                 }
             }
             free(us); free(up); free(sb); free(pb); free(gsb); free(gpb); free(nball);
+            free(proj_snap); free(proj_delta);
         }
     }
 
@@ -8304,12 +8354,15 @@ double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t s
                                             NULL, NULL, NULL, true, true,
                                             mtp_weight_override, false,
                                             NULL, NULL, glogit, ghid, (float)(1.0 - cfg->alpha));
+    const double total_loss = loss + kl_loss + infonce_loss;
+    pthread_mutex_lock(&ds->mu);
     ds->last_kl = kl_loss;
     ds->last_infonce = infonce_loss;
-    ds->last_total = loss + kl_loss + infonce_loss;
+    ds->last_total = total_loss;
+    pthread_mutex_unlock(&ds->mu);
 
     free(zs); free(zt); free(hs); free(ht); free(glogit); free(ghid);
-    return ds->last_total;
+    return total_loss;
 }
 
 /* Distil one sequence against caller-supplied teacher logits [seq_len x vocab].
@@ -16552,7 +16605,9 @@ static bool wubu_selftest_wave16_oracle(const WuBuConfig *cfg)
         if (wubu_logit_argmax(row, n) != wubu_logit_argmax_scalar(row, n)) ok = false;
     }
 
-    uint8_t src[512], dst[512], ref[512];
+    enum { ORACLE_SCRATCH_BYTES = 512 };
+    uint8_t src[ORACLE_SCRATCH_BYTES], dst[ORACLE_SCRATCH_BYTES],
+            ref[ORACLE_SCRATCH_BYTES];
     for (size_t i = 0u; i < sizeof(src); i++) src[i] = (uint8_t)(i * 37u + 11u);
     memset(dst, 0, sizeof(dst));
     memcpy(ref, src, sizeof(src));

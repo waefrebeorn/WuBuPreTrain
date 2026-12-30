@@ -356,6 +356,10 @@ void   wubu_model_distill_detach(WuBuModel *m);
 bool   wubu_model_distill_active(const WuBuModel *m);
 double wubu_model_distill_last_loss(const WuBuModel *m, double *out_kl,
                                     double *out_infonce);
+/* Snapshot of the learned tangent alignment projection [d_student x d_teacher].
+ * These are diagnostic accessors; both are safe to call while hive workers run. */
+size_t wubu_model_distill_proj_elems(const WuBuModel *m);
+int    wubu_model_distill_proj_read(const WuBuModel *m, float *out, size_t out_len);
 
 typedef struct {
     int    steps;

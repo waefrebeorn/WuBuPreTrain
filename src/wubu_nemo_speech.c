@@ -429,32 +429,80 @@ static void speech_fft(double *re, double *im, uint32_t n)
     }
 }
 
-static void speech_dct_forward(const WuBuSpeechStream *stream,
-                               const double *input, double *output)
+/* Fast orthonormal DCT-II via Makhoul's reduction to a 2N-point radix-2 FFT.
+ * A naive N*N cosine table costs O(N^2) time and O(N^2) bytes per stream
+ * (32 MB at the maximum supported frame_len), and makes the real-time factor
+ * grow linearly with frame_len. The FFT path is O(N log N) time and O(N)
+ * memory while producing the same coefficients to floating-point precision. */
+static void speech_dct_core(WuBuSpeechStream *stream, const double *input,
+                            double *output)
 {
     uint32_t n = stream->cfg.frame_len;
-    for (uint32_t m = 0u; m < n; m++) {
-        const double *row = stream->cos_table + (size_t)m * (size_t)n;
-        double sum = 0.0;
-        for (uint32_t i = 0u; i < n; i++) {
-            sum += input[i] * row[i];
-        }
-        output[m] = stream->alpha[m] * sum;
+    uint32_t two_n = 2u * n;
+    double *re = stream->fft_re;
+    double *im = stream->fft_im;
+    for (uint32_t i = 0u; i < n; i++) {
+        re[i] = input[i];
+        im[i] = 0.0;
+        re[n + i] = input[n - 1u - i];
+        im[n + i] = 0.0;
+    }
+    speech_fft(re, im, two_n);
+    for (uint32_t k = 0u; k < n; k++) {
+        double cos_t = stream->dct_cos[k];
+        double sin_t = stream->dct_sin[k];
+        output[k] = 0.5 * (re[k] * cos_t + im[k] * sin_t);
     }
 }
 
-static void speech_dct_inverse(const WuBuSpeechStream *stream,
+static void speech_dct_forward(WuBuSpeechStream *stream,
                                const double *input, double *output)
 {
     uint32_t n = stream->cfg.frame_len;
-    for (uint32_t i = 0u; i < n; i++) output[i] = 0.0;
-    for (uint32_t m = 0u; m < n; m++) {
-        const double *row = stream->cos_table + (size_t)m * (size_t)n;
-        double weight = stream->alpha[m] * input[m];
-        for (uint32_t i = 0u; i < n; i++) {
-            output[i] += weight * row[i];
-        }
+    speech_dct_core(stream, input, output);
+    for (uint32_t k = 0u; k < n; k++) output[k] *= stream->alpha[k];
+}
+
+static void speech_dct_inverse(WuBuSpeechStream *stream,
+                               const double *input, double *output)
+{
+    uint32_t n = stream->cfg.frame_len;
+    uint32_t two_n = 2u * n;
+    double *re = stream->fft_re;
+    double *im = stream->fft_im;
+    for (uint32_t k = 0u; k < n; k++) {
+        double a = stream->alpha[k] * input[k];
+        re[k] = a * stream->dct_cos[k];
+        im[k] = -a * stream->dct_sin[k];
     }
+    for (uint32_t k = n; k < two_n; k++) {
+        re[k] = 0.0;
+        im[k] = 0.0;
+    }
+    speech_fft(re, im, two_n);
+    for (uint32_t i = 0u; i < n; i++) output[i] = re[i];
+}
+
+int wubu_speech_dct_forward(WuBuSpeechStream *stream,
+                            const double *input, double *output)
+{
+    if (!stream || !stream->ready || !input || !output)
+        return WUBU_SPEECH_EINVAL;
+    if (!speech_all_finite(input, stream->cfg.frame_len))
+        return WUBU_SPEECH_ENAN;
+    speech_dct_forward(stream, input, output);
+    return WUBU_SPEECH_OK;
+}
+
+int wubu_speech_dct_inverse(WuBuSpeechStream *stream,
+                            const double *input, double *output)
+{
+    if (!stream || !stream->ready || !input || !output)
+        return WUBU_SPEECH_EINVAL;
+    if (!speech_all_finite(input, stream->cfg.frame_len))
+        return WUBU_SPEECH_ENAN;
+    speech_dct_inverse(stream, input, output);
+    return WUBU_SPEECH_OK;
 }
 
 static double speech_mel_from_hz(const WuBuSpeechCfg *cfg, double hz)
@@ -521,7 +569,8 @@ static void speech_stream_release(WuBuSpeechStream *stream)
     free(stream->window_synthesis);
     free(stream->window_hann);
     free(stream->alpha);
-    free(stream->cos_table);
+    free(stream->dct_cos);
+    free(stream->dct_sin);
     free(stream->mel_filter);
     free(stream->input);
     free(stream->ola);
@@ -575,15 +624,16 @@ int wubu_speech_stream_init(WuBuSpeechStream *stream,
     stream->window_synthesis = speech_alloc(frame_len);
     stream->window_hann = speech_alloc(frame_len);
     stream->alpha = speech_alloc(frame_len);
-    stream->cos_table = speech_alloc(frame_len * frame_len);
+    stream->dct_cos = speech_alloc(frame_len);
+    stream->dct_sin = speech_alloc(frame_len);
     stream->mel_filter = speech_alloc((size_t)cfg->mel_bins * bins);
     stream->input = speech_alloc(frame_len);
     stream->ola = speech_alloc(frame_len);
     stream->frame_scratch = speech_alloc(frame_len);
     stream->dct_scratch = speech_alloc(frame_len);
     stream->dct_work = speech_alloc(frame_len);
-    stream->fft_re = speech_alloc(frame_len);
-    stream->fft_im = speech_alloc(frame_len);
+    stream->fft_re = speech_alloc(2u * frame_len);
+    stream->fft_im = speech_alloc(2u * frame_len);
     stream->power = speech_alloc(bins);
     stream->log_mel = speech_alloc(cfg->mel_bins);
     stream->tangent = speech_alloc(frame_len);
@@ -592,9 +642,9 @@ int wubu_speech_stream_init(WuBuSpeechStream *stream,
     stream->shell_ball = speech_alloc(frame_len);
 
     if (!stream->window_analysis || !stream->window_synthesis ||
-        !stream->window_hann || !stream->alpha || !stream->cos_table ||
-        !stream->mel_filter || !stream->input || !stream->ola ||
-        !stream->frame_scratch || !stream->dct_scratch ||
+        !stream->window_hann || !stream->alpha || !stream->dct_cos ||
+        !stream->dct_sin || !stream->mel_filter || !stream->input ||
+        !stream->ola || !stream->frame_scratch || !stream->dct_scratch ||
         !stream->dct_work || !stream->fft_re || !stream->fft_im ||
         !stream->power || !stream->log_mel || !stream->tangent ||
         !stream->ball || !stream->shell_tangent || !stream->shell_ball) {
@@ -611,11 +661,9 @@ int wubu_speech_stream_init(WuBuSpeechStream *stream,
         stream->window_synthesis[n] = stream->window_analysis[n];
         stream->alpha[n] = (n == 0u) ? sqrt(1.0 / (double)frame_len)
                                      : sqrt(2.0 / (double)frame_len);
-        double *row = stream->cos_table + (size_t)n * frame_len;
-        for (uint32_t i = 0u; i < cfg->frame_len; i++) {
-            row[i] = cos(pi * (double)n * ((double)i + 0.5) /
-                         (double)frame_len);
-        }
+        double dct_phase = pi * (double)n / (2.0 * (double)frame_len);
+        stream->dct_cos[n] = cos(dct_phase);
+        stream->dct_sin[n] = sin(dct_phase);
     }
     speech_build_mel_filter(stream);
 

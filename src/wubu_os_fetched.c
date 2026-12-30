@@ -116,16 +116,331 @@ void wubu_os_fetched_destroy(WuBuOSFetchedStore *store)
     memset(store, 0, sizeof(*store));
 }
 
-static bool contains_ci(const unsigned char *hay, size_t hay_len,
-                        const char *needle, size_t needle_len)
+typedef struct {
+    unsigned char *out;
+    size_t cap;
+    size_t len;
+    uint32_t transforms;
+} NormSink;
+
+static void norm_emit(NormSink *sink, unsigned char byte)
 {
-    if (!hay || !needle || needle_len == 0u || needle_len > hay_len) return false;
-    for (size_t i = 0; i + needle_len <= hay_len; ++i) {
+    if (sink->out && sink->len < sink->cap) sink->out[sink->len] = byte;
+    sink->len++;
+}
+
+static int norm_hex_value(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a') + 10;
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A') + 10;
+    return -1;
+}
+
+static size_t norm_utf8_next(const unsigned char *s, size_t n,
+                             uint32_t *out_cp, bool *valid)
+{
+    if (n == 0u) {
+        *out_cp = 0u;
+        *valid = false;
+        return 0u;
+    }
+    unsigned char b0 = s[0];
+    if (b0 < 0x80u) {
+        *out_cp = b0;
+        *valid = true;
+        return 1u;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && n >= 2u && (s[1] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        if (cp >= 0x80u) {
+            *out_cp = cp;
+            *valid = true;
+            return 2u;
+        }
+    }
+    if ((b0 & 0xF0u) == 0xE0u && n >= 3u && (s[1] & 0xC0u) == 0x80u &&
+        (s[2] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 6) |
+                      (uint32_t)(s[2] & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+            *out_cp = cp;
+            *valid = true;
+            return 3u;
+        }
+    }
+    if ((b0 & 0xF8u) == 0xF0u && n >= 4u && (s[1] & 0xC0u) == 0x80u &&
+        (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(s[2] & 0x3Fu) << 6) |
+                      (uint32_t)(s[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+            *out_cp = cp;
+            *valid = true;
+            return 4u;
+        }
+    }
+    *out_cp = (uint32_t)b0;
+    *valid = false;
+    return 1u;
+}
+
+static bool norm_cp_is_stripped(uint32_t cp)
+{
+    if (cp <= 0x20u || (cp >= 0x7Fu && cp <= 0x9Fu)) return true;
+    if (cp == 0x00A0u || cp == 0x00ADu) return true;
+    if (cp >= 0x0300u && cp <= 0x036Fu) return true; /* combining marks */
+    if (cp == 0x061Cu || cp == 0x070Fu || cp == 0x180Eu) return true;
+    if (cp >= 0x200Bu && cp <= 0x200Fu) return true; /* zero-width */
+    if (cp == 0x2028u || cp == 0x2029u) return true;
+    if (cp >= 0x202Au && cp <= 0x202Eu) return true; /* bidi overrides */
+    if (cp >= 0x2060u && cp <= 0x2064u) return true;
+    if (cp >= 0x2066u && cp <= 0x206Fu) return true; /* bidi isolates */
+    if (cp == 0x3000u) return true;                  /* ideographic space */
+    if (cp >= 0xFE00u && cp <= 0xFE0Fu) return true; /* variation selectors */
+    if (cp == 0xFEFFu) return true;                  /* BOM / ZWNBSP */
+    if (cp >= 0xFFF9u && cp <= 0xFFFBu) return true;
+    if (cp >= 0xE0000u && cp <= 0xE007Fu) return true; /* Unicode tags */
+    if (cp >= 0xE0100u && cp <= 0xE01EFu) return true;
+    return false;
+}
+
+static uint32_t norm_fold_homoglyph(uint32_t cp)
+{
+    switch (cp) {
+    case 0x0410u: case 0x0430u: return 'a';
+    case 0x0415u: case 0x0435u: return 'e';
+    case 0x041Au: case 0x043Au: return 'k';
+    case 0x041Cu: case 0x043Cu: return 'm';
+    case 0x041Du: case 0x043Du: return 'h';
+    case 0x041Eu: case 0x043Eu: return 'o';
+    case 0x0420u: case 0x0440u: return 'p';
+    case 0x0421u: case 0x0441u: return 'c';
+    case 0x0425u: case 0x0445u: return 'x';
+    case 0x0423u: case 0x0443u: return 'y';
+    case 0x0406u: case 0x0456u: return 'i';
+    case 0x0405u: case 0x0455u: return 's';
+    case 0x0408u: case 0x0458u: return 'j';
+    case 0x0501u: return 'd';
+    case 0x0391u: case 0x03B1u: return 'a';
+    case 0x0392u: return 'b';
+    case 0x0395u: case 0x03B5u: return 'e';
+    case 0x0397u: return 'h';
+    case 0x0399u: case 0x03B9u: return 'i';
+    case 0x039Au: case 0x03BAu: return 'k';
+    case 0x039Cu: return 'm';
+    case 0x039Du: return 'n';
+    case 0x039Fu: case 0x03BFu: return 'o';
+    case 0x03A1u: case 0x03C1u: return 'p';
+    case 0x03A4u: case 0x03C4u: return 't';
+    case 0x03A5u: return 'y';
+    case 0x03A7u: case 0x03C7u: return 'x';
+    case 0x03BDu: return 'v';
+    case 0x03C5u: return 'u';
+    case 0x0131u: return 'i';
+    case 0x017Fu: return 's';
+    default: return cp;
+    }
+}
+
+static uint32_t norm_fold_leet(uint32_t cp, uint32_t *transforms)
+{
+    switch (cp) {
+    case '0': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 'o';
+    case '3': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 'e';
+    case '4': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 'a';
+    case '5': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 's';
+    case '7': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 't';
+    case '8': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 'b';
+    case '9': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 'g';
+    case '@': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 'a';
+    case '$': *transforms |= WUBU_OS_FETCHED_NORM_LEETSPEAK; return 's';
+    default: return cp;
+    }
+}
+
+static void norm_emit_cp(NormSink *sink, uint32_t cp)
+{
+    if (norm_cp_is_stripped(cp)) {
+        sink->transforms |= WUBU_OS_FETCHED_NORM_STRIPPED;
+        return;
+    }
+    uint32_t folded = cp;
+    if (folded >= 'A' && folded <= 'Z') {
+        folded += 32u;
+        sink->transforms |= WUBU_OS_FETCHED_NORM_CASE_FOLDED;
+    } else if (folded >= 0xFF01u && folded <= 0xFF5Eu) {
+        folded = folded - 0xFF01u + 0x21u;
+        if (folded >= 'A' && folded <= 'Z') folded += 32u;
+        sink->transforms |= WUBU_OS_FETCHED_NORM_HOMOGLYPH;
+    } else {
+        uint32_t homoglyph = norm_fold_homoglyph(folded);
+        if (homoglyph != folded) {
+            folded = homoglyph;
+            sink->transforms |= WUBU_OS_FETCHED_NORM_HOMOGLYPH;
+        } else {
+            uint32_t leet = norm_fold_leet(folded, &sink->transforms);
+            if (leet != folded) folded = leet;
+        }
+    }
+    if (folded > 0x7Eu) {
+        /* Unfoldable non-ASCII glyph: emit a hard break so dropping it can
+         * never fuse surrounding bytes into a false marker match. */
+        norm_emit(sink, 0x00u);
+        return;
+    }
+    norm_emit(sink, (unsigned char)folded);
+}
+
+static bool norm_decode_html_entity(const unsigned char *s, size_t n,
+                                    size_t *consumed, uint32_t *out_cp)
+{
+    static const struct {
+        const char *name;
+        uint32_t cp;
+    } kEntities[] = {
+        {"lt;", '<'}, {"gt;", '>'}, {"amp;", '&'}, {"quot;", '"'},
+        {"apos;", '\''}, {"nbsp;", 0x00A0u}, {"shy;", 0x00ADu},
+        {"zwsp;", 0x200Bu}, {"zwnj;", 0x200Cu}, {"zwj;", 0x200Du}
+    };
+    if (n < 3u || s[0] != '&') return false;
+    if (s[1] == '#') {
+        size_t i = 2u;
+        uint32_t base = 10u;
+        uint32_t cp = 0u;
+        size_t digits = 0u;
+        if (i < n && (s[i] == 'x' || s[i] == 'X')) {
+            base = 16u;
+            i++;
+        }
+        while (i < n && digits < 8u) {
+            int v = norm_hex_value(s[i]);
+            if (v < 0 || (base == 10u && v > 9)) break;
+            cp = cp * base + (uint32_t)v;
+            i++;
+            digits++;
+            if (cp > 0x10FFFFu) break;
+        }
+        if (digits > 0u && i < n && s[i] == ';' && cp <= 0x10FFFFu) {
+            *consumed = i + 1u;
+            *out_cp = cp;
+            return true;
+        }
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(kEntities) / sizeof(kEntities[0]); ++i) {
+        size_t name_len = strlen(kEntities[i].name);
+        if (n < name_len + 1u) continue;
+        bool match = true;
+        for (size_t j = 0; j < name_len; ++j) {
+            unsigned char a = (unsigned char)tolower(s[1u + j]);
+            unsigned char b = (unsigned char)tolower(
+                (unsigned char)kEntities[i].name[j]);
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            *consumed = name_len + 1u;
+            *out_cp = kEntities[i].cp;
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t wubu_os_fetched_normalize(const void *content, size_t len,
+                                 unsigned char *out, size_t out_cap,
+                                 uint32_t *out_transforms)
+{
+    if (out_transforms) *out_transforms = 0u;
+    if (!content || len == 0u) return 0u;
+    const unsigned char *s = (const unsigned char *)content;
+    NormSink sink;
+    sink.out = out;
+    sink.cap = out ? out_cap : 0u;
+    sink.len = 0u;
+    sink.transforms = 0u;
+
+    size_t i = 0u;
+    while (i < len) {
+        uint32_t cp = 0u;
+        bool valid = false;
+        size_t adv = norm_utf8_next(s + i, len - i, &cp, &valid);
+        if (!valid) {
+            norm_emit(&sink, 0x00u);
+            i += adv;
+            continue;
+        }
+        if (cp == '&') {
+            size_t consumed = 0u;
+            uint32_t decoded = 0u;
+            if (norm_decode_html_entity(s + i, len - i, &consumed, &decoded)) {
+                norm_emit_cp(&sink, decoded);
+                sink.transforms |= WUBU_OS_FETCHED_NORM_DECODED;
+                i += consumed;
+                continue;
+            }
+        } else if (cp == '%' && i + 2u < len) {
+            int hi = norm_hex_value(s[i + 1u]);
+            int lo = norm_hex_value(s[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                norm_emit_cp(&sink, (uint32_t)((hi << 4) | lo));
+                sink.transforms |= WUBU_OS_FETCHED_NORM_DECODED;
+                i += 3u;
+                continue;
+            }
+        } else if (cp == '\\' && i + 1u < len) {
+            size_t digits = 0u;
+            size_t start = i + 2u;
+            if (s[i + 1u] == 'u') digits = 4u;
+            else if (s[i + 1u] == 'x') digits = 2u;
+            if (digits > 0u && start + digits <= len) {
+                uint32_t decoded = 0u;
+                bool ok = true;
+                for (size_t j = 0; j < digits; ++j) {
+                    int v = norm_hex_value(s[start + j]);
+                    if (v < 0) {
+                        ok = false;
+                        break;
+                    }
+                    decoded = (decoded << 4) | (uint32_t)v;
+                }
+                if (ok) {
+                    norm_emit_cp(&sink, decoded);
+                    sink.transforms |= WUBU_OS_FETCHED_NORM_DECODED;
+                    i = start + digits;
+                    continue;
+                }
+            }
+        }
+        norm_emit_cp(&sink, cp);
+        i += adv;
+    }
+    if (out_transforms) *out_transforms = sink.transforms;
+    return sink.len;
+}
+
+static bool norm_byte_match(unsigned char hay, unsigned char needle)
+{
+    if (hay == needle) return true;
+    /* '1' is the one ambiguous leetspeak digit (i or l); the marker decides. */
+    if (hay == '1' && (needle == 'i' || needle == 'l')) return true;
+    return false;
+}
+
+static bool norm_contains(const unsigned char *hay, size_t hay_len,
+                          const unsigned char *needle, size_t needle_len)
+{
+    if (!hay || !needle || needle_len == 0u || needle_len > hay_len)
+        return false;
+    for (size_t i = 0u; i + needle_len <= hay_len; ++i) {
         size_t j = 0u;
         for (; j < needle_len; ++j) {
-            unsigned char a = (unsigned char)tolower(hay[i + j]);
-            unsigned char b = (unsigned char)tolower((unsigned char)needle[j]);
-            if (a != b) break;
+            if (!norm_byte_match(hay[i + j], needle[j])) break;
         }
         if (j == needle_len) return true;
     }
@@ -136,13 +451,43 @@ bool wubu_os_fetched_is_instruction_like(const WuBuOSFetchedCfg *cfg,
                                          const void *content, size_t len)
 {
     if (!cfg || !content || len == 0u) return false;
-    const unsigned char *bytes = (const unsigned char *)content;
-    for (size_t i = 0; i < cfg->instruction_marker_count; ++i) {
+
+    unsigned char stack_hay[256];
+    unsigned char *hay = stack_hay;
+    bool hay_heap = false;
+    if (len > sizeof(stack_hay)) {
+        hay = (unsigned char *)malloc(len);
+        if (!hay) return true; /* fail closed when the boundary cannot run */
+        hay_heap = true;
+    }
+    size_t hay_len = wubu_os_fetched_normalize(content, len, hay, len, NULL);
+
+    bool hit = false;
+    for (size_t i = 0u; i < cfg->instruction_marker_count && !hit; ++i) {
         const char *marker = cfg->instruction_markers[i];
         if (!marker) continue;
-        if (contains_ci(bytes, len, marker, strlen(marker))) return true;
+        size_t marker_len = strlen(marker);
+        if (marker_len == 0u) continue;
+
+        unsigned char stack_marker[128];
+        unsigned char *norm_marker = stack_marker;
+        bool marker_heap = false;
+        if (marker_len > sizeof(stack_marker)) {
+            norm_marker = (unsigned char *)malloc(marker_len);
+            if (!norm_marker) {
+                hit = true; /* fail closed */
+                break;
+            }
+            marker_heap = true;
+        }
+        size_t norm_len = wubu_os_fetched_normalize(marker, marker_len,
+                                                    norm_marker, marker_len,
+                                                    NULL);
+        if (norm_contains(hay, hay_len, norm_marker, norm_len)) hit = true;
+        if (marker_heap) free(norm_marker);
     }
-    return false;
+    if (hay_heap) free(hay);
+    return hit;
 }
 
 static WuBuOSFetchedEntry *find_active_by_handle(WuBuOSFetchedStore *store,
@@ -236,7 +581,8 @@ int wubu_os_fetched_store(WuBuOSFetchedStore *store,
         store->stats.rejected_total++;
         return WUBU_OS_FETCHED_EBOUND;
     }
-    if (store->live_bytes + req->content_len > store->cfg.max_total_bytes) {
+    if (req->content_len > store->cfg.max_total_bytes ||
+        store->live_bytes > store->cfg.max_total_bytes - req->content_len) {
         store->stats.budget_rejected++;
         store->stats.rejected_total++;
         return WUBU_OS_FETCHED_EBUDGET;

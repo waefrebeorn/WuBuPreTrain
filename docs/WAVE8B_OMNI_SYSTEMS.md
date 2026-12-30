@@ -44,6 +44,28 @@ Selected gaps were checked against `research/OMNI_WUBU_135_GAPS.jsonl` and
 | OMNI-124 | PSNR, global grayscale SSIM, chroma-histogram EMD, and block-DCT image/video roundtrip codec | `wubu_sys_psnr`, `wubu_sys_ssim_gray`, `wubu_sys_chroma_hist_emd`, `wubu_sys_visual_*`, `wubu_sys_video_*` | `test_omni_124_visual_metrics` |
 | OMNI-127 | Continuous action-chunk quantizer/decoder with configurable per-dimension ranges and bins | `wubu_sys_action_chunk_*` | `test_omni_127_action_chunks` |
 
+## TMRoPE frequency-slice fix
+
+`wubu_sys_tmrope_apply()` previously restarted the RoPE frequency exponent at
+index 0 for each of the temporal, height, and width sections. With the default
+64-dim head this collapsed 32 rotary pairs onto 16 unique frequency bands (16
+duplicate pairs) and deviated from the standard M-RoPE/TMRoPE layout, where
+each section takes a contiguous slice of the full rotary half-dimension
+(`theta_base^(-2*pair/head_dim)` with a global `pair` index). The fix uses the
+global pair index; frequencies now strictly decrease across all 32 pairs, and
+the existing fused tangent/TMRoPE/exp_0 path keeps its scalar parity.
+
+- Before: 32 pairs -> 16 unique frequencies (16 duplicates); max angle error
+  `1.746 rad` against the M-RoPE reference on the head_dim=8 fixture; max
+  normalized frequency error `0.99` on the default 64-dim head.
+- After: 32 pairs -> 32 unique frequencies (0 duplicates); max angle error
+  `0.0`; max normalized frequency error `1.11e-16`; `33/33` assertions in
+  `tests/test_omni_systems_tmrope.c` pass.
+- Contract references: Keras `MultimodalRotaryEmbedding` docs
+  (<https://keras.io/keras_hub/api/modeling_layers/multimodal_rotary_embedding>)
+  and vLLM M-RoPE frequency-continuity notes
+  (<https://docs.vllm.ai/en/stable/api/vllm/model_executor/layers/rotary_embedding/mrope/>).
+
 ## Before / after measurement
 
 - Before: `include/wubu_omni_systems.h`, `src/wubu_omni_systems.c`, and

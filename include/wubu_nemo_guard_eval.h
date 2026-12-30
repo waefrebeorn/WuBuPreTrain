@@ -50,9 +50,10 @@ typedef enum {
 } WuBuGuardAction;
 
 typedef enum {
-    WUBU_GUARD_RAIL_RADIAL  = 0,
-    WUBU_GUARD_RAIL_ANGULAR = 1,
-    WUBU_GUARD_RAIL_LEXICAL = 2
+    WUBU_GUARD_RAIL_RADIAL      = 0,
+    WUBU_GUARD_RAIL_ANGULAR     = 1,
+    WUBU_GUARD_RAIL_LEXICAL     = 2,
+    WUBU_GUARD_RAIL_BN2_CEILING = 3
 } WuBuGuardRailKind;
 
 typedef struct {
@@ -92,6 +93,7 @@ typedef struct {
     int32_t         rail_index;
     uint32_t        rail_kind;
     double          radius;
+    double          geodesic_radius;
     double          angle;
     double          max_bn2;
     uint32_t        rail_evaluations;
@@ -106,6 +108,15 @@ typedef struct {
     bool     finite;
 } WuBuGuardReport;
 
+/*
+ * Guard geometry: radial rails compare the subject's geodesic radius
+ * rho = (2/sqrt(ball_curvature)) * atanh(sqrt(ball_curvature) * ||x||)
+ * against max_radius (subjects outside the ball always trip). The policy's
+ * max_bn2_ceiling is an independent hard BLOCK in wubu_guard_evaluate() that
+ * trips whenever a subject supplies max_bn2 >= max_bn2_ceiling; it is reported
+ * with rail_kind == WUBU_GUARD_RAIL_BN2_CEILING and rail_index == -1.
+ * decision.geodesic_radius is -1 when the subject lies outside the ball.
+ */
 void wubu_guard_policy_default(WuBuGuardPolicy *policy);
 int  wubu_guard_policy_validate(const WuBuGuardPolicy *policy);
 

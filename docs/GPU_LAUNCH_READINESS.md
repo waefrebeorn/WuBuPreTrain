@@ -160,6 +160,11 @@ Verified on this box:
 - All four HF Parquet sources stream live bytes from `datasets-server`.
 - AetherHub CLI 0.2.8 in `/workspace/.venvs/wubu-gpu` runs and `doctor` is
   `ok: true`.
+- `tools/gpu_full_send/remote_executor.py` implements the real AetherHub
+  notebook-gateway lifecycle against a fake local server (Gate DB): allocate →
+  upload bundle+resume → run bootstrap → poll → fetch checkpoint → release.
+  `launch --live` fails closed when no working executor exists and no longer
+  reports `launched` without a remote run.
 
 Still open / requires operator action:
 
@@ -199,6 +204,10 @@ Still open / requires operator action:
   `launch_readiness`.
 - `tools/gpu_full_send/orchestrator.py` — `preflight --deep` runs the launch
   pre-flight; adds `wubu_fast_binary` / `launch_preflight_script` checks.
+- `tools/gpu_full_send/remote_executor.py` — real notebook-gateway executor
+  (allocate, upload, run, poll, fetch, always release; fails closed).
+- `tools/gpu_full_send/aetherhub_session.py` — AetherHub-venv allocator/release
+  helper using the installed AetherHub provider adapters.
 - `scripts/stream_parquet.py` — per-source retries + error reporting.
 - `scripts/wubu_daemon.sh` — visible `stream_retry` with backoff.
 - `tools/gpu_full_send/remote_bootstrap.sh` — retrying stream+train, default

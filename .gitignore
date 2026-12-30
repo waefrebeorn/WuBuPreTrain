@@ -31,6 +31,8 @@ test_wubu_os_path_revalidate
 test_wubu_os_path_revalidate_san
 test_wubu_os_resolved_egress
 test_wubu_os_resolved_egress_san
+test_wubu_os_resolved_egress_hardening
+test_wubu_os_resolved_egress_hardening_san
 test_wubu_os_temp_create
 test_wubu_os_temp_create_san
 test_wubu_os_core_dump
@@ -45,6 +47,8 @@ test_plato_absorb
 test_plato_absorb_san
 test_flex_train
 test_flex_train_san
+test_flex_infer_mtp_exact
+test_flex_infer_mtp_exact_san
 *.o
 *.a
 *.d

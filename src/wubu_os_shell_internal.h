@@ -73,6 +73,16 @@ struct WuBuOSShellSession {
     WuBuOSLandlockDomain *landlock_domain;
     WuBuOSProcGroup *proc_group;
     uint64_t proc_group_task_id;
+    /* Optional caller-owned taint gate.  When attached, every command effect
+     * is gated after lexical/exec-allow checks and before the interpreter is
+     * launched; a tainted, unreviewed or unloggable effect is denied. */
+    WuBuOSTaintLog *taint_log;
+    char     taint_task_id[WUBU_OS_TAINT_LOG_NAME_MAX];
+    /* Optional caller-owned approval binding.  When attached, commands the
+     * caller classifies as irreversible must present an approval bound to the
+     * exact effect digest before the interpreter is launched. */
+    WuBuOSApprovalEngine *approval_engine;
+    WuBuOSShellApprovalConfig approval_cfg;
     WuBuOSShellStats stats;
 };
 
@@ -217,6 +227,24 @@ uint64_t shell_reap_group(WuBuOSShellSession *s, pid_t pgid,
 /* ---- execution (wubu_os_shell_exec.c) ---- */
 int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
                        WuBuOSShellResult *out, int interp_fd);
+
+/* ---- SHA-256 (wubu_os_shell_util.c) ---- */
+typedef struct {
+    uint32_t h[8];
+    uint64_t bits;
+    uint8_t  block[64];
+    size_t   used;
+} ShellSha256;
+void shell_sha256_init(ShellSha256 *s);
+void shell_sha256_update(ShellSha256 *s, const void *data, size_t len);
+void shell_sha256_final(ShellSha256 *s, uint8_t out[32]);
+void shell_put_u32_le(uint8_t *p, uint32_t v);
+
+/* ---- pre-effect gates (wubu_os_shell_run.c) ---- */
+int shell_taint_precheck(WuBuOSShellSession *s, const char *command,
+                         WuBuOSShellResult *out, ShellTelemetry *tmpl);
+int shell_approval_precheck(WuBuOSShellSession *s, const char *command,
+                            WuBuOSShellResult *out, ShellTelemetry *tmpl);
 
 /* ---- session (wubu_os_shell.c) ---- */
 int shell_cwd_abs_from_rel(WuBuOSShellSession *s);

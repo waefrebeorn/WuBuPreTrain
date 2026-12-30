@@ -61,6 +61,7 @@
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 
 static uint8_t *read_entire_file(const char *path, size_t *out_len)
 {
@@ -2589,6 +2590,158 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
     return rc;
 }
 
+/* ── Efficiency / Pareto benchmark JSON mode (--bench-json) ──────────────────
+ * Fixed-shape latency probe for scripts/wubu_efficiency_pareto.py.
+ * For ``warmups + trials`` repetitions it times a stateful prefill (feeding
+ * ``prefill_tokens`` prompt bytes through ``wubu_step_token`` one token at a
+ * time -- there is no batched prefill path, and the JSON labels it
+ * ``prefill_mode = "sequential_single_token"``) followed by a stateful decode
+ * pass (``decode_tokens`` single-token wubu_step_token calls).
+ * Per-trial per-token milliseconds are emitted raw; the harness applies the
+ * >2-sigma outlier filter and medians so the statistics stay auditable. Peak
+ * RSS and process CPU seconds come from getrusage. */
+typedef struct {
+    uint32_t warmups;
+    uint32_t trials;
+    uint32_t prefill_tokens;
+    uint32_t decode_tokens;
+} WuBuBenchJsonOpts;
+
+static double bench_monotonic_sec(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static double bench_process_cpu_sec(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int run_bench_json(const WuBuModel *m, const char *prompt, const char *val_path,
+                          uint64_t seed, const WuBuBenchJsonOpts *o)
+{
+    if (!m || !o || o->prefill_tokens == 0u || o->decode_tokens == 0u || o->trials == 0u) {
+        fprintf(stderr, "ERROR: --bench-json needs non-zero trials/prefill/decode tokens\n");
+        return 2;
+    }
+    const uint32_t P = o->prefill_tokens;
+    const uint32_t D = o->decode_tokens;
+    const uint32_t warmups = o->warmups;
+    const uint32_t trials = o->trials;
+
+    uint8_t *prompt_buf = (uint8_t *)malloc((size_t)P);
+    if (!prompt_buf) return -1;
+    bool have_prompt = false;
+    if (prompt && prompt[0]) {
+        size_t plen = strlen(prompt);
+        for (uint32_t i = 0u; i < P; i++) prompt_buf[i] = (uint8_t)prompt[i % plen];
+        have_prompt = true;
+    }
+    if (!have_prompt && val_path && val_path[0]) {
+        size_t vlen = 0u;
+        uint8_t *vbuf = read_entire_file(val_path, &vlen);
+        if (vbuf && vlen > 0u) {
+            for (uint32_t i = 0u; i < P; i++) prompt_buf[i] = vbuf[i % vlen];
+            have_prompt = true;
+        }
+        free(vbuf);
+    }
+    if (!have_prompt) {
+        uint64_t st = seed ? seed : 1u;
+        for (uint32_t i = 0u; i < P; i++) {
+            st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+            prompt_buf[i] = (uint8_t)(32u + ((st >> 33) % 95u));
+        }
+    }
+
+    double *prefill_ms = (double *)calloc(trials, sizeof(double));
+    double *decode_ms = (double *)calloc(trials, sizeof(double));
+    if (!prefill_ms || !decode_ms) {
+        free(prompt_buf);
+        free(prefill_ms);
+        free(decode_ms);
+        return -1;
+    }
+
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) {
+        free(prompt_buf);
+        free(prefill_ms);
+        free(decode_ms);
+        return -1;
+    }
+    float logits[WUBU_MODEL_MAX_VOCAB];
+    memset(logits, 0, sizeof(logits));
+    bool finite = true;
+
+    double cpu_seconds = 0.0, wall_seconds = 0.0;
+    for (uint32_t t = 0u; t < warmups + trials; t++) {
+        bool timed = (t >= warmups);
+        double cpu_t0 = bench_process_cpu_sec();
+        double wall_t0 = bench_monotonic_sec();
+
+        wubu_state_reset(&st);
+        double f0 = bench_monotonic_sec();
+        for (uint32_t i = 0u; i < P; i++) {
+            wubu_step_token(m, &st, prompt_buf[i], logits);
+        }
+        double f1 = bench_monotonic_sec();
+
+        double d0 = bench_monotonic_sec();
+        for (uint32_t j = 0u; j < D; j++) {
+            uint32_t best = 0u;
+            for (uint32_t v = 1u; v < WUBU_MODEL_MAX_VOCAB; v++) {
+                if (logits[v] > logits[best]) best = v;
+            }
+            wubu_step_token(m, &st, (uint8_t)best, logits);
+        }
+        double d1 = bench_monotonic_sec();
+        double cpu_t1 = bench_process_cpu_sec();
+
+        for (uint32_t v = 0u; v < WUBU_MODEL_MAX_VOCAB; v++) {
+            if (!isfinite((double)logits[v])) { finite = false; break; }
+        }
+        if (timed) {
+            cpu_seconds += (cpu_t1 >= cpu_t0) ? (cpu_t1 - cpu_t0) : 0.0;
+            wall_seconds += (d1 >= wall_t0) ? (d1 - wall_t0) : 0.0;
+            uint32_t idx = t - warmups;
+            prefill_ms[idx] = (f1 - f0) * 1000.0 / (double)P;
+            decode_ms[idx] = (d1 - d0) * 1000.0 / (double)D;
+        }
+    }
+
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    getrusage(RUSAGE_SELF, &ru);
+    unsigned long long rss_bytes = (unsigned long long)ru.ru_maxrss * 1024ULL;
+
+    printf("{\"schema\": \"wubu.bench_json/1\", \"seed\": %llu, \"warmups\": %u, "
+           "\"trials\": %u, \"prefill_tokens\": %u, \"decode_tokens\": %u, "
+           "\"prefill_mode\": \"sequential_single_token\", \"prefill_batched\": false, "
+           "\"params\": %zu, \"peak_rss_bytes\": %llu, \"cpu_seconds\": %.9f, "
+           "\"wall_seconds\": %.9f, \"finite\": %s, \"prefill_ms_per_token\": [",
+           (unsigned long long)seed, warmups, trials, P, D,
+           m->n_params, rss_bytes, cpu_seconds, wall_seconds,
+           finite ? "true" : "false");
+    for (uint32_t i = 0u; i < trials; i++)
+        printf("%s%.6f", i ? ", " : "", prefill_ms[i]);
+    printf("], \"decode_ms_per_token\": [");
+    for (uint32_t i = 0u; i < trials; i++)
+        printf("%s%.6f", i ? ", " : "", decode_ms[i]);
+    printf("]}\n");
+    fflush(stdout);
+
+    wubu_state_free(&st);
+    free(prompt_buf);
+    free(prefill_ms);
+    free(decode_ms);
+    return finite ? 0 : 1;
+}
+
 
 /* ── Unified Omni RGB-patch bridge CLI (--omni-encode-wav / --omni-encode-rgb) ── */
 
@@ -2899,6 +3052,9 @@ static void print_usage(const char *prog)
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
     printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n"
            "             [--eval-stride N] [--sweep-loops] [--slop-gate] [--scorecard-json <out.json>] [--mmap-load]\n", prog);
+    printf("  Bench:  %s --bench-json --load <ckpt.wubu> [--val <val.txt>] [--seed S]\n"
+           "             [--bench-warmups N] [--bench-trials N]\n"
+           "             [--bench-prefill-tokens N] [--bench-decode-tokens N]\n", prog);
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
            "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
@@ -2923,7 +3079,8 @@ static void print_usage(const char *prog)
            "             [--continual-canary <file|->] [--continual-locality-canary <file|->]\n"
            "             [--continual-reward F]\n"
            "             [--continual-report <out.json>] [--save <out.wubu>]\n"
-           "             [--continual-scale-calibrate] [--continual-scale-rank-high-margin F]\n"
+           "             [--continual-scale-calibrate|--no-continual-scale-calibrate]\n"
+           "             [--continual-scale-rank-high-margin F]\n"
            "             [--continual-scale-rank-low-margin F] [--continual-scale-entropy-high-margin F]\n"
            "             [--continual-scale-entropy-low-margin F] [--continual-scale-fisher-high-factor F]\n"
            "             [--continual-scale-fisher-low-factor F] [--continual-scale-bn2-margin F]\n"
@@ -4523,6 +4680,11 @@ int main(int argc, char **argv)
     double      omni_min_snr_db = 0.0;
     bool        stdin_jsonl  = false;
     const char *prompt       = NULL;
+    bool        bench_json   = false;
+    uint32_t    bench_warmups        = 10u;
+    uint32_t    bench_trials         = 50u;
+    uint32_t    bench_prefill_tokens = 64u;
+    uint32_t    bench_decode_tokens  = 64u;
     bool        stream_stdin = false;
     bool        interactive  = false;
     bool        live_mode    = false;
@@ -4952,7 +5114,7 @@ int main(int argc, char **argv)
     double       continual_reward  = 1.0;
     bool         continual_reward_set = false;
     bool         physics_scale_set = false;
-    bool         continual_scale_calibrate = false;
+    bool         continual_scale_calibrate = true;
     double       continual_rank_high_margin = -1.0;
     double       continual_rank_low_margin = -1.0;
     double       continual_entropy_high_margin = -1.0;
@@ -5000,6 +5162,15 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--eval-logprobs") == 0 && i + 1 < argc) eval_lp_path = argv[++i];
         else if (strcmp(argv[i], "--stdin-jsonl") == 0)                  stdin_jsonl  = true;
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc)       prompt       = argv[++i];
+        else if (strcmp(argv[i], "--bench-json") == 0)                   bench_json   = true;
+        else if (strcmp(argv[i], "--bench-warmups") == 0 && i + 1 < argc)
+            bench_warmups = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--bench-trials") == 0 && i + 1 < argc)
+            bench_trials = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--bench-prefill-tokens") == 0 && i + 1 < argc)
+            bench_prefill_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--bench-decode-tokens") == 0 && i + 1 < argc)
+            bench_decode_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--interactive") == 0)                  interactive  = true;
         else if (strcmp(argv[i], "--live") == 0)                         live_mode    = true;
         else if (strcmp(argv[i], "--allow-ungated-live-adapt") == 0)     allow_ungated_live_adapt = true;
@@ -6200,6 +6371,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--continual-scale-calibrate") == 0) {
             continual_scale_calibrate = true;
         }
+        else if (strcmp(argv[i], "--no-continual-scale-calibrate") == 0) {
+            continual_scale_calibrate = false;
+        }
         else if (strcmp(argv[i], "--continual-scale-rank-high-margin") == 0 && i + 1 < argc) {
             continual_rank_high_margin = atof(argv[++i]);
         }
@@ -6811,7 +6985,7 @@ int main(int argc, char **argv)
     if (family_tolerance >= 0.0) scale_cfg.target_tolerance = family_tolerance;
     if (family_parity_tol >= 0.0) scale_cfg.parity_tolerance = family_parity_tol;
     if (scale_cfg.check_every == 0u) scale_cfg.check_every = 50u;
-    if (continual_scale_calibrate) scale_cfg.calibrate = true;
+    scale_cfg.calibrate = continual_scale_calibrate;
     if (continual_rank_high_margin >= 0.0)
         scale_cfg.rank_high_margin = continual_rank_high_margin;
     if (continual_rank_low_margin >= 0.0)
@@ -7877,7 +8051,7 @@ int main(int argc, char **argv)
         printf("[WuBu mother-seed live] blocks=%llu rows_grafted=%llu pool_rows=%llu "
                "spectral=%.4f cos_corr_min=%.4f max_bn2=%.4f interior_ok=%d "
                "control_bpc=%.4f absorbed_bpc=%.4f grafted_bpc=%.4f bpc_drop=%.4f "
-               "bpc_drop_ok=%d reload_exact=%d status=%d\n",
+               "bpc_drop_ok=%d warm_started=%d rolled_back=%d reload_exact=%d status=%d\n",
                (unsigned long long)grep.blocks_streamed,
                (unsigned long long)grep.rows_grafted,
                (unsigned long long)grep.pool_rows_grafted,
@@ -7885,6 +8059,8 @@ int main(int argc, char **argv)
                grep.interior_ok ? 1 : 0,
                grep.control_bpc, grep.absorbed_bpc, grep.grafted_bpc,
                grep.bpc_drop, grep.bpc_drop_ok ? 1 : 0,
+               grep.warm_started ? 1 : 0,
+               grep.rolled_back ? 1 : 0,
                grep.reload_exact ? 1 : 0, grep.status);
         return (grc == 0) ? 0 : 1;
     }
@@ -8676,6 +8852,16 @@ int main(int argc, char **argv)
                 wubu_free(&m);
                 return 1;
             }
+        }
+        if (bench_json) {
+            WuBuBenchJsonOpts bopts;
+            bopts.warmups = bench_warmups;
+            bopts.trials = bench_trials;
+            bopts.prefill_tokens = bench_prefill_tokens;
+            bopts.decode_tokens = bench_decode_tokens;
+            int brc = run_bench_json(&m, prompt, val_path, seed, &bopts);
+            wubu_free(&m);
+            return brc;
         }
         if (max_ctx_cli > 0u) m.cfg.max_ctx = max_ctx_cli;
         if (max_gen_cli > 0u) m.cfg.max_gen = max_gen_cli;

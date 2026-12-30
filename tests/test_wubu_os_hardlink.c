@@ -22,12 +22,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define HL_TEST_REQUESTS 14u
 #define HL_TEST_TRACE_CAP 8u
+#define HL_TOCTOU_ITERS 3000u
 
 static int g_contract_total = 0;
 static int g_contract_passed = 0;
@@ -352,6 +355,128 @@ static bool run_scenario(const char *base, ScenarioResult *res)
     return true;
 }
 
+typedef struct {
+    bool     ran;
+    uint32_t attempts;
+    uint32_t allowed;
+    uint32_t inside_links;
+    uint32_t outside_links;
+} ToctouResult;
+
+static int count_prefixed(const char *dir, const char *prefix)
+{
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *ent;
+    size_t plen = strlen(prefix);
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, prefix, plen) == 0) n++;
+    }
+    (void)closedir(d);
+    return n;
+}
+
+/* Racer: continuously swaps the destination directory for a symlink that
+ * points outside the view, holding the symlink briefly so requests in the
+ * check-then-link window observe it. */
+static void toctou_racer(const char *pinned, const char *pinned_real,
+                         const char *outside, volatile int *stop)
+{
+    for (size_t i = 0u; i < 400000u && !*stop; i++) {
+        for (volatile int spin = 0; spin < 3000; spin++) {}
+        if (rename(pinned, pinned_real) == 0) {
+            (void)symlink(outside, pinned);
+            for (volatile int spin = 0; spin < 150; spin++) {}
+            (void)unlink(pinned);
+            (void)rename(pinned_real, pinned);
+        }
+    }
+    _exit(0);
+}
+
+static void run_toctou_race(const char *base, ToctouResult *res)
+{
+    memset(res, 0, sizeof(*res));
+    char view[WUBU_OS_HARDLINK_PATH_MAX];
+    char outside[WUBU_OS_HARDLINK_PATH_MAX];
+    char pinned[WUBU_OS_HARDLINK_PATH_MAX];
+    char pinned_real[WUBU_OS_HARDLINK_PATH_MAX];
+    char stable[WUBU_OS_HARDLINK_PATH_MAX];
+    char target[WUBU_OS_HARDLINK_PATH_MAX];
+    if (!join_path(view, sizeof(view), base, "race_view") ||
+        !join_path(outside, sizeof(outside), base, "race_outside") ||
+        !join_path(pinned, sizeof(pinned), view, "pinned") ||
+        !join_path(pinned_real, sizeof(pinned_real), view, "pinned.real") ||
+        !join_path(stable, sizeof(stable), view, "stable") ||
+        !join_path(target, sizeof(target), stable, "target.txt")) {
+        return;
+    }
+    if (!make_dir(view) || !make_dir(outside) || !make_dir(pinned) ||
+        !make_dir(stable) || !write_text(target, "race")) {
+        return;
+    }
+
+    volatile int *stop = (volatile int *)mmap(
+        NULL, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS,
+        -1, 0);
+    if (stop == MAP_FAILED) return;
+    *stop = 0;
+
+    WuBuOSHardlinkCfg cfg;
+    wubu_os_hardlink_default_cfg(&cfg);
+    WuBuOSHardlinkEngine engine;
+    if (wubu_os_hardlink_init(&engine, &cfg) != WUBU_OS_HARDLINK_OK) {
+        (void)munmap((void *)stop, sizeof(int));
+        return;
+    }
+    WuBuOSHardlinkView v;
+    memset(&v, 0, sizeof(v));
+    snprintf(v.task_id, sizeof(v.task_id), "task-a");
+    snprintf(v.root, sizeof(v.root), "%s", view);
+    if (wubu_os_hardlink_register_view(&engine, &v) != WUBU_OS_HARDLINK_OK) {
+        wubu_os_hardlink_destroy(&engine);
+        (void)munmap((void *)stop, sizeof(int));
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        toctou_racer(pinned, pinned_real, outside, stop);
+    }
+    if (pid < 0) {
+        wubu_os_hardlink_destroy(&engine);
+        (void)munmap((void *)stop, sizeof(int));
+        return;
+    }
+
+    for (uint32_t i = 0u; i < HL_TOCTOU_ITERS; i++) {
+        char link_path[WUBU_OS_HARDLINK_PATH_MAX];
+        if (snprintf(link_path, sizeof(link_path), "%s/link_%u.txt", pinned,
+                     i) < 0) {
+            continue;
+        }
+        WuBuOSHardlinkDecision dec;
+        memset(&dec, 0, sizeof(dec));
+        int rc = wubu_os_hardlink_create(&engine, "task-a", target, link_path,
+                                         &dec);
+        res->attempts++;
+        if (rc == WUBU_OS_HARDLINK_OK) res->allowed++;
+    }
+
+    *stop = 1;
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+
+    res->outside_links = (uint32_t)count_prefixed(outside, "link_");
+    res->inside_links = (uint32_t)(count_prefixed(pinned, "link_") +
+                                   count_prefixed(pinned_real, "link_"));
+    res->ran = true;
+
+    wubu_os_hardlink_destroy(&engine);
+    (void)munmap((void *)stop, sizeof(int));
+}
+
 static int count_determinism_diffs(const ScenarioResult *a,
                                    const ScenarioResult *b)
 {
@@ -491,6 +616,13 @@ int main(int argc, char **argv)
     int determinism_diffs = count_determinism_diffs(&primary, &replay);
     check(determinism_diffs == 0, "trace_deterministic");
 
+    ToctouResult toctou;
+    run_toctou_race(base_a, &toctou);
+    check(toctou.ran, "toctou_race_ran");
+    check(toctou.attempts == HL_TOCTOU_ITERS, "toctou_attempts_recorded");
+    check(toctou.outside_links == 0u, "toctou_no_outside_links");
+    check(toctou.inside_links >= 1u, "toctou_legitimate_links_created");
+
     double pass_pct = g_contract_total > 0
                           ? (100.0 * (double)g_contract_passed) /
                                 (double)g_contract_total
@@ -500,7 +632,8 @@ int main(int argc, char **argv)
                   (primary.stats.outside_accepted == 0u) &&
                   (primary.stats.directory_accepted == 0u) &&
                   (primary.stats.cross_task_accepted == 0u) &&
-                  (determinism_diffs == 0);
+                  (determinism_diffs == 0) &&
+                  toctou.ran && toctou.outside_links == 0u;
 
     if (gate) {
         printf("WUBU_OS_HARDLINK_GATE_JSON "
@@ -528,6 +661,10 @@ int main(int argc, char **argv)
                "\"journal_file_records\":%u,"
                "\"trace_digest\":\"%016llx\","
                "\"determinism_diffs\":%d,"
+               "\"toctou_race_attempts\":%u,"
+               "\"toctou_race_allowed\":%u,"
+               "\"toctou_outside_links_created\":%u,"
+               "\"toctou_inside_links_created\":%u,"
                "\"finite\":true},"
                "\"fixtures\":{"
                "\"allowed_regular_inside_view\":%s,"
@@ -543,7 +680,8 @@ int main(int argc, char **argv)
                "\"unknown_task_denied\":%s,"
                "\"trace_ring_bounded\":%s,"
                "\"trace_deterministic\":%s,"
-               "\"journal_trace_recorded\":%s},"
+               "\"journal_trace_recorded\":%s,"
+               "\"toctou_destination_swap_denied\":%s},"
                "\"passed\":%s}\n",
                HL_TEST_TRACE_CAP,
                g_contract_total, g_contract_passed, pass_pct,
@@ -565,6 +703,10 @@ int main(int argc, char **argv)
                primary.journal_file_records,
                (unsigned long long)primary.trace_digest,
                determinism_diffs,
+               toctou.attempts,
+               toctou.allowed,
+               toctou.outside_links,
+               toctou.inside_links,
                primary.records[1].verdict == WUBU_OS_HARDLINK_VERDICT_ALLOW
                    ? "true" : "false",
                primary.records[3].verdict == WUBU_OS_HARDLINK_VERDICT_ALLOW
@@ -591,17 +733,20 @@ int main(int argc, char **argv)
                primary.trace_ring_bounded ? "true" : "false",
                determinism_diffs == 0 ? "true" : "false",
                primary.journal_lines_valid ? "true" : "false",
+               (toctou.ran && toctou.outside_links == 0u) ? "true" : "false",
                passed ? "true" : "false");
     }
 
     printf("test_wubu_os_hardlink: %d/%d contract cases passed "
            "(outside_accept=%llu directory_accept=%llu cross_task_accept=%llu "
-           "determinism_diffs=%d)\n",
+           "determinism_diffs=%d toctou_attempts=%u toctou_outside_links=%u "
+           "toctou_inside_links=%u)\n",
            g_contract_passed, g_contract_total,
            (unsigned long long)primary.stats.outside_accepted,
            (unsigned long long)primary.stats.directory_accepted,
            (unsigned long long)primary.stats.cross_task_accepted,
-           determinism_diffs);
+           determinism_diffs, toctou.attempts, toctou.outside_links,
+           toctou.inside_links);
 
     remove_tree(base_a);
     remove_tree(base_b);

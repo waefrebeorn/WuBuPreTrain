@@ -17,8 +17,10 @@ lane: a confined agent cannot reach `ptrace`, `process_vm_readv`,
 
 - **Does:** compile a config-driven default-deny BPF filter, verify the syscall
   ABI architecture, reject the x86-64 x32 ABI, reject namespace-creating `clone`
-  flags, apply deny-wins precedence, install the filter before `execve`, and
-  keep a named FILE / PROCESS / IO baseline usable.
+  flags (including `CLONE_NEWTIME`), apply deny-wins precedence, install the
+  filter before `execve`, validate `deny_errno` to 1..4095 so a denied syscall
+  can never silently return 0, and keep a named FILE / PROCESS / IO baseline
+  usable.
 - **Does not:** reimplement process-group/signal confinement (phase20_l21), the
   userspace exec allow list (phase20_l16/l19/l23), `umask` (phase20_l12), cwd
   confinement, or any filesystem/network path policy. There is no
@@ -33,7 +35,7 @@ manifold constant.
 | --- | --- |
 | `max_allow`, `max_deny` | caller bounds on extra entries |
 | `default_action` | action for unlisted syscalls (`ERRNO` by default) |
-| `deny_errno` | errno returned by deny actions (`EPERM` by default) |
+| `deny_errno` | errno returned by deny actions, validated to 1..4095 (`EPERM` by default) |
 | `include_file` | add the named FILE allow group |
 | `include_process` | add the named PROCESS allow group |
 | `include_io` | add the named IO allow group |
@@ -84,6 +86,8 @@ The default policy compiles to **452 BPF instructions**:
   (mismatch returns `SECCOMP_RET_KILL_PROCESS`)
 - 5 instructions (x86-64): reject `nr & __X32_SYSCALL_BIT`
 - 7 instructions: reject `clone()` when `args[0] & CLONE_NEW*` is non-zero
+  (all eight namespace bits: `CLONE_NEWTIME`, `NEWNS`, `NEWCGROUP`, `NEWUTS`,
+  `NEWIPC`, `NEWUSER`, `NEWPID`, `NEWNET`)
 - 2 × 49 = 98 instructions: explicit deny entries
 - 2 × 169 = 338 instructions: allowed syscall entries
 - 1 instruction: configured default action (`SECCOMP_RET_ERRNO | EPERM`)
@@ -139,6 +143,44 @@ current spawn path.
 
 `make eval-wubuos-seccomp` passes with the same numbers and emits
 `obj/gate/wubuos_seccomp_gate.json`.
+
+## Hardening regression (deny_errno validation + CLONE_NEWTIME)
+
+Two confirmed fail-open gaps were measured on this host before the fix:
+
+| Observation (before) | Value |
+| --- | --- |
+| `wubu_os_seccomp_init` with `deny_errno = 0` | `rc = 0` (accepted) |
+| confined child with `deny_errno = 0`: `ptrace(PTRACE_TRACEME)` | `rc = 0`, `errno = 0` (denied syscall reported success) |
+| default-policy child: `clone(CLONE_NEWTIME \| SIGCHLD)` | returned a child pid (allowed) |
+| default-policy child: `clone(CLONE_NEWNS \| SIGCHLD)` | `EPERM` |
+| `test_wubu_os_seccomp_hardening` vs pre-fix object | `8 passed, 12 failed` |
+
+`SECCOMP_RET_ERRNO` passes the low 16 bits of the return value to userspace as
+the errno, and data `0` makes the kernel return `0` (success) without executing
+the syscall. `deny_errno` was previously unvalidated, so `--seccomp-errno 0`
+(or any value that truncates to 0) silently turned every denial into a
+successful no-op. Separately, the `clone()` namespace mask omitted
+`CLONE_NEWTIME` (`0x80`), so a confined child could still create a time
+namespace via `clone()`, even though `unshare(CLONE_NEWTIME)` was denied.
+
+After the fix:
+
+| Observation (after) | Value |
+| --- | --- |
+| `wubu_os_seccomp_init` with `deny_errno` in `{0, 4096, 65536, 0xFFFFFFFF}` | `WUBU_OS_SECCOMP_EINVAL` (4/4) |
+| `wubu_os_seccomp_deny_name_errno` with 4096 or 65536 | `WUBU_OS_SECCOMP_EINVAL` (0 still means cfg default) |
+| `wubu_os_seccomp_compile` / `install` on a poisoned `deny_errno = 0` policy | `WUBU_OS_SECCOMP_EINVAL` |
+| `wubu_os_seccomp_compile` with `allow_count = MAX_ALLOW + 1` | `WUBU_OS_SECCOMP_EINVAL` |
+| default-policy child: `clone(CLONE_NEWTIME \| SIGCHLD)` | `EPERM` (seccomp) |
+| default-policy child: plain `clone(SIGCHLD)` | allowed (fork baseline intact) |
+| `test_wubu_os_seccomp_hardening` | `20 passed, 0 failed` |
+| `test_wubu_os_seccomp` (existing contract suite) | `28/28` cases, gate `CY` pass |
+
+The new dedicated binary `tests/test_wubu_os_seccomp_hardening.c` encodes both
+gaps as strict numeric regression checks (20 checks, exit non-zero on any
+failure) and `make eval-wubuos-seccomp` runs it before the Gate `CY` contract
+gate.
 
 ## Live CLI wiring (wired by the merge train)
 
@@ -197,6 +239,11 @@ the boundary into the live `wubuos` shell child path:
 - **`deny_wins=false` is a policy escape hatch.** With it, allow entries can
   shadow deny entries with the same number; the default and the tests require
   `deny_wins=true`.
+- **`deny_errno` is validated to 1..4095 (kernel `MAX_ERRNO`).** The kernel
+  passes `SECCOMP_RET_ERRNO` data straight to userspace and data `0` makes the
+  syscall return `0` (success) without running it, so `0` and out-of-range
+  values are rejected at `init`, per-rule add, and compile time instead of
+  being masked into a fake success.
 
 ## Tests and gate
 
@@ -204,11 +251,16 @@ the boundary into the live `wubuos` shell child path:
   `Seccomp: 2`, every forbidden probe, default deny, the FILE/PROCESS/IO
   baseline, inheritance across `execve`, deny-wins, a caller-built minimal
   policy, arch/x32 guards, compile bounds, and config validation.
+- `tests/test_wubu_os_seccomp_hardening.c` — 20 regression checks that
+  `deny_errno` is validated to 1..4095 (0 and truncating values fail closed),
+  that compile/install reject a poisoned policy, and that the `clone()`
+  namespace guard denies `CLONE_NEWTIME` while plain `clone(SIGCHLD)` still
+  works.
 - `scripts/wubu_os_seccomp_gate.py` — runs the contract binary with `--gate`,
   validates the `WUBU_OS_SECCOMP_GATE_JSON` report, and has a planted-failure
   self-test (`--self-test`).
-- `make eval-wubuos-seccomp` — runs the gate and writes
-  `obj/gate/wubuos_seccomp_gate.json`.
+- `make eval-wubuos-seccomp` — runs the hardening regression binary, then the
+  gate, and writes `obj/gate/wubuos_seccomp_gate.json`.
 
 ## Primary sources
 

@@ -41,9 +41,19 @@ context:
    `argmax(p_{n_draft})`.
 
 This is the standard rejection-free greedy verification rule and is
-token-identical to verifier-only greedy decoding on every prompt. The
-stochastic path (`greedy = 0`) delegates to the existing lossless
-`wubu_speculative_verify()` (rejection sampling with residual repair).
+token-identical to verifier-only greedy decoding on every prompt.
+
+For the stochastic path (`greedy = 0`) the draft head draws each proposal
+`x_i ~ q_i` from the draft distribution conditioned on the drafted chain it
+actually rolls forward. Verification then compares those exact proposals with
+the target rows conditioned on the same prefix: accept `x_i` with probability
+`min(1, p_i(x_i)/q_i(x_i))`, or emit a residual sample from
+`max(0, p_i - q_i)` and stop. If all proposals are accepted the bonus token is
+drawn from `p_{n_draft}`. The emitted sequence is therefore distributed
+exactly as the target model. `tests/test_flex_infer_mtp_exact.c` locks this in
+with a closed-form 4-token Markov oracle: total-variation distance `< 0.02`
+over 120,000 draws (measured `0.0025` after the fix, versus `0.1637` before
+the proposal-chain repair).
 
 Statistics tracked in `WuBuMtpSpecStats`:
 

@@ -101,8 +101,13 @@ relative to the model's own measured baseline:
   - sustained loss: LACE-style consecutive observations above
     `baseline_bpc + bpc_deviation`, requiring `bpc_sustain_count`
     observations.
-- With `calibrate = false`, `continual_scale_internal` calls the unchanged
+- With `calibrate = false` (explicit `--no-continual-scale-calibrate` or a
+  caller override), `continual_scale_internal` calls the unchanged
   `wubu_scale_decide()` and all `e7653de` numbers reproduce exactly.
+- Calibration is the default (`wubu_scale_config_default()` and
+  `wubu_continual_train_default_cfg()` set `calibrate = true`), so a neutral
+  tiny model returns `HOLD` with zero scale attempts instead of relying on the
+  BPC-rollback guard.
 - Invalid calibration configuration (non-positive margins, non-finite values,
   `fisher_high_factor <= 1`, `fisher_low_factor` outside (0, 1), zero sustain
   count/refresh cadence/probe sizes, or `min_params > max_params`) fails closed:
@@ -147,10 +152,13 @@ Three-seed calibrated end-to-end results (`params 107842 -> 113986 -> 107842`):
 | 43 | 0.100132 | 0.426175 | 0.107029 | 1.3356e-04 | 8.6409e-05 | yes | yes | 0.437666 |
 | 44 | 0.236805 | 0.406309 | 0.227349 | 1.5994e-04 | 9.7858e-05 | yes | yes | 0.473467 |
 
-The calibration-off default path is pinned as a regression: on the neutral
-model it still selects `GROW_LOOP` and rolls back under the existing guard
-(seeds 42/43: BPC guard rejection; seed 44: target/canary verification
-rejection), while the calibrated path returns `HOLD` with zero scale attempts.
+The legacy absolute-threshold path is pinned as a regression behind the
+explicit calibration opt-out: on the neutral model it still selects
+`GROW_LOOP` and rolls back under the existing guard (seeds 42/43: BPC guard
+rejection; seed 44: target/canary verification rejection), while the
+default calibrated path returns `HOLD` with zero scale attempts (strict
+fixture: `params 107842 -> 107842`, `scale_attempted = 0`,
+`scale_rolled_back = 0`, baseline rank `0.093513`, baseline BPC `7.172492`).
 
 ## Runtime wiring
 
@@ -185,9 +193,11 @@ rejection), while the calibrated path returns `HOLD` with zero scale attempts.
   --continual-report /tmp/continual_calibrated.json
 ```
 
-`--continual-scale-calibrate` enables baseline-calibrated relative decisions in
-the `--continual-train`, `--interactive`/`--live` and `--infer-mode chat`
-paths. The relative margins are CLI-overridable and default to:
+`--continual-scale-calibrate` is on by default and enables baseline-calibrated
+relative decisions in the `--continual-train`, `--interactive`/`--live` and
+`--infer-mode chat` paths; `--no-continual-scale-calibrate` restores the
+legacy absolute-threshold decision path. The relative margins are
+CLI-overridable and default to:
 
 ```
 --continual-scale-rank-high-margin 0.05
@@ -427,7 +437,7 @@ state, `max_bn2 < 0.80`, `scale_canary_regression <= 0.0`,
 `scale_locality_regression <= 0.0`, `locality_blocked = 1`,
 `locality_committed = 1`, `default_locality_disjoint = 1`,
 `invalid_locality_rejected = 1`, `calibrated_neutral_hold = 1`,
-`calibrated_default_grow_loop = 1`, `calibrated_disabled_exact = 1`,
+`calibrated_default_grow_loop = 1` (explicit opt-out pin), `calibrated_disabled_exact = 1`,
 `calibrated_invalid_margin_rejected = 1`, `calibrated_lace_grow_triggered = 1`,
 and at least three calibrated seeds that commit both grow and shrink.
 

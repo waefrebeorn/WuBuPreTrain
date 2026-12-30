@@ -408,6 +408,221 @@ static void test_planted_failures(const char *tmpdir)
     remove(shard_path);
 }
 
+/* Fill a WuBuTrainConfig with the same hyper-parameters the live driver uses. */
+static void live_test_tc(WuBuTrainConfig *tc, const WuBuConfig *scfg,
+                         int steps, uint64_t seed)
+{
+    memset(tc, 0, sizeof(*tc));
+    tc->steps = steps;
+    tc->batch_size = 4;
+    tc->num_workers = 1;
+    tc->lr_max = 0.01;
+    tc->lr_min = 0.001;
+    tc->warmup_steps = (steps >= 20) ? (steps / 10) : 1;
+    tc->weight_decay = 0.01;
+    tc->grad_clip = 1.0;
+    tc->eval_every = steps;
+    tc->eval_batches = 8;
+    tc->seed = seed;
+    tc->lr_schedule = (WuBuLrSchedule)scfg->lr_schedule;
+    tc->warmup_frac = (double)scfg->warmup_frac;
+    tc->decay_frac = (double)scfg->decay_frac;
+    tc->min_lr_ratio = (double)scfg->min_lr_ratio;
+    tc->opt_type = (WuBuOptType)scfg->opt_type;
+    tc->muon_lr = (double)scfg->muon_lr;
+    tc->muon_beta = (double)scfg->muon_beta;
+    tc->ns_steps = (int)scfg->ns_steps;
+    tc->ns_a = (double)scfg->ns_a;
+    tc->ns_b = (double)scfg->ns_b;
+    tc->ns_c = (double)scfg->ns_c;
+}
+
+static int read_file_bytes(const char *path, unsigned char **out, size_t *len)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return -1; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return -1; }
+    size_t n = (size_t)sz;
+    unsigned char *buf = (unsigned char *)malloc(n ? n : 1u);
+    if (!buf) { fclose(fp); return -1; }
+    if (n > 0u && fread(buf, 1u, n, fp) != n) {
+        free(buf); fclose(fp); return -1;
+    }
+    fclose(fp);
+    *out = buf; *len = n;
+    return 0;
+}
+
+static void test_warm_start_and_rollback(const char *tmpdir)
+{
+    printf("[6] existing-checkpoint graft: matched control + rollback\n");
+    char train_path[512], val_path[512], warm_ckpt[512], shard_path[512];
+    char out_ckpt[512], bad_shard[512];
+    snprintf(train_path, sizeof(train_path), "%s/wubu_live_ws_train_%ld.txt",
+             tmpdir, (long)getpid());
+    snprintf(val_path, sizeof(val_path), "%s/wubu_live_ws_val_%ld.txt",
+             tmpdir, (long)getpid());
+    snprintf(warm_ckpt, sizeof(warm_ckpt), "%s/wubu_live_ws_base_%ld.wubu",
+             tmpdir, (long)getpid());
+    snprintf(shard_path, sizeof(shard_path), "%s/wubu_live_ws_seed_%ld.safetensors",
+             tmpdir, (long)getpid());
+    snprintf(out_ckpt, sizeof(out_ckpt), "%s/wubu_live_ws_out_%ld.wubu",
+             tmpdir, (long)getpid());
+    snprintf(bad_shard, sizeof(bad_shard), "%s/wubu_live_ws_bad_%ld.safetensors",
+             tmpdir, (long)getpid());
+
+    CHECK(write_corpus(train_path, 8192u, 0x1234u) == 0, "ws write train corpus");
+    CHECK(write_corpus(val_path, 2048u, 0x5678u) == 0, "ws write val corpus");
+
+    unsigned char *tr = NULL, *va = NULL;
+    size_t tr_len = 0u, va_len = 0u;
+    CHECK(read_file_bytes(train_path, &tr, &tr_len) == 0 && tr_len == 8192u,
+          "ws read train corpus");
+    CHECK(read_file_bytes(val_path, &va, &va_len) == 0 && va_len == 2048u,
+          "ws read val corpus");
+    if (!tr || !va) { free(tr); free(va); return; }
+
+    WuBuConfig scfg = wubu_preset(WUBU_SCALE_TINY);
+
+    /* Existing trained checkpoint (the warm start for both sides). */
+    {
+        WuBuModel base;
+        CHECK(wubu_init(&base, &scfg, 42u) == 0, "ws init base");
+        WuBuTrainConfig tc;
+        live_test_tc(&tc, &scfg, 40, 42u);
+        WuBuTrainStats st;
+        memset(&st, 0, sizeof(st));
+        CHECK(wubu_train(&base, tr, tr_len, va, va_len, &tc, &st) == 0,
+              "ws train base checkpoint");
+        CHECK(wubu_save(&base, warm_ckpt, false) == 0, "ws save base checkpoint");
+        wubu_free(&base);
+    }
+
+    /* Better teacher embedding table -> a seed that can win. */
+    {
+        WuBuModel teacher;
+        CHECK(wubu_init(&teacher, &scfg, 42u) == 0, "ws init teacher");
+        WuBuTrainConfig tc;
+        live_test_tc(&tc, &scfg, 80, 42u);
+        WuBuTrainStats st;
+        memset(&st, 0, sizeof(st));
+        CHECK(wubu_train(&teacher, tr, tr_len, va, va_len, &tc, &st) == 0,
+              "ws train teacher");
+        uint64_t shape[2] = { (uint64_t)scfg.vocab_size, (uint64_t)scfg.d_model };
+        CHECK(wubu_shard_write(shard_path, "model.embed_tokens.weight",
+                               WUBU_SHARD_DTYPE_BF16, shape, 2u,
+                               teacher.params + teacher.off_emb,
+                               (size_t)scfg.vocab_size * scfg.d_model) == 0,
+              "ws export teacher shard");
+        wubu_free(&teacher);
+    }
+
+    /* Independent matched-budget control reference from the warm checkpoint. */
+    double ref_bpc = 0.0;
+    {
+        WuBuModel ref;
+        CHECK(wubu_load(&ref, warm_ckpt) == 0, "ws load warm ref");
+        WuBuTrainConfig tc;
+        live_test_tc(&tc, &scfg, 40, 42u);
+        WuBuTrainStats st;
+        memset(&st, 0, sizeof(st));
+        CHECK(wubu_train(&ref, tr, tr_len, va, va_len, &tc, &st) == 0,
+              "ws train warm ref control");
+        ref_bpc = st.final_val_bpc;
+        wubu_free(&ref);
+    }
+
+    WuBuMotherSeedLiveCfg cfg;
+    wubu_mother_seed_live_default_cfg(&cfg);
+    cfg.shard_path = shard_path;
+    cfg.warm_start_path = warm_ckpt;
+    cfg.train_path = train_path;
+    cfg.val_path = val_path;
+    cfg.save_path = out_ckpt;
+    cfg.steps = 40u;
+    cfg.batch_size = 4u;
+    cfg.block_rows = 64u;
+    cfg.bn2_max = 0.85;
+    cfg.min_bpc_drop = 0.05;
+    cfg.seed = 42u;
+
+    WuBuMotherSeedLiveReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_mother_seed_live_run(&cfg, &rep);
+    CHECK(rep.warm_started, "ws control warm-started from existing checkpoint");
+    CHECK(fabs(rep.control_bpc - ref_bpc) < 1e-3,
+          "ws matched control reproduces warm-start ref (%.6f vs %.6f)",
+          rep.control_bpc, ref_bpc);
+    CHECK(rep.control_bpc > 0.0 && rep.grafted_bpc > 0.0,
+          "ws control and grafted BPC measured");
+    CHECK((rc == 0) == (rep.bpc_drop >= cfg.min_bpc_drop),
+          "ws gate matches measured held-out BPC drop (%.6f vs %.6f)",
+          rep.bpc_drop, cfg.min_bpc_drop);
+    if (rc == 0) {
+        CHECK(rep.bpc_drop_ok && rep.reload_exact && !rep.rolled_back,
+              "ws accepted graft saved and reloaded exactly");
+        CHECK(access(out_ckpt, F_OK) == 0, "ws accepted checkpoint exists");
+    } else {
+        CHECK(!rep.bpc_drop_ok && rep.rolled_back,
+              "ws rejected graft is rolled back");
+        CHECK(access(out_ckpt, F_OK) != 0,
+              "ws rejected graft did not write a checkpoint");
+    }
+
+    /* Poisoned seed: gate must reject and leave the checkpoint byte-identical. */
+    {
+        const uint64_t rows = 64u, cols = 64u;
+        float *poison = (float *)malloc((size_t)rows * cols * sizeof(float));
+        if (poison) {
+            for (uint64_t i = 0u; i < rows * cols; i++) {
+                poison[i] = (float)((int)(i % 29u) - 14) * 0.5f;
+            }
+            uint64_t shape[2] = { rows, cols };
+            (void)wubu_shard_write(bad_shard, "model.embed_tokens.weight",
+                                   WUBU_SHARD_DTYPE_F32, shape, 2u, poison,
+                                   (size_t)rows * cols);
+            free(poison);
+        }
+    }
+
+    unsigned char *before = NULL, *after = NULL;
+    size_t before_len = 0u, after_len = 0u;
+    CHECK(read_file_bytes(warm_ckpt, &before, &before_len) == 0,
+          "ws read warm checkpoint before poisoned graft");
+
+    cfg.shard_path = bad_shard;
+    cfg.warm_start_path = warm_ckpt;
+    cfg.save_path = warm_ckpt;
+    cfg.min_bpc_drop = 0.05;
+    WuBuMotherSeedLiveReport bad_rep;
+    memset(&bad_rep, 0, sizeof(bad_rep));
+    int bad_rc = wubu_mother_seed_live_run(&cfg, &bad_rep);
+    CHECK(bad_rc != 0, "ws poisoned graft rejected");
+    CHECK(bad_rep.rolled_back, "ws poisoned graft rolled back");
+    CHECK(!bad_rep.bpc_drop_ok, "ws poisoned graft bpc gate false");
+
+    CHECK(read_file_bytes(warm_ckpt, &after, &after_len) == 0,
+          "ws read warm checkpoint after poisoned graft");
+    CHECK(before_len == after_len &&
+          before_len > 0u &&
+          memcmp(before, after, before_len) == 0,
+          "ws rejected graft left checkpoint byte-identical");
+
+    free(before);
+    free(after);
+    free(tr);
+    free(va);
+    remove(train_path);
+    remove(val_path);
+    remove(warm_ckpt);
+    remove(shard_path);
+    remove(out_ckpt);
+    remove(bad_shard);
+}
+
 int main(void)
 {
     char tmpdir[256];
@@ -422,6 +637,7 @@ int main(void)
     test_ball_rows_graft(tmpdir);
     test_live_run(tmpdir);
     test_planted_failures(tmpdir);
+    test_warm_start_and_rollback(tmpdir);
 
     const WuBuMotherSeedLiveReport *r = &g_live_report;
     bool finite = isfinite(r->control_bpc) && isfinite(r->grafted_bpc) &&

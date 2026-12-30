@@ -243,16 +243,17 @@ TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c \
                    src/wubu_nemo_guard_eval.c
 
 TEST_SUITES := aether_sync anti_larp arm3_self_teacher arm4_distill_first ball_linsep ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-              fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train \
-               math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
-               nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb omni_unify omni_world physics_scale \
-               physics_bidir_live plato_absorb riemann_opt mp2s loxorel huginn rlvr_kvfs_tool standards_gate wizard_distill \
-               wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_agent_session wubu_os_agent_trace wubu_os_fs_journal \
-               wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
-               wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
-               wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
-               wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity
+              fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train math_plato_distill \
+              mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb \
+              omni_unify omni_world physics_scale physics_bidir_live plato_absorb riemann_opt mp2s loxorel huginn rlvr_kvfs_tool standards_gate wizard_distill \
+              wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_agent_session wubu_os_agent_trace wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm \
+              wubu_pretrain fastpath plumber_e2e wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
+              wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_task_stop_scope wubu_os_error_channel wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth \
+              wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress \
+              wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir \
+              wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity aether_sync_broadcast \
+              flex_infer_mtp_exact wubu_os_fetched_scan rl_curriculum_pairs ball_attn hive_mesh_tree_verify nemo_guard_bn2_ceiling nemo_speech_codec omni_systems_tmrope physics_scale_state wizard_shard wubu_os_scheduler wubu_tiling \
+              wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn wubu_os_rename_pin wubu_space register wubu_distill_threadsafe
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -307,12 +308,12 @@ CORE_TEST_BINS := test_wubu_pretrain test_flex_train test_standards_gate test_fl
 PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
-.PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
-        tsan eval-regress test-blt-budget eval-async-step sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
+.PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached test-efficiency-pareto san san-all san-strict ubsan \
+        tsan eval-regress test-blt-budget eval-async-step sniff eval-wubuos eval-wizard-train eval-wizard-shard eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
-        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-aether-sync eval-wubuos-tool-rl \
+        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-wubuos-agent-audit eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-poincare-redteam eval-gpu-kernel-parity \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
@@ -512,6 +513,10 @@ eval-live-rl: test_live_rl
 eval-rl-curriculum: test_rl_curriculum
 	python3 tests/test_rl_curriculum.py
 
+# D12 forward/reverse pair integrity (no lone half-pairs under dedupe/exhaustion).
+eval-rl-curriculum-pairs: test_rl_curriculum_pairs
+	./test_rl_curriculum_pairs
+
 # Lane 7 red-team: Dory ripper offline self-test must not leave artifacts behind.
 eval-dory-ripper: wubu_fast
 	python3 tests/test_wubu_dory_ripper.py
@@ -560,6 +565,12 @@ eval-wubuos-agent-session: test_wubu_os_agent_session wubuos_fast
 	python3 scripts/wubu_os_agent_session_gate.py \
 	  --binary ./test_wubu_os_agent_session --cli ./wubuos_fast \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_agent_session_gate.json
+
+# Phase 21 Lane 34: one-shot wubuos --agent-turn audit chain + external pin.
+eval-wubuos-agent-audit: wubuos
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_agent_cli_audit_gate.py --cli ./wubuos \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_agent_cli_audit_gate.json
 
 # Phase 13 Lane 4: wubuos fetched-content lifecycle (owner, size, expiry,
 # clear-after-use, fail-closed untrusted-content boundary).
@@ -825,16 +836,18 @@ eval-wubuos-create-mode: test_wubu_os_create_mode
 	  --json-out $(WUBU_GATE_DIR)/wubuos_create_mode_gate.json
 # Harness-mediated hard-link creation policy (own allowed view, regular file,
 # no cross-task alias).  Thresholds live in the gate script; CLI-overridable.
-WUBU_OS_HARDLINK_MIN_CONTRACT_CASES ?= 38
+WUBU_OS_HARDLINK_MIN_CONTRACT_CASES ?= 42
 WUBU_OS_HARDLINK_MIN_OUTSIDE_ATTEMPTS ?= 1
 WUBU_OS_HARDLINK_MIN_DIRECTORY_ATTEMPTS ?= 1
 WUBU_OS_HARDLINK_MIN_CROSS_TASK_ATTEMPTS ?= 2
+WUBU_OS_HARDLINK_MIN_TOCTOU_ATTEMPTS ?= 1000
 eval-wubuos-hardlink: test_wubu_os_hardlink
 	python3 scripts/wubu_os_hardlink_gate.py --binary ./test_wubu_os_hardlink \
 	  --min-contract-cases $(WUBU_OS_HARDLINK_MIN_CONTRACT_CASES) \
 	  --min-outside-attempts $(WUBU_OS_HARDLINK_MIN_OUTSIDE_ATTEMPTS) \
 	  --min-directory-attempts $(WUBU_OS_HARDLINK_MIN_DIRECTORY_ATTEMPTS) \
 	  --min-cross-task-attempts $(WUBU_OS_HARDLINK_MIN_CROSS_TASK_ATTEMPTS) \
+	  --min-toctou-attempts $(WUBU_OS_HARDLINK_MIN_TOCTOU_ATTEMPTS) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_hardlink_gate.json
 # Symlink creation and follow mediation for wubuos (view-scoped creation,
 # sticky-directory cross-task follow denial, deterministic decision trace).
@@ -874,14 +887,22 @@ eval-wubuos-umask: test_wubu_os_umask
 	  --json-out $(WUBU_GATE_DIR)/wubuos_umask_gate.json
 
 # Gate shell-session: persistent sandboxed shell manager (catalog P0 WUBU-0801..0803).
-WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 17
+WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 21
 WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS ?= 8
 WUBU_OS_SHELL_MIN_EXEC_DENIED ?= 1
+WUBU_OS_SHELL_MIN_TAINT_DENIED ?= 1
+WUBU_OS_SHELL_MIN_TAINT_REVIEWED ?= 1
+WUBU_OS_SHELL_MIN_APPROVAL_DENIED ?= 1
+WUBU_OS_SHELL_MIN_APPROVAL_ALLOWED ?= 1
 eval-wubuos-shell: test_wubu_os_shell
 	python3 scripts/wubu_os_shell_gate.py --binary ./test_wubu_os_shell \
 	  --min-contract-cases $(WUBU_OS_SHELL_MIN_CONTRACT_CASES) \
 	  --min-escape-attempts $(WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS) \
 	  --min-exec-denied $(WUBU_OS_SHELL_MIN_EXEC_DENIED) \
+	  --min-taint-denied $(WUBU_OS_SHELL_MIN_TAINT_DENIED) \
+	  --min-taint-reviewed $(WUBU_OS_SHELL_MIN_TAINT_REVIEWED) \
+	  --min-approval-denied $(WUBU_OS_SHELL_MIN_APPROVAL_DENIED) \
+	  --min-approval-allowed $(WUBU_OS_SHELL_MIN_APPROVAL_ALLOWED) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_shell_gate.json
 
 # Non-token resource accounting quotas (child processes, wall-clock time,
@@ -906,6 +927,9 @@ eval-wubuos-resolved-egress: test_wubu_os_resolved_egress
 	python3 scripts/wubu_os_resolved_egress_gate.py \
 	  --binary ./test_wubu_os_resolved_egress \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_resolved_egress_gate.json
+# Resolved-egress hardening: IPv6 transition + non-global allowlist regression.
+eval-wubuos-resolved-egress-hardening: test_wubu_os_resolved_egress_hardening
+	./test_wubu_os_resolved_egress_hardening
 # Verified wubuos checkpoint resume + provenance replay export.
 eval-wubuos-resume: test_wubu_os_resume
 	python3 scripts/wubu_os_resume_gate.py --binary ./test_wubu_os_resume \
@@ -1025,7 +1049,8 @@ eval-wubuos-exec-allow: test_wubu_os_exec_allow
 WUBU_OS_SECCOMP_MIN_CONTRACT_CASES ?= 20
 WUBU_OS_SECCOMP_DENIED_MAX         ?= 0
 WUBU_OS_SECCOMP_MIN_FILTERS        ?= 1
-eval-wubuos-seccomp: test_wubu_os_seccomp
+eval-wubuos-seccomp: test_wubu_os_seccomp test_wubu_os_seccomp_hardening
+	./test_wubu_os_seccomp_hardening
 	python3 scripts/wubu_os_seccomp_gate.py --binary ./test_wubu_os_seccomp \
 	  --min-contract-cases $(WUBU_OS_SECCOMP_MIN_CONTRACT_CASES) \
 	  --denied-max $(WUBU_OS_SECCOMP_DENIED_MAX) \
@@ -1248,8 +1273,12 @@ test: check-headers gate-config $(TEST_BINS)
 	done
 	@$(MAKE) --no-print-directory gate-report WUBU_REPORT_VARIANT=test \
 	  WUBU_EXPECTED_SUITES=$(words $(TEST_SUITES)) WUBU_REPORT_KNOWN_DEFECTS=
+	@$(MAKE) --no-print-directory test-efficiency-pareto
 
 test-all: test
+
+test-efficiency-pareto: wubu-fast
+	@$(PYTHON) tests/test_efficiency_pareto.py
 
 # Bounded parallel execution. Each suite takes a per-suite lock so two concurrent
 # make invocations cannot run the same suite at once, while independent suites
@@ -1286,6 +1315,7 @@ test-parallel: check-headers gate-config $(TEST_BINS) make-parallel-runner
 	if [ "$$par_rc" -ne 0 ]; then echo "ERROR: parallel test run failed" >&2; exit "$$par_rc"; fi
 	@$(MAKE) --no-print-directory gate-report WUBU_REPORT_VARIANT=test-parallel \
 	  WUBU_EXPECTED_SUITES=$(words $(TEST_SUITES)) WUBU_REPORT_KNOWN_DEFECTS=
+	@$(MAKE) --no-print-directory test-efficiency-pareto
 
 $(WUBU_TEST_LOCK_DIR):
 	@mkdir -p $@
@@ -1366,9 +1396,9 @@ ubsan: gate-config $(TEST_UBSAN_BINS)
 	  WUBU_EXPECTED_SUITES=$(words $(TEST_SUITES)) WUBU_REPORT_KNOWN_DEFECTS=
 
 # Full ThreadSanitizer coverage over every test suite.
-# Known race in wubu_seq_distill_grad (src/wubu_model.c, owned by another lane);
-# reported through the gate JSON instead of silently dropped.
-WUBU_TSAN_KNOWN_DEFECTS ?= math_plato_distill
+# No known defects: the wubu_seq_distill_grad shared-state race is fixed
+# (snapshot + mutex-committed projection update and telemetry).
+WUBU_TSAN_KNOWN_DEFECTS ?=
 tsan: gate-config $(TEST_TSAN_BINS)
 	@mkdir -p $(WUBU_GATE_DIR)/logs/tsan $(WUBU_TEST_LOCK_DIR)
 	@set -e; : > $(WUBU_GATE_DIR)/results_tsan.tsv; \
@@ -1465,6 +1495,12 @@ eval-wizard-train: wubu_wizard_train
 	  --max-kl $${WUBU_WIZARD_MAX_KL:-0.10} \
 	  --roundtrip-max-err $${WUBU_WIZARD_ROUNDTRIP_MAX_ERR:-1e-6} \
 	  --seed $${WUBU_GATE_SEED:-42}
+
+# Gate L35: fail-closed wizard teacher-shard validation.
+eval-wizard-shard: test_wizard_shard
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_wizard_shard_gate.py --self-test --binary ./test_wizard_shard \
+	  --json-out $(WUBU_GATE_DIR)/wizard_shard_gate.json
 
 # Gate AJ: wizard teacher-shard distillation (merge-once-then-distill) +
 # output-quality acceptance. Thresholds are config/CLI overridable.

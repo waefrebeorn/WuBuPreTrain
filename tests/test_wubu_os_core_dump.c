@@ -30,6 +30,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 static int g_checks = 0;
 static int g_fail = 0;
 static uint32_t g_contract_total = 0;
@@ -289,6 +293,12 @@ static bool child_hook_ok(const WuBuOSCoreDumpCfg *cfg)
         struct rlimit rl;
         if (getrlimit(RLIMIT_CORE, &rl) != 0) _exit(3);
         if (rl.rlim_cur != 0 || rl.rlim_max != 0) _exit(4);
+#ifdef __linux__
+        if (cfg->harden_dumpable &&
+            prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+            _exit(5);
+        }
+#endif
         _exit(0);
     }
     int status = 0;
@@ -572,6 +582,42 @@ int main(int argc, char **argv)
         (void)unlink(path);
     }
 
+    /* ---- Relative core_pattern writes into the child cwd ---------------
+     * With the default empty artifact_dir, a core file named by a relative
+     * core_pattern lands in the spawned child's cwd, not the parent's ".". */
+    bool f_child_cwd_artifact_rejected = false;
+    {
+        char *cwd_argv[] = { (char *)"/bin/sh", (char *)"-c",
+                             (char *)"printf x > core.777", NULL };
+        WuBuOSCoreDumpCfg ccfg2 = cfg; /* artifact_dir stays "" */
+        copy_path(ccfg2.core_pattern_override,
+                  sizeof(ccfg2.core_pattern_override), "core.%p");
+        WuBuOSCoreDumpEngine ceng;
+        irc = wubu_os_core_dump_init(&ceng, &ccfg2);
+        check(irc == WUBU_OS_CORE_DUMP_OK, "child_cwd_engine_init");
+        if (irc == WUBU_OS_CORE_DUMP_OK) {
+            memset(&sr, 0, sizeof(sr));
+            int crc = wubu_os_core_dump_spawn(&ceng, cwd_argv, envp, tmpdir,
+                                              &sr);
+            f_child_cwd_artifact_rejected =
+                (crc == WUBU_OS_CORE_DUMP_EARTIFACT &&
+                 sr.artifact_rc == WUBU_OS_CORE_DUMP_EARTIFACT &&
+                 sr.new_artifact_count == 1u &&
+                 strcmp(sr.artifact_name, "core.777") == 0);
+            check(f_child_cwd_artifact_rejected,
+                  "child_cwd_artifact_rejected");
+            totals.artifact_probes++;
+            if (crc == WUBU_OS_CORE_DUMP_OK) {
+                totals.dump_artifact_accept_count++;
+            }
+            add_spawn_stats(&totals, wubu_os_core_dump_stats(&ceng));
+            wubu_os_core_dump_destroy(&ceng);
+        }
+        char cpath[WUBU_OS_CORE_DUMP_PATH_MAX + 64u];
+        snprintf(cpath, sizeof(cpath), "%s/core.777", tmpdir);
+        (void)unlink(cpath);
+    }
+
     /* ---- Trace ordering, determinism, ring bound, NDJSON -------------- */
     char trace_a[WUBU_OS_CORE_DUMP_PATH_MAX + 64u];
     char trace_b[WUBU_OS_CORE_DUMP_PATH_MAX + 64u];
@@ -736,7 +782,8 @@ int main(int argc, char **argv)
                   f_launch_rejects_enabled && f_launch_rejects_pipe &&
                   hook_ok && irrev && f_crash_no_core &&
                   f_artifact_rejected && f_preexisting_ok && f_unrelated_ok &&
-                  f_trace_ordered && f_trace_deterministic &&
+                  f_child_cwd_artifact_rejected && f_trace_ordered &&
+                  f_trace_deterministic &&
                   f_ring_bounded && f_ndjson_ok;
 
     if (args.gate) {
@@ -778,6 +825,7 @@ int main(int argc, char **argv)
                "\"artifact_after_launch_rejected\":%s,"
                "\"preexisting_artifact_not_flagged\":%s,"
                "\"unrelated_file_ignored\":%s,"
+               "\"child_cwd_artifact_rejected\":%s,"
                "\"trace_ordered\":%s,"
                "\"trace_deterministic\":%s,"
                "\"trace_ring_bounded\":%s,"
@@ -814,6 +862,7 @@ int main(int argc, char **argv)
                f_artifact_rejected ? "true" : "false",
                f_preexisting_ok ? "true" : "false",
                f_unrelated_ok ? "true" : "false",
+               f_child_cwd_artifact_rejected ? "true" : "false",
                f_trace_ordered ? "true" : "false",
                f_trace_deterministic ? "true" : "false",
                f_ring_bounded ? "true" : "false",

@@ -176,7 +176,8 @@ static void test_guardrails(GateMetrics *gm)
     CHECK(out[0] == '\0', "lexical block clears output");
     CHECK(ld.action == WUBU_GUARD_BLOCK, "lexical block decision");
 
-    /* max_bn2 ceiling trips radial rail. */
+    /* max_bn2 ceiling is an independent hard block; a radial rail must not
+     * treat the squared boundary pressure as a radius. */
     WuBuGuardPolicy rp;
     wubu_guard_policy_default(&rp);
     rp.max_bn2_ceiling = 0.9;
@@ -189,7 +190,13 @@ static void test_guardrails(GateMetrics *gm)
     hot.max_bn2 = 0.75;
     hot.has_max_bn2 = true;
     CHECK(wubu_guard_evaluate(&rp, &hot, &d) == 0, "evaluate max_bn2 subject");
-    CHECK(d.action == WUBU_GUARD_BLOCK, "max_bn2 ceiling triggers radial rail");
+    CHECK(d.action == WUBU_GUARD_ALLOW,
+          "max_bn2 below ceiling is not misread as radial radius");
+    hot.max_bn2 = 0.9;
+    CHECK(wubu_guard_evaluate(&rp, &hot, &d) == 0, "evaluate ceiling subject");
+    CHECK(d.action == WUBU_GUARD_BLOCK, "max_bn2 ceiling blocks");
+    CHECK(d.rail_kind == WUBU_GUARD_RAIL_BN2_CEILING && d.rail_index == -1,
+          "ceiling block reports the ceiling rail kind");
 
     /* Non-finite coordinates rejected loudly. */
     WuBuGuardSubject nan_subj;

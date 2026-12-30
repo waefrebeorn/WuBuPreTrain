@@ -172,6 +172,22 @@ static int aether_reset_pool(WuBuAetherSyncState *st, size_t pool_idx)
     return 0;
 }
 
+/* DiLoCo fast-weight broadcast: every online replica restarts the next round
+ * from the shared checkpoint, so the pseudo-gradient measures only the
+ * current round's local trajectory and never accumulated earlier drift. */
+static void aether_broadcast_shared(WuBuAetherSyncState *st)
+{
+    size_t dim = (size_t)st->dim;
+    for (size_t p = 0u; p < st->n_pools; p++) {
+        WuBuAetherPool *pool = &st->pools[p];
+        if (!pool->online) continue;
+        memcpy(pool->local, st->shared, dim * sizeof(double));
+        memset(pool->pseudo_grad, 0, dim * sizeof(double));
+        pool->delta_norm = 0.0;
+        pool->fresh = false;
+    }
+}
+
 int wubu_aether_sync_set_pool_online(WuBuAetherSyncState *st,
                                      size_t pool_idx, bool online)
 {
@@ -293,6 +309,7 @@ int wubu_aether_sync_outer_step(WuBuAetherSyncState *st,
     }
 
     if (active == 0u || !(weight_sum > cfg->eps)) {
+        aether_broadcast_shared(st);
         st->stalled_rounds++;
         st->round++;
         if (report) {
@@ -356,8 +373,8 @@ int wubu_aether_sync_outer_step(WuBuAetherSyncState *st,
     for (size_t p = 0u; p < st->n_pools; p++) {
         WuBuAetherPool *pool = &st->pools[p];
         if (pool->online && pool->fresh) pool->staleness = 0.0;
-        pool->fresh = false;
     }
+    aether_broadcast_shared(st);
 
     double bn2 = wubu_aether_sync_bn2(st->shared, cfg->dim, c);
     if (bn2 < 0.0) return -1;

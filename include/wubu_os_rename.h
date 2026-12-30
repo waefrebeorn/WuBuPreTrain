@@ -10,11 +10,16 @@
  * wizard-training.
  *
  * This layer does not implement symlink policy, hard-link policy, temporary
- * file creation or a second path revalidator: it canonicalises the existing
- * parent with realpath(), delegates the namespace mutation to renameat2()
- * (RENAME_NOREPLACE / RENAME_EXCHANGE) and refuses anything it cannot make
- * atomic.  Every capacity is supplied by WuBuOSRenameCfg; nothing about a
- * task, view, owner or trace bound is compiled into the module.
+ * file creation or a second content revalidator: it canonicalises the
+ * existing parent with realpath(), then at commit pins both parent
+ * directories inside the allowed view with openat2(RESOLVE_BENEATH) from the
+ * registered view root, verifies their captured identity, and delegates the
+ * namespace mutation to renameat2() on the pinned directory descriptors
+ * (RENAME_NOREPLACE / RENAME_EXCHANGE), refusing anything it cannot make
+ * atomic.  An ancestor swap between the policy check and the commit therefore
+ * cannot redirect the rename outside the view.  Every capacity is supplied by
+ * WuBuOSRenameCfg; nothing about a task, view, owner or trace bound is
+ * compiled into the module.
  */
 #ifndef WUBU_OS_RENAME_H
 #define WUBU_OS_RENAME_H
@@ -142,6 +147,8 @@ typedef struct {
     char     dst[WUBU_OS_RENAME_PATH_MAX];
     WuBuOSRenameIdentity src_identity;
     WuBuOSRenameIdentity dst_identity;
+    WuBuOSRenameIdentity src_parent_identity;
+    WuBuOSRenameIdentity dst_parent_identity;
 } WuBuOSRenameTicket;
 
 typedef struct {
@@ -159,12 +166,17 @@ typedef struct {
     uint64_t trace_records;
     uint64_t trace_dropped;
     uint64_t journal_write_failures;
+    uint64_t view_recheck_denies;
+    uint64_t path_pin_successes;
+    uint64_t path_pin_failures;
     uint64_t chain_digest;
 } WuBuOSRenameStats;
 
 typedef struct {
     char     task_id[WUBU_OS_RENAME_TASK_MAX];
     char     root[WUBU_OS_RENAME_PATH_MAX]; /* canonical allowed-view root   */
+    uint64_t dev;                           /* root identity for commit pin  */
+    uint64_t ino;
 } WuBuOSRenameRoot;
 
 typedef struct {
@@ -235,12 +247,18 @@ int  wubu_os_rename_check(WuBuOSRenameEngine *engine,
                           WuBuOSRenameDecision *out_decision);
 
 /*
- * Phase 2: atomic commit.  Re-verifies the ticket, then:
- *   - destination absent at check -> renameat2(RENAME_NOREPLACE); a created
- *     destination fails closed with EEXIST;
- *   - destination owned by the caller -> renameat2(RENAME_EXCHANGE), then an
- *     atomic identity comparison of the displaced entry; a mismatch is
- *     swapped back and denied.
+ * Phase 2: atomic commit.  Re-verifies the ticket, re-checks that both
+ * canonical paths still lie inside the caller's allowed view, pins both
+ * parent directories with openat2(RESOLVE_BENEATH) from the registered view
+ * root and confirms their captured identity, then:
+ *   - destination absent at check -> renameat2(RENAME_NOREPLACE) on the
+ *     pinned directory descriptors; a created destination fails closed with
+ *     EEXIST;
+ *   - destination owned by the caller -> renameat2(RENAME_EXCHANGE) on the
+ *     pinned directory descriptors, then an atomic identity comparison of
+ *     the displaced entry; a mismatch is swapped back and denied.
+ * An ancestor swap between check and commit therefore cannot redirect the
+ * rename outside the allowed view.
  */
 int  wubu_os_rename_commit(WuBuOSRenameEngine *engine,
                            WuBuOSRenameTicket *ticket,

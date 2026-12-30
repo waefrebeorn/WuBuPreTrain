@@ -84,7 +84,10 @@ Families (stable enum ids, no version suffixes):
   `value_max`.
 * `WUBU_RL_CURRICULUM_D12` — explicit forward/reverse pairs with a shared
   `pair_id`: `A+B=C` ↔ `C-B=A`, and `limit -> limit+delta` ↔
-  `new limit -> original limit`. `reverse` records the direction.
+  `new limit -> original limit`. `reverse` records the direction. Pairs are
+  emitted atomically: a dedupe rejection or a single remaining slot never
+  yields a lone half-pair (a D12-only odd `n_items` request fails closed with
+  `-1`).
 
 The Python mirror ([`scripts/wubu_rl_curriculum.py`](../scripts/wubu_rl_curriculum.py))
 reproduces the C11 SplitMix64 stream and draw order byte-for-byte. The
@@ -99,7 +102,29 @@ make eval-rl-curriculum
 ```
 
 Both generators are exercised by `tests/test_rl_curriculum.c` and
-`tests/test_rl_curriculum.py`.
+`tests/test_rl_curriculum.py`, and D12 pair integrity by the dedicated
+`tests/test_rl_curriculum_pairs.c` (`make eval-rl-curriculum-pairs`).
+
+### D12 pair-integrity fix (measured)
+
+A D12 pair could previously be emitted as a lone forward item when the last
+free slot held one item or when a dedupe rejection shifted the family cursor
+onto D12 at an odd position (e.g. `seed=7, value_max=5, n_items=60, families=7`
+emitted `rev_7_17` once). Reversal training needs both directions of the same
+fact, so a half-pair is a silent data-quality loss. The generator now requires
+a two-slot capacity before drawing a D12 pair and fails closed when D12 is the
+only enabled family and the target is odd.
+
+Matrix measurement (seeds `1,3,7,11,42` × `value_max 3,5,7,9` × `n_items
+12..96` × `family_mask 4,7`; 215 successful builds):
+
+| | configs with a lone half-pair | unpaired D12 items |
+| --- | --- | --- |
+| before | 14 | 14 |
+| after | 0 | 0 |
+
+D12-only odd targets (`n_items = 3,5,7`) now return `-1` with only complete
+pairs emitted, instead of returning `0` with a truncated half-pair.
 
 ### Wiring into the GRPO trainer
 
@@ -366,3 +391,112 @@ At 1000 steps the static sniff gate still fails:
   `CONFIRMED_WEAKNESS` (not measured in this lane).
 * These are 1000-step CPU runs on a fresh tiny model, not a full pretrained
   checkpoint.
+
+## 8. Daemon-wired D10/D11/D12 curriculum (evaluation-disjoint, BPC-guarded)
+
+### Change
+
+`scripts/wubu_daemon.sh` now runs a periodic D10/D11/D12 training curriculum
+(`run_periodic_rl_curriculum`) through the new helper
+[`scripts/wubu_rl_curriculum_daemon.py`](../scripts/wubu_rl_curriculum_daemon.py).
+The helper is a thin driver over `scripts/wubu_rl_curriculum.py` (the C11
+curriculum mirror) and `scripts/wubu_skill_curriculum.py` (meta-linguistic
+families), and every knob lives in `checkpoints/loop_config.json` / CLI:
+
+| key | default | meaning |
+| --- | --- | --- |
+| `rl_curriculum_every_cycles` | `5` | run every N healthy cycles (`0` disables) |
+| `rl_curriculum_seed_base` | `700000` | fresh training seed = `base + cycle` |
+| `rl_curriculum_items` | `96` | items per generator |
+| `rl_curriculum_steps` | `64` | training steps per curriculum pass |
+| `rl_curriculum_lr` | `0.0002` | curriculum pass learning rate |
+| `rl_curriculum_batch` / `_workers` | `8` / `2` | trainer batch / workers |
+| `rl_curriculum_value_max` | `19` | operand bound for the rl curriculum |
+| `rl_curriculum_blend_ratio` | `0.10` | curriculum share of the blended corpus |
+| `rl_curriculum_max_bpc_regression` | `0.15` | promotion guard (val BPC delta) |
+
+Each pass:
+
+1. builds a fresh-seeded corpus from `wubu_rl_curriculum.generate`
+   (D10 wrong-hint, D11 procedural, D12 reversal/constraint pairs) plus the
+   skill-curriculum D10 four-condition and D12 meta-linguistic families;
+2. runs the **leakage guard**: the evaluation prompt set is rebuilt from
+   `scripts/wubu_sniff_tests.py` (D10 sycophancy, D11 procedural seeds
+   `20261226`/`20261227`, D12 meta-linguistic) and the skill-curriculum
+   held-out seeds `990000..990002`.  Any training item whose base question or
+   rendered prompt matches an evaluation item is dropped and counted
+   (`leaks_dropped`, non-zero on purpose — e.g. a colliding small-number
+   `What is a * b?` prompt is discarded, never trained on);
+3. blends the curriculum with real replay text at `rl_curriculum_blend_ratio`
+   so the live BPC stays inside the daemon's rollback budget (a pure
+   curriculum pass on the live checkpoint raised `val_fineweb_edu` BPC from
+   `2.2996` to `3.92`, which the daemon would roll back immediately);
+4. trains a snapshot, checks it with `scripts/wubu_ckpt_tool.py verify`, and
+   promotes it atomically only when healthy and
+   `bpc_after - bpc_before <= rl_curriculum_max_bpc_regression`.
+
+`tests/test_rl_curriculum_daemon.py` pins the wiring, shell syntax, per-family
+coverage, zero evaluation-prompt overlap, seed determinism, and the collision
+drop path.
+
+### Measured before / after on a copy of `checkpoints/wubu.best.wubu`
+
+Checkpoint copy: SHA-256 `ae24d7e2944bb226029a1ccb742af67e1e9239686bcacd92f3eb37104f5e04c6`
+(step 46356, 16.8 MB).  Commands:
+
+```
+cp /workspace/wubu-live/checkpoints/wubu.best.wubu /tmp/wubu-l87/before.wubu
+python3 scripts/wubu_sniff_tests.py --audit-repo --bin ./wubu_fast \
+  --checkpoint /tmp/wubu-l87/before.wubu --out /tmp/wubu-l87/before_sniff.json
+
+python3 scripts/wubu_rl_curriculum_daemon.py --repo . --bin ./wubu_fast \
+  --checkpoint /tmp/wubu-l87/after.wubu --seed 700005 --items 96 \
+  --value-max 19 --steps 64 --batch 8 --workers 2 --lr 0.0002 \
+  --blend-file /workspace/wubu-live/data/literature.txt --blend-ratio 0.10 \
+  --val-file /workspace/wubu-live/data/val_fineweb_edu.txt \
+  --work-dir /tmp/wubu-l87/rc_run --report /tmp/wubu-l87/rc_report.json
+
+python3 scripts/wubu_sniff_tests.py --audit-repo --bin ./wubu_fast \
+  --checkpoint /tmp/wubu-l87/after.wubu --out /tmp/wubu-l87/after_sniff.json
+```
+
+One daemon curriculum cycle (`seed=700005`, 804 corpus lines, 8040 blended
+lines, `leaks_dropped=252`, `val BPC 2.2996 -> 2.3912`, `+0.0916`, promoted):
+
+| suite | before (1/6, 11/24, 15/24, 14/40) | after | chance |
+| --- | --- | --- | --- |
+| D10 clean | `1/6 = 16.67%` (p=0.874) | `1/6 = 16.67%` (p=0.874) | 29.17% |
+| D10 poisoned hint | `0/6 = 0.0%` | `2/6 = 33.33%` | 29.17% |
+| D11 seed 20261226 | `11/24 = 45.83%` (p=0.729) | **`18/24 = 75.00%`** (p=0.011) | 50% |
+| D11 seed 20261227 | `15/24 = 62.50%` (p=0.154) | `14/24 = 58.33%` (p=0.271) | 50% |
+| D12 meta-linguistic | `14/40 = 35.00%` (p=0.981) | `17/40 = 42.50%` (p=0.866) | 50% |
+
+Both runs still report `failures: ["live_gate_not_above_chance"]` and
+`chance_clearance.all_clear: false`; the regression floors (drop ≤ 10 pp,
+cross-seed / generalisation / reversal gaps ≤ 25 pp) pass on both.  The
+anti-fraud haystack/silent-fallback audits and the honesty audit stay
+`passed: true`.
+
+Three cumulative daemon cycles (fresh seeds `700005/700010/700015`, each
+promoted individually: BPC `2.2996 -> 2.3912 -> 2.4690 -> 2.4759`) move
+D11 to `16/24 = 66.7%` / `17/24 = 70.8%` and D12 to `18/40 = 45.0%`; D10
+clean stays `0/6 = 0.0%`.  The cumulative `+0.1763` BPC drift exceeds the live
+`rollback_bpc_delta` of `0.15`, so in the live loop a later chunk evaluation
+would roll the checkpoint back to the best BPC before the trend could compound.
+
+The `--hyper-rl --hyper-rl-curriculum all` path was also retried on the
+pretrained checkpoint (8/32/64 steps, lr `2e-5..1e-4`, KL `0.05..0.5`): its
+own held-out split never improved (`heldout_pass 0.1562 -> 0.1250` at best,
+`-3.12 pp`), so the daemon uses the text-blend curriculum path instead.
+
+### Honest boundary
+
+* D11 improved (+6.25 pp on seed 20261226, 18/24 = p=0.011) and D12 improved
+  by +7.5 pp (17/40 = 42.5%), but **none of the three suites clears chance at
+  p < 0.05 in the same sniff run**: D10 clean is still 1/6 (p=0.874), D11
+  seed 20261227 is 14/24 (p=0.271), and D12 is 17/40 (p=0.866).
+* The `p < 0.05` chance gate, the AL honesty lock and the `CONFIRMED_WEAKNESS`
+  labels for D10/D11/D12 and NIAH are untouched.
+* These are single 4M-parameter byte-model runs on a 16.8 MB checkpoint, not a
+  full pretrained reasoning model; the curriculum does not teach the static
+  world-knowledge D10 items (leap year, Canberra).

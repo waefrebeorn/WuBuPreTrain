@@ -14,7 +14,9 @@
 #include "wubu_wizard_train.h"
 #include "wubu_plato_absorb.h"
 
+#include <errno.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,6 +121,266 @@ int wubu_wizard_train_config_to_model(const WuBuWizardTrainConfig *cfg,
     if (wubu_validate_config(&c, err, sizeof(err)) != 0) return -1;
     *out = c;
     return 0;
+}
+
+/* ------------------------------------------------------------------------- *
+ * SHA-256 digest helpers + canonical config fingerprint
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t total;
+    uint8_t  block[64];
+    size_t   used;
+} WizardSha256;
+
+static uint32_t wizard_rotr32(uint32_t x, unsigned n)
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+static void wizard_sha256_compress(WizardSha256 *ctx, const uint8_t block[64])
+{
+    static const uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)block[i * 4] << 24) |
+               ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] << 8) |
+               ((uint32_t)block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = wizard_rotr32(w[i - 15], 7) ^
+                      wizard_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = wizard_rotr32(w[i - 2], 17) ^
+                      wizard_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2];
+    uint32_t d = ctx->state[3], e = ctx->state[4], f = ctx->state[5];
+    uint32_t g = ctx->state[6], h = ctx->state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = wizard_rotr32(e, 6) ^ wizard_rotr32(e, 11) ^
+                      wizard_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + s1 + ch + K[i] + w[i];
+        uint32_t s0 = wizard_rotr32(a, 2) ^ wizard_rotr32(a, 13) ^
+                      wizard_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c;
+    ctx->state[3] += d; ctx->state[4] += e; ctx->state[5] += f;
+    ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void wizard_sha256_init(WizardSha256 *ctx)
+{
+    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+    ctx->total = 0u;
+    ctx->used = 0u;
+}
+
+static void wizard_sha256_update(WizardSha256 *ctx, const uint8_t *data, size_t len)
+{
+    if (!data || len == 0u) return;
+    ctx->total += (uint64_t)len;
+    while (len > 0u) {
+        size_t room = sizeof(ctx->block) - ctx->used;
+        size_t take = (len < room) ? len : room;
+        memcpy(ctx->block + ctx->used, data, take);
+        ctx->used += take;
+        data += take;
+        len -= take;
+        if (ctx->used == sizeof(ctx->block)) {
+            wizard_sha256_compress(ctx, ctx->block);
+            ctx->used = 0u;
+        }
+    }
+}
+
+static void wizard_sha256_final(WizardSha256 *ctx, uint8_t out[32])
+{
+    uint64_t bits = ctx->total * 8u;
+    uint8_t pad[72];
+    size_t pad_len = (ctx->used < 56u) ? (56u - ctx->used) : (120u - ctx->used);
+    memset(pad, 0, sizeof(pad));
+    pad[0] = 0x80u;
+    for (int i = 0; i < 8; i++) {
+        pad[pad_len + (size_t)i] = (uint8_t)(bits >> (56 - 8 * i));
+    }
+    wizard_sha256_update(ctx, pad, pad_len + 8u);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4]      = (uint8_t)(ctx->state[i] >> 24);
+        out[i * 4 + 1]  = (uint8_t)(ctx->state[i] >> 16);
+        out[i * 4 + 2]  = (uint8_t)(ctx->state[i] >> 8);
+        out[i * 4 + 3]  = (uint8_t)(ctx->state[i]);
+    }
+}
+
+static void wizard_hex_from_bytes(const uint8_t *bytes, size_t n,
+                                  char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u])
+{
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0u; i < n; i++) {
+        hex[i * 2u] = digits[(bytes[i] >> 4) & 0x0fu];
+        hex[i * 2u + 1u] = digits[bytes[i] & 0x0fu];
+    }
+    hex[n * 2u] = '\0';
+}
+
+int wubu_wizard_sha256_bytes(const uint8_t *data, size_t len,
+                             char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u])
+{
+    if (!hex) return -1;
+    if (!data && len > 0u) return -1;
+    WizardSha256 ctx;
+    wizard_sha256_init(&ctx);
+    wizard_sha256_update(&ctx, data, len);
+    uint8_t digest[32];
+    wizard_sha256_final(&ctx, digest);
+    wizard_hex_from_bytes(digest, sizeof(digest), hex);
+    return 0;
+}
+
+int wubu_wizard_sha256_file(const char *path,
+                            char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u])
+{
+    if (!path || !path[0] || !hex) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    WizardSha256 ctx;
+    wizard_sha256_init(&ctx);
+    uint8_t buf[65536];
+    int rc = 0;
+    for (;;) {
+        size_t got = fread(buf, 1u, sizeof(buf), fp);
+        if (got > 0u) wizard_sha256_update(&ctx, buf, got);
+        if (got < sizeof(buf)) {
+            if (ferror(fp)) rc = -1;
+            break;
+        }
+    }
+    fclose(fp);
+    if (rc != 0) return -1;
+    uint8_t digest[32];
+    wizard_sha256_final(&ctx, digest);
+    wizard_hex_from_bytes(digest, sizeof(digest), hex);
+    return 0;
+}
+
+static void wizard_digest_zero(char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u])
+{
+    memset(hex, '0', WUBU_WIZARD_DIGEST_HEX_CHARS);
+    hex[WUBU_WIZARD_DIGEST_HEX_CHARS] = '\0';
+}
+
+static bool wizard_hex_digest_valid(const char *hex)
+{
+    if (!hex) return false;
+    for (size_t i = 0u; i < WUBU_WIZARD_DIGEST_HEX_CHARS; i++) {
+        char c = hex[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return hex[WUBU_WIZARD_DIGEST_HEX_CHARS] == '\0';
+}
+
+static void wizard_hex_lower(char *hex)
+{
+    if (!hex) return;
+    for (size_t i = 0u; hex[i]; i++) {
+        if (hex[i] >= 'A' && hex[i] <= 'F') hex[i] = (char)(hex[i] - 'A' + 'a');
+    }
+}
+
+static int wizard_buf_appendf(char *buf, size_t cap, size_t *off,
+                              const char *fmt, ...)
+{
+    if (!buf || !off || *off >= cap) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *off, cap - *off, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *off) return -1;
+    *off += (size_t)n;
+    return 0;
+}
+
+/* Canonical, locale-independent serialization of every resolved numeric
+ * config field plus the seed. Doubles use %.17g so the digest is stable. */
+int wubu_wizard_config_sha256(const WuBuWizardTrainConfig *cfg,
+                              char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u])
+{
+    if (!cfg || !hex) return -1;
+    char buf[4096];
+    size_t off = 0u;
+    int rc = wizard_buf_appendf(
+        buf, sizeof(buf), &off,
+        "wubu_wizard_train_config;"
+        "n_layers=%llu;d_model=%llu;n_heads=%llu;d_ff=%llu;"
+        "vocab_size=%llu;ctx_len=%llu;teacher_dim=%llu;"
+        "steps=%llu;batch_size=%llu;teacher_steps=%llu;"
+        "warmup_steps=%llu;seed=%llu;"
+        "lr_max=%.17g;lr_min=%.17g;weight_decay=%.17g;grad_clip=%.17g;"
+        "adam_beta1=%.17g;adam_beta2=%.17g;adam_eps=%.17g;"
+        "curvature=%.17g;max_norm_ratio=%.17g;eps=%.17g;"
+        "power_iters=%llu;max_rows=%llu;target_row_offset=%llu;"
+        "temperature=%.17g;alpha_kl=%.17g;alpha_repr=%.17g;"
+        "probe_count=%llu;"
+        "min_bpc_gain=%.17g;min_retention_bpc_gain=%.17g;"
+        "min_absorb_bpc_gain=%.17g;max_bn2=%.17g;bn2_guard_margin=%.17g;"
+        "max_kl=%.17g;roundtrip_max_err=%.17g;",
+        (unsigned long long)cfg->n_layers,
+        (unsigned long long)cfg->d_model,
+        (unsigned long long)cfg->n_heads,
+        (unsigned long long)cfg->d_ff,
+        (unsigned long long)cfg->vocab_size,
+        (unsigned long long)cfg->ctx_len,
+        (unsigned long long)cfg->teacher_dim,
+        (unsigned long long)cfg->steps,
+        (unsigned long long)cfg->batch_size,
+        (unsigned long long)cfg->teacher_steps,
+        (unsigned long long)cfg->warmup_steps,
+        (unsigned long long)cfg->seed,
+        cfg->lr_max, cfg->lr_min, cfg->weight_decay, cfg->grad_clip,
+        cfg->adam_beta1, cfg->adam_beta2, cfg->adam_eps,
+        cfg->curvature, cfg->max_norm_ratio, cfg->eps,
+        (unsigned long long)cfg->power_iters,
+        (unsigned long long)cfg->max_rows,
+        (unsigned long long)cfg->target_row_offset,
+        cfg->temperature, cfg->alpha_kl, cfg->alpha_repr,
+        (unsigned long long)cfg->probe_count,
+        cfg->min_bpc_gain, cfg->min_retention_bpc_gain,
+        cfg->min_absorb_bpc_gain, cfg->max_bn2, cfg->bn2_guard_margin,
+        cfg->max_kl, cfg->roundtrip_max_err);
+    if (rc != 0) return -1;
+    return wubu_wizard_sha256_bytes((const uint8_t *)buf, off, hex);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -741,6 +1003,13 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     WuBuWizardTrainReport local;
     memset(&local, 0, sizeof(local));
     local.status = -1;
+    wizard_digest_zero(local.train_sha256);
+    wizard_digest_zero(local.val_sha256);
+    wizard_digest_zero(local.teacher_sha256);
+    wizard_digest_zero(local.warm_start_sha256);
+    wizard_digest_zero(local.checkpoint_sha256);
+    wizard_digest_zero(local.config_sha256);
+    local.trace_head[0] = '\0';
     if (!cfg) return -1;
     if (cfg->steps == 0u || cfg->batch_size == 0u || cfg->steps > 100000u) return -1;
     if (!(cfg->min_bpc_gain >= 0.0) || !(cfg->min_retention_bpc_gain >= 0.0) ||
@@ -754,33 +1023,62 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
         return -1;
     }
 
+    if (cfg->trace_head && cfg->trace_head[0]) {
+        if (!wizard_hex_digest_valid(cfg->trace_head)) {
+            if (report) *report = local;
+            return -1;
+        }
+        memcpy(local.trace_head, cfg->trace_head, WUBU_WIZARD_DIGEST_HEX_CHARS);
+        local.trace_head[WUBU_WIZARD_DIGEST_HEX_CHARS] = '\0';
+        wizard_hex_lower(local.trace_head);
+    }
+    if (wubu_wizard_config_sha256(cfg, local.config_sha256) != 0) {
+        if (report) *report = local;
+        return -1;
+    }
+
     /* Corpus: explicit files when provided, deterministic synthesis otherwise. */
     uint8_t *train = NULL;
     uint8_t *val = NULL;
     size_t train_len = 0u;
     size_t val_len = 0u;
-    bool synth_train = false;
-    bool synth_val = false;
     if (cfg->train_path && cfg->train_path[0]) {
         if (wizard_read_file(cfg->train_path, &train, &train_len) != 0) goto cleanup;
+        if (wubu_wizard_sha256_bytes(train, train_len, local.train_sha256) != 0) {
+            goto cleanup;
+        }
     } else {
         train_len = 8192u;
         train = (uint8_t *)malloc(train_len);
         if (!train) goto cleanup;
         wizard_fill_corpus(train, train_len, cfg->seed ^ UINT64_C(0xA1B2C3D4E5F60718));
-        synth_train = true;
+        local.train_synthetic = true;
+        wizard_digest_zero(local.train_sha256);
     }
     if (cfg->val_path && cfg->val_path[0]) {
         if (wizard_read_file(cfg->val_path, &val, &val_len) != 0) goto cleanup;
+        if (wubu_wizard_sha256_bytes(val, val_len, local.val_sha256) != 0) goto cleanup;
     } else {
         val_len = 2048u;
         val = (uint8_t *)malloc(val_len);
         if (!val) goto cleanup;
         wizard_fill_corpus(val, val_len, cfg->seed ^ UINT64_C(0x0F1E2D3C4B5A6978));
-        synth_val = true;
+        local.val_synthetic = true;
+        wizard_digest_zero(local.val_sha256);
     }
-    (void)synth_train;
-    (void)synth_val;
+
+    /* Teacher shard and warm-start checkpoint digests (exact file bytes). */
+    if (cfg->teacher_path && cfg->teacher_path[0]) {
+        if (wubu_wizard_sha256_file(cfg->teacher_path, local.teacher_sha256) != 0) {
+            goto cleanup;
+        }
+    }
+    if (cfg->warm_start_path && cfg->warm_start_path[0]) {
+        if (wubu_wizard_sha256_file(cfg->warm_start_path,
+                                    local.warm_start_sha256) != 0) {
+            goto cleanup;
+        }
+    }
 
     /* Random-init control: identical config + seed, untouched. */
     WuBuModel control;
@@ -915,6 +1213,11 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
             wubu_free(&student); wubu_free(&teacher);
             goto cleanup;
         }
+        if (wubu_wizard_sha256_file(cfg->save_path,
+                                    local.checkpoint_sha256) != 0) {
+            wubu_free(&student); wubu_free(&teacher);
+            goto cleanup;
+        }
     } else {
         local.byte_exact_reload = true;
         local.reloaded_params = (uint64_t)student.n_params;
@@ -965,4 +1268,404 @@ cleanup:
     free(val);
     if (report) *report = local;
     return -1;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Training receipt: deterministic write + fail-closed offline verification
+ * ------------------------------------------------------------------------- */
+
+enum {
+    WIZ_RECEIPT_SCHEMA            = 1u << 0,
+    WIZ_RECEIPT_STATUS            = 1u << 1,
+    WIZ_RECEIPT_SEED              = 1u << 2,
+    WIZ_RECEIPT_CONTROL_BPC       = 1u << 3,
+    WIZ_RECEIPT_BASE_BPC          = 1u << 4,
+    WIZ_RECEIPT_ABSORB_BPC_GAIN   = 1u << 5,
+    WIZ_RECEIPT_ABSORBED_BPC      = 1u << 6,
+    WIZ_RECEIPT_STUDENT_BPC       = 1u << 7,
+    WIZ_RECEIPT_BPC_GAIN          = 1u << 8,
+    WIZ_RECEIPT_RETENTION_GAIN    = 1u << 9,
+    WIZ_RECEIPT_TRAIN_SYNTHETIC   = 1u << 10,
+    WIZ_RECEIPT_VAL_SYNTHETIC     = 1u << 11,
+    WIZ_RECEIPT_TRAIN_SHA256      = 1u << 12,
+    WIZ_RECEIPT_VAL_SHA256        = 1u << 13,
+    WIZ_RECEIPT_TEACHER_SHA256    = 1u << 14,
+    WIZ_RECEIPT_WARM_START_SHA256 = 1u << 15,
+    WIZ_RECEIPT_CHECKPOINT_SHA256 = 1u << 16,
+    WIZ_RECEIPT_CONFIG_SHA256     = 1u << 17,
+    WIZ_RECEIPT_TRACE_HEAD        = 1u << 18,
+    WIZ_RECEIPT_ALL               = (1u << 19) - 1u
+};
+
+typedef struct {
+    char schema[32];
+    long long status;
+    unsigned long long seed;
+    double control_bpc;
+    double base_bpc;
+    double absorb_bpc_gain;
+    double absorbed_bpc;
+    double student_bpc;
+    double bpc_gain;
+    double retention_bpc_gain;
+    int train_synthetic;
+    int val_synthetic;
+    char train_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char val_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char teacher_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char warm_start_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char checkpoint_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char config_sha256[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    char trace_head[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    uint32_t seen;
+} WizardReceipt;
+
+int wubu_wizard_train_write_receipt(const WuBuWizardTrainConfig *cfg,
+                                    const WuBuWizardTrainReport *report,
+                                    const char *path)
+{
+    if (!cfg || !report || !path || !path[0]) return -1;
+    if (report->status != 0) return -1;
+    if (!isfinite(report->control_bpc) || !isfinite(report->base_bpc) ||
+        !isfinite(report->absorb_bpc_gain) || !isfinite(report->absorbed_bpc) ||
+        !isfinite(report->student_bpc) || !isfinite(report->bpc_gain) ||
+        !isfinite(report->retention_bpc_gain)) return -1;
+    if (!wizard_hex_digest_valid(report->train_sha256) ||
+        !wizard_hex_digest_valid(report->val_sha256) ||
+        !wizard_hex_digest_valid(report->teacher_sha256) ||
+        !wizard_hex_digest_valid(report->warm_start_sha256) ||
+        !wizard_hex_digest_valid(report->checkpoint_sha256) ||
+        !wizard_hex_digest_valid(report->config_sha256)) return -1;
+
+    char trace[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    trace[0] = '\0';
+    if (report->trace_head[0] != '\0') {
+        if (!wizard_hex_digest_valid(report->trace_head)) return -1;
+        memcpy(trace, report->trace_head, WUBU_WIZARD_DIGEST_HEX_CHARS);
+        trace[WUBU_WIZARD_DIGEST_HEX_CHARS] = '\0';
+        wizard_hex_lower(trace);
+    }
+
+    FILE *fp = fopen(path, "w");
+    if (!fp) return -1;
+    fprintf(fp,
+        "{\"schema\":\"wubu_wizard_train\",\"status\":%d,"
+        "\"seed\":%llu,\"control_bpc\":%.17g,\"base_bpc\":%.17g,"
+        "\"absorb_bpc_gain\":%.17g,\"absorbed_bpc\":%.17g,"
+        "\"student_bpc\":%.17g,\"bpc_gain\":%.17g,"
+        "\"retention_bpc_gain\":%.17g,"
+        "\"train_synthetic\":%s,\"val_synthetic\":%s,"
+        "\"train_sha256\":\"%s\",\"val_sha256\":\"%s\","
+        "\"teacher_sha256\":\"%s\",\"warm_start_sha256\":\"%s\","
+        "\"checkpoint_sha256\":\"%s\",\"config_sha256\":\"%s\","
+        "\"trace_head\":\"%s\"}\n",
+        (int)report->status,
+        (unsigned long long)cfg->seed,
+        report->control_bpc, report->base_bpc,
+        report->absorb_bpc_gain, report->absorbed_bpc,
+        report->student_bpc, report->bpc_gain,
+        report->retention_bpc_gain,
+        report->train_synthetic ? "true" : "false",
+        report->val_synthetic ? "true" : "false",
+        report->train_sha256, report->val_sha256,
+        report->teacher_sha256, report->warm_start_sha256,
+        report->checkpoint_sha256, report->config_sha256,
+        trace);
+    if (fclose(fp) != 0) return -1;
+    return 0;
+}
+
+static const char *wizard_json_skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+static int wizard_json_parse_string(const char **pp, char *out, size_t cap)
+{
+    const char *p = *pp;
+    if (*p != '"') return -1;
+    p++;
+    size_t n = 0u;
+    while (*p != '\0' && *p != '"') {
+        char c = *p;
+        if (c == '\\' || (unsigned char)c < 0x20u) return -1;
+        if (n + 1u >= cap) return -1;
+        out[n++] = c;
+        p++;
+    }
+    if (*p != '"') return -1;
+    out[n] = '\0';
+    *pp = p + 1;
+    return 0;
+}
+
+static int wizard_json_parse_double(const char **pp, double *out)
+{
+    const char *p = *pp;
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p || errno != 0 || !isfinite(v)) return -1;
+    if (!(*end == ',' || *end == '}' || *end == ' ' || *end == '\t' ||
+          *end == '\n' || *end == '\r')) return -1;
+    *out = v;
+    *pp = end;
+    return 0;
+}
+
+static int wizard_json_parse_i64(const char **pp, long long *out)
+{
+    const char *p = *pp;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(p, &end, 10);
+    if (end == p || errno != 0) return -1;
+    if (!(*end == ',' || *end == '}' || *end == ' ' || *end == '\t' ||
+          *end == '\n' || *end == '\r')) return -1;
+    *out = v;
+    *pp = end;
+    return 0;
+}
+
+static int wizard_json_parse_bool(const char **pp, int *out)
+{
+    if (strncmp(*pp, "true", 4u) == 0) { *pp += 4; *out = 1; return 0; }
+    if (strncmp(*pp, "false", 5u) == 0) { *pp += 5; *out = 0; return 0; }
+    return -1;
+}
+
+static int wizard_receipt_parse(const char *text, WizardReceipt *out)
+{
+    memset(out, 0, sizeof(*out));
+    const char *p = wizard_json_skip_ws(text);
+    if (*p != '{') return -1;
+    p++;
+    for (;;) {
+        p = wizard_json_skip_ws(p);
+        if (*p == '}') { p++; break; }
+        char key[64];
+        if (wizard_json_parse_string(&p, key, sizeof(key)) != 0) return -1;
+        p = wizard_json_skip_ws(p);
+        if (*p != ':') return -1;
+        p = wizard_json_skip_ws(p + 1);
+
+        int rc;
+        if (strcmp(key, "schema") == 0) {
+            if (out->seen & WIZ_RECEIPT_SCHEMA) return -1;
+            out->seen |= WIZ_RECEIPT_SCHEMA;
+            rc = wizard_json_parse_string(&p, out->schema, sizeof(out->schema));
+        } else if (strcmp(key, "status") == 0) {
+            if (out->seen & WIZ_RECEIPT_STATUS) return -1;
+            out->seen |= WIZ_RECEIPT_STATUS;
+            rc = wizard_json_parse_i64(&p, &out->status);
+        } else if (strcmp(key, "seed") == 0) {
+            if (out->seen & WIZ_RECEIPT_SEED) return -1;
+            out->seen |= WIZ_RECEIPT_SEED;
+            long long s = 0;
+            rc = wizard_json_parse_i64(&p, &s);
+            if (rc == 0) out->seed = (unsigned long long)s;
+        } else if (strcmp(key, "control_bpc") == 0) {
+            if (out->seen & WIZ_RECEIPT_CONTROL_BPC) return -1;
+            out->seen |= WIZ_RECEIPT_CONTROL_BPC;
+            rc = wizard_json_parse_double(&p, &out->control_bpc);
+        } else if (strcmp(key, "base_bpc") == 0) {
+            if (out->seen & WIZ_RECEIPT_BASE_BPC) return -1;
+            out->seen |= WIZ_RECEIPT_BASE_BPC;
+            rc = wizard_json_parse_double(&p, &out->base_bpc);
+        } else if (strcmp(key, "absorb_bpc_gain") == 0) {
+            if (out->seen & WIZ_RECEIPT_ABSORB_BPC_GAIN) return -1;
+            out->seen |= WIZ_RECEIPT_ABSORB_BPC_GAIN;
+            rc = wizard_json_parse_double(&p, &out->absorb_bpc_gain);
+        } else if (strcmp(key, "absorbed_bpc") == 0) {
+            if (out->seen & WIZ_RECEIPT_ABSORBED_BPC) return -1;
+            out->seen |= WIZ_RECEIPT_ABSORBED_BPC;
+            rc = wizard_json_parse_double(&p, &out->absorbed_bpc);
+        } else if (strcmp(key, "student_bpc") == 0) {
+            if (out->seen & WIZ_RECEIPT_STUDENT_BPC) return -1;
+            out->seen |= WIZ_RECEIPT_STUDENT_BPC;
+            rc = wizard_json_parse_double(&p, &out->student_bpc);
+        } else if (strcmp(key, "bpc_gain") == 0) {
+            if (out->seen & WIZ_RECEIPT_BPC_GAIN) return -1;
+            out->seen |= WIZ_RECEIPT_BPC_GAIN;
+            rc = wizard_json_parse_double(&p, &out->bpc_gain);
+        } else if (strcmp(key, "retention_bpc_gain") == 0) {
+            if (out->seen & WIZ_RECEIPT_RETENTION_GAIN) return -1;
+            out->seen |= WIZ_RECEIPT_RETENTION_GAIN;
+            rc = wizard_json_parse_double(&p, &out->retention_bpc_gain);
+        } else if (strcmp(key, "train_synthetic") == 0) {
+            if (out->seen & WIZ_RECEIPT_TRAIN_SYNTHETIC) return -1;
+            out->seen |= WIZ_RECEIPT_TRAIN_SYNTHETIC;
+            rc = wizard_json_parse_bool(&p, &out->train_synthetic);
+        } else if (strcmp(key, "val_synthetic") == 0) {
+            if (out->seen & WIZ_RECEIPT_VAL_SYNTHETIC) return -1;
+            out->seen |= WIZ_RECEIPT_VAL_SYNTHETIC;
+            rc = wizard_json_parse_bool(&p, &out->val_synthetic);
+        } else if (strcmp(key, "train_sha256") == 0) {
+            if (out->seen & WIZ_RECEIPT_TRAIN_SHA256) return -1;
+            out->seen |= WIZ_RECEIPT_TRAIN_SHA256;
+            rc = wizard_json_parse_string(&p, out->train_sha256,
+                                          sizeof(out->train_sha256));
+        } else if (strcmp(key, "val_sha256") == 0) {
+            if (out->seen & WIZ_RECEIPT_VAL_SHA256) return -1;
+            out->seen |= WIZ_RECEIPT_VAL_SHA256;
+            rc = wizard_json_parse_string(&p, out->val_sha256,
+                                          sizeof(out->val_sha256));
+        } else if (strcmp(key, "teacher_sha256") == 0) {
+            if (out->seen & WIZ_RECEIPT_TEACHER_SHA256) return -1;
+            out->seen |= WIZ_RECEIPT_TEACHER_SHA256;
+            rc = wizard_json_parse_string(&p, out->teacher_sha256,
+                                          sizeof(out->teacher_sha256));
+        } else if (strcmp(key, "warm_start_sha256") == 0) {
+            if (out->seen & WIZ_RECEIPT_WARM_START_SHA256) return -1;
+            out->seen |= WIZ_RECEIPT_WARM_START_SHA256;
+            rc = wizard_json_parse_string(&p, out->warm_start_sha256,
+                                          sizeof(out->warm_start_sha256));
+        } else if (strcmp(key, "checkpoint_sha256") == 0) {
+            if (out->seen & WIZ_RECEIPT_CHECKPOINT_SHA256) return -1;
+            out->seen |= WIZ_RECEIPT_CHECKPOINT_SHA256;
+            rc = wizard_json_parse_string(&p, out->checkpoint_sha256,
+                                          sizeof(out->checkpoint_sha256));
+        } else if (strcmp(key, "config_sha256") == 0) {
+            if (out->seen & WIZ_RECEIPT_CONFIG_SHA256) return -1;
+            out->seen |= WIZ_RECEIPT_CONFIG_SHA256;
+            rc = wizard_json_parse_string(&p, out->config_sha256,
+                                          sizeof(out->config_sha256));
+        } else if (strcmp(key, "trace_head") == 0) {
+            if (out->seen & WIZ_RECEIPT_TRACE_HEAD) return -1;
+            out->seen |= WIZ_RECEIPT_TRACE_HEAD;
+            rc = wizard_json_parse_string(&p, out->trace_head,
+                                          sizeof(out->trace_head));
+        } else {
+            return -1; /* unknown key: fail closed */
+        }
+        if (rc != 0) return -1;
+
+        p = wizard_json_skip_ws(p);
+        if (*p == ',') {
+            p = wizard_json_skip_ws(p + 1);
+            if (*p == '}') return -1; /* trailing comma: malformed */
+            continue;
+        }
+        if (*p == '}') { p++; break; }
+        return -1;
+    }
+    p = wizard_json_skip_ws(p);
+    if (*p != '\0') return -1;
+    if (out->seen != WIZ_RECEIPT_ALL) return -1;
+    return 0;
+}
+
+static char *wizard_read_text_file(const char *path, size_t cap)
+{
+    uint8_t *raw = NULL;
+    size_t n = 0u;
+    if (wizard_read_file(path, &raw, &n) != 0) return NULL;
+    if (n > cap) { free(raw); return NULL; }
+    char *text = (char *)malloc(n + 1u);
+    if (!text) { free(raw); return NULL; }
+    if (n > 0u) memcpy(text, raw, n);
+    text[n] = '\0';
+    free(raw);
+    if (strlen(text) != n) { free(text); return NULL; }
+    return text;
+}
+
+static bool wizard_close_enough(double a, double b)
+{
+    if (!isfinite(a) || !isfinite(b)) return false;
+    double scale = fmax(1.0, fmax(fabs(a), fabs(b)));
+    return fabs(a - b) <= 1e-9 * scale;
+}
+
+static int wizard_pin_hex_equal(const char *pin, const char *digest)
+{
+    if (!wizard_hex_digest_valid(pin)) return -1;
+    char norm[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    memcpy(norm, pin, WUBU_WIZARD_DIGEST_HEX_CHARS);
+    norm[WUBU_WIZARD_DIGEST_HEX_CHARS] = '\0';
+    wizard_hex_lower(norm);
+    return (strcmp(norm, digest) == 0) ? 0 : -1;
+}
+
+int wubu_wizard_train_verify_receipt(const char *receipt_path,
+                                     const WuBuWizardTrainConfig *cfg,
+                                     const char *expect_train_sha256,
+                                     const char *expect_checkpoint_sha256)
+{
+    if (!receipt_path || !receipt_path[0] || !cfg) return -1;
+    char *text = wizard_read_text_file(receipt_path, 65536u);
+    if (!text) return -1;
+
+    WizardReceipt rec;
+    char hex[WUBU_WIZARD_DIGEST_HEX_CHARS + 1u];
+    int rc = -1;
+
+    if (wizard_receipt_parse(text, &rec) != 0) goto done;
+    if (strcmp(rec.schema, "wubu_wizard_train") != 0) goto done;
+    if (rec.status != 0) goto done;
+    if (rec.seed != cfg->seed) goto done;
+
+    bool train_synth = !(cfg->train_path && cfg->train_path[0]);
+    bool val_synth = !(cfg->val_path && cfg->val_path[0]);
+    if ((rec.train_synthetic != 0) != train_synth) goto done;
+    if ((rec.val_synthetic != 0) != val_synth) goto done;
+
+    if (!isfinite(rec.control_bpc) || !isfinite(rec.base_bpc) ||
+        !isfinite(rec.absorb_bpc_gain) || !isfinite(rec.absorbed_bpc) ||
+        !isfinite(rec.student_bpc) || !isfinite(rec.bpc_gain) ||
+        !isfinite(rec.retention_bpc_gain)) goto done;
+    if (!wizard_close_enough(rec.absorb_bpc_gain,
+                             rec.base_bpc - rec.absorbed_bpc)) goto done;
+    if (!wizard_close_enough(rec.retention_bpc_gain,
+                             rec.absorbed_bpc - rec.student_bpc)) goto done;
+    if (!wizard_close_enough(rec.bpc_gain,
+                             rec.control_bpc - rec.student_bpc)) goto done;
+
+    if (train_synth) wizard_digest_zero(hex);
+    else if (wubu_wizard_sha256_file(cfg->train_path, hex) != 0) goto done;
+    if (strcmp(hex, rec.train_sha256) != 0) goto done;
+
+    if (val_synth) wizard_digest_zero(hex);
+    else if (wubu_wizard_sha256_file(cfg->val_path, hex) != 0) goto done;
+    if (strcmp(hex, rec.val_sha256) != 0) goto done;
+
+    if (!(cfg->teacher_path && cfg->teacher_path[0])) goto done;
+    if (wubu_wizard_sha256_file(cfg->teacher_path, hex) != 0) goto done;
+    if (strcmp(hex, rec.teacher_sha256) != 0) goto done;
+
+    if (cfg->warm_start_path && cfg->warm_start_path[0]) {
+        if (wubu_wizard_sha256_file(cfg->warm_start_path, hex) != 0) goto done;
+    } else {
+        wizard_digest_zero(hex);
+    }
+    if (strcmp(hex, rec.warm_start_sha256) != 0) goto done;
+
+    if (!(cfg->save_path && cfg->save_path[0])) goto done;
+    if (wubu_wizard_sha256_file(cfg->save_path, hex) != 0) goto done;
+    if (strcmp(hex, rec.checkpoint_sha256) != 0) goto done;
+
+    if (wubu_wizard_config_sha256(cfg, hex) != 0) goto done;
+    if (strcmp(hex, rec.config_sha256) != 0) goto done;
+
+    if (rec.trace_head[0] != '\0' && !wizard_hex_digest_valid(rec.trace_head)) {
+        goto done;
+    }
+    if (cfg->trace_head && cfg->trace_head[0]) {
+        if (wizard_pin_hex_equal(cfg->trace_head, rec.trace_head) != 0) goto done;
+    }
+    if (expect_train_sha256 && expect_train_sha256[0]) {
+        if (wizard_pin_hex_equal(expect_train_sha256, rec.train_sha256) != 0) {
+            goto done;
+        }
+    }
+    if (expect_checkpoint_sha256 && expect_checkpoint_sha256[0]) {
+        if (wizard_pin_hex_equal(expect_checkpoint_sha256,
+                                 rec.checkpoint_sha256) != 0) goto done;
+    }
+
+    rc = 0;
+done:
+    free(text);
+    return rc;
 }

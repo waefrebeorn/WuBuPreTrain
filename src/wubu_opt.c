@@ -141,10 +141,7 @@ static double opt_sum_sq_avx512(const double *x, size_t d)
         __m512d v = _mm512_loadu_pd(x + i);
         acc0 = _mm512_fmadd_pd(v, v, acc0);
     }
-    double lane[8];
-    _mm512_storeu_pd(lane, acc0);
-    double acc = 0.0;
-    for (int k = 0; k < 8; k++) acc += lane[k];
+    double acc = _mm512_reduce_add_pd(acc0);
     for (; i < d; i++) acc += x[i] * x[i];
     return acc;
 }
@@ -232,10 +229,7 @@ static double opt_dot_f64_avx512(const float *a, const float *b, size_t n)
         __m512d b0 = _mm512_cvtps_pd(_mm256_loadu_ps(b + i));
         acc0 = _mm512_fmadd_pd(a0, b0, acc0);
     }
-    double lane[8];
-    _mm512_storeu_pd(lane, acc0);
-    double acc = 0.0;
-    for (int k = 0; k < 8; k++) acc += lane[k];
+    double acc = _mm512_reduce_add_pd(acc0);
     for (; i < n; i++) acc += (double)a[i] * (double)b[i];
     return acc;
 }
@@ -430,11 +424,8 @@ static void opt_scan_sq_pair_avx512(const double *g, const double *x, size_t d,
     }
     g0 = _mm512_add_pd(g0, g1);
     x0 = _mm512_add_pd(x0, x1);
-    double gl[8], xl[8];
-    _mm512_storeu_pd(gl, g0);
-    _mm512_storeu_pd(xl, x0);
-    double g2 = 0.0, x2 = 0.0;
-    for (int k = 0; k < 8; k++) { g2 += gl[k]; x2 += xl[k]; }
+    double g2 = _mm512_reduce_add_pd(g0);
+    double x2 = _mm512_reduce_add_pd(x0);
     for (; i < d; i++) {
         g2 += g[i] * g[i];
         x2 += x[i] * x[i];

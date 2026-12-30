@@ -20,9 +20,15 @@ in symbols or filenames.
    - Exact CFG mask (`WuBuCfgGrammar`) and byte-level JSON grammar
      (`WuBuJsonGrammar`) with schema-free object/array/string/number/literal support,
      escapes, and `\uXXXX`.
-2. **Speculative / MTP parallel draft-verify** — `wubu_speculative_verify`
+2. **Speculative / MTP parallel draft-verify** — `wubu_speculative_verify`,
+   `wubu_speculative_verify_greedy`, `wubu_mtp_spec_decode`
    - Multiple draft tokens, exact rejection sampling with residual distribution
      `max(0, p - q)` normalized. The first emitted token is provably distributed as `p`.
+   - `wubu_mtp_spec_decode` stochastic mode draws each draft proposal from the
+     draft row conditioned on the chain it actually rolled forward and verifies
+     those exact proposals against target rows sharing the same prefix, so the
+     emitted sequence is distributed exactly as the target model (greedy mode
+     remains token-identical to verifier-only greedy decoding).
    - Accumulating `WuBuSpecStats` reports acceptance rate and measured target-call speedup.
 3. **Masked diffusion / rectified-flow canvas** — `wubu_diffusion_unmask`,
    `wubu_rectified_flow_integrate`
@@ -89,6 +95,14 @@ Best-of-N, reranking, Omni) expose dedicated entry points in the same header.
    while the model's unmasked top-1 byte (171) is provably masked out by the JSON
    grammar.
 
+3. **Stochastic MTP exactness gate (closed-form oracle).**
+   `tests/test_flex_infer_mtp_exact.c` drives `wubu_mtp_spec_decode` with a 4-token
+   Markov target and a deliberately mismatched draft model, then compares the
+   empirical two-token histogram against the closed-form target joint distribution.
+   Gate: total-variation distance `< 0.02` over 120,000 draws. Measured `0.00248`
+   after the proposal-chain repair versus `0.16368` before it; greedy exactness
+   (6/6 prompts) and self-draft exactness (TV `0.00380`) are also asserted.
+
 All gates are wired into the repository Makefile so they always compile and run:
 `make all` (builds `wubu_pretrain`/`wubu`, which now link `wubu_flex_infer.c`),
 `make test`, `make test-all`, `make san`, `make san-all`, and `make clean`.
@@ -124,6 +138,7 @@ cc -std=c11 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L -O2 \
 | CFG/JSON constrained outputs | 64/64 valid | 64/64 valid |
 | Speculative TV distance | < 0.02 (20,000 draws) | 0.00635 |
 | Speculative acceptance speedup | >= 2.0x | 4.543x (acceptance 0.9531) |
+| Stochastic MTP TV distance (`test_flex_infer_mtp_exact`) | < 0.02 (120,000 draws) | 0.00248 (was 0.16368) |
 | Masked diffusion reconstruction | >= 98% in <= 8 steps | 100.0% in 6 steps |
 | Rectified-flow RGB canvas error | exact reconstruction | max abs err 5.96e-08 |
 | Pondering easy-token compute | >= 2.0x reduction | 2.286x (hard accuracy 100%) |

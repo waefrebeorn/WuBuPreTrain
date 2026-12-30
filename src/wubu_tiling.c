@@ -288,9 +288,13 @@ static bool wubu_tile_layout(size_t mt, size_t nt, size_t kt, bool use_reg_f16,
         !wubu_safe_add(alloc_total, out->ar_sz, &alloc_total) ||
         !wubu_safe_add(alloc_total, out->br_sz, &alloc_total)) return false;
 
+    /* The C accumulator tile only exists on the f16 register path; the SIMD
+     * and scalar kernels write directly into caller-owned C. Charge only the
+     * buffers that are actually allocated so the tile chooser does not shrink
+     * mt/nt to pay for an unused scratch buffer. */
     size_t working_total = 0u;
     if (!wubu_safe_add(out->a_sz, out->b_sz, &working_total) ||
-        !wubu_safe_add(working_total, out->c_sz, &working_total) ||
+        !wubu_safe_add(working_total, use_reg_f16 ? out->c_sz : 0u, &working_total) ||
         !wubu_safe_add(working_total, out->ar_sz, &working_total) ||
         !wubu_safe_add(working_total, out->br_sz, &working_total)) return false;
 
@@ -343,11 +347,31 @@ void wubu_tile_choose_shape(size_t M, size_t N, size_t K,
         }
     }
 
-    while (tile_bytes_for(mt, nt, kt, use_reg) > budget && (mt > 1u || nt > 1u || kt > 1u)) {
-        if (kt >= mt && kt >= nt && kt > 1u)      kt = wubu_halve_size(kt);
-        else if (mt >= nt && mt > 1u)             mt = wubu_halve_size(mt);
-        else if (nt > 1u)                         nt = wubu_halve_size(nt);
-        else break;
+    /* The scratch budget bounds the allocated A/B panels. The C accumulator tile
+     * lives in caller-owned memory and is streamed once per k-block, so bound it
+     * separately by a cache-derived cap to keep accumulation resident instead of
+     * charging it against the scratch budget (which would over-shrink the tiles). */
+    size_t c_cache_cap = wubu_cache_bytes(2) / 4u;
+    if (c_cache_cap == 0u) c_cache_cap = budget;
+
+    WuBuTileLayout layout;
+    for (;;) {
+        if (!wubu_tile_layout(mt, nt, kt, use_reg, &layout)) break;
+        bool scratch_over = layout.alloc_total > budget;
+        bool c_over = layout.c_sz > c_cache_cap;
+        if (!scratch_over && !c_over) break;
+        if (mt <= 1u && nt <= 1u && kt <= 1u) break;
+        if (c_over && (mt > 1u || nt > 1u)) {
+            if (mt >= nt && mt > 1u)  mt = wubu_halve_size(mt);
+            else if (nt > 1u)         nt = wubu_halve_size(nt);
+            else if (kt > 1u)         kt = wubu_halve_size(kt);
+        } else if (kt >= mt && kt >= nt && kt > 1u) {
+            kt = wubu_halve_size(kt);
+        } else if (mt >= nt && mt > 1u) {
+            mt = wubu_halve_size(mt);
+        } else if (nt > 1u) {
+            nt = wubu_halve_size(nt);
+        } else break;
     }
 
     if (out_mt) *out_mt = mt;
@@ -1698,7 +1722,6 @@ typedef struct {
     size_t ldb_packed;
     size_t k_regs;
     float clamp_bound;
-    bool nonfinite;
     WuBuTileKernelFn kernel;
     uint64_t tiles_visited;
 } TileExecState;
@@ -1750,7 +1773,6 @@ static void tile_pack_b(const TileExecState *st, size_t j0, size_t k0,
 
 static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
 {
-    if (st->nonfinite) return;
     size_t i0 = ti * st->mt;
     size_t j0 = tj * st->nt;
     size_t bm = (i0 + st->mt <= st->M) ? st->mt : (st->M - i0);
@@ -1763,11 +1785,6 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
             size_t bk = (k0 + st->kt <= st->K) ? st->kt : (st->K - k0);
             tile_pack_a(st, i0, k0, bm, bk);
             tile_pack_b(st, j0, k0, bn, bk);
-            if (!wubu_scan_finite_maxabs(st->A_tile, bm * bk, NULL) ||
-                !wubu_scan_finite_maxabs(st->B_tile, bk * bn, NULL)) {
-                st->nonfinite = true;
-                return;
-            }
             st->kernel(bm, bn, bk, st->A_tile, st->lda_packed,
                        st->B_tile, st->ldb_packed, C_ptr, st->N, st->clamp_bound);
             st->tiles_visited++;
@@ -1790,11 +1807,6 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
         size_t bk = (k0 + st->kt <= st->K) ? st->kt : (st->K - k0);
         tile_pack_a(st, i0, k0, bm, bk);
         tile_pack_b(st, j0, k0, bn, bk);
-        if (!wubu_scan_finite_maxabs(st->A_tile, bm * bk, NULL) ||
-            !wubu_scan_finite_maxabs(st->B_tile, bn * bk, NULL)) {
-            st->nonfinite = true;
-            return;
-        }
         size_t k_regs = (bk + 3u) / 4u;
         for (size_t i = 0u; i < bm; i++) {
             wubu_reg_pack_array_f16(&st->A_tile[i * st->lda_packed], bk,
@@ -1825,7 +1837,7 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
 
 static void walk_z_order(TileExecState *st, size_t r0, size_t nr, size_t c0, size_t nc)
 {
-    if (st->nonfinite || nr == 0 || nc == 0) return;
+    if (nr == 0 || nc == 0) return;
     if (nr == 1 && nc == 1) { execute_one_grid_cell(st, r0, c0); return; }
     size_t nr0 = (nr > 1) ? (nr / 2u) : nr, nr1 = nr - nr0;
     size_t nc0 = (nc > 1) ? (nc / 2u) : nc, nc1 = nc - nc0;
@@ -1860,10 +1872,23 @@ static int wubu_tiled_gemm_impl(size_t M, size_t N, size_t K,
     if (bias && !wubu_scan_finite_maxabs(bias, N, NULL)) {
         return WUBU_TILING_ERR_NONFINITE;
     }
+    /* Validate operator inputs exactly once (O(MK + KN)) instead of re-scanning
+     * every packed panel for each k-block and grid cell. The packed panels are
+     * bit-copies of these buffers, so an upfront scan rejects the same non-finite
+     * inputs at a fraction of the memory traffic. When accumulating, C must also
+     * be finite so NaN/Inf already resident in the accumulator is reported rather
+     * than silently masked by the ISA-specific clamp epilogue. */
+    if (!wubu_scan_finite_maxabs(A, a_elems, NULL) ||
+        !wubu_scan_finite_maxabs(B, b_elems, NULL)) {
+        return WUBU_TILING_ERR_NONFINITE;
+    }
+    if (accumulate && !wubu_scan_finite_maxabs(C, c_elems, NULL)) {
+        return WUBU_TILING_ERR_NONFINITE;
+    }
 
-    /* Output saturation ceiling derived from FLT_MAX. Non-finite inputs are
-     * rejected during panel packing; this bound guarantees that finite inputs
-     * whose intermediate products overflow still store finite outputs. */
+    /* Output saturation ceiling derived from FLT_MAX. Non-finite inputs were
+     * rejected up front; this bound guarantees that finite inputs whose
+     * intermediate products overflow still store finite outputs. */
     float clamp_bound = (float)((long double)FLT_MAX * 0.25L);
 
     size_t mt = 0u, nt = 0u, kt = 0u, scratch_bytes = 0u;
@@ -1920,17 +1945,11 @@ static int wubu_tiled_gemm_impl(size_t M, size_t N, size_t K,
     if (order == WUBU_TILE_Z_ORDER) {
         walk_z_order(&st, 0u, grid_r, 0u, grid_c);
     } else {
-        for (size_t ti = 0u; ti < grid_r && !st.nonfinite; ti++) {
-            for (size_t tj = 0u; tj < grid_c && !st.nonfinite; tj++) {
+        for (size_t ti = 0u; ti < grid_r; ti++) {
+            for (size_t tj = 0u; tj < grid_c; tj++) {
                 execute_one_grid_cell(&st, ti, tj);
             }
         }
-    }
-
-    if (st.nonfinite) {
-        wubu_aligned_free(heap_buf);
-        wubu_budget_release(bud, scratch_bytes);
-        return WUBU_TILING_ERR_NONFINITE;
     }
 
     if (stats_out) {

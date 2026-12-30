@@ -46,6 +46,13 @@ typedef struct {
     bool deleted;
 } FsCommitEntry;
 
+typedef struct {
+    uint32_t index;
+    bool had_before;
+    char rel[WUBU_OS_FS_PATH_MAX];
+    char tmp_name[64];
+} FsPlanEntry;
+
 /* ------------------------------------------------------------------------- */
 /* Small POSIX helpers                                                       */
 /* ------------------------------------------------------------------------- */
@@ -117,7 +124,7 @@ static void fs_sync_dir(const char *dir)
 
 static int fs_write_file_raw(const char *path, const void *data, size_t len)
 {
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     int rc = fs_write_all(fd, data, len);
     if (rc == 0) rc = fsync(fd);
@@ -678,6 +685,125 @@ static int fs_restore_target(const WuBuOSFsJournal *j, const char *full,
     return WUBU_OS_FS_OK;
 }
 
+static bool fs_plan_tmp_name_valid(const char *name)
+{
+    size_t len = strlen(name);
+    if (len == 0u || len >= 64u) return false;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '/' || c < 0x20u || c == 0x7fu) return false;
+    }
+    return true;
+}
+
+static bool fs_recovery_path_contained(const WuBuOSFsJournal *j,
+                                       const char *rel)
+{
+    char run[WUBU_OS_FS_PATH_MAX];
+    if (fs_copy_str(run, sizeof(run), j->root_real) != WUBU_OS_FS_OK) {
+        return false;
+    }
+    const char *q = rel;
+    while (*q) {
+        const char *slash = strchr(q, '/');
+        size_t clen = slash ? (size_t)(slash - q) : strlen(q);
+        size_t rlen = strlen(run);
+        bool root_slash = (rlen == 1u && run[0] == '/');
+        if (rlen + (root_slash ? 0u : 1u) + clen >= sizeof(run)) return false;
+        if (!root_slash) run[rlen++] = '/';
+        memcpy(run + rlen, q, clen);
+        run[rlen + clen] = '\0';
+        struct stat st;
+        if (lstat(run, &st) != 0) {
+            return errno == ENOENT;
+        }
+        if (S_ISLNK(st.st_mode)) return false;
+        if (!slash) {
+            if (!S_ISREG(st.st_mode)) return false;
+            break;
+        }
+        if (!S_ISDIR(st.st_mode)) return false;
+        q = slash + 1;
+    }
+    return true;
+}
+
+static int fs_parse_plan(const WuBuOSFsJournal *j, const char *plan_path,
+                         FsPlanEntry **out_entries, size_t *out_count)
+{
+    *out_entries = NULL;
+    *out_count = 0u;
+    FILE *fp = fopen(plan_path, "r");
+    if (!fp) return WUBU_OS_FS_EIO;
+    FsPlanEntry *entries = NULL;
+    size_t count = 0u;
+    size_t cap = 0u;
+    int rc = WUBU_OS_FS_OK;
+    char line[WUBU_OS_FS_PATH_MAX * 2u + 128u];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        unsigned int index = 0u;
+        int had_before = 0;
+        char raw_rel[WUBU_OS_FS_PATH_MAX];
+        char tmp_name[64];
+        raw_rel[0] = '\0';
+        tmp_name[0] = '\0';
+        if (sscanf(line, "%u\t%d\t%1023[^\t\n]\t%63[^\t\n]",
+                   &index, &had_before, raw_rel, tmp_name) != 4) {
+            rc = WUBU_OS_FS_EINVAL;
+            break;
+        }
+        if (index != (unsigned int)count) {
+            rc = WUBU_OS_FS_EINVAL;
+            break;
+        }
+        char rel[WUBU_OS_FS_PATH_MAX];
+        bool escaped = false;
+        int nrc = fs_normalize_path(j, raw_rel, rel, &escaped);
+        if (nrc != WUBU_OS_FS_OK || escaped) {
+            rc = WUBU_OS_FS_EINVAL;
+            break;
+        }
+        if (!fs_recovery_path_contained(j, rel)) {
+            rc = WUBU_OS_FS_EINVAL;
+            break;
+        }
+        if (!fs_plan_tmp_name_valid(tmp_name)) {
+            rc = WUBU_OS_FS_EINVAL;
+            break;
+        }
+        if (count >= 65536u) {
+            rc = WUBU_OS_FS_EBOUND;
+            break;
+        }
+        if (count == cap) {
+            size_t next = cap == 0u ? 8u : cap * 2u;
+            FsPlanEntry *arr = realloc(entries, next * sizeof(*arr));
+            if (!arr) {
+                rc = WUBU_OS_FS_ENOMEM;
+                break;
+            }
+            entries = arr;
+            cap = next;
+        }
+        FsPlanEntry *e = &entries[count];
+        e->index = (uint32_t)index;
+        e->had_before = had_before != 0;
+        memcpy(e->rel, rel, strlen(rel) + 1u);
+        memcpy(e->tmp_name, tmp_name, strlen(tmp_name) + 1u);
+        count++;
+    }
+    if (ferror(fp) != 0 && rc == WUBU_OS_FS_OK) rc = WUBU_OS_FS_EIO;
+    (void)fclose(fp);
+    if (rc != WUBU_OS_FS_OK) {
+        free(entries);
+        return rc;
+    }
+    *out_entries = entries;
+    *out_count = count;
+    return WUBU_OS_FS_OK;
+}
+
 static int fs_recover_commit(WuBuOSFsJournal *j, uint64_t *out_rolled_back)
 {
     char plan_path[WUBU_OS_FS_PATH_MAX];
@@ -709,43 +835,40 @@ static int fs_recover_commit(WuBuOSFsJournal *j, uint64_t *out_rolled_back)
 
     uint64_t rolled = 0u;
     if (plan_exists) {
-        FILE *fp = fopen(plan_path, "r");
-        if (!fp) return WUBU_OS_FS_EIO;
-        char line[WUBU_OS_FS_PATH_MAX * 2u + 128u];
-        while (fgets(line, sizeof(line), fp) != NULL) {
-            unsigned int index = 0u;
-            int had_before = 0;
-            char rel[WUBU_OS_FS_PATH_MAX];
-            char tmp_name[64];
-            rel[0] = '\0';
-            tmp_name[0] = '\0';
-            if (sscanf(line, "%u\t%d\t%1023[^\t\n]\t%63[^\t\n]",
-                       &index, &had_before, rel, tmp_name) != 4) {
-                continue;
-            }
+        FsPlanEntry *entries = NULL;
+        size_t count = 0u;
+        int prc = fs_parse_plan(j, plan_path, &entries, &count);
+        if (prc != WUBU_OS_FS_OK) {
+            j->stats.recovery_rejections++;
+            fs_log(j, "recover_reject reason=invalid_plan committed=%d\n",
+                   committed ? 1 : 0);
+            return WUBU_OS_FS_EIO;
+        }
+        for (size_t i = 0u; i < count; i++) {
+            const FsPlanEntry *pe = &entries[i];
             char full[WUBU_OS_FS_PATH_MAX];
-            if (fs_join(j->root_real, rel, full, sizeof(full)) == WUBU_OS_FS_OK) {
+            if (fs_join(j->root_real, pe->rel, full, sizeof(full)) == WUBU_OS_FS_OK) {
                 char tmp_from_plan[WUBU_OS_FS_PATH_MAX];
-                if (fs_sibling_path(full, tmp_name, tmp_from_plan,
+                if (fs_sibling_path(full, pe->tmp_name, tmp_from_plan,
                                     sizeof(tmp_from_plan)) == WUBU_OS_FS_OK) {
                     (void)unlink(tmp_from_plan);
                 }
                 if (!committed) {
                     char backup[WUBU_OS_FS_PATH_MAX];
-                    int brc = fs_backup_path(j, index, backup, sizeof(backup));
+                    int brc = fs_backup_path(j, pe->index, backup, sizeof(backup));
                     if (brc == WUBU_OS_FS_OK) {
                         int rrc = fs_restore_target(j, full, backup,
-                                                    had_before != 0, index);
+                                                    pe->had_before, pe->index);
                         if (rrc == WUBU_OS_FS_OK) rolled++;
                     }
                 }
             }
             char backup[WUBU_OS_FS_PATH_MAX];
-            if (fs_backup_path(j, index, backup, sizeof(backup)) == WUBU_OS_FS_OK) {
+            if (fs_backup_path(j, pe->index, backup, sizeof(backup)) == WUBU_OS_FS_OK) {
                 (void)unlink(backup);
             }
         }
-        (void)fclose(fp);
+        free(entries);
     }
 
     (void)unlink(plan_path);
@@ -1444,7 +1567,7 @@ int wubu_os_fs_journal_status_json(FILE *f, const WuBuOSFsJournal *j)
                "\"snapshots\":%llu,\"denied_accesses\":%llu,"
                "\"denied_escapes\":%llu,\"redacted_entries\":%llu,"
                "\"recovered_crashes\":%llu,\"commit_rollbacks\":%llu,"
-               "\"allowed_accesses\":%llu}}\n",
+               "\"allowed_accesses\":%llu,\"recovery_rejections\":%llu}}\n",
             (unsigned long long)j->stats.staged_writes,
             (unsigned long long)j->stats.staged_deletes,
             (unsigned long long)j->stats.commits,
@@ -1456,7 +1579,8 @@ int wubu_os_fs_journal_status_json(FILE *f, const WuBuOSFsJournal *j)
             (unsigned long long)j->stats.redacted_entries,
             (unsigned long long)j->stats.recovered_crashes,
             (unsigned long long)j->stats.commit_rollbacks,
-            (unsigned long long)j->stats.allowed_accesses);
+            (unsigned long long)j->stats.allowed_accesses,
+            (unsigned long long)j->stats.recovery_rejections);
     return WUBU_OS_FS_OK;
 }
 
