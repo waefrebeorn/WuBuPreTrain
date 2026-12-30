@@ -738,11 +738,15 @@ Mechanism in this repo:
   target-compatibility gates is distilled against a hard one-hot target on
   the oracle byte (`wubu_wizard_self_teacher_oracle_target_row`) instead of
   copying the privileged teacher's full-vocabulary row.  The logit peak is
-  scaled by `--temperature` so the softmax is one-hot at any configured
-  temperature.  The gates themselves are not changed and not weakened: the
-  consensus gate, `teacher_nll + margin < student_nll`, and the
-  `(q - e_y) · (q - p) > 0` compatibility gate all still run per position,
-  and a run that keeps zero positions still fails closed.
+  `oracle_target_gap * temperature`, where `oracle_target_gap`
+  (`--oracle-target-gap F`, default `40`) is the configurable oracle-vs-zero
+  gap at temperature `1`; no logit gap is hardcoded.  The helper fails closed
+  (returns `false`, aborting the run) when the configured peak is non-finite
+  or underflows to a zero `float`, so a tiny `--temperature` cannot silently
+  produce an all-zero (uniform) target.  The gates themselves are not changed
+  and not weakened: the consensus gate, `teacher_nll + margin < student_nll`,
+  and the `(q - e_y) · (q - p) > 0` compatibility gate all still run per
+  position, and a run that keeps zero positions still fails closed.
 - The default (`0`) reproduces the Lane 21 path bit-for-bit; the flag is
   opt-in, like the other Lane 16/21 controls.
 
@@ -775,24 +779,30 @@ keeps fewer positions (`12 / 196`) because the student rollouts diverge once
 the first hard target is applied.
 
 Performance / efficiency at matched tokens, params and seed (tiny preset,
-`d_model=64`, 2 layers, 8 heads, `d_ff=128`, `ctx=64`, vocab 256):
+`d_model=64`, 2 layers, 8 heads, `d_ff=128`, `ctx=64`, vocab 256; the same
+matched five-seed sweep, one before and one oracle run per seed):
 
-| metric | value |
-| --- | --- |
-| params | `107842` (unchanged) |
-| resident bytes (max RSS) | `19832 KiB` (`20,307,968` bytes) |
-| disk footprint | checkpoint `437144` bytes + report `2405` bytes |
-| wall time (full matched run, drift control on) | `45.8 s` |
-| CPU time (user+sys) | `30.1 s` |
-| latency per model token (approx. 111k tokens) | `0.41 ms` wall / `0.27 ms` CPU |
-| energy proxy | `0.27 CPU-ms/token` (no RAPL on this CPU; joules not available) |
+| metric | before (Lane 21) | oracle (Lane 97) |
+| --- | --- | --- |
+| params | `107842` | `107842` |
+| resident bytes (median max RSS, 5 seeds) | `19600 KiB` | `19652 KiB` |
+| disk footprint | checkpoint `437144` bytes + report `~2.43 KiB` | checkpoint `437144` bytes + report `~2.43 KiB` |
+| wall time (median of 5 seeds, shared host) | `77.56 s` | `59.49 s` |
+| CPU time user+sys (median of 5 seeds) | `31.57 s` | `31.85 s` |
+| latency per model token (approx. 111k tokens) | `0.28 ms` CPU | `0.29 ms` CPU |
+| energy proxy | `0.28 CPU-ms/token` (no RAPL; joules unavailable) | `0.29 CPU-ms/token` (no RAPL; joules unavailable) |
 
 The change adds no parameters and no extra buffers; it replaces a
-`teacher_row` copy with a `memset` plus one store, so the hard-oracle arm is
-at the same Pareto position (same params, same seed, same tokens) with a
-better matched BPC on seed 7.  This is a CPU-only tiny-preset synthetic
-fixture, so per-domain BPC does not exist beyond the single synthetic
-held-out stream; no large-scale model-quality claim is made.
+`teacher_row` copy with a `memset` plus one store, so the matched pairs use the
+same params, tokens, geometry, seeds and held-out window.  Across the five
+matched pairs the mean CPU time is `31.56 s` before vs `31.48 s` oracle,
+mean max RSS `19596.8 KiB` vs `19599.2 KiB`, and mean `bpc_gain` rises from
+`+0.002652` to `+0.003717` (seed 7: `-0.000830` → `+0.002067`).  Wall time was
+measured on a shared host (load average ~16) and is reported for completeness
+only; the Pareto win is in held-out BPC at matched params, resident bytes,
+disk footprint, CPU time per token and seed.  This is a CPU-only tiny-preset
+synthetic fixture, so per-domain BPC does not exist beyond the single
+synthetic held-out stream; no large-scale model-quality claim is made.
 
 ## Known weaknesses (unchanged)
 
