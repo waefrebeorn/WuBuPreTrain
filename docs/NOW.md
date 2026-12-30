@@ -87,14 +87,13 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 4d2d179; val BPC 1.9232; fineweb 2.3337
+- training on 25e13c7; val BPC 1.9692; fineweb 2.3775
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2 (editing tests/test_huginn.c)
-- Fix nest bench stage 4 and dormant merge (editing README.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh, scripts/wubu_universal_merge.py)
+- Fix nest bench stage 4 and dormant merge
 - Fix review findings: Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, src/wubu_gpu_train_loop.c, src/wubu_main.c)
-- Stop continued training from degrading the checkpoint
 - Tighten live-feature CUDA parity
 - Fix failing gate S
 - Fix failing gate AF
@@ -102,7 +101,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
 
 ## Recent results
-- swarm_l144_gpu_real_launch_fix: GOAL G2 | OUTCOME infra | METRIC verified_remote_executor_defects 5 -> 0 (worker-reported)
 - swarm_l138_cuda_real_model: GOAL G2 | OUTCOME win | METRIC live_ckpt_cuda_features_supported 0/6 -> 6/6 (worker-reported)
 - swarm_l139_cluster_live_debug: GOAL G2 | OUTCOME win | METRIC cluster_failed_run_logs_and_seed_commit 0 -> 1 (worker-reported)
 - swarm_l147_audit_N_1798630957: GOAL G5 | OUTCOME win | METRIC gate_N_test_compile_failure 1 -> 0 (worker-reported)
@@ -112,3 +110,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l151_audit_AS_1798633223: GOAL G5 | OUTCOME win | METRIC plumber_modules_wired 145/146 -> 146/146 (worker-reported)
 - swarm_l154_cluster_live_debug_fix: GOAL G2 | OUTCOME win | METRIC verified_recovery_defects 4 -> 0 (worker-reported)
 - swarm_l158_audit_AC_1798630993: GOAL G5 | OUTCOME win | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
+- swarm_l156_hive_quality: GOAL G1 | OUTCOME win | METRIC matched_200step_overall_bpc 2.4830 -> 2.4511 (worker-reported)

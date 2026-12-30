@@ -102,3 +102,5 @@
 - 2026-12-30: folded into main: cuda-bench-lr.
 
 - 2026-12-30: folded into main: swarm-l161-usable-design.
+
+- 2026-12-30: folded into main: swarm-l156-hive-quality.
