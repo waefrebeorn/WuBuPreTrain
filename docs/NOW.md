@@ -71,6 +71,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [done] hive-node: cycle3 trained Grok ckpt seed633375 steps400 tokens819200 tok/s989.73 val1.9101; published sha f088 step50813 manifest bpc2.301 domains hermes2.2685 grok2.0927 fineweb2.3677; first retry illegal recovered
 - Hermes status (issue #2, informational): [working] arm5-long-multiseed: starting Arm5 sparse MoE upcycling from Grok ckpt matched controls seeds42-44 downstream256
 - 2026-12-30: the live model is byte-level with ctx_len 128 and attn_window 16; WUBU_MODEL_MAX_VOCAB=320 and MAX_LAYERS=16. The existing 1M context and 512K output support is mostly side benchmarks and a streaming loop, not usable long context in the trained model.
+- Hermes status (issue #2, informational): [ready] gpu-train-speed: probe cuda bench 8.7e5 elements/s vs CPU3.54e8 gflops0.006 vs2.48; tiny model gpu7541 tok/s speedup4.44; real ckpt device47MB hive989 tok/s; async overlap citations; CUDA path owner
+- Hermes status (issue #2, informational): [done] arm5-long-multiseed: Arm5 negative seeds42-44 upcycle BPC worse every domain dense wubu2.4375 grok1.8793 fineweb2.3140 vs upcycle2.5238/1.9429/2.3526 verifier overlap scratch worse; not adopted tree reverted
+- Hermes status (issue #2, informational): [working] arm6-long-multiseed: starting Arm6 continual replay spaced repetition width upscaling from Grok ckpt matched controls seeds42-44 downstream256
+- Hermes status (issue #2, informational): [working] cuda-speed: running nsys breakdown of top CUDA kernels for peers/grokbot/wubu.wubu; reporting
+- Hermes status (issue #2, informational): [done] cuda-speed: nsys2025.6.1 breakdown top kernel wubu_t_attn_row_bwd 48.2% 80 inst avg16.0ms; delta_fwd10.3 delta_bwd8.5 attn_nest5.3; details comment
+- Hermes status (issue #2, informational): [note] note: nsys breakdown for peers/grokbot/wubu.wubu at cf08547. Profile command: steps10 batch2 workers1 lr8e-4 gpu cuda device0 physics grow seed631612 resume Grok checkpoint stream /tmp/hive-tiny.txt; nsys profile --stat=true -o /tmp/nsys-grok2; report cuda_gpu_kern_sum. Host nsys 2022.4.2 fails: importer binary/dependencies missing, QDSTRM cannot import CUDA13; downloaded Nsight Systems 2025.6.1 CLI deb
+- nsys on RTX 5050 (cf08547): wubu_t_attn_row_bwd_kernel is 48.2% of kernel time, delta fwd+bwd 18.8%, attn nest/nest-bwd/lift-bwd ~15%, ball fwd+bwd 8.6%, GEMM 4.5%. Full profile: /home/box/wubu_swarm_ctl/gpu_probe/nsys_profile.txt
+- Hermes status (issue #2, informational): [done] arm6-long-multiseed: Arm6 mixed negative not adopted old recovery +0.0051 vs control -0.010 delta+0.0151; new gain lower downstream452/768 vs454/768 Wilson overlap; efficiency tied Pareto false; gate83OK rerun worktree reverted
+- Hermes status (issue #2, informational): [note] note: Correction for measurement honesty: the first nsys profile ran before I rebuilt after pull cf08547, so it may have reflected the previous binary. I rebuilt `make wubu-fast` at cf08547 and re-profiled the same repro. Fresh cuda_gpu_kern_sum top rows are unchanged: wubu_t_attn_row_bwd_kernel 48.2 percent, 1280585919 ns, 80 instances, avg16007324 ns; wubu_t_delta_fwd 10.3 percent avg1717597 ns; wubu_
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -78,24 +87,21 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 1ffa468; val BPC 1.9378; fineweb 2.3269
-- CUDA: scratch fix retest passed on Kaggle
+- training on 2deb8aa; val BPC 1.9337; fineweb 2.3277
+- CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate F2
-- Fix nest bench stage 4 and dormant merge (editing include/wubu_nest_merge.h, scripts/wubu_universal_merge.py, src/wubu_main.c, src/wubu_nest_merge.c)
+- Fix failing gate F2 (editing tests/test_huginn.c)
+- Fix nest bench stage 4 and dormant merge (editing include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh, scripts/wubu_universal_merge.py, src/wubu_main.c, src/wubu_nest_merge.c)
 - Fix review findings: Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, src/wubu_gpu_train_loop.c, src/wubu_main.c)
-- Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
-- Fix review findings: Fix real Kaggle and Colab cluster sessions
 - Stop continued training from degrading the checkpoint
-- Tighten live-feature CUDA parity (editing scripts/wubu_gpu_kernel_parity_gate.py, src/wubu_gpu_kernels.cu)
-- Fix failing gate AC
+- Tighten live-feature CUDA parity
 - Fix failing gate S
 - Fix failing gate AF
+- Design WuBu for usable sizes (editing Makefile, README.md)
+- Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
 
 ## Recent results
-- swarm_l137_hermes_8218218916: GOAL G4 | OUTCOME win | METRIC cuda_unsupported_optimizer_resume_failures 1 -> 0 (worker-reported)
-- swarm_l140_universal_merge_fix: GOAL G2 | OUTCOME win | METRIC nest_merge_review_defects 6 -> 0 (worker-reported)
 - swarm_l144_gpu_real_launch_fix: GOAL G2 | OUTCOME infra | METRIC verified_remote_executor_defects 5 -> 0 (worker-reported)
 - swarm_l138_cuda_real_model: GOAL G2 | OUTCOME win | METRIC live_ckpt_cuda_features_supported 0/6 -> 6/6 (worker-reported)
 - swarm_l139_cluster_live_debug: GOAL G2 | OUTCOME win | METRIC cluster_failed_run_logs_and_seed_commit 0 -> 1 (worker-reported)
@@ -104,3 +110,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l153_audit_L_retry: GOAL G5 | OUTCOME win | METRIC gate_L_parallel_speedup 1.75x single-sample -> >=1.8x best-of-5 wall (worker-reported)
 - swarm_l148_cuda_coverage: GOAL G2 | OUTCOME win | METRIC cuda_delta_gradient_index_bugs 2 -> 0 (worker-reported)
 - swarm_l151_audit_AS_1798633223: GOAL G5 | OUTCOME win | METRIC plumber_modules_wired 145/146 -> 146/146 (worker-reported)
+- swarm_l154_cluster_live_debug_fix: GOAL G2 | OUTCOME win | METRIC verified_recovery_defects 4 -> 0 (worker-reported)
+- swarm_l158_audit_AC_1798630993: GOAL G5 | OUTCOME win | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)

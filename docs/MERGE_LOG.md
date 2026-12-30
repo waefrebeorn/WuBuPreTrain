@@ -94,3 +94,9 @@
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
 
 - 2026-12-30: folded into main: swarm-l154-cluster-live-debug-fix.
+
+- 2026-12-30: folded into main: swarm-l158-audit-AC-1798630993.
+
+- 2026-12-30: folded into main: swarm-l159-audit-S-1798628175.
+
+- 2026-12-30: folded into main: cuda-bench-lr.

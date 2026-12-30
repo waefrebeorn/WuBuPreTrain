@@ -57,7 +57,7 @@ if ! ./scripts/build_wubu_gpu.sh --mode cuda >"$WORK/kernels.log" 2>&1; then
   tail -n 40 "$WORK/kernels.log" >&2
   fail "kernel parity harness failed"
 fi
-grep -E '^\[(parity|bench|dispatch-step)\]' "$WORK/kernels.log" || true
+grep -E '^\[(parity|bench|dispatch-step)\]' "$WORK/kernels.log"
 grep -q '^\[parity\] backend=cuda' "$WORK/kernels.log" \
   || fail "parity suite did not run on CUDA"
 grep -q '^\[bench\] backend=cuda' "$WORK/kernels.log" \

@@ -329,3 +329,4 @@ The attention scratch slab holds 11 `T*D` float buffers per layer and the delta-
 ## Real-checkpoint throughput
 
 Set `WUBU_PROBE_CKPT` to a checkpoint path when running `scripts/wubu_cuda_probe.sh`. The probe then checks its loss against the CPU and reports training tokens/s at batch 16. `WUBU_PROBE_MIN_TOK_S` optionally makes a minimum throughput required.
+The parity step uses a negligible nonzero learning rate because the trainer rejects zero.

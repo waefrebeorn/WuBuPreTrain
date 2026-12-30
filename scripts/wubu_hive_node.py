@@ -1125,7 +1125,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--token", default=None, help="override token (defaults to HF_TOKEN/file)")
     ap.add_argument("--repo-root", default=str(REPO_ROOT))
     ap.add_argument("--work-dir", default=str(REPO_ROOT / "checkpoints" / "hive"))
-    ap.add_argument("--once", action="store_true", help="unused by python; handled by wrapper")
     ap.add_argument("--no-train", action="store_true")
     ap.add_argument("--no-publish", action="store_true")
     ap.add_argument("--no-share-val", action="store_true")
