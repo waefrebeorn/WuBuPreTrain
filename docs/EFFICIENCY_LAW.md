@@ -25,10 +25,11 @@ and efficiency-only headlines are not wins.
 3. **Latency / throughput.** `wubu_fast --bench-json --load <ckpt> --val <val>`
    runs `warmups` (default 10) warm-up iterations plus `trials` (default 50)
    measured iterations. Each iteration times:
-   - prefill: one `wubu_seq_logits` forward over the first `prefill_tokens` bytes
-     of the validation file (`prefill_ms_per_token = ms / prefill_tokens`);
+   - prefill: one stateful pass over the first `prefill_tokens` bytes of the
+     validation file through `wubu_step_token` (builds the recurrent state;
+     `prefill_ms_per_token = ms / prefill_tokens`);
    - decode: `decode_tokens` successive single-token `wubu_step_token` steps
-     after state warm-up (`decode_ms_per_token = ms / decode_tokens`).
+     after the prefill state (`decode_ms_per_token = ms / decode_tokens`).
 
    Each trial yields one per-token sample. The harness drops samples more than
    `--outlier-sigma` (default 2.0) sample standard deviations from the trial
@@ -36,8 +37,8 @@ and efficiency-only headlines are not wins.
    `latency_per_token` is the decode median in milliseconds;
    `throughput_tokens_per_sec = 1000 / latency_per_token`.
 4. **CPU seconds.** `wubu_fast` reports `CLOCK_PROCESS_CPUTIME_ID` across the
-   measured trials; `cpu_seconds_per_token = cpu_seconds / (trials * (prefill +
-   decode tokens))`.
+   measured prefill + decode steps; `cpu_seconds_per_token = cpu_seconds /
+   (trials * (prefill + decode tokens))`.
 5. **Energy.** If `/sys/class/powercap/*/energy_uj` (RAPL) is readable the
    harness uses its delta and sets `energy_source = "rapl"`. On this box no RAPL
    domain is present, so it falls back to
@@ -77,34 +78,34 @@ python3 scripts/wubu_efficiency_pareto.py measure \
   --checkpoint /workspace/wubu-live/checkpoints/wubu.best.wubu \
   --bin ./wubu_fast --val /workspace/wubu-live/data/wubu_val.txt \
   --seed 42 --tokens 64 --prefill-tokens 64 --warmups 10 --trials 50 \
-  --out /tmp/wubu_efficiency_record_clean.json
+  --out /tmp/wubu_efficiency_record_final.json
 ```
 
 - Headline numbers (from the JSON below):
   - params: `1,201,224`, checkpoint: `16,796,610` bytes,
     disk footprint: `23,252,258` bytes
   - val BPC: `1.9082` (local 197,594-byte validation text)
-  - peak resident RSS: `39,333,888` bytes
-  - prefill latency: `0.194710` ms/token
-    (`5135.8` tok/s)
-  - decode latency: `0.884132` ms/token
-    (`1131.1` tok/s)
-  - CPU: `6.329423` s over `6,400` tokens
-    -> `0.000988972` s/token
-  - energy/token: `0.014834585` J (`energy_source = "estimate"`,
+  - peak resident RSS: `39,239,680` bytes
+  - prefill latency: `0.872531` ms/token
+    (`1146.1` tok/s)
+  - decode latency: `0.877405` ms/token
+    (`1139.7` tok/s)
+  - CPU: `5.672894` s over `6,400` tokens
+    -> `0.000886390` s/token
+  - energy/token: `0.013295846` J (`energy_source = "estimate"`,
     15.0 W/core assumed)
   - pinning: applied `True` on cores `[0]`
     (SMT siblings excluded: `True`)
   - governor: readable `False`, value `None`,
     applied `False`
-  - git: `234d449a6718c11a4c1a83180f70b6d61a672134` (dirty `False`)
+  - git: `deec9671f8d46d534cf5854019ea563a31769f66` (dirty `False`)
 
 ```json
 {
   "binary": {
     "bytes": 6455648,
     "path": "/workspace/WuBuPreTrain-grokbot_efficiency_pareto/wubu_fast",
-    "sha256": "6cbdb5fbcfba718e75fc00ff54b1b43e9a4ab9ba352f984e7ee2b653ebcc0438"
+    "sha256": "8d46a74b89d0809c5c4fe4a49b8e251f7ae2b1d0e723681e2dfbb0843522b68c"
   },
   "budget": {
     "decode_tokens": 64,
@@ -121,16 +122,16 @@ python3 scripts/wubu_efficiency_pareto.py measure \
     "sha256": "c1f0461ff21d090094bbe9e58c065e9cf8dde7b4e86f737cd3d73400e12b636d",
     "source_path": "/workspace/wubu-live/checkpoints/wubu.best.wubu"
   },
-  "cpu_seconds": 6.329422953,
-  "cpu_seconds_per_token": 0.00098897233640625,
+  "cpu_seconds": 5.672894111,
+  "cpu_seconds_per_token": 0.00088638970484375,
   "disk_footprint_bytes": 23252258,
-  "energy_joules": 94.941344295,
-  "energy_per_token": 0.01483458504609375,
+  "energy_joules": 85.09341166499999,
+  "energy_per_token": 0.01329584557265625,
   "energy_rapl_files": null,
   "energy_source": "estimate",
   "energy_watts_per_core": 15.0,
   "git": {
-    "commit": "234d449a6718c11a4c1a83180f70b6d61a672134",
+    "commit": "deec9671f8d46d534cf5854019ea563a31769f66",
     "dirty": false
   },
   "governor": {
@@ -142,122 +143,122 @@ python3 scripts/wubu_efficiency_pareto.py measure \
   },
   "label": "wubu.best.wubu",
   "latency": {
-    "decode_dropped": 4,
-    "decode_kept": 46,
-    "decode_ms_per_token": 0.8841319999999999,
+    "decode_dropped": 2,
+    "decode_kept": 48,
+    "decode_ms_per_token": 0.877405,
     "decode_ms_per_token_raw": [
-      0.879419,
-      0.890939,
-      0.884494,
-      0.963312,
-      0.913343,
-      0.912197,
-      0.894858,
-      0.891137,
-      0.894148,
-      0.901358,
-      0.886418,
-      0.897293,
-      0.885311,
-      0.891076,
-      0.95496,
-      0.881744,
-      0.904211,
-      0.972977,
-      0.875075,
-      0.875392,
-      0.891678,
-      0.911218,
-      0.88007,
-      0.929898,
-      0.880096,
-      0.892599,
-      0.883283,
-      0.877105,
-      0.884597,
-      0.88377,
-      0.87498,
-      0.870857,
-      0.883411,
-      0.880416,
-      0.885482,
-      0.882552,
-      0.948946,
-      0.887313,
-      0.883434,
-      0.94148,
-      0.86962,
-      0.891942,
-      0.882096,
-      0.908198,
-      0.870554,
-      0.869035,
-      0.86962,
-      0.869199,
-      0.868164,
-      0.869099
+      0.934276,
+      0.896777,
+      0.879241,
+      1.025879,
+      1.03418,
+      0.886809,
+      0.881845,
+      0.934824,
+      0.882478,
+      0.876356,
+      0.876353,
+      0.877815,
+      0.881655,
+      0.883393,
+      0.918719,
+      0.876541,
+      0.878061,
+      0.879164,
+      0.876046,
+      0.876552,
+      0.879029,
+      0.877338,
+      0.878378,
+      0.876737,
+      0.877947,
+      0.88585,
+      0.876056,
+      0.876498,
+      0.880115,
+      0.875638,
+      0.875367,
+      0.87495,
+      0.87784,
+      0.876742,
+      0.875693,
+      0.875301,
+      0.943535,
+      0.877472,
+      0.878133,
+      0.876356,
+      0.877048,
+      0.877553,
+      0.876121,
+      0.931408,
+      0.876462,
+      0.877186,
+      0.875439,
+      0.876389,
+      0.876517,
+      0.876062
     ],
     "outlier_sigma": 2.0,
-    "prefill_dropped": 1,
-    "prefill_kept": 49,
-    "prefill_ms_per_token": 0.19471,
+    "prefill_dropped": 2,
+    "prefill_kept": 48,
+    "prefill_ms_per_token": 0.872531,
     "prefill_ms_per_token_raw": [
-      0.194796,
-      0.194644,
-      0.193599,
-      0.211339,
-      0.221066,
-      0.194803,
-      0.194716,
-      0.199182,
-      0.205482,
-      0.195176,
-      0.193176,
-      0.193222,
-      0.196494,
-      0.195552,
-      0.207135,
-      0.194869,
-      0.198428,
-      0.202764,
-      0.192463,
-      0.192764,
-      0.203923,
-      0.196337,
-      0.193237,
-      0.193909,
-      0.193278,
-      0.214433,
-      0.196961,
-      0.200949,
-      0.206041,
-      0.193229,
-      0.193772,
-      0.193969,
-      0.193582,
-      0.206965,
-      0.195443,
-      0.193541,
-      0.193802,
-      0.204594,
-      0.193904,
-      0.193437,
-      0.192825,
-      0.197053,
-      0.192801,
-      0.19471,
-      0.192664,
-      0.193616,
-      0.192689,
-      0.193802,
-      0.194066,
-      0.271134
+      0.879507,
+      0.880979,
+      0.874862,
+      0.87408,
+      1.060963,
+      1.110332,
+      0.874962,
+      0.873321,
+      0.8777,
+      0.880108,
+      0.879319,
+      0.872188,
+      0.878281,
+      0.881302,
+      0.872639,
+      0.877014,
+      0.875001,
+      0.873699,
+      0.872563,
+      0.875044,
+      0.874941,
+      0.871314,
+      0.871089,
+      0.871174,
+      0.872828,
+      0.87134,
+      0.871224,
+      0.871635,
+      0.871865,
+      0.917067,
+      0.870069,
+      0.880919,
+      0.870106,
+      0.871344,
+      0.869824,
+      0.870497,
+      0.870843,
+      0.872499,
+      0.873307,
+      0.871865,
+      0.872109,
+      0.871607,
+      0.871716,
+      0.871585,
+      0.871539,
+      0.872169,
+      0.871234,
+      0.872627,
+      0.870776,
+      0.873378
     ],
     "trials": 50,
     "units": "ms_per_token",
     "warmups": 10
   },
-  "latency_per_token": 0.8841319999999999,
+  "latency_per_token": 0.877405,
   "params": 1201224,
   "pinning": {
     "applied": true,
@@ -269,13 +270,13 @@ python3 scripts/wubu_efficiency_pareto.py measure \
     "smt_siblings_excluded": true,
     "source": "thread_siblings_list"
   },
-  "prefill_latency_per_token": 0.19471,
-  "prefill_throughput_tokens_per_sec": 5135.843048636434,
-  "process_cpu_seconds": 7.740998,
-  "resident_bytes": 39333888,
+  "prefill_latency_per_token": 0.872531,
+  "prefill_throughput_tokens_per_sec": 1146.0910844428452,
+  "process_cpu_seconds": 7.049813,
+  "resident_bytes": 39239680,
   "schema": "wubu.efficiency_pareto.record/1",
-  "throughput_tokens_per_sec": 1131.052829215547,
-  "timestamp_utc": "2026-12-30T05:30:02Z",
+  "throughput_tokens_per_sec": 1139.724528581442,
+  "timestamp_utc": "2026-12-30T05:36:32Z",
   "tokens_measured": 6400,
   "val": {
     "bytes": 197594,
@@ -296,9 +297,12 @@ python3 scripts/wubu_efficiency_pareto.py measure \
   `governor.readable = false`, `governor.applied = false`. Pinning is applied and
   verified to physical core 0, with SMT siblings excluded (this CPU has 4
   physical cores and `thread_siblings_list = 0`).
+- **Noise during measurement.** The box had other load (load average ~1.9 at
+  measurement time); the 2-sigma outlier filter and 50-trial median are used for
+  this reason, and the raw per-trial arrays are retained in the record.
 - **Hardware-specific.** Measured on an Intel Xeon (4 vCPU) at commit
-  `234d449a6718c11a4c1a83180f70b6d61a672134` with `-O3 -march=native` `wubu_fast`
-  (`sha256 6cbdb5fbcfba718e…`). Latency/energy are only
+  `deec9671f8d46d534cf5854019ea563a31769f66` with `-O3 -march=native` `wubu_fast`
+  (`sha256 8d46a74b89d0809c…`). Latency/energy are only
   comparable on the same machine and flags.
 - **Val BPC is local.** `val_bpc = 1.9082` is the byte-level BPC on
   `/workspace/wubu-live/data/wubu_val.txt` (`sha256
