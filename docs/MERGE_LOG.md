@@ -88,3 +88,5 @@
 - 2026-12-30: folded into main: cuda-real-bench.
 
 - 2026-12-30: folded into main: swarm-l148-cuda-coverage.
+
+- 2026-12-30: folded into main: swarm-l151-audit-AS-1798633223.
