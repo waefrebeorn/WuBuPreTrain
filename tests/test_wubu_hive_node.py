@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -100,6 +101,20 @@ class HiveNodeTest(unittest.TestCase):
         self.assertEqual(out["tokens"], 64)
         self.assertIn("hermes_wubu_val", out["domains"])
         self.assertAlmostEqual(out["domains"]["hermes_wubu_val"]["bpc"], 7.9415, places=4)
+
+    def test_build_train_commands_preserves_checkpoint_ffn_act(self) -> None:
+        args = SimpleNamespace(
+            train_file=None, seed=1, max_bytes=1024, scheduler="drr",
+            replay_ratio=0.1, quality_filter=False, dedup=False,
+            doremi_weights="", steps=1, batch=1, workers=1, lr=1e-3,
+            gpu_backend="auto", physics_scale="off", scale_check_every=0,
+            scale_max_params=1024,
+        )
+        _, wubu_cmd = hive.build_train_commands(
+            REPO_ROOT, "tester", "start.wubu", "out.wubu",
+            self.workdir / "mix.json", self.workdir / "replay.txt",
+            self.workdir / "offsets.json", args)
+        self.assertNotIn("--ffn-act", wubu_cmd)
 
     def test_score_best_and_publish_cycle(self) -> None:
         _populate_hub(self.hub)
