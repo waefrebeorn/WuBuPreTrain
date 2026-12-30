@@ -274,6 +274,45 @@ int wubu_ball_linsep_classify(const WuBuBallLinsep *bl, const double *x,
     return best_class;
 }
 
+int wubu_ball_linsep_route(const WuBuBallLinsep *bl, double c,
+                           const double *x, double *feat_out,
+                           double *scores_out)
+{
+    if (!bl || !x || bl->dim == 0u) return -1;
+    if (!(c > 0.0) || !isfinite(c)) c = 1.0;
+    double *ball = (double *)malloc(bl->dim * sizeof(double));
+    if (!ball) return -1;
+    wubu_exp_map_zero_bounded(c, x, ball, bl->dim);
+    int pred = wubu_ball_linsep_classify(bl, ball, feat_out, scores_out);
+    free(ball);
+    return pred;
+}
+
+uint8_t wubu_ball_linsep_byte_class(uint8_t b)
+{
+    if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) return 0u;
+    if (b >= '0' && b <= '9') return 1u;
+    if (b == ' ' || b == '\t' || b == '\n' || b == '\r') return 3u;
+    if (b >= 33u && b <= 126u) return 2u;
+    return 3u;
+}
+
+bool wubu_ball_linsep_pareto_win(double acc_candidate, double acc_baseline,
+                                 double latency_ns_candidate,
+                                 double latency_ns_baseline,
+                                 size_t bytes_candidate,
+                                 size_t bytes_baseline)
+{
+    if (!isfinite(acc_candidate) || !isfinite(acc_baseline) ||
+        !isfinite(latency_ns_candidate) || !isfinite(latency_ns_baseline)) {
+        return false;
+    }
+    if (!(acc_candidate > acc_baseline)) return false;
+    if (latency_ns_candidate > latency_ns_baseline) return false;
+    if (bytes_candidate > bytes_baseline) return false;
+    return true;
+}
+
 /* class hyperplanes: score_c(f) = ||mu_c||^2 - 2 mu_c . f  (argmin = nearest centroid) */
 int wubu_ball_linsep_fit(WuBuBallLinsep *bl, const double *points,
                          const int *labels, size_t n_samples, double ridge)

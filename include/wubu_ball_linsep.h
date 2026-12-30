@@ -18,7 +18,9 @@
 #ifndef WUBU_BALL_LINSEP_H
 #define WUBU_BALL_LINSEP_H
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define WUBU_BALL_LINSEP_MAX_FEATURES  64u
 #define WUBU_BALL_LINSEP_MAX_LANDMARKS 8u
@@ -55,6 +57,26 @@ int  wubu_ball_linsep_features(const WuBuBallLinsep *bl, const double *x,
 /* Score all classes; returns class index with minimum score. */
 int  wubu_ball_linsep_classify(const WuBuBallLinsep *bl, const double *x,
                                double *feat_out, double *scores_out);
+
+/* Full router route: map a Euclidean point x into B_c via the bounded
+ * exponential map at the origin, then classify it.  Callers that time the
+ * router must time this entry point so the per-token exp-map cost is included
+ * in the latency/energy they report. */
+int  wubu_ball_linsep_route(const WuBuBallLinsep *bl, double c,
+                            const double *x, double *feat_out,
+                            double *scores_out);
+
+/* Byte -> 4-class label used by the shell router (letters, digits,
+ * punctuation, whitespace/other). */
+uint8_t wubu_ball_linsep_byte_class(uint8_t b);
+
+/* Pareto verdict: the candidate is only a win when it improves accuracy and
+ * is no more expensive in per-token latency or resident table bytes. */
+bool wubu_ball_linsep_pareto_win(double acc_candidate, double acc_baseline,
+                                 double latency_ns_candidate,
+                                 double latency_ns_baseline,
+                                 size_t bytes_candidate,
+                                 size_t bytes_baseline);
 
 /* Fit packed class hyperplanes from labelled points (multi-class ridge). */
 int  wubu_ball_linsep_fit(WuBuBallLinsep *bl, const double *points,

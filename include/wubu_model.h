@@ -183,6 +183,12 @@ typedef struct WuBuConfig {
     float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
     uint32_t fastpath;      /* 0 = scalar baseline hot path, 1 = fused fastpath dispatch */
     float    curv_init_frac; /* curvature init as a fraction of the bounded upper limit (0 = legacy 2*floor) */
+    /* Optional Poincare-ball linear-separability shell router (off by default).
+     * When enabled, wubu_step_token adds shell_router_bias to the logits of
+     * the tokens in the router's predicted byte class.  The scorer table is
+     * installed into WuBuState by wubu_state_install_shell_router(). */
+    uint32_t shell_router;      /* 1 = route each token through the fitted shell scorer */
+    float    shell_router_bias; /* logit bias added to the predicted byte class */
 } WuBuConfig;
 
 typedef struct WuBuModel {
@@ -516,6 +522,7 @@ typedef struct {
     float         *loop_out;         /* n_loops * D scratch for loop attention residual */
     float         *loop_prev;        /* D snapshot for loop early-exit check */
     float         *last_hidden;      /* D ln_f-normalized trunk output (speculative drafting) */
+    WuBuBallLinsep *shell_router;    /* optional fitted shell scorer (NULL when off) */
 } WuBuState;
 
 WuBuConfig wubu_preset(WuBuScalePreset preset);
@@ -617,6 +624,9 @@ int wubu_eval_bytes(const WuBuModel *m,
                          int max_seqs,
                          WuBuEvalStats *out);
 
+/* Effective per-window byte length used by wubu_eval_bytes_ex. */
+size_t wubu_eval_byte_window(const WuBuConfig *cfg);
+
 /* W2500-2252 & W2500-2275: strided / loop-depth-configurable evaluation */
 int wubu_eval_bytes_ex(const WuBuModel *m,
                        const uint8_t *data,
@@ -716,6 +726,14 @@ int wubu_adapt_online(WuBuModel *m,
 int  wubu_state_init(WuBuState *st, const WuBuConfig *cfg);
 void wubu_state_reset(WuBuState *st);
 void wubu_state_free(WuBuState *st);
+/* Install a fitted Poincare shell scorer on the live per-token path
+ * (requires cfg.shell_router != 0).  Deep-copies the table into the state. */
+int  wubu_state_install_shell_router(WuBuState *st, const WuBuBallLinsep *bl);
+/* Fit a 4-class Poincare shell scorer from the first n_tokens hidden states
+ * of a text buffer (fresh state; deterministic). */
+int  wubu_shell_router_fit(const WuBuModel *m, const uint8_t *text,
+                           size_t text_len, size_t n_tokens,
+                           WuBuBallLinsep *out_bl);
 /* Serialize / deserialize recurrent WuBuState for long-context resume (W2500-1283). */
 int  wubu_state_save(const WuBuState *st, const char *path);
 int  wubu_state_load(WuBuState *st, const char *path);
