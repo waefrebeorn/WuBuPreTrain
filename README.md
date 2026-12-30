@@ -616,3 +616,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - Restored six regression gates lost in merges and gave colliding gates unique ids (EA-ED).
 
 - 2026-12-30: folded into main: swarm-l114-cuda-retest-1.
+
+- 2026-12-30: folded into main: swarm-l117-reconcile-bc6f1a7-0.

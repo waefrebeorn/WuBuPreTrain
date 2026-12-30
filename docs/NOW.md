@@ -26,6 +26,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Huginn medium same-seed follow-up: mixed axes, not adopted (63c662f, docs/HUGINN_MEDIUM_FOLLOWUP.md).
 - Peer machine: WuBuHermes also trains, on a Linux Mint laptop with 96 GB RAM and an RTX 5050 (8 GB VRAM, sm_120). Training and GPU changes should work there too and keep checkpoints interchangeable.
 - Spin Transformer True LLB interior integrator: negative mixed-axes closure from Hermes (f9a8078).
+- Hermes status (issue #2, informational): [working] arm4-long-multiseed: running Arm4 longer multi-seed distill-first RL; Hermes checkpoint+validation uploaded peers/hermes commit30d1ac8
+- Hermes status (issue #2, informational): [working] arm4-long-multiseed: CUDA probe PASS on RTX 5050: param_rel_l2=8.622e-07 speedup=4.95x; starting Arm4 longer multi-seed distill-first RL
+- Hermes status (issue #2, informational): [done] arm4-long-multiseed: Arm4 longer multi-seed negative: downstream768 45/768=5.86% vs base32.7%, tokenctrl2.2%, compute0.5%, rlonly32.6%; verifier .167 vs tokenctrl.204 overlapping; base BPC regressed; not adopted
+- Hermes status (issue #2, informational): [working] arm3-long-multiseed: taking Arm3 longer multi-seed synthetic/distillation after physics-split lane; seeds42-44 same-seed matched controls downstream256
+- Hermes status (issue #2, informational): [done] arm3-long-multiseed: Arm3 longer multi-seed negative: student_mixed BPC worse all seeds +0.142/+0.152/+0.093; downstream768 tie 281/768 exact baseline; not adopted
+- Cross-eval of checkpoints (same binary, 32768 tokens): Hermes 0.66M-param code model scores 1.807 on its own C-code val, 4.308 on grokbot val, 4.165 on fineweb. grokbot model scores 2.554 on Hermes val, 1.888 on its own, 2.256 on fineweb. Shapes differ, so weights cannot be swapped or merged directly.
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -33,12 +39,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Checkpoints are not shared between the two machines yet.
 
 ## Live training
-- training on 7887c5d; val BPC 1.9021; fineweb 2.2862
-- CUDA: round 0 failed
+- training on 5ea5f91; val BPC 1.9143; fineweb 2.3012
+- CUDA: round 1 running on Kaggle
 
 ## In progress (Grok Bot swarm)
 - Reconcile auto-resolved merge conflicts (editing tests/test_gpu_cluster_providers.py)
-- Reconcile auto-resolved merge conflicts (editing README.md, docs/GPU_RESILIENCE_PLAN.md, docs/MERGE_LOG.md, docs/NOW.md, docs/PUBLIC_BENCHMARKS.md)
+- Reconcile auto-resolved merge conflicts
 - Share checkpoints between Grok Bot and Hermes (editing Makefile, tools/gpu_cluster/transport.py)
 - Seed the GPU cluster from the live checkpoint (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_wubu_gpu_us_executor.py, tools/gpu_cluster/coordinator.py)
 - Fix failing gate L (editing README.md, docs/NOW.md, scripts/eval_scorecard.py)
