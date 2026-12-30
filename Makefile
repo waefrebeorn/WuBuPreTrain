@@ -494,6 +494,7 @@ test_wubu_pretrain_cli: | wubu_pretrain
 test_wubu_pretrain_cli_san: | wubu_pretrain
 test_wubu_pretrain_cli_ubsan: | wubu_pretrain
 test_wubu_pretrain_cli_tsan: | wubu_pretrain
+test_wubu_optimizer_handoff: | wubu_fast
 
 # D16 scaling proof: explicitly invoked, never part of the default test/san path.
 scaling-gate: test_kernels

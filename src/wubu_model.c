@@ -9543,14 +9543,25 @@ int wubu_model_mp2s_ensure(WuBuModel *m)
 int wubu_model_convert_optimizer(WuBuModel *m, WuBuOptType opt_type)
 {
     if (!m) return -1;
+    if ((int)opt_type < (int)WUBU_OPT_ADAMW ||
+        (int)opt_type > (int)WUBU_OPT_MP2S) {
+        fprintf(stderr, "[WuBu] convert_optimizer: unsupported target optimizer %d\n",
+                (int)opt_type);
+        return -1;
+    }
     const uint32_t target = (uint32_t)opt_type;
     if (target == m->cfg.opt_type) return 0;
+
+    const bool target_uses_muon = (opt_type == WUBU_OPT_MUON ||
+                                   opt_type == WUBU_OPT_RIEMANN_MUON);
+    if (target_uses_muon && !m->opt_muon) {
+        m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
+        if (!m->opt_muon) return -1;
+    }
 
     if (m->opt_m) memset(m->opt_m, 0, m->n_params * sizeof(float));
     if (m->opt_v) memset(m->opt_v, 0, m->n_params * sizeof(float));
 
-    const bool target_uses_muon = (opt_type == WUBU_OPT_MUON ||
-                                   opt_type == WUBU_OPT_RIEMANN_MUON);
     if (target_uses_muon) {
         if (m->opt_muon) memset(m->opt_muon, 0, m->n_params * sizeof(float));
     } else if (m->opt_muon) {
