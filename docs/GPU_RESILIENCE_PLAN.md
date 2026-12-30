@@ -97,14 +97,31 @@ executor in `tools/gpu_full_send` (`KaggleBackend` / `ColabBackend` from
   `$WUBU_GPU_VENV/bin`) on `PATH`, and Kaggle dataset metadata now includes
   the required `licenses` entry.
 - **Stop file**: `STOP` under the state dir (or `--stop-file`) blocks every
-  launch and asks live sessions to stop (Colab `STOP` marker; Kaggle stops at
-  its pre-deadline bootstrap budget).
+  launch and asks live sessions to stop. Colab receives a `STOP` marker at the
+  same path handed to the bootstrap as `WUBU_STOP_FILE`; Kaggle has no shared
+  filesystem, so `request_stop` deletes the live kernel (the real stop channel)
+  and reports `stop_requested` only when the delete succeeds.
+- **Remote autonomy**: every launch gets `WUBU_CLUSTER_TRANSPORT`,
+  `WUBU_CLUSTER_NODE_ID`, `WUBU_CLUSTER_SHARD`, `WUBU_SHARED_CHECKPOINT_DIR`,
+  `WUBU_STOP_FILE` and `WUBU_PROVIDER_KEY` (Kaggle kernel env + Colab start
+  script). `node_runtime.py run --train-pid-file` runs the pre-deadline
+  `HandoffController` save, which sends SIGTERM to the trainer so `wubu_fast`
+  drains and writes an atomic checkpoint before exiting.
 - **Proper saves**: `CheckpointManager` two-phase commit — weights, optimizer
-  state (`--save-opt`), RNG state (`sampler_rng`), step
+  state (`--save-opt`), RNG state (`sampler_rng`, read from the saved
+  checkpoint by `write_sitrep.py`, never the launch seed), step
   (`schedule_steps_done`) and per-shard `data_offsets` are staged to a temp
   file, fsynced, SHA-256 verified against the manifest, and only then is
-  `CURRENT.json` advanced. Corrupt uploads are quarantined
-  (`cluster/quarantine/`) and the last good generation stays current.
+  `CURRENT.json` advanced. An empty manifest SHA fails closed. Corrupt uploads
+  are quarantined (`cluster/quarantine/`) and the last good generation stays
+  current. Colab collects `run/sitrep.json` where the bootstrap writes it.
+- **Shard provenance and merge**: each commit is tagged with its shard; a
+  shard resumes only its own checkpoint or a `shard=merged` artifact, so
+  shard-0 never resumes shard-1's unmerged weights. When both shards have
+  committed, `merge_round` runs the real `wubu_aether_outer` merge and commits
+  a new `shard=merged` generation (with the source shard SHAs). Missing outer
+  binary or merge failure reports `merged: false`; a ledger write alone is
+  never reported as a merge.
 - **Usage accounting**: `remote_bootstrap.sh` samples `nvidia-smi` utilization
   off the critical path, records `tokens/s` from the training log, mirrors the
   atomically renamed checkpoint to `WUBU_SHARED_CHECKPOINT_DIR` in the

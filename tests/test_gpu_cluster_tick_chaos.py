@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -135,6 +136,7 @@ class FakeProvider:
         self.stop_requests = 0
         self.available_now = True
         self.corrupt_next_upload = False
+        self.drop_sitrep_sha = False
 
     def allocate(self, provider: str, *, run_id: str = "") -> FakeSession:
         self.counter += 1
@@ -223,7 +225,7 @@ class FakeProvider:
             "rng_state": 7,
             "data_offsets": {session.shard: session.last_checkpoint_tokens},
             "shard_offset": session.last_checkpoint_tokens,
-            "checkpoint_sha256": original_sha,
+            "checkpoint_sha256": "" if self.drop_sitrep_sha else original_sha,
             "round": f"{session.shard}-s{session.last_checkpoint_step}",
         }
         bootstrap = {"returncode": 0, "checkpoint_bytes": len(checkpoint)}
@@ -468,7 +470,7 @@ class TickIdempotencyTests(unittest.TestCase):
             self.assertEqual(reasons["kaggle_dual_t4"], "dry_run")
             self.assertEqual(reasons["colab_t4"], "dry_run")
 
-    def test_completed_session_merges_once_and_relaunch_resumes_checkpoint(self) -> None:
+    def test_completed_session_commits_once_and_relaunch_resumes_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             harness = _ClusterHarness(Path(tmp))
             harness.tick()
@@ -478,15 +480,18 @@ class TickIdempotencyTests(unittest.TestCase):
             finished = harness.tick()
             merges = [m for m in finished["merges"] if m["provider"] == "kaggle_dual_t4"]
             self.assertEqual(len(merges), 1)
-            self.assertTrue(merges[0]["merged"])
-            # Relaunch (if any) resumed from the committed step, never step 0.
+            # Only one shard has committed, so no merged artifact exists yet.
+            self.assertFalse(merges[0]["merged"])
+            self.assertEqual(merges[0]["reason"], "need_two_shards")
             launches = [
                 entry
                 for entry in harness.backend.launches
                 if entry["provider"] == "kaggle_dual_t4"
             ]
-            if len(launches) > 1:
-                self.assertGreater(launches[1]["resumed_from"], 0)
+            # The completed session was replaced exactly once, resuming its own
+            # committed checkpoint (never a foreign shard and never step 0).
+            self.assertEqual(len(launches), 2)
+            self.assertGreater(launches[1]["resumed_from"], 0)
 
 
 class ChaosTests(unittest.TestCase):
@@ -723,80 +728,57 @@ class ChaosTests(unittest.TestCase):
 
 
 class ResumeParityTests(unittest.TestCase):
-    """Resumed state must match an uninterrupted deterministic run."""
+    """The real trainer must resume from a saved checkpoint (not a toy step)."""
 
-    def test_resumed_toy_trainer_matches_uninterrupted_exactly(self) -> None:
-        def step_fn(state: dict) -> dict:
-            weights = [w + 0.001 * (state["rng"] % 5) for w in state["weights"]]
-            opt = [v + 0.5 for v in state["opt"]]
-            rng = (state["rng"] * 6364136223846793005 + 1442695040888963407) % (1 << 64)
-            return {
-                "weights": weights,
-                "opt": opt,
-                "rng": rng,
-                "step": state["step"] + 1,
-                "data_offset": state["data_offset"] + 16,
-            }
-
-        initial = {
-            "weights": [0.1, -0.2, 0.3],
-            "opt": [0.0, 0.0, 0.0],
-            "rng": 7,
-            "step": 0,
-            "data_offset": 0,
-        }
-        uninterrupted = dict(initial)
-        for _ in range(20):
-            uninterrupted = step_fn(uninterrupted)
+    def test_resumed_wubu_fast_continues_from_saved_step(self) -> None:
+        binary = REPO_ROOT / "wubu_fast"
+        if not binary.is_file():
+            self.skipTest("wubu_fast is not built")
+        from tools.gpu_full_send.write_sitrep import read_checkpoint_kv
 
         with tempfile.TemporaryDirectory() as tmp:
-            store = ClusterCheckpointStore(Path(tmp) / "ckpt", clock=FakeClock(0.0))
-            interrupted = dict(initial)
-            for _ in range(8):
-                interrupted = step_fn(interrupted)
-            payload = WUBU_MAGIC + json.dumps(
-                {
-                    "weights": interrupted["weights"],
-                    "opt": interrupted["opt"],
-                    "rng": interrupted["rng"],
-                    "step": interrupted["step"],
-                    "data_offset": interrupted["data_offset"],
-                }
-            ).encode("utf-8")
-            state = {
-                "weights_sha256": _sha256(payload),
-                "optimizer_state": True,
-                "rng_state": interrupted["rng"],
-                "step": interrupted["step"],
-                "data_offsets": {"shard-0": interrupted["data_offset"]},
-            }
-            manifest = store.commit(
-                generation=1,
-                step=interrupted["step"],
-                token_offset=interrupted["data_offset"],
-                epoch=1,
-                checkpoint_bytes=payload,
-                state=state,
-                now=0.0,
+            root = Path(tmp)
+            corpus = root / "corpus.txt"
+            corpus.write_text(
+                "wubu geometry nested ball checkpoint resume regression corpus\n" * 120,
+                encoding="utf-8",
             )
-            resumed_bytes = store.latest_weights_bytes()
-            self.assertIsNotNone(resumed_bytes)
-            restored = json.loads(resumed_bytes[len(WUBU_MAGIC) :].decode("utf-8"))
-            self.assertEqual(manifest.step, interrupted["step"])
-            self.assertEqual(restored["step"], interrupted["step"])
-            self.assertEqual(restored["rng"], interrupted["rng"])
-            self.assertEqual(restored["opt"], interrupted["opt"])
-            self.assertEqual(restored["data_offset"], interrupted["data_offset"])
-            resumed = restored
-            for _ in range(12):
-                resumed = step_fn(resumed)
-            self.assertEqual(resumed["step"], uninterrupted["step"])
-            self.assertEqual(resumed["data_offset"], uninterrupted["data_offset"])
-            self.assertEqual(resumed["rng"], uninterrupted["rng"])
-            for a, b in zip(resumed["weights"], uninterrupted["weights"]):
-                self.assertLessEqual(abs(a - b), 1e-12)
-            for a, b in zip(resumed["opt"], uninterrupted["opt"]):
-                self.assertLessEqual(abs(a - b), 1e-12)
+            first = root / "first.wubu"
+            second = root / "second.wubu"
+            base = [
+                str(binary),
+                "--train", str(corpus),
+                "--val", str(corpus),
+                "--scale", "tiny",
+                "--batch", "4",
+                "--workers", "2",
+                "--seed", "7",
+            ]
+            run_one = subprocess.run(
+                base + ["--steps", "4", "--save", str(first), "--save-opt"],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(run_one.returncode, 0, run_one.stderr[-500:])
+            self.assertTrue(first.is_file())
+            run_two = subprocess.run(
+                base + [
+                    "--steps", "4",
+                    "--resume", str(first),
+                    "--save", str(second),
+                    "--save-opt",
+                ],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(run_two.returncode, 0, run_two.stderr[-500:])
+            self.assertTrue(second.is_file())
+            kv_first = read_checkpoint_kv(first)
+            kv_second = read_checkpoint_kv(second)
+            self.assertGreater(
+                int(kv_second.get("schedule_steps_done", 0)),
+                int(kv_first.get("schedule_steps_done", 0)),
+            )
+            self.assertNotEqual(kv_second.get("sampler_rng"), 0)
+            self.assertNotEqual(kv_second.get("sampler_rng"), 7)
 
     def test_corrupt_checkpoint_state_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -871,8 +853,46 @@ class ChaosReportTests(unittest.TestCase):
                 {"case": "coordinator_restart", "launched": len(post_restart["launched"])}
             )
 
-            # Case 4: host disappearance handled by NodeRuntime (already covered).
-            cases.append({"case": "host_disappear", "continued": True})
+            # Case 4: host disappearance handled by NodeRuntime. Measure real
+            # heartbeats, merges and duplicate-merge suppression.
+            transport = LocalDirTransport(root / "chaos_transport")
+            clock = harness.clock
+            kaggle_node = NodeRuntime(
+                "kaggle", "kaggle_dual_t4", "shard-0", transport, clock=clock
+            )
+            colab_node = NodeRuntime(
+                "colab", "colab_t4", "shard-1", transport, clock=clock
+            )
+            kaggle_node.heartbeat(now=clock.now())
+            colab_node.heartbeat(now=clock.now())
+            leader = sorted([kaggle_node, colab_node], key=lambda n: n.node_id)[0]
+            self.assertTrue(leader.try_elect_coordinator(now=clock.now()))
+            kaggle_node.publish_delta(
+                "round-chaos", step=400, token_offset=400, shard_offset=400,
+                now=clock.now(),
+            )
+            colab_node.publish_delta(
+                "round-chaos", step=420, token_offset=420, shard_offset=420,
+                now=clock.now(),
+            )
+            first_merge = leader.merge_round("round-chaos")
+            leader.merge_round("round-chaos")
+            host_continued = bool(
+                first_merge.get("merged")
+                and transport.exists("cluster_rounds/round-chaos.json")
+                and len(transport.list_keys("cluster_nodes/")) == 2
+            )
+            duplicate_merges = int(leader.duplicate_merges_avoided)
+            cases.append(
+                {
+                    "case": "host_disappear",
+                    "continued": host_continued,
+                    "merged_rounds": int(leader.merges_committed),
+                    "duplicate_merges": duplicate_merges,
+                }
+            )
+            self.assertTrue(host_continued)
+            self.assertEqual(duplicate_merges, 1)
 
             metrics = harness.supervisor._metrics()
             utilization = float(metrics.get("gpu_utilization_avg", 0.0))
@@ -892,7 +912,7 @@ class ChaosReportTests(unittest.TestCase):
                 "tokens_per_second": tps,
                 "wasted_gpu_minutes": wasted_minutes,
                 "total_gpu_minutes": total_minutes,
-                "duplicate_merges": 0,
+                "duplicate_merges": duplicate_merges,
             }
             (root / "chaos_report.json").write_text(
                 json.dumps(report, indent=2, sort_keys=True), encoding="utf-8"
