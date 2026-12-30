@@ -26,14 +26,13 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Huginn medium same-seed follow-up: mixed axes, not adopted (63c662f, docs/HUGINN_MEDIUM_FOLLOWUP.md).
 
 ## Live training
-- training on a285386; val BPC 1.8881; fineweb 2.2555
+- updating to 5ca9937; val BPC 1.8881; fineweb 2.2555
 - CUDA: round 0 failed
 
 ## In progress (Grok Bot swarm)
 - Scorecard above 28.58% random baseline (editing scripts/check_all_headers.sh, scripts/eval_scorecard.py, scripts/hf_omni_catalog.py, scripts/stream_parquet.py, scripts/wubu_daemon.sh)
 - Fix review findings: Wire ball scorer and sphere layers into training (editing include/wubu_ball_linsep.h, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_ball_linsep.c)
 - Wire resilient Kaggle+Colab sync cluster (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, tools/gpu_cluster/coordinator.py, tools/gpu_full_send/bundle.py, tools/gpu_full_send/remote_bootstrap.sh)
-- Fix CUDA failures from real T4 run 1 (editing include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu, src/wubu_model.c)
 - Reconcile auto-resolved merge conflicts (editing tools/gpu_cluster/__init__.py)
 
 ## Recent results

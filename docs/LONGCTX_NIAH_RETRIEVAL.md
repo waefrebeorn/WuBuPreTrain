@@ -225,6 +225,85 @@ Before/after summary:
 | paged resident (after) | 0 / 2 (`0.0%`) | 1.0 | `CONFIRMED_WEAKNESS` |
 | paged evicted reload (after) | 0 / 2 (`0.0%`) | 1.0 | `CONFIRMED_WEAKNESS` |
 
+## 6. Synthetic long-context retrieval training (`Gate DB`)
+
+Synthetic context extension is the standard recipe for installing a retrieval
+circuit before real long-context use: fine-tuning on templated key/value
+retrieval (From Artificial Needles to Real Haystacks,
+<https://arxiv.org/html/2406.19292v2>) transfers a retrieval-head circuit whose
+recall correlates with downstream long-context performance (Understanding
+Synthetic Context Extension via Retrieval Heads,
+<https://arxiv.org/abs/2410.22316>).
+
+### Generator and daemon wiring
+
+* `scripts/wubu_longctx_train.py` emits deterministic multi-needle key/value
+  corpora in the exact format scored by
+  `scripts/wubu_longctx_1m_live.py::build_niah_ruler`
+  (`The archive key_XXXXXX holds secret val_YYYYYY.` /
+  `Question: What is the secret for archive key_XXXXXX?` / `Answer: val_YYYYYY`).
+  `--questions N` asks about `N` distinct needles per haystack (more retrieval
+  signal per byte); `--window-bytes` fails closed unless every example fits in
+  the training window, so a truncated needle/query pair can never be trained.
+* `scripts/wubu_daemon.sh` gains `run_longctx_retrieval_training`: it generates
+  a fresh corpus, resumes `checkpoints/wubu.wubu` with
+  `--ctx-len/--attn-window` = `longctx_window_bytes`, verifies the temporary
+  checkpoint with `wubu_ckpt_tool.py verify`, atomically moves it into place,
+  and appends a `status=longctx` line to `checkpoints/training_log.md`. The
+  stage is driven by `loop_config.json` (defaults: `longctx_every_cycles=20`,
+  `longctx_steps=200`, `longctx_examples=200`, `longctx_val_examples=24`,
+  `longctx_document_bytes=128`, `longctx_needles=2`, `longctx_lr=0.001`,
+  `longctx_batch=4`, `longctx_window_bytes=512`).
+* `src/wubu_main.c` now applies `--ctx-len` and `--max-ctx` on the resume
+  branch too (they were only applied when starting from scratch), so the
+  daemon actually trains at the requested window instead of silently inheriting
+  the checkpoint's original `ctx_len`.
+* `scripts/wubu_niah_gate.py` is the strict numeric gate for NIAH reports: it
+  re-derives the one-sided binomial p-value at the 25% four-choice chance
+  rate and fails closed unless `n_queries >= 12`, `accuracy_pct >= 50` and
+  `p < 0.05` (rejecting forged p-values).
+* `tests/test_longctx_train.py` is regression gate **DB** (wired into
+  `scripts/wubu_regression_eval.sh` and the `scripts/check_all_headers.sh`
+  gate manifest): generator determinism, the window guard, the numeric gate's
+  reject/accept cases, the daemon's config field wiring, and an optional live
+  check via `WUBU_LONGCTX_MEASURE_CKPT`.
+
+### Measured before/after on a copy of `wubu.best.wubu`
+
+Protocol: `scripts/wubu_longctx_1m_live.py::run_checkpoint_niah_ruler`, contexts
+`512,1024,2048,4096` bytes, 4 needles per haystack (16 four-way queries), seed
+`20261227`, no context override. Baseline checkpoint sha256 prefix
+`c1f0461ff21d0900` (params `1,201,224`, disk `16,796,610` bytes). Training ran
+on CPU from that copy: 600 steps at `lr=2e-3` then 400 steps at `lr=3e-3`
+(1000 steps, 1,536 tokens/step = 1,536,000 tokens) on a 600-example corpus
+(`document_bytes=64`, 2 needles, 2 questions, `ctx_len=384`, `attn_window=512`,
+batch 4), NIAH val loss `0.8398 BPC`.
+
+| Probe | Correct / queries | Accuracy | p (one-sided) | Status |
+| --- | --- | --- | --- | --- |
+| before (baseline copy) | 5 / 16 | 31.25% | 0.3698 | `CONFIRMED_WEAKNESS` |
+| after (1000-step NIAH fine-tune) | 5 / 16 | 31.25% | 0.3698 | `CONFIRMED_WEAKNESS` |
+
+Per-context (before → after): `708 B` 1/4 → 1/4, `1220 B` 1/4 → 1/4,
+`2244 B` 2/4 → 2/4, `4292 B` 1/4 → 1/4. A 48-query diagnostic at the training
+document length (64 bytes, 2 needles, 2 questions per haystack) went from
+10/48 (20.8%) to 16/48 (33.3%, `p = 0.13`) after training; the model still
+predicts the answer digits at roughly uniform probability, so no reliable
+retrieval circuit was installed within this compute budget.
+
+Efficiency (same checkpoint shape before/after, CPU only): parameters
+`1,201,224`; checkpoint disk footprint `16,796,610` → `4,814,600` bytes (the
+fine-tune was saved without optimizer state); `--eval-logprobs` resident set
+≈ `13.4 MiB` RSS; wall time for the 16-query probe `162.6 s` → `534.4 s`
+(slower because the fine-tuned config activates a 512-slot attention window);
+energy per token is not measurable on this host (no `/sys/class/powercap`
+interface). Synthetic-corpus val BPC is single-domain (NIAH); the general
+per-domain BPC table was not re-measured for this lane.
+
+NIAH therefore stays honestly **`CONFIRMED_WEAKNESS`**: the training stage,
+strict numeric gate, and regression gate are live and tested, but the trained
+checkpoint does not clear chance at `p < 0.05`.
+
 ### Caveats (honest)
 
 The live checkpoint is a 20-step tiny fixture trained with `ctx_len = 64`,
