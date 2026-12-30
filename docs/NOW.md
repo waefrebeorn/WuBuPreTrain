@@ -51,12 +51,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix failing gate F1
 - Merge models of any size through the WuBu manifold (editing Makefile, README.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
 - Make the laptop GPU the primary hive trainer
-- Fix failing gate N (editing README.md, docs/WUBUOS.md, src/wubu_os.c, tests/test_wubu_os_scheduler.c)
 - Fold feat/swarm-l110-linsep-sphere-wire-fix into main (editing README.md, docs/BALL_LINSEP_SHELL_ROUTER.md, include/wubu_ball_linsep.h, include/wubu_model.h, scripts/check_all_headers.sh)
-- Fix review findings: Seed the GPU cluster from the live checkpoint
+- Fix review findings: Seed the GPU cluster from the live checkpoint (editing tests/test_gpu_cluster_tick_chaos.py, tests/test_gpu_cluster_tick_flags.py, tools/gpu_cluster/supervisor.py)
 
 ## Recent results
-- swarm_l107_sync_cluster_fix: GOAL G2 | OUTCOME win | METRIC sync_cluster_checks_failed 12 -> 0 (worker-reported)
 - swarm_l109_async_config_fix: GOAL G4 | OUTCOME neutral | METRIC async_bpc_delta +0.1790 -> +0.1790 (worker-reported)
 - swarm_l111_cuda_train: GOAL G2 | OUTCOME win | METRIC cuda_ondevice_train_path 0 -> 1 (worker-reported)
 - swarm_l112_us_free_gpu_fix: GOAL G2 | OUTCOME neutral | METRIC runtime_provider_consumers 0 -> 1 (worker-reported)
@@ -66,3 +64,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l114_cuda_retest_1: GOAL G2 | OUTCOME infra | METRIC cuda_probe_undefined_symbols 1 -> 0 (worker-reported)
 - swarm_l120_cluster_seed_live: GOAL G2 | OUTCOME win | METRIC wasted_startup_steps_per_restart 500 -> 0 (worker-reported)
 - swarm_l123_audit_AL_1798620470: GOAL G5 | OUTCOME win | METRIC gate_al_checks_passed 27 -> 28 (worker-reported)
+- swarm_l126_audit_N_1798624452: GOAL G5 | OUTCOME win | METRIC gate_n_scheduler_tests_failed 3 -> 0 (worker-reported)

@@ -38,3 +38,5 @@
 - 2026-12-30: folded into main: swarm-l123-audit-AL-1798620470.
 
 - 2026-12-30: folded into main: swarm-l122-audit-F1-1798620355.
+
+- 2026-12-30: folded into main: swarm-l126-audit-N-1798624452.
