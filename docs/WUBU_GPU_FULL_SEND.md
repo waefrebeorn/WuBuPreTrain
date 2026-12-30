@@ -212,6 +212,20 @@ logs, bundle, or commits.
   bootstrap with `execute_script`, polls, fetches the checkpoint, and always
   unassigns the runtime. `aetherhub doctor --json` reports Colab accounts as
   `N account(s)`, which the orchestrator now treats as authenticated.
+- Colab remote path contract (single source of truth `COLAB_REMOTE =
+  /content/wubu-full-send`): the contents-proxy call is
+  `/api/contents/content/<path>` where `<path>` is relative to `/content`
+  (`colab_proxy_path` rejects anything outside `/content`), and every script
+  path is derived from the same root (`colab_abs_path`). A `prepare` script
+  creates `run/`, `checkpoints/` and `src/` before any `PUT`, because the
+  runtime contents API returns 404 for uploads into missing directories. Each
+  remote script prints `WORKBENCH_JSON=<json>` so the helper returns a step
+  result (without it the start step fails closed).
+- Kaggle release accounting: a failed `datasets delete` marks the release
+  `ok: false` (`dataset_error`), so a leaked private staging dataset is never
+  reported as a clean release. Orchestrator auth for `kaggle_dual_t4` now
+  delegates to `KaggleCLI.available()` instead of file-existence detection, so
+  `plan` agrees with what `launch --live` will accept.
 
 Verify all providers after login:
 
