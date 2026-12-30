@@ -71,21 +71,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 69bebc3; val BPC 1.8881; fineweb 2.2555
+- updating to c63c05d; val BPC 1.9286; fineweb 2.3235
 - CUDA: scratch fix retest running on Kaggle
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
-- Fix failing gate N
 - Cover remaining CUDA gaps Hermes reported
 - Fix nest bench stage 4 and dormant merge
 - Fix review findings: Follow up Hermes: universal-merge-wire (editing README.md, docs/PEER_SYNC.md, scripts/wubu_universal_merge.py, tools/gpu_cluster/tests/test_universal_merge.py)
+- Fix failing gate AS (editing src/wubu_gpu_backend.h, src/wubu_gpu_train_loop.c)
+- Fix review findings: Follow up Hermes: shared-lineage
+- Fix failing gate L (editing scripts/eval_scorecard.py)
 
 ## Recent results
-- swarm_l132_hive_node_fix: GOAL G2 | OUTCOME win | METRIC hive_node_review_defects 5 -> 0 (worker-reported)
 - swarm_l141_hermes_8218237786_fix: GOAL G4 | OUTCOME win | METRIC peer_sync_merge_defects 3 -> 0 (worker-reported)
 - swarm_l142_hermes_8219414900: GOAL G4 | OUTCOME win | METRIC regression_gates_covering_universal_merge 0 -> 1 (worker-reported)
 - swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
+- swarm_l147_audit_N_1798630957: GOAL G5 | OUTCOME win | METRIC gate_N_test_compile_failure 1 -> 0 (worker-reported)
 - swarm_l145_audit_A2_1798627613: GOAL G5 | OUTCOME win | METRIC gate_A2_version_coded_hits 3 -> 0 (worker-reported)
 - swarm_l137_hermes_8218218916: GOAL G4 | OUTCOME win | METRIC cuda_unsupported_optimizer_resume_failures 1 -> 0 (worker-reported)
 - swarm_l140_universal_merge_fix: GOAL G2 | OUTCOME win | METRIC nest_merge_review_defects 6 -> 0 (worker-reported)
