@@ -191,6 +191,14 @@ typedef struct WuBuConfig {
     float    loxorel_eta;    /* per-plane rapidity scale, |eta| <= Gamma (default 0.0) */
     float    loxorel_omega;  /* rotary frequency scale vs RoPE base (default 1.0) */
     float    loxorel_beta;   /* attention inverse temperature (default 1.0) */
+    uint32_t huginn;             /* 1 = opt-in Huginn fixed-point loop training (default 0) */
+    float    huginn_gamma_m;     /* per-cycle main-state relaxation gamma_m (default 1.0) */
+    float    huginn_gamma_a;     /* per-cycle anchor relaxation gamma_a (default 1.0) */
+    float    huginn_lambda_anc;  /* per-cycle anchor coupling lambda_anc (default 0.25) */
+    uint32_t huginn_pre_max;     /* max detached pre-loop cycles r_pre (default 5) */
+    uint32_t huginn_bptt;        /* fixed full-BPTT core cycles r_bptt (default 2) */
+    uint32_t huginn_bridge;      /* 1 = stationary SO(d_head) cycle bridge enabled */
+    float    huginn_bridge_angle;/* bridge Givens angle in radians (0 = identity) */
 } WuBuConfig;
 
 typedef struct WuBuModel {

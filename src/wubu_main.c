@@ -255,6 +255,22 @@ typedef struct {
     double         loxorel_omega;
     bool           has_loxorel_beta;
     double         loxorel_beta;
+    bool           has_huginn;
+    bool           huginn;
+    bool           has_huginn_gamma_m;
+    double         huginn_gamma_m;
+    bool           has_huginn_gamma_a;
+    double         huginn_gamma_a;
+    bool           has_huginn_lambda_anc;
+    double         huginn_lambda_anc;
+    bool           has_huginn_pre_max;
+    int            huginn_pre_max;
+    bool           has_huginn_bptt;
+    int            huginn_bptt;
+    bool           has_huginn_bridge;
+    bool           huginn_bridge;
+    bool           has_huginn_bridge_angle;
+    double         huginn_bridge_angle;
     const char    *ssm_layers_spec;
 } WuBuCliTrainOverrides;
 
@@ -322,6 +338,14 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_loxorel_eta)      cfg->loxorel_eta    = (float)o->loxorel_eta;
     if (o->has_loxorel_omega)    cfg->loxorel_omega  = (float)o->loxorel_omega;
     if (o->has_loxorel_beta)     cfg->loxorel_beta   = (float)o->loxorel_beta;
+    if (o->has_huginn)           cfg->huginn         = o->huginn ? 1u : 0u;
+    if (o->has_huginn_gamma_m)   cfg->huginn_gamma_m = (float)o->huginn_gamma_m;
+    if (o->has_huginn_gamma_a)   cfg->huginn_gamma_a = (float)o->huginn_gamma_a;
+    if (o->has_huginn_lambda_anc) cfg->huginn_lambda_anc = (float)o->huginn_lambda_anc;
+    if (o->has_huginn_pre_max)   cfg->huginn_pre_max = (uint32_t)o->huginn_pre_max;
+    if (o->has_huginn_bptt)      cfg->huginn_bptt    = (uint32_t)o->huginn_bptt;
+    if (o->has_huginn_bridge)    cfg->huginn_bridge  = o->huginn_bridge ? 1u : 0u;
+    if (o->has_huginn_bridge_angle) cfg->huginn_bridge_angle = (float)o->huginn_bridge_angle;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
 }
 
@@ -5530,6 +5554,42 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--loxorel-beta") == 0 && i + 1 < argc) {
             pretrain_ov.loxorel_beta = atof(argv[++i]);
             pretrain_ov.has_loxorel_beta = true;
+        }
+        else if (strcmp(argv[i], "--huginn") == 0) {
+            pretrain_ov.huginn = true;
+            pretrain_ov.has_huginn = true;
+        }
+        else if (strcmp(argv[i], "--huginn-gamma-m") == 0 && i + 1 < argc) {
+            pretrain_ov.huginn_gamma_m = atof(argv[++i]);
+            pretrain_ov.has_huginn_gamma_m = true;
+        }
+        else if (strcmp(argv[i], "--huginn-gamma-a") == 0 && i + 1 < argc) {
+            pretrain_ov.huginn_gamma_a = atof(argv[++i]);
+            pretrain_ov.has_huginn_gamma_a = true;
+        }
+        else if (strcmp(argv[i], "--huginn-lambda-anc") == 0 && i + 1 < argc) {
+            pretrain_ov.huginn_lambda_anc = atof(argv[++i]);
+            pretrain_ov.has_huginn_lambda_anc = true;
+        }
+        else if (strcmp(argv[i], "--huginn-pre-max") == 0 && i + 1 < argc) {
+            pretrain_ov.huginn_pre_max = atoi(argv[++i]);
+            if (pretrain_ov.huginn_pre_max < 0) pretrain_ov.huginn_pre_max = 0;
+            if (pretrain_ov.huginn_pre_max > 5) pretrain_ov.huginn_pre_max = 5;
+            pretrain_ov.has_huginn_pre_max = true;
+        }
+        else if (strcmp(argv[i], "--huginn-bptt") == 0 && i + 1 < argc) {
+            pretrain_ov.huginn_bptt = atoi(argv[++i]);
+            if (pretrain_ov.huginn_bptt < 1) pretrain_ov.huginn_bptt = 1;
+            if (pretrain_ov.huginn_bptt > 4) pretrain_ov.huginn_bptt = 4;
+            pretrain_ov.has_huginn_bptt = true;
+        }
+        else if (strcmp(argv[i], "--huginn-bridge") == 0) {
+            pretrain_ov.huginn_bridge = true;
+            pretrain_ov.has_huginn_bridge = true;
+        }
+        else if (strcmp(argv[i], "--huginn-bridge-angle") == 0 && i + 1 < argc) {
+            pretrain_ov.huginn_bridge_angle = atof(argv[++i]);
+            pretrain_ov.has_huginn_bridge_angle = true;
         }
         else if (strcmp(argv[i], "--ssm-layers") == 0 && i + 1 < argc) {
             pretrain_ov.ssm_layers_spec = argv[++i];

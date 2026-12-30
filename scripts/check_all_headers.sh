@@ -86,6 +86,7 @@ MANIFEST = {
         "wubu_flex_train.h",
         "wubu_hive.h",
         "wubu_hive_mesh.h",
+        "wubu_huginn.h",
         "wubu_hyper_rl.h",
         "wubu_kernels.h",
         "wubu_kv_recall.h",
