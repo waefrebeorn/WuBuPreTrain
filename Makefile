@@ -330,6 +330,8 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-wubuos-agent-audit eval-aether-sync eval-wubuos-tool-rl \
+        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-aether-sync eval-wubuos-tool-rl \
+        eval-sync-cluster \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-poincare-redteam eval-gpu-kernel-parity \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
@@ -405,6 +407,17 @@ wubu: $(OBJ_STD) obj/std/src/wubu_main.o
 
 wubu_fast: $(WUBU_FAST_OBJS) obj/fast/src/wubu_main.o
 	$(WUBU_FAST_LINK) $^ -o $@ $(LDFLAGS)
+
+obj/fast/tools/gpu_cluster/%.o: tools/gpu_cluster/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FASTFLG) -c $< -o $@
+
+wubu_aether_outer: $(WUBU_FAST_OBJS) obj/fast/tools/gpu_cluster/aether_outer.o
+	$(WUBU_FAST_LINK) $^ -o $@ $(LDFLAGS)
+
+eval-sync-cluster: wubu-fast wubu_aether_outer
+	python3 tools/gpu_cluster/tests/test_sync_cluster.py \
+	  --binary ./wubu_fast --outer ./wubu_aether_outer
 
 # GPU backend library + kernel parity harness. Auto-detects nvcc/hipcc and
 # falls back to the pure C11 CPU build when no GPU SDK is present.
