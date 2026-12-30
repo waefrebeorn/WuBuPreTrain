@@ -40,24 +40,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 27d451f; val BPC 1.9211; fineweb 2.3042
+- updating to 9f04011; val BPC 1.926; fineweb 2.3344
 - CUDA: round 1 running on Kaggle
 
 ## In progress (Grok Bot swarm)
 - Share checkpoints between Grok Bot and Hermes (editing Makefile, README.md, docs/NOW.md, scripts/build_wubu_gpu.sh, scripts/wubu_cuda_probe.sh)
-- Seed the GPU cluster from the live checkpoint
 - Fix failing gate F1 (editing README.md, docs/WUBUOS.md, src/wubu_os.c)
 - Merge models of any size through the WuBu manifold
 - Make the laptop GPU the primary hive trainer
 
 ## Recent results
-- swarm_l104_linsep_sphere_wire: GOAL G3 | OUTCOME neutral | METRIC ball_linsep_real_router_class_acc 0.729037(current_path) -> 0.430245(scorer_off_by_default) (worker-reported)
 - swarm_l107_sync_cluster_fix: GOAL G2 | OUTCOME win | METRIC sync_cluster_checks_failed 12 -> 0 (worker-reported)
 - swarm_l109_async_config_fix: GOAL G4 | OUTCOME neutral | METRIC async_bpc_delta +0.1790 -> +0.1790 (worker-reported)
 - swarm_l111_cuda_train: GOAL G2 | OUTCOME win | METRIC cuda_ondevice_train_path 0 -> 1 (worker-reported)
 - swarm_l112_us_free_gpu_fix: GOAL G2 | OUTCOME neutral | METRIC runtime_provider_consumers 0 -> 1 (worker-reported)
 - swarm_l108_seed7_fix: GOAL G4 | OUTCOME win | METRIC seed7_bpc_gain -0.0008304083 -> +0.0020673432 (worker-reported)
 - swarm_l113_sync_cluster_wire: GOAL G2 | OUTCOME infra | METRIC wired_concurrent_free_gpu_nodes 0 -> 2 (worker-reported)
+- swarm_l120_cluster_seed_live: GOAL G2 | OUTCOME win | METRIC wasted_startup_steps_per_restart 500 -> 0 (worker-reported)
 - swarm_l123_audit_AL_1798620470: GOAL G5 | OUTCOME win | METRIC gate_al_checks_passed 27 -> 28 (worker-reported)
 - swarm_l110_linsep_sphere_wire_fix: GOAL G3 | OUTCOME neutral | METRIC linsep_router_pareto_win 0 -> 0 (worker-reported)
 - swarm_l114_cuda_retest_1: GOAL G2 | OUTCOME infra | METRIC cuda_probe_undefined_symbols 1 -> 0 (worker-reported)
