@@ -53,6 +53,7 @@ from tools.gpu_resilience.store import (
     LocalDirStore,
     MemoryStore,
     StoreError,
+    store_from_config,
 )
 
 
@@ -828,3 +829,135 @@ class FaultInjectionSoakTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ResilienceStateDirWiringTests(unittest.TestCase):
+    def _config(self, state_dir: str = "") -> ResilienceConfig:
+        return ResilienceConfig(
+            nodes=(NodeSpec(name="kaggle", provider="kaggle_dual_t4", shard_count=1),),
+            providers=(
+                ProviderQuota(
+                    provider="kaggle_dual_t4",
+                    max_sessions=2,
+                    max_gpu_hours=24.0,
+                    cooldown_sec=0.0,
+                ),
+            ),
+            state_dir=state_dir,
+        )
+
+    def test_store_from_config_uses_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "resilience-state"
+            store = store_from_config(self._config(str(root)))
+            self.assertIsInstance(store, LocalDirStore)
+            store.write("probe.json", b"{}\n")
+            self.assertTrue((root / "probe.json").is_file())
+
+    def test_store_from_config_fails_closed_without_target(self) -> None:
+        with self.assertRaises(StoreError):
+            store_from_config(self._config(""))
+
+    def test_coordinator_from_config_uses_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "resilience-state"
+            clock = FakeClock(0.0)
+            coordinator = ResilienceCoordinator.from_config(
+                self._config(str(root)),
+                checkpoint_root=Path(tmp) / "ckpt",
+                clock=clock,
+            )
+            coordinator.acquire_leadership(now=0.0)
+            state_file = root / "wubu-training" / "coordinator.json"
+            self.assertTrue(state_file.is_file())
+            import base64
+            import json
+
+            raw = state_file.read_bytes()
+            fenced = json.loads(raw.decode("utf-8"))
+            payload = json.loads(base64.b64decode(fenced["payload"]).decode("utf-8"))
+            self.assertEqual(payload["generation"], 0)
+            self.assertEqual(payload["epoch"], 1)
+            self.assertEqual(payload["scheduler"]["origin"], None)
+
+
+class ResilienceDefectFixTests(unittest.TestCase):
+    def test_handback_half_open_admits_single_probe(self) -> None:
+        clock = FakeClock(0.0)
+        config = ResilienceConfig(
+            backoff_base_sec=5.0,
+            backoff_max_sec=60.0,
+            backoff_jitter=0.25,
+            breaker_failure_threshold=3,
+            breaker_open_sec=100.0,
+        )
+        manager = RelaunchManager(config, clock)
+        manager.on_cpu_fallback = True
+        for _ in range(3):
+            manager.on_provider_failure("kaggle_dual_t4")
+        self.assertEqual(manager.breaker("kaggle_dual_t4").state(101.0), "half_open")
+        first = manager.plan_handback(["kaggle_dual_t4"], now=101.0)
+        self.assertIsNotNone(first)
+        second = manager.plan_handback(["kaggle_dual_t4"], now=101.0)
+        self.assertIsNone(second)
+
+    def test_scheduler_origin_survives_coordinator_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalDirStore(Path(tmp) / "store")
+            config = ResilienceConfig(
+                nodes=(NodeSpec(name="colab", provider="colab_t4", shard_count=1),),
+                providers=(
+                    ProviderQuota(
+                        provider="colab_t4",
+                        max_sessions=4,
+                        max_gpu_hours=100.0,
+                        cooldown_sec=0.0,
+                        stagger_sec=3600.0,
+                    ),
+                ),
+            )
+            clock = FakeClock(1000.0)
+            coordinator = ResilienceCoordinator(
+                config,
+                store,
+                clock,
+                checkpoint_root=Path(tmp) / "ckpt",
+                coordinator_id="coordinator-a",
+            )
+            coordinator.acquire_leadership(now=1000.0)
+            decision = coordinator.plan_relaunch(["colab_t4"], now=1000.0)
+            self.assertEqual(decision.reason, "stagger_wait")
+            self.assertAlmostEqual(decision.delay_sec, 3600.0)
+
+            resumed = ResilienceCoordinator(
+                config,
+                store,
+                clock,
+                checkpoint_root=Path(tmp) / "ckpt",
+                coordinator_id="coordinator-b",
+            )
+            self.assertTrue(resumed.restored)
+            # Origin stays at 1000.0, so at 2000.0 the remaining delay is 2600s
+            # rather than a freshly re-pinned 3600s stagger.
+            self.assertAlmostEqual(
+                resumed.scheduler.launch_delay("colab_t4", now=2000.0), 2600.0
+            )
+
+    def test_quota_window_anchor_shifts_window_boundary(self) -> None:
+        clock = FakeClock(0.0)
+        providers = (
+            ProviderQuota(
+                provider="kaggle_dual_t4",
+                max_sessions=1,
+                max_gpu_hours=100.0,
+                window_sec=1000.0,
+                cooldown_sec=0.0,
+            ),
+        )
+        ledger = QuotaLedger(providers, clock)
+        ledger.set_window_anchor(
+            lambda provider, now: float(int(now // 1000.0) * 1000.0)
+        )
+        ledger.record_session_start("kaggle_dual_t4", now=900.0)
+        self.assertFalse(ledger.can_start("kaggle_dual_t4", now=999.0))
+        # Anchored window resets at the 1000s bucket, not at start+window.
+        self.assertTrue(ledger.can_start("kaggle_dual_t4", now=1000.0))

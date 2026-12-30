@@ -66,6 +66,7 @@ from .store import (
     MemoryStore,
     StateStore,
     StoreError,
+    store_from_config,
 )
 
 __all__ = [
@@ -81,6 +82,7 @@ __all__ = [
     "HuggingFaceRepoStore",
     "MemoryStore",
     "StoreError",
+    "store_from_config",
     "Lease",
     "LeaseManager",
     "LeaseError",

@@ -12,13 +12,14 @@ to run out of quota at the same moment.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 from .clock import Clock, SystemClock
 from .config import ProviderQuota
 
 
 QUOTA_SCHEMA = "wubu.gpu_resilience.quota"
+STAGGER_SCHEMA = "wubu.gpu_resilience.stagger"
 
 
 class QuotaError(RuntimeError):
@@ -101,6 +102,16 @@ class QuotaLedger:
             self.entries[quota.provider] = QuotaEntry(
                 provider=quota.provider, account_id=quota.account_id
             )
+        self._window_anchor: Callable[[str, float], float] | None = None
+
+    def set_window_anchor(self, anchor: Callable[[str, float], float]) -> None:
+        """Anchor rolling quota windows to a scheduler-supplied cycle start."""
+        self._window_anchor = anchor
+
+    def _anchor_time(self, provider: str, now: float) -> float:
+        if self._window_anchor is None:
+            return float(now)
+        return float(self._window_anchor(provider, now))
 
     def _quota(self, provider: str) -> ProviderQuota:
         if provider not in self.quotas:
@@ -115,8 +126,9 @@ class QuotaLedger:
                 f"provider {provider} already uses account {entry.account_id}, "
                 f"refusing account {quota.account_id}"
             )
-        if quota.window_sec > 0 and (now - entry.window_start) >= quota.window_sec:
-            entry.window_start = now
+        anchor = self._anchor_time(provider, now)
+        if quota.window_sec > 0 and (anchor - entry.window_start) >= quota.window_sec:
+            entry.window_start = anchor
             entry.sessions_used = 0
             entry.gpu_seconds_used = 0.0
         return entry
@@ -167,7 +179,7 @@ class QuotaLedger:
                 f"next_allowed_at={remaining.next_allowed_at}"
             )
         if quota.window_sec > 0 and entry.window_start == 0.0:
-            entry.window_start = when
+            entry.window_start = self._anchor_time(provider, when)
         entry.sessions_used += 1
         entry.active_started_at = when
 
@@ -227,6 +239,14 @@ class StaggeredScheduler:
 
     def set_origin(self, origin: float) -> None:
         self._origin = float(origin)
+
+    def snapshot(self) -> dict[str, object]:
+        return {"schema": STAGGER_SCHEMA, "origin": self._origin}
+
+    def restore(self, payload: Mapping[str, object]) -> None:
+        origin = payload.get("origin")
+        if origin is not None:
+            self._origin = float(origin)
 
     def launch_delay(self, provider: str, now: float | None = None) -> float:
         """Seconds to wait before this provider's staggered launch slot opens."""

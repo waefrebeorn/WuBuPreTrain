@@ -242,7 +242,7 @@ class RelaunchManager:
         when = self.clock.now() if now is None else float(now)
         available = set(available_providers)
         for provider in self.gpu_providers:
-            if provider in available and self.breaker(provider).allows(when):
+            if provider in available and self.breaker(provider).try_acquire_probe(when):
                 return LaunchDecision(
                     target=provider,
                     provider=provider,

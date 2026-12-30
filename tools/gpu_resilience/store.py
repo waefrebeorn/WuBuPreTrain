@@ -181,6 +181,27 @@ class _FileLock:
         return False
 
 
+def store_from_config(config: Any) -> StateStore:
+    """Build the durable state store selected by ``ResilienceConfig``.
+
+    ``state_dir`` (``WUBU_RESILIENCE_STATE_DIR``) selects a ``LocalDirStore``;
+    otherwise ``hf_state_repo`` (``WUBU_RESILIENCE_HF_REPO``) selects the
+    Hugging Face dataset backend. Failing closed when neither is set keeps a
+    coordinator from silently running without durable state.
+    """
+    state_dir = str(getattr(config, "state_dir", "") or "")
+    repo = str(getattr(config, "hf_state_repo", "") or "")
+    revision = str(getattr(config, "hf_state_revision", "main") or "main")
+    if state_dir:
+        return LocalDirStore(state_dir)
+    if repo:
+        return HuggingFaceRepoStore(repo, revision=revision)
+    raise StoreError(
+        "no resilience state store configured: set WUBU_RESILIENCE_STATE_DIR "
+        "or WUBU_RESILIENCE_HF_REPO"
+    )
+
+
 class HuggingFaceRepoStore(StateStore):
     """Hugging Face dataset repo backend with the token read from the environment.
 

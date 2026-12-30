@@ -29,7 +29,7 @@ from .lease import Lease, LeaseManager
 from .quorum import AsyncQuorum, NodeReport, RoundCommit
 from .quota import QuotaLedger, StaggeredScheduler
 from .relaunch import LaunchDecision, RelaunchManager
-from .store import StateStore
+from .store import StateStore, store_from_config
 
 
 COORDINATOR_SCHEMA = "wubu.gpu_resilience.coordinator"
@@ -57,6 +57,24 @@ class CoordinatorSnapshot:
 
 class ResilienceCoordinator:
     """Facade over the resilience components; safe to recreate after a restart."""
+
+    @classmethod
+    def from_config(
+        cls,
+        config: ResilienceConfig,
+        *,
+        checkpoint_root: str | os.PathLike[str],
+        clock: Clock | None = None,
+        coordinator_id: str = "coordinator",
+    ) -> "ResilienceCoordinator":
+        """Build a coordinator whose state store is selected by ``config``."""
+        return cls(
+            config,
+            store_from_config(config),
+            clock,
+            checkpoint_root=checkpoint_root,
+            coordinator_id=coordinator_id,
+        )
 
     def __init__(
         self,
@@ -111,6 +129,9 @@ class ResilienceCoordinator:
         )
         self.quota = QuotaLedger(config.providers, self.clock)
         self.scheduler = StaggeredScheduler(config.providers, self.clock)
+        self.quota.set_window_anchor(
+            lambda provider, now: self.scheduler.quota_window_anchor(provider, now)
+        )
         self.relaunch = RelaunchManager(config, self.clock)
         self.shard_count = max(1, sum(node.shard_count for node in config.nodes))
         self.assigner = ShardAssigner(self.shard_count)
@@ -156,6 +177,9 @@ class ResilienceCoordinator:
         relaunch = payload.get("relaunch")
         if isinstance(relaunch, dict):
             self.relaunch.restore(relaunch)
+        scheduler = payload.get("scheduler")
+        if isinstance(scheduler, dict):
+            self.scheduler.restore(scheduler)
         self.restored = True
 
     def snapshot(self) -> dict[str, Any]:
@@ -171,6 +195,7 @@ class ResilienceCoordinator:
             "cadence": self.cadence.snapshot(),
             "quota": self.quota.snapshot(),
             "relaunch": self.relaunch.snapshot(),
+            "scheduler": self.scheduler.snapshot(),
         }
 
     def persist(self, now: float | None = None) -> None:
