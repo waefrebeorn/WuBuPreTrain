@@ -87,7 +87,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 8e751be; val BPC 1.8881; fineweb 2.2555
+- training on ca67fa0; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
@@ -107,7 +107,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l156_hive_quality: GOAL G1 | OUTCOME win | METRIC matched_200step_overall_bpc 2.4830 -> 2.4511 (worker-reported)
 - swarm_l149_nest_bench_stage4: GOAL G2 | OUTCOME neutral | METRIC stage4_pareto_args_valid 0 -> 1 (worker-reported)
 - swarm_l161_usable_design: GOAL G7 | OUTCOME infra | METRIC usable_targets_measured 0 -> 12 (6 pass, 6 fail, 28 unmeasured; 40 targets defined) (worker-reported)
-- swarm_l163_cluster_busy_gpu: GOAL G2 | OUTCOME win | METRIC capacity_errors_counted_as_failures 2 -> 0 (worker-reported)
 - swarm_l159_audit_S_1798628175: GOAL G5 | OUTCOME win | METRIC gate_S_unrelated_confirmed_weaknesses 3 -> 0 (worker-reported)
 - swarm_l152_hermes_8218218916_fix: GOAL G4 | OUTCOME win | METRIC optimizer_handoff_test_failures 20 -> 0 (worker-reported)
-- swarm_l146_audit_F2_1798628129: GOAL G5 | OUTCOME win | METRIC gate_F2_san_test_failures 2 -> 0 (worker-reported)
+- swarm_l163_cluster_busy_gpu: GOAL G2 | OUTCOME win | METRIC capacity_errors_counted_as_failures 2 -> 0 (worker-reported)
