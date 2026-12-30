@@ -26,3 +26,5 @@
 - 2026-12-30: 644b210 missed the constants; this commit includes them.
 
 - 2026-12-30: folded into main: feat/swarm-l94-beat-chance.
+
+- 2026-12-30: gate ids reassigned: EA CUDA link contract, EB NIAH retrieval training, EC US GPU provider registry, ED Arm4 matched budget. Restored DC, DD, DQ. Merges now keep every gate.
