@@ -206,6 +206,7 @@ class HuggingFaceRepoStore(StateStore):
         self.revision = revision
         self.endpoint = endpoint or os.environ.get("HF_ENDPOINT")
         self._token = token if token is not None else self._token_from_env()
+        self._hub_injected = hub is not None
         self._hub = hub if hub is not None else _HfHubAdapter(repo_id, revision, self._token, self.endpoint)
 
     @classmethod
@@ -221,7 +222,7 @@ class HuggingFaceRepoStore(StateStore):
         return self._token
 
     def _require_token(self) -> None:
-        if not self._token and self._hub is None:
+        if not self._token and not self._hub_injected:
             raise StoreError("missing Hugging Face token in HF_TOKEN")
 
     def read(self, key: str) -> bytes | None:
@@ -240,6 +241,10 @@ class HuggingFaceRepoStore(StateStore):
         self._require_token()
         cleaned = _validate_key(key)
         head = self._hub.head()
+        if not head:
+            raise StoreError(
+                "Hugging Face head revision unavailable; refusing unguarded compare-and-swap"
+            )
         if self._hub.read_bytes(cleaned) != expected:
             return False
         return self._hub.write_bytes(cleaned, bytes(new), parent_commit=head)
@@ -308,6 +313,9 @@ class _HfHubAdapter:
         api = self._api()
         try:
             info = api.repo_info(self.repo_id, repo_type="dataset", revision=self.revision)
-            return getattr(info, "sha", None)
-        except Exception:  # pragma: no cover - transport dependent
-            return None
+        except Exception as exc:  # pragma: no cover - transport dependent
+            raise StoreError(f"HF head lookup failed: {exc}") from exc
+        sha = getattr(info, "sha", None)
+        if not sha:
+            raise StoreError("HF head lookup returned no revision sha")
+        return str(sha)

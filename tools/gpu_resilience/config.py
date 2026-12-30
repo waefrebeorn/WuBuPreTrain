@@ -103,6 +103,7 @@ class ResilienceConfig:
 
     # Durable state.
     state_namespace: str = "wubu-training"
+    state_dir: str = ""
     hf_state_repo: str = ""
     hf_state_revision: str = "main"
 
@@ -164,7 +165,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> ResilienceConfig:
     cfg = _parse_config(payload) if payload else ResilienceConfig()
 
     env_map = {
-        "WUBU_RESILIENCE_STATE_DIR": None,
+        "WUBU_RESILIENCE_STATE_DIR": "state_dir",
         "WUBU_RESILIENCE_HF_REPO": "hf_state_repo",
         "WUBU_RESILIENCE_HF_REVISION": "hf_state_revision",
         "WUBU_RESILIENCE_NAMESPACE": "state_namespace",
@@ -178,7 +179,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> ResilienceConfig:
     changes: dict[str, Any] = {}
     for env_name, target in env_map.items():
         value = os.environ.get(env_name)
-        if value is None or target is None:
+        if value is None:
             continue
         if isinstance(target, tuple):
             field_name, cast = target

@@ -128,8 +128,11 @@ class ResilienceCoordinator:
     # -- durable state -------------------------------------------------
 
     def _restore(self) -> None:
-        payload = self.store.read_json(self.state_key)
-        if payload is None:
+        raw = self.leases.read_fenced(self.state_key)
+        if raw is None:
+            return
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
             return
         self.epoch = int(payload.get("epoch", 0))
         self.generation = int(payload.get("generation", 0))
@@ -302,9 +305,40 @@ class ResilienceCoordinator:
         available_providers: Sequence[str],
         now: float | None = None,
     ) -> LaunchDecision:
-        decision = self.relaunch.plan_relaunch(available_providers, now=now)
+        """Pick the next launch target after applying quota and stagger gates.
+
+        A provider is only eligible to launch when its rolling quota window has
+        room and its staggered launch slot is open. Providers whose quota is
+        exhausted are skipped; providers that are quota-ok but still inside
+        their stagger delay yield a ``stagger_wait`` decision carrying the
+        remaining delay instead of being launched immediately.
+        """
+        when = self.clock.now() if now is None else float(now)
+        eligible: list[str] = []
+        waiting: list[tuple[float, str]] = []
+        for provider in dict.fromkeys(available_providers):
+            if provider not in self.quota.quotas:
+                eligible.append(provider)
+                continue
+            if not self.quota.remaining(provider, now=when).can_start:
+                continue
+            delay = self.scheduler.launch_delay(provider, now=when)
+            if delay > 0.0:
+                waiting.append((delay, provider))
+                continue
+            eligible.append(provider)
+        decision = self.relaunch.plan_relaunch(eligible, now=when)
+        if decision.reason == "cpu_fallback" and waiting:
+            delay, provider = min(waiting, key=lambda item: (item[0], item[1]))
+            decision = LaunchDecision(
+                target=provider,
+                provider=provider,
+                delay_sec=delay,
+                attempt=self.relaunch.attempts.get(provider, 0),
+                reason="stagger_wait",
+            )
         if self.lease is not None:
-            self.persist(now=now)
+            self.persist(now=when)
         return decision
 
     def plan_handback(

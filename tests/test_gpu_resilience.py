@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.gpu_resilience import store as store_module
 from tools.gpu_resilience.assignment import ShardAssigner
 from tools.gpu_resilience.cadence import (
     CadencePolicy,
@@ -34,6 +35,7 @@ from tools.gpu_resilience.config import (
     NodeSpec,
     ProviderQuota,
     ResilienceConfig,
+    load_config,
 )
 from tools.gpu_resilience.coordinator import ResilienceCoordinator, StaleEpochError
 from tools.gpu_resilience.handoff import HandoffController
@@ -60,6 +62,8 @@ class FakeHub:
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
         self.revision = 0
+        self.parent_commits: list[str | None] = []
+        self.head_value: str | None = "rev-0"
 
     def read_bytes(self, key: str) -> bytes | None:
         return self.files.get(key)
@@ -67,13 +71,32 @@ class FakeHub:
     def write_bytes(self, key: str, data: bytes, *, parent_commit: str | None = None) -> bool:
         self.files[key] = bytes(data)
         self.revision += 1
+        self.parent_commits.append(parent_commit)
         return True
 
     def list_keys(self) -> list[str]:
         return sorted(self.files)
 
-    def head(self) -> str:
-        return f"rev-{self.revision}"
+    def head(self) -> str | None:
+        return self.head_value
+
+
+class _TakeoverStore(MemoryStore):
+    """MemoryStore that injects a leadership takeover at one chosen read."""
+
+    def __init__(self, trigger_key: str) -> None:
+        super().__init__()
+        self._trigger_key = trigger_key
+        self._takeover = None
+
+    def set_takeover(self, takeover) -> None:
+        self._takeover = takeover
+
+    def read(self, key: str) -> bytes | None:
+        if key == self._trigger_key and self._takeover is not None:
+            takeover, self._takeover = self._takeover, None
+            takeover()
+        return super().read(key)
 
 
 def _write_payload(directory: Path, name: str, body: bytes) -> Path:
@@ -152,7 +175,7 @@ class LeaseTests(unittest.TestCase):
             lambda _current: b'{"zombie": true}\n',
         )
         self.assertFalse(wrote)
-        self.assertIsNone(self.store.read("state.json"))
+        self.assertIsNone(self.leases.read_fenced("state.json"))
         # New owner writes and wins.
         self.assertTrue(
             self.leases.fenced_write(
@@ -161,7 +184,7 @@ class LeaseTests(unittest.TestCase):
                 lambda _current: b'{"owner": "B"}\n',
             )
         )
-        self.assertEqual(self.store.read("state.json"), b'{"owner": "B"}\n')
+        self.assertEqual(self.leases.read_fenced("state.json"), b'{"owner": "B"}\n')
         # Even after releasing, epoch 1 can never write again.
         self.leases.release(second)
         self.assertFalse(
@@ -177,6 +200,36 @@ class LeaseTests(unittest.TestCase):
             self.leases.fenced_write(lease, "state.json", lambda _current: b"x")
         )
         self.assertIsNone(self.leases.renew(lease))
+
+    def test_fenced_write_rejects_zombie_cas_after_takeover_in_body(self) -> None:
+        clock = FakeClock(1000.0)
+        store = _TakeoverStore("state.json")
+        leases = LeaseManager(store, clock, namespace="test", lease_ttl_sec=30.0)
+        zombie = leases.acquire("coordinator", "A")
+        self.assertTrue(
+            leases.fenced_write(zombie, "state.json", lambda _current: b'{"owner": "A"}')
+        )
+
+        def takeover() -> None:
+            clock.advance(31.0)
+            successor = leases.acquire("coordinator", "B")
+            self.assertTrue(
+                leases.fenced_write(
+                    successor, "state.json", lambda _current: b'{"owner": "B"}'
+                )
+            )
+
+        # Leadership changes and newer state lands between the zombie's lease
+        # check (made at 1029.0, still valid) and its target read/CAS.
+        store.set_takeover(takeover)
+        wrote = leases.fenced_write(
+            zombie,
+            "state.json",
+            lambda _current: b'{"owner": "zombie"}',
+            now=1029.0,
+        )
+        self.assertFalse(wrote)
+        self.assertEqual(leases.read_fenced("state.json"), b'{"owner": "B"}')
 
 
 class CheckpointTests(unittest.TestCase):
@@ -345,6 +398,23 @@ class QuotaTests(unittest.TestCase):
             ["kaggle_dual_t4", "colab_t4"],
         )
 
+    def test_staggered_launch_delay_opens_with_time(self) -> None:
+        scheduler = StaggeredScheduler(self.providers, self.clock)
+        scheduler.set_origin(0.0)
+        self.assertAlmostEqual(scheduler.launch_delay("colab_t4", now=0.0), 3600.0)
+        self.assertAlmostEqual(scheduler.launch_delay("colab_t4", now=3000.0), 600.0)
+        self.assertEqual(scheduler.launch_delay("colab_t4", now=3600.0), 0.0)
+        self.assertEqual(scheduler.launch_delay("colab_t4", now=9000.0), 0.0)
+
+    def test_quota_window_anchor_uses_supplied_time(self) -> None:
+        scheduler = StaggeredScheduler(self.providers, self.clock)
+        scheduler.set_origin(0.0)
+        self.assertAlmostEqual(scheduler.quota_window_anchor("colab_t4", now=0.0), 3600.0)
+        self.assertAlmostEqual(
+            scheduler.quota_window_anchor("colab_t4", now=3600.0 + 7 * 24 * 3600.0),
+            3600.0 + 7 * 24 * 3600.0,
+        )
+
 
 class RelaunchTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -365,7 +435,9 @@ class RelaunchTests(unittest.TestCase):
         self.assertEqual(first, second)
         for value in first:
             self.assertGreaterEqual(value, 0.0)
-            self.assertLessEqual(value, 75.0)
+            self.assertLessEqual(value, policy.max_sec)
+        for seed in range(50):
+            self.assertLessEqual(policy.delay(10, random.Random(seed)), policy.max_sec)
         self.assertEqual(policy.delay(0, random.Random(1)), policy.delay(0, random.Random(1)))
 
     def test_breaker_opens_then_half_opens(self) -> None:
@@ -379,6 +451,21 @@ class RelaunchTests(unittest.TestCase):
         self.assertTrue(breaker.allows())
         self.manager.on_provider_success("kaggle_dual_t4")
         self.assertEqual(breaker.state(), "closed")
+
+    def test_half_open_breaker_reserves_single_probe(self) -> None:
+        for _ in range(3):
+            self.manager.on_provider_failure("kaggle_dual_t4")
+        self.clock.advance(101.0)
+        self.assertEqual(self.manager.breaker("kaggle_dual_t4").state(), "half_open")
+        probe = self.manager.plan_relaunch(["kaggle_dual_t4"], now=101.0)
+        self.assertEqual(probe.target, "kaggle_dual_t4")
+        self.assertEqual(probe.reason, "relaunch_provider")
+        blocked = self.manager.plan_relaunch(["kaggle_dual_t4"], now=101.0)
+        self.assertEqual(blocked.target, "cpu")
+        self.assertEqual(blocked.reason, "cpu_fallback")
+        self.manager.on_provider_success("kaggle_dual_t4", now=101.0)
+        recovered = self.manager.plan_relaunch(["kaggle_dual_t4"], now=102.0)
+        self.assertEqual(recovered.target, "kaggle_dual_t4")
 
     def test_cpu_fallback_then_handback(self) -> None:
         # No CPU fallback active yet: no handback request.
@@ -447,6 +534,7 @@ class StoreTests(unittest.TestCase):
             self.assertTrue(
                 store.compare_and_swap("coordinator.json", b"state-1", b"state-2")
             )
+            self.assertEqual(fake.parent_commits[-1], "rev-0")
             self.assertFalse(
                 store.compare_and_swap("coordinator.json", b"state-1", b"state-3")
             )
@@ -455,9 +543,32 @@ class StoreTests(unittest.TestCase):
 
     def test_hf_store_missing_token_refuses_read(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
-            store = HuggingFaceRepoStore("org/wubu-state")
+            with mock.patch.object(
+                store_module._HfHubAdapter,
+                "read_bytes",
+                side_effect=AssertionError("hub contacted without a token"),
+            ):
+                store = HuggingFaceRepoStore("org/wubu-state")
+                with self.assertRaises(StoreError) as ctx:
+                    store.read("coordinator.json")
+                self.assertIn("token", str(ctx.exception).lower())
+
+    def test_hf_compare_and_swap_requires_head_revision(self) -> None:
+        fake = FakeHub()
+        store = HuggingFaceRepoStore("org/wubu-state", hub=fake, token="t")
+        store.write("coordinator.json", b"state-1")
+        fake.head_value = None
+        with self.assertRaises(StoreError):
+            store.compare_and_swap("coordinator.json", b"state-1", b"state-2")
+        self.assertEqual(fake.files["coordinator.json"], b"state-1")
+
+    def test_hf_adapter_head_failure_raises_store_error(self) -> None:
+        adapter = store_module._HfHubAdapter("org/wubu-state", "main", "t", None)
+        fake_api = mock.Mock()
+        fake_api.repo_info.side_effect = RuntimeError("network down")
+        with mock.patch.object(adapter, "_api", return_value=fake_api):
             with self.assertRaises(StoreError):
-                store.read("coordinator.json")
+                adapter.head()
 
 
 class CoordinatorResumeTests(unittest.TestCase):
@@ -545,6 +656,83 @@ class CoordinatorResumeTests(unittest.TestCase):
             )
             self.assertTrue(resumed.assigner.validate(plan) is None)
             self.assertNotIn("colab", {a.node for a in plan.assignments})
+
+
+class CoordinatorRelaunchWiringTests(unittest.TestCase):
+    def _config(self) -> ResilienceConfig:
+        return ResilienceConfig(
+            nodes=(
+                NodeSpec(name="kaggle", provider="kaggle_dual_t4", shard_count=1),
+                NodeSpec(name="colab", provider="colab_t4", shard_count=1),
+                NodeSpec(name="cpu", provider="cpu", shard_count=1),
+            ),
+            providers=(
+                ProviderQuota(
+                    provider="kaggle_dual_t4",
+                    max_sessions=1,
+                    max_gpu_hours=100.0,
+                    cooldown_sec=0.0,
+                ),
+                ProviderQuota(
+                    provider="colab_t4",
+                    max_sessions=4,
+                    max_gpu_hours=100.0,
+                    cooldown_sec=0.0,
+                    stagger_sec=3600.0,
+                ),
+                ProviderQuota(
+                    provider="cpu",
+                    max_sessions=100000,
+                    max_gpu_hours=100000.0,
+                    window_sec=0.0,
+                    cooldown_sec=0.0,
+                ),
+            ),
+        )
+
+    def _coordinator(self, clock: FakeClock) -> ResilienceCoordinator:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return ResilienceCoordinator(
+            self._config(),
+            MemoryStore(),
+            clock,
+            checkpoint_root=Path(tmp.name) / "ckpt",
+        )
+
+    def test_plan_relaunch_skips_quota_exhausted_provider(self) -> None:
+        clock = FakeClock(0.0)
+        coordinator = self._coordinator(clock)
+        coordinator.record_session_start("kaggle_dual_t4", now=0.0)
+        coordinator.record_session_end("kaggle_dual_t4", now=1.0)
+        self.assertFalse(coordinator.quota.can_start("kaggle_dual_t4", now=10.0))
+        decision = coordinator.plan_relaunch(["kaggle_dual_t4", "colab_t4"], now=10.0)
+        self.assertNotEqual(decision.provider, "kaggle_dual_t4")
+        self.assertEqual(decision.provider, "colab_t4")
+
+    def test_plan_relaunch_honors_stagger_window(self) -> None:
+        clock = FakeClock(0.0)
+        coordinator = self._coordinator(clock)
+        waiting = coordinator.plan_relaunch(["colab_t4"], now=0.0)
+        self.assertEqual(waiting.provider, "colab_t4")
+        self.assertEqual(waiting.reason, "stagger_wait")
+        self.assertAlmostEqual(waiting.delay_sec, 3600.0)
+        still_waiting = coordinator.plan_relaunch(["colab_t4"], now=1000.0)
+        self.assertEqual(still_waiting.reason, "stagger_wait")
+        self.assertAlmostEqual(still_waiting.delay_sec, 2600.0)
+        open_slot = coordinator.plan_relaunch(["colab_t4"], now=3600.0)
+        self.assertEqual(open_slot.provider, "colab_t4")
+        self.assertEqual(open_slot.reason, "relaunch_provider")
+        self.assertEqual(open_slot.delay_sec, 0.0)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_env_state_dir_is_applied(self) -> None:
+        env = {"WUBU_RESILIENCE_STATE_DIR": "/tmp/wubu-resilience-state"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            cfg = load_config()
+        self.assertEqual(cfg.state_dir, "/tmp/wubu-resilience-state")
+        self.assertEqual(cfg.to_dict()["state_dir"], "/tmp/wubu-resilience-state")
 
 
 class FaultInjectionSoakTests(unittest.TestCase):
