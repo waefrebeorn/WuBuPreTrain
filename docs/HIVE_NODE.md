@@ -44,8 +44,11 @@ tests) is the shared state.
    checkpoint's FFN activation, so SwiGLU checkpoints stay trainable on CUDA. A RAM-resident replay store is written
    under `/dev/shm` sized from `MemAvailable` (25% by default, capped at
    256 MiB, `--replay-fraction` / `--replay-cap-bytes` / `--replay-bytes`).
-   Replay is built only from training data (`data/wubu_train.txt` and
-   `--train-file`); the union validation set is never replayed.
+   Replay is built only from training data (`data/wubu_train.txt`); the union
+   validation set is never replayed. When that corpus is missing and no
+   `--train-file` is given, the cycle fails closed (exit 6) instead of
+   writing a placeholder into the replay stream. With `--train-file` the
+   stream is a direct `cat` of the file, so the RAM replay store is skipped.
    Matched-token CPU continuations from the shared checkpoint (200 steps,
    batch 8, replay 0.5, three seeds) showed `--lr 1e-4` improves overall
    held-out BPC by 0.0319 over `8e-4` with every domain and seed improving;
