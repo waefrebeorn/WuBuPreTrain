@@ -29,6 +29,8 @@ LIMIT="${WUBU_MEGA_LIMIT:-0}"
 MAX_BYTES="${WUBU_MAX_BYTES:-0}"
 MAX_SECONDS="${WUBU_MAX_SECONDS:-0}"
 SAVE="${WUBU_SAVE:-checkpoints/wubu_remote.wubu}"
+SAVE_EXPLICIT="${WUBU_SAVE:+1}"
+SAVE_EXPLICIT="${SAVE_EXPLICIT:-0}"
 RESUME="${WUBU_RESUME:-}"
 SEED="${WUBU_SEED:-42}"
 SANITY_STEPS="${WUBU_SANITY_STEPS:-10}"
@@ -85,7 +87,7 @@ while [ $# -gt 0 ]; do
     --max-seconds) MAX_SECONDS="$2"; shift 2 ;;
     --session-deadline-epoch) DEADLINE="$2"; shift 2 ;;
     --resume) RESUME="$2"; shift 2 ;;
-    --save) SAVE="$2"; shift 2 ;;
+    --save) SAVE="$2"; SAVE_EXPLICIT=1; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --sanity-steps) SANITY_STEPS="$2"; shift 2 ;;
     --stream-retries) STREAM_RETRIES="$2"; shift 2 ;;
@@ -96,6 +98,44 @@ while [ $# -gt 0 ]; do
 done
 
 mkdir -p "$LOG_DIR" "$(dirname "$SAVE")"
+
+RESULT_PATH="$LOG_DIR/bootstrap_result.json"
+TRAIN_LOG_FOR_RESULT="$LOG_DIR/wubu_remote_train.log"
+write_failure_result() {
+  rc="$1"
+  if [ "$rc" -eq 0 ] || [ -f "$RESULT_PATH" ]; then
+    return 0
+  fi
+  python3 - "$RESULT_PATH" "$rc" "$SAVE" "$TRAIN_LOG_FOR_RESULT" <<'PYEOF' 2>/dev/null || true
+import json
+import os
+import sys
+import time
+
+path, rc, save, train_log = sys.argv[1:5]
+try:
+    with open(train_log, "r", encoding="utf-8", errors="replace") as handle:
+        tail = handle.read()[-2000:]
+except OSError:
+    tail = ""
+payload = {
+    "schema": "wubu.gpu_full_send.bootstrap_result",
+    "returncode": int(rc),
+    "failure_reason": f"bootstrap_exit_{rc}",
+    "checkpoint": save,
+    "checkpoint_bytes": os.path.getsize(save) if os.path.isfile(save) else 0,
+    "backend": os.environ.get("WUBU_BACKEND", "unknown"),
+    "attempts": 0,
+    "log": train_log,
+    "log_tail": tail,
+    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+PYEOF
+}
+trap 'write_failure_result $?' EXIT
 
 # --- 1. Backend and CPU capability detection ---------------------------------
 BACKEND="cpu"
@@ -155,7 +195,7 @@ fi
 if [ "$SANITY_STEPS" -gt 0 ] 2>/dev/null; then
   SANITY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wubu_sanity.XXXXXX")"
   cleanup_sanity() { rm -rf "$SANITY_DIR"; }
-  trap cleanup_sanity EXIT
+  trap 'write_failure_result $?; cleanup_sanity' EXIT
   python3 - "$SANITY_DIR/corpus.txt" <<'PYEOF'
 import sys
 text = "WuBu hyperbolic geometry nested ball pretraining sanity corpus. " * 200
@@ -185,7 +225,7 @@ PYEOF
   fi
   echo "[bootstrap] sanity check passed (${SANITY_STEPS} steps, backend=$BACKEND)"
   rm -rf "$SANITY_DIR"
-  trap - EXIT
+  trap 'write_failure_result $?' EXIT
 fi
 
 # --- 4. Session deadline budget ----------------------------------------------
@@ -207,14 +247,14 @@ PYEOF
   echo "[bootstrap] session deadline budget: ${MAX_SECONDS}s"
 fi
 
-if [ -n "$RESUME" ] && [ "$SAVE" = "checkpoints/wubu_remote.wubu" ]; then
+if [ -n "$RESUME" ] && [ "$SAVE_EXPLICIT" -eq 0 ] && [ "$SAVE" = "checkpoints/wubu_remote.wubu" ]; then
   SAVE="$RESUME"
 fi
 # Default to resuming the live checkpoint on the tree when the orchestrator did
 # not hand us an explicit path, so a restart never throws away trained steps.
 if [ -z "$RESUME" ] && [ -f "checkpoints/wubu.wubu" ]; then
   RESUME="checkpoints/wubu.wubu"
-  if [ "$SAVE" = "checkpoints/wubu_remote.wubu" ]; then
+  if [ "$SAVE_EXPLICIT" -eq 0 ] && [ "$SAVE" = "checkpoints/wubu_remote.wubu" ]; then
     SAVE="$RESUME"
   fi
   echo "[bootstrap] resuming from checkpoint in tree: $RESUME"

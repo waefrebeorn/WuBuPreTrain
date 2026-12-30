@@ -530,12 +530,27 @@ class FullSendSessionBackend:
 
     def status(self, handle: SessionHandle) -> str:
         if handle.provider == us_mod.KAGGLE_PROVIDER_KEY:
-            raw = self.kaggle.status(self._kaggle_session(handle))
-            if raw in ("queued", "running"):
+            raw = str(self.kaggle.status(self._kaggle_session(handle)) or "").lower()
+            if "." in raw:
+                raw = raw.rsplit(".", 1)[-1]
+            if raw in ("queued", "running", "pending", "starting", "building", "initializing", "provisioning"):
                 return "running"
-            if raw == "complete":
+            if raw in ("complete", "completed", "success", "succeeded"):
                 return "complete"
-            return "failed"
+            if raw in (
+                "error",
+                "errored",
+                "failed",
+                "canceled",
+                "cancelled",
+                "cancel_acknowledged",
+                "cancel_requested",
+                "cancelacknowledged",
+                "cancelrequested",
+            ):
+                return "failed"
+            # Unknown non-terminal state must never delete a live kernel.
+            return "running"
         session = self._colab_session(handle)
         root = session.remote
         result_path = us_mod.colab_proxy_path(
@@ -567,6 +582,7 @@ class FullSendSessionBackend:
         checkpoint_bytes: bytes | None = None
         sitrep: dict[str, Any] = {}
         bootstrap: dict[str, Any] = {}
+        logs: list[dict[str, str]] = []
         if handle.provider == us_mod.KAGGLE_PROVIDER_KEY:
             self.kaggle.download(self._kaggle_session(handle), dest_dir)
             for path in dest_dir.rglob(us_mod.KAGGLE_CHECKPOINT_NAME):
@@ -578,13 +594,45 @@ class FullSendSessionBackend:
             for path in dest_dir.rglob(us_mod.KAGGLE_RESULT_NAME):
                 bootstrap = json.loads(path.read_text(encoding="utf-8"))
                 break
+            for path in sorted(dest_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                name = path.name
+                if name not in (
+                    "bootstrap.log",
+                    "wubu_remote_train.log",
+                    us_mod.KAGGLE_RESULT_NAME,
+                ):
+                    continue
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                logs.append({"name": path.relative_to(dest_dir).as_posix(), "text": text[-65536:]})
             return {
                 "checkpoint_bytes": checkpoint_bytes,
                 "sitrep": sitrep,
                 "bootstrap_result": bootstrap,
+                "logs": logs,
             }
         session = self._colab_session(handle)
         root = session.remote
+        for relative in ("run/bootstrap.log", "checkpoints/wubu_remote_train.log"):
+            try:
+                raw = self.colab.read(
+                    session,
+                    us_mod.colab_proxy_path(
+                        us_mod.colab_abs_path(relative, root=root)
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - logs are best effort
+                continue
+            logs.append(
+                {
+                    "name": relative,
+                    "text": raw.decode("utf-8", errors="replace")[-65536:],
+                }
+            )
         try:
             checkpoint_bytes = self.colab.read(
                 session,
@@ -593,6 +641,8 @@ class FullSendSessionBackend:
                 ),
             )
         except FileNotFoundError:
+            checkpoint_bytes = None
+        except Exception:  # noqa: BLE001 - transient proxy failure
             checkpoint_bytes = None
         try:
             sitrep = json.loads(
@@ -603,7 +653,7 @@ class FullSendSessionBackend:
                     ),
                 ).decode("utf-8")
             )
-        except (FileNotFoundError, ValueError):
+        except Exception:  # noqa: BLE001 - logs are best effort
             sitrep = {}
         try:
             bootstrap = json.loads(
@@ -614,12 +664,13 @@ class FullSendSessionBackend:
                     ),
                 ).decode("utf-8")
             )
-        except (FileNotFoundError, ValueError):
+        except Exception:  # noqa: BLE001 - logs are best effort
             bootstrap = {}
         return {
             "checkpoint_bytes": checkpoint_bytes,
             "sitrep": sitrep,
             "bootstrap_result": bootstrap,
+            "logs": logs,
         }
 
     def request_stop(self, handle: SessionHandle) -> dict[str, Any]:
@@ -898,11 +949,19 @@ class ClusterSupervisor:
         self.sessions_dir = self.cluster_dir / "sessions"
         self.merged_dir = self.cluster_dir / "merged"
         self.quarantine_dir = self.cluster_dir / "quarantine"
+        self.logs_dir = self.cluster_dir / "logs"
+        self.hold_path = self.cluster_dir / "HOLD"
         self.tick_lock_path = self.cluster_dir / "tick.lock"
         self.stop_file = (
             Path(stop_file) if stop_file is not None else self.state_dir / "STOP"
         )
-        for directory in (self.nodes_dir, self.sessions_dir, self.merged_dir, self.quarantine_dir):
+        for directory in (
+            self.nodes_dir,
+            self.sessions_dir,
+            self.merged_dir,
+            self.quarantine_dir,
+            self.logs_dir,
+        ):
             directory.mkdir(parents=True, exist_ok=True)
 
         self.clock = clock or SystemClock()
@@ -1139,12 +1198,85 @@ class ClusterSupervisor:
             return {"adopted": False, "reason": "seed_missing"}
         latest = self.checkpoint_store.latest()
         latest_bytes = self.checkpoint_store.latest_weights_bytes()
-        if latest is None or latest_bytes is None:
-            return {"adopted": False, "reason": "store_empty"}
         try:
             seed_bytes = self.seed_ckpt.read_bytes()
         except OSError as exc:
             return {"adopted": False, "reason": f"seed_unreadable:{type(exc).__name__}"}
+        seed_sha = hashlib.sha256(seed_bytes).hexdigest()
+        if latest is None or latest_bytes is None:
+            try:
+                with tempfile.TemporaryDirectory(prefix="wubu_seed_store_") as tmp:
+                    seed_path = Path(tmp) / "seed.wubu"
+                    seed_path.write_bytes(seed_bytes)
+                    seed_summary = ckpt_mod.summarize_checkpoint(seed_path)
+            except Exception as exc:  # noqa: BLE001 - fail closed on bad seed
+                return {
+                    "adopted": False,
+                    "reason": f"seed_unreadable:{type(exc).__name__}",
+                }
+            state = {
+                "schema": SCHEMA_CHECKPOINT_STATE,
+                "weights_sha256": seed_sha,
+                "optimizer_state": True,
+                "rng_state": 0,
+                "step": int(seed_summary.get("step") or 0),
+                "data_offsets": {
+                    "seed": int(seed_summary.get("tokens_seen") or 0)
+                },
+                "provider": "seed",
+                "shard": "seed",
+                "source": "seed_store_init",
+            }
+            try:
+                manifest = self.checkpoint_store.commit(
+                    generation=max(int(self.coordinator.generation), 0) + 1,
+                    step=int(state["step"]),
+                    token_offset=int(seed_summary.get("tokens_seen") or 0),
+                    epoch=self.coordinator.epoch,
+                    checkpoint_bytes=seed_bytes,
+                    state=state,
+                    now=now,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                return {
+                    "adopted": False,
+                    "reason": f"seed_commit_failed:{type(exc).__name__}",
+                }
+            self.coordinator.generation = manifest.generation
+            self.coordinator.step = max(self.coordinator.step, int(state["step"]))
+            self.coordinator.token_offset = max(
+                self.coordinator.token_offset,
+                int(seed_summary.get("tokens_seen") or 0),
+            )
+            decision = {
+                "adopted": True,
+                "reason": "seeded_empty_store",
+                "seed_sha256": seed_sha,
+                "generation": manifest.generation,
+                "step": int(state["step"]),
+                "at": float(now),
+            }
+            exported = self._export_latest()
+            if exported is not None:
+                decision["export"] = exported
+            self._record_outcome(
+                "seed",
+                {
+                    "outcome": "seed_committed",
+                    "seed_sha256": seed_sha,
+                    "step": int(state["step"]),
+                    "at": now,
+                },
+            )
+            result.merges.append(
+                {
+                    "provider": "seed",
+                    "seed_sha256": seed_sha,
+                    "adopted": True,
+                    "generation": manifest.generation,
+                }
+            )
+            return decision
         if seed_bytes == latest_bytes:
             return {"adopted": False, "reason": "already_latest"}
         val_path = self._validation_path()
@@ -1639,9 +1771,27 @@ class ClusterSupervisor:
                 handle.attempt_token = f"{node.provider}-{handle.attempt}-{uuid.uuid4().hex[:8]}"
             try:
                 state = self.backends.status(handle)
-            except Exception as exc:  # noqa: BLE001
-                state = "missing"
+            except Exception as exc:  # noqa: BLE001 - host sleep/transient probe
+                detail = f"{type(exc).__name__}: {exc}"[:300]
+                if not self.live:
+                    return {
+                        "provider": node.provider,
+                        "action": "dry_run_reconcile",
+                        "observed": "probe_error",
+                        "detail": detail,
+                        "session": handle.public_dict(),
+                    }
                 handle.status = f"probe_error:{type(exc).__name__}"
+                handle.last_heartbeat = max(handle.last_heartbeat, now)
+                self.save_handle(handle)
+                return {
+                    "provider": node.provider,
+                    "action": "noop",
+                    "status": "probe_error",
+                    "observed": "probe_error",
+                    "detail": detail,
+                    "session": handle.public_dict(),
+                }
             if state in ("running", "queued"):
                 if not self.live:
                     return {
@@ -1730,6 +1880,9 @@ class ClusterSupervisor:
     def _abort_session(
         self, node: DesiredNode, handle: SessionHandle, now: float, observed: str
     ) -> None:
+        info = self._capture_logs(
+            handle, outcome="session_lost", reason=f"session_{observed}"
+        )
         try:
             self.backends.release(handle)
         except Exception:  # noqa: BLE001 - best effort cleanup
@@ -1746,12 +1899,18 @@ class ClusterSupervisor:
             self.coordinator.cadence.record_failure(now=now)
         except Exception:  # noqa: BLE001
             pass
+        attempts = self._register_failure(node.provider, f"session_{observed}")
         self._record_outcome(
             node.provider,
             {
                 "outcome": "session_lost",
                 "observed": observed,
                 "wasted_gpu_seconds": measured,
+                "failure_reason": info.get("failure_reason") or f"session_{observed}",
+                "log_path": info.get("log_path"),
+                "log_tail": info.get("log_tail", ""),
+                "consecutive_failures": attempts,
+                "held": self._hold_reason() is not None,
                 "at": now,
             },
         )
@@ -1764,6 +1923,9 @@ class ClusterSupervisor:
         checkpoint_bytes = payload.get("checkpoint_bytes")
         sitrep = payload.get("sitrep") or {}
         bootstrap = payload.get("bootstrap_result") or {}
+        log_info = self._persist_logs(
+            handle, payload, outcome="session_complete", reason=""
+        )
 
         self._record_session_end(
             node.provider, now=now, gpu_seconds=max(0.0, now - handle.started_at)
@@ -1807,9 +1969,20 @@ class ClusterSupervisor:
         if checkpoint_bytes is None:
             self._record_outcome(
                 node.provider,
-                {"outcome": "no_checkpoint", "at": now, "step": step},
+                {
+                    "outcome": "no_checkpoint",
+                    "failure_reason": log_info.get("failure_reason")
+                    or "remote_checkpoint_missing",
+                    "log_path": log_info.get("log_path"),
+                    "at": now,
+                    "step": step,
+                },
             )
-            return {"committed": False, "reason": "no_checkpoint"}
+            return {
+                "committed": False,
+                "reason": "no_checkpoint",
+                "log_path": log_info.get("log_path"),
+            }
 
         state = {
             "schema": SCHEMA_CHECKPOINT_STATE,
@@ -1846,6 +2019,7 @@ class ClusterSupervisor:
             self.coordinator.token_offset = max(
                 self.coordinator.token_offset, token_offset
             )
+            self._register_success()
             try:
                 self.coordinator.cadence.recorded_checkpoint_cost(
                     max(0.0, self.clock.now() - commit_started), now=now
@@ -1862,12 +2036,19 @@ class ClusterSupervisor:
             result.quarantine.append(quarantined)
             self._record_outcome(
                 node.provider,
-                {"outcome": "corrupt_upload", "reason": str(exc), "at": now},
+                {
+                    "outcome": "corrupt_upload",
+                    "reason": str(exc),
+                    "failure_reason": str(exc),
+                    "log_path": log_info.get("log_path"),
+                    "at": now,
+                },
             )
             return {
                 "committed": False,
                 "reason": "corrupt_upload",
                 "quarantined": quarantined,
+                "log_path": log_info.get("log_path"),
             }
 
         round_key = str(
@@ -1910,6 +2091,7 @@ class ClusterSupervisor:
                 "step": step,
                 "token_offset": token_offset,
                 "shard_offset": shard_offset,
+                "log_path": log_info.get("log_path"),
                 "at": now,
             },
         )
@@ -1918,12 +2100,20 @@ class ClusterSupervisor:
             "merge": merge,
             "generation": manifest.generation,
             "step": step,
+            **({"log_path": log_info.get("log_path")} if log_info.get("log_path") else {}),
             **({"export": exported} if exported is not None else {}),
         }
 
     def _maybe_launch(
         self, node: DesiredNode, now: float, result: TickResult
     ) -> dict[str, Any]:
+        hold = self._hold_reason()
+        if hold is not None:
+            return {
+                "launched": False,
+                "reason": "hold_after_failures",
+                "detail": hold,
+            }
         available = self.backends.available(node.provider)
         if not available[0]:
             return {"launched": False, "reason": "backend_unavailable", "detail": available[1]}
@@ -2029,10 +2219,24 @@ class ClusterSupervisor:
             except Exception:  # noqa: BLE001
                 pass
             self.coordinator.relaunch.on_provider_failure(node.provider, now=now)
+            detail = f"{type(exc).__name__}: {exc}"
+            attempts = self._register_failure(node.provider, "launch_failed")
+            self._record_outcome(
+                node.provider,
+                {
+                    "outcome": "launch_failed",
+                    "failure_reason": detail[:400],
+                    "consecutive_failures": attempts,
+                    "held": self._hold_reason() is not None,
+                    "at": now,
+                },
+            )
             return {
                 "launched": False,
                 "reason": "launch_failed",
-                "detail": f"{type(exc).__name__}: {exc}",
+                "detail": detail,
+                "consecutive_failures": attempts,
+                "held": self._hold_reason() is not None,
             }
         self.save_handle(launched)
         entry = launched.public_dict()
@@ -2068,6 +2272,106 @@ class ClusterSupervisor:
         record = {"provider": provider, **dict(payload)}
         with open(self._outcomes_path(), "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def _hold_reason(self) -> str | None:
+        if not self.hold_path.is_file():
+            return None
+        try:
+            text = self.hold_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return "hold"
+        return text[:300] or "hold"
+
+    def _set_hold(self, reason: str) -> None:
+        try:
+            self.hold_path.parent.mkdir(parents=True, exist_ok=True)
+            self.hold_path.write_text(str(reason) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        self._record_outcome(
+            "cluster", {"outcome": "cluster_held", "failure_reason": str(reason)}
+        )
+
+    def _register_failure(self, provider: str, reason: str) -> int:
+        failures = int(self._training_state.get("consecutive_failures", 0)) + 1
+        self._training_state["consecutive_failures"] = failures
+        self._save_training_state()
+        if failures >= 3:
+            self._set_hold(
+                f"{provider}: {failures} consecutive failures ({reason})"
+            )
+        return failures
+
+    def _register_success(self) -> None:
+        if int(self._training_state.get("consecutive_failures", 0)) != 0:
+            self._training_state["consecutive_failures"] = 0
+            self._save_training_state()
+
+    def _persist_logs(
+        self,
+        handle: SessionHandle,
+        payload: Mapping[str, Any],
+        *,
+        outcome: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        info: dict[str, Any] = {"failure_reason": reason}
+        try:
+            logs = list(payload.get("logs") or [])
+            bootstrap = payload.get("bootstrap_result") or {}
+            if isinstance(bootstrap, dict) and bootstrap.get("failure_reason"):
+                info["failure_reason"] = str(bootstrap["failure_reason"])
+            lines = [
+                "# WuBu cluster remote log",
+                f"provider={handle.provider}",
+                f"session_id={handle.session_id}",
+                f"attempt={handle.attempt}",
+                f"outcome={outcome}",
+                f"reason={info['failure_reason']}",
+                f"at={self.clock.now()}",
+                "",
+            ]
+            chunks = []
+            for entry in logs:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "log")
+                text = str(entry.get("text") or "")
+                chunks.append(f"=== {name} ===\n{text}")
+            if chunks:
+                lines.extend(chunks)
+            else:
+                lines.append("(no remote log content available)")
+            body = "\n".join(lines)
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            safe = handle.provider.replace("/", "_")
+            path = self.logs_dir / (
+                f"{safe}-a{handle.attempt}-{int(self.clock.now())}.log"
+            )
+            path.write_text(body, encoding="utf-8")
+            info["log_path"] = str(path)
+            info["log_tail"] = body[-4000:]
+        except Exception as exc:  # noqa: BLE001 - never block cleanup
+            info["log_error"] = f"{type(exc).__name__}: {exc}"
+        return info
+
+    def _capture_logs(
+        self,
+        handle: SessionHandle,
+        *,
+        outcome: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Best-effort remote log download saved locally BEFORE cleanup."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="wubu_cluster_logs_") as tmp:
+                payload = self.backends.collect(handle, Path(tmp))
+        except Exception as exc:  # noqa: BLE001 - never block cleanup
+            return {
+                "failure_reason": reason,
+                "log_error": f"{type(exc).__name__}: {exc}",
+            }
+        return self._persist_logs(handle, payload, outcome=outcome, reason=reason)
 
     def _metrics(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"providers": {}}

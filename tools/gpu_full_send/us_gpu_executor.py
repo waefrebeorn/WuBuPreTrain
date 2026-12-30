@@ -460,9 +460,24 @@ class KaggleBackend:
             )
         match = re.search(r'has status "([^"]+)"', text)
         if match:
-            return match.group(1).strip().lower()
+            raw = match.group(1).strip().lower()
+            # Kaggle CLI 2.2+ prints the worker enum (e.g.
+            # "KernelWorkerStatus.QUEUED"), not a bare state word.
+            if "." in raw:
+                raw = raw.rsplit(".", 1)[-1]
+            return raw
         lowered = text.lower()
-        for candidate in ("complete", "running", "queued", "error", "canceled", "cancelled"):
+        for candidate in (
+            "complete",
+            "completed",
+            "running",
+            "queued",
+            "pending",
+            "error",
+            "failed",
+            "canceled",
+            "cancelled",
+        ):
             if candidate in lowered:
                 return candidate
         raise ExecutorError(
@@ -525,7 +540,7 @@ def _kaggle_kernel_source(
         full_argv.extend(["--resume", resume_path])
     full_argv.extend(["--save", save_path])
     extra_env = "\n".join(
-        f"env[{key!r}] = {value!r}" for key, value in sorted((env or {}).items())
+        f"    env[{key!r}] = {value!r}" for key, value in sorted((env or {}).items())
     )
     template = _KAGGLE_KERNEL_TEMPLATE
     return (
@@ -545,48 +560,68 @@ import shutil
 import subprocess
 import tarfile
 import time
+import traceback
 
 WORK = pathlib.Path("/kaggle/working")
 INPUT = pathlib.Path("/kaggle/input")
 RUN = WORK / "run"
 RUN.mkdir(parents=True, exist_ok=True)
-
-matches = list(INPUT.rglob(__WUBU_BUNDLE_NAME__))
-if not matches:
-    raise SystemExit("wubu bundle missing from /kaggle/input")
-src = WORK / "src"
-src.mkdir(parents=True, exist_ok=True)
-with tarfile.open(str(matches[0]), "r:gz") as archive:
-    archive.extractall(str(src))
-
-resume_matches = list(INPUT.rglob(__WUBU_RESUME_NAME__))
-if resume_matches:
-    resume_target = pathlib.Path(__WUBU_SAVE_PATH__).parent / __WUBU_RESUME_NAME__
-    resume_target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(str(resume_matches[0]), str(resume_target))
-
-argv = list(__WUBU_ARGV__)
-env = os.environ.copy()
-env["WUBU_LOG_DIR"] = str(RUN)
-env["WUBU_BUNDLE_ROOT"] = str(src)
-__WUBU_EXTRA_ENV__
-proc = subprocess.run(argv, cwd=str(src), env=env)
-checkpoint = pathlib.Path(__WUBU_SAVE_PATH__)
-size = checkpoint.stat().st_size if checkpoint.is_file() else 0
+CHECKPOINT = pathlib.Path(__WUBU_SAVE_PATH__)
+LOG = RUN / "bootstrap.log"
 result = {
     "schema": "wubu.gpu_full_send.bootstrap_result",
-    "returncode": proc.returncode,
+    "returncode": 1,
     "attempts": 1,
-    "checkpoint": str(checkpoint),
-    "checkpoint_bytes": size,
+    "checkpoint": str(CHECKPOINT),
+    "checkpoint_bytes": 0,
     "backend": "cuda",
+    "log": str(LOG),
     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }
-(RUN / __WUBU_RESULT_NAME__).write_text(
-    json.dumps(result, indent=2, sort_keys=True), encoding="utf-8"
-)
-if proc.returncode != 0:
-    raise SystemExit(proc.returncode)
+
+try:
+    matches = list(INPUT.rglob(__WUBU_BUNDLE_NAME__))
+    if not matches:
+        raise SystemExit("wubu bundle missing from /kaggle/input")
+    src = WORK / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(str(matches[0]), "r:gz") as archive:
+        archive.extractall(str(src))
+
+    resume_matches = list(INPUT.rglob(__WUBU_RESUME_NAME__))
+    if resume_matches:
+        resume_target = CHECKPOINT.parent / __WUBU_RESUME_NAME__
+        resume_target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(str(resume_matches[0]), str(resume_target))
+
+    argv = list(__WUBU_ARGV__)
+    env = os.environ.copy()
+    env["WUBU_LOG_DIR"] = str(RUN)
+    env["WUBU_BUNDLE_ROOT"] = str(src)
+__WUBU_EXTRA_ENV__
+    with LOG.open("wb") as log:
+        log.write(b"[bootstrap] kaggle kernel running\\n")
+        log.flush()
+        proc = subprocess.run(
+            argv, cwd=str(src), env=env, stdout=log, stderr=subprocess.STDOUT
+        )
+    result["returncode"] = int(proc.returncode)
+    if proc.returncode != 0:
+        result["failure_reason"] = f"bootstrap_exit_{proc.returncode}"
+except BaseException as exc:
+    result["returncode"] = 1
+    result["failure_reason"] = f"{type(exc).__name__}: {exc}"
+    with LOG.open("a", encoding="utf-8") as log:
+        log.write(f"[bootstrap] kernel failure: {type(exc).__name__}: {exc}\\n")
+    traceback.print_exc()
+finally:
+    result["checkpoint_bytes"] = CHECKPOINT.stat().st_size if CHECKPOINT.is_file() else 0
+    result["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    (RUN / __WUBU_RESULT_NAME__).write_text(
+        json.dumps(result, indent=2, sort_keys=True), encoding="utf-8"
+    )
+if result["returncode"] != 0:
+    raise SystemExit(result["returncode"])
 '''
 
 
