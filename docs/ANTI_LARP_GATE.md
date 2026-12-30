@@ -36,7 +36,10 @@ make eval-anti-larp
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
 
-Gate AL runs inside the strict regression harness as gate `AL`.
+Gate AL runs inside the strict regression harness as gate `AL`. The gate builds
+all four production entrypoints (`wubu_fast`, `wubu_pretrain_fast`,
+`wubuos_fast`, `wubu_wizard_train`) before running the wiring audit, so its
+reachability verdict is independent of artifacts left by parallel gates.
 
 ## Configuration
 
