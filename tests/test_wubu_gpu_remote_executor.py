@@ -15,15 +15,19 @@ must never report ``launched``.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -33,6 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.gpu_full_send import aetherhub_session
 from tools.gpu_full_send import bundle as bundle_mod
 from tools.gpu_full_send import checkpoint_bridge as bridge_mod
 from tools.gpu_full_send import orchestrator
@@ -58,6 +63,7 @@ class _FakeAetherHubGateway:
         self.terminals_deleted = 0
         self.bootstrap_behavior = "ok"
         self.bootstrap_script = ""
+        self.exit_code = 0
         self.relative = REMOTE_RELATIVE
         self.remote = REMOTE_ROOT
         self.lock = threading.Lock()
@@ -144,6 +150,7 @@ class _Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/contents/"):
             key = self._content_path()
             with self.gateway.lock:
+                self.gateway.requests.append(("DELETE", key))
                 self.gateway.files.pop(key, None)
                 self.gateway.dirs.discard(key)
             self._json(204)
@@ -207,7 +214,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self.gateway.bootstrap_script = script
             result = {"started": True, "pid": 4242}
             with self.gateway.lock:
-                if self.gateway.bootstrap_behavior == "fail":
+                if self.gateway.bootstrap_behavior == "never":
+                    bootstrap_result = None
+                elif self.gateway.bootstrap_behavior == "fail":
                     bootstrap_result = {
                         "returncode": 1,
                         "attempts": 1,
@@ -229,17 +238,18 @@ class _Handler(BaseHTTPRequestHandler):
                         "format": "text",
                         "content": json.dumps(SITREP_PAYLOAD),
                     }
-                self.gateway.files[f"{self.gateway.relative}/run/bootstrap_result.json"] = {
-                    "format": "text",
-                    "content": json.dumps(bootstrap_result),
-                }
+                if bootstrap_result is not None:
+                    self.gateway.files[f"{self.gateway.relative}/run/bootstrap_result.json"] = {
+                        "format": "text",
+                        "content": json.dumps(bootstrap_result),
+                    }
         elif "tarfile.open" in script:
             result = {"extracted": True, "files": 3}
         elif "os.killpg" in script:
             result = {"killed": True}
         else:
             result = {"ok": True}
-        return f"WORKBENCH_JSON={json.dumps(result)}\n{marker}:0\n"
+        return f"WORKBENCH_JSON={json.dumps(result)}\n{marker}:{self.gateway.exit_code}\n"
 
     def _websocket(self) -> None:
         key = self.headers.get("Sec-WebSocket-Key", "")
@@ -513,6 +523,8 @@ class FakeAetherHubServerTestCase(unittest.TestCase):
             "colab_t4": "unconfigured",
         }
         with mock.patch.object(
+            orchestrator, "discover_aetherhub", return_value=Path("/fake/aetherhub")
+        ), mock.patch.object(
             orchestrator.AetherHubAdapter, "provider_auth_map", return_value=auth
         ), mock.patch.object(
             orchestrator.AetherHubAdapter,
@@ -551,6 +563,8 @@ class FakeAetherHubServerTestCase(unittest.TestCase):
         allocator = _FakeAllocator(self._session())
         executor = self._executor(allocator)
         with mock.patch.object(
+            orchestrator, "discover_aetherhub", return_value=Path("/fake/aetherhub")
+        ), mock.patch.object(
             orchestrator.AetherHubAdapter, "provider_auth_map", return_value=auth
         ), mock.patch.object(
             orchestrator.AetherHubAdapter,
@@ -588,6 +602,387 @@ class FakeAetherHubServerTestCase(unittest.TestCase):
             report,
         ):
             self.assertNotIn(COOKIE_SENTINEL, json.dumps(persisted, sort_keys=True))
+
+    def test_hook_success_reports_launched_without_handoff(self) -> None:
+        orchestrator.write_validation_stamp(REPO_ROOT, self.state_dir)
+        auth = {
+            "modelscope_amd": "configured",
+            "radeon_cloud": "unconfigured",
+            "kaggle_dual_t4": "unconfigured",
+            "modelscope_nvidia_a10": "unconfigured",
+            "colab_t4": "unconfigured",
+        }
+        with mock.patch.object(
+            orchestrator, "discover_aetherhub", return_value=Path("/fake/aetherhub")
+        ), mock.patch.object(
+            orchestrator.AetherHubAdapter, "provider_auth_map", return_value=auth
+        ), mock.patch.object(
+            orchestrator.AetherHubAdapter,
+            "status",
+            return_value={"running": True, "text": "running", "returncode": 0},
+        ), mock.patch.dict(
+            os.environ, {"WUBU_GPU_REMOTE_LAUNCH_CMD": "true"}
+        ):
+            code, report = orchestrator.launch_plan(
+                REPO_ROOT,
+                self.state_dir,
+                live=True,
+                provider="modelscope_amd",
+                run_id="hook-only",
+                bundle_path=str(self.bundle_path),
+                steps=50,
+                batch=8,
+                workers=2,
+                scale="tiny",
+            )
+        self.assertEqual(code, 0, json.dumps(report, indent=2)[:2000])
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["status"], "launched")
+        self.assertFalse(report["executed"])
+        self.assertIsNone(report.get("handoff"))
+        self.assertNotIn("handoff_run_id", report)
+        state = json.loads((self.state_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "launched")
+        self.assertNotIn("handoff_run_id", state)
+
+    def test_launch_live_without_aetherhub_cli_fails_closed(self) -> None:
+        orchestrator.write_validation_stamp(REPO_ROOT, self.state_dir)
+        with mock.patch.object(
+            orchestrator, "discover_aetherhub", return_value=None
+        ), mock.patch.object(
+            orchestrator.AetherHubAdapter, "provider_auth_map", return_value={}
+        ):
+            code, report = orchestrator.launch_plan(
+                REPO_ROOT,
+                self.state_dir,
+                live=True,
+                provider="modelscope_amd",
+                run_id="no-cli",
+                bundle_path=str(self.bundle_path),
+            )
+        self.assertEqual(code, 3)
+        self.assertFalse(report["ok"])
+        self.assertIn("aetherhub CLI not found", report["error"])
+
+    def test_stale_bootstrap_result_is_not_reused(self) -> None:
+        stale_result = {
+            "returncode": 0,
+            "attempts": 1,
+            "checkpoint": f"{REMOTE_ROOT}/checkpoints/wubu_remote.wubu",
+            "checkpoint_bytes": len(b"STALE-CHECKPOINT" * 4),
+            "step": 999,
+            "stale": True,
+        }
+        self.gateway.files[f"{REMOTE_RELATIVE}/run/bootstrap_result.json"] = {
+            "format": "text",
+            "content": json.dumps(stale_result),
+        }
+        self.gateway.files[f"{REMOTE_RELATIVE}/checkpoints/wubu_remote.wubu"] = {
+            "format": "base64",
+            "content": base64.b64encode(b"STALE-CHECKPOINT" * 4).decode("ascii"),
+        }
+        self.gateway.bootstrap_behavior = "never"
+        allocator = _FakeAllocator(self._session())
+        executor = executor_mod.RemoteExecutor(
+            REPO_ROOT,
+            self.state_dir,
+            allocator=allocator,
+            poll_interval_sec=0.01,
+            run_timeout_sec=0.2,
+            step_timeout_sec=5.0,
+        )
+        with self.assertRaises(executor_mod.PollTimeout):
+            executor.execute(
+                registry.get_provider("modelscope_amd"),
+                run_id="stale-result",
+                bundle_info={
+                    "path": str(self.bundle_path),
+                    "sha256": self.bundle_sha,
+                    "bytes": self.bundle_path.stat().st_size,
+                },
+                resume_info=None,
+                bootstrap_argv=["bash", "remote_bootstrap.sh", "--steps", "5"],
+                steps=5,
+                batch=4,
+                workers=1,
+                scale="tiny",
+                estimated_cost_usd=0.0,
+                budget_cap_usd=0.0,
+            )
+        self.assertIn(("DELETE", f"{REMOTE_RELATIVE}/run/bootstrap_result.json"), self.gateway.requests)
+        self.assertFalse((self.state_dir / "manifests" / "stale-result.json").exists())
+        self.assertEqual(allocator.releases, 1)
+
+    def test_bootstrap_start_script_clears_stale_artifacts(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="wubu_start_code_"))
+        try:
+            (root / "src").mkdir()
+            (root / "run").mkdir()
+            (root / "checkpoints").mkdir()
+            stale_result = root / "run" / "bootstrap_result.json"
+            stale_sitrep = root / "run" / "sitrep.json"
+            stale_checkpoint = root / "checkpoints" / "wubu_remote.wubu"
+            for stale in (stale_result, stale_sitrep, stale_checkpoint):
+                stale.write_text("stale", encoding="utf-8")
+            code = executor_mod._bootstrap_start_code(
+                remote=str(root),
+                argv=["sleep", "0.2"],
+                save_path=str(stale_checkpoint),
+                resume_path="",
+            )
+            namespace: dict = {}
+            exec(compile(code, "<bootstrap_start_code>", "exec"), namespace)  # noqa: S102
+            self.assertEqual(namespace["result"]["started"], True)
+            self.assertFalse(stale_result.exists())
+            self.assertFalse(stale_sitrep.exists())
+            self.assertFalse(stale_checkpoint.exists())
+            self.assertTrue((root / "run" / "bootstrap.pid").is_file())
+            namespace["log"].close()
+            try:
+                os.killpg(int(namespace["result"]["pid"]), 15)
+            except (ProcessLookupError, PermissionError):
+                pass
+            namespace["p"].wait(timeout=5)
+        finally:
+            for path in sorted(root.rglob("*"), reverse=True):
+                if path.is_file():
+                    path.unlink()
+                elif path.is_dir():
+                    path.rmdir()
+            root.rmdir()
+
+    def test_nonzero_remote_exit_code_fails_despite_status_record(self) -> None:
+        gateway = executor_mod.NotebookGateway(self._session(), timeout=5.0)
+        self.gateway.exit_code = 7
+        with self.assertRaises(executor_mod.RemoteRunError) as ctx:
+            gateway.run_script("result={'ok': True}", timeout=5.0)
+        self.assertIn("7", str(ctx.exception))
+        self.gateway.exit_code = 0
+        self.assertEqual(
+            gateway.run_script("result={'ok': True}", timeout=5.0), {"ok": True}
+        )
+
+
+class AetherHubSessionContractTestCase(unittest.TestCase):
+    """Exercise tools/gpu_full_send/aetherhub_session.py against fakes of the
+    installed AetherHub 0.2.8 provider modules (no network, no venv needed)."""
+
+    NOTEBOOKS = [
+        {
+            "InstanceId": "ms-inst-1",
+            "AcceleratorType": "AMD",
+            "ResourceType": "free",
+            "Status": "Running",
+        }
+    ]
+    GATEWAY_STATE = {
+        "api": "https://ms.example/notebook/",
+        "cookies": {"_xsrf": "cookieval", "session": "sessval"},
+        "instance": "ms-inst-1",
+    }
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="wubu_aether_helper_")
+        self.tmp_dir = Path(self._tmp.name)
+        self.calls: list[tuple] = []
+        self.stopped: list[tuple] = []
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _fake_modules(
+        self,
+        *,
+        gateway_state: dict | None = None,
+        stop_success: bool = True,
+        radeon_kwargs: dict | None = None,
+    ) -> dict:
+        calls = self.calls
+        stopped = self.stopped
+        notebook_rows = self.NOTEBOOKS
+        state = self.GATEWAY_STATE if gateway_state is None else gateway_state
+
+        class _Response:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+                self.content = json.dumps(payload).encode("utf-8")
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _ModelScopeClient:
+            def __init__(self, root) -> None:
+                self.root = root
+                self.session = self
+                calls.append(("client", str(root)))
+
+            def notebooks(self):
+                calls.append(("notebooks",))
+                return notebook_rows
+
+            def gateway(self, notebook):
+                calls.append(("gateway", notebook["InstanceId"]))
+                return types.SimpleNamespace(state=state)
+
+            def put(self, url, json=None, timeout=None):
+                stopped.append((url, json, timeout))
+                return _Response({"Success": stop_success})
+
+        providers_mod = types.ModuleType("providers")
+        providers_mod.load_image_core = lambda config: types.SimpleNamespace(
+            ModelScopeClient=_ModelScopeClient
+        )
+        adapter_mod = types.ModuleType("modelscope_adapter")
+
+        def choose_notebook(rows, provider, instance=None):
+            calls.append(("choose_notebook", provider, instance))
+            return rows[0]
+
+        adapter_mod.choose_notebook = choose_notebook
+        paths_mod = types.ModuleType("aetherhub_paths")
+        paths_mod.default_data_root = lambda: self.tmp_dir
+        bootstrap_mod = types.ModuleType("bootstrap")
+        bootstrap_mod.configuration = lambda root: {"image_root": str(root / "image")}
+
+        radeon_calls: list[tuple] = []
+        compute_pkg = types.ModuleType("compute")
+        radeon_mod = types.ModuleType("compute.radeon")
+        radeon_kwargs = radeon_kwargs or {}
+
+        class _Cookies:
+            def __init__(self) -> None:
+                self._items = [types.SimpleNamespace(name="rc", value="rc-secret-value")]
+
+            def __iter__(self):
+                return iter(self._items)
+
+        def radeon_notebook(config, emit, *, remote_name=None, remote_dir=None):
+            radeon_calls.append((remote_name, remote_dir))
+            return types.SimpleNamespace(
+                api=f"https://radeon.example/{remote_name}/",
+                relative=remote_name,
+                remote=remote_dir,
+                http=types.SimpleNamespace(
+                    cookies=_Cookies(), headers={"User-Agent": "RadeonAgent/1"}
+                ),
+                **radeon_kwargs,
+            )
+
+        def destroy_radeon_notebook(config):
+            radeon_calls.append(("destroy",))
+            return {"state": "released", "via": "test"}
+
+        radeon_mod.radeon_notebook = radeon_notebook
+        radeon_mod.destroy_radeon_notebook = destroy_radeon_notebook
+        compute_pkg.radeon = radeon_mod
+        self.radeon_calls = radeon_calls
+        return {
+            "providers": providers_mod,
+            "modelscope_adapter": adapter_mod,
+            "aetherhub_paths": paths_mod,
+            "bootstrap": bootstrap_mod,
+            "compute": compute_pkg,
+            "compute.radeon": radeon_mod,
+        }
+
+    def test_allocate_modelscope_uses_real_aetherhub_api(self) -> None:
+        modules = self._fake_modules()
+        with mock.patch.dict(sys.modules, modules):
+            payload = aetherhub_session._allocate_modelscope("modelscope_amd")
+        self.assertEqual(payload["schema"], "wubu.gpu_full_send.session")
+        self.assertEqual(payload["provider_key"], "modelscope_amd")
+        self.assertEqual(payload["api"], self.GATEWAY_STATE["api"])
+        self.assertEqual(payload["cookies"], self.GATEWAY_STATE["cookies"])
+        self.assertEqual(payload["relative"], "wubu-full-send")
+        self.assertEqual(payload["remote"], "/mnt/workspace/wubu-full-send")
+        self.assertEqual(payload["instance"], "ms-inst-1")
+        self.assertEqual(payload["accelerator"], "AMD")
+        self.assertIn(("choose_notebook", "modelscope-amd", None), self.calls)
+        self.assertIn(("gateway", "ms-inst-1"), self.calls)
+        self.assertIn(("client", str(self.tmp_dir / "image")), self.calls)
+
+    def test_allocate_modelscope_fails_when_gateway_is_unauthenticated(self) -> None:
+        modules = self._fake_modules(gateway_state={"api": "", "cookies": {}})
+        with mock.patch.dict(sys.modules, modules):
+            with self.assertRaises(SystemExit) as ctx:
+                aetherhub_session._allocate_modelscope("modelscope_amd")
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_allocate_radeon_calls_real_radeon_notebook(self) -> None:
+        modules = self._fake_modules()
+        with mock.patch.dict(sys.modules, modules):
+            payload = aetherhub_session._allocate_radeon("radeon_cloud")
+        self.assertEqual(
+            self.radeon_calls,
+            [("wubu-full-send", "/workspace/wubu-full-send")],
+        )
+        self.assertEqual(payload["api"], "https://radeon.example/wubu-full-send/")
+        self.assertEqual(payload["relative"], "wubu-full-send")
+        self.assertEqual(payload["remote"], "/workspace/wubu-full-send")
+        self.assertEqual(payload["accelerator"], "AMD")
+        self.assertEqual(payload["cookies"], {"rc": "rc-secret-value"})
+        self.assertEqual(payload["headers"]["User-Agent"], "RadeonAgent/1")
+
+    def test_release_modelscope_posts_stop_request(self) -> None:
+        modules = self._fake_modules()
+        with mock.patch.dict(sys.modules, modules):
+            result = aetherhub_session._release_modelscope("ms-inst-1", "AMD")
+        self.assertEqual(result["state"], "stopped")
+        self.assertEqual(len(self.stopped), 1)
+        url, body, timeout = self.stopped[0]
+        self.assertEqual(url, "https://modelscope.cn/api/v1/notebooks/stop")
+        self.assertEqual(
+            body, {"InstanceId": "ms-inst-1", "AcceleratorType": "AMD", "Channel": "dsw"}
+        )
+        self.assertEqual(timeout, 25)
+        with mock.patch.dict(sys.modules, modules):
+            idle = aetherhub_session._release_modelscope("", "")
+        self.assertEqual(idle["state"], "already_stopped")
+
+    def test_release_radeon_calls_destroy(self) -> None:
+        modules = self._fake_modules()
+        with mock.patch.dict(sys.modules, modules):
+            result = aetherhub_session._release_radeon()
+        self.assertIn(("destroy",), self.radeon_calls)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["state"], "released")
+
+    def test_descriptor_is_owner_only_and_redacted(self) -> None:
+        out = self.tmp_dir / "nested" / "session.json"
+        aetherhub_session._write_descriptor(out, {"api": "x", "cookies": {"a": "b"}})
+        mode = stat.S_IMODE(out.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        redacted = aetherhub_session._redact(
+            "GET https://x?token=leakme\n"
+            "Cookie: session=leakme\n"
+            "Authorization: Bearer leakme"
+        )
+        self.assertNotIn("leakme", redacted)
+        self.assertEqual(redacted.count("[redacted]"), 3)
+
+    def test_cli_allocate_writes_descriptor_and_rejects_unsupported(self) -> None:
+        modules = self._fake_modules()
+        out = self.tmp_dir / "cli-session.json"
+        stdout = io.StringIO()
+        with mock.patch.dict(sys.modules, modules), contextlib.redirect_stdout(stdout):
+            code = aetherhub_session.main(
+                ["allocate", "--provider", "modelscope_amd", "--out", str(out)]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["ok"], True)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["provider_key"], "modelscope_amd")
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        stderr = io.StringIO()
+        with mock.patch.dict(sys.modules, modules), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                aetherhub_session.main(
+                    ["allocate", "--provider", "kaggle_dual_t4", "--out", str(out)]
+                )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("no AetherHub notebook-gateway allocator", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -288,16 +288,20 @@ The `launch --live` flow:
    SHA-256, resume step, and exact bootstrap command.
 6. With no `WUBU_GPU_REMOTE_LAUNCH_CMD`, runs `remote_executor.py`: allocate a
    free session through AetherHub's real adapters, upload the bundle and resume
-   checkpoint via `api/contents`, run `remote_bootstrap.sh`, poll
-   `bootstrap_result.json`, fetch the checkpoint + sitrep back through
-   `checkpoint_bridge.py`, and release the session in a `finally` block.
-   Sessions are always released even when the bootstrap fails.
+   checkpoint via `api/contents`, clear any stale `run/bootstrap_result.json`,
+   run `remote_bootstrap.sh`, poll `bootstrap_result.json`, fetch the
+   checkpoint + sitrep back through `checkpoint_bridge.py` (verifying the
+   remote SHA-256 when reported), and release the session in a `finally` block.
+   Sessions are always released even when the bootstrap fails. A remote
+   command that exits nonzero is a failure even if it emitted a status record.
 7. Fails closed (non-zero exit, state `executor_unavailable`/`failed`) when no
    working executor exists for the provider; it never reports `launched`
    without a real remote run.
 8. If `WUBU_GPU_REMOTE_LAUNCH_CMD` is set, formats and runs it with
    `{bundle}`, `{provider}`, `{provider_key}`, `{bootstrap}`, `{run_id}`
-   instead of the built-in executor.
+   instead of the built-in executor. A zero-exit hook records
+   `status=launched`, `executed=false` and no handoff: without a fetched and
+   verified checkpoint it is never reported as `completed`.
 
 Example remote hook (your own SSH/terminal dispatch):
 
