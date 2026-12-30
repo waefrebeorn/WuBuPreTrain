@@ -4914,6 +4914,69 @@ PYDB
   fi
 }
 
+gate_FA() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin FA local
+  local dir="${GATE_TMP}/fa"
+  mkdir -p "$dir"
+  local log="${dir}/nest_merge.log"
+  local out="${dir}/nest_merge.json"
+  reset_test_scratch
+  if ! make -j"$NPROC" test_wubu_nest_merge >"$log" 2>&1; then
+    tail -n 20 "$log" >&2
+    gate_fail FA "Gate FA: test_wubu_nest_merge build failed" E_BUILD
+    return
+  fi
+  local rc=0
+  ./test_wubu_nest_merge >"$log" 2>&1 || rc=$?
+  local ok=0
+  python3 - "$log" "$out" <<'PYFA' || ok=1
+import json, re, sys
+log = open(sys.argv[1]).read()
+def f(name):
+    m = re.search(name + r"=([0-9.eE+-]+)", log)
+    return float(m.group(1)) if m else float("nan")
+def i(name):
+    m = re.search(name + r"=(\d+)", log)
+    return int(m.group(1)) if m else -1
+bn2 = f("isometry_bn2_err")
+conf = f("isometry_conf_err")
+dist = f("isometry_dist_err")
+scale = f("isometry_scale_err")
+grad = f("gradient_max_abs_err")
+pres = i("function_preserved")
+new_shells = i("new_shells")
+layers = re.search(r"layers=(\d+)", log)
+layers_after = int(layers.group(1)) if layers else -1
+doc = {
+    "schema": "wubu.nest_merge.gate/1",
+    "passed": bool(
+        bn2 < 1e-9 and conf < 1e-9 and dist < 1e-9 and scale < 1e-9
+        and grad < 1e-5 and pres == 1 and new_shells >= 1 and layers_after > 0
+    ),
+    "isometry_bn2_err": bn2,
+    "isometry_conf_err": conf,
+    "isometry_dist_err": dist,
+    "isometry_scale_err": scale,
+    "gradient_max_abs_err": grad,
+    "function_preserved": pres,
+    "new_shells": new_shells,
+    "layers_after": layers_after,
+}
+json.dump(doc, open(sys.argv[2], "w"), indent=2)
+print("[Gate FA] " + json.dumps(doc))
+if not doc["passed"]:
+    sys.exit(1)
+PYFA
+  if [ "$rc" -eq 0 ] && [ "$ok" -eq 0 ] && [ -s "$out" ]; then
+    gate_pass "Gate FA: WuBu nesting transition isometry, gradient check, function-preserving insert and tiny merge passed" FA
+  else
+    tail -n 40 "$log" >&2
+    gate_fail FA "Gate FA: universal nest merge numeric gate failed" E_NEST_MERGE
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 gate_AL() {
@@ -5519,16 +5582,16 @@ PYPROBECONTRACT
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
 # its own work instead of waiting on another gate's lock hold.
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
   [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE)
 
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ FA)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ FA)
 deps_done() {
   local id="$1" dep
   for dep in ${GATE_DEPS[$id]:-}; do

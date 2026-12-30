@@ -48,3 +48,5 @@
 - 2026-12-30: folded into main: swarm-l127-port-db524e6f, swarm-l128-cluster-seed-live-fix.
 
 - 2026-12-30: folded into main: swarm-l130-beat-chance-fix.
+
+- 2026-12-30: folded into main: swarm-l124-universal-merge.
