@@ -433,6 +433,17 @@ typedef struct {
     double         mp2s_crms;        /* MP-2S Moonlight RMS scale (default 0.45) */
 } WuBuTrainConfig;
 
+/* Resolve the Arm-8 async staleness budget. A zero-initialized config uses the
+ * documented default of one version so programmatic callers match the CLI; a
+ * negative field explicitly disables staleness dropping. */
+static inline int wubu_async_max_staleness_resolve(const WuBuTrainConfig *tcfg)
+{
+    if (!tcfg) return 0;
+    if (tcfg->async_max_staleness < 0) return 0;
+    if (tcfg->async_max_staleness == 0) return 1;
+    return tcfg->async_max_staleness;
+}
+
 /* Shared AdamW hyperparameters for the production CPU optimizer and the GPU
  * model step. Every field is config/CLI supplied; wubu_adamw_config_default()
  * returns the production training-loop defaults so no caller bakes in its own
