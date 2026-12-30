@@ -58,6 +58,7 @@ typedef struct {
     uint8_t  is_novel[WUBU_NEST_MAX_DONORS][WUBU_MODEL_MAX_LAYERS];
     uint32_t novel_shells;
     uint32_t fused_shells;
+    uint32_t fused_donor_blocks; /* donor blocks fused (never silently capped) */
     uint32_t new_shells;
     uint32_t skipped_shells;
     double   isometry_bn2_err;
@@ -107,8 +108,22 @@ double wubu_nest_geodesic_cka(size_t n,
 int wubu_nest_isometry_check(double *bn2_err, double *conf_err,
                              double *dist_err, double *scale_err);
 
-/* Finite-difference gradient check of the geodesic anchor loss. */
+/* Finite-difference gradient check of the geodesic anchor loss (-CKA). */
 int wubu_nest_gradient_check(double *max_abs_err);
+
+/* Geodesic anchor loss L = 1 - CKA(x, y) and its analytic gradient wrt x
+ * (RBF geodesic Gram kernel, same definition as wubu_nest_geodesic_cka). */
+int wubu_nest_anchor_loss_grad(size_t n,
+                               const double *x, uint32_t dx, double c_x,
+                               const double *y, uint32_t dy, double c_y,
+                               double sigma, double eps,
+                               double *grad_x, double *loss_out);
+
+/* Capture shell anchor rows from m and return the max c*||row||^2 plus the
+ * captured row count (used to verify the per-layer row stride). */
+int wubu_nest_anchor_stats(const WuBuModel *m, const uint8_t *anchors,
+                           size_t anchors_len, const WuBuNestCfg *cfg,
+                           double *max_bn2, uint32_t *n_rows, uint32_t *n_layers);
 
 /* Merge n_donors donor checkpoints into receiver (in place).
  * anchors are training-text bytes shared by all models.  report may be NULL. */
