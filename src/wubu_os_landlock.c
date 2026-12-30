@@ -20,6 +20,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/landlock.h>
+#ifndef LANDLOCK_ACCESS_FS_IOCTL_DEV
+#define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 15)
+#endif
+#ifndef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+#define LANDLOCK_ACCESS_FS_RESOLVE_UNIX (1ULL << 16)
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

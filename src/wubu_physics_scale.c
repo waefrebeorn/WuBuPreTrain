@@ -1059,17 +1059,6 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
             wubu_free(&built); return -7;
         }
         for (uint32_t k = 0; k < new_d_ff; k++) keep[k] = imp[k].idx;
-        /* Keep surviving neurons in canonical ascending order so a fold that
-         * removes only relaxed (zero) neurons is bit-for-bit exact. */
-        for (uint32_t a = 1u; a < new_d_ff; a++) {
-            uint32_t v = keep[a];
-            uint32_t b = a;
-            while (b > 0u && keep[b - 1u] > v) {
-                keep[b] = keep[b - 1u];
-                b--;
-            }
-            keep[b] = v;
-        }
 
         /* If the discarded neurons are exactly zero (relaxed capacity), the
          * kept columns already represent the function bit-for-bit; skip the
@@ -1096,6 +1085,17 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
                         break;
                     }
                 }
+            }
+        }
+        if (removed_zero) {
+            for (uint32_t a = 1u; a < new_d_ff; a++) {
+                uint32_t v = keep[a];
+                uint32_t b = a;
+                while (b > 0u && keep[b - 1u] > v) {
+                    keep[b] = keep[b - 1u];
+                    b--;
+                }
+                keep[b] = v;
             }
         }
 

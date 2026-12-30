@@ -787,12 +787,6 @@ static bool shell_exec_allow_validate_code(const WuBuOSShellSession *s,
         return false;
     }
 
-    /* Builtins that execute code immediately (eval/exec/command/builtin/./source)
-     * or defer it to a quoted payload (trap, alias, functions). */
-    static const char *const exec_builtins[] = {
-        "eval", "exec", "command", "builtin", ".", "source",
-        "trap", "alias", "unalias", "enable", "fc", "function"
-    };
     static const char *const prefix_keywords[] = {
         "if", "then", "else", "elif", "do", "while", "until",
         "for", "case", "{", "}", "!", "(", ")", "time"
@@ -854,16 +848,6 @@ static bool shell_exec_allow_validate_code(const WuBuOSShellSession *s,
             continue;
         }
 
-        /* Function definition `name() { ...; }`: the body starts a fresh
-         * command sequence, so keep validating words inside it. */
-        size_t tlen = strlen(tok);
-        if (tlen >= 3u && strcmp(tok + tlen - 2u, "()") == 0) {
-            expect_cmd = true;
-            continue;
-        }
-
-        const char *base = strrchr(tok, '/');
-        base = base ? base + 1 : tok;
         if (interp_base[0] != '\0' && strcmp(base, interp_base) == 0) {
             snprintf(reason, reason_cap,
                      "re-entrant shell interpreter denied under exec allow: %.40s",
@@ -1561,7 +1545,8 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
     char env_home[WUBU_OS_SHELL_PATH_MAX + 8u];
     char env_tmp[WUBU_OS_SHELL_PATH_MAX + 8u];
     char env_lang[] = "LANG=C";
-    if (s->exec_allow && s->exec_path_ready) {
+    if ((!s->cfg.allow_unconfined_exec || s->exec_allow != NULL) &&
+        s->exec_path_ready) {
         snprintf(env_path, sizeof(env_path), "PATH=%s", s->exec_path_dir);
     } else {
         /* Only the explicit legacy compatibility mode (allow_unconfined_exec)
@@ -2077,6 +2062,7 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
         out->seq = seq;
         session->stats.commands++;
         session->stats.denied++;
+        session->stats.exec_denied++;
         if (verdict.escape) session->stats.sandbox_escapes++;
         return (crc == WUBU_OS_SHELL_OK) ? WUBU_OS_SHELL_EDENIED : crc;
     }

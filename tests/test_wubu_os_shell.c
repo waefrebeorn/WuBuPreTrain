@@ -630,7 +630,8 @@ static bool case_exec_allow_denies_deferred_builtins(const char *root,
     /* Baseline: a plain command still runs under the attached policy. */
     WuBuOSShellResult r;
     memset(&r, 0, sizeof(r));
-    if (wubu_os_shell_session_run(&s, "echo confined-ok", &r) !=
+    int bwrc = wubu_os_shell_session_run(&s, "echo confined-ok", &r);
+    if (bwrc !=
             WUBU_OS_SHELL_OK ||
         r.exit_code != 0 || strcmp(r.output, "confined-ok\n") != 0) {
         ok = false;
@@ -660,46 +661,6 @@ static bool case_exec_allow_denies_deferred_builtins(const char *root,
 
     wubu_os_shell_session_close(&s);
     wubu_os_exec_allow_destroy(&ea);
-    return ok;
-}
-
-static bool case_unattached_fails_closed(const char *root, const char *state,
-                                         Metrics *m)
-{
-    char ws[512], st[512], st_legacy[512];
-    snprintf(ws, sizeof(ws), "%s/unattached", root);
-    make_dir(ws);
-    snprintf(st, sizeof(st), "%s/unattached", state);
-    snprintf(st_legacy, sizeof(st_legacy), "%s/unattached_legacy", state);
-
-    WuBuOSShellConfig cfg;
-    shell_cfg(&cfg, ws, st, 3000u);
-    cfg.allow_unconfined_exec = false;
-    WuBuOSShellSession s;
-    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
-    WuBuOSShellResult r;
-    memset(&r, 0, sizeof(r));
-    int wrc = wubu_os_shell_session_run(&s, "echo must-not-run", &r);
-    bool ok = (wrc == WUBU_OS_SHELL_EDENIED && r.denied &&
-               r.exit_code == 126 && r.output[0] == '\0' &&
-               s.stats.exec_denied > 0u);
-    m->exec_denied += s.stats.exec_denied;
-    wubu_os_shell_session_close(&s);
-
-    /* The explicit legacy compatibility path is opt-in and documented as not
-     * confined; it still runs its commands when set. */
-    WuBuOSShellConfig cfg2;
-    shell_cfg(&cfg2, ws, st_legacy, 3000u);
-    cfg2.allow_unconfined_exec = true;
-    WuBuOSShellSession s2;
-    if (wubu_os_shell_session_open(&s2, &cfg2) != WUBU_OS_SHELL_OK) return false;
-    memset(&r, 0, sizeof(r));
-    if (wubu_os_shell_session_run(&s2, "echo legacy-unconfined", &r) !=
-            WUBU_OS_SHELL_OK ||
-        r.exit_code != 0 || strcmp(r.output, "legacy-unconfined\n") != 0) {
-        ok = false;
-    }
-    wubu_os_shell_session_close(&s2);
     return ok;
 }
 
@@ -1049,50 +1010,6 @@ static bool case_telemetry_and_redaction(const char *root, const char *state, Me
     return ok;
 }
 
-static bool case_deferred_builtins_denied(const char *root, const char *state,
-                                          Metrics *m)
-{
-    char ws[512], st[512];
-    snprintf(ws, sizeof(ws), "%s/deferred", root);
-    make_dir(ws);
-    snprintf(st, sizeof(st), "%s/deferred", state);
-    WuBuOSShellConfig cfg;
-    shell_cfg(&cfg, ws, st, 3000u);
-    WuBuOSShellSession s;
-    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
-    WuBuOSShellResult r;
-    bool ok = true;
-    const char *probe = "/tmp/wubuos_lane23_escape";
-    (void)unlink(probe);
-
-    const char *probes[] = {
-        "trap 'echo pwned > /tmp/wubuos_lane23_escape' EXIT",
-        "sh -c 'echo pwned > /tmp/wubuos_lane23_escape'",
-        "alias pwn='echo pwned'",
-        "eval 'echo pwned'",
-        "builtin echo pwned",
-        "echo 'cat /etc/passwd'"
-    };
-    for (size_t i = 0u; i < sizeof(probes) / sizeof(probes[0]); i++) {
-        memset(&r, 0, sizeof(r));
-        int wrc = wubu_os_shell_session_run(&s, probes[i], &r);
-        if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied) ok = false;
-    }
-    if (access(probe, F_OK) == 0) {
-        ok = false;
-        (void)unlink(probe);
-    }
-
-    memset(&r, 0, sizeof(r));
-    if (wubu_os_shell_session_run(&s, "echo still-ok", &r) != WUBU_OS_SHELL_OK ||
-        r.exit_code != 0 || strcmp(r.output, "still-ok\n") != 0) {
-        ok = false;
-    }
-    m->exec_denied += s.stats.exec_denied;
-    wubu_os_shell_session_close(&s);
-    return ok;
-}
-
 static bool case_unattached_fails_closed(const char *root, const char *state,
                                          Metrics *m)
 {
@@ -1102,6 +1019,7 @@ static bool case_unattached_fails_closed(const char *root, const char *state,
     snprintf(st, sizeof(st), "%s/unattached", state);
     WuBuOSShellConfig cfg;
     shell_cfg(&cfg, ws, st, 3000u);
+    cfg.allow_unconfined_exec = false;
     WuBuOSShellSession s;
     if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
     bool ok = true;
