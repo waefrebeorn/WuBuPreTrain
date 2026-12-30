@@ -676,8 +676,18 @@ void wubu_request_stop(void);
 bool wubu_stop_requested(void);
 
 /* Production AdamW hyperparameter defaults (beta1/beta2/eps/weight_decay) used
- * by both the CPU training loop and the GPU model step. */
-WuBuAdamWConfig wubu_adamw_config_default(void);
+ * by both the CPU training loop and the GPU model step. Header-inline so
+ * C/C++ translation units (including the standalone CUDA kernel build) get
+ * the single production definition without linking wubu_model.c. */
+static inline WuBuAdamWConfig wubu_adamw_config_default(void)
+{
+    WuBuAdamWConfig cfg;
+    cfg.beta1 = 0.9;
+    cfg.beta2 = 0.95;
+    cfg.eps = 1e-8;
+    cfg.weight_decay = 0.01;
+    return cfg;
+}
 
 /* Apply the production AdamW update over the model's parameter-segment layout:
  * bias-corrected moments plus decoupled weight decay on weight matrices, with
