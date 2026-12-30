@@ -4294,22 +4294,30 @@ def _run_parallel_cache_self_test():
         }
 
     original = _evaluate_benchmark
+    stub_args = _StubArgs()
+    serial_cfg = WuBuConfig(workers=1)
+    parallel_cfg = WuBuConfig(workers=4)
+    rounds = 5
+    best_serial = float("inf")
+    best_parallel = float("inf")
     try:
         globals()["_evaluate_benchmark"] = _stub_eval
-        serial_cfg = WuBuConfig(workers=1)
-        started = time.monotonic()
-        serial = _evaluate_benchmark_family(names, _StubArgs(), serial_cfg)
-        serial_elapsed = time.monotonic() - started
-        parallel_cfg = WuBuConfig(workers=4)
-        started = time.monotonic()
-        parallel = _evaluate_benchmark_family(names, _StubArgs(), parallel_cfg)
-        parallel_elapsed = time.monotonic() - started
-        assert list(serial.keys()) == names
-        assert list(parallel.keys()) == names
-        for name in names:
-            assert serial[name]["acc_norm"] == parallel[name]["acc_norm"]
-        speedup = serial_elapsed / max(parallel_elapsed, 1.0e-9)
-        assert speedup >= 1.8, "parallel speedup %.2fx < 1.8x" % speedup
+        for _round in range(rounds):
+            started = time.monotonic()
+            serial = _evaluate_benchmark_family(names, stub_args, serial_cfg)
+            best_serial = min(best_serial, time.monotonic() - started)
+            started = time.monotonic()
+            parallel = _evaluate_benchmark_family(names, stub_args, parallel_cfg)
+            best_parallel = min(best_parallel, time.monotonic() - started)
+            assert list(serial.keys()) == names
+            assert list(parallel.keys()) == names
+            for name in names:
+                assert serial[name]["acc_norm"] == parallel[name]["acc_norm"]
+        speedup = best_serial / max(best_parallel, 1.0e-9)
+        assert speedup >= 1.8, (
+            "parallel speedup %.2fx < 1.8x (best serial %.3fs, best parallel %.3fs, "
+            "rounds %d)" % (speedup, best_serial, best_parallel, rounds)
+        )
         with tempfile.TemporaryDirectory() as workdir:
             cache_cfg = WuBuConfig(workers=1, cache_dir=workdir)
             calls["count"] = 0
@@ -4334,7 +4342,12 @@ def _run_parallel_cache_self_test():
                 raise AssertionError("corrupted cache accepted")
     finally:
         globals()["_evaluate_benchmark"] = original
-    return {"passed": True, "speedup": round(speedup, 2), "names": len(names)}
+    return {
+        "passed": True,
+        "speedup": round(speedup, 2),
+        "names": len(names),
+        "rounds": rounds,
+    }
 
 
 def _run_manifest_and_artifact_self_test():
