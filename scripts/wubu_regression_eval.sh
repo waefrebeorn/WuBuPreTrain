@@ -4854,6 +4854,65 @@ gate_DQ() {
   fi
 }
 
+gate_DE() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin DE local
+  local dir="${GATE_TMP}/ball_linsep_router"
+  mkdir -p "$dir"
+  local log="${dir}/ball_linsep.log"
+  if ! make -j"$NPROC" test_ball_linsep >"$dir/build.log" 2>&1; then
+    tail -n 20 "$dir/build.log" >&2
+    gate_fail DE "Gate DE: test_ball_linsep build failed" E_BUILD
+    return
+  fi
+  if ! ./test_ball_linsep >"$log" 2>&1; then
+    tail -n 30 "$log" >&2
+    gate_fail DE "Gate DE: test_ball_linsep failed" E_TEST
+    return
+  fi
+  if python3 - "$log" <<'PYDB'
+import re, sys
+txt = open(sys.argv[1], errors="ignore").read()
+if "FAIL" in txt:
+    print("Gate DE: FAIL lines present", file=sys.stderr)
+    sys.exit(1)
+m = dict(re.findall(r"^METRIC\s+([a-z0-9_]+)=([^\s]+)", txt, re.M))
+need = ["linsep_hermetic_router_class_acc", "linsep_hermetic_distinct_pred_classes",
+        "linsep_hermetic_router_full_ns_per_tok",
+        "linsep_hermetic_router_classify_ns_per_tok",
+        "linsep_hermetic_seed_bytes"]
+for k in need:
+    if k not in m:
+        print("Gate DE: missing metric " + k, file=sys.stderr)
+        sys.exit(1)
+acc = float(m["linsep_hermetic_router_class_acc"])
+distinct = int(float(m["linsep_hermetic_distinct_pred_classes"]))
+full_ns = float(m["linsep_hermetic_router_full_ns_per_tok"])
+cls_ns = float(m["linsep_hermetic_router_classify_ns_per_tok"])
+seed_bytes = int(float(m["linsep_hermetic_seed_bytes"]))
+if distinct < 2:
+    print(f"Gate DE: scorer collapsed to {distinct} class(es)", file=sys.stderr)
+    sys.exit(1)
+if acc < 0.20:
+    print(f"Gate DE: scorer below collapse floor {acc:.4f}", file=sys.stderr)
+    sys.exit(1)
+if full_ns + 1e-6 < cls_ns:
+    print(f"Gate DE: full router latency {full_ns:.1f} < classify-only {cls_ns:.1f}", file=sys.stderr)
+    sys.exit(1)
+if seed_bytes <= 0:
+    print("Gate DE: seed pack failed", file=sys.stderr)
+    sys.exit(1)
+print(f"Gate DE: hermetic scorer acc={acc:.4f} distinct={distinct} "
+      f"full_ns={full_ns:.1f} classify_ns={cls_ns:.1f} seed_bytes={seed_bytes}")
+PYDB
+  then
+    gate_pass "Gate DE: hermetic Poincare shell-router collapse/latency/seed guards passed" DE
+  else
+    gate_fail DE "Gate DE: hermetic Poincare shell-router numeric guards failed" E_NUMERIC
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 gate_AL() {
@@ -5459,15 +5518,15 @@ PYPROBECONTRACT
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
 # its own work instead of waiting on another gate's lock hold.
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
   [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE)
 
 deps_done() {
   local id="$1" dep

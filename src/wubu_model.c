@@ -2397,6 +2397,12 @@ static size_t wubu_effective_byte_window(const WuBuConfig *cfg)
     return T;
 }
 
+size_t wubu_eval_byte_window(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0u;
+    return wubu_effective_byte_window(cfg);
+}
+
 static void compute_layout(WuBuModel *m)
 {
     const size_t V = m->cfg.vocab_size;
@@ -11238,7 +11244,38 @@ void wubu_state_free(WuBuState *st)
     free(st->last_hidden);
     free(st->loxo_ring);
     free(st->loxo_count);
+    if (st->shell_router) {
+        wubu_ball_linsep_free(st->shell_router);
+        free(st->shell_router);
+        st->shell_router = NULL;
+    }
     memset(st, 0, sizeof(*st));
+}
+
+int wubu_state_install_shell_router(WuBuState *st, const WuBuBallLinsep *bl)
+{
+    if (!st || !bl || bl->dim == 0u || bl->n_classes == 0u) return -1;
+    WuBuBallLinsep *copy = (WuBuBallLinsep *)calloc(1, sizeof(*copy));
+    if (!copy) return -1;
+    if (wubu_ball_linsep_init(copy, bl->dim, bl->c, bl->n_features,
+                              bl->n_classes, NULL) != 0) {
+        free(copy);
+        return -1;
+    }
+    for (size_t c = 0u; c < bl->n_classes; ++c) {
+        copy->bias[c] = bl->bias[c];
+        for (size_t k = 0u; k < bl->n_features; ++k) {
+            copy->weights[c * bl->n_features + k] =
+                bl->weights[c * bl->n_features + k];
+        }
+    }
+    memcpy(copy->seed, bl->seed, sizeof(copy->seed));
+    if (st->shell_router) {
+        wubu_ball_linsep_free(st->shell_router);
+        free(st->shell_router);
+    }
+    st->shell_router = copy;
+    return 0;
 }
 
 /* Serialize / deserialize recurrent WuBuState for long-context session resume (W2500-1283). */
@@ -11964,6 +12001,29 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
     }
 }
 
+static void wubu_shell_router_apply(const WuBuModel *m, const WuBuState *st,
+                                    const float *hidden, float *logits)
+{
+    if (!m || !st || !st->shell_router || m->cfg.shell_router == 0u) return;
+    const size_t D = m->cfg.d_model;
+    const size_t V = m->cfg.vocab_size;
+    if (D == 0u || V == 0u) return;
+    double *xd = (double *)malloc(D * sizeof(double));
+    if (!xd) return;
+    for (size_t j = 0u; j < D; ++j) xd[j] = (double)hidden[j];
+    double c0 = wubu_layer_curvature(m, 0u);
+    if (!(c0 > 0.0) || !isfinite(c0)) c0 = 1.0;
+    int cls = wubu_ball_linsep_route(st->shell_router, c0, xd, NULL, NULL);
+    free(xd);
+    if (cls < 0) return;
+    const float bias = m->cfg.shell_router_bias;
+    for (size_t v = 0u; v < V; ++v) {
+        if ((int)wubu_ball_linsep_byte_class((uint8_t)(v & 0xFFu)) == cls) {
+            logits[v] += bias;
+        }
+    }
+}
+
 void wubu_step_token(const WuBuModel *m, WuBuState *st,
                           uint8_t tok, float *out_logits_256)
 {
@@ -12080,6 +12140,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             matvec_f32(lm_w, xfb, out_logits_256, V, D);
         }
         const double softcap_p = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
+        wubu_shell_router_apply(m, st, xfb, out_logits_256);
         for (size_t v = 0; v < V; v++) {
             double z = (double)out_logits_256[v] + (double)lm_b[v];
             if (softcap_p > 0.0) z = softcap_p * tanh(z / softcap_p);
@@ -12175,6 +12236,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     } else {
         matvec_f32(lm_w, xn, out_logits_256, V, D);
     }
+    wubu_shell_router_apply(m, st, xn, out_logits_256);
     for (size_t v = 0; v < V; v++) {
         double z = (double)out_logits_256[v] + (double)lm_b[v];
         if (softcap > 0.0) z = softcap * tanh(z / softcap);
@@ -12203,6 +12265,55 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         }
     }
     st->pos++;
+}
+
+int wubu_shell_router_fit(const WuBuModel *m, const uint8_t *text,
+                          size_t text_len, size_t n_tokens,
+                          WuBuBallLinsep *out_bl)
+{
+    if (!m || !text || !out_bl || text_len < 2u) return -1;
+    const size_t D = m->cfg.d_model;
+    if (D == 0u) return -1;
+    if (n_tokens == 0u || n_tokens > text_len - 1u) n_tokens = text_len - 1u;
+    if (n_tokens < 4u) return -1;
+
+    double *pts = (double *)malloc(n_tokens * D * sizeof(double));
+    double *ball = (double *)malloc(n_tokens * D * sizeof(double));
+    int *labels = (int *)malloc(n_tokens * sizeof(int));
+    if (!pts || !ball || !labels) {
+        free(pts); free(ball); free(labels);
+        return -1;
+    }
+
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) {
+        free(pts); free(ball); free(labels);
+        return -1;
+    }
+    float logits[WUBU_MODEL_MAX_VOCAB];
+    for (size_t i = 0u; i < n_tokens; ++i) {
+        wubu_step_token(m, &st, text[i], logits);
+        labels[i] = (int)wubu_ball_linsep_byte_class(text[i + 1u]);
+        for (size_t j = 0u; j < D; ++j) pts[i * D + j] = (double)st.last_hidden[j];
+    }
+    wubu_state_free(&st);
+
+    double c0 = wubu_layer_curvature(m, 0u);
+    if (!(c0 > 0.0) || !isfinite(c0)) c0 = 1.0;
+    for (size_t i = 0u; i < n_tokens; ++i) {
+        wubu_exp_map_zero_bounded(c0, pts + i * D, ball + i * D, D);
+    }
+
+    size_t k_feat = (size_t)WUBU_BALL_LINSEP_MAX_FEATURES;
+    if (wubu_ball_linsep_init(out_bl, D, c0, k_feat, 4u, NULL) != 0 ||
+        wubu_ball_linsep_fit(out_bl, ball, labels, n_tokens, 1e-4) != 0) {
+        free(pts); free(ball); free(labels);
+        return -1;
+    }
+    free(pts);
+    free(ball);
+    free(labels);
+    return 0;
 }
 
 typedef struct { int idx; double p; } ProbPair;
