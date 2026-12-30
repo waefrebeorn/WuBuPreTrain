@@ -24,7 +24,7 @@ python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config s
 # Gated live continual training (admission + shadow step + verified-win commit + rollback):
 ./wubu_fast --load checkpoints/wubu.wubu --live --continual-train
 
-# Run full strict timeless regression suite (108 gates):
+# Run full strict timeless regression suite (109 gates):
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
 
@@ -39,8 +39,11 @@ python3 scripts/wubu_dory_live_graft.py --self-test
 python3 scripts/wubu_dory_ripper.py --offline-self-test
 ```
 
-Verified offline on CPU. Live GPU dispatch still requires a free pool to be
-authenticated through the isolated AetherHub CLI
+Verified offline on CPU. `launch --live` now runs the real AetherHub
+notebook-gateway executor (allocate → upload bundle+resume → bootstrap →
+poll → fetch checkpoint → release) and fails closed with no working executor.
+Live GPU dispatch still requires a free pool to be authenticated through the
+isolated AetherHub CLI
 (`/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json`; the wheel exposes a
 CLI, not an importable `aetherhub` module). Exact verified commands, build
 fixes, checkpoint round-trip evidence, and honest readiness status:

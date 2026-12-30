@@ -25,6 +25,11 @@ and a hard validation preflight gate before any `--live` launch.
             │   └── remote_bootstrap.sh  runs on the free node: backend detect → build →
             │                            sanity check → stream HF Parquet training
             ├── checkpoint_bridge.py     atomic .wubu + sitrep.json publish/verify/resume
+            ├── remote_executor.py       real notebook-gateway executor: allocate → upload
+            │                            bundle+resume → run bootstrap → poll → fetch
+            │                            checkpoint → always release (fails closed)
+            ├── aetherhub_session.py     helper run under the AetherHub venv: allocates a
+            │                            free session via AetherHub's provider adapters
             └── AetherHubAdapter         wraps /workspace/.venvs/wubu-gpu/bin/aetherhub
 
   Free GPU node (ephemeral)
@@ -73,12 +78,19 @@ These facts were verified by running the commands, not assumed:
   `min_ccu_floor: 2.0`, `gpu_order: [G4, A100, H100, L4]`, and Radeon enforces
   a default credits floor of `5.0` with an 8h auto-reclaim ceiling. The
   provider registry mirrors those policies.
-- AetherHub 0.2.8 is an inference/compute orchestrator and does not ship a
-  generic "run arbitrary shell script on the free node" CLI flag. The
-  orchestrator therefore handles auth/doctor/server/dispatch locally and
-  emits the exact remote bootstrap command for the node's terminal. Set
-  `WUBU_GPU_REMOTE_LAUNCH_CMD` to have `launch --live` invoke your own
-  SSH/terminal dispatch wrapper automatically.
+- AetherHub 0.2.8 is an inference/compute orchestrator; its local HTTP server
+  has no generic "run arbitrary shell script on the free node" endpoint. Its
+  real remote API is the notebook gateway used by `gateway.Notebook`: Jupyter
+  contents (`PUT/GET api/contents/<path>`) for uploads/fetches and Jupyter
+  terminals over WebSocket (`POST api/terminals` +
+  `terminals/websocket/<name>`) for command execution. `remote_executor.py`
+  speaks that protocol (stdlib only) and delegates free-session allocation and
+  release to AetherHub's own ModelScope/Radeon adapters via
+  `aetherhub_session.py` run under the AetherHub venv.
+- Supported executor providers: `modelscope_amd`, `modelscope_nvidia_a10`,
+  `radeon_cloud` (notebook-gateway providers). `colab_t4` and `kaggle_dual_t4`
+  have no notebook-gateway executor yet and fail closed; use
+  `WUBU_GPU_REMOTE_LAUNCH_CMD` or a supported provider.
 
 ---
 
@@ -240,8 +252,18 @@ The `launch --live` flow:
 5. Writes a dispatch record under
    `checkpoints/gpu_full_send/dispatches/<run_id>.json` containing the bundle
    SHA-256, resume step, and exact bootstrap command.
-6. If `WUBU_GPU_REMOTE_LAUNCH_CMD` is set, formats and runs it with
-   `{bundle}`, `{provider}`, `{provider_key}`, `{bootstrap}`, `{run_id}`.
+6. With no `WUBU_GPU_REMOTE_LAUNCH_CMD`, runs `remote_executor.py`: allocate a
+   free session through AetherHub's real adapters, upload the bundle and resume
+   checkpoint via `api/contents`, run `remote_bootstrap.sh`, poll
+   `bootstrap_result.json`, fetch the checkpoint + sitrep back through
+   `checkpoint_bridge.py`, and release the session in a `finally` block.
+   Sessions are always released even when the bootstrap fails.
+7. Fails closed (non-zero exit, state `executor_unavailable`/`failed`) when no
+   working executor exists for the provider; it never reports `launched`
+   without a real remote run.
+8. If `WUBU_GPU_REMOTE_LAUNCH_CMD` is set, formats and runs it with
+   `{bundle}`, `{provider}`, `{provider_key}`, `{bootstrap}`, `{run_id}`
+   instead of the built-in executor.
 
 Example remote hook (your own SSH/terminal dispatch):
 
@@ -362,7 +384,10 @@ the zero-spend breaker, bundle round-trip, and the validation stamp.
 | `WUBU_GPU_VALIDATED_STAMP` | Override validation stamp path |
 | `WUBU_GPU_BUDGET_CAP_USD` | Zero-spend circuit breaker cap (default 0.00) |
 | `WUBU_GPU_PROVIDER_CONFIG` | JSON registry override file |
-| `WUBU_GPU_REMOTE_LAUNCH_CMD` | Optional live dispatch hook template |
+| `WUBU_GPU_REMOTE_LAUNCH_CMD` | Optional live dispatch hook template (overrides the built-in executor) |
+| `WUBU_GPU_POLL_INTERVAL_SEC` | Remote executor poll interval (default 15s) |
+| `WUBU_GPU_RUN_TIMEOUT_SEC` | Remote executor bootstrap timeout (default 4h) |
+| `WUBU_GPU_STEP_TIMEOUT_SEC` | Per-step remote command timeout (default 120s) |
 | `WUBU_REPO_ROOT` | Repository root override |
 | `MODELSCOPE_API_TOKEN` | ModelScope auth env |
 | `KAGGLE_USERNAME` / `KAGGLE_KEY` | Kaggle auth env |
@@ -398,6 +423,7 @@ the zero-spend breaker, bundle round-trip, and the validation stamp.
 /workspace/.venvs/wubu-gpu/bin/python -m unittest discover -s tests \
   -p "test_wubu_gpu_orchestrator.py" -v
 python3 -m unittest discover -s tests -p "test_wubu_gpu_orchestrator.py" -v
+python3 tests/test_wubu_gpu_remote_executor.py -v   # fake AetherHub server lifecycle (Gate DB)
 
 # CLI smoke checks
 ./scripts/wubu_gpu_full_send.sh doctor
@@ -418,6 +444,10 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
   secret/artifact exclusion.
 - `tools/gpu_full_send/checkpoint_bridge.py` — atomic checkpoint/sitrep
   publish, verify, resumable transfer, handoff.
+- `tools/gpu_full_send/remote_executor.py` — real notebook-gateway executor
+  (allocate, upload, run, poll, fetch, always release; fails closed).
+- `tools/gpu_full_send/aetherhub_session.py` — AetherHub-venv helper that
+  allocates/releases the free session through AetherHub's provider adapters.
 - `tools/gpu_full_send/orchestrator.py` — the full-send CLI.
 - `tools/gpu_full_send/remote_bootstrap.sh` — node bootstrap.
 - `tools/gpu_full_send/config.template.json` — registry override template.
