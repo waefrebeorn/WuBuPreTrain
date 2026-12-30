@@ -180,3 +180,92 @@ PY
 - `make eval-kv-recall` — Gate AG two-regime paged-KV recall gate.
 - `make eval-wubuos` — `wubuos` runtime smoke gate.
 - `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` — full regression suite.
+
+## Scorecard macro `acc_norm` below random: root cause and scoring fix
+
+Measured on a copy of `/workspace/wubu-live/checkpoints/wubu.best.wubu`
+(step 50356; 1,201,224 params; 4L, d=128, H=16, ff=256, ctx=128,
+`attn_window=16`, byte vocab 256; weights 4.58 MiB; disk 16,796,610 B
+including optimizer state; retained KV 524,288 B). Nothing in the runner is
+pre-recorded; all numbers below come from live runs in this worktree.
+
+### Diagnosis (scoring, not label alignment or prompt format)
+
+* Label alignment is correct on all seven benchmarks: the parsed gold indices
+  match the Hugging Face `answerKey`/`label`/`answer` fields for ARC,
+  HellaSwag, PIQA, MMLU-Redux, GSM8K and HumanEval.
+* Prompt formatting is the shared structured template (`Question: ...` /
+  `Answer:`, `Goal: ...` / `Best solution:`, `ctx` / `Most plausible
+  continuation:`), and `acc_norm` ranks on byte-normalised `mean_logp`.
+* The below-baseline macro was driven by `humaneval`. Its distractors were two
+  one-line stubs (`pass`, `raise NotImplementedError`) plus a functional
+  superset of the gold (`canonical + "\n    return None"`). The stubs sit far
+  outside the gold's byte-length bucket and the superset is still a correct
+  solution, so the byte-normalised log-probability collapsed to **7.32%**
+  (12/164) against 25% chance (one-sided p < 1e-8). That alone costs ~2.5 pp on
+  the equal-benchmark macro.
+
+### Fix
+
+HumanEval distill now builds the three distractors from *other items'*
+canonical solutions in the closest byte-length bucket (`_build_humaneval_items`),
+with the mutated-sibling builder kept only as a small-pool fallback. Cross-item
+distractors do not carry the lexical prior of a mutation (`==` is more frequent
+than `!=` in code), so a model without function-specific knowledge lands near
+the 25% chance baseline.
+
+### Before / after on the checkpoint copy (n=200, HumanEval n=164)
+
+| benchmark | before acc_norm | after acc_norm | random |
+|---|---:|---:|---:|
+| arc_easy | 30.50 | 30.50 | 25.04 |
+| arc_challenge | 20.50 | 20.50 | 25.04 |
+| hellaswag | 27.00 | 27.00 | 25.00 |
+| piqa | 50.50 | 50.50 | 50.00 |
+| mmlu_redux | 23.00 | 23.00 | 25.00 |
+| gsm8k | 20.50 | 20.50 | 25.00 |
+| humaneval | 7.32 | **25.00** | 25.00 |
+| equal-benchmark macro | 25.62 | 28.14 | 28.58 |
+| stratified macro | 26.00 | 29.54 | 30.01 |
+
+HumanEval rises **+17.68 pp** (`12/164` → `41/164`) and is no longer
+statistically below chance (p = 0.50 vs 25%). The macro remains at chance —
+**25.00% HumanEval is not a beat-chance claim**, and the equal-benchmark and
+stratified macros (`28.14` vs `28.58`; `29.54` vs `30.01`) remain below the
+random baseline because ARC-Challenge, MMLU-Redux and GSM8K also sit at or
+below chance. No gate threshold was changed.
+
+### Training supervision fix (wired into the daemon default mix)
+
+The default profile streamed prompt-only columns: `PleIAs/SYNTH` `query`
+(question, no answer) and `open-r1/OpenR1-Math-220k` `problem` (problem, no
+solution) — 40% of the mix carried no supervision. `stream_parquet.py` now
+accepts `+`-joined field specs, `hf_omni_catalog.stream_field` prefers the
+answer-bearing columns (`query+synthetic_reasoning+synthetic_answer`,
+`problem+solution+answer`), and the `wubu_daemon.sh` fallback loop_config uses
+the same fields.
+
+Matched pilot (copy of the same checkpoint; 64 steps, 65,536 tokens, batch 8,
+workers 2, lr 0.0008, seed 1234, same params/disk; per-domain BPC, never
+pooled):
+
+| domain | base | prompt-only fields | answer-bearing fields |
+|---|---:|---:|---:|
+| fineweb | 2.6124 | 2.6221 | 2.6314 |
+| synth | 2.8120 | 2.7281 | **2.3891** |
+| code | 2.5335 | 2.6829 | 2.7098 |
+| math | 3.1405 | 2.5793 | 2.6666 |
+| overall | 2.5628 | 2.5711 | 2.5889 |
+
+The answer-bearing stream is a supervision-correctness fix, not a claimed
+Pareto win at matched tokens: it improves `synth` and beats the base model on
+`math`, but `fineweb` and the pooled BPC are slightly worse than the prompt-only
+arm in this 64-step pilot. Efficiency: 1,201,224 params, 4.58 MiB weights,
+16.8 MB checkpoint on disk (with optimizer state), ~37.6 MiB peak RSS during
+eval, 1169 tok/s train (0.86 ms/token wall, 0.72 ms/token CPU) and 500 tok/s
+generation (2.0 ms/token). Host has no RAPL/perf interface, so energy per
+token is not measurable here.
+
+Gate **DB** (`tests/test_eval_scorecard_beat_chance.py`) pins both fixes:
+HumanEval choices are unique, stub-free, length-matched, and the default
+stream profile carries answer-bearing fields.
