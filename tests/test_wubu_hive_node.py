@@ -154,10 +154,18 @@ class HiveNodeTest(unittest.TestCase):
         self.assertTrue((self.hub / "peers" / "tester" / "wubu.wubu").is_file())
         self.assertLessEqual(manifest["bpc"], report["best"]["bpc"])
 
-    def test_mix_offsets_differ_per_node(self) -> None:
+    def test_mix_offsets_are_bounded_and_differentiated(self) -> None:
         off_a = hive.node_data_offset("hermes")
         off_b = hive.node_data_offset("grokbot")
         self.assertNotEqual(off_a, off_b)
+        self.assertEqual(hive.node_data_offset("hermes"), off_a)
+        # Offsets are a bounded hash slot, best-effort stream decorrelation --
+        # not a guaranteed disjoint shard.
+        self.assertGreaterEqual(off_a, 0)
+        self.assertGreaterEqual(off_b, 0)
+        self.assertLess(off_a, 256 * 500)
+        self.assertLess(off_b, 256 * 500)
+        self.assertEqual(hive.node_data_offset("hermes", slots=1, stride_rows=10), 0)
         mix_a = hive.default_mix_spec(off_a)
         mix_b = hive.default_mix_spec(off_b)
         self.assertTrue(mix_a and mix_a[0]["offset"] == off_a)
@@ -211,21 +219,101 @@ class HiveNodeTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
         self.assertTrue((self.workdir / "cycle_report.json").is_file())
 
-    def test_non_improvement_does_not_publish(self) -> None:
+    def test_same_shape_merge_wired_when_run_as_script(self) -> None:
+        """The production entrypoint must resolve tools.gpu_cluster from repo root."""
+        if not WUBU_BIN.is_file() or not (REPO_ROOT / "wubu_aether_outer").is_file():
+            self.skipTest("wubu_fast / wubu_aether_outer not built")
         _populate_hub(self.hub)
-        hub = hive.HiveHub("unused/local", local_dir=str(self.hub))
-        fetched = hive.fetch_peers(hub, self.workdir)
-        union, domains = hive.build_union_validation(fetched, self.workdir)
-        ckpt = fetched["hermes"]["checkpoints"][0]["path"]
-        score = hive.score_checkpoint(str(WUBU_BIN), ckpt, str(union), domains)
-        # min_bpc_delta larger than any achievable gain suppresses publish.
+        cmd = [
+            sys.executable, str(REPO_ROOT / "scripts" / "wubu_hive_node.py"),
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(self.workdir), "--no-train",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                              cwd=str(self.workdir))
+        self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+        report = json.loads((self.workdir / "cycle_report.json").read_text())
+        self.assertIn("bpc", report.get("merge", {}),
+                      "same-shape merge was silently skipped when run as a script")
+
+    def test_build_train_commands_doremi_weights_valid(self) -> None:
+        """--doremi-weights must produce a parsable streaming command."""
+        weights = self.workdir / "doremi.json"
+        weights.write_text(json.dumps({"HuggingFaceFW/fineweb-edu": 0.5}) + "\n")
+        mix = self.workdir / "mix.json"
+        mix.write_text(json.dumps(hive.default_mix_spec(0)) + "\n")
+        args = hive.build_arg_parser().parse_args([
+            "--node", "tester", "--doremi-weights", str(weights),
+        ])
+        stream_cmd, _ = hive.build_train_commands(
+            REPO_ROOT, "tester", "base.wubu", "out.wubu", mix,
+            self.workdir / "replay.txt", self.workdir / "offsets.json", args)
+        self.assertIn("--doremi-weights-file", stream_cmd)
+        self.assertNotIn("--update-doremi-weights", stream_cmd)
+        proc = subprocess.run(stream_cmd + ["--dry-run-mix", "4"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+
+    def test_merge_adoption_updates_best_report(self) -> None:
+        from unittest import mock
+
+        if not WUBU_BIN.is_file():
+            self.skipTest("wubu_fast not built")
+        _populate_hub(self.hub)
+        merged_path = self.workdir / "merged.wubu"
+
+        def fake_score(binary, ckpt, union, domains):
+            ckpt_str = str(ckpt)
+            if ckpt_str == str(merged_path):
+                bpc = 4.0
+            elif ckpt_str.endswith("hermes/wubu.wubu"):
+                bpc = 5.0
+            else:
+                bpc = 6.0
+            return {"bpc": bpc, "tokens": 64, "domains": {}, "shape": "shape-a",
+                    "tokens_seen": 64, "sha256": Path(ckpt_str).name,
+                    "checkpoint": ckpt_str}
+
+        def fake_merge(repo_root, best, peers, out_path):
+            shutil.copyfile(best["checkpoint"], out_path)
+            return {"kind": "outer"}
+
         args = hive.build_arg_parser().parse_args([
             "--node", "tester", "--local-dir", str(self.hub),
-            "--work-dir", str(self.workdir), "--no-train", "--no-publish",
+            "--work-dir", str(self.workdir), "--no-train", "--no-local-val",
         ])
-        self.assertTrue(args.no_publish)
-        self.assertIsNotNone(score["bpc"])
-        self.assertFalse((self.hub / "peers" / "tester").exists())
+        with mock.patch.object(hive, "score_checkpoint", side_effect=fake_score), \
+                mock.patch.object(hive, "try_merge_same_shape", side_effect=fake_merge):
+            rc = hive.run_cycle(args)
+        self.assertEqual(rc, 0)
+        report = json.loads((self.workdir / "cycle_report.json").read_text())
+        self.assertTrue(report["best"].get("merge_adopted"))
+        self.assertEqual(report["best"]["bpc"], 4.0)
+        self.assertEqual(report["best"]["checkpoint"], str(merged_path))
+        self.assertEqual(report["best"]["peer"], "merge:tester")
+
+    def test_non_improvement_does_not_publish(self) -> None:
+        if not WUBU_BIN.is_file():
+            self.skipTest("wubu_fast not built")
+        _populate_hub(self.hub)
+        text = self.workdir / "tiny.txt"
+        text.write_text(("the quick brown fox jumps over the lazy dog. wubu hive test. " * 16)
+                        + "\n")
+        cmd = [
+            sys.executable, str(REPO_ROOT / "scripts" / "wubu_hive_node.py"),
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(self.workdir), "--train-file", str(text),
+            "--steps", "2", "--batch", "2", "--workers", "1", "--seed", "5",
+            "--min-bpc-delta", "1000", "--no-merge",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+        report = json.loads((self.workdir / "cycle_report.json").read_text())
+        self.assertIsNotNone(report.get("candidate"))
+        self.assertFalse(report["improved"])
+        self.assertFalse(report["published"])
+        self.assertFalse((self.hub / "peers" / "tester" / "wubu.wubu").exists())
+        self.assertFalse((self.hub / "peers" / "tester" / "manifest.json").exists())
 
 
 if __name__ == "__main__":
