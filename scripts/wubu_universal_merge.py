@@ -302,6 +302,24 @@ def _container_geometry(container: dict[str, Any]) -> dict[str, int]:
     return out
 
 
+def _strict_nonnegative_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _stage_merge_output(tmp_out: Path, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staged = out.with_name(f".{out.name}.{os.getpid()}.staged")
+    try:
+        shutil.copyfile(tmp_out, staged)
+        os.replace(staged, out)
+    except OSError:
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _encode_checkpoint(
     base_container: dict[str, Any],
     tensor_payloads: list[tuple[str, int, bytes]],
@@ -432,14 +450,20 @@ def resample_checkpoint(
         src = delta_arrays[name]
         src_shape = infer_tensor_shape(name, delta_geo, len(src))
         dst_shape = infer_tensor_shape(name, base_geo, base_nel)
-        if src_shape is not None and dst_shape is not None and src_shape != dst_shape:
-            mapped = _resample_2d(src, src_shape, dst_shape)
-            resampled_tensors += 1
-        elif len(src) == base_nel:
-            mapped = array.array("f", src)
-        else:
+        if src_shape is None or dst_shape is None:
             raise UniversalMergeError(
                 f"tensor {name}: cannot infer per-axis shape for width mapping")
+        if src_shape != dst_shape:
+            mapped = _resample_2d(src, src_shape, dst_shape)
+            resampled_tensors += 1
+        else:
+            if len(src) != base_nel:
+                raise UniversalMergeError(
+                    f"tensor {name}: element count differs despite equal shape")
+            mapped = array.array("f", src)
+        if len(mapped) != base_nel:
+            raise UniversalMergeError(
+                f"tensor {name}: resampled element count mismatch")
         if sys.byteorder != "little":
             mapped.byteswap()
         payloads.append((name, base_nel, mapped.tobytes()))
@@ -506,26 +530,22 @@ def shape_mapping_reasons(
         if key in base_geo or key in delta_geo:
             if base_geo.get(key) != delta_geo.get(key):
                 reasons.append(f"locked_geometry_mismatch:{key}")
-    base_elems = {t.get("name"): int(t.get("n_elems") or 0)
-                  for t in base_summary.get("tensors") or []}
+    delta_elems = {t.get("name"): int(t.get("n_elems") or 0)
+                   for t in delta_summary.get("tensors") or []}
     for tensor in base_summary.get("tensors") or []:
-        if int(tensor.get("n_elems") or 0) <= 0:
-            reasons.append(f"empty_base_tensor:{tensor.get('name')}")
+        name = str(tensor.get("name"))
+        base_nel = int(tensor.get("n_elems") or 0)
+        delta_nel = delta_elems.get(tensor.get("name"), 0)
+        if base_nel <= 0:
+            reasons.append(f"empty_base_tensor:{name}")
             break
         if delta_nel <= 0:
             reasons.append(f"empty_delta_tensor:{name}")
             break
-    for tensor in delta_summary.get("tensors") or []:
-        name = str(tensor.get("name"))
-        delta_nel = int(tensor.get("n_elems") or 0)
-        base_nel = base_elems.get(tensor.get("name"), 0)
-        if delta_nel == base_nel:
-            continue
-        if infer_tensor_shape(name, base_geo, base_nel) is None:
-            reasons.append(f"unmapped_base_tensor:{name}")
-            break
-        if infer_tensor_shape(name, delta_geo, delta_nel) is None:
-            reasons.append(f"unmapped_delta_tensor:{name}")
+        base_shape = infer_tensor_shape(name, base_geo, base_nel)
+        delta_shape = infer_tensor_shape(name, delta_geo, delta_nel)
+        if base_shape is None or delta_shape is None:
+            reasons.append(f"tensor_axis_ambiguous:{name}")
             break
     return reasons
 

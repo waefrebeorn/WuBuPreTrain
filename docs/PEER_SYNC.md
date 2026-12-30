@@ -38,15 +38,13 @@ just because its tensors have a different size:
 
 - Identical geometry is passed straight to `wubu_aether_outer`.
 - A width-only mismatch is positively established from complete geometry
-  metadata (every locked field present and equal). It is mapped onto the base
-  tensor layout by deterministic axis-aware resampling of each tensor, so row
-  and embedding-axis boundaries are preserved; ambiguous tensor orientations
-  reject instead of flattening across axes. The resampled checkpoint is
-  re-sealed with the base config fingerprint and handed to the outer optimizer.
-- A width-only mismatch is mapped onto the base tensor layout by per-axis
-  (row/column-aware) bilinear resampling of every tensor, re-sealed with the
-  base config fingerprint, and handed to the outer optimizer. Flattened
-  resampling is never used for 2-D matrices, so embedding rows stay aligned.
+  metadata (every locked field present and equal). Every tensor's inferred
+  per-axis shape is compared unconditionally, including equal-element axis
+  transpositions, then mapped by deterministic separable bilinear resampling
+  so row and embedding-axis boundaries are preserved. Unknown tensor
+  orientations reject instead of raw-copying across axes. The resampled
+  checkpoint is re-sealed with the base config fingerprint and handed to the
+  outer optimizer.
 - Invalid checkpoints (NaN/Inf, checksum or error flags) fail closed before
   evaluation or merge classification instead of being treated as shape-only.
 - Structural mismatches (tensor names/layer count, vocabulary, context length,
@@ -76,21 +74,20 @@ interchangeable.
 ## Tests
 
 ```sh
-make -j2 wubu_fast wubu_aether_outer
+make -j2 wubu_fast
 python3 tools/gpu_cluster/tests/test_peer_sync.py ./wubu_fast
+make -j2 wubu_aether_outer
 python3 tools/gpu_cluster/tests/test_universal_merge.py ./wubu_fast ./wubu_aether_outer
 ```
 
 Both suites are wired into `make eval-sync-cluster` and Gate DC in
-`scripts/wubu_regression_eval.sh`; a Gate DC wiring test fails if either
-invocation is removed.
+`scripts/wubu_regression_eval.sh`; Gate FB runs them together and asserts
+`0 failed`. `test_peer_sync.py` requires only `wubu_fast` because its same-shape
+merge case uses a stub outer binary. `test_universal_merge.py` requires both
+`wubu_fast` and `wubu_aether_outer`.
 
 The tests build real tiny `.wubu` checkpoints, exercise same-shape and
 width-mismatched merges, assert per-axis row/column resampling on embedding and
-FFN matrices, reject NaN peers before evaluation, assert structural mismatches
-are rejected, and verify that wrapper rejection leaves no output behind.
-width-mismatched merges, assert structural mismatches are rejected, and verify
-that wrapper rejection leaves no output behind. Both require `wubu_fast` and
-`wubu_aether_outer` to be built first; Gate `FB` in
-`scripts/wubu_regression_eval.sh` runs them together and asserts `0 failed`
-(measured 76 + 36 passing cases).
+FFN matrices, cover equal-element width transpositions, reject NaN peers before
+evaluation, assert structural mismatches are rejected, and verify that wrapper
+rejection leaves no output behind.
