@@ -54,7 +54,9 @@ tests) is the shared state.
 
 - `--local-dir DIR` (or `WUBU_HIVE_LOCAL_DIR`): use a local directory in place
   of Hugging Face. Nothing is uploaded. This is how the tests run.
-- Otherwise the repo comes from `--repo` (default `WaefreBeorn/WuBu-v0.01`).
+- Otherwise the repo comes from `--repo`, then `WUBU_HF_REPO`, then the
+  single-line config data file `config/hive_hub_repo` (kept out of code so
+  timeless gates stay clean).
 - `huggingface_hub` is used for listing/downloading/uploading when installed.
 - Without `huggingface_hub`, the script speaks the Hub API directly with
   stdlib `urllib`: files under 1 MiB use the base64 NDJSON commit endpoint;

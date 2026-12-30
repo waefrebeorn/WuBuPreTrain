@@ -44,7 +44,7 @@ bash scripts/wubu_hive_node.sh --node NAME [--repo WaefreBeorn/WuBu-v0.01] [--on
 # Peer discovery now lists HF `peers/` recursively (paginated): nested peer manifests are found instead of reported as `peers=0`.
 ```
 
-Verified offline on CPU. `launch --live` now runs the real AetherHub
+Verified offline on CPU. `scripts/wubu_hive_node.sh` resolves its hub repo from `--repo`, `WUBU_HF_REPO`, or `config/hive_hub_repo`. `launch --live` now runs the real AetherHub
 notebook-gateway executor (allocate → upload bundle+resume → bootstrap →
 poll → fetch checkpoint → release) and fails closed with no working executor.
 The USA-only `kaggle_dual_t4`/`colab_t4` pools now have real executors in `tools/gpu_full_send/us_gpu_executor.py`, and `1 account(s)` counts as authenticated. Colab transfers share one `/content/wubu-full-send` root (parent dirs created first), Kaggle release reports leaked datasets, and plan auth delegates to `KaggleCLI.available()`.
