@@ -51,6 +51,7 @@
 #define RESUME_RECORD_BYTES       360u
 #define RESUME_RECORD_BODY_BYTES  296u
 #define RESUME_FLAG_SEALED        1u
+#define RESUME_FLAG_KEYED         2u
 
 static const char resume_record_tag[] = "wubu.os.resume.record";
 static const char resume_manifest_tag[] = "wubu.os.resume.manifest";
@@ -183,6 +184,80 @@ int wubu_os_resume_sha256(const void *data, size_t len,
     return WUBU_OS_RESUME_OK;
 }
 
+/* RFC 2104 HMAC-SHA256 over a streaming payload. */
+typedef struct {
+    ResumeSha256 inner;
+    ResumeSha256 outer;
+} ResumeHmac;
+
+static void resume_hmac_init(ResumeHmac *hm, const uint8_t *key, size_t key_len)
+{
+    uint8_t block[64];
+    memset(block, 0, sizeof(block));
+    if (key && key_len > sizeof(block)) {
+        (void)wubu_os_resume_sha256(key, key_len, block);
+    } else if (key && key_len > 0u) {
+        memcpy(block, key, key_len);
+    }
+    uint8_t ipad[64];
+    for (size_t i = 0; i < sizeof(block); i++) {
+        ipad[i] = (uint8_t)(block[i] ^ 0x36u);
+        block[i] = (uint8_t)(block[i] ^ 0x5cu);
+    }
+    resume_sha256_init(&hm->inner);
+    resume_sha256_update(&hm->inner, ipad, sizeof(ipad));
+    resume_sha256_init(&hm->outer);
+    resume_sha256_update(&hm->outer, block, sizeof(block));
+}
+
+static void resume_hmac_update(ResumeHmac *hm, const void *data, size_t len)
+{
+    resume_sha256_update(&hm->inner, data, len);
+}
+
+static void resume_hmac_final(ResumeHmac *hm,
+                              uint8_t out[WUBU_OS_RESUME_SHA256_BYTES])
+{
+    uint8_t inner[WUBU_OS_RESUME_SHA256_BYTES];
+    resume_sha256_final(&hm->inner, inner);
+    resume_sha256_update(&hm->outer, inner, sizeof(inner));
+    resume_sha256_final(&hm->outer, out);
+}
+
+/*
+ * Manifest digest over header[0..344) || records.  Keyed checkpoints use
+ * HMAC-SHA256 so a whole-file rewrite cannot be re-sealed without the key;
+ * keyless checkpoints keep the plain SHA-256 digest.
+ */
+static void resume_manifest_digest(const uint8_t *buf, size_t total,
+                                   bool keyed, const uint8_t *key,
+                                   size_t key_len,
+                                   uint8_t out[WUBU_OS_RESUME_SHA256_BYTES])
+{
+    size_t tag_len = sizeof(resume_manifest_tag) - 1u;
+    size_t tail_len = (total > RESUME_HEADER_BYTES)
+                          ? (total - RESUME_HEADER_BYTES) : 0u;
+    if (keyed) {
+        ResumeHmac hm;
+        resume_hmac_init(&hm, key, key_len);
+        resume_hmac_update(&hm, resume_manifest_tag, tag_len);
+        resume_hmac_update(&hm, buf, RESUME_HEADER_HASHED);
+        if (tail_len > 0u) {
+            resume_hmac_update(&hm, buf + RESUME_HEADER_BYTES, tail_len);
+        }
+        resume_hmac_final(&hm, out);
+        return;
+    }
+    ResumeSha256 ctx;
+    resume_sha256_init(&ctx);
+    resume_sha256_update(&ctx, resume_manifest_tag, tag_len);
+    resume_sha256_update(&ctx, buf, RESUME_HEADER_HASHED);
+    if (tail_len > 0u) {
+        resume_sha256_update(&ctx, buf + RESUME_HEADER_BYTES, tail_len);
+    }
+    resume_sha256_final(&ctx, out);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Little-endian encoding                                                    */
 /* ------------------------------------------------------------------------- */
@@ -297,8 +372,12 @@ int wubu_os_resume_validate_config(const WuBuOSResumeConfig *cfg)
     if (strlen(cfg->owner) >= WUBU_OS_RESUME_OWNER_MAX) return WUBU_OS_RESUME_EINVAL;
     if (strlen(cfg->task_id) >= WUBU_OS_RESUME_TASK_MAX) return WUBU_OS_RESUME_EINVAL;
     if (cfg->min_step > cfg->max_step) return WUBU_OS_RESUME_EBOUND;
+    if (cfg->min_head_step > cfg->max_step) return WUBU_OS_RESUME_EBOUND;
     if (cfg->max_records == 0u) return WUBU_OS_RESUME_EINVAL;
     if (cfg->pin_head && !cfg->expected_head_hash) return WUBU_OS_RESUME_EINVAL;
+    if ((cfg->auth_key == NULL) != (cfg->auth_key_len == 0u)) {
+        return WUBU_OS_RESUME_EINVAL;
+    }
     return WUBU_OS_RESUME_OK;
 }
 
@@ -320,6 +399,8 @@ static int resume_log_from_config(WuBuOSResumeLog *log,
         memcpy(log->expected_head_hash, cfg->expected_head_hash,
                WUBU_OS_RESUME_SHA256_BYTES);
     }
+    log->auth_key = cfg->auth_key;
+    log->auth_key_len = cfg->auth_key_len;
     log->sync_on_write = cfg->sync_on_write;
     log->records = (WuBuOSProvenanceRecord *)calloc(
         (size_t)cfg->max_records, sizeof(WuBuOSProvenanceRecord));
@@ -492,8 +573,10 @@ static int resume_encode_checkpoint(const WuBuOSResumeLog *log,
     if (!buf) return WUBU_OS_RESUME_ENOMEM;
 
     memcpy(buf + 0, WUBU_OS_RESUME_MAGIC, 8u);
+    bool keyed = log->auth_key != NULL && log->auth_key_len > 0u;
+    uint32_t flags = RESUME_FLAG_SEALED | (keyed ? RESUME_FLAG_KEYED : 0u);
     resume_put_u32(buf + 8, RESUME_HEADER_BYTES);
-    resume_put_u32(buf + 12, RESUME_FLAG_SEALED);
+    resume_put_u32(buf + 12, flags);
     resume_put_u32(buf + 16, (uint32_t)strlen(log->owner));
     resume_put_u32(buf + 20, (uint32_t)strlen(log->task_id));
     resume_put_u64(buf + 24, log->step);
@@ -515,16 +598,8 @@ static int resume_encode_checkpoint(const WuBuOSResumeLog *log,
                              buf + RESUME_HEADER_BYTES + i * RESUME_RECORD_BYTES);
     }
 
-    ResumeSha256 ctx;
-    resume_sha256_init(&ctx);
-    resume_sha256_update(&ctx, resume_manifest_tag,
-                         sizeof(resume_manifest_tag) - 1u);
-    resume_sha256_update(&ctx, buf, RESUME_HEADER_HASHED);
-    if (total > RESUME_HEADER_BYTES) {
-        resume_sha256_update(&ctx, buf + RESUME_HEADER_BYTES,
-                             total - RESUME_HEADER_BYTES);
-    }
-    resume_sha256_final(&ctx, buf + RESUME_HEADER_HASHED);
+    resume_manifest_digest(buf, total, keyed, log->auth_key, log->auth_key_len,
+                           buf + RESUME_HEADER_HASHED);
 
     *out_buf = buf;
     *out_len = total;
@@ -640,7 +715,15 @@ static int resume_read_verified(const WuBuOSResumeConfig *cfg,
         return WUBU_OS_RESUME_EFORMAT;
     }
     uint32_t flags = resume_get_u32(buf + 12);
-    if ((flags & ~RESUME_FLAG_SEALED) != 0u) {
+    if ((flags & ~(RESUME_FLAG_SEALED | RESUME_FLAG_KEYED)) != 0u) {
+        free(buf);
+        return WUBU_OS_RESUME_EFORMAT;
+    }
+    bool file_keyed = (flags & RESUME_FLAG_KEYED) != 0u;
+    bool cfg_keyed = cfg->auth_key != NULL && cfg->auth_key_len > 0u;
+    if (file_keyed != cfg_keyed) {
+        /* A keyed checkpoint cannot be verified without its key, and a keyed
+         * verifier refuses an unkeyed checkpoint (downgrade). */
         free(buf);
         return WUBU_OS_RESUME_EFORMAT;
     }
@@ -679,16 +762,8 @@ static int resume_read_verified(const WuBuOSResumeConfig *cfg,
     }
 
     uint8_t manifest[WUBU_OS_RESUME_SHA256_BYTES];
-    ResumeSha256 ctx;
-    resume_sha256_init(&ctx);
-    resume_sha256_update(&ctx, resume_manifest_tag,
-                         sizeof(resume_manifest_tag) - 1u);
-    resume_sha256_update(&ctx, buf, RESUME_HEADER_HASHED);
-    if (size > RESUME_HEADER_BYTES) {
-        resume_sha256_update(&ctx, buf + RESUME_HEADER_BYTES,
-                             size - RESUME_HEADER_BYTES);
-    }
-    resume_sha256_final(&ctx, manifest);
+    resume_manifest_digest(buf, size, file_keyed, cfg->auth_key,
+                           cfg->auth_key_len, manifest);
     if (memcmp(manifest, buf + RESUME_HEADER_HASHED,
                WUBU_OS_RESUME_SHA256_BYTES) != 0) {
         free(buf);
@@ -718,6 +793,10 @@ static int resume_read_verified(const WuBuOSResumeConfig *cfg,
         return WUBU_OS_RESUME_ETASK;
     }
     if (step < cfg->min_step || step > cfg->max_step) {
+        free(buf);
+        return WUBU_OS_RESUME_EBOUND;
+    }
+    if (step < cfg->min_head_step) {
         free(buf);
         return WUBU_OS_RESUME_EBOUND;
     }
@@ -808,6 +887,7 @@ static int resume_read_verified(const WuBuOSResumeConfig *cfg,
         info->max_step = writer_max_step;
         info->max_records = writer_max_records;
         info->sealed = (flags & RESUME_FLAG_SEALED) != 0u;
+        info->keyed = file_keyed;
         memcpy(info->owner, owner, sizeof(owner));
         memcpy(info->task_id, task_id, sizeof(task_id));
         memcpy(info->chain_head, running, WUBU_OS_RESUME_SHA256_BYTES);

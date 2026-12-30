@@ -7,6 +7,8 @@ WUBU_OS_RESUME_GATE_JSON report and fails loudly on any numeric violation:
   * forged_resume_accept_count == 0
   * torn_resume_accept_count == 0
   * cross_task_resume_accept_count == 0
+  * whole_file_rewrite_accept_count == 0
+  * rollback_accept_count == 0
   * replay_mismatch_count == 0
   * contract_cases_passed_pct == 100.0 (all contract cases)
   * no sanitizer marker in the output; counters are finite and present
@@ -43,11 +45,15 @@ REQUIRED_METRICS = (
     "forged_resume_accept_count",
     "torn_resume_accept_count",
     "cross_task_resume_accept_count",
+    "whole_file_rewrite_accept_count",
+    "rollback_accept_count",
     "replay_mismatch_count",
     "valid_resume_accept_count",
     "forged_probes",
     "torn_probes",
     "cross_task_probes",
+    "whole_file_rewrite_probes",
+    "rollback_probes",
     "checkpoint_bytes",
     "records_checked",
     "verify_elapsed_us",
@@ -102,11 +108,15 @@ def validate_report(report: dict, expected_cases_min: int) -> list[str]:
         "forged_resume_accept_count",
         "torn_resume_accept_count",
         "cross_task_resume_accept_count",
+        "whole_file_rewrite_accept_count",
+        "rollback_accept_count",
         "replay_mismatch_count",
         "valid_resume_accept_count",
         "forged_probes",
         "torn_probes",
         "cross_task_probes",
+        "whole_file_rewrite_probes",
+        "rollback_probes",
         "checkpoint_bytes",
         "records_checked",
     ):
@@ -139,6 +149,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--max-forged-accept", type=int, default=0)
     parser.add_argument("--max-torn-accept", type=int, default=0)
     parser.add_argument("--max-cross-task-accept", type=int, default=0)
+    parser.add_argument("--max-whole-file-rewrite-accept", type=int, default=0)
+    parser.add_argument("--max-rollback-accept", type=int, default=0)
     parser.add_argument("--max-replay-mismatch", type=int, default=0)
     parser.add_argument("--min-contract-pass-pct", type=float, default=100.0)
     args = parser.parse_args(argv)
@@ -167,6 +179,16 @@ def main(argv: list[str]) -> int:
             "cross_task_resume_accept_count %s > %d"
             % (report["cross_task_resume_accept_count"], args.max_cross_task_accept)
         )
+    if report.get("whole_file_rewrite_accept_count", 1) > args.max_whole_file_rewrite_accept:
+        problems.append(
+            "whole_file_rewrite_accept_count %s > %d"
+            % (report["whole_file_rewrite_accept_count"], args.max_whole_file_rewrite_accept)
+        )
+    if report.get("rollback_accept_count", 1) > args.max_rollback_accept:
+        problems.append(
+            "rollback_accept_count %s > %d"
+            % (report["rollback_accept_count"], args.max_rollback_accept)
+        )
     if report.get("replay_mismatch_count", 1) > args.max_replay_mismatch:
         problems.append(
             "replay_mismatch_count %s > %d"
@@ -191,6 +213,8 @@ def main(argv: list[str]) -> int:
             "max_forged_accept": args.max_forged_accept,
             "max_torn_accept": args.max_torn_accept,
             "max_cross_task_accept": args.max_cross_task_accept,
+            "max_whole_file_rewrite_accept": args.max_whole_file_rewrite_accept,
+            "max_rollback_accept": args.max_rollback_accept,
             "max_replay_mismatch": args.max_replay_mismatch,
             "min_contract_pass_pct": args.min_contract_pass_pct,
         },
@@ -209,7 +233,8 @@ def main(argv: list[str]) -> int:
         return 1
     print(
         "gate: resume/provenance OK (contract %d/%d = %.1f%%, forged=%d torn=%d "
-        "cross_task=%d replay_mismatch=%d records=%d bytes=%d)"
+        "cross_task=%d rewrite=%d rollback=%d replay_mismatch=%d records=%d "
+        "bytes=%d)"
         % (
             report["contract_cases_passed"],
             report["contract_cases"],
@@ -217,6 +242,8 @@ def main(argv: list[str]) -> int:
             report["forged_resume_accept_count"],
             report["torn_resume_accept_count"],
             report["cross_task_resume_accept_count"],
+            report["whole_file_rewrite_accept_count"],
+            report["rollback_accept_count"],
             report["replay_mismatch_count"],
             report["records_checked"],
             report["checkpoint_bytes"],
