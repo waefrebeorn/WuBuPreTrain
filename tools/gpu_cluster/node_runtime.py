@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
+import signal
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -417,6 +419,29 @@ class NodeRuntime:
         }
 
 
+def make_trainer_save_callback(
+    pid_file: str | os.PathLike[str],
+) -> Callable[[], dict[str, Any]]:
+    """Return a save callback that asks the training process to drain and save.
+
+    ``remote_bootstrap.sh`` traps SIGTERM and lets ``wubu_fast`` finish its
+    current step and atomically write the checkpoint before exiting.
+    """
+    path = Path(pid_file)
+
+    def _save() -> dict[str, Any]:
+        pid = int(path.read_text(encoding="utf-8").strip())
+        os.kill(pid, signal.SIGTERM)
+        return {
+            "saved": True,
+            "pid": pid,
+            "channel": "sigterm",
+            "at": time.time(),
+        }
+
+    return _save
+
+
 def run_forever(
     runtime: NodeRuntime,
     *,
@@ -424,6 +449,8 @@ def run_forever(
     deadline_epoch: float = 0.0,
     max_iterations: int | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    save: Callable[[], Any] | None = None,
+    checkpoint_cost_sec: float = 5.0,
 ) -> int:
     """Heartbeat/election/merge loop; exits at the session deadline."""
     iterations = 0
@@ -431,7 +458,12 @@ def run_forever(
         now = runtime.clock.now()
         if deadline_epoch > 0.0 and now >= deadline_epoch:
             return 0
-        runtime.run_once(now=now, deadline=deadline_epoch or None)
+        runtime.run_once(
+            now=now,
+            deadline=deadline_epoch or None,
+            checkpoint_cost_sec=checkpoint_cost_sec,
+            save=save,
+        )
         iterations += 1
         if max_iterations is not None and iterations >= max_iterations:
             return 0
@@ -447,10 +479,16 @@ def _cmd_run(args: Any) -> int:
         transport,
         clock=SystemClock(),
     )
+    save = (
+        make_trainer_save_callback(args.train_pid_file)
+        if args.train_pid_file
+        else None
+    )
     return run_forever(
         runtime,
         interval_sec=args.interval_sec,
         deadline_epoch=args.deadline_epoch,
+        save=save,
     )
 
 
@@ -466,6 +504,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--shard", default="")
     run.add_argument("--deadline-epoch", type=float, default=0.0)
     run.add_argument("--interval-sec", type=float, default=15.0)
+    run.add_argument(
+        "--train-pid-file",
+        default="",
+        help="PID file of the local trainer; used for pre-deadline saves",
+    )
     run.set_defaults(func=_cmd_run)
     args = parser.parse_args(argv)
     return int(args.func(args))

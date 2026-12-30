@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -83,7 +83,7 @@ COLAB_REMOTE = f"{COLAB_PROXY_ROOT}/{COLAB_REMOTE_RELATIVE}"
 COLAB_BUNDLE_REMOTE = "run/wubu_src_bundle.tar.gz"
 COLAB_RESUME_REMOTE = "checkpoints/resume.wubu"
 COLAB_RESULT_REMOTE = "run/bootstrap_result.json"
-COLAB_SITREP_REMOTE = "checkpoints/sitrep.json"
+COLAB_SITREP_REMOTE = "run/sitrep.json"
 COLAB_CHECKPOINT_REMOTE = "checkpoints/wubu_remote.wubu"
 COLAB_HELPER_NAME = "us_colab_session.py"
 
@@ -396,11 +396,13 @@ class KaggleBackend:
         resume_remote: str,
         save_remote: str,
         run_timeout_sec: float,
+        env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         source = _kaggle_kernel_source(
             argv=list(bootstrap_argv),
             resume_path=resume_remote,
             save_path=save_remote,
+            env=env,
         )
         with tempfile.TemporaryDirectory(prefix="wubu_kaggle_kernel_") as tmp:
             folder = Path(tmp)
@@ -508,7 +510,13 @@ class KaggleBackend:
         return results
 
 
-def _kaggle_kernel_source(*, argv: Sequence[str], resume_path: str, save_path: str) -> str:
+def _kaggle_kernel_source(
+    *,
+    argv: Sequence[str],
+    resume_path: str,
+    save_path: str,
+    env: Mapping[str, str] | None = None,
+) -> str:
     """Build the standalone Kaggle kernel script that runs the bootstrap."""
 
     full_argv = gateway_mod._strip_flag(list(argv), "--resume")
@@ -516,6 +524,9 @@ def _kaggle_kernel_source(*, argv: Sequence[str], resume_path: str, save_path: s
     if resume_path:
         full_argv.extend(["--resume", resume_path])
     full_argv.extend(["--save", save_path])
+    extra_env = "\n".join(
+        f"env[{key!r}] = {value!r}" for key, value in sorted((env or {}).items())
+    )
     template = _KAGGLE_KERNEL_TEMPLATE
     return (
         template.replace("__WUBU_ARGV__", repr(full_argv))
@@ -523,6 +534,7 @@ def _kaggle_kernel_source(*, argv: Sequence[str], resume_path: str, save_path: s
         .replace("__WUBU_RESUME_NAME__", repr(KAGGLE_RESUME_NAME))
         .replace("__WUBU_SAVE_PATH__", repr(save_path))
         .replace("__WUBU_RESULT_NAME__", repr(KAGGLE_RESULT_NAME))
+        .replace("__WUBU_EXTRA_ENV__", extra_env)
     )
 
 
@@ -557,6 +569,7 @@ argv = list(__WUBU_ARGV__)
 env = os.environ.copy()
 env["WUBU_LOG_DIR"] = str(RUN)
 env["WUBU_BUNDLE_ROOT"] = str(src)
+__WUBU_EXTRA_ENV__
 proc = subprocess.run(argv, cwd=str(src), env=env)
 checkpoint = pathlib.Path(__WUBU_SAVE_PATH__)
 size = checkpoint.stat().st_size if checkpoint.is_file() else 0
@@ -1381,13 +1394,21 @@ def _colab_extract_code(remote: str) -> str:
 
 
 def _colab_start_code(
-    *, remote: str, argv: Sequence[str], save_path: str, resume_path: str
+    *,
+    remote: str,
+    argv: Sequence[str],
+    save_path: str,
+    resume_path: str,
+    env: Mapping[str, str] | None = None,
 ) -> str:
     full_argv = gateway_mod._strip_flag(list(argv), "--resume")
     full_argv = gateway_mod._strip_flag(full_argv, "--save")
     if resume_path:
         full_argv.extend(["--resume", resume_path])
     full_argv.extend(["--save", save_path])
+    extra_env = "".join(
+        f"env[{key!r}]={value!r}\n" for key, value in sorted((env or {}).items())
+    )
     return (
         "import json,os,pathlib,subprocess\n"
         f"root=pathlib.Path({remote!r})\n"
@@ -1398,6 +1419,7 @@ def _colab_start_code(
         "env=os.environ.copy()\n"
         "env['WUBU_LOG_DIR']=str(log_dir)\n"
         "env['WUBU_BUNDLE_ROOT']=str(root/'src')\n"
+        f"{extra_env}"
         "p=subprocess.Popen(argv,cwd=str(root/'src'),stdout=log,stderr=log,"
         "stdin=subprocess.DEVNULL,start_new_session=True,env=env)\n"
         "(log_dir/'bootstrap.pid').write_text(str(p.pid))\n"

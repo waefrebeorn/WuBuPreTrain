@@ -245,7 +245,7 @@ class FakeColabBackend:
             ).encode("utf-8")
             if self.bootstrap_returncode == 0:
                 self.files[f"{root}/checkpoints/wubu_remote.wubu"] = CHECKPOINT_BYTES
-                self.files[f"{root}/checkpoints/sitrep.json"] = json.dumps(
+                self.files[f"{root}/run/sitrep.json"] = json.dumps(
                     SITREP_PAYLOAD
                 ).encode("utf-8")
             return {"started": True, "pid": 4242}
@@ -539,7 +539,7 @@ class ColabExecutorTests(_USExecutorTestCase):
                 f"{root}/checkpoints/resume.wubu",
                 f"{root}/run/bootstrap_result.json",
                 f"{root}/checkpoints/wubu_remote.wubu",
-                f"{root}/checkpoints/sitrep.json",
+                f"{root}/run/sitrep.json",
             },
         )
 

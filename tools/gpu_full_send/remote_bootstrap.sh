@@ -294,7 +294,8 @@ if [ -n "$CLUSTER_TRANSPORT" ] && [ -n "$CLUSTER_NODE_ID" ]; then
     --node-id "$CLUSTER_NODE_ID" \
     --provider "${WUBU_PROVIDER_KEY:-}" \
     --shard "${CLUSTER_SHARD:-$WUBU_SHARD_ID}" \
-    --deadline-epoch "${DEADLINE:-0}" >>"$TRAIN_LOG" 2>&1 &
+    --deadline-epoch "${DEADLINE:-0}" \
+    --train-pid-file "$LOG_DIR/train.pid" >>"$TRAIN_LOG" 2>&1 &
   CLUSTER_PID="$!"
 fi
 
@@ -313,6 +314,7 @@ while [ "$ATTEMPT" -lt "$STREAM_RETRIES" ] 2>/dev/null || [ "$ATTEMPT" -eq 0 ]; 
           --gpu-backend "$BACKEND" \
           ${MAX_SECONDS_ARGS[@]+"${MAX_SECONDS_ARGS[@]}"} >>"$TRAIN_LOG" 2>&1 ) &
   TRAIN_PID="$!"
+  printf '%s\n' "$TRAIN_PID" >"$LOG_DIR/train.pid"
 
   # Stop-file watcher: when the supervisor writes STOP, ask the trainer to
   # drain and save immediately instead of waiting for the session deadline.
@@ -395,63 +397,12 @@ if [ "$TRAIN_RC" -eq 0 ] && [ "$BACKEND" != "cpu" ]; then
   fi
 fi
 
-python3 - "$SAVE" "$BACKEND" "$CPU_FEATURES" "$STEPS" "$STAGE" "$TRAIN_RC" "$ATTEMPT" \
-  "$TRAIN_LOG" "$GPU_UTIL" "$CHECKPOINT_SHA" "$CLUSTER_SHARD" "$SEED" "$GPU_REQUESTED" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
-import json, os, re, sys, time
-save, backend, cpu_features, steps, stage = sys.argv[1:6]
-train_rc, attempts = int(sys.argv[6]), int(sys.argv[7])
-train_log, gpu_util, checkpoint_sha, shard, seed, requested_backend = sys.argv[8:14]
-try:
-    size = os.path.getsize(save)
-except OSError:
-    size = 0
-step = 0
-tokens = 0
-tps = 0.0
-try:
-    with open(train_log, "r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            match = re.search(r"\[WuBu\] Done! steps=(\d+) tokens=(\d+) time=[0-9.]+s \(([0-9.]+) tok/s\)", line)
-            if match:
-                step, tokens, tps = int(match.group(1)), int(match.group(2)), float(match.group(3))
-except OSError:
-    pass
-sitrep = {
-    "schema": "wubu.gpu_full_send.sitrep",
-    "step": step,
-    "tokens_seen": tokens,
-    "tokens_per_second": tps,
-    "gpu_utilization": float(gpu_util or 0.0),
-    "optimizer_state": True,
-    "rng_state": int(seed),
-    "data_offsets": {shard or "shard-0": tokens},
-    "checkpoint_sha256": checkpoint_sha,
-    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-}
-try:
-    with open(os.path.join(os.path.dirname(train_log), "sitrep.json"), "w", encoding="utf-8") as handle:
-        json.dump(sitrep, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-except OSError:
-    pass
-print(json.dumps({
-    "schema": "wubu.gpu_full_send.bootstrap_result",
-    "checkpoint": save,
-    "checkpoint_bytes": size,
-    "checkpoint_sha256": checkpoint_sha,
-    "backend": backend,
-    "requested_backend": requested_backend,
-    "cpu_features": cpu_features,
-    "steps": int(steps),
-    "stage": stage,
-    "returncode": train_rc,
-    "attempts": attempts,
-    "step": step,
-    "tokens_seen": tokens,
-    "tokens_per_second": tps,
-    "gpu_utilization": float(gpu_util or 0.0),
-    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-}, indent=2, sort_keys=True))
-PYEOF
+python3 tools/gpu_full_send/write_sitrep.py \
+  --save "$SAVE" --train-log "$TRAIN_LOG" --backend "$BACKEND" \
+  --requested-backend "$GPU_REQUESTED" --cpu-features "$CPU_FEATURES" \
+  --steps "$STEPS" --stage "$STAGE" --train-rc "$TRAIN_RC" \
+  --attempts "$ATTEMPT" --gpu-util "$GPU_UTIL" --checkpoint-sha "$CHECKPOINT_SHA" \
+  --shard "${CLUSTER_SHARD:-shard-0}" --seed "$SEED" \
+  >"$LOG_DIR/bootstrap_result.json"
 echo "[bootstrap] done; checkpoint=$SAVE log=$TRAIN_LOG"
 exit "$TRAIN_RC"
