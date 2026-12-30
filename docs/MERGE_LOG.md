@@ -42,3 +42,5 @@
 - 2026-12-30: folded into main: swarm-l126-audit-N-1798624452.
 
 - 2026-12-30: folded into main: swarm-l125-hive-node.
+
+- 2026-12-30: folded into main: swarm-l127-port-db524e6f.
