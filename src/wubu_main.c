@@ -7331,6 +7331,14 @@ int main(int argc, char **argv)
                 }
             }
             apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+            if (ctx_len_cli > 0) {
+                uint32_t old_ctx = m.cfg.ctx_len;
+                m.cfg.ctx_len = (uint32_t)ctx_len_cli;
+                if (m.cfg.attn_window == 0u || m.cfg.attn_window == old_ctx) {
+                    m.cfg.attn_window = m.cfg.ctx_len;
+                }
+            }
+            if (max_ctx_cli > 0u) m.cfg.max_ctx = max_ctx_cli;
             if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
             if (mup_base_width) m.cfg.mup_base_width = mup_base_width;
             printf("[WuBu] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",

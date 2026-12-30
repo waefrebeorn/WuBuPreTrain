@@ -4761,17 +4761,16 @@ gate_DA() {
 }
 
 gate_DB() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
   gate_begin DB local
-  local dir="${GATE_TMP}/db"
-  local log="${dir}/gpu_cluster_providers.log"
-  local rc=0
-  mkdir -p "$dir"
-  python3 tests/test_gpu_cluster_providers.py >"$log" 2>&1 || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    gate_pass "Gate DB: US free GPU provider registry schema, status consistency, official sources, and doc mirror verified" DB
+  local log="${GATE_TMP}/longctx_train.log"
+  reset_test_scratch
+  if python3 tests/test_longctx_train.py >"$log" 2>&1; then
+    gate_pass "Gate DB: synthetic NIAH retrieval training + strict numeric gate passed" DB
   else
     tail -n 40 "$log" >&2
-    gate_fail DB "Gate DB: US free GPU provider registry validator failed" E_DB_PROVIDERS
+    gate_fail DB "Gate DB: synthetic NIAH retrieval training gate failed" E_LONGCTX_NIAH
   fi
 }
 
