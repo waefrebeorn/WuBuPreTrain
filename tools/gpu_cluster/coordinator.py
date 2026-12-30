@@ -1304,6 +1304,26 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tick(args: argparse.Namespace) -> int:
+    from tools.gpu_cluster.supervisor import run_tick
+
+    report = run_tick(
+        Path(args.repo_root),
+        Path(args.state_dir),
+        stop_file=args.stop_file or None,
+        run_id=args.run_id or None,
+        steps=args.steps,
+        batch=args.batch,
+        workers=args.workers,
+        scale=args.scale,
+        seed=args.seed,
+        bundle_path=args.bundle or None,
+        live=bool(args.live),
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="WuBu sync cluster coordinator")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1376,6 +1396,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="print cluster status")
     p_status.add_argument("--transport", required=True)
     p_status.set_defaults(func=cmd_status)
+
+    p_tick = sub.add_parser(
+        "tick",
+        help="reconcile the two free GPU nodes against live sessions; cron-safe",
+    )
+    p_tick.add_argument("--state-dir", required=True)
+    p_tick.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[2]))
+    p_tick.add_argument("--stop-file", default="")
+    p_tick.add_argument("--run-id", default="")
+    p_tick.add_argument("--steps", type=int, default=500)
+    p_tick.add_argument("--batch", type=int, default=16)
+    p_tick.add_argument("--workers", type=int, default=4)
+    p_tick.add_argument("--scale", default="base")
+    p_tick.add_argument("--seed", type=int, default=42)
+    p_tick.add_argument("--bundle", default="")
+    p_tick.add_argument(
+        "--live",
+        action="store_true",
+        help="actually allocate/stop remote sessions; default is a read-only dry run",
+    )
+    p_tick.set_defaults(func=cmd_tick)
     return p
 
 

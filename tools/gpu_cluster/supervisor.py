@@ -1,0 +1,1470 @@
+"""Wire the sync cluster to the real remote executor with one idempotent ``tick``.
+
+Desired state is exactly two free GPU nodes -- ``kaggle_dual_t4`` and
+``colab_t4`` -- running concurrently on separate shards with one account per
+provider, a hard $0.00 budget cap, and the local CPU trainer as fallback.
+Every other provider is rejected at admission.
+
+``ClusterSupervisor.tick()`` is a level-triggered reconciler: it reads the
+durable node records, compares them with the provider sessions observed
+through :mod:`tools.gpu_full_send.us_gpu_executor`, and only launches when a
+desired node is absent, expired, or failed. It never blocks on a session, so
+an external cron can call it every few minutes. A live matching session is
+never relaunched, tick invocations are serialized with an exclusive ``flock``
+plus the fenced coordinator lease from :mod:`tools.gpu_resilience`, and a
+``STOP`` file disables every launch and asks live sessions to stop cleanly.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from typing import Any, Mapping, Sequence
+import uuid
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools.gpu_full_send import bundle as bundle_mod
+    from tools.gpu_full_send import checkpoint_bridge as bridge_mod
+    from tools.gpu_full_send import us_gpu_executor as us_mod
+    from tools.gpu_resilience import (
+        CheckpointManifest,
+        CheckpointManager,
+        LeaseDenied,
+        NodeReport,
+        ResilienceConfig,
+        ResilienceCoordinator,
+        SystemClock,
+    )
+    from tools.gpu_resilience.config import NodeSpec, ProviderQuota
+else:
+    from tools.gpu_full_send import bundle as bundle_mod
+    from tools.gpu_full_send import checkpoint_bridge as bridge_mod
+    from tools.gpu_full_send import us_gpu_executor as us_mod
+    from tools.gpu_resilience import (
+        CheckpointManifest,
+        CheckpointManager,
+        LeaseDenied,
+        NodeReport,
+        ResilienceConfig,
+        ResilienceCoordinator,
+        SystemClock,
+    )
+    from tools.gpu_resilience.config import NodeSpec, ProviderQuota
+
+
+SCHEMA_NODE_SESSION = "wubu.gpu_cluster.node_session"
+SCHEMA_TICK_REPORT = "wubu.gpu_cluster.tick_report"
+SCHEMA_MERGE_LEDGER = "wubu.gpu_cluster.merge_ledger"
+SCHEMA_QUARANTINE = "wubu.gpu_cluster.quarantine"
+SCHEMA_CHECKPOINT_STATE = "wubu.gpu_cluster.checkpoint_state"
+SCHEMA_ATTEMPTS = "wubu.gpu_cluster.attempts"
+
+DESIRED_PROVIDERS: tuple[str, ...] = ("kaggle_dual_t4", "colab_t4")
+DESIRED_SHARDS: dict[str, str] = {
+    "kaggle_dual_t4": "shard-0",
+    "colab_t4": "shard-1",
+}
+BUDGET_CAP_USD = 0.0
+WUBU_MAGIC = b"WUBUWUBU"
+REQUIRED_CHECKPOINT_KEYS = (
+    "weights_sha256",
+    "optimizer_state",
+    "rng_state",
+    "step",
+    "data_offsets",
+)
+COLAB_STOP_RELATIVE = "STOP"
+COLAB_PID_RELATIVE = "run/bootstrap.pid"
+
+
+class SupervisorError(RuntimeError):
+    """Base error for the cluster supervisor."""
+
+
+class ProviderPolicyError(SupervisorError):
+    """A provider outside the two $0 free-GPU nodes was requested."""
+
+
+class CheckpointCorruption(SupervisorError):
+    """A fetched remote checkpoint failed integrity or schema checks."""
+
+
+@dataclass(frozen=True)
+class DesiredNode:
+    """One desired GPU node: provider, shard and single account."""
+
+    node_id: str
+    provider: str
+    shard: str
+    account: str = "primary"
+    max_session_sec: float = 9 * 3600.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def default_desired_nodes() -> tuple[DesiredNode, ...]:
+    """Exactly two concurrently running free GPU nodes on separate shards."""
+    return (
+        DesiredNode(
+            node_id="kaggle",
+            provider="kaggle_dual_t4",
+            shard=DESIRED_SHARDS["kaggle_dual_t4"],
+            account="primary",
+            max_session_sec=9 * 3600.0,
+        ),
+        DesiredNode(
+            node_id="colab",
+            provider="colab_t4",
+            shard=DESIRED_SHARDS["colab_t4"],
+            account="primary",
+            max_session_sec=12 * 3600.0,
+        ),
+    )
+
+
+def validate_desired_nodes(
+    nodes: Sequence[DesiredNode], *, budget_cap_usd: float = BUDGET_CAP_USD
+) -> None:
+    """Fail closed on any provider/account/price outside the two-node $0 plan."""
+    if float(budget_cap_usd) > 0.0:
+        raise ProviderPolicyError(
+            f"remote executor is free-tier only: budget cap must be $0.00, got ${budget_cap_usd:.2f}"
+        )
+    seen_providers: set[str] = set()
+    seen_accounts: dict[str, str] = {}
+    for node in nodes:
+        if node.provider not in DESIRED_PROVIDERS:
+            raise ProviderPolicyError(
+                f"provider {node.provider!r} is disabled; only {', '.join(DESIRED_PROVIDERS)} may run"
+            )
+        if node.provider in seen_providers:
+            raise ProviderPolicyError(
+                f"provider {node.provider!r} appears more than once: at most one session per provider"
+            )
+        seen_providers.add(node.provider)
+        previous = seen_accounts.get(node.provider)
+        if previous is not None and previous != node.account:
+            raise ProviderPolicyError(
+                f"provider {node.provider!r} permits one account; {previous!r} != {node.account!r}"
+            )
+        seen_accounts[node.provider] = node.account
+
+
+@dataclass
+class SessionHandle:
+    """Durable identity of one launched remote session."""
+
+    provider: str
+    node_id: str
+    shard: str
+    session_id: str
+    attempt: int
+    attempt_token: str
+    started_at: float
+    deadline_epoch: float
+    account: str = "primary"
+    status: str = "running"
+    stop_requested: bool = False
+    last_heartbeat: float = 0.0
+    step: int = 0
+    token_offset: int = 0
+    gpu_seconds: float = 0.0
+    gpu_utilization: float = 0.0
+    tokens_per_second: float = 0.0
+    shard_offset: int = 0
+    descriptor: dict[str, Any] = field(default_factory=dict)
+
+    def public_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload.pop("descriptor", None)
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "SessionHandle":
+        return cls(
+            provider=str(payload["provider"]),
+            node_id=str(payload["node_id"]),
+            shard=str(payload["shard"]),
+            session_id=str(payload["session_id"]),
+            attempt=int(payload.get("attempt", 1)),
+            attempt_token=str(payload.get("attempt_token", "")),
+            started_at=float(payload.get("started_at", 0.0)),
+            deadline_epoch=float(payload.get("deadline_epoch", 0.0)),
+            account=str(payload.get("account", "primary")),
+            status=str(payload.get("status", "running")),
+            stop_requested=bool(payload.get("stop_requested", False)),
+            last_heartbeat=float(payload.get("last_heartbeat", 0.0)),
+            step=int(payload.get("step", 0)),
+            token_offset=int(payload.get("token_offset", 0)),
+            gpu_seconds=float(payload.get("gpu_seconds", 0.0)),
+            gpu_utilization=float(payload.get("gpu_utilization", 0.0)),
+            tokens_per_second=float(payload.get("tokens_per_second", 0.0)),
+            shard_offset=int(payload.get("shard_offset", 0)),
+            descriptor=dict(payload.get("descriptor", {})),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Provider seam: real executors from tools.gpu_full_send
+# ---------------------------------------------------------------------------
+
+
+class FullSendSessionBackend:
+    """Non-blocking session lifecycle over the real ``gpu_full_send`` backends.
+
+    ``USGPUExecutor.execute`` is a blocking poll loop intended for one-shot
+    launches. ``tick`` needs the opposite: start a remote session and return,
+    then observe it on later ticks. This wrapper reuses the same
+    ``KaggleBackend`` / ``ColabBackend`` primitives without waiting for a run.
+    """
+
+    kind = "gpu_full_send"
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        kaggle: Any | None = None,
+        colab: Any | None = None,
+        bundle_path: str | os.PathLike[str] | None = None,
+        steps: int = 500,
+        batch: int = 16,
+        workers: int = 4,
+        scale: str = "base",
+        seed: int = 42,
+        step_timeout_sec: float = 120.0,
+    ) -> None:
+        self.root = Path(root)
+        self.kaggle = kaggle if kaggle is not None else us_mod.KaggleBackend()
+        self.colab = colab if colab is not None else us_mod.ColabBackend(self.root)
+        self.bundle_path = Path(bundle_path) if bundle_path else None
+        self.steps = int(steps)
+        self.batch = int(batch)
+        self.workers = int(workers)
+        self.scale = str(scale)
+        self.seed = int(seed)
+        self.step_timeout_sec = float(step_timeout_sec)
+
+    def available(self, provider: str) -> tuple[bool, str]:
+        if provider not in DESIRED_PROVIDERS:
+            return False, f"provider {provider!r} is disabled"
+        if provider == us_mod.KAGGLE_PROVIDER_KEY:
+            return self.kaggle.available()
+        return self.colab.available()
+
+    def _bundle_bytes(self) -> bytes:
+        if self.bundle_path is not None and self.bundle_path.is_file():
+            return self.bundle_path.read_bytes()
+        target = self.root / "dist" / bundle_mod.BUNDLE_NAME
+        built = bundle_mod.build_bundle(self.root, target)
+        return Path(built["bundle_path"]).read_bytes()
+
+    def _bootstrap_argv(
+        self,
+        *,
+        deadline_epoch: float,
+        resume_remote: str,
+        save_remote: str,
+    ) -> list[str]:
+        argv = [
+            "bash",
+            bundle_mod.BOOTSTRAP_ARCNAME,
+            "--steps",
+            str(self.steps),
+            "--batch",
+            str(self.batch),
+            "--workers",
+            str(self.workers),
+            "--scale",
+            self.scale,
+            "--seed",
+            str(self.seed),
+            "--session-deadline-epoch",
+            str(int(deadline_epoch)),
+            "--save",
+            save_remote,
+        ]
+        if resume_remote:
+            argv.extend(["--resume", resume_remote])
+        return argv
+
+    def launch(
+        self,
+        node: DesiredNode,
+        *,
+        run_id: str,
+        attempt: int,
+        attempt_token: str,
+        deadline_epoch: float,
+        resume_bytes: bytes | None,
+        now: float,
+    ) -> SessionHandle:
+        bundle_bytes = self._bundle_bytes()
+        remaining = max(60.0, float(deadline_epoch) - float(now))
+        if node.provider == us_mod.KAGGLE_PROVIDER_KEY:
+            session = self.kaggle.allocate(
+                node.provider, run_id=f"{run_id}-{node.shard}"
+            )
+            self.kaggle.upload(
+                session,
+                bundle_bytes=bundle_bytes,
+                resume_bytes=resume_bytes,
+            )
+            save_remote = f"{us_mod.KAGGLE_REMOTE}/checkpoints/{us_mod.KAGGLE_CHECKPOINT_NAME}"
+            resume_remote = (
+                f"{us_mod.KAGGLE_REMOTE}/checkpoints/{us_mod.KAGGLE_RESUME_NAME}"
+                if resume_bytes is not None
+                else ""
+            )
+            argv = self._bootstrap_argv(
+                deadline_epoch=deadline_epoch,
+                resume_remote=resume_remote,
+                save_remote=save_remote,
+            )
+            self.kaggle.start(
+                session,
+                bootstrap_argv=argv,
+                resume_remote=resume_remote,
+                save_remote=save_remote,
+                run_timeout_sec=remaining,
+            )
+            session_id = session.kernel_ref
+            descriptor = asdict(session)
+        else:
+            session = self.colab.allocate(
+                node.provider, run_id=f"{run_id}-{node.shard}"
+            )
+            root = session.remote
+            save_remote = us_mod.colab_abs_path(
+                us_mod.COLAB_CHECKPOINT_REMOTE, root=root
+            )
+            resume_remote = (
+                us_mod.colab_abs_path(us_mod.COLAB_RESUME_REMOTE, root=root)
+                if resume_bytes is not None
+                else ""
+            )
+            argv = self._bootstrap_argv(
+                deadline_epoch=deadline_epoch,
+                resume_remote=resume_remote,
+                save_remote=save_remote,
+            )
+            self.colab.run_script(
+                session,
+                us_mod._colab_prepare_code(root),
+                timeout=self.step_timeout_sec,
+            )
+            self.colab.put(
+                session,
+                us_mod.colab_proxy_path(
+                    us_mod.colab_abs_path(us_mod.COLAB_BUNDLE_REMOTE, root=root)
+                ),
+                bundle_bytes,
+            )
+            if resume_bytes is not None:
+                self.colab.put(
+                    session,
+                    us_mod.colab_proxy_path(resume_remote),
+                    resume_bytes,
+                )
+            self.colab.run_script(
+                session,
+                us_mod._colab_extract_code(root),
+                timeout=self.step_timeout_sec,
+            )
+            started = self.colab.run_script(
+                session,
+                us_mod._colab_start_code(
+                    remote=root,
+                    argv=argv,
+                    save_path=save_remote,
+                    resume_path=resume_remote,
+                ),
+                timeout=self.step_timeout_sec,
+            )
+            if not started.get("started"):
+                raise SupervisorError("colab bootstrap did not start")
+            session_id = f"colab:{session.account}:{session.endpoint}"
+            descriptor = us_mod._colab_descriptor(session)
+        return SessionHandle(
+            provider=node.provider,
+            node_id=node.node_id,
+            shard=node.shard,
+            session_id=session_id,
+            attempt=int(attempt),
+            attempt_token=attempt_token,
+            started_at=float(now),
+            deadline_epoch=float(deadline_epoch),
+            account=node.account,
+            status="running",
+            last_heartbeat=float(now),
+            descriptor=descriptor,
+        )
+
+    def _kaggle_session(self, handle: SessionHandle) -> Any:
+        payload = dict(handle.descriptor)
+        return us_mod.KaggleSession(
+            provider_key=str(payload.get("provider_key", handle.provider)),
+            username=str(payload.get("username", "")),
+            slug=str(payload.get("slug", "")),
+            kernel_ref=str(payload.get("kernel_ref", handle.session_id)),
+            dataset_ref=str(payload.get("dataset_ref", "")),
+            created_at=str(payload.get("created_at", "")),
+        )
+
+    def _colab_session(self, handle: SessionHandle) -> Any:
+        payload = dict(handle.descriptor)
+        return us_mod.ColabSession(
+            provider_key=str(payload.get("provider_key", handle.provider)),
+            account=str(payload.get("account", "")),
+            endpoint=str(payload.get("endpoint", "")),
+            proxy_url=str(payload.get("proxy_url", "")),
+            proxy_token=str(payload.get("proxy_token", "")),
+            remote=str(payload.get("remote", us_mod.COLAB_REMOTE)),
+            created_at=str(payload.get("created_at", "")),
+        )
+
+    def status(self, handle: SessionHandle) -> str:
+        if handle.provider == us_mod.KAGGLE_PROVIDER_KEY:
+            raw = self.kaggle.status(self._kaggle_session(handle))
+            if raw in ("queued", "running"):
+                return "running"
+            if raw == "complete":
+                return "complete"
+            return "failed"
+        session = self._colab_session(handle)
+        root = session.remote
+        result_path = us_mod.colab_proxy_path(
+            us_mod.colab_abs_path(us_mod.COLAB_RESULT_REMOTE, root=root)
+        )
+        try:
+            raw = self.colab.read(session, result_path)
+        except FileNotFoundError:
+            try:
+                self.colab.read(
+                    session,
+                    us_mod.colab_proxy_path(
+                        us_mod.colab_abs_path(COLAB_PID_RELATIVE, root=root)
+                    ),
+                )
+            except FileNotFoundError:
+                return "missing"
+            return "running"
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return "failed"
+        return "complete" if int(result.get("returncode", 1)) == 0 else "failed"
+
+    def collect(self, handle: SessionHandle, dest_dir: Path) -> dict[str, Any]:
+        """Fetch the remote checkpoint + telemetry without waiting for a run."""
+        dest_dir = Path(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_bytes: bytes | None = None
+        sitrep: dict[str, Any] = {}
+        bootstrap: dict[str, Any] = {}
+        if handle.provider == us_mod.KAGGLE_PROVIDER_KEY:
+            self.kaggle.download(self._kaggle_session(handle), dest_dir)
+            for path in dest_dir.rglob(us_mod.KAGGLE_CHECKPOINT_NAME):
+                checkpoint_bytes = path.read_bytes()
+                break
+            for path in dest_dir.rglob(us_mod.KAGGLE_SITREP_NAME):
+                sitrep = json.loads(path.read_text(encoding="utf-8"))
+                break
+            for path in dest_dir.rglob(us_mod.KAGGLE_RESULT_NAME):
+                bootstrap = json.loads(path.read_text(encoding="utf-8"))
+                break
+            return {
+                "checkpoint_bytes": checkpoint_bytes,
+                "sitrep": sitrep,
+                "bootstrap_result": bootstrap,
+            }
+        session = self._colab_session(handle)
+        root = session.remote
+        try:
+            checkpoint_bytes = self.colab.read(
+                session,
+                us_mod.colab_proxy_path(
+                    us_mod.colab_abs_path(us_mod.COLAB_CHECKPOINT_REMOTE, root=root)
+                ),
+            )
+        except FileNotFoundError:
+            checkpoint_bytes = None
+        try:
+            sitrep = json.loads(
+                self.colab.read(
+                    session,
+                    us_mod.colab_proxy_path(
+                        us_mod.colab_abs_path(us_mod.COLAB_SITREP_REMOTE, root=root)
+                    ),
+                ).decode("utf-8")
+            )
+        except (FileNotFoundError, ValueError):
+            sitrep = {}
+        try:
+            bootstrap = json.loads(
+                self.colab.read(
+                    session,
+                    us_mod.colab_proxy_path(
+                        us_mod.colab_abs_path(us_mod.COLAB_RESULT_REMOTE, root=root)
+                    ),
+                ).decode("utf-8")
+            )
+        except (FileNotFoundError, ValueError):
+            bootstrap = {}
+        return {
+            "checkpoint_bytes": checkpoint_bytes,
+            "sitrep": sitrep,
+            "bootstrap_result": bootstrap,
+        }
+
+    def request_stop(self, handle: SessionHandle) -> dict[str, Any]:
+        if handle.provider != us_mod.COLAB_PROVIDER_KEY:
+            # Kaggle kernels cannot be sent a stop marker; they stop at the
+            # pre-deadline handoff budget baked into the bootstrap argv.
+            return {
+                "stop_requested": False,
+                "channel": "kaggle_deadline_only",
+            }
+        session = self._colab_session(handle)
+        root = session.remote
+        target = us_mod.colab_proxy_path(
+            us_mod.colab_abs_path(COLAB_STOP_RELATIVE, root=root)
+        )
+        self.colab.put(session, target, b"stop\n")
+        return {"stop_requested": True, "channel": "colab_stop_file"}
+
+    def release(self, handle: SessionHandle) -> dict[str, Any]:
+        if handle.provider == us_mod.KAGGLE_PROVIDER_KEY:
+            return self.kaggle.release(self._kaggle_session(handle))
+        return self.colab.release(self._colab_session(handle))
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint verification / commit
+# ---------------------------------------------------------------------------
+
+
+def checkpoint_fingerprint(checkpoint_bytes: bytes) -> str:
+    return hashlib.sha256(checkpoint_bytes).hexdigest()
+
+
+def validate_checkpoint_state(
+    state: Mapping[str, Any],
+    checkpoint_bytes: bytes,
+) -> dict[str, Any]:
+    """Validate the required save fields and file integrity, fail closed."""
+    missing = [key for key in REQUIRED_CHECKPOINT_KEYS if key not in state]
+    if missing:
+        raise CheckpointCorruption(f"checkpoint state missing required keys: {missing}")
+    if not isinstance(state.get("data_offsets"), dict) or not state["data_offsets"]:
+        raise CheckpointCorruption("checkpoint state missing per-shard data_offsets")
+    if not isinstance(state.get("rng_state"), (int, float, str)):
+        raise CheckpointCorruption("checkpoint state has invalid rng_state")
+    if int(state.get("step", -1)) < 0:
+        raise CheckpointCorruption("checkpoint state has invalid step")
+    if not checkpoint_bytes.startswith(WUBU_MAGIC):
+        raise CheckpointCorruption(
+            "checkpoint bytes lack the self-describing .wubu magic header"
+        )
+    digest = checkpoint_fingerprint(checkpoint_bytes)
+    expected = str(state.get("weights_sha256") or "")
+    if expected and expected != digest:
+        raise CheckpointCorruption(
+            f"checkpoint sha256 mismatch: manifest {expected} != bytes {digest}"
+        )
+    return {"weights_sha256": digest, "bytes": len(checkpoint_bytes)}
+
+
+class ClusterCheckpointStore:
+    """Atomic temp -> verify -> commit checkpoint store (two-phase)."""
+
+    def __init__(self, root: Path, *, clock: Any | None = None) -> None:
+        self.root = Path(root)
+        self.clock = clock or SystemClock()
+        self.manager = CheckpointManager(
+            self.root, keep_generations=3, clock=self.clock
+        )
+        self.quarantine_dir = self.root / "quarantine"
+
+    def commit(
+        self,
+        *,
+        generation: int,
+        step: int,
+        token_offset: int,
+        epoch: int,
+        checkpoint_bytes: bytes,
+        state: dict[str, Any],
+        now: float,
+    ) -> CheckpointManifest:
+        verified = validate_checkpoint_state(state, checkpoint_bytes)
+        payload_state = dict(state)
+        payload_state["weights_sha256"] = verified["weights_sha256"]
+        payload_state["bytes"] = verified["bytes"]
+        payload_state.setdefault("schema", SCHEMA_CHECKPOINT_STATE)
+        with tempfile.TemporaryDirectory(prefix="wubu_cluster_ckpt_") as tmp:
+            tmp_dir = Path(tmp)
+            weights_path = tmp_dir / "weights.wubu"
+            state_path = tmp_dir / "state.json"
+            with weights_path.open("wb") as handle:
+                handle.write(checkpoint_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            with state_path.open("w", encoding="utf-8") as handle:
+                json.dump(payload_state, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            manifest = self.manager.commit(
+                generation,
+                {"weights.wubu": weights_path, "state.json": state_path},
+                step=int(step),
+                token_offset=int(token_offset),
+                epoch=int(epoch),
+                now=now,
+            )
+        return manifest
+
+    def quarantine(self, *, provider: str, reason: str, checkpoint_bytes: bytes, now: float) -> dict[str, Any]:
+        self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        path = self.quarantine_dir / f"{provider}-{int(now)}-{uuid.uuid4().hex[:8]}.json"
+        payload = {
+            "schema": SCHEMA_QUARANTINE,
+            "provider": provider,
+            "reason": str(reason),
+            "bytes": len(checkpoint_bytes),
+            "sha256": checkpoint_fingerprint(checkpoint_bytes),
+            "quarantined_at": float(now),
+        }
+        bridge_mod.atomic_write_json(path, payload)
+        return payload
+
+    def latest(self) -> CheckpointManifest | None:
+        return self.manager.latest_manifest()
+
+    def read_state(self, manifest: CheckpointManifest) -> dict[str, Any]:
+        state_path = (
+            self.manager._generation_dir(manifest.generation) / "state.json"
+        )
+        return json.loads(state_path.read_text(encoding="utf-8"))
+
+    def latest_weights_bytes(self) -> bytes | None:
+        manifest = self.latest()
+        if manifest is None:
+            return None
+        path = self.manager._generation_dir(manifest.generation) / "weights.wubu"
+        if not path.is_file():
+            return None
+        return path.read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# Supervisor
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TickResult:
+    ok: bool
+    leader: bool
+    stopped: bool
+    busy: bool
+    launched: list[dict[str, Any]] = field(default_factory=list)
+    merges: list[dict[str, Any]] = field(default_factory=list)
+    nodes: list[dict[str, Any]] = field(default_factory=list)
+    quarantine: list[dict[str, Any]] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA_TICK_REPORT,
+            "ok": bool(self.ok),
+            "leader": bool(self.leader),
+            "stopped": bool(self.stopped),
+            "busy": bool(self.busy),
+            "launched": list(self.launched),
+            "merges": list(self.merges),
+            "nodes": list(self.nodes),
+            "quarantine": list(self.quarantine),
+            "metrics": dict(self.metrics),
+            "error": self.error,
+        }
+
+
+class ClusterSupervisor:
+    """Reconcile the two desired free GPU nodes against live sessions."""
+
+    def __init__(
+        self,
+        root: Path,
+        state_dir: Path,
+        *,
+        backends: Any | None = None,
+        clock: Any | None = None,
+        desired: Sequence[DesiredNode] | None = None,
+        stop_file: str | os.PathLike[str] | None = None,
+        run_id: str | None = None,
+        steps: int = 500,
+        batch: int = 16,
+        workers: int = 4,
+        scale: str = "base",
+        seed: int = 42,
+        bundle_path: str | os.PathLike[str] | None = None,
+        config: ResilienceConfig | None = None,
+        host_id: str | None = None,
+        live: bool = False,
+    ) -> None:
+        self.root = Path(root)
+        self.state_dir = Path(state_dir)
+        self.cluster_dir = self.state_dir / "cluster"
+        self.nodes_dir = self.cluster_dir / "nodes"
+        self.sessions_dir = self.cluster_dir / "sessions"
+        self.merged_dir = self.cluster_dir / "merged"
+        self.quarantine_dir = self.cluster_dir / "quarantine"
+        self.tick_lock_path = self.cluster_dir / "tick.lock"
+        self.stop_file = (
+            Path(stop_file) if stop_file is not None else self.state_dir / "STOP"
+        )
+        for directory in (self.nodes_dir, self.sessions_dir, self.merged_dir, self.quarantine_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        self.clock = clock or SystemClock()
+        self.desired = tuple(desired) if desired is not None else default_desired_nodes()
+        validate_desired_nodes(self.desired)
+        self.run_id = run_id or "wubu-cluster"
+        self.host_id = host_id or f"{os.uname().nodename}:{os.getpid()}"
+        self.live = bool(live)
+
+        self.backends = backends or FullSendSessionBackend(
+            self.root,
+            bundle_path=bundle_path,
+            steps=steps,
+            batch=batch,
+            workers=workers,
+            scale=scale,
+            seed=seed,
+        )
+
+        resilience_cfg = config or self._default_resilience_config()
+        self.coordinator = ResilienceCoordinator.from_config(
+            resilience_cfg,
+            checkpoint_root=self.cluster_dir / "checkpoints",
+            clock=self.clock,
+            coordinator_id=self.host_id,
+        )
+        self.checkpoint_store = ClusterCheckpointStore(
+            self.cluster_dir / "checkpoints", clock=self.clock
+        )
+
+    def _default_resilience_config(self) -> ResilienceConfig:
+        base = ResilienceConfig()
+        providers = (
+            ProviderQuota(
+                provider="kaggle_dual_t4",
+                max_sessions=base.provider("kaggle_dual_t4").max_sessions,
+                max_gpu_hours=base.provider("kaggle_dual_t4").max_gpu_hours,
+                window_sec=base.provider("kaggle_dual_t4").window_sec,
+                cooldown_sec=base.provider("kaggle_dual_t4").cooldown_sec,
+                stagger_sec=0.0,
+                account_id="primary",
+            ),
+            ProviderQuota(
+                provider="colab_t4",
+                max_sessions=base.provider("colab_t4").max_sessions,
+                max_gpu_hours=base.provider("colab_t4").max_gpu_hours,
+                window_sec=base.provider("colab_t4").window_sec,
+                cooldown_sec=base.provider("colab_t4").cooldown_sec,
+                stagger_sec=0.0,
+                account_id="primary",
+            ),
+            ProviderQuota(
+                provider="cpu",
+                max_sessions=base.provider("cpu").max_sessions,
+                max_gpu_hours=base.provider("cpu").max_gpu_hours,
+                window_sec=0.0,
+                cooldown_sec=0.0,
+                stagger_sec=0.0,
+                account_id="primary",
+            ),
+        )
+        nodes = (
+            NodeSpec(
+                name="kaggle",
+                provider="kaggle_dual_t4",
+                shard_count=1,
+                max_session_sec=9 * 3600.0,
+                account_id="primary",
+            ),
+            NodeSpec(
+                name="colab",
+                provider="colab_t4",
+                shard_count=1,
+                max_session_sec=12 * 3600.0,
+                account_id="primary",
+            ),
+            NodeSpec(
+                name="cpu",
+                provider="cpu",
+                shard_count=1,
+                max_session_sec=0.0,
+                account_id="primary",
+            ),
+        )
+        return base.with_overrides(
+            state_dir=str(self.cluster_dir / "resilience"),
+            state_namespace="wubu-gpu-cluster",
+            providers=providers,
+            nodes=nodes,
+        )
+
+    # -- durable node state ---------------------------------------------
+
+    def node_path(self, provider: str) -> Path:
+        return self.nodes_dir / f"{provider}.json"
+
+    def session_path(self, provider: str) -> Path:
+        return self.sessions_dir / f"{provider}.json"
+
+    def _write_private_json(self, path: Path, payload: Mapping[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+
+    def load_handle(self, provider: str) -> SessionHandle | None:
+        path = self.node_path(provider)
+        if not path.is_file():
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+        session_file = self.session_path(provider)
+        if session_file.is_file():
+            record["descriptor"] = json.loads(
+                session_file.read_text(encoding="utf-8")
+            )
+        return SessionHandle.from_dict(record)
+
+    def save_handle(self, handle: SessionHandle) -> None:
+        payload = handle.public_dict()
+        bridge_mod.atomic_write_json(self.node_path(handle.provider), payload)
+        if handle.descriptor:
+            self._write_private_json(self.session_path(handle.provider), handle.descriptor)
+
+    def clear_handle(self, provider: str) -> None:
+        for path in (self.node_path(provider), self.session_path(provider)):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _attempts_path(self) -> Path:
+        return self.cluster_dir / "attempts.json"
+
+    def next_attempt(self, provider: str) -> int:
+        payload: dict[str, int] = {}
+        path = self._attempts_path()
+        if path.is_file():
+            try:
+                payload = {
+                    str(k): int(v)
+                    for k, v in json.loads(path.read_text(encoding="utf-8")).items()
+                }
+            except (ValueError, TypeError):
+                payload = {}
+        payload[provider] = int(payload.get(provider, 0)) + 1
+        bridge_mod.atomic_write_json(path, payload)
+        return payload[provider]
+
+    # -- merging --------------------------------------------------------
+
+    def merge_round(
+        self,
+        *,
+        provider: str,
+        shard: str,
+        round_key: str,
+        step: int,
+        token_offset: int,
+        manifest: CheckpointManifest,
+        now: float,
+    ) -> dict[str, Any]:
+        ledger_path = self.merged_dir / f"{provider}-{round_key}.json"
+        if ledger_path.is_file():
+            return {
+                "provider": provider,
+                "round": round_key,
+                "duplicate": True,
+                "merged": False,
+            }
+        ledger = {
+            "schema": SCHEMA_MERGE_LEDGER,
+            "provider": provider,
+            "shard": shard,
+            "round": round_key,
+            "step": int(step),
+            "token_offset": int(token_offset),
+            "generation": int(manifest.generation),
+            "manifest_sha256": manifest.manifest_sha256(),
+            "merged_at": float(now),
+        }
+        bridge_mod.atomic_write_json(ledger_path, ledger)
+        return {
+            "provider": provider,
+            "round": round_key,
+            "duplicate": False,
+            "merged": True,
+            "step": int(step),
+            "token_offset": int(token_offset),
+        }
+
+    # -- reconciliation --------------------------------------------------
+
+    def tick(self, now: float | None = None) -> dict[str, Any]:
+        when = self.clock.now() if now is None else float(now)
+        result = TickResult(ok=True, leader=False, stopped=False, busy=False)
+        self.cluster_dir.mkdir(parents=True, exist_ok=True)
+        lock_handle = open(self.tick_lock_path, "a+")
+        try:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                result.busy = True
+                result.metrics = self._metrics()
+                return result.as_dict()
+
+            if self.stop_file.exists():
+                result.stopped = True
+                result.nodes = self._request_stop_live(when)
+                result.metrics = self._metrics()
+                return result.as_dict()
+
+            try:
+                self.coordinator.acquire_leadership(now=when)
+            except LeaseDenied:
+                result.leader = False
+                result.metrics = self._metrics()
+                return result.as_dict()
+            result.leader = True
+
+            for node in self.desired:
+                node_result = self._reconcile_node(node, when, result)
+                result.nodes.append(node_result)
+            self.coordinator.persist(now=when)
+            result.metrics = self._metrics()
+            return result.as_dict()
+        except Exception as exc:  # noqa: BLE001 - fail closed with a report
+            result.ok = False
+            result.error = f"{type(exc).__name__}: {exc}"
+            result.metrics = self._metrics()
+            return result.as_dict()
+        finally:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_handle.close()
+
+    def _request_stop_live(self, now: float) -> list[dict[str, Any]]:
+        reports = []
+        for node in self.desired:
+            handle = self.load_handle(node.provider)
+            if handle is None:
+                reports.append({"provider": node.provider, "action": "none"})
+                continue
+            if not self.live:
+                reports.append(
+                    {
+                        "provider": node.provider,
+                        "action": "dry_run_stop_requested",
+                        "session": handle.public_dict(),
+                    }
+                )
+                continue
+            try:
+                stop = self.backends.request_stop(handle)
+            except Exception as exc:  # noqa: BLE001
+                stop = {"stop_requested": False, "error": f"{type(exc).__name__}: {exc}"}
+            handle.stop_requested = bool(stop.get("stop_requested"))
+            handle.last_heartbeat = now
+            self.save_handle(handle)
+            reports.append(
+                {
+                    "provider": node.provider,
+                    "action": "stop_requested",
+                    "session": handle.public_dict(),
+                    "stop": stop,
+                }
+            )
+        return reports
+
+    def _reconcile_node(
+        self, node: DesiredNode, now: float, result: TickResult
+    ) -> dict[str, Any]:
+        handle = self.load_handle(node.provider)
+        if handle is not None:
+            if handle.attempt_token == "":
+                handle.attempt_token = f"{node.provider}-{handle.attempt}-{uuid.uuid4().hex[:8]}"
+            try:
+                state = self.backends.status(handle)
+            except Exception as exc:  # noqa: BLE001
+                state = "missing"
+                handle.status = f"probe_error:{type(exc).__name__}"
+            if state in ("running", "queued"):
+                if not self.live:
+                    return {
+                        "provider": node.provider,
+                        "action": "noop",
+                        "status": "running",
+                        "session": handle.public_dict(),
+                    }
+                handle.status = "running"
+                handle.last_heartbeat = now
+                quota_left = self.coordinator.quota.remaining(
+                    node.provider, now=now
+                )
+                deadline_reached = handle.deadline_epoch > 0 and now >= handle.deadline_epoch
+                if deadline_reached or quota_left.gpu_seconds_left <= max(
+                    0.0, now - handle.started_at
+                ):
+                    # Measured usage already consumed the remaining quota:
+                    # ask the session to drain and save instead of overrunning.
+                    try:
+                        stop = self.backends.request_stop(handle)
+                    except Exception as exc:  # noqa: BLE001
+                        stop = {
+                            "stop_requested": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    handle.stop_requested = bool(
+                        handle.stop_requested or stop.get("stop_requested")
+                    )
+                self.save_handle(handle)
+                return {
+                    "provider": node.provider,
+                    "action": "noop",
+                    "status": "running",
+                    "session": handle.public_dict(),
+                }
+            if not self.live:
+                return {
+                    "provider": node.provider,
+                    "action": "dry_run_reconcile",
+                    "observed": state,
+                    "session": handle.public_dict(),
+                }
+            if state == "complete":
+                finished = self._finish_session(node, handle, now, result)
+                self.clear_handle(node.provider)
+                # A completed session may be followed by a fresh one only when
+                # policy (quota/breaker/stagger) still allows it.
+                launch = self._maybe_launch(node, now, result)
+                return {
+                    "provider": node.provider,
+                    "action": "completed",
+                    "finished": finished,
+                    "launch": launch,
+                }
+            # failed / missing / garbage
+            self._abort_session(node, handle, now, state)
+            self.clear_handle(node.provider)
+            launch = self._maybe_launch(node, now, result)
+            return {
+                "provider": node.provider,
+                "action": "recovered",
+                "observed": state,
+                "launch": launch,
+            }
+        launch = self._maybe_launch(node, now, result)
+        return {
+            "provider": node.provider,
+            "action": "launched" if launch.get("launched") else "idle",
+            "launch": launch,
+        }
+
+    def _record_session_end(
+        self, provider: str, *, now: float, gpu_seconds: float | None = None
+    ) -> float:
+        seconds = self.coordinator.quota.record_session_end(
+            provider, now=now, gpu_seconds=gpu_seconds
+        )
+        if self.coordinator.lease is not None:
+            try:
+                self.coordinator.persist(now=now)
+            except Exception:  # noqa: BLE001 - persisted at tick end
+                pass
+        return float(seconds)
+
+    def _abort_session(
+        self, node: DesiredNode, handle: SessionHandle, now: float, observed: str
+    ) -> None:
+        try:
+            self.backends.release(handle)
+        except Exception:  # noqa: BLE001 - best effort cleanup
+            pass
+        measured = max(0.0, now - handle.started_at)
+        try:
+            self._record_session_end(
+                node.provider, now=now, gpu_seconds=measured
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        self.coordinator.relaunch.on_provider_failure(node.provider, now=now)
+        try:
+            self.coordinator.cadence.record_failure(now=now)
+        except Exception:  # noqa: BLE001
+            pass
+        self._record_outcome(
+            node.provider,
+            {
+                "outcome": "session_lost",
+                "observed": observed,
+                "wasted_gpu_seconds": measured,
+                "at": now,
+            },
+        )
+
+    def _finish_session(
+        self, node: DesiredNode, handle: SessionHandle, now: float, result: TickResult
+    ) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="wubu_cluster_collect_") as tmp:
+            payload = self.backends.collect(handle, Path(tmp))
+        checkpoint_bytes = payload.get("checkpoint_bytes")
+        sitrep = payload.get("sitrep") or {}
+        bootstrap = payload.get("bootstrap_result") or {}
+
+        self._record_session_end(
+            node.provider, now=now, gpu_seconds=max(0.0, now - handle.started_at)
+        )
+        try:
+            self.backends.release(handle)
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        self.coordinator.relaunch.on_provider_success(node.provider, now=now)
+
+        step = int(sitrep.get("step", handle.step))
+        token_offset = int(
+            sitrep.get("tokens_seen", sitrep.get("token_offset", handle.token_offset))
+        )
+        shard_offset = int(
+            sitrep.get(
+                "shard_offset",
+                (sitrep.get("data_offsets") or {}).get(node.shard, handle.shard_offset),
+            )
+        )
+        utilization = float(sitrep.get("gpu_utilization", 0.0))
+        tokens_per_second = float(sitrep.get("tokens_per_second", 0.0))
+        gpu_seconds = float(sitrep.get("gpu_seconds", max(0.0, now - handle.started_at)))
+        self._record_metrics(
+            node.provider,
+            {
+                "gpu_seconds": gpu_seconds,
+                "gpu_utilization": utilization,
+                "tokens_per_second": tokens_per_second,
+                "step": step,
+            },
+        )
+
+        if checkpoint_bytes is None:
+            self._record_outcome(
+                node.provider,
+                {"outcome": "no_checkpoint", "at": now, "step": step},
+            )
+            return {"committed": False, "reason": "no_checkpoint"}
+
+        state = {
+            "schema": SCHEMA_CHECKPOINT_STATE,
+            "weights_sha256": str(sitrep.get("checkpoint_sha256", "")),
+            "optimizer_state": bool(sitrep.get("optimizer_state", True)),
+            "rng_state": sitrep.get("rng_state", 0),
+            "step": step,
+            "data_offsets": sitrep.get("data_offsets")
+            or {node.shard: shard_offset},
+            "provider": node.provider,
+            "shard": node.shard,
+            "gpu_seconds": gpu_seconds,
+            "gpu_utilization": utilization,
+            "tokens_per_second": tokens_per_second,
+        }
+        commit_started = self.clock.now()
+        try:
+            manifest = self.checkpoint_store.commit(
+                generation=self.coordinator.generation + 1,
+                step=step,
+                token_offset=token_offset,
+                epoch=self.coordinator.epoch,
+                checkpoint_bytes=checkpoint_bytes,
+                state=state,
+                now=now,
+            )
+            self.coordinator.generation = manifest.generation
+            self.coordinator.step = max(self.coordinator.step, step)
+            self.coordinator.token_offset = max(
+                self.coordinator.token_offset, token_offset
+            )
+            try:
+                self.coordinator.cadence.recorded_checkpoint_cost(
+                    max(0.0, self.clock.now() - commit_started), now=now
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        except CheckpointCorruption as exc:
+            quarantined = self.checkpoint_store.quarantine(
+                provider=node.provider,
+                reason=str(exc),
+                checkpoint_bytes=checkpoint_bytes,
+                now=now,
+            )
+            result.quarantine.append(quarantined)
+            self._record_outcome(
+                node.provider,
+                {"outcome": "corrupt_upload", "reason": str(exc), "at": now},
+            )
+            return {
+                "committed": False,
+                "reason": "corrupt_upload",
+                "quarantined": quarantined,
+            }
+
+        round_key = str(
+            sitrep.get("round", bootstrap.get("round", f"{node.shard}-s{step}"))
+        )
+        merge = self.merge_round(
+            provider=node.provider,
+            shard=node.shard,
+            round_key=round_key,
+            step=step,
+            token_offset=token_offset,
+            manifest=manifest,
+            now=now,
+        )
+        result.merges.append(merge)
+        if not merge["duplicate"]:
+            try:
+                self.coordinator.commit_round(
+                    f"{node.provider}-{round_key}",
+                    [
+                        NodeReport(
+                            node=node.node_id,
+                            step=step,
+                            token_offset=token_offset,
+                            shard_offsets={int(node.shard.rsplit("-", 1)[-1]): shard_offset}
+                            if node.shard.rsplit("-", 1)[-1].isdigit()
+                            else {},
+                        )
+                    ],
+                    now=now,
+                )
+            except Exception:  # noqa: BLE001 - quorum bookkeeping is best effort
+                pass
+        self._record_outcome(
+            node.provider,
+            {
+                "outcome": "committed",
+                "round": round_key,
+                "step": step,
+                "token_offset": token_offset,
+                "shard_offset": shard_offset,
+                "at": now,
+            },
+        )
+        return {
+            "committed": True,
+            "merge": merge,
+            "generation": manifest.generation,
+            "step": step,
+        }
+
+    def _maybe_launch(
+        self, node: DesiredNode, now: float, result: TickResult
+    ) -> dict[str, Any]:
+        available = self.backends.available(node.provider)
+        if not available[0]:
+            return {"launched": False, "reason": "backend_unavailable", "detail": available[1]}
+        decision = self.coordinator.plan_relaunch([node.provider], now=now)
+        if decision.provider != node.provider:
+            return {
+                "launched": False,
+                "reason": decision.reason,
+                "delay_sec": decision.delay_sec,
+            }
+        if decision.delay_sec > 0.0:
+            return {
+                "launched": False,
+                "reason": "backoff",
+                "delay_sec": decision.delay_sec,
+            }
+        remaining = self.coordinator.quota.remaining(node.provider, now=now)
+        if not remaining.can_start:
+            return {"launched": False, "reason": "quota_exhausted"}
+        if not self.live:
+            return {
+                "launched": False,
+                "reason": "dry_run",
+                "would_launch": True,
+                "shard": node.shard,
+                "quota_seconds_left": remaining.gpu_seconds_left,
+            }
+
+        attempt = self.next_attempt(node.provider)
+        attempt_token = f"{node.provider}-{attempt}-{uuid.uuid4().hex[:8]}"
+        # Reserve before the network call so a concurrent tick can never
+        # launch a second session for the same provider.
+        reservation = SessionHandle(
+            provider=node.provider,
+            node_id=node.node_id,
+            shard=node.shard,
+            session_id="",
+            attempt=attempt,
+            attempt_token=attempt_token,
+            started_at=now,
+            deadline_epoch=now + min(node.max_session_sec, remaining.gpu_seconds_left),
+            account=node.account,
+            status="launching",
+            last_heartbeat=now,
+        )
+        try:
+            self.coordinator.record_session_start(node.provider, now=now)
+        except Exception as exc:  # noqa: BLE001 - quota refused
+            return {"launched": False, "reason": "quota_exhausted", "detail": str(exc)}
+        self.save_handle(reservation)
+        resume_bytes = self.checkpoint_store.latest_weights_bytes()
+        try:
+            launched = self.backends.launch(
+                node,
+                run_id=self.run_id,
+                attempt=attempt,
+                attempt_token=attempt_token,
+                deadline_epoch=reservation.deadline_epoch,
+                resume_bytes=resume_bytes,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001 - record failure and back off
+            self.clear_handle(node.provider)
+            try:
+                self._record_session_end(node.provider, now=now, gpu_seconds=0.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self.coordinator.relaunch.on_provider_failure(node.provider, now=now)
+            return {
+                "launched": False,
+                "reason": "launch_failed",
+                "detail": f"{type(exc).__name__}: {exc}",
+            }
+        self.save_handle(launched)
+        entry = launched.public_dict()
+        result.launched.append(entry)
+        return {"launched": True, "session": entry}
+
+    # -- metrics / outcomes ---------------------------------------------
+
+    def _metrics_path(self) -> Path:
+        return self.cluster_dir / "metrics.json"
+
+    def _outcomes_path(self) -> Path:
+        return self.cluster_dir / "outcomes.jsonl"
+
+    def _record_metrics(self, provider: str, values: Mapping[str, Any]) -> None:
+        path = self._metrics_path()
+        payload: dict[str, Any] = {"providers": {}}
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                payload = {"providers": {}}
+        providers = payload.setdefault("providers", {})
+        entry = providers.setdefault(provider, {})
+        for key, value in values.items():
+            if key in ("gpu_seconds",):
+                entry[key] = float(entry.get(key, 0.0)) + float(value)
+            else:
+                entry[key] = value
+        bridge_mod.atomic_write_json(path, payload)
+
+    def _record_outcome(self, provider: str, payload: Mapping[str, Any]) -> None:
+        record = {"provider": provider, **dict(payload)}
+        with open(self._outcomes_path(), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def _metrics(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"providers": {}}
+        path = self._metrics_path()
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                payload = {"providers": {}}
+        providers = payload.get("providers", {})
+        total_gpu = sum(float(v.get("gpu_seconds", 0.0)) for v in providers.values())
+        total_tps = sum(float(v.get("tokens_per_second", 0.0)) for v in providers.values())
+        avg_util = (
+            sum(float(v.get("gpu_utilization", 0.0)) for v in providers.values())
+            / max(1, len(providers))
+            if providers
+            else 0.0
+        )
+        return {
+            "providers": providers,
+            "gpu_seconds_total": total_gpu,
+            "gpu_minutes_total": total_gpu / 60.0,
+            "tokens_per_second_total": total_tps,
+            "gpu_utilization_avg": avg_util,
+            "checkpoint_interval_sec": self.coordinator.cadence.interval(),
+            "quota": {
+                "kaggle_dual_t4": self.coordinator.quota.remaining(
+                    "kaggle_dual_t4"
+                ).can_start,
+                "colab_t4": self.coordinator.quota.remaining("colab_t4").can_start,
+            },
+        }
+
+
+# ---------------------------------------------------------------------------
+# CLI helper
+# ---------------------------------------------------------------------------
+
+
+def run_tick(
+    root: Path,
+    state_dir: Path,
+    *,
+    stop_file: str | os.PathLike[str] | None = None,
+    run_id: str | None = None,
+    steps: int = 500,
+    batch: int = 16,
+    workers: int = 4,
+    scale: str = "base",
+    seed: int = 42,
+    bundle_path: str | os.PathLike[str] | None = None,
+    backends: Any | None = None,
+    clock: Any | None = None,
+    live: bool = False,
+) -> dict[str, Any]:
+    supervisor = ClusterSupervisor(
+        root,
+        state_dir,
+        backends=backends,
+        clock=clock,
+        stop_file=stop_file,
+        run_id=run_id,
+        steps=steps,
+        batch=batch,
+        workers=workers,
+        scale=scale,
+        seed=seed,
+        bundle_path=bundle_path,
+        live=live,
+    )
+    return supervisor.tick()

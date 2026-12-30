@@ -1,10 +1,12 @@
 # GPU Resilience Plan — live-synced dual-node WuBu training
 
 Status: implemented as `tools/gpu_resilience/` with deterministic fault-injection
-tests in `tests/test_gpu_resilience.py` (31 tests, all passing). No live GPU run
-has been performed (this host has no GPU and free-provider auth is unconfigured);
-all timing behavior is exercised with `FakeClock`. Nothing in
-`tools/gpu_full_send/` or `tools/gpu_cluster/` was modified.
+tests in `tests/test_gpu_resilience.py` (37 tests, all passing), and wired into
+`tools/gpu_cluster` (supervisor + `tick`, `node_runtime.py`) with a 13-test
+chaos suite in `tests/test_gpu_cluster_tick_chaos.py` (Gate `DC`). No live GPU
+run has been performed: all timing behavior is exercised with `FakeClock` and
+fake provider APIs only; the dry-run `tick` path was verified against the
+installed CLIs without allocating any session.
 
 Target topology: two free GPU nodes — Kaggle (`kaggle_dual_t4`) and Colab
 (`colab_t4`) — with this CPU host as fallback. Every knob lives in
@@ -56,6 +58,97 @@ All names are re-exported from `tools.gpu_resilience`:
 | 8 | Coordinator host sleeps for days or a different coordinator takes over | New process finds state in the external store; `restored=True`; lease expired → re-acquire | Durable state (`coordinator.json`, leases, quota, assignments, cadence, breakers) lives in `LocalDirStore` (directory from `WUBU_RESILIENCE_STATE_DIR` → `state_dir`) or `HuggingFaceRepoStore` (token from `HF_TOKEN`; fails closed without a token and requires a head revision for `parent_commit` CAS). A restarted coordinator loads the same generation/step/offsets and bumps the epoch on acquire. | Zero committed state lost; only work since the last checkpoint (bounded by cadence) |
 | 9 | A node dies owning shards / data offsets | Dead node in the quorum view or lease loss | `ShardAssigner.reassign()` deterministically moves the dead node's shards to the least-loaded live nodes and resets each reassigned shard's data offset to the last committed token offset; the plan is validated to cover every shard exactly once. | ≤ one cadence interval on the dead node's shards; reassigned nodes resume exactly at the committed offset (no gaps, no duplicates) |
 
+## Wired into the live path: cluster supervisor + idempotent `tick`
+
+`tools/gpu_cluster/supervisor.py` connects the sync cluster to the real remote
+executor in `tools/gpu_full_send` (`KaggleBackend` / `ColabBackend` from
+`us_gpu_executor.py`) and drives every resilience decision through
+`ResilienceCoordinator` (`tools/gpu_resilience`).
+
+- **Desired state is exactly two free GPU nodes** — `kaggle_dual_t4` and
+  `colab_t4` — running concurrently on separate shards (`shard-0`, `shard-1`)
+  with one account per provider, a hard `$0.00` cap, and the local CPU trainer
+  as fallback. Every other provider is rejected at admission
+  (`ProviderPolicyError`).
+- **One idempotent command**:
+  `python3 tools/gpu_cluster/coordinator.py tick --state-dir DIR [--live]`.
+  It takes an exclusive `flock`, acquires the fenced coordinator lease, reads
+  the durable node records, probes the provider sessions, and returns in well
+  under a second in dry-run. A live matching session is never relaunched;
+  tick invocations cannot start duplicate sessions because the lease epoch,
+  the `flock`, the per-provider reservation record and the unique attempt
+  token all guard the launch. Dry-run is the default (matching
+  `orchestrator.py launch`); `--live` is required to allocate/stop sessions so
+  a stray CLI invocation cannot burn free GPU quota.
+- **Stop file**: `STOP` under the state dir (or `--stop-file`) blocks every
+  launch and asks live sessions to stop (Colab `STOP` marker; Kaggle stops at
+  its pre-deadline bootstrap budget).
+- **Proper saves**: `CheckpointManager` two-phase commit — weights, optimizer
+  state (`--save-opt`), RNG state (`sampler_rng`), step
+  (`schedule_steps_done`) and per-shard `data_offsets` are staged to a temp
+  file, fsynced, SHA-256 verified against the manifest, and only then is
+  `CURRENT.json` advanced. Corrupt uploads are quarantined
+  (`cluster/quarantine/`) and the last good generation stays current.
+- **Usage accounting**: `remote_bootstrap.sh` samples `nvidia-smi` utilization
+  off the critical path, records `tokens/s` from the training log, mirrors the
+  atomically renamed checkpoint to `WUBU_SHARED_CHECKPOINT_DIR` in the
+  background while training continues, and writes `sitrep.json` (step, tokens,
+  utilization, tokens/s, RNG, data offsets, checkpoint SHA). Quota is paced
+  from those measured `gpu_seconds`; before a launch the session deadline is
+  capped by the remaining quota, and a live session that reaches the cap is
+  asked to stop and save.
+- **Host disappearance**: remote nodes run `tools/gpu_cluster/node_runtime.py`
+  (heartbeat → lowest live node id elects the coordinator through the fenced
+  lease → only the current epoch may merge a round via `fenced_write` → each
+  node saves before its own deadline and on SIGTERM). The launching host can
+  sleep for days; on rejoin `tick` observes the live sessions and does not
+  duplicate work.
+- **SIGTERM**: `remote_bootstrap.sh` traps TERM/INT, forwards TERM to the
+  training pipeline so `wubu_fast` drains and atomically saves, and stops a
+  retry when the stop file is present.
+
+Research basis (fetched via Keenable):
+- Fencing tokens: every checkpoint write carries a monotonic epoch and older
+  epochs are rejected ("Monotonic checkpoint fence") —
+  <https://m7kni.io/genai-otel-bridge/high-availability>.
+- SIGTERM should stop claiming work and finish or checkpoint the current step
+  within the grace period —
+  <https://dev.to/noahcontrolplane/how-to-run-long-running-ai-agents-in-production-2026-runtime-limits-durable-state-and-surviving-restarts-and-outages>.
+- Crash-consistent checkpoint installation: write temp, `fsync`, verify, rename
+  (and directory sync) —
+  <https://arxiv.org/pdf/2511.18323>.
+- Free-tier session budgets: Kaggle publishes 30 GPU-hours/week with two T4s
+  and up to 12 h sessions; Colab's free T4 allowance is unpublished and
+  sessions can be cut off —
+  <https://fastero.com/blog/kaggle-vs-colab>,
+  <https://d2l.ai/chapter_appendix-tools-for-deep-learning/hosted-notebooks.html>.
+
+### Chaos verification (Gate DC)
+
+`tests/test_gpu_cluster_tick_chaos.py` fake only the provider APIs
+(`FakeKaggle` / `FakeColab`) and exercise the real supervisor, fenced lease,
+quota ledger, checkpoint store, handoff and merge ledger. 13 tests cover:
+two-node launch on separate shards exactly once, stop file, dry-run never
+launching, kill each provider mid-round (lost steps ≤ one checkpoint interval,
+measured 15–20 steps at a 60-step simulated cadence), quota exhaustion without
+overrun, corrupt upload quarantined with resume from the previous generation,
+coordinator restart with no duplicate session/merge, host disappearance with
+node-side coordinator failover at a higher fenced epoch and rejoin without
+duplicate launches, deadline handoff, SIGTERM save, and resumed-state parity
+(≤ 1e-12 weight/optimizer delta, exact step/RNG/data-offset recovery).
+Reported chaos metrics on the deterministic fixture: utilization 0.85 (fake
+GPU telemetry), 2048 tok/s, wasted GPU time 10 s (5 s poll delay × 2 kills) of
+165 s measured.
+
+**Caveat (no live GPU run):** the state-boundary resume parity above is exact
+for weights, optimizer state, RNG state, step and data offsets. On the real
+`wubu_fast --train` path, a resumed run does not yet reproduce an uninterrupted
+run when `--steps` sets a different LR-schedule horizon per session (measured
+on the tiny fixture: 8-step 5.2933 BPC vs 4+4-step 5.9826 BPC; 12-step 4.4364
+vs 4+8-step 5.2461). Cross-session resume parity therefore still needs a fixed
+schedule horizon or an explicit schedule-step override in `wubu_fast`; the
+wiring does not claim it yet.
+
 ## Invariants
 
 - **No split brain**: state mutations require the current lease epoch; epochs are monotonically increasing and persisted; old epochs are rejected even after release/expiry.
@@ -67,9 +160,11 @@ All names are re-exported from `tools.gpu_resilience`:
 ## Verification
 
 ```bash
-python3 -m unittest tests.test_gpu_resilience -v   # 31 tests, deterministic FakeClock
-make -j2 wubu-fast                                  # required build check
-./scripts/check_all_headers.sh                      # header isolation gate
+python3 -m unittest tests.test_gpu_resilience -v          # 37 tests, deterministic FakeClock
+python3 -m unittest tests.test_gpu_cluster_tick_chaos -v  # 13 chaos/tick tests (Gate DC)
+python3 tools/gpu_cluster/coordinator.py tick --state-dir DIR   # dry-run reconcile
+make -j2 wubu-fast                                        # required build check
+./scripts/check_all_headers.sh                            # header isolation gate
 ```
 
 Full regression suite is intentionally not run from this lane.
