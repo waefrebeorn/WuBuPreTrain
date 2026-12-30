@@ -92,6 +92,8 @@ typedef struct {
 
     uint64_t reloaded_params;
     bool     reload_exact;
+    bool     warm_started;         /* control + student both loaded from warm start */
+    bool     rolled_back;          /* BPC gate rejected the graft; no save was kept */
     bool     interior_ok;
     bool     bpc_drop_ok;
     int      status;
@@ -118,9 +120,12 @@ int wubu_mother_seed_graft_ball_rows(WuBuModel *model,
                                      const WuBuMotherSeedLiveCfg *cfg,
                                      double *out_max_bn2);
 
-/* End-to-end driver: init control + student, stream-graft the shard, graft
- * pool ball rows when supplied, train both with a matched budget, measure the
- * held-out BPC drop, verify interior closure and exact reload, then save. */
+/* End-to-end driver: init control + student (or, with warm_start_path, load
+ * both from the same existing checkpoint), stream-graft the shard, graft pool
+ * ball rows when supplied, train both with a matched budget, measure the
+ * held-out BPC drop, verify interior closure and exact reload, then save.
+ * save_path is only written after every gate passes; a rejected graft leaves
+ * the existing checkpoint untouched and sets rolled_back. */
 int wubu_mother_seed_live_run(const WuBuMotherSeedLiveCfg *cfg,
                               WuBuMotherSeedLiveReport *report);
 
