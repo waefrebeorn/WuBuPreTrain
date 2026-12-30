@@ -343,6 +343,42 @@ class Coordinator:
         if v_out.is_file():
             self.transport.put_file("state/velocity.bin", v_out)
 
+    def _terminal_record(
+        self,
+        round_id: int,
+        outcome: dict[str, Any],
+        *,
+        gate_passed: bool = False,
+        rolled_back: bool = False,
+    ) -> dict[str, Any]:
+        """Write both gate and committed markers for every round exit path."""
+        outcome.setdefault("committed", False)
+        gate = outcome.get("gate")
+        if not isinstance(gate, dict):
+            gate = {
+                "schema": SCHEMA_GATE,
+                "round": round_id,
+                "passed": bool(gate_passed),
+                "rolled_back": bool(rolled_back),
+                "reason": str(outcome.get("reason") or "unknown"),
+                "evaluated_at": utc_now(),
+            }
+            outcome["gate"] = gate
+        self.transport.put_json(Layout.gate(round_id), gate)
+        self.transport.put_json(Layout.committed(round_id), outcome)
+        return outcome
+
+    def _round_base_sha(self, round_id: int, cluster: dict[str, Any]) -> str | None:
+        """Return the committed model SHA that a round was based on."""
+        if round_id <= 0:
+            return str(cluster.get("initial_ckpt_sha256") or "") or None
+        try:
+            committed = self.transport.get_json(Layout.committed(round_id - 1))
+        except (MissingKey, TransportError, ValueError):
+            return None
+        sha = committed.get("sha256")
+        return str(sha) if sha else None
+
     # ---- delta validation ----
     def validate_delta(
         self,
@@ -577,6 +613,17 @@ class Coordinator:
                 delta_key = Layout.delta(prev, node_id)
                 if not self.transport.exists(delta_key):
                     continue
+                try:
+                    manifest = self.transport.get_json(Layout.round_manifest(prev))
+                except (MissingKey, TransportError, ValueError):
+                    continue
+                if meta.get("round") != prev:
+                    continue
+                source_base_sha = str(manifest.get("base_sha256") or "")
+                lineage_base_sha = self._round_base_sha(prev, cluster)
+                if not source_base_sha or lineage_base_sha is None \
+                        or source_base_sha != lineage_base_sha:
+                    continue
                 shard_meta = self.workdir / f"stale_r{prev}_{node_id}.wubu"
                 try:
                     self.transport.get_file(delta_key, shard_meta)
@@ -586,17 +633,27 @@ class Coordinator:
                     base_summary=base_summary,
                     meta=meta,
                     local_path=shard_meta,
+                    source_base_sha=source_base_sha,
                     max_growth=max_growth,
                     max_floor=max_floor,
                 )
                 if not ok:
                     continue
+                training = TrainingSpec.from_dict(
+                    manifest.get("training") or cluster.get("training") or {})
+                tokens = int(meta.get("tokens_trained") or 0)
+                if tokens <= 0:
+                    tokens = int(manifest.get("tokens_per_worker") or 0)
+                if tokens <= 0:
+                    tokens = (int(meta.get("steps") or 0)
+                              * int(training.batch) * int(training.ctx_len))
                 results.append({
                     "round": prev,
                     "node_id": node_id,
                     "ident": ident,
                     "staleness": float(age),
                     "weight": 1.0,
+                    "tokens": tokens,
                     "local_path": str(shard_meta),
                     "meta": meta,
                 })
@@ -608,14 +665,15 @@ class Coordinator:
         base_summary: dict[str, Any],
         meta: dict[str, Any],
         local_path: Path,
+        source_base_sha: str,
         max_growth: float,
         max_floor: float = 8.0,
     ) -> tuple[bool, list[str]]:
         if sha256_file(local_path) != meta.get("sha256"):
             return False, ["delta_checksum_mismatch"]
-        if meta.get("base_sha256") != base_summary.get("sha256"):
-            # A stale delta must still have been trained from the same base
-            # lineage; otherwise reject it rather than apply a mismatched step.
+        if meta.get("base_sha256") != source_base_sha:
+            # The delta must have been trained from the base of its own round,
+            # which was verified to lie on the committed lineage chain.
             return False, ["stale_base_mismatch"]
         try:
             summary = ckpt_mod.summarize_checkpoint(local_path)
@@ -623,7 +681,7 @@ class Coordinator:
             return False, [f"checkpoint_parse_failure:{exc}"]
         reasons = ckpt_mod.validate_delta_summary(
             base_summary, summary, max_param_growth=max_growth,
-            norm_floor=max_floor)
+            require_tokens_progress=False, norm_floor=max_floor)
         return not reasons, reasons
 
     def merge_and_gate(
@@ -659,7 +717,11 @@ class Coordinator:
             })
             meta = item.get("meta") or {}
             base_tokens = int(current_meta.get("tokens_seen", 0))
-            tok = max(0, int(meta.get("tokens_seen", 0)) - base_tokens)
+            tok = int(item.get("tokens") or 0)
+            if tok <= 0:
+                tok = max(0, int(meta.get("tokens_seen", 0)) - base_tokens)
+            if tok <= 0:
+                tok = max(0, int(meta.get("tokens_trained", 0)))
             tokens_add += tok
             accepted_meta.append({
                 "node_id": item["node_id"],
@@ -670,17 +732,22 @@ class Coordinator:
                 "sha256": meta.get("sha256"),
             })
         if not deltas_spec:
-            return {
+            return self._terminal_record(round_id, {
                 "round": round_id,
                 "merged": False,
                 "reason": "no_valid_deltas",
                 "accepted": [],
                 "expired": expired,
-            }
+            })
 
         merged_local = self.workdir / f"merged_r{round_id}.wubu"
         velocity_in = self._load_velocity()
         _, velocity_out = self._velocity_paths()
+        try:
+            if velocity_out.exists():
+                velocity_out.unlink()
+        except OSError:
+            pass
         outer_report_path = self.workdir / f"outer_r{round_id}.json"
         tokens_per_worker = (training.steps * training.batch * training.ctx_len)
         try:
@@ -701,20 +768,40 @@ class Coordinator:
                 timeout=float(cluster.get("outer_timeout", 300.0)),
             )
         except outer_mod.OuterError as exc:
-            return {
+            return self._terminal_record(round_id, {
                 "round": round_id,
                 "merged": False,
                 "reason": f"outer_failed:{exc}",
                 "accepted": accepted_meta,
                 "expired": expired,
-            }
-        self._save_velocity()
+            })
 
-        merged_summary = ckpt_mod.summarize_checkpoint(merged_local)
-        merged_reasons = ckpt_mod.validate_summary(merged_summary)
+        if not merged_local.is_file():
+            return self._terminal_record(round_id, {
+                "round": round_id,
+                "merged": False,
+                "rolled_back": True,
+                "reason": "candidate_invalid:missing_output",
+                "accepted": accepted_meta,
+                "expired": expired,
+                "outer": outer_report,
+            }, gate_passed=False, rolled_back=True)
+        try:
+            merged_summary = ckpt_mod.summarize_checkpoint(merged_local)
+            merged_reasons = ckpt_mod.validate_summary(merged_summary)
+        except (ckpt_mod.CheckpointError, OSError) as exc:
+            return self._terminal_record(round_id, {
+                "round": round_id,
+                "merged": False,
+                "rolled_back": True,
+                "reason": f"candidate_invalid:checkpoint_parse_failure:{exc}",
+                "accepted": accepted_meta,
+                "expired": expired,
+                "outer": outer_report,
+            }, gate_passed=False, rolled_back=True)
         candidate_sha = sha256_file(merged_local)
         if merged_reasons:
-            return {
+            return self._terminal_record(round_id, {
                 "round": round_id,
                 "merged": False,
                 "rolled_back": True,
@@ -722,7 +809,7 @@ class Coordinator:
                 "accepted": accepted_meta,
                 "expired": expired,
                 "outer": outer_report,
-            }
+            }, gate_passed=False, rolled_back=True)
 
         # Held-out BPC gate with rollback.
         val_path = self._ensure_val(cluster)
@@ -754,9 +841,8 @@ class Coordinator:
             "max_bn2": cand_eval.get("max_bn2"),
             "evaluated_at": utc_now(),
         }
-        self.transport.put_json(Layout.gate(round_id), gate)
-
         if within_tolerance:
+            self._save_velocity()
             self.transport.put_file(Layout.CURRENT_MODEL, merged_local)
             new_meta = {
                 "schema": "wubu.sync_cluster.current_model",
@@ -803,8 +889,10 @@ class Coordinator:
                 "outer": outer_report,
                 "gate": gate,
             }
-        self.transport.put_json(Layout.committed(round_id), committed)
-        return committed
+        return self._terminal_record(
+            round_id, committed,
+            gate_passed=within_tolerance,
+            rolled_back=not within_tolerance)
 
     def _ensure_val(self, cluster: dict[str, Any]) -> Path:
         dest = self.workdir / "val.txt"
@@ -858,9 +946,12 @@ class Coordinator:
                     "result_at": utc_now(),
                 }
                 self.transport.put_json(Layout.result(round_id), result)
-                self.transport.put_json(Layout.committed(round_id), {
-                    "round": round_id, "committed": False, "rolled_back": False,
-                    "reason": "no_valid_deltas", "expired_nodes": waited["expired"],
+                self._terminal_record(round_id, {
+                    "round": round_id,
+                    "committed": False,
+                    "rolled_back": False,
+                    "reason": "no_valid_deltas",
+                    "expired_nodes": waited["expired"],
                 })
                 results.append(result)
                 continue
@@ -912,18 +1003,28 @@ class Coordinator:
         total_steps = 0
         total_train_seconds = 0.0
         total_cpu_seconds = 0.0
+        accepted_keys: set[tuple[int, str]] = set()
         for res in results:
+            if res.get("committed") is not True:
+                continue
             for delta in res.get("accepted_deltas") or []:
+                round_key = int(delta.get("round", res.get("round", 0)))
+                node_key = str(delta.get("node_id", ""))
+                accepted_keys.add((round_key, node_key))
                 total_tokens += int(delta.get("tokens") or 0)
                 total_steps += int(delta.get("steps") or 0)
             disk_bytes += int(res.get("disk_bytes") or 0)
-        # Pull worker timings from the accepted delta metadata.
+        # Pull worker timings from accepted delta metadata only, matching the
+        # accepted-token denominator used for latency and energy.
         for round_id in range(int(cluster.get("rounds", 1))):
-            for node_key in self.transport.list_keys(f"rounds/{round_id:04d}/deltas/"):
-                if not node_key.endswith(".json"):
+            for meta_key in self.transport.list_keys(f"rounds/{round_id:04d}/deltas/"):
+                if not meta_key.endswith(".json"):
+                    continue
+                node_id = Path(meta_key).name[:-len(".json")]
+                if (round_id, node_id) not in accepted_keys:
                     continue
                 try:
-                    meta = self.transport.get_json(node_key)
+                    meta = self.transport.get_json(meta_key)
                 except (MissingKey, TransportError, ValueError):
                     continue
                 total_train_seconds += float(meta.get("train_seconds") or 0.0)
@@ -1043,6 +1144,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         n_heads=args.n_heads,
         ctx_len=args.ctx_len,
         d_ff=args.d_ff,
+        checkpoint_every_steps=args.checkpoint_every_steps,
         extra_args=_parse_extra_args(args.extra_arg),
     )
     outer = OuterSpec(
@@ -1217,6 +1319,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--n-heads", type=int, default=2)
         sp.add_argument("--ctx-len", type=int, default=32)
         sp.add_argument("--d-ff", type=int, default=64)
+        sp.add_argument("--checkpoint-every-steps", type=int, default=0,
+                        help="save an intra-round partial checkpoint every N inner "
+                             "steps; 0 runs the round in one invocation")
         sp.add_argument("--extra-arg", action="append", default=[])
 
     def add_outer_args(sp: argparse.ArgumentParser) -> None:
