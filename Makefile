@@ -308,7 +308,7 @@ CORE_TEST_BINS := test_wubu_pretrain test_flex_train test_standards_gate test_fl
 PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
-.PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
+.PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached test-efficiency-pareto san san-all san-strict ubsan \
         tsan eval-regress test-blt-budget eval-async-step sniff eval-wubuos eval-wizard-train eval-wizard-shard eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
@@ -1273,8 +1273,12 @@ test: check-headers gate-config $(TEST_BINS)
 	done
 	@$(MAKE) --no-print-directory gate-report WUBU_REPORT_VARIANT=test \
 	  WUBU_EXPECTED_SUITES=$(words $(TEST_SUITES)) WUBU_REPORT_KNOWN_DEFECTS=
+	@$(MAKE) --no-print-directory test-efficiency-pareto
 
 test-all: test
+
+test-efficiency-pareto: wubu-fast
+	@$(PYTHON) tests/test_efficiency_pareto.py
 
 # Bounded parallel execution. Each suite takes a per-suite lock so two concurrent
 # make invocations cannot run the same suite at once, while independent suites
@@ -1311,6 +1315,7 @@ test-parallel: check-headers gate-config $(TEST_BINS) make-parallel-runner
 	if [ "$$par_rc" -ne 0 ]; then echo "ERROR: parallel test run failed" >&2; exit "$$par_rc"; fi
 	@$(MAKE) --no-print-directory gate-report WUBU_REPORT_VARIANT=test-parallel \
 	  WUBU_EXPECTED_SUITES=$(words $(TEST_SUITES)) WUBU_REPORT_KNOWN_DEFECTS=
+	@$(MAKE) --no-print-directory test-efficiency-pareto
 
 $(WUBU_TEST_LOCK_DIR):
 	@mkdir -p $@
