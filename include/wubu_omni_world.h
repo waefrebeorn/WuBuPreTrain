@@ -336,6 +336,8 @@ double wubu_world_reconstruction_loss(const double *original,
  * OMNI-070 / 072: gyro-composition and product-of-manifolds heads
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* Composes gated visual/audio/action ball points via the left gyroassociative
+ * law: out = (a (+) b) (+) gyr[a,b] c = a (+) (b (+) c). */
 int wubu_world_gyro_compose(double c, const double *visual, const double *audio,
                             const double *action, double gate_visual,
                             double gate_audio, double gate_action, size_t dim,
