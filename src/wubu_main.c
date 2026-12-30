@@ -3171,7 +3171,8 @@ static void print_usage(const char *prog)
            "             [--graft-steps N] [--graft-bn2-max B] [--save <out.wubu>]\n", prog);
     printf("  Nest:   %s --nest-into <receiver.wubu> --nest-from <donor.wubu> [--nest-from <donor2.wubu>]\n"
            "             --nest-anchors <train.txt> [--nest-match-cka F] [--nest-max-anchors N]\n"
-           "             [--nest-dry-run] [--save <out.wubu>] | --nest-merge-selftest\n", prog);
+           "             [--nest-wake SCALE] [--nest-allow-partial-attn] [--nest-dry-run]\n"
+           "             [--save <out.wubu>] | --nest-merge-selftest\n", prog);
 }
 
 /* ── Phase 11 Lane 3: live 1M-context paged-KV and 512K streaming output ── */
@@ -4342,7 +4343,8 @@ static int run_nest_merge_mode(const char *into_path,
                                const char *const *from_paths, size_t n_from,
                                const char *anchors_path, const char *out_path,
                                bool save_opt, double match_cka,
-                               uint64_t max_anchors, bool dry_run, uint64_t seed)
+                               uint64_t max_anchors, bool dry_run, uint64_t seed,
+                               double wake_scale, bool allow_partial_attn)
 {
     if (!into_path || !from_paths || n_from == 0u || n_from > WUBU_NEST_MAX_DONORS ||
         !anchors_path) {
@@ -4391,6 +4393,8 @@ static int run_nest_merge_mode(const char *into_path,
     if (max_anchors > 0u) ncfg.max_anchors = (size_t)max_anchors;
     ncfg.dry_run = dry_run;
     if (seed) ncfg.seed = seed;
+    if (wake_scale > 0.0) ncfg.wake_scale = wake_scale;
+    ncfg.allow_partial_attn = allow_partial_attn;
 
     printf("[WuBu NEST] into=%s (%uL, d=%u, params=%zu) donors=%zu anchors=%s bytes=%zu\n",
            into_path, recv.cfg.n_layers, recv.cfg.d_model, recv.n_params,
@@ -4417,15 +4421,16 @@ static int run_nest_merge_mode(const char *into_path,
                    rep.is_novel[d][j] ? "novel" : "redundant");
         }
     }
-    printf("[WuBu NEST] shells: layers %u -> %u | novel=%u fused=%u skipped=%u\n",
+    printf("[WuBu NEST] shells: layers %u -> %u | novel=%u fused=%u skipped=%u attn_skipped=%u\n",
            rep.receiver_layers, recv.cfg.n_layers,
-           rep.novel_shells, rep.fused_shells, rep.skipped_shells);
+           rep.novel_shells, rep.fused_shells, rep.skipped_shells,
+           rep.skipped_attn_shells);
     printf("[WuBu NEST] isometry: bn2=%.3e conf=%.3e dist=%.3e scale=%.3e ok=%d\n",
            rep.isometry_bn2_err, rep.isometry_conf_err, rep.isometry_dist_err,
            rep.isometry_scale_err, rep.isometry_ok ? 1 : 0);
-    printf("[WuBu NEST] insert: logits_delta=%.3e preserved=%d gradient_err=%.3e\n",
+    printf("[WuBu NEST] insert: logits_delta=%.3e preserved=%d gradient_err=%.3e wake_scale=%.4g\n",
            rep.logits_max_abs_delta, rep.function_preserved ? 1 : 0,
-           rep.gradient_max_abs_err);
+           rep.gradient_max_abs_err, ncfg.wake_scale);
     printf("[WuBu NEST] efficiency: params %llu -> %llu | max_bn2 %.4f -> %.4f\n",
            (unsigned long long)rep.params_before,
            (unsigned long long)rep.params_after,
@@ -5373,6 +5378,8 @@ int main(int argc, char **argv)
     const char *nest_anchors_path = NULL;
     double   nest_match_cka = 0.0;
     uint64_t nest_max_anchors = 0u;
+    double   nest_wake_scale = 0.0;
+    bool     nest_allow_partial_attn = false;
     bool     nest_dry_run = false;
     bool     nest_self_test = false;
     int    mtp_warmup_steps = 0;
@@ -6044,6 +6051,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--nest-anchors") == 0 && i + 1 < argc) nest_anchors_path = argv[++i];
         else if (strcmp(argv[i], "--nest-match-cka") == 0 && i + 1 < argc) nest_match_cka = atof(argv[++i]);
         else if (strcmp(argv[i], "--nest-max-anchors") == 0 && i + 1 < argc) nest_max_anchors = strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--nest-wake") == 0 && i + 1 < argc) nest_wake_scale = atof(argv[++i]);
+        else if (strcmp(argv[i], "--nest-allow-partial-attn") == 0) nest_allow_partial_attn = true;
         else if (strcmp(argv[i], "--nest-dry-run") == 0) nest_dry_run = true;
         else if (strcmp(argv[i], "--nest-merge-selftest") == 0) nest_self_test = true;
         else if (strcmp(argv[i], "--graft-teacher-balls") == 0 && i + 1 < argc) graft_teacher_balls_path = argv[++i];
@@ -8824,7 +8833,8 @@ int main(int argc, char **argv)
         return run_nest_merge_mode(nest_into_path, nest_from_paths, nest_from_count,
                                    nest_anchors_path, save_path, save_opt,
                                    nest_match_cka, nest_max_anchors,
-                                   nest_dry_run, seed);
+                                   nest_dry_run, seed, nest_wake_scale,
+                                   nest_allow_partial_attn);
     }
 
     if (aether_sync_cli)     return run_aether_sync_mode(seed);
