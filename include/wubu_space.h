@@ -202,6 +202,8 @@ void   wubu_riemannian_weight_decay(double c, double lr, double wd, double *x, s
 double wubu_riemannian_grad_norm(double c, const double *x, const double *g, size_t d);
 double wubu_curvature_floor_schedule(double c_min_base, double step, double total_steps);
 double wubu_curvature_upper_clamp(double c, double c_max_base, double ratio, uint32_t layer);
+/* Symmetric positive-definite inverse square root from the Jacobi
+ * eigendecomposition (iters = max sweeps, <= 0 selects the default). */
 int    wubu_matrix_inv_sqrt_sym(const double *A, double *out, size_t d, int iters);
 int    wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d);
 

@@ -255,7 +255,7 @@ TEST_SUITES := aether_sync aether_sync_broadcast anti_larp arm3_self_teacher arm
                wubu_os_rmdir wubu_os_cwd rl_curriculum rl_curriculum_pairs wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group \
                wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity ball_attn hive_mesh_tree_verify nemo_guard_bn2_ceiling nemo_speech_codec \
                omni_systems_tmrope physics_scale_state wizard_shard wubu_os_scheduler wubu_tiling wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn \
-               wubu_os_rename_pin
+               wubu_os_rename_pin wubu_space
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
