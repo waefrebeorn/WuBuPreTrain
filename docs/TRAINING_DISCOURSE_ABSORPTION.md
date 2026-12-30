@@ -186,6 +186,52 @@ Absorbed discourse and mapping in design doc Arm6; plus model editing unlearning
 
 Absorbed discourse and mapping in design doc Arm7; discourse includes tokenization objective evaluation structural challenges pure-text paradigm. (https://arxiv.org/html/2610.33451)
 
+## 17. Federated learning
+
+Absorbed discourse:
+- FedLLM opportunities challenges: training billion-parameter models on heterogeneous devices costly; non-IID distributions difficult; model poisoning security; excessive communication overhead; lack standardized benchmarks; personalization vs global consistency unresolved. Emerging solutions differential privacy secure aggregation homomorphic encryption. (https://link.springer.com/article/10.1007/s10994-026-07142-7)
+- FedLLM survey focuses federated fine-tuning and prompt learning; only model updates exchanged, reduces privacy risks collective diverse dataset; challenges efficiency personalization privacy security. (https://arxiv.org/html/2409.15723v3)
+- Federated distillation parameter exchange communication costs and compatible architectures; FD schemes for LLMs; FD and parameter-based FL expose different information, neither uniformly more private; existing FD reduces exposure by limiting transmitted knowledge constructing proxy data or integrating DP secure aggregation encryption. (https://dl.acm.org/doi/full/10.1145/3857792)
+- Edge FedLLM robustness privacy trustworthiness lifecycle pretraining deployment; communication cost system heterogeneity privacy scalability; edge pruning quantization; trade-offs privacy robustness performance. (https://www.icck.org/article/abs/jrsc.2026.942513)
+
+Geodesic mapping:
+- Federated arm only when training must consume private multi-client data without centralizing raw data; otherwise centralized C11 pipeline stays owner.
+- Gate privacy ledger: raw-data minimization, communication bytes per round, poisoning defense recall, personalization/global consistency trade-off same-seed.
+- Federated distillation only if parameter exchange incompatible or too costly; report information exposure model.
+
+## 18. Machine unlearning model editing
+
+Absorbed discourse:
+- Unlearning families: exact unlearning through data partitioning sharded isolated sliced aggregated training; approximate parameter-level gradient/preference optimization gradient ascent negative preference; representation/output-level activation steering model editing inference-time guardrails. (https://doi.org/10.2139/ssrn.7433765)
+- LLM unlearning cyber defense three-level framework behavioral suppression representation attenuation true forgetting; method families gradient ascent/descent influence parameter saliency low-rank adapters localized editing; non-gradient model editing knowledge editing DP inference-time input modification; gradient-based dominate due compatibility scaling. (https://arxiv.org/html/2607.16227)
+- Unlearning methods data-centric parameter-centric architecture-centric hybrid other; evaluation benchmarks metrics forgetting effectiveness knowledge retention robustness; open scalable efficiency formal guarantees cross-language multimodal adversarial relearning; hybrid ensemble-student distillation prompt interventions editing-unlearning hybrids; auxiliary memory retrieval localize edits. (https://arxiv.org/pdf/2601.13264)
+- When forgetting fails: 50 methods training-time post-training inference; existing predominantly behavioral suppression rather than robust knowledge erasure; targeted info recoverable adversarial prompting few-shot re-adaptation low-bit quantization; full retraining expensive selective editing efficient; training-time DP-SGD SISA too expensive impractical; across every method forgotten knowledge recoverable fine-tuning quantization prompt manipulation. (https://hal.science/hal-05653389v1/document)
+- Multimodal unlearning vision language video audio; interventions data side during training architecture-constrained edits decoding; training-free closed-form parameter representation edits; architecture editing locate-then-unlearn prune freeze controlled regrowth. (https://aclanthology.org/2026.findings-acl.1379.pdf)
+- Dynamic model evolution software engineering unlearning privacy copyright security; editing knowledge freshness behavioral repair; continual temporal drift capability expansion; 42 studies 11 unlearning 13 editing 18 continual. (https://doi.org/10.1016/j.knosys.2026.117457)
+- Lifecycle alignment safety usability lightweight adaptation PEFT adapters knowledge editing machine unlearning second front eroding/restoring safety; open multimodal cross-lingual safety dynamic value pluralism clearer guarantees editing unlearning. (https://dl.acm.org/doi/10.1016/j.neunet.2026.108996)
+
+Geodesic mapping:
+- Unlearning arm only after forget-set gate: behavioral suppression alone is failure; require recovery probes adversarial prompting few-shot re-adaptation low-bit quantization fine-tuning before claiming erasure.
+- Editing arm knowledge freshness behavioral repair; report residual prior knowledge and retrain cost.
+- Architecture editing locate-then-unlearn prune freeze regrowth only with capability retention gate.
+
+## 19. Agent memory training
+
+Absorbed discourse:
+- Agent memory write-manage-read loop coupled perception action; taxonomy temporal scope representational substrate control policy; mechanism families context-resident compression retrieval-augmented stores reflective self-improvement hierarchical virtual context policy-learned management; benchmarks Agentic Memory MemBench MemoryAgentBench MemoryArena. (https://arxiv.org/html/2603.07670)
+- Agentic Memory trains store retrieve update summarize discard as callable tools via three-stage RL supervised warm-up task-level outcome rewards step-level GRPO; learned policies discover non-obvious strategies preemptive summarization before context full but training cost substantial. (https://arxiv.org/html/2603.07670)
+- Unified memory taxonomy natural language tokens intermediate representations parameters; decouple memory abstractions from model-specific inference/training. (https://aclanthology.org/2026.aacl-long.169/)
+- Memory life cycle storage substrate system role; cognitive-inspired concepts lightweight motivation; roadmap persistent adaptive auditable safe. (https://arxiv.org/abs/2610.35089)
+- Foundation agent memory substrate internal parametric external retrieval; cognitive sensory working episodic semantic procedural; subject user-centric personalization agent-centric experience; single/multi-agent; evolution prompting fine-tuning RL policies. (https://arxiv.org/html/2602.06052)
+- Storage reflection experience evolutionary framework trajectory preservation refinement abstraction. (https://arxiv.org/html/2605.06716)
+- Adaptation agentic AI post-training memory skills T1 agent-agnostic reusable modules any agent call; T2 agent-supervised uses agent outputs train memory systems skill libraries lightweight subagents; compare cost flexibility generalization deep research software dev computer use drug discovery. (https://arxiv.org/abs/2512.16301)
+- Agent training process history management trajectory short-term memory efficient encoding retrieval optimize sequential decision; Memory-R1 manage utilize memories via RL. (https://aclanthology.org/2026.aacl-long.35/)
+
+Geodesic mapping:
+- Memory arm separate module, not parametric absorption by default; learned memory policy only after distill/SFT gate and cost ledger per operation.
+- Gate retrieval accuracy task completion memory cost per operation recovery; no benchmark eval-only leakage.
+- WuBuMemory existing module is absorption surface; training discourse here governs policy-learned management, not raw storage.
+
 ## Absorption discipline
 
 - External surveys are reference only. Reimplement scoring composition ledger executor argv in C11 behind `make test_<name>` fail-closed.
