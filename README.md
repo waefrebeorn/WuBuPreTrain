@@ -703,3 +703,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
 
 - 2026-12-30: folded into main: swarm-l154-cluster-live-debug-fix.
+
+- 2026-12-30: folded into main: swarm-l158-audit-AC-1798630993.
