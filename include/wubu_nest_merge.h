@@ -47,6 +47,12 @@ typedef struct {
     double   eps;             /* numerical stability floor                      */
     uint64_t seed;            /* deterministic rotation seed                    */
     bool     dry_run;         /* analyze shells only, never mutate the receiver */
+    double   wake_scale;      /* >0: restore scaled shell output projections
+                               * (donor transfer); 0 = dormant function-preserving
+                               * insert (default, Gate FA)                      */
+    bool     allow_partial_attn; /* allow donor with attention into an
+                               * attention-less receiver (attention tensors are
+                               * skipped and counted, never silent)            */
 } WuBuNestCfg;
 
 typedef struct {
@@ -59,6 +65,8 @@ typedef struct {
     uint32_t novel_shells;
     uint32_t fused_shells;
     uint32_t fused_donor_blocks; /* donor blocks fused (never silently capped) */
+    uint32_t skipped_attn_shells; /* donor shells whose attention was dropped
+                                   * (allow_partial_attn only) */
     uint32_t new_shells;
     uint32_t skipped_shells;
     double   isometry_bn2_err;

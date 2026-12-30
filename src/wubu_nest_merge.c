@@ -84,6 +84,8 @@ void wubu_nest_default_cfg(WuBuNestCfg *cfg)
     cfg->eps            = 1e-9;
     cfg->seed           = 0x5eedULL;
     cfg->dry_run        = false;
+    cfg->wake_scale     = 0.0;
+    cfg->allow_partial_attn = false;
 }
 
 int wubu_nest_rotation(uint64_t seed, uint32_t dim, double *rot_out)
@@ -858,6 +860,30 @@ static void nest_dormant_shell(WuBuModel *m, uint32_t layer)
         memset(lp + m->lo_delta_wo, 0, (size_t)D * D * sizeof(float));
 }
 
+/* Opt-in donor wake: instead of zeroing the transferred/fused shell output
+ * projections, scale them by a small gain so the donor route is active at
+ * insert.  wake_scale == 0 keeps the default function-preserving dormant
+ * insert (Gate FA). */
+static void nest_wake_shell(WuBuModel *m, uint32_t layer, double scale)
+{
+    float *lp = m->params + m->off_layers + (size_t)layer * m->layer_stride;
+    uint32_t D = m->cfg.d_model;
+    uint32_t F = m->cfg.d_ff;
+    float g = (float)scale;
+    if (m->lo_w_out != SIZE_MAX) {
+        for (size_t i = 0u; i < (size_t)D * D; i++) lp[m->lo_w_out + i] *= g;
+    }
+    if (m->lo_w_down != SIZE_MAX) {
+        for (size_t i = 0u; i < (size_t)D * F; i++) lp[m->lo_w_down + i] *= g;
+    }
+    if (m->lo_w_o != SIZE_MAX) {
+        for (size_t i = 0u; i < (size_t)D * D; i++) lp[m->lo_w_o + i] *= g;
+    }
+    if (m->cfg.delta_mem != 0u && m->lo_delta_wo != SIZE_MAX) {
+        for (size_t i = 0u; i < (size_t)D * D; i++) lp[m->lo_delta_wo + i] *= g;
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Probe logits for the function-preservation check                          */
 /* ------------------------------------------------------------------------- */
@@ -981,13 +1007,17 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
         bool don_attn = (donors[d]->lo_ln_attn != SIZE_MAX);
         bool don_hgate = (donors[d]->lo_w_hgate != SIZE_MAX);
         /* Fail closed: silently skipping attention tensors would insert a
-         * shell with zeroed attention while reporting success. */
+         * shell with zeroed attention while reporting success.  With
+         * allow_partial_attn the skipped shells are counted in the report so
+         * a partial (attention-less) donor transfer is never silent. */
         if (recv_attn != don_attn || recv_hgate != don_hgate) {
-            fprintf(stderr, "[wubu_nest_merge] incompatible attention blocks: "
-                    "receiver attn=%d hgate=%d donor %zu attn=%d hgate=%d\n",
-                    (int)recv_attn, (int)recv_hgate, d,
-                    (int)don_attn, (int)don_hgate);
-            return -1;
+            if (!cfg.allow_partial_attn) {
+                fprintf(stderr, "[wubu_nest_merge] incompatible attention blocks: "
+                        "receiver attn=%d hgate=%d donor %zu attn=%d hgate=%d\n",
+                        (int)recv_attn, (int)recv_hgate, d,
+                        (int)don_attn, (int)don_hgate);
+                return -1;
+            }
         }
         if ((recv_attn || recv_hgate) &&
             receiver->cfg.n_heads != donors[d]->cfg.n_heads) {
@@ -1096,6 +1126,14 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
             cand[ncand++] = cc;
         }
     }
+    {
+        bool recv_has_attn = (receiver->lo_ln_attn != SIZE_MAX);
+        for (size_t d = 0u; d < n_donors; d++) {
+            bool don_has_attn = (donors[d]->lo_ln_attn != SIZE_MAX);
+            if (don_has_attn != recv_has_attn)
+                report->skipped_attn_shells += don[d].n_layers;
+        }
+    }
 
     /* Order: novel shells (most novel first), then redundant shells (strongest
      * match first). Redundant shells matching the same receiver shell collapse
@@ -1173,7 +1211,10 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
                 return -1;
             }
             nest_set_layer_curvature(receiver, dslot, c_dst);
-            nest_dormant_shell(receiver, dslot);
+            if (cfg.wake_scale > 0.0)
+                nest_wake_shell(receiver, dslot, cfg.wake_scale);
+            else
+                nest_dormant_shell(receiver, dslot);
             slot++;
         }
 
@@ -1249,7 +1290,10 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
             for (size_t q = 0u; q < n_tmp; q++) free(tmp_blocks[q]);
             free(blocks); free(tmp_blocks);
             nest_set_layer_curvature(receiver, dslot, c_shell);
-            nest_dormant_shell(receiver, dslot);
+            if (cfg.wake_scale > 0.0)
+                nest_wake_shell(receiver, dslot, cfg.wake_scale);
+            else
+                nest_dormant_shell(receiver, dslot);
             slot++;
         }
         free(rot);
