@@ -41,6 +41,7 @@ python3 -m tools.gpu_cluster.registry --json && ./scripts/wubu_gpu_full_send.sh 
 
 # Two-machine hive node (score peers on union val, merge, stream-train, publish best):
 bash scripts/wubu_hive_node.sh --node NAME [--repo WaefreBeorn/WuBu-v0.01] [--once]  # see docs/HIVE_NODE.md
+# Peer discovery now lists HF `peers/` recursively (paginated): nested peer manifests are found instead of reported as `peers=0`.
 ```
 
 Verified offline on CPU. `launch --live` now runs the real AetherHub

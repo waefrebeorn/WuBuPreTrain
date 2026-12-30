@@ -261,7 +261,8 @@ def _peer_manifests(transport: Transport, self_node: str) -> list[dict[str, Any]
     manifests = []
     try:
         keys = transport.list_keys("peers/")
-    except (TransportError, OSError):
+    except (TransportError, OSError) as exc:
+        sys.stderr.write(f"[wubu-peer-sync] WARN: peer listing failed: {exc}\n")
         return manifests
     for key in keys:
         if not key.endswith("/manifest.json"):
