@@ -150,6 +150,157 @@ def _resample_array(src: array.array, target_len: int) -> array.array:
     return out
 
 
+def _axis_indices(src_len: int, dst_len: int) -> list[tuple[int, int, float]]:
+    if dst_len <= 0 or src_len <= 0:
+        return []
+    if src_len == 1 or dst_len == 1:
+        return [(0, 0, 0.0)] * dst_len
+    scale = (src_len - 1) / (dst_len - 1)
+    indices: list[tuple[int, int, float]] = []
+    for i in range(dst_len):
+        pos = i * scale
+        lo = int(pos)
+        hi = min(lo + 1, src_len - 1)
+        indices.append((lo, hi, pos - lo))
+    return indices
+
+
+def _resample_2d(src: array.array, src_shape: tuple[int, int],
+                 dst_shape: tuple[int, int]) -> array.array:
+    """Separable bilinear resampling of a 2-D tensor along each axis."""
+    src_rows, src_cols = src_shape
+    dst_rows, dst_cols = dst_shape
+    if len(src) != src_rows * src_cols:
+        raise UniversalMergeError(
+            f"tensor has {len(src)} elements, expected {src_rows}x{src_cols}")
+    if src_rows == dst_rows and src_cols == dst_cols:
+        return array.array("f", src)
+    if src_cols == dst_cols:
+        col_resampled = array.array("f", src)
+    else:
+        col_resampled = array.array("f", [0.0]) * (src_rows * dst_cols)
+        col_idx = _axis_indices(src_cols, dst_cols)
+        for row in range(src_rows):
+            src_base = row * src_cols
+            dst_base = row * dst_cols
+            for col, (lo, hi, frac) in enumerate(col_idx):
+                lo_val = float(src[src_base + lo])
+                hi_val = float(src[src_base + hi])
+                col_resampled[dst_base + col] = lo_val + (hi_val - lo_val) * frac
+    if src_rows == dst_rows:
+        return col_resampled
+    out = array.array("f", [0.0]) * (dst_rows * dst_cols)
+    row_idx = _axis_indices(src_rows, dst_rows)
+    for col in range(dst_cols):
+        for row, (lo, hi, frac) in enumerate(row_idx):
+            lo_val = float(col_resampled[lo * dst_cols + col])
+            hi_val = float(col_resampled[hi * dst_cols + col])
+            out[row * dst_cols + col] = lo_val + (hi_val - lo_val) * frac
+    return out
+
+
+def _geo_int(geometry: dict[str, Any], key: str) -> int:
+    try:
+        value = int(geometry.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+def _finish_shape(rows: int, cols: int, n_elems: int) -> tuple[int, int] | None:
+    if rows <= 0 or cols <= 0 or rows * cols != n_elems:
+        return None
+    return (rows, cols)
+
+
+_RE_LAYER_SQUARE = re.compile(
+    r"^(?:L\d+\.(?:w_in|w_decay|w_out|attn_w_q|attn_w_k|attn_w_v|attn_w_o)|"
+    r"opt\.muon\.L\d+\.(?:w_in|w_decay|w_out)|"
+    r"patch_enc\.w_in|patch_dec\.w_out|patch_dec\.w_gate)$")
+_RE_LAYER_COLS_D = re.compile(
+    r"^(?:L\d+\.(?:w_gate|w_up|delta\.w_k|delta\.w_q|delta\.w_v|"
+    r"delta\.w_a|delta\.w_b|mla_w_dkv|mla_w_kr|w_hgate)|"
+    r"opt\.muon\.L\d+\.(?:w_gate|w_up)|"
+    r"patch_enc\.pos_emb|patch_dec\.pos_emb|lm_head_up|ngram_emb)$")
+_RE_LAYER_ROWS_D = re.compile(
+    r"^(?:L\d+\.(?:w_down|delta\.w_o|mla_w_uk|mla_w_uv)|"
+    r"opt\.muon\.L\d+\.w_down)$")
+_RE_CONV_W = re.compile(r"^(?:L\d+\.conv_w|patch_dec\.conv_w)$")
+_RE_MTP_HEAD = re.compile(r"^mtp\.\d+\.w_head$")
+_RE_MTP_PROJ = re.compile(r"^mtp\.\d+\.w_proj$")
+_RE_VECTOR = re.compile(
+    r"^(?:ln_f|lm_bias|loop_res_w|patch_enc\.c_raw|patch\.ent_bias|"
+    r"patch\.pool_w|patch_dec\.conv_b|patch_dec\.rec_a|"
+    r"L\d+\.(?:ln1|conv_b|b_decay|c_raw|ln2|attn_ln|attn_c_raw|attn_beta|"
+    r"attn_qk_scale|c_heads_raw|tbeta_raw|b_hgate|vres_alpha|res_ssm|res_ffn|"
+    r"delta\.b_a|delta\.b_b|"
+    r"ssm\.(?:contraction_w|contraction_b|decay_w|decay_b|gate_w|gate_b|"
+    r"in_w|in_b))|"
+    r"layer\.\d+\.(?:attn\.diff_lambda|attn\.mix_logit|shell_gate_w|delta\.be)|"
+    r"mtp\.\d+\.(?:ln|bias))$")
+
+
+def infer_tensor_shape(
+    name: str,
+    geometry: dict[str, Any],
+    n_elems: int,
+) -> tuple[int, int] | None:
+    """Return a checkpoint tensor's logical (rows, cols), or None if unknown."""
+    n = int(n_elems)
+    if n <= 0:
+        return None
+    base = str(name)
+    for prefix in ("opt.m.", "opt.v."):
+        if base.startswith(prefix):
+            base = base[len(prefix):]
+            break
+    d_model = _geo_int(geometry, "d_model")
+    vocab = _geo_int(geometry, "vocab_size")
+
+    if base in ("tok_emb", "lm_head", "lm_head_dn"):
+        if vocab and n % vocab == 0:
+            return _finish_shape(vocab, n // vocab, n)
+        return None
+    if _RE_MTP_HEAD.match(base):
+        if vocab and n % vocab == 0:
+            return _finish_shape(vocab, n // vocab, n)
+        return None
+    if base == "bigram_emb":
+        if n % 1024 == 0:
+            return _finish_shape(1024, n // 1024, n)
+        return None
+    if _RE_LAYER_SQUARE.match(base):
+        return _finish_shape(d_model, d_model, n)
+    if _RE_CONV_W.match(base):
+        return _finish_shape(d_model, 4, n)
+    if _RE_LAYER_COLS_D.match(base):
+        if d_model and n % d_model == 0:
+            return _finish_shape(n // d_model, d_model, n)
+        return None
+    if _RE_LAYER_ROWS_D.match(base):
+        if d_model and n % d_model == 0:
+            return _finish_shape(d_model, n // d_model, n)
+        return None
+    if _RE_MTP_PROJ.match(base):
+        if d_model and n % d_model == 0:
+            return _finish_shape(d_model, n // d_model, n)
+        return None
+    if _RE_VECTOR.match(base):
+        return (1, n)
+    return None
+
+
+def _container_geometry(container: dict[str, Any]) -> dict[str, int]:
+    tool = _tool()
+    out: dict[str, int] = {}
+    for key, vtype, value in container["kv"]:
+        if key not in ("d_model", "d_ff", "vocab_size", "n_heads"):
+            continue
+        if int(vtype) == tool.KV_U32 and len(value) == 4:
+            out[key] = struct.unpack_from("<I", value, 0)[0]
+    return out
+
+
 def _encode_checkpoint(
     base_container: dict[str, Any],
     tensor_payloads: list[tuple[str, int, bytes]],
@@ -262,14 +413,23 @@ def resample_checkpoint(
     if base_names != delta_names:
         raise UniversalMergeError("tensor name sequences differ")
     delta_arrays = ckpt_mod.load_tensor_arrays(delta_path)
+    base_geo = _container_geometry(base_container)
+    delta_geo = _container_geometry(delta_container)
 
     payloads: list[tuple[str, int, bytes]] = []
     resampled_tensors = 0
     for name, base_nel, _ in base_container["tensors"]:
         src = delta_arrays[name]
-        if len(src) != base_nel:
+        src_shape = infer_tensor_shape(name, delta_geo, len(src))
+        dst_shape = infer_tensor_shape(name, base_geo, base_nel)
+        if src_shape is not None and dst_shape is not None and src_shape != dst_shape:
+            mapped = _resample_2d(src, src_shape, dst_shape)
             resampled_tensors += 1
-        mapped = _resample_array(src, base_nel)
+        elif len(src) == base_nel:
+            mapped = array.array("f", src)
+        else:
+            raise UniversalMergeError(
+                f"tensor {name}: cannot infer per-axis shape for width mapping")
         if sys.byteorder != "little":
             mapped.byteswap()
         payloads.append((name, base_nel, mapped.tobytes()))
@@ -306,6 +466,14 @@ def shape_mapping_reasons(
     resampled onto the base tensor layout.
     """
     reasons: list[str] = []
+    base_invalid = ckpt_mod.validate_summary(base_summary)
+    if base_invalid:
+        reasons.append("base_invalid:" + ",".join(base_invalid))
+    delta_invalid = ckpt_mod.validate_summary(delta_summary)
+    if delta_invalid:
+        reasons.append("delta_invalid:" + ",".join(delta_invalid))
+    if reasons:
+        return reasons
     base_names = [t.get("name") for t in base_summary.get("tensors") or []]
     delta_names = [t.get("name") for t in delta_summary.get("tensors") or []]
     if base_names != delta_names:
@@ -318,6 +486,8 @@ def shape_mapping_reasons(
         if key in base_geo or key in delta_geo:
             if base_geo.get(key) != delta_geo.get(key):
                 reasons.append(f"locked_geometry_mismatch:{key}")
+    base_elems = {t.get("name"): int(t.get("n_elems") or 0)
+                  for t in base_summary.get("tensors") or []}
     for tensor in base_summary.get("tensors") or []:
         if int(tensor.get("n_elems") or 0) <= 0:
             reasons.append(f"empty_base_tensor:{tensor.get('name')}")
@@ -325,6 +495,18 @@ def shape_mapping_reasons(
     for tensor in delta_summary.get("tensors") or []:
         if int(tensor.get("n_elems") or 0) <= 0:
             reasons.append(f"empty_delta_tensor:{tensor.get('name')}")
+            break
+    for tensor in delta_summary.get("tensors") or []:
+        name = str(tensor.get("name"))
+        delta_nel = int(tensor.get("n_elems") or 0)
+        base_nel = base_elems.get(tensor.get("name"), 0)
+        if delta_nel == base_nel:
+            continue
+        if infer_tensor_shape(name, base_geo, base_nel) is None:
+            reasons.append(f"unmapped_base_tensor:{name}")
+            break
+        if infer_tensor_shape(name, delta_geo, delta_nel) is None:
+            reasons.append(f"unmapped_delta_tensor:{name}")
             break
     return reasons
 

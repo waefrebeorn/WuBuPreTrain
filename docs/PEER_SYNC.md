@@ -37,9 +37,12 @@ whose width differs (`d_model`/`d_ff`), so a peer no longer has to be skipped
 just because its tensors have a different size:
 
 - Identical geometry is passed straight to `wubu_aether_outer`.
-- A width-only mismatch is mapped onto the base tensor layout by deterministic
-  linear resampling of every tensor, re-sealed with the base config
-  fingerprint, and handed to the outer optimizer.
+- A width-only mismatch is mapped onto the base tensor layout by per-axis
+  (row/column-aware) bilinear resampling of every tensor, re-sealed with the
+  base config fingerprint, and handed to the outer optimizer. Flattened
+  resampling is never used for 2-D matrices, so embedding rows stay aligned.
+- Invalid checkpoints (NaN/Inf, checksum or error flags) fail closed before
+  evaluation or merge classification instead of being treated as shape-only.
 - Structural mismatches (tensor names/layer count, vocabulary, context length,
   head count, loops, MLA/SSM/memory/MTP flags, tied embeddings, FFN activation)
   are rejected without producing an output file.
@@ -64,6 +67,11 @@ python3 tools/gpu_cluster/tests/test_peer_sync.py ./wubu_fast
 python3 tools/gpu_cluster/tests/test_universal_merge.py ./wubu_fast ./wubu_aether_outer
 ```
 
+Both suites are wired into `make eval-sync-cluster` and Gate DC in
+`scripts/wubu_regression_eval.sh`; a Gate DC wiring test fails if either
+invocation is removed.
+
 The tests build real tiny `.wubu` checkpoints, exercise same-shape and
-width-mismatched merges, assert structural mismatches are rejected, and verify
-that wrapper rejection leaves no output behind.
+width-mismatched merges, assert per-axis row/column resampling on embedding and
+FFN matrices, reject NaN peers before evaluation, assert structural mismatches
+are rejected, and verify that wrapper rejection leaves no output behind.

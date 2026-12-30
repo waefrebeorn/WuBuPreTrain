@@ -8,6 +8,7 @@ decisions are reproducible without training a full model.
 """
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import os
@@ -99,6 +100,70 @@ def make_checkpoint(binary: Path, workdir: Path, name: str, *,
     if proc.returncode != 0 or not out.is_file():
         raise RuntimeError(f"wubu_fast could not build {name}: {proc.stderr[-800:]}")
     return out
+
+
+def _per_axis_bilinear(src: array.array, src_shape: tuple[int, int],
+                       dst_shape: tuple[int, int]) -> array.array:
+    src_rows, src_cols = src_shape
+    dst_rows, dst_cols = dst_shape
+    row_resampled = [
+        universal_merge._resample_array(
+            src[r * src_cols:(r + 1) * src_cols], dst_cols)
+        for r in range(src_rows)
+    ]
+    out = array.array("f", [0.0]) * (dst_rows * dst_cols)
+    for c in range(dst_cols):
+        col = array.array("f", (row_resampled[r][c] for r in range(src_rows)))
+        mapped = universal_merge._resample_array(col, dst_rows)
+        for r in range(dst_rows):
+            out[r * dst_cols + c] = mapped[r]
+    return out
+
+
+def _close_enough(got: array.array, want: array.array, tol: float = 1e-5) -> bool:
+    return len(got) == len(want) and all(
+        abs(float(a) - float(b)) <= tol for a, b in zip(got, want))
+
+
+def test_width_mapping(base: Path, wide: Path, work: Path) -> None:
+    out = work / "width_resampled.wubu"
+    stats = universal_merge.resample_checkpoint(base, wide, out)
+    check(stats["resampled_tensors"] > 0,
+          "width-map: resample_checkpoint reports changed tensors")
+    base_summary = ckpt_mod.summarize_checkpoint(base)
+    wide_summary = ckpt_mod.summarize_checkpoint(wide)
+    out_summary = ckpt_mod.summarize_checkpoint(out)
+    check(not ckpt_mod.validate_summary(out_summary),
+          "width-map: resampled checkpoint validates")
+    check(not ckpt_mod.geometry_mismatches(base_summary, out_summary),
+          "width-map: resampled geometry matches base")
+
+    base_arrays = ckpt_mod.load_tensor_arrays(base)
+    wide_arrays = ckpt_mod.load_tensor_arrays(wide)
+    out_arrays = ckpt_mod.load_tensor_arrays(out)
+    base_d = int(base_summary["geometry"]["d_model"])
+    wide_d = int(wide_summary["geometry"]["d_model"])
+    base_ff = int(base_summary["geometry"]["d_ff"])
+    wide_ff = int(wide_summary["geometry"]["d_ff"])
+    vocab = int(base_summary["geometry"]["vocab_size"])
+
+    row_ok = True
+    for row in range(vocab):
+        src_row = wide_arrays["tok_emb"][row * wide_d:(row + 1) * wide_d]
+        expected = universal_merge._resample_array(src_row, base_d)
+        got = out_arrays["tok_emb"][row * base_d:(row + 1) * base_d]
+        if list(got) != list(expected):
+            row_ok = False
+            break
+    check(row_ok,
+          "width-map: tok_emb rows are resampled independently (no row mixing)")
+
+    expected_gate = _per_axis_bilinear(
+        wide_arrays["L0.w_gate"], (wide_ff, wide_d), (base_ff, base_d))
+    check(_close_enough(out_arrays["L0.w_gate"], expected_gate),
+          "width-map: FFN matrix uses per-axis bilinear interpolation")
+    check(len(out_arrays["L0.w_gate"]) == base_ff * base_d == len(base_arrays["L0.w_gate"]),
+          "width-map: FFN matrix has base geometry")
 
 
 def test_outer_boundary(outer_bin: Path, base: Path, wide: Path, work: Path) -> None:
@@ -345,6 +410,7 @@ def main() -> int:
         peer_ckpt = make_checkpoint(binary, work, "peer", d_model=48, steps=4)
 
         test_outer_boundary(outer_bin, base, wide, work)
+        test_width_mapping(base, wide, work)
         test_wrapper(outer_bin, base, wide, deep, work)
         test_peer_sync_integration(binary, outer_bin, local_ckpt, peer_ckpt, work)
         test_cli_flags()
