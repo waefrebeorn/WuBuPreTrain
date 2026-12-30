@@ -1090,6 +1090,13 @@ eval-wubuos-config-integrity: test_wubu_os_config_integrity
 	  --binary ./test_wubu_os_config_integrity \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_config_integrity_gate.json
 
+# Gate: wubuos config/memory anti-rollback (monotonic owner generation).
+# Thresholds live in the gate script; zero stale artifacts accepted.
+eval-wubuos-config-integrity-rollback: test_wubu_os_config_integrity_rollback
+	python3 scripts/wubu_os_config_integrity_rollback_gate.py \
+	  --binary ./test_wubu_os_config_integrity_rollback \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_config_integrity_rollback_gate.json
+
 # Independent wubuos audit log: recorder-authored keyed hash chain + trusted
 # count/head anchor (agent-authored/rewritten records fail closed).
 eval-wubuos-audit-log: test_wubu_os_audit_log
