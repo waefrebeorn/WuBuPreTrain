@@ -212,7 +212,8 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_omni_world.c \
         src/wubu_cli_wiring.c
 
-TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
+TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c \
+                   src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
                    src/wubu_ball_ttc.c \
   src/wubu_bitball.c \
@@ -223,7 +224,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_opt.c \
                    src/wubu_nemo_guard_eval.c
 
-TEST_SUITES := aether_sync anti_larp ball_linsep ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
+TEST_SUITES := aether_sync anti_larp arm3_self_teacher ball_linsep ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train \
                math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
                nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb omni_unify omni_world physics_scale \
@@ -1211,7 +1212,11 @@ test: check-headers gate-config $(TEST_BINS)
 	  n=0; \
 	  while :; do \
 	    s=$$(date +%s%N); \
-	    if flock $(WUBU_TEST_LOCK_DIR)/wubu_tests.lock $(TEST_ISO) ./$$t > $(WUBU_GATE_DIR)/logs/test/$$t.log 2>&1; then rc=0; else rc=$$?; fi; \
+	    	    	    	    RUN_PREFIX=""; \
+	    	    	    	    case " $(SERIAL_BATCH) " in \
+	    	    	    	      *" $$t "*) RUN_PREFIX="taskset -c 0" ;; \
+	    	    	    	    esac; \
+	    	    	    	    	    	    	    	    	    	    	    	    	    	    	    	    if flock $(WUBU_TEST_LOCK_DIR)/wubu_tests.lock $${RUN_PREFIX} $(TEST_ISO) ./$$t > $(WUBU_GATE_DIR)/logs/test/$$t.log 2>&1; then rc=0; else rc=$$?; fi; \
 	    e=$$(date +%s%N); \
 	    if [ "$$rc" -eq 0 ] || [ "$$n" -ge $(WUBU_PERF_RETRIES) ]; then break; fi; \
 	    case " $(SERIAL_BATCH) " in \

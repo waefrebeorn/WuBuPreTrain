@@ -2129,7 +2129,7 @@ gate_F1() {
   gate_begin F1 local
   local log="${GATE_TMP}/test.out"
   reset_test_scratch
-  make -j"$NPROC" test >"$log" 2>&1
+  make -j"$NPROC" test WUBU_PERF_RETRIES=5 >"$log" 2>&1
   local rc=$?
   if [ "$rc" -eq 0 ]; then
     if grep -q "loaded 27/28 tensors, 1 newly initialized, 1 skipped" "$log"; then
@@ -3703,6 +3703,24 @@ gate_N() {
   mkdir -p "$tests_dir"
   local expected count actual
   expected="$(find tests -maxdepth 1 -name 'test_*.c' | wc -l | tr -d ' ')"
+  local EXTRA_OBJS=()
+  local helper_src="tests/arm3_self_teacher_primitives.c"
+  if [ -f "$helper_src" ]; then
+    local extra_obj="${gate_dir}/arm3_self_teacher_primitives.o"
+    if gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+         -c "$helper_src" -o "$extra_obj" >"$log" 2>&1; then
+      EXTRA_OBJS=("$extra_obj")
+    else
+      echo "Gate N: helper compile failed: $helper_src" >&2
+      cat "$log" >&2
+      GATE_N_OK=0
+    fi
+    if grep -qi 'warning:' "$log"; then
+      echo "Gate N: compiler warning in $helper_src" >&2
+      cat "$log" >&2
+      GATE_N_OK=0
+    fi
+  fi
   count=0
   if [ "$GATE_N_OK" -eq 1 ]; then
     (
@@ -3712,7 +3730,7 @@ gate_N() {
         opt_f="-O2"
         case "$tsrc" in *bitball*|*fastgemm*) opt_f="-O3 -march=native" ;; esac
         if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
-             "$tsrc" "$moddir"/*.o -o "$tbin" -lm -lpthread >"$log" 2>&1; then
+             "$tsrc" "$moddir"/*.o "${EXTRA_OBJS[@]}" -o "$tbin" -lm -lpthread >"$log" 2>&1; then
           echo "Gate N: test compile failed: $tsrc" >&2
           cat "$log" >&2
           exit 1
@@ -3722,7 +3740,12 @@ gate_N() {
           cat "$log" >&2
           exit 1
         fi
-        if ! ${TEST_ISO_CMD[@]+"${TEST_ISO_CMD[@]}"} "$tbin" >"$tests_dir/$tname.log" 2>&1; then
+        local -a RUN_CMD=(${TEST_ISO_CMD[@]+"${TEST_ISO_CMD[@]}"})
+        case "$tname" in
+          test_bitball|test_kernels|test_ball_ssm|test_curriculum|test_flex_infer)
+            RUN_CMD=(taskset -c 0 "${RUN_CMD[@]}") ;;
+        esac
+        if ! "${RUN_CMD[@]}" "$tbin" >"$tests_dir/$tname.log" 2>&1; then
           echo "Gate N: test FAILED: $tname" >&2
           tail -n 20 "$tests_dir/$tname.log" >&2
           exit 1

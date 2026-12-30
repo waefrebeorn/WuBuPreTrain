@@ -1163,7 +1163,7 @@ static void test_llm_layer_gemv_benchmark(void)
                   "llm %s %s matrix quantize", dim_labels[shape],
                   labels[which]);
             WuBuBitBallBenchReport report;
-            uint32_t repeats = 12u;
+            uint32_t repeats = 120u;
 #ifdef __SANITIZE_ADDRESS__
             repeats = 2u;
 #endif
