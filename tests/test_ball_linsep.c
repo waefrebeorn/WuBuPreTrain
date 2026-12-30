@@ -8,6 +8,7 @@
  * linear hyperplanes is measured per class.
  */
 #include "wubu_ball_linsep.h"
+#include "wubu_model.h"
 #include "wubu_space.h"
 #include "wubu_sphere_layers.h"
 
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -930,6 +932,315 @@ static void test_edge_cases(void)
     wubu_ball_linsep_free(&bl);
 }
 
+static uint8_t real_byte_class(uint8_t b)
+{
+    if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) return 0u;
+    if (b >= '0' && b <= '9') return 1u;
+    if (b == ' ' || b == '\t' || b == '\n' || b == '\r') return 3u;
+    if (b >= 33u && b <= 126u) return 2u;
+    return 3u;
+}
+
+static uint8_t *real_read_file(const char *path, size_t *out_len)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz <= 0) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    if (got == 0u) { free(buf); return NULL; }
+    *out_len = got;
+    return buf;
+}
+
+static double real_clock_sec(clockid_t clk)
+{
+    struct timespec ts;
+    if (clock_gettime(clk, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static size_t real_nearest_centroid_acc(const double *pts, const int *labels,
+                                        size_t n_train, size_t n_test,
+                                        size_t dim, size_t n_classes,
+                                        double *centroids)
+{
+    memset(centroids, 0, n_classes * dim * sizeof(double));
+    size_t *counts = (size_t *)calloc(n_classes, sizeof(size_t));
+    if (!counts) return 0u;
+    for (size_t s = 0u; s < n_train; ++s) {
+        size_t c = (size_t)labels[s];
+        for (size_t i = 0u; i < dim; ++i) centroids[c * dim + i] += pts[s * dim + i];
+        counts[c]++;
+    }
+    for (size_t c = 0u; c < n_classes; ++c) {
+        if (counts[c] > 0u) {
+            double inv = 1.0 / (double)counts[c];
+            for (size_t i = 0u; i < dim; ++i) centroids[c * dim + i] *= inv;
+        }
+    }
+    size_t correct = 0u;
+    for (size_t s = n_train; s < n_train + n_test; ++s) {
+        int best = 0;
+        double best_d = INFINITY;
+        for (size_t c = 0u; c < n_classes; ++c) {
+            double dist = 0.0;
+            for (size_t i = 0u; i < dim; ++i) {
+                double diff = pts[s * dim + i] - centroids[c * dim + i];
+                dist += diff * diff;
+            }
+            if (dist < best_d) { best_d = dist; best = (int)c; }
+        }
+        if (best == labels[s]) correct++;
+    }
+    free(counts);
+    return correct;
+}
+
+static void test_real_checkpoint(void)
+{
+    printf("[Test 6] real embeddings: ball-linsep shell router vs live LM head\n");
+    const char *ckpt = getenv("WUBU_LINSEP_CKPT");
+    if (!ckpt || !ckpt[0]) ckpt = "/workspace/wubu-live/checkpoints/wubu.best.wubu";
+    const char *text_path = getenv("WUBU_LINSEP_TEXT");
+    if (!text_path || !text_path[0]) text_path = "docs/TRAINING_DIVERSIFICATION_DESIGN.md";
+
+    FILE *probe = fopen(ckpt, "rb");
+    if (!probe) {
+        printf("  SKIP real embeddings: checkpoint %s not readable\n", ckpt);
+        return;
+    }
+    fclose(probe);
+
+    size_t text_len = 0u;
+    uint8_t *text = real_read_file(text_path, &text_len);
+    if (!text || text_len < 4096u) {
+        free(text);
+        printf("  SKIP real embeddings: text %s too small\n", text_path);
+        return;
+    }
+
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_load(&m, ckpt) != 0) {
+        CHECK(0, "real checkpoint load %s", ckpt);
+        free(text);
+        return;
+    }
+    const uint32_t D = m.cfg.d_model;
+    size_t n_total = 8192u;
+    if (n_total + 1u > text_len) n_total = text_len - 1u;
+    size_t n_train = (n_total * 2u) / 3u;
+    size_t n_test = n_total - n_train;
+
+    double *pts = (double *)calloc(n_total * (size_t)D, sizeof(double));
+    int *labels = (int *)calloc(n_total, sizeof(int));
+    uint8_t *tgt_byte = (uint8_t *)calloc(n_total, 1u);
+    uint8_t *model_byte = (uint8_t *)calloc(n_total, 1u);
+    if (!pts || !labels || !tgt_byte || !model_byte) {
+        CHECK(0, "real embedding allocation");
+        wubu_free(&m);
+        free(text); free(pts); free(labels); free(tgt_byte); free(model_byte);
+        return;
+    }
+
+    WuBuState st;
+    if (wubu_state_init(&st, &m.cfg) != 0) {
+        CHECK(0, "real embedding state init");
+        wubu_free(&m);
+        free(text); free(pts); free(labels); free(tgt_byte); free(model_byte);
+        return;
+    }
+    float logits[WUBU_MODEL_MAX_VOCAB];
+    double model_sec = 0.0, model_cpu = 0.0;
+    for (size_t i = 0u; i < n_total; ++i) {
+        double t0 = real_clock_sec(CLOCK_MONOTONIC);
+        double c0 = real_clock_sec(CLOCK_PROCESS_CPUTIME_ID);
+        wubu_step_token(&m, &st, text[i], logits);
+        model_sec += real_clock_sec(CLOCK_MONOTONIC) - t0;
+        model_cpu += real_clock_sec(CLOCK_PROCESS_CPUTIME_ID) - c0;
+        tgt_byte[i] = text[i + 1u];
+        labels[i] = (int)real_byte_class(tgt_byte[i]);
+        uint32_t arg = 0u;
+        for (uint32_t v = 1u; v < 256u; ++v) {
+            if (logits[v] > logits[arg]) arg = v;
+        }
+        model_byte[i] = (uint8_t)arg;
+        for (uint32_t j = 0u; j < D; ++j) pts[i * (size_t)D + j] = (double)st.last_hidden[j];
+    }
+    wubu_state_free(&st);
+
+    double c_curv = (double)wubu_layer_curvature(&m, 0u);
+    if (!(c_curv > 0.0) || !isfinite(c_curv)) c_curv = 1.0;
+    double *ball_pts = (double *)calloc(n_total * (size_t)D, sizeof(double));
+    if (!ball_pts) {
+        CHECK(0, "real ball allocation");
+        wubu_free(&m);
+        free(text); free(pts); free(labels); free(tgt_byte); free(model_byte);
+        return;
+    }
+    double max_bn2 = 0.0;
+    for (size_t i = 0u; i < n_total; ++i) {
+        wubu_exp_map_zero_bounded(c_curv, pts + i * (size_t)D,
+                                  ball_pts + i * (size_t)D, (size_t)D);
+        double bn2 = wubu_vec_norm_sq(ball_pts + i * (size_t)D, (size_t)D);
+        if (bn2 > max_bn2) max_bn2 = bn2;
+    }
+
+    size_t correct_byte = 0u, correct_cls = 0u;
+    for (size_t i = n_train; i < n_total; ++i) {
+        if (model_byte[i] == tgt_byte[i]) correct_byte++;
+        if (real_byte_class(model_byte[i]) == (uint8_t)labels[i]) correct_cls++;
+    }
+
+    double *centroids = (double *)calloc(4u * (size_t)D, sizeof(double));
+    size_t raw_acc_n = centroids
+        ? real_nearest_centroid_acc(pts, labels, n_train, n_test, (size_t)D, 4u, centroids)
+        : 0u;
+    size_t ball_acc_n = centroids
+        ? real_nearest_centroid_acc(ball_pts, labels, n_train, n_test, (size_t)D, 4u, centroids)
+        : 0u;
+
+    WuBuBallLinsep bl;
+    const size_t k_feat = (size_t)WUBU_BALL_LINSEP_MAX_FEATURES;
+    int bl_ok = wubu_ball_linsep_init(&bl, (size_t)D, c_curv, k_feat, 4u, NULL) == 0;
+    CHECK(bl_ok, "real embedding ball-linsep init");
+    if (bl_ok) {
+        CHECK(wubu_ball_linsep_fit(&bl, ball_pts, labels, n_train, 1e-4) == 0,
+              "real embedding ball-linsep fit (4 byte classes)");
+
+        double feat[WUBU_BALL_LINSEP_MAX_FEATURES];
+        double scores[4];
+        size_t bl_correct = 0u;
+        for (size_t i = n_train; i < n_total; ++i) {
+            int pred = wubu_ball_linsep_classify(&bl, ball_pts + i * (size_t)D,
+                                                 feat, scores);
+            if (pred == labels[i]) bl_correct++;
+        }
+        printf("METRIC ball_linsep_real_model_byte_acc=%.6f\n",
+               (double)correct_byte / (double)n_test);
+        printf("METRIC ball_linsep_real_model_class_acc=%.6f\n",
+               (double)correct_cls / (double)n_test);
+        printf("METRIC ball_linsep_real_raw_centroid_acc=%.6f\n",
+               (double)raw_acc_n / (double)n_test);
+        printf("METRIC ball_linsep_real_ball_centroid_acc=%.6f\n",
+               (double)ball_acc_n / (double)n_test);
+        printf("METRIC ball_linsep_real_classifier_acc=%.6f\n",
+               (double)bl_correct / (double)n_test);
+        CHECK(bl_correct <= correct_cls,
+              "real scorer does not beat the live LM head at matched tokens "
+              "(%zu <= %zu) -> stays off by default",
+              bl_correct, correct_cls);
+        printf("METRIC ball_linsep_real_tokens=%zu train=%zu test=%zu\n",
+               n_total, n_train, n_test);
+        printf("METRIC ball_linsep_real_ckpt_step=%llu ckpt_tokens=%llu\n",
+               (unsigned long long)m.step, (unsigned long long)m.tokens_seen);
+        printf("METRIC ball_linsep_real_max_bn2=%.6f\n", max_bn2);
+        printf("METRIC ball_linsep_real_c=%.6f\n", c_curv);
+        size_t table_bytes = 4u * (k_feat + 1u) * sizeof(double);
+        printf("METRIC ball_linsep_real_static_table_bytes=%zu\n", table_bytes);
+        printf("METRIC ball_linsep_real_resident_bytes=%zu\n",
+               table_bytes + sizeof(WuBuBallLinsep) +
+               bl.n_landmarks * (size_t)D * sizeof(double) +
+               bl.n_features * (size_t)D * sizeof(double));
+
+        char seed[WUBU_BALL_LINSEP_MAX_SEED];
+        int seed_len = wubu_ball_linsep_pack_seed(&bl, seed, sizeof(seed));
+        CHECK(seed_len > 0, "real 4-class seed packs (%d bytes)", seed_len);
+        printf("METRIC ball_linsep_real_seed_bytes=%d\n", seed_len);
+
+        size_t seed_fit_classes = 0u;
+        size_t needed_256 = ((4u + 2u * 256u * (k_feat + 1u) + 2u) / 3u) * 4u;
+        printf("METRIC ball_linsep_real_seed_256_needed_chars=%zu\n", needed_256);
+        for (size_t cls = 1u; cls <= 256u; ++cls) {
+            size_t b64 = ((4u + 2u * cls * (k_feat + 1u) + 2u) / 3u) * 4u;
+            if (b64 <= (size_t)WUBU_BALL_LINSEP_MAX_SEED) seed_fit_classes = cls;
+        }
+        printf("METRIC ball_linsep_real_seed_max_classes=%zu\n", seed_fit_classes);
+        CHECK(seed_fit_classes >= 4u,
+              "4-class seed fits cap (%zu classes reachable)", seed_fit_classes);
+        CHECK(needed_256 > (size_t)WUBU_BALL_LINSEP_MAX_SEED,
+              "256-class seed overflows cap (needs %zu chars, cap %u)",
+              needed_256, (unsigned)WUBU_BALL_LINSEP_MAX_SEED);
+
+        if (seed_len > 0) {
+            WuBuBallLinsep bl_seed;
+            CHECK(wubu_ball_linsep_init(&bl_seed, (size_t)D, c_curv, k_feat, 4u,
+                                        seed) == 0,
+                  "real embedding seed unpack");
+            size_t seed_correct = 0u;
+            for (size_t i = n_train; i < n_total; ++i) {
+                int pred = wubu_ball_linsep_classify(&bl_seed,
+                                                     ball_pts + i * (size_t)D,
+                                                     NULL, NULL);
+                if (pred == labels[i]) seed_correct++;
+            }
+            printf("METRIC ball_linsep_real_seed_classifier_acc=%.6f\n",
+                   (double)seed_correct / (double)n_test);
+            double seed_acc_delta = fabs((double)seed_correct - (double)bl_correct) /
+                                    (double)n_test;
+            printf("METRIC ball_linsep_real_seed_acc_delta=%.6f\n", seed_acc_delta);
+            CHECK(seed_acc_delta <= 0.01,
+                  "packed seed matches full table within 1pp (delta=%.6f)",
+                  seed_acc_delta);
+            wubu_ball_linsep_free(&bl_seed);
+        }
+
+        double l_t0 = real_clock_sec(CLOCK_MONOTONIC);
+        double l_c0 = real_clock_sec(CLOCK_PROCESS_CPUTIME_ID);
+        int reps = 8;
+        size_t sink = 0u;
+        for (int r = 0; r < reps; ++r) {
+            for (size_t i = n_train; i < n_total; ++i) {
+                sink += (size_t)wubu_ball_linsep_classify(&bl,
+                                                          ball_pts + i * (size_t)D,
+                                                          feat, scores);
+            }
+        }
+        double l_wall = real_clock_sec(CLOCK_MONOTONIC) - l_t0;
+        double l_cpu = real_clock_sec(CLOCK_PROCESS_CPUTIME_ID) - l_c0;
+        double calls = (double)reps * (double)n_test;
+        double watts = 10.0;
+        const char *watts_env = getenv("WUBU_ENERGY_WATTS");
+        if (watts_env && watts_env[0]) {
+            double w = atof(watts_env);
+            if (w > 0.0) watts = w;
+        }
+        printf("METRIC ball_linsep_real_latency_ns_per_token=%.1f\n",
+               l_wall * 1e9 / calls);
+        printf("METRIC ball_linsep_real_cpu_ns_per_token=%.1f\n",
+               l_cpu * 1e9 / calls);
+        printf("METRIC ball_linsep_real_energy_uj_per_token=%.4f\n",
+               l_cpu * 1e6 * watts / calls);
+        printf("METRIC model_latency_ns_per_token=%.1f\n",
+               model_sec * 1e9 / (double)n_total);
+        printf("METRIC model_cpu_ns_per_token=%.1f\n",
+               model_cpu * 1e9 / (double)n_total);
+        printf("METRIC model_energy_uj_per_token=%.4f\n",
+               model_cpu * 1e6 * watts / (double)n_total);
+        printf("METRIC ball_linsep_real_params=%zu\n",
+               4u * (k_feat + 1u) + bl.n_landmarks * (size_t)D +
+               bl.n_features * (size_t)D);
+        printf("METRIC ball_linsep_real_sink=%zu\n", sink);
+        wubu_ball_linsep_free(&bl);
+    }
+
+    printf("METRIC ball_linsep_real_params_total=%zu\n", m.n_params);
+    free(centroids);
+    free(ball_pts);
+    free(pts);
+    free(labels);
+    free(tgt_byte);
+    free(model_byte);
+    free(text);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_recognizer();
@@ -937,6 +1248,7 @@ int main(void)
     test_sphere_layers();
     test_sphere_layers_chain();
     test_sphere_recognizer();
+    test_real_checkpoint();
     printf("\nball_linsep: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
