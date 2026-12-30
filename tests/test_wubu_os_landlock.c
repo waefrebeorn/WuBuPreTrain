@@ -151,19 +151,25 @@ static int write_text(const char *path, const char *text)
     return (written >= 0 && closed == 0) ? 0 : -1;
 }
 
-static int domain_with_root(WuBuOSLandlockDomain *domain, const char *root,
+static int domain_with_root(WuBuOSLandlockDomain **out, const char *root,
                             uint32_t access, int32_t abi_override)
 {
     WuBuOSLandlockCfg cfg;
-    int status;
+    *out = NULL;
 
     wubu_os_landlock_default_config(&cfg);
     cfg.abi_override = abi_override;
-    status = wubu_os_landlock_init(domain, &cfg);
+    WuBuOSLandlockDomain *domain = wubu_os_landlock_create(&cfg);
+    if (domain == NULL) {
+        return WUBU_OS_LANDLOCK_ENOMEM;
+    }
+    int status = wubu_os_landlock_add_root(domain, root, access);
     if (status != WUBU_OS_LANDLOCK_OK) {
+        wubu_os_landlock_destroy(domain);
         return status;
     }
-    return wubu_os_landlock_add_root(domain, root, access);
+    *out = domain;
+    return WUBU_OS_LANDLOCK_OK;
 }
 
 static int add_root_if_exists(WuBuOSLandlockDomain *domain, const char *path,
@@ -175,49 +181,61 @@ static int add_root_if_exists(WuBuOSLandlockDomain *domain, const char *path,
     return wubu_os_landlock_add_root(domain, path, rights);
 }
 
-static int build_interpreter_domain(WuBuOSLandlockDomain *domain,
+static int build_interpreter_domain(WuBuOSLandlockDomain **out,
                                     const Fixture *fx)
 {
     WuBuOSLandlockCfg cfg;
     int status;
 
+    *out = NULL;
     wubu_os_landlock_default_config(&cfg);
-    status = wubu_os_landlock_init(domain, &cfg);
-    if (status != WUBU_OS_LANDLOCK_OK) {
-        return status;
+    WuBuOSLandlockDomain *domain = wubu_os_landlock_create(&cfg);
+    if (domain == NULL) {
+        return WUBU_OS_LANDLOCK_ENOMEM;
     }
     status = add_root_if_exists(domain, "/usr",
                                 WUBU_OS_LANDLOCK_ACCESS_READ |
                                 WUBU_OS_LANDLOCK_ACCESS_EXECUTE);
     if (status != WUBU_OS_LANDLOCK_OK) {
+        wubu_os_landlock_destroy(domain);
         return status;
     }
     status = add_root_if_exists(domain, "/bin",
                                 WUBU_OS_LANDLOCK_ACCESS_READ |
                                 WUBU_OS_LANDLOCK_ACCESS_EXECUTE);
     if (status != WUBU_OS_LANDLOCK_OK) {
+        wubu_os_landlock_destroy(domain);
         return status;
     }
     status = add_root_if_exists(domain, "/lib",
                                 WUBU_OS_LANDLOCK_ACCESS_READ |
                                 WUBU_OS_LANDLOCK_ACCESS_EXECUTE);
     if (status != WUBU_OS_LANDLOCK_OK) {
+        wubu_os_landlock_destroy(domain);
         return status;
     }
     status = add_root_if_exists(domain, "/lib64",
                                 WUBU_OS_LANDLOCK_ACCESS_READ |
                                 WUBU_OS_LANDLOCK_ACCESS_EXECUTE);
     if (status != WUBU_OS_LANDLOCK_OK) {
+        wubu_os_landlock_destroy(domain);
         return status;
     }
     status = add_root_if_exists(domain, "/dev/null",
                                 WUBU_OS_LANDLOCK_ACCESS_READ |
                                 WUBU_OS_LANDLOCK_ACCESS_WRITE);
     if (status != WUBU_OS_LANDLOCK_OK) {
+        wubu_os_landlock_destroy(domain);
         return status;
     }
-    return wubu_os_landlock_add_root(domain, fx->root,
-                                     WUBU_OS_LANDLOCK_ACCESS_READ);
+    status = wubu_os_landlock_add_root(domain, fx->root,
+                                       WUBU_OS_LANDLOCK_ACCESS_READ);
+    if (status != WUBU_OS_LANDLOCK_OK) {
+        wubu_os_landlock_destroy(domain);
+        return status;
+    }
+    *out = domain;
+    return WUBU_OS_LANDLOCK_OK;
 }
 
 typedef int (*ChildFn)(void *arg);
@@ -263,16 +281,16 @@ static int child_baseline_reads(void *arg)
 static int child_allowed_read(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->root,
                                   WUBU_OS_LANDLOCK_ACCESS_READ, 0);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -282,16 +300,16 @@ static int child_allowed_read(void *arg)
 static int child_outside_read_denied(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->root,
                                   WUBU_OS_LANDLOCK_ACCESS_READ, 0);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -304,16 +322,16 @@ static int child_outside_read_denied(void *arg)
 static int child_etc_passwd_denied(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->root,
                                   WUBU_OS_LANDLOCK_ACCESS_READ, 0);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -329,16 +347,16 @@ static int child_etc_passwd_denied(void *arg)
 static int child_read_only_write_denied(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->root,
                                   WUBU_OS_LANDLOCK_ACCESS_READ, 0);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -354,17 +372,17 @@ static int child_read_only_write_denied(void *arg)
 static int child_rw_write_allowed(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->rw,
                                   WUBU_OS_LANDLOCK_ACCESS_READ |
                                   WUBU_OS_LANDLOCK_ACCESS_WRITE, 0);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -377,17 +395,17 @@ static int child_rw_write_allowed(void *arg)
 static int child_outside_write_denied(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->rw,
                                   WUBU_OS_LANDLOCK_ACCESS_READ |
                                   WUBU_OS_LANDLOCK_ACCESS_WRITE, 0);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -400,15 +418,15 @@ static int child_outside_write_denied(void *arg)
 static int child_interpreter_inside(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = build_interpreter_domain(&domain, fx);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -419,15 +437,15 @@ static int child_interpreter_inside(void *arg)
 static int child_interpreter_outside(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = build_interpreter_domain(&domain, fx);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -438,38 +456,38 @@ static int child_interpreter_outside(void *arg)
 static int child_empty_roots(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockCfg cfg;
     WuBuOSLandlockReport report;
 
     (void)fx;
     wubu_os_landlock_default_config(&cfg);
-    if (wubu_os_landlock_init(&domain, &cfg) != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+    domain = wubu_os_landlock_create(&cfg);
+    if (domain == NULL) {
         return 10;
     }
-    if (wubu_os_landlock_enforce(&domain, &report) != WUBU_OS_LANDLOCK_OK ||
+    if (wubu_os_landlock_enforce(domain, &report) != WUBU_OS_LANDLOCK_OK ||
         !report.enforced) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 11;
     }
-    wubu_os_landlock_destroy(&domain);
+    wubu_os_landlock_destroy(domain);
     return raw_read_ok(fx->inside_file) ? 12 : 0;
 }
 
 static int child_unsupported(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->root,
                                   WUBU_OS_LANDLOCK_ACCESS_READ, -1);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_ENOSYS) {
         return 11;
     }
@@ -482,16 +500,16 @@ static int child_unsupported(void *arg)
 static int child_missing_root(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->missing_dir,
                                   WUBU_OS_LANDLOCK_ACCESS_READ, 0);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_EOPEN) {
         return 11;
     }
@@ -504,17 +522,17 @@ static int child_missing_root(void *arg)
 static int child_abi_subset(void *arg)
 {
     const Fixture *fx = (const Fixture *)arg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     WuBuOSLandlockReport report;
     int status = domain_with_root(&domain, fx->root,
                                   WUBU_OS_LANDLOCK_ACCESS_READ |
                                   WUBU_OS_LANDLOCK_ACCESS_WRITE, 1);
     if (status != WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return 10;
     }
-    status = wubu_os_landlock_enforce(&domain, &report);
-    wubu_os_landlock_destroy(&domain);
+    status = wubu_os_landlock_enforce(domain, &report);
+    wubu_os_landlock_destroy(domain);
     if (status != WUBU_OS_LANDLOCK_OK || !report.enforced) {
         return 11;
     }
@@ -533,7 +551,7 @@ static int child_abi_subset(void *arg)
 static bool run_config_validation_tests(const Fixture *fx)
 {
     WuBuOSLandlockCfg cfg;
-    WuBuOSLandlockDomain domain;
+    WuBuOSLandlockDomain *domain = NULL;
     const uint32_t read_only = WUBU_OS_LANDLOCK_ACCESS_READ;
 
     wubu_os_landlock_default_config(&cfg);
@@ -557,40 +575,41 @@ static bool run_config_validation_tests(const Fixture *fx)
 
     wubu_os_landlock_default_config(&cfg);
     cfg.max_roots = 1u;
-    if (wubu_os_landlock_init(&domain, &cfg) != WUBU_OS_LANDLOCK_OK) {
+    domain = wubu_os_landlock_create(&cfg);
+    if (domain == NULL) {
         return false;
     }
-    if (wubu_os_landlock_add_root(&domain, "relative/path", read_only) !=
+    if (wubu_os_landlock_add_root(domain, "relative/path", read_only) !=
         WUBU_OS_LANDLOCK_EINVAL) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return false;
     }
-    if (wubu_os_landlock_add_root(&domain, "/tmp/../etc", read_only) !=
+    if (wubu_os_landlock_add_root(domain, "/tmp/../etc", read_only) !=
         WUBU_OS_LANDLOCK_EINVAL) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return false;
     }
-    if (wubu_os_landlock_add_root(&domain, fx->root, 0u) !=
+    if (wubu_os_landlock_add_root(domain, fx->root, 0u) !=
         WUBU_OS_LANDLOCK_EINVAL) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return false;
     }
-    if (wubu_os_landlock_add_root(&domain, fx->root, 1u << 7) !=
+    if (wubu_os_landlock_add_root(domain, fx->root, 1u << 7) !=
         WUBU_OS_LANDLOCK_EINVAL) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return false;
     }
-    if (wubu_os_landlock_add_root(&domain, fx->root, read_only) !=
+    if (wubu_os_landlock_add_root(domain, fx->root, read_only) !=
         WUBU_OS_LANDLOCK_OK) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return false;
     }
-    if (wubu_os_landlock_add_root(&domain, fx->root, read_only) !=
+    if (wubu_os_landlock_add_root(domain, fx->root, read_only) !=
         WUBU_OS_LANDLOCK_EFULL) {
-        wubu_os_landlock_destroy(&domain);
+        wubu_os_landlock_destroy(domain);
         return false;
     }
-    wubu_os_landlock_destroy(&domain);
+    wubu_os_landlock_destroy(domain);
     return true;
 }
 

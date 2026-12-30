@@ -18,10 +18,10 @@
 /* ------------------------------------------------------------------------- */
 
 int shell_commit_action(WuBuOSShellSession *s, const char *cwd_rel,
-                               const char *cmd_redacted, int policy,
-                               bool escape, int exit_code, int term_signal,
-                               bool timed_out, bool cancelled, uint64_t duration_us,
-                               const ShellTelemetry *tmpl, uint64_t *out_seq)
+                        const char *cmd_redacted, WuBuOSShellPolicy policy,
+                        bool escape, int exit_code, int term_signal,
+                        bool timed_out, bool cancelled, uint64_t duration_us,
+                        const ShellTelemetry *tmpl, uint64_t *out_seq)
 {
     if (s->journal_records >= s->cfg.max_journal_records) {
         return WUBU_OS_SHELL_EFULL;
@@ -31,7 +31,7 @@ int shell_commit_action(WuBuOSShellSession *s, const char *cwd_rel,
     r.seq = s->seq + 1u;
     snprintf(r.cwd, sizeof(r.cwd), "%s", cwd_rel);
     snprintf(r.cmd, sizeof(r.cmd), "%s", cmd_redacted);
-    r.policy = policy;
+    r.policy = (int)policy;
     r.escape = escape ? 1 : 0;
     r.exit_code = exit_code;
     r.term_signal = term_signal;
@@ -60,7 +60,7 @@ int shell_commit_action(WuBuOSShellSession *s, const char *cwd_rel,
 
     ShellTelemetry t = *tmpl;
     t.seq = r.seq;
-    t.policy = policy == 0 ? "allow" : "deny";
+    t.policy = policy == WUBU_OS_SHELL_POLICY_ALLOW ? "allow" : "deny";
     t.escape = escape;
     t.exit_code = exit_code;
     t.term_signal = term_signal;

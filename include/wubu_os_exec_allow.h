@@ -125,7 +125,7 @@ typedef struct {
     char path[WUBU_OS_EXEC_ALLOW_PATH_MAX];
 } WuBuOSExecAllowEntry;
 
-typedef struct {
+typedef struct WuBuOSExecAllow {
     WuBuOSExecAllowCfg    cfg;
     int                   root_fd;
     char                  root_real[WUBU_OS_EXEC_ALLOW_PATH_MAX];

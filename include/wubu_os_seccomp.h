@@ -80,7 +80,7 @@ typedef struct {
     uint32_t group;                  /* WuBuOSSeccompGroup                       */
 } WuBuOSSeccompRule;
 
-typedef struct {
+typedef struct WuBuOSSeccompPolicy {
     WuBuOSSeccompCfg cfg;
     WuBuOSSeccompRule allow[WUBU_OS_SECCOMP_MAX_ALLOW];
     uint32_t allow_count;

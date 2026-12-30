@@ -27,7 +27,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "wubu_model.h"
+typedef struct WuBuModel WuBuModel;
+typedef struct WuBuConfig WuBuConfig;
+
+#define WUBU_SCALE_TRACKER_MAX_CURV 16u
 
 typedef enum {
     WUBU_SCALE_MODE_OFF = 0,
@@ -111,7 +114,7 @@ typedef struct {
     double   prev_bpc;
     uint64_t prev_step;
     uint32_t n_curv;
-    double   prev_curv[WUBU_MODEL_MAX_LAYERS];
+    double   prev_curv[WUBU_SCALE_TRACKER_MAX_CURV];
 } WuBuPhysicsTracker;
 
 /* Captured baseline telemetry for loss-adaptive relative pressure decisions.
@@ -242,17 +245,6 @@ typedef struct {
     char     error[192];
 } WuBuFamilyApplyReport;
 
-/* Global-attention ball-LoRA tangent adapter (compact low-rank adaptation). */
-typedef struct {
-    size_t   n_layers;
-    size_t   dim;
-    size_t   rank;
-    double   alpha;
-    float   *A;        /* [n_layers * rank * dim] */
-    float   *B;        /* [n_layers * dim * rank] */
-    uint64_t steps;
-} WuBuBallLora;
-
 /* ---- Telemetry + controller ---- */
 void wubu_physics_tracker_init(WuBuPhysicsTracker *tracker);
 int  wubu_physics_telemetry(const WuBuModel *m,
@@ -335,21 +327,5 @@ int  wubu_scale_logits_delta(const WuBuModel *before, const WuBuModel *after,
                              const uint8_t *tokens, size_t seq_len,
                              double *out_max_abs);
 void wubu_scale_decision_name(WuBuScaleDecisionKind kind, char *buf, size_t cap);
-
-/* ---- Global-Attention Ball-LoRA adapter ---- */
-int  wubu_ball_lora_init(WuBuBallLora *lora, size_t n_layers, size_t dim,
-                         size_t rank, double alpha, uint64_t seed);
-void wubu_ball_lora_free(WuBuBallLora *lora);
-size_t wubu_ball_lora_params(const WuBuBallLora *lora);
-int  wubu_ball_lora_forward(const WuBuBallLora *lora, size_t layer,
-                            const float *x, float *y, size_t n_vec);
-int  wubu_ball_lora_backward(const WuBuBallLora *lora, size_t layer,
-                             const float *x, const float *dy,
-                             float *dx, float *dA, float *dB, size_t n_vec);
-int  wubu_ball_lora_step(WuBuBallLora *lora, size_t layer,
-                         const float *x, const float *dy,
-                         size_t n_vec, double lr);
-int  wubu_ball_lora_save(const WuBuBallLora *lora, const char *path);
-int  wubu_ball_lora_load(WuBuBallLora *lora, const char *path);
 
 #endif /* WUBU_PHYSICS_SCALE_H */

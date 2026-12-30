@@ -25,7 +25,7 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
 
     if (session->seq >= session->cfg.max_commands) {
         out->denied = true;
-        out->policy = 1;
+        out->policy = WUBU_OS_SHELL_POLICY_DENY;
         return WUBU_OS_SHELL_EFULL;
     }
 
@@ -44,14 +44,14 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
     tmpl.output_bytes = 0u;
 
     if (verdict.denied) {
-        out->policy = 1;
+        out->policy = WUBU_OS_SHELL_POLICY_DENY;
         out->denied = true;
         out->escape_attempt = verdict.escape;
         out->exit_code = 126;
         out->duration_us = 0u;
         tmpl.action = verdict.escape ? "deny_escape" : "deny_policy";
         uint64_t seq = 0u;
-        int crc = shell_commit_action(session, session->cwd_rel, redacted, 1,
+        int crc = shell_commit_action(session, session->cwd_rel, redacted, WUBU_OS_SHELL_POLICY_DENY,
                                       verdict.escape, 126, 0, false, false, 0u,
                                       &tmpl, &seq);
         out->seq = seq;
@@ -94,13 +94,13 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
             }
         }
         if (escape) {
-            out->policy = 1;
+            out->policy = WUBU_OS_SHELL_POLICY_DENY;
             out->denied = true;
             out->escape_attempt = true;
             out->exit_code = 126;
             tmpl.action = "deny_escape";
             uint64_t seq = 0u;
-            int crc = shell_commit_action(session, session->cwd_rel, redacted, 1,
+            int crc = shell_commit_action(session, session->cwd_rel, redacted, WUBU_OS_SHELL_POLICY_DENY,
                                           true, 126, 0, false, false, 0u, &tmpl,
                                           &seq);
             out->seq = seq;
@@ -115,14 +115,14 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
         snprintf(newcwd, sizeof(newcwd), "%s", rel[0] ? rel : ".");
         uint64_t seq = 0u;
         tmpl.action = "cd";
-        int crc = shell_commit_action(session, newcwd, redacted, 0, false, 0, 0,
+        int crc = shell_commit_action(session, newcwd, redacted, WUBU_OS_SHELL_POLICY_ALLOW, false, 0, 0,
                                       false, false, 0u, &tmpl, &seq);
         if (crc != WUBU_OS_SHELL_OK) return crc;
         snprintf(session->cwd_rel, sizeof(session->cwd_rel), "%s", newcwd);
         int rc2 = shell_cwd_abs_from_rel(session);
         if (rc2 != WUBU_OS_SHELL_OK) return rc2;
         out->seq = seq;
-        out->policy = 0;
+        out->policy = WUBU_OS_SHELL_POLICY_ALLOW;
         out->exit_code = 0;
         out->duration_us = 0u;
         session->stats.commands++;
@@ -167,14 +167,14 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
         }
     }
     if (!exec_ok) {
-        out->policy = 1;
+        out->policy = WUBU_OS_SHELL_POLICY_DENY;
         out->denied = true;
         out->escape_attempt = false;
         out->exit_code = 126;
         out->duration_us = 0u;
         tmpl.action = "deny_exec_allow";
         uint64_t seq = 0u;
-        int crc = shell_commit_action(session, session->cwd_rel, redacted, 1,
+        int crc = shell_commit_action(session, session->cwd_rel, redacted, WUBU_OS_SHELL_POLICY_DENY,
                                       false, 126, 0, false, false, 0u, &tmpl,
                                       &seq);
         out->seq = seq;
@@ -188,7 +188,7 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
     int exec_rc = shell_exec_command(session, command, out, interp_fd);
     if (exec_rc != WUBU_OS_SHELL_OK) return exec_rc;
 
-    out->policy = 0;
+    out->policy = WUBU_OS_SHELL_POLICY_ALLOW;
     out->denied = false;
     out->escape_attempt = false;
     out->seq = session->seq + 1u;
@@ -206,7 +206,7 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
     tmpl.cpu_us = out->cpu_us;
     tmpl.max_rss_kb = out->max_rss_kb;
     tmpl.output_bytes = out->output_bytes;
-    int crc = shell_commit_action(session, session->cwd_rel, redacted, 0, false,
+    int crc = shell_commit_action(session, session->cwd_rel, redacted, WUBU_OS_SHELL_POLICY_ALLOW, false,
                                   out->exit_code, out->term_signal,
                                   out->timed_out, out->cancelled,
                                   out->duration_us, &tmpl, &out->seq);
@@ -254,7 +254,70 @@ void wubu_os_shell_stats(const WuBuOSShellSession *session, WuBuOSShellStats *ou
     out->state_hash = session->state_hash;
 }
 
-const char *wubu_os_shell_policy_name(int policy)
+const WuBuOSShellStats *wubu_os_shell_session_stats(
+    const WuBuOSShellSession *session)
 {
-    return (policy == 0) ? "allow" : "deny";
+    return session ? &session->stats : NULL;
+}
+
+uint64_t wubu_os_shell_session_seq(const WuBuOSShellSession *session)
+{
+    return session ? session->seq : 0u;
+}
+
+const char *wubu_os_shell_session_dir(const WuBuOSShellSession *session)
+{
+    return session ? session->session_dir : NULL;
+}
+
+const char *wubu_os_shell_session_cwd_rel(const WuBuOSShellSession *session)
+{
+    return session ? session->cwd_rel : NULL;
+}
+
+const char *wubu_os_shell_session_artifact_dir(
+    const WuBuOSShellSession *session)
+{
+    return session ? session->artifact_dir : NULL;
+}
+
+const char *wubu_os_shell_session_journal_path(
+    const WuBuOSShellSession *session)
+{
+    return session ? session->journal_path : NULL;
+}
+
+const char *wubu_os_shell_session_telemetry_path(
+    const WuBuOSShellSession *session)
+{
+    return session ? session->telemetry_path : NULL;
+}
+
+const char *wubu_os_shell_session_exec_path_dir(
+    const WuBuOSShellSession *session)
+{
+    return session ? session->exec_path_dir : NULL;
+}
+
+bool wubu_os_shell_session_exec_path_ready(
+    const WuBuOSShellSession *session)
+{
+    return session ? session->exec_path_ready : false;
+}
+
+uint32_t wubu_os_shell_session_recover_rolled_back(
+    const WuBuOSShellSession *session)
+{
+    return session ? session->recover_rolled_back : 0u;
+}
+
+uint64_t wubu_os_shell_session_recover_torn_bytes(
+    const WuBuOSShellSession *session)
+{
+    return session ? session->recover_torn_bytes : 0u;
+}
+
+const char *wubu_os_shell_policy_name(WuBuOSShellPolicy policy)
+{
+    return (policy == WUBU_OS_SHELL_POLICY_ALLOW) ? "allow" : "deny";
 }

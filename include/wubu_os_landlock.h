@@ -19,7 +19,6 @@
 #define WUBU_OS_LANDLOCK_H
 
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -68,15 +67,7 @@ typedef struct {
     int      status;         /* WUBU_OS_LANDLOCK_* (OK on success)             */
 } WuBuOSLandlockReport;
 
-typedef struct {
-    WuBuOSLandlockCfg   cfg;
-    WuBuOSLandlockRoot *roots;
-    uint32_t            root_count;
-    uint32_t            root_cap;
-    uint32_t            abi;
-    uint64_t            handled_access_fs;
-    bool                enforced;
-} WuBuOSLandlockDomain;
+typedef struct WuBuOSLandlockDomain WuBuOSLandlockDomain;
 
 /* Probe the running kernel.  Returns the Landlock ABI (>= 1) and sets
  * *supported = true, or returns 0 with *supported = false when Landlock is
@@ -86,8 +77,9 @@ uint32_t wubu_os_landlock_query_abi(bool *supported);
 void wubu_os_landlock_default_config(WuBuOSLandlockCfg *cfg);
 int  wubu_os_landlock_validate_config(const WuBuOSLandlockCfg *cfg);
 
-int  wubu_os_landlock_init(WuBuOSLandlockDomain *domain,
-                           const WuBuOSLandlockCfg *cfg);
+/* Allocate and initialize a domain.  Returns NULL on allocation or config
+ * failure; the caller owns the handle until wubu_os_landlock_destroy(). */
+WuBuOSLandlockDomain *wubu_os_landlock_create(const WuBuOSLandlockCfg *cfg);
 
 /* Add one absolute anchor path.  access is a non-zero bitmask of
  * WUBU_OS_LANDLOCK_ACCESS_READ / _WRITE / _EXECUTE. */

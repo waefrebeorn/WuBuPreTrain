@@ -12,6 +12,7 @@
 #include "wubu_bitball.h"
 #include "wubu_ball_moe.h"
 #include "wubu_physics_scale.h"
+#include "wubu_ball_lora.h"
 #include "wubu_wizard_shard.h"
 #include "wubu_mother_seed_live.h"
 #include "wubu_ball_ttc.h"

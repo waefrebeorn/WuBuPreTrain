@@ -15,7 +15,7 @@
  */
 #define _GNU_SOURCE
 
-#include "wubu_os_landlock.h"
+#include "wubu_os_landlock_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -172,6 +172,17 @@ int wubu_os_landlock_init(WuBuOSLandlockDomain *domain,
     domain->root_cap = resolved.max_roots;
     domain->root_count = 0u;
     return WUBU_OS_LANDLOCK_OK;
+}
+
+WuBuOSLandlockDomain *wubu_os_landlock_create(const WuBuOSLandlockCfg *cfg)
+{
+    WuBuOSLandlockDomain *domain = calloc(1u, sizeof(*domain));
+    if (domain == NULL) return NULL;
+    if (wubu_os_landlock_init(domain, cfg) != WUBU_OS_LANDLOCK_OK) {
+        free(domain);
+        return NULL;
+    }
+    return domain;
 }
 
 static bool path_has_parent_component(const char *path)
@@ -416,5 +427,5 @@ void wubu_os_landlock_destroy(WuBuOSLandlockDomain *domain)
         return;
     }
     free(domain->roots);
-    memset(domain, 0, sizeof(*domain));
+    free(domain);
 }

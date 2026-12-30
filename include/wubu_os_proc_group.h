@@ -138,7 +138,7 @@ typedef struct {
     bool     in_use;
 } WuBuOSProcGroupTask;
 
-typedef struct {
+typedef struct WuBuOSProcGroup {
     WuBuOSProcGroupCfg cfg;
     WuBuOSProcGroupTask *tasks;
     WuBuOSProcGroupTraceEntry *trace;

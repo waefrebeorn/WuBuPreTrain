@@ -10,6 +10,8 @@
  *   6. three-cycle grow/train/shrink drift, closure, restoration, leak gate
  */
 #include "wubu_physics_scale.h"
+#include "wubu_ball_lora.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>

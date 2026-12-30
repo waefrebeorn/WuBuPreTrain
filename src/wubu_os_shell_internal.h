@@ -28,11 +28,53 @@
 
 #include "wubu_os_shell.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/resource.h>
+
+#include "wubu_os_exec_allow.h"
+#include "wubu_os_landlock.h"
+#include "wubu_os_proc_group.h"
+#include "wubu_os_seccomp.h"
+
+struct WuBuOSShellSession {
+    WuBuOSShellConfig cfg;
+    char     root_real[WUBU_OS_SHELL_PATH_MAX];
+    char     state_real[WUBU_OS_SHELL_PATH_MAX];
+    char     session_dir[WUBU_OS_SHELL_PATH_MAX];
+    char     journal_path[WUBU_OS_SHELL_PATH_MAX];
+    char     telemetry_path[WUBU_OS_SHELL_PATH_MAX];
+    char     artifact_dir[WUBU_OS_SHELL_PATH_MAX];
+    char     cwd_rel[WUBU_OS_SHELL_PATH_MAX];
+    char     cwd_abs[WUBU_OS_SHELL_PATH_MAX];
+    int      journal_fd;
+    int      telemetry_fd;
+    uint64_t seq;
+    uint64_t state_hash;
+    uint64_t journal_records;
+    uint64_t telemetry_events;
+    uint64_t journal_bytes;
+    uint64_t telemetry_bytes;
+    uint32_t recover_rolled_back;
+    uint64_t recover_torn_bytes;
+    bool     recovered;
+    _Atomic int cancel_requested;
+    bool     ready;
+    WuBuOSExecAllow *exec_allow;
+    WuBuOSExecAllow  implicit_exec;
+    char     implicit_interpreter[WUBU_OS_SHELL_PATH_MAX];
+    bool     implicit_exec_ready;
+    char     exec_path_dir[WUBU_OS_SHELL_PATH_MAX];
+    bool     exec_path_ready;
+    const WuBuOSSeccompPolicy *seccomp_policy;
+    WuBuOSLandlockDomain *landlock_domain;
+    WuBuOSProcGroup *proc_group;
+    uint64_t proc_group_task_id;
+    WuBuOSShellStats stats;
+};
 
 /* ---- tokenizer types (wubu_os_shell_tokenize.c) ---- */
 enum {
@@ -162,9 +204,9 @@ int shell_write_telemetry(WuBuOSShellSession *s, const ShellTelemetry *t);
 
 /* ---- commit (wubu_os_shell_commit.c) ---- */
 int shell_commit_action(WuBuOSShellSession *s, const char *cwd_rel,
-                        const char *cmd_redacted, int policy, bool escape,
-                        int exit_code, int term_signal, bool timed_out,
-                        bool cancelled, uint64_t duration_us,
+                        const char *cmd_redacted, WuBuOSShellPolicy policy,
+                        bool escape, int exit_code, int term_signal,
+                        bool timed_out, bool cancelled, uint64_t duration_us,
                         const ShellTelemetry *tmpl, uint64_t *out_seq);
 
 /* ---- reaping (wubu_os_shell_reap.c) ---- */

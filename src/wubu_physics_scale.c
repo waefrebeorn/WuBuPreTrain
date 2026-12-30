@@ -9,6 +9,8 @@
  * and a held-out BPC rollback guard.
  */
 #include "wubu_physics_scale.h"
+#include "wubu_ball_lora.h"
+#include "wubu_model.h"
 #include "wubu_plato_key.h"
 
 #include <math.h>

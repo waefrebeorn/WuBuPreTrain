@@ -50,7 +50,7 @@ struct WuBuOSSafety {
     WuBuOSEgress egress;
     WuBuOSTaintLog taint;
     WuBuOSNoteProvStore prov;
-    WuBuOSShellSession shell;
+    WuBuOSShellSession *shell;
     bool caps_ready;
     bool perm_ready;
     bool egress_ready;
@@ -193,7 +193,8 @@ static void os_safety_destroy(WuBuOS *os)
     if (!os || !os->safety) return;
     WuBuOSSafety *s = os->safety;
     if (s->shell_ready) {
-        (void)wubu_os_shell_session_close(&s->shell);
+        wubu_os_shell_session_destroy(s->shell);
+        s->shell = NULL;
         s->shell_ready = false;
     }
     if (s->taint_ready) {
@@ -331,7 +332,7 @@ static int os_safety_ensure_shell(WuBuOSSafety *s)
     scfg.allow_compound = false;
     scfg.allow_redirect = false;
     scfg.journal_sync = false;
-    int rc = wubu_os_shell_session_open(&s->shell, &scfg);
+    int rc = wubu_os_shell_session_create(&s->shell, &scfg);
     if (rc != WUBU_OS_SHELL_OK) return rc;
     s->shell_ready = true;
     return WUBU_OS_OK;
@@ -503,7 +504,7 @@ static int os_safety_outbox_release(void *ctx, const WuBuOSEffectRecord *record)
             rel->shell_denied = true;
             return -1;
         }
-        int rc = wubu_os_shell_session_run(&rel->os->safety->shell,
+        int rc = wubu_os_shell_session_run(rel->os->safety->shell,
                                            rel->call->expr, &rel->shell);
         if (rc != WUBU_OS_SHELL_OK || rel->shell.denied ||
             rel->shell.escape_attempt) {

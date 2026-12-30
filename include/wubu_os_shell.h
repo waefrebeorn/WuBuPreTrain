@@ -21,19 +21,23 @@
 #ifndef WUBU_OS_SHELL_H
 #define WUBU_OS_SHELL_H
 
-#include <stdatomic.h>
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
-
-#include "wubu_os_exec_allow.h"
-#include "wubu_os_landlock.h"
-#include "wubu_os_proc_group.h"
-#include "wubu_os_seccomp.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct WuBuOSExecAllow WuBuOSExecAllow;
+typedef struct WuBuOSLandlockDomain WuBuOSLandlockDomain;
+typedef struct WuBuOSProcGroup WuBuOSProcGroup;
+typedef struct WuBuOSSeccompPolicy WuBuOSSeccompPolicy;
+typedef struct WuBuOSShellSession WuBuOSShellSession;
+
+typedef enum {
+    WUBU_OS_SHELL_POLICY_ALLOW = 0,
+    WUBU_OS_SHELL_POLICY_DENY  = 1
+} WuBuOSShellPolicy;
 
 #define WUBU_OS_SHELL_PATH_MAX       1024u
 #define WUBU_OS_SHELL_ID_MAX         64u
@@ -92,7 +96,7 @@ typedef struct {
 
 typedef struct {
     uint64_t seq;
-    int      policy;                 /* 0 allow, 1 deny                     */
+    WuBuOSShellPolicy policy;        /* allow / deny                        */
     bool     escape_attempt;
     bool     denied;
     bool     timed_out;
@@ -141,57 +145,14 @@ typedef struct {
     char     cwd_rel[WUBU_OS_SHELL_PATH_MAX];
 } WuBuOSShellReplayReport;
 
-typedef struct {
-    WuBuOSShellConfig cfg;
-    char     root_real[WUBU_OS_SHELL_PATH_MAX];
-    char     state_real[WUBU_OS_SHELL_PATH_MAX];
-    char     session_dir[WUBU_OS_SHELL_PATH_MAX];
-    char     journal_path[WUBU_OS_SHELL_PATH_MAX];
-    char     telemetry_path[WUBU_OS_SHELL_PATH_MAX];
-    char     artifact_dir[WUBU_OS_SHELL_PATH_MAX];
-    char     cwd_rel[WUBU_OS_SHELL_PATH_MAX];
-    char     cwd_abs[WUBU_OS_SHELL_PATH_MAX];
-    int      journal_fd;
-    int      telemetry_fd;
-    uint64_t seq;
-    uint64_t state_hash;
-    uint64_t journal_records;
-    uint64_t telemetry_events;
-    uint64_t journal_bytes;
-    uint64_t telemetry_bytes;
-    uint32_t recover_rolled_back;
-    uint64_t recover_torn_bytes;
-    bool     recovered;
-    _Atomic int cancel_requested;
-    bool     ready;
-    /* Optional caller-owned exec-allow policy.  When attached, the shell
-     * interpreter and every path-like command word must be authorized by it,
-     * and the child PATH is restricted to allow-listed basenames. */
-    WuBuOSExecAllow *exec_allow;
-    WuBuOSExecAllow  implicit_exec;
-    char     implicit_interpreter[WUBU_OS_SHELL_PATH_MAX];
-    bool     implicit_exec_ready;
-    char     exec_path_dir[WUBU_OS_SHELL_PATH_MAX];
-    bool     exec_path_ready;
-    /* Optional caller-owned seccomp policy.  When attached, the child
-     * installs it immediately before fexecve; an install failure is fatal. */
-    const WuBuOSSeccompPolicy *seccomp_policy;
-    /* Optional caller-owned Landlock domain.  When attached, the child
-     * enforces it after chdir and before fexecve; failure refuses to exec. */
-    WuBuOSLandlockDomain *landlock_domain;
-    /* Optional caller-owned process-group confinement table.  When attached,
-     * each command child is enrolled as a task and manager cleanup signals
-     * route through wubu_os_proc_group_killpg(). */
-    WuBuOSProcGroup *proc_group;
-    uint64_t proc_group_task_id;
-    WuBuOSShellStats stats;
-} WuBuOSShellSession;
-
 void wubu_os_shell_default_config(WuBuOSShellConfig *cfg);
 int  wubu_os_shell_validate_config(const WuBuOSShellConfig *cfg);
 
-int  wubu_os_shell_session_open(WuBuOSShellSession *session,
-                                const WuBuOSShellConfig *cfg);
+/* Open a session and return its opaque handle.  Returns OK only when *out
+ * holds an owned session; release it with wubu_os_shell_session_destroy(). */
+int  wubu_os_shell_session_create(WuBuOSShellSession **out,
+                                  const WuBuOSShellConfig *cfg);
+
 /* Attach (or clear with NULL) a caller-owned executable allow policy.
  * When attached, shell interpreter launches are authorized through the
  * module and command-position path words must be allow-listed. */
@@ -215,6 +176,7 @@ int  wubu_os_shell_session_attach_proc_group(WuBuOSShellSession *session,
                                              uint64_t task_id);
 int  wubu_os_shell_session_cancel(WuBuOSShellSession *session);
 int  wubu_os_shell_session_close(WuBuOSShellSession *session);
+void wubu_os_shell_session_destroy(WuBuOSShellSession *session);
 
 /* Validate + journal + execute one action.  Fails closed on escapes. */
 int  wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
@@ -225,7 +187,26 @@ int  wubu_os_shell_session_replay(const WuBuOSShellSession *session,
                                   WuBuOSShellReplayReport *out);
 
 void wubu_os_shell_stats(const WuBuOSShellSession *session, WuBuOSShellStats *out);
-const char *wubu_os_shell_policy_name(int policy);
+const WuBuOSShellStats *wubu_os_shell_session_stats(
+    const WuBuOSShellSession *session);
+uint64_t wubu_os_shell_session_seq(const WuBuOSShellSession *session);
+const char *wubu_os_shell_session_dir(const WuBuOSShellSession *session);
+const char *wubu_os_shell_session_cwd_rel(const WuBuOSShellSession *session);
+const char *wubu_os_shell_session_artifact_dir(
+    const WuBuOSShellSession *session);
+const char *wubu_os_shell_session_journal_path(
+    const WuBuOSShellSession *session);
+const char *wubu_os_shell_session_telemetry_path(
+    const WuBuOSShellSession *session);
+const char *wubu_os_shell_session_exec_path_dir(
+    const WuBuOSShellSession *session);
+bool wubu_os_shell_session_exec_path_ready(
+    const WuBuOSShellSession *session);
+uint32_t wubu_os_shell_session_recover_rolled_back(
+    const WuBuOSShellSession *session);
+uint64_t wubu_os_shell_session_recover_torn_bytes(
+    const WuBuOSShellSession *session);
+const char *wubu_os_shell_policy_name(WuBuOSShellPolicy policy);
 
 #ifdef __cplusplus
 }

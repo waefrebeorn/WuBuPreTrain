@@ -9,6 +9,7 @@
  *   5. live JSON telemetry (params, FLOPs, peak RSS, max_bn2)
  */
 #include "wubu_physics_scale.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>

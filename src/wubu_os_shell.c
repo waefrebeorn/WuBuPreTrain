@@ -56,8 +56,8 @@ int shell_cwd_abs_from_rel(WuBuOSShellSession *s)
     return WUBU_OS_SHELL_OK;
 }
 
-int wubu_os_shell_session_open(WuBuOSShellSession *session,
-                               const WuBuOSShellConfig *cfg)
+static int shell_session_open_into(WuBuOSShellSession *session,
+                                   const WuBuOSShellConfig *cfg)
 {
     if (!session || !cfg) return WUBU_OS_SHELL_EINVAL;
     int vrc = wubu_os_shell_validate_config(cfg);
@@ -182,6 +182,22 @@ int wubu_os_shell_session_open(WuBuOSShellSession *session,
     return WUBU_OS_SHELL_OK;
 }
 
+int wubu_os_shell_session_create(WuBuOSShellSession **out,
+                                 const WuBuOSShellConfig *cfg)
+{
+    if (out == NULL || cfg == NULL) return WUBU_OS_SHELL_EINVAL;
+    *out = NULL;
+    WuBuOSShellSession *session = calloc(1u, sizeof(*session));
+    if (session == NULL) return WUBU_OS_SHELL_EINVAL;
+    int rc = shell_session_open_into(session, cfg);
+    if (rc != WUBU_OS_SHELL_OK) {
+        free(session);
+        return rc;
+    }
+    *out = session;
+    return WUBU_OS_SHELL_OK;
+}
+
 int wubu_os_shell_session_attach_exec_allow(WuBuOSShellSession *session,
                                             WuBuOSExecAllow *exec_allow)
 {
@@ -251,4 +267,11 @@ int wubu_os_shell_session_close(WuBuOSShellSession *session)
     session->exec_path_ready = false;
     session->ready = false;
     return WUBU_OS_SHELL_OK;
+}
+
+void wubu_os_shell_session_destroy(WuBuOSShellSession *session)
+{
+    if (session == NULL) return;
+    (void)wubu_os_shell_session_close(session);
+    free(session);
 }

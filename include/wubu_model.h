@@ -45,7 +45,7 @@ typedef enum {
     WUBU_SCALE_THIN16  = 3   /* 16L, d=96, H=6,  ff=256, ctx=64  (deep-thin 16-layer tiny) */
 } WuBuScalePreset;
 
-typedef struct {
+typedef struct WuBuConfig {
     uint32_t n_layers;
     uint32_t d_model;
     uint32_t n_heads;
@@ -185,7 +185,7 @@ typedef struct {
     float    curv_init_frac; /* curvature init as a fraction of the bounded upper limit (0 = legacy 2*floor) */
 } WuBuConfig;
 
-typedef struct {
+typedef struct WuBuModel {
     WuBuConfig cfg;
     size_t         n_params;
     float         *params;
