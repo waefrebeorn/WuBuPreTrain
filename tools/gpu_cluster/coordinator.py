@@ -1319,6 +1319,9 @@ def cmd_tick(args: argparse.Namespace) -> int:
         seed=args.seed,
         bundle_path=args.bundle or None,
         live=bool(args.live),
+        seed_ckpt=args.seed_ckpt or None,
+        export_ckpt=args.export_ckpt or None,
+        session_minutes=args.session_minutes,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report.get("ok") else 1
@@ -1411,6 +1414,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_tick.add_argument("--scale", default="base")
     p_tick.add_argument("--seed", type=int, default=42)
     p_tick.add_argument("--bundle", default="")
+    p_tick.add_argument(
+        "--seed-ckpt",
+        default="",
+        help="starting checkpoint when the store is empty; adopted later if it "
+             "scores better BPC than the cluster latest on the same validation data",
+    )
+    p_tick.add_argument(
+        "--export-ckpt",
+        default="",
+        help="atomically export the cluster's latest accepted checkpoint here",
+    )
+    p_tick.add_argument(
+        "--session-minutes",
+        type=float,
+        default=0.0,
+        help="size each session by wall time (minutes), saving before the deadline",
+    )
     p_tick.add_argument(
         "--live",
         action="store_true",

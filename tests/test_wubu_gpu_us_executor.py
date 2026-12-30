@@ -53,18 +53,39 @@ class FakeKaggleRunner:
         self.remote_output: dict[str, bytes] = {}
         self.fail_dataset_delete = False
 
-    def __call__(self, argv, *, timeout=120.0):
+    def __call__(self, argv, *, timeout=120.0, env=None):
         self.calls.append([str(arg) for arg in argv])
         args = [str(arg) for arg in argv[1:]]
         if args[:2] == ["config", "view"]:
             return us_mod.CLIRunResult(argv, 0, f"- username: {self.username}\n", "")
         if args[:2] == ["datasets", "create"]:
             stage = Path(args[args.index("-p") + 1])
+            metadata = json.loads(
+                (stage / "dataset-metadata.json").read_text(encoding="utf-8")
+            )
+            licenses = metadata.get("licenses")
+            if (
+                not isinstance(licenses, list)
+                or len(licenses) != 1
+                or not isinstance(licenses[0], dict)
+                or not licenses[0].get("name")
+            ):
+                return us_mod.CLIRunResult(
+                    argv,
+                    1,
+                    "",
+                    "Invalid dataset metadata: 'licenses' is a required property",
+                )
+            if not re.fullmatch(
+                r"[a-z0-9]+(?:[_-][a-z0-9]+)*/[a-z0-9]+(?:[_-][a-z0-9]+)*",
+                metadata.get("id", ""),
+            ):
+                return us_mod.CLIRunResult(
+                    argv, 1, "", "Invalid dataset metadata: bad id"
+                )
             self.dataset_stage = {
                 "files": sorted(path.name for path in stage.iterdir()),
-                "metadata": json.loads(
-                    (stage / "dataset-metadata.json").read_text(encoding="utf-8")
-                ),
+                "metadata": metadata,
                 "bundle": (stage / "wubu_src_bundle.tar.gz").read_bytes(),
                 "resume": (
                     (stage / "resume.wubu").read_bytes()
@@ -351,7 +372,10 @@ class KaggleExecutorTests(_USExecutorTestCase):
         self.assertIn("--accelerator", pushed[0])
 
         dataset = runner.dataset_stage
-        self.assertTrue(dataset["metadata"]["isPrivate"])
+        # Kaggle's create schema requires exactly one license entry; privacy
+        # comes from the CLI default (no --public flag is passed).
+        self.assertEqual(len(dataset["metadata"]["licenses"]), 1)
+        self.assertNotIn("--public", runner.calls[1])
         self.assertEqual(dataset["bundle"], self.bundle_bytes)
         self.assertEqual(dataset["resume"], self.resume_bytes)
 
@@ -673,6 +697,67 @@ class USExecutorAuthDetectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for command in ("allocate", "put-file", "get-file", "run-script", "release"):
             self.assertIn(command, result.stdout)
+
+
+class ProviderPathAndUploadValidationTests(unittest.TestCase):
+    def test_provider_env_prepends_wubu_gpu_venv_bin_and_finds_kaggle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wubu_venv_bin_") as tmp:
+            venv = Path(tmp)
+            bin_dir = venv / "bin"
+            bin_dir.mkdir()
+            kaggle = bin_dir / "kaggle"
+            kaggle.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            kaggle.chmod(0o755)
+            (bin_dir / "python").symlink_to(sys.executable)
+            with mock.patch.dict(
+                os.environ,
+                {"WUBU_GPU_VENV": str(venv), "PATH": "/usr/bin:/bin"},
+                clear=False,
+            ):
+                env = us_mod.provider_env({"WUBU_GPU_VENV": str(venv), "PATH": "/usr/bin:/bin"})
+                self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bin_dir))
+                found = us_mod.KaggleCLI.discover_binary()
+                self.assertEqual(found, kaggle)
+
+    def test_kaggle_upload_rejects_invalid_dataset_ref_before_cli(self) -> None:
+        runner = FakeKaggleRunner()
+        backend = us_mod.KaggleBackend(
+            us_mod.KaggleCLI(binary=Path("/bin/true"), runner=runner)
+        )
+        session = us_mod.KaggleSession(
+            provider_key=us_mod.KAGGLE_PROVIDER_KEY,
+            username="fakeuser",
+            slug="valid-slug",
+            kernel_ref="fakeuser/valid-slug",
+            dataset_ref="someone-else/valid-slug-data",
+        )
+        with self.assertRaises(us_mod.UploadError):
+            backend.upload(
+                session, bundle_bytes=b"bundle", resume_bytes=None
+            )
+        self.assertEqual(runner.calls, [])
+
+    def test_kaggle_upload_metadata_matches_cli_schema(self) -> None:
+        runner = FakeKaggleRunner()
+        backend = us_mod.KaggleBackend(
+            us_mod.KaggleCLI(binary=Path("/bin/true"), runner=runner)
+        )
+        session = us_mod.KaggleSession(
+            provider_key=us_mod.KAGGLE_PROVIDER_KEY,
+            username="fakeuser",
+            slug="valid-slug",
+            kernel_ref="fakeuser/valid-slug",
+            dataset_ref="fakeuser/valid-slug-data",
+        )
+        result = backend.upload(session, bundle_bytes=b"bundle", resume_bytes=None)
+        self.assertEqual(result["dataset"], "fakeuser/valid-slug-data")
+        metadata = runner.dataset_stage["metadata"]
+        self.assertEqual(metadata["id"], "fakeuser/valid-slug-data")
+        self.assertEqual(len(metadata["licenses"]), 1)
+        create_call = next(
+            call for call in runner.calls if call[1:3] == ["datasets", "create"]
+        )
+        self.assertNotIn("--public", create_call)
 
 
 if __name__ == "__main__":

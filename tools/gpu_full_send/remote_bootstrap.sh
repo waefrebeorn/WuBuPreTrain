@@ -19,6 +19,7 @@ fi
 cd "$ROOT_DIR"
 
 STEPS="${WUBU_STEPS:-500}"
+LR_HORIZON="${WUBU_LR_HORIZON:-0}"
 BATCH="${WUBU_BATCH:-16}"
 WORKERS="${WUBU_WORKERS:-4}"
 SCALE="${WUBU_SCALE:-base}"
@@ -48,6 +49,7 @@ Usage: remote_bootstrap.sh [options]
 
 Options:
   --steps N          Training steps for this session (default: 500)
+  --lr-horizon N     Fixed LR schedule horizon across resumes (0 = use steps)
   --batch N          Batch size (default: 16)
   --workers N        Data workers (default: 4)
   --scale NAME       WuBu scale preset (default: base)
@@ -72,6 +74,7 @@ SANITY_STEPS_DEFAULT="$SANITY_STEPS"
 while [ $# -gt 0 ]; do
   case "$1" in
     --steps) STEPS="$2"; shift 2 ;;
+    --lr-horizon) LR_HORIZON="$2"; shift 2 ;;
     --batch) BATCH="$2"; shift 2 ;;
     --workers) WORKERS="$2"; shift 2 ;;
     --scale) SCALE="$2"; shift 2 ;;
@@ -300,7 +303,9 @@ while [ "$ATTEMPT" -lt "$STREAM_RETRIES" ] 2>/dev/null || [ "$ATTEMPT" -eq 0 ]; 
   ( python3 scripts/stream_parquet.py "${MEGA_ARGS[@]}" --seed "$SEED" 2>>"$TRAIN_LOG" \
       | ./wubu_fast --stream-stdin ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
           --save "$SAVE" --save-opt \
-          --steps "$STEPS" --batch "$BATCH" --workers "$WORKERS" --scale "$SCALE" \
+          --steps "$STEPS" --lr-horizon "$LR_HORIZON" \
+          --batch "$BATCH" --workers "$WORKERS" --scale "$SCALE" \
+          --gpu-backend "$BACKEND" \
           ${MAX_SECONDS_ARGS[@]+"${MAX_SECONDS_ARGS[@]}"} >>"$TRAIN_LOG" 2>&1 ) &
   TRAIN_PID="$!"
 
@@ -375,12 +380,22 @@ if [ -f "$SAVE" ]; then
   CHECKPOINT_SHA="$(sha256sum "$SAVE" 2>/dev/null | awk '{print $1}')"
 fi
 
+# Fail closed if a GPU backend was selected but the training run silently
+# fell back to CPU: the live cluster must train on the device.
+if [ "$TRAIN_RC" -eq 0 ] && [ "$BACKEND" != "cpu" ]; then
+  if ! grep -q "\[WuBu GPU TRAIN\] backend=$BACKEND on_device=yes" "$TRAIN_LOG"; then
+    echo "[bootstrap] ERROR: requested --gpu-backend $BACKEND but training did not run on device" >&2
+    tail -n 20 "$TRAIN_LOG" >&2
+    exit 1
+  fi
+fi
+
 python3 - "$SAVE" "$BACKEND" "$CPU_FEATURES" "$STEPS" "$STAGE" "$TRAIN_RC" "$ATTEMPT" \
-  "$TRAIN_LOG" "$GPU_UTIL" "$CHECKPOINT_SHA" "$CLUSTER_SHARD" "$SEED" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
+  "$TRAIN_LOG" "$GPU_UTIL" "$CHECKPOINT_SHA" "$CLUSTER_SHARD" "$SEED" "$GPU_REQUESTED" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
 import json, os, re, sys, time
 save, backend, cpu_features, steps, stage = sys.argv[1:6]
 train_rc, attempts = int(sys.argv[6]), int(sys.argv[7])
-train_log, gpu_util, checkpoint_sha, shard, seed = sys.argv[8:13]
+train_log, gpu_util, checkpoint_sha, shard, seed, requested_backend = sys.argv[8:14]
 try:
     size = os.path.getsize(save)
 except OSError:

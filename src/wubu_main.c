@@ -3025,7 +3025,7 @@ static void print_usage(const char *prog)
     printf("Usage:\n");
     printf("  Train:  %s --train <train.txt> [--val <val.txt>] [--scale tiny|base|cluster|thin16] [--euclid]\n"
            "             [--d-model D] [--n-layers L] [--n-heads H] [--ctx-len C] [--ff N]\n"
-           "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
+           "             [--steps N] [--lr-horizon N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F] [--curv-init-frac F]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
@@ -5130,6 +5130,7 @@ int main(int argc, char **argv)
     const char *dist_master    = "127.0.0.1";
 
     int    steps       = 600;
+    int    lr_horizon  = 0;
     double max_seconds = 0.0;
     int    batch_size  = 8;
     int    workers     = 4;
@@ -6461,6 +6462,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--dist-master") == 0 && i + 1 < argc) dist_master = argv[++i];
         else if (strcmp(argv[i], "--dist-port") == 0 && i + 1 < argc)  dist_port  = atoi(argv[++i]);
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc)        steps        = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--lr-horizon") == 0 && i + 1 < argc)   lr_horizon   = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc)  max_seconds  = atof(argv[++i]);
         else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc)        batch_size   = atoi(argv[++i]);
         else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc)      workers      = atoi(argv[++i]);
@@ -7325,6 +7327,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: --steps %d out of accepted range [1, +inf)\n", steps);
             return 2;
         }
+        if (lr_horizon < 0) {
+            fprintf(stderr, "ERROR: --lr-horizon %d out of accepted range [0, +inf)\n", lr_horizon);
+            return 2;
+        }
         if (batch_size < 1 || batch_size > 1024) {
             fprintf(stderr, "ERROR: --batch %d out of accepted range [1, 1024]\n", batch_size);
             return 2;
@@ -7577,12 +7583,13 @@ int main(int argc, char **argv)
         WuBuTrainConfig tc;
         memset(&tc, 0, sizeof(tc));
         tc.steps          = steps;
+        tc.lr_horizon     = (lr_horizon > 0) ? lr_horizon : steps;
         tc.max_seconds    = max_seconds;
         tc.batch_size     = batch_size;
         tc.num_workers    = workers;
         tc.lr_max         = lr;
         tc.lr_min         = lr * 0.08;
-        tc.warmup_steps   = (steps >= 40) ? (steps / 12) : 2;
+        tc.warmup_steps   = (tc.lr_horizon >= 40) ? (tc.lr_horizon / 12) : 2;
         tc.weight_decay   = wubu_adamw_config_default().weight_decay;
         tc.grad_clip      = 1.0;
         tc.hclip_riem     = 2.0;
