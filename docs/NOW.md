@@ -76,24 +76,29 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 38782f1; val BPC 1.8881; fineweb 2.2555
+- training on 92d8ac1; val BPC 1.9299; fineweb 2.3147
 - CUDA: scratch fix retest passed on Kaggle
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
 - Fix nest bench stage 4 and dormant merge (editing include/wubu_nest_merge.h, scripts/wubu_universal_merge.py, src/wubu_main.c, src/wubu_nest_merge.c)
-- Fix review findings: Follow up Hermes: shared-lineage (editing tests/test_wubu_optimizer_handoff.c)
+- Fix review findings: Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, src/wubu_gpu_train_loop.c, src/wubu_main.c)
 - Speed up CUDA training of the real checkpoint (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, tests/test_cuda_scratch_layout.py)
 - Fix review findings: Fix real Kaggle and Colab cluster sessions (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_remote_recovery.py, tests/test_gpu_resilience.py, tools/gpu_cluster/supervisor.py)
+- Stop continued training from degrading the checkpoint
+- Tighten live-feature CUDA parity
+- Fix failing gate AC
+- Fix failing gate S
+- Fix failing gate AF
 
 ## Recent results
 - swarm_l137_hermes_8218218916: GOAL G4 | OUTCOME win | METRIC cuda_unsupported_optimizer_resume_failures 1 -> 0 (worker-reported)
 - swarm_l140_universal_merge_fix: GOAL G2 | OUTCOME win | METRIC nest_merge_review_defects 6 -> 0 (worker-reported)
 - swarm_l144_gpu_real_launch_fix: GOAL G2 | OUTCOME infra | METRIC verified_remote_executor_defects 5 -> 0 (worker-reported)
-- swarm_l148_cuda_coverage: GOAL G2 | OUTCOME win | METRIC cuda_delta_gradient_index_bugs 2 -> 0 (worker-reported)
 - swarm_l138_cuda_real_model: GOAL G2 | OUTCOME win | METRIC live_ckpt_cuda_features_supported 0/6 -> 6/6 (worker-reported)
 - swarm_l139_cluster_live_debug: GOAL G2 | OUTCOME win | METRIC cluster_failed_run_logs_and_seed_commit 0 -> 1 (worker-reported)
-- swarm_l151_audit_AS_1798633223: GOAL G5 | OUTCOME win | METRIC plumber_modules_wired 145/146 -> 146/146 (worker-reported)
 - swarm_l147_audit_N_1798630957: GOAL G5 | OUTCOME win | METRIC gate_N_test_compile_failure 1 -> 0 (worker-reported)
 - swarm_l150_hermes_8219414900_fix: GOAL G4 | OUTCOME win | METRIC universal_merge_suite_passed 0 -> 90 (worker-reported)
 - swarm_l153_audit_L_retry: GOAL G5 | OUTCOME win | METRIC gate_L_parallel_speedup 1.75x single-sample -> >=1.8x best-of-5 wall (worker-reported)
+- swarm_l148_cuda_coverage: GOAL G2 | OUTCOME win | METRIC cuda_delta_gradient_index_bugs 2 -> 0 (worker-reported)
+- swarm_l151_audit_AS_1798633223: GOAL G5 | OUTCOME win | METRIC plumber_modules_wired 145/146 -> 146/146 (worker-reported)
