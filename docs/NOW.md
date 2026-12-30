@@ -34,6 +34,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## Live training
 - training on 971867b; val BPC 1.8881; fineweb 2.2555
+- training on 5ca9937; val BPC 1.9347; fineweb 2.2977
 - CUDA: round 0 failed
 
 ## In progress (Grok Bot swarm)
@@ -44,6 +45,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix CUDA failures from real T4 run 1 (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, src/wubu_main.c)
 - Reconcile auto-resolved merge conflicts (editing README.md, docs/US_FREE_GPU_SOURCES.md, scripts/check_all_headers.sh, scripts/wubu_daemon.sh, scripts/wubu_regression_eval.sh)
 - Share checkpoints between Grok Bot and Hermes
+- Reconcile auto-resolved merge conflicts (editing README.md, docs/US_FREE_GPU_SOURCES.md, scripts/check_all_headers.sh, scripts/wubu_daemon.sh, scripts/wubu_regression_eval.sh)
+- Fix CUDA failures from real T4 run 1 (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu)
 
 ## Recent results
 - swarm_l106_gpu_auth_detect_fix: GOAL G2 | OUTCOME win | METRIC colab_path_contract_defects 4 -> 0 (worker-reported)

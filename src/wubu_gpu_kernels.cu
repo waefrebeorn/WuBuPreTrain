@@ -1061,7 +1061,6 @@ __global__ void wubu_t_readout_bwd_kernel(const float *h, const float *dy_in,
         size_t t = idx / H;
         size_t hd = idx % H;
         size_t base = t * H * DH + hd * DH;
-        size_t base_out = hd * DH;
         double hn2 = 0.0, dot_hy = 0.0;
         for (size_t j = 0; j < DH; j++) {
             double hv = (double)h[base + j];
@@ -1107,7 +1106,6 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
         const size_t t = tt;
         const float *at = a + t * D + base;
         const float *ut = u + t * D + base;
-        const float *ht = h + t * D + base;
         const float *dht_in = dyt + t * D + base;
         const float *prevp = (t > 0u) ? (h + (t - 1u) * D + base) : NULL;
 

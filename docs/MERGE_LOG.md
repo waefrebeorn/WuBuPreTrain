@@ -17,3 +17,4 @@
 - 2026-12-30: folded into main: feat/swarm-l95-niah.
 
 - 2026-12-30: added `src/wubu_llb.c` to the Makefile source list; 4d9bc0f had not included it.
+- 2026-12-30: folded into main: swarm-l114-cuda-retest-1.
