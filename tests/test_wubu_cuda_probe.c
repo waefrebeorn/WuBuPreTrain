@@ -215,6 +215,58 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
         }
         double prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
         printf("[cuda-probe] %s param_rel_l2=%.3e\n", tag, prel);
+        if (gpu_m.cfg.attn_window > 0u && gpu_m.lo_ln_attn != SIZE_MAX) {
+            const size_t D = gpu_m.cfg.d_model;
+            const char *names[] = {"ln_attn", "w_q", "w_k", "w_v", "w_o",
+                                   "alpha_c_attn", "log_beta_attn"};
+            size_t offs[] = {gpu_m.lo_ln_attn, gpu_m.lo_w_q, gpu_m.lo_w_k,
+                             gpu_m.lo_w_v, gpu_m.lo_w_o,
+                             gpu_m.lo_alpha_c_attn, gpu_m.lo_log_beta_attn};
+            size_t lens[] = {D, D * D, D * D, D * D, D * D, 1u,
+                             (size_t)gpu_m.cfg.n_heads};
+            for (size_t s = 0; s < sizeof(names) / sizeof(names[0]); s++) {
+                for (size_t l = 0; l < gpu_m.cfg.n_layers; l++) {
+                    size_t off = gpu_m.off_layers + l * gpu_m.layer_stride + offs[s];
+                    double e2 = 0.0, r2 = 0.0;
+                    for (size_t i = 0; i < lens[s]; i++) {
+                        double d = (double)cpu_m.params[off + i] -
+                                   (double)gpu_m.params[off + i];
+                        e2 += d * d;
+                        r2 += (double)gpu_m.params[off + i] *
+                              (double)gpu_m.params[off + i];
+                    }
+                    printf("[cuda-probe] %s seg l%zu %s rel=%.3e\n", tag, l,
+                           names[s], r2 > 0.0 ? sqrt(e2 / r2) : 0.0);
+                }
+            }
+        }
+        if (gpu_m.cfg.delta_mem != 0u && gpu_m.lo_delta_wk != SIZE_MAX) {
+            const size_t D = gpu_m.cfg.d_model, H = gpu_m.cfg.n_heads;
+            size_t R = gpu_m.cfg.delta_rank;
+            if (R == 0u) R = H ? D / H : 0u;
+            const size_t DR = H * R;
+            const char *names[] = {"delta_wk", "delta_wq", "delta_wv",
+                                   "delta_wa", "delta_wo"};
+            size_t offs[] = {gpu_m.lo_delta_wk, gpu_m.lo_delta_wq,
+                             gpu_m.lo_delta_wv, gpu_m.lo_delta_wa,
+                             gpu_m.lo_delta_wo};
+            size_t lens[] = {DR * D, DR * D, DR * D, H * D, D * DR};
+            for (size_t s = 0; s < sizeof(names) / sizeof(names[0]); s++) {
+                for (size_t l = 0; l < gpu_m.cfg.n_layers; l++) {
+                    size_t off = gpu_m.off_layers + l * gpu_m.layer_stride + offs[s];
+                    double e2 = 0.0, r2 = 0.0;
+                    for (size_t i = 0; i < lens[s]; i++) {
+                        double d = (double)cpu_m.params[off + i] -
+                                   (double)gpu_m.params[off + i];
+                        e2 += d * d;
+                        r2 += (double)gpu_m.params[off + i] *
+                              (double)gpu_m.params[off + i];
+                    }
+                    printf("[cuda-probe] %s seg l%zu %s rel=%.3e\n", tag, l,
+                           names[s], r2 > 0.0 ? sqrt(e2 / r2) : 0.0);
+                }
+            }
+        }
         PROBE_CHECK(prel < max_param_rel,
                     "feature parameters diverge from CPU step");
     } else {
