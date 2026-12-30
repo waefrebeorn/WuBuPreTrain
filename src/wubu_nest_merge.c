@@ -235,6 +235,19 @@ static double nest_median_pairwise_dist(const double *x, size_t n, uint32_t d,
 /* Isometry invariant + gradient checks                                      */
 /* ------------------------------------------------------------------------- */
 
+static double nest_scale_probe(uint32_t dim, double c_from, double c_to,
+                               double *out)
+{
+    double probe[32];
+    memset(probe, 0, sizeof(probe));
+    probe[0] = 1.0;
+    if (wubu_nest_transition(probe, dim, c_from, dim, c_to, NULL, 0u, out) != 0)
+        return -1.0;
+    double n2 = nest_norm2(out, dim);
+    if (!(n2 > 1e-30)) return -1.0;
+    return sqrt(n2);
+}
+
 int wubu_nest_isometry_check(double *bn2_err, double *conf_err,
                              double *dist_err, double *scale_err)
 {
@@ -242,55 +255,79 @@ int wubu_nest_isometry_check(double *bn2_err, double *conf_err,
     const uint32_t dims[4] = { 4u, 8u, 16u, 32u };
     const double curvs[4] = { 0.05, 0.25, 1.0, 2.5 };
     double rot[32u * 32u];
-    double x[32u], y[32u], tx[32u], ty[32u];
+    double x[32u], y[32u], tx[32u], ty[32u], probe_out[32u];
     uint64_t st = 0x123456789abcdefULL;
 
-    for (size_t di = 0u; di < 4u; di++) {
-        uint32_t d = dims[di];
-        for (size_t ci = 0u; ci < 4u; ci++) {
-            double c0 = curvs[ci];
-            for (size_t cj = 0u; cj < 4u; cj++) {
-                double c1 = curvs[cj];
-                if (wubu_nest_rotation(st + (uint64_t)(di * 16u + ci * 4u + cj),
-                                       d, rot) != 0) return -1;
-                for (uint32_t j = 0u; j < d; j++) {
-                    x[j] = 2.0 * nest_uniform01(&st) - 1.0;
-                    y[j] = 2.0 * nest_uniform01(&st) - 1.0;
+    for (size_t ci = 0u; ci < 4u; ci++) {
+        double c0 = curvs[ci];
+        /* Shell scale s(c) = 1/sqrt(c), measured through the real transition
+         * into the unit-curvature ball instead of plugging the formula back in. */
+        double m0 = nest_scale_probe(4u, c0, 1.0, probe_out);
+        if (m0 < 0.0) return -1;
+        double s0_meas = 1.0 / m0;
+        double es_v = fabs(c0 * s0_meas * s0_meas - 1.0);
+        if (es_v > es) es = es_v;
+
+        for (size_t cj = 0u; cj < 4u; cj++) {
+            double c1 = curvs[cj];
+            double m1 = nest_scale_probe(4u, c1, 1.0, probe_out);
+            if (m1 < 0.0) return -1;
+            double s1_meas = 1.0 / m1;
+            es_v = fabs(c1 * s1_meas * s1_meas - 1.0);
+            if (es_v > es) es = es_v;
+
+            double realized = nest_scale_probe(4u, c0, c1, probe_out);
+            if (realized < 0.0) return -1;
+            double expected = s1_meas / s0_meas;
+            es_v = fabs(realized - expected) / (fabs(expected) + 1e-30);
+            if (es_v > es) es = es_v;
+
+            for (size_t di = 0u; di < 4u; di++) {
+                uint32_t d_from = dims[di];
+                for (size_t dj = 0u; dj < 4u; dj++) {
+                    uint32_t d_to = dims[dj];
+                    if (wubu_nest_rotation(st + (uint64_t)(di * 64u + dj * 16u +
+                                                           ci * 4u + cj),
+                                           d_to, rot) != 0) return -1;
+                    for (uint32_t j = 0u; j < d_from; j++) {
+                        x[j] = 2.0 * nest_uniform01(&st) - 1.0;
+                        y[j] = 2.0 * nest_uniform01(&st) - 1.0;
+                    }
+                    double nx = sqrt(nest_norm2(x, d_from));
+                    double ny = sqrt(nest_norm2(y, d_from));
+                    if (nx < 1e-12 || ny < 1e-12) continue;
+                    double rx = 0.40 / sqrt(c0);
+                    double ry = 0.55 / sqrt(c0);
+                    for (uint32_t j = 0u; j < d_from; j++) {
+                        x[j] *= rx / nx;
+                        y[j] *= ry / ny;
+                    }
+                    /* Truncation (d_to < d_from) is lossless for zero tails. */
+                    for (uint32_t j = d_to; j < d_from; j++) {
+                        x[j] = 0.0;
+                        y[j] = 0.0;
+                    }
+                    /* Transition into (d_to, c1). */
+                    if (wubu_nest_transition(x, d_from, c0, d_to, c1, rot, d_to, tx) != 0) return -1;
+                    if (wubu_nest_transition(y, d_from, c0, d_to, c1, rot, d_to, ty) != 0) return -1;
+
+                    double b0 = c0 * nest_norm2(x, d_from);
+                    double b1 = c1 * nest_norm2(tx, d_to);
+                    double eb_v = fabs(b1 - b0);
+                    if (eb_v > eb) eb = eb_v;
+
+                    double conf0 = 2.0 / (1.0 - b0);
+                    double conf1 = 2.0 / (1.0 - b1);
+                    double ec_v = fabs(conf1 - conf0) / (fabs(conf0) + 1e-30);
+                    if (ec_v > ec) ec = ec_v;
+
+                    double d0 = wubu_absorb_dist(x, y, d_from, c0, 1e-12);
+                    double d1 = wubu_absorb_dist(tx, ty, d_to, c1, 1e-12);
+                    double s0 = 1.0 / sqrt(c0);
+                    double s1 = 1.0 / sqrt(c1);
+                    double ed_v = fabs(d1 / s1 - d0 / s0);
+                    if (ed_v > ed) ed = ed_v;
                 }
-                double nx = sqrt(nest_norm2(x, d));
-                double ny = sqrt(nest_norm2(y, d));
-                if (nx < 1e-12 || ny < 1e-12) continue;
-                double rx = 0.40 / sqrt(c0);
-                double ry = 0.55 / sqrt(c0);
-                for (uint32_t j = 0u; j < d; j++) {
-                    x[j] *= rx / nx;
-                    y[j] *= ry / ny;
-                }
-                /* Transition into (d, c1). */
-                if (wubu_nest_transition(x, d, c0, d, c1, rot, d, tx) != 0) return -1;
-                if (wubu_nest_transition(y, d, c0, d, c1, rot, d, ty) != 0) return -1;
-
-                double b0 = c0 * nest_norm2(x, d);
-                double b1 = c1 * nest_norm2(tx, d);
-                double eb_v = fabs(b1 - b0);
-                if (eb_v > eb) eb = eb_v;
-
-                double conf0 = 2.0 / (1.0 - b0);
-                double conf1 = 2.0 / (1.0 - b1);
-                double ec_v = fabs(conf1 - conf0) / (fabs(conf0) + 1e-30);
-                if (ec_v > ec) ec = ec_v;
-
-                double d0 = wubu_absorb_dist(x, y, d, c0, 1e-12);
-                double d1 = wubu_absorb_dist(tx, ty, d, c1, 1e-12);
-                double s0 = 1.0 / sqrt(c0);
-                double s1 = 1.0 / sqrt(c1);
-                double ed_v = fabs(d1 / s1 - d0 / s0);
-                if (ed_v > ed) ed = ed_v;
-
-                double es_v = fabs(c0 * s0 * s0 - 1.0);
-                if (es_v > es) es = es_v;
-                es_v = fabs(c1 * s1 * s1 - 1.0);
-                if (es_v > es) es = es_v;
             }
         }
     }
@@ -301,35 +338,162 @@ int wubu_nest_isometry_check(double *bn2_err, double *conf_err,
     return 0;
 }
 
+int wubu_nest_anchor_loss_grad(size_t n,
+                               const double *x, uint32_t dx, double c_x,
+                               const double *y, uint32_t dy, double c_y,
+                               double sigma, double eps,
+                               double *grad_x, double *loss_out)
+{
+    if (n < 2u || !x || !y || !grad_x || dx == 0u || dy == 0u) return -1;
+    if (!(c_x > 0.0) || !(c_y > 0.0) || !(sigma > 0.0) || !(eps > 0.0)) return -1;
+
+    size_t nn = n * n;
+    double *kx = (double *)malloc(nn * sizeof(double));
+    double *ky = (double *)malloc(nn * sizeof(double));
+    double *rx = (double *)calloc(n, sizeof(double));
+    double *ry = (double *)calloc(n, sizeof(double));
+    double *hx = (double *)malloc(nn * sizeof(double));
+    double *hy = (double *)malloc(nn * sizeof(double));
+    double *dLdK = (double *)malloc(nn * sizeof(double));
+    double *rowsum = (double *)calloc(n, sizeof(double));
+    double *gd = (double *)malloc((size_t)dx * sizeof(double));
+    double *gd2 = (double *)malloc((size_t)dx * sizeof(double));
+    int rc = 0;
+    if (!kx || !ky || !rx || !ry || !hx || !hy || !dLdK || !rowsum || !gd || !gd2) {
+        rc = -1;
+        goto cleanup;
+    }
+
+    double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    double mx = 0.0, my = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        for (size_t j = 0u; j < n; j++) {
+            double d_x = wubu_absorb_dist(x + i * dx, x + j * dx, dx, c_x, eps);
+            double d_y = wubu_absorb_dist(y + i * dy, y + j * dy, dy, c_y, eps);
+            if (d_x < 0.0 || d_y < 0.0) { rc = -1; goto cleanup; }
+            double vx = exp(-d_x * d_x * inv2s2);
+            double vy = exp(-d_y * d_y * inv2s2);
+            kx[i * n + j] = vx;
+            ky[i * n + j] = vy;
+            rx[i] += vx;
+            ry[i] += vy;
+            mx += vx;
+            my += vy;
+        }
+    }
+    for (size_t i = 0u; i < n; i++) {
+        rx[i] /= (double)n;
+        ry[i] /= (double)n;
+    }
+    mx /= (double)nn;
+    my /= (double)nn;
+
+    double hxy = 0.0, hxx = 0.0, hyy = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        for (size_t j = 0u; j < n; j++) {
+            double cx = kx[i * n + j] - rx[i] - rx[j] + mx;
+            double cy = ky[i * n + j] - ry[i] - ry[j] + my;
+            hx[i * n + j] = cx;
+            hy[i * n + j] = cy;
+            hxy += cx * cy;
+            hxx += cx * cx;
+            hyy += cy * cy;
+        }
+    }
+    double denom = sqrt(hxx * hyy);
+    double cka = (denom > eps) ? (hxy / denom) : 0.0;
+    if (cka < 0.0) cka = 0.0;
+    if (cka > 1.0) cka = 1.0;
+    if (loss_out) *loss_out = 1.0 - cka;
+    memset(grad_x, 0, (size_t)n * dx * sizeof(double));
+    if (!(denom > eps) || !(hxx > eps)) goto cleanup;
+
+    /* G = dL/dHx for L = 1 - hxy / sqrt(hxx*hyy). */
+    double tot = 0.0;
+    for (size_t i = 0u; i < nn; i++) {
+        hx[i] = -(hy[i] / denom - cka * hx[i] / hxx);
+        tot += hx[i];
+    }
+    for (size_t i = 0u; i < n; i++) {
+        double rs = 0.0;
+        for (size_t j = 0u; j < n; j++) rs += hx[i * n + j];
+        rowsum[i] = rs;
+    }
+    double invn = 1.0 / (double)n;
+    double invnn = invn * invn;
+    for (size_t p = 0u; p < n; p++) {
+        for (size_t q = 0u; q < n; q++)
+            dLdK[p * n + q] = hx[p * n + q] -
+                              (rowsum[p] + rowsum[q]) * invn + tot * invnn;
+    }
+
+    double sig2 = sigma * sigma;
+    for (size_t p = 0u; p < n; p++) {
+        for (size_t q = p + 1u; q < n; q++) {
+            double d = wubu_absorb_dist(x + p * dx, x + q * dx, dx, c_x, eps);
+            if (!(d > 0.0)) continue;
+            if (!(wubu_absorb_dist_grad(x + p * dx, x + q * dx, dx, c_x, eps, gd) > 0.0)) {
+                rc = -1;
+                goto cleanup;
+            }
+            if (!(wubu_absorb_dist_grad(x + q * dx, x + p * dx, dx, c_x, eps, gd2) > 0.0)) {
+                rc = -1;
+                goto cleanup;
+            }
+            double k = exp(-d * d * inv2s2);
+            double factor = -(d * k / sig2) * (dLdK[p * n + q] + dLdK[q * n + p]);
+            for (uint32_t j = 0u; j < dx; j++) {
+                grad_x[p * dx + j] += factor * gd[j];
+                /* Hyperbolic distance is symmetric but not translation-invariant:
+                 * the gradient wrt the second argument is not -gd. */
+                grad_x[q * dx + j] += factor * gd2[j];
+            }
+        }
+    }
+
+cleanup:
+    free(kx); free(ky); free(rx); free(ry);
+    free(hx); free(hy); free(dLdK); free(rowsum); free(gd); free(gd2);
+    return rc;
+}
+
 int wubu_nest_gradient_check(double *max_abs_err)
 {
-    const uint32_t dim = 6u;
+    enum { N_ANCH = 5, DIM_ANCH = 4 };
     const double c = 0.7;
+    const double sigma = 0.35;
     const double eps = 1e-12;
-    double x[6] = { 0.11, -0.07, 0.19, 0.03, -0.15, 0.09 };
-    double y[6] = { -0.05, 0.13, -0.02, 0.17, 0.06, -0.12 };
-    double g_an[6], g_fd[6];
+    double x[N_ANCH * DIM_ANCH], y[N_ANCH * DIM_ANCH];
+    double g_an[N_ANCH * DIM_ANCH], g_fd[N_ANCH * DIM_ANCH];
+    uint64_t st = 0x51ee7ULL;
 
-    double d0 = wubu_absorb_dist_grad(x, y, dim, c, eps, g_an);
-    if (!(d0 > 0.0)) return -1;
+    for (size_t k = 0u; k < (size_t)(N_ANCH * DIM_ANCH); k++) {
+        x[k] = 0.24 * (2.0 * nest_uniform01(&st) - 1.0);
+        y[k] = 0.30 * (2.0 * nest_uniform01(&st) - 1.0);
+    }
+    double loss0 = 0.0;
+    if (wubu_nest_anchor_loss_grad(N_ANCH, x, DIM_ANCH, c, y, DIM_ANCH, c,
+                                   sigma, eps, g_an, &loss0) != 0)
+        return -1;
+    if (!(loss0 > 1e-6) || !(loss0 < 1.0 - 1e-6)) return -1;
 
     double h = 1e-6;
-    for (uint32_t j = 0u; j < dim; j++) {
-        double xp[6], xm[6];
+    for (size_t k = 0u; k < (size_t)(N_ANCH * DIM_ANCH); k++) {
+        double xp[N_ANCH * DIM_ANCH], xm[N_ANCH * DIM_ANCH];
         memcpy(xp, x, sizeof(xp));
         memcpy(xm, x, sizeof(xm));
-        xp[j] += h;
-        xm[j] -= h;
-        double dp = wubu_absorb_dist(xp, y, dim, c, eps);
-        double dm = wubu_absorb_dist(xm, y, dim, c, eps);
-        if (dp < 0.0 || dm < 0.0) return -1;
-        double lp = 0.5 * dp * dp;
-        double lm = 0.5 * dm * dm;
-        g_fd[j] = (lp - lm) / (2.0 * h);
+        xp[k] += h;
+        xm[k] -= h;
+        double cka_p = wubu_nest_geodesic_cka(N_ANCH, xp, DIM_ANCH, c,
+                                              y, DIM_ANCH, c, sigma, eps);
+        double cka_m = wubu_nest_geodesic_cka(N_ANCH, xm, DIM_ANCH, c,
+                                              y, DIM_ANCH, c, sigma, eps);
+        if (!(cka_p >= 0.0) || !(cka_m >= 0.0)) return -1;
+        g_fd[k] = ((1.0 - cka_p) - (1.0 - cka_m)) / (2.0 * h);
     }
     double emax = 0.0;
-    for (uint32_t j = 0u; j < dim; j++) {
-        double e = fabs(d0 * g_an[j] - g_fd[j]);
+    for (size_t k = 0u; k < (size_t)(N_ANCH * DIM_ANCH); k++) {
+        double e = fabs(g_an[k] - g_fd[k]);
         if (e > emax) emax = e;
     }
     if (max_abs_err) *max_abs_err = emax;
@@ -341,10 +505,11 @@ int wubu_nest_gradient_check(double *max_abs_err)
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
-    double  *reps;      /* [n_layers * n_rows * dim] */
+    double  *reps;      /* [n_layers * row_stride * dim] */
     uint32_t n_layers;
     uint32_t n_rows;
     uint32_t dim;
+    size_t   row_stride; /* allocated rows per layer (>= n_rows) */
 } WuBuNestAnchors;
 
 static void nest_anchors_free(WuBuNestAnchors *a)
@@ -440,6 +605,7 @@ static int nest_capture_shells(const WuBuModel *m,
     out->n_layers = L;
     out->n_rows = (uint32_t)rows;
     out->dim = D;
+    out->row_stride = max_rows;
     return 0;
 }
 
@@ -449,12 +615,25 @@ static double nest_max_bn2(const WuBuModel *m, const WuBuNestAnchors *a)
     for (uint32_t l = 0u; l < a->n_layers; l++) {
         double cl = wubu_layer_curvature(m, l);
         for (uint32_t r = 0u; r < a->n_rows; r++) {
-            const double *row = a->reps + ((size_t)l * a->n_rows + r) * a->dim;
+            const double *row = a->reps + ((size_t)l * a->row_stride + r) * a->dim;
             double v = cl * nest_norm2(row, a->dim);
             if (v > mx) mx = v;
         }
     }
     return mx;
+}
+
+int wubu_nest_anchor_stats(const WuBuModel *m, const uint8_t *anchors,
+                           size_t anchors_len, const WuBuNestCfg *cfg,
+                           double *max_bn2, uint32_t *n_rows, uint32_t *n_layers)
+{
+    WuBuNestAnchors a;
+    if (nest_capture_shells(m, anchors, anchors_len, cfg, &a) != 0) return -1;
+    if (max_bn2) *max_bn2 = nest_max_bn2(m, &a);
+    if (n_rows) *n_rows = a.n_rows;
+    if (n_layers) *n_layers = a.n_layers;
+    nest_anchors_free(&a);
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -795,8 +974,28 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
     if (cfg.n_chunks == 0u) cfg.n_chunks = 8u;
     if (cfg.max_anchors == 0u) cfg.max_anchors = 96u;
 
+    bool recv_attn = (receiver->lo_ln_attn != SIZE_MAX);
+    bool recv_hgate = (receiver->lo_w_hgate != SIZE_MAX);
     for (size_t d = 0u; d < n_donors; d++) {
         if (!donors[d] || !donors[d]->params) return -1;
+        bool don_attn = (donors[d]->lo_ln_attn != SIZE_MAX);
+        bool don_hgate = (donors[d]->lo_w_hgate != SIZE_MAX);
+        /* Fail closed: silently skipping attention tensors would insert a
+         * shell with zeroed attention while reporting success. */
+        if (recv_attn != don_attn || recv_hgate != don_hgate) {
+            fprintf(stderr, "[wubu_nest_merge] incompatible attention blocks: "
+                    "receiver attn=%d hgate=%d donor %zu attn=%d hgate=%d\n",
+                    (int)recv_attn, (int)recv_hgate, d,
+                    (int)don_attn, (int)don_hgate);
+            return -1;
+        }
+        if ((recv_attn || recv_hgate) &&
+            receiver->cfg.n_heads != donors[d]->cfg.n_heads) {
+            fprintf(stderr, "[wubu_nest_merge] incompatible head counts: "
+                    "receiver=%u donor %zu=%u (fail closed)\n",
+                    receiver->cfg.n_heads, d, donors[d]->cfg.n_heads);
+            return -1;
+        }
     }
 
     WuBuNestReport local;
@@ -861,7 +1060,7 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
     double sigma[WUBU_MODEL_MAX_LAYERS];
     for (uint32_t i = 0u; i < rec.n_layers; i++) {
         double c_i = wubu_layer_curvature(receiver, i);
-        const double *ri = rec.reps + ((size_t)i * rec.n_rows) * rec.dim;
+        const double *ri = rec.reps + ((size_t)i * rec.row_stride) * rec.dim;
         sigma[i] = nest_median_pairwise_dist(ri, n_common, rec.dim, c_i, cfg.eps);
     }
 
@@ -871,12 +1070,12 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
     for (size_t d = 0u; d < n_donors; d++) {
         for (uint32_t j = 0u; j < don[d].n_layers; j++) {
             double c_j = wubu_layer_curvature(donors[d], j);
-            const double *dj = don[d].reps + ((size_t)j * don[d].n_rows) * don[d].dim;
+            const double *dj = don[d].reps + ((size_t)j * don[d].row_stride) * don[d].dim;
             uint32_t best_i = 0u;
             double best = -2.0;
             for (uint32_t i = 0u; i < rec.n_layers; i++) {
                 double c_i = wubu_layer_curvature(receiver, i);
-                const double *ri = rec.reps + ((size_t)i * rec.n_rows) * rec.dim;
+                const double *ri = rec.reps + ((size_t)i * rec.row_stride) * rec.dim;
                 double cka = wubu_nest_geodesic_cka(n_common,
                                                     ri, rec.dim, c_i,
                                                     dj, don[d].dim, c_j,
@@ -992,18 +1191,36 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
                 return -1;
             }
             /* Gather blocks: receiver shell rl + every redundant donor shell
-             * matched to rl (transferred into receiver coordinates). */
+             * matched to rl (transferred into receiver coordinates).  Size the
+             * block list from the candidate count so no donor layer is
+             * silently dropped. */
+            size_t max_blocks = ncand + 1u;
+            const float **blocks = (const float **)malloc(max_blocks * sizeof(*blocks));
+            float **tmp_blocks = (float **)calloc(ncand, sizeof(*tmp_blocks));
+            if (!blocks || !tmp_blocks) {
+                free(blocks); free(tmp_blocks);
+                free(rot);
+                free(logits_before); free(logits_after);
+                for (size_t d = 0u; d < n_donors; d++) nest_anchors_free(&don[d]);
+                nest_anchors_free(&rec);
+                return -1;
+            }
             size_t n_blocks = 0u;
-            const float *blocks[WUBU_NEST_MAX_DONORS + 1u];
             blocks[n_blocks++] = receiver->params + receiver->off_layers +
                                  (size_t)rl * receiver->layer_stride;
-            float *tmp_blocks[WUBU_NEST_MAX_DONORS];
-            memset(tmp_blocks, 0, sizeof(tmp_blocks));
             size_t n_tmp = 0u;
             for (size_t q = 0u; q < ncand; q++) {
                 if (cand[q].novel || cand[q].recv_layer != rl) continue;
                 float *tb = (float *)calloc(receiver->layer_stride, sizeof(float));
-                if (!tb) break;
+                if (!tb) {
+                    for (size_t i = 0u; i < n_tmp; i++) free(tmp_blocks[i]);
+                    free(blocks); free(tmp_blocks);
+                    free(rot);
+                    free(logits_before); free(logits_after);
+                    for (size_t d = 0u; d < n_donors; d++) nest_anchors_free(&don[d]);
+                    nest_anchors_free(&rec);
+                    return -1;
+                }
                 double c_src = wubu_layer_curvature(donors[cand[q].donor],
                                                     (uint32_t)cand[q].donor_layer);
                 if (nest_transfer_layer_block(donors[cand[q].donor],
@@ -1015,13 +1232,14 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
                 }
                 tmp_blocks[n_tmp++] = tb;
                 blocks[n_blocks++] = tb;
-                if (n_blocks >= WUBU_NEST_MAX_DONORS + 1u) break;
+                report->fused_donor_blocks++;
             }
             float *dst = receiver->params + receiver->off_layers +
                          (size_t)dslot * receiver->layer_stride;
             if (nest_fuse_blocks(blocks, n_blocks, receiver->layer_stride,
                                  c_shell, cfg.eps, dst) != 0) {
                 for (size_t q = 0u; q < n_tmp; q++) free(tmp_blocks[q]);
+                free(blocks); free(tmp_blocks);
                 free(rot);
                 free(logits_before); free(logits_after);
                 for (size_t d = 0u; d < n_donors; d++) nest_anchors_free(&don[d]);
@@ -1029,6 +1247,7 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
                 return -1;
             }
             for (size_t q = 0u; q < n_tmp; q++) free(tmp_blocks[q]);
+            free(blocks); free(tmp_blocks);
             nest_set_layer_curvature(receiver, dslot, c_shell);
             nest_dormant_shell(receiver, dslot);
             slot++;
