@@ -50,19 +50,17 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 57a46f6; val BPC 1.9044; fineweb 2.2972
+- updating to 1a8c188; val BPC 1.8956; fineweb 2.2896
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
-- Merge models of any size through the WuBu manifold
-- Fix failing gate F2
 - Fix review findings: Make the laptop GPU the primary hive trainer
 - Follow up Hermes: shared-lineage (editing Makefile, include/wubu_model.h, scripts/wubu_hive_node.py, src/wubu_gpu_train_loop.c, src/wubu_main.c)
-- CUDA training for the real checkpoint (Muon, GeGLU) (editing src/wubu_gpu_kernel_math.h)
+- CUDA training for the real checkpoint (Muon, GeGLU) (editing src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
 - Fix real Kaggle and Colab cluster sessions
 
 ## Recent results
-- swarm_l126_audit_N_1798624452: GOAL G5 | OUTCOME win | METRIC gate_n_scheduler_tests_failed 3 -> 0 (worker-reported)
+- swarm_l131_audit_F2_1798622086: GOAL G5 | OUTCOME win | METRIC gate_F2_san_failures 2 -> 0 (worker-reported)
 - swarm_l122_audit_F1_1798620355: GOAL G5 | OUTCOME win | METRIC avg_dispatch_us_max 10.997 -> 2.570 (worker-reported)
 - swarm_l125_hive_node: GOAL G2 | OUTCOME win | METRIC hive_node_tests_passed 0 -> 9 (worker-reported)
 - swarm_l128_cluster_seed_live_fix: GOAL G2 | OUTCOME win | METRIC gpu_cluster_tick_defects 6 -> 0 (worker-reported)
