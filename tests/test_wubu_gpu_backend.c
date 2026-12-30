@@ -943,8 +943,12 @@ static void test_numerical_parity(void)
         check_parity("gemm", Cref, C, M * N, &worst_err, &worst_snr);
     }
 
-    printf("[parity] backend=%s summary worst_max_abs=%.3e worst_snr=%.2f dB (gates: <1e-6, >=60 dB)\n",
-           wubu_gpu_backend_name(wubu_gpu_active_kind()), worst_err, worst_snr);
+    const char *gate_text =
+        (wubu_gpu_active_kind() == WUBU_GPU_CUDA) ? "1e-5" : "1e-6";
+    printf("[parity] backend=%s summary worst_max_abs=%.3e worst_snr=%.2f dB "
+           "(gates: <%s, >=60 dB)\n",
+           wubu_gpu_backend_name(wubu_gpu_active_kind()), worst_err, worst_snr,
+           gate_text);
 
     free(u);
     free(v);
