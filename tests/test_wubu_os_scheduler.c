@@ -91,6 +91,9 @@ static void test_affinity_fairness(void)
         CHECK(rep.fairness_skew <= cfg.max_fairness_skew,
               "affinity skew %.6f <= %.6f workers=%u",
               rep.fairness_skew, cfg.max_fairness_skew, cfg.workers);
+        CHECK(rep.avg_dispatch_us <= cfg.max_dispatch_us,
+              "affinity dispatch %.4f us <= %.2f us workers=%u",
+              rep.avg_dispatch_us, cfg.max_dispatch_us, cfg.workers);
         CHECK(st.max_worker_share <= (1.0 / (double)cfg.workers) + cfg.max_fairness_skew,
               "affinity max share %.6f bounded workers=%u",
               st.max_worker_share, cfg.workers);
