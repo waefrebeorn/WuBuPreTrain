@@ -9,3 +9,5 @@
 - 2026-12-30: folded into main: feat/swarm-l97-seed7, feat/swarm-l99-sync-cluster, feat/swarm-l106-gpu-auth-detect-fix, feat/swarm-l103-async-config, feat/swarm-l104-linsep-sphere-wire, feat/swarm-l107-sync-cluster-fix.
 
 - 2026-12-30: folded into main: feat/swarm-l109-async-config-fix.
+
+- 2026-12-30: folded into main: feat/swarm-l111-cuda-train, swarm-l112-us-free-gpu-fix.
