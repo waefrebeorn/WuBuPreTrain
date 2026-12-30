@@ -8,6 +8,7 @@
  * and that EMA-evaluated held-out BPC does not collapse after a scaling event.
  */
 #include "wubu_physics_scale.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>
