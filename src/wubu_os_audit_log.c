@@ -379,13 +379,26 @@ static int audit_join(const char *root, const char *leaf, char *out, size_t cap)
     return WUBU_OS_AUDIT_OK;
 }
 
+/*
+ * Replace `path` atomically.  The temporary name is created with O_EXCL and
+ * O_NOFOLLOW so a symlink planted at a predictable temporary name fails the
+ * open (EEXIST) instead of redirecting the write into another file; the next
+ * attempt number is tried instead.
+ */
 static int audit_write_file_atomic(const char *path, const void *data,
                                    size_t len)
 {
-    char tmp[WUBU_OS_AUDIT_PATH_MAX + 32u];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
-    if (n < 0 || (size_t)n >= sizeof(tmp)) return WUBU_OS_AUDIT_EBOUND;
-    int fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    char tmp[WUBU_OS_AUDIT_PATH_MAX + 48u];
+    int fd = -1;
+    for (unsigned attempt = 0u; attempt < 16u; attempt++) {
+        int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path,
+                         (long)getpid(), attempt);
+        if (n < 0 || (size_t)n >= sizeof(tmp)) return WUBU_OS_AUDIT_EBOUND;
+        fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+                  0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return WUBU_OS_AUDIT_EIO;
+    }
     if (fd < 0) return WUBU_OS_AUDIT_EIO;
     int rc = audit_write_all(fd, data, len);
     if (rc == 0 && fsync(fd) != 0) rc = -1;
@@ -406,6 +419,37 @@ static int audit_append_bytes(const char *path, const uint8_t *data,
 {
     int fd = open(path, O_WRONLY | O_APPEND);
     if (fd < 0) return WUBU_OS_AUDIT_EIO;
+    int rc = audit_write_all(fd, data, len);
+    if (rc == 0 && sync_write && fsync(fd) != 0) rc = -1;
+    if (close(fd) != 0) rc = -1;
+    return rc == 0 ? WUBU_OS_AUDIT_OK : WUBU_OS_AUDIT_EIO;
+}
+
+/*
+ * Append one framed record only when the opened target is a regular file at
+ * exactly the chain position the recorder believes, and only when the final
+ * path component is not a symlink.  The size is checked on the opened
+ * descriptor rather than on a separate stat() of the path, so swapping the
+ * log for a link between the check and the write cannot redirect the append.
+ */
+static int audit_append_sized(const char *path, const uint8_t *data,
+                              size_t len, uint64_t expected_size,
+                              bool sync_write)
+{
+    int fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return (errno == ELOOP) ? WUBU_OS_AUDIT_ECONFLICT
+                                : WUBU_OS_AUDIT_EIO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        return WUBU_OS_AUDIT_EIO;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size != expected_size) {
+        (void)close(fd);
+        return WUBU_OS_AUDIT_ECONFLICT;
+    }
     int rc = audit_write_all(fd, data, len);
     if (rc == 0 && sync_write && fsync(fd) != 0) rc = -1;
     if (close(fd) != 0) rc = -1;
@@ -683,6 +727,10 @@ int wubu_os_audit_verify_file(const WuBuOSAuditConfig *cfg,
     if (!cfg || !log_path || !*log_path) return WUBU_OS_AUDIT_EINVAL;
     int rc = wubu_os_audit_validate_config(cfg);
     if (rc != WUBU_OS_AUDIT_OK) return rc;
+    if (cfg->agent_root[0] &&
+        audit_path_within_root(cfg->agent_root, log_path)) {
+        return WUBU_OS_AUDIT_EUNAUTH;
+    }
     uint8_t hmac[WUBU_OS_AUDIT_SHA256_BYTES];
     uint8_t head[WUBU_OS_AUDIT_SHA256_BYTES];
     return audit_open_verify(cfg, log_path, NULL, NULL, hmac, head, info);
@@ -701,6 +749,11 @@ int wubu_os_audit_init(WuBuOSAuditLog *log, const WuBuOSAuditConfig *cfg)
     int rc = wubu_os_audit_validate_config(cfg);
     if (rc != WUBU_OS_AUDIT_OK) return rc;
     log->cfg = *cfg;
+    if (cfg->pin_head && cfg->expected_head_hash) {
+        memcpy(log->expected_head_hash, cfg->expected_head_hash,
+               WUBU_OS_AUDIT_SHA256_BYTES);
+        log->cfg.expected_head_hash = log->expected_head_hash;
+    }
 
     char pdir[WUBU_OS_AUDIT_PATH_MAX];
     if (audit_parent_dir(cfg->log_path, pdir, sizeof(pdir)) ==
@@ -789,17 +842,9 @@ int wubu_os_audit_append(WuBuOSAuditLog *log, const WuBuOSAuditEvent *ev)
         return WUBU_OS_AUDIT_EBOUND;
     }
 
-    struct stat st;
-    if (stat(log->cfg.log_path, &st) != 0 || st.st_size < 0) {
-        return WUBU_OS_AUDIT_EIO;
-    }
     uint64_t expected_size = (uint64_t)WUBU_OS_AUDIT_HEADER_BYTES +
                              log->record_count *
                                  (uint64_t)WUBU_OS_AUDIT_RECORD_BYTES;
-    if ((uint64_t)st.st_size != expected_size) {
-        log->stats.tamper_rejected++;
-        return WUBU_OS_AUDIT_ECONFLICT;
-    }
 
     if (log->capacity < (size_t)log->record_count + 1u) {
         size_t cap = log->capacity ? log->capacity * 2u : 8u;
@@ -833,8 +878,9 @@ int wubu_os_audit_append(WuBuOSAuditLog *log, const WuBuOSAuditEvent *ev)
     memcpy(rec.hash, hash, WUBU_OS_AUDIT_SHA256_BYTES);
     memcpy(raw + AUDIT_REC_HASH, hash, WUBU_OS_AUDIT_SHA256_BYTES);
 
-    int rc = audit_append_bytes(log->cfg.log_path, raw, sizeof(raw),
-                                log->cfg.sync_on_write);
+    int rc = audit_append_sized(log->cfg.log_path, raw, sizeof(raw),
+                                expected_size, log->cfg.sync_on_write);
+    if (rc == WUBU_OS_AUDIT_ECONFLICT) log->stats.tamper_rejected++;
     if (rc != WUBU_OS_AUDIT_OK) return rc;
 
     uint8_t anchor[WUBU_OS_AUDIT_ANCHOR_BYTES];
@@ -1479,6 +1525,160 @@ int wubu_os_audit_run_contract(const char *workspace_root,
                            WUBU_OS_AUDIT_OK);
     }
     audit_contract_case(out, append_guard_ok);
+
+    /* Case 14: an append cannot be redirected through a symlinked log path. */
+    bool symlink_redirect_ok = false;
+    {
+        char sl[WUBU_OS_AUDIT_PATH_MAX];
+        char sa[WUBU_OS_AUDIT_PATH_MAX];
+        char sv[WUBU_OS_AUDIT_PATH_MAX];
+        WuBuOSAuditConfig scfg = cfg;
+        WuBuOSAuditLog slog;
+        memset(&slog, 0, sizeof(slog));
+        bool paths = audit_join(rec_dir, "sym.log", sl, sizeof(sl)) ==
+                         WUBU_OS_AUDIT_OK &&
+                     audit_join(rec_dir, "sym.anchor", sa, sizeof(sa)) ==
+                         WUBU_OS_AUDIT_OK &&
+                     audit_join(rec_dir, "sym.victim", sv, sizeof(sv)) ==
+                         WUBU_OS_AUDIT_OK;
+        if (paths) {
+            audit_copy_text(scfg.log_path, sizeof(scfg.log_path), sl);
+            audit_copy_text(scfg.anchor_path, sizeof(scfg.anchor_path), sa);
+            if (wubu_os_audit_init(&slog, &scfg) == WUBU_OS_AUDIT_OK) {
+                WuBuOSAuditEvent sev;
+                memset(&sev, 0, sizeof(sev));
+                sev.tick = 11u;
+                sev.kind = 1u;
+                sev.verdict = WUBU_OS_AUDIT_VERDICT_ALLOW;
+                audit_copy_text(sev.tool, sizeof(sev.tool), "kv.fetch");
+                audit_copy_text(sev.detail, sizeof(sev.detail),
+                                "symlink probe");
+                if (wubu_os_audit_append(&slog, &sev) == WUBU_OS_AUDIT_OK &&
+                    rename(sl, sv) == 0 && symlink("sym.victim", sl) == 0) {
+                    struct stat vst;
+                    long before = (stat(sv, &vst) == 0)
+                                      ? (long)vst.st_size
+                                      : -1;
+                    out->tamper_probes++;
+                    int src = wubu_os_audit_append(&slog, &sev);
+                    long after = (stat(sv, &vst) == 0) ? (long)vst.st_size : -1;
+                    if (src == WUBU_OS_AUDIT_OK || after != before) {
+                        out->tamper_accept_count++;
+                    }
+                    symlink_redirect_ok =
+                        (src != WUBU_OS_AUDIT_OK && after == before);
+                }
+                wubu_os_audit_destroy(&slog);
+            }
+            (void)unlink(sl);
+            (void)unlink(sv);
+            (void)unlink(sa);
+        }
+    }
+    audit_contract_case(out, symlink_redirect_ok);
+
+    /* Case 15: a symlink planted at the anchor temp name cannot clobber. */
+    bool tmp_symlink_ok = false;
+    {
+        char tl[WUBU_OS_AUDIT_PATH_MAX];
+        char ta[WUBU_OS_AUDIT_PATH_MAX];
+        char tv[WUBU_OS_AUDIT_PATH_MAX];
+        char tmplink[WUBU_OS_AUDIT_PATH_MAX + 48u];
+        WuBuOSAuditConfig tcfg = cfg;
+        WuBuOSAuditLog tlog;
+        memset(&tlog, 0, sizeof(tlog));
+        bool paths = audit_join(rec_dir, "tmp.log", tl, sizeof(tl)) ==
+                         WUBU_OS_AUDIT_OK &&
+                     audit_join(rec_dir, "tmp.anchor", ta, sizeof(ta)) ==
+                         WUBU_OS_AUDIT_OK &&
+                     audit_join(rec_dir, "tmp.victim", tv, sizeof(tv)) ==
+                         WUBU_OS_AUDIT_OK;
+        if (paths) {
+            audit_copy_text(tcfg.log_path, sizeof(tcfg.log_path), tl);
+            audit_copy_text(tcfg.anchor_path, sizeof(tcfg.anchor_path), ta);
+            uint8_t sentinel[16];
+            memset(sentinel, 0xA5, sizeof(sentinel));
+            if (audit_write_file_atomic(tv, sentinel, sizeof(sentinel)) ==
+                WUBU_OS_AUDIT_OK) {
+                int n = snprintf(tmplink, sizeof(tmplink), "%s.tmp.%ld", ta,
+                                 (long)getpid());
+                if (n > 0 && (size_t)n < sizeof(tmplink) &&
+                    symlink("tmp.victim", tmplink) == 0) {
+                    int trc = wubu_os_audit_init(&tlog, &tcfg);
+                    uint8_t *raw = NULL;
+                    size_t raw_len = 0u;
+                    bool victim_ok = false;
+                    if (audit_read_file(tv, 1024u, &raw, &raw_len) == 0) {
+                        victim_ok =
+                            (raw_len == sizeof(sentinel)) &&
+                            memcmp(raw, sentinel, sizeof(sentinel)) == 0;
+                        free(raw);
+                    }
+                    tmp_symlink_ok = (trc == WUBU_OS_AUDIT_OK) && victim_ok;
+                    if (trc == WUBU_OS_AUDIT_OK) wubu_os_audit_destroy(&tlog);
+                    (void)unlink(tmplink);
+                }
+            }
+            (void)unlink(tv);
+            (void)unlink(tl);
+            (void)unlink(ta);
+        }
+    }
+    audit_contract_case(out, tmp_symlink_ok);
+
+    /* Case 16: the pinned head is captured at init, not aliased from caller. */
+    bool pin_detach_ok = false;
+    {
+        char pl[WUBU_OS_AUDIT_PATH_MAX];
+        char pa[WUBU_OS_AUDIT_PATH_MAX];
+        WuBuOSAuditConfig pcfg = cfg;
+        WuBuOSAuditLog plog;
+        memset(&plog, 0, sizeof(plog));
+        bool paths = audit_join(rec_dir, "pin.log", pl, sizeof(pl)) ==
+                         WUBU_OS_AUDIT_OK &&
+                     audit_join(rec_dir, "pin.anchor", pa, sizeof(pa)) ==
+                         WUBU_OS_AUDIT_OK;
+        if (paths) {
+            audit_copy_text(pcfg.log_path, sizeof(pcfg.log_path), pl);
+            audit_copy_text(pcfg.anchor_path, sizeof(pcfg.anchor_path), pa);
+            pcfg.pin_head = false;
+            WuBuOSAuditLog seed;
+            memset(&seed, 0, sizeof(seed));
+            if (wubu_os_audit_init(&seed, &pcfg) == WUBU_OS_AUDIT_OK) {
+                WuBuOSAuditEvent pev;
+                memset(&pev, 0, sizeof(pev));
+                pev.tick = 21u;
+                pev.kind = 1u;
+                pev.verdict = WUBU_OS_AUDIT_VERDICT_ALLOW;
+                audit_copy_text(pev.tool, sizeof(pev.tool), "kv.fetch");
+                audit_copy_text(pev.detail, sizeof(pev.detail), "pin probe");
+                WuBuOSAuditInfo pinfo;
+                memset(&pinfo, 0, sizeof(pinfo));
+                if (wubu_os_audit_append(&seed, &pev) == WUBU_OS_AUDIT_OK &&
+                    wubu_os_audit_verify(&seed, &pinfo) == WUBU_OS_AUDIT_OK) {
+                    uint8_t pinbuf[WUBU_OS_AUDIT_SHA256_BYTES];
+                    memcpy(pinbuf, pinfo.head_hash, sizeof(pinbuf));
+                    WuBuOSAuditConfig pinned = pcfg;
+                    pinned.pin_head = true;
+                    pinned.expected_head_hash = pinbuf;
+                    pinned.expected_count = 1u;
+                    if (wubu_os_audit_init(&plog, &pinned) ==
+                        WUBU_OS_AUDIT_OK) {
+                        memset(pinbuf, 0xAA, sizeof(pinbuf));
+                        WuBuOSAuditInfo again;
+                        memset(&again, 0, sizeof(again));
+                        pin_detach_ok = wubu_os_audit_verify(&plog, &again) ==
+                                        WUBU_OS_AUDIT_OK;
+                        wubu_os_audit_destroy(&plog);
+                    }
+                }
+                wubu_os_audit_destroy(&seed);
+            }
+            (void)unlink(pl);
+            (void)unlink(pa);
+        }
+    }
+    audit_contract_case(out, pin_detach_ok);
 
     audit_blob_free(&log_blob);
     audit_blob_free(&anchor_blob);
