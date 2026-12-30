@@ -88,12 +88,26 @@ mkdir -p "$LOG_DIR" "$(dirname "$SAVE")"
 
 # --- 1. Backend and CPU capability detection ---------------------------------
 BACKEND="cpu"
-CPU_FEATURES="unknown"
-if command -v hipcc >/dev/null 2>&1; then
+GPU_REQUESTED="${WUBU_GPU_BACKEND:-auto}"
+GPU_NVIDIA=0
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+  GPU_NVIDIA=1
+fi
+if [ "$GPU_REQUESTED" = "cuda" ]; then
+  if [ "$GPU_NVIDIA" != "1" ] || ! command -v nvcc >/dev/null 2>&1; then
+    echo "[bootstrap] ERROR: WUBU_GPU_BACKEND=cuda requested but no NVIDIA GPU/nvcc is present" >&2
+    exit 1
+  fi
+  BACKEND="cuda"
+elif command -v hipcc >/dev/null 2>&1 && [ "${WUBU_GPU_BACKEND:-auto}" != "cpu" ]; then
   BACKEND="rocm"
-elif command -v nvcc >/dev/null 2>&1; then
+elif [ "$GPU_NVIDIA" = "1" ] && command -v nvcc >/dev/null 2>&1; then
   BACKEND="cuda"
 fi
+if [ "$GPU_REQUESTED" = "cpu" ]; then
+  BACKEND="cpu"
+fi
+CPU_FEATURES="unknown"
 if [ -r /proc/cpuinfo ]; then
   if grep -qm1 -E 'avx512f' /proc/cpuinfo; then
     CPU_FEATURES="avx512"
@@ -134,13 +148,26 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
 PYEOF
   ./wubu_fast --train "$SANITY_DIR/corpus.txt" --val "$SANITY_DIR/corpus.txt" \
     --scale tiny --steps "$SANITY_STEPS" --batch 4 --workers 2 --seed "$SEED" \
+    --gpu-backend "$BACKEND" \
     --save "$SANITY_DIR/sanity.wubu" >"$SANITY_DIR/sanity.log" 2>&1
   if ! grep -qE 'tok/s|BPC|val_bpc' "$SANITY_DIR/sanity.log"; then
     echo "[bootstrap] sanity check produced no training telemetry" >&2
     tail -n 20 "$SANITY_DIR/sanity.log" >&2
     exit 1
   fi
-  echo "[bootstrap] sanity check passed (${SANITY_STEPS} steps)"
+  if [ "$BACKEND" != "cpu" ]; then
+    if ! grep -q "\[WuBu GPU\].*backend=$BACKEND" "$SANITY_DIR/sanity.log"; then
+      echo "[bootstrap] ERROR: requested --gpu-backend $BACKEND but the binary did not select it" >&2
+      tail -n 20 "$SANITY_DIR/sanity.log" >&2
+      exit 1
+    fi
+    if ! grep -q "\[WuBu GPU TRAIN\] backend=$BACKEND on_device=yes" "$SANITY_DIR/sanity.log"; then
+      echo "[bootstrap] ERROR: requested --gpu-backend $BACKEND but device training did not run" >&2
+      tail -n 20 "$SANITY_DIR/sanity.log" >&2
+      exit 1
+    fi
+  fi
+  echo "[bootstrap] sanity check passed (${SANITY_STEPS} steps, backend=$BACKEND)"
   rm -rf "$SANITY_DIR"
   trap - EXIT
 fi
@@ -212,6 +239,7 @@ while [ "$ATTEMPT" -lt "$STREAM_RETRIES" ] 2>/dev/null || [ "$ATTEMPT" -eq 0 ]; 
   python3 scripts/stream_parquet.py "${MEGA_ARGS[@]}" --seed "$SEED" 2>>"$TRAIN_LOG" \
     | ./wubu_fast --stream-stdin ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
         --save "$SAVE" --save-opt \
+        --gpu-backend "$BACKEND" \
         --steps "$STEPS" --batch "$BATCH" --workers "$WORKERS" --scale "$SCALE" \
         ${MAX_SECONDS_ARGS[@]+"${MAX_SECONDS_ARGS[@]}"} >>"$TRAIN_LOG" 2>&1
   PIPE_RCS=("${PIPESTATUS[@]}")
@@ -234,10 +262,30 @@ while [ "$ATTEMPT" -lt "$STREAM_RETRIES" ] 2>/dev/null || [ "$ATTEMPT" -eq 0 ]; 
   sleep "$RETRY_WAIT"
 done
 
-python3 - "$SAVE" "$BACKEND" "$CPU_FEATURES" "$STEPS" "$STAGE" "$TRAIN_RC" "$ATTEMPT" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
+# --- 6. Verify the requested backend actually ran on device ------------------
+ACTUAL_BACKEND="cpu"
+if [ "$BACKEND" != "cpu" ]; then
+  ACTUAL_BACKEND=""
+  for b in cuda rocm; do
+    if grep -q "\[WuBu GPU TRAIN\] backend=$b on_device=yes" "$TRAIN_LOG" 2>/dev/null; then
+      ACTUAL_BACKEND="$b"
+      break
+    fi
+  done
+  if [ -z "$ACTUAL_BACKEND" ]; then
+    echo "[bootstrap] ERROR: requested backend=$BACKEND but no on-device training step was recorded" >&2
+    tail -n 20 "$TRAIN_LOG" >&2 2>/dev/null || true
+    ACTUAL_BACKEND="none"
+    TRAIN_RC=1
+  fi
+fi
+echo "[bootstrap] actual_backend=$ACTUAL_BACKEND"
+
+python3 - "$SAVE" "$ACTUAL_BACKEND" "$CPU_FEATURES" "$STEPS" "$STAGE" "$TRAIN_RC" "$ATTEMPT" "$BACKEND" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
 import json, os, sys, time
 save, backend, cpu_features, steps, stage = sys.argv[1:6]
 train_rc, attempts = int(sys.argv[6]), int(sys.argv[7])
+requested_backend = sys.argv[8]
 try:
     size = os.path.getsize(save)
 except OSError:
@@ -247,6 +295,7 @@ print(json.dumps({
     "checkpoint": save,
     "checkpoint_bytes": size,
     "backend": backend,
+    "requested_backend": requested_backend,
     "cpu_features": cpu_features,
     "steps": int(steps),
     "stage": stage,

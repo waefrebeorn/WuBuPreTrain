@@ -103,9 +103,22 @@ echo "[wubu-gpu] mode=$MODE san=$SAN compiler=$CC_BIN"
   -c tests/test_wubu_gpu_backend.c -o "$OBJ_DIR/test_wubu_gpu_backend.o"
 
 DEVICE_OBJ=""
+# Detect the local GPU compute capability (Tesla T4 = 7.5 -> 75). Emitting
+# compute_80 PTX only fails every launch on sm_75; default to 75 when no GPU is
+# visible so the same artifact runs on a T4 and JITs forward to newer GPUs.
+CUDA_CC="${WUBU_GPU_CUDA_CC:-}"
+if [ -z "$CUDA_CC" ] && command -v nvidia-smi >/dev/null 2>&1; then
+  CUDA_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '. ')"
+fi
+if [ -z "$CUDA_CC" ]; then
+  CUDA_CC="75"
+fi
 if [ "$MODE" = "cuda" ]; then
+  echo "[wubu-gpu] cuda_cc=$CUDA_CC (sm_$CUDA_CC cubin + compute_$CUDA_CC PTX)"
   nvcc -std=c++17 -O3 -Xcompiler -Wall,-Wextra,-Werror \
-    -DWUBU_USE_CUDA -Iinclude -Isrc -arch=compute_80 -code=compute_80 \
+    -DWUBU_USE_CUDA -Iinclude -Isrc \
+    -gencode "arch=compute_${CUDA_CC},code=sm_${CUDA_CC}" \
+    -gencode "arch=compute_${CUDA_CC},code=compute_${CUDA_CC}" \
     -c src/wubu_gpu_kernels.cu -o "$OBJ_DIR/wubu_gpu_kernels.o"
   DEVICE_OBJ="$OBJ_DIR/wubu_gpu_kernels.o"
 elif [ "$MODE" = "hip" ]; then

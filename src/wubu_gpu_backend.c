@@ -1299,6 +1299,27 @@ int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
     if (T > (size_t)m->cfg.ctx_len) T = (size_t)m->cfg.ctx_len;
     if (T < 2u) return -1;
 
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        const char *why = NULL;
+        if (!wubu_gpu_trainer_supported(m, &why)) {
+            fprintf(stderr, "[WuBu GPU] CUDA trainer cannot run this config: %s\n",
+                    why ? why : "unsupported configuration");
+            return -3;
+        }
+        int create_rc = 0;
+        WuBuGpuTrainer *tr = wubu_gpu_trainer_create(m, &create_rc);
+        if (!tr) return (create_rc != 0) ? create_rc : -1;
+        int rc_dev = wubu_gpu_trainer_step(tr, tokens, T, lr, grad_clip,
+                                           adamw_cfg, out);
+        if (rc_dev == 0) {
+            if (wubu_gpu_trainer_sync(tr, m) != 0) rc_dev = -1;
+        }
+        wubu_gpu_trainer_destroy(tr);
+        return rc_dev;
+    }
+#endif
+
     double *grad = (double *)calloc(m->n_params, sizeof(double));
     if (!grad) return -1;
 
@@ -1336,3 +1357,84 @@ done:
     return rc;
 }
 #endif /* !WUBU_GPU_STANDALONE */
+
+/* ==========================================================================
+ * Backend-dispatch device trainer wrappers
+ * ========================================================================== */
+
+int wubu_gpu_trainer_supported(const WuBuModel *m, const char **reason)
+{
+    if (reason) *reason = NULL;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        if (!m || !m->params) {
+            if (reason) *reason = "model not initialised";
+            return 0;
+        }
+        return wubu_cuda_trainer_config_supported(&m->cfg, reason);
+    }
+#endif
+    (void)m;
+    if (reason) *reason = "active backend has no device trainer";
+    return 0;
+}
+
+WuBuGpuTrainer *wubu_gpu_trainer_create(WuBuModel *m, int *out_rc)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA &&
+        wubu_gpu_trainer_supported(m, NULL)) {
+        return wubu_cuda_trainer_create(m, out_rc);
+    }
+#endif
+    (void)m;
+    if (out_rc) *out_rc = -2;
+    return NULL;
+}
+
+int wubu_gpu_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
+                          size_t seq_len, double lr, double grad_clip,
+                          const WuBuAdamWConfig *adamw_cfg,
+                          WuBuGpuModelStepResult *out)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_trainer_step(tr, tokens, seq_len, lr, grad_clip,
+                                      adamw_cfg, out);
+    }
+#endif
+    (void)tr; (void)tokens; (void)seq_len; (void)lr; (void)grad_clip;
+    (void)adamw_cfg; (void)out;
+    return -2;
+}
+
+int wubu_gpu_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_trainer_sync(tr, m);
+    }
+#endif
+    (void)tr; (void)m;
+    return -2;
+}
+
+int wubu_gpu_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_trainer_stats(tr, out);
+    }
+#endif
+    (void)tr; (void)out;
+    return -2;
+}
+
+void wubu_gpu_trainer_destroy(WuBuGpuTrainer *tr)
+{
+#if defined(WUBU_USE_CUDA)
+    if (tr) wubu_cuda_trainer_destroy(tr);
+#else
+    (void)tr;
+#endif
+}

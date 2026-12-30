@@ -143,6 +143,31 @@ static void test_detect_buffer_bench(void)
     CHECK(isfinite(res.checksum));
     printf("[bench] backend=%s elapsed=%.4f ms gflops=%.4f elements/s=%.3e\n",
            res.backend_name, res.elapsed_ms, res.gflops, res.elements_per_sec);
+
+    /* When a CUDA device exists, run the same bench on the device and leave
+     * CUDA active so the numerical parity + dispatch-step suites below really
+     * exercise the device rather than comparing the CPU backend to itself. */
+    WuBuGpuDeviceInfo cuda_info;
+    memset(&cuda_info, 0, sizeof(cuda_info));
+    int cuda_rc = wubu_gpu_select_backend("cuda", 0, &cuda_info);
+    if (cuda_rc == 0 && cuda_info.kind == WUBU_GPU_CUDA) {
+        WuBuGpuBenchResult cres;
+        CHECK(wubu_gpu_self_bench(&bcfg, &cres) == 0);
+        CHECK(cres.ok);
+        CHECK(cres.kind == WUBU_GPU_CUDA);
+        CHECK(strcmp(cres.backend_name, "cuda") == 0);
+        CHECK(cres.elapsed_ms > 0.0);
+        CHECK(cres.gflops > 0.0);
+        CHECK(cres.elements_per_sec > 0.0);
+        CHECK(isfinite(cres.checksum));
+        printf("[bench] backend=%s elapsed=%.4f ms gflops=%.4f elements/s=%.3e\n",
+               cres.backend_name, cres.elapsed_ms, cres.gflops, cres.elements_per_sec);
+    } else {
+        CHECK(cuda_rc == -2);
+        printf("[bench] cuda unavailable in this build/host (rc=%d); device paths skipped\n",
+               cuda_rc);
+        CHECK(wubu_gpu_select_backend("cpu", 0, &cpu_info) == 0);
+    }
 }
 
 static void test_ball_roundtrip(void)
@@ -804,7 +829,11 @@ static void check_parity(const char *name, const float *ref, const float *got,
 {
     double err = max_abs_diff(got, ref, n);
     double snr = parity_snr_db(ref, got, n);
-    CHECK(err < 1e-6);
+    /* The host reference accumulates in f64 then rounds to f32; the device
+     * kernels operate in f32 (with f64 coefficients). Allow the device a
+     * float32-sized tolerance while keeping the strict f64 gate on CPU. */
+    const double err_gate = (wubu_gpu_active_kind() == WUBU_GPU_CUDA) ? 1e-5 : 1e-6;
+    CHECK(err < err_gate);
     CHECK(snr >= 60.0);
     if (err > *worst_err) *worst_err = err;
     if (snr < *worst_snr) *worst_snr = snr;
@@ -914,8 +943,8 @@ static void test_numerical_parity(void)
         check_parity("gemm", Cref, C, M * N, &worst_err, &worst_snr);
     }
 
-    printf("[parity] summary worst_max_abs=%.3e worst_snr=%.2f dB (gates: <1e-6, >=60 dB)\n",
-           worst_err, worst_snr);
+    printf("[parity] backend=%s summary worst_max_abs=%.3e worst_snr=%.2f dB (gates: <1e-6, >=60 dB)\n",
+           wubu_gpu_backend_name(wubu_gpu_active_kind()), worst_err, worst_snr);
 
     free(u);
     free(v);

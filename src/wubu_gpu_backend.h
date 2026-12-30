@@ -147,6 +147,56 @@ int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
                               const WuBuAdamWConfig *adamw_cfg,
                               WuBuGpuModelStepResult *out);
 
+/* Device-resident trainer: parameters, gradients, AdamW moments and the
+ * sequence activations live on the GPU across steps. Only the token window is
+ * staged host->device per step; loss/grad scalars return device->host. The
+ * checkpoint format is unchanged (wubu_save/wubu_load), so a checkpoint
+ * written after wubu_gpu_trainer_sync() is interchangeable with the CPU
+ * trainer. Unsupported configurations fail with a reason instead of silently
+ * running on the CPU. */
+typedef struct WuBuGpuTrainer WuBuGpuTrainer;
+
+typedef struct WuBuGpuTrainStats {
+    size_t steps;              /* device training steps completed */
+    size_t tokens;             /* tokens consumed on device */
+    unsigned long long h2d_bytes; /* cumulative host->device staging */
+    unsigned long long d2h_bytes; /* cumulative device->host staging */
+    size_t device_bytes;       /* persistent device residency (params+state+acts) */
+    bool on_device;            /* true when the last step executed on device */
+} WuBuGpuTrainStats;
+
+/* Returns 1 when the active backend can train this model config on device,
+ * 0 otherwise (and sets *reason when non-NULL). */
+int wubu_gpu_trainer_supported(const WuBuModel *m, const char **reason);
+/* Copies params/opt_m/opt_v to the device once. Returns NULL and sets *out_rc
+ * (-2 backend unavailable, -3 config unsupported, -1 allocation failure). */
+WuBuGpuTrainer *wubu_gpu_trainer_create(WuBuModel *m, int *out_rc);
+int wubu_gpu_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
+                          size_t seq_len, double lr, double grad_clip,
+                          const WuBuAdamWConfig *adamw_cfg,
+                          WuBuGpuModelStepResult *out);
+/* Copies device params/opt_m/opt_v back into the model (call before save). */
+int wubu_gpu_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m);
+int wubu_gpu_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out);
+void wubu_gpu_trainer_destroy(WuBuGpuTrainer *tr);
+
+/* Training-loop front doors that run the WuBu default graph on the GPU
+ * trainer. They fail with -3 instead of silently falling back to CPU when the
+ * active backend/config cannot train on device. The checkpoint written by
+ * wubu_save() is byte-identical in format to the CPU trainer's. */
+int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_len,
+                          const uint8_t *val_data, size_t val_len,
+                          const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats);
+int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
+                          const uint8_t *val_data, size_t val_len,
+                          const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats);
+
+/* CLI hand-off: when a GPU backend was explicitly selected, wubu_train() and
+ * wubu_train_stream() route through the device trainer instead of the CPU
+ * loop. An unsupported configuration is an error, never a silent CPU run. */
+void wubu_gpu_set_training_requested(int on);
+int wubu_gpu_training_requested(void);
+
 /* Detection and lifecycle. */
 WuBuGpuBackendKind wubu_gpu_detect_device(WuBuGpuDeviceInfo *info);
 /* Select the live dispatch backend from "auto"|"cpu"|"cuda"|"rocm" (also
@@ -250,6 +300,17 @@ int wubu_cuda_gemm_f32(const WuBuGpuGemmConfig *cfg,
                        size_t M, size_t N, size_t K,
                        size_t lda, size_t ldb, size_t ldc);
 void wubu_cuda_sync(void);
+
+/* Device-resident trainer hooks (see wubu_gpu_trainer_* above). */
+int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg, const char **reason);
+WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc);
+int wubu_cuda_trainer_step(WuBuGpuTrainer *tr, const uint8_t *tokens,
+                           size_t seq_len, double lr, double grad_clip,
+                           const WuBuAdamWConfig *adamw_cfg,
+                           WuBuGpuModelStepResult *out);
+int wubu_cuda_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m);
+int wubu_cuda_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out);
+void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr);
 #endif
 
 #if defined(WUBU_USE_HIP)
