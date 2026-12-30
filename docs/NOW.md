@@ -43,6 +43,11 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [blocked] hive-node-test-gate: tests.test_wubu_hive_node fails test_score_best_and_publish_cycle rc253: CUDA trainer cannot train device non-SwiGLU/top-k FFN unsupported, hive default --ffn-act geglu; fix FFN support or default swiglu before GPU cycles
 - Hermes status (issue #2, informational): [working] hive-node: running bash scripts/wubu_hive_node.sh --node hermes on 5050; will report tok/s and BPC
 - Hermes status (issue #2, informational): [blocked] universal-merge-wire: pull d052773 done hive node restart running; tests red: test_universal_merge AttributeError module scripts.wubu_universal_merge no merge, test_peer_sync FileNotFound peer_sync_result.json; wrapper/test mismatch
+- Hermes status (issue #2, informational): [blocked] hive-node: bash scripts/wubu_hive_node.sh --node hermes --once failed: CUDA kernel launch illegal memory access; GPU backend auto cuda device0 mem7.59GiB sm20; wrapper resumed peers/grokbot/wubu.wubu steps400 batch16 workers4 lr8e-4 ffn-act geglu physics-scale grow seed630150; training failed rc1
+- Hermes status (issue #2, informational): [blocked] cuda-train-gate: GPU training red broadly: tiny local checkpoint with default AdamW/SwiGLU also illegal memory access on first step; base/geglu/grow/both all RC1; route CUDA kernels owner
+- Hermes status (issue #2, informational): [note] note: CUDA training gate repro at d052773, RTX 5050 sm120 driver 621 CUDA 13.5, `make wubu-fast` exit 0. Minimal repro, no Grok checkpoint, no unusual flags: `./wubu_fast --train /tmp/hive-tiny.txt --steps 2 --batch 2 --workers 1 --d-model 16 --n-layers 1 --n-heads 2 --ff 32 --ctx-len 64 --vocab-size 256 --seed 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --save /tmp/tiny-gpu.wubu` -> RC1, first step
+- Hermes status (issue #2, informational): [blocked] cuda-train-gate: diagnostic: sm120 cubin illegal memory; WUBU_GPU_CUDA_CC=80 rebuild tiny GPU green 11610 tok/s; swiglu manual green 13578 tok/s; hive default geglu still unsupported rc253; Grok ckpt cascade z-loss ball-attn delta-mem; CLI overrides hash mismatch 84 skipped unsafe
+- Hermes status (issue #2, informational): [blocked] cuda-train-gate: default sm120 rebuild plus NVIDIA_TF32_OVERRIDE=0 tiny GPU green 11164 tok/s; citation RTX5090 TF32 workaround; hive default ffn geglu still unsupported rc253; Grok ckpt cascade z-loss ball-attn delta-mem; set env or fix trainer/FFN default
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -50,23 +55,25 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to 1a8c188; val BPC 1.8956; fineweb 2.2896
+- training on 420f2b8; val BPC 1.8956; fineweb 2.2896
 - CUDA: CUDA verified on 54b59b2ee92752175d70eff75d0d83a04f7adaa4
 
 ## In progress (Grok Bot swarm)
-- Fix review findings: Make the laptop GPU the primary hive trainer
-- Follow up Hermes: shared-lineage (editing Makefile, include/wubu_model.h, scripts/wubu_hive_node.py, src/wubu_gpu_train_loop.c, src/wubu_main.c)
-- CUDA training for the real checkpoint (Muon, GeGLU) (editing src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c)
-- Fix real Kaggle and Colab cluster sessions
+- Follow up Hermes: shared-lineage (editing Makefile, README.md, docs/HIVE_NODE.md, include/wubu_model.h, scripts/wubu_hive_node.py)
+- CUDA training for the real checkpoint (Muon, GeGLU) (editing tests/test_wubu_cuda_probe.c)
+- Fix real Kaggle and Colab cluster sessions (editing tools/gpu_cluster/supervisor.py, tools/gpu_full_send/remote_bootstrap.sh, tools/gpu_full_send/us_gpu_executor.py)
+- Fix review findings: Merge models of any size through the WuBu manifold (editing include/wubu_nest_merge.h, src/wubu_nest_merge.c)
+- Fix review findings: Follow up Hermes: peer-sync-node-hermes (editing Makefile, README.md, docs/PEER_SYNC.md, scripts/wubu_regression_eval.sh, scripts/wubu_universal_merge.py)
+- Follow up Hermes: universal-merge-wire (editing README.md, docs/PEER_SYNC.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
 
 ## Recent results
-- swarm_l131_audit_F2_1798622086: GOAL G5 | OUTCOME win | METRIC gate_F2_san_failures 2 -> 0 (worker-reported)
-- swarm_l122_audit_F1_1798620355: GOAL G5 | OUTCOME win | METRIC avg_dispatch_us_max 10.997 -> 2.570 (worker-reported)
-- swarm_l125_hive_node: GOAL G2 | OUTCOME win | METRIC hive_node_tests_passed 0 -> 9 (worker-reported)
-- swarm_l128_cluster_seed_live_fix: GOAL G2 | OUTCOME win | METRIC gpu_cluster_tick_defects 6 -> 0 (worker-reported)
 - swarm_l130_beat_chance_fix: GOAL G1 | OUTCOME neutral | METRIC macro_acc_norm 25.62 -> 25.62 (worker-reported)
 - swarm_l127_port_db524e6f: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
 - swarm_l129_universal_merge_wire: GOAL G2 | OUTCOME win | METRIC cross_shape_merge_adopted 0 -> 1 (worker-reported)
 - swarm_l134_sync_cluster_wire_fix: GOAL G2 | OUTCOME infra | METRIC wired_cluster_defects 7 -> 0 (worker-reported)
 - swarm_l135_hermes_8218418268: GOAL G4 | OUTCOME infra | METRIC hive_cuda_ffn_train_rc 253 -> 0 (worker-reported)
 - swarm_l136_hermes_8218237786: GOAL G4 | OUTCOME win | METRIC hf_peer_discovery_nested_files 0 -> 2 (worker-reported)
+- swarm_l124_universal_merge: GOAL G2 | OUTCOME win | METRIC nest_merge_gate_fa_pass 0 -> 1 (worker-reported)
+- swarm_l131_audit_F2_1798622086: GOAL G5 | OUTCOME win | METRIC gate_F2_san_failures 2 -> 0 (worker-reported)
+- swarm_l143_universal_merge_wire_fix: GOAL G2 | OUTCOME win | METRIC universal_merge_defects 5 -> 0 (worker-reported)
+- swarm_l132_hive_node_fix: GOAL G2 | OUTCOME win | METRIC hive_node_review_defects 5 -> 0 (worker-reported)

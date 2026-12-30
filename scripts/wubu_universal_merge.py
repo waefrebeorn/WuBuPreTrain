@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -150,6 +151,154 @@ def _resample_array(src: array.array, target_len: int) -> array.array:
     return out
 
 
+def _geometry_positive_int(geometry: dict[str, Any], key: str) -> int | None:
+    value = geometry.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _tensor_axis_shape(
+    name: str,
+    geometry: dict[str, Any],
+    n_elems: int,
+) -> tuple[int, int] | None:
+    """Return the unambiguous row-major (rows, cols) shape of a tensor."""
+    if n_elems <= 0:
+        return None
+    d_model = _geometry_positive_int(geometry, "d_model")
+    if d_model is None:
+        return None
+
+    def checked(rows: int, cols: int) -> tuple[int, int] | None:
+        if rows <= 0 or cols <= 0 or rows * cols != n_elems:
+            return None
+        return rows, cols
+
+    if name in ("tok_emb", "lm_head", "bigram_emb", "ngram_emb",
+                "lm_head_up", "patch_enc.pos_emb", "patch_dec.pos_emb") or re.fullmatch(
+                    r"mtp\.\d+\.w_head", name):
+        if n_elems % d_model:
+            return None
+        return checked(n_elems // d_model, d_model)
+    if name == "lm_head_dn":
+        vocab = _geometry_positive_int(geometry, "vocab_size")
+        if vocab is None or n_elems % vocab:
+            return None
+        return checked(vocab, n_elems // vocab)
+    if re.fullmatch(r"mtp\.\d+\.w_proj", name):
+        return checked(d_model, 2 * d_model)
+    if re.fullmatch(r"L\d+\.(w_gate|w_up)", name):
+        d_ff = _geometry_positive_int(geometry, "d_ff")
+        return None if d_ff is None else checked(d_ff, d_model)
+    if re.fullmatch(r"L\d+\.w_down", name):
+        d_ff = _geometry_positive_int(geometry, "d_ff")
+        return None if d_ff is None else checked(d_model, d_ff)
+    if (name in ("patch_enc.w_in", "patch_dec.w_out", "patch_dec.w_gate")
+            or re.fullmatch(
+                r"L\d+\.(w_in|w_decay|w_out|attn_w_q|attn_w_k|attn_w_v|attn_w_o)",
+                name)):
+        return checked(d_model, d_model)
+    if re.fullmatch(r"L\d+\.conv_w", name) or name == "patch_dec.conv_w":
+        if n_elems % d_model:
+            return None
+        return checked(d_model, n_elems // d_model)
+    if re.fullmatch(r"L\d+\.w_hgate", name):
+        n_heads = _geometry_positive_int(geometry, "n_heads")
+        return None if n_heads is None else checked(n_heads, d_model)
+    if re.fullmatch(r"L\d+\.delta\.w_[kqv]", name):
+        if n_elems % d_model:
+            return None
+        return checked(n_elems // d_model, d_model)
+    if re.fullmatch(r"L\d+\.delta\.w_[ab]", name):
+        n_heads = _geometry_positive_int(geometry, "n_heads")
+        return None if n_heads is None else checked(n_heads, d_model)
+    if re.fullmatch(r"L\d+\.delta\.w_o", name):
+        if n_elems % d_model:
+            return None
+        return checked(d_model, n_elems // d_model)
+    if re.fullmatch(r"L\d+\.mla_w_(dkv|kr)", name):
+        if n_elems % d_model:
+            return None
+        return checked(n_elems // d_model, d_model)
+    if re.fullmatch(r"L\d+\.mla_w_(uk|uv)", name):
+        if n_elems % d_model:
+            return None
+        return checked(d_model, n_elems // d_model)
+    if (name in ("ln_f", "patch.pool_w", "patch_dec.conv_b", "patch_dec.rec_a")
+            or re.fullmatch(
+                r"L\d+\.(ln1|ln2|conv_b|b_decay|attn_ln|res_ssm|res_ffn|ssm\.\w+)",
+                name)
+            or re.fullmatch(r"mtp\.\d+\.ln", name)):
+        return checked(1, d_model)
+    return None
+
+
+def _resample_array_2d(
+    src: array.array,
+    src_shape: tuple[int, int],
+    dst_shape: tuple[int, int],
+) -> array.array:
+    src_rows, src_cols = src_shape
+    dst_rows, dst_cols = dst_shape
+    if len(src) != src_rows * src_cols:
+        raise UniversalMergeError(
+            f"source shape {src_shape} does not match {len(src)} elements")
+    if src_rows == dst_rows and src_cols == dst_cols:
+        return array.array("f", src)
+    out = array.array("f", [0.0]) * (dst_rows * dst_cols)
+    if src_rows == dst_rows:
+        for row in range(dst_rows):
+            start = row * src_cols
+            out[row * dst_cols:(row + 1) * dst_cols] = _resample_array(
+                src[start:start + src_cols], dst_cols)
+        return out
+    if src_cols == dst_cols:
+        for col in range(dst_cols):
+            column = array.array(
+                "f", (src[row * src_cols + col] for row in range(src_rows)))
+            resampled = _resample_array(column, dst_rows)
+            for row in range(dst_rows):
+                out[row * dst_cols + col] = resampled[row]
+        return out
+    for row in range(dst_rows):
+        rpos = 0.0 if dst_rows == 1 else row * (src_rows - 1) / (dst_rows - 1)
+        r0 = int(rpos)
+        r1 = min(r0 + 1, src_rows - 1)
+        rfrac = rpos - r0
+        for col in range(dst_cols):
+            cpos = 0.0 if dst_cols == 1 else col * (src_cols - 1) / (dst_cols - 1)
+            c0 = int(cpos)
+            c1 = min(c0 + 1, src_cols - 1)
+            cfrac = cpos - c0
+            top = (float(src[r0 * src_cols + c0])
+                   + (float(src[r0 * src_cols + c1])
+                      - float(src[r0 * src_cols + c0])) * cfrac)
+            bottom = (float(src[r1 * src_cols + c0])
+                      + (float(src[r1 * src_cols + c1])
+                         - float(src[r1 * src_cols + c0])) * cfrac)
+            out[row * dst_cols + col] = top + (bottom - top) * rfrac
+    return out
+
+
+def _strict_nonnegative_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _stage_merge_output(tmp_out: Path, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staged = out.with_name(f".{out.name}.{os.getpid()}.staged")
+    try:
+        shutil.copyfile(tmp_out, staged)
+        os.replace(staged, out)
+    except OSError:
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _encode_checkpoint(
     base_container: dict[str, Any],
     tensor_payloads: list[tuple[str, int, bytes]],
@@ -253,10 +402,19 @@ def resample_checkpoint(
     base_path: str | Path,
     delta_path: str | Path,
     out_path: str | Path,
+    *,
+    base_summary: dict[str, Any] | None = None,
+    delta_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``delta_path`` onto ``base_path``'s tensor layout."""
     base_container = _parse_container(base_path)
     delta_container = _parse_container(delta_path)
+    if base_summary is None:
+        base_summary = ckpt_mod.summarize_checkpoint(base_path)
+    if delta_summary is None:
+        delta_summary = ckpt_mod.summarize_checkpoint(delta_path)
+    base_geometry = base_summary.get("geometry") or {}
+    delta_geometry = delta_summary.get("geometry") or {}
     base_names = [name for name, _, _ in base_container["tensors"]]
     delta_names = [name for name, _, _ in delta_container["tensors"]]
     if base_names != delta_names:
@@ -268,8 +426,14 @@ def resample_checkpoint(
     for name, base_nel, _ in base_container["tensors"]:
         src = delta_arrays[name]
         if len(src) != base_nel:
+            src_shape = _tensor_axis_shape(name, delta_geometry, len(src))
+            dst_shape = _tensor_axis_shape(name, base_geometry, base_nel)
+            if src_shape is None or dst_shape is None:
+                raise UniversalMergeError(f"tensor_axis_ambiguous:{name}")
+            mapped = _resample_array_2d(src, src_shape, dst_shape)
             resampled_tensors += 1
-        mapped = _resample_array(src, base_nel)
+        else:
+            mapped = array.array("f", src)
         if sys.byteorder != "little":
             mapped.byteswap()
         payloads.append((name, base_nel, mapped.tobytes()))
@@ -313,19 +477,38 @@ def shape_mapping_reasons(
     base_geo = base_summary.get("geometry") or {}
     delta_geo = delta_summary.get("geometry") or {}
     for key in ckpt_mod.GEOMETRY_KV_KEYS:
-        if key in SHAPE_MAPPABLE_GEOMETRY:
+        if (key not in base_geo or key not in delta_geo
+                or base_geo.get(key) is None or delta_geo.get(key) is None):
+            reasons.append(f"missing_geometry:{key}")
             continue
-        if key in base_geo or key in delta_geo:
-            if base_geo.get(key) != delta_geo.get(key):
-                reasons.append(f"locked_geometry_mismatch:{key}")
-    for tensor in base_summary.get("tensors") or []:
-        if int(tensor.get("n_elems") or 0) <= 0:
-            reasons.append(f"empty_base_tensor:{tensor.get('name')}")
+        if key in SHAPE_MAPPABLE_GEOMETRY:
+            for side_geo in (base_geo, delta_geo):
+                value = side_geo.get(key)
+                if (isinstance(value, bool) or not isinstance(value, int)
+                        or value <= 0):
+                    reasons.append(f"invalid_width_geometry:{key}")
+                    break
+            continue
+        if base_geo.get(key) != delta_geo.get(key):
+            reasons.append(f"locked_geometry_mismatch:{key}")
+    for base_tensor, delta_tensor in zip(
+            base_summary.get("tensors") or [],
+            delta_summary.get("tensors") or []):
+        name = base_tensor.get("name")
+        base_nel = int(base_tensor.get("n_elems") or 0)
+        delta_nel = int(delta_tensor.get("n_elems") or 0)
+        if base_nel <= 0:
+            reasons.append(f"empty_base_tensor:{name}")
             break
-    for tensor in delta_summary.get("tensors") or []:
-        if int(tensor.get("n_elems") or 0) <= 0:
-            reasons.append(f"empty_delta_tensor:{tensor.get('name')}")
+        if delta_nel <= 0:
+            reasons.append(f"empty_delta_tensor:{name}")
             break
+        if base_nel != delta_nel:
+            base_shape = _tensor_axis_shape(name, base_geo, base_nel)
+            delta_shape = _tensor_axis_shape(name, delta_geo, delta_nel)
+            if base_shape is None or delta_shape is None:
+                reasons.append(f"tensor_axis_ambiguous:{name}")
+                break
     return reasons
 
 
@@ -412,7 +595,9 @@ def merge(
                 target_path = workdir / f"resampled_{index}.wubu"
                 try:
                     resampled = resample_checkpoint(
-                        base_path, delta_path, target_path)
+                        base_path, delta_path, target_path,
+                        base_summary=base_summary,
+                        delta_summary=delta_summary)
                 except (UniversalMergeError, ckpt_mod.CheckpointError,
                         OSError, KeyError) as exc:
                     result["reasons"] = [f"resample_failed[{index}]:{exc}"]
@@ -457,8 +642,13 @@ def merge(
             result["reasons"] = [f"outer_failed:{exc}"]
             return result
 
-        accepted = int(report.get("accepted") or 0)
-        rejected = int(report.get("rejected_count") or 0)
+        accepted = report.get("accepted")
+        rejected = report.get("rejected_count")
+        if (not _strict_nonnegative_int(accepted)
+                or not _strict_nonnegative_int(rejected)):
+            result["reasons"] = ["outer_report_malformed"]
+            result["report"] = report
+            return result
         if accepted != len(prepared) or rejected != 0:
             result["reasons"] = [
                 f"outer_accepted:{accepted}/{len(prepared)}",
@@ -498,15 +688,21 @@ def merge(
             return result
 
         out = Path(out_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        staged = workdir / "staged.wubu"
-        staged.write_bytes(tmp_out.read_bytes())
+        try:
+            _stage_merge_output(tmp_out, out)
+        except OSError as exc:
+            result["reasons"] = [f"output_write_failed:{exc}"]
+            return result
+        report_error = ""
         if json_out:
-            Path(json_out).parent.mkdir(parents=True, exist_ok=True)
-            Path(json_out).write_text(
-                json.dumps(report, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8")
-        staged.replace(out)
+            report_path = Path(json_out)
+            try:
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text(
+                    json.dumps(report, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+            except OSError as exc:
+                report_error = str(exc)
         result.update({
             "accepted": True,
             "mode": "resampled" if needs_resample else "native",
@@ -514,6 +710,8 @@ def merge(
             "report": report,
             "delta_norm_ratio": ratio,
         })
+        if report_error:
+            result["reasons"] = [f"report_write_failed:{report_error}"]
         return result
 
 
