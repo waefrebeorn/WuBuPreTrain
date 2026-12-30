@@ -2100,6 +2100,7 @@ void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg)
     cfg->teacher_gate_margin = 0.0;
     cfg->teacher_gate_compatibility = 0u;
     cfg->distill_empty_step_noop = 0u;
+    cfg->teacher_target_oracle = 0u;
     cfg->consensus_samples = 3u;
     cfg->consensus_threshold = 0.5;
     cfg->drift_control = true;
@@ -2293,6 +2294,20 @@ bool wubu_wizard_self_teacher_target_compatible(
         dot += ce * (q - p);
     }
     return isfinite(dot) && dot > 0.0;
+}
+
+bool wubu_wizard_self_teacher_oracle_target_row(
+    float *row, uint32_t vocab_size, uint8_t oracle_byte, double temperature)
+{
+    if (!row || vocab_size == 0u) return false;
+    if (!isfinite(temperature) || !(temperature > 0.0)) return false;
+    if ((size_t)oracle_byte >= (size_t)vocab_size) return false;
+    const double gap = 40.0;
+    double peak = gap * temperature;
+    if (!isfinite(peak) || peak > 3.0e38) return false;
+    memset(row, 0, (size_t)vocab_size * sizeof(float));
+    row[oracle_byte] = (float)peak;
+    return true;
 }
 
 bool wubu_wizard_self_teacher_consensus_gate(
@@ -2641,7 +2656,8 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     if (cfg->feedback_tokens == 0u) return -1;
     if (cfg->outcome_terminator == cfg->privileged_marker) return -1;
     if (cfg->teacher_gate_compatibility > 1u ||
-        cfg->distill_empty_step_noop > 1u) return -1;
+        cfg->distill_empty_step_noop > 1u ||
+        cfg->teacher_target_oracle > 1u) return -1;
     if (cfg->consensus_samples > 1u &&
         (!isfinite(cfg->consensus_threshold) ||
          !(cfg->consensus_threshold > 0.0) ||
@@ -3070,7 +3086,15 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
                     }
                     if (consensus_ok && compat_ok &&
                         wubu_wizard_self_teacher_gate_position(cfg, sn, tn)) {
-                        memcpy(row, trow, (size_t)V * sizeof(float));
+                        if (cfg->teacher_target_oracle != 0u) {
+                            if (!wubu_wizard_self_teacher_oracle_target_row(
+                                    row, V, oracle_byte, cfg->temperature)) {
+                                rc = -1;
+                                break;
+                            }
+                        } else {
+                            memcpy(row, trow, (size_t)V * sizeof(float));
+                        }
                         gate_kept++;
                         traj_kept++;
                     } else {
@@ -3412,6 +3436,8 @@ int wubu_wizard_self_teacher_write_report(
             cfg->teacher_gate_compatibility);
     fprintf(f, "    \"distill_empty_step_noop\": %u,\n",
             cfg->distill_empty_step_noop);
+    fprintf(f, "    \"teacher_target_oracle\": %u,\n",
+            cfg->teacher_target_oracle);
     fprintf(f, "    \"consensus_samples\": %u,\n", cfg->consensus_samples);
     fprintf(f, "    \"consensus_threshold\": %.10g,\n", cfg->consensus_threshold);
     fprintf(f, "    \"teacher_adapt_steps\": %u,\n", cfg->teacher_adapt_steps);

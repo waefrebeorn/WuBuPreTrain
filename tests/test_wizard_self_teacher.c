@@ -52,7 +52,8 @@ static void test_defaults(void)
           "default consensus_threshold in (0,1] (%.3f)",
           cfg.consensus_threshold);
     CHECK(cfg.teacher_gate_compatibility == 0u &&
-              cfg.distill_empty_step_noop == 0u,
+              cfg.distill_empty_step_noop == 0u &&
+              cfg.teacher_target_oracle == 0u,
           "new gates default off to preserve the Lane 16 default path");
 }
 
@@ -1162,6 +1163,91 @@ static void test_compat_full_run(void)
           "compatibility-gated run is finite and leak-free");
 }
 
+static void test_oracle_target_row(void)
+{
+    printf("[20] hard oracle target row is a temperature-scaled one-hot\n");
+    float row[8];
+    for (uint32_t v = 0u; v < 8u; v++) row[v] = 123.0f;
+    CHECK(wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 2.0),
+          "oracle target row built");
+    CHECK(row[3] == 80.0f, "oracle byte peak scales with temperature (%.3f)",
+          row[3]);
+    bool others_zero = true;
+    for (uint32_t v = 0u; v < 8u; v++) {
+        if (v != 3u && row[v] != 0.0f) others_zero = false;
+    }
+    CHECK(others_zero, "every non-oracle logit is zero");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(NULL, 8u, 3u, 2.0),
+          "NULL row fails closed");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 8u, 2.0),
+          "out-of-vocabulary oracle byte fails closed");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, 0.0),
+          "zero temperature fails closed");
+    CHECK(!wubu_wizard_self_teacher_oracle_target_row(row, 8u, 3u, NAN),
+          "non-finite temperature fails closed");
+}
+
+/* Strict numeric regression for the Phase 21 Lane 21 seed-7 loss:
+ * with the adapted recipe plus the compatibility gate and the empty-step no-op,
+ * seed 7 regressed to bpc_gain = -0.0008304082648.  The hard oracle target
+ * turns the same recipe into a positive matched gain on all five sweep seeds.
+ * This test locks the exact seed-7 numbers. */
+static void test_seed7_oracle_target_numeric(void)
+{
+    printf("[21] seed-7 adapted recipe with hard oracle targets is a win\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    wubu_wizard_self_teacher_default_cfg(&cfg);
+    cfg.distill_steps = 40u;
+    cfg.batch_size = 8u;
+    cfg.ce_warmup_steps = 60u;
+    cfg.warmup_lr = 0.003;
+    cfg.lr_warmup_steps = 4u;
+    cfg.lr_max = 2.0e-5;
+    cfg.lr_min = 2.0e-5;
+    cfg.temperature = 2.0;
+    cfg.max_trajectory_tokens = 4u;
+    cfg.min_outcome_tokens = 2u;
+    cfg.feedback_tokens = 3u;
+    cfg.outcome_weight_base = 1.0;
+    cfg.outcome_weight_scale = 0.5;
+    cfg.outcome_weight_min = 0.0;
+    cfg.outcome_weight_max = 2.0;
+    cfg.teacher_gate_margin = 0.0;
+    cfg.consensus_samples = 3u;
+    cfg.consensus_threshold = 0.5;
+    cfg.teacher_adapt_steps = 2u;
+    cfg.teacher_adapt_lr = 3.0e-4;
+    cfg.teacher_adapt_kl_weight = 1.0;
+    cfg.teacher_gate_compatibility = 1u;
+    cfg.distill_empty_step_noop = 1u;
+    cfg.teacher_target_oracle = 1u;
+    cfg.eval_tokens = 20000u;
+    cfg.seed = 7u;
+    cfg.min_bpc_gain = 0.0;
+    cfg.drift_control = false;
+    cfg.save_path = NULL;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    printf("    seed7: rc=%d baseline=%.10f student=%.10f gain=%.10f "
+           "kept=%zu/%zu\n",
+           rc, rep.baseline_bpc, rep.student_bpc, rep.bpc_gain,
+           rep.teacher_gate_positions_kept, rep.oracle_nll_positions);
+    CHECK(rc == 0 && rep.status == 0, "seed-7 run passes the unweakened gate "
+          "(rc=%d status=%d)", rc, rep.status);
+    CHECK(fabs(rep.baseline_bpc - 0.9452495576) < 1.0e-6,
+          "seed-7 baseline matches the documented run (%.10f)",
+          rep.baseline_bpc);
+    CHECK(rep.bpc_gain >= 0.0, "seed-7 bpc_gain is a non-negative win "
+          "(%.10f)", rep.bpc_gain);
+    CHECK(fabs(rep.bpc_gain - 0.002067343155) < 1.0e-5,
+          "seed-7 bpc_gain matches the measured fix (%.10f)", rep.bpc_gain);
+    CHECK(rep.teacher_gate_positions_kept == 12u,
+          "seed-7 keeps 12 gated oracle positions (got %zu)",
+          rep.teacher_gate_positions_kept);
+}
+
 static void test_doc_truthfulness(void)
 {
     printf("[9] seed-sweep docs record the remaining baseline losses\n");
@@ -1210,6 +1296,12 @@ static void test_doc_truthfulness(void)
                   strstr(wt_doc, "2611.36826") != NULL &&
                   strstr(wt_doc, "CONFIRMED_WEAKNESS (Phase 21 Lane 21)") != NULL,
               "self-teacher doc records the Lane 21 fix, sources and seed-7 loss");
+        CHECK(strstr(wt_doc, "teacher_target_oracle") != NULL &&
+                  strstr(wt_doc, "2606.10385") != NULL &&
+                  strstr(wt_doc, "2609.25623") != NULL &&
+                  strstr(wt_doc, "+0.0020673432") != NULL &&
+                  strstr(wt_doc, "-0.0008304083") != NULL,
+              "self-teacher doc records the Lane 97 hard-oracle fix and sources");
     }
     if (readme) {
         CHECK(strstr(readme, "-0.001490430") != NULL,
@@ -1234,6 +1326,10 @@ static void test_doc_truthfulness(void)
                   strstr(readme, "+0.0070202611") != NULL &&
                   strstr(readme, "-0.0008304083") != NULL,
               "README records the Lane 21 compatibility fix and seed-7 loss");
+        CHECK(strstr(readme, "teacher-target-oracle") != NULL &&
+                  strstr(readme, "+0.0020673432") != NULL &&
+                  strstr(readme, "-0.0008304083") != NULL,
+              "README records the Lane 97 hard-oracle fix and seed-7 win");
     }
     free(wt_doc);
     free(readme);
@@ -1271,6 +1367,8 @@ int main(void)
     test_target_compatible();
     test_empty_step_noop(tmpdir);
     test_compat_full_run();
+    test_oracle_target_row();
+    test_seed7_oracle_target_numeric();
     test_doc_truthfulness();
 
     char rm[600];
