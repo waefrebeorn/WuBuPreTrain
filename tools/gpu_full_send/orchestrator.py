@@ -193,7 +193,10 @@ class AetherHubAdapter:
     def provider_auth_map(self) -> dict[str, str | None]:
         auth = self.auth_status()
         kaggle = auth.get("kaggle")
-        if not AetherHubAdapter.is_authenticated(kaggle) and us_executor_mod.kaggle_credentials_present():
+        kaggle_ready, kaggle_reason = us_executor_mod.KaggleCLI().available()
+        if not kaggle_ready:
+            kaggle = kaggle_reason
+        elif not AetherHubAdapter.is_authenticated(kaggle):
             kaggle = "configured"
         mapping = {
             "modelscope_amd": auth.get("modelscope"),

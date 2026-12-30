@@ -76,8 +76,9 @@ KAGGLE_SITREP_NAME = "sitrep.json"
 COLAB_CONFIG_ENV = "AETHERHUB_COLAB_CONFIG_DIR"
 COLAB_ACCOUNT_ENV = "WUBU_COLAB_ACCOUNT"
 COLAB_ACCOUNT_DEFAULT = "token.account1.json"
-COLAB_REMOTE = "/content/wubu-full-send"
+COLAB_PROXY_ROOT = "/content"
 COLAB_REMOTE_RELATIVE = "wubu-full-send"
+COLAB_REMOTE = f"{COLAB_PROXY_ROOT}/{COLAB_REMOTE_RELATIVE}"
 COLAB_BUNDLE_REMOTE = "run/wubu_src_bundle.tar.gz"
 COLAB_RESUME_REMOTE = "checkpoints/resume.wubu"
 COLAB_RESULT_REMOTE = "run/bootstrap_result.json"
@@ -460,6 +461,7 @@ class KaggleBackend:
         if dataset.returncode != 0:
             detail = (dataset.stderr or dataset.stdout or "").strip()
             results["dataset_error"] = detail[-300:]
+            results["ok"] = False
         return results
 
 
@@ -535,6 +537,33 @@ if proc.returncode != 0:
 # ---------------------------------------------------------------------------
 # Colab backend (AetherHub compute/colab.py + compute/colab_runtime.py)
 # ---------------------------------------------------------------------------
+
+
+def colab_abs_path(relative: str, *, root: str = COLAB_REMOTE) -> str:
+    """Join a root-relative name onto the canonical Colab remote root."""
+
+    return f"{str(root).rstrip('/')}/{str(relative).lstrip('/')}"
+
+
+def colab_proxy_path(absolute_remote: str) -> str:
+    """Map an absolute ``/content/...`` path to the contents-proxy path.
+
+    ``us_colab_session.py`` sends ``PUT``/``GET`` to
+    ``<proxy_url>/api/contents/content/<path>``, i.e. ``<path>`` is relative
+    to ``/content``.  Everything outside ``/content`` is rejected so the
+    upload and the script paths cannot drift apart again.
+    """
+
+    root = COLAB_PROXY_ROOT.rstrip("/")
+    text = str(absolute_remote or "").strip()
+    if text == root:
+        return ""
+    prefix = root + "/"
+    if text.startswith(prefix):
+        return text[len(prefix) :].lstrip("/")
+    raise ExecutorError(
+        f"colab remote path {absolute_remote!r} is outside the canonical root {root!r}"
+    )
 
 
 @dataclass
@@ -637,6 +666,8 @@ class ColabBackend:
         )
 
     def put(self, session: ColabSession, remote_name: str, data: bytes) -> None:
+        """Upload ``data`` to a contents-proxy path (relative to ``/content``)."""
+
         with tempfile.TemporaryDirectory(prefix="wubu_colab_put_") as tmp:
             source = Path(tmp) / "payload.bin"
             source.write_bytes(data)
@@ -656,6 +687,8 @@ class ColabBackend:
             )
 
     def read(self, session: ColabSession, remote_name: str) -> bytes:
+        """Read a contents-proxy path (relative to ``/content``)."""
+
         with tempfile.TemporaryDirectory(prefix="wubu_colab_get_") as tmp:
             out_path = Path(tmp) / "payload.bin"
             session_file = Path(tmp) / "session.json"
@@ -1078,9 +1111,14 @@ class USGPUExecutor:
                 counted["releases"] += 1
                 if not release_info.get("ok"):
                     if error is None:
+                        detail = (
+                            release_info.get("error")
+                            or release_info.get("kernel_error")
+                            or release_info.get("dataset_error")
+                            or "unknown"
+                        )
                         error = ReleaseError(
-                            f"failed to release kaggle kernel {session.kernel_ref}: "
-                            f"{release_info.get('error', release_info.get('kernel_error', 'unknown'))}"
+                            f"failed to release kaggle kernel {session.kernel_ref}: {detail}"
                         )
                     elif isinstance(error, ExecutorError):
                         error = type(error)(
@@ -1125,17 +1163,28 @@ class USGPUExecutor:
             counted["allocations"] = 1
             _, bundle_bytes, bundle_sha = _load_bundle(bundle_info)
             _, resume_bytes = _load_resume(resume_info)
-            self.colab.put(session, COLAB_BUNDLE_REMOTE, bundle_bytes)
+
+            root = session.remote
+            bundle_remote = colab_abs_path(COLAB_BUNDLE_REMOTE, root=root)
+            resume_remote = (
+                colab_abs_path(COLAB_RESUME_REMOTE, root=root)
+                if resume_bytes is not None
+                else ""
+            )
+            save_remote = colab_abs_path(COLAB_CHECKPOINT_REMOTE, root=root)
+
+            # The Colab contents API refuses uploads into missing parent
+            # directories, so create run/ and checkpoints/ on the runtime first.
+            self.colab.run_script(
+                session, _colab_prepare_code(root), timeout=self.step_timeout_sec
+            )
+            self.colab.put(session, colab_proxy_path(bundle_remote), bundle_bytes)
             counted["uploads"] += 1
             if resume_bytes is not None:
-                self.colab.put(session, COLAB_RESUME_REMOTE, resume_bytes)
+                self.colab.put(session, colab_proxy_path(resume_remote), resume_bytes)
                 counted["uploads"] += 1
 
-            save_remote = f"{session.remote}/{COLAB_CHECKPOINT_REMOTE}"
-            resume_remote = (
-                f"{session.remote}/{COLAB_RESUME_REMOTE}" if resume_bytes is not None else ""
-            )
-            save_code = _colab_extract_code(session.remote)
+            save_code = _colab_extract_code(root)
             self.colab.run_script(session, save_code, timeout=self.step_timeout_sec)
             start_code = _colab_start_code(
                 remote=session.remote,
@@ -1152,10 +1201,11 @@ class USGPUExecutor:
 
             deadline = time.monotonic() + self.run_timeout_sec
             poll_result: dict[str, Any] | None = None
+            result_remote = colab_proxy_path(colab_abs_path(COLAB_RESULT_REMOTE, root=root))
             while True:
                 counted["polls"] += 1
                 try:
-                    raw = self.colab.read(session, COLAB_RESULT_REMOTE)
+                    raw = self.colab.read(session, result_remote)
                     poll_result = json.loads(raw.decode("utf-8"))
                     break
                 except FileNotFoundError:
@@ -1171,7 +1221,9 @@ class USGPUExecutor:
                 raise RemoteRunError(
                     f"colab bootstrap exited with returncode {poll_result.get('returncode')}"
                 )
-            checkpoint_remote = COLAB_CHECKPOINT_REMOTE
+            checkpoint_remote = colab_proxy_path(
+                colab_abs_path(COLAB_CHECKPOINT_REMOTE, root=root)
+            )
             try:
                 checkpoint_bytes = self.colab.read(session, checkpoint_remote)
             except FileNotFoundError:
@@ -1185,8 +1237,9 @@ class USGPUExecutor:
                 )
 
             sitrep_bytes: bytes | None = None
-            if self.colab.exists(session, COLAB_SITREP_REMOTE):
-                sitrep_bytes = self.colab.read(session, COLAB_SITREP_REMOTE)
+            sitrep_remote = colab_proxy_path(colab_abs_path(COLAB_SITREP_REMOTE, root=root))
+            if self.colab.exists(session, sitrep_remote):
+                sitrep_bytes = self.colab.read(session, sitrep_remote)
 
             published = _publish(
                 self.bridge,
@@ -1255,15 +1308,32 @@ class USGPUExecutor:
         return result_payload
 
 
-def _colab_extract_code(remote: str) -> str:
+_COLAB_RESULT_PRINT = 'print("WORKBENCH_JSON=" + json.dumps(result))'
+
+
+def _colab_prepare_code(remote: str) -> str:
     return (
-        "import json,pathlib,tarfile\n"
+        "import json,pathlib\n"
         f"root=pathlib.Path({remote!r})\n"
         "for name in ('src','run','checkpoints'):\n"
         " (root/name).mkdir(parents=True,exist_ok=True)\n"
-        "with tarfile.open(str(root/'run'/'wubu_src_bundle.tar.gz'),'r:gz') as tf:\n"
+        "result={'prepared':True,'root':str(root)}\n"
+        f"{_COLAB_RESULT_PRINT}\n"
+    )
+
+
+def _colab_extract_code(remote: str) -> str:
+    bundle = colab_abs_path(COLAB_BUNDLE_REMOTE, root=remote)
+    return (
+        "import json,pathlib,tarfile\n"
+        f"root=pathlib.Path({remote!r})\n"
+        f"bundle={bundle!r}\n"
+        "for name in ('src','run','checkpoints'):\n"
+        " (root/name).mkdir(parents=True,exist_ok=True)\n"
+        "with tarfile.open(bundle,'r:gz') as tf:\n"
         " tf.extractall(root/'src')\n"
         "result={'extracted':True,'files':sum(1 for _ in (root/'src').rglob('*'))}\n"
+        f"{_COLAB_RESULT_PRINT}\n"
     )
 
 
@@ -1289,4 +1359,5 @@ def _colab_start_code(
         "stdin=subprocess.DEVNULL,start_new_session=True,env=env)\n"
         "(log_dir/'bootstrap.pid').write_text(str(p.pid))\n"
         "result={'started':True,'pid':p.pid,'argv':argv}\n"
+        f"{_COLAB_RESULT_PRINT}\n"
     )

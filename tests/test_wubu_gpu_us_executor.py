@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -28,6 +29,9 @@ from tools.gpu_full_send import us_gpu_executor as us_mod
 
 CHECKPOINT_BYTES = b"WUBUWUBUfake-us-checkpoint-payload" * 8
 SITREP_PAYLOAD = {"step": 512, "tokens_seen": 2048}
+# ``us_colab_session.py run-script`` only returns a result that the remote
+# script emitted via this marker (``WORKBENCH_MARKER``).
+WORKBENCH_PRINT = 'print("WORKBENCH_JSON=" + json.dumps(result))'
 
 
 def _sha256(data: bytes) -> str:
@@ -47,6 +51,7 @@ class FakeKaggleRunner:
         self.deleted_kernels: list[str] = []
         self.deleted_datasets: list[str] = []
         self.remote_output: dict[str, bytes] = {}
+        self.fail_dataset_delete = False
 
     def __call__(self, argv, *, timeout=120.0):
         self.calls.append([str(arg) for arg in argv])
@@ -111,21 +116,42 @@ class FakeKaggleRunner:
             self.deleted_kernels.append(args[-1])
             return us_mod.CLIRunResult(argv, 0, "deleted", "")
         if args[:2] == ["datasets", "delete"]:
+            if self.fail_dataset_delete:
+                return us_mod.CLIRunResult(
+                    argv, 1, "", "403 Forbidden: dataset is still used by a kernel"
+                )
             self.deleted_datasets.append(args[-1])
             return us_mod.CLIRunResult(argv, 0, "deleted", "")
         return us_mod.CLIRunResult(argv, 0, "", "")
 
 
 class FakeColabBackend:
-    """In-memory stand-in for the Colab runtime helper."""
+    """In-memory stand-in that models the Colab runtime contents proxy.
+
+    ``us_colab_session.py`` sends ``PUT``/``GET`` to
+    ``<proxy_url>/api/contents/content/<path>``, so the path handed to it is
+    relative to ``/content``.  The fake keys its virtual filesystem on the
+    absolute remote path (``/content/...``) and rejects uploads into missing
+    directories, exactly like the real contents API.  Scripts executed through
+    ``run_script`` read the absolute paths embedded in the generated code.
+    """
+
+    _ROOT_PATTERN = re.compile(r"root\s*=\s*pathlib\.Path\((['\"])(.*?)\1\)")
+    _BUNDLE_PATTERN = re.compile(r"bundle\s*=\s*(['\"])(.*?)\1")
 
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
+        self.dirs: set[str] = {"/content"}
+        self.events: list[tuple[str, str]] = []
         self.scripts: list[str] = []
         self.allocations = 0
         self.releases = 0
         self.released_sessions: list = []
         self.bootstrap_returncode = 0
+
+    @staticmethod
+    def _remote_path(remote_name: str) -> str:
+        return "/content/" + str(remote_name).lstrip("/")
 
     def available(self) -> tuple[bool, str]:
         return True, "ready"
@@ -141,22 +167,55 @@ class FakeColabBackend:
         )
 
     def put(self, session, remote_name: str, data: bytes) -> None:
-        self.files[remote_name] = data
+        remote = self._remote_path(remote_name)
+        self.events.append(("put", remote))
+        parent = str(Path(remote).parent)
+        if parent not in self.dirs:
+            raise RuntimeError(
+                f"HTTP 404 PUT /api/contents/content/{remote_name}: "
+                f"parent directory {parent} does not exist"
+            )
+        self.files[remote] = data
 
     def read(self, session, remote_name: str) -> bytes:
-        if remote_name not in self.files:
-            raise FileNotFoundError(remote_name)
-        return self.files[remote_name]
+        remote = self._remote_path(remote_name)
+        self.events.append(("read", remote))
+        if remote not in self.files:
+            raise FileNotFoundError(remote)
+        return self.files[remote]
 
     def exists(self, session, remote_name: str) -> bool:
-        return remote_name in self.files
+        self.events.append(("exists", self._remote_path(remote_name)))
+        return self._remote_path(remote_name) in self.files
 
     def run_script(self, session, code: str, *, timeout: float = 120.0):
         self.scripts.append(code)
-        if "tarfile" in code:
-            return {"extracted": True, "files": 3}
         if "Popen" in code:
-            self.files["run/bootstrap_result.json"] = json.dumps(
+            kind = "start"
+        elif "tarfile" in code:
+            kind = "extract"
+        elif "mkdir" in code:
+            kind = "prepare"
+        else:
+            kind = "other"
+        self.events.append(("script", kind))
+        match = self._ROOT_PATTERN.search(code)
+        root = match.group(2) if match else None
+        if WORKBENCH_PRINT not in code:
+            return {}
+        if kind == "prepare" and root:
+            self.dirs.add(root)
+            for name in ("src", "run", "checkpoints"):
+                self.dirs.add(f"{root}/{name}")
+            return {"prepared": True}
+        if kind == "extract" and root:
+            bundle = self._BUNDLE_PATTERN.search(code)
+            if not bundle or bundle.group(2) not in self.files:
+                raise RuntimeError("bundle missing at extract step")
+            self.dirs.add(f"{root}/src")
+            return {"extracted": True, "files": 3}
+        if kind == "start" and root:
+            self.files[f"{root}/run/bootstrap_result.json"] = json.dumps(
                 {
                     "schema": "wubu.gpu_full_send.bootstrap_result",
                     "returncode": self.bootstrap_returncode,
@@ -164,8 +223,8 @@ class FakeColabBackend:
                 }
             ).encode("utf-8")
             if self.bootstrap_returncode == 0:
-                self.files["checkpoints/wubu_remote.wubu"] = CHECKPOINT_BYTES
-                self.files["checkpoints/sitrep.json"] = json.dumps(
+                self.files[f"{root}/checkpoints/wubu_remote.wubu"] = CHECKPOINT_BYTES
+                self.files[f"{root}/checkpoints/sitrep.json"] = json.dumps(
                     SITREP_PAYLOAD
                 ).encode("utf-8")
             return {"started": True, "pid": 4242}
@@ -323,6 +382,32 @@ class KaggleExecutorTests(_USExecutorTestCase):
         self.assertEqual(len(runner.deleted_datasets), 1)
         self.assertFalse((self.state_dir / "manifests" / "kaggle-error.json").exists())
 
+    def test_kaggle_dataset_delete_failure_is_not_a_clean_release(self) -> None:
+        runner = FakeKaggleRunner()
+        runner.fail_dataset_delete = True
+        executor = self._kaggle_executor(runner)
+        with self.assertRaises(gateway_mod.ReleaseError):
+            self._run(executor, run_id="kaggle-leaked-dataset")
+        self.assertEqual(len(runner.deleted_kernels), 1)
+        self.assertEqual(runner.deleted_datasets, [])
+
+    def test_kaggle_release_reports_dataset_failure_flag(self) -> None:
+        runner = FakeKaggleRunner()
+        runner.fail_dataset_delete = True
+        backend = us_mod.KaggleBackend(us_mod.KaggleCLI(binary=Path("/bin/true"), runner=runner))
+        session = us_mod.KaggleSession(
+            provider_key="kaggle_dual_t4",
+            username="fakeuser",
+            slug="slug",
+            kernel_ref="fakeuser/slug",
+            dataset_ref="fakeuser/slug-data",
+        )
+        report = backend.release(session)
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["kernel_deleted"])
+        self.assertFalse(report["dataset_deleted"])
+        self.assertIn("dataset_error", report)
+
     def test_kaggle_nonzero_budget_refused_before_allocation(self) -> None:
         runner = FakeKaggleRunner()
         executor = self._kaggle_executor(runner)
@@ -392,8 +477,14 @@ class ColabExecutorTests(_USExecutorTestCase):
         self.assertEqual(colab.allocations, 1)
         self.assertEqual(colab.releases, 1)
 
-        self.assertEqual(colab.files["run/wubu_src_bundle.tar.gz"], self.bundle_bytes)
-        self.assertEqual(colab.files["checkpoints/resume.wubu"], self.resume_bytes)
+        self.assertEqual(
+            colab.files[f"{us_mod.COLAB_REMOTE}/run/wubu_src_bundle.tar.gz"],
+            self.bundle_bytes,
+        )
+        self.assertEqual(
+            colab.files[f"{us_mod.COLAB_REMOTE}/checkpoints/resume.wubu"],
+            self.resume_bytes,
+        )
 
         start_scripts = [script for script in colab.scripts if "Popen" in script]
         self.assertEqual(len(start_scripts), 1)
@@ -409,6 +500,47 @@ class ColabExecutorTests(_USExecutorTestCase):
         # The runtime proxy token must never be serialized in the result.
         self.assertNotIn("fake-proxy-token", json.dumps(result, sort_keys=True))
         self.assertNotIn("proxy_token", result["session"])
+
+    def test_colab_uploads_and_checkpoint_share_remote_root(self) -> None:
+        colab = FakeColabBackend()
+        executor = self._executor(colab)
+        result = self._run(executor, run_id="colab-root")
+        self.assertTrue(result["ok"])
+        root = us_mod.COLAB_REMOTE
+        self.assertEqual(result["session"]["remote"], root)
+        self.assertEqual(
+            set(colab.files),
+            {
+                f"{root}/run/wubu_src_bundle.tar.gz",
+                f"{root}/checkpoints/resume.wubu",
+                f"{root}/run/bootstrap_result.json",
+                f"{root}/checkpoints/wubu_remote.wubu",
+                f"{root}/checkpoints/sitrep.json",
+            },
+        )
+
+    def test_colab_prepares_remote_directories_before_upload(self) -> None:
+        colab = FakeColabBackend()
+        executor = self._executor(colab)
+        self._run(executor, run_id="colab-mkdir")
+        root = us_mod.COLAB_REMOTE
+        self.assertIn(root, colab.dirs)
+        self.assertIn(f"{root}/run", colab.dirs)
+        self.assertIn(f"{root}/checkpoints", colab.dirs)
+        kinds = [kind for kind, _ in colab.events]
+        self.assertIn("script", kinds)
+        first_put = kinds.index("put")
+        prepare_index = colab.events.index(("script", "prepare"))
+        self.assertLess(prepare_index, first_put)
+
+    def test_colab_scripts_emit_workbench_result_marker(self) -> None:
+        colab = FakeColabBackend()
+        executor = self._executor(colab)
+        result = self._run(executor, run_id="colab-marker")
+        self.assertTrue(result["ok"])
+        self.assertTrue(colab.scripts)
+        for script in colab.scripts:
+            self.assertIn(WORKBENCH_PRINT, script)
 
     def test_colab_failed_bootstrap_still_releases(self) -> None:
         colab = FakeColabBackend()
@@ -476,6 +608,8 @@ class USExecutorAuthDetectionTests(unittest.TestCase):
             creds.write_text("{}", encoding="utf-8")
             with mock.patch.dict(
                 os.environ, {"WUBU_KAGGLE_CREDENTIALS": str(creds)}, clear=False
+            ), mock.patch.object(
+                us_mod.KaggleCLI, "discover_binary", return_value=Path("/bin/true")
             ):
                 self.assertTrue(us_mod.kaggle_credentials_present())
                 adapter = orchestrator.AetherHubAdapter(binary=None)
@@ -493,6 +627,33 @@ class USExecutorAuthDetectionTests(unittest.TestCase):
             self.assertTrue(
                 orchestrator.AetherHubAdapter.is_authenticated(auth["kaggle_dual_t4"])
             )
+
+    def test_kaggle_auth_is_not_reported_without_cli_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wubu_us_creds_no_cli_") as tmp:
+            creds = Path(tmp) / "credentials.json"
+            creds.write_text("{}", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ, {"WUBU_KAGGLE_CREDENTIALS": str(creds)}, clear=False
+            ), mock.patch.object(
+                us_mod.KaggleCLI, "discover_binary", return_value=None
+            ):
+                adapter = orchestrator.AetherHubAdapter(binary=None)
+                with mock.patch.object(
+                    orchestrator.AetherHubAdapter,
+                    "auth_status",
+                    return_value={
+                        "modelscope": "unconfigured",
+                        "radeon": "unconfigured",
+                        "kaggle": "unconfigured",
+                        "colab": "unconfigured",
+                    },
+                ):
+                    auth = adapter.provider_auth_map()
+                self.assertFalse(us_mod.KaggleCLI().available()[0])
+            self.assertFalse(
+                orchestrator.AetherHubAdapter.is_authenticated(auth["kaggle_dual_t4"])
+            )
+            self.assertIn("CLI", auth["kaggle_dual_t4"] or "")
 
     def test_missing_kaggle_credentials_reported_unavailable(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wubu_us_no_creds_") as tmp:
