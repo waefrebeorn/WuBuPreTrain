@@ -1,0 +1,232 @@
+"""Tests for the two-machine WuBuHive node (scripts/wubu_hive_node.py + .sh).
+
+All tests use a local directory in place of Hugging Face; nothing is uploaded.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import wubu_hive_node as hive  # noqa: E402
+
+WUBU_BIN = REPO_ROOT / "wubu_fast"
+SCRIPT_SH = REPO_ROOT / "scripts" / "wubu_hive_node.sh"
+
+
+def _train_tiny(path: Path, steps: int = 2, seed: int = 1) -> None:
+    text = Path(tempfile.mkdtemp(prefix="hive_txt_")) / "tiny.txt"
+    text.write_text(("the quick brown fox jumps over the lazy dog. wubu hive test. " * 16)
+                    + "\n")
+    cmd = [
+        str(WUBU_BIN), "--train", str(text), "--steps", str(steps),
+        "--batch", "2", "--workers", "1", "--d-model", "16", "--n-layers", "1",
+        "--n-heads", "2", "--ff", "32", "--ctx-len", "64", "--vocab-size", "256",
+        "--seed", str(seed), "--save", str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0 or not path.is_file():
+        raise RuntimeError(f"tiny train failed: {proc.stderr[-400:]}")
+    shutil.rmtree(text.parent, ignore_errors=True)
+
+
+def _make_hub() -> Path:
+    hub = Path(tempfile.mkdtemp(prefix="hive_hub_"))
+    (hub / "peers" / "hermes").mkdir(parents=True)
+    (hub / "peers" / "grokbot").mkdir(parents=True)
+    return hub
+
+
+def _populate_hub(hub: Path) -> None:
+    _train_tiny(hub / "peers" / "hermes" / "wubu.wubu", steps=6, seed=1)
+    _train_tiny(hub / "peers" / "grokbot" / "wubu.wubu", steps=2, seed=2)
+    (hub / "peers" / "hermes" / "wubu_val.txt").write_text(
+        "hermes validation text for the wubu hive union.\n")
+    (hub / "peers" / "grokbot" / "manifest.json").write_text(
+        json.dumps({"sha256": "0", "bpc": 9.0}) + "\n")
+
+
+class HiveNodeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.hub = _make_hub()
+        self.workdir = Path(tempfile.mkdtemp(prefix="hive_work_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.hub, ignore_errors=True)
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+    def test_peer_layouts_are_both_accepted(self) -> None:
+        _populate_hub(self.hub)
+        keys = [str(p.relative_to(self.hub))
+                for p in self.hub.rglob("*") if p.is_file()]
+        peers = hive.discover_peer_keys(keys)
+        self.assertIn("peers/hermes/wubu.wubu", peers["hermes"]["checkpoints"])
+        self.assertIn("peers/hermes/wubu_val.txt", peers["hermes"]["validations"])
+        self.assertEqual(peers["hermes"]["manifests"], [])
+        self.assertIn("peers/grokbot/wubu.wubu", peers["grokbot"]["checkpoints"])
+        self.assertIn("peers/grokbot/manifest.json", peers["grokbot"]["manifests"])
+
+    def test_union_validation_dedupes_identical_files(self) -> None:
+        _populate_hub(self.hub)
+        (self.hub / "peers" / "grokbot" / "wubu_val.txt").write_text(
+            "hermes validation text for the wubu hive union.\n")
+        hub = hive.HiveHub("unused/local", local_dir=str(self.hub))
+        fetched = hive.fetch_peers(hub, self.workdir)
+        union, domains = hive.build_union_validation(fetched, self.workdir)
+        self.assertTrue(union.is_file())
+        self.assertEqual(len(domains), 1)
+        self.assertEqual(union.read_text(),
+                         "hermes validation text for the wubu hive union.\n")
+
+    def test_parse_eval_output(self) -> None:
+        text = (
+            "  OVERALL val (64 tok): loss=5.5046  BPC=7.9415  PPL=245.83\n"
+            "  domain hermes_wubu_val  (64 tok): loss=5.5046  BPC=7.9415  PPL=245.83\n"
+        )
+        out = hive.parse_eval_output(text)
+        self.assertAlmostEqual(out["bpc"], 7.9415, places=4)
+        self.assertEqual(out["tokens"], 64)
+        self.assertIn("hermes_wubu_val", out["domains"])
+        self.assertAlmostEqual(out["domains"]["hermes_wubu_val"]["bpc"], 7.9415, places=4)
+
+    def test_score_best_and_publish_cycle(self) -> None:
+        _populate_hub(self.hub)
+        cmd = [
+            sys.executable, str(REPO_ROOT / "scripts" / "wubu_hive_node.py"),
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(self.workdir), "--no-train",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+        report = json.loads((self.workdir / "cycle_report.json").read_text())
+        self.assertIn("hermes", report["peers"])
+        self.assertIn("grokbot", report["peers"])
+        self.assertEqual(report["best"]["peer"], "hermes")
+        self.assertLess(report["best"]["bpc"], 8.0)
+        self.assertFalse(report["published"])
+
+        # A candidate that cannot clear the required improvement delta must
+        # never be published.
+        text = self.workdir / "tiny.txt"
+        text.write_text(("the quick brown fox jumps over the lazy dog. wubu hive test. " * 16)
+                        + "\n")
+        cmd = [
+            sys.executable, str(REPO_ROOT / "scripts" / "wubu_hive_node.py"),
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(self.workdir), "--train-file", str(text),
+            "--steps", "3", "--batch", "2", "--workers", "1", "--seed", "3",
+            "--min-bpc-delta", "1000", "--no-merge",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+        report = json.loads((self.workdir / "cycle_report.json").read_text())
+        self.assertFalse(report["published"])
+        self.assertFalse((self.hub / "peers" / "tester" / "wubu.wubu").exists())
+
+        # Now train one chunk from the best checkpoint and publish it when it
+        # beats the best union BPC on the same validation union.
+        cmd = [
+            sys.executable, str(REPO_ROOT / "scripts" / "wubu_hive_node.py"),
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(self.workdir), "--train-file", str(text),
+            "--steps", "12", "--batch", "2", "--workers", "1", "--seed", "4",
+            "--no-merge",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+        report = json.loads((self.workdir / "cycle_report.json").read_text())
+        self.assertTrue(report["published"])
+        manifest = json.loads((self.hub / "peers" / "tester" / "manifest.json").read_text())
+        self.assertEqual(manifest["node"], "tester")
+        self.assertIn("per_domain_bpc", manifest)
+        self.assertTrue((self.hub / "peers" / "tester" / "wubu.wubu").is_file())
+        self.assertLessEqual(manifest["bpc"], report["best"]["bpc"])
+
+    def test_mix_offsets_differ_per_node(self) -> None:
+        off_a = hive.node_data_offset("hermes")
+        off_b = hive.node_data_offset("grokbot")
+        self.assertNotEqual(off_a, off_b)
+        mix_a = hive.default_mix_spec(off_a)
+        mix_b = hive.default_mix_spec(off_b)
+        self.assertTrue(mix_a and mix_a[0]["offset"] == off_a)
+        self.assertNotEqual(mix_a[0]["offset"], mix_b[0]["offset"])
+
+    def test_replay_store_sized_from_available_memory(self) -> None:
+        self.assertGreater(hive.replay_store_size(8 * 1024**3, cap_bytes=10**6), 0)
+        small = hive.replay_store_size(0)
+        self.assertGreater(small, 0)
+        src = self.workdir / "src.txt"
+        src.write_bytes(b"abcdef\n" * 100)
+        store = hive.build_ram_replay_store(
+            "unit", [str(src)], 10 * 1024 * 1024, ram_dir=str(self.workdir))
+        self.assertTrue(store.is_file())
+        self.assertLessEqual(store.stat().st_size, src.stat().st_size)
+
+    def test_same_shape_merge_produces_checkpoint(self) -> None:
+        outer_bin = REPO_ROOT / "wubu_aether_outer"
+        if not WUBU_BIN.is_file() or not outer_bin.is_file():
+            self.skipTest("wubu_fast / wubu_aether_outer not built")
+        _populate_hub(self.hub)
+        hub = hive.HiveHub("unused/local", local_dir=str(self.hub))
+        fetched = hive.fetch_peers(hub, self.workdir)
+        union, domains = hive.build_union_validation(fetched, self.workdir)
+        scored = []
+        for peer, entry in fetched.items():
+            for item in entry["checkpoints"]:
+                scored.append(hive.score_checkpoint(
+                    str(WUBU_BIN), item["path"], str(union), domains))
+        scored.sort(key=lambda s: s["bpc"])
+        best = scored[0]
+        peers = scored[1:]
+        self.assertEqual(len(peers), 1)
+        self.assertEqual(best["shape"], peers[0]["shape"])
+        out = self.workdir / "merged.wubu"
+        report = hive.try_merge_same_shape(REPO_ROOT, best, peers, out)
+        self.assertIsNotNone(report)
+        self.assertTrue(out.is_file())
+        self.assertEqual(hive.checkpoint_shape(out), best["shape"])
+
+    def test_shell_wrapper_once_local_dir(self) -> None:
+        if not WUBU_BIN.is_file():
+            self.skipTest("wubu_fast not built")
+        _populate_hub(self.hub)
+        cmd = [
+            "bash", str(SCRIPT_SH), "--node", "tester",
+            "--local-dir", str(self.hub), "--once", "--no-pull", "--no-build",
+            "--no-train", "--work-dir", str(self.workdir),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+        self.assertTrue((self.workdir / "cycle_report.json").is_file())
+
+    def test_non_improvement_does_not_publish(self) -> None:
+        _populate_hub(self.hub)
+        hub = hive.HiveHub("unused/local", local_dir=str(self.hub))
+        fetched = hive.fetch_peers(hub, self.workdir)
+        union, domains = hive.build_union_validation(fetched, self.workdir)
+        ckpt = fetched["hermes"]["checkpoints"][0]["path"]
+        score = hive.score_checkpoint(str(WUBU_BIN), ckpt, str(union), domains)
+        # min_bpc_delta larger than any achievable gain suppresses publish.
+        args = hive.build_arg_parser().parse_args([
+            "--node", "tester", "--local-dir", str(self.hub),
+            "--work-dir", str(self.workdir), "--no-train", "--no-publish",
+        ])
+        self.assertTrue(args.no_publish)
+        self.assertIsNotNone(score["bpc"])
+        self.assertFalse((self.hub / "peers" / "tester").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

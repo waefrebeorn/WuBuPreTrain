@@ -38,6 +38,9 @@ python3 scripts/wubu_aether_sync_gate.py --self-test
 python3 scripts/wubu_dory_live_graft.py --self-test
 python3 scripts/wubu_dory_ripper.py --offline-self-test
 python3 -m tools.gpu_cluster.registry --json && ./scripts/wubu_gpu_full_send.sh providers --eligible --json  # strict US free-GPU registry + runtime selection
+
+# Two-machine hive node (score peers on union val, merge, stream-train, publish best):
+bash scripts/wubu_hive_node.sh --node NAME [--repo WaefreBeorn/WuBu-v0.01] [--once]  # see docs/HIVE_NODE.md
 ```
 
 Verified offline on CPU. `launch --live` now runs the real AetherHub
@@ -628,3 +631,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l122-audit-F1-1798620355.
 
 - 2026-12-30: folded into main: swarm-l126-audit-N-1798624452.
+
+- 2026-12-30: folded into main: swarm-l125-hive-node.
