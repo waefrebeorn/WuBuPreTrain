@@ -328,9 +328,9 @@ if not raw_ds and catalog is not None:
 if not raw_ds:
     raw_ds = [
         {"dataset": "HuggingFaceFW/fineweb-edu", "config": "default", "split": "train", "field": "text", "weight": 0.40},
-        {"dataset": "PleIAs/SYNTH", "config": "default", "split": "train", "field": "query", "weight": 0.25},
+        {"dataset": "PleIAs/SYNTH", "config": "default", "split": "train", "field": "query+synthetic_reasoning+synthetic_answer", "weight": 0.25},
         {"dataset": "codeparrot/codeparrot-clean", "config": "default", "split": "train", "field": "content", "weight": 0.20},
-        {"dataset": "open-r1/OpenR1-Math-220k", "config": "default", "split": "train", "field": "problem", "weight": 0.15},
+        {"dataset": "open-r1/OpenR1-Math-220k", "config": "default", "split": "train", "field": "problem+solution+answer", "weight": 0.15},
     ]
 if isinstance(raw_ds, dict):
     raw_ds = [raw_ds]
