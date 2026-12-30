@@ -232,6 +232,32 @@ Geodesic mapping:
 - Gate retrieval accuracy task completion memory cost per operation recovery; no benchmark eval-only leakage.
 - WuBuMemory existing module is absorption surface; training discourse here governs policy-learned management, not raw storage.
 
+## 20. Adversarial robustness training
+
+Absorbed discourse:
+- Most robustness studies focus data preprocessing optimization training strategies model architecture optimization post-processing; adversarial training categorizes single-step multi-step integrated adversarial depending iterations auxiliary model; continuous adaptive training and continuous adversarial IPO proposed for LLMs. Fundamental challenges inherent robustness-accuracy efficiency trade-off under empirical risk minimization; vast majority optimize pre-defined simplified threat model leading poor OOD attacks different norms semantic perturbations physical world; need break Min Max framework new definitions objectives. (https://link.springer.com/article/10.1007/s10462-026-11558-x)
+- Position paper: adversarial ML for LLMs problems less clearly defined harder to solve even more challenging evaluate; decade may fail meaningful progress; nonrigorous evaluations hinder. (https://proceedings.mlr.press/v306/rando26a.html)
+- Data security survey defenses adversarial training data cleaning output guardrails RLHF data augmentation RAG agent; AT offers moderate robustness gain at cost clean accuracy, RLHF frequently reduces hallucinations improved AUROC, data augmentation tends mitigate social bias without degrading task performance. (https://link.springer.com/article/10.1007/s44443-026-01200-9)
+- LLM safety survey defenses adversarial training robust fine-tuning differential privacy content filtering; stages input-level safety training-time alignment inference-time guarding. (https://link.springer.com/article/10.1007/s10994-026-07060-8)
+- Trustworthy foundation SLR vulnerabilities rarely isolated prompt model data deployment interact high-stakes; training-time defences improve robustness before deployment; prompt-based adversarial example generation expands AT set improves resilience crafted inputs. (https://link.springer.com/article/10.1007/s10207-026-01339-6)
+
+Geodesic mapping:
+- Robustness arm only with OOD attack battery beyond pre-defined threat model; report ASR clean accuracy efficiency robustness ledger.
+- Do not claim robustness progress from in-distribution AT alone; position paper caution applies.
+- Guardrails separate inference-time layer; training-time alignment gate before guardrails.
+
+## 21. RAG training
+
+Absorbed discourse:
+- RAG survey training retriever encoder dense methods goals semantic representations accelerate encoding domain-specific representations; training generator updates parameters or retrieval fusion modules; LLM training resource/time; PEFT LoRA addresses fine-tuning; only fine-tuning fusion low convergence overfitting; jointly tuning generator and fusion better if sufficient resources; independently versus jointly training retriever and generator; challenges computational complexity large-scale retrieval marginalization latent documents training instability retrieval collapse interdependent retriever-generator feedback loops. Training paradigms with and without KB updates. (https://link.springer.com/article/10.1007/s10462-026-11605-7)
+- RAG role expanded into training-time augmentation low-resource; RADA retrieval-enhanced data augmentation constructing synthetic training instances improved generalization sparse domains; retrieval-informed sampling strategies curriculum design especially biomedical scientific labeled data expensive; LLM performance enhanced shaping training context. (https://arxiv.org/html/2610.01936)
+- RAG addresses static parametric knowledge staleness hallucinations limited domain adaptability weak traceability high updating costs. (https://link.springer.com/article/10.1007/s10462-026-11716-1)
+
+Geodesic mapping:
+- RAG training arm only retrieval-informed curriculum or retriever-generator joint when gate beats parametric-only arm under matched compute.
+- Report retrieval collapse probe, retriever/generator cost ledger, KB update cost, traceability.
+- External knowledge stays module; parametric absorption default only if same-seed gate says otherwise.
+
 ## Absorption discipline
 
 - External surveys are reference only. Reimplement scoring composition ledger executor argv in C11 behind `make test_<name>` fail-closed.
