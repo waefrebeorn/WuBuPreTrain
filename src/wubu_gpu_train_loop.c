@@ -103,6 +103,7 @@ static int gpu_train_validate_config(WuBuModel *m, const WuBuTrainConfig *tcfg,
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW/Muon only\n");
         return -3;
     }
+    if (tcfg->muon_mom_warmup > 0 || tcfg->muon_rms_match ||
         tcfg->muon_polar_express || tcfg->cautious_opt || tcfg->normuon ||
         tcfg->muon_gram_ns || tcfg->muon_soft_alpha > 0.0 ||
         tcfg->muon_aspect_scale || tcfg->muon_io_clip > 0.0) {
