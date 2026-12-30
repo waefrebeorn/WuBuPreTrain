@@ -98,3 +98,5 @@
 - 2026-12-30: folded into main: swarm-l158-audit-AC-1798630993.
 
 - 2026-12-30: folded into main: swarm-l159-audit-S-1798628175.
+
+- 2026-12-30: folded into main: cuda-bench-lr.
