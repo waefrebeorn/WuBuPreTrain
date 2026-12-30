@@ -730,3 +730,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 =======
 - 2026-12-30: GPU cluster treats Kaggle/Colab capacity limits as temporary wait (no HOLD, quota refunded) and returns to GPU when capacity frees ([docs/GPU_RESILIENCE_PLAN.md](docs/GPU_RESILIENCE_PLAN.md)).
 >>>>>>> Stashed changes
+
+- 2026-12-30: folded into main: swarm-l163-cluster-busy-gpu.

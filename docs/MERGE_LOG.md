@@ -112,3 +112,5 @@
 - 2026-12-30: folded into main: swarm-l152-hermes-8218218916-fix.
 
 - 2026-12-30: folded into main: swarm-l162-hive-quality-fix.
+
+- 2026-12-30: folded into main: swarm-l163-cluster-busy-gpu.
