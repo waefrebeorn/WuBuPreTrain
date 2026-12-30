@@ -30,7 +30,7 @@ wubu_fast --absorb-mother-seed  (atomic per block)   wubu_fast --graft-teacher-b
                                 ▼
 wubu_fast --graft-mother-seed  (C: WuBuShardStream + Plato's Key)
   • stream-graft blocks, max_bn2 guard
-  • geodesic blend exp_0((1-a)log_0(s) + a log_0(t))
+  • geodesic blend exp_s(a log_s(t)) = s ⊕ (a ⊗ ((-s) ⊕ t))
   • matched-budget control vs grafted training
   • verify BPC drop + max_bn2 < 0.85 + exact reload
                                 │
@@ -59,7 +59,7 @@ wubu_fast --graft-mother-seed  (C: WuBuShardStream + Plato's Key)
 | function | role |
 | --- | --- |
 | `wubu_mother_seed_graft_stream` | stream blocks → Plato's Key projection → `max_bn2` guard |
-| `wubu_mother_seed_graft_ball_rows` | geodesic blend of teacher-pool ball rows: `exp_0((1-α)log_0(s) + α log_0(t))`, clamped inside `max_norm_ratio` |
+| `wubu_mother_seed_graft_ball_rows` | true hyperbolic geodesic blend of teacher-pool ball rows: `exp_s(α log_s(t)) = s ⊕_c (α ⊗_c ((-s) ⊕_c t))` (Möbius addition + gyrovector scaling; equidistant midpoint), clamped inside `max_norm_ratio` |
 | `wubu_mother_seed_live_run` | control + student, matched-budget training, BPC drop, closure, exact reload, save |
 
 Every knob (curvature, `max_norm_ratio`, `eps`, `bn2_max`, block size, rows,
@@ -178,6 +178,10 @@ live checkpoint is unchanged and the rejection is logged to `daemon.log`.
   and existing-checkpoint warm start (control reproduces an independent
   warm-start reference within 1e-3, gate matches the measured held-out drop,
   rejected grafts are rolled back with the checkpoint byte-identical).
+- `tests/test_mother_seed_live_geodesic.c` (34 checks) — true Poincaré geodesic
+  interpolation (`exp_s(α log_s(t))`): endpoint exactness, equidistant midpoint,
+  triangle equality, intermediate-α parameterisation, isometric dimension lift,
+  old origin-tangent regression guard, and matched warm-start control equality.
 - `scripts/wubu_regression_eval.sh` Gate `AS` — runs `test_mother_seed_live`
   (parsing `MOTHER_SEED_LIVE_GATE_JSON`) and then the Python self-test,
   asserting `bpc_drop >= gate_au_min_bpc_drop`, `max_bn2 < gate_au_bn2_max`,
@@ -279,6 +283,32 @@ The live teacher-pool path (`--live --use-pool`) reads keys strictly from
 redacts every emitted string. When the configured embedding model is not
 served by the account (e.g. HTTP 410 end-of-life), the driver records a
 redacted `pool_error` and continues without leaking credentials.
+
+### Geodesic ball-row blend correctness (`exp_s ∘ log_s`)
+
+The teacher-pool ball-row graft now interpolates along the true curvature-c
+Poincaré geodesic `exp_s(α log_s(t)) = s ⊕_c (α ⊗_c ((-s) ⊕_c t))` using Möbius
+addition and gyrovector scaling. The previous origin-tangent blend
+`exp_0((1-α)log_0(s) + α log_0(t))` only equals the geodesic when `s`, `t`, and
+`0` are collinear. The matched-budget control now also starts from
+`warm_start_path` when supplied, so `control_bpc - grafted_bpc` measures the
+graft rather than a warm-start mismatch.
+
+`tests/test_mother_seed_live_geodesic.c` fixture `s=(0.45,0.10,-0.05)`,
+`t=(-0.12,0.52,0.15)`, `c=1`, `α=0.5`:
+
+```
+MOTHER_SEED_GEODESIC_JSON {"schema":"wubu.mother_seed_live_geodesic/1",
+  "d_st":1.759530404,"geodesic_midpoint_dist":0.879765196,
+  "origin_tangent_midpoint_dist":0.893126579,
+  "checks_passed":34,"checks_failed":0}
+```
+
+| metric | value |
+| --- | --- |
+| `d(s, t)` | 1.759530 |
+| geodesic midpoint `d(s, mid)` | 0.879765 (exactly `0.5·d(s,t)`) |
+| old origin-tangent midpoint `d(s, mid)` | 0.893127 (fails equidistance) |
 
 ## Honest caveats
 
