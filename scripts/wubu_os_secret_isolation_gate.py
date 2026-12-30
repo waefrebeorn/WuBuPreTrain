@@ -25,6 +25,17 @@ import time
 SCHEMA = "wubu.os_secret_isolation_gate/1"
 RESULT_SCHEMA = "wubu.os_secret_isolation_gate_result/1"
 MARKER = "WUBU_OS_SECRET_GATE_JSON "
+REGRESS_MARKER = "WUBU_OS_SECRET_REGRESS_JSON "
+REGRESS_REQUIRED = (
+    "variants_probed",
+    "variants_leaked",
+    "basic_auth_probes",
+    "basic_auth_leaked",
+    "ebuf_probes",
+    "ebuf_residual_bytes",
+    "clean_probes",
+    "clean_mangled",
+)
 
 SANITIZER_MARKERS = (
     "AddressSanitizer",
@@ -104,6 +115,34 @@ def run_binary(binary: str) -> dict:
     return report
 
 
+def run_regress_binary(binary: str) -> dict:
+    try:
+        proc = subprocess.run(
+            [binary, "--gate"], capture_output=True, text=True, timeout=120
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GateError("failed to run %s: %s" % (binary, exc)) from exc
+    out = (proc.stdout or "") + (proc.stderr or "")
+    for marker in SANITIZER_MARKERS:
+        if marker in out:
+            raise GateError("sanitizer marker present in output: %s" % marker)
+    if proc.returncode != 0:
+        raise GateError("%s exited %d:\n%s" % (binary, proc.returncode, out[-2000:]))
+    line = None
+    for candidate in (proc.stdout or "").splitlines():
+        if candidate.startswith(REGRESS_MARKER):
+            line = candidate[len(REGRESS_MARKER):].strip()
+    if not line:
+        raise GateError("missing %s line in output" % REGRESS_MARKER)
+    try:
+        report = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise GateError("invalid regression report JSON: %s" % exc) from exc
+    if not isinstance(report, dict):
+        raise GateError("regression report root must be a JSON object")
+    return report
+
+
 def validate_report(report: dict, expected_cases_min: int) -> list[str]:
     problems: list[str] = []
     for key in REQUIRED_METRICS:
@@ -155,6 +194,52 @@ def validate_report(report: dict, expected_cases_min: int) -> list[str]:
     return problems
 
 
+def validate_regress(report: dict, args) -> list[str]:
+    problems: list[str] = []
+    for key in REGRESS_REQUIRED:
+        if key not in report:
+            problems.append("missing regression metric: %s" % key)
+    if problems:
+        return problems
+    for key in REGRESS_REQUIRED:
+        value = report[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            problems.append("regression %s must be a non-negative integer" % key)
+    if problems:
+        return problems
+    if report["variants_probed"] <= 0:
+        problems.append("regression variants_probed must be > 0")
+    if report["basic_auth_probes"] <= 0:
+        problems.append("regression basic_auth_probes must be > 0")
+    if report["ebuf_probes"] <= 0:
+        problems.append("regression ebuf_probes must be > 0")
+    if report["clean_probes"] <= 0:
+        problems.append("regression clean_probes must be > 0")
+    if report["variants_leaked"] > args.max_variants_leaked:
+        problems.append(
+            "regression variants_leaked %d > %d"
+            % (report["variants_leaked"], args.max_variants_leaked)
+        )
+    if report["basic_auth_leaked"] > args.max_basic_auth_leaked:
+        problems.append(
+            "regression basic_auth_leaked %d > %d"
+            % (report["basic_auth_leaked"], args.max_basic_auth_leaked)
+        )
+    if report["ebuf_residual_bytes"] > args.max_ebuf_residual_bytes:
+        problems.append(
+            "regression ebuf_residual_bytes %d > %d"
+            % (report["ebuf_residual_bytes"], args.max_ebuf_residual_bytes)
+        )
+    if report["clean_mangled"] > args.max_clean_mangled:
+        problems.append(
+            "regression clean_mangled %d > %d"
+            % (report["clean_mangled"], args.max_clean_mangled)
+        )
+    if report.get("passed") is not True:
+        problems.append("regression passed must be true")
+    return problems
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="./test_wubu_os_secret_isolation")
@@ -164,12 +249,20 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--max-unredacted-secret-accept", type=int, default=0)
     parser.add_argument("--max-determinism-diffs", type=int, default=0)
     parser.add_argument("--min-contract-pass-pct", type=float, default=100.0)
+    parser.add_argument("--regress-binary", default=None)
+    parser.add_argument("--max-variants-leaked", type=int, default=0)
+    parser.add_argument("--max-basic-auth-leaked", type=int, default=0)
+    parser.add_argument("--max-ebuf-residual-bytes", type=int, default=0)
+    parser.add_argument("--max-clean-mangled", type=int, default=0)
     args = parser.parse_args(argv)
 
     t0 = time.monotonic()
     try:
         report = run_binary(args.binary)
         second = run_binary(args.binary)
+        regress_report = None
+        if args.regress_binary:
+            regress_report = run_regress_binary(args.regress_binary)
     except GateError as exc:
         print("gate ERROR: %s" % exc, file=sys.stderr)
         return 1
@@ -211,12 +304,15 @@ def main(argv: list[str]) -> int:
         problems.append("second run trace_digest differs (nondeterministic gate)")
     if report.get("contract_cases_passed") != second.get("contract_cases_passed"):
         problems.append("second run contract_cases_passed differs")
+    if regress_report is not None:
+        problems.extend(validate_regress(regress_report, args))
 
     failed = bool(problems)
     result = {
         "schema": RESULT_SCHEMA,
         "runner_schema": SCHEMA,
         "binary": args.binary,
+        "regress_binary": args.regress_binary,
         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
         "thresholds": {
             "min_contract_cases": args.min_contract_cases,
@@ -224,8 +320,13 @@ def main(argv: list[str]) -> int:
             "max_unredacted_secret_accept": args.max_unredacted_secret_accept,
             "max_determinism_diffs": args.max_determinism_diffs,
             "min_contract_pass_pct": args.min_contract_pass_pct,
+            "max_variants_leaked": args.max_variants_leaked,
+            "max_basic_auth_leaked": args.max_basic_auth_leaked,
+            "max_ebuf_residual_bytes": args.max_ebuf_residual_bytes,
+            "max_clean_mangled": args.max_clean_mangled,
         },
         "metrics": report,
+        "regress": regress_report,
         "problems": problems,
         "passed": not failed,
     }

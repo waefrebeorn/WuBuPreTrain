@@ -1099,10 +1099,11 @@ eval-wubuos-audit-log: test_wubu_os_audit_log
 	  --json-out $(WUBU_GATE_DIR)/wubuos_audit_log_gate.json
 
 # Secret and credential isolation boundary (redact before model re-entry).
-eval-wubuos-secret-isolation: test_wubu_os_secret_isolation
+eval-wubuos-secret-isolation: test_wubu_os_secret_isolation test_wubu_os_secret_isolation_regress
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_secret_isolation_gate.py \
 	  --binary ./test_wubu_os_secret_isolation \
+	  --regress-binary ./test_wubu_os_secret_isolation_regress \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_secret_isolation_gate.json
 
 # Per-principal namespaces for named objects (files, sockets, child tasks).
