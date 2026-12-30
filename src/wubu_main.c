@@ -3051,10 +3051,8 @@ static void print_usage(const char *prog)
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
     printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n"
-           "             [--eval-stride N] [--sweep-loops] [--slop-gate] [--scorecard-json <out.json>] [--mmap-load]\n", prog);
-    printf("  Bench:  %s --bench-json --load <ckpt.wubu> [--val <val.txt>] [--seed S]\n"
-           "             [--bench-warmups N] [--bench-trials N]\n"
-           "             [--bench-prefill-tokens N] [--bench-decode-tokens N]\n", prog);
+           "             [--eval-stride N] [--sweep-loops] [--slop-gate] [--scorecard-json <out.json>] [--mmap-load]\n"
+           "             [--linsep-shell-router]  (off by default; probes the fixed Poincare scorer)\n", prog);
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
            "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
@@ -4656,6 +4654,124 @@ static int run_omni_unify_mode(uint64_t seed)
     return (rc == 0 && jrc == 0 && ntok > 0u) ? 0 : 1;
 }
 
+static uint8_t wubu_cli_linsep_byte_class(uint8_t b)
+{
+    if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) return 0u;
+    if (b >= '0' && b <= '9') return 1u;
+    if (b == ' ' || b == '\t' || b == '\n' || b == '\r') return 3u;
+    if (b >= 33u && b <= 126u) return 2u;
+    return 3u;
+}
+
+/* Optional shell-router probe (off by default): fit the fixed Poincare-ball
+ * linear-separability scorer on real checkpoint hidden states and compare it
+ * against the live LM head at the same tokens and seed.  It does not alter
+ * model outputs; it reports whether the cheap scorer is a Pareto win. */
+static int wubu_cli_linsep_shell_router(const WuBuModel *m, const char *text_path,
+                                        size_t max_tokens, uint64_t seed)
+{
+    if (!m || !text_path || !text_path[0]) return -1;
+    size_t text_len = 0u;
+    uint8_t *text = read_entire_file(text_path, &text_len);
+    if (!text || text_len < 1024u) { free(text); return -1; }
+    const uint32_t D = m->cfg.d_model;
+    if (D == 0u) { free(text); return -1; }
+
+    size_t n_total = (max_tokens > 0u) ? max_tokens : 4096u;
+    if (n_total + 1u > text_len) n_total = text_len - 1u;
+    size_t n_train = (n_total * 2u) / 3u;
+    size_t n_test = n_total - n_train;
+
+    double *pts = (double *)calloc(n_total * (size_t)D, sizeof(double));
+    int *labels = (int *)calloc(n_total, sizeof(int));
+    uint8_t *tgt_byte = (uint8_t *)calloc(n_total, 1u);
+    uint8_t *model_byte = (uint8_t *)calloc(n_total, 1u);
+    double *ball_pts = (double *)calloc(n_total * (size_t)D, sizeof(double));
+    WuBuState st;
+    int rc = 0;
+    if (!pts || !labels || !tgt_byte || !model_byte || !ball_pts ||
+        wubu_state_init(&st, &m->cfg) != 0) {
+        free(text); free(pts); free(labels); free(tgt_byte);
+        free(model_byte); free(ball_pts);
+        return -1;
+    }
+    float logits[WUBU_MODEL_MAX_VOCAB];
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (size_t i = 0u; i < n_total; ++i) {
+        wubu_step_token(m, &st, text[i], logits);
+        tgt_byte[i] = text[i + 1u];
+        labels[i] = (int)wubu_cli_linsep_byte_class(tgt_byte[i]);
+        uint32_t arg = 0u;
+        for (uint32_t v = 1u; v < 256u; ++v) if (logits[v] > logits[arg]) arg = v;
+        model_byte[i] = (uint8_t)arg;
+        for (uint32_t j = 0u; j < D; ++j) pts[i * (size_t)D + j] = (double)st.last_hidden[j];
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double model_sec = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+    wubu_state_free(&st);
+
+    double c_curv = (double)wubu_layer_curvature(m, 0u);
+    if (!(c_curv > 0.0) || !isfinite(c_curv)) c_curv = 1.0;
+    for (size_t i = 0u; i < n_total; ++i) {
+        wubu_exp_map_zero_bounded(c_curv, pts + i * (size_t)D,
+                                  ball_pts + i * (size_t)D, (size_t)D);
+    }
+
+    size_t model_cls_ok = 0u;
+    for (size_t i = n_train; i < n_total; ++i) {
+        if (wubu_cli_linsep_byte_class(model_byte[i]) == (uint8_t)labels[i]) model_cls_ok++;
+    }
+
+    WuBuBallLinsep bl;
+    const size_t k_feat = (size_t)WUBU_BALL_LINSEP_MAX_FEATURES;
+    int bl_ok = wubu_ball_linsep_init(&bl, (size_t)D, c_curv, k_feat, 4u, NULL) == 0;
+    size_t bl_ok_n = 0u;
+    int seed_len = -1;
+    double classify_sec = 0.0;
+    if (bl_ok && wubu_ball_linsep_fit(&bl, ball_pts, labels, n_train, 1e-4) == 0) {
+        double feat[WUBU_BALL_LINSEP_MAX_FEATURES];
+        double scores[4];
+        for (size_t i = n_train; i < n_total; ++i) {
+            int pred = wubu_ball_linsep_classify(&bl, ball_pts + i * (size_t)D,
+                                                 feat, scores);
+            if (pred == labels[i]) bl_ok_n++;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (size_t i = n_train; i < n_total; ++i) {
+            (void)wubu_ball_linsep_classify(&bl, ball_pts + i * (size_t)D,
+                                            feat, scores);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        classify_sec = (double)(t1.tv_sec - t0.tv_sec) +
+                       1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+        char seed_buf[WUBU_BALL_LINSEP_MAX_SEED];
+        seed_len = wubu_ball_linsep_pack_seed(&bl, seed_buf, sizeof(seed_buf));
+        printf("[WuBu LINSEP-ROUTER] tokens=%zu train=%zu test=%zu seed=%llu c=%.6f\n",
+               n_total, n_train, n_test, (unsigned long long)seed, c_curv);
+        printf("  current_path class_acc=%.6f (%zu/%zu) | ball_linsep class_acc=%.6f (%zu/%zu) | "
+               "table_bytes=%zu seed_bytes=%d\n",
+               (double)model_cls_ok / (double)n_test, model_cls_ok, n_test,
+               (double)bl_ok_n / (double)n_test, bl_ok_n, n_test,
+               4u * (k_feat + 1u) * sizeof(double), seed_len);
+        printf("  latency_ns_per_token: current_path=%.1f scorer=%.1f | "
+               "Pareto_win=%s (kept off by default)\n",
+               model_sec * 1e9 / (double)n_total,
+               classify_sec * 1e9 / (double)n_test,
+               bl_ok_n > model_cls_ok ? "candidate" : "no");
+        printf("  256-class seed needs %zu chars > %u cap -> static table (%zu bytes double)\n",
+               (size_t)(((4u + 2u * 256u * (k_feat + 1u) + 2u) / 3u) * 4u),
+               (unsigned)WUBU_BALL_LINSEP_MAX_SEED,
+               256u * (k_feat + 1u) * sizeof(double));
+    } else {
+        rc = -1;
+    }
+
+    if (bl_ok) wubu_ball_linsep_free(&bl);
+    free(text); free(pts); free(labels); free(tgt_byte); free(model_byte); free(ball_pts);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     const char *train_path   = NULL;
@@ -4973,6 +5089,7 @@ int main(int argc, char **argv)
     bool       async_ef_cli = false;
     bool       sphere_layers_cli = false;
     bool       sphere_layers_sync_cli = false;
+    bool       linsep_shell_router_cli = false;
     const char *eval_history_path = NULL;
     int        dist_rank       = 0;
     int        dist_world      = 1;
@@ -6245,6 +6362,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--sphere-layers-sync") == 0) {
             sphere_layers_cli = true;
             sphere_layers_sync_cli = true;
+        }
+        else if (strcmp(argv[i], "--linsep-shell-router") == 0) {
+            linsep_shell_router_cli = true;
         }
         else if (strcmp(argv[i], "--eval-history") == 0 && i + 1 < argc) {
             eval_history_path = argv[++i];
@@ -8712,6 +8832,14 @@ int main(int argc, char **argv)
             printf("%s%.4f", l ? ", " : "", wubu_layer_curvature(&m, l));
         }
         printf("]\n");
+        if (linsep_shell_router_cli) {
+            const char *rtext = (val_path && val_path[0]) ? val_path : train_path;
+            if (!rtext || !rtext[0]) {
+                fprintf(stderr, "ERROR: --linsep-shell-router needs --val or --train text\n");
+            } else if (wubu_cli_linsep_shell_router(&m, rtext, 0u, seed) != 0) {
+                fprintf(stderr, "WARN: --linsep-shell-router probe failed\n");
+            }
+        }
         if (m.cfg.delta_mem != 0u) {
             uint32_t dR = m.cfg.delta_rank;
             if (dR == 0u) dR = m.cfg.d_model / m.cfg.n_heads;
