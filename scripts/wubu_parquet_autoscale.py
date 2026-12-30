@@ -513,7 +513,7 @@ def _run_process(cmd, timeout=300, input_bytes=None):
 
 
 def _train_args(cfg, train_path, val_path, steps, save_path, physics_scale,
-                pinned_params=None):
+                pinned_params=None, apply_first=False):
     args = [
         "--train", str(train_path),
         "--val", str(val_path),
@@ -536,6 +536,8 @@ def _train_args(cfg, train_path, val_path, steps, save_path, physics_scale,
         "--scale-min-d-ff", str(int(cfg["min_d_ff"])),
         "--save", str(save_path),
     ]
+    if apply_first:
+        args.append("--scale-apply-first")
     if pinned_params is not None:
         args.extend(["--scale-min-params", str(int(pinned_params)),
                      "--scale-max-params", str(int(pinned_params))])
@@ -641,10 +643,11 @@ def run_live(cfg, bin_path, work_dir, parquet_mode, stream_script):
     if initial_params is None:
         raise RuntimeError("could not parse initial parameter count")
 
-    def run_segment(train, steps, mode, save, pinned=None, resume=None):
+    def run_segment(train, steps, mode, save, pinned=None, resume=None,
+                    apply_first=False):
         nonlocal rollbacks, autoscale_steps, initial_params
         args = _train_args(cfg, train, val_path, steps, save, mode,
-                           pinned_params=pinned)
+                           pinned_params=pinned, apply_first=apply_first)
         if resume:
             args = ["--resume", str(resume)] + args
         rc, out, elapsed = _run_process([bin_path] + args, timeout=300)
@@ -677,11 +680,12 @@ def run_live(cfg, bin_path, work_dir, parquet_mode, stream_script):
     grow_trigger = policy.last_trigger
     obs_bpc_before = samples[-1]["bpc"] if samples else None
 
-    # 2. Grow actuation window: the first check tick is the controller request
-    #    and the trailing chunk persists the morphed model to disk.
+    # 2. Grow actuation window: one check tick applies the controller request
+    #    and the morphed model is persisted to disk.
     grow_ckpt = os.path.join(work_dir, "grow.wubu")
     grow_seg, grow_out, _ = run_segment(
-        train_path, obs_steps, "grow", grow_ckpt, resume=pre_grow_ckpt)
+        train_path, check_every, "grow", grow_ckpt, resume=pre_grow_ckpt,
+        apply_first=True)
     grow_index = next((i for i, s in enumerate(grow_seg)
                        if _c_direction(s["kind"]) == "grow" and not s["rollback"]),
                       None)
@@ -718,11 +722,12 @@ def run_live(cfg, bin_path, work_dir, parquet_mode, stream_script):
     shrink_trigger = policy.last_trigger
     obs_bpc_before = samples[-1]["bpc"] if samples else None
 
-    # 4. Shrink actuation: resuming on the original distribution lets the fold
-    #    recover held-out BPC while the C guard enforces max_bpc_delta.
+    # 4. Shrink actuation: one check tick applies the guarded fold and the
+    #    resumed original distribution lets it recover held-out BPC.
     shrink_ckpt = os.path.join(work_dir, "shrink.wubu")
     shrink_seg, shrink_out, _ = run_segment(
-        train_path, obs_steps, "shrink", shrink_ckpt, resume=shrink_pre_ckpt)
+        train_path, check_every, "shrink", shrink_ckpt, resume=shrink_pre_ckpt,
+        apply_first=True)
     shrink_index = next((i for i, s in enumerate(shrink_seg)
                          if _c_direction(s["kind"]) == "shrink" and not s["rollback"]),
                         None)
