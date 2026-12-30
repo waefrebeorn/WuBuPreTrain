@@ -252,7 +252,7 @@ TEST_SUITES := aether_sync aether_sync_broadcast anti_larp arm3_self_teacher arm
                wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind \
                wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode \
                wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod \
-               wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group \
+               wubu_os_rmdir wubu_os_cwd rl_curriculum rl_curriculum_pairs wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group \
                wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity ball_attn hive_mesh_tree_verify nemo_guard_bn2_ceiling nemo_speech_codec \
                omni_systems_tmrope physics_scale_state wizard_shard wubu_os_scheduler wubu_tiling wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn \
                wubu_os_rename_pin
@@ -514,6 +514,10 @@ eval-live-rl: test_live_rl
 # D10/D11/D12 procedural curriculum contract: C11 generator == Python mirror.
 eval-rl-curriculum: test_rl_curriculum
 	python3 tests/test_rl_curriculum.py
+
+# D12 forward/reverse pair integrity (no lone half-pairs under dedupe/exhaustion).
+eval-rl-curriculum-pairs: test_rl_curriculum_pairs
+	./test_rl_curriculum_pairs
 
 # Lane 7 red-team: Dory ripper offline self-test must not leave artifacts behind.
 eval-dory-ripper: wubu_fast
