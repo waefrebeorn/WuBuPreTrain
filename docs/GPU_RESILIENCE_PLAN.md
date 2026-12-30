@@ -218,6 +218,28 @@ session with no checkpoint counts toward the three-failure `HOLD`; and Kaggle
 `collect` tolerates malformed `sitrep.json`/`bootstrap_result.json` without
 dropping already-downloaded `bootstrap.log`.
 
+## Transient capacity is a wait, not a failure
+
+The live cluster hit Kaggle `Maximum batch GPU session count of 2 reached` and
+Colab `TooManyAssignmentsError`. Both are admission-control refusals from a
+temporarily full GPU pool, so `ClusterSupervisor` now classifies them (via
+`is_capacity_error`) and parks the provider in a `capacity_wait` for the
+configurable `capacity_retry_sec` (default 300 s, env
+`WUBU_RESILIENCE_CAPACITY_RETRY`) instead of charging `consecutive_failures`,
+opening the breaker, starting a quota cooldown, or writing `HOLD`.
+
+The quota slot reserved before the launch call is refunded with
+`QuotaLedger.cancel_session_start` (no GPU-second or cooldown charge), and
+`RelaunchManager.plan_relaunch` returns `capacity_wait` with the remaining
+delay rather than `cpu_fallback`. When the delay expires the GPU relaunches
+normally and a successful GPU launch clears any stale `on_cpu_fallback` flag.
+Genuine launch errors (auth, archive, unsupported accelerator) still count and
+still produce `HOLD` after three failures.
+
+Regression coverage: `python3 -m unittest tests.test_gpu_resilience -v`
+(42 tests) and `python3 -m unittest tests.test_gpu_cluster_remote_recovery -v`
+(11 tests).
+
 ## Verification
 
 ```bash

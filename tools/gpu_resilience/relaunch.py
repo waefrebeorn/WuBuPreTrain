@@ -95,6 +95,10 @@ class CircuitBreaker:
         self.probe_started_at = when
         return True
 
+    def release_probe(self) -> None:
+        """Return an unspent half-open probe after a capacity-blocked launch."""
+        self.probe_started_at = None
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
@@ -177,6 +181,7 @@ class RelaunchManager:
         }
         self.attempts: dict[str, int] = {provider: 0 for provider in self.gpu_providers}
         self.retry_at: dict[str, float] = {}
+        self.capacity_retry_at: dict[str, float] = {}
         self.on_cpu_fallback = False
 
     def breaker(self, provider: str) -> CircuitBreaker:
@@ -206,6 +211,40 @@ class RelaunchManager:
         self.breaker(provider).record_success(now=now)
         self.attempts[provider] = 0
         self.retry_at.pop(provider, None)
+        self.capacity_retry_at.pop(provider, None)
+        self.on_cpu_fallback = False
+
+    def on_capacity_wait(
+        self,
+        provider: str,
+        now: float | None = None,
+        *,
+        delay_sec: float | None = None,
+    ) -> float:
+        """Park a provider in a temporary capacity wait without charging failures."""
+        when = self.clock.now() if now is None else float(now)
+        delay = (
+            float(self.config.capacity_retry_sec)
+            if delay_sec is None
+            else float(delay_sec)
+        )
+        delay = max(0.0, delay)
+        self.breaker(provider).release_probe()
+        self.capacity_retry_at[provider] = when + delay
+        return delay
+
+    def clear_cpu_fallback(self) -> None:
+        """A GPU session is live again, so the CPU fallback flag no longer applies."""
+        self.on_cpu_fallback = False
+
+    def _remaining_capacity_wait(self, provider: str, when: float) -> float:
+        retry_at = self.capacity_retry_at.get(provider)
+        if retry_at is None:
+            return 0.0
+        remaining = max(0.0, float(retry_at) - when)
+        if remaining <= 0.0:
+            self.capacity_retry_at.pop(provider, None)
+        return remaining
 
     def _remaining_backoff(self, provider: str, when: float) -> float:
         retry_at = self.retry_at.get(provider)
@@ -221,8 +260,13 @@ class RelaunchManager:
         when = self.clock.now() if now is None else float(now)
         available = set(available_providers)
         backed_off: list[tuple[float, str]] = []
+        capacity_waiting: list[tuple[float, str]] = []
         for provider in self.gpu_providers:
             if provider not in available:
+                continue
+            capacity_delay = self._remaining_capacity_wait(provider, when)
+            if capacity_delay > 0.0:
+                capacity_waiting.append((capacity_delay, provider))
                 continue
             delay = self._remaining_backoff(provider, when)
             if delay > 0.0:
@@ -246,6 +290,15 @@ class RelaunchManager:
                 delay_sec=delay,
                 attempt=self.attempts.get(provider, 0),
                 reason="backoff",
+            )
+        if capacity_waiting:
+            delay, provider = min(capacity_waiting, key=lambda item: (item[0], item[1]))
+            return LaunchDecision(
+                target=provider,
+                provider=provider,
+                delay_sec=delay,
+                attempt=self.attempts.get(provider, 0),
+                reason="capacity_wait",
             )
         self.on_cpu_fallback = True
         return LaunchDecision(
@@ -290,10 +343,16 @@ class RelaunchManager:
             "attempts": dict(self.attempts),
             "breakers": {name: b.as_dict() for name, b in self.breakers.items()},
             "on_cpu_fallback": self.on_cpu_fallback,
+            "capacity_retry_at": dict(self.capacity_retry_at),
         }
 
     def restore(self, payload: dict[str, Any]) -> None:
         self.on_cpu_fallback = bool(payload.get("on_cpu_fallback", False))
+        self.capacity_retry_at = {
+            str(name): float(at)
+            for name, at in dict(payload.get("capacity_retry_at", {})).items()
+            if name in self.breakers
+        }
         for name, attempt in dict(payload.get("attempts", {})).items():
             if name in self.attempts:
                 self.attempts[name] = int(attempt)

@@ -97,6 +97,7 @@ class ResilienceConfig:
     backoff_base_sec: float = 5.0
     backoff_max_sec: float = 300.0
     backoff_jitter: float = 0.25
+    capacity_retry_sec: float = 300.0
     breaker_failure_threshold: int = 3
     breaker_open_sec: float = 120.0
     cpu_fallback_provider: str = PROVIDER_CPU
@@ -174,6 +175,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> ResilienceConfig:
         "WUBU_RESILIENCE_KEEP_GENERATIONS": ("keep_generations", int),
         "WUBU_RESILIENCE_CHECKPOINT_MIN": ("checkpoint_min_interval_sec", float),
         "WUBU_RESILIENCE_CHECKPOINT_MAX": ("checkpoint_max_interval_sec", float),
+        "WUBU_RESILIENCE_CAPACITY_RETRY": ("capacity_retry_sec", float),
         "WUBU_RESILIENCE_RNG_SEED": ("rng_seed", int),
     }
     changes: dict[str, Any] = {}
