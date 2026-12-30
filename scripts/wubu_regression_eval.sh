@@ -5285,6 +5285,10 @@ PYEOF
 }
 
 gate_AF() {
+  # Take the shared test-binary lock before the clock starts: waiting behind a
+  # long holder (Gate N/AI) is queue time, not Gate AF's own work.
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
   gate_begin AF local
   local dir="${GATE_TMP}/af"
   mkdir -p "$dir"
@@ -5296,7 +5300,7 @@ gate_AF() {
   if [ "$ok" -eq 1 ]; then
     if ! ensure_fast_build; then
       ok=0
-    elif ! flock "$TEST_GATE_LOCK" make -j"$NPROC" wubuos_fast >"$dir/build.log" 2>&1; then
+    elif ! make -j"$NPROC" wubuos_fast >"$dir/build.log" 2>&1; then
       ok=0
     elif ! python3 scripts/wubu_skill_curriculum.py \
          --bin "$FAST_BIN" --wubuos-bin ./wubuos_fast \

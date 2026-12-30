@@ -399,5 +399,31 @@ class SniffFallbackCurriculumTests(unittest.TestCase):
             self.assertTrue(clearance["alpha_clamped"])
 
 
+class gate_AF_budget_accounting(unittest.TestCase):
+    """Gate AF must not be billed for waiting on the shared test-binary lock.
+
+    The audit budget measures each gate's own work. Gate AF used to call
+    ``gate_begin`` first and only then ``flock`` the shared test-binary lock, so
+    it absorbed the whole wait behind a long lock holder (Gate N/AI) and
+    tripped the 1800s budget with a passing report. Every other lock-using gate
+    acquires the lock before starting its clock.
+    """
+
+    def _gate_body(self) -> str:
+        script = (REPO_ROOT / "scripts" / "wubu_regression_eval.sh").read_text(
+            encoding="utf-8")
+        start = script.index("gate_AF() {")
+        end = script.index("\n}\n", start) + 3
+        return script[start:end]
+
+    def test_lock_acquired_before_budget_clock(self) -> None:
+        body = self._gate_body()
+        lock_pos = body.index('exec 8>"$TEST_GATE_LOCK"')
+        flock_pos = body.index("flock 8", lock_pos)
+        begin_pos = body.index("gate_begin AF")
+        self.assertLess(flock_pos, begin_pos)
+        self.assertNotIn('flock "$TEST_GATE_LOCK"', body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -119,6 +119,17 @@ All knobs (`--families`, `--train-seed`, `--eval-seed-base`, `--seeds`,
 thresholds are CLI flags on the gate script.  The regression runner wires them
 through `gate_af_*` config keys (`WUBU_REG_GATE_AF_*` environment overrides).
 
+## Budget accounting
+
+The regression budget measures a gate's own work, not queue time. Gate AF used
+to call `gate_begin AF` and only later `flock "$TEST_GATE_LOCK" make wubuos_fast`;
+it therefore absorbed the whole wait behind a long lock holder (Gate N/AI held
+the shared test-binary lock for 2100-2750 s) and failed the 1800 s budget with a
+passing report (`0f3be5e`: AF `2830.8s`, `d2b3d2f`: AF `2184.9s`, own
+train+eval ~160-250 s). Gate AF now takes `exec 8>"$TEST_GATE_LOCK"; flock 8`
+before `gate_begin AF`, matching Gate AI/F1/N/AL; `tests/test_skill_curriculum.py`
+pins that ordering. No threshold, step count or check was changed.
+
 ## Planted failing fixtures
 
 `tests/test_skill_curriculum.py` proves the gate fails closed on:
