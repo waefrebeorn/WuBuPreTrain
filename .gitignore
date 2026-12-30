@@ -16,6 +16,8 @@ test_wizard_self_teacher
 test_wizard_self_teacher_san
 test_wizard_trace_ingest
 test_wizard_trace_ingest_san
+test_wizard_trace_ingest_atomic
+test_wizard_trace_ingest_atomic_san
 test_wizard_distill
 test_wizard_geodesic_blend
 test_continual_train
