@@ -371,6 +371,345 @@ static void test_clamp_path(void)
     run_ball_case(1.25f, 4u, 8u, 0.90, 0.35, 424242u);
 }
 
+/* ------------------------------------------------------------------------- */
+/* FFN / top-k / attention / delta math parity with the CPU trainer           */
+/* ------------------------------------------------------------------------- */
+
+static void test_ffn_act(void)
+{
+    enum { N = 192 };
+    static float g[N], up[N], dm[N], ref[N], got[N];
+    static float rg[N], ru[N], gg[N], gu[N];
+    unsigned int st = 20261230u;
+    for (int i = 0; i < N; i++) {
+        g[i] = rng_signed(&st) * 3.0f;
+        up[i] = rng_signed(&st) * 2.0f;
+        dm[i] = rng_signed(&st);
+    }
+    for (uint32_t act = 0; act <= 4; act++) {
+        int kind = (int)act;
+        wubu_ffn_act_fwd(act, g, up, ref, N);
+        for (int i = 0; i < N; i++)
+            got[i] = (float)wubu_kmath_ffn_act_fwd(kind, (double)g[i],
+                                                   (double)up[i]);
+        check_parity("ffn-fwd", ref, got, N);
+        for (int i = 0; i < N; i++) { rg[i] = dm[i]; ru[i] = 0.0f; }
+        wubu_ffn_act_bwd(act, g, up, rg, ru, N);
+        for (int i = 0; i < N; i++) {
+            double dg = 0.0, du = 0.0;
+            wubu_kmath_ffn_act_bwd(kind, (double)g[i], (double)up[i],
+                                   (double)dm[i], &dg, &du);
+            gg[i] = (float)dg;
+            gu[i] = (float)du;
+        }
+        check_parity("ffn-bwd-gate", rg, gg, N);
+        check_parity("ffn-bwd-up", ru, gu, N);
+    }
+}
+
+static void test_topk_mask(void)
+{
+    enum { ROWS = 8, COLS = 33 };
+    static float m[ROWS * COLS];
+    static unsigned char ref[ROWS * COLS], got[ROWS * COLS];
+    unsigned int st = 424242u;
+    for (size_t i = 0; i < ROWS * COLS; i++) m[i] = rng_signed(&st) * 5.0f;
+    m[1 * COLS + 4] = 3.0f;
+    m[1 * COLS + 7] = 3.0f;
+    for (uint32_t k = 1; k <= 5; k++) {
+        size_t ref_kept = wubu_ffn_topk_mask(m, ROWS, COLS, k, ref);
+        size_t got_kept = 0;
+        for (size_t r = 0; r < ROWS; r++) {
+            wubu_kmath_topk_mask_row(m + r * COLS, COLS, k, got + r * COLS);
+            for (size_t c = 0; c < COLS; c++)
+                got_kept += got[r * COLS + c] ? 1u : 0u;
+        }
+        CHECK(ref_kept == got_kept);
+        for (size_t i = 0; i < ROWS * COLS; i++) CHECK(ref[i] == got[i]);
+    }
+    g_cases++;
+}
+
+static void test_attention_math(void)
+{
+    enum { T = 12, D = 16, H = 2, DH = 8, W = 4 };
+    const double c_min = 0.001, c_max = 4.0;
+    const double tau = 0.25, rho = 0.5;
+    const double meps = 1e-12, deps = 1e-9, bound = 0.998;
+    const double log_beta_limit = 20.0;
+    unsigned int st = 9911u;
+    static float x[T * D], ln[D], wq[D * D], wk[D * D], wv[D * D], wo[D * D];
+    static float log_beta[H], out_ref[T * D], out_got[T * D];
+    static float xn[T * D], Uq[T * D], Uk[T * D], Uv[T * D], yg[T * D];
+    static double q[T * D], k[T * D], v[T * D];
+    static double knest[(T - W) * D], vnest[(T - W) * D];
+    for (size_t i = 0; i < T * D; i++) x[i] = rng_signed(&st) * 0.5f;
+    for (size_t i = 0; i < D; i++) ln[i] = 0.7f + 0.3f * rng_unit(&st);
+    for (size_t i = 0; i < D * D; i++) {
+        wq[i] = rng_signed(&st) * 0.2f;
+        wk[i] = rng_signed(&st) * 0.2f;
+        wv[i] = rng_signed(&st) * 0.2f;
+        wo[i] = rng_signed(&st) * 0.2f;
+    }
+    for (size_t h = 0; h < H; h++) log_beta[h] = 0.1f * (float)h - 0.2f;
+
+    WuBuBallAttnCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.attn_window = (uint32_t)W;
+    cfg.n_heads = (uint32_t)H;
+    cfg.d_head = (uint32_t)DH;
+    cfg.d_model = (uint32_t)D;
+    cfg.c_min = c_min;
+    cfg.c_max = c_max;
+    cfg.tangent_beta = tau;
+    cfg.nest_decay = rho;
+    cfg.euclidean_mode = 0;
+
+    double alpha_c = 0.35;
+    float alpha_f = (float)alpha_c;
+    double bn2 = 0.0;
+    int rc = wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo, &alpha_f,
+                                    log_beta, T, out_ref, &bn2, NULL);
+    CHECK(rc == 0);
+
+    double ac = wubu_ball_attn_curvature(c_min, c_max, alpha_c);
+    wubu_kmath_host_rmsnorm(1e-5f, x, ln, xn, NULL, T, D);
+    wubu_kmath_host_gemm(1.0f, 0.0f, 0, 1, xn, wq, Uq, T, D, D, D, D, D);
+    wubu_kmath_host_gemm(1.0f, 0.0f, 0, 1, xn, wk, Uk, T, D, D, D, D, D);
+    wubu_kmath_host_gemm(1.0f, 0.0f, 0, 1, xn, wv, Uv, T, D, D, D, D, D);
+
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            size_t base = t * D + h * DH;
+            double u[DH], p[DH];
+            for (size_t j = 0; j < DH; j++) u[j] = (double)Uq[base + j];
+            wubu_kmath_attn_lift_fwd(ac, tau, u, p, DH, bound);
+            for (size_t j = 0; j < DH; j++) q[base + j] = p[j];
+            for (size_t j = 0; j < DH; j++) u[j] = (double)Uk[base + j];
+            wubu_kmath_attn_lift_fwd(ac, tau, u, p, DH, bound);
+            for (size_t j = 0; j < DH; j++) k[base + j] = p[j];
+            for (size_t j = 0; j < DH; j++) u[j] = (double)Uv[base + j];
+            wubu_kmath_attn_lift_fwd(ac, tau, u, p, DH, bound);
+            for (size_t j = 0; j < DH; j++) v[base + j] = p[j];
+        }
+    }
+    {
+        double w2[2] = { rho, 1.0 };
+        for (size_t e = 0; e < (size_t)(T - W); e++) {
+            for (size_t h = 0; h < H; h++) {
+                size_t base = e * D + h * DH;
+                if (e == 0u) {
+                    for (size_t j = 0; j < DH; j++) {
+                        knest[base + j] = k[h * DH + j];
+                        vnest[base + j] = v[h * DH + j];
+                    }
+                } else {
+                    const double *kpts[2] = { knest + (e - 1u) * D + h * DH,
+                                              k + e * D + h * DH };
+                    const double *vpts[2] = { vnest + (e - 1u) * D + h * DH,
+                                              v + e * D + h * DH };
+                    wubu_kmath_attn_midpoint_fwd(ac, kpts, w2, 2,
+                                                 knest + base, DH, meps, bound);
+                    wubu_kmath_attn_midpoint_fwd(ac, vpts, w2, 2,
+                                                 vnest + base, DH, meps, bound);
+                }
+            }
+        }
+    }
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            double lb = (double)log_beta[h];
+            if (lb > log_beta_limit) lb = log_beta_limit;
+            if (lb < -log_beta_limit) lb = -log_beta_limit;
+            double beta = exp(lb);
+            const double *kp[W + 2];
+            const double *vp[W + 2];
+            int nslots = 0;
+            if (t < W) {
+                for (size_t i = 0; i <= t; i++) {
+                    kp[nslots] = k + i * D + h * DH;
+                    vp[nslots] = v + i * D + h * DH;
+                    nslots++;
+                }
+            } else {
+                kp[0] = knest + (t - W) * D + h * DH;
+                vp[0] = vnest + (t - W) * D + h * DH;
+                nslots = 1;
+                for (size_t i = 1; i <= W; i++) {
+                    size_t s = t - W + i;
+                    kp[nslots] = k + s * D + h * DH;
+                    vp[nslots] = v + s * D + h * DH;
+                    nslots++;
+                }
+            }
+            double scores[W + 2], mx = -1e30;
+            for (int i = 0; i < nslots; i++) {
+                scores[i] = wubu_kmath_attn_geo_score_fwd(ac, beta,
+                                                          q + t * D + h * DH,
+                                                          kp[i], DH, deps);
+                if (scores[i] > mx) mx = scores[i];
+            }
+            double sum = 0.0;
+            for (int i = 0; i < nslots; i++) {
+                scores[i] = exp(scores[i] - mx);
+                sum += scores[i];
+            }
+            for (int i = 0; i < nslots; i++) scores[i] /= sum;
+            double mP[DH], yh[DH];
+            wubu_kmath_attn_midpoint_fwd(ac, vp, scores, nslots, mP, DH,
+                                         meps, bound);
+            wubu_kmath_logmap0_f64(ac, mP, yh, DH);
+            for (size_t j = 0; j < DH; j++)
+                yg[t * D + h * DH + j] = (float)yh[j];
+        }
+    }
+    wubu_kmath_host_gemm(1.0f, 0.0f, 0, 1, yg, wo, out_got, T, D, D, D, D, D);
+    double err = max_abs_diff(out_got, out_ref, T * D);
+    printf("[parity] attn-forward       max_abs=%.3e\n", err);
+    g_cases++;
+    CHECK(err < 2e-5);
+}
+
+static double fd_attn_lift_loss(double c, double tau, double bound,
+                                const double *u, const double *dp, size_t d,
+                                int idx, double eps)
+{
+    double uu[16], p[16];
+    for (size_t j = 0; j < d; j++) uu[j] = u[j];
+    uu[idx] += eps;
+    wubu_kmath_attn_lift_fwd(c, tau, uu, p, d, bound);
+    double lp = 0.0;
+    for (size_t j = 0; j < d; j++) lp += dp[j] * p[j];
+    uu[idx] -= 2.0 * eps;
+    wubu_kmath_attn_lift_fwd(c, tau, uu, p, d, bound);
+    double lm = 0.0;
+    for (size_t j = 0; j < d; j++) lm += dp[j] * p[j];
+    return (lp - lm) / (2.0 * eps);
+}
+
+static void test_attention_grads(void)
+{
+    const double c = 0.3, tau = 0.25, bound = 0.998;
+    const size_t d = 8;
+    unsigned int st = 771u;
+    double u[8], dp[8], du[8], dc = 0.0, num[8];
+    for (size_t j = 0; j < d; j++) { u[j] = rng_signed(&st) * 0.4; dp[j] = rng_signed(&st); }
+    wubu_kmath_attn_lift_bwd(c, tau, u, dp, du, &dc, d);
+    double worst = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        num[j] = fd_attn_lift_loss(c, tau, bound, u, dp, d, (int)j, 1e-6);
+        double e = fabs(num[j] - du[j]);
+        if (e > worst) worst = e;
+    }
+    printf("[parity] attn-lift-bwd      max_abs=%.3e\n", worst);
+    CHECK(worst < 1e-5);
+
+    /* geo-score gradient finite difference */
+    double q[8], kk[8], dq[8] = {0}, dk[8] = {0}, db = 0.0, dc2 = 0.0;
+    for (size_t j = 0; j < d; j++) { q[j] = rng_signed(&st) * 0.3; kk[j] = rng_signed(&st) * 0.3; }
+    double ds = 1.0;
+    wubu_kmath_attn_geo_score_bwd(c, 1.3, q, kk, d, ds, dq, dk, &dc2, &db, 1e-9);
+    double worst2 = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        double qp[8], km[8];
+        for (size_t i = 0; i < d; i++) { qp[i] = q[i]; km[i] = kk[i]; }
+        qp[j] += 1e-6;
+        double sp = wubu_kmath_attn_geo_score_fwd(c, 1.3, qp, kk, d, 1e-9);
+        qp[j] -= 2e-6;
+        double sm = wubu_kmath_attn_geo_score_fwd(c, 1.3, qp, kk, d, 1e-9);
+        double e = fabs((sp - sm) / 2e-6 - dq[j]);
+        if (e > worst2) worst2 = e;
+        for (size_t i = 0; i < d; i++) { qp[i] = q[i]; km[i] = kk[i]; }
+        km[j] += 1e-6;
+        sp = wubu_kmath_attn_geo_score_fwd(c, 1.3, q, km, d, 1e-9);
+        km[j] -= 2e-6;
+        sm = wubu_kmath_attn_geo_score_fwd(c, 1.3, q, km, d, 1e-9);
+        e = fabs((sp - sm) / 2e-6 - dk[j]);
+        if (e > worst2) worst2 = e;
+    }
+    printf("[parity] attn-score-bwd     max_abs=%.3e\n", worst2);
+    CHECK(worst2 < 1e-5);
+}
+
+static double delta_loss(const double *kr, const double *qr, const double *vv,
+                         double za, double zb, const float *sp, double *o,
+                         const double *dout, size_t R)
+{
+    float so[64];
+    double av = 0.0, bv = 0.0;
+    wubu_kmath_delta_step_fwd(kr, qr, vv, za, zb, sp, so, o, &av, &bv, R, 1e-6);
+    double l = 0.0;
+    for (size_t i = 0; i < R; i++) l += dout[i] * o[i];
+    return l;
+}
+
+static void test_delta_grads(void)
+{
+    const size_t R = 8;
+    unsigned int st = 5150u;
+    double kr[8], qr[8], vv[8], dout[8], o[8];
+    for (size_t i = 0; i < R; i++) {
+        kr[i] = rng_signed(&st);
+        qr[i] = rng_signed(&st);
+        vv[i] = rng_signed(&st);
+        dout[i] = rng_signed(&st);
+    }
+    float state[64];
+    for (size_t i = 0; i < R * R; i++) state[i] = (float)rng_signed(&st) * 0.1f;
+    float state_cur[64];
+    double av = 0.0, bv = 0.0;
+    wubu_kmath_delta_step_fwd(kr, qr, vv, 0.3, -0.2, state, state_cur,
+                              o, &av, &bv, R, 1e-6);
+    double G[64 * 64];
+    for (size_t i = 0; i < R * R; i++) G[i] = 0.0;
+    double dk[8], dq[8], dv[8], dza = 0.0, dzb = 0.0;
+    wubu_kmath_delta_step_bwd(kr, qr, vv, av, bv, state, state_cur, dout,
+                              dk, dq, dv, &dza, &dzb, G, R, 1e-6);
+
+    double worst = 0.0;
+    for (size_t j = 0; j < R; j++) {
+        double krp[8], krm[8];
+        for (size_t i = 0; i < R; i++) { krp[i] = kr[i]; krm[i] = kr[i]; }
+        krp[j] += 1e-6; krm[j] -= 1e-6;
+        double lp = delta_loss(krp, qr, vv, 0.3, -0.2, state, o, dout, R);
+        double lm = delta_loss(krm, qr, vv, 0.3, -0.2, state, o, dout, R);
+        double e = fabs((lp - lm) / 2e-6 - dk[j]);
+        if (e > worst) worst = e;
+
+        for (size_t i = 0; i < R; i++) { krp[i] = kr[i]; }
+        double qrp[8], qrm[8];
+        for (size_t i = 0; i < R; i++) { qrp[i] = qr[i]; qrm[i] = qr[i]; }
+        qrp[j] += 1e-6; qrm[j] -= 1e-6;
+        lp = delta_loss(kr, qrp, vv, 0.3, -0.2, state, o, dout, R);
+        lm = delta_loss(kr, qrm, vv, 0.3, -0.2, state, o, dout, R);
+        e = fabs((lp - lm) / 2e-6 - dq[j]);
+        if (e > worst) worst = e;
+
+        double vp[8], vm[8];
+        for (size_t i = 0; i < R; i++) { vp[i] = vv[i]; vm[i] = vv[i]; }
+        vp[j] += 1e-6; vm[j] -= 1e-6;
+        lp = delta_loss(kr, qr, vp, 0.3, -0.2, state, o, dout, R);
+        lm = delta_loss(kr, qr, vm, 0.3, -0.2, state, o, dout, R);
+        e = fabs((lp - lm) / 2e-6 - dv[j]);
+        if (e > worst) worst = e;
+    }
+    {
+        double lp = delta_loss(kr, qr, vv, 0.3 + 1e-6, -0.2, state, o, dout, R);
+        double lm = delta_loss(kr, qr, vv, 0.3 - 1e-6, -0.2, state, o, dout, R);
+        double e = fabs((lp - lm) / 2e-6 - dza);
+        if (e > worst) worst = e;
+        lp = delta_loss(kr, qr, vv, 0.3, -0.2 + 1e-6, state, o, dout, R);
+        lm = delta_loss(kr, qr, vv, 0.3, -0.2 - 1e-6, state, o, dout, R);
+        e = fabs((lp - lm) / 2e-6 - dzb);
+        if (e > worst) worst = e;
+    }
+    printf("[parity] delta-step-bwd     max_abs=%.3e\n", worst);
+    /* The recurrent state is stored as f32 (matching the CPU trainer), so a
+     * central difference with h=1e-6 sees f32 quantisation noise; keep a
+     * looser bound that still fails on any sign or missing-term error. */
+    CHECK(worst < 8e-3);
+}
+
 int main(void)
 {
     CHECK(wubu_gpu_global_init() == 0);
@@ -382,6 +721,11 @@ int main(void)
     run_rmsnorm_case(1e-3f, 4u, 16u, 0, 31338u);
     run_rmsnorm_case(1e-1f, 3u, 12u, 1, 31339u);
     test_gemm();
+    test_ffn_act();
+    test_topk_mask();
+    test_attention_math();
+    test_attention_grads();
+    test_delta_grads();
 
     wubu_gpu_global_shutdown();
 

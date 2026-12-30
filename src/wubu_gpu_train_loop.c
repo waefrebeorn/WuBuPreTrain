@@ -78,13 +78,21 @@ static int gpu_train_validate_config(WuBuModel *m, const WuBuTrainConfig *tcfg,
                                      size_t *out_windows)
 {
     if (!m || !tcfg || !out_windows) return -1;
-    if (tcfg->opt_type != WUBU_OPT_ADAMW ||
-        m->cfg.opt_type != (uint32_t)WUBU_OPT_ADAMW) {
-        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW only\n");
+    if (tcfg->opt_type != WUBU_OPT_ADAMW && tcfg->opt_type != WUBU_OPT_MUON) {
+        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW/Muon only\n");
         return -3;
     }
-    if (tcfg->z_loss > 0.0) {
-        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: z_loss is not implemented by the CUDA trainer\n");
+    if (m->cfg.opt_type != (uint32_t)WUBU_OPT_ADAMW &&
+        m->cfg.opt_type != (uint32_t)WUBU_OPT_MUON) {
+        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW/Muon only\n");
+        return -3;
+    }
+    if (tcfg->muon_mom_warmup > 0 || tcfg->muon_rms_match ||
+        tcfg->muon_polar_express || tcfg->cautious_opt || tcfg->normuon ||
+        tcfg->muon_gram_ns || tcfg->muon_soft_alpha > 0.0 ||
+        tcfg->muon_aspect_scale || tcfg->muon_io_clip > 0.0) {
+        fprintf(stderr,
+                "[WuBu GPU TRAIN] ERROR: requested Muon variant is not wired to the CUDA trainer\n");
         return -3;
     }
     if (tcfg->stoch_loops || tcfg->ema_decay > 0.0 || tcfg->async_step ||
