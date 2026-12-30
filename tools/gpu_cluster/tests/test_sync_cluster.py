@@ -1057,6 +1057,27 @@ def test_remote_secret_scan(artifacts_dir: Path) -> None:
 # main
 # --------------------------------------------------------------------------
 
+def test_peer_sync_gate_wiring() -> None:
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    target_pos = makefile.find("eval-sync-cluster:")
+    target_end = makefile.find("\n\n", target_pos) if target_pos >= 0 else -1
+    target_block = makefile[target_pos:target_end] if target_pos >= 0 else ""
+    check("test_peer_sync.py" in target_block,
+          "wire: eval-sync-cluster runs test_peer_sync.py")
+    check("test_universal_merge.py" in target_block,
+          "wire: eval-sync-cluster runs test_universal_merge.py")
+    regression = (REPO_ROOT / "scripts" / "wubu_regression_eval.sh").read_text(
+        encoding="utf-8")
+    dc_start = regression.find("gate_DC() {")
+    dc_end = regression.find("\n}\n", dc_start) if dc_start >= 0 else -1
+    dc_block = regression[dc_start:dc_end] if dc_start >= 0 else ""
+    check(
+        "eval-sync-cluster" in dc_block
+        or ("test_peer_sync.py" in dc_block
+            and "test_universal_merge.py" in dc_block),
+        "wire: Gate DC invokes the peer-sync and universal-merge suites")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="./wubu_fast")
@@ -1080,6 +1101,7 @@ def main(argv=None) -> int:
         test_hf_transport()
         test_accounts_and_validation()
         test_remote_secret_scan(workdir / "e2e" / "cluster")
+        test_peer_sync_gate_wiring()
         print("\n=== SYNC CLUSTER TEST SUMMARY ===")
         print(json.dumps({
             "passed": PASSED,

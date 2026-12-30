@@ -4787,6 +4787,7 @@ gate_DC() {
     python3 tests/test_gpu_cluster_tick_chaos.py
     python3 tests/test_gpu_cluster_wire_fixes.py
     python3 tests/test_gpu_resilience.py
+    make -j"$NPROC" eval-sync-cluster
   } >"$log" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     gate_pass "Gate DC: GPU cluster tick reconcile, fenced node coordinator, and chaos test passed (no duplicate sessions or merges; bounded lost steps)" DC
