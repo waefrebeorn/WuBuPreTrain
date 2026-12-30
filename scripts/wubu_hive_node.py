@@ -680,19 +680,23 @@ def replay_store_size(available: int, fraction: float = 0.25,
 
 
 def hive_replay_sources(repo_root: Path, train_file: str = "") -> list[str]:
-    """Return training-only replay sources; validation data is never replayed."""
+    """Return non-empty training-only replay sources; validation is never replayed."""
     sources: list[str] = []
     local_replay = repo_root / "data" / "wubu_train.txt"
-    if local_replay.is_file():
+    if local_replay.is_file() and local_replay.stat().st_size > 0:
         sources.append(str(local_replay))
-    if train_file and os.path.isfile(train_file):
+    if train_file and os.path.isfile(train_file) and os.path.getsize(train_file) > 0:
         sources.append(str(train_file))
     return sources
 
 
 def build_ram_replay_store(node: str, sources: Iterable[str], budget_bytes: int,
                            ram_dir: str = "/dev/shm") -> Path:
-    """Write a RAM-resident replay corpus sized from free memory."""
+    """Write a RAM-resident replay corpus sized from free memory.
+
+    Raises ValueError when no non-empty training source is available instead of
+    writing a placeholder into the replay stream.
+    """
     base = Path(ram_dir)
     if not base.is_dir() or not os.access(base, os.W_OK):
         base = Path(tempfile.gettempdir())
@@ -716,9 +720,12 @@ def build_ram_replay_store(node: str, sources: Iterable[str], budget_bytes: int,
             chunk = buf[:room]
             handle.write(chunk)
             written += len(chunk)
-        if written == 0:
-            handle.write(b"WuBu hive replay store placeholder.\n")
-            written = 40
+    if written == 0:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise ValueError("no non-empty training replay sources available")
     os.replace(tmp, dest)
     return dest
 
@@ -1059,11 +1066,24 @@ def run_cycle(args: argparse.Namespace) -> int:
     available = ram_available_bytes()
     budget = int(args.replay_bytes) if args.replay_bytes > 0 else replay_store_size(
         available, fraction=args.replay_fraction, cap_bytes=args.replay_cap_bytes)
-    replay_sources = hive_replay_sources(repo_root, args.train_file)
-    replay_path = build_ram_replay_store(
-        args.node, replay_sources, budget, ram_dir=args.ram_dir)
-    report["replay"] = {"path": str(replay_path), "bytes": replay_path.stat().st_size,
-                        "ram_available": available, "node_offset": node_offset}
+    if args.train_file:
+        # build_train_commands pipes the local file directly via `cat` and never
+        # reads --replay-file, so building a RAM replay store would be discarded.
+        replay_path = workdir / f"replay_{args.node}.txt"
+        report["replay"] = {"skipped": "train-file", "path": None,
+                            "ram_available": available, "node_offset": node_offset}
+    else:
+        replay_sources = hive_replay_sources(repo_root)
+        if not replay_sources:
+            print("[hive] no training replay corpus: provide "
+                  f"{repo_root / 'data' / 'wubu_train.txt'} or pass --train-file",
+                  file=sys.stderr)
+            return 6
+        replay_path = build_ram_replay_store(
+            args.node, replay_sources, budget, ram_dir=args.ram_dir)
+        report["replay"] = {"path": str(replay_path),
+                            "bytes": replay_path.stat().st_size,
+                            "ram_available": available, "node_offset": node_offset}
 
     start_ckpt = best["checkpoint"]
     if not os.path.isfile(start_ckpt):
