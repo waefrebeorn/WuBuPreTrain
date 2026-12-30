@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -345,6 +346,7 @@ typedef struct {
     bool resume_demo;
     const char *resume_path;
     WuBuOSTrainMode wiring_mode;
+    int64_t trusted_clock_max_skew_ns;
     const char *restricted_root;
     const char *restricted_path;
     const char *wizard_trace_ingest;
@@ -1496,6 +1498,13 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             train->wiring_mode = WUBU_OS_TRAIN_MODE_SCHEDULE_RESTORE;
         } else if (strcmp(a, "--trusted-clock") == 0) {
             train->wiring_mode = WUBU_OS_TRAIN_MODE_TRUSTED_CLOCK;
+        } else if (strcmp(a, "--trusted-clock-max-skew-ns") == 0) {
+            uint64_t ns = 0u;
+            if (i + 1 >= argc || parse_u64(argv[++i], &ns) != 0 ||
+                ns > (uint64_t)INT64_MAX) {
+                return -1;
+            }
+            train->trusted_clock_max_skew_ns = (int64_t)ns;
         } else if (strcmp(a, "--task-stop") == 0) {
             train->wiring_mode = WUBU_OS_TRAIN_MODE_TASK_STOP;
         } else if (strcmp(a, "--error-channel") == 0) {
@@ -2610,6 +2619,10 @@ int main(int argc, char **argv)
     }
     if (train_cli.resume_demo) {
         return run_resume_mode(train_cli.resume_path);
+    }
+    if (train_cli.wiring_mode == WUBU_OS_TRAIN_MODE_TRUSTED_CLOCK) {
+        return wubu_os_train_wiring_run_trusted_clock(
+            train_cli.trusted_clock_max_skew_ns);
     }
     if (train_cli.wiring_mode != WUBU_OS_TRAIN_MODE_NONE) {
         return wubu_os_train_wiring_run(train_cli.wiring_mode,

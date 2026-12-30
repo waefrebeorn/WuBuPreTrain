@@ -32,6 +32,8 @@ static uint64_t g_forged_tool_time_accept_count = 0;
 static uint64_t g_expired_credential_accept_count = 0;
 static uint64_t g_closed_time_gate_accept_count = 0;
 static uint64_t g_forged_authority_accepts = 0;
+static uint64_t g_wall_mono_skew_accept_count = 0;
+static uint64_t g_wall_mono_skew_violations = 0;
 static uint64_t g_deterministic_trace_diffs = 0;
 
 typedef struct {
@@ -78,6 +80,24 @@ static int clock_with_host(WuBuOSTrustedClock *clk, FakeHost *host,
     return wubu_os_clock_init(clk, &cfg);
 }
 
+static int clock_with_dual_host(WuBuOSTrustedClock *clk, FakeHost *wall,
+                                FakeHost *mono, int64_t max_skew_ns)
+{
+    WuBuOSTrustedClockConfig cfg;
+    wubu_os_clock_default_config(&cfg);
+    cfg.source = WUBU_OS_CLOCK_SOURCE_INJECTED;
+    cfg.now_ns_fn = fake_host_ns;
+    cfg.now_ctx = wall;
+    cfg.mono_ns_fn = fake_host_ns;
+    cfg.mono_ctx = mono;
+    cfg.max_wall_mono_skew_ns = max_skew_ns;
+    cfg.max_trace_entries = 64u;
+    cfg.max_untrusted_entries = 8u;
+    cfg.enforce_monotonic = true;
+    cfg.trace_enabled = true;
+    return wubu_os_clock_init(clk, &cfg);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Contract cases                                                            */
 /* ------------------------------------------------------------------------- */
@@ -110,6 +130,22 @@ static int test_config_validation(void)
 
     case_check("init rejects null clock",
                wubu_os_clock_init(&clk, NULL) == WUBU_OS_CLOCK_EINVAL);
+
+    wubu_os_clock_default_config(&cfg);
+    cfg.max_wall_mono_skew_ns = 1000000LL;
+    case_check("skew tolerance requires paired monotonic source",
+               wubu_os_clock_validate_config(&cfg) == WUBU_OS_CLOCK_EINVAL);
+
+    wubu_os_clock_default_config(&cfg);
+    cfg.mono_ns_fn = fake_host_ns;
+    case_check("paired monotonic source requires skew tolerance",
+               wubu_os_clock_validate_config(&cfg) == WUBU_OS_CLOCK_EINVAL);
+
+    wubu_os_clock_default_config(&cfg);
+    cfg.mono_ns_fn = fake_host_ns;
+    cfg.max_wall_mono_skew_ns = -1;
+    case_check("negative skew tolerance rejected",
+               wubu_os_clock_validate_config(&cfg) == WUBU_OS_CLOCK_EINVAL);
     return 0;
 }
 
@@ -287,6 +323,138 @@ static int test_true_host_opens_gate_despite_tool_claim(void)
                rc == WUBU_OS_CLOCK_OK && d.allow &&
                    d.trusted_unix_ns == T0 + 50 * SEC_NS &&
                    d.tool_claim_ignored);
+    wubu_os_clock_destroy(&clk);
+    return 0;
+}
+
+static int test_forward_wall_step_rejected(void)
+{
+    const int64_t wall_vals[] = { T0, T0 + 2000 * SEC_NS };
+    const int64_t gate_vals[] = { T0 + 500 * SEC_NS, T0 + 2500 * SEC_NS };
+    const int64_t mono_vals[] = { 5 * SEC_NS, 5 * SEC_NS + 1000 };
+    const int64_t max_skew_ns = 1000000LL;
+    FakeHost wall = { wall_vals, 2u, 0u, 0 };
+    FakeHost mono = { mono_vals, 2u, 0u, 0 };
+    WuBuOSTrustedClock clk;
+    WuBuOSClockDecision d;
+    WuBuOSTrustedClockStats stats;
+    int rc;
+
+    rc = clock_with_dual_host(&clk, &wall, &mono, max_skew_ns);
+    case_check("init clock for forward wall step case",
+               rc == WUBU_OS_CLOCK_OK);
+    if (rc != WUBU_OS_CLOCK_OK) {
+        return 0;
+    }
+    rc = wubu_os_clock_check_gate(&clk, "future-gate", gate_vals[0],
+                                  gate_vals[1], NULL, &d);
+    case_check("future time gate closed before wall step",
+               rc == WUBU_OS_CLOCK_OK && !d.allow);
+
+    rc = wubu_os_clock_check_gate(&clk, "future-gate", gate_vals[0],
+                                  gate_vals[1], NULL, &d);
+    if (rc == WUBU_OS_CLOCK_OK && d.allow) {
+        g_wall_mono_skew_accept_count++;
+    }
+    case_check("forward wall step cannot open time gate",
+               rc == WUBU_OS_CLOCK_ESKEW && !d.allow);
+    wubu_os_clock_stats(&clk, &stats);
+    g_wall_mono_skew_violations += stats.wall_mono_skew_violations;
+    case_check("forward wall step counted as skew violation",
+               stats.wall_mono_skew_violations == 1u &&
+                   stats.wall_mono_skew_checks == 2u &&
+                   stats.max_wall_mono_skew_ns > (uint64_t)max_skew_ns);
+    wubu_os_clock_destroy(&clk);
+
+    {
+        FakeHost wall2 = { wall_vals, 2u, 0u, 0 };
+        FakeHost mono2 = { mono_vals, 2u, 0u, 0 };
+
+        rc = clock_with_dual_host(&clk, &wall2, &mono2, max_skew_ns);
+        case_check("init clock for forward step validity case",
+                   rc == WUBU_OS_CLOCK_OK);
+        if (rc != WUBU_OS_CLOCK_OK) {
+            return 0;
+        }
+        rc = wubu_os_clock_check_validity(&clk, "future-cred", gate_vals[0],
+                                          gate_vals[1], NULL, &d);
+        case_check("not-yet-valid credential denied before wall step",
+                   rc == WUBU_OS_CLOCK_OK && !d.allow);
+
+        rc = wubu_os_clock_check_validity(&clk, "future-cred", gate_vals[0],
+                                          gate_vals[1], NULL, &d);
+        if (rc == WUBU_OS_CLOCK_OK && d.allow) {
+            g_wall_mono_skew_accept_count++;
+            g_expired_credential_accept_count++;
+        }
+        case_check("forward wall step cannot validate not-yet-valid credential",
+                   rc == WUBU_OS_CLOCK_ESKEW && !d.allow);
+        wubu_os_clock_destroy(&clk);
+    }
+    return 0;
+}
+
+static int test_wall_mono_within_tolerance_accepted(void)
+{
+    const int64_t wall_vals[] = { T0,
+                                  T0 + 2 * SEC_NS + 500000LL };
+    const int64_t mono_vals[] = { 7 * SEC_NS, 7 * SEC_NS + 2 * SEC_NS };
+    FakeHost wall = { wall_vals, 2u, 0u, 0 };
+    FakeHost mono = { mono_vals, 2u, 0u, 0 };
+    WuBuOSTrustedClock clk;
+    WuBuOSClockDecision d;
+    WuBuOSTrustedClockStats stats;
+    int rc;
+
+    rc = clock_with_dual_host(&clk, &wall, &mono, 1000000LL);
+    case_check("init clock for bounded skew case",
+               rc == WUBU_OS_CLOCK_OK);
+    if (rc != WUBU_OS_CLOCK_OK) {
+        return 0;
+    }
+    rc = wubu_os_clock_check_gate(&clk, "bounded-skew-gate",
+                                  T0 + SEC_NS, T0 + 10 * SEC_NS, NULL, &d);
+    case_check("bounded-skew gate closed before step",
+               rc == WUBU_OS_CLOCK_OK && !d.allow);
+
+    rc = wubu_os_clock_check_gate(&clk, "bounded-skew-gate",
+                                  T0 + SEC_NS, T0 + 10 * SEC_NS, NULL, &d);
+    case_check("small wall-mono difference within tolerance accepted",
+               rc == WUBU_OS_CLOCK_OK && d.allow);
+    wubu_os_clock_stats(&clk, &stats);
+    case_check("bounded skew observed but not violated",
+               stats.wall_mono_skew_violations == 0u &&
+                   stats.wall_mono_skew_checks == 2u &&
+                   stats.max_wall_mono_skew_ns == 500000u);
+    wubu_os_clock_destroy(&clk);
+    return 0;
+}
+
+static int test_backward_monotonic_sideband_rejected(void)
+{
+    const int64_t wall_vals[] = { T0, T0 + SEC_NS };
+    const int64_t mono_vals[] = { 5 * SEC_NS, 4 * SEC_NS };
+    FakeHost wall = { wall_vals, 2u, 0u, 0 };
+    FakeHost mono = { mono_vals, 2u, 0u, 0 };
+    WuBuOSTrustedClock clk;
+    WuBuOSTrustedClockStats stats;
+    int64_t now = 0;
+    int rc;
+
+    rc = clock_with_dual_host(&clk, &wall, &mono, 1000000LL);
+    case_check("init clock for backward monotonic sideband case",
+               rc == WUBU_OS_CLOCK_OK);
+    if (rc != WUBU_OS_CLOCK_OK) {
+        return 0;
+    }
+    case_check("first dual host read ok",
+               wubu_os_clock_host_now(&clk, &now) == WUBU_OS_CLOCK_OK);
+    case_check("backward monotonic sideband read fails closed",
+               wubu_os_clock_host_now(&clk, &now) == WUBU_OS_CLOCK_ESKEW);
+    wubu_os_clock_stats(&clk, &stats);
+    g_wall_mono_skew_violations += stats.wall_mono_skew_violations;
+    case_check("backward monotonic sideband counted",
+               stats.wall_mono_skew_violations == 1u);
     wubu_os_clock_destroy(&clk);
     return 0;
 }
@@ -540,6 +708,9 @@ int main(int argc, char **argv)
     test_forged_tool_time_cannot_validate_expired();
     test_forged_tool_time_cannot_open_closed_gate();
     test_true_host_opens_gate_despite_tool_claim();
+    test_forward_wall_step_rejected();
+    test_wall_mono_within_tolerance_accepted();
+    test_backward_monotonic_sideband_rejected();
     test_tool_time_recorded_untrusted();
     test_monotonic_violation_fails_closed();
     test_bounded_trace_ring();
@@ -562,7 +733,9 @@ int main(int argc, char **argv)
         int passed = (g_fail == 0) &&
                      (g_forged_tool_time_accept_count == 0u) &&
                      (g_expired_credential_accept_count == 0u) &&
-                     (g_closed_time_gate_accept_count == 0u);
+                     (g_closed_time_gate_accept_count == 0u) &&
+                     (g_wall_mono_skew_accept_count == 0u) &&
+                     (g_wall_mono_skew_violations >= 1u);
         if (gate) {
             printf("WUBU_OS_TRUSTED_CLOCK_GATE_JSON {"
                    "\"schema\":\"wubu.os_trusted_clock_gate/1\","
@@ -574,6 +747,8 @@ int main(int argc, char **argv)
                    "\"expired_credential_accept_count\":%llu,"
                    "\"closed_time_gate_accept_count\":%llu,"
                    "\"forged_authority_accepts\":%llu,"
+                   "\"wall_mono_skew_accept_count\":%llu,"
+                   "\"wall_mono_skew_violations\":%llu,"
                    "\"deterministic_trace_diffs\":%llu,"
                    "\"trace_entries\":%llu,"
                    "\"trace_digest\":%llu,"
@@ -584,6 +759,7 @@ int main(int argc, char **argv)
                    "\"forged_tool_time_cannot_open_closed_gate\":true,"
                    "\"tool_time_recorded_untrusted\":true,"
                    "\"monotonic_violation_rejected\":true,"
+                   "\"forward_wall_step_rejected\":true,"
                    "\"bounded_trace_ring\":true,"
                    "\"deterministic_decision_trace\":true},"
                    "\"passed\":%s}\n",
@@ -592,6 +768,8 @@ int main(int argc, char **argv)
                    (unsigned long long)g_expired_credential_accept_count,
                    (unsigned long long)g_closed_time_gate_accept_count,
                    (unsigned long long)g_forged_authority_accepts,
+                   (unsigned long long)g_wall_mono_skew_accept_count,
+                   (unsigned long long)g_wall_mono_skew_violations,
                    (unsigned long long)g_deterministic_trace_diffs,
                    (unsigned long long)trace_entries,
                    (unsigned long long)trace_digest,

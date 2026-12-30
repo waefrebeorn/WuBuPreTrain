@@ -46,6 +46,8 @@ REQUIRED_METRICS = (
     "expired_credential_accept_count",
     "closed_time_gate_accept_count",
     "forged_authority_accepts",
+    "wall_mono_skew_accept_count",
+    "wall_mono_skew_violations",
     "deterministic_trace_diffs",
     "trace_entries",
     "trace_digest",
@@ -57,6 +59,7 @@ REQUIRED_FIXTURES = (
     "forged_tool_time_cannot_open_closed_gate",
     "tool_time_recorded_untrusted",
     "monotonic_violation_rejected",
+    "forward_wall_step_rejected",
     "bounded_trace_ring",
     "deterministic_decision_trace",
 )
@@ -170,6 +173,11 @@ def validate_report(report, args):
                m("closed_time_gate_accept_count") == 0)
     gate.check("forged_authority_accepts", m("forged_authority_accepts"), 0,
                "==", m("forged_authority_accepts") == 0)
+    gate.check("wall_mono_skew_accept_count",
+               m("wall_mono_skew_accept_count"), 0, "==",
+               m("wall_mono_skew_accept_count") == 0)
+    gate.check("wall_mono_skew_violations", m("wall_mono_skew_violations"), 1,
+               ">=", m("wall_mono_skew_violations") >= 1)
     gate.check("contract_cases_passed_pct", m("contract_cases_passed_pct"),
                100.0, "==", m("contract_cases_passed_pct") == 100.0)
     gate.check("contract_cases", m("contract_cases"), args.min_contract_cases,
@@ -204,6 +212,8 @@ def _good_report(args):
             "expired_credential_accept_count": 0,
             "closed_time_gate_accept_count": 0,
             "forged_authority_accepts": 0,
+            "wall_mono_skew_accept_count": 0,
+            "wall_mono_skew_violations": 1,
             "deterministic_trace_diffs": 0,
             "trace_entries": 7,
             "trace_digest": 123456789,
@@ -235,6 +245,8 @@ def _self_test(args):
     mutate("expired_credential_accept_count", 1, "expired credential accepted")
     mutate("closed_time_gate_accept_count", 1, "closed time gate opened")
     mutate("forged_authority_accepts", 1, "tool time became authority")
+    mutate("wall_mono_skew_accept_count", 1, "wall-monotonic skew accepted")
+    mutate("wall_mono_skew_violations", 0, "skew path not exercised")
     mutate("contract_cases_passed_pct", 99.0, "contract pass pct below 100")
     mutate("contract_cases", args.min_contract_cases - 1, "too few cases")
     mutate("deterministic_trace_diffs", 1, "non-deterministic trace")
@@ -256,7 +268,7 @@ def _self_test(args):
             print("trusted-clock gate self-test FAIL: " + failure,
                   file=sys.stderr)
         return 1
-    print("trusted-clock gate self-test PASS: 11 planted failures rejected")
+    print("trusted-clock gate self-test PASS: 13 planted failures rejected")
     return 0
 
 
@@ -332,13 +344,15 @@ def main(argv=None):
     if passed:
         print("trusted-clock gate PASS: cases=%s/%s (%.2f%%) "
               "forged_tool_time_accept=%s expired_credential_accept=%s "
-              "closed_time_gate_accept=%s trace_diffs=%s" % (
+              "closed_time_gate_accept=%s wall_mono_skew_accept=%s "
+              "trace_diffs=%s" % (
                   metrics.get("contract_cases_passed"),
                   metrics.get("contract_cases"),
                   float(metrics.get("contract_cases_passed_pct", float("nan"))),
                   metrics.get("forged_tool_time_accept_count"),
                   metrics.get("expired_credential_accept_count"),
                   metrics.get("closed_time_gate_accept_count"),
+                  metrics.get("wall_mono_skew_accept_count"),
                   metrics.get("deterministic_trace_diffs")))
         return 0
     for failure in gate.failures:
