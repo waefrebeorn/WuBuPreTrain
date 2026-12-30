@@ -256,6 +256,28 @@ typedef struct {
     double         loxorel_omega;
     bool           has_loxorel_beta;
     double         loxorel_beta;
+    bool           has_llb;
+    bool           llb;
+    bool           has_llb_dt;
+    double         llb_dt;
+    bool           has_llb_omega;
+    double         llb_omega;
+    bool           has_llb_vtilde_max;
+    double         llb_vtilde_max;
+    bool           has_llb_gamma_h;
+    double         llb_gamma_h;
+    bool           has_llb_lambda_anc;
+    double         llb_lambda_anc;
+    bool           has_llb_lambda_par;
+    double         llb_lambda_par;
+    bool           has_llb_m_e2_raw;
+    double         llb_m_e2_raw;
+    bool           has_llb_e_cap;
+    double         llb_e_cap;
+    bool           has_llb_q_max;
+    double         llb_q_max;
+    bool           has_llb_stem_r0;
+    double         llb_stem_r0;
     bool           has_huginn;
     bool           huginn;
     bool           has_huginn_gamma_m;
@@ -339,6 +361,17 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_loxorel_eta)      cfg->loxorel_eta    = (float)o->loxorel_eta;
     if (o->has_loxorel_omega)    cfg->loxorel_omega  = (float)o->loxorel_omega;
     if (o->has_loxorel_beta)     cfg->loxorel_beta   = (float)o->loxorel_beta;
+    if (o->has_llb)              cfg->llb            = o->llb ? 1u : 0u;
+    if (o->has_llb_dt)           cfg->llb_dt         = (float)o->llb_dt;
+    if (o->has_llb_omega)        cfg->llb_omega      = (float)o->llb_omega;
+    if (o->has_llb_vtilde_max)   cfg->llb_vtilde_max = (float)o->llb_vtilde_max;
+    if (o->has_llb_gamma_h)      cfg->llb_gamma_h    = (float)o->llb_gamma_h;
+    if (o->has_llb_lambda_anc)   cfg->llb_lambda_anc = (float)o->llb_lambda_anc;
+    if (o->has_llb_lambda_par)   cfg->llb_lambda_par = (float)o->llb_lambda_par;
+    if (o->has_llb_m_e2_raw)     cfg->llb_m_e2_raw   = (float)o->llb_m_e2_raw;
+    if (o->has_llb_e_cap)        cfg->llb_e_cap      = (float)o->llb_e_cap;
+    if (o->has_llb_q_max)        cfg->llb_q_max      = (float)o->llb_q_max;
+    if (o->has_llb_stem_r0)      cfg->llb_stem_r0    = (float)o->llb_stem_r0;
     if (o->has_huginn)           cfg->huginn         = o->huginn ? 1u : 0u;
     if (o->has_huginn_gamma_m)   cfg->huginn_gamma_m = (float)o->huginn_gamma_m;
     if (o->has_huginn_gamma_a)   cfg->huginn_gamma_a = (float)o->huginn_gamma_a;
@@ -5847,6 +5880,60 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--loxorel-beta") == 0 && i + 1 < argc) {
             pretrain_ov.loxorel_beta = atof(argv[++i]);
             pretrain_ov.has_loxorel_beta = true;
+        }
+        else if (strcmp(argv[i], "--llb") == 0) {
+            pretrain_ov.llb = true;
+            pretrain_ov.has_llb = true;
+        }
+        else if (strcmp(argv[i], "--llb-dt") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_dt = atof(argv[++i]);
+            if (pretrain_ov.llb_dt <= 0.0) pretrain_ov.llb_dt = 1.0;
+            pretrain_ov.has_llb_dt = true;
+        }
+        else if (strcmp(argv[i], "--llb-omega") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_omega = atof(argv[++i]);
+            pretrain_ov.has_llb_omega = true;
+        }
+        else if (strcmp(argv[i], "--llb-vtilde-max") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_vtilde_max = atof(argv[++i]);
+            if (pretrain_ov.llb_vtilde_max <= 0.0) pretrain_ov.llb_vtilde_max = 0.40;
+            if (pretrain_ov.llb_vtilde_max >= 1.0) pretrain_ov.llb_vtilde_max = 0.99;
+            pretrain_ov.has_llb_vtilde_max = true;
+        }
+        else if (strcmp(argv[i], "--llb-gamma-h") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_gamma_h = atof(argv[++i]);
+            if (pretrain_ov.llb_gamma_h <= 0.0) pretrain_ov.llb_gamma_h = 1.0;
+            pretrain_ov.has_llb_gamma_h = true;
+        }
+        else if (strcmp(argv[i], "--llb-lambda-anc") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_lambda_anc = atof(argv[++i]);
+            if (pretrain_ov.llb_lambda_anc < 0.0) pretrain_ov.llb_lambda_anc = 0.0;
+            pretrain_ov.has_llb_lambda_anc = true;
+        }
+        else if (strcmp(argv[i], "--llb-lambda-par") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_lambda_par = atof(argv[++i]);
+            if (pretrain_ov.llb_lambda_par <= 0.0) pretrain_ov.llb_lambda_par = 0.15;
+            pretrain_ov.has_llb_lambda_par = true;
+        }
+        else if (strcmp(argv[i], "--llb-m-e2-raw") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_m_e2_raw = atof(argv[++i]);
+            pretrain_ov.has_llb_m_e2_raw = true;
+        }
+        else if (strcmp(argv[i], "--llb-e-cap") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_e_cap = atof(argv[++i]);
+            if (pretrain_ov.llb_e_cap <= 0.0) pretrain_ov.llb_e_cap = 4.0;
+            pretrain_ov.has_llb_e_cap = true;
+        }
+        else if (strcmp(argv[i], "--llb-q-max") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_q_max = atof(argv[++i]);
+            if (pretrain_ov.llb_q_max <= 0.0) pretrain_ov.llb_q_max = 0.90;
+            if (pretrain_ov.llb_q_max >= 1.0) pretrain_ov.llb_q_max = 0.99;
+            pretrain_ov.has_llb_q_max = true;
+        }
+        else if (strcmp(argv[i], "--llb-stem-r0") == 0 && i + 1 < argc) {
+            pretrain_ov.llb_stem_r0 = atof(argv[++i]);
+            if (pretrain_ov.llb_stem_r0 <= 0.0) pretrain_ov.llb_stem_r0 = 0.75;
+            pretrain_ov.has_llb_stem_r0 = true;
         }
         else if (strcmp(argv[i], "--huginn") == 0) {
             pretrain_ov.huginn = true;
