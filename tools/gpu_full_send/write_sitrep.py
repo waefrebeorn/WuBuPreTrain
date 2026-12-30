@@ -114,7 +114,7 @@ def build_bootstrap_result(
         size = os.path.getsize(save)
     except OSError:
         size = 0
-    return {
+    payload = {
         "schema": SCHEMA_BOOTSTRAP_RESULT,
         "checkpoint": str(save),
         "checkpoint_bytes": size,
@@ -132,6 +132,9 @@ def build_bootstrap_result(
         "gpu_utilization": sitrep.get("gpu_utilization", 0.0),
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if int(train_rc) != 0:
+        payload["failure_reason"] = f"bootstrap_exit_{int(train_rc)}"
+    return payload
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

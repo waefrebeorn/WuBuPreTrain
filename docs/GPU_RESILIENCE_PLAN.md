@@ -190,12 +190,33 @@ wiring does not claim it yet.
 - **Atomicity**: no `CURRENT.json` pointer is advanced until the new generation and all checksums verify; the last `keep_generations` good generations are retained.
 - **Timeless naming**: no version suffixes in files, functions, or identifiers; all constants are config-driven.
 
+## Live cluster failure recovery
+
+The first live run lost both sessions with no logs and an empty checkpoint store.
+`ClusterSupervisor` now downloads and persists remote bootstrap/trainer logs and the
+failure reason to `<state>/cluster/logs/` **before** releasing a failed session, and
+records `failure_reason`, `log_path`, `log_tail` and `consecutive_failures` in
+`outcomes.jsonl`. Host-sleep provider probe exceptions are treated as transient
+`probe_error` no-ops so the durable session handle is re-adopted on wake-up instead
+of aborted as `missing`. A new seed checkpoint is committed into an empty store
+(generation 1) so relaunches and merges always resume from it. Three consecutive
+session/launch failures write `<state>/cluster/HOLD` and stop all relaunches.
+Kaggle kernels, Colab bootstrap and `remote_bootstrap.sh` now always write
+`bootstrap_result.json` (including `failure_reason`) and a `bootstrap.log`.
+`KaggleBackend.status` normalizes Kaggle CLI 2.2's `KernelWorkerStatus.*` enum
+so a queued/running kernel is not misread as `failed` and deleted, and relaunch
+backoff now uses a per-provider retry deadline so it actually elapses instead
+of blocking every future tick.
+Regression coverage: `python3 -m unittest tests.test_gpu_cluster_remote_recovery -v`
+(6 tests).
+
 ## Verification
 
 ```bash
 python3 -m unittest tests.test_gpu_resilience -v          # 37 tests, deterministic FakeClock
 python3 -m unittest tests.test_gpu_cluster_tick_chaos -v  # 13 chaos/tick tests (Gate DC)
 python3 -m unittest tests.test_gpu_cluster_tick_flags -v  # 18 seed/export/session/LR-horizon/scale/fail-closed tests
+python3 -m unittest tests.test_gpu_cluster_remote_recovery -v  # live-run recovery regressions
 python3 tools/gpu_cluster/coordinator.py tick --state-dir DIR   # dry-run reconcile
 make -j2 wubu-fast                                        # required build check
 ./scripts/check_all_headers.sh                            # header isolation gate

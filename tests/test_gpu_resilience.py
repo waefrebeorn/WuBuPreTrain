@@ -468,6 +468,17 @@ class RelaunchTests(unittest.TestCase):
         recovered = self.manager.plan_relaunch(["kaggle_dual_t4"], now=102.0)
         self.assertEqual(recovered.target, "kaggle_dual_t4")
 
+    def test_backoff_elapses_before_relaunch(self) -> None:
+        self.manager.on_provider_failure("kaggle_dual_t4", now=0.0)
+        waiting = self.manager.plan_relaunch(["kaggle_dual_t4"], now=1.0)
+        self.assertEqual(waiting.reason, "backoff")
+        self.assertGreater(waiting.delay_sec, 0.0)
+        ready = self.manager.plan_relaunch(
+            ["kaggle_dual_t4"], now=1.0 + waiting.delay_sec
+        )
+        self.assertEqual(ready.reason, "relaunch_provider")
+        self.assertEqual(ready.delay_sec, 0.0)
+
     def test_cpu_fallback_then_handback(self) -> None:
         # No CPU fallback active yet: no handback request.
         self.assertIsNone(self.manager.plan_handback(["kaggle_dual_t4", "colab_t4"]))

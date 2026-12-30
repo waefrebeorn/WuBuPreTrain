@@ -176,6 +176,7 @@ class RelaunchManager:
             for provider in self.gpu_providers
         }
         self.attempts: dict[str, int] = {provider: 0 for provider in self.gpu_providers}
+        self.retry_at: dict[str, float] = {}
         self.on_cpu_fallback = False
 
     def breaker(self, provider: str) -> CircuitBreaker:
@@ -186,11 +187,13 @@ class RelaunchManager:
     def on_provider_failure(
         self, provider: str, now: float | None = None
     ) -> LaunchDecision:
+        when = self.clock.now() if now is None else float(now)
         breaker = self.breaker(provider)
-        breaker.record_failure(now=now)
+        breaker.record_failure(now=when)
         self.attempts[provider] = self.attempts.get(provider, 0) + 1
         delay = self.backoff.delay(self.attempts[provider], self.rng)
-        reason = "retry_provider" if breaker.allows(now) else "breaker_open"
+        self.retry_at[provider] = when + delay
+        reason = "retry_provider" if breaker.allows(when) else "breaker_open"
         return LaunchDecision(
             target=provider,
             provider=provider,
@@ -202,6 +205,13 @@ class RelaunchManager:
     def on_provider_success(self, provider: str, now: float | None = None) -> None:
         self.breaker(provider).record_success(now=now)
         self.attempts[provider] = 0
+        self.retry_at.pop(provider, None)
+
+    def _remaining_backoff(self, provider: str, when: float) -> float:
+        retry_at = self.retry_at.get(provider)
+        if retry_at is None:
+            return 0.0
+        return max(0.0, float(retry_at) - when)
 
     def plan_relaunch(
         self,
@@ -211,14 +221,24 @@ class RelaunchManager:
         when = self.clock.now() if now is None else float(now)
         available = set(available_providers)
         for provider in self.gpu_providers:
-            breaker = self.breaker(provider)
-            if provider in available and breaker.try_acquire_probe(when):
-                attempt = self.attempts.get(provider, 0)
-                delay = 0.0 if attempt == 0 else self.backoff.delay(attempt, self.rng)
+            if provider not in available:
+                continue
+            delay = self._remaining_backoff(provider, when)
+            if delay > 0.0:
                 return LaunchDecision(
                     target=provider,
                     provider=provider,
                     delay_sec=delay,
+                    attempt=self.attempts.get(provider, 0),
+                    reason="backoff",
+                )
+            breaker = self.breaker(provider)
+            if breaker.try_acquire_probe(when):
+                attempt = self.attempts.get(provider, 0)
+                return LaunchDecision(
+                    target=provider,
+                    provider=provider,
+                    delay_sec=0.0,
                     attempt=attempt,
                     reason="relaunch_provider",
                 )
