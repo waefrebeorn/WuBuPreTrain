@@ -137,6 +137,11 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, include/wubu_continual_train.h, include/wubu_model.h)
 - Follow up Hermes: stack-winners (editing src/wubu_space.c)
 
+## needs-gpu
+- swarm-l242 block-probe matched-token A/B (code commit `53fd9ec`, RTX 5050): probe-on vs probe-off, seeds 42/43/44, 1024 steps x batch 16 x ctx 128 = 2,097,152 tokens/seed, held-out `data/wubu_val.txt` + `data/val_fineweb_edu.txt`, full `scripts/wubu_efficiency_pareto.py` ledger. Probe-on command:
+  `for s in 42 43 44; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --d-model 128 --n-layers 4 --n-heads 16 --ff 256 --vocab-size 256 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 --block-probe --block-probe-steps 1000 --save /tmp/bp-on-s$s.wubu; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --d-model 128 --n-layers 4 --n-heads 16 --ff 256 --vocab-size 256 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 --save /tmp/bp-off-s$s.wubu; done`
+  Evaluate both arms per domain (`--val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt`) and record tok/s, params, resident bytes, energy/token, latency/token. Win threshold: all 7 probes pass, CPU/GPU max diff <= 1e-5, mean paired per-domain BPC delta within +/-0.005 (no domain worse than +0.005), tok/s within 1%. Current CPU measurement: `--block-probe` fails closed on `ball` (max c*||x||^2 = 2.3326 tiny 4L/d16, 10.1554 tiny preset 4L) and `dropout0`; see `docs/BLOCK_PROBE_GATE.md`.
+
 ## Recent results
 - swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
 - swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
