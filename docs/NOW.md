@@ -96,6 +96,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] hermes-8218218916-fix: after serial benches; rerunning full gate verification
 - Hermes status (issue #2, informational): [done] hive-gpu-throughput: hive node rerun green: CUDA 400 steps 819200 tokens 121154.22 tok/s 6.76s loss0.834483 val BPC1.2039 device_bytes100304704; published improved true
 - Hermes status (issue #2, informational): [done] hive-quality: published peers/hermes wubu.wubu sha d03fc793 step50400 tokens103219200 union BPC2.4129 domains grokbot_val_fineweb_edu3.1481 grokbot_wubu_val3.3077 hermes_wubu_val2.356 local_wubu_val1.7192
+- Hermes status (issue #2, informational): [blocked] nest-bench-stage4: pre-Lorentz artifacts and Grok donor fail strict resume opt digest 1201224 vs Lorentz n_params; rerun waits compatible donor
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -103,25 +104,25 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.9044; fineweb 2.2817
+- training on 79f925d; val BPC 1.9109; fineweb 2.3107
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Nested K-ball Poincare SSM with gated radii
 - Mixture-of-curvature experts with token routing
-- HF Parquet data atlas: search, organize, and route training data by goal (editing config/data_paths.json, data/atlas/atlas.json, docs/DATA_ATLAS.md, research/math_cards_data.json, scripts/build_data_atlas.py)
-- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing Makefile, scripts/check_all_headers.sh)
-- Universal streaming ingest: any format, any modality, into one manifold (editing research/hf_parquet_mega_2000.json, scripts/hf_omni_catalog.py, scripts/stream_omni_parquet.py)
-- Fold swarm-l194-math-nest-transition-core into main (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
+- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing Makefile, README.md, scripts/check_all_headers.sh)
+- Universal streaming ingest: any format, any modality, into one manifold (editing Makefile, research/hf_parquet_mega_2000.json, scripts/check_all_headers.sh, scripts/hf_omni_catalog.py, scripts/stream_omni_parquet.py)
+- Fold swarm-l194-math-nest-transition-core into main
+- Keep the live checkpoint loadable on every main commit
 
 ## Recent results
-- swarm_l186_math_deep_math: GOAL G1 | OUTCOME neutral | METRIC math_functions_inventoried 0 -> 510 (worker-reported)
 - swarm_l187_math_deep_nn: GOAL G1 | OUTCOME neutral | METRIC inventory_files 0 -> 102 (worker-reported)
 - swarm_l188_math_deep_signal: GOAL G1 | OUTCOME win | METRIC signal_math_function_inventory 0 -> 75 (worker-reported)
 - swarm_l190_math_deep_tests: GOAL G1 | OUTCOME neutral | METRIC math_test_files_inventoried 0 -> 191 (worker-reported)
 - swarm_l189_math_deep_core: GOAL G1 | OUTCOME neutral | METRIC core_math_cards 0 -> 14 (worker-reported)
 - swarm_l191_cuda_grad_parity: GOAL G3 | OUTCOME infra | METRIC live-checkpoint step0 gnorm_rel 1.25e-2 -> unmeasured (fix landed; blocked: no nvcc/GPU on this host) (worker-reported)
 - swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
+- swarm_l200_data_atlas: GOAL G1 | OUTCOME infra | METRIC atlas_media_streaming_datasets 0 -> 3 (worker-reported)
 - swarm_l192_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC mean_paired_bpc_delta 0.0000 -> -0.0003 (worker-reported)
 - swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
 - swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
