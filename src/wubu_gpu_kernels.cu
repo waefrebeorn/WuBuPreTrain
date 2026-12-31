@@ -6929,12 +6929,6 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         allocs[n_alloc++] = tr->d_tr_pre;
         tr->device_bytes += tr->L * SD * sizeof(float);
     }
-    if (tr->nest_transition && tr->lo_nest_rot != SIZE_MAX) {
-        if (cudaMalloc((void **)&tr->d_nest_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
-            goto fail;
-        allocs[n_alloc++] = tr->d_nest_pre;
-        tr->device_bytes += tr->L * SD * sizeof(float);
-    }
     if (tr->ssm_on) {
         if (cudaMalloc((void **)&tr->d_ssm_hstate, tr->L * SD * sizeof(float)) != cudaSuccess)
             goto fail;
