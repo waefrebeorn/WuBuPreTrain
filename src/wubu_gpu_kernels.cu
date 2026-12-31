@@ -4790,22 +4790,16 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_ln_f, tr->D,
                             clip_scale, beta1, beta2, inv_bc2, step_lr,
                             eps, 1.0, 0) != 0) return -1;
-<<<<<<< Updated upstream
-    if (tr->riem_embed_adam) {
+    if (!tr->geo_on && tr->riem_embed_adam) {
         if (wubu_cuda_riem_adamw_rows(tr, active_grad, tr->off_lm_w,
                                       tr->V, tr->D, tr->riem_c, lr,
                                       beta1, beta2, inv_bc1, inv_bc2, eps,
                                       ac.weight_decay, clip_scale) != 0)
             return -1;
-    } else if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_w,
+    } else if (!tr->geo_on &&
+               wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_w,
                                    tr->off_lm_b - tr->off_lm_w, clip_scale, beta1,
                                    beta2, inv_bc2, step_lr, eps, wd_mul, do_wd) != 0)
-=======
-    if (!tr->geo_on &&
-        wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_w,
-                            tr->off_lm_b - tr->off_lm_w, clip_scale, beta1,
-                            beta2, inv_bc2, step_lr, eps, wd_mul, do_wd) != 0)
->>>>>>> Stashed changes
         return -1;
     if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_b,
                             tr->n_params - tr->off_lm_b, clip_scale, beta1,

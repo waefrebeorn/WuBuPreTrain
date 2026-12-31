@@ -7880,13 +7880,9 @@ int main(int argc, char **argv)
             if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || delta_mem || has_delta_rank || has_delta_beta ||
                 per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
-<<<<<<< Updated upstream
-                has_ff || fast_silu || has_ffn_topk || w4_product_head_split || any_wave3_override(&w3)) {
-=======
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
-                has_ff || fast_silu || has_ffn_topk || any_wave3_override(&w3)) {
->>>>>>> Stashed changes
+                has_ff || fast_silu || has_ffn_topk || w4_product_head_split || any_wave3_override(&w3)) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_depth) {
