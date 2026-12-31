@@ -1084,9 +1084,9 @@ static __device__ void wubu_t_nest_quat_rot(const float *raw, const float *x,
 __global__ void wubu_t_nest_fwd_kernel(const float *x, float *y, const float *raw,
                                        size_t rows, size_t D, int identity)
 {
-    extern __shared__ double smem[];
-    double *state = smem;
-    double *sred = smem + 3 * (D ? D : 1);
+    extern __shared__ double smem_nest[];
+    double *state = smem_nest;
+    double *sred = smem_nest + 3 * (D ? D : 1);
     const size_t r = blockIdx.x;
     if (r >= rows) return;
     const float *xp = x + r * D;
@@ -1122,11 +1122,11 @@ __global__ void wubu_t_nest_bwd_kernel(const float *x, float *dy,
                                        const float *raw, float *grad_raw,
                                        size_t rows, size_t D, int identity)
 {
-    extern __shared__ double smem[];
-    double *state = smem;
-    double *grad = smem + D;
-    double *tmp = smem + 2 * D;
-    double *sred = smem + 3 * (D ? D : 1);
+    extern __shared__ double smem_nest[];
+    double *state = smem_nest;
+    double *grad = smem_nest + D;
+    double *tmp = smem_nest + 2 * D;
+    double *sred = smem_nest + 3 * (D ? D : 1);
     const size_t r = blockIdx.x;
     if (r >= rows) return;
     const float *xp = x + r * D;
@@ -6938,6 +6938,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
             goto fail;
         allocs[n_alloc++] = tr->d_ssm_dy;
         tr->device_bytes += (tr->L * SD + tr->L * S + SD) * sizeof(float);
+    }
     if (tr->nest_transition && tr->lo_nest_rot != SIZE_MAX) {
         if (cudaMalloc((void **)&tr->d_nest_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
             goto fail;
