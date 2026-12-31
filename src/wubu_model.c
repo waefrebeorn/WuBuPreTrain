@@ -3570,7 +3570,7 @@ int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step)
     WuBuGeoAuditCfg ac;
     wubu_geo_audit_cfg_default(&ac);
     ac.enabled = 1;
-    if (m->cfg.geo_audit_every > 0u) ac.every = m->cfg.geo_audit_every;
+    ac.every = m->cfg.geo_audit_every;
     if (m->cfg.geo_audit_tol > 0.0f) ac.tol = (double)m->cfg.geo_audit_tol;
     double c = (m->cfg.n_layers > 0u) ? wubu_layer_curvature(m, 0u) : 1.0;
     if (!(c > 0.0) || !isfinite(c)) c = ac.curvature;
@@ -11724,8 +11724,8 @@ int wubu_train(WuBuModel *m,
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
-        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
-            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+        if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
+                               (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
                 geo_audit_failed = true;
                 break;
@@ -12336,8 +12336,8 @@ int wubu_train_stream(WuBuModel *m,
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
-        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
-            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+        if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
+                               (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
                 geo_audit_failed = true;
                 break;
