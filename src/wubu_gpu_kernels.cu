@@ -1771,7 +1771,10 @@ __global__ void wubu_t_alpha_grad_kernel(const double *d_ch, const float *alpha_
 }
 
 /* Exact gradient of the golden-ratio nested-shell spread/floor objective with
- * respect to each scalar per-shell curvature alpha_l (CPU parity). */
+ * respect to each scalar per-shell curvature alpha_l.  Mirrors the CPU path
+ * (wubu_shell_curvature_objective + alpha_c chain rule) for every config the
+ * CUDA trainer accepts: the trainer rejects curv_delta_res != 0, so the
+ * effective alpha is the raw per-layer parameter and no suffix-sum applies. */
 static __device__ __forceinline__ double wubu_t_shell_curv_from_alpha(
     double alpha, double c_min_base, double c_min_ratio, unsigned int layer)
 {

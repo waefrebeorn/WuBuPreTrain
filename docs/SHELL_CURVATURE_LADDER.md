@@ -37,21 +37,31 @@ Exact gradients: `wubu_shell_curvature_objective()` (public in
 `include/wubu_model.h`) returns the objective and its exact gradient w.r.t. the
 scalar curvatures `c_l`; the CPU trainer multiplies by
 `d c_l / d alpha_l = sigmoid(alpha_l)` and accumulates it into
-`grad[lo_alpha_c]` (with the suffix-sum chain rule for `curv_delta_res`).
+`grad[lo_alpha_c]` inside `apply_optimizer_update` (after the backward pass,
+before clipping, with the suffix-sum chain rule for `curv_delta_res`).
 `src/wubu_gpu_kernels.cu` adds `wubu_t_shell_curv_grad_kernel` with the same
 formula and wires it into the device training step before gradient clipping.
+The CUDA trainer's supported-config gate rejects `curv_delta_res != 0`, so CPU
+and CUDA parity holds for `curv_delta_res == 0` (the only value the CUDA path
+accepts); the CUDA kernel does not mirror the CPU suffix-sum.
 
 ## Numerical contract (own tests)
 
-`make test_wubu_shell_curvature` (16 checks, all pass):
+`make test_wubu_shell_curvature` (62 checks, all pass):
 
 - init ladder `2*c_min_base*phi^l` matches the golden factor (error `0.0`),
   stays above the layer curvature floor, and `shell_scale=1.0` reproduces the
   legacy `2*floor_l` ladder;
 - objective gradient vs central finite differences:
   `grad_c` error `< 1e-5`, alpha chain-rule error `< 1e-5`;
-- live model wiring: `wubu_seq_forward_backward` adds exactly the objective
-  gradient to every `alpha_c` (`< 1e-5`), `max_bn2 < 0.95`;
+- live model wiring: `wubu_adapt_online` (the live trainer path through
+  `apply_optimizer_update`) drives the per-shell curvatures toward the schedule
+  target; the objective evaluated on the trained arm's curvatures is strictly
+  lower than on an identical control with `shell_spread_lambda = 0` after 20
+  steps from the same perturbed start (`< 0.95x`), and `max_bn2 < 0.95`. The
+  check fails if the objective injection block is removed;
+- config fingerprint: `shell_spread_lambda`, `shell_schedule_warmup` and
+  `shell_schedule_decay` change the fingerprint even when `shell_scale = 1.0`;
 - checkpoint round-trip preserves `shell_scale`, `shell_spread_lambda`,
   `shell_schedule_warmup` and `shell_schedule_decay`.
 
@@ -66,6 +76,15 @@ Arm flags: `--shell-scale PHI --shell-spread-lambda 1.0`. Held-out sets:
 `data/wubu_val.txt` and the fixed FineWeb slice `data/val_fineweb_edu.txt`.
 Harness: `scripts/wubu_shell_curvature_ab.py` (report:
 `/tmp/wubu_shell_curvature_ab/report.json`).
+
+The harness now defaults to the 2x2 isolation protocol (`--arms
+baseline,init_only,obj_only,full`): `init_only` is `--shell-scale PHI` with
+the objective off, `obj_only` is `--shell-spread-lambda 1.0` with
+`--shell-scale 1.0`, and `full` enables both. It fails closed when `full` wins
+while neither isolated component does. With the default `c_min_ratio = phi`,
+`init_only` coincides with the baseline floor ladder (same init, same forward),
+so the table below measures the regulariser; pass a non-phi `--c-min-ratio` to
+make the init arm active.
 
 | Arm | Seed | tokens | wubu_val BPC | fineweb BPC | max_bn2 | eff_rank | tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -121,10 +140,13 @@ The arm therefore stays **off by default**.
 
 - This container has no CUDA device or nvcc, so the GPU A/B (seeds 42/43/44,
   >= 2,000,000 tokens) is still **pending on the RTX 5050 cluster**. The CUDA
-  kernel was written for exact CPU parity and checked by inspection only.
+  kernel was written for CPU parity and checked by inspection only; parity is
+  exact for `curv_delta_res == 0`, which is the only value the CUDA trainer
+  accepts (its supported-config gate rejects `curv_delta_res != 0`).
 - With `c_min_ratio = phi` the golden init coincides with the current floor
   ladder, so the matched control differs only by the spread/floor objective;
-  the effect measured here is the regulariser alone.
+  the effect measured here is the regulariser alone. The 2x2 harness above
+  separates the two components when a non-phi `--c-min-ratio` is used.
 - `wubu_nested_scale`'s Möbius scalar contraction operates on points; the
   curvature ladder here uses the same golden factor `shell_scale^l` on the
   per-shell curvature, reusing its shell semantics rather than calling the
