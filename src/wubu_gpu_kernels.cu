@@ -3552,8 +3552,8 @@ __device__ __forceinline__ void wubu_cr_route(const float *__restrict__ r,
 }
 
 __global__ void wubu_t_curv_router_fwd_kernel(
-    const float *__restrict__ x, const float *__restrict__ r,
-    const float *__restrict__ params, float *__restrict__ out,
+    const float *x, const float *__restrict__ r,
+    const float *__restrict__ params, float *out, /* out may alias x */
     double *__restrict__ bal, size_t rows, size_t D, size_t H, size_t DH,
     int topk, float curv_max, float curv_lo)
 {
@@ -3604,8 +3604,8 @@ __global__ void wubu_t_curv_router_fwd_kernel(
 
 __global__ void wubu_t_curv_router_bwd_kernel(
     const float *__restrict__ x, const float *__restrict__ r,
-    const float *__restrict__ params, const float *__restrict__ dout,
-    float *__restrict__ dx, float *__restrict__ dr,
+    const float *__restrict__ params, const float *dout,
+    float *dx, float *__restrict__ dr, /* dx may alias dout */
     float *__restrict__ dparams, const double *__restrict__ bal,
     size_t rows, size_t D, size_t H, size_t DH,
     int topk, float curv_max, float curv_lo, double bal_coef)
