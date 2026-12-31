@@ -1,6 +1,6 @@
 # WuBu signal, codec, quantum-inspired and register-stacking math inventory
 
-Status: deep inventory of one slice; not a measured quality claim. Audit date: 2026-12-30.
+Status: deep inventory of one slice; not a measured quality claim. Audit date: 2026-12-31.
 Parent map: [`docs/MATH_GAP_MAP.md`](../MATH_GAP_MAP.md).
 
 ## Scope and method
@@ -18,7 +18,7 @@ CLI. Statuses use the same definitions as the parent map:
   live trainer or inference path.
 - **MISSING**: no equivalent implementation or live operation exists in this tree.
 
-Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 6, PARTIAL 15, PRESENT-UNWIRED 50, MISSING 1, contract proof 2, n/a 1.
+Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 8, PARTIAL 13, PRESENT-UNWIRED 50, MISSING 1, contract proof 2, n/a 1.
 
 Quantum material is treated as plain real/complex linear algebra. No construct in `src/quantum` carries
 a measured language-model prior; the entries below are queued because they reduce to cheap fixed
@@ -101,14 +101,14 @@ transforms or structural matrices, not because of "quantum" branding.
 | `nest_transition`: rotate, then bounded `tanh(W v + b)` | `wubu-nesting-gift/c11/src/wubu_nest.c:54-75` | `src/wubu_nest_merge.c:91-115` (Givens rotation only, no rescale/affine) | **PARTIAL** | Cross-shell map; G2. |
 | `nest_relative` (value minus boundary) | `wubu-nesting-gift/c11/src/wubu_nest.c:77-81` | none | **PRESENT-UNWIRED** | Boundary-relative coordinates. |
 | `nest_descriptor_flow`: rotate descriptor, map, append `sigma` | `wubu-nesting-gift/c11/src/wubu_nest.c:83-104` | none | **PRESENT-UNWIRED** | Spread-context descriptor conditioning. |
-| `K` nested Poincare balls (one per radius `R_k`) with per-head recurrence and softmax gating | `wubu-nesting-gift/c11/src/wubu_nested_ssm.c:46-380` | `include/wubu_ball_ssm.h:105-145` (one live ball, annealed curvature, called at `src/wubu_model.c:6802`; `K>1` nested balls and gating unwired) | **PARTIAL** | Capacity scaling: `K` curvatures at matched width. |
-| Nested SSM analytic backward (exp/log map, Mobius scalar mul) | `wubu-nesting-gift/c11/src/wubu_nested_ssm_backward.c:216-1754` | `src/wubu_ball_ssm.c:1716` (`wubu_ball_ssm_backward`; primitives at `src/wubu_space.c:928` (`wubu_mobius_add_bwd`)) | **PARTIAL** | Required for training `K > 1`. |
-| Poincare GQA: `score = -d_R(q,k)/tau`, tangent-space mix, `exp(sum w log v)` | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:196-366` | `src/wubu_ball_attn.c:1681` (`wubu_ball_attn_forward`; live call at `src/wubu_model.c:6766`) | **PARTIAL** | Curvature-aware attention; G1/G6. |
+| `K` nested Poincare balls (one per radius `R_k`) with per-head recurrence and softmax gating | `wubu-nesting-gift/c11/src/wubu_nested_ssm.c:46-380` | `include/wubu_ball_ssm.h:101-105` (`WuBuBallSsmNested`; `wubu_ball_ssm_nested_forward` at `src/wubu_ball_ssm.c:1810`; live call at `src/wubu_model.c:7049`; CLI `--nested-balls` at `src/wubu_main.c:6785`) | **WIRED** | Capacity scaling: `K` curvatures at matched width. |
+| Nested SSM analytic backward (exp/log map, Mobius scalar mul) | `wubu-nesting-gift/c11/src/wubu_nested_ssm_backward.c:216-1754` | `src/wubu_ball_ssm.c:1893` (`wubu_ball_ssm_nested_backward_full`; live call at `src/wubu_model.c:8367`; primitives at `src/wubu_space.c:928` (`wubu_mobius_add_bwd`)) | **WIRED** | Required for training `K > 1`. |
+| Poincare GQA: `score = -d_R(q,k)/tau`, tangent-space mix, `exp(sum w log v)` | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:196-366` | `src/wubu_ball_attn.c:1681` (`wubu_ball_attn_forward`; live call at `src/wubu_model.c:7001`) | **PARTIAL** | Curvature-aware attention; G1/G6. |
 | Poincare GQA analytic backward (Mobius add gradient, exp/log backward) | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:26-620` | `src/wubu_ball_attn.c:1790` (`wubu_ball_attn_backward`) | **PARTIAL** | Training path for intrinsic attention. |
-| Append-only hyperbolic KV cache | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:923-967` | `src/wubu_ball_attn.c:2971` (`wubu_ball_attn_step`; serialize at `src/wubu_ball_attn.c:3947`) | **PARTIAL** | Long-context ball attention memory. |
+| Append-only hyperbolic KV cache | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:923-967` | `src/wubu_ball_attn.c:2971` (`wubu_ball_attn_step`; serialize via `wubu_ball_attn_cache_serialize` at `src/wubu_ball_attn.c:3947`) | **PARTIAL** | Long-context ball attention memory. |
 | Normalized Walsh-Hadamard `H v` and weight-fused `H_P` (`wubu_rotate_fuse_right`, `wubu_rotate_input`) | `wubu-nesting-gift/c11/src/wubu_rotate.c:10-62` | none (`flex_hadamard_fma` at `src/wubu_flex_train.c:709` is an elementwise product, not a Walsh-Hadamard transform) | **PRESENT-UNWIRED** | O(n log n) outlier suppression before quantization; folds into adjacent weights; kernel speed + low-precision stability. |
 | Rescaled isometry `sqrt(c2) d_c2(R T x, R T y) = sqrt(c1) d_c1(x, y)` and conformal-factor invariance | `wubu-nesting-gift/lean/WuBuNestingGift.lean:202-241` | none | contract proof | Guarantees shell transport preserves geometry; test contract for wiring. |
-| n-D Mobius ball closure and group identities | `wubu-nesting-gift/lean/BallClosureND.lean:69-119` | `src/wubu_model.c:1902` (`fast_mobius_add`; live call at `src/wubu_model.c:6581`) | contract proof | Proves ball safety for any dimension. |
+| n-D Mobius ball closure and group identities | `wubu-nesting-gift/lean/BallClosureND.lean:69-119` | `src/wubu_model.c:1902` (`fast_mobius_add`; live call at `src/wubu_model.c:13265`) | contract proof | Proves ball safety for any dimension. |
 | Golden nesting chain `c_i = phi^(i-2)`, `s_i = phi^(-(i-2)/2)`, `c_i s_i^2 = 1` | `wubu-nesting-gift/lean/WuBuNestingGift.lean:40-86` | none | **PRESENT-UNWIRED** | Default curvature schedule when wiring `K` shells. |
 
 ## F. Register stacking and packed-lane arithmetic
@@ -131,9 +131,9 @@ transforms or structural matrices, not because of "quantum" branding.
 
 ## G. What actually serves G6 and kernel speed (ranked, pre-measurement)
 
-1. **Nested multi-ball SSM (`K` radii, gated) + its backward** — the `K>1` nesting-gift code has no
-   live caller (only the single live ball path exists), and it is the only construct here that changes
-   *capacity* rather than a transform. Highest expected gain/AC for G1/G6.
+1. **Nested multi-ball SSM (`K` radii, gated) + its backward** — wired behind `--nested-balls K`
+   on CPU and CUDA, but the tiny matched-token A/B is negative (+0.00007 BPC, latency regression),
+   so it remains default `K=1`; further work must beat the `K=1` control.
 2. **Walsh-Hadamard outlier rotation** — existing owner code (`wubu_rotate.c`), O(n log n), folds into
    adjacent weight matrices, and directly targets kernel speed and quantized stability.
 3. **F16 register pack + branchless conversion + group-fit contract** — mostly present; the missing
