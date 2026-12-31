@@ -87,6 +87,8 @@ typedef struct WuBuConfig {
     float    min_lr_ratio;      /* WSD min LR fraction (default 0.05f) */
     float    rope_base;         /* Geodesic RoPE base (default 10000.0f, <=0 disables) */
     float    ctx_scale;         /* Geodesic context phase scale (default 1.0f, CLI --rope-scale) */
+    uint32_t hyp_rmsnorm;       /* 1 = curvature-aware Poincare RMSNorm (default 0, CLI --hyp-rmsnorm) */
+    uint32_t hyp_rope;          /* 1 = curvature-aware Riemannian per-head RoPE (default 0, CLI --hyp-rope) */
     uint32_t mtp_steps;            /* default 1; 2..8 enables K-1 auxiliary MTP heads */
     float    mtp_weight;           /* default 0.3f */
     uint32_t patch_size;           /* default 1; 2..16 enables byte-to-patch Poincare nesting */
@@ -1193,6 +1195,18 @@ void   wubu_rmsnorm_fwd_f32(const float *x, const float *w, float *y, float *rrm
                             size_t T, size_t D);
 void   wubu_rmsnorm_bwd_f32(const float *x, const float *w, const float *rrms,
                             const float *dy, float *dx, double *dw, size_t T, size_t D);
+void   wubu_hyp_rmsnorm_fwd_f32(const float *x, const float *w, float *y,
+                                float *rrms_out, size_t T, size_t D,
+                                double c, double qmax);
+void   wubu_hyp_rmsnorm_bwd_f32(const float *x, const float *w, const float *dy,
+                                float *dx, double *dw, size_t T, size_t D,
+                                double c, double qmax, double *dc_acc);
+void   wubu_hyp_rope_fwd_f32(float *u, size_t T, size_t H, size_t DH,
+                             size_t pos_offset, float rope_base, float ctx_scale,
+                             double c, double qmax, int inverse);
+void   wubu_hyp_rope_bwd_f32(const float *u, float *du, size_t T, size_t H, size_t DH,
+                             size_t pos_offset, float rope_base, float ctx_scale,
+                             double c, double qmax);
 
 /* Wave 6B byte-patch & MTP helpers (W2500-1031, 1036, 1037, 1039, 1045, 1095, 1142) */
 double   wubu_entropy_bits_clamped(const float *probs, size_t n);
