@@ -402,6 +402,7 @@ typedef struct WuBuModel {
     size_t         lo_ssm_in_w;
     size_t         lo_ssm_in_b;
     /* Mixture-of-curvature expert router offsets (SIZE_MAX when disabled) */
+    size_t         lo_curv_router;       /* ceil((3*D+8)/D)*D dedicated curvature-router block */
     size_t         lo_moe_proto;         /* E * D expert centroids */
     size_t         lo_moe_curv;          /* E raw expert curvatures */
     /* Nested multi-ball SSM per-layer offsets (SIZE_MAX when nested_balls == 1) */

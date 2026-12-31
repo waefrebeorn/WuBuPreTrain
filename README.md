@@ -888,3 +888,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+
+- 2026-12-31: all WuBu geometric designs are ON by default in the live model config (product head split, RiemAdam readout, geodesic decode, hyp RMSNorm/RoPE, transport, curv router + curv-MoE, shell ladder, Lorentz readout, nested-ball SSM, LLB, shell router); see [docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md).
