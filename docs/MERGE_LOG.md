@@ -234,3 +234,23 @@
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l212-speech-duplex-slerm-fix.
 
 - 2026-12-31: folded into main: feat/swarm-l98-us-free-gpu, swarm-l217-math-nested-ball-curvature-ladder-fix, swarm-l229-port-185e61fd, swarm-l230-audit-M-1798710200, swarm-l211-math-nested-multiball-ssm-fix, swarm-l231-audit-N0-1798704256, swarm-l233-north-star, swarm-l238-math-deep-tests-fix, swarm-l236-math-deep-core-fix, swarm-l235-port-c9d77a1b, swarm-l241-port-46230d0c.
+
+- 2026-12-31: folded into main: swarm-l237-math-deep-signal-fix, swarm-l239-math-deep-nn-fix, swarm-l240-math-manifold-fd-metric-selfcheck, swarm-l235-port-c9d77a1b, swarm-l247-port-c9d32ec4.
+
+- 2026-12-31: folded into main: swarm-l245-gap-round-1-fix.
+
+- 2026-12-31: folded into main: swarm-l251-audit-N0-1798732388.
+
+- 2026-12-31: folded into main: swarm-l250-north-star-fix.
+
+- 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l232-audit-F1-1798704269, swarm-l246-port-9f97be8c, swarm-l252-all-designs-runtime-compose.
+
+- 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
+
+- 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.
+
+- 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
+
+- 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.

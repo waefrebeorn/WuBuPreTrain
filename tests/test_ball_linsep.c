@@ -1193,7 +1193,7 @@ static void test_hermetic_real_embeddings(void)
 {
     printf("[Test 6] hermetic real-embedding pipeline (no external files)\n");
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
-    CHECK(cfg.shell_router == 0u, "shell router off by default in preset");
+    CHECK(cfg.shell_router == 1u, "shell router on by default in preset");
     WuBuModel m;
     memset(&m, 0, sizeof(m));
     int init_rc = wubu_init(&m, &cfg, 0x517E5EEDULL);
