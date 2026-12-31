@@ -12658,7 +12658,8 @@ typedef struct {
     /* G7 long-output controls: bounded trailing-token ring (config sized) plus
      * a direct-mapped n-gram hash set. Both stay O(config) in memory. */
     uint8_t *hist;          /* [hist_cap] trailing emitted tokens */
-    uint32_t hist_cap;      /* cfg.output_repeat_window (0 = disabled) */
+    uint32_t hist_cap;      /* ring capacity: covers the penalty window and any n-gram ban */
+    uint32_t repeat_window; /* effective ring window for repeat/frequency penalties */
     uint32_t hist_len;      /* valid entries, <= hist_cap */
     uint32_t hist_head;     /* next write slot */
     uint64_t *ngram_set;    /* [ngram_slots] emitted n-gram hashes */
@@ -12692,7 +12693,21 @@ static int wubu_decode_guards_init(WuBuDecodeMachine *dm)
 {
     if (!dm || !dm->m) return -1;
     const WuBuConfig *cfg = &dm->m->cfg;
-    dm->hist_cap = cfg->output_repeat_window;
+    const bool has_rep = isfinite(cfg->output_repeat_penalty) &&
+                         cfg->output_repeat_penalty > 1.0f;
+    const bool has_freq = isfinite(cfg->output_frequency_penalty) &&
+                          cfg->output_frequency_penalty != 0.0f;
+    uint32_t win = cfg->output_repeat_window;
+    if (win == 0u && (has_rep || has_freq)) {
+        /* A penalty requested without an explicit ring derives its window from
+         * the model config instead of silently doing nothing. */
+        win = cfg->attn_window ? cfg->attn_window
+                               : (cfg->ctx_len ? cfg->ctx_len : 1u);
+    }
+    dm->repeat_window = win;
+    const uint32_t ngram_need = (cfg->output_ngram_ban >= 2u)
+                              ? (cfg->output_ngram_ban - 1u) : 0u;
+    dm->hist_cap = (win > ngram_need) ? win : ngram_need;
     if (dm->hist_cap == 0u) return 0;
     dm->hist = (uint8_t *)calloc(dm->hist_cap, sizeof(uint8_t));
     if (!dm->hist) return -1;
@@ -12704,6 +12719,7 @@ static int wubu_decode_guards_init(WuBuDecodeMachine *dm)
             free(dm->hist);
             dm->hist = NULL;
             dm->hist_cap = 0u;
+            dm->repeat_window = 0u;
             return -1;
         }
     }
@@ -12718,6 +12734,7 @@ static void wubu_decode_guards_free(WuBuDecodeMachine *dm)
     dm->hist = NULL;
     dm->ngram_set = NULL;
     dm->hist_cap = 0u;
+    dm->repeat_window = 0u;
     dm->hist_len = 0u;
     dm->hist_head = 0u;
     dm->ngram_len = 0u;
@@ -12752,8 +12769,10 @@ static void wubu_decode_apply_guards(WuBuDecodeMachine *dm, float *scaled, size_
     if (use_rep || use_freq) {
         uint32_t counts[WUBU_MODEL_MAX_VOCAB];
         memset(counts, 0, (size_t)n * sizeof(uint32_t));
-        const uint32_t base = (dm->hist_head + dm->hist_cap - dm->hist_len) % dm->hist_cap;
-        for (uint32_t i = 0u; i < dm->hist_len; i++) {
+        const uint32_t win = dm->repeat_window ? dm->repeat_window : dm->hist_cap;
+        const uint32_t scan = (dm->hist_len < win) ? dm->hist_len : win;
+        const uint32_t base = (dm->hist_head + dm->hist_cap - scan) % dm->hist_cap;
+        for (uint32_t i = 0u; i < scan; i++) {
             const uint8_t tok = dm->hist[(base + i) % dm->hist_cap];
             if ((uint32_t)tok < n) counts[tok]++;
         }
@@ -15580,6 +15599,8 @@ int wubu_generate_stream_ex(const WuBuModel *m,
         out_guard->max_hidden_norm = dm.max_hidden_norm;
         out_guard->mean_hidden_norm = dm.drift_samples > 0u
             ? (dm.sum_hidden_norm / (double)dm.drift_samples) : 0.0;
+        out_guard->hist_cap = dm.hist_cap;
+        out_guard->repeat_window = dm.repeat_window;
         for (uint32_t s = 0u; s < 4u; s++) out_guard->segment_tok_per_s[s] = seg_tps[s];
     }
     wubu_decode_end(&dm);

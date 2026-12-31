@@ -712,7 +712,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - G7 usable-model design: [`docs/USABLE_MODEL_DESIGN.md`](docs/USABLE_MODEL_DESIGN.md), machine-readable targets in [`config/usable_targets.json`](config/usable_targets.json), and `make eval-usable-scorecard` (`scripts/wubu_usable_scorecard.py`) reporting fail-closed real-path current vs target with pass/fail/unmeasured.
 
-- G7 long-output: incremental decode guards (`--repeat-window/--repeat-penalty/--frequency-penalty/--ngram-ban/--drift-clip/--drift-interval`) wired into `wubu_generate_stream`, real 262K-token measurement via `scripts/wubu_long_output_eval.py`, and structural 256K gate FC (`docs/USABLE_MODEL_DESIGN.md` §2.1).
+- G7 long-output: incremental decode guards (`--repeat-window/--repeat-penalty/--frequency-penalty/--ngram-ban/--drift-clip/--drift-interval`) wired into `wubu_generate_stream` even without `--repeat-window`, token-matched 262K guard-vs-control measurement via `scripts/wubu_long_output_eval.py`, pre-guard byte parity verified in gate FC, and structural 256K checks (`docs/USABLE_MODEL_DESIGN.md` §2.1).
 
 - 2026-12-30: folded into main: swarm-l158-audit-AC-1798630993.
 
