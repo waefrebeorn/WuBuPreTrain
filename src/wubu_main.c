@@ -5619,6 +5619,10 @@ int main(int argc, char **argv)
     double curv_max           = 0.0;
     double spike_rollback_mult = 0.0;
     double max_bn2_guard      = 0.0;
+    bool   conformal_lr       = true;
+    double conformal_lr_exp   = 1.0;
+    bool   clip_boundary_invariant = true;
+    double max_tangent_norm   = 2.0;
     bool   eval_carry         = false;
     size_t eval_carry_tokens  = 0u;
     const char *ctx_schedule_cli = NULL;
@@ -6987,6 +6991,28 @@ int main(int argc, char **argv)
             w3.conf_readout_exp = (float)atof(argv[++i]); w3.has_conf_readout_exp = 1;
         }
         else if (strcmp(argv[i], "--curv-delta-res") == 0)        w3.has_curv_delta_res = 1;
+        else if (strcmp(argv[i], "--conformal-lr") == 0)          conformal_lr = true;
+        else if (strcmp(argv[i], "--no-conformal-lr") == 0)       conformal_lr = false;
+        else if (strcmp(argv[i], "--conformal-lr-exp") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (!isfinite(v) || v < 0.0) {
+                fprintf(stderr, "ERROR: --conformal-lr-exp must be finite and >= 0\n");
+                return 2;
+            }
+            conformal_lr_exp = v;
+        }
+        else if (strcmp(argv[i], "--clip-boundary-invariant") == 0)
+            clip_boundary_invariant = true;
+        else if (strcmp(argv[i], "--no-clip-boundary-invariant") == 0)
+            clip_boundary_invariant = false;
+        else if (strcmp(argv[i], "--max-tangent-norm") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (!isfinite(v) || v < 0.0) {
+                fprintf(stderr, "ERROR: --max-tangent-norm must be finite and >= 0\n");
+                return 2;
+            }
+            max_tangent_norm = v;
+        }
         else if (strcmp(argv[i], "--gyro-norm-clip") == 0 && i + 1 < argc) {
             w3.gyro_norm_clip = (float)atof(argv[++i]); w3.has_gyro_norm_clip = 1;
         }
@@ -8651,6 +8677,10 @@ int main(int argc, char **argv)
         tc.curv_max            = curv_max;
         tc.spike_rollback_mult = spike_rollback_mult;
         tc.max_bn2_guard       = max_bn2_guard;
+        tc.conformal_lr        = conformal_lr;
+        tc.conformal_lr_exp    = conformal_lr_exp;
+        tc.clip_boundary_invariant = clip_boundary_invariant;
+        tc.max_tangent_norm    = max_tangent_norm;
         tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
         tc.ctx_schedule   = ctx_schedule_cli;

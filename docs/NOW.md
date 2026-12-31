@@ -151,3 +151,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
 - swarm_l247_port_c9d32ec4: GOAL G5 | OUTCOME win | METRIC merge_build_exit 1 -> 0 (worker-reported)
 - swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
+- swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC paired_heldout_bpc_delta 0.0000 -> +0.0132 (worker-reported)
+- swarm_l211_math_nested_multiball_ssm_fix: GOAL G1 | OUTCOME infra | METRIC nested_regression_gates_passing 0 -> 1 (worker-reported)
+- swarm_l217_math_nested_ball_curvature_ladder_fix: GOAL G1 | OUTCOME neutral | METRIC matched_shell_bpc_delta -0.0003 -> -0.0003 (worker-reported)
+- swarm_l228_audit_R_1798718939: GOAL G5 | OUTCOME neutral | METRIC gate_R_failed_tests 3 -> 0 (worker-reported)
+- swarm_l229_port_185e61fd: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
+- swarm_l230_audit_M_1798710200: GOAL G5 | OUTCOME win | METRIC Gate_M isolated pass 0 -> 1 (worker-reported)
+- swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
+- swarm_l218_math_nest_transition_core_fix: GOAL G1 | OUTCOME neutral | METRIC nest_rot_in_TEST_SUITES 0 -> 1 (worker-reported)
+- swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC gate_FE_scheduled 0 -> 1 (worker-reported)
+- swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
+
+## needs-gpu
+
+- swarm-l243-math-conformal-lr-boundary-clip (base 1f8e48e, run on RTX 5050 / Hermes): 3-seed matched-token A/B (seeds 42/43/44, 2,048,000 tokens/seed = `--batch 32 --ctx-len 128 --steps 500`) on the fixed FineWeb slice and `data/wubu_val.txt`; the two arms differ ONLY by `--no-conformal-lr --no-clip-boundary-invariant` vs default (both ON). Report per-domain held-out BPC, params, resident bytes, disk footprint, energy/token and latency/token via `scripts/wubu_efficiency_pareto.py`.
+  Command: `for s in 42 43 44; do for arm in base conf; do extra="--conformal-lr --clip-boundary-invariant"; [ "$arm" = base ] && extra="--no-conformal-lr --no-clip-boundary-invariant"; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --ctx-len 128 --batch 32 --steps 500 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 $extra --save /tmp/wubu_${arm}_${s}.wubu; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/wubu_${arm}_${s}.wubu --bin ./wubu_fast --val data/wubu_val.txt --seed $s --tokens 2048 --label ${arm}_${s} --out /tmp/pareto_${arm}_${s}.json; done; done && python3 scripts/wubu_efficiency_pareto.py compare /tmp/pareto_base_42.json /tmp/pareto_base_43.json /tmp/pareto_base_44.json /tmp/pareto_conf_42.json /tmp/pareto_conf_43.json /tmp/pareto_conf_44.json --baseline /tmp/pareto_base_42.json --json`
+  Gate: mean paired BPC delta <= -0.010, 95% paired-CI upper < 0, no domain worse than +0.010, latency/token <= +2%, boundary-clip invariant green (already covered by `make test_wubu_conformal_opt`, CPU path; CUDA path must also be confirmed on the 5050).

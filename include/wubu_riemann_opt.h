@@ -45,6 +45,24 @@ void   wubu_riem_parallel_transport(double c, const double *x, const double *y,
                                     const double *v, double *out, size_t d);
 double wubu_riem_distance(double c, const double *x, const double *y, size_t d);
 double wubu_riem_tangent_norm(double c, const double *x, const double *v, size_t d);
+
+/* WuBuMath LRSCHED/HCLIP properties expressed in the live optimizer.
+ *
+ * Conformal LR damping for a single ball coordinate x in B_c:
+ *   lambda(x) = 2 / (1 - c x^2),  lambda(0) = 2
+ *   scale(x)  = (lambda(0) / lambda(x))^exponent = (1 - c x^2)^exponent
+ * so the origin keeps the scheduled LR (scale 1) and boundary points receive a
+ * strictly smaller step for exponent > 0.  Matches the scheduled LR returned
+ * by wubu_lr_warmup_cosine (the caller multiplies the two).
+ */
+double wubu_riem_conformal_lr_scale(double c, double x, double exponent);
+
+/* Per-coordinate conformal tangent clip: for each coordinate independently,
+ * clip g[i] so lambda(x[i]) * |g[i]| = ||g_R||_{x[i]} <= max_norm, i.e. the
+ * Euclidean gradient is clipped in conformal coordinates.  Returns the largest
+ * post-clip Riemannian norm (0 when arguments are inert). */
+double wubu_riem_clip_tangent_coords(double c, const double *x, double *g,
+                                     size_t d, double max_norm);
 double wubu_riem_einstein_midpoint(double c, const double *const *points,
                                    const double *weights, size_t n_points,
                                    double *out, size_t d);

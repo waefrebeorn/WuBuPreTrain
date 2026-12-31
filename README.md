@@ -923,3 +923,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
 
 - 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: wired WuBuMath conformal LR damping and boundary-invariant tangent clipping (CPU+CUDA, default on) with deterministic gate `test_wubu_conformal_opt`; GPU A/B queued in `docs/CONFORMAL_LR_BOUNDARY_CLIP.md`.

@@ -1868,6 +1868,80 @@ static void wubu_adamw_range_simd(float *params, float *opt_m, float *opt_v,
     }
 }
 
+/* Per-coordinate conformal optimizer terms from WuBuMath test_wubu_lrsched.c
+ * and test_wubu_hclip.c.  Each parameter coordinate is a point of the 1-D
+ * Poincare ball B_c (lambda = 2/(1-c x^2)):
+ *   - LR damping multiplies the scheduled step by (lambda(0)/lambda(x))^exp
+ *     = (1 - c x^2)^exp, so the origin keeps the scheduled LR and boundary
+ *     points take smaller steps;
+ *   - boundary-invariant clipping converts the Euclidean gradient to the
+ *     Riemannian tangent g/lambda^2 (norm |g|/lambda) and rescales it when it
+ *     exceeds max_tangent_norm, giving the same Riemannian bound at every
+ *     radius.  Both are disabled by exp <= 0 / max_tangent_norm <= 0, which
+ *     reproduces wubu_adamw_range_simd bit for bit. */
+typedef struct {
+    double curv_c;
+    double lr_exp;
+    double max_tangent_norm;
+} WuBuConformalOpt;
+
+static void wubu_adamw_range_conformal(float *params, float *opt_m, float *opt_v,
+                                       const double *grad, size_t n,
+                                       double clip_scale, double beta1, double beta2,
+                                       double inv_bc2, double step_lr, double eps,
+                                       double wd_mul, bool do_wd,
+                                       const WuBuConformalOpt *co)
+{
+    const double c = co ? co->curv_c : 0.0;
+    const double lr_exp = co ? co->lr_exp : 0.0;
+    const double max_tn = co ? co->max_tangent_norm : 0.0;
+    const double om1 = 1.0 - beta1;
+    const double om2 = 1.0 - beta2;
+    for (size_t i = 0; i < n; i++) {
+        double p = (double)params[i];
+        double t = 1.0;
+        if (c > 0.0 && isfinite(p)) {
+            t = 1.0 - c * p * p;
+            if (!(t > 1e-12)) t = 1e-12;
+            if (t > 1.0) t = 1.0;
+        }
+        double g = grad[i] * clip_scale;
+        if (max_tn > 0.0 && c > 0.0 && isfinite(g)) {
+            double rn = fabs(g) * t * 0.5;   /* |g| / lambda(x) */
+            if (rn > max_tn) g *= max_tn / rn;
+        }
+        double mv = beta1 * (double)opt_m[i] + om1 * g;
+        double vv = beta2 * (double)opt_v[i] + om2 * g * g;
+        opt_m[i] = (float)mv;
+        opt_v[i] = (float)vv;
+        double lr_i = step_lr;
+        if (lr_exp != 0.0 && c > 0.0) {
+            double f = (lr_exp == 1.0) ? t : pow(t, lr_exp);
+            if (isfinite(f) && f >= 0.0) lr_i *= (f > 1.0) ? 1.0 : f;
+        }
+        if (do_wd) p *= wd_mul;
+        p -= lr_i * mv / (sqrt(vv * inv_bc2) + eps);
+        params[i] = (float)p;
+    }
+}
+
+static void wubu_adamw_range_dispatch(float *params, float *opt_m, float *opt_v,
+                                      const double *grad, size_t n,
+                                      double clip_scale, double beta1, double beta2,
+                                      double inv_bc2, double step_lr, double eps,
+                                      double wd_mul, bool do_wd,
+                                      const WuBuConformalOpt *co)
+{
+    if (co && (co->lr_exp != 0.0 || co->max_tangent_norm > 0.0)) {
+        wubu_adamw_range_conformal(params, opt_m, opt_v, grad, n, clip_scale,
+                                   beta1, beta2, inv_bc2, step_lr, eps,
+                                   wd_mul, do_wd, co);
+        return;
+    }
+    wubu_adamw_range_simd(params, opt_m, opt_v, grad, n, clip_scale, beta1,
+                          beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+}
+
 static inline double wubu_head_norm2_f32(const float *x, size_t d)
 {
     return wubu_f32_norm2_d(x, d);
@@ -10465,11 +10539,14 @@ static void muon_matrix_dims(const WuBuModel *m, int which, size_t *rows, size_t
  * apply_optimizer_update (CPU training loop) and gpu_model_optimizer_step (GPU
  * dispatch path) so both apply the same bias correction and decoupled weight
  * decay to the same parameter segments. */
-void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
-                             double clip_scale, const WuBuAdamWConfig *cfg,
-                             bool muon_active, bool use_riem_muon,
-                             double mup_width_scale, double curv_lr_scale,
-                             bool riem_adam)
+void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
+                                       double lr, double clip_scale,
+                                       const WuBuAdamWConfig *cfg,
+                                       bool muon_active, bool use_riem_muon,
+                                       double mup_width_scale,
+                                       double curv_lr_scale, bool riem_adam,
+                                       double conformal_lr_exp,
+                                       double max_tangent_norm)
 {
     if (!m || !grad || !cfg) return;
     const double beta1 = cfg->beta1;
@@ -10487,6 +10564,14 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
     /* Vectorized AdamW update over contiguous parameter segments (W2500-1530, W2500-1562) */
     const bool riem_rows = (m->cfg.riem_embed_adam != 0u && m->cfg.euclidean_mode == 0u);
     const double riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
+    WuBuConformalOpt conformal_opt;
+    conformal_opt.curv_c = riem_c;
+    conformal_opt.lr_exp = (m->cfg.euclidean_mode == 0u) ? conformal_lr_exp : 0.0;
+    conformal_opt.max_tangent_norm =
+        (m->cfg.euclidean_mode == 0u) ? max_tangent_norm : 0.0;
+#define wubu_adamw_range_simd(p_, m_, v_, g_, n_, cs_, b1_, b2_, ib2_, slr_, e_, wm_, dw_) \
+    wubu_adamw_range_dispatch((p_), (m_), (v_), (g_), (n_), (cs_), (b1_), (b2_), \
+                              (ib2_), (slr_), (e_), (wm_), (dw_), &conformal_opt)
     WuBuRiemAdamWRowsCfg riem_cfg;
     memset(&riem_cfg, 0, sizeof(riem_cfg));
     riem_cfg.beta1 = beta1;
@@ -10721,6 +10806,21 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
             }
         }
     }
+#undef wubu_adamw_range_simd
+}
+
+/* Legacy entry point: no conformal LR damping and no boundary-invariant clip,
+ * reproducing the previous optimizer update exactly. */
+void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
+                             double clip_scale, const WuBuAdamWConfig *cfg,
+                             bool muon_active, bool use_riem_muon,
+                             double mup_width_scale, double curv_lr_scale,
+                             bool riem_adam)
+{
+    wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, cfg,
+                                      muon_active, use_riem_muon,
+                                      mup_width_scale, curv_lr_scale,
+                                      riem_adam, 0.0, 0.0);
 }
 
 /* ==========================================================================
@@ -11166,9 +11266,15 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
     const double curv_lr_scale = (tcfg && tcfg->curv_lr_scale > 0.0) ? tcfg->curv_lr_scale : 1.0;
 
     /* Shared production AdamW update over contiguous parameter segments. */
-    wubu_model_adamw_update(m, grad, lr, clip_scale, &adamw_cfg,
-                            muon_active, use_riem_muon, mup_width_scale,
-                            curv_lr_scale, tcfg && tcfg->riem_adam);
+    const double conformal_lr_exp =
+        (tcfg && tcfg->conformal_lr) ? tcfg->conformal_lr_exp : 0.0;
+    const double boundary_clip_norm =
+        (tcfg && tcfg->clip_boundary_invariant) ? tcfg->max_tangent_norm : 0.0;
+    wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, &adamw_cfg,
+                                      muon_active, use_riem_muon,
+                                      mup_width_scale, curv_lr_scale,
+                                      tcfg && tcfg->riem_adam,
+                                      conformal_lr_exp, boundary_clip_norm);
 
     /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519) */
     if (tcfg && tcfg->muon_io_clip > 0.0) {
