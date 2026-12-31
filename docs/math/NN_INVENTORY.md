@@ -163,3 +163,17 @@ no equivalent implementation or live operation exists in this tree.
 
 See [`research/math_cards_nn.json`](../../research/math_cards_nn.json) for the
 ranked, matched-token GPU A/B plans (existing owner math first).
+
+## 6. External cross-check (keenable, 2026-12-30)
+
+These are concrete tricks checked against recent work; no external result is
+claimed as a measured WuBu gain here.
+
+| Source | Concrete trick used in the cards |
+|---|---|
+| [HELM: Hyperbolic LLMs via Mixture-of-Curvature Experts](https://arxiv.org/html/2505.24722) | Per-expert learned curvature, top-k geometric routing, auxiliary load balancing — informs `curv-moe-live-ffn`. |
+| [hyperbolix: Hyperbolic Deep Learning in JAX](https://arxiv.org/pdf/2609.28248) | Poincare gyro-RMSNorm and hyperbolic vector quantization modules — the VQ packing recipe informs `hyp-vq-packed-readout`. |
+| [Hyper++: Understanding and Improving Hyperbolic Deep RL](https://arxiv.org/pdf/2512.14202) | RMSNorm on the final encoder output and hyperboloid stability — background for norm/readout cards, not a default change. |
+| [Hyperbolic Embedding Layers for Language Modeling](https://arxiv.org/html/2612.13362) | Riemannian Adam for hyperbolic parameters while keeping a Euclidean Transformer backbone — informs `riem-adam-all-matrices`. |
+| [Geoopt: Riemannian Optimization in PyTorch](https://arxiv.org/html/2005.02819v5) | Tangent-space moment updates, parallel transport and retraction contracts — implementation checklist for the Riemannian optimizer cards. |
+
