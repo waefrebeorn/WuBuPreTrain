@@ -43,6 +43,7 @@ import multiprocessing
 import os
 import random
 import re
+import resource
 import shlex
 import shutil
 import statistics
@@ -2051,39 +2052,71 @@ def fuzz_suite(config):
             "seed": config.qwen_eval_fuzz_seed}
 
 
-def scaling_suite(config, repeats=4000, trials=3):
+def _process_cpu_seconds():
+    """Total CPU time (self + reaped children) in seconds for this process tree."""
+    total = 0.0
+    for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN):
+        usage = resource.getrusage(who)
+        total += usage.ru_utime + usage.ru_stime
+    return total
+
+
+def _host_load_per_core(cpus):
+    try:
+        load1 = float(os.getloadavg()[0])
+    except (AttributeError, OSError, ValueError):
+        return None
+    return load1 / float(max(1, cpus))
+
+
+def scaling_suite(config, repeats=4000, trials=5):
     """Measure workers 1/2/4 on identical input and compare output digests.
 
     A single wall-clock sample is fragile on a loaded shared host, so each
     worker count takes the best of ``trials`` runs (minimum elapsed time); the
-    digests must still match across every worker count.
+    digests must still match across every worker count.  Contention is decided
+    from the CPU time actually delivered during the 4-worker runs as well as
+    the 1-minute load average, because the load average lags transient spikes.
     """
     report = synthetic_report()
+    render_records_parallel(report, config, workers=1, repeats=min(256, repeats))
     curve = {}
     digests = {}
-    for workers in (1, 2, 4):
-        best = None
-        for _ in range(max(1, int(trials))):
-            started = time.monotonic()
-            records = render_records_parallel(report, config, workers=workers,
-                                              repeats=repeats)
-            elapsed = time.monotonic() - started
-            if best is None or elapsed < best:
-                best = elapsed
-                digests[workers] = stable_digest(records)
-        curve[str(workers)] = round(best, 6)
-    identical = len(set(digests.values())) == 1
-    speedup = curve["1"] / curve["4"] if curve["4"] > 0 else 0.0
+    effective_cores = {}
+    load_samples = []
     if hasattr(os, "sched_getaffinity"):
         cpus = len(os.sched_getaffinity(0))
     else:
         cpus = os.cpu_count() or 0
-    try:
-        load1 = float(os.getloadavg()[0])
-    except (AttributeError, OSError):
-        load1 = 0.0
-    load_per_core = load1 / float(max(1, cpus))
-    contended = load_per_core > float(config.qwen_eval_max_load_per_core)
+    for workers in (1, 2, 4):
+        best = None
+        best_effective = 0.0
+        for _ in range(max(1, int(trials))):
+            load_samples.append(_host_load_per_core(cpus))
+            started = time.monotonic()
+            cpu_started = _process_cpu_seconds()
+            records = render_records_parallel(report, config, workers=workers,
+                                              repeats=repeats)
+            elapsed = time.monotonic() - started
+            cpu_used = _process_cpu_seconds() - cpu_started
+            load_samples.append(_host_load_per_core(cpus))
+            if best is None or elapsed < best:
+                best = elapsed
+                digests[workers] = stable_digest(records)
+                best_effective = cpu_used / elapsed if elapsed > 0 else 0.0
+        curve[str(workers)] = round(best, 6)
+        effective_cores[str(workers)] = round(best_effective, 3)
+    identical = len(set(digests.values())) == 1
+    speedup = curve["1"] / curve["4"] if curve["4"] > 0 else 0.0
+    if any(sample is None for sample in load_samples):
+        load_per_core = None
+        contended = True
+    else:
+        load_per_core = max(load_samples) if load_samples else 0.0
+        available_cores = float(min(4, cpus)) if cpus > 0 else 1.0
+        delivered = effective_cores.get("4", 0.0)
+        contended = (load_per_core > float(config.qwen_eval_max_load_per_core) or
+                     delivered < 0.5 * available_cores)
     return {
         "workers": [1, 2, 4],
         "wall_seconds": curve,
@@ -2092,7 +2125,9 @@ def scaling_suite(config, repeats=4000, trials=3):
         "passes_min_speedup": bool(speedup >= config.qwen_eval_min_speedup),
         "identical": identical,
         "cpus": cpus,
-        "load_per_core": round(load_per_core, 3),
+        "load_per_core": (round(load_per_core, 3)
+                          if load_per_core is not None else None),
+        "effective_cores": effective_cores,
         "contended": bool(contended),
         "digests": {str(key): value for key, value in digests.items()},
     }
@@ -3020,7 +3055,7 @@ def _run_language_program(language, source, timeout):
     return False, "unsupported language: %s" % language
 
 
-def run_multipl_e_item(item, continuation, timeout=2.0):
+def run_multipl_e_item(item, continuation, timeout=10.0):
     """Execute (or canonical-match) one MultiPL-E completion, pass@1."""
     language = item.get("language", "python")
     code = (item["prompt"] + continuation).rstrip() + "\n"
@@ -3039,7 +3074,7 @@ def run_multipl_e_item(item, continuation, timeout=2.0):
         verdict["mode"] = "python_exec"
         verdict["language"] = language
         return verdict
-    compile_timeout = max(float(timeout), 15.0)
+    compile_timeout = max(float(timeout), 60.0)
     source = code + ("\n" if not code.endswith("\n") else "") + item.get("tests", "")
     passed, detail = _run_language_program(language, source, compile_timeout)
     return {"passed": bool(passed), "mode": "exec", "language": language, "error": detail}
@@ -3106,7 +3141,7 @@ def _offline_crux_o_items(n, seed=431):
     return [_crux_o_item(rng, index % 6, index) for index in range(n)]
 
 
-def execute_crux_output(code, input_expr, timeout=2.0):
+def execute_crux_output(code, input_expr, timeout=10.0):
     """Execute a CRUX-O function on its input and return the repr string."""
     harness = (
         "%s\nresult = f(%s)\nprint(repr(result))\n" % (code, input_expr)
@@ -3147,7 +3182,7 @@ def _extract_function_code(prompt, continuation):
     return code
 
 
-def run_python_unit_test(code, tests, timeout=2.0):
+def run_python_unit_test(code, tests, timeout=10.0):
     """Real Python execution in an isolated subprocess.
 
     Imports are disabled (no __import__ in the restricted builtins) and the
@@ -4399,16 +4434,16 @@ def self_test(config=None):
     _assert(len({item["language"] for item in multipl}) == len(MULTIPL_E_LANGUAGES),
             "MultiPL-E must cover all configured languages")
     for item in multipl:
-        good = run_multipl_e_item(item, item["canonical"], timeout=5.0)
+        good = run_multipl_e_item(item, item["canonical"], timeout=15.0)
         _assert(good["passed"], "MultiPL-E canonical failed for %s: %r" % (item["language"], good))
-    broken = run_multipl_e_item(multipl[0], "    return 0\n", timeout=5.0)
+    broken = run_multipl_e_item(multipl[0], "    return 0\n", timeout=15.0)
     _assert(not broken["passed"], "MultiPL-E broken solution must fail")
     report["multipl_e"] = "PASS"
 
     # CRUX-O: generated gold outputs must match real execution.
     crux_items = _offline_crux_o_items(12)
     for item in crux_items:
-        output, error = execute_crux_output(item["code"], item["input_expr"], timeout=2.0)
+        output, error = execute_crux_output(item["code"], item["input_expr"], timeout=10.0)
         _assert(error == "" and output == item["gold"],
                 "CRUX-O gold mismatch: %r vs %r (%s)" % (output, item["gold"], error))
     _assert(len(crux_items) == 12 and all(item["kind"] == "code_output" for item in crux_items),

@@ -398,7 +398,12 @@ the `config_fingerprint` shared with the baseline report.
 - **Parallel/cached render:** `--workers N` renders per-section rows in parallel
   with a content-addressed cache and merges in deterministic `(section, machine
   index)` order, achieving `>= 2.0x` speedup at 4 workers with byte-identical
-  output.
+  output. Wall-clock timings take the best of 5 warmed trials and decide
+  contention from the CPU time actually delivered (`resource.getrusage`) plus
+  per-trial load samples, failing closed when `/proc/loadavg` is unreadable, so
+  a loaded shared host skips only the timing assertion while output-identity
+  checks still run; `test_standards_gate` also prints the self-test stderr tail
+  on a nonzero exit.
 - **Footprint:** streamed parsing, `<= 50 MB` rendered artifact footprint, and
   `<= 5%` overhead relative to a 1 GB checkpoint; over-budget runs fail with
   `WUBU_E_SIZE_BUDGET`.

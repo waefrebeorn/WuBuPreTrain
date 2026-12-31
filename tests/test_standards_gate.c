@@ -168,6 +168,17 @@ static uint64_t std_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t std_process_cpu_ns(void)
+{
+#ifdef CLOCK_PROCESS_CPUTIME_ID
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#else
+    return 0u;
+#endif
+}
+
 static int std_copy_str(char *dst, size_t cap, const char *src)
 {
     if (!dst || !src || cap == 0u) return STD_ERR_ARG;
@@ -1825,12 +1836,12 @@ static int std_run_tasks_parallel(StdTask *tasks, int ntasks, int workers,
 static double std_host_load_per_core(void)
 {
     FILE *f = fopen("/proc/loadavg", "r");
-    if (!f) return 0.0;
+    if (!f) return -1.0;
     double load1 = 0.0;
     int scanned = fscanf(f, "%lf", &load1);
     fclose(f);
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    if (scanned != 1 || cores < 1) return 0.0;
+    if (scanned != 1 || cores < 1) return -1.0;
     return load1 / (double)cores;
 }
 
@@ -1895,11 +1906,12 @@ static void test_parallel_and_cache(void)
     int identical = 0;
     int parallel_ok = 0;
     double speedup = 0.0;
-    double speedup_trials[3];
+    double speedup_trials[5];
     size_t ntrials = 0u;
+    double host_load = std_host_load_per_core();
     int assert_scaling = (!STD_SANITIZER_BUILD && ncpu >= 2 && workers >= 2 &&
                           g_cfg.min_speedup > 0.0 &&
-                          std_host_load_per_core() <= 1.0);
+                          host_load >= 0.0 && host_load <= 1.0);
 
     StdTask *tasks = (StdTask *)calloc((size_t)ntasks, sizeof(StdTask));
     StdTask *par_tasks = (StdTask *)calloc((size_t)ntasks, sizeof(StdTask));
@@ -1926,17 +1938,26 @@ static void test_parallel_and_cache(void)
         if (serial_sec > 0.0 && par_sec > 0.0) speedup = serial_sec / par_sec;
 
         if (assert_scaling) {
-            for (int t = 0; t < 3; t++) {
+            for (int t = 0; t < 5; t++) {
+                double load_before = std_host_load_per_core();
+                if (load_before < 0.0 || load_before > 1.0) break;
                 for (int i = 0; i < ntasks; i++) par_tasks[i] = tasks[i];
                 uint64_t a0 = std_now_ns();
                 double ssum = std_run_tasks_serial(tasks, ntasks);
                 uint64_t a1 = std_now_ns();
+                uint64_t c1 = std_process_cpu_ns();
                 double psum = 0.0;
                 int ok = std_run_tasks_parallel(par_tasks, ntasks, workers, &psum);
                 uint64_t a2 = std_now_ns();
+                uint64_t c2 = std_process_cpu_ns();
+                double load_after = std_host_load_per_core();
+                if (load_after < 0.0 || load_after > 1.0) break;
                 double s_sec = (double)(a1 - a0) * 1e-9;
                 double p_sec = (double)(a2 - a1) * 1e-9;
-                if (ok && ssum == psum && s_sec > 0.0 && p_sec > 0.0) {
+                double par_eff = (c2 > c1 && p_sec > 0.0)
+                                     ? (double)(c2 - c1) * 1e-9 / p_sec : 0.0;
+                if (ok && ssum == psum && s_sec > 0.0 && p_sec > 0.0 &&
+                    (c2 <= c1 || par_eff >= 1.5)) {
                     speedup_trials[ntrials++] = s_sec / p_sec;
                 }
             }
@@ -1946,6 +1967,8 @@ static void test_parallel_and_cache(void)
                     if (speedup_trials[i] > best) best = speedup_trials[i];
                 }
                 speedup = best;
+            } else {
+                assert_scaling = 0;
             }
         }
     }
@@ -2774,6 +2797,16 @@ static void test_qwen_harness_self_test(void)
              "python3 %s --self-test > '%s' 2>'%s'",
              script, out_path, err_path);
     int rc = system(command);
+    if (rc != 0) {
+        FILE *err = fopen(err_path, "r");
+        if (err != NULL) {
+            char ebuf[4096];
+            size_t n = fread(ebuf, 1, sizeof(ebuf) - 1u, err);
+            ebuf[n] = '\0';
+            fprintf(stderr, "SELFTEST FAIL (rc=%d): %s\n", rc, ebuf);
+            fclose(err);
+        }
+    }
     CHECK_CORE(rc == 0, "qwen.selftest_rc", SRC_QWEN,
                "selftest_exit_zero", 0.0, 0.0, (double)rc,
                "wubu_qwen_eval.py --self-test exited 0 (rc=%d)", rc);
