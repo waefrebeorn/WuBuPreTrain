@@ -214,3 +214,5 @@
 - 2026-12-31: folded into main: swarm-l205-data-atlas-fix, swarm-l183-math-curvature-moe.
 
 - 2026-12-31: folded into main: swarm-l208-ckpt-compat-fix.
+
+- 2026-12-31: folded into main: swarm-l197-math-deep-signal-fix.
