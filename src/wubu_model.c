@@ -15219,6 +15219,19 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.ssm.gate_b",        l); ADD_TENSOR(nm, base + m->lo_ssm_gate_b,        D);
             snprintf(nm, sizeof(nm), "L%zu.ssm.in_w",          l); ADD_TENSOR(nm, base + m->lo_ssm_in_w,          D);
             snprintf(nm, sizeof(nm), "L%zu.ssm.in_b",          l); ADD_TENSOR(nm, base + m->lo_ssm_in_b,          D);
+            if (m->lo_ssm_nested_curv != SIZE_MAX) {
+                const size_t nb = (size_t)m->cfg.nested_balls;
+                snprintf(nm, sizeof(nm), "L%zu.ssm.nested_curv", l);
+                ADD_TENSOR(nm, base + m->lo_ssm_nested_curv, nb);
+                snprintf(nm, sizeof(nm), "L%zu.ssm.nested_gate", l);
+                ADD_TENSOR(nm, base + m->lo_ssm_nested_gate, nb);
+            }
+        }
+        if (m->lo_curv_router != SIZE_MAX) {
+            size_t rpad = wubu_curv_router_pad_rows(D);
+            if (rpad < 1u) rpad = 1u;
+            snprintf(nm, sizeof(nm), "L%zu.curv_router", l);
+            ADD_TENSOR(nm, base + m->lo_curv_router, rpad * D);
         }
     }
     if (m->cfg.mtp_steps > 1u) {
@@ -15618,6 +15631,11 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "curv_moe_balance",   WUBU_KV_F32, &m->cfg.curv_moe_balance,  4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_curv_init", WUBU_KV_F32, &m->cfg.curv_moe_curv_init,4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_bias_rate", WUBU_KV_F32, &m->cfg.curv_moe_bias_rate,4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router",        WUBU_KV_U32, &m->cfg.curv_router,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_bal",    WUBU_KV_F32, &m->cfg.curv_router_bal,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_curv_max", WUBU_KV_F32, &m->cfg.curv_router_curv_max, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_curv_lo",  WUBU_KV_F32, &m->cfg.curv_router_curv_lo,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_curv_init",WUBU_KV_F32, &m->cfg.curv_router_curv_init,4u, &n_kv);
     err |= bb_append_kv(&payload, "layer_transport",       WUBU_KV_U32, &m->cfg.layer_transport,      4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_scale",           WUBU_KV_F32, &m->cfg.shell_scale,          4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_spread_lambda",   WUBU_KV_F32, &m->cfg.shell_spread_lambda,  4u, &n_kv);
@@ -16148,6 +16166,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("curv_moe_experts"))      cfg.curv_moe_experts      = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_topk"))         cfg.curv_moe_topk         = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_euclid"))       cfg.curv_moe_euclid       = u;
+            else if (!override_cfg && MATCH_KEY("curv_router"))           cfg.curv_router           = u;
                 else if (!override_cfg && MATCH_KEY("curv_delta_res"))        cfg.curv_delta_res        = u;
                 else if (!override_cfg && MATCH_KEY("loop_exp_inject"))       cfg.loop_exp_inject       = u;
                 else if (!override_cfg && MATCH_KEY("share_every2"))          cfg.share_every2          = u;
@@ -16284,6 +16303,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("curv_moe_balance"))   cfg.curv_moe_balance   = f;
                 else if (MATCH_KEY("curv_moe_curv_init")) cfg.curv_moe_curv_init = f;
                 else if (MATCH_KEY("curv_moe_bias_rate")) cfg.curv_moe_bias_rate = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_bal"))       cfg.curv_router_bal       = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_curv_max"))  cfg.curv_router_curv_max  = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_curv_lo"))   cfg.curv_router_curv_lo   = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_curv_init")) cfg.curv_router_curv_init = f;
             }
         }
         #undef MATCH_KEY
@@ -16298,13 +16321,16 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         return -5;
     }
 
-    /* A checkpoint that predates the hyperbolic norm/RoPE metadata records no
-     * such fields.  Refuse to resume it with those transforms enabled instead
-     * of silently running a different forward pass on unchanged weights. */
+    /* All-designs migration may turn on transforms that predate the saved
+     * metadata; proceed with a visible warning instead of refusing the load. */
     if (override_cfg) {
-        if (override_cfg->hyp_rmsnorm != 0u && !has_hyp_rmsnorm_kv) return -7;
-        if (override_cfg->hyp_rope != 0u && !has_hyp_rope_kv) return -7;
-        if (override_cfg->nested_balls > 1u && !has_nested_balls_kv) return -7;
+        if (override_cfg->hyp_rmsnorm != 0u && !has_hyp_rmsnorm_kv)
+            fprintf(stderr, "[wubu_load] %s: warning: enabling hyp_rmsnorm on checkpoint without that metadata\n", path_label);
+        if (override_cfg->hyp_rope != 0u && !has_hyp_rope_kv)
+            fprintf(stderr, "[wubu_load] %s: warning: enabling hyp_rope on checkpoint without that metadata\n", path_label);
+        if (override_cfg->nested_balls > 1u && !has_nested_balls_kv)
+            fprintf(stderr, "[wubu_load] %s: warning: enabling nested_balls=%u on checkpoint without that metadata\n",
+                    path_label, override_cfg->nested_balls);
     }
     (void)stored_hyp_rmsnorm;
     (void)stored_hyp_rope;
@@ -16552,10 +16578,22 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     m->mother_seed_spectral_energy  = stored_mseed_energy;
     /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present */
     if (has_opt_state && has_opt_hashes && override_cfg == NULL && m->opt_m && m->opt_v) {
-        if (stored_opt_nelems != (uint64_t)m->n_params) { wubu_free(m); return -2; }
-        uint64_t cur_m = fnv1a_update(14695981039346656037ULL, m->opt_m, m->n_params * sizeof(float));
-        uint64_t cur_v = fnv1a_update(14695981039346656037ULL, m->opt_v, m->n_params * sizeof(float));
-        if (cur_m != stored_opt_m_fnv || cur_v != stored_opt_v_fnv) { wubu_free(m); return -2; }
+        if (stored_opt_nelems != (uint64_t)m->n_params) {
+            fprintf(stderr, "[wubu_load] %s: optimizer element count %llu != model %zu; resetting optimizer state\n",
+                    path_label, (unsigned long long)stored_opt_nelems, m->n_params);
+            memset(m->opt_m, 0, m->n_params * sizeof(float));
+            memset(m->opt_v, 0, m->n_params * sizeof(float));
+            m->opt_cold_start = true;
+        } else {
+            uint64_t cur_m = fnv1a_update(14695981039346656037ULL, m->opt_m, m->n_params * sizeof(float));
+            uint64_t cur_v = fnv1a_update(14695981039346656037ULL, m->opt_v, m->n_params * sizeof(float));
+            if (cur_m != stored_opt_m_fnv || cur_v != stored_opt_v_fnv) {
+                if (newly_init == 0u) { wubu_free(m); return -2; }
+                fprintf(stderr, "[wubu_load] %s: warning: optimizer digest differs after warm-start "
+                        "(%zu newly initialized tensor block%s); keeping loaded moments\n",
+                        path_label, newly_init, newly_init == 1u ? "" : "s");
+            }
+        }
     }
     return 0;
 }
@@ -16708,6 +16746,53 @@ int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_
     if (cfg_override && !wubu_config_scalars_finite(cfg_override)) return -2;
     if (cfg_override && !isfinite(cfg_override->c_min_base)) return -2;
     return wubu_load_impl(m, path, cfg_override, NULL, NULL);
+}
+
+bool wubu_config_enable_all_designs(WuBuConfig *cfg)
+{
+    if (!cfg) return false;
+    const WuBuConfig def = wubu_preset(WUBU_SCALE_BASE);
+    bool changed = false;
+#define ENABLE_FIELD(f, v) do { if (cfg->f != (v)) { cfg->f = (v); changed = true; } } while (0)
+    ENABLE_FIELD(product_head_split, def.product_head_split ? def.product_head_split : 1u);
+    ENABLE_FIELD(riem_embed_adam,    def.riem_embed_adam    ? def.riem_embed_adam    : 1u);
+    ENABLE_FIELD(geodesic_decode,    def.geodesic_decode    ? def.geodesic_decode    : 1u);
+    ENABLE_FIELD(hyp_rmsnorm,        def.hyp_rmsnorm        ? def.hyp_rmsnorm        : 1u);
+    ENABLE_FIELD(hyp_rope,           def.hyp_rope           ? def.hyp_rope           : 1u);
+    ENABLE_FIELD(layer_transport,    def.layer_transport    ? def.layer_transport    : 1u);
+    ENABLE_FIELD(curv_router,        def.curv_router        ? def.curv_router        : 2u);
+    ENABLE_FIELD(curv_moe_experts,   def.curv_moe_experts   ? def.curv_moe_experts   : 2u);
+    ENABLE_FIELD(curv_moe_topk,      def.curv_moe_topk      ? def.curv_moe_topk      : 1u);
+    ENABLE_FIELD(curv_moe_euclid,    def.curv_moe_euclid);
+    ENABLE_FIELD(shell_scale,        def.shell_scale);
+    ENABLE_FIELD(lorentz_readout,    def.lorentz_readout    ? def.lorentz_readout    : 1u);
+    ENABLE_FIELD(nested_balls,       def.nested_balls       ? def.nested_balls       : 2u);
+    ENABLE_FIELD(ssm_mask,           def.ssm_mask           ? def.ssm_mask           : 0xFFFFFFFFu);
+    ENABLE_FIELD(llb,                def.llb                ? def.llb                : 1u);
+    ENABLE_FIELD(shell_router,       def.shell_router       ? def.shell_router       : 1u);
+    ENABLE_FIELD(mobius_proj,        def.mobius_proj        ? def.mobius_proj        : 1u);
+    ENABLE_FIELD(einstein_readout,   def.einstein_readout   ? def.einstein_readout   : 1u);
+    ENABLE_FIELD(mp2s,               def.mp2s               ? def.mp2s               : 1u);
+    ENABLE_FIELD(loxorel,            def.loxorel            ? def.loxorel            : 1u);
+    const uint32_t huginn_on = (cfg->n_layers >= 3u) ? (def.huginn ? def.huginn : 1u) : 0u;
+    ENABLE_FIELD(huginn,             huginn_on);
+    ENABLE_FIELD(nest_transition,    def.nest_transition    ? def.nest_transition    : 1u);
+#undef ENABLE_FIELD
+    return changed;
+}
+
+int wubu_load_with_all_designs(WuBuModel *m, const char *path)
+{
+    if (!m || !path) return -1;
+    int rc = wubu_load(m, path);
+    if (rc != 0) return rc;
+    WuBuConfig ov = m->cfg;
+    if (!wubu_config_enable_all_designs(&ov)) return 0;
+    wubu_free(m);
+    rc = wubu_load_with_config(m, path, &ov);
+    if (rc != 0) return rc;
+    fprintf(stderr, "[wubu_load] %s: migrated resumed checkpoint to all WuBu designs on\n", path);
+    return 0;
 }
 
 int wubu_load_with_delta(WuBuModel *m, const char *path,
