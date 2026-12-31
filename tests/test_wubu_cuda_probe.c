@@ -437,6 +437,7 @@ typedef struct {
     unsigned delta_rank;    /* 0 keeps DeltaNet memory off */
     int softcap_zl;
     int use_muon;
+    float attn_nest_decay;
     double max_rel_loss;
     double max_rel_gnorm;
     double max_param_rel;
@@ -447,13 +448,14 @@ typedef struct {
 static int run_feature_parity_suite(int n_steps)
 {
     const ProbeFeatureCase cases[] = {
-        { "feature-base",   0u, 0u, 0u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
-        { "feature-geglu",  2u, 0u, 0u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
-        { "feature-topk",   0u, 8u, 0u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
-        { "feature-attn",   0u, 0u, 8u, 0u, 0, 0, 5e-6, 5e-5, 5e-5 },
-        { "feature-delta",  0u, 0u, 0u, 8u, 0, 0, 5e-6, 5e-5, 5e-5 },
-        { "feature-muon",   0u, 0u, 0u, 0u, 0, 1, 5e-6, 5e-5, 5e-5 },
-        { "live-features",  2u, 8u, 8u, 8u, 1, 1, 5e-5, 1e-4, 1e-4 },
+        { "feature-base",   0u, 0u, 0u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-geglu",  2u, 0u, 0u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-topk",   0u, 8u, 0u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-attn",   0u, 0u, 8u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-attn-nonest", 0u, 0u, 8u, 0u, 0, 0, 0.0f, 5e-6, 5e-5, 5e-5 },
+        { "feature-delta",  0u, 0u, 0u, 8u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-muon",   0u, 0u, 0u, 0u, 0, 1, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "live-features",  2u, 8u, 8u, 8u, 1, 1, 0.5f, 5e-5, 1e-4, 1e-4 },
     };
     int rc = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -462,6 +464,7 @@ static int run_feature_parity_suite(int n_steps)
         cfg.ffn_act = c->ffn_act;
         cfg.ffn_topk = c->ffn_topk;
         cfg.attn_window = c->attn_window;
+        cfg.attn_nest_decay = c->attn_nest_decay;
         cfg.delta_mem = c->delta_rank > 0u ? 1u : 0u;
         cfg.delta_rank = c->delta_rank;
         if (c->softcap_zl) {
