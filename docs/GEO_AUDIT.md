@@ -1,6 +1,8 @@
 # WuBuMath geometry invariant audit (`--geo-audit`)
 
-Status: implemented, wired behind config, **disabled by default** (`geo_audit = 0`).
+Status: implemented, wired behind config, **enabled by default**
+(`geo_audit = 1`, `geo_audit_every = 100`, `geo_audit_tol = 1e-4`; owner order
+2026-12-31 all-designs-on). Disable for a control run only by editing config.
 Module: `include/wubu_geo_audit.h`, `src/wubu_geo_audit.c`.
 Test: `tests/test_wubu_geo_audit.c` (`make test_wubu_geo_audit`).
 Gate: `FE` in `scripts/wubu_regression_eval.sh` (manifest entry in `scripts/check_all_headers.sh`).
@@ -50,8 +52,8 @@ The matched-token GPU A/B (seeds 42/43/44, >=2,000,000 tokens on
 `data/wubu_train.txt`, held-out `data/wubu_val.txt` plus a fixed FineWeb slice,
 Pareto metrics via `scripts/wubu_efficiency_pareto.py`) could **not** be run in
 this worktree: there is no CUDA device (`nvidia-smi` absent) and the training /
-validation corpora are not present. Because the audit is default-off and does
-not touch the step arithmetic, the parity claim is by construction (identical
-code path when `geo_audit = 0`), not by a measured run. The feature therefore
-lands **disabled**; enable with `--geo-audit --geo-audit-every N --geo-audit-tol F`
-after the A/B is run on the GPU host.
+validation corpora are not present. Because the audit only reads geometry and
+never touches the step arithmetic, the parity claim is by construction
+(identical gradient/parameter path whether the audit runs or not), not by a
+measured run. The flag is enabled by default per owner order; the pending run is
+queued under `## needs-gpu` in `docs/NOW.md` for the RTX 5050 host.

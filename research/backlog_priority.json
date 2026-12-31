@@ -1,0 +1,22 @@
+{
+  "schema": "wubu.backlog_priority/1",
+  "goal": "G7",
+  "source": "research/math_cards_roadmap.json",
+  "updated": "2026-12-31",
+  "ordering_rule": "Lily Pad dependencies for docs/ROADMAP.md: measure the real baseline, unblock capacity, prove the long-context contract, then train and evaluate G7 targets. Each card starts only after the previous card's gate has a measured value. Validated and scheduled by scripts/wubu_roadmap_scheduler.py.",
+  "deferred_pads": {
+    "L7": "All-modality shared manifold runs as a parallel lane (docs/ROADMAP.md) and has no card in this ten-card G7 batch; it does not block the sequential pads."
+  },
+  "priority": [
+    "g7-usable-live-baseline",
+    "ckpt-config-capacity-lift",
+    "longctx-cuda-state-carry",
+    "context-extension-train-schedule",
+    "subword-vocab-rung",
+    "scale-rung-ten-million",
+    "long-output-coherence-live",
+    "agentic-usability-scorecard",
+    "factual-recall-kb-gate",
+    "hive-outage-resume-gate"
+  ]
+}

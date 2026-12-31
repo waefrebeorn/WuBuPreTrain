@@ -2506,7 +2506,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.lorentz_mix_init = -6.0f;
     c.product_head_split = 1u;
     c.riem_embed_adam = 1u;
-    c.geo_audit = 0u;
+    c.geo_audit = 1u;
     c.geo_audit_every = 100u;
     c.geo_audit_tol = 1e-4f;
     c.shell_topk = 0u;
@@ -3207,6 +3207,8 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->lo_delta_be != SIZE_MAX) {
             for (size_t h = 0; h < (size_t)cfg->n_heads; h++) lp[m->lo_delta_be + h] = -1.5f;
         }
+        if (m->lo_nest_rot != SIZE_MAX)
+            wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
         double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
                       ? wubu_shell_curvature_init(&m->cfg, l)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
@@ -15328,7 +15330,8 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
         h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
     }
-    if (cfg->shell_scale != 1.0f) {
+    if (cfg->shell_scale != 1.0f || cfg->shell_spread_lambda > 0.0f ||
+        cfg->shell_schedule_warmup != 0u || cfg->shell_schedule_decay > 0.0f) {
         h = fnv1a_update(h, &cfg->shell_scale, sizeof(cfg->shell_scale));
         h = fnv1a_update(h, &cfg->shell_spread_lambda, sizeof(cfg->shell_spread_lambda));
         h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));

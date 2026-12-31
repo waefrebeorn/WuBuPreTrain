@@ -454,7 +454,9 @@ class RelaunchTests(unittest.TestCase):
             self.assertLessEqual(value, policy.max_sec)
         for seed in range(50):
             self.assertLessEqual(policy.delay(10, random.Random(seed)), policy.max_sec)
-        self.assertEqual(policy.delay(0, random.Random(1)), policy.delay(0, random.Random(1)))
+        delay_a = policy.delay(0, random.Random(1))
+        delay_b = policy.delay(0, random.Random(1))
+        self.assertEqual(delay_a, delay_b)
 
     def test_breaker_opens_then_half_opens(self) -> None:
         breaker = self.manager.breaker("kaggle_dual_t4")

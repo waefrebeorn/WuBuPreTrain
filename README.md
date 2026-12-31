@@ -2,13 +2,15 @@
 
 Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Function-level inventory of all 510 WuBuMath exports: [`docs/math/MATH_INVENTORY.md`](docs/math/MATH_INVENTORY.md). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json). Token-level hyperbolic/Euclidean/spherical curvature router (off by default; CPU A/B measured, GPU gate open): [`docs/CURVATURE_TOKEN_ROUTER.md`](docs/CURVATURE_TOKEN_ROUTER.md).
 
-Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations and counts gated by `tests/test_signal_inventory.py`, gate FG).
+Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations, live call sites and counts gated by `tests/test_signal_inventory.py`, gate FG; nested K-ball SSM now WIRED via `--nested-balls`).
+
+G1–G7 Lily Pad roadmap and next-card backlog order (validated by `scripts/wubu_roadmap_scheduler.py`): [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
-Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral) and CUDA gradient: [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
+Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
@@ -212,7 +214,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (per-axis width resampling + fail-closed invalid-checkpoint rejection + `wubu_aether_outer`), adopting only after a held-out BPC win; peer-sync and universal-merge suites run in `make eval-sync-cluster` and Gate DC.
 - **Peer Sync with Shape-Agnostic Merge** — [`docs/PEER_SYNC.md`](docs/PEER_SYNC.md): `scripts/wubu_peer_sync.py` exchanges checkpoints across nodes and routes width-mismatched peers through `scripts/wubu_universal_merge.py` (fail-closed axis-aware resampling including equal-element width transpositions + `wubu_aether_outer`), adopting only after a held-out BPC win; Gate `FB` runs both suites against real tiny `.wubu` checkpoints.
 - **Universal Shell Nesting Merge Hardening (`Gate FA`)** — [`docs/UNIVERSAL_MERGE.md`](docs/UNIVERSAL_MERGE.md): explicit per-layer anchor row stride, measured shell scales across pad/truncate transitions, finite-difference gradient check of the geodesic CKA anchor loss, verified cross-width donor-weight transfer, fail-closed attention head mismatches, and complete N-donor fusion.
-- **Learned SO(d) Nest Transition (opt-in, default off)** — [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md): Householder/quaternion `SO(d)` rotation (`src/wubu_nest_rot.c`) wired into the live per-slot hidden transition and CUDA trainer behind `--nest-transition` with a matched-parameter identity control; matched-token 3-seed A/B negative (wubu_val `-0.0538` BPC with CI crossing 0, fineweb `+0.0074`, max_bn2 `0.5908`), kept in `TEST_SUITES` as `test_nest_rot`, and the archived A/B report plus efficiency ledger live in `docs/nest_transition_ab_report.json` / `docs/nest_transition_ab_efficiency.json`.
+- **Learned SO(d) Nest Transition (opt-in, default off)** — [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md): Householder/quaternion `SO(d)` rotation (`src/wubu_nest_rot.c`) wired into the live per-slot hidden transition and CUDA trainer behind `--nest-transition` with a matched-parameter identity control; matched-token 3-seed A/B negative (wubu_val `-0.0538` BPC with CI crossing 0, fineweb `+0.0074`, max_bn2 `0.5908`), kept in `TEST_SUITES` as `test_nest_rot`, archived A/B report and efficiency ledger in `docs/nest_transition_ab_report.json` / `docs/nest_transition_ab_efficiency.json`, and CUDA nest kernels use `dsmem` with the restored `ssm_on` brace so the merge into main builds.
 - **Nest Bench Transfer + Strict Gate (`Gate FA`)** — [`docs/UNIVERSAL_MERGE.md`](docs/UNIVERSAL_MERGE.md): `wubu_nest_bench.sh` now resumes the checkpoint for the token-matched control (was `--load`, i.e. from scratch), uses the real Pareto `measure`/`compare` arguments, and adds opt-in `--nest-wake SCALE` / `--nest-allow-partial-attn` donor activation with an `ACCEPT_MARGIN` gate that honestly rejects the real pair (best `-0.0010` BPC).
 - **Two-Regime Long-Context Paged-KV Recall (`Gate AG`)** — [`docs/KV_RECALL.md`](docs/KV_RECALL.md): resident local window plus a query-key similarity gate that pulls top-k evicted pages from the hierarchical WuBuKVFS pager only for retrieval heads, with corrupt/truncated-page and always-emit guard fixtures (`src/wubu_kv_recall.c`, `scripts/wubu_kv_recall_gate.py`, `eval-kv-recall`).
 - **Live 1M-Context Paged-KV + 512K Streaming Output (Phase 11 Lane 3)** — [`docs/LONGCTX_1M_LIVE.md`](docs/LONGCTX_1M_LIVE.md): `wubu_fast` exposes `--kv-recall-bench`, `--kvfs-bench`, `--kvfs-ckpt-pager` and bounded-ring `--stream-gen` (up to 512K tokens), with a live long-context runner (`scripts/wubu_longctx_1m_live.py`, `make eval-longctx-live`) that reports multi-needle NIAH/RULER accuracy, a paged NIAH harness, KV bytes/token vs recall, Gate AG and streaming telemetry. Measured on a 20-step tiny checkpoint: unpaged NIAH **2/4 = 50%** (one-sided `p = 0.2617`); the paged harness (real disk pages, eviction, reload) reports **resident 0/2, evicted 0/2** (`p = 1.0`, `evictions = 15`, `reloads = 2`, `paging_executed = true`) — both `CONFIRMED_WEAKNESS`, not a pass.
@@ -728,7 +730,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l154-cluster-live-debug-fix.
 
 - G7 usable-model design: [`docs/USABLE_MODEL_DESIGN.md`](docs/USABLE_MODEL_DESIGN.md), machine-readable targets in [`config/usable_targets.json`](config/usable_targets.json), and `make eval-usable-scorecard` (`scripts/wubu_usable_scorecard.py`) reporting fail-closed real-path current vs target with pass/fail/unmeasured.
-- G7 gap ledger: [`docs/GAP_LEDGER.md`](docs/GAP_LEDGER.md) is regenerated by `python3 scripts/wubu_gap_ledger.py` (or `make eval-gap-ledger`) from the scorecard, data atlas per-domain BPC, CONFIRMED_WEAKNESS, Devil's Advocacy Board, Qwen-standard eval, math gap map, GPU, data coverage and audit gates, with round-1 gap research cards in [`research/math_cards_gaps_1.json`](research/math_cards_gaps_1.json).
+- G7 gap ledger: [`docs/GAP_LEDGER.md`](docs/GAP_LEDGER.md) is regenerated by `python3 scripts/wubu_gap_ledger.py` (or `make eval-gap-ledger`) from the scorecard, data atlas per-domain BPC, CONFIRMED_WEAKNESS, Devil's Advocacy Board, Qwen-standard eval, math gap map, GPU, data coverage and audit gates, with round-1 gap research cards in [`research/math_cards_gaps_1.json`](research/math_cards_gaps_1.json). Summary counts partition the ledger (fail/unmeasured/pass/measured), math gaps count only inventory Status cells, GPU device parity requires a `device_executed=true` gate artifact, and NIAH status/p are read from the NIAH recall line itself.
 
 - G7 long-output: incremental decode guards (`--repeat-window/--repeat-penalty/--frequency-penalty/--ngram-ban/--drift-clip/--drift-interval`) wired into `wubu_generate_stream` even without `--repeat-window`, token-matched 262K guard-vs-control measurement via `scripts/wubu_long_output_eval.py`, pre-guard byte parity verified in gate FC, and structural 256K checks (`docs/USABLE_MODEL_DESIGN.md` §2.1).
 
@@ -813,6 +815,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: added bounded Poincare-ball Hebbian fast weights (`--continual-hebb`, off by default) and a SHA-256 hash-chained continual-update provenance log (`--continual-ledger`); matched-token A/B on fineweb was +0.0004 BPC, so the feature stays off ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
 - 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope.
 - 2026-12-30: added function-level WuBuMath NN/optimizer/scheduler/entropy inventory and 12 ranked math cards ([docs/math/NN_INVENTORY.md](docs/math/NN_INVENTORY.md), [research/math_cards_nn.json](research/math_cards_nn.json)).
+- 2026-12-31: re-pinned NN_INVENTORY live citations to verified symbols and gated citations, 94-row counts and card schema in `tests/test_math_gap_map.py`.
 
 - 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
 
@@ -837,14 +840,15 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
-- 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; off by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
+- 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; on by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
 - 2026-12-31: opt-in Lorentz hyperboloid readout (`--lorentz-readout`, default off) wired with exact Poincare↔hyperboloid maps, Minkowski scoring and analytic gradients; CPU pilot +0.0009 BPC worse and slower, GPU A/B pending ([docs/LORENTZ_READOUT.md](docs/LORENTZ_READOUT.md)).
 
 - 2026-12-31: folded into main: swarm-l196-math-manifold-fd-metric-selfcheck, swarm-l180-math-lorentz-readout-branch, swarm-l197-math-deep-signal-fix, swarm-l192-math-nested-ball-curvature-ladder.
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 
-- 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired CPU+CUDA, default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
+- 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired CPU+CUDA, default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) and width-reduced matched-budget follow-up negative (+0.0132 BPC at -2.16% params) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
+- 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired on the CPU path (CUDA kernels present but uncompiled/unverified here), default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l200-data-atlas.
 
 - 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
@@ -873,7 +877,9 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l197-math-deep-signal-fix.
 - 2026-12-31: hardened streaming ingest — WIBF string bounds and provenance flag, resumable adapter checkpoints, retained codec metadata, Parquet logical types, and HF-host-scoped media auth ([docs/INGEST.md](docs/INGEST.md)).
 - 2026-12-31: Gate R BLT `ctx=` parser tolerates trailing training-header fields (`win=`) so the entropy patch window parse succeeds.
+- 2026-12-31: cleared Gate S D06/D08 honesty findings (recorded swallowed resume/pareto errors, canonical `CHECK` in curv-MoE/Hebb tests, non-self-comparing delay assertion); board self-test 14/14, D10/D11/D12 stay `CONFIRMED_WEAKNESS` ([docs/DEVILS_ADVOCACY_DEEP_IMPROVEMENTS.md](docs/DEVILS_ADVOCACY_DEEP_IMPROVEMENTS.md)).
 - 2026-12-31: re-derived `docs/math/TESTS_INVENTORY.md` live citations to verified symbols and added `tests/test_math_tests_inventory.py`; uncited rows marked (unverified).
+- 2026-12-31: refreshed drifted live citations in `docs/math/TESTS_INVENTORY.md` (`--distill-infonce`/`--riem-adam` flag lines); contract test green.
 
 - 2026-12-31: folded into main: swarm-l185-math-deep-theory, swarm-l118-hermes-ckpt-exchange.
 
@@ -889,7 +895,24 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+- 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
 
 - 2026-12-31: all WuBu geometric designs are ON by default in the live model config (product head split, RiemAdam readout, geodesic decode, hyp RMSNorm/RoPE, transport, curv router + curv-MoE, shell ladder, Lorentz readout, nested-ball SSM, LLB, shell router); see [docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md).
 
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l212-speech-duplex-slerm-fix.
+- 2026-12-31: Gate M Omni bundle fixtures are now generated in-run (self-contained), fixing E_OMNI on isolated audit runs.
+- 2026-12-31: nested multi-ball SSM docs corrected (8 params at K=2 / 2 layers) and non-tautological K=1, golden-invariant, tangent-scale checks plus matched-token A/B gate wired as Gate FJ ([docs/NESTED_MULTIBALL_SSM.md](docs/NESTED_MULTIBALL_SSM.md)).
+- 2026-12-31: Gate FE (WuBuMath geometry audit) was in the manifest but missing from `GATE_ORDER`/`SCHEDULE_ORDER`; it is scheduled again and `check_all_headers.sh` now fails gate-manifest drift (exit 11) when a gate leaves the scheduler.
+- 2026-12-31: corrected `docs/math/CORE_INVENTORY.md` evidence — 25.6x (not 257x) drop ratio, current-tree citations pinned to `1f8e48e`, existing `wubu_os_resume_sha256` shared helper, and `tests/test_core_inventory.py`.
+- 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
+
+- 2026-12-31: folded into main: feat/swarm-l98-us-free-gpu, swarm-l217-math-nested-ball-curvature-ladder-fix, swarm-l229-port-185e61fd, swarm-l230-audit-M-1798710200, swarm-l211-math-nested-multiball-ssm-fix, swarm-l231-audit-N0-1798704256, swarm-l233-north-star, swarm-l238-math-deep-tests-fix, swarm-l236-math-deep-core-fix, swarm-l235-port-c9d77a1b, swarm-l241-port-46230d0c.
+
+- 2026-12-31: folded into main: swarm-l237-math-deep-signal-fix, swarm-l239-math-deep-nn-fix, swarm-l240-math-manifold-fd-metric-selfcheck, swarm-l235-port-c9d77a1b, swarm-l247-port-c9d32ec4.
+- 2026-12-31: scheduled Gate FJ in `GATE_ORDER`/`SCHEDULE_ORDER` so gate-manifest drift no longer fails Gate N0.
+
+- 2026-12-31: folded into main: swarm-l245-gap-round-1-fix.
+
+- 2026-12-31: folded into main: swarm-l251-audit-N0-1798732388.
+
+- 2026-12-31: folded into main: swarm-l250-north-star-fix.

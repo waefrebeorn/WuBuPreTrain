@@ -114,6 +114,19 @@ Gate N build and run it (the expected suite count is derived from
 tolerance `1e-3`; orthogonality, adjoint, identity-init, and matched-parameter
 control checks are unchanged.
 
+## Build fix (fold into main)
+
+Two issues blocked the merge with main and are fixed here:
+
+- `wubu_cuda_trainer_create` was missing the closing brace of the `ssm_on`
+  allocation block, which nested the rest of the translation unit; the brace is
+  restored so the nest allocation is independent of `ssm_on`.
+- nvcc rejects two `extern __shared__` arrays with the same name but different
+  types in one translation unit. The CUDA nest transition kernels now declare
+  the double-precision scratch arrays as `dsmem` instead of `smem`, so the
+  merge with main's `float smem[]` kernels compiles; launch shared-memory sizes
+  are unchanged.
+
 ## Related verification
 
 - `make -j2 wubu-fast`

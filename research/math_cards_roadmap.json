@@ -1,0 +1,112 @@
+[
+  {
+    "id": "g7-usable-live-baseline",
+    "pad": "L0",
+    "depends_on": [],
+    "goal": "G7",
+    "title": "Freeze a real trained checkpoint as the G7 baseline and fill the scorecard",
+    "metric": "scorecard provenance + per-domain BPC + Pareto record (params, resident/disk bytes, energy/token, latency/token)",
+    "before": "G7 targets beyond the smoke fixture are UNMEASURED or FAIL; no real checkpoint is pinned as the roadmap baseline",
+    "task": "Select a real trained .wubu checkpoint, record its path and SHA-256, and run scripts/wubu_usable_scorecard.py and scripts/wubu_efficiency_pareto.py measure against it. Record every PASS/FAIL/UNMEASURED honestly in obj/gate/usable_scorecard.json and docs/NOW.md. Do not substitute smoke-fixture values for live values. This baseline is the before-number for every later G7 card.",
+    "win_threshold": "A committed artifact lists the checkpoint SHA, per-domain held-out BPC, params, resident/disk bytes, energy/token and latency/token; every G7 target has a real measured value or an explicit UNMEASURED badge, with 0 smoke values presented as live."
+  },
+  {
+    "id": "ckpt-config-capacity-lift",
+    "pad": "L1",
+    "depends_on": ["g7-usable-live-baseline"],
+    "goal": "G7",
+    "title": "Make the live model capacity limits configurable and backward compatible",
+    "metric": "WUBU_MODEL_MAX_VOCAB, WUBU_MODEL_MAX_LAYERS, WUBU_CKPT_MAX_BYTES",
+    "before": "compile-time ceilings: vocab 320, layers 16, checkpoint 2 GiB; 32K vocabulary and deeper rungs are rejected",
+    "task": "Replace the hardcoded compile-time ceilings with config/CLI-driven capacity limits carried in checkpoint metadata, keeping timeless names and loading pre-existing checkpoints without re-initialization. Add a C round-trip test for a large-configured model header and a fail-closed test for an over-limit save. Preserve the existing 112/112 full-load behavior on archived checkpoints.",
+    "win_threshold": "A config with vocab >= 32768, layers >= 36 and checkpoint > 2 GiB is accepted at parse/build level; old checkpoints still load 112/112; the new C tests pass and a regression gate id is registered in scripts/check_all_headers.sh."
+  },
+  {
+    "id": "longctx-cuda-state-carry",
+    "pad": "L2",
+    "depends_on": ["ckpt-config-capacity-lift"],
+    "goal": "G7",
+    "title": "CUDA paged/state-carry contract for million-token context",
+    "metric": "attn_window tokens per layer and CUDA max accepted context",
+    "before": "CUDA trainer rejects attn_window > 64 and delta_rank > 64 and retains full-sequence K/V; 1M context is a CPU side contract",
+    "task": "Implement a bounded paged/state-carry KV path in the CUDA trainer that accepts attn_window >= 1024 and streams a 1,048,576-token input without full-sequence K/V residency, with CPU parity on logits for a fixed slice. Report peak device and host bytes and throughput.",
+    "win_threshold": "CUDA accepts attn_window >= 1024 and streams 1,048,576 tokens with peak device bytes <= 1.01x the 8,192-token run; CPU logits match the fixed slice with max abs diff <= 1e-3; peak host bytes and throughput are printed."
+  },
+  {
+    "id": "context-extension-train-schedule",
+    "pad": "L2",
+    "depends_on": ["longctx-cuda-state-carry"],
+    "goal": "G7",
+    "title": "Progressive context-extension training schedule for the live model",
+    "metric": "ctx_len and held-out per-domain BPC at each context stage",
+    "before": "candidate attn-window-progressive-training card targets 1024; no measured 1M trained context exists",
+    "task": "Add a configurable progressive context schedule (short -> 4K -> 64K -> 1M) with a dense-resumption tail and a fixed long/short batch mix, wired to WuBuConfig on CPU and CUDA. Record ctx_len and per-domain BPC at every stage; do not cite pooled BPC alone.",
+    "win_threshold": "Final stage trains at ctx_len=1048576; 1M needle recall clears chance at p<0.05; per-domain short-slice BPC regresses no worse than +0.010 versus the L0 baseline at matched tokens and seed."
+  },
+  {
+    "id": "subword-vocab-rung",
+    "pad": "L3",
+    "depends_on": ["ckpt-config-capacity-lift"],
+    "goal": "G7",
+    "title": "Subword vocabulary rung with comparable BPC accounting",
+    "metric": "vocab size and bits-per-byte at matched data",
+    "before": "byte-level vocab 256 (compile max 320); BPC and subword BPE numbers are not interchangeable",
+    "task": "Train a real 32K subword tokenizer on the atlas train shards, wire the tokenizer and vocabulary table into the live path and checkpoint, and report bits-per-byte on the same byte-held-out corpus so byte and subword models stay comparable. Keep the byte-level path selectable by config.",
+    "win_threshold": "Live model trains and evaluates with vocab >= 32768; bits-per-byte on the fixed held-out corpus improves versus the matched byte baseline at matched tokens, params and seed, with a Pareto record."
+  },
+  {
+    "id": "scale-rung-ten-million",
+    "pad": "L3",
+    "depends_on": ["subword-vocab-rung", "ckpt-config-capacity-lift"],
+    "goal": "G7",
+    "title": "Ten-million-parameter rung at a matched-token budget",
+    "metric": "params and per-domain held-out BPC at matched tokens",
+    "before": "live rung is ~1.2M params; rung 1 (10M, ~200M tokens) is untrained",
+    "task": "Grow from the L0 checkpoint to a ~10M-parameter rung via nested-shell/FFN growth, train on ~200M unique atlas tokens with seed 42 (and matched control at the prior rung), and report per-domain BPC, params, resident/disk bytes, energy/token and latency/token through scripts/wubu_efficiency_pareto.py.",
+    "win_threshold": "Held-out per-domain BPC improves over the matched-token rung-0 control with paired 95% CI excluding zero, max_bn2 < 0.95, and a Pareto win at matched tokens, params and seed."
+  },
+  {
+    "id": "long-output-coherence-live",
+    "pad": "L4",
+    "depends_on": ["scale-rung-ten-million"],
+    "goal": "G7",
+    "title": "256K coherent output on the live trained model",
+    "metric": "repetition_rate_256k and early_consistency_256k with bounded RSS",
+    "before": "smoke fixture: repetition 0.0 PASS, early-consistency 0.000 FAIL; live-model 256K UNMEASURED",
+    "task": "Measure real 262,144-token generation from the L0/L2 checkpoint on the live decode path with the guarded ring, reporting repetition, early/late consistency, peak RSS growth and tok/s. Do not infer from the structural side benchmark.",
+    "win_threshold": "repetition_rate_256k <= 0.05 and early_consistency_256k >= 0.80 (config/usable_targets.json), stream_ring_bounded == 1, peak RSS growth <= 0 MB at 262,144 tokens versus 512 tokens (docs/USABLE_MODEL_DESIGN.md), and the whole run is reproducible from the committed command."
+  },
+  {
+    "id": "agentic-usability-scorecard",
+    "pad": "L5",
+    "depends_on": ["long-output-coherence-live"],
+    "goal": "G7",
+    "title": "Live agentic usability scorecard: tool calls, multi-step tasks, instruction following",
+    "metric": "task success fractions on held-out agentic suites",
+    "before": "agentic targets UNMEASURED; agentic-toolcall-trajectory-adapter covers data only",
+    "task": "Build a held-out, decontaminated agentic evaluation (tool-call schema validity, multi-step task completion, instruction-following probes) executed through the real wubu_fast path, and report per-task pass rates with n and Wilson CIs. Keep training data separate from the eval set.",
+    "win_threshold": "Each sub-score is measured on a real checkpoint and clears chance at p<0.05; tool-call schema validity and multi-step completion are reported separately, never pooled."
+  },
+  {
+    "id": "factual-recall-kb-gate",
+    "pad": "L6",
+    "depends_on": ["agentic-usability-scorecard"],
+    "goal": "G7",
+    "title": "Measured knowledge-base factual recall gate",
+    "metric": "factual recall accuracy on a held-out knowledge split",
+    "before": "knowledge targets UNMEASURED; knowledge-mixed-training-fact-recall covers training mix only",
+    "task": "Index a decontaminated knowledge base with WuBuMemory/WuBuKVFS and evaluate factual recall through the live path on held-out facts with distractors, reporting accuracy per knowledge domain with n and CIs. Verify that recall uses the real model path, not a side dictionary.",
+    "win_threshold": "Held-out factual recall clears chance at p<0.05 with distractor controls, and the same checkpoint does not regress per-domain held-out BPC."
+  },
+  {
+    "id": "hive-outage-resume-gate",
+    "pad": "L8",
+    "depends_on": ["factual-recall-kb-gate"],
+    "goal": "G7",
+    "title": "Hive outage-resume and cross-node checkpoint interchange gate",
+    "metric": "resume loss identity and checkpoint interchange count",
+    "before": "hive cycle and union merge exist; no deterministic kill/resume test proves no lost GPU work",
+    "task": "Add a test that kills a hive training cycle at a saved step, resumes from the hub checkpoint, and asserts the resumed loss trajectory matches the uninterrupted run within tolerance. Add a cross-node checkpoint load round-trip for both peer layouts. Report GPU seconds lost and resume outcome.",
+    "win_threshold": "Kill/resume reproduces the uninterrupted next-5-step loss with max abs delta <= 1e-4 at the same seed and zero corrupted checkpoints; every peer checkpoint round-trips; universal-merge is per-domain non-regressing and Pareto-equal-or-better versus the matched-budget single-node control at matched tokens (409,600), params (exact count), and seed 42, with no metric worse by >0.5% (docs/LIVE_QWEN_BASELINE.md)."
+  }
+]

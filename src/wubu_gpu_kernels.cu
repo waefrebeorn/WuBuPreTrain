@@ -1084,9 +1084,9 @@ static __device__ void wubu_t_nest_quat_rot(const float *raw, const float *x,
 __global__ void wubu_t_nest_fwd_kernel(const float *x, float *y, const float *raw,
                                        size_t rows, size_t D, int identity)
 {
-    extern __shared__ double smem_nest[];
-    double *state = smem_nest;
-    double *sred = smem_nest + 3 * (D ? D : 1);
+    extern __shared__ double dsmem[];
+    double *state = dsmem;
+    double *sred = dsmem + 3 * (D ? D : 1);
     const size_t r = blockIdx.x;
     if (r >= rows) return;
     const float *xp = x + r * D;
@@ -1122,11 +1122,11 @@ __global__ void wubu_t_nest_bwd_kernel(const float *x, float *dy,
                                        const float *raw, float *grad_raw,
                                        size_t rows, size_t D, int identity)
 {
-    extern __shared__ double smem_nest[];
-    double *state = smem_nest;
-    double *grad = smem_nest + D;
-    double *tmp = smem_nest + 2 * D;
-    double *sred = smem_nest + 3 * (D ? D : 1);
+    extern __shared__ double dsmem[];
+    double *state = dsmem;
+    double *grad = dsmem + D;
+    double *tmp = dsmem + 2 * D;
+    double *sred = dsmem + 3 * (D ? D : 1);
     const size_t r = blockIdx.x;
     if (r >= rows) return;
     const float *xp = x + r * D;
@@ -1966,7 +1966,10 @@ __global__ void wubu_t_alpha_grad_kernel(const double *d_ch, const float *alpha_
 }
 
 /* Exact gradient of the golden-ratio nested-shell spread/floor objective with
- * respect to each scalar per-shell curvature alpha_l (CPU parity). */
+ * respect to each scalar per-shell curvature alpha_l.  Mirrors the CPU path
+ * (wubu_shell_curvature_objective + alpha_c chain rule) for every config the
+ * CUDA trainer accepts: the trainer rejects curv_delta_res != 0, so the
+ * effective alpha is the raw per-layer parameter and no suffix-sum applies. */
 static __device__ __forceinline__ double wubu_t_shell_curv_from_alpha(
     double alpha, double c_min_base, double c_min_ratio, unsigned int layer)
 {
@@ -6450,8 +6453,7 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
     } else if (cfg->loxorel != 0u || cfg->mp2s != 0u ||
                cfg->einstein_readout != 0u || cfg->lorentz_readout != 0u) {
         why = "loxorel / mp2s / einstein / lorentz readout unsupported by CUDA trainer";
-    } else if (cfg->product_head_split != 0u || cfg->shell_topk != 0u ||
-               cfg->ternary_proj != 0u) {
+    } else if (cfg->shell_topk != 0u || cfg->ternary_proj != 0u) {
         why = "shell top-k / ternary projection unsupported by CUDA trainer";
     } else if (cfg->curv_router > 2u) {
         why = "curvature router top-k must be 1 or 2 for CUDA trainer";
@@ -6925,6 +6927,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         if (cudaMalloc((void **)&tr->d_tr_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
             goto fail;
         allocs[n_alloc++] = tr->d_tr_pre;
+        tr->device_bytes += tr->L * SD * sizeof(float);
+    }
+    if (tr->nest_transition && tr->lo_nest_rot != SIZE_MAX) {
+        if (cudaMalloc((void **)&tr->d_nest_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_nest_pre;
         tr->device_bytes += tr->L * SD * sizeof(float);
     }
     if (tr->ssm_on) {

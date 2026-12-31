@@ -19,7 +19,7 @@ void wubu_geo_audit_cfg_default(WuBuGeoAuditCfg *cfg)
 {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->enabled = 0;
+    cfg->enabled = 1;
     cfg->every = 100u;
     cfg->dim = 4u;
     cfg->seed = 0x9E3779B97F4A7C15ULL;
