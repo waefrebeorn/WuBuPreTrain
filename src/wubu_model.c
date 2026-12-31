@@ -2506,7 +2506,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.lorentz_mix_init = -6.0f;
     c.product_head_split = 1u;
     c.riem_embed_adam = 1u;
-    c.geo_audit = 0u;
+    c.geo_audit = 1u;
     c.geo_audit_every = 100u;
     c.geo_audit_tol = 1e-4f;
     c.shell_topk = 0u;

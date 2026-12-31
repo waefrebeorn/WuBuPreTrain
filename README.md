@@ -2,7 +2,7 @@
 
 Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Function-level inventory of all 510 WuBuMath exports: [`docs/math/MATH_INVENTORY.md`](docs/math/MATH_INVENTORY.md). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json). Token-level hyperbolic/Euclidean/spherical curvature router (off by default; CPU A/B measured, GPU gate open): [`docs/CURVATURE_TOKEN_ROUTER.md`](docs/CURVATURE_TOKEN_ROUTER.md).
 
-Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations and counts gated by `tests/test_signal_inventory.py`, gate FG).
+Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations, live call sites and counts gated by `tests/test_signal_inventory.py`, gate FG; nested K-ball SSM now WIRED via `--nested-balls`).
 
 G1–G7 Lily Pad roadmap and next-card backlog order: [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
 
@@ -815,6 +815,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: added bounded Poincare-ball Hebbian fast weights (`--continual-hebb`, off by default) and a SHA-256 hash-chained continual-update provenance log (`--continual-ledger`); matched-token A/B on fineweb was +0.0004 BPC, so the feature stays off ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
 - 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope.
 - 2026-12-30: added function-level WuBuMath NN/optimizer/scheduler/entropy inventory and 12 ranked math cards ([docs/math/NN_INVENTORY.md](docs/math/NN_INVENTORY.md), [research/math_cards_nn.json](research/math_cards_nn.json)).
+- 2026-12-31: re-pinned NN_INVENTORY live citations to verified symbols and gated citations, 94-row counts and card schema in `tests/test_math_gap_map.py`.
 
 - 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
 
@@ -839,7 +840,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
-- 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; off by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
+- 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; on by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
 - 2026-12-31: opt-in Lorentz hyperboloid readout (`--lorentz-readout`, default off) wired with exact Poincare↔hyperboloid maps, Minkowski scoring and analytic gradients; CPU pilot +0.0009 BPC worse and slower, GPU A/B pending ([docs/LORENTZ_READOUT.md](docs/LORENTZ_READOUT.md)).
 
 - 2026-12-31: folded into main: swarm-l196-math-manifold-fd-metric-selfcheck, swarm-l180-math-lorentz-readout-branch, swarm-l197-math-deep-signal-fix, swarm-l192-math-nested-ball-curvature-ladder.
@@ -894,6 +895,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+- 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
 
 - 2026-12-31: all WuBu geometric designs are ON by default in the live model config (product head split, RiemAdam readout, geodesic decode, hyp RMSNorm/RoPE, transport, curv router + curv-MoE, shell ladder, Lorentz readout, nested-ball SSM, LLB, shell router); see [docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md).
 
@@ -905,3 +907,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
 
 - 2026-12-31: folded into main: feat/swarm-l98-us-free-gpu, swarm-l217-math-nested-ball-curvature-ladder-fix, swarm-l229-port-185e61fd, swarm-l230-audit-M-1798710200, swarm-l211-math-nested-multiball-ssm-fix, swarm-l231-audit-N0-1798704256, swarm-l233-north-star, swarm-l238-math-deep-tests-fix, swarm-l236-math-deep-core-fix, swarm-l235-port-c9d77a1b, swarm-l241-port-46230d0c.
+
+- 2026-12-31: folded into main: swarm-l237-math-deep-signal-fix, swarm-l239-math-deep-nn-fix, swarm-l240-math-manifold-fd-metric-selfcheck, swarm-l235-port-c9d77a1b, swarm-l247-port-c9d32ec4.
