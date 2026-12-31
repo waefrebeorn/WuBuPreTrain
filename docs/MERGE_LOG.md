@@ -154,3 +154,5 @@
 - 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
 
 - 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
