@@ -1966,14 +1966,14 @@ int wubu_ball_ssm_nested_backward_full(const WuBuBallSsmCfg *cfg,
     for (size_t token = tokens; status == 0 && token-- > 0u;) {
         const double *ht = history + (token + 1u) * dim;
         double norm = ssm_norm(ht, cfg->dim);
+        double scaled_norm = cfg->tangent_scale * norm;
         for (size_t index = 0; index < dim; index++) {
             scaled[index] = cfg->tangent_scale * ht[index];
             dout[index] = 0.0;
         }
         /* Rebuild the mixed output for this token and the per-ball penalty. */
         for (uint32_t k = 0; k < balls && status == 0; k++) {
-            status = ssm_exp0_scaled_at_curv(cfg, scaled, norm,
-                                             cfg->tangent_scale,
+            status = ssm_exp0_scaled_at_curv(cfg, scaled, scaled_norm, 1.0,
                                              nested->curvature[k], ball);
             if (status != 0) break;
             for (size_t index = 0; index < dim; index++) {
@@ -1988,29 +1988,26 @@ int wubu_ball_ssm_nested_backward_full(const WuBuBallSsmCfg *cfg,
         double curvature_terms[WUBU_BALL_SSM_MAX_NESTED];
         for (uint32_t k = 0; k < balls; k++) curvature_terms[k] = 0.0;
         for (uint32_t k = 0; k < balls && status == 0; k++) {
-            status = ssm_exp0_scaled_at_curv(cfg, scaled, norm,
-                                             cfg->tangent_scale,
+            status = ssm_exp0_scaled_at_curv(cfg, scaled, scaled_norm, 1.0,
                                              nested->curvature[k], ball);
             if (status != 0) break;
             double dw = 0.0;
             for (size_t index = 0; index < dim; index++) {
                 dw += dout[index] * cfg->output_gain * ball[index];
-                grad_ball[index] = weights[k] * dout[index];
+                grad_ball[index] = weights[k] * dout[index] * cfg->output_gain;
             }
             gate_raw_grad[k] += dw;
             double df_dc = ssm_exp0_curvature_derivative(
-                nested->curvature[k], norm, cfg->eps);
+                nested->curvature[k], scaled_norm, cfg->eps);
             double dcurv = 0.0;
             for (size_t index = 0; index < dim; index++) {
-                dcurv += grad_ball[index] * scaled[index] * df_dc *
-                         cfg->output_gain;
+                dcurv += grad_ball[index] * scaled[index] * df_dc;
             }
             curvature_terms[k] += dcurv;
             WuBuBallSsmCfg ck = *cfg;
             ck.curvature = nested->curvature[k];
             for (size_t index = 0; index < dim; index++) {
-                grad_scaled[index] = grad_ball[index] * cfg->output_gain *
-                                     cfg->tangent_scale;
+                grad_scaled[index] = grad_ball[index] * cfg->tangent_scale;
             }
             ssm_exp0_vjp(&ck, scaled, grad_scaled, grad_scaled);
             for (size_t index = 0; index < dim; index++) {
