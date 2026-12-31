@@ -774,3 +774,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
 - 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l174-usable-output-fix, swarm-l177-math-geodesic-shared-decoding.

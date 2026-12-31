@@ -146,3 +146,5 @@
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l174-usable-output-fix, swarm-l177-math-geodesic-shared-decoding.
