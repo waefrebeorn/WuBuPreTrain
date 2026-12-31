@@ -43,11 +43,37 @@ JOBS="${WUBU_PROBE_JOBS:-$(nproc 2>/dev/null || echo 2)}"
 if [ "$JOBS" -gt 4 ]; then JOBS=4; fi
 SCALE="${WUBU_PROBE_SCALE:-1}"
 STEPS="${WUBU_PROBE_STEPS:-3}"
+
+# Real-checkpoint throughput gate.  A normal CUDA_PROBE PASS must exercise and
+# enforce the real-checkpoint benchmark; set WUBU_PROBE_ALLOW_NO_CKPT=1 to
+# record an explicit operator skip when no checkpoint is available.
+CKPT="${WUBU_PROBE_CKPT:-}"
+if [ -z "$CKPT" ] && [ -f "$ROOT_DIR/peers/grokbot/wubu.wubu" ]; then
+  CKPT="$ROOT_DIR/peers/grokbot/wubu.wubu"
+fi
+SKIP_REAL_CKPT=0
+if [ -z "$CKPT" ]; then
+  if [ "${WUBU_PROBE_ALLOW_NO_CKPT:-0}" = "1" ]; then
+    SKIP_REAL_CKPT=1
+    echo "[cuda-probe] real-ckpt SKIPPED (WUBU_PROBE_ALLOW_NO_CKPT=1)"
+  else
+    fail "WUBU_PROBE_CKPT is unset and no default checkpoint is present; set WUBU_PROBE_CKPT=<path> or WUBU_PROBE_ALLOW_NO_CKPT=1 to skip the throughput gate explicitly"
+  fi
+fi
+BASELINE_TOK_S="${WUBU_PROBE_BASELINE_TOK_S:-586.7}"
+MIN_SPEEDUP="${WUBU_PROBE_MIN_SPEEDUP:-20}"
+if [ -z "${WUBU_PROBE_MIN_TOK_S:-}" ]; then
+  MIN_TOK_S="$(python3 -c "print(f'{float(${BASELINE_TOK_S}) * float(${MIN_SPEEDUP}):.1f}')")"
+else
+  MIN_TOK_S="$WUBU_PROBE_MIN_TOK_S"
+fi
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wubu_cuda_probe.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
 echo "[cuda-probe] nvcc=$(command -v nvcc) jobs=$JOBS scale=$SCALE steps=$STEPS"
+echo "[cuda-probe] throughput gate: baseline=${BASELINE_TOK_S} tok/s x${MIN_SPEEDUP} -> min=${MIN_TOK_S} tok/s ckpt=${CKPT:-<none>}"
 nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null \
   | sed 's/^/[cuda-probe] gpu: /'
 
@@ -163,6 +189,7 @@ fi
 
 echo "[cuda-probe] running model probe"
 WUBU_PROBE_REQUIRE_CUDA=1 WUBU_PROBE_SCALE="$SCALE" WUBU_PROBE_STEPS="$STEPS" \
+  WUBU_PROBE_CKPT="$CKPT" WUBU_PROBE_MIN_TOK_S="$MIN_TOK_S" \
   "$WORK/test_wubu_cuda_probe" 2>&1 | tee "$WORK/probe.log"
 probe_rc=${PIPESTATUS[0]}
 if [ "$probe_rc" -ne 0 ]; then
@@ -184,6 +211,16 @@ if ! grep -q '^\[cuda-probe\] live-checkpoint ' "$WORK/probe.log"; then
 fi
 if ! grep -q '^\[cuda-probe\] live-checkpoint .*on_device=yes' "$WORK/probe.log"; then
   fail "live-checkpoint geometry training did not run on device"
+fi
+
+# --- 4. Batched parity + real-checkpoint throughput gate -------------------
+if [ "$SKIP_REAL_CKPT" = "1" ]; then
+  python3 scripts/wubu_cuda_probe_gate.py --log "$WORK/probe.log" \
+    --allow-missing-real-ckpt || fail "probe log failed the batched-parity gate"
+else
+  python3 scripts/wubu_cuda_probe_gate.py --log "$WORK/probe.log" \
+    --min-tok-s "$MIN_TOK_S" \
+    || fail "probe log failed the batched-parity / real-ckpt throughput gate"
 fi
 
 echo "CUDA_PROBE PASS"
