@@ -6528,28 +6528,6 @@ int main(int argc, char **argv)
             pretrain_ov.layer_transport = true;
             pretrain_ov.has_layer_transport = true;
         }
-        else if (strcmp(argv[i], "--shell-scale") == 0 && i + 1 < argc) {
-            const char *sv = argv[++i];
-            pretrain_ov.shell_scale = (strcmp(sv, "PHI") == 0 || strcmp(sv, "phi") == 0)
-                                    ? 1.6180339887498948482 : atof(sv);
-            if (pretrain_ov.shell_scale <= 0.0) pretrain_ov.shell_scale = 1.0;
-            pretrain_ov.has_shell_scale = true;
-        }
-        else if (strcmp(argv[i], "--shell-spread-lambda") == 0 && i + 1 < argc) {
-            pretrain_ov.shell_spread_lambda = atof(argv[++i]);
-            if (pretrain_ov.shell_spread_lambda < 0.0) pretrain_ov.shell_spread_lambda = 0.0;
-            pretrain_ov.has_shell_spread_lambda = true;
-        }
-        else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
-            pretrain_ov.shell_schedule_warmup = atoi(argv[++i]);
-            if (pretrain_ov.shell_schedule_warmup < 0) pretrain_ov.shell_schedule_warmup = 0;
-            pretrain_ov.has_shell_schedule_warmup = true;
-        }
-        else if (strcmp(argv[i], "--shell-schedule-decay") == 0 && i + 1 < argc) {
-            pretrain_ov.shell_schedule_decay = atof(argv[++i]);
-            if (pretrain_ov.shell_schedule_decay < 0.0) pretrain_ov.shell_schedule_decay = 0.0;
-            pretrain_ov.has_shell_schedule_decay = true;
-        }
         else if (strcmp(argv[i], "--llb-dt") == 0 && i + 1 < argc) {
             pretrain_ov.llb_dt = atof(argv[++i]);
             if (pretrain_ov.llb_dt <= 0.0) pretrain_ov.llb_dt = 1.0;

@@ -15267,7 +15267,8 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
         h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
     }
-    if (cfg->shell_scale != 1.0f) {
+    if (cfg->shell_scale != 1.0f || cfg->shell_spread_lambda > 0.0f ||
+        cfg->shell_schedule_warmup != 0u || cfg->shell_schedule_decay > 0.0f) {
         h = fnv1a_update(h, &cfg->shell_scale, sizeof(cfg->shell_scale));
         h = fnv1a_update(h, &cfg->shell_spread_lambda, sizeof(cfg->shell_spread_lambda));
         h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
