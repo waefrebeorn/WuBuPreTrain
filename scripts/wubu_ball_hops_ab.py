@@ -54,7 +54,8 @@ def ci95(deltas):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--checkpoint", default="",
+                    help="optional warm-start checkpoint (omit for same-seed scratch control)")
     ap.add_argument("--train-file", required=True)
     ap.add_argument("--domain", action="append", required=True,
                     help="name=path (repeatable)")
@@ -97,7 +98,7 @@ def main(argv=None):
             fh.write(line + "\n")
 
     tokens = args.steps * args.batch * 128
-    log(f"# ball-hops A/B ckpt={args.checkpoint} hops={args.hops} "
+    log(f"# ball-hops A/B ckpt={args.checkpoint or 'fresh-same-seed'} hops={args.hops} "
         f"seeds={seeds} steps={args.steps} tokens/run={tokens} "
         f"gpu={args.gpu_backend}:{args.gpu_device}")
     arms = [("baseline", 0), ("hop", args.hops)]
@@ -107,13 +108,15 @@ def main(argv=None):
         for arm, hops in arms:
             ckpt = out_dir / f"{arm}_seed{seed}.wubu"
             cmd = [
-                str(binary), "--train", args.train_file, "--resume", args.checkpoint,
+                str(binary), "--train", args.train_file,
                 "--save", str(ckpt), "--steps", str(args.steps),
                 "--batch", str(args.batch), "--workers", str(args.workers),
                 "--lr", f"{args.lr:g}", "--seed", str(seed),
                 "--gpu-backend", args.gpu_backend, "--gpu-device", str(args.gpu_device),
                 "--schedule", "wsd", "--wsd-decay-frac", "0", "--ball-hops", str(hops),
             ]
+            if args.checkpoint:
+                cmd += ["--resume", args.checkpoint]
             p, elapsed = run(cmd)
             out = p.stdout + p.stderr
             m = TRAIN_RE.search(out)
