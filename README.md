@@ -4,7 +4,7 @@ Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`
 
 Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations, live call sites and counts gated by `tests/test_signal_inventory.py`, gate FG; nested K-ball SSM now WIRED via `--nested-balls`).
 
-G1–G7 Lily Pad roadmap and next-card backlog order: [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
+G1–G7 Lily Pad roadmap and next-card backlog order (validated by `scripts/wubu_roadmap_scheduler.py`): [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
 
@@ -914,3 +914,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l245-gap-round-1-fix.
 
 - 2026-12-31: folded into main: swarm-l251-audit-N0-1798732388.
+
+- 2026-12-31: folded into main: swarm-l250-north-star-fix.

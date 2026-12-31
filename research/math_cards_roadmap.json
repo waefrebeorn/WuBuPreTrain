@@ -1,15 +1,19 @@
 [
   {
     "id": "g7-usable-live-baseline",
+    "pad": "L0",
+    "depends_on": [],
     "goal": "G7",
     "title": "Freeze a real trained checkpoint as the G7 baseline and fill the scorecard",
     "metric": "scorecard provenance + per-domain BPC + Pareto record (params, resident/disk bytes, energy/token, latency/token)",
     "before": "G7 targets beyond the smoke fixture are UNMEASURED or FAIL; no real checkpoint is pinned as the roadmap baseline",
-    "task": "Select a real trained .wubu checkpoint, record its path and SHA-256, and run scripts/wubu_usable_scorecard.py and scripts/wubu_efficiency_pareto.py measure against it. Record every PASS/FAIL/UNMEASURED honestly in obj/gate/usable_measurements.json and docs/NOW.md. Do not substitute smoke-fixture values for live values. This baseline is the before-number for every later G7 card.",
-    "win_threshold": "A committed artifact lists the checkpoint SHA, per-domain held-out BPC, params, resident/disk bytes, energy/token and latency/token; every G7 target has a real measured value or an explicit UNMEASURED badge, with zero smoke values presented as live."
+    "task": "Select a real trained .wubu checkpoint, record its path and SHA-256, and run scripts/wubu_usable_scorecard.py and scripts/wubu_efficiency_pareto.py measure against it. Record every PASS/FAIL/UNMEASURED honestly in obj/gate/usable_scorecard.json and docs/NOW.md. Do not substitute smoke-fixture values for live values. This baseline is the before-number for every later G7 card.",
+    "win_threshold": "A committed artifact lists the checkpoint SHA, per-domain held-out BPC, params, resident/disk bytes, energy/token and latency/token; every G7 target has a real measured value or an explicit UNMEASURED badge, with 0 smoke values presented as live."
   },
   {
     "id": "ckpt-config-capacity-lift",
+    "pad": "L1",
+    "depends_on": ["g7-usable-live-baseline"],
     "goal": "G7",
     "title": "Make the live model capacity limits configurable and backward compatible",
     "metric": "WUBU_MODEL_MAX_VOCAB, WUBU_MODEL_MAX_LAYERS, WUBU_CKPT_MAX_BYTES",
@@ -19,15 +23,19 @@
   },
   {
     "id": "longctx-cuda-state-carry",
+    "pad": "L2",
+    "depends_on": ["ckpt-config-capacity-lift"],
     "goal": "G7",
     "title": "CUDA paged/state-carry contract for million-token context",
     "metric": "attn_window tokens per layer and CUDA max accepted context",
     "before": "CUDA trainer rejects attn_window > 64 and delta_rank > 64 and retains full-sequence K/V; 1M context is a CPU side contract",
     "task": "Implement a bounded paged/state-carry KV path in the CUDA trainer that accepts attn_window >= 1024 and streams a 1,048,576-token input without full-sequence K/V residency, with CPU parity on logits for a fixed slice. Report peak device and host bytes and throughput.",
-    "win_threshold": "CUDA accepts attn_window >= 1024 and a 1M-token stream with bounded memory growth; logits match the CPU path within a configured tolerance; a trained 1M-token needle/multi-needle probe clears chance at p<0.05."
+    "win_threshold": "CUDA accepts attn_window >= 1024 and streams 1,048,576 tokens with peak device bytes <= 1.01x the 8,192-token run; CPU logits match the fixed slice with max abs diff <= 1e-3; peak host bytes and throughput are printed."
   },
   {
     "id": "context-extension-train-schedule",
+    "pad": "L2",
+    "depends_on": ["longctx-cuda-state-carry"],
     "goal": "G7",
     "title": "Progressive context-extension training schedule for the live model",
     "metric": "ctx_len and held-out per-domain BPC at each context stage",
@@ -37,6 +45,8 @@
   },
   {
     "id": "subword-vocab-rung",
+    "pad": "L3",
+    "depends_on": ["ckpt-config-capacity-lift"],
     "goal": "G7",
     "title": "Subword vocabulary rung with comparable BPC accounting",
     "metric": "vocab size and bits-per-byte at matched data",
@@ -46,6 +56,8 @@
   },
   {
     "id": "scale-rung-ten-million",
+    "pad": "L3",
+    "depends_on": ["subword-vocab-rung", "ckpt-config-capacity-lift"],
     "goal": "G7",
     "title": "Ten-million-parameter rung at a matched-token budget",
     "metric": "params and per-domain held-out BPC at matched tokens",
@@ -55,15 +67,19 @@
   },
   {
     "id": "long-output-coherence-live",
+    "pad": "L4",
+    "depends_on": ["scale-rung-ten-million"],
     "goal": "G7",
     "title": "256K coherent output on the live trained model",
     "metric": "repetition_rate_256k and early_consistency_256k with bounded RSS",
     "before": "smoke fixture: repetition 0.0 PASS, early-consistency 0.000 FAIL; live-model 256K UNMEASURED",
     "task": "Measure real 262,144-token generation from the L0/L2 checkpoint on the live decode path with the guarded ring, reporting repetition, early/late consistency, peak RSS growth and tok/s. Do not infer from the structural side benchmark.",
-    "win_threshold": "Repetition <= configured limit, early/late consistency clears the documented target, peak RSS growth is bounded, and the whole run is reproducible from the committed command."
+    "win_threshold": "repetition_rate_256k <= 0.05 and early_consistency_256k >= 0.80 (config/usable_targets.json), stream_ring_bounded == 1, peak RSS growth <= 0 MB at 262,144 tokens versus 512 tokens (docs/USABLE_MODEL_DESIGN.md), and the whole run is reproducible from the committed command."
   },
   {
     "id": "agentic-usability-scorecard",
+    "pad": "L5",
+    "depends_on": ["long-output-coherence-live"],
     "goal": "G7",
     "title": "Live agentic usability scorecard: tool calls, multi-step tasks, instruction following",
     "metric": "task success fractions on held-out agentic suites",
@@ -73,6 +89,8 @@
   },
   {
     "id": "factual-recall-kb-gate",
+    "pad": "L6",
+    "depends_on": ["agentic-usability-scorecard"],
     "goal": "G7",
     "title": "Measured knowledge-base factual recall gate",
     "metric": "factual recall accuracy on a held-out knowledge split",
@@ -82,11 +100,13 @@
   },
   {
     "id": "hive-outage-resume-gate",
+    "pad": "L8",
+    "depends_on": ["factual-recall-kb-gate"],
     "goal": "G7",
     "title": "Hive outage-resume and cross-node checkpoint interchange gate",
     "metric": "resume loss identity and checkpoint interchange count",
     "before": "hive cycle and union merge exist; no deterministic kill/resume test proves no lost GPU work",
     "task": "Add a test that kills a hive training cycle at a saved step, resumes from the hub checkpoint, and asserts the resumed loss trajectory matches the uninterrupted run within tolerance. Add a cross-node checkpoint load round-trip for both peer layouts. Report GPU seconds lost and resume outcome.",
-    "win_threshold": "Kill/resume reproduces the uninterrupted loss within tolerance with zero corrupted checkpoints; every peer checkpoint round-trips; universal-merge remains per-domain non-regressing and Pareto-equal-or-better."
+    "win_threshold": "Kill/resume reproduces the uninterrupted next-5-step loss with max abs delta <= 1e-4 at the same seed and zero corrupted checkpoints; every peer checkpoint round-trips; universal-merge is per-domain non-regressing and Pareto-equal-or-better versus the matched-budget single-node control at matched tokens (409,600), params (exact count), and seed 42, with no metric worse by >0.5% (docs/LIVE_QWEN_BASELINE.md)."
   }
 ]
