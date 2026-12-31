@@ -168,6 +168,10 @@ well under 1 second per MB, so the trainer is not waiting on ingest.
     make -j2 wubu-fast
     ./scripts/check_all_headers.sh
 
+The live `--train` path records the corpus SHA-256 through
+`wubu_ingest_sha256_hex` and prints `[WuBu ingest] source=... sha256=...`, so
+the ingest core is wired into the production entrypoint rather than tests only.
+
 ## 9. Known limits
 
 - Remote media is capped per frame (`--media-max-bytes` / `max_frame_bytes`).

@@ -226,3 +226,7 @@
 - 2026-12-31: folded into main: swarm-l210-ingest-any-fix.
 
 - 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
+
+- 2026-12-31: folded into main: swarm-l225-gap-round-1.
+
+- 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.

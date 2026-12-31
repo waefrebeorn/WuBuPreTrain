@@ -36,12 +36,13 @@ Owned module: [`include/wubu_speech_duplex.h`](../include/wubu_speech_duplex.h),
 
 ## Public-data emotion experiment
 
-Data: public RAVDESS speech-only WAVs (16-bit PCM, 48 kHz, 24 actors; only
-actors 01-07 were present locally in this run, 409 files). The split is
-actor-disjoint: actors 01-04 train, actors 05-07 test. Features are the mean
-log-mel spectrum from `WuBuSpeechStream` over each clip (`feature_dim=40`,
-8 emotion classes, no transcript text). Training is 400 epochs of SGD on the
-linear softmax head (`learning_rate=0.05`, `l2=1e-4`).
+Data: public RAVDESS speech-only WAVs from Zenodo record 1188976
+(`Audio_Speech_Actors_01-24.zip`, 16-bit PCM, 48 kHz, all 24 actors, 1,440
+clips). The split is actor-disjoint: actors 01-04 train (240 clips), actors
+05-24 test (1,200 clips). Features are the mean log-mel spectrum from
+`WuBuSpeechStream` over each clip (`feature_dim=80`, 8 emotion classes, no
+transcript text). Training is 400 epochs of SGD on the linear softmax head
+(`learning_rate=0.05`, `l2=1e-4`).
 
 Run with the archive present:
 
@@ -49,21 +50,22 @@ Run with the archive present:
 WUBU_RAVDESS_DIR=/tmp/ravdess ./test_speech_duplex
 ```
 
-Measured (actor-disjoint 01-04 train / 05-07 test, 240 train / 169 test):
+Measured (actor-disjoint 01-04 train / 05-24 test, 240 train / 1,200 test):
 
 | Metric | Before (no speech duplex head) | After (linear mel head) |
 |---|---:|---:|
-| 8-class emotion accuracy | 0.125 (chance) | **0.2485** |
-| 8-class macro-F1 | 0.125 (chance) | **0.2303** |
-| 8-class UAR | 0.125 (chance) | **0.2388** |
-| Majority-class baseline | 0.1420 | 0.1420 |
+| 8-class emotion accuracy | 0.125 (chance) | **0.2975** |
+| 8-class macro-F1 | 0.125 (chance) | **0.2853** |
+| 8-class UAR | 0.125 (chance) | **0.2906** |
+| Majority-class baseline | 0.1333 | 0.1333 |
 | Train accuracy | n/a | 1.0000 (overfit caveat) |
 
-This is a weak, honest positive: above chance (~2x) but far below the
-0.70 / 0.55 target. It is one linear head on mean/std log-mel over only
-4 train actors, so the 1.000 train accuracy shows it memorized speaker
-identity; a larger speaker-disjoint corpus and a nonlinear/transformer head
-are required before claiming a usable emotion classifier.
+This is a weak, honest positive: above chance (~2.4x) and above the majority
+baseline, but far below the 0.70 / 0.55 target. It is one linear head on
+mean/std log-mel over only 4 train actors, so the 1.000 train accuracy shows
+it memorized speaker identity; a larger speaker-disjoint train corpus and a
+nonlinear/transformer head are required before claiming a usable emotion
+classifier.
 
 ### Efficiency at the measured operating point
 
@@ -91,7 +93,7 @@ Pareto win:
 | Duplex turn-taking 4-class macro-F1 (natural overlapping dialogues) | >= 0.65 | UNMEASURED (causal heuristic only; no dialogue corpus yet) |
 | Interruption response latency | <= 300 ms | 20 ms hop wired in the timeline; natural-dialogue response rate UNMEASURED |
 | Interruption response rate | >= 95% | UNMEASURED (heuristic barge-in is wired; needs duplicated-speech corpus) |
-| RAVDESS/CREMA-D emotion accuracy / UAR | >= 0.70 / >= 0.55 | **0.2485 / 0.2388** (actor-disjoint RAVDESS, n=169; above chance, target FAIL) |
+| RAVDESS/CREMA-D emotion accuracy / UAR | >= 0.70 / >= 0.55 | **0.2975 / 0.2906** (actor-disjoint RAVDESS, n=1,200; above chance, target FAIL) |
 | TTS intelligibility (WuBu ASR WER round-trip) | <= 0.20 | UNMEASURED (no trained TTS decoder; self-ASR alone would be circular) |
 | Shared-manifold cross-modal retrieval | above chance-corrected threshold | UNMEASURED (speech + RGB token path not trained) |
 
@@ -102,7 +104,12 @@ make -j2 wubu-fast
 ./scripts/check_all_headers.sh
 make -j2 test_speech_duplex
 WUBU_RAVDESS_DIR=/tmp/ravdess ./test_speech_duplex
+./wubu_fast --speech --speech-frames 8
 ```
+
+The live `--speech` path runs the duplex session over the same synthesized
+tone and reports `duplex_hops`, `duplex_overlap_ms`, barge-ins, and the
+emotion/prosody state alongside the codec SNR; `ok=0` fails the command.
 
 ## Caveats
 
@@ -115,5 +122,6 @@ WUBU_RAVDESS_DIR=/tmp/ravdess ./test_speech_duplex
   mapped to existing WuBu modules but not yet measured end to end. Only the
   streaming duplex timeline and the learned emotion/prosody direction set are
   exercised by the new tests.
-- RAVDESS actors 08-24 were not present locally; numbers use the available
-  409 WAVs and an actor-disjoint 01-04/05-07 split.
+- RAVDESS numbers use the full public archive (24 actors, 1,440 clips) with an
+  actor-disjoint 01-04/05-24 split; the test set (1,200 clips) is 20 speakers
+  the head never saw.

@@ -787,6 +787,10 @@ eval-usable-scorecard: wubu_fast
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_usable_scorecard.py --bin ./wubu_fast \
 	  --json-out $(WUBU_GATE_DIR)/usable_scorecard.json
+# G7 gap ledger: aggregates every source of truth into docs/GAP_LEDGER.md.
+eval-gap-ledger:
+	@$(PYTHON) scripts/wubu_gap_ledger.py --scorecard $(WUBU_GATE_DIR)/usable_scorecard.json \
+	  --out-json $(WUBU_GATE_DIR)/gap_ledger.json
 # Gate AS: wubuos irreversible-effect outbox contract gate.
 WUBU_EFFECT_OUTBOX_MAX_VIOLATIONS   ?= 0
 WUBU_EFFECT_OUTBOX_MIN_CONTRACT_PCT ?= 100.0

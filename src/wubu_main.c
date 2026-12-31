@@ -38,6 +38,9 @@
 #include "wubu_omni_world.h"
 #include "wubu_omni_reason.h"
 #include "wubu_omni_systems.h"
+#include "wubu_omni_canvas.h"
+#include "wubu_ingest.h"
+#include "wubu_speech_duplex.h"
 #include "wubu_os_tool_rl.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
@@ -4236,13 +4239,56 @@ static int wubu_cli_speech_run(uint64_t seed, uint32_t frames, double min_snr_db
     double snr = wubu_speech_snr_db(signal, recon, total);
     double audio_s = (double)total / (double)cfg.sample_rate;
     double rtf = audio_s > 0.0 ? stream.process_seconds / audio_s : 0.0;
-    int finite = isfinite(snr) && isfinite(rtf) && isfinite(stream.max_bn2);
-    int ok = (!bad && finite && wubu_speech_snr_ok(&cfg, signal, recon, total) == 1 &&
+
+    WuBuSpeechDuplexCfg duplex_cfg;
+    wubu_speech_duplex_default_cfg(&duplex_cfg);
+    duplex_cfg.hop_ms = (double)cfg.hop_len * 1000.0 / (double)cfg.sample_rate;
+    WuBuSpeechDuplexSession duplex;
+    memset(&duplex, 0, sizeof(duplex));
+    int duplex_rc = wubu_speech_duplex_session_init(&duplex, &duplex_cfg, &cfg);
+    uint32_t duplex_hops = 0u;
+    if (duplex_rc == WUBU_SPEECH_DUPLEX_OK) {
+        for (uint32_t pos = 0u; pos < total; pos += cfg.hop_len) {
+            const double *speak = (pos >= total / 2u) ? (signal + pos) : NULL;
+            WuBuSpeechTimelineEntry listen_entry;
+            WuBuSpeechTimelineEntry speak_entry;
+            memset(&listen_entry, 0, sizeof(listen_entry));
+            memset(&speak_entry, 0, sizeof(speak_entry));
+            if (wubu_speech_duplex_session_push_hop(
+                    &duplex, signal + pos, speak, cfg.hop_len,
+                    WUBU_SPEECH_TURN_NONE, &listen_entry,
+                    &speak_entry) != WUBU_SPEECH_DUPLEX_OK) {
+                duplex_rc = WUBU_SPEECH_DUPLEX_EINVAL;
+                break;
+            }
+            duplex_hops++;
+        }
+    }
+    uint64_t duplex_barge = (duplex_rc == WUBU_SPEECH_DUPLEX_OK)
+                                ? wubu_speech_timeline_barge_in_events(&duplex.timeline)
+                                : 0u;
+    double duplex_overlap_ms = (duplex_rc == WUBU_SPEECH_DUPLEX_OK)
+                                   ? wubu_speech_timeline_overlap_ms(&duplex.timeline)
+                                   : 0.0;
+    uint32_t duplex_emotion = duplex.last_emotion_class;
+    double duplex_prob = duplex.last_emotion_prob;
+    int duplex_ok = duplex_rc == WUBU_SPEECH_DUPLEX_OK && duplex_hops == frames &&
+                    isfinite(duplex_prob) && duplex_overlap_ms >= 0.0;
+
+    int finite = isfinite(snr) && isfinite(rtf) && isfinite(stream.max_bn2) &&
+                 isfinite(duplex_overlap_ms) && isfinite(duplex_prob);
+    int ok = (!bad && finite && duplex_ok &&
+              wubu_speech_snr_ok(&cfg, signal, recon, total) == 1 &&
               stream.max_bn2 < cfg.max_bn2);
     printf("[WuBu SPEECH] frames=%u samples=%u snr_db=%.3f max_bn2=%.4f "
-           "rtf=%.4f emitted=%u ok=%d\n",
-           frames, total, snr, stream.max_bn2, rtf, out_total, ok);
+           "rtf=%.4f emitted=%u duplex_hops=%u duplex_overlap_ms=%.3f "
+           "duplex_barge=%llu duplex_emotion=%u duplex_prob=%.4f ok=%d\n",
+           frames, total, snr, stream.max_bn2, rtf, out_total, duplex_hops,
+           duplex_overlap_ms, (unsigned long long)duplex_barge, duplex_emotion,
+           duplex_prob, ok);
     fflush(stdout);
+    if (duplex_rc == WUBU_SPEECH_DUPLEX_OK)
+        wubu_speech_duplex_session_destroy(&duplex);
     free(signal);
     free(recon);
     wubu_speech_stream_destroy(&stream);
@@ -4846,12 +4892,18 @@ static int run_omni_systems_mode(uint64_t seed)
     double macro_loss = 0.0, mean_chi = 0.0;
     rc |= wubu_sys_telemetry_json(&tel, json, sizeof(json), &macro_loss, &mean_chi);
     uint64_t h = wubu_sys_hash_bytes(rgb, sizeof(rgb), seed);
-    bool finite = isfinite(macro_loss) && isfinite(mean_chi);
+    uint8_t canvas_out[16u * 16u * 3u];
+    double canvas_db = 0.0;
+    int canvas_rc = wubu_omni_canvas_codec_roundtrip(
+        (int)WUBU_MOD_IMAGE, rgb, sizeof(rgb), canvas_out,
+        sizeof(canvas_out), &canvas_db);
+    bool finite = isfinite(macro_loss) && isfinite(mean_chi) &&
+                  isfinite(canvas_db);
     printf("[WuBu OMNI-SYSTEMS] synth_digest=%016llx hash=%016llx macro_loss=%.4f "
-           "mean_chi=%.4f finite=%d rc=%d\n",
+           "mean_chi=%.4f canvas_codec_db=%.3f canvas_rc=%d finite=%d rc=%d\n",
            (unsigned long long)digest, (unsigned long long)h, macro_loss, mean_chi,
-           finite ? 1 : 0, rc);
-    return (rc == 0 && finite && digest != 0u && h != 0u) ? 0 : 1;
+           canvas_db, canvas_rc, finite ? 1 : 0, rc);
+    return (rc == 0 && canvas_rc == 0 && finite && digest != 0u && h != 0u) ? 0 : 1;
 }
 
 static int run_omni_unify_mode(uint64_t seed)
@@ -8625,6 +8677,10 @@ int main(int argc, char **argv)
                 free(val_buf);
                 return 1;
             }
+            char train_sha[65];
+            wubu_ingest_sha256_hex(train_buf, train_len, train_sha);
+            printf("[WuBu ingest] source=%s bytes=%zu sha256=%s\n",
+                   train_path, train_len, train_sha);
             bool runtime_wired = (elr_one_loop_frac > 0.0) || riemann_opt || curriculum;
             if (scale_cfg.mode == WUBU_SCALE_MODE_OFF && !runtime_wired) {
                 rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &st);
