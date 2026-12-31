@@ -13867,6 +13867,11 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "layer.%zu.delta.be", l);
             ADD_TENSOR(nm, base + m->lo_delta_be, m->cfg.n_heads);
         }
+        if (m->lo_moe_proto != SIZE_MAX) {
+            const size_t n_e = (size_t)m->cfg.curv_moe_experts;
+            snprintf(nm, sizeof(nm), "L%zu.moe_proto", l); ADD_TENSOR(nm, base + m->lo_moe_proto, n_e * D);
+            snprintf(nm, sizeof(nm), "L%zu.moe_curv",  l); ADD_TENSOR(nm, base + m->lo_moe_curv,  n_e);
+        }
         if (m->lo_ssm_contraction_w != SIZE_MAX) {
             snprintf(nm, sizeof(nm), "L%zu.ssm.contraction_w", l); ADD_TENSOR(nm, base + m->lo_ssm_contraction_w, D);
             snprintf(nm, sizeof(nm), "L%zu.ssm.contraction_b", l); ADD_TENSOR(nm, base + m->lo_ssm_contraction_b, D);
