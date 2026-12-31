@@ -133,3 +133,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l174_usable_output_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
 - swarm_l181_math_layer_parallel_transport: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_wubu_val 0.0000 -> +0.0036 (fineweb +0.0011, gate <= -0.010) (worker-reported)
 - swarm_l175_math_product_head_split_ab: GOAL G1 | OUTCOME negative | METRIC mean_paired_heldout_bpc_delta_arm_minus_baseline 0.0000 -> +5.5600 (worker-reported)
+- geodesic-shared-decoding (swarm-l177): G1 matched-token A/B negative — mean paired val BPC +0.0083 worse than tied-Euclidean control (2.05M tok, seeds 42-44, base d128, CUDA path implemented but CPU run here); worst domain fineweb +0.0421; max_bn2 0.755; landed disabled (docs/GEODESIC_SHARED_DECODING.md)
