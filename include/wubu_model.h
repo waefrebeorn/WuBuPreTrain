@@ -230,6 +230,16 @@ typedef struct WuBuConfig {
     uint32_t output_ngram_ban;         /* n>=2: hard-ban already-emitted n-grams */
     float    output_drift_clip;        /* >0.0: L2 ceiling on carried hidden state */
     uint32_t output_drift_interval;    /* >0: enforce the drift clip every K steps */
+    /* Shared input/output Poincare geodesic vocabulary decoding (off by default).
+     * logits[t,v] = -d_c(exp_0^c(xf_t), exp_0^c(emb_v))^2 / tau with a learned
+     * positive tau = exp(log_tau) clamped to [tau_min, tau_max] and a squared
+     * geodesic-distance clamp. Replaces the separate lm_head matrix. */
+    uint32_t geodesic_decode;          /* 1 = geodesic readout on the shared token table */
+    float    geodesic_curv;            /* readout curvature c>0 (0 = layer-0 learned curvature) */
+    float    geodesic_tau_init;        /* initial tau for the learned log-temperature */
+    float    geodesic_tau_min;         /* lower clamp for the learned tau */
+    float    geodesic_tau_max;         /* upper clamp for the learned tau */
+    float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
 } WuBuConfig;
 
 typedef struct WuBuModel {
@@ -340,6 +350,7 @@ typedef struct WuBuModel {
     size_t         lo_shell_gate_w;      /* optional [H] per-head shell routing logits (W2500-0156) */
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
+    size_t         off_geo_tau;          /* optional [1] log-temperature when geodesic_decode != 0 */
     /* Hybrid Ball-SSM per-layer parameter offsets (SIZE_MAX when cfg.ssm_mask == 0) */
     size_t         lo_ssm_contraction_w;
     size_t         lo_ssm_contraction_b;

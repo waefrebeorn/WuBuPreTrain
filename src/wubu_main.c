@@ -3036,6 +3036,7 @@ static void print_usage(const char *prog)
 "             [--per-head-curv] [--adaptive-tangent-beta] [--orth-inject]\n"
 "             [--res-init-scale] [--zero-init-res] [--attn-qk-norm] [--attn-score-softcap F]\n"
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
+"             [--geodesic-decode] [--geodesic-curv C] [--geodesic-tau F] [--geodesic-tau-min F] [--geodesic-tau-max F] [--geodesic-max-dist2 F]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--mla-rank R] [--mla-rope-dim D]  (DeepSeek-style latent KV cache)\n"
@@ -5288,6 +5289,17 @@ int main(int argc, char **argv)
     bool   value_res = false;
     bool   res_scale = false;
     bool   tie_embeddings = false;
+    bool   geodesic_decode = false;
+    bool   has_geodesic_curv = false;
+    double geodesic_curv = 0.0;
+    bool   has_geodesic_tau_init = false;
+    double geodesic_tau_init = 1.0;
+    bool   has_geodesic_tau_min = false;
+    double geodesic_tau_min = 0.05;
+    bool   has_geodesic_tau_max = false;
+    double geodesic_tau_max = 50.0;
+    bool   has_geodesic_max_dist2 = false;
+    double geodesic_max_dist2 = 4096.0;
     int    ffn_act = 0;
     bool   has_ffn_act = false;
     bool   has_ff = false;
@@ -6134,6 +6146,27 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--value-res") == 0)             value_res = true;
         else if (strcmp(argv[i], "--res-scale") == 0)             res_scale = true;
         else if (strcmp(argv[i], "--tie-embeddings") == 0)        tie_embeddings = true;
+        else if (strcmp(argv[i], "--geodesic-decode") == 0)       geodesic_decode = true;
+        else if (strcmp(argv[i], "--geodesic-curv") == 0 && i + 1 < argc) {
+            geodesic_curv = atof(argv[++i]);
+            has_geodesic_curv = true;
+        }
+        else if (strcmp(argv[i], "--geodesic-tau") == 0 && i + 1 < argc) {
+            geodesic_tau_init = atof(argv[++i]);
+            has_geodesic_tau_init = true;
+        }
+        else if (strcmp(argv[i], "--geodesic-tau-min") == 0 && i + 1 < argc) {
+            geodesic_tau_min = atof(argv[++i]);
+            has_geodesic_tau_min = true;
+        }
+        else if (strcmp(argv[i], "--geodesic-tau-max") == 0 && i + 1 < argc) {
+            geodesic_tau_max = atof(argv[++i]);
+            has_geodesic_tau_max = true;
+        }
+        else if (strcmp(argv[i], "--geodesic-max-dist2") == 0 && i + 1 < argc) {
+            geodesic_max_dist2 = atof(argv[++i]);
+            has_geodesic_max_dist2 = true;
+        }
         else if (strcmp(argv[i], "--ffn-act") == 0 && i + 1 < argc) {
             const char *fa = argv[++i];
             ffn_act = (strcmp(fa, "reglu") == 0) ? 1
@@ -7847,7 +7880,13 @@ int main(int argc, char **argv)
             if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || delta_mem || has_delta_rank || has_delta_beta ||
                 per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
+<<<<<<< Updated upstream
                 has_ff || fast_silu || has_ffn_topk || w4_product_head_split || any_wave3_override(&w3)) {
+=======
+                geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
+                has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
+                has_ff || fast_silu || has_ffn_topk || any_wave3_override(&w3)) {
+>>>>>>> Stashed changes
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_depth) {
@@ -7874,6 +7913,12 @@ int main(int argc, char **argv)
                 if (value_res) ov.value_res = 1u;
                 if (res_scale) ov.res_scale = 1u;
                 if (tie_embeddings) ov.tie_embeddings = 1u;
+                if (geodesic_decode) ov.geodesic_decode = 1u;
+                if (has_geodesic_curv) ov.geodesic_curv = (float)geodesic_curv;
+                if (has_geodesic_tau_init) ov.geodesic_tau_init = (float)geodesic_tau_init;
+                if (has_geodesic_tau_min) ov.geodesic_tau_min = (float)geodesic_tau_min;
+                if (has_geodesic_tau_max) ov.geodesic_tau_max = (float)geodesic_tau_max;
+                if (has_geodesic_max_dist2) ov.geodesic_max_dist2 = (float)geodesic_max_dist2;
                 if (has_ffn_act) ov.ffn_act = (uint32_t)ffn_act;
                 if (has_ff) ov.d_ff = (uint32_t)ff_width;
                 if (fast_silu) ov.fast_silu = 1u;
@@ -8001,6 +8046,12 @@ int main(int argc, char **argv)
             if (value_res) cfg.value_res = 1u;
             if (res_scale) cfg.res_scale = 1u;
             if (tie_embeddings) cfg.tie_embeddings = 1u;
+            if (geodesic_decode) cfg.geodesic_decode = 1u;
+            if (has_geodesic_curv) cfg.geodesic_curv = (float)geodesic_curv;
+            if (has_geodesic_tau_init) cfg.geodesic_tau_init = (float)geodesic_tau_init;
+            if (has_geodesic_tau_min) cfg.geodesic_tau_min = (float)geodesic_tau_min;
+            if (has_geodesic_tau_max) cfg.geodesic_tau_max = (float)geodesic_tau_max;
+            if (has_geodesic_max_dist2) cfg.geodesic_max_dist2 = (float)geodesic_max_dist2;
             if (has_ffn_act) cfg.ffn_act = (uint32_t)ffn_act;
             if (has_ff) cfg.d_ff = (uint32_t)ff_width;
             if (fast_silu) cfg.fast_silu = 1u;

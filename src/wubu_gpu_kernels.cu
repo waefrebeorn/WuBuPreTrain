@@ -1607,6 +1607,241 @@ __global__ void wubu_t_ce_kernel(float *logits, const float *lm_b, float *d_lm_b
     }
 }
 
+/* --- Shared Poincare geodesic vocabulary readout (geodesic_decode) ---- */
+__device__ static double wubu_nd_geo_acosh1p(double x)
+{
+    if (!(x > 0.0)) return 0.0;
+    if (x < 1e-3) {
+        double t = sqrt(2.0 * x);
+        double c1 = x / 12.0;
+        double c2 = x * x * (3.0 / 160.0);
+        double c3 = x * x * x * (5.0 / 896.0);
+        double c4 = x * x * x * x * (35.0 / 18432.0);
+        return t * (1.0 - c1 + c2 - c3 + c4);
+    }
+    return acosh(1.0 + x);
+}
+
+__device__ static double wubu_nd_geo_tau(const float *tau_p, double tmin, double tmax)
+{
+    double t = exp((double)(*tau_p));
+    if (!isfinite(t) || t < tmin) t = tmin;
+    if (t > tmax) t = tmax;
+    return t;
+}
+
+__device__ static double wubu_nd_geo_block_sum(double val, double *sred)
+{
+    const unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1)
+        val += __shfl_down_sync(mask, val, off);
+    const int lane = (int)threadIdx.x & 31;
+    const int warp = (int)threadIdx.x >> 5;
+    const int nwarps = ((int)blockDim.x + 31) >> 5;
+    if (lane == 0) sred[warp] = val;
+    __syncthreads();
+    double total = 0.0;
+    if (warp == 0) {
+        total = (lane < nwarps) ? sred[lane] : 0.0;
+        for (int off = 16; off > 0; off >>= 1)
+            total += __shfl_down_sync(mask, total, off);
+        if (lane == 0) sred[0] = total;
+    }
+    __syncthreads();
+    total = sred[0];
+    __syncthreads();
+    return total;
+}
+
+/* logits[t,v] = -d_c(exp_0^c(xf_t), exp_0^c(emb_v))^2 / tau
+ * with learned positive tau and a squared-distance clamp. One block per row. */
+__global__ void wubu_t_geo_logits_kernel(const float *xf, const float *emb,
+                                         const float *tau_p, float *logits,
+                                         size_t rows, size_t V, size_t D,
+                                         double c, double max_d2,
+                                         double tau_min, double tau_max)
+{
+    __shared__ double sred[32];
+    const double sqrtc = sqrt(c);
+    const double inv_sqrtc = 1.0 / sqrtc;
+    const double inv_sqrtd = 1.0 / sqrt((double)D);
+    for (size_t t = blockIdx.x; t < rows; t += gridDim.x) {
+        const float *x = xf + t * D;
+        double nx2 = 0.0;
+        for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+            double xv = (double)x[j] * inv_sqrtd;
+            nx2 += xv * xv;
+        }
+        nx2 = wubu_nd_geo_block_sum(nx2, sred);
+        const double snx = sqrtc * sqrt(nx2);
+        const double sx = (snx > 1e-6) ? (tanh(snx) / snx) : 1.0;
+        const double npx = sx * sx * nx2;
+        double A = 1.0 - c * npx;
+        if (A < 1e-12) A = 1e-12;
+        const double tau = wubu_nd_geo_tau(tau_p, tau_min, tau_max);
+        for (size_t v = 0; v < V; v++) {
+            const float *y = emb + v * D;
+            double ny2 = 0.0;
+            for (size_t j = threadIdx.x; j < D; j += blockDim.x)
+                ny2 += (double)y[j] * (double)y[j];
+            ny2 = wubu_nd_geo_block_sum(ny2, sred);
+            const double sny = sqrtc * sqrt(ny2);
+            const double sy = (sny > 1e-6) ? (tanh(sny) / sny) : 1.0;
+            const double npy = sy * sy * ny2;
+            double diff2 = 0.0;
+            for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+                double dj = sx * ((double)x[j] * inv_sqrtd) - sy * (double)y[j];
+                diff2 += dj * dj;
+            }
+            diff2 = wubu_nd_geo_block_sum(diff2, sred);
+            if (threadIdx.x == 0) {
+                double B = 1.0 - c * npy;
+                if (B < 1e-12) B = 1e-12;
+                double delta = 2.0 * c * diff2 / (A * B);
+                if (!(delta > 0.0) || !isfinite(delta)) delta = 0.0;
+                double dist = wubu_nd_geo_acosh1p(delta) * inv_sqrtc;
+                double d2 = dist * dist;
+                if (!isfinite(d2) || d2 > max_d2) d2 = max_d2;
+                logits[t * V + v] = (float)(-d2 / tau);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+/* Analytic backward through the squared geodesic distance and the
+ * exponential map. One block per row; embedding rows accumulate atomically. */
+__global__ void wubu_t_geo_logits_bwd_kernel(const float *dlogits, const float *xf,
+                                             const float *emb, const float *tau_p,
+                                             float *d_dxf, float *d_grad_emb,
+                                             float *d_grad_tau,
+                                             size_t rows, size_t V, size_t D,
+                                             double c, double max_d2,
+                                             double tau_min, double tau_max)
+{
+    __shared__ double sred[32];
+    __shared__ double sc_cr, sc_cx, sc_cy, sc_gx, sc_coefx, sc_gy, sc_coefy, sc_skip;
+    const double sqrtc = sqrt(c);
+    const double inv_sqrtc = 1.0 / sqrtc;
+    const double inv_sqrtd = 1.0 / sqrt((double)D);
+    double dtau_block = 0.0;
+    for (size_t t = blockIdx.x; t < rows; t += gridDim.x) {
+        const float *x = xf + t * D;
+        double nx2 = 0.0;
+        for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+            double xv = (double)x[j] * inv_sqrtd;
+            nx2 += xv * xv;
+        }
+        nx2 = wubu_nd_geo_block_sum(nx2, sred);
+        const double rx = sqrt(nx2);
+        const double snx = sqrtc * rx;
+        const double sx = (snx > 1e-6) ? (tanh(snx) / snx) : 1.0;
+        const double npx = sx * sx * nx2;
+        const double ux = sqrtc * rx;
+        double gx = 1.0, dfacx = 0.0;
+        if (rx >= 1e-8) {
+            const double thx = tanh(ux);
+            gx = thx / ux;
+            const double sechx2 = 1.0 - thx * thx;
+            dfacx = ((ux * sechx2 - thx) / (ux * ux)) * (sqrtc / rx);
+        }
+        double A = 1.0 - c * npx;
+        if (A < 1e-12) A = 1e-12;
+        const double tau = wubu_nd_geo_tau(tau_p, tau_min, tau_max);
+        for (size_t v = 0; v < V; v++) {
+            const float *y = emb + v * D;
+            double ny2 = 0.0, dotxy = 0.0;
+            for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+                double yv = (double)y[j];
+                ny2 += yv * yv;
+                dotxy += (double)x[j] * inv_sqrtd * yv;
+            }
+            ny2 = wubu_nd_geo_block_sum(ny2, sred);
+            dotxy = wubu_nd_geo_block_sum(dotxy, sred);
+            const double ry = sqrt(ny2);
+            const double sny = sqrtc * ry;
+            const double sy = (sny > 1e-6) ? (tanh(sny) / sny) : 1.0;
+            const double npy = sy * sy * ny2;
+            double diff2 = 0.0;
+            for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+                double dj = sx * ((double)x[j] * inv_sqrtd) - sy * (double)y[j];
+                diff2 += dj * dj;
+            }
+            diff2 = wubu_nd_geo_block_sum(diff2, sred);
+            if (threadIdx.x == 0) {
+                sc_skip = 1.0;
+                double dz = (double)dlogits[t * V + v];
+                double B = 1.0 - c * npy;
+                if (B < 1e-12) B = 1e-12;
+                double delta = 2.0 * c * diff2 / (A * B);
+                if (dz != 0.0 && delta > 1e-24 && isfinite(delta)) {
+                    double dist = wubu_nd_geo_acosh1p(delta) * inv_sqrtc;
+                    double d2 = dist * dist;
+                    double sinh_b = sqrt(delta * (delta + 2.0));
+                    if (isfinite(d2) && d2 <= max_d2 && sinh_b > 1e-30 && isfinite(sinh_b)) {
+                        dtau_block += dz * d2 / tau;
+                        double dL_dd = dz * (-2.0 * dist / tau);
+                        double inv_denom = dL_dd / (sqrtc * sinh_b);
+                        double cr = 4.0 * c * inv_denom / (A * B);
+                        double cx = 2.0 * c * delta * inv_denom / A;
+                        double cy = 2.0 * c * delta * inv_denom / B;
+                        double dpx_s = sx * nx2;
+                        double dpy_s = sy * dotxy;
+                        double dot_gp_x = cr * (dpx_s - dpy_s) + cx * dpx_s;
+                        double dot_ge_y = -cr * (sx * dotxy - sy * ny2) + cy * sy * ny2;
+                        double gy = 1.0, dfacy = 0.0;
+                        if (ry >= 1e-8) {
+                            double uy = sqrtc * ry;
+                            double thy = tanh(uy);
+                            gy = thy / uy;
+                            double sechy2 = 1.0 - thy * thy;
+                            dfacy = ((uy * sechy2 - thy) / (uy * uy)) * (sqrtc / ry);
+                        }
+                        sc_cr = cr; sc_cx = cx; sc_cy = cy;
+                        sc_gx = gx; sc_coefx = dfacx * dot_gp_x;
+                        sc_gy = gy; sc_coefy = dfacy * dot_ge_y;
+                        sc_skip = 0.0;
+                    }
+                }
+            }
+            __syncthreads();
+            if (sc_skip == 0.0) {
+                const double cr = sc_cr, cx = sc_cx, cy = sc_cy;
+                for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+                    double xt = (double)x[j] * inv_sqrtd;
+                    double px = sx * xt;
+                    double ey = sy * (double)y[j];
+                    double du = px - ey;
+                    double gp = cr * du + cx * px;
+                    double ge = -cr * du + cy * ey;
+                    double dx = (sc_gx * gp + sc_coefx * xt) * inv_sqrtd;
+                    double de = sc_gy * ge + sc_coefy * (double)y[j];
+                    atomicAdd(&d_dxf[t * D + j], (float)dx);
+                    atomicAdd(&d_grad_emb[v * D + j], (float)de);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    /* tau scalar gradient: t = exp(log_tau) clamped to [tau_min, tau_max];
+     * the clamped regions contribute zero gradient. */
+    const unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1)
+        dtau_block += __shfl_down_sync(mask, dtau_block, off);
+    const int lane = (int)threadIdx.x & 31;
+    const int warp = (int)threadIdx.x >> 5;
+    const int nwarps = ((int)blockDim.x + 31) >> 5;
+    __shared__ double sred2[32];
+    if (lane == 0) sred2[warp] = dtau_block;
+    __syncthreads();
+    if (warp == 0) {
+        double tot = (lane < nwarps) ? sred2[lane] : 0.0;
+        for (int off = 16; off > 0; off >>= 1)
+            tot += __shfl_down_sync(mask, tot, off);
+        if (lane == 0 && tot != 0.0) atomicAdd(d_grad_tau, (float)tot);
+    }
+}
+
 /* --- Muon (Nesterov momentum + Newton-Schulz quintic) -------------------- */
 __global__ void wubu_t_muon_mom_kernel(const float *grad, float *muon_state,
                                        float *G, size_t n, double clip_scale,
@@ -2951,6 +3186,9 @@ struct WuBuGpuTrainer {
     size_t D, H, DH, F, V, L;
     size_t n_params;
     size_t off_emb, off_layers, layer_stride, off_ln_f, off_lm_w, off_lm_b;
+    int geo_on;
+    size_t off_geo_tau;
+    double geo_curv, geo_max_d2, geo_tau_min, geo_tau_max;
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
@@ -3582,14 +3820,25 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
     /* final RMSNorm + LM head */
     {
         const float *ln_f = tr->d_params + tr->off_ln_f;
-        const float *lm_w = tr->d_params + tr->off_lm_w;
+        const float *lm_w = (tr->geo_on || tr->off_lm_w == SIZE_MAX)
+                          ? NULL : (tr->d_params + tr->off_lm_w);
         const float *lm_b = tr->d_params + tr->off_lm_b;
         float *x_final = tr->d_x + L * RD;
         wubu_t_rmsnorm_fwd_kernel<<<(unsigned int)rows, 128u>>>(
             x_final, ln_f, tr->d_xf, tr->d_rrmsf, D, 1e-5f);
         if (cuda_launch_checked() != 0) return -1;
-        if (wubu_cuda_dev_gemm(tr->d_xf, lm_w, tr->d_logits, rows, V, D,
-                               false, true, D, D, V, 1.0f, 0.0f) != 0) return -1;
+        if (tr->geo_on) {
+            const double gcurv = (tr->geo_curv > 0.0) ? tr->geo_curv : tr->curve[0];
+            wubu_t_geo_logits_kernel<<<(unsigned int)rows, 128u>>>(
+                tr->d_xf, tr->d_params + tr->off_emb,
+                tr->d_params + tr->off_geo_tau, tr->d_logits,
+                rows, V, D, gcurv, tr->geo_max_d2,
+                tr->geo_tau_min, tr->geo_tau_max);
+            if (cuda_launch_checked() != 0) return -1;
+        } else if (wubu_cuda_dev_gemm(tr->d_xf, lm_w, tr->d_logits, rows, V, D,
+                                      false, true, D, D, V, 1.0f, 0.0f) != 0) {
+            return -1;
+        }
         wubu_t_ce_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
             tr->d_logits, lm_b, tr->d_grad + tr->off_lm_b, tr->d_tok, rows, V,
             1.0 / (double)rows, tr->logit_softcap, tr->z_loss, tr->d_scalar,
@@ -3610,12 +3859,24 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
     const unsigned int BH = (unsigned int)(B * H);
 
     /* LM head backward: d_grad[lm_w] = dlogits^T @ xf, dxf = dlogits @ lm_w */
-    if (wubu_cuda_dev_gemm(tr->d_logits, tr->d_xf,
-                           tr->d_grad + tr->off_lm_w,
-                           V, D, rows, true, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
-    if (wubu_cuda_dev_gemm(tr->d_logits,
-                           tr->d_params + tr->off_lm_w, tr->d_dxf,
-                           rows, D, V, false, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
+    if (tr->geo_on) {
+        const double gcurv = (tr->geo_curv > 0.0) ? tr->geo_curv : tr->curve[0];
+        cudaMemsetAsync(tr->d_dxf, 0, RD * sizeof(float));
+        wubu_t_geo_logits_bwd_kernel<<<(unsigned int)rows, 128u>>>(
+            tr->d_logits, tr->d_xf, tr->d_params + tr->off_emb,
+            tr->d_params + tr->off_geo_tau, tr->d_dxf,
+            tr->d_grad + tr->off_emb, tr->d_grad + tr->off_geo_tau,
+            rows, V, D, gcurv, tr->geo_max_d2,
+            tr->geo_tau_min, tr->geo_tau_max);
+        if (cuda_launch_checked() != 0) return -1;
+    } else {
+        if (wubu_cuda_dev_gemm(tr->d_logits, tr->d_xf,
+                               tr->d_grad + tr->off_lm_w,
+                               V, D, rows, true, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
+        if (wubu_cuda_dev_gemm(tr->d_logits,
+                               tr->d_params + tr->off_lm_w, tr->d_dxf,
+                               rows, D, V, false, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
+    }
 
     cudaMemsetAsync(tr->d_dx, 0, RD * sizeof(float));
     wubu_t_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
@@ -4012,7 +4273,8 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     if (m->lo_w_in == SIZE_MAX || m->lo_w_out == SIZE_MAX ||
         m->lo_w_gate == SIZE_MAX || m->lo_w_down == SIZE_MAX ||
         m->lo_alpha_c == SIZE_MAX || m->off_ln_f == SIZE_MAX ||
-        m->off_lm_w == SIZE_MAX) {
+        (m->off_lm_w == SIZE_MAX && m->cfg.geodesic_decode == 0u) ||
+        (m->cfg.geodesic_decode != 0u && m->off_geo_tau == SIZE_MAX)) {
         if (out_rc) *out_rc = -3;
         return NULL;
     }
@@ -4034,6 +4296,13 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->off_ln_f = m->off_ln_f;
     tr->off_lm_w = m->off_lm_w;
     tr->off_lm_b = m->off_lm_b;
+    tr->geo_on = (m->cfg.geodesic_decode != 0u) ? 1 : 0;
+    tr->off_geo_tau = m->off_geo_tau;
+    tr->geo_curv = (m->cfg.geodesic_curv > 0.0f) ? (double)m->cfg.geodesic_curv : 0.0;
+    tr->geo_max_d2 = (m->cfg.geodesic_max_dist2 > 0.0f) ? (double)m->cfg.geodesic_max_dist2 : 1e30;
+    tr->geo_tau_min = (m->cfg.geodesic_tau_min > 0.0f) ? (double)m->cfg.geodesic_tau_min : 1e-4;
+    tr->geo_tau_max = (m->cfg.geodesic_tau_max > m->cfg.geodesic_tau_min)
+                    ? (double)m->cfg.geodesic_tau_max : tr->geo_tau_min * 1e4;
     tr->lo_ln1 = m->lo_ln1;
     tr->lo_conv_w = m->lo_conv_w;
     tr->lo_conv_b = m->lo_conv_b;
@@ -4521,6 +4790,7 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_ln_f, tr->D,
                             clip_scale, beta1, beta2, inv_bc2, step_lr,
                             eps, 1.0, 0) != 0) return -1;
+<<<<<<< Updated upstream
     if (tr->riem_embed_adam) {
         if (wubu_cuda_riem_adamw_rows(tr, active_grad, tr->off_lm_w,
                                       tr->V, tr->D, tr->riem_c, lr,
@@ -4530,6 +4800,12 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     } else if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_w,
                                    tr->off_lm_b - tr->off_lm_w, clip_scale, beta1,
                                    beta2, inv_bc2, step_lr, eps, wd_mul, do_wd) != 0)
+=======
+    if (!tr->geo_on &&
+        wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_w,
+                            tr->off_lm_b - tr->off_lm_w, clip_scale, beta1,
+                            beta2, inv_bc2, step_lr, eps, wd_mul, do_wd) != 0)
+>>>>>>> Stashed changes
         return -1;
     if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_lm_b,
                             tr->n_params - tr->off_lm_b, clip_scale, beta1,
