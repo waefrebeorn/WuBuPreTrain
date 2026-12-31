@@ -265,7 +265,7 @@ def run_carry(binary: str, ckpt: str, val_path: str, tokens: int,
     # reports this run only.
     code = (
         "import resource,subprocess,sys\n"
-        "p=subprocess.run(sys.argv[1:],capture_output=True,text=True)\n"
+        "p=subprocess.run(sys.argv[1:],capture_output=True,text=True,errors='replace')\n"
         "r=resource.getrusage(resource.RUSAGE_CHILDREN)\n"
         "print(p.returncode, r.ru_maxrss, repr(p.stdout), repr(p.stderr))\n"
     )
