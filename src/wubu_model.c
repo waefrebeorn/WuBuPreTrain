@@ -14567,8 +14567,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("mtp_seq"))               cfg.mtp_seq               = u;
                 else if (MATCH_KEY("mobius_proj"))           cfg.mobius_proj           = u;
                 else if (MATCH_KEY("einstein_readout"))      cfg.einstein_readout      = u;
-                else if (MATCH_KEY("product_head_split"))    cfg.product_head_split    = u;
-                else if (MATCH_KEY("riem_embed_adam"))       cfg.riem_embed_adam       = u;
+                else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
                 else if (MATCH_KEY("attn_kv_groups"))        cfg.attn_kv_groups        = u;
                 else if (MATCH_KEY("ternary_proj"))          cfg.ternary_proj          = u;

@@ -972,7 +972,7 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
                                        float *h, float *y, double *d_loss,
                                        double *d_bn2, double *d_ch_out,
                                        size_t T, size_t H, size_t DH,
-                                       float c, float ball_limit,
+                                       float c, int euc_heads, float ball_limit,
                                        float tangent_beta, double w_conf,
                                        size_t B)
 {
@@ -985,6 +985,7 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
     const size_t D = H * DH;
     const float inv_dh = 1.0f / (float)DH;
     const float sqrt_c = sqrtf(c);
+    const float c_h = (euc_heads > 0 && (int)hh < euc_heads) ? 1e-9f : c;
     if (DH > 32u) {
         if (threadIdx.x != 0) return;
         float prev[WUBU_TRAIN_MAX_DH];
@@ -1013,7 +1014,7 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
                 lam = (s >= 1e-6f) ? (tanhf(r * atanhf(s)) / s)
                                    : (r + (r * (1.0f - r * r) / 3.0f) * (s * s));
             }
-            const float inv_us = 1.0f / sqrtf(1.0f + c * tangent_beta * u_n2);
+            const float inv_us = 1.0f / sqrtf(1.0f + c_h * tangent_beta * u_n2);
             const float one_m_r = 1.0f - r;
             float p_vec[WUBU_TRAIN_MAX_DH];
             float q_vec[WUBU_TRAIN_MAX_DH];
@@ -1035,9 +1036,9 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
                 vv += q_vec[j] * q_vec[j];
                 uv += p_vec[j] * q_vec[j];
             }
-            float A = 1.0f + 2.0f * c * uv + c * vv;
-            float B = 1.0f - c * uu;
-            float Dm = 1.0f + 2.0f * c * uv + c * c * uu * vv;
+            float A = 1.0f + 2.0f * c_h * uv + c_h * vv;
+            float B = 1.0f - c_h * uu;
+            float Dm = 1.0f + 2.0f * c_h * uv + c_h * c_h * uu * vv;
             if (fabsf(Dm) < 1e-15f) Dm = 1e-15f;
             float invD = 1.0f / Dm;
             float Ad = A * invD;
@@ -1048,18 +1049,18 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
                 h_local[j] = Ad * p_vec[j] + Bd * q_vec[j];
                 hn2 += h_local[j] * h_local[j];
             }
-            if (c > 0.0f && c * hn2 > ball_limit) {
-                float scale = sqrtf(ball_limit / (c * hn2));
+            if (c_h > 0.0f && c_h * hn2 > ball_limit) {
+                float scale = sqrtf(ball_limit / (c_h * hn2));
                 for (size_t j = 0; j < DH; j++) h_local[j] *= scale;
                 hn2 *= scale * scale;
             }
-            double bn2 = (double)c * (double)hn2;
+            double bn2 = (double)c_h * (double)hn2;
             if (bn2 > max_bn2) max_bn2 = bn2;
             if (w_conf > 0.0) {
                 double denom = (1.0 - bn2 > 1e-6) ? (1.0 - bn2) : 1e-6;
                 conf -= w_conf * log(denom);
             }
-            float f = 1.0f + c * hn2;
+            float f = 1.0f + c_h * hn2;
             for (size_t j = 0; j < DH; j++) {
                 ht[j] = h_local[j];
                 yt[j] = f * h_local[j];
@@ -1095,7 +1096,7 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
             lam = (s >= 1e-6f) ? (tanhf(r * atanhf(s)) / s)
                                : (r + (r * (1.0f - r * r) / 3.0f) * (s * s));
         }
-        const float inv_us = 1.0f / sqrtf(1.0f + c * tangent_beta * u_n2);
+        const float inv_us = 1.0f / sqrtf(1.0f + c_h * tangent_beta * u_n2);
         const float one_m_r = 1.0f - r;
         float p_vec = uses_prev ? lam * prev : 0.0f;
         float w_vec = one_m_r * (uj * inv_us);
@@ -1108,27 +1109,27 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
         float uu = wubu_warp_sum_bcast(p_vec * p_vec);
         float vv = wubu_warp_sum_bcast(q_vec * q_vec);
         float uv = wubu_warp_sum_bcast(p_vec * q_vec);
-        float A = 1.0f + 2.0f * c * uv + c * vv;
-        float B = 1.0f - c * uu;
-        float Dm = 1.0f + 2.0f * c * uv + c * c * uu * vv;
+        float A = 1.0f + 2.0f * c_h * uv + c_h * vv;
+        float B = 1.0f - c_h * uu;
+        float Dm = 1.0f + 2.0f * c_h * uv + c_h * c_h * uu * vv;
         if (fabsf(Dm) < 1e-15f) Dm = 1e-15f;
         float invD = 1.0f / Dm;
         float Ad = A * invD;
         float Bd = B * invD;
         float h_local = Ad * p_vec + Bd * q_vec;
         float hn2 = wubu_warp_sum_bcast(h_local * h_local);
-        if (c > 0.0f && c * hn2 > ball_limit) {
-            float scale = sqrtf(ball_limit / (c * hn2));
+        if (c_h > 0.0f && c_h * hn2 > ball_limit) {
+            float scale = sqrtf(ball_limit / (c_h * hn2));
             h_local *= scale;
             hn2 *= scale * scale;
         }
-        double bn2 = (double)c * (double)hn2;
+        double bn2 = (double)c_h * (double)hn2;
         if (bn2 > max_bn2) max_bn2 = bn2;
         if (w_conf > 0.0) {
             double denom = (1.0 - bn2 > 1e-6) ? (1.0 - bn2) : 1e-6;
             conf -= w_conf * log(denom);
         }
-        float f = 1.0f + c * hn2;
+        float f = 1.0f + c_h * hn2;
         if (act) {
             ht[lane] = h_local;
             yt[lane] = f * h_local;
@@ -1146,13 +1147,14 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
 __global__ void wubu_t_readout_bwd_kernel(const float *h, const float *dy_in,
                                           float *dh_out, double *d_ch,
                                           size_t T, size_t H, size_t DH,
-                                          double c, double w_conf)
+                                          double c, int euc_heads, double w_conf)
 {
     size_t total = T * H;
     for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
          idx < total; idx += (size_t)gridDim.x * blockDim.x) {
         size_t t = idx / H;
         size_t hd = idx % H;
+        const double c_h = (euc_heads > 0 && (int)hd < euc_heads) ? 1e-9 : c;
         size_t base = t * H * DH + hd * DH;
         double hn2 = 0.0, dot_hy = 0.0;
         for (size_t j = 0; j < DH; j++) {
@@ -1163,12 +1165,12 @@ __global__ void wubu_t_readout_bwd_kernel(const float *h, const float *dy_in,
         double reg = 0.0;
         double dc = dot_hy * hn2;
         if (w_conf > 0.0) {
-            double denom = (1.0 - c * hn2 > 1e-6) ? (1.0 - c * hn2) : 1e-6;
+            double denom = (1.0 - c_h * hn2 > 1e-6) ? (1.0 - c_h * hn2) : 1e-6;
             dc += w_conf * hn2 / denom;
-            reg = 2.0 * w_conf * c / denom;
+            reg = 2.0 * w_conf * c_h / denom;
         }
-        double f = 1.0 + c * hn2;
-        double hcoef = 2.0 * c * dot_hy + reg;
+        double f = 1.0 + c_h * hn2;
+        double hcoef = 2.0 * c_h * dot_hy + reg;
         for (size_t j = 0; j < DH; j++) {
             double hv = (double)h[base + j];
             dh_out[base + j] = (float)(f * (double)dy_in[base + j] + hcoef * hv);
@@ -1183,7 +1185,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
                                        float *dut, float *dgt,
                                        float *d_bdecay, double *d_ch,
                                        size_t T, size_t H, size_t DH,
-                                       float c, float tangent_beta,
+                                       float c, int euc_heads, float tangent_beta,
                                        size_t B)
 {
     const size_t hd = blockIdx.x;
@@ -1196,6 +1198,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
         const size_t D = H * DH;
         const float inv_dh = 1.0f / (float)DH;
         const float sqrt_c = sqrtf(c);
+        const float c_h = (euc_heads > 0 && (int)hh < euc_heads) ? 1e-9f : c;
         const int lane = (int)threadIdx.x & 31;
         const bool act = ((size_t)lane < DH);
         float dh_next = 0.0f;
@@ -1228,7 +1231,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
                 }
             }
             float p_vec = uses_prev ? lam * pv : 0.0f;
-            const float inv_us = 1.0f / sqrtf(1.0f + c * tangent_beta * u_n2);
+            const float inv_us = 1.0f / sqrtf(1.0f + c_h * tangent_beta * u_n2);
             const float one_m_r = 1.0f - r;
             float w_vec = one_m_r * (uj * inv_us);
             float w_n2 = wubu_warp_sum_bcast(w_vec * w_vec);
@@ -1242,26 +1245,26 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
             float uv = wubu_warp_sum_bcast(p_vec * q_vec);
             float gu_dot = wubu_warp_sum_bcast(dht * p_vec);
             float gv_dot = wubu_warp_sum_bcast(dht * q_vec);
-            float c2 = c * c;
-            float A = 1.0f + 2.0f * c * uv + c * vv;
-            float B = 1.0f - c * uu;
-            float Dm = 1.0f + 2.0f * c * uv + c2 * uu * vv;
+            float c2 = c_h * c_h;
+            float A = 1.0f + 2.0f * c_h * uv + c_h * vv;
+            float B = 1.0f - c_h * uu;
+            float Dm = 1.0f + 2.0f * c_h * uv + c2 * uu * vv;
             if (fabsf(Dm) < 1e-15f) Dm = 1e-15f;
             float invD = 1.0f / Dm;
             float gu = gu_dot * invD;
             float gv = gv_dot * invD;
             float gy = (A * gu + B * gv) * invD;
             float dA = gu, dB = gv, dD = -gy;
-            float duu = -c * dB + c2 * vv * dD;
-            float dvv = c * dA + c2 * uu * dD;
-            float duv = 2.0f * c * dA + 2.0f * c * dD;
+            float duu = -c_h * dB + c2 * vv * dD;
+            float dvv = c_h * dA + c2 * uu * dD;
+            float duv = 2.0f * c_h * dA + 2.0f * c_h * dD;
             float two_duu = 2.0f * duu;
             float two_dvv = 2.0f * dvv;
             float gi = dht * invD;
             float dp_vec = A * gi + two_duu * p_vec + duv * q_vec;
             float dq_vec = B * gi + two_dvv * q_vec + duv * p_vec;
             d_c_h += (double)((2.0f * uv + vv) * dA - uu * dB
-                              + (2.0f * uv + 2.0f * c * uu * vv) * dD);
+                              + (2.0f * uv + 2.0f * c_h * uu * vv) * dD);
             float dot = wubu_warp_sum_bcast(dq_vec * w_vec);
             float wr = sqrtf(w_n2);
             float dc_exp = 0.0f;
@@ -1288,13 +1291,13 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
                     float dlam_dr = sech2 * rho / s;
                     float num_ds = r * sech2 / (1.0f - s * s) - lam;
                     dr += dot_dpx * dlam_dr;
-                    d_c_h += (double)(dot_dpx * num_ds / (2.0f * c));
-                    x_coeff = dot_dpx * num_ds * (c / (s * s));
+                    d_c_h += (double)(dot_dpx * num_ds / (2.0f * c_h));
+                    x_coeff = dot_dpx * num_ds * (c_h / (s * s));
                 } else {
                     float s2 = s * s;
                     dr += dot_dpx * (1.0f + ((1.0f - 3.0f * r * r) / 3.0f) * s2);
                     d_c_h += (double)(dot_dpx * (r * (1.0f - r * r) / 3.0f) * pn2);
-                    x_coeff = dot_dpx * (2.0f * r * (1.0f - r * r) / 3.0f) * c;
+                    x_coeff = dot_dpx * (2.0f * r * (1.0f - r * r) / 3.0f) * c_h;
                 }
                 dh_next_new = lam * dp_vec + x_coeff * pv;
             }
@@ -1307,7 +1310,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
             float dr_per_j = dr * inv_dh;
             if (act) {
                 dut[t * D + base + lane] = inv_us * du_eff
-                    - c * tangent_beta * inv_us3 * dot_ue * uj;
+                    - c_h * tangent_beta * inv_us3 * dot_ue * uj;
                 float dg = dr_per_j * aj * (1.0f - aj);
                 dgt[t * D + base + lane] = dg;
                 atomicAdd(&d_bdecay[hh * DH + lane], dg);
@@ -1324,6 +1327,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
     const size_t D = H * DH;
     const float inv_dh = 1.0f / (float)DH;
     const float sqrt_c = sqrtf(c);
+    const float c_h = (euc_heads > 0 && (int)hh < euc_heads) ? 1e-9f : c;
     float dh_next[WUBU_TRAIN_MAX_DH];
     for (size_t j = 0; j < DH; j++) dh_next[j] = 0.0f;
     double d_c_h = 0.0;
@@ -1368,7 +1372,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
         } else {
             for (size_t j = 0; j < DH; j++) p_vec[j] = 0.0f;
         }
-        const float inv_us = 1.0f / sqrtf(1.0f + c * tangent_beta * u_n2);
+        const float inv_us = 1.0f / sqrtf(1.0f + c_h * tangent_beta * u_n2);
         const float one_m_r = 1.0f - r;
         float w_n2 = 0.0f;
         for (size_t j = 0; j < DH; j++) {
@@ -1394,19 +1398,19 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
             gu_dot += dht[j] * pj;
             gv_dot += dht[j] * qj;
         }
-        float c2 = c * c;
-        float A = 1.0f + 2.0f * c * uv + c * vv;
-        float B = 1.0f - c * uu;
-        float Dm = 1.0f + 2.0f * c * uv + c2 * uu * vv;
+        float c2 = c_h * c_h;
+        float A = 1.0f + 2.0f * c_h * uv + c_h * vv;
+        float B = 1.0f - c_h * uu;
+        float Dm = 1.0f + 2.0f * c_h * uv + c2 * uu * vv;
         if (fabsf(Dm) < 1e-15f) Dm = 1e-15f;
         float invD = 1.0f / Dm;
         float gu = gu_dot * invD;
         float gv = gv_dot * invD;
         float gy = (A * gu + B * gv) * invD;
         float dA = gu, dB = gv, dD = -gy;
-        float duu = -c * dB + c2 * vv * dD;
-        float dvv = c * dA + c2 * uu * dD;
-        float duv = 2.0f * c * dA + 2.0f * c * dD;
+        float duu = -c_h * dB + c2 * vv * dD;
+        float dvv = c_h * dA + c2 * uu * dD;
+        float duv = 2.0f * c_h * dA + 2.0f * c_h * dD;
         float two_duu = 2.0f * duu;
         float two_dvv = 2.0f * dvv;
         for (size_t j = 0; j < DH; j++) {
@@ -1415,7 +1419,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
             dq_vec[j] = B * gi + two_dvv * q_vec[j] + duv * p_vec[j];
         }
         d_c_h += (double)((2.0f * uv + vv) * dA - uu * dB
-                          + (2.0f * uv + 2.0f * c * uu * vv) * dD);
+                          + (2.0f * uv + 2.0f * c_h * uu * vv) * dD);
 
         float dot = 0.0f;
         for (size_t j = 0; j < DH; j++) dot += dq_vec[j] * w_vec[j];
@@ -1447,13 +1451,13 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
                 float dlam_dr = sech2 * rho / s;
                 float num_ds = r * sech2 / (1.0f - s * s) - lam;
                 dr += dot_dpx * dlam_dr;
-                d_c_h += (double)(dot_dpx * num_ds / (2.0f * c));
-                x_coeff = dot_dpx * num_ds * (c / (s * s));
+                d_c_h += (double)(dot_dpx * num_ds / (2.0f * c_h));
+                x_coeff = dot_dpx * num_ds * (c_h / (s * s));
             } else {
                 float s2 = s * s;
                 dr += dot_dpx * (1.0f + ((1.0f - 3.0f * r * r) / 3.0f) * s2);
                 d_c_h += (double)(dot_dpx * (r * (1.0f - r * r) / 3.0f) * pn2);
-                x_coeff = dot_dpx * (2.0f * r * (1.0f - r * r) / 3.0f) * c;
+                x_coeff = dot_dpx * (2.0f * r * (1.0f - r * r) / 3.0f) * c_h;
             }
             for (size_t j = 0; j < DH; j++)
                 dh_next[j] = lam * dp_vec[j] + x_coeff * prevp[j];
@@ -1477,7 +1481,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
             float aj = at[j];
             float uj = ut[j];
             dut[t * D + base + j] = inv_us * du_eff[j]
-                - c * tangent_beta * inv_us3 * dot_ue * uj;
+                - c_h * tangent_beta * inv_us3 * dot_ue * uj;
             float dg = dr_per_j * aj * (1.0f - aj);
             dgt[t * D + base + j] = dg;
             atomicAdd(&d_bdecay[hh * DH + j], dg);
@@ -2060,18 +2064,77 @@ __global__ void wubu_t_attn_row_bwd_kernel(
         float ytmp[WUBU_TRAIN_ATTN_MAX_DH];
         float mP[WUBU_TRAIN_ATTN_MAX_DH];
         for (size_t j = 0; j < DH; j++)
-            ytmp[j] = (double)y[t * D + h * DH + j];
-        wubu_kmath_expmap0_f64(c, ytmp, mP, DH);
+            ytmp[j] = y[gt * D + h * DH + j];
+        wubu_kmath_expmap0_f32(c, ytmp, mP, DH);
 
-        double dmP[WUBU_TRAIN_ATTN_MAX_DH];
-        double dc_log = 0.0;
-        wubu_kmath_logmap0_bwd_f64(c, mP, dyt, dmP, &dc_log, DH);
-        dch[h] += dc_log;
+        float dmP[WUBU_TRAIN_ATTN_MAX_DH];
+        float dc_log = 0.0f;
+        wubu_kmath_logmap0_bwd_f32(c, mP, dyt, dmP, &dc_log, DH);
+        dch_acc += (double)dc_log;
 
-        double dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
-        for (int i = 0; i < nslots; i++) dp[i] = 0.0;
-        wubu_kmath_attn_midpoint_bwd(c, vp, pw, nslots, dmP, dvp, dp,
-                                     &dch[h], DH, meps);
+        /* Midpoint backward (same math as wubu_kmath_attn_midpoint_bwd_f32)
+         * writing the per-slot dv sums into shared memory. */
+        float mK[WUBU_TRAIN_ATTN_MAX_DH], gK[WUBU_TRAIN_ATTN_MAX_DH];
+        for (size_t j = 0; j < DH; j++) mK[j] = 0.0f;
+        float S = 0.0f;
+        for (int i = 0; i < nslots; i++) {
+            const float *p = vp[i];
+            float r2 = wubu_kmath_norm2_f32(p, DH);
+            float a = 1.0f - c * r2;
+            if (a < meps) a = meps;
+            float gamma = 2.0f / a - 1.0f;
+            float wi = pw[i];
+            S += wi * gamma;
+            float scale = 2.0f * wi / a;
+            for (size_t j = 0; j < DH; j++) mK[j] += scale * p[j];
+        }
+        if (fabsf(S) < 1e-12f) S = 1e-12f;
+        float invS = 1.0f / S;
+        for (size_t j = 0; j < DH; j++) mK[j] *= invS;
+        float k2 = wubu_kmath_norm2_f32(mK, DH);
+        float inside = 1.0f - c * k2;
+        if (inside < 1e-12f) inside = 1e-12f;
+        float rad = sqrtf(inside);
+        float qm = 1.0f + rad;
+        float gdotM = wubu_kmath_dot_f32(dmP, mK, DH);
+        float A = 1.0f / qm;
+        float B = c / (qm * qm * (rad > 1e-12f ? rad : 1e-12f));
+        for (size_t j = 0; j < DH; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
+        dch_acc += (double)(gdotM * k2 / (2.0f * rad * qm * qm));
+
+        float hdotM = wubu_kmath_dot_f32(gK, mK, DH);
+        float dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
+        for (int i = 0; i < nslots; i++) {
+            const float *p = vp[i];
+            float r2 = wubu_kmath_norm2_f32(p, DH);
+            float a = 1.0f - c * r2;
+            if (a < meps) a = meps;
+            float gamma = 2.0f / a - 1.0f;
+            float wi = pw[i];
+            float hdotv = wubu_kmath_dot_f32(gK, p, DH);
+            float diff = hdotv - hdotM;
+            float tcoef = 0.0f;
+            for (size_t j = 0; j < DH; j++)
+                tcoef += gK[j] * ((2.0f / a) * p[j] - gamma * mK[j]);
+            dp[i] = tcoef * invS;
+            float vcoef = 4.0f * c * wi / (a * a);
+            float acc_coef = 2.0f * wi / a;
+            dch_acc += (double)(invS * (2.0f * wi * r2 / (a * a)) * diff);
+            if (sslot[i] >= 0) {
+                for (size_t j = 0; j < DH; j++) {
+                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+                    if (use_smem)
+                        atomicAdd(&s_dv[(size_t)sslot[i] * DH + j], val);
+                    else
+                        atomicAdd(&dv[(row0 + (size_t)sslot[i]) * D + h * DH + j], val);
+                }
+            } else {
+                for (size_t j = 0; j < DH; j++) {
+                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+                    dvN[(row0 + t - W) * D + h * DH + j] += val;
+                }
+            }
+        }
 
         float sum_pdp = 0.0f;
         for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
@@ -2891,6 +2954,7 @@ struct WuBuGpuTrainer {
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
+    int product_head_split;
     float rope_base, ctx_scale;
     int ffn_kind;
     size_t ffn_topk;
@@ -3394,7 +3458,8 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         const float cval = (float)tr->curve[l];
         wubu_t_ball_fwd_kernel<<<BH, 32u>>>(
             a, u, h, y, tr->d_scalar, tr->d_scalar + 1, NULL,
-            T, H, DH, cval, (float)ball_limit, (float)tr->tangent_beta, w_conf, B);
+            T, H, DH, cval, tr->product_head_split, (float)ball_limit,
+            (float)tr->tangent_beta, w_conf, B);
         if (cuda_launch_checked() != 0) return -1;
 
         cudaMemcpyAsync(x1, x_in, RD * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -3433,7 +3498,6 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
 
         if (tr->attn_on) {
             const size_t W = tr->attn_W;
-            const double ac = tr->curve_attn[l];
             const double alpha = (double)tr->alpha_host[l];
             WuBuAttnLayerDev ap;
             wubu_attn_layer_ptrs(tr, l, &ap);
@@ -3721,13 +3785,15 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
 
         cudaMemsetAsync(tr->d_ch, 0, H * sizeof(double));
         wubu_t_readout_bwd_kernel<<<WUBU_CUDA_GRID(rows * H, 128u), 128u>>>(
-            h, tr->d_dy, tr->d_dy, tr->d_ch, rows, H, DH, tr->curve[l], w_conf);
+            h, tr->d_dy, tr->d_dy, tr->d_ch, rows, H, DH, tr->curve[l],
+            tr->product_head_split, w_conf);
         if (cuda_launch_checked() != 0) return -1;
 
         wubu_t_ball_bwd_kernel<<<BH, 32u>>>(
             a, u, h, tr->d_dy, tr->d_dt2, tr->d_dt3,
             tr->d_grad + base + tr->lo_b_decay, tr->d_ch,
-            T, H, DH, (float)tr->curve[l], (float)tr->tangent_beta, B);
+            T, H, DH, (float)tr->curve[l], tr->product_head_split,
+            (float)tr->tangent_beta, B);
         if (cuda_launch_checked() != 0) return -1;
 
         wubu_t_alpha_grad_kernel<<<1, 1u>>>(
@@ -3903,8 +3969,7 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
     } else if (cfg->loxorel != 0u || cfg->mp2s != 0u ||
                cfg->einstein_readout != 0u) {
         why = "loxorel / mp2s / einstein readout unsupported by CUDA trainer";
-    } else if (cfg->product_head_split != 0u || cfg->shell_topk != 0u ||
-               cfg->ternary_proj != 0u) {
+    } else if (cfg->shell_topk != 0u || cfg->ternary_proj != 0u) {
         why = "shell top-k / ternary projection unsupported by CUDA trainer";
     } else if (cfg->attn_diff != 0u || cfg->attn_mix_gate != 0u ||
                cfg->attn_kv_groups != 0u || cfg->mla_rank != 0u) {
@@ -3984,6 +4049,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->c_min_base = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     tr->c_min_ratio = (m->cfg.c_min_ratio > 0.0f) ? (double)m->cfg.c_min_ratio : 1.6180339887498949;
     tr->tangent_beta = (double)m->cfg.tangent_beta;
+    tr->product_head_split = (int)m->cfg.product_head_split;
     tr->lambda_conf = (m->cfg.lambda_conf > 0.0f) ? (double)m->cfg.lambda_conf : 0.0;
     tr->rope_base = m->cfg.rope_base;
     tr->ctx_scale = m->cfg.ctx_scale;
