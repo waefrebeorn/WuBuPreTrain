@@ -87,19 +87,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 441a5a2; val BPC 2.0287; fineweb 2.4579
+- updating to c433b6a; val BPC 2.0287; fineweb 2.4579
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
 - Fix review findings: Stop continued training from degrading the checkpoint (editing scripts/wubu_hive_lr_sweep.py)
 - Make long context usable in the real model (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
-- Make 256K-token output usable (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- Make 256K-token output usable (editing include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c, src/wubu_model.c)
 - Fix failing gate N (editing scripts/wubu_qwen_eval.py, tests/test_standards_gate.c)
 - Fix failing gate AC
 - Fix review findings: Treat busy GPUs as temporary in the cluster (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_remote_recovery.py, tests/test_gpu_resilience.py)
 - Fix failing gate S
-- Fix review findings: Design WuBu for usable sizes (editing scripts/wubu_usable_scorecard.py)
+- Fix review findings: Design WuBu for usable sizes
 
 ## Recent results
 - swarm_l154_cluster_live_debug_fix: GOAL G2 | OUTCOME win | METRIC verified_recovery_defects 4 -> 0 (worker-reported)
