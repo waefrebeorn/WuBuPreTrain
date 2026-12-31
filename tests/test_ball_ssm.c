@@ -874,12 +874,27 @@ static void test_nested_multiball(void)
     }
 
     for (size_t index = 0; index < tokens * dim; index++) zero_x[index] = 0.0;
+    /* Zero the affine biases so the recurrence drive is exactly zero; the
+     * geometric property under test is exp0(0) = 0 for every ball curvature. */
+    double *const biases[4] = {set.contraction_b, set.decay_b, set.gate_b, set.in_b};
+    double saved_bias[12];
+    for (size_t item = 0; item < 4u; item++) {
+        for (uint32_t index = 0; index < dim; index++) {
+            saved_bias[item * dim + index] = biases[item][index];
+            biases[item][index] = 0.0;
+        }
+    }
     CHECK(wubu_ball_ssm_nested_forward(&cfg, &params, &nested, zero_x, tokens,
                                        nested_out) == 0,
           "nested zero input forward");
     double zero_max = 0.0;
     for (size_t index = 0; index < tokens * dim; index++) {
         if (fabs(nested_out[index]) > zero_max) zero_max = fabs(nested_out[index]);
+    }
+    for (size_t item = 0; item < 4u; item++) {
+        for (uint32_t index = 0; index < dim; index++) {
+            biases[item][index] = saved_bias[item * dim + index];
+        }
     }
     CHECK(zero_max <= 1e-15, "nested zero input output vanishes=%.3e", zero_max);
     CHECK(wubu_ball_ssm_nested_forward(&cfg, &params, &nested, x, tokens,
