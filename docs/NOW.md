@@ -145,3 +145,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l218_math_nest_transition_core_fix: GOAL G1 | OUTCOME neutral | METRIC nest_rot_in_TEST_SUITES 0 -> 1 (worker-reported)
 - swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC gate_FE_scheduled 0 -> 1 (worker-reported)
 - swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
+
+## needs-gpu
+- geo-audit parity A/B on the RTX 5050 at commit e53bb73 (treatment: geo_audit=1 default; control: 1f8e48e, geo_audit=0 default). For each seed in 42 43 44 and each binary, train 2,000,000 tokens with the identical command (977 steps x batch 16 x ctx 128):
+  `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 977 --batch 16 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --geo-audit --geo-audit-every 100 --geo-audit-tol 1e-4 --save checkpoints/geo_audit_s42.wubu`
+  then per-domain held-out BPC `./wubu_fast --eval checkpoints/geo_audit_s42.wubu --val data/wubu_val.txt --val-domains wubu:data/wubu_val.txt,fineweb:val_fineweb_edu.txt` and Pareto `python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/geo_audit_s42.wubu --bin ./wubu_fast --val data/wubu_val.txt --seed 42 --tokens 64 --out checkpoints/geo_audit_s42.pareto.json` (compare with `--baseline 0`). Win iff every audit rel err <= 1e-4, zero failures, mean per-domain BPC delta within +/-0.005 and no domain worse than +0.005; report params, resident bytes, disk footprint, energy/token and latency/token.
