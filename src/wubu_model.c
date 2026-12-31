@@ -16,6 +16,7 @@
 #include "wubu_mp2s.h"
 #include "wubu_kvfs.h"
 #include "wubu_loxorel.h"
+#include "wubu_nest_rot.h"
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
@@ -2586,6 +2587,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.shell_spread_lambda = 0.0f;
     c.shell_schedule_warmup = 0u;
     c.shell_schedule_decay = 0.0f;
+    c.nest_transition = 0u;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -2861,6 +2863,12 @@ static void compute_layout(WuBuModel *m)
     } else {
         m->lo_moe_proto = SIZE_MAX;
         m->lo_moe_curv  = SIZE_MAX;
+    }
+    if (m->cfg.nest_transition != 0u) {
+        m->lo_nest_rot = lo;
+        lo += wubu_nest_rot_param_count((int)D);
+    } else {
+        m->lo_nest_rot = SIZE_MAX;
     }
     m->layer_stride = lo;
 
@@ -3199,6 +3207,8 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->lo_delta_be != SIZE_MAX) {
             for (size_t h = 0; h < (size_t)cfg->n_heads; h++) lp[m->lo_delta_be + h] = -1.5f;
         }
+        if (m->lo_nest_rot != SIZE_MAX)
+            wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
         double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
                       ? wubu_shell_curvature_init(&m->cfg, l)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
@@ -6008,6 +6018,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
      * Restricted to the sequential single-pass schedule so looped/huginn
      * schedules keep their exact recorded behaviour. */
     const bool transport_on = (m->cfg.layer_transport != 0u && !euc && !huginn_on && K <= 1u);
+    const bool nest_on = (m->cfg.nest_transition != 0u && !euc && !huginn_on &&
+                          K <= 1u && m->lo_nest_rot != SIZE_MAX);
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -6297,6 +6309,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (ssm_on)    act_floats += S_alloc * TDb;
     if (m->cfg.loxorel != 0u) act_floats += S_alloc * TDb + TDb;
     if (transport_on) act_floats += S_alloc * TDb;  /* pre-transport residual states */
+    if (nest_on) act_floats += S_alloc * TDb;       /* pre-rotation residual states */
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -6357,6 +6370,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
     float *tr_pre = NULL;
     if (transport_on) { tr_pre = buf + pos; pos += S_alloc * TDb; }
+    float *nest_pre = NULL;
+    if (nest_on) { nest_pre = buf + pos; pos += S_alloc * TDb; }
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -7214,6 +7229,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             for (size_t t = 0u; t < TB; t++)
                 (void)wubu_transport_row_f32_fwd(c, c_next, x_next + t * D,
                                                  x_next + t * D, bn_limit, D);
+        }
+        if (nest_on && s + 1u < S_total) {
+            const float *nrot = lp + m->lo_nest_rot;
+            const int nident = (m->cfg.nest_transition == 2u) ? 1 : 0;
+            memcpy(nest_pre + (s + 1u) * TDb, x_next, TDb * sizeof(float));
+            for (size_t t = 0u; t < TB; t++) {
+                (void)wubu_nest_rot_forward((int)D, nrot,
+                                            nest_pre + (s + 1u) * TDb + t * D,
+                                            x_next + t * D, nident);
+            }
         }
     }
 
@@ -9047,6 +9072,29 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             for (uint32_t k = 0; k < K; k++)
                 grad_accum[m->off_loop_res_w + k] += loop_p[k] * (gk[k] - gsum);
+        }
+        /* Mirror of the forward isometric SO(d) transition: invert the learned
+         * rotation and accumulate its parameter gradient before transport. */
+        if (nest_on && s > 0u) {
+            const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+            const float *x_pre = nest_pre + s * TDb;
+            const float *nrot = m->params + m->off_layers +
+                                p_prev * m->layer_stride + m->lo_nest_rot;
+            double *ng = grad_accum + m->off_layers +
+                         p_prev * m->layer_stride + m->lo_nest_rot;
+            const size_t np = wubu_nest_rot_param_count((int)D);
+            const int nident = (m->cfg.nest_transition == 2u) ? 1 : 0;
+            float gstack[2048];
+            float *gbuf = (np <= 2048u) ? gstack : (float *)calloc(np, sizeof(float));
+            if (gbuf) {
+                memset(gbuf, 0, np * sizeof(float));
+                for (size_t t = 0u; t < TB; t++)
+                    (void)wubu_nest_rot_backward((int)D, nrot,
+                                                 x_pre + t * D, dx + t * D,
+                                                 dx + t * D, gbuf, nident);
+                for (size_t i = 0u; i < np; i++) ng[i] += (double)gbuf[i];
+                if (gbuf != gstack) free(gbuf);
+            }
         }
         /* Mirror of the forward curvature transport: convert the gradient
          * w.r.t. the transported slot input back to the pre-transport state. */
@@ -13471,6 +13519,17 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             const double bn_limit = wubu_ball_norm_limit(&m->cfg);
             (void)wubu_transport_row_f32_fwd(c, c_next, x, x, bn_limit, D);
         }
+        if (m->cfg.nest_transition != 0u && !euc &&
+            Kloop <= 1u && m->lo_nest_rot != SIZE_MAX && s + 1u < S) {
+            float xpre[512];
+            float *xb = (D <= 512u) ? xpre : (float *)malloc(D * sizeof(float));
+            if (xb) {
+                memcpy(xb, x, D * sizeof(float));
+                (void)wubu_nest_rot_forward((int)D, lp + m->lo_nest_rot, xb, x,
+                                            (m->cfg.nest_transition == 2u) ? 1 : 0);
+                if (xb != xpre) free(xb);
+            }
+        }
     }
     if (loop_res_on && L32 < 3u) {
         uint32_t Kc = loops_done ? loops_done : Kloop;
@@ -15068,6 +15127,10 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
         snprintf(nm, sizeof(nm), "L%zu.w_gate",  l); ADD_TENSOR(nm, base + m->lo_w_gate,  F * D);
         snprintf(nm, sizeof(nm), "L%zu.w_up",    l); ADD_TENSOR(nm, base + m->lo_w_up,    F * D);
         snprintf(nm, sizeof(nm), "L%zu.w_down",  l); ADD_TENSOR(nm, base + m->lo_w_down,  D * F);
+        if (m->lo_nest_rot != SIZE_MAX) {
+            snprintf(nm, sizeof(nm), "L%zu.nest_rot", l);
+            ADD_TENSOR(nm, base + m->lo_nest_rot, wubu_nest_rot_param_count((int)D));
+        }
         if (m->cfg.delta_mem != 0u) {
             const size_t R  = effective_delta_rank(&m->cfg);
             const size_t DR = H * R;
@@ -15550,6 +15613,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "shell_spread_lambda",   WUBU_KV_F32, &m->cfg.shell_spread_lambda,  4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "nest_transition",       WUBU_KV_U32, &m->cfg.nest_transition,      4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -16113,6 +16177,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("llb")) cfg.llb = u;
                 else if (!override_cfg && MATCH_KEY("layer_transport")) cfg.layer_transport = u;
                 else if (!override_cfg && MATCH_KEY("shell_schedule_warmup")) cfg.shell_schedule_warmup = u;
+                else if (!override_cfg && MATCH_KEY("nest_transition")) cfg.nest_transition = u;
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
