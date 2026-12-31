@@ -32,6 +32,10 @@ CPU at `--scale tiny` per the host caveat.
 - Fail-closed load: resuming a pre-nested checkpoint with `--nested-balls K>1`
   returns load error `-7` instead of silently running a different forward.
 
+Gate FJ is scheduled in both `GATE_ORDER` and `SCHEDULE_ORDER` of
+`scripts/wubu_regression_eval.sh`, so the gate-manifest drift check in
+`scripts/check_all_headers.sh` no longer fails Gate N0.
+
 ## Numerical contract (own tests)
 
 `tests/test_ball_ssm.c` (nested suite is Test 16c; Gate FJ runs it with the
