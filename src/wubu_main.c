@@ -3053,7 +3053,7 @@ static void print_usage(const char *prog)
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
-           "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C]\n"
+           "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C] [--nested-balls K]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
            "             [--grad-accum N] [--accum-steps N] [--async-step] [--async-delay 1|2] [--async-max-staleness N] [--async-stale-decay F] [--async-grad-clip F] [--async-ef] [--sphere-layers] [--sphere-layers-sync] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
@@ -7658,6 +7658,7 @@ int main(int argc, char **argv)
         if (has_c_min_ratio && c_min_ratio > 0.0) gpu_cfg.c_min_ratio = (float)c_min_ratio;
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
         if (euclid_mode) gpu_cfg.euclidean_mode = 1u;
+        if (has_attn_window) gpu_cfg.attn_window = attn_window_cli;
         apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
