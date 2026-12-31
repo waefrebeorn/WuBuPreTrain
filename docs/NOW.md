@@ -97,23 +97,14 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.8881; fineweb 2.2555
+- training on 79f925d; val BPC 1.9194; fineweb 2.3206
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Measure the wired mixed Euclidean-hyperbolic head product
-- Shared input-output geodesic vocabulary decoding (editing docs/MATH_GAP_MAP.md, scripts/wubu_geodesic_decode_ab.py)
-- Intrinsic Poincare RMSNorm and positional rotation
 - Shared input-output geodesic vocabulary decoding
 - Intrinsic Poincare RMSNorm and positional rotation (editing scripts/wubu_hyp_geom_ab.py)
 - Fix review findings: Make long context usable in the real model
 - Lorentz hyperboloid readout branch with Poincare bridge
-- Measure the wired mixed Euclidean-hyperbolic head product (measured negative: docs/PRODUCT_HEAD_SPLIT_AB.md)
-- Fix review findings: Make 256K-token output usable
-- Shared input-output geodesic vocabulary decoding (editing docs/MATH_GAP_MAP.md, scripts/wubu_geodesic_decode_ab.py)
-- Intrinsic Poincare RMSNorm and positional rotation (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Make long context usable in the real model (editing README.md, docs/LONGCTX_1M_LIVE.md, docs/USABLE_MODEL_DESIGN.md, scripts/wubu_context_gain.py, src/wubu_gpu_train_loop.c)
-- Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Token-level hyperbolic-Euclidean-spherical routing (editing README.md, docs/MATH_GAP_MAP.md, scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
 - Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing Makefile, include/wubu_continual_train.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_continual_train.c)
@@ -135,4 +126,3 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l174_usable_output_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
 - swarm_l181_math_layer_parallel_transport: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_wubu_val 0.0000 -> +0.0036 (fineweb +0.0011, gate <= -0.010) (worker-reported)
 - swarm_l175_math_product_head_split_ab: GOAL G1 | OUTCOME negative | METRIC mean_paired_heldout_bpc_delta_arm_minus_baseline 0.0000 -> +5.5600 (worker-reported)
-- geodesic-shared-decoding (swarm-l177): G1 matched-token A/B negative — mean paired val BPC +0.0083 worse than tied-Euclidean control (2.05M tok, seeds 42-44, base d128, CUDA path implemented but CPU run here); worst domain fineweb +0.0421; max_bn2 0.755; landed disabled (docs/GEODESIC_SHARED_DECODING.md)
