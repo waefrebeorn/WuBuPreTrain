@@ -1,8 +1,6 @@
-# Arm-2 learnability-aware sampling and replay pilot (prepared, not adopted)
+# Arm-2 learnability-aware sampling and replay pilot (measured negative, not adopted)
 
-Status: pilot prepared and smoke-checked on the current tree. **No adoption claim.** No Arm-2
-result is measured in this document; the coordinator must run the same-seed matched controls
-for seeds 42-44 (commands below) and compare Wilson 95% CIs before any decision.
+Status: seeds 42-44 same-seed matched pilot measured negative; not adopted. Pooled old downstream accuracy is tie or worse for every replay arm (uniform 0.3568 tie, spaced 0.3464, learnability-uniform 0.3516, learnability-spaced 0.3359 versus naive 0.3568, frozen-old 0.3867); new-domain Wilson 95% CIs overlap naive; per-domain BPC is mixed with agent regress in uniform/spaced; no Pareto win. Per-seed reports and per-domain tables are in checkpoints/arm2_learnability_replay/seed{42,43,44}/report.json.
 
 Design and gate: `docs/TRAINING_DIVERSIFICATION_DESIGN.md` Arm 2 (lines 22-31) and G4.
 Driver: `scripts/wubu_arm2_learnability_replay_pilot.py`.
