@@ -4,6 +4,8 @@ Status: inventory and experiment queue, not a measured quality claim. Audit date
 
 Deep function-level follow-up for governance, scoring, Merkle, hive and P2P sources: [`math/CORE_INVENTORY.md`](math/CORE_INVENTORY.md), with ranked cards in [`../research/math_cards_core.json`](../research/math_cards_core.json).
 
+Deep test-property follow-up for all 191 files in `WuBuMath/src/tests`: [`math/TESTS_INVENTORY.md`](math/TESTS_INVENTORY.md), with ranked cards in [`../research/math_cards_tests.json`](../research/math_cards_tests.json).
+
 ## Scope and method
 
 The audit covered the six source repositories at `/workspace/wubu-sources` (`WuBu`, `WuBuCore`, `WuBuHIVE`, `WuBuMath`, `wubu-nesting-gift`, `wubu-register-stacking`) and the live `WuBuPreTrain` tree. `WuBuMath` contains 279 public headers, 148 files under `src/math`, and 14 Lean files; the nesting gift adds six Lean files and a C11 reference implementation. Statuses below mean:
