@@ -3840,6 +3840,8 @@ struct WuBuGpuTrainer {
     double curve[WUBU_MODEL_MAX_LAYERS];
     double curve_attn[WUBU_MODEL_MAX_LAYERS];
     float alpha_host[WUBU_MODEL_MAX_LAYERS];
+    int layer_transport;   /* inter-layer curvature transport (cfg.layer_transport) */
+    float *d_tr_pre;       /* L * S * D pre-transport residual states */
     /* token-level curvature router */
     int curv_router_on;
     int curv_topk;
@@ -4441,6 +4443,13 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 x_out, xn1, tr->d_params + base + tr->lo_curv_router, x_out,
                 tr->d_bal + l * 6u, rows, D, H, DH, tr->curv_topk,
                 tr->curv_max, tr->curv_lo);
+            if (cuda_launch_checked() != 0) return -1;
+        }
+        if (tr->layer_transport && l + 1u < L) {
+            float *pre = tr->d_tr_pre + l * RD;
+            cudaMemcpyAsync(pre, x_out, RD * sizeof(float), cudaMemcpyDeviceToDevice);
+            wubu_t_transport_fwd_kernel<<<(unsigned int)rows, 128u>>>(
+                pre, x_out, rows, D, tr->curve[l], tr->curve[l + 1u], ball_limit);
             if (cuda_launch_checked() != 0) return -1;
         }
     }
