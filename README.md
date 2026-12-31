@@ -792,3 +792,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
 
 - 2026-12-31: folded into main: swarm-l189-math-deep-core.
+
+- 2026-12-31: added bounded Poincare-ball Hebbian fast weights (`--continual-hebb`, off by default) and a SHA-256 hash-chained continual-update provenance log (`--continual-ledger`); matched-token A/B on fineweb was +0.0004 BPC, so the feature stays off ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).

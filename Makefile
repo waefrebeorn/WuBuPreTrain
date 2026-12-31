@@ -134,6 +134,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_rl_curriculum.c \
         src/wubu_live_rl.c \
         src/wubu_continual_train.c \
+        src/wubu_hebb_mem.c \
         src/wubu_hyper_rl.c \
         src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \

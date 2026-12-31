@@ -108,7 +108,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Token-level hyperbolic-Euclidean-spherical routing (editing README.md, docs/MATH_GAP_MAP.md, scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
 - Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing Makefile, scripts/check_all_headers.sh)
+- Absorb bounded Hebbian fast-weight and SHA-256 update-provenance ideas into WuBu and measure them (editing Makefile, scripts/check_all_headers.sh)
 - Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 - Deep math pass (nn): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 - Deep math pass (math): read every file, turn gaps into measured experiments
@@ -126,3 +126,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l181_math_layer_parallel_transport: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_wubu_val 0.0000 -> +0.0036 (fineweb +0.0011, gate <= -0.010) (worker-reported)
 - swarm_l176_math_riemannian_readout_adam: GOAL G1 | OUTCOME neutral | METRIC wubu_val_mean_bpc 2.5578 -> 2.5714 (paired +0.0136, flag stays off) (worker-reported)
 - swarm_l174_usable_output_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
+- swarm_l184_hebb_provenance: GOAL G1 | OUTCOME neutral | METRIC hebb_fineweb_bpc 3.960697 -> 3.961128 (gain 0.02; custom-domain -0.006/-0.026; flag off by default; Gate FF 24/24; worker-reported)
