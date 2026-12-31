@@ -1,6 +1,6 @@
 {
  "atlas": "data/atlas/atlas.json",
- "generated_at": "2026-12-31T07:55:34.886932+00:00",
+ "generated_at": "2026-12-31T08:18:56.610977+00:00",
  "goals": {
   "G1": {
    "covered": true,
@@ -332,6 +332,7 @@
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
     "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14",
     "mlfoundations/MINT-1T-HTML",
     "SwayStar123/preprocessed_commoncatalog-cc-by",
     "mvp-lab/LLaVA-OneVision-1.5-Mid-Training-85M",
@@ -340,6 +341,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench",
     "lerobot/FineART",
@@ -350,6 +352,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",
@@ -474,6 +477,7 @@
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
     "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14",
     "mlfoundations/MINT-1T-HTML",
     "SwayStar123/preprocessed_commoncatalog-cc-by",
     "mvp-lab/LLaVA-OneVision-1.5-Mid-Training-85M",
@@ -482,6 +486,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench",
     "lerobot/FineART",
@@ -492,6 +497,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",
@@ -564,6 +570,7 @@
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
     "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14",
     "mlfoundations/MINT-1T-HTML",
     "SwayStar123/preprocessed_commoncatalog-cc-by",
     "mvp-lab/LLaVA-OneVision-1.5-Mid-Training-85M",
@@ -572,6 +579,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench",
     "lerobot/FineART",
@@ -582,6 +590,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",
@@ -1674,7 +1683,8 @@
     "AmphionLive/EmiliaDuplex",
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
-    "AmphionLive/EmiliaDuplex-Compact"
+    "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14"
    ]
   },
   "modality.audio_recognition_wer_librispeech": {
@@ -1694,7 +1704,8 @@
     "AmphionLive/EmiliaDuplex",
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
-    "AmphionLive/EmiliaDuplex-Compact"
+    "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14"
    ]
   },
   "modality.cross_modal_image_text_r1": {
@@ -1721,6 +1732,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench",
     "lerobot/FineART",
@@ -1731,6 +1743,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",
@@ -1744,6 +1757,7 @@
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
     "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14",
     "HuggingFaceFW/fineweb-edu",
     "anisoleai/fineweb-tokenized",
     "lmarena-ai/leaderboard-dataset",
@@ -1780,6 +1794,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench",
     "lerobot/FineART",
@@ -1790,6 +1805,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",
@@ -1803,6 +1819,7 @@
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
     "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14",
     "HuggingFaceFW/fineweb-edu",
     "anisoleai/fineweb-tokenized",
     "lmarena-ai/leaderboard-dataset",
@@ -1839,6 +1856,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench",
     "lerobot/FineART",
@@ -1849,6 +1867,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",
@@ -1862,6 +1881,7 @@
     "MLCommons/peoples_speech",
     "google/WaxalNLP",
     "AmphionLive/EmiliaDuplex-Compact",
+    "PolyAI/minds14",
     "HuggingFaceFW/fineweb-edu",
     "anisoleai/fineweb-tokenized",
     "lmarena-ai/leaderboard-dataset",
@@ -1892,6 +1912,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench"
    ]
@@ -1914,6 +1935,7 @@
     "llamaindex/ParseBench-2",
     "PolyAI/banking77",
     "codepawl/abo-glb",
+    "ai-enthusiasm-community/Flickr30k",
     "nyu-visionx/CV-Bench",
     "nyu-visionx/VSI-Bench"
    ]
@@ -1936,6 +1958,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",
@@ -1961,6 +1984,7 @@
     "nvidia/Cosmos3-DROID",
     "allenai/MolmoAct2-DROID-Dataset",
     "lerobot/droid_100",
+    "nateraw/kinetics",
     "Rapidata/text-2-video-human-preferences",
     "Rapidata/text-2-video-human-preferences-moonvalley-marey",
     "Rapidata/text-2-video-human-preferences-seedance-1-pro",

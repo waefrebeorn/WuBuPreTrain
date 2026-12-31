@@ -4985,11 +4985,21 @@ def load_atlas_sources(atlas_path: str, goal: str = "", data_paths: str = "",
         dataset = str(entry.get("dataset") or "").strip()
         if allowed and dataset not in allowed:
             continue
+        columns = entry.get("columns") or []
+        text_columns = [
+            c for c in columns
+            if isinstance(c, dict) and c.get("modality") in ("text", "caption", "transcript")
+        ]
+        if columns and not text_columns:
+            # Media-only rows stream through stream_omni_parquet.py, not the text path.
+            continue
+        field = entry.get("field") or (
+            text_columns[0].get("name") if text_columns else default_field)
         spec = normalize_source({
             "dataset": dataset,
             "config": entry.get("config") or "default",
             "split": entry.get("split") or "train",
-            "field": entry.get("field") or default_field,
+            "field": field,
             "weight": 1.0,
             "offset": 0,
         }, default_field=default_field)

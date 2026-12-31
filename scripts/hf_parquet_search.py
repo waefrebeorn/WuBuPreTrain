@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import datetime
 import json
@@ -34,9 +35,20 @@ import urllib.request
 HF_API = "https://huggingface.co/api/datasets"
 DS_PARQUET = "https://datasets-server.huggingface.co/parquet"
 DS_ROWS = "https://datasets-server.huggingface.co/rows"
+DS_INFO = "https://datasets-server.huggingface.co/info"
+HF_PARQUET_URL = DS_PARQUET
+HF_ROWS_URL = DS_ROWS
 USER_AGENT = "WuBu-Data-Atlas/1.0 (live-hub-api-crawler)"
 DEFAULT_TOKEN_FILE = "/home/box/.huggingface/token"
 DEFAULT_VAL_DIR = "data/val"
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+try:
+    import parquet_media as media_schema
+except Exception:  # pragma: no cover - keeps the crawler importable standalone
+    media_schema = None
 
 # Every WuBu domain/modality gets its own Hub search queries.
 DOMAIN_QUERIES = {
@@ -178,9 +190,46 @@ def choose_text_field(features: list) -> str:
     return names[0] if names else ""
 
 
+def _sample_inline_media(value) -> bytes:
+    """Best-effort inline bytes from a sample media cell (never network)."""
+    if isinstance(value, dict):
+        if isinstance(value.get("bytes"), str):
+            try:
+                return base64.b64decode(value["bytes"], validate=True)
+            except Exception:
+                return b""
+        return b""
+    if isinstance(value, str) and not value.lower().startswith(("http://", "https://")):
+        try:
+            return base64.b64decode(value, validate=True)
+        except Exception:
+            return b""
+    return b""
+
+
+def enrich_media_codecs(block: dict, rows: list) -> None:
+    """Sniff actual media codecs from inline sample bytes when available."""
+    if media_schema is None:
+        return
+    for column in block.get("columns") or []:
+        if column.get("modality") not in media_schema.MEDIA_MODALITIES:
+            continue
+        name = column.get("name")
+        for item in rows or []:
+            row = item.get("row") if isinstance(item, dict) else None
+            if not isinstance(row, dict):
+                continue
+            raw = _sample_inline_media(row.get(name))
+            if raw:
+                codec = media_schema.sniff_media_codec(raw)
+                column["codec"] = codec
+                column["codec_sniffed"] = True
+                break
+
+
 def probe_candidate(dataset_id: str, token: str, timeout: int,
                     max_rows: int, max_parquet_files: int) -> dict:
-    """Probe /parquet (streamability) and /rows (schema, rows, text surface)."""
+    """Probe /parquet (streamability), /rows (sample) and /info (full schema)."""
     out = {
         "streamable": False,
         "parquet_files": 0,
@@ -188,18 +237,27 @@ def probe_candidate(dataset_id: str, token: str, timeout: int,
         "parquet_split": "",
         "num_rows": 0,
         "text_field": "",
+        "text_fields": [],
         "features": [],
         "sample_texts": [],
+        "columns": [],
+        "modalities": [],
+        "media_columns": [],
+        "media_codecs": [],
+        "pairing": [],
+        "has_media": False,
+        "footer_schema": [],
         "probe_error": "",
     }
     query = urllib.parse.urlencode({"dataset": dataset_id})
     parquet, status, error = http_json(f"{DS_PARQUET}?{query}", token, timeout)
+    parquet_files = []
     if isinstance(parquet, dict) and isinstance(parquet.get("parquet_files"), list):
-        files = parquet["parquet_files"]
-        out["parquet_files"] = len(files)
-        out["streamable"] = len(files) > 0
-        if files:
-            first = files[0] if isinstance(files[0], dict) else {}
+        parquet_files = [f for f in parquet["parquet_files"] if isinstance(f, dict)]
+        out["parquet_files"] = len(parquet_files)
+        out["streamable"] = len(parquet_files) > 0
+        if parquet_files:
+            first = parquet_files[0]
             out["parquet_config"] = str(first.get("config") or "")
             out["parquet_split"] = str(first.get("split") or "")
             try:
@@ -216,22 +274,73 @@ def probe_candidate(dataset_id: str, token: str, timeout: int,
         "offset": 0, "length": max(1, int(max_rows)),
     })
     rows_payload, status, error = http_json(f"{DS_ROWS}?{rows_query}", token, timeout)
+    rows = []
     if isinstance(rows_payload, dict):
         out["features"] = rows_payload.get("features") or []
+        rows = rows_payload.get("rows") or []
         out["text_field"] = choose_text_field(out["features"])
         try:
             out["num_rows"] = int(rows_payload.get("num_rows_total") or out["num_rows"] or 0)
         except (TypeError, ValueError):
             pass
-        field = out["text_field"]
-        for item in rows_payload.get("rows") or []:
-            row = item.get("row") if isinstance(item, dict) else None
-            if isinstance(row, dict) and field:
-                value = row.get(field)
-                if isinstance(value, str) and value.strip():
-                    out["sample_texts"].append(value[:4000])
     elif not out["probe_error"]:
         out["probe_error"] = error or "rows_unavailable"
+
+    # /info carries the logical feature types (Image/Audio/Video/List/Struct)
+    # even when /rows is truncated or unavailable for large row groups.
+    info_query = urllib.parse.urlencode({"dataset": dataset_id})
+    info_payload, _istatus, _ierror = http_json(f"{DS_INFO}?{info_query}", token, timeout)
+    info_features = None
+    if isinstance(info_payload, dict):
+        dataset_info = info_payload.get("dataset_info") or {}
+        config_info = dataset_info.get(config) if isinstance(dataset_info, dict) else None
+        if isinstance(config_info, dict):
+            info_features = config_info.get("features")
+    features = info_features or out["features"]
+
+    # Parquet footer for the first shard: physical column types over HTTP Range.
+    leaf_columns = []
+    if parquet_files and media_schema is not None and max_parquet_files > 0:
+        shard_url = str(parquet_files[0].get("url") or "")
+        if shard_url:
+            footer = media_schema.read_parquet_footer_schema(shard_url, token, timeout)
+            leaf_columns = footer.get("leaf_columns") or []
+            out["footer_schema"] = [
+                {"name": c.get("name"), "path": c.get("path"),
+                 "physical_type": c.get("physical_type")}
+                for c in leaf_columns[:64]
+            ]
+    if media_schema is not None:
+        block = media_schema.classify_parquet_features(features, leaf_columns)
+        enrich_media_codecs(block, rows)
+        out.update({
+            "columns": block["columns"],
+            "modalities": block["modalities"],
+            "media_columns": block["media_columns"],
+            "media_codecs": block["media_codecs"],
+            "pairing": block["pairing"],
+            "has_media": block["has_media"],
+        })
+        text_names = [
+            c["name"] for c in block["columns"]
+            if c.get("modality") in ("text", "caption", "transcript")
+        ]
+        out["text_fields"] = text_names
+        if out["text_field"] not in text_names and text_names:
+            out["text_field"] = text_names[0]
+    else:
+        text_names = [out["text_field"]] if out["text_field"] else []
+        out["text_fields"] = text_names
+
+    for item in rows:
+        row = item.get("row") if isinstance(item, dict) else None
+        if not isinstance(row, dict):
+            continue
+        for field in out["text_fields"] or [out["text_field"]]:
+            value = row.get(field) if field else None
+            if isinstance(value, str) and value.strip():
+                out["sample_texts"].append(value[:4000])
+                break
     _, _, _ = max_parquet_files, status, timeout
     return out
 
@@ -348,6 +457,8 @@ def crawl(args) -> dict:
         "decontaminated": 0,
         "unstreamable": 0,
         "kept": 0,
+        "media_kept": 0,
+        "modality_counts": {},
     }
     accepted = []
     seen = {}
@@ -404,6 +515,14 @@ def crawl(args) -> dict:
             "num_rows": probe["num_rows"],
             "schema": [f.get("name") for f in probe["features"] if isinstance(f, dict)],
             "text_field": probe["text_field"] or "text",
+            "text_fields": probe.get("text_fields") or [],
+            "columns": probe.get("columns") or [],
+            "modalities": probe.get("modalities") or [],
+            "media_columns": probe.get("media_columns") or [],
+            "media_codecs": probe.get("media_codecs") or [],
+            "pairing": probe.get("pairing") or [],
+            "has_media": bool(probe.get("has_media")),
+            "footer_schema": probe.get("footer_schema") or [],
             "streamable": True,
             "decontam_13gram_hits": 0,
             "in_existing_catalog": dataset_id in existing_catalog,
@@ -416,6 +535,11 @@ def crawl(args) -> dict:
             "domain": domain,
         }
         stats["kept"] += 1
+        if candidate["has_media"]:
+            stats["media_kept"] += 1
+        for modality in candidate["modalities"]:
+            stats["modality_counts"][modality] = (
+                stats["modality_counts"].get(modality, 0) + 1)
 
     new_arrivals = [c["dataset_id"] for c in accepted if not c["in_existing_catalog"]]
     payload = {
@@ -440,6 +564,7 @@ def write_changelog(path: str, payload: dict, catalog_count: int) -> bool:
     stats = payload.get("stats") or {}
     summary = (
         f"kept={stats.get('kept', 0)} found={stats.get('found', 0)} "
+        f"media_kept={stats.get('media_kept', 0)} "
         f"gated_skipped={stats.get('gated_skipped', 0)} "
         f"license_skipped={stats.get('license_skipped', 0)} "
         f"duplicate_skipped={stats.get('duplicate_skipped', 0)} "
