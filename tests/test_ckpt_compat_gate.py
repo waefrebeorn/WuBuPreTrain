@@ -90,5 +90,61 @@ class GateFHSourceTests(unittest.TestCase):
             self.fail("README claims `smoke.sh` fails closed but scripts/smoke.sh does not exist")
 
 
+class StrictLoadCheckScriptTests(unittest.TestCase):
+    """scripts/wubu_ckpt_load_check.sh is the smoke.sh / trunk load gate.
+
+    It must pass load logs through the fail-closed predicate rather than
+    trusting the `--eval` exit status, because the loader returns 0 even when
+    tensors are partially loaded or newly initialized.
+    """
+
+    SCRIPT = REPO_ROOT / "scripts" / "wubu_ckpt_load_check.sh"
+
+    def test_script_uses_strict_predicate(self):
+        self.assertTrue(self.SCRIPT.is_file(), "strict checkpoint load check script missing")
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("wubu_ckpt_load_predicate.py", text)
+        self.assertIn("ckpt_load:", text)
+
+    @unittest.skipUnless((REPO_ROOT / "wubu_fast").is_file(), "wubu_fast not built")
+    def test_reports_unreadable_checkpoint(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "not_a_checkpoint.wubu"
+            bad.write_bytes(b"not a wubu checkpoint")
+            proc = subprocess.run(
+                ["bash", str(self.SCRIPT), str(bad)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ckpt_load:not_a_checkpoint.wubu", proc.stdout)
+
+    @unittest.skipUnless((REPO_ROOT / "wubu_fast").is_file(), "wubu_fast not built")
+    def test_external_checkpoints_full_load_if_present(self):
+        import subprocess
+
+        candidates = [Path("/workspace/wubu-live/checkpoints/wubu.wubu")]
+        archive = Path("/home/box/wubu_swarm_ctl/live/archive")
+        if archive.is_dir():
+            candidates.extend(sorted(archive.glob("*.wubu")))
+        present = [c for c in candidates if c.is_file()]
+        if not present:
+            self.skipTest("no live/archived checkpoints on this host")
+        proc = subprocess.run(
+            ["bash", str(self.SCRIPT), *[str(c) for c in present]],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("ckpt_load:", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

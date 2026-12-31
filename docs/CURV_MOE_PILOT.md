@@ -131,6 +131,20 @@ Rule (from `research/math_cards.json`): mean paired Δ ≤ −0.015 vs dense,
   dense); this is a HELM-MiCE-style router/curvature study, not a deep
   hyperbolic-transformer (HMLA/HoPE/HRMSNorm) reproduction.
 - Load figures come from a 16-window eval probe (not the full val file).
+- The GPU-scale matched-token A/B (seeds 42/43/44, >=2M tokens) was not run:
+  this worktree has no CUDA device. Only the T4 CPU/CUDA parity probe exists
+  for the CUDA path; the 3-seed 2M-token BPC numbers above are CPU numbers.
+
+## Verification on current main (2026-12-31, after later merges)
+
+At `8b9572d` (post-fold main): `make -j2 wubu-fast` OK, `./test_curv_moe`
+PASS (grad_check euclid=0 max_rel=4.43e-3, euclid=1 max_rel=1.50e-4; load
+balancing 6/6/0 -> 4/3/5), `./scripts/check_all_headers.sh` PASS (126
+headers, 125 gates, sha256 6aed6124...). A 32768-token smoke run of the
+harness reproduces the opt-in path end to end (mice 6.3474 val BPC vs dense
+6.2738; Pareto compare returns NOT A WIN), confirming the code is still
+wired after the merge wave. Fixed a bug where the pilot script's final
+summary print raised `KeyError` on its nested `deltas` dict.
 
 ## Reproduce
 

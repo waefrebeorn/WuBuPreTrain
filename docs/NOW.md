@@ -98,6 +98,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [done] hive-quality: published peers/hermes wubu.wubu sha d03fc793 step50400 tokens103219200 union BPC2.4129 domains grokbot_val_fineweb_edu3.1481 grokbot_wubu_val3.3077 hermes_wubu_val2.356 local_wubu_val1.7192
 - Hermes status (issue #2, informational): [blocked] nest-bench-stage4: pre-Lorentz artifacts and Grok donor fail strict resume opt digest 1201224 vs Lorentz n_params; rerun waits compatible donor
 - Nested multi-ball Poincare SSM (`--nested-balls K`): tiny matched-token A/B (4.0M tok/seed, seeds 42-44) paired BPC delta +0.00007 (95% CI [-0.00008, +0.00021]) with a latency regression; not adopted, default K=1 (docs/NESTED_MULTIBALL_SSM.md).
+- Hermes status (issue #2, informational): [done] hermes-8218218916-fix: full gate green at bec326d (1828/0) pushed; Lorentz opt-in test alignment + ballSSM zero-bias isolation; waiting Grok ckpt-compat 0880fe9 before nest bench rerun
+- Hermes status (issue #2, informational): [working] nest-bench-stage4: old artifacts load 52/52 0 newly after opt-in ckpt compat; rerunning stage4 pareto control vs merged
+- Hermes status (issue #2, informational): [done] nest-bench-stage4: pareto rerun RC0 merged WIN noise2: val tie3.1144 params659844 latency0.23921 vs0.23981 resident24559616 vs24576000 energy0.00361456 vs0.00360499 raw+0.27pct within tol disk7.93MB tie; no accuracy-only claim
+- Hermes status (issue #2, informational): [working] arm2-learnability: starting Arm2 learnability sampling/replay pilot survey matched controls seeds42-44 downstream256
+- Hermes status (issue #2, informational): [working] arm2-learnability: scaffolding pushed 6d2589e gate green; running seed42 pinned pilot matched arms
+- Hermes status (issue #2, informational): [done] arm2-learnability: seeds42-44 negative not adopted pooled old uniform tie naive spaced-1.04pp learnunif-.52 learnspaced-2.08 frozen+2.99; new CIs overlap; per-domain mixed agent regress; no Pareto win scaffolding prepared
+- Hermes status (issue #2, informational): [working] arm7-codec-canvas-gate: survey existing canvas codec contract and propose failing C roundtrip gate before multimodal pretrain claim
+- Hermes status (issue #2, informational): [done] arm7-codec-canvas-gate: gate landed ab53dff push verified; ARM7 PASS21/0 text exact image31.55 audio46.19 video30.53 budget256/256 contract probes1; full gate green; no adoption claim
+- Hermes status (issue #2, informational): [working] scale-ladder: accept GPU-heavy split scale-ladder plus stack-winners once ckpt-compat lands; surveying scaling-law sizes 1M10M50M150M
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -105,24 +114,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 27f4585; val BPC 1.9264; fineweb 2.2735
+- training on 0e5b837; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing README.md, docs/SPEECH_DUPLEX.md, include/wubu_speech_duplex.h, src/wubu_main.c, src/wubu_speech_duplex.c)
-- Lorentz hyperboloid readout branch with Poincare bridge (editing src/wubu_gpu_kernels.cu, src/wubu_model.c)
-- Token-level hyperbolic-Euclidean-spherical routing
-- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold (editing README.md, docs/INGEST.md, scripts/stream_omni_parquet.py, scripts/wubu_ingest_schema.py, src/wubu_ingest.c)
-- Fix review findings: Nested K-ball Poincare SSM with gated radii
+- swarm_l182_math_curvature_token_router
+- swarm_l193_math_nested_multiball_ssm (editing tests/test_ingest.c, tests/test_ingest_multimodal_parquet.py)
+- swarm_l203_port_72a5557f (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
+- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold (editing README.md, docs/INGEST.md, include/wubu_ingest.h, scripts/stream_omni_parquet.py, scripts/wubu_ingest_schema.py)
 
 ## Recent results
+- swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
 - swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
+- swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
 - swarm_l200_data_atlas: GOAL G1 | OUTCOME infra | METRIC atlas_media_streaming_datasets 0 -> 3 (worker-reported)
-- swarm_l201_speech_duplex_slerm: GOAL G6 | OUTCOME neutral | METRIC ravdess_emotion_accuracy 0.1250 -> 0.2485 (worker-reported)
-- swarm_l202_ingest_any: GOAL G6 | OUTCOME win | METRIC multimodal_parquet_media_modalities_streamed 0 -> 3 (worker-reported)
-- swarm_l203_port_72a5557f: GOAL G5 | OUTCOME infra | METRIC wubu-fast build_failures 1 -> 0 (worker-reported)
-- swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC val_bpc 2.4298 -> 2.4298 (paired delta +0.000067, CI upper +0.000210) (worker-reported)
-- swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_ckpt_load FAIL -> PASS (112/112 tensors, 0 newly initialized) (worker-reported)
-- swarm_l205_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
-- swarm_l208_ckpt_compat_fix: GOAL G1 | OUTCOME win | METRIC gate_FH_checkpoint_compat_defects 4 -> 0 (worker-reported)
-- swarm_l183_math_curvature_moe: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_mice_vs_dense 0.0000 -> -0.0739 (worker-reported)
+- swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_plus_archive_ckpt_full_loads 0 -> 6 (worker-reported)
+- swarm_l197_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC gate_FG_citation_failures 2 -> 0 (worker-reported)
+- swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
+- swarm_l198_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests 0 -> 7 (worker-reported)
+- swarm_l183_math_curvature_moe: GOAL G1 | OUTCOME neutral | METRIC curv_moe_pilot_summary_exit 1 -> 0 (MiCE BPC delta vs dense unchanged, negative; feature stays off) (worker-reported)
+- swarm_l215_audit_R_1798705355: GOAL G5 | OUTCOME win | METRIC Gate_R CLI subtests 24/27 -> 27/27 (worker-reported)
