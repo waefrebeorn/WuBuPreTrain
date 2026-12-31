@@ -3623,13 +3623,39 @@ gate_M() {
   local m1="${GATE_TMP}/m1.json"
   local m2="${GATE_TMP}/m2.json"
   local m3="${GATE_TMP}/m3.json"
-  local extract="/tmp/test_wubu_wave6a_extract_gate.wubuomni"
-  local graft="/tmp/test_wubu_wave6a_graft_gate.wubuomni"
-  if python3 scripts/wubu_ckpt_tool.py omni-verify /tmp/test_wubu_wave6a_src.wubuomni --json >"$m1" 2>&1 && \
+  local src_b="${GATE_TMP}/test_wubu_wave6a_src.wubuomni"
+  local dst_b="${GATE_TMP}/test_wubu_wave6a_dst.wubuomni"
+  local extract="${GATE_TMP}/test_wubu_wave6a_extract_gate.wubuomni"
+  local graft="${GATE_TMP}/test_wubu_wave6a_graft_gate.wubuomni"
+  # Gate M is self-contained: build deterministic Omni bundle fixtures instead
+  # of relying on /tmp leftovers from an earlier C-test run.
+  if ! python3 - "$src_b" "$dst_b" <<'PYEOF' >"$m1" 2>&1
+import array, sys
+sys.path.insert(0, "scripts")
+from wubu_ckpt_tool import write_omni_bundle
+write_omni_bundle(sys.argv[1], "wave=6a;source=vision_zephyr", [
+    {"name": "mod.text.embed", "modality": 0, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [1.0, 2.0, 3.0, 4.0])},
+    {"name": "mod.vision_zephyr.stem", "modality": 1, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [0.1, 0.2, 0.3, 0.4])},
+])
+write_omni_bundle(sys.argv[2], "wave=6a;source=video", [
+    {"name": "mod.text.embed", "modality": 0, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [1.0, 2.0, 3.0, 4.0])},
+    {"name": "mod.video.tubelet", "modality": 4, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [9.0, 8.0, 7.0, 6.0])},
+])
+PYEOF
+  then
+    cat "$m1" >&2 2>/dev/null || true
+    gate_fail M "Gate M: Omni bundle fixture generation failed" E_OMNI
+    return
+  fi
+  if python3 scripts/wubu_ckpt_tool.py omni-verify "$src_b" --json >"$m1" 2>&1 && \
      python3 -c "import json; d=json.load(open('$m1')); assert d['healthy'] and d['n_tensors']==2" && \
-     python3 scripts/wubu_ckpt_tool.py omni-extract /tmp/test_wubu_wave6a_src.wubuomni --modality image --out "$extract" >/dev/null 2>&1 && \
-     python3 scripts/wubu_ckpt_tool.py omni-graft --dst /tmp/test_wubu_wave6a_dst.wubuomni --src /tmp/test_wubu_wave6a_src.wubuomni --modality image --out "$graft" >/dev/null 2>&1 && \
-     python3 scripts/wubu_ckpt_tool.py omni-diff /tmp/test_wubu_wave6a_dst.wubuomni "$graft" --json >"$m2" 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-extract "$src_b" --modality image --out "$extract" >/dev/null 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-graft --dst "$dst_b" --src "$src_b" --modality image --out "$graft" >/dev/null 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-diff "$dst_b" "$graft" --json >"$m2" 2>&1 && \
      python3 -c "import json; d=json.load(open('$m2')); assert d['added']==['mod.vision_zephyr.stem'] and not d['removed']" && \
      python3 scripts/eval_scorecard.py --omni-self-test >"$m3" 2>&1 && \
      python3 -c "import json; d=json.load(open('$m3')); assert d['omni_self_test']=='PASS'"; then
@@ -3638,7 +3664,6 @@ gate_M() {
     cat "$m1" "$m2" "$m3" >&2 2>/dev/null || true
     gate_fail M "Gate M: Wave 6A Omni surgery or Omni Intelligence Scorecard failed" E_OMNI
   fi
-  rm -f "$extract" "$graft"
 }
 
 gate_N0() {
