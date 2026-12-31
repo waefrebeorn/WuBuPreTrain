@@ -97,31 +97,31 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.918; fineweb 2.2911
+- training on 79f925d; val BPC 1.9599; fineweb 2.3418
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Lorentz hyperboloid readout branch with Poincare bridge (editing README.md, docs/MATH_GAP_MAP.md)
-- Token-level hyperbolic-Euclidean-spherical routing (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
-- Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Deep math pass (nn): read every file, turn gaps into measured experiments
-- Deep math pass (math): read every file, turn gaps into measured experiments
-- Deep math pass (signal): read every file, turn gaps into measured experiments
-- Deep math pass (core): read every file, turn gaps into measured experiments
-- Deep math pass (tests): read every file, turn gaps into measured experiments
-- Make CUDA gradients match CPU on every feature before GPU training
-- Golden-ratio nested ball curvature ladder with learned spread (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Nested K-ball Poincare SSM with gated radii (editing include/wubu_ball_ssm.h, src/wubu_ball_ssm.c)
-- Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- Lorentz hyperboloid readout branch with Poincare bridge (editing README.md, docs/MATH_GAP_MAP.md, src/wubu_main.c, src/wubu_model.c, tests/test_wubu_pretrain.c)
+- Token-level hyperbolic-Euclidean-spherical routing
+- Mixture-of-curvature experts with token routing (editing .gitignore, Makefile, README.md, docs/CREDITS.md, docs/CURVATURE_TOKEN_ROUTER.md)
+- Golden-ratio nested ball curvature ladder with learned spread
+- Nested K-ball Poincare SSM with gated radii
+- Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path
+- Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing include/wubu_continual_train.h, include/wubu_hebb_mem.h, include/wubu_model.h, src/wubu_continual_train.c, src/wubu_hebb_mem.c)
+- Fix review findings: Deep math pass (signal): read every file, turn gaps into measured experiments (editing README.md, docs/math/SIGNAL_INVENTORY.md, research/math_cards_signal.json, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Fix review findings: Deep math pass (tests): read every file, turn gaps into measured experiments (editing README.md, docs/math/TESTS_INVENTORY.md)
+- HF Parquet data atlas: search, organize, and route training data by goal (editing scripts/stream_parquet.py)
+- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold
+- Universal streaming ingest: any format, any modality, into one manifold
 
 ## Recent results
-- swarm_l169_audit_S_1798637751: GOAL G5 | OUTCOME win | METRIC GateS_board_self_test 13/14 -> 14/14 (worker-reported)
-- swarm_l176_math_riemannian_readout_adam: GOAL G1 | OUTCOME neutral | METRIC wubu_val_mean_bpc 2.5578 -> 2.5714 (paired +0.0136, flag stays off) (worker-reported)
-- swarm_l174_usable_output_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
-- swarm_l181_math_layer_parallel_transport: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_wubu_val 0.0000 -> +0.0036 (fineweb +0.0011, gate <= -0.010) (worker-reported)
-- swarm_l175_math_product_head_split_ab: GOAL G1 | OUTCOME negative | METRIC mean_paired_heldout_bpc_delta_arm_minus_baseline 0.0000 -> +5.5600 (worker-reported)
-- swarm_l177_math_geodesic_shared_decoding: GOAL G1 | OUTCOME negative | METRIC mean_paired_val_bpc 2.2016 -> 2.2099 (delta +0.0083, CI95 upper +0.0126) (worker-reported)
-- swarm_l179_usable_context_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
 - swarm_l178_math_hyperbolic_rmsnorm_rope: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta hyp_norm 0.0000 -> -0.0004 (hyp_norm_rope 0.0000 -> +1.9653; thresholds -0.010 / -0.015) (worker-reported)
 - swarm_l184_beast_box_absorb: GOAL G1 | OUTCOME neutral | METRIC hebb_fineweb_bpc 3.960697 -> 3.961128 (worker-reported)
+- swarm_l186_math_deep_math: GOAL G1 | OUTCOME neutral | METRIC math_functions_inventoried 0 -> 510 (worker-reported)
+- swarm_l187_math_deep_nn: GOAL G1 | OUTCOME neutral | METRIC inventory_files 0 -> 102 (worker-reported)
+- swarm_l188_math_deep_signal: GOAL G1 | OUTCOME win | METRIC signal_math_function_inventory 0 -> 75 (worker-reported)
+- swarm_l190_math_deep_tests: GOAL G1 | OUTCOME neutral | METRIC math_test_files_inventoried 0 -> 191 (worker-reported)
+- swarm_l189_math_deep_core: GOAL G1 | OUTCOME neutral | METRIC core_math_cards 0 -> 14 (worker-reported)
+- swarm_l191_cuda_grad_parity: GOAL G3 | OUTCOME infra | METRIC live-checkpoint step0 gnorm_rel 1.25e-2 -> unmeasured (fix landed; blocked: no nvcc/GPU on this host) (worker-reported)
+- swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)

@@ -239,6 +239,8 @@ typedef struct {
     uint32_t       ssm_mask;
     bool           has_ssm_curvature;
     double         ssm_curvature;
+    bool           has_nested_balls;
+    uint32_t       nested_balls;
     bool           has_muon_curv;
     double         muon_curv;
     bool           has_mp2s;
@@ -363,6 +365,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_rope_scale)       cfg->ctx_scale      = (float)o->rope_scale;
     if (o->has_ssm_mask)         cfg->ssm_mask       = o->ssm_mask;
     if (o->has_ssm_curvature)    cfg->ssm_curvature  = (float)o->ssm_curvature;
+    if (o->has_nested_balls)     cfg->nested_balls   = o->nested_balls;
     if (o->has_muon_curv)        cfg->muon_curv      = (float)o->muon_curv;
     if (o->has_mp2s)             cfg->mp2s           = o->mp2s ? 1u : 0u;
     if (o->has_mp2s_crms)        cfg->mp2s_crms      = (float)o->mp2s_crms;
@@ -6531,6 +6534,11 @@ int main(int argc, char **argv)
             pretrain_ov.ssm_curvature = atof(argv[++i]);
             pretrain_ov.has_ssm_curvature = true;
         }
+        else if (strcmp(argv[i], "--nested-balls") == 0 && i + 1 < argc) {
+            pretrain_ov.nested_balls = (uint32_t)strtoul(argv[++i], NULL, 10);
+            pretrain_ov.has_nested_balls = true;
+            if (pretrain_ov.nested_balls == 0u) pretrain_ov.nested_balls = 1u;
+        }
         else if (strcmp(argv[i], "--muon-lr") == 0 && i + 1 < argc) {
             pretrain_ov.muon_lr = atof(argv[++i]);
             pretrain_ov.has_muon_lr = true;
@@ -9792,6 +9800,11 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
+        if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
+        if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
+        if (has_w4_curv_lo) m.cfg.curv_router_curv_lo = w4_curv_router_curv_lo;
+        if (has_w4_curv_init) m.cfg.curv_router_curv_init = w4_curv_router_curv_init;
         if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;

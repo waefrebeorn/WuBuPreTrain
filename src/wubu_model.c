@@ -2540,6 +2540,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.mla_rope_dim = 0u;
     c.ssm_mask = 0u;
     c.ssm_curvature = 0.0f;
+    c.nested_balls = 1u;
     c.muon_curv = 0.0f;
     c.mp2s = 0u;
     c.mp2s_crms = 0.45f;
@@ -2817,6 +2818,15 @@ static void compute_layout(WuBuModel *m)
         m->lo_ssm_gate_b        = lo; lo += D;
         m->lo_ssm_in_w          = lo; lo += D;
         m->lo_ssm_in_b          = lo; lo += D;
+        if (m->cfg.nested_balls > 1u) {
+            uint32_t nb = m->cfg.nested_balls;
+            if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
+            m->lo_ssm_nested_curv = lo; lo += nb;
+            m->lo_ssm_nested_gate = lo; lo += nb;
+        } else {
+            m->lo_ssm_nested_curv = SIZE_MAX;
+            m->lo_ssm_nested_gate = SIZE_MAX;
+        }
     } else {
         m->lo_ssm_contraction_w = SIZE_MAX;
         m->lo_ssm_contraction_b = SIZE_MAX;
@@ -2826,6 +2836,8 @@ static void compute_layout(WuBuModel *m)
         m->lo_ssm_gate_b        = SIZE_MAX;
         m->lo_ssm_in_w          = SIZE_MAX;
         m->lo_ssm_in_b          = SIZE_MAX;
+        m->lo_ssm_nested_curv   = SIZE_MAX;
+        m->lo_ssm_nested_gate   = SIZE_MAX;
     }
     m->layer_stride = lo;
 
@@ -3325,6 +3337,23 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                 gb[i] = 0.0f;
                 iw[i] = (float)(rng_normal(&rng) * s_d);
                 ib[i] = 0.0f;
+            }
+        }
+        if (cfg->nested_balls > 1u && m->lo_ssm_nested_curv != SIZE_MAX) {
+            uint32_t nb = cfg->nested_balls;
+            if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
+            double curv[WUBU_BALL_SSM_MAX_NESTED];
+            double scale[WUBU_BALL_SSM_MAX_NESTED];
+            int chain_rc = wubu_ball_ssm_golden_chain(1.0, nb, curv, scale);
+            if (chain_rc != 0) {
+                fprintf(stderr, "[wubu] golden nesting chain invariant failed (K=%u)\n", nb);
+                return -1;
+            }
+            float *lcurv = lp + m->lo_ssm_nested_curv;
+            float *lgate = lp + m->lo_ssm_nested_gate;
+            for (uint32_t k = 0; k < nb; k++) {
+                lcurv[k] = 0.0f;
+                lgate[k] = 0.0f;
             }
         }
     }
@@ -6885,7 +6914,26 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 WuBuBallSsmParams sp;
                 wubu_ssm_layer_params(m, lp, spb, &sp);
                 for (size_t i = 0; i < TDb; i++) sxd[i] = (double)xc_l[i];
-                if (wubu_ball_ssm_forward_recurrent(&scfg, &sp, sxd, TB, &sst, syd) == 0) {
+                int ssm_frc = -1;
+                if (m->cfg.nested_balls > 1u && m->lo_ssm_nested_curv != SIZE_MAX) {
+                    uint32_t nb = m->cfg.nested_balls;
+                    double curv[WUBU_BALL_SSM_MAX_NESTED];
+                    double gate[WUBU_BALL_SSM_MAX_NESTED];
+                    if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
+                    if (wubu_ball_ssm_golden_chain(scfg.curvature, nb, curv, NULL) == 0) {
+                        for (uint32_t k = 0; k < nb; k++) {
+                            curv[k] *= exp((double)lp[m->lo_ssm_nested_curv + k]);
+                            gate[k] = (double)lp[m->lo_ssm_nested_gate + k];
+                        }
+                        WuBuBallSsmNested nested = { nb, curv, gate };
+                        ssm_frc = wubu_ball_ssm_nested_forward(&scfg, &sp, &nested,
+                                                               sxd, TB, syd);
+                    }
+                } else {
+                    ssm_frc = wubu_ball_ssm_forward_recurrent(&scfg, &sp, sxd, TB,
+                                                              &sst, syd);
+                }
+                if (ssm_frc == 0) {
                     float *so = ssm_hyb_all + sscr * TDb;
                     for (size_t i = 0; i < TDb; i++) {
                         so[i] = (float)syd[i];
@@ -8120,8 +8168,39 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 gr.gate_b        = glp + m->lo_ssm_gate_b;
                 gr.in_w          = glp + m->lo_ssm_in_w;
                 gr.in_b          = glp + m->lo_ssm_in_b;
-                if (wubu_ball_ssm_backward_full(&scfg, &sp, sxd, TB, NULL, stg,
-                                                sgx, NULL, NULL, &gr) == 0) {
+                int ssm_brc = -1;
+                if (m->cfg.nested_balls > 1u && m->lo_ssm_nested_curv != SIZE_MAX) {
+                    uint32_t nb = m->cfg.nested_balls;
+                    double curv[WUBU_BALL_SSM_MAX_NESTED];
+                    double gate[WUBU_BALL_SSM_MAX_NESTED];
+                    double gcurv[WUBU_BALL_SSM_MAX_NESTED];
+                    double ggate[WUBU_BALL_SSM_MAX_NESTED];
+                    if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
+                    for (uint32_t k = 0; k < nb; k++) {
+                        gcurv[k] = 0.0;
+                        ggate[k] = 0.0;
+                    }
+                    if (wubu_ball_ssm_golden_chain(scfg.curvature, nb, curv, NULL) == 0) {
+                        for (uint32_t k = 0; k < nb; k++) {
+                            curv[k] *= exp((double)lp[m->lo_ssm_nested_curv + k]);
+                            gate[k] = (double)lp[m->lo_ssm_nested_gate + k];
+                        }
+                        WuBuBallSsmNested nested = { nb, curv, gate };
+                        ssm_brc = wubu_ball_ssm_nested_backward_full(
+                            &scfg, &sp, &nested, sxd, TB, stg, sgx,
+                            gcurv, ggate, NULL, &gr);
+                        if (ssm_brc == 0) {
+                            for (uint32_t k = 0; k < nb; k++) {
+                                glp[m->lo_ssm_nested_curv + k] += gcurv[k] * curv[k];
+                                glp[m->lo_ssm_nested_gate + k] += ggate[k];
+                            }
+                        }
+                    }
+                } else {
+                    ssm_brc = wubu_ball_ssm_backward_full(&scfg, &sp, sxd, TB, NULL,
+                                                          stg, sgx, NULL, NULL, &gr);
+                }
+                if (ssm_brc == 0) {
                     for (size_t i = 0; i < TDb; i++) ssm_gx_f[i] = (float)sgx[i];
                 } else {
                     free(ssm_gx_f);
@@ -14854,6 +14933,9 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->mla_rank,       sizeof(cfg->mla_rank));
     h = fnv1a_update(h, &cfg->mla_rope_dim,   sizeof(cfg->mla_rope_dim));
     h = fnv1a_update(h, &cfg->ssm_mask,       sizeof(cfg->ssm_mask));
+    if (cfg->nested_balls > 1u) {
+        h = fnv1a_update(h, &cfg->nested_balls, sizeof(cfg->nested_balls));
+    }
     if (cfg->patch_mode != 0u) {
         h = fnv1a_update(h, &cfg->patch_mode, sizeof(cfg->patch_mode));
         h = fnv1a_update(h, &cfg->patch_max_bytes, sizeof(cfg->patch_max_bytes));
@@ -15242,6 +15324,22 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
         for (uint32_t l = 0; l < nl; l++) curv_arr[l] = (float)wubu_layer_curvature(m, l);
         err |= bb_append_kv(&payload, "curvatures",    WUBU_KV_F32_ARR, curv_arr,            nl * (uint32_t)sizeof(float), &n_kv);
     }
+    {
+        uint32_t nb = m->cfg.nested_balls;
+        if (nb == 0u) nb = 1u;
+        if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
+        uint32_t stored_nb = m->cfg.nested_balls ? m->cfg.nested_balls : 1u;
+        err |= bb_append_kv(&payload, "nested_balls", WUBU_KV_U32, &stored_nb, 4u, &n_kv);
+        float radii[WUBU_BALL_SSM_MAX_NESTED];
+        double curv_arr[WUBU_BALL_SSM_MAX_NESTED];
+        double scale_arr[WUBU_BALL_SSM_MAX_NESTED];
+        if (wubu_ball_ssm_golden_chain(1.0, nb, curv_arr, scale_arr) != 0) {
+            for (uint32_t k = 0; k < nb; k++) scale_arr[k] = 1.0;
+        }
+        for (uint32_t k = 0; k < nb; k++) radii[k] = (float)scale_arr[k];
+        err |= bb_append_kv(&payload, "nested_radii", WUBU_KV_F32_ARR, radii,
+                            nb * (uint32_t)sizeof(float), &n_kv);
+    }
 
     /* CRC-verified section table: stored as the last KV entry, carrying the
      * byte offset/length/CRC32C of the KV prefix and the named-tensor region. */
@@ -15452,8 +15550,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_ngram_buckets   = false;
     bool     has_hyp_rmsnorm_kv  = false;
     bool     has_hyp_rope_kv     = false;
+    bool     has_nested_balls_kv = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
+    uint32_t stored_nested_balls = 1u;
     uint64_t stored_file_bytes   = 0ULL;
     bool     has_file_bytes      = false;
     uint64_t stored_sampler_rng  = 0ULL;
@@ -15629,6 +15729,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 has_hyp_rope_kv = true;
                 if (!override_cfg) cfg.hyp_rope = u;
             }
+            else if (MATCH_KEY("nested_balls")) {
+                if (u == 0u || u > WUBU_BALL_SSM_MAX_NESTED) return -4;
+                stored_nested_balls = u;
+                has_nested_balls_kv = true;
+                if (!override_cfg) cfg.nested_balls = u;
+            }
             else if (!override_cfg && MATCH_KEY("res_init_scale"))        cfg.res_init_scale        = u;
             else if (!override_cfg && MATCH_KEY("attn_qk_norm"))          cfg.attn_qk_norm          = u;
             else if (!override_cfg && MATCH_KEY("head_gate"))             cfg.head_gate             = u;
@@ -15790,9 +15896,11 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     if (override_cfg) {
         if (override_cfg->hyp_rmsnorm != 0u && !has_hyp_rmsnorm_kv) return -7;
         if (override_cfg->hyp_rope != 0u && !has_hyp_rope_kv) return -7;
+        if (override_cfg->nested_balls > 1u && !has_nested_balls_kv) return -7;
     }
     (void)stored_hyp_rmsnorm;
     (void)stored_hyp_rope;
+    (void)stored_nested_balls;
 
     const bool re_signed_tensor_edit = has_file_bytes && stored_file_bytes != (uint64_t)file_len;
     if (re_signed_tensor_edit) {
