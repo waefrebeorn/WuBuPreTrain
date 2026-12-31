@@ -7,6 +7,10 @@
     "modality": "id",
     "name": "instance_id",
     "nested": false,
+    "paths": [
+     "instance_id"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -16,6 +20,10 @@
     "modality": "text",
     "name": "repo",
     "nested": false,
+    "paths": [
+     "repo"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -25,6 +33,11 @@
     "modality": "transcript",
     "name": "messages",
     "nested": false,
+    "paths": [
+     "messages.list.element.role",
+     "messages.list.element.content"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -34,6 +47,10 @@
     "modality": "text",
     "name": "trajectory_format",
     "nested": false,
+    "paths": [
+     "trajectory_format"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -43,6 +60,10 @@
     "modality": "text",
     "name": "exit_status",
     "nested": false,
+    "paths": [
+     "exit_status"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -52,6 +73,10 @@
     "modality": "timestamp",
     "name": "duration_sec",
     "nested": false,
+    "paths": [
+     "duration_sec"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -233,52 +258,7 @@
     "name": "filter_reasons",
     "nested": false,
     "paths": [
-     "filter_reasons.list.element",
-     "filter_reasons.turns.list.element.user_text",
-     "filter_reasons.turns.list.element.user_start_sample",
-     "filter_reasons.turns.list.element.user_end_sample",
-     "filter_reasons.turns.list.element.assistant_text",
-     "filter_reasons.turns.list.element.reply_decision_frame",
-     "filter_reasons.turns.list.element.assistant_start_sample",
-     "filter_reasons.turns.list.element.assistant_end_sample",
-     "filter_reasons.turns.list.element.assistant_patch_end_sample",
-     "filter_reasons.turns.list.element.assistant_source_crop_start_sample",
-     "filter_reasons.turns.list.element.source_assistant_end_sample",
-     "filter_reasons.turns.list.element.interrupting_user_onset_frame",
-     "filter_reasons.turns.list.element.yield_decision_frame",
-     "filter_reasons.turns.list.element.supervised",
-     "filter_reasons.turns.list.overlays.list.element.kind",
-     "filter_reasons.turns.list.overlays.list.element.start_sample",
-     "filter_reasons.turns.list.overlays.list.element.end_sample",
-     "filter_reasons.turns.list.overlays.list.element.source",
-     "filter_reasons.turns.list.overlays.list.yield_labels.list.element",
-     "filter_reasons.turns.list.overlays.list.yield_labels.original_session_id",
-     "filter_reasons.turns.list.overlays.list.training_clock_frames",
-     "filter_reasons.turns.list.overlays.alignment_issue",
-     "filter_reasons.turns.list.background_attribution.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.kind",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.frame",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.token_id",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.text_supervised",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.yield_label",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.id",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.role",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.kind",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.clock",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.frame",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.text",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.tool_name",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.tool_arguments_json",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.user_num_samples",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.num_prompt",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.turn_start_frame.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.turn_start_frame.boundary.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.turn_start_frame.boundary.user.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.turn_start_frame.boundary.user.bc.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.turn_start_frame.boundary.user.bc.turn_after_yield.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.turn_start_frame.boundary.user.bc.turn_after_yield.listen_addressed.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.training_timeline.content_last_frame.turn_start_frame.boundary.user.bc.turn_after_yield.listen_addressed.listen_other.list.element"
+     "filter_reasons.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -290,6 +270,22 @@
     "modality": "text",
     "name": "turns",
     "nested": false,
+    "paths": [
+     "turns.list.element.user_text",
+     "turns.list.element.user_start_sample",
+     "turns.list.element.user_end_sample",
+     "turns.list.element.assistant_text",
+     "turns.list.element.reply_decision_frame",
+     "turns.list.element.assistant_start_sample",
+     "turns.list.element.assistant_end_sample",
+     "turns.list.element.assistant_patch_end_sample",
+     "turns.list.element.assistant_source_crop_start_sample",
+     "turns.list.element.source_assistant_end_sample",
+     "turns.list.element.interrupting_user_onset_frame",
+     "turns.list.element.yield_decision_frame",
+     "turns.list.element.supervised"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -299,6 +295,13 @@
     "modality": "text",
     "name": "overlays",
     "nested": false,
+    "paths": [
+     "overlays.list.element.kind",
+     "overlays.list.element.start_sample",
+     "overlays.list.element.end_sample",
+     "overlays.list.element.source"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -308,6 +311,10 @@
     "modality": "label",
     "name": "yield_labels",
     "nested": false,
+    "paths": [
+     "yield_labels.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "target",
     "sampling_rate": 0
    },
@@ -317,6 +324,10 @@
     "modality": "id",
     "name": "original_session_id",
     "nested": false,
+    "paths": [
+     "original_session_id"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -326,6 +337,10 @@
     "modality": "scalar",
     "name": "training_clock_frames",
     "nested": false,
+    "paths": [
+     "training_clock_frames"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -335,6 +350,10 @@
     "modality": "text",
     "name": "alignment_issue",
     "nested": false,
+    "paths": [
+     "alignment_issue"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -344,6 +363,10 @@
     "modality": "text",
     "name": "background_attribution",
     "nested": false,
+    "paths": [
+     "background_attribution.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -353,6 +376,14 @@
     "modality": "text",
     "name": "timeline_slots",
     "nested": false,
+    "paths": [
+     "timeline_slots.list.element.kind",
+     "timeline_slots.list.element.frame",
+     "timeline_slots.list.element.token_id",
+     "timeline_slots.list.element.text_supervised",
+     "timeline_slots.list.element.yield_label"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -362,6 +393,17 @@
     "modality": "text",
     "name": "events",
     "nested": false,
+    "paths": [
+     "events.list.element.id",
+     "events.list.element.role",
+     "events.list.element.kind",
+     "events.list.element.clock",
+     "events.list.element.frame",
+     "events.list.element.text",
+     "events.list.element.tool_name",
+     "events.list.element.tool_arguments_json"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -371,6 +413,10 @@
     "modality": "scalar",
     "name": "user_num_samples",
     "nested": false,
+    "paths": [
+     "user_num_samples"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -380,6 +426,18 @@
     "modality": "scalar",
     "name": "training_timeline",
     "nested": false,
+    "paths": [
+     "training_timeline.num_prompt",
+     "training_timeline.content_last_frame.list.element",
+     "training_timeline.turn_start_frame.list.element",
+     "training_timeline.boundary.list.element",
+     "training_timeline.user.list.element",
+     "training_timeline.bc.list.element",
+     "training_timeline.turn_after_yield.list.element",
+     "training_timeline.listen_addressed.list.element",
+     "training_timeline.listen_other.list.element"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -410,7 +468,9 @@
     "media": "audio",
     "paired_with": [
      "transcript",
-     "text"
+     "text",
+     "label",
+     "timestamp"
     ]
    }
   ]
@@ -555,42 +615,7 @@
     "name": "filter_reasons",
     "nested": false,
     "paths": [
-     "filter_reasons.list.element",
-     "filter_reasons.turns.list.element.user_text",
-     "filter_reasons.turns.list.element.user_start_sample",
-     "filter_reasons.turns.list.element.user_end_sample",
-     "filter_reasons.turns.list.element.assistant_text",
-     "filter_reasons.turns.list.element.reply_decision_frame",
-     "filter_reasons.turns.list.element.assistant_start_sample",
-     "filter_reasons.turns.list.element.assistant_end_sample",
-     "filter_reasons.turns.list.element.assistant_patch_end_sample",
-     "filter_reasons.turns.list.element.assistant_source_crop_start_sample",
-     "filter_reasons.turns.list.element.source_assistant_end_sample",
-     "filter_reasons.turns.list.element.interrupting_user_onset_frame",
-     "filter_reasons.turns.list.element.yield_decision_frame",
-     "filter_reasons.turns.list.element.supervised",
-     "filter_reasons.turns.list.overlays.list.element.kind",
-     "filter_reasons.turns.list.overlays.list.element.start_sample",
-     "filter_reasons.turns.list.overlays.list.element.end_sample",
-     "filter_reasons.turns.list.overlays.list.element.source",
-     "filter_reasons.turns.list.overlays.list.yield_labels.list.element",
-     "filter_reasons.turns.list.overlays.list.yield_labels.original_session_id",
-     "filter_reasons.turns.list.overlays.list.training_clock_frames",
-     "filter_reasons.turns.list.overlays.alignment_issue",
-     "filter_reasons.turns.list.background_attribution.list.element",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.kind",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.frame",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.token_id",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.text_supervised",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.element.yield_label",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.id",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.role",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.kind",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.clock",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.frame",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.text",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.tool_name",
-     "filter_reasons.turns.list.background_attribution.timeline_slots.list.events.list.element.tool_arguments_json"
+     "filter_reasons.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -602,6 +627,22 @@
     "modality": "text",
     "name": "turns",
     "nested": false,
+    "paths": [
+     "turns.list.element.user_text",
+     "turns.list.element.user_start_sample",
+     "turns.list.element.user_end_sample",
+     "turns.list.element.assistant_text",
+     "turns.list.element.reply_decision_frame",
+     "turns.list.element.assistant_start_sample",
+     "turns.list.element.assistant_end_sample",
+     "turns.list.element.assistant_patch_end_sample",
+     "turns.list.element.assistant_source_crop_start_sample",
+     "turns.list.element.source_assistant_end_sample",
+     "turns.list.element.interrupting_user_onset_frame",
+     "turns.list.element.yield_decision_frame",
+     "turns.list.element.supervised"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -611,6 +652,13 @@
     "modality": "text",
     "name": "overlays",
     "nested": false,
+    "paths": [
+     "overlays.list.element.kind",
+     "overlays.list.element.start_sample",
+     "overlays.list.element.end_sample",
+     "overlays.list.element.source"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -620,6 +668,10 @@
     "modality": "label",
     "name": "yield_labels",
     "nested": false,
+    "paths": [
+     "yield_labels.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "target",
     "sampling_rate": 0
    },
@@ -629,6 +681,10 @@
     "modality": "id",
     "name": "original_session_id",
     "nested": false,
+    "paths": [
+     "original_session_id"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -638,6 +694,10 @@
     "modality": "scalar",
     "name": "training_clock_frames",
     "nested": false,
+    "paths": [
+     "training_clock_frames"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -647,6 +707,10 @@
     "modality": "text",
     "name": "alignment_issue",
     "nested": false,
+    "paths": [
+     "alignment_issue"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -656,6 +720,10 @@
     "modality": "text",
     "name": "background_attribution",
     "nested": false,
+    "paths": [
+     "background_attribution.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -665,6 +733,14 @@
     "modality": "text",
     "name": "timeline_slots",
     "nested": false,
+    "paths": [
+     "timeline_slots.list.element.kind",
+     "timeline_slots.list.element.frame",
+     "timeline_slots.list.element.token_id",
+     "timeline_slots.list.element.text_supervised",
+     "timeline_slots.list.element.yield_label"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -674,6 +750,17 @@
     "modality": "text",
     "name": "events",
     "nested": false,
+    "paths": [
+     "events.list.element.id",
+     "events.list.element.role",
+     "events.list.element.kind",
+     "events.list.element.clock",
+     "events.list.element.frame",
+     "events.list.element.text",
+     "events.list.element.tool_name",
+     "events.list.element.tool_arguments_json"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -702,7 +789,9 @@
    {
     "media": "audio",
     "paired_with": [
-     "text"
+     "text",
+     "label",
+     "timestamp"
     ]
    }
   ]
@@ -730,11 +819,7 @@
     "nested": false,
     "paths": [
      "prompt.list.element.content",
-     "prompt.list.element.role",
-     "prompt.list.ability",
-     "prompt.reward_model.ground_truth",
-     "prompt.reward_model.style",
-     "prompt.extra_info.index"
+     "prompt.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -746,6 +831,10 @@
     "modality": "text",
     "name": "ability",
     "nested": false,
+    "paths": [
+     "ability"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -755,6 +844,11 @@
     "modality": "scalar",
     "name": "reward_model",
     "nested": false,
+    "paths": [
+     "reward_model.ground_truth",
+     "reward_model.style"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -764,6 +858,10 @@
     "modality": "scalar",
     "name": "extra_info",
     "nested": false,
+    "paths": [
+     "extra_info.index"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -1993,13 +2091,7 @@
     "nested": false,
     "paths": [
      "chosen.list.element.content",
-     "chosen.list.element.role",
-     "chosen.list.rejected.list.element.content",
-     "chosen.list.rejected.list.element.role",
-     "chosen.list.rejected.list.messages.list.element.content",
-     "chosen.list.rejected.list.messages.list.element.role",
-     "chosen.list.rejected.list.messages.list.score_chosen",
-     "chosen.list.rejected.list.messages.score_rejected"
+     "chosen.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -2011,6 +2103,11 @@
     "modality": "text",
     "name": "rejected",
     "nested": false,
+    "paths": [
+     "rejected.list.element.content",
+     "rejected.list.element.role"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -2020,6 +2117,11 @@
     "modality": "transcript",
     "name": "messages",
     "nested": false,
+    "paths": [
+     "messages.list.element.content",
+     "messages.list.element.role"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -2029,6 +2131,10 @@
     "modality": "scalar",
     "name": "score_chosen",
     "nested": false,
+    "paths": [
+     "score_chosen"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -2038,6 +2144,10 @@
     "modality": "scalar",
     "name": "score_rejected",
     "nested": false,
+    "paths": [
+     "score_rejected"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -2375,8 +2485,7 @@
     "nested": false,
     "paths": [
      "messages.list.element.content",
-     "messages.list.element.role",
-     "messages.list.source"
+     "messages.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -2388,6 +2497,10 @@
     "modality": "id",
     "name": "source",
     "nested": false,
+    "paths": [
+     "source"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -2416,7 +2529,7 @@
      "file_info.blob_id",
      "file_info.content_id",
      "file_info.detected_licenses.list.item",
-     "file_info.detected_licenses.is_generated",
+     "file_info.is_generated",
      "file_info.is_vendor",
      "file_info.language",
      "file_info.length_bytes",
@@ -2424,9 +2537,7 @@
      "file_info.max_line_length",
      "file_info.num_lines",
      "file_info.path",
-     "file_info.src_encoding",
-     "file_info.repo_info.repo_name",
-     "file_info.repo_info.repo_url"
+     "file_info.src_encoding"
     ],
     "physical_type": "DOUBLE",
     "role": "meta",
@@ -2438,6 +2549,11 @@
     "modality": "scalar",
     "name": "repo_info",
     "nested": false,
+    "paths": [
+     "repo_info.repo_name",
+     "repo_info.repo_url"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -2735,9 +2851,7 @@
     "nested": false,
     "paths": [
      "messages.list.element.content",
-     "messages.list.element.role",
-     "messages.list.instance_id",
-     "messages.n_turns"
+     "messages.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -2749,6 +2863,10 @@
     "modality": "id",
     "name": "instance_id",
     "nested": false,
+    "paths": [
+     "instance_id"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -2758,6 +2876,10 @@
     "modality": "scalar",
     "name": "n_turns",
     "nested": false,
+    "paths": [
+     "n_turns"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -2781,8 +2903,7 @@
     "name": "selected_models",
     "nested": false,
     "paths": [
-     "selected_models.list.element",
-     "selected_models.resolved"
+     "selected_models.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -2794,6 +2915,10 @@
     "modality": "scalar",
     "name": "resolved",
     "nested": false,
+    "paths": [
+     "resolved"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -3590,7 +3715,8 @@
    {
     "media": "audio",
     "paired_with": [
-     "transcript"
+     "transcript",
+     "timestamp"
     ]
    }
   ]
@@ -4278,10 +4404,7 @@
     "nested": false,
     "paths": [
      "emojis.name.list.item",
-     "emojis.name.count.list.item",
-     "emojis.name.count.labels.name.list.item",
-     "emojis.name.count.labels.name.value.list.item",
-     "emojis.name.count.labels.name.value.count.list.item"
+     "emojis.count.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -4293,6 +4416,12 @@
     "modality": "label",
     "name": "labels",
     "nested": false,
+    "paths": [
+     "labels.name.list.item",
+     "labels.value.list.item",
+     "labels.count.list.item"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    }
@@ -4648,7 +4777,8 @@
    {
     "media": "audio",
     "paired_with": [
-     "transcript"
+     "transcript",
+     "label"
     ]
    }
   ]
@@ -4733,29 +4863,7 @@
      "detailedResults_Alignment.list.element.userDetails.language",
      "detailedResults_Alignment.list.element.userDetails.occupation",
      "detailedResults_Alignment.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.element.weighted_results1_Coherence",
-     "detailedResults_Alignment.list.element.weighted_results2_Coherence",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.age",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.country",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.gender",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.language",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.occupation",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.weighted_results1_Preference",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.weighted_results2_Preference",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.age",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.country",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.gender",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.language",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.occupation",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.file_name1",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.file_name2",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.model1",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.model2"
+     "detailedResults_Alignment.list.element.votedFor"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -4767,6 +4875,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results1_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -4776,6 +4888,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results2_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -4785,6 +4901,16 @@
     "modality": "text",
     "name": "detailedResults_Coherence",
     "nested": false,
+    "paths": [
+     "detailedResults_Coherence.list.element.userDetails.age",
+     "detailedResults_Coherence.list.element.userDetails.country",
+     "detailedResults_Coherence.list.element.userDetails.gender",
+     "detailedResults_Coherence.list.element.userDetails.language",
+     "detailedResults_Coherence.list.element.userDetails.occupation",
+     "detailedResults_Coherence.list.element.userDetails.userScores.global",
+     "detailedResults_Coherence.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -4794,6 +4920,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results1_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -4803,6 +4933,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results2_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -4812,6 +4946,16 @@
     "modality": "text",
     "name": "detailedResults_Preference",
     "nested": false,
+    "paths": [
+     "detailedResults_Preference.list.element.userDetails.age",
+     "detailedResults_Preference.list.element.userDetails.country",
+     "detailedResults_Preference.list.element.userDetails.gender",
+     "detailedResults_Preference.list.element.userDetails.language",
+     "detailedResults_Preference.list.element.userDetails.occupation",
+     "detailedResults_Preference.list.element.userDetails.userScores.global",
+     "detailedResults_Preference.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -4821,6 +4965,10 @@
     "modality": "text",
     "name": "file_name1",
     "nested": false,
+    "paths": [
+     "file_name1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -4830,6 +4978,10 @@
     "modality": "text",
     "name": "file_name2",
     "nested": false,
+    "paths": [
+     "file_name2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -4839,6 +4991,10 @@
     "modality": "text",
     "name": "model1",
     "nested": false,
+    "paths": [
+     "model1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -4848,6 +5004,10 @@
     "modality": "text",
     "name": "model2",
     "nested": false,
+    "paths": [
+     "model2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -4943,29 +5103,7 @@
      "detailedResults_Alignment.list.element.userDetails.language",
      "detailedResults_Alignment.list.element.userDetails.occupation",
      "detailedResults_Alignment.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.element.weighted_results1_Coherence",
-     "detailedResults_Alignment.list.element.weighted_results2_Coherence",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.age",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.country",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.gender",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.language",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.occupation",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.weighted_results1_Preference",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.weighted_results2_Preference",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.age",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.country",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.gender",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.language",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.occupation",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.file_name1",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.file_name2",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.model1",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.model2"
+     "detailedResults_Alignment.list.element.votedFor"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -4977,6 +5115,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results1_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -4986,6 +5128,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results2_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -4995,6 +5141,16 @@
     "modality": "text",
     "name": "detailedResults_Coherence",
     "nested": false,
+    "paths": [
+     "detailedResults_Coherence.list.element.userDetails.age",
+     "detailedResults_Coherence.list.element.userDetails.country",
+     "detailedResults_Coherence.list.element.userDetails.gender",
+     "detailedResults_Coherence.list.element.userDetails.language",
+     "detailedResults_Coherence.list.element.userDetails.occupation",
+     "detailedResults_Coherence.list.element.userDetails.userScores.global",
+     "detailedResults_Coherence.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5004,6 +5160,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results1_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5013,6 +5173,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results2_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5022,6 +5186,16 @@
     "modality": "text",
     "name": "detailedResults_Preference",
     "nested": false,
+    "paths": [
+     "detailedResults_Preference.list.element.userDetails.age",
+     "detailedResults_Preference.list.element.userDetails.country",
+     "detailedResults_Preference.list.element.userDetails.gender",
+     "detailedResults_Preference.list.element.userDetails.language",
+     "detailedResults_Preference.list.element.userDetails.occupation",
+     "detailedResults_Preference.list.element.userDetails.userScores.global",
+     "detailedResults_Preference.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5031,6 +5205,10 @@
     "modality": "text",
     "name": "file_name1",
     "nested": false,
+    "paths": [
+     "file_name1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5040,6 +5218,10 @@
     "modality": "text",
     "name": "file_name2",
     "nested": false,
+    "paths": [
+     "file_name2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5049,6 +5231,10 @@
     "modality": "text",
     "name": "model1",
     "nested": false,
+    "paths": [
+     "model1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5058,6 +5244,10 @@
     "modality": "text",
     "name": "model2",
     "nested": false,
+    "paths": [
+     "model2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -5153,29 +5343,7 @@
      "detailedResults_Alignment.list.element.userDetails.language",
      "detailedResults_Alignment.list.element.userDetails.occupation",
      "detailedResults_Alignment.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.element.weighted_results1_Coherence",
-     "detailedResults_Alignment.list.element.weighted_results2_Coherence",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.age",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.country",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.gender",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.language",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.occupation",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.weighted_results1_Preference",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.element.weighted_results2_Preference",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.age",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.country",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.gender",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.language",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.occupation",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.userScores.global",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.userDetails.votedFor",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.file_name1",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.element.file_name2",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.list.model1",
-     "detailedResults_Alignment.list.detailedResults_Coherence.list.detailedResults_Preference.model2"
+     "detailedResults_Alignment.list.element.votedFor"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -5187,6 +5355,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results1_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5196,6 +5368,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results2_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5205,6 +5381,16 @@
     "modality": "text",
     "name": "detailedResults_Coherence",
     "nested": false,
+    "paths": [
+     "detailedResults_Coherence.list.element.userDetails.age",
+     "detailedResults_Coherence.list.element.userDetails.country",
+     "detailedResults_Coherence.list.element.userDetails.gender",
+     "detailedResults_Coherence.list.element.userDetails.language",
+     "detailedResults_Coherence.list.element.userDetails.occupation",
+     "detailedResults_Coherence.list.element.userDetails.userScores.global",
+     "detailedResults_Coherence.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5214,6 +5400,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results1_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5223,6 +5413,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results2_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5232,6 +5426,16 @@
     "modality": "text",
     "name": "detailedResults_Preference",
     "nested": false,
+    "paths": [
+     "detailedResults_Preference.list.element.userDetails.age",
+     "detailedResults_Preference.list.element.userDetails.country",
+     "detailedResults_Preference.list.element.userDetails.gender",
+     "detailedResults_Preference.list.element.userDetails.language",
+     "detailedResults_Preference.list.element.userDetails.occupation",
+     "detailedResults_Preference.list.element.userDetails.userScores.global",
+     "detailedResults_Preference.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5241,6 +5445,10 @@
     "modality": "text",
     "name": "file_name1",
     "nested": false,
+    "paths": [
+     "file_name1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5250,6 +5458,10 @@
     "modality": "text",
     "name": "file_name2",
     "nested": false,
+    "paths": [
+     "file_name2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5259,6 +5471,10 @@
     "modality": "text",
     "name": "model1",
     "nested": false,
+    "paths": [
+     "model1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5268,6 +5484,10 @@
     "modality": "text",
     "name": "model2",
     "nested": false,
+    "paths": [
+     "model2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -5585,29 +5805,7 @@
      "detailedResults_Alignment.list.element.userDetails.language",
      "detailedResults_Alignment.list.element.userDetails.occupation",
      "detailedResults_Alignment.list.element.userDetails.userScore",
-     "detailedResults_Alignment.list.element.votedFor",
-     "detailedResults_Alignment.list.element.weighted_results1_Coherence",
-     "detailedResults_Alignment.list.weighted_results2_Coherence",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.userDetails.age",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.userDetails.country",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.userDetails.gender",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.userDetails.language",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.userDetails.occupation",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.userDetails.userScore",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.votedFor",
-     "detailedResults_Alignment.detailedResults_Coherence.list.element.weighted_results1_Preference",
-     "detailedResults_Alignment.detailedResults_Coherence.list.weighted_results2_Preference",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.userDetails.age",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.userDetails.country",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.userDetails.gender",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.userDetails.language",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.userDetails.occupation",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.userDetails.userScore",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.votedFor",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.element.file_name1",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.list.file_name2",
-     "detailedResults_Alignment.detailedResults_Coherence.detailedResults_Preference.model1",
-     "detailedResults_Alignment.detailedResults_Coherence.model2"
+     "detailedResults_Alignment.list.element.votedFor"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -5619,6 +5817,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results1_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5628,6 +5830,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Coherence",
     "nested": false,
+    "paths": [
+     "weighted_results2_Coherence"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5637,6 +5843,16 @@
     "modality": "text",
     "name": "detailedResults_Coherence",
     "nested": false,
+    "paths": [
+     "detailedResults_Coherence.list.element.userDetails.age",
+     "detailedResults_Coherence.list.element.userDetails.country",
+     "detailedResults_Coherence.list.element.userDetails.gender",
+     "detailedResults_Coherence.list.element.userDetails.language",
+     "detailedResults_Coherence.list.element.userDetails.occupation",
+     "detailedResults_Coherence.list.element.userDetails.userScore",
+     "detailedResults_Coherence.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5646,6 +5862,10 @@
     "modality": "scalar",
     "name": "weighted_results1_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results1_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5655,6 +5875,10 @@
     "modality": "scalar",
     "name": "weighted_results2_Preference",
     "nested": false,
+    "paths": [
+     "weighted_results2_Preference"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -5664,6 +5888,16 @@
     "modality": "text",
     "name": "detailedResults_Preference",
     "nested": false,
+    "paths": [
+     "detailedResults_Preference.list.element.userDetails.age",
+     "detailedResults_Preference.list.element.userDetails.country",
+     "detailedResults_Preference.list.element.userDetails.gender",
+     "detailedResults_Preference.list.element.userDetails.language",
+     "detailedResults_Preference.list.element.userDetails.occupation",
+     "detailedResults_Preference.list.element.userDetails.userScore",
+     "detailedResults_Preference.list.element.votedFor"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5673,6 +5907,10 @@
     "modality": "text",
     "name": "file_name1",
     "nested": false,
+    "paths": [
+     "file_name1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5682,6 +5920,10 @@
     "modality": "text",
     "name": "file_name2",
     "nested": false,
+    "paths": [
+     "file_name2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5691,6 +5933,10 @@
     "modality": "text",
     "name": "model1",
     "nested": false,
+    "paths": [
+     "model1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5700,6 +5946,10 @@
     "modality": "text",
     "name": "model2",
     "nested": false,
+    "paths": [
+     "model2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -5803,8 +6053,7 @@
     "name": "activities",
     "nested": false,
     "paths": [
-     "activities.list.element",
-     "activities.lighting"
+     "activities.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -5816,6 +6065,10 @@
     "modality": "text",
     "name": "lighting",
     "nested": false,
+    "paths": [
+     "lighting"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -5974,8 +6227,9 @@
    {
     "media": "image",
     "paired_with": [
-     "caption",
-     "text"
+     "text",
+     "label",
+     "timestamp"
     ]
    }
   ]
@@ -6224,8 +6478,7 @@
     "name": "net_order",
     "nested": false,
     "paths": [
-     "net_order.list.element",
-     "net_order.model_family"
+     "net_order.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -6237,6 +6490,10 @@
     "modality": "text",
     "name": "model_family",
     "nested": false,
+    "paths": [
+     "model_family"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -6247,16 +6504,7 @@
     "name": "X",
     "nested": false,
     "paths": [
-     "X.list.element",
-     "X.E.list.element",
-     "X.E.G.list.element",
-     "X.E.G.pri.list.element",
-     "X.E.G.pri.sig.list.element",
-     "X.E.G.pri.sig.embedding_version",
-     "X.E.G.pri.prior_version",
-     "X.E.G.source",
-     "X.E.split",
-     "X.build_code_sha256"
+     "X.list.element"
     ],
     "physical_type": "FLOAT",
     "role": "text",
@@ -6268,6 +6516,10 @@
     "modality": "text",
     "name": "E",
     "nested": false,
+    "paths": [
+     "E.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -6277,6 +6529,10 @@
     "modality": "text",
     "name": "G",
     "nested": false,
+    "paths": [
+     "G.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -6286,6 +6542,10 @@
     "modality": "text",
     "name": "pri",
     "nested": false,
+    "paths": [
+     "pri.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -6295,6 +6555,10 @@
     "modality": "text",
     "name": "sig",
     "nested": false,
+    "paths": [
+     "sig.list.element"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "text",
     "sampling_rate": 0
    },
@@ -6304,6 +6568,10 @@
     "modality": "text",
     "name": "embedding_version",
     "nested": false,
+    "paths": [
+     "embedding_version"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -6313,6 +6581,10 @@
     "modality": "text",
     "name": "prior_version",
     "nested": false,
+    "paths": [
+     "prior_version"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -6322,6 +6594,10 @@
     "modality": "id",
     "name": "source",
     "nested": false,
+    "paths": [
+     "source"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -6331,6 +6607,10 @@
     "modality": "id",
     "name": "split",
     "nested": false,
+    "paths": [
+     "split"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -6340,6 +6620,10 @@
     "modality": "id",
     "name": "build_code_sha256",
     "nested": false,
+    "paths": [
+     "build_code_sha256"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -6532,8 +6816,7 @@
     "name": "FAIL_TO_PASS",
     "nested": false,
     "paths": [
-     "FAIL_TO_PASS.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.list.element"
+     "FAIL_TO_PASS.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -6545,6 +6828,10 @@
     "modality": "text",
     "name": "PASS_TO_PASS",
     "nested": false,
+    "paths": [
+     "PASS_TO_PASS.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -6725,8 +7012,7 @@
     "name": "vae_latent_shape",
     "nested": true,
     "paths": [
-     "vae_latent_shape.list.element",
-     "vae_latent_shape.text_embedding"
+     "vae_latent_shape.list.element"
     ],
     "physical_type": "INT64",
     "role": "meta",
@@ -6738,6 +7024,10 @@
     "modality": "binary",
     "name": "text_embedding",
     "nested": false,
+    "paths": [
+     "text_embedding"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -6788,8 +7078,7 @@
     "name": "options",
     "nested": false,
     "paths": [
-     "options.list.element",
-     "options.answer"
+     "options.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -6801,6 +7090,10 @@
     "modality": "transcript",
     "name": "answer",
     "nested": false,
+    "paths": [
+     "answer"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -7164,8 +7457,7 @@
     "name": "answers",
     "nested": false,
     "paths": [
-     "answers.list.element",
-     "answers.length"
+     "answers.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -7177,6 +7469,10 @@
     "modality": "scalar",
     "name": "length",
     "nested": false,
+    "paths": [
+     "length"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7213,8 +7509,7 @@
     "name": "all_classes",
     "nested": false,
     "paths": [
-     "all_classes.list.element",
-     "all_classes._id"
+     "all_classes.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "target",
@@ -7226,6 +7521,10 @@
     "modality": "id",
     "name": "_id",
     "nested": false,
+    "paths": [
+     "_id"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7303,11 +7602,7 @@
     "name": "caption_uid",
     "nested": false,
     "paths": [
-     "caption_uid.list.element",
-     "caption_uid.image.bytes",
-     "caption_uid.image.path",
-     "caption_uid.caption_en.list.element",
-     "caption_uid.caption_en.caption_vi.list.element"
+     "caption_uid.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -7319,6 +7614,11 @@
     "modality": "image",
     "name": "image",
     "nested": false,
+    "paths": [
+     "image.bytes",
+     "image.path"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "media",
     "sampling_rate": 0
    },
@@ -7328,6 +7628,10 @@
     "modality": "caption",
     "name": "caption_en",
     "nested": false,
+    "paths": [
+     "caption_en.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -7337,6 +7641,10 @@
     "modality": "caption",
     "name": "caption_vi",
     "nested": false,
+    "paths": [
+     "caption_vi.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -7362,8 +7670,7 @@
    {
     "media": "image",
     "paired_with": [
-     "caption",
-     "text"
+     "caption"
     ]
    }
   ]
@@ -7671,6 +7978,17 @@
     "modality": "text",
     "name": "action",
     "nested": false,
+    "paths": [
+     "action.gripper_position",
+     "action.gripper_velocity",
+     "action.cartesian_position.list.element",
+     "action.cartesian_velocity.list.element",
+     "action.joint_position.list.element",
+     "action.joint_velocity.list.element",
+     "action.original.list.element",
+     "action.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -7680,6 +7998,10 @@
     "modality": "scalar",
     "name": "discount",
     "nested": false,
+    "paths": [
+     "discount"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7689,6 +8011,10 @@
     "modality": "scalar",
     "name": "reward",
     "nested": false,
+    "paths": [
+     "reward"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7698,6 +8024,10 @@
     "modality": "label",
     "name": "task_category",
     "nested": false,
+    "paths": [
+     "task_category"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    },
@@ -7707,6 +8037,10 @@
     "modality": "text",
     "name": "building",
     "nested": false,
+    "paths": [
+     "building"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -7716,6 +8050,10 @@
     "modality": "id",
     "name": "collector_id",
     "nested": false,
+    "paths": [
+     "collector_id"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7725,6 +8063,10 @@
     "modality": "text",
     "name": "date",
     "nested": false,
+    "paths": [
+     "date"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -7761,6 +8103,10 @@
     "modality": "label",
     "name": "is_episode_successful",
     "nested": false,
+    "paths": [
+     "is_episode_successful"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "target",
     "sampling_rate": 0
    },
@@ -7770,6 +8116,10 @@
     "modality": "timestamp",
     "name": "timestamp",
     "nested": false,
+    "paths": [
+     "timestamp"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7779,6 +8129,10 @@
     "modality": "scalar",
     "name": "frame_index",
     "nested": false,
+    "paths": [
+     "frame_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7788,6 +8142,10 @@
     "modality": "scalar",
     "name": "episode_index",
     "nested": false,
+    "paths": [
+     "episode_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -7826,29 +8184,23 @@
     "paths": [
      "observation.state.gripper_position",
      "observation.state.cartesian_position.list.element",
-     "observation.state.cartesian_position.observation.state.joint_position.list.element",
-     "observation.state.cartesian_position.observation.state.joint_position.observation.state.list.element",
-     "observation.state.cartesian_position.observation.state.joint_position.observation.state.action.gripper_position",
-     "observation.state.cartesian_position.observation.state.joint_position.action.gripper_velocity",
-     "observation.state.cartesian_position.action.cartesian_position.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.action.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.action.discount",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.reward",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.task_category",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.building",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.collector_id",
-     "observation.state.cartesian_position.action.cartesian_position.date",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.list.element",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.list.element",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.camera_extrinsics.exterior_2_left.list.element",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.camera_extrinsics.exterior_2_left.is_episode_successful",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.timestamp",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.frame_index",
-     "observation.state.cartesian_position.episode_index"
+     "observation.state.joint_position.list.element",
+     "observation.state.list.element"
+    ],
+    "physical_type": "FLOAT",
+    "role": "text",
+    "sampling_rate": 0
+   },
+   {
+    "channels": 0,
+    "codec": "",
+    "modality": "text",
+    "name": "camera_extrinsics",
+    "nested": false,
+    "paths": [
+     "camera_extrinsics.wrist_left.list.element",
+     "camera_extrinsics.exterior_1_left.list.element",
+     "camera_extrinsics.exterior_2_left.list.element"
     ],
     "physical_type": "FLOAT",
     "role": "text",
@@ -7927,60 +8279,7 @@
      "conversation.list.element.state",
      "conversation.list.element.timestamp",
      "conversation.list.element.toxic",
-     "conversation.list.element.turn_identifier",
-     "conversation.list.element.turn",
-     "conversation.list.language",
-     "conversation.openai_moderation.list.element.categories.harassment",
-     "conversation.openai_moderation.list.element.categories.harassment/threatening",
-     "conversation.openai_moderation.list.element.categories.harassment_threatening",
-     "conversation.openai_moderation.list.element.categories.hate",
-     "conversation.openai_moderation.list.element.categories.hate/threatening",
-     "conversation.openai_moderation.list.element.categories.hate_threatening",
-     "conversation.openai_moderation.list.element.categories.self-harm",
-     "conversation.openai_moderation.list.element.categories.self-harm/instructions",
-     "conversation.openai_moderation.list.element.categories.self-harm/intent",
-     "conversation.openai_moderation.list.element.categories.self_harm",
-     "conversation.openai_moderation.list.element.categories.self_harm_instructions",
-     "conversation.openai_moderation.list.element.categories.self_harm_intent",
-     "conversation.openai_moderation.list.element.categories.sexual",
-     "conversation.openai_moderation.list.element.categories.sexual/minors",
-     "conversation.openai_moderation.list.element.categories.sexual_minors",
-     "conversation.openai_moderation.list.element.categories.violence",
-     "conversation.openai_moderation.list.element.categories.violence/graphic",
-     "conversation.openai_moderation.list.element.categories.violence_graphic",
-     "conversation.openai_moderation.list.element.category_scores.harassment",
-     "conversation.openai_moderation.list.element.category_scores.harassment/threatening",
-     "conversation.openai_moderation.list.element.category_scores.harassment_threatening",
-     "conversation.openai_moderation.list.element.category_scores.hate",
-     "conversation.openai_moderation.list.element.category_scores.hate/threatening",
-     "conversation.openai_moderation.list.element.category_scores.hate_threatening",
-     "conversation.openai_moderation.list.element.category_scores.self-harm",
-     "conversation.openai_moderation.list.element.category_scores.self-harm/instructions",
-     "conversation.openai_moderation.list.element.category_scores.self-harm/intent",
-     "conversation.openai_moderation.list.element.category_scores.self_harm",
-     "conversation.openai_moderation.list.element.category_scores.self_harm_instructions",
-     "conversation.openai_moderation.list.element.category_scores.self_harm_intent",
-     "conversation.openai_moderation.list.element.category_scores.sexual",
-     "conversation.openai_moderation.list.element.category_scores.sexual/minors",
-     "conversation.openai_moderation.list.element.category_scores.sexual_minors",
-     "conversation.openai_moderation.list.element.category_scores.violence",
-     "conversation.openai_moderation.list.element.category_scores.violence/graphic",
-     "conversation.openai_moderation.list.element.category_scores.violence_graphic",
-     "conversation.openai_moderation.list.element.flagged",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.element.identity_attack",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.element.insult",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.element.obscene",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.element.severe_toxicity",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.element.sexual_explicit",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.element.threat",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.element.toxicity",
-     "conversation.openai_moderation.list.element.detoxify_moderation.list.toxic",
-     "conversation.openai_moderation.list.element.detoxify_moderation.redacted",
-     "conversation.openai_moderation.list.element.state",
-     "conversation.openai_moderation.list.element.country",
-     "conversation.openai_moderation.list.hashed_ip",
-     "conversation.openai_moderation.header.accept-language",
-     "conversation.openai_moderation.header.user-agent"
+     "conversation.list.element.turn_identifier"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -7992,6 +8291,10 @@
     "modality": "scalar",
     "name": "turn",
     "nested": false,
+    "paths": [
+     "turn"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -8001,6 +8304,10 @@
     "modality": "label",
     "name": "language",
     "nested": false,
+    "paths": [
+     "language"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    },
@@ -8010,6 +8317,46 @@
     "modality": "text",
     "name": "openai_moderation",
     "nested": false,
+    "paths": [
+     "openai_moderation.list.element.categories.harassment",
+     "openai_moderation.list.element.categories.harassment/threatening",
+     "openai_moderation.list.element.categories.harassment_threatening",
+     "openai_moderation.list.element.categories.hate",
+     "openai_moderation.list.element.categories.hate/threatening",
+     "openai_moderation.list.element.categories.hate_threatening",
+     "openai_moderation.list.element.categories.self-harm",
+     "openai_moderation.list.element.categories.self-harm/instructions",
+     "openai_moderation.list.element.categories.self-harm/intent",
+     "openai_moderation.list.element.categories.self_harm",
+     "openai_moderation.list.element.categories.self_harm_instructions",
+     "openai_moderation.list.element.categories.self_harm_intent",
+     "openai_moderation.list.element.categories.sexual",
+     "openai_moderation.list.element.categories.sexual/minors",
+     "openai_moderation.list.element.categories.sexual_minors",
+     "openai_moderation.list.element.categories.violence",
+     "openai_moderation.list.element.categories.violence/graphic",
+     "openai_moderation.list.element.categories.violence_graphic",
+     "openai_moderation.list.element.category_scores.harassment",
+     "openai_moderation.list.element.category_scores.harassment/threatening",
+     "openai_moderation.list.element.category_scores.harassment_threatening",
+     "openai_moderation.list.element.category_scores.hate",
+     "openai_moderation.list.element.category_scores.hate/threatening",
+     "openai_moderation.list.element.category_scores.hate_threatening",
+     "openai_moderation.list.element.category_scores.self-harm",
+     "openai_moderation.list.element.category_scores.self-harm/instructions",
+     "openai_moderation.list.element.category_scores.self-harm/intent",
+     "openai_moderation.list.element.category_scores.self_harm",
+     "openai_moderation.list.element.category_scores.self_harm_instructions",
+     "openai_moderation.list.element.category_scores.self_harm_intent",
+     "openai_moderation.list.element.category_scores.sexual",
+     "openai_moderation.list.element.category_scores.sexual/minors",
+     "openai_moderation.list.element.category_scores.sexual_minors",
+     "openai_moderation.list.element.category_scores.violence",
+     "openai_moderation.list.element.category_scores.violence/graphic",
+     "openai_moderation.list.element.category_scores.violence_graphic",
+     "openai_moderation.list.element.flagged"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8019,6 +8366,16 @@
     "modality": "text",
     "name": "detoxify_moderation",
     "nested": false,
+    "paths": [
+     "detoxify_moderation.list.element.identity_attack",
+     "detoxify_moderation.list.element.insult",
+     "detoxify_moderation.list.element.obscene",
+     "detoxify_moderation.list.element.severe_toxicity",
+     "detoxify_moderation.list.element.sexual_explicit",
+     "detoxify_moderation.list.element.threat",
+     "detoxify_moderation.list.element.toxicity"
+    ],
+    "physical_type": "DOUBLE",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8028,6 +8385,10 @@
     "modality": "scalar",
     "name": "toxic",
     "nested": false,
+    "paths": [
+     "toxic"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -8037,6 +8398,10 @@
     "modality": "scalar",
     "name": "redacted",
     "nested": false,
+    "paths": [
+     "redacted"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -8046,6 +8411,10 @@
     "modality": "text",
     "name": "state",
     "nested": false,
+    "paths": [
+     "state"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8055,6 +8424,10 @@
     "modality": "text",
     "name": "country",
     "nested": false,
+    "paths": [
+     "country"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8064,6 +8437,10 @@
     "modality": "id",
     "name": "hashed_ip",
     "nested": false,
+    "paths": [
+     "hashed_ip"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -8073,6 +8450,11 @@
     "modality": "scalar",
     "name": "header",
     "nested": false,
+    "paths": [
+     "header.accept-language",
+     "header.user-agent"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -8126,8 +8508,7 @@
     "nested": false,
     "paths": [
      "choices.text.list.item",
-     "choices.text.label.list.item",
-     "choices.text.label.answerKey"
+     "choices.label.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -8139,6 +8520,10 @@
     "modality": "transcript",
     "name": "answerKey",
     "nested": false,
+    "paths": [
+     "answerKey"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -8280,11 +8665,7 @@
     "nested": false,
     "paths": [
      "choices.text.list.item",
-     "choices.text.label.list.item",
-     "choices.text.label.answerKey",
-     "choices.text.fact1",
-     "choices.fact2",
-     "choices.combinedfact"
+     "choices.label.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -8296,6 +8677,10 @@
     "modality": "transcript",
     "name": "answerKey",
     "nested": false,
+    "paths": [
+     "answerKey"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8305,6 +8690,10 @@
     "modality": "text",
     "name": "fact1",
     "nested": false,
+    "paths": [
+     "fact1"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8314,6 +8703,10 @@
     "modality": "text",
     "name": "fact2",
     "nested": false,
+    "paths": [
+     "fact2"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8323,6 +8716,10 @@
     "modality": "text",
     "name": "combinedfact",
     "nested": false,
+    "paths": [
+     "combinedfact"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8478,8 +8875,7 @@
     "nested": false,
     "paths": [
      "messages.list.element.content",
-     "messages.list.element.role",
-     "messages.list.source"
+     "messages.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -8491,6 +8887,10 @@
     "modality": "id",
     "name": "source",
     "nested": false,
+    "paths": [
+     "source"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -8564,9 +8964,7 @@
     "nested": false,
     "paths": [
      "chosen.list.item.content",
-     "chosen.list.item.role",
-     "chosen.list.chosen-rating",
-     "chosen.chosen-model"
+     "chosen.list.item.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -8578,6 +8976,10 @@
     "modality": "scalar",
     "name": "chosen-rating",
     "nested": false,
+    "paths": [
+     "chosen-rating"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -8587,6 +8989,10 @@
     "modality": "text",
     "name": "chosen-model",
     "nested": false,
+    "paths": [
+     "chosen-model"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -8598,9 +9004,7 @@
     "nested": false,
     "paths": [
      "rejected.list.item.content",
-     "rejected.list.item.role",
-     "rejected.list.rejected-rating",
-     "rejected.rejected-model"
+     "rejected.list.item.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -8612,6 +9016,10 @@
     "modality": "scalar",
     "name": "rejected-rating",
     "nested": false,
+    "paths": [
+     "rejected-rating"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -8621,6 +9029,10 @@
     "modality": "text",
     "name": "rejected-model",
     "nested": false,
+    "paths": [
+     "rejected-model"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -9394,6 +9806,10 @@
     "modality": "text",
     "name": "action",
     "nested": false,
+    "paths": [
+     "action.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -9414,9 +9830,8 @@
     "nested": false,
     "paths": [
      "observation.state.list.element",
-     "observation.state.observation.cam_rel_poses.list.element",
-     "observation.state.observation.cam_rel_poses.action.list.element",
-     "observation.state.observation.cam_rel_poses.action.observation.task_info.list.element"
+     "observation.cam_rel_poses.list.element",
+     "observation.task_info.list.element"
     ],
     "physical_type": "DOUBLE",
     "role": "text",
@@ -9574,7 +9989,7 @@
     "paths": [
      "train.answer",
      "train.choices.list.item",
-     "train.choices.question",
+     "train.question",
      "train.subject"
     ],
     "physical_type": "INT64",
@@ -10159,12 +10574,11 @@
    {
     "channels": 0,
     "codec": "",
-    "modality": "id",
+    "modality": "nested",
     "name": "amazon_item_ids",
     "nested": false,
     "paths": [
-     "amazon_item_ids.list.element",
-     "amazon_item_ids.domain"
+     "amazon_item_ids.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -10176,6 +10590,10 @@
     "modality": "text",
     "name": "domain",
     "nested": false,
+    "paths": [
+     "domain"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -10186,10 +10604,7 @@
     "name": "size_metres",
     "nested": false,
     "paths": [
-     "size_metres.list.element",
-     "size_metres.bounds_min.list.element",
-     "size_metres.bounds_min.triangles",
-     "size_metres.vertices"
+     "size_metres.list.element"
     ],
     "physical_type": "DOUBLE",
     "role": "text",
@@ -10201,6 +10616,10 @@
     "modality": "text",
     "name": "bounds_min",
     "nested": false,
+    "paths": [
+     "bounds_min.list.element"
+    ],
+    "physical_type": "DOUBLE",
     "role": "text",
     "sampling_rate": 0
    },
@@ -10210,6 +10629,10 @@
     "modality": "scalar",
     "name": "triangles",
     "nested": false,
+    "paths": [
+     "triangles"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -10219,6 +10642,10 @@
     "modality": "scalar",
     "name": "vertices",
     "nested": false,
+    "paths": [
+     "vertices"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -10310,9 +10737,7 @@
      "lods.list.element.file",
      "lods.list.element.triangles",
      "lods.list.element.texture_px",
-     "lods.list.element.bytes",
-     "lods.list.texture_vram_mib_webp",
-     "lods.texture_vram_mib_ktx2"
+     "lods.list.element.bytes"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -10324,6 +10749,10 @@
     "modality": "transcript",
     "name": "texture_vram_mib_webp",
     "nested": false,
+    "paths": [
+     "texture_vram_mib_webp"
+    ],
+    "physical_type": "DOUBLE",
     "role": "text",
     "sampling_rate": 0
    },
@@ -10333,6 +10762,10 @@
     "modality": "transcript",
     "name": "texture_vram_mib_ktx2",
     "nested": false,
+    "paths": [
+     "texture_vram_mib_ktx2"
+    ],
+    "physical_type": "DOUBLE",
     "role": "text",
     "sampling_rate": 0
    },
@@ -10367,13 +10800,13 @@
    "image",
    "text",
    "id",
+   "nested",
    "transcript"
   ],
   "pairing": [
    {
     "media": "image",
     "paired_with": [
-     "caption",
      "text"
     ]
    }
@@ -10598,8 +11031,7 @@
     "name": "original_extents",
     "nested": false,
     "paths": [
-     "original_extents.list.element",
-     "original_extents.scale"
+     "original_extents.list.element"
     ],
     "physical_type": "DOUBLE",
     "role": "text",
@@ -10611,6 +11043,10 @@
     "modality": "scalar",
     "name": "scale",
     "nested": false,
+    "paths": [
+     "scale"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -10777,7 +11213,8 @@
     "media": "image",
     "paired_with": [
      "caption",
-     "text"
+     "text",
+     "label"
     ]
    }
   ]
@@ -10962,8 +11399,7 @@
     "name": "size_units",
     "nested": false,
     "paths": [
-     "size_units.list.element",
-     "size_units.animated"
+     "size_units.list.element"
     ],
     "physical_type": "DOUBLE",
     "role": "text",
@@ -10975,6 +11411,10 @@
     "modality": "scalar",
     "name": "animated",
     "nested": false,
+    "paths": [
+     "animated"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -10985,8 +11425,7 @@
     "name": "clips",
     "nested": false,
     "paths": [
-     "clips.list.element",
-     "clips.rigged"
+     "clips.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "media",
@@ -10998,6 +11437,10 @@
     "modality": "scalar",
     "name": "rigged",
     "nested": false,
+    "paths": [
+     "rigged"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11062,7 +11505,7 @@
     "nested": false,
     "paths": [
      "extensions.web.list.element",
-     "extensions.web.engine.list.element"
+     "extensions.engine.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -11431,9 +11874,9 @@
     "nested": false,
     "paths": [
      "extensions.web.list.element",
-     "extensions.web.ktx2.list.element",
-     "extensions.web.ktx2.mobile.list.element",
-     "extensions.web.ktx2.mobile.engine.list.element"
+     "extensions.ktx2.list.element",
+     "extensions.mobile.list.element",
+     "extensions.engine.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -11465,7 +11908,8 @@
     "media": "image",
     "paired_with": [
      "caption",
-     "text"
+     "text",
+     "timestamp"
     ]
    }
   ]
@@ -11506,29 +11950,7 @@
     "nested": false,
     "paths": [
      "public_tests.input.list.item",
-     "public_tests.input.output.list.item",
-     "public_tests.input.output.private_tests.input.list.item",
-     "public_tests.input.output.private_tests.input.output.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.input.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.input.output.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.input.output.source",
-     "public_tests.input.output.private_tests.input.output.generated_tests.input.difficulty",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.incorrect_solutions.language.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.incorrect_solutions.language.solution.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.incorrect_solutions.language.solution.cf_contest_id",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.incorrect_solutions.language.cf_index",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.incorrect_solutions.cf_points",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.incorrect_solutions.cf_rating",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.cf_tags.list.item",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.cf_tags.is_description_translated",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.solution.untranslated_description",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.time_limit.seconds",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.time_limit.nanos",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.language.memory_limit_bytes",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.input_file",
-     "public_tests.input.output.private_tests.input.output.generated_tests.solutions.output_file"
+     "public_tests.output.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -11540,6 +11962,11 @@
     "modality": "scalar",
     "name": "private_tests",
     "nested": false,
+    "paths": [
+     "private_tests.input.list.item",
+     "private_tests.output.list.item"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11549,6 +11976,11 @@
     "modality": "scalar",
     "name": "generated_tests",
     "nested": false,
+    "paths": [
+     "generated_tests.input.list.item",
+     "generated_tests.output.list.item"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11558,6 +11990,10 @@
     "modality": "label",
     "name": "source",
     "nested": false,
+    "paths": [
+     "source"
+    ],
+    "physical_type": "INT64",
     "role": "target",
     "sampling_rate": 0
    },
@@ -11567,6 +12003,10 @@
     "modality": "label",
     "name": "difficulty",
     "nested": false,
+    "paths": [
+     "difficulty"
+    ],
+    "physical_type": "INT64",
     "role": "target",
     "sampling_rate": 0
    },
@@ -11576,6 +12016,11 @@
     "modality": "transcript",
     "name": "solutions",
     "nested": false,
+    "paths": [
+     "solutions.language.list.item",
+     "solutions.solution.list.item"
+    ],
+    "physical_type": "INT64",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11585,6 +12030,11 @@
     "modality": "transcript",
     "name": "incorrect_solutions",
     "nested": false,
+    "paths": [
+     "incorrect_solutions.language.list.item",
+     "incorrect_solutions.solution.list.item"
+    ],
+    "physical_type": "INT64",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11594,6 +12044,10 @@
     "modality": "id",
     "name": "cf_contest_id",
     "nested": false,
+    "paths": [
+     "cf_contest_id"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11603,6 +12057,10 @@
     "modality": "text",
     "name": "cf_index",
     "nested": false,
+    "paths": [
+     "cf_index"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11612,6 +12070,10 @@
     "modality": "scalar",
     "name": "cf_points",
     "nested": false,
+    "paths": [
+     "cf_points"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11621,6 +12083,10 @@
     "modality": "scalar",
     "name": "cf_rating",
     "nested": false,
+    "paths": [
+     "cf_rating"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11630,6 +12096,10 @@
     "modality": "text",
     "name": "cf_tags",
     "nested": false,
+    "paths": [
+     "cf_tags.list.item"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11639,6 +12109,10 @@
     "modality": "caption",
     "name": "is_description_translated",
     "nested": false,
+    "paths": [
+     "is_description_translated"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11648,6 +12122,10 @@
     "modality": "caption",
     "name": "untranslated_description",
     "nested": false,
+    "paths": [
+     "untranslated_description"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11657,6 +12135,11 @@
     "modality": "scalar",
     "name": "time_limit",
     "nested": false,
+    "paths": [
+     "time_limit.seconds",
+     "time_limit.nanos"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11666,6 +12149,10 @@
     "modality": "scalar",
     "name": "memory_limit_bytes",
     "nested": false,
+    "paths": [
+     "memory_limit_bytes"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -11675,6 +12162,10 @@
     "modality": "text",
     "name": "input_file",
     "nested": false,
+    "paths": [
+     "input_file"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11684,6 +12175,10 @@
     "modality": "text",
     "name": "output_file",
     "nested": false,
+    "paths": [
+     "output_file"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -11737,8 +12232,7 @@
     "name": "choices",
     "nested": false,
     "paths": [
-     "choices.list.item",
-     "choices.answer"
+     "choices.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -11750,6 +12244,10 @@
     "modality": "transcript",
     "name": "answer",
     "nested": false,
+    "paths": [
+     "answer"
+    ],
+    "physical_type": "INT32",
     "role": "text",
     "sampling_rate": 0
    },
@@ -11893,8 +12391,8 @@
    {
     "media": "image",
     "paired_with": [
-     "caption",
-     "text"
+     "text",
+     "label"
     ]
    }
   ]
@@ -12157,10 +12655,7 @@
     "name": "embeddings",
     "nested": false,
     "paths": [
-     "embeddings.list.element.list.element",
-     "embeddings.list.element.file_path",
-     "embeddings.list.language",
-     "embeddings.language_score"
+     "embeddings.list.element.list.element"
     ],
     "physical_type": "DOUBLE",
     "role": "text",
@@ -12172,6 +12667,10 @@
     "modality": "id",
     "name": "file_path",
     "nested": false,
+    "paths": [
+     "file_path"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -12181,6 +12680,10 @@
     "modality": "label",
     "name": "language",
     "nested": false,
+    "paths": [
+     "language"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    },
@@ -12190,6 +12693,10 @@
     "modality": "label",
     "name": "language_score",
     "nested": false,
+    "paths": [
+     "language_score"
+    ],
+    "physical_type": "DOUBLE",
     "role": "target",
     "sampling_rate": 0
    },
@@ -12306,8 +12813,7 @@
     "name": "embeddings",
     "nested": false,
     "paths": [
-     "embeddings.list.element",
-     "embeddings.file_path"
+     "embeddings.list.element"
     ],
     "physical_type": "DOUBLE",
     "role": "text",
@@ -12319,6 +12825,10 @@
     "modality": "id",
     "name": "file_path",
     "nested": false,
+    "paths": [
+     "file_path"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -12487,10 +12997,7 @@
     "name": "embeddings",
     "nested": false,
     "paths": [
-     "embeddings.list.element.list.element",
-     "embeddings.list.element.file_path",
-     "embeddings.list.language",
-     "embeddings.language_score"
+     "embeddings.list.element.list.element"
     ],
     "physical_type": "DOUBLE",
     "role": "text",
@@ -12502,6 +13009,10 @@
     "modality": "id",
     "name": "file_path",
     "nested": false,
+    "paths": [
+     "file_path"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -12511,6 +13022,10 @@
     "modality": "label",
     "name": "language",
     "nested": false,
+    "paths": [
+     "language"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    },
@@ -12520,6 +13035,10 @@
     "modality": "label",
     "name": "language_score",
     "nested": false,
+    "paths": [
+     "language_score"
+    ],
+    "physical_type": "DOUBLE",
     "role": "target",
     "sampling_rate": 0
    },
@@ -12930,7 +13449,8 @@
     "media": "audio",
     "paired_with": [
      "transcript",
-     "text"
+     "text",
+     "timestamp"
     ]
    }
   ]
@@ -12983,8 +13503,7 @@
     "name": "test_list",
     "nested": false,
     "paths": [
-     "test_list.list.item",
-     "test_list.test_setup_code"
+     "test_list.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -12996,6 +13515,10 @@
     "modality": "text",
     "name": "test_setup_code",
     "nested": false,
+    "paths": [
+     "test_setup_code"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -13129,7 +13652,8 @@
     "media": "audio",
     "paired_with": [
      "transcript",
-     "text"
+     "text",
+     "timestamp"
     ]
    }
   ]
@@ -13291,7 +13815,8 @@
    {
     "media": "audio",
     "paired_with": [
-     "transcript"
+     "transcript",
+     "label"
     ]
    }
   ]
@@ -13555,9 +14080,7 @@
     "nested": false,
     "paths": [
      "supporting_facts.title.list.element",
-     "supporting_facts.title.sent_id.list.element",
-     "supporting_facts.title.sent_id.context.title.list.element",
-     "supporting_facts.title.sent_id.context.title.sentences.list.element.list.element"
+     "supporting_facts.sent_id.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -13569,6 +14092,11 @@
     "modality": "transcript",
     "name": "context",
     "nested": false,
+    "paths": [
+     "context.title.list.element",
+     "context.sentences.list.element.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -13625,6 +14153,10 @@
     "modality": "nested",
     "name": "action",
     "nested": true,
+    "paths": [
+     "action.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13634,6 +14166,15 @@
     "modality": "label",
     "name": "language_persistent",
     "nested": false,
+    "paths": [
+     "language_persistent.list.element.role",
+     "language_persistent.list.element.content",
+     "language_persistent.list.element.style",
+     "language_persistent.list.element.timestamp",
+     "language_persistent.list.element.camera",
+     "language_persistent.list.element.tool_calls.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    },
@@ -13643,6 +14184,14 @@
     "modality": "label",
     "name": "language_events",
     "nested": false,
+    "paths": [
+     "language_events.list.element.role",
+     "language_events.list.element.content",
+     "language_events.list.element.style",
+     "language_events.list.element.camera",
+     "language_events.list.element.tool_calls.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    },
@@ -13652,6 +14201,10 @@
     "modality": "timestamp",
     "name": "timestamp",
     "nested": false,
+    "paths": [
+     "timestamp"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13661,6 +14214,10 @@
     "modality": "scalar",
     "name": "frame_index",
     "nested": false,
+    "paths": [
+     "frame_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13670,6 +14227,10 @@
     "modality": "scalar",
     "name": "episode_index",
     "nested": false,
+    "paths": [
+     "episode_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13679,6 +14240,10 @@
     "modality": "scalar",
     "name": "index",
     "nested": false,
+    "paths": [
+     "index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13688,6 +14253,10 @@
     "modality": "scalar",
     "name": "task_index",
     "nested": false,
+    "paths": [
+     "task_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13698,24 +14267,7 @@
     "name": "observation",
     "nested": false,
     "paths": [
-     "observation.state.list.element",
-     "observation.state.action.list.element",
-     "observation.state.action.language_persistent.list.element.role",
-     "observation.state.action.language_persistent.list.element.content",
-     "observation.state.action.language_persistent.list.element.style",
-     "observation.state.action.language_persistent.list.element.timestamp",
-     "observation.state.action.language_persistent.list.element.camera",
-     "observation.state.action.language_persistent.list.element.tool_calls.list.element",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.element.role",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.element.content",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.element.style",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.element.camera",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.element.tool_calls.list.element",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.element.tool_calls.timestamp",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.element.frame_index",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.list.episode_index",
-     "observation.state.action.language_persistent.list.element.tool_calls.language_events.index",
-     "observation.state.action.language_persistent.list.element.tool_calls.task_index"
+     "observation.state.list.element"
     ],
     "physical_type": "FLOAT",
     "role": "text",
@@ -13919,6 +14471,18 @@
     "modality": "text",
     "name": "action",
     "nested": false,
+    "paths": [
+     "action.gripper_position",
+     "action.gripper_velocity",
+     "action.cartesian_position.list.element",
+     "action.cartesian_velocity.list.element",
+     "action.joint_position.list.element",
+     "action.joint_velocity.list.element",
+     "action.original.list.element",
+     "action.list.element",
+     "action.cartesian.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -13928,6 +14492,10 @@
     "modality": "scalar",
     "name": "discount",
     "nested": false,
+    "paths": [
+     "discount"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13937,6 +14505,10 @@
     "modality": "scalar",
     "name": "reward",
     "nested": false,
+    "paths": [
+     "reward"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13946,6 +14518,10 @@
     "modality": "label",
     "name": "task_category",
     "nested": false,
+    "paths": [
+     "task_category"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "target",
     "sampling_rate": 0
    },
@@ -13955,6 +14531,10 @@
     "modality": "text",
     "name": "building",
     "nested": false,
+    "paths": [
+     "building"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -13964,6 +14544,10 @@
     "modality": "id",
     "name": "collector_id",
     "nested": false,
+    "paths": [
+     "collector_id"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -13973,6 +14557,10 @@
     "modality": "text",
     "name": "date",
     "nested": false,
+    "paths": [
+     "date"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -14009,6 +14597,10 @@
     "modality": "label",
     "name": "is_episode_successful",
     "nested": false,
+    "paths": [
+     "is_episode_successful"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "target",
     "sampling_rate": 0
    },
@@ -14018,6 +14610,10 @@
     "modality": "timestamp",
     "name": "timestamp",
     "nested": false,
+    "paths": [
+     "timestamp"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -14027,6 +14623,10 @@
     "modality": "scalar",
     "name": "frame_index",
     "nested": false,
+    "paths": [
+     "frame_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -14036,6 +14636,10 @@
     "modality": "scalar",
     "name": "episode_index",
     "nested": false,
+    "paths": [
+     "episode_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -14092,31 +14696,24 @@
     "paths": [
      "observation.state.gripper_position",
      "observation.state.cartesian_position.list.element",
-     "observation.state.cartesian_position.observation.state.joint_position.list.element",
-     "observation.state.cartesian_position.observation.state.joint_position.observation.state.list.element",
-     "observation.state.cartesian_position.observation.state.joint_position.observation.state.action.gripper_position",
-     "observation.state.cartesian_position.observation.state.joint_position.action.gripper_velocity",
-     "observation.state.cartesian_position.action.cartesian_position.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.action.list.element",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.action.discount",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.action.original.reward",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.action.joint_velocity.task_category",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.action.joint_position.building",
-     "observation.state.cartesian_position.action.cartesian_position.action.cartesian_velocity.collector_id",
-     "observation.state.cartesian_position.action.cartesian_position.date",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.list.element",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.list.element",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.camera_extrinsics.exterior_2_left.list.element",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.camera_extrinsics.exterior_2_left.is_episode_successful",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.camera_extrinsics.exterior_1_left.timestamp",
-     "observation.state.cartesian_position.camera_extrinsics.wrist_left.frame_index",
-     "observation.state.cartesian_position.episode_index",
-     "observation.state.cartesian.list.element",
-     "observation.state.cartesian.action.cartesian.list.element"
+     "observation.state.joint_position.list.element",
+     "observation.state.list.element",
+     "observation.state.cartesian.list.element"
+    ],
+    "physical_type": "FLOAT",
+    "role": "text",
+    "sampling_rate": 0
+   },
+   {
+    "channels": 0,
+    "codec": "",
+    "modality": "text",
+    "name": "camera_extrinsics",
+    "nested": false,
+    "paths": [
+     "camera_extrinsics.wrist_left.list.element",
+     "camera_extrinsics.exterior_1_left.list.element",
+     "camera_extrinsics.exterior_2_left.list.element"
     ],
     "physical_type": "FLOAT",
     "role": "text",
@@ -14153,6 +14750,10 @@
     "modality": "text",
     "name": "action",
     "nested": false,
+    "paths": [
+     "action.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -14162,6 +14763,10 @@
     "modality": "timestamp",
     "name": "timestamp",
     "nested": false,
+    "paths": [
+     "timestamp"
+    ],
+    "physical_type": "FLOAT",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -14171,6 +14776,10 @@
     "modality": "scalar",
     "name": "episode_index",
     "nested": false,
+    "paths": [
+     "episode_index"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -14238,10 +14847,7 @@
     "name": "observation",
     "nested": false,
     "paths": [
-     "observation.state.list.element",
-     "observation.state.action.list.element",
-     "observation.state.action.timestamp",
-     "observation.state.episode_index"
+     "observation.state.list.element"
     ],
     "physical_type": "FLOAT",
     "role": "text",
@@ -14842,9 +15448,7 @@
     "name": "choices",
     "nested": false,
     "paths": [
-     "choices.list.element",
-     "choices.documents.list.element",
-     "choices.documents.hard"
+     "choices.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -14856,6 +15460,10 @@
     "modality": "transcript",
     "name": "documents",
     "nested": false,
+    "paths": [
+     "documents.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -14865,6 +15473,10 @@
     "modality": "scalar",
     "name": "hard",
     "nested": false,
+    "paths": [
+     "hard"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -14903,8 +15515,7 @@
     "nested": false,
     "paths": [
      "multi_turns.list.element.answer",
-     "multi_turns.list.element.input",
-     "multi_turns.list.id"
+     "multi_turns.list.element.input"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -14916,6 +15527,10 @@
     "modality": "id",
     "name": "id",
     "nested": false,
+    "paths": [
+     "id"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -14939,10 +15554,7 @@
     "name": "images",
     "nested": false,
     "paths": [
-     "images.list.element",
-     "images.texts.list.element",
-     "images.texts.metadata",
-     "images.url"
+     "images.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "media",
@@ -14954,6 +15566,10 @@
     "modality": "transcript",
     "name": "texts",
     "nested": false,
+    "paths": [
+     "texts.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -14963,6 +15579,10 @@
     "modality": "text",
     "name": "metadata",
     "nested": false,
+    "paths": [
+     "metadata"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -14972,6 +15592,10 @@
     "modality": "id",
     "name": "url",
     "nested": false,
+    "paths": [
+     "url"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -14982,9 +15606,7 @@
     "name": "image_hashes",
     "nested": false,
     "paths": [
-     "image_hashes.list.element",
-     "image_hashes.images_metadata.list.element",
-     "image_hashes.images_metadata.cc_dump"
+     "image_hashes.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -14996,6 +15618,10 @@
     "modality": "nested",
     "name": "images_metadata",
     "nested": false,
+    "paths": [
+     "images_metadata.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -15005,6 +15631,10 @@
     "modality": "text",
     "name": "cc_dump",
     "nested": false,
+    "paths": [
+     "cc_dump"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -15032,7 +15662,6 @@
    {
     "media": "image",
     "paired_with": [
-     "caption",
      "text"
     ]
    }
@@ -15154,8 +15783,7 @@
    {
     "media": "image",
     "paired_with": [
-     "caption",
-     "text"
+     "caption"
     ]
    }
   ]
@@ -15231,7 +15859,7 @@
      "qa.list.element.question.text",
      "qa.list.element.answers.list.element.time",
      "qa.list.element.answers.list.element.text",
-     "qa.list.element.answers.list.related_qa_id"
+     "qa.list.element.related_qa_id"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -15335,7 +15963,15 @@
    "label",
    "timestamp"
   ],
-  "pairing": []
+  "pairing": [
+   {
+    "media": "video",
+    "paired_with": [
+     "label",
+     "timestamp"
+    ]
+   }
+  ]
  },
  "nebius/SWE-agent-trajectories|default": {
   "columns": [
@@ -15389,9 +16025,7 @@
      "trajectory.list.element.mask",
      "trajectory.list.element.role",
      "trajectory.list.element.system_prompt",
-     "trajectory.list.element.text",
-     "trajectory.list.exit_status",
-     "trajectory.generated_patch"
+     "trajectory.list.element.text"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -15403,6 +16037,10 @@
     "modality": "text",
     "name": "exit_status",
     "nested": false,
+    "paths": [
+     "exit_status"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -15412,6 +16050,10 @@
     "modality": "text",
     "name": "generated_patch",
     "nested": false,
+    "paths": [
+     "generated_patch"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -15604,59 +16246,7 @@
     "name": "FAIL_TO_PASS",
     "nested": false,
     "paths": [
-     "FAIL_TO_PASS.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.base_image_name",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs._variant",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.bazel_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.bun_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.cargo_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.deno_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.docker_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.erlang_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.gcc_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.go_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.helm_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.java_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.jdk_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.llvm_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.lua_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.luajit_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.neovim_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.node_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.npm_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.nvim_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.pnpm_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.python_image",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.python_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.redis_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.ruby_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.rust_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.rustc_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.solana_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.docker_specs.sqlite_version",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.install.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.install.log_parser",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.test_cmd",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.code",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.confidence",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.detected_issues.B1",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.detected_issues.B2",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.detected_issues.B3",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.detected_issues.B4",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.detected_issues.B5",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.detected_issues.B6",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.difficulty",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.external_urls.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.external_urls.intent_completeness",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.pr_categories.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.pr_categories.reasoning",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.test_alignment_issues.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.test_alignment_issues.num_modified_files",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.num_modified_lines",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.pr_author",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.pr_labels.list.element",
-     "FAIL_TO_PASS.PASS_TO_PASS.install_config.meta.llm_metadata.pr_labels.pr_url"
+     "FAIL_TO_PASS.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -15668,6 +16258,10 @@
     "modality": "text",
     "name": "PASS_TO_PASS",
     "nested": false,
+    "paths": [
+     "PASS_TO_PASS.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -15677,6 +16271,41 @@
     "modality": "scalar",
     "name": "install_config",
     "nested": false,
+    "paths": [
+     "install_config.base_image_name",
+     "install_config.docker_specs._variant",
+     "install_config.docker_specs.bazel_version",
+     "install_config.docker_specs.bun_version",
+     "install_config.docker_specs.cargo_version",
+     "install_config.docker_specs.deno_version",
+     "install_config.docker_specs.docker_version",
+     "install_config.docker_specs.erlang_version",
+     "install_config.docker_specs.gcc_version",
+     "install_config.docker_specs.go_version",
+     "install_config.docker_specs.helm_version",
+     "install_config.docker_specs.java_version",
+     "install_config.docker_specs.jdk_version",
+     "install_config.docker_specs.llvm_version",
+     "install_config.docker_specs.lua_version",
+     "install_config.docker_specs.luajit_version",
+     "install_config.docker_specs.neovim_version",
+     "install_config.docker_specs.node_version",
+     "install_config.docker_specs.npm_version",
+     "install_config.docker_specs.nvim_version",
+     "install_config.docker_specs.pnpm_version",
+     "install_config.docker_specs.python_image",
+     "install_config.docker_specs.python_version",
+     "install_config.docker_specs.redis_version",
+     "install_config.docker_specs.ruby_version",
+     "install_config.docker_specs.rust_version",
+     "install_config.docker_specs.rustc_version",
+     "install_config.docker_specs.solana_version",
+     "install_config.docker_specs.sqlite_version",
+     "install_config.install.list.element",
+     "install_config.log_parser",
+     "install_config.test_cmd"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -15686,6 +16315,28 @@
     "modality": "scalar",
     "name": "meta",
     "nested": false,
+    "paths": [
+     "meta.llm_metadata.code",
+     "meta.llm_metadata.confidence",
+     "meta.llm_metadata.detected_issues.B1",
+     "meta.llm_metadata.detected_issues.B2",
+     "meta.llm_metadata.detected_issues.B3",
+     "meta.llm_metadata.detected_issues.B4",
+     "meta.llm_metadata.detected_issues.B5",
+     "meta.llm_metadata.detected_issues.B6",
+     "meta.llm_metadata.difficulty",
+     "meta.llm_metadata.external_urls.list.element",
+     "meta.llm_metadata.intent_completeness",
+     "meta.llm_metadata.pr_categories.list.element",
+     "meta.llm_metadata.reasoning",
+     "meta.llm_metadata.test_alignment_issues.list.element",
+     "meta.num_modified_files",
+     "meta.num_modified_lines",
+     "meta.pr_author",
+     "meta.pr_labels.list.element",
+     "meta.pr_url"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -15758,56 +16409,7 @@
      "trajectory.list.element.tool_calls.list.element.function.arguments",
      "trajectory.list.element.tool_calls.list.element.function.name",
      "trajectory.list.element.tool_calls.list.element.id",
-     "trajectory.list.element.tool_calls.list.element.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.name",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.additionalProperties",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.enum.list.element",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.enum.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.file_text.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.file_text.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.insert_line.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.insert_line.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.enum.list.element",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.enum.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.message.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.message.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.new_str.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.new_str.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.old_str.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.old_str.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.path.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.path.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.additionalProperties",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.id.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.id.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.notes.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.notes.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.enum.list.element",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.enum.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.title.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.title.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.required.list.element",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.required.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.thought.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.thought.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.timeout.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.timeout.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.view_range.description",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.view_range.items.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.view_range.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.view_range.required.list.element",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.view_range.required.type",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.status.model_patch",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.exit_status",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.resolved",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.gen_tests_correct",
-     "trajectory.list.element.tool_calls.list.element.tools.list.element.function.parameters.properties.command.is_input.task_list.items.properties.pred_passes_gen_tests"
+     "trajectory.list.element.tool_calls.list.element.type"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -15819,6 +16421,54 @@
     "modality": "text",
     "name": "tools",
     "nested": false,
+    "paths": [
+     "tools.list.element.function.description",
+     "tools.list.element.function.name",
+     "tools.list.element.function.parameters.additionalProperties",
+     "tools.list.element.function.parameters.properties.command.description",
+     "tools.list.element.function.parameters.properties.command.enum.list.element",
+     "tools.list.element.function.parameters.properties.command.type",
+     "tools.list.element.function.parameters.properties.file_text.description",
+     "tools.list.element.function.parameters.properties.file_text.type",
+     "tools.list.element.function.parameters.properties.insert_line.description",
+     "tools.list.element.function.parameters.properties.insert_line.type",
+     "tools.list.element.function.parameters.properties.is_input.description",
+     "tools.list.element.function.parameters.properties.is_input.enum.list.element",
+     "tools.list.element.function.parameters.properties.is_input.type",
+     "tools.list.element.function.parameters.properties.message.description",
+     "tools.list.element.function.parameters.properties.message.type",
+     "tools.list.element.function.parameters.properties.new_str.description",
+     "tools.list.element.function.parameters.properties.new_str.type",
+     "tools.list.element.function.parameters.properties.old_str.description",
+     "tools.list.element.function.parameters.properties.old_str.type",
+     "tools.list.element.function.parameters.properties.path.description",
+     "tools.list.element.function.parameters.properties.path.type",
+     "tools.list.element.function.parameters.properties.task_list.description",
+     "tools.list.element.function.parameters.properties.task_list.items.additionalProperties",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.id.description",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.id.type",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.notes.description",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.notes.type",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.status.description",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.status.enum.list.element",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.status.type",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.title.description",
+     "tools.list.element.function.parameters.properties.task_list.items.properties.title.type",
+     "tools.list.element.function.parameters.properties.task_list.items.required.list.element",
+     "tools.list.element.function.parameters.properties.task_list.items.type",
+     "tools.list.element.function.parameters.properties.task_list.type",
+     "tools.list.element.function.parameters.properties.thought.description",
+     "tools.list.element.function.parameters.properties.thought.type",
+     "tools.list.element.function.parameters.properties.timeout.description",
+     "tools.list.element.function.parameters.properties.timeout.type",
+     "tools.list.element.function.parameters.properties.view_range.description",
+     "tools.list.element.function.parameters.properties.view_range.items.type",
+     "tools.list.element.function.parameters.properties.view_range.type",
+     "tools.list.element.function.parameters.required.list.element",
+     "tools.list.element.function.parameters.type",
+     "tools.list.element.type"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -15828,6 +16478,10 @@
     "modality": "text",
     "name": "model_patch",
     "nested": false,
+    "paths": [
+     "model_patch"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -15837,6 +16491,10 @@
     "modality": "text",
     "name": "exit_status",
     "nested": false,
+    "paths": [
+     "exit_status"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -15846,6 +16504,10 @@
     "modality": "scalar",
     "name": "resolved",
     "nested": false,
+    "paths": [
+     "resolved"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -15855,6 +16517,10 @@
     "modality": "scalar",
     "name": "gen_tests_correct",
     "nested": false,
+    "paths": [
+     "gen_tests_correct"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -15864,6 +16530,10 @@
     "modality": "scalar",
     "name": "pred_passes_gen_tests",
     "nested": false,
+    "paths": [
+     "pred_passes_gen_tests"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -16054,7 +16724,14 @@
    "video",
    "label"
   ],
-  "pairing": []
+  "pairing": [
+   {
+    "media": "video",
+    "paired_with": [
+     "label"
+    ]
+   }
+  ]
  },
  "nvidia/Nemotron-RL-knowledge-mcqa|default": {
   "columns": [
@@ -16066,44 +16743,7 @@
     "nested": false,
     "paths": [
      "responses_create_params.input.list.element.content",
-     "responses_create_params.input.list.element.role",
-     "responses_create_params.input.list.expected_answer",
-     "responses_create_params.input.uuid",
-     "responses_create_params.options.list.element.A",
-     "responses_create_params.options.list.element.B",
-     "responses_create_params.options.list.element.C",
-     "responses_create_params.options.list.element.D",
-     "responses_create_params.options.list.element.E",
-     "responses_create_params.options.list.element.F",
-     "responses_create_params.options.list.element.G",
-     "responses_create_params.options.list.element.H",
-     "responses_create_params.options.list.element.I",
-     "responses_create_params.options.list.element.J",
-     "responses_create_params.options.list.element.K",
-     "responses_create_params.options.list.element.L",
-     "responses_create_params.options.list.element.M",
-     "responses_create_params.options.list.element.N",
-     "responses_create_params.options.list.element.O",
-     "responses_create_params.options.list.element.P",
-     "responses_create_params.options.list.element.Q",
-     "responses_create_params.options.list.element.R",
-     "responses_create_params.options.list.element.S",
-     "responses_create_params.options.list.element.T",
-     "responses_create_params.options.list.element.U",
-     "responses_create_params.options.list.element.V",
-     "responses_create_params.options.list.element.W",
-     "responses_create_params.options.list.element.X",
-     "responses_create_params.options.list.element.Y",
-     "responses_create_params.options.list.element.Z",
-     "responses_create_params.options.list.reward_profiles.list.element.model_hf_path",
-     "responses_create_params.options.list.reward_profiles.list.element.num_generations",
-     "responses_create_params.options.list.reward_profiles.list.element.pass_rate",
-     "responses_create_params.options.list.reward_profiles.list.template_metadata.format_type",
-     "responses_create_params.options.list.reward_profiles.list.template_metadata.output_regex",
-     "responses_create_params.options.list.reward_profiles.list.template_metadata.prompt_type",
-     "responses_create_params.options.list.reward_profiles.list.template_metadata.template_id",
-     "responses_create_params.options.list.reward_profiles.list.template_metadata.template_prompt",
-     "responses_create_params.options.list.reward_profiles.list.template_metadata.weight"
+     "responses_create_params.input.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "meta",
@@ -16115,6 +16755,10 @@
     "modality": "transcript",
     "name": "expected_answer",
     "nested": false,
+    "paths": [
+     "expected_answer"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -16124,6 +16768,10 @@
     "modality": "id",
     "name": "uuid",
     "nested": false,
+    "paths": [
+     "uuid"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -16133,6 +16781,35 @@
     "modality": "text",
     "name": "options",
     "nested": false,
+    "paths": [
+     "options.list.element.A",
+     "options.list.element.B",
+     "options.list.element.C",
+     "options.list.element.D",
+     "options.list.element.E",
+     "options.list.element.F",
+     "options.list.element.G",
+     "options.list.element.H",
+     "options.list.element.I",
+     "options.list.element.J",
+     "options.list.element.K",
+     "options.list.element.L",
+     "options.list.element.M",
+     "options.list.element.N",
+     "options.list.element.O",
+     "options.list.element.P",
+     "options.list.element.Q",
+     "options.list.element.R",
+     "options.list.element.S",
+     "options.list.element.T",
+     "options.list.element.U",
+     "options.list.element.V",
+     "options.list.element.W",
+     "options.list.element.X",
+     "options.list.element.Y",
+     "options.list.element.Z"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -16142,6 +16819,12 @@
     "modality": "text",
     "name": "reward_profiles",
     "nested": false,
+    "paths": [
+     "reward_profiles.list.element.model_hf_path",
+     "reward_profiles.list.element.num_generations",
+     "reward_profiles.list.element.pass_rate"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -16151,6 +16834,15 @@
     "modality": "scalar",
     "name": "template_metadata",
     "nested": false,
+    "paths": [
+     "template_metadata.format_type",
+     "template_metadata.output_regex",
+     "template_metadata.prompt_type",
+     "template_metadata.template_id",
+     "template_metadata.template_prompt",
+     "template_metadata.weight"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -16565,8 +17257,7 @@
     "name": "choices",
     "nested": false,
     "paths": [
-     "choices.list.element",
-     "choices.answer"
+     "choices.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -16578,6 +17269,10 @@
     "modality": "transcript",
     "name": "answer",
     "nested": false,
+    "paths": [
+     "answer"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -16710,8 +17405,8 @@
    {
     "media": "image",
     "paired_with": [
-     "caption",
-     "text"
+     "text",
+     "label"
     ]
    }
   ]
@@ -16803,8 +17498,7 @@
     "name": "options",
     "nested": false,
     "paths": [
-     "options.list.element",
-     "options.pruned"
+     "options.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -16816,6 +17510,10 @@
     "modality": "scalar",
     "name": "pruned",
     "nested": false,
+    "paths": [
+     "pruned"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "meta",
     "sampling_rate": 0
    }
@@ -16956,8 +17654,7 @@
     "name": "kids",
     "nested": false,
     "paths": [
-     "kids.list.element",
-     "kids.url"
+     "kids.list.element"
     ],
     "physical_type": "INT32",
     "role": "meta",
@@ -16969,6 +17666,10 @@
     "modality": "id",
     "name": "url",
     "nested": false,
+    "paths": [
+     "url"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -17005,8 +17706,7 @@
     "name": "parts",
     "nested": false,
     "paths": [
-     "parts.list.element",
-     "parts.descendants"
+     "parts.list.element"
     ],
     "physical_type": "INT32",
     "role": "text",
@@ -17018,6 +17718,10 @@
     "modality": "timestamp",
     "name": "descendants",
     "nested": false,
+    "paths": [
+     "descendants"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -17148,14 +17852,7 @@
     "name": "is_reasoning_complete",
     "nested": false,
     "paths": [
-     "is_reasoning_complete.list.element",
-     "is_reasoning_complete.generations.list.element",
-     "is_reasoning_complete.generations.correctness_math_verify.list.element",
-     "is_reasoning_complete.generations.correctness_math_verify.correctness_llama.list.element",
-     "is_reasoning_complete.generations.correctness_math_verify.correctness_llama.finish_reasons.list.element",
-     "is_reasoning_complete.generations.correctness_math_verify.correctness_llama.finish_reasons.correctness_count",
-     "is_reasoning_complete.generations.correctness_math_verify.correctness_llama.messages.list.element.content",
-     "is_reasoning_complete.generations.correctness_math_verify.correctness_llama.messages.list.element.role"
+     "is_reasoning_complete.list.element"
     ],
     "physical_type": "BOOLEAN",
     "role": "target",
@@ -17167,6 +17864,10 @@
     "modality": "text",
     "name": "generations",
     "nested": false,
+    "paths": [
+     "generations.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -17176,6 +17877,10 @@
     "modality": "text",
     "name": "correctness_math_verify",
     "nested": false,
+    "paths": [
+     "correctness_math_verify.list.element"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "text",
     "sampling_rate": 0
    },
@@ -17185,6 +17890,10 @@
     "modality": "text",
     "name": "correctness_llama",
     "nested": false,
+    "paths": [
+     "correctness_llama.list.element"
+    ],
+    "physical_type": "BOOLEAN",
     "role": "text",
     "sampling_rate": 0
    },
@@ -17194,6 +17903,10 @@
     "modality": "text",
     "name": "finish_reasons",
     "nested": false,
+    "paths": [
+     "finish_reasons.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -17203,6 +17916,10 @@
     "modality": "scalar",
     "name": "correctness_count",
     "nested": false,
+    "paths": [
+     "correctness_count"
+    ],
+    "physical_type": "INT64",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -17212,6 +17929,11 @@
     "modality": "transcript",
     "name": "messages",
     "nested": false,
+    "paths": [
+     "messages.list.element.content",
+     "messages.list.element.role"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -17356,9 +18078,7 @@
     "nested": false,
     "paths": [
      "conversations.list.element.content",
-     "conversations.list.element.role",
-     "conversations.list.agent",
-     "conversations.model"
+     "conversations.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -17370,6 +18090,10 @@
     "modality": "text",
     "name": "agent",
     "nested": false,
+    "paths": [
+     "agent"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -17379,6 +18103,10 @@
     "modality": "text",
     "name": "model",
     "nested": false,
+    "paths": [
+     "model"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -17481,9 +18209,7 @@
     "nested": false,
     "paths": [
      "conversations.list.element.from",
-     "conversations.list.element.value",
-     "conversations.list.question",
-     "conversations.source"
+     "conversations.list.element.value"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -17495,6 +18221,10 @@
     "modality": "text",
     "name": "question",
     "nested": false,
+    "paths": [
+     "question"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -17504,6 +18234,10 @@
     "modality": "id",
     "name": "source",
     "nested": false,
+    "paths": [
+     "source"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -17620,8 +18354,7 @@
     "name": "answer_nodes",
     "nested": false,
     "paths": [
-     "answer_nodes.list.element",
-     "answer_nodes.prompt_chars"
+     "answer_nodes.list.element"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -17633,6 +18366,10 @@
     "modality": "transcript",
     "name": "prompt_chars",
     "nested": false,
+    "paths": [
+     "prompt_chars"
+    ],
+    "physical_type": "INT64",
     "role": "text",
     "sampling_rate": 0
    },
@@ -18193,10 +18930,8 @@
     "nested": false,
     "paths": [
      "context.contexts.list.item",
-     "context.contexts.labels.list.item",
-     "context.contexts.labels.meshes.list.item",
-     "context.contexts.labels.meshes.long_answer",
-     "context.contexts.labels.final_decision"
+     "context.labels.list.item",
+     "context.meshes.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -18208,6 +18943,10 @@
     "modality": "transcript",
     "name": "long_answer",
     "nested": false,
+    "paths": [
+     "long_answer"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -18217,6 +18956,10 @@
     "modality": "text",
     "name": "final_decision",
     "nested": false,
+    "paths": [
+     "final_decision"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -18293,7 +19036,7 @@
     "nested": false,
     "paths": [
      "answers.text.list.item",
-     "answers.text.answer_start.list.item"
+     "answers.answer_start.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -18373,7 +19116,7 @@
     "nested": false,
     "paths": [
      "answers.text.list.item",
-     "answers.text.answer_start.list.item"
+     "answers.answer_start.list.item"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -18515,10 +19258,7 @@
     "name": "genes",
     "nested": false,
     "paths": [
-     "genes.list.element",
-     "genes.expressions.list.element",
-     "genes.expressions.drug",
-     "genes.sample"
+     "genes.list.element"
     ],
     "physical_type": "INT64",
     "role": "text",
@@ -18530,6 +19270,10 @@
     "modality": "text",
     "name": "expressions",
     "nested": false,
+    "paths": [
+     "expressions.list.element"
+    ],
+    "physical_type": "FLOAT",
     "role": "text",
     "sampling_rate": 0
    },
@@ -18539,6 +19283,10 @@
     "modality": "text",
     "name": "drug",
     "nested": false,
+    "paths": [
+     "drug"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -18548,6 +19296,10 @@
     "modality": "text",
     "name": "sample",
     "nested": false,
+    "paths": [
+     "sample"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -18740,9 +19492,7 @@
     "nested": false,
     "paths": [
      "images.list.element.bytes",
-     "images.list.element.path",
-     "images.list.texts.list.element.content",
-     "images.list.texts.list.element.from"
+     "images.list.element.path"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "media",
@@ -18754,6 +19504,11 @@
     "modality": "transcript",
     "name": "texts",
     "nested": false,
+    "paths": [
+     "texts.list.element.content",
+     "texts.list.element.from"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    }
@@ -18795,16 +19550,11 @@
    {
     "channels": 0,
     "codec": "",
-    "modality": "nested",
+    "modality": "timestamp",
     "name": "timestamp",
     "nested": true,
     "paths": [
-     "timestamp.list.element",
-     "timestamp.item_id.list.element",
-     "timestamp.item_id.is_organic.list.element",
-     "timestamp.item_id.is_organic.played_ratio_pct.list.element",
-     "timestamp.item_id.is_organic.played_ratio_pct.track_length_seconds.list.element",
-     "timestamp.item_id.is_organic.played_ratio_pct.track_length_seconds.event_type.list.element"
+     "timestamp.list.element"
     ],
     "physical_type": "INT32",
     "role": "meta",
@@ -18816,16 +19566,24 @@
     "modality": "nested",
     "name": "item_id",
     "nested": true,
+    "paths": [
+     "item_id.list.element"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    },
    {
     "channels": 0,
     "codec": "",
-    "modality": "nested",
+    "modality": "label",
     "name": "is_organic",
     "nested": true,
-    "role": "meta",
+    "paths": [
+     "is_organic.list.element"
+    ],
+    "physical_type": "INT32",
+    "role": "target",
     "sampling_rate": 0
    },
    {
@@ -18834,25 +19592,37 @@
     "modality": "nested",
     "name": "played_ratio_pct",
     "nested": true,
+    "paths": [
+     "played_ratio_pct.list.element"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    },
    {
     "channels": 0,
     "codec": "",
-    "modality": "nested",
+    "modality": "timestamp",
     "name": "track_length_seconds",
     "nested": true,
+    "paths": [
+     "track_length_seconds.list.element"
+    ],
+    "physical_type": "INT32",
     "role": "meta",
     "sampling_rate": 0
    },
    {
     "channels": 0,
     "codec": "",
-    "modality": "nested",
+    "modality": "text",
     "name": "event_type",
     "nested": true,
-    "role": "meta",
+    "paths": [
+     "event_type.list.element"
+    ],
+    "physical_type": "BYTE_ARRAY",
+    "role": "text",
     "sampling_rate": 0
    }
   ],
@@ -18861,7 +19631,10 @@
   "media_columns": [],
   "modalities": [
    "id",
-   "nested"
+   "timestamp",
+   "nested",
+   "label",
+   "text"
   ],
   "pairing": []
  },
@@ -18875,13 +19648,7 @@
     "nested": false,
     "paths": [
      "prompt.list.element.content",
-     "prompt.list.element.role",
-     "prompt.list.chosen.list.element.content",
-     "prompt.list.chosen.list.element.role",
-     "prompt.list.chosen.list.rejected.list.element.content",
-     "prompt.list.chosen.list.rejected.list.element.role",
-     "prompt.list.chosen.list.rejected.list.score_chosen",
-     "prompt.list.chosen.list.rejected.score_rejected"
+     "prompt.list.element.role"
     ],
     "physical_type": "BYTE_ARRAY",
     "role": "text",
@@ -18893,6 +19660,11 @@
     "modality": "text",
     "name": "chosen",
     "nested": false,
+    "paths": [
+     "chosen.list.element.content",
+     "chosen.list.element.role"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -18902,6 +19674,11 @@
     "modality": "text",
     "name": "rejected",
     "nested": false,
+    "paths": [
+     "rejected.list.element.content",
+     "rejected.list.element.role"
+    ],
+    "physical_type": "BYTE_ARRAY",
     "role": "text",
     "sampling_rate": 0
    },
@@ -18911,6 +19688,10 @@
     "modality": "scalar",
     "name": "score_chosen",
     "nested": false,
+    "paths": [
+     "score_chosen"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    },
@@ -18920,6 +19701,10 @@
     "modality": "scalar",
     "name": "score_rejected",
     "nested": false,
+    "paths": [
+     "score_rejected"
+    ],
+    "physical_type": "DOUBLE",
     "role": "meta",
     "sampling_rate": 0
    }

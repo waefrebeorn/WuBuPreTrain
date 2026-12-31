@@ -297,14 +297,18 @@ def columns_summary(columns) -> dict:
             })
     pairing = []
     has = {m: True for m in modalities}
-    if has.get("image") and (has.get("caption") or has.get("text")):
-        pairing.append({"media": "image", "paired_with": ["caption", "text"]})
-    if has.get("audio") and (has.get("transcript") or has.get("emotion") or has.get("text")):
+    meta = [m for m in ("label", "timestamp") if has.get(m)]
+    if has.get("image") and (has.get("caption") or has.get("text") or meta):
+        pairing.append({"media": "image", "paired_with": [
+            m for m in ("caption", "text") if has.get(m)] + meta})
+    if has.get("audio") and (has.get("transcript") or has.get("emotion")
+                             or has.get("text") or meta):
         pairing.append({"media": "audio", "paired_with": [
-            m for m in ("transcript", "emotion", "text") if has.get(m)]})
-    if has.get("video") and (has.get("audio") or has.get("text") or has.get("caption")):
+            m for m in ("transcript", "emotion", "text") if has.get(m)] + meta})
+    if has.get("video") and (has.get("audio") or has.get("text")
+                             or has.get("caption") or meta):
         pairing.append({"media": "video", "paired_with": [
-            m for m in ("audio", "text", "caption") if has.get(m)]})
+            m for m in ("audio", "text", "caption") if has.get(m)] + meta})
     return {
         "modalities": modalities,
         "media_columns": media,
@@ -479,16 +483,16 @@ def parse_footer_schema(metadata: bytes) -> list:
             root_name = name
             group_stack.append([int(num_children), name])
             continue
-        while group_stack and group_stack[-1][0] == 0:
+        while group_stack and group_stack[-1][0] <= 0:
             group_stack.pop()
             if path:
                 path.pop()
+        if group_stack:
+            group_stack[-1][0] -= 1
         if num_children:
             group_stack.append([int(num_children), name])
             path.append(name)
             continue
-        if group_stack:
-            group_stack[-1][0] -= 1
         rel = ".".join(path + [name]).lstrip(".")
         leaves.append({
             "name": name,

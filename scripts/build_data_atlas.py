@@ -90,24 +90,25 @@ LIVE_FIELD_OVERRIDES = {
     "open-r1/OpenR1-Math-220k": "problem+solution+answer",
 }
 
-# Public permissive Parquet datasets whose inline media columns are verified
-# live (image bytes + captions, audio bytes + transcript, video bytes + label).
-# They guarantee that each multimodal atlas domain can stream real media.
+# Public Parquet datasets that carry inline media columns (image bytes + captions,
+# audio bytes + transcript, video bytes + label).  Their licences are resolved
+# from the Hub at stream time and are never asserted by this seed list, so every
+# seed is emitted with ``license: unknown`` and ``license_verified: false``.
 VERIFIED_MEDIA_SEEDS = [
     {
         "dataset": "ai-enthusiasm-community/Flickr30k", "domain": "vision_rgb",
         "config": "default", "split": "train", "field": "caption_en",
-        "license": "cc-by-4.0", "tier": "S", "stage": "stage6_omni_align",
+        "tier": "S", "stage": "stage6_omni_align",
     },
     {
         "dataset": "PolyAI/minds14", "domain": "audio_speech",
         "config": "all", "split": "train", "field": "transcription",
-        "license": "cc-by-4.0", "tier": "S", "stage": "stage6_omni_align",
+        "tier": "S", "stage": "stage6_omni_align",
     },
     {
         "dataset": "nateraw/kinetics", "domain": "video_omni",
         "config": "default", "split": "train", "field": "",
-        "license": "cc-by-4.0", "tier": "S", "stage": "stage6_omni_align",
+        "tier": "S", "stage": "stage6_omni_align",
     },
 ]
 
@@ -182,7 +183,11 @@ def is_live_baseline(dataset_id: str) -> bool:
 
 
 def add_verified_media_seeds(by_domain: dict) -> None:
-    """Guarantee each multimodal domain carries a verified inline-media dataset."""
+    """Ensure each multimodal domain carries an inline-media seed dataset.
+
+    The seed list only pins dataset coordinates; no licence is verified here,
+    so entries carry ``license: unknown`` and ``license_verified: false``.
+    """
     for seed in VERIFIED_MEDIA_SEEDS:
         domain = seed["domain"]
         existing = next(
@@ -197,7 +202,8 @@ def add_verified_media_seeds(by_domain: dict) -> None:
             "split": seed["split"],
             "field": seed["field"],
             "tier": seed["tier"],
-            "license": seed["license"],
+            "license": "unknown",
+            "license_verified": False,
             "rows": 0,
             "downloads": 0,
             "last_modified": "",
