@@ -220,6 +220,15 @@ typedef struct WuBuConfig {
      * installed into WuBuState by wubu_state_install_shell_router(). */
     uint32_t shell_router;      /* 1 = route each token through the fitted shell scorer */
     float    shell_router_bias; /* logit bias added to the predicted byte class */
+    /* G7 long-output decode controls. All 0 / 1.0 = exact default parity, and
+     * every buffer is sized from config so generation cost stays flat in the
+     * output length. */
+    uint32_t output_repeat_window;     /* N>0: bounded trailing-token ring (tokens) */
+    float    output_repeat_penalty;    /* >1.0: divide seen-token logits (CTRL-style) */
+    float    output_frequency_penalty; /* >0.0: subtract k * seen-count per token */
+    uint32_t output_ngram_ban;         /* n>=2: hard-ban already-emitted n-grams */
+    float    output_drift_clip;        /* >0.0: L2 ceiling on carried hidden state */
+    uint32_t output_drift_interval;    /* >0: enforce the drift clip every K steps */
 } WuBuConfig;
 
 typedef struct WuBuModel {
@@ -945,6 +954,19 @@ int      wubu_patch_format_hist(const WuBuPatchStats *st, char *buf, size_t cap)
 
 /* Streaming O(1)-output-RAM generation supporting up to 524,288 tokens (--max-gen) */
 typedef void (*WuBuTokenEmitFn)(uint8_t tok, void *user_ctx);
+
+/* G7 long-output decode telemetry: all counters are O(1) and never grow with
+ * the number of generated tokens. */
+typedef struct {
+    uint64_t steps;              /* decoded tokens observed by the guards */
+    uint64_t repeat_penalized;   /* steps whose logits were adjusted */
+    uint64_t ngram_banned;       /* candidate logits hard-banned by the n-gram set */
+    uint64_t drift_clamps;       /* steps where the hidden-state norm was clipped */
+    double   max_hidden_norm;    /* worst observed carried hidden-state L2 norm */
+    double   mean_hidden_norm;   /* mean observed carried hidden-state L2 norm */
+    double   segment_tok_per_s[4]; /* tok/s in each quarter of the generated run */
+} WuBuStreamGuardStats;
+
 int wubu_generate_stream(const WuBuModel *m,
                          const char *prompt,
                          uint32_t max_new_tokens,
@@ -955,6 +977,18 @@ int wubu_generate_stream(const WuBuModel *m,
                          void *user_ctx,
                          uint32_t *out_generated,
                          double *out_tok_per_sec);
+
+int wubu_generate_stream_ex(const WuBuModel *m,
+                            const char *prompt,
+                            uint32_t max_new_tokens,
+                            double temperature,
+                            double top_p,
+                            uint64_t seed,
+                            WuBuTokenEmitFn emit_fn,
+                            void *user_ctx,
+                            uint32_t *out_generated,
+                            double *out_tok_per_sec,
+                            WuBuStreamGuardStats *out_guard);
 
 
 /* =====================================================================
