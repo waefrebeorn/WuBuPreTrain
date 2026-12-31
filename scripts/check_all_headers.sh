@@ -79,6 +79,7 @@ MANIFEST = {
         "wubu_codec.h",
         "wubu_continual_train.h",
         "wubu_curriculum.h",
+        "wubu_curv_moe.h",
         "wubu_elastic_loop.h",
         "wubu_fastgemm.h",
         "wubu_fastpath.h",
@@ -202,7 +203,7 @@ MANIFEST = {
         "DE",
         "FA",
         "FB",
-        "FC",
+        "FC", "FD",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
