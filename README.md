@@ -820,3 +820,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l184-beast-box-absorb, swarm-l188-math-deep-signal, swarm-l178-math-hyperbolic-rmsnorm-rope.
 
 - 2026-12-31: folded into main: swarm-l186-math-deep-math, swarm-l187-math-deep-nn.
+
+- 2026-12-31: folded into main: swarm-l188-math-deep-signal, swarm-l191-cuda-grad-parity.

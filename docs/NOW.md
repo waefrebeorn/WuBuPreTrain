@@ -97,12 +97,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to 09ce01e; val BPC 1.9309; fineweb 2.2983
+- updating to 689a99b; val BPC 1.9309; fineweb 2.2983
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Lorentz hyperboloid readout branch with Poincare bridge
-- Token-level hyperbolic-Euclidean-spherical routing (editing README.md, docs/MATH_GAP_MAP.md, scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
+- Lorentz hyperboloid readout branch with Poincare bridge (editing README.md, docs/MATH_GAP_MAP.md)
+- Token-level hyperbolic-Euclidean-spherical routing (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
 - Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Deep math pass (nn): read every file, turn gaps into measured experiments
 - Deep math pass (math): read every file, turn gaps into measured experiments
@@ -110,6 +110,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Deep math pass (core): read every file, turn gaps into measured experiments
 - Deep math pass (tests): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 - Make CUDA gradients match CPU on every feature before GPU training
+- Golden-ratio nested ball curvature ladder with learned spread
+- Nested K-ball Poincare SSM with gated radii
+- Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path
 
 ## Recent results
 - swarm_l169_audit_S_1798637751: GOAL G5 | OUTCOME win | METRIC GateS_board_self_test 13/14 -> 14/14 (worker-reported)
