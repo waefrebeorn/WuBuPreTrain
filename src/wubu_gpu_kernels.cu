@@ -3821,6 +3821,728 @@ __global__ void wubu_t_vec_add_kernel(float *__restrict__ dst,
     if (i < n) dst[i] += src[i];
 }
 
+/* ---- Mixture-of-curvature sparse experts (HELM-MiCE) ----------------------
+ * Mirrors src/wubu_curv_moe.c.  Each expert owns a learned Poincare
+ * curvature (softplus(curv_raw) + per-layer floor), router logits are the
+ * (negative) squared geodesic distance from the token's compacted hidden
+ * point to the expert prototype in that expert's curvature space, routing is
+ * dropless top-k with a softmax gate over the selected set, and the experts
+ * run in their own curvature space (log0 -> RMSNorm -> SwiGLU -> exp0).
+ * cfg.curv_moe_euclid=1 is the same-shape Euclidean-MoE control. One block
+ * per token row. */
+#define WUBU_CURV_MOE_MAX_E 32
+#define WUBU_CURV_MOE_MAX_K 4
+#define WUBU_CURV_MOE_BLOCK 64
+
+__device__ __forceinline__ double wubu_cm_sigmoid_d(double z)
+{
+    if (z >= 0.0) { double e = exp(-z); return 1.0 / (1.0 + e); }
+    { double e = exp(z); return e / (1.0 + e); }
+}
+
+__device__ __forceinline__ double wubu_cm_softplus_d(double x)
+{
+    if (x > 30.0) return x;
+    if (x < -30.0) return exp(x);
+    return log1p(exp(x));
+}
+
+__device__ __forceinline__ double wubu_cm_silu_d(double x)
+{
+    return x * wubu_cm_sigmoid_d(x);
+}
+
+__device__ __forceinline__ double wubu_cm_dsilu_d(double x)
+{
+    double sg = wubu_cm_sigmoid_d(x);
+    return sg * (1.0 + x * (1.0 - sg));
+}
+
+__device__ __forceinline__ double wubu_cm_curv_d(double raw, double floor)
+{
+    double c = wubu_cm_softplus_d(raw) + floor;
+    double lo = (floor > 1e-12) ? (floor * 1e-3) : 1e-8;
+    if (!isfinite(c) || c < lo) c = lo;
+    if (c > 1.0 - 1e-6) c = 1.0 - 1e-6;
+    return c;
+}
+
+__device__ double wubu_cm_dist_dc_d(double c, const double *x, const double *y,
+                                    int d, double *sred)
+{
+    double xx = 0.0, yy = 0.0, aa = 0.0;
+    for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+        double a = x[i], b = y[i], diff = a - b;
+        xx += a * a; yy += b * b; aa += diff * diff;
+    }
+    xx = wubu_t_block_sum(xx, sred);
+    yy = wubu_t_block_sum(yy, sred);
+    aa = wubu_t_block_sum(aa, sred);
+    if (aa < 1e-24) return 0.0;
+    double b = 1.0 - c * xx;
+    double e = 1.0 - c * yy;
+    if (b < 1e-15 || e < 1e-15) return 0.0;
+    double A = 1.0 + 2.0 * c * aa / (b * e);
+    if (A < 1.0) A = 1.0;
+    double dA = 2.0 * aa / (b * e)
+              + 2.0 * c * aa * (xx * e + b * yy) / (b * b * e * e);
+    double sh = sqrt(A * A - 1.0);
+    if (sh < 1e-15) return 0.0;
+    double ac = acosh(A);
+    return dA / (sh * sqrt(c)) - ac / (2.0 * c * sqrt(c));
+}
+
+__device__ double wubu_cm_log0_dc_dot_d(double c, const double *x,
+                                        const double *du, int d, double *sred)
+{
+    double n2 = 0.0, dx = 0.0;
+    for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+        n2 += x[i] * x[i];
+        dx += du[i] * x[i];
+    }
+    n2 = wubu_t_block_sum(n2, sred);
+    dx = wubu_t_block_sum(dx, sred);
+    double r = sqrt(c * n2);
+    if (r >= 1.0 - 1e-12) r = 1.0 - 1e-12;
+    double dkdc;
+    if (r < 1e-5) {
+        dkdc = r * r / (3.0 * c);
+    } else {
+        double dkdr = (r / (1.0 - r * r) - atanh(r)) / (r * r);
+        dkdc = dkdr * r / (2.0 * c);
+    }
+    return dkdc * dx;
+}
+
+__device__ double wubu_cm_exp0_dc_dot_d(double c, const double *t,
+                                        const double *dz, int d, double *sred)
+{
+    double n2 = 0.0, td = 0.0;
+    for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+        n2 += t[i] * t[i];
+        td += dz[i] * t[i];
+    }
+    n2 = wubu_t_block_sum(n2, sred);
+    td = wubu_t_block_sum(td, sred);
+    double R = sqrt(c * n2);
+    double dsdc;
+    if (R < 1e-5) {
+        dsdc = -R * R / (3.0 * c);
+    } else {
+        double th = tanh(R);
+        double dsdr = (R * (1.0 - th * th) - th) / (R * R);
+        dsdc = dsdr * R / (2.0 * c);
+    }
+    return dsdc * td;
+}
+
+__global__ void wubu_t_curv_moe_fwd_kernel(
+    const float *__restrict__ x1, const float *__restrict__ x_mlp,
+    const float *__restrict__ w_gate, const float *__restrict__ w_up,
+    const float *__restrict__ w_down,
+    const float *__restrict__ proto, const float *__restrict__ curv_raw,
+    float *__restrict__ out, float *__restrict__ cache,
+    int *__restrict__ sel, double *__restrict__ loads,
+    int rows, int D, int E, int k, int Fe,
+    double c_l, double curv_floor, double ball_limit,
+    double temp, int euclid, double eps)
+{
+    const int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+
+    extern __shared__ double sm[];
+    double *s_hp   = sm;
+    double *s_x    = s_hp + D;
+    double *s_u    = s_x + D;
+    double *s_un   = s_u + D;
+    double *s_tang = s_un + D;
+    double *s_hact = s_tang + D;
+    double *s_lg   = s_hact + Fe;
+    double *s_pl   = s_lg + E;
+    double *s_gw   = s_pl + E;
+    double *s_ce   = s_gw + k;
+    double *s_red  = s_ce + k;
+
+    float *c_hp = cache;
+    float *c_xn = c_hp + (size_t)rows * D;
+    float *c_hs = c_xn + (size_t)rows * D;
+    float *c_lg = c_hs + rows;
+    float *c_pl = c_lg + (size_t)rows * E;
+    float *c_wg = c_pl + (size_t)rows * E;
+    float *c_ce = c_wg + (size_t)rows * k;
+    float *c_u  = c_ce + (size_t)rows * k;
+    float *c_un = c_u  + (size_t)rows * k * D;
+    float *c_a  = c_un + (size_t)rows * k * D;
+    float *c_b  = c_a  + (size_t)rows * k * Fe;
+    float *c_hact = c_b + (size_t)rows * k * Fe;
+    float *c_tang = c_hact + (size_t)rows * k * Fe;
+    float *c_zpre = c_tang + (size_t)rows * k * D;
+    float *c_z  = c_zpre + (size_t)rows * k * D;
+
+    const float *hf = x1 + (size_t)r * D;
+    const float *xf = x_mlp + (size_t)r * D;
+
+    double n2 = 0.0;
+    for (int i = tid; i < D; i += nt) {
+        double v = (double)hf[i];
+        n2 += v * v;
+    }
+    n2 = wubu_t_block_sum(n2, s_red);
+    double scale = 1.0;
+    if (n2 > 0.0 && c_l * n2 > ball_limit)
+        scale = sqrt(ball_limit / (c_l * n2));
+
+    for (int i = tid; i < D; i += nt) {
+        s_hp[i] = (double)hf[i] * scale;
+        s_x[i] = (double)xf[i];
+        c_hp[(size_t)r * D + i] = (float)s_hp[i];
+        c_xn[(size_t)r * D + i] = (float)s_x[i];
+    }
+    if (tid == 0) c_hs[r] = (float)scale;
+    __syncthreads();
+
+    for (int e = 0; e < E; e++) {
+        double lg;
+        if (euclid) {
+            double s = 0.0;
+            for (int i = tid; i < D; i += nt)
+                s += s_x[i] * (double)proto[(size_t)e * D + i];
+            s = wubu_t_block_sum(s, s_red);
+            lg = s / (sqrt((double)D) * temp);
+        } else {
+            double ce = wubu_cm_curv_d((double)curv_raw[e], curv_floor);
+            double ys = sqrt(c_l / ce);
+            double xx = 0.0, yy = 0.0, aa = 0.0;
+            for (int i = tid; i < D; i += nt) {
+                double yv = s_hp[i] * ys;
+                double pv = (double)proto[(size_t)e * D + i];
+                double df = yv - pv;
+                xx += yv * yv; yy += pv * pv; aa += df * df;
+            }
+            xx = wubu_t_block_sum(xx, s_red);
+            yy = wubu_t_block_sum(yy, s_red);
+            aa = wubu_t_block_sum(aa, s_red);
+            double b = 1.0 - ce * xx;
+            double ee = 1.0 - ce * yy;
+            if (b < 1e-15) b = 1e-15;
+            if (ee < 1e-15) ee = 1e-15;
+            double A = 1.0 + 2.0 * ce * aa / (b * ee);
+            if (A < 1.0) A = 1.0;
+            double dist = acosh(A) / sqrt(ce);
+            if (!isfinite(dist)) dist = 0.0;
+            lg = -(dist * dist) / temp;
+        }
+        if (!isfinite(lg)) lg = -1e30;
+        s_lg[e] = lg;
+        if (tid == 0) c_lg[(size_t)r * E + e] = (float)lg;
+    }
+    __syncthreads();
+
+    double rowmax = -1e300;
+    for (int e = 0; e < E; e++) if (s_lg[e] > rowmax) rowmax = s_lg[e];
+    double psum = 0.0;
+    for (int e = 0; e < E; e++) {
+        s_pl[e] = exp(s_lg[e] - rowmax);
+        psum += s_pl[e];
+    }
+    if (psum > 0.0)
+        for (int e = 0; e < E; e++) s_pl[e] /= psum;
+    if (tid == 0)
+        for (int e = 0; e < E; e++) c_pl[(size_t)r * E + e] = (float)s_pl[e];
+
+    if (tid == 0) {
+        int chosen[WUBU_CURV_MOE_MAX_K];
+        unsigned char used[WUBU_CURV_MOE_MAX_E];
+        double gw[WUBU_CURV_MOE_MAX_K];
+        for (int e = 0; e < E; e++) used[e] = 0u;
+        for (int j = 0; j < k; j++) {
+            int best = 0;
+            double bestv = -1e300;
+            for (int e = 0; e < E; e++) {
+                if (used[e]) continue;
+                if (s_lg[e] > bestv) { bestv = s_lg[e]; best = e; }
+            }
+            used[best] = 1u;
+            chosen[j] = best;
+        }
+        double smax = -1e300;
+        for (int j = 0; j < k; j++) if (s_lg[chosen[j]] > smax) smax = s_lg[chosen[j]];
+        double wsum = 0.0;
+        for (int j = 0; j < k; j++) {
+            gw[j] = exp(s_lg[chosen[j]] - smax);
+            wsum += gw[j];
+        }
+        for (int j = 0; j < k; j++) {
+            s_gw[j] = gw[j] / wsum;
+            sel[(size_t)r * k + j] = chosen[j];
+            c_wg[(size_t)r * k + j] = (float)s_gw[j];
+            s_ce[j] = euclid ? 0.0
+                    : wubu_cm_curv_d((double)curv_raw[chosen[j]], curv_floor);
+            c_ce[(size_t)r * k + j] = (float)s_ce[j];
+            if (loads) atomicAdd(&loads[chosen[j]], 1.0);
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < D; i += nt) out[(size_t)r * D + i] = hf[i];
+
+    for (int j = 0; j < k; j++) {
+        const int e = sel[(size_t)r * k + j];
+        const size_t slot = (size_t)r * k + (size_t)j;
+        const double ce = s_ce[j];
+        const double gj = s_gw[j];
+        const float *wg_e = w_gate + (size_t)e * Fe * D;
+        const float *wu_e = w_up   + (size_t)e * Fe * D;
+        const float *wd_e = w_down + (size_t)e * D * Fe;
+
+        if (euclid) {
+            for (int i = tid; i < D; i += nt) {
+                s_u[i] = s_x[i];
+                c_u[slot * D + i] = (float)s_x[i];
+            }
+        } else {
+            double ys = sqrt(c_l / ce);
+            double y2 = 0.0;
+            for (int i = tid; i < D; i += nt) {
+                double y = s_hp[i] * ys;
+                y2 += y * y;
+            }
+            y2 = wubu_t_block_sum(y2, s_red);
+            double rr = sqrt(ce * y2);
+            double rmaxr = 1.0 - 1e-12;
+            double s_coeff, rscale = 1.0;
+            if (rr >= rmaxr) {
+                s_coeff = atanh(rmaxr) / rmaxr;
+                rscale = (rr > 0.0) ? rmaxr / rr : 0.0;
+            } else if (rr < 1e-6) {
+                double r2 = rr * rr;
+                s_coeff = 1.0 + r2 / 3.0 + r2 * r2 / 5.0;
+            } else {
+                s_coeff = atanh(rr) / rr;
+            }
+            for (int i = tid; i < D; i += nt) {
+                double u = s_coeff * rscale * s_hp[i] * ys;
+                s_u[i] = u;
+                c_u[slot * D + i] = (float)u;
+            }
+        }
+        __syncthreads();
+        double su2 = 0.0;
+        for (int i = tid; i < D; i += nt) su2 += s_u[i] * s_u[i];
+        su2 = wubu_t_block_sum(su2, s_red);
+        double inv = 1.0 / sqrt(su2 / (double)D + eps);
+        for (int i = tid; i < D; i += nt) {
+            s_un[i] = s_u[i] * inv;
+            c_un[slot * D + i] = (float)s_un[i];
+        }
+        __syncthreads();
+
+        for (int i = tid; i < Fe; i += nt) {
+            double sa = 0.0, sb = 0.0;
+            const float *rg = wg_e + (size_t)i * D;
+            const float *ru = wu_e + (size_t)i * D;
+            for (int p = 0; p < D; p++) {
+                sa += (double)rg[p] * s_un[p];
+                sb += (double)ru[p] * s_un[p];
+            }
+            double hh = wubu_cm_silu_d(sa) * sb;
+            s_hact[i] = hh;
+            c_a[slot * Fe + i] = (float)sa;
+            c_b[slot * Fe + i] = (float)sb;
+            c_hact[slot * Fe + i] = (float)hh;
+        }
+        __syncthreads();
+
+        for (int i = tid; i < D; i += nt) {
+            double s = 0.0;
+            const float *rd = wd_e + (size_t)i * Fe;
+            for (int p = 0; p < Fe; p++) s += (double)rd[p] * s_hact[p];
+            s_tang[i] = s;
+            c_tang[slot * D + i] = (float)s;
+        }
+        __syncthreads();
+
+        if (euclid) {
+            for (int i = tid; i < D; i += nt) {
+                double z = s_tang[i];
+                c_zpre[slot * D + i] = (float)z;
+                c_z[slot * D + i] = (float)z;
+                out[(size_t)r * D + i] += (float)(gj * z);
+            }
+        } else {
+            double t2 = 0.0;
+            for (int i = tid; i < D; i += nt) t2 += s_tang[i] * s_tang[i];
+            t2 = wubu_t_block_sum(t2, s_red);
+            double rr = sqrt(ce * t2);
+            double s_coeff;
+            if (rr < 1e-6) {
+                double r2 = rr * rr;
+                s_coeff = 1.0 - r2 / 3.0 + 2.0 * r2 * r2 / 15.0;
+            } else {
+                s_coeff = tanh(rr) / rr;
+            }
+            double sc = sqrt(ce / c_l);
+            for (int i = tid; i < D; i += nt) {
+                double zp = s_coeff * s_tang[i];
+                double z = zp * sc;
+                c_zpre[slot * D + i] = (float)zp;
+                c_z[slot * D + i] = (float)z;
+                out[(size_t)r * D + i] += (float)(gj * z);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void wubu_t_curv_moe_bwd_kernel(
+    const float *__restrict__ x_mlp,
+    const float *__restrict__ w_gate, const float *__restrict__ w_up,
+    const float *__restrict__ w_down,
+    const float *__restrict__ proto, const float *__restrict__ curv_raw,
+    const float *__restrict__ cache, const int *__restrict__ sel,
+    const double *__restrict__ loads,
+    const float *__restrict__ d_out,
+    float *__restrict__ d_h, float *__restrict__ d_x_mlp,
+    float *__restrict__ g_w_gate, float *__restrict__ g_w_up,
+    float *__restrict__ g_w_down, float *__restrict__ g_proto,
+    float *__restrict__ g_curv,
+    int rows, int D, int E, int k, int Fe,
+    double c_l, double curv_floor, double temp, int euclid, double eps,
+    double balance)
+{
+    const int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+
+    extern __shared__ double sm[];
+    double *s_hp    = sm;
+    double *s_x     = s_hp + D;
+    double *s_dhp   = s_x + D;
+    double *s_dye   = s_dhp + D;
+    double *s_pe    = s_dye + D;
+    double *s_dgy   = s_pe + D;
+    double *s_dgx   = s_dgy + D;
+    double *s_dz    = s_dgx + D;
+    double *s_dzpre = s_dz + D;
+    double *s_dtang = s_dzpre + D;
+    double *s_dun   = s_dtang + D;
+    double *s_du    = s_dun + D;
+    double *s_un    = s_du + D;
+    double *s_u     = s_un + D;
+    double *s_tang  = s_u + D;
+    double *s_zpre  = s_tang + D;
+    double *s_z     = s_zpre + D;
+    double *s_hact  = s_z + D;
+    double *s_a     = s_hact + Fe;
+    double *s_b     = s_a + Fe;
+    double *s_dhact = s_b + Fe;
+    double *s_da    = s_dhact + Fe;
+    double *s_db    = s_da + Fe;
+    double *s_pl    = s_db + Fe;
+    double *s_dlg   = s_pl + E;
+    double *s_wg    = s_dlg + E;
+    double *s_ce    = s_wg + k;
+    double *s_dwp   = s_ce + k;
+    double *s_red   = s_dwp + k;
+
+    const float *c_hp = cache;
+    const float *c_xn = c_hp + (size_t)rows * D;
+    const float *c_hs = c_xn + (size_t)rows * D;
+    const float *c_lg = c_hs + rows;
+    const float *c_pl = c_lg + (size_t)rows * E;
+    const float *c_wg = c_pl + (size_t)rows * E;
+    const float *c_ce = c_wg + (size_t)rows * k;
+    const float *c_u  = c_ce + (size_t)rows * k;
+    const float *c_un = c_u  + (size_t)rows * k * D;
+    const float *c_a  = c_un + (size_t)rows * k * D;
+    const float *c_b  = c_a  + (size_t)rows * k * Fe;
+    const float *c_hact = c_b + (size_t)rows * k * Fe;
+    const float *c_tang = c_hact + (size_t)rows * k * Fe;
+    const float *c_zpre = c_tang + (size_t)rows * k * D;
+    const float *c_z  = c_zpre + (size_t)rows * k * D;
+
+    for (int i = tid; i < D; i += nt) {
+        s_hp[i] = (double)c_hp[(size_t)r * D + i];
+        s_x[i]  = (double)c_xn[(size_t)r * D + i];
+        s_dhp[i] = 0.0;
+        s_un[i] = (double)c_un[(size_t)r * k * D + i]; /* slot 0; reloaded per slot */
+        d_h[(size_t)r * D + i] = 0.0f;
+        d_x_mlp[(size_t)r * D + i] = 0.0f;
+    }
+    for (int e = tid; e < E; e += nt)
+        s_pl[e] = (double)c_pl[(size_t)r * E + e];
+    for (int j = tid; j < k; j += nt) {
+        s_wg[j] = (double)c_wg[(size_t)r * k + j];
+        s_ce[j] = (double)c_ce[(size_t)r * k + j];
+    }
+    for (int e = tid; e < E; e += nt) s_dlg[e] = 0.0;
+    __syncthreads();
+
+    for (int j = 0; j < k; j++) {
+        const size_t slot = (size_t)r * k + (size_t)j;
+        for (int i = tid; i < D; i += nt) s_z[i] = (double)c_z[slot * D + i];
+        double s = 0.0;
+        for (int i = tid; i < D; i += nt)
+            s += s_z[i] * (double)d_out[(size_t)r * D + i];
+        s = wubu_t_block_sum(s, s_red);
+        if (tid == 0) s_dwp[j] = s;
+        __syncthreads();
+    }
+
+    double sum_wdw = 0.0;
+    for (int j = 0; j < k; j++) sum_wdw += s_wg[j] * s_dwp[j];
+
+    if (balance > 0.0) {
+        double f[WUBU_CURV_MOE_MAX_E];
+        double pbar = 0.0;
+        const double denom = (double)rows * (double)k;
+        for (int e = 0; e < E; e++) {
+            f[e] = (loads ? loads[e] : 0.0) / denom;
+            pbar += f[e] * s_pl[e];
+        }
+        const double coef = balance * (double)E / (double)rows;
+        for (int e = 0; e < E; e++)
+            s_dlg[e] += coef * s_pl[e] * (f[e] - pbar);
+    }
+    for (int j = 0; j < k; j++) {
+        int e = sel[(size_t)r * k + j];
+        if (tid == 0) s_dlg[e] += s_wg[j] * (s_dwp[j] - sum_wdw);
+    }
+    __syncthreads();
+
+    const double rscale = 1.0 / (sqrt((double)D) * temp);
+    for (int e = 0; e < E; e++) {
+        const double dle = s_dlg[e];
+        if (dle == 0.0) continue;
+        const float *pef = proto + (size_t)e * D;
+        if (euclid) {
+            for (int i = tid; i < D; i += nt) {
+                double xn = s_x[i];
+                double pe = (double)pef[i];
+                atomicAdd(&g_proto[(size_t)e * D + i], (float)(dle * rscale * xn));
+                d_x_mlp[(size_t)r * D + i] += (float)(dle * rscale * pe);
+            }
+            continue;
+        }
+        const double ce = wubu_cm_curv_d((double)curv_raw[e], curv_floor);
+        const double ys = sqrt(c_l / ce);
+        for (int i = tid; i < D; i += nt) {
+            s_dye[i] = s_hp[i] * ys;
+            s_pe[i] = (double)pef[i];
+        }
+        __syncthreads();
+        double rx2 = 0.0, ry2 = 0.0, t2 = 0.0;
+        for (int i = tid; i < D; i += nt) {
+            double yv = s_dye[i], pv = s_pe[i], df = yv - pv;
+            rx2 += yv * yv; ry2 += pv * pv; t2 += df * df;
+        }
+        rx2 = wubu_t_block_sum(rx2, s_red);
+        ry2 = wubu_t_block_sum(ry2, s_red);
+        t2 = wubu_t_block_sum(t2, s_red);
+        double dxv = 1.0 - ce * rx2;
+        double dyv = 1.0 - ce * ry2;
+        if (dxv <= 1e-15 || dyv <= 1e-15) continue;
+        double A = 1.0 + 2.0 * ce * t2 / (dxv * dyv);
+        if (A < 1.0) A = 1.0;
+        double dist = 0.0;
+        if (t2 < 1e-24) {
+            for (int i = tid; i < D; i += nt) { s_dgy[i] = 0.0; s_dgx[i] = 0.0; }
+        } else {
+            double sh = sqrt(A * A - 1.0);
+            if (sh < 1e-15) continue;
+            double cy = 4.0 * sqrt(ce) / (dxv * dyv * dyv * sh);
+            double cx = 4.0 * sqrt(ce) / (dxv * dxv * dyv * sh);
+            for (int i = tid; i < D; i += nt) {
+                s_dgy[i] = -cy * dyv * s_dye[i] + cy * (dyv + t2) * s_pe[i];
+                s_dgx[i] = -cx * dxv * s_pe[i] + cx * (dxv + t2) * s_dye[i];
+            }
+            dist = acosh(A) / sqrt(ce);
+        }
+        __syncthreads();
+        const double dd = -2.0 * dist * dle / temp;
+        for (int i = tid; i < D; i += nt) {
+            atomicAdd(&g_proto[(size_t)e * D + i], (float)(dd * s_dgy[i]));
+            s_dhp[i] += dd * s_dgx[i] * ys;
+        }
+        double gp = 0.0;
+        for (int i = tid; i < D; i += nt) gp += dd * s_dgx[i] * s_hp[i];
+        gp = wubu_t_block_sum(gp, s_red);
+        double dce = dd * wubu_cm_dist_dc_d(ce, s_dye, s_pe, D, s_red);
+        dce += gp * (-0.5 * sqrt(c_l) / (ce * sqrt(ce)));
+        if (tid == 0)
+            atomicAdd(&g_curv[e], (float)(dce * wubu_cm_sigmoid_d((double)curv_raw[e])));
+        __syncthreads();
+    }
+
+    for (int j = 0; j < k; j++) {
+        const size_t slot = (size_t)r * k + (size_t)j;
+        const int e = sel[slot];
+        const double ce = s_ce[j];
+        const double w = s_wg[j];
+        const float *wg_e = w_gate + (size_t)e * Fe * D;
+        const float *wu_e = w_up   + (size_t)e * Fe * D;
+        const float *wd_e = w_down + (size_t)e * D * Fe;
+
+        for (int i = tid; i < D; i += nt) s_dz[i] = w * (double)d_out[(size_t)r * D + i];
+        for (int i = tid; i < D; i += nt) {
+            s_u[i] = (double)c_u[slot * D + i];
+            s_un[i] = (double)c_un[slot * D + i];
+            s_tang[i] = (double)c_tang[slot * D + i];
+            s_zpre[i] = (double)c_zpre[slot * D + i];
+        }
+        for (int i = tid; i < Fe; i += nt) {
+            s_a[i] = (double)c_a[slot * Fe + i];
+            s_b[i] = (double)c_b[slot * Fe + i];
+            s_hact[i] = (double)c_hact[slot * Fe + i];
+        }
+        __syncthreads();
+
+        double dce = 0.0;
+        if (!euclid) {
+            const double sc = sqrt(ce / c_l);
+            for (int i = tid; i < D; i += nt) s_dzpre[i] = s_dz[i] * sc;
+            double gz = 0.0;
+            for (int i = tid; i < D; i += nt) gz += s_dz[i] * s_zpre[i];
+            gz = wubu_t_block_sum(gz, s_red);
+            dce += gz / (2.0 * sqrt(ce * c_l));
+            double t2 = 0.0;
+            for (int i = tid; i < D; i += nt) t2 += s_tang[i] * s_tang[i];
+            t2 = wubu_t_block_sum(t2, s_red);
+            double rr = sqrt(ce * t2);
+            double s_coeff, sp_over_r;
+            if (rr < 1e-5) {
+                double r2 = rr * rr;
+                s_coeff = 1.0 - r2 / 3.0 + 2.0 * r2 * r2 / 15.0;
+                sp_over_r = -2.0 / 3.0 + 8.0 * r2 / 15.0;
+            } else {
+                double th = tanh(rr);
+                s_coeff = th / rr;
+                double sp = (rr * (1.0 - th * th) - th) / (rr * rr);
+                sp_over_r = sp / rr;
+            }
+            double gdot = 0.0;
+            for (int i = tid; i < D; i += nt) gdot += s_dzpre[i] * s_tang[i];
+            gdot = wubu_t_block_sum(gdot, s_red);
+            double coeff = ce * sp_over_r * gdot;
+            for (int i = tid; i < D; i += nt)
+                s_dtang[i] = s_coeff * s_dzpre[i] + coeff * s_tang[i];
+            dce += wubu_cm_exp0_dc_dot_d(ce, s_tang, s_dzpre, D, s_red);
+        } else {
+            for (int i = tid; i < D; i += nt) s_dtang[i] = s_dz[i];
+        }
+        __syncthreads();
+
+        for (int p = tid; p < Fe; p += nt) {
+            double dh = 0.0;
+            for (int o = 0; o < D; o++) dh += s_dtang[o] * (double)wd_e[(size_t)o * Fe + p];
+            s_dhact[p] = dh;
+        }
+        for (int p = tid; p < Fe; p += nt) {
+            for (int o = 0; o < D; o++)
+                atomicAdd(&g_w_down[((size_t)e * D + o) * Fe + p],
+                          (float)(s_dtang[o] * s_hact[p]));
+        }
+        __syncthreads();
+        for (int p = tid; p < Fe; p += nt) {
+            double dv = wubu_cm_dsilu_d(s_a[p]);
+            s_da[p] = s_dhact[p] * s_b[p] * dv;
+            s_db[p] = s_dhact[p] * wubu_cm_silu_d(s_a[p]);
+        }
+        __syncthreads();
+        for (int p = tid; p < Fe; p += nt) {
+            for (int i = 0; i < D; i++) {
+                atomicAdd(&g_w_gate[((size_t)e * Fe + p) * D + i],
+                          (float)(s_da[p] * s_un[i]));
+                atomicAdd(&g_w_up[((size_t)e * Fe + p) * D + i],
+                          (float)(s_db[p] * s_un[i]));
+            }
+        }
+        for (int i = tid; i < D; i += nt) {
+            double s = 0.0;
+            for (int p = 0; p < Fe; p++)
+                s += s_da[p] * (double)wg_e[(size_t)p * D + i]
+                   + s_db[p] * (double)wu_e[(size_t)p * D + i];
+            s_dun[i] = s;
+        }
+        __syncthreads();
+        double dot = 0.0, u2 = 0.0;
+        for (int i = tid; i < D; i += nt) {
+            dot += s_dun[i] * s_un[i];
+            u2 += s_u[i] * s_u[i];
+        }
+        dot = wubu_t_block_sum(dot, s_red);
+        u2 = wubu_t_block_sum(u2, s_red);
+        dot /= (double)D;
+        double inv = 1.0 / sqrt(u2 / (double)D + eps);
+        for (int i = tid; i < D; i += nt)
+            s_du[i] = inv * (s_dun[i] - s_un[i] * dot);
+        __syncthreads();
+
+        if (!euclid) {
+            const double ys = sqrt(c_l / ce);
+            double y2 = 0.0;
+            for (int i = tid; i < D; i += nt) {
+                double yv = s_hp[i] * ys;
+                s_dye[i] = yv;
+                y2 += yv * yv;
+            }
+            y2 = wubu_t_block_sum(y2, s_red);
+            double rr = sqrt(ce * y2);
+            double rmax = 1.0 - 1e-12;
+            if (rr >= rmax) rr = rmax;
+            double s_coeff, sp_over_r;
+            if (rr < 1e-5) {
+                double r2 = rr * rr;
+                s_coeff = 1.0 + r2 / 3.0 + r2 * r2 / 5.0;
+                sp_over_r = 2.0 / 3.0 + 4.0 * r2 / 5.0;
+            } else {
+                double at = atanh(rr);
+                s_coeff = at / rr;
+                double sp = (rr / (1.0 - rr * rr) - at) / (rr * rr);
+                sp_over_r = sp / rr;
+            }
+            double udot = 0.0;
+            for (int i = tid; i < D; i += nt) udot += s_du[i] * s_dye[i];
+            udot = wubu_t_block_sum(udot, s_red);
+            double coeff = ce * sp_over_r * udot;
+            for (int i = tid; i < D; i += nt) {
+                s_dgy[i] = s_coeff * s_du[i] + coeff * s_dye[i];
+                s_dhp[i] += s_dgy[i] * ys;
+            }
+            double gp = 0.0;
+            for (int i = tid; i < D; i += nt) gp += s_dgy[i] * s_hp[i];
+            gp = wubu_t_block_sum(gp, s_red);
+            dce += gp * (-0.5 * sqrt(c_l) / (ce * sqrt(ce)));
+            dce += wubu_cm_log0_dc_dot_d(ce, s_dye, s_du, D, s_red);
+            if (tid == 0)
+                atomicAdd(&g_curv[e], (float)(dce * wubu_cm_sigmoid_d((double)curv_raw[e])));
+        } else {
+            for (int i = tid; i < D; i += nt)
+                d_x_mlp[(size_t)r * D + i] += (float)s_du[i];
+        }
+        __syncthreads();
+    }
+
+    const double hs = (double)c_hs[r];
+    if (hs != 1.0) {
+        double hp2 = 0.0, dotp = 0.0;
+        for (int i = tid; i < D; i += nt) {
+            hp2 += s_hp[i] * s_hp[i];
+            dotp += s_hp[i] * s_dhp[i];
+        }
+        hp2 = wubu_t_block_sum(hp2, s_red);
+        dotp = wubu_t_block_sum(dotp, s_red);
+        double coef = (hp2 > 1e-30) ? (dotp / hp2) : 0.0;
+        for (int i = tid; i < D; i += nt)
+            s_dhp[i] = hs * (s_dhp[i] - s_hp[i] * coef);
+    }
+    for (int i = tid; i < D; i += nt)
+        d_h[(size_t)r * D + i] = (float)s_dhp[i];
+}
+
 struct WuBuGpuTrainer {
     size_t T;              /* max sequence length the context can index */
     size_t Bcap;           /* max windows processed per batched step */
@@ -3940,6 +4662,15 @@ struct WuBuGpuTrainer {
     float *d_xr_in;    /* L * S * D  (pre-router residual) */
     float *d_xr_dr;    /* S * D      (balance-loss gradient wrt router input) */
     double *d_bal;     /* L * 6      (top-1 counts + probability sums per layer) */
+    /* mixture-of-curvature sparse experts */
+    int curv_moe_on;
+    int moe_E, moe_k, moe_Fe;
+    int moe_euclid;
+    double moe_temp, moe_balance;
+    size_t lo_moe_proto, lo_moe_curv;
+    float *d_moe_cache;   /* L * per-layer MiCE cache */
+    int *d_moe_sel;       /* L * S * k selected expert ids */
+    double *d_moe_loads;  /* L * E routed token counts */
 };
 
 /* Scratch layout for the ball-attention cache/backward path, one layer. */
@@ -4871,6 +5602,36 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         }
         if (cuda_launch_checked() != 0) return -1;
 
+        if (tr->curv_moe_on) {
+            const size_t moe_layer =
+                tr->S * (2u * D + 1u + 2u * (size_t)tr->moe_E
+                             + 2u * (size_t)tr->moe_k
+                             + 5u * (size_t)tr->moe_k * D
+                             + 3u * (size_t)tr->moe_k * (size_t)tr->moe_Fe);
+            float *cache_l = tr->d_moe_cache + l * moe_layer;
+            int *sel_l = tr->d_moe_sel + l * tr->S * (size_t)tr->moe_k;
+            double *loads_l = tr->d_moe_loads + l * (size_t)tr->moe_E;
+            if (cudaMemsetAsync(loads_l, 0,
+                                (size_t)tr->moe_E * sizeof(double)) != cudaSuccess)
+                return -1;
+            const size_t smem = (5u * D + (size_t)tr->moe_Fe
+                                 + 2u * (size_t)tr->moe_E
+                                 + 2u * (size_t)tr->moe_k + 32u) * sizeof(double);
+            const double floor_c = tr->c_min_base
+                                 * pow(tr->c_min_ratio, (double)l);
+            wubu_t_curv_moe_fwd_kernel<<<(unsigned int)rows,
+                                          WUBU_CURV_MOE_BLOCK,
+                                          smem>>>(
+                x1, xn2,
+                w_gate, w_up, w_down,
+                tr->d_params + base + tr->lo_moe_proto,
+                tr->d_params + base + tr->lo_moe_curv,
+                x_out, cache_l, sel_l, loads_l,
+                (int)rows, (int)D, tr->moe_E, tr->moe_k, tr->moe_Fe,
+                tr->curve[l], floor_c, ball_limit,
+                tr->moe_temp, tr->moe_euclid, 1e-6);
+            if (cuda_launch_checked() != 0) return -1;
+        } else {
         if (wubu_cuda_dev_gemm(xn2, w_gate, g, rows, F, D, false, true, D, D, F,
                                1.0f, 0.0f) != 0) return -1;
         if (wubu_cuda_dev_gemm(xn2, w_up, up, rows, F, D, false, true, D, D, F,
@@ -4907,6 +5668,7 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 tr->d_bal + l * 6u, rows, D, H, DH, tr->curv_topk,
                 tr->curv_max, tr->curv_lo);
             if (cuda_launch_checked() != 0) return -1;
+        }
         }
         if (tr->layer_transport && l + 1u < L) {
             float *pre = tr->d_tr_pre + l * RD;
@@ -5045,6 +5807,41 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             if (cuda_launch_checked() != 0) return -1;
         }
 
+        if (tr->curv_moe_on) {
+            const size_t moe_layer =
+                tr->S * (2u * D + 1u + 2u * (size_t)tr->moe_E
+                             + 2u * (size_t)tr->moe_k
+                             + 5u * (size_t)tr->moe_k * D
+                             + 3u * (size_t)tr->moe_k * (size_t)tr->moe_Fe);
+            float *cache_l = tr->d_moe_cache + l * moe_layer;
+            int *sel_l = tr->d_moe_sel + l * tr->S * (size_t)tr->moe_k;
+            double *loads_l = tr->d_moe_loads + l * (size_t)tr->moe_E;
+            const size_t smem = (17u * D + 6u * (size_t)tr->moe_Fe
+                                 + 2u * (size_t)tr->moe_E
+                                 + 3u * (size_t)tr->moe_k + 32u) * sizeof(double);
+            const double floor_c = tr->c_min_base
+                                 * pow(tr->c_min_ratio, (double)l);
+            wubu_t_curv_moe_bwd_kernel<<<(unsigned int)rows,
+                                          WUBU_CURV_MOE_BLOCK,
+                                          smem>>>(
+                xn2, w_gate, w_up, w_down,
+                tr->d_params + base + tr->lo_moe_proto,
+                tr->d_params + base + tr->lo_moe_curv,
+                cache_l, sel_l, loads_l,
+                tr->d_dx, tr->d_dt3, tr->d_dxn2,
+                tr->d_grad + base + tr->lo_w_gate,
+                tr->d_grad + base + tr->lo_w_up,
+                tr->d_grad + base + tr->lo_w_down,
+                tr->d_grad + base + tr->lo_moe_proto,
+                tr->d_grad + base + tr->lo_moe_curv,
+                (int)rows, (int)D, tr->moe_E, tr->moe_k, tr->moe_Fe,
+                tr->curve[l], floor_c, tr->moe_temp, tr->moe_euclid,
+                1e-6, tr->moe_balance);
+            if (cuda_launch_checked() != 0) return -1;
+            wubu_t_vec_add_kernel<<<WUBU_CUDA_GRID(RD, 256u), 256u>>>(
+                tr->d_dx, tr->d_dt3, RD);
+            if (cuda_launch_checked() != 0) return -1;
+        } else {
         /* FFN: dw_down = dx^T @ m ; dm = dx @ w_down */
         if (wubu_cuda_dev_gemm(tr->d_dx, mnode,
                                tr->d_grad + base + tr->lo_w_down,
@@ -5085,6 +5882,7 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                rows, D, F, false, false, F, D, D, 1.0f, 0.0f) != 0) return -1;
         if (wubu_cuda_dev_gemm(tr->d_df2, w_up, tr->d_dxn2,
                                rows, D, F, false, false, F, D, D, 1.0f, 1.0f) != 0) return -1;
+        }
 
         /* rmsnorm2 backward accumulates into dx (residual path) */
         if (tr->hyp_rmsnorm) {
@@ -5433,7 +6231,15 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
     } else if (cfg->doc_reset_byte != 0u) {
         why = "document reset unsupported by CUDA trainer";
     } else if (cfg->curv_moe_experts != 0u) {
-        why = "curv-moe sparse experts unsupported by CUDA trainer (host-only)";
+        if (cfg->curv_moe_experts < 2u ||
+            cfg->curv_moe_experts > (uint32_t)WUBU_CURV_MOE_MAX_E ||
+            cfg->curv_moe_topk > (uint32_t)WUBU_CURV_MOE_MAX_K ||
+            (cfg->curv_moe_topk != 0u &&
+             cfg->curv_moe_topk > cfg->curv_moe_experts) ||
+            (cfg->d_ff % cfg->curv_moe_experts) != 0u ||
+            cfg->curv_router != 0u) {
+            why = "invalid curv-moe configuration for CUDA trainer";
+        }
     } else if (cfg->loxorel != 0u || cfg->mp2s != 0u ||
                cfg->einstein_readout != 0u || cfg->lorentz_readout != 0u) {
         why = "loxorel / mp2s / einstein / lorentz readout unsupported by CUDA trainer";
@@ -5548,6 +6354,35 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
                     ? m->cfg.curv_router_curv_lo : 1e-3f;
         tr->curv_bal = (double)m->cfg.curv_router_bal;
         tr->lo_curv_router = m->lo_w_gate + (tr->F - 4u) * tr->D;
+    }
+    tr->curv_moe_on = 0;
+    tr->moe_E = 0;
+    tr->moe_k = 0;
+    tr->moe_Fe = 0;
+    tr->moe_euclid = 0;
+    tr->moe_temp = 1.0;
+    tr->moe_balance = 0.0;
+    tr->lo_moe_proto = SIZE_MAX;
+    tr->lo_moe_curv = SIZE_MAX;
+    tr->d_moe_cache = NULL;
+    tr->d_moe_sel = NULL;
+    tr->d_moe_loads = NULL;
+    if (m->cfg.curv_moe_experts != 0u) {
+        tr->curv_moe_on = 1;
+        tr->moe_E = (int)m->cfg.curv_moe_experts;
+        tr->moe_k = (int)(m->cfg.curv_moe_topk ? m->cfg.curv_moe_topk : 1u);
+        tr->moe_Fe = (int)(tr->F / (size_t)tr->moe_E);
+        tr->moe_euclid = (m->cfg.curv_moe_euclid != 0u) ? 1 : 0;
+        tr->moe_temp = (m->cfg.curv_moe_temp > 0.0f) ? (double)m->cfg.curv_moe_temp : 1.0;
+        tr->moe_balance = (m->cfg.curv_moe_balance > 0.0f)
+                        ? (double)m->cfg.curv_moe_balance : 0.0;
+        tr->lo_moe_proto = m->lo_moe_proto;
+        tr->lo_moe_curv = m->lo_moe_curv;
+        if (tr->lo_moe_proto == SIZE_MAX || tr->lo_moe_curv == SIZE_MAX) {
+            free(tr);
+            if (out_rc) *out_rc = -3;
+            return NULL;
+        }
     }
     tr->c_min_base = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     tr->c_min_ratio = (m->cfg.c_min_ratio > 0.0f) ? (double)m->cfg.c_min_ratio : 1.6180339887498949;
@@ -5816,6 +6651,27 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
             goto fail;
         allocs[n_alloc++] = tr->d_bal;
         tr->device_bytes += L * 6u * sizeof(double);
+    }
+    if (tr->curv_moe_on) {
+        size_t moe_layer = (size_t)S * (2u * D + 1u + 2u * (size_t)tr->moe_E
+                            + 2u * (size_t)tr->moe_k
+                            + 5u * (size_t)tr->moe_k * D
+                            + 3u * (size_t)tr->moe_k * (size_t)tr->moe_Fe);
+        size_t moe_floats = tr->L * moe_layer;
+        if (cudaMalloc((void **)&tr->d_moe_cache,
+                       moe_floats * sizeof(float)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_moe_cache;
+        if (cudaMalloc((void **)&tr->d_moe_sel,
+                       tr->L * S * (size_t)tr->moe_k * sizeof(int)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_moe_sel;
+        if (cudaMalloc((void **)&tr->d_moe_loads,
+                       tr->L * (size_t)tr->moe_E * sizeof(double)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_moe_loads;
+        tr->device_bytes += moe_floats * sizeof(float)
+                          + tr->L * S * (size_t)tr->moe_k * sizeof(int)
+                          + tr->L * (size_t)tr->moe_E * sizeof(double);
     }
     if (tr->opt_type == (uint32_t)WUBU_OPT_MUON) {
         if (cudaMalloc((void **)&tr->d_muon,
