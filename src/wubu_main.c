@@ -239,6 +239,8 @@ typedef struct {
     uint32_t       ssm_mask;
     bool           has_ssm_curvature;
     double         ssm_curvature;
+    bool           has_nested_balls;
+    uint32_t       nested_balls;
     bool           has_muon_curv;
     double         muon_curv;
     bool           has_mp2s;
@@ -355,6 +357,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_rope_scale)       cfg->ctx_scale      = (float)o->rope_scale;
     if (o->has_ssm_mask)         cfg->ssm_mask       = o->ssm_mask;
     if (o->has_ssm_curvature)    cfg->ssm_curvature  = (float)o->ssm_curvature;
+    if (o->has_nested_balls)     cfg->nested_balls   = o->nested_balls;
     if (o->has_muon_curv)        cfg->muon_curv      = (float)o->muon_curv;
     if (o->has_mp2s)             cfg->mp2s           = o->mp2s ? 1u : 0u;
     if (o->has_mp2s_crms)        cfg->mp2s_crms      = (float)o->mp2s_crms;
@@ -6465,6 +6468,11 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--ssm-curvature") == 0 && i + 1 < argc) {
             pretrain_ov.ssm_curvature = atof(argv[++i]);
             pretrain_ov.has_ssm_curvature = true;
+        }
+        else if (strcmp(argv[i], "--nested-balls") == 0 && i + 1 < argc) {
+            pretrain_ov.nested_balls = (uint32_t)strtoul(argv[++i], NULL, 10);
+            pretrain_ov.has_nested_balls = true;
+            if (pretrain_ov.nested_balls == 0u) pretrain_ov.nested_balls = 1u;
         }
         else if (strcmp(argv[i], "--muon-lr") == 0 && i + 1 < argc) {
             pretrain_ov.muon_lr = atof(argv[++i]);
