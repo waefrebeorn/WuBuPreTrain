@@ -381,6 +381,10 @@ def main(argv: list[str]) -> int:
             }
         }
     result["artifacts"] = artifacts
+    # Hoist scorecard artifact fields to top level (config/usable_targets.json
+    # looks up ``output.generation_256k.*`` at the top of the measurement file).
+    for key, value in artifacts.items():
+        result[key] = value
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
