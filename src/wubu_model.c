@@ -13,6 +13,7 @@
 #include "wubu_ball_ssm.h"
 #include "wubu_riemann_opt.h"
 #include "wubu_geo_audit.h"
+#include "wubu_block_probe.h"
 #include "wubu_mp2s.h"
 #include "wubu_kvfs.h"
 #include "wubu_loxorel.h"
@@ -102,6 +103,68 @@ size_t wubu_probe_ffn_capture_rows(uint32_t layer)
 {
     if (layer >= WUBU_MODEL_MAX_LAYERS) return 0u;
     return g_ffn_capture_rows[layer];
+}
+
+/* Live transformer-block probe capture (G5).  Read-only: the forward path
+ * only copies already-computed states when the capture pointers are set. */
+static float   *g_bp_in_buf = NULL;
+static float   *g_bp_attn_buf = NULL;
+static float   *g_bp_ffn_buf = NULL;
+static float   *g_bp_out_buf = NULL;
+static size_t   g_bp_seq_len = 0u;
+static size_t   g_bp_dim = 0u;
+static uint32_t g_bp_max_layers = 0u;
+static uint32_t g_bp_captured = 0u;
+static uint8_t  g_bp_layer_seen[WUBU_MODEL_MAX_LAYERS];
+static float    g_bp_res_alpha = 1.0f;
+
+void wubu_block_probe_begin_capture(float *in_buf, float *attn_buf,
+                                    float *ffn_buf, float *out_buf,
+                                    size_t seq_len, size_t dim,
+                                    uint32_t max_layers)
+{
+    g_bp_in_buf = in_buf;
+    g_bp_attn_buf = attn_buf;
+    g_bp_ffn_buf = ffn_buf;
+    g_bp_out_buf = out_buf;
+    g_bp_seq_len = seq_len;
+    g_bp_dim = dim;
+    g_bp_max_layers = (max_layers > WUBU_MODEL_MAX_LAYERS)
+                          ? WUBU_MODEL_MAX_LAYERS : max_layers;
+    g_bp_captured = 0u;
+    memset(g_bp_layer_seen, 0, sizeof(g_bp_layer_seen));
+}
+
+void wubu_block_probe_end_capture(void)
+{
+    g_bp_in_buf = NULL;
+    g_bp_attn_buf = NULL;
+    g_bp_ffn_buf = NULL;
+    g_bp_out_buf = NULL;
+    g_bp_seq_len = 0u;
+    g_bp_dim = 0u;
+    g_bp_max_layers = 0u;
+}
+
+uint32_t wubu_block_probe_captured_layers(void) { return g_bp_captured; }
+
+void wubu_block_probe_set_res_alpha(float alpha)
+{
+    g_bp_res_alpha = alpha;
+}
+
+static inline void wubu_bp_store(float *dst, uint32_t layer,
+                                 const float *src, size_t rows, size_t dim)
+{
+    if (!dst || layer >= g_bp_max_layers || rows > g_bp_seq_len || dim != g_bp_dim)
+        return;
+    memcpy(dst + (size_t)layer * g_bp_seq_len * g_bp_dim,
+           src, rows * dim * sizeof(float));
+}
+
+static inline bool wubu_bp_active(void)
+{
+    return (g_bp_in_buf || g_bp_attn_buf || g_bp_ffn_buf || g_bp_out_buf);
 }
 
 /* Model matmul hot path wired to the packed register-blocked SIMD GEMM. */
@@ -2671,6 +2734,12 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.geo_audit = 0u;
     c.geo_audit_every = 100u;
     c.geo_audit_tol = 1e-4f;
+    c.block_probe = 0u;
+    c.block_probe_steps = 1000u;
+    c.block_probe_dist_min = 0.10f;
+    c.block_probe_tol = 1e-5f;
+    c.block_probe_seq_len = 8u;
+    c.block_probe_seed = 0x9E3779B97F4A7C15ULL;
     c.shell_topk = 0u;
     c.curv_router = 2u;
     c.curv_router_bal = 0.01f;
@@ -3747,6 +3816,28 @@ int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step)
     WuBuGeoAuditResult res;
     int rc = wubu_geo_audit_run(&ac, &res);
     if (wubu_geo_audit_write_json(stderr, step, &ac, &res) != 0) return -1;
+    return (rc == 0) ? 0 : 1;
+}
+
+/* Live transformer-block invariant probe hook (G5).  Runs the real block
+ * forward on a deterministic seeded tensor when cfg.block_probe is set.
+ * Read-only: never touches parameters, optimizer state or RNG. */
+int wubu_model_block_probe_hook(WuBuModel *m, uint64_t step)
+{
+    if (!m || !m->cfg.block_probe) return 0;
+    WuBuBlockProbeCfg pc;
+    wubu_block_probe_cfg_default(&pc);
+    pc.enabled = 1;
+    pc.every_steps = m->cfg.block_probe_steps;
+    if (m->cfg.block_probe_seq_len > 0u) pc.seq_len = m->cfg.block_probe_seq_len;
+    if (m->cfg.block_probe_seed != 0u) pc.seed = m->cfg.block_probe_seed;
+    if (m->cfg.block_probe_dist_min > 0.0f)
+        pc.dist_ratio_min = (double)m->cfg.block_probe_dist_min;
+    if (m->cfg.block_probe_tol > 0.0f)
+        pc.cpu_gpu_tol = (double)m->cfg.block_probe_tol;
+    WuBuBlockProbeReport rep;
+    int rc = wubu_block_probe_run(m, &pc, &rep);
+    if (wubu_block_probe_write_json(stderr, step, &pc, &rep) != 0) return -1;
     return (rc == 0) ? 0 : 1;
 }
 
@@ -6860,6 +6951,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             rmsnorm_unit_fwd(z, xl, rr, TB, D);
         }
 
+        const bool bp_cap_this = (wubu_bp_active() && !is_det && !slot_detached[s] &&
+                                  l < (size_t)g_bp_max_layers &&
+                                  !g_bp_layer_seen[l]);
+        if (bp_cap_this) {
+            g_bp_layer_seen[l] = 1u;
+            wubu_bp_store(g_bp_in_buf, (uint32_t)l, xl, TB, D);
+            if ((uint32_t)l + 1u > g_bp_captured) g_bp_captured = (uint32_t)l + 1u;
+        }
+
         if (m->cfg.hyp_rmsnorm != 0u)
             hyp_rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, c, wubu_ball_norm_limit(&m->cfg));
         else
@@ -7138,14 +7238,14 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             memcpy(sout, x1_l, TDb * sizeof(float));
             for (size_t t = 0; t < TB; t++) {
                 for (size_t j = 0; j < D; j++) {
-                    x1_l[t * D + j] = xl[t * D + j] + rssm[j] * sout[t * D + j];
+                    x1_l[t * D + j] = xl[t * D + j] + g_bp_res_alpha * rssm[j] * sout[t * D + j];
                 }
             }
         } else {
-            for (size_t i = 0; i < TDb; i++) x1_l[i] += xl[i];
+            for (size_t i = 0; i < TDb; i++) x1_l[i] = xl[i] + g_bp_res_alpha * x1_l[i];
         }
         if (delta_on) {
-            for (size_t i = 0; i < TDb; i++) x1_l[i] += d_tmp_out[i];
+            for (size_t i = 0; i < TDb; i++) x1_l[i] += g_bp_res_alpha * d_tmp_out[i];
         }
 
         if (!layer_ssm && attn_on && m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
@@ -7194,7 +7294,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 attn_caches[sscr] = ac;
             }
             free(xn_a); free(rrms_a); free(xdp); free(odp); free(wpk);
-            for (size_t i = 0; i < TDb; i++) x1_l[i] += dt1_bk[i];
+            for (size_t i = 0; i < TDb; i++) x1_l[i] += g_bp_res_alpha * dt1_bk[i];
         } else if (!layer_ssm && attn_on) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
@@ -7229,7 +7329,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (abn2 > max_bn2) max_bn2 = abn2;
             if (attn_caches && !is_det) attn_caches[sscr] = ac;
-            for (size_t i = 0; i < TDb; i++) x1_l[i] += dt1_bk[i];
+            for (size_t i = 0; i < TDb; i++) x1_l[i] += g_bp_res_alpha * dt1_bk[i];
         }
 
         if (layer_ssm && ssm_hyb_all) {
@@ -7268,13 +7368,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     float *so = ssm_hyb_all + sscr * TDb;
                     for (size_t i = 0; i < TDb; i++) {
                         so[i] = (float)syd[i];
-                        x1_l[i] += so[i];
+                        x1_l[i] += g_bp_res_alpha * so[i];
                     }
                 }
             }
             if (ssm_ok) wubu_ball_ssm_state_free(&sst);
             free(spb); free(sxd); free(syd);
         }
+
+        if (bp_cap_this) wubu_bp_store(g_bp_attn_buf, (uint32_t)l, x1_l, TB, D);
 
         if (m->cfg.hyp_rmsnorm != 0u)
             hyp_rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D, c,
@@ -7297,7 +7399,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             if (wubu_curv_moe_layer_setup(m, p, l, lp, &moe_cfg, &moe_par, c) == 0 &&
                 wubu_curv_moe_forward(&moe_cfg, &moe_par, x1_l, xn2_l, TB,
                                       x_next, &moe_cache) == 0) {
-                for (size_t i = 0; i < TDb; i++) x_next[i] += x1_l[i];
+                for (size_t i = 0; i < TDb; i++) x_next[i] = x1_l[i] + g_bp_res_alpha * x_next[i];
                 if (moe_cache && g_curv_moe_loads_out &&
                     g_curv_moe_loads_e == moe_cfg.n_experts && p < (size_t)WUBU_MODEL_MAX_LAYERS) {
                     uint64_t ltmp[256];
@@ -7350,13 +7452,14 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             memcpy(fout, x_next, TDb * sizeof(float));
             for (size_t t = 0; t < TB; t++) {
                 for (size_t j = 0; j < D; j++) {
-                    x_next[t * D + j] = x1_l[t * D + j] + rffn[j] * fout[t * D + j];
+                    x_next[t * D + j] = x1_l[t * D + j] + g_bp_res_alpha * rffn[j] * fout[t * D + j];
                 }
             }
         } else {
-            for (size_t i = 0; i < TDb; i++) x_next[i] += x1_l[i];
+            for (size_t i = 0; i < TDb; i++) x_next[i] = x1_l[i] + g_bp_res_alpha * x_next[i];
         }
         }
+        if (bp_cap_this) wubu_bp_store(g_bp_ffn_buf, (uint32_t)l, x_next, TB, D);
         if (curv_r_off != SIZE_MAX) {
             WuBuCurvRouterCfg rcfg;
             rcfg.topk = m->cfg.curv_router;
@@ -7417,6 +7520,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 huginn_need_seed = true;
             }
         }
+        if (bp_cap_this) wubu_bp_store(g_bp_out_buf, (uint32_t)l, x_next, TB, D);
         if (transport_on && s + 1u < S_total) {
             const double c_next = wubu_layer_slot_curvature(
                 m, (size_t)phys_layer[s + 1u], slot_cycle[s + 1u], slot_is_core[s + 1u]);
@@ -9580,6 +9684,19 @@ int wubu_probe_geometric_bn2(const WuBuModel *m,
     return isfinite(loss) ? 0 : -2;
 }
 
+/* Probe-only live block forward: identical seq_forward_backward_impl code path
+ * with gradients disabled and no RNG draws.  Used by wubu_block_probe.c. */
+double wubu_model_block_probe_forward(const WuBuModel *m,
+                                      const uint8_t *tokens, size_t seq_len)
+{
+    if (!m || !tokens || seq_len == 0u) return -1.0;
+    const uint32_t K = effective_loops(&m->cfg);
+    return seq_forward_backward_impl(m, tokens, seq_len, K,
+                                     NULL, 0.0, NULL, NULL,
+                                     NULL, NULL, false, false, 0.0, false,
+                                     NULL, NULL, NULL, NULL, 1.0f);
+}
+
 int wubu_seq_logits(const WuBuModel *m,
                          const uint8_t *tokens,
                          size_t seq_len,
@@ -11722,7 +11839,10 @@ int wubu_train(WuBuModel *m,
     }
 
     bool geo_audit_failed = false;
-    for (int s = 0; s < tcfg->steps; s++) {
+    bool block_probe_failed = false;
+    if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
+        block_probe_failed = true;
+    for (int s = 0; s < tcfg->steps && !block_probe_failed; s++) {
         if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
@@ -11957,6 +12077,13 @@ int wubu_train(WuBuModel *m,
                 break;
             }
         }
+        if (m->cfg.block_probe && m->cfg.block_probe_steps > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.block_probe_steps) == 0u) {
+            if (wubu_model_block_probe_hook(m, m->step) != 0) {
+                block_probe_failed = true;
+                break;
+            }
+        }
 
         bool is_eval = (tcfg->eval_every > 0) &&
                        (((s + 1) % tcfg->eval_every == 0) || (s == 0) || (s + 1 == tcfg->steps));
@@ -12066,7 +12193,7 @@ int wubu_train(WuBuModel *m,
         }
     }
     /* W2500-1771: Perform final save BEFORE tearing down WuBuComputeHive */
-    if (!geo_audit_failed && tcfg->save_path) {
+    if (!geo_audit_failed && !block_probe_failed && tcfg->save_path) {
         if (tcfg->dual_slot_save) wubu_save_dual_slot(m, tcfg->save_path, tcfg->save_opt_state);
         else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
     }
@@ -12132,7 +12259,7 @@ int wubu_train(WuBuModel *m,
     free(accum_grad);
     wubu_compute_hive_destroy(&hive);
     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-    return geo_audit_failed ? -4 : 0;
+    return (geo_audit_failed || block_probe_failed) ? -4 : 0;
 }
 
 /* ---------------- Zero-Download Bounded-RAM Streaming Pretraining ---------------- */
@@ -12361,7 +12488,10 @@ int wubu_train_stream(WuBuModel *m,
     }
 
     bool geo_audit_failed = false;
-    for (int s = 0; s < tcfg->steps; s++) {
+    bool block_probe_failed = false;
+    if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
+        block_probe_failed = true;
+    for (int s = 0; s < tcfg->steps && !block_probe_failed; s++) {
         if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
@@ -12569,6 +12699,13 @@ int wubu_train_stream(WuBuModel *m,
                 break;
             }
         }
+        if (m->cfg.block_probe && m->cfg.block_probe_steps > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.block_probe_steps) == 0u) {
+            if (wubu_model_block_probe_hook(m, m->step) != 0) {
+                block_probe_failed = true;
+                break;
+            }
+        }
 
         bool is_eval = (tcfg->eval_every > 0) &&
                        (((s + 1) % tcfg->eval_every == 0) || (s == 0) || (s + 1 == tcfg->steps));
@@ -12654,7 +12791,8 @@ int wubu_train_stream(WuBuModel *m,
     }
 
     /* W2500-1771: Time-budget/signal exit runs final eval + save BEFORE freeing hive */
-    if (!geo_audit_failed && val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
+    if (!geo_audit_failed && !block_probe_failed &&
+        val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
         WuBuEvalStats ev;
         if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, tcfg->eval_stride, &ev) == 0) {
             final_val_loss = ev.loss;
@@ -12714,7 +12852,7 @@ int wubu_train_stream(WuBuModel *m,
     wubu_compute_hive_destroy(&hive);
     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
     free(ring);
-    return geo_audit_failed ? -4 : 0;
+    return (geo_audit_failed || block_probe_failed) ? -4 : 0;
 }
 
 /* ---------------- Live Online Adaptation (--live) ---------------- */

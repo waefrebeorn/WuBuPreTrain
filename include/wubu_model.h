@@ -164,6 +164,12 @@ typedef struct WuBuConfig {
     uint32_t geo_audit;             /* 1 = run the WuBuMath geometry invariant audit every N steps */
     uint32_t geo_audit_every;       /* steps between geometry audits (0 = every step, default 100) */
     float    geo_audit_tol;         /* relative-error tolerance for the geometry audit (default 1e-4) */
+    uint32_t block_probe;           /* 1 = live transformer-block invariant probe (default on) */
+    uint32_t block_probe_steps;     /* >0: steps between block probes (0 = start only, default 1000) */
+    float    block_probe_dist_min;  /* anti-oversmoothing mean pairwise distance ratio floor (0.10) */
+    float    block_probe_tol;       /* CPU/GPU max-abs parity tolerance (<= 1e-5) */
+    uint32_t block_probe_seq_len;   /* deterministic probe sequence length (default 8) */
+    uint64_t block_probe_seed;      /* deterministic probe token generator seed */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
     uint32_t curv_router;           /* 0 off, 1 top-1, 2 top-2 hyperbolic/Euclidean/spherical token routing */
     float    curv_router_bal;       /* curvature-router balancing loss coefficient (Switch form) */
@@ -888,6 +894,11 @@ int wubu_train(WuBuModel *m,
  * 1 on audit failure, -1 on invalid state. Never mutates model parameters. */
 int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step);
 
+/* Live transformer-block invariant probe hook: runs the real block forward on
+ * a deterministic seeded tensor when cfg.block_probe is set. Returns 0 on
+ * pass, 1 on violation, -1 on invalid state. Read-only. */
+int wubu_model_block_probe_hook(WuBuModel *m, uint64_t step);
+
 /* Zero-download bounded-RAM streaming pretraining from stdin/pipe (Parquet -> UTF-8) */
 int wubu_train_stream(WuBuModel *m,
                            FILE *stream_in,
@@ -1261,6 +1272,27 @@ int wubu_load_strict_config(WuBuModel *m, const char *path, const WuBuConfig *ex
 void   wubu_probe_begin_ffn_capture(float *buf, size_t cap_rows, size_t dim, uint32_t n_layers);
 void   wubu_probe_end_ffn_capture(void);
 size_t wubu_probe_ffn_capture_rows(uint32_t layer);
+
+/* Live transformer-block probe support (G5): capture the real block forward
+ * states into caller-owned buffers [max_layers x seq_len x dim].  Each buffer
+ * may be NULL to skip that slot.  Capture is read-only and never alters the
+ * forward computation; when inactive only a single NULL check runs. */
+void   wubu_block_probe_begin_capture(float *in_buf, float *attn_buf,
+                                      float *ffn_buf, float *out_buf,
+                                      size_t seq_len, size_t dim,
+                                      uint32_t max_layers);
+void   wubu_block_probe_end_capture(void);
+uint32_t wubu_block_probe_captured_layers(void);
+
+/* Probe-only residual branch scale (default 1.0f = exact live training math).
+ * Setting it to 0 exercises the live residual combine with alpha = 0.  It is
+ * only touched by the probe between forward calls. */
+void   wubu_block_probe_set_res_alpha(float alpha);
+
+/* Run the real WuBuPreTrain block forward (seq_forward_backward_impl) without
+ * gradients or RNG consumption; returns the loss or -1.0 on invalid input. */
+double wubu_model_block_probe_forward(const WuBuModel *m,
+                                      const uint8_t *tokens, size_t seq_len);
 
 /* Wave 6B tiny-SLM pretraining helpers (W2500-0286, 0287, 0291, 0406) */
 void   wubu_embedding_norm_stats(const float *emb, size_t vocab, size_t dim,

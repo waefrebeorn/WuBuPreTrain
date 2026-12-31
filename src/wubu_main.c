@@ -3136,6 +3136,8 @@ static void print_usage(const char *prog)
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--curriculum]\n"
            "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
+           "             [--block-probe] [--block-probe-steps N] [--block-probe-dist-min F]\n"
+           "             [--block-probe-tol F] [--block-probe-seq-len N] [--block-probe-seed N]\n"
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
            "             [--nemo-no-holo] [--nemo-adam-baseline] [--nemo-manifest <run.json>]\n"
@@ -5598,6 +5600,17 @@ int main(int argc, char **argv)
     bool   has_geo_audit_every = false;
     bool   has_geo_audit_tol  = false;
     double geo_audit_tol      = 0.0;
+    bool   block_probe        = false;
+    bool   has_block_probe_steps = false;
+    uint32_t block_probe_steps = 0u;
+    bool   has_block_probe_dist = false;
+    double block_probe_dist   = 0.0;
+    bool   has_block_probe_tol = false;
+    double block_probe_tol    = 0.0;
+    bool   has_block_probe_seq = false;
+    uint32_t block_probe_seq  = 0u;
+    bool   has_block_probe_seed = false;
+    unsigned long long block_probe_seed = 0ULL;
     bool   muon_gram_ns       = false;
     uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
     uint32_t w4_curv_router = 0u;
@@ -7070,6 +7083,39 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
         else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
         else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
+        else if (strcmp(argv[i], "--block-probe") == 0)            block_probe = true;
+        else if (strcmp(argv[i], "--block-probe-steps") == 0 && i + 1 < argc) {
+            long bp = atol(argv[++i]);
+            if (bp < 0) { fprintf(stderr, "ERROR: --block-probe-steps must be >= 0\n"); return 2; }
+            block_probe_steps = (uint32_t)bp;
+            has_block_probe_steps = true;
+        }
+        else if (strcmp(argv[i], "--block-probe-dist-min") == 0 && i + 1 < argc) {
+            block_probe_dist = atof(argv[++i]);
+            if (!(block_probe_dist > 0.0) || !isfinite(block_probe_dist)) {
+                fprintf(stderr, "ERROR: --block-probe-dist-min must be finite and > 0\n");
+                return 2;
+            }
+            has_block_probe_dist = true;
+        }
+        else if (strcmp(argv[i], "--block-probe-tol") == 0 && i + 1 < argc) {
+            block_probe_tol = atof(argv[++i]);
+            if (!(block_probe_tol > 0.0) || !isfinite(block_probe_tol)) {
+                fprintf(stderr, "ERROR: --block-probe-tol must be finite and > 0\n");
+                return 2;
+            }
+            has_block_probe_tol = true;
+        }
+        else if (strcmp(argv[i], "--block-probe-seq-len") == 0 && i + 1 < argc) {
+            long bs = atol(argv[++i]);
+            if (bs < 2) { fprintf(stderr, "ERROR: --block-probe-seq-len must be >= 2\n"); return 2; }
+            block_probe_seq = (uint32_t)bs;
+            has_block_probe_seq = true;
+        }
+        else if (strcmp(argv[i], "--block-probe-seed") == 0 && i + 1 < argc) {
+            block_probe_seed = strtoull(argv[++i], NULL, 0);
+            has_block_probe_seed = true;
+        }
         else if (strcmp(argv[i], "--geo-audit-every") == 0 && i + 1 < argc) {
             long ge = atol(argv[++i]);
             if (ge < 0 || ge > (long)UINT32_MAX) {
@@ -8466,6 +8512,12 @@ int main(int argc, char **argv)
             if (max_ctx_cli > 0u) m.cfg.max_ctx = max_ctx_cli;
             if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
             if (mup_base_width) m.cfg.mup_base_width = mup_base_width;
+            if (block_probe)             m.cfg.block_probe          = 1u;
+            if (has_block_probe_steps)   m.cfg.block_probe_steps    = block_probe_steps;
+            if (has_block_probe_dist)    m.cfg.block_probe_dist_min = (float)block_probe_dist;
+            if (has_block_probe_tol)     m.cfg.block_probe_tol      = (float)block_probe_tol;
+            if (has_block_probe_seq)     m.cfg.block_probe_seq_len  = block_probe_seq;
+            if (has_block_probe_seed)    m.cfg.block_probe_seed     = (uint64_t)block_probe_seed;
             printf("[WuBu] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",
                    resume_path, (unsigned long long)m.step, (unsigned long long)m.tokens_seen, m.best_val_bpc);
         } else {
@@ -8530,6 +8582,12 @@ int main(int argc, char **argv)
             if (geo_audit)               cfg.geo_audit            = 1u;
             if (has_geo_audit_every)     cfg.geo_audit_every      = geo_audit_every;
             if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;
+            if (block_probe)             cfg.block_probe          = 1u;
+            if (has_block_probe_steps)   cfg.block_probe_steps    = block_probe_steps;
+            if (has_block_probe_dist)    cfg.block_probe_dist_min = (float)block_probe_dist;
+            if (has_block_probe_tol)     cfg.block_probe_tol      = (float)block_probe_tol;
+            if (has_block_probe_seq)     cfg.block_probe_seq_len  = block_probe_seq;
+            if (has_block_probe_seed)    cfg.block_probe_seed     = (uint64_t)block_probe_seed;
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
             if (w4_curv_router)          cfg.curv_router          = w4_curv_router;
             if (has_w4_curv_bal)         cfg.curv_router_bal      = w4_curv_router_bal;
