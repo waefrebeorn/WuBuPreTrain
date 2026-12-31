@@ -216,3 +216,5 @@
 - 2026-12-31: folded into main: swarm-l208-ckpt-compat-fix.
 
 - 2026-12-31: folded into main: swarm-l197-math-deep-signal-fix.
+
+- 2026-12-31: folded into main: swarm-l185-math-deep-theory, swarm-l118-hermes-ckpt-exchange.
