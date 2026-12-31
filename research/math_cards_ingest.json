@@ -1,0 +1,69 @@
+[
+  {
+    "id": "INGEST-arrow-ipc",
+    "kind": "ingest_adapter",
+    "status": "todo",
+    "input": "arrow IPC / feather files",
+    "source_kind": "file",
+    "detected_format": "arrow",
+    "sniff": "",
+    "detail": "Schema-classified Parquet streaming exists; Arrow IPC needs its own payload decoder.",
+    "ask": "Add a streaming Arrow IPC adapter that emits typed records {modality, bytes, metadata, provenance}"
+  },
+  {
+    "id": "INGEST-webdataset-tar",
+    "kind": "ingest_adapter",
+    "status": "todo",
+    "input": "WebDataset tar shards (tar/tar.gz)",
+    "source_kind": "file",
+    "detected_format": "tar",
+    "sniff": "",
+    "detail": "Map sample keys (.txt/.json/.png/.jpg/.flac/.mp4) to the same modality adapters with row pairing.",
+    "ask": "Add a WebDataset tar-shard streaming adapter with per-sample pairing and resumable offsets"
+  },
+  {
+    "id": "INGEST-warc-wet",
+    "kind": "ingest_adapter",
+    "status": "todo",
+    "input": "Common Crawl WARC/WET",
+    "source_kind": "url",
+    "detected_format": "warc",
+    "sniff": "",
+    "detail": "Need record framing (WARC/1.0 headers) plus raw-HTML boilerplate removal.",
+    "ask": "Add a WARC/WET streaming adapter with gzip multistream support and provenance"
+  },
+  {
+    "id": "INGEST-pdf-latex",
+    "kind": "ingest_adapter",
+    "status": "todo",
+    "input": "PDF text (poppler) and arXiv LaTeX",
+    "source_kind": "url",
+    "detected_format": "pdf",
+    "sniff": "",
+    "detail": "Thin shim is allowed where a C decoder is unreasonable (poppler/tex).",
+    "ask": "Add a bounded-memory PDF/LaTeX streaming shim emitting text records with provenance"
+  },
+  {
+    "id": "INGEST-audio-video-decode",
+    "kind": "ingest_adapter",
+    "status": "in_progress",
+    "input": "audio (WAV/FLAC/MP3/Opus) and video (frame sampling + audio track)",
+    "source_kind": "parquet",
+    "detected_format": "mp4",
+    "sniff": "",
+    "detail": "Parquet media columns already stream real image/audio/video bytes with codec sniffing; "
+              "frame sampling and audio-track extraction are next.",
+    "ask": "Add ffmpeg-free video frame sampling and audio-track extraction on the video adapter"
+  },
+  {
+    "id": "INGEST-git-wikipedia",
+    "kind": "ingest_adapter",
+    "status": "todo",
+    "input": "git repositories/code archives with file-level language tags; Wikipedia/Wikidata bz2 multistream dumps",
+    "source_kind": "url",
+    "detected_format": "bz2",
+    "sniff": "",
+    "detail": "Resumable multistream bz2 and git archive enumeration with language tags.",
+    "ask": "Add git-archive and Wikimedia multistream dump adapters with resumable offsets"
+  }
+]
