@@ -195,6 +195,7 @@ typedef struct WuBuConfig {
     /* Hybrid Ball-SSM / Ball-Attention layer selection (0 = disabled) */
     uint32_t ssm_mask;      /* bit l = 1 selects linear-time Ball-SSM layer l */
     float    ssm_curvature; /* 0 => reuse the layer's Poincare curvature */
+    uint32_t nested_balls;  /* K nested Poincare SSM balls (1 = single ball) */
     float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
     uint32_t fastpath;      /* 0 = scalar baseline hot path, 1 = fused fastpath dispatch */
     float    curv_init_frac; /* curvature init as a fraction of the bounded upper limit (0 = legacy 2*floor) */
@@ -374,6 +375,9 @@ typedef struct WuBuModel {
     size_t         lo_ssm_gate_b;
     size_t         lo_ssm_in_w;
     size_t         lo_ssm_in_b;
+    /* Nested multi-ball SSM per-layer offsets (SIZE_MAX when nested_balls == 1) */
+    size_t         lo_ssm_nested_curv;
+    size_t         lo_ssm_nested_gate;
     bool           borrowed_params;      /* W2500-2065: true when params points to externally owned/mapped buffer */
     /* Mother-seed provenance (Plato's Key absorption of external teacher tensors) */
     char           mother_seed_repo[192];
