@@ -1995,6 +1995,59 @@ static inline double wubu_loop_curv_scale(const WuBuConfig *cfg, int loop_k)
     return s;
 }
 
+/* Effective Poincare curvature for one scheduled slot (mirrors the live forward). */
+static double wubu_layer_slot_curvature(const WuBuModel *m, size_t logical_layer,
+                                        uint32_t loop_k, int is_core)
+{
+    const size_t p = wubu_phys_layer(&m->cfg, logical_layer);
+    const double alpha = wubu_alpha_eff_layer(m, p);
+    const double ls = is_core ? wubu_loop_curv_scale(&m->cfg, (int)loop_k) : 1.0;
+    return wubu_bounded_curvature(&m->cfg,
+        curvature_from_alpha_layer(&m->cfg, alpha, (uint32_t)logical_layer) * ls,
+        (uint32_t)logical_layer);
+}
+
+/* Float-row wrappers for the inter-layer curvature transport (config flag
+ * layer_transport).  Small rows stay on the stack; wider rows heap-allocate. */
+static int wubu_transport_row_f32_fwd(double c_from, double c_to,
+                                      const float *x, float *y,
+                                      double max_bn2, size_t d)
+{
+    double stack_x[256] = {0}, stack_y[256] = {0};
+    double *xd = stack_x, *yd = stack_y;
+    if (d > 256u) {
+        xd = (double *)malloc(2u * d * sizeof(double));
+        if (!xd) return -2;
+        yd = xd + d;
+    }
+    for (size_t i = 0u; i < d; i++) xd[i] = (double)x[i];
+    int rc = wubu_curvature_transport_fwd(c_from, c_to, xd, yd, max_bn2, d);
+    for (size_t i = 0u; i < d; i++) y[i] = (float)yd[i];
+    if (xd != stack_x) free(xd);
+    return rc;
+}
+
+static int wubu_transport_row_f32_bwd(double c_from, double c_to,
+                                      const float *x, const float *dy, float *dx,
+                                      double *dc_from, double *dc_to,
+                                      double max_bn2, size_t d)
+{
+    double stack_x[256] = {0}, stack_dy[256] = {0}, stack_dx[256] = {0};
+    double *xd = stack_x, *dyd = stack_dy, *dxd = stack_dx;
+    if (d > 256u) {
+        xd = (double *)malloc(3u * d * sizeof(double));
+        if (!xd) return -2;
+        dyd = xd + d;
+        dxd = dyd + d;
+    }
+    for (size_t i = 0u; i < d; i++) { xd[i] = (double)x[i]; dyd[i] = (double)dy[i]; }
+    int rc = wubu_curvature_transport_bwd(c_from, c_to, xd, dyd, dxd,
+                                          dc_from, dc_to, max_bn2, d);
+    for (size_t i = 0u; i < d; i++) dx[i] = (float)dxd[i];
+    if (xd != stack_x) free(xd);
+    return rc;
+}
+
 /* Decode a schedule slot into loop index / phase (mirrors build_loop_schedule). */
 static void wubu_loop_slot_info(uint32_t L, uint32_t K, size_t S, size_t s,
                                 int *loop_k, int *is_core, int *is_loop_end,
@@ -2331,6 +2384,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.llb_e_cap = 4.0f;
     c.llb_q_max = 0.90f;
     c.llb_stem_r0 = 0.75f;
+    c.layer_transport = 0u;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -5279,6 +5333,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const size_t DR = H * R;
     const bool huginn_on = (m->cfg.huginn != 0u);
     if (huginn_on && L32 < 3u) return -1.0;
+    /* Inter-layer Poincare curvature transport (config flag; off by default).
+     * Restricted to the sequential single-pass schedule so looped/huginn
+     * schedules keep their exact recorded behaviour. */
+    const bool transport_on = (m->cfg.layer_transport != 0u && !euc && !huginn_on && K <= 1u);
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -5565,6 +5623,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (ploc_on)   act_floats += 4u * TD;
     if (ssm_on)    act_floats += S_alloc * TDb;
     if (m->cfg.loxorel != 0u) act_floats += S_alloc * TDb + TDb;
+    if (transport_on) act_floats += S_alloc * TDb;  /* pre-transport residual states */
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -5623,6 +5682,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         u_raw_all = buf + pos; pos += S_alloc * TDb;
         loxo_tmp  = buf + pos; pos += TDb;
     }
+    float *tr_pre = NULL;
+    if (transport_on) { tr_pre = buf + pos; pos += S_alloc * TDb; }
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -6395,6 +6456,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 det_next = tmp_det;
                 huginn_need_seed = true;
             }
+        }
+        if (transport_on && s + 1u < S_total) {
+            const double c_next = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s + 1u], slot_cycle[s + 1u], slot_is_core[s + 1u]);
+            const double bn_limit = wubu_ball_norm_limit(&m->cfg);
+            memcpy(tr_pre + (s + 1u) * TDb, x_next, TDb * sizeof(float));
+            for (size_t t = 0u; t < TB; t++)
+                (void)wubu_transport_row_f32_fwd(c, c_next, x_next + t * D,
+                                                 x_next + t * D, bn_limit, D);
         }
     }
 
@@ -8052,6 +8122,25 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             for (uint32_t k = 0; k < K; k++)
                 grad_accum[m->off_loop_res_w + k] += loop_p[k] * (gk[k] - gsum);
+        }
+        /* Mirror of the forward curvature transport: convert the gradient
+         * w.r.t. the transported slot input back to the pre-transport state. */
+        if (transport_on && s > 0u) {
+            const double c_prev = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s - 1u], slot_cycle[s - 1u], slot_is_core[s - 1u]);
+            const double bn_limit = wubu_ball_norm_limit(&m->cfg);
+            const float *x_pre = tr_pre + s * TDb;
+            double dc_prev = 0.0, dc_cur = 0.0;
+            for (size_t t = 0u; t < TB; t++)
+                (void)wubu_transport_row_f32_bwd(c_prev, c, x_pre + t * D, dx + t * D,
+                                                 dx + t * D, &dc_prev, &dc_cur,
+                                                 bn_limit, D);
+            const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+            const double alpha_prev = wubu_alpha_eff_layer(m, p_prev);
+            const double ls_prev = slot_is_core[s - 1u]
+                ? wubu_loop_curv_scale(&m->cfg, (int)slot_cycle[s - 1u]) : 1.0;
+            d_alpha_eff_layer[p_prev] += dc_prev * ls_prev * sigmoid_d(alpha_prev);
+            d_alpha_eff_layer[p] += dc_cur * loop_scale * sigmoid_d(alpha);
         }
     }
 
@@ -12330,6 +12419,12 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
             memcpy(st->loop_prev, x, D * sizeof(float));
         }
+        if (m->cfg.layer_transport != 0u && !euc && Kloop <= 1u && s + 1u < S) {
+            const double c_next = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s + 1u], 0u, 0);
+            const double bn_limit = wubu_ball_norm_limit(&m->cfg);
+            (void)wubu_transport_row_f32_fwd(c, c_next, x, x, bn_limit, D);
+        }
     }
     if (loop_res_on && L32 < 3u) {
         uint32_t Kc = loops_done ? loops_done : Kloop;
@@ -14311,12 +14406,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "llb_e_cap",             WUBU_KV_F32, &m->cfg.llb_e_cap,            4u, &n_kv);
     err |= bb_append_kv(&payload, "llb_q_max",             WUBU_KV_F32, &m->cfg.llb_q_max,            4u, &n_kv);
     err |= bb_append_kv(&payload, "llb_stem_r0",           WUBU_KV_F32, &m->cfg.llb_stem_r0,          4u, &n_kv);
-    err |= bb_append_kv(&payload, "geodesic_decode",       WUBU_KV_U32, &m->cfg.geodesic_decode,      4u, &n_kv);
-    err |= bb_append_kv(&payload, "geodesic_curv",         WUBU_KV_F32, &m->cfg.geodesic_curv,        4u, &n_kv);
-    err |= bb_append_kv(&payload, "geodesic_tau_init",     WUBU_KV_F32, &m->cfg.geodesic_tau_init,    4u, &n_kv);
-    err |= bb_append_kv(&payload, "geodesic_tau_min",      WUBU_KV_F32, &m->cfg.geodesic_tau_min,     4u, &n_kv);
-    err |= bb_append_kv(&payload, "geodesic_tau_max",      WUBU_KV_F32, &m->cfg.geodesic_tau_max,     4u, &n_kv);
-    err |= bb_append_kv(&payload, "geodesic_max_dist2",    WUBU_KV_F32, &m->cfg.geodesic_max_dist2,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "layer_transport",       WUBU_KV_U32, &m->cfg.layer_transport,      4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -14833,6 +14923,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("huginn_bptt")) cfg.huginn_bptt = u;
                 else if (!override_cfg && MATCH_KEY("huginn_bridge")) cfg.huginn_bridge = u;
                 else if (!override_cfg && MATCH_KEY("llb")) cfg.llb = u;
+                else if (!override_cfg && MATCH_KEY("layer_transport")) cfg.layer_transport = u;
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
