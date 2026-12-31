@@ -328,8 +328,18 @@ The attention scratch slab holds 11 `T*D` float buffers per layer and the delta-
 
 ## Real-checkpoint throughput
 
-Set `WUBU_PROBE_CKPT` to a checkpoint path when running `scripts/wubu_cuda_probe.sh`. The probe then checks its loss against the CPU and reports training tokens/s at batch 16. `WUBU_PROBE_MIN_TOK_S` optionally makes a minimum throughput required.
-The parity step uses a negligible nonzero learning rate because the trainer rejects zero.
+Set `WUBU_PROBE_CKPT` to a checkpoint path when running `scripts/wubu_cuda_probe.sh`
+(if it is unset and no default checkpoint exists the script fails unless
+`WUBU_PROBE_ALLOW_NO_CKPT=1` explicitly records an operator skip). The probe
+checks the real-checkpoint loss and batched-step parity against the CPU and
+reports training tokens/s at batch 16. `scripts/wubu_cuda_probe.sh` exports
+`WUBU_PROBE_MIN_TOK_S`, defaulting to the recorded pre-batching baseline
+(`WUBU_PROBE_BASELINE_TOK_S`, default 586.7 tok/s) times
+`WUBU_PROBE_MIN_SPEEDUP` (default 20). `scripts/wubu_cuda_probe_gate.py` then
+refuses to let `CUDA_PROBE PASS` pass unless the log contains the batched-step
+parity line and a `real-ckpt ... tok_s=` measurement at or above the threshold.
+The parity step uses a negligible nonzero learning rate because the trainer
+rejects zero.
 
 ## Batched windows and head-parallel recurrent kernels
 
@@ -360,7 +370,30 @@ parallelised instead of running one thread per head:
 - Cross-window gradient accumulations into per-head arrays (`dch`, `dbeta`,
   `dba`, `dbb`, `d_bdecay`) are atomic.
 
-Measured on a Kaggle T4 (real 1.2M checkpoint, `d128 4L 16H ff256 ctx128
-attn16 delta GeGLU Muon`, batch 16): 586.7 -> 30686.0 tok/s (52.3x), with
-real-ckpt loss parity `rel=4.0e-4`, live-checkpoint `rel=5.1e-4`
-(`param_rel_l2=1.2e-2`), live-features `rel=2.5e-4` and `CUDA_PROBE PASS`.
+The batched path now carries its own correctness gate. `run_batched_step_probe`
+in `tests/test_wubu_cuda_probe.c` runs identical CPU/GPU models over B=4
+windows with the live-feature set (Muon + GeGLU + top-k + softcap + z-loss +
+attention window + DeltaNet): the CPU reference averages the window losses and
+accumulated gradients and applies one optimizer update, and the probe fails
+unless the batched loss (rel < 5e-3), gradient norm (rel < 1e-2) and post-step
+parameters (rel L2 < 3e-2) match. The real checkpoint gets the same batched
+comparison (`real-ckpt batch-parity`, B=2). These lines are required by
+`scripts/wubu_cuda_probe_gate.py` before `CUDA_PROBE PASS` is printed.
+
+### Matched throughput measurement
+
+The earlier batch-16 speedup figure was measured on a build that is no longer
+in the tree; no committed settings reproduced the baseline, so the speedup is
+withdrawn until re-measured. `scripts/wubu_cuda_throughput_ab.sh`
+now extracts both revisions with `git archive` (default base `925b451^`, head
+`HEAD`), builds each with its own committed `scripts/wubu_cuda_probe.sh`, and
+runs both on the same GPU and the same checkpoint, recording the checkpoint
+sha256, both commits, batch, warmup, step counts and median tok/s:
+
+```bash
+WUBU_PROBE_CKPT=checkpoints/wubu.wubu ./scripts/wubu_cuda_throughput_ab.sh
+```
+
+The same run also emits `real-ckpt loss parity` (`rel=4.0e-4`), live-checkpoint
+`rel=5.1e-4` (`param_rel_l2=1.2e-2`), and live-features `rel=2.5e-4` numbers
+from the probe log, which the gate checks.

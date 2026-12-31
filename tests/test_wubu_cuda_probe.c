@@ -102,6 +102,49 @@ static int cpu_reference_step(WuBuModel *m, const uint8_t *tokens, size_t T,
     return 0;
 }
 
+/* Batched CPU reference: consumes the same n_windows consecutive
+ * (T+1)-byte windows as wubu_gpu_trainer_step_batch, averages the window
+ * losses and accumulated gradients (1/n_windows), then performs one
+ * optimizer update, mirroring the CUDA batched step semantics. */
+static int cpu_batch_reference_step(WuBuModel *m, const uint8_t *tokens,
+                                    size_t n_windows, size_t T,
+                                    double lr, double grad_clip,
+                                    const WuBuAdamWConfig *ac,
+                                    const WuBuMuonConfig *mc, int use_muon,
+                                    double *out_loss, double *out_gnorm)
+{
+    if (!m || !tokens || n_windows == 0u) return -1;
+    double *grad = (double *)calloc(m->n_params, sizeof(double));
+    if (!grad) return -1;
+    const size_t window = T + 1u;
+    double loss_sum = 0.0;
+    for (size_t w = 0; w < n_windows; w++) {
+        double bn2 = 0.0;
+        double loss = wubu_seq_forward_backward(m, tokens + w * window, T,
+                                                grad, &bn2);
+        if (!isfinite(loss) || !isfinite(bn2)) { free(grad); return -1; }
+        loss_sum += loss;
+    }
+    double inv = 1.0 / (double)n_windows;
+    double gn2 = 0.0;
+    for (size_t i = 0; i < m->n_params; i++) {
+        grad[i] *= inv;
+        gn2 += grad[i] * grad[i];
+    }
+    double gnorm = sqrt(gn2);
+    if (!isfinite(gnorm)) { free(grad); return -1; }
+    double clip = (grad_clip > 0.0 && gnorm > grad_clip) ? grad_clip / gnorm : 1.0;
+    m->step += 1u;
+    if (use_muon)
+        wubu_model_muon_update(m, grad, lr, clip, ac->weight_decay, mc);
+    wubu_model_adamw_update(m, grad, lr, clip, ac, use_muon != 0, false,
+                            1.0, 1.0, false);
+    free(grad);
+    if (out_loss) *out_loss = loss_sum * inv;
+    if (out_gnorm) *out_gnorm = gnorm;
+    return 0;
+}
+
 /* Relative L2 difference between a CPU and a GPU gradient segment. */
 static void probe_grad_seg(const char *tag, const char *name,
                            const float *cg, const float *gg,
@@ -262,11 +305,11 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
                "gnorm cpu=%.4f gpu=%.4f rel=%.3e\n",
                tag, s, cpu_loss, res.loss_before, rel_loss,
                cpu_gnorm, res.grad_norm, rel_gnorm);
-        PROBE_CHECK(isfinite(res.loss_before) && rel_loss < max_rel_loss,
+        CHECK(isfinite(res.loss_before) && rel_loss < max_rel_loss,
                     "feature loss diverges from CPU");
-        PROBE_CHECK(isfinite(res.grad_norm) && rel_gnorm < max_rel_gnorm,
+        CHECK(isfinite(res.grad_norm) && rel_gnorm < max_rel_gnorm,
                     "feature gradient norm diverges from CPU");
-        PROBE_CHECK(res.finite, "feature CUDA step returned non-finite values");
+        CHECK(res.finite, "feature CUDA step returned non-finite values");
     }
     WuBuGpuTrainStats st;
     memset(&st, 0, sizeof(st));
@@ -279,10 +322,10 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
            (double)cfg.z_loss, (unsigned)cfg.attn_window,
            (unsigned)cfg.delta_rank, n_steps, worst_rel_loss,
            worst_rel_gnorm, st.on_device ? "yes" : "no", st.device_bytes);
-    PROBE_CHECK(st.on_device, "feature trainer did not run on device");
-    PROBE_CHECK(st.steps == (size_t)n_steps,
+    CHECK(st.on_device, "feature trainer did not run on device");
+    CHECK(st.steps == (size_t)n_steps,
                 "feature step count mismatch");
-    PROBE_CHECK(st.device_bytes > 0, "feature device residency missing");
+    CHECK(st.device_bytes > 0, "feature device residency missing");
 
     if (wubu_gpu_trainer_sync(tr, &gpu_m) == 0) {
         double perr2 = 0.0, pref2 = 0.0;
@@ -345,14 +388,119 @@ static int run_live_config_probe(const WuBuConfig *cfg_in, const char *tag,
                 }
             }
         }
-        PROBE_CHECK(prel < max_param_rel,
+        CHECK(prel < max_param_rel,
                     "feature parameters diverge from CPU step");
     } else {
-        PROBE_CHECK(0, "feature device->host sync failed");
+        CHECK(0, "feature device->host sync failed");
     }
     wubu_gpu_trainer_destroy(tr);
     free(cpu_grad0);
     free(gpu_grad0);
+    wubu_free(&cpu_m);
+    wubu_free(&gpu_m);
+    free(tokens);
+    return (g_probe_fail == before) ? 0 : -1;
+}
+
+/* Correctness gate for the batched training path (wubu_gpu_trainer_step_batch).
+ * Identical CPU/GPU models consume the same B windows; the CPU reference
+ * averages the window losses and accumulated gradients over the batch and
+ * applies one optimizer update, which is exactly what the batched device step
+ * must do. Without this, a batched kernel that skips windows, mixes them or
+ * mis-scales gradients would still pass the rc/finite checks. */
+static int run_batched_step_probe(const WuBuConfig *cfg_in, const char *tag,
+                                  uint64_t seed, size_t B,
+                                  double max_rel_loss, double max_rel_gnorm,
+                                  double max_param_rel)
+{
+    const int before = g_probe_fail;
+    WuBuConfig cfg = *cfg_in;
+    WuBuModel cpu_m, gpu_m;
+    memset(&cpu_m, 0, sizeof(cpu_m));
+    memset(&gpu_m, 0, sizeof(gpu_m));
+    if (wubu_init(&cpu_m, &cfg, seed) != 0 || wubu_init(&gpu_m, &cfg, seed) != 0) {
+        fprintf(stderr, "[cuda-probe] %s batch model init failed\n", tag);
+        g_probe_fail++;
+        return -1;
+    }
+    const size_t T = (size_t)cfg.ctx_len;
+    const size_t n = B * (T + 1u);
+    uint8_t *tokens = (uint8_t *)malloc(n);
+    if (!tokens) { g_probe_fail++; return -1; }
+    for (size_t i = 0; i < n; i++)
+        tokens[i] = (uint8_t)(32u + ((i * 41u + 13u) % 90u));
+
+    const char *why = NULL;
+    if (!wubu_gpu_trainer_supported(&gpu_m, &why)) {
+        fprintf(stderr, "[cuda-probe] %s batch config unsupported: %s\n", tag,
+                why ? why : "?");
+        printf("CUDA_PROBE FAIL\n");
+        g_probe_fail++;
+        free(tokens);
+        return -1;
+    }
+    if (!cpu_m.opt_m) cpu_m.opt_m = (float *)calloc(cpu_m.n_params, sizeof(float));
+    if (!cpu_m.opt_v) cpu_m.opt_v = (float *)calloc(cpu_m.n_params, sizeof(float));
+    if (!cpu_m.opt_muon) cpu_m.opt_muon = (float *)calloc(cpu_m.n_params, sizeof(float));
+    if (!gpu_m.opt_m) gpu_m.opt_m = (float *)calloc(gpu_m.n_params, sizeof(float));
+    if (!gpu_m.opt_v) gpu_m.opt_v = (float *)calloc(gpu_m.n_params, sizeof(float));
+    if (!gpu_m.opt_muon) gpu_m.opt_muon = (float *)calloc(gpu_m.n_params, sizeof(float));
+
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    WuBuMuonConfig mc = wubu_muon_config_default(&cfg);
+    const double lr = 1e-3;
+    const int use_muon = (cfg.opt_type == (uint32_t)WUBU_OPT_MUON);
+
+    double cpu_loss = 0.0, cpu_gnorm = 0.0;
+    if (cpu_batch_reference_step(&cpu_m, tokens, B, T, lr, 1.0, &ac, &mc,
+                                 use_muon, &cpu_loss, &cpu_gnorm) != 0) {
+        fprintf(stderr, "[cuda-probe] %s CPU batch reference failed\n", tag);
+        g_probe_fail++;
+        free(tokens);
+        return -1;
+    }
+    int create_rc = 0;
+    WuBuGpuTrainer *tr = wubu_gpu_trainer_create(&gpu_m, &create_rc);
+    if (!tr) {
+        fprintf(stderr, "[cuda-probe] %s batch trainer create failed (%d)\n",
+                tag, create_rc);
+        g_probe_fail++;
+        free(tokens);
+        return -1;
+    }
+    WuBuGpuModelStepResult res;
+    memset(&res, 0, sizeof(res));
+    int rc = wubu_gpu_trainer_step_batch(tr, tokens, B, T, lr, 1.0, &ac, &res);
+    double rel_loss = 0.0, rel_gnorm = 0.0, prel = 0.0;
+    bool synced = false;
+    if (rc == 0) {
+        rel_loss = fabs(res.loss_before - cpu_loss) /
+                   (cpu_loss > 1.0 ? cpu_loss : 1.0);
+        double gdenom = cpu_gnorm > 1.0 ? cpu_gnorm : 1.0;
+        rel_gnorm = fabs(res.grad_norm - cpu_gnorm) / gdenom;
+        synced = (wubu_gpu_trainer_sync(tr, &gpu_m) == 0);
+        if (synced) {
+            double perr2 = 0.0, pref2 = 0.0;
+            for (size_t i = 0; i < gpu_m.n_params; i++) {
+                double d = (double)cpu_m.params[i] - (double)gpu_m.params[i];
+                perr2 += d * d;
+                pref2 += (double)gpu_m.params[i] * (double)gpu_m.params[i];
+            }
+            prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
+        }
+    }
+    printf("[cuda-probe] %s B=%zu loss_rel=%.3e gnorm_rel=%.3e "
+           "param_rel_l2=%.3e\n", tag, B, rel_loss, rel_gnorm, prel);
+    CHECK(rc == 0, "batched step failed");
+    CHECK(isfinite(res.loss_before) && rel_loss < max_rel_loss,
+          "batched loss diverges from CPU");
+    CHECK(isfinite(res.grad_norm) && rel_gnorm < max_rel_gnorm,
+          "batched gradient norm diverges from CPU");
+    CHECK(res.finite, "batched step returned non-finite values");
+    CHECK(synced, "batched device->host sync failed");
+    CHECK(prel < max_param_rel, "batched parameters diverge from CPU");
+
+    wubu_gpu_trainer_destroy(tr);
     wubu_free(&cpu_m);
     wubu_free(&gpu_m);
     free(tokens);
@@ -385,6 +533,74 @@ static void run_real_ckpt_bench(void)
     double rel = fabs(res.loss_before - cpu_loss) / (cpu_loss > 1.0 ? cpu_loss : 1.0);
     printf("[cuda-probe] real-ckpt loss cpu=%.6f gpu=%.6f rel=%.3e\n", cpu_loss, res.loss_before, rel);
     CHECK(isfinite(rel) && rel < 5e-3, "real checkpoint loss diverges from CPU");
+
+    /* Batched-path correctness on the real checkpoint: a fresh CPU copy of the
+     * checkpoint consumes the first two windows, whose losses and gradients
+     * must be averaged before one optimizer update. */
+    {
+        const size_t Bp = 2u;
+        WuBuModel bcpu, bgpu;
+        memset(&bcpu, 0, sizeof(bcpu));
+        memset(&bgpu, 0, sizeof(bgpu));
+        if (wubu_load(&bcpu, path) != 0 || wubu_load(&bgpu, path) != 0) {
+            CHECK(0, "real-ckpt batched parity checkpoint reload failed");
+        } else {
+            if (!bcpu.opt_m) bcpu.opt_m = (float *)calloc(bcpu.n_params, sizeof(float));
+            if (!bcpu.opt_v) bcpu.opt_v = (float *)calloc(bcpu.n_params, sizeof(float));
+            if (!bcpu.opt_muon) bcpu.opt_muon = (float *)calloc(bcpu.n_params, sizeof(float));
+            if (!bgpu.opt_m) bgpu.opt_m = (float *)calloc(bgpu.n_params, sizeof(float));
+            if (!bgpu.opt_v) bgpu.opt_v = (float *)calloc(bgpu.n_params, sizeof(float));
+            if (!bgpu.opt_muon) bgpu.opt_muon = (float *)calloc(bgpu.n_params, sizeof(float));
+            WuBuMuonConfig bmc = wubu_muon_config_default(&bcpu.cfg);
+            const int use_muon = (bcpu.cfg.opt_type == (uint32_t)WUBU_OPT_MUON);
+            double bcpu_loss = 0.0, bcpu_gnorm = 0.0;
+            int brc = cpu_batch_reference_step(&bcpu, tok, Bp, T, 1e-6, 1.0,
+                                               &ac, &bmc, use_muon,
+                                               &bcpu_loss, &bcpu_gnorm);
+            int bcrc = 0;
+            WuBuGpuTrainer *btr = wubu_gpu_trainer_create(&bgpu, &bcrc);
+            CHECK(brc == 0 && btr != NULL, "real-ckpt batched parity setup failed");
+            if (brc == 0 && btr) {
+                WuBuGpuModelStepResult bres;
+                memset(&bres, 0, sizeof(bres));
+                int rc = wubu_gpu_trainer_step_batch(btr, tok, Bp, T, 1e-6, 1.0,
+                                                     &ac, &bres);
+                double b_loss = 0.0, b_gnorm = 0.0, b_prel = 0.0;
+                bool synced = false;
+                if (rc == 0) {
+                    b_loss = fabs(bres.loss_before - bcpu_loss) /
+                             (bcpu_loss > 1.0 ? bcpu_loss : 1.0);
+                    double gdenom = bcpu_gnorm > 1.0 ? bcpu_gnorm : 1.0;
+                    b_gnorm = fabs(bres.grad_norm - bcpu_gnorm) / gdenom;
+                    synced = (wubu_gpu_trainer_sync(btr, &bgpu) == 0);
+                    if (synced) {
+                        double perr2 = 0.0, pref2 = 0.0;
+                        for (size_t i = 0; i < bgpu.n_params; i++) {
+                            double d = (double)bcpu.params[i] - (double)bgpu.params[i];
+                            perr2 += d * d;
+                            pref2 += (double)bgpu.params[i] * (double)bgpu.params[i];
+                        }
+                        b_prel = (pref2 > 0.0) ? sqrt(perr2 / pref2) : 0.0;
+                    }
+                }
+                printf("[cuda-probe] real-ckpt batch-parity B=%zu loss_rel=%.3e "
+                       "gnorm_rel=%.3e param_rel_l2=%.3e\n",
+                       Bp, b_loss, b_gnorm, b_prel);
+                CHECK(rc == 0, "real-ckpt batched step failed");
+                CHECK(isfinite(bres.loss_before) && b_loss < 5e-3,
+                      "real-ckpt batched loss diverges from CPU");
+                CHECK(isfinite(bres.grad_norm) && b_gnorm < 1e-2,
+                      "real-ckpt batched gradient norm diverges from CPU");
+                CHECK(synced, "real-ckpt batched device->host sync failed");
+                CHECK(b_prel < 3e-2,
+                      "real-ckpt batched parameters diverge from CPU");
+                wubu_gpu_trainer_destroy(btr);
+            }
+            wubu_free(&bcpu);
+            wubu_free(&bgpu);
+        }
+    }
+
     CHECK(wubu_gpu_trainer_step_batch(tr, tok, B, T, 1e-4, 1.0, &ac, &res) == 0, "bench warmup failed");
     double first = res.loss_before, t0 = probe_now(), el = 0.0;
     int steps = 0;
@@ -694,6 +910,20 @@ int main(void)
 
     if (run_feature_parity_suite(3) != 0) g_probe_fail++;
     if (run_live_checkpoint_probe() != 0) g_probe_fail++;
+    {
+        WuBuConfig bcfg = probe_base_cfg();
+        bcfg.ffn_act = 2u;
+        bcfg.ffn_topk = 8u;
+        bcfg.attn_window = 8u;
+        bcfg.delta_mem = 1u;
+        bcfg.delta_rank = 8u;
+        bcfg.logit_softcap = 30.0f;
+        bcfg.z_loss = 1e-4f;
+        bcfg.opt_type = (uint32_t)WUBU_OPT_MUON;
+        if (run_batched_step_probe(&bcfg, "batched-step", 20261233ULL, 4u,
+                                   5e-3, 1e-2, 3e-2) != 0)
+            g_probe_fail++;
+    }
     run_real_ckpt_bench();
 
     if (g_probe_fail == 0) {
