@@ -1028,6 +1028,9 @@ __global__ void wubu_t_transport_alpha_grad_kernel(
         double st = wubu_t_sigmoid((double)alpha_to[0]);
         grad_from[0] += (float)((*dc_from) * sf);
         grad_to[0]   += (float)((*dc_to) * st);
+    }
+}
+
 /* --- Curvature-aware Poincare RMSNorm (forward/backward) ------------------ */
 __global__ void wubu_t_hyp_rmsnorm_fwd_kernel(const float *x, const float *w, float *y,
                                               float *rrms, size_t D, float eps,
