@@ -16,6 +16,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - G5 Trustworthy, wired system: Every module is wired into the live path with a failing numeric gate; docs match reality.
 
 ## Findings
+- 2026-12-31: USER ORDER — BPC is not a keep/drop gate; all designs are ON by default in the live model config (CPU+CUDA). See docs/ALL_DESIGNS_ON.md. Previous A/B numbers are kept as reported, not gating.
 - Arm1 curriculum and Arm3 self-teacher: negative.
 - Arm4 distill-first: the earlier win came from unmatched budgets. At matched tokens and compute, controls scored higher on verifier accuracy with overlapping CIs. Do not cite Arm4 as a win.
 - Async one-step delay was 0.1007 BPC worse (23dd4be).

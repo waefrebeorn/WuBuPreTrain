@@ -1,0 +1,55 @@
+# All WuBu designs on by default
+
+Status: `ALL-ON` default configuration as of 2026-12-31 (user order: BPC is
+reported, not a keep/drop gate). Every model-level geometric design below is
+enabled in `wubu_preset()` (`src/wubu_model.c`), so the CPU trainer, the live
+`wubu_step_token` path and the CUDA trainer all read the same
+`WuBuConfig` defaults. Previously measured A/B numbers are kept here as
+reported evidence, not as a gate.
+
+## Model config defaults
+
+| Design | Flag / config field | Default | CPU+CUDA wiring | Previously measured A/B (reported, not gating) |
+|---|---|---|---|---|
+| Mixed-curvature product head split | `--product-head-split` / `product_head_split` | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) |
+| Riemannian AdamW on embedding/readout rows | `--riem-embed-adam` / `riem_embed_adam` | ON (`1`) | optimizer row step CPU+CUDA | mean paired +0.0136 BPC, CI [-0.0374,+0.0646] (`docs/RIEMANNIAN_READOUT_ADAM.md`) |
+| Geodesic shared input/output decoding | `--geodesic-decode` / `geodesic_decode` | ON (`1`) | replaces `lm_head`, CPU+CUDA | mean paired +0.0083 BPC, CI [0.0040,0.0126]; latency 0.56 -> 0.91 s/tok (`docs/GEODESIC_SHARED_DECODING.md`) |
+| Hyperbolic RMSNorm | `--hyp-rmsnorm` / `hyp_rmsnorm` | ON (`1`) | every layer, CPU+CUDA | mean -0.0004 BPC (CI upper +0.0017), ~13% slower (`docs/MATH_HYP_GEOM.md`) |
+| Hyperbolic Poincare/Riemannian RoPE | `--hyp-rope` / `hyp_rope` | ON (`1`) | per-head attention, CPU+CUDA | norm+rope +1.9653 BPC (`docs/MATH_HYP_GEOM.md`) |
+| Layer-to-layer curvature transport | `--layer-transport` / `layer_transport` | ON (`1`) | residual stream CPU+CUDA | 3-seed neutral, latency +1-55% (`docs/LAYER_CURVATURE_TRANSPORT.md`) |
+| Curvature token router (H/E/S) | `--curv-router 2` / `curv_router` | ON (`2`) | dedicated per-layer router block, CPU+CUDA | 3 seeds, 2M tokens: no win (`docs/CURVATURE_TOKEN_ROUTER.md`) |
+| Mixed-curvature MoE FFN | `--curv-moe-experts 2` / `curv_moe_experts` | ON (`2`, top1) | FFN experts, CPU+CUDA | -0.0739 BPC vs dense, Pareto false; -0.0107 vs Euclidean MoE (`docs/CURV_MOE_PILOT.md`) |
+| Shell curvature ladder | `--shell-scale PHI` / `shell_scale` | ON (`PHI`) | curvature init + ladder objective, CPU+CUDA | overall -0.0003 BPC CPU (`docs/SHELL_CURVATURE_LADDER.md`) |
+| Lorentz hyperboloid readout | `--lorentz-readout` / `lorentz_readout` | ON (`1`) | mixed logits, CPU+CUDA | mean paired +0.0009 BPC (`docs/LORENTZ_READOUT.md`) |
+| Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
+| Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |
+| LLB interior integrator | `--llb` / `llb` | ON (`1`) | hyperbolic head integrator, CPU+CUDA | +0.1029 BPC overall (`docs/LLB_PILOT.md`) |
+| Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | runtime fitted table hook | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
+| Mobius projection head | `--mobius-proj` / `mobius_proj` | ON (`1`) | head readout, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
+| Einstein midpoint readout | `--einstein-readout` / `einstein_readout` | ON (`1`) | head consensus, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
+| MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | optimizer transform | negative same-seed result (`docs/MP2S_PILOT.md`) |
+| Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
+| Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3`) | recurrent loop | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
+
+`curv_router` and `curv_moe_experts` used to be rejected together because both
+lived in the trailing rows of the FFN gate matrix. The router now has its own
+per-layer parameter block (`lo_curv_router`), so both paths are active at the
+same time.
+
+## Side modules wired into the live interface
+
+| Design | Flag / entry point | Status | Notes |
+|---|---|---|---|
+| Hebbian fast weights + SHA-256 hash-chained update ledger | `--continual-hebb`, `--continual-ledger` | WIRED (continual trainer) | support recall 8/8, sidecar and ledger verified (`docs/HEBBIAN_FAST_WEIGHTS.md`) |
+| HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (Gate AA) | geodesic potential + weakest-link objective (`docs/HYPER_RL.md`) |
+| Nest transition core SO(d) | `wubu_nest_transition` / `wubu_nest_rotation` | WIRED (nest merge) | isometry <=6.7e-16, gradient check passes (`src/wubu_nest_merge.c`) |
+
+## Verification
+
+- `make -j2 wubu-fast` builds cleanly with the all-on defaults.
+- `./scripts/check_all_headers.sh` passes.
+- `./wubu_fast --train <text> --steps 3 --scale tiny` and `--scale base`
+  complete with finite loss and no NaN.
+- The live model checkpoint layout changed (dedicated curvature-router block and
+  all-on config hash); retrain starts from scratch and the checkpoint format
+  still loads through the normal `--resume` path.
