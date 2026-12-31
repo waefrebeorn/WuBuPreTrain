@@ -232,3 +232,5 @@
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
 
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l212-speech-duplex-slerm-fix.
+
+- 2026-12-31: folded into main: feat/swarm-l98-us-free-gpu, swarm-l217-math-nested-ball-curvature-ladder-fix, swarm-l229-port-185e61fd, swarm-l230-audit-M-1798710200, swarm-l211-math-nested-multiball-ssm-fix, swarm-l231-audit-N0-1798704256, swarm-l233-north-star, swarm-l238-math-deep-tests-fix, swarm-l236-math-deep-core-fix, swarm-l235-port-c9d77a1b, swarm-l241-port-46230d0c.

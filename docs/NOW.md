@@ -98,7 +98,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [done] hive-quality: published peers/hermes wubu.wubu sha d03fc793 step50400 tokens103219200 union BPC2.4129 domains grokbot_val_fineweb_edu3.1481 grokbot_wubu_val3.3077 hermes_wubu_val2.356 local_wubu_val1.7192
 - Hermes status (issue #2, informational): [blocked] nest-bench-stage4: pre-Lorentz artifacts and Grok donor fail strict resume opt digest 1201224 vs Lorentz n_params; rerun waits compatible donor
 - Nested multi-ball Poincare SSM (`--nested-balls K`): tiny matched-token A/B (4.0M tok/seed, seeds 42-44) paired BPC delta +0.00007 (95% CI [-0.00008, +0.00021]) with a latency regression; not adopted, default K=1 (docs/NESTED_MULTIBALL_SSM.md).
-- Nested multi-ball width-reduced matched-budget follow-up (`--ff 120`, 138,716 vs 141,780 params): paired BPC delta +0.0132 (95% CI [-0.0017, +0.0282]), worst domain +0.0163, max_bn2 0.599; not adopted, default K=1 (docs/NESTED_MULTIBALL_SSM.md).
 - Hermes status (issue #2, informational): [done] hermes-8218218916-fix: full gate green at bec326d (1828/0) pushed; Lorentz opt-in test alignment + ballSSM zero-bias isolation; waiting Grok ckpt-compat 0880fe9 before nest bench rerun
 - Hermes status (issue #2, informational): [working] nest-bench-stage4: old artifacts load 52/52 0 newly after opt-in ckpt compat; rerunning stage4 pareto control vs merged
 - Hermes status (issue #2, informational): [done] nest-bench-stage4: pareto rerun RC0 merged WIN noise2: val tie3.1144 params659844 latency0.23921 vs0.23981 resident24559616 vs24576000 energy0.00361456 vs0.00360499 raw+0.27pct within tol disk7.93MB tie; no accuracy-only claim
@@ -111,6 +110,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] scale-ladder: survey docs SCALE_LADDER and STACK_LEADERBOARD pushed 7b77f76 gate green; ckpt-compat landed; starting stack-winners S0 control seeds42-44
 - Hermes status (issue #2, informational): [working] scale-ladder: split accepted seq85; docs SCALE_LADDER STACK_LEADERBOARD pushed 7b77f76; stack S0 control seeds done throughput2371tok/s disk39.9MB; S1 S2 negative vs control all seeds; S3 running; all designs included next
 - 2026-12-31: USER ORDER — BPC is not a keep/drop gate; all designs are ON by default in the live model config (CPU+CUDA). See docs/ALL_DESIGNS_ON.md. Previous A/B numbers are kept as reported, not gating.
+- Nested multi-ball width-reduced matched-budget follow-up (`--ff 120`, 138,716 vs 141,780 params): paired BPC delta +0.0132 (95% CI [-0.0017, +0.0282]), worst domain +0.0163, max_bn2 0.599; not adopted, default K=1 (docs/NESTED_MULTIBALL_SSM.md).
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -122,36 +122,29 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing Makefile, include/wubu_continual_train.h, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, include/wubu_continual_train.h, include/wubu_model.h)
 - Turn on every WuBu design + retrain from scratch
 - Fix failing gate F1
 - Fix review findings: Wire the owner finite-difference Riemannian gradient, Christoffel and metric audits as a live C11 self-check (editing include/wubu_geo_audit.h, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_geo_audit.c, src/wubu_gpu_train_loop.c)
 - Fold swarm-l191-cuda-grad-parity into main
-- Fix review findings: Deep math pass (signal): read every file, turn gaps into measured experiments (editing docs/math/SIGNAL_INVENTORY.md)
-- Fix review findings: Deep math pass (nn): read every file, turn gaps into measured experiments
-- Wire the owner finite-difference Riemannian gradient, Christoffel and metric audits as a live C11 self-check
-- Fold swarm-l213-audit-S-1798705859 into main
-- Encode WuBuMath block invariants as a live real-transformer-block probe
-- Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer
-- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer
+- Fold swarm-l213-audit-S-1798705859 into main (editing src/wubu_model.c, tests/test_ckpt_compat_gate.py)
+- Encode WuBuMath block invariants as a live real-transformer-block probe (editing Makefile, include/wubu_model.h, src/wubu_gpu_train_loop.c, src/wubu_main.c, src/wubu_model.c)
+- Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu)
+- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_main.c, src/wubu_model.c)
+- Fix review findings: Gap round 1: ledger, research, apply to training and data (editing docs/GAP_LEDGER.md, research/gap_ledger_state.json, scripts/wubu_gap_ledger.py, tests/test_gap_ledger.py)
+- Fold swarm-l218-math-nest-transition-core-fix into main (editing src/wubu_gpu_kernels.cu)
+- Fold feat/swarm-l110-linsep-sphere-wire-fix into main
+- Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping
+- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations
 
 ## Recent results
-- swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC paired_heldout_bpc_delta 0.0000 -> +0.0132 (worker-reported)
-- swarm_l211_math_nested_multiball_ssm_fix: GOAL G1 | OUTCOME infra | METRIC nested_regression_gates_passing 0 -> 1 (worker-reported)
-- swarm_l217_math_nested_ball_curvature_ladder_fix: GOAL G1 | OUTCOME neutral | METRIC matched_shell_bpc_delta -0.0003 -> -0.0003 (worker-reported)
-- swarm_l228_audit_R_1798718939: GOAL G5 | OUTCOME neutral | METRIC gate_R_failed_tests 3 -> 0 (worker-reported)
 - swarm_l229_port_185e61fd: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
 - swarm_l230_audit_M_1798710200: GOAL G5 | OUTCOME win | METRIC Gate_M isolated pass 0 -> 1 (worker-reported)
-- swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
 - swarm_l218_math_nest_transition_core_fix: GOAL G1 | OUTCOME neutral | METRIC nest_rot_in_TEST_SUITES 0 -> 1 (worker-reported)
 - swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC gate_FE_scheduled 0 -> 1 (worker-reported)
+- swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
+- swarm_l233_north_star: GOAL G7 | OUTCOME neutral | METRIC roadmap_backlog_cards 0 -> 10 (worker-reported)
 - swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
-- swarm_l215_audit_R_1798705355: GOAL G5 | OUTCOME win | METRIC Gate_R CLI subtests 24/27 -> 27/27 (worker-reported)
-- swarm_l210_ingest_any_fix: GOAL G6 | OUTCOME win | METRIC ingest_review_defects_fixed 0/6 -> 6/6 (worker-reported)
-- swarm_l209_ckpt_compat_fix: GOAL G1 | OUTCOME win | METRIC gate_fh_hermetic_round_trips 0 -> 2 (worker-reported)
-- swarm_l214_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
-- swarm_l225_gap_round_1: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_gaps_ranked 0 -> 69 (worker-reported)
-- swarm_l219_port_72a5557f: GOAL G5 | OUTCOME win | METRIC nest_transition_build_errors 6 -> 0 (worker-reported)
-- swarm_l216_audit_AL_1798705181: GOAL G5 | OUTCOME win | METRIC gate_AL_failed_checks 1 -> 0 (worker-reported)
-- swarm_l230_audit_M_1798710200: GOAL G5 | OUTCOME win | METRIC Gate_M isolated pass 0 -> 1 (self-contained fixtures)
-- swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC Gate FE scheduled 0 -> 1 (worker-reported)
+- swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
+- swarm_l237_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC signal_inventory_live_call_site_mismatches 3 -> 0 (worker-reported)
+- swarm_l239_math_deep_nn_fix: GOAL G1 | OUTCOME win | METRIC stale_nn_inventory_citations 14 -> 0 (worker-reported)
