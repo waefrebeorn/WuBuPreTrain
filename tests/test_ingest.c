@@ -601,6 +601,145 @@ static void test_checkpoint_resume(void)
     remove(ckpt_path);
 }
 
+static void put_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void test_wibf_rejects_oversized_header_strings(void)
+{
+    printf("[9] WIBF rejects header-controlled strings longer than fields\n");
+    const size_t bad_slen[3] = {200u, 100u, 16u};
+    const int offsets[3] = {40, 41, 42};
+    for (int i = 0; i < 3; i++) {
+        FILE *fp = tmpfile();
+        CHECK(fp != NULL, "tmpfile oversized %d", i);
+        if (!fp) continue;
+        uint8_t hdr[WUBU_INGEST_FRAME_HDR_BYTES];
+        memset(hdr, 0, sizeof(hdr));
+        put_u32le(hdr + 0, WUBU_INGEST_FRAME_MAGIC);
+        put_u32le(hdr + 4, WUBU_INGEST_FRAME_VER);
+        put_u32le(hdr + 12, 1u);
+        put_u32le(hdr + 16, 5u);
+        put_u32le(hdr + 20, 0u);
+        hdr[offsets[i]] = (uint8_t)bad_slen[i];
+        CHECK(fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr), "write hdr");
+        size_t n = bad_slen[i];
+        for (size_t j = 0; j < n; j++) fputc('A', fp);
+        CHECK(fwrite("hello", 1, 5, fp) == 5, "write payload");
+        rewind(fp);
+        WuBuIngestRecord *out = (WuBuIngestRecord *)calloc(1, sizeof(*out));
+        CHECK(out != NULL, "alloc record");
+        if (out) {
+            int rc = wubu_ingest_frame_read(fp, out);
+            CHECK(rc == -1, "oversized field %d rejected (rc=%d)", offsets[i], rc);
+            wubu_ingest_record_free(out);
+            free(out);
+        }
+        fclose(fp);
+    }
+}
+
+static void test_wibf_provenance_presence(void)
+{
+    printf("[10] WIBF provenance presence round-trips\n");
+    WuBuIngestRecord rec = make_record(WUBU_INGEST_MOD_TEXT, "no-prov", "mit");
+    rec.has_provenance = false;
+    memset(rec.provenance, 0, sizeof(rec.provenance));
+    FILE *fp = tmpfile();
+    CHECK(fp != NULL, "tmpfile provenance");
+    CHECK(wubu_ingest_frame_write(fp, &rec) == 0, "write no-provenance frame");
+    rewind(fp);
+    WuBuIngestRecord out;
+    memset(&out, 0, sizeof(out));
+    CHECK(wubu_ingest_frame_read(fp, &out) == 1, "read no-provenance frame");
+    CHECK(!out.has_provenance, "absent provenance stays absent");
+    fclose(fp);
+    wubu_ingest_record_free(&out);
+    wubu_ingest_record_free(&rec);
+
+    WuBuIngestRecord with_prov = make_record(WUBU_INGEST_MOD_TEXT, "prov", "mit");
+    fp = tmpfile();
+    CHECK(fp != NULL, "tmpfile provenance true");
+    CHECK(wubu_ingest_frame_write(fp, &with_prov) == 0, "write provenance frame");
+    rewind(fp);
+    memset(&out, 0, sizeof(out));
+    CHECK(wubu_ingest_frame_read(fp, &out) == 1, "read provenance frame");
+    CHECK(out.has_provenance, "present provenance stays present");
+    CHECK(memcmp(out.provenance, with_prov.provenance, 32) == 0,
+          "provenance digest round-trips");
+    fclose(fp);
+    wubu_ingest_record_free(&out);
+    wubu_ingest_record_free(&with_prov);
+}
+
+static void test_adapter_resumes_from_checkpoint(void)
+{
+    printf("[11] adapter resumes from per-source checkpoint\n");
+    char path[] = "/tmp/wubu_ingest_resume_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "mkstemp resume");
+    if (fd < 0) return;
+    close(fd);
+    write_tmp(path, "alpha line\nbeta line\ngamma line\ndelta line\n");
+
+    char ckpt[] = "/tmp/wubu_ingest_resume_ckpt_XXXXXX";
+    int cfd = mkstemp(ckpt);
+    CHECK(cfd >= 0, "mkstemp resume ckpt");
+    if (cfd >= 0) close(cfd);
+    remove(ckpt);
+
+    WuBuIngestConfig cfg;
+    wubu_ingest_config_init(&cfg);
+    snprintf(cfg.checkpoint_path, sizeof(cfg.checkpoint_path), "%s", ckpt);
+
+    WuBuIngestSource *src = wubu_ingest_source_text_open(path, &cfg);
+    CHECK(src != NULL, "first open");
+    WuBuIngestRecord rec;
+    int first = 0;
+    while (first < 2 && wubu_ingest_source_next(src, &rec) == 1) {
+        first++;
+        CHECK(rec.seq == (uint64_t)(first - 1), "first pass seq %d", first);
+        wubu_ingest_record_free(&rec);
+    }
+    CHECK(first == 2, "first pass read 2 records (%d)", first);
+    wubu_ingest_source_close(src);
+
+    src = wubu_ingest_source_text_open(path, &cfg);
+    CHECK(src != NULL, "reopen from checkpoint");
+    int seen = 0;
+    uint64_t expected_seq = 2;
+    while (wubu_ingest_source_next(src, &rec) == 1) {
+        CHECK(rec.seq == expected_seq, "resumed seq %llu",
+              (unsigned long long)rec.seq);
+        CHECK(expected_seq < 4 && strstr((const char *)rec.payload,
+              expected_seq == 2 ? "gamma" : "delta") != NULL,
+              "resumed record is the next unseen line");
+        expected_seq++;
+        seen++;
+        wubu_ingest_record_free(&rec);
+    }
+    CHECK(seen == 2, "resume yields remaining 2 records (%d)", seen);
+    CHECK(expected_seq == 4, "no duplicate or lost records");
+    wubu_ingest_source_close(src);
+    remove(path);
+    remove(ckpt);
+}
+
+static void test_row_copy_preserves_provenance(void)
+{
+    printf("[12] record copy preserves provenance presence\n");
+    WuBuIngestRecord src = make_record(WUBU_INGEST_MOD_TEXT, "x", "mit");
+    src.has_provenance = false;
+    WuBuIngestRecord dst;
+    CHECK(wubu_ingest_record_copy(&dst, &src) == 0, "copy");
+    CHECK(!dst.has_provenance, "copy keeps absent provenance");
+    wubu_ingest_record_free(&src);
+    wubu_ingest_record_free(&dst);
+}
 int main(void)
 {
     test_sha256_vectors();
@@ -614,6 +753,10 @@ int main(void)
     test_frame_header_bounds();
     test_frame_provenance_flag();
     test_checkpoint_resume();
+    test_wibf_rejects_oversized_header_strings();
+    test_wibf_provenance_presence();
+    test_adapter_resumes_from_checkpoint();
+    test_row_copy_preserves_provenance();
     printf("test_ingest: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

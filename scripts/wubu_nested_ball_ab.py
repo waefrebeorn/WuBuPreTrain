@@ -142,15 +142,19 @@ def main():
     ap.add_argument("--pareto-warmups", type=int, default=3)
     ap.add_argument("--pareto-trials", type=int, default=9)
     ap.add_argument("--domains", default=
-                    "wubu=data/wubu_val.txt,fineweb=data/val_fineweb_edu.txt")
+                    "wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt")
     args = ap.parse_args()
     args.train = str((ROOT / args.train).resolve())
     args.val = str((ROOT / args.val).resolve())
     binary = str((ROOT / args.bin).resolve()) if not os.path.isabs(args.bin) else args.bin
     domains = []
     for item in args.domains.split(","):
-        if ":" in item:
-            k, v = item.split(":", 1)
+        item = item.strip()
+        if not item:
+            continue
+        sep = ":" if ":" in item else ("=" if "=" in item else None)
+        if sep:
+            k, v = item.split(sep, 1)
             domains.append((k, str((ROOT / v).resolve())))
     seeds = [int(s) for s in args.seeds.split(",")]
 

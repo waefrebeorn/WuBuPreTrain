@@ -76,12 +76,46 @@ Verdict: **not adopted**; `nested_balls` stays default `1`.
 
 Raw harness records: `/tmp/wubu_nested_ball_ab/summary.json` (not committed).
 
+## Width-reduced matched-budget A/B (extra balls funded by width reduction)
+
+This follow-up funds the nested arm's ball parameters through a width
+reduction: `--ff 120` (nested) against `--ff 128` (control), the smallest
+8-wide FF step below the control budget. (The 8 extra nested params cannot be
+matched exactly because `--ff` must be a multiple of 8, so the nested arm
+carries 3,064 fewer total parameters, -2.16%.) Same protocol otherwise:
+seeds 42/43/44, `--scale tiny`, `--steps 977 --batch 64 --workers 2`,
+`--ssm-layers 0,2`, 4,001,792 training tokens per arm per seed
+(>= 2,000,000 required), per-domain `data/wubu_val.txt` and the fixed
+`data/val_fineweb_edu.txt` slice through `scripts/wubu_efficiency_pareto.py`.
+
+| seed | arm | params | val BPC | wubu BPC | fineweb BPC | resident bytes | latency/token ms | energy/token |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 42 | control | 141780 | 2.4286 | 2.4378 | 3.1283 | 21700608 | 0.15498 | 0.00216542 |
+| 42 | nested  | 138716 | 2.4486 | 2.4478 | 3.1322 | 21721088 | 0.14948 | 0.00208243 |
+| 43 | control | 141780 | 2.4301 | 2.4396 | 3.1411 | 21704704 | 0.15486 | 0.00214156 |
+| 43 | nested  | 138716 | 2.4386 | 2.4549 | 3.1529 | 21630976 | 0.14918 | 0.00209050 |
+| 44 | control | 141780 | 2.4306 | 2.4403 | 3.1411 | 21438464 | 0.15463 | 0.00215484 |
+| 44 | nested  | 138716 | 2.4418 | 2.4566 | 3.1572 | 21577728 | 0.15050 | 0.00208713 |
+
+Paired BPC deltas (nested minus control): seed 42 `+0.0200`, seed 43 `+0.0085`,
+seed 44 `+0.0112`; mean `+0.01323`, 95% CI `[-0.0017, +0.0282]`.
+Per domain: wubu `+0.0100, +0.0153, +0.0163`; fineweb `+0.0039, +0.0118,
++0.0161`. `max_bn2 = 0.59917` (< 0.95). The nested arm is at -2.16% params,
+3% lower latency/energy and resident bytes tie within 0.7%, so there is no
+Pareto regression, but the win threshold **FAILED** on accuracy (mean delta is
+positive, not <= -0.010, and worst domain +0.0163 > 0.010). Verdict: **not
+adopted**; `nested_balls` stays default `1`. The nested K=2 model checkpoint
+metadata round-trip (`nested_balls=2`, `nested_radii`) is covered by
+`tests/test_ball_ssm.c` Test 39b.
+
 
 ## Caveats
 
-- The host has no CUDA device; the CUDA kernels were not compiled here. The
-  matched A/B therefore ran at `--scale tiny`, matching the protocol used by
-  the other geometry lanes on this box.
+- The host has no CUDA device; the CUDA kernels are compile-parity only (the
+  kernel translation unit compiles with nvcc 13 at `-DWUBU_USE_CUDA`, sm_75)
+  and the matched A/B ran at `--scale tiny` on CPU, matching the protocol used
+  by the other geometry lanes on this box. A device A/B is still pending on an
+  RTX 5050/GPU host.
 - The nested arm adds `2*K` parameters per SSM layer instead of funding the
   balls by a width reduction (`--nested-ff` exists in the harness): the
   parameter difference is 16 params out of 107,842 (0.015%), far inside the
