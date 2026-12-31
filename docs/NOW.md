@@ -101,18 +101,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.9582; fineweb 2.3396
+- training on 79f925d; val BPC 1.9176; fineweb 2.3051
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Golden-ratio nested ball curvature ladder with learned spread
 - Nested K-ball Poincare SSM with gated radii (editing src/wubu_main.c)
-- Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path
 - Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing README.md, docs/HEBBIAN_FAST_WEIGHTS.md, include/wubu_continual_train.h, include/wubu_hebb_mem.h, include/wubu_model.h)
+- Mixture-of-curvature experts with token routing
+- HF Parquet data atlas: search, organize, and route training data by goal
+- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold
+- Universal streaming ingest: any format, any modality, into one manifold
+- Fold swarm-l194-math-nest-transition-core into main (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
 
 ## Recent results
-- swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
-- swarm_l178_math_hyperbolic_rmsnorm_rope: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta hyp_norm 0.0000 -> -0.0004 (hyp_norm_rope 0.0000 -> +1.9653; thresholds -0.010 / -0.015) (worker-reported)
 - swarm_l184_beast_box_absorb: GOAL G1 | OUTCOME neutral | METRIC hebb_fineweb_bpc 3.960697 -> 3.961128 (worker-reported)
 - swarm_l186_math_deep_math: GOAL G1 | OUTCOME neutral | METRIC math_functions_inventoried 0 -> 510 (worker-reported)
 - swarm_l187_math_deep_nn: GOAL G1 | OUTCOME neutral | METRIC inventory_files 0 -> 102 (worker-reported)
@@ -121,3 +122,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l189_math_deep_core: GOAL G1 | OUTCOME neutral | METRIC core_math_cards 0 -> 14 (worker-reported)
 - swarm_l191_cuda_grad_parity: GOAL G3 | OUTCOME infra | METRIC live-checkpoint step0 gnorm_rel 1.25e-2 -> unmeasured (fix landed; blocked: no nvcc/GPU on this host) (worker-reported)
 - swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
+- swarm_l192_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC mean_paired_bpc_delta 0.0000 -> -0.0003 (worker-reported)
+- swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
