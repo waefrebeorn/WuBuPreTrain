@@ -87,19 +87,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 2a52b5b; val BPC 1.9194; fineweb 2.3205
+- training on cd70b40; val BPC 1.9194; fineweb 2.3205
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix review findings: Make 256K-token output usable (editing docs/USABLE_MODEL_DESIGN.md, include/wubu_model.h, scripts/wubu_long_output_eval.py, src/wubu_main.c, src/wubu_model.c)
-- Measure the wired mixed Euclidean-hyperbolic head product (editing src/wubu_gpu_kernels.cu, src/wubu_main.c, tests/test_wubu_cuda_probe.c)
+- Fix review findings: Make 256K-token output usable (editing README.md, docs/USABLE_MODEL_DESIGN.md, include/wubu_model.h, scripts/wubu_long_output_eval.py, src/wubu_main.c)
+- Measure the wired mixed Euclidean-hyperbolic head product
 - Riemannian AdamW for retained Poincare parameters
 - Shared input-output geodesic vocabulary decoding (editing Makefile, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Intrinsic Poincare RMSNorm and positional rotation (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Make long context usable in the real model
-- Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_model.c, src/wubu_space.c)
-- Geodesic transport between curvature shells
-- Token-level hyperbolic-Euclidean-spherical routing
+- Fix review findings: Make long context usable in the real model (editing scripts/wubu_context_gain.py, src/wubu_gpu_train_loop.c, src/wubu_gpu_train_loop.h, src/wubu_model.c, tests/test_longctx_gain.py)
+- Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Geodesic transport between curvature shells (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Token-level hyperbolic-Euclidean-spherical routing (editing include/wubu_model.h, src/wubu_model.c)
 - Mixture-of-curvature experts with token routing
 
 ## Recent results
