@@ -788,3 +788,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
 
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab, swarm-l182-math-curvature-token-router, swarm-l179-usable-context-fix.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.

@@ -97,20 +97,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 21b8742; val BPC 1.9345; fineweb 2.3389
+- training on 6640c5e; val BPC 1.926; fineweb 2.3349
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix review findings: Make 256K-token output usable
-- Measure the wired mixed Euclidean-hyperbolic head product
+- Measure the wired mixed Euclidean-hyperbolic head product (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
 - Shared input-output geodesic vocabulary decoding (editing docs/MATH_GAP_MAP.md, scripts/wubu_geodesic_decode_ab.py)
 - Intrinsic Poincare RMSNorm and positional rotation (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Fix review findings: Make long context usable in the real model
 - Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Geodesic transport between curvature shells (editing tests/test_wubu_space.c)
+- Geodesic transport between curvature shells
 - Token-level hyperbolic-Euclidean-spherical routing (editing scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
 - Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them
+- Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing Makefile, scripts/check_all_headers.sh)
 
 ## Recent results
 - swarm_l170_usable_design_fix: GOAL G7 | OUTCOME win | METRIC usable_scorecard_contract_gaps 5 -> 0 (worker-reported)
