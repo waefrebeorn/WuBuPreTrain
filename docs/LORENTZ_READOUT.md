@@ -16,8 +16,9 @@ explicit reason. Adoption is therefore pending, and the branch stays disabled by
 - `include/wubu_model.h` / `src/wubu_model.c`: opt-in branch mixed with the existing
   Poincaré lm-head readout:
   `z_v = (1 - g)·base_v + g·scale·(-<h(u), h(lm_w[v])>_L)`, `g = sigmoid(mix)`.
-  Two learned scalars (`lorentz_mix`, `lorentz_scale`) are allocated unconditionally so
-  Lorentz-on and Lorentz-off arms have an identical parameter count for matched A/B.
+  Two learned scalars (`lorentz_mix`, `lorentz_scale`) are allocated only when
+  `lorentz_readout` is enabled, so legacy checkpoints keep their original tensor
+  layout (112/112, 0 newly initialized) and Lorentz evolution remains opt-in.
   Analytic backward covers both the mixture scalars and the `lm_w`/hidden-state paths.
 - Serialized in the self-describing checkpoint KVs (`lorentz_readout`, `lorentz_curv`,
   `lorentz_mix_init`); `lorentz_readout`/`lorentz_curv` are folded into the config
