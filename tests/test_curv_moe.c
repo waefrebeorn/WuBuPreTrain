@@ -16,6 +16,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s (%s:%d)\n", msg, __FILE__, __LINE__); \
+        exit(1); \
+    } \
+} while (0)
+
 static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;
 static uint64_t rng_next(void)
 {
@@ -179,7 +186,7 @@ static void check_entry(const char *name, float *arr, double *grad, size_t idx,
         arr[idx] = orig;
         printf("FAIL %s[%zu] num=%.8g ana=%.8g rel=%.3g flipped=%d\n",
                name, idx, num, ana, rel, flipped);
-        exit(1);
+        CHECK(0, "finite-difference gradient mismatch");
     }
 }
 
@@ -191,30 +198,20 @@ static void check_grads(uint32_t euclid)
     WuBuCurvMoEParams p;
     params_view(&p);
     WuBuCurvMoECache *cache = NULL;
-    if (wubu_curv_moe_forward(&cfg, &p, g_h, g_x, TEST_T, g_out, &cache) != 0) {
-        printf("FAIL forward\n");
-        exit(1);
-    }
+    CHECK(wubu_curv_moe_forward(&cfg, &p, g_h, g_x, TEST_T, g_out, &cache) == 0,
+          "forward");
     float dh[TEST_T * TEST_D], dx[TEST_T * TEST_D];
     memset(dh, 0, sizeof(dh));
     memset(dx, 0, sizeof(dx));
-    if (wubu_curv_moe_backward(&cfg, &p, cache, g_obj, dh, dx) != 0) {
-        printf("FAIL backward\n");
-        exit(1);
-    }
-    if (wubu_curv_moe_dropped(cache) != 0 ||
-        wubu_curv_moe_assignments(cache) != (uint64_t)TEST_T * TEST_K) {
-        printf("FAIL dropless invariant\n");
-        exit(1);
-    }
+    CHECK(wubu_curv_moe_backward(&cfg, &p, cache, g_obj, dh, dx) == 0, "backward");
+    CHECK(wubu_curv_moe_dropped(cache) == 0 &&
+          wubu_curv_moe_assignments(cache) == (uint64_t)TEST_T * TEST_K,
+          "dropless invariant");
     uint64_t loads[TEST_E];
     wubu_curv_moe_loads(cache, loads, TEST_E);
     uint64_t total = 0;
     for (uint32_t e = 0; e < TEST_E; e++) total += loads[e];
-    if (total != (uint64_t)TEST_T * TEST_K) {
-        printf("FAIL load accounting\n");
-        exit(1);
-    }
+    CHECK(total == (uint64_t)TEST_T * TEST_K, "load accounting");
     wubu_curv_moe_cache_free(cache);
 
     max_rel = 0.0;
@@ -248,7 +245,7 @@ static void check_grads(uint32_t euclid)
             if (rel > max_rel) max_rel = rel;
             if (rel > 2e-2 && (fabs(num) > 1e-6 || fabs(ana) > 1e-6)) {
                 printf("FAIL curv_raw[%u] num=%.8g ana=%.8g rel=%.3g\n", e, num, ana, rel);
-                exit(1);
+                CHECK(0, "curv_raw gradient mismatch");
             }
         }
     }
@@ -266,7 +263,7 @@ static void check_grads(uint32_t euclid)
         if (rel > max_rel) max_rel = rel;
         if (rel > 2e-2 && (fabs(num) > 1e-6 || fabs(ana) > 1e-6)) {
             printf("FAIL d_h[%zu] num=%.8g ana=%.8g rel=%.3g\n", i, num, ana, rel);
-            exit(1);
+            CHECK(0, "d_h gradient mismatch");
         }
     }
     for (size_t i = 0; i < TEST_T * TEST_D; i += 4) {
@@ -282,7 +279,7 @@ static void check_grads(uint32_t euclid)
         if (rel > max_rel) max_rel = rel;
         if (rel > 2e-2 && (fabs(num) > 1e-6 || fabs(ana) > 1e-6)) {
             printf("FAIL d_x[%zu] num=%.8g ana=%.8g rel=%.3g\n", i, num, ana, rel);
-            exit(1);
+            CHECK(0, "d_x gradient mismatch");
         }
     }
     printf("grad_check euclid=%u max_rel=%.3g skipped_flips=%zu\n",
@@ -310,10 +307,8 @@ static void check_load_balance(void)
     uint64_t loads[TEST_E];
     for (int step = 0; step < 200; step++) {
         WuBuCurvMoECache *cache = NULL;
-        if (wubu_curv_moe_forward(&cfg, &p, g_h, g_x, TEST_T, g_out, &cache) != 0) {
-            printf("FAIL balance forward\n");
-            exit(1);
-        }
+        CHECK(wubu_curv_moe_forward(&cfg, &p, g_h, g_x, TEST_T, g_out, &cache) == 0,
+              "balance forward");
         wubu_curv_moe_loads(cache, loads, TEST_E);
         wubu_curv_moe_cache_free(cache);
         if (step == 0) printf("skew loads before: %llu %llu %llu\n",
@@ -329,7 +324,7 @@ static void check_load_balance(void)
         if ((double)loads[e] < 0.5 * per || (double)loads[e] > 2.0 * per) {
             printf("FAIL load balance e=%u load=%llu target=%.2f\n", e,
                    (unsigned long long)loads[e], per);
-            exit(1);
+            CHECK(0, "load balance out of band");
         }
     }
 }
