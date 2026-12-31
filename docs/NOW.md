@@ -87,23 +87,21 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to ecee8b7; val BPC 1.9378; fineweb 2.3284
+- training on ecee8b7; val BPC 1.9378; fineweb 2.3284
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix review findings: Make 256K-token output usable
 - Measure the wired mixed Euclidean-hyperbolic head product
-- Riemannian AdamW for retained Poincare parameters (editing src/wubu_model.c)
 - Shared input-output geodesic vocabulary decoding
 - Intrinsic Poincare RMSNorm and positional rotation (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Make long context usable in the real model (editing scripts/wubu_context_gain.py, src/wubu_gpu_train_loop.c, src/wubu_gpu_train_loop.h, src/wubu_model.c, tests/test_longctx_gain.py)
+- Fix review findings: Make long context usable in the real model (editing README.md, docs/LONGCTX_1M_LIVE.md, docs/USABLE_MODEL_DESIGN.md, scripts/wubu_context_gain.py, src/wubu_gpu_train_loop.c)
 - Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Geodesic transport between curvature shells
 - Token-level hyperbolic-Euclidean-spherical routing (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 - Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
-- swarm_l167_audit_AC_1798657251: GOAL G5 | OUTCOME neutral | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
 - swarm_l170_usable_design_fix: GOAL G7 | OUTCOME win | METRIC usable_scorecard_contract_gaps 5 -> 0 (worker-reported)
 - swarm_l173_math_mine: GOAL G1 | OUTCOME neutral | METRIC math_constructs_inventoried 0 -> 31 (worker-reported)
 - swarm_l165_usable_output: GOAL G7 | OUTCOME win | METRIC long_output_256k_repetition_rate unmeasured -> 4.0e-6 (structural 256K verified; early_consistency 0.0 FAIL) (worker-reported)
@@ -111,5 +109,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l172_hive_gpu_throughput_fix: GOAL G3 | OUTCOME infra | METRIC cuda_probe_gates_enforced 0 -> 3 (worker-reported)
 - swarm_l146_audit_F2_1798628129: GOAL G5 | OUTCOME win | METRIC gate_F2_san_test_failures 2 -> 0 (worker-reported)
 - swarm_l166_audit_N_1798657219: GOAL G5 | OUTCOME win | METRIC Gate N test_standards_gate 70/166 -> 166/166 (suite now 71/71, raw self-test RC 256 -> 0) (worker-reported)
+- swarm_l176_math_riemannian_readout_adam: GOAL G1 | OUTCOME neutral | METRIC wubu_val_mean_bpc 2.5578 -> 2.5714 (paired +0.0136, flag stays off) (worker-reported)
 - swarm_l164_usable_context: GOAL G7 | OUTCOME neutral | METRIC treatment_carry_bpc_128_to_1024 0.8722 -> 0.8552 (worker-reported)
 - swarm_l169_audit_S_1798637751: GOAL G5 | OUTCOME win | METRIC GateS_board_self_test 13/14 -> 14/14 (worker-reported)

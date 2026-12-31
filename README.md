@@ -778,3 +778,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l174-usable-output-fix, swarm-l177-math-geodesic-shared-decoding.
 
 - 2026-12-30: folded into main: swarm-l183-math-curvature-moe.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
