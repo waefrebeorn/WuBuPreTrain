@@ -161,6 +161,33 @@ in `scripts/wubu_live_eval_gate.py` / `scripts/wubu_devils_advocate.py`). The
 long-context runner's optional `--with-sniff` re-runs the same live suite on the
 same checkpoint and applies the identical rule.
 
+## Live staged context training and carry-eval (2026-12-30)
+
+The live `wubu_fast` path now exposes the first stage of the 1M-context
+design without touching `src/wubu_gpu_kernels.cu`:
+
+- `--ctx-schedule L1,L2,...` ramps `cfg.ctx_len` across `--steps` while
+  `attn_window` stays at its configured value. Stage lengths are CLI/config
+  values, never compiled in.
+- `--max-ctx` caps the effective byte window in normal (non-patch) mode, and
+  `ctx_len` validates up to `WUBU_KVFS_MAX_CTX_LIMIT` (1,048,576).
+- `--eval-carry --eval-carry-tokens N` evaluates a held-out byte stream with
+  recurrent state carried across the whole stream instead of the previous
+  hard-coded 2,048-token budget.
+- The long-range state is the existing O(1) `--delta-mem` (Gated DeltaNet-2,
+  `--delta-rank R`); the paged-KV store is still a side harness.
+
+`scripts/wubu_context_gain.py` measures a treatment checkpoint (long-range
+state on) against a matched control on held-out 4-way retrieval and
+carry-eval BPC across context lengths. On the 4L d128 H16 pilot (1,228,800
+matched tokens, seed 4242) the treatment improved carry-eval BPC by
+`-0.0170` from 128 to 1,024 tokens vs `-0.0067` for the control; retrieval
+stayed at chance (`p >= 0.35`) and remains **CONFIRMED_WEAKNESS**. Memory is
+O(1) in context length: 16,384 B delta state for the 4-layer R=8 model, peak
+RSS flat at ~14.4 MB over 128-1,024 tokens. Full numbers, caveats and the
+CUDA state-carry contract are in
+[`USABLE_MODEL_DESIGN.md`](USABLE_MODEL_DESIGN.md) §1.6 and §6.3.
+
 ## Verification
 
 ```sh

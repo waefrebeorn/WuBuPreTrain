@@ -3049,6 +3049,8 @@ static void print_usage(const char *prog)
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
            "             [--grad-accum N] [--accum-steps N] [--async-step] [--async-delay 1|2] [--async-max-staleness N] [--async-stale-decay F] [--async-grad-clip F] [--async-ef] [--sphere-layers] [--sphere-layers-sync] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
            "             [--rope-base F] [--rope-scale F] [--rope-yarn-scale S] [--rope-yarn-orig-ctx N]\n"
+           "             [--ctx-schedule L1,L2,...] (progressive ctx_len stages across --steps)\n"
+           "             [--eval-carry-tokens N] (carry-eval token budget, default 2048)\n"
            "             [--delta-state-clip F] [--doc-reset-byte B]\n"
            "             [--loop-curv-exp F] [--conf-readout-exp F] [--curv-delta-res] [--gyro-norm-clip F]\n"
            "             [--loop-exp-inject] [--loop-early-eps F] [--share-every2] [--lm-rank R]\n"
@@ -5327,6 +5329,8 @@ int main(int argc, char **argv)
     double spike_rollback_mult = 0.0;
     double max_bn2_guard      = 0.0;
     bool   eval_carry         = false;
+    size_t eval_carry_tokens  = 0u;
+    const char *ctx_schedule_cli = NULL;
     int    eval_needle        = 0;
     bool   has_doc_reset_byte = false;
     uint32_t doc_reset_byte   = 0u;
@@ -6177,6 +6181,9 @@ int main(int argc, char **argv)
             }
             ctx_len_cli = (int)v;
         }
+        else if (strcmp(argv[i], "--ctx-schedule") == 0 && i + 1 < argc) {
+            ctx_schedule_cli = argv[++i];
+        }
         else if (strcmp(argv[i], "--fast-silu") == 0) {
             fast_silu = true;
         }
@@ -6664,6 +6671,10 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--eval-carry") == 0) {
             eval_carry = true;
+        }
+        else if (strcmp(argv[i], "--eval-carry-tokens") == 0 && i + 1 < argc) {
+            long long v = atoll(argv[++i]);
+            if (v > 0) eval_carry_tokens = (size_t)v;
         }
         else if (strcmp(argv[i], "--eval-needle") == 0 && i + 1 < argc) {
             eval_needle = atoi(argv[++i]);
@@ -7893,9 +7904,8 @@ int main(int argc, char **argv)
                 }
             }
             if (ctx_len_cli > 0) {
-                uint32_t old_ctx = m.cfg.ctx_len;
                 m.cfg.ctx_len = (uint32_t)ctx_len_cli;
-                if (m.cfg.attn_window == 0u || m.cfg.attn_window == old_ctx) {
+                if (m.cfg.attn_window == 0u || m.cfg.attn_window > m.cfg.ctx_len) {
                     m.cfg.attn_window = m.cfg.ctx_len;
                 }
             }
@@ -8091,6 +8101,7 @@ int main(int argc, char **argv)
         tc.max_bn2_guard       = max_bn2_guard;
         tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
+        tc.ctx_schedule   = ctx_schedule_cli;
         tc.grad_accum     = grad_accum;
         tc.accum_steps    = accum_steps;
         tc.async_step     = async_step_cli;
@@ -9363,9 +9374,8 @@ int main(int argc, char **argv)
         }
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
         if (ctx_len_cli > 0) {
-            uint32_t old_ctx = m.cfg.ctx_len;
             m.cfg.ctx_len = (uint32_t)ctx_len_cli;
-            if (m.cfg.attn_window == 0u || m.cfg.attn_window == old_ctx) {
+            if (m.cfg.attn_window == 0u || m.cfg.attn_window > m.cfg.ctx_len) {
                 m.cfg.attn_window = m.cfg.ctx_len;
             }
         }
@@ -10067,7 +10077,8 @@ int main(int argc, char **argv)
         uint8_t *ev_data = read_entire_file(val_path, &ev_len);
         if (ev_data && ev_len > 2u) {
             WuBuEvalStats cev;
-            if (wubu_eval_bytes_carry(&m, ev_data, ev_len, 2048u, &cev) == 0) {
+            size_t carry_max = eval_carry_tokens ? eval_carry_tokens : 2048u;
+            if (wubu_eval_bytes_carry(&m, ev_data, ev_len, carry_max, &cev) == 0) {
                 printf("[WuBu CARRY-EVAL] tokens=%zu loss=%.4f (%.4f BPC, PPL %.2f) | %.1f tok/s\n",
                        cev.tokens_evaluated, cev.loss, cev.bpc, cev.ppl, cev.eval_tok_per_sec);
             }
