@@ -1,6 +1,6 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json).
+Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Function-level inventory of all 510 WuBuMath exports: [`docs/math/MATH_INVENTORY.md`](docs/math/MATH_INVENTORY.md). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json).
 
 Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json)).
 

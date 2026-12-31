@@ -1,0 +1,74 @@
+[
+  {
+    "id": "gyromidpoint-attention",
+    "goal": "G1",
+    "title": "Gyromidpoint aggregation in live ball attention",
+    "task": "Wire the existing owner math instead of inventing new geometry. Take the hyperbolic matching and weighted gyromidpoint from WuBuMath/src/math/wubu_hattention.c:19-65 (and wubu_hmha.c:78) and replace the tangent-space exp_0 value aggregation in the live ball attention path (src/wubu_ball_attn.c:1681, currently exp_map_zero at :2040) with an exact weighted gyromidpoint: num=sum(gamma_i*w_i*v_i), den=sum((gamma_i-1)*w_i), rescale; gamma_i=2/(1-c||v_i||^2). Implement C11 forward/backward and a CUDA kernel for the aggregation and its gradient; wire behind config/CLI --ball-attn-agg=tangent|gyromid (default tangent) with checkpoint metadata round-trip and finite-gradient check. Keep tangent aggregation as the matched control. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 unique tokens per seed, same warm start, held-out data/wubu_val.txt and a fixed FineWeb validation slice, and report per-domain BPC plus params, resident bytes, disk bytes, energy/token and latency/token via scripts/wubu_efficiency_pareto.py. External trick: Gulcehre et al., Hyperbolic Attention Networks, arXiv:1805.09786. Win threshold: mean paired BPC delta (gyromid vs tangent) <= -0.010 with 95% paired CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression at matched tokens, params and seeds."
+  },
+  {
+    "id": "hyperbolic-dropout",
+    "goal": "G1",
+    "title": "Tangent-space hyperbolic dropout on the live residual path",
+    "task": "Wire WuBuMath/src/math/wubu_hdropout.c:19 (log_0 -> inverted dropout -> exp_0) into the live residual and attention-output dropout slots behind config/CLI --hyperbolic-dropout P (default 0) and --hyperbolic-dropout-mode tangent|euclid. Implement exact C11 forward/backward with an RNG stream derived from the training seed and step, add a CUDA kernel, and serialize the option in checkpoint metadata. Euclidean dropout at the same rate and position is the matched control. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, reporting per-domain BPC and the full efficiency ledger from scripts/wubu_efficiency_pareto.py. Win threshold: mean paired BPC delta <= -0.005 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "euclidparam-embeddings",
+    "goal": "G1",
+    "title": "Euclidean-parametrized Poincare embedding and readout rows",
+    "task": "Wire the owner Euclidean parametrization from WuBuMath/src/math/wubu_euclidparam.c:22-59: keep unconstrained parameters z in R^D and compute ball coordinates x=tanh(sqrt(c)|z|/2)/(sqrt(c)|z|)*z, with the exact inverse for checkpoint export. Apply it to live tok_emb and untied lm_head rows (src/wubu_model.c embedding/readout paths) behind config/CLI --euclid-param (default off), using ordinary AdamW on z with exact C11 and CUDA forward/backward and a checkpoint conversion that preserves the decoded ball rows. Keep the current directly-parametrized ball rows as the matched control. External trick: Mishne et al., The Numerical Stability of Hyperbolic Representation Learning, ICML 2023. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, and report per-domain BPC plus the efficiency ledger from scripts/wubu_efficiency_pareto.py. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "hyperbolic-transformer-block",
+    "goal": "G1",
+    "title": "Wire the complete owner hyperbolic transformer block",
+    "task": "Compose the existing WuBuMath block primitives into a config-gated live layer replacement: wubu_hblock.c:79 (forward), wubu_hconv.c:52 (hyperbolic 1x1 conv), wubu_hnorm.c:22 (Poincare layer norm in tangent space) and wubu_hdropout.c:19. Add exact C11 backward passes for hconv, hnorm and the composed block, CUDA kernels for the forward/backward hot paths, and checkpoint metadata for --hyperbolic-block=off|attn|ffn|full (default off). Test both a single-layer replacement and the full stack. External trick: Shimizu et al., Hyperbolic Neural Networks++, arXiv:2006.08210 (gyrolinear 1x1 convolution). Run a matched-token GPU A/B against the identically initialized baseline on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, with per-domain BPC and the full scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.010 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "lorentz-hidden-layer",
+    "goal": "G1",
+    "title": "Lorentz hidden-state linear layer with Poincare bridge",
+    "task": "Add a config-gated Lorentz residual or FFN branch using the owner maps and layers from WuBuMath/src/math/wubu_lorentz_poincare.c:9-20, wubu_lorentz.c:11-94, wubu_hlinear.c:27 and wubu_ldirect.c:25: lift a Poincare hidden state to the hyperboloid, apply the Lorentz linear layer, and project back; keep the branch width parameter-matched to the Euclidean control by reducing the parallel Euclidean path. Implement exact C11 and CUDA forward/backward, time-coordinate clamping, checkpoint metadata and bit-exact reload, behind --lorentz-branch=off|attn|ffn (default off). External trick: fully hyperbolic linear layers from HGCN / arXiv:2105.14686. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, and report per-domain BPC plus the full scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.010 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "attention-entropy-guard",
+    "goal": "G1",
+    "title": "Spectral-norm and attention-entropy collapse guard",
+    "task": "Wire the existing owner monitors and normalization into live attention: use WuBuMath/src/math/wubu_specnorm.c:22-78 power iteration to normalize live W_q/W_k spectral norm to a configurable sigma (--attn-specnorm SIGMA, default 0) and wubu_attnentropy.c:18-42 to compute per-head mean attention entropy during training. Add an optional entropy-floor penalty lambda*max(0, floor - mean_entropy) using --attn-entropy-floor F and --attn-entropy-lambda L, with exact C11/CUDA backward and JSONL telemetry. Keep sigma=0,lambda=0 as the matched control. External trick: Zhai et al., Stabilizing Transformer Training by Preventing Attention Entropy Collapse, ICML 2023 (sigmaReparam), arXiv:2303.06296. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, with per-domain BPC and scripts/wubu_efficiency_pareto.py. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, no attention entropy collapse (minimum tracked head entropy above 0.25*nats), max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "geodesic-mixup",
+    "goal": "G1",
+    "title": "Mobius geodesic interpolation training augmentation",
+    "task": "Wire WuBuMath/src/math/wubu_geodesic_path.c:29-69 (wubu_gp_point / wubu_gp_path) into the live trainer as a config-gated hidden-state mixup: for a deterministic fraction alpha of token pairs, replace one hidden state with gamma(t)=x0 (+) (t (x) (x)(-x0 (+) x1)) at a sampled t and interpolate targets or keep the hard label, behind --geodesic-mixup PROB --geodesic-mixup-alpha A. Implement exact C11 and CUDA gradients through the Mobius operations and the interpolation parameter, plus checkpoint metadata; use Euclidean linear mixup at the same probability and budget as the control. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, with per-domain BPC and the scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.005 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "horopca-lowrank",
+    "goal": "G3",
+    "title": "Hyperbolic PCA low-rank projection for KV and hidden state",
+    "task": "Use WuBuMath/src/math/wubu_horopca.c:22-80 (Frechet mean, tangent projection at the mean, principal components) to fit a curvature-aware low-rank projection on live hidden states or KV keys and wire it behind --horo-pca-rank R (default 0, off). Implement differentiable projection/reconstruction in C11 and CUDA, store the fitted mean/components and rank in checkpoint metadata, and sweep R against an equal-parameter Euclidean SVD/low-rank control. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, reporting per-domain BPC, params, resident bytes, disk footprint, energy/token and latency/token via scripts/wubu_efficiency_pareto.py. Win threshold: no domain worse than +0.005 BPC, mean BPC delta <= 0, and a Pareto win (at least 10% lower retained KV/resident bytes or latency/token at matched tokens and params)."
+  },
+  {
+    "id": "hyperbolic-kv-cache",
+    "goal": "G7",
+    "title": "Hyperbolic geodesic KV cache for long-context inference",
+    "task": "Wire WuBuMath/src/math/wubu_kvcache.c:13-77 into the live inference path behind --hyperbolic-kv-cache (default off): cache on-ball keys/values at the trained curvature, score by softmax(-d_c(q,k)/tau) with a learned or config tau, and aggregate with the gyromidpoint aggregation from gyromidpoint-attention. Implement exact C11 and CUDA single-token decode, serialize the cache curvature/tau in checkpoint metadata, and retain the existing Euclidean F16 KV cache as the deterministic control. Evaluate on a fixed needle-in-a-haystack set at 4K and 64K context plus a held-out BPC slice; report needle_recall@depth, retained_kv_bytes_per_token, latency/token and per-domain BPC. Win threshold: needle recall at the 64K target improves by >=0.05 absolute over the matched control with retained KV bytes no larger and latency/token no more than 1.25x; any BPC regression must be <= +0.005 and max_bn2 < 0.95."
+  },
+  {
+    "id": "nested-ball-curvature-ladder",
+    "goal": "G1",
+    "title": "Golden-ratio nested ball curvature ladder with learned spread",
+    "task": "Wire WuBuMath/src/math/wubu_nested_ball.c:5 and wubu_curvature_schedule.c:3 into the live shell construction: initialize per-shell curvatures from a configurable golden-ratio shell factor (--shell-scale PHI, default 1.0/off) and optimize them with a configurable spread/floor objective while preserving the existing layer curvature floors and max_bn2 guard (src/wubu_model.c:1910, 10098). Add exact C11/CUDA gradients for a scalar per-shell curvature, checkpoint metadata, and a matched control with the current floor ladder. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, reporting per-domain BPC, effective rank/capacity, max_bn2 and the scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "hyperbolic-mds-regularizer",
+    "goal": "G1",
+    "title": "Hyperbolic MDS distance-geometry regularizer for hidden states",
+    "task": "Use WuBuMath/src/math/wubu_hmds.c:28-70 and wubu_gromov_delta.c:3 to add a config-gated regularizer that pulls minibatch hidden-state geodesic distances toward a target tree/distance structure or preserves a measured relative-distance profile, behind --hmds-lambda L and --hmds-sample N (default 0/off). Implement exact C11/CUDA gradients for the stress objective, guard against degenerate pairs, and store the flag in checkpoint metadata. Keep lambda=0 as the matched control. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens per seed, held-out data/wubu_val.txt and a fixed FineWeb slice, reporting per-domain BPC, max_bn2, stress and the scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "geodesic-knn-memory",
+    "goal": "G6",
+    "title": "Geodesic k-NN recall gate for WuBuMemory",
+    "task": "Wire WuBuMath/src/math/wubu_hknn.c:14-86 (hyperbolic distance, exact top-k search, recall@k) into the WuBuMemory/retrieval path behind --geodesic-recall K (default 0, off) with a C11 + CUDA distance/top-k implementation for the on-ball memory embeddings. Build a fixed held-out memory benchmark with a deterministic query set and ground-truth labels, and compare against the live Euclidean cosine recall path at matched memory and embedding dimensions. Report recall@5, recall@20, memory bytes, latency/query and per-domain BPC for any model change; checkpoint must serialize the curvature and index parameters. Win threshold: recall@5 >= baseline + 0.05 at matched memory with latency/query <= 1.25x baseline, and no BPC regression beyond +0.005."
+  }
+]
