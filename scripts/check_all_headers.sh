@@ -383,6 +383,15 @@ def detect_regression_gates():
     return seen
 
 
+def detect_scheduler_orders():
+    text = REGRESSION_SCRIPT.read_text(encoding="utf-8")
+    orders = {}
+    for name in ("GATE_ORDER", "SCHEDULE_ORDER"):
+        match = re.search(rf'^{name}=\(([^)]*)\)', text, re.M)
+        orders[name] = match.group(1).split() if match else []
+    return orders
+
+
 def verify_manifest():
     problems = []
     disk_headers = detect_headers()
@@ -408,6 +417,18 @@ def verify_manifest():
             "missing_from_manifest": extra,
             "missing_from_disk": missing,
         })
+
+    orders = detect_scheduler_orders()
+    for name in ("GATE_ORDER", "SCHEDULE_ORDER"):
+        missing = sorted(set(manifest_gates) - set(orders[name]))
+        extra = sorted(set(orders[name]) - set(manifest_gates))
+        if missing or extra:
+            problems.append({
+                "code": EXIT_GATE_MANIFEST_DRIFT,
+                "message": f"manifest gates drifted from {name} in scripts/wubu_regression_eval.sh",
+                "missing_from_scheduler": missing,
+                "missing_from_manifest": extra,
+            })
 
     ids = [g.get("id") for g in MANIFEST["safety_gates"]]
     if len(ids) != len(set(ids)) or not ids or any(not isinstance(i, str) or not i for i in ids):

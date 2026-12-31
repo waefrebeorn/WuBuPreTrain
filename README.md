@@ -888,3 +888,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+
+- 2026-12-31: Gate FE (WuBuMath geometry audit) was in the manifest but missing from `GATE_ORDER`/`SCHEDULE_ORDER`; it is scheduled again and `check_all_headers.sh` now fails gate-manifest drift (exit 11) when a gate leaves the scheduler.
