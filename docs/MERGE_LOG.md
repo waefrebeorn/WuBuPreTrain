@@ -224,3 +224,5 @@
 - 2026-12-31: folded into main: swarm-l118-hermes-ckpt-exchange, swarm-l183-math-curvature-moe.
 
 - 2026-12-31: folded into main: swarm-l210-ingest-any-fix.
+
+- 2026-12-31: folded into main: swarm-l194-math-nest-transition-core (e5999bb; conflicts unioned in wubu_model.h/main.c/model.c, wubu-fast + header gate green).

@@ -104,5 +104,9 @@ baseline).
 
 - `make -j2 wubu-fast`
 - `./scripts/check_all_headers.sh`
+- Merge into main (e5999bb): conflicts in `include/wubu_model.h`, `src/wubu_main.c`
+  and `src/wubu_model.c` resolved as unions (shell ladder + curv-MoE + geo-audit
+  alongside nest transition); build and header manifest pass, `nest_transition`
+  stays default `0`.
 - `gcc -O2 -std=c11 -Iinclude tests/test_nest_rot.c src/wubu_nest_rot.c -lm -o /tmp/test_nest_rot && /tmp/test_nest_rot`
 - `python3 scripts/wubu_nest_transition_ab.py --train ... --steps 1000 --batch 32 --workers 2 --scale tiny --seeds 42,43,44`
