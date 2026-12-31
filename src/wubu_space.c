@@ -3799,3 +3799,197 @@ int wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d)
 {
     return jacobi_eigh_sym_sweeps(A, V, w, d, 32);
 }
+
+/* ---------------------------------------------------------------------------
+ * Lorentz hyperboloid model (sectional curvature -c).
+ *
+ * Poincare ball point u (c ||u||^2 < 1) lifts to the upper sheet of the
+ * hyperboloid {x : -x_t^2 + ||x_s||^2 = -1} via
+ *     x_t = (1 + c||u||^2) / (1 - c||u||^2)
+ *     x_s = 2 sqrt(c) u / (1 - c||u||^2)
+ * and the inverse map is
+ *     u   = x_s / (sqrt(c) (1 + x_t)).
+ * Both directions clamp the ball norm / time coordinate at the boundary so the
+ * inverse cannot divide by zero.  The Minkowski inner product is
+ *     <x, y>_L = -x_t y_t + x_s . y_s
+ * and the readout score uses -<h(u), h(p)>_L.
+ * ------------------------------------------------------------------------- */
+
+static double lorentz_safe_curv(double c)
+{
+    return (c > 0.0 && isfinite(c)) ? c : 1.0;
+}
+
+double wubu_lorentz_ball_limit(double c)
+{
+    c = lorentz_safe_curv(c);
+    double r2 = (1.0 - WUBU_BALL_EPS) / c;
+    return (r2 > 0.0) ? sqrt(r2) : 0.0;
+}
+
+static double lorentz_time_limit(double c)
+{
+    (void)c;
+    double cmax = 1.0 - WUBU_BALL_EPS;
+    if (cmax <= 0.0) return 1.0;
+    /* (1 + c r^2)/(1 - c r^2) evaluated at c r^2 = 1 - eps */
+    return (1.0 + cmax) / (1.0 - cmax);
+}
+
+void wubu_lorentz_poincare_to_hyperboloid(double c, const double *u, size_t d,
+                                          double *x_s, double *x_t)
+{
+    c = lorentz_safe_curv(c);
+    double r2 = wubu_vec_norm_sq(u, d);
+    double cmax = 1.0 - WUBU_BALL_EPS;
+    double scale = 1.0;
+    if (c * r2 > cmax && r2 > 0.0) scale = sqrt(cmax / (c * r2));
+    double r2c = r2 * scale * scale;
+    double a = 1.0 - c * r2c;
+    if (a < WUBU_BALL_EPS) a = WUBU_BALL_EPS;
+    double sc = sqrt(c);
+    if (x_s) {
+        for (size_t i = 0; i < d; i++) x_s[i] = (2.0 * sc * scale * u[i]) / a;
+    }
+    double t = (1.0 + c * r2c) / a;
+    double tmax = lorentz_time_limit(c);
+    if (!isfinite(t) || t > tmax) t = tmax;
+    if (t < 1.0) t = 1.0;
+    if (x_t) *x_t = t;
+}
+
+int wubu_lorentz_hyperboloid_to_poincare(double c, double x_t, const double *x_s,
+                                         size_t d, double *out)
+{
+    if (!out || !x_s || d == 0u) return -1;
+    c = lorentz_safe_curv(c);
+    double tmax = lorentz_time_limit(c);
+    if (!isfinite(x_t)) return -2;
+    if (x_t < 1.0) x_t = 1.0;
+    if (x_t > tmax) x_t = tmax;
+    double denom = sqrt(c) * (1.0 + x_t);
+    if (!(denom > 0.0)) return -3;
+    for (size_t i = 0; i < d; i++) out[i] = x_s[i] / denom;
+    return 0;
+}
+
+double wubu_lorentz_minkowski_dot(double x_t, const double *x_s,
+                                  double y_t, const double *y_s, size_t d)
+{
+    double dot = 0.0;
+    for (size_t i = 0; i < d; i++) dot += x_s[i] * y_s[i];
+    return dot - x_t * y_t;
+}
+
+/* Smooth radial map into the ball: u = x * (L tanh(||x||/s) / ||x||), with
+ * L = sqrt((1 - eps)/c) the ball radius and s = sqrt(d) the natural ambient
+ * RMS-norm scale.  Typical hidden states map near L*tanh(1) ~ 0.76 L, well
+ * away from the boundary clamp, while preserving direction. */
+static void lorentz_proj_radial(double c, double r, double s, double *h, double *hp)
+{
+    double L = wubu_lorentz_ball_limit(c);
+    if (!(r > 1e-12) || !(L > 0.0) || !(s > 0.0)) {
+        *h = (L > 0.0) ? 1.0 : 0.0;
+        *hp = 0.0;
+        return;
+    }
+    double th = tanh(r / s);
+    double phi = L * th;
+    *h = phi / r;
+    double dphi = (L / s) * (1.0 - th * th);
+    *hp = (dphi * r - phi) / (r * r);
+}
+
+void wubu_lorentz_project_to_ball(double c, const double *x, double *u, size_t d)
+{
+    c = lorentz_safe_curv(c);
+    double r = sqrt(wubu_vec_norm_sq(x, d));
+    double h = 1.0, hp = 0.0;
+    lorentz_proj_radial(c, r, sqrt((double)d), &h, &hp);
+    (void)hp;
+    for (size_t i = 0; i < d; i++) u[i] = x[i] * h;
+}
+
+void wubu_lorentz_project_to_ball_bwd(double c, const double *x, const double *du,
+                                      double *dx_acc, size_t d)
+{
+    c = lorentz_safe_curv(c);
+    double r = sqrt(wubu_vec_norm_sq(x, d));
+    double h = 1.0, hp = 0.0;
+    lorentz_proj_radial(c, r, sqrt((double)d), &h, &hp);
+    double dot = 0.0;
+    for (size_t i = 0; i < d; i++) dot += x[i] * du[i];
+    double coef = (r > 1e-12) ? (hp * dot / r) : 0.0;
+    for (size_t i = 0; i < d; i++) dx_acc[i] += h * du[i] + coef * x[i];
+}
+
+double wubu_lorentz_score(double c, const double *u, const double *p, size_t d)
+{
+    c = lorentz_safe_curv(c);
+    double ru = wubu_vec_norm_sq(u, d);
+    double rp = wubu_vec_norm_sq(p, d);
+    double cmax = 1.0 - WUBU_BALL_EPS;
+    double su = 1.0, sp = 1.0;
+    if (c * ru > cmax && ru > 0.0) su = sqrt(cmax / (c * ru));
+    if (c * rp > cmax && rp > 0.0) sp = sqrt(cmax / (c * rp));
+    double ur2 = ru * su * su;
+    double pr2 = rp * sp * sp;
+    double au = 1.0 - c * ur2;
+    double ap = 1.0 - c * pr2;
+    if (au < WUBU_BALL_EPS) au = WUBU_BALL_EPS;
+    if (ap < WUBU_BALL_EPS) ap = WUBU_BALL_EPS;
+    double cross = 0.0;
+    for (size_t i = 0; i < d; i++) cross += u[i] * p[i];
+    cross *= su * sp;
+    double ht_u = (1.0 + c * ur2) / au;
+    double ht_p = (1.0 + c * pr2) / ap;
+    double ht_max = lorentz_time_limit(c);
+    if (ht_u > ht_max) ht_u = ht_max;
+    if (ht_p > ht_max) ht_p = ht_max;
+    double hs_dot = 4.0 * c * cross / (au * ap);
+    return ht_u * ht_p - hs_dot;
+}
+
+double wubu_lorentz_score_bwd(double c, const double *u, const double *p,
+                              double dscore, double *du_acc, double *dp_acc, size_t d)
+{
+    c = lorentz_safe_curv(c);
+    double ru = wubu_vec_norm_sq(u, d);
+    double rp = wubu_vec_norm_sq(p, d);
+    double cmax = 1.0 - WUBU_BALL_EPS;
+    double su = 1.0, sp = 1.0;
+    if (c * ru > cmax && ru > 0.0) su = sqrt(cmax / (c * ru));
+    if (c * rp > cmax && rp > 0.0) sp = sqrt(cmax / (c * rp));
+    double ur2 = ru * su * su;
+    double pr2 = rp * sp * sp;
+    double au = 1.0 - c * ur2;
+    double ap = 1.0 - c * pr2;
+    if (au < WUBU_BALL_EPS) au = WUBU_BALL_EPS;
+    if (ap < WUBU_BALL_EPS) ap = WUBU_BALL_EPS;
+    double cross = 0.0;
+    for (size_t i = 0; i < d; i++) cross += su * u[i] * sp * p[i];
+    double ht_u = (1.0 + c * ur2) / au;
+    double ht_p = (1.0 + c * pr2) / ap;
+    double ht_max = lorentz_time_limit(c);
+    if (ht_u > ht_max) ht_u = ht_max;
+    if (ht_p > ht_max) ht_p = ht_max;
+    double score = ht_u * ht_p - 4.0 * c * cross / (au * ap);
+    if (dscore == 0.0) return score;
+    if (du_acc) {
+        double coef = 4.0 * c * dscore / (au * au * ap);
+        for (size_t i = 0; i < d; i++) {
+            double ui = su * u[i], pi = sp * p[i];
+            double g = coef * ((1.0 + c * pr2) * ui - au * pi - 2.0 * c * cross * ui);
+            du_acc[i] += g * su;
+        }
+    }
+    if (dp_acc) {
+        double coef = 4.0 * c * dscore / (ap * ap * au);
+        for (size_t i = 0; i < d; i++) {
+            double ui = su * u[i], pi = sp * p[i];
+            double g = coef * ((1.0 + c * ur2) * pi - ap * ui - 2.0 * c * cross * pi);
+            dp_acc[i] += g * sp;
+        }
+    }
+    return score;
+}
