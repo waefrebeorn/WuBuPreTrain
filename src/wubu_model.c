@@ -2007,6 +2007,84 @@ static double wubu_curvature_from_alpha(const WuBuConfig *cfg, double alpha, uin
     return wubu_bounded_curvature(cfg, c, layer);
 }
 
+/* Golden-ratio nested-shell curvature initialization (WuBuMath nested_ball):
+ * c_l = 2 * c_min_base * shell_scale^l, clamped inside the Poincare ball and
+ * never below the existing per-layer curvature floor. shell_scale <= 0 or 1
+ * leaves the caller on the legacy 2*floor ladder. */
+double wubu_shell_curvature_init(const WuBuConfig *cfg, uint32_t layer)
+{
+    const double base = 2.0 * effective_c_min_base(cfg);
+    const double s = (cfg && cfg->shell_scale > 0.0f) ? (double)cfg->shell_scale : 1.0;
+    double c = base * pow(s, (double)layer);
+    const double floor_c = layer_curvature_floor(cfg, layer);
+    if (c < floor_c) c = floor_c;
+    return wubu_bounded_curvature(cfg, c, layer);
+}
+
+/* Exact shell curvature objective over a scalar per-shell curvature vector.
+ * Gradients are returned w.r.t. the scalar curvatures c_l (not alpha_l); the
+ * caller multiplies by d c_l / d alpha_l = sigmoid(alpha_l). The objective is
+ *   (1) log-capital ratio spread: (log c_{l+1} - log c_l - log shell_scale)^2
+ *   (2) schedule target:           (log c_l - log target_l(step))^2
+ *   (3) one-sided floor hinge:     relu(floor_l - c_l)^2 / floor_l^2
+ * where target_l(step) = 2*c_min_base*shell_scale^l * exp(-decay*max(0,step-warmup))
+ * is clamped to [floor_l, ball upper bound]. */
+double wubu_shell_curvature_objective(const WuBuConfig *cfg, const double *curv,
+                                      double *grad_curv, uint32_t n_layers,
+                                      uint64_t step)
+{
+    const double lambda = (cfg && cfg->shell_spread_lambda > 0.0f)
+                        ? (double)cfg->shell_spread_lambda : 0.0;
+    if (!cfg || !curv || n_layers == 0u || lambda <= 0.0) {
+        if (grad_curv && n_layers > 0u)
+            for (uint32_t i = 0; i < n_layers; i++) grad_curv[i] = 0.0;
+        return 0.0;
+    }
+    const double s = (cfg->shell_scale > 0.0f) ? (double)cfg->shell_scale : 1.0;
+    const double logs = (s > 0.0) ? log(s) : 0.0;
+    const double base = 2.0 * effective_c_min_base(cfg);
+    const uint64_t warm = (uint64_t)cfg->shell_schedule_warmup;
+    const double decay = (cfg->shell_schedule_decay > 0.0f)
+                       ? (double)cfg->shell_schedule_decay : 0.0;
+    const double t_eff = (step > warm) ? (double)(step - warm) : 0.0;
+    const double sched = (decay > 0.0) ? exp(-decay * t_eff) : 1.0;
+
+    double objective = 0.0;
+    if (grad_curv)
+        for (uint32_t i = 0; i < n_layers; i++) grad_curv[i] = 0.0;
+    for (uint32_t l = 0u; l < n_layers; l++) {
+        const double c = (curv[l] > 1e-30) ? curv[l] : 1e-30;
+        const double fl = layer_curvature_floor(cfg, l);
+        const double eps = (fl * 1e-6 > DBL_EPSILON * 64.0)
+                         ? fl * 1e-6 : DBL_EPSILON * 64.0;
+        const double upper = 1.0 / (1.0 + eps);
+        double target = base * pow(s, (double)l) * sched;
+        if (target < fl) target = fl;
+        if (target > upper) target = upper;
+        if (target < 1e-30) target = 1e-30;
+        const double dl = log(c) - log(target);
+        objective += dl * dl;
+        if (grad_curv) grad_curv[l] += (2.0 * dl) / c;
+        if (l + 1u < n_layers) {
+            const double c2 = (curv[l + 1u] > 1e-30) ? curv[l + 1u] : 1e-30;
+            const double dr = log(c2) - log(c) - logs;
+            objective += dr * dr;
+            if (grad_curv) {
+                grad_curv[l]      += (-2.0 * dr) / c;
+                grad_curv[l + 1u] += ( 2.0 * dr) / c2;
+            }
+        }
+        if (c < fl) {
+            const double df = (fl - c) / fl;
+            objective += df * df;
+            if (grad_curv) grad_curv[l] += (-2.0 * df) / fl;
+        }
+    }
+    if (grad_curv)
+        for (uint32_t i = 0; i < n_layers; i++) grad_curv[i] *= lambda;
+    return lambda * objective;
+}
+
 static inline double wubu_ball_norm_limit(const WuBuConfig *cfg)
 {
     const double floor_c = effective_c_min_base(cfg);
@@ -2496,6 +2574,10 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.llb_q_max = 0.90f;
     c.llb_stem_r0 = 0.75f;
     c.layer_transport = 0u;
+    c.shell_scale = 1.0f;
+    c.shell_spread_lambda = 0.0f;
+    c.shell_schedule_warmup = 0u;
+    c.shell_schedule_decay = 0.0f;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -3022,7 +3104,9 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         uint32_t lmap = (cfg->share_every2 != 0u) ? (uint32_t)(p * 2u) : (uint32_t)p;
         if (lmap >= cfg->n_layers) lmap = cfg->n_layers - 1u;
         alpha_layer_target[p] = alpha_from_curvature_layer(&m->cfg,
-            2.0 * layer_curvature_floor(&m->cfg, lmap), lmap);
+            (m->cfg.shell_scale > 0.0f && m->cfg.shell_scale != 1.0f)
+                ? wubu_shell_curvature_init(&m->cfg, lmap)
+                : 2.0 * layer_curvature_floor(&m->cfg, lmap), lmap);
     }
     const size_t prev_heads = (size_t)cfg->n_heads;
     double prev_head_target[prev_heads];
@@ -3078,7 +3162,9 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->lo_delta_be != SIZE_MAX) {
             for (size_t h = 0; h < (size_t)cfg->n_heads; h++) lp[m->lo_delta_be + h] = -1.5f;
         }
-        double c_init = 2.0 * layer_curvature_floor(&m->cfg, l);
+        double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
+                      ? wubu_shell_curvature_init(&m->cfg, l)
+                      : 2.0 * layer_curvature_floor(&m->cfg, l);
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
@@ -10682,6 +10768,30 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
     }
 
     if (!m->cfg.euclidean_mode) {
+        /* Golden-ratio nested-shell spread/floor objective (exact scalar curvature gradient). */
+        if (m->cfg.shell_spread_lambda > 0.0f && L_phys > 0u) {
+            double c_arr[WUBU_MODEL_MAX_LAYERS], g_arr[WUBU_MODEL_MAX_LAYERS];
+            const uint32_t Lc = (uint32_t)((L_phys < WUBU_MODEL_MAX_LAYERS)
+                                           ? L_phys : WUBU_MODEL_MAX_LAYERS);
+            for (uint32_t l = 0u; l < Lc; l++) {
+                c_arr[l] = wubu_layer_curvature(m, l);
+                g_arr[l] = 0.0;
+            }
+            (void)wubu_shell_curvature_objective(&m->cfg, c_arr, g_arr, Lc, m->step);
+            double suffix = 0.0;
+            for (size_t ll = L_phys; ll-- > 0u;) {
+                const size_t l = (ll < WUBU_MODEL_MAX_LAYERS)
+                               ? ll : WUBU_MODEL_MAX_LAYERS - 1u;
+                const double alpha_eff = wubu_alpha_eff_layer(m, l);
+                double g_alpha = g_arr[l] * sigmoid_d(alpha_eff);
+                if (m->cfg.curv_delta_res != 0u) {
+                    suffix += g_alpha;
+                    g_alpha = suffix;
+                }
+                const size_t c_idx = m->off_layers + l * m->layer_stride + m->lo_alpha_c;
+                grad[c_idx] += g_alpha;
+            }
+        }
         for (size_t l = 0; l < L_phys; l++) {
             size_t c_idx = m->off_layers + l * m->layer_stride + m->lo_alpha_c;
             if (holo_c) wubu_holo_add(&holo_c[l], grad[c_idx]);
@@ -10705,7 +10815,8 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
             }
         }
         /* Recompute gnorm if hclip / curvature prior / grad cap modified curvature gradients */
-        if (hclip_riem > 0.0 || m->cfg.curv_prior_lambda > 0.0f || m->cfg.curv_grad_cap > 0.0f) {
+        if (hclip_riem > 0.0 || m->cfg.curv_prior_lambda > 0.0f ||
+            m->cfg.shell_spread_lambda > 0.0f || m->cfg.curv_grad_cap > 0.0f) {
             gnorm2 = wubu_grad_norm2_f64_simd(grad, m->n_params);
             gnorm  = sqrt(gnorm2);
         }
@@ -14878,6 +14989,12 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
         h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
     }
+    if (cfg->shell_scale != 1.0f) {
+        h = fnv1a_update(h, &cfg->shell_scale, sizeof(cfg->shell_scale));
+        h = fnv1a_update(h, &cfg->shell_spread_lambda, sizeof(cfg->shell_spread_lambda));
+        h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
+        h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
+    }
     return h;
 }
 
@@ -15145,6 +15262,10 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "llb_q_max",             WUBU_KV_F32, &m->cfg.llb_q_max,            4u, &n_kv);
     err |= bb_append_kv(&payload, "llb_stem_r0",           WUBU_KV_F32, &m->cfg.llb_stem_r0,          4u, &n_kv);
     err |= bb_append_kv(&payload, "layer_transport",       WUBU_KV_U32, &m->cfg.layer_transport,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "shell_scale",           WUBU_KV_F32, &m->cfg.shell_scale,          4u, &n_kv);
+    err |= bb_append_kv(&payload, "shell_spread_lambda",   WUBU_KV_F32, &m->cfg.shell_spread_lambda,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
+    err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -15704,6 +15825,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("huginn_bridge")) cfg.huginn_bridge = u;
                 else if (!override_cfg && MATCH_KEY("llb")) cfg.llb = u;
                 else if (!override_cfg && MATCH_KEY("layer_transport")) cfg.layer_transport = u;
+                else if (!override_cfg && MATCH_KEY("shell_schedule_warmup")) cfg.shell_schedule_warmup = u;
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
@@ -15727,6 +15849,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("c_min_base"))        cfg.c_min_base        = f;
                 else if (MATCH_KEY("curv_init_frac"))    cfg.curv_init_frac    = f;
                 else if (MATCH_KEY("c_min_ratio"))       cfg.c_min_ratio       = f;
+                else if (MATCH_KEY("shell_scale"))       cfg.shell_scale       = f;
+                else if (MATCH_KEY("shell_spread_lambda")) cfg.shell_spread_lambda = f;
+                else if (MATCH_KEY("shell_schedule_decay")) cfg.shell_schedule_decay = f;
             else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
             else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
             else if (MATCH_KEY("patch_ctx_scale"))      cfg.patch_ctx_scale      = f;

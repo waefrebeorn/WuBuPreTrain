@@ -36,7 +36,7 @@ Core metric, Möbius, exponential/logarithm, Lorentz, nested, rotational and tra
 | `src/math/wubu_cancelfree.c:3` | `wubu_cf_poincare_dist` | Cancellation-free Poincaré distance d_c(u,v) via the stable 1+2c//u-v//²/((1-c//u//²)(1-c//v//²)) form. | `src/wubu_space.c:629` | **PARTIAL** | BPC |
 | `src/math/wubu_cancelfree.c:14` | `wubu_cf_lorentz_dist` | Cancellation-free Lorentz distance acosh(-<u,v>_L). | `src/wubu_sphere_layers.c:684` | **PARTIAL** | BPC |
 | `src/math/wubu_curvature.c:3` | `wubu_curvature_step` | Bounded scalar-curvature gradient step K <- clip(K - lr*grad, Kmin, Kmax). | `src/wubu_model.c:1910` | **WIRED** | BPC |
-| `src/math/wubu_curvature_schedule.c:3` | `wubu_curvature_schedule` | Warmup + exponential curvature schedule K(t)=K_init*exp(-0.1t) clamped to [K_min,K_max]. | `src/wubu_model.c:9471 (LR schedule)` | **PARTIAL** | BPC |
+| `src/math/wubu_curvature_schedule.c:3` | `wubu_curvature_schedule` | Warmup + exponential curvature schedule K(t)=K_init*exp(-0.1t) clamped to [K_min,K_max]. | `src/wubu_model.c` (`shell_schedule_warmup`/`shell_schedule_decay` target in `wubu_shell_curvature_objective`, CPU+CUDA) | **WIRED** | BPC |
 | `src/math/wubu_dualquat.c:20` | `wubu_dq_create` | Build a unit dual quaternion from axis-angle rotation and 3-vector translation. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_dualquat.c:42` | `wubu_dq_get_translation` | Extract translation t=2*q_d*conj(q_r) from a dual quaternion. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_dualquat.c:56` | `wubu_dq_transform` | Apply a dual-quaternion rigid transform (rotation + translation) to a 3D point. | none | **PRESENT-UNWIRED** | BPC/capacity |
@@ -101,7 +101,7 @@ Core metric, Möbius, exponential/logarithm, Lorentz, nested, rotational and tra
 | `src/math/wubu_mobius_scalar.c:4` | `wubu_mobius_scalar` | Möbius scalar multiplication r (x) x. | `src/wubu_space.c:514 (curvature rescale)` | **WIRED** | BPC |
 | `src/math/wubu_mrp.c:4` | `wubu_quat_to_mrp` | Convert unit quaternion to modified Rodrigues parameters. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_mrp.c:11` | `wubu_mrp_to_quat` | Convert modified Rodrigues parameters to unit quaternion. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_nested_ball.c:5` | `wubu_nested_scale` | Rescale a point by golden-ratio shell factor phi^level via Möbius scalar multiplication. | `src/wubu_space.c:21` | **PARTIAL** | capacity |
+| `src/math/wubu_nested_ball.c:5` | `wubu_nested_scale` | Rescale a point by golden-ratio shell factor phi^level via Möbius scalar multiplication. | `src/wubu_model.c` (`wubu_shell_curvature_init` golden-ratio per-shell curvature ladder) | **WIRED** | capacity |
 | `src/math/wubu_parallel_transport.c:17` | `wubu_lambda_factor` | Conformal factor lambda_x=2/(1-c//x//²). | `src/wubu_space.c:488,2538; src/wubu_model.c:2025` | **PARTIAL** | BPC/capacity |
 | `src/math/wubu_parallel_transport.c:38` | `wubu_parallel_transport_to_p` | Parallel transport a tangent vector from origin to point p. | `src/wubu_space.c:488,2538; src/wubu_model.c:2025` | **PARTIAL** | BPC/capacity |
 | `src/math/wubu_parallel_transport.c:59` | `wubu_parallel_transport_to_origin` | Parallel transport a tangent vector from point p to origin. | `src/wubu_space.c:488` | **WIRED** | BPC |

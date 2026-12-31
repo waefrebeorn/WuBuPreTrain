@@ -230,6 +230,14 @@ typedef struct WuBuConfig {
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
     uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
+    /* Golden-ratio nested-shell curvature ladder (off by default: shell_scale=1.0).
+     * shell_scale > 0 and != 1 initializes per-shell curvature c_l = 2*c_min_base*shell_scale^l
+     * (preserving the layer curvature floor), and shell_spread_lambda > 0 adds an exact
+     * objective over the log-capital ratio spread, a schedule target and the floor. */
+    float    shell_scale;           /* per-shell curvature scale factor (1.0 = off, --shell-scale) */
+    float    shell_spread_lambda;   /* spread/floor objective weight (0 = off, --shell-spread-lambda) */
+    uint32_t shell_schedule_warmup; /* curvature schedule warmup steps (0 = no warmup) */
+    float    shell_schedule_decay;  /* per-step exponential schedule decay (0 = off) */
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -914,6 +922,12 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg);
  * checkpoints written before those fields joined the fingerprint. New saves use
  * wubu_config_fingerprint(); genuine architecture mismatches still fail both. */
 uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg);
+
+/* Golden-ratio nested-shell curvature initialization and exact spread/floor objective. */
+double wubu_shell_curvature_init(const WuBuConfig *cfg, uint32_t layer);
+double wubu_shell_curvature_objective(const WuBuConfig *cfg, const double *curv,
+                                      double *grad_curv, uint32_t n_layers,
+                                      uint64_t step);
 
 /* Atomic journaled checkpoint save + FNV-1a checksummed load & mmap zero-copy load */
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);
