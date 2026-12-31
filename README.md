@@ -1,6 +1,6 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md).
+Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json).
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
 
