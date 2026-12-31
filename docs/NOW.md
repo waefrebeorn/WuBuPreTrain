@@ -103,6 +103,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Mixture-of-curvature experts with token routing
 
 ## Recent results
+- swarm_l182_math_curvature_token_router: GOAL G1 | OUTCOME negative | METRIC curv_router_top1_val_bpc 2.1315 -> 2.1858 (+0.05427; 95% CI [+0.04558,+0.06295]; code/literature/plato/shakespeare/fineweb all worse; CPU seeds 42-44 2.0M tok matched, params 1,053,060 identical, Pareto NOT A WIN; landed default-off, CUDA uncompiled here) (worker-reported)
 - swarm_l167_audit_AC_1798657251: GOAL G5 | OUTCOME neutral | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
 - swarm_l170_usable_design_fix: GOAL G7 | OUTCOME win | METRIC usable_scorecard_contract_gaps 5 -> 0 (worker-reported)
 - swarm_l173_math_mine: GOAL G1 | OUTCOME neutral | METRIC math_constructs_inventoried 0 -> 31 (worker-reported)
