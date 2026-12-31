@@ -7211,11 +7211,28 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
     const double inv_T = last_pos_only ? 1.0 : (1.0 / (double)T);
     const double zl = (include_z_loss && !last_pos_only && m->cfg.z_loss > 0.0f) ? (double)m->cfg.z_loss : 0.0;
+    float bias_zero[WUBU_MODEL_MAX_VOCAB];
+    float bias_row[WUBU_MODEL_MAX_VOCAB];
+    const bool bias_eval = (!grad_accum && m->logit_bias_fn);
+    if (bias_eval) memset(bias_zero, 0, V * sizeof(float));
     for (size_t t = 0; t < T; t++) {
         if (last_pos_only && t + 1u < T) continue;
-        total_loss += wubu_softmax_ce_row_simd(
-            logits + t * V, lm_b, V, tokens[t + 1], softcap, zl, inv_T,
-            grad_accum ? (grad_accum + m->off_lm_b) : NULL, m->cfg.fastpath);
+        if (bias_eval) {
+            for (size_t v = 0; v < V; v++) {
+                double z = (double)logits[t * V + v] + (double)lm_b[v];
+                if (softcap > 0.0) z = softcap * tanh(z / softcap);
+                bias_row[v] = (float)z;
+            }
+            (void)m->logit_bias_fn(m->logit_bias_user, tokens, t + 1u,
+                                   m->logit_bias_gain, bias_row, (uint32_t)V);
+            total_loss += wubu_softmax_ce_row_simd(
+                bias_row, bias_zero, V, tokens[t + 1], 0.0, zl, inv_T,
+                NULL, m->cfg.fastpath);
+        } else {
+            total_loss += wubu_softmax_ce_row_simd(
+                logits + t * V, lm_b, V, tokens[t + 1], softcap, zl, inv_T,
+                grad_accum ? (grad_accum + m->off_lm_b) : NULL, m->cfg.fastpath);
+        }
     }
     if (last_pos_only && T > 1u && grad_accum) {
         memset(logits, 0, (T - 1u) * V * sizeof(float));
@@ -13680,6 +13697,9 @@ typedef struct {
     uint64_t *ngram_set;    /* [ngram_slots] emitted n-gram hashes */
     uint32_t ngram_len;     /* cfg.output_ngram_ban (0/1 = disabled) */
     uint32_t ngram_slots;   /* power of two, derived from hist_cap */
+    uint8_t *bias_ctx;      /* trailing context bytes for the logit-bias hook */
+    uint32_t bias_cap;      /* ring capacity = cfg.logit_bias_ctx_window */
+    size_t bias_len;        /* valid bytes in bias_ctx */
     uint64_t steps;         /* decoded steps since begin */
     uint64_t repeat_penalized;
     uint64_t ngram_banned;
@@ -13866,6 +13886,8 @@ static void wubu_decode_drift_step(WuBuDecodeMachine *dm)
     }
 }
 
+static void wubu_decode_bias_push(WuBuDecodeMachine *dm, uint8_t tok);
+
 static int wubu_decode_begin_arena(WuBuDecodeMachine *dm, const WuBuModel *m,
                                    const char *prompt, uint64_t seed, uint64_t stream_domain,
                                    WuBuDecodeArena *arena)
@@ -13881,22 +13903,37 @@ static int wubu_decode_begin_arena(WuBuDecodeMachine *dm, const WuBuModel *m,
                     fabsf(m->cfg.lm_output_scale - 1.0f) > 1e-6f)
                  ? (double)m->cfg.lm_output_scale : 1.0;
     if (!isfinite(dm->lm_scale)) return -2;
-    if (wubu_state_init(&dm->st, &m->cfg) != 0) return -3;
+    dm->bias_cap = (m->logit_bias_fn != NULL) ? m->logit_bias_ctx_window : 0u;
+    if (dm->bias_cap > 0u) {
+        dm->bias_ctx = (uint8_t *)calloc((size_t)dm->bias_cap, 1u);
+        if (!dm->bias_ctx) return -3;
+    }
+    if (wubu_state_init(&dm->st, &m->cfg) != 0) {
+        free(dm->bias_ctx);
+        dm->bias_ctx = NULL;
+        return -3;
+    }
     if (wubu_decode_guards_init(dm) != 0) {
         wubu_state_free(&dm->st);
+        free(dm->bias_ctx);
+        dm->bias_ctx = NULL;
         return -3;
     }
     dm->prompt_len = strlen(prompt);
     if (dm->prompt_len == 0u) {
         wubu_step_token(m, &dm->st, (uint8_t)'\n', dm->logits);
+        wubu_decode_bias_push(dm, (uint8_t)'\n');
     } else {
         for (size_t i = 0u; i < dm->prompt_len; i++) {
             if (wubu_stop_requested()) {
                 wubu_decode_guards_free(dm);
                 wubu_state_free(&dm->st);
+                free(dm->bias_ctx);
+                dm->bias_ctx = NULL;
                 return -4;
             }
             wubu_step_token(m, &dm->st, (uint8_t)prompt[i], dm->logits);
+            wubu_decode_bias_push(dm, (uint8_t)prompt[i]);
         }
     }
     dm->ready = true;
@@ -13914,6 +13951,8 @@ static void wubu_decode_end(WuBuDecodeMachine *dm)
     if (!dm) return;
     if (dm->ready || dm->m) wubu_state_free(&dm->st);
     wubu_decode_guards_free(dm);
+    free(dm->bias_ctx);
+    dm->bias_ctx = NULL;
     memset(dm, 0, sizeof(*dm));
 }
 
@@ -13925,6 +13964,17 @@ static void wubu_decode_cancel(WuBuDecodeMachine *dm)
 static bool wubu_decode_stopped(const WuBuDecodeMachine *dm)
 {
     return !dm || dm->cancelled || wubu_stop_requested();
+}
+
+static void wubu_decode_bias_push(WuBuDecodeMachine *dm, uint8_t tok)
+{
+    if (!dm || !dm->bias_ctx || dm->bias_cap == 0u) return;
+    if (dm->bias_len < (size_t)dm->bias_cap) {
+        dm->bias_ctx[dm->bias_len++] = tok;
+    } else {
+        memmove(dm->bias_ctx, dm->bias_ctx + 1u, (size_t)dm->bias_cap - 1u);
+        dm->bias_ctx[dm->bias_cap - 1u] = tok;
+    }
 }
 
 static void wubu_decode_queue_flush(WuBuDecodeMachine *dm)
@@ -14088,10 +14138,16 @@ static int wubu_decode_next(WuBuDecodeMachine *dm, double temperature, double to
             }
         }
     }
+    if (dm->m->logit_bias_fn) {
+        (void)dm->m->logit_bias_fn(dm->m->logit_bias_user, dm->bias_ctx,
+                                   dm->bias_len, dm->m->logit_bias_gain,
+                                   scaled, (uint32_t)V);
+    }
     wubu_decode_apply_guards(dm, scaled, V);
     int rc = sample_logits(scaled, V, temperature, top_p, &dm->rng, out_tok);
     if (rc != 0) return rc;
     wubu_step_token(dm->m, &dm->st, *out_tok, dm->logits);
+    wubu_decode_bias_push(dm, *out_tok);
     dm->steps++;
     wubu_decode_guards_observe(dm, *out_tok);
     wubu_decode_drift_step(dm);
@@ -14132,6 +14188,16 @@ static int wubu_decode_batch_step(WuBuDecodeMachine *const *dms, uint32_t n,
     }
     if (out_produced) *out_produced = produced;
     return rc;
+}
+
+void wubu_model_set_logit_bias(WuBuModel *m, WuBuLogitBiasFn fn, void *user,
+                               double gain, uint32_t ctx_window)
+{
+    if (!m) return;
+    m->logit_bias_fn = fn;
+    m->logit_bias_user = user;
+    m->logit_bias_gain = (fn && isfinite(gain)) ? gain : 0.0;
+    m->logit_bias_ctx_window = (fn && ctx_window > 0u) ? ctx_window : 0u;
 }
 
 static int wubu_generation_limit(const WuBuModel *m, uint64_t requested)

@@ -105,6 +105,12 @@ int  wubu_chain_append_jsonl(WuBuChainLedger *log, const char *path);
 /* Load a JSONL chain written by the plain write/append helpers and verify
  * every link.  Returns 0 when the file is a valid chain prefix. */
 int  wubu_chain_load_jsonl(WuBuChainLedger *log, const char *path);
+/* External head anchor persisted next to the ledger (`<path>.anchor`):
+ * stores the row count and tip digest so a trailing truncation is rejected. */
+int  wubu_chain_write_anchor(const WuBuChainLedger *log, const char *path);
+/* Returns 0 when the anchor matches, 1 when no anchor exists (legacy ledger),
+ * and -1 on a count/head mismatch or read error. */
+int  wubu_chain_check_anchor(const WuBuChainLedger *log, const char *path);
 
 #ifdef __cplusplus
 }

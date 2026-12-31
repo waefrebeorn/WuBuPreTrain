@@ -827,8 +827,6 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
-- 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
-
-- 2026-12-31: folded into main: swarm-l190-math-deep-tests.
-
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
+
+- 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
