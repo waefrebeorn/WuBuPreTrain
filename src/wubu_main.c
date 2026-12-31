@@ -318,6 +318,8 @@ typedef struct {
     int            shell_schedule_warmup;
     bool           has_shell_schedule_decay;
     double         shell_schedule_decay;
+    bool           has_nest_transition;
+    int            nest_transition;
     bool           has_huginn;
     bool           huginn;
     bool           has_huginn_gamma_m;
@@ -418,6 +420,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_shell_spread_lambda) cfg->shell_spread_lambda = (float)o->shell_spread_lambda;
     if (o->has_shell_schedule_warmup) cfg->shell_schedule_warmup = (uint32_t)o->shell_schedule_warmup;
     if (o->has_shell_schedule_decay) cfg->shell_schedule_decay = (float)o->shell_schedule_decay;
+    if (o->has_nest_transition)  cfg->nest_transition = (uint32_t)o->nest_transition;
     if (o->has_huginn)           cfg->huginn         = o->huginn ? 1u : 0u;
     if (o->has_huginn_gamma_m)   cfg->huginn_gamma_m = (float)o->huginn_gamma_m;
     if (o->has_huginn_gamma_a)   cfg->huginn_gamma_a = (float)o->huginn_gamma_a;
@@ -6688,6 +6691,14 @@ int main(int argc, char **argv)
             pretrain_ov.shell_schedule_decay = atof(argv[++i]);
             if (pretrain_ov.shell_schedule_decay < 0.0) pretrain_ov.shell_schedule_decay = 0.0;
             pretrain_ov.has_shell_schedule_decay = true;
+        }
+        else if (strcmp(argv[i], "--nest-transition") == 0) {
+            pretrain_ov.nest_transition = 1;
+            pretrain_ov.has_nest_transition = true;
+        }
+        else if (strcmp(argv[i], "--nest-transition-identity") == 0) {
+            pretrain_ov.nest_transition = 2;
+            pretrain_ov.has_nest_transition = true;
         }
         else if (strcmp(argv[i], "--llb-dt") == 0 && i + 1 < argc) {
             pretrain_ov.llb_dt = atof(argv[++i]);

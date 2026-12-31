@@ -109,6 +109,7 @@ MANIFEST = {
         "wubu_nemo_opt.h",
         "wubu_nemo_speech.h",
         "wubu_nest_merge.h",
+        "wubu_nest_rot.h",
         "wubu_omni.h",
         "wubu_omni_canvas.h",
         "wubu_omni_reason.h",
