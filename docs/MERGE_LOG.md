@@ -186,3 +186,5 @@
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
 - 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
+
+- 2026-12-31: folded into main: swarm-l190-math-deep-tests.
