@@ -115,10 +115,10 @@ No BPC delta is claimed here: the task audited code and literature and created e
 `tests/test_hyperbolic_analytics.c` do not exist at HEAD of WuBuPreTrain, so the
 gradient/exp/log/transport/curvature invariants they described were re-derived
 from closed forms and landed as `include/wubu_geo_audit.h` /
-`src/wubu_geo_audit.c` behind `--geo-audit` (default off), the every-N-steps
+`src/wubu_geo_audit.c` behind `--geo-audit` (default on), the every-N-steps
 hook in `src/wubu_model.c` and `src/wubu_gpu_train_loop.c`, the C11 test
 `tests/test_wubu_geo_audit.c`, and gate `FE`. The task's `wubu_riem_egrad2rgrad`
 name does not exist; the audit targets the real production symbol
-`wubu_riem_riemannian_grad`. The GPU parity A/B was not runnable in the
-worktree (no CUDA device, no `data/wubu_train.txt`), so the flag stays disabled;
-numbers and verification are in [`docs/GEO_AUDIT.md`](GEO_AUDIT.md).
+`wubu_riem_riemannian_grad`. The GPU parity A/B could not run in the worktree
+(no CUDA device, no `data/wubu_train.txt`) and is queued under `## needs-gpu`
+in `docs/NOW.md`; numbers and verification are in [`docs/GEO_AUDIT.md`](GEO_AUDIT.md).
