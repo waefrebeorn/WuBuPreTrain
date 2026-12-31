@@ -87,22 +87,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to c433b6a; val BPC 2.0287; fineweb 2.4579
+- training on c433b6a; val BPC 1.9403; fineweb 2.3378
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
-- Fix review findings: Stop continued training from degrading the checkpoint (editing scripts/wubu_hive_lr_sweep.py)
+- Fix review findings: Stop continued training from degrading the checkpoint
 - Make long context usable in the real model (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
-- Make 256K-token output usable (editing include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c, src/wubu_model.c)
+- Make 256K-token output usable
 - Fix failing gate N (editing scripts/wubu_qwen_eval.py, tests/test_standards_gate.c)
 - Fix failing gate AC
-- Fix review findings: Treat busy GPUs as temporary in the cluster (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_remote_recovery.py, tests/test_gpu_resilience.py)
 - Fix failing gate S
-- Fix review findings: Design WuBu for usable sizes
+- Fix review findings: Design WuBu for usable sizes (editing README.md, docs/USABLE_MODEL_DESIGN.md)
 
 ## Recent results
-- swarm_l154_cluster_live_debug_fix: GOAL G2 | OUTCOME win | METRIC verified_recovery_defects 4 -> 0 (worker-reported)
 - swarm_l158_audit_AC_1798630993: GOAL G5 | OUTCOME win | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
 - swarm_l156_hive_quality: GOAL G1 | OUTCOME win | METRIC matched_200step_overall_bpc 2.4830 -> 2.4511 (worker-reported)
 - swarm_l149_nest_bench_stage4: GOAL G2 | OUTCOME neutral | METRIC stage4_pareto_args_valid 0 -> 1 (worker-reported)
@@ -112,3 +110,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l163_cluster_busy_gpu: GOAL G2 | OUTCOME win | METRIC capacity_errors_counted_as_failures 2 -> 0 (worker-reported)
 - swarm_l160_audit_AF_budget: GOAL G5 | OUTCOME win | METRIC gate_AF_billed_elapsed_s 2830.8 -> lock-wait excluded (own train 159s, gate 28 checks, 25 unit tests) (worker-reported)
 - swarm_l155_hive_gpu_throughput: GOAL G3 | OUTCOME win | METRIC t4_real_ckpt_tok_s 586.7 -> 30686 (worker-reported)
+- swarm_l168_cluster_busy_gpu_fix: GOAL G2 | OUTCOME win | METRIC reviewer_defects_open 2 -> 0 (worker-reported)

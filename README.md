@@ -741,3 +741,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l155-hive-gpu-throughput, swarm-l157-cuda-live-parity.
 
 - 2026-12-30: folded into main: swarm-l170-usable-design-fix.
+
+- 2026-12-30: folded into main: swarm-l168-cluster-busy-gpu-fix.
