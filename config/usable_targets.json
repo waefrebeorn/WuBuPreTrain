@@ -82,7 +82,7 @@
       "comparator": ">=",
       "target": 0.90,
       "required": true,
-      "measurement": {"type": "artifact", "json_path": "context.niah_1m.accuracy", "min_n": 16, "n_field": "context.niah_1m.n"},
+      "measurement": {"type": "artifact", "json_path": "context.niah_1m.accuracy", "min_n": 16, "n_field": "context.niah_1m.n", "chance": 0.25, "significance": 0.05},
       "note": "4-way query chance is 0.25; must also clear chance at p<0.05."
     },
     {
@@ -148,7 +148,7 @@
       "comparator": ">=",
       "target": 200.0,
       "required": true,
-      "measurement": {"type": "stream_probe", "field": "tok_per_s", "tokens": 64},
+      "measurement": {"type": "stream_probe", "field": "tok_per_s", "tokens": 64, "device": "cuda"},
       "note": "At 200 tok/s a 256K output takes 21.8 min; target device is the RTX 5050 (8 GB). The report records the device that produced the number."
     },
     {
