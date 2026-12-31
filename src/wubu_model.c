@@ -247,6 +247,7 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->attn_c_init) && isfinite(cfg->attn_c_min) &&
            isfinite(cfg->attn_c_max) && isfinite(cfg->attn_temp) &&
            isfinite(cfg->attn_tangent_beta) && isfinite(cfg->attn_nest_decay) &&
+           isfinite(cfg->ball_hop_tau) && isfinite(cfg->ball_hop_geo) &&
            isfinite(cfg->z_loss) && isfinite(cfg->rope_base) && isfinite(cfg->ctx_scale) &&
            isfinite(cfg->logit_softcap) && isfinite(cfg->gyro_norm_clip) &&
            isfinite(cfg->loop_curv_exp) && isfinite(cfg->conf_readout_exp) &&
@@ -2595,6 +2596,10 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.attn_temp = 1.0f;
     c.attn_tangent_beta = 0.25f;
     c.attn_nest_decay = 0.5f;
+    c.ball_hops = 2u;
+    c.ball_hop_window = 1u;
+    c.ball_hop_tau = 0.5f;
+    c.ball_hop_geo = 1.0f;
     c.z_loss = 0.0f;
     c.opt_type = (uint32_t)WUBU_OPT_ADAMW;
     c.muon_lr = 0.02f;
@@ -3790,6 +3795,13 @@ static void fill_attn_cfg(WuBuBallAttnCfg *ac, const WuBuConfig *cfg)
     ac->attn_diff = (cfg->attn_diff != 0u && (cfg->n_heads % 2u) == 0u) ? 1 : 0;
     ac->kv_groups = cfg->attn_kv_groups;
     ac->hyp_evict = (cfg->attn_hyp_evict != 0u) ? 1 : 0;
+    /* The live model applies the hop block once at the shared embedding
+     * boundary, so the inner ball-attention block keeps identity here. */
+    ac->hop_hops = 0u;
+    ac->hop_edge_window = (cfg->ball_hop_window > 0u) ? cfg->ball_hop_window : 1u;
+    ac->hop_tau = (cfg->ball_hop_tau > 0.0f) ? (double)cfg->ball_hop_tau : 1.0;
+    ac->hop_geo_scale = (cfg->ball_hop_geo >= 0.0f) ? (double)cfg->ball_hop_geo : 0.0;
+    ac->hop_ball_limit = wubu_ball_norm_limit(cfg);
 }
 
 static void rmsnorm_fwd(const float *x, const float *w, float *y, float *rrms_out,
@@ -6494,6 +6506,26 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
     }
 
+    WuBuMultihopCache *hop_cache = NULL;
+    if (m->cfg.ball_hops > 0u && TB > 1u) {
+        WuBuMultihopCfg hc;
+        memset(&hc, 0, sizeof(hc));
+        hc.hops = m->cfg.ball_hops;
+        hc.edge_window = (m->cfg.ball_hop_window > 0u) ? m->cfg.ball_hop_window : 1u;
+        hc.tau = (m->cfg.ball_hop_tau > 0.0f) ? (double)m->cfg.ball_hop_tau : 1.0;
+        hc.geo_scale = (m->cfg.ball_hop_geo >= 0.0f) ? (double)m->cfg.ball_hop_geo : 0.0;
+        hc.ball_limit = wubu_ball_norm_limit(&m->cfg);
+        float *hop_out = (float *)malloc(TDb * sizeof(float));
+        if (!hop_out || wubu_multihop_forward(&hc, x_bk, TB, D, hop_out,
+                                               &hop_cache, NULL, NULL) != 0) {
+            free(hop_out);
+            if (hop_cache) { wubu_multihop_cache_free(hop_cache); hop_cache = NULL; }
+        } else {
+            memcpy(x_bk, hop_out, TDb * sizeof(float));
+            free(hop_out);
+        }
+    }
+
     double max_bn2 = 0.0;
     double conf_reg_loss = 0.0;
     double curv_bal_loss = 0.0;
@@ -9149,6 +9181,24 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
             }
         }
+    }
+
+    if (hop_cache) {
+        WuBuMultihopCfg hc;
+        memset(&hc, 0, sizeof(hc));
+        hc.hops = m->cfg.ball_hops;
+        hc.edge_window = (m->cfg.ball_hop_window > 0u) ? m->cfg.ball_hop_window : 1u;
+        hc.tau = (m->cfg.ball_hop_tau > 0.0f) ? (double)m->cfg.ball_hop_tau : 1.0;
+        hc.geo_scale = (m->cfg.ball_hop_geo >= 0.0f) ? (double)m->cfg.ball_hop_geo : 0.0;
+        hc.ball_limit = wubu_ball_norm_limit(&m->cfg);
+        float *dx_hop = (float *)calloc(TDb, sizeof(float));
+        if (dx_hop) {
+            wubu_multihop_backward(&hc, hop_cache, dx_bk, TB, dx_hop);
+            memcpy(dx_bk, dx_hop, TDb * sizeof(float));
+            free(dx_hop);
+        }
+        wubu_multihop_cache_free(hop_cache);
+        hop_cache = NULL;
     }
 
     if (patch_mode) {
@@ -15309,6 +15359,10 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
     h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
     h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->ball_hops,      sizeof(cfg->ball_hops));
+    h = fnv1a_update(h, &cfg->ball_hop_window, sizeof(cfg->ball_hop_window));
+    h = fnv1a_update(h, &cfg->ball_hop_tau,   sizeof(cfg->ball_hop_tau));
+    h = fnv1a_update(h, &cfg->ball_hop_geo,   sizeof(cfg->ball_hop_geo));
     h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
     h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
     h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
@@ -15491,6 +15545,10 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "attn_temp",         WUBU_KV_F32, &m->cfg.attn_temp,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_tangent_beta", WUBU_KV_F32, &m->cfg.attn_tangent_beta, 4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_nest_decay",   WUBU_KV_F32, &m->cfg.attn_nest_decay, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_hops",         WUBU_KV_U32, &m->cfg.ball_hops,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_hop_window",   WUBU_KV_U32, &m->cfg.ball_hop_window, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_hop_tau",      WUBU_KV_F32, &m->cfg.ball_hop_tau,    4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_hop_geo",      WUBU_KV_F32, &m->cfg.ball_hop_geo,    4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ssm_mask",          WUBU_KV_U32, &m->cfg.ssm_mask,        4u, &n_kv);
@@ -16191,6 +16249,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
+                else if (!override_cfg && MATCH_KEY("ball_hops"))      cfg.ball_hops      = u;
+                else if (!override_cfg && MATCH_KEY("ball_hop_window")) cfg.ball_hop_window = u;
                 else if (!override_cfg && MATCH_KEY("mla_rank"))       cfg.mla_rank       = u;
                 else if (!override_cfg && MATCH_KEY("mla_rope_dim"))   cfg.mla_rope_dim   = u;
                 else if (!override_cfg && MATCH_KEY("ssm_mask"))       cfg.ssm_mask       = u;
@@ -16244,6 +16304,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("attn_temp"))         cfg.attn_temp         = f;
                 else if (MATCH_KEY("attn_tangent_beta")) cfg.attn_tangent_beta = f;
                 else if (MATCH_KEY("attn_nest_decay"))   cfg.attn_nest_decay   = f;
+                else if (MATCH_KEY("ball_hop_tau"))       cfg.ball_hop_tau      = f;
+                else if (MATCH_KEY("ball_hop_geo"))       cfg.ball_hop_geo      = f;
                 else if (MATCH_KEY("z_loss"))            cfg.z_loss            = f;
                 else if (MATCH_KEY("loxorel_eps"))       cfg.loxorel_eps       = f;
                 else if (MATCH_KEY("loxorel_gamma"))     cfg.loxorel_gamma     = f;

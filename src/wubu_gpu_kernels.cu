@@ -2748,6 +2748,160 @@ __global__ void wubu_t_attn_mix_fwd_kernel(
     }
 }
 
+/* --- Causal windowed-graph multi-hop attention ------------------------- */
+__global__ void wubu_t_multihop_fwd_kernel(const float *x, float *out,
+                                           size_t rows, size_t T, size_t D,
+                                           uint32_t hops, uint32_t window,
+                                           double tau, double geo, double limit)
+{
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    const size_t t = row % T;
+    const size_t row0 = row - t;
+    size_t reach = (size_t)hops * (size_t)window;
+    if (reach > t) reach = t;
+    const size_t j0 = t - reach;
+    const size_t n = reach + 1u;
+    extern __shared__ double sm[];
+    double *p = sm;
+    double *yp = p + n;
+    double *sred = yp + D;
+    if (threadIdx.x == 0) {
+        double mx = -INFINITY;
+        for (size_t k = 0; k < n; k++) {
+            const size_t j = j0 + k;
+            double diff2 = 0.0;
+            for (size_t d = 0; d < D; d++) {
+                double v = (double)x[row * D + d] - (double)x[(row0 + j) * D + d];
+                diff2 += v * v;
+            }
+            size_t dist = (t > j) ? (t - j) : (j - t);
+            double hop = (dist == 0u) ? 0.0
+                : (double)((dist + (size_t)window - 1u) / (size_t)window);
+            p[k] = -hop / tau - geo * diff2;
+            if (p[k] > mx) mx = p[k];
+        }
+        double sum = 0.0;
+        for (size_t k = 0; k < n; k++) {
+            p[k] = exp(p[k] - mx);
+            sum += p[k];
+        }
+        if (!(sum > 0.0) || !isfinite(sum)) {
+            for (size_t k = 0; k < n; k++) p[k] = 0.0;
+            p[t - j0] = 1.0;
+        } else {
+            for (size_t k = 0; k < n; k++) p[k] /= sum;
+        }
+    }
+    __syncthreads();
+    double n2_local = 0.0;
+    for (size_t d = threadIdx.x; d < D; d += blockDim.x) {
+        double y = 0.0;
+        for (size_t k = 0; k < n; k++)
+            y += p[k] * (double)x[(row0 + j0 + k) * D + d];
+        yp[d] = y;
+        n2_local += y * y;
+    }
+    double n2 = wubu_t_block_sum(n2_local, sred);
+    double sc = 1.0;
+    if (limit > 0.0 && sqrt(n2) > limit) sc = (0.999 * limit) / sqrt(n2);
+    for (size_t d = threadIdx.x; d < D; d += blockDim.x)
+        out[row * D + d] = (float)(yp[d] * sc);
+}
+
+__global__ void wubu_t_multihop_bwd_kernel(const float *x, const float *dout,
+                                           float *dx, size_t rows, size_t T,
+                                           size_t D, uint32_t hops, uint32_t window,
+                                           double tau, double geo, double limit)
+{
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    const size_t t = row % T;
+    const size_t row0 = row - t;
+    size_t reach = (size_t)hops * (size_t)window;
+    if (reach > t) reach = t;
+    const size_t j0 = t - reach;
+    const size_t n = reach + 1u;
+    extern __shared__ double sm[];
+    double *p = sm;
+    double *yp = p + n;
+    double *dot = yp + D;
+    double *dy = dot + n;
+    double *sred = dy + D;
+
+    if (threadIdx.x == 0) {
+        double mx = -INFINITY;
+        for (size_t k = 0; k < n; k++) {
+            const size_t j = j0 + k;
+            double diff2 = 0.0;
+            for (size_t d = 0; d < D; d++) {
+                double v = (double)x[row * D + d] - (double)x[(row0 + j) * D + d];
+                diff2 += v * v;
+            }
+            size_t dist = (t > j) ? (t - j) : (j - t);
+            double hop = (dist == 0u) ? 0.0
+                : (double)((dist + (size_t)window - 1u) / (size_t)window);
+            p[k] = -hop / tau - geo * diff2;
+            if (p[k] > mx) mx = p[k];
+        }
+        double sum = 0.0;
+        for (size_t k = 0; k < n; k++) {
+            p[k] = exp(p[k] - mx);
+            sum += p[k];
+        }
+        if (!(sum > 0.0) || !isfinite(sum)) {
+            for (size_t k = 0; k < n; k++) p[k] = 0.0;
+            p[t - j0] = 1.0;
+        } else {
+            for (size_t k = 0; k < n; k++) p[k] /= sum;
+        }
+    }
+    __syncthreads();
+    double n2_local = 0.0;
+    for (size_t d = threadIdx.x; d < D; d += blockDim.x) {
+        double y = 0.0;
+        for (size_t k = 0; k < n; k++)
+            y += p[k] * (double)x[(row0 + j0 + k) * D + d];
+        yp[d] = y;
+        n2_local += y * y;
+    }
+    double n2 = wubu_t_block_sum(n2_local, sred);
+    double r = sqrt(n2);
+    double sc = (limit > 0.0 && r > limit) ? (0.999 * limit) / r : 1.0;
+    double udot = 0.0;
+    for (size_t d = threadIdx.x; d < D; d += blockDim.x)
+        udot += (r > 0.0 ? yp[d] / r : 0.0) * (double)dout[row * D + d];
+    udot = wubu_t_block_sum(udot, sred);
+    for (size_t d = threadIdx.x; d < D; d += blockDim.x) {
+        double u = (r > 0.0) ? yp[d] / r : 0.0;
+        dy[d] = sc * ((double)dout[row * D + d] - u * udot);
+    }
+    for (size_t k = threadIdx.x; k < n; k += blockDim.x) dot[k] = 0.0;
+    __syncthreads();
+    for (size_t d = threadIdx.x; d < D; d += blockDim.x) {
+        double yd = dy[d];
+        for (size_t k = 0; k < n; k++)
+            atomicAdd(&dot[k], yd * (double)x[(row0 + j0 + k) * D + d]);
+    }
+    __syncthreads();
+    double expected = 0.0;
+    for (size_t k = 0; k < n; k++) expected += p[k] * dot[k];
+    for (size_t d = threadIdx.x; d < D; d += blockDim.x) {
+        double yd = dy[d];
+        for (size_t k = 0; k < n; k++) {
+            const size_t j = j0 + k;
+            const size_t src = (row0 + j) * D + d;
+            atomicAdd(&dx[src], (float)(p[k] * yd));
+            if (j == t || geo == 0.0) continue;
+            double ds = p[k] * (dot[k] - expected);
+            double delta = (double)x[row * D + d] - (double)x[src];
+            double g = 2.0 * geo * delta * ds;
+            atomicAdd(&dx[row * D + d], (float)(-g));
+            atomicAdd(&dx[src], (float)g);
+        }
+    }
+}
+
 __global__ void wubu_t_attn_row_bwd_kernel(
     const float *q, const float *k, const float *v,
     const float *knest, const float *vnest,
@@ -4780,6 +4934,9 @@ struct WuBuGpuTrainer {
     int attn_on, attn_use_nest;
     size_t attn_W, attn_max_slots, attn_nnest;
     double attn_c_min, attn_c_max, attn_tau, attn_rho;
+    int hop_on;
+    uint32_t hop_hops, hop_window;
+    double hop_tau, hop_geo, hop_limit;
     size_t lo_ln_attn, lo_w_q, lo_w_k, lo_w_v, lo_w_o;
     size_t lo_alpha_c_attn, lo_log_beta_attn;
     float *d_attn_scr;       /* L * attn_layer_floats */
@@ -4809,6 +4966,8 @@ struct WuBuGpuTrainer {
 
     float *d_params, *d_grad, *d_grad_acc, *d_m, *d_v;
     uint8_t *d_tok;
+    float *d_tok_hop_in;  /* S * D */
+    float *d_tok_hop_dx;  /* S * D */
     float *d_x;        /* (L+1) * T * D */
     float *d_xn1;      /* L * T * D */
     float *d_rrms1;    /* L * T */
@@ -4877,7 +5036,7 @@ struct WuBuGpuTrainer {
 
 /* Scratch layout for the ball-attention cache/backward path, one layer. */
 typedef struct {
-    float *xn_a, *rrms_a, *Uq, *Uk, *Uv, *y, *probs, *dy;
+    float *xn_a, *rrms_a, *Uq, *Uk, *Uv, *y, *y_hop, *probs, *dy, *hop_dy;
     float *dUqF, *dUkF, *dUvF, *dxn, *attn_x;
     float *q, *k, *v, *knest, *vnest, *dq, *dk, *dv, *dkN, *dvN;
     double *dbeta, *dch;
@@ -4885,7 +5044,7 @@ typedef struct {
 
 static size_t wubu_attn_layer_floats(size_t S, size_t D, size_t H, size_t max_slots)
 {
-    return 21u * S * D + S + S * H * max_slots;
+    return 23u * S * D + S + S * H * max_slots;
 }
 
 static size_t wubu_attn_layer_doubles(size_t S, size_t D, size_t /*nnest*/, size_t H)
@@ -4907,8 +5066,10 @@ static void wubu_attn_layer_ptrs(WuBuGpuTrainer *tr, size_t l, WuBuAttnLayerDev 
     p->Uk = f; f += SD;
     p->Uv = f; f += SD;
     p->y = f; f += SD;
+    p->y_hop = f; f += SD;
     p->probs = f; f += S * H * max_slots;
     p->dy = f; f += SD;
+    p->hop_dy = f; f += SD;
     p->dUqF = f; f += SD;
     p->dUkF = f; f += SD;
     p->dUvF = f; f += SD;
@@ -5614,6 +5775,18 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
     wubu_t_embed_kernel<<<WUBU_CUDA_GRID(RD, 256u), 256u>>>(
         tr->d_params + tr->off_emb, tr->d_tok, tr->d_x, rows, T, D, tok_stride);
     if (cuda_launch_checked() != 0) return -1;
+    if (tr->hop_on && T > 1u) {
+        if (cudaMemcpyAsync(tr->d_tok_hop_in, tr->d_x, RD * sizeof(float),
+                            cudaMemcpyDeviceToDevice) != cudaSuccess) return -1;
+        size_t reach = (size_t)tr->hop_hops * (size_t)tr->hop_window;
+        if (reach >= T) reach = T - 1u;
+        size_t n = reach + 1u;
+        size_t hsm = (n + D + 32u) * sizeof(double);
+        wubu_t_multihop_fwd_kernel<<<(unsigned int)rows, 128u, hsm>>>(
+            tr->d_tok_hop_in, tr->d_x, rows, T, D, tr->hop_hops, tr->hop_window,
+            tr->hop_tau, tr->hop_geo, tr->hop_limit);
+        if (cuda_launch_checked() != 0) return -1;
+    }
 
     for (size_t l = 0; l < L; l++) {
         const int layer_ssm = (tr->ssm_on && ((tr->ssm_mask >> l) & 1u) != 0u) ? 1 : 0;
@@ -6372,8 +6545,23 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
 
     /* embedding gradient: grad_emb[tok[t]] += dx[t] */
     {
+        const float *embed_dx = tr->d_dx;
+        if (tr->hop_on && T > 1u) {
+            size_t reach = (size_t)tr->hop_hops * (size_t)tr->hop_window;
+            if (reach >= T) reach = T - 1u;
+            size_t n = reach + 1u;
+            size_t hsm = (2u * n + 2u * D + 32u) * sizeof(double);
+            if (cudaMemset(tr->d_tok_hop_dx, 0, RD * sizeof(float)) != cudaSuccess)
+                return -1;
+            wubu_t_multihop_bwd_kernel<<<(unsigned int)rows, 128u, hsm>>>(
+                tr->d_tok_hop_in, tr->d_dx, tr->d_tok_hop_dx, rows, T, D,
+                tr->hop_hops, tr->hop_window, tr->hop_tau, tr->hop_geo,
+                tr->hop_limit);
+            if (cuda_launch_checked() != 0) return -1;
+            embed_dx = tr->d_tok_hop_dx;
+        }
         wubu_t_embed_bwd_kernel<<<WUBU_CUDA_GRID(RD, 256u), 256u>>>(
-            tr->d_tok, tr->d_dx, tr->d_grad + tr->off_emb, rows, D, T,
+            tr->d_tok, embed_dx, tr->d_grad + tr->off_emb, rows, D, T,
             tok_stride);
         if (cuda_launch_checked() != 0) return -1;
     }
@@ -6625,6 +6813,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->attn_c_max = (double)m->cfg.attn_c_max;
     tr->attn_tau = (double)m->cfg.attn_tangent_beta;
     tr->attn_rho = (double)m->cfg.attn_nest_decay;
+    tr->hop_on = (m->cfg.ball_hops > 0u) ? 1 : 0;
+    tr->hop_hops = m->cfg.ball_hops;
+    tr->hop_window = (m->cfg.ball_hop_window > 0u) ? m->cfg.ball_hop_window : 1u;
+    tr->hop_tau = (m->cfg.ball_hop_tau > 0.0f) ? (double)m->cfg.ball_hop_tau : 1.0;
+    tr->hop_geo = (m->cfg.ball_hop_geo >= 0.0f) ? (double)m->cfg.ball_hop_geo : 0.0;
+    tr->hop_limit = 1.0 - tr->c_min_base;
     tr->attn_use_nest = 0;
     tr->attn_max_slots = 0u;
     tr->attn_nnest = 0u;
@@ -6736,7 +6930,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     {
         size_t row_bytes =
             ((L + 1u) * D + 9u * L * D + 3u * L * F + 2u * L
-             + D + 1u + V + 9u * D + 3u * F) * sizeof(float)
+             + D + 1u + V + 9u * D + 2u * D + 3u * F) * sizeof(float)
             + (size_t)F;
         if (tr->attn_on)
             row_bytes += L * (11u * D + 1u + H * tr->attn_max_slots) * sizeof(float)
@@ -6780,6 +6974,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         + SD + S + S * V             /* d_xf d_rrmsf d_logits */
         + 9u * SD                    /* d_dx d_dy d_dt1 d_dt2 d_dt3 d_dxf d_dxn2 d_dxc d_dxn1 */
         + 3u * SF                    /* d_dm d_df1 d_df2 */
+        + 2u * SD                    /* token-boundary hop input and gradient */
         + (tr->curv_router_on ? (L * SD + SD) : 0u);
 
     void *allocs[32];
@@ -6811,6 +7006,8 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     {
         float *p = slab;
         tr->d_x = p; p += (L + 1u) * SD;
+        tr->d_tok_hop_in = p; p += SD;
+        tr->d_tok_hop_dx = p; p += SD;
         tr->d_xn1 = p; p += L * SD;
         tr->d_cz = p; p += L * SD;
         tr->d_xc = p; p += L * SD;
