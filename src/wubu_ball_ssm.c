@@ -1,4 +1,5 @@
 #include "wubu_ball_ssm.h"
+#include "wubu_plato_key.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -1118,11 +1119,11 @@ int wubu_ball_ssm_tensor_int8_decode(const int8_t *in, size_t rows,
     return SSM_STATUS_OK;
 }
 
-static int ssm_exp0_scaled_core(const WuBuBallSsmCfg *cfg,
-                                const double *tangent, double tangent_norm,
-                                double scale, double *ball)
+static int ssm_exp0_scaled_at_curv(const WuBuBallSsmCfg *cfg,
+                                   const double *tangent, double tangent_norm,
+                                   double scale, double curvature, double *ball)
 {
-    double root = sqrt(cfg->curvature);
+    double root = sqrt(curvature);
     double scaled_norm = tangent_norm * fabs(scale);
     if (scaled_norm <= cfg->eps) {
         for (uint32_t index = 0; index < cfg->dim; index++) ball[index] = 0.0;
@@ -1146,6 +1147,14 @@ static int ssm_exp0_scaled_core(const WuBuBallSsmCfg *cfg,
     }
     if (!ssm_finite_array(ball, cfg->dim)) return SSM_ERR_NONFINITE;
     return SSM_STATUS_OK;
+}
+
+static int ssm_exp0_scaled_core(const WuBuBallSsmCfg *cfg,
+                                const double *tangent, double tangent_norm,
+                                double scale, double *ball)
+{
+    return ssm_exp0_scaled_at_curv(cfg, tangent, tangent_norm, scale,
+                                   cfg->curvature, ball);
 }
 
 /* Assumes cfg, params, state and x have already passed validation. */
@@ -1714,6 +1723,400 @@ int wubu_ball_ssm_backward(const WuBuBallSsmCfg *cfg,
     return wubu_ball_ssm_backward_full(cfg, params, x, tokens, initial_tangent,
                                        target, grad_x, grad_initial_tangent,
                                        loss_out, NULL);
+}
+
+/* ---------------- Nested multi-ball Poincare recurrence ---------------- */
+
+int wubu_ball_ssm_golden_chain(double base_curvature, uint32_t balls,
+                               double *curvature, double *scale)
+{
+    if (!curvature || balls == 0u || balls > WUBU_BALL_SSM_MAX_NESTED ||
+        !(base_curvature > 0.0) || !isfinite(base_curvature)) {
+        return SSM_ERR_INVALID;
+    }
+    double center = 0.5 * (double)(balls - 1u);
+    for (uint32_t ball = 0; ball < balls; ball++) {
+        double ratio = (balls == 1u)
+            ? 1.0 : pow(WUBU_PHI, (double)ball - center);
+        double c = base_curvature * ratio;
+        if (!(c > 0.0) || !isfinite(c)) return SSM_ERR_INVALID;
+        double s = 1.0 / sqrt(c);
+        if (fabs(c * s * s - 1.0) > 1e-12) return SSM_ERR_INVALID;
+        curvature[ball] = c;
+        if (scale) scale[ball] = s;
+    }
+    return SSM_STATUS_OK;
+}
+
+static void ssm_softmax_weights(const double *logits, uint32_t balls,
+                                double *weights)
+{
+    double best = logits[0];
+    for (uint32_t ball = 1u; ball < balls; ball++) {
+        if (logits[ball] > best) best = logits[ball];
+    }
+    double total = 0.0;
+    for (uint32_t ball = 0; ball < balls; ball++) {
+        double value = exp(logits[ball] - best);
+        if (!isfinite(value)) value = 0.0;
+        weights[ball] = value;
+        total += value;
+    }
+    if (!(total > 0.0) || !isfinite(total)) {
+        for (uint32_t ball = 0; ball < balls; ball++) {
+            weights[ball] = 1.0 / (double)balls;
+        }
+        return;
+    }
+    for (uint32_t ball = 0; ball < balls; ball++) {
+        weights[ball] /= total;
+    }
+}
+
+static int ssm_nested_valid(const WuBuBallSsmCfg *cfg,
+                            const WuBuBallSsmNested *nested)
+{
+    if (!cfg || !nested) return 0;
+    if (nested->balls == 0u || nested->balls > WUBU_BALL_SSM_MAX_NESTED) {
+        return 0;
+    }
+    if (!nested->curvature || !nested->gate_logits) return 0;
+    for (uint32_t ball = 0; ball < nested->balls; ball++) {
+        if (!(nested->curvature[ball] > 0.0) ||
+            !isfinite(nested->curvature[ball]) ||
+            !isfinite(nested->gate_logits[ball])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* d/dc of the Poincare exponential map scale
+ * f(c) = tanh(0.5*sqrt(c)*n) / (sqrt(c)*n), with n = |tangent|. */
+static double ssm_exp0_curvature_derivative(double curvature, double norm,
+                                            double eps)
+{
+    if (!(norm > eps) || !(curvature > 0.0)) return 0.0;
+    double q = sqrt(curvature);
+    double s = 0.5 * q * norm;
+    double t = tanh(s);
+    double sech2 = 1.0 - t * t;
+    double denom = q * q * norm * norm;
+    if (!(denom > 0.0)) return 0.0;
+    double df_dq = (0.5 * q * norm * norm * sech2 - t * norm) / denom;
+    return df_dq / (2.0 * q);
+}
+
+int wubu_ball_ssm_nested_forward(const WuBuBallSsmCfg *cfg,
+                                 const WuBuBallSsmParams *params,
+                                 const WuBuBallSsmNested *nested,
+                                 const double *x, size_t tokens,
+                                 double *out)
+{
+    if (!cfg || !params || !nested || !x || !out || tokens == 0u ||
+        wubu_ball_ssm_cfg_validate(cfg) != 0 ||
+        !ssm_nested_valid(cfg, nested)) return SSM_ERR_INVALID;
+    size_t span = 0u;
+    if (!ssm_span_within_capacity(cfg, tokens, &span)) {
+        return SSM_ERR_OVERFLOW;
+    }
+    if (!ssm_params_finite(params, cfg->dim) ||
+        !ssm_finite_array(x, span)) return SSM_ERR_INVALID;
+    uint32_t balls = nested->balls;
+    if (balls == 1u) {
+        WuBuBallSsmCfg single = *cfg;
+        single.curvature = nested->curvature[0];
+        WuBuBallSsmState state;
+        if (wubu_ball_ssm_state_init(&state, &single) != 0) {
+            return SSM_ERR_OVERFLOW;
+        }
+        int status = wubu_ball_ssm_forward_recurrent(&single, params, x, tokens,
+                                                     &state, out);
+        wubu_ball_ssm_state_free(&state);
+        return status;
+    }
+    size_t dim = (size_t)cfg->dim;
+    double weights[WUBU_BALL_SSM_MAX_NESTED];
+    ssm_softmax_weights(nested->gate_logits, balls, weights);
+    double *tangent = (double *)calloc(dim, sizeof(double));
+    double *a = (double *)calloc(dim, sizeof(double));
+    double *u = (double *)calloc(dim, sizeof(double));
+    double *contraction = (double *)calloc(dim, sizeof(double));
+    double *decay = (double *)calloc(dim, sizeof(double));
+    double *gate = (double *)calloc(dim, sizeof(double));
+    double *ball = (double *)calloc(dim, sizeof(double));
+    if (!tangent || !a || !u || !contraction || !decay || !gate || !ball) {
+        free(tangent); free(a); free(u); free(contraction);
+        free(decay); free(gate); free(ball);
+        return SSM_ERR_OVERFLOW;
+    }
+    int status = SSM_STATUS_OK;
+    for (size_t token = 0; token < tokens && status == 0; token++) {
+        status = wubu_ball_ssm_affine_coefficients(cfg, params,
+                                                   x + token * dim, a, u,
+                                                   contraction, decay, gate);
+        if (status != 0) break;
+        double norm2 = 0.0;
+        for (size_t index = 0; index < dim; index++) {
+            double next = a[index] * tangent[index] + u[index];
+            if (!isfinite(next)) { status = SSM_ERR_NONFINITE; break; }
+            tangent[index] = next;
+            norm2 += next * next;
+        }
+        if (status != 0) break;
+        double norm = sqrt(norm2);
+        if (norm > cfg->state_clip && norm > cfg->eps) {
+            double alpha = cfg->state_clip / norm;
+            for (size_t index = 0; index < dim; index++) tangent[index] *= alpha;
+            norm = cfg->state_clip;
+        }
+        double *row = out + token * dim;
+        for (size_t index = 0; index < dim; index++) row[index] = 0.0;
+        for (uint32_t k = 0; k < balls && status == 0; k++) {
+            status = ssm_exp0_scaled_at_curv(cfg, tangent, norm,
+                                             cfg->tangent_scale,
+                                             nested->curvature[k], ball);
+            if (status != 0) break;
+            for (size_t index = 0; index < dim; index++) {
+                row[index] += weights[k] * cfg->output_gain * ball[index];
+            }
+        }
+        if (status == 0 && !ssm_finite_array(row, dim)) {
+            status = SSM_ERR_NONFINITE;
+        }
+    }
+    free(tangent); free(a); free(u); free(contraction);
+    free(decay); free(gate); free(ball);
+    return status;
+}
+
+int wubu_ball_ssm_nested_backward_full(const WuBuBallSsmCfg *cfg,
+                                       const WuBuBallSsmParams *params,
+                                       const WuBuBallSsmNested *nested,
+                                       const double *x, size_t tokens,
+                                       const double *target, double *grad_x,
+                                       double *grad_curvature,
+                                       double *grad_gate_logits,
+                                       double *loss_out,
+                                       WuBuBallSsmGrad *grad_params)
+{
+    if (!cfg || !params || !nested || !x || !target || !grad_x ||
+        tokens == 0u || wubu_ball_ssm_cfg_validate(cfg) != 0 ||
+        !ssm_nested_valid(cfg, nested)) return SSM_ERR_INVALID;
+    size_t span = tokens * (size_t)cfg->dim;
+    if (!ssm_params_finite(params, cfg->dim) ||
+        !ssm_finite_array(x, span) ||
+        !ssm_finite_array(target, span)) return SSM_ERR_INVALID;
+    size_t dim = (size_t)cfg->dim;
+    uint32_t balls = nested->balls;
+    double weights[WUBU_BALL_SSM_MAX_NESTED];
+    ssm_softmax_weights(nested->gate_logits, balls, weights);
+    double *history = (double *)calloc((tokens + 1u) * dim, sizeof(double));
+    double *grad_h = (double *)calloc(dim, sizeof(double));
+    double *grad_previous = (double *)calloc(dim, sizeof(double));
+    double *a = (double *)calloc(dim, sizeof(double));
+    double *u = (double *)calloc(dim, sizeof(double));
+    double *contraction = (double *)calloc(dim, sizeof(double));
+    double *decay = (double *)calloc(dim, sizeof(double));
+    double *gate = (double *)calloc(dim, sizeof(double));
+    double *scaled = (double *)calloc(dim, sizeof(double));
+    double *ball = (double *)calloc(dim, sizeof(double));
+    double *grad_scaled = (double *)calloc(dim, sizeof(double));
+    double *grad_ball = (double *)calloc(dim, sizeof(double));
+    double *dout = (double *)calloc(dim, sizeof(double));
+    double *clip_scale = (double *)malloc(tokens * sizeof(double));
+    double *gate_raw_grad = (double *)calloc(balls, sizeof(double));
+    if (!history || !grad_h || !grad_previous || !a || !u ||
+        !contraction || !decay || !gate || !scaled || !ball ||
+        !grad_scaled || !grad_ball || !dout || !clip_scale ||
+        !gate_raw_grad) {
+        free(history); free(grad_h); free(grad_previous);
+        free(a); free(u); free(contraction); free(decay); free(gate);
+        free(scaled); free(ball); free(grad_scaled); free(grad_ball);
+        free(dout); free(clip_scale); free(gate_raw_grad);
+        return SSM_ERR_OVERFLOW;
+    }
+    for (size_t token = 0; token < tokens; token++) clip_scale[token] = 1.0;
+
+    int status = 0;
+    for (size_t token = 0; token < tokens && status == 0; token++) {
+        status = wubu_ball_ssm_affine_coefficients(
+            cfg, params, x + token * dim, a, u,
+            contraction, decay, gate);
+        if (status != 0) break;
+        double norm2 = 0.0;
+        for (size_t index = 0; index < dim; index++) {
+            double next = a[index] * history[token * dim + index] + u[index];
+            if (!isfinite(next)) { status = SSM_ERR_NONFINITE; break; }
+            history[(token + 1u) * dim + index] = next;
+            norm2 += next * next;
+        }
+        if (status != 0) break;
+        double norm = sqrt(norm2);
+        if (norm > cfg->state_clip && norm > cfg->eps) {
+            double alpha = cfg->state_clip / norm;
+            for (size_t index = 0; index < dim; index++) {
+                history[(token + 1u) * dim + index] *= alpha;
+            }
+            clip_scale[token] = alpha;
+        }
+    }
+
+    double loss = 0.0;
+    for (size_t token = tokens; status == 0 && token-- > 0u;) {
+        const double *ht = history + (token + 1u) * dim;
+        double norm = ssm_norm(ht, cfg->dim);
+        for (size_t index = 0; index < dim; index++) {
+            scaled[index] = cfg->tangent_scale * ht[index];
+            dout[index] = 0.0;
+        }
+        /* Rebuild the mixed output for this token and the per-ball penalty. */
+        for (uint32_t k = 0; k < balls && status == 0; k++) {
+            status = ssm_exp0_scaled_at_curv(cfg, scaled, norm,
+                                             cfg->tangent_scale,
+                                             nested->curvature[k], ball);
+            if (status != 0) break;
+            for (size_t index = 0; index < dim; index++) {
+                dout[index] += weights[k] * cfg->output_gain * ball[index];
+            }
+        }
+        if (status != 0) break;
+        for (size_t index = 0; index < dim; index++) {
+            dout[index] -= target[token * dim + index];
+            loss += 0.5 * dout[index] * dout[index];
+        }
+        double curvature_terms[WUBU_BALL_SSM_MAX_NESTED];
+        for (uint32_t k = 0; k < balls; k++) curvature_terms[k] = 0.0;
+        for (uint32_t k = 0; k < balls && status == 0; k++) {
+            status = ssm_exp0_scaled_at_curv(cfg, scaled, norm,
+                                             cfg->tangent_scale,
+                                             nested->curvature[k], ball);
+            if (status != 0) break;
+            double dw = 0.0;
+            for (size_t index = 0; index < dim; index++) {
+                dw += dout[index] * cfg->output_gain * ball[index];
+                grad_ball[index] = weights[k] * dout[index];
+            }
+            gate_raw_grad[k] += dw;
+            double df_dc = ssm_exp0_curvature_derivative(
+                nested->curvature[k], norm, cfg->eps);
+            double dcurv = 0.0;
+            for (size_t index = 0; index < dim; index++) {
+                dcurv += grad_ball[index] * scaled[index] * df_dc *
+                         cfg->output_gain;
+            }
+            curvature_terms[k] += dcurv;
+            WuBuBallSsmCfg ck = *cfg;
+            ck.curvature = nested->curvature[k];
+            for (size_t index = 0; index < dim; index++) {
+                grad_scaled[index] = grad_ball[index] * cfg->output_gain *
+                                     cfg->tangent_scale;
+            }
+            ssm_exp0_vjp(&ck, scaled, grad_scaled, grad_scaled);
+            for (size_t index = 0; index < dim; index++) {
+                grad_h[index] += grad_scaled[index];
+            }
+        }
+        if (status != 0) break;
+        if (grad_curvature) {
+            for (uint32_t k = 0; k < balls; k++) {
+                grad_curvature[k] += curvature_terms[k];
+            }
+        }
+        if (clip_scale[token] < 1.0) {
+            const double *clipped = history + (token + 1u) * dim;
+            double dot_product = 0.0;
+            double squared = 0.0;
+            for (size_t index = 0; index < dim; index++) {
+                dot_product += clipped[index] * grad_h[index];
+                squared += clipped[index] * clipped[index];
+            }
+            if (squared > 0.0) {
+                double projection = dot_product / squared;
+                for (size_t index = 0; index < dim; index++) {
+                    grad_h[index] = clip_scale[token] *
+                        (grad_h[index] - projection * clipped[index]);
+                }
+            }
+        }
+        status = wubu_ball_ssm_affine_coefficients(
+            cfg, params, x + token * dim, a, u,
+            contraction, decay, gate);
+        if (status != 0) break;
+        double contraction_range = cfg->contraction_max - cfg->contraction_min;
+        double decay_range = cfg->decay_max - cfg->decay_min;
+        for (size_t index = 0; index < dim; index++) {
+            double downstream = grad_h[index];
+            double previous = history[token * dim + index];
+            double grad_a = downstream * previous;
+            double grad_contract = grad_a * decay[index];
+            double grad_decay = grad_a * contraction[index];
+            double c_pre = params->contraction_w[index] *
+                           x[token * dim + index] +
+                           params->contraction_b[index];
+            double d_pre = params->decay_w[index] *
+                           x[token * dim + index] +
+                           params->decay_b[index];
+            double g_pre = params->gate_w[index] *
+                           x[token * dim + index] +
+                           params->gate_b[index];
+            double c_sigmoid = ssm_sigmoid(c_pre);
+            double d_sigmoid = ssm_sigmoid(d_pre);
+            double gate_sigmoid = ssm_sigmoid(g_pre);
+            double grad_c_pre = grad_contract * contraction_range *
+                                c_sigmoid * (1.0 - c_sigmoid);
+            double grad_d_pre = grad_decay * decay_range *
+                                d_sigmoid * (1.0 - d_sigmoid);
+            double grad_drive = downstream * gate[index];
+            double grad_gate = downstream *
+                               (params->in_w[index] *
+                                x[token * dim + index] +
+                                params->in_b[index]);
+            double grad_g_pre = grad_gate * gate_sigmoid *
+                                (1.0 - gate_sigmoid);
+            grad_x[token * dim + index] =
+                grad_c_pre * params->contraction_w[index] +
+                grad_d_pre * params->decay_w[index] +
+                grad_g_pre * params->gate_w[index] +
+                grad_drive * params->in_w[index];
+            if (grad_params) {
+                double x_value = x[token * dim + index];
+                if (grad_params->contraction_w)
+                    grad_params->contraction_w[index] += grad_c_pre * x_value;
+                if (grad_params->contraction_b)
+                    grad_params->contraction_b[index] += grad_c_pre;
+                if (grad_params->decay_w)
+                    grad_params->decay_w[index] += grad_d_pre * x_value;
+                if (grad_params->decay_b)
+                    grad_params->decay_b[index] += grad_d_pre;
+                if (grad_params->gate_w)
+                    grad_params->gate_w[index] += grad_g_pre * x_value;
+                if (grad_params->gate_b)
+                    grad_params->gate_b[index] += grad_g_pre;
+                if (grad_params->in_w)
+                    grad_params->in_w[index] += grad_drive * x_value;
+                if (grad_params->in_b)
+                    grad_params->in_b[index] += grad_drive;
+            }
+            grad_previous[index] = a[index] * downstream;
+        }
+        memcpy(grad_h, grad_previous, dim * sizeof(double));
+    }
+    if (status == 0 && grad_gate_logits) {
+        double total = 0.0;
+        for (uint32_t k = 0; k < balls; k++) {
+            total += weights[k] * gate_raw_grad[k];
+        }
+        for (uint32_t k = 0; k < balls; k++) {
+            grad_gate_logits[k] += weights[k] * (gate_raw_grad[k] - total);
+        }
+    }
+    if (status == 0 && loss_out) *loss_out = loss;
+    free(history); free(grad_h); free(grad_previous);
+    free(a); free(u); free(contraction); free(decay); free(gate);
+    free(scaled); free(ball); free(grad_scaled); free(grad_ball);
+    free(dout); free(clip_scale); free(gate_raw_grad);
+    return status;
 }
 
 static int ssm_objective(const WuBuBallSsmCfg *cfg,
