@@ -3913,6 +3913,18 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
 
 
 def build_sources(args) -> list:
+    atlas_path = getattr(args, "atlas", "")
+    if atlas_path:
+        specs = load_atlas_sources(
+            atlas_path,
+            goal=getattr(args, "atlas_goal", ""),
+            data_paths=getattr(args, "data_paths", ""),
+            default_field=args.field,
+        )
+        sys.stderr.write(
+            f"[stream_parquet] atlas mix: {len(specs)} datasets from {atlas_path} "
+            f"(goal={getattr(args, 'atlas_goal', '') or '*'})\n")
+        return specs
     mega_catalog = getattr(args, "mega_catalog", "")
     if mega_catalog:
         catalog = load_mega_catalog(mega_catalog)
@@ -4906,6 +4918,303 @@ def mega_auto_decontamination() -> BenchmarkDecontaminationFilter:
         bloom_bits=DECONTAM_BLOOM_BITS,
         bloom_hashes=DECONTAM_BLOOM_HASHES,
     )
+
+
+# ---------------- Data Atlas: single-source-of-truth routing + online mixing ----------------
+
+ATLAS_SCHEMA = "wubu.data_atlas/1"
+ATLAS_MIX_STATE_SCHEMA = "wubu.atlas_mix_state/1"
+
+
+def load_data_atlas(path: str) -> dict:
+    """Load and validate data/atlas/atlas.json."""
+    if not path or not os.path.isfile(path):
+        raise ValueError(f"data atlas not found: {path}")
+    with open(path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    if not isinstance(payload, dict):
+        raise ValueError("data atlas must be a JSON object")
+    if payload.get("schema") != ATLAS_SCHEMA:
+        raise ValueError(f"unexpected data atlas schema: {payload.get('schema')!r}")
+    if not isinstance(payload.get("domains"), dict) or not payload["domains"]:
+        raise ValueError("data atlas has no domains")
+    return payload
+
+
+def atlas_flatten(atlas: dict) -> list:
+    """Flatten domain -> stage -> modality -> datasets into (domain, stage, modality, entry)."""
+    out = []
+    for domain, stages in (atlas.get("domains") or {}).items():
+        if not isinstance(stages, dict):
+            continue
+        for stage, modalities in stages.items():
+            if not isinstance(modalities, dict):
+                continue
+            for modality, datasets in modalities.items():
+                if not isinstance(datasets, list):
+                    continue
+                for entry in datasets:
+                    if isinstance(entry, dict) and entry.get("dataset"):
+                        out.append((str(domain), str(stage), str(modality), entry))
+    return out
+
+
+def atlas_goal_dataset_ids(goal: str, data_paths: str = "") -> set:
+    if not goal:
+        return set()
+    if not data_paths or not os.path.isfile(data_paths):
+        return set()
+    try:
+        with open(data_paths, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return set()
+    goal_info = (payload.get("goals") or {}).get(goal) or {}
+    return {str(d) for d in (goal_info.get("train") or []) if str(d)}
+
+
+def load_atlas_sources(atlas_path: str, goal: str = "", data_paths: str = "",
+                       default_field: str = "text") -> list:
+    """Project the atlas (optionally one goal's train path) into weighted source specs."""
+    atlas = load_data_atlas(atlas_path)
+    allowed = atlas_goal_dataset_ids(goal, data_paths)
+    per_domain = {}
+    for domain, _stage, modality, entry in atlas_flatten(atlas):
+        if str(entry.get("role", "train")) != "train":
+            continue
+        dataset = str(entry.get("dataset") or "").strip()
+        if allowed and dataset not in allowed:
+            continue
+        spec = normalize_source({
+            "dataset": dataset,
+            "config": entry.get("config") or "default",
+            "split": entry.get("split") or "train",
+            "field": entry.get("field") or default_field,
+            "weight": 1.0,
+            "offset": 0,
+        }, default_field=default_field)
+        spec["domain"] = domain
+        spec["modality"] = modality
+        spec["atlas_stage"] = _stage
+        spec["tier"] = str(entry.get("tier") or "")
+        per_domain.setdefault(domain, []).append(spec)
+    if not per_domain:
+        raise ValueError("atlas mix is empty for the requested goal")
+    base_mix = atlas.get("default_mix") if isinstance(atlas.get("default_mix"), dict) else {}
+    domain_weights = {}
+    for domain in per_domain:
+        try:
+            raw_weight = float(base_mix.get(domain, 1.0))
+        except (TypeError, ValueError):
+            raw_weight = 1.0
+        domain_weights[domain] = max(0.0, raw_weight)
+    total_domain_weight = sum(domain_weights.values())
+    if total_domain_weight <= 0.0:
+        domain_weights = {domain: 1.0 for domain in per_domain}
+        total_domain_weight = float(len(per_domain))
+    out = []
+    for domain, specs in per_domain.items():
+        domain_weight = domain_weights[domain] / total_domain_weight
+        share = domain_weight / float(len(specs))
+        for spec in specs:
+            spec["weight"] = share
+            out.append(spec)
+    if not any(src["weight"] > 0.0 for src in out):
+        for src in out:
+            src["weight"] = 1.0 / float(len(out))
+    return out
+
+
+def atlas_enforce_floors(weights: dict, floors: dict, ceiling: float = 0.60) -> dict:
+    """Project weights onto the simplex while honouring per-domain floors and ceiling."""
+    keys = sorted(str(k) for k in (weights or {}).keys())
+    if not keys:
+        return {}
+    work = {k: max(1e-12, finite_float(weights.get(k), 1e-12) or 1e-12) for k in keys}
+    floor = {k: max(0.0, finite_float((floors or {}).get(k), 0.0) or 0.0) for k in keys}
+    total_floor = sum(floor.values())
+    if total_floor >= 1.0:
+        floor = {k: v / total_floor for k, v in floor.items()}
+    for _ in range(max(4, len(keys) * 3)):
+        total = sum(work.values()) or 1.0
+        work = {k: v / total for k, v in work.items()}
+        changed = False
+        for k in keys:
+            if work[k] < floor[k] - 1e-12:
+                deficit = floor[k] - work[k]
+                work[k] = floor[k]
+                donors = [d for d in keys if d != k and work[d] > floor[d] + 1e-12]
+                donors.sort(key=lambda d: work[d] - floor[d], reverse=True)
+                pool = sum(work[d] - floor[d] for d in donors)
+                if pool > 0.0:
+                    for donor in donors:
+                        share = (work[donor] - floor[donor]) / pool
+                        work[donor] = max(floor[donor], work[donor] - deficit * share)
+                changed = True
+        for k in keys:
+            if work[k] > ceiling + 1e-12:
+                excess = work[k] - ceiling
+                work[k] = ceiling
+                receivers = [d for d in keys if d != k and work[d] < ceiling - 1e-12]
+                receivers.sort(key=lambda d: work[d])
+                room = sum(ceiling - work[d] for d in receivers)
+                if room > 0.0:
+                    for receiver in receivers:
+                        add = excess * (ceiling - work[receiver]) / room
+                        work[receiver] = min(ceiling, work[receiver] + add)
+                changed = True
+        if not changed:
+            break
+    total = sum(work.values()) or 1.0
+    return {k: work[k] / total for k in keys}
+
+
+class AtlasMixer:
+    """Online, floor-constrained atlas mixture driven by held-out BPC improvement/token.
+
+    State is a small JSON file shared between training processes so GPU cluster and
+    hive consume the same mixture. Per-domain observation is
+    ``(previous held-out BPC - current held-out BPC) / tokens since previous eval``,
+    normalised by the observed token count and exponentiated into the weight.
+    """
+
+    def __init__(self, path: str = "", floors: dict = None, eta: float = 0.05,
+                 ceiling: float = 0.50) -> None:
+        self.path = str(path or "")
+        self.floors = {str(k): max(0.0, finite_float(v, 0.0) or 0.0)
+                       for k, v in (floors or {}).items()}
+        self.eta = max(0.0, finite_float(eta, 0.05) or 0.05)
+        self.ceiling = max(0.05, finite_float(ceiling, 0.50) or 0.50)
+        self.state = {
+            "schema": ATLAS_MIX_STATE_SCHEMA,
+            "weights": {},
+            "bpc": {},
+            "tokens": {},
+            "consumed_bytes": {},
+            "updates": 0,
+        }
+        if self.path and os.path.isfile(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    for key in ("weights", "bpc", "tokens", "consumed_bytes"):
+                        if isinstance(loaded.get(key), dict):
+                            self.state[key] = loaded[key]
+                    self.state["updates"] = int(loaded.get("updates") or 0)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    def observe(self, observations: dict) -> dict:
+        """Update weights from {domain: (heldout_bpc, tokens_since_last_eval)}."""
+        if not observations:
+            return dict(self.state["weights"])
+        rewards = {}
+        for domain, value in observations.items():
+            if isinstance(value, dict):
+                bpc = finite_float(value.get("bpc"), None)
+                tokens = finite_float(value.get("tokens"), None)
+            elif isinstance(value, (list, tuple)) and len(value) >= 2:
+                bpc = finite_float(value[0], None)
+                tokens = finite_float(value[1], None)
+            else:
+                continue
+            if bpc is None:
+                continue
+            previous = finite_float(self.state["bpc"].get(domain), None)
+            self.state["bpc"][domain] = bpc
+            if tokens is None:
+                tokens = finite_float(self.state["tokens"].get(domain), 1.0) or 1.0
+            self.state["tokens"][domain] = max(0.0, float(tokens))
+            if previous is not None and tokens and tokens > 0.0:
+                improvement_per_token = (previous - bpc) / float(tokens)
+                scale = max(1.0, float(tokens))
+                rewards[domain] = max(-4.0, min(4.0, improvement_per_token * scale))
+        domains = sorted(set(self.state["weights"].keys()) | set(rewards.keys()) | set(self.floors.keys()))
+        if not domains:
+            return {}
+        base = {}
+        for domain in domains:
+            base[domain] = finite_float(self.state["weights"].get(domain), 1.0 / len(domains))
+            if base[domain] is None or base[domain] <= 0.0:
+                base[domain] = 1.0 / len(domains)
+        raw = {}
+        for domain in domains:
+            raw[domain] = base[domain] * math.exp(self.eta * rewards.get(domain, 0.0))
+        projected = atlas_enforce_floors(raw, self.floors, ceiling=self.ceiling)
+        self.state["weights"] = projected
+        self.state["updates"] = int(self.state.get("updates", 0)) + 1
+        self.save()
+        return projected
+
+    def load_feedback(self, path: str) -> dict:
+        """Read feedback observations from JSON, JSONL or {domain: bpc} map."""
+        observations = {}
+        if not path or not os.path.isfile(path):
+            return observations
+        try:
+            raw = open(path, "r", encoding="utf-8").read().strip()
+        except OSError:
+            return observations
+        if not raw:
+            return observations
+        try:
+            payload = json.loads(raw)
+            records = payload if isinstance(payload, list) else [payload]
+        except json.JSONDecodeError:
+            records = []
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if "domain" in record:
+                domain = str(record.get("domain") or "")
+                bpc = finite_float(record.get("bpc", record.get("loss")), None)
+                tokens = finite_float(record.get("tokens"), None)
+                if domain and bpc is not None:
+                    observations[domain] = {"bpc": bpc, "tokens": tokens}
+            else:
+                for domain, value in record.items():
+                    if isinstance(value, dict):
+                        bpc = finite_float(value.get("bpc", value.get("loss")), None)
+                        tokens = finite_float(value.get("tokens"), None)
+                    else:
+                        bpc = finite_float(value, None)
+                        tokens = None
+                    if bpc is not None:
+                        observations[str(domain)] = {"bpc": bpc, "tokens": tokens}
+        return observations
+
+    def record_consumed(self, domain: str, byte_count: int) -> None:
+        if not domain or byte_count <= 0:
+            return
+        self.state["consumed_bytes"][domain] = int(self.state["consumed_bytes"].get(domain, 0)) + int(byte_count)
+
+    def domain_weights(self) -> dict:
+        return dict(self.state.get("weights") or {})
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        atomic_write_json(self.path, self.state)
+
+
+def apply_atlas_weights(sources: list, domain_weights: dict) -> None:
+    """Scale per-dataset source weights so each domain gets its mixture weight."""
+    if not domain_weights:
+        return
+    counts = collections.Counter(str(src.domain) for src in sources)
+    for src in sources:
+        domain = str(src.domain)
+        if domain in domain_weights and counts[domain] > 0:
+            src.weight = max(0.0, float(domain_weights[domain])) / float(counts[domain])
 
 
 def _probe_fetch_json(url: str, timeout: int) -> tuple:
@@ -9174,6 +9483,59 @@ def run_quality_memory_audit() -> dict:
     }
 
 
+def run_data_atlas_selftest() -> dict:
+    """Offline checks for atlas projection, floors and resumable adaptive state."""
+    import tempfile as _tempfile
+    with _tempfile.TemporaryDirectory() as tmp:
+        atlas_path = os.path.join(tmp, "atlas.json")
+        atlas = {
+            "schema": ATLAS_SCHEMA,
+            "domains": {
+                "tiny_a": {"stage1": {"text": [{"dataset": "org/a", "field": "text", "role": "train"}]}},
+                "tiny_b": {"stage1": {"code": [{"dataset": "org/b", "field": "content", "role": "train"}]}},
+            },
+            "domain_floors": {"tiny_a": 0.10, "tiny_b": 0.10},
+        }
+        with open(atlas_path, "w", encoding="utf-8") as fh:
+            json.dump(atlas, fh)
+        specs = load_atlas_sources(atlas_path)
+        assert len(specs) == 2, "atlas projection lost a dataset"
+        assert abs(sum(s["weight"] for s in specs) - 1.0) < 1e-9, "atlas weights not normalised"
+        assert {s["domain"] for s in specs} == {"tiny_a", "tiny_b"}, "atlas domain lost"
+
+        state_path = os.path.join(tmp, "mix_state.json")
+        mixer = AtlasMixer(state_path, floors=atlas["domain_floors"], eta=1.0, ceiling=0.80)
+        weights = mixer.observe({"tiny_a": {"bpc": 3.0, "tokens": 1000.0},
+                                 "tiny_b": {"bpc": 2.0, "tokens": 1000.0}})
+        assert abs(sum(weights.values()) - 1.0) < 1e-6, "adaptive weights not normalised"
+        # tiny_b improved more; it should receive at least as much weight, floor always honoured.
+        weights = mixer.observe({"tiny_a": {"bpc": 5.0, "tokens": 1000.0},
+                                 "tiny_b": {"bpc": 1.0, "tokens": 1000.0}})
+        assert weights["tiny_a"] >= 0.10 - 1e-6 and weights["tiny_b"] >= 0.10 - 1e-6, \
+            "domain floor violated"
+        reloaded = AtlasMixer(state_path, floors=atlas["domain_floors"])
+        assert reloaded.domain_weights() == weights, "mix state not resumable"
+        assert loaded_state_schema_ok(state_path)
+
+        feedback_path = os.path.join(tmp, "feedback.jsonl")
+        with open(feedback_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"domain": "tiny_a", "bpc": 2.8, "tokens": 500}) + "\n")
+            fh.write(json.dumps({"domain": "tiny_b", "bpc": 1.2, "tokens": 500}) + "\n")
+        observations = reloaded.load_feedback(feedback_path)
+        assert set(observations) == {"tiny_a", "tiny_b"}, "feedback JSONL not parsed"
+    return {"atlas_projection": 2, "floor_min": round(min(weights.values()), 6),
+            "state_resumable": True}
+
+
+def loaded_state_schema_ok(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        return isinstance(payload, dict) and payload.get("schema") == ATLAS_MIX_STATE_SCHEMA
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
 def run_self_test() -> int:
     global fetch_json_with_backoff
     # 1. QualityFilter (W2500-0852)
@@ -9683,9 +10045,14 @@ def run_self_test() -> int:
     wave14_started = time.monotonic()
     wave14_lane4 = run_wave14_lane4_audit()
     wave14_seconds = time.monotonic() - wave14_started
+    data_atlas_started = time.monotonic()
+    data_atlas = run_data_atlas_selftest()
+    data_atlas_seconds = time.monotonic() - data_atlas_started
 
     print(json.dumps({
         "self_test": "PASS",
+        "data_atlas": data_atlas,
+        "data_atlas_seconds": round(data_atlas_seconds, 3),
         "gap_lane": gap_lane,
         "gap_lane_seconds": round(gap_seconds, 3),
         "quality_memory": quality_memory,
@@ -9837,6 +10204,23 @@ def main() -> int:
                     help="Comma-separated mega-catalog domain filter (e.g. math,code,stem_books)")
     ap.add_argument("--mega-limit", type=int, default=0,
                     help="Cap the number of mega-catalog datasets in the slice (0 = all)")
+    # Data atlas routing + online adaptive mixture
+    ap.add_argument("--atlas", default="",
+                    help="Path to data/atlas/atlas.json (single source of truth for data routing)")
+    ap.add_argument("--atlas-goal", default="",
+                    help="Optional goal G1..G7 selecting that goal's train path from config/data_paths.json")
+    ap.add_argument("--data-paths", default="config/data_paths.json",
+                    help="Path to config/data_paths.json for --atlas-goal resolution")
+    ap.add_argument("--atlas-adaptive", action="store_true",
+                    help="Enable floored online data mixing driven by held-out BPC improvement/token")
+    ap.add_argument("--atlas-mix-state", default="",
+                    help="Shared resumable JSON state path for the adaptive atlas mixture")
+    ap.add_argument("--atlas-feedback", default="",
+                    help="Held-out per-domain BPC feedback JSON/JSONL to update the adaptive mixture")
+    ap.add_argument("--atlas-eta", type=float, default=0.05,
+                    help="Step size for the atlas adaptive weight update")
+    ap.add_argument("--atlas-ceiling", type=float, default=0.50,
+                    help="Maximum share for any single domain in the adaptive atlas mixture")
     ap.add_argument("--live-probe", action="store_true",
                     help="Opt-in live HF bytes/sec + 13-gram decontamination probe (clean skip when offline)")
     ap.add_argument("--live-probe-out", default="",
@@ -9979,6 +10363,25 @@ def main() -> int:
     offsets_state = load_offsets(args.offsets_file)
     sources = [ParquetSource(spec, prefetch_pages=args.prefetch_pages) for spec in source_specs]
     apply_dynamic_weights(sources)
+    atlas_mixer = None
+    if args.atlas and args.atlas_adaptive:
+        try:
+            atlas_meta = load_data_atlas(args.atlas)
+        except ValueError as exc:
+            sys.stderr.write(f"[stream_parquet] invalid atlas for adaptive mixing: {exc}\n")
+            return 2
+        atlas_mixer = AtlasMixer(
+            args.atlas_mix_state,
+            floors=atlas_meta.get("domain_floors"),
+            eta=args.atlas_eta,
+            ceiling=args.atlas_ceiling,
+        )
+        if args.atlas_feedback:
+            observations = atlas_mixer.load_feedback(args.atlas_feedback)
+            if observations:
+                atlas_mixer.observe(observations)
+        if atlas_mixer.domain_weights():
+            apply_atlas_weights(sources, atlas_mixer.domain_weights())
     for src in sources:
         if src.key in offsets_state:
             src.cursor = offsets_state[src.key]
@@ -10071,6 +10474,12 @@ def main() -> int:
         if sync_code not in (ERR_OK, ERR_EMPTY_INPUT):
             sys.stderr.write(
                 f"[stream_parquet] warning: could not save offsets ({error_code_name(sync_code)})\n")
+        if atlas_mixer is not None:
+            byte_counts = shard_stats.get("bytes") if isinstance(shard_stats, dict) else None
+            if isinstance(byte_counts, dict):
+                for src in sources:
+                    atlas_mixer.record_consumed(src.domain, int(byte_counts.get(src.key, 0) or 0))
+            atlas_mixer.save()
         if out_fp is not None:
             try:
                 out_fp.close()
