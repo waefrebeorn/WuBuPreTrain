@@ -3,8 +3,9 @@
 Status: `CONFIRMED_WEAKNESS` for the real-embedding router — the fixed nonlinear
 Poincaré feature map + packed linear table is exact on synthetic nested shells
 but loses to the live LM head (and to a majority-class / raw nearest-centroid
-baseline) on real hidden states, so it stays **off by default**
-(`--shell-router`, `--linsep-shell-router`).
+baseline) on real hidden states. `WuBuConfig.shell_router` is ON (`1`) by default
+per the 2026-12-31 all-on owner order ([ALL_DESIGNS_ON.md](ALL_DESIGNS_ON.md));
+the result below is kept as reported evidence, not as a keep/drop gate.
 
 Modules: `src/wubu_ball_linsep.c` (fixed curvature-aware second-derivative
 feature map, DCT-II projection, packed class hyperplanes, base64-seeded int16
@@ -135,8 +136,8 @@ in-memory static table (133,120 bytes in `double`, 66,560 in `float`).
 
 ## Live wiring
 
-- `WuBuConfig.shell_router` / `shell_router_bias` are 0 by default. With
-  `--shell-router --shell-router-bias F`, `wubu_shell_router_fit()` fits the
+- `WuBuConfig.shell_router` / `shell_router_bias` default to `1` / `1.0f` in the
+  all-on preset. With `--shell-router --shell-router-bias F`, `wubu_shell_router_fit()` fits the
   4-class table on the checkpoint's hidden states, `wubu_state_install_shell_router()`
   installs it into `WuBuState`, and `wubu_step_token()` adds `F` to the logits
   of the predicted byte class (normal and patch paths) before softcap.
@@ -173,4 +174,5 @@ WUBU_LINSEP_CKPT=/workspace/wubu-live/checkpoints/wubu.best.wubu ./test_ball_lin
   default 10 W) estimate, not a hardware energy counter.
 - Synthetic-shell separability is exact, but it does not transfer to real
   hidden states with this fixed 64-feature projection; the weakness is
-  confirmed and the router stays off by default.
+  confirmed and the Hermes/bench probe stays opt-in, while the config flag is
+  ON by default per the all-on owner order.
