@@ -51,6 +51,17 @@ static void make_entries(WuBuSpeechDuplexCfg *cfg)
     wubu_speech_duplex_default_cfg(cfg);
 }
 
+static double wilson_lower_bound(double successes, uint32_t trials, double z)
+{
+    if (trials == 0u) return 0.0;
+    double n = (double)trials;
+    double p = successes / n;
+    double denom = 1.0 + z * z / n;
+    double center = p + z * z / (2.0 * n);
+    double margin = z * sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n);
+    return (center - margin) / denom;
+}
+
 static void test_config(void)
 {
     printf("[Test 1] Config defaults and validation\n");
@@ -360,10 +371,106 @@ static void test_session(void)
                session.stream_in.process_seconds * 1000.0 /
                    (double)session.listen_frames);
     }
+
+    double session_feat[WUBU_SPEECH_DUPLEX_MAX_FEATURE_DIM];
+    CHECK(wubu_speech_duplex_session_features(&session, session_feat,
+                                              duplex.feature_dim) ==
+          WUBU_SPEECH_DUPLEX_OK, "session features exported");
+    uint32_t bins = duplex.histogram_bins;
+    double hist_sum = 0.0;
+    for (uint32_t bin = 0u; bin < bins; bin++) hist_sum += session_feat[bin];
+    CHECK(fabs(hist_sum - 1.0) < 1e-9, "session histogram normalized");
+    CHECK(fabs(session_feat[bins] - session.features.last_energy) < 1e-12,
+          "session energy summary from accumulator");
+    CHECK(session_feat[bins + 1u] ==
+              (session.features.last_speech ? 1.0 : 0.0),
+          "session speech summary from accumulator");
+    CHECK(fabs(session_feat[bins + 2u] - session.features.last_delta) < 1e-12,
+          "session delta summary from accumulator");
+    uint32_t nonzero_pad = 0u;
+    for (uint32_t d = bins + WUBU_SPEECH_DUPLEX_FEATURE_SUMMARY;
+         d < duplex.feature_dim; d++) {
+        if (session_feat[d] != 0.0) nonzero_pad++;
+    }
+    CHECK(nonzero_pad == 0u, "session feature padding stays zero");
+
     CHECK(wubu_speech_duplex_session_reset(&session) ==
           WUBU_SPEECH_DUPLEX_OK, "session reset");
     CHECK(wubu_speech_timeline_count(&session.timeline) == 0u,
           "reset clears timeline");
+    wubu_speech_duplex_session_destroy(&session);
+}
+
+static void test_session_training(void)
+{
+    printf("[Test 5b] Session-level emotion head training\n");
+    WuBuSpeechCfg speech;
+    wubu_speech_default_cfg(&speech);
+    speech.vad_attack_frames = 1u;
+    speech.vad_hangover_frames = 1u;
+    WuBuSpeechDuplexCfg duplex;
+    make_entries(&duplex);
+    duplex.classes = 2u;
+    duplex.learning_rate = 0.2;
+    duplex.epochs = 80u;
+    duplex.hop_ms = (double)speech.hop_len * 1000.0 /
+                    (double)speech.sample_rate;
+    WuBuSpeechDuplexSession session;
+    CHECK(wubu_speech_duplex_session_init(&session, &duplex, &speech) ==
+          WUBU_SPEECH_DUPLEX_OK, "training session init");
+    CHECK(session.emotion.steps == 0u,
+          "fresh session emotion head has zero training steps");
+
+    enum { SAMPLES = 32 };
+    double train_x[SAMPLES * WUBU_SPEECH_DUPLEX_MAX_FEATURE_DIM];
+    uint32_t train_y[SAMPLES];
+    double hop[WUBU_SPEECH_MAX_FRAME_LEN];
+    memset(train_x, 0, sizeof(train_x));
+    const uint32_t feature_dim = duplex.feature_dim;
+    for (uint32_t i = 0u; i < SAMPLES; i++) {
+        CHECK(wubu_speech_duplex_session_reset(&session) ==
+              WUBU_SPEECH_DUPLEX_OK, "reset before sample %u", i);
+        double amplitude = (i % 2u) ? 0.9 : 0.05;
+        fill_tone(hop, speech.hop_len, amplitude, 220.0 + (i % 2u) * 330.0);
+        CHECK(wubu_speech_duplex_session_push_hop(
+                  &session, hop, NULL, speech.hop_len,
+                  WUBU_SPEECH_TURN_NONE, NULL, NULL) ==
+              WUBU_SPEECH_DUPLEX_OK, "sample push %u", i);
+        CHECK(wubu_speech_duplex_session_features(
+                  &session, train_x + (size_t)i * feature_dim,
+                  feature_dim) == WUBU_SPEECH_DUPLEX_OK,
+              "sample features %u", i);
+        train_y[i] = i % 2u;
+    }
+    CHECK(wubu_speech_duplex_session_train_emotion(
+              &session, train_x, train_y, SAMPLES) == WUBU_SPEECH_DUPLEX_OK,
+          "session emotion train");
+    CHECK(session.emotion.steps > 0u,
+          "session emotion train advances steps");
+
+    CHECK(wubu_speech_duplex_session_reset(&session) ==
+          WUBU_SPEECH_DUPLEX_OK, "reset trained session");
+    fill_tone(hop, speech.hop_len, 0.9, 550.0);
+    CHECK(wubu_speech_duplex_session_push_hop(
+              &session, hop, NULL, speech.hop_len,
+              WUBU_SPEECH_TURN_NONE, NULL, NULL) == WUBU_SPEECH_DUPLEX_OK,
+          "loud hop push");
+    uint32_t predicted = 99u;
+    double probs[2] = {0.0, 0.0};
+    CHECK(wubu_speech_duplex_session_predict_emotion(
+              &session, &predicted, probs) == WUBU_SPEECH_DUPLEX_OK,
+          "session emotion predict");
+    CHECK(predicted == 1u, "trained session predicts loud class");
+    CHECK(probs[predicted] > 0.5, "trained session is confident");
+
+    CHECK(wubu_speech_duplex_session_push_hop(
+              &session, hop, NULL, speech.hop_len,
+              WUBU_SPEECH_TURN_NONE, NULL, NULL) == WUBU_SPEECH_DUPLEX_OK,
+          "second loud hop push");
+    CHECK(session.last_emotion_class == 1u,
+          "push_hop emits trained emotion class");
+    CHECK(session.last_emotion_prob > 0.5,
+          "push_hop emits trained emotion probability");
     wubu_speech_duplex_session_destroy(&session);
 }
 
@@ -459,85 +566,37 @@ static int extract_ravdess_feature(const char *path, double *feature,
     speech.sample_rate = rate;
     speech.frame_len = 1024u;
     speech.hop_len = 512u;
-    speech.mel_bins = feature_dim / 2u;
     speech.mel_fmax = (double)rate * 0.5 * 0.95;
     speech.shell_dim[0] = speech.frame_len;
     speech.shell_dim[1] = speech.frame_len / 2u;
     speech.shell_dim[2] = speech.frame_len / 4u;
-    WuBuSpeechStream stream;
-    if (wubu_speech_stream_init(&stream, &speech) != WUBU_SPEECH_OK) {
+    WuBuSpeechDuplexCfg duplex;
+    wubu_speech_duplex_default_cfg(&duplex);
+    duplex.feature_dim = feature_dim;
+    duplex.hop_ms = (double)speech.hop_len * 1000.0 / (double)rate;
+    WuBuSpeechDuplexSession session;
+    if (wubu_speech_duplex_session_init(&session, &duplex, &speech) !=
+        WUBU_SPEECH_DUPLEX_OK) {
         free(samples);
         return -1;
     }
-    uint32_t mel_bins = speech.mel_bins;
-    double *sum = (double *)calloc(mel_bins, sizeof(double));
-    double *sumsq = (double *)calloc(mel_bins, sizeof(double));
-    if (!sum || !sumsq) {
-        free(sum);
-        free(sumsq);
-        wubu_speech_stream_destroy(&stream);
-        free(samples);
-        return -1;
-    }
-    uint64_t frames = 0u;
-    uint64_t speech_frames = 0u;
+    uint32_t hops = 0u;
     for (uint32_t offset = 0u; offset + speech.hop_len <= count;
          offset += speech.hop_len) {
-        WuBuSpeechFrameInfo info;
-        if (wubu_speech_stream_feed(&stream, samples + offset,
-                                    speech.hop_len, NULL, 0u, NULL,
-                                    &info) != WUBU_SPEECH_OK) {
-            continue;
+        if (wubu_speech_duplex_session_push_hop(
+                &session, samples + offset, NULL, speech.hop_len,
+                WUBU_SPEECH_TURN_NONE, NULL, NULL) !=
+            WUBU_SPEECH_DUPLEX_OK) {
+            break;
         }
-        if (!info.speech) continue;
-        for (uint32_t bin = 0u; bin < mel_bins; bin++) {
-            double value = stream.log_mel[bin];
-            sum[bin] += value;
-            sumsq[bin] += value * value;
-        }
-        frames++;
-        speech_frames++;
+        hops++;
     }
-    if (frames == 0u) {
-        /* Very quiet clip: fall back to all processed frames. */
-        wubu_speech_stream_reset(&stream);
-        for (uint32_t offset = 0u; offset + speech.hop_len <= count;
-             offset += speech.hop_len) {
-            WuBuSpeechFrameInfo info;
-            if (wubu_speech_stream_feed(&stream, samples + offset,
-                                        speech.hop_len, NULL, 0u, NULL,
-                                        &info) != WUBU_SPEECH_OK) {
-                continue;
-            }
-            for (uint32_t bin = 0u; bin < mel_bins; bin++) {
-                double value = stream.log_mel[bin];
-                sum[bin] += value;
-                sumsq[bin] += value * value;
-            }
-            frames++;
-        }
-    }
-    if (frames == 0u) {
-        free(sum);
-        free(sumsq);
-        wubu_speech_stream_destroy(&stream);
-        free(samples);
-        return -1;
-    }
-    double inv = 1.0 / (double)frames;
-    for (uint32_t bin = 0u; bin < mel_bins; bin++) {
-        double mean = sum[bin] * inv;
-        double variance = sumsq[bin] * inv - mean * mean;
-        if (variance < 0.0) variance = 0.0;
-        feature[bin] = mean * 0.1;
-        feature[mel_bins + bin] = sqrt(variance) * 0.1;
-    }
-    (void)speech_frames;
-    free(sum);
-    free(sumsq);
-    wubu_speech_stream_destroy(&stream);
+    int rc = hops > 0u ?
+        wubu_speech_duplex_session_features(&session, feature, feature_dim) :
+        WUBU_SPEECH_DUPLEX_EINVAL;
+    wubu_speech_duplex_session_destroy(&session);
     free(samples);
-    return 0;
+    return rc == WUBU_SPEECH_DUPLEX_OK ? 0 : -1;
 }
 
 static void test_ravdess_optional(void)
@@ -551,9 +610,12 @@ static void test_ravdess_optional(void)
         return;
     }
     printf("[Test 6] Public RAVDESS actor-disjoint emotion measurement\n");
-    enum { MAX_SAMPLES = 4096, FEATURE_DIM = 80 };
+    WuBuSpeechDuplexCfg base_cfg;
+    wubu_speech_duplex_default_cfg(&base_cfg);
+    const uint32_t feature_dim = base_cfg.feature_dim;
+    enum { MAX_SAMPLES = 4096 };
     double *features = (double *)calloc(
-        (size_t)MAX_SAMPLES * FEATURE_DIM, sizeof(double));
+        (size_t)MAX_SAMPLES * feature_dim, sizeof(double));
     uint32_t *labels = (uint32_t *)calloc(MAX_SAMPLES, sizeof(uint32_t));
     uint8_t *is_train = (uint8_t *)calloc(MAX_SAMPLES, sizeof(uint8_t));
     if (!features || !labels || !is_train) {
@@ -563,6 +625,8 @@ static void test_ravdess_optional(void)
         closedir(root);
         return;
     }
+    uint32_t train_actor_mask = 0u;
+    uint32_t test_actor_mask = 0u;
     uint32_t total = 0u;
     struct dirent *actor_ent;
     while ((actor_ent = readdir(root)) != NULL) {
@@ -587,10 +651,12 @@ static void test_ravdess_optional(void)
             snprintf(path, sizeof(path), "%s/%s", actor_path,
                      wav_ent->d_name);
             if (extract_ravdess_feature(path,
-                                        features + (size_t)total * FEATURE_DIM,
-                                        FEATURE_DIM) != 0) continue;
+                                        features + (size_t)total * feature_dim,
+                                        feature_dim) != 0) continue;
             labels[total] = (uint32_t)(emotion - 1);
             is_train[total] = actor <= 4 ? 1u : 0u;
+            if (is_train[total]) train_actor_mask |= 1u << (actor - 1);
+            else test_actor_mask |= 1u << (actor - 1);
             total++;
         }
         closedir(actor_dir);
@@ -610,11 +676,13 @@ static void test_ravdess_optional(void)
         free(is_train);
         return;
     }
+    CHECK((train_actor_mask & test_actor_mask) == 0u,
+          "RAVDESS train/test actors are disjoint");
     double *train_x = (double *)calloc(
-        (size_t)train_count * FEATURE_DIM, sizeof(double));
+        (size_t)train_count * feature_dim, sizeof(double));
     uint32_t *train_y = (uint32_t *)calloc(train_count, sizeof(uint32_t));
     double *test_x = (double *)calloc(
-        (size_t)test_count * FEATURE_DIM, sizeof(double));
+        (size_t)test_count * feature_dim, sizeof(double));
     uint32_t *test_y = (uint32_t *)calloc(test_count, sizeof(uint32_t));
     if (!train_x || !train_y || !test_x || !test_y) {
         free(train_x);
@@ -630,52 +698,52 @@ static void test_ravdess_optional(void)
     uint32_t vi = 0u;
     for (uint32_t i = 0u; i < total; i++) {
         if (is_train[i]) {
-            memcpy(train_x + (size_t)ti * FEATURE_DIM,
-                   features + (size_t)i * FEATURE_DIM,
-                   FEATURE_DIM * sizeof(double));
+            memcpy(train_x + (size_t)ti * feature_dim,
+                   features + (size_t)i * feature_dim,
+                   feature_dim * sizeof(double));
             train_y[ti++] = labels[i];
         } else {
-            memcpy(test_x + (size_t)vi * FEATURE_DIM,
-                   features + (size_t)i * FEATURE_DIM,
-                   FEATURE_DIM * sizeof(double));
+            memcpy(test_x + (size_t)vi * feature_dim,
+                   features + (size_t)i * feature_dim,
+                   feature_dim * sizeof(double));
             test_y[vi++] = labels[i];
         }
     }
 
     /* Z-score each feature dimension from training statistics only. */
-    double *mean = (double *)calloc(FEATURE_DIM, sizeof(double));
-    double *std = (double *)calloc(FEATURE_DIM, sizeof(double));
+    double *mean = (double *)calloc(feature_dim, sizeof(double));
+    double *std = (double *)calloc(feature_dim, sizeof(double));
     if (mean && std) {
         for (uint32_t i = 0u; i < train_count; i++) {
-            for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
-                mean[d] += train_x[(size_t)i * FEATURE_DIM + d];
+            for (uint32_t d = 0u; d < feature_dim; d++) {
+                mean[d] += train_x[(size_t)i * feature_dim + d];
             }
         }
-        for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
+        for (uint32_t d = 0u; d < feature_dim; d++) {
             mean[d] /= (double)train_count;
         }
         for (uint32_t i = 0u; i < train_count; i++) {
-            for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
-                double delta = train_x[(size_t)i * FEATURE_DIM + d] -
+            for (uint32_t d = 0u; d < feature_dim; d++) {
+                double delta = train_x[(size_t)i * feature_dim + d] -
                                mean[d];
                 std[d] += delta * delta;
             }
         }
-        for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
+        for (uint32_t d = 0u; d < feature_dim; d++) {
             std[d] = sqrt(std[d] / (double)train_count);
             if (std[d] < 1e-8) std[d] = 1.0;
         }
         for (uint32_t i = 0u; i < train_count; i++) {
-            for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
-                train_x[(size_t)i * FEATURE_DIM + d] =
-                    (train_x[(size_t)i * FEATURE_DIM + d] - mean[d]) /
+            for (uint32_t d = 0u; d < feature_dim; d++) {
+                train_x[(size_t)i * feature_dim + d] =
+                    (train_x[(size_t)i * feature_dim + d] - mean[d]) /
                     std[d];
             }
         }
         for (uint32_t i = 0u; i < test_count; i++) {
-            for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
-                test_x[(size_t)i * FEATURE_DIM + d] =
-                    (test_x[(size_t)i * FEATURE_DIM + d] - mean[d]) /
+            for (uint32_t d = 0u; d < feature_dim; d++) {
+                test_x[(size_t)i * feature_dim + d] =
+                    (test_x[(size_t)i * feature_dim + d] - mean[d]) /
                     std[d];
             }
         }
@@ -686,8 +754,7 @@ static void test_ravdess_optional(void)
     WuBuSpeechDuplexCfg cfg;
     wubu_speech_duplex_default_cfg(&cfg);
     cfg.classes = 8u;
-    cfg.feature_dim = FEATURE_DIM;
-    cfg.histogram_bins = 8u;
+    cfg.feature_dim = feature_dim;
     cfg.epochs = 400u;
     cfg.learning_rate = 0.05;
     cfg.l2 = 1e-4;
@@ -720,21 +787,61 @@ static void test_ravdess_optional(void)
     for (uint32_t c = 0u; c < 8u; c++) {
         if (counts[c] > majority) majority = counts[c];
     }
+
+    /* Shuffled-label control: same features and head, randomized targets. */
+    uint32_t *shuffled_y = (uint32_t *)calloc(train_count, sizeof(uint32_t));
+    if (shuffled_y) {
+        memcpy(shuffled_y, train_y, (size_t)train_count * sizeof(uint32_t));
+        uint64_t shuf_state = 0x9E3779B97F4A7C15ULL ^ cfg.seed;
+        for (uint32_t i = train_count; i > 1u; i--) {
+            shuf_state = shuf_state * 6364136223846793005ULL +
+                         1442695040888963407ULL;
+            uint32_t j = (uint32_t)((shuf_state >> 33) % i);
+            uint32_t tmp = shuffled_y[i - 1u];
+            shuffled_y[i - 1u] = shuffled_y[j];
+            shuffled_y[j] = tmp;
+        }
+    }
+    WuBuSpeechEmotionModel control_model;
+    WuBuSpeechEmotionMetrics control_metrics;
+    memset(&control_metrics, 0, sizeof(control_metrics));
+    int control_ok = 0;
+    if (shuffled_y &&
+        wubu_speech_emotion_init(&control_model, &cfg) ==
+            WUBU_SPEECH_DUPLEX_OK) {
+        if (wubu_speech_emotion_train(&control_model, train_x, shuffled_y,
+                                      train_count) == WUBU_SPEECH_DUPLEX_OK &&
+            wubu_speech_emotion_evaluate(&control_model, test_x, test_y,
+                                         test_count, &control_metrics) ==
+                WUBU_SPEECH_DUPLEX_OK) {
+            control_ok = 1;
+        }
+        wubu_speech_emotion_destroy(&control_model);
+    }
+    free(shuffled_y);
+    CHECK(control_ok == 1, "shuffled-label control evaluated");
+
+    double correct = metrics.accuracy * (double)test_count;
+    double wilson =
+        wilson_lower_bound(correct, test_count, 1.96);
+    double chance = 1.0 / (double)cfg.classes;
     printf("  RAVDESS actor-disjoint train=%u test=%u train_acc=%.4f "
-           "acc=%.4f macro_f1=%.4f uar=%.4f chance=0.125 majority=%.4f\n",
+           "acc=%.4f macro_f1=%.4f uar=%.4f chance=%.4f majority=%.4f "
+           "wilson95_low=%.4f shuffled_acc=%.4f\n",
            train_count, test_count, train_metrics.accuracy,
            metrics.accuracy, metrics.macro_f1,
-           metrics.uar, (double)majority / (double)test_count);
+           metrics.uar, chance, (double)majority / (double)test_count,
+           wilson, control_metrics.accuracy);
 
-    double identity[FEATURE_DIM];
+    double identity[WUBU_SPEECH_DUPLEX_MAX_FEATURE_DIM];
     memset(identity, 0, sizeof(identity));
     for (uint32_t i = 0u; i < train_count; i++) {
-        for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
-            identity[d] += train_x[(size_t)i * FEATURE_DIM + d];
+        for (uint32_t d = 0u; d < feature_dim; d++) {
+            identity[d] += train_x[(size_t)i * feature_dim + d];
         }
     }
     double identity_norm = 0.0;
-    for (uint32_t d = 0u; d < FEATURE_DIM; d++) {
+    for (uint32_t d = 0u; d < feature_dim; d++) {
         identity_norm += identity[d] * identity[d];
     }
     if (identity_norm > 0.0) {
@@ -749,7 +856,10 @@ static void test_ravdess_optional(void)
         CHECK(isfinite(bn2) && bn2 > 0.0 && bn2 < speech.max_bn2,
               "RAVDESS conditioning stays interior");
     }
-    CHECK(metrics.accuracy > 0.125, "RAVDESS accuracy above chance");
+    CHECK(wilson > chance,
+          "RAVDESS accuracy beats chance at Wilson 95%% lower bound");
+    CHECK(control_ok == 1 && control_metrics.accuracy < metrics.accuracy,
+          "shuffled-label control trails true-label accuracy");
     CHECK(metrics.accuracy <= 1.0 && metrics.uar >= 0.0 &&
           metrics.uar <= 1.0, "RAVDESS metrics bounded");
 
@@ -770,6 +880,7 @@ int main(void)
     test_feature_accumulator();
     test_emotion_directions();
     test_session();
+    test_session_training();
     test_ravdess_optional();
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

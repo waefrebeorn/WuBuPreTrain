@@ -365,6 +365,8 @@ int wubu_speech_feature_acc_reset(WuBuSpeechFeatureAcc *acc)
     acc->frames = 0u;
     acc->speech_frames = 0u;
     acc->last_energy = 0.0;
+    acc->last_delta = 0.0;
+    acc->last_speech = false;
     acc->has_last = false;
     return WUBU_SPEECH_DUPLEX_OK;
 }
@@ -388,6 +390,7 @@ int wubu_speech_feature_acc_push(WuBuSpeechFeatureAcc *acc,
     acc->frames++;
     if (info->speech) acc->speech_frames++;
 
+    double delta = acc->has_last ? info->energy - acc->last_energy : 0.0;
     if (features_out) {
         memset(features_out, 0,
                (size_t)acc->cfg.feature_dim * sizeof(double));
@@ -399,10 +402,11 @@ int wubu_speech_feature_acc_push(WuBuSpeechFeatureAcc *acc,
         uint32_t base = acc->cfg.histogram_bins;
         features_out[base] = info->energy;
         features_out[base + 1u] = info->speech ? 1.0 : 0.0;
-        features_out[base + 2u] = acc->has_last ?
-                                  info->energy - acc->last_energy : 0.0;
+        features_out[base + 2u] = delta;
     }
     acc->last_energy = info->energy;
+    acc->last_delta = delta;
+    acc->last_speech = info->speech;
     acc->has_last = true;
     return WUBU_SPEECH_DUPLEX_OK;
 }
@@ -1028,13 +1032,18 @@ int wubu_speech_duplex_session_features(
     uint32_t dim = session->duplex.feature_dim;
     if (cap < dim) return WUBU_SPEECH_DUPLEX_EBOUND;
     memset(out, 0, (size_t)dim * sizeof(double));
-    if (!session->mel_mean || session->mel_frames == 0u) return WUBU_SPEECH_DUPLEX_OK;
-    uint32_t bins = session->speech.mel_bins;
-    uint32_t copy = bins < dim ? bins : dim;
-    double inv_frames = 1.0 / (double)session->mel_frames;
-    for (uint32_t bin = 0u; bin < copy; bin++) {
-        out[bin] = session->mel_mean[bin] * inv_frames * 0.1;
+    uint32_t bins = session->duplex.histogram_bins;
+    if (bins + WUBU_SPEECH_DUPLEX_FEATURE_SUMMARY > dim)
+        return WUBU_SPEECH_DUPLEX_EINVAL;
+    if (session->features.frames == 0u) return WUBU_SPEECH_DUPLEX_OK;
+    double denom = session->features.token_total > 0u ?
+                   (double)session->features.token_total : 1.0;
+    for (uint32_t bin = 0u; bin < bins; bin++) {
+        out[bin] = session->features.counts[bin] / denom;
     }
+    out[bins] = session->features.last_energy;
+    out[bins + 1u] = session->features.last_speech ? 1.0 : 0.0;
+    out[bins + 2u] = session->features.last_delta;
     return WUBU_SPEECH_DUPLEX_OK;
 }
 
@@ -1057,6 +1066,16 @@ int wubu_speech_duplex_session_predict_emotion(
     }
     free(features);
     return rc;
+}
+
+int wubu_speech_duplex_session_train_emotion(
+    WuBuSpeechDuplexSession *session, const double *features,
+    const uint32_t *labels, uint32_t samples)
+{
+    if (!session || !features || !labels || samples == 0u)
+        return WUBU_SPEECH_DUPLEX_EINVAL;
+    return wubu_speech_emotion_train(&session->emotion, features, labels,
+                                     samples);
 }
 
 int wubu_speech_duplex_session_condition_voice(

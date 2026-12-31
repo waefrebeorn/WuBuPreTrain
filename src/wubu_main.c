@@ -3190,6 +3190,7 @@ static void print_usage(const char *prog)
     printf("  ToolRL:   %s --os-tool-rl [--os-tool-rl-steps N] [--os-tool-rl-tasks N]\n"
            "             [--os-tool-rl-episodes N] [--os-tool-rl-bn2 F]  (Gate AI)\n", prog);
     printf("  Speech:   %s --speech [--speech-frames N] [--speech-snr-min F]  (Gate AQ)\n", prog);
+    printf("  Duplex:  %s --speech-duplex [--speech-seed N]  (G6 speech duplex session)\n", prog);
     printf("  LongCtx:%s --kv-recall-bench [--kvfs-dir <dir>] [--kv-recall-quant int4|int8|fp16]\n"
            "             [--kv-recall-probe-bytes N] [--kv-recall-needles N] [--kv-recall-depth-buckets N]\n"
            "             [--kv-recall-page-tokens N] [--kv-recall-window-tokens N] [--kv-recall-topk-pages N]\n"
@@ -4289,6 +4290,143 @@ static int wubu_cli_speech_run(uint64_t seed, uint32_t frames, double min_snr_db
     free(signal);
     free(recon);
     wubu_speech_stream_destroy(&stream);
+    return ok ? 0 : 1;
+}
+
+/* G6 speech-duplex live entry point: trains the session emotion head on
+ * synthetic listen hops, then runs an overlapping listen/speak sequence. */
+static int wubu_cli_speech_duplex_run(uint64_t seed)
+{
+    WuBuSpeechCfg speech;
+    wubu_speech_default_cfg(&speech);
+    if (seed != 0ull) speech.seed = seed;
+    speech.vad_attack_frames = 1u;
+    speech.vad_hangover_frames = 1u;
+    WuBuSpeechDuplexCfg duplex;
+    wubu_speech_duplex_default_cfg(&duplex);
+    if (seed != 0ull) duplex.seed = seed;
+    duplex.classes = 4u;
+    duplex.epochs = 40u;
+    duplex.hop_ms = (double)speech.hop_len * 1000.0 /
+                    (double)speech.sample_rate;
+    WuBuSpeechDuplexSession session;
+    int rc = wubu_speech_duplex_session_init(&session, &duplex, &speech);
+    if (rc != WUBU_SPEECH_DUPLEX_OK) {
+        fprintf(stderr, "ERROR: speech duplex session init failed rc=%d\n", rc);
+        return 1;
+    }
+    enum { TRAIN_SAMPLES = 64 };
+    const uint32_t dim = duplex.feature_dim;
+    double *train_x = (double *)calloc((size_t)TRAIN_SAMPLES * dim,
+                                       sizeof(double));
+    uint32_t *train_y = (uint32_t *)calloc(TRAIN_SAMPLES, sizeof(uint32_t));
+    double *hop = (double *)calloc(speech.hop_len, sizeof(double));
+    double *listen = (double *)calloc(speech.hop_len, sizeof(double));
+    double *speak = (double *)calloc(speech.hop_len, sizeof(double));
+    double ball[WUBU_SPEECH_MAX_FRAME_LEN];
+    if (!train_x || !train_y || !hop || !listen || !speak) {
+        fprintf(stderr, "ERROR: speech duplex CLI allocation failed\n");
+        free(train_x); free(train_y); free(hop); free(listen); free(speak);
+        wubu_speech_duplex_session_destroy(&session);
+        return 1;
+    }
+    int bad = 0;
+    for (uint32_t i = 0u; i < TRAIN_SAMPLES && !bad; i++) {
+        uint32_t cls = i % duplex.classes;
+        wubu_cli_speech_tone(hop, speech.hop_len,
+                             (double)speech.sample_rate);
+        double scale = 0.08 + 0.22 * (double)cls;
+        for (uint32_t k = 0u; k < speech.hop_len; k++) hop[k] *= scale;
+        if (wubu_speech_duplex_session_reset(&session) !=
+                WUBU_SPEECH_DUPLEX_OK ||
+            wubu_speech_duplex_session_push_hop(
+                &session, hop, NULL, speech.hop_len,
+                WUBU_SPEECH_TURN_NONE, NULL, NULL) !=
+                WUBU_SPEECH_DUPLEX_OK ||
+            wubu_speech_duplex_session_features(
+                &session, train_x + (size_t)i * dim, dim) !=
+                WUBU_SPEECH_DUPLEX_OK) {
+            bad = 1;
+            break;
+        }
+        train_y[i] = cls;
+    }
+    WuBuSpeechEmotionMetrics train_metrics;
+    memset(&train_metrics, 0, sizeof(train_metrics));
+    if (!bad) {
+        if (wubu_speech_duplex_session_train_emotion(
+                &session, train_x, train_y, TRAIN_SAMPLES) !=
+                WUBU_SPEECH_DUPLEX_OK ||
+            wubu_speech_emotion_evaluate(&session.emotion, train_x, train_y,
+                                         TRAIN_SAMPLES,
+                                         &train_metrics) !=
+                WUBU_SPEECH_DUPLEX_OK) {
+            bad = 1;
+        }
+    }
+    if (!bad) {
+        wubu_cli_speech_tone(listen, speech.hop_len,
+                             (double)speech.sample_rate);
+        wubu_cli_speech_tone(speak, speech.hop_len,
+                             (double)speech.sample_rate);
+        for (uint32_t k = 0u; k < speech.hop_len; k++) {
+            listen[k] *= 0.6;
+            speak[k] *= 0.5;
+        }
+        if (wubu_speech_duplex_session_reset(&session) !=
+            WUBU_SPEECH_DUPLEX_OK) {
+            bad = 1;
+        }
+        for (uint32_t i = 0u; i < 16u && !bad; i++) {
+            const double *speak_ptr = (i >= 4u && i < 8u) ? speak : NULL;
+            if (wubu_speech_duplex_session_push_hop(
+                    &session, listen, speak_ptr, speech.hop_len,
+                    WUBU_SPEECH_TURN_NONE, NULL, NULL) !=
+                WUBU_SPEECH_DUPLEX_OK) {
+                bad = 1;
+            }
+        }
+    }
+    uint32_t predicted = 0u;
+    double prob = 0.0;
+    double bn2 = 0.0;
+    if (!bad) {
+        if (wubu_speech_emotion_orthonormalize(&session.emotion, NULL) !=
+                WUBU_SPEECH_DUPLEX_OK ||
+            wubu_speech_duplex_session_predict_emotion(
+                &session, &predicted, NULL) != WUBU_SPEECH_DUPLEX_OK ||
+            wubu_speech_duplex_session_condition_voice(
+                &session, predicted, ball,
+                speech.shell_dim[speech.codec_shell]) !=
+                WUBU_SPEECH_DUPLEX_OK) {
+            bad = 1;
+        } else {
+            bn2 = wubu_speech_bn2(&speech, speech.codec_shell, ball);
+            prob = session.last_emotion_prob;
+        }
+    }
+    uint32_t entries = wubu_speech_timeline_count(&session.timeline);
+    uint32_t barge_ins = wubu_speech_timeline_barge_in_events(&session.timeline);
+    double overlap_ms = wubu_speech_timeline_overlap_ms(&session.timeline);
+    double chance = 1.0 / (double)duplex.classes;
+    int finite = isfinite(bn2) && isfinite(overlap_ms) &&
+                 isfinite(train_metrics.accuracy);
+    int ok = (!bad && finite && session.emotion.steps > 0u &&
+              train_metrics.accuracy > chance &&
+              bn2 > 0.0 && bn2 < speech.max_bn2 &&
+              barge_ins > 0u && entries >= 16u);
+    printf("[WuBu SPEECH-DUPLEX] hops=16 entries=%u barge_ins=%u "
+           "overlap_ms=%.2f train_acc=%.3f steps=%llu emotion=%u "
+           "emotion_prob=%.3f bn2=%.4f ok=%d\n",
+           entries, barge_ins, overlap_ms, train_metrics.accuracy,
+           (unsigned long long)session.emotion.steps, predicted, prob, bn2, ok);
+    fflush(stdout);
+    free(train_x);
+    free(train_y);
+    free(hop);
+    free(listen);
+    free(speak);
+    wubu_speech_duplex_session_destroy(&session);
     return ok ? 0 : 1;
 }
 
@@ -5596,6 +5734,7 @@ int main(int argc, char **argv)
     double   os_tool_rl_bn2   = 0.0;
 
     bool     speech           = false;
+    bool     speech_duplex    = false;
     /* Phase 11 Lane 3: live 1M-context paged-KV + 512K streaming output */
     bool     kv_recall_bench          = false;
     uint32_t kv_recall_probe_bytes    = 1048576u;
@@ -7536,6 +7675,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--speech") == 0) {
             speech = true;
         }
+        else if (strcmp(argv[i], "--speech-duplex") == 0) {
+            speech_duplex = true;
+        }
         else if (strcmp(argv[i], "--quantize-bitball") == 0 && i + 2 < argc) {
             quantize_bitball_in  = argv[++i];
             quantize_bitball_out = argv[++i];
@@ -8030,6 +8172,10 @@ int main(int argc, char **argv)
 
     if (speech) {
         return wubu_cli_speech_run(speech_seed, speech_frames, speech_snr_min);
+    }
+
+    if (speech_duplex) {
+        return wubu_cli_speech_duplex_run(speech_seed);
     }
 
     if (kv_recall && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&
