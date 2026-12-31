@@ -38,6 +38,8 @@ static void test_default_audit_passes(void)
 {
     WuBuGeoAuditCfg cfg;
     wubu_geo_audit_cfg_default(&cfg);
+    CHECK(cfg.enabled == 1, "geo audit cfg is enabled by default");
+    CHECK(cfg.tol > 0.0, "geo audit default tolerance comes from config");
     cfg.enabled = 1;
     cfg.curvature = 1.0;
     cfg.dim = 4u;
