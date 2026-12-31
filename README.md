@@ -815,6 +815,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: added bounded Poincare-ball Hebbian fast weights (`--continual-hebb`, off by default) and a SHA-256 hash-chained continual-update provenance log (`--continual-ledger`); matched-token A/B on fineweb was +0.0004 BPC, so the feature stays off ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
 - 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope.
 - 2026-12-30: added function-level WuBuMath NN/optimizer/scheduler/entropy inventory and 12 ranked math cards ([docs/math/NN_INVENTORY.md](docs/math/NN_INVENTORY.md), [research/math_cards_nn.json](research/math_cards_nn.json)).
+- 2026-12-31: re-pinned NN_INVENTORY live citations to verified symbols and gated citations, 94-row counts and card schema in `tests/test_math_gap_map.py`.
 
 - 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
 
