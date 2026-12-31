@@ -883,5 +883,6 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l210-ingest-any-fix.
 
 - 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
+- 2026-12-31: Gate AL wiring audit restored — ingest provenance, omni canvas codec roundtrip, and speech duplex now run in the live wubu_fast CLI paths.
 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.

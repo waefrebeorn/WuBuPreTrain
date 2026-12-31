@@ -142,3 +142,10 @@ Representative measured values:
   SSIM `1.0`, EMD `0.0`
 - OMNI-127: worst quantization error `0.007843`, matching half-bin bound
   `0.007843`; invalid bins and mismatched counts rejected
+
+## Live wiring
+
+`./wubu_fast --omni-systems` now runs `wubu_omni_canvas_codec_roundtrip` on
+its synthetic RGB document and prints `canvas_codec_db` / `canvas_rc`; a codec
+failure fails the mode. This keeps the canvas contract reachable from the
+production entrypoint for Gate AL's wiring audit.
