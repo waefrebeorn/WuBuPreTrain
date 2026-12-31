@@ -669,3 +669,27 @@ python3 scripts/wubu_usable_scorecard.py --bin ./wubu_fast \
   --measurements obj/gate/long_output_eval.json \
   --json-out obj/gate/usable_scorecard.json
 ```
+
+### 1.7 Reviewer fixes to the staged context path (2026-12-30)
+
+- `--ctx-schedule` is parsed and validated in `wubu_train()` before the GPU
+  dispatch (`wubu_ctx_schedule_parse`/`wubu_ctx_schedule_stage`, shared with
+  the CPU loop). The device loop now applies the schedule per step: the
+  trainer is allocated for the largest stage (its `T` is an upper bound and
+  each step passes its own `seq_len`), so no CUDA kernel edit is needed.
+  A CUDA owner still needs to confirm per-step `seq_len` growth fits 8 GB VRAM
+  and that `attn_nnest` scratch sized for the largest stage is acceptable.
+- Stage selection uses the resumed global step (`m->step + s`) instead of the
+  local loop index, so resuming mid-ramp continues at the current stage and
+  never shrinks `ctx_len` back to stage 0.
+- `scripts/wubu_context_gain.py`: the no-needle control now shares the RNG
+  seed with the treatment (only the needle sentence is removed), retrieval
+  scoring is a reusable `score_choices()`, and the 1M RSS projection is an OLS
+  fit over all measured carry points that is reported only when there are
+  >= 3 points, the slope is positive and `R^2 >= 0.5` (otherwise
+  `measurable: false` and `projected_rss_bytes_1m: null`).
+- `tests/test_longctx_gain.py` now has 24 checks: a full-window resume case
+  (`attn_window == old ctx`), a mid-ramp resume case, matched-control
+  construction, retrieval scoring, and the memory-projection guards. All 22
+  pass on this change and the mid-ramp/control/scoring checks fail on the
+  pre-fix tree.

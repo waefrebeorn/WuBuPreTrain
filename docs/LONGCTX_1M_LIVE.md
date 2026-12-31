@@ -168,7 +168,12 @@ design without touching `src/wubu_gpu_kernels.cu`:
 
 - `--ctx-schedule L1,L2,...` ramps `cfg.ctx_len` across `--steps` while
   `attn_window` stays at its configured value. Stage lengths are CLI/config
-  values, never compiled in.
+  values, never compiled in. The schedule is parsed before the backend
+  dispatch, applied per step on the CPU and device loops, and indexed by the
+  resumed global step so a mid-ramp resume continues instead of shrinking back
+  to stage 0 (CUDA owner note: the trainer allocates for the largest stage and
+  each step passes its own `seq_len`; verify per-stage `seq_len` growth fits
+  8 GB VRAM).
 - `--max-ctx` caps the effective byte window in normal (non-patch) mode, and
   `ctx_len` validates up to `WUBU_KVFS_MAX_CTX_LIMIT` (1,048,576).
 - `--eval-carry --eval-carry-tokens N` evaluates a held-out byte stream with
