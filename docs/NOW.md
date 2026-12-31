@@ -118,7 +118,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on c6edc77; val BPC 3.8358; fineweb 4.0062
+- updating to 914c536; val BPC 3.8358; fineweb 4.0062
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
@@ -135,12 +135,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fold feat/swarm-l110-linsep-sphere-wire-fix into main
 - Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 - Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing include/wubu_model.h, include/wubu_space.h, src/wubu_main.c, src/wubu_model.c, src/wubu_space.c)
-- Fix review findings: North-star roadmap: compounding path from WuBu today to AGI-grade (editing README.md, docs/ROADMAP.md, research/backlog_priority.json, research/math_cards_roadmap.json, tests/test_roadmap_backlog.py)
 - Make every enabled WuBu design actually run together
-- Add a configurable multi-hop geodesic message-passing block over the context window
+- Add a configurable multi-hop geodesic message-passing block over the context window (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c)
 
 ## Recent results
-- swarm_l218_math_nest_transition_core_fix: GOAL G1 | OUTCOME neutral | METRIC nest_rot_in_TEST_SUITES 0 -> 1 (worker-reported)
 - swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC gate_FE_scheduled 0 -> 1 (worker-reported)
 - swarm_l233_north_star: GOAL G7 | OUTCOME neutral | METRIC roadmap_backlog_cards 0 -> 10 (worker-reported)
 - swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
@@ -148,5 +146,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l237_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC signal_inventory_live_call_site_mismatches 3 -> 0 (worker-reported)
 - swarm_l239_math_deep_nn_fix: GOAL G1 | OUTCOME win | METRIC stale_nn_inventory_citations 14 -> 0 (worker-reported)
 - swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
+- swarm_l250_north_star_fix: GOAL G7 | OUTCOME win | METRIC roadmap_reviewer_defects 7 -> 0 (worker-reported)
 - swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
 - swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
