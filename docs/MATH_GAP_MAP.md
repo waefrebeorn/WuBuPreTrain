@@ -1,0 +1,87 @@
+# WuBu mathematical construct gap map
+
+Status: inventory and experiment queue, not a measured quality claim. Audit date: 2026-12-30.
+
+## Scope and method
+
+The audit covered the six source repositories at `/workspace/wubu-sources` (`WuBu`, `WuBuCore`, `WuBuHIVE`, `WuBuMath`, `wubu-nesting-gift`, `wubu-register-stacking`) and the live `WuBuPreTrain` tree. `WuBuMath` contains 279 public headers, 148 files under `src/math`, and 14 Lean files; the nesting gift adds six Lean files and a C11 reference implementation. Statuses below mean:
+
+- **WIRED**: reached by the normal trainer/inference path or by an explicit live CLI flag with forward/backward wiring.
+- **PARTIAL**: a live subset exists, or the construct is reachable only in a side path/merge/optimizer rather than the main hidden-state transition.
+- **PRESENT-UNWIRED**: source implementation and tests exist, but there is no caller in the live trainer or inference path.
+- **MISSING**: no equivalent implementation or live operation exists in this tree.
+
+## Inventory
+
+| Construct | Source evidence | Status | Live evidence and remaining gap |
+|---|---|---|---|
+| Poincaré ball, Möbius addition, gyro operations | `WuBuMath/include/wubu_mobius_add.h:5-6`, `WuBuMath/include/wubu_poincare_geom.h:22-36` | **WIRED** | `src/wubu_model.c:1800-1812` has fused Möbius add; its backward is at `1836-1865`. Live layer transitions use it at `5841-5884`. |
+| Exponential/log maps, geodesic distance, Einstein midpoint | `WuBuMath/include/wubu_poincare_geom.h:26-36`, `WuBuMath/include/wubu_einstein_midpoint.h:5-7` | **WIRED** | `fast_exp_map_zero_sc` at `src/wubu_model.c:1788-1798`; distance loss at `8308-8333`; optional Einstein head consensus at `5919-5929`. General non-origin exp/log for hidden layers remain absent. |
+| Learned curvature, curvature floors and schedules | `WuBuMath/include/wubu_curvature.h:5-6`, `WuBuMath/include/wubu_curvature_schedule.h` | **WIRED** | Bounded per-layer curvature at `src/wubu_model.c:1886-1907,3135-3141`; cosine/floor helpers at `src/wubu_space.c:2910-2935`. Geometric spreading across shells is config-driven rather than optimized as a spread objective. |
+| Tangent lift, centering and tangent beta | `WuBuMath/include/wubu_tangent_flow.h:4-12` | **PARTIAL** | Live scalar/adaptive lift and centering at `src/wubu_model.c:5772-5783,5841-5884`; the tangent-flow MLP/SwiGLU module is not called. |
+| Boundary compaction and safe ball closure | `WuBuMath/include/wubu_gyro.h` | **WIRED** | Norm limit and compaction at `src/wubu_model.c:1909-1933`; gyro-norm clipping and backward at `src/wubu_space.c:303-330`. |
+| Nested Poincaré shells and shell routing | `WuBuMath/include/wubu_nested_ball.h:5-7`; `wubu-nesting-gift/README.md:7-10` | **PARTIAL** | Per-layer curvature floors and `--shell-topk` head routing are live (`src/wubu_model.c:2533-2537,5909-5918`); cross-shell isometric transport is not in the normal hidden path. |
+| Nested isometric transitions, rotation and scale | `wubu-nesting-gift/c11/src/wubu_nest.c:40-74`; `wubu-nesting-gift/lean/WuBuNestingGift.lean:190-247` | **PRESENT-UNWIRED** | The C11 reference implements a learned quaternion rotation plus bounded affine map, and Lean proves rescaled isometry. No `wubu_nest.c` call exists in `src/`; live merge has its own row projection (`src/wubu_nest_merge.c:524-540`). |
+| Lorentz/hyperboloid geometry | `WuBuMath/include/wubu_lorentz.h:40-85` | **PRESENT-UNWIRED** | Full inner product, exp/log, nested embed/project exist in WuBuMath, but no `wubu_lorentz.h` include/call exists in live `src/`; `docs/UNIVERSAL_MERGE.md:115-116` describes a Lorentz lift but the implementation is not shared with the model step. |
+| Klein model and proper-velocity model | `WuBuMath/include/wubu_klein_model.h:5-7`, `WuBuMath/include/wubu_pv_space.h` | **PRESENT-UNWIRED** | No live include. A Klein conversion exists in the Omni-World side path (`src/wubu_omni_world.c:587-640`) and is not used by the byte LM trainer. |
+| Mixed-curvature product manifolds | `WuBuMath/include/wubu_product_space.h:5-7`; `WuBuMath/include/wubu_prodman.h:1-11` | **PARTIAL** | `--product-head-split` assigns Euclidean heads and hyperbolic heads inside one attention block (`src/wubu_model.c:5777-5782`, CLI `src/wubu_main.c:6632-6634`). There is no spherical factor, per-token manifold routing, or live product metric/optimizer. |
+| Rotation groups, quaternions, SLERP/SCLERP | `WuBuMath/include/wubu_quaternion.h:34-96`, `WuBuMath/include/wubu_so3.h:31-56` | **PRESENT-UNWIRED** | No live include or call. Quaternion rotation is only in the nesting-gift C11 reference (`wubu-nesting-gift/c11/src/wubu_nest.c:9-52`). |
+| Parallel transport between hidden states | `WuBuMath/include/wubu_parallel_transport.h:38-74` | **PARTIAL** | Native model transport is implemented at `src/wubu_space.c:488-500` and used for optimizer moments (`src/wubu_space.c:2412`), but not to move layer residual streams between curvature shells. |
+| Hyperbolic attention | `WuBuMath/include/wubu_hyperbolic_attn.h`; `WuBuMath/include/wubu_hyp_attention.h:5-6` | **PARTIAL** | Ball attention is live behind `attn_window` (`src/wubu_main.c:3159-3167`, call `src/wubu_model.c:6039-6046`). WuBuMath's older hyperbolic-attention modules are not included, and `wubu_hyp_attention.h` documents a Euclidean dot-product implementation. |
+| Hyperbolic SSM and associative memory | `WuBuMath/include/wubu_hyp_gru.h`, `wubu_hyp_lstm.h`, `wubu_delta.h` | **WIRED** | Ball SSM selection and recurrence run at `src/wubu_model.c:4976-4986,6062-6084`; DeltaNet-style associative memory is in the same file around `4003-4486`. |
+| Hyperbolic FFN, linear, normalization, convolution, positional encoding | `WuBuMath/include/wubu_hyp_ffn.h`, `wubu_hyp_layernorm.h`, `wubu_hyp_posenc.h`, `wubu_hyp_conv1d.h` | **PRESENT-UNWIRED** | No live include. The live model performs Euclidean FFN/norm after tangent-space operations; it has no intrinsic Poincaré FFN, norm, conv, or positional encoding. |
+| Hyperbolic MoE and geometric routing | `WuBuMath/include/wubu_hmoe.h:7-14` | **PARTIAL** | `--moe-experts` exists (`src/wubu_main.c:7257-7277`) and `src/wubu_main.c:15` includes the ball-MoE side module; the normal sequence path has no curvature-distinct expert routing. |
+| Hyperbolic MLR, Busemann and entailment losses | `WuBuMath/include/wubu_mlr.h`, `wubu_busemann_mlr.h`, `wubu_entail2.h` | **PRESENT-UNWIRED** | Live losses use cross-entropy plus geodesic distance/confidence terms (`src/wubu_model.c:8308-8378`); no MLR or Busemann output head is called by the trainer. |
+| Riemannian optimization | `WuBuMath/include/wubu_radam.h:7-17`, `wubu_riemannian_adam.h:6-19` | **PARTIAL** | `--riem-adam` runs `wubu_radam_step` on a one-dimensional curvature parameter (`src/wubu_model.c:9141-9155`); the full-vector `src/wubu_riemann_opt.c` path is not used for the main weight/readout parameters on GPU. |
+| Conformal gradient clipping and curvature scaling | `WuBuMath/include/wubu_hclip.h`; `WuBuMath/include/wubu_lrsched.h` | **WIRED** | Tangent clipping is reached at `src/wubu_model.c:9666`; curvature LR scaling is passed into updates at `9718`. |
+| HNN++, HGAT, hyperbolic clustering and tree embedding | `WuBuMath/include/wubu_hconv.h:3-10`, `wubu_hgat.h:1-7`, `wubu_htsne.h`, `wubu_tree_embed.h` | **PRESENT-UNWIRED** | No live include/call. These remain standalone source/library constructs. |
+| Flow matching, geodesic ODE, symplectic/leapfrog integration | `WuBuMath/include/wubu_flow_matching.h`, `wubu_geodesic_path.h:7-12`, `wubu_symplectic.h`, `wubu_leapfrog.h` | **PRESENT-UNWIRED** | No call in the live byte-training step. The LLB/LoxoRel side experiments do not make this the default path. |
+| Quantum, topological, braid and anyon math | `WuBuMath/include/wubu_qpu.h`, `wubu_anyon.h`, `wubu_fibonacci_braid.h`, `wubu_solovay_kitaev.h` | **PRESENT-UNWIRED** | No live model dependency; source-only research library. |
+| Signal, image, audio and codec math | `WuBuMath/include/wubu_dct.h`, `wubu_stft.h`, `wubu_yuv420.h`, `wubu_cabac.h`, `wubu_rd_quant.h` | **PARTIAL** | Modality/codec paths exist elsewhere in this tree, including the Omni modules (`src/wubu_main.c:3-4,37-40`), but the G1 text trainer does not use these transforms. |
+| Register stacking and packed matrix kernels | `wubu-register-stacking/README.md:401-417`; `WuBuMath/include/wubu_nest_gpt.h` | **WIRED** | Live register packing and quantized layouts are declared at `include/wubu_register.h:4-8,25-105`; model matmul dispatch is at `src/wubu_model.c:101-116`. |
+| Tiling, partitioning, SIMD linear algebra and RNG | `WuBuMath/include/wubu_simd.h`, `wubu_parallel.h`, `wubu_rng.h`; current `include/wubu_tiling.h` | **WIRED** | The model calls register-aware tiled GEMM (`src/wubu_model.c:101-116`) and live SIMD kernels; this is performance math, not an accuracy prior. |
+| Hive/federation stable-address containers and budgets | `WuBuHIVE/include/wb_hive.h`; `WuBuHIVE/docs/REGISTER_STACKING_MEASURED.md:1-40` | **PARTIAL** | The training host uses its own worker/pool path; the WuBuHIVE stable-address container library is not the tensor allocator of the live LM. Cluster math remains a G2 concern. |
+| WuBuCore governance, scoring, gates and Merkle chain | `WuBuCore/src/compass_score/compass_score.h:26-39`, `WuBuCore/src/pennychain/pennychain.h:31-37` | **PRESENT-UNWIRED** | Source-only social/governance math; no path into the language model or its optimizer. |
+| Shared input/output manifold decoding | `WuBuMath/include/wubu_hyp_embedding.h`, `wubu_hmlr.h`; no current input-output decoder | **MISSING** | The live LM retains a readout matrix; there is no shared embedding/output map or differentiable geodesic softmax over vocabulary points. |
+| Token-level H/E/S curvature routing | No implementation in the six sources or live tree | **MISSING** | No learned router over hyperbolic, Euclidean and spherical branches; `--product-head-split` is static head assignment, not token-level routing. |
+| Geodesic transport between every layer and shell | `WuBuMath/include/wubu_parallel_transport.h:54-67` | **MISSING** | Library primitive exists and runs in optimizer moments, but the layer-to-layer residual is not transported along a geodesic or retracted back into a new curvature ball. |
+| Hyperbolic RMSNorm and Poincaré/Riemannian RoPE | `WuBuMath/include/wubu_hyp_posenc.h`, `wubu_hyp_layernorm.h`; no live call | **MISSING** | Existing modules are source-only and do not match the live attention layout. Live `rmsnorm_fwd` and RoPE are Euclidean. |
+
+## Construct families and completeness
+
+The 279 `WuBuMath` headers group as: hyperbolic/nested geometry (47), signal/video codecs and quantization (28), attention/layers (15), graph/clustering/tree tools (15), quantum/topology (15), optimizers/retractions (13), rotations/quaternions/spheres (12), losses/metrics (10), kernels/linear algebra (6), and supporting runtime/tokenizer/flow/control modules (118). The 148 `src/math` files and all seven design/theory documents were read as the source of the table; the live cross-check searched `src/`, `include/`, `Makefile`, and the CLI help. The decisive gap is not missing low-level primitives — most exist — but missing **live composition** of those primitives into differentiable token-level geometry.
+
+## Kevin Bacon literature map
+
+| Construct | Closest published work | Transferable trick | Local status |
+|---|---|---|---|
+| Mixture of curvature experts | HELM / HELM-MiCE, [arXiv:2505.24722](https://arxiv.org/abs/2505.24722), [code](https://github.com/Graph-and-Geometric-Learning/helm) | Route tokens to experts with distinct learned curvatures; use geometric router scores and load balancing. | **MISSING** beyond static product heads. |
+| Mixed-curvature product spaces | Gu et al., *Learning Mixed-Curvature Representations in Product Spaces* (ICLR 2019), [OpenReview](https://openreview.net/pdf?id=HJxeWnCcF7) | Learn one curvature per factor and use componentwise distances; spherical, hyperbolic and Euclidean factors can coexist. | **PARTIAL** static E/H heads only. |
+| Shared input/output geodesic decoding | RiLM, *Parameter-Efficient Language Modeling via Geodesic Decoding*, [arXiv:2609.10305](https://arxiv.org/pdf/2609.10305) | Decode by negative squared geodesic distance between state and the shared token embedding table; remove a separate output matrix. | **MISSING**. |
+| Hyperbolic embeddings for LMs | *Hyperbolic Embedding Layers for Language Modeling*, [arXiv:2612.13362](https://arxiv.org/html/2612.13362v1) | Use Riemannian optimization for the hyperbolic embedding parameters while keeping Euclidean Transformer blocks; quantify PPL and predictive entropy. | **PARTIAL**: Poincaré state is live, full Riemannian parameter updates are not. |
+| Fully hyperbolic Transformers | HELM-D and HypFormer lineage surveyed in [arXiv:2509.05757](https://arxiv.org/pdf/2509.05757.pdf) | Use hyperbolic RMSNorm, hyperbolic RoPE and intrinsic attention instead of only origin-tangent projections. | **MISSING** for norm/positional encoding. |
+| Hyperbolic attention / HNN++ | HNN++ (ICLR 2021) and Lorentz HNN (ACL 2022), [ACL](https://aclanthology.org/2022.acl-long.389.pdf) | Keep similarity and aggregation intrinsic (Poincaré/Lorentz); avoid tangent-space detours that lose curvature. | Ball attention is **PARTIAL/WIRED**; Lorentz attention is source-only. |
+| Lorentz / Klein readout | HypLoRA uses the Lorentz model for stable low-rank adaptation, [arXiv:2410.04010](https://arxiv.org/html/2410.04010v1); Klein readout has closed-form midpoint and fast MLR | Lorentz is numerically stable for deep paths; Klein gives closed-form geodesic/readout operations. | **PRESENT-UNWIRED**. |
+| Riemannian Adam / AdamW | Bécigneul & Ganea Riemannian Adam; Robust Hyperbolic Learning, [arXiv:2405.13979](https://arxiv.org/pdf/2405.13979) | Parallel-transport moments, use tangent gradients, and test curvature-aware AdamW instead of coordinatewise Euclidean Adam on ball parameters. | **PARTIAL** (one scalar curvature coordinate). |
+| Geodesic hierarchy / Poincaré GloVe | Poincaré GloVe, [OpenReview](https://openreview.net/forum?id=Ske5r3AqK7); HiM, [arXiv:2505.18973](https://arxiv.org/pdf/2505.18973v2) | Jointly learn curvature and use hierarchy-aware/geodesic objectives; report per-domain metrics. | **PARTIAL** in loss/distillation, not output geometry. |
+| Curvature-adaptive routing | Curvature-Adaptive Transformer, [arXiv:2510.01634](https://arxiv.org/pdf/2510.01634) | Let tokens choose hyperbolic, Euclidean or spherical branches rather than forcing one geometry per layer. | **MISSING**. |
+| Hyperbolic scaling/readout | HypTip hyperbolic scaling-law study, [NeurIPS](https://neurips.cc/virtual/2026/poster/148771) | Test the readout independently; hyperbolic readout changes compute-optimal data/parameter tradeoff. | **CANDIDATE**. |
+
+## Ranked experiments by expected BPC gain per engineering cost
+
+The ordering is an engineering prior, **not measured evidence**. Every item requires the matched-token, held-out, seed-controlled GPU A/B in `research/math_cards.json` before adoption.
+
+1. **A/B the already-wired static E/H product head split** (`--product-head-split`). Cheapest experiment; no new code except matching controls and per-domain reporting.
+2. **True full-vector Riemannian AdamW/Muon for retained Poincaré parameters.** Existing code only uses Riemannian Adam for one curvature scalar; hooking the tested optimizer into `tok_emb`/`lm_head` is cheaper than new geometry.
+3. **Geodesic shared input/output decoding.** Reuses the existing vocabulary embeddings and removes a matrix; likely the largest architectural lever, with medium implementation cost and higher risk of early-training instability.
+4. **Hyperbolic RMSNorm + Poincaré/Riemannian RoPE.** Small parameter cost and a direct hook into every layer; test norm first, then position.
+5. **Lorentz readout/state conversion.** Reuses tested WuBuMath operations and gives a numerically stable alternative to Poincaré near the boundary.
+6. **Layer-to-layer tangent transport and retraction.** Fixes the current fact that hidden states switch geometry without a parallel update; moderate cost and broad effect.
+7. **Curvature-adaptive token routing (H/E/S).** Higher ceiling but higher kernel, routing and load-balance cost; only after readout/norm wins.
+8. **Mixed-curvature MoE (HELM-MiCE).** High ceiling and high cost; distinct-curvature experts with matched total/active parameters.
+9. **Hyperbolic MLR / Busemann vocabulary head.** Strong prior from hyperbolic classification, but the vocabulary-size cost and log-sum-exp implementation are nontrivial.
+10. **SO(4)/quaternion nested shell transitions.** More relevant to G2 merge/nesting; low expected BPC per unit of G1 cost until the preceding readout and transport items are measured.
+
+## Non-claims
+
+No BPC delta is claimed here: the task audited code and literature and created experiment cards. Existing measured findings that remain negative/weak (Poincaré seed-3 loss, per-head curvature no movement, LLB/LoxoRel, Arm5/Arm6) stay reported as such in `docs/POINCARE_ABLATION.md` and `docs/NOW.md`.
