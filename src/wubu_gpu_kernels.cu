@@ -3828,6 +3828,8 @@ struct WuBuGpuTrainer {
     float *d_dxn1;     /* T * D */
     double *d_ch;      /* H */
     double *d_scalar;  /* [0]=loss, [1]=bn2, [2]=gnorm_sum */
+    int layer_transport;
+    float *d_tr_pre;   /* L * S * D pre-transport hidden states */
 
     unsigned long long h2d_bytes, d2h_bytes;
     size_t steps, tokens;
@@ -4954,9 +4956,10 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
     } else if (cfg->doc_reset_byte != 0u) {
         why = "document reset unsupported by CUDA trainer";
     } else if (cfg->loxorel != 0u || cfg->mp2s != 0u ||
-               cfg->einstein_readout != 0u) {
-        why = "loxorel / mp2s / einstein readout unsupported by CUDA trainer";
-    } else if (cfg->shell_topk != 0u || cfg->ternary_proj != 0u) {
+               cfg->einstein_readout != 0u || cfg->lorentz_readout != 0u) {
+        why = "loxorel / mp2s / einstein / lorentz readout unsupported by CUDA trainer";
+    } else if (cfg->product_head_split != 0u || cfg->shell_topk != 0u ||
+               cfg->ternary_proj != 0u) {
         why = "shell top-k / ternary projection unsupported by CUDA trainer";
     } else if (cfg->curv_router > 2u) {
         why = "curvature router top-k must be 1 or 2 for CUDA trainer";

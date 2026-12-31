@@ -97,27 +97,25 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 56464d1; val BPC 1.9225; fineweb 2.2946
+- training on 79f925d; val BPC 1.9194; fineweb 2.3206
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Measure the wired mixed Euclidean-hyperbolic head product
-- Shared input-output geodesic vocabulary decoding (editing docs/MATH_GAP_MAP.md, scripts/wubu_geodesic_decode_ab.py)
-- Intrinsic Poincare RMSNorm and positional rotation
+- Shared input-output geodesic vocabulary decoding
+- Intrinsic Poincare RMSNorm and positional rotation (editing scripts/wubu_hyp_geom_ab.py)
 - Fix review findings: Make long context usable in the real model
 - Lorentz hyperboloid readout branch with Poincare bridge
 - Token-level hyperbolic-Euclidean-spherical routing (editing README.md, docs/MATH_GAP_MAP.md, scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
 - Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing Makefile, include/wubu_continual_train.h, scripts/check_all_headers.sh, src/wubu_continual_train.c, src/wubu_main.c)
+- Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing Makefile, include/wubu_continual_train.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_continual_train.c)
 - Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
-- Deep math pass (nn): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
+- Deep math pass (nn): read every file, turn gaps into measured experiments
 - Deep math pass (math): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 - Deep math pass (signal): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md, scripts/check_all_headers.sh)
-- Deep math pass (core): read every file, turn gaps into measured experiments (editing docs/math/CORE_INVENTORY.md)
-- Deep math pass (tests): read every file, turn gaps into measured experiments
+- Deep math pass (core): read every file, turn gaps into measured experiments
+- Deep math pass (tests): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 
 ## Recent results
-- swarm_l165_usable_output: GOAL G7 | OUTCOME win | METRIC long_output_256k_repetition_rate unmeasured -> 4.0e-6 (structural 256K verified; early_consistency 0.0 FAIL) (worker-reported)
 - swarm_l162_hive_quality_fix: GOAL G1 | OUTCOME win | METRIC hive_matched_lr_1e4_heldout_bpc 2.1741 -> 2.1571 (worker-reported)
 - swarm_l172_hive_gpu_throughput_fix: GOAL G3 | OUTCOME infra | METRIC cuda_probe_gates_enforced 0 -> 3 (worker-reported)
 - swarm_l146_audit_F2_1798628129: GOAL G5 | OUTCOME win | METRIC gate_F2_san_test_failures 2 -> 0 (worker-reported)
@@ -127,3 +125,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l176_math_riemannian_readout_adam: GOAL G1 | OUTCOME neutral | METRIC wubu_val_mean_bpc 2.5578 -> 2.5714 (paired +0.0136, flag stays off) (worker-reported)
 - swarm_l174_usable_output_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
 - swarm_l181_math_layer_parallel_transport: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_wubu_val 0.0000 -> +0.0036 (fineweb +0.0011, gate <= -0.010) (worker-reported)
+- swarm_l175_math_product_head_split_ab: GOAL G1 | OUTCOME negative | METRIC mean_paired_heldout_bpc_delta_arm_minus_baseline 0.0000 -> +5.5600 (worker-reported)
