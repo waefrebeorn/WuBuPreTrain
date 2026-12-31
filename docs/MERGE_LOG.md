@@ -248,3 +248,5 @@
 - 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
 
 - 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.

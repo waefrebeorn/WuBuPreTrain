@@ -44,10 +44,10 @@ Core metric, Möbius, exponential/logarithm, Lorentz, nested, rotational and tra
 | `src/math/wubu_einstein_midpoint.c:5` | `wubu_einstein_midpoint` | Weighted Einstein midpoint of hyperboloid points with time-coordinate weights gamma_i=x_i0. | `src/wubu_space.c:698; src/wubu_model.c:6248` | **WIRED** | BPC |
 | `src/math/wubu_entail2.c:22` | `wubu_ec_aperture` | Hyperbolic entailment-cone half-angle alpha(p) from Ganea et al. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_entail2.c:36` | `wubu_ec_entailed` | Return 1 iff child is inside parent's entailment cone. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_euclidparam.c:22` | `wubu_ep_to_ball` | Map unconstrained z in R^D to ball point tanh(sqrt(c)/z//2)/(sqrt(c)/z/)*z. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_euclidparam.c:40` | `wubu_ep_from_ball` | Inverse Euclidean parametrization (origin log map). | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_euclidparam.c:54` | `wubu_ep_sgd_step` | Plain Euclidean SGD step on the unconstrained parametrization z. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_euclidparam.c:59` | `wubu_ep_distance` | Geodesic distance monitored through the Euclidean parametrization. | none | **PRESENT-UNWIRED** | BPC/capacity |
+| `src/wubu_euclidparam.c:83` | `wubu_ep_to_ball` | Map unconstrained z in R^D to ball point `R tanh(sqrt(c) r / 2) z / r`, `R = 1/sqrt(c)`. | `src/wubu_model.c` (read-time `tok_emb`/`lm_w` map) | **WIRED** | BPC/capacity |
+| `src/wubu_euclidparam.c:91` | `wubu_ep_from_ball` | Inverse Euclidean parametrization (origin log map). | `tests/test_wubu_euclidparam.c` | **WIRED** | BPC/capacity |
+| `src/wubu_euclidparam.c:174` | `wubu_ep_sgd_step` | Plain Euclidean SGD step on the unconstrained parametrization z. | `tests/test_wubu_euclidparam.c` | **WIRED** | BPC/capacity |
+| `src/wubu_euclidparam.c:166` | `wubu_ep_distance` | Geodesic distance monitored through the Euclidean parametrization. | `tests/test_wubu_euclidparam.c` | **WIRED** | BPC/capacity |
 | `src/math/wubu_expmap.c:7` | `wubu_poincare_exp` | Base-point Poincaré exponential map exp_x(v). | `src/wubu_space.c:435; src/wubu_model.c:5975` | **PARTIAL** | BPC |
 | `src/math/wubu_expmap.c:15` | `wubu_poincare_log` | Base-point Poincaré logarithmic map (near x). | `src/wubu_space.c:459; src/wubu_model.c:12365` | **PARTIAL** | BPC |
 | `src/math/wubu_geodesic_path.c:29` | `wubu_gp_point` | Möbius geodesic point γ(t)=x0 ⊕ (t ⊗ (⊖x0 ⊕ x1)). | `src/wubu_model.c:8863` | **PARTIAL** | BPC |

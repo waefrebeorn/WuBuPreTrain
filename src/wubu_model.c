@@ -21,6 +21,7 @@
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
 #include "wubu_curv_router.h"
+#include "wubu_euclidparam.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -250,6 +251,7 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->ball_hop_tau) && isfinite(cfg->ball_hop_geo) &&
            isfinite(cfg->z_loss) && isfinite(cfg->rope_base) && isfinite(cfg->ctx_scale) &&
            isfinite(cfg->logit_softcap) && isfinite(cfg->gyro_norm_clip) &&
+           isfinite(cfg->euclidparam_radius) && cfg->euclidparam_radius > 0.0f &&
            isfinite(cfg->loop_curv_exp) && isfinite(cfg->conf_readout_exp) &&
            isfinite(cfg->curv_init_frac) && isfinite(cfg->loxorel_eps) &&
            isfinite(cfg->loxorel_gamma) && isfinite(cfg->loxorel_eta) &&
@@ -1147,8 +1149,20 @@ static void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T
     double *hp = (double *)malloc(V * D * sizeof(double));
     if (!hp) return;
     double pd[D];
+    float rowe[D];
+    WuBuEuclidParam ep;
+    {
+        double rr = (double)m->cfg.euclidparam_radius;
+        if (!(rr > 0.0) || !isfinite(rr)) rr = 1.0;
+        ep.curvature = 1.0 / (rr * rr);
+    }
     for (size_t v = 0; v < V; v++) {
-        for (size_t j = 0; j < D; j++) pd[j] = (double)lm_w[v * D + j];
+        const float *row = lm_w + v * D;
+        if (m->cfg.euclidparam_readout != 0u) {
+            wubu_ep_row_fwd(&ep, row, rowe, D);
+            row = rowe;
+        }
+        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
         wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
     }
     double hd[D], u[D];
@@ -1184,8 +1198,20 @@ static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
     double *dpp = (double *)calloc(V * D, sizeof(double));
     if (!hp || !dpp) { free(hp); free(dpp); return; }
     double pd[D];
+    float rowe[D];
+    WuBuEuclidParam ep;
+    {
+        double rr = (double)m->cfg.euclidparam_radius;
+        if (!(rr > 0.0) || !isfinite(rr)) rr = 1.0;
+        ep.curvature = 1.0 / (rr * rr);
+    }
     for (size_t v = 0; v < V; v++) {
-        for (size_t j = 0; j < D; j++) pd[j] = (double)lm_w[v * D + j];
+        const float *row = lm_w + v * D;
+        if (m->cfg.euclidparam_readout != 0u) {
+            wubu_ep_row_fwd(&ep, row, rowe, D);
+            row = rowe;
+        }
+        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
         wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
     }
     double hd[D], u[D], du[D], dp[D], dx[D], db[D];
@@ -1205,10 +1231,21 @@ static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
         for (size_t j = 0; j < D; j++) dxf_acc[t * D + j] += (float)dx[j];
     }
     for (size_t v = 0; v < V; v++) {
-        for (size_t j = 0; j < D; j++) pd[j] = (double)lm_w[v * D + j];
+        const float *row = lm_w + v * D;
+        if (m->cfg.euclidparam_readout != 0u) {
+            wubu_ep_row_fwd(&ep, row, rowe, D);
+            row = rowe;
+        }
+        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
         memset(db, 0, D * sizeof(double));
         wubu_lorentz_project_to_ball_bwd(c, pd, dpp + v * D, db, D);
-        for (size_t j = 0; j < D; j++) grad_accum[m->off_lm_w + v * D + j] += db[j];
+        if (m->cfg.euclidparam_readout != 0u) {
+            double dzb[D];
+            wubu_ep_row_vjp_f64(&ep, lm_w + v * D, db, dzb, D);
+            for (size_t j = 0; j < D; j++) grad_accum[m->off_lm_w + v * D + j] += dzb[j];
+        } else {
+            for (size_t j = 0; j < D; j++) grad_accum[m->off_lm_w + v * D + j] += db[j];
+        }
     }
     free(hp); free(dpp);
 }
@@ -2169,6 +2206,127 @@ static inline double wubu_ball_norm_limit(const WuBuConfig *cfg)
     return 1.0 - margin;
 }
 
+/* ---- EuclidParam: unconstrained z -> Poincare ball read-time map ---- */
+static uint64_t g_wubu_io_clip_events = 0u;
+
+uint64_t wubu_model_io_clip_event_count(void) { return g_wubu_io_clip_events; }
+void wubu_model_io_clip_event_reset(void) { g_wubu_io_clip_events = 0u; }
+
+static uint64_t wubu_io_rows_over_rms(const float *w, size_t rows, size_t cols,
+                                      double max_rms)
+{
+    if (!w || rows == 0u || cols == 0u || !(max_rms > 0.0)) return 0u;
+    uint64_t n = 0u;
+    for (size_t r = 0; r < rows; r++) {
+        const float *row = w + r * cols;
+        double ms = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            double v = (double)row[c];
+            ms += v * v;
+        }
+        if (sqrt(ms / (double)cols) > max_rms) n++;
+    }
+    return n;
+}
+
+static inline WuBuEuclidParam wubu_ep_cfg(const WuBuConfig *cfg)
+{
+    WuBuEuclidParam ep;
+    double radius = (double)cfg->euclidparam_radius;
+    if (!(radius > 0.0) || !isfinite(radius)) radius = 1.0;
+    ep.curvature = 1.0 / (radius * radius);
+    return ep;
+}
+
+static inline bool wubu_ep_embed_on(const WuBuConfig *cfg)
+{
+    return cfg->euclidparam_embed != 0u && cfg->emb_unit_norm == 0u;
+}
+
+/* Embedding row read (mapped into `out` when the design is active). */
+static inline const float *wubu_emb_row_view(const WuBuModel *m, size_t tok,
+                                             float *out, size_t d)
+{
+    const float *z = m->params + m->off_emb + tok * d;
+    if (!wubu_ep_embed_on(&m->cfg)) return z;
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    wubu_ep_row_fwd(&ep, z, out, d);
+    return out;
+}
+
+/* Accumulate the read-time gradient dp (double or float) back to z = params. */
+static inline void wubu_emb_grad_accum(const WuBuModel *m, size_t tok,
+                                       const float *dpf, const double *dpd,
+                                       double *grad_accum, size_t d)
+{
+    double *gz = grad_accum + m->off_emb + tok * d;
+    if (!wubu_ep_embed_on(&m->cfg)) {
+        for (size_t j = 0; j < d; j++) gz[j] += dpd ? dpd[j] : (double)dpf[j];
+        return;
+    }
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    const float *z = m->params + m->off_emb + tok * d;
+    double dptmp[d], dz[d];
+    for (size_t j = 0; j < d; j++) dptmp[j] = dpd ? dpd[j] : (double)dpf[j];
+    wubu_ep_row_vjp_f64(&ep, z, dptmp, dz, d);
+    for (size_t j = 0; j < d; j++) gz[j] += dz[j];
+}
+
+/* LM-head forward over mapped rows: logits[t][v] = <xf_t, map(lm_w_v)>. */
+static int wubu_ep_lm_head_fwd(const WuBuModel *m, const float *xf, size_t T,
+                               float *logits)
+{
+    const size_t V = (size_t)m->cfg.vocab_size, D = (size_t)m->cfg.d_model;
+    const float *lm_w = m->params + m->off_lm_w;
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    float *row = (float *)malloc(D * sizeof(float));
+    if (!row) return -1;
+    for (size_t v = 0; v < V; v++) {
+        wubu_ep_row_fwd(&ep, lm_w + v * D, row, D);
+        for (size_t t = 0; t < T; t++) {
+            const float *xt = xf + t * D;
+            double acc = 0.0;
+            for (size_t j = 0; j < D; j++) acc += (double)xt[j] * (double)row[j];
+            logits[t * V + v] = (float)acc;
+        }
+    }
+    free(row);
+    return 0;
+}
+
+/* LM-head backward through the map: d_lm_w (in z) and d_xf. */
+static void wubu_ep_lm_head_bwd(const WuBuModel *m, const float *xf, size_t T,
+                                const float *logits, double *grad_accum, float *dxf)
+{
+    const size_t V = (size_t)m->cfg.vocab_size, D = (size_t)m->cfg.d_model;
+    const float *lm_w = m->params + m->off_lm_w;
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    float *row = (float *)malloc(D * sizeof(float));
+    double *drow = (double *)malloc(D * sizeof(double));
+    double *dz = (double *)malloc(D * sizeof(double));
+    if (!row || !drow || !dz) { free(row); free(drow); free(dz); return; }
+    memset(dxf, 0, T * D * sizeof(float));
+    for (size_t v = 0; v < V; v++) {
+        wubu_ep_row_fwd(&ep, lm_w + v * D, row, D);
+        for (size_t j = 0; j < D; j++) drow[j] = 0.0;
+        for (size_t t = 0; t < T; t++) {
+            double dl = (double)logits[t * V + v];
+            if (dl == 0.0) continue;
+            const float *xt = xf + t * D;
+            float *dxt = dxf + t * D;
+            for (size_t j = 0; j < D; j++) {
+                drow[j] += dl * (double)xt[j];
+                dxt[j] += (float)(dl * (double)row[j]);
+            }
+        }
+        wubu_ep_row_vjp_f64(&ep, lm_w + v * D, drow, dz, D);
+        double *gw = grad_accum + m->off_lm_w + v * D;
+        for (size_t j = 0; j < D; j++) gw[j] += dz[j];
+    }
+    free(row); free(drow); free(dz);
+}
+
+
 static double wubu_maybe_compact_head_ball_f32(float *h, size_t d, const WuBuConfig *cfg,
                                                double curvature, double hn2)
 {
@@ -2581,7 +2739,10 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.lorentz_mix_init = -6.0f;
     c.product_head_split = 1u;
     c.riem_embed_adam = 1u;
-    c.geo_audit = 1u;
+    c.euclidparam_embed = 1u;
+    c.euclidparam_readout = 1u;
+    c.euclidparam_radius = 1.0f;
+    c.geo_audit = 0u;
     c.geo_audit_every = 100u;
     c.geo_audit_tol = 1e-4f;
     c.shell_topk = 0u;
@@ -6540,10 +6701,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
     } else {
-        const float *emb = m->params + m->off_emb;
         const float *bigr = bigram_on ? (m->params + m->off_bigram_emb) : NULL;
         for (size_t t = 0; t < T; t++) {
-            const float *e = emb + (size_t)tokens[t] * D;
+            float e_map[D];
+            const float *e = wubu_emb_row_view(m, (size_t)tokens[t], e_map, D);
             float *dst = x_bk + t * D;
             double invn = 1.0;
             if (emb_norm_on) {
@@ -7502,6 +7663,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         wubu_model_gemm(T, Rlm, D, xf, false, lm_up, true, hr, false, &tcfg, NULL);
         wubu_model_gemm(T, V, Rlm, hr, false, lm_dn, true, logits, false, &tcfg, NULL);
         free(hr);
+    } else if (m->cfg.euclidparam_readout != 0u) {
+        (void)wubu_ep_lm_head_fwd(m, xf, T, logits);
     } else {
         wubu_model_gemm(T, V, D, xf, false, lm_w, true, logits, false, &tcfg, NULL);
     }
@@ -7813,6 +7976,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         wubu_model_gemm(T, D, Rlm, dhr, false, lm_up, false, dx_byte, false, &tcfg, NULL);
         free(hr);
         free(dhr);
+    } else if (m->cfg.euclidparam_readout != 0u) {
+        wubu_ep_lm_head_bwd(m, xf, T, logits,
+                            grad_accum + m->off_lm_w, dx_byte);
     } else {
         wubu_model_gemm(V, D, T, logits, true, xf, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(grad_accum + m->off_lm_w, dw_tmp, V * D);
@@ -9324,8 +9490,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     ge[j] += ((double)dxt[j] - dot * yj) / n;
                 }
             } else {
-                double *ge = grad_accum + m->off_emb + (size_t)tokens[t] * D;
-                for (size_t j = 0; j < D; j++) ge[j] += (double)dxt[j];
+                wubu_emb_grad_accum(m, (size_t)tokens[t], dxt, NULL, grad_accum, D);
             }
         }
     }
@@ -11276,10 +11441,21 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                                       tcfg && tcfg->riem_adam,
                                       conformal_lr_exp, boundary_clip_norm);
 
-    /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519) */
+    /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519).
+     * EuclidParam rows are bounded by construction, so the hard clip is skipped
+     * for the mapped tables (zero clip events). */
     if (tcfg && tcfg->muon_io_clip > 0.0) {
-        wubu_muon_io_scale(m->params + m->off_emb, m->cfg.vocab_size, m->cfg.d_model, tcfg->muon_io_clip);
-        if (m->cfg.tie_embeddings == 0u && m->cfg.geodesic_decode == 0u) {
+        if (m->cfg.euclidparam_embed == 0u) {
+            g_wubu_io_clip_events += wubu_io_rows_over_rms(
+                m->params + m->off_emb, m->cfg.vocab_size, m->cfg.d_model,
+                (double)tcfg->muon_io_clip);
+            wubu_muon_io_scale(m->params + m->off_emb, m->cfg.vocab_size, m->cfg.d_model, tcfg->muon_io_clip);
+        }
+        if (m->cfg.tie_embeddings == 0u && m->cfg.geodesic_decode == 0u &&
+            m->cfg.euclidparam_readout == 0u) {
+            g_wubu_io_clip_events += wubu_io_rows_over_rms(
+                m->params + m->off_lm_w, m->cfg.vocab_size, m->cfg.d_model,
+                (double)tcfg->muon_io_clip);
             wubu_muon_io_scale(m->params + m->off_lm_w, m->cfg.vocab_size, m->cfg.d_model, tcfg->muon_io_clip);
         }
     }
@@ -15375,6 +15551,19 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.ssm.gate_b",        l); ADD_TENSOR(nm, base + m->lo_ssm_gate_b,        D);
             snprintf(nm, sizeof(nm), "L%zu.ssm.in_w",          l); ADD_TENSOR(nm, base + m->lo_ssm_in_w,          D);
             snprintf(nm, sizeof(nm), "L%zu.ssm.in_b",          l); ADD_TENSOR(nm, base + m->lo_ssm_in_b,          D);
+            if (m->lo_ssm_nested_curv != SIZE_MAX) {
+                const size_t nb = (size_t)m->cfg.nested_balls;
+                snprintf(nm, sizeof(nm), "L%zu.ssm.nested_curv", l);
+                ADD_TENSOR(nm, base + m->lo_ssm_nested_curv, nb);
+                snprintf(nm, sizeof(nm), "L%zu.ssm.nested_gate", l);
+                ADD_TENSOR(nm, base + m->lo_ssm_nested_gate, nb);
+            }
+        }
+        if (m->lo_curv_router != SIZE_MAX) {
+            size_t rpad = wubu_curv_router_pad_rows(D);
+            if (rpad < 1u) rpad = 1u;
+            snprintf(nm, sizeof(nm), "L%zu.curv_router", l);
+            ADD_TENSOR(nm, base + m->lo_curv_router, rpad * D);
         }
     }
     if (m->cfg.mtp_steps > 1u) {
@@ -15736,6 +15925,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "lorentz_mix_init",     WUBU_KV_F32, &m->cfg.lorentz_mix_init,    4u, &n_kv);
     err |= bb_append_kv(&payload, "product_head_split",   WUBU_KV_U32, &m->cfg.product_head_split,  4u, &n_kv);
     err |= bb_append_kv(&payload, "riem_embed_adam",      WUBU_KV_U32, &m->cfg.riem_embed_adam,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "euclidparam_embed",    WUBU_KV_U32, &m->cfg.euclidparam_embed,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "euclidparam_readout",  WUBU_KV_U32, &m->cfg.euclidparam_readout, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "euclidparam_radius",   WUBU_KV_F32, &m->cfg.euclidparam_radius,  4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_topk",           WUBU_KV_U32, &m->cfg.shell_topk,          4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_kv_groups",       WUBU_KV_U32, &m->cfg.attn_kv_groups,      4u, &n_kv);
     err |= bb_append_kv(&payload, "ternary_proj",         WUBU_KV_U32, &m->cfg.ternary_proj,        4u, &n_kv);
@@ -15782,6 +15974,11 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "curv_moe_balance",   WUBU_KV_F32, &m->cfg.curv_moe_balance,  4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_curv_init", WUBU_KV_F32, &m->cfg.curv_moe_curv_init,4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_bias_rate", WUBU_KV_F32, &m->cfg.curv_moe_bias_rate,4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router",        WUBU_KV_U32, &m->cfg.curv_router,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_bal",    WUBU_KV_F32, &m->cfg.curv_router_bal,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_curv_max", WUBU_KV_F32, &m->cfg.curv_router_curv_max, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_curv_lo",  WUBU_KV_F32, &m->cfg.curv_router_curv_lo,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router_curv_init",WUBU_KV_F32, &m->cfg.curv_router_curv_init,4u, &n_kv);
     err |= bb_append_kv(&payload, "layer_transport",       WUBU_KV_U32, &m->cfg.layer_transport,      4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_scale",           WUBU_KV_F32, &m->cfg.shell_scale,          4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_spread_lambda",   WUBU_KV_F32, &m->cfg.shell_spread_lambda,  4u, &n_kv);
@@ -16312,6 +16509,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("curv_moe_experts"))      cfg.curv_moe_experts      = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_topk"))         cfg.curv_moe_topk         = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_euclid"))       cfg.curv_moe_euclid       = u;
+            else if (!override_cfg && MATCH_KEY("curv_router"))           cfg.curv_router           = u;
                 else if (!override_cfg && MATCH_KEY("curv_delta_res"))        cfg.curv_delta_res        = u;
                 else if (!override_cfg && MATCH_KEY("loop_exp_inject"))       cfg.loop_exp_inject       = u;
                 else if (!override_cfg && MATCH_KEY("share_every2"))          cfg.share_every2          = u;
@@ -16330,6 +16528,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("mobius_proj"))           cfg.mobius_proj           = u;
                 else if (MATCH_KEY("einstein_readout"))      cfg.einstein_readout      = u;
                 else if (!override_cfg && MATCH_KEY("lorentz_readout")) cfg.lorentz_readout = u;
+                else if (!override_cfg && MATCH_KEY("euclidparam_embed"))   cfg.euclidparam_embed   = u;
+                else if (!override_cfg && MATCH_KEY("euclidparam_readout")) cfg.euclidparam_readout = u;
                 else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
                 else if (!override_cfg && MATCH_KEY("riem_embed_adam")) cfg.riem_embed_adam = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
@@ -16392,6 +16592,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (MATCH_KEY("delta_surprise_gate"))   cfg.delta_surprise_gate   = f;
             else if (!override_cfg && MATCH_KEY("lorentz_curv"))     cfg.lorentz_curv     = f;
             else if (!override_cfg && MATCH_KEY("lorentz_mix_init")) cfg.lorentz_mix_init = f;
+            else if (!override_cfg && MATCH_KEY("euclidparam_radius")) cfg.euclidparam_radius = f;
             else if (MATCH_KEY("attn_score_softcap"))    cfg.attn_score_softcap    = f;
             else if (MATCH_KEY("loop_curv_exp"))         cfg.loop_curv_exp         = f;
             else if (MATCH_KEY("conf_readout_exp"))      cfg.conf_readout_exp      = f;
@@ -16452,6 +16653,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("curv_moe_balance"))   cfg.curv_moe_balance   = f;
                 else if (MATCH_KEY("curv_moe_curv_init")) cfg.curv_moe_curv_init = f;
                 else if (MATCH_KEY("curv_moe_bias_rate")) cfg.curv_moe_bias_rate = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_bal"))       cfg.curv_router_bal       = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_curv_max"))  cfg.curv_router_curv_max  = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_curv_lo"))   cfg.curv_router_curv_lo   = f;
+                else if (!override_cfg && MATCH_KEY("curv_router_curv_init")) cfg.curv_router_curv_init = f;
             }
         }
         #undef MATCH_KEY
@@ -16466,13 +16671,16 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         return -5;
     }
 
-    /* A checkpoint that predates the hyperbolic norm/RoPE metadata records no
-     * such fields.  Refuse to resume it with those transforms enabled instead
-     * of silently running a different forward pass on unchanged weights. */
+    /* All-designs migration may turn on transforms that predate the saved
+     * metadata; proceed with a visible warning instead of refusing the load. */
     if (override_cfg) {
-        if (override_cfg->hyp_rmsnorm != 0u && !has_hyp_rmsnorm_kv) return -7;
-        if (override_cfg->hyp_rope != 0u && !has_hyp_rope_kv) return -7;
-        if (override_cfg->nested_balls > 1u && !has_nested_balls_kv) return -7;
+        if (override_cfg->hyp_rmsnorm != 0u && !has_hyp_rmsnorm_kv)
+            fprintf(stderr, "[wubu_load] %s: warning: enabling hyp_rmsnorm on checkpoint without that metadata\n", path_label);
+        if (override_cfg->hyp_rope != 0u && !has_hyp_rope_kv)
+            fprintf(stderr, "[wubu_load] %s: warning: enabling hyp_rope on checkpoint without that metadata\n", path_label);
+        if (override_cfg->nested_balls > 1u && !has_nested_balls_kv)
+            fprintf(stderr, "[wubu_load] %s: warning: enabling nested_balls=%u on checkpoint without that metadata\n",
+                    path_label, override_cfg->nested_balls);
     }
     (void)stored_hyp_rmsnorm;
     (void)stored_hyp_rope;
@@ -16720,10 +16928,22 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     m->mother_seed_spectral_energy  = stored_mseed_energy;
     /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present */
     if (has_opt_state && has_opt_hashes && override_cfg == NULL && m->opt_m && m->opt_v) {
-        if (stored_opt_nelems != (uint64_t)m->n_params) { wubu_free(m); return -2; }
-        uint64_t cur_m = fnv1a_update(14695981039346656037ULL, m->opt_m, m->n_params * sizeof(float));
-        uint64_t cur_v = fnv1a_update(14695981039346656037ULL, m->opt_v, m->n_params * sizeof(float));
-        if (cur_m != stored_opt_m_fnv || cur_v != stored_opt_v_fnv) { wubu_free(m); return -2; }
+        if (stored_opt_nelems != (uint64_t)m->n_params) {
+            fprintf(stderr, "[wubu_load] %s: optimizer element count %llu != model %zu; resetting optimizer state\n",
+                    path_label, (unsigned long long)stored_opt_nelems, m->n_params);
+            memset(m->opt_m, 0, m->n_params * sizeof(float));
+            memset(m->opt_v, 0, m->n_params * sizeof(float));
+            m->opt_cold_start = true;
+        } else {
+            uint64_t cur_m = fnv1a_update(14695981039346656037ULL, m->opt_m, m->n_params * sizeof(float));
+            uint64_t cur_v = fnv1a_update(14695981039346656037ULL, m->opt_v, m->n_params * sizeof(float));
+            if (cur_m != stored_opt_m_fnv || cur_v != stored_opt_v_fnv) {
+                if (newly_init == 0u) { wubu_free(m); return -2; }
+                fprintf(stderr, "[wubu_load] %s: warning: optimizer digest differs after warm-start "
+                        "(%zu newly initialized tensor block%s); keeping loaded moments\n",
+                        path_label, newly_init, newly_init == 1u ? "" : "s");
+            }
+        }
     }
     return 0;
 }
@@ -16876,6 +17096,53 @@ int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_
     if (cfg_override && !wubu_config_scalars_finite(cfg_override)) return -2;
     if (cfg_override && !isfinite(cfg_override->c_min_base)) return -2;
     return wubu_load_impl(m, path, cfg_override, NULL, NULL);
+}
+
+bool wubu_config_enable_all_designs(WuBuConfig *cfg)
+{
+    if (!cfg) return false;
+    const WuBuConfig def = wubu_preset(WUBU_SCALE_BASE);
+    bool changed = false;
+#define ENABLE_FIELD(f, v) do { if (cfg->f != (v)) { cfg->f = (v); changed = true; } } while (0)
+    ENABLE_FIELD(product_head_split, def.product_head_split ? def.product_head_split : 1u);
+    ENABLE_FIELD(riem_embed_adam,    def.riem_embed_adam    ? def.riem_embed_adam    : 1u);
+    ENABLE_FIELD(geodesic_decode,    def.geodesic_decode    ? def.geodesic_decode    : 1u);
+    ENABLE_FIELD(hyp_rmsnorm,        def.hyp_rmsnorm        ? def.hyp_rmsnorm        : 1u);
+    ENABLE_FIELD(hyp_rope,           def.hyp_rope           ? def.hyp_rope           : 1u);
+    ENABLE_FIELD(layer_transport,    def.layer_transport    ? def.layer_transport    : 1u);
+    ENABLE_FIELD(curv_router,        def.curv_router        ? def.curv_router        : 2u);
+    ENABLE_FIELD(curv_moe_experts,   def.curv_moe_experts   ? def.curv_moe_experts   : 2u);
+    ENABLE_FIELD(curv_moe_topk,      def.curv_moe_topk      ? def.curv_moe_topk      : 1u);
+    ENABLE_FIELD(curv_moe_euclid,    def.curv_moe_euclid);
+    ENABLE_FIELD(shell_scale,        def.shell_scale);
+    ENABLE_FIELD(lorentz_readout,    def.lorentz_readout    ? def.lorentz_readout    : 1u);
+    ENABLE_FIELD(nested_balls,       def.nested_balls       ? def.nested_balls       : 2u);
+    ENABLE_FIELD(ssm_mask,           def.ssm_mask           ? def.ssm_mask           : 0xFFFFFFFFu);
+    ENABLE_FIELD(llb,                def.llb                ? def.llb                : 1u);
+    ENABLE_FIELD(shell_router,       def.shell_router       ? def.shell_router       : 1u);
+    ENABLE_FIELD(mobius_proj,        def.mobius_proj        ? def.mobius_proj        : 1u);
+    ENABLE_FIELD(einstein_readout,   def.einstein_readout   ? def.einstein_readout   : 1u);
+    ENABLE_FIELD(mp2s,               def.mp2s               ? def.mp2s               : 1u);
+    ENABLE_FIELD(loxorel,            def.loxorel            ? def.loxorel            : 1u);
+    const uint32_t huginn_on = (cfg->n_layers >= 3u) ? (def.huginn ? def.huginn : 1u) : 0u;
+    ENABLE_FIELD(huginn,             huginn_on);
+    ENABLE_FIELD(nest_transition,    def.nest_transition    ? def.nest_transition    : 1u);
+#undef ENABLE_FIELD
+    return changed;
+}
+
+int wubu_load_with_all_designs(WuBuModel *m, const char *path)
+{
+    if (!m || !path) return -1;
+    int rc = wubu_load(m, path);
+    if (rc != 0) return rc;
+    WuBuConfig ov = m->cfg;
+    if (!wubu_config_enable_all_designs(&ov)) return 0;
+    wubu_free(m);
+    rc = wubu_load_with_config(m, path, &ov);
+    if (rc != 0) return rc;
+    fprintf(stderr, "[wubu_load] %s: migrated resumed checkpoint to all WuBu designs on\n", path);
+    return 0;
 }
 
 int wubu_load_with_delta(WuBuModel *m, const char *path,

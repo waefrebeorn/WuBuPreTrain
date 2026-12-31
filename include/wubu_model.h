@@ -158,6 +158,9 @@ typedef struct WuBuConfig {
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t euclidparam_embed;     /* 1 = map tok_emb rows z->ball at read time (EuclidParam) */
+    uint32_t euclidparam_readout;   /* 1 = map lm_w rows z->ball at read time (EuclidParam) */
+    float    euclidparam_radius;    /* ball radius R > 0 (curvature c = 1/R^2, default 1.0) */
     uint32_t geo_audit;             /* 1 = run the WuBuMath geometry invariant audit every N steps */
     uint32_t geo_audit_every;       /* steps between geometry audits (0 = every step, default 100) */
     float    geo_audit_tol;         /* relative-error tolerance for the geometry audit (default 1e-4) */
@@ -688,6 +691,8 @@ double         wubu_layer_attn_curvature(const WuBuModel *m, uint32_t layer);
 /* MLA compressed KV cache accounting: elements stored per token and ratio vs full MHA. */
 size_t wubu_model_mla_kv_elements(const WuBuConfig *cfg, size_t seq_len);
 double wubu_model_mla_kv_ratio(const WuBuConfig *cfg);
+uint64_t wubu_model_io_clip_event_count(void);
+void wubu_model_io_clip_event_reset(void);
 
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,
@@ -1001,6 +1006,10 @@ int wubu_load_warm(WuBuModel *m, const char *path,
 /* Warm-start load: when cfg_override != NULL it replaces the checkpoint's stored config,
  * initializing any newly enabled MTP/patch tensors and skipping tensors no longer present. */
 int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override);
+/* Enable every WuBu design flag on an existing config; returns true if changed. */
+bool wubu_config_enable_all_designs(WuBuConfig *cfg);
+/* Load a checkpoint and migrate its config to all WuBu designs on. */
+int wubu_load_with_all_designs(WuBuModel *m, const char *path);
 /* Shannon entropy (natural log) of a 256-way softmax distribution over logits. */
 double wubu_logits_entropy(const float *logits_256);
 
