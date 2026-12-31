@@ -137,6 +137,8 @@ def main() -> int:
     ap.add_argument("--workdir", default="/tmp/wubu_shell_curvature_ab")
     ap.add_argument("--out", default=None)
     ap.add_argument("--efficiency", action="store_true")
+    ap.add_argument("--reuse", action="store_true",
+                    help="reuse existing checkpoints instead of retraining")
     ap.add_argument("--timeout", type=int, default=3600)
     args = ap.parse_args()
 
@@ -156,9 +158,13 @@ def main() -> int:
             ckpt = workdir / ("%s_seed%d.wubu" % (arm, seed))
             print("[ab] training %s seed=%d steps=%d batch=%d" % (arm, seed, args.steps, args.batch),
                   flush=True)
-            tr = train_arm(args.bin, args.train, args.val, seed, args.steps,
-                           args.batch, args.workers, args.scale, ckpt,
-                           arm_flags if use_arm else [], args.timeout)
+            if args.reuse and ckpt.exists():
+                tr = {"arm": arm, "seed": seed, "tokens": args.steps * args.batch * 64,
+                      "params": None, "tok_s": None, "checkpoint": str(ckpt)}
+            else:
+                tr = train_arm(args.bin, args.train, args.val, seed, args.steps,
+                               args.batch, args.workers, args.scale, ckpt,
+                               arm_flags if use_arm else [], args.timeout)
             ev = eval_arm(args.bin, str(ckpt), args.val, args.fineweb, args.timeout)
             row = {"arm": arm, "seed": seed, "train": tr, "eval": ev}
             rows.append(row)
@@ -204,13 +210,13 @@ def main() -> int:
     if args.efficiency:
         eff = {}
         for seed in seeds:
-            base_rec = workdir / "eff_baseline_seed%d.json" % seed
-            arm_rec = workdir / "eff_shell_seed%d.json" % seed
+            base_rec = workdir / ("eff_baseline_seed%d.json" % seed)
+            arm_rec = workdir / ("eff_shell_seed%d.json" % seed)
             rc1 = measure_efficiency(args.bin, str(workdir / ("baseline_seed%d.wubu" % seed)),
                                      args.val, seed, "baseline", workdir, base_rec)
             rc2 = measure_efficiency(args.bin, str(workdir / ("shell_seed%d.wubu" % seed)),
                                      args.val, seed, "shell", workdir, arm_rec)
-            cmp_json = workdir / "eff_compare_seed%d.json" % seed
+            cmp_json = workdir / ("eff_compare_seed%d.json" % seed)
             proc = subprocess.run([sys.executable, str(ROOT / "scripts/wubu_efficiency_pareto.py"),
                                    "compare", str(base_rec), str(arm_rec), "--json",
                                    "--out", str(cmp_json)],
