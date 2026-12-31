@@ -843,7 +843,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 
-- 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired CPU+CUDA, default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
+- 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired on the CPU path (CUDA kernels present but uncompiled/unverified here), default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l200-data-atlas.
 
 - 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
@@ -888,3 +888,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+
+- 2026-12-31: nested multi-ball SSM docs corrected (8 params at K=2 / 2 layers) and non-tautological K=1, golden-invariant, tangent-scale checks plus matched-token A/B gate wired as Gate FJ ([docs/NESTED_MULTIBALL_SSM.md](docs/NESTED_MULTIBALL_SSM.md)).
