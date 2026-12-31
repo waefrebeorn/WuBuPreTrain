@@ -260,6 +260,16 @@ static void gpu_train_report(const char *tag, const WuBuGpuTrainStats *st,
     fflush(stdout);
 }
 
+static void gpu_train_apply_conformal(WuBuGpuTrainer *tr, const WuBuModel *m,
+                                      const WuBuTrainConfig *tcfg)
+{
+    if (!tr || !m || !tcfg) return;
+    const double c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
+    (void)wubu_gpu_trainer_set_conformal(
+        tr, tcfg->conformal_lr ? 1 : 0, tcfg->conformal_lr_exp,
+        tcfg->clip_boundary_invariant ? 1 : 0, tcfg->max_tangent_norm, c);
+}
+
 int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_len,
                           const uint8_t *val_data, size_t val_len,
                           const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats)
@@ -315,6 +325,8 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         return create_rc ? create_rc : -1;
     }
     m->cfg.ctx_len = schedule_ctx0;
+
+    gpu_train_apply_conformal(tr, m, tcfg);
 
     const double t0 = gpu_train_now_sec();
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
@@ -460,6 +472,8 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         free(windows);
         return create_rc ? create_rc : -1;
     }
+
+    gpu_train_apply_conformal(tr, m, tcfg);
 
     const double t0 = gpu_train_now_sec();
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
