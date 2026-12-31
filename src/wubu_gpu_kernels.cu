@@ -5432,6 +5432,8 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "loop sharing/injection unsupported by CUDA trainer";
     } else if (cfg->doc_reset_byte != 0u) {
         why = "document reset unsupported by CUDA trainer";
+    } else if (cfg->curv_moe_experts != 0u) {
+        why = "curv-moe sparse experts unsupported by CUDA trainer (host-only)";
     } else if (cfg->loxorel != 0u || cfg->mp2s != 0u ||
                cfg->einstein_readout != 0u || cfg->lorentz_readout != 0u) {
         why = "loxorel / mp2s / einstein / lorentz readout unsupported by CUDA trainer";

@@ -3059,6 +3059,7 @@ static void print_usage(const char *prog)
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--geodesic-decode] [--geodesic-curv C] [--geodesic-tau F] [--geodesic-tau-min F] [--geodesic-tau-max F] [--geodesic-max-dist2 F]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
+           "             [--curv-moe-experts E] [--curv-moe-topk K] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--mla-rank R] [--mla-rope-dim D]  (DeepSeek-style latent KV cache)\n"
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
@@ -5339,6 +5340,12 @@ int main(int argc, char **argv)
     bool   fast_silu = false;
     bool   has_ffn_topk = false;
     int    ffn_topk = 0;
+    uint32_t curv_moe_experts = 0u;
+    uint32_t curv_moe_topk = 0u;
+    bool   curv_moe_euclid = false;
+    float  curv_moe_temp = 1.0f;
+    float  curv_moe_balance = 0.0f;
+    float  curv_moe_curv = 0.0f;
     bool   mtp_tie_head = false;
     bool   patch_local_rec = false;
     double ema_decay          = 0.0;
@@ -6301,6 +6308,26 @@ int main(int argc, char **argv)
             if (v < 0) v = 0;
             ffn_topk = (int)v;
             has_ffn_topk = true;
+        }
+        else if (strcmp(argv[i], "--curv-moe-experts") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            curv_moe_experts = (v > 1) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--curv-moe-topk") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            curv_moe_topk = (v > 0) ? (uint32_t)v : 1u;
+        }
+        else if (strcmp(argv[i], "--curv-moe-euclid") == 0) {
+            curv_moe_euclid = true;
+        }
+        else if (strcmp(argv[i], "--curv-moe-temp") == 0 && i + 1 < argc) {
+            curv_moe_temp = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--curv-moe-balance") == 0 && i + 1 < argc) {
+            curv_moe_balance = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--curv-moe-curv") == 0 && i + 1 < argc) {
+            curv_moe_curv = (float)atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--mtp-tie-head") == 0)          mtp_tie_head = true;
         else if (strcmp(argv[i], "--patch-local-rec") == 0)       patch_local_rec = true;
@@ -8027,7 +8054,8 @@ int main(int argc, char **argv)
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
-                has_ff || fast_silu || has_ffn_topk || w4_product_head_split || any_wave3_override(&w3) ||
+                has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u ||
+                w4_product_head_split || any_wave3_override(&w3) ||
                 lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
@@ -8067,6 +8095,14 @@ int main(int argc, char **argv)
                 if (has_ff) ov.d_ff = (uint32_t)ff_width;
                 if (fast_silu) ov.fast_silu = 1u;
                 if (has_ffn_topk) ov.ffn_topk = (uint32_t)ffn_topk;
+                if (curv_moe_experts > 0u) {
+                    ov.curv_moe_experts = curv_moe_experts;
+                    ov.curv_moe_topk = curv_moe_topk;
+                    ov.curv_moe_euclid = curv_moe_euclid ? 1u : 0u;
+                    ov.curv_moe_temp = curv_moe_temp;
+                    ov.curv_moe_balance = curv_moe_balance;
+                    ov.curv_moe_curv_init = curv_moe_curv;
+                }
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
                 if (lorentz_readout_flag) ov.lorentz_readout = 1u;
@@ -8220,6 +8256,14 @@ int main(int argc, char **argv)
             if (has_ff) cfg.d_ff = (uint32_t)ff_width;
             if (fast_silu) cfg.fast_silu = 1u;
             if (has_ffn_topk) cfg.ffn_topk = (uint32_t)ffn_topk;
+            if (curv_moe_experts > 0u) {
+                cfg.curv_moe_experts = curv_moe_experts;
+                cfg.curv_moe_topk = curv_moe_topk;
+                cfg.curv_moe_euclid = curv_moe_euclid ? 1u : 0u;
+                cfg.curv_moe_temp = curv_moe_temp;
+                cfg.curv_moe_balance = curv_moe_balance;
+                cfg.curv_moe_curv_init = curv_moe_curv;
+            }
             if (mtp_tie_head) cfg.mtp_tie_head = 1u;
             if (patch_local_rec) cfg.patch_local_rec = 1u;
             apply_wave3_overrides(&cfg, &w3);
@@ -9754,6 +9798,27 @@ int main(int argc, char **argv)
                     }
                 }
                 free(vbuf);
+            }
+        }
+        if (m.cfg.curv_moe_experts > 0u && val_path) {
+            size_t lvlen = 0;
+            uint8_t *lvbuf = read_entire_file(val_path, &lvlen);
+            if (lvbuf) {
+                const size_t lE = (size_t)m.cfg.curv_moe_experts;
+                const size_t lL = (size_t)m.cfg.n_layers;
+                double *ld = (double *)calloc((lL * lE) > 0u ? (lL * lE) : 1u, sizeof(double));
+                if (ld && wubu_curv_moe_load_probe(&m, lvbuf, lvlen, 16, ld, lL * lE) == 0) {
+                    for (size_t l = 0; l < lL; l++) {
+                        double tot = 0.0;
+                        for (size_t e = 0; e < lE; e++) tot += ld[l * lE + e];
+                        printf("  curv_moe_loads layer=%zu experts=%zu :", l, lE);
+                        for (size_t e = 0; e < lE; e++)
+                            printf("%s%.4f", e ? "," : "", tot > 0.0 ? ld[l * lE + e] / tot : 0.0);
+                        printf("\n");
+                    }
+                }
+                free(ld);
+                free(lvbuf);
             }
         }
         if (val_domains) {

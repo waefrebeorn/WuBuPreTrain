@@ -782,6 +782,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
+- 2026-12-31: added `--curv-moe-experts/--curv-moe-topk` HELM-MiCE sparse per-expert Poincare-curvature experts in the live FFN path (default off; CPU 3-seed 2M-token pilot negative on the strict rule: −0.0739 BPC vs active-matched dense but no Pareto win and not significant vs Euclidean-MoE) ([docs/CURV_MOE_PILOT.md](docs/CURV_MOE_PILOT.md)).
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).

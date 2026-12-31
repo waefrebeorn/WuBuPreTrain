@@ -253,6 +253,14 @@ typedef struct WuBuConfig {
     uint32_t output_ngram_ban;         /* n>=2: hard-ban already-emitted n-grams */
     float    output_drift_clip;        /* >0.0: L2 ceiling on carried hidden state */
     uint32_t output_drift_interval;    /* >0: enforce the drift clip every K steps */
+    /* Mixture-of-curvature sparse FFN (HELM-MiCE). All 0 = exact parity. */
+    uint32_t curv_moe_experts;         /* E > 0: routed Poincare experts per layer */
+    uint32_t curv_moe_topk;            /* k active experts per token (0 -> 1) */
+    uint32_t curv_moe_euclid;          /* 1: Euclidean-MoE control arm */
+    float    curv_moe_temp;            /* router temperature (> 0, default 1) */
+    float    curv_moe_balance;         /* auxiliary load-balance weight */
+    float    curv_moe_curv_init;       /* initial expert curvature (0 -> floor) */
+    float    curv_moe_bias_rate;       /* aux-loss-free bias step rate (>0 enables) */
     /* Shared input/output Poincare geodesic vocabulary decoding (off by default).
      * logits[t,v] = -d_c(exp_0^c(xf_t), exp_0^c(emb_v))^2 / tau with a learned
      * positive tau = exp(log_tau) clamped to [tau_min, tau_max] and a squared
@@ -386,6 +394,9 @@ typedef struct WuBuModel {
     size_t         lo_ssm_gate_b;
     size_t         lo_ssm_in_w;
     size_t         lo_ssm_in_b;
+    /* Mixture-of-curvature expert router offsets (SIZE_MAX when disabled) */
+    size_t         lo_moe_proto;         /* E * D expert centroids */
+    size_t         lo_moe_curv;          /* E raw expert curvatures */
     /* Nested multi-ball SSM per-layer offsets (SIZE_MAX when nested_balls == 1) */
     size_t         lo_ssm_nested_curv;
     size_t         lo_ssm_nested_gate;
@@ -1163,6 +1174,10 @@ typedef struct {
     double contained_fraction; /* fraction of positions strictly < 1.0 - eps */
     size_t positions_checked;
 } WuBuBallContainmentReport;
+
+/* Per-layer routed-token load report for the curv_moe sparse experts. */
+int wubu_curv_moe_load_probe(const WuBuModel *m, const uint8_t *data, size_t data_len,
+                             int max_seqs, double *out_loads, size_t cap);
 
 int wubu_eval_bytes_nograd(const WuBuModel *m,
                            const uint8_t *data,
