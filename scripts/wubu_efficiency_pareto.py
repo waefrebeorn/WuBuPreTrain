@@ -422,11 +422,12 @@ def _stage_checkpoint(checkpoint: Path, workdir: Path) -> tuple[Path, str, int]:
     return staged, after, staged.stat().st_size
 
 
-def _val_bpc(binary: Path, checkpoint: Path, val: Path, repo: Path) -> float:
-    proc = _run(
-        [str(binary), "--eval", str(checkpoint), "--val", str(val)],
-        cwd=repo, timeout=1800,
-    )
+def _val_bpc(binary: Path, checkpoint: Path, val: Path, repo: Path,
+             extra_args: list[str] | None = None) -> float:
+    cmd = [str(binary), "--eval", str(checkpoint), "--val", str(val)]
+    if extra_args:
+        cmd.extend(extra_args)
+    proc = _run(cmd, cwd=repo, timeout=1800)
     text = proc.stdout + proc.stderr
     if proc.returncode != 0:
         raise RuntimeError("wubu_fast --eval failed (rc=%d): %s" % (proc.returncode, text[-2000:]))
@@ -443,7 +444,8 @@ def measure(checkpoint: Path, binary: Path, val: Path, repo: Path, seed: int,
             tokens: int, prefill_tokens: int, warmups: int, trials: int,
             cores: int, watts_per_core: float, outlier_sigma: float,
             params_budget: int | None, label: str | None,
-            governor: str | None = None) -> dict:
+            governor: str | None = None,
+            extra_args: list[str] | None = None) -> dict:
     """Measure one checkpoint and return its Pareto record."""
     for path, what in ((checkpoint, "checkpoint"), (binary, "binary"), (val, "val file")):
         if not path.is_file():
@@ -485,6 +487,8 @@ def measure(checkpoint: Path, binary: Path, val: Path, repo: Path, seed: int,
             "--bench-prefill-tokens", str(prefill_tokens),
             "--bench-decode-tokens", str(tokens),
         ]
+        if extra_args:
+            bench_cmd.extend(extra_args)
         rapl_files = rapl_energy_files()
         rapl_before = read_rapl_uj(rapl_files)
         children_before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -506,7 +510,7 @@ def measure(checkpoint: Path, binary: Path, val: Path, repo: Path, seed: int,
             - (children_before.ru_utime + children_before.ru_stime)
         )
 
-        val_bpc = _val_bpc(binary, staged_ckpt, val, repo)
+        val_bpc = _val_bpc(binary, staged_ckpt, val, repo, extra_args)
 
         prefill_median, prefill_kept, prefill_dropped = filtered_median(
             bench_doc["prefill_ms_per_token"], outlier_sigma)
@@ -867,6 +871,7 @@ def _write_json(path: str | None, document: dict) -> None:
 
 def cmd_measure(args: argparse.Namespace) -> int:
     repo = Path(__file__).resolve().parents[1]
+    extra_args = list(args.extra_arg or [])
     binary = Path(args.bin)
     if not binary.is_absolute():
         binary = (repo / binary).resolve() if not binary.exists() else binary.resolve()
@@ -884,6 +889,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
         watts_per_core=args.watts_per_core,
         outlier_sigma=args.outlier_sigma,
         params_budget=args.params_budget,
+        extra_args=extra_args,
         label=args.label,
         governor=args.governor,
     )
@@ -964,6 +970,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--label", default=None)
     m.add_argument("--governor", default=None,
                    help="optional cpufreq governor to attempt to apply (recorded honestly)")
+    m.add_argument("--extra-arg", action="append", default=[],
+                   help="extra CLI argument appended to the bench and eval commands (repeatable)")
     m.add_argument("--out", default=None)
     m.set_defaults(func=cmd_measure)
 
