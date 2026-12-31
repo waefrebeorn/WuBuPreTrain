@@ -97,7 +97,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to 689a99b; val BPC 1.9309; fineweb 2.2983
+- training on 79f925d; val BPC 1.918; fineweb 2.2911
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
@@ -108,11 +108,11 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Deep math pass (math): read every file, turn gaps into measured experiments
 - Deep math pass (signal): read every file, turn gaps into measured experiments
 - Deep math pass (core): read every file, turn gaps into measured experiments
-- Deep math pass (tests): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
+- Deep math pass (tests): read every file, turn gaps into measured experiments
 - Make CUDA gradients match CPU on every feature before GPU training
-- Golden-ratio nested ball curvature ladder with learned spread
-- Nested K-ball Poincare SSM with gated radii
-- Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path
+- Golden-ratio nested ball curvature ladder with learned spread (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Nested K-ball Poincare SSM with gated radii (editing include/wubu_ball_ssm.h, src/wubu_ball_ssm.c)
+- Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
 - swarm_l169_audit_S_1798637751: GOAL G5 | OUTCOME win | METRIC GateS_board_self_test 13/14 -> 14/14 (worker-reported)
