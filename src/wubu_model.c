@@ -7919,8 +7919,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         free(hr);
         free(dhr);
     } else if (m->cfg.euclidparam_readout != 0u) {
-        wubu_ep_lm_head_bwd(m, xf, T, logits,
-                            grad_accum + m->off_lm_w, dx_byte);
+        wubu_ep_lm_head_bwd(m, xf, T, logits, grad_accum, dx_byte);
     } else {
         wubu_model_gemm(V, D, T, logits, true, xf, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(grad_accum + m->off_lm_w, dw_tmp, V * D);
