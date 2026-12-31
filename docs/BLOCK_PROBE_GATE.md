@@ -58,15 +58,15 @@ residual stream is not compacted to the active Poincare ball.
 
 - `./test_block_probe` (tiny preset, 4 layers, seed 4242, seq_len 8):
   `checks=7 failures=2 layers=4 finite=1 ball=0 det=1 alpha0=1 dropout0=0
-  oversmooth=1 cpu_gpu=1 gpu_ran=0 max_ball_norm2=10.2333
-  dist_ratio=100.392 alpha0_max_diff=0 dropout0_max_diff=2.47
+  oversmooth=1 cpu_gpu=1 gpu_ran=0 max_ball_norm2=10.1554
+  dist_ratio=220.869 alpha0_max_diff=0 dropout0_max_diff=2.24
   cpu_gpu_max_diff=2.38e-07`.
   Falsifiability: `--block-probe-dist-min 1e9` fails closed
   (`oversmooth=0`); a tolerance above `1e-5` is rejected (`rc = -1`).
 - Live CLI tiny 4L/d16 (seed 42, seq_len 8):
   `checks=7 failures=2 layers=4 finite=1 ball=0 det=1 alpha0=1 dropout0=0
-  oversmooth=1 cpu_gpu=1 gpu_ran=0 max_ball_norm2=2.2946
-  dist_ratio=199.38 alpha0_max_diff=0 dropout0_max_diff=1.70
+  oversmooth=1 cpu_gpu=1 gpu_ran=0 max_ball_norm2=2.3326
+  dist_ratio=350.29 alpha0_max_diff=0 dropout0_max_diff=1.47
   cpu_gpu_max_diff=2.38e-07`.
 - CPU/GPU parity on this host is the CPU dispatch fallback (`gpu_ran=0`); the
   CUDA kernel comparison (`gpu_ran=1`) requires a CUDA device.
