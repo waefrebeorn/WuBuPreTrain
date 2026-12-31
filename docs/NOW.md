@@ -118,38 +118,34 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- paused; val BPC 1.9393; fineweb 2.3068
+- updating to c6edc77; val BPC 1.9393; fineweb 2.3068
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, include/wubu_continual_train.h, include/wubu_model.h)
 - Turn on every WuBu design + retrain from scratch
-- Fix failing gate F1
+- Fix failing gate F1 (editing tests/test_ball_linsep.c)
 - Fix review findings: Wire the owner finite-difference Riemannian gradient, Christoffel and metric audits as a live C11 self-check (editing include/wubu_geo_audit.h, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_geo_audit.c, src/wubu_gpu_train_loop.c)
 - Fold swarm-l191-cuda-grad-parity into main
 - Fold swarm-l213-audit-S-1798705859 into main (editing src/wubu_model.c, tests/test_ckpt_compat_gate.py)
 - Encode WuBuMath block invariants as a live real-transformer-block probe (editing Makefile, include/wubu_model.h, src/wubu_gpu_train_loop.c, src/wubu_main.c, src/wubu_model.c)
 - Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu)
-- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Gap round 1: ledger, research, apply to training and data (editing docs/GAP_LEDGER.md, research/gap_ledger_state.json, scripts/wubu_gap_ledger.py, tests/test_gap_ledger.py)
+- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu)
+- Fix review findings: Gap round 1: ledger, research, apply to training and data (editing README.md, docs/GAP_LEDGER.md, research/gap_ledger_state.json, scripts/wubu_gap_ledger.py, tests/test_gap_ledger.py)
 - Fold swarm-l218-math-nest-transition-core-fix into main (editing src/wubu_gpu_kernels.cu)
 - Fold feat/swarm-l110-linsep-sphere-wire-fix into main
-- Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping
-- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations
+- Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing include/wubu_model.h, src/wubu_model.c)
+- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing include/wubu_model.h, include/wubu_space.h, src/wubu_main.c, src/wubu_model.c, src/wubu_space.c)
+- Fix review findings: North-star roadmap: compounding path from WuBu today to AGI-grade (editing README.md, docs/ROADMAP.md, research/backlog_priority.json, research/math_cards_roadmap.json, tests/test_roadmap_backlog.py)
 
 ## Recent results
 - swarm_l229_port_185e61fd: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
 - swarm_l230_audit_M_1798710200: GOAL G5 | OUTCOME win | METRIC Gate_M isolated pass 0 -> 1 (worker-reported)
 - swarm_l218_math_nest_transition_core_fix: GOAL G1 | OUTCOME neutral | METRIC nest_rot_in_TEST_SUITES 0 -> 1 (worker-reported)
 - swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC gate_FE_scheduled 0 -> 1 (worker-reported)
-- swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
 - swarm_l233_north_star: GOAL G7 | OUTCOME neutral | METRIC roadmap_backlog_cards 0 -> 10 (worker-reported)
 - swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
 - swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
 - swarm_l237_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC signal_inventory_live_call_site_mismatches 3 -> 0 (worker-reported)
 - swarm_l239_math_deep_nn_fix: GOAL G1 | OUTCOME win | METRIC stale_nn_inventory_citations 14 -> 0 (worker-reported)
-
-## needs-gpu
-- geo-audit parity A/B on the RTX 5050 at commit e53bb73 (treatment: geo_audit=1 default; control: 1f8e48e, geo_audit=0 default). For each seed in 42 43 44 and each binary, train 2,000,000 tokens with the identical command (977 steps x batch 16 x ctx 128):
-  `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 977 --batch 16 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --geo-audit --geo-audit-every 100 --geo-audit-tol 1e-4 --save checkpoints/geo_audit_s42.wubu`
-  then per-domain held-out BPC `./wubu_fast --eval checkpoints/geo_audit_s42.wubu --val data/wubu_val.txt --val-domains wubu:data/wubu_val.txt,fineweb:val_fineweb_edu.txt` and Pareto `python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/geo_audit_s42.wubu --bin ./wubu_fast --val data/wubu_val.txt --seed 42 --tokens 64 --out checkpoints/geo_audit_s42.pareto.json` (compare with `--baseline 0`). Win iff every audit rel err <= 1e-4, zero failures, mean per-domain BPC delta within +/-0.005 and no domain worse than +0.005; report params, resident bytes, disk footprint, energy/token and latency/token.
+- swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
