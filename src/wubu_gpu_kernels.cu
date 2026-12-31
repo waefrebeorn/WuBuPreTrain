@@ -3828,6 +3828,8 @@ struct WuBuGpuTrainer {
     float *d_dxn1;     /* T * D */
     double *d_ch;      /* H */
     double *d_scalar;  /* [0]=loss, [1]=bn2, [2]=gnorm_sum */
+    int layer_transport;
+    float *d_tr_pre;   /* L * S * D pre-transport hidden states */
 
     unsigned long long h2d_bytes, d2h_bytes;
     size_t steps, tokens;
