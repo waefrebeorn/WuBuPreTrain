@@ -1,8 +1,8 @@
 {
   "audit.header_gate": {
-    "current": 1,
-    "distance": 0.0,
-    "status": "pass"
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
   },
   "board.confirmed_weakness_charges": {
     "current": 3,
@@ -95,9 +95,9 @@
     "status": "unmeasured"
   },
   "gpu.device_parity_documented": {
-    "current": 0,
+    "current": null,
     "distance": 1.0,
-    "status": "fail"
+    "status": "unmeasured"
   },
   "gpu.device_toolchain_available": {
     "current": 0,
@@ -105,12 +105,12 @@
     "status": "fail"
   },
   "gpu.recorded_tok_s": {
-    "current": 121154.22,
+    "current": 2371.0,
     "distance": 1.0,
     "status": "measured"
   },
   "math.unwired_or_missing_constructs": {
-    "current": 707,
+    "current": 677,
     "distance": 1.0,
     "status": "fail"
   },
@@ -150,19 +150,19 @@
     "status": "unmeasured"
   },
   "scorecard.capacity.checkpoint_max_bytes": {
-    "current": 2147483648,
-    "distance": 0.875,
-    "status": "fail"
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
   },
   "scorecard.capacity.max_layers_supported": {
-    "current": 16,
-    "distance": 0.555556,
-    "status": "fail"
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
   },
   "scorecard.capacity.max_vocab_supported": {
-    "current": 320,
-    "distance": 0.990234,
-    "status": "fail"
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
   },
   "scorecard.capacity.total_params": {
     "current": null,
@@ -305,9 +305,9 @@
     "status": "unmeasured"
   },
   "scorecard.output.max_generation_tokens": {
-    "current": 524288,
-    "distance": 0.0,
-    "status": "pass"
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
   },
   "scorecard.output.repetition_rate_256k": {
     "current": null,
@@ -342,6 +342,11 @@
   "weakness.niah_live_recall": {
     "current": 0.5,
     "distance": 0.444444,
+    "status": "fail"
+  },
+  "weakness.niah_live_significance": {
+    "current": 0.2617,
+    "distance": 1.0,
     "status": "fail"
   }
 }
