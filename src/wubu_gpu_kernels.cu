@@ -1035,6 +1035,201 @@ __global__ void wubu_t_transport_alpha_grad_kernel(
 }
 
 /* --- Curvature-aware Poincare RMSNorm (forward/backward) ------------------ */
+/* ---- Learned isometric SO(d) per-slot transition (wubu_nest_rot) ----
+ * General d: product of Householder reflection pairs, y = H(v_k) S_{2k} ...
+ * d == 4: two unit quaternions.  Mirrors src/wubu_nest_rot.c exactly. */
+static __device__ void wubu_t_nest_reflect(double *state, const float *v,
+                                           size_t D, double *sred)
+{
+    double n2 = 0.0, dot = 0.0;
+    for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x) {
+        double vi = (double)v[i];
+        n2 += vi * vi;
+        dot += vi * state[i];
+    }
+    n2 = wubu_t_block_sum(n2, sred);
+    dot = wubu_t_block_sum(dot, sred);
+    if (n2 > 1e-24) {
+        const double s = 2.0 * dot / n2;
+        for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+            state[i] -= s * (double)v[i];
+    }
+    __syncthreads();
+}
+
+static __device__ __forceinline__ void wubu_t_quat_mul(const double a[4],
+                                                       const double b[4],
+                                                       double r[4])
+{
+    r[0] = a[0]*b[0] - a[1]*b[1] - a[2]*b[2] - a[3]*b[3];
+    r[1] = a[0]*b[1] + a[1]*b[0] + a[2]*b[3] - a[3]*b[2];
+    r[2] = a[0]*b[2] - a[1]*b[3] + a[2]*b[0] + a[3]*b[1];
+    r[3] = a[0]*b[3] + a[1]*b[2] - a[2]*b[1] + a[3]*b[0];
+}
+
+static __device__ void wubu_t_nest_quat_rot(const float *raw, const float *x,
+                                            double y[4])
+{
+    double qL[4], qR[4], qRc[4], xv[4], t[4];
+    for (int i = 0; i < 4; i++) { qL[i] = (double)raw[i]; qR[i] = (double)raw[4+i]; xv[i] = (double)x[i]; }
+    double nL = sqrt(qL[0]*qL[0] + qL[1]*qL[1] + qL[2]*qL[2] + qL[3]*qL[3]);
+    double nR = sqrt(qR[0]*qR[0] + qR[1]*qR[1] + qR[2]*qR[2] + qR[3]*qR[3]);
+    if (nL < 1e-12) { qL[0]=1; qL[1]=qL[2]=qL[3]=0; } else { for (int i=0;i<4;i++) qL[i]/=nL; }
+    if (nR < 1e-12) { qR[0]=1; qR[1]=qR[2]=qR[3]=0; } else { for (int i=0;i<4;i++) qR[i]/=nR; }
+    qRc[0]=qR[0]; qRc[1]=-qR[1]; qRc[2]=-qR[2]; qRc[3]=-qR[3];
+    wubu_t_quat_mul(qL, xv, t);
+    wubu_t_quat_mul(t, qRc, y);
+}
+
+__global__ void wubu_t_nest_fwd_kernel(const float *x, float *y, const float *raw,
+                                       size_t rows, size_t D, int identity)
+{
+    extern __shared__ double smem[];
+    double *state = smem;
+    double *sred = smem + 3 * (D ? D : 1);
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *xp = x + r * D;
+    float *yp = y + r * D;
+    if (identity || !raw || D == 0) {
+        for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+            yp[i] = xp[i];
+        return;
+    }
+    if (D == 4) {
+        if (threadIdx.x == 0) {
+            double yd[4];
+            wubu_t_nest_quat_rot(raw, xp, yd);
+            for (int i = 0; i < 4; i++) yp[i] = (float)yd[i];
+        }
+        return;
+    }
+    for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+        state[i] = (double)xp[i];
+    __syncthreads();
+    const size_t pairs = D / 2;
+    for (size_t k = 0; k < pairs; k++) {
+        const size_t c = 2 * k;
+        if (threadIdx.x == 0) state[c] = -state[c];
+        __syncthreads();
+        wubu_t_nest_reflect(state, raw + k * D, D, sred);
+    }
+    for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+        yp[i] = (float)state[i];
+}
+
+__global__ void wubu_t_nest_bwd_kernel(const float *x, float *dy,
+                                       const float *raw, float *grad_raw,
+                                       size_t rows, size_t D, int identity)
+{
+    extern __shared__ double smem[];
+    double *state = smem;
+    double *grad = smem + D;
+    double *tmp = smem + 2 * D;
+    double *sred = smem + 3 * (D ? D : 1);
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *xp = x + r * D;
+    float *dp = dy + r * D;
+    if (identity || !raw || D == 0) {
+        if (D > 0) {
+            for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+                dp[i] = dp[i];
+        }
+        return;
+    }
+    if (D == 4) {
+        if (threadIdx.x == 0) {
+            double qL[4], qR[4], qLc[4], qRc[4], xv[4], dyd[4];
+            for (int i = 0; i < 4; i++) { qL[i]=(double)raw[i]; qR[i]=(double)raw[4+i]; xv[i]=(double)xp[i]; dyd[i]=(double)dp[i]; }
+            double nL = sqrt(qL[0]*qL[0]+qL[1]*qL[1]+qL[2]*qL[2]+qL[3]*qL[3]);
+            double nR = sqrt(qR[0]*qR[0]+qR[1]*qR[1]+qR[2]*qR[2]+qR[3]*qR[3]);
+            if (nL < 1e-12) { qL[0]=1; qL[1]=qL[2]=qL[3]=0; } else { for (int i=0;i<4;i++) qL[i]/=nL; }
+            if (nR < 1e-12) { qR[0]=1; qR[1]=qR[2]=qR[3]=0; } else { for (int i=0;i<4;i++) qR[i]/=nR; }
+            qLc[0]=qL[0]; qLc[1]=-qL[1]; qLc[2]=-qL[2]; qLc[3]=-qL[3];
+            qRc[0]=qR[0]; qRc[1]=-qR[1]; qRc[2]=-qR[2]; qRc[3]=-qR[3];
+            double t[4], dxd[4];
+            wubu_t_quat_mul(qLc, dyd, t);
+            wubu_t_quat_mul(t, qR, dxd);
+            for (int i = 0; i < 4; i++) dp[i] = (float)dxd[i];
+            double gL[4] = {0,0,0,0}, gR[4] = {0,0,0,0};
+            for (int j = 0; j < 4; j++) {
+                double e[4] = {0,0,0,0}, ec[4], term[4], tmp2[4];
+                e[j] = 1.0;
+                wubu_t_quat_mul(e, xv, tmp2);
+                wubu_t_quat_mul(tmp2, qRc, term);
+                for (int i = 0; i < 4; i++) gL[j] += dyd[i] * term[i];
+                ec[0]=e[0]; ec[1]=-e[1]; ec[2]=-e[2]; ec[3]=-e[3];
+                wubu_t_quat_mul(qL, xv, tmp2);
+                wubu_t_quat_mul(tmp2, ec, term);
+                for (int i = 0; i < 4; i++) gR[j] += dyd[i] * term[i];
+            }
+            double projL = 0.0, projR = 0.0;
+            for (int i = 0; i < 4; i++) { projL += gL[i]*qL[i]; projR += gR[i]*qR[i]; }
+            if (nL < 1e-12) nL = 1.0;
+            if (nR < 1e-12) nR = 1.0;
+            for (int i = 0; i < 4; i++) {
+                atomicAdd(&grad_raw[i], (float)((gL[i] - projL*qL[i]) / nL));
+                atomicAdd(&grad_raw[4+i], (float)((gR[i] - projR*qR[i]) / nR));
+            }
+        }
+        return;
+    }
+    /* Replay forward to obtain the final state y. */
+    for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x) {
+        state[i] = (double)xp[i];
+        grad[i] = (double)dp[i];
+    }
+    __syncthreads();
+    const size_t pairs = D / 2;
+    for (size_t k = 0; k < pairs; k++) {
+        const size_t c = 2 * k;
+        if (threadIdx.x == 0) state[c] = -state[c];
+        __syncthreads();
+        wubu_t_nest_reflect(state, raw + k * D, D, sred);
+    }
+    /* Reverse: h_k = H(v_k) x_{k+1}; accumulate grad_v, then apply H to grad. */
+    for (size_t kk = pairs; kk > 0; kk--) {
+        const size_t k = kk - 1;
+        const float *v = raw + k * D;
+        for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+            tmp[i] = state[i];
+        __syncthreads();
+        wubu_t_nest_reflect(tmp, v, D, sred);            /* h = H(state) */
+        double n2 = 0.0, vh = 0.0, wv = 0.0;
+        for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x) {
+            double vi = (double)v[i];
+            n2 += vi * vi;
+            vh += vi * tmp[i];
+            wv += vi * grad[i];
+        }
+        n2 = wubu_t_block_sum(n2, sred);
+        vh = wubu_t_block_sum(vh, sred);
+        wv = wubu_t_block_sum(wv, sred);
+        if (n2 > 1e-24) {
+            float *gv = grad_raw + k * D;
+            const double base = -2.0 / n2;
+            const double mix = 2.0 * vh * wv / n2;
+            for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x) {
+                double vi = (double)v[i];
+                atomicAdd(&gv[i], (float)(base * (wv * tmp[i] + vh * grad[i] - mix * vi)));
+            }
+        }
+        /* grad <- H_v grad, then sign flip S_c */
+        wubu_t_nest_reflect(grad, v, D, sred);
+        const size_t c = 2 * k;
+        if (threadIdx.x == 0) grad[c] = -grad[c];
+        /* state <- S_c h */
+        for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+            state[i] = tmp[i];
+        __syncthreads();
+        if (threadIdx.x == 0) state[c] = -state[c];
+        __syncthreads();
+    }
+    for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+        dp[i] = (float)grad[i];
+}
+
 __global__ void wubu_t_hyp_rmsnorm_fwd_kernel(const float *x, const float *w, float *y,
                                               float *rrms, size_t D, float eps,
                                               float c, float qmax)
@@ -4643,6 +4838,9 @@ struct WuBuGpuTrainer {
     float *d_dxn1;     /* T * D */
     double *d_ch;      /* H */
     double *d_scalar;  /* [0]=loss, [1]=bn2, [2]=gnorm_sum */
+    int nest_transition;
+    size_t lo_nest_rot;
+    float *d_nest_pre;     /* L * S * D pre-rotation hidden states */
 
     unsigned long long h2d_bytes, d2h_bytes;
     size_t steps, tokens;
@@ -5679,6 +5877,16 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 pre, x_out, rows, D, tr->curve[l], tr->curve[l + 1u], ball_limit);
             if (cuda_launch_checked() != 0) return -1;
         }
+        if (tr->nest_transition && tr->lo_nest_rot != SIZE_MAX && l + 1u < L) {
+            float *pre = tr->d_nest_pre + l * RD;
+            cudaMemcpyAsync(pre, x_out, RD * sizeof(float), cudaMemcpyDeviceToDevice);
+            const float *nraw = tr->d_params + base + tr->lo_nest_rot;
+            size_t shbytes = (3u * D + 128u) * sizeof(double);
+            wubu_t_nest_fwd_kernel<<<(unsigned int)rows, 128u, shbytes>>>(
+                pre, x_out, nraw, rows, D,
+                (tr->nest_transition == 2) ? 1 : 0);
+            if (cuda_launch_checked() != 0) return -1;
+        }
     }
 
     /* final RMSNorm + LM head */
@@ -6148,6 +6356,16 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
         }
         if (cuda_launch_checked() != 0) return -1;
 
+        if (tr->nest_transition && tr->lo_nest_rot != SIZE_MAX && l > 0u) {
+            const float *pre = tr->d_nest_pre + (l - 1u) * RD;
+            const size_t prev_base = tr->off_layers + (l - 1u) * tr->layer_stride;
+            size_t shbytes = (3u * D + 128u) * sizeof(double);
+            wubu_t_nest_bwd_kernel<<<(unsigned int)rows, 128u, shbytes>>>(
+                pre, tr->d_dx, tr->d_params + prev_base + tr->lo_nest_rot,
+                tr->d_grad + prev_base + tr->lo_nest_rot, rows, D,
+                (tr->nest_transition == 2) ? 1 : 0);
+            if (cuda_launch_checked() != 0) return -1;
+        }
         if (tr->layer_transport && l > 0u) {
             const float *pre = tr->d_tr_pre + (l - 1u) * RD;
             if (cudaMemsetAsync(tr->d_scalar + 5, 0, 2u * sizeof(double)) != cudaSuccess)
@@ -6496,6 +6714,9 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->opt_type = m->cfg.opt_type;
     tr->layer_transport = (m->cfg.layer_transport != 0u) ? 1 : 0;
     tr->d_tr_pre = NULL;
+    tr->nest_transition = (m->cfg.nest_transition != 0u) ? (int)m->cfg.nest_transition : 0;
+    tr->lo_nest_rot = m->lo_nest_rot;
+    tr->d_nest_pre = NULL;
     tr->riem_embed_adam = (m->cfg.riem_embed_adam != 0u) ? 1 : 0;
     tr->riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     tr->d_muon = NULL;
@@ -6722,6 +6943,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         if (cudaMalloc((void **)&tr->d_tr_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
             goto fail;
         allocs[n_alloc++] = tr->d_tr_pre;
+        tr->device_bytes += tr->L * SD * sizeof(float);
+    }
+    if (tr->nest_transition && tr->lo_nest_rot != SIZE_MAX) {
+        if (cudaMalloc((void **)&tr->d_nest_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_nest_pre;
         tr->device_bytes += tr->L * SD * sizeof(float);
     }
     if (tr->ssm_on) {
