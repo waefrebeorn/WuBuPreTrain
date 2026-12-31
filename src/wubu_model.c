@@ -2588,7 +2588,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.shell_spread_lambda = 0.0f;
     c.shell_schedule_warmup = 0u;
     c.shell_schedule_decay = 0.0f;
-    c.nest_transition = 0u;
+    c.nest_transition = 1u;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -3217,6 +3217,8 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
                       ? wubu_shell_curvature_init(&m->cfg, l)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
+        if (m->lo_nest_rot != SIZE_MAX)
+            wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
@@ -3573,7 +3575,7 @@ int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step)
     WuBuGeoAuditCfg ac;
     wubu_geo_audit_cfg_default(&ac);
     ac.enabled = 1;
-    if (m->cfg.geo_audit_every > 0u) ac.every = m->cfg.geo_audit_every;
+    ac.every = m->cfg.geo_audit_every;
     if (m->cfg.geo_audit_tol > 0.0f) ac.tol = (double)m->cfg.geo_audit_tol;
     double c = (m->cfg.n_layers > 0u) ? wubu_layer_curvature(m, 0u) : 1.0;
     if (!(c > 0.0) || !isfinite(c)) c = ac.curvature;
@@ -6026,12 +6028,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const size_t DR = H * R;
     const bool huginn_on = (m->cfg.huginn != 0u);
     if (huginn_on && L32 < 3u) return -1.0;
-    /* Inter-layer Poincare curvature transport (config flag; off by default).
-     * Restricted to the sequential single-pass schedule so looped/huginn
-     * schedules keep their exact recorded behaviour. */
-    const bool transport_on = (m->cfg.layer_transport != 0u && !euc && !huginn_on && K <= 1u);
-    const bool nest_on = (m->cfg.nest_transition != 0u && !euc && !huginn_on &&
-                          K <= 1u && m->lo_nest_rot != SIZE_MAX);
+    /* Inter-layer Poincare curvature transport and the learned SO(d) nest
+     * rotation compose with every slot schedule (sequential, looped and
+     * Huginn fixed-point).  The transport/nest state is recorded per slot so
+     * the backward pass can invert the same map in reverse. */
+    const bool transport_on = (m->cfg.layer_transport != 0u && !euc);
+    const bool nest_on = (m->cfg.nest_transition != 0u && !euc &&
+                          m->lo_nest_rot != SIZE_MAX);
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -6320,8 +6323,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         act_floats += S_alloc * TDb + TDb + 3u * S_alloc;
     if (ssm_on)    act_floats += S_alloc * TDb;
     if (m->cfg.loxorel != 0u) act_floats += S_alloc * TDb + TDb;
-    if (transport_on) act_floats += S_alloc * TDb;  /* pre-transport residual states */
-    if (nest_on) act_floats += S_alloc * TDb;       /* pre-rotation residual states */
+    if (transport_on) act_floats += S_total * TDb;  /* pre-transport residual states (per slot) */
+    if (nest_on) act_floats += S_total * TDb;       /* pre-rotation residual states (per slot) */
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -6381,9 +6384,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         loxo_tmp  = buf + pos; pos += TDb;
     }
     float *tr_pre = NULL;
-    if (transport_on) { tr_pre = buf + pos; pos += S_alloc * TDb; }
+    if (transport_on) { tr_pre = buf + pos; pos += S_total * TDb; }
     float *nest_pre = NULL;
-    if (nest_on) { nest_pre = buf + pos; pos += S_alloc * TDb; }
+    if (nest_on) { nest_pre = buf + pos; pos += S_total * TDb; }
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -11134,7 +11137,10 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
     const WuBuOptType opt = tcfg ? tcfg->opt_type : WUBU_OPT_ADAMW;
     const bool use_muon = (opt == WUBU_OPT_MUON);
     const bool use_riem_muon = (opt == WUBU_OPT_RIEMANN_MUON);
-    const bool use_mp2s = (opt == WUBU_OPT_MP2S);
+    /* MP-2S composes with the shared AdamW path: the MP-2S transform replaces
+     * the six hidden matrix updates while AdamW keeps embeddings/readout. */
+    const bool use_mp2s = (opt == WUBU_OPT_MP2S) ||
+                          (!use_muon && !use_riem_muon && m->cfg.mp2s != 0u);
     const bool muon_active = use_muon || use_riem_muon || use_mp2s;
 
     /* muP width-ratio factor (W2500-0529, W2500-0669) */
@@ -11312,7 +11318,8 @@ int wubu_train(WuBuModel *m,
 
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
-        m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S) {
+        m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S ||
+        m->cfg.mp2s != 0u) {
         if (wubu_model_mp2s_ensure(m) != 0) return -1;
     }
 
@@ -11767,8 +11774,8 @@ int wubu_train(WuBuModel *m,
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
-        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
-            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+        if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
+                               (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
                 geo_audit_failed = true;
                 break;
@@ -11967,7 +11974,8 @@ int wubu_train_stream(WuBuModel *m,
     }
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
-        m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S) {
+        m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S ||
+        m->cfg.mp2s != 0u) {
         if (wubu_model_mp2s_ensure(m) != 0) return -1;
     }
     const size_t min_ring = (size_t)m->cfg.ctx_len * 4u + 1024u;
@@ -12378,8 +12386,8 @@ int wubu_train_stream(WuBuModel *m,
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
-        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
-            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+        if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
+                               (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
                 geo_audit_failed = true;
                 break;
@@ -13563,14 +13571,16 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
             memcpy(st->loop_prev, x, D * sizeof(float));
         }
-        if (m->cfg.layer_transport != 0u && !euc && Kloop <= 1u && s + 1u < S) {
+        if (m->cfg.layer_transport != 0u && !euc && s + 1u < S) {
+            int nk = 0, ncore = 0, nle = 0, npre = 0, ncoda = 0;
+            wubu_loop_slot_info(L32, Kloop, S, s + 1u, &nk, &ncore, &nle, &npre, &ncoda);
             const double c_next = wubu_layer_slot_curvature(
-                m, (size_t)phys_layer[s + 1u], 0u, 0);
+                m, (size_t)phys_layer[s + 1u], (uint32_t)nk, ncore);
             const double bn_limit = wubu_ball_norm_limit(&m->cfg);
             (void)wubu_transport_row_f32_fwd(c, c_next, x, x, bn_limit, D);
         }
         if (m->cfg.nest_transition != 0u && !euc &&
-            Kloop <= 1u && m->lo_nest_rot != SIZE_MAX && s + 1u < S) {
+            m->lo_nest_rot != SIZE_MAX && s + 1u < S) {
             float xpre[512];
             float *xb = (D <= 512u) ? xpre : (float *)malloc(D * sizeof(float));
             if (xb) {

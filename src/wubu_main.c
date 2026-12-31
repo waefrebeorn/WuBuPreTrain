@@ -5595,6 +5595,7 @@ int main(int argc, char **argv)
     bool   riem_embed_adam    = false;
     bool   geo_audit          = false;
     uint32_t geo_audit_every  = 0u;
+    bool   has_geo_audit_every = false;
     bool   has_geo_audit_tol  = false;
     double geo_audit_tol      = 0.0;
     bool   muon_gram_ns       = false;
@@ -7068,8 +7069,12 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
         else if (strcmp(argv[i], "--geo-audit-every") == 0 && i + 1 < argc) {
             long ge = atol(argv[++i]);
-            if (ge <= 0) { fprintf(stderr, "ERROR: --geo-audit-every must be > 0\n"); return 2; }
+            if (ge < 0 || ge > (long)UINT32_MAX) {
+                fprintf(stderr, "ERROR: --geo-audit-every must be >= 0\n");
+                return 2;
+            }
             geo_audit_every = (uint32_t)ge;
+            has_geo_audit_every = true;
         }
         else if (strcmp(argv[i], "--geo-audit-tol") == 0 && i + 1 < argc) {
             geo_audit_tol = atof(argv[++i]);
@@ -8486,7 +8491,7 @@ int main(int argc, char **argv)
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
             if (geo_audit)               cfg.geo_audit            = 1u;
-            if (geo_audit_every > 0u)    cfg.geo_audit_every      = geo_audit_every;
+            if (has_geo_audit_every)     cfg.geo_audit_every      = geo_audit_every;
             if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
             if (w4_curv_router)          cfg.curv_router          = w4_curv_router;

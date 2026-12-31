@@ -1,0 +1,350 @@
+{
+  "schema": "wubu.nest_transition_ab/1",
+  "config": {
+    "steps": 1000,
+    "batch": 32,
+    "workers": 2,
+    "scale": "tiny",
+    "seeds": [
+      42,
+      43,
+      44
+    ]
+  },
+  "rows": [
+    {
+      "arm": "baseline",
+      "seed": 42,
+      "train": {
+        "arm": "baseline",
+        "seed": 42,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 107842,
+        "tok_s": 61829.5,
+        "wall_s": 33.15625619888306,
+        "max_bn2_train": 0.5568,
+        "checkpoint": "/tmp/wubu_nest_ab2/baseline_seed42.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5366,
+            "bpc": 3.6595
+          },
+          "fineweb": {
+            "loss": 2.2125,
+            "bpc": 3.192
+          }
+        },
+        "val_loss": 2.6707,
+        "val_bpc": 3.8529,
+        "max_bn2": 0.55005,
+        "wall_s": 0.3033437728881836
+      }
+    },
+    {
+      "arm": "control",
+      "seed": 42,
+      "train": {
+        "arm": "control",
+        "seed": 42,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 111938,
+        "tok_s": 16878.1,
+        "wall_s": 121.35791325569153,
+        "max_bn2_train": 0.5568,
+        "checkpoint": "/tmp/wubu_nest_ab2/control_seed42.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5366,
+            "bpc": 3.6595
+          },
+          "fineweb": {
+            "loss": 2.2125,
+            "bpc": 3.192
+          }
+        },
+        "val_loss": 2.6707,
+        "val_bpc": 3.8529,
+        "max_bn2": 0.55005,
+        "wall_s": 0.3225369453430176
+      }
+    },
+    {
+      "arm": "learned",
+      "seed": 42,
+      "train": {
+        "arm": "learned",
+        "seed": 42,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 111938,
+        "tok_s": 33336.5,
+        "wall_s": 61.469767332077026,
+        "max_bn2_train": 0.5842,
+        "checkpoint": "/tmp/wubu_nest_ab2/learned_seed42.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5772,
+            "bpc": 3.7181
+          },
+          "fineweb": {
+            "loss": 2.2163,
+            "bpc": 3.1975
+          }
+        },
+        "val_loss": 2.7597,
+        "val_bpc": 3.9814,
+        "max_bn2": 0.55933,
+        "wall_s": 0.46898460388183594
+      }
+    },
+    {
+      "arm": "baseline",
+      "seed": 43,
+      "train": {
+        "arm": "baseline",
+        "seed": 43,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 107842,
+        "tok_s": 51380.6,
+        "wall_s": 39.8926944732666,
+        "max_bn2_train": 0.5733,
+        "checkpoint": "/tmp/wubu_nest_ab2/baseline_seed43.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5658,
+            "bpc": 3.7017
+          },
+          "fineweb": {
+            "loss": 2.2313,
+            "bpc": 3.2191
+          }
+        },
+        "val_loss": 2.7503,
+        "val_bpc": 3.9678,
+        "max_bn2": 0.54975,
+        "wall_s": 0.3451411724090576
+      }
+    },
+    {
+      "arm": "control",
+      "seed": 43,
+      "train": {
+        "arm": "control",
+        "seed": 43,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 111938,
+        "tok_s": 51656.2,
+        "wall_s": 39.66842436790466,
+        "max_bn2_train": 0.5733,
+        "checkpoint": "/tmp/wubu_nest_ab2/control_seed43.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5658,
+            "bpc": 3.7017
+          },
+          "fineweb": {
+            "loss": 2.2313,
+            "bpc": 3.2191
+          }
+        },
+        "val_loss": 2.7503,
+        "val_bpc": 3.9678,
+        "max_bn2": 0.54975,
+        "wall_s": 0.32276368141174316
+      }
+    },
+    {
+      "arm": "learned",
+      "seed": 43,
+      "train": {
+        "arm": "learned",
+        "seed": 43,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 111938,
+        "tok_s": 14935.9,
+        "wall_s": 3886.875197172165,
+        "max_bn2_train": 0.5923,
+        "checkpoint": "/tmp/wubu_nest_ab2/learned_seed43.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.4993,
+            "bpc": 3.6057
+          },
+          "fineweb": {
+            "loss": 2.2321,
+            "bpc": 3.2202
+          }
+        },
+        "val_loss": 2.6534,
+        "val_bpc": 3.8281,
+        "max_bn2": 0.54153,
+        "wall_s": 0.4362821578979492
+      }
+    },
+    {
+      "arm": "baseline",
+      "seed": 44,
+      "train": {
+        "arm": "baseline",
+        "seed": 44,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 107842,
+        "tok_s": 74815.0,
+        "wall_s": 27.402841567993164,
+        "max_bn2_train": 0.5758,
+        "checkpoint": "/tmp/wubu_nest_ab2/baseline_seed44.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5985,
+            "bpc": 3.7488
+          },
+          "fineweb": {
+            "loss": 2.2124,
+            "bpc": 3.1918
+          }
+        },
+        "val_loss": 2.7908,
+        "val_bpc": 4.0262,
+        "max_bn2": 0.5776,
+        "wall_s": 0.34910106658935547
+      }
+    },
+    {
+      "arm": "control",
+      "seed": 44,
+      "train": {
+        "arm": "control",
+        "seed": 44,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 111938,
+        "tok_s": 58547.4,
+        "wall_s": 34.99738311767578,
+        "max_bn2_train": 0.5758,
+        "checkpoint": "/tmp/wubu_nest_ab2/control_seed44.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5985,
+            "bpc": 3.7488
+          },
+          "fineweb": {
+            "loss": 2.2124,
+            "bpc": 3.1918
+          }
+        },
+        "val_loss": 2.7908,
+        "val_bpc": 4.0262,
+        "max_bn2": 0.5776,
+        "wall_s": 0.3898026943206787
+      }
+    },
+    {
+      "arm": "learned",
+      "seed": 44,
+      "train": {
+        "arm": "learned",
+        "seed": 44,
+        "steps": 1000,
+        "batch": 32,
+        "tokens": 2048000,
+        "params": 111938,
+        "tok_s": 37085.2,
+        "wall_s": 55.255995750427246,
+        "max_bn2_train": 0.5856,
+        "checkpoint": "/tmp/wubu_nest_ab2/learned_seed44.wubu"
+      },
+      "eval": {
+        "domains": {
+          "wubu_val": {
+            "loss": 2.5125,
+            "bpc": 3.6247
+          },
+          "fineweb": {
+            "loss": 2.2233,
+            "bpc": 3.2075
+          }
+        },
+        "val_loss": 2.6542,
+        "val_bpc": 3.8292,
+        "max_bn2": 0.59083,
+        "wall_s": 0.3750014305114746
+      }
+    }
+  ],
+  "per_domain_vs_control": {
+    "fineweb": {
+      "mean_delta_bpc": 0.007433333333333181,
+      "ci95_low": -0.011171735976256373,
+      "ci95_high": 0.026038402642922735,
+      "per_seed": [
+        0.005499999999999616,
+        0.001100000000000101,
+        0.015699999999999825
+      ]
+    },
+    "wubu_val": {
+      "mean_delta_bpc": -0.0538333333333334,
+      "ci95_low": -0.2982192528710803,
+      "ci95_high": 0.19055258620441354,
+      "per_seed": [
+        0.05860000000000021,
+        -0.09600000000000009,
+        -0.12410000000000032
+      ]
+    }
+  },
+  "per_domain_vs_baseline": {
+    "fineweb": {
+      "mean_delta_bpc": 0.007433333333333181,
+      "ci95_low": -0.011171735976256373,
+      "ci95_high": 0.026038402642922735,
+      "per_seed": [
+        0.005499999999999616,
+        0.001100000000000101,
+        0.015699999999999825
+      ]
+    },
+    "wubu_val": {
+      "mean_delta_bpc": -0.0538333333333334,
+      "ci95_low": -0.2982192528710803,
+      "ci95_high": 0.19055258620441354,
+      "per_seed": [
+        0.05860000000000021,
+        -0.09600000000000009,
+        -0.12410000000000032
+      ]
+    }
+  },
+  "max_bn2_learned": 0.59083,
+  "win": false
+}
