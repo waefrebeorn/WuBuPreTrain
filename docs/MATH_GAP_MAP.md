@@ -65,6 +65,8 @@ top-ranked G1 work.
 | Geodesic transport between every layer and shell | `WuBuMath/include/wubu_parallel_transport.h:54-67` | **PARTIAL** | `wubu_curvature_transport_fwd/_bwd` in `src/wubu_space.c` and config flag `layer_transport` (`--layer-transport`, off by default) transport the residual between layer curvatures on the CPU, streaming and CUDA paths; matched CPU A/B was neutral (docs/LAYER_CURVATURE_TRANSPORT.md), GPU A/B pending. |
 | Hyperbolic RMSNorm and Poincaré/Riemannian RoPE | `WuBuMath/include/wubu_hyp_posenc.h`, `wubu_hyp_layernorm.h`; no live call | **MISSING** | Existing modules are source-only and do not match the live attention layout. Live `rmsnorm_fwd` and RoPE are Euclidean. |
 
+Signal, codec, quantum-inspired and register-stacking constructs were deepened at function/equation granularity in [`docs/math/SIGNAL_INVENTORY.md`](math/SIGNAL_INVENTORY.md), with experiment cards in [`research/math_cards_signal.json`](../research/math_cards_signal.json).
+
 ## Construct families and completeness
 
 The 279 `WuBuMath` headers group as: hyperbolic/nested geometry (47), signal/video codecs and quantization (28), attention/layers (15), graph/clustering/tree tools (15), quantum/topology (15), optimizers/retractions (13), rotations/quaternions/spheres (12), losses/metrics (10), kernels/linear algebra (6), and supporting runtime/tokenizer/flow/control modules (118). The 148 `src/math` files and all seven design/theory documents were read as the source of the table; the live cross-check searched `src/`, `include/`, `Makefile`, and the CLI help. The decisive gap is not missing low-level primitives — most exist — but missing **live composition** of those primitives into differentiable token-level geometry.
