@@ -2060,77 +2060,18 @@ __global__ void wubu_t_attn_row_bwd_kernel(
         float ytmp[WUBU_TRAIN_ATTN_MAX_DH];
         float mP[WUBU_TRAIN_ATTN_MAX_DH];
         for (size_t j = 0; j < DH; j++)
-            ytmp[j] = y[gt * D + h * DH + j];
-        wubu_kmath_expmap0_f32(c, ytmp, mP, DH);
+            ytmp[j] = (double)y[t * D + h * DH + j];
+        wubu_kmath_expmap0_f64(c, ytmp, mP, DH);
 
-        float dmP[WUBU_TRAIN_ATTN_MAX_DH];
-        float dc_log = 0.0f;
-        wubu_kmath_logmap0_bwd_f32(c, mP, dyt, dmP, &dc_log, DH);
-        dch_acc += (double)dc_log;
+        double dmP[WUBU_TRAIN_ATTN_MAX_DH];
+        double dc_log = 0.0;
+        wubu_kmath_logmap0_bwd_f64(c, mP, dyt, dmP, &dc_log, DH);
+        dch[h] += dc_log;
 
-        /* Midpoint backward (same math as wubu_kmath_attn_midpoint_bwd_f32)
-         * writing the per-slot dv sums into shared memory. */
-        float mK[WUBU_TRAIN_ATTN_MAX_DH], gK[WUBU_TRAIN_ATTN_MAX_DH];
-        for (size_t j = 0; j < DH; j++) mK[j] = 0.0f;
-        float S = 0.0f;
-        for (int i = 0; i < nslots; i++) {
-            const float *p = vp[i];
-            float r2 = wubu_kmath_norm2_f32(p, DH);
-            float a = 1.0f - c * r2;
-            if (a < meps) a = meps;
-            float gamma = 2.0f / a - 1.0f;
-            float wi = pw[i];
-            S += wi * gamma;
-            float scale = 2.0f * wi / a;
-            for (size_t j = 0; j < DH; j++) mK[j] += scale * p[j];
-        }
-        if (fabsf(S) < 1e-12f) S = 1e-12f;
-        float invS = 1.0f / S;
-        for (size_t j = 0; j < DH; j++) mK[j] *= invS;
-        float k2 = wubu_kmath_norm2_f32(mK, DH);
-        float inside = 1.0f - c * k2;
-        if (inside < 1e-12f) inside = 1e-12f;
-        float rad = sqrtf(inside);
-        float qm = 1.0f + rad;
-        float gdotM = wubu_kmath_dot_f32(dmP, mK, DH);
-        float A = 1.0f / qm;
-        float B = c / (qm * qm * (rad > 1e-12f ? rad : 1e-12f));
-        for (size_t j = 0; j < DH; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
-        dch_acc += (double)(gdotM * k2 / (2.0f * rad * qm * qm));
-
-        float hdotM = wubu_kmath_dot_f32(gK, mK, DH);
-        float dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
-        for (int i = 0; i < nslots; i++) {
-            const float *p = vp[i];
-            float r2 = wubu_kmath_norm2_f32(p, DH);
-            float a = 1.0f - c * r2;
-            if (a < meps) a = meps;
-            float gamma = 2.0f / a - 1.0f;
-            float wi = pw[i];
-            float hdotv = wubu_kmath_dot_f32(gK, p, DH);
-            float diff = hdotv - hdotM;
-            float tcoef = 0.0f;
-            for (size_t j = 0; j < DH; j++)
-                tcoef += gK[j] * ((2.0f / a) * p[j] - gamma * mK[j]);
-            dp[i] = tcoef * invS;
-            float vcoef = 4.0f * c * wi / (a * a);
-            float acc_coef = 2.0f * wi / a;
-            dch_acc += (double)(invS * (2.0f * wi * r2 / (a * a)) * diff);
-            if (sslot[i] >= 0) {
-                for (size_t j = 0; j < DH; j++) {
-                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
-                    if (use_smem)
-                        atomicAdd(&s_dv[(size_t)sslot[i] * DH + j], val);
-                    else
-                        atomicAdd(&dv[(row0 + (size_t)sslot[i]) * D + h * DH + j], val);
-                }
-            } else {
-                for (size_t j = 0; j < DH; j++) {
-                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
-                    dvN[(row0 + t - W) * D + h * DH + j] += val;
-                }
-            }
-        }
+        double dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
+        for (int i = 0; i < nslots; i++) dp[i] = 0.0;
+        wubu_kmath_attn_midpoint_bwd(c, vp, pw, nslots, dmP, dvp, dp,
+                                     &dch[h], DH, meps);
 
         float sum_pdp = 0.0f;
         for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
@@ -3247,6 +3188,13 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             wubu_attn_layer_ptrs(tr, l, &ap);
             cudaMemcpyAsync(ap.attn_x, x1, RD * sizeof(float),
                             cudaMemcpyDeviceToDevice);
+            float alpha_f = 0.0f;
+            cudaMemcpy(&alpha_f,
+                       tr->d_params + base + tr->lo_alpha_c_attn,
+                       sizeof(float), cudaMemcpyDeviceToHost);
+            tr->d2h_bytes += sizeof(float);
+            double ac = wubu_host_softplus_clamp_curv(tr->attn_c_min, tr->attn_c_max,
+                                                      (double)alpha_f);
             const float *ln_a = tr->d_params + base + tr->lo_ln_attn;
             const float *w_q = tr->d_params + base + tr->lo_w_q;
             const float *w_k = tr->d_params + base + tr->lo_w_k;
@@ -3437,9 +3385,14 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             const float *w_v = tr->d_params + base + tr->lo_w_v;
             const float *w_o = tr->d_params + base + tr->lo_w_o;
             const float *log_beta = tr->d_params + base + tr->lo_log_beta_attn;
-            const double ac = tr->curve_attn[l];
-            const double alpha_f = (double)tr->alpha_host[l];
-            if (wubu_cuda_dev_gemm(tr->d_dx, w_o, ap.dy, rows, D, D, false, false,
+            float alpha_f = 0.0f;
+            cudaMemcpy(&alpha_f,
+                       tr->d_params + base + tr->lo_alpha_c_attn,
+                       sizeof(float), cudaMemcpyDeviceToHost);
+            tr->d2h_bytes += sizeof(float);
+            double ac = wubu_host_softplus_clamp_curv(tr->attn_c_min, tr->attn_c_max,
+                                                      (double)alpha_f);
+            if (wubu_cuda_dev_gemm(tr->d_dx, w_o, ap.dy, T, D, D, false, false,
                                    D, D, D, 1.0f, 0.0f) != 0) return -1;
             if (wubu_cuda_dev_gemm(tr->d_dx, ap.y,
                                    tr->d_grad + base + tr->lo_w_o,
@@ -4122,12 +4075,10 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
 
     tr->adam_step += 1u;
     const bool use_muon = (tr->opt_type == (uint32_t)WUBU_OPT_MUON);
+    const double mup_width_scale = (tr->mup_base_width > 0u && tr->D > 0u)
+                                 ? ((double)tr->mup_base_width / (double)tr->D)
+                                 : 1.0;
     if (use_muon) {
-        if (cudaMemset(tr->d_scalar + 4, 0, sizeof(double)) != cudaSuccess)
-            return -1;
-        const double mup_width_scale = (tr->mup_base_width > 0u && tr->D > 0u)
-                                     ? ((double)tr->mup_base_width / (double)tr->D)
-                                     : 1.0;
         const double step_muon_lr = tr->muon_lr * mup_width_scale;
         for (size_t l = 0; l < tr->L; l++) {
             size_t base = tr->off_layers + l * tr->layer_stride;
@@ -4160,6 +4111,7 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     const double inv_bc1 = 1.0 / (1.0 - pow(beta1, (double)tr->adam_step));
     const double inv_bc2 = 1.0 / (1.0 - pow(beta2, (double)tr->adam_step));
     const double step_lr = lr * inv_bc1;
+    const double step_lr_w = step_lr * mup_width_scale;
     const double wd_mul = (ac.weight_decay > 0.0) ? (1.0 - lr * ac.weight_decay) : 1.0;
     const int do_wd = (ac.weight_decay > 0.0) ? 1 : 0;
 
@@ -4175,7 +4127,7 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
         if (!use_muon &&
             wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_in,
                                 tr->lo_b_decay - tr->lo_w_in, clip_scale,
-                                beta1, beta2, inv_bc2, step_lr, eps,
+                                beta1, beta2, inv_bc2, step_lr_w, eps,
                                 wd_mul, do_wd) != 0) return -1;
         if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_b_decay,
                                 tr->lo_w_out - tr->lo_b_decay, clip_scale,
@@ -4184,7 +4136,7 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
         if (!use_muon &&
             wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_out,
                                 tr->lo_alpha_c - tr->lo_w_out, clip_scale,
-                                beta1, beta2, inv_bc2, step_lr, eps,
+                                beta1, beta2, inv_bc2, step_lr_w, eps,
                                 wd_mul, do_wd) != 0) return -1;
         if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_alpha_c, 1u,
                                 clip_scale, beta1, beta2, inv_bc2, step_lr,
@@ -4196,8 +4148,48 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
         if (!use_muon &&
             wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_gate,
                                 tr->lo_w_down + tr->D * tr->F - tr->lo_w_gate,
-                                clip_scale, beta1, beta2, inv_bc2, step_lr,
+                                clip_scale, beta1, beta2, inv_bc2, step_lr_w,
                                 eps, wd_mul, do_wd) != 0) return -1;
+        /* Optional attention / DeltaNet-2 parameter tail, in exact layout
+         * order (mirrors wubu_model_adamw_update). Skipping it left the
+         * feature heads frozen on device. */
+        const size_t ffn_end = tr->lo_w_down + tr->D * tr->F;
+        if (ffn_end < tr->layer_stride) {
+            size_t pos = ffn_end;
+            if (tr->attn_on && pos == tr->lo_ln_attn) {
+                if (wubu_cuda_adamw_seg(tr, active_grad, base + pos, tr->D,
+                                        clip_scale, beta1, beta2, inv_bc2,
+                                        step_lr, eps, 1.0, 0) != 0) return -1;
+                pos += tr->D;
+                const size_t attn_w_len = tr->lo_alpha_c_attn - pos;
+                if (wubu_cuda_adamw_seg(tr, active_grad, base + pos, attn_w_len,
+                                        clip_scale, beta1, beta2, inv_bc2,
+                                        step_lr_w, eps, wd_mul, do_wd) != 0)
+                    return -1;
+                pos = tr->lo_alpha_c_attn;
+                if (wubu_cuda_adamw_seg(tr, active_grad, base + pos, 1u,
+                                        clip_scale, beta1, beta2, inv_bc2,
+                                        step_lr, eps, 1.0, 0) != 0) return -1;
+                pos += 1u;
+                if (wubu_cuda_adamw_seg(tr, active_grad, base + pos, tr->H,
+                                        clip_scale, beta1, beta2, inv_bc2,
+                                        step_lr, eps, 1.0, 0) != 0) return -1;
+                pos += tr->H;
+            }
+            if (tr->delta_on && pos == tr->lo_delta_wk) {
+                const size_t delta_end = tr->lo_delta_wo + tr->D * tr->delta_DR;
+                if (wubu_cuda_adamw_seg(tr, active_grad, base + pos,
+                                        delta_end - pos, clip_scale, beta1,
+                                        beta2, inv_bc2, step_lr, eps, wd_mul,
+                                        do_wd) != 0) return -1;
+                pos = delta_end;
+            }
+            if (pos < tr->layer_stride &&
+                wubu_cuda_adamw_seg(tr, active_grad, base + pos,
+                                    tr->layer_stride - pos, clip_scale, beta1,
+                                    beta2, inv_bc2, step_lr, eps, 1.0, 0) != 0)
+                return -1;
+        }
     }
     if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_ln_f, tr->D,
                             clip_scale, beta1, beta2, inv_bc2, step_lr,
@@ -4326,6 +4318,19 @@ extern "C" int wubu_cuda_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m)
     m->step = tr->adam_step;
     m->tokens_seen = tr->base_tokens + tr->tokens;
     tr->d2h_bytes += 3ull * tr->n_params * sizeof(float);
+    return 0;
+}
+
+/* Test/diagnostic hook: copy the device gradient of the last step so a probe
+ * can compare per-segment gradients against the CPU reference before the
+ * post-update forward overwrites the next step. */
+extern "C" int wubu_cuda_trainer_copy_grad(WuBuGpuTrainer *tr, float *out, size_t n)
+{
+    if (!tr || !out) return -1;
+    if (n > tr->n_params) n = tr->n_params;
+    if (cudaMemcpy(out, tr->d_grad, n * sizeof(float),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+    tr->d2h_bytes += n * sizeof(float);
     return 0;
 }
 

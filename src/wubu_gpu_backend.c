@@ -1449,6 +1449,17 @@ int wubu_gpu_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m)
     return -2;
 }
 
+int wubu_gpu_trainer_copy_grad(WuBuGpuTrainer *tr, float *out, size_t n)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_trainer_copy_grad(tr, out, n);
+    }
+#endif
+    (void)tr; (void)out; (void)n;
+    return -2;
+}
+
 int wubu_gpu_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out)
 {
 #if defined(WUBU_USE_CUDA)
