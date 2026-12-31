@@ -462,6 +462,7 @@ typedef struct {
     uint64_t       shuffle_seed;     /* W2500-1757: data-order permutation seed */
     bool           mp2s;             /* opt-in two-sided Kronecker MP-2S(p=1/2) 2D optimizer */
     double         mp2s_crms;        /* MP-2S Moonlight RMS scale (default 0.45) */
+    const char    *ctx_schedule;     /* comma-separated ctx_len stages, e.g. "128,512,2048"; NULL = fixed */
 } WuBuTrainConfig;
 
 /* Resolve the Arm-8 async staleness budget. A zero-initialized config uses the

@@ -168,7 +168,9 @@ follow the same controlled staircase instead of training 1M from scratch.
 Each stage reports held-out BPC at the same evaluation slice so the
 context gain is not confounded by more tokens or a new corpus. The stage
 sizes are config values (`--rope-yarn-scale`, `--rope-yarn-orig-ctx`,
-`--doc-reset-byte`, chunk size) and are never baked into C.
+`--doc-reset-byte`, chunk size) and are never baked into C. The progressive
+stage schedule is `--ctx-schedule L1,L2,...` over `--steps`; `attn_window`
+stays fixed while `ctx_len` ramps.
 
 ### 1.5 Targets (from `config/usable_targets.json`)
 
@@ -188,6 +190,86 @@ sizes are config values (`--rope-yarn-scale`, `--rope-yarn-orig-ctx`,
 - `context.pager_needle_topk_1m` and `context.pager_payload_verified_1m`:
   the synthetic pager path at 1M must keep working (not a trained recall
   claim; labeled synthetic).
+
+### 1.6 First stages implemented and measured (2026-12-30)
+
+The blocking limits and the first long-range training path are now wired in
+the real `wubu_fast` binary (no GPU kernel edits):
+
+- `wubu_effective_byte_window()` applies `--max-ctx` to every mode, not just
+  patch mode; `ctx_len` validates up to `WUBU_KVFS_MAX_CTX_LIMIT`
+  (1,048,576) instead of 65,536.
+- Raising `--ctx-len` on load/resume no longer silently replaces a fixed
+  `attn_window` with the full context (it only clamps `attn_window` down if
+  it exceeds `ctx_len`).
+- `--ctx-schedule 128,256,512,1024` trains on progressively longer sequences
+  while `attn_window` stays fixed; every stage must fit the training buffer.
+- `--eval-carry` (state carried token-by-token through `wubu_step_token`)
+  now accepts `--eval-carry-tokens N`, so the carry-eval budget is no longer
+  hard-coded at 2,048.
+- The long-range path under test is the existing O(1) `--delta-mem` state
+  (Gated DeltaNet-2); paged KV remains a side harness (not wired into the
+  streaming training path yet).
+
+The staged synthetic-retrieval recipe follows the retrieval-head synthetic
+context extension study ([Understanding Synthetic Context Extension via
+Retrieval Heads](https://arxiv.org/html/2410.22316v1)).
+
+Matched pilot (CPU, 4 cores, shared load): 4L, `d_model=128`, `H=16`,
+`ff=256`, byte vocab 256, `attn_window=16`, `lr=0.003`, batch 8, seed 4242,
+320 steps = 1,228,800 tokens in both arms, synthetic key/value retrieval
+corpus (1,200 documents x 384 B, `scripts/wubu_longctx_train.py`).
+Treatment enables `--delta-mem --delta-rank 8`; control runs the identical
+schedule without it.
+
+| Arm | Params | Disk `.wubu` | Train tokens | Train tok/s | fp32 weights | O(1) state |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control (`delta_mem=0`) | 922,568 | 3.70 MB | 1,228,800 | 1,646 | 3.69 MB | 85.0 KB |
+| Treatment (`delta_mem=1`, R=8) | 1,201,224 | 4.82 MB | 1,228,800 | 2,312 | 4.80 MB | 99.0 KB |
+
+Held-out carry-eval BPC (same checkpoint, same held-out stream, only the
+number of context tokens varies):
+
+| Carry tokens | Control BPC | Treatment BPC | Delta (T-C) |
+| ---: | ---: | ---: | ---: |
+| 128 | 0.8661 | 0.8722 | +0.0061 |
+| 256 | 0.8608 | 0.8613 | +0.0005 |
+| 512 | 0.8673 | 0.8670 | -0.0003 |
+| 1,024 | 0.8594 | 0.8552 | -0.0042 |
+
+Within the trained length the treatment improves by `-0.0170` BPC from
+128 -> 1,024 tokens vs `-0.0067` for the control (`+0.0103` BPC context-gain
+advantage). This is small and single-seed, so it is **not** a win. Beyond the
+trained length the carry-eval BPC degrades sharply in both arms (treatment
+0.93 nats at 2,048 and 2.91 nats at 4,096 tokens), which is recorded as an
+extrapolation failure; RoPE scaling (`--max-ctx` / YaRN) still needs staged
+training at those lengths.
+
+4-way retrieval accuracy at `context = 128/256/512` bytes (12 held-out
+examples each, needle 64 B before the question, chance 0.25):
+
+| Arm | 128 | 256 | 512 |
+| --- | ---: | ---: | ---: |
+| Control | 3/12 | 4/12 | 2/12 |
+| Treatment | 2/12 | 4/12 | 2/12 |
+
+No arm clears chance (`p >= 0.35` everywhere); NIAH retrieval stays
+**CONFIRMED_WEAKNESS**. The residual byte-model NIAH measurement is unchanged.
+
+Memory: measured child peak RSS of the carry eval is flat over the trained
+range (treatment 14.36/14.47/14.47/14.53 MB at 128/256/512/1024 tokens;
+control 12.29/12.47/12.36/12.31 MB). The designed long-range state is
+context-independent (`O(1)`): 16,384 B for the 4-layer R=8 delta state, plus
+69,632 B of fixed-window attention slots and ~10 KB of other recurrent
+buffers. Projection to 1,048,576 tokens is therefore the resident footprint
+(~14.5 MB treatment, ~12.3 MB control) plus any KV pager pages if paged KV is
+enabled (previously measured 8.47-16.53 B/token -> 8.9-17.3 MB at 1M).
+
+Efficiency caveats: energy per token is **not measurable on this host**
+(no `/sys/class/powercap` RAPL counter); latency is measured from carry-eval
+`tok/s` (about 1.4-1.7 ms/token under shared load). Params and tokens differ
+between the two arms because the delta projections are part of the treatment
+under test; this is not a matched-parameter Pareto claim.
 
 ## 2. 256K-token output
 
@@ -444,7 +526,7 @@ measurements below; a rung does not graduate on parameter count alone.
 | `WUBU_MODEL_MAX_LOOPS` | [`include/wubu_model.h:39`](../include/wubu_model.h) | 8 | deep looped recurrence |
 | `WUBU_CKPT_MAX_BYTES` | [`include/wubu_model.h:43`](../include/wubu_model.h) | 2 GiB | a 4B fp32 checkpoint (16 GiB) |
 | `curvatures[WUBU_MODEL_MAX_LAYERS]` | [`include/wubu_model.h:517`](../include/wubu_model.h) | 16 | per-layer learned curvatures beyond 16 layers |
-| `WUBU_KVFS_MAX_CTX_LIMIT` | [`include/wubu_kvfs.h:21`](../include/wubu_kvfs.h) | 1,048,576 | contexts above 1M |
+| `WUBU_KVFS_MAX_CTX_LIMIT` | [`include/wubu_kvfs.h:21`](../include/wubu_kvfs.h) | 1,048,576 | config `ctx_len` now validates up to this limit (was 65,536) |
 | `WUBU_KVFS_MAX_GEN_LIMIT` | [`include/wubu_kvfs.h:22`](../include/wubu_kvfs.h) | 524,288 | outputs above 512K |
 | `WUBU_KVFS_PAGER_MAX_CTX` / `MAX_GEN` | [`include/wubu_kvfs_pager.h:31`](../include/wubu_kvfs_pager.h) | 1,048,576 / 524,288 | pager caps |
 | Stack logits arrays `float logits[WUBU_MODEL_MAX_VOCAB]` | [`src/wubu_main.c`](../src/wubu_main.c) lines 2546, 2711, 2833, 3800, 4907 | 320 | subword vocab would overflow fixed-size stack arrays |
@@ -467,7 +549,15 @@ records what the rewrite must cover for the ladder:
   kernels define `WUBU_TRAIN_MAX_DH 64`, `WUBU_TRAIN_ATTN_MAX_DH 64` and
   `WUBU_TRAIN_DELTA_MAX_R 64`.
 - Paged KV / retrieval hooks for 1M context and chunked prefill with state
-  carry across chunks.
+  carry across chunks. The CPU path now has `--ctx-schedule` plus a token-by-
+  token state carry (`wubu_step_token`), so the CUDA trainer needs the same
+  contract: preserve `delta_state`, `h_state`, `conv_state` and the fixed
+  `attn_window` ring across chunks, pass the absolute `pos_offset` into RoPE,
+  and size the device state by config (`n_layers * n_heads * delta_rank^2`),
+  not a baked constant. The current kernels reject `attn_window > 64` and
+  `delta_rank > 64` and still allocate the full sequence K/V for the
+  attention kernel, so neither 1M local attention nor paged KV is usable on
+  device yet. A CPU-only long-context claim must say so.
 - Mixed precision (bf16/fp16 weights + fp32 master), gradient checkpointing,
   and optimizer state that fits 8 GB VRAM with host offload for the 4B rung.
 - Checkpoints larger than 2 GiB.

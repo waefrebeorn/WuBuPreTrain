@@ -13,6 +13,7 @@
 #include "wubu_ball_ssm.h"
 #include "wubu_riemann_opt.h"
 #include "wubu_mp2s.h"
+#include "wubu_kvfs.h"
 #include "wubu_loxorel.h"
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
@@ -2396,9 +2397,9 @@ static size_t wubu_effective_byte_window(const WuBuConfig *cfg)
         if (scaled > 1.0 && scaled < 1.0e9) {
             T = (size_t)(scaled + 0.5);
         }
-        if (cfg->max_ctx > 0u && T > (size_t)cfg->max_ctx) {
-            T = (size_t)cfg->max_ctx;
-        }
+    }
+    if (cfg->max_ctx > 0u && T > (size_t)cfg->max_ctx) {
+        T = (size_t)cfg->max_ctx;
     }
     return T;
 }
@@ -9850,6 +9851,27 @@ int wubu_train(WuBuModel *m,
                                      tcfg, out_stats);
     }
 
+    /* Optional progressive context curriculum: comma-separated ctx_len stages
+     * spread evenly over the run. Every stage must fit the training buffer. */
+    uint32_t ctx_stages[32];
+    size_t n_ctx_stages = 0u;
+    if (tcfg->ctx_schedule && tcfg->ctx_schedule[0] != '\0') {
+        const char *p = tcfg->ctx_schedule;
+        while (*p && n_ctx_stages < (sizeof(ctx_stages) / sizeof(ctx_stages[0]))) {
+            char *end = NULL;
+            unsigned long v = strtoul(p, &end, 10);
+            if (end == p || v < 2u || v > (unsigned long)WUBU_KVFS_MAX_CTX_LIMIT) {
+                return -1;
+            }
+            if (train_len <= (size_t)v + 1u) return -1;
+            ctx_stages[n_ctx_stages++] = (uint32_t)v;
+            if (*end == '\0') break;
+            if (*end != ',') return -1;
+            p = end + 1;
+        }
+        if (n_ctx_stages == 0u) return -1;
+    }
+
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
         m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S) {
@@ -9913,12 +9935,13 @@ int wubu_train(WuBuModel *m,
     uint64_t run_steps = 0;
     uint64_t run_tokens = 0;
 
-    printf("[WuBu %s] Training %zu params (%uL, d=%u, H=%u x %s%u, ff=%u, ctx=%u) | Hive W=%d, B=%d (%zu tok/step)\n",
+    printf("[WuBu %s] Training %zu params (%uL, d=%u, H=%u x %s%u, ff=%u, ctx=%u win=%u) | Hive W=%d, B=%d (%zu tok/step)\n",
            m->cfg.euclidean_mode ? "EUCLID-BASELINE" : "NESTED-POINCARE",
            m->n_params, m->cfg.n_layers, m->cfg.d_model, m->cfg.n_heads,
            m->cfg.euclidean_mode ? "R^" : "B_c^",
            m->cfg.d_model / m->cfg.n_heads, m->cfg.d_ff,
            (unsigned)wubu_effective_byte_window(&m->cfg),
+           (unsigned)m->cfg.attn_window,
            workers, batch, (size_t)batch * (size_t)wubu_effective_byte_window(&m->cfg));
     fflush(stdout);
 
@@ -10080,6 +10103,18 @@ int wubu_train(WuBuModel *m,
     for (int s = 0; s < tcfg->steps; s++) {
         if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
+
+        if (n_ctx_stages > 0u) {
+            size_t stage = (size_t)(((uint64_t)s * (uint64_t)n_ctx_stages) /
+                                    (uint64_t)tcfg->steps);
+            if (stage >= n_ctx_stages) stage = n_ctx_stages - 1u;
+            if (m->cfg.ctx_len != ctx_stages[stage]) {
+                m->cfg.ctx_len = ctx_stages[stage];
+                printf("[WuBu CTX] step %d -> ctx_len=%u (stage %zu/%zu)\n",
+                       s, (unsigned)m->cfg.ctx_len, stage + 1u, n_ctx_stages);
+                fflush(stdout);
+            }
+        }
 
         HiveTrainCtx async_hctx;
         memset(&async_hctx, 0, sizeof(async_hctx));
@@ -15033,9 +15068,10 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
             snprintf(err_buf, err_cap, "vocab_size=%u must equal %u or %u", cfg->vocab_size, WUBU_MODEL_VOCAB, WUBU_MODEL_MAX_VOCAB);
         return -4;
     }
-    if (cfg->ctx_len == 0u || cfg->ctx_len > 65536u) {
+    if (cfg->ctx_len == 0u || cfg->ctx_len > WUBU_KVFS_MAX_CTX_LIMIT) {
         if (err_buf && err_cap > 0)
-            snprintf(err_buf, err_cap, "ctx_len=%u out of range [1, 65536]", cfg->ctx_len);
+            snprintf(err_buf, err_cap, "ctx_len=%u out of range [1, %u]",
+                     cfg->ctx_len, WUBU_KVFS_MAX_CTX_LIMIT);
         return -5;
     }
     if (cfg->d_ff == 0u) {
