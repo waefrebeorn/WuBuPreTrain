@@ -1572,6 +1572,40 @@ static void test_hybrid_model_save_reload(void)
     wubu_free(&loaded);
 }
 
+static void test_nested_model_checkpoint(void)
+{
+    printf("[Test 39b] nested multi-ball model params and metadata round-trip\n");
+    WuBuConfig base = hybrid_model_cfg(4u, 16u, 7u); /* 3 SSM layers */
+    WuBuModel control;
+    CHECK(wubu_init(&control, &base, 3141u) == 0, "nested control init");
+    WuBuConfig cfg = base;
+    cfg.nested_balls = 2u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 3141u) == 0, "nested model init");
+    CHECK(m.n_params == control.n_params + (size_t)cfg.n_layers * 2u * cfg.nested_balls,
+          "nested K=2 adds 2K params per SSM layer (delta=%zu)",
+          m.n_params - control.n_params);
+    uint8_t tokens[12];
+    hybrid_fill_tokens(tokens, sizeof(tokens));
+    double bn2 = 0.0;
+    double loss_a = wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, NULL, &bn2);
+    CHECK(isfinite(loss_a), "nested model loss finite=%.6f", loss_a);
+    CHECK(bn2 < 0.80, "nested model max_bn2=%.4f < 0.80", bn2);
+    const char *path = "/tmp/test_ball_ssm_nested.wubu";
+    CHECK(wubu_save(&m, path, true) == 0, "nested .wubu save");
+    WuBuModel loaded;
+    CHECK(wubu_load(&loaded, path) == 0, "nested .wubu load");
+    CHECK(loaded.cfg.nested_balls == 2u, "nested_balls round-trips");
+    CHECK(loaded.n_params == m.n_params, "nested param count round-trips");
+    double loss_b = wubu_seq_forward_backward(&loaded, tokens, sizeof(tokens) - 1u, NULL, NULL);
+    CHECK(fabs(loss_a - loss_b) < 1e-6,
+          "nested save/reload loss parity |delta|=%.3e < 1e-6", fabs(loss_a - loss_b));
+    remove(path);
+    wubu_free(&control);
+    wubu_free(&m);
+    wubu_free(&loaded);
+}
+
 static void test_hybrid_model_training_drop(void)
 {
     printf("[Test 40] hybrid Ball-SSM training reduces loss\n");
@@ -1660,6 +1694,7 @@ int main(void)
     test_long_range_recall();
     test_hybrid_model_forward_backward();
     test_hybrid_model_save_reload();
+    test_nested_model_checkpoint();
     test_hybrid_model_training_drop();
     test_hybrid_model_linear_scaling();
     printf("RESULT pass=%d fail=%d total=%d\n",
