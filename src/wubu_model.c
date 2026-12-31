@@ -2286,6 +2286,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.delta_slow_mix = 0.0f;
     c.delta_surprise_gate = 0.0f;
     c.per_head_curv = 0u;
+    c.hyp_rmsnorm = 0u;
+    c.hyp_rope = 0u;
     c.adaptive_tangent_beta = 0u;
     c.orth_inject = 0u;
     c.res_init_scale = 0u;
@@ -3592,6 +3594,114 @@ static void rmsnorm_bwd(const float *x, const float *w, const float *rrms,
         }
 #endif
     }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Curvature-aware Poincare RMSNorm and Riemannian rotary positional encoding.
+ *
+ * Poincare conformal scale.  On the ball of curvature c the metric is
+ * g_x = lambda_c(x)^2 g_E with lambda_c(x) = 2 / (1 - c||x||^2).  The constant
+ * 2 cancels in RMS normalization, so the live conformal scale is
+ *     g = 1 / (1 - s),   s = qmax * tanh(c * mean(x^2) / qmax)
+ * with qmax = wubu_ball_norm_limit(cfg), the config-derived ball radius bound.
+ * The tanh keeps s strictly inside [0, qmax) so g is bounded and
+ * differentiable; c = 0 gives g = 1 and recovers exact Euclidean RMSNorm.
+ * ------------------------------------------------------------------------- */
+static inline double hyp_norm_conformal(double c, double qmax, double m2,
+                                        double *dg_dm2, double *dg_dc)
+{
+    double q = (qmax > 0.0 && qmax < 1.0) ? qmax : 0.5;
+    double rq = c * m2 / q;
+    if (rq > 40.0) rq = 40.0;
+    if (rq < 0.0) rq = 0.0;
+    double th = tanh(rq);
+    double g = 1.0 / (1.0 - q * th);
+    double dth = 1.0 - th * th;
+    if (dg_dm2) *dg_dm2 = g * g * c * dth;
+    if (dg_dc) *dg_dc = g * g * m2 * dth;
+    return g;
+}
+
+static void hyp_rmsnorm_fwd(const float *x, const float *w, float *y,
+                            float *rrms_out, size_t T, size_t D,
+                            double c, double qmax)
+{
+    const double eps = 1e-5;
+    const double inv_D = 1.0 / (double)D;
+    for (size_t t = 0; t < T; t++) {
+        const float *xt = x + t * D;
+        float *yt = y + t * D;
+        double u2 = 0.0;
+        for (size_t j = 0; j < D; j++) {
+            double v = (double)xt[j];
+            u2 += v * v;
+        }
+        double m2 = u2 * inv_D;
+        double g = hyp_norm_conformal(c, qmax, m2, NULL, NULL);
+        double inv = 1.0 / sqrt(g * g * m2 + eps);
+        for (size_t j = 0; j < D; j++)
+            yt[j] = (float)((double)w[j] * g * (double)xt[j] * inv);
+        if (rrms_out) rrms_out[t] = (float)(g * inv);
+    }
+}
+
+static void hyp_rmsnorm_bwd(const float *x, const float *w, const float *rrms,
+                            const float *dy, float *dx, double *dw,
+                            size_t T, size_t D, double c, double qmax,
+                            double *dc_acc)
+{
+    (void)rrms;
+    const double eps = 1e-5;
+    const double inv_D = 1.0 / (double)D;
+    for (size_t t = 0; t < T; t++) {
+        const float *xt = x + t * D;
+        const float *dyt = dy + t * D;
+        float *dxt = dx + t * D;
+        double u2 = 0.0;
+        for (size_t j = 0; j < D; j++) {
+            double v = (double)xt[j];
+            u2 += v * v;
+        }
+        double m2 = u2 * inv_D;
+        double g = hyp_norm_conformal(c, qmax, m2, NULL, NULL);
+        double inv = 1.0 / sqrt(g * g * m2 + eps);
+        double sum_e = 0.0;
+        for (size_t j = 0; j < D; j++)
+            sum_e += (double)dyt[j] * (double)w[j] * (double)xt[j];
+        double q = (qmax > 0.0 && qmax < 1.0) ? qmax : 0.5;
+        double rq = c * m2 / q;
+        if (rq > 40.0) rq = 40.0;
+        if (rq < 0.0) rq = 0.0;
+        double th = tanh(rq);
+        double dth = 1.0 - th * th;
+        double dg_per_x = g * g * dth * 2.0 * c * inv_D;
+        double inv3 = inv * inv * inv;
+        double g2inv3 = g * g * inv3;
+        double g3inv3_invD = g * g2inv3 * inv_D;
+        for (size_t j = 0; j < D; j++) {
+            double xv = (double)xt[j];
+            double dgj = dg_per_x * xv;
+            double term = inv * dgj - g2inv3 * m2 * dgj - g3inv3_invD * xv;
+            dxt[j] += (float)(inv * g * (double)w[j] * (double)dyt[j] + sum_e * term);
+            dw[j] += (double)dyt[j] * g * xv * inv;
+        }
+        if (dc_acc) {
+            double g2 = g * g;
+            double dg_dc = g2 * m2 * dth;
+            double dinv_dc = -g * inv3 * m2 * dg_dc;
+            *dc_acc += sum_e * (inv * dg_dc + g * dinv_dc);
+        }
+    }
+}
+
+static void final_rmsnorm_fwd(const WuBuModel *m, const float *x, const float *w,
+                              float *y, size_t T, size_t D)
+{
+    if (m->cfg.hyp_rmsnorm != 0u)
+        hyp_rmsnorm_fwd(x, w, y, NULL, T, D, wubu_layer_curvature(m, 0u),
+                        wubu_ball_norm_limit(&m->cfg));
+    else
+        rmsnorm_fwd(x, w, y, NULL, T, D, m->cfg.fastpath);
 }
 
 static inline void accum_f32_to_f64(double *dst, const float *src, size_t n)
@@ -5270,6 +5380,186 @@ static void rope_rotate_inplace(float *u, size_t T, size_t H, size_t DH,
     }
 }
 
+/* ---------------- Curvature-aware Riemannian RoPE (per head) ---------------- *
+ * Each head is rotated by theta_j = pos * freq_j * g_h where g_h is the
+ * Poincare conformal scale at the head's own radial coordinate:
+ *     r_h = c * mean_j u_hj^2,  g_h = 1 / (1 - qmax * tanh(r_h / qmax)).
+ * The angle is therefore the Riemannian (metric-rescaled) geodesic phase of
+ * the token rather than its raw Euclidean position.  g_h depends only on the
+ * head norm, which the rotation preserves, so the transform is exactly
+ * invertible and the full VJP (including dtheta/du) is available.
+ * ------------------------------------------------------------------------- */
+static double hyp_rope_eff_freq(const WuBuRopeTable *unused, float rope_base,
+                                float ctx_scale, float yarn_scale,
+                                uint32_t yarn_orig_ctx, uint32_t fallback_ctx,
+                                uint32_t max_ctx, size_t DHead, size_t j,
+                                double *amp_out)
+{
+    (void)unused;
+    double scale = (ctx_scale > 0.0f) ? (double)ctx_scale : 1.0;
+    const double orig_ctx = (yarn_orig_ctx > 0u) ? (double)yarn_orig_ctx
+                                                 : (double)(fallback_ctx > 0u ? fallback_ctx : 128u);
+    double dyn_s = (yarn_scale > 1.0f) ? (double)yarn_scale : 1.0;
+    if (max_ctx > 0u && (double)max_ctx > orig_ctx && orig_ctx > 0.0) {
+        double needed = (double)max_ctx / orig_ctx;
+        if (needed > dyn_s) dyn_s = needed;
+    }
+    const bool use_yarn = (dyn_s > 1.0);
+    const double ys = use_yarn ? dyn_s : 1.0;
+    const double amp = use_yarn ? (0.1 * log(ys) + 1.0) : 1.0;
+    const double beta_fast = 32.0;
+    const double beta_slow = 1.0;
+    double eff_base = (double)rope_base;
+    if (use_yarn && ys > 4.0 && DHead > 2u) {
+        double ntk_exp = (double)DHead / (double)(DHead - 2u);
+        eff_base = eff_base * pow(ys * 0.5, ntk_exp * 0.25);
+    }
+    double base_freq = pow(eff_base, -2.0 * (double)j / (double)DHead);
+    double freq = base_freq / scale;
+    if (use_yarn) {
+        double wavelength = WUBU_2PI / base_freq;
+        double ratio = orig_ctx / wavelength;
+        double gamma = (ratio - beta_slow) / (beta_fast - beta_slow);
+        if (gamma < 0.0) gamma = 0.0;
+        if (gamma > 1.0) gamma = 1.0;
+        freq = ((1.0 - gamma) * (base_freq / ys) + gamma * base_freq) / scale;
+    }
+    if (amp_out) *amp_out = amp;
+    return freq;
+}
+
+static void hyp_rope_rotate_inplace(float *u, size_t T, size_t H, size_t DH,
+                                    size_t pos_offset, float rope_base,
+                                    float ctx_scale, float yarn_scale,
+                                    uint32_t yarn_orig_ctx, uint32_t fallback_ctx,
+                                    uint32_t max_ctx, double c, double qmax,
+                                    bool inverse)
+{
+    if (rope_base <= 0.0f || DH < 2u) return;
+    const size_t half = DH / 2u;
+    const double q = (qmax > 0.0 && qmax < 1.0) ? qmax : 0.5;
+    const double inv_DH = 1.0 / (double)DH;
+    for (size_t t = 0; t < T; t++) {
+        const double pos = (double)(pos_offset + t);
+        for (size_t h = 0; h < H; h++) {
+            float *uh = u + (t * H + h) * DH;
+            double hn2 = 0.0;
+            for (size_t j = 0; j < DH; j++) {
+                double v = (double)uh[j];
+                hn2 += v * v;
+            }
+            double rq = c * hn2 * inv_DH / q;
+            if (rq > 40.0) rq = 40.0;
+            if (rq < 0.0) rq = 0.0;
+            double g = 1.0 / (1.0 - q * tanh(rq));
+            for (size_t j = 0; j < half; j++) {
+                double amp = 1.0;
+                double freq = hyp_rope_eff_freq(NULL, rope_base, ctx_scale, yarn_scale,
+                                                yarn_orig_ctx, fallback_ctx, max_ctx,
+                                                DH, j, &amp);
+                double theta = pos * freq * g;
+                double cs = cos(theta) * amp;
+                double sn = sin(theta) * amp;
+                if (inverse) sn = -sn;
+                double x0 = (double)uh[2u * j], x1 = (double)uh[2u * j + 1u];
+                uh[2u * j]      = (float)(x0 * cs - x1 * sn);
+                uh[2u * j + 1u] = (float)(x0 * sn + x1 * cs);
+            }
+        }
+    }
+}
+
+/* Full VJP of hyp_rope_rotate_inplace.  u holds the forward *output*
+ * y = R(theta(x)) x (the transform is applied in place); the head norm is
+ * rotation-invariant so x = R(theta)^T y recovers the forward input. */
+static void hyp_rope_backward_inplace(const float *u, float *du, size_t T, size_t H,
+                                      size_t DH, size_t pos_offset, float rope_base,
+                                      float ctx_scale, float yarn_scale,
+                                      uint32_t yarn_orig_ctx, uint32_t fallback_ctx,
+                                      uint32_t max_ctx, double c, double qmax)
+{
+    if (rope_base <= 0.0f || DH < 2u) return;
+    const size_t half = DH / 2u;
+    const double q = (qmax > 0.0 && qmax < 1.0) ? qmax : 0.5;
+    const double inv_DH = 1.0 / (double)DH;
+    for (size_t t = 0; t < T; t++) {
+        const double pos = (double)(pos_offset + t);
+        for (size_t h = 0; h < H; h++) {
+            const float *yh = u + (t * H + h) * DH;
+            float *duh = du + (t * H + h) * DH;
+            double hn2 = 0.0;
+            for (size_t j = 0; j < DH; j++) {
+                double v = (double)yh[j];
+                hn2 += v * v;
+            }
+            double rq = c * hn2 * inv_DH / q;
+            if (rq > 40.0) rq = 40.0;
+            if (rq < 0.0) rq = 0.0;
+            double th = tanh(rq);
+            double g = 1.0 / (1.0 - q * th);
+            double dth = 1.0 - th * th;
+            double sum_cross = 0.0;
+            for (size_t j = 0; j < half; j++) {
+                double amp = 1.0;
+                double freq = hyp_rope_eff_freq(NULL, rope_base, ctx_scale, yarn_scale,
+                                                yarn_orig_ctx, fallback_ctx, max_ctx,
+                                                DH, j, &amp);
+                double y0 = (double)yh[2u * j], y1 = (double)yh[2u * j + 1u];
+                double dy0 = (double)duh[2u * j], dy1 = (double)duh[2u * j + 1u];
+                sum_cross += (-y1 * dy0 + y0 * dy1) * pos * freq;
+            }
+            double coeff = sum_cross * (g * g * dth) * 2.0 * c * inv_DH;
+            for (size_t j = 0; j < half; j++) {
+                double amp = 1.0;
+                double freq = hyp_rope_eff_freq(NULL, rope_base, ctx_scale, yarn_scale,
+                                                yarn_orig_ctx, fallback_ctx, max_ctx,
+                                                DH, j, &amp);
+                double theta = pos * freq * g;
+                double cs = cos(theta) * amp;
+                double sn = sin(theta) * amp;
+                double y0 = (double)yh[2u * j], y1 = (double)yh[2u * j + 1u];
+                double dy0 = (double)duh[2u * j], dy1 = (double)duh[2u * j + 1u];
+                double x0 = y0 * cs + y1 * sn;
+                double x1 = -y0 * sn + y1 * cs;
+                duh[2u * j]      = (float)(dy0 * cs + dy1 * sn + coeff * x0);
+                duh[2u * j + 1u] = (float)(-dy0 * sn + dy1 * cs + coeff * x1);
+            }
+        }
+    }
+}
+
+/* Live-trainer dispatch: Euclidean RoPE by default, Riemannian RoPE when
+ * cfg.hyp_rope is set.  c is the layer curvature, qmax the config ball bound. */
+static void layer_rope_fwd(const WuBuModel *m, double c, float *u,
+                           size_t T, size_t H, size_t DH, size_t pos)
+{
+    if (m->cfg.hyp_rope != 0u) {
+        hyp_rope_rotate_inplace(u, T, H, DH, pos, m->cfg.rope_base, m->cfg.ctx_scale,
+                                m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx,
+                                m->cfg.ctx_len, m->cfg.max_ctx, c,
+                                wubu_ball_norm_limit(&m->cfg), false);
+    } else {
+        rope_rotate_inplace(u, T, H, DH, pos, m->cfg.rope_base, m->cfg.ctx_scale,
+                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx,
+                            m->cfg.ctx_len, m->cfg.max_ctx, false);
+    }
+}
+
+static void layer_rope_bwd(const WuBuModel *m, double c, const float *u_saved,
+                           float *dy, size_t T, size_t H, size_t DH, size_t pos)
+{
+    if (m->cfg.hyp_rope != 0u) {
+        hyp_rope_backward_inplace(u_saved, dy, T, H, DH, pos, m->cfg.rope_base,
+                                  m->cfg.ctx_scale, m->cfg.rope_yarn_scale,
+                                  m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len,
+                                  m->cfg.max_ctx, c, wubu_ball_norm_limit(&m->cfg));
+    } else {
+        rope_rotate_inplace(dy, T, H, DH, pos, m->cfg.rope_base, m->cfg.ctx_scale,
+                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx,
+                            m->cfg.ctx_len, m->cfg.max_ctx, true);
+    }
+}
+
 /* ---------------- Forward + Analytical Backward (1 sequence) ---------------- */
 static bool wubu_layer_is_ssm(const WuBuConfig *cfg, size_t layer)
 {
@@ -6015,7 +6305,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             rmsnorm_unit_fwd(z, xl, rr, TB, D);
         }
 
-        rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, m->cfg.fastpath);
+        if (m->cfg.hyp_rmsnorm != 0u)
+            hyp_rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, c, wubu_ball_norm_limit(&m->cfg));
+        else
+            rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, m->cfg.fastpath);
         wubu_conv1d_silu_fwd_simd(xn1_l, conv_w, conv_b, cz_l, xc_l, TB, D);
         if (delta_on) {
             delta_block_forward(m, l, xc_l, TB, doc_reset_mask,
@@ -6056,8 +6349,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             if (wubu_loxorel_sequence_forward(&lcfg, lbeta, u_raw, TB, 0u, u_l) != 0)
                 memcpy(u_l, u_raw, TDb * sizeof(float));
         } else {
-            rope_rotate_inplace(u_l, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
-                                m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
+            layer_rope_fwd(m, c, u_l, TB, H, DH, 0u);
         }
         wubu_model_gemm(TB, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
         if (m->mp2s_ctx)
@@ -6318,7 +6610,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 if (owns_buf) free(buf);
                 return 0.0;
             }
-            rmsnorm_fwd(x1_l, lp + m->lo_ln_attn, xn_a, rrms_a, TB, D, m->cfg.fastpath);
+            if (m->cfg.hyp_rmsnorm != 0u)
+                hyp_rmsnorm_fwd(x1_l, lp + m->lo_ln_attn, xn_a, rrms_a, TB, D, c,
+                                wubu_ball_norm_limit(&m->cfg));
+            else
+                rmsnorm_fwd(x1_l, lp + m->lo_ln_attn, xn_a, rrms_a, TB, D, m->cfg.fastpath);
             for (size_t i = 0; i < TDb; i++) xdp[i] = (double)xn_a[i];
             double *wdkv = NULL, *wuk = NULL, *wuv = NULL, *wkr = NULL;
             double *wq = NULL, *wo = NULL, *lb = NULL;
@@ -6406,7 +6702,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             free(spb); free(sxd); free(syd);
         }
 
-        rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D, m->cfg.fastpath);
+        if (m->cfg.hyp_rmsnorm != 0u)
+            hyp_rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D, c,
+                            wubu_ball_norm_limit(&m->cfg));
+        else
+            rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D, m->cfg.fastpath);
         if (g_ffn_capture_buf && p < g_ffn_capture_layers && g_ffn_capture_dim == D) {
             size_t have = g_ffn_capture_rows[p];
             size_t cap = g_ffn_capture_cap;
@@ -6662,7 +6962,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const float *lm_dn = lm_factor ? (m->params + m->off_lm_dn) : NULL;
     const float *lm_b = m->params + m->off_lm_b;
 
-    rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D, m->cfg.fastpath);
+    if (m->cfg.hyp_rmsnorm != 0u)
+        hyp_rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D, wubu_layer_curvature(m, 0u),
+                        wubu_ball_norm_limit(&m->cfg));
+    else
+        rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D, m->cfg.fastpath);
     if (out_hidden) memcpy(out_hidden, xf, T * D * sizeof(float));
     if (geo_on) {
         const float *emb_geo = m->params + m->off_emb;
@@ -7076,7 +7380,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
     /* ---- Backward: ln_f + unnesting decoder / backbone ---- */
     memset(dx_hb, 0, TD * sizeof(float));
-    rmsnorm_bwd(h_byte, ln_f, rrmsf, dx_byte, dx_hb, grad_accum + m->off_ln_f, T, D, m->cfg.fastpath);
+    if (m->cfg.hyp_rmsnorm != 0u)
+        hyp_rmsnorm_bwd(h_byte, ln_f, rrmsf, dx_byte, dx_hb, grad_accum + m->off_ln_f,
+                        T, D, wubu_layer_curvature(m, 0u), wubu_ball_norm_limit(&m->cfg), NULL);
+    else
+        rmsnorm_bwd(h_byte, ln_f, rrmsf, dx_byte, dx_hb, grad_accum + m->off_ln_f, T, D, m->cfg.fastpath);
     if (!patch_mode) dx_bk = dx_hb;
 
     if (patch_mode && ploc_on) {
@@ -7443,7 +7751,14 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
         wubu_model_gemm(TB, D, F, df1_bk, false, w_gate, false, dt1, false, &tcfg, NULL);
         wubu_model_gemm(TB, D, F, df2_bk, false, w_up,   false, dt1, true,  &tcfg, NULL);
-        rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, m->cfg.fastpath);
+        if (m->cfg.hyp_rmsnorm != 0u) {
+            double d_c_norm = 0.0;
+            hyp_rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, c,
+                            wubu_ball_norm_limit(&m->cfg), &d_c_norm);
+            d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+        } else {
+            rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, m->cfg.fastpath);
+        }
 
         if (attn_on && attn_caches && attn_caches[sscr] &&
             m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
@@ -7487,8 +7802,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 const float *raw_x = wubu_mla_attn_cache_raw_x(attn_caches[sscr]);
                 const float *rrms  = wubu_mla_attn_cache_rrms(attn_caches[sscr]);
                 if (raw_x && rrms) {
-                    rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
-                                glp + m->lo_ln_attn, TB, D, m->cfg.fastpath);
+                    if (m->cfg.hyp_rmsnorm != 0u) {
+                        double d_c_norm = 0.0;
+                        hyp_rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
+                                        glp + m->lo_ln_attn, TB, D, c,
+                                        wubu_ball_norm_limit(&m->cfg), &d_c_norm);
+                        d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+                    } else {
+                        rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
+                                    glp + m->lo_ln_attn, TB, D, m->cfg.fastpath);
+                    }
                 } else {
                     for (size_t i = 0; i < TDb; i++) dx[i] += dt3[i];
                 }
@@ -8039,8 +8362,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                                loxo_tmp, dt2) != 0)
                 memcpy(dt2, loxo_tmp, TDb * sizeof(float));
         } else {
-            rope_rotate_inplace(dt2, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
-                                m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, true);
+            layer_rope_bwd(m, c, u_l, dt2, TB, H, DH, 0u);
         }
         wubu_model_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
@@ -8090,7 +8412,14 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         if (curv_r_off != SIZE_MAX) {
             for (size_t i = 0; i < TDb; i++) dt2[i] += xr_dr[i];
         }
-        rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, m->cfg.fastpath);
+        if (m->cfg.hyp_rmsnorm != 0u) {
+            double d_c_norm = 0.0;
+            hyp_rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, c,
+                            wubu_ball_norm_limit(&m->cfg), &d_c_norm);
+            d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+        } else {
+            rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, m->cfg.fastpath);
+        }
 
         /* Injection backward (through z -> unit RMSNorm) then prelude accumulation. */
         if (!huginn_on && s == prelude_slot) {
@@ -12191,7 +12520,10 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             rmsnorm_unit_fwd(xn, x, NULL, 1u, D);
         }
 
-        rmsnorm_fwd(x, ln1, xn, NULL, 1, D, m->cfg.fastpath);
+        if (m->cfg.hyp_rmsnorm != 0u)
+            hyp_rmsnorm_fwd(x, ln1, xn, NULL, 1, D, c, wubu_ball_norm_limit(&m->cfg));
+        else
+            rmsnorm_fwd(x, ln1, xn, NULL, 1, D, m->cfg.fastpath);
         if (curv_r_off != SIZE_MAX)
             memcpy(xn1_router_buf, xn, D * sizeof(float));
         for (size_t j = 0; j < D; j++) {
@@ -12240,8 +12572,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             if (wubu_loxorel_step_forward(&lcfg, loxo_beta, ring, cnt, H, DH, loxo_step) == 0)
                 memcpy(u, loxo_step, D * sizeof(float));
         } else {
-            rope_rotate_inplace(u, 1u, H, DH, st->pos, m->cfg.rope_base, m->cfg.ctx_scale,
-                                m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
+            layer_rope_fwd(m, c, u, 1u, H, DH, st->pos);
         }
         matvec_f32(w_decay, xc, a, D, D);
 
@@ -12433,7 +12764,11 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             size_t wpn = mla_pack_elems(m);
             double *wpk  = (double *)malloc(wpn * sizeof(double));
             if (xn_s && rr_s && xd_s && od_s && wpk) {
-                rmsnorm_fwd(x, lp + m->lo_ln_attn, xn_s, rr_s, 1, D, m->cfg.fastpath);
+                if (m->cfg.hyp_rmsnorm != 0u)
+                    hyp_rmsnorm_fwd(x, lp + m->lo_ln_attn, xn_s, rr_s, 1u, D, c,
+                                    wubu_ball_norm_limit(&m->cfg));
+                else
+                    rmsnorm_fwd(x, lp + m->lo_ln_attn, xn_s, rr_s, 1, D, m->cfg.fastpath);
                 for (size_t j = 0; j < D; j++) xd_s[j] = (double)xn_s[j];
                 double *wdkv = NULL, *wuk = NULL, *wuv = NULL, *wkr = NULL;
                 double *wq = NULL, *wo = NULL, *lb = NULL;
@@ -12677,7 +13012,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
                 hbyte[j] = (float)((double)st->patch_ctx[j] + (double)e_dec[j] + sil);
             }
         }
-        rmsnorm_fwd(hbyte, ln_f, xfb, NULL, 1, D, m->cfg.fastpath);
+        final_rmsnorm_fwd(m, hbyte, ln_f, xfb, 1u, D);
         if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
             float rank_buf[rlm];
@@ -12714,7 +13049,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             memset(st->patch_sum, 0, D * sizeof(float));
             st->patch_len = 0u;
             if (st->last_hidden) {
-                rmsnorm_fwd(st->scratch, ln_f, st->last_hidden, NULL, 1, D, m->cfg.fastpath);
+                final_rmsnorm_fwd(m, st->scratch, ln_f, st->last_hidden, 1u, D);
             }
         }
         {
@@ -12773,7 +13108,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     float *x_mid = st->scratch + 6u * D + 2u * m->cfg.d_ff;
 
     const double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
-    rmsnorm_fwd(x, ln_f, xn, NULL, 1, D, m->cfg.fastpath);
+    final_rmsnorm_fwd(m, x, ln_f, xn, 1u, D);
     if (st->last_hidden) memcpy(st->last_hidden, xn, D * sizeof(float));
     if (geo_on) {
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
@@ -12797,7 +13132,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
 
     if (K >= 2u && m->cfg.contrastive_gamma > 0.0f) {
         float mid_logits[WUBU_MODEL_MAX_VOCAB];
-        rmsnorm_fwd(x_mid, ln_f, xn, NULL, 1, D, m->cfg.fastpath);
+        final_rmsnorm_fwd(m, x_mid, ln_f, xn, 1u, D);
         if (geo_on) {
             const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
             const double g_curv = wubu_geo_curvature(m);
@@ -14250,6 +14585,10 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     if (cfg->patch_ctx_scale > 0.0f) {
         h = fnv1a_update(h, &cfg->patch_ctx_scale, sizeof(cfg->patch_ctx_scale));
     }
+    if (cfg->hyp_rmsnorm != 0u || cfg->hyp_rope != 0u) {
+        h = fnv1a_update(h, &cfg->hyp_rmsnorm, sizeof(cfg->hyp_rmsnorm));
+        h = fnv1a_update(h, &cfg->hyp_rope, sizeof(cfg->hyp_rope));
+    }
     return h;
 }
 
@@ -14414,6 +14753,8 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "min_lr_ratio",      WUBU_KV_F32, &m->cfg.min_lr_ratio,     4u, &n_kv);
     err |= bb_append_kv(&payload, "rope_base",         WUBU_KV_F32, &m->cfg.rope_base,        4u, &n_kv);
     err |= bb_append_kv(&payload, "ctx_scale",         WUBU_KV_F32, &m->cfg.ctx_scale,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "hyp_rmsnorm",        WUBU_KV_U32, &m->cfg.hyp_rmsnorm,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "hyp_rope",           WUBU_KV_U32, &m->cfg.hyp_rope,          4u, &n_kv);
     err |= bb_append_kv(&payload, "mtp_steps",         WUBU_KV_U32, &m->cfg.mtp_steps,         4u, &n_kv);
     err |= bb_append_kv(&payload, "mtp_weight",        WUBU_KV_F32, &m->cfg.mtp_weight,        4u, &n_kv);
     err |= bb_append_kv(&payload, "patch_size",        WUBU_KV_U32, &m->cfg.patch_size,        4u, &n_kv);
@@ -14820,6 +15161,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     uint64_t stored_cfg_hash     = 0ULL;
     bool     has_cfg_hash        = false;
     bool     has_ngram_buckets   = false;
+    bool     has_hyp_rmsnorm_kv  = false;
+    bool     has_hyp_rope_kv     = false;
+    uint32_t stored_hyp_rmsnorm  = 0u;
+    uint32_t stored_hyp_rope     = 0u;
     uint64_t stored_file_bytes   = 0ULL;
     bool     has_file_bytes      = false;
     uint64_t stored_sampler_rng  = 0ULL;
@@ -14983,6 +15328,18 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("per_head_curv"))         cfg.per_head_curv         = u;
             else if (!override_cfg && MATCH_KEY("adaptive_tangent_beta")) cfg.adaptive_tangent_beta = u;
             else if (!override_cfg && MATCH_KEY("orth_inject"))           cfg.orth_inject           = u;
+            else if (MATCH_KEY("hyp_rmsnorm")) {
+                if (u > 1u) return -4;
+                stored_hyp_rmsnorm = u;
+                has_hyp_rmsnorm_kv = true;
+                if (!override_cfg) cfg.hyp_rmsnorm = u;
+            }
+            else if (MATCH_KEY("hyp_rope")) {
+                if (u > 1u) return -4;
+                stored_hyp_rope = u;
+                has_hyp_rope_kv = true;
+                if (!override_cfg) cfg.hyp_rope = u;
+            }
             else if (!override_cfg && MATCH_KEY("res_init_scale"))        cfg.res_init_scale        = u;
             else if (!override_cfg && MATCH_KEY("attn_qk_norm"))          cfg.attn_qk_norm          = u;
             else if (!override_cfg && MATCH_KEY("head_gate"))             cfg.head_gate             = u;
@@ -15130,6 +15487,16 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     if (has_decl_mask && (seen_core_mask & decl_core_mask) != decl_core_mask) {
         return -5;
     }
+
+    /* A checkpoint that predates the hyperbolic norm/RoPE metadata records no
+     * such fields.  Refuse to resume it with those transforms enabled instead
+     * of silently running a different forward pass on unchanged weights. */
+    if (override_cfg) {
+        if (override_cfg->hyp_rmsnorm != 0u && !has_hyp_rmsnorm_kv) return -7;
+        if (override_cfg->hyp_rope != 0u && !has_hyp_rope_kv) return -7;
+    }
+    (void)stored_hyp_rmsnorm;
+    (void)stored_hyp_rope;
 
     const bool re_signed_tensor_edit = has_file_bytes && stored_file_bytes != (uint64_t)file_len;
     if (re_signed_tensor_edit) {
@@ -17292,6 +17659,36 @@ void wubu_rmsnorm_bwd_f32(const float *x, const float *w, const float *rrms,
                           const float *dy, float *dx, double *dw, size_t T, size_t D)
 {
     rmsnorm_bwd(x, w, rrms, dy, dx, dw, T, D, 0u);
+}
+
+void wubu_hyp_rmsnorm_fwd_f32(const float *x, const float *w, float *y,
+                              float *rrms_out, size_t T, size_t D,
+                              double c, double qmax)
+{
+    hyp_rmsnorm_fwd(x, w, y, rrms_out, T, D, c, qmax);
+}
+
+void wubu_hyp_rmsnorm_bwd_f32(const float *x, const float *w, const float *dy,
+                              float *dx, double *dw, size_t T, size_t D,
+                              double c, double qmax, double *dc_acc)
+{
+    hyp_rmsnorm_bwd(x, w, NULL, dy, dx, dw, T, D, c, qmax, dc_acc);
+}
+
+void wubu_hyp_rope_fwd_f32(float *u, size_t T, size_t H, size_t DH,
+                           size_t pos_offset, float rope_base, float ctx_scale,
+                           double c, double qmax, int inverse)
+{
+    hyp_rope_rotate_inplace(u, T, H, DH, pos_offset, rope_base, ctx_scale,
+                            1.0f, 0u, (uint32_t)DH, 0u, c, qmax, inverse != 0);
+}
+
+void wubu_hyp_rope_bwd_f32(const float *u, float *du, size_t T, size_t H, size_t DH,
+                           size_t pos_offset, float rope_base, float ctx_scale,
+                           double c, double qmax)
+{
+    hyp_rope_backward_inplace(u, du, T, H, DH, pos_offset, rope_base, ctx_scale,
+                              1.0f, 0u, (uint32_t)DH, 0u, c, qmax);
 }
 
 /* ============================================================================
