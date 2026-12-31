@@ -886,3 +886,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: Gate AL wiring audit restored — ingest provenance, omni canvas codec roundtrip, and speech duplex now run in the live wubu_fast CLI paths.
 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
+
+- 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.

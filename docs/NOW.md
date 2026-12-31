@@ -107,6 +107,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] arm7-codec-canvas-gate: survey existing canvas codec contract and propose failing C roundtrip gate before multimodal pretrain claim
 - Hermes status (issue #2, informational): [done] arm7-codec-canvas-gate: gate landed ab53dff push verified; ARM7 PASS21/0 text exact image31.55 audio46.19 video30.53 budget256/256 contract probes1; full gate green; no adoption claim
 - Hermes status (issue #2, informational): [working] scale-ladder: accept GPU-heavy split scale-ladder plus stack-winners once ckpt-compat lands; surveying scaling-law sizes 1M10M50M150M
+- Hermes status (issue #2, informational): [working] scale-ladder: survey docs SCALE_LADDER and STACK_LEADERBOARD pushed 7b77f76 gate green; ckpt-compat landed; starting stack-winners S0 control seeds42-44
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -114,17 +115,17 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 7b77f76; val BPC 1.9232; fineweb 2.2913
+- training on fd7b248; val BPC 1.9972; fineweb 2.3078
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing include/wubu_speech_duplex.h, src/wubu_main.c, src/wubu_speech_duplex.c, tests/test_speech_duplex.c)
-- Fix failing gate AL (editing README.md, docs/INGEST.md, docs/SPEECH_DUPLEX.md, docs/WAVE8B_OMNI_SYSTEMS.md, src/wubu_main.c)
-- Fix review findings: Golden-ratio nested ball curvature ladder with learned spread (editing src/wubu_main.c, src/wubu_model.c, tests/test_wubu_shell_curvature.c)
-- Fix review findings: Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path (editing Makefile, src/wubu_main.c, tests/test_nest_rot.c)
+- Fix review findings: Golden-ratio nested ball curvature ladder with learned spread (editing Makefile, README.md, docs/SHELL_CURVATURE_LADDER.md, scripts/wubu_shell_curvature_ab.py, src/wubu_gpu_kernels.cu)
+- Fix review findings: Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path
 - Fix review findings: Nested K-ball Poincare SSM with gated radii
 - Fix failing gate S (editing scripts/wubu_hyp_geom_ab.py, scripts/wubu_product_head_split_ab.py, tests/test_curv_moe.c, tests/test_gpu_resilience.py, tests/test_hebb_eval.c)
-- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting
+- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing include/wubu_continual_train.h, include/wubu_model.h, src/wubu_continual_train.c, src/wubu_model.c)
+- Turn on every WuBu design + retrain from scratch (editing include/wubu_model.h, src/wubu_model.c)
 
 ## Recent results
 - swarm_l215_audit_R_1798705355: GOAL G5 | OUTCOME win | METRIC Gate_R CLI subtests 24/27 -> 27/27 (worker-reported)
@@ -133,3 +134,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l214_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
 - swarm_l225_gap_round_1: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_gaps_ranked 0 -> 69 (worker-reported)
 - swarm_l219_port_72a5557f: GOAL G5 | OUTCOME win | METRIC nest_transition_build_errors 6 -> 0 (worker-reported)
+- swarm_l216_audit_AL_1798705181: GOAL G5 | OUTCOME win | METRIC gate_AL_failed_checks 1 -> 0 (worker-reported)
