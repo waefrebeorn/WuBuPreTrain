@@ -1,6 +1,9 @@
 # WuBu mathematical construct gap map
 
 Status: inventory and experiment queue, not a measured quality claim. Audit date: 2026-12-30.
+Deep function-level follow-up for `WuBuMath/src/{nn,train,model,jax,entropy,io}`:
+[`docs/math/NN_INVENTORY.md`](math/NN_INVENTORY.md), with ranked plans in
+[`research/math_cards_nn.json`](../research/math_cards_nn.json).
 
 Deep function-level follow-up for governance, scoring, Merkle, hive and P2P sources: [`math/CORE_INVENTORY.md`](math/CORE_INVENTORY.md), with ranked cards in [`../research/math_cards_core.json`](../research/math_cards_core.json).
 
