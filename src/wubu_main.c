@@ -3120,7 +3120,7 @@ static void print_usage(const char *prog)
            "             [--continual-payload <file|->] [--continual-response <file|->]\n"
            "             [--continual-canary <file|->] [--continual-locality-canary <file|->]\n"
            "             [--continual-reward F]\n"
-           "             [--continual-report <out.json>] [--save <out.wubu>]\n"
+           "             [--continual-report <out.json>] [--continual-ledger <chain.jsonl>] [--save <out.wubu>]\n"
            "             [--continual-scale-calibrate|--no-continual-scale-calibrate]\n"
            "             [--continual-scale-rank-high-margin F]\n"
            "             [--continual-scale-rank-low-margin F] [--continual-scale-entropy-high-margin F]\n"
@@ -5698,6 +5698,14 @@ int main(int argc, char **argv)
     bool         continual_train   = false;
     uint32_t     continual_steps   = 0u;
     const char  *continual_report  = NULL;
+    const char  *continual_ledger_path = NULL;
+    bool         continual_hebb = false;
+    const char  *continual_hebb_path = NULL;
+    double       continual_hebb_lr = -1.0;
+    double       continual_hebb_decay = -1.0;
+    double       continual_hebb_gate = -1.0;
+    double       continual_hebb_radius = -1.0;
+    long         continual_hebb_nfeat = 0;
     const char  *continual_payload_path  = NULL;
     const char  *continual_response_path = NULL;
     const char  *continual_canary_path   = NULL;
@@ -7113,6 +7121,14 @@ int main(int argc, char **argv)
             if (v > 0) continual_steps = (uint32_t)v;
         }
         else if (strcmp(argv[i], "--continual-report") == 0 && i + 1 < argc) continual_report = argv[++i];
+        else if (strcmp(argv[i], "--continual-ledger") == 0 && i + 1 < argc) continual_ledger_path = argv[++i];
+        else if (strcmp(argv[i], "--continual-hebb") == 0) continual_hebb = true;
+        else if (strcmp(argv[i], "--continual-hebb-path") == 0 && i + 1 < argc) continual_hebb_path = argv[++i];
+        else if (strcmp(argv[i], "--continual-hebb-lr") == 0 && i + 1 < argc) continual_hebb_lr = atof(argv[++i]);
+        else if (strcmp(argv[i], "--continual-hebb-decay") == 0 && i + 1 < argc) continual_hebb_decay = atof(argv[++i]);
+        else if (strcmp(argv[i], "--continual-hebb-gate") == 0 && i + 1 < argc) continual_hebb_gate = atof(argv[++i]);
+        else if (strcmp(argv[i], "--continual-hebb-radius") == 0 && i + 1 < argc) continual_hebb_radius = atof(argv[++i]);
+        else if (strcmp(argv[i], "--continual-hebb-nfeat") == 0 && i + 1 < argc) continual_hebb_nfeat = atol(argv[++i]);
         else if (strcmp(argv[i], "--continual-payload") == 0 && i + 1 < argc) continual_payload_path = argv[++i];
         else if (strcmp(argv[i], "--continual-response") == 0 && i + 1 < argc) continual_response_path = argv[++i];
         else if (strcmp(argv[i], "--continual-canary") == 0 && i + 1 < argc) continual_canary_path = argv[++i];
@@ -9127,10 +9143,25 @@ int main(int argc, char **argv)
         }
         WuBuContinualCfg ccfg;
         wubu_continual_train_default_cfg(&ccfg);
+        if (continual_hebb) {
+            ccfg.hebb_enabled = true;
+            if (continual_hebb_lr > 0.0) ccfg.hebb_cfg.lr = continual_hebb_lr;
+            if (continual_hebb_decay >= 0.0) ccfg.hebb_cfg.decay = continual_hebb_decay;
+            if (continual_hebb_gate >= 0.0) ccfg.hebb_cfg.gate = continual_hebb_gate;
+            if (continual_hebb_radius > 0.0) ccfg.hebb_cfg.ball_radius = continual_hebb_radius;
+            if (continual_hebb_nfeat > 0) ccfg.hebb_cfg.n_feat = (uint32_t)continual_hebb_nfeat;
+            if (continual_hebb_path) ccfg.hebb_path = continual_hebb_path;
+        }
         continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
         if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
         WuBuContinualSession sess;
         wubu_continual_session_init(&sess);
+        if (continual_ledger_path &&
+            wubu_continual_session_set_ledger(&sess, continual_ledger_path) != 0) {
+            fprintf(stderr, "ERROR: cannot use continual ledger %s\n",
+                    continual_ledger_path);
+            return 1;
+        }
 
         uint8_t *payload_buf = NULL;
         uint8_t *response_buf = NULL;
@@ -9844,10 +9875,28 @@ int main(int argc, char **argv)
                 }
                 WuBuContinualCfg ccfg;
                 wubu_continual_train_default_cfg(&ccfg);
+                if (continual_hebb) {
+                    ccfg.hebb_enabled = true;
+                    if (continual_hebb_lr > 0.0) ccfg.hebb_cfg.lr = continual_hebb_lr;
+                    if (continual_hebb_decay >= 0.0) ccfg.hebb_cfg.decay = continual_hebb_decay;
+                    if (continual_hebb_gate >= 0.0) ccfg.hebb_cfg.gate = continual_hebb_gate;
+                    if (continual_hebb_radius > 0.0) ccfg.hebb_cfg.ball_radius = continual_hebb_radius;
+                    if (continual_hebb_nfeat > 0) ccfg.hebb_cfg.n_feat = (uint32_t)continual_hebb_nfeat;
+                    if (continual_hebb_path) ccfg.hebb_path = continual_hebb_path;
+                }
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
                 WuBuContinualSession csess;
                 wubu_continual_session_init(&csess);
+                if (continual_ledger_path &&
+                    wubu_continual_session_set_ledger(&csess, continual_ledger_path) != 0) {
+                    fprintf(stderr, "ERROR: cannot use continual ledger %s\n",
+                            continual_ledger_path);
+                    free(canary_owned);
+                    free(locality_owned);
+                    wubu_free(&m);
+                    return 1;
+                }
                 const char *chat_payload = prompt ? prompt : "ROMEO:\n";
                 WuBuContinualInteraction inter;
                 memset(&inter, 0, sizeof(inter));
@@ -9920,9 +9969,27 @@ int main(int argc, char **argv)
                     return 1;
                 }
                 wubu_continual_train_default_cfg(&ccfg);
+                if (continual_hebb) {
+                    ccfg.hebb_enabled = true;
+                    if (continual_hebb_lr > 0.0) ccfg.hebb_cfg.lr = continual_hebb_lr;
+                    if (continual_hebb_decay >= 0.0) ccfg.hebb_cfg.decay = continual_hebb_decay;
+                    if (continual_hebb_gate >= 0.0) ccfg.hebb_cfg.gate = continual_hebb_gate;
+                    if (continual_hebb_radius > 0.0) ccfg.hebb_cfg.ball_radius = continual_hebb_radius;
+                    if (continual_hebb_nfeat > 0) ccfg.hebb_cfg.n_feat = (uint32_t)continual_hebb_nfeat;
+                    if (continual_hebb_path) ccfg.hebb_path = continual_hebb_path;
+                }
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
                 wubu_continual_session_init(&csess);
+                if (continual_ledger_path &&
+                    wubu_continual_session_set_ledger(&csess, continual_ledger_path) != 0) {
+                    fprintf(stderr, "ERROR: cannot use continual ledger %s\n",
+                            continual_ledger_path);
+                    free(canary_owned);
+                    free(locality_owned);
+                    wubu_free(&m);
+                    return 1;
+                }
             }
             if (live_adapt_decision.mode == WUBU_LIVE_ADAPT_UNGATED_OPT_IN) {
                 fprintf(stderr,

@@ -23,6 +23,7 @@
 
 #include "wubu_model.h"
 #include "wubu_physics_scale.h"
+#include "wubu_hebb_mem.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -86,6 +87,12 @@ typedef struct {
     double            max_scale_target_regression;
     size_t            scale_telemetry_bytes;
     size_t            scale_grad_bytes;
+
+    /* Optional bounded Hebbian fast-weight side memory.  Only committed
+     * verified-win interactions write to it; readout is caller-driven. */
+    bool         hebb_enabled;
+    WuBuHebbCfg  hebb_cfg;
+    const char  *hebb_path;
 } WuBuContinualCfg;
 
 typedef struct {
@@ -148,11 +155,29 @@ typedef struct {
     uint64_t rejected_secret;
     uint64_t rejected_malformed;
     uint64_t rejected_reward;
+    /* SHA-256 hash-chained provenance over every interaction result.  Created
+     * lazily; the path, when set, receives append-only JSONL rows. */
+    WuBuChainLedger *chain;
+    char             chain_path[512];
+    /* Bounded Hebbian fast-weight associative memory updated on commits. */
+    WuBuHebbMem     *hebb;
 } WuBuContinualSession;
 
 void wubu_continual_train_default_cfg(WuBuContinualCfg *cfg);
 int  wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg);
 void wubu_continual_session_init(WuBuContinualSession *session);
+/* Attach an append-only JSONL provenance path.  An existing valid chain in
+ * the file is loaded first so the chain continues across processes. */
+int  wubu_continual_session_set_ledger(WuBuContinualSession *session,
+                                       const char *path);
+/* Append any unflushed chain rows to the configured ledger path. */
+int  wubu_continual_session_flush_ledger(WuBuContinualSession *session);
+/* Free the ledger (does not flush; call flush first if persistence matters). */
+void wubu_continual_session_free(WuBuContinualSession *session);
+/* Readout of the session's bounded Hebbian fast-weight side memory. */
+int  wubu_continual_session_hebb_bias(const WuBuContinualSession *session,
+                                      const uint8_t *ctx, size_t ctx_len,
+                                      double gain, float *logits, uint32_t vocab);
 
 /* Admission gate.  Returns 1 when the interaction may touch a shadow update,
  * 0 when it must be rejected; reason and category flags describe the result. */

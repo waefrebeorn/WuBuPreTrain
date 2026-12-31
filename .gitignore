@@ -17,6 +17,8 @@ test_wubu_pretrain_cli
 test_wubu_pretrain_cli_san
 test_wizard_train
 test_wizard_train_san
+test_hebb_mem
+test_hebb_eval
 test_wizard_self_teacher
 test_wizard_self_teacher_san
 test_wizard_trace_ingest
