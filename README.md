@@ -888,3 +888,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+- 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
