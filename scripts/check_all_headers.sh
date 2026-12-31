@@ -103,6 +103,7 @@ MANIFEST = {
         "wubu_model.h",
         "wubu_mother_seed_live.h",
         "wubu_mp2s.h",
+        "wubu_multihop.h",
         "wubu_nemo_data.h",
         "wubu_nemo_guard_eval.h",
         "wubu_nemo_gym.h",

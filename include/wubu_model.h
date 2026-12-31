@@ -72,6 +72,10 @@ typedef struct WuBuConfig {
     float    attn_temp;         /* initial inverse-temperature scale */
     float    attn_tangent_beta; /* tangent lift beta_tau */
     float    attn_nest_decay;   /* nested summary ball decay rho */
+    uint32_t ball_hops;         /* causal graph message-passing hops (0 = off) */
+    uint32_t ball_hop_window;   /* positions spanned by one graph edge */
+    float    ball_hop_tau;      /* hop softmax temperature (>0) */
+    float    ball_hop_geo;      /* squared-distance weight in hop logits (>=0) */
     /* Pretraining core upgrades */
     float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
     uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */

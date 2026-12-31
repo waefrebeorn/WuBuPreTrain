@@ -5893,6 +5893,18 @@ gate_FI() {
   fi
 }
 
+gate_FJ() {
+  gate_begin FJ local
+  local log="${GATE_TMP}/fj.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_multihop >"$log" 2>&1 && ./test_ball_multihop >>"$log" 2>&1; then
+    gate_pass "Gate FJ: multi-hop causal propagation, self-dominance, on-ball closure and gradient checks passed" FJ
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FJ "Gate FJ: multi-hop graph attention regression failed" E_MULTIHOP
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]=""

@@ -448,16 +448,21 @@ typedef struct {
     int      has_window, has_c_init, has_c_min, has_c_max;
     int      has_temp, has_tbeta, has_nest_decay;
     int      has_mla_rank, has_mla_rope_dim;
+    int      has_ball_hops, has_ball_hop_window, has_ball_hop_tau, has_ball_hop_geo;
     uint32_t window;
     float    c_init, c_min, c_max, temp, tbeta, nest_decay;
     uint32_t mla_rank, mla_rope_dim;
+    uint32_t ball_hops, ball_hop_window;
+    float    ball_hop_tau, ball_hop_geo;
 } WuBuAttnOverrides;
 
 static int any_attn_override(const WuBuAttnOverrides *o)
 {
     return o->has_window || o->has_c_init || o->has_c_min || o->has_c_max ||
            o->has_temp || o->has_tbeta || o->has_nest_decay ||
-           o->has_mla_rank || o->has_mla_rope_dim;
+           o->has_mla_rank || o->has_mla_rope_dim ||
+           o->has_ball_hops || o->has_ball_hop_window ||
+           o->has_ball_hop_tau || o->has_ball_hop_geo;
 }
 
 static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
@@ -471,6 +476,10 @@ static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
     if (o->has_nest_decay) cfg->attn_nest_decay   = o->nest_decay;
     if (o->has_mla_rank)   cfg->mla_rank          = o->mla_rank;
     if (o->has_mla_rope_dim) cfg->mla_rope_dim    = o->mla_rope_dim;
+    if (o->has_ball_hops)  cfg->ball_hops         = o->ball_hops;
+    if (o->has_ball_hop_window) cfg->ball_hop_window = o->ball_hop_window;
+    if (o->has_ball_hop_tau) cfg->ball_hop_tau    = o->ball_hop_tau;
+    if (o->has_ball_hop_geo) cfg->ball_hop_geo    = o->ball_hop_geo;
     if (cfg->mla_rank > 0u && cfg->attn_window == 0u) {
         cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
     }
@@ -3095,6 +3104,7 @@ static void print_usage(const char *prog)
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
+           "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C] [--nested-balls K]\n"
@@ -5781,6 +5791,14 @@ int main(int argc, char **argv)
     int    has_attn_tbeta      = 0;
     int    has_attn_nest_decay = 0;
     uint32_t attn_window_cli     = 0u;
+    int      has_ball_hops       = 0;
+    int      has_ball_hop_window = 0;
+    int      has_ball_hop_tau    = 0;
+    int      has_ball_hop_geo    = 0;
+    uint32_t ball_hops_cli       = 0u;
+    uint32_t ball_hop_window_cli = 1u;
+    double   ball_hop_tau_cli    = 0.5;
+    double   ball_hop_geo_cli    = 1.0;
     double   attn_c_init_cli     = 0.0;
     double   attn_c_min_cli      = 0.0;
     double   attn_c_max_cli      = 0.0;
@@ -6581,6 +6599,24 @@ int main(int argc, char **argv)
             long v = atol(argv[++i]);
             attn_window_cli = (v > 0) ? (uint32_t)v : 0u;
             has_attn_window = 1;
+        }
+        else if (strcmp(argv[i], "--ball-hops") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            ball_hops_cli = (v > 0) ? (uint32_t)v : 0u;
+            has_ball_hops = 1;
+        }
+        else if (strcmp(argv[i], "--ball-hop-window") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            ball_hop_window_cli = (v > 0) ? (uint32_t)v : 1u;
+            has_ball_hop_window = 1;
+        }
+        else if (strcmp(argv[i], "--ball-hop-tau") == 0 && i + 1 < argc) {
+            ball_hop_tau_cli = atof(argv[++i]);
+            has_ball_hop_tau = 1;
+        }
+        else if (strcmp(argv[i], "--ball-hop-geo") == 0 && i + 1 < argc) {
+            ball_hop_geo_cli = atof(argv[++i]);
+            has_ball_hop_geo = 1;
         }
         else if (strcmp(argv[i], "--attn-c-init") == 0 && i + 1 < argc) {
             attn_c_init_cli = atof(argv[++i]);
@@ -8005,6 +8041,10 @@ int main(int argc, char **argv)
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
         if (euclid_mode) gpu_cfg.euclidean_mode = 1u;
         if (has_attn_window) gpu_cfg.attn_window = attn_window_cli;
+        if (has_ball_hops) gpu_cfg.ball_hops = ball_hops_cli;
+        if (has_ball_hop_window) gpu_cfg.ball_hop_window = ball_hop_window_cli;
+        if (has_ball_hop_tau) gpu_cfg.ball_hop_tau = (float)ball_hop_tau_cli;
+        if (has_ball_hop_geo) gpu_cfg.ball_hop_geo = (float)ball_hop_geo_cli;
         apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
@@ -8085,6 +8125,14 @@ int main(int argc, char **argv)
     ao.has_mla_rope_dim  = has_mla_rope_dim;
     ao.mla_rank          = mla_rank_cli;
     ao.mla_rope_dim      = mla_rope_dim_cli;
+    ao.has_ball_hops     = has_ball_hops;
+    ao.has_ball_hop_window = has_ball_hop_window;
+    ao.has_ball_hop_tau  = has_ball_hop_tau;
+    ao.has_ball_hop_geo  = has_ball_hop_geo;
+    ao.ball_hops         = ball_hops_cli;
+    ao.ball_hop_window   = ball_hop_window_cli;
+    ao.ball_hop_tau      = (float)ball_hop_tau_cli;
+    ao.ball_hop_geo      = (float)ball_hop_geo_cli;
 
     WuBuScaleConfig scale_cfg;
     wubu_scale_config_default(&scale_cfg);

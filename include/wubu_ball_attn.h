@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wubu_multihop.h"
+
 #ifndef WUBU_BALL_ATTN_MAX_HEADS
 #define WUBU_BALL_ATTN_MAX_HEADS 64u
 #endif
@@ -43,6 +45,11 @@ typedef struct {
     int      hyp_evict;        /* 0 = fixed rho; 1 = hyperbolic-distance KV eviction score (W2500-1452) */
     double   mix_scale;        /* <=0 means 1.0; >0 scales attn output (W2500-1355) */
     double  *d_mix_scale;      /* optional scalar gradient accum for mix_scale in backward */
+    uint32_t hop_hops;         /* 0 = disabled, >0 = causal windowed-graph hops */
+    uint32_t hop_edge_window;  /* positions spanned by one graph edge (>0 when hops>0) */
+    double   hop_tau;          /* hop softmax temperature (>0) */
+    double   hop_geo_scale;    /* squared-distance weight (>=0) */
+    double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
 } WuBuBallAttnCfg;
 
 /* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */
