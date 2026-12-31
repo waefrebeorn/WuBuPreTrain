@@ -1,5 +1,7 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md).
+
 > **`WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format + 123-gate strict regression harness (`STRICT_TIMELESS=1`).** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) achieves **`1.9281 BPC` (`PPL 3.81`)** on the local validation corpus, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core. These base-model numbers are a historical owner-run result; the checkpoint is not shipped in this tree and the numbers are not reproduced by the audit gates — see [`docs/FULL_DEVILS_ADVOCACY_AUDIT.md`](docs/FULL_DEVILS_ADVOCACY_AUDIT.md).
 >
 > Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_SPEC.md](WUBU_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)** · Benchmarks: **[BENCHMARKS.md](BENCHMARKS.md)**
