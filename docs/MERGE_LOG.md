@@ -162,3 +162,15 @@
 - 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
 
 - 2026-12-31: folded into main: swarm-l189-math-deep-core.
+
+- 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l187-math-deep-nn, swarm-l189-math-deep-core, carry/503f2cb1a3.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l187-math-deep-nn, carry/503f2cb1a3, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l189-math-deep-core, swarm-l177-math-geodesic-shared-decoding, swarm-l186-math-deep-math, carry/1dd174fe90.
+
+- 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l186-math-deep-math.
+
+- 2026-12-31: folded into main: swarm-l189-math-deep-core.
