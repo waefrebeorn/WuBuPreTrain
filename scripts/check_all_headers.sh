@@ -79,7 +79,7 @@ MANIFEST = {
         "wubu_codec.h",
         "wubu_continual_train.h",
         "wubu_curriculum.h",
-        "wubu_curv_moe.h",
+        "wubu_curv_router.h",
         "wubu_elastic_loop.h",
         "wubu_fastgemm.h",
         "wubu_fastpath.h",
