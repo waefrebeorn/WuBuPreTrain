@@ -113,6 +113,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
+## Gap ledger (round 1)
+- `scripts/wubu_gap_ledger.py` emits `docs/GAP_LEDGER.md` + `obj/gate/gap_ledger.json` from every source of truth; baseline 69 gaps (15 fail, 50 unmeasured, 3 pass); top-5 uncovered G7 gaps are context/attention-window targets (attn_window 16 vs 1024, BPC gain 2K->32K, monotonic 2K->1M BPC ladder, RULER multi-hop, multi-needle NIAH).
+- `research/math_cards_gaps_1.json`: 10 research cards for G7 gaps (long-context attention window + data mix, RULER multi-hop, NIAH curriculum, tool-call adapter, knowledge injection, 256K output anti-slop, multimodal mixture, atlas domain BPC). None A/B measured yet, so all remain UNMEASURED.
+
 ## Live training
 - training on da08184; val BPC 1.934; fineweb 2.3055
 - CUDA: CUDA verified on 2deb8aa0

@@ -1,0 +1,33 @@
+[
+  {
+    "round": 0,
+    "lane": "prior rounds (main history before swarm-l225-gap-round-1)",
+    "date": "2026-12-31",
+    "summary": "No earlier gap-round card evaluating a research gap was adopted: every measured training arm of the prior rounds is a loss or Pareto-neutral with overlapping CIs (numbers from docs/NOW.md Findings). The ~107 hypothesis cards in research/math_cards*.json were never scored on a matched-token A/B, so round 1 starts from this measured baseline.",
+    "wins": [],
+    "losses": [
+      "Arm1 curriculum (long multi-seed): all 5 curricula worse BPC every seed; downstream768 0.344 vs best 0.350 (CI overlap), not adopted",
+      "Arm2 learnability/replay: pooled tie; naive spaced -1.04pp, learnunif -0.52pp, learnspaced -2.08pp, frozen +2.99pp; no Pareto win",
+      "Arm3 self-teacher long multi-seed: student_mixed BPC +0.142/+0.152/+0.093 (seeds 42/43/44); downstream768 281/768 tie baseline",
+      "Arm4 distill-first long multi-seed: verifier .167 vs tokenctrl .204 (CI overlap); downstream768 45/768=5.86% vs base 32.7%; base BPC regressed",
+      "Arm5 sparse MoE upcycle: dense wubu2.4375 grok1.8793 fineweb2.3140 vs upcycle 2.5238/1.9429/2.3526, worse every domain",
+      "Arm6 continual replay: old recovery +0.0051 vs control -0.010 (delta +0.0151); downstream452/768 vs454/768 (Wilson overlap); Pareto false",
+      "Arm8 async one-step delay: +0.179 BPC worse than sync, +0.141 with error feedback",
+      "Epsilon-Loxo-Rel: -0.096 BPC on one tiny seed but about 2x latency, so no Pareto win (5a3640d)",
+      "Two-node DiLoCo sync: 5.314 BPC vs 5.276 single-node at matched tokens (7d6ec34)",
+      "Nested multi-ball Poincare SSM: paired BPC delta +0.00007 (CI [-0.00008,+0.00021]) plus latency regression, default K=1 (docs/NESTED_MULTIBALL_SSM.md)",
+      "Unlearning pilot: forget BPC +0.118, verifier .5000 vs base .5167, downstream .2539 vs .2734 (CI overlap)",
+      "World-models pilot: general 4.886 vs 4.703 BPC, downstream768 .3281 vs .3359 (CI overlap)",
+      "Universal-merge zero-shot: merged identical receiver; per-domain val tie 3.1144; Pareto win only on energy/latency/resident, accuracy tie",
+      "Arm7 codec/canvas gate: PASS21/0 text exact image31.55 audio46.19 video30.53 budget256/256 -- gate only, no adoption claim"
+    ]
+  },
+  {
+    "round": 1,
+    "lane": "swarm-l225-gap-round-1",
+    "date": "2026-12-31",
+    "summary": "Round 1 establishes the baseline ledger and emits 10 research cards (research/math_cards_gaps_1.json) against 10 open G7 gaps. No card has been A/B measured yet, so none is claimed as a win or loss.",
+    "wins": [],
+    "losses": []
+  }
+]
