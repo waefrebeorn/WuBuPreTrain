@@ -92,6 +92,7 @@ MANIFEST = {
         "wubu_hive_mesh.h",
         "wubu_huginn.h",
         "wubu_hyper_rl.h",
+        "wubu_ingest.h",
         "wubu_kernels.h",
         "wubu_kv_recall.h",
         "wubu_kvfs.h",
