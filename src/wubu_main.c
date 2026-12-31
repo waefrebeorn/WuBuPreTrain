@@ -7954,7 +7954,8 @@ int main(int argc, char **argv)
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
-                has_ff || fast_silu || has_ffn_topk || w4_product_head_split || any_wave3_override(&w3)) {
+                has_ff || fast_silu || has_ffn_topk || w4_product_head_split || any_wave3_override(&w3) ||
+                lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_depth) {
@@ -7995,6 +7996,9 @@ int main(int argc, char **argv)
                 if (has_ffn_topk) ov.ffn_topk = (uint32_t)ffn_topk;
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
+                if (lorentz_readout_flag) ov.lorentz_readout = 1u;
+                if (has_lorentz_curv)     ov.lorentz_curv     = lorentz_curv;
+                if (has_lorentz_mix_init) ov.lorentz_mix_init = lorentz_mix_init;
                 if (w4_product_head_split) ov.product_head_split = w4_product_head_split;
                 apply_wave3_overrides(&ov, &w3);
                 wubu_free(&m);
