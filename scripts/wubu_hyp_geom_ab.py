@@ -78,6 +78,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=2400)
     ap.add_argument("--pareto", action="store_true",
                     help="also run scripts/wubu_efficiency_pareto.py measure")
+    ap.add_argument("--arm", action="append", default=[],
+                    help="limit to one/more arms (default: all)")
     args = ap.parse_args()
 
     outdir = Path(args.outdir)
@@ -95,13 +97,28 @@ def main() -> int:
         ctx_len = 256
     steps = args.steps if args.steps > 0 else int(math.ceil(args.tokens / (args.batch * ctx_len)))
 
+    selected = set(args.arm) if args.arm else set(ARMS)
+    unknown = selected - set(ARMS)
+    if unknown:
+        ap.error("unknown --arm: %s" % ", ".join(sorted(unknown)))
+
     results = {"schema": "wubu.hyp_geom_ab/1", "scale": args.scale, "steps": steps,
                "batch": args.batch, "ctx_len": ctx_len,
                "tokens_per_seed": steps * args.batch * ctx_len,
                "seeds": seeds, "arms": {}}
+    out_path = Path(args.out)
+    if out_path.exists() and args.arm:
+        try:
+            prev = json.loads(out_path.read_text())
+            if prev.get("schema") == results["schema"]:
+                results["arms"] = prev.get("arms", {})
+        except Exception:
+            pass
 
     for arm, flags in ARMS.items():
-        results["arms"][arm] = {}
+        if arm not in selected:
+            continue
+        results["arms"].setdefault(arm, {})
         for seed in seeds:
             tag = f"{arm}.s{seed}"
             ckpt = outdir / f"{tag}.wubu"
