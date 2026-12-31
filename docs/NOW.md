@@ -151,3 +151,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l247_port_c9d32ec4: GOAL G5 | OUTCOME win | METRIC merge_build_exit 1 -> 0 (worker-reported)
 - swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
 - swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
+
+## needs-gpu
+
+- [ ] `multi-hop attention A/B` at commit `549bebd`: `make -j2 wubu-fast && python3 scripts/wubu_ball_hops_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=data/val_fineweb_edu.txt --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --hops 2 --out-dir checkpoints/ball_hops_ab` (2,000,896 tokens/seed; baseline arm `--ball-hops 0`, hop arm `--ball-hops 2`; writes per-domain BPC and Pareto records; no GPU/data in worktree).
