@@ -4,7 +4,7 @@ Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`
 
 Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations and counts gated by `tests/test_signal_inventory.py`, gate FG).
 
-G1–G7 Lily Pad roadmap and next-card backlog order: [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
+G1–G7 Lily Pad roadmap and next-card backlog order (validated by `scripts/wubu_roadmap_scheduler.py`): [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
 
