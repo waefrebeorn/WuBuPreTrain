@@ -4345,10 +4345,11 @@ __global__ void wubu_t_curv_moe_bwd_kernel(
         double dxv = 1.0 - ce * rx2;
         double dyv = 1.0 - ce * ry2;
         if (dxv <= 1e-15 || dyv <= 1e-15) continue;
-        double A = 1.0 + 2.0 * ce * t2 / (dxv * dyv);
+        const double t2c = ce * t2;
+        double A = 1.0 + 2.0 * t2c / (dxv * dyv);
         if (A < 1.0) A = 1.0;
         double dist = 0.0;
-        if (t2 < 1e-24) {
+        if (t2c < 1e-24) {
             for (int i = tid; i < D; i += nt) { s_dgy[i] = 0.0; s_dgx[i] = 0.0; }
         } else {
             double sh = sqrt(A * A - 1.0);
@@ -4356,8 +4357,8 @@ __global__ void wubu_t_curv_moe_bwd_kernel(
             double cy = 4.0 * sqrt(ce) / (dxv * dyv * dyv * sh);
             double cx = 4.0 * sqrt(ce) / (dxv * dxv * dyv * sh);
             for (int i = tid; i < D; i += nt) {
-                s_dgy[i] = -cy * dyv * s_dye[i] + cy * (dyv + t2) * s_pe[i];
-                s_dgx[i] = -cx * dxv * s_pe[i] + cx * (dxv + t2) * s_dye[i];
+                s_dgy[i] = -cy * dyv * s_dye[i] + cy * (dyv + t2c) * s_pe[i];
+                s_dgx[i] = -cx * dxv * s_pe[i] + cx * (dxv + t2c) * s_dye[i];
             }
             dist = acosh(A) / sqrt(ce);
         }
