@@ -181,6 +181,7 @@ MANIFEST = {
         "wubu_rl_curriculum.h",
         "wubu_rlvr.h",
         "wubu_space.h",
+        "wubu_speech_duplex.h",
         "wubu_sphere_layers.h",
         "wubu_tiling.h",
         "wubu_vision.h",
@@ -206,7 +207,7 @@ MANIFEST = {
         "DE",
         "FA",
         "FB",
-        "FC", "FD", "FF", "FG",
+        "FC", "FD", "FE", "FF", "FG",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
