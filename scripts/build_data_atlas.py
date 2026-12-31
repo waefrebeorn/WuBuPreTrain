@@ -14,22 +14,33 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import hashlib
 import json
 import os
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 sys.path.insert(0, SCRIPT_DIR)
 
 try:
-    from hf_parquet_search import license_is_permissive
+    from hf_parquet_search import license_is_permissive, read_token
 except Exception:
     def license_is_permissive(_value) -> bool:
         return False
+
+    def read_token(_path: str = "") -> tuple:
+        return "", "none"
+
+try:
+    import parquet_media as media
+except Exception:
+    media = None
 
 CATALOG_DOMAINS = [
     "web_edu", "code", "math", "synthetic_cot", "stem_books", "multilingual",
@@ -78,6 +89,27 @@ LIVE_FIELD_OVERRIDES = {
     "PleIAs/SYNTH": "query+synthetic_reasoning+synthetic_answer",
     "open-r1/OpenR1-Math-220k": "problem+solution+answer",
 }
+
+# Public permissive Parquet datasets whose inline media columns are verified
+# live (image bytes + captions, audio bytes + transcript, video bytes + label).
+# They guarantee that each multimodal atlas domain can stream real media.
+VERIFIED_MEDIA_SEEDS = [
+    {
+        "dataset": "ai-enthusiasm-community/Flickr30k", "domain": "vision_rgb",
+        "config": "default", "split": "train", "field": "caption_en",
+        "license": "cc-by-4.0", "tier": "S", "stage": "stage6_omni_align",
+    },
+    {
+        "dataset": "PolyAI/minds14", "domain": "audio_speech",
+        "config": "all", "split": "train", "field": "transcription",
+        "license": "cc-by-4.0", "tier": "S", "stage": "stage6_omni_align",
+    },
+    {
+        "dataset": "nateraw/kinetics", "domain": "video_omni",
+        "config": "default", "split": "train", "field": "",
+        "license": "cc-by-4.0", "tier": "S", "stage": "stage6_omni_align",
+    },
+]
 
 GOAL_DOMAINS = {
     "G1": ["web_edu", "code", "math", "synthetic_cot", "stem_books",
@@ -147,6 +179,142 @@ def candidate_to_atlas(entry: dict, domain: str) -> dict:
 
 def is_live_baseline(dataset_id: str) -> bool:
     return any(item["dataset"] == dataset_id for item in LIVE_BASELINE_MIX)
+
+
+def add_verified_media_seeds(by_domain: dict) -> None:
+    """Guarantee each multimodal domain carries a verified inline-media dataset."""
+    for seed in VERIFIED_MEDIA_SEEDS:
+        domain = seed["domain"]
+        existing = next(
+            (r for r in by_domain.get(domain, []) if r.get("dataset") == seed["dataset"]),
+            None)
+        if existing is not None:
+            existing["media_seed"] = True
+            continue
+        by_domain.setdefault(domain, []).append({
+            "dataset": seed["dataset"],
+            "config": seed["config"],
+            "split": seed["split"],
+            "field": seed["field"],
+            "tier": seed["tier"],
+            "license": seed["license"],
+            "rows": 0,
+            "downloads": 0,
+            "last_modified": "",
+            "stage": seed["stage"],
+            "domain": domain,
+            "modality": DOMAIN_MODALITY.get(domain, "text"),
+            "role": "train",
+            "media_seed": True,
+        })
+
+
+def _http_json(url: str, token: str, timeout: int):
+    headers = {"User-Agent": "WuBu-Data-Atlas/1.0", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", errors="replace"))
+
+
+def fetch_schema_block(dataset_id: str, config: str, split: str,
+                       token: str, timeout: int) -> dict:
+    """Fetch /info features + parquet footer schema and classify every column."""
+    if media is None:
+        return {}
+    info_url = "https://datasets-server.huggingface.co/info?" + urllib.parse.urlencode(
+        {"dataset": dataset_id})
+    features = None
+    actual_config = config
+    try:
+        info_payload = _http_json(info_url, token, timeout)
+        dataset_info = info_payload.get("dataset_info") or {}
+        if isinstance(dataset_info, dict) and dataset_info:
+            if actual_config not in dataset_info:
+                actual_config = next(iter(dataset_info.keys()))
+            config_info = dataset_info.get(actual_config) or {}
+            features = config_info.get("features")
+    except Exception:
+        features = None
+    leaf_columns = []
+    parquet_url = "https://datasets-server.huggingface.co/parquet?" + urllib.parse.urlencode(
+        {"dataset": dataset_id})
+    try:
+        parquet_payload = _http_json(parquet_url, token, timeout)
+        files = [f for f in (parquet_payload.get("parquet_files") or [])
+                 if isinstance(f, dict) and f.get("url")]
+        matching = [f for f in files if f.get("config") == actual_config
+                    and f.get("split") == split]
+        chosen = (matching or files or [None])[0]
+        if chosen:
+            footer = media.read_parquet_footer_schema(
+                str(chosen["url"]), token, timeout)
+            leaf_columns = footer.get("leaf_columns") or []
+            actual_config = str(chosen.get("config") or actual_config)
+    except Exception:
+        leaf_columns = []
+    return media.classify_parquet_features(features, leaf_columns)
+
+
+def hydrate_schema(by_domain: dict, cache_path: str, timeout: int) -> dict:
+    """Attach per-column modality + media codec to every atlas entry."""
+    cache = load_json(cache_path, {}) or {}
+    if not isinstance(cache, dict):
+        cache = {}
+    token, _source = read_token("")
+
+    tasks = []
+    seen = set()
+    for domain in ALL_DOMAINS:
+        for entry in by_domain.get(domain) or []:
+            dataset_id = str(entry.get("dataset") or "")
+            config = str(entry.get("config") or "default")
+            key = f"{dataset_id}|{config}"
+            if not dataset_id:
+                continue
+            entry["_schema_key"] = key
+            if key in cache:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            tasks.append((key, dataset_id, config, str(entry.get("split") or "train")))
+
+    if tasks:
+        workers = min(12, max(1, len(tasks)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(fetch_schema_block, dataset_id, config, split,
+                            token, timeout): key
+                for key, dataset_id, config, split in tasks
+            }
+            for future in concurrent.futures.as_completed(futures):
+                key = futures[future]
+                try:
+                    cache[key] = future.result()
+                except Exception:
+                    cache[key] = {}
+        os.makedirs(os.path.dirname(os.path.abspath(cache_path)) or ".", exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as handle:
+            json.dump(cache, handle, indent=1, sort_keys=True)
+            handle.write("\n")
+
+    for domain in ALL_DOMAINS:
+        for entry in by_domain.get(domain) or []:
+            block = cache.get(entry.pop("_schema_key", ""), {}) or {}
+            columns = block.get("columns") or []
+            entry["columns"] = columns
+            entry["modalities"] = block.get("modalities") or []
+            entry["media_columns"] = block.get("media_columns") or []
+            entry["media_codecs"] = block.get("media_codecs") or []
+            entry["pairing"] = block.get("pairing") or []
+            entry["has_media"] = bool(block.get("has_media"))
+            if domain in ("audio_speech", "vision_rgb", "video_omni"):
+                expected = DOMAIN_MODALITY.get(domain)
+                entry["media_verified"] = any(
+                    c.get("modality") == expected for c in entry["media_columns"])
+    return cache
 
 
 def build_candidates(catalog: dict, search: dict, per_domain: int) -> dict:
@@ -423,22 +591,42 @@ def write_doc(path: str, atlas: dict, data_paths: dict, cards_added: int) -> Non
         "",
         "## Domains",
         "",
-        "| domain | modality | stages | datasets | val shard bytes |",
-        "| --- | --- | --- | --- | --- |",
+        "| domain | modality | stages | datasets | media columns | val shard bytes |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for domain in ALL_DOMAINS:
         stages = atlas.get("domains", {}).get(domain) or {}
         count = sum(len(v) for stage in stages.values() for v in stage.values())
+        media_columns = sorted({
+            f"{c.get('modality')}:{c.get('name')}"
+            for stage in stages.values() for entries in stage.values()
+            for entry in entries for c in (entry.get("media_columns") or [])
+        })
         val = (atlas.get("val") or {}).get(domain) or {}
         lines.append(
             f"| {domain} | {DOMAIN_MODALITY.get(domain, 'text')} | {len(stages)} | "
-            f"{count} | {int(val.get('bytes') or 0)} |")
+            f"{count} | {', '.join(media_columns) or '-'} | {int(val.get('bytes') or 0)} |")
     lines.extend([
         "",
         "## Val shards",
         "",
         "Each domain has a real streamed held-out shard under `data/val/atlas_<domain>.txt` "
         "with provenance in the matching `.json` sidecar.",
+        "",
+        "## Multimodal columns",
+        "",
+        "Every atlas entry records a `columns` list (name, modality, role, nested, codec, "
+        "sampling_rate, physical_type, paths) classified from the datasets-server `/info` "
+        "features and the Parquet footer.  The footer is read over an HTTP Range request "
+        "(`scripts/parquet_media.py`), so image/audio/video bytes stay inline and paired "
+        "with captions, transcripts, emotion labels and timestamps in row order.",
+        "",
+        "`python3 scripts/stream_omni_parquet.py --atlas data/atlas/atlas.json "
+        "--atlas-domains audio_speech,vision_rgb,video_omni --limit 3` streams the real "
+        "media bytes as WBOF frames (MOD_IMAGE/MOD_RAW_AUDIO/MOD_VIDEO) through the "
+        "shared encoder-decoder. Video shards need `--max-row-bytes` raised above the "
+        "base64 row size. Text-only goals still use `stream_parquet.py --atlas`, which "
+        "skips media-only entries.",
         "",
         "## Adaptive mixing (opt-in)",
         "",
@@ -486,6 +674,9 @@ def main() -> int:
     parser.add_argument("--per-domain", type=int, default=8)
     parser.add_argument("--cards", default="research/math_cards_data.json")
     parser.add_argument("--doc", default="docs/DATA_ATLAS.md")
+    parser.add_argument("--schema-cache", default="research/hf_parquet_schema_cache.json")
+    parser.add_argument("--schema-timeout", type=int, default=12)
+    parser.add_argument("--skip-schema", action="store_true")
     parser.add_argument("--skip-val", action="store_true")
     args = parser.parse_args()
 
@@ -493,6 +684,9 @@ def main() -> int:
     search = load_json(args.search, {}) or {}
     targets_cfg = load_json(args.usable_targets, {}) or {}
     by_domain = build_candidates(catalog, search, args.per_domain)
+    add_verified_media_seeds(by_domain)
+    if not args.skip_schema:
+        hydrate_schema(by_domain, args.schema_cache, args.schema_timeout)
 
     atlas = {
         "schema": "wubu.data_atlas/1",

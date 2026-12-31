@@ -5,25 +5,31 @@
 
 ## Domains
 
-| domain | modality | stages | datasets | val shard bytes |
-| --- | --- | --- | --- | --- |
-| web_edu | text | 1 | 10 | 8192 |
-| code | code | 2 | 12 | 8192 |
-| math | math | 1 | 8 | 8192 |
-| synthetic_cot | reasoning_cot | 2 | 10 | 8192 |
-| stem_books | text | 1 | 8 | 8192 |
-| multilingual | text | 2 | 9 | 8192 |
-| agent_tool | agent_tool | 2 | 11 | 8192 |
-| sft_rlvr | text | 2 | 8 | 8192 |
-| audio_speech | audio | 1 | 8 | 8192 |
-| vision_rgb | image | 2 | 10 | 8192 |
-| video_omni | video | 2 | 13 | 8192 |
-| long_context | text | 2 | 11 | 8192 |
-| knowledge_qa | knowledge | 3 | 8 | 8192 |
+| domain | modality | stages | datasets | media columns | val shard bytes |
+| --- | --- | --- | --- | --- | --- |
+| web_edu | text | 1 | 10 | - | 8192 |
+| code | code | 2 | 12 | image:thumbnail, video:clips | 8192 |
+| math | math | 1 | 8 | - | 8192 |
+| synthetic_cot | reasoning_cot | 2 | 10 | - | 8192 |
+| stem_books | text | 1 | 8 | - | 8192 |
+| multilingual | text | 2 | 9 | audio:audio | 8192 |
+| agent_tool | agent_tool | 2 | 11 | - | 8192 |
+| sft_rlvr | text | 2 | 8 | - | 8192 |
+| audio_speech | audio | 1 | 9 | audio:audio, audio:user_audio | 8192 |
+| vision_rgb | image | 2 | 11 | image:image, image:images, image:thumbnail | 8192 |
+| video_omni | video | 2 | 14 | image:thumbnail, video:video | 8192 |
+| long_context | text | 2 | 11 | - | 8192 |
+| knowledge_qa | knowledge | 3 | 8 | image:image | 8192 |
 
 ## Val shards
 
 Each domain has a real streamed held-out shard under `data/val/atlas_<domain>.txt` with provenance in the matching `.json` sidecar.
+
+## Multimodal columns
+
+Every atlas entry records a `columns` list (name, modality, role, nested, codec, sampling_rate, physical_type, paths) classified from the datasets-server `/info` features and the Parquet footer.  The footer is read over an HTTP Range request (`scripts/parquet_media.py`), so image/audio/video bytes stay inline and paired with captions, transcripts, emotion labels and timestamps in row order.
+
+`python3 scripts/stream_omni_parquet.py --atlas data/atlas/atlas.json --atlas-domains audio_speech,vision_rgb,video_omni --limit 3` streams the real media bytes as WBOF frames (MOD_IMAGE/MOD_RAW_AUDIO/MOD_VIDEO) through the shared encoder-decoder. Video shards need `--max-row-bytes` raised above the base64 row size. Text-only goals still use `stream_parquet.py --atlas`, which skips media-only entries.
 
 ## Adaptive mixing (opt-in)
 
