@@ -138,3 +138,5 @@
 - 2026-12-30: folded into main: swarm-l166-audit-N-1798657219.
 
 - 2026-12-30: folded into main: swarm-l164-usable-context.
+
+- 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
