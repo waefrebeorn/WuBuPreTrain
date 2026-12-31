@@ -867,3 +867,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l205-data-atlas-fix, swarm-l183-math-curvature-moe.
 
 - 2026-12-31: folded into main: swarm-l208-ckpt-compat-fix.
+- 2026-12-31: re-derived `docs/math/TESTS_INVENTORY.md` live citations to verified symbols and added `tests/test_math_tests_inventory.py`; uncited rows marked (unverified).
