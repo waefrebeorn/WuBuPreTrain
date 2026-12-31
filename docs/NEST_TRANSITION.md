@@ -100,6 +100,13 @@ latency/token 0.1574 ms -> 0.1799 ms. The rotation adds work for no BPC gain,
 so the arm is dominated and the default stays `0` (Poincare recurrence is the
 baseline).
 
+## Build fix (fold into main)
+
+nvcc rejects two `extern __shared__` arrays with the same name but different
+types in one translation unit. The CUDA nest transition kernels now declare the
+double-precision scratch arrays as `dsmem` instead of `smem`, so the merge with
+main's `float smem[]` kernels compiles; launch shared-memory sizes are unchanged.
+
 ## Related verification
 
 - `make -j2 wubu-fast`

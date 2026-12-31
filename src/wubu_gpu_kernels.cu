@@ -1084,9 +1084,9 @@ static __device__ void wubu_t_nest_quat_rot(const float *raw, const float *x,
 __global__ void wubu_t_nest_fwd_kernel(const float *x, float *y, const float *raw,
                                        size_t rows, size_t D, int identity)
 {
-    extern __shared__ double smem[];
-    double *state = smem;
-    double *sred = smem + 3 * (D ? D : 1);
+    extern __shared__ double dsmem[];
+    double *state = dsmem;
+    double *sred = dsmem + 3 * (D ? D : 1);
     const size_t r = blockIdx.x;
     if (r >= rows) return;
     const float *xp = x + r * D;
@@ -1122,11 +1122,11 @@ __global__ void wubu_t_nest_bwd_kernel(const float *x, float *dy,
                                        const float *raw, float *grad_raw,
                                        size_t rows, size_t D, int identity)
 {
-    extern __shared__ double smem[];
-    double *state = smem;
-    double *grad = smem + D;
-    double *tmp = smem + 2 * D;
-    double *sred = smem + 3 * (D ? D : 1);
+    extern __shared__ double dsmem[];
+    double *state = dsmem;
+    double *grad = dsmem + D;
+    double *tmp = dsmem + 2 * D;
+    double *sred = dsmem + 3 * (D ? D : 1);
     const size_t r = blockIdx.x;
     if (r >= rows) return;
     const float *xp = x + r * D;
