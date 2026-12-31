@@ -21,30 +21,18 @@ python3 scripts/wubu_usable_scorecard.py --bin ./wubu_fast \
 
 ## 0. Current measured snapshot
 
-Run on 2026-12-30 against a short smoke checkpoint that reproduces the live
-architecture (`d_model=128`, `4` layers, byte vocab `256`, `ctx_len=128`,
-`attn_window=16`; the smoke checkpoint has 922,536 params before the live
-checkpoint's extra memory weights; the live daemon checkpoint is ~1.2M).
-Values below come from the real `wubu_fast` path; see
-`scripts/wubu_usable_scorecard.py` for how each is produced.
+The scorecard records the checkpoint path and provenance. When no real
+checkpoint is supplied, its short smoke checkpoint is only a pipeline fixture:
+checkpoint-config, eval-scorecard and stream targets derived from it stay
+`UNMEASURED`. Smoke-chosen values such as `ctx_len=128` or `attn_window=16`
+are never reported as the live model's capability. Compile-time limits
+(`WUBU_KVFS_PAGER_MAX_GEN`, `WUBU_MODEL_MAX_LAYERS`, `WUBU_MODEL_MAX_VOCAB`
+and `WUBU_CKPT_MAX_BYTES`) are read directly from the headers.
 
-| Metric | Current | Target | Status |
-| --- | ---: | ---: | --- |
-| Native context window | 128 tokens | 1,048,576 | **FAIL** |
-| Attention window | 16 tokens | 1,024 | **FAIL** |
-| Streaming generation capacity | 524,288 tokens | 262,144 | PASS (capacity only) |
-| Streaming throughput (this CPU host, two runs under swarm load) | 104.5–942.9 tok/s | >= 200 on the 5050 | load-dependent; see note |
-| Streaming ring bounded | 1 | 1 | PASS |
-| KVFS pager top-k needle recall @1M (synthetic) | 1.000 | >= 0.99 | PASS (synthetic) |
-| KVFS pager payload verified @1M (synthetic) | 1 | 1 | PASS (synthetic) |
-| Checkpoint parameters | 922,536 | 600,000,000 | **FAIL** |
-| Resident fp32 weights | 3.69 MB | <= 8 GiB | PASS |
-| `WUBU_MODEL_MAX_LAYERS` | 16 | >= 36 | **FAIL** |
-| `WUBU_MODEL_MAX_VOCAB` | 320 | >= 32,768 | **FAIL** |
-| `WUBU_CKPT_MAX_BYTES` | 2 GiB | >= 16 GiB | **FAIL** |
-| 1M NIAH / RULER / BPC context gain | not run | see §1 | UNMEASURED |
-| 256K coherence / repetition / consistency | not run | see §2 | UNMEASURED |
-| Agentic / knowledge / modality targets | not run | see §3–§5 | UNMEASURED |
+Run `make eval-usable-scorecard` against a real checkpoint for current
+measured values. Until then the 1M context, 256K output, throughput, agentic,
+knowledge and modality targets remain `UNMEASURED` rather than inferred from
+a smoke run or a side benchmark.
 
 `D10` (sycophancy), `D11` (procedural overfitting) and `D12`
 (meta-linguistic) and NIAH remain **CONFIRMED_WEAKNESS** until a real trained
@@ -412,22 +400,28 @@ and seed via `scripts/wubu_efficiency_pareto.py`
 
 `scripts/wubu_usable_scorecard.py`:
 
-1. reads `config/usable_targets.json`;
+1. reads and validates `config/usable_targets.json`;
 2. resolves a checkpoint (`--checkpoint` -> newest `checkpoints/*.wubu` ->
-   a 4-step smoke checkpoint reproducing the live architecture);
+   a 4-step smoke checkpoint used only as a pipeline fixture);
 3. reads checkpoint metadata (`ctx_len`, `attn_window`, `vocab_size`,
-   `n_layers`, `d_model`, ...);
+   `n_layers`, `d_model`, ...) only when the checkpoint is a real model,
+   never from the smoke fixture;
 4. runs `wubu_fast --eval --scorecard-json`, `wubu_fast --stream-gen` and
-   `wubu_fast --kvfs-bench`;
+   `wubu_fast --kvfs-bench` at the exact token, needle, top-k and device
+   contracts declared by each target; a mismatched probe is `UNMEASURED`;
 5. parses compile-time limits from the headers;
 6. merges collected measurement artifacts (`--measurements FILE`, default
    `obj/gate/usable_measurements.json`) for the trained-model targets;
-7. prints per-target current value, target and `PASS` / `FAIL` /
-   `UNMEASURED` and writes the JSON report.
+7. applies the exact one-sided binomial test for targets with `chance` and
+   `significance` (including NIAH), and prints per-target current value,
+   target and `PASS` / `FAIL` / `UNMEASURED` plus the JSON report.
 
 Never mark an unmeasured target as passing: missing artifacts, missing JSON
-fields, and n below `min_n` all stay `UNMEASURED`. `--check` exits 1 unless
-every required target is measured and passes.
+fields, n below `min_n`, missing stream-device provenance, failed
+significance, or mismatched probe parameters all stay `UNMEASURED` or `FAIL`.
+Malformed target specs (unsupported measurement types, incomplete artifact
+paths, missing files/symbols) are rejected with exit code 2 before probing.
+`--check` exits 1 unless every required target is measured and passes.
 
 Artifact schema for the real trained-model runs (keys consumed by the
 `artifact` measurements in the config):
