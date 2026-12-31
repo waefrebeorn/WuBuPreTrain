@@ -94,6 +94,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] hive-quality: same hive node rerun reports per-domain BPC
 - Hermes status (issue #2, informational): [working] nest-bench-stage4: after hive node serial; rerunning nest bench per-domain BPC vs control
 - Hermes status (issue #2, informational): [working] hermes-8218218916-fix: after serial benches; rerunning full gate verification
+- Hermes status (issue #2, informational): [done] hive-gpu-throughput: hive node rerun green: CUDA 400 steps 819200 tokens 121154.22 tok/s 6.76s loss0.834483 val BPC1.2039 device_bytes100304704; published improved true
+- Hermes status (issue #2, informational): [done] hive-quality: published peers/hermes wubu.wubu sha d03fc793 step50400 tokens103219200 union BPC2.4129 domains grokbot_val_fineweb_edu3.1481 grokbot_wubu_val3.3077 hermes_wubu_val2.356 local_wubu_val1.7192
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -101,16 +103,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.9176; fineweb 2.3051
+- training on 79f925d; val BPC 1.9044; fineweb 2.2817
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Nested K-ball Poincare SSM with gated radii (editing src/wubu_main.c)
+- Nested K-ball Poincare SSM with gated radii
 - Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing README.md, docs/HEBBIAN_FAST_WEIGHTS.md, include/wubu_continual_train.h, include/wubu_hebb_mem.h, include/wubu_model.h)
 - Mixture-of-curvature experts with token routing
-- HF Parquet data atlas: search, organize, and route training data by goal
-- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold
-- Universal streaming ingest: any format, any modality, into one manifold
+- HF Parquet data atlas: search, organize, and route training data by goal (editing scripts/stream_omni_parquet.py)
+- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing Makefile, scripts/check_all_headers.sh)
+- Universal streaming ingest: any format, any modality, into one manifold (editing scripts/hf_omni_catalog.py, scripts/stream_omni_parquet.py)
 - Fold swarm-l194-math-nest-transition-core into main (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
 
 ## Recent results

@@ -841,3 +841,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l196-math-manifold-fd-metric-selfcheck, swarm-l180-math-lorentz-readout-branch, swarm-l197-math-deep-signal-fix, swarm-l192-math-nested-ball-curvature-ladder.
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l200-data-atlas.
