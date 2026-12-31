@@ -44,7 +44,38 @@ the matched-token A/B below ran on CPU at `--scale tiny` per the host caveat.
 
 ## Matched-token A/B
 
-PLACEHOLDER_RESULTS
+Protocol (matching the other geometry lanes on this CPU-only box):
+`python3 scripts/wubu_nested_ball_ab.py --seeds 42,43,44 --scale tiny
+--steps 977 --batch 64 --workers 2 --nested-balls 2 --ssm-layers 0,2`
+= 4,001,792 tokens per arm per seed (>= 2,000,000 required), same
+seed/steps/batch/corpus for both arms. Parameters: control 141,782 vs nested
+141,790 (+8 = `2*K` per SSM layer x 2 layers, 0.006% inside the 0.05% matched
+budget). Held-out overall BPC uses `wubu_val`; per-domain uses `wubu_val.txt`
+and `val_fineweb_edu.txt`.
+
+| seed | arm | params | val BPC | wubu BPC | fineweb BPC | resident bytes | latency/token ms | energy/token |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 42 | control | 141782 | 2.4286 | 2.4378 | 3.1283 | 21839872 | 0.2801 | 0.00214132 |
+| 42 | nested  | 141790 | 2.4287 | 2.4379 | 3.1284 | 21835776 | 0.1595 | 0.00212770 |
+| 43 | control | 141782 | 2.4301 | 2.4396 | 3.1411 | 21749760 | 0.1525 | 0.00212572 |
+| 43 | nested  | 141790 | 2.4302 | 2.4396 | 3.1413 | 21700608 | 0.2784 | 0.00212857 |
+| 44 | control | 141782 | 2.4306 | 2.4403 | 3.1411 | 21995520 | 0.1515 | 0.00211604 |
+| 44 | nested  | 141790 | 2.4306 | 2.4403 | 3.1413 | 21737472 | 0.1544 | 0.00215738 |
+
+Paired BPC deltas (nested minus control; negative is better):
+seed 42 `+0.0001`, seed 43 `+0.0001`, seed 44 `0.0000` overall
+(mean `+0.000067`, 95% CI `[-0.000077, +0.000210]`).
+Per domain: wubu `+0.0001, 0.0000, 0.0000`; fineweb `+0.0001, +0.0002, +0.0002`.
+
+Win threshold (mean paired <= -0.010, 95% CI upper < 0, no domain worse than
++0.010, max_bn2 < 0.95, no Pareto regression in params / resident bytes /
+latency / energy): **FAILED** on accuracy (delta is slightly positive, not
+<= -0.010) and on latency (seed 43 control 0.1525 -> nested 0.2784 ms, +82%).
+`max_bn2 = 0.5992` (< 0.95) and resident bytes / energy are at parity.
+Verdict: **not adopted**; `nested_balls` stays default `1`.
+
+Raw harness records: `/tmp/wubu_nested_ball_ab/summary.json` (not committed).
+
 
 ## Caveats
 

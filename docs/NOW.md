@@ -16,6 +16,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - G5 Trustworthy, wired system: Every module is wired into the live path with a failing numeric gate; docs match reality.
 
 ## Findings
+- Nested multi-ball Poincare SSM (`--nested-balls K`): tiny matched-token A/B (4.0M tok/seed, seeds 42-44) paired BPC delta +0.00007 (95% CI [-0.00008, +0.00021]) with a latency regression; not adopted, default K=1 (docs/NESTED_MULTIBALL_SSM.md).
 - Arm1 curriculum and Arm3 self-teacher: negative.
 - Arm4 distill-first: the earlier win came from unmatched budgets. At matched tokens and compute, controls scored higher on verifier accuracy with overlapping CIs. Do not cite Arm4 as a win.
 - Async one-step delay was 0.1007 BPC worse (23dd4be).
