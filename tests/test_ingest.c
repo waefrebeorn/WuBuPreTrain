@@ -426,6 +426,181 @@ static void test_record_copy(void)
     wubu_ingest_record_free(&dst);
 }
 
+static void put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void test_frame_header_bounds(void)
+{
+    printf("[9] WIBF frame string bounds reject crafted lengths\n");
+    uint8_t buf[WUBU_INGEST_FRAME_HDR_BYTES + 512];
+    FILE *fp = tmpfile();
+    CHECK(fp != NULL, "tmpfile for crafted frame");
+    if (!fp) return;
+    for (int field = 0; field < 3; field++) {
+        memset(buf, 'A', sizeof(buf));
+        put_u32_le(buf + 0, WUBU_INGEST_FRAME_MAGIC);
+        put_u32_le(buf + 4, WUBU_INGEST_FRAME_VER);
+        put_u32_le(buf + 8, (uint32_t)WUBU_INGEST_MOD_TEXT);
+        put_u32_le(buf + 12, 1u);
+        put_u32_le(buf + 16, 0u);
+        put_u32_le(buf + 20, 0u);
+        put_u32_le(buf + 24, 0u);
+        put_u32_le(buf + 28, 0u);
+        buf[40] = 0;
+        buf[41] = 0;
+        buf[42] = 0;
+        buf[40 + field] = 255;
+        rewind(fp);
+        if (fwrite(buf, 1, sizeof(buf), fp) != sizeof(buf)) {
+            CHECK(0, "crafted frame fwrite");
+            break;
+        }
+        rewind(fp);
+        WuBuIngestRecord out;
+        memset(&out, 0, sizeof(out));
+        int rc = wubu_ingest_frame_read(fp, &out);
+        CHECK(rc == -1, "oversize header field %d rejected (rc=%d)", field, rc);
+        if (rc == 1) wubu_ingest_record_free(&out);
+    }
+    fclose(fp);
+
+    WuBuIngestRecord rec = make_record(WUBU_INGEST_MOD_TEXT,
+        "bounded-string-test", "mit");
+    memset(rec.source_id, 'S', sizeof(rec.source_id));
+    rec.source_id[sizeof(rec.source_id) - 1u] = '\0';
+    memset(rec.license, 'L', sizeof(rec.license));
+    rec.license[sizeof(rec.license) - 1u] = '\0';
+    memset(rec.lang, 'g', sizeof(rec.lang));
+    rec.lang[sizeof(rec.lang) - 1u] = '\0';
+    fp = tmpfile();
+    CHECK(fp != NULL, "tmpfile for max strings");
+    if (fp) {
+        CHECK(wubu_ingest_frame_write(fp, &rec) == 0, "max strings frame write");
+        rewind(fp);
+        WuBuIngestRecord out;
+        memset(&out, 0, sizeof(out));
+        CHECK(wubu_ingest_frame_read(fp, &out) == 1, "max strings frame read");
+        CHECK(strlen(out.source_id) == sizeof(out.source_id) - 1u,
+              "source_id capped to buffer");
+        CHECK(strlen(out.license) == sizeof(out.license) - 1u,
+              "license capped to buffer");
+        CHECK(strlen(out.lang) == sizeof(out.lang) - 1u,
+              "lang capped to buffer");
+        wubu_ingest_record_free(&out);
+        fclose(fp);
+    }
+    wubu_ingest_record_free(&rec);
+}
+
+static void test_frame_provenance_flag(void)
+{
+    printf("[10] WIBF provenance presence round-trips\n");
+    WuBuIngestRecord rec = make_record(WUBU_INGEST_MOD_TEXT,
+        "provenance-presence", "mit");
+    rec.has_provenance = false;
+    memset(rec.provenance, 0, sizeof(rec.provenance));
+    FILE *fp = tmpfile();
+    CHECK(fp != NULL, "tmpfile provenance");
+    if (!fp) {
+        wubu_ingest_record_free(&rec);
+        return;
+    }
+    CHECK(wubu_ingest_frame_write(fp, &rec) == 0, "no-provenance write");
+    rewind(fp);
+    WuBuIngestRecord out;
+    memset(&out, 0, sizeof(out));
+    CHECK(wubu_ingest_frame_read(fp, &out) == 1, "no-provenance read");
+    CHECK(out.has_provenance == false,
+          "record without provenance reads back without it");
+    wubu_ingest_record_free(&out);
+    fclose(fp);
+
+    rec.has_provenance = true;
+    wubu_ingest_sha256(rec.payload, rec.payload_len, rec.provenance);
+    fp = tmpfile();
+    CHECK(fp != NULL, "tmpfile provenance true");
+    if (fp) {
+        CHECK(wubu_ingest_frame_write(fp, &rec) == 0, "provenance write");
+        rewind(fp);
+        memset(&out, 0, sizeof(out));
+        CHECK(wubu_ingest_frame_read(fp, &out) == 1, "provenance read");
+        CHECK(out.has_provenance == true, "provenance presence preserved");
+        CHECK(memcmp(out.provenance, rec.provenance, 32) == 0,
+              "provenance digest preserved");
+        wubu_ingest_record_free(&out);
+        fclose(fp);
+    }
+    wubu_ingest_record_free(&rec);
+}
+
+static void test_checkpoint_resume(void)
+{
+    printf("[11] resumable adapter ingestion uses checkpoints\n");
+    char data_path[] = "/tmp/wubu_ingest_resume_data_XXXXXX";
+    char ckpt_path[] = "/tmp/wubu_ingest_resume_ckpt_XXXXXX";
+    int fd = mkstemp(data_path);
+    CHECK(fd >= 0, "mkstemp resume data");
+    if (fd < 0) return;
+    close(fd);
+    fd = mkstemp(ckpt_path);
+    CHECK(fd >= 0, "mkstemp resume checkpoint");
+    if (fd < 0) {
+        remove(data_path);
+        return;
+    }
+    close(fd);
+    remove(ckpt_path);
+
+    write_tmp(data_path, "line one\nline two\nline three\n");
+    WuBuIngestConfig cfg;
+    wubu_ingest_config_init(&cfg);
+    snprintf(cfg.checkpoint_path, sizeof(cfg.checkpoint_path), "%s", ckpt_path);
+    WuBuIngestSource *src = wubu_ingest_source_text_open(data_path, &cfg);
+    CHECK(src != NULL, "first resume open");
+    WuBuIngestRecord rec;
+    CHECK(wubu_ingest_source_next(src, &rec) == 1, "first record before resume");
+    CHECK(strcmp((const char *)rec.payload, "line one") == 0,
+          "first record payload");
+    CHECK(rec.seq == 0, "first record seq 0");
+    wubu_ingest_record_free(&rec);
+    wubu_ingest_source_close(src);
+    CHECK(access(ckpt_path, F_OK) == 0, "checkpoint file written on close");
+
+    src = wubu_ingest_source_text_open(data_path, &cfg);
+    CHECK(src != NULL, "resumed open");
+    int count = 0;
+    while (wubu_ingest_source_next(src, &rec) == 1) {
+        if (count == 0) {
+            CHECK(strcmp((const char *)rec.payload, "line two") == 0,
+                  "resume starts at line two (%s)", (const char *)rec.payload);
+            CHECK(rec.seq == 1, "resumed seq is 1 (%llu)",
+                  (unsigned long long)rec.seq);
+        } else if (count == 1) {
+            CHECK(strcmp((const char *)rec.payload, "line three") == 0,
+                  "resume continues with line three");
+            CHECK(rec.seq == 2, "resumed seq is 2 (%llu)",
+                  (unsigned long long)rec.seq);
+        }
+        count++;
+        wubu_ingest_record_free(&rec);
+    }
+    CHECK(count == 2, "resume yields exactly the 2 remaining records (%d)", count);
+    wubu_ingest_source_close(src);
+
+    src = wubu_ingest_source_text_open(data_path, &cfg);
+    CHECK(src != NULL, "EOF reopen");
+    CHECK(wubu_ingest_source_next(src, &rec) == 0,
+          "fully drained source resumes at EOF without duplicates");
+    wubu_ingest_source_close(src);
+    remove(data_path);
+    remove(ckpt_path);
+}
+
 int main(void)
 {
     test_sha256_vectors();
@@ -436,6 +611,9 @@ int main(void)
     test_adapters();
     test_frames_and_stats();
     test_record_copy();
+    test_frame_header_bounds();
+    test_frame_provenance_flag();
+    test_checkpoint_resume();
     printf("test_ingest: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

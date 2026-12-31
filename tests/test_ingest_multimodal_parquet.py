@@ -11,9 +11,11 @@ Run: python3 tests/test_ingest_multimodal_parquet.py
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -105,6 +107,73 @@ class SchemaClassificationTest(unittest.TestCase):
         self.assertTrue(frames[0][2]["flags"] & omni.FLAG_ROW_START)
         self.assertTrue(frames[-1][2]["flags"] & omni.FLAG_ROW_END)
         self.assertIn(b"emotion: happy", frames[-1][1])
+
+
+class IngestReviewFixTest(unittest.TestCase):
+    def test_media_resolver_scopes_auth_to_hf_hosts(self):
+        calls = []
+
+        def fake_fetch(url, headers=None, timeout=0.0, max_retries=1):
+            calls.append((url, dict(headers or {})))
+            return b"not-media", {}, 0.0
+
+        cfg = _cfg()
+        resolver = omni.MediaResolver(cfg, max_bytes=64, fetch_bytes=fake_fetch)
+        with tempfile.NamedTemporaryFile("w", delete=False) as handle:
+            handle.write("hf_secret_token")
+            token_path = handle.name
+        old_token_path = os.environ.get("HF_TOKEN_PATH")
+        os.environ["HF_TOKEN_PATH"] = token_path
+        try:
+            self.assertIsNotNone(resolver("https://evil.example/a.png"))
+            self.assertIsNotNone(resolver("http://huggingface.co/a.png"))
+            self.assertIsNotNone(resolver("https://huggingface.co/a.png"))
+            self.assertIsNotNone(
+                resolver("https://datasets-server.huggingface.co/a.png"))
+        finally:
+            if old_token_path is None:
+                os.environ.pop("HF_TOKEN_PATH", None)
+            else:
+                os.environ["HF_TOKEN_PATH"] = old_token_path
+            os.unlink(token_path)
+        self.assertEqual(len(calls), 4)
+        for url, headers in calls[:2]:
+            self.assertNotIn("Authorization", headers, url)
+        for url, headers in calls[2:]:
+            self.assertEqual(headers.get("Authorization"),
+                             "Bearer hf_secret_token", url)
+
+    def test_parquet_logical_type_union_is_parsed(self):
+        footer = schema.make_file_meta_data([
+            schema.make_schema_element("schema", num_children=1),
+            schema.make_schema_element("ts", physical=7, logical=8,
+                                       repetition=0),
+        ], num_rows=1)
+        parsed = schema.parse_parquet_footer(footer)
+        self.assertIn(10, parsed["schema"][1])
+        self.assertIn(8, parsed["schema"][1][10])
+        cols = schema.parquet_footer_columns(footer)["columns"]
+        self.assertIn("TIMESTAMP", cols[0]["logical_types"])
+
+    def test_decoded_media_frame_retains_sniffed_codec(self):
+        cfg = _cfg()
+        png = base64_png()
+        row = {"image": {"bytes": base64.b64encode(png).decode("ascii")}}
+        columns = [{"name": "image", "modality": "image", "role": "image",
+                    "codec": "auto"}]
+        frames, code = omni.decode_omni_row({"row": row}, cfg, columns)
+        self.assertEqual(code, catalog.ERR_OK)
+        self.assertEqual(frames[0][0], omni.MOD_IMAGE)
+        self.assertEqual(frames[0][2].get("codec"), "png")
+
+        wav = b"RIFF\x00\x00\x00\x00WAVEfmt " + b"\x00" * 32
+        row = {"audio": {"bytes": base64.b64encode(wav).decode("ascii")}}
+        columns = [{"name": "audio", "modality": "audio", "role": "audio",
+                    "codec": "auto"}]
+        frames, code = omni.decode_omni_row({"row": row}, cfg, columns)
+        self.assertEqual(code, catalog.ERR_OK)
+        self.assertEqual(frames[0][0], omni.MOD_RAW_AUDIO)
+        self.assertEqual(frames[0][2].get("codec"), "wav")
 
 
 def base64_png() -> bytes:

@@ -501,7 +501,7 @@ class _CompactReader:
                 field_id = last_id + delta
             last_id = field_id
             if field_id in (1, 2, 3, 5, 6, 10):
-                out[field_id] = self._read_value(ctype)
+                out[field_id] = self._read_value(ctype, collect_hint=field_id)
             elif field_id == 4:
                 out[4] = self._read_value(ctype).decode("utf-8", "replace")
             else:
@@ -1075,12 +1075,9 @@ def make_schema_element(name: str, physical: int | None = None,
         chunk, last = _encode_compact_field(6, _CT_I32, _zigzag_varint(converted), last)
         body += chunk
     if logical is not None:
-        chunk, last = _encode_compact_field(10, _CT_STRUCT,
-                                            _encode_compact_field(1, _CT_STRUCT, b"\x00", 0)[0],
-                                            last)
+        inner = bytes([(logical << 4) | _CT_STRUCT]) + b"\x00\x00"
+        chunk, last = _encode_compact_field(10, _CT_STRUCT, inner, last)
         body += chunk
-        # logical field id inside union is what identifies the type
-        body = body[:len(body) - 3] + bytes([(logical << 4) | _CT_STRUCT]) + b"\x00"
     body.append(_CT_STOP)
     return bytes(body)
 

@@ -869,3 +869,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l208-ckpt-compat-fix.
 
 - 2026-12-31: folded into main: swarm-l197-math-deep-signal-fix.
+- 2026-12-31: hardened streaming ingest — WIBF string bounds and provenance flag, resumable adapter checkpoints, retained codec metadata, Parquet logical types, and HF-host-scoped media auth ([docs/INGEST.md](docs/INGEST.md)).
