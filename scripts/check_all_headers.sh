@@ -82,6 +82,7 @@ MANIFEST = {
         "wubu_curv_moe.h",
         "wubu_curv_router.h",
         "wubu_elastic_loop.h",
+        "wubu_euclidparam.h",
         "wubu_fastgemm.h",
         "wubu_fastpath.h",
         "wubu_flex_infer.h",

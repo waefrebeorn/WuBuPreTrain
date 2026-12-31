@@ -1,0 +1,70 @@
+# EuclidParam: unconstrained Euclidean parameterisation of ball-resident rows
+
+Source: `docs/MATH_GAP_MAP.md` (WuBuMath `test_wubu_euclidparam.c` contract).
+Status: implemented, wired, default ON, CPU + CUDA; matched-token GPU A/B pending
+(see `docs/NOW.md` `## needs-gpu`).
+
+## Contract
+
+`include/wubu_euclidparam.h`, `src/wubu_euclidparam.c`
+
+With curvature `c > 0` (ball radius `R = 1/sqrt(c)`):
+
+```
+p = R * tanh(sqrt(c) * |z| / 2) * z / |z|         z -> ball point
+z = (2/sqrt(c)) * atanh(sqrt(c) * |p|) * p / |p|   inverse
+```
+
+- arbitrary `|z|` (including 1000 and 1e12) maps to a finite point strictly
+  inside the ball (`|p| < R`, margin 1e-12);
+- `J(z) = a I + b z ẑ^T` with `a = g(r)/r`, `b = g'(r) - g(r)/r`
+  (`J(0) = 0.5 I`), exposed as `wubu_ep_to_ball_jvp` / `wubu_ep_to_ball_vjp`;
+- `wubu_ep_distance` is the Poincare geodesic distance between the two ball
+  images; `wubu_ep_sgd_step` descends that distance on the raw `z`;
+- float32 row helpers (`wubu_ep_row_fwd`, `wubu_ep_row_bwd`,
+  `wubu_ep_row_vjp_f64`) are what the live model uses.
+
+## Live wiring
+
+Config (`include/wubu_model.h`), all default ON per the owner all-designs order:
+
+- `euclidparam_embed`  – map `tok_emb` rows `z -> ball` at read time;
+- `euclidparam_readout` – map `lm_w` rows `z -> ball` at read time;
+- `euclidparam_radius` – ball radius `R` (default 1.0, curvature `c = 1/R^2`).
+
+CLI: `--euclidparam-embed`, `--no-euclidparam-embed`, `--euclidparam-readout`,
+`--no-euclidparam-readout`, `--euclidparam-radius R`.
+
+The checkpoint tensor names/layout are unchanged: `tok_emb` and `lm_w` keep
+holding the raw unconstrained `z`; the map is recomputed at read time, so no
+shadow table and no extra parameters. Three scalar KVs
+(`euclidparam_embed`, `euclidparam_readout`, `euclidparam_radius`) are stored
+for reproducibility; checkpoints without them keep the default (on).
+
+Gradients flow through the row VJP back into the normal double gradient
+accumulator, so AdamW/Muon run on the unconstrained `z`:
+- CPU forward/backward in `src/wubu_model.c` (`wubu_ep_lm_head_fwd/bwd`,
+  `wubu_emb_row_view`, `wubu_emb_grad_accum`);
+- the epoch-end MuonIO row-RMS clip (`wubu_muon_io_scale`) is skipped for the
+  mapped rows (bounded by construction); the process-wide clip-event counter
+  `wubu_model_io_clip_event_count()` stays 0 for mapped rows;
+- CUDA: `wubu_t_ep_map_rows_kernel` / `wubu_t_ep_vjp_rows_kernel` in
+  `src/wubu_gpu_kernels.cu`, wired into `wubu_cuda_trainer_forward/backward`
+  (device scratch views `d_ep_emb`, `d_ep_lm`; VJP in place on `d_grad`).
+
+## Tests (deterministic, CPU)
+
+`tests/test_wubu_euclidparam.c` (build: `make test_wubu_euclidparam`):
+round trip (norm 0..10), huge `|z|` (1e3..1e12) finite and strictly on-ball,
+JVP/VJP symmetry and finite-difference check at `|z| = 0, 1, 10, 100, 1000`,
+`J(0)=0.5 I`, SGD geodesic descent, float32 row helpers vs double.
+
+## A/B (pending GPU)
+
+Win threshold: mean paired per-domain BPC delta <= -0.010 with 95% CI upper < 0,
+no domain worse than +0.010, no parameter-count or resident-byte increase, zero
+clip events. Seeds 42/43/44, >= 2,000,000 tokens/seed, `data/wubu_train.txt`,
+held-out `data/wubu_val.txt` plus a fixed FineWeb slice, measured with
+`scripts/wubu_efficiency_pareto.py`. Exact command is in `docs/NOW.md` under
+`## needs-gpu`. Until then this is a reparameterisation with unmeasured BPC
+effect; the design stays enabled by the owner all-designs order.

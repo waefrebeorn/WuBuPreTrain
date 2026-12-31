@@ -5613,6 +5613,9 @@ int main(int argc, char **argv)
     uint32_t lorentz_readout_flag = 0u;
     float    lorentz_curv = 0.0f, lorentz_mix_init = 0.0f;
     bool     has_lorentz_curv = false, has_lorentz_mix_init = false;
+    int      euclidparam_embed_flag = -1, euclidparam_readout_flag = -1;
+    float    euclidparam_radius = 1.0f;
+    bool     has_euclidparam_radius = false;
     double muon_soft_alpha    = 0.0;
     bool   muon_aspect_scale  = false;
     double muon_io_clip       = 0.0;
@@ -7088,6 +7091,18 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--mobius-proj") == 0)             w4_mobius_proj = 1u;
         else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
         else if (strcmp(argv[i], "--lorentz-readout") == 0)         lorentz_readout_flag = 1u;
+        else if (strcmp(argv[i], "--euclidparam-embed") == 0)       euclidparam_embed_flag = 1;
+        else if (strcmp(argv[i], "--no-euclidparam-embed") == 0)    euclidparam_embed_flag = 0;
+        else if (strcmp(argv[i], "--euclidparam-readout") == 0)     euclidparam_readout_flag = 1;
+        else if (strcmp(argv[i], "--no-euclidparam-readout") == 0)  euclidparam_readout_flag = 0;
+        else if (strcmp(argv[i], "--euclidparam-radius") == 0 && i + 1 < argc) {
+            euclidparam_radius = (float)atof(argv[++i]);
+            if (!(euclidparam_radius > 0.0f) || !isfinite(euclidparam_radius)) {
+                fprintf(stderr, "ERROR: --euclidparam-radius must be finite and > 0\n");
+                return 2;
+            }
+            has_euclidparam_radius = true;
+        }
         else if (strcmp(argv[i], "--lorentz-curv") == 0 && i + 1 < argc)      { lorentz_curv = (float)atof(argv[++i]); has_lorentz_curv = true; }
         else if (strcmp(argv[i], "--lorentz-mix-init") == 0 && i + 1 < argc)  { lorentz_mix_init = (float)atof(argv[++i]); has_lorentz_mix_init = true; }
         else if (strcmp(argv[i], "--product-head-split") == 0 && i + 1 < argc) w4_product_head_split = (uint32_t)atoi(argv[++i]);
@@ -8345,7 +8360,9 @@ int main(int argc, char **argv)
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
                 has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u ||
                 w4_product_head_split || any_wave3_override(&w3) ||
-                lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init) {
+                lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init ||
+                euclidparam_embed_flag >= 0 || euclidparam_readout_flag >= 0 ||
+                has_euclidparam_radius) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_depth) {
@@ -8395,6 +8412,9 @@ int main(int argc, char **argv)
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
                 if (lorentz_readout_flag) ov.lorentz_readout = 1u;
+                if (euclidparam_embed_flag >= 0)   ov.euclidparam_embed   = euclidparam_embed_flag ? 1u : 0u;
+                if (euclidparam_readout_flag >= 0) ov.euclidparam_readout = euclidparam_readout_flag ? 1u : 0u;
+                if (has_euclidparam_radius)        ov.euclidparam_radius  = euclidparam_radius;
                 if (has_lorentz_curv)     ov.lorentz_curv     = lorentz_curv;
                 if (has_lorentz_mix_init) ov.lorentz_mix_init = lorentz_mix_init;
                 if (w4_product_head_split) ov.product_head_split = w4_product_head_split;
@@ -8486,6 +8506,9 @@ int main(int argc, char **argv)
             if (w4_mobius_proj)          cfg.mobius_proj          = 1u;
             if (w4_einstein_readout)     cfg.einstein_readout     = 1u;
             if (lorentz_readout_flag)    cfg.lorentz_readout    = 1u;
+            if (euclidparam_embed_flag >= 0)   cfg.euclidparam_embed   = euclidparam_embed_flag ? 1u : 0u;
+            if (euclidparam_readout_flag >= 0) cfg.euclidparam_readout = euclidparam_readout_flag ? 1u : 0u;
+            if (has_euclidparam_radius)        cfg.euclidparam_radius  = euclidparam_radius;
             if (has_lorentz_curv)        cfg.lorentz_curv       = lorentz_curv;
             if (has_lorentz_mix_init)    cfg.lorentz_mix_init   = lorentz_mix_init;
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
