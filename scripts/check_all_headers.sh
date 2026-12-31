@@ -206,6 +206,7 @@ MANIFEST = {
         "DE",
         "FA",
         "FB",
+        "FE",
         "FC", "FD", "FF", "FG",
     ],
     "safety_gates": [
