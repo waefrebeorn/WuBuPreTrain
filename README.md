@@ -919,3 +919,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l250-north-star-fix.
 
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l232-audit-F1-1798704269, swarm-l246-port-9f97be8c, swarm-l252-all-designs-runtime-compose.
+
+- 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
