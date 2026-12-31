@@ -90,6 +90,20 @@ evaluating a routed checkpoint (`--eval ckpt --curv-router K`), matching how
 - parameter-count identity (`wubu_curv_router_param_count(D) == 3D+8`,
   `pad_rows(D) <= 4`).
 
+Regression gate `FI` in `scripts/wubu_regression_eval.sh` builds and runs this
+test, and is registered in the `scripts/check_all_headers.sh` manifest.
+
+### CUDA backward rooting fix
+
+The first CUDA pass dropped the router's gradient with respect to the
+RMS-normalised router input `xn1` (`d_xr_dr` was computed but never read), and
+launched the forward kernel with `x` and `out` aliasing the same buffer under
+`__restrict__`. Both are fixed: the forward kernel now reads the saved
+pre-router residual (`d_xr_in`) and writes `x_out`, and the backward adds
+`d_xr_dr` into `d_dxn1` before the RMSNorm-1 backward, mirroring the CPU path
+(`src/wubu_model.c:8917`). The CUDA path still could not be compiled on this
+host (no `nvcc`), so this fix is reviewed but uncompiled.
+
 ## Measured numbers
 
 See the A/B section below (filled from the run logs).
