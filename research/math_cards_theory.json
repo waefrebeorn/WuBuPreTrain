@@ -1,0 +1,74 @@
+[
+  {
+    "id": "nest-transition-core",
+    "goal": "G1",
+    "title": "Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path",
+    "task": "Reimplement the owner's wubu-nesting-gift/c11 wubu_nest.c transition (learned rotation R_i in T_o(H^{n_i}) via a Cayley/Householder SO(d) parameterization for general d and two unit quaternions for d=4, followed by a non-rotational map T-tilde_i that can change dimension) as C11 with forward and backward passes, and add a CUDA kernel mirroring wubu_t_* kernels for the GPU trainer. Wire it into the live per-slot hidden transition in src/wubu_model.c behind a new config field and CLI flag default off, with config/checkpoint KV round-trip, norm guard max_bn2 < 0.95, and a matched-parameter control that replaces R_i with identity. Keep the existing Poincare recurrence as the baseline. Run a matched-token GPU A/B on held-out data/wubu_val.txt and a fixed FineWeb slice, seeds 42/43/44, at least 2,000,000 unique training tokens per seed from the same initialization, and report per-domain BPC, params, resident/disk bytes, energy/token and latency/token through scripts/wubu_efficiency_pareto.py. Win threshold: mean paired held-out BPC delta (arm minus baseline) <= -0.010 with 95% CI upper bound < 0, no domain worse than +0.010 BPC, finite max_bn2 < 0.95, and no Pareto regression at matched tokens, params and seeds."
+  },
+  {
+    "id": "nest-boundary-relative",
+    "goal": "G1",
+    "title": "Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k}",
+    "task": "Add per-level learnable boundary points parameterized as origin tangent vectors {v_b^{param}} in T_o(H^{n_i}) (small K, e.g. 2-4), map them to the ball with the curvature-aware exp map, and carry them through the same R_i and T-tilde_i as the main vector so that relative vectors d_{i+1,j,k} = v_{i+1} - v''_b are computed in the target tangent space (Eq. 2 of WuBu_Nesting.md). Aggregation of relative vectors (mean and max, learned gate) feeds the next level as in Proc_i. Implement forward/backward in C11 and CUDA, serialize boundary parameters and aggregation weights in checkpoint KV, default the flag off, and include a same-parameter control with boundary count K=0. Run the matched-token GPU A/B (seeds 42/43/44, >=2,000,000 tokens/seed, held-out data/wubu_val.txt plus fixed FineWeb slice) against the nest-transition-core arm at identical parameter count, using scripts/wubu_efficiency_pareto.py and per-domain BPC. Win threshold: <= -0.008 mean paired BPC vs the matched K=0 control, 95% CI upper bound < 0, no domain worse than +0.008 BPC, max_bn2 < 0.95, and a Pareto win."
+  },
+  {
+    "id": "nest-descriptor-spread",
+    "goal": "G1",
+    "title": "Learnable level descriptor ld_i and spread parameter sigma_i as next-level context",
+    "task": "Implement one learnable level descriptor vector ld_i per level plus one positive spread scalar sigma_i (softplus-parameterized), following WuBu_Nesting.md sections 3.2.7-3.2.8 and the descriptor rotation/mapping path ld_{i+1} = T-tilde_i(R_i(ld_i)). Feed the transformed descriptor and the source-level spread into the next level's processing module as additive/concatenated context with a learned projection, and pass sigma_i as an input to the existing tangent lift in the slot transition. Both flags default off, config and checkpoint round-trip exact, backward wired in C11 and CUDA. Compare against a matched-parameter control that supplies a zero descriptor and constant sigma. Run GPU seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and fixed FineWeb slice with the full scripts/wubu_efficiency_pareto.py ledger. Win threshold: <= -0.006 mean paired BPC, 95% CI upper bound < 0, no domain worse than +0.008 BPC, max_bn2 < 0.95, and parameter-normalized Pareto non-regression."
+  },
+  {
+    "id": "nest-tangent-flow",
+    "goal": "G1",
+    "title": "Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level",
+    "task": "Add a per-level low-rank tangent flow field F_i in T_o(H^{n_i}) as v_flowed = v + MLP_i(v) (optionally shared across heads to control cost), applied inside the level processing before the inter-level transition, per WuBu_Nesting.md section 3.2.9. Use a bottleneck rank to keep params/FLOPs matched by construction, implement forward/backward in C11 and CUDA, expose a config flag and CLI option default off, serialize in KV, and provide an identity-flow matched control. Run matched-token GPU A/B seeds 42/43/44 with >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and a fixed FineWeb slice, plus the scripts/wubu_efficiency_pareto.py ledger for params, resident/disk bytes, energy/token and latency/token. Win threshold: <= -0.008 mean paired BPC, 95% CI upper bound < 0, no domain worse than +0.008 BPC, max_bn2 < 0.95, and a matched-parameter Pareto win."
+  },
+  {
+    "id": "nest-scale-aware-maps",
+    "goal": "G1",
+    "title": "Learnable per-level scale s_i in the scale-aware exp/log maps",
+    "task": "Implement the paper's equation 1 scale-aware exponential map exp_{o,s}^{c}(v) = tanh(s*sqrt(c)*||v||/2) * v/(sqrt(c)*||v||) and its exact inverse logarithmic map with a learned positive per-layer scale s_i (softplus parameterization, bounded range), replacing the fixed-curvature exp/log only where the flag is enabled. Provide numerically guarded forward and analytic backward for the scale parameter and vectors, wire it into the live layer/readout geometry and CUDA trainer behind a config flag default off, and reject unsupported old checkpoints cleanly. Run the matched-token GPU A/B seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain data/wubu_val.txt and fineweb slice with per-domain BPC and the full scripts/wubu_efficiency_pareto.py ledger. Win threshold: <= -0.006 mean paired BPC, 95% CI upper bound < 0, no domain worse than +0.008 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "nest-projective-cascade",
+    "goal": "G1",
+    "title": "Projective dimensionality cascade for a nested spatial stack",
+    "task": "Add an optional nested stack in which a subset of layers forms a WuBu-S-like projective cascade (dimension decreases while curvature and scale are learned per level, remaining parameters projected back to d_model so the rest of the live model is unchanged). Follow WuBu Spatio-Temporal Nesting.md section 3.2: R_i applied in the source tangent space, T-tilde_i reducing dimension, relative vectors, and scale-aware aggregation of all levels' outputs. Implement C11 and CUDA forward/backward, config/CLI flag default off, checkpoint KV, and a matched-parameter control (same total d_model width, no cascade) so capacity is matched. Train on GPU seeds 42/43/44 with >=2,000,000 tokens/seed, evaluate held-out per-domain data/wubu_val.txt and fixed FineWeb slice, and report scripts/wubu_efficiency_pareto.py metrics. Win threshold: <= -0.008 mean paired BPC, 95% CI upper bound < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, and lower or equal resident bytes at matched accuracy."
+  },
+  {
+    "id": "nest-fiber-connection",
+    "goal": "G1",
+    "title": "Discrete connection and parallel-transport consistency across nested shells",
+    "task": "Implement the discrete connection A_i = log(R_i^{-1} R_{i+1}) from WuBuMath/lean/WubuProofs/FiberBundle.lean as a differentiable shell-alignment penalty and use its transport to carry optimizer state between level rotations during training. Add a forward consistency probe that measures holonomy around the layer loop and a config-gated regularizer with coefficient default 0 so the flag-off path is bit-identical. Implement the penalty and its gradient in C11 and CUDA, serialize the coefficient and per-layer rotation state in checkpoint KV, and keep the main model path unchanged. Run matched-token GPU A/B seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and fixed FineWeb slice with scripts/wubu_efficiency_pareto.py. Win threshold: <= -0.005 mean paired BPC, 95% CI upper bound < 0, no domain worse than +0.008 BPC, max_bn2 < 0.95, and zero measurable latency regression beyond the stated budget."
+  },
+  {
+    "id": "nest-phi-logcurv-schedule",
+    "goal": "G1",
+    "title": "Golden-ratio / log-complexity curvature and scale scheduling",
+    "task": "Replace the static per-layer curvature floor ratio and initialization with a scheduled geometric progression inspired by the phi curvature progression (c_i = phi^{i-k}) and the log(g) separating-systole scaling analogy in 04-spatio-temporal-findings.md, expressed as a configurable per-layer schedule for c_i, s_i and initial descriptor scale. The schedule must be fully config/CLI driven, never hardcoded, default to the current constants when the flag is off, and preserve checkpoint load with old fields. Implement forward/backward path without new kernels (scalar schedule only), and include a matched optimizer-step control. Run matched-token GPU A/B seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and fixed FineWeb slice using scripts/wubu_efficiency_pareto.py. Win threshold: <= -0.004 mean paired BPC or equal BPC with lower curvature spread/variance, 95% CI upper bound < 0 for the BPC claim, no domain worse than +0.008 BPC, and max_bn2 < 0.95."
+  },
+  {
+    "id": "holographic-soul-echo-resume",
+    "goal": "G5",
+    "title": "Holographic soul/echo gradient accumulator for exact lossless resume",
+    "task": "Implement the exact decomposition g = q*2pi + r (q integer, r in (-pi, pi]) from HolographicOptimizer.lean for accumulated gradients/optimizer moments, storing additive soul and echo accumulators in checkpoint state so a crashed run recovers the exact total gradient/batch sum. Use a configurable boundary B (default 2*pi) so the scheme is not hardcoded, add C11 and CUDA kernels for accumulate/recompose, and add a save/resume equivalence test asserting bit-level or bounded-error equality against the non-decomposed accumulator over >=1000 steps. Wire behind a config flag default off and report on the training resume metric: total_gradient_rel_error and checkpoint_bytes. No BPC claim is made until a matched-token GPU training run (seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and Fixed FineWeb slice) confirms identical loss curve within 1e-6 relative error; the win threshold is exact resume equivalence plus no BPC regression > 0.0005 and fewer bytes or equal time per step."
+  },
+  {
+    "id": "nest-spatiotemporal-dual",
+    "goal": "G6",
+    "title": "Dual WuBu-S / WuBu-T nesting for video and audio modalities",
+    "task": "Implement a config-gated dual-nested module following WuBu Spatio-Temporal Nesting.md: a per-frame WuBu-S projective stack producing s_t and a WuBu-T nested stack over the frame sequence producing ctx_t, both with tangent rotations, relative vectors, descriptors, spread and flows, wired into the existing multimodal path as an encoder/decoder side module. Provide C11 and CUDA kernels with backward, serialization and a matched-parameter Euclidean temporal control. Evaluate on a fixed real video/audio held-out slice with a named G6 metric (per-frame latent BPC for audio tokens and top-1 next-frame latent MSE/recognition for video), reporting params, resident/disk bytes, energy/token and latency/token. Win threshold: >= 5% relative metric improvement over the matched Euclidean control with 95% CI excluding zero, no modality regression worse than 1%, and no Pareto loss on bytes or latency."
+  },
+  {
+    "id": "nest-resonant-anisotropy-gate",
+    "goal": "G1",
+    "title": "Anisotropic resonant gating of nested levels",
+    "task": "Implement an optional anisotropic, resonance-style gating pathway for level transitions: a learned per-level directional gate applied to the rotated tangent vector before the mapping, plus a regularization that rewards peaky (anisotropic) singular-value spectra of T-tilde_i's Jacobian, following the band-nesting analogy in 04-spatio-temporal-findings.md. Keep both the gate and regularizer config-gated and default off, wire the forward/backward in C11 and CUDA, provide a parameter-matched identity-gate control, and serialize all new fields. Run matched-token GPU A/B seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and fixed FineWeb slice via scripts/wubu_efficiency_pareto.py. Win threshold: <= -0.006 mean paired BPC, 95% CI upper bound < 0, no domain worse than +0.008 BPC, max_bn2 < 0.95, and no Pareto regression."
+  },
+  {
+    "id": "nest-power-tower-radial",
+    "goal": "G1",
+    "title": "Iterated-log radial positional and scale feature (power-tower allegory, bounded claim)",
+    "task": "Treat the power-tower nested radial coordinate from power_tower_geometry.md as an explicit, falsifiable feature hypothesis: add an optional per-position and per-level iterated-log radial encoding rho_k = log^k(max(1+position/context, eps)) (k configurable, bounded and differentiable) concatenated to the rotary/positional input of the nested stack, with a matched-parameter learned-embedding control. This is an allegory-derived feature, not an integrality claim and not a proof; no claim from PowerTower.lean is cited. Implement in C11 and CUDA with backward, config/CLI flag default off, checkpoint serialization, and a control that uses ordinary learned positional embeddings of the same dimension. Run matched-token GPU A/B seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and fixed FineWeb slice plus scripts/wubu_efficiency_pareto.py metrics. Win threshold: <= -0.004 mean paired BPC versus the learned-embedding control, 95% CI upper bound < 0, no domain worse than +0.008 BPC, and no Pareto loss."
+  }
+]

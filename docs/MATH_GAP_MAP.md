@@ -1,6 +1,11 @@
 # WuBu mathematical construct gap map
 
 Status: inventory and experiment queue, not a measured quality claim. Audit date: 2026-12-30.
+Deep function-level follow-up for `WuBuMath/src/{nn,train,model,jax,entropy,io}`:
+[`docs/math/NN_INVENTORY.md`](math/NN_INVENTORY.md), with ranked plans in
+[`research/math_cards_nn.json`](../research/math_cards_nn.json).
+
+Deep function-level follow-up for governance, scoring, Merkle, hive and P2P sources: [`math/CORE_INVENTORY.md`](math/CORE_INVENTORY.md), with ranked cards in [`../research/math_cards_core.json`](../research/math_cards_core.json).
 
 ## Scope and method
 
@@ -10,6 +15,19 @@ The audit covered the six source repositories at `/workspace/wubu-sources` (`WuB
 - **PARTIAL**: a live subset exists, or the construct is reachable only in a side path/merge/optimizer rather than the main hidden-state transition.
 - **PRESENT-UNWIRED**: source implementation and tests exist, but there is no caller in the live trainer or inference path.
 - **MISSING**: no equivalent implementation or live operation exists in this tree.
+
+## Deep theory pass (WuBuMath/docs/theory + Lean)
+
+The category-level map below was followed by a source-by-source audit of every file in
+`WuBuMath/docs/theory` (including `WuBu_Nesting.pdf`, `WuBuHypCD.tex`, `power_tower_*`,
+`papers/` and `math_viz/`) and all eight `WuBuMath/lean/WubuProofs` files. Equation- and
+function-level definitions, theorems, live wiring and expected effects are in
+[`docs/math/THEORY_INVENTORY.md`](math/THEORY_INVENTORY.md); the ranked, self-contained
+implementation/A-B plans are in `research/math_cards_theory.json`. Headline: the core
+WuBu Nesting transition (`T̃_i ∘ R_i` with simultaneous rotation of main, boundary and
+descriptor vectors, relative vectors, spread and flow) is **PRESENT-UNWIRED** in the
+owner C11 reference and absent from the live hidden-state transition; wiring it is the
+top-ranked G1 work.
 
 ## Inventory
 
@@ -42,7 +60,7 @@ The audit covered the six source repositories at `/workspace/wubu-sources` (`WuB
 | Tiling, partitioning, SIMD linear algebra and RNG | `WuBuMath/include/wubu_simd.h`, `wubu_parallel.h`, `wubu_rng.h`; current `include/wubu_tiling.h` | **WIRED** | The model calls register-aware tiled GEMM (`src/wubu_model.c:101-116`) and live SIMD kernels; this is performance math, not an accuracy prior. |
 | Hive/federation stable-address containers and budgets | `WuBuHIVE/include/wb_hive.h`; `WuBuHIVE/docs/REGISTER_STACKING_MEASURED.md:1-40` | **PARTIAL** | The training host uses its own worker/pool path; the WuBuHIVE stable-address container library is not the tensor allocator of the live LM. Cluster math remains a G2 concern. |
 | WuBuCore governance, scoring, gates and Merkle chain | `WuBuCore/src/compass_score/compass_score.h:26-39`, `WuBuCore/src/pennychain/pennychain.h:31-37` | **PRESENT-UNWIRED** | Source-only social/governance math; no path into the language model or its optimizer. |
-| Shared input/output manifold decoding | `WuBuMath/include/wubu_hyp_embedding.h`, `wubu_hmlr.h`; no current input-output decoder | **MISSING** | The live LM retains a readout matrix; there is no shared embedding/output map or differentiable geodesic softmax over vocabulary points. |
+| Shared input/output manifold decoding | `WuBuMath/include/wubu_hyp_embedding.h`, `wubu_hmlr.h`; live decoder `wubu_geo_logits_fwd/bwd` in `src/wubu_model.c` | **WIRED** | `--geodesic-decode` replaces `lm_head` with `-d_c(exp_0(xf_t), exp_0(emb_w))^2 / tau` over the shared embedding table with a learned positive tau, analytic distance/exp-map gradients and bounded guards; wired in CPU, live decode and CUDA trainer. Tied-Euclidean (`--tie-embeddings`) is the matched control. See `docs/GEODESIC_SHARED_DECODING.md`. |
 | Token-level H/E/S curvature routing | No implementation in the six sources or live tree | **MISSING** | No learned router over hyperbolic, Euclidean and spherical branches; `--product-head-split` is static head assignment, not token-level routing. |
 | Geodesic transport between every layer and shell | `WuBuMath/include/wubu_parallel_transport.h:54-67` | **PARTIAL** | `wubu_curvature_transport_fwd/_bwd` in `src/wubu_space.c` and config flag `layer_transport` (`--layer-transport`, off by default) transport the residual between layer curvatures on the CPU, streaming and CUDA paths; matched CPU A/B was neutral (docs/LAYER_CURVATURE_TRANSPORT.md), GPU A/B pending. |
 | Hyperbolic RMSNorm and Poincaré/Riemannian RoPE | `WuBuMath/include/wubu_hyp_posenc.h`, `wubu_hyp_layernorm.h`; no live call | **MISSING** | Existing modules are source-only and do not match the live attention layout. Live `rmsnorm_fwd` and RoPE are Euclidean. |
@@ -73,9 +91,9 @@ The 279 `WuBuMath` headers group as: hyperbolic/nested geometry (47), signal/vid
 
 The ordering is an engineering prior, **not measured evidence**. Every item requires the matched-token, held-out, seed-controlled GPU A/B in `research/math_cards.json` before adoption.
 
-1. **A/B the already-wired static E/H product head split** (`--product-head-split`). Cheapest experiment; no new code except matching controls and per-domain reporting.
+1. **A/B the already-wired static E/H product head split** (`--product-head-split`). **MEASURED NEGATIVE** — 3 seeds x 2,000,896 tokens from the live Grok checkpoint on a T4: baseline 2.4115 vs split 7.9715 BPC, paired delta +5.5600 (95% CI +5.4886..+5.6314), Pareto NOT A WIN; see `docs/PRODUCT_HEAD_SPLIT_AB.md`. Stays disabled (default 0).
 2. **True full-vector Riemannian AdamW/Muon for retained Poincaré parameters.** Existing code only uses Riemannian Adam for one curvature scalar; hooking the tested optimizer into `tok_emb`/`lm_head` is cheaper than new geometry. **Measured (CPU pilot, flag off):** mean paired val BPC +0.0136 (CI [-0.0374, +0.0646]), no domain improved beyond noise; see [`docs/RIEMANNIAN_READOUT_ADAM.md`](RIEMANNIAN_READOUT_ADAM.md).
-3. **Geodesic shared input/output decoding.** Reuses the existing vocabulary embeddings and removes a matrix; likely the largest architectural lever, with medium implementation cost and higher risk of early-training instability.
+3. **Geodesic shared input/output decoding.** Reuses the existing vocabulary embeddings and removes a matrix; likely the largest architectural lever, with medium implementation cost and higher risk of early-training instability. Implemented as `--geodesic-decode`; see `docs/GEODESIC_SHARED_DECODING.md` for the matched-token A/B numbers.
 4. **Hyperbolic RMSNorm + Poincaré/Riemannian RoPE.** Small parameter cost and a direct hook into every layer; test norm first, then position.
 5. **Lorentz readout/state conversion.** Reuses tested WuBuMath operations and gives a numerically stable alternative to Poincaré near the boundary.
 6. **Layer-to-layer tangent transport and retraction.** Fixes the current fact that hidden states switch geometry without a parallel update; moderate cost and broad effect.

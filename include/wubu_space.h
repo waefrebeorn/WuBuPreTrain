@@ -127,6 +127,27 @@ void   wubu_ball_barrier(double c, double eps, const double *x, double *out, siz
 void   wubu_ball_barrier_bwd(double c, double eps, const double *x, const double *dy,
                              double *dx_out, double *dc_out, size_t d);
 
+/* Lorentz hyperboloid model (sectional curvature -c): exact Poincare <-> hyperboloid
+ * maps, Minkowski inner product and readout score.  The Poincare ball norm and the
+ * hyperboloid time coordinate are clamped at the ball boundary so the inverse map
+ * stays finite for points near d/dc. */
+double wubu_lorentz_ball_limit(double c);
+void   wubu_lorentz_poincare_to_hyperboloid(double c, const double *u, size_t d,
+                                            double *x_s, double *x_t);
+int    wubu_lorentz_hyperboloid_to_poincare(double c, double x_t, const double *x_s,
+                                            size_t d, double *out);
+double wubu_lorentz_minkowski_dot(double x_t, const double *x_s,
+                                  double y_t, const double *y_s, size_t d);
+/* Smooth projection of an ambient vector into B_c^d: u = x * L tanh(||x||/L) / ||x||. */
+void   wubu_lorentz_project_to_ball(double c, const double *x, double *u, size_t d);
+void   wubu_lorentz_project_to_ball_bwd(double c, const double *x, const double *du,
+                                        double *dx_acc, size_t d);
+/* Readout score = -<h(u), h(p)>_L (>= 1, larger = closer on the hyperboloid). */
+double wubu_lorentz_score(double c, const double *u, const double *p, size_t d);
+/* Exact analytic gradient of wubu_lorentz_score w.r.t. u and p (accumulating). */
+double wubu_lorentz_score_bwd(double c, const double *u, const double *p,
+                              double dscore, double *du_acc, double *dp_acc, size_t d);
+
 /* Learnable SO(d) orthogonal rotation via Cayley map: A = 0.5*(P - P^T), R = (I-A)(I+A)^{-1} */
 int    wubu_cayley_so_forward(const double *P, double *R, size_t d);
 int    wubu_cayley_so_backward(const double *P, const double *R, const double *dR, double *dP_acc, size_t d);
