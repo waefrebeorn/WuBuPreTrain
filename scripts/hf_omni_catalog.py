@@ -393,7 +393,7 @@ def resolve_dataset_provenance(dataset: str, timeout: float = 30.0) -> dict:
     result: dict = {"revision": "", "license": ""}
     try:
         payload = fetch_json(
-            f"{HF_API}/{urllib.parse.quote(dataset, safe='')}", timeout=timeout
+            f"{HF_API}/{urllib.parse.quote(dataset, safe='/')}", timeout=timeout
         )
         if not isinstance(payload, dict):
             raise ValueError("dataset metadata response is not an object")

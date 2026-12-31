@@ -465,6 +465,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | Document | Scope |
 |---|---|
 | [`WUBU_SPEC.md`](WUBU_SPEC.md) | Base model architecture, zero-download streaming, 2026 Beat-Qwen -> Beat-E4B scorecard |
+| [`docs/INGEST.md`](docs/INGEST.md) | Unified streaming ingest: schema-classified multimodal Parquet (image/audio/video bytes), C11 record core, safety gate, discovery probe, measured throughput |
 | [`MODEL_CARD.md`](MODEL_CARD.md) | Hugging Face model card and quickstart |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | CPU microkernel, hyperbolic hierarchy, and TinyShakespeare benchmark protocols |
 | [`docs/PUBLIC_BENCHMARKS.md`](docs/PUBLIC_BENCHMARKS.md) | One-command public show-and-tell: step/token-matched Poincaré vs Euclidean BPC (with equal-wall-clock caveat), exact KV bytes/token + recall, live `wubuos` tool turns, sealed JSON + Markdown reports |

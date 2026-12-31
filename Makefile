@@ -115,6 +115,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_ball_linsep.c \
         src/wubu_sphere_layers.c \
         src/wubu_hive.c \
+        src/wubu_ingest.c \
         src/wubu_opt.c \
         src/wubu_mp2s.c \
         src/wubu_loxorel.c \
