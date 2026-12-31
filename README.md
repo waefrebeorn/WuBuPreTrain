@@ -826,3 +826,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: added `docs/math/TESTS_INVENTORY.md` (all 191 WuBuMath test files) and ranked cards in `research/math_cards_tests.json` ([docs/MATH_GAP_MAP.md](docs/MATH_GAP_MAP.md)).
 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
+
+- 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
