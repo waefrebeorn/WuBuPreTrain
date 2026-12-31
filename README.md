@@ -1,6 +1,14 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md).
+Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Function-level inventory of all 510 WuBuMath exports: [`docs/math/MATH_INVENTORY.md`](docs/math/MATH_INVENTORY.md). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json). Token-level hyperbolic/Euclidean/spherical curvature router (off by default; CPU A/B measured, GPU gate open): [`docs/CURVATURE_TOKEN_ROUTER.md`](docs/CURVATURE_TOKEN_ROUTER.md).
+
+Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json)).
+
+Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
+
+Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
+
+- **E/H product head split A/B (negative, G1)** — [`docs/PRODUCT_HEAD_SPLIT_AB.md`](docs/PRODUCT_HEAD_SPLIT_AB.md): matched-token T4 A/B from the live Grok checkpoint; split 7.9715 BPC vs baseline 2.4115 (paired delta +5.5600, CI95 +5.4886..+5.6314); stays disabled.
 
 > **`WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format + 123-gate strict regression harness (`STRICT_TIMELESS=1`).** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) achieves **`1.9281 BPC` (`PPL 3.81`)** on the local validation corpus, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core. These base-model numbers are a historical owner-run result; the checkpoint is not shipped in this tree and the numbers are not reproduced by the audit gates — see [`docs/FULL_DEVILS_ADVOCACY_AUDIT.md`](docs/FULL_DEVILS_ADVOCACY_AUDIT.md).
 >
@@ -205,7 +213,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Live 1M-Context Paged-KV + 512K Streaming Output (Phase 11 Lane 3)** — [`docs/LONGCTX_1M_LIVE.md`](docs/LONGCTX_1M_LIVE.md): `wubu_fast` exposes `--kv-recall-bench`, `--kvfs-bench`, `--kvfs-ckpt-pager` and bounded-ring `--stream-gen` (up to 512K tokens), with a live long-context runner (`scripts/wubu_longctx_1m_live.py`, `make eval-longctx-live`) that reports multi-needle NIAH/RULER accuracy, a paged NIAH harness, KV bytes/token vs recall, Gate AG and streaming telemetry. Measured on a 20-step tiny checkpoint: unpaged NIAH **2/4 = 50%** (one-sided `p = 0.2617`); the paged harness (real disk pages, eviction, reload) reports **resident 0/2, evicted 0/2** (`p = 1.0`, `evictions = 15`, `reloads = 2`, `paging_executed = true`) — both `CONFIRMED_WEAKNESS`, not a pass.
 - **Long-Context NIAH Retrieval: Paged-KV Retention + Hyperbolic YaRN/NTK Scaling** — [`docs/LONGCTX_NIAH_RETRIEVAL.md`](docs/LONGCTX_NIAH_RETRIEVAL.md): fixes the `--eval-logprobs` context/YaRN override bug, adds hyperbolic YaRN/NTK positional scoring and salience-preserving paged-KV page/token retention (`src/wubu_kv_recall.c`), replaces the depth-label `evicted_paged` proxy with a real paged NIAH execution harness, and adds 10%/50%/90% multi-depth + distractor tests. Measured Gate AG `1.000 / 1.000` recall, `paged_kv_bytes_per_token=38.5`, and salience-budget retention `retained_kv_bytes_per_token 38.5 -> 9.625` at recall `1.000`; live NIAH stays honestly `CONFIRMED_WEAKNESS` (unpaged 2/4, `p=0.2617`; paged resident 0/2, evicted 0/2, `p=1.0`; 10/50/90: 2/6, `p=0.466`).
 - **Synthetic Long-Context Retrieval Training (`Gate EB`)** — `scripts/wubu_longctx_train.py` deterministic multi-needle corpus + `run_longctx_retrieval_training` daemon stage + `scripts/wubu_niah_gate.py` strict chance gate + `tests/test_longctx_train.py`; before/after on a copy of `wubu.best.wubu` (16 queries, contexts 512–4096, 4 needles) is 5/16 (`31.25%`, `p=0.3698`) → 5/16 (`31.25%`, `p=0.3698`), so NIAH remains `CONFIRMED_WEAKNESS`; details in [`docs/LONGCTX_NIAH_RETRIEVAL.md`](docs/LONGCTX_NIAH_RETRIEVAL.md).
-- **Staged 1M-context path (`G7`)** — `--ctx-schedule L1,L2,...` ramps `ctx_len` (validated to 1,048,576) with a fixed `attn_window`, `--max-ctx` clamps all modes, and `--eval-carry-tokens N` measures carried-state BPC; matched 4L d128 pilot shows treatment `-0.0170` BPC from 128→1,024 tokens vs control `-0.0067`, retrieval still at chance (`CONFIRMED_WEAKNESS`), O(1) 16,384 B delta state; see [`docs/USABLE_MODEL_DESIGN.md`](docs/USABLE_MODEL_DESIGN.md) §1.6.
+- **Staged 1M-context path (`G7`)** — `--ctx-schedule L1,L2,...` ramps `ctx_len` (validated to 1,048,576) with a fixed `attn_window`, `--max-ctx` clamps all modes, and `--eval-carry-tokens N` measures carried-state BPC; matched 4L d128 pilot shows treatment `-0.0170` BPC from 128→1,024 tokens vs control `-0.0067`, retrieval still at chance (`CONFIRMED_WEAKNESS`), O(1) 16,384 B delta state; see [`docs/USABLE_MODEL_DESIGN.md`](docs/USABLE_MODEL_DESIGN.md) §1.6. Reviewer fixes: `--ctx-schedule` is parsed/applied on the device loop too, mid-ramp resume uses the global step, the no-needle control is matched, and the 1M RSS projection is OLS-gated (`tests/test_longctx_gain.py`, 24 checks).
 - **Hot-Path Fusion & Runtime ISA Dispatch (`Gate AH`)** — [`docs/FASTPATH.md`](docs/FASTPATH.md): fused RMSNorm fwd/bwd + online softmax + BitBall dispatch wired through `WuBuConfig.fastpath` (`src/wubu_fastpath.c`, routed from `src/wubu_model.c`).
 - **`wubuos` Trusted Host Clock** — [`docs/WUBUOS_TRUSTED_CLOCK.md`](docs/WUBUOS_TRUSTED_CLOCK.md): host-supplied clock for validity-window and time-gated policy decisions; tool-returned times are recorded as untrusted and never become the authority (`include/wubu_os_trusted_clock.h`, `src/wubu_os_trusted_clock.c`, `test_wubu_os_trusted_clock`, `make eval-wubuos-trusted-clock`).
 - **`wubuos` Verifiable Tool-Use RL & Checklist Rewards (`Gate AI`)** — [`docs/WUBUOS_TOOL_RL.md`](docs/WUBUOS_TOOL_RL.md): deterministic multi-turn tool-use RL environment, CM2 checklist rewards, exact symbolic verification, and crash-safe trajectory journal (`src/wubu_os_tool_rl.c`, `test_wubu_os_tool_rl`).
@@ -283,6 +291,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Wizard Geodesic Teacher-Logit Blending** — [`docs/WIZARD_GEODESIC_BLEND.md`](docs/WIZARD_GEODESIC_BLEND.md): config-selected flat / tangent / Einstein-midpoint geodesic blending of multi-teacher logits on the Poincaré ball, fail-closed on missing tensors, invalid modalities and non-finite logits, wired into `wubu_wizard_train --distill` (`src/wubu_wizard_distill.c`, `src/wubu_wizard_main.c`, `test_wizard_geodesic_blend`, `eval-wizard-blend`).
 - **Wizard Privileged Self-Teacher & Environment-Calibrated Distillation** — [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](docs/WIZARD_PRIVILEGED_SELF_TEACHER.md): isolated privileged-feedback teacher view (never visible to the student forward pass), outcome-advantage-weighted on-policy distillation, verified teacher-quality gating (distill only where the teacher beats the student on the oracle byte), consensus gating over `k` sampled privileged tutor rollouts (`--consensus-samples` / `--consensus-threshold`), opt-in fail-closed privileged teacher adaptation (`--teacher-adapt-steps` / `--teacher-adapt-lr` / `--teacher-adapt-kl-weight`), opt-in teacher-target compatibility gating (`--teacher-gate-compatibility`) and empty-step no-op (`--distill-empty-step-noop`) that make the zero-kept control a true no-op, truncated/reasoning-only trajectory rejection, and fail-closed leak invariants, wired into `wubu_wizard_train --self-teacher` (`src/wubu_wizard_distill.c`, `include/wubu_wizard_distill.h`, `src/wubu_wizard_main.c`, `test_wizard_self_teacher`).
 - **Ball-SSM tangent-norm clip contract** — [`docs/WAVE9C_BALL_SSM.md`](docs/WAVE9C_BALL_SSM.md): per-token `state_clip` is now replicated in the chunked scan and differentiated in `wubu_ball_ssm_backward_full` (clipped recurrent/parallel parity `2.8e-17`, clipped FD gradient error `2.8e-11`; `src/wubu_ball_ssm.c`, `tests/test_ball_ssm_clip.c`).
+- **Shared Poincare Geodesic Vocabulary Decoding (`--geodesic-decode`)** — [`docs/GEODESIC_SHARED_DECODING.md`](docs/GEODESIC_SHARED_DECODING.md): replaces `lm_head` with `-d_c(exp_0(xf_t), exp_0(emb_w))^2 / tau` over the shared token table (learned positive tau, bounded guards, analytic distance + exp-map gradients, CPU/CUDA wired); matched-token 3-seed A/B vs the tied-Euclidean control was +0.0083 BPC worse (2.05M tokens), so it is landed disabled.
 - **Wizard Privileged Self-Teacher & Environment-Calibrated Distillation** — [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](docs/WIZARD_PRIVILEGED_SELF_TEACHER.md): isolated privileged-feedback teacher view (never visible to the student forward pass), outcome-advantage-weighted on-policy distillation, verified teacher-quality gating (distill only where the teacher beats the student on the oracle byte), truncated/reasoning-only trajectory rejection, and fail-closed leak invariants, wired into `wubu_wizard_train --self-teacher` (`src/wubu_wizard_distill.c`, `include/wubu_wizard_distill.h`, `src/wubu_wizard_main.c`, `test_wizard_self_teacher`).
 - **NeMo Hyperbolic Speech & Full-Duplex Voice-Agent Ball (`Gate AQ`)** — [`docs/NEMO_HYPERBOLIC_SPEECH.md`](docs/NEMO_HYPERBOLIC_SPEECH.md): streaming hyperbolic log-mel acoustic front-end + Poincaré DCT speech codec, causal VAD and barge-in state machine, and acoustic-token-to-`wubuos` tool turns (`src/wubu_nemo_speech.c`, `include/wubu_nemo_speech.h`, `test_nemo_speech`).
 - **Multi-Key Teacher / Embedding RLHF Pool (`Gate AR`)** — [`docs/WUBU_TEACHER_RLHF_POOL.md`](docs/WUBU_TEACHER_RLHF_POOL.md): offline-deterministic bridge to NVIDIA NIM + OpenRouter teacher/embedding key pools with redaction, deterministic rotation/backoff, and preference-pair / Poincaré-embedding / ecosystem-task generation (`scripts/wubu_teacher_pool.py`, `tests/test_teacher_pool.py`, `eval-teacher-pool`).
@@ -521,6 +530,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/FRONTIER_GAUNTLET_BASELINE.md`](docs/FRONTIER_GAUNTLET_BASELINE.md) | Honest tiny-checkpoint baseline, Wilson bounds, planted-failure controls, and sealed manifests |
 | [`docs/WIZARD_GEODESIC_BLEND.md`](docs/WIZARD_GEODESIC_BLEND.md) | Geodesic multi-teacher teacher-logit blending in `wubu_wizard_train --distill` (`eval-wizard-blend`) |
 | [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](docs/WIZARD_PRIVILEGED_SELF_TEACHER.md) | Privileged self-teacher, outcome-calibrated on-policy distillation, truncated-trajectory rejection, leak invariants (`wubu_wizard_train --self-teacher`) |
+| [`docs/GEODESIC_SHARED_DECODING.md`](docs/GEODESIC_SHARED_DECODING.md) | Shared Poincare geodesic vocabulary decoding (`--geodesic-decode`), analytic gradients, matched-token A/B (landed disabled) |
 | [`docs/PLUMBER_CHECK.md`](docs/PLUMBER_CHECK.md) | Fail-closed full-system plumber wiring audit and unified end-to-end gate (`Gate AS`) |
 | [`docs/LIVE_CLI_WIRING.md`](docs/LIVE_CLI_WIRING.md) | Live `wubu_fast` CLI wiring for `--fastpath` parity, `--kv-recall`, and `--wizard-distill` |
 | [`docs/SKILL_CURRICULUM.md`](docs/SKILL_CURRICULUM.md) | Verifiable D10/D11/D12 skill-generalization curriculum harness and Gate AF |
@@ -712,7 +722,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - G7 usable-model design: [`docs/USABLE_MODEL_DESIGN.md`](docs/USABLE_MODEL_DESIGN.md), machine-readable targets in [`config/usable_targets.json`](config/usable_targets.json), and `make eval-usable-scorecard` (`scripts/wubu_usable_scorecard.py`) reporting fail-closed real-path current vs target with pass/fail/unmeasured.
 
-- G7 long-output: incremental decode guards (`--repeat-window/--repeat-penalty/--frequency-penalty/--ngram-ban/--drift-clip/--drift-interval`) wired into `wubu_generate_stream`, real 262K-token measurement via `scripts/wubu_long_output_eval.py`, and structural 256K gate FC (`docs/USABLE_MODEL_DESIGN.md` §2.1).
+- G7 long-output: incremental decode guards (`--repeat-window/--repeat-penalty/--frequency-penalty/--ngram-ban/--drift-clip/--drift-interval`) wired into `wubu_generate_stream` even without `--repeat-window`, token-matched 262K guard-vs-control measurement via `scripts/wubu_long_output_eval.py`, pre-guard byte parity verified in gate FC, and structural 256K checks (`docs/USABLE_MODEL_DESIGN.md` §2.1).
 
 - 2026-12-30: folded into main: swarm-l158-audit-AC-1798630993.
 
@@ -775,3 +785,49 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
 - 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l174-usable-output-fix, swarm-l177-math-geodesic-shared-decoding.
+
+- 2026-12-30: folded into main: swarm-l183-math-curvature-moe.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
+
+- 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
+
+- 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab, swarm-l182-math-curvature-token-router, swarm-l179-usable-context-fix.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
+
+- 2026-12-31: folded into main: swarm-l189-math-deep-core.
+
+- 2026-12-31: added bounded Poincare-ball Hebbian fast weights (`--continual-hebb`, off by default) and a SHA-256 hash-chained continual-update provenance log (`--continual-ledger`); matched-token A/B on fineweb was +0.0004 BPC, so the feature stays off ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
+- 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope.
+- 2026-12-30: added function-level WuBuMath NN/optimizer/scheduler/entropy inventory and 12 ranked math cards ([docs/math/NN_INVENTORY.md](docs/math/NN_INVENTORY.md), [research/math_cards_nn.json](research/math_cards_nn.json)).
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l187-math-deep-nn, swarm-l189-math-deep-core, carry/503f2cb1a3.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l187-math-deep-nn, carry/503f2cb1a3, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l189-math-deep-core, swarm-l177-math-geodesic-shared-decoding, swarm-l186-math-deep-math, carry/1dd174fe90.
+
+- 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l186-math-deep-math.
+
+- 2026-12-31: folded into main: swarm-l189-math-deep-core.
+
+- 2026-12-31: folded into main: swarm-l185-math-deep-theory.
+
+- 2026-12-31: folded into main: swarm-l184-beast-box-absorb, swarm-l188-math-deep-signal, swarm-l178-math-hyperbolic-rmsnorm-rope.
+
+- 2026-12-31: folded into main: swarm-l186-math-deep-math, swarm-l187-math-deep-nn.
+
+- 2026-12-31: folded into main: swarm-l188-math-deep-signal, swarm-l191-cuda-grad-parity.
+
+- 2026-12-31: added `docs/math/TESTS_INVENTORY.md` (all 191 WuBuMath test files) and ranked cards in `research/math_cards_tests.json` ([docs/MATH_GAP_MAP.md](docs/MATH_GAP_MAP.md)).
+
+- 2026-12-31: folded into main: swarm-l190-math-deep-tests.
+
+- 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
+
+- 2026-12-31: folded into main: swarm-l190-math-deep-tests.

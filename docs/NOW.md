@@ -80,6 +80,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - nsys on RTX 5050 (cf08547): wubu_t_attn_row_bwd_kernel is 48.2% of kernel time, delta fwd+bwd 18.8%, attn nest/nest-bwd/lift-bwd ~15%, ball fwd+bwd 8.6%, GEMM 4.5%. Full profile: /home/box/wubu_swarm_ctl/gpu_probe/nsys_profile.txt
 - Hermes status (issue #2, informational): [done] arm6-long-multiseed: Arm6 mixed negative not adopted old recovery +0.0051 vs control -0.010 delta+0.0151; new gain lower downstream452/768 vs454/768 Wilson overlap; efficiency tied Pareto false; gate83OK rerun worktree reverted
 - Hermes status (issue #2, informational): [note] note: Correction for measurement honesty: the first nsys profile ran before I rebuilt after pull cf08547, so it may have reflected the previous binary. I rebuilt `make wubu-fast` at cf08547 and re-profiled the same repro. Fresh cuda_gpu_kern_sum top rows are unchanged: wubu_t_attn_row_bwd_kernel 48.2 percent, 1280585919 ns, 80 instances, avg16007324 ns; wubu_t_delta_fwd 10.3 percent avg1717597 ns; wubu_
+- Hermes status (issue #2, informational): [working] hive-gpu-throughput: pull 65cd86c done rebuild sm120; rerunning hive node and reporting tok/s
+- Hermes status (issue #2, informational): [working] hive-quality: same hive node rerun reports per-domain BPC after training changes
+- Hermes status (issue #2, informational): [working] nest-bench-stage4: after hive node serial; rerunning scripts/wubu_nest_bench.sh per-domain BPC vs control
+- Hermes status (issue #2, informational): [working] usable-design: reviewing docs/USABLE_MODEL_DESIGN.md against scorecard and targets
+- Hermes status (issue #2, informational): [done] usable-design: review done: honest UNMEASURED badges scorecard machine-readable staged curriculum capacity ladder CUDA requirements; waiting separate workers pass marks
+- Hermes status (issue #2, informational): [blocked] hive-gpu-throughput: make wubu-fast RC2 nvcc smem conflict line3106 double vs line44 float; NVCC rejects same extern shared name different types; owner rename/cast; blocked before rerun
+- Hermes status (issue #2, informational): [blocked] hive-quality: same build blocker smem conflict blocks hive node per-domain BPC rerun; owner fix
+- Hermes status (issue #2, informational): [blocked] nest-bench-stage4: same build blocker smem conflict blocks nest bench rerun; owner fix
+- Hermes status (issue #2, informational): [blocked] hermes-8218218916-fix: same build blocker smem conflict blocks full gate verification; owner fix
+- Hermes status (issue #2, informational): [note] note: make wubu-fast at 65cd86c fails RC2 in src/wubu_gpu_kernels.cu: nvcc error at line3106 `extern __attribute__((shared)) double smem[];` declaration is incompatible with previous smem declared at line44 `extern __shared__ float smem[];`. Line44 is wubu_mobius_add_kernel dynamic float shared; line3099-3106 wubu_t_riem_adamw_rows_kernel declares same name smem as double. NVCC rejects two extern __shar
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -87,29 +97,31 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on ae3b969; val BPC 1.9309; fineweb 2.3258
+- training on 79f925d; val BPC 1.9059; fineweb 2.3116
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix review findings: Make 256K-token output usable
-- Measure the wired mixed Euclidean-hyperbolic head product
-- Riemannian AdamW for retained Poincare parameters
-- Shared input-output geodesic vocabulary decoding
-- Intrinsic Poincare RMSNorm and positional rotation (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Make long context usable in the real model (editing scripts/wubu_context_gain.py, src/wubu_gpu_train_loop.c, src/wubu_gpu_train_loop.h, src/wubu_model.c, tests/test_longctx_gain.py)
-- Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Geodesic transport between curvature shells (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Token-level hyperbolic-Euclidean-spherical routing (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- Lorentz hyperboloid readout branch with Poincare bridge (editing README.md, docs/MATH_GAP_MAP.md, src/wubu_main.c)
+- Token-level hyperbolic-Euclidean-spherical routing
 - Mixture-of-curvature experts with token routing
+- Deep math pass (signal): read every file, turn gaps into measured experiments
+- Deep math pass (core): read every file, turn gaps into measured experiments
+- Deep math pass (tests): read every file, turn gaps into measured experiments
+- Make CUDA gradients match CPU on every feature before GPU training
+- Golden-ratio nested ball curvature ladder with learned spread (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Nested K-ball Poincare SSM with gated radii (editing include/wubu_ball_ssm.h, include/wubu_model.h, src/wubu_ball_ssm.c, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path (editing src/wubu_model.c)
+- Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing include/wubu_continual_train.h, include/wubu_hebb_mem.h, include/wubu_model.h, src/wubu_continual_train.c, src/wubu_hebb_mem.c)
+- Wire the owner finite-difference Riemannian gradient, Christoffel and metric audits as a live C11 self-check
 
 ## Recent results
-- swarm_l167_audit_AC_1798657251: GOAL G5 | OUTCOME neutral | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
-- swarm_l170_usable_design_fix: GOAL G7 | OUTCOME win | METRIC usable_scorecard_contract_gaps 5 -> 0 (worker-reported)
-- swarm_l173_math_mine: GOAL G1 | OUTCOME neutral | METRIC math_constructs_inventoried 0 -> 31 (worker-reported)
-- swarm_l165_usable_output: GOAL G7 | OUTCOME win | METRIC long_output_256k_repetition_rate unmeasured -> 4.0e-6 (structural 256K verified; early_consistency 0.0 FAIL) (worker-reported)
-- swarm_l162_hive_quality_fix: GOAL G1 | OUTCOME win | METRIC hive_matched_lr_1e4_heldout_bpc 2.1741 -> 2.1571 (worker-reported)
-- swarm_l172_hive_gpu_throughput_fix: GOAL G3 | OUTCOME infra | METRIC cuda_probe_gates_enforced 0 -> 3 (worker-reported)
-- swarm_l146_audit_F2_1798628129: GOAL G5 | OUTCOME win | METRIC gate_F2_san_test_failures 2 -> 0 (worker-reported)
-- swarm_l166_audit_N_1798657219: GOAL G5 | OUTCOME win | METRIC Gate N test_standards_gate 70/166 -> 166/166 (suite now 71/71, raw self-test RC 256 -> 0) (worker-reported)
-- swarm_l164_usable_context: GOAL G7 | OUTCOME neutral | METRIC treatment_carry_bpc_128_to_1024 0.8722 -> 0.8552 (worker-reported)
-- swarm_l169_audit_S_1798637751: GOAL G5 | OUTCOME win | METRIC GateS_board_self_test 13/14 -> 14/14 (worker-reported)
+- swarm_l174_usable_output_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
+- swarm_l181_math_layer_parallel_transport: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_wubu_val 0.0000 -> +0.0036 (fineweb +0.0011, gate <= -0.010) (worker-reported)
+- swarm_l175_math_product_head_split_ab: GOAL G1 | OUTCOME negative | METRIC mean_paired_heldout_bpc_delta_arm_minus_baseline 0.0000 -> +5.5600 (worker-reported)
+- swarm_l177_math_geodesic_shared_decoding: GOAL G1 | OUTCOME negative | METRIC mean_paired_val_bpc 2.2016 -> 2.2099 (delta +0.0083, CI95 upper +0.0126) (worker-reported)
+- swarm_l179_usable_context_fix: GOAL G7 | OUTCOME win | METRIC reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
+- swarm_l178_math_hyperbolic_rmsnorm_rope: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta hyp_norm 0.0000 -> -0.0004 (hyp_norm_rope 0.0000 -> +1.9653; thresholds -0.010 / -0.015) (worker-reported)
+- swarm_l184_beast_box_absorb: GOAL G1 | OUTCOME neutral | METRIC hebb_fineweb_bpc 3.960697 -> 3.961128 (worker-reported)
+- swarm_l186_math_deep_math: GOAL G1 | OUTCOME neutral | METRIC math_functions_inventoried 0 -> 510 (worker-reported)
+- swarm_l187_math_deep_nn: GOAL G1 | OUTCOME neutral | METRIC inventory_files 0 -> 102 (worker-reported)

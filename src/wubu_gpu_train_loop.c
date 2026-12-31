@@ -13,6 +13,7 @@
  */
 #include "wubu_gpu_train_loop.h"
 #include "wubu_gpu_backend.h"
+#include "wubu_kvfs.h"
 #include "wubu_opt.h"
 
 #include <math.h>
@@ -20,6 +21,42 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+int wubu_ctx_schedule_parse(const char *schedule, size_t train_len,
+                            uint32_t *stages, size_t cap, size_t *out_n)
+{
+    if (!out_n || (!stages && cap > 0u)) return -1;
+    *out_n = 0u;
+    if (!schedule || schedule[0] == '\0') return 0;
+    const char *p = schedule;
+    size_t n = 0u;
+    while (*p) {
+        if (n >= cap) return -1;
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p || v < 2u || v > (unsigned long)WUBU_KVFS_MAX_CTX_LIMIT) {
+            return -1;
+        }
+        if (train_len <= (size_t)v + 1u) return -1;
+        stages[n++] = (uint32_t)v;
+        if (*end == '\0') break;
+        if (*end != ',') return -1;
+        p = end + 1;
+    }
+    if (n == 0u) return -1;
+    *out_n = n;
+    return 0;
+}
+
+size_t wubu_ctx_schedule_stage(size_t n_stages, uint64_t global_step,
+                               uint64_t total_steps)
+{
+    if (n_stages == 0u) return 0u;
+    if (total_steps == 0u) return n_stages - 1u;
+    uint64_t stage = (global_step * (uint64_t)n_stages) / total_steps;
+    if (stage >= (uint64_t)n_stages) stage = (uint64_t)n_stages - 1u;
+    return (size_t)stage;
+}
 
 static int g_wubu_gpu_training_requested = 0;
 
@@ -239,26 +276,44 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
                 why ? why : "unsupported configuration");
         return -3;
     }
-    const size_t T = (size_t)m->cfg.ctx_len;
-    if (T < 2u || train_len < T + 1u) {
+    /* Progressive context schedule: the device trainer always allocates for
+     * the largest stage (tr->T) and every step passes its own seq_len, so a
+     * growing ramp needs no kernel-side change. */
+    uint32_t ctx_stages[32];
+    size_t n_ctx_stages = 0u;
+    if (wubu_ctx_schedule_parse(tcfg->ctx_schedule, train_len, ctx_stages,
+                                sizeof(ctx_stages) / sizeof(ctx_stages[0]),
+                                &n_ctx_stages) != 0) {
+        fprintf(stderr, "[WuBu GPU TRAIN] ERROR: invalid --ctx-schedule\n");
+        return -1;
+    }
+    size_t T_max = (size_t)m->cfg.ctx_len;
+    for (size_t i = 0u; i < n_ctx_stages; i++) {
+        if ((size_t)ctx_stages[i] > T_max) T_max = (size_t)ctx_stages[i];
+    }
+    if (T_max < 2u || train_len < T_max + 1u) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: training data shorter than context\n");
         return -1;
     }
-    const size_t win_stride = T + 1u;
-    if (n_windows > SIZE_MAX / win_stride) return -1;
-    uint8_t *windows = (uint8_t *)malloc(n_windows * win_stride);
+    const size_t max_stride = T_max + 1u;
+    if (n_windows > SIZE_MAX / max_stride) return -1;
+    uint8_t *windows = (uint8_t *)malloc(n_windows * max_stride);
     if (!windows) return -1;
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_m || !m->opt_v) { free(windows); return -1; }
 
+    const uint32_t schedule_ctx0 = (uint32_t)m->cfg.ctx_len;
+    m->cfg.ctx_len = (uint32_t)T_max;
     int create_rc = 0;
     WuBuGpuTrainer *tr = wubu_gpu_trainer_create(m, &create_rc);
     if (!tr) {
+        m->cfg.ctx_len = schedule_ctx0;
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer create failed (%d)\n", create_rc);
         free(windows);
         return create_rc ? create_rc : -1;
     }
+    m->cfg.ctx_len = schedule_ctx0;
 
     const double t0 = gpu_train_now_sec();
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
@@ -270,6 +325,23 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
 
     for (int s = 0; s < steps; s++) {
         if (tcfg->max_seconds > 0.0 && (gpu_train_now_sec() - t0) >= tcfg->max_seconds) break;
+        size_t T = T_max;
+        if (n_ctx_stages > 0u) {
+            size_t stage = wubu_ctx_schedule_stage(n_ctx_stages,
+                                                   m->step + (uint64_t)s,
+                                                   (uint64_t)steps);
+            T = (size_t)ctx_stages[stage];
+            if (m->cfg.ctx_len != (uint32_t)T) {
+                m->cfg.ctx_len = (uint32_t)T;
+                printf("[WuBu GPU CTX] step %llu -> ctx_len=%zu (stage %zu/%zu)\n",
+                       (unsigned long long)(m->step + (uint64_t)s), T,
+                       stage + 1u, n_ctx_stages);
+                fflush(stdout);
+            }
+        } else {
+            m->cfg.ctx_len = (uint32_t)T;
+        }
+        const size_t win_stride = T + 1u;
         size_t span = train_len - win_stride;
         for (size_t w = 0u; w < n_windows; w++) {
             size_t off = span ? (size_t)(gpu_train_rng_next(&rng) % (uint64_t)span) : 0u;

@@ -1235,8 +1235,8 @@ static void test_wubu_atomic_ball_attention(void)
     size_t loaded = 0, total = 0;
     CHECK(wubu_load_warm(&mw, ck0, &warm, &loaded, &total) == 0,
           "WuBu warm-load into attn model");
-    size_t nt0 = 4u + (size_t)cfg0.n_layers * 12u;
-    size_t nt1 = 4u + (size_t)warm.n_layers * 19u;
+    size_t nt0 = 6u + (size_t)cfg0.n_layers * 12u;
+    size_t nt1 = 6u + (size_t)warm.n_layers * 19u;
     CHECK(loaded == nt0 && total == nt1,
           "WuBu warm-load copied matching tensors (%zu/%zu)", loaded, total);
 
@@ -9905,6 +9905,159 @@ static void test_omni_021_vision_png(void)
     }
 }
 
+static void test_lorentz_readout_branch(void)
+{
+    printf("[Test] Lorentz hyperboloid readout branch (maps, Minkowski score, grads, ckpt)\n");
+
+    /* (a) Exact Poincare <-> hyperboloid maps and Minkowski norm identity */
+    const double c = 1.0;
+    const size_t d = 12u;
+    double u[12], xs[12], back[12];
+    for (size_t i = 0; i < d; i++) u[i] = 0.05 * ((double)i - 5.0);
+    double xt = 0.0;
+    wubu_lorentz_poincare_to_hyperboloid(c, u, d, xs, &xt);
+    CHECK(xt > 1.0 && isfinite(xt), "Lorentz hyperboloid time finite >= 1 (t=%.6f)", xt);
+    double norm = wubu_lorentz_minkowski_dot(xt, xs, xt, xs, d);
+    CHECK(fabs(norm + 1.0) < 1e-9, "Lorentz hyperboloid Minkowski norm is -1 (got %.12f)", norm);
+    int rc = wubu_lorentz_hyperboloid_to_poincare(c, xt, xs, d, back);
+    double map_err = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double dd = fabs(back[i] - u[i]);
+        if (dd > map_err) map_err = dd;
+    }
+    CHECK(rc == 0 && map_err < 1e-12, "Lorentz map round-trip exact (max=%.3e)", map_err);
+
+    /* (b) Boundary clamping: ball norm and hyperboloid time stay finite */
+    double ub[12];
+    double rlim = wubu_lorentz_ball_limit(c);
+    for (size_t i = 0; i < d; i++) ub[i] = (i == 0u) ? (rlim * 1.5) : 0.0;
+    double xsb[12], xtb = 0.0;
+    wubu_lorentz_poincare_to_hyperboloid(c, ub, d, xsb, &xtb);
+    CHECK(isfinite(xtb) && xtb > 1.0, "Lorentz time clamp keeps hyperboloid finite (t=%.3e)", xtb);
+    double clamped[12];
+    CHECK(wubu_lorentz_hyperboloid_to_poincare(c, 1e30, xsb, d, clamped) == 0 &&
+          isfinite(clamped[0]) && fabs(clamped[0]) < 1.0,
+          "Lorentz inverse clamps unbounded time coordinate");
+
+    /* (c) Analytic score gradient vs central finite differences */
+    double p[12], du[12], dp[12];
+    memset(du, 0, sizeof(du));
+    memset(dp, 0, sizeof(dp));
+    for (size_t i = 0; i < d; i++) p[i] = 0.04 * ((double)i - 3.0);
+    double score_self = wubu_lorentz_score(c, u, u, d);
+    CHECK(fabs(score_self - 1.0) < 1e-9, "Lorentz score(x,x) == 1 (got %.12f)", score_self);
+    (void)wubu_lorentz_score(c, u, p, d);
+    wubu_lorentz_score_bwd(c, u, p, 1.0, du, dp, d);
+    double max_rel = 0.0;
+    const double eps = 1e-6;
+    for (size_t i = 0; i < d; i++) {
+        double uu[12];
+        memcpy(uu, u, sizeof(uu));
+        uu[i] += eps; double sp = wubu_lorentz_score(c, uu, p, d);
+        uu[i] -= 2.0 * eps; double sm = wubu_lorentz_score(c, uu, p, d);
+        double fd = (sp - sm) / (2.0 * eps);
+        double rel = fabs(fd - du[i]) / (fabs(fd) + fabs(du[i]) + 1e-9);
+        if (rel > max_rel) max_rel = rel;
+        double pp[12];
+        memcpy(pp, p, sizeof(pp));
+        pp[i] += eps; double sp2 = wubu_lorentz_score(c, u, pp, d);
+        pp[i] -= 2.0 * eps; double sm2 = wubu_lorentz_score(c, u, pp, d);
+        double fd2 = (sp2 - sm2) / (2.0 * eps);
+        double rel2 = fabs(fd2 - dp[i]) / (fabs(fd2) + fabs(dp[i]) + 1e-9);
+        if (rel2 > max_rel) max_rel = rel2;
+    }
+    CHECK(max_rel < 1e-5, "Lorentz score analytic grad matches FD (max_rel=%.3e)", max_rel);
+
+    /* (d) Model wiring: matched param count, branch effect, FD gradient */
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 1; cfg.d_model = 16; cfg.n_heads = 2; cfg.d_ff = 32;
+    cfg.ctx_len = 16; cfg.vocab_size = 256;
+    cfg.lorentz_readout = 1u;
+    WuBuConfig cfg_off = cfg;
+    cfg_off.lorentz_readout = 0u;
+    CHECK(wubu_count_params(&cfg) == wubu_count_params(&cfg_off),
+          "Lorentz branch keeps matched parameter count (%zu vs %zu)",
+          wubu_count_params(&cfg), wubu_count_params(&cfg_off));
+
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 4242ULL) == 0, "Lorentz model init");
+    CHECK(fabsf(m.params[m.off_lorentz_mix] - (-6.0f)) < 1e-6f &&
+          fabsf(m.params[m.off_lorentz_scale] - 1.0f) < 1e-6f,
+          "Lorentz mixture initialised near Poincare readout (mix=%.3f scale=%.3f)",
+          (double)m.params[m.off_lorentz_mix], (double)m.params[m.off_lorentz_scale]);
+    m.params[m.off_lorentz_mix] = 0.0f; /* g = 0.5 exercises the branch */
+
+    const uint8_t toks[12] = "lorentz ok";
+    float lg_on[256], lg_off[256];
+    CHECK(wubu_seq_logits(&m, toks, 8u, 1u, lg_on) == 0, "Lorentz seq logits");
+    m.cfg.lorentz_readout = 0u;
+    CHECK(wubu_seq_logits(&m, toks, 8u, 1u, lg_off) == 0, "Poincare baseline seq logits");
+    double dmax = 0.0;
+    for (size_t v = 0; v < 256u; v++) {
+        double dd = fabs((double)lg_on[v] - (double)lg_off[v]);
+        if (dd > dmax) dmax = dd;
+    }
+    CHECK(dmax > 1e-4, "Lorentz flag changes logits (max_diff=%.3e)", dmax);
+    m.cfg.lorentz_readout = 1u;
+
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    CHECK(grad != NULL, "Lorentz grad alloc");
+    double loss = wubu_seq_forward_backward(&m, toks, 8u, grad, NULL);
+    CHECK(isfinite(loss) && loss > 0.0, "Lorentz forward/backward finite (%.4f)", loss);
+    size_t probes[3] = {
+        m.off_lorentz_mix,
+        m.off_lorentz_scale,
+        m.off_lm_w + (size_t)'l' * cfg.d_model + 1u
+    };
+    double max_fd_rel = 0.0;
+    const float feps = 2e-3f;
+    for (int k = 0; k < 3; k++) {
+        size_t idx = probes[k];
+        float orig = m.params[idx];
+        m.params[idx] = orig + feps;
+        double lp = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+        m.params[idx] = orig - feps;
+        double lm = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+        m.params[idx] = orig;
+        double fd = (lp - lm) / (2.0 * (double)feps);
+        double an = grad[idx];
+        double rel = fabs(fd - an) / (fabs(fd) + fabs(an) + 1e-6);
+        if (rel > max_fd_rel) max_fd_rel = rel;
+    }
+    CHECK(max_fd_rel < 2e-2, "Lorentz branch FD grad check (max_rel=%.6f)", max_fd_rel);
+    free(grad);
+
+    /* (e) Checkpoint round-trip is bit-exact for the flag and the mixed logits */
+    m.step = 7ULL;
+    m.tokens_seen = 1234ULL;
+    m.best_val_bpc = 1.5;
+    m.last_train_loss = 1.25;
+    const char *ckpt = "/tmp/test_wubu_lorentz.wubu";
+    CHECK(wubu_save(&m, ckpt, false) == 0, "Lorentz checkpoint save");
+    WuBuModel m_rt;
+    CHECK(wubu_load(&m_rt, ckpt) == 0, "Lorentz checkpoint load");
+    CHECK(m_rt.cfg.lorentz_readout == 1u &&
+          fabsf(m_rt.cfg.lorentz_curv - m.cfg.lorentz_curv) < 1e-7f &&
+          fabsf(m_rt.cfg.lorentz_mix_init - m.cfg.lorentz_mix_init) < 1e-7f,
+          "Lorentz flag and curvature reload exact");
+    CHECK(m_rt.n_params == m.n_params &&
+          memcmp(m_rt.params, m.params, m.n_params * sizeof(float)) == 0,
+          "Lorentz checkpoint parameters bit-exact");
+    float lg_rt[256];
+    CHECK(wubu_seq_logits(&m_rt, toks, 8u, 1u, lg_rt) == 0 &&
+          memcmp(lg_rt, lg_on, sizeof(lg_rt)) == 0,
+          "Lorentz checkpoint logits bit-exact after reload");
+
+    /* Flag-off checkpoint round-trip */
+    m.cfg.lorentz_readout = 0u;
+    const char *ckpt_off = "/tmp/test_wubu_lorentz_off.wubu";
+    CHECK(wubu_save(&m, ckpt_off, false) == 0 &&
+          wubu_load(&m_rt, ckpt_off) == 0 &&
+          m_rt.cfg.lorentz_readout == 0u,
+          "Lorentz-off checkpoint round-trip keeps flag off");
+    (void)loss;
+}
+
 int main(void)
 {
     test_level0_register();
@@ -9916,6 +10069,7 @@ int main(void)
     test_model_base_model();
     test_wubu_looped_atomic();
     test_model_configurable_and_selfdesc_ckpt();
+    test_lorentz_readout_branch();
     test_wubu_atomic_ball_attention();
     test_pretrain_core_upgrades();
     test_wubu_mtp_and_patch_nesting();

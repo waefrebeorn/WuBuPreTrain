@@ -83,6 +83,20 @@ void   wubu_shell_transition(const WuBuBallShell *from,
                              const double *x_in,
                              double *x_out);
 
+/* Exact layer-to-layer curvature transport between two Poincare balls:
+ *   v = log_{c_from}^0(x);  v <- sqrt(c_from / c_to) * v  (exact curvature
+ *   rescale of the tangent metric);  parallel transport P^{c_to}_{0->0}(v) is
+ *   the identity at the origin;  y = exp_{c_to}^0(v) (retract into target ball).
+ * The radial norm guard clamps c_to * ||y||^2 <= max_bn2 (<= 0 uses 1 - 1e-6).
+ * Backward accumulates the exact analytical gradients w.r.t. x, c_from and c_to. */
+int    wubu_curvature_transport_fwd(double c_from, double c_to,
+                                    const double *x, double *out,
+                                    double max_bn2, size_t d);
+int    wubu_curvature_transport_bwd(double c_from, double c_to,
+                                    const double *x, const double *dy,
+                                    double *dx, double *dc_from, double *dc_to,
+                                    double max_bn2, size_t d);
+
 /* Exact analytical backward passes (verified by central finite differences) */
 void   wubu_exp_map_zero_bwd(double c, const double *v, const double *dy,
                              double *dv_out, double *dc_out, size_t d);
@@ -112,6 +126,27 @@ void   wubu_parallel_transport_bwd(double c, const double *x, const double *y,
 void   wubu_ball_barrier(double c, double eps, const double *x, double *out, size_t d);
 void   wubu_ball_barrier_bwd(double c, double eps, const double *x, const double *dy,
                              double *dx_out, double *dc_out, size_t d);
+
+/* Lorentz hyperboloid model (sectional curvature -c): exact Poincare <-> hyperboloid
+ * maps, Minkowski inner product and readout score.  The Poincare ball norm and the
+ * hyperboloid time coordinate are clamped at the ball boundary so the inverse map
+ * stays finite for points near d/dc. */
+double wubu_lorentz_ball_limit(double c);
+void   wubu_lorentz_poincare_to_hyperboloid(double c, const double *u, size_t d,
+                                            double *x_s, double *x_t);
+int    wubu_lorentz_hyperboloid_to_poincare(double c, double x_t, const double *x_s,
+                                            size_t d, double *out);
+double wubu_lorentz_minkowski_dot(double x_t, const double *x_s,
+                                  double y_t, const double *y_s, size_t d);
+/* Smooth projection of an ambient vector into B_c^d: u = x * L tanh(||x||/L) / ||x||. */
+void   wubu_lorentz_project_to_ball(double c, const double *x, double *u, size_t d);
+void   wubu_lorentz_project_to_ball_bwd(double c, const double *x, const double *du,
+                                        double *dx_acc, size_t d);
+/* Readout score = -<h(u), h(p)>_L (>= 1, larger = closer on the hyperboloid). */
+double wubu_lorentz_score(double c, const double *u, const double *p, size_t d);
+/* Exact analytic gradient of wubu_lorentz_score w.r.t. u and p (accumulating). */
+double wubu_lorentz_score_bwd(double c, const double *u, const double *p,
+                              double dscore, double *du_acc, double *dp_acc, size_t d);
 
 /* Learnable SO(d) orthogonal rotation via Cayley map: A = 0.5*(P - P^T), R = (I-A)(I+A)^{-1} */
 int    wubu_cayley_so_forward(const double *P, double *R, size_t d);
