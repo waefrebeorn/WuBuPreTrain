@@ -87,23 +87,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 0b2546f; val BPC 1.9357; fineweb 2.3508
+- training on 26302da; val BPC 1.9385; fineweb 2.3479
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
 - Fix review findings: Stop continued training from degrading the checkpoint
 - Make long context usable in the real model (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
-- Make 256K-token output usable
+- Make 256K-token output usable (editing README.md, docs/USABLE_MODEL_DESIGN.md, scripts/wubu_long_output_eval.py)
 - Fix failing gate N (editing scripts/wubu_qwen_eval.py, tests/test_standards_gate.c)
 - Fix failing gate S
-- Fix review findings: Design WuBu for usable sizes
-- Fix review findings: Speed up CUDA training of the real checkpoint
-- Map every unimplemented piece of the owner's WuBu math and turn it into experiment cards
+- Fix review findings: Speed up CUDA training of the real checkpoint (editing README.md, docs/GPU_KERNEL_PARITY.md, scripts/wubu_cuda_probe.sh, tests/test_wubu_cuda_probe.c)
 
 ## Recent results
-- swarm_l156_hive_quality: GOAL G1 | OUTCOME win | METRIC matched_200step_overall_bpc 2.4830 -> 2.4511 (worker-reported)
-- swarm_l149_nest_bench_stage4: GOAL G2 | OUTCOME neutral | METRIC stage4_pareto_args_valid 0 -> 1 (worker-reported)
 - swarm_l161_usable_design: GOAL G7 | OUTCOME infra | METRIC usable_targets_measured 0 -> 12 (6 pass, 6 fail, 28 unmeasured; 40 targets defined) (worker-reported)
 - swarm_l159_audit_S_1798628175: GOAL G5 | OUTCOME win | METRIC gate_S_unrelated_confirmed_weaknesses 3 -> 0 (worker-reported)
 - swarm_l152_hermes_8218218916_fix: GOAL G4 | OUTCOME win | METRIC optimizer_handoff_test_failures 20 -> 0 (worker-reported)
@@ -112,3 +108,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l155_hive_gpu_throughput: GOAL G3 | OUTCOME win | METRIC t4_real_ckpt_tok_s 586.7 -> 30686 (worker-reported)
 - swarm_l168_cluster_busy_gpu_fix: GOAL G2 | OUTCOME win | METRIC reviewer_defects_open 2 -> 0 (worker-reported)
 - swarm_l167_audit_AC_1798657251: GOAL G5 | OUTCOME neutral | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
+- swarm_l173_math_mine: GOAL G1 | OUTCOME neutral | METRIC math_constructs_inventoried 0 -> 31 (worker-reported)
+- swarm_l170_usable_design_fix: GOAL G7 | OUTCOME win | METRIC usable_scorecard_contract_gaps 5 -> 0 (worker-reported)
