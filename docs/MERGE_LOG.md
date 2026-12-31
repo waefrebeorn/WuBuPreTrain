@@ -202,3 +202,5 @@
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
 
 - 2026-12-31: folded into main: swarm-l200-data-atlas.
+
+- 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l193-math-nested-multiball-ssm.
