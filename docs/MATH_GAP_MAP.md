@@ -109,3 +109,16 @@ The ordering is an engineering prior, **not measured evidence**. Every item requ
 ## Non-claims
 
 No BPC delta is claimed here: the task audited code and literature and created experiment cards. Existing measured findings that remain negative/weak (Poincaré seed-3 loss, per-head curvature no movement, LLB/LoxoRel, Arm5/Arm6) stay reported as such in `docs/POINCARE_ABLATION.md` and `docs/NOW.md`.
+## Live geometry invariant audit (G5)
+
+`tests/test_wubu_manifold_ad.c`, `tests/test_wubu_poincare_geom.c` and
+`tests/test_hyperbolic_analytics.c` do not exist at HEAD of WuBuPreTrain, so the
+gradient/exp/log/transport/curvature invariants they described were re-derived
+from closed forms and landed as `include/wubu_geo_audit.h` /
+`src/wubu_geo_audit.c` behind `--geo-audit` (default off), the every-N-steps
+hook in `src/wubu_model.c` and `src/wubu_gpu_train_loop.c`, the C11 test
+`tests/test_wubu_geo_audit.c`, and gate `FE`. The task's `wubu_riem_egrad2rgrad`
+name does not exist; the audit targets the real production symbol
+`wubu_riem_riemannian_grad`. The GPU parity A/B was not runnable in the
+worktree (no CUDA device, no `data/wubu_train.txt`), so the flag stays disabled;
+numbers and verification are in [`docs/GEO_AUDIT.md`](GEO_AUDIT.md).

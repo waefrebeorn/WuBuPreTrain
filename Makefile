@@ -141,6 +141,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kernels.c src/wubu_model.c \
         src/wubu_ball_ssm.c \
         src/wubu_riemann_opt.c \
+        src/wubu_geo_audit.c \
         src/wubu_nemo_opt.c \
         src/wubu_nemo_guard_eval.c \
         src/wubu_nemo_data.c \

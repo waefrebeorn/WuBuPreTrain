@@ -12,6 +12,7 @@
 #include "wubu_register.h"
 #include "wubu_ball_ssm.h"
 #include "wubu_riemann_opt.h"
+#include "wubu_geo_audit.h"
 #include "wubu_mp2s.h"
 #include "wubu_kvfs.h"
 #include "wubu_loxorel.h"
@@ -2425,6 +2426,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.lorentz_mix_init = -6.0f;
     c.product_head_split = 0u;
     c.riem_embed_adam = 0u;
+    c.geo_audit = 0u;
+    c.geo_audit_every = 100u;
+    c.geo_audit_tol = 1e-4f;
     c.shell_topk = 0u;
     c.curv_router = 0u;
     c.curv_router_bal = 0.01f;
@@ -3374,6 +3378,28 @@ double wubu_layer_attn_curvature(const WuBuModel *m, uint32_t layer)
     return wubu_ball_attn_curvature((double)m->cfg.attn_c_min,
                                     (double)m->cfg.attn_c_max,
                                     (double)lp[m->lo_alpha_c_attn]);
+}
+
+/* Live WuBuMath geometry audit (G5). Runs the invariant audit at the model's
+ * current curvature. Read-only: never touches parameters, RNG or scratch. */
+int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step)
+{
+    if (!m || !m->cfg.geo_audit) return 0;
+    WuBuGeoAuditCfg ac;
+    wubu_geo_audit_cfg_default(&ac);
+    ac.enabled = 1;
+    if (m->cfg.geo_audit_every > 0u) ac.every = m->cfg.geo_audit_every;
+    if (m->cfg.geo_audit_tol > 0.0f) ac.tol = (double)m->cfg.geo_audit_tol;
+    double c = (m->cfg.n_layers > 0u) ? wubu_layer_curvature(m, 0u) : 1.0;
+    if (!(c > 0.0) || !isfinite(c)) c = ac.curvature;
+    ac.curvature = c;
+    size_t dim = (m->cfg.d_model >= 2u) ? (size_t)m->cfg.d_model : 4u;
+    if (dim > 8u) dim = 8u;
+    ac.dim = (uint32_t)dim;
+    WuBuGeoAuditResult res;
+    int rc = wubu_geo_audit_run(&ac, &res);
+    if (wubu_geo_audit_write_json(stderr, step, &ac, &res) != 0) return -1;
+    return (rc == 0) ? 0 : 1;
 }
 
 /* ---- Shared input/output Poincare geodesic vocabulary decoding ----
@@ -11024,6 +11050,7 @@ int wubu_train(WuBuModel *m,
         async_ring_count = 1;
     }
 
+    bool geo_audit_failed = false;
     for (int s = 0; s < tcfg->steps; s++) {
         if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
@@ -11252,6 +11279,13 @@ int wubu_train(WuBuModel *m,
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
+        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+            if (wubu_model_geo_audit_hook(m, m->step) != 0) {
+                geo_audit_failed = true;
+                break;
+            }
+        }
 
         bool is_eval = (tcfg->eval_every > 0) &&
                        (((s + 1) % tcfg->eval_every == 0) || (s == 0) || (s + 1 == tcfg->steps));
@@ -11361,7 +11395,7 @@ int wubu_train(WuBuModel *m,
         }
     }
     /* W2500-1771: Perform final save BEFORE tearing down WuBuComputeHive */
-    if (tcfg->save_path) {
+    if (!geo_audit_failed && tcfg->save_path) {
         if (tcfg->dual_slot_save) wubu_save_dual_slot(m, tcfg->save_path, tcfg->save_opt_state);
         else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
     }
@@ -11427,7 +11461,7 @@ int wubu_train(WuBuModel *m,
     free(accum_grad);
     wubu_compute_hive_destroy(&hive);
     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-    return 0;
+    return geo_audit_failed ? -4 : 0;
 }
 
 /* ---------------- Zero-Download Bounded-RAM Streaming Pretraining ---------------- */
@@ -11654,6 +11688,7 @@ int wubu_train_stream(WuBuModel *m,
         async_ring_count = 1;
     }
 
+    bool geo_audit_failed = false;
     for (int s = 0; s < tcfg->steps; s++) {
         if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
@@ -11855,6 +11890,13 @@ int wubu_train_stream(WuBuModel *m,
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
+        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+            if (wubu_model_geo_audit_hook(m, m->step) != 0) {
+                geo_audit_failed = true;
+                break;
+            }
+        }
 
         bool is_eval = (tcfg->eval_every > 0) &&
                        (((s + 1) % tcfg->eval_every == 0) || (s == 0) || (s + 1 == tcfg->steps));
@@ -11940,7 +11982,7 @@ int wubu_train_stream(WuBuModel *m,
     }
 
     /* W2500-1771: Time-budget/signal exit runs final eval + save BEFORE freeing hive */
-    if (val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
+    if (!geo_audit_failed && val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
         WuBuEvalStats ev;
         if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, tcfg->eval_stride, &ev) == 0) {
             final_val_loss = ev.loss;
@@ -12000,7 +12042,7 @@ int wubu_train_stream(WuBuModel *m,
     wubu_compute_hive_destroy(&hive);
     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
     free(ring);
-    return 0;
+    return geo_audit_failed ? -4 : 0;
 }
 
 /* ---------------- Live Online Adaptation (--live) ---------------- */

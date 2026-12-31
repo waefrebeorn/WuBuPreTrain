@@ -5608,6 +5608,30 @@ gate_FF() {
   fi
 }
 
+gate_FE() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin FE local
+  local dir="${GATE_TMP}/fe"
+  mkdir -p "$dir"
+  local log="${dir}/geo_audit.log"
+  reset_test_scratch
+  if ! make -j"$NPROC" test_wubu_geo_audit >"$log" 2>&1; then
+    tail -n 30 "$log" >&2
+    gate_fail FE "Gate FE: test_wubu_geo_audit build failed" E_BUILD
+    return
+  fi
+  local rc=0
+  ./test_wubu_geo_audit >>"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] && grep -q "PASS .* FAIL 0" "$log" && \
+     grep -q "\[audit\] c=" "$log"; then
+    gate_pass "Gate FE: WuBuMath geometry invariant audit passed" FE
+  else
+    tail -n 60 "$log" >&2
+    gate_fail FE "Gate FE: WuBuMath geometry invariant audit failed" E_GEO_AUDIT
+  fi
+}
+
 gate_BL() {
   gate_wubuos_run BL wubu_os_token_quota wubu_os_token_quota_gate.py \
     wubu.os_token_quota_gate_result "Gate BL: wubuos per-task token quota passed" \
@@ -5713,7 +5737,7 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FF)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF)
 SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FF)
 deps_done() {
   local id="$1" dep

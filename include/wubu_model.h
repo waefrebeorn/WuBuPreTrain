@@ -154,6 +154,9 @@ typedef struct WuBuConfig {
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t geo_audit;             /* 1 = run the WuBuMath geometry invariant audit every N steps */
+    uint32_t geo_audit_every;       /* N > 0: steps between geometry audits (default 100) */
+    float    geo_audit_tol;         /* relative-error tolerance for the geometry audit (default 1e-4) */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
     uint32_t curv_router;           /* 0 off, 1 top-1, 2 top-2 hyperbolic/Euclidean/spherical token routing */
     float    curv_router_bal;       /* curvature-router balancing loss coefficient (Switch form) */
@@ -824,6 +827,11 @@ int wubu_train(WuBuModel *m,
                     const uint8_t *val_data,   size_t val_len,
                     const WuBuTrainConfig *tcfg,
                     WuBuTrainStats *out_stats);
+
+/* Live WuBuMath geometry audit hook: runs the invariant audit against the
+ * model's current curvature when cfg.geo_audit is set. Returns 0 on pass,
+ * 1 on audit failure, -1 on invalid state. Never mutates model parameters. */
+int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step);
 
 /* Zero-download bounded-RAM streaming pretraining from stdin/pipe (Parquet -> UTF-8) */
 int wubu_train_stream(WuBuModel *m,
