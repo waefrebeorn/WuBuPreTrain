@@ -181,6 +181,7 @@ MANIFEST = {
         "wubu_rl_curriculum.h",
         "wubu_rlvr.h",
         "wubu_space.h",
+        "wubu_speech_duplex.h",
         "wubu_sphere_layers.h",
         "wubu_tiling.h",
         "wubu_vision.h",
