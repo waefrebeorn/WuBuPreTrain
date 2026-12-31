@@ -1235,8 +1235,8 @@ static void test_wubu_atomic_ball_attention(void)
     size_t loaded = 0, total = 0;
     CHECK(wubu_load_warm(&mw, ck0, &warm, &loaded, &total) == 0,
           "WuBu warm-load into attn model");
-    size_t nt0 = 6u + (size_t)cfg0.n_layers * 12u;
-    size_t nt1 = 6u + (size_t)warm.n_layers * 19u;
+    size_t nt0 = 4u + (size_t)cfg0.n_layers * 12u;
+    size_t nt1 = 4u + (size_t)warm.n_layers * 19u;
     CHECK(loaded == nt0 && total == nt1,
           "WuBu warm-load copied matching tensors (%zu/%zu)", loaded, total);
 
@@ -9975,8 +9975,8 @@ static void test_lorentz_readout_branch(void)
     cfg.lorentz_readout = 1u;
     WuBuConfig cfg_off = cfg;
     cfg_off.lorentz_readout = 0u;
-    CHECK(wubu_count_params(&cfg) == wubu_count_params(&cfg_off),
-          "Lorentz branch keeps matched parameter count (%zu vs %zu)",
+    CHECK(wubu_count_params(&cfg) == wubu_count_params(&cfg_off) + 2u,
+          "Lorentz branch allocates two opt-in scalars (%zu vs %zu)",
           wubu_count_params(&cfg), wubu_count_params(&cfg_off));
 
     WuBuModel m;

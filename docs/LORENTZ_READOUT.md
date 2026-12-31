@@ -35,7 +35,7 @@ explicit reason. Adoption is therefore pending, and the branch stays disabled by
 - `test_wubu_pretrain` (includes the new Lorentz suite): 1824 passed, 0 failed.
   The suite covers exact map round-trip, Minkowski norm, boundary clamping, analytic
   score/projection gradients vs central differences, mixture-scalar and `lm_w` gradient
-  checks, matched parameter counts, and bit-exact checkpoint reload for both flag states.
+  checks, the two-scalar opt-in parameter-count difference, and bit-exact checkpoint reload for both flag states.
 
 ## Required matched A/B (not run)
 
