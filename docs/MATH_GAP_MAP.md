@@ -16,6 +16,19 @@ The audit covered the six source repositories at `/workspace/wubu-sources` (`WuB
 - **PRESENT-UNWIRED**: source implementation and tests exist, but there is no caller in the live trainer or inference path.
 - **MISSING**: no equivalent implementation or live operation exists in this tree.
 
+## Deep theory pass (WuBuMath/docs/theory + Lean)
+
+The category-level map below was followed by a source-by-source audit of every file in
+`WuBuMath/docs/theory` (including `WuBu_Nesting.pdf`, `WuBuHypCD.tex`, `power_tower_*`,
+`papers/` and `math_viz/`) and all eight `WuBuMath/lean/WubuProofs` files. Equation- and
+function-level definitions, theorems, live wiring and expected effects are in
+[`docs/math/THEORY_INVENTORY.md`](math/THEORY_INVENTORY.md); the ranked, self-contained
+implementation/A-B plans are in `research/math_cards_theory.json`. Headline: the core
+WuBu Nesting transition (`T̃_i ∘ R_i` with simultaneous rotation of main, boundary and
+descriptor vectors, relative vectors, spread and flow) is **PRESENT-UNWIRED** in the
+owner C11 reference and absent from the live hidden-state transition; wiring it is the
+top-ranked G1 work.
+
 ## Inventory
 
 | Construct | Source evidence | Status | Live evidence and remaining gap |
