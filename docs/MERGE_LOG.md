@@ -252,3 +252,5 @@
 - 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.
 
 - 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
+
+- 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
