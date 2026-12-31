@@ -330,3 +330,37 @@ The attention scratch slab holds 11 `T*D` float buffers per layer and the delta-
 
 Set `WUBU_PROBE_CKPT` to a checkpoint path when running `scripts/wubu_cuda_probe.sh`. The probe then checks its loss against the CPU and reports training tokens/s at batch 16. `WUBU_PROBE_MIN_TOK_S` optionally makes a minimum throughput required.
 The parity step uses a negligible nonzero learning rate because the trainer rejects zero.
+
+## Batched windows and head-parallel recurrent kernels
+
+The CUDA trainer now stacks every window of a batch into one row space
+(`rows = B*T`, capped by free VRAM) so all GEMMs and elementwise kernels run
+once per batch instead of once per window, and the recurrent kernels are
+parallelised instead of running one thread per head:
+
+- `wubu_t_attn_row_bwd_kernel` is a block per (window, head) with one thread
+  per time step; the sliding-window backward has no time recurrence, so
+  window-overlapping `dk`/`dv` sums accumulate in shared memory (global
+  atomics fallback when `2*T*DH` exceeds 32 KiB) and per-head curvature /
+  beta gradients are block-reduced.
+- `wubu_t_attn_lift_bwd_kernel` runs one thread per time step with a
+  block-reduced curvature gradient.
+- `wubu_t_attn_nest_kernel` / `wubu_t_attn_nest_bwd_kernel` use two warps
+  per head (warp 0 = k nest, warp 1 = v nest) with one lane per head element
+  and warp-shuffle midpoint reductions.
+- `wubu_t_delta_fwd_kernel` / `wubu_t_delta_bwd_kernel` use one warp per
+  head, one lane per rank element, with the state gradient in shared memory.
+- `wubu_t_ball_fwd_kernel` / `wubu_t_ball_bwd_kernel` use one warp per head,
+  one lane per head element.
+- The post-update `loss_after` forward is opt-in on the batched training path
+  (`wubu_gpu_trainer_set_recompute_loss`); the single-window entry point keeps
+  it so the probe's parity behaviour is unchanged.
+- Muon resolves its momentum norm and non-finite flag on device and runs the
+  full Newton-Schulz loop without per-matrix device-to-host synchronisation.
+- Cross-window gradient accumulations into per-head arrays (`dch`, `dbeta`,
+  `dba`, `dbb`, `d_bdecay`) are atomic.
+
+Measured on a Kaggle T4 (real 1.2M checkpoint, `d128 4L 16H ff256 ctx128
+attn16 delta GeGLU Muon`, batch 16): 586.7 -> 30686.0 tok/s (52.3x), with
+real-ckpt loss parity `rel=4.0e-4`, live-checkpoint `rel=5.1e-4`
+(`param_rel_l2=1.2e-2`), live-features `rel=2.5e-4` and `CUDA_PROBE PASS`.

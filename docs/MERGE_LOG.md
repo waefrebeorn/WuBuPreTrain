@@ -118,3 +118,5 @@
 - 2026-12-30: folded into main: swarm-l146-audit-F2-1798628129, swarm-l162-hive-quality-fix.
 
 - 2026-12-30: folded into main: swarm-l160-audit-AF-budget.
+
+- 2026-12-30: folded into main: swarm-l155-hive-gpu-throughput, swarm-l157-cuda-live-parity.

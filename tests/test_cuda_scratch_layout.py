@@ -13,7 +13,7 @@ body = re.sub(r"(float \*f = [^;]*;)", r"\1 float *f0 = f;", body)
 body = re.sub(r"(double \*d = [^;]*;)", r"\1 double *d0 = d;", body)
 prog = """#include <stddef.h>
 #include <stdio.h>
-typedef struct { size_t T, D, H, attn_max_slots, attn_nnest, delta_R, delta_DR;
+typedef struct { size_t T, S, D, H, attn_max_slots, attn_nnest, delta_R, delta_DR;
   float *d_attn_scr, *d_delta_scr; double *d_attn_dbl, *d_delta_dbl; } WuBuGpuTrainer;
 static size_t used_f, used_d;
 static float fb[1]; static double db[1];
@@ -24,14 +24,14 @@ int main(void) {
   int bad = 0; size_t cfg[][6] = {{128,128,16,16,4,8},{64,32,4,8,0,4},{256,96,6,32,3,16},
                                  {128,128,16,17,112,8}};
   for (int i = 0; i < 4; i++) {
-    WuBuGpuTrainer t = {cfg[i][0],cfg[i][1],cfg[i][2],cfg[i][3],cfg[i][4],cfg[i][5],
-                        cfg[i][2]*cfg[i][5], fb, fb, db, db};
+    WuBuGpuTrainer t = {cfg[i][0], 4u*cfg[i][0], cfg[i][1],cfg[i][2],cfg[i][3],
+                        cfg[i][4],cfg[i][5], cfg[i][2]*cfg[i][5], fb, fb, db, db};
     WuBuAttnLayerDev ap; WuBuDeltaLayerDev dp;
     wubu_attn_layer_ptrs(&t, 0, &ap);
-    CHK("attn floats", used_f, wubu_attn_layer_floats(t.T,t.D,t.H,t.attn_max_slots));
-    CHK("attn doubles", used_d, wubu_attn_layer_doubles(t.T,t.D,t.attn_nnest,t.H));
+    CHK("attn floats", used_f, wubu_attn_layer_floats(t.S,t.D,t.H,t.attn_max_slots));
+    CHK("attn doubles", used_d, wubu_attn_layer_doubles(t.S,t.D,t.attn_nnest,t.H));
     wubu_delta_layer_ptrs(&t, 0, &dp);
-    CHK("delta floats", used_f, wubu_delta_layer_floats(t.T,t.delta_DR,t.H,t.delta_R));
+    CHK("delta floats", used_f, wubu_delta_layer_floats(t.S,t.delta_DR,t.H,t.delta_R));
     CHK("delta doubles", used_d, 2u*t.H);
   }
   if (!bad) puts("cuda scratch layout OK");
