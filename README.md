@@ -820,3 +820,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l184-beast-box-absorb, swarm-l188-math-deep-signal, swarm-l178-math-hyperbolic-rmsnorm-rope.
 
 - 2026-12-31: folded into main: swarm-l186-math-deep-math, swarm-l187-math-deep-nn.
+
+- 2026-12-31: opt-in Lorentz hyperboloid readout (`--lorentz-readout`, default off) wired with exact Poincare↔hyperboloid maps, Minkowski scoring and analytic gradients; CPU pilot +0.0009 BPC worse and slower, GPU A/B pending ([docs/LORENTZ_READOUT.md](docs/LORENTZ_READOUT.md)).

@@ -15535,7 +15535,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("mtp_seq"))               cfg.mtp_seq               = u;
                 else if (MATCH_KEY("mobius_proj"))           cfg.mobius_proj           = u;
                 else if (MATCH_KEY("einstein_readout"))      cfg.einstein_readout      = u;
-                else if (MATCH_KEY("lorentz_readout"))       cfg.lorentz_readout       = u;
+                else if (!override_cfg && MATCH_KEY("lorentz_readout")) cfg.lorentz_readout = u;
                 else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
                 else if (!override_cfg && MATCH_KEY("riem_embed_adam")) cfg.riem_embed_adam = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
@@ -15589,8 +15589,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (MATCH_KEY("delta_slow_decay"))      cfg.delta_slow_decay      = f;
             else if (MATCH_KEY("delta_slow_mix"))        cfg.delta_slow_mix        = f;
             else if (MATCH_KEY("delta_surprise_gate"))   cfg.delta_surprise_gate   = f;
-            else if (MATCH_KEY("lorentz_curv"))          cfg.lorentz_curv          = f;
-            else if (MATCH_KEY("lorentz_mix_init"))      cfg.lorentz_mix_init      = f;
+            else if (!override_cfg && MATCH_KEY("lorentz_curv"))     cfg.lorentz_curv     = f;
+            else if (!override_cfg && MATCH_KEY("lorentz_mix_init")) cfg.lorentz_mix_init = f;
             else if (MATCH_KEY("attn_score_softcap"))    cfg.attn_score_softcap    = f;
             else if (MATCH_KEY("loop_curv_exp"))         cfg.loop_curv_exp         = f;
             else if (MATCH_KEY("conf_readout_exp"))      cfg.conf_readout_exp      = f;
