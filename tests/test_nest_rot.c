@@ -62,7 +62,7 @@ static int check_dims(int d)
         double lm = 0.0;
         for (int i = 0; i < d; i++) lm += (double)dy[i] * yi[i];
         double fd = (lp - lm) / (2.0 * eps);
-        if (fabs(fd - (double)g[p]) > 2e-2 * (1.0 + fabs(fd))) {
+        if (fabs(fd - (double)g[p]) > 1e-3 * (1.0 + fabs(fd))) {
             printf("FAIL grad d=%d p=%zu fd=%.6f analytic=%.6f\n", d, p, fd, g[p]);
             free(rp); free(yi);
             return 1;

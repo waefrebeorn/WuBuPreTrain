@@ -60,8 +60,8 @@ Run with:
 ```bash
 python3 scripts/wubu_nest_transition_ab.py \
   --train /tmp/nest_train.txt \
-  --val /workspace/WuBuPreTrain/data/wubu_val.txt \
-  --fineweb /workspace/WuBuPreTrain/data/val_fineweb_edu.txt \
+  --val data/wubu_val.txt \
+  --fineweb data/val_fineweb_edu.txt \
   --steps 1000 --batch 32 --workers 2 --scale tiny \
   --seeds 42,43,44 --workdir /tmp/wubu_nest_ab2
 ```
@@ -70,46 +70,67 @@ python3 scripts/wubu_nest_transition_ab.py \
 
 Scale `tiny`, 2,048,000 tokens/seed, seeds 42/43/44, matched init across arms.
 `control` and `baseline` parse identically (identity rotation costs only the
-unused parameter block; 111,940 params vs 107,932 for the baseline).
+unused parameter block; 111,938 params vs 107,842 for the baseline).
+Archived report: [`docs/nest_transition_ab_report.json`](nest_transition_ab_report.json)
+(`schema: wubu.nest_transition_ab/1`, all rows plus pair statistics).
 
 | arm | seed | wubu_val BPC | fineweb BPC | max_bn2 |
 |-----|-----:|-------------:|------------:|--------:|
 | baseline | 42 | 3.6595 | 3.1920 | 0.5501 |
-| baseline | 43 | 3.7017 | 3.2191 | 0.5498 |
+| baseline | 43 | 3.7017 | 3.2191 | 0.5497 |
 | baseline | 44 | 3.7488 | 3.1918 | 0.5776 |
 | control  | 42 | 3.6595 | 3.1920 | 0.5501 |
-| control  | 43 | 3.7017 | 3.2191 | 0.5498 |
+| control  | 43 | 3.7017 | 3.2191 | 0.5497 |
 | control  | 44 | 3.7488 | 3.1918 | 0.5776 |
 | learned  | 42 | 3.7181 | 3.1975 | 0.5593 |
 | learned  | 43 | 3.6057 | 3.2202 | 0.5415 |
-| learned  | 44 | 3.8492 | 3.3705 | 0.5367 |
+| learned  | 44 | 3.6247 | 3.2075 | 0.5908 |
 
 Paired learned - reference deltas (control == baseline):
 
 | domain | mean delta BPC | 95% CI | per-seed deltas |
 |--------|---------------:|--------|-----------------|
-| wubu_val | +0.0210 | [-0.2360, +0.2780] | +0.0586, -0.0960, +0.1004 |
-| fineweb  | +0.0618 | [-0.1899, +0.3134] | +0.0055, +0.0011, +0.1787 |
+| wubu_val | -0.0538 | [-0.2982, +0.1906] | +0.0586, -0.0960, -0.1241 |
+| fineweb  | +0.0074 | [-0.0112, +0.0260] | +0.0055, +0.0011, +0.0157 |
 
 Win threshold not met (mean delta must be <= -0.010 with CI upper < 0).
-`max_bn2` finite and 0.5593 < 0.95 (norm guard holds).
+`max_bn2` finite and 0.5908 < 0.95 (norm guard holds).
 
-Efficiency at matched 111,940 params, seed 42 (`wubu_efficiency_pareto.py`):
-resident bytes 21,352,448 -> 21,753,856, energy/token 0.001271 -> 0.001293,
-latency/token 0.1574 ms -> 0.1799 ms. The rotation adds work for no BPC gain,
-so the arm is dominated and the default stays `0` (Poincare recurrence is the
-baseline).
+Efficiency at matched 111,938 params, seed 42 (`wubu_efficiency_pareto.py`,
+records archived in [`docs/nest_transition_ab_efficiency.json`](nest_transition_ab_efficiency.json)):
+val BPC 3.8529 -> 3.9814, resident bytes 21,569,536 -> 21,483,520, disk
+footprint 7,446,820 -> 7,446,820, energy/token 0.0012913 -> 0.0012551,
+latency/token 0.081165 ms -> 0.083314 ms. Pareto verdict: `NOT A WIN`
+(efficiency-only trade; accuracy is worse). The rotation adds work for no BPC
+gain, so the arm is dominated and the default stays `0` (Poincare recurrence
+is the baseline).
+
+## Regression test wiring
+
+`tests/test_nest_rot.c` is registered as `test_nest_rot` in the Makefile
+`TEST_SUITES`, so `make test`, `make san`, and `scripts/wubu_regression_eval.sh`
+Gate N build and run it (the expected suite count is derived from
+`TEST_SUITES`). The finite-difference gradient check runs at relative
+tolerance `1e-3`; orthogonality, adjoint, identity-init, and matched-parameter
+control checks are unchanged.
 
 ## Build fix (fold into main)
 
-nvcc rejects two `extern __shared__` arrays with the same name but different
-types in one translation unit. The CUDA nest transition kernels now declare the
-double-precision scratch arrays as `dsmem` instead of `smem`, so the merge with
-main's `float smem[]` kernels compiles; launch shared-memory sizes are unchanged.
+Two issues blocked the merge with main and are fixed here:
+
+- `wubu_cuda_trainer_create` was missing the closing brace of the `ssm_on`
+  allocation block, which nested the rest of the translation unit; the brace is
+  restored so the nest allocation is independent of `ssm_on`.
+- nvcc rejects two `extern __shared__` arrays with the same name but different
+  types in one translation unit. The CUDA nest transition kernels now declare
+  the double-precision scratch arrays as `dsmem` instead of `smem`, so the
+  merge with main's `float smem[]` kernels compiles; launch shared-memory sizes
+  are unchanged.
 
 ## Related verification
 
 - `make -j2 wubu-fast`
 - `./scripts/check_all_headers.sh`
+- `make -j2 test_nest_rot`
 - `gcc -O2 -std=c11 -Iinclude tests/test_nest_rot.c src/wubu_nest_rot.c -lm -o /tmp/test_nest_rot && /tmp/test_nest_rot`
 - `python3 scripts/wubu_nest_transition_ab.py --train ... --steps 1000 --batch 32 --workers 2 --scale tiny --seeds 42,43,44`

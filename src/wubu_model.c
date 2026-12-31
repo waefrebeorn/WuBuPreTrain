@@ -3212,6 +3212,8 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
                       ? wubu_shell_curvature_init(&m->cfg, l)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
+        if (m->lo_nest_rot != SIZE_MAX)
+            wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
