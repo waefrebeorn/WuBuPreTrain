@@ -97,17 +97,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.9194; fineweb 2.3206
+- updating to baa3c1a; val BPC 1.932; fineweb 2.2984
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Shared input-output geodesic vocabulary decoding
 - Intrinsic Poincare RMSNorm and positional rotation (editing scripts/wubu_hyp_geom_ab.py)
 - Fix review findings: Make long context usable in the real model
 - Lorentz hyperboloid readout branch with Poincare bridge
 - Token-level hyperbolic-Euclidean-spherical routing (editing README.md, docs/MATH_GAP_MAP.md, scripts/wubu_efficiency_pareto.py, src/wubu_main.c)
 - Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing Makefile, include/wubu_continual_train.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_continual_train.c)
+- Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing .gitignore, Makefile, README.md, docs/NOW.md, include/wubu_continual_train.h)
 - Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 - Deep math pass (nn): read every file, turn gaps into measured experiments
 - Deep math pass (math): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
@@ -116,10 +115,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Deep math pass (tests): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 
 ## Recent results
-- swarm_l162_hive_quality_fix: GOAL G1 | OUTCOME win | METRIC hive_matched_lr_1e4_heldout_bpc 2.1741 -> 2.1571 (worker-reported)
 - swarm_l172_hive_gpu_throughput_fix: GOAL G3 | OUTCOME infra | METRIC cuda_probe_gates_enforced 0 -> 3 (worker-reported)
 - swarm_l146_audit_F2_1798628129: GOAL G5 | OUTCOME win | METRIC gate_F2_san_test_failures 2 -> 0 (worker-reported)
 - swarm_l166_audit_N_1798657219: GOAL G5 | OUTCOME win | METRIC Gate N test_standards_gate 70/166 -> 166/166 (suite now 71/71, raw self-test RC 256 -> 0) (worker-reported)
+- swarm_l177_math_geodesic_shared_decoding: GOAL G1 | OUTCOME negative | METRIC mean_paired_val_bpc 2.2016 -> 2.2099 (delta +0.0083, CI95 upper +0.0126) (worker-reported)
 - swarm_l164_usable_context: GOAL G7 | OUTCOME neutral | METRIC treatment_carry_bpc_128_to_1024 0.8722 -> 0.8552 (worker-reported)
 - swarm_l169_audit_S_1798637751: GOAL G5 | OUTCOME win | METRIC GateS_board_self_test 13/14 -> 14/14 (worker-reported)
 - swarm_l176_math_riemannian_readout_adam: GOAL G1 | OUTCOME neutral | METRIC wubu_val_mean_bpc 2.5578 -> 2.5714 (paired +0.0136, flag stays off) (worker-reported)
