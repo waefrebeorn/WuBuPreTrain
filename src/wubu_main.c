@@ -64,6 +64,30 @@
 #include <unistd.h>
 #include <sys/resource.h>
 
+static void continual_apply_hebb_cli(WuBuContinualCfg *ccfg, bool enabled,
+                                     const char *hebb_path, double lr,
+                                     double decay, double gate, double radius,
+                                     long nfeat, double gain)
+{
+    if (!enabled || !ccfg) return;
+    ccfg->hebb_enabled = true;
+    if (lr > 0.0) ccfg->hebb_cfg.lr = lr;
+    if (decay >= 0.0) ccfg->hebb_cfg.decay = decay;
+    if (gate >= 0.0) ccfg->hebb_cfg.gate = gate;
+    if (radius > 0.0) ccfg->hebb_cfg.ball_radius = radius;
+    if (nfeat > 0) ccfg->hebb_cfg.n_feat = (uint32_t)nfeat;
+    if (hebb_path) ccfg->hebb_path = hebb_path;
+    if (gain >= 0.0) ccfg->hebb_readout_gain = gain;
+}
+
+static int continual_hebb_readout_hook(void *user, const uint8_t *ctx,
+                                       size_t ctx_len, double gain,
+                                       float *logits, uint32_t vocab)
+{
+    return wubu_continual_session_hebb_bias(
+        (const WuBuContinualSession *)user, ctx, ctx_len, gain, logits, vocab);
+}
+
 static uint8_t *read_entire_file(const char *path, size_t *out_len)
 {
     FILE *fp = fopen(path, "rb");
@@ -3059,6 +3083,7 @@ static void print_usage(const char *prog)
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--geodesic-decode] [--geodesic-curv C] [--geodesic-tau F] [--geodesic-tau-min F] [--geodesic-tau-max F] [--geodesic-max-dist2 F]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
+           "             [--curv-moe-experts E] [--curv-moe-topk K] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--mla-rank R] [--mla-rope-dim D]  (DeepSeek-style latent KV cache)\n"
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
@@ -3066,7 +3091,7 @@ static void print_usage(const char *prog)
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
-           "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C]\n"
+           "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C] [--nested-balls K]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
            "             [--grad-accum N] [--accum-steps N] [--async-step] [--async-delay 1|2] [--async-max-staleness N] [--async-stale-decay F] [--async-grad-clip F] [--async-ef] [--sphere-layers] [--sphere-layers-sync] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
@@ -5339,6 +5364,12 @@ int main(int argc, char **argv)
     bool   fast_silu = false;
     bool   has_ffn_topk = false;
     int    ffn_topk = 0;
+    uint32_t curv_moe_experts = 0u;
+    uint32_t curv_moe_topk = 0u;
+    bool   curv_moe_euclid = false;
+    float  curv_moe_temp = 1.0f;
+    float  curv_moe_balance = 0.0f;
+    float  curv_moe_curv = 0.0f;
     bool   mtp_tie_head = false;
     bool   patch_local_rec = false;
     double ema_decay          = 0.0;
@@ -5735,6 +5766,7 @@ int main(int argc, char **argv)
     double       continual_hebb_gate = -1.0;
     double       continual_hebb_radius = -1.0;
     long         continual_hebb_nfeat = 0;
+    double       continual_hebb_gain = -1.0;
     const char  *continual_payload_path  = NULL;
     const char  *continual_response_path = NULL;
     const char  *continual_canary_path   = NULL;
@@ -6301,6 +6333,26 @@ int main(int argc, char **argv)
             if (v < 0) v = 0;
             ffn_topk = (int)v;
             has_ffn_topk = true;
+        }
+        else if (strcmp(argv[i], "--curv-moe-experts") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            curv_moe_experts = (v > 1) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--curv-moe-topk") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            curv_moe_topk = (v > 0) ? (uint32_t)v : 1u;
+        }
+        else if (strcmp(argv[i], "--curv-moe-euclid") == 0) {
+            curv_moe_euclid = true;
+        }
+        else if (strcmp(argv[i], "--curv-moe-temp") == 0 && i + 1 < argc) {
+            curv_moe_temp = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--curv-moe-balance") == 0 && i + 1 < argc) {
+            curv_moe_balance = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--curv-moe-curv") == 0 && i + 1 < argc) {
+            curv_moe_curv = (float)atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--mtp-tie-head") == 0)          mtp_tie_head = true;
         else if (strcmp(argv[i], "--patch-local-rec") == 0)       patch_local_rec = true;
@@ -7221,6 +7273,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--continual-hebb-gate") == 0 && i + 1 < argc) continual_hebb_gate = atof(argv[++i]);
         else if (strcmp(argv[i], "--continual-hebb-radius") == 0 && i + 1 < argc) continual_hebb_radius = atof(argv[++i]);
         else if (strcmp(argv[i], "--continual-hebb-nfeat") == 0 && i + 1 < argc) continual_hebb_nfeat = atol(argv[++i]);
+        else if (strcmp(argv[i], "--continual-hebb-gain") == 0 && i + 1 < argc) continual_hebb_gain = atof(argv[++i]);
         else if (strcmp(argv[i], "--continual-payload") == 0 && i + 1 < argc) continual_payload_path = argv[++i];
         else if (strcmp(argv[i], "--continual-response") == 0 && i + 1 < argc) continual_response_path = argv[++i];
         else if (strcmp(argv[i], "--continual-canary") == 0 && i + 1 < argc) continual_canary_path = argv[++i];
@@ -7746,6 +7799,7 @@ int main(int argc, char **argv)
         if (has_shell_schedule_decay) gpu_cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
         if (euclid_mode) gpu_cfg.euclidean_mode = 1u;
+        if (has_attn_window) gpu_cfg.attn_window = attn_window_cli;
         apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
@@ -8027,7 +8081,8 @@ int main(int argc, char **argv)
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
-                has_ff || fast_silu || has_ffn_topk || w4_product_head_split || any_wave3_override(&w3) ||
+                has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u ||
+                w4_product_head_split || any_wave3_override(&w3) ||
                 lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
@@ -8067,6 +8122,14 @@ int main(int argc, char **argv)
                 if (has_ff) ov.d_ff = (uint32_t)ff_width;
                 if (fast_silu) ov.fast_silu = 1u;
                 if (has_ffn_topk) ov.ffn_topk = (uint32_t)ffn_topk;
+                if (curv_moe_experts > 0u) {
+                    ov.curv_moe_experts = curv_moe_experts;
+                    ov.curv_moe_topk = curv_moe_topk;
+                    ov.curv_moe_euclid = curv_moe_euclid ? 1u : 0u;
+                    ov.curv_moe_temp = curv_moe_temp;
+                    ov.curv_moe_balance = curv_moe_balance;
+                    ov.curv_moe_curv_init = curv_moe_curv;
+                }
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
                 if (lorentz_readout_flag) ov.lorentz_readout = 1u;
@@ -8220,6 +8283,14 @@ int main(int argc, char **argv)
             if (has_ff) cfg.d_ff = (uint32_t)ff_width;
             if (fast_silu) cfg.fast_silu = 1u;
             if (has_ffn_topk) cfg.ffn_topk = (uint32_t)ffn_topk;
+            if (curv_moe_experts > 0u) {
+                cfg.curv_moe_experts = curv_moe_experts;
+                cfg.curv_moe_topk = curv_moe_topk;
+                cfg.curv_moe_euclid = curv_moe_euclid ? 1u : 0u;
+                cfg.curv_moe_temp = curv_moe_temp;
+                cfg.curv_moe_balance = curv_moe_balance;
+                cfg.curv_moe_curv_init = curv_moe_curv;
+            }
             if (mtp_tie_head) cfg.mtp_tie_head = 1u;
             if (patch_local_rec) cfg.patch_local_rec = 1u;
             apply_wave3_overrides(&cfg, &w3);
@@ -9254,15 +9325,10 @@ int main(int argc, char **argv)
         }
         WuBuContinualCfg ccfg;
         wubu_continual_train_default_cfg(&ccfg);
-        if (continual_hebb) {
-            ccfg.hebb_enabled = true;
-            if (continual_hebb_lr > 0.0) ccfg.hebb_cfg.lr = continual_hebb_lr;
-            if (continual_hebb_decay >= 0.0) ccfg.hebb_cfg.decay = continual_hebb_decay;
-            if (continual_hebb_gate >= 0.0) ccfg.hebb_cfg.gate = continual_hebb_gate;
-            if (continual_hebb_radius > 0.0) ccfg.hebb_cfg.ball_radius = continual_hebb_radius;
-            if (continual_hebb_nfeat > 0) ccfg.hebb_cfg.n_feat = (uint32_t)continual_hebb_nfeat;
-            if (continual_hebb_path) ccfg.hebb_path = continual_hebb_path;
-        }
+        continual_apply_hebb_cli(&ccfg, continual_hebb, continual_hebb_path,
+                                 continual_hebb_lr, continual_hebb_decay,
+                                 continual_hebb_gate, continual_hebb_radius,
+                                 continual_hebb_nfeat, continual_hebb_gain);
         continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
         if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
         WuBuContinualSession sess;
@@ -9724,6 +9790,31 @@ int main(int argc, char **argv)
             }
         }
 
+        WuBuContinualSession eval_hsess;
+        bool eval_hsess_active = false;
+        if (continual_hebb) {
+            WuBuContinualCfg hccfg;
+            wubu_continual_train_default_cfg(&hccfg);
+            continual_apply_hebb_cli(&hccfg, continual_hebb,
+                                     continual_hebb_path, continual_hebb_lr,
+                                     continual_hebb_decay, continual_hebb_gate,
+                                     continual_hebb_radius, continual_hebb_nfeat,
+                                     continual_hebb_gain);
+            wubu_continual_session_init(&eval_hsess);
+            if (wubu_continual_session_bind_hebb(&eval_hsess, &hccfg,
+                                                 m.cfg.vocab_size) != 0) {
+                fprintf(stderr, "ERROR: cannot load hebb sidecar %s\n",
+                        continual_hebb_path ? continual_hebb_path : "");
+                wubu_free(&m);
+                return 1;
+            }
+            eval_hsess_active = true;
+            wubu_model_set_logit_bias(&m, continual_hebb_readout_hook,
+                                      &eval_hsess,
+                                      hccfg.hebb_readout_gain,
+                                      hccfg.hebb_cfg.ctx_window);
+        }
+
         double overall_bpc = m.best_val_bpc, overall_ppl = 0.0;
         if (val_path) {
             size_t vlen = 0;
@@ -9754,6 +9845,27 @@ int main(int argc, char **argv)
                     }
                 }
                 free(vbuf);
+            }
+        }
+        if (m.cfg.curv_moe_experts > 0u && val_path) {
+            size_t lvlen = 0;
+            uint8_t *lvbuf = read_entire_file(val_path, &lvlen);
+            if (lvbuf) {
+                const size_t lE = (size_t)m.cfg.curv_moe_experts;
+                const size_t lL = (size_t)m.cfg.n_layers;
+                double *ld = (double *)calloc((lL * lE) > 0u ? (lL * lE) : 1u, sizeof(double));
+                if (ld && wubu_curv_moe_load_probe(&m, lvbuf, lvlen, 16, ld, lL * lE) == 0) {
+                    for (size_t l = 0; l < lL; l++) {
+                        double tot = 0.0;
+                        for (size_t e = 0; e < lE; e++) tot += ld[l * lE + e];
+                        printf("  curv_moe_loads layer=%zu experts=%zu :", l, lE);
+                        for (size_t e = 0; e < lE; e++)
+                            printf("%s%.4f", e ? "," : "", tot > 0.0 ? ld[l * lE + e] / tot : 0.0);
+                        printf("\n");
+                    }
+                }
+                free(ld);
+                free(lvbuf);
             }
         }
         if (val_domains) {
@@ -9804,6 +9916,7 @@ int main(int argc, char **argv)
                    sr.slop_score, sr.rep_8gram_ratio, sr.shannon_entropy, sr.unigram_kl, sr.self_bpc,
                    slop_rc ? "FAIL" : "PASS");
             if (slop_rc != 0) {
+                if (eval_hsess_active) wubu_continual_session_free(&eval_hsess);
                 wubu_free(&m);
                 return 2;
             }
@@ -9811,10 +9924,12 @@ int main(int argc, char **argv)
         if (kv_recall) {
             int krc = wubu_cli_kv_recall_run(&m.cfg, &kv_opts);
             if (krc != 0) {
+                if (eval_hsess_active) wubu_continual_session_free(&eval_hsess);
                 wubu_free(&m);
                 return 1;
             }
         }
+        if (eval_hsess_active) wubu_continual_session_free(&eval_hsess);
         wubu_free(&m);
         return 0;
     }
@@ -10006,15 +10121,13 @@ int main(int argc, char **argv)
                 }
                 WuBuContinualCfg ccfg;
                 wubu_continual_train_default_cfg(&ccfg);
-                if (continual_hebb) {
-                    ccfg.hebb_enabled = true;
-                    if (continual_hebb_lr > 0.0) ccfg.hebb_cfg.lr = continual_hebb_lr;
-                    if (continual_hebb_decay >= 0.0) ccfg.hebb_cfg.decay = continual_hebb_decay;
-                    if (continual_hebb_gate >= 0.0) ccfg.hebb_cfg.gate = continual_hebb_gate;
-                    if (continual_hebb_radius > 0.0) ccfg.hebb_cfg.ball_radius = continual_hebb_radius;
-                    if (continual_hebb_nfeat > 0) ccfg.hebb_cfg.n_feat = (uint32_t)continual_hebb_nfeat;
-                    if (continual_hebb_path) ccfg.hebb_path = continual_hebb_path;
-                }
+                continual_apply_hebb_cli(&ccfg, continual_hebb,
+                                         continual_hebb_path,
+                                         continual_hebb_lr, continual_hebb_decay,
+                                         continual_hebb_gate,
+                                         continual_hebb_radius,
+                                         continual_hebb_nfeat,
+                                         continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
                 WuBuContinualSession csess;
@@ -10074,6 +10187,7 @@ int main(int argc, char **argv)
             const uint8_t *locality = NULL;
             size_t locality_len = 0u;
             bool continual_repl = continual_train;
+            wubu_continual_session_init(&csess);
             if (continual_repl) {
                 if ((continual_canary_path &&
                      strcmp(continual_canary_path, "-") == 0) ||
@@ -10100,15 +10214,13 @@ int main(int argc, char **argv)
                     return 1;
                 }
                 wubu_continual_train_default_cfg(&ccfg);
-                if (continual_hebb) {
-                    ccfg.hebb_enabled = true;
-                    if (continual_hebb_lr > 0.0) ccfg.hebb_cfg.lr = continual_hebb_lr;
-                    if (continual_hebb_decay >= 0.0) ccfg.hebb_cfg.decay = continual_hebb_decay;
-                    if (continual_hebb_gate >= 0.0) ccfg.hebb_cfg.gate = continual_hebb_gate;
-                    if (continual_hebb_radius > 0.0) ccfg.hebb_cfg.ball_radius = continual_hebb_radius;
-                    if (continual_hebb_nfeat > 0) ccfg.hebb_cfg.n_feat = (uint32_t)continual_hebb_nfeat;
-                    if (continual_hebb_path) ccfg.hebb_path = continual_hebb_path;
-                }
+                continual_apply_hebb_cli(&ccfg, continual_hebb,
+                                         continual_hebb_path,
+                                         continual_hebb_lr, continual_hebb_decay,
+                                         continual_hebb_gate,
+                                         continual_hebb_radius,
+                                         continual_hebb_nfeat,
+                                         continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
                 wubu_continual_session_init(&csess);
@@ -10121,6 +10233,29 @@ int main(int argc, char **argv)
                     wubu_free(&m);
                     return 1;
                 }
+            }
+            if (continual_hebb) {
+                WuBuContinualCfg hccfg;
+                wubu_continual_train_default_cfg(&hccfg);
+                continual_apply_hebb_cli(&hccfg, continual_hebb,
+                                         continual_hebb_path,
+                                         continual_hebb_lr, continual_hebb_decay,
+                                         continual_hebb_gate,
+                                         continual_hebb_radius,
+                                         continual_hebb_nfeat,
+                                         continual_hebb_gain);
+                if (wubu_continual_session_bind_hebb(&csess, &hccfg,
+                                                     m.cfg.vocab_size) != 0) {
+                    fprintf(stderr, "ERROR: cannot load hebb sidecar %s\n",
+                            continual_hebb_path ? continual_hebb_path : "");
+                    free(canary_owned);
+                    free(locality_owned);
+                    wubu_free(&m);
+                    return 1;
+                }
+                wubu_model_set_logit_bias(&m, continual_hebb_readout_hook,
+                                          &csess, hccfg.hebb_readout_gain,
+                                          hccfg.hebb_cfg.ctx_window);
             }
             if (live_adapt_decision.mode == WUBU_LIVE_ADAPT_UNGATED_OPT_IN) {
                 fprintf(stderr,
@@ -10264,6 +10399,7 @@ int main(int argc, char **argv)
             }
             free(canary_owned);
             free(locality_owned);
+            wubu_continual_session_free(&csess);
             if (live_mode && adapted_any &&
                 live_adapt_decision.mode != WUBU_LIVE_ADAPT_READ_ONLY && save_path) {
                 if (wubu_save(&m, save_path, save_opt) != 0 ||
@@ -10283,6 +10419,32 @@ int main(int argc, char **argv)
             char *out = (char *)malloc(out_cap);
             if (!out) { wubu_free(&m); return 1; }
             double tps = 0.0;
+            WuBuContinualSession hsess;
+            bool hsess_active = false;
+            if (continual_hebb) {
+                WuBuContinualCfg hccfg;
+                wubu_continual_train_default_cfg(&hccfg);
+                continual_apply_hebb_cli(&hccfg, continual_hebb,
+                                         continual_hebb_path,
+                                         continual_hebb_lr, continual_hebb_decay,
+                                         continual_hebb_gate,
+                                         continual_hebb_radius,
+                                         continual_hebb_nfeat,
+                                         continual_hebb_gain);
+                wubu_continual_session_init(&hsess);
+                if (wubu_continual_session_bind_hebb(&hsess, &hccfg,
+                                                     m.cfg.vocab_size) != 0) {
+                    fprintf(stderr, "ERROR: cannot load hebb sidecar %s\n",
+                            continual_hebb_path ? continual_hebb_path : "");
+                    free(out);
+                    wubu_free(&m);
+                    return 1;
+                }
+                hsess_active = true;
+                wubu_model_set_logit_bias(&m, continual_hebb_readout_hook, &hsess,
+                                          hccfg.hebb_readout_gain,
+                                          hccfg.hebb_cfg.ctx_window);
+            }
 
             WuBuGuardPolicy gpolicy;
             wubu_guard_policy_default(&gpolicy);
@@ -10360,6 +10522,7 @@ int main(int argc, char **argv)
             }
 
             int guard_blocked = guardrails && gdec.action == WUBU_GUARD_BLOCK;
+            if (hsess_active) wubu_continual_session_free(&hsess);
             free(out);
             if (guard_blocked) {
                 fprintf(stderr, "ERROR: guarded generation blocked by policy\n");

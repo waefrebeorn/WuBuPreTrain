@@ -35,6 +35,7 @@ SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 import hf_omni_catalog as catalog
+import parquet_media as media
 
 WBOF_MAGIC = 0x464F4257  # 'W','B','O','F' little-endian
 MOD_TEXT = 0
@@ -246,37 +247,170 @@ def _write_manifest(path: str, records: list[dict], origin: str) -> None:
         json.dump(doc, handle, indent=2, sort_keys=True)
 
 
-def decode_omni_row(entry, cfg: catalog.StreamConfig) -> tuple[list, str]:
-    """Decode one row into deterministic (modality, bytes, meta) frames."""
+def _modality_from_name(key: str) -> str:
+    return media._name_modality(key)
+
+
+def _media_frame_modality(modality: str) -> int:
+    if modality == "audio":
+        return MOD_RAW_AUDIO
+    if modality == "video":
+        return MOD_VIDEO
+    return MOD_IMAGE
+
+
+def _fetch_media_url(url: str, cfg: catalog.StreamConfig) -> tuple:
+    if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+        return None, catalog.ERR_EMPTY_ROW
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "WuBu-Omni-Streamer/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=cfg.timeout_s) as response:
+            raw = response.read(cfg.max_frame_bytes + 1)
+    except (urllib.error.URLError, TimeoutError, ConnectionError,
+            http.client.HTTPException) as exc:
+        raise StreamError(catalog.ERR_OTHER, str(exc)) from exc
+    if len(raw) > cfg.max_frame_bytes:
+        return None, catalog.ERR_OVERSIZE
+    return raw, catalog.ERR_OK
+
+
+def _array_to_wav_pcm16(samples, sampling_rate: int) -> bytes:
+    """Convert a float/int sample list to a mono PCM16 WAV container."""
+    import array as _array
+
+    pcm = _array.array("h")
+    for sample in samples:
+        value = float(sample)
+        if 0.0 <= value <= 1.0 or -1.0 <= value <= 0.0:
+            value = max(-1.0, min(1.0, value)) * 32767.0
+        pcm.append(int(max(-32767, min(32767, round(value)))))
+    payload = pcm.tobytes()
+    rate = max(1, int(sampling_rate or 16000))
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + len(payload), b"WAVE", b"fmt ", 16, 1, 1,
+        rate, rate * 2, 2, 16, b"data", len(payload))
+    return header + payload
+
+
+def _decode_media_value(value, modality: str, cfg: catalog.StreamConfig) -> tuple:
+    """Resolve inline media bytes (base64, src URL, PCM array, or nested list)."""
+    frames: list[tuple[int, bytes, dict]] = []
+    if value is None:
+        return frames, catalog.ERR_OK
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return frames, catalog.ERR_OK
+        if text.lower().startswith(("http://", "https://")):
+            raw, code = _fetch_media_url(text, cfg)
+            if code != catalog.ERR_OK:
+                return [], code
+        else:
+            raw, code = catalog.decode_base64_strict(text, cfg.max_frame_bytes)
+            if code != catalog.ERR_OK:
+                return [], code
+        frames.append((_media_frame_modality(modality), raw,
+                       {"codec": media.sniff_media_codec(raw)}))
+        return frames, catalog.ERR_OK
+    if isinstance(value, dict):
+        if isinstance(value.get("bytes"), str):
+            raw, code = catalog.decode_base64_strict(
+                value["bytes"], cfg.max_frame_bytes)
+            if code != catalog.ERR_OK:
+                return [], code
+            frames.append((_media_frame_modality(modality), raw,
+                           {"codec": media.sniff_media_codec(raw)}))
+            return frames, catalog.ERR_OK
+        if isinstance(value.get("src"), str):
+            raw, code = _fetch_media_url(value["src"], cfg)
+            if code != catalog.ERR_OK:
+                return [], code
+            frames.append((_media_frame_modality(modality), raw,
+                           {"codec": media.sniff_media_codec(raw)}))
+            return frames, catalog.ERR_OK
+        if isinstance(value.get("array"), (list, tuple)):
+            rate = int(value.get("sampling_rate") or 16000)
+            raw = _array_to_wav_pcm16(value["array"], rate)
+            frames.append((MOD_RAW_AUDIO, raw,
+                           {"codec": "wav", "meta_sr": rate}))
+            return frames, catalog.ERR_OK
+        for key in ("image", "audio", "video"):
+            if key in value:
+                sub_modality = key if modality not in media.MEDIA_MODALITIES else modality
+                sub_frames, code = _decode_media_value(value[key], sub_modality, cfg)
+                if code != catalog.ERR_OK:
+                    return [], code
+                frames.extend(sub_frames)
+        return frames, catalog.ERR_OK
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            sub_frames, code = _decode_media_value(item, modality, cfg)
+            if code != catalog.ERR_OK:
+                return [], code
+            frames.extend(sub_frames)
+        return frames, catalog.ERR_OK
+    return frames, catalog.ERR_OK
+
+
+def _column_modality_map(columns) -> dict:
+    out = {}
+    for column in columns or []:
+        if isinstance(column, dict) and column.get("name"):
+            out[str(column["name"])] = str(column.get("modality") or "")
+    return out
+
+
+def decode_omni_row(entry, cfg: catalog.StreamConfig, columns=None) -> tuple[list, str]:
+    """Decode one row into deterministic (modality, bytes, meta) frames.
+
+    Frames are emitted in the row's column order; every frame of the same row
+    shares the stream timestamp so image+caption, audio+transcript+emotion and
+    video+audio+text pairs stay paired in the shared encoder-decoder.
+    """
     if not isinstance(entry, dict):
         return [], catalog.ERR_EMPTY_ROW
     row = entry.get("row", {})
     validated, code = catalog.validate_row(row, cfg)
     if validated is None:
         return [], code
+    column_map = _column_modality_map(columns)
     frames: list[tuple[int, bytes, dict]] = []
     for key, value in validated.items():
-        if isinstance(value, str):
-            if not value.strip():
+        modality = column_map.get(str(key)) or _modality_from_name(str(key))
+        if modality in media.MEDIA_MODALITIES:
+            media_frames, media_code = _decode_media_value(value, modality, cfg)
+            if media_code != catalog.ERR_OK:
+                return [], media_code
+            frames.extend(media_frames)
+            continue
+        if isinstance(value, str) or (
+                isinstance(value, (list, tuple)) and modality in ("text", "caption", "transcript")):
+            if modality in ("id", "path", "bbox", "timestamp", "label", "scalar"):
                 continue
-            try:
-                raw = value.encode("utf-8", "strict")
-            except UnicodeEncodeError:
-                return [], catalog.ERR_MALFORMED_UNICODE
-            if len(raw) > cfg.max_row_bytes:
-                return [], catalog.ERR_OVERSIZE
-            entropy = catalog.byte_entropy(raw)
-            if not math.isfinite(entropy):
-                return [], catalog.ERR_NONFINITE
-            if entropy < cfg.min_entropy - 1e-12 or entropy > cfg.max_entropy + 1e-12:
-                return [], catalog.ERR_ENTROPY_RANGE
-            frames.append((MOD_TEXT, raw, {}))
-        elif isinstance(value, dict) and isinstance(value.get("bytes"), str):
-            raw, b64_code = catalog.decode_base64_strict(value["bytes"], cfg.max_frame_bytes)
-            if raw is None:
-                return [], b64_code
-            modality = MOD_RAW_AUDIO if "audio" in key.lower() else MOD_IMAGE
-            frames.append((modality, raw, {}))
+            values = [value] if isinstance(value, str) else [
+                item for item in value if isinstance(item, str)]
+            for text_value in values:
+                if not text_value.strip():
+                    continue
+                try:
+                    raw = text_value.encode("utf-8", "strict")
+                except UnicodeEncodeError:
+                    return [], catalog.ERR_MALFORMED_UNICODE
+                if len(raw) > cfg.max_row_bytes:
+                    return [], catalog.ERR_OVERSIZE
+                entropy = catalog.byte_entropy(raw)
+                if not math.isfinite(entropy):
+                    return [], catalog.ERR_NONFINITE
+                if entropy < cfg.min_entropy - 1e-12 or entropy > cfg.max_entropy + 1e-12:
+                    return [], catalog.ERR_ENTROPY_RANGE
+                frames.append((MOD_TEXT, raw, {}))
+        elif isinstance(value, dict):
+            # legacy inline media dicts without schema classification
+            media_frames, media_code = _decode_media_value(value, modality, cfg)
+            if media_code == catalog.ERR_OK:
+                frames.extend(media_frames)
     if not frames:
         return [], catalog.ERR_EMPTY_ROW
     return frames, catalog.ERR_OK
@@ -288,7 +422,8 @@ def stream_hf_rows(dataset: str, config: str, split: str, limit: int, out,
                    manifest_path: str = "", manifest_out: str = "",
                    checkpoint_in: str = "", checkpoint_out: str = "",
                    source_revision: str = "", source_license: str = "",
-                   fetch_fn=None, decoder=None) -> int:
+                   fetch_fn=None, decoder=None,
+                   column_columns=None) -> int:
     """Batched prefetch + parallel decode with deterministic merge order."""
     cfg = (cfg or catalog.StreamConfig()).validate()
     stats = counters or catalog.StreamCounters(cfg.fingerprint(), cfg.history_max_codes)
@@ -325,7 +460,10 @@ def stream_hf_rows(dataset: str, config: str, split: str, limit: int, out,
     buffer = catalog.BoundedByteBuffer(max(64, cfg.max_buffer_bytes))
     fetch = fetch_fn or (lambda page_offset, page_length: _fetch_page(
         dataset, config, split, page_offset, page_length, cfg))
-    decode = decoder or decode_omni_row
+    if decoder is None and column_columns:
+        decode = lambda entry, _cfg: decode_omni_row(entry, _cfg, column_columns)
+    else:
+        decode = decoder or decode_omni_row
     emitted = 0
     rows_left = limit
     page_cursor = start_offset
@@ -455,6 +593,104 @@ def stream_hf_rows(dataset: str, config: str, split: str, limit: int, out,
     return emitted
 
 
+def load_atlas_media_entries(atlas_path: str, domains=None) -> list:
+    """Return atlas entries that carry real inline media columns."""
+    with open(atlas_path, "r", encoding="utf-8") as handle:
+        atlas = json.load(handle)
+    wanted = {d.strip() for d in (domains or []) if d.strip()}
+    entries = []
+    for domain, stages in (atlas.get("domains") or {}).items():
+        if wanted and domain not in wanted:
+            continue
+        if not isinstance(stages, dict):
+            continue
+        for stage, modalities in stages.items():
+            if not isinstance(modalities, dict):
+                continue
+            for modality, items in modalities.items():
+                if not isinstance(items, list):
+                    continue
+                for entry in items:
+                    if not isinstance(entry, dict):
+                        continue
+                    if str(entry.get("role", "train")) != "train":
+                        continue
+                    columns = entry.get("columns") or []
+                    media_columns = [
+                        col for col in columns
+                        if isinstance(col, dict)
+                        and str(col.get("modality") or "") in media.MEDIA_MODALITIES
+                    ]
+                    if not media_columns:
+                        continue
+                    entries.append({
+                        "dataset": str(entry.get("dataset") or ""),
+                        "config": str(entry.get("config") or "default"),
+                        "split": str(entry.get("split") or "train"),
+                        "domain": domain,
+                        "stage": stage,
+                        "modality": modality,
+                        "license": str(entry.get("license") or ""),
+                        "columns": columns,
+                        "media_columns": media_columns,
+                    })
+    return entries
+
+
+def stream_atlas_media(atlas_path: str, domains: list, limit: int, out,
+                       cfg: catalog.StreamConfig | None = None,
+                       counters: catalog.StreamCounters | None = None,
+                       limit_per_dataset: int = 0) -> dict:
+    """Stream each atlas media entry through the shared WBOF encoder path."""
+    cfg = (cfg or catalog.StreamConfig()).validate()
+    stats = counters or catalog.StreamCounters(cfg.fingerprint(), cfg.history_max_codes)
+    entries = load_atlas_media_entries(atlas_path, domains)
+    report = {"datasets": [], "frames": 0, "rows": 0, "media_datasets": 0, "errors": []}
+    remaining = limit
+    per_dataset = limit_per_dataset or limit
+    for entry in entries:
+        if remaining <= 0:
+            break
+        dataset_limit = min(remaining, per_dataset)
+        if dataset_limit <= 0:
+            break
+        before = stats.rows_emitted
+        before_frames = stats.frames_emitted
+        try:
+            stream_hf_rows(
+                entry["dataset"], entry["config"], entry["split"], dataset_limit,
+                out, cfg=cfg, counters=stats,
+                source_revision="atlas",
+                source_license=entry.get("license") or "unknown",
+                column_columns=entry["columns"])
+        except Exception as exc:
+            stats.record(catalog.ERR_OTHER)
+            report["errors"].append({
+                "dataset": entry["dataset"], "config": entry["config"],
+                "error": "%s: %s" % (type(exc).__name__, str(exc)[:200]),
+            })
+            continue
+        emitted = stats.rows_emitted - before
+        frames = stats.frames_emitted - before_frames
+        remaining -= emitted
+        report["rows"] += emitted
+        report["frames"] += frames
+        if emitted > 0:
+            report["media_datasets"] += 1
+        report["datasets"].append({
+            "dataset": entry["dataset"],
+            "config": entry["config"],
+            "split": entry["split"],
+            "domain": entry["domain"],
+            "modality": entry["modality"],
+            "rows": emitted,
+            "frames": frames,
+            "media_columns": [c.get("name") for c in entry["media_columns"]],
+        })
+    out.flush()
+    return report
+
+
 def config_from_namespace(args) -> catalog.StreamConfig:
     return catalog.StreamConfig(
         batch_rows=args.page_size,
@@ -506,6 +742,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--checkpoint-out", default="")
     ap.add_argument("--source-revision", default="")
     ap.add_argument("--source-license", default="")
+    ap.add_argument("--atlas", default="",
+                    help="Stream media columns from data/atlas/atlas.json")
+    ap.add_argument("--atlas-domains", default="audio_speech,vision_rgb,video_omni")
+    ap.add_argument("--atlas-limit-per-dataset", type=int, default=1)
     ap.add_argument("--stats-json", default="")
     ap.add_argument("--stats-jsonl", default="")
     return ap
@@ -896,6 +1136,9 @@ def main(argv: list[str] | None = None) -> int:
         "split": args.split,
         "limit": args.limit,
     }
+    if args.atlas:
+        extra["atlas"] = args.atlas
+        extra["atlas_domains"] = args.atlas_domains
     out = sys.stdout.buffer
     rc = 0
     try:
@@ -905,6 +1148,20 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(f"[stream_omni] regression gate failed: {gate_detail}\n")
                 return 1
             emit_offline_sample(out, args.limit, cfg=cfg, counters=stats)
+        elif args.atlas:
+            domains = [d.strip() for d in args.atlas_domains.split(",") if d.strip()]
+            try:
+                report = stream_atlas_media(
+                    args.atlas, domains, args.limit, out, cfg=cfg, counters=stats,
+                    limit_per_dataset=args.atlas_limit_per_dataset)
+                sys.stderr.write(
+                    f"[stream_omni] atlas media rows={report['rows']} "
+                    f"frames={report['frames']} datasets={report['media_datasets']}\n")
+            except BrokenPipeError:
+                _silence_broken_stdout()
+            except StreamError as exc:
+                sys.stderr.write(f"[stream_omni] {exc}\n")
+                rc = 3
         else:
             try:
                 stream_hf_rows(

@@ -253,6 +253,14 @@ typedef struct WuBuConfig {
     uint32_t output_ngram_ban;         /* n>=2: hard-ban already-emitted n-grams */
     float    output_drift_clip;        /* >0.0: L2 ceiling on carried hidden state */
     uint32_t output_drift_interval;    /* >0: enforce the drift clip every K steps */
+    /* Mixture-of-curvature sparse FFN (HELM-MiCE). All 0 = exact parity. */
+    uint32_t curv_moe_experts;         /* E > 0: routed Poincare experts per layer */
+    uint32_t curv_moe_topk;            /* k active experts per token (0 -> 1) */
+    uint32_t curv_moe_euclid;          /* 1: Euclidean-MoE control arm */
+    float    curv_moe_temp;            /* router temperature (> 0, default 1) */
+    float    curv_moe_balance;         /* auxiliary load-balance weight */
+    float    curv_moe_curv_init;       /* initial expert curvature (0 -> floor) */
+    float    curv_moe_bias_rate;       /* aux-loss-free bias step rate (>0 enables) */
     /* Shared input/output Poincare geodesic vocabulary decoding (off by default).
      * logits[t,v] = -d_c(exp_0^c(xf_t), exp_0^c(emb_v))^2 / tau with a learned
      * positive tau = exp(log_tau) clamped to [tau_min, tau_max] and a squared
@@ -264,6 +272,13 @@ typedef struct WuBuConfig {
     float    geodesic_tau_max;         /* upper clamp for the learned tau */
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
 } WuBuConfig;
+
+/* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
+ * `ctx` is the trailing context ending at the current position; the callback
+ * may add to `logits[vocab]` in place.  Used by generation and inference eval,
+ * never by training. */
+typedef int (*WuBuLogitBiasFn)(void *user, const uint8_t *ctx, size_t ctx_len,
+                               double gain, float *logits, uint32_t vocab);
 
 typedef struct WuBuModel {
     WuBuConfig cfg;
@@ -386,6 +401,9 @@ typedef struct WuBuModel {
     size_t         lo_ssm_gate_b;
     size_t         lo_ssm_in_w;
     size_t         lo_ssm_in_b;
+    /* Mixture-of-curvature expert router offsets (SIZE_MAX when disabled) */
+    size_t         lo_moe_proto;         /* E * D expert centroids */
+    size_t         lo_moe_curv;          /* E raw expert curvatures */
     /* Nested multi-ball SSM per-layer offsets (SIZE_MAX when nested_balls == 1) */
     size_t         lo_ssm_nested_curv;
     size_t         lo_ssm_nested_gate;
@@ -396,7 +414,17 @@ typedef struct WuBuModel {
     uint32_t       mother_seed_tensors_absorbed;
     float          mother_seed_spectral_energy;
     void          *distill;              /* Plato's Key manifold distillation state (NULL when off) */
+    /* Optional live logit-bias readout hook (runtime only; never serialized). */
+    WuBuLogitBiasFn logit_bias_fn;
+    void           *logit_bias_user;
+    double          logit_bias_gain;
+    uint32_t        logit_bias_ctx_window;
 } WuBuModel;
+
+/* Install or clear the runtime logit-bias hook.  `ctx_window` is the number of
+ * trailing context bytes passed to the callback (0 = no context). */
+void wubu_model_set_logit_bias(WuBuModel *m, WuBuLogitBiasFn fn, void *user,
+                               double gain, uint32_t ctx_window);
 
 /* ------------------------------------------------------------------------- *
  * Plato's Key Manifold Distillation ("Manifold Theft").
@@ -1163,6 +1191,10 @@ typedef struct {
     double contained_fraction; /* fraction of positions strictly < 1.0 - eps */
     size_t positions_checked;
 } WuBuBallContainmentReport;
+
+/* Per-layer routed-token load report for the curv_moe sparse experts. */
+int wubu_curv_moe_load_probe(const WuBuModel *m, const uint8_t *data, size_t data_len,
+                             int max_seqs, double *out_loads, size_t cap);
 
 int wubu_eval_bytes_nograd(const WuBuModel *m,
                            const uint8_t *data,

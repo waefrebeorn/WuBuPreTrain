@@ -39,10 +39,15 @@ product with the query feature.  The sidecar is a magic/format binary file;
 loads reject non-finite values or any row outside the ball.
 
 The live wiring is the continual trainer: `WuBuContinualCfg.hebb_enabled`
-creates the memory lazily in the session, and only a committed verified-win
-interaction (`wubu_continual_interact`) writes prefix-to-next-byte
-associations.  `wubu_continual_session_hebb_bias` is the readout hook for the
-live decoder.  It is off by default and enabled through `--continual-hebb`.
+binds the memory lazily in the session (`wubu_continual_session_bind_hebb`),
+loading `--continual-hebb-path` when it exists and failing closed on a
+corrupt/incompatible sidecar instead of silently zeroing prior state.  Only a
+committed verified-win interaction (`wubu_continual_interact`) writes
+prefix-to-next-byte associations and persists the sidecar.  The readout
+`wubu_continual_session_hebb_bias` is installed as a `WuBuModel` logit-bias
+hook for live generation and inference evaluation (`--continual-hebb`,
+`--continual-hebb-gain`, default gain 0.02).  It is off by default and enabled
+through `--continual-hebb`.
 
 ### 2. SHA-256 hash-chained provenance (`WuBuChainLedger`)
 
@@ -51,9 +56,13 @@ appends one `WuBuChainRecord` with seq, interaction id, admitted/committed/
 rolled-back/rejected flags, pre/post state hashes and pre/post target BPC.
 Each row's digest is `SHA-256(tag || row fields || prev_hash)`; the first row
 chains from 32 zero bytes.  `wubu_chain_verify` recomputes the whole chain and
-`wubu_chain_load_jsonl` rejects an edited, removed or reordered row.
-`wubu_chain_append_jsonl` only appends new rows so the on-disk log stays
-append-only.  The path is configured with `--continual-ledger`.
+`wubu_chain_load_jsonl` rejects an edited or reordered row.  A companion
+`<path>.anchor` file stores the row count and tip digest so a trailing
+truncation or emptied ledger is rejected on attach; the anchor is rewritten
+after each successful append.  `wubu_chain_append_jsonl` only appends new rows
+so the on-disk log stays append-only, and append failure is propagated out of
+`wubu_continual_interact` instead of being discarded.  The path is configured
+with `--continual-ledger`.
 
 ### 3. Bounded recurrent state candidate
 

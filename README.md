@@ -783,6 +783,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
+- 2026-12-31: added `--curv-moe-experts/--curv-moe-topk` HELM-MiCE sparse per-expert Poincare-curvature experts in the live FFN path (default off; CPU 3-seed 2M-token pilot negative on the strict rule: −0.0739 BPC vs active-matched dense but no Pareto win and not significant vs Euclidean-MoE) ([docs/CURV_MOE_PILOT.md](docs/CURV_MOE_PILOT.md)).
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
@@ -830,10 +831,6 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
-- 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
-
-- 2026-12-31: folded into main: swarm-l190-math-deep-tests.
-
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 - 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; off by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
 - 2026-12-31: opt-in Lorentz hyperboloid readout (`--lorentz-readout`, default off) wired with exact Poincare↔hyperboloid maps, Minkowski scoring and analytic gradients; CPU pilot +0.0009 BPC worse and slower, GPU A/B pending ([docs/LORENTZ_READOUT.md](docs/LORENTZ_READOUT.md)).
@@ -841,3 +838,15 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l196-math-manifold-fd-metric-selfcheck, swarm-l180-math-lorentz-readout-branch, swarm-l197-math-deep-signal-fix, swarm-l192-math-nested-ball-curvature-ladder.
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l200-data-atlas.
+
+- 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
+
+- 2026-12-31: data atlas now records per-column media modalities/codecs from Parquet footers and streams inline image/audio/video bytes through the WBOF adapter ([docs/DATA_ATLAS.md](docs/DATA_ATLAS.md)).
+
+- 2026-12-31: folded into main: swarm-l200-data-atlas, swarm-l193-math-nested-multiball-ssm, swarm-l195-beast-box-absorb-fix.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
+
+- 2026-12-31: folded into main: swarm-l200-data-atlas.
