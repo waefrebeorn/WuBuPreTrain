@@ -273,6 +273,13 @@ typedef struct WuBuConfig {
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
 } WuBuConfig;
 
+/* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
+ * `ctx` is the trailing context ending at the current position; the callback
+ * may add to `logits[vocab]` in place.  Used by generation and inference eval,
+ * never by training. */
+typedef int (*WuBuLogitBiasFn)(void *user, const uint8_t *ctx, size_t ctx_len,
+                               double gain, float *logits, uint32_t vocab);
+
 typedef struct WuBuModel {
     WuBuConfig cfg;
     size_t         n_params;
@@ -407,7 +414,17 @@ typedef struct WuBuModel {
     uint32_t       mother_seed_tensors_absorbed;
     float          mother_seed_spectral_energy;
     void          *distill;              /* Plato's Key manifold distillation state (NULL when off) */
+    /* Optional live logit-bias readout hook (runtime only; never serialized). */
+    WuBuLogitBiasFn logit_bias_fn;
+    void           *logit_bias_user;
+    double          logit_bias_gain;
+    uint32_t        logit_bias_ctx_window;
 } WuBuModel;
+
+/* Install or clear the runtime logit-bias hook.  `ctx_window` is the number of
+ * trailing context bytes passed to the callback (0 = no context). */
+void wubu_model_set_logit_bias(WuBuModel *m, WuBuLogitBiasFn fn, void *user,
+                               double gain, uint32_t ctx_window);
 
 /* ------------------------------------------------------------------------- *
  * Plato's Key Manifold Distillation ("Manifold Theft").

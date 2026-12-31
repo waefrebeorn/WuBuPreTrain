@@ -8,6 +8,7 @@
  */
 #include "wubu_hebb_mem.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,8 +179,9 @@ int wubu_hebb_learn_gated(WuBuHebbMem *mem, const uint8_t *ctx, size_t n,
     hebb_ball_log0(row, F, R, mem->tangent);
     const double rate = mem->cfg.lr * gate;
     for (uint32_t j = 0; j < F; j++) {
-        mem->tangent[j] = (1.0 - mem->cfg.decay) * mem->tangent[j]
-                        + rate * x[j];
+        const double u = mem->tangent[j];
+        mem->tangent[j] = (1.0 - mem->cfg.decay) * u
+                        + rate * (x[j] - mem->cfg.decay * u);
     }
     hebb_ball_exp0(mem->tangent, F, R, row);
     mem->updates++;
@@ -600,5 +602,73 @@ int wubu_chain_load_jsonl(WuBuChainLedger *log, const char *path)
     free(log->rows);
     *log = tmp;
     log->flushed = log->len;
+    return 0;
+}
+
+#define WUBU_CHAIN_ANCHOR_MAGIC "WUBUCHA1"
+#define WUBU_CHAIN_ANCHOR_BYTES (8u + 8u + WUBU_HEBB_DIGEST_BYTES)
+
+static int chain_anchor_path(char *out, size_t cap, const char *path)
+{
+    if (!out || !path || !path[0]) return -1;
+    int n = snprintf(out, cap, "%s.anchor", path);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+int wubu_chain_write_anchor(const WuBuChainLedger *log, const char *path)
+{
+    if (!log || !path || !path[0]) return -1;
+    char apath[1024];
+    char tpath[1040];
+    if (chain_anchor_path(apath, sizeof(apath), path) != 0) return -1;
+    int tn = snprintf(tpath, sizeof(tpath), "%s.tmp", apath);
+    if (tn <= 0 || (size_t)tn >= sizeof(tpath)) return -1;
+    FILE *fp = fopen(tpath, "wb");
+    if (!fp) return -1;
+    uint8_t head[WUBU_HEBB_DIGEST_BYTES];
+    memset(head, 0, sizeof(head));
+    uint64_t count = (uint64_t)wubu_chain_len(log);
+    if (wubu_chain_head(log, head) != 0) {
+        fclose(fp);
+        remove(tpath);
+        return -1;
+    }
+    uint8_t buf[WUBU_CHAIN_ANCHOR_BYTES];
+    memcpy(buf, WUBU_CHAIN_ANCHOR_MAGIC, 8u);
+    memcpy(buf + 8u, &count, 8u);
+    memcpy(buf + 16u, head, WUBU_HEBB_DIGEST_BYTES);
+    int ok = fwrite(buf, 1, sizeof(buf), fp) == sizeof(buf);
+    if (fclose(fp) != 0) ok = 0;
+    if (!ok) {
+        remove(tpath);
+        return -1;
+    }
+    if (rename(tpath, apath) != 0) {
+        remove(tpath);
+        return -1;
+    }
+    return 0;
+}
+
+int wubu_chain_check_anchor(const WuBuChainLedger *log, const char *path)
+{
+    if (!log || !path || !path[0]) return -1;
+    char apath[1024];
+    if (chain_anchor_path(apath, sizeof(apath), path) != 0) return -1;
+    FILE *fp = fopen(apath, "rb");
+    if (!fp) return (errno == ENOENT) ? 1 : -1;
+    uint8_t buf[WUBU_CHAIN_ANCHOR_BYTES];
+    int ok = fread(buf, 1, sizeof(buf), fp) == sizeof(buf);
+    int extra = fgetc(fp);
+    fclose(fp);
+    if (!ok || extra != EOF) return -1;
+    if (memcmp(buf, WUBU_CHAIN_ANCHOR_MAGIC, 8u) != 0) return -1;
+    uint64_t count = 0u;
+    memcpy(&count, buf + 8u, 8u);
+    if (count != (uint64_t)wubu_chain_len(log)) return -1;
+    uint8_t head[WUBU_HEBB_DIGEST_BYTES];
+    memset(head, 0, sizeof(head));
+    if (wubu_chain_head(log, head) != 0) return -1;
+    if (memcmp(head, buf + 16u, WUBU_HEBB_DIGEST_BYTES) != 0) return -1;
     return 0;
 }

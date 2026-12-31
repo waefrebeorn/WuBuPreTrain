@@ -33,6 +33,7 @@ extern "C" {
 #define WUBU_CONTINUAL_TRAIN_ERR_ARG   (-1)
 #define WUBU_CONTINUAL_TRAIN_ERR_NOMEM (-2)
 #define WUBU_CONTINUAL_TRAIN_ERR_EVAL  (-3)
+#define WUBU_CONTINUAL_TRAIN_ERR_LEDGER (-4)
 
 #define WUBU_CONTINUAL_TRAIN_REASON_MAX 192u
 
@@ -93,6 +94,7 @@ typedef struct {
     bool         hebb_enabled;
     WuBuHebbCfg  hebb_cfg;
     const char  *hebb_path;
+    double       hebb_readout_gain; /* logit bias scale for the live readout */
 } WuBuContinualCfg;
 
 typedef struct {
@@ -178,6 +180,12 @@ void wubu_continual_session_free(WuBuContinualSession *session);
 int  wubu_continual_session_hebb_bias(const WuBuContinualSession *session,
                                       const uint8_t *ctx, size_t ctx_len,
                                       double gain, float *logits, uint32_t vocab);
+/* Ensure the session's fast-weight memory is loaded from cfg->hebb_path when
+ * present (or created fresh when absent).  A corrupt/incompatible sidecar is
+ * fatal and returns non-zero; it is never silently replaced by zero weights. */
+int  wubu_continual_session_bind_hebb(WuBuContinualSession *session,
+                                      const WuBuContinualCfg *cfg,
+                                      uint32_t vocab);
 
 /* Admission gate.  Returns 1 when the interaction may touch a shadow update,
  * 0 when it must be rejected; reason and category flags describe the result. */
