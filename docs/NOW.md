@@ -145,3 +145,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l218_math_nest_transition_core_fix: GOAL G1 | OUTCOME neutral | METRIC nest_rot_in_TEST_SUITES 0 -> 1 (worker-reported)
 - swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC gate_FE_scheduled 0 -> 1 (worker-reported)
 - swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
+- swarm_l239_math_deep_nn_fix: GOAL G1 | OUTCOME win | METRIC stale_nn_inventory_citations 14 -> 0 (worker-reported)
