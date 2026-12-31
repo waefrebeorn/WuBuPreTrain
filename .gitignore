@@ -77,6 +77,8 @@ test_flex_infer_mtp_exact_san
 
 # Downloaded benchmark datasets & corpus (reproducible via 'make data' / 'make corpus')
 data/
+!data/atlas/
+!data/atlas/atlas.json
 
 # Public show-and-tell reports (reproducible via scripts/wubu_public_showcase.sh)
 showcase/
