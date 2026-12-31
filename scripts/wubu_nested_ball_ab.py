@@ -6,12 +6,14 @@ Arms (identical seed, steps, batch, ctx, lr and corpus):
   nested  : --nested-balls K   K nested balls, golden-chain radii, softmax
                                gating over ball outputs
 
-The nested arm funds the extra ball parameters by a width reduction
-(``--nested-ff``) so both arms sit at the same total parameter budget.
+The nested arm may reduce FF width with ``--nested-ff`` (default 0 keeps the
+control width), but the harness fail-closes the win gate unless both arms
+record the exact same token count per seed and stay within the 0.05%
+matched-parameter tolerance.
 Win rule (docs/MATH_GAP_MAP.md / docs/NESTED_MULTIBALL_SSM.md):
 mean paired BPC delta <= -0.010, 95% CI upper bound < 0, no domain worse than
-+0.010 BPC, max_bn2 < 0.95 and no Pareto regression in params, resident
-bytes, latency/token or energy/token.
++0.010 BPC, max_bn2 < 0.95, exact matched tokens, matched params and no Pareto
+regression in params, resident bytes, latency/token or energy/token.
 """
 from __future__ import annotations
 
@@ -121,6 +123,36 @@ def pareto_measure(binary, ckpt, seed, args, out_json):
         return None
 
 
+def win_rule(mean_delta, ci_hi, worst_domain, max_bn2, params_match,
+             tokens_match, pareto_regressions):
+    return bool(tokens_match and mean_delta <= -0.010 and ci_hi < 0.0
+                and worst_domain <= 0.010 and max_bn2 < 0.95
+                and params_match and not pareto_regressions)
+
+
+def self_test():
+    good = dict(mean_delta=-0.02, ci_hi=-0.005, worst_domain=-0.001,
+                max_bn2=0.5, params_match=True, pareto_regressions=[])
+    checks = [
+        ("matched tokens win", win_rule(tokens_match=True, **good), True),
+        ("mismatched tokens never win",
+         win_rule(tokens_match=False, **good), False),
+        ("unmatched params never win",
+         win_rule(tokens_match=True, **{**good, "params_match": False}), False),
+        ("pareto regression never wins",
+         win_rule(tokens_match=True,
+                  **{**good, "pareto_regressions": [{"axis": "latency_per_token"}]}),
+         False),
+    ]
+    failed = 0
+    for name, got, want in checks:
+        ok = got is want
+        print("[self-test] %s: %s" % (name, "ok" if ok else "FAIL"))
+        if not ok:
+            failed += 1
+    return 0 if failed == 0 else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="./wubu_fast")
@@ -142,8 +174,12 @@ def main():
     ap.add_argument("--pareto-warmups", type=int, default=3)
     ap.add_argument("--pareto-trials", type=int, default=9)
     ap.add_argument("--domains", default=
-                    "wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt")
+                    "wubu=data/wubu_val.txt,fineweb=data/val_fineweb_edu.txt")
+    ap.add_argument("--self-test", action="store_true",
+                    help="check the fail-closed win rule and exit")
     args = ap.parse_args()
+    if args.self_test:
+        sys.exit(self_test())
     args.train = str((ROOT / args.train).resolve())
     args.val = str((ROOT / args.val).resolve())
     binary = str((ROOT / args.bin).resolve()) if not os.path.isabs(args.bin) else args.bin
@@ -206,6 +242,13 @@ def main():
     max_bn2 = max(r["max_bn2"] for r in rows if r.get("max_bn2") is not None)
     params = [r["params"] for r in rows if r.get("params") is not None]
     params_match = bool(params) and (max(params) <= min(params) * 1.0005)
+    tokens_match = True
+    for seed in seeds:
+        control_tokens = by[(seed, "control")].get("tokens")
+        nested_tokens = by[(seed, "nested")].get("tokens")
+        if (control_tokens is None or nested_tokens is None or
+                control_tokens != nested_tokens):
+            tokens_match = False
 
     pareto_regressions = []
     for seed in seeds:
@@ -219,8 +262,8 @@ def main():
                 pareto_regressions.append({"seed": seed, "axis": key,
                                            "control": cv, "nested": nv})
 
-    win = bool(mean_delta <= -0.010 and ci_hi < 0.0 and worst_domain <= 0.010
-               and max_bn2 < 0.95 and params_match and not pareto_regressions)
+    win = win_rule(mean_delta, ci_hi, worst_domain, max_bn2, params_match,
+                   tokens_match, pareto_regressions)
 
     result = {
         "seeds": seeds, "steps": args.steps, "batch": args.batch,
@@ -231,13 +274,15 @@ def main():
         "worst_domain_delta": worst_domain,
         "max_bn2": max_bn2,
         "params_match": params_match,
+        "tokens_match": tokens_match,
         "pareto_regressions": pareto_regressions,
         "win": win,
     }
     (out_dir / "summary.json").write_text(json.dumps(result, indent=2))
     print(json.dumps({k: result[k] for k in
                       ("mean_paired_bpc_delta", "ci95_upper", "worst_domain_delta",
-                       "max_bn2", "params_match", "pareto_regressions", "win")},
+                       "max_bn2", "params_match", "tokens_match",
+                       "pareto_regressions", "win")},
                      indent=2))
 
 

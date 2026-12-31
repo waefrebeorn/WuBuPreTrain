@@ -1,9 +1,11 @@
 # Nested multi-ball Poincare SSM (`--nested-balls K`)
 
-Status: implemented on the CPU and CUDA trainer paths, **default off**
+Status: implemented and numerically verified on the CPU path, **default off**
 (`nested_balls = 1`, bit-identical to the existing single-ball Ball-SSM).
-This container has no CUDA device so the CUDA kernels are compile-parity only;
-the matched-token A/B below ran on CPU at `--scale tiny` per the host caveat.
+CUDA kernels exist in `src/wubu_gpu_kernels.cu` but this CPU-only container has
+no CUDA SDK or device: they have not been compiled, run, or parity-tested here,
+so CUDA nested support is **unverified**. The matched-token A/B below ran on
+CPU at `--scale tiny` per the host caveat.
 
 ## What changed
 
@@ -21,26 +23,33 @@ the matched-token A/B below ran on CPU at `--scale tiny` per the host caveat.
   (`max_norm_ratio / sqrt(c_k)`), and the outputs are mixed by softmax gating
   over K learned gate logits. Per-layer learnable params are
   `lo_ssm_nested_curv` (log-scale on `c_k`) and `lo_ssm_nested_gate`
-  (`2*K` extra params per SSM layer; `K=2` adds 16 params at `--scale tiny`).
+  (`2*K` extra params per SSM layer; `K=2` adds 8 params at `--scale tiny`
+  with 2 SSM layers, i.e. 4 params per layer).
 - CPU forward/analytic backward wired into `src/wubu_model.c` train and
-  streaming paths; CUDA `wubu_t_ssm_fwd_kernel` / `wubu_t_ssm_bwd_kernel`
-  wired into the device trainer (`src/wubu_gpu_kernels.cu`), reusing the
-  existing tangent/exp-map/Mobius math conventions.
+  streaming paths. CUDA `wubu_t_ssm_fwd_kernel` / `wubu_t_ssm_bwd_kernel`
+  branches were added to the device trainer (`src/wubu_gpu_kernels.cu`), but
+  they remain uncompiled and unverified in this CPU-only container.
 - Fail-closed load: resuming a pre-nested checkpoint with `--nested-balls K>1`
   returns load error `-7` instead of silently running a different forward.
 
 ## Numerical contract (own tests)
 
-`tests/test_ball_ssm.c` (253 checks, all pass; nested suite is Test 16c):
+`tests/test_ball_ssm.c` (nested suite is Test 16c; Gate FJ runs it with the
+A/B harness self-test):
 
-- `K=1` nested forward equals the single-ball recurrent forward (bit-identical).
+- `K=1` nested forward matches an independent single-ball reference recurrence
+  implemented in the test (not merely the same `forward_recurrent` call), and
+  equals the single-ball recurrent forward.
 - Forward/backward loss agreement `< 1e-12`; central-difference gradient w.r.t.
-  input `max abs err = 3.45e-12`; curvature and gate-logit gradients match
-  finite differences at `1e-5`.
+  input with non-unit `tangent_scale = 0.65` matches at `< 1e-6`; a deliberately
+  double-scaled gradient (`grad / tangent_scale`) fails the same comparison,
+  pinning the former double-tangent-scaling regression. Curvature and
+  gate-logit gradients match finite differences at `1e-5`.
 - `exp_0(0) = 0` for all curvatures and the ball boundary clamp holds
   `||out|| <= max_norm_ratio / sqrt(c_k)`.
-- `wubu_ball_ssm_golden_chain` asserts `c_k * s_k^2 = 1` to `1e-12` and the
-  golden ratio `c_1 / c_0 = phi`.
+- `wubu_ball_ssm_golden_chain` constructs `c_k * s_k^2 = 1` to `1e-12` and
+  validates it through `wubu_ball_ssm_golden_invariant_check`; mutations of
+  `c_k` or `s_k` are rejected by the same check.
 
 ## Matched-token A/B
 
@@ -50,8 +59,10 @@ Protocol (matching the other geometry lanes on this CPU-only box):
 = 4,001,792 tokens per arm per seed (>= 2,000,000 required), same
 seed/steps/batch/corpus for both arms. Parameters: control 141,782 vs nested
 141,790 (+8 = `2*K` per SSM layer x 2 layers, 0.006% inside the 0.05% matched
-budget). Held-out overall BPC uses `wubu_val`; per-domain uses `wubu_val.txt`
-and `val_fineweb_edu.txt`.
+budget). The harness now rejects a comparison unless both arms recorded the
+exact same `tokens` count per seed (`tokens_match` in `summary.json`, tested by
+`--self-test`). Held-out overall BPC uses `wubu_val`; per-domain uses
+`wubu_val.txt` and `val_fineweb_edu.txt`.
 
 | seed | arm | params | val BPC | wubu BPC | fineweb BPC | resident bytes | latency/token ms | energy/token |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -116,10 +127,14 @@ metadata round-trip (`nested_balls=2`, `nested_radii`) is covered by
   and the matched A/B ran at `--scale tiny` on CPU, matching the protocol used
   by the other geometry lanes on this box. A device A/B is still pending on an
   RTX 5050/GPU host.
+- The host has no CUDA SDK or device; the CUDA kernels were not compiled or
+  parity-tested here. The matched A/B therefore ran at `--scale tiny`, matching
+  the protocol used by the other geometry lanes on this box.
 - The nested arm adds `2*K` parameters per SSM layer instead of funding the
-  balls by a width reduction (`--nested-ff` exists in the harness): the
-  parameter difference is 16 params out of 107,842 (0.015%), far inside the
-  harness's 0.05% matched-parameter tolerance, and `--nested-ff` would change
-  the model far more than the balls do.
+  balls by a width reduction (`--nested-ff` exists in the harness and defaults
+  to 0, keeping the control FF width): the parameter difference at K=2 is
+  8 params out of 141,782 (0.006%), far inside the harness's 0.05%
+  matched-parameter tolerance, and `--nested-ff` would change the model far
+  more than the balls do.
 - Latency grows with K (K exponential maps per token per SSM layer), so even
   an accuracy win must clear the Pareto latency/energy gate to be adopted.

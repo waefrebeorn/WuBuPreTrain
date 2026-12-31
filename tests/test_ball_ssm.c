@@ -775,6 +775,68 @@ static double nested_loss(const WuBuBallSsmCfg *cfg,
     return loss;
 }
 
+/* Independent single-ball reference written directly from the documented
+ * recurrence (not a call into wubu_ball_ssm_forward_recurrent). */
+static void nested_reference_single_forward(const WuBuBallSsmCfg *cfg,
+                                            const WuBuBallSsmParams *params,
+                                            double curvature,
+                                            const double *x, size_t tokens,
+                                            double *out)
+{
+    double tangent[16];
+    double ball[16];
+    if (cfg->dim > 16u) return;
+    for (uint32_t index = 0; index < cfg->dim; index++) tangent[index] = 0.0;
+    double contraction_range = cfg->contraction_max - cfg->contraction_min;
+    double decay_range = cfg->decay_max - cfg->decay_min;
+    double root = sqrt(curvature);
+    for (size_t token = 0; token < tokens; token++) {
+        for (uint32_t index = 0; index < cfg->dim; index++) {
+            double value = x[token * cfg->dim + index];
+            double c_pre = params->contraction_w[index] * value +
+                           params->contraction_b[index];
+            double d_pre = params->decay_w[index] * value +
+                           params->decay_b[index];
+            double g_pre = params->gate_w[index] * value +
+                           params->gate_b[index];
+            double drive = params->in_w[index] * value + params->in_b[index];
+            double c_value = cfg->contraction_min +
+                             contraction_range / (1.0 + exp(-c_pre));
+            double d_value = cfg->decay_min +
+                             decay_range / (1.0 + exp(-d_pre));
+            double g_value = 1.0 / (1.0 + exp(-g_pre));
+            tangent[index] = (c_value * d_value) * tangent[index] +
+                             drive * g_value;
+        }
+        double norm = vector_norm(tangent, cfg->dim);
+        if (norm > cfg->state_clip && norm > cfg->eps) {
+            double alpha = cfg->state_clip / norm;
+            for (uint32_t index = 0; index < cfg->dim; index++) {
+                tangent[index] *= alpha;
+            }
+            norm = cfg->state_clip;
+        }
+        double scaled_norm = cfg->tangent_scale * norm;
+        double factor = (scaled_norm > cfg->eps)
+            ? cfg->tangent_scale * tanh(0.5 * root * scaled_norm) /
+              (root * scaled_norm)
+            : 0.0;
+        double ball_norm2 = 0.0;
+        for (uint32_t index = 0; index < cfg->dim; index++) {
+            ball[index] = tangent[index] * factor;
+            ball_norm2 += ball[index] * ball[index];
+        }
+        double ball_norm = sqrt(ball_norm2);
+        double allowed = cfg->max_norm_ratio / root;
+        double rescale = (ball_norm > cfg->eps && ball_norm > allowed)
+            ? allowed / ball_norm : 1.0;
+        for (uint32_t index = 0; index < cfg->dim; index++) {
+            out[token * cfg->dim + index] =
+                cfg->output_gain * ball[index] * rescale;
+        }
+    }
+}
+
 static void test_nested_multiball(void)
 {
     printf("[Test 16c] nested multi-ball chain, gating and analytic backward\n");
@@ -793,12 +855,17 @@ static void test_nested_multiball(void)
     double curv4[4], scale4[4];
     CHECK(wubu_ball_ssm_golden_chain(cfg.curvature, 4u, curv4, scale4) == 0,
           "golden chain K=4 initialises");
-    double invariant_err = 0.0;
-    for (uint32_t k = 0; k < 4u; k++) {
-        double err = fabs(curv4[k] * scale4[k] * scale4[k] - 1.0);
-        if (err > invariant_err) invariant_err = err;
-    }
-    CHECK(invariant_err < 1e-12, "golden invariant err=%.3e", invariant_err);
+    CHECK(wubu_ball_ssm_golden_invariant_check(curv4, scale4, 4u) == 0,
+          "golden invariant check accepts constructed chain");
+    double broken_scale[4], broken_curv[4];
+    memcpy(broken_scale, scale4, sizeof(broken_scale));
+    memcpy(broken_curv, curv4, sizeof(broken_curv));
+    broken_scale[1] *= 1.0005;
+    broken_curv[2] *= 0.9995;
+    CHECK(wubu_ball_ssm_golden_invariant_check(curv4, broken_scale, 4u) != 0,
+          "golden invariant check rejects mutated scale");
+    CHECK(wubu_ball_ssm_golden_invariant_check(broken_curv, scale4, 4u) != 0,
+          "golden invariant check rejects mutated curvature");
     CHECK_CLOSE(curv4[1] / curv4[0], 1.6180339887498949, 1e-12,
                 "golden chain ratio");
     double curv1[1], scale1[1];
@@ -818,8 +885,15 @@ static void test_nested_multiball(void)
     CHECK(wubu_ball_ssm_nested_forward(&cfg, &params, &nested1, x, tokens,
                                        nested_out) == 0,
           "nested K=1 forward");
+    double reference_out[12];
+    nested_reference_single_forward(&cfg, &params, curv1[0], x, tokens,
+                                    reference_out);
+    double k1_ref_diff = vector_max_abs_difference(reference_out, nested_out, 12);
+    CHECK(k1_ref_diff <= 1e-12,
+          "K=1 nested equals independent reference err=%.3e", k1_ref_diff);
     double k1_diff = vector_max_abs_difference(single_out, nested_out, 12);
     CHECK(k1_diff <= 1e-14, "K=1 nested equals single ball err=%.3e", k1_diff);
+    printf("METRIC nested_k1_ref_max_abs=%.12g\n", k1_ref_diff);
 
     double curv2[2], scale2[2];
     CHECK(wubu_ball_ssm_golden_chain(cfg.curvature, 2u, curv2, scale2) == 0,
@@ -839,6 +913,7 @@ static void test_nested_multiball(void)
 
     const double eps = 1e-6;
     double max_x_err = 0.0;
+    double numeric_grad_x[12];
     for (size_t index = 0; index < tokens * dim; index++) {
         double saved = x[index];
         x[index] = saved + eps;
@@ -847,10 +922,23 @@ static void test_nested_multiball(void)
         double minus = nested_loss(&cfg, &params, &nested, x, tokens, target);
         x[index] = saved;
         double numeric = (plus - minus) / (2.0 * eps);
+        numeric_grad_x[index] = numeric;
         double err = fabs(numeric - grad_x[index]);
         if (err > max_x_err) max_x_err = err;
     }
     CHECK(max_x_err < 1e-6, "nested gradient wrt x err=%.3e", max_x_err);
+    /* The FD harness must reject the classic double-tangent-scaling bug: a
+     * backward that drops the tangent_scale factor on grad_scaled. */
+    double tangent_mutation_err = 0.0;
+    for (size_t index = 0; index < tokens * dim; index++) {
+        double wrong_grad = grad_x[index] / cfg.tangent_scale;
+        double err = fabs(numeric_grad_x[index] - wrong_grad);
+        if (err > tangent_mutation_err) tangent_mutation_err = err;
+    }
+    CHECK(tangent_mutation_err > 1e-4,
+          "tangent-scale mutation rejected by FD err=%.3e", tangent_mutation_err);
+    printf("METRIC nested_tangent_scale_mutation_err=%.12g\n",
+           tangent_mutation_err);
 
     for (uint32_t k = 0; k < 2u; k++) {
         double saved = curv2[k];

@@ -1727,6 +1727,22 @@ int wubu_ball_ssm_backward(const WuBuBallSsmCfg *cfg,
 
 /* ---------------- Nested multi-ball Poincare recurrence ---------------- */
 
+int wubu_ball_ssm_golden_invariant_check(const double *curvature,
+                                         const double *scale, uint32_t balls)
+{
+    if (!curvature || !scale || balls == 0u ||
+        balls > WUBU_BALL_SSM_MAX_NESTED) {
+        return SSM_ERR_INVALID;
+    }
+    for (uint32_t ball = 0; ball < balls; ball++) {
+        if (!(curvature[ball] > 0.0) || !isfinite(curvature[ball]) ||
+            !isfinite(scale[ball])) return SSM_ERR_INVALID;
+        double err = fabs(curvature[ball] * scale[ball] * scale[ball] - 1.0);
+        if (!isfinite(err) || err > 1e-12) return SSM_ERR_INVALID;
+    }
+    return SSM_STATUS_OK;
+}
+
 int wubu_ball_ssm_golden_chain(double base_curvature, uint32_t balls,
                                double *curvature, double *scale)
 {
@@ -1741,9 +1757,12 @@ int wubu_ball_ssm_golden_chain(double base_curvature, uint32_t balls,
         double c = base_curvature * ratio;
         if (!(c > 0.0) || !isfinite(c)) return SSM_ERR_INVALID;
         double s = 1.0 / sqrt(c);
-        if (fabs(c * s * s - 1.0) > 1e-12) return SSM_ERR_INVALID;
         curvature[ball] = c;
         if (scale) scale[ball] = s;
+    }
+    if (!scale) return SSM_STATUS_OK;
+    if (wubu_ball_ssm_golden_invariant_check(curvature, scale, balls) != 0) {
+        return SSM_ERR_INVALID;
     }
     return SSM_STATUS_OK;
 }
