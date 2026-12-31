@@ -114,7 +114,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on b4fd936; val BPC 1.9279; fineweb 2.2995
+- updating to 0e5b837; val BPC 1.9279; fineweb 2.2995
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
@@ -124,16 +124,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l203_port_72a5557f (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
 - swarm_l204_ckpt_compat
 - Fix review findings: Universal streaming ingest: any format, any modality, into one manifold (editing README.md, docs/INGEST.md, include/wubu_ingest.h, scripts/stream_omni_parquet.py, scripts/wubu_ingest_schema.py)
-- Fix failing gate R (editing README.md, docs/WAVE10B_BYTE_PATCH.md, scripts/wubu_blt_budget_gate.py, scripts/wubu_cli_integration_test.sh, scripts/wubu_family_scale.py)
 
 ## Recent results
-- swarm_l189_math_deep_core: GOAL G1 | OUTCOME neutral | METRIC core_math_cards 0 -> 14 (worker-reported)
 - swarm_l190_math_deep_tests: GOAL G1 | OUTCOME neutral | METRIC math_test_files_inventoried 0 -> 191 (worker-reported)
 - swarm_l191_cuda_grad_parity: GOAL G3 | OUTCOME infra | METRIC live-checkpoint step0 gnorm_rel 1.25e-2 -> unmeasured (fix landed; blocked: no nvcc/GPU on this host) (worker-reported)
 - swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
 - swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
 - swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
 - swarm_l200_data_atlas: GOAL G1 | OUTCOME infra | METRIC atlas_media_streaming_datasets 0 -> 3 (worker-reported)
+- swarm_l215_audit_R_1798705355: GOAL G5 | OUTCOME win | METRIC Gate_R CLI subtests 24/27 -> 27/27 (worker-reported)
 - swarm_l197_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC gate_FG_citation_failures 2 -> 0 (worker-reported)
 - swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
 - swarm_l198_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests 0 -> 7 (worker-reported)
