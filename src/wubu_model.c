@@ -2347,6 +2347,12 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.min_lr_ratio = 0.05f;
     c.rope_base = 10000.0f;
     c.ctx_scale = 1.0f;
+    c.output_repeat_penalty = 1.0f;   /* G7: <= 1.0 disables */
+    c.output_frequency_penalty = 0.0f;
+    c.output_repeat_window = 0u;
+    c.output_ngram_ban = 0u;
+    c.output_drift_clip = 0.0f;
+    c.output_drift_interval = 0u;
     switch (preset) {
         case WUBU_SCALE_TINY:
             c.n_layers = 2; c.d_model = 64;  c.n_heads = 8;  c.d_ff = 128; c.ctx_len = 64;
@@ -12580,11 +12586,182 @@ typedef struct {
     WuBuTokenEmitFn emit_fn;
     void *emit_ctx;
     uint64_t emitted;
+    /* G7 long-output controls: bounded trailing-token ring (config sized) plus
+     * a direct-mapped n-gram hash set. Both stay O(config) in memory. */
+    uint8_t *hist;          /* [hist_cap] trailing emitted tokens */
+    uint32_t hist_cap;      /* cfg.output_repeat_window (0 = disabled) */
+    uint32_t hist_len;      /* valid entries, <= hist_cap */
+    uint32_t hist_head;     /* next write slot */
+    uint64_t *ngram_set;    /* [ngram_slots] emitted n-gram hashes */
+    uint32_t ngram_len;     /* cfg.output_ngram_ban (0/1 = disabled) */
+    uint32_t ngram_slots;   /* power of two, derived from hist_cap */
+    uint64_t steps;         /* decoded steps since begin */
+    uint64_t repeat_penalized;
+    uint64_t ngram_banned;
+    uint64_t drift_clamps;
+    uint64_t drift_samples;
+    double   max_hidden_norm;
+    double   sum_hidden_norm;
     bool ready;
     bool cancelled;
     bool fp16_mode;
     bool fp16_fallback;
 } WuBuDecodeMachine;
+
+/* G7 long-output guards: bounded trailing-token ring plus a direct-mapped n-gram
+ * hash set. Everything is sized from WuBuConfig at decode begin and freed at
+ * decode end, so per-token work and resident bytes stay O(config) regardless of
+ * how many tokens are generated. All knobs default off (exact parity). */
+static uint32_t wubu_decode_ngram_slots_for(uint32_t hist_cap)
+{
+    uint32_t slots = 64u;
+    while (slots < hist_cap * 4u && slots < (1u << 20)) slots <<= 1;
+    return slots;
+}
+
+static int wubu_decode_guards_init(WuBuDecodeMachine *dm)
+{
+    if (!dm || !dm->m) return -1;
+    const WuBuConfig *cfg = &dm->m->cfg;
+    dm->hist_cap = cfg->output_repeat_window;
+    if (dm->hist_cap == 0u) return 0;
+    dm->hist = (uint8_t *)calloc(dm->hist_cap, sizeof(uint8_t));
+    if (!dm->hist) return -1;
+    if (cfg->output_ngram_ban >= 2u) {
+        dm->ngram_len = cfg->output_ngram_ban;
+        dm->ngram_slots = wubu_decode_ngram_slots_for(dm->hist_cap);
+        dm->ngram_set = (uint64_t *)calloc(dm->ngram_slots, sizeof(uint64_t));
+        if (!dm->ngram_set) {
+            free(dm->hist);
+            dm->hist = NULL;
+            dm->hist_cap = 0u;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void wubu_decode_guards_free(WuBuDecodeMachine *dm)
+{
+    if (!dm) return;
+    free(dm->hist);
+    free(dm->ngram_set);
+    dm->hist = NULL;
+    dm->ngram_set = NULL;
+    dm->hist_cap = 0u;
+    dm->hist_len = 0u;
+    dm->hist_head = 0u;
+    dm->ngram_len = 0u;
+    dm->ngram_slots = 0u;
+}
+
+static uint64_t wubu_decode_ngram_hash(const WuBuDecodeMachine *dm, uint32_t candidate)
+{
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t take = dm->ngram_len - 1u;
+    if (take > dm->hist_len) take = dm->hist_len;
+    for (uint32_t i = 0u; i < take; i++) {
+        const uint32_t idx = (dm->hist_head + dm->hist_cap - take + i) % dm->hist_cap;
+        h ^= (uint64_t)dm->hist[idx] + 0x9E3779B97F4A7C15ULL;
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)candidate + 0x9E3779B97F4A7C15ULL;
+    h *= 1099511628211ULL;
+    return h ? h : 1ULL;
+}
+
+static void wubu_decode_apply_guards(WuBuDecodeMachine *dm, float *scaled, size_t vocab)
+{
+    if (!dm || !dm->hist || dm->hist_len == 0u || !scaled || vocab == 0u) return;
+    const WuBuConfig *cfg = &dm->m->cfg;
+    const uint32_t n = (vocab < (size_t)WUBU_MODEL_MAX_VOCAB)
+                     ? (uint32_t)vocab : (uint32_t)WUBU_MODEL_MAX_VOCAB;
+    const bool use_rep = isfinite(cfg->output_repeat_penalty) &&
+                         cfg->output_repeat_penalty > 1.0f;
+    const bool use_freq = isfinite(cfg->output_frequency_penalty) &&
+                          cfg->output_frequency_penalty != 0.0f;
+    if (use_rep || use_freq) {
+        uint32_t counts[WUBU_MODEL_MAX_VOCAB];
+        memset(counts, 0, (size_t)n * sizeof(uint32_t));
+        const uint32_t base = (dm->hist_head + dm->hist_cap - dm->hist_len) % dm->hist_cap;
+        for (uint32_t i = 0u; i < dm->hist_len; i++) {
+            const uint8_t tok = dm->hist[(base + i) % dm->hist_cap];
+            if ((uint32_t)tok < n) counts[tok]++;
+        }
+        bool changed = false;
+        for (uint32_t i = 0u; i < n; i++) {
+            if (counts[i] == 0u) continue;
+            double v = (double)scaled[i];
+            if (!isfinite(v)) continue;
+            if (use_rep) {
+                v = (v > 0.0) ? (v / (double)cfg->output_repeat_penalty)
+                              : (v * (double)cfg->output_repeat_penalty);
+            }
+            if (use_freq) v -= (double)cfg->output_frequency_penalty * (double)counts[i];
+            scaled[i] = (float)v;
+            changed = true;
+        }
+        if (changed) dm->repeat_penalized++;
+    }
+    if (dm->ngram_set && dm->ngram_len >= 2u && dm->hist_len >= dm->ngram_len - 1u) {
+        size_t banned = 0u;
+        const uint32_t mask = dm->ngram_slots - 1u;
+        for (size_t v = 0u; v < vocab; v++) {
+            if (!isfinite(scaled[v])) continue;
+            const uint64_t h = wubu_decode_ngram_hash(dm, (uint32_t)v);
+            if (dm->ngram_set[h & mask] == h) {
+                scaled[v] = -INFINITY;
+                banned++;
+            }
+        }
+        if (banned >= vocab) {
+            /* Never starve the sampler: fall back to the unguarded logits. */
+            for (size_t v = 0u; v < vocab; v++) scaled[v] = dm->logits[v];
+            banned = 0u;
+        }
+        dm->ngram_banned += (uint64_t)banned;
+    }
+}
+
+static void wubu_decode_guards_observe(WuBuDecodeMachine *dm, uint8_t tok)
+{
+    if (!dm || !dm->hist || dm->hist_cap == 0u) return;
+    if (dm->ngram_set && dm->ngram_len >= 2u && dm->hist_len >= dm->ngram_len - 1u) {
+        const uint64_t h = wubu_decode_ngram_hash(dm, (uint32_t)tok);
+        dm->ngram_set[h & (dm->ngram_slots - 1u)] = h;
+    }
+    dm->hist[dm->hist_head] = tok;
+    dm->hist_head = (dm->hist_head + 1u) % dm->hist_cap;
+    if (dm->hist_len < dm->hist_cap) dm->hist_len++;
+}
+
+static void wubu_decode_drift_step(WuBuDecodeMachine *dm)
+{
+    if (!dm || !dm->m || !dm->st.h_state) return;
+    const WuBuConfig *cfg = &dm->m->cfg;
+    if (!(cfg->output_drift_clip > 0.0f)) return;
+    const uint64_t interval = cfg->output_drift_interval
+                            ? (uint64_t)cfg->output_drift_interval : 1ULL;
+    if ((dm->steps % interval) != 0ULL) return;
+    const size_t D = (size_t)cfg->d_model;
+    const size_t S = dm->st.n_state_slots ? dm->st.n_state_slots : (size_t)cfg->n_layers;
+    double n2 = 0.0;
+    for (size_t i = 0u; i < S * D; i++) {
+        const double v = (double)dm->st.h_state[i];
+        n2 += v * v;
+    }
+    const double norm = sqrt(n2);
+    if (norm > dm->max_hidden_norm) dm->max_hidden_norm = norm;
+    dm->sum_hidden_norm += norm;
+    dm->drift_samples++;
+    const double clip = (double)cfg->output_drift_clip;
+    if (norm > clip && norm > 1e-12) {
+        const double s = clip / norm;
+        for (size_t i = 0u; i < S * D; i++)
+            dm->st.h_state[i] = (float)((double)dm->st.h_state[i] * s);
+        dm->drift_clamps++;
+    }
+}
 
 static int wubu_decode_begin_arena(WuBuDecodeMachine *dm, const WuBuModel *m,
                                    const char *prompt, uint64_t seed, uint64_t stream_domain,
@@ -12602,12 +12779,17 @@ static int wubu_decode_begin_arena(WuBuDecodeMachine *dm, const WuBuModel *m,
                  ? (double)m->cfg.lm_output_scale : 1.0;
     if (!isfinite(dm->lm_scale)) return -2;
     if (wubu_state_init(&dm->st, &m->cfg) != 0) return -3;
+    if (wubu_decode_guards_init(dm) != 0) {
+        wubu_state_free(&dm->st);
+        return -3;
+    }
     dm->prompt_len = strlen(prompt);
     if (dm->prompt_len == 0u) {
         wubu_step_token(m, &dm->st, (uint8_t)'\n', dm->logits);
     } else {
         for (size_t i = 0u; i < dm->prompt_len; i++) {
             if (wubu_stop_requested()) {
+                wubu_decode_guards_free(dm);
                 wubu_state_free(&dm->st);
                 return -4;
             }
@@ -12628,6 +12810,7 @@ static void wubu_decode_end(WuBuDecodeMachine *dm)
 {
     if (!dm) return;
     if (dm->ready || dm->m) wubu_state_free(&dm->st);
+    wubu_decode_guards_free(dm);
     memset(dm, 0, sizeof(*dm));
 }
 
@@ -12802,9 +12985,13 @@ static int wubu_decode_next(WuBuDecodeMachine *dm, double temperature, double to
             }
         }
     }
+    wubu_decode_apply_guards(dm, scaled, V);
     int rc = sample_logits(scaled, V, temperature, top_p, &dm->rng, out_tok);
     if (rc != 0) return rc;
     wubu_step_token(dm->m, &dm->st, *out_tok, dm->logits);
+    dm->steps++;
+    wubu_decode_guards_observe(dm, *out_tok);
+    wubu_decode_drift_step(dm);
     if (dm->fp16_mode && dm->arena && dm->arena->fp16_kv) {
         double rel = 0.0;
         dm->kv_elems_written = wubu_decode_fp16_kv_snapshot(&dm->st, &dm->m->cfg,
@@ -15250,7 +15437,7 @@ int wubu_patch_format_hist(const WuBuPatchStats *st, char *buf, size_t cap)
 
 /* Streaming O(1)-output-RAM generation supporting up to 524,288 output tokens (--max-gen).
  * GAP-0582: rejects non-finite temperature/top_p at entry (isfinite). */
-int wubu_generate_stream(const WuBuModel *m,
+int wubu_generate_stream_ex(const WuBuModel *m,
                          const char *prompt,
                          uint32_t max_new_tokens,
                          double temperature,
@@ -15259,7 +15446,8 @@ int wubu_generate_stream(const WuBuModel *m,
                          WuBuTokenEmitFn emit_fn,
                          void *user_ctx,
                          uint32_t *out_generated,
-                         double *out_tok_per_sec)
+                         double *out_tok_per_sec,
+                         WuBuStreamGuardStats *out_guard)
 {
     if (!wubu_model_runtime_valid(m) || !prompt) return -1;
     if (!isfinite(temperature) || !isfinite(top_p)) return -2;
@@ -15278,6 +15466,16 @@ int wubu_generate_stream(const WuBuModel *m,
 
     wubu_decode_bind_emitter(&dm, emit_fn, user_ctx);
     double t0 = now_sec();
+    double seg_t0 = t0;
+    uint32_t seg_start_gen = 0u;
+    uint32_t seg_idx = 0u;
+    uint32_t seg_marks[4];
+    for (uint32_t s = 0u; s < 4u; s++) {
+        uint64_t mark = ((uint64_t)max_new_tokens * (uint64_t)(s + 1u)) / 4ULL;
+        seg_marks[s] = (mark > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)mark;
+        if (seg_marks[s] == 0u) seg_marks[s] = 1u;
+    }
+    double seg_tps[4] = {0.0, 0.0, 0.0, 0.0};
     size_t total_steps = (dm.prompt_len == 0u) ? 1u : dm.prompt_len;
     uint32_t gen = 0u;
     for (uint32_t i = 0u; i < max_new_tokens; i++) {
@@ -15288,14 +15486,49 @@ int wubu_generate_stream(const WuBuModel *m,
         if (rc != 0) break;
         gen++;
         total_steps++;
+        while (seg_idx < 4u && gen >= seg_marks[seg_idx]) {
+            const double tnow = now_sec();
+            const double sdt = tnow - seg_t0;
+            seg_tps[seg_idx] = (sdt > 1e-9)
+                ? (double)(gen - seg_start_gen) / sdt : 0.0;
+            seg_start_gen = gen;
+            seg_t0 = tnow;
+            seg_idx++;
+        }
     }
     wubu_decode_queue_flush(&dm);
     double dt = now_sec() - t0;
     if (out_generated) *out_generated = gen;
     if (out_tok_per_sec) *out_tok_per_sec = (rc == 0 && dt > 1e-9) ? ((double)total_steps / dt) : 0.0;
+    if (out_guard) {
+        memset(out_guard, 0, sizeof(*out_guard));
+        out_guard->steps = dm.steps;
+        out_guard->repeat_penalized = dm.repeat_penalized;
+        out_guard->ngram_banned = dm.ngram_banned;
+        out_guard->drift_clamps = dm.drift_clamps;
+        out_guard->max_hidden_norm = dm.max_hidden_norm;
+        out_guard->mean_hidden_norm = dm.drift_samples > 0u
+            ? (dm.sum_hidden_norm / (double)dm.drift_samples) : 0.0;
+        for (uint32_t s = 0u; s < 4u; s++) out_guard->segment_tok_per_s[s] = seg_tps[s];
+    }
     wubu_decode_end(&dm);
     wubu_decode_arena_free(&arena);
     return rc;
+}
+
+int wubu_generate_stream(const WuBuModel *m,
+                         const char *prompt,
+                         uint32_t max_new_tokens,
+                         double temperature,
+                         double top_p,
+                         uint64_t seed,
+                         WuBuTokenEmitFn emit_fn,
+                         void *user_ctx,
+                         uint32_t *out_generated,
+                         double *out_tok_per_sec)
+{
+    return wubu_generate_stream_ex(m, prompt, max_new_tokens, temperature, top_p, seed,
+                                   emit_fn, user_ctx, out_generated, out_tok_per_sec, NULL);
 }
 
 /* W2500-1766: Atomic checkpoint sidecar JSON manifest */

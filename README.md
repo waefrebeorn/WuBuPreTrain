@@ -716,6 +716,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-30: folded into main: swarm-l161-usable-design.
 - 2026-12-30: hive/daemon default LR lowered 8e-4 -> 1e-4 after 3-seed matched CPU win (0.0319 BPC, all domains); replay leak fixed ([docs/HIVE_NODE.md](docs/HIVE_NODE.md)).
+- 2026-12-30: hive replay fails closed on an empty corpus and skips the dead train-file store; committed `scripts/wubu_hive_lr_sweep.py` + raw 3-seed log (1e-4 better overall 2.1571 vs 2.1741, t=6.55; hermes +0.0044 worse) ([docs/HIVE_NODE.md](docs/HIVE_NODE.md)).
 
 - 2026-12-30: folded into main: swarm-l156-hive-quality.
 
@@ -724,13 +725,11 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-30: folded into main: swarm-l161-usable-design, swarm-l159-audit-S-1798628175.
 
-<<<<<<< Updated upstream
 - 2026-12-30: folded into main: swarm-l152-hermes-8218218916-fix.
 
 - 2026-12-30: folded into main: swarm-l162-hive-quality-fix.
-=======
+
 - 2026-12-30: GPU cluster treats Kaggle/Colab capacity limits as temporary wait (no HOLD, quota refunded) and returns to GPU when capacity frees ([docs/GPU_RESILIENCE_PLAN.md](docs/GPU_RESILIENCE_PLAN.md)).
->>>>>>> Stashed changes
 
 - 2026-12-30: folded into main: swarm-l163-cluster-busy-gpu.
 
@@ -743,3 +742,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l155-hive-gpu-throughput, swarm-l157-cuda-live-parity.
 
 - 2026-12-30: folded into main: swarm-l170-usable-design-fix.
+
+- 2026-12-30: folded into main: swarm-l168-cluster-busy-gpu-fix.
+
+- 2026-12-30: folded into main: swarm-l165-usable-output, swarm-l162-hive-quality-fix.

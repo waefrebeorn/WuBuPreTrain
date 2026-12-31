@@ -533,6 +533,9 @@ class RemoteRecoveryTests(unittest.TestCase):
                     "closed",
                 )
                 self.assertEqual(
+                    supervisor.coordinator.relaunch.breaker(provider).failures, 0
+                )
+                self.assertEqual(
                     self._last_outcome(state_dir)["outcome"], "capacity_wait"
                 )
                 record = self._last_outcome(state_dir)
@@ -540,17 +543,19 @@ class RemoteRecoveryTests(unittest.TestCase):
                 self.assertFalse(record["held"])
                 self.assertEqual(record["consecutive_failures"], 0)
 
-                # Capacity still blocked inside the delay: no new launch attempt.
+                # Capacity still blocked inside the delay: no new launch attempt
+                # and a stale CPU fallback flag is not cleared by the wait.
+                supervisor.coordinator.relaunch.on_cpu_fallback = True
                 clock.advance(10.0)
                 still = supervisor.tick()
                 self.assertEqual(
                     still["nodes"][0]["launch"]["reason"], "capacity_wait"
                 )
                 self.assertEqual(backend.launches, 1)
+                self.assertTrue(supervisor.coordinator.relaunch.on_cpu_fallback)
 
-                # Capacity frees up: the GPU returns without any failure budget.
+                # Capacity frees up: the real GPU launch clears the fallback.
                 backend.launch_error = None
-                supervisor.coordinator.relaunch.on_cpu_fallback = True
                 clock.advance(25.0)
                 recovered = supervisor.tick()
                 launch = recovered["nodes"][0]["launch"]

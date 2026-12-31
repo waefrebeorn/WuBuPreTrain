@@ -237,8 +237,11 @@ Genuine launch errors (auth, archive, unsupported accelerator) still count and
 still produce `HOLD` after three failures.
 
 Regression coverage: `python3 -m unittest tests.test_gpu_resilience -v`
-(42 tests) and `python3 -m unittest tests.test_gpu_cluster_remote_recovery -v`
-(11 tests).
+(42 tests), `python3 -m unittest tests.test_gpu_cluster_remote_recovery -v`
+(11 tests; the real supervisor flow keeps a stale CPU fallback flag through the
+capacity wait and clears it only on a successful GPU launch), and
+`python3 -m unittest tests.test_repo_conflict_markers -v` (1 test; no committed
+merge-conflict markers in Markdown).
 
 ## Verification
 

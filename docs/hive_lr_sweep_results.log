@@ -1,0 +1,59 @@
+# matched LR sweep: ckpt=/home/box/wubu_swarm_ctl/live/hermes/mine.wubu train=/home/box/wubu_swarm_ctl/live/hermes/wubu_train.txt
+# steps=200 batch=8 workers=4 tokens/run=204800 physics-scale=off gpu-backend=cpu lrs=[0.0001, 0.0008] seeds=[42, 43, 44]
+# domains=wubu:/home/box/wubu_swarm_ctl/live/pub/wubu_val.txt,fineweb:/home/box/wubu_swarm_ctl/live/pub/val_fineweb_edu.txt,hermes:/home/box/wubu_swarm_ctl/live/hermes/wubu_val.txt
+RUN lr=0.0001 seed=42 rc=0 time=144.7s overall=2.1613 wubu=2.0010 fineweb=2.4405 hermes=2.0978
+[WuBu] Resumed /home/box/wubu_swarm_ctl/live/hermes/mine.wubu at step=50413 tokens=103194624 best_bpc=3.5687
+[WuBu NESTED-POINCARE] Training 1201224 params (4L, d=128, H=16 x B_c^8, ff=256, ctx=128) | Hive W=4, B=8 (1024 tok/step)
+
+[WuBu] Done! steps=200 tokens=204800 time=77.45s (2644.4 tok/s)
+  final_train=1.2792 | best_val=0.0000 (3.5687 BPC, PPL 1.00) | final_val=0.0000 (0.0000 BPC, PPL 0.00)
+  saved checkpoint (atomic): /tmp/hive_lr_sweep_off/lr0.0001_seed42.wubu
+RUN lr=0.0001 seed=43 rc=0 time=4187.1s overall=2.1592 wubu=2.0140 fineweb=2.4304 hermes=2.0952
+[WuBu] Resumed /home/box/wubu_swarm_ctl/live/hermes/mine.wubu at step=50413 tokens=103194624 best_bpc=3.5687
+[WuBu NESTED-POINCARE] Training 1201224 params (4L, d=128, H=16 x B_c^8, ff=256, ctx=128) | Hive W=4, B=8 (1024 tok/step)
+
+[WuBu] Done! steps=200 tokens=204800 time=177.67s (1152.7 tok/s)
+  final_train=1.1230 | best_val=0.0000 (3.5687 BPC, PPL 1.00) | final_val=0.0000 (0.0000 BPC, PPL 0.00)
+  saved checkpoint (atomic): /tmp/hive_lr_sweep_off/lr0.0001_seed43.wubu
+# matched LR sweep: ckpt=/home/box/wubu_swarm_ctl/live/hermes/mine.wubu train=/home/box/wubu_swarm_ctl/live/hermes/wubu_train.txt
+# steps=200 batch=8 workers=4 tokens/run=204800 physics-scale=off gpu-backend=cpu lrs=[0.0001, 0.0008] seeds=[42, 43, 44]
+# domains=wubu:/home/box/wubu_swarm_ctl/live/pub/wubu_val.txt,fineweb:/home/box/wubu_swarm_ctl/live/pub/val_fineweb_edu.txt,hermes:/home/box/wubu_swarm_ctl/live/hermes/wubu_val.txt
+SKIP lr=0.0001 seed=42 (already in log: overall=2.1613)
+SKIP lr=0.0001 seed=43 (already in log: overall=2.1592)
+RUN lr=0.0001 seed=44 rc=0 time=83.3s overall=2.1509 wubu=2.0244 fineweb=2.4401 hermes=2.0659
+[WuBu] Resumed /home/box/wubu_swarm_ctl/live/hermes/mine.wubu at step=50413 tokens=103194624 best_bpc=3.5687
+[WuBu NESTED-POINCARE] Training 1201224 params (4L, d=128, H=16 x B_c^8, ff=256, ctx=128) | Hive W=4, B=8 (1024 tok/step)
+
+[WuBu] Done! steps=200 tokens=204800 time=82.68s (2476.9 tok/s)
+  final_train=0.9696 | best_val=0.0000 (3.5687 BPC, PPL 1.00) | final_val=0.0000 (0.0000 BPC, PPL 0.00)
+  saved checkpoint (atomic): /tmp/hive_lr_sweep_off/lr0.0001_seed44.wubu
+RUN lr=0.0008 seed=42 rc=0 time=6067.2s overall=2.1733 wubu=2.0658 fineweb=2.5048 hermes=2.0935
+[WuBu] Resumed /home/box/wubu_swarm_ctl/live/hermes/mine.wubu at step=50413 tokens=103194624 best_bpc=3.5687
+[WuBu NESTED-POINCARE] Training 1201224 params (4L, d=128, H=16 x B_c^8, ff=256, ctx=128) | Hive W=4, B=8 (1024 tok/step)
+
+[WuBu] Done! steps=200 tokens=204800 time=196.75s (1040.9 tok/s)
+  final_train=1.2607 | best_val=0.0000 (3.5687 BPC, PPL 1.00) | final_val=0.0000 (0.0000 BPC, PPL 0.00)
+  saved checkpoint (atomic): /tmp/hive_lr_sweep_off/lr0.0008_seed42.wubu
+RUN lr=0.0008 seed=43 rc=0 time=128.0s overall=2.1775 wubu=2.0654 fineweb=2.4836 hermes=2.0915
+[WuBu] Resumed /home/box/wubu_swarm_ctl/live/hermes/mine.wubu at step=50413 tokens=103194624 best_bpc=3.5687
+[WuBu NESTED-POINCARE] Training 1201224 params (4L, d=128, H=16 x B_c^8, ff=256, ctx=128) | Hive W=4, B=8 (1024 tok/step)
+
+[WuBu] Done! steps=200 tokens=204800 time=127.47s (1606.7 tok/s)
+  final_train=1.1292 | best_val=0.0000 (3.5687 BPC, PPL 1.00) | final_val=0.0000 (0.0000 BPC, PPL 0.00)
+  saved checkpoint (atomic): /tmp/hive_lr_sweep_off/lr0.0008_seed43.wubu
+RUN lr=0.0008 seed=44 rc=0 time=94.6s overall=2.1716 wubu=2.0800 fineweb=2.4860 hermes=2.0608
+[WuBu] Resumed /home/box/wubu_swarm_ctl/live/hermes/mine.wubu at step=50413 tokens=103194624 best_bpc=3.5687
+[WuBu NESTED-POINCARE] Training 1201224 params (4L, d=128, H=16 x B_c^8, ff=256, ctx=128) | Hive W=4, B=8 (1024 tok/step)
+
+[WuBu] Done! steps=200 tokens=204800 time=94.28s (2172.2 tok/s)
+  final_train=0.9572 | best_val=0.0000 (3.5687 BPC, PPL 1.00) | final_val=0.0000 (0.0000 BPC, PPL 0.00)
+  saved checkpoint (atomic): /tmp/hive_lr_sweep_off/lr0.0008_seed44.wubu
+
+# summary (mean across seeds; delta = baseline - candidate, >0 means candidate better)
+MEAN lr=0.0001 n=3 overall=2.1571 wubu=2.0131 fineweb=2.4370 hermes=2.0863
+MEAN lr=0.0008 n=3 overall=2.1741 wubu=2.0704 fineweb=2.4915 hermes=2.0819
+PAIRED n=3 delta_overall=+0.0170 t=6.55 seeds_improved=3/3
+PAIRED domain=wubu delta=+0.0573 t=14.47 seeds_improved=3/3
+PAIRED domain=fineweb delta=+0.0545 t=10.18 seeds_improved=3/3
+PAIRED domain=hermes delta=-0.0044 t=-10.77 seeds_improved=0/3
+# out_dir=/tmp/hive_lr_sweep_off
