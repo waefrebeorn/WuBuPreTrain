@@ -87,6 +87,76 @@ def _read_text(path):
         return ""
 
 
+def _niah_evidence(text):
+    """Return (recall, p_value, snippet) from NIAH-recall lines only."""
+    recall = None
+    p_value = None
+    snippet = ""
+    for line in text.splitlines():
+        lowered = line.lower()
+        if "niah" not in lowered and "recall" not in lowered:
+            continue
+        match = NIAH_RE.search(line)
+        if not match:
+            continue
+        recall = float(match.group(3)) / 100.0
+        snippet = match.group(0)
+        p_match = P_RE.search(line)
+        p_value = float(p_match.group(1)) if p_match else None
+    return recall, p_value, snippet
+
+
+def _split_md_row(line):
+    """Split a markdown table row on unescaped pipes."""
+    row = line.strip()
+    if row.startswith("|"):
+        row = row[1:]
+    if row.endswith("|"):
+        row = row[:-1]
+    cells = []
+    current = []
+    index = 0
+    while index < len(row):
+        char = row[index]
+        if char == "\\" and index + 1 < len(row):
+            current.append(char)
+            current.append(row[index + 1])
+            index += 2
+            continue
+        if char == "|":
+            cells.append("".join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    cells.append("".join(current))
+    return [cell.strip() for cell in cells]
+
+
+def _inventory_status_counts(text):
+    """Count status tokens in the Status column of inventory table rows."""
+    unwired = 0
+    missing = 0
+    status_index = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            status_index = None
+            continue
+        cells = _split_md_row(stripped)
+        if status_index is None:
+            lowered = [cell.lower() for cell in cells]
+            if "status" in lowered:
+                status_index = lowered.index("status")
+            continue
+        cell = cells[status_index] if status_index < len(cells) else ""
+        tokens = MATH_STATUS_RE.findall(cell)
+        unwired += tokens.count("PRESENT-UNWIRED")
+        missing += tokens.count("MISSING")
+    return unwired, missing
+
+
 def normalized_distance(current, target, comparator):
     """Remaining distance to target in [0, 1]; None current => 1.0."""
     if current is None or target is None:
@@ -272,15 +342,10 @@ def collect_confirmed_weakness(root):
             status="fail",
             note=str(charge.get("recommended_fix", ""))[:200],
         ))
-    match = NIAH_RE.search(text)
-    niah_recall = None
-    if match:
-        niah_recall = float(match.group(3)) / 100.0
-    p_match = P_RE.search(text)
-    niah_p = float(p_match.group(1)) if p_match else None
-    note = "live NIAH stays CONFIRMED_WEAKNESS"
-    if match:
-        note += "; current %s/%s = %s%%" % (match.group(1), match.group(2), match.group(3))
+    niah_recall, niah_p, niah_snippet = _niah_evidence(text)
+    note = "live NIAH stays CONFIRMED_WEAKNESS until recall >= 0.90 and p <= 0.05"
+    if niah_snippet:
+        note += "; current %s" % niah_snippet
     if niah_p is not None:
         note += " (p = %s)" % niah_p
     gaps.append(make_gap(
@@ -292,8 +357,18 @@ def collect_confirmed_weakness(root):
         0.90,
         ">=",
         unit="fraction",
-        status="fail",
         note=note,
+    ))
+    gaps.append(make_gap(
+        "weakness.niah_live_significance",
+        "confirmed_weakness",
+        "G7",
+        "one-sided chance-test p-value for the live NIAH recall",
+        niah_p,
+        0.05,
+        "<=",
+        unit="p",
+        note="parsed from the NIAH recall line only; must be reported on that line",
     ))
     return gaps
 
@@ -399,9 +474,7 @@ def collect_math_gaps(root):
     per_file = {}
     for path in sorted(math_dir.glob("*_INVENTORY.md")):
         text = _read_text(path)
-        tokens = MATH_STATUS_RE.findall(text)
-        w = tokens.count("PRESENT-UNWIRED")
-        m = tokens.count("MISSING")
+        w, m = _inventory_status_counts(text)
         if w or m:
             per_file[path.name] = w + m
         unwired += w
@@ -429,7 +502,7 @@ def collect_gpu(root):
         "gpu.device_toolchain_available",
         "gpu_parity",
         "G2",
-        "device toolchain (nvcc/hipcc) available for device parity",
+        "device toolchain binaries installed (nvcc/hipcc; host availability, not device execution)",
         1 if (nvcc or hipcc) else 0,
         1,
         ">=",
@@ -438,22 +511,36 @@ def collect_gpu(root):
         note="host nvcc=%s hipcc=%s" % (bool(nvcc), bool(hipcc)),
     )
     gaps.append(gap)
-    parity_doc = root / "docs" / "GPU_KERNEL_PARITY.md"
-    if parity_doc.is_file():
-        text = _read_text(parity_doc)
-        has_device = "no CUDA or HIP device execution happened" not in text
-        gaps.append(make_gap(
-            "gpu.device_parity_documented",
-            "gpu_parity",
-            "G2",
-            "device parity measured (not host-only)",
-            1 if has_device else 0,
-            1,
-            ">=",
-            unit="bool",
-            status="pass" if has_device else "fail",
-            note="docs/GPU_KERNEL_PARITY.md",
-        ))
+    parity = _load_json(root / "obj" / "gate" / "gpu_device_parity.json")
+    current = None
+    status = "unmeasured"
+    note = "obj/gate/gpu_device_parity.json missing; device execution not measured"
+    if isinstance(parity, dict):
+        executed = parity.get("device_executed")
+        passed = parity.get("passed", parity.get("ok"))
+        if executed is True and isinstance(passed, bool):
+            current = 1 if passed else 0
+            status = "pass" if passed else "fail"
+            note = "device_executed=true reported by %s" % parity.get(
+                "source", "obj/gate/gpu_device_parity.json")
+        elif executed is False:
+            current = 0
+            status = "fail"
+            note = "gate artifact reports device_executed=false (host-only)"
+        else:
+            note = "gate artifact lacks device_executed=true"
+    gaps.append(make_gap(
+        "gpu.device_parity_documented",
+        "gpu_parity",
+        "G2",
+        "device parity measured on a real CUDA/HIP device with a passing parity artifact",
+        current,
+        1,
+        ">=",
+        unit="bool",
+        status=status,
+        note=note,
+    ))
     now = _read_text(root / "docs" / "NOW.md")
     matches = TOK_S_RE.findall(now)
     tok_s = float(matches[-1]) if matches else None
@@ -667,8 +754,9 @@ def render_markdown(payload, gaps, top_gaps, rounds, covered, cards=None):
     lines.append("")
     counts = payload["counts"]
     lines.append(
-        "- gaps: %d total, %d fail, %d unmeasured, %d pass"
-        % (counts["total"], counts["fail"], counts["unmeasured"], counts["pass"])
+        "- gaps: %d total, %d fail, %d unmeasured, %d pass, %d measured"
+        % (counts["total"], counts["fail"], counts["unmeasured"], counts["pass"],
+           counts.get("measured", 0))
     )
     lines.append(
         "- open priorities: top gap `%s` (priority %.3f, distance %.3f x weight %.2f)"
@@ -753,6 +841,7 @@ def build(root, scorecard_path, domain_bpc_path, prev_state):
         "fail": sum(1 for g in gaps if g["status"] == "fail"),
         "unmeasured": sum(1 for g in gaps if g["status"] == "unmeasured"),
         "pass": sum(1 for g in gaps if g["status"] == "pass"),
+        "measured": sum(1 for g in gaps if g["status"] == "measured"),
     }
     payload = {
         "schema": SCHEMA,
@@ -898,8 +987,8 @@ def main(argv=None):
         write_state=not args.no_state,
     )
     c = payload["counts"]
-    print("gap ledger: %d gaps (%d fail, %d unmeasured, %d pass)" % (
-        c["total"], c["fail"], c["unmeasured"], c["pass"]))
+    print("gap ledger: %d gaps (%d fail, %d unmeasured, %d pass, %d measured)" % (
+        c["total"], c["fail"], c["unmeasured"], c["pass"], c.get("measured", 0)))
     print("top gaps: " + ", ".join(payload["top_gaps"]))
     print("wrote %s and %s" % (_resolve(args.out_md), _resolve(args.out_json)))
     return 0
