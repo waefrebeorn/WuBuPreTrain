@@ -939,6 +939,98 @@ __global__ void wubu_t_bias_sigmoid_kernel(float *a, const float *b, size_t T, s
     }
 }
 
+/* --- inter-layer Poincare curvature transport --------------------------- */
+/* Isometric change of ball y = sqrt(c_from / c_to) * x (the log/rescale/exp
+ * decomposition collapses to this exact isometry), with a radial norm guard
+ * c_to * ||y||^2 <= max_bn2.  d_tr_pre keeps the pre-transport state for the
+ * exact backward pass. */
+__global__ void wubu_t_transport_fwd_kernel(const float *x_pre, float *x_out,
+                                            size_t rows, size_t D,
+                                            double c_from, double c_to,
+                                            double max_bn2)
+{
+    __shared__ double sred[32];
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *xp = x_pre + r * D;
+    float *yp = x_out + r * D;
+    double n2 = 0.0;
+    for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
+        double v = (double)xp[j];
+        n2 += v * v;
+    }
+    n2 = wubu_t_block_sum(n2, sred);
+    double k = sqrt(c_from / c_to);
+    double s = 1.0;
+    if (max_bn2 > 0.0) {
+        double bn2 = c_from * n2;
+        if (bn2 > max_bn2 && bn2 > 0.0) s = sqrt(max_bn2 / bn2);
+    }
+    double sc = k * s;
+    for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x)
+        yp[j] = (float)(sc * (double)xp[j]);
+}
+
+__global__ void wubu_t_transport_bwd_kernel(const float *x_pre, float *dy,
+                                            size_t rows, size_t D,
+                                            double c_from, double c_to,
+                                            double max_bn2,
+                                            double *dc_from, double *dc_to)
+{
+    __shared__ double sred[32];
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *xp = x_pre + r * D;
+    float *dp = dy + r * D;
+    double n2 = 0.0;
+    for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
+        double v = (double)xp[j];
+        n2 += v * v;
+    }
+    n2 = wubu_t_block_sum(n2, sred);
+    const double xn = sqrt(n2);
+    const double k = sqrt(c_from / c_to);
+    double dy_xhat = 0.0;
+    for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
+        double xhat = (xn > 0.0) ? (double)xp[j] / xn : 0.0;
+        dy_xhat += (double)dp[j] * xhat;
+    }
+    dy_xhat = wubu_t_block_sum(dy_xhat, sred);
+    const bool guard = (max_bn2 > 0.0 && n2 > 0.0 && c_from * n2 > max_bn2);
+    if (guard) {
+        double rlim = sqrt(max_bn2 / c_to);
+        double coeff = (xn > 0.0) ? rlim / xn : 0.0;
+        for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
+            double xhat = (xn > 0.0) ? (double)xp[j] / xn : 0.0;
+            double d = (double)dp[j];
+            dp[j] = (float)(coeff * (d - dy_xhat * xhat));
+        }
+        if (threadIdx.x == 0)
+            atomicAdd(dc_to, -(dy_xhat * rlim) / (2.0 * c_to));
+    } else {
+        for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x)
+            dp[j] = (float)(k * (double)dp[j]);
+        if (threadIdx.x == 0) {
+            double dy_y = k * dy_xhat * xn;
+            atomicAdd(dc_from, dy_y / (2.0 * c_from));
+            atomicAdd(dc_to, -dy_y / (2.0 * c_to));
+        }
+    }
+}
+
+__global__ void wubu_t_transport_alpha_grad_kernel(
+        const double *dc_from, const double *dc_to,
+        const float *alpha_from, const float *alpha_to,
+        float *grad_from, float *grad_to)
+{
+    if (threadIdx.x == 0) {
+        double sf = wubu_t_sigmoid((double)alpha_from[0]);
+        double st = wubu_t_sigmoid((double)alpha_to[0]);
+        grad_from[0] += (float)((*dc_from) * sf);
+        grad_to[0]   += (float)((*dc_to) * st);
+    }
+}
+
 /* --- RoPE (forward and inverse) ------------------------------------------ */
 __global__ void wubu_t_rope_kernel(float *u, size_t T, size_t H, size_t DH,
                                    float rope_base, float ctx_scale, int inverse,
@@ -3030,6 +3122,8 @@ struct WuBuGpuTrainer {
     double curve[WUBU_MODEL_MAX_LAYERS];
     double curve_attn[WUBU_MODEL_MAX_LAYERS];
     float alpha_host[WUBU_MODEL_MAX_LAYERS];
+    int layer_transport;   /* inter-layer curvature transport (cfg.layer_transport) */
+    float *d_tr_pre;       /* L * S * D pre-transport residual states */
 };
 
 /* Scratch layout for the ball-attention cache/backward path, one layer. */
@@ -3577,6 +3671,13 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         cudaMemcpyAsync(x_out, x1, RD * sizeof(float), cudaMemcpyDeviceToDevice);
         if (wubu_cuda_dev_gemm(mnode, w_down, x_out, rows, D, F, false, true, F, F, D,
                                1.0f, 1.0f) != 0) return -1;
+        if (tr->layer_transport && l + 1u < L) {
+            float *pre = tr->d_tr_pre + l * RD;
+            cudaMemcpyAsync(pre, x_out, RD * sizeof(float), cudaMemcpyDeviceToDevice);
+            wubu_t_transport_fwd_kernel<<<(unsigned int)rows, 128u>>>(
+                pre, x_out, rows, D, tr->curve[l], tr->curve[l + 1u], ball_limit);
+            if (cuda_launch_checked() != 0) return -1;
+        }
     }
 
     /* final RMSNorm + LM head */
@@ -3608,6 +3709,7 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
     const size_t RF = rows * F;
     const size_t tok_stride = T + 1u;
     const unsigned int BH = (unsigned int)(B * H);
+    const double ball_limit = 1.0 - tr->c_min_base;
 
     /* LM head backward: d_grad[lm_w] = dlogits^T @ xf, dxf = dlogits @ lm_w */
     if (wubu_cuda_dev_gemm(tr->d_logits, tr->d_xf,
@@ -3897,6 +3999,24 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             x_in, ln1, rrms1, tr->d_dxn1, tr->d_dx,
             tr->d_grad + base + tr->lo_ln1, D);
         if (cuda_launch_checked() != 0) return -1;
+
+        if (tr->layer_transport && l > 0u) {
+            const float *pre = tr->d_tr_pre + (l - 1u) * RD;
+            if (cudaMemsetAsync(tr->d_scalar + 5, 0, 2u * sizeof(double)) != cudaSuccess)
+                return -1;
+            wubu_t_transport_bwd_kernel<<<(unsigned int)rows, 128u>>>(
+                pre, tr->d_dx, rows, D, tr->curve[l - 1u], tr->curve[l],
+                ball_limit, tr->d_scalar + 5, tr->d_scalar + 6);
+            if (cuda_launch_checked() != 0) return -1;
+            const size_t prev_base = tr->off_layers + (l - 1u) * tr->layer_stride;
+            wubu_t_transport_alpha_grad_kernel<<<1u, 1u>>>(
+                tr->d_scalar + 5, tr->d_scalar + 6,
+                tr->d_params + prev_base + tr->lo_alpha_c,
+                tr->d_params + base + tr->lo_alpha_c,
+                tr->d_grad + prev_base + tr->lo_alpha_c,
+                tr->d_grad + base + tr->lo_alpha_c);
+            if (cuda_launch_checked() != 0) return -1;
+        }
     }
 
     /* embedding gradient: grad_emb[tok[t]] += dx[t] */
@@ -4109,6 +4229,8 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         tr->delta_DR = tr->H * tr->delta_R;
     }
     tr->opt_type = m->cfg.opt_type;
+    tr->layer_transport = (m->cfg.layer_transport != 0u) ? 1 : 0;
+    tr->d_tr_pre = NULL;
     tr->riem_embed_adam = (m->cfg.riem_embed_adam != 0u) ? 1 : 0;
     tr->riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     tr->d_muon = NULL;
@@ -4210,10 +4332,10 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     allocs[n_alloc++] = tr->d_tok;
     if (cudaMalloc((void **)&tr->d_ch, H * sizeof(double)) != cudaSuccess) goto fail;
     allocs[n_alloc++] = tr->d_ch;
-    if (cudaMalloc((void **)&tr->d_scalar, 5u * sizeof(double)) != cudaSuccess) goto fail;
+    if (cudaMalloc((void **)&tr->d_scalar, 7u * sizeof(double)) != cudaSuccess) goto fail;
     allocs[n_alloc++] = tr->d_scalar;
     tr->device_bytes += 5u * tr->n_params * sizeof(float) + (S + tr->Bcap)
-                      + H * sizeof(double) + 5u * sizeof(double);
+                      + H * sizeof(double) + 7u * sizeof(double);
 
     {
         float *p = slab;
@@ -4298,6 +4420,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
             goto fail;
         allocs[n_alloc++] = tr->d_delta_dbl;
         tr->device_bytes += n_f * sizeof(float) + n_d * sizeof(double);
+    }
+    if (tr->layer_transport) {
+        if (cudaMalloc((void **)&tr->d_tr_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_tr_pre;
+        tr->device_bytes += tr->L * SD * sizeof(float);
     }
     tr->recompute_after = 0;
     tr->h2d_bytes = 3ull * (unsigned long long)tr->n_params * sizeof(float);

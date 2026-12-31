@@ -215,6 +215,7 @@ typedef struct WuBuConfig {
     float    llb_e_cap;          /* exponent cap E_cap (default 4.0) */
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
+    uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is

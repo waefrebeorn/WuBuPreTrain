@@ -83,6 +83,20 @@ void   wubu_shell_transition(const WuBuBallShell *from,
                              const double *x_in,
                              double *x_out);
 
+/* Exact layer-to-layer curvature transport between two Poincare balls:
+ *   v = log_{c_from}^0(x);  v <- sqrt(c_from / c_to) * v  (exact curvature
+ *   rescale of the tangent metric);  parallel transport P^{c_to}_{0->0}(v) is
+ *   the identity at the origin;  y = exp_{c_to}^0(v) (retract into target ball).
+ * The radial norm guard clamps c_to * ||y||^2 <= max_bn2 (<= 0 uses 1 - 1e-6).
+ * Backward accumulates the exact analytical gradients w.r.t. x, c_from and c_to. */
+int    wubu_curvature_transport_fwd(double c_from, double c_to,
+                                    const double *x, double *out,
+                                    double max_bn2, size_t d);
+int    wubu_curvature_transport_bwd(double c_from, double c_to,
+                                    const double *x, const double *dy,
+                                    double *dx, double *dc_from, double *dc_to,
+                                    double max_bn2, size_t d);
+
 /* Exact analytical backward passes (verified by central finite differences) */
 void   wubu_exp_map_zero_bwd(double c, const double *v, const double *dy,
                              double *dv_out, double *dc_out, size_t d);

@@ -500,6 +500,129 @@ void wubu_parallel_transport(double c, const double *x, const double *y, const d
     if (neg_x != stack_nx) free(neg_x);
 }
 
+/* Layer-to-layer curvature transport between Poincare balls B_{c_from} and
+ * B_{c_to}.  The Poincare ball of curvature c is isometric to the unit ball
+ * through u = sqrt(c) x, so the isometric change of curvature is
+ *   y = sqrt(c_from / c_to) * x.
+ * The implementation follows the requested geodesic decomposition:
+ *   1. v = log_{c_from}^0(x)                     (tangent at source origin)
+ *   2. v <- sqrt(c_from / c_to) * v              (exact curvature tangent rescale)
+ *   3. u = P^{c_to}_{0->0}(v) = v                (parallel transport at origin)
+ *   4. y = exp_{c_to}^0(u)                       (retract into target ball)
+ * and clamps the target ball radius with c_to * ||y||^2 <= max_bn2
+ * (max_bn2 <= 0 disables the guard).  */
+int wubu_curvature_transport_fwd(double c_from, double c_to,
+                                 const double *x, double *out,
+                                 double max_bn2, size_t d)
+{
+    if (d == 0u) return 0;
+    if (!x || !out) return -1;
+    if (!(c_from > 0.0) || !(c_to > 0.0)) {
+        memcpy(out, x, d * sizeof(double));
+        return 0;
+    }
+    double stack_v[256];
+    double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
+    if (!v) return -2;
+
+    wubu_log_map_zero(c_from, x, v, d);
+    double scale = sqrt(c_from / c_to);
+    for (size_t i = 0u; i < d; i++) v[i] *= scale;
+    /* Parallel transport P^{c_to}_{0->0} is the identity at the origin. */
+    wubu_exp_map_zero(c_to, v, out, d);
+    if (v != stack_v) free(v);
+
+    if (max_bn2 > 0.0) {
+        double bn2 = c_to * wubu_vec_norm_sq(out, d);
+        if (!isfinite(bn2)) return -3;
+        if (bn2 > max_bn2) {
+            double s = sqrt(max_bn2 / bn2);
+            for (size_t i = 0u; i < d; i++) out[i] *= s;
+        }
+    }
+    return 0;
+}
+
+/* Exact analytical backward for wubu_curvature_transport_fwd.
+ * dc_from and dc_to are accumulators (the caller adds to them); either may be
+ * NULL.  The radial norm guard is differentiated exactly when it is active. */
+int wubu_curvature_transport_bwd(double c_from, double c_to,
+                                 const double *x, const double *dy,
+                                 double *dx, double *dc_from, double *dc_to,
+                                 double max_bn2, size_t d)
+{
+    if (d == 0u) return 0;
+    if (!x || !dy || !dx) return -1;
+    if (!(c_from > 0.0) || !(c_to > 0.0)) {
+        memcpy(dx, dy, d * sizeof(double));
+        return 0;
+    }
+    double stack_v[256], stack_w[256], stack_y[256], stack_dym[256];
+    double *v  = (d <= 256u) ? stack_v  : (double *)malloc(d * sizeof(double));
+    double *w  = (d <= 256u) ? stack_w  : (double *)malloc(d * sizeof(double));
+    double *y  = (d <= 256u) ? stack_y  : (double *)malloc(d * sizeof(double));
+    double *dym = (d <= 256u) ? stack_dym : (double *)malloc(d * sizeof(double));
+    if (!v || !w || !y || !dym) {
+        if (v != stack_v) free(v);
+        if (w != stack_w) free(w);
+        if (y != stack_y) free(y);
+        if (dym != stack_dym) free(dym);
+        return -2;
+    }
+
+    wubu_log_map_zero(c_from, x, v, d);
+    const double k = sqrt(c_from / c_to);
+    for (size_t i = 0u; i < d; i++) w[i] = k * v[i];
+    wubu_exp_map_zero(c_to, w, y, d);
+
+    /* Differentiate the radial norm guard if it bound the output. */
+    double bn2 = c_to * wubu_vec_norm_sq(y, d);
+    if (max_bn2 > 0.0 && bn2 > max_bn2) {
+        double yn = sqrt(wubu_vec_norm_sq(y, d));
+        double s  = (yn > 0.0) ? sqrt(max_bn2 / bn2) : 0.0;
+        double yhat_dot_dy = 0.0;
+        for (size_t i = 0u; i < d; i++)
+            yhat_dot_dy += dy[i] * (y[i] / (yn > 0.0 ? yn : 1.0));
+        for (size_t i = 0u; i < d; i++)
+            dym[i] = s * (dy[i] - yhat_dot_dy * (y[i] / (yn > 0.0 ? yn : 1.0)));
+    } else {
+        memcpy(dym, dy, d * sizeof(double));
+    }
+
+    double dw_stack[256];
+    double *dw = (d <= 256u) ? dw_stack : (double *)malloc(d * sizeof(double));
+    if (!dw) {
+        if (v != stack_v) free(v);
+        if (w != stack_w) free(w);
+        if (y != stack_y) free(y);
+        if (dym != stack_dym) free(dym);
+        return -2;
+    }
+    double dc_exp = 0.0;
+    wubu_exp_map_zero_bwd(c_to, w, dym, dw, &dc_exp, d);
+    if (dc_to) *dc_to += dc_exp;
+
+    /* Backward through w = k v with k = sqrt(c_from / c_to). */
+    double dk = 0.0;
+    for (size_t i = 0u; i < d; i++) {
+        dk += dw[i] * v[i];
+        dw[i] *= k; /* now dw holds dv */
+    }
+    if (dc_from) *dc_from += dk * k / (2.0 * c_from);
+    if (dc_to)   *dc_to   += -dk * k / (2.0 * c_to);
+
+    double dc_log = 0.0;
+    wubu_log_map_zero_bwd(c_from, x, dw, dx, &dc_log, d);
+    if (dc_from) *dc_from += dc_log;
+
+    if (dw != dw_stack) free(dw);
+    if (v != stack_v) free(v);
+    if (w != stack_w) free(w);
+    if (y != stack_y) free(y);
+    if (dym != stack_dym) free(dym);
+    return 0;
+}
+
 double wubu_poincare_dist(double c, const double *x, const double *y, size_t d)
 {
     double diff_sq = 0.0;
