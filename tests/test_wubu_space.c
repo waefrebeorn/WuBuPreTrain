@@ -290,6 +290,39 @@ static void test_curvature_transport(void)
         bn2 *= c2;
         printf("    guarded target c*bn2 = %.6f (limit %.3f, rc=%d)\n", bn2, lim, rc);
         CHECK(rc == 0 && bn2 <= lim + 1e-12, "norm guard enforces %.3f <= %.3f", bn2, lim);
+
+        /* Differentiate through the active guard (radial clamp Jacobian). */
+        double dy[16], dx[16], dcf = 0.0, dct = 0.0;
+        for (size_t i = 0u; i < d; i++) dy[i] = 0.2 * sin(0.3 * (double)(i + 1u)) + 0.01;
+        rc = wubu_curvature_transport_bwd(c1, c2, x, dy, dx, &dcf, &dct, lim, d);
+        double eps = 1e-6, max_gerr = 0.0;
+        for (size_t i = 0u; i < d; i++) {
+            double xp[16], xm[16], yp[16], ym[16];
+            memcpy(xp, x, d * sizeof(double));
+            memcpy(xm, x, d * sizeof(double));
+            xp[i] += eps; xm[i] -= eps;
+            wubu_curvature_transport_fwd(c1, c2, xp, yp, lim, d);
+            wubu_curvature_transport_fwd(c1, c2, xm, ym, lim, d);
+            double num = 0.0;
+            for (size_t j = 0u; j < d; j++) num += dy[j] * (yp[j] - ym[j]);
+            num /= (2.0 * eps);
+            double e = fabs(num - dx[i]);
+            if (e > max_gerr) max_gerr = e;
+        }
+        double yp[16], ym[16], num_c1 = 0.0, num_c2 = 0.0;
+        wubu_curvature_transport_fwd(c1 + eps, c2, x, yp, lim, d);
+        wubu_curvature_transport_fwd(c1 - eps, c2, x, ym, lim, d);
+        for (size_t j = 0u; j < d; j++) num_c1 += dy[j] * (yp[j] - ym[j]);
+        wubu_curvature_transport_fwd(c1, c2 + eps, x, yp, lim, d);
+        wubu_curvature_transport_fwd(c1, c2 - eps, x, ym, lim, d);
+        for (size_t j = 0u; j < d; j++) num_c2 += dy[j] * (yp[j] - ym[j]);
+        num_c1 /= (2.0 * eps);
+        num_c2 /= (2.0 * eps);
+        printf("    guarded bwd FD max err dx=%.3e dc_from=%.3e dc_to=%.3e\n",
+               max_gerr, fabs(num_c1 - dcf), fabs(num_c2 - dct));
+        CHECK(max_gerr < 1e-5 && fabs(num_c1 - dcf) < 1e-4 && fabs(num_c2 - dct) < 1e-4,
+              "guarded transport bwd FD dx=%.3e dc=%.3e/%.3e", max_gerr,
+              fabs(num_c1 - dcf), fabs(num_c2 - dct));
     }
 
     /* Analytical backward vs central finite differences for x, c_from, c_to. */
