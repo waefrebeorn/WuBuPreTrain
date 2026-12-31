@@ -93,6 +93,17 @@ typedef struct {
     size_t tokens;
 } WuBuBallSsmBenchReport;
 
+/* Nested multi-ball recurrence: K Poincare balls with learned radii
+ * (curvatures c_k) sharing one tangent recurrence, combined by softmax gating
+ * over the per-ball outputs.  balls == 1 is the existing single ball. */
+#define WUBU_BALL_SSM_MAX_NESTED 8u
+
+typedef struct {
+    uint32_t balls;             /* K, 1..WUBU_BALL_SSM_MAX_NESTED */
+    const double *curvature;    /* [K] learned ball curvatures c_k > 0 */
+    const double *gate_logits;  /* [K] softmax gating logits over balls */
+} WuBuBallSsmNested;
+
 void wubu_ball_ssm_default_cfg(WuBuBallSsmCfg *cfg, uint32_t dim);
 int  wubu_ball_ssm_cfg_validate(const WuBuBallSsmCfg *cfg);
 
@@ -207,5 +218,34 @@ int wubu_ball_ssm_stream_benchmark(const WuBuBallSsmCfg *cfg,
                                    const double *x, size_t tokens,
                                    size_t repeats,
                                    WuBuBallSsmBenchReport *report);
+
+/* Golden nesting chain: c_k = base * phi^(k - (K-1)/2) for K > 1 and
+ * c_0 = base for K == 1 (bit-identical single-ball default).  scale_k is the
+ * paired Poincare scale 1/sqrt(c_k) so the invariant c_k * s_k^2 == 1 holds
+ * for every ball.  Returns 0 when the invariant is asserted, -1 otherwise. */
+int wubu_ball_ssm_golden_chain(double base_curvature, uint32_t balls,
+                               double *curvature, double *scale);
+
+/* Nested K-ball forward: recurrence in the tangent chart followed by a
+ * per-ball exponential map at curvature c_k (with that ball's boundary clamp)
+ * and a softmax-weighted mixture of the K ball outputs. */
+int wubu_ball_ssm_nested_forward(const WuBuBallSsmCfg *cfg,
+                                 const WuBuBallSsmParams *params,
+                                 const WuBuBallSsmNested *nested,
+                                 const double *x, size_t tokens,
+                                 double *out);
+
+/* Analytic reverse-mode pass for the nested recurrence.  Accumulates into
+ * grad_curvature[K] and grad_gate_logits[K] when non-NULL and into
+ * grad_params when non-NULL, mirroring wubu_ball_ssm_backward_full. */
+int wubu_ball_ssm_nested_backward_full(const WuBuBallSsmCfg *cfg,
+                                       const WuBuBallSsmParams *params,
+                                       const WuBuBallSsmNested *nested,
+                                       const double *x, size_t tokens,
+                                       const double *target, double *grad_x,
+                                       double *grad_curvature,
+                                       double *grad_gate_logits,
+                                       double *loss_out,
+                                       WuBuBallSsmGrad *grad_params);
 
 #endif /* WUBU_BALL_SSM_H */
