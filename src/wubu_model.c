@@ -259,7 +259,8 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->llb_q_max) && isfinite(cfg->llb_stem_r0) &&
            isfinite(cfg->geodesic_curv) && isfinite(cfg->geodesic_tau_init) &&
            isfinite(cfg->geodesic_tau_min) && isfinite(cfg->geodesic_tau_max) &&
-           isfinite(cfg->geodesic_max_dist2);
+           isfinite(cfg->geodesic_max_dist2) &&
+           isfinite(cfg->lorentz_curv) && isfinite(cfg->lorentz_mix_init);
 }
 
 static void wubu_llb_params_from_cfg(const WuBuConfig *cfg, double c_h,
@@ -1112,6 +1113,100 @@ static inline float sigmoid_f(float x)
     if (x >= 0.0f) { float e = expf(-x); return 1.0f / (1.0f + e); }
     float e = expf(x);
     return e / (1.0f + e);
+}
+
+/* ---------------- Lorentz hyperboloid readout helpers ---------------- */
+static double wubu_lorentz_cfg_curv(const WuBuConfig *cfg)
+{
+    double c = (double)cfg->lorentz_curv;
+    return (c > 0.0 && isfinite(c)) ? c : 1.0;
+}
+
+/* Mix the existing Poincare linear readout with a Lorentz hyperboloid score
+ *   z_v = (1 - g) * base_v + g * scale * (-<h(u), h(p_v)>_L),
+ * g = sigmoid(mix) and scale are learned scalars shared across the vocabulary,
+ * u and p_v are the hidden state and lm_w row smoothly projected into B_c^d.
+ * Preserves pre-mix logits in `base_out` and Lorentz scores in `lor_out` when
+ * non-NULL (needed by the analytic backward pass). */
+static void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T,
+                                  float *logits, float *base_out, float *lor_out,
+                                  double *g_out, double *scale_out)
+{
+    const size_t D = m->cfg.d_model;
+    const size_t V = m->cfg.vocab_size;
+    const float *lm_w = m->params + m->off_lm_w;
+    const double c = wubu_lorentz_cfg_curv(&m->cfg);
+    const double g = sigmoid_d((double)m->params[m->off_lorentz_mix]);
+    const double sc = (double)m->params[m->off_lorentz_scale];
+    if (g_out) *g_out = g;
+    if (scale_out) *scale_out = sc;
+    double *hp = (double *)malloc(V * D * sizeof(double));
+    if (!hp) return;
+    double pd[D];
+    for (size_t v = 0; v < V; v++) {
+        for (size_t j = 0; j < D; j++) pd[j] = (double)lm_w[v * D + j];
+        wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
+    }
+    double hd[D], u[D];
+    for (size_t t = 0; t < T; t++) {
+        for (size_t j = 0; j < D; j++) hd[j] = (double)hid[t * D + j];
+        wubu_lorentz_project_to_ball(c, hd, u, D);
+        for (size_t v = 0; v < V; v++) {
+            double base = (double)logits[t * V + v];
+            double lor = wubu_lorentz_score(c, u, hp + v * D, D);
+            if (base_out) base_out[t * V + v] = (float)base;
+            if (lor_out)  lor_out[t * V + v]  = (float)lor;
+            logits[t * V + v] = (float)((1.0 - g) * base + g * sc * lor);
+        }
+    }
+    free(hp);
+}
+
+/* Single-token forward convenience wrapper used by the streaming step path. */
+static void wubu_lorentz_mix_last(const WuBuModel *m, const float *hid, float *logits)
+{
+    wubu_lorentz_mix_rows(m, hid, 1u, logits, NULL, NULL, NULL, NULL);
+}
+
+/* Analytic backward of the Lorentz branch into d_xf (dxf_acc) and lm_w. */
+static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
+                                  const float *dlor, float *dxf_acc, double *grad_accum)
+{
+    const size_t D = m->cfg.d_model;
+    const size_t V = m->cfg.vocab_size;
+    const float *lm_w = m->params + m->off_lm_w;
+    const double c = wubu_lorentz_cfg_curv(&m->cfg);
+    double *hp  = (double *)malloc(V * D * sizeof(double));
+    double *dpp = (double *)calloc(V * D, sizeof(double));
+    if (!hp || !dpp) { free(hp); free(dpp); return; }
+    double pd[D];
+    for (size_t v = 0; v < V; v++) {
+        for (size_t j = 0; j < D; j++) pd[j] = (double)lm_w[v * D + j];
+        wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
+    }
+    double hd[D], u[D], du[D], dp[D], dx[D], db[D];
+    for (size_t t = 0; t < T; t++) {
+        for (size_t j = 0; j < D; j++) hd[j] = (double)xf[t * D + j];
+        wubu_lorentz_project_to_ball(c, hd, u, D);
+        memset(du, 0, D * sizeof(double));
+        for (size_t v = 0; v < V; v++) {
+            double dl = (double)dlor[t * V + v];
+            if (dl == 0.0) continue;
+            memset(dp, 0, D * sizeof(double));
+            wubu_lorentz_score_bwd(c, u, hp + v * D, dl, du, dp, D);
+            for (size_t j = 0; j < D; j++) dpp[v * D + j] += dp[j];
+        }
+        memset(dx, 0, D * sizeof(double));
+        wubu_lorentz_project_to_ball_bwd(c, hd, du, dx, D);
+        for (size_t j = 0; j < D; j++) dxf_acc[t * D + j] += (float)dx[j];
+    }
+    for (size_t v = 0; v < V; v++) {
+        for (size_t j = 0; j < D; j++) pd[j] = (double)lm_w[v * D + j];
+        memset(db, 0, D * sizeof(double));
+        wubu_lorentz_project_to_ball_bwd(c, pd, dpp + v * D, db, D);
+        for (size_t j = 0; j < D; j++) grad_accum[m->off_lm_w + v * D + j] += db[j];
+    }
+    free(hp); free(dpp);
 }
 
 /* ---------------- Wave 2B SIMD Primitives (AVX-512F / AVX2+FMA / Scalar) ---------------- */
@@ -2323,6 +2418,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.mtp_depth_decay = 0.0f;
     c.mobius_proj = 0u;
     c.einstein_readout = 0u;
+    c.lorentz_readout = 0u;
+    c.lorentz_curv = 1.0f;
+    c.lorentz_mix_init = -6.0f;
     c.product_head_split = 0u;
     c.riem_embed_adam = 0u;
     c.shell_topk = 0u;
@@ -2678,6 +2776,10 @@ static void compute_layout(WuBuModel *m)
     } else {
         m->off_geo_tau = SIZE_MAX;
     }
+    /* Lorentz readout mixture scalars: allocated unconditionally so Lorentz-on and
+     * Lorentz-off arms share an identical parameter count for matched A/B runs. */
+    m->off_lorentz_mix   = off; off += 1u;
+    m->off_lorentz_scale = off; off += 1u;
 
     if (m->cfg.n_loops > 1u && m->cfg.loop_attn_res != 0u) {
         m->off_loop_res_w = off; off += (size_t)m->cfg.n_loops;
@@ -3171,6 +3273,13 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->off_loop_res_w != SIZE_MAX) {
         float *lw = m->params + m->off_loop_res_w;
         for (uint32_t k = 0; k < m->cfg.n_loops; k++) lw[k] = 0.0f;
+    }
+    {
+        /* Mixture starts near the existing Poincare readout (default g ~ 0.0025). */
+        float mix0 = m->cfg.lorentz_mix_init;
+        if (mix0 == 0.0f || !isfinite(mix0)) mix0 = -6.0f;
+        m->params[m->off_lorentz_mix]   = mix0;
+        m->params[m->off_lorentz_scale] = 1.0f;
     }
 
     /* Multi-Token Prediction auxiliary heads (DeepSeek-V3 style sequential MTP) */
@@ -6691,6 +6800,25 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         wubu_model_gemm(T, V, D, xf, false, lm_w, true, logits, false, &tcfg, NULL);
     }
 
+    /* Optional Lorentz hyperboloid readout branch, mixed with the Poincare logits. */
+    const bool lorentz_on = (m->cfg.lorentz_readout != 0u) && !lm_factor &&
+                            m->off_lm_w != SIZE_MAX;
+    float *lor_scores = NULL, *lor_base = NULL;
+    if (lorentz_on) {
+        if (grad_accum) {
+            lor_scores = (float *)malloc(T * V * sizeof(float));
+            lor_base   = (float *)malloc(T * V * sizeof(float));
+            if (lor_scores && lor_base) {
+                wubu_lorentz_mix_rows(m, xf, T, logits, lor_base, lor_scores, NULL, NULL);
+            } else {
+                free(lor_scores); free(lor_base);
+                lor_scores = NULL; lor_base = NULL;
+            }
+        } else {
+            wubu_lorentz_mix_rows(m, xf, T, logits, NULL, NULL, NULL, NULL);
+        }
+    }
+
     const double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
 
     if (out_all_logits) {
@@ -6902,6 +7030,31 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         return forward_finite ? total_all : -2.0;
     }
 
+    /* ---- Backward of the Lorentz/Poincare mixture (before the LM-head backward) ---- */
+    float *lor_dxf = NULL;
+    if (lorentz_on && lor_scores && lor_base) {
+        const double g = sigmoid_d((double)m->params[m->off_lorentz_mix]);
+        const double sc = (double)m->params[m->off_lorentz_scale];
+        double dmix = 0.0, dscale = 0.0;
+        for (size_t i = 0; i < T * V; i++) {
+            double dl = (double)logits[i];
+            double lor = (double)lor_scores[i];
+            double base = (double)lor_base[i];
+            dmix   += dl * (sc * lor - base) * g * (1.0 - g);
+            dscale += dl * g * lor;
+            lor_scores[i] = (float)(dl * g * sc);
+            logits[i] = (float)((1.0 - g) * dl);
+        }
+        grad_accum[m->off_lorentz_mix]   += dmix;
+        grad_accum[m->off_lorentz_scale] += dscale;
+        lor_dxf = (float *)calloc(T * D, sizeof(float));
+        if (lor_dxf) {
+            wubu_lorentz_backward(m, xf, T, lor_scores, lor_dxf, grad_accum);
+        }
+        free(lor_scores); free(lor_base);
+        lor_scores = NULL; lor_base = NULL;
+    }
+
     /* ---- Backward: LM head + main CE -> d_xf ---- */
     if (geo_on) {
         const float *emb_geo = m->params + m->off_emb;
@@ -6942,6 +7095,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         accum_f32_to_f64(grad_accum + m->off_lm_w, dw_tmp, V * D);
         /* d_xf lives in `dx_byte` temporarily (T*D) */
         wubu_model_gemm(T, D, V, logits, false, lm_w, false, dx_byte, false, &tcfg, NULL);
+    }
+
+    if (lor_dxf) {
+        for (size_t i = 0; i < T * D; i++) dx_byte[i] += lor_dxf[i];
+        free(lor_dxf);
+        lor_dxf = NULL;
     }
 
     if (ext_hidden_grad && grad_accum) {
@@ -12688,6 +12847,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         }
         const double softcap_p = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
         wubu_shell_router_apply(m, st, xfb, out_logits_256);
+        if (m->cfg.lorentz_readout != 0u && !lm_factor && m->off_lm_w != SIZE_MAX)
+            wubu_lorentz_mix_last(m, xfb, out_logits_256);
         for (size_t v = 0; v < V; v++) {
             double z = (double)out_logits_256[v] + (double)lm_b[v];
             if (softcap_p > 0.0) z = softcap_p * tanh(z / softcap_p);
@@ -12789,6 +12950,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         matvec_f32(lm_w, xn, out_logits_256, V, D);
     }
     wubu_shell_router_apply(m, st, xn, out_logits_256);
+    if (m->cfg.lorentz_readout != 0u && !lm_factor && m->off_lm_w != SIZE_MAX)
+        wubu_lorentz_mix_last(m, xn, out_logits_256);
     for (size_t v = 0; v < V; v++) {
         double z = (double)out_logits_256[v] + (double)lm_b[v];
         if (softcap > 0.0) z = softcap * tanh(z / softcap);
@@ -14045,6 +14208,8 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_geo_tau != SIZE_MAX) {
         ADD_TENSOR("geo_tau", m->off_geo_tau, 1u);
     }
+    ADD_TENSOR("lorentz_mix",   m->off_lorentz_mix,   1u);
+    ADD_TENSOR("lorentz_scale", m->off_lorentz_scale, 1u);
     if (m->off_bigram_emb != SIZE_MAX) {
         ADD_TENSOR("bigram_emb", m->off_bigram_emb, 1024u * D);
     }
@@ -14249,6 +14414,10 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     }
     if (cfg->patch_ctx_scale > 0.0f) {
         h = fnv1a_update(h, &cfg->patch_ctx_scale, sizeof(cfg->patch_ctx_scale));
+    }
+    if (cfg->lorentz_readout != 0u) {
+        h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
+        h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
     }
     return h;
 }
@@ -14470,6 +14639,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "mtp_depth_decay",      WUBU_KV_F32, &m->cfg.mtp_depth_decay,     4u, &n_kv);
     err |= bb_append_kv(&payload, "mobius_proj",          WUBU_KV_U32, &m->cfg.mobius_proj,         4u, &n_kv);
     err |= bb_append_kv(&payload, "einstein_readout",     WUBU_KV_U32, &m->cfg.einstein_readout,    4u, &n_kv);
+    err |= bb_append_kv(&payload, "lorentz_readout",      WUBU_KV_U32, &m->cfg.lorentz_readout,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "lorentz_curv",         WUBU_KV_F32, &m->cfg.lorentz_curv,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "lorentz_mix_init",     WUBU_KV_F32, &m->cfg.lorentz_mix_init,    4u, &n_kv);
     err |= bb_append_kv(&payload, "product_head_split",   WUBU_KV_U32, &m->cfg.product_head_split,  4u, &n_kv);
     err |= bb_append_kv(&payload, "riem_embed_adam",      WUBU_KV_U32, &m->cfg.riem_embed_adam,     4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_topk",           WUBU_KV_U32, &m->cfg.shell_topk,          4u, &n_kv);
@@ -15010,6 +15182,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("mtp_seq"))               cfg.mtp_seq               = u;
                 else if (MATCH_KEY("mobius_proj"))           cfg.mobius_proj           = u;
                 else if (MATCH_KEY("einstein_readout"))      cfg.einstein_readout      = u;
+                else if (MATCH_KEY("lorentz_readout"))       cfg.lorentz_readout       = u;
                 else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
                 else if (!override_cfg && MATCH_KEY("riem_embed_adam")) cfg.riem_embed_adam = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
@@ -15063,6 +15236,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (MATCH_KEY("delta_slow_decay"))      cfg.delta_slow_decay      = f;
             else if (MATCH_KEY("delta_slow_mix"))        cfg.delta_slow_mix        = f;
             else if (MATCH_KEY("delta_surprise_gate"))   cfg.delta_surprise_gate   = f;
+            else if (MATCH_KEY("lorentz_curv"))          cfg.lorentz_curv          = f;
+            else if (MATCH_KEY("lorentz_mix_init"))      cfg.lorentz_mix_init      = f;
             else if (MATCH_KEY("attn_score_softcap"))    cfg.attn_score_softcap    = f;
             else if (MATCH_KEY("loop_curv_exp"))         cfg.loop_curv_exp         = f;
             else if (MATCH_KEY("conf_readout_exp"))      cfg.conf_readout_exp      = f;

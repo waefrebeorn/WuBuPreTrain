@@ -147,6 +147,9 @@ typedef struct WuBuConfig {
     /* Wave 4B core architecture, optimizer, byte-patch, and long-context upgrades (all 0 by default) */
     uint32_t mobius_proj;           /* 1 = Mobius matvec projection on head readout (W2500-0026) */
     uint32_t einstein_readout;      /* 1 = Einstein midpoint polar readout across heads (W2500-0076) */
+    uint32_t lorentz_readout;       /* 1 = opt-in Lorentz hyperboloid readout mixed with the Poincare head */
+    float    lorentz_curv;          /* Lorentz hyperboloid curvature c > 0 (default 1.0) */
+    float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
@@ -357,6 +360,9 @@ typedef struct WuBuModel {
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
     size_t         off_geo_tau;          /* optional [1] log-temperature when geodesic_decode != 0 */
+    /* Lorentz readout mixture scalars (always allocated so A/B arms match parameter count) */
+    size_t         off_lorentz_mix;      /* [1] mixture logit g = sigmoid(param) */
+    size_t         off_lorentz_scale;    /* [1] multiplicative logit scale for the Lorentz branch */
     /* Hybrid Ball-SSM per-layer parameter offsets (SIZE_MAX when cfg.ssm_mask == 0) */
     size_t         lo_ssm_contraction_w;
     size_t         lo_ssm_contraction_b;
