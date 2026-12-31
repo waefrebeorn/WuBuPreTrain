@@ -279,8 +279,8 @@ def main(argv=None) -> int:
                 for res in rep.get("results", []):
                     if res.get("label") == f"split_seed{s}":
                         pareto_wins.append(res.get("status"))
-            except Exception:
-                pass
+            except Exception as exc:
+                pareto_wins.append(f"error:{type(exc).__name__}")
         summary["pareto_status"] = pareto_wins
         log(f"PARETO_STATUS {pareto_wins}")
 

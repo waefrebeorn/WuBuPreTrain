@@ -876,6 +876,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l197-math-deep-signal-fix.
 - 2026-12-31: hardened streaming ingest — WIBF string bounds and provenance flag, resumable adapter checkpoints, retained codec metadata, Parquet logical types, and HF-host-scoped media auth ([docs/INGEST.md](docs/INGEST.md)).
 - 2026-12-31: Gate R BLT `ctx=` parser tolerates trailing training-header fields (`win=`) so the entropy patch window parse succeeds.
+- 2026-12-31: cleared Gate S D06/D08 honesty findings (recorded swallowed resume/pareto errors, canonical `CHECK` in curv-MoE/Hebb tests, non-self-comparing delay assertion); board self-test 14/14, D10/D11/D12 stay `CONFIRMED_WEAKNESS` ([docs/DEVILS_ADVOCACY_DEEP_IMPROVEMENTS.md](docs/DEVILS_ADVOCACY_DEEP_IMPROVEMENTS.md)).
 - 2026-12-31: re-derived `docs/math/TESTS_INVENTORY.md` live citations to verified symbols and added `tests/test_math_tests_inventory.py`; uncited rows marked (unverified).
 - 2026-12-31: refreshed drifted live citations in `docs/math/TESTS_INVENTORY.md` (`--distill-infonce`/`--riem-adam` flag lines); contract test green.
 

@@ -112,8 +112,8 @@ def main() -> int:
             prev = json.loads(out_path.read_text())
             if prev.get("schema") == results["schema"]:
                 results["arms"] = prev.get("arms", {})
-        except Exception:
-            pass
+        except Exception as exc:
+            results["resume_error"] = "%s: %s" % (type(exc).__name__, exc)
 
     for arm, flags in ARMS.items():
         if arm not in selected:
