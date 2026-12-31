@@ -30,19 +30,24 @@ Owned module: [`include/wubu_speech_duplex.h`](../include/wubu_speech_duplex.h),
 3. The causal turn heuristic labels each listen hop as hesitation, backchannel,
    added input or interruption. All thresholds (`turn_energy_threshold`,
    `pause_ms`, `backchannel_max_ms`) are in `WuBuSpeechDuplexCfg`.
-4. `WuBuSpeechEmotionModel` predicts an emotion class from the mean log-mel
-   features, and `wubu_speech_duplex_session_condition_voice()` maps the class
-   direction into the codec Poincare shell for TTS conditioning.
+4. `wubu_speech_duplex_session_features()` exports the documented feature
+   vector: normalized `histogram_bins`-wide acoustic-token histogram plus
+   energy, speech and energy-delta summaries (rest zero-padded).
+   `WuBuSpeechEmotionModel` trains a linear softmax head on those features via
+   `wubu_speech_duplex_session_train_emotion()` before pushing hops, and
+   `wubu_speech_duplex_session_condition_voice()` maps the class direction
+   into the codec Poincare shell for TTS conditioning.
 
 ## Public-data emotion experiment
 
 Data: public RAVDESS speech-only WAVs from Zenodo record 1188976
 (`Audio_Speech_Actors_01-24.zip`, 16-bit PCM, 48 kHz, all 24 actors, 1,440
 clips). The split is actor-disjoint: actors 01-04 train (240 clips), actors
-05-24 test (1,200 clips). Features are the mean log-mel spectrum from
-`WuBuSpeechStream` over each clip (`feature_dim=80`, 8 emotion classes, no
-transcript text). Training is 400 epochs of SGD on the linear softmax head
-(`learning_rate=0.05`, `l2=1e-4`).
+05-24 test (1,200 clips). The feature path is the shipped
+`WuBuSpeechDuplexSession` + `wubu_speech_duplex_session_features()` with
+default `feature_dim=67` (64-bin acoustic token histogram + energy/speech/
+delta), 8 emotion classes, and no transcript text. Training is 400 epochs of
+SGD on the linear softmax head (`learning_rate=0.05`, `l2=1e-4`).
 
 Run with the archive present:
 
@@ -50,39 +55,50 @@ Run with the archive present:
 WUBU_RAVDESS_DIR=/tmp/ravdess ./test_speech_duplex
 ```
 
-Measured (actor-disjoint 01-04 train / 05-24 test, 240 train / 1,200 test):
+Measured (actor-disjoint 01-04 train / 05-24 test, 240 train / 1,200 test,
+shipped 67-dim session features):
 
-| Metric | Before (no speech duplex head) | After (linear mel head) |
+| Metric | Before (no speech duplex head) | After (linear session head) |
 |---|---:|---:|
-| 8-class emotion accuracy | 0.125 (chance) | **0.2975** |
-| 8-class macro-F1 | 0.125 (chance) | **0.2853** |
-| 8-class UAR | 0.125 (chance) | **0.2906** |
+| 8-class emotion accuracy (shipped path) | 0.125 (chance) | **0.1967** |
+| 8-class macro-F1 (shipped path) | 0.125 (chance) | **0.1853** |
+| 8-class UAR (shipped path) | 0.125 (chance) | **0.1969** |
 | Majority-class baseline | 0.1333 | 0.1333 |
-| Train accuracy | n/a | 1.0000 (overfit caveat) |
+| Wilson 95% lower bound on accuracy | n/a | **0.1752** (> 0.125) |
+| Shuffled-label control accuracy | n/a | 0.1642 |
+| Train accuracy | n/a | 0.3750 |
+| Historical 80-dim mean/std log-mel accuracy (retired, not shipped path) | 0.125 | 0.2975 |
 
-This is a weak, honest positive: above chance (~2.4x) and above the majority
-baseline, but far below the 0.70 / 0.55 target. It is one linear head on
-mean/std log-mel over only 4 train actors, so the 1.000 train accuracy shows
-it memorized speaker identity; a larger speaker-disjoint train corpus and a
-nonlinear/transformer head are required before claiming a usable emotion
-classifier.
+The test asserts actor disjointness and requires the Wilson 95% lower bound
+to clear chance, with a shuffled-label control; it no longer accepts a bare
+`accuracy > 0.125`. This is a weak, honest positive: above chance (Wilson
+95% lower bound > 0.125) but far below the 0.70 / 0.55 target and only
+modestly above the 0.1333 majority. It is one linear head on token-histogram
+and per-hop summary features over 4 train actors; a larger speaker-disjoint
+corpus and a nonlinear/transformer head are required before claiming a
+usable emotion classifier. Earlier figures (0.2485 on actors 01-07 and 0.2975
+on the full archive) came from a harness-local 80-dim mean/std spectral
+extractor and are retired because they did not measure the shipped path.
 
 ### Efficiency at the measured operating point
 
 Efficiency is reported next to accuracy because a quality claim alone is not a
 Pareto win:
 
-- Emotion head parameters at the measured RAVDESS operating point:
-  `8 * 80` weights + `8` biases + `8 * 80` orthonormal directions + `80`
-  identity = 1,368 doubles ({10.9 KB}); the default config (feature_dim 67)
-  is 1,123 doubles (9.0 KB).
+- Emotion head at the default measured operating point (`feature_dim=67`,
+  8 classes): 544 learned parameters (`8 * 67` weights + `8` biases), plus
+  `8 * 67` orthonormal direction doubles and a 67-double identity vector
+  (1,147 doubles, ~9.0 KB total including scratch directions).
 - Full duplex session resident arrays (two `WuBuSpeechStream` instances at
   `frame_len=256`, 40 mel bins, plus timeline/feature buffers): peak RSS of
-  the complete `test_speech_duplex` binary is 11.2 MB including all linked
-  modules; the module object is 22.4 KB on disk.
-- Per-hop latency measured by the test: `0.0295 ms` of stream codec CPU for a
+  the `wubu_fast --speech-duplex` binary is 11.2 MB including all linked
+  modules; the module object is 30.3 KB on disk.
+- Per-hop latency measured by the test: `0.0292 ms` of stream codec CPU for a
   20 ms hop producing 8 acoustic tokens, i.e. `~3.7 us/token` (CPU-only, no
   GPU energy counter was available; the CPU-time proxy is the energy figure).
+- Live CLI smoke (`./wubu_fast --speech-duplex --speech-seed 1`): 20 timeline
+  entries, 4 barge-in events, 32 ms overlap, 1.000 train accuracy, 2,560
+  head steps, conditioned `bn2=0.1131`, 0.009 s wall time and 11.2 MB peak RSS.
 
 ## Targets and honest status
 
@@ -93,7 +109,7 @@ Pareto win:
 | Duplex turn-taking 4-class macro-F1 (natural overlapping dialogues) | >= 0.65 | UNMEASURED (causal heuristic only; no dialogue corpus yet) |
 | Interruption response latency | <= 300 ms | 20 ms hop wired in the timeline; natural-dialogue response rate UNMEASURED |
 | Interruption response rate | >= 95% | UNMEASURED (heuristic barge-in is wired; needs duplicated-speech corpus) |
-| RAVDESS/CREMA-D emotion accuracy / UAR | >= 0.70 / >= 0.55 | **0.2975 / 0.2906** (actor-disjoint RAVDESS, n=1,200; above chance, target FAIL) |
+| RAVDESS/CREMA-D emotion accuracy / UAR | >= 0.70 / >= 0.55 | **0.1967 / 0.1969** (actor-disjoint RAVDESS, n=1,200; Wilson 95% low 0.1752 > chance 0.125; target FAIL) |
 | TTS intelligibility (WuBu ASR WER round-trip) | <= 0.20 | UNMEASURED (no trained TTS decoder; self-ASR alone would be circular) |
 | Shared-manifold cross-modal retrieval | above chance-corrected threshold | UNMEASURED (speech + RGB token path not trained) |
 
@@ -101,6 +117,7 @@ Pareto win:
 
 ```sh
 make -j2 wubu-fast
+./wubu_fast --speech-duplex --speech-seed 1
 ./scripts/check_all_headers.sh
 make -j2 test_speech_duplex
 WUBU_RAVDESS_DIR=/tmp/ravdess ./test_speech_duplex
@@ -125,3 +142,9 @@ emotion/prosody state alongside the codec SNR; `ok=0` fails the command.
 - RAVDESS numbers use the full public archive (24 actors, 1,440 clips) with an
   actor-disjoint 01-04/05-24 split; the test set (1,200 clips) is 20 speakers
   the head never saw.
+- The session emotion head must be trained through
+  `wubu_speech_duplex_session_train_emotion()` (`--speech-duplex` does this
+  on synthetic hops) before per-hop `last_emotion_class` predictions are
+  emitted; an untrained session leaves the field at 0.
+- The RAVDESS split covers all 24 local actors (01-04 train, 05-24 test), not
+  only actors 01-07; the test asserts the masks are disjoint.

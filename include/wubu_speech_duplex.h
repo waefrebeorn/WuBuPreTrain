@@ -161,6 +161,8 @@ typedef struct {
     uint64_t frames;
     uint64_t speech_frames;
     double   last_energy;
+    double   last_delta;
+    bool     last_speech;
     bool     has_last;
 } WuBuSpeechFeatureAcc;
 
@@ -271,6 +273,9 @@ int  wubu_speech_duplex_session_features(
 int  wubu_speech_duplex_session_predict_emotion(
     WuBuSpeechDuplexSession *session, uint32_t *class_out,
     double *probs_out);
+int  wubu_speech_duplex_session_train_emotion(
+    WuBuSpeechDuplexSession *session, const double *features,
+    const uint32_t *labels, uint32_t samples);
 int  wubu_speech_duplex_session_condition_voice(
     const WuBuSpeechDuplexSession *session, uint32_t class_id,
     double *ball_out, uint32_t cap);
