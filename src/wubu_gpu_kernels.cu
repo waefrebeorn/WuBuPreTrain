@@ -834,6 +834,68 @@ __global__ void wubu_t_embed_kernel(const float *d_emb, const uint8_t *d_tok,
     }
 }
 
+/* --- EuclidParam: unconstrained row z -> ball point p --------------------- *
+ * p = R * tanh(sqrt(c) |z| / 2) z / |z|, R = 1/sqrt(c).  One block per row.   */
+__global__ void wubu_t_ep_map_rows_kernel(const float *z, float *out, size_t rows,
+                                          size_t D, double curv)
+{
+    __shared__ double sred[32];
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *zr = z + r * D;
+    float *pr = out + r * D;
+    double ss = 0.0;
+    for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+        double v = (double)zr[j];
+        ss += v * v;
+    }
+    double n2 = wubu_t_block_sum(ss, sred);
+    double rn = sqrt(n2);
+    double c = (curv > 0.0 && isfinite(curv)) ? curv : 1.0;
+    double R = 1.0 / sqrt(c);
+    double scale = 0.5;
+    if (isfinite(rn) && rn > 1e-12) {
+        double t = tanh(0.5 * sqrt(c) * rn);
+        if (t > 1.0 - 1e-12) t = 1.0 - 1e-12;
+        scale = (R * t) / rn;
+    }
+    for (size_t j = threadIdx.x; j < D; j += blockDim.x)
+        pr[j] = (float)(scale * (double)zr[j]);
+}
+
+/* In-place VJP: grad (dp) <- J(z)^T grad. */
+__global__ void wubu_t_ep_vjp_rows_kernel(const float *z, float *grad, size_t rows,
+                                          size_t D, double curv)
+{
+    __shared__ double sred[32];
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *zr = z + r * D;
+    float *gr = grad + r * D;
+    double ss = 0.0, dot = 0.0;
+    for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
+        double v = (double)zr[j];
+        ss += v * v;
+        dot += v * (double)gr[j];
+    }
+    double n2 = wubu_t_block_sum(ss, sred);
+    double dsum = wubu_t_block_sum(dot, sred);
+    double c = (curv > 0.0 && isfinite(curv)) ? curv : 1.0;
+    double rn = sqrt(n2);
+    double a = 0.5, b = 0.0;
+    if (isfinite(rn) && rn > 1e-8) {
+        double R = 1.0 / sqrt(c);
+        double u = 0.5 * sqrt(c) * rn;
+        double th = tanh(u);
+        a = (R * th) / rn;
+        double sech2 = 1.0 - th * th;
+        b = R * 0.5 * sqrt(c) * sech2 - a;
+    }
+    double coef = (isfinite(rn) && rn > 1e-12) ? (b * dsum / n2) : 0.0;
+    for (size_t j = threadIdx.x; j < D; j += blockDim.x)
+        gr[j] = (float)(a * (double)gr[j] + coef * (double)zr[j]);
+}
+
 /* --- RMSNorm forward/backward -------------------------------------------- */
 __global__ void wubu_t_rmsnorm_fwd_kernel(const float *x, const float *w, float *y,
                                           float *rrms, size_t D, float eps)
@@ -4769,6 +4831,10 @@ struct WuBuGpuTrainer {
     uint32_t opt_type;
     int riem_embed_adam;
     double riem_c;
+    int ep_embed, ep_readout;
+    double ep_curv;
+    float *d_ep_emb;          /* V * D mapped embedding rows (EuclidParam) */
+    float *d_ep_lm;           /* V * D mapped lm_w rows (EuclidParam) */
     float *d_muon;            /* Muon momentum state (opt_type == MUON) */
     double muon_lr, muon_beta;
     int ns_steps;
@@ -5611,8 +5677,15 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         if (cudaMemsetAsync(tr->d_bal, 0, tr->L * 6u * sizeof(double)) != cudaSuccess)
             return -1;
     }
+    const float *emb_view = tr->d_params + tr->off_emb;
+    if (tr->ep_embed) {
+        wubu_t_ep_map_rows_kernel<<<(unsigned int)V, 128u>>>(
+            tr->d_params + tr->off_emb, tr->d_ep_emb, V, D, tr->ep_curv);
+        if (cuda_launch_checked() != 0) return -1;
+        emb_view = tr->d_ep_emb;
+    }
     wubu_t_embed_kernel<<<WUBU_CUDA_GRID(RD, 256u), 256u>>>(
-        tr->d_params + tr->off_emb, tr->d_tok, tr->d_x, rows, T, D, tok_stride);
+        emb_view, tr->d_tok, tr->d_x, rows, T, D, tok_stride);
     if (cuda_launch_checked() != 0) return -1;
 
     for (size_t l = 0; l < L; l++) {
@@ -5889,6 +5962,12 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         const float *lm_w = (tr->geo_on || tr->off_lm_w == SIZE_MAX)
                           ? NULL : (tr->d_params + tr->off_lm_w);
         const float *lm_b = tr->d_params + tr->off_lm_b;
+        if (tr->ep_readout && lm_w != NULL) {
+            wubu_t_ep_map_rows_kernel<<<(unsigned int)V, 128u>>>(
+                tr->d_params + tr->off_lm_w, tr->d_ep_lm, V, D, tr->ep_curv);
+            if (cuda_launch_checked() != 0) return -1;
+            lm_w = tr->d_ep_lm;
+        }
         float *x_final = tr->d_x + L * RD;
         if (tr->hyp_rmsnorm) {
             wubu_t_hyp_rmsnorm_fwd_kernel<<<(unsigned int)rows, 128u>>>(
@@ -5902,7 +5981,7 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         if (tr->geo_on) {
             const double gcurv = (tr->geo_curv > 0.0) ? tr->geo_curv : tr->curve[0];
             wubu_t_geo_logits_kernel<<<(unsigned int)rows, 128u>>>(
-                tr->d_xf, tr->d_params + tr->off_emb,
+                tr->d_xf, emb_view,
                 tr->d_params + tr->off_geo_tau, tr->d_logits,
                 rows, V, D, gcurv, tr->geo_max_d2,
                 tr->geo_tau_min, tr->geo_tau_max);
@@ -5936,12 +6015,30 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
     const unsigned int BH = (unsigned int)(B * H);
     const double ball_limit = 1.0 - tr->c_min_base;
 
+    /* Refresh the EuclidParam read-time views (parameters are unchanged
+     * between the forward and backward passes). */
+    const float *emb_view = tr->d_params + tr->off_emb;
+    const float *lm_view = (tr->off_lm_w == SIZE_MAX)
+                         ? NULL : (tr->d_params + tr->off_lm_w);
+    if (tr->ep_embed) {
+        wubu_t_ep_map_rows_kernel<<<(unsigned int)V, 128u>>>(
+            tr->d_params + tr->off_emb, tr->d_ep_emb, V, D, tr->ep_curv);
+        if (cuda_launch_checked() != 0) return -1;
+        emb_view = tr->d_ep_emb;
+    }
+    if (tr->ep_readout && lm_view != NULL) {
+        wubu_t_ep_map_rows_kernel<<<(unsigned int)V, 128u>>>(
+            tr->d_params + tr->off_lm_w, tr->d_ep_lm, V, D, tr->ep_curv);
+        if (cuda_launch_checked() != 0) return -1;
+        lm_view = tr->d_ep_lm;
+    }
+
     /* LM head backward: d_grad[lm_w] = dlogits^T @ xf, dxf = dlogits @ lm_w */
     if (tr->geo_on) {
         const double gcurv = (tr->geo_curv > 0.0) ? tr->geo_curv : tr->curve[0];
         cudaMemsetAsync(tr->d_dxf, 0, RD * sizeof(float));
         wubu_t_geo_logits_bwd_kernel<<<(unsigned int)rows, 128u>>>(
-            tr->d_logits, tr->d_xf, tr->d_params + tr->off_emb,
+            tr->d_logits, tr->d_xf, emb_view,
             tr->d_params + tr->off_geo_tau, tr->d_dxf,
             tr->d_grad + tr->off_emb, tr->d_grad + tr->off_geo_tau,
             rows, V, D, gcurv, tr->geo_max_d2,
@@ -5951,8 +6048,7 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
         if (wubu_cuda_dev_gemm(tr->d_logits, tr->d_xf,
                                tr->d_grad + tr->off_lm_w,
                                V, D, rows, true, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
-        if (wubu_cuda_dev_gemm(tr->d_logits,
-                               tr->d_params + tr->off_lm_w, tr->d_dxf,
+        if (wubu_cuda_dev_gemm(tr->d_logits, lm_view, tr->d_dxf,
                                rows, D, V, false, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
     }
 
@@ -6377,6 +6473,19 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             tok_stride);
         if (cuda_launch_checked() != 0) return -1;
     }
+
+    /* EuclidParam: chain dp -> dz through J(z)^T for the mapped rows. */
+    if (tr->ep_embed) {
+        wubu_t_ep_vjp_rows_kernel<<<(unsigned int)V, 128u>>>(
+            tr->d_params + tr->off_emb, tr->d_grad + tr->off_emb, V, D, tr->ep_curv);
+        if (cuda_launch_checked() != 0) return -1;
+    }
+    if (tr->ep_readout && tr->off_lm_w != SIZE_MAX &&
+        !(tr->off_lm_w == tr->off_emb && tr->ep_embed)) {
+        wubu_t_ep_vjp_rows_kernel<<<(unsigned int)V, 128u>>>(
+            tr->d_params + tr->off_lm_w, tr->d_grad + tr->off_lm_w, V, D, tr->ep_curv);
+        if (cuda_launch_checked() != 0) return -1;
+    }
     return 0;
 }
 
@@ -6703,6 +6812,21 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->d_nest_pre = NULL;
     tr->riem_embed_adam = (m->cfg.riem_embed_adam != 0u) ? 1 : 0;
     tr->riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
+    {
+        int ep_e = (m->cfg.euclidparam_embed != 0u) ? 1 : 0;
+        int ep_r = (m->cfg.euclidparam_readout != 0u) ? 1 : 0;
+        if (m->cfg.tie_embeddings != 0u) {
+            if (ep_r) ep_e = 1;   /* tied table: one read-time map for both views */
+            else ep_r = 0;
+        }
+        tr->ep_embed = ep_e;
+        tr->ep_readout = ep_r;
+        double rr = (double)m->cfg.euclidparam_radius;
+        if (!(rr > 0.0) || !isfinite(rr)) rr = 1.0;
+        tr->ep_curv = 1.0 / (rr * rr);
+    }
+    tr->d_ep_emb = NULL;
+    tr->d_ep_lm = NULL;
     tr->d_muon = NULL;
     tr->d_ns_scratch = NULL;
     tr->ns_max_mn = 0u;
@@ -6780,7 +6904,8 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         + SD + S + S * V             /* d_xf d_rrmsf d_logits */
         + 9u * SD                    /* d_dx d_dy d_dt1 d_dt2 d_dt3 d_dxf d_dxn2 d_dxc d_dxn1 */
         + 3u * SF                    /* d_dm d_df1 d_df2 */
-        + (tr->curv_router_on ? (L * SD + SD) : 0u);
+        + (tr->curv_router_on ? (L * SD + SD) : 0u)
+        + ((tr->ep_embed || tr->ep_readout) ? 2u * V * D : 0u);
 
     void *allocs[32];
     int n_alloc = 0;
@@ -6843,6 +6968,10 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         if (tr->curv_router_on) {
             tr->d_xr_in = p; p += L * SD;
             tr->d_xr_dr = p; p += SD;
+        }
+        if (tr->ep_embed || tr->ep_readout) {
+            tr->d_ep_emb = p; p += V * D;
+            tr->d_ep_lm  = p; p += V * D;
         }
     }
 

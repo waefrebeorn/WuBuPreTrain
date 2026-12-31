@@ -175,6 +175,8 @@ void wubu_ep_sgd_step(const WuBuEuclidParam *ep, double *z, const double *target
                       double lr, size_t d)
 {
     double p[d], q[d], gp[d], dz[d];
+    memset(gp, 0, d * sizeof(double));
+    memset(dz, 0, d * sizeof(double));
     wubu_ep_to_ball(ep, z, p, d);
     wubu_ep_to_ball(ep, target, q, d);
     (void)ep_ball_dist_grad(ep, p, q, d, gp);
