@@ -176,3 +176,5 @@
 - 2026-12-31: folded into main: swarm-l189-math-deep-core.
 
 - 2026-12-31: folded into main: swarm-l185-math-deep-theory.
+
+- 2026-12-31: folded into main: swarm-l184-beast-box-absorb, swarm-l188-math-deep-signal, swarm-l178-math-hyperbolic-rmsnorm-rope.
