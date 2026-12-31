@@ -136,3 +136,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l197_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC gate_FG_citation_failures 2 -> 0 (worker-reported)
 - swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
 - swarm_l198_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests 0 -> 7 (worker-reported)
+- swarm_l204_resume_strict_load: GOAL G1 | OUTCOME win | METRIC live_plus_archive_ckpt_full_loads 0 -> 6 (112/112 tensors, 0 newly initialized, 0 skipped at ab53dff; strict predicate load check wired into the trunk smoke gate; live ckpt round-trip 112/112 -> 112/112)
