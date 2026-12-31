@@ -123,29 +123,22 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate F1 (editing tests/test_ball_ssm.c)
+- Fix failing gate F1
 - Fold swarm-l213-audit-S-1798705859 into main (editing README.md, docs/GEODESIC_SHARED_DECODING.md, src/wubu_model.c, tests/test_ckpt_compat_gate.py)
-- Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer
 - Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu)
-- Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing .gitignore, src/wubu_model.c)
 - Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing Makefile, include/wubu_model.h, include/wubu_space.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
 - Make every enabled WuBu design actually run together (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/LAYER_CURVATURE_TRANSPORT.md, docs/MP2S_PILOT.md)
 - Fix failing gate P (editing include/wubu_model.h, src/wubu_model.c)
 - Fix failing gate G (editing src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c)
 - Wire the owner entailment-cone consistency loss for hierarchical context pairs (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
-- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, include/wubu_continual_train.h, include/wubu_model.h)
+- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
 - Follow up Hermes: stack-winners (editing src/wubu_space.c)
-
-## needs-gpu
-- swarm-l242 block-probe matched-token A/B (code commit `53fd9ec`, RTX 5050): probe-on vs probe-off, seeds 42/43/44, 1024 steps x batch 16 x ctx 128 = 2,097,152 tokens/seed, held-out `data/wubu_val.txt` + `data/val_fineweb_edu.txt`, full `scripts/wubu_efficiency_pareto.py` ledger. Probe-on command:
-  `for s in 42 43 44; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --d-model 128 --n-layers 4 --n-heads 16 --ff 256 --vocab-size 256 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 --block-probe --block-probe-steps 1000 --save /tmp/bp-on-s$s.wubu; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --d-model 128 --n-layers 4 --n-heads 16 --ff 256 --vocab-size 256 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 --save /tmp/bp-off-s$s.wubu; done`
-  Evaluate both arms per domain (`--val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt`) and record tok/s, params, resident bytes, energy/token, latency/token. Win threshold: all 7 probes pass, CPU/GPU max diff <= 1e-5, mean paired per-domain BPC delta within +/-0.005 (no domain worse than +0.005), tok/s within 1%. Current CPU measurement: `--block-probe` fails closed on `ball` (max c*||x||^2 = 2.3326 tiny 4L/d16, 10.1554 tiny preset 4L) and `dropout0`; see `docs/BLOCK_PROBE_GATE.md`.
+- Fix review findings: Encode WuBuMath block invariants as a live real-transformer-block probe
+- Fix failing gate AJ
+- Deploy checkpoint fix to live training and restore the latest saved model
 
 ## Recent results
-- swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
-- swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
-- swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
 - swarm_l250_north_star_fix: GOAL G7 | OUTCOME win | METRIC roadmap_reviewer_defects 7 -> 0 (worker-reported)
 - swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
 - swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
@@ -153,30 +146,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
 - swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
 - swarm_l234_math_manifold_fd_metric_selfcheck_fix: GOAL G5 | OUTCOME win | METRIC geo_audit_defects 4 -> 0 (worker-reported)
-- swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC paired_heldout_bpc_delta 0.0000 -> +0.0132 (worker-reported)
-- swarm_l211_math_nested_multiball_ssm_fix: GOAL G1 | OUTCOME infra | METRIC nested_regression_gates_passing 0 -> 1 (worker-reported)
-- swarm_l217_math_nested_ball_curvature_ladder_fix: GOAL G1 | OUTCOME neutral | METRIC matched_shell_bpc_delta -0.0003 -> -0.0003 (worker-reported)
-- swarm_l228_audit_R_1798718939: GOAL G5 | OUTCOME neutral | METRIC gate_R_failed_tests 3 -> 0 (worker-reported)
-- swarm_l229_port_185e61fd: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
-- swarm_l230_audit_M_1798710200: GOAL G5 | OUTCOME win | METRIC Gate_M isolated pass 0 -> 1 (worker-reported)
-- swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
-- swarm_l218_math_nest_transition_core_fix: GOAL G1 | OUTCOME neutral | METRIC nest_rot_in_TEST_SUITES 0 -> 1 (worker-reported)
-- swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC gate_FE_scheduled 0 -> 1 (worker-reported)
-- swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
-
-## needs-gpu
-
-- swarm-l243-math-conformal-lr-boundary-clip (base 1f8e48e, run on RTX 5050 / Hermes): 3-seed matched-token A/B (seeds 42/43/44, 2,048,000 tokens/seed = `--batch 32 --ctx-len 128 --steps 500`) on the fixed FineWeb slice and `data/wubu_val.txt`; the two arms differ ONLY by `--no-conformal-lr --no-clip-boundary-invariant` vs default (both ON). Report per-domain held-out BPC, params, resident bytes, disk footprint, energy/token and latency/token via `scripts/wubu_efficiency_pareto.py`.
-  Command: `for s in 42 43 44; do for arm in base conf; do extra="--conformal-lr --clip-boundary-invariant"; [ "$arm" = base ] && extra="--no-conformal-lr --no-clip-boundary-invariant"; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --ctx-len 128 --batch 32 --steps 500 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 $extra --save /tmp/wubu_${arm}_${s}.wubu; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/wubu_${arm}_${s}.wubu --bin ./wubu_fast --val data/wubu_val.txt --seed $s --tokens 2048 --label ${arm}_${s} --out /tmp/pareto_${arm}_${s}.json; done; done && python3 scripts/wubu_efficiency_pareto.py compare /tmp/pareto_base_42.json /tmp/pareto_base_43.json /tmp/pareto_base_44.json /tmp/pareto_conf_42.json /tmp/pareto_conf_43.json /tmp/pareto_conf_44.json --baseline /tmp/pareto_base_42.json --json`
-  Gate: mean paired BPC delta <= -0.010, 95% paired-CI upper < 0, no domain worse than +0.010, latency/token <= +2%, boundary-clip invariant green (already covered by `make test_wubu_conformal_opt`, CPU path; CUDA path must also be confirmed on the 5050).
-- swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
-- swarm_l237_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC signal_inventory_live_call_site_mismatches 3 -> 0 (worker-reported)
-- swarm_l239_math_deep_nn_fix: GOAL G1 | OUTCOME win | METRIC stale_nn_inventory_citations 14 -> 0 (worker-reported)
-
-## needs-gpu
-- **EuclidParam matched-token A/B** (code commit `b59cd0b`, no GPU in this worktree). Run on the RTX 5050, seeds 42/43/44, 1024 steps x batch 16 x ctx 128 = 2,097,152 tokens/seed on `data/wubu_train.txt`, held-out `data/wubu_val.txt` + fixed FineWeb slice; arms: on (default) vs `--no-euclidparam-embed --no-euclidparam-readout`:
-  `for s in 42 43 44; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --batch 16 --steps 1024 --workers 4 --seed $s --gpu-backend cuda --gpu-device 0 --save checkpoints/ep_on_s$s.wubu; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --batch 16 --steps 1024 --workers 4 --seed $s --gpu-backend cuda --gpu-device 0 --no-euclidparam-embed --no-euclidparam-readout --save checkpoints/ep_off_s$s.wubu; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/ep_on_s$s.wubu --val data/wubu_val.txt --seed $s --tokens 1024 --label ep_on_s$s --out checkpoints/ep_on_s$s.json; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/ep_off_s$s.wubu --val data/wubu_val.txt --seed $s --tokens 1024 --label ep_off_s$s --out checkpoints/ep_off_s$s.json; done` then `python3 scripts/wubu_efficiency_pareto.py compare checkpoints/ep_off_s42.json checkpoints/ep_on_s42.json` (repeat 43/44) plus per-domain BPC + FineWeb slice. Win threshold: mean paired per-domain BPC delta <= -0.010 with 95% CI upper < 0, no domain worse than +0.010, no parameter-count or resident-byte increase, zero clip events.
-
-## needs-gpu
-
-- [ ] `multi-hop attention A/B` at commit `549bebd`: `make -j2 wubu-fast && python3 scripts/wubu_ball_hops_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=data/val_fineweb_edu.txt --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --hops 2 --out-dir checkpoints/ball_hops_ab` (2,000,896 tokens/seed; baseline arm `--ball-hops 0`, hop arm `--ball-hops 2`; writes per-domain BPC and Pareto records; no GPU/data in worktree).
+- swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
+- swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
+- swarm_l243_math_conformal_lr_boundary_clip: GOAL G1 | OUTCOME neutral | METRIC paired_heldout_bpc_delta unmeasured -> unmeasured (gate <= -0.010, CI upper < 0, latency <= +2%) (worker-reported)
