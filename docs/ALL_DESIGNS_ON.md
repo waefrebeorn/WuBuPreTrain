@@ -53,3 +53,14 @@ same time.
 - The live model checkpoint layout changed (dedicated curvature-router block and
   all-on config hash); retrain starts from scratch and the checkpoint format
   still loads through the normal `--resume` path.
+
+## Live retrain (from scratch, all-on defaults)
+
+- Old checkpoints backed up to `/workspace/wubu-live/checkpoints/pre_allon/`.
+- Fresh run on `data/wubu_train.txt` (base preset 4L d128 H16 ff256 ctx128,
+  896,995 params):
+  - 524 steps, 1,073,152 tokens, 1,310.6 tok/s.
+  - final train loss 2.8712 (finite), val BPC 3.8358 on `data/wubu_val.txt`.
+- Live daemon then resumed the fresh all-on checkpoint through the streaming
+  parquet path: step 59,804, train loss 1.4283, 2,374.7 tok/s, finite loss,
+  checkpoint saved atomically.
