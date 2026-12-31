@@ -79,6 +79,16 @@ dataset once, then walks each row in schema order:
 `MediaResolver` retries transient HTTP failures, respects `cfg.max_retries` and
 `cfg.timeout_s`, reads the HF token from `~/.huggingface/token` at runtime and
 never logs it, and counts fetched/failed/skipped media into the stats JSON.
+Credentials are only attached to HTTPS Hugging Face hosts (`huggingface.co`,
+`hf.co`); arbitrary row-supplied URLs are fetched without an Authorization
+header. Decoded media frames retain the sniffed `codec` in their metadata, and
+the Parquet footer reader preserves `logicalType` unions.
+
+WIBF header string lengths are validated against the destination buffers on
+read and capped to buffer size on write; the header flags word records whether
+provenance is present. Local adapters apply and persist
+`WuBuIngestConfig.checkpoint_path` on open, after each emitted record and on
+close, so a reopened source resumes at the next record without duplicates.
 
 ## 4. Safety and quality on the stream
 

@@ -114,23 +114,22 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 0e5b837; val BPC 1.8881; fineweb 2.2555
+- training on 6b5540d; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - swarm_l182_math_curvature_token_router
 - swarm_l193_math_nested_multiball_ssm (editing tests/test_ingest.c, tests/test_ingest_multimodal_parquet.py)
-- swarm_l203_port_72a5557f (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
-- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold (editing README.md, docs/INGEST.md, include/wubu_ingest.h, scripts/stream_omni_parquet.py, scripts/wubu_ingest_schema.py)
+- swarm_l203_port_72a5557f (editing README.md)
 
 ## Recent results
-- swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
 - swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
 - swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
 - swarm_l200_data_atlas: GOAL G1 | OUTCOME infra | METRIC atlas_media_streaming_datasets 0 -> 3 (worker-reported)
-- swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_plus_archive_ckpt_full_loads 0 -> 6 (worker-reported)
 - swarm_l197_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC gate_FG_citation_failures 2 -> 0 (worker-reported)
 - swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
 - swarm_l198_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests 0 -> 7 (worker-reported)
 - swarm_l183_math_curvature_moe: GOAL G1 | OUTCOME neutral | METRIC curv_moe_pilot_summary_exit 1 -> 0 (MiCE BPC delta vs dense unchanged, negative; feature stays off) (worker-reported)
 - swarm_l215_audit_R_1798705355: GOAL G5 | OUTCOME win | METRIC Gate_R CLI subtests 24/27 -> 27/27 (worker-reported)
+- swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_plus_archive_ckpt_full_loads 0 -> 6 (worker-reported)
+- swarm_l210_ingest_any_fix: GOAL G6 | OUTCOME win | METRIC ingest_review_defects_fixed 0/6 -> 6/6 (worker-reported)

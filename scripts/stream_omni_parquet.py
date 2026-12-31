@@ -59,6 +59,22 @@ _MODALITY_FRAME = {
 }
 
 
+_HF_AUTH_DOMAINS = ("huggingface.co", "hf.co")
+
+
+def _auth_allowed_for(url: str) -> bool:
+    """Only send HF credentials to HTTPS Hugging Face hosts."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return any(host == domain or host.endswith("." + domain)
+               for domain in _HF_AUTH_DOMAINS)
+
+
 class MediaResolver:
     """Bounded-memory HTTP(S) media resolver for HF cached-asset URLs.
 
@@ -96,7 +112,7 @@ class MediaResolver:
         if not self.allow_network:
             self.skipped += 1
             return None
-        headers = ingest_schema._auth_headers()
+        headers = ingest_schema._auth_headers() if _auth_allowed_for(url) else {}
         headers["Range"] = f"bytes=0-{self.max_bytes - 1}"
         headers["Accept-Encoding"] = "identity"
         try:
@@ -437,7 +453,6 @@ def decode_omni_row(entry, cfg: catalog.StreamConfig, columns=None,
     clean = []
     for modality, payload, meta in frames:
         meta = dict(meta) if isinstance(meta, dict) else {}
-        meta.pop("codec", None)
         clean.append((int(modality), bytes(payload), meta))
     clean[0][2]["flags"] = clean[0][2].get("flags", 0) | FLAG_ROW_START
     clean[-1][2]["flags"] = clean[-1][2].get("flags", 0) | FLAG_ROW_END

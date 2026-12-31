@@ -33,6 +33,7 @@ extern "C" {
 #define WUBU_INGEST_FRAME_MAGIC  0x46424957u /* 'W','I','B','F' little-endian */
 #define WUBU_INGEST_FRAME_VER    1u
 #define WUBU_INGEST_FRAME_HDR_BYTES 84u
+#define WUBU_INGEST_FRAME_FLAG_PROVENANCE 0x1u
 
 #define WUBU_INGEST_SOURCE_MAX   128u
 #define WUBU_INGEST_LICENSE_MAX   64u
