@@ -1,0 +1,74 @@
+[
+  {
+    "id": "curv-moe-live-ffn",
+    "goal": "G1",
+    "title": "Wire the checked curvature-MoE FFN into the live byte trainer",
+    "task": "Reuse the existing owner implementation in src/wubu_curv_moe.c (wubu_curv_moe_forward/backward, per-expert learned Poincare curvature, geodesic router, top-k without token dropping) rather than inventing a new MoE. Add WuBuConfig fields and CLI flags (--curv-moe-experts E --curv-moe-topk K --curv-moe-hidden F --curv-moe-euclid) plus checkpoint keys, parameter-offset layout, CPU seq_forward_backward_impl wiring and the matching CUDA forward/backward kernels. Compare at matched total and active parameters against the dense FFN baseline and the Euclidean-MoE control (curv_moe_euclid=1). Run on the RTX 5050 with --gpu-backend cuda --gpu-device 0, seeds 42/43/44, at least 2,000,000 matched unique tokens per seed, evaluating per-domain held-out BPC on data/wubu_val.txt and a fixed FineWeb slice through scripts/wubu_efficiency_pareto.py. Win threshold: mean paired BPC delta (arm - dense) <= -0.010, 95% paired CI upper bound < 0, no domain worse than +0.010 BPC, expert load in [0.5/E, 2.0/E], finite max_bn2 < 0.95 and a matched-compute Pareto win; do not adopt otherwise."
+  },
+  {
+    "id": "ball-moe-live-ffn",
+    "goal": "G1",
+    "title": "Wire the existing Ball-MoE FFN into the live trainer",
+    "task": "Wire src/wubu_ball_moe.c into the live sequence FFN path behind --ball-moe-experts E --ball-moe-topk K --ball-moe-hidden F. It already has geodesic prototype routing, Einstein-midpoint combination and auxiliary-loss-free router-bias updates (wubu_ball_moe_update_router_bias) but is only called from the --moe-experts benchmark. Add config fields, parameter offsets, checkpoint serialization and CPU/CUDA forward+backward wiring; keep a dense control and an equal-parameter Euclidean router control. Run GPU seeds 42/43/44, >=2,000,000 matched tokens per seed, held-out per-domain BPC on data/wubu_val.txt and FineWeb, and the full scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC <= -0.008, 95% CI upper < 0, no domain worse than +0.010, no dropped tokens, load in [0.5/E, 2.0/E], max_bn2 < 0.95 and a Pareto win."
+  },
+  {
+    "id": "conf-damped-lr",
+    "goal": "G1",
+    "title": "Wire owner conformal-damped LR scheduling into the live optimizer",
+    "task": "Port the existing owner math from WuBuMath/src/train/wubu_lrsched.c (wubu_lr_damped and wubu_lr_schedule_step) alongside src/wubu_space.c wubu_conformal_factor into the live schedule behind --lr-conformal-damp F (0 keeps the current warmup+cosine/WSD path). The damping must use the current layer/parameter ball norm, be range-validated, serialized in .wubu, and identical on CPU and CUDA optimizer steps. No new parameters are allowed. Run a matched-token GPU A/B on seeds 42/43/44 with >=2,000,000 tokens/seed and per-domain held-out BPC on data/wubu_val.txt and FineWeb; report steps-to-baseline as well as final BPC and scripts/wubu_efficiency_pareto.py energy/latency. Win threshold: mean paired BPC <= -0.005 with 95% CI upper < 0, or equal BPC with >=10% fewer steps-to-baseline and no latency/energy regression."
+  },
+  {
+    "id": "tangent-flow-residual",
+    "goal": "G1",
+    "title": "Wire the existing tangent-flow SwiGLU residual into the hidden path",
+    "task": "Wire WuBuMath/src/train/wubu_tangent_flow.c (wubu_tangent_flow_forward and its SwiGLU MLP) into the live residual stream after attention or at shell boundaries behind --tangent-flow-scale S. Port its backward analytically, implement the CUDA kernel, add the config/checkpoint key, and keep a zero-scale matched control with identical parameters. Verify gradient parity against finite differences before training. Run GPU seeds 42/43/44, >=2,000,000 matched tokens/seed, held-out per-domain BPC on data/wubu_val.txt and FineWeb, and the full efficiency ledger from scripts/wubu_efficiency_pareto.py. Win threshold: mean paired BPC <= -0.005 with 95% CI upper < 0, no domain worse than +0.010, max_bn2 < 0.95, and no Pareto regression at matched active compute."
+  },
+  {
+    "id": "riem-adam-all-matrices",
+    "goal": "G1",
+    "title": "Extend owner Riemannian AdamW to retained Poincare matrix parameters",
+    "task": "Extend the existing owner optimizers wubu_riem_adam_step (WuBuPreTrain/src/wubu_riemann_opt.c) and wubu_radam_step (WuBuPreTrain/src/wubu_space.c) from one scalar/row path to all retained ball parameters (attention/FFN matrices and curvature vectors) behind --riem-adam-matrices. Keep moments in the tangent space at each point, parallel-transport m/v after retraction, use curvature from the owning layer, and write CPU and CUDA kernels with exact checkpoint round-trip. Compare against AdamW at matched tokens, params and seed on the RTX 5050 GPU (seeds 42/43/44, >=2,000,000 tokens/seed), with per-domain held-out BPC on data/wubu_val.txt and FineWeb plus scripts/wubu_efficiency_pareto.py resident bytes and latency. Win threshold: mean paired BPC <= -0.008, 95% CI upper < 0, no domain worse than +0.010, max_bn2 < 0.95 and a Pareto win."
+  },
+  {
+    "id": "ball-barrier-curv-anneal",
+    "goal": "G1",
+    "title": "Wire owner Poincare barrier loss and curvature cosine annealing",
+    "task": "Wire the already-implemented owner helpers wubu_ball_barrier/wubu_ball_barrier_bwd (src/wubu_space.c) and wubu_curvature_cosine_anneal (src/wubu_space.c) into the live loss and per-layer curvature schedule behind separate flags --ball-barrier-scale B and --curv-anneal-steps N. Add config validation, checkpoint keys and matching CUDA reduction kernels; keep the current behaviour with scale=0/N=0. No new parameters are introduced. Run a matched-token GPU A/B on seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on data/wubu_val.txt and FineWeb, and the efficiency ledger from scripts/wubu_efficiency_pareto.py. Win threshold: mean paired BPC <= -0.005 with 95% CI upper < 0, or equal BPC with max_bn2 reduced at least 25% and no latency regression."
+  },
+  {
+    "id": "hyp-linear-attention-context",
+    "goal": "G1",
+    "title": "Wire owner linear-kernel attention for longer live context",
+    "task": "Wire the existing WuBuMath/src/nn/wubu_hyp_linear_attn.c ELU+1 linear attention as an optional layer type behind --linear-attn-mask, replacing selected causal-window ball-attention layers. Add an analytic backward pass (kernel feature gradients through ELU+1), CUDA kernels, config/checkpoint support and a parity test against the current attention at W <= 16. Compare dense ball-attention and linear-attention arms at matched tokens (seeds 42/43/44, >=2,000,000/seed) on the RTX 5050 GPU at context lengths 128 and 512, with per-domain held-out BPC and scripts/wubu_efficiency_pareto.py resident bytes/latency. Win threshold: BPC delta <= +0.005 at matched context while latency/token < 0.80x or usable context is at least 2x at equal latency; otherwise reject."
+  },
+  {
+    "id": "ssm-attn-layer-schedule",
+    "goal": "G1",
+    "title": "Tune the live ball-SSM attention interleaving at matched tokens",
+    "task": "No new math: use the existing --ssm-layers mask and ssm curvature in the live trainer to sweep contiguous and interleaved ball-SSM/ball-attention schedules plus DeltaNet memory at fixed layer count, params and tokens. Compare schedules against the current all-attention and current default mask using the RTX 5050 GPU, seeds 42/43/44, >=2,000,000 matched tokens per seed, held-out per-domain BPC on data/wubu_val.txt and FineWeb, and scripts/wubu_efficiency_pareto.py. Win threshold: mean paired BPC <= -0.008 versus the all-attention control, 95% CI upper < 0, no domain worse than +0.008, max_bn2 < 0.95, and a matched-parameter Pareto win. Only change the default schedule after that result."
+  },
+  {
+    "id": "hyp-vq-packed-readout",
+    "goal": "G3",
+    "title": "Use owner geodesic vector quantization to pack embeddings/readout",
+    "task": "Wire the existing WuBuMath/src/nn/wubu_hyp_vq.c geodesic codebook lookup as a packed vocabulary/embedding representation behind --hyp-vq-codebook C (default off). Implement a differentiable straight-through backward and CUDA lookup/decode kernels, and support storing codebook indices in the checkpoint. Compare against full-precision embeddings at matched tokens and seeds on the RTX 5050 GPU (>=2,000,000 tokens/seed), reporting per-domain held-out BPC plus resident and disk bytes from scripts/wubu_efficiency_pareto.py. Win threshold: BPC delta <= +0.005 with 95% CI lower bound > -0.005, resident bytes <= 0.75x baseline, max_bn2 < 0.95, and a Pareto win; no claimed BPC gain without measurement."
+  },
+  {
+    "id": "ctw-checkpoint-compression",
+    "goal": "G3",
+    "title": "Use owner CTW entropy model for checkpoint weight compression",
+    "task": "Wire the existing WuBuMath/src/entropy/wubu_ctw_context.c bit predictor (wubu_ctw_update/wubu_ctw_prob) and the CABAC init in src/entropy/wubu_cabac_ctx_init.c into a lossless weight-stream coder for .wubu checkpoints, behind --checkpoint-codec ctw (default zlib). Quantize only if the checkpoint format already quantizes; otherwise code exact packed bytes. Verify bit-exact weight reload and deterministic training continuation. Measure disk bytes, resident bytes and reload seconds against the existing zlib path on the same real checkpoint (GPU loaded model, matched checksum); report per-domain held-out BPC to prove held-out parity on GPU and record scripts/wubu_efficiency_pareto.py ledger. No BPC change is expected. Win threshold: disk bytes <= 0.85x zlib with reload time <= 1.1x and zero weight mismatch."
+  },
+  {
+    "id": "riemannian-sgd-momentum",
+    "goal": "G1",
+    "title": "A/B owner hyperbolic Riemannian SGD with momentum for ball params",
+    "task": "Wire the existing WuBuMath/src/train/wubu_riemannian_sgd.c hyperbolic step (wubu_sgd_step_hyperbolic) as a configurable optimizer for retained ball parameters behind --ball-optimizer rsgd. Add checkpoint round-trip of momentum, CPU/CUDA parity and a gradient finite-difference gate. Keep AdamW as the matched control and compare at seeds 42/43/44, >=2,000,000 tokens/seed on the RTX 5050 GPU, with per-domain held-out BPC on data/wubu_val.txt and FineWeb plus scripts/wubu_efficiency_pareto.py memory and latency. Win threshold: mean paired BPC <= -0.005 with 95% CI upper < 0, or equal BPC with resident bytes < 0.90x and latency < 0.95x; otherwise reject."
+  },
+  {
+    "id": "hae-tangent-bottleneck",
+    "goal": "G6",
+    "title": "Wire the owner hyperbolic autoencoder as a shared-modality bottleneck",
+    "task": "Wire the existing WuBuMath/src/train/wubu_hae.c (wubu_hae_encode/decode, exp0/log0 bottleneck) into the Omni modality encoder/decoder path behind --hae-latent-dim D, with analytic backward and CUDA kernels. Train matched-token image/audio arms against the existing modality control on shared shards using the RTX 5050 GPU, and measure held-out per-domain BPC parity for the text path plus per-modality reconstruction (PSNR or audio distance), cross-modal retrieval accuracy, resident/disk bytes and latency via scripts/wubu_efficiency_pareto.py. Win threshold: no per-modality degradation worse than 1.0 dB PSNR-equivalent, cross-modal retrieval accuracy +5 points absolute at equal resident bytes, and a documented G6 metric delta before adoption."
+  }
+]

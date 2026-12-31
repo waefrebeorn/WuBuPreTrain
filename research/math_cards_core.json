@@ -1,0 +1,86 @@
+[
+  {
+    "id": "merkle-corpus-dedup",
+    "goal": "G1",
+    "title": "Merkle-sealed exact corpus deduplication and train/val contamination gate",
+    "task": "Port the owner's WuBuCore Merkle forest (pennychain.c hash_row/hash_pair/merkle_root and wubusha256.c wubu_sha256_hex) into a C11 streaming data path wired behind --merkle-dedup and --corpus-root-out on the --train and --stream-stdin paths. Split each document into fixed-length token/byte chunks (configurable, start from the 50-token exact-substring threshold from Lee et al. 2022, arXiv:2107.06499), hash leaves with SHA-256, build the binary Merkle root over each train and validation shard, drop repeated leaves, and refuse training when a validation leaf root overlaps the training leaf set. Emit per-shard roots and dedup counts into the checkpoint/eval manifest using the existing manifest writer. Run a matched-token GPU A/B on seeds 42/43/44, at least 2,000,000 unique training tokens per seed, holding out data/wubu_val.txt and a fixed FineWeb validation slice, and report per-domain BPC, params, resident bytes, disk footprint, energy/token and latency/token through scripts/wubu_efficiency_pareto.py. Win threshold: mean paired held-out BPC delta (arm minus baseline) <= -0.010 with 95% paired CI upper bound < 0, no domain worse than +0.010 BPC, zero train/val leaf overlap, and a Pareto win at matched tokens, params and seeds."
+  },
+  {
+    "id": "hive-sorted-drop-index",
+    "goal": "G3",
+    "title": "Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore",
+    "task": "Reimplement the WuBuHIVE wb_hive optimizations in the live WuBuHiveStore (include/wubu_hive.h, src/wubu_hive.c): an elems-address-sorted block index with binary-search wubu_hive_drop (instead of the current linear block scan), geometric block growth with a configurable max_block_cap, broadword skipfield iteration in wubu_hive_next, wb_hive_clear_with-style destructor teardown and a wubu_hive_validate invariant check. Wire the store path behind a config flag (default off until the A/B is green) and keep stable addresses and per-slot generation counters unchanged. Add a deterministic C11 test at 100,000 slots covering reverse/random drops, address stability and validate()==0. Run matched-token GPU A/B seeds 42/43/44 with >=2,000,000 tokens per seed and workers enabled, reporting per-domain held-out BPC, resident bytes, drop latency, and tok/s via scripts/wubu_efficiency_pareto.py. Win threshold: per-domain BPC delta within +0.005 (95% CI includes or is below zero), mean tok/s improvement >= 5% with 95% CI > 0, resident bytes not higher, and drop latency at least 2x lower at the same slot count."
+  },
+  {
+    "id": "hive-step-tagheap-frame",
+    "goal": "G3",
+    "title": "Wire tag-lifecycle and frame-bump scratch arenas into the per-step training path",
+    "task": "Port WuBuHIVE wb_tagheap and wb_frame into a C11 scratch-arena module (include/wubu_scratch_arena.h, src/wubu_scratch_arena.c): per-thread tag heaps with reset_tag, a caller-owned bump frame with O(1) reset, and exact used/peak accounting. Wire the arena behind --step-arena for per-step host temporaries in attention, MLP and optimizer setup in src/wubu_model.c, resetting every tag once per optimizer step and using the same arena for CUDA host staging buffers. Bijection test: every pointer allocated from the arena is released by one reset and no live pointer survives a step boundary. Run a matched-token GPU A/B on seeds 42/43/44 with >=2,000,000 tokens per seed, per-domain held-out BPC plus the efficiency ledger from scripts/wubu_efficiency_pareto.py. Win threshold: BPC delta within +0.005, peak resident bytes reduced by >= 10% or latency/token reduced by >= 5% with 95% CI > 0, and zero budget overruns."
+  },
+  {
+    "id": "core-world-model-mtp-skills",
+    "goal": "G3",
+    "title": "Skill-weighted MTP head mixture using WuBuCore world_model aggregation",
+    "task": "Reimplement WuBuCore world_model_aggregate's skill-weighted combination (weights proportional to exp(2*skill)) and recalibration squeeze toward 0.5 in C11 and wire it to the existing MTP heads (--mtp-steps, include/wubu_model.h:90) behind a config flag. Estimate each MTP depth/head's skill from held-out next-token accuracy on a calibration slice at fixed intervals, combine MTP draft logits with the skill weights, and apply the bounded recalibration to draft confidence before verification. Keep the target-model greedy output token-identical. Run a matched-token GPU A/B seeds 42/43/44, >=2,000,000 tokens per seed, evaluating per-domain held-out BPC and speculative acceptance metrics; add a CUDA logit-mix kernel if the mix is on-device. Win threshold: relative accepted-draft length improvement >= 10% with 95% CI > 0, effective tokens/s improvement >= 5% with 95% CI > 0, greedy output token-identical, and BPC parity within 0.005."
+  },
+  {
+    "id": "mesh-workstealing-reduce",
+    "goal": "G3",
+    "title": "Wire the existing WuBu mesh work-stealing pool into CPU reduction and batch partitioning",
+    "task": "Wire the already-present WuBuMeshWorkStealingPool (src/wubu_hive_mesh.c:2004-2070) and WuBuHIVE wb_pool_map's deterministic int64 chunk partition into the live compute-hive reduction path (src/wubu_hive.c:164-220) and parallel batch splitting in src/wubu_model.c, behind a config flag. Preserve deterministic reduction order, per-slot partial isolation, zero dropped chunks and the existing grad-norm/non-finite guards. Add a partition test proving [0,n) is covered exactly once for 1/2/4 workers and for n larger than 2^31-scale arithmetic (int64 split). Run a matched-token GPU A/B seeds 42/43/44 with >=2,000,000 tokens per seed; report per-domain held-out BPC and host step time via scripts/wubu_efficiency_pareto.py. Win threshold: BPC parity within 0.005 and >= 10% lower mean host step time with 95% CI > 0."
+  },
+  {
+    "id": "core-decline-gate-loss",
+    "goal": "G1",
+    "title": "Population z-score loss anomaly gate wired as a configurable spike-rollback policy",
+    "task": "Port WuBuCore decline_gate (mean/std baseline, z=(signal-mean)/std, anomaly iff |z|>k, default-on gate) into the live optimizer guard in src/wubu_model.c:10676-10690 as an alternative policy behind --loss-gate zscore, keeping the existing fixed-multiplier rollback as the default control. Track a rolling window of step losses to compute mean/std in C11, make k and window length config values, and preserve the non-finite and last-good-snapshot rollback behavior unchanged. Run matched-token GPU A/B seeds 42/43/44 with >=2,000,000 tokens per seed on held-out data/wubu_val.txt and a fixed FineWeb slice. Win threshold: mean paired per-domain BPC delta <= -0.005 with 95% CI upper bound < 0, or equal BPC with at least 30% fewer rollback events and no increase in non-finite aborts."
+  },
+  {
+    "id": "pennychain-shard-manifest",
+    "goal": "G2",
+    "title": "Merkle-sharded checkpoint manifests with per-shard verification and resume",
+    "task": "Implement the WuBu ARCHITECTURE.md shard scheme in C11 using the owner's WuBuCore SHA-256 and Merkle-root math: split a .wubu checkpoint into fixed-size shards (configurable --shard-bytes, start at 64 MB), hash each shard leaf, build a binary Merkle root, and extend peers/<node>/manifest.json with an ordered shard list, root and leaf proofs. Add a C11 verification helper and wire it into the hive-node pull/publish path (scripts/wubu_hive_node.py) so a download verifies each shard before commit and resumes an interrupted transfer without re-fetching verified shards. Named G2 metric: corrupted shard rejection rate, partial-transfer bytes re-downloaded, and whole-file SHA parity at completion. Win threshold: 100% rejection of corrupted shards, >= 50% reduction in bytes re-fetched after an interrupted transfer, and final whole-file SHA matching the unsharded manifest."
+  },
+  {
+    "id": "hive-gpu-residency-lru",
+    "goal": "G2",
+    "title": "GPU quantized-slab residency cache with generation counters and LRU use clock",
+    "task": "Implement the WuBuHIVE HIVE_AS_GPU_RESIDENCY.md contract in the CUDA trainer: a paged residency cache keyed by the identity tuple (ident, bytes, stride, bstride) with per-slot generation counters, an LRU use clock bumped on every hit, and an owned/borrowed eviction flag. Wire it behind a config flag for quantized weight/matrix slabs in the GPU forward path, with host-side C11 cache management and CUDA copies for slab uploads/evictions. Once a cached slot is resolved, never reuse a freed slot index across launches; re-resolve the handle before each launch. Named G2/G3 metric on an 8 GB budget: cache hit rate, resident bytes and tok/s at matched tokens. Win threshold: hit rate >= 90% over at least 10,000 accesses, corrupted-slot reads = 0, resident bytes within budget, matched-token per-domain BPC parity within 0.005, and tok/s not down by more than 5%."
+  },
+  {
+    "id": "hive-pack-group-accounting",
+    "goal": "G3",
+    "title": "Wire WuBuHIVE word/group byte accounting and whole-group gate into BitBall and register stacking",
+    "task": "Port wb_pack's 32-bit-word accounting (wb_pack_bytes, wb_pack_group_bytes, wb_pack_group_fits) into C11 and wire it into wubu_register_stacking_cost and the BitBall quantizer metadata/report path (src/wubu_bitball.c:1136-1370). Report predicted bytes (codes + per-group scales) against measured packed bytes, require every tensor row to fit whole quantizer groups or take an explicit exact tail path, and fail closed on a silent unstacked tail. Run the quantized-BPC comparison and matched-token held-out evaluation for a representative checkpoint and report the full efficiency ledger. Win threshold: predicted-vs-measured byte error <= 1%, zero unstacked tail elements on non-dividing column counts, no per-domain BPC regression beyond +0.005, and no increase in resident/disk bytes."
+  },
+  {
+    "id": "mesh-spec-tree-verify",
+    "goal": "G3",
+    "title": "Wire the existing WuBu mesh speculative tree verifier into MTP decode",
+    "task": "Wire the already-present wubu_mesh_spec_tree_init/add_node/verify_tree (src/wubu_hive_mesh.c:1445-1740) into the live self-speculative decode path behind --spec-tree, drafting a branching MTP tree instead of one linear draft chain and using exact rejection sampling with the existing target model. Keep the greedy generated tokens bit-identical to the baseline and preserve the non-finite/unknown-slot rejection guards. Run a matched-token GPU A/B seeds 42/43/44, >=2,000,000 tokens per seed, measuring held-out per-domain BPC and speculative pass counts; report effective latency/token. Win threshold: >= 20% fewer target forward passes per accepted token with 95% CI > 0, greedy output token-identical, and BPC parity within 0.005."
+  },
+  {
+    "id": "core-goodhart-eval-gate",
+    "goal": "G5",
+    "title": "Goodhart metric-integrity audit over evaluation score streams",
+    "task": "Wire WuBuCore goodhart_audit (threshold bunching, last-digit preference, variance collapse, Benford deviation) into the C11 eval CLI and manifest writer. Run it over per-domain BPC, scorecard and reward vectors from each checkpoint evaluation, rejecting manifests whose metric distribution shows bunching near a gate threshold, collapsed variance or improbable digit patterns. Build a deterministic gate with a fixed corrupted-metric corpus and an honest baseline. Named G5 metric: detection rate on gamed vectors and false-positive rate on honest vectors. Win threshold: 100% detection of the fixed gamed set (score >= 60) and 0 false positives on the honest baseline (score < 30), with no change to existing numeric gate thresholds."
+  },
+  {
+    "id": "core-plain-lang-output-gate",
+    "goal": "G7",
+    "title": "Wire Flesch-Kincaid, STE and Chinese readability gates into the output scorecard",
+    "task": "Wire WuBuCore plain_lang_score/plain_lang_flags/plain_lang_ste and zh_lang_score into the live generation evaluation path behind a config flag. For a held-out prompt set, generate N samples per domain, score FRES/grade, STE violations and Chinese sentence-length/diversity/difficulty ratios, and emit them into the scorecard JSON next to BPC. Implement the C11 checker calls from the CLI; do not alter training. Named G7 metric: fraction of samples clearing FRES >= 60, grade <= 8, STE clear (and the Chinese thresholds for zh samples) at a matched checkpoint. Win threshold: gate detects a deliberately verbose baseline, all thresholds are config-driven, and there is no BPC claim or gate loosening."
+  },
+  {
+    "id": "mesh-byzantine-elastic-sync",
+    "goal": "G2",
+    "title": "Wire Krum/trimmed-mean and staleness-weighted aggregation into multi-node hive sync",
+    "task": "Wire the existing wubu_mesh_byzantine_aggregate, wubu_mesh_elastic_aggregate and staleness-weight math (src/wubu_hive_mesh.c:699-1000,1128) into the live multi-node hive sync path behind --mesh-byzantine, preserving the current clean all-reduce as a control. The C11 receive path validates worker ids, tracks join/leave epochs, and applies trimmed-mean/Krum with the configured n_byzantine assumption. Run a 2-node matched-token A/B on the same seed, including one injected corrupted worker in a third arm, and evaluate held-out per-domain BPC plus throughput. Win threshold: corrupted-worker contribution bounded below 1e-3 relative, clean 2-node BPC within +0.005 of the unaggregated clean sync, and throughput regression <= 5%."
+  },
+  {
+    "id": "wubu-proof-inference-commitment",
+    "goal": "G5",
+    "title": "Per-inference commitment hash with a random-layer activation challenge",
+    "task": "Implement the WuBu ARCHITECTURE.md proof-of-inference commitment in C11 and wire it into the generation/eval path behind a config flag: compute H(input_hash || output_hash || layers_used || timestamp), record it with the output, and add a challenge entry point that recomputes a seed-selected layer subset from the checkpoint and verifies activation hashes. Reuse the existing model forward and layer outputs; CUDA kernels may feed the same layer digests. Named G5 metric: challenge pass rate on honest outputs, rejection rate on a tampered output, and added latency per inference. Win threshold: 100% honest challenge pass, 100% tampered rejection, added latency <= 0.1%, and no change to model outputs or BPC."
+  }
+]

@@ -71,6 +71,8 @@ def train_arm(binary, out_dir, seed, args, geodesic):
     ]
     if geodesic:
         cmd += ["--geodesic-decode"]
+    else:
+        cmd += ["--tie-embeddings"]
     rc, out, err, wall = run(cmd, timeout=args.timeout)
     if rc != 0:
         raise SystemExit("train failed rc=%d\n%s\n%s" % (rc, out[-2000:], err[-2000:]))

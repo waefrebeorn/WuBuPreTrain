@@ -3039,6 +3039,7 @@ static void print_usage(const char *prog)
 "             [--per-head-curv] [--adaptive-tangent-beta] [--orth-inject]\n"
            "             [--curv-router K] [--curv-router-bal F] [--curv-router-curv-max F] [--curv-router-curv-lo F] [--curv-router-curv-init F]\n"
 "             [--res-init-scale] [--zero-init-res] [--attn-qk-norm] [--attn-score-softcap F]\n"
+"             [--hyp-rmsnorm] [--hyp-rope]\n"
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--geodesic-decode] [--geodesic-curv C] [--geodesic-tau F] [--geodesic-tau-min F] [--geodesic-tau-max F] [--geodesic-max-dist2 F]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
@@ -5287,6 +5288,8 @@ int main(int argc, char **argv)
     int    res_init_scale = 0;
     bool   has_res_init_scale = false;
     bool   attn_qk_norm = false;
+    bool   hyp_rmsnorm = false;
+    bool   hyp_rope = false;
     double attn_score_softcap = 0.0;
     bool   has_attn_score_softcap = false;
     bool   head_gate = false;
@@ -5343,6 +5346,9 @@ int main(int argc, char **argv)
     uint32_t w4_attn_mix_gate = 0u, w4_attn_hyp_evict = 0u;
     float  w4_patch_ent_quantile = 0.0f, w4_patch_len_reg = 0.0f, w4_delta_integral_mix = 0.0f;
     bool   has_w4_patch_ent_q = false, has_w4_patch_len_reg = false, has_w4_delta_int = false;
+    uint32_t lorentz_readout_flag = 0u;
+    float    lorentz_curv = 0.0f, lorentz_mix_init = 0.0f;
+    bool     has_lorentz_curv = false, has_lorentz_mix_init = false;
     double muon_soft_alpha    = 0.0;
     bool   muon_aspect_scale  = false;
     double muon_io_clip       = 0.0;
@@ -6145,6 +6151,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--res-init-scale") == 0)        { res_init_scale = 1; has_res_init_scale = true; }
         else if (strcmp(argv[i], "--zero-init-res") == 0)         { res_init_scale = 2; has_res_init_scale = true; }
         else if (strcmp(argv[i], "--attn-qk-norm") == 0)          attn_qk_norm = true;
+        else if (strcmp(argv[i], "--hyp-rmsnorm") == 0)           hyp_rmsnorm = true;
+        else if (strcmp(argv[i], "--hyp-rope") == 0)              hyp_rope = true;
         else if (strcmp(argv[i], "--attn-score-softcap") == 0 && i + 1 < argc) {
             attn_score_softcap = atof(argv[++i]);
             if (attn_score_softcap < 0.0) attn_score_softcap = 0.0;
@@ -6684,6 +6692,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--muon-gram-ns") == 0)            muon_gram_ns = true;
         else if (strcmp(argv[i], "--mobius-proj") == 0)             w4_mobius_proj = 1u;
         else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
+        else if (strcmp(argv[i], "--lorentz-readout") == 0)         lorentz_readout_flag = 1u;
+        else if (strcmp(argv[i], "--lorentz-curv") == 0 && i + 1 < argc)      { lorentz_curv = (float)atof(argv[++i]); has_lorentz_curv = true; }
+        else if (strcmp(argv[i], "--lorentz-mix-init") == 0 && i + 1 < argc)  { lorentz_mix_init = (float)atof(argv[++i]); has_lorentz_mix_init = true; }
         else if (strcmp(argv[i], "--product-head-split") == 0 && i + 1 < argc) w4_product_head_split = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--shell-topk") == 0 && i + 1 < argc)         w4_shell_topk = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--curv-router") == 0 && i + 1 < argc)        w4_curv_router = (uint32_t)atoi(argv[++i]);
@@ -7896,6 +7907,7 @@ int main(int argc, char **argv)
             if (has_doc_reset_byte) m.cfg.doc_reset_byte = doc_reset_byte;
             if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || delta_mem || has_delta_rank || has_delta_beta ||
                 per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
+                hyp_rmsnorm || hyp_rope ||
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
@@ -7921,6 +7933,8 @@ int main(int argc, char **argv)
                 if (orth_inject) ov.orth_inject = 1u;
                 if (has_res_init_scale) ov.res_init_scale = (uint32_t)res_init_scale;
                 if (attn_qk_norm) ov.attn_qk_norm = 1u;
+                if (hyp_rmsnorm) ov.hyp_rmsnorm = 1u;
+                if (hyp_rope) ov.hyp_rope = 1u;
                 if (has_attn_score_softcap) ov.attn_score_softcap = (float)attn_score_softcap;
                 if (head_gate) ov.head_gate = 1u;
                 if (value_res) ov.value_res = 1u;
@@ -8022,6 +8036,9 @@ int main(int argc, char **argv)
             if (has_delta_surprise_gate) cfg.delta_surprise_gate = (float)delta_surprise_gate;
             if (w4_mobius_proj)          cfg.mobius_proj          = 1u;
             if (w4_einstein_readout)     cfg.einstein_readout     = 1u;
+            if (lorentz_readout_flag)    cfg.lorentz_readout    = 1u;
+            if (has_lorentz_curv)        cfg.lorentz_curv       = lorentz_curv;
+            if (has_lorentz_mix_init)    cfg.lorentz_mix_init   = lorentz_mix_init;
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
@@ -8059,6 +8076,8 @@ int main(int argc, char **argv)
             if (orth_inject) cfg.orth_inject = 1u;
             if (has_res_init_scale) cfg.res_init_scale = (uint32_t)res_init_scale;
             if (attn_qk_norm) cfg.attn_qk_norm = 1u;
+            if (hyp_rmsnorm) cfg.hyp_rmsnorm = 1u;
+            if (hyp_rope) cfg.hyp_rope = 1u;
             if (has_attn_score_softcap) cfg.attn_score_softcap = (float)attn_score_softcap;
             if (head_gate) cfg.head_gate = 1u;
             if (value_res) cfg.value_res = 1u;
