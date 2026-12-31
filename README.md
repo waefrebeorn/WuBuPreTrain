@@ -6,7 +6,7 @@ Signal, codec, quantum-inspired and register-stacking function-level inventory: 
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
 
-Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included.
+Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral) and CUDA gradient: [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 

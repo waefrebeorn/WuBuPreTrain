@@ -125,4 +125,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_ckpt_load FAIL -> PASS (112/112 tensors, 0 newly initialized) (worker-reported)
 - swarm_l205_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
 - swarm_l208_ckpt_compat_fix: GOAL G1 | OUTCOME win | METRIC gate_FH_checkpoint_compat_defects 4 -> 0 (worker-reported)
+- swarm_l204_resume_strict_load: GOAL G1 | OUTCOME win | METRIC live_plus_archive_ckpt_full_loads 0 -> 6 (112/112 tensors, 0 newly initialized, 0 skipped at ab53dff; strict predicate load check wired into the trunk smoke gate; live ckpt round-trip 112/112 -> 112/112)
 - swarm_l183_math_curvature_moe: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_mice_vs_dense 0.0000 -> -0.0739 (worker-reported)
