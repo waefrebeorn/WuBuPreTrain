@@ -2,6 +2,8 @@
 
 Status: inventory and experiment queue, not a measured quality claim. Audit date: 2026-12-30.
 
+Deep function-level follow-up for governance, scoring, Merkle, hive and P2P sources: [`math/CORE_INVENTORY.md`](math/CORE_INVENTORY.md), with ranked cards in [`../research/math_cards_core.json`](../research/math_cards_core.json).
+
 ## Scope and method
 
 The audit covered the six source repositories at `/workspace/wubu-sources` (`WuBu`, `WuBuCore`, `WuBuHIVE`, `WuBuMath`, `wubu-nesting-gift`, `wubu-register-stacking`) and the live `WuBuPreTrain` tree. `WuBuMath` contains 279 public headers, 148 files under `src/math`, and 14 Lean files; the nesting gift adds six Lean files and a C11 reference implementation. Statuses below mean:
@@ -44,7 +46,7 @@ The audit covered the six source repositories at `/workspace/wubu-sources` (`WuB
 | WuBuCore governance, scoring, gates and Merkle chain | `WuBuCore/src/compass_score/compass_score.h:26-39`, `WuBuCore/src/pennychain/pennychain.h:31-37` | **PRESENT-UNWIRED** | Source-only social/governance math; no path into the language model or its optimizer. |
 | Shared input/output manifold decoding | `WuBuMath/include/wubu_hyp_embedding.h`, `wubu_hmlr.h`; no current input-output decoder | **MISSING** | The live LM retains a readout matrix; there is no shared embedding/output map or differentiable geodesic softmax over vocabulary points. |
 | Token-level H/E/S curvature routing | No implementation in the six sources or live tree | **MISSING** | No learned router over hyperbolic, Euclidean and spherical branches; `--product-head-split` is static head assignment, not token-level routing. |
-| Geodesic transport between every layer and shell | `WuBuMath/include/wubu_parallel_transport.h:54-67` | **MISSING** | Library primitive exists and runs in optimizer moments, but the layer-to-layer residual is not transported along a geodesic or retracted back into a new curvature ball. |
+| Geodesic transport between every layer and shell | `WuBuMath/include/wubu_parallel_transport.h:54-67` | **PARTIAL** | `wubu_curvature_transport_fwd/_bwd` in `src/wubu_space.c` and config flag `layer_transport` (`--layer-transport`, off by default) transport the residual between layer curvatures on the CPU, streaming and CUDA paths; matched CPU A/B was neutral (docs/LAYER_CURVATURE_TRANSPORT.md), GPU A/B pending. |
 | Hyperbolic RMSNorm and Poincaré/Riemannian RoPE | `WuBuMath/include/wubu_hyp_posenc.h`, `wubu_hyp_layernorm.h`; no live call | **MISSING** | Existing modules are source-only and do not match the live attention layout. Live `rmsnorm_fwd` and RoPE are Euclidean. |
 
 ## Construct families and completeness

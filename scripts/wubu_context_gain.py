@@ -13,8 +13,10 @@ matched control (same seed / steps / tokens / params except the memory path):
    and a one-sided binomial p-value is recomputed here.
 2. **Carry-eval BPC curve** on a held-out byte stream at several token
    budgets (``--eval-carry --eval-carry-tokens``).
-3. **Memory per token** measured as peak RSS across carry-eval lengths and
-   projected linearly to 1,048,576 tokens.
+3. **Memory per token** measured as peak RSS across carry-eval lengths, with an
+   OLS slope (and R^2) over the measured points. A 1,048,576-token projection
+   is reported only when the fit is measurable (>= 3 points, positive slope,
+   R^2 >= 0.5); otherwise it is ``None``.
 
 Numbers are written as a ``wubu.context_gain/1`` JSON document.  Nothing is
 marked as a pass: a target is met only when the measured treatment beats the
@@ -93,7 +95,10 @@ def build_item(rng: random.Random, context_bytes: int, tail_bytes: int,
 
 def build_items(seed: int, length: int, n: int, tail_bytes: int,
                 keep_needle: bool = True, task: str = "longctx") -> list[dict]:
-    rng = random.Random(seed ^ (length * 2654435761) ^ (0xBEEF if keep_needle else 0))
+    # The seed must not depend on keep_needle: the no-context control has to
+    # share keys, values and filler with the treatment and differ only by the
+    # needle sentence.
+    rng = random.Random(seed ^ (length * 2654435761))
     return [build_item(rng, length, tail_bytes, keep_needle, task)
             for _ in range(n)]
 
@@ -136,19 +141,14 @@ def run_logprobs(binary: str, ckpt: str, rows: list[dict],
     return out
 
 
-def score_retrieval(binary: str, ckpt: str, length: int, n: int,
-                    tail_bytes: int, seed: int, timeout: float,
-                    task: str = "longctx") -> dict:
-    items = build_items(seed, length, n, tail_bytes, keep_needle=True, task=task)
-    rng = random.Random(seed ^ 0x1234)
-    rows = []
-    for i, item in enumerate(items):
-        cands = _candidates(rng, item["value"], task)
-        rng.shuffle(cands)
-        for cand in cands:
-            rows.append({"prompt": item["prompt"], "continuation": cand,
-                         "correct": bool(cand == item["value"])})
-    scored = run_logprobs(binary, ckpt, rows, timeout)
+def score_choices(rows: list[dict], scored: list[dict], n: int) -> dict:
+    """Score ``n`` four-way multiple-choice rows against logprob results.
+
+    Each row group of four contains exactly one ``correct`` option; the model
+    picks the option with the highest ``sum_logp``. Returns argmax accuracy,
+    the one-sided binomial p-value against ``CHANCE_4WAY`` and the per-item
+    BPC of the correct answer given the context.
+    """
     correct = 0
     bpc_nll = 0.0
     for i in range(n):
@@ -156,12 +156,10 @@ def score_retrieval(binary: str, ckpt: str, length: int, n: int,
         best = max(range(4), key=lambda j: group[j]["sum_logp"])
         if rows[i * 4 + best]["correct"]:
             correct += 1
-        # BPC of the correct answer given this context.
         for j in range(4):
             if rows[i * 4 + j]["correct"]:
                 bpc_nll += -group[j]["mean_logp"] / math.log(2.0)
     return {
-        "context_bytes": length,
         "n": n,
         "correct": correct,
         "accuracy": correct / n if n else 0.0,
@@ -170,13 +168,104 @@ def score_retrieval(binary: str, ckpt: str, length: int, n: int,
     }
 
 
+def fit_memory_projection(points: list[tuple[int, int]],
+                          min_points: int = 3,
+                          min_r2: float = 0.5) -> dict:
+    """Ordinary least squares fit of peak RSS (KiB) against carry-eval tokens.
+
+    A two-endpoint extrapolation over 1,048,576 tokens turns a flat or noisy
+    RSS curve into an arbitrary (even negative) number, so the 1M projection
+    is only reported when at least ``min_points`` points exist, the fitted
+    per-token slope is positive and the fit explains the data (R^2 >=
+    ``min_r2``). Otherwise ``measurable`` is ``False`` and the projected value
+    is ``None``. The fitted slope, its standard error and R^2 are always
+    reported next to the measured points.
+    """
+    pts = sorted((int(t), int(r)) for t, r in points)
+    out = {
+        "n_points": len(pts),
+        "measurable": False,
+        "slope_kb_per_token": None,
+        "slope_bytes_per_token": None,
+        "slope_se_bytes_per_token": None,
+        "r2": None,
+        "projected_rss_bytes_1m": None,
+        "projected_rss_std_bytes_1m": None,
+    }
+    if len(pts) < max(2, min_points):
+        out["reason"] = "insufficient_points"
+        return out
+    xs = [float(t) for t, _ in pts]
+    ys = [float(r) for _, r in pts]
+    n = len(pts)
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    syy = sum((y - mean_y) ** 2 for y in ys)
+    if sxx <= 0.0:
+        out["reason"] = "degenerate_tokens"
+        return out
+    slope_kb = sxy / sxx
+    intercept_kb = mean_y - slope_kb * mean_x
+    sse = sum((y - (intercept_kb + slope_kb * x)) ** 2
+              for x, y in zip(xs, ys))
+    r2 = 1.0 - sse / syy if syy > 0.0 else 0.0
+    slope_se_kb = math.sqrt(sse / (n - 2) / sxx) if n > 2 else None
+    out.update({
+        "slope_kb_per_token": slope_kb,
+        "slope_bytes_per_token": slope_kb * 1024.0,
+        "slope_se_bytes_per_token": (slope_se_kb * 1024.0
+                                     if slope_se_kb is not None else None),
+        "r2": r2,
+    })
+    if slope_kb <= 0.0:
+        out["reason"] = "non_positive_slope"
+        return out
+    if r2 < min_r2:
+        out["reason"] = "low_r2"
+        return out
+    projected_kb = intercept_kb + slope_kb * CTX_1M
+    out["measurable"] = True
+    out["projected_rss_bytes_1m"] = projected_kb * 1024.0
+    if slope_se_kb is not None:
+        out["projected_rss_std_bytes_1m"] = (
+            slope_se_kb * abs(CTX_1M - mean_x) * 1024.0)
+    return out
+
+
+def build_choice_rows(items: list[dict], seed: int, task: str) -> list[dict]:
+    """Build the four candidate rows per item with a seed-only RNG so the
+    treatment and no-needle control share the same candidate set."""
+    rng = random.Random(seed ^ 0x1234)
+    rows = []
+    for item in items:
+        cands = _candidates(rng, item["value"], task)
+        rng.shuffle(cands)
+        for cand in cands:
+            rows.append({"prompt": item["prompt"], "continuation": cand,
+                         "correct": bool(cand == item["value"])})
+    return rows
+
+
+def score_retrieval(binary: str, ckpt: str, length: int, n: int,
+                    tail_bytes: int, seed: int, timeout: float,
+                    task: str = "longctx") -> dict:
+    items = build_items(seed, length, n, tail_bytes, keep_needle=True, task=task)
+    rows = build_choice_rows(items, seed, task)
+    scored = run_logprobs(binary, ckpt, rows, timeout)
+    out = score_choices(rows, scored, n)
+    out["context_bytes"] = length
+    return out
+
+
 def run_carry(binary: str, ckpt: str, val_path: str, tokens: int,
               timeout: float) -> dict:
     # Measure the child's own peak RSS in a fresh wrapper so RUSAGE_CHILDREN
     # reports this run only.
     code = (
         "import resource,subprocess,sys\n"
-        "p=subprocess.run(sys.argv[1:],capture_output=True,text=True)\n"
+        "p=subprocess.run(sys.argv[1:],capture_output=True,text=True,errors='replace')\n"
         "r=resource.getrusage(resource.RUSAGE_CHILDREN)\n"
         "print(p.returncode, r.ru_maxrss, repr(p.stdout), repr(p.stderr))\n"
     )
@@ -218,26 +307,12 @@ def evaluate(binary: str, ckpt: str, args) -> dict:
     for length in args.lengths:
         items = build_items(args.seed, length, args.examples,
                             args.tail_bytes, keep_needle=False, task=task)
-        rng = random.Random(args.seed ^ 0x9E37)
-        rows = []
-        for item in items:
-            cands = _candidates(rng, item["value"], task)
-            rng.shuffle(cands)
-            for cand in cands:
-                rows.append({"prompt": item["prompt"], "continuation": cand,
-                             "correct": bool(cand == item["value"])})
+        rows = build_choice_rows(items, args.seed, task)
         scored = run_logprobs(binary, ckpt, rows, args.timeout)
-        correct = 0
-        for i in range(args.examples):
-            group = scored[i * 4:(i + 1) * 4]
-            best = max(range(4), key=lambda j: group[j]["sum_logp"])
-            if rows[i * 4 + best]["correct"]:
-                correct += 1
-        no_ne.append({"context_bytes": length, "n": args.examples,
-                      "correct": correct, "accuracy": correct / args.examples,
-                      "p_value": binomial_upper_tail(correct, args.examples,
-                                                     CHANCE_4WAY),
-                      "needle_removed": True})
+        scored_none = score_choices(rows, scored, args.examples)
+        scored_none["context_bytes"] = length
+        scored_none["needle_removed"] = True
+        no_ne.append(scored_none)
 
     carry = []
     mem = []
@@ -245,20 +320,10 @@ def evaluate(binary: str, ckpt: str, args) -> dict:
         for tokens in args.carry_lengths:
             entry = run_carry(binary, ckpt, args.val_file, tokens, args.timeout)
             carry.append(entry)
-        # peak RSS growth across carry lengths
         pts = sorted((c["tokens"], c["maxrss_kb"]) for c in carry)
-        if len(pts) >= 2:
-            lo, hi = pts[0], pts[-1]
-            slope_kb_per_tok = (hi[1] - lo[1]) / max(1, hi[0] - lo[0])
-            proj_kb = lo[1] + slope_kb_per_tok * (CTX_1M - lo[0])
-            mem = [{"tokens": t, "maxrss_kb": r, "maxrss_bytes": r * 1024}
-                   for t, r in pts]
-            mem_meta = {
-                "rss_slope_bytes_per_token": slope_kb_per_tok * 1024.0,
-                "projected_rss_bytes_1m": proj_kb * 1024.0,
-            }
-        else:
-            mem_meta = {}
+        mem = [{"tokens": t, "maxrss_kb": r, "maxrss_bytes": r * 1024}
+               for t, r in pts]
+        mem_meta = fit_memory_projection(pts)
     else:
         mem_meta = {}
     return {"retrieval": retrieval, "no_needle_control": no_ne,
