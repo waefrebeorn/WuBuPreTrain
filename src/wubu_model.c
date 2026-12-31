@@ -17,6 +17,7 @@
 #include "wubu_loxorel.h"
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
+#include "wubu_curv_router.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -2269,6 +2270,11 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.product_head_split = 0u;
     c.riem_embed_adam = 0u;
     c.shell_topk = 0u;
+    c.curv_router = 0u;
+    c.curv_router_bal = 0.01f;
+    c.curv_router_curv_max = 0.5f;
+    c.curv_router_curv_lo = 1e-3f;
+    c.curv_router_curv_init = 0.05f;
     c.attn_kv_groups = 0u;
     c.ternary_proj = 0u;
     c.mup_base_width = 0u;
@@ -2409,6 +2415,21 @@ size_t wubu_eval_byte_window(const WuBuConfig *cfg)
 {
     if (!cfg) return 0u;
     return wubu_effective_byte_window(cfg);
+}
+
+/* Curvature-router parameter block offset: stored inside the trailing masked
+ * rows of the per-layer FFN gate matrix so the model parameter count is
+ * identical to the dense baseline by construction. */
+static size_t wubu_curv_router_layer_offset(const WuBuModel *m)
+{
+    if (!m || m->cfg.curv_router == 0u) return SIZE_MAX;
+    const size_t D = (size_t)m->cfg.d_model;
+    const size_t F = (size_t)m->cfg.d_ff;
+    if (D < 8u || F < 2u * (size_t)WUBU_CURV_ROUTER_PAD_ROWS) return SIZE_MAX;
+    if (wubu_curv_router_param_count(D) > (size_t)WUBU_CURV_ROUTER_PAD_ROWS * D)
+        return SIZE_MAX;
+    if (m->lo_w_gate == SIZE_MAX) return SIZE_MAX;
+    return m->lo_w_gate + (F - (size_t)WUBU_CURV_ROUTER_PAD_ROWS) * D;
 }
 
 static void compute_layout(WuBuModel *m)
@@ -2685,6 +2706,12 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         (cfg->vocab_size != WUBU_MODEL_VOCAB && cfg->vocab_size != WUBU_MODEL_MAX_VOCAB)) {
         return -1;
     }
+    if (cfg->curv_router > 2u) return -1;
+    if (cfg->curv_router != 0u) {
+        if (cfg->d_model < 8u || cfg->d_ff < 8u) return -1;
+        if (wubu_curv_router_param_count((size_t)cfg->d_model) >
+            (size_t)WUBU_CURV_ROUTER_PAD_ROWS * (size_t)cfg->d_model) return -1;
+    }
     memset(m, 0, sizeof(*m));
     m->cfg = *cfg;
     if (m->cfg.c_min_base  <= 0.0f) m->cfg.c_min_base  = 0.05f;
@@ -2880,6 +2907,16 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         for (size_t i = 0; i < D * F; i++) {
             w_down[i] = (cfg->res_init_scale == 2u) ? 0.0f
                       : (float)(rng_normal(&rng) * s_f * 0.5 / sqrt((double)cfg->n_layers) * res_mult);
+        }
+        if (cfg->curv_router != 0u) {
+            size_t roff = wubu_curv_router_layer_offset(m);
+            if (roff != SIZE_MAX) {
+                uint64_t rseed = 0x43555256524F5554ULL ^ (uint64_t)(p + 1u) * 0x9E3779B97F4A7C15ULL;
+                wubu_curv_router_init(lp + roff, D, rseed,
+                                      (double)cfg->curv_router_curv_init,
+                                      (double)cfg->curv_router_curv_max,
+                                      (double)cfg->curv_router_curv_lo);
+            }
         }
 
         if (cfg->per_head_curv != 0u) {
@@ -5351,6 +5388,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (vres_on)   act_floats += 2u * TDb;
     if (rscale_on) act_floats += 2u * S_alloc * TDb + TDb;
     if (ploc_on)   act_floats += 4u * TD;
+    if (m->cfg.curv_router != 0u && wubu_curv_router_layer_offset(m) != SIZE_MAX)
+        act_floats += S_alloc * TDb + TDb + 3u * S_alloc;
     if (ssm_on)    act_floats += S_alloc * TDb;
     if (m->cfg.loxorel != 0u) act_floats += S_alloc * TDb + TDb;
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
@@ -5452,6 +5491,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (vres_on)   { v0_buf = buf + pos; pos += TDb; dv0_buf = buf + pos; pos += TDb; }
     if (rscale_on) { ssm_out_all = buf + pos; pos += S_alloc * TDb; ffn_out_all = buf + pos; pos += S_alloc * TDb; dx_scaled = buf + pos; pos += TDb; }
     if (ploc_on)   { dec_cz = buf + pos; pos += TD; dec_cloc = buf + pos; pos += TD; dec_sloc = buf + pos; pos += TD; dec_g = buf + pos; pos += TD; }
+    const size_t curv_r_off = wubu_curv_router_layer_offset(m);
+    float *xr_in = NULL, *xr_dr = NULL, *xr_load = NULL;
+    if (curv_r_off != SIZE_MAX) {
+        xr_in = buf + pos; pos += S_alloc * TDb;
+        xr_dr = buf + pos; pos += TDb;
+        xr_load = buf + pos; pos += 3u * S_alloc;
+    }
     (void)pos;
 
     for (size_t j = 0; j < D; j++) zero_D[j] = 0.0f;
@@ -5525,6 +5571,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
     double max_bn2 = 0.0;
     double conf_reg_loss = 0.0;
+    double curv_bal_loss = 0.0;
     const double w_conf = (!euc && lambda_conf > 0.0) ? (lambda_conf / (double)(S_total * T * H)) : 0.0;
 
     float *det_cur = det_buf0, *det_next = det_buf1;
@@ -6126,6 +6173,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 free(tmask);
             }
         }
+        if (curv_r_off != SIZE_MAX) {
+            const size_t fpad = (size_t)WUBU_CURV_ROUTER_PAD_ROWS;
+            for (size_t t = 0; t < TB; t++) {
+                float *mt = m_l + t * F;
+                for (size_t k = F - fpad; k < F; k++) mt[k] = 0.0f;
+            }
+        }
         wubu_model_gemm(TB, D, F, m_l, false, w_down, true, x_next, false, &tcfg, NULL);
         if (m->mp2s_ctx)
             wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_DOWN,
@@ -6141,6 +6195,24 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         } else {
             for (size_t i = 0; i < TDb; i++) x_next[i] += x1_l[i];
+        }
+        if (curv_r_off != SIZE_MAX) {
+            WuBuCurvRouterCfg rcfg;
+            rcfg.topk = m->cfg.curv_router;
+            rcfg.curv_max = (double)m->cfg.curv_router_curv_max;
+            rcfg.curv_lo = (double)m->cfg.curv_router_curv_lo;
+            rcfg.eps = 1e-12;
+            float *xin = xr_in + sscr * TDb;
+            memcpy(xin, x_next, TDb * sizeof(float));
+            WuBuCurvRouterStats rst;
+            memset(&rst, 0, sizeof(rst));
+            (void)wubu_curv_router_forward(&rcfg, xin, xn1_l, lp + curv_r_off,
+                                           TB, D, H, x_next, NULL, &rst);
+            float *rl = xr_load + sscr * 3u;
+            rl[0] = (float)rst.load[0];
+            rl[1] = (float)rst.load[1];
+            rl[2] = (float)rst.load[2];
+            curv_bal_loss += (double)m->cfg.curv_router_bal * rst.balance_loss;
         }
 
         if (is_loop_end) {
@@ -6524,7 +6596,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             grad_accum[m->off_patch_ent_bias] += 2.0 * lam_r * diff_r * mean_gate * (1.0 - mean_gate);
         }
     }
-    double total_all = total_loss * inv_T + conf_reg_loss + mtp_loss;
+    double total_all = total_loss * inv_T + conf_reg_loss + mtp_loss + curv_bal_loss;
     const bool forward_finite = isfinite(total_all) &&
         (!out_max_ball_norm2 || (isfinite(*out_max_ball_norm2) && *out_max_ball_norm2 < 1.0)) &&
         (!out_last_logits || wubu_float_span_finite(out_last_logits, V)) &&
@@ -6991,6 +7063,18 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             const double pk = loop_p[loop_k];
             for (size_t i = 0; i < TDb; i++) dx[i] += (float)(pk * (double)loop_dout[i]);
         }
+        if (curv_r_off != SIZE_MAX) {
+            WuBuCurvRouterCfg rcfg;
+            rcfg.topk = m->cfg.curv_router;
+            rcfg.curv_max = (double)m->cfg.curv_router_curv_max;
+            rcfg.curv_lo = (double)m->cfg.curv_router_curv_lo;
+            rcfg.eps = 1e-12;
+            memset(xr_dr, 0, TDb * sizeof(float));
+            (void)wubu_curv_router_backward(&rcfg, xr_in + sscr * TDb, xn1_l,
+                                            lp + curv_r_off, dx, TB, D, H,
+                                            (double)m->cfg.curv_router_bal,
+                                            dx, xr_dr, glp + curv_r_off);
+        }
 
         const float *dx_ffn = dx;
         if (rscale_on) {
@@ -7011,6 +7095,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_DOWN,
                                    dx_ffn, TB, D);
         wubu_model_gemm(TB, F, D, dx_ffn, false, w_down, false, df1_bk, false, &tcfg, NULL);
+        if (curv_r_off != SIZE_MAX) {
+            const size_t fpad = (size_t)WUBU_CURV_ROUTER_PAD_ROWS;
+            for (size_t t = 0; t < TB; t++) {
+                float *dft = df1_bk + t * F;
+                for (size_t k = F - fpad; k < F; k++) dft[k] = 0.0f;
+            }
+        }
 
         if (m->cfg.ffn_act == 1u) {
             for (size_t i = 0; i < TFb; i++) {
@@ -7698,6 +7789,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     for (size_t j = 0; j < D; j++) dxn_t[j] += (float)(dp * (double)wr[j]);
                 }
             }
+        }
+        if (curv_r_off != SIZE_MAX) {
+            for (size_t i = 0; i < TDb; i++) dt2[i] += xr_dr[i];
         }
         rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, m->cfg.fastpath);
 
@@ -11651,6 +11745,8 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
     const bool gyro_clip_on = (m->cfg.gyro_norm_clip > 0.0f && m->cfg.gyro_norm_clip < 0.999f);
     const bool readout_exp_on = (m->cfg.conf_readout_exp != 0.0f);
     const double loop_early_eps = (double)m->cfg.loop_early_eps;
+    const size_t curv_r_off = wubu_curv_router_layer_offset(m);
+    float xn1_router_buf[D];
 
     float *x         = st->scratch;
     float *xn        = x  + D;
@@ -11788,6 +11884,8 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         }
 
         rmsnorm_fwd(x, ln1, xn, NULL, 1, D, m->cfg.fastpath);
+        if (curv_r_off != SIZE_MAX)
+            memcpy(xn1_router_buf, xn, D * sizeof(float));
         for (size_t j = 0; j < D; j++) {
             const float *wj = conv_w + j * WUBU_MODEL_CONV_K;
             double z = (double)conv_b[j]
@@ -12077,12 +12175,27 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         } else {
             wubu_fused_swiglu_inplace_simd(gate, up, F);
         }
+        if (curv_r_off != SIZE_MAX) {
+            for (size_t k = F - (size_t)WUBU_CURV_ROUTER_PAD_ROWS; k < F; k++)
+                gate[k] = 0.0f;
+        }
         matvec_f32(w_down, gate, u, D, F);
         if (m->cfg.res_scale != 0u) {
             const float *rffn = lp + m->lo_res_ffn;
             for (size_t j = 0; j < D; j++) x[j] += rffn[j] * u[j];
         } else {
             for (size_t j = 0; j < D; j++) x[j] += u[j];
+        }
+        if (curv_r_off != SIZE_MAX) {
+            WuBuCurvRouterCfg rcfg;
+            rcfg.topk = m->cfg.curv_router;
+            rcfg.curv_max = (double)m->cfg.curv_router_curv_max;
+            rcfg.curv_lo = (double)m->cfg.curv_router_curv_lo;
+            rcfg.eps = 1e-12;
+            float xout[D];
+            (void)wubu_curv_router_forward(&rcfg, x, xn1_router_buf, lp + curv_r_off,
+                                           1u, D, H, xout, NULL, NULL);
+            memcpy(x, xout, D * sizeof(float));
         }
 
         if (s + 1u == prelude_slot) memcpy(x_prelude, x, D * sizeof(float));

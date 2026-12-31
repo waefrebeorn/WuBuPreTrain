@@ -3034,6 +3034,7 @@ static void print_usage(const char *prog)
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
 "             [--logit-softcap F] [--ema-decay F]\n"
 "             [--per-head-curv] [--adaptive-tangent-beta] [--orth-inject]\n"
+           "             [--curv-router K] [--curv-router-bal F] [--curv-router-curv-max F] [--curv-router-curv-lo F] [--curv-router-curv-init F]\n"
 "             [--res-init-scale] [--zero-init-res] [--attn-qk-norm] [--attn-score-softcap F]\n"
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
@@ -5317,6 +5318,10 @@ int main(int argc, char **argv)
     bool   riem_embed_adam    = false;
     bool   muon_gram_ns       = false;
     uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
+    uint32_t w4_curv_router = 0u;
+    float w4_curv_router_bal = 0.01f, w4_curv_router_curv_max = 0.5f;
+    float w4_curv_router_curv_lo = 1e-3f, w4_curv_router_curv_init = 0.05f;
+    bool has_w4_curv_bal = false, has_w4_curv_max = false, has_w4_curv_lo = false, has_w4_curv_init = false;
     uint32_t w4_shell_topk = 0u, w4_attn_kv_groups = 0u, w4_ternary_proj = 0u;
     uint32_t w4_patch_bigram_ent = 0u, w4_patch_ent_learn_bias = 0u;
     uint32_t w4_patch_halo = 0u, w4_delta_decoupled_gates = 0u, w4_delta_decay_write_scale = 0u;
@@ -6641,6 +6646,11 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
         else if (strcmp(argv[i], "--product-head-split") == 0 && i + 1 < argc) w4_product_head_split = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--shell-topk") == 0 && i + 1 < argc)         w4_shell_topk = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--curv-router") == 0 && i + 1 < argc)        w4_curv_router = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--curv-router-bal") == 0 && i + 1 < argc)    { w4_curv_router_bal = (float)atof(argv[++i]); has_w4_curv_bal = true; }
+        else if (strcmp(argv[i], "--curv-router-curv-max") == 0 && i + 1 < argc) { w4_curv_router_curv_max = (float)atof(argv[++i]); has_w4_curv_max = true; }
+        else if (strcmp(argv[i], "--curv-router-curv-lo") == 0 && i + 1 < argc)  { w4_curv_router_curv_lo = (float)atof(argv[++i]); has_w4_curv_lo = true; }
+        else if (strcmp(argv[i], "--curv-router-curv-init") == 0 && i + 1 < argc) { w4_curv_router_curv_init = (float)atof(argv[++i]); has_w4_curv_init = true; }
         else if (strcmp(argv[i], "--attn-kv-groups") == 0 && i + 1 < argc)     w4_attn_kv_groups = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--ternary-proj") == 0)            w4_ternary_proj = 1u;
         else if (strcmp(argv[i], "--patch-bigram-ent") == 0)        w4_patch_bigram_ent = 1u;
@@ -7966,6 +7976,11 @@ int main(int argc, char **argv)
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
+            if (w4_curv_router)          cfg.curv_router          = w4_curv_router;
+            if (has_w4_curv_bal)         cfg.curv_router_bal      = w4_curv_router_bal;
+            if (has_w4_curv_max)         cfg.curv_router_curv_max = w4_curv_router_curv_max;
+            if (has_w4_curv_lo)          cfg.curv_router_curv_lo  = w4_curv_router_curv_lo;
+            if (has_w4_curv_init)        cfg.curv_router_curv_init = w4_curv_router_curv_init;
             if (w4_attn_kv_groups)       cfg.attn_kv_groups       = w4_attn_kv_groups;
             if (w4_ternary_proj)         cfg.ternary_proj         = 1u;
             if (mup_base_width)          cfg.mup_base_width       = mup_base_width;
@@ -9402,6 +9417,11 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
+        if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
+        if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
+        if (has_w4_curv_lo) m.cfg.curv_router_curv_lo = w4_curv_router_curv_lo;
+        if (has_w4_curv_init) m.cfg.curv_router_curv_init = w4_curv_router_curv_init;
         if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;

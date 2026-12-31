@@ -150,6 +150,11 @@ typedef struct WuBuConfig {
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
+    uint32_t curv_router;           /* 0 off, 1 top-1, 2 top-2 hyperbolic/Euclidean/spherical token routing */
+    float    curv_router_bal;       /* curvature-router balancing loss coefficient (Switch form) */
+    float    curv_router_curv_max;  /* upper bound on the learned per-branch curvature */
+    float    curv_router_curv_lo;   /* lower bound on the learned per-branch curvature */
+    float    curv_router_curv_init; /* initial hyperbolic / spherical branch curvature */
     uint32_t attn_kv_groups;        /* G > 0: GQA KV groups in Atomic Ball Attention (W2500-0256) */
     uint32_t ternary_proj;          /* 1 = BitNet-1.58b ternary w_in + STE backward (W2500-0303, W2500-0306) */
     uint32_t mup_base_width;        /* W0 > 0: muP init & width-ratio LR transfer (W2500-0668, W2500-0669) */
