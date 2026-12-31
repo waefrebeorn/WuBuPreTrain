@@ -126,6 +126,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_bench.c \
         src/wubu_ball_attn.c \
         src/wubu_omni.c \
+        src/wubu_omni_canvas.c \
         src/wubu_vision.c \
         src/wubu_codec.c \
         src/wubu_kvfs.c \
@@ -271,7 +272,7 @@ TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c \
                    src/wubu_nemo_guard_eval.c \
                    src/wubu_curv_router.c
 
-TEST_SUITES := aether_sync curv_moe anti_larp arm3_self_teacher arm4_distill_first ball_linsep ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
+TEST_SUITES := aether_sync curv_moe anti_larp arm3_self_teacher arm4_distill_first arm7_codec_canvas_gate ball_linsep ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train math_plato_distill \
               mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb \
               omni_unify omni_world physics_scale physics_bidir_live plato_absorb riemann_opt mp2s loxorel huginn llb geodesic_decode rlvr_kvfs_tool standards_gate wizard_distill \
