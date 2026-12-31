@@ -967,6 +967,8 @@ typedef struct {
     double   max_hidden_norm;    /* worst observed carried hidden-state L2 norm */
     double   mean_hidden_norm;   /* mean observed carried hidden-state L2 norm */
     double   segment_tok_per_s[4]; /* tok/s in each quarter of the generated run */
+    uint32_t hist_cap;           /* effective trailing-token ring capacity */
+    uint32_t repeat_window;      /* effective window for repeat/frequency penalties */
 } WuBuStreamGuardStats;
 
 int wubu_generate_stream(const WuBuModel *m,

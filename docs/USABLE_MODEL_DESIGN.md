@@ -29,21 +29,24 @@ are never reported as the live model's capability. Compile-time limits
 (`WUBU_KVFS_PAGER_MAX_GEN`, `WUBU_MODEL_MAX_LAYERS`, `WUBU_MODEL_MAX_VOCAB`
 and `WUBU_CKPT_MAX_BYTES`) are read directly from the headers.
 
-<<<<<<< Updated upstream
 Run `make eval-usable-scorecard` against a real checkpoint for current
 measured values. Until then the 1M context, 256K output, throughput, agentic,
 knowledge and modality targets remain `UNMEASURED` rather than inferred from
 a smoke run or a side benchmark.
-=======
-| Metric | Current | Target | Status |
+
+The smoke fixture below is a pipeline check only (`d=128, 4 layers, byte vocab
+256, ctx_len=128, attn_window=16`, 922,536 params). Its numbers are not
+live-model claims:
+
+| Metric | Smoke fixture | Target | Status |
 | --- | ---: | ---: | --- |
 | Native context window | 128 tokens | 1,048,576 | **FAIL** |
 | Attention window | 16 tokens | 1,024 | **FAIL** |
 | Streaming generation capacity | 524,288 tokens | 262,144 | PASS (capacity only) |
-| Streaming throughput (this CPU host, smoke checkpoint, `--stream-gen`) | 617.2 tok/s over 262,144 tokens (301.8 CPU s); 822–1,050 tok/s at 512–2,048 tokens; 54k–107k tok/s tiny-config 256K structural | >= 200 on the 5050 | pressure-dependent on this shared host; see §2.1 |
+| Streaming throughput (this CPU host, smoke checkpoint, `--stream-gen`) | 1052.0 tok/s unguarded / 782.1 tok/s guarded over 262,144 matched tokens; 948–1177 tok/s at 512–2,048 tokens; 94k tok/s tiny-config 256K structural | >= 200 on the 5050 | pressure-dependent on this shared host; see §2.1 |
 | Streaming ring bounded | 1 | 1 | PASS |
-| Streaming state memory (smoke checkpoint, real decode) | 20.4 MB peak RSS at 512 and at 262,144 tokens (0.0 MB growth) | bounded, no growth | PASS |
-| `output.repetition_rate_256k` (real 262,144-token smoke run) | 4.0e-6 repeated 10-grams | <= 0.05 | PASS on smoke checkpoint (not a live-model claim) |
+| Streaming state memory (smoke checkpoint, real decode) | 20.4 MB unguarded peak RSS at 512 and 262,144 tokens (0.0 MB growth); guarded wrapper peak 55.4 MB, ring 128 | bounded, no growth | PASS |
+| `output.repetition_rate_256k` (real 262,144-token smoke run) | 0.0 repeated 10-grams (unguarded and guarded matched) | <= 0.05 | PASS on smoke checkpoint (not a live-model claim) |
 | `output.early_consistency_256k` (same run, early/late 8-gram overlap proxy) | 0.000 | >= 0.80 | **FAIL** |
 | KVFS pager top-k needle recall @1M (synthetic) | 1.000 | >= 0.99 | PASS (synthetic) |
 | KVFS pager payload verified @1M (synthetic) | 1 | 1 | PASS (synthetic) |
@@ -53,9 +56,8 @@ a smoke run or a side benchmark.
 | `WUBU_MODEL_MAX_VOCAB` | 320 | >= 32,768 | **FAIL** |
 | `WUBU_CKPT_MAX_BYTES` | 2 GiB | >= 16 GiB | **FAIL** |
 | 1M NIAH / RULER / BPC context gain | not run | see §1 | UNMEASURED |
-| 256K coherence / repetition / consistency | smoke run: rep 4.0e-6, early consistency 0.00 | see §2 | repetition PASS on smoke; consistency **FAIL**; live-model 256K unmeasured |
+| 256K coherence / repetition / consistency | smoke run: rep 0.0, early consistency 0.00 | see §2 | repetition PASS on smoke; consistency **FAIL**; live-model 256K unmeasured |
 | Agentic / knowledge / modality targets | not run | see §3–§5 | UNMEASURED |
->>>>>>> Stashed changes
 
 `D10` (sycophancy), `D11` (procedural overfitting) and `D12`
 (meta-linguistic) and NIAH remain **CONFIRMED_WEAKNESS** until a real trained
@@ -304,9 +306,9 @@ The real output loop is `wubu_generate_stream` -> `wubu_decode_next` ->
 scratch by `WuBuConfig`, so cost per token and resident bytes are independent
 of the requested output length. `wubu_generate_stream_ex` now also exposes
 `WuBuStreamGuardStats` (`steps`, `repeat_penalized`, `ngram_banned`,
-`drift_clamps`, `max/mean_hidden_norm`, per-quarter `segment_tok_per_s`), and
-`--stream-gen` prints `cpu_s`, `peak_rss_mb`, `ring_count/slots` and those
-guard counters.
+`drift_clamps`, `max/mean_hidden_norm`, per-quarter `segment_tok_per_s`,
+`hist_cap`, `repeat_window`), and `--stream-gen` prints `cpu_s`,
+`peak_rss_mb`, `ring_count/slots` and those guard counters.
 
 Config-gated (all default off, exact parity; checkpoint-compatible) controls:
 
@@ -318,21 +320,33 @@ Config-gated (all default off, exact parity; checkpoint-compatible) controls:
 | `output_ngram_ban` | `--ngram-ban N` | hard-ban already-emitted N-grams (direct-mapped hash set sized from the ring; never bans the whole vocab) |
 | `output_drift_clip` / `output_drift_interval` | `--drift-clip F`, `--drift-interval K` | L2 ceiling on the carried `h_state`, checked every K steps and rescaled in place |
 
+The guards are wired whenever their flags are set: a repeat/frequency penalty
+requested without `--repeat-window` derives its window from `attn_window`
+(falling back to `ctx_len`), and an n-gram ban sizes the ring to
+`max(window, N-1)` so a ban longer than the penalty window still fires.
+With all guards off (the default) the ring is not allocated and the decode
+path is byte-identical to the pre-guard binary built at `a3043a7^` (verified
+by a pinned SHA-256 in `tests/test_long_output.py`).
+
 Measured on 2026-12-30, CPU host (4 cores, shared swarm load), 4-step smoke
 checkpoint `d=128, 4 layers, byte vocab 256, ctx_len=128, attn_window=16`
-(922,536 params, SHA-256 `db1a20c1...`), via
-`python3 scripts/wubu_long_output_eval.py --checkpoint <smoke.wubu>
---budget-cpu-seconds 480 --guarded-budget-cpu-seconds 120`:
+(922,536 params, SHA-256 `7ff3cc90...`), via
+`python3 scripts/wubu_long_output_eval.py --budget-cpu-seconds 480`:
 
 | Run | tokens | tok/s | CPU s | peak RSS | repeated 10-gram | unigram entropy |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| unguarded (same prompt/seed/temp 0.7) | 262,144 | 617.2 | 301.8 | 20.4 MB | 4.0e-6 | 6.0417 bits |
-| guarded (`--repeat-window 128 --repeat-penalty 1.3 --frequency-penalty 0.05 --ngram-ban 4 --drift-clip 16 --drift-interval 8`) | 82,536 | 862.9–1020.2 | 66.2–66.4 | 12.2–55.5 MB* | 0.0 | 6.8077 bits |
-| ladder 512 / 2,048 / 8,192 | 512–8,192 | 822.5 / 1050.3 / 687.8 | — | 20.4 MB | 0.0 | — |
+| unguarded (same prompt/seed/temp 0.7) | 262,144 | 1052.0 | 208.7 | 20.4 MB | 0.0 | 7.1697 bits |
+| guarded (`--repeat-window 128 --repeat-penalty 1.3 --frequency-penalty 0.05 --ngram-ban 4 --drift-clip 16 --drift-interval 8`) | 262,144 | 782.1 | 211.7 | 55.4 MB* | 0.0 | 7.6117 bits |
+| ladder 512 / 2,048 / 8,192 | 512–8,192 | 948.3 / 1177.0 / 1150.8 | — | 20.4 MB | 0.0 | — |
 
-\*Peak RSS was 12.2–12.5 MB in direct runs and 20.4–55.5 MB when the
-evaluation wrapper held the stream in memory; growth from 512 to 262,144
-generated tokens was 0.0 MB in every comparison.
+Both runs are token-matched: the eval control asserts equal checkpoint,
+prompt, seed and generated token counts (262,144 == 262,144). The guarded run
+reported `repeat_penalized=262143`, `ngram_banned=152`, `drift_clamps=0` and
+`hist_cap=128`.
+
+\*Peak RSS varies with the wrapper process; the bounded ring allocation is
+`hist_cap` bytes plus a config-sized hash table, and growth from the 512 to
+262,144-token unguarded run was 0.0 MB.
 
 `early_late_8gram_overlap` (fraction of the first 1024 generated bytes whose
 8-grams recur after the midpoint of the 262,144-token run) was **0.000**:
@@ -346,16 +360,17 @@ the scorecard refuses to treat the smoke fixture as the live model.
 Structural 262,144-token verification (`tests/test_long_output.py`, gate FC):
 a tiny config (`d=8, 1 layer, attn_window=4, vocab=256`) runs the real
 `wubu_generate_stream` loop to `generated=262144` with `ring_count=4<=slots=4`,
-`steps=262144`, 54,179–107,188 tok/s, 1.9–1.9 CPU s and 6.3–10.9 MB peak RSS
-(0.0 MB growth vs a 64-token run). This proves the 64-bit position, ring
-wraparound and bounded output ring on the real loop; it is a structural
-check, not a trained coherence claim.
+`steps=262144`, 94,065 tok/s, 1.916 CPU s, 0.0 MB RSS growth vs a 64-token
+run. This proves the 64-bit position, ring wraparound and bounded output ring
+on the real loop; it is a structural check, not a trained coherence claim.
 
-Flat-cost caveat: the per-quarter `seg_tok_per_s` of the 262,144-token run was
-`[654.5, 978.4, 352.0, 917.1]` (last/first = 1.40), dominated by the shared
-host's load, not by state growth; state sizes are fixed by config, and the
-512→262,144 step shows no systematic slowdown (822.5 → 617.2 tok/s under
-variable load). A clean flat-cost gate needs a quiet host.
+Flat-cost caveat: the per-quarter `seg_tok_per_s` of the 262,144-token
+unguarded run was `[1087.9, 1237.5, 1015.1, 917.4]`
+(last/first = 0.8433), dominated by the shared host's load, not by state
+growth; state sizes are fixed by config. The cross-budget ladder ratio
+(longest/shortest = 1.2135) is reported separately as
+`ladder_longest_over_shortest_tok_s` and is not an early/late measure. A clean
+flat-cost gate needs a quiet host.
 
 ## 3. Agentic usability
 

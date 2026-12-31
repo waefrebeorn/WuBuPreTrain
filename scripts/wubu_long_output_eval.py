@@ -138,6 +138,9 @@ def run_stream(
     parsed["wall_s"] = round(wall, 3)
     parsed["output_bytes"] = len(proc.stdout)
     parsed["guards"] = guards or {}
+    parsed["prompt"] = prompt
+    parsed["seed"] = seed
+    parsed["checkpoint_sha256"] = sha256_file(ckpt)
     return parsed
 
 
@@ -199,6 +202,63 @@ def train_checkpoint(binary: Path, out: Path, d_model: int, layers: int, heads: 
         )
 
 
+def build_matched_controls(long_run: dict, guard_run: dict) -> dict:
+    """Fail closed unless the unguarded and guarded runs are token-matched."""
+    if long_run["budget"] != guard_run["budget"]:
+        raise ValueError(
+            f"unmatched token budgets: unguarded={long_run['budget']} "
+            f"guarded={guard_run['budget']}"
+        )
+    if long_run["generated"] != guard_run["generated"]:
+        raise ValueError(
+            f"unmatched generated tokens: unguarded={long_run['generated']} "
+            f"guarded={guard_run['generated']}"
+        )
+    if long_run.get("prompt") != guard_run.get("prompt"):
+        raise ValueError("prompt mismatch between unguarded and guarded runs")
+    if long_run.get("seed") != guard_run.get("seed"):
+        raise ValueError("seed mismatch between unguarded and guarded runs")
+    if long_run.get("checkpoint_sha256") != guard_run.get("checkpoint_sha256"):
+        raise ValueError("checkpoint mismatch between unguarded and guarded runs")
+    return {
+        "same_checkpoint": True,
+        "same_prompt": True,
+        "same_seed": True,
+        "same_tokens": True,
+        "checkpoint_sha256": long_run.get("checkpoint_sha256"),
+        "unguarded_tokens": long_run["budget"],
+        "guarded_tokens": guard_run["budget"],
+        "unguarded_repeated_10gram_rate": long_run["repeated_10gram_rate"],
+        "guarded_repeated_10gram_rate": guard_run["repeated_10gram_rate"],
+        "unguarded_entropy_bits": long_run["unigram_entropy_bits"],
+        "guarded_entropy_bits": guard_run["unigram_entropy_bits"],
+    }
+
+
+def summarise_flat_cost(ladder_results: list[dict], long_run: dict) -> dict:
+    """Separate the cross-budget ladder ratio from the single-run late/early ratio."""
+    rates = [r["tok_per_s"] for r in ladder_results]
+    longest = rates[-1] if rates else 0.0
+    shortest = rates[0] if rates else 0.0
+    out = {
+        "tok_per_s_by_budget": {str(r["budget"]): r["tok_per_s"] for r in ladder_results},
+        "peak_rss_mb_by_budget": {str(r["budget"]): r["peak_rss_mb"] for r in ladder_results},
+        "longest_per_token_us": round(1e6 / longest, 3) if longest > 0 else None,
+        "shortest_per_token_us": round(1e6 / shortest, 3) if shortest > 0 else None,
+        "ladder_longest_over_shortest_tok_s": (
+            round(longest / shortest, 4) if shortest > 0 else None
+        ),
+        "ladder_longest_over_shortest_per_token_ratio": (
+            round(shortest / longest, 4) if longest > 0 else None
+        ),
+    }
+    seg = long_run.get("segment_tok_per_s") or []
+    if len(seg) == 4 and seg[0] > 0:
+        out["long_run_segment_tok_per_s"] = seg
+        out["long_run_last_over_first_segment"] = round(seg[3] / seg[0], 4)
+    return out
+
+
 def make_corpus(path: Path) -> Path:
     pieces = []
     for rel in ("README.md", "docs/NOW.md"):
@@ -222,7 +282,6 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--ring-slots", type=int, default=8)
     ap.add_argument("--budget-cpu-seconds", type=float, default=300.0,
                     help="CPU-seconds budget for the longest measured run")
-    ap.add_argument("--guarded-budget-cpu-seconds", type=float, default=150.0)
     ap.add_argument("--repeat-window", type=int, default=128)
     ap.add_argument("--repeat-penalty", type=float, default=1.3)
     ap.add_argument("--frequency-penalty", type=float, default=0.05)
@@ -272,13 +331,6 @@ def main(argv: list[str]) -> int:
         parsed.update(analyse_stream(workdir / f"ladder_{toks}.bin"))
         ladder_results.append(parsed)
     measured_tps = ladder_results[-1]["tok_per_s"]
-    result["flat_cost"] = {
-        "tok_per_s_by_budget": {str(r["budget"]): r["tok_per_s"] for r in ladder_results},
-        "peak_rss_mb_by_budget": {str(r["budget"]): r["peak_rss_mb"] for r in ladder_results},
-        "longest_per_token_us": round(1e6 / measured_tps, 3) if measured_tps > 0 else None,
-        "shortest_per_token_us": round(1e6 / ladder_results[0]["tok_per_s"], 3)
-        if ladder_results[0]["tok_per_s"] > 0 else None,
-    }
 
     # 2. Longest unguarded run that fits the CPU budget (never above max_tokens).
     long_tokens = int(min(args.max_tokens, max(1024, measured_tps * args.budget_cpu_seconds)))
@@ -291,8 +343,7 @@ def main(argv: list[str]) -> int:
     long_run.update(analyse_stream(long_path))
     result["runs"].append(long_run)
 
-    # 3. Matched guarded run (same checkpoint, prompt, seed, temp, budget).
-    guard_tokens = int(min(long_tokens, max(512, measured_tps * args.guarded_budget_cpu_seconds)))
+    # 3. Token-matched guarded run (same checkpoint, prompt, seed, temp, tokens).
     guarded = {
         "--repeat-window": args.repeat_window,
         "--repeat-penalty": args.repeat_penalty,
@@ -302,38 +353,15 @@ def main(argv: list[str]) -> int:
         "--drift-interval": args.drift_interval,
     }
     guard_path = workdir / "long_guarded.bin"
-    guard_run = run_stream(binary, ckpt, args.prompt, guard_tokens, args.seed, args.temp,
+    guard_run = run_stream(binary, ckpt, args.prompt, long_tokens, args.seed, args.temp,
                            args.top_p, args.ring_slots, guard_path, guards=guarded,
-                           timeout=max(600.0, args.guarded_budget_cpu_seconds * 8.0))
+                           timeout=max(600.0, args.budget_cpu_seconds * 8.0))
     guard_run["label"] = "guarded"
-    guard_run["budget"] = guard_tokens
+    guard_run["budget"] = long_tokens
     guard_run.update(analyse_stream(guard_path))
     result["runs"].append(guard_run)
-    result["controls"] = {
-        "same_checkpoint": True,
-        "same_prompt": True,
-        "same_seed": True,
-        "unguarded_tokens": long_run["budget"],
-        "guarded_tokens": guard_run["budget"],
-        "unguarded_repeated_10gram_rate": long_run["repeated_10gram_rate"],
-        "guarded_repeated_10gram_rate": guard_run["repeated_10gram_rate"],
-        "unguarded_entropy_bits": long_run["unigram_entropy_bits"],
-        "guarded_entropy_bits": guard_run["unigram_entropy_bits"],
-    }
-
-    # Flat-cost check: late vs early per-token speed across the budget ladder
-    # and inside the longest single run (quarter segments).
-    rates = [r["tok_per_s"] for r in ladder_results]
-    result["flat_cost"]["late_over_early_tok_s"] = (
-        round(rates[-1] / rates[0], 4) if rates[0] > 0 else None
-    )
-    result["flat_cost"]["late_over_early_per_token_ratio"] = (
-        round(rates[0] / rates[-1], 4) if rates[-1] > 0 else None
-    )
-    seg = long_run.get("segment_tok_per_s") or []
-    if len(seg) == 4 and seg[0] > 0:
-        result["flat_cost"]["long_run_segment_tok_per_s"] = seg
-        result["flat_cost"]["long_run_last_over_first_segment"] = round(seg[3] / seg[0], 4)
+    result["controls"] = build_matched_controls(long_run, guard_run)
+    result["flat_cost"] = summarise_flat_cost(ladder_results, long_run)
     result["memory"] = {
         "short_peak_rss_mb": ladder_results[0]["peak_rss_mb"],
         "long_peak_rss_mb": long_run["peak_rss_mb"],
