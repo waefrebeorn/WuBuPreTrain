@@ -2064,18 +2064,77 @@ __global__ void wubu_t_attn_row_bwd_kernel(
         float ytmp[WUBU_TRAIN_ATTN_MAX_DH];
         float mP[WUBU_TRAIN_ATTN_MAX_DH];
         for (size_t j = 0; j < DH; j++)
-            ytmp[j] = (double)y[t * D + h * DH + j];
-        wubu_kmath_expmap0_f64(c, ytmp, mP, DH);
+            ytmp[j] = y[gt * D + h * DH + j];
+        wubu_kmath_expmap0_f32(c, ytmp, mP, DH);
 
-        double dmP[WUBU_TRAIN_ATTN_MAX_DH];
-        double dc_log = 0.0;
-        wubu_kmath_logmap0_bwd_f64(c, mP, dyt, dmP, &dc_log, DH);
-        dch[h] += dc_log;
+        float dmP[WUBU_TRAIN_ATTN_MAX_DH];
+        float dc_log = 0.0f;
+        wubu_kmath_logmap0_bwd_f32(c, mP, dyt, dmP, &dc_log, DH);
+        dch_acc += (double)dc_log;
 
-        double dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
-        for (int i = 0; i < nslots; i++) dp[i] = 0.0;
-        wubu_kmath_attn_midpoint_bwd(c, vp, pw, nslots, dmP, dvp, dp,
-                                     &dch[h], DH, meps);
+        /* Midpoint backward (same math as wubu_kmath_attn_midpoint_bwd_f32)
+         * writing the per-slot dv sums into shared memory. */
+        float mK[WUBU_TRAIN_ATTN_MAX_DH], gK[WUBU_TRAIN_ATTN_MAX_DH];
+        for (size_t j = 0; j < DH; j++) mK[j] = 0.0f;
+        float S = 0.0f;
+        for (int i = 0; i < nslots; i++) {
+            const float *p = vp[i];
+            float r2 = wubu_kmath_norm2_f32(p, DH);
+            float a = 1.0f - c * r2;
+            if (a < meps) a = meps;
+            float gamma = 2.0f / a - 1.0f;
+            float wi = pw[i];
+            S += wi * gamma;
+            float scale = 2.0f * wi / a;
+            for (size_t j = 0; j < DH; j++) mK[j] += scale * p[j];
+        }
+        if (fabsf(S) < 1e-12f) S = 1e-12f;
+        float invS = 1.0f / S;
+        for (size_t j = 0; j < DH; j++) mK[j] *= invS;
+        float k2 = wubu_kmath_norm2_f32(mK, DH);
+        float inside = 1.0f - c * k2;
+        if (inside < 1e-12f) inside = 1e-12f;
+        float rad = sqrtf(inside);
+        float qm = 1.0f + rad;
+        float gdotM = wubu_kmath_dot_f32(dmP, mK, DH);
+        float A = 1.0f / qm;
+        float B = c / (qm * qm * (rad > 1e-12f ? rad : 1e-12f));
+        for (size_t j = 0; j < DH; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
+        dch_acc += (double)(gdotM * k2 / (2.0f * rad * qm * qm));
+
+        float hdotM = wubu_kmath_dot_f32(gK, mK, DH);
+        float dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
+        for (int i = 0; i < nslots; i++) {
+            const float *p = vp[i];
+            float r2 = wubu_kmath_norm2_f32(p, DH);
+            float a = 1.0f - c * r2;
+            if (a < meps) a = meps;
+            float gamma = 2.0f / a - 1.0f;
+            float wi = pw[i];
+            float hdotv = wubu_kmath_dot_f32(gK, p, DH);
+            float diff = hdotv - hdotM;
+            float tcoef = 0.0f;
+            for (size_t j = 0; j < DH; j++)
+                tcoef += gK[j] * ((2.0f / a) * p[j] - gamma * mK[j]);
+            dp[i] = tcoef * invS;
+            float vcoef = 4.0f * c * wi / (a * a);
+            float acc_coef = 2.0f * wi / a;
+            dch_acc += (double)(invS * (2.0f * wi * r2 / (a * a)) * diff);
+            if (sslot[i] >= 0) {
+                for (size_t j = 0; j < DH; j++) {
+                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+                    if (use_smem)
+                        atomicAdd(&s_dv[(size_t)sslot[i] * DH + j], val);
+                    else
+                        atomicAdd(&dv[(row0 + (size_t)sslot[i]) * D + h * DH + j], val);
+                }
+            } else {
+                for (size_t j = 0; j < DH; j++) {
+                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+                    dvN[(row0 + t - W) * D + h * DH + j] += val;
+                }
+            }
+        }
 
         float sum_pdp = 0.0f;
         for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
@@ -3439,7 +3498,6 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
 
         if (tr->attn_on) {
             const size_t W = tr->attn_W;
-            const double ac = tr->curve_attn[l];
             const double alpha = (double)tr->alpha_host[l];
             WuBuAttnLayerDev ap;
             wubu_attn_layer_ptrs(tr, l, &ap);
