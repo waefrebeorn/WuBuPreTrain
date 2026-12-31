@@ -105,23 +105,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.9436; fineweb 2.2621
+- updating to 9d4a276; val BPC 1.9475; fineweb 2.2777
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Nested K-ball Poincare SSM with gated radii
-- Mixture-of-curvature experts with token routing (editing src/wubu_gpu_kernels.cu)
-- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold
+- Mixture-of-curvature experts with token routing
 - Keep the live checkpoint loadable on every main commit (editing src/wubu_model.c)
+- Fix review findings: HF Parquet data atlas: search, organize, and route training data by goal
 
 ## Recent results
-- swarm_l190_math_deep_tests: GOAL G1 | OUTCOME neutral | METRIC math_test_files_inventoried 0 -> 191 (worker-reported)
 - swarm_l189_math_deep_core: GOAL G1 | OUTCOME neutral | METRIC core_math_cards 0 -> 14 (worker-reported)
 - swarm_l191_cuda_grad_parity: GOAL G3 | OUTCOME infra | METRIC live-checkpoint step0 gnorm_rel 1.25e-2 -> unmeasured (fix landed; blocked: no nvcc/GPU on this host) (worker-reported)
 - swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
-- swarm_l202_ingest_any: GOAL G6 | OUTCOME win | METRIC multimodal_parquet_media_modalities_streamed 0 -> 3 (worker-reported)
 - swarm_l192_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC mean_paired_bpc_delta 0.0000 -> -0.0003 (worker-reported)
 - swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
-- swarm_l203_port_72a5557f: GOAL G5 | OUTCOME infra | METRIC wubu-fast build_failures 1 -> 0 (worker-reported)
 - swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
 - swarm_l200_data_atlas: GOAL G1 | OUTCOME infra | METRIC atlas_media_streaming_datasets 0 -> 3 (worker-reported)
+- swarm_l201_speech_duplex_slerm: GOAL G6 | OUTCOME neutral | METRIC ravdess_emotion_accuracy 0.1250 -> 0.2485 (worker-reported)
+- swarm_l202_ingest_any: GOAL G6 | OUTCOME win | METRIC multimodal_parquet_media_modalities_streamed 0 -> 3 (worker-reported)
+- swarm_l203_port_72a5557f: GOAL G5 | OUTCOME infra | METRIC wubu-fast build_failures 1 -> 0 (worker-reported)
