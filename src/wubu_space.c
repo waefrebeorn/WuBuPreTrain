@@ -585,6 +585,9 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
             yhat_dot_dy += dy[i] * (y[i] / (yn > 0.0 ? yn : 1.0));
         for (size_t i = 0u; i < d; i++)
             dym[i] = s * (dy[i] - yhat_dot_dy * (y[i] / (yn > 0.0 ? yn : 1.0)));
+        /* The guarded point is y = sqrt(max_bn2 / c_to) * y_raw / ||y_raw||,
+         * which still depends on c_to through the clamped radius. */
+        if (dc_to) *dc_to += -(yhat_dot_dy * sqrt(max_bn2 / c_to)) / (2.0 * c_to);
     } else {
         memcpy(dym, dy, d * sizeof(double));
     }
