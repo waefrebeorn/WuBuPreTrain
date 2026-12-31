@@ -239,6 +239,8 @@ typedef struct {
     uint32_t       ssm_mask;
     bool           has_ssm_curvature;
     double         ssm_curvature;
+    bool           has_nested_balls;
+    uint32_t       nested_balls;
     bool           has_muon_curv;
     double         muon_curv;
     bool           has_mp2s;
@@ -281,6 +283,14 @@ typedef struct {
     double         llb_stem_r0;
     bool           has_layer_transport;
     bool           layer_transport;
+    bool           has_shell_scale;
+    double         shell_scale;
+    bool           has_shell_spread_lambda;
+    double         shell_spread_lambda;
+    bool           has_shell_schedule_warmup;
+    int            shell_schedule_warmup;
+    bool           has_shell_schedule_decay;
+    double         shell_schedule_decay;
     bool           has_huginn;
     bool           huginn;
     bool           has_huginn_gamma_m;
@@ -355,6 +365,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_rope_scale)       cfg->ctx_scale      = (float)o->rope_scale;
     if (o->has_ssm_mask)         cfg->ssm_mask       = o->ssm_mask;
     if (o->has_ssm_curvature)    cfg->ssm_curvature  = (float)o->ssm_curvature;
+    if (o->has_nested_balls)     cfg->nested_balls   = o->nested_balls;
     if (o->has_muon_curv)        cfg->muon_curv      = (float)o->muon_curv;
     if (o->has_mp2s)             cfg->mp2s           = o->mp2s ? 1u : 0u;
     if (o->has_mp2s_crms)        cfg->mp2s_crms      = (float)o->mp2s_crms;
@@ -376,6 +387,10 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_llb_q_max)        cfg->llb_q_max      = (float)o->llb_q_max;
     if (o->has_llb_stem_r0)      cfg->llb_stem_r0    = (float)o->llb_stem_r0;
     if (o->has_layer_transport)  cfg->layer_transport = o->layer_transport ? 1u : 0u;
+    if (o->has_shell_scale)      cfg->shell_scale = (float)o->shell_scale;
+    if (o->has_shell_spread_lambda) cfg->shell_spread_lambda = (float)o->shell_spread_lambda;
+    if (o->has_shell_schedule_warmup) cfg->shell_schedule_warmup = (uint32_t)o->shell_schedule_warmup;
+    if (o->has_shell_schedule_decay) cfg->shell_schedule_decay = (float)o->shell_schedule_decay;
     if (o->has_huginn)           cfg->huginn         = o->huginn ? 1u : 0u;
     if (o->has_huginn_gamma_m)   cfg->huginn_gamma_m = (float)o->huginn_gamma_m;
     if (o->has_huginn_gamma_a)   cfg->huginn_gamma_a = (float)o->huginn_gamma_a;
@@ -3032,6 +3047,7 @@ static void print_usage(const char *prog)
            "             [--steps N] [--lr-horizon N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F] [--curv-init-frac F]\n"
+           "             [--shell-scale PHI|F] [--shell-spread-lambda F] [--shell-schedule-warmup N] [--shell-schedule-decay F]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
 "             [--patch-mode fixed|entropy] [--patch-max-bytes N] [--patch-ctx-scale F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
@@ -3079,6 +3095,7 @@ static void print_usage(const char *prog)
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--curriculum]\n"
+           "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
            "             [--nemo-no-holo] [--nemo-adam-baseline] [--nemo-manifest <run.json>]\n"
@@ -5256,6 +5273,14 @@ int main(int argc, char **argv)
     double c_min_base         = 0.05;
     bool   has_c_min_ratio    = false;
     double c_min_ratio        = 1.6180339887498948482;
+    bool   has_shell_scale    = false;
+    double shell_scale        = 1.0;
+    bool   has_shell_spread_lambda = false;
+    double shell_spread_lambda = 0.0;
+    bool   has_shell_schedule_warmup = false;
+    int    shell_schedule_warmup = 0;
+    bool   has_shell_schedule_decay = false;
+    double shell_schedule_decay = 0.0;
     bool   has_curv_init_frac = false;
     double curv_init_frac     = 0.0;
     bool   has_mtp_steps      = false;
@@ -5341,6 +5366,10 @@ int main(int argc, char **argv)
     bool   normuon            = false;
     bool   riem_adam          = false;
     bool   riem_embed_adam    = false;
+    bool   geo_audit          = false;
+    uint32_t geo_audit_every  = 0u;
+    bool   has_geo_audit_tol  = false;
+    double geo_audit_tol      = 0.0;
     bool   muon_gram_ns       = false;
     uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
     uint32_t w4_curv_router = 0u;
@@ -6028,6 +6057,28 @@ int main(int argc, char **argv)
             c_min_ratio = atof(argv[++i]);
             has_c_min_ratio = true;
         }
+        else if (strcmp(argv[i], "--shell-scale") == 0 && i + 1 < argc) {
+            const char *sv = argv[++i];
+            shell_scale = (strcmp(sv, "PHI") == 0 || strcmp(sv, "phi") == 0)
+                        ? 1.6180339887498948482 : atof(sv);
+            if (shell_scale <= 0.0) shell_scale = 1.0;
+            has_shell_scale = true;
+        }
+        else if (strcmp(argv[i], "--shell-spread-lambda") == 0 && i + 1 < argc) {
+            shell_spread_lambda = atof(argv[++i]);
+            if (shell_spread_lambda < 0.0) shell_spread_lambda = 0.0;
+            has_shell_spread_lambda = true;
+        }
+        else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
+            shell_schedule_warmup = atoi(argv[++i]);
+            if (shell_schedule_warmup < 0) shell_schedule_warmup = 0;
+            has_shell_schedule_warmup = true;
+        }
+        else if (strcmp(argv[i], "--shell-schedule-decay") == 0 && i + 1 < argc) {
+            shell_schedule_decay = atof(argv[++i]);
+            if (shell_schedule_decay < 0.0) shell_schedule_decay = 0.0;
+            has_shell_schedule_decay = true;
+        }
         else if (strcmp(argv[i], "--curv-init-frac") == 0 && i + 1 < argc) {
             curv_init_frac = atof(argv[++i]);
             has_curv_init_frac = true;
@@ -6400,6 +6451,28 @@ int main(int argc, char **argv)
             pretrain_ov.layer_transport = true;
             pretrain_ov.has_layer_transport = true;
         }
+        else if (strcmp(argv[i], "--shell-scale") == 0 && i + 1 < argc) {
+            const char *sv = argv[++i];
+            pretrain_ov.shell_scale = (strcmp(sv, "PHI") == 0 || strcmp(sv, "phi") == 0)
+                                    ? 1.6180339887498948482 : atof(sv);
+            if (pretrain_ov.shell_scale <= 0.0) pretrain_ov.shell_scale = 1.0;
+            pretrain_ov.has_shell_scale = true;
+        }
+        else if (strcmp(argv[i], "--shell-spread-lambda") == 0 && i + 1 < argc) {
+            pretrain_ov.shell_spread_lambda = atof(argv[++i]);
+            if (pretrain_ov.shell_spread_lambda < 0.0) pretrain_ov.shell_spread_lambda = 0.0;
+            pretrain_ov.has_shell_spread_lambda = true;
+        }
+        else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
+            pretrain_ov.shell_schedule_warmup = atoi(argv[++i]);
+            if (pretrain_ov.shell_schedule_warmup < 0) pretrain_ov.shell_schedule_warmup = 0;
+            pretrain_ov.has_shell_schedule_warmup = true;
+        }
+        else if (strcmp(argv[i], "--shell-schedule-decay") == 0 && i + 1 < argc) {
+            pretrain_ov.shell_schedule_decay = atof(argv[++i]);
+            if (pretrain_ov.shell_schedule_decay < 0.0) pretrain_ov.shell_schedule_decay = 0.0;
+            pretrain_ov.has_shell_schedule_decay = true;
+        }
         else if (strcmp(argv[i], "--llb-dt") == 0 && i + 1 < argc) {
             pretrain_ov.llb_dt = atof(argv[++i]);
             if (pretrain_ov.llb_dt <= 0.0) pretrain_ov.llb_dt = 1.0;
@@ -6492,6 +6565,11 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--ssm-curvature") == 0 && i + 1 < argc) {
             pretrain_ov.ssm_curvature = atof(argv[++i]);
             pretrain_ov.has_ssm_curvature = true;
+        }
+        else if (strcmp(argv[i], "--nested-balls") == 0 && i + 1 < argc) {
+            pretrain_ov.nested_balls = (uint32_t)strtoul(argv[++i], NULL, 10);
+            pretrain_ov.has_nested_balls = true;
+            if (pretrain_ov.nested_balls == 0u) pretrain_ov.nested_balls = 1u;
         }
         else if (strcmp(argv[i], "--muon-lr") == 0 && i + 1 < argc) {
             pretrain_ov.muon_lr = atof(argv[++i]);
@@ -6724,6 +6802,20 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
         else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
+        else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
+        else if (strcmp(argv[i], "--geo-audit-every") == 0 && i + 1 < argc) {
+            long ge = atol(argv[++i]);
+            if (ge <= 0) { fprintf(stderr, "ERROR: --geo-audit-every must be > 0\n"); return 2; }
+            geo_audit_every = (uint32_t)ge;
+        }
+        else if (strcmp(argv[i], "--geo-audit-tol") == 0 && i + 1 < argc) {
+            geo_audit_tol = atof(argv[++i]);
+            if (!(geo_audit_tol > 0.0) || !isfinite(geo_audit_tol)) {
+                fprintf(stderr, "ERROR: --geo-audit-tol must be finite and > 0\n");
+                return 2;
+            }
+            has_geo_audit_tol = true;
+        }
         else if (strcmp(argv[i], "--muon-gram-ns") == 0)            muon_gram_ns = true;
         else if (strcmp(argv[i], "--mobius-proj") == 0)             w4_mobius_proj = 1u;
         else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
@@ -7675,6 +7767,10 @@ int main(int argc, char **argv)
         WuBuConfig gpu_cfg = wubu_preset(scale);
         if (has_c_min_base && c_min_base > 0.0) gpu_cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio && c_min_ratio > 0.0) gpu_cfg.c_min_ratio = (float)c_min_ratio;
+        if (has_shell_scale) gpu_cfg.shell_scale = (float)shell_scale;
+        if (has_shell_spread_lambda) gpu_cfg.shell_spread_lambda = (float)shell_spread_lambda;
+        if (has_shell_schedule_warmup) gpu_cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
+        if (has_shell_schedule_decay) gpu_cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
         if (euclid_mode) gpu_cfg.euclidean_mode = 1u;
         apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
@@ -7942,6 +8038,10 @@ int main(int argc, char **argv)
             if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+            if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
+            if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
+            if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
+            if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
             if (has_logit_softcap) m.cfg.logit_softcap = (float)logit_softcap;
             if (has_yarn_scale) m.cfg.rope_yarn_scale = (float)rope_yarn_scale;
@@ -7955,7 +8055,8 @@ int main(int argc, char **argv)
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
                 has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u ||
-                w4_product_head_split || any_wave3_override(&w3)) {
+                w4_product_head_split || any_wave3_override(&w3) ||
+                lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_depth) {
@@ -8004,6 +8105,9 @@ int main(int argc, char **argv)
                 }
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
+                if (lorentz_readout_flag) ov.lorentz_readout = 1u;
+                if (has_lorentz_curv)     ov.lorentz_curv     = lorentz_curv;
+                if (has_lorentz_mix_init) ov.lorentz_mix_init = lorentz_mix_init;
                 if (w4_product_head_split) ov.product_head_split = w4_product_head_split;
                 apply_wave3_overrides(&ov, &w3);
                 wubu_free(&m);
@@ -8063,6 +8167,10 @@ int main(int argc, char **argv)
             if (has_tangent_beta) cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) cfg.c_min_ratio = (float)c_min_ratio;
+            if (has_shell_scale) cfg.shell_scale = (float)shell_scale;
+            if (has_shell_spread_lambda) cfg.shell_spread_lambda = (float)shell_spread_lambda;
+            if (has_shell_schedule_warmup) cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
+            if (has_shell_schedule_decay) cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) cfg.curv_init_frac = (float)curv_init_frac;
             if (has_mtp_steps) cfg.mtp_steps = (uint32_t)mtp_steps;
             if (has_mtp_depth) {
@@ -8093,6 +8201,9 @@ int main(int argc, char **argv)
             if (has_lorentz_mix_init)    cfg.lorentz_mix_init   = lorentz_mix_init;
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
+            if (geo_audit)               cfg.geo_audit            = 1u;
+            if (geo_audit_every > 0u)    cfg.geo_audit_every      = geo_audit_every;
+            if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
             if (w4_curv_router)          cfg.curv_router          = w4_curv_router;
             if (has_w4_curv_bal)         cfg.curv_router_bal      = w4_curv_router_bal;
@@ -9599,6 +9710,10 @@ int main(int argc, char **argv)
         if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+        if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
+        if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
+        if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
+        if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
@@ -9664,6 +9779,13 @@ int main(int argc, char **argv)
                     overall_ppl = ev.ppl;
                     printf("  OVERALL val (%zu tok): loss=%.4f  BPC=%.4f  PPL=%.2f  max_bn2=%.5f\n",
                            ev.tokens_evaluated, ev.loss, ev.bpc, ev.ppl, ev.max_ball_norm2);
+                    {
+                        WuBuLensSnapshot lsnap;
+                        size_t plen = (vlen > 2048u) ? 2048u : vlen;
+                        if (plen > 0u &&
+                            wubu_lens_capture(&m, vbuf, plen, NULL, 0.0, &lsnap) == 0)
+                            printf("  EFF_RANK val: %.4f\n", lsnap.effective_rank);
+                    }
                 }
                 if (sweep_loops) {
                     printf("  Loop-depth sweep (K=1..%u):\n", WUBU_MODEL_MAX_LOOPS);
@@ -9802,6 +9924,10 @@ int main(int argc, char **argv)
         if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+        if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
+        if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
+        if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
+        if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;

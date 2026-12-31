@@ -18,6 +18,8 @@ CLI. Statuses use the same definitions as the parent map:
   live trainer or inference path.
 - **MISSING**: no equivalent implementation or live operation exists in this tree.
 
+Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 6, PARTIAL 15, PRESENT-UNWIRED 50, MISSING 1, contract proof 2, n/a 1.
+
 Quantum material is treated as plain real/complex linear algebra. No construct in `src/quantum` carries
 a measured language-model prior; the entries below are queued because they reduce to cheap fixed
 transforms or structural matrices, not because of "quantum" branding.
@@ -50,7 +52,7 @@ transforms or structural matrices, not because of "quantum" branding.
 | Construct (function or equation) | Source file:line | WuBuPreTrain file:line | Status | Expected effect |
 |---|---|---|---|---|
 | Radix-2 Cooley-Tukey FFT (`O(N log N)`) | `WuBuMath/src/audio/wubu_stft.c:20-49` | `src/wubu_omni.c:2373` (`wubu_zephyr_fft`) | **PARTIAL** | Live only in the Omni bridge; the G1 byte trainer never consumes audio. G6 front-end. |
-| Periodic Hann window (COLA at hop `N/4`) | `WuBuMath/src/audio/wubu_stft.c:51-63` | `src/wubu_omni.c:2429` | **PARTIAL** | Reconstruction-safe framing for audio-as-image. |
+| Periodic Hann window (COLA at hop `N/4`) | `WuBuMath/src/audio/wubu_stft.c:51-63` | `src/wubu_omni.c:2503` (`zephyr_hann`) | **PARTIAL** | Reconstruction-safe framing for audio-as-image. |
 | Forward STFT (frames x bins complex) | `WuBuMath/src/audio/wubu_stft.c:78-102` | `src/wubu_omni.c:3012` | **PARTIAL** | G6 audio tokenization. |
 | Inverse STFT (weighted overlap-add, `wsum` divide) | `WuBuMath/src/audio/wubu_stft.c:106-136` | `src/wubu_omni.c:3326` | **PARTIAL** | G6 audio generation. |
 | 5-band perceptual split (300/4k/10k/16k Hz) | `WuBuMath/src/audio/wubu_bands.c:14-31` | none | **PRESENT-UNWIRED** | Per-domain audio token weighting; loudness-independent bands. |
@@ -58,7 +60,7 @@ transforms or structural matrices, not because of "quantum" branding.
 | Band-energy normalization (max -> 1) | `WuBuMath/src/audio/wubu_bands.c:50-54` | none | **PRESENT-UNWIRED** | Separates band texture from loudness for G6. |
 | STFT -> RGB (log magnitude R, phase G) | `WuBuMath/src/audio/wubu_aud2img.c:17-56` | `src/wubu_omni.c:3133` (`wubu_zephyr_encode_rgb`) | **PARTIAL** | Audio-as-RGB tile; live layout differs (see `include/wubu_omni.h:259-334`). |
 | RGB -> waveform (inverse DFT, overlap-add) | `WuBuMath/src/audio/wubu_aud2img.c:59-82` | `src/wubu_omni.c:3383` | **PARTIAL** | G6 audio decode. |
-| Waveform correlation / SNR gate | `WuBuMath/src/audio/wubu_aud2img.c:85-108` | `src/wubu_omni.c` (`wubu_zephyr_snr_db`) | **PARTIAL** | Audio round-trip gate. |
+| Waveform correlation / SNR gate | `WuBuMath/src/audio/wubu_aud2img.c:85-108` | `src/wubu_omni.c:3425` (`wubu_zephyr_snr_db`) | **PARTIAL** | Audio round-trip gate. |
 | Kodak layout (log1p mag R, exact phase G, `mag/(1+mag)` B, sqrt compression, `mag_scale`) | `WuBuMath/src/audio/wubu_kodak.c:33-65` | none | **PRESENT-UNWIRED** | Phase-exact audio tile; higher fidelity than the Omni default layout. |
 | Kodak unpack (inverse log1p, phase) | `WuBuMath/src/audio/wubu_kodak.c:68-83` | none | **PRESENT-UNWIRED** | G6 audio decode. |
 | Hz -> Bark (Zwicker) | `WuBuMath/src/audio/wubu_psychoacoustic.c:22-24` | none | **PRESENT-UNWIRED** | Perceptual frequency axis. |
@@ -99,14 +101,14 @@ transforms or structural matrices, not because of "quantum" branding.
 | `nest_transition`: rotate, then bounded `tanh(W v + b)` | `wubu-nesting-gift/c11/src/wubu_nest.c:54-75` | `src/wubu_nest_merge.c:91-115` (Givens rotation only, no rescale/affine) | **PARTIAL** | Cross-shell map; G2. |
 | `nest_relative` (value minus boundary) | `wubu-nesting-gift/c11/src/wubu_nest.c:77-81` | none | **PRESENT-UNWIRED** | Boundary-relative coordinates. |
 | `nest_descriptor_flow`: rotate descriptor, map, append `sigma` | `wubu-nesting-gift/c11/src/wubu_nest.c:83-104` | none | **PRESENT-UNWIRED** | Spread-context descriptor conditioning. |
-| `K` nested Poincare balls (one per radius `R_k`) with per-head recurrence and softmax gating | `wubu-nesting-gift/c11/src/wubu_nested_ssm.c:46-380` | `include/wubu_ball_ssm.h:105-145` (one ball, annealed curvature) | **PARTIAL** | Capacity scaling: `K` curvatures at matched width. |
-| Nested SSM analytic backward (exp/log map, Mobius scalar mul) | `wubu-nesting-gift/c11/src/wubu_nested_ssm_backward.c:216-1754` | `src/wubu_space.c` (single-ball backward) | **PARTIAL** | Required for training `K > 1`. |
-| Poincare GQA: `score = -d_R(q,k)/tau`, tangent-space mix, `exp(sum w log v)` | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:196-366` | `src/wubu_model.c:6361` (ball attention) | **PARTIAL** | Curvature-aware attention; G1/G6. |
-| Poincare GQA analytic backward (Mobius add gradient, exp/log backward) | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:26-620` | `src/wubu_model.c` (ball attention backward) | **PARTIAL** | Training path for intrinsic attention. |
-| Append-only hyperbolic KV cache | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:923-967` | `src/wubu_model.c` (`wubu_ball_attn_cache`) | **PARTIAL** | Long-context ball attention memory. |
+| `K` nested Poincare balls (one per radius `R_k`) with per-head recurrence and softmax gating | `wubu-nesting-gift/c11/src/wubu_nested_ssm.c:46-380` | `include/wubu_ball_ssm.h:105-145` (one live ball, annealed curvature, called at `src/wubu_model.c:6802`; `K>1` nested balls and gating unwired) | **PARTIAL** | Capacity scaling: `K` curvatures at matched width. |
+| Nested SSM analytic backward (exp/log map, Mobius scalar mul) | `wubu-nesting-gift/c11/src/wubu_nested_ssm_backward.c:216-1754` | `src/wubu_ball_ssm.c:1707` (`wubu_ball_ssm_backward`; primitives at `src/wubu_space.c:928` (`wubu_mobius_add_bwd`)) | **PARTIAL** | Required for training `K > 1`. |
+| Poincare GQA: `score = -d_R(q,k)/tau`, tangent-space mix, `exp(sum w log v)` | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:196-366` | `src/wubu_ball_attn.c:1681` (`wubu_ball_attn_forward`; live call at `src/wubu_model.c:6766`) | **PARTIAL** | Curvature-aware attention; G1/G6. |
+| Poincare GQA analytic backward (Mobius add gradient, exp/log backward) | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:26-620` | `src/wubu_ball_attn.c:1790` (`wubu_ball_attn_backward`) | **PARTIAL** | Training path for intrinsic attention. |
+| Append-only hyperbolic KV cache | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:923-967` | `src/wubu_ball_attn.c:2971` (`wubu_ball_attn_step`; serialize at `src/wubu_ball_attn.c:3947`) | **PARTIAL** | Long-context ball attention memory. |
 | Normalized Walsh-Hadamard `H v` and weight-fused `H_P` (`wubu_rotate_fuse_right`, `wubu_rotate_input`) | `wubu-nesting-gift/c11/src/wubu_rotate.c:10-62` | none (`flex_hadamard_fma` at `src/wubu_flex_train.c:709` is an elementwise product, not a Walsh-Hadamard transform) | **PRESENT-UNWIRED** | O(n log n) outlier suppression before quantization; folds into adjacent weights; kernel speed + low-precision stability. |
 | Rescaled isometry `sqrt(c2) d_c2(R T x, R T y) = sqrt(c1) d_c1(x, y)` and conformal-factor invariance | `wubu-nesting-gift/lean/WuBuNestingGift.lean:202-241` | none | contract proof | Guarantees shell transport preserves geometry; test contract for wiring. |
-| n-D Mobius ball closure and group identities | `wubu-nesting-gift/lean/BallClosureND.lean:69-119` | `src/wubu_model.c` (fused Mobius add) | contract proof | Proves ball safety for any dimension. |
+| n-D Mobius ball closure and group identities | `wubu-nesting-gift/lean/BallClosureND.lean:69-119` | `src/wubu_model.c:1900` (`fast_mobius_add`; live call at `src/wubu_model.c:6581`) | contract proof | Proves ball safety for any dimension. |
 | Golden nesting chain `c_i = phi^(i-2)`, `s_i = phi^(-(i-2)/2)`, `c_i s_i^2 = 1` | `wubu-nesting-gift/lean/WuBuNestingGift.lean:40-86` | none | **PRESENT-UNWIRED** | Default curvature schedule when wiring `K` shells. |
 
 ## F. Register stacking and packed-lane arithmetic
@@ -119,9 +121,9 @@ transforms or structural matrices, not because of "quantum" branding.
 | f16 <-> f64 / f128 ladder | `wubu-register-stacking/src/wubu_f16_bits.h:146-200` | none | **PRESENT-UNWIRED** | Wide accumulation without softfloat. |
 | Explicit byte-order f16 helpers | `wubu-register-stacking/src/wubu_f16_bits.h:58-62` | none | **PRESENT-UNWIRED** | Portability for on-disk checkpoint scales. |
 | 4-lane f16 in `uint64_t` (`pack4`, `dot_f16`) | `wubu-register-stacking/README.md:360-385` | `src/wubu_register.c:282-350` | **WIRED** | Halves memory traffic in decode. |
-| 8-lane int8 / asymmetric uint8 packing | `wubu-register-stacking/README.md:360-385` | `src/wubu_register.c:353+` | **WIRED** | 4x lanes/word; SIMD decode. |
-| F16C 8-lane widen/pack array helper | `wubu-register-stacking/README.md:360-400` | `src/wubu_register.c:255` (scalar `_cvtsh_ss` only) | **PARTIAL** | 8-wide conversion speed. |
-| 16-cell slot census and stacking byte cost | `wubu-register-stacking/tools/register_stack_census.c` | `src/wubu_register.c:1442` (defined, no caller in `src/`) | **PARTIAL** | Exact memory budget per stack. |
+| 8-lane int8 / asymmetric uint8 packing | `wubu-register-stacking/README.md:360-385` | `src/wubu_register.c:353-414` (`wubu_reg_pack8_i8`) | **WIRED** | 4x lanes/word; SIMD decode. |
+| F16C 8-lane widen/pack array helper | `wubu-register-stacking/README.md:360-400` | `src/wubu_register.c:255-258` (scalar `_cvtsh_ss` only) | **PARTIAL** | 8-wide conversion speed. |
+| 16-cell slot census and stacking byte cost | `wubu-register-stacking/tools/register_stack_census.c` | `src/wubu_register.c:1442` (defined, no caller in `src/`) | **PRESENT-UNWIRED** | Exact memory budget per stack. |
 | Tiled register-aware f16 GEMM | `wubu-register-stacking/README.md:206-227` | `src/wubu_tiling.c:1812-1822` | **WIRED** | Packed dot tiles; speed. |
 | Q4_0 / ternary / int8 SIMD matvec | `wubu-register-stacking/README.md:132-165` | `include/wubu_register.h:81-106` | **WIRED** | Packed low-bit kernels. |
 | Packed group must divide row length (exact tail path) | `wubu-register-stacking/MEASURED_IN_ENGINE.md` | none | **MISSING** | A 256-wide group on a 1152-wide row left 144 values truncating (374x measured error); correctness gate needed. |
@@ -129,9 +131,9 @@ transforms or structural matrices, not because of "quantum" branding.
 
 ## G. What actually serves G6 and kernel speed (ranked, pre-measurement)
 
-1. **Nested multi-ball SSM (`K` radii, gated) + its backward** — existing owner code, no live caller,
-   and the only construct here that changes *capacity* rather than a transform. Highest expected
-   gain/AC for G1/G6.
+1. **Nested multi-ball SSM (`K` radii, gated) + its backward** — the `K>1` nesting-gift code has no
+   live caller (only the single live ball path exists), and it is the only construct here that changes
+   *capacity* rather than a transform. Highest expected gain/AC for G1/G6.
 2. **Walsh-Hadamard outlier rotation** — existing owner code (`wubu_rotate.c`), O(n log n), folds into
    adjacent weight matrices, and directly targets kernel speed and quantized stability.
 3. **F16 register pack + branchless conversion + group-fit contract** — mostly present; the missing
@@ -166,10 +168,6 @@ Cited only where a specific source trick maps to a row above; no claim relies on
   multi-ball recurrence (section E).
 
 ## Non-claims
-
-No BPC, speed or capacity delta is claimed here. Every claim in the ranking is an engineering prior and
-is queued as a measurement card in [`research/math_cards_signal.json`](../../research/math_cards_signal.json);
-none is adopted until its stated matched-token GPU A/B clears the stated threshold.
 
 No BPC, speed or capacity delta is claimed here. Every claim in the ranking is an engineering prior and
 is queued as a measurement card in [`research/math_cards_signal.json`](../../research/math_cards_signal.json);

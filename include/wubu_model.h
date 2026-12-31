@@ -154,6 +154,9 @@ typedef struct WuBuConfig {
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t geo_audit;             /* 1 = run the WuBuMath geometry invariant audit every N steps */
+    uint32_t geo_audit_every;       /* N > 0: steps between geometry audits (default 100) */
+    float    geo_audit_tol;         /* relative-error tolerance for the geometry audit (default 1e-4) */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
     uint32_t curv_router;           /* 0 off, 1 top-1, 2 top-2 hyperbolic/Euclidean/spherical token routing */
     float    curv_router_bal;       /* curvature-router balancing loss coefficient (Switch form) */
@@ -195,6 +198,7 @@ typedef struct WuBuConfig {
     /* Hybrid Ball-SSM / Ball-Attention layer selection (0 = disabled) */
     uint32_t ssm_mask;      /* bit l = 1 selects linear-time Ball-SSM layer l */
     float    ssm_curvature; /* 0 => reuse the layer's Poincare curvature */
+    uint32_t nested_balls;  /* K nested Poincare SSM balls (1 = single ball) */
     float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
     uint32_t fastpath;      /* 0 = scalar baseline hot path, 1 = fused fastpath dispatch */
     float    curv_init_frac; /* curvature init as a fraction of the bounded upper limit (0 = legacy 2*floor) */
@@ -226,6 +230,14 @@ typedef struct WuBuConfig {
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
     uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
+    /* Golden-ratio nested-shell curvature ladder (off by default: shell_scale=1.0).
+     * shell_scale > 0 and != 1 initializes per-shell curvature c_l = 2*c_min_base*shell_scale^l
+     * (preserving the layer curvature floor), and shell_spread_lambda > 0 adds an exact
+     * objective over the log-capital ratio spread, a schedule target and the floor. */
+    float    shell_scale;           /* per-shell curvature scale factor (1.0 = off, --shell-scale) */
+    float    shell_spread_lambda;   /* spread/floor objective weight (0 = off, --shell-spread-lambda) */
+    uint32_t shell_schedule_warmup; /* curvature schedule warmup steps (0 = no warmup) */
+    float    shell_schedule_decay;  /* per-step exponential schedule decay (0 = off) */
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -385,6 +397,9 @@ typedef struct WuBuModel {
     /* Mixture-of-curvature expert router offsets (SIZE_MAX when disabled) */
     size_t         lo_moe_proto;         /* E * D expert centroids */
     size_t         lo_moe_curv;          /* E raw expert curvatures */
+    /* Nested multi-ball SSM per-layer offsets (SIZE_MAX when nested_balls == 1) */
+    size_t         lo_ssm_nested_curv;
+    size_t         lo_ssm_nested_gate;
     bool           borrowed_params;      /* W2500-2065: true when params points to externally owned/mapped buffer */
     /* Mother-seed provenance (Plato's Key absorption of external teacher tensors) */
     char           mother_seed_repo[192];
@@ -836,6 +851,11 @@ int wubu_train(WuBuModel *m,
                     const WuBuTrainConfig *tcfg,
                     WuBuTrainStats *out_stats);
 
+/* Live WuBuMath geometry audit hook: runs the invariant audit against the
+ * model's current curvature when cfg.geo_audit is set. Returns 0 on pass,
+ * 1 on audit failure, -1 on invalid state. Never mutates model parameters. */
+int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step);
+
 /* Zero-download bounded-RAM streaming pretraining from stdin/pipe (Parquet -> UTF-8) */
 int wubu_train_stream(WuBuModel *m,
                            FILE *stream_in,
@@ -913,6 +933,12 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg);
  * checkpoints written before those fields joined the fingerprint. New saves use
  * wubu_config_fingerprint(); genuine architecture mismatches still fail both. */
 uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg);
+
+/* Golden-ratio nested-shell curvature initialization and exact spread/floor objective. */
+double wubu_shell_curvature_init(const WuBuConfig *cfg, uint32_t layer);
+double wubu_shell_curvature_objective(const WuBuConfig *cfg, const double *curv,
+                                      double *grad_curv, uint32_t n_layers,
+                                      uint64_t step);
 
 /* Atomic journaled checkpoint save + FNV-1a checksummed load & mmap zero-copy load */
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);

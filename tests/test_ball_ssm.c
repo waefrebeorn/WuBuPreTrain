@@ -755,6 +755,149 @@ static void test_param_fd_gradient(void)
     wubu_ball_ssm_params_free(&set);
 }
 
+static double nested_loss(const WuBuBallSsmCfg *cfg,
+                          const WuBuBallSsmParams *params,
+                          const WuBuBallSsmNested *nested,
+                          const double *x, size_t tokens,
+                          const double *target)
+{
+    double *out = (double *)calloc(tokens * (size_t)cfg->dim, sizeof(double));
+    if (!out) return NAN;
+    double loss = NAN;
+    if (wubu_ball_ssm_nested_forward(cfg, params, nested, x, tokens, out) == 0) {
+        loss = 0.0;
+        for (size_t index = 0; index < tokens * (size_t)cfg->dim; index++) {
+            double difference = out[index] - target[index];
+            loss += 0.5 * difference * difference;
+        }
+    }
+    free(out);
+    return loss;
+}
+
+static void test_nested_multiball(void)
+{
+    printf("[Test 16c] nested multi-ball chain, gating and analytic backward\n");
+    const uint32_t dim = 3u;
+    WuBuBallSsmCfg cfg = make_cfg(dim);
+    const size_t tokens = 4u;
+    double x[12], target[12], grad_x[12], zero_x[12];
+    fill_input(x, tokens, dim, 0.2);
+    fill_input(target, tokens, dim, 0.7);
+    for (size_t index = 0; index < tokens * dim; index++) target[index] *= 0.2;
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 29u) == 0,
+          "nested param init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+
+    double curv4[4], scale4[4];
+    CHECK(wubu_ball_ssm_golden_chain(cfg.curvature, 4u, curv4, scale4) == 0,
+          "golden chain K=4 initialises");
+    double invariant_err = 0.0;
+    for (uint32_t k = 0; k < 4u; k++) {
+        double err = fabs(curv4[k] * scale4[k] * scale4[k] - 1.0);
+        if (err > invariant_err) invariant_err = err;
+    }
+    CHECK(invariant_err < 1e-12, "golden invariant err=%.3e", invariant_err);
+    CHECK_CLOSE(curv4[1] / curv4[0], 1.6180339887498949, 1e-12,
+                "golden chain ratio");
+    double curv1[1], scale1[1];
+    CHECK(wubu_ball_ssm_golden_chain(cfg.curvature, 1u, curv1, scale1) == 0,
+          "golden chain K=1 initialises");
+    CHECK_CLOSE(curv1[0], cfg.curvature, 1e-15, "K=1 keeps base curvature");
+
+    double single_out[12], nested_out[12];
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init");
+    CHECK(wubu_ball_ssm_forward_recurrent(&cfg, &params, x, tokens, &state,
+                                          single_out) == 0,
+          "single ball forward");
+    wubu_ball_ssm_state_free(&state);
+    double gates1[1] = {0.0};
+    WuBuBallSsmNested nested1 = {1u, curv1, gates1};
+    CHECK(wubu_ball_ssm_nested_forward(&cfg, &params, &nested1, x, tokens,
+                                       nested_out) == 0,
+          "nested K=1 forward");
+    double k1_diff = vector_max_abs_difference(single_out, nested_out, 12);
+    CHECK(k1_diff <= 1e-14, "K=1 nested equals single ball err=%.3e", k1_diff);
+
+    double curv2[2], scale2[2];
+    CHECK(wubu_ball_ssm_golden_chain(cfg.curvature, 2u, curv2, scale2) == 0,
+          "golden chain K=2 initialises");
+    double gates[2] = {0.25, -0.15};
+    WuBuBallSsmNested nested = {2u, curv2, gates};
+    double grad_curv[2] = {0.0, 0.0};
+    double grad_gate[2] = {0.0, 0.0};
+    double loss = 0.0;
+    CHECK(wubu_ball_ssm_nested_backward_full(
+              &cfg, &params, &nested, x, tokens, target, grad_x,
+              grad_curv, grad_gate, &loss, NULL) == 0,
+          "nested backward succeeds");
+    CHECK(isfinite(loss) && loss >= 0.0, "nested loss finite=%.9g", loss);
+    double forward_loss = nested_loss(&cfg, &params, &nested, x, tokens, target);
+    CHECK_CLOSE(forward_loss, loss, 1e-12, "nested forward/backward loss");
+
+    const double eps = 1e-6;
+    double max_x_err = 0.0;
+    for (size_t index = 0; index < tokens * dim; index++) {
+        double saved = x[index];
+        x[index] = saved + eps;
+        double plus = nested_loss(&cfg, &params, &nested, x, tokens, target);
+        x[index] = saved - eps;
+        double minus = nested_loss(&cfg, &params, &nested, x, tokens, target);
+        x[index] = saved;
+        double numeric = (plus - minus) / (2.0 * eps);
+        double err = fabs(numeric - grad_x[index]);
+        if (err > max_x_err) max_x_err = err;
+    }
+    CHECK(max_x_err < 1e-6, "nested gradient wrt x err=%.3e", max_x_err);
+
+    for (uint32_t k = 0; k < 2u; k++) {
+        double saved = curv2[k];
+        curv2[k] = saved + eps;
+        double plus = nested_loss(&cfg, &params, &nested, x, tokens, target);
+        curv2[k] = saved - eps;
+        double minus = nested_loss(&cfg, &params, &nested, x, tokens, target);
+        curv2[k] = saved;
+        double numeric = (plus - minus) / (2.0 * eps);
+        CHECK_CLOSE(numeric, grad_curv[k], 1e-5, "nested curvature grad");
+    }
+    for (uint32_t k = 0; k < 2u; k++) {
+        double saved = gates[k];
+        gates[k] = saved + eps;
+        double plus = nested_loss(&cfg, &params, &nested, x, tokens, target);
+        gates[k] = saved - eps;
+        double minus = nested_loss(&cfg, &params, &nested, x, tokens, target);
+        gates[k] = saved;
+        double numeric = (plus - minus) / (2.0 * eps);
+        CHECK_CLOSE(numeric, grad_gate[k], 1e-5, "nested gate logit grad");
+    }
+
+    for (size_t index = 0; index < tokens * dim; index++) zero_x[index] = 0.0;
+    CHECK(wubu_ball_ssm_nested_forward(&cfg, &params, &nested, zero_x, tokens,
+                                       nested_out) == 0,
+          "nested zero input forward");
+    double zero_max = 0.0;
+    for (size_t index = 0; index < tokens * dim; index++) {
+        if (fabs(nested_out[index]) > zero_max) zero_max = fabs(nested_out[index]);
+    }
+    CHECK(zero_max <= 1e-15, "nested zero input output vanishes=%.3e", zero_max);
+    CHECK(wubu_ball_ssm_nested_forward(&cfg, &params, &nested, x, tokens,
+                                       nested_out) == 0,
+          "nested forward");
+    double limit = cfg.max_norm_ratio / sqrt(curv2[0]);
+    if (cfg.max_norm_ratio / sqrt(curv2[1]) > limit) {
+        limit = cfg.max_norm_ratio / sqrt(curv2[1]);
+    }
+    for (size_t token = 0; token < tokens; token++) {
+        double norm = vector_norm(nested_out + token * dim, dim);
+        CHECK(norm <= limit + 1e-6, "nested ball boundary norm=%.6g limit=%.6g",
+              norm, limit);
+    }
+    printf("METRIC nested_x_fd_max_abs=%.12g\n", max_x_err);
+    wubu_ball_ssm_params_free(&set);
+}
+
 static void test_tangent_clipping(void)
 {
     printf("[Test 17] tangent state norm clipping\n");
@@ -1474,6 +1617,7 @@ int main(void)
     test_analytic_backward();
     test_central_fd_gradient();
     test_param_fd_gradient();
+    test_nested_multiball();
     test_tangent_clipping();
     test_streaming_memory();
     test_streaming_equivalence();

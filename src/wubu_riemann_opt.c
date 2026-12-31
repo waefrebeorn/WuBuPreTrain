@@ -688,6 +688,22 @@ static void riem_log_zero(double c, const double *y, double *out, size_t d)
     }
 }
 
+void wubu_riem_mobius_add(double c, const double *u, const double *v, double *out, size_t d)
+{
+    if (!u || !v || !out || d == 0u) return;
+    if (!riem_finite_vec(u, d) || !riem_finite_vec(v, d)) {
+        memcpy(out, u, d * sizeof(double));
+        return;
+    }
+    if (!isfinite(c)) c = 0.0;
+    if (c <= 0.0) {
+        for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(u[i] + v[i]);
+        return;
+    }
+    riem_mobius_add(c, u, v, out, d);
+    if (!riem_finite_vec(out, d)) memcpy(out, u, d * sizeof(double));
+}
+
 void wubu_riem_exp_map(double c, const double *x, const double *v, double *out, size_t d)
 {
     if (!x || !v || !out || d == 0u) return;
