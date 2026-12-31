@@ -220,3 +220,5 @@
 - 2026-12-31: folded into main: swarm-l185-math-deep-theory, swarm-l118-hermes-ckpt-exchange.
 
 - 2026-12-31: folded into main: swarm-l215-audit-R-1798705355.
+
+- 2026-12-31: folded into main: swarm-l118-hermes-ckpt-exchange, swarm-l183-math-curvature-moe.
