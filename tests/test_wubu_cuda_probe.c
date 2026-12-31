@@ -697,6 +697,31 @@ static int run_feature_parity_suite(int n_steps)
                                   c->max_param_rel) != 0)
             rc = -1;
     }
+    {
+        WuBuConfig cfg = probe_base_cfg();
+        cfg.d_ff = 128u;
+        cfg.curv_moe_experts = 4u;
+        cfg.curv_moe_topk = 2u;
+        cfg.curv_moe_balance = 0.01f;
+        cfg.curv_moe_temp = 1.0f;
+        cfg.curv_moe_curv_init = 0.1f;
+        if (run_live_config_probe(&cfg, "feature-curv-moe", 20261240ULL,
+                                  n_steps, 2e-4, 5e-4, 5e-4) != 0)
+            rc = -1;
+    }
+    {
+        WuBuConfig cfg = probe_base_cfg();
+        cfg.d_ff = 128u;
+        cfg.curv_moe_experts = 4u;
+        cfg.curv_moe_topk = 2u;
+        cfg.curv_moe_euclid = 1u;
+        cfg.curv_moe_balance = 0.01f;
+        cfg.curv_moe_temp = 1.0f;
+        cfg.curv_moe_curv_init = 0.1f;
+        if (run_live_config_probe(&cfg, "feature-curv-moe-euclid", 20261241ULL,
+                                  n_steps, 2e-4, 5e-4, 5e-4) != 0)
+            rc = -1;
+    }
     return rc;
 }
 

@@ -858,3 +858,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l202-ingest-any.
 
 - 2026-12-31: data atlas footer parser fixed for nested groups, media seeds no longer assert unverified licences, and label/timestamp pairing is emitted and reported ([docs/DATA_ATLAS.md](docs/DATA_ATLAS.md)).
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
