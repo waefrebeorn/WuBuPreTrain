@@ -125,3 +125,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l202_ingest_any: GOAL G6 | OUTCOME win | METRIC multimodal_parquet_media_modalities_streamed 0 -> 3 (worker-reported)
 - swarm_l203_port_72a5557f: GOAL G5 | OUTCOME infra | METRIC wubu-fast build_failures 1 -> 0 (worker-reported)
 - swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC val_bpc 2.4298 -> 2.4298 (paired delta +0.000067, CI upper +0.000210) (worker-reported)
+- swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_ckpt_load live=FAIL -> PASS (112/112 tensors, 0 newly initialized; b86d72a Lorentz scalars made opt-in; gate FH + smoke.sh added) (worker-reported)

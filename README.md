@@ -6,6 +6,8 @@ Signal, codec, quantum-inspired and register-stacking function-level inventory: 
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
 
+Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); `smoke.sh` and gate FH fail closed on any regression.
+
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral) and CUDA gradient: [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
