@@ -146,7 +146,30 @@ transforms or structural matrices, not because of "quantum" branding.
 7. **Quantum/F-matrix fixed mixers and complex 2x2 block kernels** — cheap only when fused; lowest
    priority until the above are measured.
 
+## Literature anchors for concrete tricks
+
+Cited only where a specific source trick maps to a row above; no claim relies on a paper's result:
+
+- **Hadamard outlier rotation / weight folding** — QuaRot, [arXiv:2404.00456](https://arxiv.org/html/2404.00456)
+  and SpinQuant, [arXiv:2405.16406](https://arxiv.org/html/2405.16406): compute-invariant
+  randomized Hadamard rotations fused into weights remove activation outliers for low-bit
+  quantization, with an online fast-Hadamard transform costing ~8% latency. Maps to
+  `wubu_rotate.c` (section E).
+- **Residual vector quantization** — SoundStream, [arXiv:2107.03312](https://arxiv.org/pdf/2107.03312):
+  staged quantizers encode each stage's residual to trade codebook size against bitrate. Maps to
+  `wubu_hpq.c` (section B) and `wubu_manifold_codec*.c` (section C).
+- **Psychoacoustic masking** — [MDPI Appl. Sci. 9(14):2854](https://mdpi.com/2076-3417/9/14/2854):
+  Bark-scale spreading (fixed lower/upper slopes) and SMR ~29 dB drive bit allocation and perceptual
+  weighting. Maps to `wubu_psychoacoustic.c` (section B).
+- **Multi-curvature hyperbolic experts** — HELM / HELM-MiCE, [arXiv:2505.24722](https://arxiv.org/pdf/2505.24722):
+  distinct learned curvatures per expert for hierarchical token geometry. Maps to the nested
+  multi-ball recurrence (section E).
+
 ## Non-claims
+
+No BPC, speed or capacity delta is claimed here. Every claim in the ranking is an engineering prior and
+is queued as a measurement card in [`research/math_cards_signal.json`](../../research/math_cards_signal.json);
+none is adopted until its stated matched-token GPU A/B clears the stated threshold.
 
 No BPC, speed or capacity delta is claimed here. Every claim in the ranking is an engineering prior and
 is queued as a measurement card in [`research/math_cards_signal.json`](../../research/math_cards_signal.json);
