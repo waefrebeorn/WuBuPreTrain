@@ -6500,6 +6500,7 @@ int main(int argc, char **argv)
             pretrain_ov.shell_schedule_decay = atof(argv[++i]);
             if (pretrain_ov.shell_schedule_decay < 0.0) pretrain_ov.shell_schedule_decay = 0.0;
             pretrain_ov.has_shell_schedule_decay = true;
+        }
         else if (strcmp(argv[i], "--nest-transition") == 0) {
             pretrain_ov.nest_transition = 1;
             pretrain_ov.has_nest_transition = true;
