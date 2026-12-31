@@ -252,7 +252,7 @@ def main():
                      {k: round(v["bpc"], 4) for k, v in ev["per_domain"].items()},
                      res.get("max_bn2"), res.get("loads")), flush=True)
 
-    # paired deltas vs the active-matched dense arm
+    # paired deltas vs the reference arms
     def dom_values(arm, seed):
         row = results[arm][seed]
         out = {"wubu_val": row["overall"]["bpc"] if row.get("overall") else None}
@@ -263,7 +263,10 @@ def main():
     baseline_arm = "dense"
     deltas = {}
     domains_all = sorted({d for a in arms for s in seeds for d in dom_values(a, s)})
-    if baseline_arm in results:
+    for baseline_arm in ("dense", "dense_total", "euclid_moe"):
+        if baseline_arm not in results:
+            continue
+        deltas[baseline_arm] = {}
         for arm in arms:
             if arm == baseline_arm:
                 continue
@@ -279,7 +282,7 @@ def main():
                         per_dom[d].append(va[d] - vb[d])
             mean, lo, hi, sd = mean_ci95(per_seed)
             dom_mean = {d: (statistics.fmean(v) if v else None) for d, v in per_dom.items()}
-            deltas[arm] = {
+            deltas[baseline_arm][arm] = {
                 "paired_seed_deltas_bpc": [round(x, 6) for x in per_seed],
                 "mean_delta_bpc": mean, "ci95_lo": lo, "ci95_hi": hi,
                 "per_domain_mean_delta_bpc": dom_mean,
@@ -327,28 +330,37 @@ def main():
 
     max_bn2 = {a: max([s.get("max_bn2") or 0.0 for s in results[a].values()]) for a in arms}
 
-    paid = deltas.get("mice")
-    win = False
+    paid = deltas.get("dense", {}).get("mice")
+    accuracy_win = False
     if paid:
-        win = (paid["mean_delta_bpc"] is not None and paid["mean_delta_bpc"] <= -0.015
-               and paid["ci95_hi"] is not None and paid["ci95_hi"] < 0.0
-               and paid["worst_domain_delta_bpc"] is not None
-               and paid["worst_domain_delta_bpc"] <= 0.015
-               and all(x["in_band"] for x in uniform_band if x["arm"] == "mice")
-               and max_bn2.get("mice", 1.0) < 0.95)
-    if win and ledger.get("compare_returncode", 1) == 0:
-        # compare exit 0 only means it ran; require an explicit WIN line for mice
+        accuracy_win = (paid["mean_delta_bpc"] is not None and paid["mean_delta_bpc"] <= -0.015
+                        and paid["ci95_hi"] is not None and paid["ci95_hi"] < 0.0
+                        and paid["worst_domain_delta_bpc"] is not None
+                        and paid["worst_domain_delta_bpc"] <= 0.015
+                        and all(x["in_band"] for x in uniform_band if x["arm"] == "mice")
+                        and max_bn2.get("mice", 1.0) < 0.95)
+    pareto_win = False
+    if ledger.get("compare_returncode", 1) == 0:
         comp = ledger.get("compare_stdout", "")
-        if "mice" not in comp or "WIN" not in comp:
-            win = False
-    elif win:
-        win = False
+        idx = comp.find('{\n  "baseline"')
+        if idx < 0:
+            idx = comp.find('{\n{')
+            idx = comp.find('{', max(0, idx))
+        try:
+            doc = json.loads(comp[idx:])
+            for row in doc.get("results", []):
+                if row.get("label") == "mice":
+                    pareto_win = (str(row.get("status", "")).strip() == "WIN"
+                                  and "dense" in (row.get("dominates") or []))
+        except Exception:
+            pareto_win = False
+    win = bool(accuracy_win and pareto_win)
 
     summary = {
         "schema": SCHEMA,
         "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         "results": {a: {str(s): results[a][s] for s in results[a]} for a in results},
-        "paired_deltas_vs_dense": deltas,
+        "paired_deltas": deltas,
         "expert_load_band": uniform_band,
         "max_bn2": max_bn2,
         "efficiency_ledger": ledger,

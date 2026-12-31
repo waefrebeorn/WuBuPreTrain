@@ -55,7 +55,7 @@ The 279 `WuBuMath` headers group as: hyperbolic/nested geometry (47), signal/vid
 
 | Construct | Closest published work | Transferable trick | Local status |
 |---|---|---|---|
-| Mixture of curvature experts | HELM / HELM-MiCE, [arXiv:2505.24722](https://arxiv.org/abs/2505.24722), [code](https://github.com/Graph-and-Geometric-Learning/helm) | Route tokens to experts with distinct learned curvatures; use geometric router scores and load balancing. | **MISSING** beyond static product heads. |
+| Mixture of curvature experts | HELM / HELM-MiCE, [arXiv:2505.24722](https://arxiv.org/abs/2505.24722), [code](https://github.com/Graph-and-Geometric-Learning/helm) | Route tokens to experts with distinct learned curvatures; use geometric router scores and load balancing. | **WIRED (opt-in, not adopted)** via `--curv-moe-experts/--curv-moe-topk` (`src/wubu_curv_moe.c`, Gate FD). 3-seed matched-token CPU pilot: −0.0739 BPC vs active-matched dense (CI upper −0.0411) but not a Pareto win (resident 0.68% higher) and not significant vs the Euclidean-MoE control (−0.0107); stays disabled ([docs/CURV_MOE_PILOT.md](CURV_MOE_PILOT.md)). |
 | Mixed-curvature product spaces | Gu et al., *Learning Mixed-Curvature Representations in Product Spaces* (ICLR 2019), [OpenReview](https://openreview.net/pdf?id=HJxeWnCcF7) | Learn one curvature per factor and use componentwise distances; spherical, hyperbolic and Euclidean factors can coexist. | **PARTIAL** static E/H heads only. |
 | Shared input/output geodesic decoding | RiLM, *Parameter-Efficient Language Modeling via Geodesic Decoding*, [arXiv:2609.10305](https://arxiv.org/pdf/2609.10305) | Decode by negative squared geodesic distance between state and the shared token embedding table; remove a separate output matrix. | **MISSING**. |
 | Hyperbolic embeddings for LMs | *Hyperbolic Embedding Layers for Language Modeling*, [arXiv:2612.13362](https://arxiv.org/html/2612.13362v1) | Use Riemannian optimization for the hyperbolic embedding parameters while keeping Euclidean Transformer blocks; quantify PPL and predictive entropy. | **PARTIAL**: Poincaré state is live, full Riemannian parameter updates are not. |
@@ -78,7 +78,7 @@ The ordering is an engineering prior, **not measured evidence**. Every item requ
 5. **Lorentz readout/state conversion.** Reuses tested WuBuMath operations and gives a numerically stable alternative to Poincaré near the boundary.
 6. **Layer-to-layer tangent transport and retraction.** Fixes the current fact that hidden states switch geometry without a parallel update; moderate cost and broad effect.
 7. **Curvature-adaptive token routing (H/E/S).** Higher ceiling but higher kernel, routing and load-balance cost; only after readout/norm wins.
-8. **Mixed-curvature MoE (HELM-MiCE).** High ceiling and high cost; distinct-curvature experts with matched total/active parameters.
+8. **Mixed-curvature MoE (HELM-MiCE).** Measured negative at 32k params/2M tokens: beats active-matched dense on BPC but not Pareto-dominant and not significant vs Euclidean-MoE; remains opt-in off ([docs/CURV_MOE_PILOT.md](CURV_MOE_PILOT.md)).
 9. **Hyperbolic MLR / Busemann vocabulary head.** Strong prior from hyperbolic classification, but the vocabulary-size cost and log-sum-exp implementation are nontrivial.
 10. **SO(4)/quaternion nested shell transitions.** More relevant to G2 merge/nesting; low expected BPC per unit of G1 cost until the preceding readout and transport items are measured.
 
