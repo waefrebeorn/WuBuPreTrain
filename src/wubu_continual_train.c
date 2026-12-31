@@ -178,6 +178,7 @@ void wubu_continual_train_default_cfg(WuBuContinualCfg *cfg)
     cfg->hebb_enabled = false;
     wubu_hebb_default_cfg(&cfg->hebb_cfg);
     cfg->hebb_path = NULL;
+    cfg->hebb_readout_gain = 0.02;
 }
 
 int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
@@ -234,7 +235,9 @@ int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
             cfg->hebb_cfg.decay < 0.0 || cfg->hebb_cfg.decay >= 1.0 ||
             cfg->hebb_cfg.gate < 0.0 || cfg->hebb_cfg.gate > 1.0 ||
             !(cfg->hebb_cfg.ball_radius > 0.0) ||
-            !isfinite(cfg->hebb_cfg.ball_radius))
+            !isfinite(cfg->hebb_cfg.ball_radius) ||
+            !(cfg->hebb_readout_gain >= 0.0) ||
+            !isfinite(cfg->hebb_readout_gain))
             return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     }
     return WUBU_CONTINUAL_TRAIN_OK;
@@ -263,6 +266,8 @@ int wubu_continual_session_set_ledger(WuBuContinualSession *session,
         if (wubu_chain_load_jsonl(session->chain, path) != 0)
             return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     }
+    if (wubu_chain_check_anchor(session->chain, path) < 0)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     return WUBU_CONTINUAL_TRAIN_OK;
 }
 
@@ -282,6 +287,33 @@ int wubu_continual_session_hebb_bias(const WuBuContinualSession *session,
                                  logits, vocab);
 }
 
+int wubu_continual_session_bind_hebb(WuBuContinualSession *session,
+                                     const WuBuContinualCfg *cfg,
+                                     uint32_t vocab)
+{
+    if (!session || !cfg) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (!cfg->hebb_enabled) return WUBU_CONTINUAL_TRAIN_OK;
+    if (session->hebb) return WUBU_CONTINUAL_TRAIN_OK;
+    if (vocab == 0u || cfg->hebb_cfg.n_feat == 0u)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    WuBuHebbCfg hcfg = cfg->hebb_cfg;
+    hcfg.vocab = vocab;
+    WuBuHebbMem *mem = wubu_hebb_new(&hcfg);
+    if (!mem) return WUBU_CONTINUAL_TRAIN_ERR_NOMEM;
+    if (cfg->hebb_path && cfg->hebb_path[0] != '\0') {
+        FILE *probe = fopen(cfg->hebb_path, "rb");
+        if (probe) {
+            fclose(probe);
+            if (wubu_hebb_load(mem, cfg->hebb_path) != 0) {
+                wubu_hebb_free(mem);
+                return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+            }
+        }
+    }
+    session->hebb = mem;
+    return WUBU_CONTINUAL_TRAIN_OK;
+}
+
 void wubu_continual_session_free(WuBuContinualSession *session)
 {
     if (!session) return;
@@ -291,14 +323,14 @@ void wubu_continual_session_free(WuBuContinualSession *session)
     session->hebb = NULL;
 }
 
-static void continual_ledger_append(WuBuContinualSession *session,
-                                    const WuBuContinualInteraction *interaction,
-                                    const WuBuContinualResult *out)
+static int continual_ledger_append(WuBuContinualSession *session,
+                                   const WuBuContinualInteraction *interaction,
+                                   const WuBuContinualResult *out)
 {
-    if (!session) return;
+    if (!session) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     if (!session->chain) {
         session->chain = wubu_chain_new();
-        if (!session->chain) return;
+        if (!session->chain) return WUBU_CONTINUAL_TRAIN_ERR_NOMEM;
         if (session->chain_path[0] != '\0') {
             FILE *probe = fopen(session->chain_path, "r");
             if (probe) {
@@ -307,8 +339,14 @@ static void continual_ledger_append(WuBuContinualSession *session,
                                           session->chain_path) != 0) {
                     wubu_chain_free(session->chain);
                     session->chain = NULL;
-                    return;
+                    return WUBU_CONTINUAL_TRAIN_ERR_LEDGER;
                 }
+            }
+            if (wubu_chain_check_anchor(session->chain,
+                                        session->chain_path) < 0) {
+                wubu_chain_free(session->chain);
+                session->chain = NULL;
+                return WUBU_CONTINUAL_TRAIN_ERR_LEDGER;
             }
         }
     }
@@ -323,9 +361,17 @@ static void continual_ledger_append(WuBuContinualSession *session,
     rec.rejected_untrusted = out && out->rejected_untrusted ? 1u : 0u;
     rec.target_bpc_before = out ? out->target_bpc_before : (double)NAN;
     rec.target_bpc_after = out ? out->target_bpc_after : (double)NAN;
-    (void)wubu_chain_append(session->chain, &rec);
-    if (session->chain_path[0] != '\0')
-        (void)wubu_chain_append_jsonl(session->chain, session->chain_path);
+    if (wubu_chain_append(session->chain, &rec) != 0)
+        return WUBU_CONTINUAL_TRAIN_ERR_LEDGER;
+    if (session->chain_path[0] != '\0') {
+        if (wubu_chain_append_jsonl(session->chain,
+                                    session->chain_path) != 0)
+            return WUBU_CONTINUAL_TRAIN_ERR_LEDGER;
+        if (wubu_chain_write_anchor(session->chain,
+                                    session->chain_path) != 0)
+            return WUBU_CONTINUAL_TRAIN_ERR_LEDGER;
+    }
+    return WUBU_CONTINUAL_TRAIN_OK;
 }
 
 int wubu_continual_admit(const WuBuContinualCfg *cfg,
@@ -843,7 +889,11 @@ int wubu_continual_interact(WuBuModel *m,
         if (secret) session->rejected_secret++;
         if (malformed) session->rejected_malformed++;
         if (reward) session->rejected_reward++;
-        continual_ledger_append(session, interaction, out);
+        int lrc = continual_ledger_append(session, interaction, out);
+        if (lrc != WUBU_CONTINUAL_TRAIN_OK) {
+            snprintf(out->reason, sizeof(out->reason), "ledger append failed");
+            return lrc;
+        }
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -904,7 +954,11 @@ int wubu_continual_interact(WuBuModel *m,
         out->rolled_back = true;
         session->rolled_back++;
         out->state_hash_after = wubu_continual_state_hash(m);
-        continual_ledger_append(session, interaction, out);
+        int lrc = continual_ledger_append(session, interaction, out);
+        if (lrc != WUBU_CONTINUAL_TRAIN_OK) {
+            snprintf(out->reason, sizeof(out->reason), "ledger append failed");
+            return lrc;
+        }
         return WUBU_CONTINUAL_TRAIN_OK;
     }
     out->target_bpc_before = target_before;
@@ -926,7 +980,11 @@ int wubu_continual_interact(WuBuModel *m,
         out->rolled_back = true;
         session->rolled_back++;
         out->state_hash_after = wubu_continual_state_hash(m);
-        continual_ledger_append(session, interaction, out);
+        int lrc = continual_ledger_append(session, interaction, out);
+        if (lrc != WUBU_CONTINUAL_TRAIN_OK) {
+            snprintf(out->reason, sizeof(out->reason), "ledger append failed");
+            return lrc;
+        }
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -955,7 +1013,11 @@ int wubu_continual_interact(WuBuModel *m,
         out->rolled_back = true;
         session->rolled_back++;
         out->state_hash_after = wubu_continual_state_hash(m);
-        continual_ledger_append(session, interaction, out);
+        int lrc = continual_ledger_append(session, interaction, out);
+        if (lrc != WUBU_CONTINUAL_TRAIN_OK) {
+            snprintf(out->reason, sizeof(out->reason), "ledger append failed");
+            return lrc;
+        }
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -1050,6 +1112,7 @@ int wubu_continual_interact(WuBuModel *m,
     }
     out->locality_ok = locality_ok;
 
+    int hebb_storage_rc = WUBU_CONTINUAL_TRAIN_OK;
     if (shadow_ok && finite_ok && target_win && canary_ok && locality_ok &&
         kl_ok && ball_ok) {
         out->target_bpc_after = target_after;
@@ -1072,19 +1135,19 @@ int wubu_continual_interact(WuBuModel *m,
                      target_before, target_after, canary_before, canary_after);
         session->committed++;
         if (cfg->hebb_enabled) {
-            if (!session->hebb) {
-                WuBuHebbCfg hcfg = cfg->hebb_cfg;
-                hcfg.vocab = m->cfg.vocab_size;
-                session->hebb = wubu_hebb_new(&hcfg);
-            }
-            if (session->hebb) {
+            if (wubu_continual_session_bind_hebb(session, cfg,
+                                                 m->cfg.vocab_size) !=
+                WUBU_CONTINUAL_TRAIN_OK) {
+                hebb_storage_rc = WUBU_CONTINUAL_TRAIN_ERR_EVAL;
+            } else if (session->hebb) {
                 for (size_t i = 1u; i + 1u < target_len; i++) {
                     (void)wubu_hebb_learn_gated(session->hebb, target, i,
                                                 target[i],
                                                 cfg->hebb_cfg.gate);
                 }
-                if (cfg->hebb_path && cfg->hebb_path[0] != '\0')
-                    (void)wubu_hebb_save(session->hebb, cfg->hebb_path);
+                if (cfg->hebb_path && cfg->hebb_path[0] != '\0' &&
+                    wubu_hebb_save(session->hebb, cfg->hebb_path) != 0)
+                    hebb_storage_rc = WUBU_CONTINUAL_TRAIN_ERR_LEDGER;
             }
         }
     } else {
@@ -1127,7 +1190,16 @@ int wubu_continual_interact(WuBuModel *m,
                                        canary, canary_len,
                                        locality, locality_len, session, out);
     free(target);
-    continual_ledger_append(session, interaction, out);
+    int lrc = continual_ledger_append(session, interaction, out);
+    if (lrc != WUBU_CONTINUAL_TRAIN_OK) {
+        snprintf(out->reason, sizeof(out->reason), "ledger append failed");
+        return lrc;
+    }
+    if (hebb_storage_rc != WUBU_CONTINUAL_TRAIN_OK) {
+        snprintf(out->reason, sizeof(out->reason),
+                 "hebb sidecar load/save failed");
+        return hebb_storage_rc;
+    }
     return WUBU_CONTINUAL_TRAIN_OK;
 }
 
@@ -1169,7 +1241,11 @@ int wubu_continual_scale(WuBuModel *m,
         if (secret) session->rejected_secret++;
         if (malformed) session->rejected_malformed++;
         if (reward) session->rejected_reward++;
-        continual_ledger_append(session, interaction, out);
+        int lrc = continual_ledger_append(session, interaction, out);
+        if (lrc != WUBU_CONTINUAL_TRAIN_OK) {
+            snprintf(out->reason, sizeof(out->reason), "ledger append failed");
+            return lrc;
+        }
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -1215,7 +1291,11 @@ int wubu_continual_scale(WuBuModel *m,
                                       canary, canary_len,
                                       locality, locality_len, session, out);
     free(target);
-    continual_ledger_append(session, interaction, out);
+    int lrc = continual_ledger_append(session, interaction, out);
+    if (lrc != WUBU_CONTINUAL_TRAIN_OK) {
+        snprintf(out->reason, sizeof(out->reason), "ledger append failed");
+        return lrc;
+    }
     return rc;
 }
 

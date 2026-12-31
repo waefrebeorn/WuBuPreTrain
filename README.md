@@ -830,10 +830,6 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
-- 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
-
-- 2026-12-31: folded into main: swarm-l190-math-deep-tests.
-
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 - 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; off by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
 - 2026-12-31: opt-in Lorentz hyperboloid readout (`--lorentz-readout`, default off) wired with exact Poincare↔hyperboloid maps, Minkowski scoring and analytic gradients; CPU pilot +0.0009 BPC worse and slower, GPU A/B pending ([docs/LORENTZ_READOUT.md](docs/LORENTZ_READOUT.md)).
@@ -843,3 +839,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l200-data-atlas.
+
+- 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
