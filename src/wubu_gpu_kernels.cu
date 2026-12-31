@@ -3103,10 +3103,10 @@ __global__ void wubu_t_riem_adamw_rows_kernel(
         double beta1, double beta2, double eps, double weight_decay,
         double margin)
 {
-    extern __shared__ double smem[];
+    extern __shared__ double smem_riem[];
     const int tid = (int)threadIdx.x;
     const int nt = (int)blockDim.x;
-    double *x = smem;
+    double *x = smem_riem;
     double *g = x + dim;
     double *m = g + dim;
     double *v = m + dim;
