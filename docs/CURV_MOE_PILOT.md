@@ -36,10 +36,15 @@ Lane: `swarm-l183-math-curvature-moe`. Date: 2026-12-31.
   per-layer stride. The sequence forward/backward, `wubu_step_token`,
   checkpoint save/load and AdamW all reach the block. The dense path is
   unchanged byte-for-byte when `curv_moe_experts == 0`.
-- CUDA: `wubu_cuda_trainer_config_supported()` fails closed with
-  `curv-moe sparse experts unsupported by CUDA trainer (host-only)` until
-  device kernels land (same policy as loxorel/mp2s). There is no `nvcc` in
-  this worktree, so no CUDA build or launch was performed.
+- CUDA: device forward/backward kernels (`wubu_t_curv_moe_fwd_kernel`,
+  `wubu_t_curv_moe_bwd_kernel`) mirror the CPU block and are wired into
+  `wubu_cuda_trainer_forward/backward` behind the same config; the trainer
+  rejects configurations outside `E<=32`, `top_k<=4` or with `d_ff % E != 0`.
+  Verified on a Kaggle T4 (`feature-curv-moe` and `feature-curv-moe-euclid`
+  CPU/CUDA parity cases, 3 steps): loss rel <= 1.4e-9, gradient-norm rel <=
+  3.0e-7, parameter rel-L2 <= 9.7e-7 for both arms. The rest of the CUDA
+  probe currently fails on unrelated main-branch live-checkpoint / batched /
+  checkpoint-load cases, so `wubu-gpu-bench` still exits non-zero overall.
 - Tests: `tests/test_curv_moe.c` (Gate FD) checks central finite-difference
   gradient parity on every parameter/input for both arms (max rel error
   4.4e-3 MiCE, 1.5e-4 Euclidean), the dropless invariants and the
