@@ -74,6 +74,7 @@ MANIFEST = {
         "wubu_ball_ttc.h",
         "wubu_bench.h",
         "wubu_bitball.h",
+        "wubu_block_probe.h",
         "wubu_byte_patch.h",
         "wubu_cli_wiring.h",
         "wubu_codec.h",

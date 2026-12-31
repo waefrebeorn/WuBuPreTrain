@@ -322,8 +322,10 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
+    if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
+        rc = -4;
 
-    for (int s = 0; s < steps; s++) {
+    for (int s = 0; s < steps && rc == 0; s++) {
         if (tcfg->max_seconds > 0.0 && (gpu_train_now_sec() - t0) >= tcfg->max_seconds) break;
         size_t T = T_max;
         if (n_ctx_stages > 0u) {
@@ -366,6 +368,13 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
             (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
+                rc = -4;
+                break;
+            }
+        }
+        if (m->cfg.block_probe && m->cfg.block_probe_steps > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.block_probe_steps) == 0u) {
+            if (wubu_model_block_probe_hook(m, m->step) != 0) {
                 rc = -4;
                 break;
             }
@@ -461,8 +470,10 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
+    if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
+        rc = -4;
 
-    for (int s = 0; s < steps; s++) {
+    for (int s = 0; s < steps && rc == 0; s++) {
         if (tcfg->max_seconds > 0.0 && (gpu_train_now_sec() - t0) >= tcfg->max_seconds) break;
         if (s > 0 && !eof_hit) {
             size_t pull = n_windows * T;
@@ -507,6 +518,13 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
             (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
+                rc = -4;
+                break;
+            }
+        }
+        if (m->cfg.block_probe && m->cfg.block_probe_steps > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.block_probe_steps) == 0u) {
+            if (wubu_model_block_probe_hook(m, m->step) != 0) {
                 rc = -4;
                 break;
             }
