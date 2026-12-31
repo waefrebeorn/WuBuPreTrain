@@ -826,3 +826,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: added `docs/math/TESTS_INVENTORY.md` (all 191 WuBuMath test files) and ranked cards in `research/math_cards_tests.json` ([docs/MATH_GAP_MAP.md](docs/MATH_GAP_MAP.md)).
 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
+
+- 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
