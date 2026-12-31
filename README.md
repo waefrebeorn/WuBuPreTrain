@@ -865,3 +865,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l204-ckpt-compat.
 
 - 2026-12-31: folded into main: swarm-l205-data-atlas-fix, swarm-l183-math-curvature-moe.
+
+- 2026-12-31: folded into main: swarm-l208-ckpt-compat-fix.

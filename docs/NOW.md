@@ -105,18 +105,17 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to d26076a; val BPC 1.959; fineweb 2.2997
+- training on 27f4585; val BPC 1.9264; fineweb 2.2735
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Mixture-of-curvature experts with token routing
 - Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing README.md, docs/SPEECH_DUPLEX.md, include/wubu_speech_duplex.h, src/wubu_main.c, src/wubu_speech_duplex.c)
-- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold (editing tests/test_ingest.c, tests/test_ingest_multimodal_parquet.py)
-- Lorentz hyperboloid readout branch with Poincare bridge (editing src/wubu_gpu_kernels.cu)
+- Lorentz hyperboloid readout branch with Poincare bridge (editing src/wubu_gpu_kernels.cu, src/wubu_model.c)
+- Token-level hyperbolic-Euclidean-spherical routing
+- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold (editing README.md, docs/INGEST.md, scripts/stream_omni_parquet.py, scripts/wubu_ingest_schema.py, src/wubu_ingest.c)
+- Fix review findings: Nested K-ball Poincare SSM with gated radii
 
 ## Recent results
-- swarm_l192_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC mean_paired_bpc_delta 0.0000 -> -0.0003 (worker-reported)
-- swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
 - swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
 - swarm_l200_data_atlas: GOAL G1 | OUTCOME infra | METRIC atlas_media_streaming_datasets 0 -> 3 (worker-reported)
 - swarm_l201_speech_duplex_slerm: GOAL G6 | OUTCOME neutral | METRIC ravdess_emotion_accuracy 0.1250 -> 0.2485 (worker-reported)
@@ -125,3 +124,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC val_bpc 2.4298 -> 2.4298 (paired delta +0.000067, CI upper +0.000210) (worker-reported)
 - swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_ckpt_load FAIL -> PASS (112/112 tensors, 0 newly initialized) (worker-reported)
 - swarm_l205_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
+- swarm_l208_ckpt_compat_fix: GOAL G1 | OUTCOME win | METRIC gate_FH_checkpoint_compat_defects 4 -> 0 (worker-reported)
+- swarm_l183_math_curvature_moe: GOAL G1 | OUTCOME negative | METRIC mean_paired_bpc_delta_mice_vs_dense 0.0000 -> -0.0739 (worker-reported)
