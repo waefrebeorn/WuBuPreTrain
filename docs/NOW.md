@@ -109,14 +109,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Mixture-of-curvature experts with token routing
-- Keep the live checkpoint loadable on every main commit (editing src/wubu_model.c)
-- Fix review findings: HF Parquet data atlas: search, organize, and route training data by goal (editing scripts/parquet_media.py, tests/test_data_atlas_multimodal.py)
-- Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold
+- Mixture-of-curvature experts with token routing (editing docs/CURV_MOE_PILOT.md, docs/MATH_GAP_MAP.md)
+- Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing include/wubu_speech_duplex.h, src/wubu_main.c, src/wubu_speech_duplex.c, tests/test_speech_duplex.c)
+- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold
+- Lorentz hyperboloid readout branch with Poincare bridge
 
 ## Recent results
-- swarm_l191_cuda_grad_parity: GOAL G3 | OUTCOME infra | METRIC live-checkpoint step0 gnorm_rel 1.25e-2 -> unmeasured (fix landed; blocked: no nvcc/GPU on this host) (worker-reported)
-- swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
 - swarm_l192_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC mean_paired_bpc_delta 0.0000 -> -0.0003 (worker-reported)
 - swarm_l194_math_nest_transition_core: GOAL G1 | OUTCOME negative | METRIC mean paired held-out BPC delta vs control +0.0210 wubu_val / +0.0618 fineweb (CI upper > 0, not adopted) (worker-reported)
 - swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
@@ -124,5 +122,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l201_speech_duplex_slerm: GOAL G6 | OUTCOME neutral | METRIC ravdess_emotion_accuracy 0.1250 -> 0.2485 (worker-reported)
 - swarm_l202_ingest_any: GOAL G6 | OUTCOME win | METRIC multimodal_parquet_media_modalities_streamed 0 -> 3 (worker-reported)
 - swarm_l203_port_72a5557f: GOAL G5 | OUTCOME infra | METRIC wubu-fast build_failures 1 -> 0 (worker-reported)
+- swarm_l205_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
 - swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC val_bpc 2.4298 -> 2.4298 (paired delta +0.000067, CI upper +0.000210) (worker-reported)
-- swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_ckpt_load live=FAIL -> PASS (112/112 tensors, 0 newly initialized; b86d72a Lorentz scalars made opt-in; gate FH + smoke.sh added) (worker-reported)
+- swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_ckpt_load FAIL -> PASS (112/112 tensors, 0 newly initialized) (worker-reported)

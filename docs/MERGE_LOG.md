@@ -208,3 +208,5 @@
 - 2026-12-31: folded into main: swarm-l202-ingest-any.
 
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l204-ckpt-compat.
