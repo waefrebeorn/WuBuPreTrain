@@ -624,7 +624,7 @@ def _fmt(value):
     return str(value)
 
 
-def render_markdown(payload, gaps, top_gaps, rounds, covered):
+def render_markdown(payload, gaps, top_gaps, rounds, covered, cards=None):
     lines = []
     lines.append("# WuBu Gap Ledger")
     lines.append("")
@@ -652,6 +652,17 @@ def render_markdown(payload, gaps, top_gaps, rounds, covered):
     else:
         lines.append("No earlier gap-round cards recorded (round 1 baseline).")
         lines.append("")
+    if cards:
+        lines.append("## Round 1 research cards (`research/math_cards_gaps_1.json`)")
+        lines.append("")
+        lines.append("| card | goal | gap | title |")
+        lines.append("|---|---|---|---|")
+        for card in cards:
+            lines.append("| `%s` | %s | `%s` | %s |" % (
+                card.get("id", "?"), card.get("goal", "?"), card.get("gap", "?"),
+                str(card.get("title", "")).replace("|", "/")))
+        lines.append("")
+
     lines.append("## Summary")
     lines.append("")
     counts = payload["counts"]
@@ -753,7 +764,9 @@ def build(root, scorecard_path, domain_bpc_path, prev_state):
         "gaps": sorted(gaps, key=sort_key),
     }
     rounds = load_rounds(root)
-    markdown = render_markdown(payload, gaps, top_gaps, rounds, covered)
+    cards = _load_json(root / "research" / "math_cards_gaps_1.json")
+    markdown = render_markdown(payload, gaps, top_gaps, rounds, covered,
+                               cards if isinstance(cards, list) else None)
     return payload, markdown
 
 

@@ -1,6 +1,6 @@
 # WuBu Gap Ledger
 
-_Generated 2026-12-31T09:55:19Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
+_Generated 2026-12-31T09:55:24Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
 
 ## Round history (previous rounds' cards: wins and losses)
 
@@ -27,6 +27,21 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 
 Round 1 establishes the baseline ledger and emits 10 research cards (research/math_cards_gaps_1.json) against 10 open G7 gaps. No card has been A/B measured yet, so none is claimed as a win or loss.
 
+
+## Round 1 research cards (`research/math_cards_gaps_1.json`)
+
+| card | goal | gap | title |
+|---|---|---|---|
+| `attn-window-progressive-training` | G7 | `scorecard.context.attn_window_tokens` | Progressive attention-window training with a dense-resumption tail |
+| `long-doc-mix-length-overshoot` | G7 | `scorecard.context.bpc_gain_32k_vs_2k` | Long-document + short-floor mixture with length overshoot |
+| `rope-base-progressive-ladder` | G7 | `scorecard.context.bpc_monotonic_2k_to_1m` | Per-stage RoPE base ramp + monotonic 2K to 1M BPC ladder gate |
+| `ruler-multihop-var-tracking-synth` | G7 | `scorecard.context.multi_hop_ruler_1m` | Synthetic multi-hop variable-tracking curriculum (RULER-style) |
+| `niah-multineedle-hardcurriculum` | G7 | `scorecard.context.multi_needle_niah_1m` | Multi-needle NIAH curriculum with depth buckets, distractors and entropy-verified context |
+| `agentic-toolcall-trajectory-adapter` | G7 | `scorecard.agentic.bfcl_v3_overall` | Verifiable synthetic tool-call trajectory adapter and schema gate |
+| `knowledge-mixed-training-fact-recall` | G7 | `scorecard.knowledge.mmlu_5shot` | Mixed knowledge injection with paraphrase QA and retrieval evidence |
+| `long-output-repetition-guard` | G7 | `scorecard.output.repetition_rate_256k` | Antislop data filtering plus short-horizon process supervision for 256K output |
+| `omni-unified-mixture-curriculum` | G7 | `scorecard.modality.cross_modal_image_text_r1` | Shared-modality mixture curriculum for the existing canvas codec |
+| `atlas-domain-bpc-measurement` | G7 | `domain_bpc.measured_domains` | Materialize all 13 atlas val shards and measure per-domain held-out BPC |
 
 ## Summary
 
