@@ -61,7 +61,7 @@ Status values are the same as `MATH_GAP_MAP.md`:
 | `zh_lang_score` (chars/sentence, char diversity, difficult-char ratio) | `WuBuCore/src/zh_lang/zh_lang.c:60,675-750` | No Chinese readability gate | **MISSING** | G7 Chinese output eval; no BPC change. |
 | `wubu_laws_check` (5-flag compliance) | `WuBuCore/src/wubu_laws/wubu_laws.c:16-35` | No live caller | **MISSING** | G7 agent-policy gate; no BPC change. |
 | `penny_weight_audit`, `penny_weight_worth`, `penny_weight_redeem`, `penny_weight_shipping` | `WuBuCore/src/penny_weight/penny_weight.c:5,14,19,30` | No live caller | **MISSING** | Governance/economic only; no model effect. |
-| `status_loop_run`, `vacant_lot_*`, `lifespan_loop_report`, `numbing_run`, `better_service_run` | `WuBuCore/src/status_loop/status_loop.c:16`, `vacant_lot/vacant_lot.c:5,13,24`, `lifespan_loop/lifespan_loop.c:12,20`, `numbing/numbing.c:5`, `better_service/better_service.c:5` | No live caller | **MISSING** | Civic/economic simulations; no model or training effect. |
+| `status_loop_run`, `vacant_lot_*`, `lifespan_loop_report`, `numbing_run`, `better_service_run` | `WuBuCore/src/status_loop/status_loop.c:16`, `vacant_lot/vacant_lot.c:5,13,24`, `WuBuCore/src/lifespan_loop/lifespan_loop.c:12,20`, `WuBuCore/src/numbing/numbing.c:5`, `WuBuCore/src/better_service/better_service.c:5` | No live caller | **MISSING** | Civic/economic simulations; no model or training effect. |
 | `wgfaa_tracker.py` bubble score | `WuBuCore/tools/wgfaa_tracker.py:1-245` | No live caller | **MISSING** | Out of model scope. |
 
 ## 4. WuBuHIVE — stable storage, allocators, concurrency, budgets, packing
