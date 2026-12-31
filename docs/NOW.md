@@ -87,25 +87,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 84834ef; val BPC 1.9385; fineweb 2.3479
+- training on 7f2a27e; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
-- Fix review findings: Stop continued training from degrading the checkpoint
 - Make long context usable in the real model (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 - Fix failing gate N (editing scripts/wubu_qwen_eval.py, tests/test_standards_gate.c)
 - Fix failing gate S
-- Fix review findings: Speed up CUDA training of the real checkpoint (editing README.md, docs/GPU_KERNEL_PARITY.md, scripts/wubu_cuda_probe.sh, tests/test_wubu_cuda_probe.c)
 
 ## Recent results
-- swarm_l165_usable_output: GOAL G7 | OUTCOME win | METRIC long_output_256k_repetition_rate unmeasured -> 4.0e-6 (structural 256K verified; early_consistency 0.0 FAIL) (worker-reported)
-- swarm_l159_audit_S_1798628175: GOAL G5 | OUTCOME win | METRIC gate_S_unrelated_confirmed_weaknesses 3 -> 0 (worker-reported)
 - swarm_l152_hermes_8218218916_fix: GOAL G4 | OUTCOME win | METRIC optimizer_handoff_test_failures 20 -> 0 (worker-reported)
 - swarm_l163_cluster_busy_gpu: GOAL G2 | OUTCOME win | METRIC capacity_errors_counted_as_failures 2 -> 0 (worker-reported)
 - swarm_l160_audit_AF_budget: GOAL G5 | OUTCOME win | METRIC gate_AF_billed_elapsed_s 2830.8 -> lock-wait excluded (own train 159s, gate 28 checks, 25 unit tests) (worker-reported)
 - swarm_l155_hive_gpu_throughput: GOAL G3 | OUTCOME win | METRIC t4_real_ckpt_tok_s 586.7 -> 30686 (worker-reported)
 - swarm_l168_cluster_busy_gpu_fix: GOAL G2 | OUTCOME win | METRIC reviewer_defects_open 2 -> 0 (worker-reported)
 - swarm_l167_audit_AC_1798657251: GOAL G5 | OUTCOME neutral | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
+- swarm_l172_hive_gpu_throughput_fix: GOAL G3 | OUTCOME infra | METRIC cuda_probe_gates_enforced 0 -> 3 (worker-reported)
 - swarm_l170_usable_design_fix: GOAL G7 | OUTCOME win | METRIC usable_scorecard_contract_gaps 5 -> 0 (worker-reported)
 - swarm_l173_math_mine: GOAL G1 | OUTCOME neutral | METRIC math_constructs_inventoried 0 -> 31 (worker-reported)
+- swarm_l165_usable_output: GOAL G7 | OUTCOME win | METRIC long_output_256k_repetition_rate unmeasured -> 4.0e-6 (structural 256K verified; early_consistency 0.0 FAIL) (worker-reported)

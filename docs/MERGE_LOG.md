@@ -132,3 +132,5 @@
 - 2026-12-30: folded into main: swarm-l173-math-mine.
 
 - 2026-12-30: folded into main: swarm-l165-usable-output.
+
+- 2026-12-30: folded into main: swarm-l172-hive-gpu-throughput-fix.
