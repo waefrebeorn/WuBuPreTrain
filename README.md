@@ -896,3 +896,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l212-speech-duplex-slerm-fix.
 - 2026-12-31: Gate M Omni bundle fixtures are now generated in-run (self-contained), fixing E_OMNI on isolated audit runs.
 - 2026-12-31: nested multi-ball SSM docs corrected (8 params at K=2 / 2 layers) and non-tautological K=1, golden-invariant, tangent-scale checks plus matched-token A/B gate wired as Gate FJ ([docs/NESTED_MULTIBALL_SSM.md](docs/NESTED_MULTIBALL_SSM.md)).
+- 2026-12-31: Gate FE (WuBuMath geometry audit) was in the manifest but missing from `GATE_ORDER`/`SCHEDULE_ORDER`; it is scheduled again and `check_all_headers.sh` now fails gate-manifest drift (exit 11) when a gate leaves the scheduler.

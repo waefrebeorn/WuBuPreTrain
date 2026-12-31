@@ -154,3 +154,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l219_port_72a5557f: GOAL G5 | OUTCOME win | METRIC nest_transition_build_errors 6 -> 0 (worker-reported)
 - swarm_l216_audit_AL_1798705181: GOAL G5 | OUTCOME win | METRIC gate_AL_failed_checks 1 -> 0 (worker-reported)
 - swarm_l230_audit_M_1798710200: GOAL G5 | OUTCOME win | METRIC Gate_M isolated pass 0 -> 1 (self-contained fixtures)
+- swarm_l231_audit_N0_1798704256: GOAL G5 | OUTCOME win | METRIC Gate FE scheduled 0 -> 1 (worker-reported)
