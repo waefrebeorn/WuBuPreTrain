@@ -965,6 +965,33 @@ static const char *adapter_name(IngestAdapterKind kind)
     return "unknown";
 }
 
+static void source_apply_checkpoint(WuBuIngestSource *src)
+{
+    if (!src || !src->fp || src->cfg.checkpoint_path[0] == '\0') return;
+    WuBuIngestCheckpoint cp;
+    memset(&cp, 0, sizeof(cp));
+    if (wubu_ingest_checkpoint_load(src->cfg.checkpoint_path, src->source_id, &cp) != 1) {
+        return;
+    }
+    if (fseeko(src->fp, (off_t)cp.offset, SEEK_SET) != 0) return;
+    src->offset = cp.offset;
+    src->seq = cp.seq;
+    src->bytes_read = cp.bytes;
+}
+
+static void source_save_checkpoint(const WuBuIngestSource *src)
+{
+    if (!src || src->cfg.checkpoint_path[0] == '\0') return;
+    WuBuIngestCheckpoint cp;
+    memset(&cp, 0, sizeof(cp));
+    snprintf(cp.source_id, sizeof(cp.source_id), "%s", src->source_id);
+    cp.offset = src->offset;
+    cp.seq = src->seq;
+    cp.bytes = src->bytes_read;
+    cp.rejects = 0;
+    (void)wubu_ingest_checkpoint_save(src->cfg.checkpoint_path, &cp);
+}
+
 static WuBuIngestSource *source_open_common(const char *path,
                                             IngestAdapterKind kind,
                                             const WuBuIngestConfig *cfg)
@@ -989,7 +1016,9 @@ static WuBuIngestSource *source_open_common(const char *path,
 WuBuIngestSource *wubu_ingest_source_text_open(const char *path,
                                                const WuBuIngestConfig *cfg)
 {
-    return source_open_common(path, ADAPTER_TEXT, cfg);
+    WuBuIngestSource *src = source_open_common(path, ADAPTER_TEXT, cfg);
+    if (src) source_apply_checkpoint(src);
+    return src;
 }
 
 WuBuIngestSource *wubu_ingest_source_csv_open(const char *path, char delim,
@@ -1015,19 +1044,24 @@ WuBuIngestSource *wubu_ingest_source_csv_open(const char *path, char delim,
             }
         }
     }
+    source_apply_checkpoint(src);
     return src;
 }
 
 WuBuIngestSource *wubu_ingest_source_jsonl_open(const char *path,
                                                 const WuBuIngestConfig *cfg)
 {
-    return source_open_common(path, ADAPTER_JSONL, cfg);
+    WuBuIngestSource *src = source_open_common(path, ADAPTER_JSONL, cfg);
+    if (src) source_apply_checkpoint(src);
+    return src;
 }
 
 WuBuIngestSource *wubu_ingest_source_html_open(const char *path,
                                                const WuBuIngestConfig *cfg)
 {
-    return source_open_common(path, ADAPTER_HTML, cfg);
+    WuBuIngestSource *src = source_open_common(path, ADAPTER_HTML, cfg);
+    if (src) source_apply_checkpoint(src);
+    return src;
 }
 
 const char *wubu_ingest_source_adapter(const WuBuIngestSource *src)
@@ -1193,12 +1227,14 @@ int wubu_ingest_source_next(WuBuIngestSource *src, WuBuIngestRecord *out)
         }
     }
     free(line);
+    if (rc == 1) source_save_checkpoint(src);
     return rc;
 }
 
 void wubu_ingest_source_close(WuBuIngestSource *src)
 {
     if (!src) return;
+    source_save_checkpoint(src);
     if (src->fp) fclose(src->fp);
     free(src->header_line);
     free(src);
@@ -1241,7 +1277,7 @@ int wubu_ingest_frame_write(FILE *out, const WuBuIngestRecord *rec)
     put_u32(hdr + 0, WUBU_INGEST_FRAME_MAGIC);
     put_u32(hdr + 4, WUBU_INGEST_FRAME_VER);
     put_u32(hdr + 8, (uint32_t)rec->modality);
-    put_u32(hdr + 12, 0u);
+    put_u32(hdr + 12, rec->has_provenance ? WUBU_INGEST_FRAME_FLAG_PROVENANCE : 0u);
     put_u32(hdr + 16, (uint32_t)rec->payload_len);
     put_u32(hdr + 20, (uint32_t)rec->metadata_len);
     put_u32(hdr + 24, (uint32_t)(rec->offset & 0xFFFFFFFFu));
@@ -1250,12 +1286,9 @@ int wubu_ingest_frame_write(FILE *out, const WuBuIngestRecord *rec)
     put_u16(hdr + 34, rec->height > 65535u ? 65535u : (uint16_t)rec->height);
     put_u16(hdr + 36, rec->n_frames > 65535u ? 65535u : (uint16_t)rec->n_frames);
     put_u16(hdr + 38, rec->sample_rate > 65535u ? 65535u : (uint16_t)rec->sample_rate);
-    size_t slen = strlen(rec->source_id);
-    size_t llen = strlen(rec->license);
-    size_t glen = strlen(rec->lang);
-    if (slen > 255u) slen = 255u;
-    if (llen > 255u) llen = 255u;
-    if (glen > 255u) glen = 255u;
+    size_t slen = strnlen(rec->source_id, sizeof(rec->source_id) - 1u);
+    size_t llen = strnlen(rec->license, sizeof(rec->license) - 1u);
+    size_t glen = strnlen(rec->lang, sizeof(rec->lang) - 1u);
     hdr[40] = (uint8_t)slen;
     hdr[41] = (uint8_t)llen;
     hdr[42] = (uint8_t)glen;
@@ -1281,10 +1314,13 @@ int wubu_ingest_frame_read(FILE *in, WuBuIngestRecord *rec)
     if (get_u32(hdr + 0) != WUBU_INGEST_FRAME_MAGIC) return -1;
     if (get_u32(hdr + 4) != WUBU_INGEST_FRAME_VER) return -1;
     uint32_t modality = get_u32(hdr + 8);
+    uint32_t flags = get_u32(hdr + 12);
     uint32_t plen = get_u32(hdr + 16);
     uint32_t mlen = get_u32(hdr + 20);
     size_t slen = hdr[40], llen = hdr[41], glen = hdr[42];
     if (plen > (1u << 30) || mlen > (1u << 30)) return -1;
+    if (slen >= sizeof(rec->source_id) || llen >= sizeof(rec->license) ||
+        glen >= sizeof(rec->lang)) return -1;
     memset(rec, 0, sizeof(*rec));
     rec->modality = (WuBuIngestModality)modality;
     rec->offset = get_u32(hdr + 24);
@@ -1293,8 +1329,12 @@ int wubu_ingest_frame_read(FILE *in, WuBuIngestRecord *rec)
     rec->height = get_u16(hdr + 34);
     rec->n_frames = get_u16(hdr + 36);
     rec->sample_rate = get_u16(hdr + 38);
-    memcpy(rec->provenance, hdr + 52, 32u);
-    rec->has_provenance = true;
+    if (flags & WUBU_INGEST_FRAME_FLAG_PROVENANCE) {
+        memcpy(rec->provenance, hdr + 52, 32u);
+        rec->has_provenance = true;
+    } else {
+        rec->has_provenance = false;
+    }
     if (mlen > 0u) {
         rec->metadata = (char *)malloc((size_t)mlen + 1u);
         if (!rec->metadata) return -1;
@@ -1311,23 +1351,20 @@ int wubu_ingest_frame_read(FILE *in, WuBuIngestRecord *rec)
             return -1;
         }
         rec->source_id[slen] = '\0';
-        if (slen >= sizeof(rec->source_id)) rec->source_id[sizeof(rec->source_id) - 1u] = '\0';
     }
     if (llen > 0u) {
-        size_t take = llen < sizeof(rec->license) - 1u ? llen : sizeof(rec->license) - 1u;
         if (fread(rec->license, 1, llen, in) != llen) {
             wubu_ingest_record_free(rec);
             return -1;
         }
-        rec->license[take] = '\0';
+        rec->license[llen] = '\0';
     }
     if (glen > 0u) {
-        size_t take = glen < sizeof(rec->lang) - 1u ? glen : sizeof(rec->lang) - 1u;
         if (fread(rec->lang, 1, glen, in) != glen) {
             wubu_ingest_record_free(rec);
             return -1;
         }
-        rec->lang[take] = '\0';
+        rec->lang[glen] = '\0';
     }
     if (plen > 0u) {
         rec->payload = (uint8_t *)malloc((size_t)plen + 1u);
