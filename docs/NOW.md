@@ -97,13 +97,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 1b02b84; val BPC 1.8881; fineweb 2.2555
+- training on 79f925d; val BPC 1.8881; fineweb 2.2555
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Measure the wired mixed Euclidean-hyperbolic head product
 - Shared input-output geodesic vocabulary decoding (editing docs/MATH_GAP_MAP.md, scripts/wubu_geodesic_decode_ab.py)
 - Intrinsic Poincare RMSNorm and positional rotation
+- Shared input-output geodesic vocabulary decoding
+- Intrinsic Poincare RMSNorm and positional rotation (editing scripts/wubu_hyp_geom_ab.py)
 - Fix review findings: Make long context usable in the real model
 - Lorentz hyperboloid readout branch with Poincare bridge
 - Measure the wired mixed Euclidean-hyperbolic head product (measured negative: docs/PRODUCT_HEAD_SPLIT_AB.md)
@@ -117,7 +119,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing Makefile, include/wubu_continual_train.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_continual_train.c)
 - Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 - Deep math pass (nn): read every file, turn gaps into measured experiments
-- Deep math pass (math): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md, scripts/check_all_headers.sh)
+- Deep math pass (math): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
 - Deep math pass (signal): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md, scripts/check_all_headers.sh)
 - Deep math pass (core): read every file, turn gaps into measured experiments
 - Deep math pass (tests): read every file, turn gaps into measured experiments (editing README.md, docs/MATH_GAP_MAP.md)
