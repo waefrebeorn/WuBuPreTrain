@@ -1,0 +1,267 @@
+[
+  {
+    "id": "attn-window-progressive-training",
+    "goal": "G7",
+    "gap": "scorecard.context.attn_window_tokens",
+    "title": "Progressive attention-window training with a dense-resumption tail",
+    "metric": "attn_window tokens per layer (target >= 1024)",
+    "before": "live byte model attn_window=16, ctx_len=128; target 1024",
+    "sources": [
+      {
+        "title": "Long Context Pre-Training with Lighthouse Attention",
+        "url": "https://arxiv.org/abs/2605.06554",
+        "hop": "two-stage train: hierarchical selection through pretraining then a brief dense-SDPA resumption recovers dense-from-scratch loss with no new parameters"
+      },
+      {
+        "title": "Recursive Sparse Attention: Million-Token Length Extrapolation at Logarithmic Cost",
+        "url": "https://arxiv.org/abs/2611.07232",
+        "hop": "hierarchical selection + candidate-local RoPE keeps every relative distance inside the training range; trained at 32K, RULER 60.5 vs 40.0 best baseline at 1M"
+      },
+      {
+        "title": "Qwen2.5-1M Technical Report",
+        "url": "https://arxiv.org/abs/2501.15383",
+        "hop": "progressive expansion 4K->32K->64K->131K->262K at 75% max-length / 25% short mix with RoPE base (ABF) increases; RULER avg 82.3->92.7"
+      }
+    ],
+    "task": "Add a configurable --attn-window-schedule (e.g. 16,64,256,1024 over step fractions) and an --attn-window-mix-long 0.75 batch composition rule to WuBuConfig, wired on both the CPU attention loop (src/wubu_model.c) and the CUDA trainer (src/wubu_gpu_kernels.cu) behind config (default off). Per stage raise --rope-base (ABF) and resample a 75% current-max / 25% short sequence mix. Add a dense-resumption tail over the last 5% of steps so the final checkpoint uses the full 1024-token window. Emit attn_window into checkpoint KV and the scorecard artifact.",
+    "win_threshold": "real trained checkpoint reports attn_window >= 1024 tokens per layer; mean paired per-domain held-out BPC delta (arm - baseline) <= -0.010 with 95% CI upper bound < 0; no domain worse than +0.010; Pareto win at matched tokens, params and seeds (3 seeds 42/43/44, largest fitting scale-ladder rung, 50M/1B tokens if the 8 GB RTX 5050 fits else 10M/200M)."
+  },
+  {
+    "id": "long-doc-mix-length-overshoot",
+    "goal": "G7",
+    "gap": "scorecard.context.bpc_gain_32k_vs_2k",
+    "title": "Long-document + short-floor mixture with length overshoot",
+    "metric": "held-out BPC gain from 2K to 32K context (target >= 0.05)",
+    "before": "unmeasured; live model ctx_len=128 and no long-document mixture",
+    "sources": [
+      {
+        "title": "How to Train Long-Context Language Models (Effectively) (ProLong)",
+        "url": "https://arxiv.org/abs/2410.02660",
+        "hop": "~3% long data (code repositories + long books) mixed with high-quality short data; training at 1.25-8x the eval length boosts long-context results (40B tokens, 5% of Llama-3.1-1M budget)"
+      },
+      {
+        "title": "EntropyLong: Effective Long-Context Training via Predictive Uncertainty",
+        "url": "https://arxiv.org/abs/2510.02330",
+        "hop": "verify long-range dependency by checking that the far context reduces predictive entropy at high-uncertainty positions"
+      },
+      {
+        "title": "PolicyLong: Towards On-Policy Context Extension",
+        "url": "https://arxiv.org/abs/2604.07809",
+        "hop": "refresh the entropy-screened data with the current model each stage and add on-policy hard negatives; +2.54 RULER at 128K"
+      }
+    ],
+    "task": "Add --longctx-mix <long-frac> (default 0.05) and --length-overshoot <mult> (default 1.25) to the trainer and streaming mix: sample long-document rows from the data atlas long_context domain (code repositories, long books) at the configured fraction, keep a 95% high-quality short-data floor, train at overshoot x eval context, and add an entropy-verified context selector (entropy drop > 0.05 relative) behind config. Wire through both CPU and CUDA paths and into scripts/stream_parquet.py --atlas-mixture.",
+    "win_threshold": "same-checkpoint BPC(32K) gain over BPC(2K) >= 0.05 with 95% CI lower bound > 0, overall held-out BPC delta no worse than +0.005, no per-domain regression > +0.010; 3 seeds 42/43/44 at the largest fitting rung (50M/1B tokens if 8 GB fits else 10M/200M) with params, resident bytes, disk, energy/token and latency/token reported."
+  },
+  {
+    "id": "rope-base-progressive-ladder",
+    "goal": "G7",
+    "gap": "scorecard.context.bpc_monotonic_2k_to_1m",
+    "title": "Per-stage RoPE base ramp + monotonic 2K to 1M BPC ladder gate",
+    "metric": "BPC non-increasing across 2K/8K/32K/128K/1M (target == 1)",
+    "before": "unmeasured; single fixed ctx_len=128 / attn_window=16 and no ladder artifact",
+    "sources": [
+      {
+        "title": "Qwen2.5-1M Technical Report",
+        "url": "https://arxiv.org/abs/2501.15383",
+        "hop": "RoPE base 10k->1M->5M->10M with progressive 64K/131K/262K stages; RULER avg 86.8->92.5->92.7"
+      },
+      {
+        "title": "Recursive Sparse Attention",
+        "url": "https://arxiv.org/abs/2611.07232",
+        "hop": "candidate-local positions keep every query-key distance under 4096 after training at 32K"
+      },
+      {
+        "title": "How to Train Long-Context Language Models (Effectively)",
+        "url": "https://arxiv.org/abs/2410.02660",
+        "hop": "per-length robust evaluation ladder (HELMET/RULER), and check short-context BPC is preserved"
+      }
+    ],
+    "task": "Extend the existing --ctx-schedule ramp to also step --rope-base per stage (configurable list, e.g. 10000,1000000,5000000,10000000) behind a WuBuConfig flag wired in CPU+CUDA forward; emit a per-length BPC ladder artifact obj/gate/ctx_ladder.json from wubu_fast --eval carried-state at 2K/8K/32K/128K/1M on one held-out slice, and gate the scorecard on non-increasing BPC.",
+    "win_threshold": "monotonic non-increasing BPC across all five lengths (ladder gate == 1), BPC(1M) <= BPC(2K) - 0.05, short-context held-out BPC no worse than +0.005; 3 seeds at the largest fitting rung."
+  },
+  {
+    "id": "ruler-multihop-var-tracking-synth",
+    "goal": "G7",
+    "gap": "scorecard.context.multi_hop_ruler_1m",
+    "title": "Synthetic multi-hop variable-tracking curriculum (RULER-style)",
+    "metric": "RULER multi-hop tracing accuracy at 1M (target >= 0.80)",
+    "before": "unmeasured; no multi-hop synthetic training data",
+    "sources": [
+      {
+        "title": "RULER: What's the Real Context Size of Your Long-Context Language Models?",
+        "url": "https://github.com/NVIDIA/RULER",
+        "hop": "13 tasks in 4 families (retrieval, multi-hop tracing, aggregation, QA); NIAH is too easy, multi-hop tracing is the discriminating family"
+      },
+      {
+        "title": "Scaling Instruction-Tuned LLMs to Million-Token Contexts via Hierarchical Synthetic Data Generation",
+        "url": "https://arxiv.org/abs/2504.12637",
+        "hop": "hierarchical chunk summaries generate multi-hop QAs across 2-4 chunks and multi-document contexts"
+      },
+      {
+        "title": "Generalizing From Short to Long: Effective Data Synthesis for Long-Context Instruction Tuning",
+        "url": "https://arxiv.org/abs/2502.15592",
+        "hop": "short-context synthetic instruction data generalizes to long-context tasks"
+      }
+    ],
+    "task": "Add a deterministic C11 + Python generator for RULER-style multi-hop variable tracking (chain-of-variables tracing and common-word/frequent-word extraction) to scripts/wubu_longctx_train.py and the ingest path, with distractor chains; mix at 5% of long-context windows behind --ruler-multihop-frac, wired into the training stream (CPU+CUDA), and emit held-out multi-hop eval items at 1M.",
+    "win_threshold": "RULER multi-hop accuracy at 1M >= 0.80 (n >= 50, p < 0.05 vs chance), no overall held-out BPC regression (<= +0.005), no per-domain regression > +0.010; 3 seeds at the largest fitting rung."
+  },
+  {
+    "id": "niah-multineedle-hardcurriculum",
+    "goal": "G7",
+    "gap": "scorecard.context.multi_needle_niah_1m",
+    "title": "Multi-needle NIAH curriculum with depth buckets, distractors and entropy-verified context",
+    "metric": "multi-needle NIAH accuracy at 1M (target >= 0.90; current 2/4 = 50%, p = 0.2617)",
+    "before": "2/4 = 50% (p = 0.2617), CONFIRMED_WEAKNESS",
+    "sources": [
+      {
+        "title": "Qwen2.5-1M Technical Report",
+        "url": "https://arxiv.org/abs/2501.15383",
+        "hop": "synthetic long-range tasks: fill-in-the-middle, keyword/position retrieval, paragraph reordering; 75% max-length / 25% short mix"
+      },
+      {
+        "title": "EntropyLong: Effective Long-Context Training via Predictive Uncertainty",
+        "url": "https://arxiv.org/abs/2510.02330",
+        "hop": "entropy-reduction verification accepts a context only when it reduces prediction entropy"
+      },
+      {
+        "title": "How to Train Long-Context Language Models (Effectively)",
+        "url": "https://arxiv.org/abs/2410.02660",
+        "hop": "continued training with a small long-data fraction mixed into short data is required for robust NIAH"
+      }
+    ],
+    "task": "Extend the existing scripts/wubu_longctx_train.py synthetic needle corpus with 10/50/90% depth buckets, multi-needle k in 4..16, planted distractors and entropy-verified context pairing; wire the curated fraction behind --longctx-needle-frac (default off) into the same trainer that feeds both CPU and CUDA steps; evaluate through scripts/wubu_longctx_1m_live.py multi-needle at 1M.",
+    "win_threshold": "multi-needle NIAH at 1M >= 0.90 (n >= 16, p < 0.05 vs 4-way chance 0.25) on a real trained checkpoint; overall held-out BPC delta <= +0.005; 3 seeds at the largest fitting rung."
+  },
+  {
+    "id": "agentic-toolcall-trajectory-adapter",
+    "goal": "G7",
+    "gap": "scorecard.agentic.bfcl_v3_overall",
+    "title": "Verifiable synthetic tool-call trajectory adapter and schema gate",
+    "metric": "BFCL v3 overall accuracy (target >= 50.0), structured call valid rate (target >= 0.99)",
+    "before": "unmeasured; no BFCL/tool-call training adapter",
+    "sources": [
+      {
+        "title": "Trajectory2Task: Training Robust Tool-Calling Agents with Synthesized Yet Verifiable Data for Complex User Intents",
+        "url": "https://arxiv.org/abs/2601.20144",
+        "hop": "synthesizes verifiable multi-turn tool-call trajectories from complex user intents"
+      },
+      {
+        "title": "EigenData: A Self-Evolving Multi-Agent Platform for Function-Calling Data Synthesis, Auditing, and Repair",
+        "url": "https://arxiv.org/abs/2603.05553",
+        "hop": "audits and repairs synthesized function-calling data"
+      },
+      {
+        "title": "Environment-free Synthetic Data Generation for API-Calling Agents",
+        "url": "https://arxiv.org/abs/2607.16900",
+        "hop": "generates API-calling trajectories without a full environment"
+      }
+    ],
+    "task": "Add scripts/wubu_ingest_toolcall.py emitting BFCL-style JSONL (tool schemas, calls, multi-turn tool responses) with deterministic schema validation that rejects any invalid call (gate valid rate >= 0.99) and wire it as a data-atlas sft_rlvr/agent_tool source at 2-5% mixture behind --toolcall-mix; feed the existing chat/tool format used by wubu_fast and evaluate with scripts/wubu_qwen_eval.py --bfcl.",
+    "win_threshold": "BFCL v3 overall >= 50.0% (n >= 100) and structured call valid rate >= 0.99; no overall held-out BPC regression (<= +0.005); 3 seeds at the largest fitting rung."
+  },
+  {
+    "id": "knowledge-mixed-training-fact-recall",
+    "goal": "G7",
+    "gap": "scorecard.knowledge.mmlu_5shot",
+    "title": "Mixed knowledge injection with paraphrase QA and retrieval evidence",
+    "metric": "MMLU 5-shot accuracy (target >= 52.81)",
+    "before": "unmeasured; no knowledge-qa training mixture or calibration artifact",
+    "sources": [
+      {
+        "title": "Understanding Fact Recall in Language Models: Why Two-Stage Training Encourages Memorization but Mixed Training Teaches Knowledge",
+        "url": "https://arxiv.org/abs/2505.16178",
+        "hop": "mixed training teaches generalizable fact recall while two-stage fine-tuning memorizes"
+      },
+      {
+        "title": "From Memorization to Absorption: Mixed-Policy RL for Continual Knowledge Injection",
+        "url": "https://arxiv.org/abs/2608.25243",
+        "hop": "mixed-policy continuation avoids pure memorization of injected facts"
+      },
+      {
+        "title": "Train for Truth, Keep the Skills: Binary Retrieval-Augmented Reward Mitigates Hallucinations",
+        "url": "https://arxiv.org/abs/2510.17733",
+        "hop": "binary retrieval-augmented reward keeps existing skills while improving grounded recall"
+      }
+    ],
+    "task": "Add a knowledge-qa data-atlas domain mixture (entity-relation QA with paraphrases and retrieved evidence) plus a mixed-training objective (fact QA + general text mixed per batch, not two-stage) behind --knowledge-mix; emit a held-out MMLU/TriviaQA calibration artifact and abstention AUROC from the real model path; wire CPU+CUDA training.",
+    "win_threshold": "MMLU 5-shot >= 52.81% (n >= 200, p < 0.05) and abstention AUROC >= 0.80; no overall held-out BPC regression (<= +0.005); 3 seeds at the largest fitting rung."
+  },
+  {
+    "id": "long-output-repetition-guard",
+    "goal": "G7",
+    "gap": "scorecard.output.repetition_rate_256k",
+    "title": "Antislop data filtering plus short-horizon process supervision for 256K output",
+    "metric": "256K generation repetition rate (target <= 0.05) and early consistency (target >= 0.80)",
+    "before": "unmeasured; stream-gen ring exists but no coherence raster",
+    "sources": [
+      {
+        "title": "LongWriter-Zero: Mastering Ultra-Long Text Generation via Reinforcement Learning",
+        "url": "https://arxiv.org/abs/2506.18841",
+        "hop": "length/quality/structure reward models for ultra-long generation"
+      },
+      {
+        "title": "Breaking the Long Horizon: Short-Horizon Process Supervision for Long-Form Generation",
+        "url": "https://arxiv.org/abs/2611.27348",
+        "hop": "short-horizon process supervision instead of a single outcome reward"
+      },
+      {
+        "title": "Antislop: A Comprehensive Framework for Identifying and Eliminating Repetitive Patterns in Language Models",
+        "url": "https://arxiv.org/abs/2510.15061",
+        "hop": "detects and filters repetitive phrase patterns"
+      }
+    ],
+    "task": "Add an anti-slop corpus filter to scripts/build_data_atlas.py (drop documents with repeated 10-gram fraction > 0.05), a configurable --repeat-penalty decode/train term in CPU+CUDA softmax, and a short-horizon process-supervision objective (per 4K-chunk reward, configurable) wired behind config; evaluate with wubu_fast --stream-gen 262144 and emit the repetition/early-consistency artifact.",
+    "win_threshold": "repetition_rate_256k <= 0.05 and early_consistency_256k >= 0.80 on a real generation run, no overall held-out BPC regression (<= +0.005); 3 seeds at the largest fitting rung."
+  },
+  {
+    "id": "omni-unified-mixture-curriculum",
+    "goal": "G7",
+    "gap": "scorecard.modality.cross_modal_image_text_r1",
+    "title": "Shared-modality mixture curriculum for the existing canvas codec",
+    "metric": "cross-modal image-text R@1 (target >= 0.50) and image recognition VQAv2 (target >= 62.4)",
+    "before": "unmeasured; canvas codec roundtrip gate passes (image31.55 audio46.19 video30.53 dB) but no trained cross-modal mixture",
+    "sources": [
+      {
+        "title": "Towards Physics of Multimodal Pretraining: Knowledge Flow, Modality Synergy, Early Unification, and Recipes",
+        "url": "https://arxiv.org/abs/2608.05000",
+        "hop": "early unification + modality synergy recipes for unified multimodal pretraining"
+      },
+      {
+        "title": "Scaling Laws for Multimodal Data Mixtures",
+        "url": "https://arxiv.org/abs/2610.14423",
+        "hop": "scaling laws over multimodal data mixture weights"
+      },
+      {
+        "title": "When Does Sharing Work? Scaling a Shared SigLIP2 Across Image, Video, Audio, and Audio-Visual Representations",
+        "url": "https://arxiv.org/abs/2611.05406",
+        "hop": "one shared encoder across image/video/audio with modality-shared contrastive targets"
+      }
+    ],
+    "task": "Add per-modality mixture weights and a staged curriculum to data/atlas + scripts/stream_parquet.py (vision_rgb, video_omni, audio_speech floors) behind --omni-mix, and wire the existing wubu_omni_canvas codec (text/image/audio/video token streams) into the shared training step (CPU+CUDA) so all modalities train in one manifold; emit a cross-modal image-text retrieval R@1 artifact and VQAv2 recognition artifact.",
+    "win_threshold": "cross_modal_image_text_r1 >= 0.50 (n >= 200, p < 0.05) and image recognition VQAv2 >= 62.4; no text held-out BPC regression (<= +0.005); 3 seeds at the largest fitting rung."
+  },
+  {
+    "id": "atlas-domain-bpc-measurement",
+    "goal": "G7",
+    "gap": "domain_bpc.measured_domains",
+    "title": "Materialize all 13 atlas val shards and measure per-domain held-out BPC",
+    "metric": "atlas domains with a measured held-out BPC (target >= 13; current 0)",
+    "before": "0/13 val shards on disk, 0/13 domains measured (obj/gate/domain_bpc.json absent)",
+    "sources": [
+      {
+        "title": "How to Train Long-Context Language Models (Effectively)",
+        "url": "https://arxiv.org/abs/2410.02660",
+        "hop": "robust per-task evaluation suite instead of pooled perplexity only"
+      },
+      {
+        "title": "Qwen2.5-1M Technical Report",
+        "url": "https://arxiv.org/abs/2501.15383",
+        "hop": "per-length/per-stage RULER tables drive the next stage rather than a single pooled number"
+      }
+    ],
+    "task": "Wire scripts/build_data_atlas.py --materialize-val to write the 13 data/val/atlas_*.txt shards from the pinned atlas offsets and make scripts/data_cron.py --daily-bpc run wubu_fast --eval on each shard for a real checkpoint, emitting obj/gate/domain_bpc.json; add per-domain val shards and their hashes to the ledger and decontaminate any new ingest against them.",
+    "win_threshold": "13/13 domains measured with finite held-out BPC in obj/gate/domain_bpc.json on a real checkpoint, no pooled held-out BPC regression (<= +0.005) vs the matched control; 3 seeds."
+  }
+]

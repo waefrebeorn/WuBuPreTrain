@@ -1,0 +1,347 @@
+{
+  "audit.header_gate": {
+    "current": 1,
+    "distance": 0.0,
+    "status": "pass"
+  },
+  "board.confirmed_weakness_charges": {
+    "current": 3,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "data.covered_targets": {
+    "current": 40,
+    "distance": 0.0,
+    "status": "pass"
+  },
+  "data.uncovered_targets": {
+    "current": 0,
+    "distance": 0.0,
+    "status": "pass"
+  },
+  "data_atlas.val_shards_present": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "domain_bpc.agent_tool": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.audio_speech": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.code": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.knowledge_qa": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.long_context": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.math": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.measured_domains": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "domain_bpc.multilingual": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.sft_rlvr": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.stem_books": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.synthetic_cot": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.video_omni": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.vision_rgb": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "domain_bpc.web_edu": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "gpu.device_parity_documented": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "gpu.device_toolchain_available": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "gpu.recorded_tok_s": {
+    "current": 121154.22,
+    "distance": 1.0,
+    "status": "measured"
+  },
+  "math.unwired_or_missing_constructs": {
+    "current": 707,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "qwen_eval.measured_benchmarks": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "qwen_eval.unmeasured_benchmarks": {
+    "current": 15,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "scorecard.agentic.bfcl_v3_overall": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.agentic.error_recovery_rate": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.agentic.ifeval_strict_prompt": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.agentic.multi_step_tool_success": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.agentic.structured_call_valid_rate": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.capacity.checkpoint_max_bytes": {
+    "current": 2147483648,
+    "distance": 0.875,
+    "status": "fail"
+  },
+  "scorecard.capacity.max_layers_supported": {
+    "current": 16,
+    "distance": 0.555556,
+    "status": "fail"
+  },
+  "scorecard.capacity.max_vocab_supported": {
+    "current": 320,
+    "distance": 0.990234,
+    "status": "fail"
+  },
+  "scorecard.capacity.total_params": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.capacity.weight_resident_bytes": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.attn_window_tokens": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.bpc_gain_32k_vs_2k": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.bpc_monotonic_2k_to_1m": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.multi_hop_ruler_1m": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.multi_needle_niah_1m": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.native_window_tokens": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.pager_needle_topk_1m": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.pager_payload_verified_1m": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.context.ruler_13task_avg_1m": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.knowledge.abstention_auroc": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.knowledge.arc_c": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.knowledge.arc_e": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.knowledge.calibration_ece": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.knowledge.mmlu_5shot": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.knowledge.retrieval_gain_pp": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.knowledge.triviaqa_5shot": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.audio_generation_mos_ljsspeech": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.audio_recognition_wer_librispeech": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.cross_modal_image_text_r1": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.grokking_heldout_jump_pp": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.grokking_sustained": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.image_generation_fid_cifar10": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.image_recognition_vqav2": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.video_generation_cider_msrvtt": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.modality.video_recognition_ucf101": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.output.early_consistency_256k": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.output.max_generation_tokens": {
+    "current": 524288,
+    "distance": 0.0,
+    "status": "pass"
+  },
+  "scorecard.output.repetition_rate_256k": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.output.stream_ring_bounded": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "scorecard.output.stream_throughput_tok_s": {
+    "current": null,
+    "distance": 1.0,
+    "status": "unmeasured"
+  },
+  "weakness.d10": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "weakness.d11": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "weakness.d12": {
+    "current": 0,
+    "distance": 1.0,
+    "status": "fail"
+  },
+  "weakness.niah_live_recall": {
+    "current": 0.5,
+    "distance": 0.444444,
+    "status": "fail"
+  }
+}
