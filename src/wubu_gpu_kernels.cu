@@ -1770,6 +1770,74 @@ __global__ void wubu_t_alpha_grad_kernel(const double *d_ch, const float *alpha_
     }
 }
 
+/* Exact gradient of the golden-ratio nested-shell spread/floor objective with
+ * respect to each scalar per-shell curvature alpha_l (CPU parity). */
+static __device__ __forceinline__ double wubu_t_shell_curv_from_alpha(
+    double alpha, double c_min_base, double c_min_ratio, unsigned int layer)
+{
+    double sp;
+    if (alpha > 25.0) sp = alpha;
+    else if (alpha < -25.0) sp = exp(alpha);
+    else sp = log1p(exp(alpha));
+    const double fl = c_min_base * pow(c_min_ratio, (double)layer);
+    const double eps = (fl * 1e-6 > DBL_EPSILON * 64.0) ? fl * 1e-6
+                                                       : DBL_EPSILON * 64.0;
+    const double upper = 1.0 / (1.0 + eps);
+    double c = sp + fl;
+    if (!isfinite(c) || c < eps) c = eps;
+    if (c > upper) c = upper;
+    return c;
+}
+
+__global__ void wubu_t_shell_curv_grad_kernel(
+    const float *__restrict__ params, float *__restrict__ grad,
+    size_t off_layers, size_t layer_stride, size_t lo_alpha_c,
+    unsigned int L, double c_min_base, double c_min_ratio,
+    double shell_scale, double shell_lambda,
+    unsigned int step, unsigned int warmup, double decay)
+{
+    unsigned int l = blockIdx.x * blockDim.x + threadIdx.x;
+    if (l >= L) return;
+    const double s = (shell_scale > 0.0) ? shell_scale : 1.0;
+    const double logs = log(s);
+    const double base = 2.0 * c_min_base;
+    const double fl = c_min_base * pow(c_min_ratio, (double)l);
+    const double eps = (fl * 1e-6 > DBL_EPSILON * 64.0) ? fl * 1e-6
+                                                       : DBL_EPSILON * 64.0;
+    const double upper = 1.0 / (1.0 + eps);
+    const size_t idx = off_layers + (size_t)l * layer_stride + lo_alpha_c;
+    const double alpha = (double)params[idx];
+    const double c = wubu_t_shell_curv_from_alpha(alpha, c_min_base, c_min_ratio, l);
+    const double t_eff = ((double)step > (double)warmup)
+                       ? ((double)step - (double)warmup) : 0.0;
+    const double sched = (decay > 0.0) ? exp(-decay * t_eff) : 1.0;
+    double target = base * pow(s, (double)l) * sched;
+    if (target < fl) target = fl;
+    if (target > upper) target = upper;
+    if (target < 1e-30) target = 1e-30;
+    const double dl = log(c) - log(target);
+    double gc = (2.0 * dl) / c;
+    if (l + 1u < L) {
+        const size_t idx2 = off_layers + (size_t)(l + 1u) * layer_stride + lo_alpha_c;
+        const double c2 = wubu_t_shell_curv_from_alpha((double)params[idx2],
+                                                       c_min_base, c_min_ratio, l + 1u);
+        const double dr = log(c2) - log(c) - logs;
+        gc += (-2.0 * dr) / c;
+    }
+    if (l > 0u) {
+        const size_t idx0 = off_layers + (size_t)(l - 1u) * layer_stride + lo_alpha_c;
+        const double c0 = wubu_t_shell_curv_from_alpha((double)params[idx0],
+                                                       c_min_base, c_min_ratio, l - 1u);
+        const double dr = log(c) - log(c0) - logs;
+        gc += (2.0 * dr) / c;
+    }
+    if (c < fl) {
+        const double df = (fl - c) / fl;
+        gc += (-2.0 * df) / fl;
+    }
+    grad[idx] += (float)(shell_lambda * gc * wubu_t_sigmoid(alpha));
+}
+
 /* --- SwiGLU forward/backward --------------------------------------------- */
 __global__ void wubu_t_swiglu_kernel(const float *g, const float *up, float *m, size_t n)
 {
@@ -3767,6 +3835,8 @@ struct WuBuGpuTrainer {
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
+    double shell_scale, shell_spread_lambda, shell_schedule_decay;
+    uint32_t shell_schedule_warmup;
     int product_head_split;
     float rope_base, ctx_scale;
     int hyp_rmsnorm, hyp_rope;
@@ -5362,6 +5432,8 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "loop sharing/injection unsupported by CUDA trainer";
     } else if (cfg->doc_reset_byte != 0u) {
         why = "document reset unsupported by CUDA trainer";
+    } else if (cfg->curv_moe_experts != 0u) {
+        why = "curv-moe sparse experts unsupported by CUDA trainer (host-only)";
     } else if (cfg->loxorel != 0u || cfg->mp2s != 0u ||
                cfg->einstein_readout != 0u || cfg->lorentz_readout != 0u) {
         why = "loxorel / mp2s / einstein / lorentz readout unsupported by CUDA trainer";
@@ -5479,6 +5551,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     }
     tr->c_min_base = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     tr->c_min_ratio = (m->cfg.c_min_ratio > 0.0f) ? (double)m->cfg.c_min_ratio : 1.6180339887498949;
+    tr->shell_scale = (m->cfg.shell_scale > 0.0f) ? (double)m->cfg.shell_scale : 1.0;
+    tr->shell_spread_lambda = (m->cfg.shell_spread_lambda > 0.0f)
+                            ? (double)m->cfg.shell_spread_lambda : 0.0;
+    tr->shell_schedule_warmup = (uint32_t)m->cfg.shell_schedule_warmup;
+    tr->shell_schedule_decay = (m->cfg.shell_schedule_decay > 0.0f)
+                             ? (double)m->cfg.shell_schedule_decay : 0.0;
     tr->tangent_beta = (double)m->cfg.tangent_beta;
     tr->product_head_split = (int)m->cfg.product_head_split;
     tr->lambda_conf = (m->cfg.lambda_conf > 0.0f) ? (double)m->cfg.lambda_conf : 0.0;
@@ -5872,6 +5950,16 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     }
 
     float *active_grad = chunked ? tr->d_grad_acc : tr->d_grad;
+    if (tr->shell_spread_lambda > 0.0 && tr->L > 0u) {
+        unsigned int sblock = 32u;
+        unsigned int sgrid = (unsigned int)((tr->L + sblock - 1u) / sblock);
+        wubu_t_shell_curv_grad_kernel<<<sgrid, sblock>>>(
+            tr->d_params, active_grad, tr->off_layers, tr->layer_stride,
+            tr->lo_alpha_c, (unsigned int)tr->L, tr->c_min_base, tr->c_min_ratio,
+            tr->shell_scale, tr->shell_spread_lambda, (unsigned int)tr->adam_step,
+            tr->shell_schedule_warmup, tr->shell_schedule_decay);
+        if (cuda_launch_checked() != 0) return -1;
+    }
     if (cudaMemset(tr->d_scalar + 2, 0, sizeof(double)) != cudaSuccess) return -1;
     {
         unsigned int block = 256u;

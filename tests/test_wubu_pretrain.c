@@ -10055,6 +10055,17 @@ static void test_lorentz_readout_branch(void)
           wubu_load(&m_rt, ckpt_off) == 0 &&
           m_rt.cfg.lorentz_readout == 0u,
           "Lorentz-off checkpoint round-trip keeps flag off");
+
+    /* Warm-start config override can flip the flag for matched A/B arms */
+    {
+        WuBuConfig ov = m_rt.cfg;
+        ov.lorentz_readout = 1u;
+        WuBuModel m_ov;
+        CHECK(wubu_load_with_config(&m_ov, ckpt_off, &ov) == 0 &&
+              m_ov.cfg.lorentz_readout == 1u,
+              "Lorentz warm-start override enables branch from flag-off checkpoint");
+        wubu_free(&m_ov);
+    }
     (void)loss;
 }
 

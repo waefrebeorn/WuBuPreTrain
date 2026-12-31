@@ -40,6 +40,7 @@ double wubu_riem_conformal(double c, const double *x, size_t d);
 void   wubu_riem_project(double c, double *x, size_t d, double margin);
 void   wubu_riem_exp_map(double c, const double *x, const double *v, double *out, size_t d);
 void   wubu_riem_log_map(double c, const double *x, const double *y, double *out, size_t d);
+void   wubu_riem_mobius_add(double c, const double *u, const double *v, double *out, size_t d);
 void   wubu_riem_parallel_transport(double c, const double *x, const double *y,
                                     const double *v, double *out, size_t d);
 double wubu_riem_distance(double c, const double *x, const double *y, size_t d);

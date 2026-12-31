@@ -2,9 +2,11 @@
 
 Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Function-level inventory of all 510 WuBuMath exports: [`docs/math/MATH_INVENTORY.md`](docs/math/MATH_INVENTORY.md). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json). Token-level hyperbolic/Euclidean/spherical curvature router (off by default; CPU A/B measured, GPU gate open): [`docs/CURVATURE_TOKEN_ROUTER.md`](docs/CURVATURE_TOKEN_ROUTER.md).
 
-Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json)).
+Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations and counts gated by `tests/test_signal_inventory.py`, gate FG).
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
+
+Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral) and CUDA gradient: [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
@@ -780,6 +782,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
+- 2026-12-31: added `--curv-moe-experts/--curv-moe-topk` HELM-MiCE sparse per-expert Poincare-curvature experts in the live FFN path (default off; CPU 3-seed 2M-token pilot negative on the strict rule: −0.0739 BPC vs active-matched dense but no Pareto win and not significant vs Euclidean-MoE) ([docs/CURV_MOE_PILOT.md](docs/CURV_MOE_PILOT.md)).
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
@@ -827,10 +830,23 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
-- 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
+- 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
+- 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; off by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
+- 2026-12-31: opt-in Lorentz hyperboloid readout (`--lorentz-readout`, default off) wired with exact Poincare↔hyperboloid maps, Minkowski scoring and analytic gradients; CPU pilot +0.0009 BPC worse and slower, GPU A/B pending ([docs/LORENTZ_READOUT.md](docs/LORENTZ_READOUT.md)).
 
-- 2026-12-31: folded into main: swarm-l190-math-deep-tests.
+- 2026-12-31: folded into main: swarm-l196-math-manifold-fd-metric-selfcheck, swarm-l180-math-lorentz-readout-branch, swarm-l197-math-deep-signal-fix, swarm-l192-math-nested-ball-curvature-ladder.
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 
 - 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired CPU+CUDA, default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l200-data-atlas.
+
+- 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
+
+- 2026-12-31: data atlas now records per-column media modalities/codecs from Parquet footers and streams inline image/audio/video bytes through the WBOF adapter ([docs/DATA_ATLAS.md](docs/DATA_ATLAS.md)).
+
+- 2026-12-31: folded into main: swarm-l200-data-atlas, swarm-l193-math-nested-multiball-ssm, swarm-l195-beast-box-absorb-fix.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
+
+- 2026-12-31: folded into main: swarm-l200-data-atlas.

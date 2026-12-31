@@ -154,6 +154,9 @@ typedef struct WuBuConfig {
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t geo_audit;             /* 1 = run the WuBuMath geometry invariant audit every N steps */
+    uint32_t geo_audit_every;       /* N > 0: steps between geometry audits (default 100) */
+    float    geo_audit_tol;         /* relative-error tolerance for the geometry audit (default 1e-4) */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
     uint32_t curv_router;           /* 0 off, 1 top-1, 2 top-2 hyperbolic/Euclidean/spherical token routing */
     float    curv_router_bal;       /* curvature-router balancing loss coefficient (Switch form) */
@@ -227,6 +230,14 @@ typedef struct WuBuConfig {
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
     uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
+    /* Golden-ratio nested-shell curvature ladder (off by default: shell_scale=1.0).
+     * shell_scale > 0 and != 1 initializes per-shell curvature c_l = 2*c_min_base*shell_scale^l
+     * (preserving the layer curvature floor), and shell_spread_lambda > 0 adds an exact
+     * objective over the log-capital ratio spread, a schedule target and the floor. */
+    float    shell_scale;           /* per-shell curvature scale factor (1.0 = off, --shell-scale) */
+    float    shell_spread_lambda;   /* spread/floor objective weight (0 = off, --shell-spread-lambda) */
+    uint32_t shell_schedule_warmup; /* curvature schedule warmup steps (0 = no warmup) */
+    float    shell_schedule_decay;  /* per-step exponential schedule decay (0 = off) */
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -242,6 +253,14 @@ typedef struct WuBuConfig {
     uint32_t output_ngram_ban;         /* n>=2: hard-ban already-emitted n-grams */
     float    output_drift_clip;        /* >0.0: L2 ceiling on carried hidden state */
     uint32_t output_drift_interval;    /* >0: enforce the drift clip every K steps */
+    /* Mixture-of-curvature sparse FFN (HELM-MiCE). All 0 = exact parity. */
+    uint32_t curv_moe_experts;         /* E > 0: routed Poincare experts per layer */
+    uint32_t curv_moe_topk;            /* k active experts per token (0 -> 1) */
+    uint32_t curv_moe_euclid;          /* 1: Euclidean-MoE control arm */
+    float    curv_moe_temp;            /* router temperature (> 0, default 1) */
+    float    curv_moe_balance;         /* auxiliary load-balance weight */
+    float    curv_moe_curv_init;       /* initial expert curvature (0 -> floor) */
+    float    curv_moe_bias_rate;       /* aux-loss-free bias step rate (>0 enables) */
     /* Shared input/output Poincare geodesic vocabulary decoding (off by default).
      * logits[t,v] = -d_c(exp_0^c(xf_t), exp_0^c(emb_v))^2 / tau with a learned
      * positive tau = exp(log_tau) clamped to [tau_min, tau_max] and a squared
@@ -253,6 +272,13 @@ typedef struct WuBuConfig {
     float    geodesic_tau_max;         /* upper clamp for the learned tau */
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
 } WuBuConfig;
+
+/* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
+ * `ctx` is the trailing context ending at the current position; the callback
+ * may add to `logits[vocab]` in place.  Used by generation and inference eval,
+ * never by training. */
+typedef int (*WuBuLogitBiasFn)(void *user, const uint8_t *ctx, size_t ctx_len,
+                               double gain, float *logits, uint32_t vocab);
 
 typedef struct WuBuModel {
     WuBuConfig cfg;
@@ -375,6 +401,9 @@ typedef struct WuBuModel {
     size_t         lo_ssm_gate_b;
     size_t         lo_ssm_in_w;
     size_t         lo_ssm_in_b;
+    /* Mixture-of-curvature expert router offsets (SIZE_MAX when disabled) */
+    size_t         lo_moe_proto;         /* E * D expert centroids */
+    size_t         lo_moe_curv;          /* E raw expert curvatures */
     /* Nested multi-ball SSM per-layer offsets (SIZE_MAX when nested_balls == 1) */
     size_t         lo_ssm_nested_curv;
     size_t         lo_ssm_nested_gate;
@@ -385,7 +414,17 @@ typedef struct WuBuModel {
     uint32_t       mother_seed_tensors_absorbed;
     float          mother_seed_spectral_energy;
     void          *distill;              /* Plato's Key manifold distillation state (NULL when off) */
+    /* Optional live logit-bias readout hook (runtime only; never serialized). */
+    WuBuLogitBiasFn logit_bias_fn;
+    void           *logit_bias_user;
+    double          logit_bias_gain;
+    uint32_t        logit_bias_ctx_window;
 } WuBuModel;
+
+/* Install or clear the runtime logit-bias hook.  `ctx_window` is the number of
+ * trailing context bytes passed to the callback (0 = no context). */
+void wubu_model_set_logit_bias(WuBuModel *m, WuBuLogitBiasFn fn, void *user,
+                               double gain, uint32_t ctx_window);
 
 /* ------------------------------------------------------------------------- *
  * Plato's Key Manifold Distillation ("Manifold Theft").
@@ -829,6 +868,11 @@ int wubu_train(WuBuModel *m,
                     const WuBuTrainConfig *tcfg,
                     WuBuTrainStats *out_stats);
 
+/* Live WuBuMath geometry audit hook: runs the invariant audit against the
+ * model's current curvature when cfg.geo_audit is set. Returns 0 on pass,
+ * 1 on audit failure, -1 on invalid state. Never mutates model parameters. */
+int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step);
+
 /* Zero-download bounded-RAM streaming pretraining from stdin/pipe (Parquet -> UTF-8) */
 int wubu_train_stream(WuBuModel *m,
                            FILE *stream_in,
@@ -906,6 +950,12 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg);
  * checkpoints written before those fields joined the fingerprint. New saves use
  * wubu_config_fingerprint(); genuine architecture mismatches still fail both. */
 uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg);
+
+/* Golden-ratio nested-shell curvature initialization and exact spread/floor objective. */
+double wubu_shell_curvature_init(const WuBuConfig *cfg, uint32_t layer);
+double wubu_shell_curvature_objective(const WuBuConfig *cfg, const double *curv,
+                                      double *grad_curv, uint32_t n_layers,
+                                      uint64_t step);
 
 /* Atomic journaled checkpoint save + FNV-1a checksummed load & mmap zero-copy load */
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);
@@ -1141,6 +1191,10 @@ typedef struct {
     double contained_fraction; /* fraction of positions strictly < 1.0 - eps */
     size_t positions_checked;
 } WuBuBallContainmentReport;
+
+/* Per-layer routed-token load report for the curv_moe sparse experts. */
+int wubu_curv_moe_load_probe(const WuBuModel *m, const uint8_t *data, size_t data_len,
+                             int max_seqs, double *out_loads, size_t cap);
 
 int wubu_eval_bytes_nograd(const WuBuModel *m,
                            const uint8_t *data,
