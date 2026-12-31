@@ -2892,10 +2892,16 @@ static void compute_layout(WuBuModel *m)
     } else {
         m->off_geo_tau = SIZE_MAX;
     }
-    /* Lorentz readout mixture scalars: allocated unconditionally so Lorentz-on and
-     * Lorentz-off arms share an identical parameter count for matched A/B runs. */
-    m->off_lorentz_mix   = off; off += 1u;
-    m->off_lorentz_scale = off; off += 1u;
+    /* Lorentz readout mixture scalars: opt-in only, absent from the layout (and
+     * checkpoint file) unless lorentz_readout is enabled so existing checkpoints
+     * keep their original parameter layout and load unchanged. */
+    if (m->cfg.lorentz_readout != 0u) {
+        m->off_lorentz_mix   = off; off += 1u;
+        m->off_lorentz_scale = off; off += 1u;
+    } else {
+        m->off_lorentz_mix   = SIZE_MAX;
+        m->off_lorentz_scale = SIZE_MAX;
+    }
 
     if (m->cfg.n_loops > 1u && m->cfg.loop_attn_res != 0u) {
         m->off_loop_res_w = off; off += (size_t)m->cfg.n_loops;
@@ -3439,7 +3445,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         float *lw = m->params + m->off_loop_res_w;
         for (uint32_t k = 0; k < m->cfg.n_loops; k++) lw[k] = 0.0f;
     }
-    {
+    if (m->off_lorentz_mix != SIZE_MAX && m->off_lorentz_scale != SIZE_MAX) {
         /* Mixture starts near the existing Poincare readout (default g ~ 0.0025). */
         float mix0 = m->cfg.lorentz_mix_init;
         if (mix0 == 0.0f || !isfinite(mix0)) mix0 = -6.0f;
@@ -15035,8 +15041,10 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_geo_tau != SIZE_MAX) {
         ADD_TENSOR("geo_tau", m->off_geo_tau, 1u);
     }
-    ADD_TENSOR("lorentz_mix",   m->off_lorentz_mix,   1u);
-    ADD_TENSOR("lorentz_scale", m->off_lorentz_scale, 1u);
+    if (m->off_lorentz_mix != SIZE_MAX && m->off_lorentz_scale != SIZE_MAX) {
+        ADD_TENSOR("lorentz_mix",   m->off_lorentz_mix,   1u);
+        ADD_TENSOR("lorentz_scale", m->off_lorentz_scale, 1u);
+    }
     if (m->off_bigram_emb != SIZE_MAX) {
         ADD_TENSOR("bigram_emb", m->off_bigram_emb, 1024u * D);
     }

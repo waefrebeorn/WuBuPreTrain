@@ -6,6 +6,8 @@ Signal, codec, quantum-inspired and register-stacking function-level inventory: 
 
 Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
 
+Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); `smoke.sh` and gate FH fail closed on any regression.
+
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral) and CUDA gradient: [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
@@ -296,6 +298,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Shared Poincare Geodesic Vocabulary Decoding (`--geodesic-decode`)** — [`docs/GEODESIC_SHARED_DECODING.md`](docs/GEODESIC_SHARED_DECODING.md): replaces `lm_head` with `-d_c(exp_0(xf_t), exp_0(emb_w))^2 / tau` over the shared token table (learned positive tau, bounded guards, analytic distance + exp-map gradients, CPU/CUDA wired); matched-token 3-seed A/B vs the tied-Euclidean control was +0.0083 BPC worse (2.05M tokens), so it is landed disabled.
 - **Wizard Privileged Self-Teacher & Environment-Calibrated Distillation** — [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](docs/WIZARD_PRIVILEGED_SELF_TEACHER.md): isolated privileged-feedback teacher view (never visible to the student forward pass), outcome-advantage-weighted on-policy distillation, verified teacher-quality gating (distill only where the teacher beats the student on the oracle byte), truncated/reasoning-only trajectory rejection, and fail-closed leak invariants, wired into `wubu_wizard_train --self-teacher` (`src/wubu_wizard_distill.c`, `include/wubu_wizard_distill.h`, `src/wubu_wizard_main.c`, `test_wizard_self_teacher`).
 - **NeMo Hyperbolic Speech & Full-Duplex Voice-Agent Ball (`Gate AQ`)** — [`docs/NEMO_HYPERBOLIC_SPEECH.md`](docs/NEMO_HYPERBOLIC_SPEECH.md): streaming hyperbolic log-mel acoustic front-end + Poincaré DCT speech codec, causal VAD and barge-in state machine, and acoustic-token-to-`wubuos` tool turns (`src/wubu_nemo_speech.c`, `include/wubu_nemo_speech.h`, `test_nemo_speech`).
+- **Speech Duplex Slice (`speech_duplex`)** — [`docs/SPEECH_DUPLEX.md`](docs/SPEECH_DUPLEX.md): Qwen-Audio-4-Live design SLERM with interleaved listen/speak timeline, causal 4-class turn-taking, learned emotion/prosody directions in the shared Poincare ball, and a RAVDESS actor-disjoint measurement (`src/wubu_speech_duplex.c`, `include/wubu_speech_duplex.h`, `test_speech_duplex`).
 - **Multi-Key Teacher / Embedding RLHF Pool (`Gate AR`)** — [`docs/WUBU_TEACHER_RLHF_POOL.md`](docs/WUBU_TEACHER_RLHF_POOL.md): offline-deterministic bridge to NVIDIA NIM + OpenRouter teacher/embedding key pools with redaction, deterministic rotation/backoff, and preference-pair / Poincaré-embedding / ecosystem-task generation (`scripts/wubu_teacher_pool.py`, `tests/test_teacher_pool.py`, `eval-teacher-pool`).
 - **NeMo Geodesic Guardrails, Switchyard, Lens, Trace Compass & Evaluator (`Gate AP`)** — [`docs/NEMO_GUARD_SWITCH_EVAL.md`](docs/NEMO_GUARD_SWITCH_EVAL.md): programmable hyperbolic radial/angular/lexical guardrails with Poincaré geodesic radii and an enforced `--guard-max-bn2` hard ceiling, multi-shell pressure/latency router, live Lens manifest telemetry JSON, hyperbolic failure clustering, external JSONL Evaluator, and coverage-gap Eval-Author, wired into `wubu_fast` via `--guardrails` / `--lens-json` (`src/wubu_nemo_guard_eval.c`, `include/wubu_nemo_guard_eval.h`).
 - **Live Verifiable Reasoning & OS-Agent RL Frontier (`Gate AT`)** — [`docs/LIVE_RL_FRONTIER.md`](docs/LIVE_RL_FRONTIER.md): live `--rl-train` / `--rl-eval` GRPO post-training over held-out math, code and OS-shell tasks with exact verifier rewards, KL/ball-norm stability and checkpoint rollback (`src/wubu_live_rl.c`, `include/wubu_live_rl.h`, `test_live_rl`, `eval-live-rl`).
@@ -464,6 +467,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | Document | Scope |
 |---|---|
 | [`WUBU_SPEC.md`](WUBU_SPEC.md) | Base model architecture, zero-download streaming, 2026 Beat-Qwen -> Beat-E4B scorecard |
+| [`docs/INGEST.md`](docs/INGEST.md) | Unified streaming ingest: schema-classified multimodal Parquet (image/audio/video bytes), C11 record core, safety gate, discovery probe, measured throughput |
 | [`MODEL_CARD.md`](MODEL_CARD.md) | Hugging Face model card and quickstart |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | CPU microkernel, hyperbolic hierarchy, and TinyShakespeare benchmark protocols |
 | [`docs/PUBLIC_BENCHMARKS.md`](docs/PUBLIC_BENCHMARKS.md) | One-command public show-and-tell: step/token-matched Poincaré vs Euclidean BPC (with equal-wall-clock caveat), exact KV bytes/token + recall, live `wubuos` tool turns, sealed JSON + Markdown reports |
@@ -838,6 +842,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 
+- 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired CPU+CUDA, default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l200-data-atlas.
 
 - 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
@@ -849,3 +854,11 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
 
 - 2026-12-31: folded into main: swarm-l200-data-atlas.
+
+- 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l193-math-nested-multiball-ssm.
+
+- 2026-12-31: folded into main: swarm-l202-ingest-any.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe, swarm-l204-ckpt-compat.

@@ -36,6 +36,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 import hf_omni_catalog as catalog
 import parquet_media as media
+import wubu_ingest_schema as ingest_schema
 
 WBOF_MAGIC = 0x464F4257  # 'W','B','O','F' little-endian
 MOD_TEXT = 0
@@ -43,6 +44,404 @@ MOD_IMAGE = 1
 MOD_ZEPHYR_AUDIO = 2
 MOD_RAW_AUDIO = 3
 MOD_VIDEO = 4
+
+FLAG_ROW_START = 1
+FLAG_ROW_END = 2
+FLAG_MEDIA_FETCHED = 4
+FLAG_INTERLEAVED = 8
+
+_MODALITY_FRAME = {
+    "text": MOD_TEXT,
+    "image": MOD_IMAGE,
+    "audio": MOD_RAW_AUDIO,
+    "video": MOD_VIDEO,
+    "zephyr_audio": MOD_ZEPHYR_AUDIO,
+}
+
+
+class MediaResolver:
+    """Bounded-memory HTTP(S) media resolver for HF cached-asset URLs.
+
+    Reads the HF token at runtime (never logged), honours ``max_bytes`` via an
+    HTTP Range request, retries transient failures and reports counters so the
+    streamer can account for fetched/failed media per source.
+    """
+
+    def __init__(self, cfg, max_bytes: int | None = None, allow_network: bool = True,
+                 fetch_bytes=None):
+        self.cfg = cfg
+        self.max_bytes = int(max_bytes or cfg.max_frame_bytes)
+        self.allow_network = allow_network
+        self.fetch_bytes = fetch_bytes or catalog.fetch_bytes
+        self.fetched = 0
+        self.failed = 0
+        self.bytes = 0
+        self.skipped = 0
+
+    def __call__(self, url: str, column: str = "", modality: str = ""):
+        if not isinstance(url, str) or not url:
+            self.skipped += 1
+            return None
+        if url.startswith("data:"):
+            try:
+                _, payload = url.split(",", 1)
+                self.fetched += 1
+                return base64.b64decode(payload, validate=True)
+            except Exception:
+                self.failed += 1
+                return None
+        if not url.startswith(("http://", "https://")):
+            self.skipped += 1
+            return None
+        if not self.allow_network:
+            self.skipped += 1
+            return None
+        headers = ingest_schema._auth_headers()
+        headers["Range"] = f"bytes=0-{self.max_bytes - 1}"
+        headers["Accept-Encoding"] = "identity"
+        try:
+            body, _resp, _elapsed = self.fetch_bytes(
+                url, headers=headers, timeout=self.cfg.timeout_s,
+                max_retries=self.cfg.max_retries)
+        except Exception:
+            self.failed += 1
+            return None
+        if not body:
+            self.failed += 1
+            return None
+        self.fetched += 1
+        self.bytes += len(body)
+        return body[:self.max_bytes]
+
+
+def _wav_from_array(samples, sampling_rate: int = 16000) -> bytes:
+    """Encode a decoded audio array (ints or floats) as 16-bit PCM WAV."""
+    import array as _array
+    if not isinstance(samples, (list, tuple)) or not samples:
+        return b""
+    sr = int(sampling_rate or 16000)
+    floats = [float(v) for v in samples if isinstance(v, (int, float))]
+    if not floats:
+        return b""
+    peak = max(1.0, max(abs(v) for v in floats))
+    scale = 32767.0 / peak if peak > 1.0 else 32767.0
+    pcm = _array.array("h")
+    for value in floats:
+        clipped = max(-1.0, min(1.0, value * (scale / 32767.0 if peak > 1.0 else 1.0)))
+        pcm.append(int(round(clipped * 32767.0)))
+    raw = pcm.tobytes()
+    n_channels = 1
+    bits = 16
+    byte_rate = sr * n_channels * bits // 8
+    block_align = n_channels * bits // 8
+    header = struct.pack("<4sI4s4sIHHIIHH4sI",
+                         b"RIFF", 36 + len(raw), b"WAVE", b"fmt ",
+                         16, 1, n_channels, sr, byte_rate, block_align,
+                         bits, b"data", len(raw))
+    return header + raw
+
+
+def _encode_media_frame(data: bytes, col: dict, meta: dict, hint_modality: str = "") -> tuple:
+    """Sniff the actual codec, pick the frame modality and fill metadata."""
+    codec = ingest_schema.sniff_codec(data)
+    modality = ingest_schema.modality_from_codec(codec)
+    if modality == "text":
+        modality = hint_modality or col.get("modality", "image")
+    frame_modality = _MODALITY_FRAME.get(modality, MOD_IMAGE)
+    frame_meta = dict(meta)
+    frame_meta.setdefault("meta_sr", int(col.get("sampling_rate") or 0))
+    frame_meta["codec"] = codec
+    return frame_modality, data, frame_meta
+
+
+def _decode_media_value(value, col: dict, cfg, resolver: MediaResolver | None,
+                        meta: dict, depth: int = 0) -> list:
+    """Decode one schema-typed media cell into frame tuples (order preserved)."""
+    frames: list = []
+    if value is None or depth > 6:
+        return frames
+    hint = col.get("modality", "image")
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            child_meta = dict(meta)
+            child_meta["element"] = index
+            if col.get("is_list"):
+                child_meta["flags"] = child_meta.get("flags", 0) | FLAG_INTERLEAVED
+            frames.extend(_decode_media_value(item, col, cfg, resolver,
+                                              child_meta, depth + 1))
+        return frames
+    if isinstance(value, dict):
+        if isinstance(value.get("bytes"), str) and value.get("bytes"):
+            raw, code = catalog.decode_base64_strict(value["bytes"], cfg.max_frame_bytes)
+            if raw is None:
+                return frames
+            frames.append(_encode_media_frame(raw, col, meta, hint))
+            return frames
+        if isinstance(value.get("src"), str):
+            raw = resolver(value["src"], col.get("name", ""), hint) if resolver else None
+            if raw:
+                frame_meta = dict(meta)
+                frame_meta["flags"] = frame_meta.get("flags", 0) | FLAG_MEDIA_FETCHED
+                frames.append(_encode_media_frame(raw, col, frame_meta, hint))
+            return frames
+        if isinstance(value.get("path"), str) and value.get("path"):
+            path = value["path"]
+            if path.startswith(("http://", "https://")) and resolver:
+                raw = resolver(path, col.get("name", ""), hint)
+                if raw:
+                    frame_meta = dict(meta)
+                    frame_meta["flags"] = frame_meta.get("flags", 0) | FLAG_MEDIA_FETCHED
+                    frames.append(_encode_media_frame(raw, col, frame_meta, hint))
+            return frames
+        if isinstance(value.get("array"), (list, tuple)):
+            raw = _wav_from_array(value["array"], value.get("sampling_rate") or 16000)
+            if raw:
+                frame_meta = dict(meta)
+                frame_meta["meta_sr"] = int(value.get("sampling_rate") or 16000)
+                frames.append((MOD_RAW_AUDIO, raw, frame_meta))
+            return frames
+        if isinstance(value.get("data"), str):
+            raw, _code = catalog.decode_base64_strict(value["data"], cfg.max_frame_bytes)
+            if raw:
+                frames.append(_encode_media_frame(raw, col, meta, hint))
+            return frames
+        if isinstance(value.get("url"), str) and resolver:
+            raw = resolver(value["url"], col.get("name", ""), hint)
+            if raw:
+                frames.append(_encode_media_frame(raw, col, meta, hint))
+            return frames
+        for key in ("image", "audio", "video", "content", "value"):
+            if key in value:
+                frames.extend(_decode_media_value(value[key], col, cfg, resolver,
+                                                  meta, depth + 1))
+        return frames
+    if isinstance(value, str) and value.strip():
+        # Direct path or URL in a media-typed column.
+        if value.startswith(("http://", "https://")) and resolver:
+            raw = resolver(value, col.get("name", ""), hint)
+            if raw:
+                frame_meta = dict(meta)
+                frame_meta["flags"] = frame_meta.get("flags", 0) | FLAG_MEDIA_FETCHED
+                frames.append(_encode_media_frame(raw, col, frame_meta, hint))
+            return frames
+        codec = ingest_schema.codec_from_path(value)
+        if codec != "unknown":
+            return frames
+        if len(value) > 64:
+            raw, _code = catalog.decode_base64_strict(value, cfg.max_frame_bytes)
+            if raw:
+                frames.append(_encode_media_frame(raw, col, meta, hint))
+        return frames
+    return frames
+
+
+def _decode_text_value(value, col: dict, meta: dict, depth: int = 0) -> list:
+    """Extract ordered text frames from a text-typed column value."""
+    frames: list = []
+    if value is None or depth > 8:
+        return frames
+    role = col.get("role", "text")
+    if isinstance(value, str):
+        if value.strip():
+            raw = value.encode("utf-8", "strict")
+            frames.append((MOD_TEXT, raw, dict(meta)))
+        return frames
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            frames.extend(_decode_text_value(item, col, meta, depth + 1))
+        return frames
+    if isinstance(value, dict):
+        # Chat message dict: role/content or type/text.
+        role_name = value.get("role") or value.get("from") or ""
+        content = value.get("content")
+        if content is None:
+            content = value.get("value")
+        if content is None:
+            content = value.get("text")
+        if isinstance(content, str):
+            prefix = f"{role_name}: " if role_name else ""
+            text = prefix + content
+            if text.strip():
+                frames.append((MOD_TEXT, text.encode("utf-8"), dict(meta)))
+            return frames
+        if isinstance(content, (list, tuple)):
+            sub_meta = dict(meta)
+            sub_meta["flags"] = sub_meta.get("flags", 0) | FLAG_INTERLEAVED
+            frames.extend(_decode_interleaved(content, col, sub_meta, depth + 1))
+            return frames
+        for key in ("text", "sentence", "caption", "transcript"):
+            if isinstance(value.get(key), str) and value[key].strip():
+                frames.append((MOD_TEXT, value[key].encode("utf-8"), dict(meta)))
+        # Chat turn dicts ({"user": ..., "assistant": ...}) keep their order.
+        for key in ("system", "user", "assistant", "response", "prompt",
+                    "answer", "source", "content"):
+            item = value.get(key)
+            if isinstance(item, str) and item.strip():
+                prefix = f"{key}: " if key not in ("content",) else ""
+                frames.append((MOD_TEXT, (prefix + item).encode("utf-8"),
+                               dict(meta)))
+        return frames
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        frames.append((MOD_TEXT, f"{role}: {value}".encode("utf-8"), dict(meta)))
+    return frames
+
+
+def _decode_interleaved(items, col: dict, meta: dict, depth: int = 0,
+                        cfg=None, resolver=None) -> list:
+    """Emit interleaved multimodal content parts in their original order."""
+    frames: list = []
+    if depth > 6 or not isinstance(items, (list, tuple)):
+        return frames
+    for index, item in enumerate(items):
+        part_meta = dict(meta)
+        part_meta["element"] = index
+        part_meta["flags"] = part_meta.get("flags", 0) | FLAG_INTERLEAVED
+        if isinstance(item, str):
+            if item.strip():
+                frames.append((MOD_TEXT, item.encode("utf-8"), part_meta))
+            continue
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or item.get("modality") or "").lower()
+        if kind in ("text", "input_text", "output_text"):
+            text = item.get("text") or item.get("content") or ""
+            if isinstance(text, str) and text.strip():
+                frames.append((MOD_TEXT, text.encode("utf-8"), part_meta))
+            continue
+        if kind in ("image", "image_url", "input_image"):
+            holder = item.get("image") or item.get("image_url") or item.get("url")
+            if isinstance(holder, dict) and isinstance(holder.get("url"), str):
+                holder = holder["url"]
+            col_spec = {"name": col.get("name", "image"), "modality": "image",
+                        "role": "image", "codec": "auto"}
+            if cfg is not None:
+                frames.extend(_decode_media_value(holder, col_spec, cfg, resolver,
+                                                  part_meta))
+            continue
+        if kind in ("audio", "input_audio"):
+            holder = item.get("audio") or item.get("input_audio") or item.get("url")
+            col_spec = {"name": col.get("name", "audio"), "modality": "audio",
+                        "role": "audio", "codec": "auto"}
+            if cfg is not None:
+                frames.extend(_decode_media_value(holder, col_spec, cfg, resolver,
+                                                  part_meta))
+            continue
+        if kind in ("video", "input_video"):
+            holder = item.get("video") or item.get("url")
+            col_spec = {"name": col.get("name", "video"), "modality": "video",
+                        "role": "video", "codec": "auto"}
+            if cfg is not None:
+                frames.extend(_decode_media_value(holder, col_spec, cfg, resolver,
+                                                  part_meta))
+            continue
+        if "content" in item:
+            content = item["content"]
+            if isinstance(content, str):
+                if content.strip():
+                    frames.append((MOD_TEXT, content.encode("utf-8"), part_meta))
+            elif isinstance(content, (list, tuple)):
+                frames.extend(_decode_interleaved(content, col, part_meta,
+                                                  depth + 1, cfg, resolver))
+            continue
+        if "text" in item and isinstance(item["text"], str):
+            if item["text"].strip():
+                frames.append((MOD_TEXT, item["text"].encode("utf-8"), part_meta))
+    return frames
+
+
+def decode_omni_row(entry, cfg: catalog.StreamConfig, columns=None,
+                    media_resolver: MediaResolver | None = None) -> tuple:
+    """Decode one row into deterministic (modality, bytes, meta) frames.
+
+    When ``columns`` is provided (schema-aware path), every row is walked in
+    schema order: types come from datasets-server /info + the Parquet footer,
+    media bytes are fetched from cached-asset URLs or decoded from base64, and
+    interleaved chat content keeps its original order.  Row-level pairing is
+    preserved by keeping all frames of a row contiguous and flagging the first
+    and last frame.
+    """
+    if not isinstance(entry, dict):
+        return [], catalog.ERR_EMPTY_ROW
+    row = entry.get("row", {})
+    validated, code = catalog.validate_row(row, cfg)
+    if validated is None:
+        return [], code
+    frames: list = []
+    if columns:
+        for col in columns:
+            name = col.get("name")
+            if name not in validated:
+                continue
+            value = validated.get(name)
+            if value is None:
+                continue
+            meta = {"column": name, "role": col.get("role", "text"),
+                    "flags": 0}
+            modality = col.get("modality", "unknown")
+            if modality in ("image", "audio", "video"):
+                frames.extend(_decode_media_value(value, col, cfg,
+                                                  media_resolver, meta))
+            elif modality in ("label", "emotion", "timestamps"):
+                role = col.get("role", modality)
+                text = f"{role}: {value}" if isinstance(value, (str, int, float, bool)) \
+                    else json.dumps(value, sort_keys=True)[:4096]
+                if text.strip():
+                    frames.append((MOD_TEXT, text.encode("utf-8"), meta))
+            else:
+                # Chat/interleaved columns: walk parts in order when present.
+                if isinstance(value, (list, tuple)) and any(
+                        isinstance(item, dict) and "type" in item for item in value):
+                    frames.extend(_decode_interleaved(
+                        value, col, meta, 0, cfg, media_resolver))
+                else:
+                    frames.extend(_decode_text_value(value, col, meta))
+    else:
+        # Legacy key-order path (kept for offline tests / unknown schemas).
+        for key, value in validated.items():
+            if isinstance(value, str):
+                if not value.strip():
+                    continue
+                try:
+                    raw = value.encode("utf-8", "strict")
+                except UnicodeEncodeError:
+                    return [], catalog.ERR_MALFORMED_UNICODE
+                if len(raw) > cfg.max_row_bytes:
+                    return [], catalog.ERR_OVERSIZE
+                entropy = catalog.byte_entropy(raw)
+                if not math.isfinite(entropy):
+                    return [], catalog.ERR_NONFINITE
+                if entropy < cfg.min_entropy - 1e-12 or entropy > cfg.max_entropy + 1e-12:
+                    return [], catalog.ERR_ENTROPY_RANGE
+                frames.append((MOD_TEXT, raw, {"column": key, "role": "text",
+                                               "flags": 0}))
+            elif isinstance(value, dict):
+                col = {"name": key,
+                       "modality": "audio" if "audio" in key.lower() else "image",
+                       "role": "media", "codec": "auto"}
+                if isinstance(value.get("bytes"), str):
+                    raw, b64_code = catalog.decode_base64_strict(
+                        value["bytes"], cfg.max_frame_bytes)
+                    if raw is None:
+                        return [], b64_code
+                    frames.append((_MODALITY_FRAME[col["modality"]], raw,
+                                   {"column": key, "role": "media", "flags": 0}))
+                elif isinstance(value.get("src"), str):
+                    frames.extend(_decode_media_value(value, col, cfg,
+                                                      media_resolver,
+                                                      {"column": key,
+                                                       "role": "media",
+                                                       "flags": 0}))
+    if not frames:
+        return [], catalog.ERR_EMPTY_ROW
+    # Strip any non-serialisable metadata; keep frame tuples stable.
+    clean = []
+    for modality, payload, meta in frames:
+        meta = dict(meta) if isinstance(meta, dict) else {}
+        meta.pop("codec", None)
+        clean.append((int(modality), bytes(payload), meta))
+    clean[0][2]["flags"] = clean[0][2].get("flags", 0) | FLAG_ROW_START
+    clean[-1][2]["flags"] = clean[-1][2].get("flags", 0) | FLAG_ROW_END
+    return clean, catalog.ERR_OK
 
 
 class StreamError(RuntimeError):
@@ -247,183 +646,15 @@ def _write_manifest(path: str, records: list[dict], origin: str) -> None:
         json.dump(doc, handle, indent=2, sort_keys=True)
 
 
-def _modality_from_name(key: str) -> str:
-    return media._name_modality(key)
-
-
-def _media_frame_modality(modality: str) -> int:
-    if modality == "audio":
-        return MOD_RAW_AUDIO
-    if modality == "video":
-        return MOD_VIDEO
-    return MOD_IMAGE
-
-
-def _fetch_media_url(url: str, cfg: catalog.StreamConfig) -> tuple:
-    if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
-        return None, catalog.ERR_EMPTY_ROW
-    request = urllib.request.Request(
-        url, headers={"User-Agent": "WuBu-Omni-Streamer/1.0"})
-    try:
-        with urllib.request.urlopen(request, timeout=cfg.timeout_s) as response:
-            raw = response.read(cfg.max_frame_bytes + 1)
-    except (urllib.error.URLError, TimeoutError, ConnectionError,
-            http.client.HTTPException) as exc:
-        raise StreamError(catalog.ERR_OTHER, str(exc)) from exc
-    if len(raw) > cfg.max_frame_bytes:
-        return None, catalog.ERR_OVERSIZE
-    return raw, catalog.ERR_OK
-
-
-def _array_to_wav_pcm16(samples, sampling_rate: int) -> bytes:
-    """Convert a float/int sample list to a mono PCM16 WAV container."""
-    import array as _array
-
-    pcm = _array.array("h")
-    for sample in samples:
-        value = float(sample)
-        if 0.0 <= value <= 1.0 or -1.0 <= value <= 0.0:
-            value = max(-1.0, min(1.0, value)) * 32767.0
-        pcm.append(int(max(-32767, min(32767, round(value)))))
-    payload = pcm.tobytes()
-    rate = max(1, int(sampling_rate or 16000))
-    header = struct.pack(
-        "<4sI4s4sIHHIIHH4sI",
-        b"RIFF", 36 + len(payload), b"WAVE", b"fmt ", 16, 1, 1,
-        rate, rate * 2, 2, 16, b"data", len(payload))
-    return header + payload
-
-
-def _decode_media_value(value, modality: str, cfg: catalog.StreamConfig) -> tuple:
-    """Resolve inline media bytes (base64, src URL, PCM array, or nested list)."""
-    frames: list[tuple[int, bytes, dict]] = []
-    if value is None:
-        return frames, catalog.ERR_OK
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return frames, catalog.ERR_OK
-        if text.lower().startswith(("http://", "https://")):
-            raw, code = _fetch_media_url(text, cfg)
-            if code != catalog.ERR_OK:
-                return [], code
-        else:
-            raw, code = catalog.decode_base64_strict(text, cfg.max_frame_bytes)
-            if code != catalog.ERR_OK:
-                return [], code
-        frames.append((_media_frame_modality(modality), raw,
-                       {"codec": media.sniff_media_codec(raw)}))
-        return frames, catalog.ERR_OK
-    if isinstance(value, dict):
-        if isinstance(value.get("bytes"), str):
-            raw, code = catalog.decode_base64_strict(
-                value["bytes"], cfg.max_frame_bytes)
-            if code != catalog.ERR_OK:
-                return [], code
-            frames.append((_media_frame_modality(modality), raw,
-                           {"codec": media.sniff_media_codec(raw)}))
-            return frames, catalog.ERR_OK
-        if isinstance(value.get("src"), str):
-            raw, code = _fetch_media_url(value["src"], cfg)
-            if code != catalog.ERR_OK:
-                return [], code
-            frames.append((_media_frame_modality(modality), raw,
-                           {"codec": media.sniff_media_codec(raw)}))
-            return frames, catalog.ERR_OK
-        if isinstance(value.get("array"), (list, tuple)):
-            rate = int(value.get("sampling_rate") or 16000)
-            raw = _array_to_wav_pcm16(value["array"], rate)
-            frames.append((MOD_RAW_AUDIO, raw,
-                           {"codec": "wav", "meta_sr": rate}))
-            return frames, catalog.ERR_OK
-        for key in ("image", "audio", "video"):
-            if key in value:
-                sub_modality = key if modality not in media.MEDIA_MODALITIES else modality
-                sub_frames, code = _decode_media_value(value[key], sub_modality, cfg)
-                if code != catalog.ERR_OK:
-                    return [], code
-                frames.extend(sub_frames)
-        return frames, catalog.ERR_OK
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            sub_frames, code = _decode_media_value(item, modality, cfg)
-            if code != catalog.ERR_OK:
-                return [], code
-            frames.extend(sub_frames)
-        return frames, catalog.ERR_OK
-    return frames, catalog.ERR_OK
-
-
-def _column_modality_map(columns) -> dict:
-    out = {}
-    for column in columns or []:
-        if isinstance(column, dict) and column.get("name"):
-            out[str(column["name"])] = str(column.get("modality") or "")
-    return out
-
-
-def decode_omni_row(entry, cfg: catalog.StreamConfig, columns=None) -> tuple[list, str]:
-    """Decode one row into deterministic (modality, bytes, meta) frames.
-
-    Frames are emitted in the row's column order; every frame of the same row
-    shares the stream timestamp so image+caption, audio+transcript+emotion and
-    video+audio+text pairs stay paired in the shared encoder-decoder.
-    """
-    if not isinstance(entry, dict):
-        return [], catalog.ERR_EMPTY_ROW
-    row = entry.get("row", {})
-    validated, code = catalog.validate_row(row, cfg)
-    if validated is None:
-        return [], code
-    column_map = _column_modality_map(columns)
-    frames: list[tuple[int, bytes, dict]] = []
-    for key, value in validated.items():
-        modality = column_map.get(str(key)) or _modality_from_name(str(key))
-        if modality in media.MEDIA_MODALITIES:
-            media_frames, media_code = _decode_media_value(value, modality, cfg)
-            if media_code != catalog.ERR_OK:
-                return [], media_code
-            frames.extend(media_frames)
-            continue
-        if isinstance(value, str) or (
-                isinstance(value, (list, tuple)) and modality in ("text", "caption", "transcript")):
-            if modality in ("id", "path", "bbox", "timestamp", "label", "scalar"):
-                continue
-            values = [value] if isinstance(value, str) else [
-                item for item in value if isinstance(item, str)]
-            for text_value in values:
-                if not text_value.strip():
-                    continue
-                try:
-                    raw = text_value.encode("utf-8", "strict")
-                except UnicodeEncodeError:
-                    return [], catalog.ERR_MALFORMED_UNICODE
-                if len(raw) > cfg.max_row_bytes:
-                    return [], catalog.ERR_OVERSIZE
-                entropy = catalog.byte_entropy(raw)
-                if not math.isfinite(entropy):
-                    return [], catalog.ERR_NONFINITE
-                if entropy < cfg.min_entropy - 1e-12 or entropy > cfg.max_entropy + 1e-12:
-                    return [], catalog.ERR_ENTROPY_RANGE
-                frames.append((MOD_TEXT, raw, {}))
-        elif isinstance(value, dict):
-            # legacy inline media dicts without schema classification
-            media_frames, media_code = _decode_media_value(value, modality, cfg)
-            if media_code == catalog.ERR_OK:
-                frames.extend(media_frames)
-    if not frames:
-        return [], catalog.ERR_EMPTY_ROW
-    return frames, catalog.ERR_OK
-
-
 def stream_hf_rows(dataset: str, config: str, split: str, limit: int, out,
                    cfg: catalog.StreamConfig | None = None,
                    counters: catalog.StreamCounters | None = None,
                    manifest_path: str = "", manifest_out: str = "",
                    checkpoint_in: str = "", checkpoint_out: str = "",
                    source_revision: str = "", source_license: str = "",
-                   fetch_fn=None, decoder=None,
-                   column_columns=None) -> int:
+                   fetch_fn=None, decoder=None, columns=None,
+                   column_columns=None,
+                   media_resolver: MediaResolver | None = None) -> int:
     """Batched prefetch + parallel decode with deterministic merge order."""
     cfg = (cfg or catalog.StreamConfig()).validate()
     stats = counters or catalog.StreamCounters(cfg.fingerprint(), cfg.history_max_codes)
@@ -460,10 +691,12 @@ def stream_hf_rows(dataset: str, config: str, split: str, limit: int, out,
     buffer = catalog.BoundedByteBuffer(max(64, cfg.max_buffer_bytes))
     fetch = fetch_fn or (lambda page_offset, page_length: _fetch_page(
         dataset, config, split, page_offset, page_length, cfg))
-    if decoder is None and column_columns:
-        decode = lambda entry, _cfg: decode_omni_row(entry, _cfg, column_columns)
-    else:
-        decode = decoder or decode_omni_row
+    if columns is None:
+        columns = column_columns
+    decode = decoder
+    if decode is None:
+        decode = (lambda entry, c: decode_omni_row(entry, c, columns,
+                                                   media_resolver))
     emitted = 0
     rows_left = limit
     page_cursor = start_offset
@@ -662,7 +895,8 @@ def stream_atlas_media(atlas_path: str, domains: list, limit: int, out,
                 out, cfg=cfg, counters=stats,
                 source_revision="atlas",
                 source_license=entry.get("license") or "unknown",
-                column_columns=entry["columns"])
+                column_columns=entry["columns"],
+                media_resolver=MediaResolver(cfg))
         except Exception as exc:
             stats.record(catalog.ERR_OTHER)
             report["errors"].append({
@@ -748,6 +982,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--atlas-limit-per-dataset", type=int, default=1)
     ap.add_argument("--stats-json", default="")
     ap.add_argument("--stats-jsonl", default="")
+    ap.add_argument("--no-schema", action="store_true",
+                    help="skip /info + Parquet footer schema classification")
+    ap.add_argument("--no-media", action="store_true",
+                    help="do not fetch remote cached-asset media URLs")
+    ap.add_argument("--media-max-bytes", type=int, default=0,
+                    help="per-media byte cap (0 = cfg.max_frame_bytes)")
+    ap.add_argument("--schema-json", default="",
+                    help="write the classified column schema plan to a JSON file")
     return ap
 
 
@@ -1163,6 +1405,25 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(f"[stream_omni] {exc}\n")
                 rc = 3
         else:
+            columns = None
+            schema_info = None
+            if not args.no_schema:
+                try:
+                    schema_info = ingest_schema.classify_dataset(
+                        args.dataset, args.config, args.split,
+                        timeout=cfg.timeout_s)
+                    columns = schema_info.get("columns") or None
+                except Exception as exc:
+                    sys.stderr.write(
+                        f"[stream_omni] schema classification unavailable ({exc}); "
+                        "falling back to row keys\n")
+            if args.schema_json and schema_info is not None:
+                with open(args.schema_json, "w", encoding="utf-8") as handle:
+                    json.dump(schema_info, handle, indent=2)
+                    handle.write("\n")
+            media_resolver = MediaResolver(
+                cfg, max_bytes=args.media_max_bytes or None,
+                allow_network=not args.no_media)
             try:
                 stream_hf_rows(
                     args.dataset, args.config, args.split, args.limit, out,
@@ -1170,7 +1431,14 @@ def main(argv: list[str] | None = None) -> int:
                     manifest_path=args.manifest_in, manifest_out=args.manifest_out,
                     checkpoint_in=args.checkpoint_in, checkpoint_out=args.checkpoint_out,
                     source_revision=args.source_revision,
-                    source_license=args.source_license)
+                    source_license=args.source_license,
+                    columns=columns, media_resolver=media_resolver)
+                extra["media_fetched"] = media_resolver.fetched
+                extra["media_failed"] = media_resolver.failed
+                extra["media_bytes"] = media_resolver.bytes
+                if schema_info is not None:
+                    extra["modalities"] = schema_info.get("modalities", [])
+                    extra["columns"] = len(schema_info.get("columns", []))
             except BrokenPipeError:
                 _silence_broken_stdout()
             except StreamError as exc:
