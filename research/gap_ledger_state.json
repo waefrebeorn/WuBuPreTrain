@@ -1,8 +1,8 @@
 {
   "audit.header_gate": {
-    "current": null,
-    "distance": 1.0,
-    "status": "unmeasured"
+    "current": 1,
+    "distance": 0.0,
+    "status": "pass"
   },
   "board.confirmed_weakness_charges": {
     "current": 3,

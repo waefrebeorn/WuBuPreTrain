@@ -699,7 +699,7 @@ def render_markdown(payload, gaps, top_gaps, rounds, covered):
         lines.append("| gap | goal | current | target | status | trend | note |")
         lines.append("|---|---|---|---|---|---|---|")
         for gap in sorted(subset, key=sort_key):
-            if gap["status"] == "pass" and source not in ("devils_advocacy",):
+            if gap["status"] == "pass" and source == "usable_scorecard":
                 continue
             lines.append("| `%s` | %s | %s | %s%s | %s | %s | %s |" % (
                 gap["id"], gap["goal"], _fmt(gap["current"]),

@@ -1,6 +1,6 @@
 # WuBu Gap Ledger
 
-_Generated 2026-12-31T09:54:33Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
+_Generated 2026-12-31T09:55:19Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
 
 ## Round history (previous rounds' cards: wins and losses)
 
@@ -30,7 +30,7 @@ Round 1 establishes the baseline ledger and emits 10 research cards (research/ma
 
 ## Summary
 
-- gaps: 69 total, 15 fail, 50 unmeasured, 3 pass
+- gaps: 69 total, 15 fail, 49 unmeasured, 4 pass
 - open priorities: top gap `scorecard.context.native_window_tokens` (priority 1.500, distance 1.000 x weight 1.50)
 
 ## Top gaps by (distance to target x goal weight)
@@ -167,12 +167,14 @@ Round 1 establishes the baseline ledger and emits 10 research cards (research/ma
 
 | gap | goal | current | target | status | trend | note |
 |---|---|---|---|---|---|---|
+| `data.covered_targets` | G6 | 40 | >=40 | pass | flat |  |
+| `data.uncovered_targets` | G6 | 0 | <=0 | pass | flat | config/data_paths.json uncovered=[] |
 
 ### Audit gates
 
 | gap | goal | current | target | status | trend | note |
 |---|---|---|---|---|---|---|
-| `audit.header_gate` | G5 | unmeasured | >=1 | unmeasured | flat | obj/gate/header_gate.json (./scripts/check_all_headers.sh --json) |
+| `audit.header_gate` | G5 | 1 | >=1 | pass | flat | obj/gate/header_gate.json (./scripts/check_all_headers.sh --json) |
 
 ## Method
 
