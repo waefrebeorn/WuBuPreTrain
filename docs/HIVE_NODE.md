@@ -49,11 +49,16 @@ tests) is the shared state.
    `--train-file` is given, the cycle fails closed (exit 6) instead of
    writing a placeholder into the replay stream. With `--train-file` the
    stream is a direct `cat` of the file, so the RAM replay store is skipped.
-   Matched-token CPU continuations from the shared checkpoint (200 steps,
-   batch 8, replay 0.5, three seeds) showed `--lr 1e-4` improves overall
-   held-out BPC by 0.0319 over `8e-4` with every domain and seed improving;
-   the default LR is `1e-4` in both the hive node and `wubu_daemon.sh`.
-   Lower replay (0 or 0.25) and a longer `--lr-horizon` warmup did not win.
+   Matched-token CPU sweep from `mine.wubu` (`scripts/wubu_hive_lr_sweep.py`,
+   raw log `docs/hive_lr_sweep_results.log`; 200 steps, batch 8, 204,800
+   tokens, physics scaling off so params stay matched, seeds 42-44) compared
+   `--lr 1e-4` against `8e-4` on held-out per-domain validation. Mean overall
+   BPC was 2.1571 vs 2.1741 (delta 0.0170, paired t=6.55, 3/3 seeds better);
+   per domain wubu 2.0131 vs 2.0704 (3/3), fineweb 2.4370 vs 2.4915 (3/3),
+   hermes 2.0863 vs 2.0819 (0/3, +0.0044 worse). The default LR is `1e-4` in
+   both the hive node and `wubu_daemon.sh`. The runtime chunk defaults (400
+   steps, batch 16, `--physics-scale grow`) share that LR but use a different
+   budget; this sweep isolates the LR effect at matched tokens and params.
    The CUDA device trainer runs AdamW and Muon natively. If the resumed
    checkpoint stored an optimizer it cannot run (Riemannian-Muon / MP-2S),
    the trainer hands the optimizer state over to AdamW deterministically

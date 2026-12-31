@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import shutil
 import statistics
 import subprocess
@@ -106,8 +107,30 @@ def main(argv: list[str] | None = None) -> int:
     log(f"# domains={val_domains}")
 
     results: dict[tuple[float, int], dict[str, float]] = {}
+    # Resume from an existing log so an interrupted sweep does not retrain
+    # completed (lr, seed) cells.
+    if log_path.is_file():
+        pattern = re.compile(r"^RUN lr=(\S+) seed=(\d+) rc=0 .*?overall=([0-9.]+)(.*)$")
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = pattern.match(line)
+            if not match:
+                continue
+            lr_val, seed_val, overall, rest = match.groups()
+            if float(lr_val) not in lrs or int(seed_val) not in seeds:
+                continue
+            row = {"overall": float(overall)}
+            for name, _ in domains:
+                needle = re.search(rf"\b{re.escape(name)}=([0-9.]+)", rest)
+                if needle:
+                    row[name] = float(needle.group(1))
+            results[(float(lr_val), int(seed_val))] = row
+
     for lr in lrs:
         for seed in seeds:
+            if (lr, seed) in results:
+                log(f"SKIP lr={lr:g} seed={seed} (already in log: "
+                    f"overall={results[(lr, seed)]['overall']:.4f})")
+                continue
             out_ckpt = out_dir / f"lr{lr:g}_seed{seed}.wubu"
             cmd = [
                 str(binary), "--train", args.train_file,
