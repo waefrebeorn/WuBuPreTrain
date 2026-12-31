@@ -653,6 +653,7 @@ typedef struct {
     unsigned delta_rank;    /* 0 keeps DeltaNet memory off */
     int softcap_zl;
     int use_muon;
+    unsigned product_head_split;
     float attn_nest_decay;
     double max_rel_loss;
     double max_rel_gnorm;
@@ -664,14 +665,15 @@ typedef struct {
 static int run_feature_parity_suite(int n_steps)
 {
     const ProbeFeatureCase cases[] = {
-        { "feature-base",   0u, 0u, 0u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-geglu",  2u, 0u, 0u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-topk",   0u, 8u, 0u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-attn",   0u, 0u, 8u, 0u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-attn-nonest", 0u, 0u, 8u, 0u, 0, 0, 0.0f, 5e-6, 5e-5, 5e-5 },
-        { "feature-delta",  0u, 0u, 0u, 8u, 0, 0, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-muon",   0u, 0u, 0u, 0u, 0, 1, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "live-features",  2u, 8u, 8u, 8u, 1, 1, 0.5f, 5e-5, 1e-4, 1e-4 },
+        { "feature-base",   0u, 0u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-geglu",  2u, 0u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-topk",   0u, 8u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-attn",   0u, 0u, 8u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-attn-nonest", 0u, 0u, 8u, 0u, 0, 0, 0u, 0.0f, 5e-6, 5e-5, 5e-5 },
+        { "feature-delta",  0u, 0u, 0u, 8u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-muon",   0u, 0u, 0u, 0u, 0, 1, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "feature-product-split", 0u, 0u, 0u, 0u, 0, 0, 2u, 0.5f, 5e-6, 5e-5, 5e-5 },
+        { "live-features",  2u, 8u, 8u, 8u, 1, 1, 0u, 0.5f, 5e-5, 1e-4, 1e-4 },
     };
     int rc = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -689,6 +691,7 @@ static int run_feature_parity_suite(int n_steps)
         }
         cfg.opt_type = c->use_muon ? (uint32_t)WUBU_OPT_MUON
                                    : (uint32_t)WUBU_OPT_ADAMW;
+        cfg.product_head_split = c->product_head_split;
         if (run_live_config_probe(&cfg, c->tag, 20261231ULL + i, n_steps,
                                   c->max_rel_loss, c->max_rel_gnorm,
                                   c->max_param_rel) != 0)
