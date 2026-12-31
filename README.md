@@ -869,3 +869,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l208-ckpt-compat-fix.
 
 - 2026-12-31: folded into main: swarm-l197-math-deep-signal-fix.
+- 2026-12-31: Gate R BLT `ctx=` parser tolerates trailing training-header fields (`win=`) so the entropy patch window parse succeeds.

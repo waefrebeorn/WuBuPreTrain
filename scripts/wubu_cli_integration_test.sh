@@ -848,7 +848,7 @@ fi
 BLT_RESUME_LOG="$WORK/blt_resume.log"
 if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --resume "$BLT_CKPT" --steps 2 \
      --batch 4 --workers 2 --seed 42 --save "$WORK/blt_resumed.wubu" \
-     >"$BLT_RESUME_LOG" 2>&1 && grep -q "ctx=$BLT_EFF_CTX" "$BLT_RESUME_LOG"; then
+     >"$BLT_RESUME_LOG" 2>&1 && [ -n "$BLT_EFF_CTX" ] && grep -q "ctx=$BLT_EFF_CTX" "$BLT_RESUME_LOG"; then
   pass "entropy patch config + weights persist in .wubu (warm-start resume kept ctx=$BLT_EFF_CTX)"
 else
   cat "$BLT_RESUME_LOG" >&2

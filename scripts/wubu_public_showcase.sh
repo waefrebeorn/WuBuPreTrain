@@ -497,10 +497,10 @@ TRAIN_DONE_RE = re.compile(
 TRAIN_BEST_RE = re.compile(
     r"best_val=([0-9.]+) \(([0-9.]+) BPC, PPL ([0-9.]+)\)")
 TRAIN_HEAD_RE = re.compile(
-    r"Training (\d+) params \((\d+)L, d=(\d+), H=(\d+).*?ff=(\d+), ctx=(\d+)\)")
+    r"Training (\d+) params \((\d+)L, d=(\d+), H=(\d+).*?ff=(\d+), ctx=(\d+)")
 EVAL_HEAD_RE = re.compile(
     r"\[WuBu Eval\] \S+ \| mode=(\w+) \| params=(\d+) "
-    r"\((\d+)L, d=(\d+), H=(\d+), ff=(\d+), ctx=(\d+)\) \| "
+    r"\((\d+)L, d=(\d+), H=(\d+), ff=(\d+), ctx=(\d+)(?: win=\d+)?\) \| "
     r"step=(\d+) tokens=(\d+)")
 EVAL_OVERALL_RE = re.compile(
     r"OVERALL val \((\d+) tok\): loss=([0-9.]+)\s+BPC=([0-9.]+)\s+"

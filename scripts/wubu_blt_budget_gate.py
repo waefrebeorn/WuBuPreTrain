@@ -47,7 +47,7 @@ EXIT_THROUGHPUT = 3
 EXIT_INPUT = 4
 EXIT_QUALITY = 5
 
-_HEADER_CTX_RE = re.compile(r"Training[^\n]*?ctx=(\d+)\)")
+_HEADER_CTX_RE = re.compile(r"Training[^\n]*?\bctx=(\d+)")
 _HEADER_TOKSTEP_RE = re.compile(r"\((\d+) tok/step\)")
 _DONE_RE = re.compile(
     r"Done! steps=(\d+) tokens=(\d+) time=([0-9.]+)s \(([0-9.]+) tok/s\)"
@@ -466,6 +466,16 @@ def self_test() -> int:
     ent_matched = parse_train_log(_fixture_log(256, 100, 102400, 3.0, 34133.3))
     matched_ok, _ = budget_pairs([raw_matched], [ent_matched], tol_ctx, tol_token, tol_step)
     expect(matched_ok, "matched raw control did not pass the budget check")
+
+    # 2b. The live training header may carry extra fields after ctx (e.g. win=)
+    #     and the parser must still recover the effective byte window.
+    win_header_log = (
+        f"[WuBu FAKE] Training 1000 params (4L, d=64, H=8 x B_c^8, ff=128, ctx=32 win=16) "
+        f"| Hive W=2, B=4 (128 tok/step)\n"
+        f"[WuBu] Done! steps=100 tokens=102400 time=4.00s (25600.0 tok/s)\n"
+    )
+    win_parsed = parse_train_log(win_header_log)
+    expect(win_parsed["effective_ctx"] == 32, "header with trailing win= field lost ctx parse")
 
     # 3. A quality claim cannot bypass byte/step parity: entropy BPC lower but
     #    raw steps/tokens differ -> still UNMATCHED, never BPC_WIN.

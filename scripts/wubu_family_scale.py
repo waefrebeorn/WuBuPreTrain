@@ -43,7 +43,7 @@ EVAL_RE = re.compile(
     r"\s+max_bn2=([0-9.]+)"
 )
 EVAL_HEAD_RE = re.compile(
-    r"params=(\d+) \((\d+)L, d=(\d+), H=(\d+), ff=(\d+), ctx=(\d+)\)"
+    r"params=(\d+) \((\d+)L, d=(\d+), H=(\d+), ff=(\d+), ctx=(\d+)(?: win=\d+)?\)"
 )
 
 ARCH_KEYS = (

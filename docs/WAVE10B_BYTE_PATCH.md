@@ -138,7 +138,9 @@ larger context and consumed a different number of optimizer steps/bytes before
 the held-out BPC evaluation, and `Done! steps=... tokens=...` logs prove it.
 
 `scripts/wubu_blt_budget_gate.py` parses both training logs (`Done!
-steps=... tokens=...`, `ctx=`, `tok/step`) and eval logs. Gate R now:
+steps=... tokens=...`, `ctx=`, `tok/step`) and eval logs. The `ctx=` parser
+tolerates extra header fields after the window (for example `win=16`) so log
+format growth cannot silently break Gate R. Gate R now:
 
 - derives the effective byte window from the entropy training log (no
   hardcoded 256 or 64) and gives the raw control `--ctx-len "$BLT_EFF_CTX"`;
