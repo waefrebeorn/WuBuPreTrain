@@ -238,3 +238,5 @@
 - 2026-12-31: folded into main: swarm-l237-math-deep-signal-fix, swarm-l239-math-deep-nn-fix, swarm-l240-math-manifold-fd-metric-selfcheck, swarm-l235-port-c9d77a1b, swarm-l247-port-c9d32ec4.
 
 - 2026-12-31: folded into main: swarm-l245-gap-round-1-fix.
+
+- 2026-12-31: folded into main: swarm-l251-audit-N0-1798732388.

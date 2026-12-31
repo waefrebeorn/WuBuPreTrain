@@ -909,5 +909,8 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: feat/swarm-l98-us-free-gpu, swarm-l217-math-nested-ball-curvature-ladder-fix, swarm-l229-port-185e61fd, swarm-l230-audit-M-1798710200, swarm-l211-math-nested-multiball-ssm-fix, swarm-l231-audit-N0-1798704256, swarm-l233-north-star, swarm-l238-math-deep-tests-fix, swarm-l236-math-deep-core-fix, swarm-l235-port-c9d77a1b, swarm-l241-port-46230d0c.
 
 - 2026-12-31: folded into main: swarm-l237-math-deep-signal-fix, swarm-l239-math-deep-nn-fix, swarm-l240-math-manifold-fd-metric-selfcheck, swarm-l235-port-c9d77a1b, swarm-l247-port-c9d32ec4.
+- 2026-12-31: scheduled Gate FJ in `GATE_ORDER`/`SCHEDULE_ORDER` so gate-manifest drift no longer fails Gate N0.
 
 - 2026-12-31: folded into main: swarm-l245-gap-round-1-fix.
+
+- 2026-12-31: folded into main: swarm-l251-audit-N0-1798732388.
