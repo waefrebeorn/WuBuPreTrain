@@ -5657,43 +5657,96 @@ gate_FH() {
     gate_fail FH "Gate FH: wubu_fast build failed" E_BUILD
     return
   fi
+  local test_log="${dir}/predicate_tests.log"
+  if ! python3 tests/test_ckpt_compat_gate.py >"$test_log" 2>&1; then
+    tail -n 40 "$test_log" >&2
+    gate_fail FH "Gate FH: checkpoint load predicate regression tests failed" E_CKPT_PREDICATE
+    return
+  fi
+
+  local ok=1 c log load_log pred
+  local tiny="${dir}/tiny.txt"
+  printf '%s\n' \
+    'gate fh checkpoint compatibility fixture line one' \
+    'gate fh checkpoint compatibility fixture line two' \
+    'gate fh checkpoint compatibility fixture line three' >"$tiny"
+  local common=(--train "$tiny" --steps 1 --batch 2 --workers 1
+                --d-model 16 --n-layers 1 --n-heads 2 --ff 32
+                --ctx-len 64 --vocab-size 256 --seed 1 --lr 0.0008)
+
+  # Hermetic legacy-layout round trip: always runs, so the gate is never
+  # vacuous on a host without the owner's live/archive checkpoints.
+  local off_ckpt="${dir}/fh_off.wubu"
+  log="${dir}/fh_off_train.log"
+  load_log="${dir}/fh_off_load.log"
+  if ! timeout 120 "$FAST_BIN" "${common[@]}" --save "$off_ckpt" >"$log" 2>&1; then
+    tail -n 10 "$log" >&2
+    ok=0
+  elif ! timeout 120 "$FAST_BIN" --eval "$off_ckpt" >"$load_log" 2>&1; then
+    tail -n 10 "$load_log" >&2
+    ok=0
+  elif ! pred="$(python3 scripts/wubu_ckpt_load_predicate.py "$load_log")"; then
+    echo "Gate FH default-off load: $pred" >&2
+    tail -n 10 "$load_log" >&2
+    ok=0
+  elif ! printf '%s\n' "$pred" | grep -q '^loaded=16/16 '; then
+    echo "Gate FH default-off layout changed: expected 16 tensors, got: $pred" >&2
+    ok=0
+  fi
+
+  # Lorentz readout is opt-in: flag-on saves exactly the two optional tensors
+  # (16 + 2 = 18) and round-trips with a full load.
+  local on_ckpt="${dir}/fh_on.wubu"
+  log="${dir}/fh_on_train.log"
+  load_log="${dir}/fh_on_load.log"
+  if ! timeout 120 "$FAST_BIN" "${common[@]}" --lorentz-readout --save "$on_ckpt" >"$log" 2>&1; then
+    tail -n 10 "$log" >&2
+    ok=0
+  elif ! timeout 120 "$FAST_BIN" --eval "$on_ckpt" >"$load_log" 2>&1; then
+    tail -n 10 "$load_log" >&2
+    ok=0
+  elif ! pred="$(python3 scripts/wubu_ckpt_load_predicate.py "$load_log")"; then
+    echo "Gate FH lorentz-on load: $pred" >&2
+    tail -n 10 "$load_log" >&2
+    ok=0
+  elif ! printf '%s\n' "$pred" | grep -q '^loaded=18/18 '; then
+    echo "Gate FH lorentz-on layout changed: expected 18 tensors, got: $pred" >&2
+    ok=0
+  fi
+
+  # Extra (non-vacuous) coverage: when the owner's live/archive checkpoints are
+  # present on this host, every one of them must also load fully at the tip.
   local live="/workspace/wubu-live/checkpoints/wubu.wubu"
   local archive_dir="/home/box/wubu_swarm_ctl/live/archive"
+  local external=0
   local ckpts=()
-  if [ -f "$live" ]; then
-    cp -a "$live" "$dir/live.wubu"
-    ckpts+=("$dir/live.wubu")
-  fi
+  [ -f "$live" ] && ckpts+=("$live")
   if [ -d "$archive_dir" ]; then
     for f in "$archive_dir"/*.wubu; do
       [ -f "$f" ] || continue
-      cp -a "$f" "$dir/$(basename "$f")"
-      ckpts+=("$dir/$(basename "$f")")
+      ckpts+=("$f")
     done
   fi
-  if [ "${#ckpts[@]}" -eq 0 ]; then
-    gate_skip "Gate FH: no live/archive checkpoint present; skipped" FH
-    return
-  fi
-  local ok=1 checked=0 c log
   for c in "${ckpts[@]}"; do
-    log="$dir/$(basename "$c").log"
-    if ! timeout 120 "$FAST_BIN" --eval "$c" >"$log" 2>&1; then
-      tail -n 10 "$log" >&2
+    load_log="${dir}/ext_${external}.log"
+    if ! timeout 120 "$FAST_BIN" --eval "$c" >"$load_log" 2>&1; then
+      tail -n 10 "$load_log" >&2
       ok=0
       continue
     fi
-    if ! grep -q "^\[wubu_load\].*loaded [0-9]*/[0-9]* tensors, 0 newly initialized" "$log"; then
-      tail -n 10 "$log" >&2
+    if ! pred="$(python3 scripts/wubu_ckpt_load_predicate.py "$load_log")"; then
+      echo "Gate FH external checkpoint $c: $pred" >&2
+      tail -n 10 "$load_log" >&2
       ok=0
       continue
     fi
-    checked=$((checked + 1))
+    external=$((external + 1))
   done
-  if [ "$ok" -eq 1 ] && [ "$checked" -ge 1 ]; then
-    gate_pass "Gate FH: tip wubu_fast loads live + archived checkpoints ($checked files, 0 newly initialized)" FH
+
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate FH: checkpoint compat full load (default 16/16, lorentz 18/18, external ${external} files, 0 newly initialized, 0 skipped)" FH
   else
-    gate_fail FH "Gate FH: tip wubu_fast failed to load a live/archived checkpoint" E_CKPT_LOAD
+    gate_fail FH "Gate FH: tip wubu_fast failed a checkpoint compatibility load" E_CKPT_LOAD
   fi
 }
 
