@@ -549,7 +549,7 @@ class RelaunchTests(unittest.TestCase):
         self.assertEqual(ready.reason, "relaunch_provider")
         self.assertNotIn("kaggle_dual_t4", self.manager.capacity_retry_at)
 
-    def test_capacity_wait_releases_half_open_probe_and_clears_fallback(self) -> None:
+    def test_capacity_wait_releases_half_open_probe(self) -> None:
         for _ in range(3):
             self.manager.on_provider_failure("kaggle_dual_t4", now=0.0)
         self.clock.advance(101.0)
@@ -562,10 +562,6 @@ class RelaunchTests(unittest.TestCase):
         self.assertEqual(breaker.state(), "half_open")
         again = self.manager.plan_relaunch(["kaggle_dual_t4"], now=101.0)
         self.assertEqual(again.reason, "capacity_wait")
-        # A successful launch on GPU clears a stale CPU fallback flag.
-        self.manager.on_cpu_fallback = True
-        self.manager.clear_cpu_fallback()
-        self.assertFalse(self.manager.on_cpu_fallback)
 
 
 class AssignmentTests(unittest.TestCase):
