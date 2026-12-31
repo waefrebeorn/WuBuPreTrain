@@ -491,6 +491,10 @@ typedef struct {
     double weight_decay;
     double grad_clip;
     double hclip_riem;
+    bool   conformal_lr;             /* geometric LR scale (1-c||p||^2)^exp (CLI --conformal-lr) */
+    double conformal_lr_exp;         /* conformal LR exponent; 0 disables the scaling */
+    bool   clip_boundary_invariant;  /* per-coordinate conformal tangent clip */
+    double max_tangent_norm;         /* Riemannian tangent clip bound (<=0 disables) */
     int    eval_every;
     int    eval_batches;
     uint64_t seed;
@@ -852,6 +856,19 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
                              bool muon_active, bool use_riem_muon,
                              double mup_width_scale, double curv_lr_scale,
                              bool riem_adam);
+
+/* Variant that applies the WuBuMath conformal LR damping and boundary-invariant
+ * tangent clip per parameter coordinate.  conformal_lr_exp <= 0 disables the
+ * LR damping; max_tangent_norm <= 0 disables the conformal clip.  The plain
+ * wubu_model_adamw_update above is exactly this variant with both disabled. */
+void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
+                                       double lr, double clip_scale,
+                                       const WuBuAdamWConfig *cfg,
+                                       bool muon_active, bool use_riem_muon,
+                                       double mup_width_scale,
+                                       double curv_lr_scale, bool riem_adam,
+                                       double conformal_lr_exp,
+                                       double max_tangent_norm);
 
 /* Muon / Riemannian-Muon hyperparameter constructors. The defaults read from
  * the model config only; the *_from_train variant layers the CLI training

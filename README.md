@@ -924,6 +924,8 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
 
 - 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+- 2026-12-31: wired WuBuMath conformal LR damping and boundary-invariant tangent clipping (CPU+CUDA, default on) with deterministic gate `test_wubu_conformal_opt`; GPU A/B queued in `docs/CONFORMAL_LR_BOUNDARY_CLIP.md`.
+
 - 2026-12-31: grown checkpoints round-trip with optimizer state and resume migrates every design on (Gate FK, docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 - 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.
