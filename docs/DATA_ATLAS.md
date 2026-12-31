@@ -27,7 +27,9 @@ Each domain has a real streamed held-out shard under `data/val/atlas_<domain>.tx
 
 ## Multimodal columns
 
-Every atlas entry records a `columns` list (name, modality, role, nested, codec, sampling_rate, physical_type, paths) classified from the datasets-server `/info` features and the Parquet footer.  The footer is read over an HTTP Range request (`scripts/parquet_media.py`), so image/audio/video bytes stay inline and paired with captions, transcripts, emotion labels and timestamps in row order.
+Every atlas entry records a `columns` list (name, modality, role, nested, codec, sampling_rate, physical_type, paths) classified from the datasets-server `/info` features and the Parquet footer.  The footer is read over an HTTP Range request (`scripts/parquet_media.py`), whose Thrift schema walker pops a nested group once all of its children (leaf or group) are consumed so sibling paths and `top_level` stay exact.  Image/audio/video bytes stay inline and paired with captions, transcripts, emotion labels and timestamps in row order: label and timestamp columns are emitted as scalar `MOD_TEXT` frames, and `columns_summary` lists them in `pairing`.
+
+Media seed entries (`Flickr30k`, `minds14`, `kinetics`) pin dataset coordinates only.  They carry `license: unknown` and `license_verified: false`; a licence is resolved from the Hub at stream time and is never hardcoded in the seed list.
 
 `python3 scripts/stream_omni_parquet.py --atlas data/atlas/atlas.json --atlas-domains audio_speech,vision_rgb,video_omni --limit 3` streams the real media bytes as WBOF frames (MOD_IMAGE/MOD_RAW_AUDIO/MOD_VIDEO) through the shared encoder-decoder. Video shards need `--max-row-bytes` raised above the base64 row size. Text-only goals still use `stream_parquet.py --atlas`, which skips media-only entries.
 
