@@ -2266,6 +2266,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.mobius_proj = 0u;
     c.einstein_readout = 0u;
     c.product_head_split = 0u;
+    c.riem_embed_adam = 0u;
     c.shell_topk = 0u;
     c.attn_kv_groups = 0u;
     c.ternary_proj = 0u;
@@ -9107,10 +9108,32 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
     const bool do_wd     = (weight_decay > 0.0);
 
     /* Vectorized AdamW update over contiguous parameter segments (W2500-1530, W2500-1562) */
+    const bool riem_rows = (m->cfg.riem_embed_adam != 0u && m->cfg.euclidean_mode == 0u);
+    const double riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
+    WuBuRiemAdamWRowsCfg riem_cfg;
+    memset(&riem_cfg, 0, sizeof(riem_cfg));
+    riem_cfg.beta1 = beta1;
+    riem_cfg.beta2 = beta2;
+    riem_cfg.eps = eps;
+    riem_cfg.weight_decay = 0.0;
+    riem_cfg.max_tangent_norm = 0.0;
+    riem_cfg.ball_margin = 1e-6;
     /* 1. Embedding table (no weight decay; also serves as tied lm_w when tie_embeddings!=0) */
-    wubu_adamw_range_simd(m->params + m->off_emb, m->opt_m + m->off_emb, m->opt_v + m->off_emb,
-                          grad + m->off_emb, m->off_layers - m->off_emb,
-                          clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+    if (riem_rows) {
+        (void)wubu_riem_adamw_rows_step(riem_c,
+                                        m->params + m->off_emb,
+                                        m->opt_m + m->off_emb,
+                                        m->opt_v + m->off_emb,
+                                        grad + m->off_emb,
+                                        (size_t)m->cfg.vocab_size,
+                                        (size_t)m->cfg.d_model,
+                                        lr, inv_bc1, inv_bc2, clip_scale,
+                                        &riem_cfg);
+    } else {
+        wubu_adamw_range_simd(m->params + m->off_emb, m->opt_m + m->off_emb, m->opt_v + m->off_emb,
+                              grad + m->off_emb, m->off_layers - m->off_emb,
+                              clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+    }
 
     /* 2. Per-layer segments */
     for (size_t l = 0; l < L_phys; l++) {
@@ -9272,6 +9295,17 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
             wubu_adamw_range_simd(m->params + m->off_lm_dn, m->opt_m + m->off_lm_dn, m->opt_v + m->off_lm_dn,
                                   grad + m->off_lm_dn, Vv * rlm,
                                   clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+        } else if (riem_rows) {
+            riem_cfg.weight_decay = weight_decay;
+            (void)wubu_riem_adamw_rows_step(riem_c,
+                                            m->params + m->off_lm_w,
+                                            m->opt_m + m->off_lm_w,
+                                            m->opt_v + m->off_lm_w,
+                                            grad + m->off_lm_w,
+                                            (size_t)m->cfg.vocab_size,
+                                            (size_t)m->cfg.d_model,
+                                            lr, inv_bc1, inv_bc2, clip_scale,
+                                            &riem_cfg);
         } else {
             wubu_adamw_range_simd(m->params + m->off_lm_w, m->opt_m + m->off_lm_w, m->opt_v + m->off_lm_w,
                                   grad + m->off_lm_w, m->off_lm_b - m->off_lm_w,
@@ -13942,6 +13976,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "mobius_proj",          WUBU_KV_U32, &m->cfg.mobius_proj,         4u, &n_kv);
     err |= bb_append_kv(&payload, "einstein_readout",     WUBU_KV_U32, &m->cfg.einstein_readout,    4u, &n_kv);
     err |= bb_append_kv(&payload, "product_head_split",   WUBU_KV_U32, &m->cfg.product_head_split,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "riem_embed_adam",      WUBU_KV_U32, &m->cfg.riem_embed_adam,     4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_topk",           WUBU_KV_U32, &m->cfg.shell_topk,          4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_kv_groups",       WUBU_KV_U32, &m->cfg.attn_kv_groups,      4u, &n_kv);
     err |= bb_append_kv(&payload, "ternary_proj",         WUBU_KV_U32, &m->cfg.ternary_proj,        4u, &n_kv);
@@ -14479,6 +14514,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("mobius_proj"))           cfg.mobius_proj           = u;
                 else if (MATCH_KEY("einstein_readout"))      cfg.einstein_readout      = u;
                 else if (MATCH_KEY("product_head_split"))    cfg.product_head_split    = u;
+                else if (MATCH_KEY("riem_embed_adam"))       cfg.riem_embed_adam       = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
                 else if (MATCH_KEY("attn_kv_groups"))        cfg.attn_kv_groups        = u;
                 else if (MATCH_KEY("ternary_proj"))          cfg.ternary_proj          = u;

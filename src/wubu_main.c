@@ -3069,7 +3069,7 @@ static void print_usage(const char *prog)
            "             [--family-scale] [--family-target-params N] [--family-target-layers N]\n"
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
-           "             [--elr-one-loop-frac F] [--riemann-opt] [--curriculum]\n"
+           "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--curriculum]\n"
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
            "             [--nemo-no-holo] [--nemo-adam-baseline] [--nemo-manifest <run.json>]\n"
@@ -5312,6 +5312,7 @@ int main(int argc, char **argv)
     bool   cautious_opt       = false;
     bool   normuon            = false;
     bool   riem_adam          = false;
+    bool   riem_embed_adam    = false;
     bool   muon_gram_ns       = false;
     uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
     uint32_t w4_shell_topk = 0u, w4_attn_kv_groups = 0u, w4_ternary_proj = 0u;
@@ -6627,6 +6628,7 @@ int main(int argc, char **argv)
             normuon = true;
         }
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
+        else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
         else if (strcmp(argv[i], "--muon-gram-ns") == 0)            muon_gram_ns = true;
         else if (strcmp(argv[i], "--mobius-proj") == 0)             w4_mobius_proj = 1u;
         else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
@@ -7952,6 +7954,7 @@ int main(int argc, char **argv)
             if (w4_mobius_proj)          cfg.mobius_proj          = 1u;
             if (w4_einstein_readout)     cfg.einstein_readout     = 1u;
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
+            if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
             if (w4_attn_kv_groups)       cfg.attn_kv_groups       = w4_attn_kv_groups;
             if (w4_ternary_proj)         cfg.ternary_proj         = 1u;

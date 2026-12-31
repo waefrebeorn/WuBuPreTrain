@@ -1472,6 +1472,141 @@ int wubu_riem_adam_step(WuBuRiemAdam *st, double c, double *x,
     return 0;
 }
 
+/* Row-wise full-vector Riemannian AdamW for vocabulary embedding / readout
+ * tables. Each of n_rows rows is treated as one point of B_c^dim. The update
+ * applies decoupled geodesic weight decay, maps the Euclidean gradient into
+ * T_x B_c^dim, updates the moments there, retracts along the exp map, then
+ * parallel transports both moments to the new point. The caller's parameter
+ * and moment tables are float so existing checkpoint files round-trip the
+ * optimizer state with no extra metadata. */
+int wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,
+                              float *v_state, const double *grad,
+                              size_t n_rows, size_t dim, double lr,
+                              double inv_bc1, double inv_bc2,
+                              double clip_scale,
+                              const WuBuRiemAdamWRowsCfg *cfg)
+{
+    if (!rows || !m_state || !v_state || !grad || !cfg) return -1;
+    if (n_rows == 0u || dim == 0u) return 0;
+    if (!isfinite(c) || !(c > 0.0)) return -1;
+    if (!isfinite(lr) || !(lr > 0.0)) return -1;
+    if (!isfinite(cfg->beta1) || !isfinite(cfg->beta2) || !(cfg->eps > 0.0)) return -1;
+    if (cfg->beta1 < 0.0 || cfg->beta1 >= 1.0 ||
+        cfg->beta2 < 0.0 || cfg->beta2 >= 1.0) return -1;
+    if (!isfinite(cfg->weight_decay) || cfg->weight_decay < 0.0) return -1;
+    if (!isfinite(clip_scale)) clip_scale = 1.0;
+    if (!isfinite(inv_bc1) || !(inv_bc1 > 0.0)) inv_bc1 = 1.0;
+    if (!isfinite(inv_bc2) || !(inv_bc2 > 0.0)) inv_bc2 = 1.0;
+    double margin = cfg->ball_margin;
+    if (!isfinite(margin) || !(margin > 0.0)) margin = DBL_EPSILON;
+    const double max_tn = (isfinite(cfg->max_tangent_norm) &&
+                           cfg->max_tangent_norm > 0.0) ? cfg->max_tangent_norm : 0.0;
+    const double beta1 = cfg->beta1, beta2 = cfg->beta2;
+    const double om1 = 1.0 - beta1, om2 = 1.0 - beta2;
+    const double eps = cfg->eps;
+    const double wd = cfg->weight_decay;
+    const size_t nbuf = 12u;
+    if (!riem_capacity_ok(dim, nbuf * sizeof(double))) return -1;
+    _Alignas(64) double stack_buf[12u * RIEM_STACK_CAP];
+    int heap_buf = 0;
+    double *buf = stack_buf;
+    if (dim > RIEM_STACK_CAP) {
+        buf = (double *)malloc(nbuf * dim * sizeof(double));
+        if (!buf) return -2;
+        heap_buf = 1;
+    }
+    double *x      = buf;
+    double *xt     = x + dim;
+    double *g_euc  = xt + dim;
+    double *g_riem = g_euc + dim;
+    double *m      = g_riem + dim;
+    double *v      = m + dim;
+    double *m_new  = v + dim;
+    double *v_new  = m_new + dim;
+    double *step   = v_new + dim;
+    double *m_t    = step + dim;
+    double *v_t    = m_t + dim;
+    double *x_new  = v_t + dim;
+
+    for (size_t r = 0; r < n_rows; r++) {
+        const size_t base = r * dim;
+        int bad = 0;
+        for (size_t i = 0; i < dim; i++) {
+            double xv = (double)rows[base + i];
+            double mv = (double)m_state[base + i];
+            double vv = (double)v_state[base + i];
+            double gv = (double)grad[base + i] * clip_scale;
+            if (!isfinite(xv) || !isfinite(mv) || !isfinite(vv) || !isfinite(gv))
+                bad = 1;
+            x[i] = xv; m[i] = mv; v[i] = vv; g_euc[i] = gv;
+        }
+        if (bad) {
+            for (size_t i = 0; i < dim; i++) {
+                rows[base + i] = 0.0f;
+                m_state[base + i] = 0.0f;
+                v_state[base + i] = 0.0f;
+            }
+            continue;
+        }
+        wubu_riem_project(c, x, dim, margin);
+        if (wd > 0.0) {
+            memcpy(xt, x, dim * sizeof(double));
+            wubu_riem_decoupled_weight_decay(c, xt, dim, lr, wd);
+            wubu_riem_parallel_transport(c, x, xt, m, m_t, dim);
+            wubu_riem_parallel_transport(c, x, xt, v, v_t, dim);
+        } else {
+            memcpy(xt, x, dim * sizeof(double));
+            memcpy(m_t, m, dim * sizeof(double));
+            memcpy(v_t, v, dim * sizeof(double));
+        }
+        (void)wubu_riem_riemannian_grad(c, xt, g_euc, g_riem, dim);
+        if (max_tn > 0.0) (void)wubu_riem_clip_tangent(c, xt, g_riem, dim, max_tn);
+        double max_v = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double gi = g_riem[i];
+            double mi = beta1 * m_t[i] + om1 * gi;
+            double vi = beta2 * v_t[i] + om2 * gi * gi;
+            if (!isfinite(vi) || vi < 0.0) vi = 0.0;
+            m_new[i] = mi;
+            v_new[i] = vi;
+            if (vi > max_v) max_v = vi;
+        }
+        (void)max_v;
+        for (size_t i = 0; i < dim; i++) {
+            double vh = v_new[i] * inv_bc2;
+            if (!(vh > 0.0)) vh = 0.0;
+            double denom = sqrt(vh) + eps;
+            double u = -lr * (m_new[i] * inv_bc1) / denom;
+            step[i] = isfinite(u) ? u : 0.0;
+        }
+        if (max_tn > 0.0) (void)wubu_riem_clip_tangent(c, xt, step, dim, max_tn);
+        wubu_riem_exp_map(c, xt, step, x_new, dim);
+        wubu_riem_project(c, x_new, dim, margin);
+        wubu_riem_parallel_transport(c, xt, x_new, m_new, m_t, dim);
+        wubu_riem_parallel_transport(c, xt, x_new, v_new, v_t, dim);
+        int row_bad = 0;
+        for (size_t i = 0; i < dim; i++) {
+            if (!isfinite(x_new[i]) || !isfinite(m_t[i]) || !isfinite(v_t[i]))
+                row_bad = 1;
+        }
+        if (row_bad) {
+            for (size_t i = 0; i < dim; i++) {
+                rows[base + i] = 0.0f;
+                m_state[base + i] = 0.0f;
+                v_state[base + i] = 0.0f;
+            }
+            continue;
+        }
+        for (size_t i = 0; i < dim; i++) {
+            rows[base + i] = (float)x_new[i];
+            m_state[base + i] = (float)m_t[i];
+            v_state[base + i] = (float)v_t[i];
+        }
+    }
+    if (heap_buf) free(buf);
+    return 0;
+}
+
 /* ======================================================================== */
 /* Riemannian Muon + Newton-Schulz (W2500-2606 .. W2500-2610)               */
 /* ======================================================================== */
