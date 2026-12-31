@@ -174,6 +174,10 @@ void wubu_continual_train_default_cfg(WuBuContinualCfg *cfg)
     cfg->max_scale_target_regression = 0.0;
     cfg->scale_telemetry_bytes = 256u;
     cfg->scale_grad_bytes = 64u;
+
+    cfg->hebb_enabled = false;
+    wubu_hebb_default_cfg(&cfg->hebb_cfg);
+    cfg->hebb_path = NULL;
 }
 
 int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
@@ -224,6 +228,15 @@ int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
     if (cfg->scale_enabled && cfg->scale_cfg.mode != WUBU_SCALE_MODE_OFF &&
         wubu_scale_config_validate(&cfg->scale_cfg) != 0)
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (cfg->hebb_enabled) {
+        if (cfg->hebb_cfg.vocab == 0u || cfg->hebb_cfg.n_feat == 0u ||
+            !(cfg->hebb_cfg.lr > 0.0) || cfg->hebb_cfg.lr > 1.0 ||
+            cfg->hebb_cfg.decay < 0.0 || cfg->hebb_cfg.decay >= 1.0 ||
+            cfg->hebb_cfg.gate < 0.0 || cfg->hebb_cfg.gate > 1.0 ||
+            !(cfg->hebb_cfg.ball_radius > 0.0) ||
+            !isfinite(cfg->hebb_cfg.ball_radius))
+            return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    }
     return WUBU_CONTINUAL_TRAIN_OK;
 }
 
@@ -233,6 +246,86 @@ void wubu_continual_session_init(WuBuContinualSession *session)
     memset(session, 0, sizeof(*session));
     wubu_physics_tracker_init(&session->scale_tracker);
     wubu_scale_baseline_init(&session->scale_baseline);
+}
+
+int wubu_continual_session_set_ledger(WuBuContinualSession *session,
+                                      const char *path)
+{
+    if (!session || !path || path[0] == '\0') return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (strlen(path) >= sizeof(session->chain_path))
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    snprintf(session->chain_path, sizeof(session->chain_path), "%s", path);
+    if (!session->chain) session->chain = wubu_chain_new();
+    if (!session->chain) return WUBU_CONTINUAL_TRAIN_ERR_NOMEM;
+    FILE *probe = fopen(path, "r");
+    if (probe) {
+        fclose(probe);
+        if (wubu_chain_load_jsonl(session->chain, path) != 0)
+            return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    }
+    return WUBU_CONTINUAL_TRAIN_OK;
+}
+
+int wubu_continual_session_flush_ledger(WuBuContinualSession *session)
+{
+    if (!session) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (!session->chain || session->chain_path[0] == '\0') return 0;
+    return wubu_chain_append_jsonl(session->chain, session->chain_path);
+}
+
+int wubu_continual_session_hebb_bias(const WuBuContinualSession *session,
+                                     const uint8_t *ctx, size_t ctx_len,
+                                     double gain, float *logits, uint32_t vocab)
+{
+    if (!session || !session->hebb) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    return wubu_hebb_bias_logits(session->hebb, ctx, ctx_len, gain,
+                                 logits, vocab);
+}
+
+void wubu_continual_session_free(WuBuContinualSession *session)
+{
+    if (!session) return;
+    wubu_chain_free(session->chain);
+    session->chain = NULL;
+    wubu_hebb_free(session->hebb);
+    session->hebb = NULL;
+}
+
+static void continual_ledger_append(WuBuContinualSession *session,
+                                    const WuBuContinualInteraction *interaction,
+                                    const WuBuContinualResult *out)
+{
+    if (!session) return;
+    if (!session->chain) {
+        session->chain = wubu_chain_new();
+        if (!session->chain) return;
+        if (session->chain_path[0] != '\0') {
+            FILE *probe = fopen(session->chain_path, "r");
+            if (probe) {
+                fclose(probe);
+                if (wubu_chain_load_jsonl(session->chain,
+                                          session->chain_path) != 0) {
+                    wubu_chain_free(session->chain);
+                    session->chain = NULL;
+                    return;
+                }
+            }
+        }
+    }
+    WuBuChainRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.interaction_id = interaction ? interaction->interaction_id : 0u;
+    rec.state_before = out ? out->state_hash_before : 0u;
+    rec.state_after = out ? out->state_hash_after : 0u;
+    rec.admitted = out && out->admitted ? 1u : 0u;
+    rec.committed = out && out->committed ? 1u : 0u;
+    rec.rolled_back = out && out->rolled_back ? 1u : 0u;
+    rec.rejected_untrusted = out && out->rejected_untrusted ? 1u : 0u;
+    rec.target_bpc_before = out ? out->target_bpc_before : (double)NAN;
+    rec.target_bpc_after = out ? out->target_bpc_after : (double)NAN;
+    (void)wubu_chain_append(session->chain, &rec);
+    if (session->chain_path[0] != '\0')
+        (void)wubu_chain_append_jsonl(session->chain, session->chain_path);
 }
 
 int wubu_continual_admit(const WuBuContinualCfg *cfg,
@@ -750,6 +843,7 @@ int wubu_continual_interact(WuBuModel *m,
         if (secret) session->rejected_secret++;
         if (malformed) session->rejected_malformed++;
         if (reward) session->rejected_reward++;
+        continual_ledger_append(session, interaction, out);
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -810,6 +904,7 @@ int wubu_continual_interact(WuBuModel *m,
         out->rolled_back = true;
         session->rolled_back++;
         out->state_hash_after = wubu_continual_state_hash(m);
+        continual_ledger_append(session, interaction, out);
         return WUBU_CONTINUAL_TRAIN_OK;
     }
     out->target_bpc_before = target_before;
@@ -831,6 +926,7 @@ int wubu_continual_interact(WuBuModel *m,
         out->rolled_back = true;
         session->rolled_back++;
         out->state_hash_after = wubu_continual_state_hash(m);
+        continual_ledger_append(session, interaction, out);
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -859,6 +955,7 @@ int wubu_continual_interact(WuBuModel *m,
         out->rolled_back = true;
         session->rolled_back++;
         out->state_hash_after = wubu_continual_state_hash(m);
+        continual_ledger_append(session, interaction, out);
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -974,6 +1071,22 @@ int wubu_continual_interact(WuBuModel *m,
                      "committed: target %.6f -> %.6f, canary %.6f -> %.6f",
                      target_before, target_after, canary_before, canary_after);
         session->committed++;
+        if (cfg->hebb_enabled) {
+            if (!session->hebb) {
+                WuBuHebbCfg hcfg = cfg->hebb_cfg;
+                hcfg.vocab = m->cfg.vocab_size;
+                session->hebb = wubu_hebb_new(&hcfg);
+            }
+            if (session->hebb) {
+                for (size_t i = 1u; i + 1u < target_len; i++) {
+                    (void)wubu_hebb_learn_gated(session->hebb, target, i,
+                                                target[i],
+                                                cfg->hebb_cfg.gate);
+                }
+                if (cfg->hebb_path && cfg->hebb_path[0] != '\0')
+                    (void)wubu_hebb_save(session->hebb, cfg->hebb_path);
+            }
+        }
     } else {
         if (shadow_ok) {
             out->target_bpc_after = target_after;
@@ -1014,6 +1127,7 @@ int wubu_continual_interact(WuBuModel *m,
                                        canary, canary_len,
                                        locality, locality_len, session, out);
     free(target);
+    continual_ledger_append(session, interaction, out);
     return WUBU_CONTINUAL_TRAIN_OK;
 }
 
@@ -1055,6 +1169,7 @@ int wubu_continual_scale(WuBuModel *m,
         if (secret) session->rejected_secret++;
         if (malformed) session->rejected_malformed++;
         if (reward) session->rejected_reward++;
+        continual_ledger_append(session, interaction, out);
         return WUBU_CONTINUAL_TRAIN_OK;
     }
 
@@ -1100,6 +1215,7 @@ int wubu_continual_scale(WuBuModel *m,
                                       canary, canary_len,
                                       locality, locality_len, session, out);
     free(target);
+    continual_ledger_append(session, interaction, out);
     return rc;
 }
 

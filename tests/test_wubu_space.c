@@ -234,11 +234,148 @@ static void test_inv_sqrt_spd(void)
     CHECK(brc == -3, "non-SPD matrix rejected with -3 (got %d)", brc);
 }
 
+static void test_curvature_transport(void)
+{
+    printf("[4] layer-to-layer curvature transport\n");
+
+    const double c1 = 0.10, c2 = 0.17;
+    const size_t dims[2] = {8u, 64u};
+    double max_roundtrip = 0.0, max_iso = 0.0;
+    for (size_t di = 0u; di < 2u; di++) {
+        const size_t d = dims[di];
+        double x[64], y[64], z[64];
+        for (int pass = 0; pass < 5; pass++) {
+            double n2 = 0.0;
+            for (size_t i = 0u; i < d; i++) {
+                x[i] = cos(0.37 * (double)(i + 1u) + 0.91 * (double)pass);
+                n2 += x[i] * x[i];
+            }
+            double target = (0.15 + 0.12 * (double)pass) / sqrt(c1);
+            double s = target / sqrt(n2);
+            for (size_t i = 0u; i < d; i++) x[i] *= s;
+
+            int rc1 = wubu_curvature_transport_fwd(c1, c2, x, y, 1.0 - 1e-3, d);
+            int rc2 = wubu_curvature_transport_fwd(c2, c1, y, z, 1.0 - 1e-3, d);
+            CHECK(rc1 == 0 && rc2 == 0, "transport rc %d/%d", rc1, rc2);
+            double rt = max_abs_diff(x, z, d);
+            if (rt > max_roundtrip) max_roundtrip = rt;
+
+            double ratio = sqrt(c1 / c2);
+            double iso = 0.0;
+            for (size_t i = 0u; i < d; i++) {
+                double e = fabs(y[i] - ratio * x[i]);
+                if (e > iso) iso = e;
+            }
+            if (iso > max_iso) max_iso = iso;
+        }
+    }
+    printf("    transport+inverse max abs err = %.3e (d=8,64)\n", max_roundtrip);
+    printf("    isometry ||T(x) - sqrt(c1/c2) x||_inf = %.3e\n", max_iso);
+    CHECK(max_roundtrip < 1e-12, "transport+inverse roundtrip %.3e < 1e-12", max_roundtrip);
+    CHECK(max_iso < 1e-12, "transport is exact isometry %.3e < 1e-12", max_iso);
+
+    /* Norm guard: a near-boundary source point must be clamped inside the
+     * target ball's configured radius. */
+    {
+        const size_t d = 16u;
+        double x[16], y[16];
+        double n2 = 0.0;
+        for (size_t i = 0u; i < d; i++) { x[i] = 1.0 + 0.1 * (double)i; n2 += x[i] * x[i]; }
+        double s = (0.999 / sqrt(c1)) / sqrt(n2);
+        for (size_t i = 0u; i < d; i++) x[i] *= s;
+        double lim = 0.5;
+        int rc = wubu_curvature_transport_fwd(c1, c2, x, y, lim, d);
+        double bn2 = 0.0;
+        for (size_t i = 0u; i < d; i++) bn2 += y[i] * y[i];
+        bn2 *= c2;
+        printf("    guarded target c*bn2 = %.6f (limit %.3f, rc=%d)\n", bn2, lim, rc);
+        CHECK(rc == 0 && bn2 <= lim + 1e-12, "norm guard enforces %.3f <= %.3f", bn2, lim);
+
+        /* Differentiate through the active guard (radial clamp Jacobian). */
+        double dy[16], dx[16], dcf = 0.0, dct = 0.0;
+        for (size_t i = 0u; i < d; i++) dy[i] = 0.2 * sin(0.3 * (double)(i + 1u)) + 0.01;
+        rc = wubu_curvature_transport_bwd(c1, c2, x, dy, dx, &dcf, &dct, lim, d);
+        double eps = 1e-6, max_gerr = 0.0;
+        for (size_t i = 0u; i < d; i++) {
+            double xp[16], xm[16], yp[16], ym[16];
+            memcpy(xp, x, d * sizeof(double));
+            memcpy(xm, x, d * sizeof(double));
+            xp[i] += eps; xm[i] -= eps;
+            wubu_curvature_transport_fwd(c1, c2, xp, yp, lim, d);
+            wubu_curvature_transport_fwd(c1, c2, xm, ym, lim, d);
+            double num = 0.0;
+            for (size_t j = 0u; j < d; j++) num += dy[j] * (yp[j] - ym[j]);
+            num /= (2.0 * eps);
+            double e = fabs(num - dx[i]);
+            if (e > max_gerr) max_gerr = e;
+        }
+        double yp[16], ym[16], num_c1 = 0.0, num_c2 = 0.0;
+        wubu_curvature_transport_fwd(c1 + eps, c2, x, yp, lim, d);
+        wubu_curvature_transport_fwd(c1 - eps, c2, x, ym, lim, d);
+        for (size_t j = 0u; j < d; j++) num_c1 += dy[j] * (yp[j] - ym[j]);
+        wubu_curvature_transport_fwd(c1, c2 + eps, x, yp, lim, d);
+        wubu_curvature_transport_fwd(c1, c2 - eps, x, ym, lim, d);
+        for (size_t j = 0u; j < d; j++) num_c2 += dy[j] * (yp[j] - ym[j]);
+        num_c1 /= (2.0 * eps);
+        num_c2 /= (2.0 * eps);
+        printf("    guarded bwd FD max err dx=%.3e dc_from=%.3e dc_to=%.3e\n",
+               max_gerr, fabs(num_c1 - dcf), fabs(num_c2 - dct));
+        CHECK(max_gerr < 1e-5 && fabs(num_c1 - dcf) < 1e-4 && fabs(num_c2 - dct) < 1e-4,
+              "guarded transport bwd FD dx=%.3e dc=%.3e/%.3e", max_gerr,
+              fabs(num_c1 - dcf), fabs(num_c2 - dct));
+    }
+
+    /* Analytical backward vs central finite differences for x, c_from, c_to. */
+    {
+        const size_t d = 6u;
+        double x[6], dy[6];
+        for (size_t i = 0u; i < d; i++) {
+            x[i] = 0.05 * (double)(i + 1u) - 0.11;
+            dy[i] = 0.3 * cos(0.7 * (double)i);
+        }
+        double dx[6], dcf = 0.0, dct = 0.0;
+        int rc = wubu_curvature_transport_bwd(c1, c2, x, dy, dx, &dcf, &dct,
+                                              1.0 - 1e-3, d);
+        CHECK(rc == 0, "transport bwd rc=%d", rc);
+        double eps = 1e-6, max_err = 0.0;
+        for (size_t i = 0u; i < d; i++) {
+            double xp[6], xm[6], yp[6], ym[6];
+            memcpy(xp, x, d * sizeof(double));
+            memcpy(xm, x, d * sizeof(double));
+            xp[i] += eps; xm[i] -= eps;
+            wubu_curvature_transport_fwd(c1, c2, xp, yp, 1.0 - 1e-3, d);
+            wubu_curvature_transport_fwd(c1, c2, xm, ym, 1.0 - 1e-3, d);
+            double num = 0.0;
+            for (size_t j = 0u; j < d; j++) num += dy[j] * (yp[j] - ym[j]);
+            num /= (2.0 * eps);
+            double e = fabs(num - dx[i]);
+            if (e > max_err) max_err = e;
+        }
+        double yp[6], ym[6];
+        wubu_curvature_transport_fwd(c1 + eps, c2, x, yp, 1.0 - 1e-3, d);
+        wubu_curvature_transport_fwd(c1 - eps, c2, x, ym, 1.0 - 1e-3, d);
+        double num_c1 = 0.0, num_c2 = 0.0;
+        for (size_t j = 0u; j < d; j++) num_c1 += dy[j] * (yp[j] - ym[j]);
+        wubu_curvature_transport_fwd(c1, c2 + eps, x, yp, 1.0 - 1e-3, d);
+        wubu_curvature_transport_fwd(c1, c2 - eps, x, ym, 1.0 - 1e-3, d);
+        for (size_t j = 0u; j < d; j++) num_c2 += dy[j] * (yp[j] - ym[j]);
+        num_c1 /= (2.0 * eps);
+        num_c2 /= (2.0 * eps);
+        double ec1 = fabs(num_c1 - dcf), ec2 = fabs(num_c2 - dct);
+        printf("    transport bwd FD max err dx=%.3e dc_from=%.3e dc_to=%.3e\n",
+               max_err, ec1, ec2);
+        CHECK(max_err < 1e-6, "transport dx FD err %.3e < 1e-6", max_err);
+        CHECK(ec1 < 1e-5, "transport dc_from FD err %.3e < 1e-5", ec1);
+        CHECK(ec2 < 1e-5, "transport dc_to FD err %.3e < 1e-5", ec2);
+    }
+}
+
 int main(void)
 {
     test_curvature_roundtrip();
     test_bounded_expmap_tiny_c();
     test_inv_sqrt_spd();
+    test_curvature_transport();
 
     printf("[summary] pass=%d fail=%d total=%d\n", g_pass, g_fail, g_pass + g_fail);
     return (g_fail == 0) ? 0 : 1;

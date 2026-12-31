@@ -87,6 +87,8 @@ typedef struct WuBuConfig {
     float    min_lr_ratio;      /* WSD min LR fraction (default 0.05f) */
     float    rope_base;         /* Geodesic RoPE base (default 10000.0f, <=0 disables) */
     float    ctx_scale;         /* Geodesic context phase scale (default 1.0f, CLI --rope-scale) */
+    uint32_t hyp_rmsnorm;       /* 1 = curvature-aware Poincare RMSNorm (default 0, CLI --hyp-rmsnorm) */
+    uint32_t hyp_rope;          /* 1 = curvature-aware Riemannian per-head RoPE (default 0, CLI --hyp-rope) */
     uint32_t mtp_steps;            /* default 1; 2..8 enables K-1 auxiliary MTP heads */
     float    mtp_weight;           /* default 0.3f */
     uint32_t patch_size;           /* default 1; 2..16 enables byte-to-patch Poincare nesting */
@@ -147,6 +149,9 @@ typedef struct WuBuConfig {
     /* Wave 4B core architecture, optimizer, byte-patch, and long-context upgrades (all 0 by default) */
     uint32_t mobius_proj;           /* 1 = Mobius matvec projection on head readout (W2500-0026) */
     uint32_t einstein_readout;      /* 1 = Einstein midpoint polar readout across heads (W2500-0076) */
+    uint32_t lorentz_readout;       /* 1 = opt-in Lorentz hyperboloid readout mixed with the Poincare head */
+    float    lorentz_curv;          /* Lorentz hyperboloid curvature c > 0 (default 1.0) */
+    float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
@@ -220,6 +225,7 @@ typedef struct WuBuConfig {
     float    llb_e_cap;          /* exponent cap E_cap (default 4.0) */
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
+    uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -235,6 +241,16 @@ typedef struct WuBuConfig {
     uint32_t output_ngram_ban;         /* n>=2: hard-ban already-emitted n-grams */
     float    output_drift_clip;        /* >0.0: L2 ceiling on carried hidden state */
     uint32_t output_drift_interval;    /* >0: enforce the drift clip every K steps */
+    /* Shared input/output Poincare geodesic vocabulary decoding (off by default).
+     * logits[t,v] = -d_c(exp_0^c(xf_t), exp_0^c(emb_v))^2 / tau with a learned
+     * positive tau = exp(log_tau) clamped to [tau_min, tau_max] and a squared
+     * geodesic-distance clamp. Replaces the separate lm_head matrix. */
+    uint32_t geodesic_decode;          /* 1 = geodesic readout on the shared token table */
+    float    geodesic_curv;            /* readout curvature c>0 (0 = layer-0 learned curvature) */
+    float    geodesic_tau_init;        /* initial tau for the learned log-temperature */
+    float    geodesic_tau_min;         /* lower clamp for the learned tau */
+    float    geodesic_tau_max;         /* upper clamp for the learned tau */
+    float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
 } WuBuConfig;
 
 typedef struct WuBuModel {
@@ -345,6 +361,10 @@ typedef struct WuBuModel {
     size_t         lo_shell_gate_w;      /* optional [H] per-head shell routing logits (W2500-0156) */
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
+    size_t         off_geo_tau;          /* optional [1] log-temperature when geodesic_decode != 0 */
+    /* Lorentz readout mixture scalars (always allocated so A/B arms match parameter count) */
+    size_t         off_lorentz_mix;      /* [1] mixture logit g = sigmoid(param) */
+    size_t         off_lorentz_scale;    /* [1] multiplicative logit scale for the Lorentz branch */
     /* Hybrid Ball-SSM per-layer parameter offsets (SIZE_MAX when cfg.ssm_mask == 0) */
     size_t         lo_ssm_contraction_w;
     size_t         lo_ssm_contraction_b;
@@ -972,6 +992,8 @@ typedef struct {
     double   max_hidden_norm;    /* worst observed carried hidden-state L2 norm */
     double   mean_hidden_norm;   /* mean observed carried hidden-state L2 norm */
     double   segment_tok_per_s[4]; /* tok/s in each quarter of the generated run */
+    uint32_t hist_cap;           /* effective trailing-token ring capacity */
+    uint32_t repeat_window;      /* effective window for repeat/frequency penalties */
 } WuBuStreamGuardStats;
 
 int wubu_generate_stream(const WuBuModel *m,
@@ -1179,6 +1201,18 @@ void   wubu_rmsnorm_fwd_f32(const float *x, const float *w, float *y, float *rrm
                             size_t T, size_t D);
 void   wubu_rmsnorm_bwd_f32(const float *x, const float *w, const float *rrms,
                             const float *dy, float *dx, double *dw, size_t T, size_t D);
+void   wubu_hyp_rmsnorm_fwd_f32(const float *x, const float *w, float *y,
+                                float *rrms_out, size_t T, size_t D,
+                                double c, double qmax);
+void   wubu_hyp_rmsnorm_bwd_f32(const float *x, const float *w, const float *dy,
+                                float *dx, double *dw, size_t T, size_t D,
+                                double c, double qmax, double *dc_acc);
+void   wubu_hyp_rope_fwd_f32(float *u, size_t T, size_t H, size_t DH,
+                             size_t pos_offset, float rope_base, float ctx_scale,
+                             double c, double qmax, int inverse);
+void   wubu_hyp_rope_bwd_f32(const float *u, float *du, size_t T, size_t H, size_t DH,
+                             size_t pos_offset, float rope_base, float ctx_scale,
+                             double c, double qmax);
 
 /* Wave 6B byte-patch & MTP helpers (W2500-1031, 1036, 1037, 1039, 1045, 1095, 1142) */
 double   wubu_entropy_bits_clamped(const float *probs, size_t n);

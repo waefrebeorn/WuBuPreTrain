@@ -18,6 +18,17 @@
 extern "C" {
 #endif
 
+/* Progressive context schedule helpers shared by the CPU and device loops.
+ * The parser validates that every stage is >= 2, fits the training buffer and
+ * stays within WUBU_KVFS_MAX_CTX_LIMIT; it returns 0 with *out_n == 0 when the
+ * schedule is unset. Stage selection uses the resumed global step so a run
+ * that resumes mid-ramp continues from the current stage instead of restarting
+ * at stage 0. */
+int wubu_ctx_schedule_parse(const char *schedule, size_t train_len,
+                            uint32_t *stages, size_t cap, size_t *out_n);
+size_t wubu_ctx_schedule_stage(size_t n_stages, uint64_t global_step,
+                               uint64_t total_steps);
+
 /* Training-loop front doors that run the WuBu default graph on the GPU
  * trainer. They fail with -3 instead of silently falling back to CPU when the
  * active backend/config cannot train on device. The checkpoint written by

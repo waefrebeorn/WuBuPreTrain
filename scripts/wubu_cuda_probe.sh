@@ -136,6 +136,19 @@ SRCS=(
   src/wubu_omni_unify.c
   src/wubu_gpu_train_loop.c
 )
+# Pull in the implementation of every wubu header the listed sources include, so
+# new modules wired into the model link here without editing this list.
+while :; do
+  added=0
+  for s in "${SRCS[@]}"; do
+    for h in $(grep -ho '#include "wubu_[a-z0-9_]*\.h"' "$s" | sed 's/.*"\(.*\)\.h"/\1/'); do
+      c="src/$h.c"
+      [ -f "$c" ] || continue
+      case " ${SRCS[*]} " in *" $c "*) ;; *) SRCS+=("$c"); added=1 ;; esac
+    done
+  done
+  [ "$added" = 0 ] && break
+done
 CFLAGS=(-std=c11 -O2 -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -Wno-unused-result)
 OBJ_DIR="$WORK/obj"
 mkdir -p "$OBJ_DIR"

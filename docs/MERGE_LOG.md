@@ -140,3 +140,47 @@
 - 2026-12-30: folded into main: swarm-l164-usable-context.
 
 - 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
+
+- 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
+
+- 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l174-usable-output-fix, swarm-l177-math-geodesic-shared-decoding.
+
+- 2026-12-30: folded into main: swarm-l183-math-curvature-moe.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
+
+- 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
+
+- 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab, swarm-l182-math-curvature-token-router, swarm-l179-usable-context-fix.
+
+- 2026-12-30: folded into main: swarm-l181-math-layer-parallel-transport.
+
+- 2026-12-31: folded into main: swarm-l189-math-deep-core.
+
+- 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l187-math-deep-nn, swarm-l189-math-deep-core, carry/503f2cb1a3.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l187-math-deep-nn, carry/503f2cb1a3, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l189-math-deep-core, swarm-l177-math-geodesic-shared-decoding, swarm-l186-math-deep-math, carry/1dd174fe90.
+
+- 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l186-math-deep-math.
+
+- 2026-12-31: folded into main: swarm-l189-math-deep-core.
+
+- 2026-12-31: folded into main: swarm-l185-math-deep-theory.
+
+- 2026-12-31: folded into main: swarm-l184-beast-box-absorb, swarm-l188-math-deep-signal, swarm-l178-math-hyperbolic-rmsnorm-rope.
+
+- 2026-12-31: folded into main: swarm-l186-math-deep-math, swarm-l187-math-deep-nn.
+
+- 2026-12-31: folded into main: swarm-l188-math-deep-signal, swarm-l191-cuda-grad-parity.
+
+- 2026-12-31: folded into main: swarm-l190-math-deep-tests.
