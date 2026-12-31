@@ -123,9 +123,174 @@ class UsableScorecardTest(unittest.TestCase):
         cfg = json.loads((ROOT / "config/usable_targets.json").read_text())
         ids = [t["id"] for t in cfg["targets"]]
         self.assertEqual(len(ids), len(set(ids)), "target ids must be unique")
-        for target in cfg["targets"]:
-            self.assertIn(target["comparator"], (">=", "<=", "==", ">", "<"))
-            self.assertTrue(target["measurement"]["type"])
+        self.mod.validate_targets(cfg)
+
+    def test_smoke_checkpoint_architecture_is_unmeasured(self):
+        targets = [
+            {
+                "id": "context.native_window_tokens",
+                "area": "context",
+                "title": "native window",
+                "unit": "tokens",
+                "comparator": ">=",
+                "target": 1048576,
+                "required": True,
+                "measurement": {"type": "checkpoint_cfg", "field": "ctx_len"},
+            }
+        ]
+        facts = {
+            "checkpoint": {
+                "kind": "smoke-train",
+                "cfg": {"ctx_len": 128, "attn_window": 16},
+            }
+        }
+        result = self.mod.evaluate(targets, facts)[0]
+        self.assertEqual(result["status"], "unmeasured")
+        self.assertIsNone(result["current"])
+
+    def test_kvfs_probe_requires_exact_target_contract(self):
+        targets = [
+            {
+                "id": "context.pager_needle_topk_1m",
+                "area": "context",
+                "title": "pager",
+                "unit": "fraction",
+                "comparator": ">=",
+                "target": 0.99,
+                "required": False,
+                "measurement": {
+                    "type": "kvfs_probe",
+                    "field": "topk_rate",
+                    "tokens": 1048576,
+                    "needles": 16,
+                    "topk": 1,
+                },
+            }
+        ]
+        facts = {
+            "kvfs": {
+                "1048576:16:1": {
+                    "tokens": 1024,
+                    "needles": 16,
+                    "topk": 1,
+                    "topk_rate": 1.0,
+                },
+                "topk_rate": 1.0,
+            }
+        }
+        result = self.mod.evaluate(targets, facts)[0]
+        self.assertEqual(result["status"], "unmeasured")
+
+    def test_stream_probe_enforces_tokens_and_device(self):
+        target = {
+            "id": "output.stream_throughput_tok_s",
+            "area": "output",
+            "title": "throughput",
+            "unit": "tok/s",
+            "comparator": ">=",
+            "target": 200.0,
+            "required": True,
+            "measurement": {
+                "type": "stream_probe",
+                "field": "tok_per_s",
+                "tokens": 64,
+                "device": "cuda",
+            },
+        }
+        for stream in (
+            {"requested": 32, "generated": 32, "tok_per_s": 999.0, "device": "cuda"},
+            {"requested": 64, "generated": 64, "tok_per_s": 999.0, "device": "cpu"},
+            {"requested": 64, "generated": 64, "tok_per_s": 999.0},
+        ):
+            result = self.mod.evaluate([target], {"stream": stream})[0]
+            self.assertEqual(result["status"], "unmeasured", stream)
+
+        stream = {
+            "requested": 64,
+            "generated": 64,
+            "tok_per_s": 999.0,
+            "device": "cuda",
+        }
+        result = self.mod.evaluate([target], {"stream": stream})[0]
+        self.assertEqual(result["status"], "pass")
+
+    def test_niah_requires_significance_not_only_accuracy(self):
+        targets = [
+            {
+                "id": "context.multi_needle_niah_1m",
+                "area": "context",
+                "title": "niah",
+                "unit": "fraction",
+                "comparator": ">=",
+                "target": 0.5,
+                "required": True,
+                "measurement": {
+                    "type": "artifact",
+                    "json_path": "context.niah_1m.accuracy",
+                    "min_n": 1,
+                    "n_field": "context.niah_1m.n",
+                    "chance": 0.25,
+                    "significance": 0.05,
+                },
+            }
+        ]
+        facts = {"artifacts": {"context": {"niah_1m": {"accuracy": 0.5, "n": 8}}}}
+        result = self.mod.evaluate(targets, facts)[0]
+        self.assertEqual(result["status"], "fail")
+        self.assertGreaterEqual(result["p_value"], 0.05)
+
+    def test_config_validation_rejects_malformed_measurements(self):
+        def config_for(measurement):
+            return {
+                "schema": "test/1",
+                "goal": "G7",
+                "targets": [
+                    {
+                        "id": "t.malformed",
+                        "area": "test",
+                        "title": "malformed",
+                        "unit": "x",
+                        "comparator": ">=",
+                        "target": 1,
+                        "measurement": measurement,
+                    }
+                ],
+            }
+
+        cases = [
+            {"type": "unsupported", "field": "x"},
+            {
+                "type": "artifact",
+                "json_path": "a.b",
+                "min_n": 16,
+            },
+            {
+                "type": "artifact",
+                "json_path": "a.b",
+                "min_n": 16,
+                "n_field": "",
+            },
+            {
+                "type": "code_limit",
+                "file": "include/does_not_exist.h",
+                "symbol": "WUBU_MISSING",
+            },
+            {
+                "type": "code_limit",
+                "file": "include/wubu_model.h",
+                "symbol": "WUBU_MISSING",
+            },
+            {
+                "type": "kvfs_probe",
+                "field": "topk_rate",
+                "tokens": 1024,
+                "needles": 16,
+            },
+        ]
+        for measurement in cases:
+            with self.subTest(measurement=measurement):
+                with self.assertRaises(ValueError):
+                    self.mod.validate_targets(config_for(measurement))
 
     def test_cli_no_binary_reports_unmeasured_only(self):
         with tempfile.TemporaryDirectory() as td:
