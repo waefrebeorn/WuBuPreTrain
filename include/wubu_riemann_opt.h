@@ -84,6 +84,28 @@ void wubu_riem_adam_destroy(WuBuRiemAdam *st);
 int  wubu_riem_adam_step(WuBuRiemAdam *st, double c, double *x, const double *euc_grad, double lr);
 int  wubu_riem_adam_rebind_curvature(WuBuRiemAdam *st, double c_new);
 
+/* Full-vector Riemannian AdamW over a table of ball points (vocabulary
+ * embedding and readout rows). Each row is one point in B_c^dim. The update
+ * uses the tangent-space gradient, parallel-transported first/second moments,
+ * a retraction (exp map) and decoupled geodesic weight decay. The moments are
+ * stored in the same layout as the caller's float parameter table so existing
+ * checkpoint serialization round-trips the optimizer state exactly. */
+typedef struct {
+    double beta1;
+    double beta2;
+    double eps;
+    double weight_decay;
+    double max_tangent_norm;
+    double ball_margin;
+} WuBuRiemAdamWRowsCfg;
+
+int  wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,
+                               float *v_state, const double *grad,
+                               size_t n_rows, size_t dim, double lr,
+                               double inv_bc1, double inv_bc2,
+                               double clip_scale,
+                               const WuBuRiemAdamWRowsCfg *cfg);
+
 /* W2500-2602: decoupled geodesic weight decay toward the ball origin. */
 void wubu_riem_decoupled_weight_decay(double c, double *x, size_t d, double lr, double wd);
 
