@@ -281,6 +281,8 @@ typedef struct {
     double         llb_stem_r0;
     bool           has_layer_transport;
     bool           layer_transport;
+    bool           has_nest_transition;
+    int            nest_transition;
     bool           has_huginn;
     bool           huginn;
     bool           has_huginn_gamma_m;
@@ -376,6 +378,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_llb_q_max)        cfg->llb_q_max      = (float)o->llb_q_max;
     if (o->has_llb_stem_r0)      cfg->llb_stem_r0    = (float)o->llb_stem_r0;
     if (o->has_layer_transport)  cfg->layer_transport = o->layer_transport ? 1u : 0u;
+    if (o->has_nest_transition)  cfg->nest_transition = (uint32_t)o->nest_transition;
     if (o->has_huginn)           cfg->huginn         = o->huginn ? 1u : 0u;
     if (o->has_huginn_gamma_m)   cfg->huginn_gamma_m = (float)o->huginn_gamma_m;
     if (o->has_huginn_gamma_a)   cfg->huginn_gamma_a = (float)o->huginn_gamma_a;
@@ -6372,6 +6375,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--layer-transport") == 0) {
             pretrain_ov.layer_transport = true;
             pretrain_ov.has_layer_transport = true;
+        }
+        else if (strcmp(argv[i], "--nest-transition") == 0) {
+            pretrain_ov.nest_transition = 1;
+            pretrain_ov.has_nest_transition = true;
+        }
+        else if (strcmp(argv[i], "--nest-transition-identity") == 0) {
+            pretrain_ov.nest_transition = 2;
+            pretrain_ov.has_nest_transition = true;
         }
         else if (strcmp(argv[i], "--llb-dt") == 0 && i + 1 < argc) {
             pretrain_ov.llb_dt = atof(argv[++i]);

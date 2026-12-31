@@ -226,6 +226,9 @@ typedef struct WuBuConfig {
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
     uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
+    /* Learned isometric SO(d) per-slot hidden transition (default 0 = off).
+     * 1 = learned Householder/quaternion rotation, 2 = identity matched-param control. */
+    uint32_t nest_transition;
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -310,6 +313,8 @@ typedef struct WuBuModel {
     size_t         lo_w_o;
     size_t         lo_alpha_c_attn;
     size_t         lo_log_beta_attn;
+    /* Per-layer learned SO(d) nest transition parameters (SIZE_MAX when off) */
+    size_t         lo_nest_rot;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */
