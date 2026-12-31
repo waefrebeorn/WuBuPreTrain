@@ -87,21 +87,21 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 4557bec; val BPC 1.9426; fineweb 2.3575
+- training on 441a5a2; val BPC 2.0287; fineweb 2.4579
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F2
-- Tighten live-feature CUDA parity
-- Fix failing gate AF
-- Speed up CUDA training of the real checkpoint (editing README.md, docs/GPU_KERNEL_PARITY.md, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernel_math.h)
 - Fix review findings: Stop continued training from degrading the checkpoint (editing scripts/wubu_hive_lr_sweep.py)
 - Make long context usable in the real model (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 - Make 256K-token output usable (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- Fix failing gate N (editing scripts/wubu_qwen_eval.py, tests/test_standards_gate.c)
+- Fix failing gate AC
+- Fix review findings: Treat busy GPUs as temporary in the cluster (editing README.md, docs/GPU_RESILIENCE_PLAN.md, tests/test_gpu_cluster_remote_recovery.py, tests/test_gpu_resilience.py)
+- Fix failing gate S
+- Fix review findings: Design WuBu for usable sizes (editing scripts/wubu_usable_scorecard.py)
 
 ## Recent results
-- swarm_l148_cuda_coverage: GOAL G2 | OUTCOME win | METRIC cuda_delta_gradient_index_bugs 2 -> 0 (worker-reported)
-- swarm_l151_audit_AS_1798633223: GOAL G5 | OUTCOME win | METRIC plumber_modules_wired 145/146 -> 146/146 (worker-reported)
 - swarm_l154_cluster_live_debug_fix: GOAL G2 | OUTCOME win | METRIC verified_recovery_defects 4 -> 0 (worker-reported)
 - swarm_l158_audit_AC_1798630993: GOAL G5 | OUTCOME win | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
 - swarm_l156_hive_quality: GOAL G1 | OUTCOME win | METRIC matched_200step_overall_bpc 2.4830 -> 2.4511 (worker-reported)
@@ -110,3 +110,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l159_audit_S_1798628175: GOAL G5 | OUTCOME win | METRIC gate_S_unrelated_confirmed_weaknesses 3 -> 0 (worker-reported)
 - swarm_l152_hermes_8218218916_fix: GOAL G4 | OUTCOME win | METRIC optimizer_handoff_test_failures 20 -> 0 (worker-reported)
 - swarm_l163_cluster_busy_gpu: GOAL G2 | OUTCOME win | METRIC capacity_errors_counted_as_failures 2 -> 0 (worker-reported)
+- swarm_l160_audit_AF_budget: GOAL G5 | OUTCOME win | METRIC gate_AF_billed_elapsed_s 2830.8 -> lock-wait excluded (own train 159s, gate 28 checks, 25 unit tests) (worker-reported)
+- swarm_l155_hive_gpu_throughput: GOAL G3 | OUTCOME win | METRIC t4_real_ckpt_tok_s 586.7 -> 30686 (worker-reported)
