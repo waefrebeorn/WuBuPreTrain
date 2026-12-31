@@ -873,6 +873,9 @@ static void test_nested_multiball(void)
         CHECK_CLOSE(numeric, grad_gate[k], 1e-5, "nested gate logit grad");
     }
 
+    double saved_inb[8];
+    memcpy(saved_inb, params.in_b, (size_t)dim * sizeof(double));
+    memset((double *)params.in_b, 0, (size_t)dim * sizeof(double));
     for (size_t index = 0; index < tokens * dim; index++) zero_x[index] = 0.0;
     /* Zero the affine biases so the recurrence drive is exactly zero; the
      * geometric property under test is exp0(0) = 0 for every ball curvature. */
@@ -897,6 +900,7 @@ static void test_nested_multiball(void)
         }
     }
     CHECK(zero_max <= 1e-15, "nested zero input output vanishes=%.3e", zero_max);
+    memcpy((double *)params.in_b, saved_inb, (size_t)dim * sizeof(double));
     CHECK(wubu_ball_ssm_nested_forward(&cfg, &params, &nested, x, tokens,
                                        nested_out) == 0,
           "nested forward");
