@@ -2791,13 +2791,15 @@ __global__ void wubu_t_attn_nest_bwd_kernel(
 }
 
 __global__ void wubu_t_attn_lift_bwd_kernel(
-    const float *U, const float *dq, const float *dk, const float *dv,
+    const float *Uq, const float *Uk, const float *Uv,
+    const float *dq, const float *dk, const float *dv,
     float *dUq, float *dUk, float *dUv,
     size_t T, size_t H, size_t DH, float c, float tau, double *dch,
     size_t B)
 {
     /* One block per (window, head), one thread per time step: lift backward
-     * has no time recurrence. */
+     * has no time recurrence. Each projection's lift is its own sheet, so the
+     * k/v VJPs must use the matching projected tangent (Uk/Uv), not Uq. */
     const size_t hd = blockIdx.x;
     if (hd >= B * H) return;
     const size_t h = hd % H;
@@ -2807,12 +2809,14 @@ __global__ void wubu_t_attn_lift_bwd_kernel(
     for (size_t t = threadIdx.x; t < T; t += blockDim.x) {
         size_t base = (row0 + t) * D + h * DH;
         float u[WUBU_TRAIN_ATTN_MAX_DH], du[WUBU_TRAIN_ATTN_MAX_DH];
-        for (size_t j = 0; j < DH; j++) u[j] = U[base + j];
         float dc_l = 0.0f;
+        for (size_t j = 0; j < DH; j++) u[j] = Uq[base + j];
         wubu_kmath_attn_lift_bwd_f32(c, tau, u, dq + base, du, &dc_l, DH);
         for (size_t j = 0; j < DH; j++) dUq[base + j] = du[j];
+        for (size_t j = 0; j < DH; j++) u[j] = Uk[base + j];
         wubu_kmath_attn_lift_bwd_f32(c, tau, u, dk + base, du, &dc_l, DH);
         for (size_t j = 0; j < DH; j++) dUk[base + j] = du[j];
+        for (size_t j = 0; j < DH; j++) u[j] = Uv[base + j];
         wubu_kmath_attn_lift_bwd_f32(c, tau, u, dv + base, du, &dc_l, DH);
         for (size_t j = 0; j < DH; j++) dUv[base + j] = du[j];
         dch_acc += (double)dc_l;
@@ -4653,7 +4657,7 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             tr->d2h_bytes += sizeof(float);
             double ac = wubu_host_softplus_clamp_curv(tr->attn_c_min, tr->attn_c_max,
                                                       (double)alpha_f);
-            if (wubu_cuda_dev_gemm(tr->d_dx, w_o, ap.dy, T, D, D, false, false,
+            if (wubu_cuda_dev_gemm(tr->d_dx, w_o, ap.dy, rows, D, D, false, false,
                                    D, D, D, 1.0f, 0.0f) != 0) return -1;
             if (wubu_cuda_dev_gemm(tr->d_dx, ap.y,
                                    tr->d_grad + base + tr->lo_w_o,
@@ -4688,7 +4692,8 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 if (cuda_launch_checked() != 0) return -1;
             }
             wubu_t_attn_lift_bwd_kernel<<<BH, rblk>>>(
-                ap.Uq, ap.dq, ap.dk, ap.dv, ap.dUqF, ap.dUkF, ap.dUvF,
+                ap.Uq, ap.Uk, ap.Uv, ap.dq, ap.dk, ap.dv,
+                ap.dUqF, ap.dUkF, ap.dUvF,
                 T, H, DH, (float)ac, (float)tr->attn_tau, ap.dch, B);
             if (cuda_launch_checked() != 0) return -1;
             if (wubu_cuda_dev_gemm(ap.dUqF, ap.xn_a,
