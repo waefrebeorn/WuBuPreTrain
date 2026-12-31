@@ -888,3 +888,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+- 2026-12-31: corrected `docs/math/CORE_INVENTORY.md` evidence — 25.6x (not 257x) drop ratio, current-tree citations pinned to `1f8e48e`, existing `wubu_os_resume_sha256` shared helper, and `tests/test_core_inventory.py`.
