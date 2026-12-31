@@ -27,6 +27,8 @@ void scale_copy_global_blocks(float *dst, const WuBuModel *dm,
     }
     scale_copy_block(dst, dm->off_ln_f, src, sm->off_ln_f, D);
     scale_copy_block(dst, dm->off_lm_b, src, sm->off_lm_b, V);
+    if (dm->off_geo_tau != SIZE_MAX && sm->off_geo_tau != SIZE_MAX)
+        scale_copy_block(dst, dm->off_geo_tau, src, sm->off_geo_tau, 1u);
 
     if (dm->off_loop_res_w != SIZE_MAX && sm->off_loop_res_w != SIZE_MAX) {
         size_t n = scale_min_size((size_t)dm->cfg.n_loops, (size_t)sm->cfg.n_loops);

@@ -266,7 +266,7 @@ TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c \
 TEST_SUITES := aether_sync anti_larp arm3_self_teacher arm4_distill_first ball_linsep ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train math_plato_distill \
               mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb \
-              omni_unify omni_world physics_scale physics_bidir_live plato_absorb riemann_opt mp2s loxorel huginn llb rlvr_kvfs_tool standards_gate wizard_distill \
+              omni_unify omni_world physics_scale physics_bidir_live plato_absorb riemann_opt mp2s loxorel huginn llb geodesic_decode rlvr_kvfs_tool standards_gate wizard_distill \
               wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_agent_session wubu_os_agent_trace wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm \
               wubu_pretrain fastpath plumber_e2e wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
               wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_task_stop_scope wubu_os_error_channel wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth \
