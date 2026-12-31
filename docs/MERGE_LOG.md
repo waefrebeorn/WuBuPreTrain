@@ -144,3 +144,5 @@
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
+
+- 2026-12-30: folded into main: swarm-l176-math-riemannian-readout-adam.
