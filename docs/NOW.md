@@ -103,15 +103,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- updating to 815dd53; val BPC 1.9044; fineweb 2.2817
+- training on 79f925d; val BPC 1.9044; fineweb 2.2817
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Nested K-ball Poincare SSM with gated radii
 - Mixture-of-curvature experts with token routing
-- HF Parquet data atlas: search, organize, and route training data by goal (editing scripts/hf_parquet_search.py, scripts/stream_omni_parquet.py)
+- HF Parquet data atlas: search, organize, and route training data by goal (editing config/data_paths.json, data/atlas/atlas.json, docs/DATA_ATLAS.md, research/math_cards_data.json, scripts/build_data_atlas.py)
 - SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing Makefile, scripts/check_all_headers.sh)
-- Universal streaming ingest: any format, any modality, into one manifold (editing scripts/hf_omni_catalog.py, scripts/stream_omni_parquet.py)
+- Universal streaming ingest: any format, any modality, into one manifold (editing research/hf_parquet_mega_2000.json, scripts/hf_omni_catalog.py, scripts/stream_omni_parquet.py)
 - Fold swarm-l194-math-nest-transition-core into main (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
 
 ## Recent results

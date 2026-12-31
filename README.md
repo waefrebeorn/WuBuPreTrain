@@ -843,3 +843,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
 
 - 2026-12-31: folded into main: swarm-l200-data-atlas, swarm-l193-math-nested-multiball-ssm, swarm-l195-beast-box-absorb-fix.
+
+- 2026-12-31: folded into main: swarm-l183-math-curvature-moe.
