@@ -3623,13 +3623,39 @@ gate_M() {
   local m1="${GATE_TMP}/m1.json"
   local m2="${GATE_TMP}/m2.json"
   local m3="${GATE_TMP}/m3.json"
-  local extract="/tmp/test_wubu_wave6a_extract_gate.wubuomni"
-  local graft="/tmp/test_wubu_wave6a_graft_gate.wubuomni"
-  if python3 scripts/wubu_ckpt_tool.py omni-verify /tmp/test_wubu_wave6a_src.wubuomni --json >"$m1" 2>&1 && \
+  local src_b="${GATE_TMP}/test_wubu_wave6a_src.wubuomni"
+  local dst_b="${GATE_TMP}/test_wubu_wave6a_dst.wubuomni"
+  local extract="${GATE_TMP}/test_wubu_wave6a_extract_gate.wubuomni"
+  local graft="${GATE_TMP}/test_wubu_wave6a_graft_gate.wubuomni"
+  # Gate M is self-contained: build deterministic Omni bundle fixtures instead
+  # of relying on /tmp leftovers from an earlier C-test run.
+  if ! python3 - "$src_b" "$dst_b" <<'PYEOF' >"$m1" 2>&1
+import array, sys
+sys.path.insert(0, "scripts")
+from wubu_ckpt_tool import write_omni_bundle
+write_omni_bundle(sys.argv[1], "wave=6a;source=vision_zephyr", [
+    {"name": "mod.text.embed", "modality": 0, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [1.0, 2.0, 3.0, 4.0])},
+    {"name": "mod.vision_zephyr.stem", "modality": 1, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [0.1, 0.2, 0.3, 0.4])},
+])
+write_omni_bundle(sys.argv[2], "wave=6a;source=video", [
+    {"name": "mod.text.embed", "modality": 0, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [1.0, 2.0, 3.0, 4.0])},
+    {"name": "mod.video.tubelet", "modality": 4, "ndim": 2, "shape": [2, 2],
+     "data": array.array("f", [9.0, 8.0, 7.0, 6.0])},
+])
+PYEOF
+  then
+    cat "$m1" >&2 2>/dev/null || true
+    gate_fail M "Gate M: Omni bundle fixture generation failed" E_OMNI
+    return
+  fi
+  if python3 scripts/wubu_ckpt_tool.py omni-verify "$src_b" --json >"$m1" 2>&1 && \
      python3 -c "import json; d=json.load(open('$m1')); assert d['healthy'] and d['n_tensors']==2" && \
-     python3 scripts/wubu_ckpt_tool.py omni-extract /tmp/test_wubu_wave6a_src.wubuomni --modality image --out "$extract" >/dev/null 2>&1 && \
-     python3 scripts/wubu_ckpt_tool.py omni-graft --dst /tmp/test_wubu_wave6a_dst.wubuomni --src /tmp/test_wubu_wave6a_src.wubuomni --modality image --out "$graft" >/dev/null 2>&1 && \
-     python3 scripts/wubu_ckpt_tool.py omni-diff /tmp/test_wubu_wave6a_dst.wubuomni "$graft" --json >"$m2" 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-extract "$src_b" --modality image --out "$extract" >/dev/null 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-graft --dst "$dst_b" --src "$src_b" --modality image --out "$graft" >/dev/null 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-diff "$dst_b" "$graft" --json >"$m2" 2>&1 && \
      python3 -c "import json; d=json.load(open('$m2')); assert d['added']==['mod.vision_zephyr.stem'] and not d['removed']" && \
      python3 scripts/eval_scorecard.py --omni-self-test >"$m3" 2>&1 && \
      python3 -c "import json; d=json.load(open('$m3')); assert d['omni_self_test']=='PASS'"; then
@@ -3638,7 +3664,6 @@ gate_M() {
     cat "$m1" "$m2" "$m3" >&2 2>/dev/null || true
     gate_fail M "Gate M: Wave 6A Omni surgery or Omni Intelligence Scorecard failed" E_OMNI
   fi
-  rm -f "$extract" "$graft"
 }
 
 gate_N0() {
@@ -5060,6 +5085,35 @@ gate_FD() {
   fi
 }
 
+gate_FJ() {
+  gate_begin FJ local
+  local log="${GATE_TMP}/fj.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_ssm >"$log" 2>&1 \
+     && taskset -c 0 ./test_ball_ssm >>"$log" 2>&1 \
+     && python3 scripts/wubu_nested_ball_ab.py --self-test >>"$log" 2>&1 \
+     && grep -q "^RESULT pass=.* fail=0 " "$log" \
+     && grep -q "^METRIC nested_k1_ref_max_abs=" "$log" \
+     && grep -q "^METRIC nested_tangent_scale_mutation_err=" "$log"; then
+    gate_pass "Gate FJ: nested multi-ball K=1 independent reference, golden-invariant mutation rejection, tangent-scale FD sensitivity and matched-token A/B gate passed" FJ
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FJ "Gate FJ: nested multi-ball SSM regression failed" E_NESTED_BALL
+  fi
+}
+
+gate_EE() {
+  gate_begin EE local
+  local log="${GATE_TMP}/fj.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_multihop >"$log" 2>&1 && ./test_ball_multihop >>"$log" 2>&1; then
+    gate_pass "Gate EE: multi-hop causal propagation, self-dominance, on-ball closure and gradient checks passed" EE
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EE "Gate EE: multi-hop graph attention regression failed" E_MULTIHOP
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 # The four gates below execute C test binaries that share a single serialized
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
@@ -5851,18 +5905,48 @@ gate_FI() {
   fi
 }
 
+gate_FK() {
+  gate_begin FK local
+  local log="${GATE_TMP}/fk.log"
+  if ! ensure_fast_build; then
+    gate_fail FK "Gate FK: wubu_fast build failed" E_BUILD
+    return
+  fi
+  if WUBU_FAST_BIN="$FAST_BIN" python3 tests/test_ckpt_grow_migrate.py >"$log" 2>&1; then
+    gate_pass "Gate FK: grown/shrunken checkpoint round-trip, optimizer state and all-designs resume migration passed" FK
+  else
+    tail -n 60 "$log" >&2 || true
+    gate_fail FK "Gate FK: checkpoint growth / all-designs migration regression failed" E_CKPT_GROW
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [FH]="" [FI]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
+  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FF FG FH FI)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FF FG FH FI)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE)
+# Fail closed if a canonical gate is not scheduled: an unscheduled gate would
+# never run and would later be reported as E_CRASH.
+for gate_id in "${GATE_ORDER[@]}"; do
+  sched_found=0
+  for sched_id in "${SCHEDULE_ORDER[@]}"; do
+    if [ "$sched_id" = "$gate_id" ]; then
+      sched_found=1
+      break
+    fi
+  done
+  if [ "$sched_found" -eq 0 ]; then
+    echo "E_CONFIG: gate ${gate_id} is in GATE_ORDER but missing from SCHEDULE_ORDER" >&2
+    exit 3
+  fi
+done
 deps_done() {
   local id="$1" dep
   for dep in ${GATE_DEPS[$id]:-}; do

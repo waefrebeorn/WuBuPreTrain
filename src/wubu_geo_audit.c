@@ -19,7 +19,7 @@ void wubu_geo_audit_cfg_default(WuBuGeoAuditCfg *cfg)
 {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->enabled = 0;
+    cfg->enabled = 1;
     cfg->every = 100u;
     cfg->dim = 4u;
     cfg->seed = 0x9E3779B97F4A7C15ULL;
@@ -36,11 +36,6 @@ static double geo_dot(const double *a, const double *b, size_t d)
     double s = 0.0;
     for (size_t i = 0; i < d; i++) s += a[i] * b[i];
     return s;
-}
-
-static double geo_norm(const double *a, size_t d)
-{
-    return sqrt(geo_dot(a, a, d));
 }
 
 static double geo_rel_vec(const double *got, const double *ref, size_t d)
@@ -139,6 +134,21 @@ static double geo_conformal_indep(double c, const double *x, size_t d)
     return 2.0 / denom;
 }
 
+double wubu_geo_audit_fd_grad_rel_err(const double *x, const double *euc_grad,
+                                      size_t d, double eps,
+                                      WuBuRiemObjectiveFn f, void *ctx)
+{
+    double err = wubu_riem_fd_gradient_check(x, euc_grad, d, eps, f, ctx);
+    if (!isfinite(err)) return err;
+    double gmax = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double v = fabs(euc_grad[i]);
+        if (v > gmax) gmax = v;
+    }
+    if (gmax < 1.0) gmax = 1.0;
+    return err / gmax;
+}
+
 static int geo_check_egrad(const WuBuGeoAuditCfg *cfg, size_t d,
                            const double *probe, WuBuGeoAuditResult *res)
 {
@@ -152,7 +162,8 @@ static int geo_check_egrad(const WuBuGeoAuditCfg *cfg, size_t d,
         target[i] = 0.25 * ((double)i + 1.0) / (double)d;
         euc_grad[i] = probe[i] - target[i];
     }
-    (void)wubu_riem_riemannian_grad(c, probe, euc_grad, g_riem, d);
+    if (cfg->grad_fn) cfg->grad_fn(c, probe, euc_grad, g_riem, d);
+    else (void)wubu_riem_riemannian_grad(c, probe, euc_grad, g_riem, d);
     double lam = geo_conformal_indep(c, probe, d);
     double lam2 = lam * lam;
     for (size_t i = 0; i < d; i++) g_ref[i] = euc_grad[i] / lam2;
@@ -164,11 +175,9 @@ static int geo_check_egrad(const WuBuGeoAuditCfg *cfg, size_t d,
     double slack = 1.0 - c * geo_dot(probe, probe, d);
     if (!(slack > 1e-6)) slack = 1e-6;
     double eps = cfg->fd_eps * slack;
-    double fd_err = wubu_riem_fd_gradient_check(probe, euc_grad, d, eps,
-                                                geo_quad_objective, &qctx);
-    double gnorm = geo_norm(euc_grad, d);
-    if (gnorm < 1.0) gnorm = 1.0;
-    geo_observe(res, fd_err / gnorm, cfg->tol, &res->egrad_rel_err);
+    double fd_rel = wubu_geo_audit_fd_grad_rel_err(probe, euc_grad, d, eps,
+                                                   geo_quad_objective, &qctx);
+    geo_observe(res, fd_rel, cfg->tol, &res->egrad_rel_err);
 
     geo_dir_vector(dir, d, 0u);
     double dir_err = wubu_riem_fd_directional_check(c, probe, g_riem, dir, d,

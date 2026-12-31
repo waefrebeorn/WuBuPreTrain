@@ -13,6 +13,7 @@
  */
 #include "wubu_gpu_train_loop.h"
 #include "wubu_gpu_backend.h"
+#include "wubu_geo_audit.h"
 #include "wubu_kvfs.h"
 #include "wubu_opt.h"
 
@@ -365,8 +366,8 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;
         run_tokens += n_windows * T;
-        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
-            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+        if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
+                               (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
                 rc = -4;
                 break;
@@ -515,8 +516,8 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;
         run_tokens += n_windows * T;
-        if (m->cfg.geo_audit && m->cfg.geo_audit_every > 0u &&
-            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.geo_audit_every) == 0u) {
+        if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
+                               (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
                 rc = -4;
                 break;

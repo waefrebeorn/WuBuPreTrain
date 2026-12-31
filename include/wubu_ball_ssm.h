@@ -226,6 +226,12 @@ int wubu_ball_ssm_stream_benchmark(const WuBuBallSsmCfg *cfg,
 int wubu_ball_ssm_golden_chain(double base_curvature, uint32_t balls,
                                double *curvature, double *scale);
 
+/* Validate the paired golden invariant c_k * s_k^2 == 1 (|err| <= 1e-12) for
+ * K curvatures and scales.  Returns 0 when every pair holds, -1 otherwise.
+ * wubu_ball_ssm_golden_chain asserts its constructed chain through this. */
+int wubu_ball_ssm_golden_invariant_check(const double *curvature,
+                                         const double *scale, uint32_t balls);
+
 /* Nested K-ball forward: recurrence in the tangent chart followed by a
  * per-ball exponential map at curvature c_k (with that ball's boundary clamp)
  * and a softmax-weighted mixture of the K ball outputs. */

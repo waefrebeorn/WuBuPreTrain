@@ -34,10 +34,28 @@ static double quad_obj(const double *x, size_t d, void *ctx)
     return 0.5 * s;
 }
 
+typedef struct {
+    const double *target;
+    double scale;
+} ScaledQuadCtx;
+
+static double scaled_quad_obj(const double *x, size_t d, void *ctx)
+{
+    const ScaledQuadCtx *q = (const ScaledQuadCtx *)ctx;
+    double s = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double e = x[i] - q->target[i];
+        s += e * e;
+    }
+    return 0.5 * q->scale * s;
+}
+
 static void test_default_audit_passes(void)
 {
     WuBuGeoAuditCfg cfg;
     wubu_geo_audit_cfg_default(&cfg);
+    CHECK(cfg.enabled == 1, "geo audit cfg is enabled by default");
+    CHECK(cfg.tol > 0.0, "geo audit default tolerance comes from config");
     cfg.enabled = 1;
     cfg.curvature = 1.0;
     cfg.dim = 4u;
@@ -100,32 +118,76 @@ static void test_tight_tolerance_fails(void)
     CHECK(res.max_rel_err > cfg.tol, "reported error must exceed tight tol");
 }
 
-static void test_mutation_bad_egrad_is_caught(void)
+static void mutated_egrad_map(double c, const double *x,
+                              const double *euc_grad, double *g_riem, size_t d)
 {
-    const double c = 1.0;
-    const size_t d = 4u;
-    double x[4] = {0.25, -0.15, 0.10, 0.05};
-    double euc[4] = {0.10, 0.20, -0.30, 0.05};
-    double g_riem[4];
-    wubu_riem_riemannian_grad(c, x, euc, g_riem, d);
-    double lam = wubu_riem_conformal(c, x, d);
-    double lam2 = lam * lam;
-    double g_ref[4];
-    for (size_t i = 0; i < d; i++) g_ref[i] = euc[i] / lam2;
-    double err_ok = 0.0;
-    for (size_t i = 0; i < d; i++) {
-        double e = g_riem[i] - g_ref[i];
-        err_ok += e * e;
-    }
-    CHECK(sqrt(err_ok) < 1e-12, "production egrad->rgrad matches closed form");
+    wubu_riem_riemannian_grad(c, x, euc_grad, g_riem, d);
+    for (size_t i = 0; i < d; i++) g_riem[i] *= 2.0;
+}
 
-    /* A wrong map (missing the lambda^2 conformal factor) must be detected. */
-    double err_bad = 0.0;
-    for (size_t i = 0; i < d; i++) {
-        double e = euc[i] - g_ref[i];
-        err_bad += e * e;
-    }
-    CHECK(sqrt(err_bad) > 1e-4, "mutated egrad map must exceed gate tol");
+static void test_mutation_is_rejected_through_audit(void)
+{
+    WuBuGeoAuditCfg cfg;
+    wubu_geo_audit_cfg_default(&cfg);
+    cfg.enabled = 1;
+    cfg.dim = 4u;
+    cfg.tol = 1e-4;
+
+    WuBuGeoAuditResult good;
+    int rc_good = wubu_geo_audit_run(&cfg, &good);
+    CHECK(rc_good == 0 && good.failures == 0u,
+          "unmutated production gradient passes the audit");
+
+    cfg.grad_fn = mutated_egrad_map;
+    WuBuGeoAuditResult bad;
+    int rc_bad = wubu_geo_audit_run(&cfg, &bad);
+    CHECK(rc_bad == 1, "mutated gradient map must be rejected by the audit");
+    CHECK(bad.failures > 0u, "mutated gradient map must report failures");
+    CHECK(bad.egrad_rel_err > cfg.tol,
+          "mutated gradient error must exceed tol");
+}
+
+static void test_fd_relative_normalization(void)
+{
+    const size_t d = 4u;
+    double x[4] = {1.0, 1.0, 1.0, 1.0};
+    double target[4] = {0.0, 0.0, 0.0, 0.0};
+    ScaledQuadCtx ctx = { target, 1.0 };
+    double ref[4] = {1.0, 1.0, 1.0, 1.0};
+    double err_good = wubu_geo_audit_fd_grad_rel_err(
+        x, ref, d, 1e-6, scaled_quad_obj, &ctx);
+    CHECK(isfinite(err_good) && err_good < 1e-6,
+          "exact FD gradient has zero relative error");
+
+    /* A 1.5e-4 single-component error divided by the old L2 norm (2.0)
+     * hid under tol 1e-4; matched max-component normalization must catch it. */
+    ref[0] += 1.5e-4;
+    double err_bad = wubu_geo_audit_fd_grad_rel_err(
+        x, ref, d, 1e-6, scaled_quad_obj, &ctx);
+    CHECK(err_bad > 1e-4,
+          "single bad component must exceed tol under matched normalization");
+
+    double ref_s[4] = {10.0, 10.0, 10.0, 10.0};
+    ref_s[0] += 1.5e-3;
+    ScaledQuadCtx ctx_s = { target, 10.0 };
+    double err_scaled = wubu_geo_audit_fd_grad_rel_err(
+        x, ref_s, d, 1e-6, scaled_quad_obj, &ctx_s);
+    CHECK(fabs(err_scaled - err_bad) < 1e-6,
+          "relative FD error is invariant under shared objective scaling");
+}
+
+static void test_every_zero_means_every_step(void)
+{
+    CHECK(wubu_geo_audit_due(1u, 0u, 1u) == 1,
+          "every=0 must run on step 1");
+    CHECK(wubu_geo_audit_due(1u, 0u, 7u) == 1,
+          "every=0 must run on every step");
+    CHECK(wubu_geo_audit_due(1u, 3u, 1u) == 0,
+          "every=3 must skip step 1");
+    CHECK(wubu_geo_audit_due(1u, 3u, 3u) == 1,
+          "every=3 must run on step 3");
+    CHECK(wubu_geo_audit_due(0u, 0u, 1u) == 0,
+          "disabled audit must never run");
 }
 
 static void test_fd_helpers_are_wired(void)
@@ -177,7 +239,9 @@ int main(void)
     test_curvature_and_dim_sweep();
     test_boundary_adjacent_and_determinism();
     test_tight_tolerance_fails();
-    test_mutation_bad_egrad_is_caught();
+    test_mutation_is_rejected_through_audit();
+    test_fd_relative_normalization();
+    test_every_zero_means_every_step();
     test_fd_helpers_are_wired();
     test_json_record();
     printf("PASS %d FAIL %d\n", g_pass, g_fail);

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -111,6 +112,96 @@ class GapLedgerTest(unittest.TestCase):
             self.assertIn("scorecard.context.native_window_tokens", markdown)
             self.assertIn("weakness.niah_live_recall", payload["top_gaps"])
 
+    def _tree(self, tmp):
+        root = Path(tmp)
+        for rel in ("config", "data/atlas", "data/val", "research",
+                    "docs/math", "scripts", "obj/gate", "checkpoints"):
+            (root / rel).mkdir(parents=True, exist_ok=True)
+        return root
+
+    def test_summary_counts_partition_ledger_statuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "config/usable_targets.json").write_text(
+                json.dumps({"goal": "G7", "targets": []}), encoding="utf-8")
+            (root / "data/atlas/atlas.json").write_text(
+                json.dumps({"domains": {"web_edu": {}}}), encoding="utf-8")
+            (root / "obj/gate/domain_bpc.json").write_text(
+                json.dumps({"domains": {"web_edu": {"bpc": 2.5}}}), encoding="utf-8")
+            (root / "docs/NOW.md").write_text("CUDA 100 tok/s\n", encoding="utf-8")
+            payload, markdown = self.mod.build(
+                root, root / "obj/gate/usable_scorecard.json",
+                root / "obj/gate/domain_bpc.json", {})
+            counts = payload["counts"]
+            self.assertIn("measured", counts)
+            self.assertEqual(counts["total"], len(payload["gaps"]))
+            self.assertEqual(
+                counts["total"],
+                counts["fail"] + counts["unmeasured"] + counts["pass"] +
+                counts["measured"])
+            self.assertGreaterEqual(counts["measured"], 2)
+            for gap in payload["gaps"]:
+                self.assertIn(gap["status"], counts)
+            self.assertIn("%d measured" % counts["measured"], markdown)
+
+    def test_gpu_parity_requires_positive_device_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "docs/GPU_KERNEL_PARITY.md").write_text(
+                "Host math parity only; device parity not measured here.\n",
+                encoding="utf-8")
+            gaps = {g["id"]: g for g in self.mod.collect_gpu(root)}
+            self.assertNotEqual(gaps["gpu.device_parity_documented"]["status"], "pass")
+            artifact = root / "obj/gate/gpu_device_parity.json"
+            artifact.write_text(json.dumps(
+                {"device_executed": True, "passed": True}), encoding="utf-8")
+            gaps = {g["id"]: g for g in self.mod.collect_gpu(root)}
+            self.assertEqual(gaps["gpu.device_parity_documented"]["status"], "pass")
+            artifact.write_text(json.dumps(
+                {"device_executed": True, "passed": False}), encoding="utf-8")
+            gaps = {g["id"]: g for g in self.mod.collect_gpu(root)}
+            self.assertEqual(gaps["gpu.device_parity_documented"]["status"], "fail")
+
+    def test_math_gaps_count_inventory_rows_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "docs/math/MATH_INVENTORY.md").write_text(
+                "Status legend: PRESENT-UNWIRED MISSING MISSING\n"
+                "- WIRED: 1 | PARTIAL: 2 | PRESENT-UNWIRED: 9 | MISSING: 9\n"
+                "\n"
+                "| Construct | Status | Effect |\n"
+                "|---|---|---|\n"
+                "| `a` | **PRESENT-UNWIRED** | BPC |\n"
+                "| `b` | **MISSING** | BPC |\n"
+                "| `c` | **WIRED** | BPC |\n", encoding="utf-8")
+            gaps = {g["id"]: g for g in self.mod.collect_math_gaps(root)}
+            self.assertEqual(
+                gaps["math.unwired_or_missing_constructs"]["current"], 2)
+
+    def test_niah_status_follows_parsed_recall_and_p_scoping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "research/devils_advocacy_docket.json").write_text(
+                json.dumps({"charges": []}), encoding="utf-8")
+            (root / "docs/NOW.md").write_text(
+                "other benchmark p = 0.42\n", encoding="utf-8")
+            (root / "README.md").write_text(
+                "unrelated result p = 0.9\n"
+                "Live long-context NIAH recall 19/20 = 95.0%.\n",
+                encoding="utf-8")
+            gaps = {g["id"]: g for g in self.mod.collect_confirmed_weakness(root)}
+            self.assertAlmostEqual(gaps["weakness.niah_live_recall"]["current"], 0.95)
+            self.assertEqual(gaps["weakness.niah_live_recall"]["status"], "pass")
+            sig = gaps["weakness.niah_live_significance"]
+            self.assertIsNone(sig["current"])
+            self.assertEqual(sig["status"], "unmeasured")
+            (root / "README.md").write_text(
+                "Live NIAH 2/4 = 50%, one-sided p = 0.2617\n", encoding="utf-8")
+            gaps = {g["id"]: g for g in self.mod.collect_confirmed_weakness(root)}
+            self.assertEqual(gaps["weakness.niah_live_recall"]["status"], "fail")
+            self.assertEqual(gaps["weakness.niah_live_significance"]["current"], 0.2617)
+            self.assertEqual(gaps["weakness.niah_live_significance"]["status"], "fail")
+
     def test_round1_cards_cover_gaps_and_state_training_or_data(self):
         cards = json.loads(
             (ROOT / "research" / "math_cards_gaps_1.json").read_text(encoding="utf-8"))
@@ -126,19 +217,43 @@ class GapLedgerTest(unittest.TestCase):
             self.assertIn("BPC", text)
             self.assertNotIn(card["id"], ids)
             ids.add(card["id"])
+        payload, _ = self.mod.build(
+            ROOT, ROOT / "obj" / "gate" / "usable_scorecard.json",
+            ROOT / "obj" / "gate" / "domain_bpc.json", {})
+        ledger_ids = {gap["id"] for gap in payload["gaps"]}
         covered = self.mod.covered_gap_ids(ROOT)
+        self.assertTrue(set(covered) <= ledger_ids)
         for card in cards:
-            self.assertIn(card["gap"], covered)
+            self.assertIn(card["gap"], ledger_ids,
+                          "card gap %s is not a real ledger gap" % card["gap"])
 
-    def test_generated_ledger_artifact_is_fresh_json(self):
-        from pathlib import Path as _P
-        ledger_json = ROOT / "obj" / "gate" / "gap_ledger.json"
-        if not ledger_json.is_file():
-            self.skipTest("obj/gate/gap_ledger.json not generated in this tree")
-        payload = json.loads(ledger_json.read_text(encoding="utf-8"))
-        self.assertEqual(payload["schema"], "wubu.gap_ledger/1")
-        self.assertGreater(payload["counts"]["total"], 0)
-        self.assertTrue(payload["top_gaps"])
+    def test_committed_ledger_artifacts_are_fresh(self):
+        state_path = ROOT / "research" / "gap_ledger_state.json"
+        self.assertTrue(state_path.is_file(),
+                        "research/gap_ledger_state.json must be committed")
+        prev = json.loads(state_path.read_text(encoding="utf-8"))
+        payload, markdown = self.mod.build(
+            ROOT, ROOT / "obj" / "gate" / "usable_scorecard.json",
+            ROOT / "obj" / "gate" / "domain_bpc.json", prev)
+        stale_md = ROOT / "docs" / "GAP_LEDGER.md"
+        self.assertTrue(stale_md.is_file(), "docs/GAP_LEDGER.md must be committed")
+
+        def strip_timestamp(text):
+            return re.sub(r"_Generated [^ ]+ by", "_Generated TIMESTAMP by", text)
+
+        self.assertEqual(
+            strip_timestamp(stale_md.read_text(encoding="utf-8")).strip(),
+            strip_timestamp(markdown).strip(),
+            "docs/GAP_LEDGER.md is stale; rerun scripts/wubu_gap_ledger.py")
+        self.assertEqual(
+            json.loads(state_path.read_text(encoding="utf-8")),
+            self.mod._state_from_payload(payload),
+            "research/gap_ledger_state.json is stale; rerun scripts/wubu_gap_ledger.py")
+        summary = "- gaps: %d total, %d fail, %d unmeasured, %d pass, %d measured" % (
+            payload["counts"]["total"], payload["counts"]["fail"],
+            payload["counts"]["unmeasured"], payload["counts"]["pass"],
+            payload["counts"]["measured"])
+        self.assertIn(summary, markdown)
 
 
 if __name__ == "__main__":

@@ -119,13 +119,33 @@ class SignalInventoryContractTest(unittest.TestCase):
     def test_nested_kball_status_is_honest(self):
         rows = [r for r in self.rows if "nested Poincare balls" in r["construct"]]
         self.assertEqual(len(rows), 1)
-        statuses = {r["status"] for r in rows}
-        self.assertTrue(
-            statuses <= {"PARTIAL", "PRESENT-UNWIRED"},
-            "unexpected statuses: %s" % statuses,
+        self.assertEqual(rows[0]["status"], "WIRED")
+        self.assertIn("wubu_ball_ssm_nested_forward", rows[0]["live"])
+        self.assertIn("src/wubu_model.c:7049", rows[0]["live"])
+        backward = [r for r in self.rows if "Nested SSM analytic backward" in r["construct"]]
+        self.assertEqual(len(backward), 1)
+        self.assertEqual(backward[0]["status"], "WIRED")
+        self.assertIn("wubu_ball_ssm_nested_backward_full", backward[0]["live"])
+        self.assertIn("src/wubu_model.c:8367", backward[0]["live"])
+
+    def test_live_call_refs_point_at_named_symbol(self):
+        patterns = (
+            r"(?:live call at|called at|serialize at|primitives at)\s*"
+            r"`((?:src|include)/[A-Za-z0-9_./-]+):(\d+)`"
         )
-        if rows[0]["status"] == "PARTIAL":
-            self.assertIn("one live ball", rows[0]["live"].lower())
+        for row in self.rows:
+            live = row["live"]
+            symbols = re.findall(r"`((?:wubu|fast)_[A-Za-z0-9_]+)`", live)
+            for match in re.finditer(patterns, live):
+                path, line_no = match.group(1), int(match.group(2))
+                lines = (ROOT / path).read_text(errors="replace").splitlines()
+                self.assertLessEqual(line_no, len(lines), "%s:%d out of range" % (path, line_no))
+                window = lines[line_no - 1]
+                self.assertTrue(
+                    any(symbol in window for symbol in symbols),
+                    "%s:%d does not contain a named live symbol (%s): %s"
+                    % (path, line_no, ",".join(symbols), row["construct"]),
+                )
 
     def test_summary_counts_match_tables(self):
         counts = Counter(r["status"] for r in self.rows)

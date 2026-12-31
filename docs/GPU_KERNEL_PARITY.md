@@ -397,3 +397,86 @@ WUBU_PROBE_CKPT=checkpoints/wubu.wubu ./scripts/wubu_cuda_throughput_ab.sh
 The same run also emits `real-ckpt loss parity` (`rel=4.0e-4`), live-checkpoint
 `rel=5.1e-4` (`param_rel_l2=1.2e-2`), and live-features `rel=2.5e-4` numbers
 from the probe log, which the gate checks.
+
+---
+
+## 5. Backward gradient parity (swarm-l191-cuda-grad-parity)
+
+### Before (measured, Kaggle T4, `grad_parity_baseline.log`)
+
+Forward was already exact (`real-ckpt loss rel=7.543e-08`) but every attention
+path diverged backward:
+
+| probe case | worst gradient rel | gnorm rel (step 0) |
+|---|---|---|
+| `feature-attn` | 0.75 (l0 w_k) | 4.47e-02 |
+| `feature-attn-nonest` | 0.64 (l1 w_k) | 2.56e-02 |
+| `live-features` | 11.5 (l0 alpha_attn) | — |
+| `live-checkpoint` | 1.77 (l3 alpha_attn), 0.34 (log_beta) | 1.25e-02 (step 0), 5.3e-02 (step 1) |
+| `batched-step B=4` | — | 2.36e-01 |
+
+`feature-base`, `feature-geglu`, `feature-topk`, `feature-delta`,
+`feature-muon` and `feature-product-split` passed (~1e-7). The signature of
+the failure was diagnostic: at layer 1 the `w_q`, `w_o`, `log_beta` gradients
+matched CPU to ~1e-6 while `w_k`, `w_v`, `dch` did not, and every depth-0
+gradient was polluted.
+
+### Root causes
+
+1. **`wubu_t_attn_lift_bwd_kernel` reused the query tangent for k and v.**
+   The kernel took a single `U` pointer (called with `ap.Uq`) and passed it to
+   all three `wubu_kmath_attn_lift_bwd_f32` VJPs. `dq` therefore used the right
+   sheet while `dk`, `dv` and the lift curvature gradient were computed from
+   `Uq`. The kernel now takes `Uq`, `Uk`, `Uv` and loads each before its VJP.
+2. **The attention output-projection backward GEMM used `M = T`.** `dy = dx @ w_o`
+   was launched over one window, so a batched step (`B = 2/4`) only propagated
+   window 0 through `w_o` (and, from there, the whole attention path). It now
+   uses `rows = B * T`, matching the forward.
+3. **`product_head_split` was put back on the CUDA trainer's unsupported list**
+   by the l178/l180 merges even though the per-head curvature path is wired;
+   `run_live_config_probe` therefore rejected `feature-product-split` as
+   unsupported. Removed again.
+
+### Host verification (no nvcc / no GPU on this host)
+
+The shared device math was already f64-checked; the new
+`tests/test_wubu_gpu_attn_math_host.c` checks the **f32** mirrors the kernels
+actually call against the f64 reference on random inputs:
+
+```
+[attn-math] lift-fwd f32 vs f64      max_abs=4.080e-08
+[attn-math] lift-bwd f32 vs f64      max_abs=1.425e-07
+[attn-math] lift-bwd dc f32 vs f64   max_abs=1.018e-08
+[attn-math] midpoint-fwd             max_abs=2.660e-08
+[attn-math] midpoint-bwd             max_abs=6.483e-08
+[attn-math] geo-score-fwd            max_abs=1.596e-07
+[attn-math] geo-score-dq/dk/dc/db    max_abs<=1.8e-07
+[attn-math] delta-dk/dq/dv/dza/dzb   max_abs<=1.1e-07
+test_wubu_gpu_attn_math_host: ALL PASS
+```
+
+So the kernel math mirrors are exact to float roundoff and the divergence was
+in the launch glue.
+
+Commands run here:
+
+```bash
+gcc -O2 -std=c11 -Isrc -Iinclude tests/test_wubu_gpu_attn_math_host.c -o /tmp/attn_math -lm && /tmp/attn_math
+make -j2 wubu-fast          # host build OK
+./scripts/check_all_headers.sh   # PASS (122 headers, 122 regression gates)
+```
+
+### Flag paths audited (source only, not probed by the GPU probe)
+
+`hyp_rmsnorm`, `hyp_rope`, `curv_router`, `layer_transport` and
+`riem_embed_adam` kernels were compared against their CPU counterparts
+(`hyp_rmsnorm_bwd`, `hyp_rope_backward_inplace`); their per-element formulas
+match, and the trainer leaves them off unless the config sets them. They are
+not exercised by `tests/test_wubu_cuda_probe.c`, so this lane does not claim
+measured parity for them.
+
+### After
+
+**CUDA_PROBE was not re-run on this host** (no `nvcc`, no NVIDIA device); the
+gate still needs the T4/5050 run of `scripts/wubu_cuda_probe.sh` with
+`WUBU_PROBE_CKPT=...` to confirm `CUDA_PROBE PASS`.

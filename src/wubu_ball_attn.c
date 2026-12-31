@@ -1153,6 +1153,8 @@ struct WuBuBallAttnCache {
     float  *Uq, *Uk, *Uv;
     double *q, *k, *v;
     float  *y;
+    float  *y_hop;      /* post-hop message output when hop_hops > 0 */
+    WuBuMultihopCache *hop;
     double *knest, *vnest;
     float  *p;        /* [T*H*max_slots] attention probabilities (f32) */
     float  *Uq_raw, *Uk_raw;
@@ -1183,6 +1185,8 @@ void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
     free(c->k);
     free(c->v);
     free(c->y);
+    free(c->y_hop);
+    wubu_multihop_cache_free(c->hop);
     free(c->knest);
     free(c->vnest);
     free(c->p);
@@ -1312,6 +1316,35 @@ static void wba_hyp_evict_w_bwd(double c, const double *a, const double *b, size
     if (dc_acc) {
         *dc_acc += dz * (2.0 * diff2 * inv_denom + z_da * na2 + z_db * nb2);
     }
+}
+
+static WuBuMultihopCfg wba_hop_cfg(const WuBuBallAttnCfg *cfg)
+{
+    WuBuMultihopCfg h;
+    memset(&h, 0, sizeof(h));
+    h.hops = cfg ? cfg->hop_hops : 0u;
+    h.edge_window = (cfg && cfg->hop_edge_window > 0u) ? cfg->hop_edge_window : 1u;
+    h.tau = (cfg && cfg->hop_tau > 0.0) ? cfg->hop_tau : 1.0;
+    h.geo_scale = (cfg && cfg->hop_geo_scale >= 0.0) ? cfg->hop_geo_scale : 0.0;
+    h.ball_limit = (cfg && cfg->hop_ball_limit > 0.0) ? cfg->hop_ball_limit : 0.0;
+    return h;
+}
+
+static int wba_hop_forward(const WuBuBallAttnCfg *cfg, const float *y,
+                           WuBuBallAttnCache *cache, size_t T, size_t D)
+{
+    if (!cfg || cfg->hop_hops == 0u || T <= 1u) return 0;
+    cache->y_hop = (float *)malloc(T * D * sizeof(float));
+    if (!cache->y_hop) return WBA_ERR_ALLOC;
+    WuBuMultihopCfg hc = wba_hop_cfg(cfg);
+    int rc = wubu_multihop_forward(&hc, y, T, D, cache->y_hop,
+                                   &cache->hop, NULL, NULL);
+    if (rc != 0) {
+        free(cache->y_hop);
+        cache->y_hop = NULL;
+        return WBA_ERR_NONFINITE;
+    }
+    return 0;
 }
 
 static int wba_forward_core(const WuBuBallAttnCfg *cfg,
@@ -1649,7 +1682,13 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
         }
     }
 
-    if (wba_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
+    const float *y_out = cache->y;
+    if (cfg->hop_hops > 0u && T > 1u) {
+        rc = wba_hop_forward(cfg, cache->y, cache, T, D);
+        if (rc != WBA_OK) goto cleanup;
+        y_out = cache->y_hop;
+    }
+    if (wba_gemm(T, D, D, y_out, false, w_o, true, out, false, &tcfg, NULL) != 0) {
         rc = WBA_ERR_INVALID;
         goto cleanup;
     }
@@ -1836,7 +1875,7 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     const int rho_pos = use_nest ? 1 : 0;
 
     /* All scratch comes from the reused, grow-only arena. */
-    size_t scratch = TD * (5u * sizeof(float) + 3u * sizeof(double)) +
+    size_t scratch = TD * (6u * sizeof(float) + 3u * sizeof(double)) +
                      D * D * sizeof(float) +
                      (nnest ? nnest : 1u) * D * sizeof(double) * 2u +
                      H * sizeof(double) * 2u +
@@ -1845,6 +1884,7 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     if (wba_arena_begin(scratch) != WBA_OK) return;
 
     float *dy     = (float *)wba_arena_take(TD * sizeof(float));
+    float *dy_hop = (float *)wba_arena_take(TD * sizeof(float));
     float *dw_tmp = (float *)wba_arena_take(D * D * sizeof(float));
     float *dUqF   = (float *)wba_arena_take(TD * sizeof(float));
     float *dUkF   = (float *)wba_arena_take(TD * sizeof(float));
@@ -1866,7 +1906,7 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     double *thbuf = (double *)wba_arena_take(max_slots * sizeof(double));
     float *d_out_eff_buf = (cfg->mix_scale > 0.0) ? (float *)wba_arena_take(TD * sizeof(float)) : NULL;
 
-    if (!dy || !dw_tmp || !dUqF || !dUkF || !dUvF || !dxn || !dq || !dk || !dv ||
+    if (!dy || !dy_hop || !dw_tmp || !dUqF || !dUkF || !dUvF || !dxn || !dq || !dk || !dv ||
         !dkN || !dvN || !dbeta || !dch || !kp || !vp || !dkp || !dvp || !dp ||
         !pw || !thbuf || (cfg->mix_scale > 0.0 && !d_out_eff_buf)) {
         return;
@@ -1903,6 +1943,14 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     if (wba_gemm(T, D, D, d_out_use, false, w_o, false, dy, false, &tcfg, NULL) != 0) return;
     if (wba_gemm(D, D, T, d_out_use, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_o[i] += (double)dw_tmp[i];
+
+    /* Multi-hop message-passing backward (identity when hop_hops == 0). */
+    if (cache->hop) {
+        WuBuMultihopCfg hc = wba_hop_cfg(cfg);
+        memset(dy_hop, 0, TD * sizeof(float));
+        wubu_multihop_backward(&hc, cache->hop, dy, T, dy_hop);
+        dy = dy_hop;
+    }
 
     /* Differential Transformer paired-head subtraction backward (W2500-0334) */
     if (cfg->attn_diff && (H % 2u) == 0u && cache->y_raw) {
@@ -3382,7 +3430,7 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
     }
 
     /* Bounded scratch from the reused arena: never a T x T table. */
-    size_t scratch = TD * (5u * sizeof(float) + 3u * sizeof(double)) +
+    size_t scratch = TD * (6u * sizeof(float) + 3u * sizeof(double)) +
                      T * (2u * sizeof(double) + sizeof(void *)) + 4096u;
     if (cfg->qk_norm) scratch += TD * 2u * sizeof(float) + T * H * 2u * sizeof(float);
     const bool masked_diff = (cfg->attn_diff != 0 && (H % 2u) == 0u);
@@ -3400,6 +3448,7 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
     double *k    = (double *)wba_arena_take(TD * sizeof(double));
     double *v    = (double *)wba_arena_take(TD * sizeof(double));
     float  *y    = (float *)wba_arena_take(TD * sizeof(float));
+    float  *y_hop_buf = (float *)wba_arena_take(TD * sizeof(float));
     double *scores = (double *)wba_arena_take(T * sizeof(double));
     double *pw     = (double *)wba_arena_take(T * sizeof(double));
     const double **vp = (const double **)wba_arena_take(T * sizeof(const double *));
@@ -3412,7 +3461,7 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
     }
     float *y_raw = NULL;
     if (masked_diff) y_raw = (float *)wba_arena_take(TD * sizeof(float));
-    if (!xn || !Uq || !Uk || !Uv || !q || !k || !v || !y || !scores ||
+    if (!xn || !Uq || !Uk || !Uv || !q || !k || !v || !y || !y_hop_buf || !scores ||
         !pw || !vp || (cfg->qk_norm && (!Uq_raw || !Uk_raw || !rrms_q || !rrms_k)) ||
         (masked_diff && !y_raw)) {
         wubu_ball_attn_cache_free(cache);
@@ -3622,8 +3671,30 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
         }
     }
     if (cache) memcpy(cache->y, y, TD * sizeof(float));
+    const float *y_out = y;
+    if (cfg->hop_hops > 0u && T > 1u) {
+        WuBuMultihopCfg hc = wba_hop_cfg(cfg);
+        WuBuMultihopCache *hcache = NULL;
+        float *dst = cache ? NULL : y_hop_buf;
+        if (cache) {
+            cache->y_hop = (float *)malloc(TD * sizeof(float));
+            if (!cache->y_hop) {
+                wubu_ball_attn_cache_free(cache);
+                return WBA_ERR_ALLOC;
+            }
+            dst = cache->y_hop;
+        }
+        int hrc = wubu_multihop_forward(&hc, y, T, D, dst,
+                                        cache ? &hcache : NULL, NULL, NULL);
+        if (hrc != 0) {
+            wubu_ball_attn_cache_free(cache);
+            return WBA_ERR_NONFINITE;
+        }
+        if (cache) cache->hop = hcache;
+        y_out = dst;
+    }
 
-    if (wba_gemm(T, D, D, y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
+    if (wba_gemm(T, D, D, y_out, false, w_o, true, out, false, &tcfg, NULL) != 0) {
         wubu_ball_attn_cache_free(cache);
         return WBA_ERR_INVALID;
     }

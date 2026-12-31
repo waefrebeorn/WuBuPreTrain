@@ -72,6 +72,10 @@ typedef struct WuBuConfig {
     float    attn_temp;         /* initial inverse-temperature scale */
     float    attn_tangent_beta; /* tangent lift beta_tau */
     float    attn_nest_decay;   /* nested summary ball decay rho */
+    uint32_t ball_hops;         /* causal graph message-passing hops (0 = off) */
+    uint32_t ball_hop_window;   /* positions spanned by one graph edge */
+    float    ball_hop_tau;      /* hop softmax temperature (>0) */
+    float    ball_hop_geo;      /* squared-distance weight in hop logits (>=0) */
     /* Pretraining core upgrades */
     float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
     uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */
@@ -154,8 +158,11 @@ typedef struct WuBuConfig {
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t euclidparam_embed;     /* 1 = map tok_emb rows z->ball at read time (EuclidParam) */
+    uint32_t euclidparam_readout;   /* 1 = map lm_w rows z->ball at read time (EuclidParam) */
+    float    euclidparam_radius;    /* ball radius R > 0 (curvature c = 1/R^2, default 1.0) */
     uint32_t geo_audit;             /* 1 = run the WuBuMath geometry invariant audit every N steps */
-    uint32_t geo_audit_every;       /* N > 0: steps between geometry audits (default 100) */
+    uint32_t geo_audit_every;       /* steps between geometry audits (0 = every step, default 100) */
     float    geo_audit_tol;         /* relative-error tolerance for the geometry audit (default 1e-4) */
     uint32_t block_probe;           /* 1 = live transformer-block invariant probe (default on) */
     uint32_t block_probe_steps;     /* >0: steps between block probes (0 = start only, default 1000) */
@@ -244,6 +251,9 @@ typedef struct WuBuConfig {
     float    shell_spread_lambda;   /* spread/floor objective weight (0 = off, --shell-spread-lambda) */
     uint32_t shell_schedule_warmup; /* curvature schedule warmup steps (0 = no warmup) */
     float    shell_schedule_decay;  /* per-step exponential schedule decay (0 = off) */
+    /* Learned isometric SO(d) per-slot hidden transition (default 0 = off).
+     * 1 = learned Householder/quaternion rotation, 2 = identity matched-param control. */
+    uint32_t nest_transition;
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -343,6 +353,8 @@ typedef struct WuBuModel {
     size_t         lo_w_o;
     size_t         lo_alpha_c_attn;
     size_t         lo_log_beta_attn;
+    /* Per-layer learned SO(d) nest transition parameters (SIZE_MAX when off) */
+    size_t         lo_nest_rot;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */
@@ -681,6 +693,8 @@ double         wubu_layer_attn_curvature(const WuBuModel *m, uint32_t layer);
 /* MLA compressed KV cache accounting: elements stored per token and ratio vs full MHA. */
 size_t wubu_model_mla_kv_elements(const WuBuConfig *cfg, size_t seq_len);
 double wubu_model_mla_kv_ratio(const WuBuConfig *cfg);
+uint64_t wubu_model_io_clip_event_count(void);
+void wubu_model_io_clip_event_reset(void);
 
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,
@@ -986,6 +1000,10 @@ int wubu_load_warm(WuBuModel *m, const char *path,
 /* Warm-start load: when cfg_override != NULL it replaces the checkpoint's stored config,
  * initializing any newly enabled MTP/patch tensors and skipping tensors no longer present. */
 int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override);
+/* Enable every WuBu design flag on an existing config; returns true if changed. */
+bool wubu_config_enable_all_designs(WuBuConfig *cfg);
+/* Load a checkpoint and migrate its config to all WuBu designs on. */
+int wubu_load_with_all_designs(WuBuModel *m, const char *path);
 /* Shannon entropy (natural log) of a 256-way softmax distribution over logits. */
 double wubu_logits_entropy(const float *logits_256);
 

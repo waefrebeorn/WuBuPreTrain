@@ -83,6 +83,7 @@ MANIFEST = {
         "wubu_curv_moe.h",
         "wubu_curv_router.h",
         "wubu_elastic_loop.h",
+        "wubu_euclidparam.h",
         "wubu_fastgemm.h",
         "wubu_fastpath.h",
         "wubu_flex_infer.h",
@@ -104,12 +105,14 @@ MANIFEST = {
         "wubu_model.h",
         "wubu_mother_seed_live.h",
         "wubu_mp2s.h",
+        "wubu_multihop.h",
         "wubu_nemo_data.h",
         "wubu_nemo_guard_eval.h",
         "wubu_nemo_gym.h",
         "wubu_nemo_opt.h",
         "wubu_nemo_speech.h",
         "wubu_nest_merge.h",
+        "wubu_nest_rot.h",
         "wubu_omni.h",
         "wubu_omni_canvas.h",
         "wubu_omni_reason.h",
@@ -211,7 +214,8 @@ MANIFEST = {
         "FA",
         "FB",
         "FE",
-        "FC", "FD", "FF", "FG", "FH", "FI",
+        "FC", "FD", "FF", "FG", "FH", "FI", "FJ", "FK",
+        "EE",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
@@ -384,6 +388,15 @@ def detect_regression_gates():
     return seen
 
 
+def detect_scheduler_orders():
+    text = REGRESSION_SCRIPT.read_text(encoding="utf-8")
+    orders = {}
+    for name in ("GATE_ORDER", "SCHEDULE_ORDER"):
+        match = re.search(rf'^{name}=\(([^)]*)\)', text, re.M)
+        orders[name] = match.group(1).split() if match else []
+    return orders
+
+
 def verify_manifest():
     problems = []
     disk_headers = detect_headers()
@@ -409,6 +422,18 @@ def verify_manifest():
             "missing_from_manifest": extra,
             "missing_from_disk": missing,
         })
+
+    orders = detect_scheduler_orders()
+    for name in ("GATE_ORDER", "SCHEDULE_ORDER"):
+        missing = sorted(set(manifest_gates) - set(orders[name]))
+        extra = sorted(set(orders[name]) - set(manifest_gates))
+        if missing or extra:
+            problems.append({
+                "code": EXIT_GATE_MANIFEST_DRIFT,
+                "message": f"manifest gates drifted from {name} in scripts/wubu_regression_eval.sh",
+                "missing_from_scheduler": missing,
+                "missing_from_manifest": extra,
+            })
 
     ids = [g.get("id") for g in MANIFEST["safety_gates"]]
     if len(ids) != len(set(ids)) or not ids or any(not isinstance(i, str) or not i for i in ids):

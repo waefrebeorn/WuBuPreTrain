@@ -98,6 +98,26 @@ Measured: `wubu_sniff_tests.audit_code_honesty` unrelated findings 6 -> 1
 (remaining `self_comparison_assert` is outside the D05/D07/D08 charges), Gate S
 board self-test 13/14 -> 14/14, and D10/D11/D12 remain `CONFIRMED_WEAKNESS`.
 
+## 2026-12-31 — Gate S D06/D08 honesty findings cleared
+
+Gate S failed with `no_unrelated_confirmed_weakness: D06,D08`. The static
+honesty auditor reported 5 findings across 399 files:
+
+- D06: `scripts/wubu_hyp_geom_ab.py` and
+  `scripts/wubu_product_head_split_ab.py` swallowed resume/pareto parse errors
+  with `except Exception: pass`; both now record the exception
+  (`resume_error`, `error:<type>`) in the output instead.
+- D08: `tests/test_curv_moe.c` and `tests/test_hebb_eval.c` routed failures
+  through `exit(1)`/returns instead of a canonical `CHECK(...)`; both now use
+  the canonical check helper on every failure path. `tests/test_gpu_resilience.py`
+  compared two identical unparsed expressions directly and now binds the two
+  delays to variables before `assertEqual`.
+
+Measured: `wubu_sniff_tests.audit_code_honesty` findings 5 -> 0, Gate S
+`wubu_devils_advocate_self_test` 13/14 -> 14/14 (D06/D08 `REBUTTED_WITH_PROOF`),
+`test_curv_moe` PASS, `test_gpu_resilience` 42/42, and D10/D11/D12 remain
+`CONFIRMED_WEAKNESS`.
+
 ## Reproduce
 
 ```sh

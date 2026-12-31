@@ -22,6 +22,12 @@ static double now_seconds(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static int check(int ok, const char *msg)
+{
+    if (!ok) fprintf(stderr, "ERROR: %s\n", msg);
+    return ok;
+}
+
 static uint8_t *read_file(const char *path, size_t *out_len)
 {
     if (!path || !out_len) return NULL;
@@ -60,8 +66,12 @@ static int eval_window(const WuBuModel *m, const WuBuHebbMem *mem,
     uint32_t loops = (m->cfg.n_loops > 0u) ? m->cfg.n_loops : 1u;
     float *logits = (float *)malloc(T * V * sizeof(float));
     float *row = (float *)malloc(V * sizeof(float));
-    if (!logits || !row) { free(logits); free(row); return -1; }
-    if (wubu_seq_logits_all(m, window, T, loops, logits) != 0) {
+    if (!check(logits && row, "out of memory for logits")) {
+        free(logits); free(row);
+        return -1;
+    }
+    if (!check(wubu_seq_logits_all(m, window, T, loops, logits) == 0,
+               "wubu_seq_logits_all failed")) {
         free(logits); free(row);
         return -1;
     }
@@ -71,7 +81,8 @@ static int eval_window(const WuBuModel *m, const WuBuHebbMem *mem,
         const float *lp = logits + t * V;
         if (with_hebb) {
             memcpy(row, lp, V * sizeof(float));
-            if (wubu_hebb_bias_logits(mem, window, t + 1u, gain, row, V) != 0) {
+            if (!check(wubu_hebb_bias_logits(mem, window, t + 1u, gain, row, V) == 0,
+                       "wubu_hebb_bias_logits failed")) {
                 free(logits); free(row);
                 return -1;
             }
@@ -109,7 +120,7 @@ int main(int argc, char **argv)
 
     WuBuModel m;
     memset(&m, 0, sizeof(m));
-    if (wubu_load(&m, ckpt) != 0) {
+    if (!check(wubu_load(&m, ckpt) == 0, "cannot load checkpoint")) {
         fprintf(stderr, "ERROR: cannot load %s\n", ckpt);
         return 1;
     }
@@ -118,14 +129,14 @@ int main(int argc, char **argv)
     size_t slen = 0, hlen = 0;
     uint8_t *support = read_file(support_path, &slen);
     uint8_t *holdout = read_file(holdout_path, &hlen);
-    if (!support || !holdout) {
+    if (!check(support && holdout, "cannot read support/holdout")) {
         fprintf(stderr, "ERROR: cannot read support/holdout\n");
         wubu_free(&m);
         free(support); free(holdout);
         return 1;
     }
     WuBuHebbMem *mem = wubu_hebb_new(&hcfg);
-    if (!mem) {
+    if (!check(mem != NULL, "cannot allocate fast weights")) {
         fprintf(stderr, "ERROR: cannot allocate fast weights\n");
         wubu_free(&m);
         free(support); free(holdout);

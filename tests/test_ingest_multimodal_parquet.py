@@ -108,6 +108,51 @@ class SchemaClassificationTest(unittest.TestCase):
         self.assertTrue(frames[-1][2]["flags"] & omni.FLAG_ROW_END)
         self.assertIn(b"emotion: happy", frames[-1][1])
 
+    def test_media_frame_keeps_sniffed_codec_in_metadata(self):
+        cfg = _cfg()
+        import base64
+        row = {"image": {"bytes": base64.b64encode(base64_png()).decode("ascii")}}
+        columns = [
+            {"name": "image", "modality": "image", "role": "image", "codec": "auto"},
+        ]
+        frames, code = omni.decode_omni_row({"row": row}, cfg, columns)
+        self.assertEqual(code, catalog.ERR_OK)
+        self.assertEqual(frames[0][2].get("codec"), "png",
+                         "emitted frame metadata must carry the sniffed codec")
+
+    def test_media_resolver_never_sends_hf_auth_to_foreign_host(self):
+        cfg = _cfg()
+        seen = {}
+
+        def fake_fetch(url, headers=None, timeout=0.0, max_retries=0):
+            seen["headers"] = dict(headers or {})
+            return base64_png(), {}, 0.0
+
+        from unittest import mock
+        with mock.patch.object(schema, "_auth_headers",
+                               return_value={"Authorization": "Bearer secret"}):
+            resolver = omni.MediaResolver(cfg, max_bytes=1024 << 10,
+                                          allow_network=True,
+                                          fetch_bytes=fake_fetch)
+            body = resolver("https://evil.example.com/steal.png")
+            self.assertIsNotNone(body)
+            self.assertNotIn("Authorization", seen["headers"],
+                             "token leaked to a row-supplied foreign host")
+            resolver("https://huggingface.co/datasets/a/resolve/main/x.png")
+            self.assertEqual(seen["headers"].get("Authorization"),
+                             "Bearer secret",
+                             "allowlisted HF host still receives auth")
+
+    def test_parquet_logical_type_is_preserved(self):
+        footer = schema.make_file_meta_data([
+            schema.make_schema_element("schema", num_children=1),
+            schema.make_schema_element("ts", physical=2, logical=8),
+        ], num_rows=1)
+        cols = schema.parquet_footer_columns(footer)["columns"]
+        self.assertEqual(len(cols), 1)
+        self.assertEqual(cols[0]["logical_types"], ["TIMESTAMP"],
+                         "logical-only Parquet type must survive footer parsing")
+
 
 class IngestReviewFixTest(unittest.TestCase):
     def test_media_resolver_scopes_auth_to_hf_hosts(self):

@@ -121,46 +121,73 @@ static void test_model_wiring_grad_and_ckpt(void)
 {
     WuBuConfig base = wubu_preset(WUBU_SCALE_TINY);
     base.ctx_len = 16u;
-    WuBuConfig arm = base;
-    arm.shell_scale = 1.6180339887498949f;
-    arm.shell_spread_lambda = 0.0f;
-    arm.shell_schedule_warmup = 5u;
-    arm.shell_schedule_decay = 0.001f;
-    WuBuConfig arm_obj = arm;
-    arm_obj.shell_spread_lambda = 0.5f;
+    base.c_min_base = 0.05f;
+    base.c_min_ratio = 1.6180339887498949f;
+    base.shell_scale = 1.6180339887498949f;
+    base.shell_spread_lambda = 0.0f;
+    base.shell_schedule_warmup = 0u;
+    base.shell_schedule_decay = 0.0f;
+    WuBuConfig arm_obj = base;
+    arm_obj.shell_spread_lambda = 10.0f;
 
     WuBuModel m0, m1;
     memset(&m0, 0, sizeof(m0));
     memset(&m1, 0, sizeof(m1));
-    CHECK(wubu_init(&m0, &arm, 42u) == 0, "wubu_init baseline failed");
+    CHECK(wubu_init(&m0, &base, 42u) == 0, "wubu_init control failed");
     CHECK(wubu_init(&m1, &arm_obj, 42u) == 0, "wubu_init shell arm failed");
 
-    const size_t T = 16;
-    uint8_t toks[16];
-    for (size_t i = 0; i < T; i++) toks[i] = (uint8_t)(i * 7u + 3u);
-    double *g0 = (double *)calloc(m0.n_params, sizeof(double));
-    double *g1 = (double *)calloc(m1.n_params, sizeof(double));
-    double bn0 = 0.0, bn1 = 0.0;
-    double l0 = wubu_seq_forward_backward(&m0, toks, T, g0, &bn0);
-    double l1 = wubu_seq_forward_backward(&m1, toks, T, g1, &bn1);
-    CHECK(isfinite(l0) && isfinite(l1), "shell model loss not finite");
+    const char *txt = "the quick brown fox jumps over the lazy dog.";
+    const size_t L = m1.cfg.n_layers;
+    size_t same = 1;
+    for (size_t i = 0; i < m0.n_params; i++)
+        if (m0.params[i] != m1.params[i]) same = 0;
+    CHECK(same, "seeded init differs between control and arm (objective is not params)");
+
+    /* Move the per-shell alpha_c away from the schedule target so that the
+     * objective gradient is non-zero. */
+    for (size_t l = 0; l < L; l++) {
+        const size_t idx = m1.off_layers + l * m1.layer_stride + m1.lo_alpha_c;
+        const float delta = (l % 2u == 0u) ? 3.0f : -1.0f;
+        m0.params[idx] += delta;
+        m1.params[idx] += delta;
+    }
+
+    /* Live path: the objective gradient is injected inside apply_optimizer_update,
+     * which is exercised through wubu_adapt_online.  Starting from identical
+     * parameters, the only difference between the control and the arm is the
+     * objective; after a short adaptation the arm's shell curvatures must sit
+     * much closer to the schedule target than the control's. */
+    double curv_init[WUBU_MODEL_MAX_LAYERS];
+    for (size_t l = 0; l < L; l++) curv_init[l] = wubu_layer_curvature(&m1, (uint32_t)l);
+    const double obj_init = wubu_shell_curvature_objective(&arm_obj, curv_init, NULL,
+                                                           (uint32_t)L, 0u);
+    CHECK(obj_init > 1.0, "objective at the perturbed init is too small (%.3e)", obj_init);
+
+    double b0a = 0.0, b0b = 0.0, b1a = 0.0, b1b = 0.0, bn0 = 0.0, bn1 = 0.0;
+    const double lr = 1e-2;
+    const int steps = 20;
+    for (int s = 0; s < steps; s++) {
+        CHECK(wubu_adapt_online(&m0, (const uint8_t *)txt, strlen(txt), 1, lr,
+                                &b0a, &b0b, &bn0) == 0, "control adapt_online failed");
+        CHECK(wubu_adapt_online(&m1, (const uint8_t *)txt, strlen(txt), 1, lr,
+                                &b1a, &b1b, &bn1) == 0, "shell adapt_online failed");
+    }
     CHECK(bn0 < 0.95 && bn1 < 0.95, "max_bn2 exceeded 0.95 (%.4f, %.4f)", bn0, bn1);
 
-    /* The objective only adds a gradient on alpha_c; the forward is unchanged. */
-    double curv[WUBU_MODEL_MAX_LAYERS], gc[WUBU_MODEL_MAX_LAYERS];
-    const size_t L = m1.cfg.n_layers;
-    for (size_t l = 0; l < L; l++) curv[l] = wubu_layer_curvature(&m1, (uint32_t)l);
-    (void)wubu_shell_curvature_objective(&arm_obj, curv, gc, (uint32_t)L, 0u);
-    double max_diff_err = 0.0;
+    double curv_ctl[WUBU_MODEL_MAX_LAYERS], curv_arm[WUBU_MODEL_MAX_LAYERS];
     for (size_t l = 0; l < L; l++) {
-        size_t idx = m1.off_layers + l * m1.layer_stride + m1.lo_alpha_c;
-        double alpha = (double)m1.params[idx];
-        double expect = gc[l] / (1.0 + exp(-alpha));
-        double got = g1[idx] - g0[idx];
-        double e = fabs(got - expect);
-        if (e > max_diff_err) max_diff_err = e;
+        curv_ctl[l] = wubu_layer_curvature(&m0, (uint32_t)l);
+        curv_arm[l] = wubu_layer_curvature(&m1, (uint32_t)l);
     }
-    CHECK(max_diff_err < 1e-5, "wired alpha_c objective grad err %.3e", max_diff_err);
+    const double obj_ctl = wubu_shell_curvature_objective(&arm_obj, curv_ctl, NULL,
+                                                          (uint32_t)L, (uint64_t)steps);
+    const double obj_arm = wubu_shell_curvature_objective(&arm_obj, curv_arm, NULL,
+                                                          (uint32_t)L, (uint64_t)steps);
+    CHECK(obj_arm < 0.95 * obj_ctl,
+          "live path did not apply the shell objective gradient (arm=%.4f ctl=%.4f init=%.4f)",
+          obj_arm, obj_ctl, obj_init);
+    CHECK(obj_arm < obj_init,
+          "shell objective did not decrease (arm=%.4f init=%.4f)", obj_arm, obj_init);
 
     CHECK(m1.cfg.shell_scale == arm_obj.shell_scale &&
           m1.cfg.shell_spread_lambda == arm_obj.shell_spread_lambda,
@@ -182,8 +209,32 @@ static void test_model_wiring_grad_and_ckpt(void)
     wubu_free(&loaded);
     wubu_free(&m0);
     wubu_free(&m1);
-    free(g0);
-    free(g1);
+}
+
+static void test_fingerprint_hashes_objective(void)
+{
+    WuBuConfig base = wubu_preset(WUBU_SCALE_TINY);
+    const uint64_t h_base = wubu_config_fingerprint(&base);
+
+    WuBuConfig spread = base;
+    spread.shell_spread_lambda = 1.0f;
+    CHECK(wubu_config_fingerprint(&spread) != h_base,
+          "fingerprint omits shell_spread_lambda when shell_scale is default");
+
+    WuBuConfig warm = base;
+    warm.shell_schedule_warmup = 10u;
+    CHECK(wubu_config_fingerprint(&warm) != h_base,
+          "fingerprint omits shell_schedule_warmup when shell_scale is default");
+
+    WuBuConfig decay = base;
+    decay.shell_schedule_decay = 0.002f;
+    CHECK(wubu_config_fingerprint(&decay) != h_base,
+          "fingerprint omits shell_schedule_decay when shell_scale is default");
+
+    WuBuConfig both = spread;
+    both.shell_schedule_warmup = 10u;
+    CHECK(wubu_config_fingerprint(&both) != wubu_config_fingerprint(&spread),
+          "fingerprint ignores schedule warmup when spread lambda is set");
 }
 
 int main(void)
@@ -191,6 +242,7 @@ int main(void)
     test_shell_init_and_floor();
     test_objective_fd();
     test_model_wiring_grad_and_ckpt();
+    test_fingerprint_hashes_objective();
     printf("shell_curvature tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
