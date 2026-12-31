@@ -102,7 +102,12 @@ make -j2 wubu-fast
 ./scripts/check_all_headers.sh
 make -j2 test_speech_duplex
 WUBU_RAVDESS_DIR=/tmp/ravdess ./test_speech_duplex
+./wubu_fast --speech --speech-frames 8
 ```
+
+The live `--speech` path runs the duplex session over the same synthesized
+tone and reports `duplex_hops`, `duplex_overlap_ms`, barge-ins, and the
+emotion/prosody state alongside the codec SNR; `ok=0` fails the command.
 
 ## Caveats
 
