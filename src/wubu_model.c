@@ -10290,30 +10290,22 @@ int wubu_train(WuBuModel *m,
 {
     if (!m || !train_data || !tcfg ||
         train_len <= wubu_effective_byte_window(&m->cfg) + 1u) return -1;
+
+    /* Optional progressive context curriculum: comma-separated ctx_len stages
+     * spread evenly over the run. Every stage must fit the training buffer.
+     * Parsed before the backend dispatch so the device trainer validates and
+     * applies the same schedule instead of silently ignoring it. */
+    uint32_t ctx_stages[32];
+    size_t n_ctx_stages = 0u;
+    if (wubu_ctx_schedule_parse(tcfg->ctx_schedule, train_len, ctx_stages,
+                                sizeof(ctx_stages) / sizeof(ctx_stages[0]),
+                                &n_ctx_stages) != 0) {
+        return -1;
+    }
+
     if (wubu_gpu_training_requested()) {
         return wubu_gpu_train_buffer(m, train_data, train_len, val_data, val_len,
                                      tcfg, out_stats);
-    }
-
-    /* Optional progressive context curriculum: comma-separated ctx_len stages
-     * spread evenly over the run. Every stage must fit the training buffer. */
-    uint32_t ctx_stages[32];
-    size_t n_ctx_stages = 0u;
-    if (tcfg->ctx_schedule && tcfg->ctx_schedule[0] != '\0') {
-        const char *p = tcfg->ctx_schedule;
-        while (*p && n_ctx_stages < (sizeof(ctx_stages) / sizeof(ctx_stages[0]))) {
-            char *end = NULL;
-            unsigned long v = strtoul(p, &end, 10);
-            if (end == p || v < 2u || v > (unsigned long)WUBU_KVFS_MAX_CTX_LIMIT) {
-                return -1;
-            }
-            if (train_len <= (size_t)v + 1u) return -1;
-            ctx_stages[n_ctx_stages++] = (uint32_t)v;
-            if (*end == '\0') break;
-            if (*end != ',') return -1;
-            p = end + 1;
-        }
-        if (n_ctx_stages == 0u) return -1;
     }
 
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
@@ -10549,13 +10541,13 @@ int wubu_train(WuBuModel *m,
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
         if (n_ctx_stages > 0u) {
-            size_t stage = (size_t)(((uint64_t)s * (uint64_t)n_ctx_stages) /
-                                    (uint64_t)tcfg->steps);
-            if (stage >= n_ctx_stages) stage = n_ctx_stages - 1u;
+            size_t stage = wubu_ctx_schedule_stage(n_ctx_stages, m->step,
+                                                   (uint64_t)tcfg->steps);
             if (m->cfg.ctx_len != ctx_stages[stage]) {
                 m->cfg.ctx_len = ctx_stages[stage];
-                printf("[WuBu CTX] step %d -> ctx_len=%u (stage %zu/%zu)\n",
-                       s, (unsigned)m->cfg.ctx_len, stage + 1u, n_ctx_stages);
+                printf("[WuBu CTX] step %llu -> ctx_len=%u (stage %zu/%zu)\n",
+                       (unsigned long long)m->step,
+                       (unsigned)m->cfg.ctx_len, stage + 1u, n_ctx_stages);
                 fflush(stdout);
             }
         }
