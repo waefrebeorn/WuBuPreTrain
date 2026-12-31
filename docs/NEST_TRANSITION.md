@@ -66,12 +66,43 @@ python3 scripts/wubu_nest_transition_ab.py \
   --seeds 42,43,44 --workdir /tmp/wubu_nest_ab2
 ```
 
-### Results
+### Results (negative — landed disabled, default 0)
 
-(placeholder — filled from the completed A/B, see `report.json`)
+Scale `tiny`, 2,048,000 tokens/seed, seeds 42/43/44, matched init across arms.
+`control` and `baseline` parse identically (identity rotation costs only the
+unused parameter block; 111,940 params vs 107,932 for the baseline).
+
+| arm | seed | wubu_val BPC | fineweb BPC | max_bn2 |
+|-----|-----:|-------------:|------------:|--------:|
+| baseline | 42 | 3.6595 | 3.1920 | 0.5501 |
+| baseline | 43 | 3.7017 | 3.2191 | 0.5498 |
+| baseline | 44 | 3.7488 | 3.1918 | 0.5776 |
+| control  | 42 | 3.6595 | 3.1920 | 0.5501 |
+| control  | 43 | 3.7017 | 3.2191 | 0.5498 |
+| control  | 44 | 3.7488 | 3.1918 | 0.5776 |
+| learned  | 42 | 3.7181 | 3.1975 | 0.5593 |
+| learned  | 43 | 3.6057 | 3.2202 | 0.5415 |
+| learned  | 44 | 3.8492 | 3.3705 | 0.5367 |
+
+Paired learned - reference deltas (control == baseline):
+
+| domain | mean delta BPC | 95% CI | per-seed deltas |
+|--------|---------------:|--------|-----------------|
+| wubu_val | +0.0210 | [-0.2360, +0.2780] | +0.0586, -0.0960, +0.1004 |
+| fineweb  | +0.0618 | [-0.1899, +0.3134] | +0.0055, +0.0011, +0.1787 |
+
+Win threshold not met (mean delta must be <= -0.010 with CI upper < 0).
+`max_bn2` finite and 0.5593 < 0.95 (norm guard holds).
+
+Efficiency at matched 111,940 params, seed 42 (`wubu_efficiency_pareto.py`):
+resident bytes 21,352,448 -> 21,753,856, energy/token 0.001271 -> 0.001293,
+latency/token 0.1574 ms -> 0.1799 ms. The rotation adds work for no BPC gain,
+so the arm is dominated and the default stays `0` (Poincare recurrence is the
+baseline).
 
 ## Related verification
 
 - `make -j2 wubu-fast`
 - `./scripts/check_all_headers.sh`
 - `gcc -O2 -std=c11 -Iinclude tests/test_nest_rot.c src/wubu_nest_rot.c -lm -o /tmp/test_nest_rot && /tmp/test_nest_rot`
+- `python3 scripts/wubu_nest_transition_ab.py --train ... --steps 1000 --batch 32 --workers 2 --scale tiny --seeds 42,43,44`
