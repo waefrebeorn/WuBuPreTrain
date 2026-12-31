@@ -119,39 +119,35 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on e3e3b68; val BPC 4.3865; fineweb 4.5023
+- updating to 98cfba6; val BPC 4.3865; fineweb 4.5023
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate F1
+- Fix failing gate F1 (editing tests/test_ball_ssm.c)
 - Fix review findings: Wire the owner finite-difference Riemannian gradient, Christoffel and metric audits as a live C11 self-check
 - Fold swarm-l213-audit-S-1798705859 into main (editing README.md, docs/GEODESIC_SHARED_DECODING.md, src/wubu_model.c, tests/test_ckpt_compat_gate.py)
 - Encode WuBuMath block invariants as a live real-transformer-block probe (editing Makefile, include/wubu_model.h, src/wubu_gpu_train_loop.c, src/wubu_main.c, src/wubu_model.c)
-- Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu)
+- Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_model.h)
 - Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu)
-- Fold swarm-l218-math-nest-transition-core-fix into main
-- Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_euclidparam.c, src/wubu_gpu_kernels.cu)
+- Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing .gitignore, docs/NOW.md, src/wubu_model.c)
 - Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing Makefile, include/wubu_model.h, include/wubu_space.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
 - Make every enabled WuBu design actually run together (editing Makefile, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
-- Add a configurable multi-hop geodesic message-passing block over the context window (editing Makefile, include/wubu_ball_attn.h, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Add a configurable multi-hop geodesic message-passing block over the context window
 - Fix failing gate P (editing src/wubu_model.c)
 - Fix failing gate G (editing src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c)
 - Wire the owner entailment-cone consistency loss for hierarchical context pairs (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss (editing Makefile, include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
-- Fix reloading grown WuBu checkpoints and enable all designs on resume
+- Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss (editing Makefile, include/wubu_model.h, include/wubu_space.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, include/wubu_continual_train.h, include/wubu_model.h)
+- Follow up Hermes: stack-winners (editing src/wubu_model.c)
 
 ## Recent results
-- swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
-- swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
 - swarm_l237_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC signal_inventory_live_call_site_mismatches 3 -> 0 (worker-reported)
 - swarm_l239_math_deep_nn_fix: GOAL G1 | OUTCOME win | METRIC stale_nn_inventory_citations 14 -> 0 (worker-reported)
+- swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
 - swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
 - swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
 - swarm_l250_north_star_fix: GOAL G7 | OUTCOME win | METRIC roadmap_reviewer_defects 7 -> 0 (worker-reported)
 - swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
 - swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
 - swarm_l247_port_c9d32ec4: GOAL G5 | OUTCOME win | METRIC merge_build_exit 1 -> 0 (worker-reported)
-
-## needs-gpu
-
-- [ ] `multi-hop attention A/B` at commit `549bebd`: `make -j2 wubu-fast && python3 scripts/wubu_ball_hops_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=data/val_fineweb_edu.txt --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --hops 2 --out-dir checkpoints/ball_hops_ab` (2,000,896 tokens/seed; baseline arm `--ball-hops 0`, hop arm `--ball-hops 2`; writes per-domain BPC and Pareto records; no GPU/data in worktree).
+- swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
