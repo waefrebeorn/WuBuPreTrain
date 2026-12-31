@@ -92,7 +92,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix review findings: Make 256K-token output usable
-- Measure the wired mixed Euclidean-hyperbolic head product
 - Shared input-output geodesic vocabulary decoding
 - Intrinsic Poincare RMSNorm and positional rotation (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Fix review findings: Make long context usable in the real model (editing README.md, docs/LONGCTX_1M_LIVE.md, docs/USABLE_MODEL_DESIGN.md, scripts/wubu_context_gain.py, src/wubu_gpu_train_loop.c)
@@ -112,3 +111,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l164_usable_context: GOAL G7 | OUTCOME neutral | METRIC treatment_carry_bpc_128_to_1024 0.8722 -> 0.8552 (worker-reported)
 - swarm_l169_audit_S_1798637751: GOAL G5 | OUTCOME win | METRIC GateS_board_self_test 13/14 -> 14/14 (worker-reported)
 - swarm_l176_math_riemannian_readout_adam: GOAL G1 | OUTCOME neutral | METRIC wubu_val_mean_bpc 2.5578 -> 2.5714 (paired +0.0136, flag stays off) (worker-reported)
+- product-head-split AB (G1, negative): T4 3 seeds x 2,000,896 tokens from the live Grok ckpt; baseline wubu2.3325 fineweb2.7262 vs split wubu8.0524 fineweb7.8549; paired delta +5.5600 CI95 +5.4886..+5.6314; Pareto NOT A WIN; stays disabled (docs/PRODUCT_HEAD_SPLIT_AB.md)

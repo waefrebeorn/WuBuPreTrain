@@ -71,7 +71,7 @@ The 279 `WuBuMath` headers group as: hyperbolic/nested geometry (47), signal/vid
 
 The ordering is an engineering prior, **not measured evidence**. Every item requires the matched-token, held-out, seed-controlled GPU A/B in `research/math_cards.json` before adoption.
 
-1. **A/B the already-wired static E/H product head split** (`--product-head-split`). Cheapest experiment; no new code except matching controls and per-domain reporting.
+1. **A/B the already-wired static E/H product head split** (`--product-head-split`). **MEASURED NEGATIVE** — 3 seeds x 2,000,896 tokens from the live Grok checkpoint on a T4: baseline 2.4115 vs split 7.9715 BPC, paired delta +5.5600 (95% CI +5.4886..+5.6314), Pareto NOT A WIN; see `docs/PRODUCT_HEAD_SPLIT_AB.md`. Stays disabled (default 0).
 2. **True full-vector Riemannian AdamW/Muon for retained Poincaré parameters.** Existing code only uses Riemannian Adam for one curvature scalar; hooking the tested optimizer into `tok_emb`/`lm_head` is cheaper than new geometry. **Measured (CPU pilot, flag off):** mean paired val BPC +0.0136 (CI [-0.0374, +0.0646]), no domain improved beyond noise; see [`docs/RIEMANNIAN_READOUT_ADAM.md`](RIEMANNIAN_READOUT_ADAM.md).
 3. **Geodesic shared input/output decoding.** Reuses the existing vocabulary embeddings and removes a matrix; likely the largest architectural lever, with medium implementation cost and higher risk of early-training instability.
 4. **Hyperbolic RMSNorm + Poincaré/Riemannian RoPE.** Small parameter cost and a direct hook into every layer; test norm first, then position.
