@@ -832,3 +832,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l190-math-deep-tests.
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
+
+- 2026-12-31: nested multi-ball Poincare SSM `--nested-balls K` wired CPU+CUDA, default off; tiny matched-token A/B negative (+0.00007 BPC, latency regression) — [`docs/NESTED_MULTIBALL_SSM.md`](docs/NESTED_MULTIBALL_SSM.md).
