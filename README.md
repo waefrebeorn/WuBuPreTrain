@@ -888,3 +888,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
+- 2026-12-31: Gate M Omni bundle fixtures are now generated in-run (self-contained), fixing E_OMNI on isolated audit runs.
