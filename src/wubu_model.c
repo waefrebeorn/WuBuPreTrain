@@ -8744,7 +8744,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             float gstack[2048];
             float *gbuf = (np <= 2048u) ? gstack : (float *)calloc(np, sizeof(float));
             if (gbuf) {
-                if (gbuf != gstack) memset(gbuf, 0, np * sizeof(float));
+                memset(gbuf, 0, np * sizeof(float));
                 for (size_t t = 0u; t < TB; t++)
                     (void)wubu_nest_rot_backward((int)D, nrot,
                                                  x_pre + t * D, dx + t * D,
