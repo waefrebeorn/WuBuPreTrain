@@ -5665,7 +5665,8 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             cudaMemcpyAsync(tr->d_xr_in + l * RD, x_out, RD * sizeof(float),
                             cudaMemcpyDeviceToDevice);
             wubu_t_curv_router_fwd_kernel<<<(unsigned int)rows, 64u>>>(
-                x_out, xn1, tr->d_params + base + tr->lo_curv_router, x_out,
+                tr->d_xr_in + l * RD, xn1,
+                tr->d_params + base + tr->lo_curv_router, x_out,
                 tr->d_bal + l * 6u, rows, D, H, DH, tr->curv_topk,
                 tr->curv_max, tr->curv_lo);
             if (cuda_launch_checked() != 0) return -1;
@@ -6128,6 +6129,11 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             tr->d_grad + base + tr->lo_conv_w, tr->d_grad + base + tr->lo_conv_b,
             rows, T, D);
         if (cuda_launch_checked() != 0) return -1;
+        if (tr->curv_router_on) {
+            wubu_t_vec_add_kernel<<<WUBU_CUDA_GRID(RD, 256u), 256u>>>(
+                tr->d_dxn1, tr->d_xr_dr, RD);
+            if (cuda_launch_checked() != 0) return -1;
+        }
 
         if (tr->hyp_rmsnorm) {
             wubu_t_hyp_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
