@@ -3148,7 +3148,9 @@ static void print_usage(const char *prog)
            "             [--kvfs-pager-quant int4|int8|fp16] [--kvfs-bench-needles N] [--kvfs-bench-topk K]\n"
            "             %s --kvfs-ckpt-pager <ckpt.wubu> [--kvfs-page-tokens N]\n", prog, prog);
     printf("  Stream: %s --load <ckpt.wubu> --stream-gen [--max-gen N] [--tokens N]\n"
-           "             [--prompt \"...\"] [--temp T] [--top-p P] [--seed S] [--output-ring-slots N]\n", prog);
+           "             [--prompt \"...\"] [--temp T] [--top-p P] [--seed S] [--output-ring-slots N]\n"
+           "             [--repeat-window N] [--repeat-penalty F] [--frequency-penalty F]\n"
+           "             [--ngram-ban N] [--drift-clip F] [--drift-interval N]\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
            "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
@@ -3424,8 +3426,16 @@ static int wubu_run_stream_generate(const WuBuModel *m, const char *prompt,
 
     uint32_t generated = 0u;
     double tps = 0.0;
-    int rc = wubu_generate_stream(m, prompt, n_tokens, temp, top_p, seed,
-                                  wubu_stream_gen_emit, &ctx, &generated, &tps);
+    WuBuStreamGuardStats gstats;
+    memset(&gstats, 0, sizeof(gstats));
+    struct timespec cpu0, cpu1;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu0);
+    int rc = wubu_generate_stream_ex(m, prompt, n_tokens, temp, top_p, seed,
+                                     wubu_stream_gen_emit, &ctx, &generated, &tps,
+                                     &gstats);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu1);
+    double cpu_s = (double)(cpu1.tv_sec - cpu0.tv_sec) +
+                   (double)(cpu1.tv_nsec - cpu0.tv_nsec) * 1e-9;
     if (ctx.out) fflush(ctx.out);
     uint32_t ring_count = have_pager ? wubu_kvfs_pager_output_ring_count(&pager) : 0u;
     uint64_t ring_generated = have_pager ? wubu_kvfs_pager_output_generated(&pager) : 0u;
@@ -3438,12 +3448,25 @@ static int wubu_run_stream_generate(const WuBuModel *m, const char *prompt,
         fprintf(stderr, "ERROR: wubu_generate_stream failed (rc=%d)\n", rc);
         return 1;
     }
+    const size_t peak_rss = wubu_process_peak_rss_bytes();
     fprintf(stderr, "[WuBu stream-gen] generated=%llu requested=%u ring_pushed=%llu "
-            "ring_count=%u ring_generated=%llu slots=%u %.1f tok/s\n",
+            "ring_count=%u ring_generated=%llu slots=%u %.1f tok/s cpu_s=%.3f "
+            "peak_rss_mb=%.1f hist_cap=%u steps=%llu rep_pen=%llu ngram_ban=%llu "
+            "drift_clamps=%llu max_hnorm=%.4f mean_hnorm=%.4f "
+            "seg_tps=%.1f,%.1f,%.1f,%.1f\n",
             (unsigned long long)generated, n_tokens,
             (unsigned long long)ctx.ring_pushed, ring_count,
             (unsigned long long)ring_generated,
-            have_pager ? pcfg.output_ring_slots : 0u, tps);
+            have_pager ? pcfg.output_ring_slots : 0u, tps, cpu_s,
+            (double)peak_rss / (1024.0 * 1024.0),
+            m->cfg.output_repeat_window,
+            (unsigned long long)gstats.steps,
+            (unsigned long long)gstats.repeat_penalized,
+            (unsigned long long)gstats.ngram_banned,
+            (unsigned long long)gstats.drift_clamps,
+            gstats.max_hidden_norm, gstats.mean_hidden_norm,
+            gstats.segment_tok_per_s[0], gstats.segment_tok_per_s[1],
+            gstats.segment_tok_per_s[2], gstats.segment_tok_per_s[3]);
     return (generated == n_tokens) ? 0 : 1;
 }
 
@@ -5457,6 +5480,13 @@ int main(int argc, char **argv)
     const char *kvfs_pager_ckpt       = NULL;
     bool     stream_gen               = false;
     uint32_t output_ring_slots        = 1024u;
+    /* G7 long-output decode controls (all off by default). */
+    uint32_t repeat_window_cli        = 0u;
+    double   repeat_penalty_cli       = 0.0;
+    double   frequency_penalty_cli    = 0.0;
+    uint32_t ngram_ban_cli            = 0u;
+    double   drift_clip_cli           = 0.0;
+    uint32_t drift_interval_cli       = 0u;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -6751,6 +6781,30 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--output-ring-slots") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v > 0) output_ring_slots = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--repeat-window") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) repeat_window_cli = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (v > 0.0) repeat_penalty_cli = v;
+        }
+        else if (strcmp(argv[i], "--frequency-penalty") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            frequency_penalty_cli = v;
+        }
+        else if (strcmp(argv[i], "--ngram-ban") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 2) ngram_ban_cli = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--drift-clip") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (v > 0.0) drift_clip_cli = v;
+        }
+        else if (strcmp(argv[i], "--drift-interval") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) drift_interval_cli = (uint32_t)v;
         }
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) {
             long long mc = atoll(argv[++i]);
@@ -9577,6 +9631,12 @@ int main(int argc, char **argv)
         }
         if (max_ctx_cli > 0u) m.cfg.max_ctx = max_ctx_cli;
         if (max_gen_cli > 0u) m.cfg.max_gen = max_gen_cli;
+        if (repeat_window_cli > 0u) m.cfg.output_repeat_window = repeat_window_cli;
+        if (repeat_penalty_cli > 0.0) m.cfg.output_repeat_penalty = (float)repeat_penalty_cli;
+        if (frequency_penalty_cli != 0.0) m.cfg.output_frequency_penalty = (float)frequency_penalty_cli;
+        if (ngram_ban_cli >= 2u) m.cfg.output_ngram_ban = ngram_ban_cli;
+        if (drift_clip_cli > 0.0) m.cfg.output_drift_clip = (float)drift_clip_cli;
+        if (drift_interval_cli > 0u) m.cfg.output_drift_interval = drift_interval_cli;
         if (stream_gen) {
             uint32_t want = (uint32_t)(gen_tokens > 0 ? gen_tokens : 1);
             if (max_gen_cli > 0u && want > max_gen_cli) want = max_gen_cli;

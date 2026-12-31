@@ -202,6 +202,7 @@ MANIFEST = {
         "DE",
         "FA",
         "FB",
+        "FC",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
