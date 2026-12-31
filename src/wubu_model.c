@@ -2197,8 +2197,38 @@ static inline void wubu_emb_grad_accum(const WuBuModel *m, size_t tok,
     for (size_t j = 0; j < d; j++) gz[j] += dz[j];
 }
 
-/* LM-head forward over mapped rows: logits[t][v] = <xf_t, map(lm_w_v)>. */
-static int wubu_ep_lm_head_fwd(const WuBuModel *m, const float *xf, size_t T,
+/* Mapped copy of the shared embedding table (V * D floats), caller frees. */
+static float *wubu_ep_emb_table(const WuBuModel *m)
+{
+    const size_t V = (size_t)m->cfg.vocab_size, D = (size_t)m->cfg.d_model;
+    float *tab = (float *)malloc(V * D * sizeof(float));
+    if (!tab) return NULL;
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    const float *emb = m->params + m->off_emb;
+    for (size_t v = 0; v < V; v++)
+        wubu_ep_row_fwd(&ep, emb + v * D, tab + v * D, D);
+    return tab;
+}
+
+/* Single-vector LM-head forward over mapped rows. */
+static int wubu_ep_lm_head_vec(const WuBuModel *m, const float *x, float *logits)
+{
+    const size_t V = (size_t)m->cfg.vocab_size, D = (size_t)m->cfg.d_model;
+    const float *lm_w = m->params + m->off_lm_w;
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    float *row = (float *)malloc(D * sizeof(float));
+    if (!row) return -1;
+    for (size_t v = 0; v < V; v++) {
+        wubu_ep_row_fwd(&ep, lm_w + v * D, row, D);
+        double acc = 0.0;
+        for (size_t j = 0; j < D; j++) acc += (double)x[j] * (double)row[j];
+        logits[v] = (float)acc;
+    }
+    free(row);
+    return 0;
+}
+
+/* LM-head forward over mapped rows: logits[t][v] = <xf_t, map(lm_w_v)>. */static int wubu_ep_lm_head_fwd(const WuBuModel *m, const float *xf, size_t T,
                                float *logits)
 {
     const size_t V = (size_t)m->cfg.vocab_size, D = (size_t)m->cfg.d_model;
@@ -7533,10 +7563,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (out_hidden) memcpy(out_hidden, xf, T * D * sizeof(float));
     if (geo_on) {
         const float *emb_geo = m->params + m->off_emb;
+        float *emb_geo_map = wubu_ep_embed_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
+        if (emb_geo_map) emb_geo = emb_geo_map;
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
         (void)wubu_geo_logits_fwd(xf, emb_geo, T, V, D, g_curv, g_tau,
                                   wubu_geo_max_sqdist(&m->cfg), logits);
+        free(emb_geo_map);
     } else if (lm_factor) {
         const size_t Rlm = (size_t)m->cfg.lm_rank;
         float *hr = (float *)malloc(T * Rlm * sizeof(float));
@@ -7835,12 +7868,30 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     /* ---- Backward: LM head + main CE -> d_xf ---- */
     if (geo_on) {
         const float *emb_geo = m->params + m->off_emb;
+        float *emb_geo_map = wubu_ep_embed_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
+        double *emb_geo_dp = (emb_geo_map != NULL)
+                           ? (double *)calloc(V * D, sizeof(double)) : NULL;
+        if (emb_geo_map) emb_geo = emb_geo_map;
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
         double d_logtau = 0.0;
         (void)wubu_geo_logits_bwd(xf, emb_geo, T, V, D, g_curv, g_tau,
                                   wubu_geo_max_sqdist(&m->cfg), logits,
-                                  dx_byte, grad_accum + m->off_emb, &d_logtau);
+                                  dx_byte,
+                                  emb_geo_dp ? emb_geo_dp : (grad_accum + m->off_emb),
+                                  &d_logtau);
+        if (emb_geo_dp) {
+            WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+            for (size_t v = 0; v < V; v++) {
+                double dz[D];
+                wubu_ep_row_vjp_f64(&ep, m->params + m->off_emb + v * D,
+                                    emb_geo_dp + v * D, dz, D);
+                double *gw = grad_accum + m->off_emb + v * D;
+                for (size_t j = 0; j < D; j++) gw[j] += dz[j];
+            }
+            free(emb_geo_dp);
+        }
+        free(emb_geo_map);
         grad_accum[m->off_geo_tau] += d_logtau;
     } else if (lm_factor) {
         const size_t Rlm = (size_t)m->cfg.lm_rank;
@@ -13859,6 +13910,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             float rank_buf[rlm];
             matvec_f32(lm_up, xfb, rank_buf, rlm, D);
             matvec_f32(lm_dn, rank_buf, out_logits_256, V, rlm);
+        } else if (m->cfg.euclidparam_readout != 0u) {
+            (void)wubu_ep_lm_head_vec(m, xfb, out_logits_256);
         } else {
             matvec_f32(lm_w, xfb, out_logits_256, V, D);
         }
@@ -13912,6 +13965,12 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
 
     const float *emb = m->params + m->off_emb;
     const float *emb_tok = emb + (size_t)tok * D;
+    float emb_tok_map[D];
+    if (wubu_ep_embed_on(&m->cfg)) {
+        WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+        wubu_ep_row_fwd(&ep, emb_tok, emb_tok_map, D);
+        emb_tok = emb_tok_map;
+    }
     float emb_eff[D];
     {
         double invn = 1.0;
@@ -13956,13 +14015,19 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     if (geo_on) {
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
-        (void)wubu_geo_logits_fwd(xn, m->params + m->off_emb, 1u, V, D, g_curv, g_tau,
-                                  wubu_geo_max_sqdist(&m->cfg), out_logits_256);
+        { const float *eg = m->params + m->off_emb;
+          float *egm = wubu_ep_embed_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
+          if (egm) eg = egm;
+          (void)wubu_geo_logits_fwd(xn, eg, 1u, V, D, g_curv, g_tau,
+                                    wubu_geo_max_sqdist(&m->cfg), out_logits_256);
+          free(egm); }
     } else if (lm_factor) {
         const size_t rlm = (size_t)m->cfg.lm_rank;
         float rank_buf[rlm];
         matvec_f32(lm_up, xn, rank_buf, rlm, D);
         matvec_f32(lm_dn, rank_buf, out_logits_256, V, rlm);
+    } else if (m->cfg.euclidparam_readout != 0u) {
+        (void)wubu_ep_lm_head_vec(m, xn, out_logits_256);
     } else {
         matvec_f32(lm_w, xn, out_logits_256, V, D);
     }
@@ -13981,13 +14046,19 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         if (geo_on) {
             const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
             const double g_curv = wubu_geo_curvature(m);
-            (void)wubu_geo_logits_fwd(xn, m->params + m->off_emb, 1u, V, D, g_curv, g_tau,
-                                      wubu_geo_max_sqdist(&m->cfg), mid_logits);
+            { const float *eg = m->params + m->off_emb;
+              float *egm = wubu_ep_embed_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
+              if (egm) eg = egm;
+              (void)wubu_geo_logits_fwd(xn, eg, 1u, V, D, g_curv, g_tau,
+                                        wubu_geo_max_sqdist(&m->cfg), mid_logits);
+              free(egm); }
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
             float rank_buf[rlm];
             matvec_f32(lm_up, xn, rank_buf, rlm, D);
             matvec_f32(lm_dn, rank_buf, mid_logits, V, rlm);
+        } else if (m->cfg.euclidparam_readout != 0u) {
+            (void)wubu_ep_lm_head_vec(m, xn, mid_logits);
         } else {
             matvec_f32(lm_w, xn, mid_logits, V, D);
         }

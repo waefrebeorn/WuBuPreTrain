@@ -44,7 +44,9 @@ for reproducibility; checkpoints without them keep the default (on).
 Gradients flow through the row VJP back into the normal double gradient
 accumulator, so AdamW/Muon run on the unconstrained `z`:
 - CPU forward/backward in `src/wubu_model.c` (`wubu_ep_lm_head_fwd/bwd`,
-  `wubu_emb_row_view`, `wubu_emb_grad_accum`);
+  `wubu_emb_row_view`, `wubu_emb_grad_accum`) including the geodesic shared-table
+  readout prototypes (`--geodesic-decode` uses the mapped `tok_emb` rows) and
+  the single-token decode logits (`wubu_ep_lm_head_vec`);
 - the epoch-end MuonIO row-RMS clip (`wubu_muon_io_scale`) is skipped for the
   mapped rows (bounded by construction); the process-wide clip-event counter
   `wubu_model_io_clip_event_count()` stays 0 for mapped rows;
