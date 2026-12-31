@@ -809,3 +809,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l186-math-deep-math.
 
 - 2026-12-31: folded into main: swarm-l189-math-deep-core.
+
+- 2026-12-31: folded into main: swarm-l185-math-deep-theory.
