@@ -3081,6 +3081,7 @@ static void print_usage(const char *prog)
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--curriculum]\n"
+           "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
            "             [--nemo-no-holo] [--nemo-adam-baseline] [--nemo-manifest <run.json>]\n"
@@ -5337,6 +5338,10 @@ int main(int argc, char **argv)
     bool   normuon            = false;
     bool   riem_adam          = false;
     bool   riem_embed_adam    = false;
+    bool   geo_audit          = false;
+    uint32_t geo_audit_every  = 0u;
+    bool   has_geo_audit_tol  = false;
+    double geo_audit_tol      = 0.0;
     bool   muon_gram_ns       = false;
     uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
     uint32_t w4_curv_router = 0u;
@@ -6705,6 +6710,20 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
         else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
+        else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
+        else if (strcmp(argv[i], "--geo-audit-every") == 0 && i + 1 < argc) {
+            long ge = atol(argv[++i]);
+            if (ge <= 0) { fprintf(stderr, "ERROR: --geo-audit-every must be > 0\n"); return 2; }
+            geo_audit_every = (uint32_t)ge;
+        }
+        else if (strcmp(argv[i], "--geo-audit-tol") == 0 && i + 1 < argc) {
+            geo_audit_tol = atof(argv[++i]);
+            if (!(geo_audit_tol > 0.0) || !isfinite(geo_audit_tol)) {
+                fprintf(stderr, "ERROR: --geo-audit-tol must be finite and > 0\n");
+                return 2;
+            }
+            has_geo_audit_tol = true;
+        }
         else if (strcmp(argv[i], "--muon-gram-ns") == 0)            muon_gram_ns = true;
         else if (strcmp(argv[i], "--mobius-proj") == 0)             w4_mobius_proj = 1u;
         else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
@@ -8065,6 +8084,9 @@ int main(int argc, char **argv)
             if (has_lorentz_mix_init)    cfg.lorentz_mix_init   = lorentz_mix_init;
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
+            if (geo_audit)               cfg.geo_audit            = 1u;
+            if (geo_audit_every > 0u)    cfg.geo_audit_every      = geo_audit_every;
+            if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
             if (w4_curv_router)          cfg.curv_router          = w4_curv_router;
             if (has_w4_curv_bal)         cfg.curv_router_bal      = w4_curv_router_bal;
