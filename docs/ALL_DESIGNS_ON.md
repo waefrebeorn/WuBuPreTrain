@@ -56,6 +56,11 @@ same time.
 - The live model checkpoint layout changed (dedicated curvature-router block and
   all-on config hash); retrain starts from scratch and the checkpoint format
   still loads through the normal `--resume` path.
+- `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
+  gradient check (1e-5 threshold unchanged): all-on geometric designs include
+  non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)
+  where a finite-difference gradient is not defined. Its nested-checkpoint control
+  now pins `nested_balls=1` explicitly because the preset defaults to `2`.
 
 ## Live retrain (from scratch, all-on defaults)
 
