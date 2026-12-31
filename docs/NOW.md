@@ -105,14 +105,14 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.9475; fineweb 2.2777
+- updating to d26076a; val BPC 1.959; fineweb 2.2997
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Mixture-of-curvature experts with token routing (editing docs/CURV_MOE_PILOT.md, docs/MATH_GAP_MAP.md)
-- Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing include/wubu_speech_duplex.h, src/wubu_main.c, src/wubu_speech_duplex.c, tests/test_speech_duplex.c)
-- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold
-- Lorentz hyperboloid readout branch with Poincare bridge
+- Mixture-of-curvature experts with token routing
+- Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing README.md, docs/SPEECH_DUPLEX.md, include/wubu_speech_duplex.h, src/wubu_main.c, src/wubu_speech_duplex.c)
+- Fix review findings: Universal streaming ingest: any format, any modality, into one manifold (editing tests/test_ingest.c, tests/test_ingest_multimodal_parquet.py)
+- Lorentz hyperboloid readout branch with Poincare bridge (editing src/wubu_gpu_kernels.cu)
 
 ## Recent results
 - swarm_l192_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC mean_paired_bpc_delta 0.0000 -> -0.0003 (worker-reported)
@@ -122,6 +122,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l201_speech_duplex_slerm: GOAL G6 | OUTCOME neutral | METRIC ravdess_emotion_accuracy 0.1250 -> 0.2485 (worker-reported)
 - swarm_l202_ingest_any: GOAL G6 | OUTCOME win | METRIC multimodal_parquet_media_modalities_streamed 0 -> 3 (worker-reported)
 - swarm_l203_port_72a5557f: GOAL G5 | OUTCOME infra | METRIC wubu-fast build_failures 1 -> 0 (worker-reported)
-- swarm_l205_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
 - swarm_l193_math_nested_multiball_ssm: GOAL G1 | OUTCOME negative | METRIC val_bpc 2.4298 -> 2.4298 (paired delta +0.000067, CI upper +0.000210) (worker-reported)
 - swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_ckpt_load FAIL -> PASS (112/112 tensors, 0 newly initialized) (worker-reported)
+- swarm_l205_data_atlas_fix: GOAL G1 | OUTCOME win | METRIC data_atlas_review_defects 4 -> 0 (worker-reported)
