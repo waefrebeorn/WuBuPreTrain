@@ -374,7 +374,8 @@ def main():
     out_path = Path(args.out) if args.out else (workdir / "summary.json")
     out_path.write_text(json.dumps(summary, indent=2, sort_keys=True))
     print(json.dumps({"win": summary["win"],
-                      "deltas": {k: v["mean_delta_bpc"] for k, v in deltas.items()},
+                      "deltas": {base: {a: d["mean_delta_bpc"] for a, d in rows.items()}
+                                 for base, rows in deltas.items()},
                       "max_bn2": max_bn2,
                       "load_band": [{"arm": x["arm"], "in_band": x["in_band"]} for x in uniform_band],
                       "summary": str(out_path)}, indent=2))
