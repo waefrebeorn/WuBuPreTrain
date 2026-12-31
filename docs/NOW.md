@@ -114,18 +114,24 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 6b5540d; val BPC 1.8881; fineweb 2.2555
+- training on da08184; val BPC 1.934; fineweb 2.3055
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- swarm_l182_math_curvature_token_router
 - swarm_l193_math_nested_multiball_ssm (editing tests/test_ingest.c, tests/test_ingest_multimodal_parquet.py)
-- swarm_l203_port_72a5557f (editing README.md)
+- swarm_l201_speech_duplex_slerm
+- Fix review findings: Keep the live checkpoint loadable on every main commit
+- Fix review findings: SLERM Qwen-Audio-4's published speech design into WuBu's single manifold (editing include/wubu_speech_duplex.h, src/wubu_speech_duplex.c, tests/test_speech_duplex.c)
+- Fix review findings: HF Parquet data atlas: search, organize, and route training data by goal
+- Fix failing gate AL
+- Fix review findings: Golden-ratio nested ball curvature ladder with learned spread
+- Fix review findings: Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path (editing Makefile, tests/test_nest_rot.c)
+- Fold swarm-l194-math-nest-transition-core into main (editing Makefile, README.md, docs/NEST_TRANSITION.md, include/wubu_model.h, include/wubu_nest_rot.h)
+- Gap round 1: ledger, research, apply to training and data
 
 ## Recent results
-- swarm_l195_beast_box_absorb_fix: GOAL G1 | OUTCOME win | METRIC continual_hebb_verified_defects 5 -> 0 (worker-reported)
-- swarm_l196_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME neutral | METRIC geo_audit_max_rel_err absent -> 1.857e-06 (187 checks at tol 1e-4; default off; GPU A/B unavailable) (worker-reported)
 - swarm_l200_data_atlas: GOAL G1 | OUTCOME infra | METRIC atlas_media_streaming_datasets 0 -> 3 (worker-reported)
+- swarm_l203_port_72a5557f: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
 - swarm_l197_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC gate_FG_citation_failures 2 -> 0 (worker-reported)
 - swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
 - swarm_l198_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests 0 -> 7 (worker-reported)
@@ -133,3 +139,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l215_audit_R_1798705355: GOAL G5 | OUTCOME win | METRIC Gate_R CLI subtests 24/27 -> 27/27 (worker-reported)
 - swarm_l204_ckpt_compat: GOAL G1 | OUTCOME win | METRIC live_plus_archive_ckpt_full_loads 0 -> 6 (worker-reported)
 - swarm_l210_ingest_any_fix: GOAL G6 | OUTCOME win | METRIC ingest_review_defects_fixed 0/6 -> 6/6 (worker-reported)
+- swarm_l182_math_curvature_token_router: GOAL G1 | OUTCOME negative | METRIC curv_router_mean_paired_bpc 0.00000 -> +0.05427 (worker-reported)
