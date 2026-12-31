@@ -166,3 +166,5 @@
 - 2026-12-31: folded into main: swarm-l178-math-hyperbolic-rmsnorm-rope.
 
 - 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l187-math-deep-nn, swarm-l189-math-deep-core, carry/503f2cb1a3.

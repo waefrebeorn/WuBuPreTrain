@@ -799,3 +799,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-30: added function-level WuBuMath NN/optimizer/scheduler/entropy inventory and 12 ranked math cards ([docs/math/NN_INVENTORY.md](docs/math/NN_INVENTORY.md), [research/math_cards_nn.json](research/math_cards_nn.json)).
 
 - 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab.
+
+- 2026-12-31: folded into main: swarm-l180-math-lorentz-readout-branch, swarm-l175-math-product-head-split-ab, swarm-l178-math-hyperbolic-rmsnorm-rope, swarm-l187-math-deep-nn, swarm-l189-math-deep-core, carry/503f2cb1a3.
