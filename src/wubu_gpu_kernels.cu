@@ -5649,15 +5649,6 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             if (cuda_launch_checked() != 0) return -1;
         }
 
-        if (tr->curv_router_on) {
-            size_t mn = rows * 4u;
-            unsigned int mblk = 256u;
-            unsigned int mgrid = WUBU_CUDA_GRID(mn, mblk);
-            if (mgrid > 65535u) mgrid = 65535u;
-            wubu_t_curv_router_mask_cols_kernel<<<mgrid, mblk>>>(
-                mnode, rows, F, 4u);
-            if (cuda_launch_checked() != 0) return -1;
-        }
         cudaMemcpyAsync(x_out, x1, RD * sizeof(float), cudaMemcpyDeviceToDevice);
         if (wubu_cuda_dev_gemm(mnode, w_down, x_out, rows, D, F, false, true, F, F, D,
                                1.0f, 1.0f) != 0) return -1;
@@ -5850,15 +5841,6 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                D, F, rows, true, false, D, F, F, 1.0f, 0.0f) != 0) return -1;
         if (wubu_cuda_dev_gemm(tr->d_dx, w_down, tr->d_dm,
                                rows, F, D, false, false, D, F, F, 1.0f, 0.0f) != 0) return -1;
-        if (tr->curv_router_on) {
-            size_t mn = rows * 4u;
-            unsigned int mblk = 256u;
-            unsigned int mgrid = WUBU_CUDA_GRID(mn, mblk);
-            if (mgrid > 65535u) mgrid = 65535u;
-            wubu_t_curv_router_mask_cols_kernel<<<mgrid, mblk>>>(
-                tr->d_dm, rows, F, 4u);
-            if (cuda_launch_checked() != 0) return -1;
-        }
         wubu_t_ffn_act_bwd_kernel<<<WUBU_CUDA_GRID(RF, 256u), 256u>>>(
             g, up, tr->d_dm, tr->d_df1, tr->d_df2, RF, tr->ffn_kind);
         if (cuda_launch_checked() != 0) return -1;
@@ -6359,7 +6341,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         tr->curv_lo = (m->cfg.curv_router_curv_lo > 0.0f)
                     ? m->cfg.curv_router_curv_lo : 1e-3f;
         tr->curv_bal = (double)m->cfg.curv_router_bal;
-        tr->lo_curv_router = m->lo_w_gate + (tr->F - 4u) * tr->D;
+        tr->lo_curv_router = m->lo_curv_router;
     }
     tr->curv_moe_on = 0;
     tr->moe_E = 0;

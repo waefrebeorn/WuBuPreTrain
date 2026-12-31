@@ -2434,7 +2434,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     memset(&c, 0, sizeof(c));
     c.vocab_size = WUBU_MODEL_VOCAB;
     c.euclidean_mode = 0u;
-    c.n_loops = 1u;
+    c.n_loops = 2u;
     c.loop_alpha = 0.25f;
     c.contrastive_gamma = 0.0f;
     c.lambda_conf = 0.005f;
@@ -2461,8 +2461,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.delta_slow_mix = 0.0f;
     c.delta_surprise_gate = 0.0f;
     c.per_head_curv = 0u;
-    c.hyp_rmsnorm = 0u;
-    c.hyp_rope = 0u;
+    c.hyp_rmsnorm = 1u;
+    c.hyp_rope = 1u;
     c.adaptive_tangent_beta = 0u;
     c.orth_inject = 0u;
     c.res_init_scale = 0u;
@@ -2498,18 +2498,18 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.patch_attn_pool = 0u;
     c.mtp_seq = 0u;
     c.mtp_depth_decay = 0.0f;
-    c.mobius_proj = 0u;
-    c.einstein_readout = 0u;
-    c.lorentz_readout = 0u;
+    c.mobius_proj = 1u;
+    c.einstein_readout = 1u;
+    c.lorentz_readout = 1u;
     c.lorentz_curv = 1.0f;
     c.lorentz_mix_init = -6.0f;
-    c.product_head_split = 0u;
-    c.riem_embed_adam = 0u;
+    c.product_head_split = 1u;
+    c.riem_embed_adam = 1u;
     c.geo_audit = 0u;
     c.geo_audit_every = 100u;
     c.geo_audit_tol = 1e-4f;
     c.shell_topk = 0u;
-    c.curv_router = 0u;
+    c.curv_router = 2u;
     c.curv_router_bal = 0.01f;
     c.curv_router_curv_max = 0.5f;
     c.curv_router_curv_lo = 1e-3f;
@@ -2538,11 +2538,11 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.curv_prior_lambda = 0.0f;
     c.fast_silu = 0u;
     c.ffn_topk = 0u;
-    c.curv_moe_experts = 0u;
-    c.curv_moe_topk = 0u;
+    c.curv_moe_experts = 2u;
+    c.curv_moe_topk = 1u;
     c.curv_moe_euclid = 0u;
     c.curv_moe_temp = 1.0f;
-    c.curv_moe_balance = 0.0f;
+    c.curv_moe_balance = 0.01f;
     c.curv_moe_curv_init = 0.0f;
     c.curv_moe_bias_rate = 0.0f;
     c.patch_const_guard = 0u;
@@ -2550,19 +2550,19 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.kaiming_conv_init = 0u;
     c.mla_rank = 0u;
     c.mla_rope_dim = 0u;
-    c.ssm_mask = 0u;
+    c.ssm_mask = 0xFFFFFFFFu;
     c.ssm_curvature = 0.0f;
-    c.nested_balls = 1u;
+    c.nested_balls = 2u;
     c.muon_curv = 0.0f;
-    c.mp2s = 0u;
+    c.mp2s = 1u;
     c.mp2s_crms = 0.45f;
-    c.loxorel = 0u;
+    c.loxorel = 1u;
     c.loxorel_eps = 1e-3f;
     c.loxorel_gamma = 0.1f;
     c.loxorel_eta = 0.0f;
     c.loxorel_omega = 1.0f;
     c.loxorel_beta = 1.0f;
-    c.huginn = 0u;
+    c.huginn = 1u;
     c.huginn_gamma_m = 1.0f;
     c.huginn_gamma_a = 1.0f;
     c.huginn_lambda_anc = 0.25f;
@@ -2570,7 +2570,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.huginn_bptt = 2u;
     c.huginn_bridge = 0u;
     c.huginn_bridge_angle = 0.0f;
-    c.llb = 0u;
+    c.llb = 1u;
     c.llb_dt = 1.0f;
     c.llb_omega = 1.0f;
     c.llb_vtilde_max = 0.40f;
@@ -2581,8 +2581,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.llb_e_cap = 4.0f;
     c.llb_q_max = 0.90f;
     c.llb_stem_r0 = 0.75f;
-    c.layer_transport = 0u;
-    c.shell_scale = 1.0f;
+    c.layer_transport = 1u;
+    c.shell_scale = (float)WUBU_PHI;
     c.shell_spread_lambda = 0.0f;
     c.shell_schedule_warmup = 0u;
     c.shell_schedule_decay = 0.0f;
@@ -2613,7 +2613,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.output_ngram_ban = 0u;
     c.output_drift_clip = 0.0f;
     c.output_drift_interval = 0u;
-    c.geodesic_decode = 0u;
+    c.geodesic_decode = 1u;
+    c.shell_router = 1u;
+    c.shell_router_bias = 1.0f;
     c.geodesic_curv = 0.0f;
     c.geodesic_tau_init = 1.0f;
     c.geodesic_tau_min = 0.05f;
@@ -2681,13 +2683,7 @@ size_t wubu_eval_byte_window(const WuBuConfig *cfg)
 static size_t wubu_curv_router_layer_offset(const WuBuModel *m)
 {
     if (!m || m->cfg.curv_router == 0u) return SIZE_MAX;
-    const size_t D = (size_t)m->cfg.d_model;
-    const size_t F = (size_t)m->cfg.d_ff;
-    if (D < 8u || F < 2u * (size_t)WUBU_CURV_ROUTER_PAD_ROWS) return SIZE_MAX;
-    if (wubu_curv_router_param_count(D) > (size_t)WUBU_CURV_ROUTER_PAD_ROWS * D)
-        return SIZE_MAX;
-    if (m->lo_w_gate == SIZE_MAX) return SIZE_MAX;
-    return m->lo_w_gate + (F - (size_t)WUBU_CURV_ROUTER_PAD_ROWS) * D;
+    return m->lo_curv_router;
 }
 
 static void compute_layout(WuBuModel *m)
@@ -2850,6 +2846,13 @@ static void compute_layout(WuBuModel *m)
         m->lo_ssm_in_b          = SIZE_MAX;
         m->lo_ssm_nested_curv   = SIZE_MAX;
         m->lo_ssm_nested_gate   = SIZE_MAX;
+    }
+    if (m->cfg.curv_router != 0u) {
+        size_t rpad = wubu_curv_router_pad_rows(D);
+        if (rpad < 1u) rpad = 1u;
+        m->lo_curv_router = lo; lo += rpad * D;
+    } else {
+        m->lo_curv_router = SIZE_MAX;
     }
     if (m->cfg.curv_moe_experts > 0u) {
         const size_t E = (size_t)m->cfg.curv_moe_experts;
@@ -3076,7 +3079,6 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
             m->cfg.curv_moe_topk = m->cfg.curv_moe_experts;
         if (!(m->cfg.curv_moe_temp > 0.0f)) m->cfg.curv_moe_temp = 1.0f;
         if (m->cfg.res_scale != 0u) return -1;
-        if (m->cfg.curv_router != 0u) return -1; /* shares FFN padding rows */
     }
     if (m->cfg.loxorel != 0u) {
         const uint32_t lh = m->cfg.n_heads;
@@ -3103,13 +3105,16 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     }
     if (m->cfg.huginn != 0u) {
         if (m->cfg.n_layers < 3u || m->cfg.n_loops < 2u) {
-            fprintf(stderr, "ERROR: --huginn requires n_layers >= 3 (prelude/core/coda) and --loops >= 2\n");
-            return -1;
+            /* All-designs-on default: a small model that cannot host the
+             * prelude/core/coda loop degrades gracefully instead of failing. */
+            m->cfg.huginn = 0u;
         }
+        if (m->cfg.huginn != 0u) {
         if (m->cfg.huginn_bptt == 0u || m->cfg.huginn_bptt > 4u ||
             m->cfg.huginn_pre_max > 5u) {
             fprintf(stderr, "ERROR: --huginn-bptt (1..4) and --huginn-pre-max (0..5) out of range\n");
             return -1;
+        }
         }
     }
     compute_layout(m);
@@ -7122,13 +7127,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 wubu_ffn_topk_mask(m_l, TB, F, m->cfg.ffn_topk, tmask);
                 for (size_t i = 0; i < TFb; i++) if (!tmask[i]) m_l[i] = 0.0f;
                 free(tmask);
-            }
-        }
-        if (curv_r_off != SIZE_MAX) {
-            const size_t fpad = (size_t)WUBU_CURV_ROUTER_PAD_ROWS;
-            for (size_t t = 0; t < TB; t++) {
-                float *mt = m_l + t * F;
-                for (size_t k = F - fpad; k < F; k++) mt[k] = 0.0f;
             }
         }
         wubu_model_gemm(TB, D, F, m_l, false, w_down, true, x_next, false, &tcfg, NULL);
