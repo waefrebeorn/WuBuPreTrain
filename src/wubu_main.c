@@ -8335,6 +8335,20 @@ int main(int argc, char **argv)
                 free(val_buf);
                 return 1;
             }
+            {
+                WuBuConfig all_on = m.cfg;
+                if (wubu_config_enable_all_designs(&all_on)) {
+                    wubu_free(&m);
+                    if (wubu_load_with_config(&m, resume_path, &all_on) != 0) {
+                        fprintf(stderr, "ERROR: failed to migrate resumed checkpoint %s to all designs on\n",
+                                resume_path);
+                        free(val_buf);
+                        return 1;
+                    }
+                    fprintf(stderr, "[WuBu] migrated resumed checkpoint %s to all WuBu designs on\n",
+                            resume_path);
+                }
+            }
             if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
             if (has_contrastive) m.cfg.contrastive_gamma = (float)contrastive_gamma;

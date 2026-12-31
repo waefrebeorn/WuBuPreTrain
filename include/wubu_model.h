@@ -989,6 +989,10 @@ int wubu_load_warm(WuBuModel *m, const char *path,
 /* Warm-start load: when cfg_override != NULL it replaces the checkpoint's stored config,
  * initializing any newly enabled MTP/patch tensors and skipping tensors no longer present. */
 int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override);
+/* Enable every WuBu design flag on an existing config; returns true if changed. */
+bool wubu_config_enable_all_designs(WuBuConfig *cfg);
+/* Load a checkpoint and migrate its config to all WuBu designs on. */
+int wubu_load_with_all_designs(WuBuModel *m, const char *path);
 /* Shannon entropy (natural log) of a 256-way softmax distribution over logits. */
 double wubu_logits_entropy(const float *logits_256);
 

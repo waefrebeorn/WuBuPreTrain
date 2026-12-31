@@ -924,3 +924,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
 
 - 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+- 2026-12-31: grown checkpoints round-trip with optimizer state and resume migrates every design on (Gate FK, docs/CHECKPOINT_GROWTH_MIGRATION.md).
