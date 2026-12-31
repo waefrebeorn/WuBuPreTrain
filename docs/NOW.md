@@ -87,7 +87,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on e8b0a38; val BPC 1.9309; fineweb 2.3258
+- updating to ecee8b7; val BPC 1.9378; fineweb 2.3284
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
@@ -100,7 +100,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Lorentz hyperboloid readout branch with Poincare bridge (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 - Geodesic transport between curvature shells
 - Token-level hyperbolic-Euclidean-spherical routing (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
-- Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- Mixture-of-curvature experts with token routing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
 - swarm_l167_audit_AC_1798657251: GOAL G5 | OUTCOME neutral | METRIC gate_AC_first_grow_step 25 -> 20 (worker-reported)
