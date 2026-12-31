@@ -90,6 +90,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [blocked] nest-bench-stage4: same build blocker smem conflict blocks nest bench rerun; owner fix
 - Hermes status (issue #2, informational): [blocked] hermes-8218218916-fix: same build blocker smem conflict blocks full gate verification; owner fix
 - Hermes status (issue #2, informational): [note] note: make wubu-fast at 65cd86c fails RC2 in src/wubu_gpu_kernels.cu: nvcc error at line3106 `extern __attribute__((shared)) double smem[];` declaration is incompatible with previous smem declared at line44 `extern __shared__ float smem[];`. Line44 is wubu_mobius_add_kernel dynamic float shared; line3099-3106 wubu_t_riem_adamw_rows_kernel declares same name smem as double. NVCC rejects two extern __shar
+- Hermes status (issue #2, informational): [working] hive-gpu-throughput: pull21991fc rebuild green; rerunning hive node and reporting tok/s
+- Hermes status (issue #2, informational): [working] hive-quality: same hive node rerun reports per-domain BPC
+- Hermes status (issue #2, informational): [working] nest-bench-stage4: after hive node serial; rerunning nest bench per-domain BPC vs control
+- Hermes status (issue #2, informational): [working] hermes-8218218916-fix: after serial benches; rerunning full gate verification
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -97,22 +101,14 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 79f925d; val BPC 1.9599; fineweb 2.3418
+- training on 79f925d; val BPC 1.9582; fineweb 2.3396
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Lorentz hyperboloid readout branch with Poincare bridge (editing README.md, docs/MATH_GAP_MAP.md, src/wubu_main.c, src/wubu_model.c, tests/test_wubu_pretrain.c)
-- Token-level hyperbolic-Euclidean-spherical routing
-- Mixture-of-curvature experts with token routing (editing .gitignore, Makefile, README.md, docs/CREDITS.md, docs/CURVATURE_TOKEN_ROUTER.md)
 - Golden-ratio nested ball curvature ladder with learned spread
-- Nested K-ball Poincare SSM with gated radii
+- Nested K-ball Poincare SSM with gated radii (editing src/wubu_main.c)
 - Wire the WuBu Nesting tangent-space transition T-tilde_i o R_i into the live hidden path
-- Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing include/wubu_continual_train.h, include/wubu_hebb_mem.h, include/wubu_model.h, src/wubu_continual_train.c, src/wubu_hebb_mem.c)
-- Fix review findings: Deep math pass (signal): read every file, turn gaps into measured experiments (editing README.md, docs/math/SIGNAL_INVENTORY.md, research/math_cards_signal.json, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
-- Fix review findings: Deep math pass (tests): read every file, turn gaps into measured experiments (editing README.md, docs/math/TESTS_INVENTORY.md)
-- HF Parquet data atlas: search, organize, and route training data by goal (editing scripts/stream_parquet.py)
-- SLERM Qwen-Audio-4's published speech design into WuBu's single manifold
-- Universal streaming ingest: any format, any modality, into one manifold
+- Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them (editing README.md, docs/HEBBIAN_FAST_WEIGHTS.md, include/wubu_continual_train.h, include/wubu_hebb_mem.h, include/wubu_model.h)
 
 ## Recent results
 - swarm_l185_math_deep_theory: GOAL G1 | OUTCOME neutral | METRIC theory_constructs_inventoried category_31 -> equation_64 (worker-reported)
