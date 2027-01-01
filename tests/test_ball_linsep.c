@@ -1193,12 +1193,29 @@ static void test_hermetic_real_embeddings(void)
 {
     printf("[Test 6] hermetic real-embedding pipeline (no external files)\n");
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
-    CHECK(cfg.shell_router == 1u, "shell router on by default in preset");
     WuBuModel m;
     memset(&m, 0, sizeof(m));
     int init_rc = wubu_init(&m, &cfg, 0x517E5EEDULL);
     CHECK(init_rc == 0, "hermetic tiny model init");
     if (init_rc != 0) return;
+    {
+        /* The default flag is on, but the live path applies a router only
+         * when a fitted table is installed: without one every step must be
+         * counted as a skip instead of silently claiming the router active. */
+        WuBuState probe;
+        CHECK(wubu_state_init(&probe, &m.cfg) == 0, "shell router probe state init");
+        float probe_logits[WUBU_MODEL_MAX_VOCAB];
+        wubu_model_shell_router_reset_counters();
+        wubu_step_token(&m, &probe, 'a', probe_logits);
+        CHECK(m.cfg.shell_router == 1u, "shell router flag on by default in preset");
+        CHECK(wubu_model_shell_router_hits() == 0u &&
+              wubu_model_shell_router_skips() > 0u,
+              "flag-only router counted inactive until a table is installed "
+              "(hits=%llu skips=%llu)",
+              (unsigned long long)wubu_model_shell_router_hits(),
+              (unsigned long long)wubu_model_shell_router_skips());
+        wubu_state_free(&probe);
+    }
 
     size_t cap = 4096u;
     uint8_t *text = (uint8_t *)malloc(cap + 1u);
@@ -1332,6 +1349,7 @@ static void test_shell_router_live_wiring(void)
         float loff[WUBU_MODEL_MAX_VOCAB];
         float lon[WUBU_MODEL_MAX_VOCAB];
         double max_diff = 0.0;
+        wubu_model_shell_router_reset_counters();
         for (size_t i = 0u; i < 16u; ++i) {
             uint8_t tok = corpus[i];
             wubu_step_token(&m, &off_st, tok, loff);
@@ -1343,6 +1361,9 @@ static void test_shell_router_live_wiring(void)
         }
         CHECK(max_diff > 1e-6,
               "enabled shell router changes live logits (max_diff=%.6f)", max_diff);
+        CHECK(wubu_model_shell_router_hits() > 0u,
+              "fitted table is counted as applied by the live path (hits=%llu)",
+              (unsigned long long)wubu_model_shell_router_hits());
         wubu_state_free(&off_st);
         wubu_state_free(&on_st);
         wubu_ball_linsep_free(&bl);
