@@ -1,5 +1,5 @@
 /*
- * test_wubu_geodesic_path.c -- deterministic C11 gate for the constant-speed
+ * tests/test_geodesic_path.c -- deterministic C11 gate for the constant-speed
  * geodesic and the Einstein midpoint checkpoint blend
  * (docs/GEODESIC_CHECKPOINT_MIDPOINT.md).
  *

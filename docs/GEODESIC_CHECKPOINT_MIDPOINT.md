@@ -61,7 +61,7 @@ through `fabs()` and never collapses to the origin (the old coordinate-wise
 
 ## Deterministic test
 
-`tests/test_wubu_geodesic_path.c` (`make test_wubu_geodesic_path`, part of
+`tests/test_geodesic_path.c` (`make test_geodesic_path`, part of
 `make test`): 72 checks, all pass.
 
 - geodesic: endpoints exact at alpha 0/1, constant speed
