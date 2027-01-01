@@ -5218,7 +5218,23 @@ gate_FL() {
     gate_pass "Gate FL: Poincare entailment-cone and ball InfoNCE contrastive invariant regressions passed" FL
   else
     tail -n 40 "$log" >&2 || true
-    gate_fail FL "Gate FL: entailment-cone / ball InfoNCE regression failed" E_BALL_INFONCE
+    gate_fail FL "Gate FL: entailment-cone regression failed" E_ENTAIL_CONE
+  fi
+}
+
+gate_EH() {
+  gate_begin EH local
+  local log="${GATE_TMP}/eh.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_infonce >"$log" 2>&1 \
+     && taskset -c 0 ./test_ball_infonce >>"$log" 2>&1 \
+     && grep -q "=== Results: 6 passed, 0 failed ===" "$log" \
+     && grep -q "^g2_good_loss_below_scrambled...PASS" "$log" \
+     && grep -q "^g3_recall_beats_chance...PASS" "$log"; then
+    gate_pass "Gate EH: Poincare-ball InfoNCE good<scrambled loss, recall@1 above 1/B chance, finite-difference gradient and document isolation passed" EH
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EH "Gate EH: Poincare-ball InfoNCE contrastive invariant regression failed" E_BALL_INFONCE
   fi
 }
 
@@ -6068,8 +6084,8 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL FM)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL FM)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL FM EH)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL FM EH)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do
