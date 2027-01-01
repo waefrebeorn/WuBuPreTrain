@@ -510,7 +510,9 @@ void wubu_parallel_transport(double c, const double *x, const double *y, const d
  *   3. u = P^{c_to}_{0->0}(v) = v                (parallel transport at origin)
  *   4. y = exp_{c_to}^0(u)                       (retract into target ball)
  * and clamps the target ball radius with c_to * ||y||^2 <= max_bn2
- * (max_bn2 <= 0 disables the guard).  */
+ * (max_bn2 <= 0 disables the guard).  Points outside the source ball are
+ * compacted toward the source boundary before the log map so the map always
+ * stays inside the manifold (the backward differentiates this compaction).  */
 int wubu_curvature_transport_fwd(double c_from, double c_to,
                                  const double *x, double *out,
                                  double max_bn2, size_t d)
@@ -522,15 +524,33 @@ int wubu_curvature_transport_fwd(double c_from, double c_to,
         return 0;
     }
     double stack_v[256];
+    double stack_xin[256];
     double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
-    if (!v) return -2;
+    double *xin = (d <= 256u) ? stack_xin : (double *)malloc(d * sizeof(double));
+    if (!v || !xin) {
+        if (v != stack_v) free(v);
+        if (xin != stack_xin) free(xin);
+        return -2;
+    }
 
-    wubu_log_map_zero(c_from, x, v, d);
+    const double xin_lim = (max_bn2 > 0.0 && max_bn2 < 1.0 - 1e-9)
+                               ? max_bn2 : (1.0 - 1e-9);
+    double xn2 = wubu_vec_norm_sq(x, d);
+    double s_in = 1.0;
+    if (c_from * xn2 > xin_lim) {
+        s_in = sqrt(xin_lim / (c_from * xn2));
+        for (size_t i = 0u; i < d; i++) xin[i] = s_in * x[i];
+    } else {
+        memcpy(xin, x, d * sizeof(double));
+    }
+
+    wubu_log_map_zero(c_from, xin, v, d);
     double scale = sqrt(c_from / c_to);
     for (size_t i = 0u; i < d; i++) v[i] *= scale;
     /* Parallel transport P^{c_to}_{0->0} is the identity at the origin. */
     wubu_exp_map_zero(c_to, v, out, d);
     if (v != stack_v) free(v);
+    if (xin != stack_xin) free(xin);
 
     if (max_bn2 > 0.0) {
         double bn2 = c_to * wubu_vec_norm_sq(out, d);
@@ -558,19 +578,35 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
         return 0;
     }
     double stack_v[256], stack_w[256], stack_y[256], stack_dym[256];
+    double stack_xin[256], stack_dxc[256];
     double *v  = (d <= 256u) ? stack_v  : (double *)malloc(d * sizeof(double));
     double *w  = (d <= 256u) ? stack_w  : (double *)malloc(d * sizeof(double));
     double *y  = (d <= 256u) ? stack_y  : (double *)malloc(d * sizeof(double));
     double *dym = (d <= 256u) ? stack_dym : (double *)malloc(d * sizeof(double));
-    if (!v || !w || !y || !dym) {
+    double *xin = (d <= 256u) ? stack_xin : (double *)malloc(d * sizeof(double));
+    double *dxc = (d <= 256u) ? stack_dxc : (double *)malloc(d * sizeof(double));
+    if (!v || !w || !y || !dym || !xin || !dxc) {
         if (v != stack_v) free(v);
         if (w != stack_w) free(w);
         if (y != stack_y) free(y);
         if (dym != stack_dym) free(dym);
+        if (xin != stack_xin) free(xin);
+        if (dxc != stack_dxc) free(dxc);
         return -2;
     }
 
-    wubu_log_map_zero(c_from, x, v, d);
+    const double xin_lim = (max_bn2 > 0.0 && max_bn2 < 1.0 - 1e-9)
+                               ? max_bn2 : (1.0 - 1e-9);
+    double xn2 = wubu_vec_norm_sq(x, d);
+    double s_in = 1.0;
+    if (c_from * xn2 > xin_lim) {
+        s_in = sqrt(xin_lim / (c_from * xn2));
+        for (size_t i = 0u; i < d; i++) xin[i] = s_in * x[i];
+    } else {
+        memcpy(xin, x, d * sizeof(double));
+    }
+
+    wubu_log_map_zero(c_from, xin, v, d);
     const double k = sqrt(c_from / c_to);
     for (size_t i = 0u; i < d; i++) w[i] = k * v[i];
     wubu_exp_map_zero(c_to, w, y, d);
@@ -599,6 +635,8 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
         if (w != stack_w) free(w);
         if (y != stack_y) free(y);
         if (dym != stack_dym) free(dym);
+        if (xin != stack_xin) free(xin);
+        if (dxc != stack_dxc) free(dxc);
         return -2;
     }
     double dc_exp = 0.0;
@@ -615,14 +653,27 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
     if (dc_to)   *dc_to   += -dk * k / (2.0 * c_to);
 
     double dc_log = 0.0;
-    wubu_log_map_zero_bwd(c_from, x, dw, dx, &dc_log, d);
+    wubu_log_map_zero_bwd(c_from, xin, dw, dxc, &dc_log, d);
     if (dc_from) *dc_from += dc_log;
+
+    /* Backward through the source-ball compaction xin = s_in * x. */
+    if (s_in == 1.0) {
+        memcpy(dx, dxc, d * sizeof(double));
+    } else {
+        double dot_x = 0.0;
+        for (size_t i = 0u; i < d; i++) dot_x += dxc[i] * x[i];
+        if (dc_from) *dc_from += -(s_in / (2.0 * c_from)) * dot_x;
+        for (size_t i = 0u; i < d; i++)
+            dx[i] = s_in * (dxc[i] - (dot_x / xn2) * x[i]);
+    }
 
     if (dw != dw_stack) free(dw);
     if (v != stack_v) free(v);
     if (w != stack_w) free(w);
     if (y != stack_y) free(y);
     if (dym != stack_dym) free(dym);
+    if (xin != stack_xin) free(xin);
+    if (dxc != stack_dxc) free(dxc);
     return 0;
 }
 
@@ -3992,4 +4043,534 @@ double wubu_lorentz_score_bwd(double c, const double *u, const double *p,
         }
     }
     return score;
+}
+
+/* ---------------------------------------------------------------------------
+ * On-manifold Poincare ball flow matching.
+ *
+ * Geodesic path: mu_t = exp_{x0}(t * log_{x0}(x1)).
+ * Constant-speed target velocity: v_t = log_{mu_t}(x1) / (1 - t), which is a
+ * tangent vector at mu_t (parallel transport of the shooting vector).
+ * Heun integration is predictor-corrector on the ball: predict with exp_x,
+ * evaluate the field at the prediction, parallel transport the second tangent
+ * back to x, average and re-project with exp_x, then clamp inside the ball.
+ * Tangent noise samples Gaussian tangent vectors at x and maps them through
+ * the exponential map, so noised points never leave the ball.
+ * ------------------------------------------------------------------------- */
+
+static uint64_t ball_flow_mix64(uint64_t z)
+{
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static double ball_flow_uniform(uint64_t seed, uint64_t idx)
+{
+    uint64_t h = ball_flow_mix64(seed ^ (idx * 0xD1B54A32D192ED03ULL));
+    return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double ball_flow_normal(uint64_t seed, uint64_t idx)
+{
+    uint64_t s = seed ^ (idx * 0x9E3779B97F4A7C15ULL);
+    uint64_t a = ball_flow_mix64(s);
+    uint64_t b = ball_flow_mix64(s ^ 0xA5A5A5A5A5A5A5A5ULL);
+    double u1 = ((double)(a >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    double u2 = (double)(b >> 11) * (1.0 / 9007199254740992.0);
+    double r = sqrt(-2.0 * log(u1));
+    return r * cos(6.28318530717958647692 * u2);
+}
+
+void wubu_ball_flow_geodesic(double c, const double *x0, const double *x1,
+                             double t, double *out, size_t d)
+{
+    if (!x0 || !x1 || !out || d == 0u) return;
+    if (t <= 0.0) { memcpy(out, x0, d * sizeof(double)); return; }
+    if (t >= 1.0) { memcpy(out, x1, d * sizeof(double)); return; }
+    double stack_v[256];
+    double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
+    if (!v) { memcpy(out, x0, d * sizeof(double)); return; }
+    wubu_log_map_x(c, x0, x1, v, d);
+    for (size_t j = 0; j < d; j++) v[j] *= t;
+    wubu_exp_map_x(c, x0, v, out, d);
+    wubu_ball_barrier(c, WUBU_BALL_EPS, out, out, d);
+    if (v != stack_v) free(v);
+}
+
+void wubu_ball_flow_target_velocity(double c, const double *x0, const double *x1,
+                                    double t, double *v_out, size_t d)
+{
+    if (!x0 || !x1 || !v_out || d == 0u) return;
+    double tt = t;
+    if (tt < 0.0) tt = 0.0;
+    if (tt > 0.999999) tt = 0.999999;
+    double stack_mu[256];
+    double *mu = (d <= 256u) ? stack_mu : (double *)malloc(d * sizeof(double));
+    if (!mu) return;
+    wubu_ball_flow_geodesic(c, x0, x1, tt, mu, d);
+    wubu_log_map_x(c, mu, x1, v_out, d);
+    double inv = 1.0 / (1.0 - tt);
+    for (size_t j = 0; j < d; j++) v_out[j] *= inv;
+    if (mu != stack_mu) free(mu);
+}
+
+void wubu_ball_flow_transport(double c, const double *x0, const double *x1,
+                              const double *v0, double *v1, size_t d)
+{
+    if (!x0 || !x1 || !v0 || !v1 || d == 0u) return;
+    wubu_parallel_transport(c, x0, x1, v0, v1, d);
+}
+
+/* Lift a ball coordinate derivative v at p into the hyperboloid tangent and
+ * return <P, V>_L (zero for a true manifold tangent, up to round-off). */
+double wubu_ball_flow_lorentz_residual(double c, const double *p, const double *v, size_t d)
+{
+    if (!p || !v || d == 0u) return 0.0;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double r2 = wubu_vec_norm_sq(p, d);
+    double a = 1.0 - cc * r2;
+    if (a < WUBU_BALL_EPS) a = WUBU_BALL_EPS;
+    double pv = 0.0;
+    for (size_t i = 0; i < d; i++) pv += p[i] * v[i];
+    double sc = sqrt(cc);
+    double Pt = (1.0 + cc * r2) / a;
+    double dPt = 4.0 * cc * pv / (a * a);
+    double dot_s = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double Ps = 2.0 * sc * p[i] / a;
+        double dPs = 2.0 * sc * (v[i] / a + 2.0 * cc * p[i] * pv / (a * a));
+        dot_s += Ps * dPs;
+    }
+    return dot_s - Pt * dPt;
+}
+
+void wubu_ball_flow_tangent_project(double c, const double *p, double *v, size_t d)
+{
+    if (!p || !v || d == 0u) return;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double r2 = wubu_vec_norm_sq(p, d);
+    double a = 1.0 - cc * r2;
+    if (a < WUBU_BALL_EPS) a = WUBU_BALL_EPS;
+    double pv = 0.0;
+    for (size_t i = 0; i < d; i++) pv += p[i] * v[i];
+    double sc = sqrt(cc);
+    double Pt = (1.0 + cc * r2) / a;
+    double dPt = 4.0 * cc * pv / (a * a);
+    double Qs[256], Qv[256];
+    double *Qs_p = (d <= 256u) ? Qs : (double *)malloc(d * sizeof(double));
+    double *Qv_p = (d <= 256u) ? Qv : (double *)malloc(d * sizeof(double));
+    if (!Qs_p || !Qv_p) { if (Qs_p != Qs) free(Qs_p); if (Qv_p != Qv) free(Qv_p); return; }
+    double res = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double Ps = 2.0 * sc * p[i] / a;
+        double dPs = 2.0 * sc * (v[i] / a + 2.0 * cc * p[i] * pv / (a * a));
+        Qs_p[i] = Ps;
+        Qv_p[i] = dPs;
+        res += Ps * dPs;
+    }
+    res -= Pt * dPt;
+    /* Project V -> V + res * P (P has <P,P>_L = -1). */
+    double Qt = dPt + res * Pt;
+    for (size_t i = 0; i < d; i++) {
+        double Qs_t = Qv_p[i] + res * Qs_p[i];
+        v[i] = (a / (2.0 * sc)) * Qs_t - 0.5 * p[i] * Qt;
+    }
+    if (Qs_p != Qs) free(Qs_p);
+    if (Qv_p != Qv) free(Qv_p);
+}
+
+void wubu_ball_flow_tangent_noise(double c, double *x, size_t d, double sigma, uint64_t seed)
+{
+    if (!x || d == 0u) return;
+    if (!(sigma > 0.0) || !isfinite(sigma)) return;
+    double stack_v[256], stack_y[256];
+    double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
+    double *y = (d <= 256u) ? stack_y : (double *)malloc(d * sizeof(double));
+    if (!v || !y) { if (v != stack_v) free(v); if (y != stack_y) free(y); return; }
+    for (size_t j = 0; j < d; j++) v[j] = sigma * ball_flow_normal(seed, j);
+    wubu_exp_map_x(c, x, v, y, d);
+    wubu_ball_barrier(c, WUBU_BALL_EPS, y, y, d);
+    memcpy(x, y, d * sizeof(double));
+    if (v != stack_v) free(v);
+    if (y != stack_y) free(y);
+}
+
+void wubu_ball_flow_heun_step(double c, const double *x, double *x_next,
+                              double t, double dt, WuBuBallFlowVelocityFn fn,
+                              void *ctx, size_t d)
+{
+    if (!x || !x_next || !fn || d == 0u) return;
+    double stack_v1[256], stack_v2[256], stack_mid[256], stack_pred[256], stack_vf[256];
+    double *v1 = (d <= 256u) ? stack_v1 : (double *)malloc(d * sizeof(double));
+    double *v2 = (d <= 256u) ? stack_v2 : (double *)malloc(d * sizeof(double));
+    double *mid = (d <= 256u) ? stack_mid : (double *)malloc(d * sizeof(double));
+    double *pred = (d <= 256u) ? stack_pred : (double *)malloc(d * sizeof(double));
+    double *vf = (d <= 256u) ? stack_vf : (double *)malloc(d * sizeof(double));
+    if (!v1 || !v2 || !mid || !pred || !vf) {
+        if (v1 != stack_v1) free(v1);
+        if (v2 != stack_v2) free(v2);
+        if (mid != stack_mid) free(mid);
+        if (pred != stack_pred) free(pred);
+        if (vf != stack_vf) free(vf);
+        memcpy(x_next, x, d * sizeof(double));
+        return;
+    }
+    fn(x, t, v1, ctx);
+    for (size_t j = 0; j < d; j++) mid[j] = dt * v1[j];
+    wubu_exp_map_x(c, x, mid, pred, d);
+    wubu_ball_barrier(c, WUBU_BALL_EPS, pred, pred, d);
+    fn(pred, t + dt, v2, ctx);
+    wubu_parallel_transport(c, pred, x, v2, vf, d);
+    for (size_t j = 0; j < d; j++) {
+        mid[j] = 0.5 * dt * (v1[j] + vf[j]);
+    }
+    wubu_exp_map_x(c, x, mid, x_next, d);
+    wubu_ball_barrier(c, WUBU_BALL_EPS, x_next, x_next, d);
+    if (v1 != stack_v1) free(v1);
+    if (v2 != stack_v2) free(v2);
+    if (mid != stack_mid) free(mid);
+    if (pred != stack_pred) free(pred);
+    if (vf != stack_vf) free(vf);
+}
+
+typedef struct {
+    double c;
+    const double *x0;
+    const double *x1;
+    size_t d;
+} WuBuBallFlowTargetCtx;
+
+/* Finite-at-t=1 representation of the geodesic target field:
+ * parallel transport of the shooting vector log_{x0}(x1) to the geodesic
+ * point mu_t and then to x.  Along the trajectory this equals
+ * log_x(x1)/(1-t), but it stays finite as t -> 1. */
+static void wubu_ball_flow_target_field(const double *x, double t, double *v, void *ctx)
+{
+    WuBuBallFlowTargetCtx *tc = (WuBuBallFlowTargetCtx *)ctx;
+    double tt = t;
+    if (tt < 0.0) tt = 0.0;
+    if (tt > 1.0) tt = 1.0;
+    double shoot[256], mu[256], vmu[256];
+    double *shoot_p = (tc->d <= 256u) ? shoot : (double *)malloc(tc->d * sizeof(double));
+    double *mu_p = (tc->d <= 256u) ? mu : (double *)malloc(tc->d * sizeof(double));
+    double *vmu_p = (tc->d <= 256u) ? vmu : (double *)malloc(tc->d * sizeof(double));
+    if (!shoot_p || !mu_p || !vmu_p) {
+        if (shoot_p != shoot) free(shoot_p);
+        if (mu_p != mu) free(mu_p);
+        if (vmu_p != vmu) free(vmu_p);
+        for (size_t j = 0; j < tc->d; j++) v[j] = 0.0;
+        return;
+    }
+    wubu_log_map_x(tc->c, tc->x0, tc->x1, shoot_p, tc->d);
+    wubu_ball_flow_geodesic(tc->c, tc->x0, tc->x1, tt, mu_p, tc->d);
+    wubu_parallel_transport(tc->c, tc->x0, mu_p, shoot_p, vmu_p, tc->d);
+    wubu_parallel_transport(tc->c, mu_p, x, vmu_p, v, tc->d);
+    if (shoot_p != shoot) free(shoot_p);
+    if (mu_p != mu) free(mu_p);
+    if (vmu_p != vmu) free(vmu_p);
+}
+
+int wubu_ball_flow_heun_path(double c, const double *x0, const double *x1,
+                             double *path, int steps, size_t d,
+                             double *out_off_manifold)
+{
+    if (!x0 || !x1 || !path || steps <= 0 || d == 0u) return -1;
+    double max_off = 0.0;
+    memcpy(path, x0, d * sizeof(double));
+    WuBuBallFlowTargetCtx tc = { (c > 0.0) ? c : 1.0, x0, x1, d };
+    double dt = 1.0 / (double)steps;
+    for (int s = 0; s < steps; s++) {
+        const double *cur = path + (size_t)s * d;
+        double *nxt = path + (size_t)(s + 1) * d;
+        wubu_ball_flow_heun_step(c, cur, nxt, (double)s * dt, dt,
+                                 wubu_ball_flow_target_field, &tc, d);
+        double n2 = wubu_vec_norm_sq(nxt, d);
+        double over = ((c > 0.0) ? c : 1.0) * n2 - (1.0 - WUBU_BALL_EPS);
+        if (over > max_off) max_off = over;
+    }
+    if (out_off_manifold) *out_off_manifold = max_off;
+    return 0;
+}
+
+typedef struct {
+    const float *w;
+    const float *b;
+    const float *wt;
+    size_t d;
+} WuBuBallFlowLinearCtx;
+
+static void wubu_ball_flow_linear_field(const double *x, double t, double *v, void *ctx)
+{
+    const WuBuBallFlowLinearCtx *lc = (const WuBuBallFlowLinearCtx *)ctx;
+    for (size_t j = 0; j < lc->d; j++) {
+        const float *row = lc->w + j * lc->d;
+        double acc = (double)lc->b[j] + (double)lc->wt[j] * t;
+        for (size_t k = 0; k < lc->d; k++) acc += (double)row[k] * x[k];
+        v[j] = acc;
+    }
+}
+
+/* Reverse one on-manifold Heun step (exact derivative of the forward step
+ * used in wubu_ball_flow_heun_step for the learned linear velocity field). */
+static void wubu_ball_flow_heun_step_bwd(
+    double c, const double *x, const double *v1, const double *pred,
+    const double *v2, const double *vf, double t, double dt,
+    const double *g_next, const float *w,
+    double *dx_acc, double *dw_acc, double *db_acc, double *dwt_acc, size_t d)
+{
+    double *dx = (double *)calloc(d, sizeof(double));
+    double *dv1 = (double *)calloc(d, sizeof(double));
+    double *dv2 = (double *)calloc(d, sizeof(double));
+    double *dvf = (double *)calloc(d, sizeof(double));
+    double *dpred = (double *)calloc(d, sizeof(double));
+    double *vec = (double *)calloc(d, sizeof(double));
+    double *tmp = (double *)calloc(d, sizeof(double));
+    double *tmp2 = (double *)calloc(d, sizeof(double));
+    double *tmp3 = (double *)calloc(d, sizeof(double));
+    double *y_exp = (double *)calloc(d, sizeof(double));
+    if (!dx || !dv1 || !dv2 || !dvf || !dpred || !vec || !tmp || !tmp2 || !tmp3 || !y_exp) {
+        free(dx); free(dv1); free(dv2); free(dvf); free(dpred);
+        free(vec); free(tmp); free(tmp2); free(tmp3); free(y_exp);
+        return;
+    }
+    /* x_next = smooth_proj(exp_x(x, 0.5*dt*(v1 + vf))) */
+    for (size_t j = 0; j < d; j++) vec[j] = 0.5 * dt * (v1[j] + vf[j]);
+    wubu_exp_map_x(c, x, vec, y_exp, d);
+    memset(tmp, 0, d * sizeof(double));
+    wubu_ball_barrier_bwd(c, WUBU_BALL_EPS, y_exp, g_next, tmp, NULL, d);
+    wubu_exp_map_x_bwd(c, x, vec, tmp, dx, tmp2, NULL, d);
+    for (size_t j = 0; j < d; j++) {
+        dv1[j] = 0.5 * dt * tmp2[j];
+        dvf[j] = 0.5 * dt * tmp2[j];
+    }
+    /* vf = PT_{pred -> x}(v2) */
+    memset(tmp, 0, d * sizeof(double));
+    memset(tmp2, 0, d * sizeof(double));
+    wubu_parallel_transport_bwd(c, pred, x, v2, dvf, tmp, dpred, tmp2, NULL, d);
+    for (size_t j = 0; j < d; j++) {
+        dx[j] += tmp[j];
+        dv2[j] += tmp2[j];
+    }
+    /* v2 = W pred + b + wt (t + dt) */
+    for (size_t j = 0; j < d; j++) {
+        db_acc[j] += dv2[j];
+        dwt_acc[j] += dv2[j] * (t + dt);
+        for (size_t k = 0; k < d; k++) {
+            dw_acc[j * d + k] += dv2[j] * pred[k];
+            dpred[k] += dv2[j] * (double)w[j * d + k];
+        }
+    }
+    /* pred = smooth_proj(exp_x(x, dt*v1)) */
+    for (size_t j = 0; j < d; j++) vec[j] = dt * v1[j];
+    wubu_exp_map_x(c, x, vec, y_exp, d);
+    memset(tmp, 0, d * sizeof(double));
+    wubu_ball_barrier_bwd(c, WUBU_BALL_EPS, y_exp, dpred, tmp, NULL, d);
+    wubu_exp_map_x_bwd(c, x, vec, tmp, tmp3, tmp2, NULL, d);
+    for (size_t j = 0; j < d; j++) {
+        dx[j] += tmp3[j];
+        dv1[j] += dt * tmp2[j];
+    }
+    /* v1 = W x + b + wt t */
+    for (size_t j = 0; j < d; j++) {
+        db_acc[j] += dv1[j];
+        dwt_acc[j] += dv1[j] * t;
+        for (size_t k = 0; k < d; k++) {
+            dw_acc[j * d + k] += dv1[j] * x[k];
+            dx[k] += dv1[j] * (double)w[j * d + k];
+        }
+    }
+    for (size_t j = 0; j < d; j++) dx_acc[j] += dx[j];
+    free(dx); free(dv1); free(dv2); free(dvf); free(dpred);
+    free(vec); free(tmp); free(tmp2); free(tmp3); free(y_exp);
+}
+
+double wubu_ball_flow_loss_bwd(const float *w, const float *b, const float *wt,
+                               const float *h, size_t T, size_t D, double c,
+                               double noise, uint64_t seed, int steps,
+                               double *gw, double *gb, double *gwt,
+                               float *dh, int compute_grad,
+                               double *out_off_manifold)
+{
+    if (!w || !b || !wt || !h || T == 0u || D == 0u) return 0.0;
+    if (steps < 1) steps = 1;
+    if (steps > 32) steps = 32;
+    const double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    const double inv_n = 1.0 / ((double)T * (double)D);
+    const double scale = 1.0 / sqrt((double)D);
+    double loss = 0.0;
+    double max_off = 0.0;
+    size_t nd = D;
+    double *xr = (double *)malloc(nd * sizeof(double));
+    double *x1 = (double *)malloc(nd * sizeof(double));
+    double *x0 = (double *)malloc(nd * sizeof(double));
+    double *mu = (double *)malloc(nd * sizeof(double));
+    double *vt = (double *)malloc(nd * sizeof(double));
+    double *vp = (double *)malloc(nd * sizeof(double));
+    double *vnoise = (double *)malloc(nd * sizeof(double));
+    double *gvec = (double *)malloc(nd * sizeof(double));
+    double *vec = (double *)malloc(nd * sizeof(double));
+    double *ymu = (double *)malloc(nd * sizeof(double));
+    double *y0 = (double *)malloc(nd * sizeof(double));
+    double *path = (double *)malloc((size_t)(steps + 1) * nd * sizeof(double));
+    double *d_x1 = (double *)calloc(nd, sizeof(double));
+    double *d_x0 = (double *)calloc(nd, sizeof(double));
+    double *d_mu = (double *)calloc(nd, sizeof(double));
+    double *d_g = (double *)calloc(nd, sizeof(double));
+    double *d_vt = (double *)calloc(nd, sizeof(double));
+    double *d_tmp = (double *)calloc(nd, sizeof(double));
+    double *d_tmp2 = (double *)calloc(nd, sizeof(double));
+    double *d_tmp3 = (double *)calloc(nd, sizeof(double));
+    double *g_cur = (double *)calloc(nd, sizeof(double));
+    double *g_next = (double *)calloc(nd, sizeof(double));
+    double *h_v1 = (double *)calloc(nd, sizeof(double));
+    double *h_pred = (double *)calloc(nd, sizeof(double));
+    double *h_v2 = (double *)calloc(nd, sizeof(double));
+    double *h_vf = (double *)calloc(nd, sizeof(double));
+    if (!xr || !x1 || !x0 || !mu || !vt || !vp || !vnoise || !gvec || !vec ||
+        !ymu || !y0 || !path || !d_x1 || !d_x0 || !d_mu || !d_g || !d_vt ||
+        !d_tmp || !d_tmp2 || !d_tmp3 || !g_cur || !g_next || !h_v1 ||
+        !h_pred || !h_v2 || !h_vf) {
+        free(xr); free(x1); free(x0); free(mu); free(vt); free(vp);
+        free(vnoise); free(gvec); free(vec); free(ymu); free(y0); free(path);
+        free(d_x1); free(d_x0); free(d_mu); free(d_g); free(d_vt);
+        free(d_tmp); free(d_tmp2); free(d_tmp3); free(g_cur); free(g_next);
+        free(h_v1); free(h_pred); free(h_v2); free(h_vf);
+        return 0.0;
+    }
+    WuBuBallFlowLinearCtx lc = { w, b, wt, D };
+    for (size_t i = 0; i < T; i++) {
+        const float *hi = h + i * D;
+        for (size_t j = 0; j < D; j++) xr[j] = (double)hi[j] * scale;
+        wubu_lorentz_project_to_ball(cc, xr, x1, D);
+        uint64_t tok_seed = seed ^ (uint64_t)i * 0x9E3779B97F4A7C15ULL;
+        for (size_t j = 0; j < D; j++)
+            vnoise[j] = noise * ball_flow_normal(tok_seed, j);
+        wubu_exp_map_x(cc, x1, vnoise, y0, D);
+        wubu_ball_barrier(cc, WUBU_BALL_EPS, y0, x0, D);
+        double t = 0.1 + 0.8 * ball_flow_uniform(seed, i + 1u);
+        wubu_log_map_x(cc, x0, x1, gvec, D);
+        for (size_t j = 0; j < D; j++) vec[j] = t * gvec[j];
+        wubu_exp_map_x(cc, x0, vec, ymu, D);
+        wubu_ball_barrier(cc, WUBU_BALL_EPS, ymu, mu, D);
+        wubu_log_map_x(cc, mu, x1, vt, D);
+        double inv_one_minus_t = 1.0 / (1.0 - t);
+        for (size_t j = 0; j < D; j++) vt[j] *= inv_one_minus_t;
+        for (size_t j = 0; j < D; j++) {
+            double acc = (double)b[j] + (double)wt[j] * t;
+            const float *row = w + j * D;
+            for (size_t k = 0; k < D; k++) acc += (double)row[k] * mu[k];
+            vp[j] = acc;
+        }
+        double off = cc * wubu_vec_norm_sq(mu, D) - (1.0 - WUBU_BALL_EPS);
+        if (off > max_off) max_off = off;
+        double tok_loss = 0.0;
+        for (size_t j = 0; j < D; j++) {
+            double diff = vp[j] - vt[j];
+            tok_loss += 0.5 * diff * diff * inv_n;
+        }
+        /* Learned-velocity Heun rollout from (mu, t) to the clean target. */
+        double dt = (1.0 - t) / (double)steps;
+        memcpy(path, mu, D * sizeof(double));
+        for (int s = 0; s < steps; s++) {
+            double tau = t + (double)s * dt;
+            wubu_ball_flow_heun_step(cc, path + (size_t)s * D,
+                                     path + (size_t)(s + 1) * D,
+                                     tau, dt, wubu_ball_flow_linear_field, &lc, D);
+            off = cc * wubu_vec_norm_sq(path + (size_t)(s + 1) * D, D)
+                  - (1.0 - WUBU_BALL_EPS);
+            if (off > max_off) max_off = off;
+        }
+        const double *x_end = path + (size_t)steps * D;
+        for (size_t j = 0; j < D; j++) {
+            double diff = x_end[j] - x1[j];
+            tok_loss += 0.5 * diff * diff * inv_n;
+        }
+        loss += tok_loss;
+
+        if (compute_grad) {
+            for (size_t j = 0; j < D; j++) {
+                d_x1[j] = 0.0; d_x0[j] = 0.0; d_mu[j] = 0.0;
+                d_g[j] = 0.0; d_vt[j] = 0.0;
+            }
+            /* Velocity loss: diff = vp - vt. */
+            for (size_t j = 0; j < D; j++) {
+                double dv = (vp[j] - vt[j]) * inv_n;
+                if (gw) {
+                    double *grow = gw + j * D;
+                    for (size_t k = 0; k < D; k++) grow[k] += dv * mu[k];
+                }
+                if (gb) gb[j] += dv;
+                if (gwt) gwt[j] += dv * t;
+                const float *row = w + j * D;
+                for (size_t k = 0; k < D; k++) d_mu[k] += dv * (double)row[k];
+                d_vt[j] -= dv;
+            }
+            /* Endpoint loss through the Heun rollout. */
+            for (size_t j = 0; j < D; j++) {
+                double dv = (x_end[j] - x1[j]) * inv_n;
+                g_cur[j] = dv;
+                d_x1[j] -= dv;
+            }
+            for (int s = steps - 1; s >= 0; s--) {
+                const double *x = path + (size_t)s * D;
+                double tau = t + (double)s * dt;
+                wubu_ball_flow_linear_field(x, tau, h_v1, &lc);
+                for (size_t j = 0; j < D; j++) vec[j] = dt * h_v1[j];
+                wubu_exp_map_x(cc, x, vec, y0, D);
+                wubu_ball_barrier(cc, WUBU_BALL_EPS, y0, h_pred, D);
+                wubu_ball_flow_linear_field(h_pred, tau + dt, h_v2, &lc);
+                wubu_parallel_transport(cc, h_pred, x, h_v2, h_vf, D);
+                memset(g_next, 0, D * sizeof(double));
+                wubu_ball_flow_heun_step_bwd(cc, x, h_v1, h_pred, h_v2, h_vf,
+                                              tau, dt, g_cur, w,
+                                              g_next, gw, gb, gwt, D);
+                memcpy(g_cur, g_next, D * sizeof(double));
+            }
+            for (size_t j = 0; j < D; j++) d_mu[j] += g_cur[j];
+
+            /* vt = log_mu(x1) / (1 - t) */
+            for (size_t j = 0; j < D; j++) d_tmp[j] = d_vt[j] * inv_one_minus_t;
+            wubu_log_map_x_bwd(cc, mu, x1, d_tmp, d_tmp2, d_tmp3, NULL, D);
+            for (size_t j = 0; j < D; j++) {
+                d_mu[j] += d_tmp2[j];
+                d_x1[j] += d_tmp3[j];
+            }
+            /* mu = smooth_barrier(exp_x(x0, t*gvec)) */
+            memset(d_tmp, 0, D * sizeof(double));
+            wubu_ball_barrier_bwd(cc, WUBU_BALL_EPS, ymu, d_mu, d_tmp, NULL, D);
+            for (size_t j = 0; j < D; j++) vec[j] = t * gvec[j];
+            wubu_exp_map_x_bwd(cc, x0, vec, d_tmp, d_tmp2, d_tmp3, NULL, D);
+            for (size_t j = 0; j < D; j++) {
+                d_x0[j] += d_tmp2[j];
+                d_g[j] += t * d_tmp3[j];
+            }
+            /* gvec = log_x0(x1) */
+            wubu_log_map_x_bwd(cc, x0, x1, d_g, d_tmp, d_tmp2, NULL, D);
+            for (size_t j = 0; j < D; j++) {
+                d_x0[j] += d_tmp[j];
+                d_x1[j] += d_tmp2[j];
+            }
+            /* x0 = smooth_barrier(exp_x(x1, vnoise)) */
+            memset(d_tmp, 0, D * sizeof(double));
+            wubu_ball_barrier_bwd(cc, WUBU_BALL_EPS, y0, d_x0, d_tmp, NULL, D);
+            wubu_exp_map_x_bwd(cc, x1, vnoise, d_tmp, d_tmp2, d_tmp3, NULL, D);
+            for (size_t j = 0; j < D; j++) d_x1[j] += d_tmp2[j];
+            /* x1 = smooth_proj(xr) */
+            if (dh) {
+                memset(d_tmp, 0, D * sizeof(double));
+                wubu_lorentz_project_to_ball_bwd(cc, xr, d_x1, d_tmp, D);
+                for (size_t k = 0; k < D; k++)
+                    dh[i * D + k] += (float)(d_tmp[k] * scale);
+            }
+        }
+    }
+    free(xr); free(x1); free(x0); free(mu); free(vt); free(vp);
+    free(vnoise); free(gvec); free(vec); free(ymu); free(y0); free(path);
+    free(d_x1); free(d_x0); free(d_mu); free(d_g); free(d_vt);
+    free(d_tmp); free(d_tmp2); free(d_tmp3); free(g_cur); free(g_next);
+    free(h_v1); free(h_pred); free(h_v2); free(h_vf);
+    if (out_off_manifold) *out_off_manifold = max_off;
+    return loss;
 }

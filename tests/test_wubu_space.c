@@ -325,6 +325,44 @@ static void test_curvature_transport(void)
               fabs(num_c1 - dcf), fabs(num_c2 - dct));
     }
 
+    /* Out-of-ball source streams (all-on residual streams exceed the ball) are
+     * compacted to the source boundary before the log map, and the backward
+     * must differentiate that compaction exactly. */
+    {
+        const size_t d = 16u;
+        double x[16], y[16], dy[16], dx[16];
+        double n2 = 0.0;
+        for (size_t i = 0u; i < d; i++) { x[i] = 1.0 + 0.2 * (double)i; n2 += x[i] * x[i]; }
+        double s = sqrt((20.0 / c1) / n2);
+        for (size_t i = 0u; i < d; i++) x[i] *= s;
+        double lim = 1.0 - 1e-3;
+        int rc = wubu_curvature_transport_fwd(c1, c2, x, y, lim, d);
+        double bn2 = 0.0;
+        for (size_t i = 0u; i < d; i++) bn2 += y[i] * y[i];
+        bn2 *= c2;
+        CHECK(rc == 0 && bn2 <= lim + 1e-12,
+              "out-of-ball source compacted (c*bn2=%.6f <= %.3f, rc=%d)", bn2, lim, rc);
+        for (size_t i = 0u; i < d; i++) dy[i] = 0.2 * cos(0.31 * (double)(i + 1u)) - 0.05;
+        rc = wubu_curvature_transport_bwd(c1, c2, x, dy, dx, NULL, NULL, lim, d);
+        CHECK(rc == 0, "out-of-ball transport bwd rc=%d", rc);
+        double eps = 1e-5, max_err = 0.0;
+        for (size_t i = 0u; i < d; i++) {
+            double xp[16], xm[16], yp[16], ym[16];
+            memcpy(xp, x, d * sizeof(double));
+            memcpy(xm, x, d * sizeof(double));
+            xp[i] += eps; xm[i] -= eps;
+            wubu_curvature_transport_fwd(c1, c2, xp, yp, lim, d);
+            wubu_curvature_transport_fwd(c1, c2, xm, ym, lim, d);
+            double num = 0.0;
+            for (size_t j = 0u; j < d; j++) num += dy[j] * (yp[j] - ym[j]);
+            num /= (2.0 * eps);
+            double e = fabs(num - dx[i]);
+            if (e > max_err) max_err = e;
+        }
+        printf("    out-of-ball transport bwd FD max err = %.3e\n", max_err);
+        CHECK(max_err < 1e-5, "out-of-ball transport bwd FD %.3e < 1e-5", max_err);
+    }
+
     /* Analytical backward vs central finite differences for x, c_from, c_to. */
     {
         const size_t d = 6u;

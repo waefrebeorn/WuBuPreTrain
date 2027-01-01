@@ -187,6 +187,13 @@ int wubu_gpu_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
  * forward over the batch; the batched path skips it unless enabled here.
  * `wubu_gpu_trainer_step` always computes it. */
 int wubu_gpu_trainer_set_recompute_loss(WuBuGpuTrainer *tr, int enabled);
+/* Configure the WuBuMath conformal optimizer terms on the device trainer:
+ * LR damping `(1 - c x^2)^exp` (exp <= 0 disables) and boundary-invariant
+ * per-coordinate tangent clipping to `max_tangent_norm` (<= 0 disables). */
+int wubu_gpu_trainer_set_conformal(WuBuGpuTrainer *tr, int conformal_lr,
+                                   double conformal_lr_exp, int clip_boundary,
+                                   double max_tangent_norm, double curvature,
+                                   double conformal_lr_floor);
 /* Copies device params/opt_m/opt_v back into the model (call before save). */
 int wubu_gpu_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m);
 /* Diagnostic hook: copies the device gradient of the last step to host. */
@@ -313,6 +320,10 @@ int wubu_cuda_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
                                  const WuBuAdamWConfig *adamw_cfg,
                                  WuBuGpuModelStepResult *out);
 int wubu_cuda_trainer_set_after_loss(WuBuGpuTrainer *tr, int enabled);
+int wubu_cuda_trainer_set_conformal(WuBuGpuTrainer *tr, int conformal_lr,
+                                    double conformal_lr_exp, int clip_boundary,
+                                    double max_tangent_norm, double curvature,
+                                    double conformal_lr_floor);
 int wubu_cuda_trainer_sync(WuBuGpuTrainer *tr, WuBuModel *m);
 int wubu_cuda_trainer_copy_grad(WuBuGpuTrainer *tr, float *out, size_t n);
 int wubu_cuda_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainStats *out);

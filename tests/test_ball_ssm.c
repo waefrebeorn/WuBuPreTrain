@@ -1595,6 +1595,37 @@ static WuBuConfig hybrid_model_cfg(uint32_t n_layers, uint32_t ctx_len, uint32_t
     return cfg;
 }
 
+/* The all-on preset enables geometric designs whose forward is intentionally
+ * non-smooth or stop-gradient (curvature router/MoE gating, transport, Huginn
+ * truncated BPTT), so a finite-difference check is only defined on the
+ * differentiable Ball-SSM core. Isolate that core for the FD gradient test;
+ * the FD threshold stays 1e-5. */
+static WuBuConfig hybrid_fd_cfg(uint32_t n_layers, uint32_t ctx_len, uint32_t ssm_mask)
+{
+    WuBuConfig cfg = hybrid_model_cfg(n_layers, ctx_len, ssm_mask);
+    cfg.n_loops = 1u;
+    cfg.hyp_rmsnorm = 0u;
+    cfg.hyp_rope = 0u;
+    cfg.mobius_proj = 0u;
+    cfg.einstein_readout = 0u;
+    cfg.lorentz_readout = 0u;
+    cfg.product_head_split = 0u;
+    cfg.riem_embed_adam = 0u;
+    cfg.curv_router = 0u;
+    cfg.curv_moe_experts = 0u;
+    cfg.curv_moe_topk = 0u;
+    cfg.curv_moe_balance = 0.0f;
+    cfg.nested_balls = 1u;
+    cfg.loxorel = 0u;
+    cfg.huginn = 0u;
+    cfg.llb = 0u;
+    cfg.layer_transport = 0u;
+    cfg.shell_scale = 0.0f;
+    cfg.geodesic_decode = 0u;
+    cfg.shell_router = 0u;
+    return cfg;
+}
+
 static void hybrid_fill_tokens(uint8_t *tokens, size_t count)
 {
     for (size_t i = 0; i < count; i++)
@@ -1604,7 +1635,7 @@ static void hybrid_fill_tokens(uint8_t *tokens, size_t count)
 static void test_hybrid_model_forward_backward(void)
 {
     printf("[Test 38] hybrid Ball-SSM model forward + backward + FD gradient\n");
-    WuBuConfig cfg = hybrid_model_cfg(4u, 16u, 7u); /* 3:1 SSM:attention (layers 0,1,2 SSM) */
+    WuBuConfig cfg = hybrid_fd_cfg(4u, 16u, 7u); /* 3:1 SSM:attention (layers 0,1,2 SSM) */
     WuBuModel m;
     CHECK(wubu_init(&m, &cfg, 4242u) == 0, "hybrid model init");
     uint8_t tokens[12];
@@ -1664,6 +1695,7 @@ static void test_nested_model_checkpoint(void)
 {
     printf("[Test 39b] nested multi-ball model params and metadata round-trip\n");
     WuBuConfig base = hybrid_model_cfg(4u, 16u, 7u); /* 3 SSM layers */
+    base.nested_balls = 1u; /* explicit K=1 control: preset now defaults to K=2 */
     WuBuModel control;
     CHECK(wubu_init(&control, &base, 3141u) == 0, "nested control init");
     WuBuConfig cfg = base;

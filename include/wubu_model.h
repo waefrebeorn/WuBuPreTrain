@@ -72,6 +72,10 @@ typedef struct WuBuConfig {
     float    attn_temp;         /* initial inverse-temperature scale */
     float    attn_tangent_beta; /* tangent lift beta_tau */
     float    attn_nest_decay;   /* nested summary ball decay rho */
+    uint32_t ball_hops;         /* causal graph message-passing hops (0 = off) */
+    uint32_t ball_hop_window;   /* positions spanned by one graph edge */
+    float    ball_hop_tau;      /* hop softmax temperature (>0) */
+    float    ball_hop_geo;      /* squared-distance weight in hop logits (>=0) */
     /* Pretraining core upgrades */
     float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
     uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */
@@ -154,9 +158,18 @@ typedef struct WuBuConfig {
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t euclidparam_embed;     /* 1 = map tok_emb rows z->ball at read time (EuclidParam) */
+    uint32_t euclidparam_readout;   /* 1 = map lm_w rows z->ball at read time (EuclidParam) */
+    float    euclidparam_radius;    /* ball radius R > 0 (curvature c = 1/R^2, default 1.0) */
     uint32_t geo_audit;             /* 1 = run the WuBuMath geometry invariant audit every N steps */
     uint32_t geo_audit_every;       /* steps between geometry audits (0 = every step, default 100) */
     float    geo_audit_tol;         /* relative-error tolerance for the geometry audit (default 1e-4) */
+    uint32_t block_probe;           /* 1 = live transformer-block invariant probe (default on) */
+    uint32_t block_probe_steps;     /* >0: steps between block probes (0 = start only, default 1000) */
+    float    block_probe_dist_min;  /* anti-oversmoothing mean pairwise distance ratio floor (0.10) */
+    float    block_probe_tol;       /* CPU/GPU max-abs parity tolerance (<= 1e-5) */
+    uint32_t block_probe_seq_len;   /* deterministic probe sequence length (default 8) */
+    uint64_t block_probe_seed;      /* deterministic probe token generator seed */
     uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
     uint32_t curv_router;           /* 0 off, 1 top-1, 2 top-2 hyperbolic/Euclidean/spherical token routing */
     float    curv_router_bal;       /* curvature-router balancing loss coefficient (Switch form) */
@@ -247,6 +260,12 @@ typedef struct WuBuConfig {
      * installed into WuBuState by wubu_state_install_shell_router(). */
     uint32_t shell_router;      /* 1 = route each token through the fitted shell scorer */
     float    shell_router_bias; /* logit bias added to the predicted byte class */
+    /* GAP-D030: pairwise Poincare entailment-cone auxiliary loss over
+     * parent/child spans inferred from byte-stream document hierarchy.
+     * weight > 0 enables the term (default on); aperture is the cone
+     * half-angle in radians, clamped to (0, pi/2]. */
+    float    entail_cone_weight;    /* auxiliary loss weight (default 0.05) */
+    float    entail_cone_aperture;  /* cone half-angle radians (default 0.5) */
     /* G7 long-output decode controls. All 0 / 1.0 = exact default parity, and
      * every buffer is sized from config so generation cost stays flat in the
      * output length. */
@@ -274,6 +293,10 @@ typedef struct WuBuConfig {
     float    geodesic_tau_min;         /* lower clamp for the learned tau */
     float    geodesic_tau_max;         /* upper clamp for the learned tau */
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
+    /* On-manifold ball flow-matching auxiliary objective (all-designs default ON). */
+    float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
+    uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */
+    float    ball_flow_noise;          /* tangent-noise sigma on the ball (CLI --ball-flow-noise) */
 } WuBuConfig;
 
 /* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
@@ -397,6 +420,10 @@ typedef struct WuBuModel {
     /* Lorentz readout mixture scalars (always allocated so A/B arms match parameter count) */
     size_t         off_lorentz_mix;      /* [1] mixture logit g = sigmoid(param) */
     size_t         off_lorentz_scale;    /* [1] multiplicative logit scale for the Lorentz branch */
+    /* On-manifold ball flow matching velocity network offsets (SIZE_MAX when off) */
+    size_t         off_flow_w;           /* [D * D] velocity linear map */
+    size_t         off_flow_b;           /* [D] velocity bias */
+    size_t         off_flow_wt;          /* [D] time-conditional velocity slope */
     /* Hybrid Ball-SSM per-layer parameter offsets (SIZE_MAX when cfg.ssm_mask == 0) */
     size_t         lo_ssm_contraction_w;
     size_t         lo_ssm_contraction_b;
@@ -478,6 +505,11 @@ typedef struct {
     double weight_decay;
     double grad_clip;
     double hclip_riem;
+    bool   conformal_lr;             /* geometric LR scale (1-c||p||^2)^exp (CLI --conformal-lr) */
+    double conformal_lr_exp;         /* conformal LR exponent; 0 disables the scaling */
+    bool   clip_boundary_invariant;  /* per-coordinate conformal tangent clip */
+    double max_tangent_norm;         /* Riemannian tangent clip bound (<=0 disables) */
+    double conformal_lr_floor;       /* positive floor on (1 - c x^2); prevents freezing */
     int    eval_every;
     int    eval_batches;
     uint64_t seed;
@@ -560,6 +592,9 @@ typedef struct {
     double beta2;         /* second-moment decay */
     double eps;           /* denominator epsilon */
     double weight_decay;  /* decoupled weight-decay coefficient (<=0 disables) */
+    double conformal_lr_exp;   /* conformal LR damping exponent (<=0 disables) */
+    double max_tangent_norm;   /* conformal tangent clip bound (<=0 disables) */
+    double conformal_lr_floor; /* positive lower clamp on (1 - c x^2) */
 } WuBuAdamWConfig;
 
 /* Muon / Riemannian-Muon hyperparameters shared by the CPU training loop and
@@ -680,6 +715,8 @@ double         wubu_layer_attn_curvature(const WuBuModel *m, uint32_t layer);
 /* MLA compressed KV cache accounting: elements stored per token and ratio vs full MHA. */
 size_t wubu_model_mla_kv_elements(const WuBuConfig *cfg, size_t seq_len);
 double wubu_model_mla_kv_ratio(const WuBuConfig *cfg);
+uint64_t wubu_model_io_clip_event_count(void);
+void wubu_model_io_clip_event_reset(void);
 
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,
@@ -781,6 +818,25 @@ int wubu_probe_geometric_bn2(const WuBuModel *m,
                              const uint8_t *tokens, size_t seq_len,
                              double *out_bn2);
 
+/* GAP-D030: Poincare entailment-cone geometry and hierarchy span helpers. */
+#define WUBU_ENTAIL_MAX_PAIRS 32u
+double wubu_entail_cone_aperture_f64(double c, const float *parent, size_t dim);
+int    wubu_entail_cone_entailed_f64(double c, double aperture_override,
+                                     const float *parent, const float *child,
+                                     size_t dim);
+double wubu_entail_cone_pair_loss_grad(double c, double aperture_override,
+                                       size_t dim, const float *parent,
+                                       const float *child, float *grad_parent,
+                                       float *grad_child);
+size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
+                                 uint32_t *parent_start, uint32_t *parent_end,
+                                 uint32_t *child_start, uint32_t *child_end,
+                                 size_t max_pairs);
+double wubu_entail_cone_seq_loss_grad(const WuBuConfig *cfg,
+                                      const uint8_t *tokens, size_t T,
+                                      size_t D, const float *xf,
+                                      float *dxf, double curvature);
+
 int wubu_eval_bytes(const WuBuModel *m,
                          const uint8_t *data,
                          size_t data_len,
@@ -842,6 +898,9 @@ static inline WuBuAdamWConfig wubu_adamw_config_default(void)
     cfg.beta2 = 0.95;
     cfg.eps = 1e-8;
     cfg.weight_decay = 0.01;
+    cfg.conformal_lr_exp = 0.0;
+    cfg.max_tangent_norm = 0.0;
+    cfg.conformal_lr_floor = 0.0;
     return cfg;
 }
 
@@ -854,6 +913,19 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
                              bool muon_active, bool use_riem_muon,
                              double mup_width_scale, double curv_lr_scale,
                              bool riem_adam);
+
+/* Variant that applies the WuBuMath conformal LR damping and boundary-invariant
+ * tangent clip per parameter coordinate.  conformal_lr_exp <= 0 disables the
+ * LR damping; max_tangent_norm <= 0 disables the conformal clip.  The plain
+ * wubu_model_adamw_update above is exactly this variant with both disabled. */
+void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
+                                       double lr, double clip_scale,
+                                       const WuBuAdamWConfig *cfg,
+                                       bool muon_active, bool use_riem_muon,
+                                       double mup_width_scale,
+                                       double curv_lr_scale, bool riem_adam,
+                                       double conformal_lr_exp,
+                                       double max_tangent_norm);
 
 /* Muon / Riemannian-Muon hyperparameter constructors. The defaults read from
  * the model config only; the *_from_train variant layers the CLI training
@@ -895,6 +967,11 @@ int wubu_train(WuBuModel *m,
  * model's current curvature when cfg.geo_audit is set. Returns 0 on pass,
  * 1 on audit failure, -1 on invalid state. Never mutates model parameters. */
 int wubu_model_geo_audit_hook(WuBuModel *m, uint64_t step);
+
+/* Live transformer-block invariant probe hook: runs the real block forward on
+ * a deterministic seeded tensor when cfg.block_probe is set. Returns 0 on
+ * pass, 1 on violation, -1 on invalid state. Read-only. */
+int wubu_model_block_probe_hook(WuBuModel *m, uint64_t step);
 
 /* Zero-download bounded-RAM streaming pretraining from stdin/pipe (Parquet -> UTF-8) */
 int wubu_train_stream(WuBuModel *m,
@@ -997,6 +1074,10 @@ int wubu_load_warm(WuBuModel *m, const char *path,
 /* Warm-start load: when cfg_override != NULL it replaces the checkpoint's stored config,
  * initializing any newly enabled MTP/patch tensors and skipping tensors no longer present. */
 int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override);
+/* Enable every WuBu design flag on an existing config; returns true if changed. */
+bool wubu_config_enable_all_designs(WuBuConfig *cfg);
+/* Load a checkpoint and migrate its config to all WuBu designs on. */
+int wubu_load_with_all_designs(WuBuModel *m, const char *path);
 /* Shannon entropy (natural log) of a 256-way softmax distribution over logits. */
 double wubu_logits_entropy(const float *logits_256);
 
@@ -1265,6 +1346,31 @@ int wubu_load_strict_config(WuBuModel *m, const char *path, const WuBuConfig *ex
 void   wubu_probe_begin_ffn_capture(float *buf, size_t cap_rows, size_t dim, uint32_t n_layers);
 void   wubu_probe_end_ffn_capture(void);
 size_t wubu_probe_ffn_capture_rows(uint32_t layer);
+
+/* Live transformer-block probe support (G5): capture the real block forward
+ * states into caller-owned buffers [max_layers x seq_len x dim].  Each buffer
+ * may be NULL to skip that slot.  Capture is read-only and never alters the
+ * forward computation; when inactive only a single NULL check runs. */
+void   wubu_block_probe_begin_capture(float *in_buf, float *attn_buf,
+                                      float *ffn_buf, float *out_buf,
+                                      size_t seq_len, size_t dim,
+                                      uint32_t max_layers);
+void   wubu_block_probe_end_capture(void);
+uint32_t wubu_block_probe_captured_layers(void);
+
+/* Probe-only residual branch scale (default 1.0f = exact live training math).
+ * Setting it to 0 exercises the live residual combine with alpha = 0.  It is
+ * thread-local and only touched by the probe between forward calls. */
+void   wubu_block_probe_set_res_alpha(float alpha);
+
+/* Live embedding-dropout scale shared by the training forward and the block
+ * probe.  rate <= 0 (or >= 0.9) is an exact identity returning 1.0f. */
+float  wubu_emb_dropout_scale(float rate, uint64_t step, size_t pos, uint8_t tok);
+
+/* Run the real WuBuPreTrain block forward (seq_forward_backward_impl) without
+ * gradients or RNG consumption; returns the loss or -1.0 on invalid input. */
+double wubu_model_block_probe_forward(const WuBuModel *m,
+                                      const uint8_t *tokens, size_t seq_len);
 
 /* Wave 6B tiny-SLM pretraining helpers (W2500-0286, 0287, 0291, 0406) */
 void   wubu_embedding_norm_stats(const float *emb, size_t vocab, size_t dim,

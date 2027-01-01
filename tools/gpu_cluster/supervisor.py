@@ -24,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -166,6 +167,11 @@ CAPACITY_ERROR_MARKERS = (
     "toomanyassignmentserror",
     "too many assignments",
 )
+
+HOLD_SCHEMA = "wubu.gpu_cluster.hold"
+HOLD_FAILURE_THRESHOLD = 3
+HOLD_AUTO_RELEASE_MAX = 3
+HOLD_AUTO_RELEASE_WINDOW_SEC = 6.0 * 3600.0
 
 
 def is_capacity_error(detail: str) -> bool:
@@ -1040,10 +1046,15 @@ class ClusterSupervisor:
 
     def _default_resilience_config(self) -> ResilienceConfig:
         base = ResilienceConfig()
+        # Kaggle/Colab enforce a 2-concurrent-session admission cap (handled as
+        # a temporary capacity wait) and a 30 GPU-hour weekly budget.  The
+        # ledger's ``max_sessions`` must not model the concurrency cap as a
+        # weekly session count or two failures would idle the cluster for 7
+        # days; the weekly limit here is the GPU-hour budget.
         providers = (
             ProviderQuota(
                 provider="kaggle_dual_t4",
-                max_sessions=base.provider("kaggle_dual_t4").max_sessions,
+                max_sessions=32,
                 max_gpu_hours=base.provider("kaggle_dual_t4").max_gpu_hours,
                 window_sec=base.provider("kaggle_dual_t4").window_sec,
                 cooldown_sec=base.provider("kaggle_dual_t4").cooldown_sec,
@@ -1052,7 +1063,7 @@ class ClusterSupervisor:
             ),
             ProviderQuota(
                 provider="colab_t4",
-                max_sessions=base.provider("colab_t4").max_sessions,
+                max_sessions=32,
                 max_gpu_hours=base.provider("colab_t4").max_gpu_hours,
                 window_sec=base.provider("colab_t4").window_sec,
                 cooldown_sec=base.provider("colab_t4").cooldown_sec,
@@ -1733,6 +1744,7 @@ class ClusterSupervisor:
                 result.metrics = self._metrics()
                 return result.as_dict()
             result.leader = True
+            self._maybe_release_hold(when, result)
 
             adoption = self._maybe_adopt_seed(when, result)
             for node in self.desired:
@@ -2057,7 +2069,7 @@ class ClusterSupervisor:
             self.coordinator.token_offset = max(
                 self.coordinator.token_offset, token_offset
             )
-            self._register_success()
+            self._register_success(node.provider)
             try:
                 self.coordinator.cadence.recorded_checkpoint_cost(
                     max(0.0, self.clock.now() - commit_started), now=now
@@ -2145,7 +2157,7 @@ class ClusterSupervisor:
     def _maybe_launch(
         self, node: DesiredNode, now: float, result: TickResult
     ) -> dict[str, Any]:
-        hold = self._hold_reason()
+        hold = self._hold_reason(node.provider)
         if hold is not None:
             return {
                 "launched": False,
@@ -2343,38 +2355,189 @@ class ClusterSupervisor:
         with open(self._outcomes_path(), "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
-    def _hold_reason(self) -> str | None:
-        if not self.hold_path.is_file():
+    def _current_tip(self) -> str | None:
+        """Return the checkout the running code comes from, or None without git."""
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        except (OSError, subprocess.SubprocessError):
             return None
+        if result.returncode != 0:
+            return None
+        tip = (result.stdout or "").strip()
+        return tip or None
+
+    def _load_holds(self) -> dict[str, dict[str, Any]]:
+        """Read the per-provider hold records; tolerate the legacy text file."""
+        if not self.hold_path.is_file():
+            return {}
         try:
             text = self.hold_path.read_text(encoding="utf-8").strip()
         except OSError:
-            return "hold"
-        return text[:300] or "hold"
+            return {"*": {"reason": "hold"}}
+        if not text:
+            return {"*": {"reason": "hold"}}
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("holds"), dict):
+            holds: dict[str, dict[str, Any]] = {}
+            for provider, entry in payload["holds"].items():
+                if isinstance(entry, dict):
+                    holds[str(provider)] = dict(entry)
+                elif entry is not None:
+                    holds[str(provider)] = {"reason": str(entry)}
+            return holds
+        # Legacy free-text hold, e.g. "colab_t4: 4 consecutive failures".
+        provider = text.split(":", 1)[0].strip()
+        if provider in DESIRED_PROVIDERS:
+            return {provider: {"reason": text[:300]}}
+        return {"*": {"reason": text[:300]}}
 
-    def _set_hold(self, reason: str) -> None:
+    def _save_holds(self, holds: Mapping[str, Mapping[str, Any]]) -> None:
+        if not holds:
+            try:
+                self.hold_path.unlink()
+            except OSError:
+                pass
+            return
+        payload = {
+            "schema": HOLD_SCHEMA,
+            "holds": {str(k): dict(v) for k, v in holds.items()},
+        }
         try:
             self.hold_path.parent.mkdir(parents=True, exist_ok=True)
-            self.hold_path.write_text(str(reason) + "\n", encoding="utf-8")
+            tmp = self.hold_path.with_name(
+                f".{self.hold_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            )
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, self.hold_path)
         except OSError:
             pass
+
+    def _hold_reason(self, provider: str | None = None) -> str | None:
+        holds = self._load_holds()
+        if not holds:
+            return None
+        if provider is not None:
+            entry = holds.get(provider) or holds.get("*")
+            if entry is None:
+                return None
+            return str(entry.get("reason") or "hold")[:300]
+        for entry in holds.values():
+            return str(entry.get("reason") or "hold")[:300]
+        return "hold"
+
+    def _set_hold(self, provider: str, reason: str, failures: int) -> None:
+        holds = self._load_holds()
+        holds[provider] = {
+            "reason": str(reason)[:300],
+            "failures": int(failures),
+            "tip": self._current_tip(),
+            "at": float(self.clock.now()),
+        }
+        self._save_holds(holds)
         self._record_outcome(
             "cluster", {"outcome": "cluster_held", "failure_reason": str(reason)}
         )
 
+    def _clear_hold(self, provider: str | None = None) -> None:
+        holds = self._load_holds()
+        if not holds:
+            return
+        if provider is None:
+            self._save_holds({})
+            return
+        holds.pop(provider, None)
+        if "*" in holds and len(holds) == 1:
+            holds = {}
+        self._save_holds(holds)
+
+    def _maybe_release_hold(self, now: float, result: TickResult) -> list[dict[str, Any]]:
+        """Release a provider hold once a different code tip has landed.
+
+        Bounded so a persistent failure cannot loop on free GPU quota: at most
+        ``HOLD_AUTO_RELEASE_MAX`` automatic releases per six hours, and only
+        when the checkout tip changed since the hold was written.
+        """
+        holds = self._load_holds()
+        if not holds:
+            return []
+        tip = self._current_tip()
+        if not tip:
+            return []
+        history = [
+            float(value)
+            for value in (self._training_state.get("hold_auto_releases") or [])
+            if isinstance(value, (int, float))
+        ]
+        history = [value for value in history if now - value < HOLD_AUTO_RELEASE_WINDOW_SEC]
+        released: list[dict[str, Any]] = []
+        for provider, entry in list(holds.items()):
+            hold_tip = entry.get("tip")
+            if not hold_tip or hold_tip == tip:
+                continue
+            if len(history) >= HOLD_AUTO_RELEASE_MAX:
+                continue
+            holds.pop(provider, None)
+            history.append(now)
+            by_provider = self._training_state.get("failures_by_provider")
+            if isinstance(by_provider, dict):
+                by_provider.pop(provider, None)
+            if int(self._training_state.get("consecutive_failures", 0)) != 0:
+                self._training_state["consecutive_failures"] = 0
+            if provider in DESIRED_PROVIDERS:
+                self.coordinator.relaunch.on_provider_success(provider, now=now)
+            record = {
+                "provider": provider,
+                "outcome": "hold_released",
+                "reason": "fix_landed",
+                "from_tip": str(hold_tip),
+                "to_tip": tip,
+                "at": now,
+            }
+            released.append(record)
+            self._record_outcome("cluster", record)
+        if released:
+            self._training_state["hold_auto_releases"] = history
+            self._save_training_state()
+            self._save_holds(holds)
+            for record in released:
+                result.merges.append({"hold_released": record})
+        return released
+
     def _register_failure(self, provider: str, reason: str) -> int:
+        by_provider = self._training_state.setdefault("failures_by_provider", {})
+        if not isinstance(by_provider, dict):
+            by_provider = {}
+            self._training_state["failures_by_provider"] = by_provider
+        provider_failures = int(by_provider.get(provider, 0)) + 1
+        by_provider[provider] = provider_failures
         failures = int(self._training_state.get("consecutive_failures", 0)) + 1
         self._training_state["consecutive_failures"] = failures
         self._save_training_state()
-        if failures >= 3:
+        if provider_failures >= HOLD_FAILURE_THRESHOLD:
             self._set_hold(
-                f"{provider}: {failures} consecutive failures ({reason})"
+                provider,
+                f"{provider}: {provider_failures} consecutive failures ({reason})",
+                provider_failures,
             )
         return failures
 
-    def _register_success(self) -> None:
+    def _register_success(self, provider: str | None = None) -> None:
+        if provider is not None:
+            by_provider = self._training_state.get("failures_by_provider")
+            if isinstance(by_provider, dict):
+                by_provider.pop(provider, None)
+            self._clear_hold(provider)
         if int(self._training_state.get("consecutive_failures", 0)) != 0:
             self._training_state["consecutive_failures"] = 0
+        if provider is not None:
             self._save_training_state()
 
     def _persist_logs(

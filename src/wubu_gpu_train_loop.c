@@ -260,6 +260,18 @@ static void gpu_train_report(const char *tag, const WuBuGpuTrainStats *st,
     fflush(stdout);
 }
 
+static void gpu_train_apply_conformal(WuBuGpuTrainer *tr, const WuBuModel *m,
+                                      const WuBuTrainConfig *tcfg)
+{
+    if (!tr || !m || !tcfg) return;
+    const double c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
+    const int geometric = (m->cfg.euclidean_mode == 0u);
+    (void)wubu_gpu_trainer_set_conformal(
+        tr, (geometric && tcfg->conformal_lr) ? 1 : 0, tcfg->conformal_lr_exp,
+        (geometric && tcfg->clip_boundary_invariant) ? 1 : 0,
+        tcfg->max_tangent_norm, c, tcfg->conformal_lr_floor);
+}
+
 int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_len,
                           const uint8_t *val_data, size_t val_len,
                           const WuBuTrainConfig *tcfg, WuBuTrainStats *out_stats)
@@ -316,6 +328,8 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     }
     m->cfg.ctx_len = schedule_ctx0;
 
+    gpu_train_apply_conformal(tr, m, tcfg);
+
     const double t0 = gpu_train_now_sec();
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
     uint64_t run_steps = 0, run_tokens = 0;
@@ -323,8 +337,10 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
+    if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
+        rc = -4;
 
-    for (int s = 0; s < steps; s++) {
+    for (int s = 0; s < steps && rc == 0; s++) {
         if (tcfg->max_seconds > 0.0 && (gpu_train_now_sec() - t0) >= tcfg->max_seconds) break;
         size_t T = T_max;
         if (n_ctx_stages > 0u) {
@@ -367,6 +383,13 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
                                (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
+                rc = -4;
+                break;
+            }
+        }
+        if (m->cfg.block_probe && m->cfg.block_probe_steps > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.block_probe_steps) == 0u) {
+            if (wubu_model_block_probe_hook(m, m->step) != 0) {
                 rc = -4;
                 break;
             }
@@ -452,6 +475,8 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         return create_rc ? create_rc : -1;
     }
 
+    gpu_train_apply_conformal(tr, m, tcfg);
+
     const double t0 = gpu_train_now_sec();
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
     uint64_t run_steps = 0, run_tokens = 0;
@@ -462,8 +487,10 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
+    if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
+        rc = -4;
 
-    for (int s = 0; s < steps; s++) {
+    for (int s = 0; s < steps && rc == 0; s++) {
         if (tcfg->max_seconds > 0.0 && (gpu_train_now_sec() - t0) >= tcfg->max_seconds) break;
         if (s > 0 && !eof_hit) {
             size_t pull = n_windows * T;
@@ -508,6 +535,13 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         if (wubu_geo_audit_due(m->cfg.geo_audit, m->cfg.geo_audit_every,
                                (uint64_t)(s + 1))) {
             if (wubu_model_geo_audit_hook(m, m->step) != 0) {
+                rc = -4;
+                break;
+            }
+        }
+        if (m->cfg.block_probe && m->cfg.block_probe_steps > 0u &&
+            (((uint64_t)(s + 1)) % (uint64_t)m->cfg.block_probe_steps) == 0u) {
+            if (wubu_model_block_probe_hook(m, m->step) != 0) {
                 rc = -4;
                 break;
             }

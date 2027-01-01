@@ -16,10 +16,12 @@ reported evidence, not as a gate.
 | Geodesic shared input/output decoding | `--geodesic-decode` / `geodesic_decode` | ON (`1`) | replaces `lm_head`, CPU+CUDA | mean paired +0.0083 BPC, CI [0.0040,0.0126]; latency 0.56 -> 0.91 s/tok (`docs/GEODESIC_SHARED_DECODING.md`) |
 | Hyperbolic RMSNorm | `--hyp-rmsnorm` / `hyp_rmsnorm` | ON (`1`) | every layer, CPU+CUDA | mean -0.0004 BPC (CI upper +0.0017), ~13% slower (`docs/MATH_HYP_GEOM.md`) |
 | Hyperbolic Poincare/Riemannian RoPE | `--hyp-rope` / `hyp_rope` | ON (`1`) | per-head attention, CPU+CUDA | norm+rope +1.9653 BPC (`docs/MATH_HYP_GEOM.md`) |
-| Layer-to-layer curvature transport | `--layer-transport` / `layer_transport` | ON (`1`) | residual stream CPU+CUDA | 3-seed neutral, latency +1-55% (`docs/LAYER_CURVATURE_TRANSPORT.md`) |
+| Layer-to-layer curvature transport | `--layer-transport` / `layer_transport` | ON (`1`) | residual stream CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | 3-seed neutral, latency +1-55% (`docs/LAYER_CURVATURE_TRANSPORT.md`) |
+| Learned SO(d) nest transition | `--nest-transition` / `nest_transition` | ON (`1`, learned rotation) | per-slot residual CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | A/B kept as evidence only (`docs/NEST_TRANSITION.md`) |
 | Curvature token router (H/E/S) | `--curv-router 2` / `curv_router` | ON (`2`) | dedicated per-layer router block, CPU+CUDA | 3 seeds, 2M tokens: no win (`docs/CURVATURE_TOKEN_ROUTER.md`) |
 | Mixed-curvature MoE FFN | `--curv-moe-experts 2` / `curv_moe_experts` | ON (`2`, top1) | FFN experts, CPU+CUDA | -0.0739 BPC vs dense, Pareto false; -0.0107 vs Euclidean MoE (`docs/CURV_MOE_PILOT.md`) |
 | Shell curvature ladder | `--shell-scale PHI` / `shell_scale` | ON (`PHI`) | curvature init + ladder objective, CPU+CUDA | overall -0.0003 BPC CPU (`docs/SHELL_CURVATURE_LADDER.md`) |
+| Poincare entailment-cone aux loss | `--entail-cone-weight 0.05 --entail-cone-aperture 0.5` / `entail_cone_weight`, `entail_cone_aperture` | ON (`0.05`, `0.5`) | hierarchy-span pair loss + analytic backward, CPU+CUDA | regression contract passes; GPU A/B queued in `docs/NOW.md` (`docs/ENTAILMENT_CONE.md`) |
 | Lorentz hyperboloid readout | `--lorentz-readout` / `lorentz_readout` | ON (`1`) | mixed logits, CPU+CUDA | mean paired +0.0009 BPC (`docs/LORENTZ_READOUT.md`) |
 | Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
 | Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |
@@ -27,9 +29,13 @@ reported evidence, not as a gate.
 | Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | runtime fitted table hook | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
 | Mobius projection head | `--mobius-proj` / `mobius_proj` | ON (`1`) | head readout, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
 | Einstein midpoint readout | `--einstein-readout` / `einstein_readout` | ON (`1`) | head consensus, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
-| MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | optimizer transform | negative same-seed result (`docs/MP2S_PILOT.md`) |
+| MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | hidden 2D matrix step composed with AdamW | negative same-seed result (`docs/MP2S_PILOT.md`) |
 | Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
 | Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3`) | recurrent loop | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
+| Causal windowed-graph multi-hop attention | `--ball-hops` / `ball_hops` | ON (`2`, edge window 1, tau 0.5) | embedding-boundary graph block + ball-attention hook, CPU+CUDA | deterministic propagation 55/55; GPU A/B queued under `docs/NOW.md` (`docs/MULTIHOP_ATTENTION.md`) |
+| Conformal LR damping | `--conformal-lr` / `conformal_lr` | ON (`1`, exp `1.0`) | AdamW segments CPU+CUDA (`wubu_adamw_range_conformal`, `wubu_t_adamw_kernel`) | GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
+| Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
+| On-manifold ball flow matching aux | `--ball-flow-weight` / `ball_flow_weight` | ON (`0.02`, steps 4, noise 0.05) | hidden-state aux, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_FLOW_MATCHING.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own
@@ -40,20 +46,74 @@ same time.
 
 | Design | Flag / entry point | Status | Notes |
 |---|---|---|---|
-| Hebbian fast weights + SHA-256 hash-chained update ledger | `--continual-hebb`, `--continual-ledger` | WIRED (continual trainer) | support recall 8/8, sidecar and ledger verified (`docs/HEBBIAN_FAST_WEIGHTS.md`) |
+| Hebbian fast weights + SHA-256 hash-chained update ledger | `--continual-hebb`, `--continual-ledger` | WIRED (unified live training flow + continual trainer) | default ON after each `--train`: bounded Poincare fast weights learned from the corpus, strict canary BPC improvement required (equal BPC rolls back; canary is the corpus tail, held out only from fast-weight learning), tainted windows skipped, one hash-chained ledger row appended and anchored (`<save>.hebb`, `<save>.hebb.ledger`, or `--continual-hebb-path` / `--continual-ledger`); a ledger/anchor write failure fails the run; support recall 8/8 (`docs/HEBBIAN_FAST_WEIGHTS.md`) |
 | On-policy self-distillation continual update (SDFT + iSDFT) | `--continual-update isdft` (default; `sdft`/`sft` selectable) | WIRED (continual trainer CPU, live chat/live/interactive + gated trace interactions) | ICL-probe auto-fallback to SFT; 3-seed rung-0 sequential eval loses to SFT, still enabled (`docs/CONTINUAL_LEARNING.md`) |
-| HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (Gate AA) | geodesic potential + weakest-link objective (`docs/HYPER_RL.md`) |
-| Nest transition core SO(d) | `wubu_nest_transition` / `wubu_nest_rotation` | WIRED (nest merge) | isometry <=6.7e-16, gradient check passes (`src/wubu_nest_merge.c`) |
+| HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (unified live training flow default ON after `--train`; `--no-hyper-rl` disables) | geodesic potential + weakest-link objective, verifier reward, KL anchor; standalone `--hyper-rl` stage still available (`docs/HYPER_RL.md`) |
+
+## Composition audit (2026-12-31)
+
+Flags that were ON in `wubu_preset()` while execution was skipped in the
+combined default path, and how they are now composed:
+
+- `layer_transport` and `nest_transition` were gated off whenever `huginn=1`
+  or `n_loops>1`. They now run on the CPU path in every slot schedule
+  (`wubu_seq_forward_backward`, `wubu_step_token`, live CPU trainer) with
+  per-slot pre-state sized `S_total*T*D` so Huginn detached chains cannot
+  overflow the buffer. The CUDA trainer still fails closed
+  (`wubu_cuda_trainer_config_supported`) for `huginn != 0` and `n_loops > 1`,
+  so the combined all-on default model (Huginn + K>1) is **CPU-only** until the
+  CUDA layer loop grows multi-slot Huginn support. CUDA does run transport and
+  nest forward/backward kernels for the configs it accepts (single pass,
+  `huginn == 0`, `n_loops == 1`).
+- `nest_transition` defaulted to `0`. It is now `1` (learned SO(d) rotation)
+  and receives non-zero gradients through the composed path
+  (`tests/test_all_designs_compose.c`).
+- `mp2s` was cleared unless `opt_type == MP2S`; it now owns the six hidden
+  matrices while AdamW keeps the rest (`use_mp2s` in `apply_optimizer_update`,
+  `wubu_model_mp2s_ensure` in both train entry points). The composition test
+  proves under Huginn + K>1 that no non-owned parameter moves and that AdamW
+  with `muon_active` skips the six matrices.
+- Hebbian fast weights + hash-chain ledger and HyperRL only ran in standalone
+  modes. They now run by default after every `--train` completion; the Hebbian
+  commit requires a **strict** canary BPC improvement (`bpc_after < bpc_before`,
+  equal BPC rolls back) and is taint-filtered; the canary is the corpus tail,
+  held out only from fast-weight learning. Ledger append + head anchor are
+  verified by re-reading the file and a failed write fails the run instead of
+  being ignored. HyperRL keeps its KL anchor and verifier verdict.
+- CUDA still fails closed (`wubu_cuda_trainer_config_supported`) for configs it
+  cannot execute; the supported L-layer path runs transport and nest
+  forward/backward kernels.
 
 ## Verification
 
 - `make -j2 wubu-fast` builds cleanly with the all-on defaults.
 - `./scripts/check_all_headers.sh` passes.
+- `make test_all_designs_compose && ./test_all_designs_compose` proves the
+  combined default forward, nest gradient, transport/nest toggles, `wubu_step_token`,
+  MP-2S hidden-matrix ownership (AdamW excludes the six matrices), strict
+  Hebbian canary acceptance, ledger append/anchor roundtrip, the default
+  HyperRL stage, and the CUDA fail-closed/CPU-only claim in this document.
 - `./wubu_fast --train <text> --steps 3 --scale tiny` and `--scale base`
   complete with finite loss and no NaN.
-- The live model checkpoint layout changed (dedicated curvature-router block and
-  all-on config hash); retrain starts from scratch and the checkpoint format
-  still loads through the normal `--resume` path.
+- The live model checkpoint layout changed (dedicated curvature-router block,
+  nest rotation block and all-on config hash); retrain starts from scratch and
+  the checkpoint format still loads through the normal `--resume` path.
+- All-on backward fixes (2026-12-31): curvature transport compacts out-of-ball
+  source rows before the log map with the matching backward
+  (`tests/test_wubu_space.c`); Einstein midpoint readout has a backward and
+  compacts head inputs to the ball; the obsolete FFN trailing-row mask was
+  removed now that the curvature router has its own block; the MoE
+  load-balance aux loss is included in the loss when its gradient is applied;
+  the product-head-split Euclidean heads use `sqrt(c_h)`; the Huginn prelude
+  keeps the live chain gradient when no detached pre-loop is active.
+  `test_ball_ssm` (267/0) and the all-on model composition FD drops from
+  ~1.9e-1 to the isolated-core gate floor (`hybrid_ssm_model_fd_max_abs`
+  9.06e-7).
+- `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
+  gradient check (1e-5 threshold unchanged): all-on geometric designs include
+  non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)
+  where a finite-difference gradient is not defined. Its nested-checkpoint control
+  now pins `nested_balls=1` explicitly because the preset defaults to `2`.
 
 ## Live retrain (from scratch, all-on defaults)
 

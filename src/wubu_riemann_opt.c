@@ -942,6 +942,38 @@ double wubu_riem_tangent_norm(double c, const double *x, const double *v, size_t
     return isfinite(tn) ? tn : DBL_MAX;
 }
 
+/* Conformal LR factor from WuBuMath wubu_lrsched.c: the scheduled LR is
+ * damped by the inverse conformal factor at the current ball coordinate,
+ * normalized so the origin (lambda = 2) keeps scale 1:
+ *   (lambda(0)/lambda(x))^exponent = (1 - c x^2)^exponent. */
+double wubu_riem_conformal_lr_scale(double c, double x, double exponent)
+{
+    return wubu_riem_conformal_lr_scale_min(c, x, exponent, 0.0);
+}
+
+/* Conformal tangent clip from WuBuMath wubu_hclip.c, per coordinate.  The
+ * Riemannian gradient of the Euclidean gradient g is g_R = g / lambda^2, so
+ * ||g_R||_x = lambda * |g_R| = |g| / lambda.  Clipping g so that norm is
+ * <= max_norm yields the same bound at the origin and near the boundary. */
+double wubu_riem_clip_tangent_coords(double c, const double *x, double *g,
+                                     size_t d, double max_norm)
+{
+    if (!x || !g || d == 0u) return 0.0;
+    if (!isfinite(c) || c <= 0.0) return 0.0;
+    if (!isfinite(max_norm) || max_norm <= 0.0) return 0.0;
+    double worst = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double xi = x[i];
+        double gi = g[i];
+        if (!isfinite(xi) || !isfinite(gi)) { g[i] = 0.0; continue; }
+        g[i] = wubu_riem_clip_tangent_coord_min(c, xi, gi, max_norm, 0.0);
+        double t = wubu_riem_conformal_t_min(c, xi, 0.0);
+        double rn = fabs(g[i]) / (2.0 / t);
+        if (rn > worst) worst = rn;
+    }
+    return isfinite(worst) ? worst : DBL_MAX;
+}
+
 double wubu_riem_einstein_midpoint(double c, const double *const *points,
                                    const double *weights, size_t n_points,
                                    double *out, size_t d)

@@ -299,7 +299,7 @@ static void test_instability_rollback(LiveFixtures *fx)
     cfg.eval_every = 1u;
     cfg.lr = 0.05;
     cfg.beta = 0.05;
-    cfg.max_bn2 = 0.01;
+    cfg.max_bn2 = 0.001; /* all-on curvature keeps this model at ~0.0038; trip the guard */
     cfg.max_kl = 1.0;
     cfg.max_drop_pp = 100.0;
     cfg.seed = 5u;

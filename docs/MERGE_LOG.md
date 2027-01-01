@@ -246,3 +246,29 @@
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l232-audit-F1-1798704269, swarm-l246-port-9f97be8c, swarm-l252-all-designs-runtime-compose.
 
 - 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
+
+- 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.
+
+- 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
+
+- 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
+
+- 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
+
+- 2026-12-31: folded into main: swarm-l260-math-entailment-cone-aux-loss, swarm-l241-port-46230d0c, swarm-l271-math-ball-flow-matching-aux-fix.
+
+- 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
+
+- 2026-12-31: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269.
+
+- 2027-01-01: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l268-recover-held-kaggle-colab-cluster, swarm-l264-math-block-onball-invariant-probe-fix, swarm-l267-math-conformal-lr-boundary-clip-fix, swarm-l232-audit-F1-1798704269, swarm-l276-hermes-8258803420-fix, carry/503bca4ffa.
+
+- 2027-01-01: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l268-recover-held-kaggle-colab-cluster, swarm-l264-math-block-onball-invariant-probe-fix, swarm-l267-math-conformal-lr-boundary-clip-fix, carry/503bca4ffa, swarm-l275-gap-round-2, swarm-l269-math-ball-euclidparam-projection-fix, swarm-l271-math-ball-flow-matching-aux-fix, swarm-l232-audit-F1-1798704269, swarm-l274-port-bca0939b, swarm-l276-hermes-8258803420-fix, carry/4d7e22c653.
+
+- 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
+
+- 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.

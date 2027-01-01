@@ -5102,6 +5102,70 @@ gate_FJ() {
   fi
 }
 
+gate_FK() {
+  gate_begin FK local
+  local log="${GATE_TMP}/fk.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_all_designs_compose >"$log" 2>&1 \
+     && ./test_all_designs_compose >>"$log" 2>&1 \
+     && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log" \
+     && python3 - >>"$log" 2>&1 <<'PYDOC'
+import pathlib, sys
+doc = pathlib.Path("docs/ALL_DESIGNS_ON.md").read_text()
+bad = ["including CUDA, with Huginn", "CUDA layer loop"]
+if any(b in doc for b in bad):
+    print("doc overclaims CUDA composition with Huginn / looped schedule")
+    sys.exit(1)
+if "CPU-only" not in doc:
+    print("doc must state the combined all-on default is CPU-only on CUDA")
+    sys.exit(1)
+PYDOC
+  then
+    gate_pass "Gate FK: layer transport, nest transition, Huginn, MP-2S ownership (AdamW exclusion), strict Hebbian canary, ledger roundtrip, default HyperRL, CPU-only CUDA doc claim and step_token compose in the default path" FK
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FK "Gate FK: all-designs composition regression failed" E_ALL_DESIGNS
+  fi
+}
+
+gate_EE() {
+  gate_begin EE local
+  local log="${GATE_TMP}/fj.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_multihop >"$log" 2>&1 && ./test_ball_multihop >>"$log" 2>&1; then
+    gate_pass "Gate EE: multi-hop causal propagation, self-dominance, on-ball closure and gradient checks passed" EE
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EE "Gate EE: multi-hop graph attention regression failed" E_MULTIHOP
+  fi
+}
+
+gate_FL() {
+  gate_begin FL local
+  local log="${GATE_TMP}/fl.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_entail_cone >"$log" 2>&1 \
+     && taskset -c 0 ./test_entail_cone >>"$log" 2>&1 \
+     && grep -q "^RESULT pass=.* fail=0" "$log"; then
+    gate_pass "Gate FL: Poincare entailment-cone aperture contract, inward/off-axis pair loss, finite-difference gradient and live auxiliary wiring passed" FL
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FL "Gate FL: entailment-cone regression failed" E_ENTAIL_CONE
+  fi
+}
+
+gate_EF() {
+  gate_begin EF local
+  local log="${GATE_TMP}/fk.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_flow_matching >"$log" 2>&1 && ./test_ball_flow_matching >>"$log" 2>&1; then
+    gate_pass "Gate EF: on-manifold ball flow matching tangent target, Heun on-ball rollout, tangent noise and loss reduction" EF
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EF "Gate EF: ball flow matching regression failed" E_BALL_FLOW_MATCHING
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 # The four gates below execute C test binaries that share a single serialized
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
@@ -5837,8 +5901,26 @@ for path in glob.glob("include/*.h") + glob.glob("src/*.h"):
     text = open(path).read()
     inline.update(re.findall(
         r"\b(?:static\s+inline|WUBU_KMATH_QUAL)[^;{]*?\b(wubu_[A-Za-z0-9_]+)\s*\(", text))
-missing = sorted(calls - defs - inline)
-assert not missing, "unresolved wubu_* symbols in wubu_gpu_kernels.cu: %s" % missing
+# Every wubu_* symbol the device trainer calls must be defined in the device
+# TU, an inline header, or one of the host objects linked into libwubu_gpu.a
+# (laptop-build regression: hierarchy spans were missing from the host object
+# list after entail-cone 60c08d6).
+script = open("scripts/build_wubu_gpu.sh").read()
+m = re.search(r"for hs in ([^;]+); do", script)
+assert m, "build_wubu_gpu.sh host object list not found"
+host_srcs = m.group(1).split()
+host_defs = set()
+for path in host_srcs:
+    text = open(path).read()
+    host_defs.update(re.findall(
+        r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{", text))
+backend_defs = set(re.findall(
+    r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{",
+    open("src/wubu_gpu_backend.c").read()))
+linked_missing = sorted(calls - defs - inline - host_defs - backend_defs)
+assert not linked_missing, (
+    "wubu_gpu_kernels.cu calls wubu_* symbols not linked into libwubu_gpu.a: %s"
+    % linked_missing)
 PYSCANDB
   then
     ok=0
@@ -5893,30 +5975,45 @@ gate_FI() {
   fi
 }
 
-gate_FK() {
-  gate_begin FK local
-  local log="${GATE_TMP}/fk.log"
+gate_FM() {
+  gate_begin FM local
+  local log="${GATE_TMP}/fm.log"
   reset_test_scratch
   if make -j"$NPROC" test_sdft >"$log" 2>&1 && ./test_sdft >>"$log" 2>&1; then
-    gate_pass "Gate FK: on-policy self-distillation reverse-KL descent, iSDFT information budget, ICL probe and SDFT/iSDFT gated fallback passed" FK
+    gate_pass "Gate FM: on-policy self-distillation reverse-KL descent, iSDFT information budget, ICL probe and SDFT/iSDFT gated fallback passed" FM
   else
     tail -n 40 "$log" >&2 || true
-    gate_fail FK "Gate FK: SDFT/iSDFT self-distillation regression failed" E_SDFT
+    gate_fail FM "Gate FM: SDFT/iSDFT self-distillation regression failed" E_SDFT
+  fi
+}
+
+gate_EG() {
+  gate_begin EG local
+  local log="${GATE_TMP}/eg.log"
+  if ! ensure_fast_build; then
+    gate_fail EG "Gate EG: wubu_fast build failed" E_BUILD
+    return
+  fi
+  if WUBU_FAST_BIN="$FAST_BIN" python3 tests/test_ckpt_grow_migrate.py >"$log" 2>&1; then
+    gate_pass "Gate EG: grown/shrunken checkpoint round-trip, optimizer state and all-designs resume migration passed" EG
+  else
+    tail -n 60 "$log" >&2 || true
+    gate_fail EG "Gate EG: checkpoint growth / all-designs migration regression failed" E_CKPT_GROW
   fi
 }
 
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
+  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [FM]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL FM EF EG)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL FM EF EG)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

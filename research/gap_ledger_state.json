@@ -110,7 +110,7 @@
     "status": "measured"
   },
   "math.unwired_or_missing_constructs": {
-    "current": 677,
+    "current": 672,
     "distance": 1.0,
     "status": "fail"
   },

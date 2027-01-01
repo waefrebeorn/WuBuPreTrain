@@ -129,17 +129,55 @@ elif [ "$MODE" = "hip" ]; then
 fi
 
 rm -f libwubu_gpu.a
-# Host helpers the device trainer calls (config defaults shared with the CPU model).
+# Host helpers the device trainer calls are derived from the undefined wubu_*
+# symbols of the nvcc-compiled device object, so a new helper can never be
+# forgotten (compile-only checks missed the entail-cone link failure). Each
+# helper is located in its defining src/*.c; a helper that still lives in
+# wubu_model.c must be moved into its own translation unit.
 HOST_OBJS=()
-for hs in src/wubu_ball_ssm.c; do
-  ho="$OBJ_DIR/$(basename "${hs%.c}").o"
-  cc -std=c11 -O2 -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -c "$hs" -o "$ho"
-  HOST_OBJS+=("$ho")
-done
 if [ -n "$DEVICE_OBJ" ]; then
+  DEVICE_UNDEF="$(nm --undefined-only "$DEVICE_OBJ" | awk '{print $2}' | grep -E '^wubu_' | sort -u || true)"
+  while IFS= read -r sym; do
+    [ -n "$sym" ] || continue
+    defs="$(grep -lE "^[A-Za-z_][A-Za-z0-9_ \*]*[ \*]${sym}[[:space:]]*\(" src/*.c 2>/dev/null | sort -u || true)"
+    if [ -z "$defs" ]; then
+      echo "[wubu-gpu] unresolved host helper: $sym is called by src/wubu_gpu_kernels.cu but no src/*.c defines it" >&2
+      exit 3
+    fi
+    if printf '%s\n' "$defs" | grep -qx 'src/wubu_model.c'; then
+      echo "[wubu-gpu] host helper $sym is defined in src/wubu_model.c; move it into its own src/<name>.c TU so it can be linked into libwubu_gpu.a" >&2
+      exit 3
+    fi
+    while IFS= read -r hs; do
+      [ -n "$hs" ] || continue
+      ho="$OBJ_DIR/$(basename "${hs%.c}").o"
+      if [ ! -f "$ho" ]; then
+        "$CC_BIN" -std=c11 -O2 -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -c "$hs" -o "$ho"
+      fi
+      HOST_OBJS+=("$ho")
+    done <<EOF
+$defs
+EOF
+  done <<EOF
+$DEVICE_UNDEF
+EOF
   ar rcs libwubu_gpu.a "$OBJ_DIR/wubu_gpu_backend.o" "$DEVICE_OBJ" "${HOST_OBJS[@]}"
 else
   ar rcs libwubu_gpu.a "$OBJ_DIR/wubu_gpu_backend.o"
+fi
+
+# Link-check: every wubu_* symbol the device object leaves undefined must be
+# T-defined in libwubu_gpu.a (symbols nvcc/cuda provide never start with wubu_).
+if [ -n "$DEVICE_OBJ" ]; then
+  UNDEF_SYMS="$(nm --undefined-only "$DEVICE_OBJ" | awk '{print $2}' | grep -E '^wubu_' | sort -u || true)"
+  DEFINED_SYMS="$(nm --defined-only libwubu_gpu.a | awk '$2=="T"{print $3}' | sort -u)"
+  MISSING_SYMS="$(comm -23 <(printf '%s\n' "$UNDEF_SYMS") <(printf '%s\n' "$DEFINED_SYMS") | grep -v '^$' || true)"
+  NCHECK="$(printf '%s\n' "$UNDEF_SYMS" | grep -c '^wubu_' || true)"
+  if [ -n "$MISSING_SYMS" ]; then
+    echo "[wubu-gpu] LINK-CHECK FAILED: libwubu_gpu.a is missing $(printf '%s\n' "$MISSING_SYMS" | wc -l) host symbols: $(printf '%s ' $MISSING_SYMS)" >&2
+    exit 3
+  fi
+  echo "[wubu-gpu] link-check OK: wubu_ host symbols checked=$NCHECK unresolved=0"
 fi
 
 case "$MODE" in
