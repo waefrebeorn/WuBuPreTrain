@@ -120,6 +120,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] scale-ladder: rung configs config/scale_ladder rung0-5 created uncommitted per ack; waiting bytepatch build fix before live all-on resume; parity gate 99cases green
 - 2027-01-01: GPU link gate (G5). `scripts/build_wubu_gpu.sh` now derives the host-helper TUs for `libwubu_gpu.a` from the undefined `wubu_*` symbols of the nvcc-compiled `wubu_gpu_kernels.o` (fails loudly if a helper lives in `wubu_model.c` or has no defining `src/*.c`) and link-checks that every undefined `wubu_*` symbol is T-defined in the archive. `scripts/wubu_gpu_link_check.sh` re-checks the archive (checked=2 unresolved=0) and self-tests the rejection path (2 of 2 unresolved on a helper-free archive). `trunk.py build()` runs `build_wubu_gpu.sh --mode cuda` with the venv nvcc on PATH plus the link-check whenever `.cu`/`wubu_gpu*` or a symbol the `.cu` calls changes, and refuses the merge on failure.
 
+## needs-gpu
+
+- swarm-l334-math-geodesic-shared-decoding-fix (commit 6d5d33a): matched-token NVIDIA CUDA A/B of `--geodesic-decode` vs the tied-Euclidean `--tie-embeddings` control (same seed/init/corpus; seeds 42,43,44; 1024 steps x 16 batch x 128 ctx = 2,097,152 tokens/seed), per-domain BPC on data/wubu_val.txt + data/val_fineweb_edu.txt and the scripts/wubu_efficiency_pareto.py ledger. Run: `python3 scripts/wubu_geodesic_decode_ab.py --bin ./wubu_fast --seeds 42,43,44 --scale base --steps 1024 --batch 16 --workers 4 --gpu-backend cuda --gpu-device 0 --out-dir /tmp/wubu_geodesic_ab_gpu`. Win: mean paired BPC delta <= -0.015, 95% CI upper < 0, worst domain <= +0.010, max_bn2 < 0.95, matched-param Pareto win.
+
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
