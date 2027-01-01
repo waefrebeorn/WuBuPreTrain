@@ -158,6 +158,7 @@ typedef struct WuBuConfig {
     float    lorentz_curv;          /* Lorentz hyperboloid curvature c > 0 (default 1.0) */
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
+    float    product_euc_curv;      /* curvature of product_head_split Euclidean heads (config/CLI, default 1e-9) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
     uint32_t euclidparam_embed;     /* 1 = map tok_emb rows z->ball at read time (EuclidParam) */
     uint32_t euclidparam_readout;   /* 1 = map lm_w rows z->ball at read time (EuclidParam) */
