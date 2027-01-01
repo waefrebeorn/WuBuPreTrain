@@ -150,6 +150,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
 - swarm_l255_hermes_8258803420: GOAL G4 | OUTCOME win | METRIC hybrid_ssm_model_fd_max_abs 1.876548e-01 -> 9.055726e-07 (worker-reported)
 - swarm_l270_math_multihop_ball_message_passing_fix: GOAL G1 | OUTCOME win | METRIC hop_backward_regression_failures 3 -> 0 (worker-reported)
+- swarm_l275_gap_round_2: GOAL G7 | OUTCOME neutral | METRIC uncovered_g7_gaps_with_research_card 5 -> 0 top-5 uncovered (10 new cards in research/math_cards_gaps_2.json; round-1 cards 0/10 measured, 0 wins, 0 losses) (worker-reported)
 
 ## needs-gpu
 

@@ -202,30 +202,31 @@ class GapLedgerTest(unittest.TestCase):
             self.assertEqual(gaps["weakness.niah_live_significance"]["current"], 0.2617)
             self.assertEqual(gaps["weakness.niah_live_significance"]["status"], "fail")
 
-    def test_round1_cards_cover_gaps_and_state_training_or_data(self):
-        cards = json.loads(
-            (ROOT / "research" / "math_cards_gaps_1.json").read_text(encoding="utf-8"))
-        self.assertGreaterEqual(len(cards), 5)
-        self.assertLessEqual(len(cards), 10)
-        ids = set()
-        for card in cards:
-            for key in ("id", "goal", "gap", "title", "task", "win_threshold", "sources"):
-                self.assertIn(key, card, "card missing %s: %s" % (key, card.get("id")))
-            self.assertTrue(card["sources"])
-            text = (card["win_threshold"] or "") + (card["task"] or "")
-            self.assertIn("3 seeds", text)
-            self.assertIn("BPC", text)
-            self.assertNotIn(card["id"], ids)
-            ids.add(card["id"])
+    def test_gap_cards_cover_gaps_and_state_training_or_data(self):
+        card_paths = sorted((ROOT / "research").glob("math_cards_gaps_*.json"))
+        self.assertGreaterEqual(len(card_paths), 2)
         payload, _ = self.mod.build(
             ROOT, ROOT / "obj" / "gate" / "usable_scorecard.json",
             ROOT / "obj" / "gate" / "domain_bpc.json", {})
         ledger_ids = {gap["id"] for gap in payload["gaps"]}
         covered = self.mod.covered_gap_ids(ROOT)
         self.assertTrue(set(covered) <= ledger_ids)
-        for card in cards:
-            self.assertIn(card["gap"], ledger_ids,
-                          "card gap %s is not a real ledger gap" % card["gap"])
+        for path in card_paths:
+            cards = json.loads(path.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(cards), 5, path.name)
+            self.assertLessEqual(len(cards), 10, path.name)
+            ids = set()
+            for card in cards:
+                for key in ("id", "goal", "gap", "title", "task", "win_threshold", "sources"):
+                    self.assertIn(key, card, "card missing %s: %s" % (key, card.get("id")))
+                self.assertTrue(card["sources"])
+                text = (card["win_threshold"] or "") + (card["task"] or "")
+                self.assertIn("3 seeds", text)
+                self.assertIn("BPC", text)
+                self.assertNotIn(card["id"], ids)
+                ids.add(card["id"])
+                self.assertIn(card["gap"], ledger_ids,
+                              "card gap %s is not a real ledger gap" % card["gap"])
 
     def test_committed_ledger_artifacts_are_fresh(self):
         state_path = ROOT / "research" / "gap_ledger_state.json"
