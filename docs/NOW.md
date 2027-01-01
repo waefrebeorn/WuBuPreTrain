@@ -148,6 +148,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_MEMORY_INDEX.md, docs/NOW.md)
 - Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
 
+## needs-gpu
+
+Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
+
+- nest-descriptor-spread A/B (G1): implementation commit 8e70b80 (docs follow), control `--nest-descriptor-control` vs `--nest-descriptor`, seeds 42/43/44, 2,000,000 tokens/seed, per-domain val BPC + `wubu_efficiency_pareto.py` ledger. Exact command: `python3 scripts/wubu_nest_desc_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --domain wubu=data/wubu_val.txt --domain fineweb=val_fineweb_edu.txt --seeds 42,43,44 --tokens 2000000 --batch 16 --gpu-backend cuda --out checkpoints/nest_desc_ab/results.json --pareto` (then `python3 scripts/wubu_efficiency_pareto.py compare checkpoints/nest_desc_ab/control.s42.pareto.json checkpoints/nest_desc_ab/descriptor.s42.pareto.json --baseline 0`, same for s43/s44). Result: unmeasured (queued).
+
 ## Recent results
 - swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
 - swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)

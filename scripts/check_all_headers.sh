@@ -111,6 +111,7 @@ MANIFEST = {
         "wubu_nemo_gym.h",
         "wubu_nemo_opt.h",
         "wubu_nemo_speech.h",
+        "wubu_nest_desc.h",
         "wubu_nest_merge.h",
         "wubu_nest_rot.h",
         "wubu_omni.h",
@@ -219,6 +220,7 @@ MANIFEST = {
         "EH",
         "EF",
         "EG",
+        "EH",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},

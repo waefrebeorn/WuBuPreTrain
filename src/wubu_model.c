@@ -18,6 +18,7 @@
 #include "wubu_kvfs.h"
 #include "wubu_loxorel.h"
 #include "wubu_nest_rot.h"
+#include "wubu_nest_desc.h"
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
@@ -3210,6 +3211,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.shell_schedule_warmup = 0u;
     c.shell_schedule_decay = 0.0f;
     c.nest_transition = 1u;
+    c.nest_descriptor = 1u;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -3503,6 +3505,12 @@ static void compute_layout(WuBuModel *m)
         lo += wubu_nest_rot_param_count((int)D);
     } else {
         m->lo_nest_rot = SIZE_MAX;
+    }
+    if (m->cfg.nest_descriptor != 0u) {
+        m->lo_nest_desc = lo;
+        lo += wubu_nest_desc_param_count((int)D);
+    } else {
+        m->lo_nest_desc = SIZE_MAX;
     }
     m->layer_stride = lo;
 
@@ -3866,6 +3874,8 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
         if (m->lo_nest_rot != SIZE_MAX)
             wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
+        if (m->lo_nest_desc != SIZE_MAX)
+            wubu_nest_desc_init((int)D, lp + m->lo_nest_desc);
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
@@ -6876,6 +6886,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const bool transport_on = (m->cfg.layer_transport != 0u && !euc);
     const bool nest_on = (m->cfg.nest_transition != 0u && !euc &&
                           m->lo_nest_rot != SIZE_MAX);
+    const bool desc_on = (m->cfg.nest_descriptor != 0u && m->lo_nest_desc != SIZE_MAX && !euc);
+    const bool desc_ctl = (m->cfg.nest_descriptor == 2u);
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -7167,6 +7179,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (m->cfg.loxorel != 0u) act_floats += S_alloc * TDb + TDb;
     if (transport_on) act_floats += S_total * TDb;  /* pre-transport residual states (per slot) */
     if (nest_on) act_floats += S_total * TDb;       /* pre-rotation residual states (per slot) */
+    if (desc_on) act_floats += 2u * S_total * D + S_total;  /* descriptor rot/in states + per-slot sigma */
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -7229,6 +7242,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (transport_on) { tr_pre = buf + pos; pos += S_total * TDb; }
     float *nest_pre = NULL;
     if (nest_on) { nest_pre = buf + pos; pos += S_total * TDb; }
+    float *desc_ld_rot = NULL, *desc_ld_in = NULL, *desc_sigma = NULL;
+    if (desc_on) {
+        desc_ld_rot = buf + pos; pos += S_total * D;
+        desc_ld_in  = buf + pos; pos += S_total * D;
+        desc_sigma  = buf + pos; pos += S_total;
+    }
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -7383,6 +7402,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const size_t sscr = slot_scratch[s];
         (void)is_prelude;
         const double loop_scale = is_core ? wubu_loop_curv_scale(&m->cfg, slot_cycle[s]) : 1.0;
+        const double sigma_prev = (desc_on && s > 0u) ? (double)desc_sigma[s - 1u] : 1.0;
         const size_t l = (size_t)phys_layer[s];
         const size_t p = wubu_phys_layer(&m->cfg, l);
         const bool layer_ssm = wubu_layer_is_ssm(&m->cfg, l);
@@ -7627,9 +7647,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 wubu_fast_tanh_f32_simd(ht, ht, D);
             } else {
                 const double inv_dh = 1.0 / (double)DH;
-                const double tangent_beta = (m->cfg.adaptive_tangent_beta != 0u)
+                double tangent_beta = (m->cfg.adaptive_tangent_beta != 0u)
                     ? (0.05 + 1.95 * sigmoid_d((double)lp[m->lo_tangent_beta_raw]))
                     : (double)m->cfg.tangent_beta;
+                if (desc_on) tangent_beta *= sigma_prev;
                 const double ball_limit = wubu_ball_norm_limit(&m->cfg);
                 for (size_t h = 0; h < H; h++) {
                     const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
@@ -8138,6 +8159,32 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 (void)wubu_nest_rot_forward((int)D, nrot,
                                             nest_pre + (s + 1u) * TDb + t * D,
                                             x_next + t * D, nident);
+            }
+        }
+        if (desc_on && s + 1u < S_total) {
+            const float *dpar = lp + m->lo_nest_desc;
+            float ld_rot[D], ld_in[D], ctx[D];
+            if (!desc_ctl) {
+                if (nest_on) {
+                    (void)wubu_nest_rot_forward((int)D, lp + m->lo_nest_rot, dpar, ld_rot,
+                                                (m->cfg.nest_transition == 2u) ? 1 : 0);
+                } else {
+                    memcpy(ld_rot, dpar, D * sizeof(float));
+                }
+                float sigma_v = 1.0f;
+                (void)wubu_nest_desc_forward((int)D, dpar, ld_rot, ld_in, ctx, &sigma_v);
+                desc_sigma[s] = sigma_v;
+            } else {
+                memset(ld_rot, 0, D * sizeof(float));
+                memset(ld_in, 0, D * sizeof(float));
+                memset(ctx, 0, D * sizeof(float));
+                desc_sigma[s] = 1.0f;
+            }
+            memcpy(desc_ld_rot + s * D, ld_rot, D * sizeof(float));
+            memcpy(desc_ld_in + s * D, ld_in, D * sizeof(float));
+            for (size_t t = 0u; t < TB; t++) {
+                float *row = x_next + t * D;
+                for (size_t j = 0u; j < D; j++) row[j] += ctx[j];
             }
         }
     }
@@ -9077,6 +9124,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const size_t sscr = slot_scratch[s];
         (void)is_prelude; (void)is_coda; (void)is_loop_end;
         const double loop_scale = is_core ? wubu_loop_curv_scale(&m->cfg, slot_cycle[s]) : 1.0;
+        const double sigma_prev = (desc_on && s > 0u) ? (double)desc_sigma[s - 1u] : 1.0;
         const size_t l = (size_t)phys_layer[s];
         const size_t p = wubu_phys_layer(&m->cfg, l);
         const float *lp = m->params + m->off_layers + p * m->layer_stride;
@@ -9640,6 +9688,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
 
+        const double tangent_beta_base_slot = (m->cfg.adaptive_tangent_beta != 0u)
+            ? (0.05 + 1.95 * sigmoid_d((double)lp[m->lo_tangent_beta_raw]))
+            : (double)m->cfg.tangent_beta;
+
         double dh_next[D];
         memset(dh_next, 0, D * sizeof(double));
 
@@ -9671,9 +9723,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
             } else {
                 const double inv_dh = 1.0 / (double)DH;
-                const double tangent_beta = (m->cfg.adaptive_tangent_beta != 0u)
-                    ? (0.05 + 1.95 * sigmoid_d((double)lp[m->lo_tangent_beta_raw]))
-                    : (double)m->cfg.tangent_beta;
+                const double tangent_beta = tangent_beta_base_slot * (desc_on ? sigma_prev : 1.0);
                 for (size_t h = 0; h < H; h++) {
                     const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
                     const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
@@ -9940,7 +9990,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (m->cfg.adaptive_tangent_beta != 0u) {
                 double sb = sigmoid_d((double)lp[m->lo_tangent_beta_raw]);
-                glp[m->lo_tangent_beta_raw] += d_tbeta * 1.95 * sb * (1.0 - sb);
+                glp[m->lo_tangent_beta_raw] += d_tbeta * 1.95 * sb * (1.0 - sb)
+                                                * (desc_on ? sigma_prev : 1.0);
+            }
+            if (desc_on && s > 0u) {
+                const size_t p_src = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+                const size_t src_base = m->off_layers + p_src * m->layer_stride;
+                const double sr = (double)m->params[src_base + m->lo_nest_desc + D];
+                grad_accum[src_base + m->lo_nest_desc + D] +=
+                    d_tbeta * tangent_beta_base_slot / (1.0 + exp(-sr));
             }
         }
 
@@ -10148,6 +10206,54 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             for (uint32_t k = 0; k < K; k++)
                 grad_accum[m->off_loop_res_w + k] += loop_p[k] * (gk[k] - gsum);
+        }
+        /* Mirror of the level descriptor / spread transition for boundary
+         * (s-1) -> s: d_ctx = sum_t dx, then the bounded map and the SO(d)
+         * rotation of the descriptor accumulate into the source level. */
+        if (desc_on && s > 0u && !desc_ctl) {
+            const size_t p_src = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+            const size_t src_base = m->off_layers + p_src * m->layer_stride;
+            const float *dpar = m->params + src_base + m->lo_nest_desc;
+            double *gd = grad_accum + src_base + m->lo_nest_desc;
+            const size_t npd = wubu_nest_desc_param_count((int)D);
+            float dctx_stack[512], dldr_stack[512];
+            float gb_stack[2048];
+            float *dctx = (D <= 512u) ? dctx_stack : (float *)calloc(D, sizeof(float));
+            float *dldr = (D <= 512u) ? dldr_stack : (float *)calloc(D, sizeof(float));
+            float *gb = (npd <= 2048u) ? gb_stack : (float *)calloc(npd, sizeof(float));
+            if (dctx && dldr && gb) {
+                for (size_t j = 0u; j < D; j++) {
+                    double acc = 0.0;
+                    for (size_t t = 0u; t < TB; t++) acc += (double)dx[t * D + j];
+                    dctx[j] = (float)acc;
+                    dldr[j] = 0.0f;
+                }
+                memset(gb, 0, npd * sizeof(float));
+                const float sigma_src = desc_sigma[s - 1u];
+                (void)wubu_nest_desc_backward((int)D, dpar,
+                                              desc_ld_in + (s - 1u) * D,
+                                              desc_ld_rot + (s - 1u) * D,
+                                              sigma_src, dctx, NULL, dldr, gb);
+                if (nest_on) {
+                    const float *nrot = m->params + src_base + m->lo_nest_rot;
+                    double *ng = grad_accum + src_base + m->lo_nest_rot;
+                    const size_t npr = wubu_nest_rot_param_count((int)D);
+                    float grb_stack[2048];
+                    float *grb = (npr <= 2048u) ? grb_stack : (float *)calloc(npr, sizeof(float));
+                    if (grb) {
+                        memset(grb, 0, npr * sizeof(float));
+                        (void)wubu_nest_rot_backward((int)D, nrot, dpar, dldr, dldr, grb,
+                                                     (m->cfg.nest_transition == 2u) ? 1 : 0);
+                        for (size_t i = 0u; i < npr; i++) ng[i] += (double)grb[i];
+                        if (grb != grb_stack) free(grb);
+                    }
+                }
+                for (size_t i = 0u; i < npd; i++) gd[i] += (double)gb[i];
+                for (size_t j = 0u; j < D; j++) gd[j] += (double)dldr[j];
+            }
+            if (dctx != dctx_stack) free(dctx);
+            if (dldr != dldr_stack) free(dldr);
+            if (gb != gb_stack) free(gb);
         }
         /* Mirror of the forward isometric SO(d) transition: invert the learned
          * rotation and accumulate its parameter gradient before transport. */
@@ -14372,6 +14478,10 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
 
     uint8_t early_done = 0u;
     uint32_t loops_done = 0u;
+    double sigma_prev = 1.0;
+    const bool desc_step_on = (m->cfg.nest_descriptor != 0u && !euc &&
+                               m->lo_nest_desc != SIZE_MAX);
+    const bool desc_step_ctl = (m->cfg.nest_descriptor == 2u);
 
     for (size_t s = 0; s < S; s++) {
         int loop_k = 0, is_core = 0, is_loop_end = 0, is_prelude = 0, is_coda = 0;
@@ -14537,9 +14647,10 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 hl[j] = (float)tanh(zj);
             }
         } else {
-            const double tangent_beta = (m->cfg.adaptive_tangent_beta != 0u)
+            double tangent_beta = (m->cfg.adaptive_tangent_beta != 0u)
                 ? (0.05 + 1.95 * sigmoid_d((double)lp[m->lo_tangent_beta_raw]))
                 : (double)m->cfg.tangent_beta;
+            if (desc_step_on) tangent_beta *= sigma_prev;
             for (size_t h = 0; h < H; h++) {
                 const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
                 const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
@@ -14857,6 +14968,26 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 (void)wubu_nest_rot_forward((int)D, lp + m->lo_nest_rot, xb, x,
                                             (m->cfg.nest_transition == 2u) ? 1 : 0);
                 if (xb != xpre) free(xb);
+            }
+        }
+        if (desc_step_on && s + 1u < S) {
+            const float *dpar = lp + m->lo_nest_desc;
+            const bool nest_step_on = (m->cfg.nest_transition != 0u &&
+                                       m->lo_nest_rot != SIZE_MAX);
+            if (!desc_step_ctl) {
+                float ld_rot[D], ld_in[D], ctx[D];
+                if (nest_step_on) {
+                    (void)wubu_nest_rot_forward((int)D, lp + m->lo_nest_rot, dpar, ld_rot,
+                                                (m->cfg.nest_transition == 2u) ? 1 : 0);
+                } else {
+                    memcpy(ld_rot, dpar, D * sizeof(float));
+                }
+                float sigma_v = 1.0f;
+                (void)wubu_nest_desc_forward((int)D, dpar, ld_rot, ld_in, ctx, &sigma_v);
+                sigma_prev = (double)sigma_v;
+                for (size_t j = 0u; j < D; j++) x[j] += ctx[j];
+            } else {
+                sigma_prev = 1.0;
             }
         }
     }
@@ -16512,6 +16643,10 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.nest_rot", l);
             ADD_TENSOR(nm, base + m->lo_nest_rot, wubu_nest_rot_param_count((int)D));
         }
+        if (m->lo_nest_desc != SIZE_MAX) {
+            snprintf(nm, sizeof(nm), "L%zu.nest_desc", l);
+            ADD_TENSOR(nm, base + m->lo_nest_desc, wubu_nest_desc_param_count((int)D));
+        }
         if (m->cfg.delta_mem != 0u) {
             const size_t R  = effective_delta_rank(&m->cfg);
             const size_t DR = H * R;
@@ -17157,9 +17292,13 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_transition",       WUBU_KV_U32, &m->cfg.nest_transition,      4u, &n_kv);
+<<<<<<< HEAD
     err |= bb_append_kv(&payload, "ball_infonce_weight",   WUBU_KV_F32, &m->cfg.ball_infonce_weight,  4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_temp",     WUBU_KV_F32, &m->cfg.ball_infonce_temp,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_stride",   WUBU_KV_U32, &m->cfg.ball_infonce_stride,  4u, &n_kv);
+=======
+    err |= bb_append_kv(&payload, "nest_descriptor",       WUBU_KV_U32, &m->cfg.nest_descriptor,      4u, &n_kv);
+>>>>>>> refs/lanes/swarm-l374-math-nest-descriptor-spread
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -17537,6 +17676,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_curv_router_kv = false;
     bool     has_shell_scale_kv = false;
     bool     has_nest_transition_kv = false;
+    bool     has_nest_descriptor_kv = false;
     bool     has_ball_hops_kv = false;
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
@@ -17796,7 +17936,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     has_nest_transition_kv = true;
                     if (!override_cfg) cfg.nest_transition = u;
                 }
+<<<<<<< HEAD
                 else if (!override_cfg && MATCH_KEY("ball_infonce_stride")) cfg.ball_infonce_stride = u;
+=======
+                else if (MATCH_KEY("nest_descriptor")) {
+                    has_nest_descriptor_kv = true;
+                    if (!override_cfg) cfg.nest_descriptor = u;
+                }
+>>>>>>> refs/lanes/swarm-l374-math-nest-descriptor-spread
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
@@ -17967,6 +18114,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     }
 
     if (!override_cfg) {
+        if (!has_nest_descriptor_kv) cfg.nest_descriptor = 0u;
         if (!has_nested_balls_kv) cfg.nested_balls = 1u;
         if (!has_shell_scale_kv) cfg.shell_scale = 1.0f;
         /* Pre-EuclidParam checkpoints lack these KVs: keep their original
@@ -18489,6 +18637,7 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
     const uint32_t huginn_on = (cfg->n_layers >= 3u) ? (def.huginn ? def.huginn : 1u) : 0u;
     ENABLE_FIELD(huginn,             huginn_on);
     ENABLE_FIELD(nest_transition,    def.nest_transition    ? def.nest_transition    : 1u);
+    ENABLE_FIELD(nest_descriptor,    def.nest_descriptor    ? def.nest_descriptor    : 1u);
 #undef ENABLE_FIELD
     return changed;
 }

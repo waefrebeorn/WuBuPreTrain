@@ -254,6 +254,10 @@ typedef struct WuBuConfig {
     /* Learned isometric SO(d) per-slot hidden transition (default 0 = off).
      * 1 = learned Householder/quaternion rotation, 2 = identity matched-param control. */
     uint32_t nest_transition;
+    /* Learnable level descriptor ld_i and spread sigma_i (WuBu_Nesting 3.2.7/3.2.8).
+     * 1 = on (default, all designs on), 2 = matched-parameter control (zero
+     * descriptor, constant sigma = 1). */
+    uint32_t nest_descriptor;
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -372,6 +376,8 @@ typedef struct WuBuModel {
     size_t         lo_log_beta_attn;
     /* Per-layer learned SO(d) nest transition parameters (SIZE_MAX when off) */
     size_t         lo_nest_rot;
+    /* Per-layer level descriptor / spread parameter block (SIZE_MAX when off) */
+    size_t         lo_nest_desc;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */
