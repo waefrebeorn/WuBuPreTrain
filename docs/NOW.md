@@ -139,6 +139,34 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Deploy checkpoint fix to live training and restore the latest saved model
 - Fix review findings: Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer
 
+## needs-gpu
+- **entail-cone A/B** (commit `60c08d6`, RTX 5050): matched-token GPU A/B seeds 42/43/44, `--scale base` (4L d128 H16 ff256 ctx128), 2048 steps x batch 8 x ctx 128 = 2,097,152 tokens/seed, control vs `--entail-cone-weight 0.05 --entail-cone-aperture 0.5`; held-out `data/wubu_val.txt` and `data/val_fineweb_edu.txt`, per-domain BPC and `scripts/wubu_efficiency_pareto.py`. Exact loop:
+```bash
+git checkout 60c08d6 && make -j2 wubu-fast
+for seed in 42 43 44; do
+  ./wubu_fast --train data/wubu_train.txt --steps 2048 --batch 8 --workers 4 \
+    --scale base --ctx-len 128 --lr 0.0008 --seed $seed \
+    --entail-cone-weight 0.0 --entail-cone-aperture 0.5 \
+    --gpu-backend cuda --gpu-device 0 --save /tmp/entail_ctrl_s${seed}.wubu
+  ./wubu_fast --train data/wubu_train.txt --steps 2048 --batch 8 --workers 4 \
+    --scale base --ctx-len 128 --lr 0.0008 --seed $seed \
+    --entail-cone-weight 0.05 --entail-cone-aperture 0.5 \
+    --gpu-backend cuda --gpu-device 0 --save /tmp/entail_arm_s${seed}.wubu
+  ./wubu_fast --eval /tmp/entail_ctrl_s${seed}.wubu \
+    --val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt
+  ./wubu_fast --eval /tmp/entail_arm_s${seed}.wubu \
+    --val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt
+  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/entail_ctrl_s${seed}.wubu \
+    --val data/wubu_val.txt --seed $seed --tokens 2000000 --out /tmp/entail_ctrl_s${seed}.json
+  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/entail_arm_s${seed}.wubu \
+    --val data/wubu_val.txt --seed $seed --tokens 2000000 --out /tmp/entail_arm_s${seed}.json
+done
+python3 scripts/wubu_efficiency_pareto.py compare /tmp/entail_ctrl_s42.json /tmp/entail_arm_s42.json \
+  /tmp/entail_ctrl_s43.json /tmp/entail_arm_s43.json \
+  /tmp/entail_ctrl_s44.json /tmp/entail_arm_s44.json --baseline /tmp/entail_ctrl_s42.json
+```
+  Win threshold: structured-domain mean paired BPC delta <= -0.005 with 95% CI upper < 0; no domain worse than +0.010; `make test_entail_cone` passes. See `docs/ENTAILMENT_CONE.md`.
+
 ## Recent results
 - swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
 - swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
