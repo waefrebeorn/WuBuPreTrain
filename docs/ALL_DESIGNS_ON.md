@@ -31,6 +31,9 @@ reported evidence, not as a gate.
 | MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | hidden 2D matrix step composed with AdamW | negative same-seed result (`docs/MP2S_PILOT.md`) |
 | Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
 | Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3`) | recurrent loop | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
+| Causal windowed-graph multi-hop attention | `--ball-hops` / `ball_hops` | ON (`2`, edge window 1, tau 0.5) | embedding-boundary graph block + ball-attention hook, CPU+CUDA | deterministic propagation 55/55; GPU A/B queued under `docs/NOW.md` (`docs/MULTIHOP_ATTENTION.md`) |
+| Conformal LR damping | `--conformal-lr` / `conformal_lr` | ON (`1`, exp `1.0`) | AdamW segments CPU+CUDA (`wubu_adamw_range_conformal`, `wubu_t_adamw_kernel`) | GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
+| Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own
@@ -79,3 +82,19 @@ combined default path, and how they are now composed:
 - The live model checkpoint layout changed (dedicated curvature-router block,
   nest rotation block and all-on config hash); retrain starts from scratch and
   the checkpoint format still loads through the normal `--resume` path.
+- `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
+  gradient check (1e-5 threshold unchanged): all-on geometric designs include
+  non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)
+  where a finite-difference gradient is not defined. Its nested-checkpoint control
+  now pins `nested_balls=1` explicitly because the preset defaults to `2`.
+
+## Live retrain (from scratch, all-on defaults)
+
+- Old checkpoints backed up to `/workspace/wubu-live/checkpoints/pre_allon/`.
+- Fresh run on `data/wubu_train.txt` (base preset 4L d128 H16 ff256 ctx128,
+  896,995 params):
+  - 524 steps, 1,073,152 tokens, 1,310.6 tok/s.
+  - final train loss 2.8712 (finite), val BPC 3.8358 on `data/wubu_val.txt`.
+- Live daemon then resumed the fresh all-on checkpoint through the streaming
+  parquet path: step 59,804, train loss 1.4283, 2,374.7 tok/s, finite loss,
+  checkpoint saved atomically.

@@ -242,3 +242,17 @@
 - 2026-12-31: folded into main: swarm-l251-audit-N0-1798732388.
 
 - 2026-12-31: folded into main: swarm-l250-north-star-fix.
+
+- 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l232-audit-F1-1798704269, swarm-l246-port-9f97be8c, swarm-l252-all-designs-runtime-compose.
+
+- 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
+
+- 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.
+
+- 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
+
+- 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.

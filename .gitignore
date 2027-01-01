@@ -20,6 +20,14 @@ test_wizard_train_san
 test_hebb_mem
 test_hebb_eval
 test_wizard_self_teacher
+test_wubu_euclidparam
+test_wubu_euclidparam_san
+test_wubu_euclidparam_ubsan
+test_wubu_euclidparam_tsan
+test_euclidparam_model
+test_euclidparam_model_san
+test_euclidparam_model_ubsan
+test_euclidparam_model_tsan
 test_wizard_self_teacher_san
 test_wizard_trace_ingest
 test_wizard_trace_ingest_san
