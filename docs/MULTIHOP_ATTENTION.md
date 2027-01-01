@@ -34,6 +34,9 @@ attention applies its `w_o` weight gradient through the post-hop message.
 - Live model path: `src/wubu_model.c` applies the block once at the shared
   embedding/backbone boundary for every sequence (forward and analytic backward),
   so it is active even when the all-on SSM mask occupies every layer. The
+  token-by-token path keeps a bounded ring of the last
+  `ball_hops * ball_hop_window + 1` embeddings (`WuBuState.hop_ring`) so
+  streaming logits match the sequence path. The
   attention block also supports the same block directly (`WuBuBallAttnCfg`
   hop fields); the live model keeps the ball-attention inner hook at identity to
   avoid applying the design twice.

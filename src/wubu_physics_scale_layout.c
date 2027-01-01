@@ -8,6 +8,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+static uint32_t scale_mla_rope_dim(const WuBuConfig *cfg)
+{
+    if (!cfg || cfg->mla_rank == 0u) return 0u;
+    uint32_t dh = (cfg->n_heads > 0u) ? (cfg->d_model / cfg->n_heads) : cfg->d_model;
+    if (dh == 0u) dh = 1u;
+    uint32_t rr = cfg->mla_rope_dim;
+    if (rr == 0u) {
+        rr = (cfg->mla_rank / 2u) & ~1u;
+        if (rr < 2u) rr = 2u;
+    }
+    if (rr > dh) rr = dh;
+    if ((rr & 1u) != 0u) rr &= ~1u;
+    return rr;
+}
+
 /* =====================================================================
  * Layout-aware whole-model tensor transfer
  * ===================================================================== */
@@ -57,6 +72,15 @@ void scale_copy_global_blocks(float *dst, const WuBuModel *dm,
     if (dm->off_ngram_emb != SIZE_MAX && sm->off_ngram_emb != SIZE_MAX) {
         size_t nb = scale_min_size((size_t)dm->cfg.ngram_buckets, (size_t)sm->cfg.ngram_buckets);
         scale_copy_block(dst, dm->off_ngram_emb, src, sm->off_ngram_emb, 3u * nb * D);
+    }
+    if (dm->off_lorentz_mix != SIZE_MAX && sm->off_lorentz_mix != SIZE_MAX) {
+        scale_copy_block(dst, dm->off_lorentz_mix, src, sm->off_lorentz_mix, 1u);
+        scale_copy_block(dst, dm->off_lorentz_scale, src, sm->off_lorentz_scale, 1u);
+    }
+    if (dm->off_flow_w != SIZE_MAX && sm->off_flow_w != SIZE_MAX) {
+        scale_copy_block(dst, dm->off_flow_w, src, sm->off_flow_w, D * D);
+        scale_copy_block(dst, dm->off_flow_b, src, sm->off_flow_b, D);
+        scale_copy_block(dst, dm->off_flow_wt, src, sm->off_flow_wt, D);
     }
 }
 
@@ -282,6 +306,49 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
     }
     if (dm->lo_shell_gate_w != SIZE_MAX && sm->lo_shell_gate_w != SIZE_MAX)
         scale_copy_block(dl, dm->lo_shell_gate_w, sl, sm->lo_shell_gate_w, H);
+
+    /* All-on per-layer blocks (geometry/token routing, MoE, SSM, nest rotation). */
+    if (dm->lo_curv_router != SIZE_MAX && sm->lo_curv_router != SIZE_MAX)
+        scale_copy_block(dl, dm->lo_curv_router, sl, sm->lo_curv_router,
+                         wubu_curv_router_pad_rows(D) * D);
+    if (dm->lo_moe_proto != SIZE_MAX && sm->lo_moe_proto != SIZE_MAX) {
+        size_t e_min = scale_min_size((size_t)dm->cfg.curv_moe_experts,
+                                      (size_t)sm->cfg.curv_moe_experts);
+        if (e_min > 0u) {
+            scale_copy_block(dl, dm->lo_moe_proto, sl, sm->lo_moe_proto, e_min * D);
+            scale_copy_block(dl, dm->lo_moe_curv, sl, sm->lo_moe_curv, e_min);
+        }
+    }
+    if (dm->lo_ssm_contraction_w != SIZE_MAX && sm->lo_ssm_contraction_w != SIZE_MAX) {
+        COPY_LAYER_FIELD(lo_ssm_contraction_w, D);
+        COPY_LAYER_FIELD(lo_ssm_contraction_b, D);
+        COPY_LAYER_FIELD(lo_ssm_decay_w, D);
+        COPY_LAYER_FIELD(lo_ssm_decay_b, D);
+        COPY_LAYER_FIELD(lo_ssm_gate_w, D);
+        COPY_LAYER_FIELD(lo_ssm_gate_b, D);
+        COPY_LAYER_FIELD(lo_ssm_in_w, D);
+        COPY_LAYER_FIELD(lo_ssm_in_b, D);
+        if (dm->lo_ssm_nested_curv != SIZE_MAX && sm->lo_ssm_nested_curv != SIZE_MAX) {
+            size_t nb_d = (size_t)dm->cfg.nested_balls;
+            size_t nb_s = (size_t)sm->cfg.nested_balls;
+            if (nb_d > WUBU_BALL_SSM_MAX_NESTED) nb_d = WUBU_BALL_SSM_MAX_NESTED;
+            if (nb_s > WUBU_BALL_SSM_MAX_NESTED) nb_s = WUBU_BALL_SSM_MAX_NESTED;
+            size_t n = scale_min_size(nb_d, nb_s);
+            scale_copy_block(dl, dm->lo_ssm_nested_curv, sl, sm->lo_ssm_nested_curv, n);
+            scale_copy_block(dl, dm->lo_ssm_nested_gate, sl, sm->lo_ssm_nested_gate, n);
+        }
+    }
+    if (dm->lo_nest_rot != SIZE_MAX && sm->lo_nest_rot != SIZE_MAX)
+        scale_copy_block(dl, dm->lo_nest_rot, sl, sm->lo_nest_rot,
+                         wubu_nest_rot_param_count((int)D));
+    if (dm->lo_mla_w_dkv != SIZE_MAX && sm->lo_mla_w_dkv != SIZE_MAX) {
+        const size_t R = (size_t)dm->cfg.mla_rank;
+        const size_t RR = (size_t)scale_mla_rope_dim(&dm->cfg);
+        COPY_LAYER_FIELD(lo_mla_w_dkv, R * D);
+        COPY_LAYER_FIELD(lo_mla_w_uk, D * R);
+        COPY_LAYER_FIELD(lo_mla_w_uv, D * R);
+        COPY_LAYER_FIELD(lo_mla_w_kr, RR * D);
+    }
 
     #undef COPY_LAYER_FIELD
 }
