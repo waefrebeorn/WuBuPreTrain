@@ -25,6 +25,7 @@
 #ifndef WUBU_RIEMANN_OPT_H
 #define WUBU_RIEMANN_OPT_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -45,6 +46,62 @@ void   wubu_riem_parallel_transport(double c, const double *x, const double *y,
                                     const double *v, double *out, size_t d);
 double wubu_riem_distance(double c, const double *x, const double *y, size_t d);
 double wubu_riem_tangent_norm(double c, const double *x, const double *v, size_t d);
+
+/* Shared host/device arithmetic for the conformal optimizer terms below.
+ * The CPU optimizer (src/wubu_model.c) and the CUDA AdamW kernel
+ * (src/wubu_gpu_kernels.cu) both call these inline helpers so their formulas
+ * cannot drift.  t_min is a configurable positive lower clamp on
+ * (1 - c x^2) for coordinates that leave the ball: without it those
+ * coordinates would drop to ~0 learning rate and freeze. */
+#if defined(__CUDACC__)
+#define WUBU_CONFORMAL_INLINE __host__ __device__ static inline
+#else
+#define WUBU_CONFORMAL_INLINE static inline
+#endif
+
+WUBU_CONFORMAL_INLINE double wubu_riem_conformal_t_min(double c, double x,
+                                                       double t_min)
+{
+    if (!isfinite(c) || c <= 0.0) return 1.0;
+    double floor = (isfinite(t_min) && t_min > 0.0) ? t_min : 1e-12;
+    if (!isfinite(x)) return floor;
+    double t = 1.0 - c * x * x;
+    if (!isfinite(t)) return floor;
+    if (t < floor) t = floor;
+    if (t > 1.0) t = 1.0;
+    return t;
+}
+
+WUBU_CONFORMAL_INLINE double wubu_riem_conformal_lr_scale_min(double c,
+                                                             double x,
+                                                             double exponent,
+                                                             double t_min)
+{
+    if (!isfinite(exponent) || exponent == 0.0) return 1.0;
+    if (!isfinite(c) || c <= 0.0 || !isfinite(x)) return 1.0;
+    double t = wubu_riem_conformal_t_min(c, x, t_min);
+    double v = (exponent == 1.0) ? t : pow(t, exponent);
+    if (!isfinite(v) || v < 0.0) v = 0.0;
+    if (v > 1.0) v = 1.0;
+    return v;
+}
+
+WUBU_CONFORMAL_INLINE double wubu_riem_clip_tangent_coord_min(double c,
+                                                             double x,
+                                                             double g,
+                                                             double max_norm,
+                                                             double t_min)
+{
+    if (!isfinite(c) || c <= 0.0) return g;
+    if (!isfinite(max_norm) || max_norm <= 0.0) return g;
+    if (!isfinite(x) || !isfinite(g)) return 0.0;
+    double t = wubu_riem_conformal_t_min(c, x, t_min);
+    double lam = 2.0 / t;
+    if (!isfinite(lam) || !(lam > 0.0)) lam = 2.0;
+    double rn = fabs(g) / lam;
+    if (rn > max_norm) g *= max_norm / rn;
+    return g;
+}
 
 /* WuBuMath LRSCHED/HCLIP properties expressed in the live optimizer.
  *
