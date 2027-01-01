@@ -97,6 +97,13 @@ int wubu_hebb_default_cfg(WuBuHebbCfg *cfg)
     return 0;
 }
 
+int wubu_hebb_canary_accepted(double bpc_before, double bpc_after, size_t learned)
+{
+    if (learned == 0u) return 0;
+    if (!isfinite(bpc_before) || !isfinite(bpc_after)) return 0;
+    return bpc_after < bpc_before - 1e-12;
+}
+
 WuBuHebbMem *wubu_hebb_new(const WuBuHebbCfg *cfg)
 {
     if (!hebb_cfg_valid(cfg)) return NULL;
