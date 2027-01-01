@@ -116,7 +116,9 @@ static size_t   g_bp_dim = 0u;
 static uint32_t g_bp_max_layers = 0u;
 static uint32_t g_bp_captured = 0u;
 static uint8_t  g_bp_layer_seen[WUBU_MODEL_MAX_LAYERS];
-static float    g_bp_res_alpha = 1.0f;
+/* Thread-local so a concurrent/async worker never observes the probe's
+ * alpha = 0 control run while it does live training math. */
+static _Thread_local float g_bp_res_alpha = 1.0f;
 
 void wubu_block_probe_begin_capture(float *in_buf, float *attn_buf,
                                     float *ffn_buf, float *out_buf,
@@ -144,6 +146,7 @@ void wubu_block_probe_end_capture(void)
     g_bp_seq_len = 0u;
     g_bp_dim = 0u;
     g_bp_max_layers = 0u;
+    g_bp_res_alpha = 1.0f;
 }
 
 uint32_t wubu_block_probe_captured_layers(void) { return g_bp_captured; }
@@ -151,6 +154,19 @@ uint32_t wubu_block_probe_captured_layers(void) { return g_bp_captured; }
 void wubu_block_probe_set_res_alpha(float alpha)
 {
     g_bp_res_alpha = alpha;
+}
+
+/* Single source of truth for the live embedding-dropout scale used by the
+ * training forward.  Rate 0 (or out-of-range) is an exact identity. */
+float wubu_emb_dropout_scale(float rate, uint64_t step, size_t pos, uint8_t tok)
+{
+    if (!(rate > 0.0f) || !(rate < 0.9f)) return 1.0f;
+    uint64_t dh = (step * 6364136223846793005ULL) ^
+                  ((uint64_t)pos * 1442695040888963407ULL) ^ (uint64_t)tok;
+    dh ^= dh >> 33; dh *= 0xff51afd7ed558ccdULL; dh ^= dh >> 33;
+    double u01 = (double)(dh & 0xFFFFFFu) / (double)0x1000000u;
+    if (u01 < (double)rate) return 0.0f;
+    return (float)(1.0 / (1.0 - (double)rate));
 }
 
 static inline void wubu_bp_store(float *dst, uint32_t layer,
@@ -7126,11 +7142,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 invn = sqrt((double)D) / rms;
             }
             if (grad_accum && m->cfg.emb_dropout > 0.0f && m->cfg.emb_dropout < 0.9f) {
-                uint64_t dh = ((uint64_t)m->step * 6364136223846793005ULL) ^ ((uint64_t)t * 1442695040888963407ULL) ^ (uint64_t)tokens[t];
-                dh ^= dh >> 33; dh *= 0xff51afd7ed558ccdULL; dh ^= dh >> 33;
-                double u01 = (double)(dh & 0xFFFFFFu) / (double)0x1000000u;
-                if (u01 < (double)m->cfg.emb_dropout) invn = 0.0;
-                else invn /= (1.0 - (double)m->cfg.emb_dropout);
+                invn *= (double)wubu_emb_dropout_scale(m->cfg.emb_dropout,
+                                                       (uint64_t)m->step,
+                                                       t, tokens[t]);
             }
             if (bigr) {
                 uint32_t prev = (t > 0u) ? (uint32_t)tokens[t - 1u] : 0u;
