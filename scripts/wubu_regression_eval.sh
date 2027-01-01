@@ -5108,8 +5108,20 @@ gate_FK() {
   reset_test_scratch
   if make -j"$NPROC" test_all_designs_compose >"$log" 2>&1 \
      && ./test_all_designs_compose >>"$log" 2>&1 \
-     && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log"; then
-    gate_pass "Gate FK: layer transport, learned nest transition, Huginn loop, MP-2S and step_token compose in the default path with gradients" FK
+     && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log" \
+     && python3 - >>"$log" 2>&1 <<'PYDOC'
+import pathlib, sys
+doc = pathlib.Path("docs/ALL_DESIGNS_ON.md").read_text()
+bad = ["including CUDA, with Huginn", "CUDA layer loop"]
+if any(b in doc for b in bad):
+    print("doc overclaims CUDA composition with Huginn / looped schedule")
+    sys.exit(1)
+if "CPU-only" not in doc:
+    print("doc must state the combined all-on default is CPU-only on CUDA")
+    sys.exit(1)
+PYDOC
+  then
+    gate_pass "Gate FK: layer transport, nest transition, Huginn, MP-2S ownership (AdamW exclusion), strict Hebbian canary, ledger roundtrip, default HyperRL, CPU-only CUDA doc claim and step_token compose in the default path" FK
   else
     tail -n 40 "$log" >&2 || true
     gate_fail FK "Gate FK: all-designs composition regression failed" E_ALL_DESIGNS

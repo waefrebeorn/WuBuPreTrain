@@ -42,6 +42,12 @@ typedef struct {
 typedef struct WuBuHebbMem WuBuHebbMem;
 
 int          wubu_hebb_default_cfg(WuBuHebbCfg *cfg);
+
+/* Canary acceptance for a Hebbian fast-weight commit: accepts only when at
+ * least one pattern was learned and the canary BPC strictly improved over a
+ * finite pre-update baseline.  Equal or non-finite BPC is a rollback. */
+int          wubu_hebb_canary_accepted(double bpc_before, double bpc_after,
+                                       size_t learned);
 WuBuHebbMem *wubu_hebb_new(const WuBuHebbCfg *cfg);
 void         wubu_hebb_free(WuBuHebbMem *mem);
 

@@ -1,0 +1,19 @@
+WuBuPreTrain NOTICE
+
+Third-party idea credit
+=======================
+
+Cory Shane Davis / NavisWORLD (@Corebear667)
+Repository: https://github.com/NavisWORLD/The-beast-box-
+Commit reviewed: 5abafa1f5f81e10c67957a85abb6d23cceab2d8c
+
+The WuBu Hebbian fast-weight side memory (`src/wubu_hebb_mem.c`) and the
+hash-chained continual-update provenance ledger were prompted by Cory Shane
+Davis's public posts and the structure of The-beast-box-. They are WuBu's
+own first-principles reimplementations (see `docs/HEBBIAN_FAST_WEIGHTS.md`);
+no source code from that repository was copied into WuBuPreTrain.
+
+Cory's own code and documentation in The-beast-box- are licensed Apache-2.0.
+Third-party weights, datasets and files marked otherwise in that repository
+are not covered by that license and were not used here. WuBuPreTrain keeps
+its own repository terms.
