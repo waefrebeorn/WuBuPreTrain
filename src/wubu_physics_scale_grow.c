@@ -2,6 +2,9 @@
  * wubu_physics_scale_grow.c -- Exact function-preserving growth morphisms.
  */
 #include "wubu_physics_scale_internal.h"
+#include "wubu_curv_moe.h"
+#include "wubu_curv_router.h"
+#include "wubu_nest_rot.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,34 +17,45 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
     if (m->cfg.n_layers >= WUBU_MODEL_MAX_LAYERS) return -2;
     if (m->cfg.share_every2 != 0u) return -3;
 
+    const uint32_t L0 = m->cfg.n_layers;
+    const bool insert_before_last = (L0 >= 2u);
+    const uint32_t id_layer = insert_before_last ? (L0 - 1u) : L0;
     WuBuConfig nc = m->cfg;
-    nc.n_layers = m->cfg.n_layers + 1u;
+    nc.n_layers = L0 + 1u;
+    if (L0 < 3u) nc.loop_all_layers = 1u;
+    uint32_t layer_map[WUBU_MODEL_MAX_LAYERS];
+    for (uint32_t l = 0; l < L0; l++) layer_map[l] = l;
+    layer_map[L0] = L0 - 1u;
+    uint32_t remapped_ssm = 0u;
+    for (uint32_t l = 0; l <= L0; l++) {
+        uint32_t src = layer_map[l];
+        if ((m->cfg.ssm_mask & (1u << src)) != 0u)
+            remapped_ssm |= (1u << l);
+    }
+    nc.ssm_mask = remapped_ssm;
     WuBuModel built;
     memset(&built, 0, sizeof(built));
     if (wubu_init(&built, &nc, 1ULL) != 0) return -4;
     if (scale_alloc_opt(&built, m) != 0) { wubu_free(&built); return -5; }
 
-    const uint32_t L0 = m->cfg.n_layers;
-    uint32_t layer_map[WUBU_MODEL_MAX_LAYERS];
-    for (uint32_t l = 0; l < L0; l++) layer_map[l] = l;
     ScaleFfnPlan same;
     memset(&same, 0, sizeof(same));
-    scale_copy_model_arrays(built.params, &built, m->params, m, layer_map, L0, &same);
+    const size_t n_dst = (size_t)L0 + 1u;
+    scale_copy_model_arrays(built.params, &built, m->params, m, layer_map, n_dst, &same);
     if (built.opt_m) {
-        scale_copy_model_arrays(built.opt_m, &built, m->opt_m, m, layer_map, L0, &same);
-        scale_copy_model_arrays(built.opt_v, &built, m->opt_v, m, layer_map, L0, &same);
+        scale_copy_model_arrays(built.opt_m, &built, m->opt_m, m, layer_map, n_dst, &same);
+        scale_copy_model_arrays(built.opt_v, &built, m->opt_v, m, layer_map, n_dst, &same);
     }
     if (built.opt_muon)
-        scale_copy_model_arrays(built.opt_muon, &built, m->opt_muon, m, layer_map, L0, &same);
+        scale_copy_model_arrays(built.opt_muon, &built, m->opt_muon, m, layer_map, n_dst, &same);
     if (built.ema_params)
         scale_copy_model_arrays(built.ema_params, &built, m->ema_params, m,
-                                layer_map, L0, &same);
+                                layer_map, n_dst, &same);
 
     /* New shell: inherit the last shell's input path, zero all output paths. */
-    scale_copy_layer(built.params, &built, m->params, m, L0, L0 - 1u, &same);
     const size_t D = (size_t)built.cfg.d_model;
     const size_t F = (size_t)built.cfg.d_ff;
-    float *nl = built.params + built.off_layers + (size_t)L0 * built.layer_stride;
+    float *nl = built.params + built.off_layers + (size_t)id_layer * built.layer_stride;
     memset(nl + built.lo_w_out, 0, D * D * sizeof(float));
     memset(nl + built.lo_w_down, 0, D * F * sizeof(float));
     if (built.cfg.attn_window > 0u)
@@ -49,6 +63,58 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
     if (built.cfg.delta_mem != 0u) {
         size_t DR = (size_t)built.cfg.n_heads * scale_delta_rank(&built.cfg);
         memset(nl + built.lo_delta_wo, 0, D * DR * sizeof(float));
+    }
+    if (built.lo_ssm_in_w != SIZE_MAX && built.lo_ssm_in_b != SIZE_MAX) {
+        memset(nl + built.lo_ssm_in_w, 0, D * sizeof(float));
+        memset(nl + built.lo_ssm_in_b, 0, D * sizeof(float));
+    }
+    if (built.cfg.curv_router != 0u && built.lo_curv_router != SIZE_MAX) {
+        uint64_t rseed = 0x43555256524F5554ULL
+                       ^ (uint64_t)(id_layer + 1u) * 0x9E3779B97F4A7C15ULL;
+        wubu_curv_router_init(nl + built.lo_curv_router, D, rseed,
+                              (double)built.cfg.curv_router_curv_init,
+                              (double)built.cfg.curv_router_curv_max,
+                              (double)built.cfg.curv_router_curv_lo);
+    }
+
+    const float *old_shell = m->params + m->off_layers
+                           + (size_t)(L0 - 1u) * m->layer_stride;
+    double c_src = scale_c_from_alpha(&m->cfg,
+                                      (double)old_shell[m->lo_alpha_c], L0 - 1u);
+    nl[built.lo_alpha_c] = (float)scale_alpha_from_c(&built.cfg, c_src, id_layer);
+    if (insert_before_last) {
+        float *moved_coda = built.params + built.off_layers
+                          + (size_t)L0 * built.layer_stride;
+        moved_coda[built.lo_alpha_c] =
+            (float)scale_alpha_from_c(&built.cfg, c_src, L0);
+    }
+    if (built.cfg.per_head_curv != 0u) {
+        for (uint32_t h = 0; h < built.cfg.n_heads; h++) {
+            double ch = scale_c_from_alpha(&m->cfg,
+                                           (double)old_shell[m->lo_alpha_c_heads + h],
+                                           L0 - 1u);
+            nl[built.lo_alpha_c_heads + h] =
+                (float)scale_alpha_from_c(&built.cfg, ch, id_layer);
+            if (insert_before_last) {
+                float *moved_coda = built.params + built.off_layers
+                                  + (size_t)L0 * built.layer_stride;
+                moved_coda[built.lo_alpha_c_heads + h] =
+                    (float)scale_alpha_from_c(&built.cfg, ch, L0);
+            }
+        }
+    }
+
+    if (insert_before_last && built.lo_moe_curv != SIZE_MAX) {
+        float *moved_coda = built.params + built.off_layers
+                          + (size_t)L0 * built.layer_stride;
+        const size_t n_exp = (size_t)built.cfg.curv_moe_experts;
+        for (size_t e = 0; e < n_exp; e++) {
+            double ce = wubu_curv_moe_expert_curvature(
+                (double)old_shell[m->lo_moe_curv + e],
+                scale_curv_floor(&m->cfg, L0 - 1u));
+            moved_coda[built.lo_moe_curv + e] =
+                (float)scale_alpha_from_c(&built.cfg, ce, L0);
+        }
     }
 
     /* GradMax-aligned input tangent directions from the embedding covariance. */
@@ -78,31 +144,28 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
     }
     free(cov); free(dir); free(gdir);
 
-    /* New nested shell curvature: two times the shell floor, inverted to alpha. */
-    double c_target = 2.0 * scale_curv_floor(&built.cfg, L0);
-    nl[built.lo_alpha_c] = (float)scale_alpha_from_c(&built.cfg, c_target, L0);
-    if (built.cfg.per_head_curv != 0u) {
-        for (uint32_t h = 0; h < built.cfg.n_heads; h++) {
-            double frac = (built.cfg.n_heads > 1u)
-                        ? ((double)h / (double)(built.cfg.n_heads - 1u)) : 0.5;
-            double ch = c_target * (0.75 + 0.5 * frac);
-            nl[built.lo_alpha_c_heads + h] =
-                (float)scale_alpha_from_c(&built.cfg, ch, L0);
+    if (built.lo_nest_rot != SIZE_MAX) {
+        if (!insert_before_last && m->cfg.n_loops <= 1u) {
+            float *prev = built.params + built.off_layers
+                        + (size_t)(L0 - 1u) * built.layer_stride;
+            wubu_nest_rot_init((int)D, prev + built.lo_nest_rot);
         }
+        wubu_nest_rot_init((int)D, nl + built.lo_nest_rot);
     }
+
     /* Zero new-shell optimizer moments; the fresh EMA shadow starts at the
      * new shell's own parameters. */
     if (built.opt_m) {
-        const size_t mb = built.off_layers + (size_t)L0 * built.layer_stride;
+        const size_t mb = built.off_layers + (size_t)id_layer * built.layer_stride;
         memset(built.opt_m + mb, 0, built.layer_stride * sizeof(float));
         memset(built.opt_v + mb, 0, built.layer_stride * sizeof(float));
     }
     if (built.opt_muon) {
-        const size_t mb = built.off_layers + (size_t)L0 * built.layer_stride;
+        const size_t mb = built.off_layers + (size_t)id_layer * built.layer_stride;
         memset(built.opt_muon + mb, 0, built.layer_stride * sizeof(float));
     }
     if (built.ema_params) {
-        const size_t mb = built.off_layers + (size_t)L0 * built.layer_stride;
+        const size_t mb = built.off_layers + (size_t)id_layer * built.layer_stride;
         memcpy(built.ema_params + mb, built.params + mb,
                built.layer_stride * sizeof(float));
     }
