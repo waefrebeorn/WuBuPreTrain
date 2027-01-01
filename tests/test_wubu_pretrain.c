@@ -4272,7 +4272,7 @@ static void test_wave4b_core(void)
         double d_out[4] = { 0.5, -0.3, 0.8, -0.2 };
         double out[4], dh[16] = {0}, dw[4] = {0};
         wubu_einstein_midpoint_heads(c, heads, w, H, DH, out);
-        wubu_einstein_midpoint_heads_bwd(c, heads, w, d_out, H, DH, dh, dw);
+        wubu_einstein_midpoint_heads_bwd(c, heads, w, d_out, H, DH, dh, dw, NULL);
         double max_eh = 0.0, max_ew = 0.0;
         const double eps = 1e-6;
         for (size_t i = 0; i < 16u; i++) {
@@ -8330,6 +8330,126 @@ static void test_euclidean_control_geometry_invariance(void)
     wubu_free(&mp_alt);
 }
 
+static void test_product_head_split_euclidean_geometry(void)
+{
+    printf("\n=== WuBu: product_head_split Euclidean heads use configured curvature ===\n");
+
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 1u; cfg.d_model = 16u; cfg.n_heads = 4u; cfg.d_ff = 32u;
+    cfg.ctx_len = 8u; cfg.n_loops = 1u;
+    /* Isolate the ball recurrence + readout: every other feature that consumes
+     * the learnable layer curvature alpha is switched off, so a change of alpha
+     * can only be observed through head geometry. */
+    cfg.hyp_rmsnorm = 0u; cfg.hyp_rope = 0u;
+    cfg.mobius_proj = 0u; cfg.einstein_readout = 0u; cfg.lorentz_readout = 0u;
+    cfg.riem_embed_adam = 0u; cfg.euclidparam_embed = 0u; cfg.euclidparam_readout = 0u;
+    cfg.curv_router = 0u; cfg.curv_moe_experts = 0u; cfg.ssm_mask = 0u;
+    cfg.nested_balls = 1u; cfg.mp2s = 0u; cfg.loxorel = 0u; cfg.huginn = 0u;
+    cfg.llb = 0u; cfg.layer_transport = 0u; cfg.shell_router = 0u;
+    cfg.shell_topk = 0u; cfg.nest_transition = 0u; cfg.geodesic_decode = 0u;
+    cfg.attn_window = 0u; cfg.per_head_curv = 0u;
+    cfg.product_head_split = 4u; /* all heads Euclidean */
+    CHECK(cfg.product_euc_curv == 1e-9f, "preset product_euc_curv default is 1e-9 (%.3e)",
+          (double)cfg.product_euc_curv);
+
+    const uint8_t toks[8] = "WuBuEuc!";
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 77123ULL) == 0, "product split test init");
+    double loss0 = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+    CHECK(isfinite(loss0), "product split loss finite (%.6f)", loss0);
+
+    /* Euclidean heads must not depend on the learnable Poincare curvature. */
+    const size_t alpha_idx = m.off_layers + m.lo_alpha_c;
+    const float alpha0 = m.params[alpha_idx];
+    m.params[alpha_idx] = alpha0 + 3.0f;
+    double loss_shift = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+    m.params[alpha_idx] = alpha0;
+    CHECK(fabs(loss_shift - loss0) < 1e-6,
+          "Euclidean heads ignore global curvature alpha (delta=%.3e)", fabs(loss_shift - loss0));
+
+    /* The Euclidean curvature is configurable, not a hardcoded constant. */
+    WuBuConfig cfgc = cfg;
+    cfgc.product_euc_curv = 0.5f;
+    WuBuModel mc;
+    CHECK(wubu_init(&mc, &cfgc, 77123ULL) == 0, "product split curved-euc init");
+    double loss_curved = wubu_seq_forward_backward(&mc, toks, 8u, NULL, NULL);
+    CHECK(fabs(loss_curved - loss0) > 1e-4,
+          "product_euc_curv is live and configurable (d=%.3e)", fabs(loss_curved - loss0));
+
+    /* No curvature gradient flows to the Poincare alpha from Euclidean heads. */
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    double bn = 0.0;
+    double l2 = wubu_seq_forward_backward(&m, toks, 8u, grad, &bn);
+    CHECK(isfinite(l2) && fabs(grad[alpha_idx]) < 1e-12,
+          "Euclidean-head alpha gradient is zero (g=%.3e)", grad[alpha_idx]);
+    free(grad);
+
+    /* The configured curvature survives the checkpoint KV round trip. */
+    const char *p = "/tmp/test_wubu_product_euc_curv.wubu";
+    CHECK(wubu_save(&m, p, false) == 0, "product split save ok");
+    WuBuModel mr;
+    CHECK(wubu_load(&mr, p) == 0 &&
+          mr.cfg.product_head_split == 4u &&
+          fabsf(mr.cfg.product_euc_curv - cfg.product_euc_curv) < 1e-12f,
+          "product_euc_curv survives checkpoint round trip");
+    remove(p);
+    wubu_free(&mr);
+
+    /* Incremental decode (outer_layer_stack_forward) must honour the same
+     * geometry: its Euclidean readout has to use product_euc_curv, not the
+     * Poincare layer curvature. */
+    float step_a[WUBU_MODEL_VOCAB], step_b[WUBU_MODEL_VOCAB];
+    WuBuState st_a, st_b;
+    CHECK(wubu_state_init(&st_a, &m.cfg) == 0 && wubu_state_init(&st_b, &m.cfg) == 0,
+          "product split state init ok");
+    for (size_t t = 0; t < 8u; t++) wubu_step_token(&m, &st_a, toks[t], step_a);
+    m.params[alpha_idx] = alpha0 + 3.0f;
+    for (size_t t = 0; t < 8u; t++) wubu_step_token(&m, &st_b, toks[t], step_b);
+    m.params[alpha_idx] = alpha0;
+    float step_diff = 0.0f;
+    for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+        float d = fabsf(step_a[v] - step_b[v]);
+        if (d > step_diff) step_diff = d;
+    }
+    CHECK(step_diff < 1e-6f, "step path Euclidean readout ignores global alpha (d=%.2e)",
+          (double)step_diff);
+    wubu_state_free(&st_a);
+    wubu_state_free(&st_b);
+
+    float curved_a[WUBU_MODEL_VOCAB], curved_b[WUBU_MODEL_VOCAB];
+    WuBuModel mstep;
+    CHECK(wubu_init(&mstep, &cfgc, 77123ULL) == 0, "product split step curved init");
+    CHECK(wubu_state_init(&st_a, &mstep.cfg) == 0, "product split curved state init");
+    for (size_t t = 0; t < 8u; t++) wubu_step_token(&mstep, &st_a, toks[t], curved_a);
+    CHECK(wubu_state_init(&st_b, &m.cfg) == 0, "product split tiny state init");
+    for (size_t t = 0; t < 8u; t++) wubu_step_token(&m, &st_b, toks[t], curved_b);
+    float curv_diff = 0.0f;
+    for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+        float d = fabsf(curved_a[v] - curved_b[v]);
+        if (d > curv_diff) curv_diff = d;
+    }
+    CHECK(curv_diff > 1e-4f, "step path Euclidean readout uses product_euc_curv (d=%.2e)",
+          (double)curv_diff);
+    wubu_state_free(&st_a);
+    wubu_state_free(&st_b);
+    wubu_free(&mstep);
+
+    /* A mixed split keeps the Poincare curvature on its non-Euclidean heads. */
+    WuBuConfig cfgm = cfg;
+    cfgm.product_head_split = 2u;
+    WuBuModel mm;
+    CHECK(wubu_init(&mm, &cfgm, 77123ULL) == 0, "product split mixed init");
+    double lm0 = wubu_seq_forward_backward(&mm, toks, 8u, NULL, NULL);
+    const size_t am_idx = mm.off_layers + mm.lo_alpha_c;
+    mm.params[am_idx] += 3.0f;
+    double lm1 = wubu_seq_forward_backward(&mm, toks, 8u, NULL, NULL);
+    CHECK(fabs(lm1 - lm0) > 1e-6, "mixed split still depends on Poincare alpha (d=%.3e)",
+          fabs(lm1 - lm0));
+    wubu_free(&mm);
+    wubu_free(&mc);
+    wubu_free(&m);
+}
+
 static void test_wave1_omni_gap_boundaries(void)
 {
     extern double wubu_zephyr_fft_parity_error(uint32_t n, uint64_t seed, int inverse);
@@ -10109,6 +10229,7 @@ int main(void)
     test_config_fingerprint_legacy_resume();
     test_poincare_calibration_and_convergence();
     test_euclidean_control_geometry_invariance();
+    test_product_head_split_euclidean_geometry();
     test_wave1_opt_gap_boundaries();
     test_wave1_model_gap_boundaries();
     test_wave1_omni_gap_boundaries();
