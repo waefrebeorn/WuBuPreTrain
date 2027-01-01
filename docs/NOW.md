@@ -161,3 +161,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l353_audit_V_1798799901: GOAL G5 | OUTCOME win | METRIC Gate V D10 probe granularity 16.67pp/item -> 2.5pp/item (gate violations 1 -> 0) (worker-reported)
 - swarm_l357_nest_bench_stage4_fix: GOAL G2 | OUTCOME win | METRIC nest_gate_false_accept_paths 2 -> 0 (worker-reported)
 - swarm_l358_audit_AI_budget: GOAL G5 | OUTCOME win | METRIC gate_AI_elapsed_s 2831.267 -> 128.794 (worker-reported)
+- 2027-01-01: carried b78b7ab1ca into main (merge d135fe6): kept all-on SSM/MoE grow + stream multihop hop_cap refactor, dropped dead wubu_ssm_layer_step, registered gate FM in manifest/order; make -j2 wubu-fast green, check_all_headers 130 headers/135 gates/8 safety, test_all_designs_on 30/0, test_ball_infonce 12/0.
