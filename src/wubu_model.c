@@ -17292,13 +17292,10 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_transition",       WUBU_KV_U32, &m->cfg.nest_transition,      4u, &n_kv);
-<<<<<<< HEAD
     err |= bb_append_kv(&payload, "ball_infonce_weight",   WUBU_KV_F32, &m->cfg.ball_infonce_weight,  4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_temp",     WUBU_KV_F32, &m->cfg.ball_infonce_temp,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_stride",   WUBU_KV_U32, &m->cfg.ball_infonce_stride,  4u, &n_kv);
-=======
     err |= bb_append_kv(&payload, "nest_descriptor",       WUBU_KV_U32, &m->cfg.nest_descriptor,      4u, &n_kv);
->>>>>>> refs/lanes/swarm-l374-math-nest-descriptor-spread
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -17936,14 +17933,11 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     has_nest_transition_kv = true;
                     if (!override_cfg) cfg.nest_transition = u;
                 }
-<<<<<<< HEAD
                 else if (!override_cfg && MATCH_KEY("ball_infonce_stride")) cfg.ball_infonce_stride = u;
-=======
                 else if (MATCH_KEY("nest_descriptor")) {
                     has_nest_descriptor_kv = true;
                     if (!override_cfg) cfg.nest_descriptor = u;
                 }
->>>>>>> refs/lanes/swarm-l374-math-nest-descriptor-spread
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
