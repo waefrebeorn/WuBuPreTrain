@@ -216,6 +216,7 @@ MANIFEST = {
         "FE",
         "FC", "FD", "FF", "FG", "FH", "FI", "FJ", "FK", "FL",
         "EE",
+        "EH",
         "EF",
         "EG",
     ],

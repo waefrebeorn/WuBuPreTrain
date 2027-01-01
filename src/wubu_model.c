@@ -8712,10 +8712,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             &m->cfg, tokens, T, D, xf, dx_byte, ent_curv);
         total_all += ent_loss;
     }
-    if (ball_infonce_dh) {
-        for (size_t i = 0; i < T * D; i++) dx_byte[i] += ball_infonce_dh[i];
-        free(ball_infonce_dh);
-        ball_infonce_dh = NULL;
+    if (ball_infonce_on) {
+        (void)ball_infonce_objective(m, xf, T, D, doc_reset_mask, dx_byte);
     }
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
