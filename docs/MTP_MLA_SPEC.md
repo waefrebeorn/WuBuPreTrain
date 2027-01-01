@@ -108,7 +108,26 @@ the 64-prompt exact-match benchmark, compares held-out validation BPC between
 full-KV attention (`--mla-rank 0`) and MLA latent-KV attention, and compares
 peak RSS of both KV-cache layouts.
 
-## 6. References
+## 6. Latest gate verification (main)
+
+Measured on main after the all-on backward fixes (`c95f822`, `65ae009`):
+
+| Metric | Measured | Bound |
+| --- | --- | --- |
+| Accepted tokens per verifier pass | 1.675 | `>= 1.25` |
+| Verifier-exact greedy prompts | 1.000 (64/64) | `== 1.0` |
+| MLA latent-KV compression | 3.200 | `>= 2.0` |
+| Held-out BPC delta (latent vs full KV) | -0.7497 (latent 1.2183, full 1.9680) | `<= 0.02` |
+| Peak RSS ratio (latent vs full KV) | 0.132 | `<= 0.75` |
+
+Caveat: with the all-on default `ssm_mask` covering every layer of the tiny
+config, the gate's training run routes through the Ball-SSM path and the MLA
+attention branch is not exercised; the latent-vs-full BPC delta is then
+driven by the extra-parameter init draw. Training the same tiny config with
+`--ssm-layers 0 --attn-window 64` leaves both arms at ~4.0 BPC (the attention
+path does not yet learn at tiny scale).
+
+## 7. References
 
 - A Review of DeepSeek Models' Key Innovative Techniques (MLA, MoE, MTP,
   GRPO): https://arxiv.org/html/2503.11486

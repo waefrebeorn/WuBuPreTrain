@@ -54,7 +54,7 @@ fingerprint.
   `doc_reset_byte != 0`, so multi-document windows never reach the CUDA
   kernel.
 
-## Deterministic regression gate (Gate FL)
+## Deterministic regression gate (Gate EH)
 
 `tests/test_ball_infonce.c` (`make test_ball_infonce`, `./test_ball_infonce`):
 

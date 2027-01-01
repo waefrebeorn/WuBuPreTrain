@@ -1,6 +1,6 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Poincaré-ball memory index (tree embedding + hyperbolic k-means + kNN recall, `--ball-memory-index`): [`docs/BALL_MEMORY_INDEX.md`](docs/BALL_MEMORY_INDEX.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Function-level inventory of all 510 WuBuMath exports: [`docs/math/MATH_INVENTORY.md`](docs/math/MATH_INVENTORY.md). Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json). Token-level hyperbolic/Euclidean/spherical curvature router (off by default; CPU A/B measured, GPU gate open): [`docs/CURVATURE_TOKEN_ROUTER.md`](docs/CURVATURE_TOKEN_ROUTER.md).
+Math construct inventory and ranked G1 experiment queue: [`docs/MATH_GAP_MAP.md`](docs/MATH_GAP_MAP.md). Poincaré-ball memory index (tree embedding + hyperbolic k-means + tree-beam kNN recall, `--ball-memory-index`, `--ball-memory-beam`): [`docs/BALL_MEMORY_INDEX.md`](docs/BALL_MEMORY_INDEX.md). Deep equation-level theory inventory: [`docs/math/THEORY_INVENTORY.md`](docs/math/THEORY_INVENTORY.md) and [`research/math_cards_theory.json`](research/math_cards_theory.json). Function-level inventory of all 510 WuBuMath exports: [`docs/math/MATH_INVENTORY.md`](docs/math/MATH_INVENTORY.md). Live-path references are symbol anchors (`path:symbol`) content-checked by `tests/test_math_inventory_refs.py`. Deep core inventory (governance, scoring, Merkle, hive, P2P): [`docs/math/CORE_INVENTORY.md`](docs/math/CORE_INVENTORY.md) and [`research/math_cards_core.json`](research/math_cards_core.json). Token-level hyperbolic/Euclidean/spherical curvature router (off by default; CPU A/B measured, GPU gate open): [`docs/CURVATURE_TOKEN_ROUTER.md`](docs/CURVATURE_TOKEN_ROUTER.md).
 
 Signal, codec, quantum-inspired and register-stacking function-level inventory: [`docs/math/SIGNAL_INVENTORY.md`](docs/math/SIGNAL_INVENTORY.md) (cards: [`research/math_cards_signal.json`](research/math_cards_signal.json); citations, live call sites and counts gated by `tests/test_signal_inventory.py`, gate FG; nested K-ball SSM now WIRED via `--nested-balls`).
 
@@ -12,12 +12,14 @@ Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars ex
 
 Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow checkpoints load with deterministic zero-initialized flow tensors so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
+Layer-family growth preserves all-on per-layer SSM, MoE, curvature-router and nest-rotation blocks and keeps the original loop schedule; Gate G round-trips 2L/2K -> 3L/2K -> 2L/2K at `9.54e-07` logit parity.
+
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; hierarchy-span spans, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
 
-Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
+Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, on by default; CPU+CUDA curvature gradient, shared YaRN frequency helper, fail-closed checkpoint field check; matched-token GPU A/B kept as reported): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
-- **E/H product head split A/B (negative, G1)** — [`docs/PRODUCT_HEAD_SPLIT_AB.md`](docs/PRODUCT_HEAD_SPLIT_AB.md): matched-token T4 A/B from the live Grok checkpoint; split 7.9715 BPC vs baseline 2.4115 (paired delta +5.5600, CI95 +5.4886..+5.6314); stays disabled.
+- **E/H product head split A/B (invalidated, G1)** — [`docs/PRODUCT_HEAD_SPLIT_AB.md`](docs/PRODUCT_HEAD_SPLIT_AB.md): the reported +5.56 BPC negative is invalid (Euclidean heads used the Poincare scale, `c_h=1e-9` was hardcoded, split arms corrupted curvature gradients, `--product-head-split 0` could not reset a resumed split); fixed with configurable `product_euc_curv`, GPU rerun queued in `docs/NOW.md`.
 
 > **`WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format + 123-gate strict regression harness (`STRICT_TIMELESS=1`).** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) achieves **`1.9281 BPC` (`PPL 3.81`)** on the local validation corpus, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core. These base-model numbers are a historical owner-run result; the checkpoint is not shipped in this tree and the numbers are not reproduced by the audit gates — see [`docs/FULL_DEVILS_ADVOCACY_AUDIT.md`](docs/FULL_DEVILS_ADVOCACY_AUDIT.md).
 >
@@ -944,12 +946,15 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
 
 - 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
-- 2026-12-31: wired the Poincare-ball InfoNCE/SupCon auxiliary loss into the live CPU+CUDA trainer (all-on default, zero added params) with deterministic gate FL ([docs/BALL_INFONCE.md](docs/BALL_INFONCE.md)).
+- 2026-12-31: wired the Poincare-ball InfoNCE/SupCon auxiliary loss into the live CPU+CUDA trainer (all-on default, zero added params) with deterministic gate EH ([docs/BALL_INFONCE.md](docs/BALL_INFONCE.md)).
 
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md); Gate EF fixes live Heun steps, exact hidden gradients, matched params and CUDA step seeding.
 
 - 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
+
+- 2027-01-01: all-designs-on audit fixes: removed leftover curv-router FFN tail masks, dropped duplicate nest-rotation init, added shell-router hit/skip counters and explicit Huginn auto-off reporting (`tests/test_all_designs_on.c`, `docs/ALL_DESIGNS_ON.md`).
+
 - 2026-12-31: checkpoint saves persist geodesic decode settings, and legacy `geo_tau` checkpoints infer the layout, restoring full live/archive loads.
 
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
@@ -963,6 +968,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: Gate P eval subprocess timeouts are CPU-budgeted and streaming logits match the sequence path for the default-on designs (Ball-SSM, ball-hops ring, growable Loxo-Rel ring with last-row step).
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
+- 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction and curvature `dc` gradient, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0 and `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7, plus an all-on differentiable-subset FD over Einstein curvature ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
 
 ## Training
 
@@ -978,10 +984,19 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l268-recover-held-kaggle-colab-cluster, swarm-l264-math-block-onball-invariant-probe-fix, swarm-l267-math-conformal-lr-boundary-clip-fix, carry/503bca4ffa, swarm-l275-gap-round-2, swarm-l269-math-ball-euclidparam-projection-fix, swarm-l271-math-ball-flow-matching-aux-fix, swarm-l232-audit-F1-1798704269, swarm-l274-port-bca0939b, swarm-l276-hermes-8258803420-fix, carry/4d7e22c653.
 
-- 2027-01-01: GPU link gate: libwubu_gpu.a host helpers are auto-derived from the kernel device object and link-checked in build_wubu_gpu.sh and trunk.py (scripts/wubu_gpu_link_check.sh).
+- 2027-01-01: GPU link gate hardened: fail-closed on zero host symbols, T-definition TU resolution with archive flags, standalone self-test, in-repo trunk gate `scripts/wubu_gpu_trunk_gate.sh`, regression gate EH (`tests/test_gpu_link_gate.sh`).
 
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
+- 2027-01-01: Gate AU matched-control reference in test_mother_seed_live mirrors the driver's hclip_riem/max_bn2_guard config; test_mother_seed_live 70/0 (docs/DORY_MOTHER_SEED_LIVE.md).
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
 
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
+- 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
+
+- 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
+- 2027-01-01: THEORY_INVENTORY counts/status totals reconciled to the table (9 WIRED / 14 PARTIAL / 11 PRESENT-UNWIRED / 26 MISSING), conformal-clip and confidence-loss citations repointed to the real code, citations marked base-commit-relative, and the boundary K=0 control made capacity-matched; gated by `tests/test_theory_inventory.py`.
+- 2027-01-01: Gate AT instability fixture calibrates its rollback bound from the measured ball norm instead of a hardcoded `max_bn2=0.001` ([docs/LIVE_RL_FRONTIER.md](docs/LIVE_RL_FRONTIER.md)).
+- 2027-01-01: Gate CN (E_POINCARE) partial fix — `wubu_init` defaults `euclidparam_radius` (zeroed configs no longer fail closed with loss -1.0) and `tangent_beta` is threaded through the LLB interior integrator (seq fwd/bwd + step). `test_wubu_pretrain` failing CHECKs 16 -> 12 (docs/ALL_DESIGNS_ON.md).
+
+- 2027-01-01: folded into main: swarm-l295-math-hyperbolic-rmsnorm-rope-fix, swarm-l282-audit-Z-1798738690, swarm-l276-hermes-8258803420-fix, swarm-l341-port-54c44a36, swarm-l335-math-deep-theory-fix, swarm-l322-audit-AT-1798790853, swarm-l332-trunk-gpu-link-gate-fix, swarm-l256-audit-G-1798732547, swarm-l323-audit-AU-1798790941, swarm-l343-port-base-350169a1, swarm-l316-audit-CN-1798790986, swarm-l346-math-product-head-split-ab-fix.

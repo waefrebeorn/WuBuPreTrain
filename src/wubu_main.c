@@ -5991,6 +5991,9 @@ int main(int argc, char **argv)
     unsigned long long block_probe_seed = 0ULL;
     bool   muon_gram_ns       = false;
     uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
+    bool     has_product_head_split = false;
+    float    product_euc_curv = 0.0f;
+    bool     has_product_euc_curv = false;
     uint32_t w4_curv_router = 0u;
     float w4_curv_router_bal = 0.01f, w4_curv_router_curv_max = 0.5f;
     float w4_curv_router_curv_lo = 1e-3f, w4_curv_router_curv_init = 0.05f;
@@ -7623,7 +7626,8 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--lorentz-curv") == 0 && i + 1 < argc)      { lorentz_curv = (float)atof(argv[++i]); has_lorentz_curv = true; }
         else if (strcmp(argv[i], "--lorentz-mix-init") == 0 && i + 1 < argc)  { lorentz_mix_init = (float)atof(argv[++i]); has_lorentz_mix_init = true; }
-        else if (strcmp(argv[i], "--product-head-split") == 0 && i + 1 < argc) w4_product_head_split = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--product-head-split") == 0 && i + 1 < argc) { w4_product_head_split = (uint32_t)atoi(argv[++i]); has_product_head_split = true; }
+        else if (strcmp(argv[i], "--product-euc-curv") == 0 && i + 1 < argc) { product_euc_curv = (float)atof(argv[++i]); has_product_euc_curv = true; }
         else if (strcmp(argv[i], "--shell-topk") == 0 && i + 1 < argc)         w4_shell_topk = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--curv-router") == 0 && i + 1 < argc)        w4_curv_router = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--curv-router-bal") == 0 && i + 1 < argc)    { w4_curv_router_bal = (float)atof(argv[++i]); has_w4_curv_bal = true; }
@@ -8912,7 +8916,7 @@ int main(int argc, char **argv)
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
                 has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u ||
-                w4_product_head_split || any_wave3_override(&w3) ||
+                has_product_head_split || has_product_euc_curv || any_wave3_override(&w3) ||
                 lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init ||
                 euclidparam_embed_flag >= 0 || euclidparam_readout_flag >= 0 ||
                 has_euclidparam_radius) {
@@ -8970,7 +8974,8 @@ int main(int argc, char **argv)
                 if (has_euclidparam_radius)        ov.euclidparam_radius  = euclidparam_radius;
                 if (has_lorentz_curv)     ov.lorentz_curv     = lorentz_curv;
                 if (has_lorentz_mix_init) ov.lorentz_mix_init = lorentz_mix_init;
-                if (w4_product_head_split) ov.product_head_split = w4_product_head_split;
+                if (has_product_head_split) ov.product_head_split = w4_product_head_split;
+                if (has_product_euc_curv) ov.product_euc_curv = product_euc_curv;
                 apply_wave3_overrides(&ov, &w3);
                 wubu_free(&m);
                 if (wubu_load_with_config(&m, resume_path, &ov) != 0) {
@@ -9075,7 +9080,8 @@ int main(int argc, char **argv)
             if (has_euclidparam_radius)        cfg.euclidparam_radius  = euclidparam_radius;
             if (has_lorentz_curv)        cfg.lorentz_curv       = lorentz_curv;
             if (has_lorentz_mix_init)    cfg.lorentz_mix_init   = lorentz_mix_init;
-            if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
+            if (has_product_head_split)  cfg.product_head_split   = w4_product_head_split;
+            if (has_product_euc_curv)    cfg.product_euc_curv     = product_euc_curv;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
             if (geo_audit)               cfg.geo_audit            = 1u;
             if (has_geo_audit_every)     cfg.geo_audit_every      = geo_audit_every;
