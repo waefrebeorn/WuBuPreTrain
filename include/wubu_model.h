@@ -509,6 +509,7 @@ typedef struct {
     double conformal_lr_exp;         /* conformal LR exponent; 0 disables the scaling */
     bool   clip_boundary_invariant;  /* per-coordinate conformal tangent clip */
     double max_tangent_norm;         /* Riemannian tangent clip bound (<=0 disables) */
+    double conformal_lr_floor;       /* positive floor on (1 - c x^2); prevents freezing */
     int    eval_every;
     int    eval_batches;
     uint64_t seed;
@@ -591,6 +592,9 @@ typedef struct {
     double beta2;         /* second-moment decay */
     double eps;           /* denominator epsilon */
     double weight_decay;  /* decoupled weight-decay coefficient (<=0 disables) */
+    double conformal_lr_exp;   /* conformal LR damping exponent (<=0 disables) */
+    double max_tangent_norm;   /* conformal tangent clip bound (<=0 disables) */
+    double conformal_lr_floor; /* positive lower clamp on (1 - c x^2) */
 } WuBuAdamWConfig;
 
 /* Muon / Riemannian-Muon hyperparameters shared by the CPU training loop and
@@ -873,6 +877,9 @@ static inline WuBuAdamWConfig wubu_adamw_config_default(void)
     cfg.beta2 = 0.95;
     cfg.eps = 1e-8;
     cfg.weight_decay = 0.01;
+    cfg.conformal_lr_exp = 0.0;
+    cfg.max_tangent_norm = 0.0;
+    cfg.conformal_lr_floor = 0.0;
     return cfg;
 }
 

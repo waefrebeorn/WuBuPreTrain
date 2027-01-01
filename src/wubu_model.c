@@ -1984,6 +1984,7 @@ typedef struct {
     double curv_c;
     double lr_exp;
     double max_tangent_norm;
+    double lr_floor;
 } WuBuConformalOpt;
 
 static void wubu_adamw_range_conformal(float *params, float *opt_m, float *opt_v,
@@ -1996,20 +1997,14 @@ static void wubu_adamw_range_conformal(float *params, float *opt_m, float *opt_v
     const double c = co ? co->curv_c : 0.0;
     const double lr_exp = co ? co->lr_exp : 0.0;
     const double max_tn = co ? co->max_tangent_norm : 0.0;
+    const double lr_floor = co ? co->lr_floor : 0.0;
     const double om1 = 1.0 - beta1;
     const double om2 = 1.0 - beta2;
     for (size_t i = 0; i < n; i++) {
         double p = (double)params[i];
-        double t = 1.0;
-        if (c > 0.0 && isfinite(p)) {
-            t = 1.0 - c * p * p;
-            if (!(t > 1e-12)) t = 1e-12;
-            if (t > 1.0) t = 1.0;
-        }
         double g = grad[i] * clip_scale;
-        if (max_tn > 0.0 && c > 0.0 && isfinite(g)) {
-            double rn = fabs(g) * t * 0.5;   /* |g| / lambda(x) */
-            if (rn > max_tn) g *= max_tn / rn;
+        if (c > 0.0 && max_tn > 0.0) {
+            g = wubu_riem_clip_tangent_coord_min(c, p, g, max_tn, lr_floor);
         }
         double mv = beta1 * (double)opt_m[i] + om1 * g;
         double vv = beta2 * (double)opt_v[i] + om2 * g * g;
@@ -2017,8 +2012,7 @@ static void wubu_adamw_range_conformal(float *params, float *opt_m, float *opt_v
         opt_v[i] = (float)vv;
         double lr_i = step_lr;
         if (lr_exp != 0.0 && c > 0.0) {
-            double f = (lr_exp == 1.0) ? t : pow(t, lr_exp);
-            if (isfinite(f) && f >= 0.0) lr_i *= (f > 1.0) ? 1.0 : f;
+            lr_i *= wubu_riem_conformal_lr_scale_min(c, p, lr_exp, lr_floor);
         }
         if (do_wd) p *= wd_mul;
         p -= lr_i * mv / (sqrt(vv * inv_bc2) + eps);
@@ -11326,6 +11320,8 @@ void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
     conformal_opt.lr_exp = (m->cfg.euclidean_mode == 0u) ? conformal_lr_exp : 0.0;
     conformal_opt.max_tangent_norm =
         (m->cfg.euclidean_mode == 0u) ? max_tangent_norm : 0.0;
+    conformal_opt.lr_floor =
+        (m->cfg.euclidean_mode == 0u) ? cfg->conformal_lr_floor : 0.0;
 #define wubu_adamw_range_simd(p_, m_, v_, g_, n_, cs_, b1_, b2_, ib2_, slr_, e_, wm_, dw_) \
     wubu_adamw_range_dispatch((p_), (m_), (v_), (g_), (n_), (cs_), (b1_), (b2_), \
                               (ib2_), (slr_), (e_), (wm_), (dw_), &conformal_opt)
@@ -11906,6 +11902,8 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
 {
     WuBuAdamWConfig adamw_cfg = wubu_adamw_config_default();
     adamw_cfg.weight_decay = weight_decay;
+    adamw_cfg.conformal_lr_floor =
+        (tcfg && tcfg->conformal_lr_floor > 0.0) ? tcfg->conformal_lr_floor : 0.0;
     const size_t L_phys = wubu_phys_layers(&m->cfg);
 
     /* Vectorized global gradient norm + non-finite spike step-skip guard (W2500-1531, W2500-0632) */

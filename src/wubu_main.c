@@ -5829,6 +5829,7 @@ int main(int argc, char **argv)
     double conformal_lr_exp   = 1.0;
     bool   clip_boundary_invariant = true;
     double max_tangent_norm   = 2.0;
+    double conformal_lr_floor = 0.05;
     bool   eval_carry         = false;
     size_t eval_carry_tokens  = 0u;
     const char *ctx_schedule_cli = NULL;
@@ -7243,6 +7244,14 @@ int main(int argc, char **argv)
             }
             max_tangent_norm = v;
         }
+        else if (strcmp(argv[i], "--conformal-lr-floor") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (!isfinite(v) || v <= 0.0 || v > 1.0) {
+                fprintf(stderr, "ERROR: --conformal-lr-floor must be finite in (0, 1]\n");
+                return 2;
+            }
+            conformal_lr_floor = v;
+        }
         else if (strcmp(argv[i], "--gyro-norm-clip") == 0 && i + 1 < argc) {
             w3.gyro_norm_clip = (float)atof(argv[++i]); w3.has_gyro_norm_clip = 1;
         }
@@ -8391,6 +8400,9 @@ int main(int argc, char **argv)
         }
         if (gpu_seq + 1u > gpu_ntok) gpu_seq = gpu_ntok - 1u;
         WuBuAdamWConfig gpu_adamw = wubu_adamw_config_default();
+        gpu_adamw.conformal_lr_exp = conformal_lr ? conformal_lr_exp : 0.0;
+        gpu_adamw.max_tangent_norm = clip_boundary_invariant ? max_tangent_norm : 0.0;
+        gpu_adamw.conformal_lr_floor = conformal_lr_floor;
         WuBuGpuModelStepResult gmres;
         int gpu_rc = wubu_gpu_model_train_step(&gpu_model, gpu_tokens, gpu_ntok,
                                                gpu_seq, lr > 0.0 ? lr : 1e-3,
@@ -8999,6 +9011,7 @@ int main(int argc, char **argv)
         tc.conformal_lr_exp    = conformal_lr_exp;
         tc.clip_boundary_invariant = clip_boundary_invariant;
         tc.max_tangent_norm    = max_tangent_norm;
+        tc.conformal_lr_floor  = conformal_lr_floor;
         tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
         tc.ctx_schedule   = ctx_schedule_cli;

@@ -19,6 +19,7 @@
 extern "C" {
 #include "wubu_ball_ssm.h"
 }
+#include "wubu_riemann_opt.h"
 
 /* Warp free block-wide sum reduction that works for any block size. */
 static __device__ __forceinline__ float wubu_block_sum(float val, float *smem,
@@ -3825,21 +3826,17 @@ __global__ void wubu_t_adamw_kernel(float *params, float *om, float *ov,
                                     double inv_bc2, double step_lr, double eps,
                                     double wd_mul, int do_wd,
                                     double conformal_c, double conformal_exp,
-                                    double max_tangent_norm)
+                                    double max_tangent_norm,
+                                    double conformal_lr_floor)
 {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
          i < n; i += (size_t)gridDim.x * blockDim.x) {
         double p = (double)params[i];
-        double t = 1.0;
-        if (conformal_c > 0.0 && isfinite(p)) {
-            t = 1.0 - conformal_c * p * p;
-            if (!(t > 1e-12)) t = 1e-12;
-            if (t > 1.0) t = 1.0;
-        }
         double g = (double)grad[i] * clip_scale;
-        if (max_tangent_norm > 0.0 && conformal_c > 0.0 && isfinite(g)) {
-            double rn = fabs(g) * t * 0.5;   /* |g| / lambda(x) */
-            if (rn > max_tangent_norm) g *= max_tangent_norm / rn;
+        if (conformal_c > 0.0 && max_tangent_norm > 0.0) {
+            g = wubu_riem_clip_tangent_coord_min(conformal_c, p, g,
+                                                 max_tangent_norm,
+                                                 conformal_lr_floor);
         }
         double m = beta1 * (double)om[i] + (1.0 - beta1) * g;
         double v = beta2 * (double)ov[i] + (1.0 - beta2) * g * g;
@@ -3847,8 +3844,9 @@ __global__ void wubu_t_adamw_kernel(float *params, float *om, float *ov,
         ov[i] = (float)v;
         double lr_i = step_lr;
         if (conformal_exp != 0.0 && conformal_c > 0.0) {
-            double f = (conformal_exp == 1.0) ? t : pow(t, conformal_exp);
-            if (isfinite(f) && f >= 0.0) lr_i *= (f > 1.0) ? 1.0 : f;
+            lr_i *= wubu_riem_conformal_lr_scale_min(conformal_c, p,
+                                                     conformal_exp,
+                                                     conformal_lr_floor);
         }
         if (do_wd) p *= wd_mul;
         p -= lr_i * (m / (sqrt(v * inv_bc2) + eps));
@@ -5186,6 +5184,7 @@ struct WuBuGpuTrainer {
     int clip_boundary_on;
     double clip_boundary_max;
     double conformal_c;
+    double conformal_lr_floor;
     int ep_embed, ep_readout;
     double ep_curv;
     float *d_ep_emb;          /* V * D mapped embedding rows (EuclidParam) */
@@ -5526,7 +5525,7 @@ static int wubu_cuda_adamw_seg(WuBuGpuTrainer *tr, const float *grad,
     wubu_t_adamw_kernel<<<grid, block>>>(
         tr->d_params + off, tr->d_m + off, tr->d_v + off, grad + off, len,
         clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd,
-        conformal_c, conformal_exp, max_tn);
+        conformal_c, conformal_exp, max_tn, tr->conformal_lr_floor);
     return cuda_launch_checked();
 }
 
@@ -8130,17 +8129,20 @@ extern "C" int wubu_cuda_trainer_set_conformal(WuBuGpuTrainer *tr, int conformal
                                                double conformal_lr_exp,
                                                int clip_boundary,
                                                double max_tangent_norm,
-                                               double curvature)
+                                               double curvature,
+                                               double conformal_lr_floor)
 {
     if (!tr) return -1;
     if (!isfinite(conformal_lr_exp) || conformal_lr_exp < 0.0) return -1;
     if (!isfinite(max_tangent_norm) || max_tangent_norm < 0.0) return -1;
     if (!isfinite(curvature) || curvature < 0.0) return -1;
+    if (!isfinite(conformal_lr_floor) || conformal_lr_floor < 0.0) return -1;
     tr->conformal_lr_on = conformal_lr ? 1 : 0;
     tr->conformal_lr_exp = conformal_lr_exp;
     tr->clip_boundary_on = clip_boundary ? 1 : 0;
     tr->clip_boundary_max = max_tangent_norm;
     tr->conformal_c = curvature;
+    tr->conformal_lr_floor = conformal_lr_floor;
     return 0;
 }
 

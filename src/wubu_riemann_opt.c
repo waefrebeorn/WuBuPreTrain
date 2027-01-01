@@ -948,15 +948,7 @@ double wubu_riem_tangent_norm(double c, const double *x, const double *v, size_t
  *   (lambda(0)/lambda(x))^exponent = (1 - c x^2)^exponent. */
 double wubu_riem_conformal_lr_scale(double c, double x, double exponent)
 {
-    if (!isfinite(exponent) || exponent == 0.0) return 1.0;
-    if (!isfinite(c) || c <= 0.0 || !isfinite(x)) return 1.0;
-    double t = 1.0 - c * x * x;
-    if (!(t > 1e-12)) t = 1e-12;
-    if (t > 1.0) t = 1.0;
-    double v = (exponent == 1.0) ? t : pow(t, exponent);
-    if (!isfinite(v) || v < 0.0) v = 0.0;
-    if (v > 1.0) v = 1.0;
-    return v;
+    return wubu_riem_conformal_lr_scale_min(c, x, exponent, 0.0);
 }
 
 /* Conformal tangent clip from WuBuMath wubu_hclip.c, per coordinate.  The
@@ -974,17 +966,9 @@ double wubu_riem_clip_tangent_coords(double c, const double *x, double *g,
         double xi = x[i];
         double gi = g[i];
         if (!isfinite(xi) || !isfinite(gi)) { g[i] = 0.0; continue; }
-        double t = 1.0 - c * xi * xi;
-        if (!(t > 1e-12)) t = 1e-12;
-        if (t > 1.0) t = 1.0;
-        double lam = 2.0 / t;
-        if (!isfinite(lam) || !(lam > 0.0)) lam = 2.0;
-        double rn = fabs(gi) / lam;
-        if (rn > max_norm) {
-            double s = max_norm / rn;
-            g[i] = gi * s;
-            rn = max_norm;
-        }
+        g[i] = wubu_riem_clip_tangent_coord_min(c, xi, gi, max_norm, 0.0);
+        double t = wubu_riem_conformal_t_min(c, xi, 0.0);
+        double rn = fabs(g[i]) / (2.0 / t);
         if (rn > worst) worst = rn;
     }
     return isfinite(worst) ? worst : DBL_MAX;
