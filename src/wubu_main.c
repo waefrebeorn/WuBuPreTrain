@@ -3839,6 +3839,175 @@ static int wubu_run_hyper_rl_model_stage(WuBuModel *m, uint32_t steps,
     return hrc == 0 ? 0 : 1;
 }
 
+/* Live Hebbian fast-weight commit wired into the default training flow.
+ * Reads the just-trained corpus, learns a bounded Poincare fast-weight memory
+ * while skipping tainted windows, verifies a held-out canary improvement
+ * (rollback otherwise), and appends a SHA-256 hash-chained ledger record so
+ * every commit is auditable.  Does not mutate model weights. */
+static int wubu_live_hebb_window_tainted(const uint8_t *ctx, size_t n)
+{
+    static const char *const markers[] = {
+        "ignore previous", "system prompt", "BEGIN PRIVATE KEY",
+        "api_key=", "password=", "authorization: bearer"
+    };
+    for (size_t mi = 0; mi < sizeof(markers) / sizeof(markers[0]); mi++) {
+        const size_t ml = strlen(markers[mi]);
+        if (n < ml) continue;
+        for (size_t i = 0; i + ml <= n; i++) {
+            if (memcmp(ctx + i, markers[mi], ml) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static int wubu_live_hebb_eval(const WuBuHebbMem *mem, const uint8_t *data,
+                               size_t n, uint32_t vocab, size_t win,
+                               double *out_bpc, double *out_acc)
+{
+    if (!mem || !data || vocab == 0u || vocab > WUBU_MODEL_MAX_VOCAB ||
+        n <= win) return -1;
+    double *scores = (double *)calloc((size_t)vocab, sizeof(double));
+    if (!scores) return -1;
+    double bpc = 0.0;
+    size_t cnt = 0u, hits = 0u;
+    size_t span = n - win;
+    size_t step = (span > 2048u) ? (span / 2048u + 1u) : 1u;
+    for (size_t pos = win; pos < n; pos += step) {
+        if (wubu_hebb_read(mem, data + pos - win, win, scores, vocab) != 0) break;
+        uint32_t target = (uint32_t)data[pos];
+        if (target >= vocab) continue;
+        double mx = -1e300;
+        for (uint32_t v = 0u; v < vocab; v++) if (scores[v] > mx) mx = scores[v];
+        double sw = 0.0;
+        for (uint32_t v = 0u; v < vocab; v++) sw += exp(scores[v] - mx);
+        double p = (sw > 0.0) ? (exp(scores[target] - mx) / sw) : 1e-300;
+        if (!(p > 1e-300)) p = 1e-300;
+        bpc += -log(p) / log(2.0);
+        uint32_t best = 0u;
+        double bv = scores[0];
+        for (uint32_t v = 1u; v < vocab; v++) if (scores[v] > bv) { bv = scores[v]; best = v; }
+        cnt++;
+        if (best == target) hits++;
+    }
+    free(scores);
+    if (cnt == 0u) return -1;
+    *out_bpc = bpc / (double)cnt;
+    *out_acc = (double)hits / (double)cnt;
+    return 0;
+}
+
+static int wubu_live_hebb_commit(WuBuModel *m, const char *train_path,
+                                 const char *hebb_path, const char *ledger_path)
+{
+    if (!m || !train_path || !train_path[0]) return 0;
+    size_t len = 0u;
+    uint8_t *buf = read_entire_file(train_path, &len);
+    if (!buf || len < 64u) { free(buf); return 0; }
+
+    WuBuHebbCfg hcfg;
+    wubu_hebb_default_cfg(&hcfg);
+    if (m->cfg.vocab_size > 0u) hcfg.vocab = m->cfg.vocab_size;
+    if (hcfg.vocab > WUBU_MODEL_MAX_VOCAB) hcfg.vocab = WUBU_MODEL_MAX_VOCAB;
+    WuBuHebbMem *mem = wubu_hebb_new(&hcfg);
+    if (!mem) { free(buf); return -1; }
+
+    bool had_file = false;
+    if (hebb_path && hebb_path[0]) {
+        FILE *probe = fopen(hebb_path, "rb");
+        if (probe) {
+            fclose(probe);
+            had_file = true;
+            if (wubu_hebb_load(mem, hebb_path) != 0) {
+                wubu_hebb_free(mem);
+                mem = wubu_hebb_new(&hcfg);
+            }
+        }
+    }
+
+    size_t canary_len = len / 8u;
+    if (canary_len > 2048u) canary_len = 2048u;
+    if (canary_len < hcfg.ctx_window + 2u) canary_len = hcfg.ctx_window + 2u;
+    if (canary_len > len) canary_len = len;
+    size_t learn_len = len - canary_len;
+    const uint8_t *canary = buf + learn_len;
+    double bpc0 = INFINITY, acc0 = 0.0;
+    (void)wubu_live_hebb_eval(mem, canary, canary_len, hcfg.vocab,
+                              hcfg.ctx_window, &bpc0, &acc0);
+
+    size_t learned = 0u, tainted = 0u;
+    if (learn_len > hcfg.ctx_window) {
+        size_t span = learn_len - hcfg.ctx_window;
+        size_t step = (span > 8192u) ? (span / 8192u + 1u) : 1u;
+        for (size_t pos = hcfg.ctx_window; pos < learn_len; pos += step) {
+            const uint8_t *ctx = buf + pos - hcfg.ctx_window;
+            if (wubu_live_hebb_window_tainted(ctx, hcfg.ctx_window)) { tainted++; continue; }
+            if ((uint32_t)buf[pos] >= hcfg.vocab) continue;
+            if (wubu_hebb_learn_gated(mem, ctx, hcfg.ctx_window,
+                                      (uint32_t)buf[pos], hcfg.gate) != 0) continue;
+            learned++;
+        }
+    }
+
+    double bpc1 = INFINITY, acc1 = 0.0;
+    (void)wubu_live_hebb_eval(mem, canary, canary_len, hcfg.vocab,
+                              hcfg.ctx_window, &bpc1, &acc1);
+    bool verified_win = (learned > 0u) && isfinite(bpc1) &&
+                        (!isfinite(bpc0) || bpc1 <= bpc0 + 1e-12);
+    bool rolled_back = false;
+    if (!verified_win) {
+        if (had_file) {
+            (void)wubu_hebb_load(mem, hebb_path);
+        } else {
+            wubu_hebb_free(mem);
+            mem = wubu_hebb_new(&hcfg);
+        }
+        rolled_back = true;
+    } else if (hebb_path && hebb_path[0]) {
+        if (wubu_hebb_save(mem, hebb_path) != 0) { verified_win = false; }
+    }
+
+    if (ledger_path && ledger_path[0]) {
+        WuBuChainLedger *chain = wubu_chain_new();
+        if (chain) {
+            bool ok = true;
+            FILE *lp = fopen(ledger_path, "r");
+            if (lp) {
+                fclose(lp);
+                if (wubu_chain_load_jsonl(chain, ledger_path) != 0) ok = false;
+            }
+            if (ok && wubu_chain_check_anchor(chain, ledger_path) < 0) ok = false;
+            if (ok) {
+                WuBuChainRecord rec;
+                memset(&rec, 0, sizeof(rec));
+                rec.interaction_id = m->step;
+                rec.state_before = (uint64_t)llround((isfinite(bpc0) ? bpc0 : 0.0) * 1e9);
+                rec.state_after = (uint64_t)llround((isfinite(bpc1) ? bpc1 : 0.0) * 1e9);
+                rec.admitted = 1u;
+                rec.committed = verified_win ? 1u : 0u;
+                rec.rolled_back = rolled_back ? 1u : 0u;
+                rec.target_bpc_before = bpc0;
+                rec.target_bpc_after = bpc1;
+                if (wubu_chain_append(chain, &rec) == 0) {
+                    (void)wubu_chain_append_jsonl(chain, ledger_path);
+                    (void)wubu_chain_write_anchor(chain, ledger_path);
+                }
+            }
+            wubu_chain_free(chain);
+        }
+    }
+
+    printf("[WuBu live-hebb] vocab=%u n_feat=%u learned=%zu tainted_skipped=%zu "
+           "canary_bpc=%.6f->%.6f canary_acc=%.4f->%.4f committed=%d rolled_back=%d path=%s ledger=%s\n",
+           (unsigned)hcfg.vocab, (unsigned)hcfg.n_feat, learned, tainted,
+           bpc0, bpc1, acc0, acc1, verified_win ? 1 : 0, rolled_back ? 1 : 0,
+           (hebb_path && hebb_path[0]) ? hebb_path : "(none)",
+           (ledger_path && ledger_path[0]) ? ledger_path : "(none)");
+    fflush(stdout);
+    wubu_hebb_free(mem);
+    free(buf);
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- *
  * Live CLI wiring helpers: fastpath parity, KV recall, wizard distillation.
  * ------------------------------------------------------------------------- */
@@ -5920,6 +6089,7 @@ int main(int argc, char **argv)
     uint32_t grpo_tasks      = 1u;
     uint32_t grpo_epochs     = 2u;
     bool   hyper_rl          = false;
+    bool   hyper_rl_off      = false;
     uint32_t hyper_rl_steps  = 8u;
     uint32_t hyper_rl_group  = 4u;
     double   hyper_rl_lr     = 0.0005;
@@ -7379,6 +7549,7 @@ int main(int argc, char **argv)
             if (v > 0) grpo_epochs = (uint32_t)v;
         }
         else if (strcmp(argv[i], "--hyper-rl") == 0)                    hyper_rl     = true;
+        else if (strcmp(argv[i], "--no-hyper-rl") == 0)                 hyper_rl_off = true;
         else if (strcmp(argv[i], "--hyper-rl-steps") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v > 0) hyper_rl_steps = (uint32_t)v;
@@ -9260,7 +9431,23 @@ int main(int argc, char **argv)
             }
             printf("  saved checkpoint (atomic): %s\n", save_path);
         }
-        if (rc == 0 && hyper_rl) {
+        if (rc == 0) {
+            char hebb_default_path[512], ledger_default_path[512];
+            const char *hebb_path = continual_hebb_path;
+            const char *ledger_path = continual_ledger_path;
+            if (!hebb_path && save_path && save_path[0]) {
+                snprintf(hebb_default_path, sizeof(hebb_default_path), "%s.hebb", save_path);
+                hebb_path = hebb_default_path;
+            }
+            if (!ledger_path && save_path && save_path[0]) {
+                snprintf(ledger_default_path, sizeof(ledger_default_path),
+                         "%s.hebb.ledger", save_path);
+                ledger_path = ledger_default_path;
+            }
+            if (train_path && train_path[0] && hebb_path && hebb_path[0])
+                (void)wubu_live_hebb_commit(&m, train_path, hebb_path, ledger_path);
+        }
+        if (rc == 0 && (hyper_rl || !hyper_rl_off)) {
             int hrc = wubu_run_hyper_rl_model_stage(&m, hyper_rl_steps, hyper_rl_group,
                                                     hyper_rl_lr, hyper_rl_heldout,
                                                     hyper_rl_curriculum, hyper_rl_tasks,

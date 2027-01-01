@@ -149,3 +149,27 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l250_north_star_fix: GOAL G7 | OUTCOME win | METRIC roadmap_reviewer_defects 7 -> 0 (worker-reported)
 - swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
 - swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
+- swarm_l252_all_designs_runtime_compose: GOAL model | OUTCOME win | METRIC all_designs_composed 3 -> 7 (layer transport + nest SO(d) under Huginn/K>1 CPU fwd/bwd + step_token, MP-2S over AdamW, Hebb+ledger and HyperRL default in live train; `make test_all_designs_compose` + Gate FK).
+
+## Migrating the live trainer to the composed all-designs model (lane l252)
+
+The live trainer (owned by swarm_l227_all_designs_on, `/workspace/wubu-live`) must
+be migrated by its owner after this lane folds into main; do not write to
+`/workspace/wubu-live` from other lanes.
+
+1. `cd /workspace/wubu-live && /home/box/wubu_swarm_ctl/bin/wubu-sync`
+2. `make -j2 wubu-fast` (compile check; also `./scripts/check_all_headers.sh`)
+3. Back up: `cp checkpoints/wubu.wubu checkpoints/wubu.pre-compose.wubu`
+4. Resume the existing checkpoint (saved config keeps `nest_transition=0`;
+   layer transport now runs under Huginn and `n_loops>1`):
+   `./wubu_fast --resume checkpoints/wubu.wubu --train <corpus> --val <val> --steps <N> --batch <B> --workers <W> --gpu-backend cpu --save checkpoints/wubu.wubu --save-opt`
+   (substitute the trainer's current corpus/flags; `--no-hyper-rl` disables the
+   new default post-train HyperRL stage; Hebbian sidecar + ledger default to
+   `<save>.hebb` and `<save>.hebb.ledger`).
+5. To activate the learned SO(d) nest transition on the live weights, start a
+   fresh combined run with the new defaults (the nest rotation block is a new
+   parameter tensor, so an old checkpoint cannot gain it without retraining):
+   `./wubu_fast --train <corpus> --val <val> --scale base --steps <N> --batch <B> --workers <W> --save checkpoints/wubu.combined.wubu --save-opt`
+   and publish it when its per-domain BPC/scorecard is ready.
+6. Verify the composed default path with `make test_all_designs_compose &&
+   ./test_all_designs_compose` and `./scripts/check_all_headers.sh`.
