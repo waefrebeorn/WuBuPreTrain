@@ -353,6 +353,10 @@ typedef struct {
     int            ball_flow_steps;
     bool           has_ball_flow_noise;
     double         ball_flow_noise;
+    bool           has_ball_vae_weight;
+    double         ball_vae_weight;
+    bool           has_ball_vae_sigma;
+    double         ball_vae_sigma;
 } WuBuCliTrainOverrides;
 
 /* Parse --ssm-layers <mask|ratio>:
@@ -454,6 +458,8 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
     if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
     if (o->has_ball_flow_noise)  cfg->ball_flow_noise  = (float)o->ball_flow_noise;
+    if (o->has_ball_vae_weight)  cfg->ball_vae_weight  = (float)o->ball_vae_weight;
+    if (o->has_ball_vae_sigma)   cfg->ball_vae_sigma   = (float)o->ball_vae_sigma;
 }
 
 static bool build_dist_peers(char *buf, size_t cap, const char *host, int port, int world)
@@ -3115,6 +3121,7 @@ static void print_usage(const char *prog)
            "             [--ball-infonce-weight W] [--ball-infonce-temp T] [--ball-infonce-stride S]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
            "             [--ball-flow-weight F] [--ball-flow-steps N] [--ball-flow-noise F]\n"
+           "             [--ball-vae-weight F] [--ball-vae-sigma F]\n"
 "             [--patch-mode fixed|entropy] [--patch-max-bytes N] [--patch-ctx-scale F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
 "             [--logit-softcap F] [--ema-decay F]\n"
@@ -5727,6 +5734,10 @@ int main(int argc, char **argv)
     double shell_spread_lambda = 0.0;
     bool   has_entail_cone_weight = false;
     double entail_cone_weight = 0.0;
+    bool   has_ball_vae_weight = false;
+    double ball_vae_weight = 0.0;
+    bool   has_ball_vae_sigma = false;
+    double ball_vae_sigma = 0.05;
     bool   has_entail_cone_aperture = false;
     double entail_cone_aperture = 0.0;
     bool   has_ball_infonce_weight = false;
@@ -6563,6 +6574,16 @@ int main(int argc, char **argv)
             if (entail_cone_weight < 0.0) entail_cone_weight = 0.0;
             has_entail_cone_weight = true;
         }
+        else if (strcmp(argv[i], "--ball-vae-weight") == 0 && i + 1 < argc) {
+            ball_vae_weight = atof(argv[++i]);
+            if (!(ball_vae_weight >= 0.0)) ball_vae_weight = 0.0;
+            has_ball_vae_weight = true;
+        }
+        else if (strcmp(argv[i], "--ball-vae-sigma") == 0 && i + 1 < argc) {
+            ball_vae_sigma = atof(argv[++i]);
+            if (!(ball_vae_sigma > 0.0) || ball_vae_sigma > 2.0) ball_vae_sigma = 0.05;
+            has_ball_vae_sigma = true;
+        }
         else if (strcmp(argv[i], "--entail-cone-aperture") == 0 && i + 1 < argc) {
             entail_cone_aperture = atof(argv[++i]);
             if (!(entail_cone_aperture > 0.0) || entail_cone_aperture > 1.5707963267948966)
@@ -7020,6 +7041,17 @@ int main(int argc, char **argv)
             pretrain_ov.ball_flow_weight = atof(argv[++i]);
             if (pretrain_ov.ball_flow_weight < 0.0) pretrain_ov.ball_flow_weight = 0.0;
             pretrain_ov.has_ball_flow_weight = true;
+        }
+        else if (strcmp(argv[i], "--ball-vae-weight") == 0 && i + 1 < argc) {
+            pretrain_ov.ball_vae_weight = atof(argv[++i]);
+            if (!(pretrain_ov.ball_vae_weight >= 0.0)) pretrain_ov.ball_vae_weight = 0.0;
+            pretrain_ov.has_ball_vae_weight = true;
+        }
+        else if (strcmp(argv[i], "--ball-vae-sigma") == 0 && i + 1 < argc) {
+            pretrain_ov.ball_vae_sigma = atof(argv[++i]);
+            if (!(pretrain_ov.ball_vae_sigma > 0.0) || pretrain_ov.ball_vae_sigma > 2.0)
+                pretrain_ov.ball_vae_sigma = 0.05;
+            pretrain_ov.has_ball_vae_sigma = true;
         }
         else if (strcmp(argv[i], "--entail-cone-aperture") == 0 && i + 1 < argc) {
             pretrain_ov.entail_cone_aperture = atof(argv[++i]);
@@ -8431,6 +8463,8 @@ int main(int argc, char **argv)
         if (has_ball_infonce_weight) gpu_cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) gpu_cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) gpu_cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+        if (has_ball_vae_weight) gpu_cfg.ball_vae_weight = (float)ball_vae_weight;
+        if (has_ball_vae_sigma) gpu_cfg.ball_vae_sigma = (float)ball_vae_sigma;
         if (has_shell_schedule_warmup) gpu_cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) gpu_cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
@@ -8740,6 +8774,8 @@ int main(int argc, char **argv)
             if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+            if (has_ball_vae_weight) m.cfg.ball_vae_weight = (float)ball_vae_weight;
+            if (has_ball_vae_sigma) m.cfg.ball_vae_sigma = (float)ball_vae_sigma;
             if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
             if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
@@ -8885,6 +8921,8 @@ int main(int argc, char **argv)
             if (has_ball_infonce_weight) cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+            if (has_ball_vae_weight) cfg.ball_vae_weight = (float)ball_vae_weight;
+            if (has_ball_vae_sigma) cfg.ball_vae_sigma = (float)ball_vae_sigma;
             if (has_shell_schedule_warmup) cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
             if (has_shell_schedule_decay) cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) cfg.curv_init_frac = (float)curv_init_frac;
@@ -10468,6 +10506,8 @@ int main(int argc, char **argv)
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+        if (has_ball_vae_weight) m.cfg.ball_vae_weight = (float)ball_vae_weight;
+        if (has_ball_vae_sigma) m.cfg.ball_vae_sigma = (float)ball_vae_sigma;
         if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
@@ -10715,6 +10755,8 @@ int main(int argc, char **argv)
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+        if (has_ball_vae_weight) m.cfg.ball_vae_weight = (float)ball_vae_weight;
+        if (has_ball_vae_sigma) m.cfg.ball_vae_sigma = (float)ball_vae_sigma;
         if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;

@@ -303,6 +303,11 @@ typedef struct WuBuConfig {
     float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
     uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */
     float    ball_flow_noise;          /* tangent-noise sigma on the ball (CLI --ball-flow-noise) */
+    /* Hyperbolic variational bottleneck on the final hidden state
+     * (all-designs default ON): reparameterize h -> exp_mu(sigma*eps) on the
+     * ball and add the closed-form Poincare KL to the loss. */
+    float    ball_vae_weight;          /* KL loss weight (0 disables, CLI --ball-vae-weight) */
+    float    ball_vae_sigma;           /* tangent-noise sigma on the ball (CLI --ball-vae-sigma) */
 } WuBuConfig;
 
 /* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
