@@ -976,3 +976,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: GPU link gate: libwubu_gpu.a host helpers are auto-derived from the kernel device object and link-checked in build_wubu_gpu.sh and trunk.py (scripts/wubu_gpu_link_check.sh).
 
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
+- 2027-01-01: Gate AU matched-control reference in test_mother_seed_live mirrors the driver's hclip_riem/max_bn2_guard config; test_mother_seed_live 70/0 (docs/DORY_MOTHER_SEED_LIVE.md).
