@@ -123,28 +123,24 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate F1
-- Fold swarm-l213-audit-S-1798705859 into main (editing README.md, docs/GEODESIC_SHARED_DECODING.md, src/wubu_model.c, tests/test_ckpt_compat_gate.py)
-- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing README.md, docs/ALL_DESIGNS_ON.md, docs/math/TESTS_INVENTORY.md, include/wubu_ball_attn.h, include/wubu_model.h)
+- Fix failing gate F1 (editing tests/test_live_rl.c)
+- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing src/wubu_model.c)
 - Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_model.h, include/wubu_space.h)
-- Make every enabled WuBu design actually run together (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/LAYER_CURVATURE_TRANSPORT.md, docs/MP2S_PILOT.md)
-- Fix failing gate P (editing include/wubu_model.h, src/wubu_model.c)
 - Fix failing gate G (editing src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c, src/wubu_space.c)
-- Wire the owner entailment-cone consistency loss for hierarchical context pairs (editing README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, include/wubu_model.h, scripts/check_all_headers.sh)
-- Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
-- Follow up Hermes: stack-winners (editing src/wubu_space.c)
+- Follow up Hermes: stack-winners (editing src/wubu_model.c, src/wubu_space.c)
 - Fix review findings: Encode WuBuMath block invariants as a live real-transformer-block probe (editing include/wubu_block_probe.h, include/wubu_model.h, src/wubu_block_probe.c, src/wubu_model.c, tests/test_block_probe.c)
-- Fix failing gate AJ
+- Fix failing gate AJ (editing src/wubu_wizard_distill.c)
 - Deploy checkpoint fix to live training and restore the latest saved model
-- Fix review findings: Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer
+- Fix review findings: Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing README.md, docs/CONFORMAL_LR_BOUNDARY_CLIP.md, include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_backend.c)
+- Fix review findings: Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss
+- Restore held Kaggle and Colab GPU training
+- Fix review findings: Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping
+- Fix review findings: Add a configurable multi-hop geodesic message-passing block over the context window (editing tests/test_ball_attn.c, tests/test_ball_multihop.c)
+- Fix review findings: Fix reloading grown WuBu checkpoints and enable all designs on resume
+- Fix review findings: Turn on every WuBu design + retrain from scratch
 
 ## Recent results
-- swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
-- swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
-- swarm_l252_all_designs_runtime_compose: GOAL model | OUTCOME win | METRIC all_designs_composed 3 -> 7 (layer transport + nest SO(d) under Huginn/K>1 CPU fwd/bwd + step_token, MP-2S over AdamW, Hebb+ledger and HyperRL default in live train; `make test_all_designs_compose` + Gate FK).
-- swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
-- swarm_l247_port_c9d32ec4: GOAL G5 | OUTCOME win | METRIC merge_build_exit 1 -> 0 (worker-reported)
 - swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
 - swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
 - swarm_l234_math_manifold_fd_metric_selfcheck_fix: GOAL G5 | OUTCOME win | METRIC geo_audit_defects 4 -> 0 (worker-reported)
@@ -152,31 +148,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
 - swarm_l243_math_conformal_lr_boundary_clip: GOAL G1 | OUTCOME neutral | METRIC paired_heldout_bpc_delta unmeasured -> unmeasured (gate <= -0.010, CI upper < 0, latency <= +2%) (worker-reported)
 - swarm_l248_math_ball_euclidparam_projection: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_val_bpc unmeasured -> queued_needs-gpu (worker-reported)
-
-## needs-gpu
-- Ball flow matching aux matched-token A/B (seeds 42/43/44, 2,097,152 tokens/seed each, base commit e3e3b68):
-  control `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0 --save /tmp/bf_ctrl_s42.wubu`
-  arm `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0.02 --ball-flow-steps 4 --ball-flow-noise 0.05 --save /tmp/bf_arm_s42.wubu`
-  repeat seeds 43/44, evaluate per-domain BPC on data/wubu_val.txt plus the fixed FineWeb slice, run `scripts/wubu_efficiency_pareto.py`; win needs mean paired per-domain delta <= -0.010 with CI upper < 0, no domain worse than +0.010, zero off-manifold steps, latency/token <= +10%.
-## Migrating the live trainer to the composed all-designs model (lane l252)
-
-The live trainer (owned by swarm_l227_all_designs_on, `/workspace/wubu-live`) must
-be migrated by its owner after this lane folds into main; do not write to
-`/workspace/wubu-live` from other lanes.
-
-1. `cd /workspace/wubu-live && /home/box/wubu_swarm_ctl/bin/wubu-sync`
-2. `make -j2 wubu-fast` (compile check; also `./scripts/check_all_headers.sh`)
-3. Back up: `cp checkpoints/wubu.wubu checkpoints/wubu.pre-compose.wubu`
-4. Resume the existing checkpoint (saved config keeps `nest_transition=0`;
-   layer transport now runs under Huginn and `n_loops>1`):
-   `./wubu_fast --resume checkpoints/wubu.wubu --train <corpus> --val <val> --steps <N> --batch <B> --workers <W> --gpu-backend cpu --save checkpoints/wubu.wubu --save-opt`
-   (substitute the trainer's current corpus/flags; `--no-hyper-rl` disables the
-   new default post-train HyperRL stage; Hebbian sidecar + ledger default to
-   `<save>.hebb` and `<save>.hebb.ledger`).
-5. To activate the learned SO(d) nest transition on the live weights, start a
-   fresh combined run with the new defaults (the nest rotation block is a new
-   parameter tensor, so an old checkpoint cannot gain it without retraining):
-   `./wubu_fast --train <corpus> --val <val> --scale base --steps <N> --batch <B> --workers <W> --save checkpoints/wubu.combined.wubu --save-opt`
-   and publish it when its per-domain BPC/scorecard is ready.
-6. Verify the composed default path with `make test_all_designs_compose &&
-   ./test_all_designs_compose` and `./scripts/check_all_headers.sh`.
+- swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
+- swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
+- swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
