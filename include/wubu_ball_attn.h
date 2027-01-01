@@ -236,6 +236,10 @@ void wubu_ball_attn_backward_masked(const WuBuBallAttnCfg *cfg,
                                     double *d_w_q, double *d_w_k,
                                     double *d_w_v, double *d_w_o,
                                     double *d_alpha_c, double *d_log_beta);
+void wubu_ball_attn_tunables_get_scalars(double *ball_q_bound, double *log_beta_limit,
+                                         double *geo_denom_eps, double *midpoint_eps,
+                                         double *rmsnorm_eps, double *qk_norm_eps,
+                                         double *diff_lambda_default);
 int  wubu_ball_attn_self_test(void);
 
 #endif /* WUBU_BALL_ATTN_H */

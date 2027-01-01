@@ -168,6 +168,21 @@ int wubu_ball_attn_tunables_get(WuBuBallAttnTunables *out)
     return WBA_OK;
 }
 
+void wubu_ball_attn_tunables_get_scalars(double *ball_q_bound, double *log_beta_limit,
+                                         double *geo_denom_eps, double *midpoint_eps,
+                                         double *rmsnorm_eps, double *qk_norm_eps,
+                                         double *diff_lambda_default)
+{
+    const WuBuBallAttnTunables *t = wba_tun();
+    if (ball_q_bound) *ball_q_bound = t->ball_q_bound;
+    if (log_beta_limit) *log_beta_limit = t->log_beta_limit;
+    if (geo_denom_eps) *geo_denom_eps = t->geo_denom_eps;
+    if (midpoint_eps) *midpoint_eps = t->midpoint_eps;
+    if (rmsnorm_eps) *rmsnorm_eps = t->rmsnorm_eps;
+    if (qk_norm_eps) *qk_norm_eps = t->qk_norm_eps;
+    if (diff_lambda_default) *diff_lambda_default = t->diff_lambda_default;
+}
+
 void wubu_ball_attn_tunables_clear(void)
 {
     g_wba_tunables_active = 0;

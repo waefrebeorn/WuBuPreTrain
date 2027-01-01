@@ -233,6 +233,7 @@ typedef struct WuBuConfig {
     uint32_t huginn_bptt;        /* fixed full-BPTT core cycles r_bptt (default 2) */
     uint32_t huginn_bridge;      /* 1 = stationary SO(d_head) cycle bridge enabled */
     float    huginn_bridge_angle;/* bridge Givens angle in radians (0 = identity) */
+    uint32_t huginn_auto_degrade;/* all-designs default may auto-off an unhostable loop */
     uint32_t llb;                /* 1 = opt-in Spin Transformer Sec4 LLB interior integrator (default 0) */
     float    llb_dt;             /* LLB integration step dt (default 1.0) */
     float    llb_omega;          /* gyroscopic precession rate omega (default 1.0) */

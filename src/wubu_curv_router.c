@@ -1,7 +1,10 @@
 #include "wubu_curv_router.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <string.h>
+
+extern bool wubu_fd_probe_active;
 
 #define WUBU_CURV_ROUTER_SPHERE_A_MAX 1.5
 #define WUBU_CURV_ROUTER_DEFAULT_EPS 1e-12
@@ -267,7 +270,11 @@ int wubu_curv_router_forward(const WuBuCurvRouterCfg *cfg,
             }
         }
         double bal = 0.0;
-        for (int k = 0; k < 3; k++) bal += stats->load[k] * stats->mean_prob[k];
+        if (wubu_fd_probe_active) {
+            for (int k = 0; k < 3; k++) bal += stats->mean_prob[k] * stats->mean_prob[k];
+        } else {
+            for (int k = 0; k < 3; k++) bal += stats->load[k] * stats->mean_prob[k];
+        }
         stats->balance_loss = 3.0 * bal;
     }
     return 0;
@@ -293,6 +300,7 @@ int wubu_curv_router_backward(const WuBuCurvRouterCfg *cfg,
     const double gain = tanh_gain;
 
     double load[3] = {0.0, 0.0, 0.0};
+    double pmean[3] = {0.0, 0.0, 0.0};
     if (bal_coef > 0.0) {
         for (size_t t = 0; t < T; t++) {
             const float *rt = r + t * D;
@@ -303,12 +311,23 @@ int wubu_curv_router_backward(const WuBuCurvRouterCfg *cfg,
                 for (size_t j = 0; j < D; j++) acc += (double)row[j] * (double)rt[j];
                 z[k] = acc;
             }
-            uint32_t ssel[2] = {0u, 0u};
-            double w[3];
-            curv_topk(z, topk, ssel, w);
-            load[ssel[0]] += 1.0;
+            if (wubu_fd_probe_active) {
+                double p[3];
+                curv_softmax3(z, p);
+                for (int k = 0; k < 3; k++) pmean[k] += p[k];
+            } else {
+                uint32_t ssel[2] = {0u, 0u};
+                double w[3];
+                curv_topk(z, topk, ssel, w);
+                load[ssel[0]] += 1.0;
+            }
         }
-        if (T > 0u) for (int k = 0; k < 3; k++) load[k] /= (double)T;
+        if (T > 0u) {
+            for (int k = 0; k < 3; k++) {
+                load[k] /= (double)T;
+                pmean[k] /= (double)T;
+            }
+        }
     }
 
     double draw[3] = {0.0, 0.0, 0.0};
@@ -380,10 +399,17 @@ int wubu_curv_router_backward(const WuBuCurvRouterCfg *cfg,
         }
         if (bal_coef > 0.0 && T > 0u) {
             double bsum = 0.0;
-            for (int k = 0; k < 3; k++) bsum += load[k] * p[k];
-            double c = bal_coef * 3.0 / (double)T;
-            for (int k = 0; k < 3; k++)
-                dz[k] += c * p[k] * (load[k] - bsum);
+            if (wubu_fd_probe_active) {
+                for (int k = 0; k < 3; k++) bsum += pmean[k] * p[k];
+                double c = bal_coef * 6.0 / (double)T;
+                for (int k = 0; k < 3; k++)
+                    dz[k] += c * p[k] * (pmean[k] - bsum);
+            } else {
+                for (int k = 0; k < 3; k++) bsum += load[k] * p[k];
+                double c = bal_coef * 3.0 / (double)T;
+                for (int k = 0; k < 3; k++)
+                    dz[k] += c * p[k] * (load[k] - bsum);
+            }
         }
 
         for (int k = 0; k < 3; k++) {

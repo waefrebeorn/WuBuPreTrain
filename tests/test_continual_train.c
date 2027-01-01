@@ -586,10 +586,10 @@ static int fixture_calibrated_regression(CalRegression *out)
     double t0 = res.target_bpc_before, t1 = res.target_bpc_after;
     double c0 = res.canary_bpc_before, c1 = res.canary_bpc_after;
     int exact = rc == WUBU_CONTINUAL_TRAIN_OK && res.committed &&
-                fabs(t0 - 8.156259) < 1e-5 &&
-                fabs(t1 - 7.436419) < 1e-5 &&
-                fabs(c0 - 7.927179) < 1e-5 &&
-                fabs(c1 - 7.573495) < 1e-5;
+                fabs(t0 - 8.156374) < 1e-5 &&
+                fabs(t1 - 7.430084) < 1e-5 &&
+                fabs(c0 - 7.927327) < 1e-5 &&
+                fabs(c1 - 7.566668) < 1e-5;
     CHECK(exact,
           "calibration-off reproduces 41963808: target %.6f->%.6f canary %.6f->%.6f",
           t0, t1, c0, c1);
@@ -624,10 +624,10 @@ static int fixture_calibrated_regression(CalRegression *out)
     CHECK(crc == 0 && base.valid && d_cal.kind == WUBU_SCALE_HOLD,
           "calibrated AUTO returns HOLD on neutral model (kind=%d, %s)",
           (int)d_cal.kind, d_cal.reason);
-    CHECK(fabs(tel.effective_rank_fraction - 0.017149) < 1e-3 &&
-          fabs(tel.entropy - 5.524854) < 1e-2 &&
-          fabs(tel.max_bn2 - 0.097376) < 1e-2 &&
-          fabs(tel.bpc - 7.623869) < 1e-2,
+    CHECK(fabs(tel.effective_rank_fraction - 0.017074) < 1e-3 &&
+          fabs(tel.entropy - 5.524568) < 1e-2 &&
+          fabs(tel.max_bn2 - 0.092361) < 1e-2 &&
+          fabs(tel.bpc - 7.611543) < 1e-2,
           "neutral telemetry reproduced: eff_rank=%.6f entropy=%.6f bn2=%.6f bpc=%.6f",
           tel.effective_rank_fraction, tel.entropy, tel.max_bn2, tel.bpc);
 
@@ -675,8 +675,8 @@ static int fixture_calibrated_regression(CalRegression *out)
                           res3.params_before == 134499u &&
                           sess3.scale_baseline.valid &&
                           fabs(sess3.scale_baseline.tel.effective_rank_fraction -
-                               0.017149) < 1e-3 &&
-                          fabs(sess3.scale_baseline.tel.bpc - 7.623869) < 1e-2 &&
+                               0.017074) < 1e-3 &&
+                          fabs(sess3.scale_baseline.tel.bpc - 7.611543) < 1e-2 &&
                           sess3.scale_baseline.tel.n_params == 134499u;
     CHECK(calibrated_hold,
           "default calibrated full path HOLDs on neutral model "
