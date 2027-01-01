@@ -2462,7 +2462,7 @@ double wubu_entail_cone_aperture_f64(double c, const float *parent, size_t dim)
     double den = sqrt(1.0 / c + n2) + np;
     if (den < 1e-12) den = 1e-12;
     double s = wubu_ec_clampd(num / den, 0.0, 1.0);
-    return asin(s);
+    return 0.5 * asin(s);
 }
 
 
@@ -2626,10 +2626,10 @@ static void wubu_ec_project_backward_d(const double *h, const double *dp,
  * Spans come from the byte stream hierarchy; hidden states are mean pooled
  * per span, projected smoothly into the active ball, and penalized when the
  * child lies outside the parent's cone.  Returns the weighted mean loss. */
-static double wubu_entail_cone_seq_loss_grad(const WuBuConfig *cfg,
-                                             const uint8_t *tokens, size_t T,
-                                             size_t D, const float *xf,
-                                             float *dxf, double curvature)
+double wubu_entail_cone_seq_loss_grad(const WuBuConfig *cfg,
+                                      const uint8_t *tokens, size_t T,
+                                      size_t D, const float *xf,
+                                      float *dxf, double curvature)
 {
     if (!cfg || !tokens || !xf || !dxf || T < 2u || D == 0u) return 0.0;
     double weight = (double)cfg->entail_cone_weight;

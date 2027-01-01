@@ -6,7 +6,7 @@ Signal, codec, quantum-inspired and register-stacking function-level inventory: 
 
 G1–G7 Lily Pad roadmap and next-card backlog order (validated by `scripts/wubu_roadmap_scheduler.py`): [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
 
-Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian ledger + HyperRL also run by default in the `--train` flow).
+Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules on CPU, CUDA trainer fails closed on Huginn/K>1; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian strict-canary ledger + HyperRL also run by default in the `--train` flow).
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
@@ -862,6 +862,8 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: wired Hebbian sidecar resume/readout and anchored ledger truncation checks ([docs/HEBBIAN_FAST_WEIGHTS.md](docs/HEBBIAN_FAST_WEIGHTS.md)).
 
+- 2026-12-31: added `NOTICE` and `docs/CREDITS.md` attribution for Cory Shane Davis / NavisWORLD (@Corebear667), The-beast-box- commit 5abafa1 (ideas reviewed, first-principles WuBu implementation).
+
 - 2026-12-31: data atlas now records per-column media modalities/codecs from Parquet footers and streams inline image/audio/video bytes through the WBOF adapter ([docs/DATA_ATLAS.md](docs/DATA_ATLAS.md)).
 
 - 2026-12-31: folded into main: swarm-l200-data-atlas, swarm-l193-math-nested-multiball-ssm, swarm-l195-beast-box-absorb-fix.
@@ -958,6 +960,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: live eval loads of pre-ball_hops checkpoints work again (pre-hops config fingerprint fallback) and live.sh records eval output/exit codes, separating eval timeouts from incompatible checkpoints (docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 - 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
+- 2027-01-01: entailment-cone aperture() now returns the half-angle used by the gate/loss (CPU+CUDA); FD auto-aperture, span-support, checkpoint round-trip tests added.
 
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
 
@@ -978,3 +981,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: GPU link gate: libwubu_gpu.a host helpers are auto-derived from the kernel device object and link-checked in build_wubu_gpu.sh and trunk.py (scripts/wubu_gpu_link_check.sh).
 
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
+
+- 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.

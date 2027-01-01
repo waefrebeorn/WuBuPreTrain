@@ -133,20 +133,21 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix failing gate F1
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
 - Fix failing gate AJ (editing src/wubu_model.c, src/wubu_wizard_distill.c)
-- Fix failing gate P (editing README.md, docs/LOXOREL_PILOT.md, docs/MULTIHOP_ATTENTION.md, docs/QWEN_AND_FRONTIER_STANDARDS.md)
-- Fix review findings: Wire the owner entailment-cone consistency loss for hierarchical context pairs
-- Fix review findings: Follow up Hermes: stack-winners (editing README.md, docs/ALL_DESIGNS_ON.md, include/wubu_space.h, src/wubu_model.c, src/wubu_space.c)
-- Fix review findings: Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations
+- Fix review findings: Follow up Hermes: stack-winners (editing src/wubu_model.c)
 - Fix failing gate R
-- Fix failing gate Z
-- Fix failing gate AH (editing include/wubu_fastpath.h, src/wubu_fastpath.c, src/wubu_model.c, tests/test_fastpath.c)
+- Fix failing gate AH (editing docs/FASTPATH.md, include/wubu_fastpath.h, src/wubu_ball_attn.c, src/wubu_curv_moe.c, src/wubu_euclidparam.c)
 - Fold swarm-l249-math-ball-contrastive-infonce-loss into main
 - Follow up Hermes: laptop-train
 - Fix failing gate X (editing src/wubu_model.c, src/wubu_wizard_shard.c, src/wubu_wizard_train.c)
-- Fix review findings: Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, include/wubu_ball_attn.h, src/wubu_ball_attn.c, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu)
-- Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them
-- Fix review findings: Intrinsic Poincare RMSNorm and positional rotation (editing Makefile, README.md, docs/MATH_HYP_GEOM.md, include/wubu_model.h, scripts/wubu_hyp_geom_ab.py)
+- Fix review findings: Intrinsic Poincare RMSNorm and positional rotation
 - Fold swarm-l273-all-designs-on-fix into main
+- Fix failing gate CN (editing src/wubu_model.c)
+- Fix failing gate AT (editing tests/test_live_rl.c)
+- Fix failing gate AU (editing README.md, docs/DORY_MOTHER_SEED_LIVE.md, tests/test_mother_seed_live.c)
+- Fold swarm-l244-math-attn-entropy-collapse-guard into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
+- Fix review findings: Make trunk refuse merges that break the CUDA link (editing README.md, docs/GPU_AND_DORY_READINESS.md, docs/NOW.md, scripts/build_wubu_gpu.sh, scripts/check_all_headers.sh)
+- Fix review findings: Shared input-output geodesic vocabulary decoding
+- Fix review findings: Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/math/THEORY_INVENTORY.md, research/math_cards_theory.json)
 
 ## Recent results
 - swarm_l256_audit_G_1798732547: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.93e-01 -> 4.77e-07 (worker-reported)
@@ -160,3 +161,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l284_trunk_gpu_link_gate: GOAL G5 | OUTCOME win | METRIC gpu_link_check_checked_symbols 0 -> 2 (unresolved 0, merge refused on unresolved) (worker-reported)
 - swarm_l288_hermes_8273163278: GOAL G4 | OUTCOME infra | METRIC unresolved_host_symbols_in_libwubu_gpu 1 -> 0 (worker-reported)
 - swarm_l293_math_deep_math_fix: GOAL G1 | OUTCOME neutral | METRIC live_ref_content_match 0/90 -> 90/90 (worker-reported)
+- swarm_l277_math_entailment_cone_aux_loss_fix: GOAL G1 | OUTCOME win | METRIC entail_cone_contract_consistency 0 -> 1 (worker-reported)
+- swarm_l294_beast_box_absorb_fix: GOAL G1 | OUTCOME neutral | METRIC hebb_defects_open 5 -> 0 (worker-reported)
+- swarm_l279_math_ball_contrastive_infonce_loss_fix: GOAL G1 | OUTCOME win | METRIC ball_infonce_gate_checks 6 -> 12 (worker-reported)
+- swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
+- swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
