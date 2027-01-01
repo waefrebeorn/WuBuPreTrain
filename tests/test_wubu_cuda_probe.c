@@ -658,6 +658,7 @@ typedef struct {
     double max_rel_loss;
     double max_rel_gnorm;
     double max_param_rel;
+    float product_euc_curv;
 } ProbeFeatureCase;
 
 /* Per-feature GPU/CPU parity ablations: baseline, then one feature at a time,
@@ -665,15 +666,17 @@ typedef struct {
 static int run_feature_parity_suite(int n_steps)
 {
     const ProbeFeatureCase cases[] = {
-        { "feature-base",   0u, 0u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-geglu",  2u, 0u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-topk",   0u, 8u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-attn",   0u, 0u, 8u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-attn-nonest", 0u, 0u, 8u, 0u, 0, 0, 0u, 0.0f, 5e-6, 5e-5, 5e-5 },
-        { "feature-delta",  0u, 0u, 0u, 8u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-muon",   0u, 0u, 0u, 0u, 0, 1, 0u, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "feature-product-split", 0u, 0u, 0u, 0u, 0, 0, 2u, 0.5f, 5e-6, 5e-5, 5e-5 },
-        { "live-features",  2u, 8u, 8u, 8u, 1, 1, 0u, 0.5f, 5e-5, 1e-4, 1e-4 },
+        { "feature-base",   0u, 0u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-geglu",  2u, 0u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-topk",   0u, 8u, 0u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-attn",   0u, 0u, 8u, 0u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-attn-nonest", 0u, 0u, 8u, 0u, 0, 0, 0u, 0.0f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-delta",  0u, 0u, 0u, 8u, 0, 0, 0u, 0.5f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-muon",   0u, 0u, 0u, 0u, 0, 1, 0u, 0.5f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-product-split", 0u, 0u, 0u, 0u, 0, 0, 2u, 0.5f, 5e-6, 5e-5, 5e-5, 1e-9f },
+        { "feature-split-euc-curv", 0u, 0u, 0u, 0u, 0, 0, 4u, 0.5f, 5e-6, 5e-5, 5e-5, 0.25f },
+        { "feature-split-mixed-euc", 0u, 0u, 0u, 0u, 0, 0, 2u, 0.5f, 5e-6, 5e-5, 5e-5, 0.05f },
+        { "live-features",  2u, 8u, 8u, 8u, 1, 1, 0u, 0.5f, 5e-5, 1e-4, 1e-4, 1e-9f },
     };
     int rc = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -692,6 +695,7 @@ static int run_feature_parity_suite(int n_steps)
         cfg.opt_type = c->use_muon ? (uint32_t)WUBU_OPT_MUON
                                    : (uint32_t)WUBU_OPT_ADAMW;
         cfg.product_head_split = c->product_head_split;
+        cfg.product_euc_curv = c->product_euc_curv;
         if (run_live_config_probe(&cfg, c->tag, 20261231ULL + i, n_steps,
                                   c->max_rel_loss, c->max_rel_gnorm,
                                   c->max_param_rel) != 0)

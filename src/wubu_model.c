@@ -346,6 +346,7 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->geodesic_tau_min) && isfinite(cfg->geodesic_tau_max) &&
            isfinite(cfg->geodesic_max_dist2) &&
            isfinite(cfg->lorentz_curv) && isfinite(cfg->lorentz_mix_init) &&
+           isfinite(cfg->product_euc_curv) && cfg->product_euc_curv >= 0.0f &&
            isfinite(cfg->entail_cone_weight) && isfinite(cfg->entail_cone_aperture);
 }
 
@@ -3104,6 +3105,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.lorentz_curv = 1.0f;
     c.lorentz_mix_init = -6.0f;
     c.product_head_split = 1u;
+    c.product_euc_curv = 1e-9f;
     c.riem_embed_adam = 1u;
     c.euclidparam_embed = 1u;
     c.euclidparam_readout = 1u;
@@ -7448,7 +7450,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 const double ball_limit = wubu_ball_norm_limit(&m->cfg);
                 for (size_t h = 0; h < H; h++) {
                     const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
-                    const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
+                    const double c_h = euc_head ? (double)m->cfg.product_euc_curv : ((m->cfg.per_head_curv != 0u)
                         ? wubu_bounded_curvature(&m->cfg,
                             curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
                             (uint32_t)l)
@@ -9217,7 +9219,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 float *yt = dt2 + t * D;
                 for (size_t h = 0; h < H; h++) {
                     const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
-                    const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
+                    const double c_h = euc_head ? (double)m->cfg.product_euc_curv : ((m->cfg.per_head_curv != 0u)
                         ? wubu_bounded_curvature(&m->cfg,
                             curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
                             (uint32_t)l)
@@ -9380,7 +9382,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 float *dyt = dt1 + t * D;
                 for (size_t h = 0; h < H; h++) {
                     const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
-                    const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
+                    const double c_h = euc_head ? (double)m->cfg.product_euc_curv : ((m->cfg.per_head_curv != 0u)
                         ? wubu_bounded_curvature(&m->cfg,
                             curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
                             (uint32_t)l)
@@ -9467,7 +9469,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     : (double)m->cfg.tangent_beta;
                 for (size_t h = 0; h < H; h++) {
                     const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
-                    const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
+                    const double c_h = euc_head ? (double)m->cfg.product_euc_curv : ((m->cfg.per_head_curv != 0u)
                         ? wubu_bounded_curvature(&m->cfg,
                             curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
                             (uint32_t)l)
@@ -9710,10 +9712,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             einstein_dh = NULL;
         }
         if (!euc) {
-            /* product_head_split heads pin c_h = 1e-9 (a fixed constant, not the
-             * learnable alpha curvature). Their curvature-gradient bookkeeping
-             * divides by c_h and would otherwise inject ~1e9x gradient noise
-             * into the layer alpha. Drop it before it reaches alpha. */
+            /* product_head_split heads use product_euc_curv (a fixed configured
+             * constant, not the learnable alpha curvature). Their curvature-
+             * gradient bookkeeping would otherwise inject gradient into the
+             * layer alpha. Drop it before it reaches alpha. */
             if (m->cfg.product_head_split > 0u) {
                 size_t n_euc = (size_t)m->cfg.product_head_split;
                 if (n_euc > H) n_euc = H;
@@ -14197,7 +14199,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 : (double)m->cfg.tangent_beta;
             for (size_t h = 0; h < H; h++) {
                 const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
-                const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
+                const double c_h = euc_head ? (double)m->cfg.product_euc_curv : ((m->cfg.per_head_curv != 0u)
                     ? wubu_bounded_curvature(&m->cfg,
                         curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
                         (uint32_t)l)
@@ -14291,14 +14293,15 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             memcpy(a, hl, D * sizeof(float));
         } else {
             for (size_t h = 0; h < H; h++) {
-                const double c_h = (m->cfg.per_head_curv != 0u)
-                    ? wubu_bounded_curvature(&m->cfg,
-                        curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
-                        (uint32_t)l)
-                    : c;
-                const size_t base = h * DH;
                 const bool euc_head_llb = (m->cfg.product_head_split > 0u &&
                                            h < (size_t)m->cfg.product_head_split);
+                const double c_h = euc_head_llb ? (double)m->cfg.product_euc_curv
+                    : ((m->cfg.per_head_curv != 0u)
+                        ? wubu_bounded_curvature(&m->cfg,
+                            curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
+                            (uint32_t)l)
+                        : c);
+                const size_t base = h * DH;
                 if (m->cfg.llb != 0u && !euc_head_llb) {
                     double xb[DH], yb[DH];
                     for (size_t j = 0; j < DH; j++) xb[j] = (double)hl[base + j];
@@ -16702,6 +16705,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_flow_steps",      WUBU_KV_U32, &m->cfg.ball_flow_steps,     4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_flow_noise",      WUBU_KV_F32, &m->cfg.ball_flow_noise,     4u, &n_kv);
     err |= bb_append_kv(&payload, "product_head_split",   WUBU_KV_U32, &m->cfg.product_head_split,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "product_euc_curv",     WUBU_KV_F32, &m->cfg.product_euc_curv,    4u, &n_kv);
     err |= bb_append_kv(&payload, "riem_embed_adam",      WUBU_KV_U32, &m->cfg.riem_embed_adam,     4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_embed",    WUBU_KV_U32, &m->cfg.euclidparam_embed,   4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_readout",  WUBU_KV_U32, &m->cfg.euclidparam_readout, 4u, &n_kv);
@@ -17452,6 +17456,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("lorentz_curv"))     cfg.lorentz_curv     = f;
             else if (!override_cfg && MATCH_KEY("lorentz_mix_init")) cfg.lorentz_mix_init = f;
             else if (!override_cfg && MATCH_KEY("euclidparam_radius")) cfg.euclidparam_radius = f;
+            else if (!override_cfg && MATCH_KEY("product_euc_curv")) cfg.product_euc_curv = f;
             else if (MATCH_KEY("attn_score_softcap"))    cfg.attn_score_softcap    = f;
             else if (MATCH_KEY("loop_curv_exp"))         cfg.loop_curv_exp         = f;
             else if (MATCH_KEY("conf_readout_exp"))      cfg.conf_readout_exp      = f;

@@ -11,7 +11,7 @@ reported evidence, not as a gate.
 
 | Design | Flag / config field | Default | CPU+CUDA wiring | Previously measured A/B (reported, not gating) |
 |---|---|---|---|---|
-| Mixed-curvature product head split | `--product-head-split` / `product_head_split` | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) |
+| Mixed-curvature product head split | `--product-head-split` / `product_head_split` (Euclidean head curvature `--product-euc-curv` / `product_euc_curv`, default `1e-9`) | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) — **invalidated 2027-01-01**: Euclidean heads used the Poincare `sqrt_c`, `c_h` was hardcoded, split `d_c_h` leaked into alpha, and `--product-head-split 0` could not reset a resumed split; fixed, GPU rerun queued in `docs/NOW.md` |
 | Riemannian AdamW on embedding/readout rows | `--riem-embed-adam` / `riem_embed_adam` | ON (`1`) | optimizer row step CPU+CUDA | mean paired +0.0136 BPC, CI [-0.0374,+0.0646] (`docs/RIEMANNIAN_READOUT_ADAM.md`) |
 | Geodesic shared input/output decoding | `--geodesic-decode` / `geodesic_decode` | ON (`1`) | replaces `lm_head`, CPU+CUDA | mean paired +0.0083 BPC, CI [0.0040,0.0126]; latency 0.56 -> 0.91 s/tok (`docs/GEODESIC_SHARED_DECODING.md`) |
 | Hyperbolic RMSNorm | `--hyp-rmsnorm` / `hyp_rmsnorm` | ON (`1`) | every layer, CPU+CUDA | mean -0.0004 BPC (CI upper +0.0017), ~13% slower (`docs/MATH_HYP_GEOM.md`) |
@@ -103,7 +103,7 @@ combined default path, and how they are now composed:
   compacts head inputs to the ball; the obsolete FFN trailing-row mask was
   removed now that the curvature router has its own block; the MoE
   load-balance aux loss is included in the loss when its gradient is applied;
-  the product-head-split Euclidean heads use `sqrt(c_h)`; the Huginn prelude
+  the product-head-split Euclidean heads use `sqrt(c_h)` with `c_h = product_euc_curv` (config/CLI, default 1e-9) and contribute no curvature gradient to alpha, on CPU, incremental step path and CUDA; the Huginn prelude
   keeps the live chain gradient when no detached pre-loop is active.
   `test_ball_ssm` (267/0) and the all-on model composition FD drops from
   ~1.9e-1 to the isolated-core gate floor (`hybrid_ssm_model_fd_max_abs`
