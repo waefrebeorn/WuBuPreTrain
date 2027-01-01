@@ -120,9 +120,13 @@ double wubu_riem_conformal_lr_scale(double c, double x, double exponent);
  * post-clip Riemannian norm (0 when arguments are inert). */
 double wubu_riem_clip_tangent_coords(double c, const double *x, double *g,
                                      size_t d, double max_norm);
-double wubu_riem_einstein_midpoint(double c, const double *const *points,
-                                   const double *weights, size_t n_points,
-                                   double *out, size_t d);
+/* Alpha-weighted Einstein midpoint on the ball B_c^d.  Returns 0 when the
+ * midpoint was written to out and -1 when the arguments are inert or the
+ * arena/heap scratch could not be allocated (out is then left UNWRITTEN, so
+ * callers must check the status before reading out). */
+int wubu_riem_einstein_midpoint(double c, const double *const *points,
+                                const double *weights, size_t n_points,
+                                double *out, size_t d);
 
 /* ------------------------------------------------------------------------ */
 /* Riemannian AdamW (W2500-2600 .. W2500-2605)                              */

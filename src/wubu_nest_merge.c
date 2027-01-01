@@ -299,7 +299,7 @@ int wubu_nest_midpoint_blend_multi(const float *const *points,
                 }
                 tmp[j] = acc / wsum;
             }
-            local.fallback_groups++;
+            if (mode != WUBU_NEST_BLEND_ARITHMETIC) local.fallback_groups++;
         } else if (mode == WUBU_NEST_BLEND_EINSTEIN) {
             const double *ptrs[WUBU_NEST_MAX_DONORS + 1u];
             double wts[WUBU_NEST_MAX_DONORS + 1u];
@@ -311,7 +311,12 @@ int wubu_nest_midpoint_blend_multi(const float *const *points,
                 ptrs[p] = work + p * group_dim;
                 wts[p] = weights ? weights[p] : 1.0;
             }
-            (void)wubu_riem_einstein_midpoint(c, ptrs, wts, n_points, tmp, d);
+            for (size_t j = 0u; j < d; j++) tmp[j] = NAN;
+            if (wubu_riem_einstein_midpoint(c, ptrs, wts, n_points, tmp, d) != 0 ||
+                !riem_vec_finite_nest(tmp, d)) {
+                rc = -1;
+                break;
+            }
             wubu_riem_project(c, tmp, d, 1e-12);
             local.geodesic_groups++;
         } else {
