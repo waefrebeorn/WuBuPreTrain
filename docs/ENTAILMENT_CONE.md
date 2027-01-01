@@ -10,7 +10,9 @@ Reimplemented from the WuBuMath `src/tests/test_wubu_entail2.c` aperture
 contract:
 
 - For an interior parent point `p` with active curvature `c`, the geometric
-  aperture `asin(2||p|| / (sqrt(1/c + ||p||^2) + ||p||))` lies in `(0, pi/2]`.
+  cone half-angle `0.5 * asin(2||p|| / (sqrt(1/c + ||p||^2) + ||p||))` lies in
+  `(0, pi/2]`. `wubu_entail_cone_aperture_f64()` returns this same half-angle
+  used by the gate and the loss (CPU and CUDA).
 - A child lying on the inward radial direction from the parent is entailed.
 - A far off-axis child at the same norm is not entailed.
 - The pair loss is `max(0, theta - aperture)^2`, where `theta` is the angle
@@ -55,10 +57,19 @@ comparable to controls.
 
 1. Parent at norm `0.4`: aperture in `(0, pi/2]`; inward child entailed;
    off-axis child not entailed; entailed loss lower than off-axis loss.
-2. Analytic parent/child gradients match central finite differences.
+   `aperture()` fed back into the predicate matches the auto gate across 64
+   child angles and the boundary is at `aperture()`.
+2. Analytic parent/child gradients match central finite differences, both for
+   an explicit aperture and for the auto-aperture (`0`) path including the
+   `dL/dalpha` term.
 3. Document hierarchy span extraction recovers `Root -> Child A -> item` pairs.
-4. `wubu_preset()` enables the term by default and the live tiny-model
-   forward/backward path includes a finite, non-zero auxiliary gradient.
+4. `wubu_entail_cone_seq_loss_grad()` confines the auxiliary gradient to
+   parent/child span rows and is exactly zero when `weight = 0`.
+5. `wubu_preset()` enables the term by default; the live tiny-model
+   forward/backward path is deterministic at `weight = 0` and changes the loss
+   and gradient when enabled.
+6. Checkpoint save/load round-trips `entail_cone_weight` and
+   `entail_cone_aperture`.
 
 ## GPU A/B (queued)
 

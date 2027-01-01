@@ -262,7 +262,7 @@ int    wubu_ball_flow_heun_path(double c, const double *x0, const double *x1,
                                 double *out_off_manifold);
 double wubu_ball_flow_loss_bwd(const float *w, const float *b, const float *wt,
                                const float *h, size_t T, size_t D, double c,
-                               double noise, uint64_t seed,
+                               double noise, uint64_t seed, int steps,
                                double *gw, double *gb, double *gwt,
                                float *dh, int compute_grad,
                                double *out_off_manifold);

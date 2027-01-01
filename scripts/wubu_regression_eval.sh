@@ -5108,8 +5108,20 @@ gate_FK() {
   reset_test_scratch
   if make -j"$NPROC" test_all_designs_compose >"$log" 2>&1 \
      && ./test_all_designs_compose >>"$log" 2>&1 \
-     && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log"; then
-    gate_pass "Gate FK: layer transport, learned nest transition, Huginn loop, MP-2S and step_token compose in the default path with gradients" FK
+     && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log" \
+     && python3 - >>"$log" 2>&1 <<'PYDOC'
+import pathlib, sys
+doc = pathlib.Path("docs/ALL_DESIGNS_ON.md").read_text()
+bad = ["including CUDA, with Huginn", "CUDA layer loop"]
+if any(b in doc for b in bad):
+    print("doc overclaims CUDA composition with Huginn / looped schedule")
+    sys.exit(1)
+if "CPU-only" not in doc:
+    print("doc must state the combined all-on default is CPU-only on CUDA")
+    sys.exit(1)
+PYDOC
+  then
+    gate_pass "Gate FK: layer transport, nest transition, Huginn, MP-2S ownership (AdamW exclusion), strict Hebbian canary, ledger roundtrip, default HyperRL, CPU-only CUDA doc claim and step_token compose in the default path" FK
   else
     tail -n 40 "$log" >&2 || true
     gate_fail FK "Gate FK: all-designs composition regression failed" E_ALL_DESIGNS
@@ -5889,8 +5901,26 @@ for path in glob.glob("include/*.h") + glob.glob("src/*.h"):
     text = open(path).read()
     inline.update(re.findall(
         r"\b(?:static\s+inline|WUBU_KMATH_QUAL)[^;{]*?\b(wubu_[A-Za-z0-9_]+)\s*\(", text))
-missing = sorted(calls - defs - inline)
-assert not missing, "unresolved wubu_* symbols in wubu_gpu_kernels.cu: %s" % missing
+# Every wubu_* symbol the device trainer calls must be defined in the device
+# TU, an inline header, or one of the host objects linked into libwubu_gpu.a
+# (laptop-build regression: hierarchy spans were missing from the host object
+# list after entail-cone 60c08d6).
+script = open("scripts/build_wubu_gpu.sh").read()
+m = re.search(r"for hs in ([^;]+); do", script)
+assert m, "build_wubu_gpu.sh host object list not found"
+host_srcs = m.group(1).split()
+host_defs = set()
+for path in host_srcs:
+    text = open(path).read()
+    host_defs.update(re.findall(
+        r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{", text))
+backend_defs = set(re.findall(
+    r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{",
+    open("src/wubu_gpu_backend.c").read()))
+linked_missing = sorted(calls - defs - inline - host_defs - backend_defs)
+assert not linked_missing, (
+    "wubu_gpu_kernels.cu calls wubu_* symbols not linked into libwubu_gpu.a: %s"
+    % linked_missing)
 PYSCANDB
   then
     ok=0

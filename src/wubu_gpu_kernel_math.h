@@ -1395,6 +1395,24 @@ WUBU_KMATH_QUAL void wubu_kmath_delta_step_bwd_f32(const float *kraw,
     *dzb = dbeta * sb;
 }
 
+/* On-ball contraction used by the multi-hop message-passing rows.
+ * Forward: z = s * y with s = min(1, 0.999*limit/||y||). Backward preserves
+ * the radial component when unclamped (s == 1) and projects it out, scaled by
+ * s, when clamped. */
+WUBU_KMATH_QUAL double wubu_kmath_ball_contract_scale(double r, double limit)
+{
+    return (limit > 0.0 && r > limit && r > 0.0) ? (0.999 * limit) / r : 1.0;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_ball_contract_bwd(double grad, double coord,
+                                                    double r, double udot,
+                                                    double scale)
+{
+    if (!(scale < 1.0)) return grad;
+    double u = (r > 0.0) ? coord / r : 0.0;
+    return scale * (grad - u * udot);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Host row-level drivers (parity gate only; never compiled into device code) */
 /* ------------------------------------------------------------------------- */

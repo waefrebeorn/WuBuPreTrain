@@ -3870,9 +3870,12 @@ static int wubu_run_hyper_rl_model_stage(WuBuModel *m, uint32_t steps,
 
 /* Live Hebbian fast-weight commit wired into the default training flow.
  * Reads the just-trained corpus, learns a bounded Poincare fast-weight memory
- * while skipping tainted windows, verifies a held-out canary improvement
- * (rollback otherwise), and appends a SHA-256 hash-chained ledger record so
- * every commit is auditable.  Does not mutate model weights. */
+ * while skipping tainted windows, verifies a strict canary BPC improvement
+ * (rollback otherwise).  The canary is the tail of the same corpus, held out
+ * only from fast-weight learning, not from the model's training corpus.
+ * Appends a SHA-256 hash-chained ledger record and a matching head anchor so
+ * every commit is auditable; a ledger write or anchor failure is reported and
+ * surfaced as an error, never silently ignored.  Does not mutate model weights. */
 static int wubu_live_hebb_window_tainted(const uint8_t *ctx, size_t n)
 {
     static const char *const markers[] = {
@@ -3980,8 +3983,7 @@ static int wubu_live_hebb_commit(WuBuModel *m, const char *train_path,
     double bpc1 = INFINITY, acc1 = 0.0;
     (void)wubu_live_hebb_eval(mem, canary, canary_len, hcfg.vocab,
                               hcfg.ctx_window, &bpc1, &acc1);
-    bool verified_win = (learned > 0u) && isfinite(bpc1) &&
-                        (!isfinite(bpc0) || bpc1 <= bpc0 + 1e-12);
+    bool verified_win = wubu_hebb_canary_accepted(bpc0, bpc1, learned) != 0;
     bool rolled_back = false;
     if (!verified_win) {
         if (had_file) {
@@ -3995,9 +3997,13 @@ static int wubu_live_hebb_commit(WuBuModel *m, const char *train_path,
         if (wubu_hebb_save(mem, hebb_path) != 0) { verified_win = false; }
     }
 
-    if (ledger_path && ledger_path[0]) {
+    bool ledger_ok = true;
+    bool ledger_attempted = (ledger_path && ledger_path[0]);
+    if (ledger_attempted) {
         WuBuChainLedger *chain = wubu_chain_new();
-        if (chain) {
+        if (!chain) {
+            ledger_ok = false;
+        } else {
             bool ok = true;
             FILE *lp = fopen(ledger_path, "r");
             if (lp) {
@@ -4005,7 +4011,9 @@ static int wubu_live_hebb_commit(WuBuModel *m, const char *train_path,
                 if (wubu_chain_load_jsonl(chain, ledger_path) != 0) ok = false;
             }
             if (ok && wubu_chain_check_anchor(chain, ledger_path) < 0) ok = false;
-            if (ok) {
+            if (!ok) {
+                ledger_ok = false;
+            } else {
                 WuBuChainRecord rec;
                 memset(&rec, 0, sizeof(rec));
                 rec.interaction_id = m->step;
@@ -4016,9 +4024,18 @@ static int wubu_live_hebb_commit(WuBuModel *m, const char *train_path,
                 rec.rolled_back = rolled_back ? 1u : 0u;
                 rec.target_bpc_before = bpc0;
                 rec.target_bpc_after = bpc1;
-                if (wubu_chain_append(chain, &rec) == 0) {
-                    (void)wubu_chain_append_jsonl(chain, ledger_path);
-                    (void)wubu_chain_write_anchor(chain, ledger_path);
+                if (wubu_chain_append(chain, &rec) != 0 ||
+                    wubu_chain_append_jsonl(chain, ledger_path) != 0 ||
+                    wubu_chain_write_anchor(chain, ledger_path) != 0) {
+                    ledger_ok = false;
+                } else {
+                    WuBuChainLedger *verify = wubu_chain_new();
+                    if (!verify || wubu_chain_load_jsonl(verify, ledger_path) != 0 ||
+                        wubu_chain_len(verify) != wubu_chain_len(chain) ||
+                        wubu_chain_check_anchor(verify, ledger_path) != 0) {
+                        ledger_ok = false;
+                    }
+                    if (verify) wubu_chain_free(verify);
                 }
             }
             wubu_chain_free(chain);
@@ -4026,15 +4043,21 @@ static int wubu_live_hebb_commit(WuBuModel *m, const char *train_path,
     }
 
     printf("[WuBu live-hebb] vocab=%u n_feat=%u learned=%zu tainted_skipped=%zu "
-           "canary_bpc=%.6f->%.6f canary_acc=%.4f->%.4f committed=%d rolled_back=%d path=%s ledger=%s\n",
+           "canary_bpc=%.6f->%.6f canary_acc=%.4f->%.4f committed=%d rolled_back=%d "
+           "ledger_ok=%d path=%s ledger=%s\n",
            (unsigned)hcfg.vocab, (unsigned)hcfg.n_feat, learned, tainted,
            bpc0, bpc1, acc0, acc1, verified_win ? 1 : 0, rolled_back ? 1 : 0,
+           ledger_ok ? 1 : 0,
            (hebb_path && hebb_path[0]) ? hebb_path : "(none)",
            (ledger_path && ledger_path[0]) ? ledger_path : "(none)");
     fflush(stdout);
+    if (ledger_attempted && !ledger_ok) {
+        fprintf(stderr, "[WuBu live-hebb] ERROR: ledger row was not durably appended "
+                        "and anchored at %s\n", ledger_path);
+    }
     wubu_hebb_free(mem);
     free(buf);
-    return 0;
+    return (ledger_attempted && !ledger_ok) ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -5829,6 +5852,7 @@ int main(int argc, char **argv)
     double conformal_lr_exp   = 1.0;
     bool   clip_boundary_invariant = true;
     double max_tangent_norm   = 2.0;
+    double conformal_lr_floor = 0.05;
     bool   eval_carry         = false;
     size_t eval_carry_tokens  = 0u;
     const char *ctx_schedule_cli = NULL;
@@ -7243,6 +7267,14 @@ int main(int argc, char **argv)
             }
             max_tangent_norm = v;
         }
+        else if (strcmp(argv[i], "--conformal-lr-floor") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (!isfinite(v) || v <= 0.0 || v > 1.0) {
+                fprintf(stderr, "ERROR: --conformal-lr-floor must be finite in (0, 1]\n");
+                return 2;
+            }
+            conformal_lr_floor = v;
+        }
         else if (strcmp(argv[i], "--gyro-norm-clip") == 0 && i + 1 < argc) {
             w3.gyro_norm_clip = (float)atof(argv[++i]); w3.has_gyro_norm_clip = 1;
         }
@@ -8391,6 +8423,9 @@ int main(int argc, char **argv)
         }
         if (gpu_seq + 1u > gpu_ntok) gpu_seq = gpu_ntok - 1u;
         WuBuAdamWConfig gpu_adamw = wubu_adamw_config_default();
+        gpu_adamw.conformal_lr_exp = conformal_lr ? conformal_lr_exp : 0.0;
+        gpu_adamw.max_tangent_norm = clip_boundary_invariant ? max_tangent_norm : 0.0;
+        gpu_adamw.conformal_lr_floor = conformal_lr_floor;
         WuBuGpuModelStepResult gmres;
         int gpu_rc = wubu_gpu_model_train_step(&gpu_model, gpu_tokens, gpu_ntok,
                                                gpu_seq, lr > 0.0 ? lr : 1e-3,
@@ -8619,24 +8654,23 @@ int main(int argc, char **argv)
 
         WuBuModel m;
         if (resume_path) {
-            if (load_model_with_attn(&m, resume_path, &ao) != 0) {
+            if (wubu_load_with_all_designs(&m, resume_path) != 0) {
                 fprintf(stderr, "ERROR: failed to resume from %s\n", resume_path);
                 free(val_buf);
                 return 1;
             }
-            {
-                WuBuConfig all_on = m.cfg;
-                if (wubu_config_enable_all_designs(&all_on)) {
-                    wubu_free(&m);
-                    if (wubu_load_with_config(&m, resume_path, &all_on) != 0) {
-                        fprintf(stderr, "ERROR: failed to migrate resumed checkpoint %s to all designs on\n",
-                                resume_path);
-                        free(val_buf);
-                        return 1;
-                    }
-                    fprintf(stderr, "[WuBu] migrated resumed checkpoint %s to all WuBu designs on\n",
-                            resume_path);
+            if (any_attn_override(&ao)) {
+                WuBuConfig oc = m.cfg;
+                apply_attn_overrides(&oc, &ao);
+                wubu_free(&m);
+                size_t loaded = 0u, total = 0u;
+                if (wubu_load_warm(&m, resume_path, &oc, &loaded, &total) != 0) {
+                    fprintf(stderr, "ERROR: failed to warm-start resume from %s\n", resume_path);
+                    free(val_buf);
+                    return 1;
                 }
+                printf("[WuBu] Warm-started %s: %zu/%zu tensors loaded (new atomic ball cleanly init)\n",
+                       resume_path, loaded, total);
             }
             if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
@@ -8647,8 +8681,6 @@ int main(int argc, char **argv)
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
             if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
             if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
-        if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
-        if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
             if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
             if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
             if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
@@ -8999,6 +9031,7 @@ int main(int argc, char **argv)
         tc.conformal_lr_exp    = conformal_lr_exp;
         tc.clip_boundary_invariant = clip_boundary_invariant;
         tc.max_tangent_norm    = max_tangent_norm;
+        tc.conformal_lr_floor  = conformal_lr_floor;
         tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
         tc.ctx_schedule   = ctx_schedule_cli;
@@ -9674,8 +9707,14 @@ int main(int argc, char **argv)
                          "%s.hebb.ledger", save_path);
                 ledger_path = ledger_default_path;
             }
-            if (train_path && train_path[0] && hebb_path && hebb_path[0])
-                (void)wubu_live_hebb_commit(&m, train_path, hebb_path, ledger_path);
+            if (train_path && train_path[0] && hebb_path && hebb_path[0]) {
+                int hebb_rc = wubu_live_hebb_commit(&m, train_path, hebb_path, ledger_path);
+                if (hebb_rc != 0) {
+                    fprintf(stderr, "[WuBu live-hebb] ERROR: Hebbian ledger commit failed rc=%d\n",
+                            hebb_rc);
+                    if (rc == 0) rc = 1;
+                }
+            }
         }
         if (rc == 0 && (hyper_rl || !hyper_rl_off)) {
             int hrc = wubu_run_hyper_rl_model_stage(&m, hyper_rl_steps, hyper_rl_group,
