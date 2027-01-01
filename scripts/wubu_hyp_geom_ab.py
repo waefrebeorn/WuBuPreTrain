@@ -12,6 +12,11 @@ BPC (overall + each --domain), and records `wubu_efficiency_pareto.py measure`
 metrics.  Compare the produced records with `wubu_efficiency_pareto.py
 compare`.
 
+The harness fails closed: a failed training run, a missing checkpoint, an
+unmatched token count (`tokens != tokens_per_seed`), a failed evaluation or a
+missing domain makes the whole comparison ineligible (`"eligible": false`) and
+the script exits nonzero instead of reporting an unmatched comparison.
+
 Runs the real `wubu_fast` trainer (CUDA when available, CPU otherwise).
 """
 
@@ -55,6 +60,33 @@ def parse_eval(text: str) -> dict:
     for match in DOMAIN_RE.finditer(text):
         out["domains"][match.group(1)] = float(match.group(3))
     return out
+
+
+def validate_record(rec: dict, tokens_per_seed: int, domains: list, pareto: bool) -> list:
+    """Fail-closed check for one (arm, seed) cell.
+
+    A record is only admissible when training succeeded, produced a checkpoint,
+    consumed exactly `tokens_per_seed` tokens, and evaluated every requested
+    held-out domain.  Anything else makes the whole comparison unmatched.
+    """
+    problems = []
+    if rec.get("train_rc") != 0:
+        problems.append("train_rc=%r" % (rec.get("train_rc"),))
+    if not rec.get("checkpoint"):
+        problems.append("checkpoint missing")
+    if rec.get("tokens") != tokens_per_seed:
+        problems.append("tokens=%r != %d" % (rec.get("tokens"), tokens_per_seed))
+    if rec.get("eval_rc") != 0:
+        problems.append("eval_rc=%r" % (rec.get("eval_rc"),))
+    if rec.get("val_bpc") is None:
+        problems.append("val_bpc missing")
+    missing_domains = [name for name, _ in domains
+                       if rec.get("domains", {}).get(name) is None]
+    if missing_domains:
+        problems.append("missing domains: %s" % ",".join(missing_domains))
+    if pareto and rec.get("pareto_rc") != 0:
+        problems.append("pareto_rc=%r" % (rec.get("pareto_rc"),))
+    return problems
 
 
 def main() -> int:
@@ -166,10 +198,34 @@ def main() -> int:
                               ("train_rc", "tokens", "val_bpc", "domains", "max_bn2")}}),
                   flush=True)
 
+    # Fail closed: every requested (arm, seed) cell must be a real matched-token
+    # run with a completed evaluation.  Incomplete or failed cells make the
+    # comparison ineligible and force a nonzero exit.
+    failures = []
+    for arm in ARMS:
+        if arm not in selected:
+            continue
+        for seed in seeds:
+            rec = results["arms"].get(arm, {}).get(str(seed))
+            if rec is None:
+                failures.append({"arm": arm, "seed": seed, "problems": ["missing record"]})
+                continue
+            problems = validate_record(rec, results["tokens_per_seed"], domains, args.pareto)
+            if problems:
+                failures.append({"arm": arm, "seed": seed, "problems": problems})
+
+    results["eligible"] = not failures
+    results["failures"] = failures
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2) + "\n")
     print(f"wrote {out_path}")
+    if failures:
+        for item in failures:
+            print("INELIGIBLE %s seed %s: %s" % (item["arm"], item["seed"],
+                                                 "; ".join(item["problems"])),
+                  file=sys.stderr)
+        return 1
     return 0
 
 
