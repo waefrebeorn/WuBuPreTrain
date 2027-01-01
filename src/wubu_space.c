@@ -4574,3 +4574,210 @@ double wubu_ball_flow_loss_bwd(const float *w, const float *b, const float *wt,
     if (out_off_manifold) *out_off_manifold = max_off;
     return loss;
 }
+
+/* -------------------------------------------------------------------------
+ * Hyperbolic VAE on the Poincare ball (WuBuMath test_wubu_hvae /
+ * test_wubu_hvae_kl contract).
+ *
+ * Wrapped normal: draw eps ~ N(0, I_d) in the tangent space at mu and map
+ * with z = exp_mu^c(sigma * eps). Every sample is on-ball by construction.
+ * The log density adds the conformal Jacobian D * log(lambda_c(z)) to the
+ * tangent-space Gaussian. The KL between two wrapped normals has no closed
+ * form, so we use the exact closed-form diagonal-Gaussian KL in the exact
+ * origin tangent chart u = log_0^c(mu) (curvature enters through log_0).
+ * ------------------------------------------------------------------------- */
+
+static uint64_t hvae_mix64(uint64_t z)
+{
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static double hvae_normal(uint64_t seed, uint64_t idx)
+{
+    uint64_t s = seed ^ (idx * 0x9E3779B97F4A7C15ULL);
+    uint64_t a = hvae_mix64(s);
+    uint64_t b = hvae_mix64(s ^ 0xA5A5A5A5A5A5A5A5ULL);
+    double u1 = ((double)(a >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    double u2 = (double)(b >> 11) * (1.0 / 9007199254740992.0);
+    return sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2);
+}
+
+static double hvae_safe_sigma(double sigma)
+{
+    if (!(sigma > 0.0) || !isfinite(sigma)) return 1e-3;
+    if (sigma > 4.0) sigma = 4.0;
+    return sigma;
+}
+
+void wubu_hvae_sample(double c, const double *mu, double sigma, double *z,
+                      size_t d, uint64_t seed)
+{
+    if (!mu || !z || d == 0u) return;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double *v = (double *)malloc(d * sizeof(double));
+    double *u = (double *)malloc(d * sizeof(double));
+    if (!v || !u) { free(v); free(u); memcpy(z, mu, d * sizeof(double)); return; }
+    wubu_log_map_zero(cc, mu, u, d);
+    for (size_t j = 0; j < d; j++)
+        v[j] = u[j] + sigma * hvae_normal(seed, j);
+    wubu_exp_map_zero(cc, v, z, d);
+    wubu_ball_project(cc, z, d, 1e-9);
+    free(v); free(u);
+}
+
+double wubu_hvae_log_density(double c, const double *z, const double *mu,
+                             double sigma, size_t d)
+{
+    if (!z || !mu || d == 0u) return -INFINITY;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double s = hvae_safe_sigma(sigma);
+    double *v = (double *)malloc(d * sizeof(double));
+    if (!v) return -INFINITY;
+    wubu_log_map_x(cc, mu, z, v, d);
+    double n2 = wubu_vec_norm_sq(v, d);
+    double nv = sqrt(n2);
+    double s2 = s * s;
+    double u = sqrt(cc) * nv;
+    double jac = 0.0;
+    if (u > 1e-8) {
+        jac = (double)(d - 1u) * log(sinh(u) / u);
+    }
+    double ld = -0.5 * (n2 / s2) - 0.5 * (double)d * log(6.28318530717958647692 * s2)
+                - jac;
+    free(v);
+    return ld;
+}
+
+double wubu_hvae_kl(double c, const double *mu_q, double sigma_q,
+                    const double *mu_p, double sigma_p, size_t d)
+{
+    if (!mu_q || !mu_p || d == 0u) return 0.0;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double sq = hvae_safe_sigma(sigma_q);
+    double sp = hvae_safe_sigma(sigma_p);
+    double sq2 = sq * sq, sp2 = sp * sp;
+    double *uq = (double *)malloc(d * sizeof(double));
+    double *up = (double *)malloc(d * sizeof(double));
+    if (!uq || !up) { free(uq); free(up); return 0.0; }
+    wubu_log_map_zero(cc, mu_q, uq, d);
+    wubu_log_map_zero(cc, mu_p, up, d);
+    double diff2 = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        double dd = uq[j] - up[j];
+        diff2 += dd * dd;
+    }
+    double kl = 0.5 * ((double)d * (sq2 / sp2) + diff2 / sp2
+                       - (double)d + (double)d * log(sp2 / sq2));
+    free(uq); free(up);
+    return kl;
+}
+
+double wubu_hvae_kl_prior(double c, const double *mu, double sigma, size_t d)
+{
+    if (!mu || d == 0u) return 0.0;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double s = hvae_safe_sigma(sigma);
+    double s2 = s * s;
+    double *u = (double *)malloc(d * sizeof(double));
+    if (!u) return 0.0;
+    wubu_log_map_zero(cc, mu, u, d);
+    double un2 = wubu_vec_norm_sq(u, d);
+    double kl = 0.5 * ((double)d * s2 + un2 - (double)d
+                       - (double)d * log(s2));
+    free(u);
+    return kl;
+}
+
+double wubu_ball_vae_forward(double c, float *h, size_t T, size_t D, double sigma,
+                             uint64_t seed, double *mu_out, double *vnoise_out,
+                             double *out_max_bn2)
+{
+    if (!h || T == 0u || D == 0u || !mu_out || !vnoise_out) return 0.0;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double s = hvae_safe_sigma(sigma);
+    double s2 = s * s;
+    double scale = 1.0 / sqrt((double)D);
+    double *xr = (double *)malloc(D * sizeof(double));
+    double *mu = (double *)malloc(D * sizeof(double));
+    double *vn = (double *)malloc(D * sizeof(double));
+    double *u  = (double *)malloc(D * sizeof(double));
+    double *v  = (double *)malloc(D * sizeof(double));
+    double *z  = (double *)malloc(D * sizeof(double));
+    if (!xr || !mu || !vn || !u || !v || !z) {
+        free(xr); free(mu); free(vn); free(u); free(v); free(z);
+        return 0.0;
+    }
+    double kl_sum = 0.0;
+    double max_bn2 = 0.0;
+    for (size_t t = 0; t < T; t++) {
+        const float *ht = h + t * D;
+        for (size_t j = 0; j < D; j++) xr[j] = (double)ht[j] * scale;
+        wubu_lorentz_project_to_ball(cc, xr, mu, D);
+        wubu_log_map_zero(cc, mu, u, D);
+        uint64_t tok_seed = seed ^ ((uint64_t)t * 0x9E3779B97F4A7C15ULL);
+        for (size_t j = 0; j < D; j++) {
+            vn[j] = s * hvae_normal(tok_seed, j);
+            v[j] = u[j] + vn[j];
+        }
+        wubu_exp_map_zero(cc, v, z, D);
+        wubu_ball_project(cc, z, D, 1e-9);
+        double un2 = wubu_vec_norm_sq(u, D);
+        kl_sum += 0.5 * ((double)D * s2 + un2 - (double)D
+                         - (double)D * log(s2));
+        double bn2 = cc * wubu_vec_norm_sq(z, D);
+        if (bn2 > max_bn2) max_bn2 = bn2;
+        for (size_t j = 0; j < D; j++) {
+            mu_out[t * D + j] = mu[j];
+            vnoise_out[t * D + j] = vn[j];
+            h[t * D + j] = (float)z[j];
+        }
+    }
+    free(xr); free(mu); free(vn); free(u); free(v); free(z);
+    if (out_max_bn2) *out_max_bn2 = max_bn2;
+    return kl_sum / (double)T;
+}
+
+void wubu_ball_vae_backward(double c, const double *mu, const double *vnoise,
+                            const float *h_in, size_t T, size_t D, double sigma,
+                            double weight, const float *dz, float *dh)
+{
+    if (!mu || !vnoise || !h_in || !dz || !dh || T == 0u || D == 0u) return;
+    (void)sigma;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double scale = 1.0 / sqrt((double)D);
+    double kl_scale = weight / (double)T;
+    double *d_z = (double *)malloc(D * sizeof(double));
+    double *u = (double *)malloc(D * sizeof(double));
+    double *v = (double *)malloc(D * sizeof(double));
+    double *dv = (double *)malloc(D * sizeof(double));
+    double *d_u = (double *)malloc(D * sizeof(double));
+    double *d_mu = (double *)malloc(D * sizeof(double));
+    double *dxr = (double *)malloc(D * sizeof(double));
+    double *xr = (double *)malloc(D * sizeof(double));
+    if (!d_z || !u || !v || !dv || !d_u || !d_mu || !dxr || !xr) {
+        free(d_z); free(u); free(v); free(dv); free(d_u); free(d_mu);
+        free(dxr); free(xr);
+        return;
+    }
+    for (size_t t = 0; t < T; t++) {
+        for (size_t j = 0; j < D; j++) {
+            d_z[j] = (double)dz[t * D + j];
+            xr[j] = (double)h_in[t * D + j] * scale;
+        }
+        wubu_log_map_zero(cc, mu + t * D, u, D);
+        for (size_t j = 0; j < D; j++) v[j] = u[j] + vnoise[t * D + j];
+        wubu_exp_map_zero_bwd(cc, v, d_z, dv, NULL, D);
+        for (size_t j = 0; j < D; j++) d_u[j] = dv[j] + kl_scale * u[j];
+        memset(d_mu, 0, D * sizeof(double));
+        wubu_log_map_zero_bwd(cc, mu + t * D, d_u, d_mu, NULL, D);
+        memset(dxr, 0, D * sizeof(double));
+        wubu_lorentz_project_to_ball_bwd(cc, xr, d_mu, dxr, D);
+        for (size_t j = 0; j < D; j++)
+            dh[t * D + j] = (float)(dxr[j] * scale);
+    }
+    free(d_z); free(u); free(v); free(dv); free(d_u); free(d_mu);
+    free(dxr); free(xr);
+}
