@@ -390,6 +390,94 @@ int wubu_loxorel_attention_forward(const WuBuLoxoRelCfg *cfg, uint32_t head,
     return 0;
 }
 
+int wubu_loxorel_attention_last_row_forward(const WuBuLoxoRelCfg *cfg,
+                                            uint32_t head,
+                                            const double *q, const double *k,
+                                            const double *v, const double *taus,
+                                            size_t T, double beta, double *out)
+{
+    int rc = wubu_loxorel_validate(cfg);
+    if (rc != 0) return rc;
+    if (head >= cfg->n_heads) return -2;
+    if (!q || !k || !v || !taus || !out) return -3;
+    if (T == 0u) return -4;
+    if (!isfinite(beta)) return -5;
+    const size_t dh = cfg->d_head;
+    const size_t m = dh / 2u;
+    const size_t td = T * dh;
+    for (size_t i = 0; i < T; i++)
+        if (!isfinite(taus[i])) return -6;
+    if (!loxo_finite_span(q, td) || !loxo_finite_span(k, td) ||
+        !loxo_finite_span(v, td)) return -7;
+    double *krow = (double *)malloc(td * sizeof(double));
+    double *logits = (double *)malloc(T * sizeof(double));
+    double *dens = (double *)malloc(T * sizeof(double));
+    double *scratch = (double *)malloc(4u * m * sizeof(double));
+    LoxoLagTable tb;
+    memset(&tb, 0, sizeof(tb));
+    if (!krow || !logits || !dens || !scratch ||
+        loxo_lag_table_init(&tb, T, m) != 0) {
+        free(krow);
+        free(logits);
+        free(dens);
+        free(scratch);
+        loxo_lag_table_free(&tb);
+        return -8;
+    }
+    loxo_lag_table_build(&tb, cfg, head);
+    const double eps = cfg->eps_rel;
+    const double eps2 = eps * eps;
+    for (size_t j = 0; j < T; j++)
+        dens[j] = loxo_norm2(k + j * dh, dh) + eps2;
+    const size_t i = T - 1u;
+    const double *qi = q + i * dh;
+    double maxlog = -INFINITY;
+    for (size_t j = 0; j <= i; j++) logits[j] = -INFINITY;
+    for (size_t j = 0; j <= i; j++) {
+        const double D = taus[i] - taus[j];
+        if (D < 0.0) continue;
+        const double *decay, *decay2, *cs, *sn;
+        loxo_lag_row(&tb, cfg, head, D, scratch, &decay, &decay2, &cs, &sn);
+        const double *kj = k + j * dh;
+        double *krj = krow + j * dh;
+        const double K = loxo_pair_survival_transport(decay, decay2, cs, sn,
+                                                      m, kj, dens[j], eps2,
+                                                      krj);
+        if (!(K > 0.0) || !isfinite(K)) continue;
+        const double inv_s = 1.0 / sqrt(K);
+        double dot = 0.0;
+        for (size_t t = 0; t < dh; t++) {
+            krj[t] *= inv_s;
+            dot += qi[t] * krj[t];
+        }
+        const double sc = log(K) + beta * dot;
+        if (!isfinite(sc)) continue;
+        logits[j] = sc;
+        if (sc > maxlog) maxlog = sc;
+    }
+    for (size_t t = 0; t < dh; t++) out[t] = 0.0;
+    if (isfinite(maxlog)) {
+        double Z = 0.0;
+        for (size_t j = 0; j <= i; j++) {
+            if (!isfinite(logits[j])) continue;
+            const double wgt = exp(logits[j] - maxlog);
+            Z += wgt;
+            const double *vj = v + j * dh;
+            for (size_t t = 0; t < dh; t++) out[t] += wgt * vj[t];
+        }
+        if (Z > 0.0) {
+            const double invZ = 1.0 / Z;
+            for (size_t t = 0; t < dh; t++) out[t] *= invZ;
+        }
+    }
+    loxo_lag_table_free(&tb);
+    free(krow);
+    free(logits);
+    free(dens);
+    free(scratch);
+    return 0;
+}
+
 int wubu_loxorel_attention_backward(const WuBuLoxoRelCfg *cfg, uint32_t head,
                                     const double *q, const double *k,
                                     const double *v, const double *taus,
@@ -671,14 +759,15 @@ int wubu_loxorel_step_forward(const WuBuLoxoRelCfg *cfg, double beta,
             free(xb); free(ob); free(taus);
             return -6;
         }
-        int arc = wubu_loxorel_attention_forward(cfg, (uint32_t)h, xb, xb, xb,
-                                                 taus, count, beta, ob);
+        int arc = wubu_loxorel_attention_last_row_forward(cfg, (uint32_t)h,
+                                                          xb, xb, xb,
+                                                          taus, count, beta,
+                                                          ob);
         if (arc != 0) {
             free(xb); free(ob); free(taus);
             return arc;
         }
-        const double *last = ob + (count - 1u) * d_head;
-        for (size_t j = 0; j < d_head; j++) out[h * d_head + j] = (float)last[j];
+        for (size_t j = 0; j < d_head; j++) out[h * d_head + j] = (float)ob[j];
     }
     free(xb);
     free(ob);

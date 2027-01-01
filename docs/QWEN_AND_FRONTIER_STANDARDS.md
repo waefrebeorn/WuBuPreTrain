@@ -284,6 +284,22 @@ Strict numeric engineering standards gate:
 harness self-test, and validates that an offline `--fast` report contains the
 Wilson CI, contamination audit, and reference gaps.
 
+### 5.3.1 Load-robust subprocess budgets and streaming parity
+
+`scripts/wubu_qwen_eval.py` charges subprocess liveness timeouts on child CPU
+time (with a generous wall ceiling) for the generator, log-probability
+evaluator, omni probes and code runners.  On a loaded shared host a correct
+evaluation can be descheduled for minutes; a bare wall clock turned that into
+spurious `E_QWEN` failures.
+
+The Gate P omni probes assert streaming/sequence logit parity (`< 1e-3`), so
+the token-by-token path must match the sequence path for every default-on
+design: Ball-SSM, the causal ball-hops window (bounded ring), and the Loxo-Rel
+ring (grows on demand past `ctx_len`, bounded at 4096).  The streaming Loxo-Rel
+step computes only the last query row so a token pass stays O(T^2), matching
+the sequence pass.
+
+
 ### 5.4 Anti-foghorn policy
 
 - No regex scoring of code — real execution only.
