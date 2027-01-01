@@ -160,3 +160,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- `swarm-l373-math-nest-boundary-relative`: matched-token GPU A/B for the learnable nest boundary points (K=3 vs K=0 same-param control, both with `--nest-transition` ON), seeds 42/43/44, 2,048,000 tokens/seed, `data/wubu_val.txt` + fixed FineWeb slice. Exact command:
+  `python3 scripts/wubu_nest_boundary_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --fineweb data/val_fineweb_edu.txt --steps 1000 --batch 32 --workers 2 --scale tiny --seeds 42,43,44 --gpu 0 --workdir /tmp/wubu_nest_boundary_ab --out docs/nest_boundary_ab_report.json`
+  Win threshold: <= -0.008 mean paired BPC vs control, 95% CI upper < 0, no domain worse than +0.008, max_bn2 < 0.95, Pareto win (`scripts/wubu_efficiency_pareto.py`).
