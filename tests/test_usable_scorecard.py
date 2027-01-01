@@ -112,12 +112,46 @@ class UsableScorecardTest(unittest.TestCase):
             [
                 {"file": "include/wubu_model.h", "symbol": "WUBU_MODEL_MAX_LAYERS"},
                 {"file": "include/wubu_model.h", "symbol": "WUBU_MODEL_MAX_VOCAB"},
+                {"file": "include/wubu_model.h", "symbol": "WUBU_CKPT_MAX_BYTES"},
                 {"file": "include/wubu_kvfs_pager.h", "symbol": "WUBU_KVFS_PAGER_MAX_GEN"},
             ]
         )
-        self.assertEqual(limits["WUBU_MODEL_MAX_LAYERS"], 16)
-        self.assertEqual(limits["WUBU_MODEL_MAX_VOCAB"], 320)
+        self.assertEqual(limits["WUBU_MODEL_MAX_LAYERS"], 36)
+        self.assertEqual(limits["WUBU_MODEL_MAX_VOCAB"], 32768)
+        self.assertEqual(limits["WUBU_CKPT_MAX_BYTES"], 16 * 1024 ** 3)
         self.assertEqual(limits["WUBU_KVFS_PAGER_MAX_GEN"], 524288)
+
+    def test_code_limit_status_tracks_header_value(self):
+        # Exercise the evaluate() path against real config targets so the
+        # status is driven by the parsed header, not a literal assertion.
+        cfg = json.loads((ROOT / "config/usable_targets.json").read_text())
+        targets = [
+            t
+            for t in cfg["targets"]
+            if t["measurement"].get("type") == "code_limit"
+        ]
+        self.assertTrue(targets, "expected config to carry code_limit targets")
+        limits = self.mod.read_code_limits(
+            [
+                {"file": t["measurement"]["file"], "symbol": t["measurement"]["symbol"]}
+                for t in targets
+            ]
+        )
+        results = self.mod.evaluate(targets, {"code_limits": limits})
+        for result in results:
+            self.assertEqual(
+                result["status"],
+                "pass",
+                f"{result['id']} current={result['current']} target={result['target']}",
+            )
+
+        regressed = dict(limits)
+        regressed["WUBU_MODEL_MAX_LAYERS"] = 16
+        layer_targets = [
+            t for t in targets if t["measurement"]["symbol"] == "WUBU_MODEL_MAX_LAYERS"
+        ]
+        results = self.mod.evaluate(layer_targets, {"code_limits": regressed})
+        self.assertEqual(results[0]["status"], "fail")
 
     def test_config_targets_are_well_formed(self):
         cfg = json.loads((ROOT / "config/usable_targets.json").read_text())

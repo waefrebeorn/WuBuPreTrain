@@ -105,7 +105,7 @@
     "status": "fail"
   },
   "gpu.recorded_tok_s": {
-    "current": 2371.0,
+    "current": 434.0,
     "distance": 1.0,
     "status": "measured"
   },
@@ -150,19 +150,19 @@
     "status": "unmeasured"
   },
   "scorecard.capacity.checkpoint_max_bytes": {
-    "current": null,
-    "distance": 1.0,
-    "status": "unmeasured"
+    "current": 17179869184,
+    "distance": 0.0,
+    "status": "pass"
   },
   "scorecard.capacity.max_layers_supported": {
-    "current": null,
-    "distance": 1.0,
-    "status": "unmeasured"
+    "current": 36,
+    "distance": 0.0,
+    "status": "pass"
   },
   "scorecard.capacity.max_vocab_supported": {
-    "current": null,
-    "distance": 1.0,
-    "status": "unmeasured"
+    "current": 32768,
+    "distance": 0.0,
+    "status": "pass"
   },
   "scorecard.capacity.total_params": {
     "current": null,
@@ -205,14 +205,14 @@
     "status": "unmeasured"
   },
   "scorecard.context.pager_needle_topk_1m": {
-    "current": null,
-    "distance": 1.0,
-    "status": "unmeasured"
+    "current": 1.0,
+    "distance": 0.0,
+    "status": "pass"
   },
   "scorecard.context.pager_payload_verified_1m": {
-    "current": null,
-    "distance": 1.0,
-    "status": "unmeasured"
+    "current": 1,
+    "distance": 0.0,
+    "status": "pass"
   },
   "scorecard.context.ruler_13task_avg_1m": {
     "current": null,
@@ -305,9 +305,9 @@
     "status": "unmeasured"
   },
   "scorecard.output.max_generation_tokens": {
-    "current": null,
-    "distance": 1.0,
-    "status": "unmeasured"
+    "current": 524288,
+    "distance": 0.0,
+    "status": "pass"
   },
   "scorecard.output.repetition_rate_256k": {
     "current": null,

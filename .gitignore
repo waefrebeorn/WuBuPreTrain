@@ -12,6 +12,7 @@ test_wubu_optimizer_handoff_san
 test_wubu_optimizer_handoff_ubsan
 test_wubu_optimizer_handoff_tsan
 test_wubu_pretrain
+test_capacity_behavior
 test_wubu_pretrain_san
 test_wubu_pretrain_cli
 test_wubu_pretrain_cli_san

@@ -34,13 +34,13 @@ extern "C" {
 #define WUBU_MAGIC      "WUBUWUBU"
 #define WUBU_MODEL_CONV_K     4u
 #define WUBU_MODEL_VOCAB      256u
-#define WUBU_MODEL_MAX_VOCAB  320u
-#define WUBU_MODEL_MAX_LAYERS 16u
+#define WUBU_MODEL_MAX_VOCAB  32768u
+#define WUBU_MODEL_MAX_LAYERS 36u
 #define WUBU_MODEL_MAX_LOOPS  8u
 #define WUBU_MODEL_MAX_MTP_STEPS  8u
 #define WUBU_MODEL_MAX_NGRAM_BUCKETS 65536u
 #define WUBU_MODEL_MAX_PATCH_SIZE 16u
-#define WUBU_CKPT_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define WUBU_CKPT_MAX_BYTES (16ULL * 1024ULL * 1024ULL * 1024ULL)
 
 typedef enum {
     WUBU_SCALE_TINY    = 0,  /* 2L, d=64,  H=8,  ff=128, ctx=64  (~107K params) */
@@ -1045,6 +1045,9 @@ int  wubu_eval_needle_retrieval(const WuBuModel *m,
 
 void wubu_step_token(const WuBuModel *m, WuBuState *st,
                           uint8_t tok, float *out_logits_256);
+
+/* Vocab-bounded argmax: never inspects entries at or beyond vocab. */
+int  wubu_logit_argmax_vocab(const float *logits, uint32_t vocab);
 
 int  wubu_generate(const WuBuModel *m,
                         const char *prompt,

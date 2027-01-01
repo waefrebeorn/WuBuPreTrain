@@ -2604,14 +2604,14 @@ static int extract_json_string_field(const char *line, const char *key,
     return -1;
 }
 
-static double log_softmax_byte(const float *logits, uint8_t target)
+static double log_softmax_over(const float *logits, uint8_t target, size_t vocab)
 {
     double max_l = (double)logits[0];
-    for (size_t v = 1u; v < WUBU_MODEL_VOCAB; v++) {
+    for (size_t v = 1u; v < vocab; v++) {
         if ((double)logits[v] > max_l) max_l = (double)logits[v];
     }
     double sum_exp = 0.0;
-    for (size_t v = 0u; v < WUBU_MODEL_VOCAB; v++) {
+    for (size_t v = 0u; v < vocab; v++) {
         sum_exp += exp((double)logits[v] - max_l);
     }
     return (double)logits[target] - max_l - log(sum_exp);
@@ -2624,7 +2624,9 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
 
     char *line = NULL;
     size_t cap = 0u, llen = 0u;
-    float logits[WUBU_MODEL_MAX_VOCAB];
+    const size_t vocab = (size_t)m->cfg.vocab_size;
+    float *logits = (float *)calloc(vocab, sizeof(float));
+    if (!logits) { wubu_state_free(&st); return -1; }
     int rc = 0;
 
     while (1) {
@@ -2680,12 +2682,12 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
         double sum_logp = 0.0;
         int greedy_match = 1;
         for (size_t j = 0u; j < cont_len; j++) {
-            sum_logp += log_softmax_byte(logits, cont_buf[j]);
+            sum_logp += log_softmax_over(logits, cont_buf[j], vocab);
             size_t best_v = 0u;
-            for (size_t v = 1u; v < WUBU_MODEL_VOCAB; v++) {
+            for (size_t v = 1u; v < vocab; v++) {
                 if (logits[v] > logits[best_v]) best_v = v;
             }
-            if ((uint8_t)best_v != cont_buf[j]) greedy_match = 0;
+            if ((uint8_t)(best_v & 0xFFu) != cont_buf[j]) greedy_match = 0;
             if (j + 1u < cont_len) {
                 wubu_step_token(m, &st, cont_buf[j], logits);
             }
@@ -2701,6 +2703,7 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
 
     fflush(stdout);
     free(line);
+    free(logits);
     wubu_state_free(&st);
     return rc;
 }
@@ -2789,8 +2792,14 @@ static int run_bench_json(const WuBuModel *m, const char *prompt, const char *va
         free(decode_ms);
         return -1;
     }
-    float logits[WUBU_MODEL_MAX_VOCAB];
-    memset(logits, 0, sizeof(logits));
+    float *logits = (float *)calloc((size_t)m->cfg.vocab_size, sizeof(float));
+    if (!logits) {
+        wubu_state_free(&st);
+        free(prompt_buf);
+        free(prefill_ms);
+        free(decode_ms);
+        return -1;
+    }
     bool finite = true;
 
     double cpu_seconds = 0.0, wall_seconds = 0.0;
@@ -2808,16 +2817,14 @@ static int run_bench_json(const WuBuModel *m, const char *prompt, const char *va
 
         double d0 = bench_monotonic_sec();
         for (uint32_t j = 0u; j < D; j++) {
-            uint32_t best = 0u;
-            for (uint32_t v = 1u; v < WUBU_MODEL_MAX_VOCAB; v++) {
-                if (logits[v] > logits[best]) best = v;
-            }
-            wubu_step_token(m, &st, (uint8_t)best, logits);
+            int best = wubu_logit_argmax_vocab(logits, m->cfg.vocab_size);
+            if (best < 0) best = 0;
+            wubu_step_token(m, &st, (uint8_t)((uint32_t)best & 0xFFu), logits);
         }
         double d1 = bench_monotonic_sec();
         double cpu_t1 = bench_process_cpu_sec();
 
-        for (uint32_t v = 0u; v < WUBU_MODEL_MAX_VOCAB; v++) {
+        for (uint32_t v = 0u; v < m->cfg.vocab_size; v++) {
             if (!isfinite((double)logits[v])) { finite = false; break; }
         }
         if (timed) {
@@ -2851,6 +2858,7 @@ static int run_bench_json(const WuBuModel *m, const char *prompt, const char *va
     fflush(stdout);
 
     wubu_state_free(&st);
+    free(logits);
     free(prompt_buf);
     free(prefill_ms);
     free(decode_ms);
@@ -2911,12 +2919,15 @@ static int omni_model_probe(const WuBuModel *model,
         free(byte_tokens);
         return -1;
     }
-    float logits[WUBU_MODEL_MAX_VOCAB];
-    float stream_last[WUBU_MODEL_MAX_VOCAB];
-    float seq_last[WUBU_MODEL_MAX_VOCAB];
-    memset(logits, 0, sizeof(logits));
-    memset(stream_last, 0, sizeof(stream_last));
-    memset(seq_last, 0, sizeof(seq_last));
+    float *logits = (float *)calloc(vocab, sizeof(float));
+    float *stream_last = (float *)calloc(vocab, sizeof(float));
+    float *seq_last = (float *)calloc(vocab, sizeof(float));
+    if (!logits || !stream_last || !seq_last) {
+        free(logits); free(stream_last); free(seq_last);
+        wubu_state_free(&state);
+        free(byte_tokens);
+        return -1;
+    }
 
     bool finite = true;
     double sum_logp = 0.0;
@@ -3002,6 +3013,9 @@ static int omni_model_probe(const WuBuModel *model,
 
     wubu_state_free(&state);
     free(byte_tokens);
+    free(logits);
+    free(stream_last);
+    free(seq_last);
     return 0;
 }
 
@@ -4110,9 +4124,14 @@ static int wubu_cli_fastpath_parity(WuBuModel *m, const char *text_path,
     size_t stride = (eval_stride > 0u) ? eval_stride : ctx;
     if (stride == 0u) stride = 1u;
     if (win >= 2u) {
-        float flog[WUBU_MODEL_MAX_VOCAB];
-        float slog[WUBU_MODEL_MAX_VOCAB];
-        for (uint32_t w = 0u; w < 8u; w++) {
+        uint32_t vocab = m->cfg.vocab_size;
+        float *flog = (float *)calloc(vocab, sizeof(float));
+        float *slog = (float *)calloc(vocab, sizeof(float));
+        if (!flog || !slog) {
+            free(flog); free(slog);
+            flog = NULL; slog = NULL;
+        }
+        for (uint32_t w = 0u; flog && slog && w < 8u; w++) {
             size_t off = (size_t)w * stride;
             if (off + win > len) break;
             m->cfg.fastpath = 1u;
@@ -4123,7 +4142,6 @@ static int wubu_cli_fastpath_parity(WuBuModel *m, const char *text_path,
                 fprintf(stderr, "ERROR: --fastpath-parity logits failed at window %u\n", w);
                 break;
             }
-            uint32_t vocab = m->cfg.vocab_size;
             for (uint32_t v = 0u; v < vocab; v++) {
                 double a = (double)flog[v];
                 double b = (double)slog[v];
@@ -4140,6 +4158,8 @@ static int wubu_cli_fastpath_parity(WuBuModel *m, const char *text_path,
             }
             n_windows++;
         }
+        free(flog);
+        free(slog);
     }
     m->cfg.fastpath = prev;
 
@@ -5407,12 +5427,18 @@ static int wubu_cli_linsep_shell_router(const WuBuModel *m, const char *text_pat
         win_order[j] = tmp;
     }
 
-    float logits[WUBU_MODEL_MAX_VOCAB];
+    float *logits = (float *)calloc((size_t)m->cfg.vocab_size, sizeof(float));
+    if (!logits) {
+        free(text); free(win_off); free(win_order);
+        free(pts); free(labels); free(model_cls); free(ce_bits);
+        return -1;
+    }
     double model_sec = 0.0, model_cpu = 0.0;
     for (size_t w = 0u; w < n_seqs; ++w) {
         size_t off = win_off[w];
         WuBuState st;
         if (wubu_state_init(&st, &m->cfg) != 0) {
+            free(logits);
             free(text); free(win_off); free(win_order);
             free(pts); free(labels); free(model_cls); free(ce_bits);
             return -1;
@@ -5443,6 +5469,7 @@ static int wubu_cli_linsep_shell_router(const WuBuModel *m, const char *text_pat
     if (n_train_w >= n_seqs) n_train_w = n_seqs - 1u;
     bool *is_test_win = (bool *)calloc(n_seqs, sizeof(bool));
     if (!is_test_win) {
+        free(logits);
         free(text); free(win_off); free(win_order);
         free(pts); free(labels); free(model_cls); free(ce_bits);
         return -1;
@@ -5457,6 +5484,7 @@ static int wubu_cli_linsep_shell_router(const WuBuModel *m, const char *text_pat
     double *ball_pts = (double *)calloc(n_total * D, sizeof(double));
     if (!ball_pts) {
         free(is_test_win);
+        free(logits);
         free(text); free(win_off); free(win_order);
         free(pts); free(labels); free(model_cls); free(ce_bits);
         return -1;
@@ -5657,6 +5685,7 @@ static int wubu_cli_linsep_shell_router(const WuBuModel *m, const char *text_pat
     if (bl_ok) wubu_ball_linsep_free(&bl);
     free(is_test_win);
     free(ball_pts);
+    free(logits);
     free(text); free(win_off); free(win_order);
     free(pts); free(labels); free(model_cls); free(ce_bits);
     return rc;

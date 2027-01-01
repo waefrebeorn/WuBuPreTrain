@@ -8,7 +8,7 @@
   "train_state_lower_bound_bytes": 19200000,
   "context_path": "ctx 128, window 16",
   "feasibility_rtx5050_8gb": "fits easily",
-  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok 320>=256", "WUBU_MODEL_MAX_LAYERS": "ok 16>=4", "WUBU_CKPT_MAX_BYTES": "ok 2GiB", "cuda_attn_window_le_64": "ok 16"},
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok 32768>=256", "WUBU_MODEL_MAX_LAYERS": "ok 36>=4", "WUBU_CKPT_MAX_BYTES": "ok 16GiB", "cuda_attn_window_le_64": "ok 16"},
   "seeds": [42, 43, 44],
   "status": "unmeasured",
   "schema": "wubu.scale_ladder.rung/1"
