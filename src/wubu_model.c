@@ -9893,6 +9893,123 @@ double wubu_seq_distill_target_grad(const WuBuModel *m, const uint8_t *tokens,
     return loss;
 }
 
+double wubu_seq_reverse_kl_grad(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                uint32_t active_loops,
+                                const float *teacher_logits,
+                                const uint8_t *position_mask,
+                                double temperature,
+                                double *grad_accum,
+                                double *out_max_ball_norm2,
+                                double *out_kl)
+{
+    if (out_kl) *out_kl = 0.0;
+    if (!m || !tokens || !teacher_logits || !grad_accum) return -1.0;
+    if (!(temperature > 0.0) || !isfinite(temperature)) return -1.0;
+    if (seq_len == 0u) return -1.0;
+
+    const size_t T = seq_len;
+    const size_t V = (size_t)m->cfg.vocab_size;
+    if (V == 0u) return -1.0;
+    for (size_t i = 0u; i < T * V; i++) {
+        if (!isfinite((double)teacher_logits[i])) return -1.0;
+    }
+
+    float *zs = (float *)malloc(T * V * sizeof(float));
+    float *glogit = (float *)calloc(T * V, sizeof(float));
+    double *logp = (double *)malloc(V * sizeof(double));
+    double *logq = (double *)malloc(V * sizeof(double));
+    if (!zs || !glogit || !logp || !logq) {
+        free(zs); free(glogit); free(logp); free(logq);
+        return -1.0;
+    }
+    if (seq_forward_logits_hidden(m, tokens, T, active_loops, zs, NULL) != 0) {
+        free(zs); free(glogit); free(logp); free(logq);
+        return -1.0;
+    }
+
+    const double invT = 1.0 / temperature;
+    size_t n_pos = 0u;
+    double total_kl = 0.0;
+    for (size_t t = 0u; t < T; t++) {
+        if (position_mask && !position_mask[t]) continue;
+        const float *zst = zs + t * V;
+        const float *ztt = teacher_logits + t * V;
+        double max_s = (double)zst[0] * invT;
+        double max_t = (double)ztt[0] * invT;
+        for (size_t v = 1u; v < V; v++) {
+            double a = (double)zst[v] * invT;
+            double b = (double)ztt[v] * invT;
+            if (a > max_s) max_s = a;
+            if (b > max_t) max_t = b;
+        }
+        double sum_s = 0.0, sum_t = 0.0;
+        for (size_t v = 0u; v < V; v++) {
+            sum_s += exp((double)zst[v] * invT - max_s);
+            sum_t += exp((double)ztt[v] * invT - max_t);
+        }
+        if (!(sum_s > 0.0) || !(sum_t > 0.0) ||
+            !isfinite(sum_s) || !isfinite(sum_t)) {
+            free(zs); free(glogit); free(logp); free(logq);
+            return -1.0;
+        }
+        double lov_s = max_s + log(sum_s);
+        double lov_t = max_t + log(sum_t);
+        for (size_t v = 0u; v < V; v++) {
+            logp[v] = (double)zst[v] * invT - lov_s;
+            logq[v] = (double)ztt[v] * invT - lov_t;
+        }
+        double kl = 0.0;
+        for (size_t v = 0u; v < V; v++) {
+            double pv = exp(logp[v]);
+            kl += pv * (logp[v] - logq[v]);
+        }
+        if (!isfinite(kl)) {
+            free(zs); free(glogit); free(logp); free(logq);
+            return -1.0;
+        }
+        float *gt = glogit + t * V;
+        for (size_t v = 0u; v < V; v++) {
+            double pv = exp(logp[v]);
+            double g = temperature * pv * (logp[v] - logq[v] - kl);
+            gt[v] = (float)g;
+        }
+        total_kl += kl;
+        n_pos++;
+    }
+    free(logp);
+    free(logq);
+
+    if (n_pos == 0u) {
+        free(zs);
+        free(glogit);
+        return 0.0;
+    }
+    const double inv_n = 1.0 / (double)n_pos;
+    for (size_t i = 0u; i < T * V; i++) glogit[i] = (float)((double)glogit[i] * inv_n);
+
+    double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
+    if (softcap > 0.0) {
+        for (size_t i = 0u; i < T * V; i++) {
+            double u = (double)zs[i] / softcap;
+            double jac = 1.0 - u * u;
+            if (jac < 0.0) jac = 0.0;
+            glogit[i] = (float)((double)glogit[i] * jac);
+        }
+    }
+
+    (void)seq_forward_backward_impl(m, tokens, seq_len, active_loops, grad_accum,
+                                    (double)m->cfg.lambda_conf, out_max_ball_norm2,
+                                    NULL, NULL, NULL, true, true, 0.0, false,
+                                    NULL, NULL, glogit, NULL, 0.0f);
+    free(zs);
+    free(glogit);
+    const double mean_kl = total_kl * inv_n;
+    if (out_kl) *out_kl = mean_kl;
+    return mean_kl;
+}
+
 /* ---------------- Evaluation ---------------- */
 static int cmp_double_asc(const void *a, const void *b)
 {

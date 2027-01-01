@@ -41,6 +41,7 @@ same time.
 | Design | Flag / entry point | Status | Notes |
 |---|---|---|---|
 | Hebbian fast weights + SHA-256 hash-chained update ledger | `--continual-hebb`, `--continual-ledger` | WIRED (continual trainer) | support recall 8/8, sidecar and ledger verified (`docs/HEBBIAN_FAST_WEIGHTS.md`) |
+| On-policy self-distillation continual update (SDFT + iSDFT) | `--continual-update isdft` (default; `sdft`/`sft` selectable) | WIRED (continual trainer CPU, live chat/live/interactive + gated trace interactions) | ICL-probe auto-fallback to SFT; 3-seed rung-0 sequential eval loses to SFT, still enabled (`docs/CONTINUAL_LEARNING.md`) |
 | HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (Gate AA) | geodesic potential + weakest-link objective (`docs/HYPER_RL.md`) |
 | Nest transition core SO(d) | `wubu_nest_transition` / `wubu_nest_rotation` | WIRED (nest merge) | isometry <=6.7e-16, gradient check passes (`src/wubu_nest_merge.c`) |
 
