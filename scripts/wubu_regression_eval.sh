@@ -5889,8 +5889,26 @@ for path in glob.glob("include/*.h") + glob.glob("src/*.h"):
     text = open(path).read()
     inline.update(re.findall(
         r"\b(?:static\s+inline|WUBU_KMATH_QUAL)[^;{]*?\b(wubu_[A-Za-z0-9_]+)\s*\(", text))
-missing = sorted(calls - defs - inline)
-assert not missing, "unresolved wubu_* symbols in wubu_gpu_kernels.cu: %s" % missing
+# Every wubu_* symbol the device trainer calls must be defined in the device
+# TU, an inline header, or one of the host objects linked into libwubu_gpu.a
+# (laptop-build regression: hierarchy spans were missing from the host object
+# list after entail-cone 60c08d6).
+script = open("scripts/build_wubu_gpu.sh").read()
+m = re.search(r"for hs in ([^;]+); do", script)
+assert m, "build_wubu_gpu.sh host object list not found"
+host_srcs = m.group(1).split()
+host_defs = set()
+for path in host_srcs:
+    text = open(path).read()
+    host_defs.update(re.findall(
+        r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{", text))
+backend_defs = set(re.findall(
+    r"\b(wubu_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{",
+    open("src/wubu_gpu_backend.c").read()))
+linked_missing = sorted(calls - defs - inline - host_defs - backend_defs)
+assert not linked_missing, (
+    "wubu_gpu_kernels.cu calls wubu_* symbols not linked into libwubu_gpu.a: %s"
+    % linked_missing)
 PYSCANDB
   then
     ok=0

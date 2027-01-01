@@ -1,12 +1,12 @@
 # WuBu Gap Ledger
 
-_Generated 2027-01-01T04:25:53Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
+_Generated 2027-01-01T07:18:02Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
 
 ## Round history (previous rounds' cards: wins and losses)
 
 ### Round 2 - swarm-l275-gap-round-2 (2026-12-31)
 
-Previous-round accounting: 0/10 round-1 cards have a matched-token A/B measurement (0 wins, 0 losses, 10/10 unmeasured); no card is claimed and all remain open in the ledger. Round 2 emits 10 new research cards (research/math_cards_gaps_2.json) covering the next 10 uncovered G7 gaps, led by native_window_tokens, early_consistency_256k, max_generation_tokens, stream_ring_bounded and stream_throughput_tok_s. Ledger at this round: 70 gaps total, 12 fail, 55 unmeasured, 2 pass, 1 measured.
+Previous-round accounting: 0/10 round-1 cards have a matched-token A/B measurement (0 wins, 0 losses; 0/10 matched-token A/B). The atlas card's target domain_bpc.measured_domains is measured in the ledger at 0/13 (status fail), so it is not unmeasured; no card is claimed and all remain open in the ledger. Round 2 emits 10 new research cards (research/math_cards_gaps_2.json) covering the next 10 uncovered G7 gaps, led by native_window_tokens, early_consistency_256k, max_generation_tokens, stream_ring_bounded and stream_throughput_tok_s. Ledger at this round: 70 gaps total, 12 fail, 55 unmeasured, 2 pass, 1 measured.
 
 
 ### Round 1 - swarm-l225-gap-round-1 (2026-12-31)
@@ -33,21 +33,6 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 - LOSS: Universal-merge zero-shot: merged identical receiver; per-domain val tie 3.1144; Pareto win only on energy/latency/resident, accuracy tie
 - LOSS: Arm7 codec/canvas gate: PASS21/0 text exact image31.55 audio46.19 video30.53 budget256/256 -- gate only, no adoption claim
 
-## Gap research cards (`research/math_cards_gaps_1.json`)
-
-| card | goal | gap | title |
-|---|---|---|---|
-| `attn-window-progressive-training` | G7 | `scorecard.context.attn_window_tokens` | Progressive attention-window training with a dense-resumption tail |
-| `long-doc-mix-length-overshoot` | G7 | `scorecard.context.bpc_gain_32k_vs_2k` | Long-document + short-floor mixture with length overshoot |
-| `rope-base-progressive-ladder` | G7 | `scorecard.context.bpc_monotonic_2k_to_1m` | Per-stage RoPE base ramp + monotonic 2K to 1M BPC ladder gate |
-| `ruler-multihop-var-tracking-synth` | G7 | `scorecard.context.multi_hop_ruler_1m` | Synthetic multi-hop variable-tracking curriculum (RULER-style) |
-| `niah-multineedle-hardcurriculum` | G7 | `scorecard.context.multi_needle_niah_1m` | Multi-needle NIAH curriculum with depth buckets, distractors and entropy-verified context |
-| `agentic-toolcall-trajectory-adapter` | G7 | `scorecard.agentic.bfcl_v3_overall` | Verifiable synthetic tool-call trajectory adapter and schema gate |
-| `knowledge-mixed-training-fact-recall` | G7 | `scorecard.knowledge.mmlu_5shot` | Mixed knowledge injection with paraphrase QA and retrieval evidence |
-| `long-output-repetition-guard` | G7 | `scorecard.output.repetition_rate_256k` | Antislop data filtering plus short-horizon process supervision for 256K output |
-| `omni-unified-mixture-curriculum` | G7 | `scorecard.modality.cross_modal_image_text_r1` | Shared-modality mixture curriculum for the existing canvas codec |
-| `atlas-domain-bpc-measurement` | G7 | `domain_bpc.measured_domains` | Materialize all 13 atlas val shards and measure per-domain held-out BPC |
-
 ## Gap research cards (`research/math_cards_gaps_2.json`)
 
 | card | goal | gap | title |
@@ -62,6 +47,21 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 | `agentic-structured-reflection-recovery` | G7 | `scorecard.agentic.error_recovery_rate` | Structured reflection training on injected tool failures |
 | `agentic-constrained-grammar-calls` | G7 | `scorecard.agentic.structured_call_valid_rate` | Grammar-constrained structured tool-call decoding with validity-correctness gate |
 | `knowledge-calibrated-abstention` | G7 | `scorecard.knowledge.abstention_auroc` | Calibrated abstention and retrieval evidence gate for knowledge QA |
+
+## Gap research cards (`research/math_cards_gaps_1.json`)
+
+| card | goal | gap | title |
+|---|---|---|---|
+| `attn-window-progressive-training` | G7 | `scorecard.context.attn_window_tokens` | Progressive attention-window training with a dense-resumption tail |
+| `long-doc-mix-length-overshoot` | G7 | `scorecard.context.bpc_gain_32k_vs_2k` | Long-document + short-floor mixture with length overshoot |
+| `rope-base-progressive-ladder` | G7 | `scorecard.context.bpc_monotonic_2k_to_1m` | Per-stage RoPE base ramp + monotonic 2K to 1M BPC ladder gate |
+| `ruler-multihop-var-tracking-synth` | G7 | `scorecard.context.multi_hop_ruler_1m` | Synthetic multi-hop variable-tracking curriculum (RULER-style) |
+| `niah-multineedle-hardcurriculum` | G7 | `scorecard.context.multi_needle_niah_1m` | Multi-needle NIAH curriculum with depth buckets, distractors and entropy-verified context |
+| `agentic-toolcall-trajectory-adapter` | G7 | `scorecard.agentic.bfcl_v3_overall` | Verifiable synthetic tool-call trajectory adapter and schema gate |
+| `knowledge-mixed-training-fact-recall` | G7 | `scorecard.knowledge.mmlu_5shot` | Mixed knowledge injection with paraphrase QA and retrieval evidence |
+| `long-output-repetition-guard` | G7 | `scorecard.output.repetition_rate_256k` | Antislop data filtering plus short-horizon process supervision for 256K output |
+| `omni-unified-mixture-curriculum` | G7 | `scorecard.modality.cross_modal_image_text_r1` | Shared-modality mixture curriculum for the existing canvas codec |
+| `atlas-domain-bpc-measurement` | G1 | `domain_bpc.measured_domains` | Materialize all 13 atlas val shards and measure per-domain held-out BPC |
 
 ## Summary
 
