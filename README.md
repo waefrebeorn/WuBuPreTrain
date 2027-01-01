@@ -953,6 +953,8 @@ Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/
 
 - 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
 
+- 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
+
 ## Training
 
 All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes. See [docs/LAPTOP_TRAINER.md](docs/LAPTOP_TRAINER.md).
