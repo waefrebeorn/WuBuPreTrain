@@ -262,3 +262,9 @@
 - 2026-12-31: folded into main: swarm-l260-math-entailment-cone-aux-loss, swarm-l241-port-46230d0c, swarm-l271-math-ball-flow-matching-aux-fix.
 
 - 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
+
+- 2026-12-31: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269.
+
+- 2027-01-01: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l268-recover-held-kaggle-colab-cluster, swarm-l264-math-block-onball-invariant-probe-fix, swarm-l267-math-conformal-lr-boundary-clip-fix, swarm-l232-audit-F1-1798704269, swarm-l276-hermes-8258803420-fix, carry/503bca4ffa.
+
+- 2027-01-01: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l268-recover-held-kaggle-colab-cluster, swarm-l264-math-block-onball-invariant-probe-fix, swarm-l267-math-conformal-lr-boundary-clip-fix, carry/503bca4ffa, swarm-l275-gap-round-2, swarm-l269-math-ball-euclidparam-projection-fix, swarm-l271-math-ball-flow-matching-aux-fix, swarm-l232-audit-F1-1798704269, swarm-l274-port-bca0939b, swarm-l276-hermes-8258803420-fix, carry/4d7e22c653.

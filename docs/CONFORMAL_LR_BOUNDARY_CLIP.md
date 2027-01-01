@@ -23,6 +23,13 @@ conformal factor is `lambda(x) = 2 / (1 - c x^2)` with `lambda(0) = 2`.
   radially rescaled when that norm exceeds `max_tangent_norm`, so the same
   Euclidean gradient at the origin, half-radius and 0.95-radius ends with
   Riemannian norm `<= max_tangent_norm`. `max_tangent_norm <= 0` disables it.
+- **Out-of-ball floor** (`--conformal-lr-floor`, default `0.05`):
+  `(1 - c x^2)` is clamped from below by the configured floor instead of the
+  old `1e-12`, so a parameter coordinate with `|x| >= sqrt(1/c)` keeps a small
+  but non-zero learning rate rather than freezing. The floor is applied to
+  both the LR factor and the conformal factor used for clipping.
+- **Euclidean gate**: both CPU and CUDA disable the conformal terms when
+  `cfg.euclidean_mode != 0`, matching the CPU training loop's gate.
 
 Both switches default to **enabled** in the CLI (`--conformal-lr-exp 1.0`,
 `--max-tangent-norm 2.0`) as required by the all-designs-on order; use
@@ -38,21 +45,34 @@ entry point that accepts the two numeric factors).
   `wubu_riem_clip_tangent_coords(c, x, g, d, max_norm)` implement the two
   WuBuMath properties directly; `wubu_riem_clip_tangent` already provided the
   vector-level Riemannian clip.
+  The shared host/device arithmetic lives in the inline helpers
+  `wubu_riem_conformal_t_min`, `wubu_riem_conformal_lr_scale_min` and
+  `wubu_riem_clip_tangent_coord_min` in the same header; the live CPU update,
+  the CUDA AdamW kernel and the exported helpers all call those helpers, so
+  the two implementations cannot silently diverge.
 - `include/wubu_model.h` / `src/wubu_main.c`: `WuBuTrainConfig` fields
   `conformal_lr`, `conformal_lr_exp`, `clip_boundary_invariant`,
-  `max_tangent_norm`; CLI flags `--conformal-lr`, `--no-conformal-lr`,
-  `--conformal-lr-exp`, `--clip-boundary-invariant`,
-  `--no-clip-boundary-invariant`, `--max-tangent-norm`.
+  `max_tangent_norm`, `conformal_lr_floor`; `WuBuAdamWConfig` carries the
+  conformal terms too so the GPU backend dispatch path uses them; CLI flags
+  `--conformal-lr`, `--no-conformal-lr`, `--conformal-lr-exp`,
+  `--clip-boundary-invariant`, `--no-clip-boundary-invariant`,
+  `--max-tangent-norm`, `--conformal-lr-floor`.
 - `src/wubu_model.c`: `wubu_model_adamw_update_conformal` routes every AdamW
-  segment through `wubu_adamw_range_conformal`, which applies the
-  per-coordinate conformal LR factor and the conformal tangent clip before the
-  moment update. The old `wubu_model_adamw_update` wrapper passes 0/0 (legacy
-  bit-identical path). Curvature-scalar and Muon branches are unchanged.
-- `src/wubu_gpu_kernels.cu`: `wubu_t_adamw_kernel` carries the same three
-  scalars (`conformal_c`, `conformal_exp`, `max_tangent_norm`) and executes
-  the identical arithmetic; `wubu_cuda_trainer_set_conformal` (wrapped by
-  `wubu_gpu_trainer_set_conformal`) is called from both the buffer and stream
-  GPU training loops.
+  segment through `wubu_adamw_range_conformal`, which calls the shared
+  conformal helpers and applies the per-coordinate LR factor and tangent clip
+  before the moment update. The old `wubu_model_adamw_update` wrapper passes
+  0/0 (legacy bit-identical path). Curvature-scalar and Muon branches are
+  unchanged.
+- `src/wubu_gpu_backend.c`: `gpu_model_optimizer_step` (the CPU fallback for
+  `wubu_gpu_model_train_step`) calls the conformal update with the
+  `WuBuAdamWConfig` conformal fields, and the CUDA branch configures the
+  device trainer from the same fields.
+- `src/wubu_gpu_kernels.cu`: `wubu_t_adamw_kernel` calls the same shared
+  inline helpers and carries `conformal_c`, `conformal_exp`,
+  `max_tangent_norm`, `conformal_lr_floor`;
+  `wubu_cuda_trainer_set_conformal` (wrapped by
+  `wubu_gpu_trainer_set_conformal`) is called from the buffer, stream and
+  model-step GPU paths and is gated off when `cfg.euclidean_mode != 0`.
 - The dedicated `riem_embed_adam` row path is itself metric-aware
   (tangent gradient + exp-map retraction) and is not double-damped; the
   conformal terms apply to the AdamW segments that path does not own.
@@ -62,11 +82,21 @@ entry point that accepts the two numeric factors).
 `tests/test_wubu_conformal_opt.c` (`make test_wubu_conformal_opt`) checks:
 warmup/cosine schedule properties, origin/half/0.95 conformal LR factors,
 boundary-invariant clip at all three radii (per-coordinate and vector), the
-live `wubu_model_adamw_update_conformal` update magnitude at those radii, and
-that the disabled flags reproduce `wubu_model_adamw_update` bit-for-bit.
+live `wubu_model_adamw_update_conformal` update magnitude at those radii, that
+the live update matches the shared library helpers, that the out-of-ball
+floor keeps a far-out coordinate learnable instead of frozen, and that the
+legacy path matches an independent analytic AdamW reference while the
+disabled conformal flags reproduce it bit-for-bit.
 
-Observed on this host: `conformal_opt_pass=44 conformal_opt_fail=0` (see the
-commit report for the exact count).
+`tests/test_wubu_conformal_gpu_parity.c` (`make test_wubu_conformal_gpu_parity`)
+checks that `wubu_gpu_model_train_step` applies the same conformal update as
+the CPU production entry point (including an out-of-ball coordinate), that
+the conformal terms actually change the GPU path result, and that both paths
+disable the terms when `euclidean_mode != 0`.
+
+Observed on this host: `conformal_opt_pass=50 conformal_opt_fail=0` and
+`test_wubu_conformal_gpu_parity: ALL PASS` (see the commit report for exact
+counts).
 
 ## Matched-token GPU A/B (pending, no GPU on this host)
 

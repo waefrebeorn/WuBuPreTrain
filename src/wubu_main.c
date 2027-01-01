@@ -5829,6 +5829,7 @@ int main(int argc, char **argv)
     double conformal_lr_exp   = 1.0;
     bool   clip_boundary_invariant = true;
     double max_tangent_norm   = 2.0;
+    double conformal_lr_floor = 0.05;
     bool   eval_carry         = false;
     size_t eval_carry_tokens  = 0u;
     const char *ctx_schedule_cli = NULL;
@@ -7243,6 +7244,14 @@ int main(int argc, char **argv)
             }
             max_tangent_norm = v;
         }
+        else if (strcmp(argv[i], "--conformal-lr-floor") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (!isfinite(v) || v <= 0.0 || v > 1.0) {
+                fprintf(stderr, "ERROR: --conformal-lr-floor must be finite in (0, 1]\n");
+                return 2;
+            }
+            conformal_lr_floor = v;
+        }
         else if (strcmp(argv[i], "--gyro-norm-clip") == 0 && i + 1 < argc) {
             w3.gyro_norm_clip = (float)atof(argv[++i]); w3.has_gyro_norm_clip = 1;
         }
@@ -8391,6 +8400,9 @@ int main(int argc, char **argv)
         }
         if (gpu_seq + 1u > gpu_ntok) gpu_seq = gpu_ntok - 1u;
         WuBuAdamWConfig gpu_adamw = wubu_adamw_config_default();
+        gpu_adamw.conformal_lr_exp = conformal_lr ? conformal_lr_exp : 0.0;
+        gpu_adamw.max_tangent_norm = clip_boundary_invariant ? max_tangent_norm : 0.0;
+        gpu_adamw.conformal_lr_floor = conformal_lr_floor;
         WuBuGpuModelStepResult gmres;
         int gpu_rc = wubu_gpu_model_train_step(&gpu_model, gpu_tokens, gpu_ntok,
                                                gpu_seq, lr > 0.0 ? lr : 1e-3,
@@ -8619,24 +8631,23 @@ int main(int argc, char **argv)
 
         WuBuModel m;
         if (resume_path) {
-            if (load_model_with_attn(&m, resume_path, &ao) != 0) {
+            if (wubu_load_with_all_designs(&m, resume_path) != 0) {
                 fprintf(stderr, "ERROR: failed to resume from %s\n", resume_path);
                 free(val_buf);
                 return 1;
             }
-            {
-                WuBuConfig all_on = m.cfg;
-                if (wubu_config_enable_all_designs(&all_on)) {
-                    wubu_free(&m);
-                    if (wubu_load_with_config(&m, resume_path, &all_on) != 0) {
-                        fprintf(stderr, "ERROR: failed to migrate resumed checkpoint %s to all designs on\n",
-                                resume_path);
-                        free(val_buf);
-                        return 1;
-                    }
-                    fprintf(stderr, "[WuBu] migrated resumed checkpoint %s to all WuBu designs on\n",
-                            resume_path);
+            if (any_attn_override(&ao)) {
+                WuBuConfig oc = m.cfg;
+                apply_attn_overrides(&oc, &ao);
+                wubu_free(&m);
+                size_t loaded = 0u, total = 0u;
+                if (wubu_load_warm(&m, resume_path, &oc, &loaded, &total) != 0) {
+                    fprintf(stderr, "ERROR: failed to warm-start resume from %s\n", resume_path);
+                    free(val_buf);
+                    return 1;
                 }
+                printf("[WuBu] Warm-started %s: %zu/%zu tensors loaded (new atomic ball cleanly init)\n",
+                       resume_path, loaded, total);
             }
             if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
@@ -8999,6 +9010,7 @@ int main(int argc, char **argv)
         tc.conformal_lr_exp    = conformal_lr_exp;
         tc.clip_boundary_invariant = clip_boundary_invariant;
         tc.max_tangent_norm    = max_tangent_norm;
+        tc.conformal_lr_floor  = conformal_lr_floor;
         tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
         tc.ctx_schedule   = ctx_schedule_cli;

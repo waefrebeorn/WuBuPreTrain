@@ -2,7 +2,9 @@
 
 Status: WIRED, default ON (`ball_flow_weight = 0.02`, `ball_flow_steps = 4`,
 `ball_flow_noise = 0.05`). CPU and CUDA trainer paths both consume the same
-`WuBuConfig` fields; the inference path is unchanged.
+`WuBuConfig` fields; the inference path is unchanged. The velocity head
+(`W [D*D]`, `b [D]`, `wt [D]`) is always allocated so matched `--ball-flow-weight 0`
+controls have identical parameter counts.
 
 ## Contract
 
@@ -27,21 +29,29 @@ The auxiliary loss is added to the training loss in
 untouched) and `ball_flow_weight > 0`:
 
 - `--ball-flow-weight F` (0 disables; default `0.02`)
-- `--ball-flow-steps N` (default `4`)
+- `--ball-flow-steps N` (default `4`; used by the live Heun rollout in CPU and CUDA)
 - `--ball-flow-noise F` (default `0.05`)
 
-The velocity head is a new parameter block `W [D*D]`, `b [D]`, `wt [D]`
-allocated only when the weight is > 0. The hidden-state gradient flows back
-through the tanh ball projection into the residual stream.
+Each training sample perturbs the projected hidden state with tangent noise,
+predicts the velocity at the geodesic point `mu_t`, and integrates the learned
+velocity field from `(mu_t, t)` to the clean target with `ball_flow_steps` Heun
+steps. The loss combines the velocity-match term and the Heun endpoint error.
+The hidden-state and velocity-head gradients are the exact reverse-mode
+derivative of that declared loss (including `d mu / d x1` and `d v_t / d x1`),
+finite-difference checked in `tests/test_ball_flow_matching.c`. CPU seeds from
+`m->step`; CUDA seeds from `tr->adam_step` with the same formula. CUDA ball-flow
+is disabled if `D > 256` (the device stack bound).
 
 ## Deterministic gates
 
-`tests/test_ball_flow_matching.c` (Gate FK, `make test_ball_flow_matching`):
+`tests/test_ball_flow_matching.c` (Gate EF, `make test_ball_flow_matching`):
 
 - target velocity tangent (`max |L(p, v)| < 1e-9`)
 - rollout on the ball with zero off-manifold steps (`off <= 1e-9`)
 - tangent noise stays inside the ball and grows with sigma
-- training the velocity network reduces the flow loss
+- hidden-state and velocity-network gradients match central finite differences
+- `ball_flow_steps` changes the live loss and hidden-state gradient
+- training the velocity network and a hidden-state gradient step reduce loss
 
 ## Honest A/B status
 
