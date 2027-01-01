@@ -7653,8 +7653,10 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "unsupported optimizer for CUDA trainer (AdamW/Muon only)";
     } else if (!(cfg->rope_base > 0.0f)) {
         why = "RoPE base must be > 0";
-    } else if (cfg->rope_yarn_scale > 1.0f || cfg->rope_yarn_orig_ctx != 0u ||
-               cfg->max_ctx != 0u) {
+    } else if ((cfg->rope_yarn_scale > 1.0f || cfg->rope_yarn_orig_ctx != 0u ||
+                cfg->max_ctx != 0u) && cfg->hyp_rope == 0u) {
+        /* The Euclidean CUDA rope kernel has no YaRN path; the curvature-aware
+         * hyp-rope kernels share the CPU effective-frequency helper. */
         why = "YaRN / extended context RoPE unsupported by CUDA trainer";
     } else if (cfg->n_layers == 0u || cfg->n_layers > WUBU_MODEL_MAX_LAYERS) {
         why = "layer count out of CUDA trainer range";
