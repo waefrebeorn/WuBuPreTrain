@@ -1,0 +1,15 @@
+{
+  "rung": 1,
+  "name": "rung1_10m",
+  "params": 9981200,
+  "planning_tokens": 200000000,
+  "shape": {"n_layers": 8, "d_model": 256, "n_heads": 32, "d_ff": 640, "ctx_len": 128, "attn_window": 16, "delta_mem": true, "vocab": "byte", "vocab_size": 256},
+  "resident_fp32_bytes": 40000000,
+  "train_state_lower_bound_bytes": 159699200,
+  "context_path": "8K curriculum",
+  "feasibility_rtx5050_8gb": "fits easily",
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 16>=8", "WUBU_CKPT_MAX_BYTES": "ok", "cuda_attn_window_le_64": "ok 16"},
+  "seeds": [42, 43, 44],
+  "status": "unmeasured",
+  "schema": "wubu.scale_ladder.rung/1"
+}

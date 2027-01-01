@@ -7534,7 +7534,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             wubu_bp_store(g_bp_in_buf, (uint32_t)l, xl, TB, D);
             if ((uint32_t)l + 1u > g_bp_captured) g_bp_captured = (uint32_t)l + 1u;
         }
-
         if (m->cfg.hyp_rmsnorm != 0u)
             hyp_rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, c, wubu_ball_norm_limit(&m->cfg));
         else
@@ -10910,7 +10909,7 @@ double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t s
                                             (double)m->cfg.lambda_conf, out_max_ball_norm2,
                                             NULL, NULL, NULL, true, true,
                                             mtp_weight_override, false,
-                                            NULL, NULL, glogit, ghid, (float)(1.0 - cfg->alpha));
+                                            NULL, NULL, glogit, ghid, 1.0f);
     const double total_loss = loss + kl_loss + infonce_loss;
     pthread_mutex_lock(&ds->mu);
     ds->last_kl = kl_loss;
@@ -14474,7 +14473,6 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
             rmsnorm_unit_fwd(xn, x, NULL, 1u, D);
         }
-
         if (m->cfg.hyp_rmsnorm != 0u)
             hyp_rmsnorm_fwd(x, ln1, xn, NULL, 1, D, c, wubu_ball_norm_limit(&m->cfg));
         else
@@ -14780,6 +14778,8 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 for (size_t j = 0; j < D; j++)
                     x[j] = (float)((double)x[j] + attn_scale * (double)attn_delta[j]);
             }
+        }
+        if (m->cfg.curv_moe_experts > 0u) {
             float moe_rr = 0.0f;
             if (m->cfg.hyp_rmsnorm != 0u)
                 hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1u, D, c,

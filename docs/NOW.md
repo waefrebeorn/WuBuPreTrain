@@ -131,26 +131,41 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate AJ (editing README.md, docs/PRODUCT_HEAD_SPLIT_AB.md, docs/WIZARD_DISTILL.md)
-- Follow up Hermes: laptop-train (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c, tests/test_entail_cone.c)
-- Fix failing gate P (editing include/wubu_ball_ssm.h, include/wubu_model.h, src/wubu_ball_ssm.c, src/wubu_model.c)
-- Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging
-- Fix failing gate G (editing scripts/wubu_regression_eval.sh, src/wubu_physics_scale_layout.c)
-- Fix review findings: On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing README.md, docs/CONTINUAL_LEARNING.md, include/wubu_model.h, src/wubu_model.c, tests/test_sdft.c)
-- Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection (editing tests/test_wubu_shell_merge.c)
-- Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation (editing Makefile, include/wubu_nest_merge.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_nest_merge.c)
-- Fix byte-patch raw baseline diverging under all-on defaults
-- Fix failing gate AH
-- Fix failing gate X (editing src/wubu_wizard_train.c)
-- Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/math/TESTS_INVENTORY.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
-- Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Golden-ratio nested ball curvature ladder with learned spread (editing README.md, docs/ALL_DESIGNS_ON.md, docs/SHELL_CURVATURE_LADDER.md, scripts/wubu_shell_curvature_ab.py, src/wubu_model.c)
-- Fold swarm-l281-audit-AH-1798743381 into main (editing src/wubu_model.c)
-- Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k} (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_model.c)
-- Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
-- Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level
+- - Follow up Hermes: laptop-train (editing README.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- - Fix failing gate G
+- - Fix byte-patch raw baseline diverging under all-on defaults (editing README.md, docs/NOW.md, src/wubu_model.c, tests/test_byte_patch.c)
+- - Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
+- - Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, include/wubu_model.h)
+- - Learnable per-level scale s_i in the scale-aware exp/log maps (editing include/wubu_model.h, include/wubu_space.h, src/wubu_model.c, src/wubu_space.c)
+- - Discrete connection and parallel-transport consistency across nested shells (editing Makefile)
+- - Projective dimensionality cascade for a nested spatial stack (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- - Fix failing gate AH (editing include/wubu_fastpath.h, src/wubu_fastpath.c, src/wubu_model.c)
+- - Fix failing gate AJ
+- - Fold carry/b78b7ab1ca into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md)
+- - Gap round 3: ledger, research, apply to training and data
+- - Fix failing gate P (editing include/wubu_ball_ssm.h, include/wubu_model.h, src/wubu_ball_ssm.c, src/wubu_model.c)
+- - Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging
+- - Fix review findings: On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing README.md, docs/CONTINUAL_LEARNING.md, include/wubu_model.h, src/wubu_model.c, tests/test_sdft.c)
+- - Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection (editing tests/test_wubu_shell_merge.c)
+- - Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation (editing Makefile, include/wubu_nest_merge.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_nest_merge.c)
+- - Fix failing gate X (editing src/wubu_wizard_train.c)
+- - Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/math/TESTS_INVENTORY.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- - Golden-ratio nested ball curvature ladder with learned spread (editing README.md, docs/ALL_DESIGNS_ON.md, docs/SHELL_CURVATURE_LADDER.md, scripts/wubu_shell_curvature_ab.py, src/wubu_model.c)
+- - Fold swarm-l281-audit-AH-1798743381 into main (editing src/wubu_model.c)
+- - Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k} (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_model.c)
+- - Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
 
 ## Recent results
+- swarm_l354_audit_P_1798792838: GOAL G5 | OUTCOME win | METRIC gate_P_omni_logits_parity_max_abs 0.494 -> 1.07e-04 (worker-reported)
+- swarm_l362_math_geodesic_checkpoint_midpoint: GOAL G2 | OUTCOME neutral | METRIC geodesic_midpoint_merge_gate 0 -> 72/72 checks pass; dedup/Einstein blend wired default-ON, RTX 5050 A/B unmeasured (queued under docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l369_math_ball_tree_memory_index: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_wired 0 -> 1 (55/55 gate checks; held-out factual recall A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
+- swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)
+- swarm_l371_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC shell_spread_lambda_default 0.0 -> 1.0 (GPU A/B queued in docs/NOW.md) (worker-reported)
+- swarm_l364_math_dasgupta_shell_merge: GOAL G2 | OUTCOME infra | METRIC shell-merge-order-ab not_run -> queued_needs_gpu (Gate FM pass: n_internal=3, cost 4.60<8.20, root_bn2=0.0014) (worker-reported)
+- swarm_l365_math_slerp_checkpoint_interp: GOAL G2 | OUTCOME neutral | METRIC quat_shell_interp_invariants 0 -> 1 (deterministic d==4 merge routed SLERP; trained d>=64 A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l368_audit_X_1798800280: GOAL G5 | OUTCOME win | METRIC gate_x_absorb_bpc_gain -0.094635 -> 0.000000 (worker-reported)
+- swarm_l374_math_nest_descriptor_spread: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_desc_bpc unmeasured -> queued_needs-gpu (worker-reported)
 - swarm_l355_audit_FB_1798685218: GOAL G5 | OUTCOME win | METRIC gate_FB passed false -> true (universal_merge 0 -> 99 passed, peer_sync 41/0, failed 0) (worker-reported)
 - swarm_l356_audit_AS_1798678141: GOAL G5 | OUTCOME win | METRIC gate_as_unwired_modules 1 -> 0 (worker-reported)
 - swarm_l360_pareto_harden_fix: GOAL G3 | OUTCOME win | METRIC verified_harness_defects 5 -> 0 (worker-reported)

@@ -472,7 +472,7 @@ void wubu_model_set_logit_bias(WuBuModel *m, WuBuLogitBiasFn fn, void *user,
  *
  * A live student absorbs the geometry and predictive distribution of an
  * arbitrary teacher checkpoint:
- *     L = (1 - alpha) CE(student, y)
+ *     L =          CE(student, y)
  *       + alpha * T^2 * KL(softmax(z_T/T) || softmax(z_S/T))
  *       + beta  * HyperbolicInfoNCE(exp_0(h_S), exp_0(P h_T))
  * P is a learned tangent-space alignment projection [d_student x d_teacher]
