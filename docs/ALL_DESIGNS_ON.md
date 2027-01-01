@@ -132,6 +132,22 @@ remapped to the destination slots.
   layer transport, product head split and nested balls on. Its nested-checkpoint
   control now pins `nested_balls=1` explicitly because the preset defaults to `2`.
 
+## All-on wiring fixes (2027-01-01)
+
+- `tangent_beta` was dead in the live all-on path: `llb=1` (preset) diverted
+  every non-Euclidean head into `wubu_llb_step_forward` before the
+  `inv_us = 1/sqrt(1 + c_h * tangent_beta * u_n2)` exp-map, so the configurable
+  manifold knob no longer changed logits (`test_wubu_pretrain` Test 9,
+  `diff=0.000000`).  The same `inv_us` scaling is now applied to the LLB field
+  `f_llb` in the sequence forward, the sequence backward (including the
+  `d_c_h`/`d_tbeta` chain rule) and the `wubu_step_token` forward, so the knob
+  is live and the streamed and batched paths stay in parity.
+- `wubu_init` now defaults `euclidparam_radius` to `1.0` when a caller hands it
+  a zeroed `WuBuConfig` instead of `wubu_preset()`.  Without it
+  `wubu_config_scalars_finite` rejected the config and every
+  `wubu_seq_forward_backward` returned `-1.0`, cascading into the Gate CN
+  (E_POINCARE) checkpoint/stream/generate FAILs.
+
 ## Live retrain (from scratch, all-on defaults)
 
 - Old checkpoints backed up to `/workspace/wubu-live/checkpoints/pre_allon/`.
