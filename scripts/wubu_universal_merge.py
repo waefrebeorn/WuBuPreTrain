@@ -862,6 +862,14 @@ def main() -> int:
     ap.add_argument("--allow-partial-attn", action="store_true",
                     help="allow donor shells with attention into an attention-less "
                          "receiver; skipped attention blocks are counted, not hidden")
+    ap.add_argument("--quat-shell-interp", dest="quat_shell_interp",
+                    action="store_true", default=None,
+                    help="force SLERP interpolation of quaternion shell rotation "
+                         "slices (default: binary default, on)")
+    ap.add_argument("--no-quat-shell-interp", dest="quat_shell_interp",
+                    action="store_false",
+                    help="force the Euclidean/Einstein midpoint for rotation slices "
+                         "(matched A/B control arm)")
     ap.add_argument("--skip-eval", action="store_true")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
@@ -887,6 +895,9 @@ def main() -> int:
         cmd += ["--nest-wake", f"{args.wake_scale:g}"]
     if args.allow_partial_attn:
         cmd += ["--nest-allow-partial-attn"]
+    if args.quat_shell_interp is not None:
+        cmd += ["--quat-shell-interp" if args.quat_shell_interp
+                else "--no-quat-shell-interp"]
 
     rc, merge_out = run(cmd)
     sys.stdout.write(merge_out)
