@@ -13,6 +13,7 @@
  *   6. the invariant gate rejects a corrupted tree (root with a parent).
  */
 #include "wubu_shell_merge.h"
+#include "wubu_nest_merge.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -137,6 +138,53 @@ int main(void)
           order == WUBU_SHELL_MERGE_GREEDY, "parse greedy");
     CHECK(wubu_shell_merge_order_parse("bogus", &order) != 0,
           "parse rejects unknown order");
+
+    /* Wired path: the nest merge consumes the configured order and reports
+     * the applied order kind, internal-node count and order hash. */
+    for (int arm = 0; arm < 2; arm++) {
+        WuBuShellMergeOrder arm_order =
+            (arm == 0) ? WUBU_SHELL_MERGE_GREEDY : WUBU_SHELL_MERGE_DASGUPTA;
+        WuBuConfig mcfg = wubu_preset(WUBU_SCALE_TINY);
+        WuBuModel recv, donor;
+        memset(&recv, 0, sizeof(recv));
+        memset(&donor, 0, sizeof(donor));
+        if (wubu_init(&recv, &mcfg, 1ULL) != 0 ||
+            wubu_init(&donor, &mcfg, 7ULL) != 0) {
+            CHECK(0, "tiny model init for wired merge");
+            wubu_free(&recv); wubu_free(&donor);
+            continue;
+        }
+        uint8_t anchors[512];
+        const char *seedtext = "the quick brown fox jumps over the lazy dog ";
+        size_t sl = strlen(seedtext);
+        for (size_t i = 0u; i < sizeof(anchors); i++)
+            anchors[i] = (uint8_t)seedtext[i % sl];
+        WuBuNestCfg ncfg;
+        wubu_nest_default_cfg(&ncfg);
+        ncfg.max_anchors = 32u;
+        ncfg.anchor_chunk = 32u;
+        ncfg.n_chunks = 4u;
+        ncfg.merge_order = arm_order;
+        WuBuNestReport rep;
+        WuBuModel *donors[1] = { &donor };
+        int mrc = wubu_nest_merge(&recv, donors, 1u, anchors, sizeof(anchors),
+                                  &ncfg, &rep);
+        printf("  wired_%s: rc=%d kind=%u internal=%u cost=%.6f hash=%016llx\n",
+               wubu_shell_merge_order_name(arm_order), mrc,
+               rep.merge_order_kind, rep.merge_internal_nodes,
+               rep.dasgupta_cost,
+               (unsigned long long)rep.merge_order_hash);
+        CHECK(mrc == 0, "wired nest merge succeeds");
+        CHECK(rep.merge_order_kind == (uint32_t)arm_order,
+              "wired nest merge reports configured order");
+        if (arm == 1) {
+            CHECK(rep.merge_internal_nodes == 1u,
+                  "dasgupta merge reports n-1 internal nodes");
+            CHECK(rep.dasgupta_cost >= 0.0, "dasgupta merge reports cost");
+        }
+        wubu_free(&recv);
+        wubu_free(&donor);
+    }
 
     printf("=== Results: %s (failures=%d) ===\n",
            failures == 0 ? "PASS" : "FAIL", failures);
