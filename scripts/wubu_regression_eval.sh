@@ -4827,11 +4827,28 @@ gate_EB() {
   flock 8
   gate_begin EB local
   local log="${GATE_TMP}/longctx_train.log"
+  local fixture="${GATE_TMP}/longctx_baseline_report.json"
+  local out="${GATE_TMP}/longctx_baseline_gate.json"
   reset_test_scratch
-  if python3 tests/test_longctx_train.py >"$log" 2>&1; then
+  # Drive scripts/wubu_niah_gate.py as a CLI (main/--report/--out) so the gate
+  # is not dead code outside the python import in tests/test_longctx_train.py:
+  # the measured baseline (5/16, CONFIRMED_WEAKNESS) must be rejected non-zero.
+  printf '%s\n' '{"checkpoint_niah_ruler": {"correct": 5, "n_queries": 16, "p_value": 0.36981382, "status": "CONFIRMED_WEAKNESS"}}' > "$fixture"
+  local rc=0
+  python3 tests/test_longctx_train.py >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    if python3 scripts/wubu_niah_gate.py --report "$fixture" --out "$out" >>"$log" 2>&1; then
+      rc=91
+      echo "Gate EB: niah gate CLI accepted the measured chance-level baseline" >>"$log"
+    elif [ ! -s "$out" ]; then
+      rc=92
+      echo "Gate EB: niah gate CLI wrote no verdict report" >>"$log"
+    fi
+  fi
+  if [ "$rc" -eq 0 ]; then
     gate_pass "Gate EB: synthetic NIAH retrieval training + strict numeric gate passed" EB
   else
-    tail -n 40 "$log" >&2
+    tail -n 40 "$log" >&2 || true
     gate_fail EB "Gate EB: synthetic NIAH retrieval training gate failed" E_LONGCTX_NIAH
   fi
 }

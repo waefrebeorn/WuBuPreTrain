@@ -149,6 +149,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Shared input-output geodesic vocabulary decoding
 - Fix review findings: Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/math/THEORY_INVENTORY.md, research/math_cards_theory.json)
 
+## needs-gpu
+- longctx-niah-rerun: run the wired daemon longctx stage on a copy of `/workspace/wubu-live/checkpoints/wubu.best.wubu` (defaults now match the measured protocol: 1000 steps, 600 examples, doc 64, 2 needles, 2 questions, ctx 384, attn 512) and re-measure NIAH with >= 48 mixed queries, same seed before/after, plus per-domain BPC via `scripts/wubu_longctx_1m_live.py` + `scripts/wubu_niah_gate.py --report`. Promotion only happens on a strict matched before/after win; NIAH stays CONFIRMED_WEAKNESS until p < 0.05 on a fresh-seed evaluation.
+
 ## Recent results
 - swarm_l283_audit_V_1798738807: GOAL G5 | OUTCOME win | METRIC Gate V needle eval-logprobs timeout budget 432s -> 1512s (worker-reported)
 - swarm_l284_trunk_gpu_link_gate: GOAL G5 | OUTCOME win | METRIC gpu_link_check_checked_symbols 0 -> 2 (unresolved 0, merge refused on unresolved) (worker-reported)
