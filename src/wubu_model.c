@@ -16573,6 +16573,11 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_loop_res_w != SIZE_MAX) {
         ADD_TENSOR("loop_res_w", m->off_loop_res_w, (size_t)m->cfg.n_loops);
     }
+    if (m->off_flow_w != SIZE_MAX) {
+        ADD_TENSOR("ball_flow.w",  m->off_flow_w,  D * D);
+        ADD_TENSOR("ball_flow.b",  m->off_flow_b,  D);
+        ADD_TENSOR("ball_flow.wt", m->off_flow_wt, D);
+    }
 
     for (size_t l = 0; l < L; l++) {
         size_t base = m->off_layers + l * m->layer_stride;
