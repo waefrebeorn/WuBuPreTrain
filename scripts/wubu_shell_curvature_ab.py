@@ -175,10 +175,18 @@ def main() -> int:
                    "--gpu-device", str(args.gpu_device)]
 
     def flags_for(arm: str) -> list[str]:
+        # All-on presets default shell_scale=PHI and shell_spread_lambda=1.0,
+        # so every arm sets both flags explicitly for a clean isolation.
         if arm == "baseline":
-            return list(common)
+            return common + [
+                "--shell-scale", "1.0",
+                "--shell-spread-lambda", "0.0",
+            ]
         if arm == "init_only":
-            return common + ["--shell-scale", str(args.shell_scale)]
+            return common + [
+                "--shell-scale", str(args.shell_scale),
+                "--shell-spread-lambda", "0.0",
+            ]
         if arm == "obj_only":
             return common + [
                 "--shell-scale", "1.0",
