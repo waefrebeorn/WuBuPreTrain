@@ -510,7 +510,9 @@ void wubu_parallel_transport(double c, const double *x, const double *y, const d
  *   3. u = P^{c_to}_{0->0}(v) = v                (parallel transport at origin)
  *   4. y = exp_{c_to}^0(u)                       (retract into target ball)
  * and clamps the target ball radius with c_to * ||y||^2 <= max_bn2
- * (max_bn2 <= 0 disables the guard).  */
+ * (max_bn2 <= 0 disables the guard).  Points outside the source ball are
+ * compacted toward the source boundary before the log map so the map always
+ * stays inside the manifold (the backward differentiates this compaction).  */
 int wubu_curvature_transport_fwd(double c_from, double c_to,
                                  const double *x, double *out,
                                  double max_bn2, size_t d)
@@ -522,15 +524,33 @@ int wubu_curvature_transport_fwd(double c_from, double c_to,
         return 0;
     }
     double stack_v[256];
+    double stack_xin[256];
     double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
-    if (!v) return -2;
+    double *xin = (d <= 256u) ? stack_xin : (double *)malloc(d * sizeof(double));
+    if (!v || !xin) {
+        if (v != stack_v) free(v);
+        if (xin != stack_xin) free(xin);
+        return -2;
+    }
 
-    wubu_log_map_zero(c_from, x, v, d);
+    const double xin_lim = (max_bn2 > 0.0 && max_bn2 < 1.0 - 1e-9)
+                               ? max_bn2 : (1.0 - 1e-9);
+    double xn2 = wubu_vec_norm_sq(x, d);
+    double s_in = 1.0;
+    if (c_from * xn2 > xin_lim) {
+        s_in = sqrt(xin_lim / (c_from * xn2));
+        for (size_t i = 0u; i < d; i++) xin[i] = s_in * x[i];
+    } else {
+        memcpy(xin, x, d * sizeof(double));
+    }
+
+    wubu_log_map_zero(c_from, xin, v, d);
     double scale = sqrt(c_from / c_to);
     for (size_t i = 0u; i < d; i++) v[i] *= scale;
     /* Parallel transport P^{c_to}_{0->0} is the identity at the origin. */
     wubu_exp_map_zero(c_to, v, out, d);
     if (v != stack_v) free(v);
+    if (xin != stack_xin) free(xin);
 
     if (max_bn2 > 0.0) {
         double bn2 = c_to * wubu_vec_norm_sq(out, d);
@@ -558,19 +578,35 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
         return 0;
     }
     double stack_v[256], stack_w[256], stack_y[256], stack_dym[256];
+    double stack_xin[256], stack_dxc[256];
     double *v  = (d <= 256u) ? stack_v  : (double *)malloc(d * sizeof(double));
     double *w  = (d <= 256u) ? stack_w  : (double *)malloc(d * sizeof(double));
     double *y  = (d <= 256u) ? stack_y  : (double *)malloc(d * sizeof(double));
     double *dym = (d <= 256u) ? stack_dym : (double *)malloc(d * sizeof(double));
-    if (!v || !w || !y || !dym) {
+    double *xin = (d <= 256u) ? stack_xin : (double *)malloc(d * sizeof(double));
+    double *dxc = (d <= 256u) ? stack_dxc : (double *)malloc(d * sizeof(double));
+    if (!v || !w || !y || !dym || !xin || !dxc) {
         if (v != stack_v) free(v);
         if (w != stack_w) free(w);
         if (y != stack_y) free(y);
         if (dym != stack_dym) free(dym);
+        if (xin != stack_xin) free(xin);
+        if (dxc != stack_dxc) free(dxc);
         return -2;
     }
 
-    wubu_log_map_zero(c_from, x, v, d);
+    const double xin_lim = (max_bn2 > 0.0 && max_bn2 < 1.0 - 1e-9)
+                               ? max_bn2 : (1.0 - 1e-9);
+    double xn2 = wubu_vec_norm_sq(x, d);
+    double s_in = 1.0;
+    if (c_from * xn2 > xin_lim) {
+        s_in = sqrt(xin_lim / (c_from * xn2));
+        for (size_t i = 0u; i < d; i++) xin[i] = s_in * x[i];
+    } else {
+        memcpy(xin, x, d * sizeof(double));
+    }
+
+    wubu_log_map_zero(c_from, xin, v, d);
     const double k = sqrt(c_from / c_to);
     for (size_t i = 0u; i < d; i++) w[i] = k * v[i];
     wubu_exp_map_zero(c_to, w, y, d);
@@ -599,6 +635,8 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
         if (w != stack_w) free(w);
         if (y != stack_y) free(y);
         if (dym != stack_dym) free(dym);
+        if (xin != stack_xin) free(xin);
+        if (dxc != stack_dxc) free(dxc);
         return -2;
     }
     double dc_exp = 0.0;
@@ -615,14 +653,27 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
     if (dc_to)   *dc_to   += -dk * k / (2.0 * c_to);
 
     double dc_log = 0.0;
-    wubu_log_map_zero_bwd(c_from, x, dw, dx, &dc_log, d);
+    wubu_log_map_zero_bwd(c_from, xin, dw, dxc, &dc_log, d);
     if (dc_from) *dc_from += dc_log;
+
+    /* Backward through the source-ball compaction xin = s_in * x. */
+    if (s_in == 1.0) {
+        memcpy(dx, dxc, d * sizeof(double));
+    } else {
+        double dot_x = 0.0;
+        for (size_t i = 0u; i < d; i++) dot_x += dxc[i] * x[i];
+        if (dc_from) *dc_from += -(s_in / (2.0 * c_from)) * dot_x;
+        for (size_t i = 0u; i < d; i++)
+            dx[i] = s_in * (dxc[i] - (dot_x / xn2) * x[i]);
+    }
 
     if (dw != dw_stack) free(dw);
     if (v != stack_v) free(v);
     if (w != stack_w) free(w);
     if (y != stack_y) free(y);
     if (dym != stack_dym) free(dym);
+    if (xin != stack_xin) free(xin);
+    if (dxc != stack_dxc) free(dxc);
     return 0;
 }
 
