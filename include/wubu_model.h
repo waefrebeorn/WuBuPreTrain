@@ -293,6 +293,12 @@ typedef struct WuBuConfig {
     float    geodesic_tau_min;         /* lower clamp for the learned tau */
     float    geodesic_tau_max;         /* upper clamp for the learned tau */
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
+    /* Poincare-ball InfoNCE/SupCon contrastive auxiliary objective over the
+     * final hidden states.  Anchor t is paired with t+stride inside the same
+     * document; negatives are the other sampled anchors of that document. */
+    float    ball_infonce_weight;      /* auxiliary loss weight (0 disables) */
+    float    ball_infonce_temp;        /* InfoNCE temperature tau (> 0) */
+    uint32_t ball_infonce_stride;      /* anchor/positive stride in tokens */
     /* On-manifold ball flow-matching auxiliary objective (all-designs default ON). */
     float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
     uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */
@@ -717,6 +723,28 @@ size_t wubu_model_mla_kv_elements(const WuBuConfig *cfg, size_t seq_len);
 double wubu_model_mla_kv_ratio(const WuBuConfig *cfg);
 uint64_t wubu_model_io_clip_event_count(void);
 void wubu_model_io_clip_event_reset(void);
+
+/* Exact dynamic shared-memory footprint of the CUDA ball-InfoNCE backward
+ * kernel (the larger of the fwd/bwd kernels): 32 reduction doubles, 5*D
+ * vector doubles and K logit doubles.  K = (ctx_len - 1) / stride anchors.
+ * The portable per-block limit without explicit opt-in is 48 KiB. */
+#define WUBU_BALL_INFONCE_CUDA_CTX_LIMIT 49152u
+static inline size_t wubu_ball_infonce_cuda_smem_bytes(uint32_t d_model,
+                                                       uint32_t stride,
+                                                       uint32_t ctx_len)
+{
+    if (stride == 0u || ctx_len <= stride) return 0u;
+    const size_t K = ((size_t)ctx_len - 1u) / (size_t)stride;
+    if (K < 2u) return 0u;
+    return (32u + 5u * (size_t)d_model + K) * sizeof(double);
+}
+static inline int wubu_ball_infonce_cuda_smem_fits(uint32_t d_model,
+                                                   uint32_t stride,
+                                                   uint32_t ctx_len)
+{
+    const size_t bytes = wubu_ball_infonce_cuda_smem_bytes(d_model, stride, ctx_len);
+    return bytes == 0u || bytes <= (size_t)WUBU_BALL_INFONCE_CUDA_CTX_LIMIT;
+}
 
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,

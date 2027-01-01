@@ -944,6 +944,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
 
 - 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
+- 2026-12-31: wired the Poincare-ball InfoNCE/SupCon auxiliary loss into the live CPU+CUDA trainer (all-on default, zero added params) with deterministic gate FL ([docs/BALL_INFONCE.md](docs/BALL_INFONCE.md)).
 
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md); Gate EF fixes live Heun steps, exact hidden gradients, matched params and CUDA step seeding.
