@@ -214,7 +214,7 @@ MANIFEST = {
         "FA",
         "FB",
         "FE",
-        "FC", "FD", "FF", "FG", "FH", "FI", "FJ", "FK", "FL",
+        "FC", "FD", "FF", "FG", "FH", "FI", "FJ", "FK", "FL", "FM",
         "EE",
         "EH",
         "EF",
