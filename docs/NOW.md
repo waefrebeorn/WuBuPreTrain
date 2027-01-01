@@ -149,3 +149,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
 - swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
 - swarm_l243_math_conformal_lr_boundary_clip: GOAL G1 | OUTCOME neutral | METRIC paired_heldout_bpc_delta unmeasured -> unmeasured (gate <= -0.010, CI upper < 0, latency <= +2%) (worker-reported)
+
+## needs-gpu
+- ball-infonce A/B (commit b58ed41): matched-token arms vs baseline (`--ball-infonce-weight 0`), seeds 42/43/44, 2,000,000 tokens/seed, held-out `data/wubu_val.txt` + fixed FineWeb slice, per-domain BPC and `scripts/wubu_efficiency_pareto.py compare`:
+  `for seed in 42 43 44; do for w in 0 0.05; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 977 --batch 64 --workers 2 --seed $seed --lr 0.0008 --ball-infonce-weight $w --ball-infonce-temp 0.2 --ball-infonce-stride 8 --gpu-backend cuda --gpu-device 0 --save /tmp/ball_infonce_s${seed}_w${w}.wubu; done; done`
+  Win threshold: mean paired per-domain BPC delta <= -0.005 with 95% CI upper < 0, recall@1 +5 pts with 95% CI > 0, no domain worse than +0.010, latency/token <= +5%.
