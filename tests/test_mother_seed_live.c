@@ -421,6 +421,8 @@ static void live_test_tc(WuBuTrainConfig *tc, const WuBuConfig *scfg,
     tc->warmup_steps = (steps >= 20) ? (steps / 10) : 1;
     tc->weight_decay = 0.01;
     tc->grad_clip = 1.0;
+    tc->hclip_riem = 2.0;
+    tc->max_bn2_guard = 0.85;
     tc->eval_every = steps;
     tc->eval_batches = 8;
     tc->seed = seed;
