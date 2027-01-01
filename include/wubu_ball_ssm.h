@@ -244,6 +244,12 @@ int wubu_ball_ssm_nested_forward(const WuBuBallSsmCfg *cfg,
 /* Analytic reverse-mode pass for the nested recurrence.  Accumulates into
  * grad_curvature[K] and grad_gate_logits[K] when non-NULL and into
  * grad_params when non-NULL, mirroring wubu_ball_ssm_backward_full. */
+int  wubu_ball_ssm_nested_step(const WuBuBallSsmCfg *cfg,
+                               const WuBuBallSsmParams *params,
+                               const WuBuBallSsmNested *nested,
+                               double *tangent,
+                               const double *x, double *out_ball);
+
 int wubu_ball_ssm_nested_backward_full(const WuBuBallSsmCfg *cfg,
                                        const WuBuBallSsmParams *params,
                                        const WuBuBallSsmNested *nested,
