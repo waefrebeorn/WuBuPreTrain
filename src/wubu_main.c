@@ -324,6 +324,8 @@ typedef struct {
     double         shell_schedule_decay;
     bool           has_nest_transition;
     int            nest_transition;
+    bool           has_nest_descriptor;
+    int            nest_descriptor;
     bool           has_huginn;
     bool           huginn;
     bool           has_huginn_gamma_m;
@@ -433,6 +435,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_shell_schedule_warmup) cfg->shell_schedule_warmup = (uint32_t)o->shell_schedule_warmup;
     if (o->has_shell_schedule_decay) cfg->shell_schedule_decay = (float)o->shell_schedule_decay;
     if (o->has_nest_transition)  cfg->nest_transition = (uint32_t)o->nest_transition;
+    if (o->has_nest_descriptor)  cfg->nest_descriptor = (uint32_t)o->nest_descriptor;
     if (o->has_huginn)           cfg->huginn         = o->huginn ? 1u : 0u;
     if (o->has_huginn_gamma_m)   cfg->huginn_gamma_m = (float)o->huginn_gamma_m;
     if (o->has_huginn_gamma_a)   cfg->huginn_gamma_a = (float)o->huginn_gamma_a;
@@ -6994,6 +6997,18 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--nest-transition-identity") == 0) {
             pretrain_ov.nest_transition = 2;
             pretrain_ov.has_nest_transition = true;
+        }
+        else if (strcmp(argv[i], "--nest-descriptor") == 0) {
+            pretrain_ov.nest_descriptor = 1;
+            pretrain_ov.has_nest_descriptor = true;
+        }
+        else if (strcmp(argv[i], "--nest-descriptor-control") == 0) {
+            pretrain_ov.nest_descriptor = 2;
+            pretrain_ov.has_nest_descriptor = true;
+        }
+        else if (strcmp(argv[i], "--no-nest-descriptor") == 0) {
+            pretrain_ov.nest_descriptor = 0;
+            pretrain_ov.has_nest_descriptor = true;
         }
         else if (strcmp(argv[i], "--llb-dt") == 0 && i + 1 < argc) {
             pretrain_ov.llb_dt = atof(argv[++i]);
