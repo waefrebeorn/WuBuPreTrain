@@ -24,11 +24,13 @@ through `WuBuBlockProbeCfg` / `WuBuConfig`; nothing is hardcoded in the training
 3. **Deterministic** — two identical seeded calls are bitwise identical
    (`memcmp` on all four capture buffers).
 4. **Residual alpha=0** — a probe-only residual scale (`g_bp_res_alpha`, default
-   `1.0f`, bitwise-identical to training math) is set to 0 for one control run;
+   `1.0f`, bitwise-identical to training math, `_Thread_local` so concurrent
+   workers never observe the control run) is set to 0 for one control run;
    each layer's post-FFN residual must equal its input (max diff <= 1e-7).
-5. **Dropout rate=0** — the live Poincare exp/log round trip
-   `exp0(log0(x)) == x` must reproduce every sublayer output within
-   `cpu_gpu_tol` (the live model's only dropout, `emb_dropout`, defaults to 0).
+5. **Dropout rate=0** — the live embedding-dropout scale shared with the
+   training forward (`wubu_emb_dropout_scale`) must return exactly `1.0` at
+   rate 0 on the captured block inputs; a rate `> 0` positive control must
+   drop at least one probe token so the path is provably wired.
 6. **No oversmoothing** — mean pairwise geodesic distance across four layer
    outputs / mean pairwise distance of the block input must be
    `>= block_probe_dist_min` (default `0.10`, injected by config).
@@ -37,7 +39,8 @@ through `WuBuBlockProbeCfg` / `WuBuConfig`; nothing is hardcoded in the training
    (`wubu_gpu_*`, CUDA when a device is selected) and the shared host kernel
    math (`wubu_gpu_kernel_math.h`); max abs diff must be `<= block_probe_tol`
    (default and hard cap `1e-5`), and the device output must be bitwise
-   deterministic and on-ball.
+   deterministic and on-ball.  Device parity fails closed: a CPU-only run
+   reports `gpu_ran=0` and `cpu_gpu_ok=0` instead of claiming parity.
 
 Wiring: `--block-probe` enables the gate; it runs at start-of-run and every
 `--block-probe-steps` optimizer steps in both CPU trainer loops
@@ -48,7 +51,8 @@ A violation returns `-4` and aborts the run. Flags:
 
 The probe is read-only: it never touches parameters, optimizer state or RNG.
 The only forward-path change is the residual combine scaled by `g_bp_res_alpha`
-(`1.0f` during training, exact same IEEE arithmetic as before) and capture
+(`1.0f` during training, exact same IEEE arithmetic as before, thread-local so
+concurrent workers cannot see the probe's alpha=0 control run) and capture
 copies when the capture pointers are armed.
 
 ## Measured (CPU, this worktree)
@@ -57,19 +61,18 @@ The probe currently **fails closed on the strict ball invariant**: the live
 residual stream is not compacted to the active Poincare ball.
 
 - `./test_block_probe` (tiny preset, 4 layers, seed 4242, seq_len 8):
-  `checks=7 failures=2 layers=4 finite=1 ball=0 det=1 alpha0=1 dropout0=0
-  oversmooth=1 cpu_gpu=1 gpu_ran=0 max_ball_norm2=10.1554
-  dist_ratio=220.869 alpha0_max_diff=0 dropout0_max_diff=2.24
-  cpu_gpu_max_diff=2.38e-07`.
+  `checks=7 failures=2 layers=4 finite=1 ball=0 det=1 alpha0=1 dropout0=1
+  oversmooth=1 cpu_gpu=0 gpu_ran=0 max_ball_norm2=17.6274
+  dist_ratio=220.869 alpha0_max_diff=0 dropout0_max_diff=0
+  cpu_gpu_max_diff=2.38e-07`.  The ball maximum is now scanned across every
+  captured row (no early exit) — the previous `10.1554` was the first-failure
+  value, not the true maximum.
   Falsifiability: `--block-probe-dist-min 1e9` fails closed
-  (`oversmooth=0`); a tolerance above `1e-5` is rejected (`rc = -1`).
-- Live CLI tiny 4L/d16 (seed 42, seq_len 8):
-  `checks=7 failures=2 layers=4 finite=1 ball=0 det=1 alpha0=1 dropout0=0
-  oversmooth=1 cpu_gpu=1 gpu_ran=0 max_ball_norm2=2.3326
-  dist_ratio=350.29 alpha0_max_diff=0 dropout0_max_diff=1.47
-  cpu_gpu_max_diff=2.38e-07`.
-- CPU/GPU parity on this host is the CPU dispatch fallback (`gpu_ran=0`); the
-  CUDA kernel comparison (`gpu_ran=1`) requires a CUDA device.
+  (`oversmooth=0`); a tolerance above `1e-5` is rejected (`rc = -1`).  The
+  gate also fails closed on a CPU-only host (`gpu_ran=0`, `cpu_gpu=0`).
+- CPU/GPU parity on this host is the CPU dispatch fallback (`gpu_ran=0`, so
+  the parity check fails closed); the CUDA kernel comparison (`gpu_ran=1`)
+  requires a CUDA device.
 
 The `ball=0` result is the real G5 gap: every layer's residual state must be
 brought onto the active ball (or the probe's ball bound must be corrected if the

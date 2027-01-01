@@ -54,6 +54,28 @@ void wubu_block_probe_cfg_default(WuBuBlockProbeCfg *cfg)
     cfg->cpu_gpu_tol = 1e-5;
 }
 
+double wubu_block_probe_ball_max(const float *x, size_t rows, size_t dim,
+                                 double c, int *all_inside)
+{
+    double max_bn2 = 0.0;
+    int ok = (x != NULL && dim > 0u && c > 0.0 && isfinite(c)) ? 1 : 0;
+    if (ok) {
+        for (size_t r = 0; r < rows; r++) {
+            double n2 = 0.0;
+            for (size_t j = 0; j < dim; j++) {
+                double v = (double)x[r * dim + j];
+                n2 += v * v;
+            }
+            double bn2 = c * n2;
+            if (!isfinite(bn2)) { max_bn2 = INFINITY; ok = 0; continue; }
+            if (bn2 > max_bn2) max_bn2 = bn2;
+            if (!(bn2 < 1.0)) ok = 0;
+        }
+    }
+    if (all_inside) *all_inside = ok;
+    return max_bn2;
+}
+
 /* Mean pairwise Poincare distance over T rows of a [T x D] float buffer. */
 static double bp_mean_pairwise_dist(const float *x, size_t T, size_t D, double c)
 {
@@ -184,7 +206,9 @@ static double bp_gpu_parity_probe(const WuBuModel *m,
     }
     int determin = (memcmp(out_g, out_g2, T * D * sizeof(float)) == 0);
     *gpu_ran = (wubu_gpu_active_kind() != WUBU_GPU_NONE_CPU) ? 1 : 0;
-    *ok = (max_diff <= cfg->cpu_gpu_tol) && determin && (max_n2 < 1.0);
+    /* Fail closed: CPU-only dispatch must never claim device parity. */
+    *ok = (*gpu_ran) && (max_diff <= cfg->cpu_gpu_tol) && determin &&
+          (max_n2 < 1.0);
 
     free(x); free(w); free(A); free(xn_c); free(xn_g); free(lin_c);
     free(lin_g); free(out_c); free(out_g); free(out_g2); free(rrms);
@@ -266,24 +290,26 @@ int wubu_block_probe_run(const WuBuModel *m,
     out->deterministic_ok = det_ok;
     bp_observe(out, det_ok);
 
-    /* 3. every sublayer output stays inside the active Poincare ball. */
+    /* 3. every sublayer output stays inside the active Poincare ball.
+     *    Scan every captured row (no early exit) so the reported maxima are
+     *    the true maxima across all captured sublayers. */
     int ball_ok = finite_ok;
     double max_bn2 = 0.0, max_rad = 0.0;
-    for (uint32_t l = 0; l < cap1 && ball_ok; l++) {
+    for (uint32_t l = 0; l < cap1; l++) {
         double c = wubu_layer_curvature(m, l);
-        if (!(c > 0.0) || !isfinite(c)) { ball_ok = 0; break; }
-        for (size_t t = 0; t < T && ball_ok; t++) {
-            for (int which = 0; which < 3; which++) {
-                const float *row;
-                if (which == 0) row = at1 + ((size_t)l * T + t) * D;
-                else if (which == 1) row = ff1 + ((size_t)l * T + t) * D;
-                else row = ou1 + ((size_t)l * T + t) * D;
-                double n2 = 0.0;
-                for (size_t j = 0; j < D; j++) n2 += (double)row[j] * (double)row[j];
-                if (c * n2 > max_bn2) max_bn2 = c * n2;
-                if (sqrt(n2) > max_rad) max_rad = sqrt(n2);
-                if (!(c * n2 < 1.0)) { ball_ok = 0; break; }
-            }
+        if (!(c > 0.0) || !isfinite(c)) { ball_ok = 0; continue; }
+        const float *bufs[3] = {
+            at1 + (size_t)l * T * D,
+            ff1 + (size_t)l * T * D,
+            ou1 + (size_t)l * T * D
+        };
+        for (int which = 0; which < 3; which++) {
+            int inside = 0;
+            double bn2 = wubu_block_probe_ball_max(bufs[which], T, D, c, &inside);
+            if (bn2 > max_bn2) max_bn2 = bn2;
+            double rad = isfinite(bn2) ? sqrt(bn2 / c) : INFINITY;
+            if (rad > max_rad) max_rad = rad;
+            if (!inside) ball_ok = 0;
         }
     }
     out->max_ball_norm2 = max_bn2;
@@ -310,30 +336,26 @@ int wubu_block_probe_run(const WuBuModel *m,
     out->alpha0_ok = alpha_ok;
     bp_observe(out, alpha_ok);
 
-    /* 5. hyperbolic dropout rate = 0 is an identity: exp0(log0(x)) == x. */
+    /* 5. live dropout rate = 0 is an identity.  Exercise the same scale
+     *    function the training embedding path uses, on the live block inputs;
+     *    a positive control at rate > 0 proves the dropout path is wired. */
     double drop_diff = 0.0;
-    int drop_ok = finite_ok;
+    int drop_ok = 1;
+    int live_drop_seen = 0;
     for (uint32_t l = 0; l < cap1 && drop_ok; l++) {
-        double c = wubu_layer_curvature(m, l);
-        if (!(c > 0.0) || !isfinite(c)) { drop_ok = 0; break; }
         for (size_t t = 0; t < T && drop_ok; t++) {
-            for (int which = 0; which < 2 && drop_ok; which++) {
-                const float *row = (which == 0)
-                                       ? at1 + ((size_t)l * T + t) * D
-                                       : ff1 + ((size_t)l * T + t) * D;
-                double xd[1024], vd[1024], yd[1024];
-                if (D > 1024u) { drop_ok = 0; break; }
-                for (size_t j = 0; j < D; j++) xd[j] = (double)row[j];
-                wubu_log_map_zero(c, xd, vd, D);
-                wubu_exp_map_zero(c, vd, yd, D);
-                for (size_t j = 0; j < D; j++) {
-                    double d = fabs(yd[j] - xd[j]);
-                    if (!isfinite(d)) { drop_ok = 0; break; }
-                    if (d > drop_diff) drop_diff = d;
-                }
+            const float *row = in1 + ((size_t)l * T + t) * D;
+            float s0 = wubu_emb_dropout_scale(0.0f, (uint64_t)m->step, t, tokens[t]);
+            float sp = wubu_emb_dropout_scale(0.5f, (uint64_t)m->step, t, tokens[t]);
+            if (sp == 0.0f) live_drop_seen = 1;
+            for (size_t j = 0; j < D; j++) {
+                double d = fabs((double)(row[j] * s0) - (double)row[j]);
+                if (!isfinite(d)) { drop_ok = 0; break; }
+                if (d > drop_diff) drop_diff = d;
             }
         }
     }
+    if (!live_drop_seen) drop_ok = 0;
     out->dropout0_max_diff = drop_diff;
     int dropout_ok = drop_ok && (drop_diff <= cfg->cpu_gpu_tol);
     out->dropout0_ok = dropout_ok;
