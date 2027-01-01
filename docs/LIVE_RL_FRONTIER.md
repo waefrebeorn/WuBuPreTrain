@@ -182,7 +182,11 @@ central-differences `-log p_digit(action | prompt)` over the model parameters:
 - live training changes parameters (>= 1), stays finite, and respects the
   configured `max_bn2` and `mean_kl` bounds;
 - the rollback guard restores the best snapshot on accuracy regression;
-- an instability run rolls the model back bit-identically;
+- an instability run rolls the model back bit-identically; the bound is
+  calibrated from the measured ball norm of a non-zero-advantage group on
+  the same fresh tiny model (permissive-bound negative control first, then
+  `max_bn2 = 0.5 * measured_bn2`), so the fixture does not depend on sampler
+  luck or on the current all-on curvature scale;
 - `wubu --rl-eval` runs end-to-end.
 
 `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` includes Gate AT with

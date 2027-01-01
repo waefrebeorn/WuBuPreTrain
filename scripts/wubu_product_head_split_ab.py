@@ -145,6 +145,10 @@ def main(argv=None) -> int:
             ]
             if k > 0:
                 cmd += ["--product-head-split", str(k)]
+            else:
+                # `--product-head-split 0` must be explicit: the all-on resume
+                # path otherwise inherits a checkpoint-stored non-zero split.
+                cmd += ["--product-head-split", "0"]
             ok = True
             if not args.skip_train:
                 proc, elapsed = _run(cmd)
