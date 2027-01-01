@@ -121,6 +121,32 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] gate-fix-all-on: pushed all-on gate patches plus rung configs 350169a..7e25391 HEAD verified; bytepatch yours; physics18 lane patch follows rebase
 - 2027-01-01: GPU link gate (G5). `scripts/build_wubu_gpu.sh` derives the host-helper TUs for `libwubu_gpu.a` from undefined `wubu_*` symbols of the device object, resolving each symbol to the src/*.c TU whose object T-defines it when compiled with the archive's own flags (COMMON_C/OPT_C/BACKEND_DEFS), and delegates the final check to `scripts/wubu_gpu_link_check.sh`. The check fails closed on zero host symbols and rejects missing or non-T definitions. `scripts/wubu_gpu_link_check.sh --self-test` is standalone (builds its own fixtures, no archive or nvcc needed) and executes the real exit-3 rejection path plus the zero-symbol fail-closed path. The trunk trigger/build/refusal logic lives in-repo in `scripts/wubu_gpu_trunk_gate.sh` (called by `trunk.py build()`, exercised by `tests/test_gpu_link_gate.sh`, regression gate EH).
 
+## needs-gpu
+
+- **radial-tower A/B (G1)** — code commit `11edb26` (default feature arm on;
+  `--radial-tower 1` = iterated-log feature, `--radial-tower 2` = learned
+  positional-embedding control, `--radial-tower 0` = off). Matched-token GPU
+  A/B, seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on
+  `data/wubu_val.txt` + fixed FineWeb slice (`data/val_fineweb_edu.txt`) +
+  `scripts/wubu_efficiency_pareto.py` metrics. Win threshold: mean paired BPC
+  delta <= -0.004, 95% CI upper < 0, no domain worse than +0.008, no Pareto
+  loss. Doc: `docs/RADIAL_TOWER.md`.
+  ```bash
+  for seed in 42 43 44; do
+    for arm in 1 2; do
+      ./wubu_fast --train data/wubu_train.txt --steps 500 --batch 32 --workers 4 \
+        --ctx-len 128 --scale base --radial-tower $arm --radial-tower-levels 4 \
+        --seed $seed --lr 0.0008 --gpu-backend cuda --gpu-device 0 \
+        --save checkpoints/radial_arm${arm}_seed${seed}.wubu --save-opt
+      ./wubu_fast --eval checkpoints/radial_arm${arm}_seed${seed}.wubu \
+        --val-domains wubu=data/wubu_val.txt,fineweb=data/val_fineweb_edu.txt
+    done
+  done
+  ```
+  Parity sanity: `./test_radial_tower` (pass=2357 fail=0 CPU; CUDA path is
+  wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
+  worktree — no nvcc).
+
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
@@ -149,6 +175,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
 
 ## Recent results
+- swarm_l395_math_nest_power_tower_radial: GOAL G1 | OUTCOME neutral | METRIC power_tower_radial_feature_gate 0 -> 1 (wubu_radial_tower gate EI pass=2357/0, wired CPU+CUDA default ON; matched-token GPU A/B vs learned control queued under needs-gpu) (worker-reported)
 - swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
 - swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)
 - swarm_l371_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC shell_spread_lambda_default 0.0 -> 1.0 (GPU A/B queued in docs/NOW.md) (worker-reported)
