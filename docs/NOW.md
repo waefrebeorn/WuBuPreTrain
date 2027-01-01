@@ -160,3 +160,14 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+- shell-merge-order A/B (G2) at 5c57881 on the RTX 5050: same receiver/donor/anchors/seed for both arms, only `--shell-merge-order greedy|dasgupta` differs; no extra training, matched-token checkpoints; report per-domain held-out BPC on the wubu val set + fixed FineWeb slice, merge wall time, params, resident bytes, disk footprint, energy/token and latency/token via `scripts/wubu_efficiency_pareto.py`:
+  ```bash
+  ./wubu_fast --nest-into "$RECEIVER" --nest-from "$DONOR" --nest-anchors "$ANCHORS" --shell-merge-order greedy   --save /tmp/merge_greedy.wubu
+  ./wubu_fast --nest-into "$RECEIVER" --nest-from "$DONOR" --nest-anchors "$ANCHORS" --shell-merge-order dasgupta --save /tmp/merge_dasgupta.wubu
+  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/merge_greedy.wubu   --val "$VAL1" --out /tmp/greedy.json
+  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/merge_dasgupta.wubu --val "$VAL1" --out /tmp/dasgupta.json
+  python3 scripts/wubu_efficiency_pareto.py compare /tmp/greedy.json /tmp/dasgupta.json
+  ```
+  (RECEIVER=/home/box/wubu_swarm_ctl/live/hermes/wubu_gpu_base50k.wubu, DONOR=/home/box/wubu_swarm_ctl/live/hermes/mine.wubu, ANCHORS=/home/box/wubu_swarm_ctl/live/hermes/wubu_train.txt, VAL1=/home/box/wubu_swarm_ctl/live/hermes/wubu_val.txt, VAL2=/workspace/wubu-live/data/wubu_val.txt, VAL3=/workspace/wubu-live/data/val_fineweb_edu.txt; eval VAL2 and VAL3 for both arms too.) Confirm the two `[WuBu NEST] order:` lines print different hashes and `internal=n_candidates-1`, then compare per-domain BPC with a 95% paired bootstrap CI. Win: merged per-domain BPC >= 0.005 better on >= 1 domain with CI > 0, no domain worse than +0.005, merge wall time <= 1.5x greedy.
