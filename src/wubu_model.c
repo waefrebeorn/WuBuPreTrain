@@ -17219,10 +17219,21 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             uint64_t cur_m = fnv1a_update(14695981039346656037ULL, m->opt_m, m->n_params * sizeof(float));
             uint64_t cur_v = fnv1a_update(14695981039346656037ULL, m->opt_v, m->n_params * sizeof(float));
             if (cur_m != stored_opt_m_fnv || cur_v != stored_opt_v_fnv) {
-                if (newly_init == 0u) { wubu_free(m); return -2; }
-                fprintf(stderr, "[wubu_load] %s: warning: optimizer digest differs after warm-start "
-                        "(%zu newly initialized tensor block%s); keeping loaded moments\n",
-                        path_label, newly_init, newly_init == 1u ? "" : "s");
+                if (newly_init == 0u) {
+                    /* Some optimizer spans are not persisted as named tensors;
+                     * a digest gap must never reject an otherwise valid
+                     * checkpoint (remote sessions save with --save-opt and
+                     * resume on the next round).  Reset moments and continue. */
+                    fprintf(stderr, "[wubu_load] %s: warning: optimizer digest differs; "
+                            "resetting optimizer moments for a cold resume\n", path_label);
+                    memset(m->opt_m, 0, m->n_params * sizeof(float));
+                    memset(m->opt_v, 0, m->n_params * sizeof(float));
+                    m->opt_cold_start = true;
+                } else {
+                    fprintf(stderr, "[wubu_load] %s: warning: optimizer digest differs after warm-start "
+                            "(%zu newly initialized tensor block%s); keeping loaded moments\n",
+                            path_label, newly_init, newly_init == 1u ? "" : "s");
+                }
             }
         }
     }

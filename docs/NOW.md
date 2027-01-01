@@ -150,4 +150,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l248_math_ball_euclidparam_projection: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_val_bpc unmeasured -> queued_needs-gpu (worker-reported)
 - swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
 - swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
+- 2026-12-31: cluster HOLD is per provider now (`state/cluster/HOLD` JSON); one held provider no longer stops the other, a hold auto-releases (bounded 3/6h) when a new checkout tip lands, Kaggle dataset ingest is awaited before kernel push, and `--save-opt` checkpoints resume (optimizer digest gap resets moments). CPU trainer and `live.sh` untouched.
 - swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
