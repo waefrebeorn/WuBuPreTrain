@@ -167,7 +167,7 @@ forward passes for the teacher and do not improve accuracy at this scale.
 
 ## 4. Regression gate
 
-`tests/test_sdft.c` (suite `test_sdft`, Gate **FK** in
+`tests/test_sdft.c` (suite `test_sdft`, Gate **FM** in
 `scripts/wubu_regression_eval.sh` / `scripts/check_all_headers.sh`) is the
 strict numeric regression:
 
