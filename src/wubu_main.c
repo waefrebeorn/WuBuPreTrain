@@ -8658,8 +8658,6 @@ int main(int argc, char **argv)
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
             if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
             if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
-        if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
-        if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
             if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
             if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
             if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;

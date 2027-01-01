@@ -955,6 +955,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: live eval loads of pre-ball_hops checkpoints work again (pre-hops config fingerprint fallback) and live.sh records eval output/exit codes, separating eval timeouts from incompatible checkpoints (docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 - 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
+- 2027-01-01: entailment-cone aperture() now returns the half-angle used by the gate/loss (CPU+CUDA); FD auto-aperture, span-support, checkpoint round-trip tests added.
 
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
 
