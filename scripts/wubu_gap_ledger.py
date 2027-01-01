@@ -703,9 +703,17 @@ def load_rounds(root):
     return sorted(data, key=lambda entry: entry.get("round", 0), reverse=True)
 
 
+def _card_round_key(path):
+    match = re.search(r"math_cards_gaps_(\d+)\.json$", path.name)
+    if not match:
+        return (1, 0, path.name)
+    return (0, -int(match.group(1)), path.name)
+
+
 def load_gap_cards(root):
     out = []
-    for path in sorted((root / "research").glob("math_cards_gaps_*.json")):
+    for path in sorted((root / "research").glob("math_cards_gaps_*.json"),
+                       key=_card_round_key):
         cards = _load_json(path)
         if isinstance(cards, list):
             out.append((path.name, cards))
