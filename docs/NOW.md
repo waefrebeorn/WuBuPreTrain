@@ -160,3 +160,24 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- **G2 geodesic/Einstein midpoint checkpoint merge A/B** (refs/lanes/swarm-l362-math-geodesic-checkpoint-midpoint, base commit `2f4d948`, doc `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`). Same-shape hive merges now blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint by default (`OuterSpec.blend_mode="einstein"`, `blend_alpha=0.5`, `wubu_aether_outer --blend-mode/--blend-alpha`). The matched-token RTX 5050 A/B was not run here (bot does not train). Run on the 5050:
+
+  ```bash
+  # 1. two parent checkpoints from the SAME seed at matched tokens (disjoint shards so the checkpoints differ)
+  ./wubu_fast --train data/shards/geod_a.txt --scale base --steps 400 --batch 16 --workers 4 --lr 0.0008 --seed 42 --gpu-backend cuda --gpu-device 0 --save checkpoints/geod_a.wubu --save-opt
+  ./wubu_fast --train data/shards/geod_b.txt --scale base --steps 400 --batch 16 --workers 4 --lr 0.0008 --seed 42 --gpu-backend cuda --gpu-device 0 --save checkpoints/geod_b.wubu --save-opt
+  # 2. merge both ways at alpha 0.5 (curvature 1.0 = real ball geometry; 1e-8 default is numerically arithmetic)
+  ./wubu_aether_outer --base checkpoints/geod_a.wubu --out checkpoints/geod_einstein.wubu --delta checkpoints/geod_b.wubu,1.0,0 --blend-mode einstein --blend-alpha 0.5 --curvature 1.0 --json-out checkpoints/geod_einstein.json
+  ./wubu_aether_outer --base checkpoints/geod_a.wubu --out checkpoints/geod_arith.wubu --delta checkpoints/geod_b.wubu,1.0,0 --blend-mode arithmetic --blend-alpha 0.5 --json-out checkpoints/geod_arith.json
+  # 3. per-domain held-out BPC on data/wubu_val.txt plus the fixed FineWeb slice, plus the Pareto ledger
+  for c in geod_a geod_b geod_einstein geod_arith; do
+    ./wubu_fast --eval checkpoints/$c.wubu --val data/wubu_val.txt
+    python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/$c.wubu --val data/wubu_val.txt --label $c --out checkpoints/$c.pareto.json
+  done
+  python3 scripts/wubu_efficiency_pareto.py compare checkpoints/geod_arith.pareto.json checkpoints/geod_einstein.pareto.json
+  ```
+
+  Win threshold: merged per-domain BPC `<= min(geod_a, geod_b) + 0.005`, geometric/geodesic mean strictly better than the Euclidean arithmetic mean on `>= 2` of 3 domains, and no merge-time regression (params resident bytes, disk footprint, energy/token, latency/token from `scripts/wubu_efficiency_pareto.py`). Report per-domain BPC (never pooled only).
