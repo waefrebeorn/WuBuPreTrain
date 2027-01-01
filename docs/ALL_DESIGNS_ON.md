@@ -30,6 +30,7 @@ reported evidence, not as a gate.
 | MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | optimizer transform | negative same-seed result (`docs/MP2S_PILOT.md`) |
 | Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
 | Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3`) | recurrent loop | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
+| Attention entropy collapse guard | `--attn-entropy-floor` / `attn_entropy_floor` | ON (`-1` = auto `0.1*log(attn_window)` nats, weight `0.01`) | attention forward/backward + CUDA reduction kernel | CPU smoke + deterministic tests pass; GPU A/B pending (`docs/ATTN_ENTROPY_COLLAPSE_GUARD.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own
