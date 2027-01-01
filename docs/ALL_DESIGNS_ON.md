@@ -109,8 +109,9 @@ combined default path, and how they are now composed:
   gradient when no detached pre-loop is active.
   `test_ball_ssm` (270/0) runs the isolated-core FD
   (`hybrid_ssm_model_fd_max_abs` 9.06e-7) plus an all-on differentiable-subset
-  FD over the layer curvature alpha (`allon_model_fd_alpha_c_max_abs`) and
-  per-head curvature (`allon_model_fd_alpha_c_heads_max_abs`).
+  FD over the layer curvature alpha (`allon_model_fd_alpha_c_max_abs`
+  1.84e-2 -> 7.46e-5) and per-head curvature
+  (`allon_model_fd_alpha_c_heads_max_abs` 4.20e-6).
 - `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
   gradient check (1e-5 threshold unchanged): the all-on preset includes
   non-smooth/stop-gradient forward paths (curvature router / top-1 MoE argmax
