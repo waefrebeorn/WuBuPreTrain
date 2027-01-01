@@ -328,7 +328,8 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->llb_q_max) && isfinite(cfg->llb_stem_r0) &&
            isfinite(cfg->geodesic_curv) && isfinite(cfg->geodesic_tau_init) &&
            isfinite(cfg->geodesic_tau_min) && isfinite(cfg->geodesic_tau_max) &&
-           isfinite(cfg->geodesic_max_dist2) &&
+           isfinite(cfg->geodesic_max_dist2) && isfinite(cfg->ball_infonce_weight) &&
+           isfinite(cfg->ball_infonce_temp) &&
            isfinite(cfg->lorentz_curv) && isfinite(cfg->lorentz_mix_init);
 }
 
@@ -2962,6 +2963,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.geodesic_tau_min = 0.05f;
     c.geodesic_tau_max = 50.0f;
     c.geodesic_max_dist2 = 4096.0f;
+    c.ball_infonce_weight = 0.05f;
+    c.ball_infonce_temp = 0.2f;
+    c.ball_infonce_stride = 8u;
     switch (preset) {
         case WUBU_SCALE_TINY:
             c.n_layers = 2; c.d_model = 64;  c.n_heads = 8;  c.d_ff = 128; c.ctx_len = 64;
@@ -3390,6 +3394,11 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->cfg.patch_entropy_thresh < 0.0f) m->cfg.patch_entropy_thresh = 0.0f;
     if (m->cfg.delta_beta_init <= 1e-4f || m->cfg.delta_beta_init >= 1.0f - 1e-4f) m->cfg.delta_beta_init = 0.15f;
     if (m->cfg.ctx_scale <= 0.0f) m->cfg.ctx_scale = 1.0f;
+    if (m->cfg.ball_infonce_weight < 0.0f) m->cfg.ball_infonce_weight = 0.0f;
+    if (!(m->cfg.ball_infonce_temp > 0.0f)) m->cfg.ball_infonce_temp = 0.2f;
+    if (m->cfg.ball_infonce_stride == 0u) m->cfg.ball_infonce_stride = 8u;
+    if (m->cfg.ball_infonce_stride > (m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 8u))
+        m->cfg.ball_infonce_stride = (m->cfg.ctx_len > 0u) ? m->cfg.ctx_len : 8u;
     if (m->cfg.ssm_mask != 0u) {
         const uint32_t lim = (m->cfg.n_layers < 32u) ? m->cfg.n_layers : 32u;
         if (lim < 32u) m->cfg.ssm_mask &= ((1u << lim) - 1u);
@@ -4132,6 +4141,68 @@ static int wubu_geo_logits_bwd(const float *xf, const float *emb,
     free(xt); free(et); free(p); free(e); free(np); free(ne);
     free(gp); free(ge); free(tmp);
     return 0;
+}
+
+/* Poincare-ball InfoNCE auxiliary objective over in-context anchors.
+ * Anchor k sits at token position k*stride and is paired with the next anchor
+ * inside the same document; negatives are the other anchors of that document.
+ * `dxf_out` (when non-NULL) accumulates weight * dL/dxf through the origin
+ * exponential-map lift.  Returns the unweighted mean InfoNCE loss. */
+static double ball_infonce_objective(const WuBuModel *m, const float *xf,
+                                     size_t T, size_t D,
+                                     const uint8_t *doc_reset_mask,
+                                     float *dxf_out)
+{
+    const uint32_t stride = (m->cfg.ball_infonce_stride > 0u)
+                          ? m->cfg.ball_infonce_stride : 1u;
+    const double tau = (m->cfg.ball_infonce_temp > 0.0f)
+                     ? (double)m->cfg.ball_infonce_temp : 0.2;
+    const double w = (double)m->cfg.ball_infonce_weight;
+    if (!xf || T <= (size_t)stride || D == 0u || !(w > 0.0) || !(tau > 0.0)) return 0.0;
+    size_t K = 0u;
+    for (size_t pos = 0u; pos + stride < T; pos += stride) K++;
+    if (K < 2u) return 0.0;
+    const double c = wubu_geo_curvature(m);
+    if (!(c > 0.0) || !isfinite(c)) return 0.0;
+    const double sqrtc = sqrt(c);
+    const double inv_sqrtd = 1.0 / sqrt((double)D);
+
+    double *tan = (double *)malloc(K * D * sizeof(double));
+    double *ball = (double *)malloc(K * D * sizeof(double));
+    uint32_t *doc_id = (uint32_t *)malloc(K * sizeof(uint32_t));
+    double *gball = dxf_out ? (double *)calloc(K * D, sizeof(double)) : NULL;
+    double *dtan = dxf_out ? (double *)malloc(D * sizeof(double)) : NULL;
+    if (!tan || !ball || !doc_id || (dxf_out && (!gball || !dtan))) {
+        free(tan); free(ball); free(doc_id); free(gball); free(dtan);
+        return 0.0;
+    }
+    uint32_t doc_cur = 0u;
+    size_t scanned = 0u;
+    size_t k = 0u;
+    for (size_t pos = 0u; pos + stride < T; pos += stride) {
+        while (scanned <= pos && scanned < T) {
+            if (doc_reset_mask && doc_reset_mask[scanned]) doc_cur++;
+            scanned++;
+        }
+        doc_id[k] = doc_cur;
+        const float *xfp = xf + pos * D;
+        double *tk = tan + k * D;
+        for (size_t j = 0; j < D; j++) tk[j] = inv_sqrtd * (double)xfp[j];
+        fast_exp_map_zero_sc(sqrtc, tk, ball + k * D, D);
+        k++;
+    }
+    double loss = wubu_ball_infonce_loss_grad(c, ball, K, (uint32_t)D, doc_id, tau,
+                                              gball);
+    if (dxf_out && loss >= 0.0) {
+        for (size_t kk = 0; kk < K; kk++) {
+            fast_exp_map_zero_bwd_sc(sqrtc, tan + kk * D, gball + kk * D, dtan, NULL, D);
+            float *dg = dxf_out + (kk * (size_t)stride) * D;
+            for (size_t j = 0; j < D; j++)
+                dg[j] += (float)(dtan[j] * inv_sqrtd * w);
+        }
+    }
+    free(tan); free(ball); free(doc_id); free(gball); free(dtan);
+    return (loss > 0.0) ? loss : 0.0;
 }
 
 static void fill_attn_cfg(WuBuBallAttnCfg *ac, const WuBuConfig *cfg)
@@ -8035,7 +8106,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             grad_accum[m->off_patch_ent_bias] += 2.0 * lam_r * diff_r * mean_gate * (1.0 - mean_gate);
         }
     }
-    double total_all = total_loss * inv_T + conf_reg_loss + mtp_loss + curv_bal_loss;
+    const bool ball_infonce_on = (!euc && m->cfg.ball_infonce_weight > 0.0f &&
+                                  m->cfg.ball_infonce_temp > 0.0f &&
+                                  m->cfg.ball_infonce_stride > 0u &&
+                                  T > (size_t)m->cfg.ball_infonce_stride);
+    double ball_infonce_loss = 0.0;
+    if (ball_infonce_on)
+        ball_infonce_loss = ball_infonce_objective(m, xf, T, D, doc_reset_mask, NULL);
+    double total_all = total_loss * inv_T + conf_reg_loss + mtp_loss + curv_bal_loss
+                     + (double)m->cfg.ball_infonce_weight * ball_infonce_loss;
     const bool forward_finite = isfinite(total_all) &&
         (!out_max_ball_norm2 || (isfinite(*out_max_ball_norm2) && *out_max_ball_norm2 < 1.0)) &&
         (!out_last_logits || wubu_float_span_finite(out_last_logits, V)) &&
@@ -8149,6 +8228,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
     if (ext_hidden_grad && grad_accum) {
         for (size_t i = 0; i < T * D; i++) dx_byte[i] += ext_hidden_grad[i];
+    }
+
+    if (ball_infonce_on) {
+        (void)ball_infonce_objective(m, xf, T, D, doc_reset_mask, dx_byte);
     }
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
@@ -15903,6 +15986,11 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
         h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
     }
+    if (cfg->ball_infonce_weight > 0.0f) {
+        h = fnv1a_update(h, &cfg->ball_infonce_weight, sizeof(cfg->ball_infonce_weight));
+        h = fnv1a_update(h, &cfg->ball_infonce_temp, sizeof(cfg->ball_infonce_temp));
+        h = fnv1a_update(h, &cfg->ball_infonce_stride, sizeof(cfg->ball_infonce_stride));
+    }
     return h;
 }
 
@@ -16194,6 +16282,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_transition",       WUBU_KV_U32, &m->cfg.nest_transition,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_infonce_weight",   WUBU_KV_F32, &m->cfg.ball_infonce_weight,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_infonce_temp",     WUBU_KV_F32, &m->cfg.ball_infonce_temp,    4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_infonce_stride",   WUBU_KV_U32, &m->cfg.ball_infonce_stride,  4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -16761,6 +16852,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("layer_transport")) cfg.layer_transport = u;
                 else if (!override_cfg && MATCH_KEY("shell_schedule_warmup")) cfg.shell_schedule_warmup = u;
                 else if (!override_cfg && MATCH_KEY("nest_transition")) cfg.nest_transition = u;
+                else if (!override_cfg && MATCH_KEY("ball_infonce_stride")) cfg.ball_infonce_stride = u;
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
@@ -16843,6 +16935,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("geodesic_tau_min"))  cfg.geodesic_tau_min  = f;
                 else if (MATCH_KEY("geodesic_tau_max"))  cfg.geodesic_tau_max  = f;
                 else if (MATCH_KEY("geodesic_max_dist2")) cfg.geodesic_max_dist2 = f;
+                else if (!override_cfg && MATCH_KEY("ball_infonce_weight")) cfg.ball_infonce_weight = f;
+                else if (!override_cfg && MATCH_KEY("ball_infonce_temp")) cfg.ball_infonce_temp = f;
                 else if (MATCH_KEY("huginn_gamma_m"))    cfg.huginn_gamma_m    = f;
                 else if (MATCH_KEY("huginn_gamma_a"))    cfg.huginn_gamma_a    = f;
                 else if (MATCH_KEY("huginn_lambda_anc")) cfg.huginn_lambda_anc = f;

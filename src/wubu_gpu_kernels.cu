@@ -2439,6 +2439,228 @@ __global__ void wubu_t_geo_logits_bwd_kernel(const float *dlogits, const float *
     }
 }
 
+/* --- Poincare-ball InfoNCE/SupCon auxiliary objective ---------------------
+ * Mirrors ball_infonce_objective in src/wubu_model.c: anchors sampled every
+ * `stride` rows of a window are lifted with exp_0^c(xf/sqrt(D)) and scored
+ * with a temperature-scaled geodesic InfoNCE whose positive for anchor k is
+ * anchor k+1.  Grid: B*K blocks (one block per window anchor); anchor K-1 has
+ * no positive and is skipped.  Shared doubles: 32 reduction + 2*D + K. */
+__global__ void wubu_t_ball_infonce_fwd_kernel(const float *__restrict__ xf,
+                                               int T, int D, int stride, int K,
+                                               double c, double tau, double scale,
+                                               double *__restrict__ d_loss)
+{
+    extern __shared__ double sdat[];
+    double *sred = sdat;
+    double *sbi  = sdat + 32;
+    double *sbj  = sdat + 32 + D;
+    double *slog = sdat + 32 + 2 * D;
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+    const size_t blk = (size_t)blockIdx.x;
+    const size_t w = blk / (size_t)K;
+    const int i = (int)(blk % (size_t)K);
+    if (i + 1 >= K) return;
+    const double sqrtc = sqrt(c);
+    const double inv_sqrtc = 1.0 / sqrtc;
+    const double inv_sqrtd = 1.0 / sqrt((double)D);
+    const size_t row_i = w * (size_t)T + (size_t)i * (size_t)stride;
+    double n2 = 0.0;
+    for (int j = tid; j < D; j += nt) {
+        double t = (double)xf[row_i * (size_t)D + (size_t)j] * inv_sqrtd;
+        sbi[j] = t;
+        n2 += t * t;
+    }
+    n2 = wubu_nd_geo_block_sum(n2, sred);
+    const double sn = sqrtc * sqrt(n2);
+    const double fac = (sn > 1e-6) ? (tanh(sn) / sn) : 1.0;
+    for (int j = tid; j < D; j += nt) sbi[j] *= fac;
+    const double xx = fac * fac * n2;
+    __syncthreads();
+    for (int j = 0; j < K; j++) {
+        if (j == i) continue;
+        const size_t row_j = w * (size_t)T + (size_t)j * (size_t)stride;
+        double nj2 = 0.0;
+        for (int k = tid; k < D; k += nt) {
+            double t = (double)xf[row_j * (size_t)D + (size_t)k] * inv_sqrtd;
+            sbj[k] = t;
+            nj2 += t * t;
+        }
+        nj2 = wubu_nd_geo_block_sum(nj2, sred);
+        const double snj = sqrtc * sqrt(nj2);
+        const double facj = (snj > 1e-6) ? (tanh(snj) / snj) : 1.0;
+        double diff2 = 0.0;
+        for (int k = tid; k < D; k += nt) {
+            double bj = sbj[k] * facj;
+            sbj[k] = bj;
+            double dk = sbi[k] - bj;
+            diff2 += dk * dk;
+        }
+        diff2 = wubu_nd_geo_block_sum(diff2, sred);
+        double A = 1.0 - c * xx; if (A < 1e-12) A = 1e-12;
+        double B = 1.0 - c * facj * facj * nj2; if (B < 1e-12) B = 1e-12;
+        double delta = 2.0 * c * diff2 / (A * B);
+        if (!(delta > 0.0) || !isfinite(delta)) delta = 0.0;
+        double dist = wubu_nd_geo_acosh1p(delta) * inv_sqrtc;
+        if (tid == 0) slog[j] = -dist / tau;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double mx = -1e300;
+        for (int j = 0; j < K; j++)
+            if (j != i && slog[j] > mx) mx = slog[j];
+        double zsum = 0.0;
+        for (int j = 0; j < K; j++)
+            if (j != i) zsum += exp(slog[j] - mx);
+        double li = (mx + log(zsum)) - slog[i + 1];
+        if (isfinite(li)) atomicAdd(d_loss, scale * li);
+    }
+}
+
+/* Analytic backward through the InfoNCE softmax, the geodesic distance and
+ * the origin exponential-map lift.  Shared doubles: 32 reduction + 5*D + K. */
+__global__ void wubu_t_ball_infonce_bwd_kernel(const float *__restrict__ xf,
+                                               float *__restrict__ d_dxf,
+                                               int T, int D, int stride, int K,
+                                               double c, double tau, double scale)
+{
+    extern __shared__ double sdat[];
+    double *sred = sdat;
+    double *sti  = sdat + 32;
+    double *sbi  = sdat + 32 + D;
+    double *stj  = sdat + 32 + 2 * D;
+    double *sbj  = sdat + 32 + 3 * D;
+    double *dbi  = sdat + 32 + 4 * D;
+    double *slog = sdat + 32 + 5 * D;
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+    const size_t blk = (size_t)blockIdx.x;
+    const size_t w = blk / (size_t)K;
+    const int i = (int)(blk % (size_t)K);
+    if (i + 1 >= K) return;
+    const double sqrtc = sqrt(c);
+    const double inv_sqrtc = 1.0 / sqrtc;
+    const double inv_sqrtd = 1.0 / sqrt((double)D);
+    const size_t row_i = w * (size_t)T + (size_t)i * (size_t)stride;
+    double n2i = 0.0;
+    for (int j = tid; j < D; j += nt) {
+        double t = (double)xf[row_i * (size_t)D + (size_t)j] * inv_sqrtd;
+        sti[j] = t;
+        sbi[j] = t;
+        dbi[j] = 0.0;
+        n2i += t * t;
+    }
+    n2i = wubu_nd_geo_block_sum(n2i, sred);
+    const double sni = sqrtc * sqrt(n2i);
+    const double faci = (sni > 1e-6) ? (tanh(sni) / sni) : 1.0;
+    for (int j = tid; j < D; j += nt) sbi[j] *= faci;
+    const double xx = faci * faci * n2i;
+    __syncthreads();
+    /* pass 1: logits for the softmax */
+    for (int j = 0; j < K; j++) {
+        if (j == i) continue;
+        const size_t row_j = w * (size_t)T + (size_t)j * (size_t)stride;
+        double nj2 = 0.0;
+        for (int k = tid; k < D; k += nt) {
+            double t = (double)xf[row_j * (size_t)D + (size_t)k] * inv_sqrtd;
+            stj[k] = t;
+            nj2 += t * t;
+        }
+        nj2 = wubu_nd_geo_block_sum(nj2, sred);
+        const double snj = sqrtc * sqrt(nj2);
+        const double facj = (snj > 1e-6) ? (tanh(snj) / snj) : 1.0;
+        double diff2 = 0.0;
+        for (int k = tid; k < D; k += nt) {
+            double bj = stj[k] * facj;
+            sbj[k] = bj;
+            double dk = sbi[k] - bj;
+            diff2 += dk * dk;
+        }
+        diff2 = wubu_nd_geo_block_sum(diff2, sred);
+        double A = 1.0 - c * xx; if (A < 1e-12) A = 1e-12;
+        double B = 1.0 - c * facj * facj * nj2; if (B < 1e-12) B = 1e-12;
+        double delta = 2.0 * c * diff2 / (A * B);
+        if (!(delta > 0.0) || !isfinite(delta)) delta = 0.0;
+        double dist = wubu_nd_geo_acosh1p(delta) * inv_sqrtc;
+        if (tid == 0) slog[j] = -dist / tau;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double mx = -1e300;
+        for (int j = 0; j < K; j++)
+            if (j != i && slog[j] > mx) mx = slog[j];
+        double zsum = 0.0;
+        for (int j = 0; j < K; j++)
+            if (j != i) zsum += exp(slog[j] - mx);
+        for (int j = 0; j < K; j++)
+            slog[j] = (j == i || !(zsum > 0.0)) ? 0.0 : exp(slog[j] - mx) / zsum;
+    }
+    __syncthreads();
+    /* pass 2: distance / lift gradients for every candidate */
+    for (int j = 0; j < K; j++) {
+        if (j == i) continue;
+        const size_t row_j = w * (size_t)T + (size_t)j * (size_t)stride;
+        double nj2 = 0.0;
+        for (int k = tid; k < D; k += nt) {
+            double t = (double)xf[row_j * (size_t)D + (size_t)k] * inv_sqrtd;
+            stj[k] = t;
+            nj2 += t * t;
+        }
+        nj2 = wubu_nd_geo_block_sum(nj2, sred);
+        const double snj = sqrtc * sqrt(nj2);
+        const double facj = (snj > 1e-6) ? (tanh(snj) / snj) : 1.0;
+        double diff2 = 0.0;
+        for (int k = tid; k < D; k += nt) {
+            double bj = stj[k] * facj;
+            sbj[k] = bj;
+            double dk = sbi[k] - bj;
+            diff2 += dk * dk;
+        }
+        diff2 = wubu_nd_geo_block_sum(diff2, sred);
+        double A = 1.0 - c * xx; if (A < 1e-12) A = 1e-12;
+        double B = 1.0 - c * facj * facj * nj2; if (B < 1e-12) B = 1e-12;
+        double delta = 2.0 * c * diff2 / (A * B);
+        if (!(delta > 1e-24) || !isfinite(delta)) continue;
+        const double coef = -((slog[j] - (j == i + 1 ? 1.0 : 0.0)) / tau) * scale;
+        const double sinh_b = sqrt(delta * (delta + 2.0));
+        if (!(sinh_b > 1e-30) || !isfinite(sinh_b)) continue;
+        const double inv_denom = coef / (sqrtc * sinh_b);
+        const double cr = 4.0 * c * inv_denom / (A * B);
+        const double cx = 2.0 * c * delta * inv_denom / A;
+        const double cy = 2.0 * c * delta * inv_denom / B;
+        double dot = 0.0;
+        for (int k = tid; k < D; k += nt) {
+            double d = sbi[k] - sbj[k];
+            dbi[k] += cr * d + cx * sbi[k];
+            double gbj = -cr * d + cy * sbj[k];
+            sbj[k] = gbj;
+            dot += gbj * stj[k];
+        }
+        dot = wubu_nd_geo_block_sum(dot, sred);
+        double gsc, gcoef, gdcv;
+        wubu_kmath_expmap0_bwd_coeff((float)c, (float)nj2, (float)dot,
+                                     &gsc, &gcoef, &gdcv);
+        for (int k = tid; k < D; k += nt) {
+            double dv = wubu_kmath_bwd_elem(gsc, gcoef, sbj[k], stj[k]);
+            if (dv != 0.0)
+                atomicAdd(&d_dxf[row_j * (size_t)D + (size_t)k],
+                          (float)(dv * inv_sqrtd));
+        }
+        __syncthreads();
+    }
+    double doti = 0.0;
+    for (int k = tid; k < D; k += nt) doti += dbi[k] * sti[k];
+    doti = wubu_nd_geo_block_sum(doti, sred);
+    double gi, ci, dci;
+    wubu_kmath_expmap0_bwd_coeff((float)c, (float)n2i, (float)doti, &gi, &ci, &dci);
+    for (int k = tid; k < D; k += nt) {
+        double dv = wubu_kmath_bwd_elem(gi, ci, dbi[k], sti[k]);
+        if (dv != 0.0)
+            atomicAdd(&d_dxf[row_i * (size_t)D + (size_t)k],
+                      (float)(dv * inv_sqrtd));
+    }
+}
+
 /* --- Muon (Nesterov momentum + Newton-Schulz quintic) -------------------- */
 __global__ void wubu_t_muon_mom_kernel(const float *grad, float *muon_state,
                                        float *G, size_t n, double clip_scale,
@@ -5121,6 +5343,10 @@ struct WuBuGpuTrainer {
     float *d_moe_cache;   /* L * per-layer MiCE cache */
     int *d_moe_sel;       /* L * S * k selected expert ids */
     double *d_moe_loads;  /* L * E routed token counts */
+    /* Poincare-ball InfoNCE auxiliary objective */
+    int ball_infonce_on;
+    double ball_infonce_weight, ball_infonce_temp, ball_infonce_curv;
+    uint32_t ball_infonce_stride;
 };
 
 /* Scratch layout for the ball-attention cache/backward path, one layer. */
@@ -6202,6 +6428,20 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             tr->d_bal, L, rows, tr->curv_bal, tr->d_scalar);
         if (cuda_launch_checked() != 0) return -1;
     }
+    if (tr->ball_infonce_on) {
+        const size_t K = (T - 1u) / (size_t)tr->ball_infonce_stride;
+        if (K >= 2u) {
+            const double bc = (tr->ball_infonce_curv > 0.0)
+                            ? tr->ball_infonce_curv : tr->curve[0];
+            const double scale = tr->ball_infonce_weight
+                               / (double)(B * (K - 1u));
+            const size_t smem = (32u + 2u * D + K) * sizeof(double);
+            wubu_t_ball_infonce_fwd_kernel<<<(unsigned int)(B * K), 128u, smem>>>(
+                tr->d_xf, (int)T, (int)D, (int)tr->ball_infonce_stride, (int)K,
+                bc, tr->ball_infonce_temp, scale, tr->d_scalar);
+            if (cuda_launch_checked() != 0) return -1;
+        }
+    }
     return 0;
 }
 
@@ -6254,6 +6494,21 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
     }
 
     cudaMemsetAsync(tr->d_dx, 0, RD * sizeof(float));
+    if (tr->ball_infonce_on) {
+        const size_t K = (T - 1u) / (size_t)tr->ball_infonce_stride;
+        if (K >= 2u) {
+            const double bc = (tr->ball_infonce_curv > 0.0)
+                            ? tr->ball_infonce_curv : tr->curve[0];
+            const double scale = tr->ball_infonce_weight
+                               / (double)(B * (K - 1u));
+            const size_t smem = (32u + 5u * D + K) * sizeof(double);
+            wubu_t_ball_infonce_bwd_kernel<<<(unsigned int)(B * K), 128u, smem>>>(
+                tr->d_xf, tr->d_dxf, (int)T, (int)D,
+                (int)tr->ball_infonce_stride, (int)K,
+                bc, tr->ball_infonce_temp, scale);
+            if (cuda_launch_checked() != 0) return -1;
+        }
+    }
     if (tr->hyp_rmsnorm) {
         wubu_t_hyp_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
             tr->d_x + L * RD, tr->d_params + tr->off_ln_f, tr->d_rrmsf, tr->d_dxf,
@@ -6920,6 +7175,21 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     }
     tr->c_min_base = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     tr->c_min_ratio = (m->cfg.c_min_ratio > 0.0f) ? (double)m->cfg.c_min_ratio : 1.6180339887498949;
+    tr->ball_infonce_on = 0;
+    tr->ball_infonce_weight = 0.0;
+    tr->ball_infonce_temp = 0.2;
+    tr->ball_infonce_stride = 8u;
+    tr->ball_infonce_curv = 0.0;
+    if (m->cfg.ball_infonce_weight > 0.0f && m->cfg.ball_infonce_temp > 0.0f &&
+        m->cfg.ball_infonce_stride > 0u &&
+        tr->T > (size_t)m->cfg.ball_infonce_stride) {
+        tr->ball_infonce_on = 1;
+        tr->ball_infonce_weight = (double)m->cfg.ball_infonce_weight;
+        tr->ball_infonce_temp = (double)m->cfg.ball_infonce_temp;
+        tr->ball_infonce_stride = m->cfg.ball_infonce_stride;
+        tr->ball_infonce_curv = (m->cfg.geodesic_curv > 0.0f)
+                              ? (double)m->cfg.geodesic_curv : 0.0;
+    }
     tr->shell_scale = (m->cfg.shell_scale > 0.0f) ? (double)m->cfg.shell_scale : 1.0;
     tr->shell_spread_lambda = (m->cfg.shell_spread_lambda > 0.0f)
                             ? (double)m->cfg.shell_spread_lambda : 0.0;
