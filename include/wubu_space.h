@@ -256,4 +256,28 @@ double wubu_curvature_upper_clamp(double c, double c_max_base, double ratio, uin
 int    wubu_matrix_inv_sqrt_sym(const double *A, double *out, size_t d, int iters);
 int    wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d);
 
+/* On-manifold ball flow matching (WuBuMath test_wubu_flow_matching contract). */
+void   wubu_ball_flow_geodesic(double c, const double *x0, const double *x1,
+                               double t, double *out, size_t d);
+void   wubu_ball_flow_target_velocity(double c, const double *x0, const double *x1,
+                                      double t, double *v_out, size_t d);
+void   wubu_ball_flow_transport(double c, const double *x0, const double *x1,
+                                const double *v0, double *v1, size_t d);
+double wubu_ball_flow_lorentz_residual(double c, const double *p, const double *v, size_t d);
+void   wubu_ball_flow_tangent_project(double c, const double *p, double *v, size_t d);
+void   wubu_ball_flow_tangent_noise(double c, double *x, size_t d, double sigma, uint64_t seed);
+typedef void (*WuBuBallFlowVelocityFn)(const double *x, double t, double *v, void *ctx);
+void   wubu_ball_flow_heun_step(double c, const double *x, double *x_next,
+                                double t, double dt, WuBuBallFlowVelocityFn fn,
+                                void *ctx, size_t d);
+int    wubu_ball_flow_heun_path(double c, const double *x0, const double *x1,
+                                double *path, int steps, size_t d,
+                                double *out_off_manifold);
+double wubu_ball_flow_loss_bwd(const float *w, const float *b, const float *wt,
+                               const float *h, size_t T, size_t D, double c,
+                               double noise, uint64_t seed,
+                               double *gw, double *gb, double *gwt,
+                               float *dh, int compute_grad,
+                               double *out_off_manifold);
+
 #endif /* WUBU_SPACE_H */

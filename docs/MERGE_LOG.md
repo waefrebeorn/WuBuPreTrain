@@ -254,3 +254,7 @@
 - 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
 
 - 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
+
+- 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.

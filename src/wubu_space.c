@@ -4091,3 +4091,332 @@ double wubu_lorentz_score_bwd(double c, const double *u, const double *p,
     }
     return score;
 }
+
+/* ---------------------------------------------------------------------------
+ * On-manifold Poincare ball flow matching.
+ *
+ * Geodesic path: mu_t = exp_{x0}(t * log_{x0}(x1)).
+ * Constant-speed target velocity: v_t = log_{mu_t}(x1) / (1 - t), which is a
+ * tangent vector at mu_t (parallel transport of the shooting vector).
+ * Heun integration is predictor-corrector on the ball: predict with exp_x,
+ * evaluate the field at the prediction, parallel transport the second tangent
+ * back to x, average and re-project with exp_x, then clamp inside the ball.
+ * Tangent noise samples Gaussian tangent vectors at x and maps them through
+ * the exponential map, so noised points never leave the ball.
+ * ------------------------------------------------------------------------- */
+
+static uint64_t ball_flow_mix64(uint64_t z)
+{
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static double ball_flow_uniform(uint64_t seed, uint64_t idx)
+{
+    uint64_t h = ball_flow_mix64(seed ^ (idx * 0xD1B54A32D192ED03ULL));
+    return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double ball_flow_normal(uint64_t seed, uint64_t idx)
+{
+    uint64_t s = seed ^ (idx * 0x9E3779B97F4A7C15ULL);
+    uint64_t a = ball_flow_mix64(s);
+    uint64_t b = ball_flow_mix64(s ^ 0xA5A5A5A5A5A5A5A5ULL);
+    double u1 = ((double)(a >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    double u2 = (double)(b >> 11) * (1.0 / 9007199254740992.0);
+    double r = sqrt(-2.0 * log(u1));
+    return r * cos(6.28318530717958647692 * u2);
+}
+
+void wubu_ball_flow_geodesic(double c, const double *x0, const double *x1,
+                             double t, double *out, size_t d)
+{
+    if (!x0 || !x1 || !out || d == 0u) return;
+    if (t <= 0.0) { memcpy(out, x0, d * sizeof(double)); return; }
+    if (t >= 1.0) { memcpy(out, x1, d * sizeof(double)); return; }
+    double stack_v[256];
+    double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
+    if (!v) { memcpy(out, x0, d * sizeof(double)); return; }
+    wubu_log_map_x(c, x0, x1, v, d);
+    for (size_t j = 0; j < d; j++) v[j] *= t;
+    wubu_exp_map_x(c, x0, v, out, d);
+    wubu_ball_project(c, out, d, WUBU_BALL_EPS);
+    if (v != stack_v) free(v);
+}
+
+void wubu_ball_flow_target_velocity(double c, const double *x0, const double *x1,
+                                    double t, double *v_out, size_t d)
+{
+    if (!x0 || !x1 || !v_out || d == 0u) return;
+    double tt = t;
+    if (tt < 0.0) tt = 0.0;
+    if (tt > 0.999999) tt = 0.999999;
+    double stack_mu[256];
+    double *mu = (d <= 256u) ? stack_mu : (double *)malloc(d * sizeof(double));
+    if (!mu) return;
+    wubu_ball_flow_geodesic(c, x0, x1, tt, mu, d);
+    wubu_log_map_x(c, mu, x1, v_out, d);
+    double inv = 1.0 / (1.0 - tt);
+    for (size_t j = 0; j < d; j++) v_out[j] *= inv;
+    if (mu != stack_mu) free(mu);
+}
+
+void wubu_ball_flow_transport(double c, const double *x0, const double *x1,
+                              const double *v0, double *v1, size_t d)
+{
+    if (!x0 || !x1 || !v0 || !v1 || d == 0u) return;
+    wubu_parallel_transport(c, x0, x1, v0, v1, d);
+}
+
+/* Lift a ball coordinate derivative v at p into the hyperboloid tangent and
+ * return <P, V>_L (zero for a true manifold tangent, up to round-off). */
+double wubu_ball_flow_lorentz_residual(double c, const double *p, const double *v, size_t d)
+{
+    if (!p || !v || d == 0u) return 0.0;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double r2 = wubu_vec_norm_sq(p, d);
+    double a = 1.0 - cc * r2;
+    if (a < WUBU_BALL_EPS) a = WUBU_BALL_EPS;
+    double pv = 0.0;
+    for (size_t i = 0; i < d; i++) pv += p[i] * v[i];
+    double sc = sqrt(cc);
+    double Pt = (1.0 + cc * r2) / a;
+    double dPt = 4.0 * cc * pv / (a * a);
+    double dot_s = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double Ps = 2.0 * sc * p[i] / a;
+        double dPs = 2.0 * sc * (v[i] / a + 2.0 * cc * p[i] * pv / (a * a));
+        dot_s += Ps * dPs;
+    }
+    return dot_s - Pt * dPt;
+}
+
+void wubu_ball_flow_tangent_project(double c, const double *p, double *v, size_t d)
+{
+    if (!p || !v || d == 0u) return;
+    double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    double r2 = wubu_vec_norm_sq(p, d);
+    double a = 1.0 - cc * r2;
+    if (a < WUBU_BALL_EPS) a = WUBU_BALL_EPS;
+    double pv = 0.0;
+    for (size_t i = 0; i < d; i++) pv += p[i] * v[i];
+    double sc = sqrt(cc);
+    double Pt = (1.0 + cc * r2) / a;
+    double dPt = 4.0 * cc * pv / (a * a);
+    double Qs[256], Qv[256];
+    double *Qs_p = (d <= 256u) ? Qs : (double *)malloc(d * sizeof(double));
+    double *Qv_p = (d <= 256u) ? Qv : (double *)malloc(d * sizeof(double));
+    if (!Qs_p || !Qv_p) { if (Qs_p != Qs) free(Qs_p); if (Qv_p != Qv) free(Qv_p); return; }
+    double res = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double Ps = 2.0 * sc * p[i] / a;
+        double dPs = 2.0 * sc * (v[i] / a + 2.0 * cc * p[i] * pv / (a * a));
+        Qs_p[i] = Ps;
+        Qv_p[i] = dPs;
+        res += Ps * dPs;
+    }
+    res -= Pt * dPt;
+    /* Project V -> V + res * P (P has <P,P>_L = -1). */
+    double Qt = dPt + res * Pt;
+    for (size_t i = 0; i < d; i++) {
+        double Qs_t = Qv_p[i] + res * Qs_p[i];
+        v[i] = (a / (2.0 * sc)) * Qs_t - 0.5 * p[i] * Qt;
+    }
+    if (Qs_p != Qs) free(Qs_p);
+    if (Qv_p != Qv) free(Qv_p);
+}
+
+void wubu_ball_flow_tangent_noise(double c, double *x, size_t d, double sigma, uint64_t seed)
+{
+    if (!x || d == 0u) return;
+    if (!(sigma > 0.0) || !isfinite(sigma)) return;
+    double stack_v[256], stack_y[256];
+    double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
+    double *y = (d <= 256u) ? stack_y : (double *)malloc(d * sizeof(double));
+    if (!v || !y) { if (v != stack_v) free(v); if (y != stack_y) free(y); return; }
+    for (size_t j = 0; j < d; j++) v[j] = sigma * ball_flow_normal(seed, j);
+    wubu_exp_map_x(c, x, v, y, d);
+    wubu_ball_project(c, y, d, WUBU_BALL_EPS);
+    memcpy(x, y, d * sizeof(double));
+    if (v != stack_v) free(v);
+    if (y != stack_y) free(y);
+}
+
+void wubu_ball_flow_heun_step(double c, const double *x, double *x_next,
+                              double t, double dt, WuBuBallFlowVelocityFn fn,
+                              void *ctx, size_t d)
+{
+    if (!x || !x_next || !fn || d == 0u) return;
+    double stack_v1[256], stack_v2[256], stack_mid[256], stack_pred[256], stack_vf[256];
+    double *v1 = (d <= 256u) ? stack_v1 : (double *)malloc(d * sizeof(double));
+    double *v2 = (d <= 256u) ? stack_v2 : (double *)malloc(d * sizeof(double));
+    double *mid = (d <= 256u) ? stack_mid : (double *)malloc(d * sizeof(double));
+    double *pred = (d <= 256u) ? stack_pred : (double *)malloc(d * sizeof(double));
+    double *vf = (d <= 256u) ? stack_vf : (double *)malloc(d * sizeof(double));
+    if (!v1 || !v2 || !mid || !pred || !vf) {
+        if (v1 != stack_v1) free(v1);
+        if (v2 != stack_v2) free(v2);
+        if (mid != stack_mid) free(mid);
+        if (pred != stack_pred) free(pred);
+        if (vf != stack_vf) free(vf);
+        memcpy(x_next, x, d * sizeof(double));
+        return;
+    }
+    fn(x, t, v1, ctx);
+    for (size_t j = 0; j < d; j++) mid[j] = dt * v1[j];
+    wubu_exp_map_x(c, x, mid, pred, d);
+    wubu_ball_project(c, pred, d, WUBU_BALL_EPS);
+    fn(pred, t + dt, v2, ctx);
+    wubu_parallel_transport(c, pred, x, v2, vf, d);
+    for (size_t j = 0; j < d; j++) {
+        mid[j] = 0.5 * dt * (v1[j] + vf[j]);
+        x_next[j] = x[j] + mid[j];
+    }
+    wubu_exp_map_x(c, x, mid, x_next, d);
+    wubu_ball_project(c, x_next, d, WUBU_BALL_EPS);
+    if (v1 != stack_v1) free(v1);
+    if (v2 != stack_v2) free(v2);
+    if (mid != stack_mid) free(mid);
+    if (pred != stack_pred) free(pred);
+    if (vf != stack_vf) free(vf);
+}
+
+typedef struct {
+    double c;
+    const double *x0;
+    const double *x1;
+    size_t d;
+} WuBuBallFlowTargetCtx;
+
+/* Finite-at-t=1 representation of the geodesic target field:
+ * parallel transport of the shooting vector log_{x0}(x1) to the geodesic
+ * point mu_t and then to x.  Along the trajectory this equals
+ * log_x(x1)/(1-t), but it stays finite as t -> 1. */
+static void wubu_ball_flow_target_field(const double *x, double t, double *v, void *ctx)
+{
+    WuBuBallFlowTargetCtx *tc = (WuBuBallFlowTargetCtx *)ctx;
+    double tt = t;
+    if (tt < 0.0) tt = 0.0;
+    if (tt > 1.0) tt = 1.0;
+    double shoot[256], mu[256], vmu[256];
+    double *shoot_p = (tc->d <= 256u) ? shoot : (double *)malloc(tc->d * sizeof(double));
+    double *mu_p = (tc->d <= 256u) ? mu : (double *)malloc(tc->d * sizeof(double));
+    double *vmu_p = (tc->d <= 256u) ? vmu : (double *)malloc(tc->d * sizeof(double));
+    if (!shoot_p || !mu_p || !vmu_p) {
+        if (shoot_p != shoot) free(shoot_p);
+        if (mu_p != mu) free(mu_p);
+        if (vmu_p != vmu) free(vmu_p);
+        for (size_t j = 0; j < tc->d; j++) v[j] = 0.0;
+        return;
+    }
+    wubu_log_map_x(tc->c, tc->x0, tc->x1, shoot_p, tc->d);
+    wubu_ball_flow_geodesic(tc->c, tc->x0, tc->x1, tt, mu_p, tc->d);
+    wubu_parallel_transport(tc->c, tc->x0, mu_p, shoot_p, vmu_p, tc->d);
+    wubu_parallel_transport(tc->c, mu_p, x, vmu_p, v, tc->d);
+    if (shoot_p != shoot) free(shoot_p);
+    if (mu_p != mu) free(mu_p);
+    if (vmu_p != vmu) free(vmu_p);
+}
+
+int wubu_ball_flow_heun_path(double c, const double *x0, const double *x1,
+                             double *path, int steps, size_t d,
+                             double *out_off_manifold)
+{
+    if (!x0 || !x1 || !path || steps <= 0 || d == 0u) return -1;
+    double max_off = 0.0;
+    memcpy(path, x0, d * sizeof(double));
+    WuBuBallFlowTargetCtx tc = { (c > 0.0) ? c : 1.0, x0, x1, d };
+    double dt = 1.0 / (double)steps;
+    for (int s = 0; s < steps; s++) {
+        const double *cur = path + (size_t)s * d;
+        double *nxt = path + (size_t)(s + 1) * d;
+        wubu_ball_flow_heun_step(c, cur, nxt, (double)s * dt, dt,
+                                 wubu_ball_flow_target_field, &tc, d);
+        double n2 = wubu_vec_norm_sq(nxt, d);
+        double over = ((c > 0.0) ? c : 1.0) * n2 - (1.0 - WUBU_BALL_EPS);
+        if (over > max_off) max_off = over;
+    }
+    if (out_off_manifold) *out_off_manifold = max_off;
+    return 0;
+}
+
+double wubu_ball_flow_loss_bwd(const float *w, const float *b, const float *wt,
+                               const float *h, size_t T, size_t D, double c,
+                               double noise, uint64_t seed,
+                               double *gw, double *gb, double *gwt,
+                               float *dh, int compute_grad,
+                               double *out_off_manifold)
+{
+    if (!w || !b || !wt || !h || T == 0u || D == 0u) return 0.0;
+    const double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+    const double inv_n = 1.0 / ((double)T * (double)D);
+    const double scale = 1.0 / sqrt((double)D);
+    double loss = 0.0;
+    double max_off = 0.0;
+    double *xr = (double *)malloc(D * sizeof(double));
+    double *x1 = (double *)malloc(D * sizeof(double));
+    double *x0 = (double *)malloc(D * sizeof(double));
+    double *mu = (double *)malloc(D * sizeof(double));
+    double *vt = (double *)malloc(D * sizeof(double));
+    double *vp = (double *)malloc(D * sizeof(double));
+    double *dm = (double *)malloc(D * sizeof(double));
+    if (!xr || !x1 || !x0 || !mu || !vt || !vp || !dm) {
+        free(xr); free(x1); free(x0); free(mu); free(vt); free(vp); free(dm);
+        return 0.0;
+    }
+    for (size_t i = 0; i < T; i++) {
+        const float *hi = h + i * D;
+        for (size_t j = 0; j < D; j++) xr[j] = (double)hi[j] * scale;
+        wubu_lorentz_project_to_ball(cc, xr, x1, D);
+        memcpy(x0, x1, D * sizeof(double));
+        uint64_t tok_seed = seed ^ (uint64_t)i * 0x9E3779B97F4A7C15ULL;
+        wubu_ball_flow_tangent_noise(cc, x0, D, noise, tok_seed);
+        double t = 0.1 + 0.8 * ball_flow_uniform(seed, i + 1u);
+        wubu_ball_flow_geodesic(cc, x0, x1, t, mu, D);
+        wubu_ball_flow_target_velocity(cc, x0, x1, t, vt, D);
+        for (size_t j = 0; j < D; j++) {
+            double acc = (double)b[j] + (double)wt[j] * t;
+            for (size_t k = 0; k < D; k++) acc += (double)w[j * D + k] * mu[k];
+            vp[j] = acc;
+        }
+        double off = cc * wubu_vec_norm_sq(mu, D) - (1.0 - WUBU_BALL_EPS);
+        if (off > max_off) max_off = off;
+        for (size_t j = 0; j < D; j++) {
+            double diff = vp[j] - vt[j];
+            loss += 0.5 * diff * diff * inv_n;
+        }
+        if (compute_grad) {
+            for (size_t j = 0; j < D; j++) dm[j] = 0.0;
+            for (size_t j = 0; j < D; j++) {
+                double diff = vp[j] - vt[j];
+                double dv = diff * inv_n;
+                if (gw) {
+                    double *grow = gw + j * D;
+                    for (size_t k = 0; k < D; k++) grow[k] += dv * mu[k];
+                }
+                if (gb) gb[j] += dv;
+                if (gwt) gwt[j] += dv * t;
+                if (dh) {
+                    /* mu varies with x1 approximately as t * x1 (shooting map
+                     * with unit Jacobian at small noise). */
+                    for (size_t k = 0; k < D; k++) dm[k] += dv * (double)w[j * D + k] * t;
+                }
+            }
+            if (dh) {
+                double *dhp = (double *)malloc(D * sizeof(double));
+                if (dhp) {
+                    for (size_t k = 0; k < D; k++) dhp[k] = 0.0;
+                    wubu_lorentz_project_to_ball_bwd(cc, xr, dm, dhp, D);
+                    for (size_t k = 0; k < D; k++)
+                        dh[i * D + k] += (float)(dhp[k] * scale);
+                    free(dhp);
+                }
+            }
+        }
+    }
+    free(xr); free(x1); free(x0); free(mu); free(vt); free(vp); free(dm);
+    if (out_off_manifold) *out_off_manifold = max_off;
+    return loss;
+}
