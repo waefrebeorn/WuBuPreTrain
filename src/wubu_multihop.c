@@ -166,6 +166,79 @@ int wubu_multihop_forward(const WuBuMultihopCfg *cfg,
     return 0;
 }
 
+/* Single-position causal step over a caller-owned window of recent positions.
+ * `window` holds the newest position last (window[(n-1)*D + d] is the current
+ * token); the graph weights reproduce the batched forward for that position. */
+int wubu_multihop_step_forward(const WuBuMultihopCfg *cfg,
+                               const float *window, size_t n, size_t D,
+                               float *out)
+{
+    if (!cfg || !window || !out || D == 0u || n == 0u ||
+        cfg->edge_window == 0u || !isfinite(cfg->tau) || cfg->tau <= 0.0 ||
+        !isfinite(cfg->geo_scale) || cfg->geo_scale < 0.0 ||
+        !isfinite(cfg->ball_limit) || cfg->ball_limit < 0.0)
+        return -1;
+    const float *x_now = window + (n - 1u) * D;
+    if (cfg->hops == 0u) {
+        memcpy(out, x_now, D * sizeof(float));
+        return 0;
+    }
+    for (size_t i = 0; i < n * D; i++)
+        if (!isfinite(window[i])) return -2;
+
+    double *p = (double *)malloc(n * sizeof(double));
+    double *score = (double *)malloc(n * sizeof(double));
+    if (!p || !score) { free(p); free(score); return -3; }
+    double mx = -INFINITY;
+    for (size_t k = 0; k < n; k++) {
+        const float *xj = window + k * D;
+        double diff2 = 0.0;
+        for (size_t d = 0; d < D; d++) {
+            double td = (double)x_now[d] - (double)xj[d];
+            diff2 += td * td;
+        }
+        size_t dist = (n - 1u) - k;
+        double hop = dist ? (double)((dist + (size_t)cfg->edge_window - 1u) /
+                                     (size_t)cfg->edge_window) : 0.0;
+        score[k] = -hop / cfg->tau - cfg->geo_scale * diff2;
+        if (score[k] > mx) mx = score[k];
+    }
+    double sum = 0.0;
+    for (size_t k = 0; k < n; k++) {
+        double e = exp(score[k] - mx);
+        p[k] = isfinite(e) ? e : 0.0;
+        sum += p[k];
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        for (size_t k = 0; k < n; k++) p[k] = 0.0;
+        p[n - 1u] = 1.0;
+        sum = 1.0;
+    }
+    for (size_t k = 0; k < n; k++) p[k] /= sum;
+
+    double *y = (double *)calloc(D, sizeof(double));
+    if (!y) { free(p); free(score); return -3; }
+    for (size_t k = 0; k < n; k++) {
+        const float *xj = window + k * D;
+        for (size_t d = 0; d < D; d++) y[d] += p[k] * (double)xj[d];
+    }
+    if (cfg->ball_limit > 0.0) {
+        double r2 = 0.0;
+        for (size_t d = 0; d < D; d++) r2 += y[d] * y[d];
+        double r = sqrt(r2);
+        if (r > cfg->ball_limit) {
+            double s = (0.999 * cfg->ball_limit) / r;
+            for (size_t d = 0; d < D; d++) y[d] *= s;
+        }
+    }
+    for (size_t d = 0; d < D; d++) {
+        if (!isfinite(y[d])) { free(y); free(p); free(score); return -2; }
+        out[d] = (float)y[d];
+    }
+    free(y); free(p); free(score);
+    return 0;
+}
+
 void wubu_multihop_backward(const WuBuMultihopCfg *cfg,
                             const WuBuMultihopCache *cache,
                             const float *d_out, size_t T,

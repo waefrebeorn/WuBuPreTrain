@@ -29,6 +29,15 @@ void scale_copy_global_blocks(float *dst, const WuBuModel *dm,
     scale_copy_block(dst, dm->off_lm_b, src, sm->off_lm_b, V);
     if (dm->off_geo_tau != SIZE_MAX && sm->off_geo_tau != SIZE_MAX)
         scale_copy_block(dst, dm->off_geo_tau, src, sm->off_geo_tau, 1u);
+    if (dm->off_lorentz_mix != SIZE_MAX && sm->off_lorentz_mix != SIZE_MAX) {
+        scale_copy_block(dst, dm->off_lorentz_mix, src, sm->off_lorentz_mix, 1u);
+        scale_copy_block(dst, dm->off_lorentz_scale, src, sm->off_lorentz_scale, 1u);
+    }
+    if (dm->off_flow_w != SIZE_MAX && sm->off_flow_w != SIZE_MAX) {
+        scale_copy_block(dst, dm->off_flow_w, src, sm->off_flow_w, D * D);
+        scale_copy_block(dst, dm->off_flow_b, src, sm->off_flow_b, D);
+        scale_copy_block(dst, dm->off_flow_wt, src, sm->off_flow_wt, D);
+    }
 
     if (dm->off_loop_res_w != SIZE_MAX && sm->off_loop_res_w != SIZE_MAX) {
         size_t n = scale_min_size((size_t)dm->cfg.n_loops, (size_t)sm->cfg.n_loops);
@@ -70,40 +79,66 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
         scale_copy_block(dst, dm->lo_w_down, src, sm->lo_w_down, D * (size_t)F0);
         return;
     }
+    /* A mixed-curvature MoE reads the FFN as E contiguous expert slices of
+     * width F/E, so growth/shrink has to preserve each expert's slice instead
+     * of treating the whole F rows as one block.  E == 1 reproduces the dense
+     * row-major mapping exactly. */
+    const uint32_t E = (dm->cfg.curv_moe_experts > 0u) ? dm->cfg.curv_moe_experts : 1u;
+    const uint32_t Fe0 = F0 / E;
+    const uint32_t Fe1 = F1 / E;
+    if (Fe0 == 0u || Fe1 == 0u) return;
     if (F1 > F0) {
-        memcpy(dg, sg, (size_t)F0 * D * sizeof(float));
-        memcpy(du, su, (size_t)F0 * D * sizeof(float));
-        for (uint32_t j = F0; j < F1; j++) {
-            const float *fg = (plan && plan->fill_gate) ? plan->fill_gate + (size_t)(j - F0) * D : NULL;
-            const float *fu = (plan && plan->fill_up) ? plan->fill_up + (size_t)(j - F0) * D : NULL;
-            if (fg) memcpy(dg + (size_t)j * D, fg, D * sizeof(float));
-            else memset(dg + (size_t)j * D, 0, D * sizeof(float));
-            if (fu) memcpy(du + (size_t)j * D, fu, D * sizeof(float));
-            else memset(du + (size_t)j * D, 0, D * sizeof(float));
-        }
-        for (size_t d = 0; d < D; d++) {
-            memcpy(dd + d * F1, sd + d * F0, (size_t)F0 * sizeof(float));
-            memset(dd + d * F1 + F0, 0, (size_t)(F1 - F0) * sizeof(float));
+        const uint32_t add = Fe1 - Fe0;
+        for (uint32_t e = 0; e < E; e++) {
+            const size_t sb = (size_t)e * Fe0;
+            const size_t db = (size_t)e * Fe1;
+            for (uint32_t i = 0; i < Fe0; i++) {
+                memcpy(dg + (db + i) * D, sg + (sb + i) * D, D * sizeof(float));
+                memcpy(du + (db + i) * D, su + (sb + i) * D, D * sizeof(float));
+            }
+            for (uint32_t i = 0; i < add; i++) {
+                const float *fg = (plan && plan->fill_gate)
+                                ? plan->fill_gate + ((size_t)e * add + i) * D : NULL;
+                const float *fu = (plan && plan->fill_up)
+                                ? plan->fill_up + ((size_t)e * add + i) * D : NULL;
+                if (fg) memcpy(dg + (db + Fe0 + i) * D, fg, D * sizeof(float));
+                else memset(dg + (db + Fe0 + i) * D, 0, D * sizeof(float));
+                if (fu) memcpy(du + (db + Fe0 + i) * D, fu, D * sizeof(float));
+                else memset(du + (db + Fe0 + i) * D, 0, D * sizeof(float));
+            }
+            for (size_t d = 0; d < D; d++) {
+                float *rowd = dd + ((size_t)e * D + d) * Fe1;
+                const float *rows = sd + ((size_t)e * D + d) * Fe0;
+                memcpy(rowd, rows, (size_t)Fe0 * sizeof(float));
+                memset(rowd + Fe0, 0, (size_t)add * sizeof(float));
+            }
         }
         return;
     }
     /* Fold (F1 < F0): keep basis rows, redistribute removed output columns. */
-    for (uint32_t k = 0; k < F1; k++) {
-        uint32_t s = (plan && plan->keep) ? plan->keep[k] : k;
-        memcpy(dg + (size_t)k * D, sg + (size_t)s * D, D * sizeof(float));
-        memcpy(du + (size_t)k * D, su + (size_t)s * D, D * sizeof(float));
-    }
-    for (size_t d = 0; d < D; d++) {
-        for (uint32_t k = 0; k < F1; k++) {
-            uint32_t s = (plan && plan->keep) ? plan->keep[k] : k;
-            double v = (double)sd[d * F0 + s];
-            if (plan && plan->coef) {
-                for (uint32_t r = 0; r < plan->n_removed; r++) {
-                    double c = plan->coef[(size_t)r * F1 + k];
-                    if (c != 0.0) v += c * (double)sd[d * F0 + plan->rem[r]];
+    for (uint32_t e = 0; e < E; e++) {
+        const size_t sb = (size_t)e * Fe0;
+        const size_t db = (size_t)e * Fe1;
+        for (uint32_t k = 0; k < Fe1; k++) {
+            uint32_t s = (plan && plan->keep) ? plan->keep[db + k] : (uint32_t)(db + k);
+            if (s < sb || s >= sb + Fe0) s = (uint32_t)(sb + (k % Fe0));
+            memcpy(dg + (db + k) * D, sg + (size_t)s * D, D * sizeof(float));
+            memcpy(du + (db + k) * D, su + (size_t)s * D, D * sizeof(float));
+        }
+        for (size_t d = 0; d < D; d++) {
+            for (uint32_t k = 0; k < Fe1; k++) {
+                uint32_t s = (plan && plan->keep) ? plan->keep[db + k] : (uint32_t)(db + k);
+                if (s < sb || s >= sb + Fe0) s = (uint32_t)(sb + (k % Fe0));
+                double v = (double)sd[((size_t)e * D + d) * Fe0 + (s - sb)];
+                if (plan && plan->coef) {
+                    for (uint32_t r = 0; r < plan->n_removed; r++) {
+                        double c = plan->coef[(size_t)r * F1 + (db + k)];
+                        if (c != 0.0 && plan->rem[r] >= sb && plan->rem[r] < sb + Fe0)
+                            v += c * (double)sd[((size_t)e * D + d) * Fe0 + (plan->rem[r] - sb)];
+                    }
                 }
+                dd[((size_t)e * D + d) * Fe1 + k] = (float)v;
             }
-            dd[d * F1 + k] = (float)v;
         }
     }
 }
@@ -123,6 +158,21 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
     /* Prefix through ln2 (offsets depend only on D, so shapes match). */
     scale_copy_block(dl, 0, sl, 0, sm->lo_w_gate);
     scale_copy_ffn(dl, dm, sl, sm, plan);
+
+    /* Every block after the FFN depends only on D/H (never on F) and keeps
+     * its relative order in both layouts, so the whole tail can be moved in
+     * one copy.  This keeps all-on design blocks (SSM, curvature router/MoE,
+     * SO(d) nest rotation) function-preserving across FFN growth/shrink. */
+    {
+        const size_t sm_tail_off = sm->lo_w_down + (size_t)sm->cfg.d_ff * D;
+        const size_t dm_tail_off = dm->lo_w_down + (size_t)dm->cfg.d_ff * D;
+        if (sm->layer_stride >= sm_tail_off && dm->layer_stride >= dm_tail_off) {
+            const size_t sm_tail = sm->layer_stride - sm_tail_off;
+            const size_t dm_tail = dm->layer_stride - dm_tail_off;
+            if (sm_tail > 0u && sm_tail == dm_tail)
+                memcpy(dl + dm_tail_off, sl + sm_tail_off, dm_tail * sizeof(float));
+        }
+    }
 
     #define COPY_LAYER_FIELD(field, count) do { \
         if (dm->field != SIZE_MAX && sm->field != SIZE_MAX) \

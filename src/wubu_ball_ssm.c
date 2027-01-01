@@ -1909,6 +1909,67 @@ int wubu_ball_ssm_nested_forward(const WuBuBallSsmCfg *cfg,
     return status;
 }
 
+int wubu_ball_ssm_nested_step(const WuBuBallSsmCfg *cfg,
+                              const WuBuBallSsmParams *params,
+                              const WuBuBallSsmNested *nested,
+                              double *tangent, const double *x, double *out)
+{
+    if (!cfg || !params || !nested || !tangent || !x || !out ||
+        wubu_ball_ssm_cfg_validate(cfg) != 0 ||
+        !ssm_nested_valid(cfg, nested)) return SSM_ERR_INVALID;
+    if (!ssm_params_finite(params, cfg->dim) || !ssm_finite_array(x, cfg->dim))
+        return SSM_ERR_INVALID;
+    size_t dim = (size_t)cfg->dim;
+    double weights[WUBU_BALL_SSM_MAX_NESTED];
+    ssm_softmax_weights(nested->gate_logits, nested->balls, weights);
+    double *a = (double *)calloc(dim, sizeof(double));
+    double *u = (double *)calloc(dim, sizeof(double));
+    double *contraction = (double *)calloc(dim, sizeof(double));
+    double *decay = (double *)calloc(dim, sizeof(double));
+    double *gate = (double *)calloc(dim, sizeof(double));
+    double *ball = (double *)calloc(dim, sizeof(double));
+    if (!a || !u || !contraction || !decay || !gate || !ball) {
+        free(a); free(u); free(contraction); free(decay);
+        free(gate); free(ball);
+        return SSM_ERR_OVERFLOW;
+    }
+    int status = wubu_ball_ssm_affine_coefficients(cfg, params, x, a, u,
+                                                   contraction, decay, gate);
+    double norm = 0.0;
+    if (status == 0) {
+        double norm2 = 0.0;
+        for (size_t index = 0; index < dim; index++) {
+            double next = a[index] * tangent[index] + u[index];
+            if (!isfinite(next)) { status = SSM_ERR_NONFINITE; break; }
+            tangent[index] = next;
+            norm2 += next * next;
+        }
+        if (status == 0) {
+            norm = sqrt(norm2);
+            if (norm > cfg->state_clip && norm > cfg->eps) {
+                double alpha = cfg->state_clip / norm;
+                for (size_t index = 0; index < dim; index++) tangent[index] *= alpha;
+                norm = cfg->state_clip;
+            }
+        }
+    }
+    if (status == 0) {
+        for (size_t index = 0; index < dim; index++) out[index] = 0.0;
+        for (uint32_t k = 0; k < nested->balls && status == 0; k++) {
+            status = ssm_exp0_scaled_at_curv(cfg, tangent, norm,
+                                             cfg->tangent_scale,
+                                             nested->curvature[k], ball);
+            if (status != 0) break;
+            for (size_t index = 0; index < dim; index++)
+                out[index] += weights[k] * cfg->output_gain * ball[index];
+        }
+        if (status == 0 && !ssm_finite_array(out, cfg->dim)) status = SSM_ERR_NONFINITE;
+    }
+    free(a); free(u); free(contraction); free(decay);
+    free(gate); free(ball);
+    return status;
+}
+
 int wubu_ball_ssm_nested_backward_full(const WuBuBallSsmCfg *cfg,
                                        const WuBuBallSsmParams *params,
                                        const WuBuBallSsmNested *nested,

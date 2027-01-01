@@ -699,6 +699,9 @@ typedef struct {
     float         *loxo_ring;        /* [n_state_slots * loxo_cap * D] raw keys (loxorel only) */
     uint32_t      *loxo_count;       /* [n_state_slots] filled slots (loxorel only) */
     uint32_t       loxo_cap;         /* ring capacity per slot (ctx_len) */
+    double        *ssm_state;        /* [n_state_slots * D] Ball-SSM recurrent tangent state */
+    float         *hop_hist;         /* [hop_reach * D] recent embeddings for multi-hop graph attention */
+    uint32_t       hop_hist_len;     /* filled embeddings in hop_hist (0..hop_reach) */
     WuBuBallLinsep *shell_router;    /* optional fitted shell scorer (NULL when off) */
 } WuBuState;
 
