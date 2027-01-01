@@ -937,29 +937,55 @@ static int nest_cmp_fused(const void *a, const void *b)
 }
 
 /* Dasgupta/UPGMA tree order: leaves absorbed earliest by the merge tree come
- * first, with a fully deterministic fallback (CKA, donor, donor layer). */
-static int nest_rank_before(const WuBuShellMergeTree *tree,
-                            const NestCandidate *ca, const NestCandidate *cb)
+ * first, with a fully deterministic fallback (CKA, donor, donor layer).
+ * Fused groups keep the legacy strongest-match-first (descending CKA)
+ * tie-break; novel shells sort ascending CKA (most novel first). */
+static int nest_item_before(const WuBuShellMergeTree *tree,
+                            const WuBuNestOrderItem *a,
+                            const WuBuNestOrderItem *b, int fused)
 {
-    int ra = wubu_shell_merge_leaf_rank(tree, (uint32_t)ca->leaf_index);
-    int rb = wubu_shell_merge_leaf_rank(tree, (uint32_t)cb->leaf_index);
+    int ra = wubu_shell_merge_leaf_rank(tree, (uint32_t)a->leaf_index);
+    int rb = wubu_shell_merge_leaf_rank(tree, (uint32_t)b->leaf_index);
     if (ra != rb) return (ra < rb) ? 1 : 0;
-    if (ca->cka != cb->cka) return (ca->cka < cb->cka) ? 1 : 0;
-    if (ca->donor != cb->donor) return (ca->donor < cb->donor) ? 1 : 0;
-    return (ca->donor_layer < cb->donor_layer) ? 1 : 0;
+    if (a->cka != b->cka)
+        return fused ? (a->cka > b->cka) : (a->cka < b->cka);
+    if (a->donor != b->donor) return (a->donor < b->donor) ? 1 : 0;
+    return (a->donor_layer < b->donor_layer) ? 1 : 0;
+}
+
+void wubu_nest_order_items(WuBuNestOrderItem *items, size_t n,
+                           const WuBuShellMergeTree *tree, int fused)
+{
+    if (!items || !tree) return;
+    for (size_t i = 1u; i < n; i++) {
+        WuBuNestOrderItem key = items[i];
+        size_t j = i;
+        while (j > 0u && nest_item_before(tree, &key, &items[j - 1u], fused)) {
+            items[j] = items[j - 1u];
+            j--;
+        }
+        items[j] = key;
+    }
 }
 
 static void nest_sort_by_rank(NestCandidate *list, size_t n,
-                              const WuBuShellMergeTree *tree)
+                              const WuBuShellMergeTree *tree, int fused)
 {
-    for (size_t i = 1u; i < n; i++) {
-        NestCandidate key = list[i];
-        size_t j = i;
-        while (j > 0u && nest_rank_before(tree, &key, &list[j - 1u])) {
-            list[j] = list[j - 1u];
-            j--;
-        }
-        list[j] = key;
+    if (!list || !tree || n == 0u) return;
+    if (n > WUBU_NEST_MAX_DONORS * WUBU_MODEL_MAX_LAYERS) return;
+    WuBuNestOrderItem items[WUBU_NEST_MAX_DONORS * WUBU_MODEL_MAX_LAYERS];
+    for (size_t i = 0u; i < n; i++) {
+        items[i].donor = list[i].donor;
+        items[i].donor_layer = list[i].donor_layer;
+        items[i].cka = list[i].cka;
+        items[i].leaf_index = list[i].leaf_index;
+    }
+    wubu_nest_order_items(items, n, tree, fused);
+    for (size_t i = 0u; i < n; i++) {
+        list[i].donor = items[i].donor;
+        list[i].donor_layer = items[i].donor_layer;
+        list[i].cka = items[i].cka;
+        list[i].leaf_index = items[i].leaf_index;
     }
 }
 
@@ -1260,8 +1286,8 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
         }
     }
     if (have_tree) {
-        nest_sort_by_rank(novel_list, n_nov_list, &merge_tree);
-        nest_sort_by_rank(fused_groups, n_fused_groups, &merge_tree);
+        nest_sort_by_rank(novel_list, n_nov_list, &merge_tree, 0);
+        nest_sort_by_rank(fused_groups, n_fused_groups, &merge_tree, 1);
     }
     report->merge_order_hash = nest_order_hash(novel_list, n_nov_list,
                                                fused_groups, n_fused_groups);

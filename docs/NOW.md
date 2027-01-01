@@ -145,6 +145,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Gap round 3: ledger, research, apply to training and data
 
 ## Recent results
+- swarm_l386_math_dasgupta_shell_merge_fix: GOAL G2 | OUTCOME neutral | METRIC shell_merge_reviewer_defects 7 -> 0 (n=64 shift UB, invariant/permutation checks, off-ball clamp test, wired reorder test, fused tie-break, case-insensitive parse, tree-weighted root; no training A/B claimed) (worker-reported)
 - swarm_l354_audit_P_1798792838: GOAL G5 | OUTCOME win | METRIC gate_P_omni_logits_parity_max_abs 0.494 -> 1.07e-04 (worker-reported)
 - swarm_l362_math_geodesic_checkpoint_midpoint: GOAL G2 | OUTCOME neutral | METRIC geodesic_midpoint_merge_gate 0 -> 72/72 checks pass; dedup/Einstein blend wired default-ON, RTX 5050 A/B unmeasured (queued under docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l369_math_ball_tree_memory_index: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_wired 0 -> 1 (55/55 gate checks; held-out factual recall A/B queued in docs/NOW.md needs-gpu) (worker-reported)
