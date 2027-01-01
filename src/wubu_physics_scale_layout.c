@@ -2,7 +2,25 @@
  * wubu_physics_scale_layout.c -- Layout-aware whole-model tensor transfer.
  */
 #include "wubu_physics_scale_internal.h"
+#include "wubu_ball_ssm.h"
+#include "wubu_curv_router.h"
+#include "wubu_nest_rot.h"
 #include <string.h>
+
+static uint32_t scale_mla_rope_dim(const WuBuConfig *cfg)
+{
+    if (!cfg || cfg->mla_rank == 0u) return 0u;
+    uint32_t dh = (cfg->n_heads > 0u) ? (cfg->d_model / cfg->n_heads) : cfg->d_model;
+    if (dh == 0u) dh = 1u;
+    uint32_t rr = cfg->mla_rope_dim;
+    if (rr == 0u) {
+        rr = (cfg->mla_rank / 2u) & ~1u;
+        if (rr < 2u) rr = 2u;
+    }
+    if (rr > dh) rr = dh;
+    if ((rr & 1u) != 0u) rr &= ~1u;
+    return rr;
+}
 
 /* =====================================================================
  * Layout-aware whole-model tensor transfer
@@ -47,6 +65,15 @@ void scale_copy_global_blocks(float *dst, const WuBuModel *dm,
         size_t nb = scale_min_size((size_t)dm->cfg.ngram_buckets, (size_t)sm->cfg.ngram_buckets);
         scale_copy_block(dst, dm->off_ngram_emb, src, sm->off_ngram_emb, 3u * nb * D);
     }
+    if (dm->off_lorentz_mix != SIZE_MAX && sm->off_lorentz_mix != SIZE_MAX) {
+        scale_copy_block(dst, dm->off_lorentz_mix, src, sm->off_lorentz_mix, 1u);
+        scale_copy_block(dst, dm->off_lorentz_scale, src, sm->off_lorentz_scale, 1u);
+    }
+    if (dm->off_flow_w != SIZE_MAX && sm->off_flow_w != SIZE_MAX) {
+        scale_copy_block(dst, dm->off_flow_w, src, sm->off_flow_w, D * D);
+        scale_copy_block(dst, dm->off_flow_b, src, sm->off_flow_b, D);
+        scale_copy_block(dst, dm->off_flow_wt, src, sm->off_flow_wt, D);
+    }
 }
 
 static void scale_copy_ffn(float *dst, const WuBuModel *dm,
@@ -71,6 +98,31 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
         return;
     }
     if (F1 > F0) {
+        /* curv-MoE splits the FFN into E equal expert slices (hidden = F/E).
+         * Growing F moves every expert's slice boundary, so copy each expert's
+         * rows into the same relative slice and leave the new rows zero. */
+        const size_t E = (size_t)dm->cfg.curv_moe_experts;
+        if (E >= 2u && E == (size_t)sm->cfg.curv_moe_experts &&
+            (F0 % E) == 0u && (F1 % E) == 0u) {
+            const size_t h0 = (size_t)F0 / E;
+            const size_t h1 = (size_t)F1 / E;
+            for (size_t e = 0; e < E; e++) {
+                memcpy(dg + e * h1 * D, sg + e * h0 * D, h0 * D * sizeof(float));
+                memcpy(du + e * h1 * D, su + e * h0 * D, h0 * D * sizeof(float));
+                if (h1 > h0) {
+                    memset(dg + (e * h1 + h0) * D, 0, (h1 - h0) * D * sizeof(float));
+                    memset(du + (e * h1 + h0) * D, 0, (h1 - h0) * D * sizeof(float));
+                }
+            }
+            for (size_t d = 0; d < D; d++) {
+                for (size_t e = 0; e < E; e++) {
+                    memcpy(dd + d * F1 + e * h1, sd + d * F0 + e * h0, h0 * sizeof(float));
+                    if (h1 > h0)
+                        memset(dd + d * F1 + e * h1 + h0, 0, (h1 - h0) * sizeof(float));
+                }
+            }
+            return;
+        }
         memcpy(dg, sg, (size_t)F0 * D * sizeof(float));
         memcpy(du, su, (size_t)F0 * D * sizeof(float));
         for (uint32_t j = F0; j < F1; j++) {
@@ -167,6 +219,49 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
     }
     if (dm->lo_shell_gate_w != SIZE_MAX && sm->lo_shell_gate_w != SIZE_MAX)
         scale_copy_block(dl, dm->lo_shell_gate_w, sl, sm->lo_shell_gate_w, H);
+
+    /* All-on per-layer blocks (geometry/token routing, MoE, SSM, nest rotation). */
+    if (dm->lo_curv_router != SIZE_MAX && sm->lo_curv_router != SIZE_MAX)
+        scale_copy_block(dl, dm->lo_curv_router, sl, sm->lo_curv_router,
+                         wubu_curv_router_pad_rows(D) * D);
+    if (dm->lo_moe_proto != SIZE_MAX && sm->lo_moe_proto != SIZE_MAX) {
+        size_t e_min = scale_min_size((size_t)dm->cfg.curv_moe_experts,
+                                      (size_t)sm->cfg.curv_moe_experts);
+        if (e_min > 0u) {
+            scale_copy_block(dl, dm->lo_moe_proto, sl, sm->lo_moe_proto, e_min * D);
+            scale_copy_block(dl, dm->lo_moe_curv, sl, sm->lo_moe_curv, e_min);
+        }
+    }
+    if (dm->lo_ssm_contraction_w != SIZE_MAX && sm->lo_ssm_contraction_w != SIZE_MAX) {
+        COPY_LAYER_FIELD(lo_ssm_contraction_w, D);
+        COPY_LAYER_FIELD(lo_ssm_contraction_b, D);
+        COPY_LAYER_FIELD(lo_ssm_decay_w, D);
+        COPY_LAYER_FIELD(lo_ssm_decay_b, D);
+        COPY_LAYER_FIELD(lo_ssm_gate_w, D);
+        COPY_LAYER_FIELD(lo_ssm_gate_b, D);
+        COPY_LAYER_FIELD(lo_ssm_in_w, D);
+        COPY_LAYER_FIELD(lo_ssm_in_b, D);
+        if (dm->lo_ssm_nested_curv != SIZE_MAX && sm->lo_ssm_nested_curv != SIZE_MAX) {
+            size_t nb_d = (size_t)dm->cfg.nested_balls;
+            size_t nb_s = (size_t)sm->cfg.nested_balls;
+            if (nb_d > WUBU_BALL_SSM_MAX_NESTED) nb_d = WUBU_BALL_SSM_MAX_NESTED;
+            if (nb_s > WUBU_BALL_SSM_MAX_NESTED) nb_s = WUBU_BALL_SSM_MAX_NESTED;
+            size_t n = scale_min_size(nb_d, nb_s);
+            scale_copy_block(dl, dm->lo_ssm_nested_curv, sl, sm->lo_ssm_nested_curv, n);
+            scale_copy_block(dl, dm->lo_ssm_nested_gate, sl, sm->lo_ssm_nested_gate, n);
+        }
+    }
+    if (dm->lo_nest_rot != SIZE_MAX && sm->lo_nest_rot != SIZE_MAX)
+        scale_copy_block(dl, dm->lo_nest_rot, sl, sm->lo_nest_rot,
+                         wubu_nest_rot_param_count((int)D));
+    if (dm->lo_mla_w_dkv != SIZE_MAX && sm->lo_mla_w_dkv != SIZE_MAX) {
+        const size_t R = (size_t)dm->cfg.mla_rank;
+        const size_t RR = (size_t)scale_mla_rope_dim(&dm->cfg);
+        COPY_LAYER_FIELD(lo_mla_w_dkv, R * D);
+        COPY_LAYER_FIELD(lo_mla_w_uk, D * R);
+        COPY_LAYER_FIELD(lo_mla_w_uv, D * R);
+        COPY_LAYER_FIELD(lo_mla_w_kr, RR * D);
+    }
 
     #undef COPY_LAYER_FIELD
 }
