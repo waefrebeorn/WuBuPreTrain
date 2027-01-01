@@ -195,9 +195,143 @@ static ParityReport run_parity_shapes(void)
             }
             free(dy); free(dx_sc); free(dx_fu); free(dw_sc); free(dw_fu);
         }
+
+        /* Hyper-RMSNorm forward/backward parity (fastpath live path) */
+        {
+            float *dy = (float *)malloc(n * sizeof(float));
+            float *dx_sc = (float *)calloc(n, sizeof(float));
+            float *dx_fu = (float *)calloc(n, sizeof(float));
+            double *dw_sc = (double *)calloc(cols, sizeof(double));
+            double *dw_fu = (double *)calloc(cols, sizeof(double));
+            double dc_sc = 0.0, dc_fu = 0.0;
+            if (!dy || !dx_sc || !dx_fu || !dw_sc || !dw_fu) {
+                rep.failures++;
+            } else if (wubu_fastpath_hyp_rmsnorm_fwd_f32(&sc, x, w, o_sc, rr_sc,
+                                                         rows, cols, 0.4, 0.5) != 0 ||
+                       wubu_fastpath_hyp_rmsnorm_fwd_f32(&fu, x, w, o_fu, rr_fu,
+                                                         rows, cols, 0.4, 0.5) != 0) {
+                rep.failures++;
+            } else {
+                double e = max_rel_err(o_sc, o_fu, n, &rep.nonfinite);
+                double er = max_rel_err(rr_sc, rr_fu, rows, &rep.nonfinite);
+                if (er > e) e = er;
+                for (size_t i = 0u; i < n; i++) dy[i] = rng_range(&rng, -1.0f, 1.0f);
+                if (wubu_fastpath_hyp_rmsnorm_bwd_f32(&sc, x, w, rr_sc, dy, dx_sc,
+                                                      dw_sc, rows, cols, 0.4, 0.5,
+                                                      &dc_sc) != 0 ||
+                    wubu_fastpath_hyp_rmsnorm_bwd_f32(&fu, x, w, rr_fu, dy, dx_fu,
+                                                      dw_fu, rows, cols, 0.4, 0.5,
+                                                      &dc_fu) != 0) {
+                    rep.failures++;
+                } else {
+                    double eb = max_rel_err(dx_sc, dx_fu, n, &rep.nonfinite);
+                    if (eb > e) e = eb;
+                    for (size_t c = 0u; c < cols; c++) {
+                        double aa = fabs(dw_sc[c]);
+                        double bb = fabs(dw_fu[c]);
+                        double denom = aa > bb ? aa : bb;
+                        if (denom < 1e-12) denom = 1e-12;
+                        double rel = fabs(dw_sc[c] - dw_fu[c]) / denom;
+                        if (rel > e) e = rel;
+                        if (!isfinite(dw_sc[c]) || !isfinite(dw_fu[c])) rep.nonfinite++;
+                    }
+                    double aa = fabs(dc_sc);
+                    double bb = fabs(dc_fu);
+                    double denom = aa > bb ? aa : bb;
+                    if (denom < 1e-12) denom = 1e-12;
+                    double dcr = fabs(dc_sc - dc_fu) / denom;
+                    if (dcr > e) e = dcr;
+                }
+                if (e > rep.max_rel) rep.max_rel = e;
+                if (e > 1e-6) rep.failures++;
+            }
+            free(dy); free(dx_sc); free(dx_fu); free(dw_sc); free(dw_fu);
+        }
         rep.shapes++;
         free(res); free(x); free(w); free(o_sc); free(o_fu); free(rr_sc); free(rr_fu);
     }
+    return rep;
+}
+
+/* Scalar-vs-fused parity for the double / EuclidParam fastpath helpers that
+ * are dispatched off the active ISA selector. */
+static ParityReport run_double_parity(void)
+{
+    ParityReport rep;
+    memset(&rep, 0, sizeof(rep));
+    const size_t n = 37u;
+    Rng rng = {0x6a09e667f3bcc909ULL};
+    double a[37], b[37], o_sc[37], o_fu[37];
+    float fa[37], fb[37], fo_sc[37], fo_fu[37];
+    for (size_t i = 0u; i < n; i++) {
+        a[i] = (double)rng_range(&rng, -1.5f, 1.5f);
+        b[i] = (double)rng_range(&rng, -1.5f, 1.5f);
+        fa[i] = (float)a[i];
+        fb[i] = (float)b[i];
+    }
+    double vals_sc[5], vals_fu[5];
+    size_t nv = 0u;
+
+    wubu_fastpath_set_forced_isa(WUBU_FASTPATH_SCALAR);
+    vals_sc[nv++] = wubu_fastpath_l2norm_f32(fa, n);
+    vals_sc[nv++] = wubu_fastpath_dot_f64(a, b, n);
+    vals_sc[nv++] = wubu_fastpath_dot_f32_f64(fa, b, n);
+    vals_sc[nv++] = wubu_fastpath_norm2_f64(a, n);
+    wubu_fastpath_scale_f64(o_sc, a, 1.25, n);
+    wubu_fastpath_axpby_f64(o_sc, a, b, 1.25, -0.5, n);
+    for (size_t i = 0u; i < n; i++) o_sc[i] = o_sc[i] * 0.5 + 1.0;
+    double silu_sc[37], silu_fu[37];
+    wubu_fastpath_silu_mul_f64(silu_sc, a, b, n);
+    wubu_fastpath_softmax_f64(a, o_sc, n, NULL);
+    wubu_fastpath_scale_f32(fo_sc, fa, 0.75, n);
+    wubu_fastpath_axpby_f32(fo_sc, fa, fb, 0.75, -0.25, n);
+
+    wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
+    vals_fu[0] = wubu_fastpath_l2norm_f32(fa, n);
+    vals_fu[1] = wubu_fastpath_dot_f64(a, b, n);
+    vals_fu[2] = wubu_fastpath_dot_f32_f64(fa, b, n);
+    vals_fu[3] = wubu_fastpath_norm2_f64(a, n);
+    wubu_fastpath_scale_f64(o_fu, a, 1.25, n);
+    wubu_fastpath_axpby_f64(o_fu, a, b, 1.25, -0.5, n);
+    for (size_t i = 0u; i < n; i++) o_fu[i] = o_fu[i] * 0.5 + 1.0;
+    wubu_fastpath_silu_mul_f64(silu_fu, a, b, n);
+    wubu_fastpath_softmax_f64(a, o_fu, n, NULL);
+    wubu_fastpath_scale_f32(fo_fu, fa, 0.75, n);
+    wubu_fastpath_axpby_f32(fo_fu, fa, fb, 0.75, -0.25, n);
+    wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
+
+    for (size_t i = 0u; i < nv; i++) {
+        double aa = fabs(vals_sc[i]);
+        double bb = fabs(vals_fu[i]);
+        double denom = aa > bb ? aa : bb;
+        if (denom < 1e-12) denom = 1e-12;
+        double e = fabs(vals_sc[i] - vals_fu[i]) / denom;
+        if (!isfinite(vals_sc[i]) || !isfinite(vals_fu[i])) rep.nonfinite++;
+        if (e > rep.max_rel) rep.max_rel = e;
+    }
+    double e1 = 0.0, e3 = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double aa = fabs(o_sc[i]);
+        double bb = fabs(o_fu[i]);
+        double denom = aa > bb ? aa : bb;
+        if (denom < 1e-12) denom = 1e-12;
+        double e = fabs(o_sc[i] - o_fu[i]) / denom;
+        if (e > e1) e1 = e;
+        if (!isfinite(o_sc[i]) || !isfinite(o_fu[i])) rep.nonfinite++;
+        aa = fabs(silu_sc[i]);
+        bb = fabs(silu_fu[i]);
+        denom = aa > bb ? aa : bb;
+        if (denom < 1e-12) denom = 1e-12;
+        e = fabs(silu_sc[i] - silu_fu[i]) / denom;
+        if (e > e3) e3 = e;
+        if (!isfinite(silu_sc[i]) || !isfinite(silu_fu[i])) rep.nonfinite++;
+    }
+    double e2 = max_rel_err(fo_sc, fo_fu, n, &rep.nonfinite);
+    if (e1 > rep.max_rel) rep.max_rel = e1;
+    if (e2 > rep.max_rel) rep.max_rel = e2;
+    if (e3 > rep.max_rel) rep.max_rel = e3;
+    if (rep.max_rel > 1e-6 || rep.nonfinite != 0) rep.failures++;
+    rep.shapes = 1u;
     return rep;
 }
 
@@ -371,6 +505,11 @@ static int unit_tests(void)
     printf("planted invalid configuration rejection: PASS\n");
 
     ParityReport rep = run_parity_shapes();
+    ParityReport drep = run_double_parity();
+    rep.shapes += drep.shapes;
+    rep.failures += drep.failures;
+    rep.nonfinite += drep.nonfinite;
+    if (drep.max_rel > rep.max_rel) rep.max_rel = drep.max_rel;
     CHECK(rep.failures == 0 && rep.nonfinite == 0,
           "scalar-vs-fused parity failed (max_rel=%.3e shapes=%zu nonfinite=%d failures=%d)",
           rep.max_rel, rep.shapes, rep.nonfinite, rep.failures);
@@ -443,13 +582,13 @@ static WuBuConfig bench_model_cfg(void)
     return cfg;
 }
 
-static double bench_model_toks(WuBuModel *m, size_t iters)
+static double bench_model_toks(WuBuModel *m, size_t iters, int trials)
 {
     const size_t seq = 16u;
     uint8_t toks[16];
     for (size_t i = 0u; i < seq; i++) toks[i] = (uint8_t)((i * 7u + 11u) % 251u);
     double best = 0.0;
-    for (int trial = 0; trial < 3; trial++) {
+    for (int trial = 0; trial < trials; trial++) {
         for (int w = 0; w < 4; w++)
             (void)wubu_seq_forward_backward(m, toks, seq - 1u, NULL, NULL);
         double t0 = now_cpu_s();
@@ -610,6 +749,11 @@ static int gate_bench_mode(int argc, char **argv)
     (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
 
     ParityReport rep = run_parity_shapes();
+    ParityReport drep = run_double_parity();
+    rep.shapes += drep.shapes;
+    rep.failures += drep.failures;
+    rep.nonfinite += drep.nonfinite;
+    if (drep.max_rel > rep.max_rel) rep.max_rel = drep.max_rel;
 
     double rms_sc_us = 0.0, rms_fu_us = 0.0, rms_par = 1.0;
     double rms_speedup = bench_rmsnorm_op(&rms_sc_us, &rms_fu_us, &rms_par);
@@ -628,10 +772,16 @@ static int gate_bench_mode(int argc, char **argv)
     int init_ok = (wubu_init(&m, &cfg, 42u) == 0) ? 1 : 0;
     double toks_fused = 0.0, toks_scalar = 0.0;
     if (init_ok) {
-        (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
-        toks_fused = bench_model_toks(&m, model_iters);
-        (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_SCALAR);
-        toks_scalar = bench_model_toks(&m, model_iters);
+        /* Interleave fused/scalar pairs so host-load drift hits both sides
+         * equally (best of three pairs, same process CPU-time clock). */
+        for (int pair = 0; pair < 3; pair++) {
+            (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
+            double f = bench_model_toks(&m, model_iters, 1);
+            (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_SCALAR);
+            double s = bench_model_toks(&m, model_iters, 1);
+            if (f > toks_fused) toks_fused = f;
+            if (s > toks_scalar) toks_scalar = s;
+        }
         (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
     }
     double model_speedup = (toks_scalar > 0.0) ? (toks_fused / toks_scalar) : 0.0;
@@ -736,7 +886,7 @@ static int model_bench_mode(int argc, char **argv)
     WuBuModel m;
     memset(&m, 0, sizeof(m));
     if (wubu_init(&m, &cfg, 42u) != 0) return 2;
-    double tps = bench_model_toks(&m, iters);
+    double tps = bench_model_toks(&m, iters, 3);
     wubu_free(&m);
     (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
     int finite = (isfinite(tps) && tps > 0.0) ? 1 : 0;

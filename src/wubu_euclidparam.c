@@ -1,4 +1,5 @@
 #include "wubu_euclidparam.h"
+#include "wubu_fastpath.h"
 
 #include <math.h>
 #include <string.h>
@@ -32,18 +33,7 @@ static double ep_norm(const double *x, size_t d)
 
 static double ep_norm_f32(const float *x, size_t d)
 {
-    double mx = 0.0;
-    for (size_t i = 0; i < d; i++) {
-        double a = fabs((double)x[i]);
-        if (a > mx) mx = a;
-    }
-    if (!(mx > 0.0) || !isfinite(mx)) return mx;
-    double ss = 0.0;
-    for (size_t i = 0; i < d; i++) {
-        double v = (double)x[i] / mx;
-        ss += v * v;
-    }
-    return mx * sqrt(ss);
+    return wubu_fastpath_l2norm_f32(x, d);
 }
 
 /* Radial scale of the forward map: g(r) = R * tanh(sqrt(c) r / 2), applied as
@@ -190,7 +180,7 @@ void wubu_ep_row_fwd(const WuBuEuclidParam *ep, const float *z, float *p, size_t
     double c = ep_curv(ep);
     double r = ep_norm_f32(z, d);
     double s = ep_to_ball_scale(c, r);
-    for (size_t i = 0; i < d; i++) p[i] = (float)(s * (double)z[i]);
+    wubu_fastpath_scale_f32(p, z, s, d);
 }
 
 void wubu_ep_row_vjp_f64(const WuBuEuclidParam *ep, const float *z, const double *dp,
@@ -217,6 +207,5 @@ void wubu_ep_row_bwd(const WuBuEuclidParam *ep, const float *z, const float *dp,
     double dot = 0.0;
     for (size_t i = 0; i < d; i++) dot += (double)z[i] * (double)dp[i];
     double coef = (r > 1e-12) ? (b * dot / (r * r)) : 0.0;
-    for (size_t i = 0; i < d; i++)
-        dz[i] = (float)(a * (double)dp[i] + coef * (double)z[i]);
+    wubu_fastpath_axpby_f32(dz, dp, z, a, coef, d);
 }

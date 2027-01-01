@@ -93,6 +93,45 @@ int wubu_fastpath_rmsnorm_bwd_f32(const WuBuFastPathCfg *cfg,
                                   float *dx, double *dw,
                                   size_t rows, size_t cols);
 
+/* Hyperbolic (conformal-gated) RMSNorm forward/backward. Same math as the
+ * scalar hyper-RMSNorm used when fastpath is off; dispatched by ISA here. */
+int wubu_fastpath_hyp_rmsnorm_fwd_f32(const WuBuFastPathCfg *cfg,
+                                      const float *x, const float *weight,
+                                      float *out, float *rrms_out,
+                                      size_t rows, size_t cols,
+                                      double c, double qmax);
+int wubu_fastpath_hyp_rmsnorm_bwd_f32(const WuBuFastPathCfg *cfg,
+                                      const float *x, const float *weight,
+                                      const float *rrms, const float *dy,
+                                      float *dx, double *dw,
+                                      size_t rows, size_t cols,
+                                      double c, double qmax,
+                                      double *dc_acc);
+
+/* Scaled L2 norm of a float vector (max-scaled for overflow safety).
+ * Used by the EuclidParam ball map hot path. */
+double wubu_fastpath_l2norm_f32(const float *x, size_t n);
+/* out[i] = (float)(scale * (double)x[i]). */
+void wubu_fastpath_scale_f32(float *out, const float *x, double scale, size_t n);
+/* dst[i] = (float)(alpha * (double)a[i] + beta * (double)b[i]). */
+void wubu_fastpath_axpby_f32(float *dst, const float *a, const float *b,
+                             double alpha, double beta, size_t n);
+/* Nonzero iff every element of x is finite (NaN/Inf fail closed). */
+int wubu_fastpath_all_finite_f32(const float *x, size_t n);
+
+/* Double-precision vector reductions / linear ops for the manifold hot path,
+ * dispatched by the same runtime ISA selector. */
+double wubu_fastpath_dot_f64(const double *a, const double *b, size_t n);
+double wubu_fastpath_dot_f32_f64(const float *a, const double *b, size_t n);
+double wubu_fastpath_norm2_f64(const double *a, size_t n);
+void wubu_fastpath_scale_f64(double *out, const double *x, double s, size_t n);
+void wubu_fastpath_axpby_f64(double *dst, const double *a, const double *b,
+                             double alpha, double beta, size_t n);
+void wubu_fastpath_softmax_f64(const double *x, double *out, size_t n,
+                               double *out_lse);
+void wubu_fastpath_silu_mul_f64(double *out, const double *a, const double *b,
+                                size_t n);
+
 /* Online (single pass, running max) row softmax.
  * Writes out[i] = exp(x[i] - m) / sum_j exp(x[j] - m), out may alias x.
  * When out_lse is non-NULL it receives log-sum-exp. All exp/log work is done

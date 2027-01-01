@@ -1,4 +1,5 @@
 #include "wubu_ball_attn.h"
+#include "wubu_fastpath.h"
 #include "wubu_kernels.h"
 #include "wubu_space.h"
 
@@ -1619,13 +1620,9 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
                     }
                     scores[i] = sc;
                 }
-                double mx = -1e30;
-                for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
+                wubu_fastpath_softmax_f64(scores, pw, (size_t)nslots, NULL);
                 double sum = 0.0;
-                for (int i = 0; i < nslots; i++) {
-                    pw[i] = exp(scores[i] - mx);
-                    sum += pw[i];
-                }
+                for (int i = 0; i < nslots; i++) sum += pw[i];
                 if (!(sum > 0.0) || !isfinite(sum)) {
                     double uni = 1.0 / (double)nslots;
                     for (int i = 0; i < nslots; i++) pw[i] = uni;
@@ -2055,11 +2052,9 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
                         pw[i] = sc;
                         if (sc > mx) mx = sc;
                     }
+                    wubu_fastpath_softmax_f64(pw, pw, (size_t)nslots, NULL);
                     double sum = 0.0;
-                    for (int i = 0; i < nslots; i++) {
-                        pw[i] = exp(pw[i] - mx);
-                        sum += pw[i];
-                    }
+                    for (int i = 0; i < nslots; i++) sum += pw[i];
                     if (!(sum > 0.0) || !isfinite(sum)) {
                         double uni = 1.0 / (double)nslots;
                         for (int i = 0; i < nslots; i++) pw[i] = uni;
@@ -2948,10 +2943,9 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
             for (int i = 0; i < nslots; i++)
                 scores[i] = cfg->score_softcap * tanh(scores[i] / cfg->score_softcap);
         }
-        double mx = -1e30;
-        for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
+        wubu_fastpath_softmax_f64(scores, pw, (size_t)nslots, NULL);
         double sum = 0.0;
-        for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
+        for (int i = 0; i < nslots; i++) sum += pw[i];
         if (!(sum > 0.0) || !isfinite(sum)) {
             double uni = 1.0 / (double)nslots;
             for (int i = 0; i < nslots; i++) pw[i] = uni;
@@ -3605,11 +3599,9 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
                     for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
                     continue;
                 }
+                wubu_fastpath_softmax_f64(scores, pw, n_allowed, NULL);
                 double sum = 0.0;
-                for (size_t i = 0; i < n_allowed; i++) {
-                    pw[i] = exp(scores[i] - mx);
-                    sum += pw[i];
-                }
+                for (size_t i = 0; i < n_allowed; i++) sum += pw[i];
                 if (!(sum > 0.0) || !isfinite(sum)) {
                     double uni = 1.0 / (double)n_allowed;
                     for (size_t i = 0; i < n_allowed; i++) pw[i] = uni;
@@ -4331,10 +4323,7 @@ static void mla_softmax(double *v, size_t n, double *mx_out)
 {
     double mx = -1e300;
     for (size_t i = 0; i < n; i++) if (v[i] > mx) mx = v[i];
-    double sum = 0.0;
-    for (size_t i = 0; i < n; i++) { v[i] = exp(v[i] - mx); sum += v[i]; }
-    if (sum < 1e-300) sum = 1e-300;
-    for (size_t i = 0; i < n; i++) v[i] /= sum;
+    wubu_fastpath_softmax_f64(v, v, n, NULL);
     if (mx_out) *mx_out = mx;
 }
 

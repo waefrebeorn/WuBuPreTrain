@@ -1,4 +1,5 @@
 #include "wubu_multihop.h"
+#include "wubu_fastpath.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -44,12 +45,9 @@ static void mh_row_softmax(const WuBuMultihopCfg *cfg,
         score[k] = -hop / cfg->tau - cfg->geo_scale * diff2;
         if (score[k] > mx) mx = score[k];
     }
+    wubu_fastpath_softmax_f64(score, p, n, NULL);
     double sum = 0.0;
-    for (size_t k = 0; k < n; k++) {
-        double e = exp(score[k] - mx);
-        p[k] = isfinite(e) ? e : 0.0;
-        sum += p[k];
-    }
+    for (size_t k = 0; k < n; k++) sum += p[k];
     if (!(sum > 0.0) || !isfinite(sum)) {
         for (size_t k = 0; k < n; k++) p[k] = 0.0;
         p[t - j0] = 1.0;
