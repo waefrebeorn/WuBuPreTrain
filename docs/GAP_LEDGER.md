@@ -1,8 +1,18 @@
 # WuBu Gap Ledger
 
-_Generated 2026-12-31T15:57:27Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
+_Generated 2027-01-01T04:25:53Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
 
 ## Round history (previous rounds' cards: wins and losses)
+
+### Round 2 - swarm-l275-gap-round-2 (2026-12-31)
+
+Previous-round accounting: 0/10 round-1 cards have a matched-token A/B measurement (0 wins, 0 losses, 10/10 unmeasured); no card is claimed and all remain open in the ledger. Round 2 emits 10 new research cards (research/math_cards_gaps_2.json) covering the next 10 uncovered G7 gaps, led by native_window_tokens, early_consistency_256k, max_generation_tokens, stream_ring_bounded and stream_throughput_tok_s. Ledger at this round: 70 gaps total, 12 fail, 55 unmeasured, 2 pass, 1 measured.
+
+
+### Round 1 - swarm-l225-gap-round-1 (2026-12-31)
+
+Round 1 establishes the baseline ledger and emits 10 research cards (research/math_cards_gaps_1.json) against 10 open G7 gaps. No card has been A/B measured yet, so none is claimed as a win or loss.
+
 
 ### Round 0 - prior rounds (main history before swarm-l225-gap-round-1) (2026-12-31)
 
@@ -23,12 +33,7 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 - LOSS: Universal-merge zero-shot: merged identical receiver; per-domain val tie 3.1144; Pareto win only on energy/latency/resident, accuracy tie
 - LOSS: Arm7 codec/canvas gate: PASS21/0 text exact image31.55 audio46.19 video30.53 budget256/256 -- gate only, no adoption claim
 
-### Round 1 - swarm-l225-gap-round-1 (2026-12-31)
-
-Round 1 establishes the baseline ledger and emits 10 research cards (research/math_cards_gaps_1.json) against 10 open G7 gaps. No card has been A/B measured yet, so none is claimed as a win or loss.
-
-
-## Round 1 research cards (`research/math_cards_gaps_1.json`)
+## Gap research cards (`research/math_cards_gaps_1.json`)
 
 | card | goal | gap | title |
 |---|---|---|---|
@@ -43,10 +48,25 @@ Round 1 establishes the baseline ledger and emits 10 research cards (research/ma
 | `omni-unified-mixture-curriculum` | G7 | `scorecard.modality.cross_modal_image_text_r1` | Shared-modality mixture curriculum for the existing canvas codec |
 | `atlas-domain-bpc-measurement` | G7 | `domain_bpc.measured_domains` | Materialize all 13 atlas val shards and measure per-domain held-out BPC |
 
+## Gap research cards (`research/math_cards_gaps_2.json`)
+
+| card | goal | gap | title |
+|---|---|---|---|
+| `native-window-progressive-ladder` | G7 | `scorecard.context.native_window_tokens` | Progressive native-window ladder with long/short mixture and document masking |
+| `output-early-consistency-256k` | G7 | `scorecard.output.early_consistency_256k` | 256K long-output SFT with planning scaffold and early-content consistency |
+| `output-max-generation-256k` | G7 | `scorecard.output.max_generation_tokens` | Length-conditioned 262,144-token generation training and decode capacity probe |
+| `stream-ring-bounded-ledger` | G7 | `scorecard.output.stream_ring_bounded` | Constant-memory streaming ring with write-before-evict ledger |
+| `stream-throughput-speculative-decode` | G7 | `scorecard.output.stream_throughput_tok_s` | Bounded-cache speculative decoding with low-bit KV draft for streaming throughput |
+| `agentic-multistep-verifiable-grpo` | G7 | `scorecard.agentic.multi_step_tool_success` | Self-evolving synthetic multi-step tool trajectories with executable checkers and GRPO |
+| `agentic-ifeval-rlvr-constraint-mix` | G7 | `scorecard.agentic.ifeval_strict_prompt` | IFEval-RLVR constraint mixture with conflict-avoiding constraint taxonomy |
+| `agentic-structured-reflection-recovery` | G7 | `scorecard.agentic.error_recovery_rate` | Structured reflection training on injected tool failures |
+| `agentic-constrained-grammar-calls` | G7 | `scorecard.agentic.structured_call_valid_rate` | Grammar-constrained structured tool-call decoding with validity-correctness gate |
+| `knowledge-calibrated-abstention` | G7 | `scorecard.knowledge.abstention_auroc` | Calibrated abstention and retrieval evidence gate for knowledge QA |
+
 ## Summary
 
 - gaps: 70 total, 12 fail, 55 unmeasured, 2 pass, 1 measured
-- open priorities: top gap `scorecard.context.native_window_tokens` (priority 1.500, distance 1.000 x weight 1.50)
+- open priorities: top gap `scorecard.knowledge.arc_c` (priority 1.500, distance 1.000 x weight 1.50)
 
 ## Top gaps by (distance to target x goal weight)
 
@@ -70,11 +90,11 @@ Round 1 establishes the baseline ledger and emits 10 research cards (research/ma
 
 ## Research queue (top 5 uncovered gaps)
 
-- `scorecard.context.native_window_tokens` (G7, priority 1.500): Native trained context window >= 1,048,576 model tokens -> open for a research card
-- `scorecard.output.early_consistency_256k` (G7, priority 1.500): 256K output preserves early-content consistency >= 0.80 -> open for a research card
-- `scorecard.output.max_generation_tokens` (G7, priority 1.500): Streaming generation capacity >= 262,144 tokens -> open for a research card
-- `scorecard.output.stream_ring_bounded` (G7, priority 1.500): Streaming output ring stays bounded (ring_count <= slots) -> open for a research card
-- `scorecard.output.stream_throughput_tok_s` (G7, priority 1.500): Streaming generation throughput >= 200 tok/s on the measured device -> open for a research card
+- `scorecard.knowledge.arc_c` (G7, priority 1.500): ARC-c >= 56.2% (matches Gemma 3 4B 56.2%) -> open for a research card
+- `scorecard.knowledge.arc_e` (G7, priority 1.500): ARC-e >= 82.4% (matches Gemma 3 4B 82.4%) -> open for a research card
+- `scorecard.knowledge.calibration_ece` (G7, priority 1.500): Answer calibration ECE <= 0.05 -> open for a research card
+- `scorecard.knowledge.retrieval_gain_pp` (G7, priority 1.500): WuBuMemory retrieval improves factual QA by >= 5.0 pp over weights-only -> open for a research card
+- `scorecard.knowledge.triviaqa_5shot` (G7, priority 1.500): TriviaQA (5-shot) >= 65.8% (matches Gemma 3 4B 65.8%) -> open for a research card
 
 ## Sources of truth
 
@@ -170,7 +190,7 @@ Round 1 establishes the baseline ledger and emits 10 research cards (research/ma
 
 | gap | goal | current | target | status | trend | note |
 |---|---|---|---|---|---|---|
-| `math.unwired_or_missing_constructs` | G1 | 677 | <=0 | fail | flat | CORE_INVENTORY.md=36; MATH_INVENTORY.md=416; NN_INVENTORY.md=50; SIGNAL_INVENTORY.md=51; TESTS_INVENTORY.md=87; THEORY_INVENTORY.md=37 |
+| `math.unwired_or_missing_constructs` | G1 | 672 | <=0 | fail | flat | CORE_INVENTORY.md=36; MATH_INVENTORY.md=412; NN_INVENTORY.md=50; SIGNAL_INVENTORY.md=51; TESTS_INVENTORY.md=86; THEORY_INVENTORY.md=37 |
 
 ### GPU parity / throughput
 
