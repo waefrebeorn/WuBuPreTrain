@@ -947,6 +947,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md); Gate EF fixes live Heun steps, exact hidden gradients, matched params and CUDA step seeding.
+- Hyperbolic VAE bottleneck with closed-form Poincare KL is default ON (`--ball-vae-weight 0.01 --ball-vae-sigma 0.05`) in CPU+CUDA training; Gate EH covers on-ball samples, sigma spread, KL invariants and the bottleneck gradient (docs/BALL_VAE.md).
 
 - 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
 - 2026-12-31: checkpoint saves persist geodesic decode settings, and legacy `geo_tau` checkpoints infer the layout, restoring full live/archive loads.
