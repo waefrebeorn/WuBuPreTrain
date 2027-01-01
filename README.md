@@ -936,3 +936,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
 
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
+
+- 2026-12-31: live eval loads of pre-ball_hops checkpoints work again (pre-hops config fingerprint fallback) and live.sh records eval output/exit codes, separating eval timeouts from incompatible checkpoints (docs/CHECKPOINT_GROWTH_MIGRATION.md).
