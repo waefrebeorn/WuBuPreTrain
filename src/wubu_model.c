@@ -9514,6 +9514,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             double *dheads = (double *)malloc(D * sizeof(double));
             double *scales = (double *)malloc(H * sizeof(double));
             const double ball_limit = wubu_ball_norm_limit(&m->cfg);
+            double d_c_einstein = 0.0;
             if (einstein_dh && hbuf && emid_d && dheads && scales) {
                 for (size_t t = 0; t < TB; t++) {
                     const float *ht = h_l + t * D;
@@ -9533,8 +9534,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     for (size_t h = 0; h < H; h++)
                         for (size_t j = 0; j < DH; j++)
                             emid_d[j] += 0.25 * (double)dt1[t * D + h * DH + j];
+                    double d_c_mid = 0.0;
                     wubu_einstein_midpoint_heads_bwd(c, hbuf, NULL, emid_d, H, DH,
-                                                     dheads, NULL);
+                                                     dheads, NULL, &d_c_mid);
+                    d_c_einstein += d_c_mid;
                     for (size_t h = 0; h < H; h++) {
                         double s = scales[h];
                         double hn2 = 0.0, dot_h = 0.0;
@@ -9543,6 +9546,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                             hn2 += hv * hv;
                             dot_h += dheads[h * DH + j] * hv;
                         }
+                        /* hbuf = scale * ht with scale = sqrt(ball_limit/(c*hn2)),
+                         * so d/dc = -0.5 * scale/c * ht. */
+                        if (s != 1.0)
+                            d_c_einstein += -0.5 * s / c * dot_h;
                         for (size_t j = 0; j < DH; j++) {
                             double g = dheads[h * DH + j];
                             if (s != 1.0 && hn2 > 0.0)
@@ -9552,6 +9559,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     }
                 }
             }
+            d_alpha_eff_layer[p] += d_c_einstein * loop_scale * sigmoid_d(alpha);
             free(hbuf);
             free(emid_d);
             free(dheads);
@@ -9913,12 +9921,18 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (m->cfg.per_head_curv != 0u) {
                 for (size_t h = 0; h < H; h++) {
+                    if (m->cfg.product_head_split > 0u &&
+                        h < (size_t)m->cfg.product_head_split) continue;
                     double a_h = wubu_alpha_eff_head(m, p, h);
                     d_alpha_eff_head[p][h] += d_c_h[h] * loop_scale * sigmoid_d(a_h);
                 }
             } else {
                 double d_c_sum = 0.0;
-                for (size_t h = 0; h < H; h++) d_c_sum += d_c_h[h];
+                for (size_t h = 0; h < H; h++) {
+                    if (m->cfg.product_head_split > 0u &&
+                        h < (size_t)m->cfg.product_head_split) continue;
+                    d_c_sum += d_c_h[h];
+                }
                 d_alpha_eff_layer[p] += d_c_sum * loop_scale * sigmoid_d(alpha);
             }
             if (m->cfg.adaptive_tangent_beta != 0u) {
