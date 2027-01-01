@@ -981,3 +981,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
+
+- 2027-01-01: wizard absorption trust-region guard restores the pre-absorb student when a teacher slice regresses it; Gate X absorb_gain -0.0946 -> 0.0000 (bpc_gain 3.67), test_wizard_train 186/0 ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).
