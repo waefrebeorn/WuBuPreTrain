@@ -981,3 +981,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
+
+- 2027-01-01: byte-patch all-on raw gradient gate: Test 39 pins the all-on raw step-1 grad norm (3.19 < 100; was 1.36e13 before 2048bd7) and wubu_train prints the failing stage on -1 (docs/NOW.md).
