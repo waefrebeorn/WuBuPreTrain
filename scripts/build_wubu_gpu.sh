@@ -131,7 +131,7 @@ fi
 rm -f libwubu_gpu.a
 # Host helpers the device trainer calls (config defaults shared with the CPU model).
 HOST_OBJS=()
-for hs in src/wubu_ball_ssm.c; do
+for hs in src/wubu_ball_ssm.c src/wubu_hierarchy_spans.c; do
   ho="$OBJ_DIR/$(basename "${hs%.c}").o"
   cc -std=c11 -O2 -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -c "$hs" -o "$ho"
   HOST_OBJS+=("$ho")
