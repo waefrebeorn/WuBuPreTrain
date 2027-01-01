@@ -5191,6 +5191,19 @@ gate_EF() {
   fi
 }
 
+
+gate_EH() {
+  gate_begin EH local
+  local log="${GATE_TMP}/eh.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_tangent_flow >"$log" 2>&1 && ./test_tangent_flow >>"$log" 2>&1; then
+    gate_pass "Gate EH: per-level low-rank tangent flow finite-difference parity, init identity and identity-flow matched control passed" EH
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EH "Gate EH: tangent flow regression failed" E_TANGENT_FLOW
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 # The four gates below execute C test binaries that share a single serialized
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
@@ -6017,7 +6030,7 @@ gate_EG() {
 
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"

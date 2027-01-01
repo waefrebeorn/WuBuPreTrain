@@ -310,6 +310,12 @@ typedef struct {
     double         llb_stem_r0;
     bool           has_layer_transport;
     bool           layer_transport;
+    bool           has_tangent_flow;
+    int            tangent_flow;
+    bool           has_tangent_flow_rank;
+    int            tangent_flow_rank;
+    bool           has_tangent_flow_gain;
+    double         tangent_flow_gain;
     bool           has_shell_scale;
     double         shell_scale;
     bool           has_shell_spread_lambda;
@@ -432,6 +438,9 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_llb_q_max)        cfg->llb_q_max      = (float)o->llb_q_max;
     if (o->has_llb_stem_r0)      cfg->llb_stem_r0    = (float)o->llb_stem_r0;
     if (o->has_layer_transport)  cfg->layer_transport = o->layer_transport ? 1u : 0u;
+    if (o->has_tangent_flow)     cfg->tangent_flow = (uint32_t)o->tangent_flow;
+    if (o->has_tangent_flow_rank) cfg->tangent_flow_rank = (uint32_t)o->tangent_flow_rank;
+    if (o->has_tangent_flow_gain) cfg->tangent_flow_gain = (float)o->tangent_flow_gain;
     if (o->has_shell_scale)      cfg->shell_scale = (float)o->shell_scale;
     if (o->has_shell_spread_lambda) cfg->shell_spread_lambda = (float)o->shell_spread_lambda;
     if (o->has_entail_cone_weight) cfg->entail_cone_weight = (float)o->entail_cone_weight;
@@ -6983,6 +6992,28 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--layer-transport") == 0) {
             pretrain_ov.layer_transport = true;
             pretrain_ov.has_layer_transport = true;
+        }
+        else if (strcmp(argv[i], "--tangent-flow") == 0) {
+            pretrain_ov.tangent_flow = 1;
+            pretrain_ov.has_tangent_flow = true;
+        }
+        else if (strcmp(argv[i], "--no-tangent-flow") == 0) {
+            pretrain_ov.tangent_flow = 0;
+            pretrain_ov.has_tangent_flow = true;
+        }
+        else if (strcmp(argv[i], "--tangent-flow-identity") == 0) {
+            pretrain_ov.tangent_flow = 2;
+            pretrain_ov.has_tangent_flow = true;
+        }
+        else if (strcmp(argv[i], "--tangent-flow-rank") == 0 && i + 1 < argc) {
+            int rr = atoi(argv[++i]);
+            if (rr < 1) rr = 1;
+            pretrain_ov.tangent_flow_rank = rr;
+            pretrain_ov.has_tangent_flow_rank = true;
+        }
+        else if (strcmp(argv[i], "--tangent-flow-gain") == 0 && i + 1 < argc) {
+            pretrain_ov.tangent_flow_gain = atof(argv[++i]);
+            pretrain_ov.has_tangent_flow_gain = true;
         }
         else if (strcmp(argv[i], "--shell-scale") == 0 && i + 1 < argc) {
             const char *sv = argv[++i];

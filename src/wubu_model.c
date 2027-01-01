@@ -18,6 +18,7 @@
 #include "wubu_kvfs.h"
 #include "wubu_loxorel.h"
 #include "wubu_nest_rot.h"
+#include "wubu_tangent_flow.h"
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
@@ -1183,6 +1184,16 @@ static inline double softplus_d(double x)
     if (x > 25.0) return x;
     if (x < -25.0) return exp(x);
     return log1p(exp(x));
+}
+
+static size_t tangent_flow_rank_eff(const WuBuConfig *cfg, size_t D)
+{
+    size_t r = (cfg && cfg->tangent_flow_rank > 0u)
+             ? (size_t)cfg->tangent_flow_rank : 8u;
+    if (D == 0u) return 0u;
+    if (r > D) r = D;
+    if (r < 1u) r = 1u;
+    return r;
 }
 
 static inline double sigmoid_d(double x)
@@ -3205,6 +3216,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.llb_q_max = 0.90f;
     c.llb_stem_r0 = 0.75f;
     c.layer_transport = 1u;
+    c.tangent_flow = 1u;
+    c.tangent_flow_rank = 8u;
+    c.tangent_flow_gain = 1.0f;
     c.shell_scale = (float)WUBU_PHI;
     c.shell_spread_lambda = 0.0f;
     c.shell_schedule_warmup = 0u;
@@ -3503,6 +3517,13 @@ static void compute_layout(WuBuModel *m)
         lo += wubu_nest_rot_param_count((int)D);
     } else {
         m->lo_nest_rot = SIZE_MAX;
+    }
+    if (m->cfg.tangent_flow != 0u) {
+        m->lo_tangent_flow = lo;
+        lo += wubu_tangent_flow_param_count((int)D,
+                (int)tangent_flow_rank_eff(&m->cfg, D));
+    } else {
+        m->lo_tangent_flow = SIZE_MAX;
     }
     m->layer_stride = lo;
 
@@ -3866,6 +3887,9 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
         if (m->lo_nest_rot != SIZE_MAX)
             wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
+        if (m->lo_tangent_flow != SIZE_MAX)
+            wubu_tangent_flow_init((int)D,
+                (int)tangent_flow_rank_eff(cfg, D), lp + m->lo_tangent_flow);
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
@@ -6876,6 +6900,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const bool transport_on = (m->cfg.layer_transport != 0u && !euc);
     const bool nest_on = (m->cfg.nest_transition != 0u && !euc &&
                           m->lo_nest_rot != SIZE_MAX);
+    const bool tf_on = (m->cfg.tangent_flow != 0u &&
+                        m->lo_tangent_flow != SIZE_MAX);
+    const size_t tf_rank = tf_on ? tangent_flow_rank_eff(&m->cfg, D) : 0u;
+    const int tf_identity = (m->cfg.tangent_flow == 2u) ? 1 : 0;
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -7167,6 +7195,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (m->cfg.loxorel != 0u) act_floats += S_alloc * TDb + TDb;
     if (transport_on) act_floats += S_total * TDb;  /* pre-transport residual states (per slot) */
     if (nest_on) act_floats += S_total * TDb;       /* pre-rotation residual states (per slot) */
+    if (tf_on) act_floats += S_total * TDb;         /* pre-flow level outputs (per slot) */
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -7229,6 +7258,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (transport_on) { tr_pre = buf + pos; pos += S_total * TDb; }
     float *nest_pre = NULL;
     if (nest_on) { nest_pre = buf + pos; pos += S_total * TDb; }
+    float *tf_pre = NULL;
+    if (tf_on) { tf_pre = buf + pos; pos += S_total * TDb; }
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -8121,6 +8152,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
         if (bp_cap_this) wubu_bp_store(g_bp_out_buf, (uint32_t)l, x_next, TB, D);
+        if (tf_on && s + 1u < S_total) {
+            const float *tfraw = lp + m->lo_tangent_flow;
+            memcpy(tf_pre + (s + 1u) * TDb, x_next, TDb * sizeof(float));
+            for (size_t t = 0u; t < TB; t++)
+                (void)wubu_tangent_flow_forward((int)D, (int)tf_rank, tfraw,
+                                                tf_pre + (s + 1u) * TDb + t * D,
+                                                x_next + t * D,
+                                                m->cfg.tangent_flow_gain,
+                                                tf_identity);
+        }
         if (transport_on && s + 1u < S_total) {
             const double c_next = wubu_layer_slot_curvature(
                 m, (size_t)phys_layer[s + 1u], slot_cycle[s + 1u], slot_is_core[s + 1u]);
@@ -10190,6 +10231,26 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 ? wubu_loop_curv_scale(&m->cfg, (int)slot_cycle[s - 1u]) : 1.0;
             d_alpha_eff_layer[p_prev] += dc_prev * ls_prev * sigmoid_d(alpha_prev);
             d_alpha_eff_layer[p] += dc_cur * loop_scale * sigmoid_d(alpha);
+        }
+        if (tf_on && s > 0u) {
+            const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+            const float *tfraw = m->params + m->off_layers +
+                                 p_prev * m->layer_stride + m->lo_tangent_flow;
+            double *tfg = grad_accum + m->off_layers +
+                          p_prev * m->layer_stride + m->lo_tangent_flow;
+            const size_t np = wubu_tangent_flow_param_count((int)D, (int)tf_rank);
+            float *gbuf = (np > 0u) ? (float *)calloc(np, sizeof(float)) : NULL;
+            if (gbuf) {
+                const float *x_pre = tf_pre + s * TDb;
+                for (size_t t = 0u; t < TB; t++)
+                    (void)wubu_tangent_flow_backward((int)D, (int)tf_rank, tfraw,
+                                                     x_pre + t * D, dx + t * D,
+                                                     dx + t * D, gbuf,
+                                                     m->cfg.tangent_flow_gain,
+                                                     tf_identity);
+                for (size_t i = 0u; i < np; i++) tfg[i] += (double)gbuf[i];
+                free(gbuf);
+            }
         }
     }
 
@@ -14840,6 +14901,21 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
             memcpy(st->loop_prev, x, D * sizeof(float));
         }
+        if (m->cfg.tangent_flow != 0u && m->lo_tangent_flow != SIZE_MAX &&
+            s + 1u < S) {
+            const int tf_id = (m->cfg.tangent_flow == 2u) ? 1 : 0;
+            const int tf_r = (int)tangent_flow_rank_eff(&m->cfg, D);
+            float xtf_pre[512];
+            float *xb = (D <= 512u) ? xtf_pre : (float *)malloc(D * sizeof(float));
+            if (xb) {
+                memcpy(xb, x, D * sizeof(float));
+                (void)wubu_tangent_flow_forward((int)D, tf_r,
+                                                lp + m->lo_tangent_flow,
+                                                xb, x, m->cfg.tangent_flow_gain,
+                                                tf_id);
+                if (xb != xtf_pre) free(xb);
+            }
+        }
         if (m->cfg.layer_transport != 0u && !euc && s + 1u < S) {
             int nk = 0, ncore = 0, nle = 0, npre = 0, ncoda = 0;
             wubu_loop_slot_info(L32, Kloop, S, s + 1u, &nk, &ncore, &nle, &npre, &ncoda);
@@ -16512,6 +16588,12 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.nest_rot", l);
             ADD_TENSOR(nm, base + m->lo_nest_rot, wubu_nest_rot_param_count((int)D));
         }
+        if (m->lo_tangent_flow != SIZE_MAX) {
+            snprintf(nm, sizeof(nm), "L%zu.tangent_flow", l);
+            ADD_TENSOR(nm, base + m->lo_tangent_flow,
+                       wubu_tangent_flow_param_count((int)D,
+                           (int)tangent_flow_rank_eff(&m->cfg, D)));
+        }
         if (m->cfg.delta_mem != 0u) {
             const size_t R  = effective_delta_rank(&m->cfg);
             const size_t DR = H * R;
@@ -17160,6 +17242,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_infonce_weight",   WUBU_KV_F32, &m->cfg.ball_infonce_weight,  4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_temp",     WUBU_KV_F32, &m->cfg.ball_infonce_temp,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_stride",   WUBU_KV_U32, &m->cfg.ball_infonce_stride,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "tangent_flow",          WUBU_KV_U32, &m->cfg.tangent_flow,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "tangent_flow_rank",     WUBU_KV_U32, &m->cfg.tangent_flow_rank,    4u, &n_kv);
+    err |= bb_append_kv(&payload, "tangent_flow_gain",     WUBU_KV_F32, &m->cfg.tangent_flow_gain,    4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -17797,6 +17882,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     if (!override_cfg) cfg.nest_transition = u;
                 }
                 else if (!override_cfg && MATCH_KEY("ball_infonce_stride")) cfg.ball_infonce_stride = u;
+                else if (MATCH_KEY("tangent_flow")) {
+                    if (!override_cfg) cfg.tangent_flow = u;
+                }
+                else if (MATCH_KEY("tangent_flow_rank")) {
+                    if (!override_cfg) cfg.tangent_flow_rank = u;
+                }
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
@@ -17836,6 +17927,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("entail_cone_weight")) cfg.entail_cone_weight = f;
                 else if (MATCH_KEY("entail_cone_aperture")) cfg.entail_cone_aperture = f;
                 else if (MATCH_KEY("shell_schedule_decay")) cfg.shell_schedule_decay = f;
+                else if (MATCH_KEY("tangent_flow_gain")) cfg.tangent_flow_gain = f;
             else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
             else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
             else if (MATCH_KEY("patch_ctx_scale"))      cfg.patch_ctx_scale      = f;

@@ -1293,6 +1293,99 @@ __global__ void wubu_t_nest_bwd_kernel(const float *x, float *dy,
         dp[i] = (float)grad[i];
 }
 
+
+/* ---- Per-level low-rank tangent flow field F(v) = v + gain * MLP(v) ----
+ * Mirrors src/wubu_tangent_flow.c: z = W_down v + b_down, h = silu(z),
+ * y = v + gain * (W_up h + b_up).  W_up/b_up are zero at init (identity). */
+__global__ void wubu_t_tangent_flow_fwd_kernel(const float *x, float *y,
+                                               const float *raw, size_t rows,
+                                               size_t D, size_t R, float gain,
+                                               int identity)
+{
+    extern __shared__ float tf_sh[];
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *xp = x + r * D;
+    float *yp = y + r * D;
+    if (identity || gain == 0.0f || !raw || R == 0u) {
+        for (size_t i = (size_t)threadIdx.x; i < D; i += (size_t)blockDim.x)
+            yp[i] = xp[i];
+        return;
+    }
+    const float *w1 = raw;
+    const float *b1 = w1 + R * D;
+    const float *w2 = b1 + R;
+    const float *b2 = w2 + D * R;
+    for (size_t a = (size_t)threadIdx.x; a < R; a += (size_t)blockDim.x) {
+        const float *row = w1 + a * D;
+        double z = (double)b1[a];
+        for (size_t k = 0; k < D; k++) z += (double)row[k] * (double)xp[k];
+        double sg = 1.0 / (1.0 + exp(-z));
+        tf_sh[a] = (float)(z * sg);
+    }
+    __syncthreads();
+    for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
+        const float *row = w2 + j * R;
+        double acc = (double)b2[j];
+        for (size_t a = 0; a < R; a++) acc += (double)row[a] * (double)tf_sh[a];
+        yp[j] = (float)((double)xp[j] + (double)gain * acc);
+    }
+}
+
+__global__ void wubu_t_tangent_flow_bwd_kernel(const float *x, float *dy,
+                                               const float *raw, float *grad_raw,
+                                               size_t rows, size_t D, size_t R,
+                                               float gain, int identity)
+{
+    extern __shared__ float tf_sm[];
+    const size_t r = blockIdx.x;
+    if (r >= rows) return;
+    if (identity || gain == 0.0f || !raw || R == 0u) return;
+    float *h = tf_sm;
+    float *gz = tf_sm + R;
+    const float *w1 = raw;
+    const float *b1 = w1 + R * D;
+    const float *w2 = b1 + R;
+    const float *xp = x + r * D;
+    float *dp = dy + r * D;
+    for (size_t a = (size_t)threadIdx.x; a < R; a += (size_t)blockDim.x) {
+        const float *row = w1 + a * D;
+        double z = (double)b1[a];
+        for (size_t k = 0; k < D; k++) z += (double)row[k] * (double)xp[k];
+        double sg = 1.0 / (1.0 + exp(-z));
+        h[a] = (float)(z * sg);
+        double dhd = 0.0;
+        for (size_t j = 0; j < D; j++) dhd += (double)w2[j * R + a] * (double)dp[j];
+        double actg = sg * (1.0 + z * (1.0 - sg));
+        gz[a] = (float)((double)gain * actg * dhd);
+    }
+    __syncthreads();
+    if (grad_raw) {
+        float *gw1 = grad_raw;
+        float *gb1 = gw1 + R * D;
+        float *gw2 = gb1 + R;
+        float *gb2 = gw2 + D * R;
+        for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
+            const double dyg = (double)gain * (double)dp[j];
+            atomicAdd(&gb2[j], (float)dyg);
+            for (size_t a = 0; a < R; a++)
+                atomicAdd(&gw2[j * R + a], (float)(dyg * (double)h[a]));
+        }
+        for (size_t a = (size_t)threadIdx.x; a < R; a += (size_t)blockDim.x) {
+            atomicAdd(&gb1[a], gz[a]);
+            float *gw = gw1 + a * D;
+            for (size_t k = 0; k < D; k++)
+                atomicAdd(&gw[k], gz[a] * xp[k]);
+        }
+    }
+    __syncthreads();
+    for (size_t k = (size_t)threadIdx.x; k < D; k += (size_t)blockDim.x) {
+        double acc = (double)dp[k];
+        for (size_t a = 0; a < R; a++) acc += (double)w1[a * D + k] * (double)gz[a];
+        dp[k] = (float)acc;
+    }
+}
+
 __global__ void wubu_t_hyp_rmsnorm_fwd_kernel(const float *x, const float *w, float *y,
                                               float *rrms, size_t D, float eps,
                                               float c, float qmax)
@@ -5496,6 +5589,12 @@ struct WuBuGpuTrainer {
     int nest_transition;
     size_t lo_nest_rot;
     float *d_nest_pre;     /* L * S * D pre-rotation hidden states */
+    int tangent_flow;      /* per-level low-rank tangent flow (cfg.tangent_flow) */
+    int tf_identity;       /* 1 = identity-flow matched control */
+    size_t tf_rank;
+    float tf_gain;
+    size_t lo_tangent_flow;
+    float *d_tf_pre;       /* L * S * D pre-flow level outputs */
 
     unsigned long long h2d_bytes, d2h_bytes;
     size_t steps, tokens;
@@ -7164,6 +7263,16 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             if (cuda_launch_checked() != 0) return -1;
         }
         }
+        if (tr->tangent_flow && tr->lo_tangent_flow != SIZE_MAX && l + 1u < L) {
+            float *pre = tr->d_tf_pre + l * RD;
+            cudaMemcpyAsync(pre, x_out, RD * sizeof(float), cudaMemcpyDeviceToDevice);
+            const float *tfraw = tr->d_params + base + tr->lo_tangent_flow;
+            size_t shbytes = 2u * tr->tf_rank * sizeof(float);
+            wubu_t_tangent_flow_fwd_kernel<<<(unsigned int)rows, 128u, shbytes>>>(
+                pre, x_out, tfraw, rows, D, tr->tf_rank, tr->tf_gain,
+                tr->tf_identity);
+            if (cuda_launch_checked() != 0) return -1;
+        }
         if (tr->layer_transport && l + 1u < L) {
             float *pre = tr->d_tr_pre + l * RD;
             cudaMemcpyAsync(pre, x_out, RD * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -7764,6 +7873,16 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 tr->d_grad + base + tr->lo_alpha_c);
             if (cuda_launch_checked() != 0) return -1;
         }
+        if (tr->tangent_flow && tr->lo_tangent_flow != SIZE_MAX && l > 0u) {
+            const float *pre = tr->d_tf_pre + (l - 1u) * RD;
+            const size_t prev_base = tr->off_layers + (l - 1u) * tr->layer_stride;
+            size_t shbytes = 2u * tr->tf_rank * sizeof(float);
+            wubu_t_tangent_flow_bwd_kernel<<<(unsigned int)rows, 128u, shbytes>>>(
+                pre, tr->d_dx, tr->d_params + prev_base + tr->lo_tangent_flow,
+                tr->d_grad + prev_base + tr->lo_tangent_flow, rows, D,
+                tr->tf_rank, tr->tf_gain, tr->tf_identity);
+            if (cuda_launch_checked() != 0) return -1;
+        }
     }
 
     /* embedding gradient: grad_emb[tok[t]] += dx[t] */
@@ -8172,6 +8291,17 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->nest_transition = (m->cfg.nest_transition != 0u) ? (int)m->cfg.nest_transition : 0;
     tr->lo_nest_rot = m->lo_nest_rot;
     tr->d_nest_pre = NULL;
+    tr->tangent_flow = (m->cfg.tangent_flow != 0u) ? 1 : 0;
+    tr->tf_identity = (m->cfg.tangent_flow == 2u) ? 1 : 0;
+    tr->lo_tangent_flow = m->lo_tangent_flow;
+    tr->d_tf_pre = NULL;
+    {
+        size_t tfr = (m->cfg.tangent_flow_rank > 0u) ? (size_t)m->cfg.tangent_flow_rank : 8u;
+        if (tfr > tr->D) tfr = tr->D;
+        if (tfr < 1u) tfr = 1u;
+        tr->tf_rank = tfr;
+    }
+    tr->tf_gain = m->cfg.tangent_flow_gain;
     tr->riem_embed_adam = (m->cfg.riem_embed_adam != 0u) ? 1 : 0;
     tr->riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     {
@@ -8469,6 +8599,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         if (cudaMalloc((void **)&tr->d_nest_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
             goto fail;
         allocs[n_alloc++] = tr->d_nest_pre;
+        tr->device_bytes += tr->L * SD * sizeof(float);
+    }
+    if (tr->tangent_flow && tr->lo_tangent_flow != SIZE_MAX) {
+        if (cudaMalloc((void **)&tr->d_tf_pre, tr->L * SD * sizeof(float)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_tf_pre;
         tr->device_bytes += tr->L * SD * sizeof(float);
     }
     tr->recompute_after = 0;
