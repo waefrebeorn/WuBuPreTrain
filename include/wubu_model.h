@@ -58,6 +58,7 @@ typedef struct WuBuConfig {
     uint32_t ctx_len;
     uint32_t euclidean_mode; /* 0 = WuBu Nested Poincare (default), 1 = matched Euclidean baseline */
     uint32_t n_loops;           /* 0 or 1 means a single loop pass (CLI --loops) */
+    uint32_t loop_all_layers;   /* 1 = loop every layer per pass; preserves grown small-model schedules */
     float    loop_alpha;        /* scaled x_0 input injection weight (default 0.25, CLI --loop-alpha) */
     float    contrastive_gamma; /* mid-loop contrastive decoding strength (0 disables, CLI --contrastive-loop) */
     float    lambda_conf;       /* conformal-volume interior regularizer (default 0.005, CLI --lambda-conf) */
