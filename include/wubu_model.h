@@ -1332,8 +1332,12 @@ uint32_t wubu_block_probe_captured_layers(void);
 
 /* Probe-only residual branch scale (default 1.0f = exact live training math).
  * Setting it to 0 exercises the live residual combine with alpha = 0.  It is
- * only touched by the probe between forward calls. */
+ * thread-local and only touched by the probe between forward calls. */
 void   wubu_block_probe_set_res_alpha(float alpha);
+
+/* Live embedding-dropout scale shared by the training forward and the block
+ * probe.  rate <= 0 (or >= 0.9) is an exact identity returning 1.0f. */
+float  wubu_emb_dropout_scale(float rate, uint64_t step, size_t pos, uint8_t tok);
 
 /* Run the real WuBuPreTrain block forward (seq_forward_backward_impl) without
  * gradients or RNG consumption; returns the loss or -1.0 on invalid input. */
