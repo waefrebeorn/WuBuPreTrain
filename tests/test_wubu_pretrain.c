@@ -4272,7 +4272,7 @@ static void test_wave4b_core(void)
         double d_out[4] = { 0.5, -0.3, 0.8, -0.2 };
         double out[4], dh[16] = {0}, dw[4] = {0};
         wubu_einstein_midpoint_heads(c, heads, w, H, DH, out);
-        wubu_einstein_midpoint_heads_bwd(c, heads, w, d_out, H, DH, dh, dw);
+        wubu_einstein_midpoint_heads_bwd(c, heads, w, d_out, H, DH, dh, dw, NULL);
         double max_eh = 0.0, max_ew = 0.0;
         const double eps = 1e-6;
         for (size_t i = 0; i < 16u; i++) {

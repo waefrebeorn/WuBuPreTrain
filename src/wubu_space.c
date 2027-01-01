@@ -2991,8 +2991,10 @@ void wubu_einstein_midpoint_heads(double c, const double *heads, const double *w
 
 void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const double *weights,
                                       const double *d_out, size_t n_heads, size_t d_head,
-                                      double *d_heads_out, double *d_weights_out)
+                                      double *d_heads_out, double *d_weights_out,
+                                      double *d_c_out)
 {
+    if (d_c_out) *d_c_out = 0.0;
     if (!heads || !d_out || n_heads == 0u || d_head == 0u) return;
     double stack_num[128], stack_mk[128], stack_dmk[128];
     double *num = (d_head <= 128u) ? stack_num : (double *)calloc(d_head, sizeof(double));
@@ -3027,7 +3029,8 @@ void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const doubl
         mk_nsq += mk[j] * mk[j];
     }
     double under = 1.0 - c * mk_nsq;
-    if (under < 1e-9) under = 1e-9;
+    bool under_clamped = false;
+    if (under < 1e-9) { under = 1e-9; under_clamped = true; }
     double s = sqrt(under);
     double p = 1.0 + s;
     double inv_p = 1.0 / p;
@@ -3039,18 +3042,23 @@ void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const doubl
 
     /* mk = num / denom => d_num = dmk / denom, d_denom = -<dmk, mk> / denom */
     double d_denom = -wubu_vec_dot(dmk, mk, d_head) * inv_den;
+    double dc_total = under_clamped ? 0.0
+                                    : dot_do_mk * mk_nsq / (2.0 * p * p * s);
     for (size_t h = 0; h < n_heads; h++) {
         const double *bh = heads + h * d_head;
         double w = weights ? weights[h] : (1.0 / (double)n_heads);
         double nsq = wubu_vec_norm_sq(bh, d_head);
         double om = 1.0 - c * nsq;
-        if (om < 1e-7) om = 1e-7;
+        bool om_clamped = false;
+        if (om < 1e-7) { om = 1e-7; om_clamped = true; }
         double gamma = (1.0 + c * nsq) / om;
         double inv_om = 1.0 / om;
         double inv_om2 = inv_om * inv_om;
         double dot_dnum_b = 0.0;
         for (size_t j = 0; j < d_head; j++) dot_dnum_b += (dmk[j] * inv_den) * bh[j];
-
+        /* num_j = sum_h 2*w*b_hj/om_h, denom = sum_h w*(1+c*nsq_h)/om_h.
+         * d/∂c(1/om) = nsq/om^2 and ∂gamma/∂c = 2*nsq/om^2. */
+        if (!om_clamped) dc_total += (2.0 * w * nsq * inv_om2) * (dot_dnum_b + d_denom);
         if (d_weights_out) {
             d_weights_out[h] = (2.0 * inv_om) * dot_dnum_b + gamma * d_denom;
         }
@@ -3064,6 +3072,7 @@ void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const doubl
             }
         }
     }
+    if (d_c_out) *d_c_out = dc_total;
 
     if (num != stack_num) free(num);
     if (mk  != stack_mk)  free(mk);

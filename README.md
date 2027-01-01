@@ -966,6 +966,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: Gate P eval subprocess timeouts are CPU-budgeted and streaming logits match the sequence path for the default-on designs (Ball-SSM, ball-hops ring, growable Loxo-Rel ring with last-row step).
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
+- 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction and curvature `dc` gradient, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0 and `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7, plus an all-on differentiable-subset FD over Einstein curvature ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
 
 ## Training
 
