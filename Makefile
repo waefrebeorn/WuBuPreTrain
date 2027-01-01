@@ -111,6 +111,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_plato_absorb.c \
         src/wubu_euclidparam.c \
         src/wubu_nest_merge.c \
+        src/wubu_shell_merge.c \
         src/wubu_nest_rot.c \
         src/wubu_register.c \
         src/wubu_tiling.c \
