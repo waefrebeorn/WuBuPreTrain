@@ -45,6 +45,7 @@ class FakeKaggleRunner:
         self.calls: list[list[str]] = []
         self.username = "fakeuser"
         self.status_sequence = ["queued", "running", "complete"]
+        self.dataset_status_sequence = ["ready"]
         self.dataset_stage: dict = {}
         self.kernel_metadata: dict = {}
         self.kernel_script = ""
@@ -94,6 +95,14 @@ class FakeKaggleRunner:
                 ),
             }
             return us_mod.CLIRunResult(argv, 0, "dataset created", "")
+        if args[:2] == ["datasets", "status"]:
+            if len(self.dataset_status_sequence) > 1:
+                status = self.dataset_status_sequence.pop(0)
+            else:
+                status = self.dataset_status_sequence[0]
+            return us_mod.CLIRunResult(
+                argv, 0, json.dumps({"status": status, "current_version_number": 1}), ""
+            )
         if args[:2] == ["kernels", "push"]:
             folder = Path(args[args.index("-p") + 1])
             self.kernel_metadata = json.loads(
@@ -758,6 +767,44 @@ class ProviderPathAndUploadValidationTests(unittest.TestCase):
             call for call in runner.calls if call[1:3] == ["datasets", "create"]
         )
         self.assertNotIn("--public", create_call)
+        status_calls = [
+            call for call in runner.calls if call[1:3] == ["datasets", "status"]
+        ]
+        self.assertEqual(len(status_calls), 1)
+
+    def test_kaggle_upload_waits_for_dataset_ingest(self) -> None:
+        runner = FakeKaggleRunner()
+        runner.dataset_status_sequence = ["processing", "ready"]
+        backend = us_mod.KaggleBackend(
+            us_mod.KaggleCLI(binary=Path("/bin/true"), runner=runner)
+        )
+        session = us_mod.KaggleSession(
+            provider_key=us_mod.KAGGLE_PROVIDER_KEY,
+            username="fakeuser",
+            slug="valid-slug",
+            kernel_ref="fakeuser/valid-slug",
+            dataset_ref="fakeuser/valid-slug-data",
+        )
+        original = us_mod.KAGGLE_DATASET_READY_INTERVAL_SEC
+        us_mod.KAGGLE_DATASET_READY_INTERVAL_SEC = 0.0
+        try:
+            backend.upload(session, bundle_bytes=b"bundle", resume_bytes=None)
+        finally:
+            us_mod.KAGGLE_DATASET_READY_INTERVAL_SEC = original
+        status_calls = [
+            call for call in runner.calls if call[1:3] == ["datasets", "status"]
+        ]
+        self.assertEqual(len(status_calls), 2)
+
+    def test_kaggle_kernel_source_waits_for_bundle_mount(self) -> None:
+        source = us_mod._kaggle_kernel_source(
+            argv=["/bin/true"],
+            resume_path="/kaggle/working/checkpoints/resume.wubu",
+            save_path="/kaggle/working/checkpoints/wubu_remote.wubu",
+            env={},
+        )
+        self.assertIn("input_deadline", source)
+        self.assertIn("wubu bundle missing from /kaggle/input", source)
 
 
 if __name__ == "__main__":
