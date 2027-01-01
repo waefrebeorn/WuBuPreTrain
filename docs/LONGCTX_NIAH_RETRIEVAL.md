@@ -246,14 +246,20 @@ Synthetic Context Extension via Retrieval Heads,
   signal per byte); `--window-bytes` fails closed unless every example fits in
   the training window, so a truncated needle/query pair can never be trained.
 * `scripts/wubu_daemon.sh` gains `run_longctx_retrieval_training`: it generates
-  a fresh corpus, resumes `checkpoints/wubu.wubu` with
+  a fresh corpus (`--questions` included), resumes `checkpoints/wubu.wubu` with
   `--ctx-len/--attn-window` = `longctx_window_bytes`, verifies the temporary
-  checkpoint with `wubu_ckpt_tool.py verify`, atomically moves it into place,
-  and appends a `status=longctx` line to `checkpoints/training_log.md`. The
-  stage is driven by `loop_config.json` (defaults: `longctx_every_cycles=20`,
-  `longctx_steps=200`, `longctx_examples=200`, `longctx_val_examples=24`,
-  `longctx_document_bytes=128`, `longctx_needles=2`, `longctx_lr=0.001`,
-  `longctx_batch=4`, `longctx_window_bytes=512`).
+  checkpoint with `wubu_ckpt_tool.py verify`, and then promotes it **only on a
+  matched before/after win**: strictly lower held-out NIAH val BPC and strictly
+  higher same-seed NIAH accuracy than the incumbent, both measured in the same
+  cycle. Otherwise the temporary checkpoint is deleted and the live checkpoint
+  is left untouched (`status=longctx_rejected`). A config with
+  `longctx_window_bytes < longctx_document_bytes` is rejected loudly
+  (`status=longctx_invalid_config`) instead of failing inside the generator
+  every cycle. The stage is driven by `loop_config.json`, with defaults that
+  match the measured protocol below: `longctx_every_cycles=20`,
+  `longctx_steps=1000`, `longctx_examples=600`, `longctx_val_examples=24`,
+  `longctx_document_bytes=64`, `longctx_needles=2`, `longctx_questions=2`,
+  `longctx_lr=0.001`, `longctx_batch=4`, `longctx_window_bytes=384`.
 * `src/wubu_main.c` now applies `--ctx-len` and `--max-ctx` on the resume
   branch too (they were only applied when starting from scratch), so the
   daemon actually trains at the requested window instead of silently inheriting
@@ -262,17 +268,27 @@ Synthetic Context Extension via Retrieval Heads,
   re-derives the one-sided binomial p-value at the 25% four-choice chance
   rate and fails closed unless `n_queries >= 12`, `accuracy_pct >= 50` and
   `p < 0.05` (rejecting forged p-values).
-* `tests/test_longctx_train.py` is regression gate **EB** (wired into
-  `scripts/wubu_regression_eval.sh` and the `scripts/check_all_headers.sh`
-  gate manifest): generator determinism, the window guard, the numeric gate's
-  reject/accept cases, the daemon's config field wiring, and an optional live
-  check via `WUBU_LONGCTX_MEASURE_CKPT`.
+* Gate **EB** (`scripts/wubu_regression_eval.sh`) runs
+  `tests/test_longctx_train.py` and then drives `scripts/wubu_niah_gate.py` as
+  a CLI (`--report`/`--out`) on a measured-baseline fixture, which must exit
+  non-zero; the test itself also checks the CLI exit codes (0 accept / 1
+  reject / 2 unreadable) and that the `--out` verdict file is written. The test
+  covers generator determinism, the window guard, own-haystack needle
+  placement (removing a needle from its own document must break the check),
+  the numeric gate's reject/accept cases, the daemon config field wiring, the
+  exact 10-argument call order of `run_longctx_retrieval_training` (exercised
+  with stub binaries), the promotion gate (a 5/16→5/16 accuracy tie with
+  better BPC must not replace the checkpoint), and the invalid
+  `doc > window` config rejection.
 
 ### Measured before/after on a copy of `wubu.best.wubu`
 
-Protocol: `scripts/wubu_longctx_1m_live.py::run_checkpoint_niah_ruler`, contexts
-`512,1024,2048,4096` bytes, 4 needles per haystack (16 four-way queries), seed
-`20261227`, no context override. Baseline checkpoint sha256 prefix
+Protocol: `scripts/wubu_longctx_1m_live.py::run_checkpoint_niah_ruler`, requested
+context sizes `512,1024,2048,4096` bytes (actual prompt bytes after inserting
+needles: `708,1220,2244,4292`), 4 needles per haystack (16 four-way queries),
+seed `20261227`, no context override; training protocol: 1000 steps, 600
+examples, `document_bytes=64`, 2 needles, 2 questions per haystack,
+`ctx_len=384`, `attn_window=512`, batch 4. Baseline checkpoint sha256 prefix
 `c1f0461ff21d0900` (params `1,201,224`, disk `16,796,610` bytes). Training ran
 on CPU from that copy: 600 steps at `lr=2e-3` then 400 steps at `lr=3e-3`
 (1000 steps, 1,536 tokens/step = 1,536,000 tokens) on a 600-example corpus
@@ -301,8 +317,12 @@ interface). Synthetic-corpus val BPC is single-domain (NIAH); the general
 per-domain BPC table was not re-measured for this lane.
 
 NIAH therefore stays honestly **`CONFIRMED_WEAKNESS`**: the training stage,
-strict numeric gate, and regression gate are live and tested, but the trained
-checkpoint does not clear chance at `p < 0.05`.
+strict numeric gate CLI (invoked from Gate EB) and regression gate are wired
+into the live path and tested, but the trained checkpoint does not clear
+chance at `p < 0.05`. The measured run did not improve accuracy, so the
+daemon promotion gate now rejects such a candidate instead of overwriting the
+best checkpoint; the real training rerun is queued for Hermes in
+`docs/NOW.md` (`## needs-gpu`).
 
 ### Caveats (honest)
 

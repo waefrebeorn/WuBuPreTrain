@@ -154,6 +154,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Projective dimensionality cascade for a nested spatial stack
 - Fix review findings: Discrete connection and parallel-transport consistency across nested shells
 
+## needs-gpu
+- longctx-niah-rerun: run the wired daemon longctx stage on a copy of `/workspace/wubu-live/checkpoints/wubu.best.wubu` (defaults now match the measured protocol: 1000 steps, 600 examples, doc 64, 2 needles, 2 questions, ctx 384, attn 512) and re-measure NIAH with >= 48 mixed queries, same seed before/after, plus per-domain BPC via `scripts/wubu_longctx_1m_live.py` + `scripts/wubu_niah_gate.py --report`. Promotion only happens on a strict matched before/after win; NIAH stays CONFIRMED_WEAKNESS until p < 0.05 on a fresh-seed evaluation.
+
 ## Recent results
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
 - swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
