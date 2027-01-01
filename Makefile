@@ -107,6 +107,7 @@ WUBU_SAN_KNOWN_DEFECTS            ?=
 SAN_ENV := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
 SRCS := src/wubu_plato_key.c \
+        src/wubu_hierarchy_spans.c \
         src/wubu_plato_absorb.c \
         src/wubu_euclidparam.c \
         src/wubu_nest_merge.c \
