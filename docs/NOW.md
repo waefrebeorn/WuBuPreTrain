@@ -160,3 +160,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+- 69a3d00 quat-shell-interp A/B on the RTX 5050 (matched-token receiver/donor checkpoints). The merge is host-side; run the evaluation with `--gpu-backend cuda --gpu-device 0`. Exact commands:
+  - `make -j2 wubu-fast` (CUDA on) and `make -j2 test_wubu_quat_interp && ./test_wubu_quat_interp` (expect `quat_interp: all invariants PASS`).
+  - arm SLERP: `./wubu_fast --nest-into RECV.wubu --nest-from DON.wubu --nest-anchors TRAIN.txt --quat-shell-interp --save /tmp/quat_on.wubu`
+  - arm Euclidean: `./wubu_fast --nest-into RECV.wubu --nest-from DON.wubu --nest-anchors TRAIN.txt --no-quat-shell-interp --save /tmp/quat_off.wubu`
+  - per-domain held-out BPC for both arms (all val sets + fineweb): `./wubu_fast --eval /tmp/quat_on.wubu --val VAL_DOMAIN --fastpath --gpu-backend cuda --gpu-device 0` (and the same for `/tmp/quat_off.wubu`).
+  - efficiency: `python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/quat_on.wubu --val VAL_DOMAIN --tokens 32768 --label quat_on --out /tmp/quat_on.json` (same for off), then `python3 scripts/wubu_efficiency_pareto.py compare /tmp/quat_on.json /tmp/quat_off.json`.
+  - acceptance: merged per-domain BPC <= Euclidean midpoint + 0.005; invariants pass; merge time and checkpoint size <= 1.2x; report `quat interp: slerp=... sclerp=... fallback=...` from the merge line. Current trained checkpoints are d>=64 (Householder nest_rot), so slerp=0 is expected and the outcome is neutral; a live quaternion slice needs a d==4 checkpoint.
