@@ -10,11 +10,14 @@
  */
 #include "wubu_model.h"
 #include "wubu_nest_rot.h"
+#include "wubu_hebb_mem.h"
+#include "wubu_hyper_rl.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -241,11 +244,237 @@ static void test_mp2s_default_composition(void)
     wubu_free(&b);
 }
 
+static size_t phys_layers(const WuBuConfig *cfg)
+{
+    return (cfg->share_every2 != 0u) ? (((size_t)cfg->n_layers + 1u) / 2u)
+                                     : (size_t)cfg->n_layers;
+}
+
+/* The six hidden matrices MP-2S owns per physical layer. */
+static int mp2s_owned_param(const WuBuModel *m, size_t idx)
+{
+    const size_t D = (size_t)m->cfg.d_model;
+    const size_t F = (size_t)m->cfg.d_ff;
+    const size_t L = phys_layers(&m->cfg);
+    for (size_t l = 0; l < L; l++) {
+        const size_t base = m->off_layers + l * m->layer_stride;
+        const size_t offs[6] = {
+            base + m->lo_w_in, base + m->lo_w_decay, base + m->lo_w_out,
+            base + m->lo_w_gate, base + m->lo_w_up, base + m->lo_w_down
+        };
+        const size_t lens[6] = { D * D, D * D, D * D, F * D, F * D, D * F };
+        for (int k = 0; k < 6; k++) {
+            if (idx >= offs[k] && idx < offs[k] + lens[k]) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Full declared default composition (Huginn + K>1 + MP-2S): the MP-2S step
+ * must own exactly the six hidden matrices per layer and leave every other
+ * parameter bit-identical to the AdamW-only control. */
+static void test_mp2s_matrix_ownership(void)
+{
+    WuBuConfig c = small_all_on_cfg();
+    WuBuModel a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    CHECK(c.huginn != 0u && c.n_loops > 1u && c.mp2s != 0u,
+          "default composition has Huginn + K>1 + MP-2S");
+    CHECK(wubu_init(&a, &c, 11u) == 0, "init mp2s-on default model");
+    WuBuConfig c0 = c;
+    c0.mp2s = 0u;
+    CHECK(wubu_init(&b, &c0, 11u) == 0, "init mp2s-off default model");
+
+    uint8_t data[256];
+    const char *pat = "the quick brown fox jumps over the lazy dog. ";
+    size_t plen = strlen(pat);
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)pat[i % plen];
+
+    WuBuTrainConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.steps = 1; tc.batch_size = 1; tc.num_workers = 1;
+    tc.lr_max = 1e-3; tc.lr_min = 1e-4; tc.weight_decay = 0.01;
+    tc.grad_clip = 1.0; tc.eval_every = 100; tc.eval_batches = 1;
+    tc.seed = 42u; tc.opt_type = WUBU_OPT_ADAMW;
+    tc.lr_schedule = WUBU_LR_COSINE;
+    WuBuTrainStats st_a, st_b;
+    memset(&st_a, 0, sizeof(st_a));
+    memset(&st_b, 0, sizeof(st_b));
+    CHECK(wubu_train(&a, data, sizeof(data), data, sizeof(data), &tc, &st_a) == 0,
+          "mp2s-on default train step under Huginn+K>1");
+    CHECK(wubu_train(&b, data, sizeof(data), data, sizeof(data), &tc, &st_b) == 0,
+          "mp2s-off default train step under Huginn+K>1");
+    CHECK(a.mp2s_ctx != NULL, "MP-2S state allocated by default under AdamW");
+
+    size_t nonowned_diff = 0u, owned_diff = 0u;
+    for (size_t i = 0; i < a.n_params; i++) {
+        int differs = memcmp(&a.params[i], &b.params[i], sizeof(float)) != 0;
+        if (!differs) continue;
+        if (mp2s_owned_param(&a, i)) owned_diff++;
+        else nonowned_diff++;
+    }
+    CHECK(nonowned_diff == 0u,
+          "MP-2S update touches no parameter outside the six hidden matrices (non-owned changed=%zu)",
+          nonowned_diff);
+    CHECK(owned_diff > 0u,
+          "MP-2S update changes the owned hidden matrices relative to AdamW (owned changed=%zu)",
+          owned_diff);
+    wubu_free(&a);
+    wubu_free(&b);
+}
+
+/* AdamW (called with muon_active) must skip the six MP-2S-owned matrices. */
+static void test_adamw_excludes_mp2s_matrices(void)
+{
+    WuBuConfig c = small_all_on_cfg();
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    CHECK(wubu_init(&m, &c, 7u) == 0, "init model for AdamW exclusion test");
+    double *grad = (double *)malloc(m.n_params * sizeof(double));
+    double *before = (double *)malloc(m.n_params * sizeof(double));
+    CHECK(grad != NULL && before != NULL, "allocate AdamW exclusion buffers");
+    if (!grad || !before) { free(grad); free(before); wubu_free(&m); return; }
+    for (size_t i = 0; i < m.n_params; i++) {
+        grad[i] = 0.01 * sin((double)(i + 1u));
+        before[i] = (double)m.params[i];
+    }
+    m.step = 1u;
+    if (!m.opt_m) m.opt_m = (float *)calloc(m.n_params, sizeof(float));
+    if (!m.opt_v) m.opt_v = (float *)calloc(m.n_params, sizeof(float));
+    CHECK(m.opt_m != NULL && m.opt_v != NULL, "allocate AdamW moments for exclusion test");
+    if (!m.opt_m || !m.opt_v) { free(grad); free(before); wubu_free(&m); return; }
+    WuBuAdamWConfig cfg = wubu_adamw_config_default();
+    cfg.weight_decay = 0.01;
+    wubu_model_adamw_update_conformal(&m, grad, 1e-3, 1.0, &cfg,
+                                      true /* muon_active */, false, 1.0, 1.0,
+                                      false, 0.0, 0.0);
+    size_t owned_changed = 0u, nonowned_changed = 0u;
+    for (size_t i = 0; i < m.n_params; i++) {
+        int differs = memcmp(&m.params[i], &(float){ (float)before[i] }, sizeof(float)) != 0;
+        if (!differs) continue;
+        if (mp2s_owned_param(&m, i)) owned_changed++;
+        else nonowned_changed++;
+    }
+    CHECK(owned_changed == 0u,
+          "AdamW with muon_active skips the six MP-2S matrices (owned changed=%zu)", owned_changed);
+    CHECK(nonowned_changed > 0u,
+          "AdamW still updates non-MP-2S parameters (non-owned changed=%zu)", nonowned_changed);
+    free(grad);
+    free(before);
+    wubu_free(&m);
+}
+
+/* The Hebbian canary commit must require a strict BPC improvement. */
+static void test_hebb_canary_strict(void)
+{
+    CHECK(wubu_hebb_canary_accepted(1.0, 1.0, 10u) == 0,
+          "Hebbian canary rejects equal BPC (no improvement)");
+    CHECK(wubu_hebb_canary_accepted(1.0, 1.0 + 1e-13, 10u) == 0,
+          "Hebbian canary rejects any regression");
+    CHECK(wubu_hebb_canary_accepted(1.0, 1.0 - 1e-9, 10u) == 1,
+          "Hebbian canary accepts strict BPC improvement");
+    CHECK(wubu_hebb_canary_accepted(1.0, 0.5, 0u) == 0,
+          "Hebbian canary rejects when nothing was learned");
+    CHECK(wubu_hebb_canary_accepted(1.0, NAN, 10u) == 0,
+          "Hebbian canary rejects non-finite post BPC");
+    CHECK(wubu_hebb_canary_accepted(INFINITY, 1.0, 10u) == 0,
+          "Hebbian canary requires a finite pre-update baseline");
+}
+
+/* The hash-chained ledger round-trips append + anchor and rejects tampering. */
+static void test_ledger_roundtrip(void)
+{
+    char base[256], jsonl[300], anchor[300];
+    snprintf(base, sizeof(base), "/tmp/wubu_compose_ledger_%ld", (long)getpid());
+    snprintf(jsonl, sizeof(jsonl), "%s.jsonl", base);
+    snprintf(anchor, sizeof(anchor), "%s.jsonl.anchor", base);
+    unlink(jsonl);
+    unlink(anchor);
+
+    WuBuChainLedger *w = wubu_chain_new();
+    CHECK(w != NULL, "create ledger chain");
+    if (!w) return;
+    for (int i = 0; i < 2; i++) {
+        WuBuChainRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.interaction_id = (uint64_t)(i + 1);
+        rec.admitted = 1u;
+        rec.committed = (i == 0) ? 1u : 0u;
+        rec.rolled_back = (i == 0) ? 0u : 1u;
+        CHECK(wubu_chain_append(w, &rec) == 0, "append ledger row %d", i);
+    }
+    CHECK(wubu_chain_append_jsonl(w, jsonl) == 0, "append ledger rows to jsonl");
+    CHECK(wubu_chain_write_anchor(w, jsonl) == 0, "write ledger anchor");
+    CHECK(wubu_chain_len(w) == 2u, "ledger holds two rows");
+    wubu_chain_free(w);
+
+    WuBuChainLedger *r = wubu_chain_new();
+    CHECK(r != NULL, "reload ledger chain");
+    if (r) {
+        CHECK(wubu_chain_load_jsonl(r, jsonl) == 0, "reload ledger jsonl");
+        CHECK(wubu_chain_len(r) == 2u, "reloaded ledger has two rows");
+        CHECK(wubu_chain_check_anchor(r, jsonl) == 0, "reloaded ledger anchor matches");
+        CHECK(wubu_chain_verify(r) == 1, "reloaded ledger hash chain verifies");
+        WuBuChainRecord got;
+        CHECK(wubu_chain_get(r, 1u, &got) == 0 && got.committed == 0u &&
+              got.rolled_back == 1u, "reloaded row preserves decision fields");
+        wubu_chain_free(r);
+    }
+
+    FILE *ap = fopen(anchor, "r");
+    CHECK(ap != NULL, "anchor file exists after write");
+    if (ap) {
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, ap);
+        fclose(ap);
+        (void)n;
+        FILE *tw = fopen(anchor, "w");
+        if (tw) {
+            fputs("0\n", tw);
+            fclose(tw);
+        }
+        WuBuChainLedger *t = wubu_chain_new();
+        if (t) {
+            CHECK(wubu_chain_load_jsonl(t, jsonl) == 0, "reload for anchor tamper check");
+            CHECK(wubu_chain_check_anchor(t, jsonl) < 0,
+                  "tampered ledger anchor is rejected");
+            wubu_chain_free(t);
+        }
+    }
+    unlink(jsonl);
+    unlink(anchor);
+}
+
+/* The default HyperRL stage must run on the default composition and be finite. */
+static void test_hyper_rl_default_stage(void)
+{
+    WuBuConfig c = small_all_on_cfg();
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    CHECK(wubu_init(&m, &c, 3u) == 0, "init all-on model for default HyperRL stage");
+    WuBuHyperRlModelCfg hcfg;
+    wubu_hyper_rl_model_default_cfg(&hcfg);
+    WuBuHyperRlModelStats hst;
+    memset(&hst, 0, sizeof(hst));
+    int rc = wubu_hyper_rl_model_train(&m, &hcfg, &hst);
+    CHECK(rc == 0, "default HyperRL stage runs on the all-on default model");
+    CHECK(hst.steps_done == hcfg.steps, "default HyperRL stage completes its steps (%u)",
+          (unsigned)hst.steps_done);
+    CHECK(hst.finite == 1, "default HyperRL stage stays finite");
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_defaults_and_nest_grad();
     test_step_token_composition();
     test_mp2s_default_composition();
+    test_mp2s_matrix_ownership();
+    test_adamw_excludes_mp2s_matrices();
+    test_hebb_canary_strict();
+    test_ledger_roundtrip();
+    test_hyper_rl_default_stage();
     printf("[all_designs_compose] pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
