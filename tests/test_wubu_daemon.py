@@ -151,6 +151,11 @@ def _make_repo(base: Path, table: dict) -> Path:
     ckpt_tool.write_text(STUB_CKPT_TOOL)
     ckpt_tool.chmod(0o755)
 
+    shutil.copy2(
+        ROOT / "scripts" / "wubu_daemon_archive.py",
+        repo / "scripts" / "wubu_daemon_archive.py",
+    )
+
     (repo / "checkpoints" / "wubu.wubu").write_text("wubu0\n")
     (repo / "checkpoints" / "wubu.best.wubu").write_text("best\n")
     (repo / "checkpoints" / "stub_table.json").write_text(json.dumps(table))

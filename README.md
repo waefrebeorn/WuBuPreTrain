@@ -10,6 +10,8 @@ Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 20
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
+Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow checkpoints load with deterministic zero-initialized flow tensors so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
+
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; hierarchy-span spans, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
 
