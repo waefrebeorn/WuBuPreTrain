@@ -161,6 +161,25 @@ class FullDevilsAdvocateRegressions(unittest.TestCase):
         self.assertEqual(report["evicted_paged_recall"], 0.0)
         self.assertIsNone(report["paged_recall_gap_pp"])
 
+    def test_eval_logprobs_timeout_scales_with_prompt_bytes(self) -> None:
+        # 36 needle-recall requests with ~2 KB prompts used to get a flat 432 s
+        # budget (12 s/request) and timed out under host load.
+        needle_requests = [
+            {"prompt": "haystack " * 230, "continuation": " PASSKEY-1234"}
+            for _ in range(36)
+        ]
+        timeout = SNIFF.eval_logprobs_timeout_sec(needle_requests)
+        total_bytes = sum(
+            len(r["prompt"].encode("utf-8")) + len(r["continuation"].encode("utf-8"))
+            for r in needle_requests
+        )
+        self.assertGreaterEqual(timeout, total_bytes * SNIFF.EVAL_LOGPROBS_PER_BYTE_SEC)
+        self.assertGreater(timeout, 12.0 * len(needle_requests))
+        # Short prompts keep the flat floors so ordinary batches are unchanged.
+        short_requests = [{"prompt": "What is 7 * 8? Answer:", "continuation": " 56"}]
+        self.assertEqual(SNIFF.eval_logprobs_timeout_sec(short_requests),
+                         SNIFF.EVAL_LOGPROBS_MIN_TIMEOUT_SEC)
+
     def test_repo_wiring_and_honesty_audits_pass(self) -> None:
         self.assertTrue((REPO_ROOT / "obj" / "fast" / "src" / "wubu_main.o").is_file(),
                         "run make fast before this strict audit")

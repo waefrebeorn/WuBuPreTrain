@@ -60,6 +60,12 @@ CONSTRAINT_CHANCE_ALPHA = 0.05
 # model can show a 50pp static-vs-procedural gap by luck alone.  Use a larger
 # balanced sample so the generalisation gap gate measures a real difference.
 ARITHMETIC_GAP_ITEMS = 64
+# Wall-clock budget for one --eval-logprobs batch.  Every prompt+continuation
+# byte is one forward step, so a fixed per-request budget starves 2 KB needle
+# prompts under host load.  Budget from both request count and byte work.
+EVAL_LOGPROBS_MIN_TIMEOUT_SEC = 180.0
+EVAL_LOGPROBS_PER_REQUEST_SEC = 12.0
+EVAL_LOGPROBS_PER_BYTE_SEC = 0.02
 
 TAUTOLOGY_ASSERT_PATTERNS = (
     re.compile(r"\bassert\s*\(\s*(?:1|0\s*==\s*0|1\s*==\s*1|true|TRUE)\s*\)"),
@@ -573,6 +579,25 @@ def _mc_prompt(prompt: str, choices: list[str]) -> str:
     return "\n".join(lines)
 
 
+def eval_logprobs_timeout_sec(requests) -> float:
+    """Wall-clock budget for one --eval-logprobs batch.
+
+    Each prompt and continuation byte costs one sequential model step, so long
+    prompts need a proportional budget to survive host contention without
+    lowering any numeric gate.
+    """
+    total_bytes = sum(
+        len(str(request.get("prompt", "")).encode("utf-8"))
+        + len(str(request.get("continuation", "")).encode("utf-8"))
+        for request in requests
+    )
+    return max(
+        EVAL_LOGPROBS_MIN_TIMEOUT_SEC,
+        EVAL_LOGPROBS_PER_REQUEST_SEC * len(requests),
+        EVAL_LOGPROBS_PER_BYTE_SEC * total_bytes,
+    )
+
+
 def evaluate_choice_predictions(bin_path, checkpoint, prompt_choices) -> list[int]:
     """Score each option with wubu_fast --eval-logprobs and return argmax indices.
 
@@ -596,7 +621,7 @@ def evaluate_choice_predictions(bin_path, checkpoint, prompt_choices) -> list[in
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=max(180, 12 * len(requests)),
+        timeout=eval_logprobs_timeout_sec(requests),
         check=False,
     )
     if completed.returncode != 0:
