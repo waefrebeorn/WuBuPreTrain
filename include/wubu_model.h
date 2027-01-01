@@ -243,6 +243,14 @@ typedef struct WuBuConfig {
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
     uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
+    /* Per-level low-rank tangent flow field F_i(v) = v + MLP_i(v) on the
+     * tangent space at the origin, applied before the inter-level transition.
+     * 1 = learned bottleneck MLP, 2 = identity-flow matched-parameter control,
+     * 0 = off.  tangent_flow_rank sets the bottleneck rank and
+     * tangent_flow_gain scales the flow residual. */
+    uint32_t tangent_flow;
+    uint32_t tangent_flow_rank;
+    float    tangent_flow_gain;
     /* Golden-ratio nested-shell curvature ladder (off by default: shell_scale=1.0).
      * shell_scale > 0 and != 1 initializes per-shell curvature c_l = 2*c_min_base*shell_scale^l
      * (preserving the layer curvature floor), and shell_spread_lambda > 0 adds an exact
@@ -365,6 +373,8 @@ typedef struct WuBuModel {
     size_t         lo_log_beta_attn;
     /* Per-layer learned SO(d) nest transition parameters (SIZE_MAX when off) */
     size_t         lo_nest_rot;
+    /* Per-layer low-rank tangent flow parameters (SIZE_MAX when off) */
+    size_t         lo_tangent_flow;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */

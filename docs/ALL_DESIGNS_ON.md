@@ -16,6 +16,7 @@ reported evidence, not as a gate.
 | Geodesic shared input/output decoding | `--geodesic-decode` / `geodesic_decode` | ON (`1`) | replaces `lm_head`, CPU+CUDA | mean paired +0.0083 BPC, CI [0.0040,0.0126]; latency 0.56 -> 0.91 s/tok (`docs/GEODESIC_SHARED_DECODING.md`) |
 | Hyperbolic RMSNorm | `--hyp-rmsnorm` / `hyp_rmsnorm` | ON (`1`) | every layer, CPU+CUDA | mean -0.0004 BPC (CI upper +0.0017), ~13% slower (`docs/MATH_HYP_GEOM.md`) |
 | Hyperbolic Poincare/Riemannian RoPE | `--hyp-rope` / `hyp_rope` | ON (`1`) | per-head attention, CPU+CUDA | norm+rope +1.9653 BPC (`docs/MATH_HYP_GEOM.md`) |
+| Per-level low-rank tangent flow field | `--tangent-flow` / `tangent_flow` | ON (`1`, rank 8, gain 1.0) | level processing before inter-level transition, CPU+CUDA | GPU A/B queued in `docs/NOW.md` (`docs/TANGENT_FLOW_FIELD.md`) |
 | Layer-to-layer curvature transport | `--layer-transport` / `layer_transport` | ON (`1`) | residual stream CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | 3-seed neutral, latency +1-55% (`docs/LAYER_CURVATURE_TRANSPORT.md`) |
 | Learned SO(d) nest transition | `--nest-transition` / `nest_transition` | ON (`1`, learned rotation) | per-slot residual CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | A/B kept as evidence only (`docs/NEST_TRANSITION.md`) |
 | Curvature token router (H/E/S) | `--curv-router 2` / `curv_router` | ON (`2`) | dedicated per-layer router block, CPU+CUDA | 3 seeds, 2M tokens: no win (`docs/CURVATURE_TOKEN_ROUTER.md`) |

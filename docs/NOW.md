@@ -160,3 +160,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- `swarm-l375-math-nest-tangent-flow`: matched-token GPU A/B for the per-level low-rank tangent flow field (learned flow `--tangent-flow` vs matched-parameter identity-flow control `--tangent-flow-identity`, both with the default all-designs `--tangent-flow-rank 8 --tangent-flow-gain 1.0`), seeds 42/43/44, >= 2,000,000 tokens/seed, held-out per-domain BPC on `data/wubu_val.txt` and a fixed FineWeb slice. Exact command (commit `COMMIT_SHA`):
+  `make -j2 wubu-fast`
+  `for s in 42 43 44; do for arm in flow ident; do flag=--tangent-flow; [ $arm = ident ] && flag=--tangent-flow-identity; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --val-domains data/val_fineweb_edu.txt --scale tiny --steps 1000 --batch 32 --workers 2 --seed $s --gpu-backend cuda --gpu-device 0 $flag --tangent-flow-rank 8 --tangent-flow-gain 1.0 --save /tmp/wubu_tf_${arm}_${s}.wubu; done; done`
+  `for s in 42 43 44; do for arm in flow ident; do ./wubu_fast --load /tmp/wubu_tf_${arm}_${s}.wubu --eval data/wubu_val.txt --val-domains data/val_fineweb_edu.txt; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/wubu_tf_${arm}_${s}.wubu --val data/wubu_val.txt --seed $s --label tf_${arm}_${s} --out /tmp/wubu_tf_${arm}_${s}.json; done; done`
+  `python3 scripts/wubu_efficiency_pareto.py compare --baseline /tmp/wubu_tf_ident_42.json --json /tmp/wubu_tf_ident_42.json /tmp/wubu_tf_flow_42.json ...`
+  Win threshold: mean paired BPC <= -0.008 (flow minus identity), 95% CI upper < 0, no domain worse than +0.008, max_bn2 < 0.95, matched-parameter Pareto win. Report per-domain BPC (never only pooled). See `docs/TANGENT_FLOW_FIELD.md`.

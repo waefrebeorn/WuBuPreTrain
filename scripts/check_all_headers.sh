@@ -64,7 +64,6 @@ STDERR_TAIL_BYTES = 2048
 MANIFEST = {
     "schema": MANIFEST_SCHEMA,
     "headers": [
-
         "wubu_aether_sync.h",
         "wubu_ball_attn.h",
         "wubu_ball_linsep.h",
@@ -189,6 +188,7 @@ MANIFEST = {
         "wubu_space.h",
         "wubu_speech_duplex.h",
         "wubu_sphere_layers.h",
+        "wubu_tangent_flow.h",
         "wubu_tiling.h",
         "wubu_vision.h",
         "wubu_wizard_distill.h",
@@ -218,6 +218,7 @@ MANIFEST = {
         "EE",
         "EF",
         "EG",
+        "EH",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
