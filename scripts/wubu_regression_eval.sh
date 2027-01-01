@@ -3449,7 +3449,7 @@ PYVAL
        --scale-energy-floor 0.90 --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
      "$FAST_BIN" --family-scale --load "$fam_grown" --save "$fam_back" \
        --val "$SMOKE_TXT" --family-target-layers 2 --family-target-ff 128 \
-       --family-target-loops 1 --family-report "$fam_back_rep" \
+       --family-target-loops 2 --family-report "$fam_back_rep" \
        --scale-max-bpc-delta 0.05 --scale-energy-floor 0.90 \
        --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
      python3 - "$fam_grown_rep" "$fam_back_rep" "$CFG_BN2_MAX" <<'PYFAM'
@@ -5795,6 +5795,17 @@ gate_FG() {
   fi
 }
 
+gate_FM() {
+  gate_begin FM local
+  local log="${GATE_TMP}/math_inventory_refs.log"
+  if python3 tests/test_math_inventory_refs.py >"$log" 2>&1; then
+    gate_pass "Gate FM: math inventory live-path symbol anchors resolve and match verified constructs" FM
+  else
+    tail -n 40 "$log" >&2
+    gate_fail FM "Gate FM: math inventory live-path reference content check failed" E_MATH_INVENTORY
+  fi
+}
+
 gate_FH() {
   gate_begin FH local
   local dir="${GATE_TMP}/fh"
@@ -6030,9 +6041,20 @@ gate_EG() {
   fi
 }
 
+gate_EI() {
+  gate_begin EI local
+  local log="${GATE_TMP}/gpu_link_gate.log"
+  if bash tests/test_gpu_link_gate.sh >"$log" 2>&1 && grep -q "^RESULT pass=.* fail=0$" "$log"; then
+    gate_pass "Gate EI: GPU link gate fails closed on zero host symbols, rejects missing/non-T helpers, resolves T TUs with archive flags, standalone self-test, trunk gate refusal (G5)" EI
+  else
+    tail -n 60 "$log" >&2 || true
+    gate_fail EI "Gate EI: GPU link gate regression failed" E_GPU_LINK_GATE
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [EI]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"

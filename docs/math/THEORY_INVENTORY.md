@@ -6,6 +6,11 @@ file, including `WuBu_Nesting.pdf` via `pdftotext`, `WuBuHypCD.tex`, `power_towe
 cross-checked against the live WuBuPreTrain tree at `ea7cc84`. This is an audit, not
 a measured quality claim. Audit date: 2026-12-30.
 
+**Citation convention:** every `src/...:line` citation in this file is
+base-commit-relative to `ea7cc84`; merged source changes shift line numbers, so the
+named symbol (`fast_exp_map_zero_sc`, `wubu_hclip_tangent`, `conf_reg_loss`, ...) is
+authoritative and the line number is the historical anchor.
+
 Status vocabulary (same as `docs/MATH_GAP_MAP.md`):
 
 - **WIRED**: reached by the normal byte-LM trainer/inference path or an explicit live
@@ -27,7 +32,7 @@ vector equation) and is cited separately for those equations.
 | # | Definition / equation / theorem | Source | WuBuPreTrain wiring | Status | Expected effect |
 |---|---|---|---|---|---|
 | 1 | Poincaré ball `H^n = {x: \|\|x\|\| < 1}` with conformal metric `g_x = 4⟨v,w⟩/(1-\|\|x\|\|²)²` | `WuBuMath/lean/WubuProofs/PoincareBall.lean:4-10,17-18,30-55`; `docs/theory/math_viz/01_nested_hyperbolic_spaces.py:16-24` | `src/wubu_model.c:1793` (`fast_exp_map_zero_sc`), ball-norm limit `include/wubu_model.h:66` | **WIRED** | baseline geometry; any change must preserve it |
-| 2 | Geodesic distance from origin `d(0,x) = 2·arctanh(\|\|x\|\|) = log((1+r)/(1-r))` | `PoincareBall.lean:20-28`; `01_nested_hyperbolic_spaces.py:22-24` | distance/confidence loss `src/wubu_model.c:8308-8333` | **WIRED** | BPC via confidence regularizer; readout geometry |
+| 2 | Geodesic distance from origin `d(0,x) = 2·arctanh(\|\|x\|\|) = log((1+r)/(1-r))` | `PoincareBall.lean:20-28`; `01_nested_hyperbolic_spaces.py:22-24` | geodesic vocabulary readout `src/wubu_model.c:3268-3325` (`wubu_geo_*`), confidence term `conf_reg_loss` `src/wubu_model.c:6146-6214` | **WIRED** | BPC via confidence regularizer; readout geometry |
 | 3 | Curvature scaling `d_c(0,x) = d(0,x)/√c` (corrected 2026-07-10 after a false lemma) | `PoincareBall.lean:65-92` | `sqrt_c` scaling in `src/wubu_model.c:5988,6078` and curvature transport `src/wubu_space.c:514-560` | **WIRED** | BPC when per-layer/per-head curvature changes |
 | 4 | Curvature-c Euclidean radius `r_e = tanh(√c·R/2)` | `PoincareBall.lean:94-130` | `fast_exp_map_zero_sc` `src/wubu_model.c:1793-1798` | **WIRED** | numerically stable boundary handling |
 | 5 | 1-D Möbius addition with curvature `c` and exact ball preservation `(x⊕_c y)² < 1/c` | `WuBuMath/lean/WubuProofs/MobiusAdd.lean:13-36` | fused Möbius add `src/wubu_model.c:1800-1812`, backward `:1836-1865`, layer use `:6160-6185` | **WIRED** | core hidden-state transition |
@@ -108,7 +113,7 @@ vector equation) and is cited separately for those equations.
 | 50 | Lazarus crash recovery: stored `(soul,echo)` recovers `Σg` | `HolographicOptimizer.lean:228-233` | generic checkpoint resume exists (`src/wubu_model.c:14475` config KV), but no soul/echo state | **MISSING** | G2/G5; no BPC effect |
 | 51 | Symplectic Euler reading `H(q,p) = H₀ + H₁(p mod 2π)` and `{Σq,Σr}=1` | `math_viz/06_symplectic_optimizer.py:1-55` | none | **MISSING** | optimizer dynamics; speculative |
 | 52 | Riemannian Adam / metric-aware Muon on ball parameters | `WuBuMath/include/wubu_radam.h`, `wubu_riemannian_adam.h`; `docs/RIEMANNIAN_READOUT_ADAM.md` | `wubu_radam_step` `src/wubu_space.c:2450`; full-row `wubu_riem_adamw_rows_step` `src/wubu_riemann_opt.c:1482` (flag off, CPU pilot neutral) | **PARTIAL** | BPC if retuned; pilot neutral |
-| 53 | Conformal gradient clipping / curvature LR scaling | `wubu_hclip.h`; `docs/RIEMANNIAN_READOUT_ADAM.md` | `src/wubu_model.c:9666,9718` | **WIRED** | stability |
+| 53 | Conformal gradient clipping / curvature LR scaling | `wubu_hclip.h`; `docs/RIEMANNIAN_READOUT_ADAM.md` | `wubu_hclip_tangent` call `src/wubu_model.c:10111` | **WIRED** | stability |
 
 ## 8. Power tower and nested radial coordinates
 
@@ -140,18 +145,28 @@ vector equation) and is cited separately for those equations.
 
 Of the 64 catalogued items (excluding 4 **N/A** non-model physics/algebra results):
 
-- **WIRED**: 8 (Poincaré foundations, Möbius, curvature scaling, learnable bounded
-  curvature, curvature floors, conformal clipping; φ floor/init is WIRED as init only).
-- **PARTIAL**: 15 (nested chain, tangent log-map/transport, transition mapping, hierarchical
-  flow, aggregation, temporal stack, parallel transport, Riemannian optimizer, MLA
-  helper, meta-control, anisotropy, etc.).
-- **PRESENT-UNWIRED**: 13 (SO(n) rotation, simultaneous rotation, full transition,
-  relative vectors, descriptor, spread, fibre bundle SO/connection, holographic
-  decomposition, soul/echo, and the owner C11 `wubu_nest.c` reference).
-- **MISSING**: 24 (learnable scale `s_i`, scale-aware exp equation 1, metric-preserving
-  nesting condition, boundary sub-manifolds, `Proc_i`, intra-level tangent flow,
-  WuBu-S/WuBu-T/heads, connection curvature, Lazarus recovery, resonance gating,
-  nested radial encoding, Wubu-S projective cascade, etc.).
+- **WIRED**: 9 (rows 1-6, 11, 14, 53: Poincaré foundations, Möbius, curvature
+  scaling, learnable bounded curvature, curvature floors, conformal clipping; φ
+  floor/init is WIRED as init only).
+- **PARTIAL**: 14 (rows 7, 8, 13, 19, 22, 25, 26, 37, 47, 52, 59, 60, 63, 64: nested
+  chain, tangent log-map/transport, transition mapping, hierarchical flow,
+  aggregation, temporal stack, parallel transport, Riemannian optimizer, MLA helper,
+  meta-control, anisotropy, etc.).
+- **PRESENT-UNWIRED**: 11 (rows 18, 20, 21, 23, 24, 27, 30, 32, 42, 48, 49: nested
+  isometric transition, SO(n) rotation, simultaneous rotation, full transition,
+  relative vectors, transition algorithm, descriptor, spread, fibre bundle SO,
+  holographic decomposition, soul/echo).
+- **MISSING**: 26 (rows 9, 10, 12, 15, 16, 17, 28, 29, 31, 33, 34, 35, 36, 38, 39, 40,
+  41, 43, 44, 45, 46, 50, 51, 54, 61, 62: learnable scale `s_i`, scale-aware exp
+  equation 1, metric-preserving nesting condition, boundary sub-manifolds, `Proc_i`,
+  intra-level tangent flow, WuBu-S/WuBu-T/heads, connection curvature, Lazarus
+  recovery, resonance gating, nested radial encoding, etc.).
+- **N/A**: 4 (rows 55-58: machine-checked power-tower analysis and the Wubu Normal
+  Form physics formalism; non-model results).
+
+The four per-status lists above are generated from the Status column of the tables;
+the regression test `tests/test_theory_inventory.py` re-counts the tables and fails if
+these totals drift.
 
 The decisive fact for G1 is unchanged from `docs/MATH_GAP_MAP.md` but is now sharper:
 **the actual WuBu Nesting transition — `T̃_i ∘ R_i` with simultaneous rotation of the
