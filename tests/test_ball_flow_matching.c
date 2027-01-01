@@ -216,6 +216,18 @@ static void test_hidden_and_param_grad_finite_difference(void)
         double ana = gb[k];
         double err = fabs(num - ana) / fmax(1e-3, fabs(num));
         if (err > max_p_err) max_p_err = err;
+        saved = wt[k];
+        wt[k] = saved + eps;
+        lp = wubu_ball_flow_loss_bwd(w, b, wt, h, T, D, c, 0.05, 123ULL, 2,
+                                      NULL, NULL, NULL, NULL, 0, &off);
+        wt[k] = saved - eps;
+        lm = wubu_ball_flow_loss_bwd(w, b, wt, h, T, D, c, 0.05, 123ULL, 2,
+                                      NULL, NULL, NULL, NULL, 0, &off);
+        wt[k] = saved;
+        num = (lp - lm) / (2.0 * (double)eps);
+        ana = gwt[k];
+        err = fabs(num - ana) / fmax(1e-3, fabs(num));
+        if (err > max_p_err) max_p_err = err;
     }
     CHECK(max_p_err < 2e-2, "velocity-network parameter gradients match finite differences");
 }
