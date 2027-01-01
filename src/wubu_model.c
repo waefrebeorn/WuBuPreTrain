@@ -7990,6 +7990,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             g_ffn_capture_rows[p] = have;
         }
         if (m->cfg.curv_moe_experts > 0u) {
+            wubu_moe_capture_set_layer((uint32_t)l);
             WuBuCurvMoECfg moe_cfg;
             WuBuCurvMoEParams moe_par;
             WuBuCurvMoECache *moe_cache = NULL;
@@ -14812,6 +14813,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
         }
         if (m->cfg.curv_moe_experts > 0u) {
+            wubu_moe_capture_set_layer((uint32_t)l);
             float moe_rr = 0.0f;
             if (m->cfg.hyp_rmsnorm != 0u)
                 hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1u, D, c,

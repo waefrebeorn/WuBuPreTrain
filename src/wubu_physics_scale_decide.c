@@ -268,7 +268,11 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
                                  sig_loss;
         if (force_shrink) direction = -1;
         else if (force_grow) direction = 1;
-        else if (want_shrink && (!want_grow || (sig_bn2 && !grow_strong)))
+        else if (want_shrink &&
+                 (!want_grow ||
+                  (sig_bn2 && !grow_strong) ||
+                  ((sig_rank_lo || sig_loss_lo) &&
+                   !sig_rank_hi && !sig_ent_hi)))
             direction = -1;
         else if (want_grow) direction = 1;
         else if (want_shrink) direction = -1;
