@@ -160,3 +160,25 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- `riem_embed_adam` matched-token GPU A/B (code 85be291 + `/tmp/wubu_swarm/...` CLI disable `--no-riem-embed-adam`): no GPU is free on the swarm host. Hermes on the RTX 5050, 2,000,000 tokens per seed (`--steps 977 --batch 16 --ctx-len 128` = 2,048 tok/step), seeds 42/43/44, fixed held-out `data/wubu_val.txt` and fixed `data/fineweb_val.txt` slice, 32,768 eval tokens, exactly:
+
+  ```bash
+  for s in 42 43 44; do
+    ./wubu_fast --train data/wubu_train.txt --scale base --steps 977 --batch 16 --workers 4 \
+      --ctx-len 128 --lr 5.0e-3 --seed $s --gpu-backend cuda --gpu-device 0 \
+      --no-riem-embed-adam --save /tmp/riem_ab_base_$s.wubu --save-opt
+    ./wubu_fast --train data/wubu_train.txt --scale base --steps 977 --batch 16 --workers 4 \
+      --ctx-len 128 --lr 5.0e-3 --seed $s --gpu-backend cuda --gpu-device 0 \
+      --riem-embed-adam --save /tmp/riem_ab_riem_$s.wubu --save-opt
+    ./wubu_fast --eval /tmp/riem_ab_base_$s.wubu --val data/wubu_val.txt
+    ./wubu_fast --eval /tmp/riem_ab_riem_$s.wubu --val data/wubu_val.txt
+    python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/riem_ab_base_$s.wubu --val data/wubu_val.txt --seed $s --out /tmp/riem_ab_base_$s.json
+    python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/riem_ab_riem_$s.wubu --val data/wubu_val.txt --seed $s --out /tmp/riem_ab_riem_$s.json
+  done
+  python3 scripts/wubu_efficiency_pareto.py compare --baseline /tmp/riem_ab_base_42.json /tmp/riem_ab_riem_42.json
+  ```
+
+  Win threshold: mean paired delta BPC <= -0.010 with 95% CI upper < 0 at matched tokens, params and seed; report per-domain BPC (wubu_val, shakespeare, plato, literature, code, fineweb) plus params, resident/disk bytes, energy/token and latency/token.

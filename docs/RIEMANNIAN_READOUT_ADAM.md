@@ -7,7 +7,8 @@ the required GPU A/B is queued in `docs/NOW.md` under `## needs-gpu`).
 
 ## What changed
 
-- `WuBuConfig.riem_embed_adam` (default `0`) and CLI `--riem-embed-adam`.
+- `WuBuConfig.riem_embed_adam` (preset default `1`, ALL DESIGNS ON) with CLI
+  `--riem-embed-adam` / `--no-riem-embed-adam` (the latter for matched A/B controls).
 - `wubu_riem_adamw_rows_step()` in `src/wubu_riemann_opt.c` treats every
   vocabulary row of `tok_emb` and the retained untied `lm_w` readout as a
   point in `B_c^d` with `c = c_min_base`:

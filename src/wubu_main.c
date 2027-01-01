@@ -3151,7 +3151,7 @@ static void print_usage(const char *prog)
            "             [--family-scale] [--family-target-params N] [--family-target-layers N]\n"
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
-           "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--curriculum]\n"
+           "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--no-riem-embed-adam] [--curriculum]\n"
            "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
            "             [--block-probe] [--block-probe-steps N] [--block-probe-dist-min F]\n"
            "             [--block-probe-tol F] [--block-probe-seq-len N] [--block-probe-seed N]\n"
@@ -5808,6 +5808,7 @@ int main(int argc, char **argv)
     bool   normuon            = false;
     bool   riem_adam          = false;
     bool   riem_embed_adam    = false;
+    bool   riem_embed_adam_off = false;
     bool   geo_audit          = false;
     uint32_t geo_audit_every  = 0u;
     bool   has_geo_audit_every = false;
@@ -7354,6 +7355,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
         else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
+        else if (strcmp(argv[i], "--no-riem-embed-adam") == 0)      riem_embed_adam_off = true;
         else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
         else if (strcmp(argv[i], "--block-probe") == 0)            block_probe = true;
         else if (strcmp(argv[i], "--block-probe-steps") == 0 && i + 1 < argc) {
@@ -8860,6 +8862,7 @@ int main(int argc, char **argv)
             if (has_lorentz_mix_init)    cfg.lorentz_mix_init   = lorentz_mix_init;
             if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
+            if (riem_embed_adam_off)     cfg.riem_embed_adam      = 0u;
             if (geo_audit)               cfg.geo_audit            = 1u;
             if (has_geo_audit_every)     cfg.geo_audit_every      = geo_audit_every;
             if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;
