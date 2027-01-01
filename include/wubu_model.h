@@ -274,6 +274,10 @@ typedef struct WuBuConfig {
     float    geodesic_tau_min;         /* lower clamp for the learned tau */
     float    geodesic_tau_max;         /* upper clamp for the learned tau */
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
+    /* On-manifold ball flow-matching auxiliary objective (all-designs default ON). */
+    float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
+    uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */
+    float    ball_flow_noise;          /* tangent-noise sigma on the ball (CLI --ball-flow-noise) */
 } WuBuConfig;
 
 /* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
@@ -397,6 +401,10 @@ typedef struct WuBuModel {
     /* Lorentz readout mixture scalars (always allocated so A/B arms match parameter count) */
     size_t         off_lorentz_mix;      /* [1] mixture logit g = sigmoid(param) */
     size_t         off_lorentz_scale;    /* [1] multiplicative logit scale for the Lorentz branch */
+    /* On-manifold ball flow matching velocity network offsets (SIZE_MAX when off) */
+    size_t         off_flow_w;           /* [D * D] velocity linear map */
+    size_t         off_flow_b;           /* [D] velocity bias */
+    size_t         off_flow_wt;          /* [D] time-conditional velocity slope */
     /* Hybrid Ball-SSM per-layer parameter offsets (SIZE_MAX when cfg.ssm_mask == 0) */
     size_t         lo_ssm_contraction_w;
     size_t         lo_ssm_contraction_b;
