@@ -145,32 +145,34 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Follow up Hermes: laptop-train (editing README.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
-- Fix failing gate G
-- Fix byte-patch raw baseline diverging under all-on defaults
-- Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
-- Learnable per-level scale s_i in the scale-aware exp/log maps (editing include/wubu_model.h, include/wubu_space.h, src/wubu_main.c, src/wubu_model.c, src/wubu_space.c)
-- Discrete connection and parallel-transport consistency across nested shells (editing Makefile, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Projective dimensionality cascade for a nested spatial stack
+- Learnable per-level scale s_i in the scale-aware exp/log maps
 - Fix failing gate AJ (editing src/wubu_wizard_distill.c)
-- Fold carry/b78b7ab1ca into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md)
-- Fix review findings: Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k}
-- Golden-ratio / log-complexity curvature and scale scheduling (editing Makefile, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation
-- Fix review findings: Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection (editing include/wubu_nest_merge.h, include/wubu_shell_merge.h, scripts/wubu_regression_eval.sh, src/wubu_nest_merge.c, src/wubu_shell_merge.c)
-- Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging (editing tests/test_geodesic_path.c)
-- Fix review findings: Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_MEMORY_INDEX.md, docs/NOW.md)
-- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
+- Golden-ratio / log-complexity curvature and scale scheduling (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md, docs/MERGE_LOG.md)
+- Fix review findings: Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation (editing docs/QUAT_SHELL_INTERP.md, src/wubu_quat_interp.c, tests/test_wubu_quat_interp.c)
+- Fix review findings: Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection
+- Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging (editing include/wubu_riemann_opt.h, src/wubu_aether_sync.c, src/wubu_nest_merge.c, src/wubu_riemann_opt.c, test_geodesic_path)
+- Fix review findings: Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_MEMORY_INDEX.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
+- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main
+- Dual WuBu-S / WuBu-T nesting for video and audio modalities (editing include/wubu_omni_unify.h, include/wubu_st_nest.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu)
+- Fix review findings: Learnable level descriptor ld_i and spread parameter sigma_i as next-level context (editing docs/NEST_DESCRIPTOR_SPREAD.md, src/wubu_gpu_kernels.cu, src/wubu_model.c, tests/test_nest_desc.c)
+- Fix review findings: Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level (editing Makefile, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu)
+- Anisotropic resonant gating of nested levels (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- Iterated-log radial positional and scale feature (power-tower allegory, bounded claim) (editing README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md, docs/math/THEORY_INVENTORY.md)
+- Gyromidpoint aggregation in live ball attention (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- Fix review findings: Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck (editing include/wubu_model.h, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, src/wubu_model.c)
+- Fix review findings: Follow up Hermes: laptop-train (editing include/wubu_model.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, src/wubu_model.c)
+- Fix review findings: Projective dimensionality cascade for a nested spatial stack
+- Fix review findings: Discrete connection and parallel-transport consistency across nested shells
 
 ## Recent results
-- swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
-- swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)
-- swarm_l371_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC shell_spread_lambda_default 0.0 -> 1.0 (GPU A/B queued in docs/NOW.md) (worker-reported)
-- swarm_l364_math_dasgupta_shell_merge: GOAL G2 | OUTCOME infra | METRIC shell-merge-order-ab not_run -> queued_needs_gpu (Gate FM pass: n_internal=3, cost 4.60<8.20, root_bn2=0.0014) (worker-reported)
-- swarm_l365_math_slerp_checkpoint_interp: GOAL G2 | OUTCOME neutral | METRIC quat_shell_interp_invariants 0 -> 1 (deterministic d==4 merge routed SLERP; trained d>=64 A/B queued in docs/NOW.md needs-gpu) (worker-reported)
-- swarm_l368_audit_X_1798800280: GOAL G5 | OUTCOME win | METRIC gate_x_absorb_bpc_gain -0.094635 -> 0.000000 (worker-reported)
-- swarm_l374_math_nest_descriptor_spread: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_desc_bpc unmeasured -> queued_needs-gpu (worker-reported)
-- swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
-- swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
 - swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_gyromid_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
+- swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
+- swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
+- swarm_l366_bytepatch_allon_diverge: GOAL G5 | OUTCOME win | METRIC bytepatch_raw_step1_grad_norm 1.36e13 -> 3.19 (worker-reported)
+- swarm_l370_math_ball_vae_kl_latent: GOAL G1 | OUTCOME neutral | METRIC ball_vae_gate_checks 0 -> 21 (21/21 pass; matched-token GPU A/B queued under docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l382_port_b78b7ab1: GOAL G5 | OUTCOME win | METRIC build_ok 0 -> 1 (worker-reported)
+- swarm_l287_hermes_8273324566: GOAL G4 | OUTCOME win | METRIC entail_cone_pair_grad_max 18.27 -> 0.64 (worker-reported)
+- swarm_l384_math_nest_boundary_relative_fix: GOAL G1 | OUTCOME win | METRIC nest_boundary_reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
+- swarm_l379_math_nest_fiber_connection: GOAL G1 | OUTCOME neutral | METRIC connection_fd_gate_checks 0 -> 1 (paired BPC A/B queued under needs-gpu) (worker-reported)
