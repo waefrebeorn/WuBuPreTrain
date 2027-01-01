@@ -1,0 +1,15 @@
+{
+  "rung": 3,
+  "name": "rung3_150m",
+  "params": 150000000,
+  "planning_tokens": 3000000000,
+  "shape": {"n_layers": 12, "d_model": 768, "ctx_len": 131072, "vocab": "byte", "vocab_size": 256},
+  "resident_fp32_bytes": 600000000,
+  "train_state_lower_bound_bytes": 2400000000,
+  "context_path": "128K",
+  "feasibility_rtx5050_8gb": "150M fits; measure activation/gradient-checkpoint fit",
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 16>=12", "WUBU_CKPT_MAX_BYTES": "ok", "cuda_attn_window_le_64": "blocked if window>64"},
+  "seeds": [42, 43, 44],
+  "status": "unmeasured",
+  "schema": "wubu.scale_ladder.rung/1"
+}
