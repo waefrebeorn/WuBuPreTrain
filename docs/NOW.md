@@ -150,6 +150,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/math/THEORY_INVENTORY.md, research/math_cards_theory.json)
 
 ## Recent results
+- swarm_l326_port_f04bb42b: GOAL G5 | OUTCOME win | METRIC cuda_merge_build_errors 100+ -> 0 (merged f04bb42 into main keeping entropy guard + ball contract/d_bf/conformal_lr_floor; removed 3 stray closing braces in src/wubu_gpu_kernels.cu) (worker-reported)
 - swarm_l283_audit_V_1798738807: GOAL G5 | OUTCOME win | METRIC Gate V needle eval-logprobs timeout budget 432s -> 1512s (worker-reported)
 - swarm_l284_trunk_gpu_link_gate: GOAL G5 | OUTCOME win | METRIC gpu_link_check_checked_symbols 0 -> 2 (unresolved 0, merge refused on unresolved) (worker-reported)
 - swarm_l288_hermes_8273163278: GOAL G4 | OUTCOME infra | METRIC unresolved_host_symbols_in_libwubu_gpu 1 -> 0 (worker-reported)
