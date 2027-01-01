@@ -7484,9 +7484,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         wubu_llb_params_from_cfg(&m->cfg, c_h, &lp_llb);
                         if (wubu_llb_anchor_stem(c_h, (double)m->cfg.llb_stem_r0,
                                                  (double)m->cfg.llb_q_max, x0_llb, DH) == 0) {
+                            double u_n2_llb = 0.0;
+                            for (size_t j = 0; j < DH; j++) {
+                                double uj = (double)ut[base + j];
+                                u_n2_llb += uj * uj;
+                            }
+                            const double inv_us_llb =
+                                1.0 / sqrt(1.0 + c_h * tangent_beta * u_n2_llb);
                             for (size_t j = 0; j < DH; j++) {
                                 x1_llb[j] = prev_t ? (double)prev_t[base + j] : 0.0;
-                                f_llb[j] = (1.0 - r) * (double)ut[base + j];
+                                f_llb[j] = (1.0 - r) * (double)ut[base + j] * inv_us_llb;
                             }
                             if (wubu_llb_step_forward(&lp_llb, x0_llb, x1_llb, f_llb,
                                                       x2_llb, read_llb, DH) == 0) {
@@ -9491,10 +9498,17 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         int llb_ok = (wubu_llb_anchor_stem(c_h, (double)m->cfg.llb_stem_r0,
                                                            (double)m->cfg.llb_q_max,
                                                            x0_llb, DH) == 0);
+                        double u_n2_llb = 0.0;
+                        for (size_t j = 0; j < DH; j++) {
+                            double uj = (double)ut[base + j];
+                            u_n2_llb += uj * uj;
+                        }
+                        const double inv_us_llb =
+                            1.0 / sqrt(1.0 + c_h * tangent_beta * u_n2_llb);
                         if (llb_ok) {
                             for (size_t j = 0; j < DH; j++) {
                                 x1_llb[j] = prev_t ? (double)prev_t[base + j] : 0.0;
-                                f_llb[j] = (1.0 - r_llb) * (double)ut[base + j];
+                                f_llb[j] = (1.0 - r_llb) * (double)ut[base + j] * inv_us_llb;
                             }
                             if (wubu_llb_step_forward(&lp_llb, x0_llb, x1_llb, f_llb,
                                                       x2_llb, read_llb, DH) != 0)
@@ -9532,10 +9546,19 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                 }
                                 double fscale = 1.0 - r_llb;
                                 double d_r = 0.0;
+                                double sdv_llb = 0.0;
+                                for (size_t j = 0; j < DH; j++)
+                                    sdv_llb += dF_llb[j] * (double)ut[base + j];
+                                const double inv_us3_llb =
+                                    inv_us_llb * inv_us_llb * inv_us_llb;
                                 for (size_t j = 0; j < DH; j++) {
-                                    dut[base + j] = (float)(fscale * dF_llb[j]);
-                                    d_r -= dF_llb[j] * (double)ut[base + j];
+                                    double uj = (double)ut[base + j];
+                                    dut[base + j] = (float)(fscale * inv_us_llb * dF_llb[j]
+                                        - fscale * c_h * tangent_beta * inv_us3_llb * uj * sdv_llb);
+                                    d_r -= dF_llb[j] * uj * inv_us_llb;
                                 }
+                                d_c_h[h] -= 0.5 * tangent_beta * u_n2_llb * inv_us3_llb * fscale * sdv_llb;
+                                d_tbeta  -= 0.5 * c_h * u_n2_llb * inv_us3_llb * fscale * sdv_llb;
                                 for (size_t j = 0; j < DH; j++) {
                                     double aj = (double)at[base + j];
                                     double dg = d_r * inv_dh * aj * (1.0 - aj);
@@ -14230,9 +14253,11 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                     wubu_llb_params_from_cfg(&m->cfg, c_h, &lp_llb);
                     if (wubu_llb_anchor_stem(c_h, (double)m->cfg.llb_stem_r0,
                                              (double)m->cfg.llb_q_max, x0_llb, DH) == 0) {
+                        const double inv_us_llb =
+                            1.0 / sqrt(1.0 + c_h * tangent_beta * u_n2);
                         for (size_t j = 0; j < DH; j++) {
                             x1_llb[j] = (double)hl[base + j];
-                            f_llb[j] = (1.0 - r) * (double)u[base + j];
+                            f_llb[j] = (1.0 - r) * (double)u[base + j] * inv_us_llb;
                         }
                         if (wubu_llb_step_forward(&lp_llb, x0_llb, x1_llb, f_llb,
                                                   x2_llb, read_llb, DH) == 0) {
