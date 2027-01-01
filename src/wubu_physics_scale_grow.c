@@ -20,12 +20,52 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
     const uint32_t L0 = m->cfg.n_layers;
     const bool insert_before_last = (L0 >= 2u);
     const uint32_t id_layer = insert_before_last ? (L0 - 1u) : L0;
+    const float *old_shell = m->params + m->off_layers
+                           + (size_t)(L0 - 1u) * m->layer_stride;
+    const double c_src = scale_c_from_alpha(&m->cfg,
+                                            (double)old_shell[m->lo_alpha_c], L0 - 1u);
     WuBuConfig nc = m->cfg;
     nc.n_layers = L0 + 1u;
     if (L0 < 3u) nc.loop_all_layers = 1u;
     uint32_t layer_map[WUBU_MODEL_MAX_LAYERS];
     for (uint32_t l = 0; l < L0; l++) layer_map[l] = l;
     layer_map[L0] = L0 - 1u;
+    /* The reindexed coda must keep its exact curvature; if that curvature sits
+     * below the per-layer floor at its new index, re-anchor the floor profile
+     * (preserving every existing shell's effective curvature) so the morphism
+     * stays function-preserving. */
+    int reanchor = 0;
+    {
+        /* Lowest curvature that the reindexed coda must keep exactly: its own
+         * shell curvature plus any per-head / per-expert curvatures. */
+        double c_keep = c_src;
+        if (m->lo_moe_curv != SIZE_MAX && m->cfg.curv_moe_experts > 0u) {
+            const double fl_old = scale_curv_floor(&m->cfg, L0 - 1u);
+            for (uint32_t e = 0; e < m->cfg.curv_moe_experts; e++) {
+                double ce = wubu_curv_moe_expert_curvature(
+                    (double)old_shell[m->lo_moe_curv + e], fl_old);
+                if (ce < c_keep) c_keep = ce;
+            }
+        }
+        if (m->cfg.per_head_curv != 0u && m->lo_alpha_c_heads != SIZE_MAX) {
+            for (uint32_t h = 0; h < m->cfg.n_heads; h++) {
+                double ch = scale_c_from_alpha(&m->cfg,
+                    (double)old_shell[m->lo_alpha_c_heads + h], L0 - 1u);
+                if (ch < c_keep) c_keep = ch;
+            }
+        }
+        if (insert_before_last && c_keep < scale_curv_floor(&nc, L0)) {
+            double base = (nc.c_min_base > 0.0f) ? (double)nc.c_min_base : 0.05;
+            double ratio = (nc.c_min_ratio > 0.0f) ? (double)nc.c_min_ratio : WUBU_PHI;
+            if (c_keep > base * 1.001) {
+                double need = pow((c_keep * 0.99) / base, 1.0 / (double)L0);
+                if (need < ratio) {
+                    nc.c_min_ratio = (float)need;
+                    reanchor = 1;
+                }
+            }
+        }
+    }
     uint32_t remapped_ssm = 0u;
     for (uint32_t l = 0; l <= L0; l++) {
         uint32_t src = layer_map[l];
@@ -52,6 +92,41 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
         scale_copy_model_arrays(built.ema_params, &built, m->ema_params, m,
                                 layer_map, n_dst, &same);
 
+    if (reanchor) {
+        float *dst_arr[2] = { built.params, built.ema_params };
+        const float *src_arr[2] = { m->params, m->ema_params };
+        for (int a = 0; a < 2; a++) {
+            if (!dst_arr[a] || !src_arr[a]) continue;
+            for (uint32_t l = 0; l <= L0; l++) {
+                uint32_t s = layer_map[l];
+                float *dl = dst_arr[a] + built.off_layers
+                          + (size_t)l * built.layer_stride;
+                const float *sl = src_arr[a] + m->off_layers
+                                + (size_t)s * m->layer_stride;
+                double c = scale_c_from_alpha(&m->cfg, (double)sl[m->lo_alpha_c], s);
+                dl[built.lo_alpha_c] = (float)scale_alpha_from_c(&built.cfg, c, l);
+                if (built.cfg.per_head_curv != 0u) {
+                    for (uint32_t h = 0; h < built.cfg.n_heads; h++) {
+                        double ch = scale_c_from_alpha(&m->cfg,
+                            (double)sl[m->lo_alpha_c_heads + h], s);
+                        dl[built.lo_alpha_c_heads + h] =
+                            (float)scale_alpha_from_c(&built.cfg, ch, l);
+                    }
+                }
+                if (m->lo_moe_curv != SIZE_MAX && built.lo_moe_curv != SIZE_MAX) {
+                    const size_t n_exp = (size_t)built.cfg.curv_moe_experts;
+                    for (size_t e = 0; e < n_exp; e++) {
+                        double ce = wubu_curv_moe_expert_curvature(
+                            (double)sl[m->lo_moe_curv + e],
+                            scale_curv_floor(&m->cfg, s));
+                        dl[built.lo_moe_curv + e] =
+                            (float)scale_alpha_from_c(&built.cfg, ce, l);
+                    }
+                }
+            }
+        }
+    }
+
     /* New shell: inherit the last shell's input path, zero all output paths. */
     const size_t D = (size_t)built.cfg.d_model;
     const size_t F = (size_t)built.cfg.d_ff;
@@ -77,10 +152,6 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
                               (double)built.cfg.curv_router_curv_lo);
     }
 
-    const float *old_shell = m->params + m->off_layers
-                           + (size_t)(L0 - 1u) * m->layer_stride;
-    double c_src = scale_c_from_alpha(&m->cfg,
-                                      (double)old_shell[m->lo_alpha_c], L0 - 1u);
     nl[built.lo_alpha_c] = (float)scale_alpha_from_c(&built.cfg, c_src, id_layer);
     if (insert_before_last) {
         float *moved_coda = built.params + built.off_layers
@@ -103,7 +174,6 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
             }
         }
     }
-
     if (insert_before_last && built.lo_moe_curv != SIZE_MAX) {
         float *moved_coda = built.params + built.off_layers
                           + (size_t)L0 * built.layer_stride;
