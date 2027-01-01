@@ -69,6 +69,7 @@ MANIFEST = {
         "wubu_ball_attn.h",
         "wubu_ball_linsep.h",
         "wubu_ball_lora.h",
+        "wubu_ball_memory.h",
         "wubu_ball_moe.h",
         "wubu_ball_ssm.h",
         "wubu_ball_ttc.h",
@@ -218,6 +219,7 @@ MANIFEST = {
         "EE",
         "EF",
         "EG",
+        "FN",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},

@@ -160,3 +160,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- G6/G7 Poincare-ball memory index held-out factual-recall A/B (commit 7e25391, base 350169a): on the RTX 5050 laptop with a trained checkpoint and a labelled recall file (`query<TAB>answer<TAB>passage` per line, `data/factual_recall.tsv`): `./wubu_fast --load checkpoints/wubu.wubu --kv-recall --ball-memory-index data/factual_recall.tsv --ball-memory-clusters 8`. Record recall@5 ball vs Euclidean flat, paired bootstrap 95% CI on the delta, index bytes, latency/query, energy/query, and matched per-domain val BPC (all val sets + fineweb) for both arms at the same checkpoint. Win requires recall@5 +5pp with CI > 0, index bytes <= flat, per-domain BPC unchanged within 0.005. Deterministic contract test: `make -j2 test_ball_memory && ./test_ball_memory` (55 checks, green).

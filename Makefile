@@ -116,6 +116,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_tiling.c \
         src/wubu_space.c \
         src/wubu_ball_linsep.c \
+        src/wubu_ball_memory.c \
         src/wubu_sphere_layers.c \
         src/wubu_hive.c \
         src/wubu_ingest.c \

@@ -5,6 +5,7 @@
 #include "wubu_nest_merge.h"
 #include "wubu_kvfs.h"
 #include "wubu_kvfs_pager.h"
+#include "wubu_ball_memory.h"
 #include "wubu_kv_recall.h"
 #include "wubu_rlvr.h"
 #include "wubu_hyper_rl.h"
@@ -4165,6 +4166,8 @@ typedef struct {
     int      has_needle_span;   uint32_t needle_span;
     int      has_score_floor;   double score_floor;
     int      has_seed;          uint64_t seed;
+    const char *ball_memory_path;
+    int      has_ball_memory_clusters; uint32_t ball_memory_clusters;
 } WuBuCliKvRecall;
 
 static void wubu_cli_kv_recall_write_json(const char *path,
@@ -4233,7 +4236,149 @@ static void wubu_cli_kv_recall_write_json(const char *path,
     fclose(f);
 }
 
-static int wubu_cli_kv_recall_run(const WuBuConfig *geom, const WuBuCliKvRecall *o)
+/* --ball-memory-index: encode knowledge-base passages with the live model's
+ * token-embedding table, build the Poincare-ball memory index (tree + hyperbolic
+ * k-means), and score a factual-recall set against the Euclidean flat index.
+ * Each line is `query<TAB>answer<TAB>passage`; a single-field line is treated
+ * as a self-recall passage (query = answer = passage). */
+static uint32_t wubu_cli_ball_memory_embed(const WuBuModel *m, const char *text,
+                                           size_t len, double c,
+                                           double *out_ball, double *out_euclid)
+{
+    uint32_t d = m->cfg.d_model;
+    uint32_t vocab = m->cfg.vocab_size;
+    float *tangent = (float *)calloc(d, sizeof(float));
+    if (!tangent) return 0u;
+    uint32_t used = 0u;
+    const float *emb = m->params + m->off_emb;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t tok = (uint8_t)text[i];
+        if (tok == (uint8_t)'\n' || tok == (uint8_t)'\r') continue;
+        if ((uint32_t)tok >= vocab) continue;
+        const float *row = emb + (size_t)tok * d;
+        for (uint32_t j = 0; j < d; ++j) tangent[j] += row[j];
+        used++;
+    }
+    if (used == 0u) {
+        free(tangent);
+        return 0u;
+    }
+    wubu_ball_memory_encode_ball(tangent, d, c, out_ball, out_euclid);
+    free(tangent);
+    return used;
+}
+
+static int wubu_cli_ball_memory_run(const WuBuModel *m, const WuBuCliKvRecall *o)
+{
+    if (!m || !o || !o->ball_memory_path || !o->ball_memory_path[0]) return 2;
+    FILE *f = fopen(o->ball_memory_path, "r");
+    if (!f) {
+        fprintf(stderr, "ERROR: cannot open --ball-memory-index file %s\n",
+                o->ball_memory_path);
+        return 2;
+    }
+    uint32_t d = m->cfg.d_model;
+    uint32_t cap = 256u;
+    double *pball = (double *)malloc(sizeof(double) * cap * d);
+    double *peuc = (double *)malloc(sizeof(double) * cap * d);
+    double *qball = (double *)malloc(sizeof(double) * cap * d);
+    double *qeuc = (double *)malloc(sizeof(double) * cap * d);
+    int32_t *target = (int32_t *)malloc(sizeof(int32_t) * cap);
+    int32_t *answer = (int32_t *)malloc(sizeof(int32_t) * cap);
+    if (!pball || !peuc || !qball || !qeuc || !target || !answer) {
+        free(pball); free(peuc); free(qball); free(qeuc);
+        free(target); free(answer);
+        fclose(f);
+        return 1;
+    }
+    uint32_t n = 0u;
+    char line[4096];
+    double c = 1.0;
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r'))
+            line[--len] = '\0';
+        if (len == 0u) continue;
+        char *f1 = strchr(line, '\t');
+        const char *qtext = line;
+        size_t qlen = len;
+        const char *ptext = line;
+        size_t plen = len;
+        if (f1) {
+            char *f2 = strchr(f1 + 1, '\t');
+            *f1 = '\0';
+            qtext = line;
+            qlen = strlen(qtext);
+            if (f2) {
+                ptext = f2 + 1;
+                plen = strlen(ptext);
+            } else {
+                ptext = line;
+                plen = len;
+            }
+        }
+        if (n == cap) {
+            cap *= 2u;
+            pball = (double *)realloc(pball, sizeof(double) * cap * d);
+            peuc = (double *)realloc(peuc, sizeof(double) * cap * d);
+            qball = (double *)realloc(qball, sizeof(double) * cap * d);
+            qeuc = (double *)realloc(qeuc, sizeof(double) * cap * d);
+            target = (int32_t *)realloc(target, sizeof(int32_t) * cap);
+            answer = (int32_t *)realloc(answer, sizeof(int32_t) * cap);
+            if (!pball || !peuc || !qball || !qeuc || !target || !answer) break;
+        }
+        if (wubu_cli_ball_memory_embed(m, ptext, plen, c,
+                                       pball + (size_t)n * d,
+                                       peuc + (size_t)n * d) == 0u) continue;
+        if (wubu_cli_ball_memory_embed(m, qtext, qlen, c,
+                                       qball + (size_t)n * d,
+                                       qeuc + (size_t)n * d) == 0u) continue;
+        target[n] = (int32_t)n;
+        answer[n] = (int32_t)n;
+        n++;
+    }
+    fclose(f);
+    int rc = 0;
+    if (n < 2u) {
+        fprintf(stderr, "ERROR: --ball-memory-index needs at least 2 passages\n");
+        rc = 2;
+    } else {
+        WuBuBallMemoryEvalCfg ecfg;
+        wubu_ball_memory_eval_default_cfg(&ecfg, d);
+        ecfg.k = 5u;
+        ecfg.leaf_clusters = o->has_ball_memory_clusters
+                           ? o->ball_memory_clusters : 8u;
+        if (ecfg.leaf_clusters > n) ecfg.leaf_clusters = n;
+        ecfg.beam = ecfg.leaf_clusters;
+        WuBuBallMemoryReport rep;
+        if (wubu_ball_memory_eval(&ecfg, pball, qball, peuc, qeuc, n, n,
+                                  target, answer, &rep) != 0) {
+            fprintf(stderr, "ERROR: ball memory evaluation failed\n");
+            rc = 1;
+        } else {
+            printf("[WuBu BALL-MEMORY] passages=%u dim=%u clusters=%u "
+                   "recall@5_ball=%.4f recall@5_flat=%.4f delta=%.4f "
+                   "ci=[%.4f,%.4f] exact_ball=%.4f exact_flat=%.4f "
+                   "bytes_ball=%llu bytes_flat=%llu "
+                   "latency_us_ball=%.2f latency_us_flat=%.2f "
+                   "energy_j_ball=%.9f energy_j_flat=%.9f win=%d\n",
+                   n, d, ecfg.leaf_clusters, rep.recall_at_k_ball,
+                   rep.recall_at_k_flat, rep.recall_delta,
+                   rep.recall_delta_ci_low, rep.recall_delta_ci_high,
+                   rep.exact_answer_ball, rep.exact_answer_flat,
+                   (unsigned long long)rep.index_bytes_ball,
+                   (unsigned long long)rep.index_bytes_flat,
+                   rep.latency_us_ball, rep.latency_us_flat,
+                   rep.energy_j_ball, rep.energy_j_flat, rep.win ? 1 : 0);
+        }
+    }
+    free(pball); free(peuc); free(qball); free(qeuc);
+    free(target); free(answer);
+    return rc;
+}
+
+static int wubu_cli_kv_recall_run(const WuBuModel *model, const WuBuConfig *geom,
+                                  const WuBuCliKvRecall *o)
 {
     if (!o) return 1;
     uint32_t d_model = (geom && geom->d_model > 0u) ? geom->d_model : 16u;
@@ -4336,6 +4481,10 @@ static int wubu_cli_kv_recall_run(const WuBuConfig *geom, const WuBuCliKvRecall 
     fflush(stdout);
     wubu_cli_kv_recall_write_json(o->json_path, &cfg, &rep, full_bpt, paged_bpt,
                                   model_bpt, ok ? 1 : 0);
+    if (o->ball_memory_path && o->ball_memory_path[0] && model) {
+        int bmrc = wubu_cli_ball_memory_run(model, o);
+        if (bmrc != 0) return bmrc;
+    }
     return ok ? 0 : 1;
 }
 
@@ -7943,6 +8092,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--kv-recall-json") == 0 && i + 1 < argc) {
             kv_opts.json_path = argv[++i];
         }
+        else if (strcmp(argv[i], "--ball-memory-index") == 0 && i + 1 < argc) {
+            kv_opts.ball_memory_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--ball-memory-clusters") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            kv_opts.ball_memory_clusters = (v > 0) ? (uint32_t)v : 0u;
+            kv_opts.has_ball_memory_clusters = 1;
+        }
         else if (strcmp(argv[i], "--kv-recall-tokens") == 0 && i + 1 < argc) {
             long v = strtol(argv[++i], NULL, 10);
             if (v > 0 && v <= (long)WUBU_KVFS_PAGER_MAX_CTX) {
@@ -8591,7 +8748,7 @@ int main(int argc, char **argv)
         if (n_heads_cli > 0)  kg.n_heads  = (uint32_t)n_heads_cli;
         if (has_ff)           kg.d_ff     = (uint32_t)ff_width;
         if (ctx_len_cli > 0)  kg.ctx_len  = (uint32_t)ctx_len_cli;
-        return wubu_cli_kv_recall_run(&kg, &kv_opts);
+        return wubu_cli_kv_recall_run(NULL, &kg, &kv_opts);
     }
 
     if (family_scale_mode) {
@@ -10593,7 +10750,7 @@ int main(int argc, char **argv)
             }
         }
         if (kv_recall) {
-            int krc = wubu_cli_kv_recall_run(&m.cfg, &kv_opts);
+            int krc = wubu_cli_kv_recall_run(&m, &m.cfg, &kv_opts);
             if (krc != 0) {
                 if (eval_hsess_active) wubu_continual_session_free(&eval_hsess);
                 wubu_free(&m);
@@ -10670,7 +10827,7 @@ int main(int argc, char **argv)
             }
         }
         if (kv_recall) {
-            int krc = wubu_cli_kv_recall_run(&m.cfg, &kv_opts);
+            int krc = wubu_cli_kv_recall_run(&m, &m.cfg, &kv_opts);
             if (krc != 0) {
                 wubu_free(&m);
                 return 1;
