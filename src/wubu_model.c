@@ -11309,16 +11309,16 @@ static void muon_matrix_dims(const WuBuModel *m, int which, size_t *rows, size_t
  * apply_optimizer_update (CPU training loop) and gpu_model_optimizer_step (GPU
  * dispatch path) so both apply the same bias correction and decoupled weight
  * decay to the same parameter segments. */
-void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
-                                       double lr, double clip_scale,
-                                       const WuBuAdamWConfig *cfg,
-                                       bool muon_active, bool use_riem_muon,
-                                       double mup_width_scale,
-                                       double curv_lr_scale, bool riem_adam,
-                                       double conformal_lr_exp,
-                                       double max_tangent_norm)
+int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
+                                      double lr, double clip_scale,
+                                      const WuBuAdamWConfig *cfg,
+                                      bool muon_active, bool use_riem_muon,
+                                      double mup_width_scale,
+                                      double curv_lr_scale, bool riem_adam,
+                                      double conformal_lr_exp,
+                                      double max_tangent_norm)
 {
-    if (!m || !grad || !cfg) return;
+    if (!m || !grad || !cfg) return -1;
     const double beta1 = cfg->beta1;
     const double beta2 = cfg->beta2;
     const double eps = cfg->eps;
@@ -11352,17 +11352,30 @@ void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
     riem_cfg.weight_decay = 0.0;
     riem_cfg.max_tangent_norm = 0.0;
     riem_cfg.ball_margin = 1e-6;
+    int riem_rc = 0;
     /* 1. Embedding table (no weight decay; also serves as tied lm_w when tie_embeddings!=0) */
     if (riem_rows) {
-        (void)wubu_riem_adamw_rows_step(riem_c,
-                                        m->params + m->off_emb,
-                                        m->opt_m + m->off_emb,
-                                        m->opt_v + m->off_emb,
-                                        grad + m->off_emb,
-                                        (size_t)m->cfg.vocab_size,
-                                        (size_t)m->cfg.d_model,
-                                        lr, inv_bc1, inv_bc2, clip_scale,
-                                        &riem_cfg);
+        int rrc = wubu_riem_adamw_rows_step(riem_c,
+                                            m->params + m->off_emb,
+                                            m->opt_m + m->off_emb,
+                                            m->opt_v + m->off_emb,
+                                            grad + m->off_emb,
+                                            (size_t)m->cfg.vocab_size,
+                                            (size_t)m->cfg.d_model,
+                                            lr, inv_bc1, inv_bc2, clip_scale,
+                                            &riem_cfg);
+        if (rrc == 0 && m->off_bigram_emb != SIZE_MAX) {
+            rrc = wubu_riem_adamw_rows_step(riem_c,
+                                            m->params + m->off_bigram_emb,
+                                            m->opt_m + m->off_bigram_emb,
+                                            m->opt_v + m->off_bigram_emb,
+                                            grad + m->off_bigram_emb,
+                                            1024u,
+                                            (size_t)m->cfg.d_model,
+                                            lr, inv_bc1, inv_bc2, clip_scale,
+                                            &riem_cfg);
+        }
+        if (rrc != 0 && riem_rc == 0) riem_rc = rrc;
     } else {
         wubu_adamw_range_simd(m->params + m->off_emb, m->opt_m + m->off_emb, m->opt_v + m->off_emb,
                               grad + m->off_emb, m->off_layers - m->off_emb,
@@ -11545,15 +11558,16 @@ void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
                                   clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
         } else if (riem_rows) {
             riem_cfg.weight_decay = weight_decay;
-            (void)wubu_riem_adamw_rows_step(riem_c,
-                                            m->params + m->off_lm_w,
-                                            m->opt_m + m->off_lm_w,
-                                            m->opt_v + m->off_lm_w,
-                                            grad + m->off_lm_w,
-                                            (size_t)m->cfg.vocab_size,
-                                            (size_t)m->cfg.d_model,
-                                            lr, inv_bc1, inv_bc2, clip_scale,
-                                            &riem_cfg);
+            int rrc = wubu_riem_adamw_rows_step(riem_c,
+                                                m->params + m->off_lm_w,
+                                                m->opt_m + m->off_lm_w,
+                                                m->opt_v + m->off_lm_w,
+                                                grad + m->off_lm_w,
+                                                (size_t)m->cfg.vocab_size,
+                                                (size_t)m->cfg.d_model,
+                                                lr, inv_bc1, inv_bc2, clip_scale,
+                                                &riem_cfg);
+            if (rrc != 0 && riem_rc == 0) riem_rc = rrc;
         } else {
             wubu_adamw_range_simd(m->params + m->off_lm_w, m->opt_m + m->off_lm_w, m->opt_v + m->off_lm_w,
                                   grad + m->off_lm_w, m->off_lm_b - m->off_lm_w,
@@ -11579,6 +11593,7 @@ void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
         }
     }
 #undef wubu_adamw_range_simd
+    return riem_rc;
 }
 
 /* Legacy entry point: no conformal LR damping and no boundary-invariant clip,
@@ -11589,10 +11604,10 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
                              double mup_width_scale, double curv_lr_scale,
                              bool riem_adam)
 {
-    wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, cfg,
-                                      muon_active, use_riem_muon,
-                                      mup_width_scale, curv_lr_scale,
-                                      riem_adam, 0.0, 0.0);
+    (void)wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, cfg,
+                                            muon_active, use_riem_muon,
+                                            mup_width_scale, curv_lr_scale,
+                                            riem_adam, 0.0, 0.0);
 }
 
 /* ==========================================================================
@@ -11917,7 +11932,8 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                                      WuBuZClipState *zclip_st,
                                      double lr, double weight_decay, double grad_clip,
                                      double hclip_riem, uint64_t tokens_in_step,
-                                     double step_loss, const WuBuTrainConfig *tcfg)
+                                     double step_loss, const WuBuTrainConfig *tcfg,
+                                     int *opt_rc)
 {
     WuBuAdamWConfig adamw_cfg = wubu_adamw_config_default();
     adamw_cfg.weight_decay = weight_decay;
@@ -12044,11 +12060,12 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
         (tcfg && tcfg->conformal_lr) ? tcfg->conformal_lr_exp : 0.0;
     const double boundary_clip_norm =
         (tcfg && tcfg->clip_boundary_invariant) ? tcfg->max_tangent_norm : 0.0;
-    wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, &adamw_cfg,
-                                      muon_active, use_riem_muon,
-                                      mup_width_scale, curv_lr_scale,
-                                      tcfg && tcfg->riem_adam,
-                                      conformal_lr_exp, boundary_clip_norm);
+    int upd_rc = wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, &adamw_cfg,
+                                                   muon_active, use_riem_muon,
+                                                   mup_width_scale, curv_lr_scale,
+                                                   tcfg && tcfg->riem_adam,
+                                                   conformal_lr_exp, boundary_clip_norm);
+    if (opt_rc) *opt_rc = upd_rc;
 
     /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519).
      * The hard clip is skipped only when the matching EuclidParam map is really
@@ -12439,6 +12456,7 @@ int wubu_train(WuBuModel *m,
 
     bool geo_audit_failed = false;
     bool block_probe_failed = false;
+    bool optimizer_failed = false;
     if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
         block_probe_failed = true;
     for (int s = 0; s < tcfg->steps && !block_probe_failed; s++) {
@@ -12622,9 +12640,11 @@ int wubu_train(WuBuModel *m,
                 (async_step && tcfg->async_grad_clip > 0.0) ? tcfg->async_grad_clip
                                                             : tcfg->grad_clip;
             const double eff_lr = lr * async_stale_weight;
+            int upd_rc = 0;
             last_gnorm = apply_optimizer_update(m, apply_grad, holo_c, &zclip_st, eff_lr, tcfg->weight_decay,
                                                 eff_grad_clip, tcfg->hclip_riem, step_toks,
-                                                step_loss, tcfg);
+                                                step_loss, tcfg, &upd_rc);
+            if (upd_rc != 0) { optimizer_failed = true; break; }
             if (ef_active) {
                 /* Update-level Error Feedback (arXiv:2606.30634): apply
                  * p <- p_before - 2 u_t + u_{t-1} for Muon and AdamW alike. */
@@ -12858,7 +12878,7 @@ int wubu_train(WuBuModel *m,
     free(accum_grad);
     wubu_compute_hive_destroy(&hive);
     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-    return (geo_audit_failed || block_probe_failed) ? -4 : 0;
+    return (geo_audit_failed || block_probe_failed || optimizer_failed) ? -4 : 0;
 }
 
 /* ---------------- Zero-Download Bounded-RAM Streaming Pretraining ---------------- */
@@ -13088,6 +13108,7 @@ int wubu_train_stream(WuBuModel *m,
 
     bool geo_audit_failed = false;
     bool block_probe_failed = false;
+    bool optimizer_failed = false;
     if (m->cfg.block_probe && wubu_model_block_probe_hook(m, m->step) != 0)
         block_probe_failed = true;
     for (int s = 0; s < tcfg->steps && !block_probe_failed; s++) {
@@ -13265,10 +13286,12 @@ int wubu_train_stream(WuBuModel *m,
                 (async_step && tcfg->async_grad_clip > 0.0) ? tcfg->async_grad_clip
                                                             : tcfg->grad_clip;
             const double eff_lr = lr * async_stale_weight;
+            int upd_rc = 0;
             last_gnorm = apply_optimizer_update(m, apply_grad, holo_c, &zclip_st, eff_lr,
                                                 tcfg->weight_decay, eff_grad_clip,
                                                 tcfg->hclip_riem, step_toks,
-                                                step_loss, tcfg);
+                                                step_loss, tcfg, &upd_rc);
+            if (upd_rc != 0) { optimizer_failed = true; break; }
             if (ef_active) {
                 if (async_ef_primed) {
                     for (size_t i = 0; i < m->n_params; i++) {
@@ -13451,7 +13474,7 @@ int wubu_train_stream(WuBuModel *m,
     wubu_compute_hive_destroy(&hive);
     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
     free(ring);
-    return (geo_audit_failed || block_probe_failed) ? -4 : 0;
+    return (geo_audit_failed || block_probe_failed || optimizer_failed) ? -4 : 0;
 }
 
 /* ---------------- Live Online Adaptation (--live) ---------------- */
@@ -13495,8 +13518,10 @@ int wubu_adapt_online(WuBuModel *m,
         tc_adapt.ns_b      = (double)m->cfg.ns_b;
         tc_adapt.ns_c      = (double)m->cfg.ns_c;
         tc_adapt.lr_max    = lr;
+        int upd_rc = 0;
         (void)apply_optimizer_update(m, grad, NULL, NULL, lr, 0.0, 1.0, 2.0, (uint64_t)T,
-                                     step_loss, &tc_adapt);
+                                     step_loss, &tc_adapt, &upd_rc);
+        if (upd_rc != 0) { free(grad); return upd_rc; }
     }
 
     double loss_after = seq_forward_backward_impl(m, text, T,

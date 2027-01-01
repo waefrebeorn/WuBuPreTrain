@@ -901,14 +901,16 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
  * tangent clip per parameter coordinate.  conformal_lr_exp <= 0 disables the
  * LR damping; max_tangent_norm <= 0 disables the conformal clip.  The plain
  * wubu_model_adamw_update above is exactly this variant with both disabled. */
-void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
-                                       double lr, double clip_scale,
-                                       const WuBuAdamWConfig *cfg,
-                                       bool muon_active, bool use_riem_muon,
-                                       double mup_width_scale,
-                                       double curv_lr_scale, bool riem_adam,
-                                       double conformal_lr_exp,
-                                       double max_tangent_norm);
+/* Returns 0 on success and the negative optimizer error code when a
+ * Riemannian row step fails (invalid lr/eps/moments or allocation failure). */
+int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
+                                      double lr, double clip_scale,
+                                      const WuBuAdamWConfig *cfg,
+                                      bool muon_active, bool use_riem_muon,
+                                      double mup_width_scale,
+                                      double curv_lr_scale, bool riem_adam,
+                                      double conformal_lr_exp,
+                                      double max_tangent_norm);
 
 /* Muon / Riemannian-Muon hyperparameter constructors. The defaults read from
  * the model config only; the *_from_train variant layers the CLI training
