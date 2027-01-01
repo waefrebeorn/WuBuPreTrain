@@ -244,7 +244,7 @@
   },
   {
     "id": "atlas-domain-bpc-measurement",
-    "goal": "G7",
+    "goal": "G1",
     "gap": "domain_bpc.measured_domains",
     "title": "Materialize all 13 atlas val shards and measure per-domain held-out BPC",
     "metric": "atlas domains with a measured held-out BPC (target >= 13; current 0)",

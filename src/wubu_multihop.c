@@ -259,30 +259,37 @@ void wubu_multihop_backward(const WuBuMultihopCfg *cfg,
     }
     const float *x = cache->x;
     for (size_t t = 0; t < T; t++) {
-        double scale = cache->clamp ? (double)cache->clamp[t] : 1.0;
-        if (!(scale > 0.0) || !isfinite(scale)) scale = 1.0;
-        for (size_t d = 0; d < D; d++)
-            dy[d] = (double)d_out[t * D + d];
-        if (cache->ball_limit > 0.0 && scale < 1.0) {
-            double r = 0.0;
-            for (size_t d = 0; d < D; d++)
-                r += (double)cache->x[t * D + d] * (double)cache->x[t * D + d];
-            r = sqrt(r);
-            if (r > 0.0) {
-                double u_dot = 0.0;
-                for (size_t d = 0; d < D; d++)
-                    u_dot += ((double)cache->x[t * D + d] / r) * (double)d_out[t * D + d];
-                for (size_t d = 0; d < D; d++) {
-                    double u = (double)cache->x[t * D + d] / r;
-                    dx_acc[t * D + d] += (float)(scale * ((double)d_out[t * D + d] - u * u_dot));
-                }
-                continue;
-            }
-        }
         size_t reach = (size_t)cfg->hops * (size_t)cfg->edge_window;
         size_t j0 = (t > reach) ? (t - reach) : 0u;
         size_t n = t - j0 + 1u;
         mh_row_softmax(cfg, x, t, j0, n, D, p, score);
+        for (size_t d = 0; d < D; d++) dy[d] = 0.0;
+        for (size_t k = 0; k < n; k++) {
+            const float *xj = x + (j0 + k) * D;
+            for (size_t d = 0; d < D; d++)
+                dy[d] += p[k] * (double)xj[d];
+        }
+        double scale = cache->clamp ? (double)cache->clamp[t] : 1.0;
+        if (!(scale > 0.0) || !isfinite(scale)) scale = 1.0;
+        if (cache->ball_limit > 0.0 && scale < 1.0) {
+            double r2 = 0.0;
+            for (size_t d = 0; d < D; d++) r2 += dy[d] * dy[d];
+            double r = sqrt(r2);
+            if (r > 0.0) {
+                double udot = 0.0;
+                for (size_t d = 0; d < D; d++)
+                    udot += (dy[d] / r) * (double)d_out[t * D + d];
+                for (size_t d = 0; d < D; d++)
+                    dy[d] = scale * ((double)d_out[t * D + d] -
+                                     (dy[d] / r) * udot);
+            } else {
+                for (size_t d = 0; d < D; d++)
+                    dy[d] = (double)d_out[t * D + d];
+            }
+        } else {
+            for (size_t d = 0; d < D; d++)
+                dy[d] = (double)d_out[t * D + d];
+        }
         for (size_t k = 0; k < n; k++) {
             const float *xj = x + (j0 + k) * D;
             double s = 0.0;
