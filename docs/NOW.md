@@ -170,6 +170,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
 - swarm_l255_hermes_8258803420: GOAL G4 | OUTCOME win | METRIC hybrid_ssm_model_fd_max_abs 1.876548e-01 -> 9.055726e-07 (worker-reported)
 - swarm_l270_math_multihop_ball_message_passing_fix: GOAL G1 | OUTCOME win | METRIC hop_backward_regression_failures 3 -> 0 (worker-reported)
+- swarm_l278_all_designs_runtime_compose_fix: GOAL model | OUTCOME win | METRIC verified_reviewer_defects 4 -> 0 (worker-reported)
 
 ## needs-gpu
 
