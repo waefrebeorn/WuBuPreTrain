@@ -83,6 +83,33 @@ static void continual_apply_hebb_cli(WuBuContinualCfg *ccfg, bool enabled,
     if (gain >= 0.0) ccfg->hebb_readout_gain = gain;
 }
 
+/* Forward --continual-update / --continual-icl-* / --continual-sdft-* to the
+ * self-distillation configuration.  Unset options keep the defaults. */
+static void continual_apply_update_cli(WuBuContinualCfg *ccfg,
+                                       const char *mode_name,
+                                       bool icl_threshold_set,
+                                       double icl_threshold,
+                                       long sdft_tokens,
+                                       double sdft_temp,
+                                       long sdft_seed,
+                                       double isdft_rho)
+{
+    if (!ccfg) return;
+    if (mode_name && mode_name[0]) {
+        if (strcmp(mode_name, "sft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_SFT;
+        else if (strcmp(mode_name, "sdft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_SDFT;
+        else if (strcmp(mode_name, "isdft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_ISDFT;
+    }
+    if (icl_threshold_set) ccfg->icl_gap_threshold = icl_threshold;
+    if (sdft_tokens > 0) ccfg->sdft_max_tokens = (size_t)sdft_tokens;
+    if (sdft_temp > 0.0) ccfg->sdft_temperature = sdft_temp;
+    if (sdft_seed > 0) ccfg->sdft_seed = (uint64_t)sdft_seed;
+    if (isdft_rho > 0.0) ccfg->isdft_rho = isdft_rho;
+}
+
 static int continual_hebb_readout_hook(void *user, const uint8_t *ctx,
                                        size_t ctx_len, double gain,
                                        float *logits, uint32_t vocab)
@@ -228,6 +255,19 @@ static void print_continual_result(const char *tag,
            res->scale_locality_ok ? 1 : 0,
            (unsigned long long)res->state_hash_before,
            (unsigned long long)res->state_hash_after, res->reason);
+    if (res->update_mode_used != WUBU_CONTINUAL_UPDATE_SFT ||
+        res->icl_probe_evaluated) {
+        const char *mname = (res->update_mode_used == WUBU_CONTINUAL_UPDATE_ISDFT)
+                                ? "isdft"
+                                : (res->update_mode_used == WUBU_CONTINUAL_UPDATE_SDFT
+                                       ? "sdft" : "sft");
+        printf("  update_mode=%s icl_probe=%d icl_passed=%d icl_gap=%.6f "
+               "student_nll=%.6f teacher_nll=%.6f sdft_kl=%.6f sampled=%zu\n",
+               mname, res->icl_probe_evaluated ? 1 : 0,
+               res->icl_probe_passed ? 1 : 0, res->icl_gap,
+               res->icl_student_nll, res->icl_teacher_nll,
+               res->sdft_reverse_kl, res->sdft_sampled_tokens);
+    }
 }
 
 /* Forward the --scale-* CLI configuration to the interaction-time continual
@@ -3204,6 +3244,9 @@ static void print_usage(const char *prog)
            "             [--rl-operand-max M] [--rl-max-digits D] [--rl-domain-mask K]\n"
            "             [--rl-seed S] [--rl-holdout-seed S] [--rl-report <out.json>]\n", prog);
     printf("  Continual: %s [--load <ckpt.wubu>] --continual-train [--continual-steps N]\n"
+           "             [--continual-update sft|sdft|isdft] [--continual-icl-threshold F]\n"
+           "             [--continual-sdft-tokens N] [--continual-sdft-temp F]\n"
+           "             [--continual-sdft-seed N] [--continual-isdft-rho F]\n"
            "             [--continual-payload <file|->] [--continual-response <file|->]\n"
            "             [--continual-canary <file|->] [--continual-locality-canary <file|->]\n"
            "             [--continual-reward F]\n"
@@ -6237,6 +6280,13 @@ int main(int argc, char **argv)
     const char  *continual_locality_canary_path = NULL;
     double       continual_reward  = 1.0;
     bool         continual_reward_set = false;
+    const char  *continual_update_mode = NULL;
+    double       continual_icl_threshold = 0.05;
+    bool         continual_icl_threshold_set = false;
+    long         continual_sdft_tokens = 0;
+    double       continual_sdft_temp = -1.0;
+    long         continual_sdft_seed = 0;
+    double       continual_isdft_rho = -1.0;
     bool         physics_scale_set = false;
     bool         continual_scale_calibrate = true;
     double       continual_rank_high_margin = -1.0;
@@ -7916,6 +7966,32 @@ int main(int argc, char **argv)
             continual_reward = v;
             continual_reward_set = true;
         }
+        else if (strcmp(argv[i], "--continual-update") == 0 && i + 1 < argc) {
+            continual_update_mode = argv[++i];
+            if (strcmp(continual_update_mode, "sft") != 0 &&
+                strcmp(continual_update_mode, "sdft") != 0 &&
+                strcmp(continual_update_mode, "isdft") != 0) {
+                fprintf(stderr,
+                        "ERROR: --continual-update must be sft, sdft or isdft\n");
+                return 1;
+            }
+        }
+        else if (strcmp(argv[i], "--continual-icl-threshold") == 0 && i + 1 < argc) {
+            continual_icl_threshold = atof(argv[++i]);
+            continual_icl_threshold_set = true;
+        }
+        else if (strcmp(argv[i], "--continual-sdft-tokens") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v > 0) continual_sdft_tokens = v;
+        }
+        else if (strcmp(argv[i], "--continual-sdft-temp") == 0 && i + 1 < argc)
+            continual_sdft_temp = atof(argv[++i]);
+        else if (strcmp(argv[i], "--continual-sdft-seed") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v > 0) continual_sdft_seed = v;
+        }
+        else if (strcmp(argv[i], "--continual-isdft-rho") == 0 && i + 1 < argc)
+            continual_isdft_rho = atof(argv[++i]);
         else if (strcmp(argv[i], "--continual-scale-calibrate") == 0) {
             continual_scale_calibrate = true;
         }
@@ -10060,6 +10136,11 @@ int main(int argc, char **argv)
                                  continual_hebb_nfeat, continual_hebb_gain);
         continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
         if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+        continual_apply_update_cli(&ccfg, continual_update_mode,
+                                   continual_icl_threshold_set,
+                                   continual_icl_threshold,
+                                   continual_sdft_tokens, continual_sdft_temp,
+                                   continual_sdft_seed, continual_isdft_rho);
         WuBuContinualSession sess;
         wubu_continual_session_init(&sess);
         if (continual_ledger_path &&
@@ -10869,6 +10950,13 @@ int main(int argc, char **argv)
                                          continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                continual_apply_update_cli(&ccfg, continual_update_mode,
+                                           continual_icl_threshold_set,
+                                           continual_icl_threshold,
+                                           continual_sdft_tokens,
+                                           continual_sdft_temp,
+                                           continual_sdft_seed,
+                                           continual_isdft_rho);
                 WuBuContinualSession csess;
                 wubu_continual_session_init(&csess);
                 if (continual_ledger_path &&
@@ -10962,6 +11050,13 @@ int main(int argc, char **argv)
                                          continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                continual_apply_update_cli(&ccfg, continual_update_mode,
+                                           continual_icl_threshold_set,
+                                           continual_icl_threshold,
+                                           continual_sdft_tokens,
+                                           continual_sdft_temp,
+                                           continual_sdft_seed,
+                                           continual_isdft_rho);
                 wubu_continual_session_init(&csess);
                 if (continual_ledger_path &&
                     wubu_continual_session_set_ledger(&csess, continual_ledger_path) != 0) {
