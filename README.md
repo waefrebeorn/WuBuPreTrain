@@ -12,6 +12,8 @@ Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars ex
 
 Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow checkpoints load with deterministic zero-initialized flow tensors so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
+Layer-family growth preserves all-on per-layer SSM, MoE, curvature-router and nest-rotation blocks and keeps the original loop schedule; Gate G round-trips 2L/2K -> 3L/2K -> 2L/2K at `4.77e-07` logit parity.
+
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; hierarchy-span spans, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
 

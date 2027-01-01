@@ -131,7 +131,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F1
-- Fix failing gate G (editing include/wubu_model.h, src/wubu_model.c, src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c, src/wubu_space.c)
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
 - Fix failing gate AJ (editing src/wubu_model.c, src/wubu_wizard_distill.c)
 - Fix failing gate P (editing README.md, docs/LOXOREL_PILOT.md, docs/MULTIHOP_ATTENTION.md, docs/QWEN_AND_FRONTIER_STANDARDS.md)
@@ -150,6 +149,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fold swarm-l273-all-designs-on-fix into main
 
 ## Recent results
+- swarm_l256_audit_G_1798732547: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.93e-01 -> 4.77e-07 (worker-reported)
 - swarm_l269_math_ball_euclidparam_projection_fix: GOAL G1 | OUTCOME neutral | METRIC test_euclidparam_model_failures 9 -> 0 (worker-reported)
 - swarm_l275_gap_round_2: GOAL G7 | OUTCOME neutral | METRIC g7_top5_uncovered_gaps_with_round2_recipe 0 -> 5 (worker-reported)
 - swarm_l271_math_ball_flow_matching_aux_fix: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 16 -> 28 (worker-reported)

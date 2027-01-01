@@ -3449,7 +3449,7 @@ PYVAL
        --scale-energy-floor 0.90 --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
      "$FAST_BIN" --family-scale --load "$fam_grown" --save "$fam_back" \
        --val "$SMOKE_TXT" --family-target-layers 2 --family-target-ff 128 \
-       --family-target-loops 1 --family-report "$fam_back_rep" \
+       --family-target-loops 2 --family-report "$fam_back_rep" \
        --scale-max-bpc-delta 0.05 --scale-energy-floor 0.90 \
        --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
      python3 - "$fam_grown_rep" "$fam_back_rep" "$CFG_BN2_MAX" <<'PYFAM'
