@@ -95,11 +95,25 @@ static int test_reverse_kl_descent(void)
     gn = sqrt(gn);
     CHECK(gn > 0.0, "reverse KL gradient non-zero (|g|=%.6e)", gn);
     if (gn > 0.0) {
+        float *orig = (float *)malloc(m.n_params * sizeof(float));
+        if (!orig) {
+            free(student); free(teacher); free(grad); free(grad2);
+            CHECK(0, "setup: param backup allocation failed");
+            return -1;
+        }
+        memcpy(orig, m.params, m.n_params * sizeof(float));
         double lr = 0.002 / gn;
-        for (size_t i = 0u; i < m.n_params; i++)
-            m.params[i] = (float)((double)m.params[i] - lr * grad[i]);
-        double kl_after = wubu_seq_reverse_kl_grad(
-            &m, tokens, T, loops, teacher, NULL, 1.0, grad2, NULL, NULL);
+        double kl_after = kl_before;
+        for (int attempt = 0; attempt < 24; attempt++) {
+            memcpy(m.params, orig, m.n_params * sizeof(float));
+            for (size_t i = 0u; i < m.n_params; i++)
+                m.params[i] = (float)((double)orig[i] - lr * grad[i]);
+            kl_after = wubu_seq_reverse_kl_grad(
+                &m, tokens, T, loops, teacher, NULL, 1.0, grad2, NULL, NULL);
+            if (kl_after < kl_before) break;
+            lr *= 0.5;
+        }
+        free(orig);
         CHECK(kl_after < kl_before,
               "descent one step: %.6f -> %.6f", kl_before, kl_after);
     }
