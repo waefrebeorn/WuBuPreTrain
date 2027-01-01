@@ -151,6 +151,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Discrete connection and parallel-transport consistency across nested shells
 
 ## Recent results
+- swarm_l389_math_ball_tree_memory_index_fix: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_honest_defects 5 -> 0 (tree-beam exact rerank on exact points, honest index bytes, Frechet/Karcher barycenter, answer-field exact metric, 79/79 checks; held-out A/B still queued needs-gpu) (worker-reported)
 - swarm_l354_audit_P_1798792838: GOAL G5 | OUTCOME win | METRIC gate_P_omni_logits_parity_max_abs 0.494 -> 1.07e-04 (worker-reported)
 - swarm_l362_math_geodesic_checkpoint_midpoint: GOAL G2 | OUTCOME neutral | METRIC geodesic_midpoint_merge_gate 0 -> 72/72 checks pass; dedup/Einstein blend wired default-ON, RTX 5050 A/B unmeasured (queued under docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l369_math_ball_tree_memory_index: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_wired 0 -> 1 (55/55 gate checks; held-out factual recall A/B queued in docs/NOW.md needs-gpu) (worker-reported)
@@ -174,7 +175,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## needs-gpu
 
-- G6/G7 Poincare-ball memory index held-out factual-recall A/B (commit 7e25391, base 350169a): on the RTX 5050 laptop with a trained checkpoint and a labelled recall file (`query<TAB>answer<TAB>passage` per line, `data/factual_recall.tsv`): `./wubu_fast --load checkpoints/wubu.wubu --kv-recall --ball-memory-index data/factual_recall.tsv --ball-memory-clusters 8`. Record recall@5 ball vs Euclidean flat, paired bootstrap 95% CI on the delta, index bytes, latency/query, energy/query, and matched per-domain val BPC (all val sets + fineweb) for both arms at the same checkpoint. Win requires recall@5 +5pp with CI > 0, index bytes <= flat, per-domain BPC unchanged within 0.005. Deterministic contract test: `make -j2 test_ball_memory && ./test_ball_memory` (55 checks, green).
+- G6/G7 Poincare-ball memory index held-out factual-recall A/B (commit 7e25391, base 350169a): on the RTX 5050 laptop with a trained checkpoint and a labelled recall file (`query<TAB>answer<TAB>passage` per line, `data/factual_recall.tsv`): `./wubu_fast --load checkpoints/wubu.wubu --kv-recall --ball-memory-index data/factual_recall.tsv --ball-memory-clusters 8`. Record recall@5 ball vs Euclidean flat, paired bootstrap 95% CI on the delta, index bytes, latency/query, energy/query, and matched per-domain val BPC (all val sets + fineweb) for both arms at the same checkpoint. Win requires recall@5 +5pp with CI > 0, index bytes <= flat, per-domain BPC unchanged within 0.005. Deterministic contract test: `make -j2 test_ball_memory && ./test_ball_memory` (79 checks, green).
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
 - swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
 - swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
