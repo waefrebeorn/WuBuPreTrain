@@ -1418,10 +1418,14 @@ void   wubu_hyp_rmsnorm_bwd_f32(const float *x, const float *w, const float *dy,
                                 double c, double qmax, double *dc_acc);
 void   wubu_hyp_rope_fwd_f32(float *u, size_t T, size_t H, size_t DH,
                              size_t pos_offset, float rope_base, float ctx_scale,
+                             float yarn_scale, uint32_t yarn_orig_ctx,
+                             uint32_t fallback_ctx, uint32_t max_ctx,
                              double c, double qmax, int inverse);
 void   wubu_hyp_rope_bwd_f32(const float *u, float *du, size_t T, size_t H, size_t DH,
                              size_t pos_offset, float rope_base, float ctx_scale,
-                             double c, double qmax);
+                             float yarn_scale, uint32_t yarn_orig_ctx,
+                             uint32_t fallback_ctx, uint32_t max_ctx,
+                             double c, double qmax, double *dc_acc);
 
 /* Wave 6B byte-patch & MTP helpers (W2500-1031, 1036, 1037, 1039, 1045, 1095, 1142) */
 double   wubu_entropy_bits_clamped(const float *probs, size_t n);
