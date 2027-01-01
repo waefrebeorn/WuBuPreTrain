@@ -343,7 +343,8 @@ static void test_curvature_transport(void)
         CHECK(rc == 0 && bn2 <= lim + 1e-12,
               "out-of-ball source compacted (c*bn2=%.6f <= %.3f, rc=%d)", bn2, lim, rc);
         for (size_t i = 0u; i < d; i++) dy[i] = 0.2 * cos(0.31 * (double)(i + 1u)) - 0.05;
-        rc = wubu_curvature_transport_bwd(c1, c2, x, dy, dx, NULL, NULL, lim, d);
+        double dcf2 = 0.0, dct2 = 0.0;
+        rc = wubu_curvature_transport_bwd(c1, c2, x, dy, dx, &dcf2, &dct2, lim, d);
         CHECK(rc == 0, "out-of-ball transport bwd rc=%d", rc);
         double eps = 1e-5, max_err = 0.0;
         for (size_t i = 0u; i < d; i++) {
@@ -359,8 +360,20 @@ static void test_curvature_transport(void)
             double e = fabs(num - dx[i]);
             if (e > max_err) max_err = e;
         }
-        printf("    out-of-ball transport bwd FD max err = %.3e\n", max_err);
-        CHECK(max_err < 1e-5, "out-of-ball transport bwd FD %.3e < 1e-5", max_err);
+        double yp[16], ym[16], num_c1 = 0.0, num_c2 = 0.0;
+        wubu_curvature_transport_fwd(c1 + eps, c2, x, yp, lim, d);
+        wubu_curvature_transport_fwd(c1 - eps, c2, x, ym, lim, d);
+        for (size_t j = 0u; j < d; j++) num_c1 += dy[j] * (yp[j] - ym[j]);
+        wubu_curvature_transport_fwd(c1, c2 + eps, x, yp, lim, d);
+        wubu_curvature_transport_fwd(c1, c2 - eps, x, ym, lim, d);
+        for (size_t j = 0u; j < d; j++) num_c2 += dy[j] * (yp[j] - ym[j]);
+        num_c1 /= (2.0 * eps);
+        num_c2 /= (2.0 * eps);
+        printf("    out-of-ball transport bwd FD max err dx=%.3e dc_from=%.3e dc_to=%.3e\n",
+               max_err, fabs(num_c1 - dcf2), fabs(num_c2 - dct2));
+        CHECK(max_err < 1e-5 && fabs(num_c1 - dcf2) < 1e-4 && fabs(num_c2 - dct2) < 1e-4,
+              "out-of-ball transport bwd FD dx=%.3e dc=%.3e/%.3e", max_err,
+              fabs(num_c1 - dcf2), fabs(num_c2 - dct2));
     }
 
     /* Analytical backward vs central finite differences for x, c_from, c_to. */
@@ -408,12 +421,70 @@ static void test_curvature_transport(void)
     }
 }
 
+static void test_einstein_midpoint_curvature(void)
+{
+    printf("[5] Einstein midpoint backward: head, weight, and curvature gradients\n");
+    const double c = 0.4;
+    const size_t H = 4u, DH = 4u;
+    double heads[16] = {
+        0.10, -0.20,  0.15,  0.05,
+       -0.20,  0.10,  0.05, -0.15,
+        0.25,  0.05, -0.10,  0.20,
+       -0.10, -0.15,  0.20,  0.10
+    };
+    double w[4] = { 0.2, 0.3, 0.15, 0.35 };
+    double d_out[4] = { 0.5, -0.3, 0.8, -0.2 };
+    double out[4], dh[16] = {0}, dw[4] = {0}, dc_an = 0.0;
+    wubu_einstein_midpoint_heads(c, heads, w, H, DH, out);
+    wubu_einstein_midpoint_heads_bwd(c, heads, w, d_out, H, DH, dh, dw, &dc_an);
+    const double eps = 1e-6;
+    double max_eh = 0.0, max_ew = 0.0;
+    for (size_t i = 0u; i < 16u; i++) {
+        double hp[16], hm[16], op[4], om[4];
+        memcpy(hp, heads, sizeof(heads));
+        memcpy(hm, heads, sizeof(heads));
+        hp[i] += eps;
+        hm[i] -= eps;
+        wubu_einstein_midpoint_heads(c, hp, w, H, DH, op);
+        wubu_einstein_midpoint_heads(c, hm, w, H, DH, om);
+        double lp = 0.0, lm = 0.0;
+        for (size_t j = 0u; j < DH; j++) { lp += op[j] * d_out[j]; lm += om[j] * d_out[j]; }
+        double e = fabs((lp - lm) / (2.0 * eps) - dh[i]);
+        if (e > max_eh) max_eh = e;
+    }
+    for (size_t h = 0u; h < H; h++) {
+        double wp[4], wm[4], op[4], om[4];
+        memcpy(wp, w, sizeof(w));
+        memcpy(wm, w, sizeof(w));
+        wp[h] += eps;
+        wm[h] -= eps;
+        wubu_einstein_midpoint_heads(c, heads, wp, H, DH, op);
+        wubu_einstein_midpoint_heads(c, heads, wm, H, DH, om);
+        double lp = 0.0, lm = 0.0;
+        for (size_t j = 0u; j < DH; j++) { lp += op[j] * d_out[j]; lm += om[j] * d_out[j]; }
+        double e = fabs((lp - lm) / (2.0 * eps) - dw[h]);
+        if (e > max_ew) max_ew = e;
+    }
+    double op[4], om[4];
+    wubu_einstein_midpoint_heads(c + eps, heads, w, H, DH, op);
+    wubu_einstein_midpoint_heads(c - eps, heads, w, H, DH, om);
+    double lp = 0.0, lm = 0.0;
+    for (size_t j = 0u; j < DH; j++) { lp += op[j] * d_out[j]; lm += om[j] * d_out[j]; }
+    double max_ec = fabs((lp - lm) / (2.0 * eps) - dc_an);
+    printf("    FD err: heads=%.3e weights=%.3e curvature=%.3e\n",
+           max_eh, max_ew, max_ec);
+    CHECK(max_eh < 1e-6, "Einstein head gradient FD err %.3e < 1e-6", max_eh);
+    CHECK(max_ew < 1e-6, "Einstein weight gradient FD err %.3e < 1e-6", max_ew);
+    CHECK(max_ec < 1e-6, "Einstein curvature gradient FD err %.3e < 1e-6", max_ec);
+}
+
 int main(void)
 {
     test_curvature_roundtrip();
     test_bounded_expmap_tiny_c();
     test_inv_sqrt_spd();
     test_curvature_transport();
+    test_einstein_midpoint_curvature();
 
     printf("[summary] pass=%d fail=%d total=%d\n", g_pass, g_fail, g_pass + g_fail);
     return (g_fail == 0) ? 0 : 1;

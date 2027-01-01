@@ -519,6 +519,11 @@ int wubu_curvature_transport_fwd(double c_from, double c_to,
 {
     if (d == 0u) return 0;
     if (!x || !out) return -1;
+    if (c_from > 0.0 && c_to > 0.0 &&
+        fabs(c_from - c_to) <= 1e-6 * fmax(c_from, c_to)) {
+        memcpy(out, x, d * sizeof(double));
+        return 0;
+    }
     if (!(c_from > 0.0) || !(c_to > 0.0)) {
         memcpy(out, x, d * sizeof(double));
         return 0;
@@ -743,6 +748,123 @@ double wubu_poincare_dist_bwd(double c, const double *x, const double *y,
         *dc_out = inv_denom * ddelta_dc - dL_dd * dist / (2.0 * c);
     }
     return dist;
+}
+
+/* ---- Hyperbolic InfoNCE (SupCon) over a Poincare-ball sequence ---- *
+ * Anchor i is paired with positive i+1 (same document); every other
+ * same-document point is a negative.  Temperature-scaled geodesic logits
+ *     logit_ij = -d_c(b_i, b_j) / tau
+ * give  L_i = -log softmax_j(logit_ij)[pos(i)]  and  the exact backward
+ * through wubu_poincare_dist_bwd.  `doc_id` is an optional per-point
+ * document id (NULL => one document). */
+static int wubu_ball_infonce_same_doc(const uint32_t *doc_id, size_t i, size_t j)
+{
+    return (!doc_id || doc_id[i] == doc_id[j]);
+}
+
+size_t wubu_ball_infonce_anchor_doc_ids(const uint8_t *doc_reset_mask, size_t T,
+                                        uint32_t stride, uint32_t *doc_id,
+                                        size_t K)
+{
+    if (stride == 0u || T == 0u) return 0u;
+    uint32_t doc_cur = 0u;
+    size_t scanned = 0u;
+    size_t k = 0u;
+    for (size_t pos = 0u; pos + (size_t)stride < T && k < K; pos += (size_t)stride) {
+        while (scanned <= pos && scanned < T) {
+            if (doc_reset_mask && doc_reset_mask[scanned]) doc_cur++;
+            scanned++;
+        }
+        if (doc_id) doc_id[k] = doc_cur;
+        k++;
+    }
+    return k;
+}
+
+double wubu_ball_infonce_loss_grad(double c, const double *ball, size_t n,
+                                   uint32_t dim, const uint32_t *doc_id,
+                                   double tau, double *grad_out)
+{
+    if (!ball || n < 2u || dim == 0u || !(tau > 0.0) || !isfinite(tau)) return -1.0;
+    if (!(c > 0.0)) return -1.0;
+    double *dist_row = (double *)malloc(n * sizeof(double));
+    double *prob_row = (double *)malloc(n * sizeof(double));
+    double *gx = (double *)malloc(dim * sizeof(double));
+    double *gy = (double *)malloc(dim * sizeof(double));
+    if (!dist_row || !prob_row || !gx || !gy) {
+        free(dist_row); free(prob_row); free(gx); free(gy);
+        return -1.0;
+    }
+    size_t n_valid = 0u;
+    for (size_t i = 0; i + 1u < n; i++)
+        if (wubu_ball_infonce_same_doc(doc_id, i, i + 1u)) n_valid++;
+    if (n_valid == 0u) {
+        free(dist_row); free(prob_row); free(gx); free(gy);
+        return -1.0;
+    }
+    double inv_n = 1.0 / (double)n_valid;
+    double total = 0.0;
+    for (size_t i = 0; i + 1u < n; i++) {
+        if (!wubu_ball_infonce_same_doc(doc_id, i, i + 1u)) continue;
+        const double *bi = ball + i * (size_t)dim;
+        double mx = -1e300;
+        for (size_t j = 0; j < n; j++) {
+            dist_row[j] = (j == i) ? 0.0
+                         : wubu_poincare_dist(c, bi, ball + j * (size_t)dim, dim);
+            double logit = -dist_row[j] / tau;
+            dist_row[j] = logit;
+            if (j != i && logit > mx) mx = logit;
+        }
+        double zsum = 0.0;
+        for (size_t j = 0; j < n; j++) {
+            if (j == i || !wubu_ball_infonce_same_doc(doc_id, i, j)) { prob_row[j] = 0.0; continue; }
+            double p = exp(dist_row[j] - mx);
+            prob_row[j] = p;
+            zsum += p;
+        }
+        if (!(zsum > 0.0) || !isfinite(zsum)) continue;
+        double ppos = prob_row[i + 1u] / zsum;
+        if (ppos < 1e-30) ppos = 1e-30;
+        total -= log(ppos);
+        if (grad_out) {
+            for (size_t j = 0; j < n; j++) {
+                if (j == i || !wubu_ball_infonce_same_doc(doc_id, i, j)) continue;
+                double pj = prob_row[j] / zsum;
+                double coef = -((pj - ((j == i + 1u) ? 1.0 : 0.0)) * inv_n / tau);
+                if (coef == 0.0) continue;
+                wubu_poincare_dist_bwd(c, bi, ball + j * (size_t)dim, coef, gx, gy, NULL, dim);
+                double *gi = grad_out + i * (size_t)dim;
+                double *gj = grad_out + j * (size_t)dim;
+                for (uint32_t k = 0; k < dim; k++) {
+                    gi[k] += gx[k];
+                    gj[k] += gy[k];
+                }
+            }
+        }
+    }
+    free(dist_row); free(prob_row); free(gx); free(gy);
+    return total * inv_n;
+}
+
+double wubu_ball_infonce_recall_at1(double c, const double *ball, size_t n,
+                                    uint32_t dim, const uint32_t *doc_id)
+{
+    if (!ball || n < 2u || dim == 0u) return 0.0;
+    size_t n_valid = 0u, n_hit = 0u;
+    for (size_t i = 0; i + 1u < n; i++) {
+        if (!wubu_ball_infonce_same_doc(doc_id, i, i + 1u)) continue;
+        n_valid++;
+        const double *bi = ball + i * (size_t)dim;
+        size_t best = i;
+        double best_d = 1e300;
+        for (size_t j = 0; j < n; j++) {
+            if (j == i || !wubu_ball_infonce_same_doc(doc_id, i, j)) continue;
+            double dj = wubu_poincare_dist(c, bi, ball + j * (size_t)dim, dim);
+            if (dj < best_d) { best_d = dj; best = j; }
+        }
+        if (best == i + 1u) n_hit++;
+    }
+    return (n_valid > 0u) ? ((double)n_hit / (double)n_valid) : 0.0;
 }
 
 /* Exact Einstein midpoint in Klein coordinates mapped back to Poincare ball */
@@ -2874,8 +2996,10 @@ void wubu_einstein_midpoint_heads(double c, const double *heads, const double *w
 
 void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const double *weights,
                                       const double *d_out, size_t n_heads, size_t d_head,
-                                      double *d_heads_out, double *d_weights_out)
+                                      double *d_heads_out, double *d_weights_out,
+                                      double *d_c_out)
 {
+    if (d_c_out) *d_c_out = 0.0;
     if (!heads || !d_out || n_heads == 0u || d_head == 0u) return;
     double stack_num[128], stack_mk[128], stack_dmk[128];
     double *num = (d_head <= 128u) ? stack_num : (double *)calloc(d_head, sizeof(double));
@@ -2910,7 +3034,8 @@ void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const doubl
         mk_nsq += mk[j] * mk[j];
     }
     double under = 1.0 - c * mk_nsq;
-    if (under < 1e-9) under = 1e-9;
+    bool under_clamped = false;
+    if (under < 1e-9) { under = 1e-9; under_clamped = true; }
     double s = sqrt(under);
     double p = 1.0 + s;
     double inv_p = 1.0 / p;
@@ -2922,18 +3047,23 @@ void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const doubl
 
     /* mk = num / denom => d_num = dmk / denom, d_denom = -<dmk, mk> / denom */
     double d_denom = -wubu_vec_dot(dmk, mk, d_head) * inv_den;
+    double dc_total = under_clamped ? 0.0
+                                    : dot_do_mk * mk_nsq / (2.0 * p * p * s);
     for (size_t h = 0; h < n_heads; h++) {
         const double *bh = heads + h * d_head;
         double w = weights ? weights[h] : (1.0 / (double)n_heads);
         double nsq = wubu_vec_norm_sq(bh, d_head);
         double om = 1.0 - c * nsq;
-        if (om < 1e-7) om = 1e-7;
+        bool om_clamped = false;
+        if (om < 1e-7) { om = 1e-7; om_clamped = true; }
         double gamma = (1.0 + c * nsq) / om;
         double inv_om = 1.0 / om;
         double inv_om2 = inv_om * inv_om;
         double dot_dnum_b = 0.0;
         for (size_t j = 0; j < d_head; j++) dot_dnum_b += (dmk[j] * inv_den) * bh[j];
-
+        /* num_j = sum_h 2*w*b_hj/om_h, denom = sum_h w*(1+c*nsq_h)/om_h.
+         * d/∂c(1/om) = nsq/om^2 and ∂gamma/∂c = 2*nsq/om^2. */
+        if (!om_clamped) dc_total += (2.0 * w * nsq * inv_om2) * (dot_dnum_b + d_denom);
         if (d_weights_out) {
             d_weights_out[h] = (2.0 * inv_om) * dot_dnum_b + gamma * d_denom;
         }
@@ -2947,6 +3077,7 @@ void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const doubl
             }
         }
     }
+    if (d_c_out) *d_c_out = dc_total;
 
     if (num != stack_num) free(num);
     if (mk  != stack_mk)  free(mk);

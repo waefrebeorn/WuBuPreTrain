@@ -72,6 +72,14 @@ int wubu_loxorel_attention_forward(const WuBuLoxoRelCfg *cfg, uint32_t head,
                                    const double *v, const double *taus,
                                    size_t T, double beta, double *out);
 
+/* Last query row only (position T-1) of the causal attention above.  Used by
+ * the streaming path so per-token cost is O(T) instead of O(T^2). */
+int wubu_loxorel_attention_last_row_forward(const WuBuLoxoRelCfg *cfg,
+                                            uint32_t head,
+                                            const double *q, const double *k,
+                                            const double *v, const double *taus,
+                                            size_t T, double beta, double *out);
+
 /* Exact backward of wubu_loxorel_attention_forward.  Gradients accumulate
  * into dq/dk/dv (caller zeroes them). */
 int wubu_loxorel_attention_backward(const WuBuLoxoRelCfg *cfg, uint32_t head,

@@ -276,15 +276,6 @@ static void test_instability_rollback(LiveFixtures *fx)
     mcfg.n_heads = 2u;
     mcfg.d_ff = 32u;
     mcfg.ctx_len = 32u;
-    WuBuModel m;
-    memset(&m, 0, sizeof(m));
-    if (wubu_init(&m, &mcfg, 77u) != 0 || m.params == NULL) {
-        CHECK(0, "instability guard model init");
-        return;
-    }
-    float *orig = (float *)malloc(m.n_params * sizeof(float));
-    if (!orig) { CHECK(0, "instability orig alloc"); wubu_free(&m); return; }
-    memcpy(orig, m.params, m.n_params * sizeof(float));
 
     WuBuLiveRlCfg cfg;
     wubu_live_rl_default_cfg(&cfg);
@@ -299,14 +290,64 @@ static void test_instability_rollback(LiveFixtures *fx)
     cfg.eval_every = 1u;
     cfg.lr = 0.05;
     cfg.beta = 0.05;
-    cfg.max_bn2 = 0.001; /* all-on curvature keeps this model at ~0.0038; trip the guard */
     cfg.max_kl = 1.0;
     cfg.max_drop_pp = 100.0;
-    cfg.seed = 5u;
+
+    /* The instability guard trips on the measured ball norm of the sampled
+     * group, so the fixture must first observe a group carrying a non-zero
+     * advantage.  With a near-uniform tiny model an all-tied (all-wrong)
+     * group produces no gradient at all, which would silently make the
+     * fixture pass or fail on sampler luck or on the current all-on
+     * curvature scale.  Calibrate on the real model instead: run with a
+     * permissive bound, keep the first seed whose group yields a non-zero
+     * max_bn2 (and a real parameter change), then re-run a fresh identical
+     * model with the bound set to half that measured value. */
+    double measured_bn2 = 0.0;
+    uint64_t probe_seed = 5u;
+    for (uint32_t attempt = 0u; attempt < 64u && measured_bn2 <= 0.0; attempt++) {
+        WuBuModel probe;
+        memset(&probe, 0, sizeof(probe));
+        if (wubu_init(&probe, &mcfg, 77u) != 0 || probe.params == NULL) {
+            CHECK(0, "instability probe model init");
+            break;
+        }
+        WuBuLiveRlCfg pcfg = cfg;
+        pcfg.max_bn2 = 1e9; /* permissive: measure without tripping */
+        pcfg.seed = probe_seed;
+        WuBuLiveRlStats pst;
+        int prc = wubu_live_rl_train(&probe, &pcfg, &pst);
+        /* Negative control: a permissive bound must not roll back and must
+         * actually move parameters, so the tight-bound trip below is the
+         * guard and not a no-op update. */
+        if (prc == WUBU_LIVE_RL_OK && pst.finite && isfinite(pst.max_bn2) &&
+            pst.max_bn2 > 0.0 && pst.rollbacks == 0u &&
+            pst.params_changed > 0u)
+            measured_bn2 = pst.max_bn2;
+        wubu_free(&probe);
+        probe_seed++;
+    }
+    CHECK(measured_bn2 > 0.0,
+          "instability fixture found a non-zero-advantage group");
+    if (measured_bn2 <= 0.0) return;
+    cfg.seed = probe_seed - 1u;
+
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &mcfg, 77u) != 0 || m.params == NULL) {
+        CHECK(0, "instability guard model init");
+        return;
+    }
+    float *orig = (float *)malloc(m.n_params * sizeof(float));
+    if (!orig) { CHECK(0, "instability orig alloc"); wubu_free(&m); return; }
+    memcpy(orig, m.params, m.n_params * sizeof(float));
+
+    cfg.max_bn2 = 0.5 * measured_bn2; /* strictly below the measured ball norm */
 
     WuBuLiveRlStats st;
     int rc = wubu_live_rl_train(&m, &cfg, &st);
     CHECK(rc == WUBU_LIVE_RL_OK, "instability run completes via rollback (rc=%d)", rc);
+    CHECK(st.max_bn2 > cfg.max_bn2, "instability overshoots the bound (%.6g > %.6g)",
+          st.max_bn2, cfg.max_bn2);
     CHECK(st.rollbacks >= 1u, "instability triggers rollback (%u)", st.rollbacks);
     CHECK(st.params_changed == 0u, "model restored to snapshot after rollback");
 
