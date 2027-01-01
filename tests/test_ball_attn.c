@@ -73,17 +73,18 @@ typedef struct {
     int qkn;
     int softcap;
     int hyp;
+    int hop;
 } TbFeatures;
 
 static const TbFeatures TB_FEATURES[] = {
-    { "plain",   0, 0, 0, 0, 0, 0 },
-    { "gqa",     1, 0, 0, 0, 0, 0 },
-    { "diff",    0, 1, 0, 0, 0, 0 },
-    { "mix",     0, 0, 1, 0, 0, 0 },
-    { "qk_norm", 0, 0, 0, 1, 0, 0 },
-    { "softcap", 0, 0, 0, 0, 1, 0 },
-    { "hyp",     0, 0, 0, 0, 0, 1 },
-    { "all",     1, 1, 1, 1, 1, 1 },
+    { "plain",   0, 0, 0, 0, 0, 0, 0 },
+    { "gqa",     1, 0, 0, 0, 0, 0, 0 },
+    { "diff",    0, 1, 0, 0, 0, 0, 0 },
+    { "mix",     0, 0, 1, 0, 0, 0, 0 },
+    { "qk_norm", 0, 0, 0, 1, 0, 0, 0 },
+    { "softcap", 0, 0, 0, 0, 1, 0, 0 },
+    { "hyp",     0, 0, 0, 0, 0, 1, 0 },
+    { "all",     1, 1, 1, 1, 1, 1, 0 },
 };
 
 static void tb_init_case(TbCase *tc, size_t D, size_t H, size_t DH, size_t W,
@@ -138,6 +139,11 @@ static void tb_apply_features(TbCase *tc, const TbFeatures *f, int euc)
     tc->cfg.qk_scale = f->qkn ? tc->qks : NULL;
     tc->cfg.score_softcap = f->softcap ? 2.0 : 0.0;
     tc->cfg.hyp_evict = f->hyp;
+    tc->cfg.hop_hops = f->hop ? 2u : 0u;
+    tc->cfg.hop_edge_window = f->hop ? 1u : 0u;
+    tc->cfg.hop_tau = f->hop ? 0.5 : 0.0;
+    tc->cfg.hop_geo_scale = f->hop ? 0.3 : 0.0;
+    tc->cfg.hop_ball_limit = f->hop ? 0.05 : 0.0;
 }
 
 static double tb_objective(TbCase *tc, int masked, const uint8_t *mask)
@@ -458,6 +464,17 @@ int main(void)
             snprintf(name, sizeof(name), "masked-%s", TB_FEATURES[i].name);
             tb_run_fd(name, &TB_FEATURES[i], 1, 3u, mask);
         }
+    }
+    {
+        static const TbFeatures hop_feat = {
+            "hop", 0, 0, 0, 0, 0, 0, 1
+        };
+        tb_run_fd("windowed-hop", &hop_feat, 0, 3u, NULL);
+        TbCase mask_case;
+        tb_init_case(&mask_case, 8u, 4u, 2u, 3u, 6u);
+        uint8_t mask[TB_MAX_T * TB_MAX_T];
+        memcpy(mask, mask_case.mask, sizeof(mask));
+        tb_run_fd("masked-hop", &hop_feat, 1, 3u, mask);
     }
 
     printf("test_ball_attn: %d passed, %d failed\n", g_pass, g_fail);

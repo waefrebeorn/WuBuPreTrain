@@ -85,6 +85,17 @@ combined default path, and how they are now composed:
 - The live model checkpoint layout changed (dedicated curvature-router block,
   nest rotation block and all-on config hash); retrain starts from scratch and
   the checkpoint format still loads through the normal `--resume` path.
+- All-on backward fixes (2026-12-31): curvature transport compacts out-of-ball
+  source rows before the log map with the matching backward
+  (`tests/test_wubu_space.c`); Einstein midpoint readout has a backward and
+  compacts head inputs to the ball; the obsolete FFN trailing-row mask was
+  removed now that the curvature router has its own block; the MoE
+  load-balance aux loss is included in the loss when its gradient is applied;
+  the product-head-split Euclidean heads use `sqrt(c_h)`; the Huginn prelude
+  keeps the live chain gradient when no detached pre-loop is active.
+  `test_ball_ssm` (267/0) and the all-on model composition FD drops from
+  ~1.9e-1 to the isolated-core gate floor (`hybrid_ssm_model_fd_max_abs`
+  9.06e-7).
 - `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
   gradient check (1e-5 threshold unchanged): all-on geometric designs include
   non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)

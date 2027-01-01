@@ -1926,11 +1926,12 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     WuBuTileConfig tcfg = wba_tile_cfg();
     double d_c_sum = 0.0;
 
-    /* out projection: out = mix_scale * (y * W_o^T) */
+    /* out projection: out = mix_scale * (y_out * W_o^T) */
+    const float *y_proj = cache->y_hop ? cache->y_hop : cache->y;
     const float *d_out_use = d_out;
     if (cfg->mix_scale > 0.0) {
         if (cfg->d_mix_scale) {
-            if (wba_gemm(T, D, D, cache->y, false, w_o, true, d_out_eff_buf, false, &tcfg, NULL) == 0) {
+            if (wba_gemm(T, D, D, y_proj, false, w_o, true, d_out_eff_buf, false, &tcfg, NULL) == 0) {
                 double dm = 0.0;
                 for (size_t i = 0; i < TD; i++) dm += (double)d_out[i] * (double)d_out_eff_buf[i];
                 *cfg->d_mix_scale += dm;
@@ -1941,7 +1942,7 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
         d_out_use = d_out_eff_buf;
     }
     if (wba_gemm(T, D, D, d_out_use, false, w_o, false, dy, false, &tcfg, NULL) != 0) return;
-    if (wba_gemm(D, D, T, d_out_use, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) return;
+    if (wba_gemm(D, D, T, d_out_use, true, y_proj, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_o[i] += (double)dw_tmp[i];
 
     /* Multi-hop message-passing backward (identity when hop_hops == 0). */
