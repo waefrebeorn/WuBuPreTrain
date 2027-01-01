@@ -233,8 +233,17 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
     const double ent_dev_lo = b->entropy - tel->entropy;
     const double bn2_dev = tel->max_bn2 - b->max_bn2;
 
-    bool sig_rank_hi = rank_dev_hi >= cfg->rank_high_margin;
-    bool sig_rank_lo = rank_dev_lo >= cfg->rank_low_margin;
+    bool sig_rank_hi;
+    bool sig_rank_lo;
+    if (b->effective_rank_fraction > 1e-9) {
+        sig_rank_hi = tel->effective_rank_fraction >=
+            b->effective_rank_fraction * (1.0 + cfg->rank_high_margin);
+        sig_rank_lo = tel->effective_rank_fraction <=
+            b->effective_rank_fraction * (1.0 - cfg->rank_low_margin);
+    } else {
+        sig_rank_hi = rank_dev_hi >= cfg->rank_high_margin;
+        sig_rank_lo = rank_dev_lo >= cfg->rank_low_margin;
+    }
     bool sig_ent_hi = ent_dev_hi >= cfg->entropy_high_margin;
     bool sig_ent_lo = ent_dev_lo >= cfg->entropy_low_margin;
     bool sig_bn2 = bn2_dev >= cfg->bn2_margin;
@@ -244,18 +253,23 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
     bool sig_fisher_lo = (b->fisher_rao_trace > 0.0) &&
         (tel->fisher_rao_trace <= b->fisher_rao_trace * cfg->fisher_low_factor);
     bool sig_loss = (baseline->bpc_sustain >= cfg->bpc_sustain_count);
+    bool sig_loss_lo = (tel->bpc <= b->bpc - cfg->bpc_deviation);
 
     bool want_grow = force_grow || sig_bn2 || sig_rank_hi || sig_fisher_hi ||
                      sig_ent_hi || sig_loss;
     bool want_shrink = force_shrink || sig_rank_lo || sig_fisher_lo ||
-                       sig_ent_lo;
+                       sig_ent_lo || sig_loss_lo;
 
     int direction = 0;
     if (cfg->mode == WUBU_SCALE_MODE_GROW) direction = 1;
     else if (cfg->mode == WUBU_SCALE_MODE_SHRINK) direction = -1;
     else {
+        const bool grow_strong = sig_rank_hi || sig_fisher_hi || sig_ent_hi ||
+                                 sig_loss;
         if (force_shrink) direction = -1;
         else if (force_grow) direction = 1;
+        else if (want_shrink && (!want_grow || (sig_bn2 && !grow_strong)))
+            direction = -1;
         else if (want_grow) direction = 1;
         else if (want_shrink) direction = -1;
     }
@@ -303,17 +317,17 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
     }
 
     /* ---- SHRINK ---- */
-    if ((sig_ent_lo || sig_fisher_lo) && K > 1u) {
+    if (sig_ent_lo && K > 1u) {
         uint32_t tl = K - 1u;
         if (cfg->min_params == 0u ||
             wubu_scale_predicted_params(m, WUBU_SCALE_SHRINK_LOOP, 0u, 0u, tl) >= cfg->min_params) {
             double conf = sig_ent_lo
                 ? scale_rel_confidence(ent_dev_lo, cfg->entropy_low_margin) : 0.5;
             return scale_make(WUBU_SCALE_SHRINK_LOOP, m, cfg, tel, 0u, L, tl, conf,
-                              "calibrated entropy/Fisher low vs baseline -> relax loop");
+                              "calibrated entropy low vs baseline -> relax loop");
         }
     }
-    if ((sig_rank_lo || sig_fisher_lo) && room_shrink && F > min_ff) {
+    if ((sig_rank_lo || sig_fisher_lo || sig_loss_lo) && room_shrink && F > min_ff) {
         uint32_t step = (cfg->ffn_step > 0u) ? cfg->ffn_step : 8u;
         uint32_t tf = (F > step + min_ff) ? (F - step) : min_ff;
         if (tf >= F) tf = (F > min_ff) ? (F - 8u) : F;
@@ -328,7 +342,9 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
             return scale_make(WUBU_SCALE_SHRINK_FFN, m, cfg, tel, tf, L, K, conf,
                               sig_rank_lo
                               ? "calibrated low effective rank vs baseline -> fold FFN"
-                              : "calibrated low Fisher pressure vs baseline -> fold FFN");
+                              : (sig_fisher_lo
+                                 ? "calibrated low Fisher pressure vs baseline -> fold FFN"
+                                 : "calibrated loss improvement vs baseline -> fold FFN"));
         }
     }
     return hold;
