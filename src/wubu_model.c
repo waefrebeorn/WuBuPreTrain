@@ -9617,6 +9617,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             if (is_reset) memset(dh_next, 0, D * sizeof(double));
         }
         if (!euc) {
+            /* product_head_split heads pin c_h = 1e-9 (a fixed constant, not the
+             * learnable alpha curvature). Their curvature-gradient bookkeeping
+             * divides by c_h and would otherwise inject ~1e9x gradient noise
+             * into the layer alpha. Drop it before it reaches alpha. */
+            if (m->cfg.product_head_split > 0u) {
+                size_t n_euc = (size_t)m->cfg.product_head_split;
+                if (n_euc > H) n_euc = H;
+                for (size_t h = 0; h < n_euc; h++) d_c_h[h] = 0.0;
+            }
             if (m->cfg.per_head_curv != 0u) {
                 for (size_t h = 0; h < H; h++) {
                     double a_h = wubu_alpha_eff_head(m, p, h);
