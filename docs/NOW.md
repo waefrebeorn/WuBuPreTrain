@@ -162,3 +162,31 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l357_nest_bench_stage4_fix: GOAL G2 | OUTCOME win | METRIC nest_gate_false_accept_paths 2 -> 0 (worker-reported)
 - swarm_l358_audit_AI_budget: GOAL G5 | OUTCOME win | METRIC gate_AI_elapsed_s 2831.267 -> 128.794 (worker-reported)
 - 2027-01-01: carried b78b7ab1ca into main (merge d135fe6): kept all-on SSM/MoE grow + stream multihop hop_cap refactor, dropped dead wubu_ssm_layer_step, registered gate FM in manifest/order; make -j2 wubu-fast green, check_all_headers 130 headers/135 gates/8 safety, test_all_designs_on 30/0, test_ball_infonce 12/0.
+- Follow up Hermes: laptop-train (editing README.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- Fix failing gate G
+- Fix byte-patch raw baseline diverging under all-on defaults
+- Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
+- Learnable per-level scale s_i in the scale-aware exp/log maps (editing include/wubu_model.h, include/wubu_space.h, src/wubu_main.c, src/wubu_model.c, src/wubu_space.c)
+- Discrete connection and parallel-transport consistency across nested shells (editing Makefile, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Projective dimensionality cascade for a nested spatial stack
+- Fix failing gate AJ (editing src/wubu_wizard_distill.c)
+- Fold carry/b78b7ab1ca into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md)
+- Fix review findings: Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k}
+- Golden-ratio / log-complexity curvature and scale scheduling (editing Makefile, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Fix review findings: Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation
+- Fix review findings: Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection (editing include/wubu_nest_merge.h, include/wubu_shell_merge.h, scripts/wubu_regression_eval.sh, src/wubu_nest_merge.c, src/wubu_shell_merge.c)
+- Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging (editing tests/test_geodesic_path.c)
+- Fix review findings: Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_MEMORY_INDEX.md, docs/NOW.md)
+- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
+
+## Recent results
+- swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
+- swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)
+- swarm_l371_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC shell_spread_lambda_default 0.0 -> 1.0 (GPU A/B queued in docs/NOW.md) (worker-reported)
+- swarm_l364_math_dasgupta_shell_merge: GOAL G2 | OUTCOME infra | METRIC shell-merge-order-ab not_run -> queued_needs_gpu (Gate FM pass: n_internal=3, cost 4.60<8.20, root_bn2=0.0014) (worker-reported)
+- swarm_l365_math_slerp_checkpoint_interp: GOAL G2 | OUTCOME neutral | METRIC quat_shell_interp_invariants 0 -> 1 (deterministic d==4 merge routed SLERP; trained d>=64 A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l368_audit_X_1798800280: GOAL G5 | OUTCOME win | METRIC gate_x_absorb_bpc_gain -0.094635 -> 0.000000 (worker-reported)
+- swarm_l374_math_nest_descriptor_spread: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_desc_bpc unmeasured -> queued_needs-gpu (worker-reported)
+- swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
+- swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
+- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
