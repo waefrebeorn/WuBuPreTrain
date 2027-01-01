@@ -485,6 +485,66 @@ cleanup:
     return rc;
 }
 
+/* Poincare-ball memory index: pairwise geodesic distance from one query to
+ * every stored passage on the ball (closed-form Mobius distance, float32). */
+__global__ void wubu_ball_memory_dist_kernel(const float *pts, const float *query,
+                                             float *dist, uint32_t n, uint32_t dim,
+                                             float c)
+{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float *a = pts + (size_t)i * dim;
+    float na2 = 0.0f, nb2 = 0.0f, ab = 0.0f;
+    for (uint32_t j = 0; j < dim; ++j) {
+        float av = a[j], bv = query[j];
+        na2 += av * av;
+        nb2 += bv * bv;
+        ab += av * bv;
+    }
+    float coef_a = 1.0f - 2.0f * c * ab + c * nb2;
+    float coef_b = 1.0f - c * na2;
+    float denom = 1.0f - 2.0f * c * ab + c * c * na2 * nb2;
+    if (fabsf(denom) < 1e-8f) denom = 1e-8f;
+    float w2 = coef_a * coef_a * na2 + coef_b * coef_b * nb2
+             - 2.0f * coef_a * coef_b * ab;
+    if (w2 < 0.0f) w2 = 0.0f;
+    float x = sqrtf(c * w2) / fabsf(denom);
+    if (x >= 1.0f) x = 1.0f - 1e-6f;
+    dist[i] = (2.0f / sqrtf(c)) * atanhf(x);
+}
+
+extern "C" int wubu_cuda_ball_memory_dist(const float *pts, const float *query,
+                                          uint32_t n, uint32_t dim, float c,
+                                          float *out_dist)
+{
+    if (!pts || !query || !out_dist || n == 0u || dim == 0u || !(c > 0.0f))
+        return -1;
+    size_t np = (size_t)n * dim;
+    float *d_pts = nullptr, *d_q = nullptr, *d_d = nullptr;
+    int rc = -1;
+    if (cudaMalloc(&d_pts, np * sizeof(float)) != cudaSuccess) goto cleanup;
+    if (cudaMalloc(&d_q, (size_t)dim * sizeof(float)) != cudaSuccess) goto cleanup;
+    if (cudaMalloc(&d_d, (size_t)n * sizeof(float)) != cudaSuccess) goto cleanup;
+    if (cudaMemcpy(d_pts, pts, np * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+        goto cleanup;
+    if (cudaMemcpy(d_q, query, (size_t)dim * sizeof(float), cudaMemcpyHostToDevice)
+        != cudaSuccess)
+        goto cleanup;
+    wubu_ball_memory_dist_kernel<<<(unsigned int)((n + 127u) / 128u), 128u>>>(
+        d_pts, d_q, d_d, n, dim, c);
+    if (cuda_launch_checked() != 0) goto cleanup;
+    if (cuda_sync_checked() != 0) goto cleanup;
+    if (cudaMemcpy(out_dist, d_d, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost)
+        != cudaSuccess)
+        goto cleanup;
+    rc = 0;
+cleanup:
+    if (d_pts) cudaFree(d_pts);
+    if (d_q) cudaFree(d_q);
+    if (d_d) cudaFree(d_d);
+    return rc;
+}
+
 extern "C" int wubu_cuda_expmap0_f32(const WuBuGpuBallConfig *cfg,
                                      const float *v, float *out,
                                      size_t batch, size_t dim)

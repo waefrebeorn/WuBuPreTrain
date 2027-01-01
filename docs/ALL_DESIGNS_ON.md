@@ -49,6 +49,7 @@ same time.
 |---|---|---|---|
 | Hebbian fast weights + SHA-256 hash-chained update ledger | `--continual-hebb`, `--continual-ledger` | WIRED (unified live training flow + continual trainer) | default ON after each `--train`: bounded Poincare fast weights learned from the corpus, strict canary BPC improvement required (equal BPC rolls back; canary is the corpus tail, held out only from fast-weight learning), tainted windows skipped, one hash-chained ledger row appended and anchored (`<save>.hebb`, `<save>.hebb.ledger`, or `--continual-hebb-path` / `--continual-ledger`); a ledger/anchor write failure fails the run; support recall 8/8 (`docs/HEBBIAN_FAST_WEIGHTS.md`) |
 | HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (unified live training flow default ON after `--train`; `--no-hyper-rl` disables) | geodesic potential + weakest-link objective, verifier reward, KL anchor; standalone `--hyper-rl` stage still available (`docs/HYPER_RL.md`) |
+| Poincare-ball memory index (tree embed + hyperbolic k-means + kNN) | `--kv-recall --ball-memory-index <passages.txt>` | WIRED (retrieval subsystem, flag-gated like `--kv-recall`) | Live model encodes passages; deterministic 55-check gate `tests/test_ball_memory.c`; GPU factual-recall A/B queued in `docs/NOW.md` (`docs/BALL_MEMORY_INDEX.md`) |
 
 ## Composition audit (2026-12-31)
 
