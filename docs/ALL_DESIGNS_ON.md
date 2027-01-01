@@ -25,12 +25,12 @@ reported evidence, not as a gate.
 | Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
 | Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |
 | LLB interior integrator | `--llb` / `llb` | ON (`1`) | hyperbolic head integrator, CPU+CUDA | +0.1029 BPC overall (`docs/LLB_PILOT.md`) |
-| Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | runtime fitted table hook | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
+| Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | fitted-table hook; the live step counts fitted-table hits vs no-table skips (`wubu_model_shell_router_hits/skips`) | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
 | Mobius projection head | `--mobius-proj` / `mobius_proj` | ON (`1`) | head readout, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
 | Einstein midpoint readout | `--einstein-readout` / `einstein_readout` | ON (`1`) | head consensus, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
 | MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | hidden 2D matrix step composed with AdamW | negative same-seed result (`docs/MP2S_PILOT.md`) |
 | Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
-| Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3`) | recurrent loop | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
+| Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3 \|\| n_loops<2`) | recurrent loop; effective state reported via `WuBuModel.huginn_active` + stderr warning | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
 | Causal windowed-graph multi-hop attention | `--ball-hops` / `ball_hops` | ON (`2`, edge window 1, tau 0.5) | embedding-boundary graph block + ball-attention hook, CPU+CUDA | deterministic propagation 55/55; GPU A/B queued under `docs/NOW.md` (`docs/MULTIHOP_ATTENTION.md`) |
 | Conformal LR damping | `--conformal-lr` / `conformal_lr` | ON (`1`, exp `1.0`) | AdamW segments CPU+CUDA (`wubu_adamw_range_conformal`, `wubu_t_adamw_kernel`) | GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
 | Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
@@ -99,3 +99,29 @@ combined default path, and how they are now composed:
 - Live daemon then resumed the fresh all-on checkpoint through the streaming
   parquet path: step 59,804, train loss 1.4283, 2,374.7 tok/s, finite loss,
   checkpoint saved atomically.
+
+## Audit fixes (2027-01-01, all verified by tests)
+
+- **Curvature router FFN tail mask removed.** The backward pass (`seq_forward_backward_impl`)
+  and the generate path (`wubu_step_token`) still zeroed the last
+  `WUBU_CURV_ROUTER_PAD_ROWS` (4) SwiGLU channels whenever `curv_router != 0`.
+  The router has its own `lo_curv_router` block, so those rows are live: the
+  masks are deleted, and `tests/test_all_designs_on.c` asserts the tail channels
+  receive gradients and change logits.
+- **Duplicate `wubu_nest_rot_init` call removed.** Init called it twice (once
+  before the shell curvature init on the same layer). The rotation is canonical
+  identity so nothing was nondeterministic, but init is now single-shot; the
+  test checks same-seed bitwise determinism.
+- **Shell router runtime accounting.** `cfg.shell_router` was on while the
+  streaming path never fit a table, so the flag alone claimed the design active.
+  `wubu_step_token` now counts fitted-table hits vs no-table skips
+  (`wubu_model_shell_router_hits()` / `wubu_model_shell_router_skips()`), and the
+  ball_linsep tests assert a skip without a table and a hit after
+  `wubu_shell_router_fit` + `wubu_state_install_shell_router`.
+- **Huginn degradation is reported.** Small models auto-disable Huginn;
+  `wubu_init` now emits a stderr warning and sets `WuBuModel.huginn_active`
+  (`n_layers < 3 || n_loops < 2` → 0), and the test checks both tiny (off) and
+  base (on).
+- **No unmatched win claim.** `val BPC 3.8358` above is an absolute all-on
+  integration smoke number; no matched off-preset control exists, so it is not
+  an A/B win.

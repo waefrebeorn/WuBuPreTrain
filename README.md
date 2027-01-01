@@ -939,3 +939,5 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md).
 
 - 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
+
+- 2027-01-01: all-designs-on audit fixes: removed leftover curv-router FFN tail masks, dropped duplicate nest-rotation init, added shell-router hit/skip counters and explicit Huginn auto-off reporting (`tests/test_all_designs_on.c`, `docs/ALL_DESIGNS_ON.md`).
