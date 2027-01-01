@@ -157,3 +157,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   control `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0 --save /tmp/bf_ctrl_s42.wubu`
   arm `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0.02 --ball-flow-steps 4 --ball-flow-noise 0.05 --save /tmp/bf_arm_s42.wubu`
   repeat seeds 43/44, evaluate per-domain BPC on data/wubu_val.txt plus the fixed FineWeb slice, run `scripts/wubu_efficiency_pareto.py`; win needs mean paired per-domain delta <= -0.010 with CI upper < 0, no domain worse than +0.010, zero off-manifold steps, latency/token <= +10%.
+
+Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
