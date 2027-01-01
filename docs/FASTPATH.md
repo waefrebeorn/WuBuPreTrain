@@ -122,3 +122,7 @@ Numbers are hardware-specific and will differ on other ISAs.
 - Gate AH has not yet received an independent red-team audit.
 - BitBall dispatch reuses the existing `wubu_bitball.c` packed kernels; the
   gate's model throughput measures the fused control path, not a new GEMM.
+- Merge port note: the curv-MoE hyp-RMSNorm forward call site in
+  `outer_layer_stack_forward` (added on main after the fastpath branch point)
+  was missing the trailing `fastpath` argument; it now forwards
+  `m->cfg.fastpath` so both the all-on curv-MoE and fastpath paths stay wired.

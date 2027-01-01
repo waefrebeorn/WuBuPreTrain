@@ -14500,7 +14500,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             float moe_rr = 0.0f;
             if (m->cfg.hyp_rmsnorm != 0u)
                 hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, c,
-                                wubu_ball_norm_limit(&m->cfg));
+                                wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
             else
                 rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, m->cfg.fastpath);
             WuBuCurvMoECfg moe_cfg;
