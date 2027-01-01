@@ -134,6 +134,46 @@ static void test_gradients(void)
     CHECK(max_err < 2e-3, "finite-difference max error %.8g", max_err);
 }
 
+static void test_gradients_contraction(void)
+{
+    enum { T = 4, D = 3 };
+    float x[T * D], d_out[T * D];
+    for (int i = 0; i < T * D; i++) {
+        x[i] = 1.5f * sinf((float)i * 1.7f);
+        d_out[i] = 0.3f * cosf((float)i * 0.9f);
+    }
+    WuBuMultihopCfg cfg = { 2u, 1u, 0.6, 0.3, 0.4 };
+    float out[T * D], dx[T * D];
+    memset(dx, 0, sizeof(dx));
+    WuBuMultihopCache *cache = NULL;
+    CHECK(wubu_multihop_forward(&cfg, x, T, D, out, &cache, NULL, NULL) == 0,
+          "contraction cache forward");
+    int clamped = 0;
+    for (size_t t = 0; t < T; t++) {
+        double n2 = 0.0;
+        for (size_t d = 0; d < D; d++)
+            n2 += (double)out[t * D + d] * (double)out[t * D + d];
+        if (fabs(sqrt(n2) - 0.999 * 0.4) < 1e-4) clamped++;
+    }
+    CHECK(clamped == T, "expected every row to clamp, got %d/%d", clamped, T);
+    wubu_multihop_backward(&cfg, cache, d_out, T, dx);
+    wubu_multihop_cache_free(cache);
+    const float eps = 1e-3f;
+    double max_err = 0.0;
+    for (size_t i = 0; i < T * D; i++) {
+        float orig = x[i];
+        x[i] = orig + eps;
+        double fp = objective(&cfg, x, T, D, d_out);
+        x[i] = orig - eps;
+        double fm = objective(&cfg, x, T, D, d_out);
+        x[i] = orig;
+        double fd = (fp - fm) / (2.0 * eps);
+        double err = fabs(fd - (double)dx[i]);
+        if (err > max_err) max_err = err;
+    }
+    CHECK(max_err < 2e-3, "contraction FD max error %.8g", max_err);
+}
+
 static void test_ball_attention_wiring(void)
 {
     enum { T = 8, D = 8, H = 2, DH = 4 };
@@ -194,6 +234,7 @@ int main(void)
     test_self_dominance_small_tau();
     test_on_ball_and_finite();
     test_gradients();
+    test_gradients_contraction();
     test_ball_attention_wiring();
     printf("%s ball_multihop: %d passed, %d failed\n",
            g_fail ? "FAIL" : "PASS", g_pass, g_fail);
