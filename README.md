@@ -85,7 +85,7 @@ verified commands, build fixes, checkpoint round-trip evidence, and honest
 readiness status:
 [`docs/GPU_AND_DORY_READINESS.md`](docs/GPU_AND_DORY_READINESS.md). Gate DB now verifies every host `wubu_*` symbol the CUDA kernel calls is linked into `libwubu_gpu.a` (`build_wubu_gpu.sh` host object list; fixes the post-entail undefined `wubu_hierarchy_span_pairs`).
 
-The device training loop exports through `src/wubu_gpu_train_loop.h` so the plumber call graph credits it: 146/146 modules wired (`python3 scripts/wubu_plumber_check.py`).
+The device training loop exports through `src/wubu_gpu_train_loop.h` and the doc span detector through `src/wubu_hierarchy_spans.h` so the plumber call graph credits them: 158/158 modules wired (`python3 scripts/wubu_plumber_check.py`).
 
 ---
 
