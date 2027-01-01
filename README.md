@@ -950,6 +950,8 @@ Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/
 
 - 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
 
+- 2026-12-31: Gate P eval subprocess timeouts are CPU-budgeted and streaming logits match the sequence path for the default-on designs (Ball-SSM, ball-hops ring, growable Loxo-Rel ring with last-row step).
+
 ## Training
 
 All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes. See [docs/LAPTOP_TRAINER.md](docs/LAPTOP_TRAINER.md).
