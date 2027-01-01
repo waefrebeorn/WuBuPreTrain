@@ -160,3 +160,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+- swarm_l341_port_54c44a36: GOAL G5 | OUTCOME neutral | METRIC ckpt_load_failures_after_merge 1 -> 0 (merge of 54c44a3 clean, make wubu-fast ok, check_all_headers 133 gates ok, test_math_inventory_refs 10/10 ok) (worker-reported)
