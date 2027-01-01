@@ -121,28 +121,26 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on 2bb5790; val BPC 7.0269; fineweb 7.0459
+- training on d88adb1; val BPC 7.0269; fineweb 7.0459
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate F1
-- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing src/wubu_model.c)
-- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_FLOW_MATCHING.md)
+- Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer
 - Fix failing gate G (editing src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c, src/wubu_space.c)
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
-- Fix review findings: Encode WuBuMath block invariants as a live real-transformer-block probe
 - Fix failing gate AJ (editing src/wubu_wizard_distill.c)
-- Deploy checkpoint fix to live training and restore the latest saved model
-- Fix review findings: Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing README.md, docs/CONFORMAL_LR_BOUNDARY_CLIP.md, include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_backend.c)
-- Restore held Kaggle and Colab GPU training
-- Fix review findings: Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing tests/test_euclidparam_model.c, tests/test_wubu_euclidparam.c)
-- Fix review findings: Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss (editing README.md, docs/BALL_FLOW_MATCHING.md, docs/NOW.md, include/wubu_space.h, src/wubu_gpu_kernels.cu)
+- Fix review findings: Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing include/wubu_euclidparam.h, src/wubu_model.c, tests/test_euclidparam_model.c, tests/test_wubu_euclidparam.c)
+- Fix review findings: Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss
 - Fix review findings: Turn on every WuBu design + retrain from scratch (editing Makefile, include/wubu_model.h, src/wubu_model.c)
 - Fix failing gate P (editing include/wubu_model.h, scripts/wubu_qwen_eval.py, src/wubu_model.c)
+- Fold swarm-l272-fix-grown-checkpoint-reload-all-on-fix into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, scripts/wubu_daemon.sh, scripts/wubu_daemon_archive.py, src/wubu_main.c)
+- Gap round 2: ledger, research, apply to training and data (editing README.md, docs/GAP_LEDGER.md, docs/NOW.md, research/gap_ledger_rounds.json, research/gap_ledger_state.json)
+- Fix review findings: Follow up Hermes: stack-winners
+- Fix review findings: Wire the owner entailment-cone consistency loss for hierarchical context pairs (editing tests/test_entail_cone.c)
+- Fix review findings: Make every enabled WuBu design actually run together (editing include/wubu_hebb_mem.h, src/wubu_hebb_mem.c, tests/test_all_designs_compose.c)
 
 ## Recent results
-- swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
-- swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
 - swarm_l243_math_conformal_lr_boundary_clip: GOAL G1 | OUTCOME neutral | METRIC paired_heldout_bpc_delta unmeasured -> unmeasured (gate <= -0.010, CI upper < 0, latency <= +2%) (worker-reported)
 - swarm_l248_math_ball_euclidparam_projection: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_val_bpc unmeasured -> queued_needs-gpu (worker-reported)
 - swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
@@ -158,3 +156,5 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 
 - 2027-01-01: GPU link fix. `wubu_hierarchy_span_pairs` moved to `src/wubu_hierarchy_spans.c` and linked into `libwubu_gpu.a` by `scripts/build_wubu_gpu.sh` (unblocks the laptop CUDA build after entail-cone 60c08d6).
 - swarm_l266_deploy_and_restore_latest_grown_checkpoint: GOAL G5 | OUTCOME win | METRIC live_eval_load 0 -> 1 (pre-hops fingerprint fallback; live.sh records eval rc/output and separates timeouts from incompatible checkpoints) (worker-reported)
+- swarm_l264_math_block_onball_invariant_probe_fix: GOAL G5 | OUTCOME win | METRIC block_probe_cpu_gpu_false_pass 1 -> 0 (worker-reported)
+- swarm_l267_math_conformal_lr_boundary_clip_fix: GOAL G1 | OUTCOME win | METRIC conformal_opt_pass 44 -> 50 (worker-reported)

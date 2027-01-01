@@ -262,3 +262,5 @@
 - 2026-12-31: folded into main: swarm-l260-math-entailment-cone-aux-loss, swarm-l241-port-46230d0c, swarm-l271-math-ball-flow-matching-aux-fix.
 
 - 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
+
+- 2026-12-31: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269.
