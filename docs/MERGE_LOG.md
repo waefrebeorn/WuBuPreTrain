@@ -277,3 +277,5 @@
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; build green, `test_all_designs_on` 30/0.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
+
+- 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge, swarm-l368-audit-X-1798800280, swarm-l363-sdft-continual-fix. Combined checks: test_byte_patch 692/0 (two-step run), test_sdft 108/0, test_wizard_train 186/0; the wizard negative warm-start test now uses learning rate 0.5 ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).

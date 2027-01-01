@@ -160,3 +160,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
 - swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
+
+- 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge, swarm-l368-audit-X-1798800280, swarm-l363-sdft-continual-fix. Combined checks: test_byte_patch 692/0 (two-step run), test_sdft 108/0, test_wizard_train 186/0; the wizard negative warm-start test now uses learning rate 0.5 ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).

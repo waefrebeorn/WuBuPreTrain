@@ -489,8 +489,8 @@ static void test_warm_start_retention_gate(const char *tmpdir)
     cfg.batch_size = 2u;
     cfg.teacher_steps = 10u;
     cfg.warmup_steps = 1u;
-    cfg.lr_max = 0.05;
-    cfg.lr_min = 0.05;
+    cfg.lr_max = 0.5;
+    cfg.lr_min = 0.5;
     cfg.max_kl = 100.0;
     cfg.teacher_path = shard;
     cfg.warm_start_path = ckpt;

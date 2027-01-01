@@ -431,3 +431,7 @@ five-seed sweep with `--teacher-adapt-steps 2 --teacher-adapt-lr 0.0003
 seed 42 `+0.003033 → +0.001361`) and is recorded as a `CONFIRMED_WEAKNESS` in
 [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md);
 it is not a default win.
+
+## Warm-start retention regression test after guarded absorption (2027-01-01)
+
+After combining the absorption guard with main `92fd11c`, the previous negative warm-start test at learning rate 0.05 improved retention instead of regressing (`test_wizard_train`: 182 passed, 4 failed). The negative test now uses a learning rate of 0.5 to force a regression. All rejection assertions, retention thresholds, and production training defaults are unchanged. With this stronger negative case, `test_wizard_train` passed 186 checks with 0 failures.
