@@ -337,6 +337,12 @@ typedef struct {
     bool           has_huginn_bridge_angle;
     double         huginn_bridge_angle;
     const char    *ssm_layers_spec;
+    bool           has_ball_flow_weight;
+    double         ball_flow_weight;
+    bool           has_ball_flow_steps;
+    int            ball_flow_steps;
+    bool           has_ball_flow_noise;
+    double         ball_flow_noise;
 } WuBuCliTrainOverrides;
 
 /* Parse --ssm-layers <mask|ratio>:
@@ -430,6 +436,9 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_huginn_bridge)    cfg->huginn_bridge  = o->huginn_bridge ? 1u : 0u;
     if (o->has_huginn_bridge_angle) cfg->huginn_bridge_angle = (float)o->huginn_bridge_angle;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
+    if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
+    if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
+    if (o->has_ball_flow_noise)  cfg->ball_flow_noise  = (float)o->ball_flow_noise;
 }
 
 static bool build_dist_peers(char *buf, size_t cap, const char *host, int port, int world)
@@ -3088,6 +3097,7 @@ static void print_usage(const char *prog)
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F] [--curv-init-frac F]\n"
            "             [--shell-scale PHI|F] [--shell-spread-lambda F] [--shell-schedule-warmup N] [--shell-schedule-decay F]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
+           "             [--ball-flow-weight F] [--ball-flow-steps N] [--ball-flow-noise F]\n"
 "             [--patch-mode fixed|entropy] [--patch-max-bytes N] [--patch-ctx-scale F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
 "             [--logit-softcap F] [--ema-decay F]\n"
@@ -6738,6 +6748,22 @@ int main(int argc, char **argv)
             pretrain_ov.shell_spread_lambda = atof(argv[++i]);
             if (pretrain_ov.shell_spread_lambda < 0.0) pretrain_ov.shell_spread_lambda = 0.0;
             pretrain_ov.has_shell_spread_lambda = true;
+        }
+        else if (strcmp(argv[i], "--ball-flow-weight") == 0 && i + 1 < argc) {
+            pretrain_ov.ball_flow_weight = atof(argv[++i]);
+            if (pretrain_ov.ball_flow_weight < 0.0) pretrain_ov.ball_flow_weight = 0.0;
+            pretrain_ov.has_ball_flow_weight = true;
+        }
+        else if (strcmp(argv[i], "--ball-flow-steps") == 0 && i + 1 < argc) {
+            pretrain_ov.ball_flow_steps = atoi(argv[++i]);
+            if (pretrain_ov.ball_flow_steps < 1) pretrain_ov.ball_flow_steps = 1;
+            if (pretrain_ov.ball_flow_steps > 32) pretrain_ov.ball_flow_steps = 32;
+            pretrain_ov.has_ball_flow_steps = true;
+        }
+        else if (strcmp(argv[i], "--ball-flow-noise") == 0 && i + 1 < argc) {
+            pretrain_ov.ball_flow_noise = atof(argv[++i]);
+            if (pretrain_ov.ball_flow_noise < 0.0) pretrain_ov.ball_flow_noise = 0.0;
+            pretrain_ov.has_ball_flow_noise = true;
         }
         else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
             pretrain_ov.shell_schedule_warmup = atoi(argv[++i]);
