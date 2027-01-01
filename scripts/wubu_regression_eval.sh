@@ -5102,6 +5102,20 @@ gate_FJ() {
   fi
 }
 
+gate_FK() {
+  gate_begin FK local
+  local log="${GATE_TMP}/fk.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_all_designs_compose >"$log" 2>&1 \
+     && ./test_all_designs_compose >>"$log" 2>&1 \
+     && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log"; then
+    gate_pass "Gate FK: layer transport, learned nest transition, Huginn loop, MP-2S and step_token compose in the default path with gradients" FK
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FK "Gate FK: all-designs composition regression failed" E_ALL_DESIGNS
+  fi
+}
+
 gate_EE() {
   gate_begin EE local
   local log="${GATE_TMP}/fj.log"
@@ -5917,24 +5931,24 @@ gate_FI() {
   fi
 }
 
-gate_FK() {
-  gate_begin FK local
+gate_EG() {
+  gate_begin EG local
   local log="${GATE_TMP}/fk.log"
   if ! ensure_fast_build; then
-    gate_fail FK "Gate FK: wubu_fast build failed" E_BUILD
+    gate_fail EG "Gate EG: wubu_fast build failed" E_BUILD
     return
   fi
   if WUBU_FAST_BIN="$FAST_BIN" python3 tests/test_ckpt_grow_migrate.py >"$log" 2>&1; then
-    gate_pass "Gate FK: grown/shrunken checkpoint round-trip, optimizer state and all-designs resume migration passed" FK
+    gate_pass "Gate EG: grown/shrunken checkpoint round-trip, optimizer state and all-designs resume migration passed" EG
   else
     tail -n 60 "$log" >&2 || true
-    gate_fail FK "Gate FK: checkpoint growth / all-designs migration regression failed" E_CKPT_GROW
+    gate_fail EG "Gate EG: checkpoint growth / all-designs migration regression failed" E_CKPT_GROW
   fi
 }
 
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
@@ -5942,8 +5956,8 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

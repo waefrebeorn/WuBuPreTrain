@@ -6950,6 +6950,8 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "null config";
     } else if (cfg->euclidean_mode != 0u) {
         why = "euclidean_mode unsupported by CUDA trainer";
+    } else if (cfg->huginn != 0u) {
+        why = "huginn fixed-point loop unsupported by CUDA trainer";
     } else if (cfg->n_loops > 1u) {
         why = "looped schedule (n_loops>1) unsupported by CUDA trainer";
     } else if (cfg->attn_window != 0u &&

@@ -141,6 +141,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## Recent results
 - swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
+- swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
+- swarm_l252_all_designs_runtime_compose: GOAL model | OUTCOME win | METRIC all_designs_composed 3 -> 7 (layer transport + nest SO(d) under Huginn/K>1 CPU fwd/bwd + step_token, MP-2S over AdamW, Hebb+ledger and HyperRL default in live train; `make test_all_designs_compose` + Gate FK).
 - swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
 - swarm_l247_port_c9d32ec4: GOAL G5 | OUTCOME win | METRIC merge_build_exit 1 -> 0 (worker-reported)
 - swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
@@ -156,3 +158,25 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   control `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0 --save /tmp/bf_ctrl_s42.wubu`
   arm `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0.02 --ball-flow-steps 4 --ball-flow-noise 0.05 --save /tmp/bf_arm_s42.wubu`
   repeat seeds 43/44, evaluate per-domain BPC on data/wubu_val.txt plus the fixed FineWeb slice, run `scripts/wubu_efficiency_pareto.py`; win needs mean paired per-domain delta <= -0.010 with CI upper < 0, no domain worse than +0.010, zero off-manifold steps, latency/token <= +10%.
+## Migrating the live trainer to the composed all-designs model (lane l252)
+
+The live trainer (owned by swarm_l227_all_designs_on, `/workspace/wubu-live`) must
+be migrated by its owner after this lane folds into main; do not write to
+`/workspace/wubu-live` from other lanes.
+
+1. `cd /workspace/wubu-live && /home/box/wubu_swarm_ctl/bin/wubu-sync`
+2. `make -j2 wubu-fast` (compile check; also `./scripts/check_all_headers.sh`)
+3. Back up: `cp checkpoints/wubu.wubu checkpoints/wubu.pre-compose.wubu`
+4. Resume the existing checkpoint (saved config keeps `nest_transition=0`;
+   layer transport now runs under Huginn and `n_loops>1`):
+   `./wubu_fast --resume checkpoints/wubu.wubu --train <corpus> --val <val> --steps <N> --batch <B> --workers <W> --gpu-backend cpu --save checkpoints/wubu.wubu --save-opt`
+   (substitute the trainer's current corpus/flags; `--no-hyper-rl` disables the
+   new default post-train HyperRL stage; Hebbian sidecar + ledger default to
+   `<save>.hebb` and `<save>.hebb.ledger`).
+5. To activate the learned SO(d) nest transition on the live weights, start a
+   fresh combined run with the new defaults (the nest rotation block is a new
+   parameter tensor, so an old checkpoint cannot gain it without retraining):
+   `./wubu_fast --train <corpus> --val <val> --scale base --steps <N> --batch <B> --workers <W> --save checkpoints/wubu.combined.wubu --save-opt`
+   and publish it when its per-domain BPC/scorecard is ready.
+6. Verify the composed default path with `make test_all_designs_compose &&
+   ./test_all_designs_compose` and `./scripts/check_all_headers.sh`.

@@ -1,4 +1,13 @@
-# Learned SO(d) Nest Transition (opt-in)
+# Learned SO(d) Nest Transition (default ON, 2026-12-31 owner order)
+
+> **Update 2026-12-31 (owner order: all designs ON):** the learned SO(d)
+> transition is now `cfg.nest_transition = 1` by default in `wubu_preset()`.
+> It composes with layer curvature transport, looped schedules (`n_loops>1`)
+> and the Huginn fixed-point loop in the CPU forward/backward path, in
+> `wubu_step_token`, and in the CUDA trainer (CUDA still rejects unsupported
+> loop/Huginn configs rather than silently skipping them). The matched-token
+> A/B below is kept as honest evidence, not a keep/drop gate. Checkpoints saved
+> with `nest_transition=0` still load through the normal config KV override.
 
 ## What it is
 
@@ -11,8 +20,7 @@ and in the CUDA trainer, behind a new config field:
 - `cfg.nest_transition == 2` (CLI `--nest-transition-identity`):
   matched-parameter control that keeps the same parameter block and runs the
   exact identity map instead.
-- default `0`: off (existing Poincare recurrence / curvature transport is the
-  baseline).
+- default `1` (owner order 2026-12-31; previously opt-in `0`).
 
 ### Parameterization (`include/wubu_nest_rot.h`, `src/wubu_nest_rot.c`)
 
