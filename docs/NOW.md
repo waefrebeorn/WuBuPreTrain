@@ -169,6 +169,9 @@ python3 scripts/wubu_efficiency_pareto.py compare /tmp/entail_ctrl_s42.json /tmp
   Win threshold: structured-domain mean paired BPC delta <= -0.005 with 95% CI upper < 0; no domain worse than +0.010; `make test_entail_cone` passes. See `docs/ENTAILMENT_CONE.md`.
 
 ## Recent results
+- swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
+- swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
+- swarm_l247_port_c9d32ec4: GOAL G5 | OUTCOME win | METRIC merge_build_exit 1 -> 0 (worker-reported)
 - swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
 - swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
 - swarm_l234_math_manifold_fd_metric_selfcheck_fix: GOAL G5 | OUTCOME win | METRIC geo_audit_defects 4 -> 0 (worker-reported)
@@ -179,3 +182,9 @@ python3 scripts/wubu_efficiency_pareto.py compare /tmp/entail_ctrl_s42.json /tmp
 - swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
 - swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
 - swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
+
+## needs-gpu
+- Ball flow matching aux matched-token A/B (seeds 42/43/44, 2,097,152 tokens/seed each, base commit e3e3b68):
+  control `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0 --save /tmp/bf_ctrl_s42.wubu`
+  arm `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0.02 --ball-flow-steps 4 --ball-flow-noise 0.05 --save /tmp/bf_arm_s42.wubu`
+  repeat seeds 43/44, evaluate per-domain BPC on data/wubu_val.txt plus the fixed FineWeb slice, run `scripts/wubu_efficiency_pareto.py`; win needs mean paired per-domain delta <= -0.010 with CI upper < 0, no domain worse than +0.010, zero off-manifold steps, latency/token <= +10%.
