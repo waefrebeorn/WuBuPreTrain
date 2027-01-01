@@ -1130,6 +1130,45 @@ static void test_delta_grads(void)
     CHECK(worst < 8e-3);
 }
 
+static double multihop_contract_loss(const double *y, const double *g,
+                                     double limit)
+{
+    double r = sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+    double sc = wubu_kmath_ball_contract_scale(r, limit);
+    double sum = 0.0;
+    for (size_t i = 0; i < 3u; i++) sum += g[i] * sc * y[i];
+    return sum;
+}
+
+static void test_multihop_ball_contract_bwd(void)
+{
+    const double y[3] = { 1.0, 1.3, -0.4 };
+    const double g[3] = { 0.3, -0.7, 0.5 };
+    const double limit = 1.0;
+    double r = sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+    double sc = wubu_kmath_ball_contract_scale(r, limit);
+    CHECK(sc < 1.0);
+    double udot = 0.0;
+    for (size_t i = 0; i < 3u; i++) udot += (y[i] / r) * g[i];
+    double worst = 0.0;
+    for (size_t i = 0; i < 3u; i++) {
+        double analytic = wubu_kmath_ball_contract_bwd(g[i], y[i], r, udot, sc);
+        double yp[3], ym[3];
+        for (size_t k = 0; k < 3u; k++) { yp[k] = y[k]; ym[k] = y[k]; }
+        yp[i] += 1e-6;
+        ym[i] -= 1e-6;
+        double fd = (multihop_contract_loss(yp, g, limit) -
+                     multihop_contract_loss(ym, g, limit)) / 2e-6;
+        double e = fabs(fd - analytic);
+        if (e > worst) worst = e;
+    }
+    CHECK(worst < 1e-7);
+    double sc_u = wubu_kmath_ball_contract_scale(0.5, limit);
+    CHECK(sc_u == 1.0);
+    CHECK(wubu_kmath_ball_contract_bwd(g[0], y[0], r, udot, sc_u) == g[0]);
+    printf("[parity] multihop-contract-bwd max_abs=%.3e\n", worst);
+}
+
 int main(void)
 {
     CHECK(wubu_gpu_global_init() == 0);
@@ -1148,6 +1187,7 @@ int main(void)
     test_attention_grads();
     test_attn_midpoint_grads();
     test_delta_grads();
+    test_multihop_ball_contract_bwd();
 
     wubu_gpu_global_shutdown();
 
