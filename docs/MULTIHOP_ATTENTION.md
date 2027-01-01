@@ -19,8 +19,13 @@ y_t = sum_j p(j|t) x_j
 
 A small `tau` makes `exp(-hop/tau)` vanish for non-self positions, so the 1-hop
 block is self-dominant. `ball_limit = 1 - c_min_base` radially contracts any
-message that leaves the configured ball; the radial projection is differentiated
-in the backward pass.
+message that leaves the configured ball using the aggregated message `y_t`
+(not the input row). The contraction Jacobian is `s * (I - u u^T)` on clamped
+rows and the identity on unclamped rows; the backward pass differentiates that
+Jacobian and still backpropagates through the softmax weights and `geo_scale`
+term. The CUDA hop backward uses the same `wubu_kmath_ball_contract_scale` /
+`wubu_kmath_ball_contract_bwd` helpers as the host parity gate, and ball
+attention applies its `w_o` weight gradient through the post-hop message.
 
 ## Wiring
 
@@ -51,13 +56,18 @@ in the backward pass.
    `1e-6`;
 3. extreme inputs remain finite and every output row is inside the configured
    ball radius;
-4. analytic backward matches central finite differences;
+4. analytic backward matches central finite differences, including clamped
+   rows where the contraction Jacobian is active;
 5. the live ball-attention wrapper produces finite outputs and nonzero
-   parameter gradients.
+   parameter gradients, and full finite-difference gradient checks pass with
+   `hop_hops > 0` and `hop_ball_limit > 0` (windowed and masked);
+6. host parity checks verify the clamped contraction backward against finite
+   differences and that unclamped rows preserve the radial component.
 
-Run: `make -j2 test_ball_multihop && ./test_ball_multihop` -> 55 passed, 0
-failed. Gate `FJ` is registered in `scripts/wubu_regression_eval.sh` and the
-header manifest.
+Run: `make -j2 test_ball_multihop test_ball_attn test_wubu_gpu_kernel_parity`
+-> `test_ball_multihop` 58 passed, `test_ball_attn` 79 passed,
+`test_wubu_gpu_kernel_parity` ALL PASS. Gate `FJ` is registered in
+`scripts/wubu_regression_eval.sh` and the header manifest.
 
 ## Held-out A/B
 

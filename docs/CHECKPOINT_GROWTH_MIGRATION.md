@@ -11,7 +11,10 @@ then fail the optimizer digest, and it silently re-initialized those blocks.
 
 - `collect_model_tensors` now exports every per-layer block that
   `compute_layout` allocates: `L<layer>.curv_router`,
-  `L<layer>.ssm.nested_curv` and `L<layer>.ssm.nested_gate`.
+  `L<layer>.ssm.nested_curv` and `L<layer>.ssm.nested_gate`, plus the allocated
+  ball-flow block (`flow_w`, `flow_b`, `flow_wt`). Every saved weight has a
+  matching `opt.m.*` / `opt.v.*` tensor, so the flat optimizer digest covers
+  the whole `n_params` vector.
 - `curv_router` and its hyperparameters are written to and restored from the
   checkpoint KV, so config round-trips without relying on preset defaults.
 - A legacy checkpoint missing those named blocks still loads:
@@ -19,12 +22,25 @@ then fail the optimizer digest, and it silently re-initialized those blocks.
   the optimizer digest mismatch is reported as a warm-start warning instead
   of failing the load. Grown checkpoints written at the fixed tip round-trip
   with zero newly initialized tensors and matching optimizer digests.
+- The optimizer length/digest check runs on warm-start and migration loads too.
+  A changed element count resets the optimizer state with a warning; a
+  right-sized optimizer whose digest does not match fails the load unless
+  weight blocks were genuinely newly initialized.
+- A checkpoint that predates the ball-flow block (`flow_w`, `flow_b`, `flow_wt`)
+  loads fully: those parameters are deterministically zero-initialized (the same
+  default `wubu_init` uses), so the strict FF/FH load predicate still reports
+  `loaded=n/n, 0 newly initialized`, and the archived checkpoints remain
+  loadable through `--eval`. A legacy optimizer digest that cannot match the
+  zero-defaulted moments resets the optimizer instead of failing the load.
 - Training resume migrates the restored config with
-  `wubu_config_enable_all_designs` and reloads warm-start when anything was
+  `wubu_load_with_all_designs` and reloads warm-start when anything was
   disabled in the saved checkpoint. The learned nest transition and every
   other all-on design are enabled and executed on CPU and CUDA from the live
   training path.
 - CLI attention overrides still apply on top of the migrated config.
+- Daemon rollback preservation reserves archive paths through
+  `scripts/wubu_daemon_archive.py`, which uses `tempfile.mkstemp` so two
+  rollbacks in the same second cannot overwrite an earlier archive.
 
 ## Recovery of the preserved grown checkpoint
 
@@ -37,10 +53,15 @@ than 538, keep live and record the recovery steps in `docs/NOW.md` instead.
 ## Regression
 
 `tests/test_ckpt_grow_migrate.py` (Gate FK) covers grow -> save -> reload ->
-train -> save -> reload with finite loss, and legacy-config -> all-on resume
-migration including `nest_transition = 1`.
+train -> save -> reload with finite loss, legacy-config -> all-on resume
+migration including `nest_transition = 1`, direct tensor-name export
+assertions, a stripped legacy fixture lacking the per-layer blocks
+(`9` tensors absent, `3` newly initialized on restore with the optimizer digest
+warning), rejection of a right-sized corrupt optimizer during migration, and
+collision-safe rollback archive names.
 
 ## Pre-hops config fingerprint fallback
+## Pre-hops config fingerprint fallback and live eval diagnostics
 
 `549bebd` added `ball_hops`, `ball_hop_window`, `ball_hop_tau` and
 `ball_hop_geo` to `wubu_config_fingerprint`.  Checkpoints saved before that
@@ -56,3 +77,18 @@ full eval output and exit code are kept beside each score (m_a / m_a.rc ...),
 timeouts (`rc=124`) are logged as timeouts and do not mark a tip incompatible,
 and a timed-out tip is skipped for 30 minutes instead of restarting training
 every tick.
+fine.  `wubu_load_from_buffer` now also accepts the pre-hops fingerprint (the
+same field list minus those four fields), mirroring the existing legacy /
+pre-MLA / pre-SSM fallbacks (`120fbea`).
+
+The live deployment script `live.sh` no longer discards evaluation output: the
+full eval output and exit code are kept beside each score (`m_a`, `m_a.rc`,
+...), timeouts (`rc=124`) are logged as timeouts and do not mark a tip
+incompatible, and a timed-out tip is skipped for 30 minutes instead of
+restarting training every tick.  Incompatible checkpoints continue to log the
+first error line and exit code.
+
+The live checkpoint was at step 594 (grown, 378 tensors, healthy) when the fix
+was deployed; it was restored from `live/archive/replaced_1798766132.wubu`
+into `wubu.wubu` and `wubu.best.wubu` after backing up the step-524 files to
+`wubu_step524_<ts>.wubu` / `best_step524_<ts>.wubu`.

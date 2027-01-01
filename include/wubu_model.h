@@ -515,6 +515,7 @@ typedef struct {
     double conformal_lr_exp;         /* conformal LR exponent; 0 disables the scaling */
     bool   clip_boundary_invariant;  /* per-coordinate conformal tangent clip */
     double max_tangent_norm;         /* Riemannian tangent clip bound (<=0 disables) */
+    double conformal_lr_floor;       /* positive floor on (1 - c x^2); prevents freezing */
     int    eval_every;
     int    eval_batches;
     uint64_t seed;
@@ -597,6 +598,9 @@ typedef struct {
     double beta2;         /* second-moment decay */
     double eps;           /* denominator epsilon */
     double weight_decay;  /* decoupled weight-decay coefficient (<=0 disables) */
+    double conformal_lr_exp;   /* conformal LR damping exponent (<=0 disables) */
+    double max_tangent_norm;   /* conformal tangent clip bound (<=0 disables) */
+    double conformal_lr_floor; /* positive lower clamp on (1 - c x^2) */
 } WuBuAdamWConfig;
 
 /* Muon / Riemannian-Muon hyperparameters shared by the CPU training loop and
@@ -901,6 +905,9 @@ static inline WuBuAdamWConfig wubu_adamw_config_default(void)
     cfg.beta2 = 0.95;
     cfg.eps = 1e-8;
     cfg.weight_decay = 0.01;
+    cfg.conformal_lr_exp = 0.0;
+    cfg.max_tangent_norm = 0.0;
+    cfg.conformal_lr_floor = 0.0;
     return cfg;
 }
 
@@ -1360,8 +1367,12 @@ uint32_t wubu_block_probe_captured_layers(void);
 
 /* Probe-only residual branch scale (default 1.0f = exact live training math).
  * Setting it to 0 exercises the live residual combine with alpha = 0.  It is
- * only touched by the probe between forward calls. */
+ * thread-local and only touched by the probe between forward calls. */
 void   wubu_block_probe_set_res_alpha(float alpha);
+
+/* Live embedding-dropout scale shared by the training forward and the block
+ * probe.  rate <= 0 (or >= 0.9) is an exact identity returning 1.0f. */
+float  wubu_emb_dropout_scale(float rate, uint64_t step, size_t pos, uint8_t tok);
 
 /* Run the real WuBuPreTrain block forward (seq_forward_backward_impl) without
  * gradients or RNG consumption; returns the loss or -1.0 on invalid input. */
