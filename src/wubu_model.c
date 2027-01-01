@@ -4337,9 +4337,9 @@ static int wubu_geo_lift_points(double sqrtc, const float *src, size_t n, size_t
     return 0;
 }
 
-static int wubu_geo_logits_fwd(const float *xf, const float *emb,
-                               size_t T, size_t V, size_t D,
-                               double c, double tau, double max_d2, float *logits)
+int wubu_geo_logits_fwd(const float *xf, const float *emb,
+                         size_t T, size_t V, size_t D,
+                         double c, double tau, double max_d2, float *logits)
 {
     const double sqrtc = sqrt(c);
     const double inv_sqrtc = 1.0 / sqrtc;
@@ -4383,11 +4383,11 @@ static int wubu_geo_logits_fwd(const float *xf, const float *emb,
     return 0;
 }
 
-static int wubu_geo_logits_bwd(const float *xf, const float *emb,
-                               size_t T, size_t V, size_t D,
-                               double c, double tau, double max_d2,
-                               const float *dlogits, float *dxf_out,
-                               double *grad_emb, double *d_logtau)
+int wubu_geo_logits_bwd(const float *xf, const float *emb,
+                         size_t T, size_t V, size_t D,
+                         double c, double tau, double max_d2,
+                         const float *dlogits, float *dxf_out,
+                         double *grad_emb, double *d_logtau)
 {
     const double sqrtc = sqrt(c);
     const double inv_sqrtc = 1.0 / sqrtc;
@@ -4427,15 +4427,24 @@ static int wubu_geo_logits_bwd(const float *xf, const float *emb,
             double B = 1.0 - c * ne[v];
             if (B < 1e-12) B = 1e-12;
             double delta = 2.0 * c * diff2 / (A * B);
-            if (!(delta > 1e-24) || !isfinite(delta)) continue;
+            if (!(delta > 0.0) || !isfinite(delta)) continue;
             double dist = wubu_geo_acosh1p(delta) * inv_sqrtc;
             double d2 = dist * dist;
-            if (!isfinite(d2) || d2 > max_d2) continue; /* clamped logit: zero gradient */
+            if (!isfinite(d2) || d2 > max_d2) {
+                /* Forward clamps the squared distance to max_d2, so the logit
+                 * -max_d2/tau still depends on tau exactly: keep dtau alive
+                 * while the positional gradient stays zero. */
+                dtau_acc += dz * max_d2 / tau;
+                continue;
+            }
             dtau_acc += dz * d2 / tau;
-            double dL_dd = dz * (-2.0 * dist / tau);
-            double sinh_b = sqrt(delta * (delta + 2.0));
-            if (!(sinh_b > 1e-30) || !isfinite(sinh_b)) continue;
-            double inv_denom = dL_dd / (sqrtc * sinh_b);
+            /* d(dist)/d(delta) = 1 / (sqrtc * sqrt(delta*(delta+2))); use the
+             * acosh1p(delta)/sqrt(delta*(delta+2)) ratio so the delta -> 0
+             * limit stays exact instead of cancelling 0/0. */
+            double ratio = (delta > 1e-12)
+                         ? wubu_geo_acosh1p(delta) / sqrt(delta * (delta + 2.0))
+                         : 1.0;
+            double inv_denom = dz * (-2.0 * ratio) / (tau * c);
             double cr = 4.0 * c * inv_denom / (A * B);
             double cx = 2.0 * c * delta * inv_denom / A;
             double cy = 2.0 * c * delta * inv_denom / B;
@@ -15058,7 +15067,16 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             }
         }
         final_rmsnorm_fwd(m, hbyte, ln_f, xfb, 1u, D);
-        if (lm_factor) {
+        if (geo_on) {
+            const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
+            const double g_curv = wubu_geo_curvature(m);
+            const float *eg = m->params + m->off_emb;
+            float *egm = wubu_ep_embed_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
+            if (egm) eg = egm;
+            (void)wubu_geo_logits_fwd(xfb, eg, 1u, V, D, g_curv, g_tau,
+                                      wubu_geo_max_sqdist(&m->cfg), out_logits_256);
+            free(egm);
+        } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
             float rank_buf[rlm];
             matvec_f32(lm_up, xfb, rank_buf, rlm, D);

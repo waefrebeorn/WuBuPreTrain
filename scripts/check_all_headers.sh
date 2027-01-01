@@ -221,6 +221,7 @@ MANIFEST = {
         "EG",
         "EH",
         "EI",
+        "EJ",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
