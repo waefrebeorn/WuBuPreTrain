@@ -12,7 +12,10 @@
  *     p = R * tanh(sqrt(c) * |z| / 2) * z / |z|
  *
  * The map is smooth, bounded for arbitrary |z| (including |z| = 1000) and
- * invertible; gradients flow back to z through the exact row Jacobian.
+ * injective; gradients flow back to z through the exact row Jacobian. It is
+ * numerically invertible only below the tanh saturation edge: the boundary
+ * margin (1e-12) caps what wubu_ep_from_ball can recover (~|z| = 29 for c=1),
+ * and beyond it the inverse returns the saturated interior point.
  */
 
 typedef struct WuBuEuclidParam {

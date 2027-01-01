@@ -2317,6 +2317,11 @@ static inline bool wubu_ep_embed_on(const WuBuConfig *cfg)
     return cfg->euclidparam_embed != 0u && cfg->emb_unit_norm == 0u;
 }
 
+static inline bool wubu_ep_readout_on(const WuBuConfig *cfg)
+{
+    return cfg->euclidparam_readout != 0u;
+}
+
 /* Embedding row read (mapped into `out` when the design is active). */
 static inline const float *wubu_emb_row_view(const WuBuModel *m, size_t tok,
                                              float *out, size_t d)
@@ -4801,7 +4806,6 @@ static void patch_inner_encode(const WuBuModel *m,
     const bool emb_norm = (m->cfg.emb_unit_norm != 0u);
     const bool bigr = (m->cfg.bigram_emb != 0u && m->off_bigram_emb != SIZE_MAX);
     const bool ngon = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
-    const float *emb  = m->params + m->off_emb;
     const float *w_in = m->params + m->off_patch_enc_w_in;
     const float *epos = m->params + m->off_patch_enc_pos;
     const float *bigr_w = bigr ? (m->params + m->off_bigram_emb) : NULL;
@@ -4827,7 +4831,8 @@ static void patch_inner_encode(const WuBuModel *m,
 
     for (size_t p = 0; p < len; p++) {
         const uint8_t tok = toks[p];
-        const float *et = emb + (size_t)tok * D;
+        float et_map[D], halo_map[D];
+        const float *et = wubu_emb_row_view(m, (size_t)tok, et_map, D);
         const float *ep = epos + p * D;
         double invn = 1.0;
         if (emb_norm) {
@@ -4838,7 +4843,8 @@ static void patch_inner_encode(const WuBuModel *m,
         const uint32_t prev = (p > 0u) ? (uint32_t)toks[p - 1u] : (uint32_t)prev_before;
         const uint32_t hsh = ((prev * 131u) ^ (uint32_t)tok) & 1023u;
         const float *bb = bigr ? (bigr_w + (size_t)hsh * D) : NULL;
-        const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u) ? (emb + (size_t)prev_before * D) : NULL;
+        const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u)
+                            ? wubu_emb_row_view(m, (size_t)prev_before, halo_map, D) : NULL;
         for (size_t j = 0; j < D; j++)
             ein[j] = (double)et[j] * invn + (bb ? (double)bb[j] : 0.0) + (double)ep[j]
                    + (halo_e ? 0.25 * (double)halo_e[j] : 0.0);
@@ -4934,7 +4940,6 @@ static void patch_inner_encode_pooled(const WuBuModel *m,
     const bool emb_norm = (m->cfg.emb_unit_norm != 0u);
     const bool bigr = (m->cfg.bigram_emb != 0u && m->off_bigram_emb != SIZE_MAX);
     const bool ngon = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
-    const float *emb  = m->params + m->off_emb;
     const float *w_in = m->params + m->off_patch_enc_w_in;
     const float *epos = m->params + m->off_patch_enc_pos;
     const float *bigr_w = bigr ? (m->params + m->off_bigram_emb) : NULL;
@@ -4947,7 +4952,8 @@ static void patch_inner_encode_pooled(const WuBuModel *m,
     for (size_t j = 0; j < D; j++) acc[j] = 0.0;
     for (size_t p = 0; p < len; p++) {
         const uint8_t tok = toks[p];
-        const float *et = emb + (size_t)tok * D;
+        float et_map[D], halo_map[D];
+        const float *et = wubu_emb_row_view(m, (size_t)tok, et_map, D);
         const float *ep = epos + p * D;
         double invn = 1.0;
         if (emb_norm) {
@@ -4960,7 +4966,7 @@ static void patch_inner_encode_pooled(const WuBuModel *m,
         const uint32_t hsh = ((prev * 131u) ^ (uint32_t)tok) & 1023u;
         const float *bb = bigr ? (bigr_w + (size_t)hsh * D) : NULL;
         const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u)
-            ? (emb + (size_t)prev_before * D) : NULL;
+            ? wubu_emb_row_view(m, (size_t)prev_before, halo_map, D) : NULL;
         for (size_t j = 0; j < D; j++) {
             ein[j] = (double)et[j] * invn + (bb ? (double)bb[j] : 0.0) +
                      (double)ep[j] +
@@ -5006,7 +5012,6 @@ static void patch_inner_backward_pooled(const WuBuModel *m,
     const bool emb_norm = (m->cfg.emb_unit_norm != 0u);
     const bool bigr = (m->cfg.bigram_emb != 0u && m->off_bigram_emb != SIZE_MAX);
     const bool ngon = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
-    const float *emb  = m->params + m->off_emb;
     const float *w_in = m->params + m->off_patch_enc_w_in;
     const float *epos = m->params + m->off_patch_enc_pos;
     const float *bigr_w = bigr ? (m->params + m->off_bigram_emb) : NULL;
@@ -5021,7 +5026,8 @@ static void patch_inner_backward_pooled(const WuBuModel *m,
     for (size_t j = 0; j < D; j++) acc[j] = 0.0;
     for (size_t p = 0; p < len; p++) {
         const uint8_t tok = toks[p];
-        const float *et = emb + (size_t)tok * D;
+        float et_map[D], halo_map[D];
+        const float *et = wubu_emb_row_view(m, (size_t)tok, et_map, D);
         const float *ep = epos + p * D;
         double invn = 1.0;
         if (emb_norm) {
@@ -5034,7 +5040,7 @@ static void patch_inner_backward_pooled(const WuBuModel *m,
         const uint32_t hsh = ((prev * 131u) ^ (uint32_t)tok) & 1023u;
         const float *bb = bigr ? (bigr_w + (size_t)hsh * D) : NULL;
         const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u)
-            ? (emb + (size_t)prev_before * D) : NULL;
+            ? wubu_emb_row_view(m, (size_t)prev_before, halo_map, D) : NULL;
         for (size_t j = 0; j < D; j++) {
             ein[j] = (double)et[j] * invn + (bb ? (double)bb[j] : 0.0) +
                      (double)ep[j] +
@@ -5106,8 +5112,9 @@ static void patch_embed_grad_accum(const WuBuModel *m, const uint8_t *toks, size
     const bool ngon = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
     const uint8_t tok = toks[p];
     if (m->cfg.patch_halo != 0u && p == 0u) {
-        double *ghalo = grad_accum + m->off_emb + (size_t)prev_before * D;
-        for (size_t j = 0; j < D; j++) ghalo[j] += 0.25 * dein[j];
+        double dhalo[D];
+        for (size_t j = 0; j < D; j++) dhalo[j] = 0.25 * dein[j];
+        wubu_emb_grad_accum(m, (size_t)prev_before, NULL, dhalo, grad_accum, D);
     }
     double *gep = grad_accum + m->off_patch_enc_pos + p * D;
     for (size_t c = 0; c < D; c++) gep[c] += dein[c];
@@ -5123,16 +5130,17 @@ static void patch_embed_grad_accum(const WuBuModel *m, const uint8_t *toks, size
         if (wlen > 4u) wlen = 4u;
         ngram_backward_accum_f64_from_double(m, toks + wstart, wlen, dein, grad_accum);
     }
-    double *ge = grad_accum + m->off_emb + (size_t)tok * D;
     if (emb_norm) {
+        double de[D];
         const float *e = m->params + m->off_emb + (size_t)tok * D;
         double ss = 0.0, dot = 0.0;
         for (size_t c = 0; c < D; c++) ss += (double)e[c] * (double)e[c];
         double n = sqrt(ss + 1e-8);
         for (size_t c = 0; c < D; c++) dot += dein[c] * ((double)e[c] / n);
-        for (size_t c = 0; c < D; c++) ge[c] += (dein[c] - dot * ((double)e[c] / n)) / n;
+        for (size_t c = 0; c < D; c++) de[c] = (dein[c] - dot * ((double)e[c] / n)) / n;
+        wubu_emb_grad_accum(m, (size_t)tok, NULL, de, grad_accum, D);
     } else {
-        for (size_t c = 0; c < D; c++) ge[c] += dein[c];
+        wubu_emb_grad_accum(m, (size_t)tok, NULL, dein, grad_accum, D);
     }
 }
 
@@ -5147,7 +5155,6 @@ static void patch_inner_backward(const WuBuModel *m,
     const bool attn_pool = (m->cfg.patch_attn_pool != 0u && m->off_patch_pool_w != SIZE_MAX);
     const bool bigr = (m->cfg.bigram_emb != 0u && m->off_bigram_emb != SIZE_MAX);
     const bool ngon = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
-    const float *emb  = m->params + m->off_emb;
     const float *w_in = m->params + m->off_patch_enc_w_in;
     const float *epos = m->params + m->off_patch_enc_pos;
     const float *bigr_w = bigr ? (m->params + m->off_bigram_emb) : NULL;
@@ -5185,7 +5192,8 @@ static void patch_inner_backward(const WuBuModel *m,
         double *ueff = ueff_p + p * D;
         double *ein  = ein_p + p * D;
         const uint8_t tok = toks[p];
-        const float *et = emb + (size_t)tok * D;
+        float et_map[D], halo_map[D];
+        const float *et = wubu_emb_row_view(m, (size_t)tok, et_map, D);
         const float *ep = epos + p * D;
         double invn = 1.0;
         if (m->cfg.emb_unit_norm != 0u) {
@@ -5196,7 +5204,8 @@ static void patch_inner_backward(const WuBuModel *m,
         const uint32_t prev = (p > 0u) ? (uint32_t)toks[p - 1u] : (uint32_t)prev_before;
         const uint32_t hsh = ((prev * 131u) ^ (uint32_t)tok) & 1023u;
         const float *bb = bigr ? (bigr_w + (size_t)hsh * D) : NULL;
-        const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u) ? (emb + (size_t)prev_before * D) : NULL;
+        const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u)
+            ? wubu_emb_row_view(m, (size_t)prev_before, halo_map, D) : NULL;
         for (size_t j = 0; j < D; j++)
             ein[j] = (double)et[j] * invn + (bb ? (double)bb[j] : 0.0) + (double)ep[j]
                    + (halo_e ? 0.25 * (double)halo_e[j] : 0.0);
@@ -7262,7 +7271,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             const size_t ii = inj_idx[s];
             float *z  = inj_z  + ii * TDb;
             float *rr = inj_rr + ii * TB;
-            const float *emb = m->params + m->off_emb;
             const double la = (double)m->cfg.loop_alpha;
             const double lemb = (double)m->cfg.loop_emb_inject;
             if (huginn_on) {
@@ -7278,7 +7286,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 if (loop_emb_on) {
                     for (size_t t = 0; t < TB; t++) {
                         size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                        const float *eb = emb + lt * D;
+                        float eb_map[D];
+                        const float *eb = wubu_emb_row_view(m, lt, eb_map, D);
                         for (size_t j = 0; j < D; j++)
                             z[t * D + j] += m->cfg.loop_emb_inject * eb[j];
                     }
@@ -7292,10 +7301,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     const float *hh = hp + t * D;
                     const float *x0 = x_prelude + t * D;
                     float *zt = z + t * D;
+                    float eb_map[D];
                     const float *eb = NULL;
                     if (loop_emb_on) {
                         size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                        eb = emb + lt * D;
+                        eb = wubu_emb_row_view(m, lt, eb_map, D);
                     }
                     for (size_t h = 0; h < H; h++) {
                         const size_t base = h * DH;
@@ -7329,7 +7339,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     }
                     if (loop_emb_on) {
                         size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                        const float *eb = emb + lt * D;
+                        float eb_map[D];
+                        const float *eb = wubu_emb_row_view(m, lt, eb_map, D);
                         for (size_t j = 0; j < D; j++) zt[j] += (float)(lemb * (double)eb[j]);
                     }
                 }
@@ -7340,7 +7351,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 if (loop_emb_on) {
                     for (size_t t = 0; t < TB; t++) {
                         size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                        const float *eb = emb + lt * D;
+                        float eb_map[D];
+                        const float *eb = wubu_emb_row_view(m, lt, eb_map, D);
                         for (size_t j = 0; j < D; j++)
                             z[t * D + j] += m->cfg.loop_emb_inject * eb[j];
                     }
@@ -7978,11 +7990,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const float *dcb     = m->params + m->off_patch_dec_conv_b;
         const float *dra     = m->params + m->off_patch_dec_rec_a;
         const float *dwg     = m->params + m->off_patch_dec_w_gate;
-        const float *emb     = m->params + m->off_emb;
         const float *O       = x_bk + S_last * TDb;
         for (size_t t = 0; t < T; t++) {
             const size_t pp = PATCH_OFFSET_OF(t);
-            const float *et = emb + (size_t)tokens[t] * D;
+            float et_map[D];
+            const float *et = wubu_emb_row_view(m, (size_t)tokens[t], et_map, D);
             const float *ep = dec_pos + pp * D;
             float *ed = dec_e + t * D;
             for (size_t j = 0; j < D; j++) ed[j] = (float)((double)et[j] + (double)ep[j]);
@@ -8036,7 +8048,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         h_byte = dec_h;
         const float *dec_w   = m->params + m->off_patch_dec_w_out;
         const float *dec_pos = m->params + m->off_patch_dec_pos;
-        const float *emb     = m->params + m->off_emb;
         const float *O       = x_bk + S_last * TDb;
         for (size_t t = 0; t < T; t++) {
             const size_t mm = PATCH_INDEX_OF(t);
@@ -8045,7 +8056,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 ? (O + mm * D)
                 : ((mm == 0u) ? zero_D : (O + (mm - 1u) * D));
             if (pp == 0) memset(dec_sum, 0, D * sizeof(float));
-            const float *et = emb + (size_t)tokens[t] * D;
+            float et_map[D];
+            const float *et = wubu_emb_row_view(m, (size_t)tokens[t], et_map, D);
             const float *ep = dec_pos + pp * D;
             float *ed = dec_e + t * D;
             const double inv_n = 1.0 / (double)(pp + 1);
@@ -8273,7 +8285,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         m_dw      = mtp_buf + mp; mp += m_w;
         (void)mp;
 
-        const float *emb = m->params + m->off_emb;
         for (uint32_t k = 0; k + 1u < Kmtp; k++) {
             const size_t Tk = T - (size_t)(k + 1u);
             const float *hp = m->params + m->off_mtp + (size_t)k * m->mtp_stride;
@@ -8285,9 +8296,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
             rmsnorm_fwd(h_in, h_ln, m_hn, m_rrms, Tk, D, m->cfg.fastpath);
             for (size_t t = 0; t < Tk; t++) {
+                float emap[D];
+                const float *et = wubu_emb_row_view(m, (size_t)tokens[t + k + 1u], emap, D);
                 memcpy(m_cat + t * 2u * D, m_hn + t * D, D * sizeof(float));
-                memcpy(m_cat + t * 2u * D + D,
-                       emb + (size_t)tokens[t + k + 1u] * D, D * sizeof(float));
+                memcpy(m_cat + t * 2u * D + D, et, D * sizeof(float));
             }
             wubu_model_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
             for (size_t i = 0; i < Tk * D; i++) {
@@ -8502,7 +8514,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
     if (mtp_on) {
-        const float *emb = m->params + m->off_emb;
         memset(m_dhcarry, 0, TD * sizeof(float));
         for (size_t kk = (size_t)n_mtp_active; kk-- > 0; ) {
             const uint32_t k = (uint32_t)kk;
@@ -8519,9 +8530,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
             rmsnorm_fwd(h_in, h_ln, m_hn, m_rrms, Tk, D, m->cfg.fastpath);
             for (size_t t = 0; t < Tk; t++) {
+                float emap[D];
+                const float *et = wubu_emb_row_view(m, (size_t)tokens[t + k + 1u], emap, D);
                 memcpy(m_cat + t * 2u * D, m_hn + t * D, D * sizeof(float));
-                memcpy(m_cat + t * 2u * D + D,
-                       emb + (size_t)tokens[t + k + 1u] * D, D * sizeof(float));
+                memcpy(m_cat + t * 2u * D + D, et, D * sizeof(float));
             }
             wubu_model_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
             for (size_t i = 0; i < Tk * D; i++) {
@@ -8613,8 +8625,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             for (size_t t = 0; t < Tk; t++) {
                 const float *dc = m_dcat + t * 2u * D;
                 memcpy(m_dhn + t * D, dc, D * sizeof(float));
-                double *ge = grad_accum + m->off_emb + (size_t)tokens[t + k + 1u] * D;
-                for (size_t j = 0; j < D; j++) ge[j] += (double)dc[D + j];
+                wubu_emb_grad_accum(m, (size_t)tokens[t + k + 1u], dc + D, NULL,
+                                    grad_accum, D);
             }
             memset(m_dhm, 0, Tk * D * sizeof(float));
             rmsnorm_bwd(h_in, h_ln, m_rrms, m_dhn, m_dhm, ghp + m->mo_ln, Tk, D, m->cfg.fastpath);
@@ -8735,11 +8747,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             const size_t pp = PATCH_OFFSET_OF(t);
             const double *de = d_e_dec + t * D;
             double *gpos = grad_accum + m->off_patch_dec_pos + pp * D;
-            double *ge   = grad_accum + m->off_emb + (size_t)tokens[t] * D;
-            for (size_t j = 0; j < D; j++) {
-                gpos[j] += de[j];
-                ge[j]   += de[j];
-            }
+            for (size_t j = 0; j < D; j++) gpos[j] += de[j];
+            wubu_emb_grad_accum(m, (size_t)tokens[t], NULL, de, grad_accum, D);
         }
         for (size_t mm = 0; mm < TB; mm++) {
             const double *dCn = dC + (mm + 1) * D;
@@ -8807,11 +8816,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             const size_t pp = PATCH_OFFSET_OF(t);
             double *de = d_e_dec + t * D;
             double *gpos = grad_accum + m->off_patch_dec_pos + pp * D;
-            double *ge   = grad_accum + m->off_emb + (size_t)tokens[t] * D;
-            for (size_t j = 0; j < D; j++) {
-                gpos[j] += de[j];
-                ge[j]   += de[j];
-            }
+            for (size_t j = 0; j < D; j++) gpos[j] += de[j];
+            wubu_emb_grad_accum(m, (size_t)tokens[t], NULL, de, grad_accum, D);
         }
         /* dO[m] = dC[m+1] */
         for (size_t mm = 0; mm < TB; mm++) {
@@ -9808,7 +9814,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             const float *z  = inj_z  + ii * TDb;
             const float *rr = inj_rr + ii * TB;
             rmsnorm_unit_bwd(z, rr, dx, dt1, TB, D);
-            const float *emb = m->params + m->off_emb;
             const double la = (double)m->cfg.loop_alpha;
             const double lemb = (double)m->cfg.loop_emb_inject;
             if (huginn_on) {
@@ -9825,9 +9830,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 if (loop_emb_on) {
                     for (size_t t = 0; t < TB; t++) {
                         size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                        double *ge = grad_accum + m->off_emb + lt * D;
                         const float *dz = dt1 + t * D;
-                        for (size_t j = 0; j < D; j++) ge[j] += lemb * (double)dz[j];
+                        float dpf[D];
+                        for (size_t j = 0; j < D; j++) dpf[j] = (float)(lemb * (double)dz[j]);
+                        wubu_emb_grad_accum(m, lt, dpf, NULL, grad_accum, D);
                     }
                 }
             } else if (loop_exp_on) {
@@ -9842,8 +9848,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     float *dx0 = dx_pre + t * D;
                     float *dh  = dx + t * D;
                     const size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                    const float *eb = loop_emb_on ? (emb + lt * D) : NULL;
-                    double *ge = (loop_emb_on && grad_accum) ? (grad_accum + m->off_emb + lt * D) : NULL;
+                    float eb_map[D];
+                    const float *eb = loop_emb_on ? wubu_emb_row_view(m, lt, eb_map, D) : NULL;
+                    double demb[D];
+                    if (loop_emb_on) memset(demb, 0, D * sizeof(double));
                     for (size_t h = 0; h < H; h++) {
                         const size_t base = h * DH;
                         double hv[DH], xb[DH], yb[DH], dl[DH], dyb[DH], dxb[DH], ddl[DH], dres[DH], dhv[DH];
@@ -9863,9 +9871,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         for (size_t j = 0; j < DH; j++) {
                             dx0[base + j] += (float)(la * ddl[j]);
                             dh[base + j]   = (float)(0.5 * dhv[j]);
-                            if (ge) ge[base + j] += lemb * ddl[j];
+                            if (loop_emb_on) demb[base + j] += lemb * ddl[j];
                         }
                     }
+                    if (loop_emb_on)
+                        wubu_emb_grad_accum(m, lt, NULL, demb, grad_accum, D);
                 }
             } else if (orth_on) {
                 const float *hp = inj_h_pre + ii * TDb;
@@ -9893,8 +9903,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     }
                     if (loop_emb_on) {
                         size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                        double *ge = grad_accum + m->off_emb + lt * D;
-                        for (size_t j = 0; j < D; j++) ge[j] += lemb * (double)dz[j];
+                        float dpf[D];
+                        for (size_t j = 0; j < D; j++) dpf[j] = (float)(lemb * (double)dz[j]);
+                        wubu_emb_grad_accum(m, lt, dpf, NULL, grad_accum, D);
                     }
                 }
             } else {
@@ -9905,9 +9916,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 if (loop_emb_on) {
                     for (size_t t = 0; t < TB; t++) {
                         size_t lt = patch_last_tok(tokens, t, P, T, patch_mode, patch_start, patch_len);
-                        double *ge = grad_accum + m->off_emb + lt * D;
                         const float *dz = dt1 + t * D;
-                        for (size_t j = 0; j < D; j++) ge[j] += lemb * (double)dz[j];
+                        float dpf[D];
+                        for (size_t j = 0; j < D; j++) dpf[j] = (float)(lemb * (double)dz[j]);
+                        wubu_emb_grad_accum(m, lt, dpf, NULL, grad_accum, D);
                     }
                 }
             }
@@ -12035,17 +12047,18 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                                       conformal_lr_exp, boundary_clip_norm);
 
     /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519).
-     * EuclidParam rows are bounded by construction, so the hard clip is skipped
-     * for the mapped tables (zero clip events). */
+     * The hard clip is skipped only when the matching EuclidParam map is really
+     * active (bounded rows by construction); with emb_unit_norm the map is off
+     * so the raw rows are still clipped. */
     if (tcfg && tcfg->muon_io_clip > 0.0) {
-        if (m->cfg.euclidparam_embed == 0u) {
+        if (!wubu_ep_embed_on(&m->cfg)) {
             g_wubu_io_clip_events += wubu_io_rows_over_rms(
                 m->params + m->off_emb, m->cfg.vocab_size, m->cfg.d_model,
                 (double)tcfg->muon_io_clip);
             wubu_muon_io_scale(m->params + m->off_emb, m->cfg.vocab_size, m->cfg.d_model, tcfg->muon_io_clip);
         }
         if (m->cfg.tie_embeddings == 0u && m->cfg.geodesic_decode == 0u &&
-            m->cfg.euclidparam_readout == 0u) {
+            !wubu_ep_readout_on(&m->cfg)) {
             g_wubu_io_clip_events += wubu_io_rows_over_rms(
                 m->params + m->off_lm_w, m->cfg.vocab_size, m->cfg.d_model,
                 (double)tcfg->muon_io_clip);
@@ -14567,7 +14580,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
 
     if (m->cfg.patch_size > 1u) {
         const size_t P = (size_t)m->cfg.patch_size;
-        const float *emb     = m->params + m->off_emb;
+        float emb_map[D];
+        const float *emb_tok = wubu_emb_row_view(m, (size_t)tok, emb_map, D);
         const float *dec_w   = m->params + m->off_patch_dec_w_out;
         const float *dec_pos = m->params + m->off_patch_dec_pos;
         float *e_dec = st->patch_work;
@@ -14588,7 +14602,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             float *cloc = xfb;
             float *gdec = pvec;
             for (size_t j = 0; j < D; j++) {
-                float ev = (float)((double)emb[(size_t)tok * D + j] + (double)dec_pos[p * D + j]);
+                float ev = (float)((double)emb_tok[j] + (double)dec_pos[p * D + j]);
                 e_dec[j] = ev;
                 const float *wj = dcw + j * WUBU_MODEL_CONV_K;
                 double z = (double)dcb[j]
@@ -14616,7 +14630,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         } else {
             const double inv_n = 1.0 / (double)(p + 1u);
             for (size_t j = 0; j < D; j++) {
-                float ev = (float)((double)emb[(size_t)tok * D + j] + (double)dec_pos[p * D + j]);
+                float ev = (float)((double)emb_tok[j] + (double)dec_pos[p * D + j]);
                 e_dec[j] = ev;
                 st->patch_sum[j] += ev;
                 vt[j] = (float)((double)st->patch_ctx[j] + (double)st->patch_sum[j] * inv_n);
@@ -14658,7 +14672,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
                 flush = true;
         }
         if (flush) {
-            const float *emb_loop = emb + (size_t)tok * D;
+            const float *emb_loop = emb_tok;
             patch_inner_encode(m, st->patch_bytes, (size_t)st->patch_len,
                                st->prev_tok, st->patch_enc_work, pvec);
             outer_layer_stack_forward(m, st, phys_layer, do_inject, S,
@@ -15816,7 +15830,9 @@ static int wubu_mtp_draft_tokens(const WuBuModel *m, const float *trunk_h,
         const float *hp = m->params + m->off_mtp + (size_t)k * m->mtp_stride;
         rmsnorm_fwd(hcur, hp + m->mo_ln, hn, NULL, 1, D, m->cfg.fastpath);
         memcpy(cat, hn, D * sizeof(float));
-        memcpy(cat + D, m->params + m->off_emb + (size_t)in_tok * D, D * sizeof(float));
+        float in_map[1024];
+        const float *in_e = wubu_emb_row_view(m, (size_t)in_tok, in_map, D);
+        memcpy(cat + D, in_e, D * sizeof(float));
         matvec_f32(hp + m->mo_w_proj, cat, z, D, 2u * D);
         for (size_t j = 0; j < D; j++) {
             double zv = (double)z[j];
@@ -15829,6 +15845,8 @@ static int wubu_mtp_draft_tokens(const WuBuModel *m, const float *trunk_h,
                 float rank_buf[rlm];
                 matvec_f32(m->params + m->off_lm_up, hm, rank_buf, rlm, D);
                 matvec_f32(m->params + m->off_lm_dn, rank_buf, lg, V, rlm);
+            } else if (wubu_ep_readout_on(&m->cfg)) {
+                (void)wubu_ep_lm_head_vec(m, hm, lg);
             } else {
                 matvec_f32(m->params + m->off_lm_w, hm, lg, V, D);
             }
@@ -17115,6 +17133,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_shell_scale_kv = false;
     bool     has_nest_transition_kv = false;
     bool     has_ball_hops_kv = false;
+    bool     has_euclidparam_embed_kv = false;
+    bool     has_euclidparam_readout_kv = false;
     bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
@@ -17344,8 +17364,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     has_lorentz_readout_kv = true;
                     if (!override_cfg) cfg.lorentz_readout = u;
                 }
-                else if (!override_cfg && MATCH_KEY("euclidparam_embed"))   cfg.euclidparam_embed   = u;
-                else if (!override_cfg && MATCH_KEY("euclidparam_readout")) cfg.euclidparam_readout = u;
+                else if (!override_cfg && MATCH_KEY("euclidparam_embed"))   { cfg.euclidparam_embed   = u; has_euclidparam_embed_kv = true; }
+                else if (!override_cfg && MATCH_KEY("euclidparam_readout")) { cfg.euclidparam_readout = u; has_euclidparam_readout_kv = true; }
                 else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
                 else if (!override_cfg && MATCH_KEY("riem_embed_adam")) cfg.riem_embed_adam = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
@@ -17541,6 +17561,11 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     if (!override_cfg) {
         if (!has_nested_balls_kv) cfg.nested_balls = 1u;
         if (!has_shell_scale_kv) cfg.shell_scale = 1.0f;
+        /* Pre-EuclidParam checkpoints lack these KVs: keep their original
+         * (unmapped) semantics instead of silently enabling the map for old
+         * checkpoints.  New saves always write both keys. */
+        if (!has_euclidparam_embed_kv) cfg.euclidparam_embed = 0u;
+        if (!has_euclidparam_readout_kv) cfg.euclidparam_readout = 0u;
         if (!has_ball_hops_kv) {
             cfg.ball_hops = 0u;
             cfg.ball_hop_window = 0u;

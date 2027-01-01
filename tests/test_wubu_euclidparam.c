@@ -75,6 +75,31 @@ static void test_roundtrip(void)
     }
 }
 
+static void test_roundtrip_domain(void)
+{
+    /* The map is numerically invertible only below the tanh saturation edge
+     * (the boundary margin 1e-12 caps recoverable norm at ~29 for c=1). Above
+     * that the inverse recovers the saturated interior point, not |z|. */
+    WuBuEuclidParam ep = { 1.0 };
+    double z[DIM], p[DIM], zr[DIM];
+    fill_dir(z, DIM, 10.0);
+    wubu_ep_to_ball(&ep, z, p, DIM);
+    wubu_ep_from_ball(&ep, p, zr, DIM);
+    double err = 0.0;
+    for (size_t i = 0; i < DIM; i++) {
+        double e = fabs(zr[i] - z[i]);
+        if (e > err) err = e;
+    }
+    CHECK(err <= 1e-9 * 11.0, "|z|=10 round trip err=%.3e", err);
+
+    fill_dir(z, DIM, 1000.0);
+    wubu_ep_to_ball(&ep, z, p, DIM);
+    wubu_ep_from_ball(&ep, p, zr, DIM);
+    double zn = vnorm(zr, DIM);
+    CHECK(isfinite(zn) && zn > 10.0 && zn < 100.0,
+          "|z|=1000 saturates instead of round-tripping (|zr|=%.4f)", zn);
+}
+
 static void test_on_ball(void)
 {
     const double radii[] = { 0.5, 1.0, 2.0, 7.5 };
@@ -212,6 +237,7 @@ static void test_rows(void)
 int main(void)
 {
     test_roundtrip();
+    test_roundtrip_domain();
     test_on_ball();
     test_jacobian();
     test_sgd();
