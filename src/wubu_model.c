@@ -3256,15 +3256,9 @@ static void compute_layout(WuBuModel *m)
         m->off_lorentz_mix   = SIZE_MAX;
         m->off_lorentz_scale = SIZE_MAX;
     }
-    if (m->cfg.ball_flow_weight > 0.0f) {
-        m->off_flow_w  = off; off += D * D;
-        m->off_flow_b  = off; off += D;
-        m->off_flow_wt = off; off += D;
-    } else {
-        m->off_flow_w  = SIZE_MAX;
-        m->off_flow_b  = SIZE_MAX;
-        m->off_flow_wt = SIZE_MAX;
-    }
+    m->off_flow_w  = off; off += D * D;
+    m->off_flow_b  = off; off += D;
+    m->off_flow_wt = off; off += D;
 
     if (m->cfg.n_loops > 1u && m->cfg.loop_attn_res != 0u) {
         m->off_loop_res_w = off; off += (size_t)m->cfg.n_loops;
@@ -8078,7 +8072,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 m->params + m->off_flow_w, m->params + m->off_flow_b,
                 m->params + m->off_flow_wt, xf, T, D,
                 wubu_layer_curvature(m, 0u), (double)m->cfg.ball_flow_noise,
-                fseed, fgw, fgb, fgwt, ball_flow_dh, 1, &ball_off);
+                fseed, (int)m->cfg.ball_flow_steps,
+                fgw, fgb, fgwt, ball_flow_dh, 1, &ball_off);
             if (isfinite(fl) && ball_off <= 1e-6) {
                 const double wgt = (double)m->cfg.ball_flow_weight;
                 ball_flow_loss = wgt * fl;

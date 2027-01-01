@@ -4986,10 +4986,10 @@ struct WuBuGpuTrainer {
     int geo_on;
     size_t off_geo_tau;
     double geo_curv, geo_max_d2, geo_tau_min, geo_tau_max;
-    int ball_flow_on;
+    int ball_flow_on, ball_flow_steps;
     size_t off_flow_w, off_flow_b, off_flow_wt;
     double ball_flow_weight, ball_flow_noise;
-    double *d_bf_mu, *d_bf_vt, *d_bf_vp, *d_bf_xr;
+    double *d_bf_mu, *d_bf_vt, *d_bf_vp, *d_bf_xr, *d_bf_path;
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
@@ -5921,13 +5921,108 @@ __device__ static void wubu_bf_mobius_add(double c, const double *u, const doubl
     for (size_t i = 0; i < d; i++) out[i] = (au * u[i] + av * v[i]) / den;
 }
 
-__device__ static void wubu_bf_project(double c, double *x, size_t d)
+__device__ static double wubu_bf_smooth_scale(double c, const double *x, size_t d)
 {
+    if (!(c > 0.0) || !isfinite(c)) c = 1.0;
+    double r = sqrt(wubu_bf_norm2(x, d));
+    double L = sqrt((1.0 - 1e-6) / c);
+    if (r <= 1e-12) return 1.0;
+    return L * tanh(r / sqrt((double)d)) / r;
+}
+
+__device__ static void wubu_bf_smooth_project(double c, const double *x, double *u, size_t d)
+{
+    double h = wubu_bf_smooth_scale(c, x, d);
+    for (size_t i = 0; i < d; i++) u[i] = x[i] * h;
+}
+
+__device__ static void wubu_bf_smooth_project_bwd(double c, const double *x,
+                                                  const double *du, double *dx_acc,
+                                                  size_t d)
+{
+    if (!(c > 0.0) || !isfinite(c)) c = 1.0;
     double r2 = wubu_bf_norm2(x, d);
-    double lim = (1.0 - 1e-6) / c;
-    if (c * r2 > (1.0 - 1e-6) && r2 > 0.0) {
-        double sc = sqrt(lim / r2);
-        for (size_t i = 0; i < d; i++) x[i] *= sc;
+    double r = sqrt(r2);
+    double L = sqrt((1.0 - 1e-6) / c);
+    double s = sqrt((double)d);
+    double h = 1.0, hp = 0.0;
+    if (r > 1e-12) {
+        double th = tanh(r / s);
+        double phi = L * th;
+        h = phi / r;
+        double dphi = (L / s) * (1.0 - th * th);
+        hp = (dphi * r - phi) / (r * r);
+    }
+    double dot = 0.0;
+    for (size_t i = 0; i < d; i++) dot += x[i] * du[i];
+    double coef = (r > 1e-12) ? (hp * dot / r) : 0.0;
+    for (size_t i = 0; i < d; i++) dx_acc[i] += h * du[i] + coef * x[i];
+}
+
+__device__ static void wubu_bf_barrier(double c, double eps, const double *x,
+                                       double *out, size_t d)
+{
+    double t = sqrt(c * wubu_bf_norm2(x, d));
+    double t0 = 1.0 - eps;
+    double g = 1.0;
+    if (t > t0 && t > 0.0) {
+        double span = 1.0 - t0;
+        if (span < 1e-12) span = 1e-12;
+        double e = exp(-(t - t0) / span);
+        double tp = t0 + span * (1.0 - e);
+        g = tp / t;
+    }
+    for (size_t i = 0; i < d; i++) out[i] = g * x[i];
+}
+
+__device__ static void wubu_bf_barrier_bwd(double c, double eps, const double *x,
+                                           const double *dy, double *dx_acc, size_t d)
+{
+    double nsq = wubu_bf_norm2(x, d);
+    double t = sqrt(c * nsq);
+    double t0 = 1.0 - eps;
+    double g = 1.0, dg = 0.0;
+    if (t > t0 && t > 0.0) {
+        double span = 1.0 - t0;
+        if (span < 1e-12) span = 1e-12;
+        double e = exp(-(t - t0) / span);
+        double tp = t0 + span * (1.0 - e);
+        g = tp / t;
+        dg = (tp - t * e) / (t * t);
+    }
+    double dot = 0.0;
+    for (size_t i = 0; i < d; i++) dot += dy[i] * x[i];
+    double coef = (t > 0.0) ? (dg * c / t) * dot : 0.0;
+    for (size_t i = 0; i < d; i++) dx_acc[i] += g * dy[i] + coef * x[i];
+}
+
+__device__ static void wubu_bf_mobius_add_bwd(double c, const double *u, const double *v,
+                                              const double *dy, double *du_out,
+                                              double *dv_out, size_t d)
+{
+    double uu = wubu_bf_norm2(u, d), vv = wubu_bf_norm2(v, d), uv = 0.0;
+    for (size_t i = 0; i < d; i++) uv += u[i] * v[i];
+    double A = 1.0 + 2.0 * c * uv + c * vv;
+    double B = 1.0 - c * uu;
+    double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    if (D < 1e-8) D = 1e-8;
+    double invD = 1.0 / D;
+    double gu = 0.0, gv = 0.0, gy = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double gi = dy[i] * invD;
+        double yi = (A * u[i] + B * v[i]) * invD;
+        gu += gi * u[i];
+        gv += gi * v[i];
+        gy += gi * yi;
+    }
+    double dA = gu, dB = gv, dD = -gy;
+    double duu = -c * dB + c * c * vv * dD;
+    double dvv = c * dA + c * c * uu * dD;
+    double duv = 2.0 * c * dA + 2.0 * c * dD;
+    for (size_t i = 0; i < d; i++) {
+        double gi = dy[i] * invD;
+        du_out[i] = A * gi + 2.0 * duu * u[i] + duv * v[i];
+        dv_out[i] = B * gi + 2.0 * dvv * v[i] + duv * u[i];
     }
 }
 
@@ -5941,7 +6036,40 @@ __device__ static void wubu_bf_exp_x(double c, const double *x, const double *v,
     double second[WUBU_BF_MAXD];
     for (size_t i = 0; i < d; i++) second[i] = coeff * v[i];
     wubu_bf_mobius_add(c, x, second, out, d);
-    wubu_bf_project(c, out, d);
+}
+
+__device__ static void wubu_bf_exp_x_bwd(double c, const double *x, const double *v,
+                                         const double *dy, double *dx_out,
+                                         double *dv_out, size_t d)
+{
+    double nv = sqrt(wubu_bf_norm2(v, d));
+    if (nv < 1e-12) {
+        for (size_t i = 0; i < d; i++) { dx_out[i] = dy[i]; dv_out[i] = dy[i]; }
+        return;
+    }
+    double xx = wubu_bf_norm2(x, d);
+    double denom = 1.0 - c * xx;
+    if (denom < 1e-12) denom = 1e-12;
+    double lam_x = 2.0 / denom;
+    double u = 0.5 * sqrt(c) * lam_x * nv;
+    double th = tanh(u);
+    double sech2 = 1.0 - th * th;
+    double coeff = th / (sqrt(c) * nv);
+    double s[WUBU_BF_MAXD], ds[WUBU_BF_MAXD];
+    for (size_t i = 0; i < d; i++) s[i] = coeff * v[i];
+    wubu_bf_mobius_add_bwd(c, x, s, dy, dx_out, ds, d);
+    double d_coeff = 0.0;
+    for (size_t i = 0; i < d; i++) d_coeff += ds[i] * v[i];
+    double d_th = d_coeff / (sqrt(c) * nv);
+    double d_u = d_th * sech2;
+    double d_lam_x = d_u * (0.5 * sqrt(c) * nv);
+    double d_nv = d_u * (0.5 * sqrt(c) * lam_x) - d_coeff * coeff / nv;
+    double nv_coef = d_nv / nv;
+    double x_coef = d_lam_x * lam_x * lam_x * c;
+    for (size_t i = 0; i < d; i++) {
+        dv_out[i] = coeff * ds[i] + nv_coef * v[i];
+        dx_out[i] += x_coef * x[i];
+    }
 }
 
 __device__ static void wubu_bf_log_x(double c, const double *x, const double *y,
@@ -5958,51 +6086,281 @@ __device__ static void wubu_bf_log_x(double c, const double *x, const double *y,
     for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
 }
 
+__device__ static void wubu_bf_log_x_bwd(double c, const double *x, const double *y,
+                                         const double *dv, double *dx_out,
+                                         double *dy_out, size_t d)
+{
+    double negx[WUBU_BF_MAXD], u[WUBU_BF_MAXD];
+    for (size_t i = 0; i < d; i++) negx[i] = -x[i];
+    wubu_bf_mobius_add(c, negx, y, u, d);
+    double sc = sqrt(c);
+    double nu = sqrt(wubu_bf_norm2(u, d));
+    double lam = wubu_bf_conformal(c, x, d);
+    double arg = sc * nu;
+    if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+    double h = wubu_bf_atanh_over_u(arg);
+    double hp = 1.0;
+    if (fabs(arg) > 1e-7) {
+        hp = (arg / (1.0 - arg * arg) - atanh(arg)) / (arg * arg);
+    } else {
+        hp = 2.0 * arg / 3.0;
+    }
+    double k = (2.0 / lam) * h;
+    double dot = 0.0;
+    for (size_t i = 0; i < d; i++) dot += dv[i] * u[i];
+    double dL_dk = dot;
+    double dL_dlam = -dot * k / lam;
+    double dL_dnu = dL_dk * (2.0 / lam) * hp * sc;
+    double nu_coef = (nu > 1e-300) ? (dL_dnu / nu) : 0.0;
+    double du[WUBU_BF_MAXD];
+    for (size_t i = 0; i < d; i++) du[i] = k * dv[i] + nu_coef * u[i];
+    double dneg[WUBU_BF_MAXD];
+    wubu_bf_mobius_add_bwd(c, negx, y, du, dneg, dy_out, d);
+    double dlam_c = dL_dlam * c * lam * lam;
+    for (size_t i = 0; i < d; i++) dx_out[i] = -dneg[i] + dlam_c * x[i];
+}
+
+__device__ static void wubu_bf_thomas_gyration(double c, const double *u, const double *v,
+                                               const double *w, double *out, size_t d)
+{
+    double uu = wubu_bf_norm2(u, d), vv = wubu_bf_norm2(v, d);
+    double uv = 0.0, uw = 0.0, vw = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        uv += u[i] * v[i];
+        uw += u[i] * w[i];
+        vw += v[i] * w[i];
+    }
+    double c2 = c * c;
+    double A = -c2 * uw * vv + c * vw + 2.0 * c2 * uv * vw;
+    double B = -c2 * vw * uu - c * uw;
+    double D = 1.0 + 2.0 * c * uv + c2 * uu * vv;
+    if (D < 1e-8) D = 1e-8;
+    double invD = 2.0 / D;
+    for (size_t i = 0; i < d; i++) out[i] = w[i] + invD * (A * u[i] + B * v[i]);
+}
+
+__device__ static void wubu_bf_thomas_gyration_bwd(double c, const double *u,
+                                                   const double *v, const double *w,
+                                                   const double *dy, double *du_out,
+                                                   double *dv_out, double *dw_out,
+                                                   size_t d)
+{
+    double uu = wubu_bf_norm2(u, d), vv = wubu_bf_norm2(v, d);
+    double uv = 0.0, uw = 0.0, vw = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        uv += u[i] * v[i];
+        uw += u[i] * w[i];
+        vw += v[i] * w[i];
+    }
+    double c2 = c * c;
+    double A = -c2 * uw * vv + c * vw + 2.0 * c2 * uv * vw;
+    double B = -c2 * vw * uu - c * uw;
+    double D = 1.0 + 2.0 * c * uv + c2 * uu * vv;
+    if (D < 1e-12) D = 1e-12;
+    double invD = 1.0 / D;
+    double dA = 0.0, dB = 0.0, dy_dot_q = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double qi = A * u[i] + B * v[i];
+        double dq = 2.0 * dy[i] * invD;
+        dA += dq * u[i];
+        dB += dq * v[i];
+        dy_dot_q += dy[i] * qi;
+    }
+    double dD = -2.0 * dy_dot_q * invD * invD;
+    double d_uw = dA * (-c2 * vv) + dB * (-c);
+    double d_vw = dA * (c + 2.0 * c2 * uv) + dB * (-c2 * uu);
+    double d_uv = dA * (2.0 * c2 * vw) + dD * (2.0 * c);
+    double d_uu = dB * (-c2 * vw) + dD * (c2 * vv);
+    double d_vv = dA * (-c2 * uw) + dD * (c2 * uu);
+    for (size_t i = 0; i < d; i++) {
+        double dq = 2.0 * dy[i] * invD;
+        du_out[i] = dq * A + 2.0 * d_uu * u[i] + d_uv * v[i] + d_uw * w[i];
+        dv_out[i] = dq * B + 2.0 * d_vv * v[i] + d_uv * u[i] + d_vw * w[i];
+        dw_out[i] = dy[i] + d_uw * u[i] + d_vw * v[i];
+    }
+}
+
+__device__ static void wubu_bf_parallel_transport(double c, const double *x,
+                                                  const double *y, const double *v,
+                                                  double *out, size_t d)
+{
+    double negx[WUBU_BF_MAXD], g[WUBU_BF_MAXD];
+    for (size_t i = 0; i < d; i++) negx[i] = -x[i];
+    wubu_bf_thomas_gyration(c, y, negx, v, g, d);
+    double ratio = wubu_bf_conformal(c, x, d) / wubu_bf_conformal(c, y, d);
+    for (size_t i = 0; i < d; i++) out[i] = ratio * g[i];
+}
+
+__device__ static void wubu_bf_parallel_transport_bwd(double c, const double *x,
+                                                      const double *y, const double *v,
+                                                      const double *dy, double *dx_out,
+                                                      double *dy_out, double *dv_out,
+                                                      size_t d)
+{
+    double negx[WUBU_BF_MAXD], g[WUBU_BF_MAXD], dg[WUBU_BF_MAXD];
+    for (size_t i = 0; i < d; i++) negx[i] = -x[i];
+    wubu_bf_thomas_gyration(c, y, negx, v, g, d);
+    double lam_x = wubu_bf_conformal(c, x, d);
+    double lam_y = wubu_bf_conformal(c, y, d);
+    double ratio = lam_x / lam_y;
+    double dratio = 0.0;
+    for (size_t i = 0; i < d; i++) dratio += dy[i] * g[i];
+    double dlam_x = dratio / lam_y;
+    double dlam_y = -dratio * lam_x / (lam_y * lam_y);
+    for (size_t i = 0; i < d; i++) dg[i] = ratio * dy[i];
+    double dneg[WUBU_BF_MAXD];
+    wubu_bf_thomas_gyration_bwd(c, y, negx, v, dg, dy_out, dneg, dv_out, d);
+    double xx = wubu_bf_norm2(x, d), yy = wubu_bf_norm2(y, d);
+    for (size_t i = 0; i < d; i++) {
+        dx_out[i] = -dneg[i] + dlam_x * c * lam_x * lam_x * x[i];
+        dy_out[i] += dlam_y * c * lam_y * lam_y * y[i];
+    }
+    (void)xx; (void)yy;
+}
+
+__device__ static void wubu_bf_linear_field(const float *w, const float *b,
+                                            const float *wt, const double *x,
+                                            double t, double *v, size_t d)
+{
+    for (size_t j = 0; j < d; j++) {
+        double acc = (double)b[j] + (double)wt[j] * t;
+        const float *row = w + j * d;
+        for (size_t k = 0; k < d; k++) acc += (double)row[k] * x[k];
+        v[j] = acc;
+    }
+}
+
+__device__ static void wubu_bf_heun_step(const float *w, const float *b,
+                                         const float *wt, double c,
+                                         const double *x, double *x_next,
+                                         double t, double dt, size_t d)
+{
+    double v1[WUBU_BF_MAXD], v2[WUBU_BF_MAXD], mid[WUBU_BF_MAXD];
+    double pred[WUBU_BF_MAXD], y[WUBU_BF_MAXD], vf[WUBU_BF_MAXD];
+    wubu_bf_linear_field(w, b, wt, x, t, v1, d);
+    for (size_t j = 0; j < d; j++) mid[j] = dt * v1[j];
+    wubu_bf_exp_x(c, x, mid, y, d);
+    wubu_bf_barrier(c, 1e-6, y, pred, d);
+    wubu_bf_linear_field(w, b, wt, pred, t + dt, v2, d);
+    wubu_bf_parallel_transport(c, pred, x, v2, vf, d);
+    for (size_t j = 0; j < d; j++) mid[j] = 0.5 * dt * (v1[j] + vf[j]);
+    wubu_bf_exp_x(c, x, mid, y, d);
+    wubu_bf_barrier(c, 1e-6, y, x_next, d);
+}
+
+__device__ static void wubu_bf_heun_step_bwd(
+    double c, const double *x, const double *v1, const double *pred,
+    const double *v2, const double *vf, double t, double dt,
+    const double *g_next, const float *w, double *dx_acc,
+    float *d_grad, size_t off_w, size_t off_b, size_t off_wt, size_t d)
+{
+    double dx[WUBU_BF_MAXD], dv1[WUBU_BF_MAXD], dv2[WUBU_BF_MAXD];
+    double dvf[WUBU_BF_MAXD], dpred[WUBU_BF_MAXD], vec[WUBU_BF_MAXD];
+    double tmp[WUBU_BF_MAXD], tmp2[WUBU_BF_MAXD], tmp3[WUBU_BF_MAXD];
+    double y_exp[WUBU_BF_MAXD];
+    for (size_t j = 0; j < d; j++) {
+        dx[j] = 0.0; dv1[j] = 0.0; dv2[j] = 0.0; dvf[j] = 0.0; dpred[j] = 0.0;
+        vec[j] = 0.5 * dt * (v1[j] + vf[j]);
+        tmp[j] = 0.0; tmp2[j] = 0.0; tmp3[j] = 0.0;
+    }
+    wubu_bf_exp_x(c, x, vec, y_exp, d);
+    for (size_t j = 0; j < d; j++) tmp[j] = 0.0;
+    wubu_bf_barrier_bwd(c, 1e-6, y_exp, g_next, tmp, d);
+    wubu_bf_exp_x_bwd(c, x, vec, tmp, dx, tmp2, d);
+    for (size_t j = 0; j < d; j++) {
+        dv1[j] = 0.5 * dt * tmp2[j];
+        dvf[j] = 0.5 * dt * tmp2[j];
+    }
+    for (size_t j = 0; j < d; j++) tmp[j] = 0.0;
+    for (size_t j = 0; j < d; j++) tmp2[j] = 0.0;
+    wubu_bf_parallel_transport_bwd(c, pred, x, v2, dvf, tmp, dpred, tmp2, d);
+    for (size_t j = 0; j < d; j++) {
+        dx[j] += tmp[j];
+        dv2[j] += tmp2[j];
+    }
+    for (size_t j = 0; j < d; j++) {
+        atomicAdd(&d_grad[off_b + j], (float)dv2[j]);
+        atomicAdd(&d_grad[off_wt + j], (float)(dv2[j] * (t + dt)));
+        for (size_t k = 0; k < d; k++) {
+            atomicAdd(&d_grad[off_w + j * d + k], (float)(dv2[j] * pred[k]));
+            dpred[k] += dv2[j] * (double)w[j * d + k];
+        }
+    }
+    for (size_t j = 0; j < d; j++) vec[j] = dt * v1[j];
+    wubu_bf_exp_x(c, x, vec, y_exp, d);
+    for (size_t j = 0; j < d; j++) tmp[j] = 0.0;
+    wubu_bf_barrier_bwd(c, 1e-6, y_exp, dpred, tmp, d);
+    wubu_bf_exp_x_bwd(c, x, vec, tmp, tmp3, tmp2, d);
+    for (size_t j = 0; j < d; j++) {
+        dx[j] += tmp3[j];
+        dv1[j] += dt * tmp2[j];
+    }
+    for (size_t j = 0; j < d; j++) {
+        atomicAdd(&d_grad[off_b + j], (float)dv1[j]);
+        atomicAdd(&d_grad[off_wt + j], (float)(dv1[j] * t));
+        for (size_t k = 0; k < d; k++) {
+            atomicAdd(&d_grad[off_w + j * d + k], (float)(dv1[j] * x[k]));
+            dx[k] += dv1[j] * (double)w[j * d + k];
+        }
+    }
+    for (size_t j = 0; j < d; j++) dx_acc[j] += dx[j];
+}
+
 __global__ void wubu_t_ball_flow_fwd_kernel(
     const float *xf, const float *w, const float *b, const float *wt,
-    double *bf_mu, double *bf_vt, double *bf_vp, double *bf_xr,
+    double *bf_mu, double *bf_vt, double *bf_vp, double *bf_xr, double *bf_path,
     size_t rows, size_t D, double c, double noise, double weight,
-    uint64_t seed, double *d_loss)
+    uint64_t seed, int steps, double *d_loss)
 {
+    if (D > WUBU_BF_MAXD) return;
     size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
-    double x1[WUBU_BF_MAXD], x0[WUBU_BF_MAXD], mu[WUBU_BF_MAXD], vt[WUBU_BF_MAXD];
-    const double scale = 1.0 / sqrt((double)D);
-    double r2 = 0.0;
+    if (steps < 1) steps = 1;
+    double xr[WUBU_BF_MAXD], x1[WUBU_BF_MAXD], y0[WUBU_BF_MAXD], x0[WUBU_BF_MAXD];
+    double gvec[WUBU_BF_MAXD], vec[WUBU_BF_MAXD], ymu[WUBU_BF_MAXD];
+    double mu[WUBU_BF_MAXD], vt[WUBU_BF_MAXD], noise_v[WUBU_BF_MAXD];
+    double scale = 1.0 / sqrt((double)D);
     for (size_t j = 0; j < D; j++) {
-        double xv = (double)xf[r * D + j] * scale;
-        x1[j] = xv;
-        bf_xr[r * D + j] = xv;
-        r2 += xv * xv;
+        xr[j] = (double)xf[r * D + j] * scale;
+        bf_xr[r * D + j] = xr[j];
     }
-    double rr = sqrt(r2);
-    double L = sqrt((1.0 - 1e-6) / c);
-    if (rr > 1e-12) {
-        double h = L * tanh(rr / sqrt((double)D)) / rr;
-        for (size_t j = 0; j < D; j++) x1[j] *= h;
-    }
-
+    wubu_bf_smooth_project(c, xr, x1, D);
     uint64_t tok_seed = seed ^ ((uint64_t)r * 0x9E3779B97F4A7C15ULL);
-    for (size_t j = 0; j < D; j++) vt[j] = noise * wubu_bf_normal(tok_seed, j);
-    wubu_bf_exp_x(c, x1, vt, x0, D);
-
+    for (size_t j = 0; j < D; j++) noise_v[j] = noise * wubu_bf_normal(tok_seed, j);
+    wubu_bf_exp_x(c, x1, noise_v, y0, D);
+    wubu_bf_barrier(c, 1e-6, y0, x0, D);
     double t = 0.1 + 0.8 * wubu_bf_uniform(seed, (uint64_t)r + 1u);
-    wubu_bf_log_x(c, x0, x1, vt, D);
-    for (size_t j = 0; j < D; j++) vt[j] *= t;
-    wubu_bf_exp_x(c, x0, vt, mu, D);
+    wubu_bf_log_x(c, x0, x1, gvec, D);
+    for (size_t j = 0; j < D; j++) vec[j] = t * gvec[j];
+    wubu_bf_exp_x(c, x0, vec, ymu, D);
+    wubu_bf_barrier(c, 1e-6, ymu, mu, D);
     wubu_bf_log_x(c, mu, x1, vt, D);
-    double inv = 1.0 / (1.0 - t);
-    for (size_t j = 0; j < D; j++) vt[j] *= inv;
+    double inv1 = 1.0 / (1.0 - t);
+    for (size_t j = 0; j < D; j++) vt[j] *= inv1;
 
     double lsum = 0.0;
     for (size_t j = 0; j < D; j++) {
         double acc = (double)b[j] + (double)wt[j] * t;
-        for (size_t k = 0; k < D; k++) acc += (double)w[j * D + k] * mu[k];
+        const float *row = w + j * D;
+        for (size_t k = 0; k < D; k++) acc += (double)row[k] * mu[k];
         double diff = acc - vt[j];
         lsum += 0.5 * diff * diff;
         bf_mu[r * D + j] = mu[j];
         bf_vt[r * D + j] = vt[j];
         bf_vp[r * D + j] = acc;
+    }
+    double dt = (1.0 - t) / (double)steps;
+    double *path = bf_path + r * (size_t)(steps + 1) * D;
+    for (size_t j = 0; j < D; j++) path[j] = mu[j];
+    for (int s = 0; s < steps; s++) {
+        double tau = t + (double)s * dt;
+        wubu_bf_heun_step(w, b, wt, c, path + (size_t)s * D,
+                          path + (size_t)(s + 1) * D, tau, dt, D);
+    }
+    const double *x_end = path + (size_t)steps * D;
+    for (size_t j = 0; j < D; j++) {
+        double diff = x_end[j] - x1[j];
+        lsum += 0.5 * diff * diff;
     }
     double invn = 1.0 / ((double)rows * (double)D);
     atomicAdd(d_loss, weight * lsum * invn);
@@ -6010,55 +6368,109 @@ __global__ void wubu_t_ball_flow_fwd_kernel(
 
 __global__ void wubu_t_ball_flow_bwd_kernel(
     const float *w, const float *b, const float *wt,
-    const double *bf_mu, const double *bf_vt, const double *bf_vp, const double *bf_xr,
+    const double *bf_mu, const double *bf_vt, const double *bf_vp,
+    const double *bf_xr, const double *bf_path,
     float *d_grad, float *d_dxf,
-    size_t rows, size_t D, double c, double weight, uint64_t seed,
+    size_t rows, size_t D, double c, double noise, double weight,
+    uint64_t seed, int steps,
     size_t off_w, size_t off_b, size_t off_wt)
 {
+    if (D > WUBU_BF_MAXD) return;
     size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
-    double t = 0.1 + 0.8 * wubu_bf_uniform(seed, (uint64_t)r + 1u);
+    if (steps < 1) steps = 1;
+    double xr[WUBU_BF_MAXD], x1[WUBU_BF_MAXD], y0[WUBU_BF_MAXD], x0[WUBU_BF_MAXD];
+    double gvec[WUBU_BF_MAXD], vec[WUBU_BF_MAXD], ymu[WUBU_BF_MAXD];
+    double mu[WUBU_BF_MAXD], noise_v[WUBU_BF_MAXD];
+    double d_x1[WUBU_BF_MAXD], d_x0[WUBU_BF_MAXD], d_mu[WUBU_BF_MAXD];
+    double d_g[WUBU_BF_MAXD], d_vt[WUBU_BF_MAXD];
+    double d_tmp[WUBU_BF_MAXD], d_tmp2[WUBU_BF_MAXD], d_tmp3[WUBU_BF_MAXD];
+    double g_cur[WUBU_BF_MAXD], g_next[WUBU_BF_MAXD];
+    double h_v1[WUBU_BF_MAXD], h_pred[WUBU_BF_MAXD], h_v2[WUBU_BF_MAXD];
+    double h_vf[WUBU_BF_MAXD], y_tmp[WUBU_BF_MAXD];
+    double scale = 1.0 / sqrt((double)D);
     double invn = weight / ((double)rows * (double)D);
-    double dm[WUBU_BF_MAXD];
-    for (size_t j = 0; j < D; j++) dm[j] = 0.0;
+    for (size_t j = 0; j < D; j++) {
+        xr[j] = bf_xr[r * D + j];
+        d_x1[j] = 0.0; d_x0[j] = 0.0; d_mu[j] = 0.0; d_g[j] = 0.0; d_vt[j] = 0.0;
+        d_tmp[j] = 0.0; d_tmp2[j] = 0.0; d_tmp3[j] = 0.0;
+    }
+    wubu_bf_smooth_project(c, xr, x1, D);
+    uint64_t tok_seed = seed ^ ((uint64_t)r * 0x9E3779B97F4A7C15ULL);
+    for (size_t j = 0; j < D; j++) noise_v[j] = noise * wubu_bf_normal(tok_seed, j);
+    wubu_bf_exp_x(c, x1, noise_v, y0, D);
+    wubu_bf_barrier(c, 1e-6, y0, x0, D);
+    double t = 0.1 + 0.8 * wubu_bf_uniform(seed, (uint64_t)r + 1u);
+    wubu_bf_log_x(c, x0, x1, gvec, D);
+    for (size_t j = 0; j < D; j++) vec[j] = t * gvec[j];
+    wubu_bf_exp_x(c, x0, vec, ymu, D);
+    wubu_bf_barrier(c, 1e-6, ymu, mu, D);
+    double inv1 = 1.0 / (1.0 - t);
+
     for (size_t j = 0; j < D; j++) {
         double dv = (bf_vp[r * D + j] - bf_vt[r * D + j]) * invn;
         for (size_t k = 0; k < D; k++)
-            atomicAdd(&d_grad[off_w + j * D + k], (float)(dv * bf_mu[r * D + k]));
+            atomicAdd(&d_grad[off_w + j * D + k], (float)(dv * mu[k]));
         atomicAdd(&d_grad[off_b + j], (float)dv);
         atomicAdd(&d_grad[off_wt + j], (float)(dv * t));
-        if (d_dxf) {
-            for (size_t k = 0; k < D; k++)
-                dm[k] += dv * (double)w[j * D + k] * t;
-        }
+        for (size_t k = 0; k < D; k++) d_mu[k] += dv * (double)w[j * D + k];
+        d_vt[j] -= dv;
     }
+    const double *path = bf_path + r * (size_t)(steps + 1) * D;
+    const double *x_end = path + (size_t)steps * D;
+    for (size_t j = 0; j < D; j++) {
+        double dv = (x_end[j] - x1[j]) * invn;
+        g_cur[j] = dv;
+        d_x1[j] -= dv;
+    }
+    double dt = (1.0 - t) / (double)steps;
+    for (int s = steps - 1; s >= 0; s--) {
+        const double *x = path + (size_t)s * D;
+        double tau = t + (double)s * dt;
+        wubu_bf_linear_field(w, b, wt, x, tau, h_v1, D);
+        for (size_t j = 0; j < D; j++) vec[j] = dt * h_v1[j];
+        wubu_bf_exp_x(c, x, vec, y_tmp, D);
+        wubu_bf_barrier(c, 1e-6, y_tmp, h_pred, D);
+        wubu_bf_linear_field(w, b, wt, h_pred, tau + dt, h_v2, D);
+        wubu_bf_parallel_transport(c, h_pred, x, h_v2, h_vf, D);
+        for (size_t j = 0; j < D; j++) g_next[j] = 0.0;
+        wubu_bf_heun_step_bwd(c, x, h_v1, h_pred, h_v2, h_vf, tau, dt,
+                              g_cur, w, g_next, d_grad,
+                              off_w, off_b, off_wt, D);
+        for (size_t j = 0; j < D; j++) g_cur[j] = g_next[j];
+    }
+    for (size_t j = 0; j < D; j++) d_mu[j] += g_cur[j];
+
+    for (size_t j = 0; j < D; j++) d_tmp[j] = d_vt[j] * inv1;
+    wubu_bf_log_x_bwd(c, mu, x1, d_tmp, d_tmp2, d_tmp3, D);
+    for (size_t j = 0; j < D; j++) {
+        d_mu[j] += d_tmp2[j];
+        d_x1[j] += d_tmp3[j];
+    }
+    for (size_t j = 0; j < D; j++) d_tmp[j] = 0.0;
+    wubu_bf_barrier_bwd(c, 1e-6, ymu, d_mu, d_tmp, D);
+    for (size_t j = 0; j < D; j++) vec[j] = t * gvec[j];
+    wubu_bf_exp_x_bwd(c, x0, vec, d_tmp, d_tmp2, d_tmp3, D);
+    for (size_t j = 0; j < D; j++) {
+        d_x0[j] += d_tmp2[j];
+        d_g[j] += t * d_tmp3[j];
+    }
+    wubu_bf_log_x_bwd(c, x0, x1, d_g, d_tmp, d_tmp2, D);
+    for (size_t j = 0; j < D; j++) {
+        d_x0[j] += d_tmp[j];
+        d_x1[j] += d_tmp2[j];
+    }
+    for (size_t j = 0; j < D; j++) d_tmp[j] = 0.0;
+    wubu_bf_barrier_bwd(c, 1e-6, y0, d_x0, d_tmp, D);
+    wubu_bf_exp_x_bwd(c, x1, noise_v, d_tmp, d_tmp2, d_tmp3, D);
+    for (size_t j = 0; j < D; j++) d_x1[j] += d_tmp2[j];
+    for (size_t j = 0; j < D; j++) d_tmp[j] = 0.0;
+    wubu_bf_smooth_project_bwd(c, xr, d_x1, d_tmp, D);
     if (d_dxf) {
-        double r2 = 0.0;
-        for (size_t j = 0; j < D; j++) {
-            double v = bf_xr[r * D + j];
-            r2 += v * v;
-        }
-        double rr = sqrt(r2);
-        double sc = sqrt((double)D);
-        double L = sqrt((1.0 - 1e-6) / c);
-        double h = 1.0, hp = 0.0;
-        if (rr > 1e-12) {
-            double th = tanh(rr / sc);
-            double phi = L * th;
-            h = phi / rr;
-            double dphi = (L / sc) * (1.0 - th * th);
-            hp = (dphi * rr - phi) / (rr * rr);
-        }
-        double dot = 0.0;
-        for (size_t j = 0; j < D; j++) dot += bf_xr[r * D + j] * dm[j];
-        double coef = (rr > 1e-12) ? (hp * dot / rr) : 0.0;
-        const double scale = 1.0 / sc;
-        for (size_t j = 0; j < D; j++) {
-            double dx = h * dm[j] + coef * bf_xr[r * D + j];
-            d_dxf[r * D + j] += (float)(dx * scale);
-        }
+        for (size_t j = 0; j < D; j++)
+            d_dxf[r * D + j] += (float)(d_tmp[j] * scale);
     }
-    (void)b; (void)wt;
+    (void)bf_mu;
 }
 
 static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
@@ -6408,14 +6820,15 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         if (cuda_launch_checked() != 0) return -1;
     }
     if (tr->ball_flow_on) {
-        const uint64_t fseed = 0x9E3779B97F4A7C15ULL;
+        const uint64_t fseed = tr->adam_step * 0x9E3779B97F4A7C15ULL +
+                               0xBF58476D1CE4E5B9ULL;
         const double fc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
         wubu_t_ball_flow_fwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
             tr->d_xf, tr->d_params + tr->off_flow_w, tr->d_params + tr->off_flow_b,
             tr->d_params + tr->off_flow_wt,
-            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr,
+            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr, tr->d_bf_path,
             rows, D, fc, tr->ball_flow_noise, tr->ball_flow_weight,
-            fseed, tr->d_scalar);
+            fseed, tr->ball_flow_steps, tr->d_scalar);
         if (cuda_launch_checked() != 0) return -1;
     }
     if (tr->curv_router_on && tr->curv_bal != 0.0) {
@@ -6475,13 +6888,15 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
     }
 
     if (tr->ball_flow_on) {
-        const uint64_t fseed = 0x9E3779B97F4A7C15ULL;
+        const uint64_t fseed = tr->adam_step * 0x9E3779B97F4A7C15ULL +
+                               0xBF58476D1CE4E5B9ULL;
         const double fc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
         wubu_t_ball_flow_bwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
             tr->d_params + tr->off_flow_w, tr->d_params + tr->off_flow_b,
             tr->d_params + tr->off_flow_wt,
-            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr,
-            tr->d_grad, tr->d_dxf, rows, D, fc, tr->ball_flow_weight, fseed,
+            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr, tr->d_bf_path,
+            tr->d_grad, tr->d_dxf, rows, D, fc, tr->ball_flow_noise,
+            tr->ball_flow_weight, fseed, tr->ball_flow_steps,
             tr->off_flow_w, tr->off_flow_b, tr->off_flow_wt);
         if (cuda_launch_checked() != 0) return -1;
     }
@@ -7086,7 +7501,11 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->geo_tau_min = (m->cfg.geodesic_tau_min > 0.0f) ? (double)m->cfg.geodesic_tau_min : 1e-4;
     tr->geo_tau_max = (m->cfg.geodesic_tau_max > m->cfg.geodesic_tau_min)
                     ? (double)m->cfg.geodesic_tau_max : tr->geo_tau_min * 1e4;
-    tr->ball_flow_on = (m->cfg.ball_flow_weight > 0.0f && m->off_flow_w != SIZE_MAX) ? 1 : 0;
+    tr->ball_flow_on = (m->cfg.ball_flow_weight > 0.0f && m->off_flow_w != SIZE_MAX &&
+                        tr->D <= (size_t)WUBU_BF_MAXD) ? 1 : 0;
+    tr->ball_flow_steps = (int)m->cfg.ball_flow_steps;
+    if (tr->ball_flow_steps < 1) tr->ball_flow_steps = 1;
+    if (tr->ball_flow_steps > 32) tr->ball_flow_steps = 32;
     tr->off_flow_w = m->off_flow_w;
     tr->off_flow_b = m->off_flow_b;
     tr->off_flow_wt = m->off_flow_wt;
@@ -7466,7 +7885,10 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         allocs[n_alloc++] = tr->d_bf_vp;
         if (cudaMalloc((void **)&tr->d_bf_xr, SD * sizeof(double)) != cudaSuccess) goto fail;
         allocs[n_alloc++] = tr->d_bf_xr;
-        tr->device_bytes += bf_elems;
+        size_t path_elems = SD * (size_t)(tr->ball_flow_steps + 1);
+        if (cudaMalloc((void **)&tr->d_bf_path, path_elems * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_bf_path;
+        tr->device_bytes += bf_elems + path_elems * sizeof(double);
     }
     if (tr->curv_moe_on) {
         size_t moe_layer = (size_t)S * (2u * D + 1u + 2u * (size_t)tr->moe_E
