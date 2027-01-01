@@ -326,6 +326,7 @@ typedef struct WuBuModel {
     uint32_t       saved_num_workers;   /* W2500-1775: saved worker topology metadata */
     uint64_t       created_unix;        /* provenance timestamp preserved across reload/resave */
     bool           opt_cold_start;      /* W2500-1758: cold optimizer recovery after state-less load */
+    uint8_t        huginn_active;       /* effective Huginn state after wubu_init degradation (1 = running) */
     double         best_val_bpc;
     uint64_t       best_val_step;       /* W2500-2267: step stamp for best_val_bpc */
     double         last_train_loss;
@@ -981,6 +982,12 @@ int  wubu_state_install_shell_router(WuBuState *st, const WuBuBallLinsep *bl);
 int  wubu_shell_router_fit(const WuBuModel *m, const uint8_t *text,
                            size_t text_len, size_t n_tokens,
                            WuBuBallLinsep *out_bl);
+/* Runtime shell-router accounting on the live per-token path: hits = a fitted
+ * table was applied to logits; skips = cfg.shell_router != 0 but no table was
+ * installed in the state (the streaming path itself cannot fit one). */
+uint64_t wubu_model_shell_router_hits(void);
+uint64_t wubu_model_shell_router_skips(void);
+void     wubu_model_shell_router_reset_counters(void);
 /* Serialize / deserialize recurrent WuBuState for long-context resume (W2500-1283). */
 int  wubu_state_save(const WuBuState *st, const char *path);
 int  wubu_state_load(WuBuState *st, const char *path);

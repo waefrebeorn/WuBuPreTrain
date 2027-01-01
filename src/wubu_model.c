@@ -2286,6 +2286,18 @@ static uint64_t g_wubu_io_clip_events = 0u;
 uint64_t wubu_model_io_clip_event_count(void) { return g_wubu_io_clip_events; }
 void wubu_model_io_clip_event_reset(void) { g_wubu_io_clip_events = 0u; }
 
+/* Live shell-router runtime accounting (see wubu_shell_router_apply). */
+static uint64_t g_wubu_shell_router_hits = 0u;
+static uint64_t g_wubu_shell_router_skips = 0u;
+
+uint64_t wubu_model_shell_router_hits(void) { return g_wubu_shell_router_hits; }
+uint64_t wubu_model_shell_router_skips(void) { return g_wubu_shell_router_skips; }
+void wubu_model_shell_router_reset_counters(void)
+{
+    g_wubu_shell_router_hits = 0u;
+    g_wubu_shell_router_skips = 0u;
+}
+
 static uint64_t wubu_io_rows_over_rms(const float *w, size_t rows, size_t cols,
                                       double max_rms)
 {
@@ -3740,7 +3752,12 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->cfg.huginn != 0u) {
         if (m->cfg.n_layers < 3u || m->cfg.n_loops < 2u) {
             /* All-designs-on default: a small model that cannot host the
-             * prelude/core/coda loop degrades gracefully instead of failing. */
+             * prelude/core/coda loop degrades explicitly (reported via
+             * m->huginn_active) instead of silently pretending to run Huginn. */
+            fprintf(stderr,
+                    "WARN: huginn requested (n_layers=%u n_loops=%u) but requires "
+                    "n_layers>=3 and n_loops>=2; running with huginn OFF\n",
+                    m->cfg.n_layers, m->cfg.n_loops);
             m->cfg.huginn = 0u;
         }
         if (m->cfg.huginn != 0u) {
@@ -3751,6 +3768,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         }
         }
     }
+    m->huginn_active = (m->cfg.huginn != 0u) ? 1u : 0u;
     compute_layout(m);
     m->best_val_bpc = 1e9;
     m->last_train_loss = 0.0;
@@ -3833,8 +3851,6 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->lo_delta_be != SIZE_MAX) {
             for (size_t h = 0; h < (size_t)cfg->n_heads; h++) lp[m->lo_delta_be + h] = -1.5f;
         }
-        if (m->lo_nest_rot != SIZE_MAX)
-            wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
         double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
                       ? wubu_shell_curvature_init(&m->cfg, l)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
@@ -14509,7 +14525,13 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
 static void wubu_shell_router_apply(const WuBuModel *m, const WuBuState *st,
                                     const float *hidden, float *logits)
 {
-    if (!m || !st || !st->shell_router || m->cfg.shell_router == 0u) return;
+    if (!m || !st || m->cfg.shell_router == 0u) return;
+    if (!st->shell_router) {
+        /* Flag on but no fitted table installed in this state: count the
+         * skip so the all-on claim is measurable at runtime. */
+        g_wubu_shell_router_skips++;
+        return;
+    }
     const size_t D = m->cfg.d_model;
     const size_t V = m->cfg.vocab_size;
     if (D == 0u || V == 0u) return;
@@ -14521,6 +14543,7 @@ static void wubu_shell_router_apply(const WuBuModel *m, const WuBuState *st,
     int cls = wubu_ball_linsep_route(st->shell_router, c0, xd, NULL, NULL);
     free(xd);
     if (cls < 0) return;
+    g_wubu_shell_router_hits++;
     const float bias = m->cfg.shell_router_bias;
     for (size_t v = 0u; v < V; ++v) {
         if ((int)wubu_ball_linsep_byte_class((uint8_t)(v & 0xFFu)) == cls) {
