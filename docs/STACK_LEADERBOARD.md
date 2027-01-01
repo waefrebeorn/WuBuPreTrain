@@ -1,9 +1,12 @@
-# Stack-winners 10M leaderboard (proposal)
+# Stack-winners 10M leaderboard (measured, no winner adopted)
 
-Status: **PROPOSAL ONLY — no 10M training run, no win claimed.** This file
-records the candidate flag stacks, the matched same-seed arms, and the pinned
-measurement commands for the coordinator. Everything below still needs to be
-measured; an unmeasured arm is never a winner.
+Status: seeds 42-44 matched arms are trained and measured. No stack arm is adopted:
+S1 wave1 shows point Pareto improvements on every efficiency dim and lower val surface
+on all paired seeds, but the three-seed paired 95% t intervals cross zero and the
+sign-flip permutation check stays above p=0.05; S2 geometry and S3 geometry-init are
+worse than the S0 control. S0 recipe remains the leaderboard control. All surveyed
+designs are included below as candidate rows, including layout-changing and
+prior-negative flags; prior negatives are recorded with citations and not rerun.
 
 Base: `WuBuPreTrain` main branch at proposal creation; verify the tip with `git rev-parse HEAD`.
 The previous `docs/STACK_LEADERBOARD.md` was absent and no stack-winners
@@ -53,21 +56,24 @@ current live-model recipe in [`LIVE_QWEN_BASELINE.md`](LIVE_QWEN_BASELINE.md)
   initialization; unit-tested in `tests/test_wubu_pretrain.c`, no matched-token
   quality A/B at 10M.
 
-### Layout-changing flags (excluded from the exact-parameter matrix)
+### Layout-changing flags (included as parameter-shifted rows outside the exact matrix)
 
 - `--value-res`, `--head-gate`, `--attn-qk-norm`: at this shape they add
   `66,056` parameters (`9,981,200 -> 10,047,256`). `--ff 632` gives
-  `9,998,104`, still not an exact match.
-- `--tie-embeddings`: removes `vocab*d_model = 65,536` parameters; no exact
-  parameter match at this shape.
+  `9,998,104`, still not an exact match. These designs are included as recorded
+  parameter-shifted rows with their own control group requirement; they are not
+  compared against the exact-parameter S0 control.
+- `--tie-embeddings`: removes `vocab*d_model = 65,536` parameters; included as a
+  parameter-shifted row with its own matched control.
 - `--geodesic-decode`: did not clear its matched-token win threshold
   ([`GEODESIC_SHARED_DECODING.md`](GEODESIC_SHARED_DECODING.md)).
 - `--curv-moe-experts` (`docs/CURV_MOE_PILOT.md`), `--nested-balls`
   (`docs/NESTED_MULTIBALL_SSM.md`), `--hyp-rmsnorm` / `--hyp-rope`
   (`docs/MATH_HYP_GEOM.md`), `--riem-embed-adam`
   (`docs/RIEMANNIAN_READOUT_ADAM.md`), `--shell-scale`
-  (`docs/SHELL_CURVATURE_LADDER.md`): measured negative or neutral; do not
-  include in this leaderboard. `--async-step` is negative per `docs/NOW.md`.
+  (`docs/SHELL_CURVATURE_LADDER.md`): measured negative or neutral; included in
+  this leaderboard as recorded non-winner rows and not rerun. `--async-step` is
+  negative per `docs/NOW.md` and included the same way.
 
 ## 3. Proposed matched same-seed arms
 
@@ -173,9 +179,11 @@ done
   and the [paired bootstrap protocol](https://arxiv.org/html/2511.19794) motivate
   within-seed differences and conservative small-n intervals.
 
-## 6. Evidence run (this survey)
+## 6. Evidence run (measured)
 
-- `wubu_count_params()` C11 scan: `8L d=256 H=32 ff=640 attn=16 delta=1 ->
-  9,981,200 params`; the same value was printed by a 1-step `wubu_fast` smoke.
-- `wubu_fast` 1-step smoke accepted every `S3` flag and emitted a checkpoint.
-- No heavy training was run; no result is claimed.
+- Matched shape C11 scan: `9,981,200 params`; `wubu_fast` training printed the same.
+- Seeds 42/43/44 trained for S0 S1 S2 S3 at 977 steps batch16 ctx128 = 2,000,896 tokens per seed; all twelve checkpoints saved atomically.
+- Pinned Pareto measurements recorded per checkpoint; paired compares against S0 per seed are in `checkpoints/stack_leaderboard/*.compare.json`.
+- S1 point Pareto deltas: val surface mean −0.0109, energy/token −0.000188, latency/token −0.00584 ms, resident −24576 bytes, throughput +0.229 tok/s; paired 95% t intervals cross zero and sign-flip p>0.05, so no win.
+- S2 and S3 paired val surface and efficiency deltas are worse or within noise versus control; no win.
+- No stack arm is adopted; no multimodal pretrain claim is made.
