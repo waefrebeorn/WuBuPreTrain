@@ -98,44 +98,40 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
         return;
     }
     if (F1 > F0) {
-        /* curv-MoE splits the FFN into E equal expert slices (hidden = F/E).
-         * Growing F moves every expert's slice boundary, so copy each expert's
-         * rows into the same relative slice and leave the new rows zero. */
-        const size_t E = (size_t)dm->cfg.curv_moe_experts;
-        if (E >= 2u && E == (size_t)sm->cfg.curv_moe_experts &&
-            (F0 % E) == 0u && (F1 % E) == 0u) {
-            const size_t h0 = (size_t)F0 / E;
-            const size_t h1 = (size_t)F1 / E;
-            for (size_t e = 0; e < E; e++) {
-                memcpy(dg + e * h1 * D, sg + e * h0 * D, h0 * D * sizeof(float));
-                memcpy(du + e * h1 * D, su + e * h0 * D, h0 * D * sizeof(float));
-                if (h1 > h0) {
-                    memset(dg + (e * h1 + h0) * D, 0, (h1 - h0) * D * sizeof(float));
-                    memset(du + (e * h1 + h0) * D, 0, (h1 - h0) * D * sizeof(float));
-                }
+        /* Curvature-MoE experts each own a contiguous slice of the FFN width
+         * (F/E rows of gate/up, a D x F/E block of down). Grow each expert's
+         * slice in place so the expert boundaries stay put; a dense FFN is the
+         * E == 1 special case. */
+        uint32_t E = 1u;
+        if (sm->cfg.curv_moe_experts > 1u && dm->cfg.curv_moe_experts > 1u) {
+            E = sm->cfg.curv_moe_experts;
+            if ((F0 % E) != 0u || (F1 % E) != 0u) E = 1u;
+        }
+        const size_t h0 = (size_t)(F0 / E);
+        const size_t h1 = (size_t)(F1 / E);
+        uint32_t fill_i = 0;
+        for (uint32_t e = 0; e < E; e++) {
+            const size_t sg_off = (size_t)e * h0 * D;
+            const size_t dg_off = (size_t)e * h1 * D;
+            memcpy(dg + dg_off, sg + sg_off, h0 * D * sizeof(float));
+            memcpy(du + dg_off, su + sg_off, h0 * D * sizeof(float));
+            for (size_t k = h0; k < h1; k++) {
+                const float *fg = (plan && plan->fill_gate)
+                                ? plan->fill_gate + (size_t)fill_i * D : NULL;
+                const float *fu = (plan && plan->fill_up)
+                                ? plan->fill_up + (size_t)fill_i * D : NULL;
+                if (fg) memcpy(dg + dg_off + k * D, fg, D * sizeof(float));
+                else memset(dg + dg_off + k * D, 0, D * sizeof(float));
+                if (fu) memcpy(du + dg_off + k * D, fu, D * sizeof(float));
+                else memset(du + dg_off + k * D, 0, D * sizeof(float));
+                fill_i++;
             }
+            const size_t sd_off = (size_t)e * D * h0;
+            const size_t dd_off = (size_t)e * D * h1;
             for (size_t d = 0; d < D; d++) {
-                for (size_t e = 0; e < E; e++) {
-                    memcpy(dd + d * F1 + e * h1, sd + d * F0 + e * h0, h0 * sizeof(float));
-                    if (h1 > h0)
-                        memset(dd + d * F1 + e * h1 + h0, 0, (h1 - h0) * sizeof(float));
-                }
+                memcpy(dd + dd_off + d * h1, sd + sd_off + d * h0, h0 * sizeof(float));
+                memset(dd + dd_off + d * h1 + h0, 0, (h1 - h0) * sizeof(float));
             }
-            return;
-        }
-        memcpy(dg, sg, (size_t)F0 * D * sizeof(float));
-        memcpy(du, su, (size_t)F0 * D * sizeof(float));
-        for (uint32_t j = F0; j < F1; j++) {
-            const float *fg = (plan && plan->fill_gate) ? plan->fill_gate + (size_t)(j - F0) * D : NULL;
-            const float *fu = (plan && plan->fill_up) ? plan->fill_up + (size_t)(j - F0) * D : NULL;
-            if (fg) memcpy(dg + (size_t)j * D, fg, D * sizeof(float));
-            else memset(dg + (size_t)j * D, 0, D * sizeof(float));
-            if (fu) memcpy(du + (size_t)j * D, fu, D * sizeof(float));
-            else memset(du + (size_t)j * D, 0, D * sizeof(float));
-        }
-        for (size_t d = 0; d < D; d++) {
-            memcpy(dd + d * F1, sd + d * F0, (size_t)F0 * sizeof(float));
-            memset(dd + d * F1 + F0, 0, (size_t)(F1 - F0) * sizeof(float));
         }
         return;
     }
