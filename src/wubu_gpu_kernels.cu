@@ -3103,14 +3103,14 @@ __global__ void wubu_t_multihop_bwd_kernel(const float *x, const float *dout,
     }
     double n2 = wubu_t_block_sum(n2_local, sred);
     double r = sqrt(n2);
-    double sc = (limit > 0.0 && r > limit) ? (0.999 * limit) / r : 1.0;
+    double sc = wubu_kmath_ball_contract_scale(r, limit);
     double udot = 0.0;
     for (size_t d = threadIdx.x; d < D; d += blockDim.x)
         udot += (r > 0.0 ? yp[d] / r : 0.0) * (double)dout[row * D + d];
     udot = wubu_t_block_sum(udot, sred);
     for (size_t d = threadIdx.x; d < D; d += blockDim.x) {
-        double u = (r > 0.0) ? yp[d] / r : 0.0;
-        dy[d] = sc * ((double)dout[row * D + d] - u * udot);
+        dy[d] = wubu_kmath_ball_contract_bwd((double)dout[row * D + d],
+                                             yp[d], r, udot, sc);
     }
     for (size_t k = threadIdx.x; k < n; k += blockDim.x) dot[k] = 0.0;
     __syncthreads();

@@ -901,6 +901,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
 
 - 2026-12-31: all WuBu geometric designs are ON by default in the live model config (product head split, RiemAdam readout, geodesic decode, hyp RMSNorm/RoPE, transport, curv router + curv-MoE, shell ladder, Lorentz readout, nested-ball SSM, LLB, shell router, multi-hop graph attention); see [docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md).
+- 2026-12-31: fixed multi-hop on-ball contraction backward (CPU + CUDA) and hop `w_o` weight gradient; added finite-difference and host parity gates ([docs/MULTIHOP_ATTENTION.md](docs/MULTIHOP_ATTENTION.md)).
 
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l212-speech-duplex-slerm-fix.
 - 2026-12-31: Gate M Omni bundle fixtures are now generated in-run (self-contained), fixing E_OMNI on isolated audit runs.
