@@ -202,31 +202,111 @@ class GapLedgerTest(unittest.TestCase):
             self.assertEqual(gaps["weakness.niah_live_significance"]["current"], 0.2617)
             self.assertEqual(gaps["weakness.niah_live_significance"]["status"], "fail")
 
+    def _card_round(self, path):
+        match = re.search(r"math_cards_gaps_(\d+)\.json$", path.name)
+        return int(match.group(1)) if match else -1
+
+    def test_gap_card_files_sort_by_numeric_round_descending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            for rnd in (1, 2, 10):
+                (root / "research" / ("math_cards_gaps_%d.json" % rnd)).write_text(
+                    json.dumps([{"id": "card-%d" % rnd, "gap": "gap-%d" % rnd}]),
+                    encoding="utf-8")
+            names = [name for name, _ in self.mod.load_gap_cards(root)]
+            self.assertEqual(
+                names,
+                ["math_cards_gaps_10.json", "math_cards_gaps_2.json",
+                 "math_cards_gaps_1.json"])
+
+    def test_round_history_accounts_for_measured_failed_atlas_target(self):
+        rounds = json.loads(
+            (ROOT / "research" / "gap_ledger_rounds.json").read_text(encoding="utf-8"))
+        payload, _ = self.mod.build(
+            ROOT, ROOT / "obj" / "gate" / "usable_scorecard.json",
+            ROOT / "obj" / "gate" / "domain_bpc.json", {})
+        status = {gap["id"]: gap["status"] for gap in payload["gaps"]}
+        self.assertEqual(status.get("domain_bpc.measured_domains"), "fail")
+        round_two = next(r for r in rounds if r.get("round") == 2)
+        summary = round_two["summary"]
+        self.assertNotIn("10/10 unmeasured", summary)
+        self.assertIn("matched-token A/B", summary)
+        self.assertIn("domain_bpc.measured_domains", summary)
+
     def test_gap_cards_cover_gaps_and_state_training_or_data(self):
-        card_paths = sorted((ROOT / "research").glob("math_cards_gaps_*.json"))
+        card_paths = list((ROOT / "research").glob("math_cards_gaps_*.json"))
         self.assertGreaterEqual(len(card_paths), 2)
         payload, _ = self.mod.build(
             ROOT, ROOT / "obj" / "gate" / "usable_scorecard.json",
             ROOT / "obj" / "gate" / "domain_bpc.json", {})
-        ledger_ids = {gap["id"] for gap in payload["gaps"]}
+        ledger = {gap["id"]: gap for gap in payload["gaps"]}
         covered = self.mod.covered_gap_ids(ROOT)
-        self.assertTrue(set(covered) <= ledger_ids)
+        self.assertTrue(set(covered) <= set(ledger))
+        rounds = {}
         for path in card_paths:
-            cards = json.loads(path.read_text(encoding="utf-8"))
-            self.assertGreaterEqual(len(cards), 5, path.name)
-            self.assertLessEqual(len(cards), 10, path.name)
-            ids = set()
+            rounds[self._card_round(path)] = json.loads(path.read_text(encoding="utf-8"))
+        ids = set()
+        gaps_seen = set()
+        for rnd in sorted(rounds):
+            cards = rounds[rnd]
+            self.assertGreaterEqual(len(cards), 5, "round %d" % rnd)
+            self.assertLessEqual(len(cards), 10, "round %d" % rnd)
             for card in cards:
                 for key in ("id", "goal", "gap", "title", "task", "win_threshold", "sources"):
                     self.assertIn(key, card, "card missing %s: %s" % (key, card.get("id")))
                 self.assertTrue(card["sources"])
+                for source in card["sources"]:
+                    self.assertIsInstance(source, dict, "source must be a dict: %s" % card["id"])
+                    self.assertRegex(source.get("url", ""), r"^https?://",
+                                     "source url must be http(s): %s" % card["id"])
+                    self.assertTrue(str(source.get("title", "")).strip(),
+                                    "source title missing: %s" % card["id"])
+                    self.assertTrue(str(source.get("hop", "")).strip(),
+                                    "source hop missing: %s" % card["id"])
                 text = (card["win_threshold"] or "") + (card["task"] or "")
                 self.assertIn("3 seeds", text)
                 self.assertIn("BPC", text)
-                self.assertNotIn(card["id"], ids)
+                self.assertNotIn(card["id"], ids,
+                                 "duplicate card id across rounds: %s" % card["id"])
                 ids.add(card["id"])
-                self.assertIn(card["gap"], ledger_ids,
+                self.assertIn(card["gap"], ledger,
                               "card gap %s is not a real ledger gap" % card["gap"])
+                self.assertEqual(
+                    card["goal"], ledger[card["gap"]]["goal"],
+                    "card %s goal %s does not match ledger goal %s for gap %s" % (
+                        card["id"], card["goal"], ledger[card["gap"]]["goal"],
+                        card["gap"]))
+                self.assertNotIn(
+                    card["gap"], gaps_seen,
+                    "round %d re-covers already-covered gap %s" % (rnd, card["gap"]))
+            gaps_seen.update(card["gap"] for card in cards)
+
+        newest = max(rounds)
+        newest_file = next(p for p in card_paths if self._card_round(p) == newest)
+        prior_covered = set()
+        for path in (ROOT / "research").glob("math_cards*.json"):
+            if path == newest_file:
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, list):
+                continue
+            for card in data:
+                if isinstance(card, dict):
+                    gid = card.get("gap") or card.get("gap_id")
+                    if gid:
+                        prior_covered.add(gid)
+        expected_top = [gap["id"] for gap in self.mod.top_uncovered_gaps(
+            payload["gaps"], prior_covered, limit=5)]
+        self.assertEqual(len(expected_top), 5)
+        newest_gaps = {card["gap"] for card in rounds[newest]}
+        missing = set(expected_top) - newest_gaps
+        self.assertFalse(
+            missing,
+            "newest round %d does not cover the advertised top 5 uncovered gaps: %s" % (
+                newest, sorted(missing)))
 
     def test_committed_ledger_artifacts_are_fresh(self):
         state_path = ROOT / "research" / "gap_ledger_state.json"
