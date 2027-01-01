@@ -15718,6 +15718,11 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_bigram_emb != SIZE_MAX) {
         ADD_TENSOR("bigram_emb", m->off_bigram_emb, 1024u * D);
     }
+    if (m->off_flow_w != SIZE_MAX) {
+        ADD_TENSOR("flow_w",  m->off_flow_w,  D * D);
+        ADD_TENSOR("flow_b",  m->off_flow_b,  D);
+        ADD_TENSOR("flow_wt", m->off_flow_wt, D);
+    }
     if (m->off_ngram_emb != SIZE_MAX) {
         ADD_TENSOR("ngram_emb", m->off_ngram_emb, 3u * (size_t)m->cfg.ngram_buckets * D);
     }
@@ -17207,8 +17212,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     memcpy(m->mother_seed_license, stored_mseed_license, sizeof(m->mother_seed_license));
     m->mother_seed_tensors_absorbed = stored_mseed_tensors;
     m->mother_seed_spectral_energy  = stored_mseed_energy;
-    /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present */
-    if (has_opt_state && has_opt_hashes && override_cfg == NULL && m->opt_m && m->opt_v) {
+    /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present.
+     * This runs for warm-start/migration loads too: a config override may
+     * change the layout (resetting the optimizer when the element count
+     * differs) but a right-sized optimizer with a stale digest must still fail
+     * unless missing weight blocks were genuinely newly initialized. */
+    if (has_opt_state && has_opt_hashes && m->opt_m && m->opt_v) {
         if (stored_opt_nelems != (uint64_t)m->n_params) {
             fprintf(stderr, "[wubu_load] %s: optimizer element count %llu != model %zu; resetting optimizer state\n",
                     path_label, (unsigned long long)stored_opt_nelems, m->n_params);

@@ -8599,24 +8599,23 @@ int main(int argc, char **argv)
 
         WuBuModel m;
         if (resume_path) {
-            if (load_model_with_attn(&m, resume_path, &ao) != 0) {
+            if (wubu_load_with_all_designs(&m, resume_path) != 0) {
                 fprintf(stderr, "ERROR: failed to resume from %s\n", resume_path);
                 free(val_buf);
                 return 1;
             }
-            {
-                WuBuConfig all_on = m.cfg;
-                if (wubu_config_enable_all_designs(&all_on)) {
-                    wubu_free(&m);
-                    if (wubu_load_with_config(&m, resume_path, &all_on) != 0) {
-                        fprintf(stderr, "ERROR: failed to migrate resumed checkpoint %s to all designs on\n",
-                                resume_path);
-                        free(val_buf);
-                        return 1;
-                    }
-                    fprintf(stderr, "[WuBu] migrated resumed checkpoint %s to all WuBu designs on\n",
-                            resume_path);
+            if (any_attn_override(&ao)) {
+                WuBuConfig oc = m.cfg;
+                apply_attn_overrides(&oc, &ao);
+                wubu_free(&m);
+                size_t loaded = 0u, total = 0u;
+                if (wubu_load_warm(&m, resume_path, &oc, &loaded, &total) != 0) {
+                    fprintf(stderr, "ERROR: failed to warm-start resume from %s\n", resume_path);
+                    free(val_buf);
+                    return 1;
                 }
+                printf("[WuBu] Warm-started %s: %zu/%zu tensors loaded (new atomic ball cleanly init)\n",
+                       resume_path, loaded, total);
             }
             if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
