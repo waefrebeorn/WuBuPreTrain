@@ -973,6 +973,6 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l270-math-multihop-ball-message-passing-fix, swarm-l255-hermes-8258803420, swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l268-recover-held-kaggle-colab-cluster, swarm-l264-math-block-onball-invariant-probe-fix, swarm-l267-math-conformal-lr-boundary-clip-fix, carry/503bca4ffa, swarm-l275-gap-round-2, swarm-l269-math-ball-euclidparam-projection-fix, swarm-l271-math-ball-flow-matching-aux-fix, swarm-l232-audit-F1-1798704269, swarm-l274-port-bca0939b, swarm-l276-hermes-8258803420-fix, carry/4d7e22c653.
 
-- 2027-01-01: GPU link gate: libwubu_gpu.a host helpers are auto-derived from the kernel device object and link-checked in build_wubu_gpu.sh and trunk.py (scripts/wubu_gpu_link_check.sh).
+- 2027-01-01: GPU link gate hardened: fail-closed on zero host symbols, T-definition TU resolution with archive flags, standalone self-test, in-repo trunk gate `scripts/wubu_gpu_trunk_gate.sh`, regression gate EH (`tests/test_gpu_link_gate.sh`).
 
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
