@@ -258,3 +258,5 @@
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
 
 - 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
+
+- 2026-12-31: folded into main: swarm-l260-math-entailment-cone-aux-loss, swarm-l241-port-46230d0c, swarm-l271-math-ball-flow-matching-aux-fix.

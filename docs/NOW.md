@@ -123,25 +123,24 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate F1 (editing tests/test_live_rl.c)
+- Fix failing gate F1
 - Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing src/wubu_model.c)
-- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_model.h, include/wubu_space.h)
+- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_FLOW_MATCHING.md)
 - Fix failing gate G (editing src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c, src/wubu_space.c)
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
-- Follow up Hermes: stack-winners (editing src/wubu_model.c, src/wubu_space.c)
-- Fix review findings: Encode WuBuMath block invariants as a live real-transformer-block probe (editing include/wubu_block_probe.h, include/wubu_model.h, src/wubu_block_probe.c, src/wubu_model.c, tests/test_block_probe.c)
+- Follow up Hermes: stack-winners (editing src/wubu_model.c, src/wubu_space.c, tests/test_wubu_space.c)
+- Fix review findings: Encode WuBuMath block invariants as a live real-transformer-block probe (editing README.md, docs/BLOCK_PROBE_GATE.md, docs/MATH_GAP_MAP.md, include/wubu_block_probe.h, include/wubu_model.h)
 - Fix failing gate AJ (editing src/wubu_wizard_distill.c)
 - Deploy checkpoint fix to live training and restore the latest saved model
 - Fix review findings: Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing README.md, docs/CONFORMAL_LR_BOUNDARY_CLIP.md, include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_backend.c)
-- Fix review findings: Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss
 - Restore held Kaggle and Colab GPU training
-- Fix review findings: Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping
-- Fix review findings: Add a configurable multi-hop geodesic message-passing block over the context window (editing tests/test_ball_attn.c, tests/test_ball_multihop.c)
-- Fix review findings: Fix reloading grown WuBu checkpoints and enable all designs on resume
-- Fix review findings: Turn on every WuBu design + retrain from scratch
+- Fix review findings: Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing tests/test_euclidparam_model.c, tests/test_wubu_euclidparam.c)
+- Fix review findings: Add a configurable multi-hop geodesic message-passing block over the context window (editing src/wubu_ball_attn.c, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_multihop.c, tests/test_ball_attn.c)
+- Fix review findings: Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss (editing include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_space.c, tests/test_ball_flow_matching.c)
+- Fix review findings: Turn on every WuBu design + retrain from scratch (editing Makefile, include/wubu_model.h, src/wubu_model.c)
+- Fix failing gate P (editing include/wubu_model.h, scripts/wubu_qwen_eval.py, src/wubu_model.c)
 
 ## Recent results
-- swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
 - swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
 - swarm_l234_math_manifold_fd_metric_selfcheck_fix: GOAL G5 | OUTCOME win | METRIC geo_audit_defects 4 -> 0 (worker-reported)
 - swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
@@ -151,3 +150,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
 - swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
 - swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
+- swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
