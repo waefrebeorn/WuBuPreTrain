@@ -927,3 +927,4 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: grown checkpoints round-trip with optimizer state and resume migrates every design on (Gate FK, docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 - 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.
+- 2026-12-31: checkpoint saves persist geodesic decode settings, and legacy `geo_tau` checkpoints infer the layout, restoring full live/archive loads.
