@@ -2204,6 +2204,180 @@ __global__ void wubu_t_ce_kernel(float *logits, const float *lm_b, float *d_lm_b
     }
 }
 
+/* --- GAP-D030: Poincare entailment-cone auxiliary loss over spans ------- */
+#define WUBU_ENTAIL_SC_MARGIN   0
+#define WUBU_ENTAIL_SC_SP       1
+#define WUBU_ENTAIL_SC_SQ       2
+#define WUBU_ENTAIL_SC_RP       3
+#define WUBU_ENTAIL_SC_NV       4
+#define WUBU_ENTAIL_SC_A        5
+#define WUBU_ENTAIL_SC_B        6
+#define WUBU_ENTAIL_SC_B2       7
+#define WUBU_ENTAIL_SC_DLDCOS   8
+#define WUBU_ENTAIL_SC_DLDA     9
+#define WUBU_ENTAIL_SC_KP       10
+#define WUBU_ENTAIL_SC_KQ       11
+#define WUBU_ENTAIL_SC_AUTO     12
+#define WUBU_ENTAIL_SC_COUNT    13
+
+__global__ void wubu_t_entail_cone_kernel(
+    const float *__restrict__ xf,
+    float *__restrict__ dxf_out,
+    const int *__restrict__ pairs,
+    const int *__restrict__ npairs,
+    double *__restrict__ d_scalar,
+    int D, int T, double weight, double aperture, double curv, double rmax)
+{
+    extern __shared__ double dsmem_ec[];
+    double *hm_p = dsmem_ec;
+    double *hm_q = dsmem_ec + D;
+    double *sc = dsmem_ec + 2 * D;
+    const int b = (int)blockIdx.x;
+    const int np = npairs[b];
+    if (np <= 0) return;
+    const int tid = (int)threadIdx.x;
+    const int nth = (int)blockDim.x;
+    for (int pi = 0; pi < np; pi++) {
+        const int *pr = pairs + (b * (int)WUBU_ENTAIL_MAX_PAIRS + pi) * 4;
+        const int ps = pr[0], pe = pr[1], cs = pr[2], ce = pr[3];
+        if (pe <= ps || ce <= cs) continue;
+        for (int j = tid; j < D; j += nth) {
+            double sp = 0.0, sq = 0.0;
+            for (int t = ps; t < pe; t++)
+                sp += (double)xf[(size_t)(b * T + t) * D + j];
+            for (int t = cs; t < ce; t++)
+                sq += (double)xf[(size_t)(b * T + t) * D + j];
+            hm_p[j] = sp / (double)(pe - ps);
+            hm_q[j] = sq / (double)(ce - cs);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            double hp2 = 0.0, hq2 = 0.0;
+            for (int j = 0; j < D; j++) {
+                hp2 += hm_p[j] * hm_p[j];
+                hq2 += hm_q[j] * hm_q[j];
+            }
+            double hn_p = sqrt(hp2 + 1e-8);
+            double hn_q = sqrt(hq2 + 1e-8);
+            double r_p = rmax * hn_p / (1.0 + hn_p);
+            double r_q = rmax * hn_q / (1.0 + hn_q);
+            double s_p = r_p / hn_p;
+            double s_q = r_q / hn_q;
+            double pp = 0.0, qq = 0.0, pq = 0.0;
+            for (int j = 0; j < D; j++) {
+                double pj = s_p * hm_p[j], qj = s_q * hm_q[j];
+                pp += pj * pj;
+                qq += qj * qj;
+                pq += pj * qj;
+            }
+            double rp = sqrt(pp + 1e-12);
+            double vv = qq - 2.0 * pq + pp;
+            double nv = sqrt(vv + 1e-12);
+            double A = pp - pq;
+            double B = nv * rp;
+            double B2 = B * B + 1e-12;
+            double cos_t = A / (B + 1e-12);
+            if (cos_t < -1.0 + 1e-7) cos_t = -1.0 + 1e-7;
+            if (cos_t > 1.0 - 1e-7) cos_t = 1.0 - 1e-7;
+            double theta = acos(cos_t);
+            int auto_ap = !(aperture > 0.0 && aperture <= 1.5707963267948966);
+            double alpha = aperture, s_ap = 0.0, M = 0.0;
+            if (auto_ap) {
+                M = sqrt(1.0 / curv + pp) + rp;
+                s_ap = 2.0 * rp / (M + 1e-12);
+                if (s_ap < 1e-7) s_ap = 1e-7;
+                if (s_ap > 1.0 - 1e-7) s_ap = 1.0 - 1e-7;
+                alpha = 0.5 * asin(s_ap);
+            }
+            double margin = theta - alpha;
+            double dLdcos = 0.0, dLda = 0.0, kp = 0.0, kq = 0.0;
+            if (margin > 0.0) {
+                double sin_t2 = 1.0 - cos_t * cos_t;
+                if (sin_t2 < 1e-12) sin_t2 = 1e-12;
+                dLdcos = -2.0 * margin / sqrt(sin_t2);
+                if (auto_ap && rp > 1e-12) {
+                    double root = sqrt(1.0 / curv + pp);
+                    double dM_drp = rp / (root + 1e-12) + 1.0;
+                    double ds_drp = (2.0 * M - 2.0 * rp * dM_drp) / (M * M + 1e-12);
+                    double one_m_s2 = 1.0 - s_ap * s_ap;
+                    if (one_m_s2 < 1e-12) one_m_s2 = 1e-12;
+                    dLda = -2.0 * margin * (0.5 / sqrt(one_m_s2)) * ds_drp;
+                }
+                double dpdot = 0.0, dqdot = 0.0;
+                for (int j = 0; j < D; j++) {
+                    double pj = s_p * hm_p[j], qj = s_q * hm_q[j], vj = qj - pj;
+                    double dA_dp = 2.0 * pj - qj, dA_dq = -pj;
+                    double dB_dp = (-vj / nv) * rp + nv * (pj / rp);
+                    double dB_dq = (vj / nv) * rp;
+                    double dcos_dp = (dA_dp * B - A * dB_dp) / B2;
+                    double dcos_dq = (dA_dq * B - A * dB_dq) / B2;
+                    double dp = dLdcos * dcos_dp;
+                    if (auto_ap) dp += dLda * (pj / rp);
+                    double dq = dLdcos * dcos_dq;
+                    dpdot += dp * hm_p[j];
+                    dqdot += dq * hm_q[j];
+                }
+                double drp = rmax / ((1.0 + hn_p) * (1.0 + hn_p));
+                double drq = rmax / ((1.0 + hn_q) * (1.0 + hn_q));
+                double dsp = (drp - s_p) / hn_p;
+                double dsq = (drq - s_q) / hn_q;
+                kp = (dsp / hn_p) * dpdot;
+                kq = (dsq / hn_q) * dqdot;
+                atomicAdd(d_scalar, (weight / (double)np) * margin * margin);
+            }
+            sc[WUBU_ENTAIL_SC_MARGIN] = margin;
+            sc[WUBU_ENTAIL_SC_SP] = s_p;
+            sc[WUBU_ENTAIL_SC_SQ] = s_q;
+            sc[WUBU_ENTAIL_SC_RP] = rp;
+            sc[WUBU_ENTAIL_SC_NV] = nv;
+            sc[WUBU_ENTAIL_SC_A] = A;
+            sc[WUBU_ENTAIL_SC_B] = B;
+            sc[WUBU_ENTAIL_SC_B2] = B2;
+            sc[WUBU_ENTAIL_SC_DLDCOS] = dLdcos;
+            sc[WUBU_ENTAIL_SC_DLDA] = dLda;
+            sc[WUBU_ENTAIL_SC_KP] = kp;
+            sc[WUBU_ENTAIL_SC_KQ] = kq;
+            sc[WUBU_ENTAIL_SC_AUTO] = (double)auto_ap;
+        }
+        __syncthreads();
+        if (sc[WUBU_ENTAIL_SC_MARGIN] > 0.0) {
+            const double s_p = sc[WUBU_ENTAIL_SC_SP];
+            const double s_q = sc[WUBU_ENTAIL_SC_SQ];
+            const double rp = sc[WUBU_ENTAIL_SC_RP];
+            const double nv = sc[WUBU_ENTAIL_SC_NV];
+            const double A = sc[WUBU_ENTAIL_SC_A];
+            const double B = sc[WUBU_ENTAIL_SC_B];
+            const double B2 = sc[WUBU_ENTAIL_SC_B2];
+            const double dLdcos = sc[WUBU_ENTAIL_SC_DLDCOS];
+            const double dLda = sc[WUBU_ENTAIL_SC_DLDA];
+            const double kp = sc[WUBU_ENTAIL_SC_KP];
+            const double kq = sc[WUBU_ENTAIL_SC_KQ];
+            const int auto_ap = (int)sc[WUBU_ENTAIL_SC_AUTO];
+            const double wscale = weight / (double)np;
+            for (int j = tid; j < D; j += nth) {
+                double pj = s_p * hm_p[j], qj = s_q * hm_q[j], vj = qj - pj;
+                double dA_dp = 2.0 * pj - qj, dA_dq = -pj;
+                double dB_dp = (-vj / nv) * rp + nv * (pj / rp);
+                double dB_dq = (vj / nv) * rp;
+                double dcos_dp = (dA_dp * B - A * dB_dp) / B2;
+                double dcos_dq = (dA_dq * B - A * dB_dq) / B2;
+                double dp = dLdcos * dcos_dp;
+                if (auto_ap) dp += dLda * (pj / rp);
+                double dq = dLdcos * dcos_dq;
+                double dhp = s_p * dp + kp * hm_p[j];
+                double dhq = s_q * dq + kq * hm_q[j];
+                float gp = (float)(wscale * dhp / (double)(pe - ps));
+                float gq = (float)(wscale * dhq / (double)(ce - cs));
+                for (int t = ps; t < pe; t++)
+                    atomicAdd(&dxf_out[(size_t)(b * T + t) * D + j], gp);
+                for (int t = cs; t < ce; t++)
+                    atomicAdd(&dxf_out[(size_t)(b * T + t) * D + j], gq);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 /* --- Shared Poincare geodesic vocabulary readout (geodesic_decode) ---- */
 __device__ static double wubu_nd_geo_acosh1p(double x)
 {
@@ -5093,6 +5267,11 @@ struct WuBuGpuTrainer {
     float *d_dxn1;     /* T * D */
     double *d_ch;      /* H */
     double *d_scalar;  /* [0]=loss, [1]=bn2, [2]=gnorm_sum */
+    int entail_cone_on;
+    double entail_cone_weight, entail_cone_aperture;
+    float *d_entail_dxf;    /* S * D cone-loss gradient wrt xf */
+    int *d_entail_pairs;    /* Bcap * MAX_PAIRS * 4 span pairs */
+    int *d_entail_npairs;   /* Bcap pair counts */
     int nest_transition;
     size_t lo_nest_rot;
     float *d_nest_pre;     /* L * S * D pre-rotation hidden states */
@@ -6407,15 +6586,16 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             T, tok_stride);
         if (cuda_launch_checked() != 0) return -1;
     }
-    if (tr->ball_flow_on) {
-        const uint64_t fseed = 0x9E3779B97F4A7C15ULL;
-        const double fc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
-        wubu_t_ball_flow_fwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
-            tr->d_xf, tr->d_params + tr->off_flow_w, tr->d_params + tr->off_flow_b,
-            tr->d_params + tr->off_flow_wt,
-            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr,
-            rows, D, fc, tr->ball_flow_noise, tr->ball_flow_weight,
-            fseed, tr->d_scalar);
+    if (tr->entail_cone_on) {
+        if (cudaMemsetAsync(tr->d_entail_dxf, 0, rows * D * sizeof(float)) != cudaSuccess)
+            return -1;
+        const double ent_c = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
+        const double ent_rmax = 0.9 * sqrt(tr->hyp_qmax / ent_c);
+        const size_t ent_smem = (2u * D + (size_t)WUBU_ENTAIL_SC_COUNT) * sizeof(double);
+        wubu_t_entail_cone_kernel<<<(unsigned int)B, 128u, ent_smem>>>(
+            tr->d_xf, tr->d_entail_dxf, tr->d_entail_pairs, tr->d_entail_npairs,
+            tr->d_scalar, (int)D, (int)T, tr->entail_cone_weight,
+            tr->entail_cone_aperture, ent_c, ent_rmax);
         if (cuda_launch_checked() != 0) return -1;
     }
     if (tr->curv_router_on && tr->curv_bal != 0.0) {
@@ -6474,15 +6654,10 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                rows, D, V, false, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
     }
 
-    if (tr->ball_flow_on) {
-        const uint64_t fseed = 0x9E3779B97F4A7C15ULL;
-        const double fc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
-        wubu_t_ball_flow_bwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
-            tr->d_params + tr->off_flow_w, tr->d_params + tr->off_flow_b,
-            tr->d_params + tr->off_flow_wt,
-            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr,
-            tr->d_grad, tr->d_dxf, rows, D, fc, tr->ball_flow_weight, fseed,
-            tr->off_flow_w, tr->off_flow_b, tr->off_flow_wt);
+    if (tr->entail_cone_on) {
+        const size_t nd = rows * D;
+        wubu_t_vec_add_kernel<<<WUBU_CUDA_GRID(nd, 256u), 256u>>>(
+            tr->d_dxf, tr->d_entail_dxf, nd);
         if (cuda_launch_checked() != 0) return -1;
     }
 
@@ -7184,6 +7359,15 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
                    ? (size_t)m->cfg.ffn_topk : 0u;
     tr->logit_softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
     tr->z_loss = (m->cfg.z_loss > 0.0f) ? (double)m->cfg.z_loss : 0.0;
+    tr->entail_cone_on = (m->cfg.entail_cone_weight > 0.0f) ? 1 : 0;
+    tr->entail_cone_weight = (m->cfg.entail_cone_weight > 0.0f)
+                           ? (double)m->cfg.entail_cone_weight : 0.0;
+    tr->entail_cone_aperture = (m->cfg.entail_cone_aperture > 0.0f &&
+                                m->cfg.entail_cone_aperture <= 1.5707964f)
+                             ? (double)m->cfg.entail_cone_aperture : 0.0;
+    tr->d_entail_dxf = NULL;
+    tr->d_entail_pairs = NULL;
+    tr->d_entail_npairs = NULL;
     tr->d_tmask = NULL;
     tr->attn_on = (m->cfg.attn_window > 0u) ? 1 : 0;
     tr->attn_W = (size_t)m->cfg.attn_window;
@@ -7395,6 +7579,22 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     allocs[n_alloc++] = tr->d_scalar;
     tr->device_bytes += 5u * tr->n_params * sizeof(float) + (S + tr->Bcap)
                       + H * sizeof(double) + 7u * sizeof(double);
+    if (tr->entail_cone_on) {
+        if (cudaMalloc((void **)&tr->d_entail_dxf, SD * sizeof(float)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_entail_dxf;
+        if (cudaMalloc((void **)&tr->d_entail_pairs,
+                       tr->Bcap * (size_t)WUBU_ENTAIL_MAX_PAIRS * 4u * sizeof(int)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_entail_pairs;
+        if (cudaMalloc((void **)&tr->d_entail_npairs,
+                       tr->Bcap * sizeof(int)) != cudaSuccess)
+            goto fail;
+        allocs[n_alloc++] = tr->d_entail_npairs;
+        tr->device_bytes += SD * sizeof(float)
+                          + tr->Bcap * (size_t)WUBU_ENTAIL_MAX_PAIRS * 4u * sizeof(int)
+                          + tr->Bcap * sizeof(int);
+    }
 
     {
         float *p = slab;
@@ -7568,6 +7768,38 @@ fail:
     return NULL;
 }
 
+static int wubu_cuda_entail_upload_pairs(WuBuGpuTrainer *tr,
+                                         const uint8_t *tokens,
+                                         size_t w0, size_t T, size_t B,
+                                         size_t window)
+{
+    if (!tr || !tr->entail_cone_on) return 0;
+    int h_pairs[32 * (int)WUBU_ENTAIL_MAX_PAIRS * 4];
+    int h_np[32];
+    size_t bb = (B < 32u) ? B : 32u;
+    for (size_t b = 0u; b < bb; b++) {
+        uint32_t ps[WUBU_ENTAIL_MAX_PAIRS], pe[WUBU_ENTAIL_MAX_PAIRS];
+        uint32_t cs[WUBU_ENTAIL_MAX_PAIRS], ce[WUBU_ENTAIL_MAX_PAIRS];
+        size_t np = wubu_hierarchy_span_pairs(tokens + (w0 + b) * window, T,
+                                              ps, pe, cs, ce, WUBU_ENTAIL_MAX_PAIRS);
+        h_np[b] = (int)np;
+        for (size_t p = 0u; p < np; p++) {
+            int *dst = h_pairs + ((b * (size_t)WUBU_ENTAIL_MAX_PAIRS + p) * 4u);
+            dst[0] = (int)ps[p];
+            dst[1] = (int)pe[p];
+            dst[2] = (int)cs[p];
+            dst[3] = (int)ce[p];
+        }
+    }
+    if (cudaMemcpy(tr->d_entail_pairs, h_pairs,
+                   B * (size_t)WUBU_ENTAIL_MAX_PAIRS * 4u * sizeof(int),
+                   cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    if (cudaMemcpy(tr->d_entail_npairs, h_np, B * sizeof(int),
+                   cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    tr->h2d_bytes += (unsigned long long)(B * ((size_t)WUBU_ENTAIL_MAX_PAIRS * 4u + 1u) * sizeof(int));
+    return 0;
+}
+
 static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
                                        const uint8_t *tokens, size_t n_windows,
                                        size_t seq_len, double lr, double grad_clip,
@@ -7600,6 +7832,8 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
         if (cudaMemcpy(tr->d_tok, tokens + w0 * window, B * window,
                        cudaMemcpyHostToDevice) != cudaSuccess) return -1;
         tr->h2d_bytes += (unsigned long long)(B * window);
+        if (wubu_cuda_entail_upload_pairs(tr, tokens, w0, T, B, window) != 0)
+            return -1;
         if (cudaMemset(tr->d_grad, 0, tr->n_params * sizeof(float)) != cudaSuccess)
             return -1;
         if (cudaMemset(tr->d_scalar, 0, 4u * sizeof(double)) != cudaSuccess)
@@ -7824,6 +8058,8 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
                                cudaMemcpyHostToDevice) != cudaSuccess) return -1;
                 tr->h2d_bytes += (unsigned long long)(B * window);
             }
+            if (wubu_cuda_entail_upload_pairs(tr, tokens, w0, T, B, window) != 0)
+                return -1;
             if (cudaMemset(tr->d_scalar, 0, 4u * sizeof(double)) != cudaSuccess)
                 return -1;
             if (wubu_cuda_trainer_forward(tr, T, B, w_conf) != 0) return -1;
@@ -7984,6 +8220,9 @@ extern "C" void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr)
     if (tr->d_ssm_dy) cudaFree(tr->d_ssm_dy);
     if (tr->d_ch) cudaFree(tr->d_ch);
     if (tr->d_scalar) cudaFree(tr->d_scalar);
+    if (tr->d_entail_dxf) cudaFree(tr->d_entail_dxf);
+    if (tr->d_entail_pairs) cudaFree(tr->d_entail_pairs);
+    if (tr->d_entail_npairs) cudaFree(tr->d_entail_npairs);
     if (tr->d_x) cudaFree(tr->d_x);
     free(tr);
 }

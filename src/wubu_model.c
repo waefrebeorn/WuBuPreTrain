@@ -329,8 +329,8 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->geodesic_curv) && isfinite(cfg->geodesic_tau_init) &&
            isfinite(cfg->geodesic_tau_min) && isfinite(cfg->geodesic_tau_max) &&
            isfinite(cfg->geodesic_max_dist2) &&
-           isfinite(cfg->ball_flow_weight) && isfinite(cfg->ball_flow_noise) &&
-           isfinite(cfg->lorentz_curv) && isfinite(cfg->lorentz_mix_init);
+           isfinite(cfg->lorentz_curv) && isfinite(cfg->lorentz_mix_init) &&
+           isfinite(cfg->entail_cone_weight) && isfinite(cfg->entail_cone_aperture);
 }
 
 static void wubu_llb_params_from_cfg(const WuBuConfig *cfg, double c_h,
@@ -2420,6 +2420,358 @@ static void wubu_ep_lm_head_bwd(const WuBuModel *m, const float *xf, size_t T,
     free(row); free(drow); free(dz);
 }
 
+/* ---- GAP-D030: Poincare entailment cone auxiliary loss -------------------
+ * Reimplementation of the WuBuMath wubu_entail2 aperture contract:
+ *   aperture(p) in (0, pi/2], inward child is entailed, far off-axis child
+ *   is not.  Pair representations are projected smoothly into the active
+ *   Poincare ball, then a squared hinge on (angular margin - aperture) is
+ *   minimized.  All gradients are analytic. */
+static inline double wubu_ec_clampd(double v, double lo, double hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+double wubu_entail_cone_aperture_f64(double c, const float *parent, size_t dim)
+{
+    if (!(c > 0.0) || !parent || dim == 0u) return 0.0;
+    double n2 = 0.0;
+    for (size_t i = 0u; i < dim; i++) {
+        double v = (double)parent[i];
+        n2 += v * v;
+    }
+    double np = sqrt(n2);
+    if (np < 1e-8) return 1.57079632679489661923;
+    double num = 2.0 * np;
+    double den = sqrt(1.0 / c + n2) + np;
+    if (den < 1e-12) den = 1e-12;
+    double s = wubu_ec_clampd(num / den, 0.0, 1.0);
+    return asin(s);
+}
+
+
+
+int wubu_entail_cone_entailed_f64(double c, double aperture_override,
+                                  const float *parent, const float *child,
+                                  size_t dim)
+{
+    if (!(c > 0.0) || !parent || !child || dim == 0u) return 0;
+    double pp = 0.0, qq = 0.0, pq = 0.0;
+    for (size_t i = 0u; i < dim; i++) {
+        double p = (double)parent[i], q = (double)child[i];
+        pp += p * p;
+        qq += q * q;
+        pq += p * q;
+    }
+    double rp = sqrt(pp + 1e-12);
+    if (rp < 1e-8) return 1;
+    double vv = qq - 2.0 * pq + pp;
+    double nv = sqrt(vv + 1e-12);
+    double cos_t = (pp - pq) / (nv * rp + 1e-12);
+    cos_t = wubu_ec_clampd(cos_t, -1.0 + 1e-7, 1.0 - 1e-7);
+    double theta = acos(cos_t);
+    double half = 0.0;
+    if (aperture_override > 0.0 && aperture_override <= 1.57079632679489661923) {
+        half = aperture_override;
+    } else {
+        if (rp < 1e-8) {
+            half = 1.57079632679489661923;
+        } else {
+            double num = 2.0 * rp;
+            double den = sqrt(1.0 / c + pp) + rp;
+            if (den < 1e-12) den = 1e-12;
+            double s = wubu_ec_clampd(num / den, 0.0, 1.0);
+            half = 0.5 * asin(s);
+        }
+    }
+    return (theta <= half) ? 1 : 0;
+}
+
+static double wubu_ec_pair_loss_grad_d(double c, double aperture_override,
+                                       size_t dim, const double *p,
+                                       const double *q, double *gp, double *gq)
+{
+    if (!(c > 0.0) || !p || !q || dim == 0u) return 0.0;
+    if (gp) for (size_t i = 0u; i < dim; i++) gp[i] = 0.0;
+    if (gq) for (size_t i = 0u; i < dim; i++) gq[i] = 0.0;
+
+    double pp = 0.0, qq = 0.0, pq = 0.0;
+    for (size_t i = 0u; i < dim; i++) {
+        pp += p[i] * p[i];
+        qq += q[i] * q[i];
+        pq += p[i] * q[i];
+    }
+    double rp = sqrt(pp + 1e-12);
+    double vv = qq - 2.0 * pq + pp;
+    double nv = sqrt(vv + 1e-12);
+    double A = pp - pq;
+    double B = nv * rp;
+    double B2 = B * B + 1e-12;
+    double cos_t = wubu_ec_clampd(A / (B + 1e-12), -1.0 + 1e-7, 1.0 - 1e-7);
+    double theta = acos(cos_t);
+
+    int auto_ap = !(aperture_override > 0.0 && aperture_override <= 1.57079632679489661923);
+    double alpha = 0.0, s_ap = 0.0, M = 0.0;
+    if (auto_ap) {
+        M = sqrt(1.0 / c + pp) + rp;
+        s_ap = wubu_ec_clampd(2.0 * rp / (M + 1e-12), 1e-7, 1.0 - 1e-7);
+        alpha = 0.5 * asin(s_ap);
+    } else {
+        alpha = aperture_override;
+    }
+    double margin = theta - alpha;
+    if (margin <= 0.0) return 0.0;
+
+    double sin_t = sqrt(wubu_ec_clampd(1.0 - cos_t * cos_t, 1e-12, 1.0));
+    double dL_dcos = -2.0 * margin / sin_t;
+    double dL_dalpha_drp = 0.0;
+    if (auto_ap && rp > 1e-12) {
+        double root = sqrt(1.0 / c + pp);
+        double dM_drp = rp / (root + 1e-12) + 1.0;
+        double ds_drp = (2.0 * M - 2.0 * rp * dM_drp) / (M * M + 1e-12);
+        double da_ds = 0.5 / sqrt(wubu_ec_clampd(1.0 - s_ap * s_ap, 1e-12, 1.0));
+        dL_dalpha_drp = -2.0 * margin * da_ds * ds_drp;
+    }
+
+    for (size_t i = 0u; i < dim; i++) {
+        double pi_ = p[i], qi_ = q[i];
+        double vi = qi_ - pi_;
+        double dA_dp = 2.0 * pi_ - qi_;
+        double dA_dq = -pi_;
+        double dB_dp = (-vi / nv) * rp + nv * (pi_ / rp);
+        double dB_dq = (vi / nv) * rp;
+        double dcos_dp = (dA_dp * B - A * dB_dp) / B2;
+        double dcos_dq = (dA_dq * B - A * dB_dq) / B2;
+        if (gp) {
+            double g = dL_dcos * dcos_dp;
+            if (auto_ap) g += dL_dalpha_drp * (pi_ / rp);
+            gp[i] = g;
+        }
+        if (gq) gq[i] = dL_dcos * dcos_dq;
+    }
+    return margin * margin;
+}
+
+double wubu_entail_cone_pair_loss_grad(double c, double aperture_override,
+                                       size_t dim, const float *parent,
+                                       const float *child, float *grad_parent,
+                                       float *grad_child)
+{
+    if (!parent || !child || dim == 0u) return 0.0;
+    double *p = (double *)malloc(dim * sizeof(double));
+    double *q = (double *)malloc(dim * sizeof(double));
+    double *gp = grad_parent ? (double *)malloc(dim * sizeof(double)) : NULL;
+    double *gq = grad_child ? (double *)malloc(dim * sizeof(double)) : NULL;
+    if (!p || !q || (grad_parent && !gp) || (grad_child && !gq)) {
+        free(p); free(q); free(gp); free(gq);
+        return 0.0;
+    }
+    for (size_t i = 0u; i < dim; i++) {
+        p[i] = (double)parent[i];
+        q[i] = (double)child[i];
+    }
+    double loss = wubu_ec_pair_loss_grad_d(c, aperture_override, dim, p, q, gp, gq);
+    if (grad_parent && gp)
+        for (size_t i = 0u; i < dim; i++) grad_parent[i] = (float)gp[i];
+    if (grad_child && gq)
+        for (size_t i = 0u; i < dim; i++) grad_child[i] = (float)gq[i];
+    free(p); free(q); free(gp); free(gq);
+    return loss;
+}
+
+/* Identify parent/child spans from document structure in the byte stream.
+ * Recognized hierarchy cues are indentation (two spaces or one tab per
+ * level), Markdown heading levels, and list bullets/numbers.  When the
+ * window carries no explicit structure, consecutive prose lines form
+ * paragraph-level parent/child pairs. */
+size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
+                                 uint32_t *parent_start, uint32_t *parent_end,
+                                 uint32_t *child_start, uint32_t *child_end,
+                                 size_t max_pairs)
+{
+    if (!tokens || seq_len < 2u || !parent_start || !parent_end ||
+        !child_start || !child_end || max_pairs == 0u)
+        return 0u;
+    enum { EC_MAX_LINES = 128 };
+    uint32_t ls[EC_MAX_LINES], le[EC_MAX_LINES], lc[EC_MAX_LINES];
+    int ld[EC_MAX_LINES];
+    size_t nl = 0u;
+    size_t i = 0u;
+    while (i < seq_len && nl < (size_t)EC_MAX_LINES) {
+        size_t start = i;
+        while (i < seq_len && tokens[i] != '\n') i++;
+        size_t end = i;
+        while (end > start && (tokens[end - 1u] == '\r' || tokens[end - 1u] == ' ' ||
+                               tokens[end - 1u] == '\t')) end--;
+        if (i < seq_len) i++; /* skip newline */
+        size_t j = start;
+        int indent = 0;
+        while (j < end && (tokens[j] == ' ' || tokens[j] == '\t')) {
+            indent += (tokens[j] == '\t') ? 4 : 1;
+            j++;
+        }
+        int depth = indent / 2;
+        size_t content = j;
+        if (j < end && tokens[j] == '#') {
+            int h = 0;
+            while (j < end && tokens[j] == '#') { h++; j++; }
+            depth += (h > 0 ? h - 1 : 0);
+            while (j < end && (tokens[j] == ' ' || tokens[j] == '\t')) j++;
+            content = j;
+        } else if (j < end && (tokens[j] == '-' || tokens[j] == '*' || tokens[j] == '+') &&
+                   (j + 1u >= end || tokens[j + 1u] == ' ' || tokens[j + 1u] == '\t')) {
+            depth += 1;
+            j++;
+            while (j < end && (tokens[j] == ' ' || tokens[j] == '\t')) j++;
+            content = j;
+        } else if (j < end && tokens[j] >= '0' && tokens[j] <= '9') {
+            size_t k = j;
+            while (k < end && tokens[k] >= '0' && tokens[k] <= '9') k++;
+            if (k < end && (tokens[k] == '.' || tokens[k] == ')') &&
+                (k + 1u >= end || tokens[k + 1u] == ' ' || tokens[k + 1u] == '\t')) {
+                depth += 1;
+                k++;
+                while (k < end && (tokens[k] == ' ' || tokens[k] == '\t')) k++;
+                content = k;
+            }
+        }
+        while (content < end && (tokens[content] == ' ' || tokens[content] == '\t')) content++;
+        ls[nl] = (uint32_t)content;
+        le[nl] = (uint32_t)end;
+        lc[nl] = (uint32_t)(end - content);
+        ld[nl] = depth;
+        nl++;
+    }
+    size_t np = 0u;
+    int stack[EC_MAX_LINES];
+    size_t sp = 0u;
+    for (size_t li = 0u; li < nl && np < max_pairs; li++) {
+        while (sp > 0u && ld[stack[sp - 1u]] >= ld[li]) sp--;
+        if (sp > 0u) {
+            size_t par = (size_t)stack[sp - 1u];
+            if (lc[par] >= 2u && lc[li] >= 2u) {
+                parent_start[np] = ls[par];
+                parent_end[np] = le[par];
+                child_start[np] = ls[li];
+                child_end[np] = le[li];
+                np++;
+            }
+        }
+        if (sp < (size_t)EC_MAX_LINES) stack[sp++] = (int)li;
+    }
+    if (np == 0u) {
+        for (size_t li = 1u; li < nl && np < max_pairs; li++) {
+            if (lc[li - 1u] >= 4u && lc[li] >= 4u &&
+                le[li - 1u] + 1u == ls[li]) {
+                parent_start[np] = ls[li - 1u];
+                parent_end[np] = le[li - 1u];
+                child_start[np] = ls[li];
+                child_end[np] = le[li];
+                np++;
+            }
+        }
+    }
+    return np;
+}
+
+/* Smooth map of a mean hidden vector into the open Poincare ball, with
+ * analytic backprop.  rmax is strictly inside the active ball radius. */
+static void wubu_ec_project_hidden_d(const double *h, size_t dim, double rmax,
+                                     double *p, double *hn_out, double *s_out)
+{
+    double hn2 = 0.0;
+    for (size_t i = 0u; i < dim; i++) hn2 += h[i] * h[i];
+    double hn = sqrt(hn2 + 1e-8);
+    double r = rmax * hn / (1.0 + hn);
+    double s = r / hn;
+    for (size_t i = 0u; i < dim; i++) p[i] = s * h[i];
+    if (hn_out) *hn_out = hn;
+    if (s_out) *s_out = s;
+}
+
+static void wubu_ec_project_backward_d(const double *h, const double *dp,
+                                       size_t dim, double rmax, double hn,
+                                       double s, double *dh)
+{
+    double dpdot = 0.0;
+    for (size_t i = 0u; i < dim; i++) dpdot += dp[i] * h[i];
+    double dr = rmax / ((1.0 + hn) * (1.0 + hn));
+    double ds_dhn = (dr - s) / hn;
+    for (size_t i = 0u; i < dim; i++)
+        dh[i] = s * dp[i] + (ds_dhn / hn) * dpdot * h[i];
+}
+
+/* Compute the auxiliary cone loss and add its gradient to dxf (T x D).
+ * Spans come from the byte stream hierarchy; hidden states are mean pooled
+ * per span, projected smoothly into the active ball, and penalized when the
+ * child lies outside the parent's cone.  Returns the weighted mean loss. */
+static double wubu_entail_cone_seq_loss_grad(const WuBuConfig *cfg,
+                                             const uint8_t *tokens, size_t T,
+                                             size_t D, const float *xf,
+                                             float *dxf, double curvature)
+{
+    if (!cfg || !tokens || !xf || !dxf || T < 2u || D == 0u) return 0.0;
+    double weight = (double)cfg->entail_cone_weight;
+    if (!(weight > 0.0) || !(curvature > 0.0)) return 0.0;
+    double aperture = (double)cfg->entail_cone_aperture;
+    if (!(aperture > 0.0) || aperture > 1.57079632679489661923) aperture = 0.0;
+    uint32_t ps[WUBU_ENTAIL_MAX_PAIRS], pe[WUBU_ENTAIL_MAX_PAIRS];
+    uint32_t cs[WUBU_ENTAIL_MAX_PAIRS], ce[WUBU_ENTAIL_MAX_PAIRS];
+    size_t np = wubu_hierarchy_span_pairs(tokens, T, ps, pe, cs, ce,
+                                          WUBU_ENTAIL_MAX_PAIRS);
+    if (np == 0u) return 0.0;
+    double limit = wubu_ball_norm_limit(cfg);
+    double rmax = 0.9 * sqrt(limit / curvature);
+    if (!(rmax > 1e-6)) return 0.0;
+
+    double *work = (double *)malloc(7u * D * sizeof(double));
+    if (!work) return 0.0;
+    double *hm_p = work;
+    double *hm_q = work + D;
+    double *pb = work + 2u * D;
+    double *qb = work + 3u * D;
+    double *gp = work + 4u * D;
+    double *gq = work + 5u * D;
+    double *dh = work + 6u * D;
+
+    double total = 0.0;
+    for (size_t pi = 0u; pi < np; pi++) {
+        size_t p_len = (size_t)(pe[pi] - ps[pi]);
+        size_t c_len = (size_t)(ce[pi] - cs[pi]);
+        if (p_len == 0u || c_len == 0u) continue;
+        for (size_t j = 0u; j < D; j++) {
+            double sp = 0.0, sq = 0.0;
+            for (uint32_t t = ps[pi]; t < pe[pi]; t++) sp += (double)xf[(size_t)t * D + j];
+            for (uint32_t t = cs[pi]; t < ce[pi]; t++) sq += (double)xf[(size_t)t * D + j];
+            hm_p[j] = sp / (double)p_len;
+            hm_q[j] = sq / (double)c_len;
+        }
+        double hn_p = 0.0, s_p = 0.0, hn_q = 0.0, s_q = 0.0;
+        wubu_ec_project_hidden_d(hm_p, D, rmax, pb, &hn_p, &s_p);
+        wubu_ec_project_hidden_d(hm_q, D, rmax, qb, &hn_q, &s_q);
+        double pair_loss = wubu_ec_pair_loss_grad_d(curvature, aperture, D,
+                                                    pb, qb, gp, gq);
+        total += pair_loss;
+        if (pair_loss <= 0.0) continue;
+        double scale = weight / ((double)np * (double)p_len);
+        wubu_ec_project_backward_d(hm_p, gp, D, rmax, hn_p, s_p, dh);
+        for (size_t j = 0u; j < D; j++) {
+            double g = scale * dh[j];
+            for (uint32_t t = ps[pi]; t < pe[pi]; t++)
+                dxf[(size_t)t * D + j] += (float)g;
+        }
+        scale = weight / ((double)np * (double)c_len);
+        wubu_ec_project_backward_d(hm_q, gq, D, rmax, hn_q, s_q, dh);
+        for (size_t j = 0u; j < D; j++) {
+            double g = scale * dh[j];
+            for (uint32_t t = cs[pi]; t < ce[pi]; t++)
+                dxf[(size_t)t * D + j] += (float)g;
+        }
+    }
+    free(work);
+    return weight * total / (double)np;
+}
 
 static double wubu_maybe_compact_head_ball_f32(float *h, size_t d, const WuBuConfig *cfg,
                                                double curvature, double hn2)
@@ -2958,6 +3310,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.geodesic_decode = 1u;
     c.shell_router = 1u;
     c.shell_router_bias = 1.0f;
+    c.entail_cone_weight = 0.05f;
+    c.entail_cone_aperture = 0.5f;
     c.geodesic_curv = 0.0f;
     c.geodesic_tau_init = 1.0f;
     c.geodesic_tau_min = 0.05f;
@@ -8211,6 +8565,14 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         for (size_t i = 0; i < T * D; i++) dx_byte[i] += ball_flow_dh[i];
         free(ball_flow_dh);
         ball_flow_dh = NULL;
+    }
+
+    /* GAP-D030: Poincare entailment-cone auxiliary loss over hierarchy spans. */
+    if (grad_accum && m->cfg.entail_cone_weight > 0.0f) {
+        const double ent_curv = wubu_layer_curvature(m, 0u);
+        const double ent_loss = wubu_entail_cone_seq_loss_grad(
+            &m->cfg, tokens, T, D, xf, dx_byte, ent_curv);
+        total_all += ent_loss;
     }
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
@@ -15965,10 +16327,9 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
         h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
     }
-    if (cfg->ball_flow_weight > 0.0f) {
-        h = fnv1a_update(h, &cfg->ball_flow_weight, sizeof(cfg->ball_flow_weight));
-        h = fnv1a_update(h, &cfg->ball_flow_steps, sizeof(cfg->ball_flow_steps));
-        h = fnv1a_update(h, &cfg->ball_flow_noise, sizeof(cfg->ball_flow_noise));
+    if (cfg->entail_cone_weight != 0.05f || cfg->entail_cone_aperture != 0.5f) {
+        h = fnv1a_update(h, &cfg->entail_cone_weight, sizeof(cfg->entail_cone_weight));
+        h = fnv1a_update(h, &cfg->entail_cone_aperture, sizeof(cfg->entail_cone_aperture));
     }
     return h;
 }
@@ -16261,6 +16622,8 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "layer_transport",       WUBU_KV_U32, &m->cfg.layer_transport,      4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_scale",           WUBU_KV_F32, &m->cfg.shell_scale,          4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_spread_lambda",   WUBU_KV_F32, &m->cfg.shell_spread_lambda,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "entail_cone_weight",    WUBU_KV_F32, &m->cfg.entail_cone_weight,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "entail_cone_aperture",  WUBU_KV_F32, &m->cfg.entail_cone_aperture, 4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_transition",       WUBU_KV_U32, &m->cfg.nest_transition,      4u, &n_kv);
@@ -16858,6 +17221,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("c_min_ratio"))       cfg.c_min_ratio       = f;
                 else if (MATCH_KEY("shell_scale"))       cfg.shell_scale       = f;
                 else if (MATCH_KEY("shell_spread_lambda")) cfg.shell_spread_lambda = f;
+                else if (MATCH_KEY("entail_cone_weight")) cfg.entail_cone_weight = f;
+                else if (MATCH_KEY("entail_cone_aperture")) cfg.entail_cone_aperture = f;
                 else if (MATCH_KEY("shell_schedule_decay")) cfg.shell_schedule_decay = f;
             else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
             else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
@@ -17551,6 +17916,13 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
                 snprintf(err_buf, err_cap, "geodesic tau bounds / distance clamp invalid");
             return -18;
         }
+    }
+    if (!(cfg->entail_cone_weight >= 0.0f) ||
+        !(cfg->entail_cone_aperture >= 0.0f) ||
+        cfg->entail_cone_aperture > 1.5707964f) {
+        if (err_buf && err_cap > 0)
+            snprintf(err_buf, err_cap, "entail_cone weight/aperture out of range");
+        return -19;
     }
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     return 0;
