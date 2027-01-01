@@ -3643,6 +3643,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     m->cfg = *cfg;
     if (m->cfg.c_min_base  <= 0.0f) m->cfg.c_min_base  = 0.05f;
     if (m->cfg.c_min_ratio <= 0.0f) m->cfg.c_min_ratio = (float)WUBU_PHI;
+    /* EuclidParam ball radius is a required positive scalar in
+     * wubu_config_scalars_finite(); populate the preset value when a caller
+     * hands wubu_init a zeroed config instead of wubu_preset(). */
+    if (!(m->cfg.euclidparam_radius > 0.0f)) m->cfg.euclidparam_radius = 1.0f;
     if (m->cfg.lambda_conf <  0.0f) m->cfg.lambda_conf = 0.0f;
     if (m->cfg.tangent_beta < 0.0f) m->cfg.tangent_beta = 0.0f;
     if (m->cfg.mtp_steps == 0u) m->cfg.mtp_steps = 1u;
