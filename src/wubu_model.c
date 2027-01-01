@@ -3221,6 +3221,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.ball_hop_window = 1u;
     c.ball_hop_tau = 0.5f;
     c.ball_hop_geo = 1.0f;
+    c.attn_agg = 1u;
     c.z_loss = 0.0f;
     c.opt_type = (uint32_t)WUBU_OPT_ADAMW;
     c.muon_lr = 0.02f;
@@ -4534,6 +4535,7 @@ static void fill_attn_cfg(WuBuBallAttnCfg *ac, const WuBuConfig *cfg)
     ac->hop_tau = (cfg->ball_hop_tau > 0.0f) ? (double)cfg->ball_hop_tau : 1.0;
     ac->hop_geo_scale = (cfg->ball_hop_geo >= 0.0f) ? (double)cfg->ball_hop_geo : 0.0;
     ac->hop_ball_limit = wubu_ball_norm_limit(cfg);
+    ac->agg_gyromid = (cfg->attn_agg != 0u) ? 1 : 0;
 }
 
 static void rmsnorm_fwd(const float *x, const float *w, float *y, float *rrms_out,
@@ -16697,6 +16699,9 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->ball_hop_window, sizeof(cfg->ball_hop_window));
     h = fnv1a_update(h, &cfg->ball_hop_tau,   sizeof(cfg->ball_hop_tau));
     h = fnv1a_update(h, &cfg->ball_hop_geo,   sizeof(cfg->ball_hop_geo));
+    if (cfg->attn_agg == 0u) {
+        h = fnv1a_update(h, &cfg->attn_agg, sizeof(cfg->attn_agg));
+    }
     h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
     h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
     h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
@@ -17005,6 +17010,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_hop_window",   WUBU_KV_U32, &m->cfg.ball_hop_window, 4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_tau",      WUBU_KV_F32, &m->cfg.ball_hop_tau,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_geo",      WUBU_KV_F32, &m->cfg.ball_hop_geo,    4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_agg",          WUBU_KV_U32, &m->cfg.attn_agg,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ssm_mask",          WUBU_KV_U32, &m->cfg.ssm_mask,        4u, &n_kv);
@@ -17805,6 +17811,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     if (!override_cfg) cfg.ball_hops = u;
                 }
                 else if (!override_cfg && MATCH_KEY("ball_hop_window")) cfg.ball_hop_window = u;
+                else if (!override_cfg && MATCH_KEY("attn_agg"))       cfg.attn_agg       = u;
                 else if (!override_cfg && MATCH_KEY("mla_rank"))       cfg.mla_rank       = u;
                 else if (!override_cfg && MATCH_KEY("mla_rope_dim"))   cfg.mla_rope_dim   = u;
                 else if (MATCH_KEY("ssm_mask")) {

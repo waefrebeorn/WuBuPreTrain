@@ -76,6 +76,7 @@ typedef struct WuBuConfig {
     uint32_t ball_hop_window;   /* positions spanned by one graph edge */
     float    ball_hop_tau;      /* hop softmax temperature (>0) */
     float    ball_hop_geo;      /* squared-distance weight in hop logits (>=0) */
+    uint32_t attn_agg;          /* ball attention value aggregation: 0=tangent, 1=gyromidpoint (default) */
     /* Pretraining core upgrades */
     float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
     uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */

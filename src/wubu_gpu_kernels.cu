@@ -3131,7 +3131,8 @@ __global__ void wubu_t_attn_mix_fwd_kernel(
     const float *knest, const float *vnest, const float *log_beta,
     float *probs, float *y, size_t T, size_t W, size_t max_slots,
     size_t H, size_t DH, int use_nest, float c, float deps, float meps,
-    float bound, float log_beta_limit, double *d_bn2, size_t seq)
+    float bound, float log_beta_limit, double *d_bn2, size_t seq,
+    int agg_gyromid)
 {
     const size_t D = H * DH;
     const size_t total = T * H;
@@ -3197,12 +3198,23 @@ __global__ void wubu_t_attn_mix_fwd_kernel(
         for (int i = 0; i < nslots; i++) pstore[i] = scores[i];
 
         float mP[WUBU_TRAIN_ATTN_MAX_DH];
-        wubu_kmath_attn_midpoint_fwd_f32(c, vp, scores, nslots, mP, DH, meps, bound);
+        float yh[WUBU_TRAIN_ATTN_MAX_DH];
+        if (agg_gyromid) {
+            wubu_kmath_attn_midpoint_fwd_f32(c, vp, scores, nslots, mP, DH, meps, bound);
+            wubu_kmath_logmap0_f32(c, mP, yh, DH);
+        } else {
+            /* Tangent control: weighted tangent-space average of log_0(v_i). */
+            for (size_t j = 0; j < DH; j++) yh[j] = 0.0f;
+            for (int i = 0; i < nslots; i++) {
+                float u[WUBU_TRAIN_ATTN_MAX_DH];
+                wubu_kmath_logmap0_f32(c, vp[i], u, DH);
+                for (size_t j = 0; j < DH; j++) yh[j] += scores[i] * u[j];
+            }
+            wubu_kmath_expmap0_f32(c, yh, mP, DH);
+        }
         float mn2 = 0.0f;
         for (size_t j = 0; j < DH; j++) mn2 += mP[j] * mP[j];
         if (d_bn2) wubu_t_atomic_max_double(d_bn2, (double)c * (double)mn2);
-        float yh[WUBU_TRAIN_ATTN_MAX_DH];
-        wubu_kmath_logmap0_f32(c, mP, yh, DH);
         for (size_t j = 0; j < DH; j++) y[t * D + h * DH + j] = yh[j];
     }
 }
@@ -3369,7 +3381,7 @@ __global__ void wubu_t_attn_row_bwd_kernel(
     float *dkN, float *dvN,
     double *dbeta, double *dch, size_t T, size_t W, size_t max_slots,
     size_t H, size_t DH, int use_nest, float c, float deps, float meps,
-    float log_beta_limit, size_t B, int use_smem)
+    float log_beta_limit, size_t B, int use_smem, int agg_gyromid)
 {
     /* One block per (window, head); one thread per time step. The sliding
      * window row backward has no time recurrence, so all T steps run in
@@ -3444,77 +3456,103 @@ __global__ void wubu_t_attn_row_bwd_kernel(
         float pw[WUBU_TRAIN_ATTN_MAX_SLOTS];
         for (int i = 0; i < nslots; i++) pw[i] = pstore[i];
 
-        float ytmp[WUBU_TRAIN_ATTN_MAX_DH];
-        float mP[WUBU_TRAIN_ATTN_MAX_DH];
-        for (size_t j = 0; j < DH; j++)
-            ytmp[j] = y[gt * D + h * DH + j];
-        wubu_kmath_expmap0_f32(c, ytmp, mP, DH);
-
-        float dmP[WUBU_TRAIN_ATTN_MAX_DH];
-        float dc_log = 0.0f;
-        wubu_kmath_logmap0_bwd_f32(c, mP, dyt, dmP, &dc_log, DH);
-        dch_acc += (double)dc_log;
-
-        /* Midpoint backward (same math as wubu_kmath_attn_midpoint_bwd_f32)
-         * writing the per-slot dv sums into shared memory. */
-        float mK[WUBU_TRAIN_ATTN_MAX_DH], gK[WUBU_TRAIN_ATTN_MAX_DH];
-        for (size_t j = 0; j < DH; j++) mK[j] = 0.0f;
-        float S = 0.0f;
-        for (int i = 0; i < nslots; i++) {
-            const float *p = vp[i];
-            float r2 = wubu_kmath_norm2_f32(p, DH);
-            float a = 1.0f - c * r2;
-            if (a < meps) a = meps;
-            float gamma = 2.0f / a - 1.0f;
-            float wi = pw[i];
-            S += wi * gamma;
-            float scale = 2.0f * wi / a;
-            for (size_t j = 0; j < DH; j++) mK[j] += scale * p[j];
-        }
-        if (fabsf(S) < 1e-12f) S = 1e-12f;
-        float invS = 1.0f / S;
-        for (size_t j = 0; j < DH; j++) mK[j] *= invS;
-        float k2 = wubu_kmath_norm2_f32(mK, DH);
-        float inside = 1.0f - c * k2;
-        if (inside < 1e-12f) inside = 1e-12f;
-        float rad = sqrtf(inside);
-        float qm = 1.0f + rad;
-        float gdotM = wubu_kmath_dot_f32(dmP, mK, DH);
-        float A = 1.0f / qm;
-        float B = c / (qm * qm * (rad > 1e-12f ? rad : 1e-12f));
-        for (size_t j = 0; j < DH; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
-        dch_acc += (double)(gdotM * k2 / (2.0f * rad * qm * qm));
-
-        float hdotM = wubu_kmath_dot_f32(gK, mK, DH);
         float dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
-        for (int i = 0; i < nslots; i++) {
-            const float *p = vp[i];
-            float r2 = wubu_kmath_norm2_f32(p, DH);
-            float a = 1.0f - c * r2;
-            if (a < meps) a = meps;
-            float gamma = 2.0f / a - 1.0f;
-            float wi = pw[i];
-            float hdotv = wubu_kmath_dot_f32(gK, p, DH);
-            float diff = hdotv - hdotM;
-            float tcoef = 0.0f;
+        for (int i = 0; i < nslots; i++) dp[i] = 0.0f;
+        if (agg_gyromid) {
+            float ytmp[WUBU_TRAIN_ATTN_MAX_DH];
+            float mP[WUBU_TRAIN_ATTN_MAX_DH];
             for (size_t j = 0; j < DH; j++)
-                tcoef += gK[j] * ((2.0f / a) * p[j] - gamma * mK[j]);
-            dp[i] = tcoef * invS;
-            float vcoef = 4.0f * c * wi / (a * a);
-            float acc_coef = 2.0f * wi / a;
-            dch_acc += (double)(invS * (2.0f * wi * r2 / (a * a)) * diff);
-            if (sslot[i] >= 0) {
-                for (size_t j = 0; j < DH; j++) {
-                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
-                    if (use_smem)
-                        atomicAdd(&s_dv[(size_t)sslot[i] * DH + j], val);
-                    else
-                        atomicAdd(&dv[(row0 + (size_t)sslot[i]) * D + h * DH + j], val);
+                ytmp[j] = y[gt * D + h * DH + j];
+            wubu_kmath_expmap0_f32(c, ytmp, mP, DH);
+
+            float dmP[WUBU_TRAIN_ATTN_MAX_DH];
+            float dc_log = 0.0f;
+            wubu_kmath_logmap0_bwd_f32(c, mP, dyt, dmP, &dc_log, DH);
+            dch_acc += (double)dc_log;
+
+            /* Midpoint backward (same math as wubu_kmath_attn_midpoint_bwd_f32)
+             * writing the per-slot dv sums into shared memory. */
+            float mK[WUBU_TRAIN_ATTN_MAX_DH], gK[WUBU_TRAIN_ATTN_MAX_DH];
+            for (size_t j = 0; j < DH; j++) mK[j] = 0.0f;
+            float S = 0.0f;
+            for (int i = 0; i < nslots; i++) {
+                const float *p = vp[i];
+                float r2 = wubu_kmath_norm2_f32(p, DH);
+                float a = 1.0f - c * r2;
+                if (a < meps) a = meps;
+                float gamma = 2.0f / a - 1.0f;
+                float wi = pw[i];
+                S += wi * gamma;
+                float scale = 2.0f * wi / a;
+                for (size_t j = 0; j < DH; j++) mK[j] += scale * p[j];
+            }
+            if (fabsf(S) < 1e-12f) S = 1e-12f;
+            float invS = 1.0f / S;
+            for (size_t j = 0; j < DH; j++) mK[j] *= invS;
+            float k2 = wubu_kmath_norm2_f32(mK, DH);
+            float inside = 1.0f - c * k2;
+            if (inside < 1e-12f) inside = 1e-12f;
+            float rad = sqrtf(inside);
+            float qm = 1.0f + rad;
+            float gdotM = wubu_kmath_dot_f32(dmP, mK, DH);
+            float A = 1.0f / qm;
+            float B = c / (qm * qm * (rad > 1e-12f ? rad : 1e-12f));
+            for (size_t j = 0; j < DH; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
+            dch_acc += (double)(gdotM * k2 / (2.0f * rad * qm * qm));
+
+            float hdotM = wubu_kmath_dot_f32(gK, mK, DH);
+            for (int i = 0; i < nslots; i++) {
+                const float *p = vp[i];
+                float r2 = wubu_kmath_norm2_f32(p, DH);
+                float a = 1.0f - c * r2;
+                if (a < meps) a = meps;
+                float gamma = 2.0f / a - 1.0f;
+                float wi = pw[i];
+                float hdotv = wubu_kmath_dot_f32(gK, p, DH);
+                float diff = hdotv - hdotM;
+                float tcoef = 0.0f;
+                for (size_t j = 0; j < DH; j++)
+                    tcoef += gK[j] * ((2.0f / a) * p[j] - gamma * mK[j]);
+                dp[i] = tcoef * invS;
+                float vcoef = 4.0f * c * wi / (a * a);
+                float acc_coef = 2.0f * wi / a;
+                dch_acc += (double)(invS * (2.0f * wi * r2 / (a * a)) * diff);
+                if (sslot[i] >= 0) {
+                    for (size_t j = 0; j < DH; j++) {
+                        float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+                        if (use_smem)
+                            atomicAdd(&s_dv[(size_t)sslot[i] * DH + j], val);
+                        else
+                            atomicAdd(&dv[(row0 + (size_t)sslot[i]) * D + h * DH + j], val);
+                    }
+                } else {
+                    for (size_t j = 0; j < DH; j++) {
+                        float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+                        dvN[(row0 + t - W) * D + h * DH + j] += val;
+                    }
                 }
-            } else {
-                for (size_t j = 0; j < DH; j++) {
-                    float val = invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
-                    dvN[(row0 + t - W) * D + h * DH + j] += val;
+            }
+        } else {
+            /* Tangent control backward: dv_i = w_i * dlog_0(v_i)^T dy. */
+            for (int i = 0; i < nslots; i++) {
+                float u[WUBU_TRAIN_ATTN_MAX_DH];
+                float du[WUBU_TRAIN_ATTN_MAX_DH];
+                float dc_log = 0.0f;
+                wubu_kmath_logmap0_f32(c, vp[i], u, DH);
+                dp[i] = wubu_kmath_dot_f32(dyt, u, DH);
+                wubu_kmath_logmap0_bwd_f32(c, vp[i], dyt, du, &dc_log, DH);
+                dch_acc += (double)(pw[i] * dc_log);
+                if (sslot[i] >= 0) {
+                    for (size_t j = 0; j < DH; j++) {
+                        float val = pw[i] * du[j];
+                        if (use_smem)
+                            atomicAdd(&s_dv[(size_t)sslot[i] * DH + j], val);
+                        else
+                            atomicAdd(&dv[(row0 + (size_t)sslot[i]) * D + h * DH + j], val);
+                    }
+                } else {
+                    for (size_t j = 0; j < DH; j++)
+                        dvN[(row0 + t - W) * D + h * DH + j] += pw[i] * du[j];
                 }
             }
         }
@@ -5419,7 +5457,7 @@ struct WuBuGpuTrainer {
     float *d_ns_scratch;
     size_t ns_max_mn, ns_max_mm;
     /* ball attention */
-    int attn_on, attn_use_nest;
+    int attn_on, attn_use_nest, attn_agg;
     size_t attn_W, attn_max_slots, attn_nnest;
     double attn_c_min, attn_c_max, attn_tau, attn_rho;
     int hop_on;
@@ -7083,7 +7121,7 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 tr->d_params + base + tr->lo_log_beta_attn,
                 ap.probs, ap.y, rows, W, tr->attn_max_slots, H, DH,
                 tr->attn_use_nest, (float)ac, 1e-9f, 1e-12f, 0.998f, 20.0f,
-                tr->d_scalar + 1, T);
+                tr->d_scalar + 1, T, tr->attn_agg);
             if (cuda_launch_checked() != 0) return -1;
             if (wubu_cuda_dev_gemm(ap.y, w_o, x1, rows, D, D, false, true, D, D, D,
                                    1.0f, 1.0f) != 0) return -1;
@@ -7536,7 +7574,7 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 ap.q, ap.k, ap.v, ap.knest, ap.vnest, ap.probs, ap.y, ap.dy,
                 log_beta, ap.dq, ap.dk, ap.dv, ap.dkN, ap.dvN, ap.dbeta, ap.dch,
                 T, W, tr->attn_max_slots, H, DH, tr->attn_use_nest, (float)ac,
-                1e-9f, 1e-12f, 20.0f, B, use_smem);
+                1e-9f, 1e-12f, 20.0f, B, use_smem, tr->attn_agg);
             if (cuda_launch_checked() != 0) return -1;
             if (tr->attn_use_nest) {
                 wubu_t_attn_nest_bwd_kernel<<<BH, 64u>>>(
@@ -8085,6 +8123,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->d_entail_npairs = NULL;
     tr->d_tmask = NULL;
     tr->attn_on = (m->cfg.attn_window > 0u) ? 1 : 0;
+    tr->attn_agg = (m->cfg.attn_agg != 0u) ? 1 : 0;
     tr->attn_W = (size_t)m->cfg.attn_window;
     tr->attn_c_min = (double)m->cfg.attn_c_min;
     tr->attn_c_max = (double)m->cfg.attn_c_max;
