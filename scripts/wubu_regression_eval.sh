@@ -5004,6 +5004,65 @@ PYFA
   fi
 }
 
+# Gate FM: deterministic shell merge order (average-linkage tree + Dasgupta
+# cost).  Asserts n-1 internal nodes, tight pairs merge first, root on-ball,
+# non-negative cost and good tree cheaper than bad tree.
+gate_FM() {
+  gate_begin FM local
+  local dir="${GATE_TMP}/fm"
+  mkdir -p "$dir"
+  local log="${dir}/shell_merge.log"
+  reset_test_scratch
+  if ! make -j"$NPROC" test_wubu_shell_merge >"$log" 2>&1; then
+    tail -n 20 "$log" >&2
+    gate_fail FM "Gate FM: test_wubu_shell_merge build failed" E_BUILD
+    return
+  fi
+  local rc=0
+  ./test_wubu_shell_merge >>"$log" 2>&1 || rc=$?
+  local ok=0
+  python3 - "$log" "$rc" <<'PYFM' || ok=1
+import json, sys
+log = open(sys.argv[1]).read()
+rc = int(sys.argv[2])
+def f(name):
+    for line in log.splitlines():
+        for tok in line.split():
+            if tok.startswith(name + "="):
+                try:
+                    return float(tok.split("=", 1)[1])
+                except ValueError:
+                    return float("nan")
+    return float("nan")
+n_internal = f("n_internal")
+cost = f("cost")
+good = f("cost_good")
+bad = f("cost_bad")
+bn2 = f("root_bn2")
+passed = bool(
+    rc == 0 and n_internal == 3.0 and cost >= 0.0 and good < bad and bn2 < 1.0
+    and "Results: PASS" in log
+)
+doc = {
+    "schema": "wubu.shell_merge.gate/1",
+    "passed": passed,
+    "n_internal": n_internal,
+    "dasgupta_cost": cost,
+    "cost_good": good,
+    "cost_bad": bad,
+    "root_bn2": bn2,
+}
+print("[Gate FM] " + json.dumps(doc))
+sys.exit(0 if passed else 1)
+PYFM
+  if [ "$rc" -eq 0 ] && [ "$ok" -eq 0 ]; then
+    gate_pass "Gate FM: shell merge tree invariants (n-1 internal, pairs first, root on-ball) and Dasgupta cost passed" FM
+  else
+    tail -n 40 "$log" >&2
+    gate_fail FM "Gate FM: shell merge order regression failed" E_SHELL_MERGE
+  fi
+}
+
 gate_FB() {
   exec 8>"$TEST_GATE_LOCK"
   flock 8
@@ -6000,8 +6059,8 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FM)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FM)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do
