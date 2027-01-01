@@ -160,3 +160,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- arm4-matched-budget-rerun: rerun `python3 scripts/wubu_arm4_distill_first_pilot.py --seeds 42,43,44 --min-seeds 3` on the laptop after the audit fix (separate train/eval telemetry, FLOPs compute ledger with teacher cost as separate line items, two-stage recipe-matched controls, derived same-seed, computed Fisher statistics). The recorded 3-seed numbers in docs/ARM4_DISTILL_FIRST_PILOT.md predate the fix; the earlier Arm4 result is not a win and must not be cited until this rerun.
