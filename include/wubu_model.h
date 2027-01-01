@@ -766,7 +766,10 @@ double wubu_seq_distill_target_grad(const WuBuModel *m,
  * [seq_len x vocab] row-major and aligned so row t is the teacher
  * distribution for predicting tokens[t+1].  Optional `position_mask`
  * (length seq_len, 1 = include) restricts the loss to on-policy rollouts.
- * Returns the mean reverse KL in nats (0.0 if no position is selected). */
+ * Returns the differentiated mean loss, `temperature^2 *
+ * KL(softmax(z/T) || softmax(z_t/T))` in nats (0.0 if no position is
+ * selected), matching the gradient returned in `grad_accum`; `out_kl`
+ * receives the same scaled value. */
 double wubu_seq_reverse_kl_grad(const WuBuModel *m,
                                 const uint8_t *tokens,
                                 size_t seq_len,

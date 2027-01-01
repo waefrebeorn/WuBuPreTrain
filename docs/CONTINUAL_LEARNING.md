@@ -9,7 +9,7 @@ otherwise the update automatically falls back to SFT with the KL anchor. The
 CLI `--continual-update sft` remains available for a temporary control
 experiment.
 
-Measured at scale-ladder rung 0 (659,844 params, fresh seeded init, 3 seeds):
+Measured at scale-ladder rung 0 (929,763 params, fresh seeded init, 3 seeds):
 SDFT and iSDFT do **not** beat SFT here. This is expected from the source
 papers, which report SDFT winning only once in-context learning is strong (it
 lost to SFT at 3B and won at 7B and 14B). The design stays enabled by default
@@ -43,9 +43,12 @@ KL anchor to the pre-update (base) policy. Selected explicitly with
    `KL(π_student(·|x, y_<t) || π_teacher(·|x, c, y_<t))`.
 
 Implemented in `wubu_seq_reverse_kl_grad` (`src/wubu_model.c`) which returns
-the mean reverse KL and the exact gradient with respect to the student logits
-(softcap Jacobian included), then runs the usual backward pass with the CE
-gradient zeroed (`ce_scale = 0`).
+the differentiated loss `temperature^2 * KL(softmax(z/T) || softmax(z_t/T))`
+and the exact gradient with respect to the student logits (softcap Jacobian
+included), then runs the usual backward pass with the CE gradient zeroed
+(`ce_scale = 0`). The returned value, `out_kl`, and the reported
+`sdft_reverse_kl` are all temperature-scaled, so they match the gradient at
+`--continual-sdft-temp != 1`.
 
 **iSDFT (information-proximal target + frozen-base anchor).** Per position:
 
@@ -172,12 +175,16 @@ forward passes for the teacher and do not improve accuracy at this scale.
 strict numeric regression:
 
 - reverse-KL gradient descends the loss on one parameter step; an empty
-  position mask yields exactly zero KL;
+  position mask yields exactly zero KL; the reported loss/`out_kl` equal
+  `temperature^2 * KL` and match the gradient at `temperature != 1`;
 - iSDFT targets hit `E_Q[log(T/P)] == rho · KL(T || P)` for
-  `rho ∈ {0.25, 0.5, 1.0}` and equal the teacher at `rho = 1`;
-- the ICL probe returns a finite, additive gap;
-- the gated interaction path applies SDFT/iSDFT and auto-falls back to SFT
-  below threshold;
+  `rho ∈ {0.25, 0.5, 1.0}` and the `rho = 1` target equals the teacher logits
+  (`lambda = 1`);
+- the ICL probe returns finite, positive NLLs that match an independent
+  cross-entropy recomputation, and the demonstration prefix changes the
+  teacher NLL;
+- the gated interaction path applies SDFT/iSDFT, and the ICL probe passes and
+  falls back to SFT at realistic thresholds (`gap ∓ 0.01` and the default);
 - the all-designs-on default is `isdft` with the ICL probe enabled.
 
 ## 5. Verification
@@ -193,7 +200,7 @@ make -j2 sdft_seq_eval
   --icl-threshold -1000000000 --out obj/sdft_seq_eval_forced.json
 ```
 
-`./test_sdft` passes 51/51. The pre-existing `test_continual_train` suite is
+`./test_sdft` passes 108/108. The pre-existing `test_continual_train` suite is
 pinned to `update_mode = sft` for its older contract checks; it reports the
 same 65/29 result before and after this change on current main (scale-gate
 checks driven by the newer all-designs-on model defaults).

@@ -10898,9 +10898,15 @@ double wubu_seq_reverse_kl_grad(const WuBuModel *m,
                                     NULL, NULL, glogit, NULL, 0.0f);
     free(zs);
     free(glogit);
+    /* The logit gradient above is temperature-scaled
+     * (g = T * p * (log p - log q - KL)), which is the exact gradient of
+     * T^2 * KL(softmax(z/T) || softmax(z_t/T)).  Report that differentiated
+     * loss so the returned value/out_kl match the gradient (and match
+     * wubu_seq_distill_target_grad, which also returns a T^2-scaled KL). */
     const double mean_kl = total_kl * inv_n;
-    if (out_kl) *out_kl = mean_kl;
-    return mean_kl;
+    const double scaled_kl = mean_kl * temperature * temperature;
+    if (out_kl) *out_kl = scaled_kl;
+    return scaled_kl;
 }
 
 /* ---------------- Evaluation ---------------- */

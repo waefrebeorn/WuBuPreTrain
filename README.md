@@ -983,3 +983,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
+
+- 2027-01-01: SDFT review fixes: reverse-KL reports the T^2-scaled differentiated loss (matches gradient at temp != 1), non-tautological ICL-probe/gate tests at realistic thresholds, iSDFT rho=1 teacher-endpoint assertion, docs rung-0 param count corrected ([docs/CONTINUAL_LEARNING.md](docs/CONTINUAL_LEARNING.md)).

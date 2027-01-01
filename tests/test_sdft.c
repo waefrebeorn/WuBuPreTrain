@@ -205,8 +205,71 @@ static int test_isdft_target(void)
                   "rho=%.2f t=%zu info %.6f == budget %.6f",
                   rho, t, info, want);
         }
+        if (rho == 1.0) {
+            double max_target_diff = 0.0;
+            for (size_t t = 0u; t < T; t++) {
+                if (!mask[t]) continue;
+                for (size_t v = 0u; v < V; v++) {
+                    double d = fabs((double)q[t * V + v] -
+                                    (double)teacher[t * V + v]);
+                    if (d > max_target_diff) max_target_diff = d;
+                }
+            }
+            CHECK(fabs(lam - 1.0) < 1e-4,
+                  "rho=1.00 mean tilt == 1 (teacher endpoint): %.9f", lam);
+            CHECK(max_target_diff < 2e-3,
+                  "rho=1.00 target equals teacher logits (max diff %.3e)",
+                  max_target_diff);
+        }
     }
     return 0;
+}
+
+static double ref_tail_nll(const WuBuModel *m,
+                           const uint8_t *ctx, size_t ctx_len,
+                           const uint8_t *tail, size_t tail_len)
+{
+    size_t cap = (size_t)m->cfg.ctx_len;
+    const size_t V = (size_t)m->cfg.vocab_size;
+    const uint32_t loops = (m->cfg.n_loops > 0u) ? (uint32_t)m->cfg.n_loops : 1u;
+    size_t tail_use = tail_len;
+    if (tail_use >= cap) tail_use = cap - 1u;
+    size_t ctx_use = ctx_len;
+    if (ctx_use + tail_use + 1u > cap)
+        ctx_use = (cap > tail_use + 1u) ? cap - tail_use - 1u : 0u;
+    size_t total = ctx_use + tail_use;
+    if (total < 2u) return NAN;
+    uint8_t *seq = (uint8_t *)malloc(total);
+    float *logits = (float *)malloc((total - 1u) * V * sizeof(float));
+    if (!seq || !logits) {
+        free(seq); free(logits);
+        return NAN;
+    }
+    memcpy(seq, ctx + (ctx_len - ctx_use), ctx_use);
+    memcpy(seq + ctx_use, tail, tail_use);
+    double nll = NAN;
+    if (wubu_seq_logits_all(m, seq, total - 1u, loops, logits) == 0) {
+        double sum_nll = 0.0;
+        size_t n_pred = 0u;
+        for (size_t j = 0u; j < tail_use; j++) {
+            size_t pos_idx = ctx_use + j;
+            if (pos_idx == 0u) continue;
+            const float *row = logits + (pos_idx - 1u) * V;
+            double mx = row[0];
+            for (size_t v = 1u; v < V; v++)
+                if ((double)row[v] > mx) mx = (double)row[v];
+            double sum = 0.0;
+            for (size_t v = 0u; v < V; v++)
+                sum += exp((double)row[v] - mx);
+            size_t tok = (size_t)tail[j] < V ? (size_t)tail[j] : 0u;
+            sum_nll -= ((double)row[tok] - mx - log(sum));
+            n_pred++;
+        }
+        if (n_pred > 0u) nll = sum_nll / (double)n_pred;
+    }
+    free(seq);
+    free(logits);
+    return nll;
 }
 
 static int test_icl_probe(void)
@@ -224,15 +287,61 @@ static int test_icl_probe(void)
         (const uint8_t *)demo, strlen(demo), &gap, &sn, &tn);
     CHECK(rc == WUBU_CONTINUAL_TRAIN_OK,
           "probe returns OK (rc=%d)", rc);
-    CHECK(isfinite(gap) && isfinite(sn) && isfinite(tn),
-          "probe finite: student=%.6f teacher=%.6f gap=%.6f", sn, tn, gap);
-    CHECK(fabs((sn - tn) - gap) < 1e-12,
-          "gap equals student_nll - teacher_nll");
+    CHECK(isfinite(gap) && isfinite(sn) && isfinite(tn) &&
+          sn > 0.0 && tn > 0.0,
+          "probe finite positive NLLs: student=%.6f teacher=%.6f gap=%.6f",
+          sn, tn, gap);
+    /* The demonstration prefix must actually change the teacher prediction:
+     * the teacher NLL differs from the no-demo student NLL. */
+    CHECK(fabs(sn - tn) > 1e-7,
+          "demo changes teacher NLL: student=%.6f teacher=%.6f diff=%.6f",
+          sn, tn, sn - tn);
+    /* Independent cross-entropy recomputation of both contexts. */
+    size_t prompt_len = strlen(prompt);
+    size_t demo_len = strlen(demo);
+    size_t split = demo_len / 2u;
+    if (split == 0u) split = 1u;
+    if (split >= demo_len) split = demo_len - 1u;
+    uint8_t *tctx = (uint8_t *)malloc(prompt_len + split);
+    CHECK(tctx != NULL, "reference context allocation");
+    if (tctx) {
+        memcpy(tctx, prompt, prompt_len);
+        memcpy(tctx + prompt_len, demo, split);
+        double sn_ref = ref_tail_nll(
+            &m, (const uint8_t *)prompt, prompt_len,
+            (const uint8_t *)demo + split, demo_len - split);
+        double tn_ref = ref_tail_nll(
+            &m, tctx, prompt_len + split,
+            (const uint8_t *)demo + split, demo_len - split);
+        CHECK(fabs(sn - sn_ref) < 1e-6,
+              "student NLL matches independent CE: %.6f vs %.6f", sn, sn_ref);
+        CHECK(fabs(tn - tn_ref) < 1e-6,
+              "teacher NLL matches independent CE: %.6f vs %.6f", tn, tn_ref);
+        /* Sign/threshold contract used by the gate: gap = student - teacher,
+         * so a positive gap means the demo-conditioned teacher beats the
+         * student; the gate passes exactly when gap >= threshold. */
+        double measured = sn_ref - tn_ref;
+        CHECK(fabs(gap - measured) < 1e-6,
+              "gap equals independent student-teacher NLL diff: %.6f vs %.6f",
+              gap, measured);
+        CHECK((gap >= 0.0) == (sn >= tn),
+              "gap sign consistent with student-teacher ordering");
+        CHECK((gap >= cfg.icl_gap_threshold) ==
+                  (measured >= cfg.icl_gap_threshold),
+              "threshold comparison agrees with independent gap "
+              "(gap=%.6f threshold=%.6f)", gap, cfg.icl_gap_threshold);
+        free(tctx);
+    }
     wubu_free(&m);
     return 0;
 }
 
-static int run_mode_interaction(bool isdft, bool expect_fallback)
+/* probe_case: 0 = probe disabled, 1 = probe enabled and passing with a
+ * realistic threshold (just below the measured gap), 2 = probe enabled and
+ * failing with a realistic threshold (just above the measured gap),
+ * 3 = default threshold (whichever branch it selects, the recorded result
+ * must agree with the measured gap). */
+static int run_mode_interaction(bool isdft, int probe_case)
 {
     WuBuModel m;
     init_tiny(&m, 7777u);
@@ -241,10 +350,24 @@ static int run_mode_interaction(bool isdft, bool expect_fallback)
     cfg.scale_enabled = false;
     cfg.update_mode = isdft ? WUBU_CONTINUAL_UPDATE_ISDFT
                             : WUBU_CONTINUAL_UPDATE_SDFT;
-    cfg.icl_probe_enabled = expect_fallback;
-    if (expect_fallback) cfg.icl_gap_threshold = 1e9;
     cfg.sdft_max_tokens = 6u;
     cfg.adapt_steps = 1u;
+
+    double measured_gap = 0.0;
+    if (probe_case != 0) {
+        int prc = wubu_continual_icl_probe(
+            &m, &cfg, (const uint8_t *)k_payload, strlen(k_payload),
+            (const uint8_t *)k_response, strlen(k_response),
+            &measured_gap, NULL, NULL);
+        CHECK(prc == WUBU_CONTINUAL_TRAIN_OK,
+              "pre-measured ICL gap rc=%d gap=%.6f", prc, measured_gap);
+        cfg.icl_probe_enabled = true;
+        if (probe_case == 1) cfg.icl_gap_threshold = measured_gap - 0.01;
+        else if (probe_case == 2) cfg.icl_gap_threshold = measured_gap + 0.01;
+        /* probe_case 3 keeps the default realistic threshold. */
+    } else {
+        cfg.icl_probe_enabled = false;
+    }
 
     WuBuContinualSession sess;
     wubu_continual_session_init(&sess);
@@ -263,19 +386,16 @@ static int run_mode_interaction(bool isdft, bool expect_fallback)
         &m, &cfg, &inter, (const uint8_t *)k_canary_text,
         strlen(k_canary_text), NULL, 0u, &sess, &res);
     CHECK(rc == WUBU_CONTINUAL_TRAIN_OK,
-          "mode=%s interaction returns OK (rc=%d)", isdft ? "isdft" : "sdft", rc);
+          "mode=%s probe_case=%d interaction returns OK (rc=%d)",
+          isdft ? "isdft" : "sdft", probe_case, rc);
     CHECK(res.admitted, "interaction admitted");
     int budget_ok = 1;
     for (size_t i = 0u; i < m.n_params; i++)
         if (!isfinite((double)m.params[i])) budget_ok = 0;
     CHECK(budget_ok, "weights remain finite after shadow update/rollback");
-    if (expect_fallback) {
-        CHECK(res.icl_probe_evaluated, "ICL probe evaluated");
-        CHECK(!res.icl_probe_passed,
-              "ICL gap %.6f below threshold 1e9", res.icl_gap);
-        CHECK(res.update_mode_used == WUBU_CONTINUAL_UPDATE_SFT,
-              "auto-fallback to SFT (used=%d)", res.update_mode_used);
-    } else {
+
+    if (probe_case == 0) {
+        CHECK(!res.icl_probe_evaluated, "ICL probe disabled");
         CHECK(res.update_mode_used ==
                   (isdft ? WUBU_CONTINUAL_UPDATE_ISDFT
                          : WUBU_CONTINUAL_UPDATE_SDFT),
@@ -284,6 +404,40 @@ static int run_mode_interaction(bool isdft, bool expect_fallback)
               "sampled %zu on-policy tokens", res.sdft_sampled_tokens);
         CHECK(isfinite(res.sdft_reverse_kl),
               "self-distillation KL finite: %.6f", res.sdft_reverse_kl);
+    } else {
+        CHECK(res.icl_probe_evaluated, "ICL probe evaluated");
+        CHECK(fabs(res.icl_gap - measured_gap) < 1e-12,
+              "in-loop probe gap %.9f matches pre-measured %.9f",
+              res.icl_gap, measured_gap);
+        int expect_pass = (res.icl_gap >= cfg.icl_gap_threshold);
+        CHECK(res.icl_probe_passed == expect_pass,
+              "probe pass flag %d matches gap %.6f vs threshold %.6f",
+              (int)res.icl_probe_passed, res.icl_gap,
+              cfg.icl_gap_threshold);
+        if (probe_case == 1) {
+            CHECK(res.icl_probe_passed,
+                  "probe passes realistic threshold %.6f < gap %.6f",
+                  cfg.icl_gap_threshold, res.icl_gap);
+        }
+        if (probe_case == 2) {
+            CHECK(!res.icl_probe_passed,
+                  "probe fails realistic threshold %.6f > gap %.6f",
+                  cfg.icl_gap_threshold, res.icl_gap);
+        }
+        if (expect_pass) {
+            CHECK(res.update_mode_used ==
+                      (isdft ? WUBU_CONTINUAL_UPDATE_ISDFT
+                             : WUBU_CONTINUAL_UPDATE_SDFT),
+                  "probe pass keeps update mode %d", res.update_mode_used);
+            CHECK(res.sdft_sampled_tokens == cfg.sdft_max_tokens,
+                  "sampled %zu on-policy tokens", res.sdft_sampled_tokens);
+            CHECK(isfinite(res.sdft_reverse_kl),
+                  "self-distillation KL finite: %.6f",
+                  res.sdft_reverse_kl);
+        } else {
+            CHECK(res.update_mode_used == WUBU_CONTINUAL_UPDATE_SFT,
+                  "auto-fallback to SFT (used=%d)", res.update_mode_used);
+        }
     }
     wubu_free(&m);
     return 0;
@@ -292,10 +446,14 @@ static int run_mode_interaction(bool isdft, bool expect_fallback)
 static int test_gated_modes(void)
 {
     printf("\n=== Test 4: SDFT/iSDFT wired through gated interaction + fallback ===\n");
-    run_mode_interaction(false, false);
-    run_mode_interaction(true, false);
-    run_mode_interaction(false, true);
-    run_mode_interaction(true, true);
+    run_mode_interaction(false, 0);
+    run_mode_interaction(true, 0);
+    run_mode_interaction(false, 1);
+    run_mode_interaction(true, 1);
+    run_mode_interaction(false, 2);
+    run_mode_interaction(true, 2);
+    run_mode_interaction(false, 3);
+    run_mode_interaction(true, 3);
     return 0;
 }
 
@@ -317,6 +475,79 @@ static int test_enabled_default(void)
     return 0;
 }
 
+static int test_temperature_scaling(void)
+{
+    printf("\n=== Test 6: reverse-KL loss matches temperature-scaled gradient ===\n");
+    WuBuModel m;
+    init_tiny(&m, 9091u);
+    const size_t V = (size_t)m.cfg.vocab_size;
+    const uint32_t loops = (m.cfg.n_loops > 0u) ? (uint32_t)m.cfg.n_loops : 1u;
+    uint8_t tokens[12];
+    for (size_t i = 0u; i < sizeof(tokens); i++)
+        tokens[i] = (uint8_t)(17u + (i * 5u) % 60u);
+    const size_t T = 8u;
+    float *student = (float *)calloc(T * V, sizeof(float));
+    float *teacher = (float *)calloc(T * V, sizeof(float));
+    if (!student || !teacher ||
+        wubu_seq_logits_all(&m, tokens, T, loops, student) != 0) {
+        free(student); free(teacher);
+        CHECK(0, "setup: student logits unavailable");
+        return -1;
+    }
+    for (size_t i = 0u; i < T * V; i++)
+        teacher[i] = student[i] + 0.3f * sinf((float)i * 0.37f + 0.5f);
+
+    const double temp = 2.5;
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    if (!grad) {
+        free(student); free(teacher);
+        CHECK(0, "setup: grad allocation failed");
+        return -1;
+    }
+    double out_kl = 0.0;
+    double loss = wubu_seq_reverse_kl_grad(
+        &m, tokens, T, loops, teacher, NULL, temp, grad, NULL, &out_kl);
+    CHECK(isfinite(loss) && loss > 0.0,
+          "temperature-scaled reverse-KL loss finite: %.6f", loss);
+
+    /* Independent reference: mean KL(softmax(z_s/T) || softmax(z_t/T)). */
+    double invT = 1.0 / temp;
+    double ref_kl = 0.0;
+    for (size_t t = 0u; t < T; t++) {
+        double zs[1024], zt[1024];
+        double max_s = -1e300, max_t = -1e300;
+        for (size_t v = 0u; v < V && v < 1024u; v++) {
+            zs[v] = (double)student[t * V + v] * invT;
+            zt[v] = (double)teacher[t * V + v] * invT;
+            if (zs[v] > max_s) max_s = zs[v];
+            if (zt[v] > max_t) max_t = zt[v];
+        }
+        double sum_s = 0.0, sum_t = 0.0;
+        for (size_t v = 0u; v < V && v < 1024u; v++) {
+            sum_s += exp(zs[v] - max_s);
+            sum_t += exp(zt[v] - max_t);
+        }
+        double kl = 0.0;
+        for (size_t v = 0u; v < V && v < 1024u; v++) {
+            double lp = zs[v] - max_s - log(sum_s);
+            double lq = zt[v] - max_t - log(sum_t);
+            kl += exp(lp) * (lp - lq);
+        }
+        ref_kl += kl;
+    }
+    ref_kl /= (double)T;
+    double want = temp * temp * ref_kl;
+    CHECK(fabs(loss - want) < 1e-4,
+          "reported loss equals T^2*KL (T=%.2f): got %.6f want %.6f"
+          " (unscaled KL %.6f)", temp, loss, want, ref_kl);
+    CHECK(fabs(out_kl - want) < 1e-4,
+          "reported out_kl equals differentiated loss: %.6f vs %.6f",
+          out_kl, want);
+
+    free(student); free(teacher); free(grad);
+    return 0;
+}
+
 int main(void)
 {
     test_reverse_kl_descent();
@@ -324,6 +555,7 @@ int main(void)
     test_icl_probe();
     test_gated_modes();
     test_enabled_default();
+    test_temperature_scaling();
     printf("\nSDFT TESTS: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
