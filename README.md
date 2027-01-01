@@ -945,3 +945,5 @@ Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md).
 
 - 2026-12-31: folded into main: swarm-l260-math-entailment-cone-aux-loss, swarm-l241-port-46230d0c, swarm-l271-math-ball-flow-matching-aux-fix.
+
+- 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
