@@ -187,3 +187,10 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 
 - 2027-01-01: GPU link fix. `wubu_hierarchy_span_pairs` moved to `src/wubu_hierarchy_spans.c` and linked into `libwubu_gpu.a` by `scripts/build_wubu_gpu.sh` (unblocks the laptop CUDA build after entail-cone 60c08d6).
 - 2027-01-01: hyp-geom review fix (387bb30) CPU RoPE curvature grad + shared CUDA/CPU YaRN frequency helper + fail-closed A/B harness. Rerun the matched-token A/B on the RTX 5050: `python3 scripts/wubu_hyp_geom_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --domain wubu=data/wubu_val.txt --domain fineweb=val_fineweb_edu.txt --seeds 42,43,44 --tokens 2000000 --batch 16 --gpu-backend cuda --steps 977 --out checkpoints/hyp_geom_ab/results.json --pareto` (3 arms x 3 seeds, 2,000,896 tok/seed, exits nonzero if any cell is unmatched).
+- swarm_l277_math_entailment_cone_aux_loss_fix: GOAL G1 | OUTCOME win | METRIC entail_cone_contract_consistency 0 -> 1 (worker-reported)
+- swarm_l294_beast_box_absorb_fix: GOAL G1 | OUTCOME neutral | METRIC hebb_defects_open 5 -> 0 (worker-reported)
+- swarm_l279_math_ball_contrastive_infonce_loss_fix: GOAL G1 | OUTCOME win | METRIC ball_infonce_gate_checks 6 -> 12 (worker-reported)
+- swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
+- swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+- swarm_l341_port_54c44a36: GOAL G5 | OUTCOME neutral | METRIC ckpt_load_failures_after_merge 1 -> 0 (merge of 54c44a3 clean, make wubu-fast ok, check_all_headers 133 gates ok, test_math_inventory_refs 10/10 ok) (worker-reported)
