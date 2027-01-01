@@ -13,7 +13,7 @@ Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars ex
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; hierarchy-span spans, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
 
-Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
+Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, on by default; CPU+CUDA curvature gradient, shared YaRN frequency helper, fail-closed checkpoint field check; matched-token GPU A/B kept as reported): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
 - **E/H product head split A/B (negative, G1)** — [`docs/PRODUCT_HEAD_SPLIT_AB.md`](docs/PRODUCT_HEAD_SPLIT_AB.md): matched-token T4 A/B from the live Grok checkpoint; split 7.9715 BPC vs baseline 2.4115 (paired delta +5.5600, CI95 +5.4886..+5.6314); stays disabled.
 

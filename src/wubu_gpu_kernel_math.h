@@ -68,6 +68,49 @@ WUBU_KMATH_QUAL double wubu_kmath_delta_floor(double v)
     return (v > 0.0) ? v : (double)FLT_MIN;
 }
 
+/* Effective rotary frequency for the curvature-aware Riemannian RoPE.  Shared
+ * verbatim by the CPU reference (src/wubu_model.c) and the CUDA/HIP hyp-rope
+ * kernels so a YaRN/long-context config rotates identically on every device.
+ * All context/YaRN fields are runtime arguments (no baked constants besides
+ * the documented YaRN beta thresholds and the 128-token legacy fallback). */
+WUBU_KMATH_QUAL double wubu_kmath_hyp_rope_eff_freq(double rope_base, double ctx_scale,
+                                                    double yarn_scale, double yarn_orig_ctx,
+                                                    double fallback_ctx, double max_ctx,
+                                                    double d_head, double j,
+                                                    double *amp_out)
+{
+    double scale = (ctx_scale > 0.0) ? ctx_scale : 1.0;
+    double orig_ctx = (yarn_orig_ctx > 0.0) ? yarn_orig_ctx
+                                            : (fallback_ctx > 0.0 ? fallback_ctx : 128.0);
+    double dyn_s = (yarn_scale > 1.0) ? yarn_scale : 1.0;
+    if (max_ctx > 0.0 && max_ctx > orig_ctx && orig_ctx > 0.0) {
+        double needed = max_ctx / orig_ctx;
+        if (needed > dyn_s) dyn_s = needed;
+    }
+    const int use_yarn = (dyn_s > 1.0);
+    const double ys = use_yarn ? dyn_s : 1.0;
+    const double amp = use_yarn ? (0.1 * log(ys) + 1.0) : 1.0;
+    const double beta_fast = 32.0;
+    const double beta_slow = 1.0;
+    double eff_base = rope_base;
+    if (use_yarn && ys > 4.0 && d_head > 2.0) {
+        double ntk_exp = d_head / (d_head - 2.0);
+        eff_base = eff_base * pow(ys * 0.5, ntk_exp * 0.25);
+    }
+    double base_freq = pow(eff_base, -2.0 * j / d_head);
+    double freq = base_freq / scale;
+    if (use_yarn) {
+        double wavelength = 6.28318530717958647692528676655900577 / base_freq;
+        double ratio = orig_ctx / wavelength;
+        double gamma = (ratio - beta_slow) / (beta_fast - beta_slow);
+        if (gamma < 0.0) gamma = 0.0;
+        if (gamma > 1.0) gamma = 1.0;
+        freq = ((1.0 - gamma) * (base_freq / ys) + gamma * base_freq) / scale;
+    }
+    if (amp_out) *amp_out = amp;
+    return freq;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Per-element / per-row kernel math                                          */
 /* ------------------------------------------------------------------------- */
