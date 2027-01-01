@@ -187,6 +187,10 @@ int wubu_gpu_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
  * forward over the batch; the batched path skips it unless enabled here.
  * `wubu_gpu_trainer_step` always computes it. */
 int wubu_gpu_trainer_set_recompute_loss(WuBuGpuTrainer *tr, int enabled);
+/* Switch the Ball VAE bottleneck between the training reparameterization
+ * (z = exp_0(log_0(mu) + sigma*eps)) and the deterministic bottleneck mean
+ * z = mu used for eval/decode.  Off by default (sampling). */
+int wubu_gpu_trainer_set_ball_vae_eval_mean(WuBuGpuTrainer *tr, int enabled);
 /* Configure the WuBuMath conformal optimizer terms on the device trainer:
  * LR damping `(1 - c x^2)^exp` (exp <= 0 disables) and boundary-invariant
  * per-coordinate tangent clipping to `max_tangent_norm` (<= 0 disables). */
@@ -320,6 +324,7 @@ int wubu_cuda_trainer_step_batch(WuBuGpuTrainer *tr, const uint8_t *tokens,
                                  const WuBuAdamWConfig *adamw_cfg,
                                  WuBuGpuModelStepResult *out);
 int wubu_cuda_trainer_set_after_loss(WuBuGpuTrainer *tr, int enabled);
+int wubu_cuda_trainer_set_ball_vae_eval_mean(WuBuGpuTrainer *tr, int enabled);
 int wubu_cuda_trainer_set_conformal(WuBuGpuTrainer *tr, int conformal_lr,
                                     double conformal_lr_exp, int clip_boundary,
                                     double max_tangent_norm, double curvature,

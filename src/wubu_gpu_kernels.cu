@@ -5385,6 +5385,7 @@ struct WuBuGpuTrainer {
     double ball_flow_weight, ball_flow_noise;
     double *d_bf_mu, *d_bf_vt, *d_bf_vp, *d_bf_xr, *d_bf_path;
     int ball_vae_on;
+    int ball_vae_eval_mean;
     double ball_vae_weight, ball_vae_sigma;
     double *d_vae_mu, *d_vae_vnoise, *d_vae_xr;
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
@@ -6947,11 +6948,14 @@ __global__ void wubu_t_ball_flow_bwd_kernel(
     (void)bf_mu;
 }
 
-/* Hyperbolic VAE variational bottleneck on the final hidden state. */
+/* Hyperbolic VAE variational bottleneck on the final hidden state.
+ * `sample != 0`: reparameterize z = exp_0(log_0(mu) + sigma*eps) and add the
+ * closed-form prior KL.  `sample == 0`: deterministic bottleneck mean z = mu
+ * (eval/decode parity with the CPU grad_accum == NULL branch); no KL is added. */
 __global__ void wubu_t_ball_vae_fwd_kernel(
     float *xf, double *vae_mu, double *vae_vnoise, double *vae_xr,
     size_t rows, size_t D, double c, double sigma, double weight,
-    uint64_t seed, double *d_loss)
+    uint64_t seed, double *d_loss, int sample)
 {
     if (D > WUBU_BF_MAXD) return;
     size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -6970,21 +6974,30 @@ __global__ void wubu_t_ball_vae_fwd_kernel(
     wubu_bf_smooth_project(c, xr, mu, D);
     wubu_bf_log_zero(c, mu, u, D);
     uint64_t tok_seed = seed ^ ((uint64_t)r * 0x9E3779B97F4A7C15ULL);
-    for (size_t j = 0; j < D; j++) {
-        vn[j] = s * wubu_bf_normal(tok_seed, j);
-        v[j] = u[j] + vn[j];
+    if (sample) {
+        for (size_t j = 0; j < D; j++) {
+            vn[j] = s * wubu_bf_normal(tok_seed, j);
+            v[j] = u[j] + vn[j];
+        }
+        wubu_bf_exp_zero(c, v, z, D);
+    } else {
+        for (size_t j = 0; j < D; j++) {
+            vn[j] = 0.0;
+            z[j] = mu[j];
+        }
     }
-    wubu_bf_exp_zero(c, v, z, D);
-    double un2 = 0.0;
-    for (size_t j = 0; j < D; j++) un2 += u[j] * u[j];
-    double kl = 0.5 * ((double)D * s2 + un2 - (double)D
-                       - (double)D * log(s2));
+    if (sample) {
+        double un2 = 0.0;
+        for (size_t j = 0; j < D; j++) un2 += u[j] * u[j];
+        double kl = 0.5 * ((double)D * s2 + un2 - (double)D
+                           - (double)D * log(s2));
+        atomicAdd(d_loss, weight * kl / (double)rows);
+    }
     for (size_t j = 0; j < D; j++) {
         vae_mu[r * D + j] = mu[j];
         vae_vnoise[r * D + j] = vn[j];
         xf[r * D + j] = (float)z[j];
     }
-    atomicAdd(d_loss, weight * kl / (double)rows);
 }
 
 __global__ void wubu_t_ball_vae_bwd_kernel(
@@ -7346,7 +7359,7 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             wubu_t_ball_vae_fwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
                 tr->d_xf, tr->d_vae_mu, tr->d_vae_vnoise, tr->d_vae_xr,
                 rows, D, vc, tr->ball_vae_sigma, tr->ball_vae_weight,
-                vseed, tr->d_scalar);
+                vseed, tr->d_scalar, tr->ball_vae_eval_mean ? 0 : 1);
             if (cuda_launch_checked() != 0) return -1;
         }
         if (tr->geo_on) {
@@ -7480,15 +7493,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             tr->d_dxf, tr->d_entail_dxf, nd);
         if (cuda_launch_checked() != 0) return -1;
     }
-    if (tr->ball_vae_on) {
-        const double vc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
-        wubu_t_ball_vae_bwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
-            tr->d_vae_mu, tr->d_vae_vnoise, tr->d_vae_xr,
-            tr->d_dxf, rows, D, vc, tr->ball_vae_weight);
-        if (cuda_launch_checked() != 0) return -1;
-    }
-
-    cudaMemsetAsync(tr->d_dx, 0, RD * sizeof(float));
+    /* Ball-InfoNCE also consumes the sampled latent xf (z), so its gradient
+     * must be accumulated before the VAE backward pulls dL/dz through
+     * exp_0/log_0. */
     if (tr->ball_infonce_on) {
         const size_t K = (T - 1u) / (size_t)tr->ball_infonce_stride;
         if (K >= 2u) {
@@ -7504,6 +7511,15 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             if (cuda_launch_checked() != 0) return -1;
         }
     }
+    if (tr->ball_vae_on) {
+        const double vc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
+        wubu_t_ball_vae_bwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
+            tr->d_vae_mu, tr->d_vae_vnoise, tr->d_vae_xr,
+            tr->d_dxf, rows, D, vc, tr->ball_vae_weight);
+        if (cuda_launch_checked() != 0) return -1;
+    }
+
+    cudaMemsetAsync(tr->d_dx, 0, RD * sizeof(float));
     if (tr->hyp_rmsnorm) {
         wubu_t_hyp_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
             tr->d_x + L * RD, tr->d_params + tr->off_ln_f, tr->d_rrmsf, tr->d_dxf,
@@ -9005,6 +9021,16 @@ extern "C" int wubu_cuda_trainer_set_after_loss(WuBuGpuTrainer *tr, int enabled)
 {
     if (!tr) return -1;
     tr->recompute_after = (enabled != 0) ? 1 : 0;
+    return 0;
+}
+
+/* Switch the VAE bottleneck between the training reparameterization (sample)
+ * and the deterministic bottleneck mean z = mu used for eval/decode. */
+extern "C" int wubu_cuda_trainer_set_ball_vae_eval_mean(WuBuGpuTrainer *tr,
+                                                        int enabled)
+{
+    if (!tr) return -1;
+    tr->ball_vae_eval_mean = (enabled != 0) ? 1 : 0;
     return 0;
 }
 

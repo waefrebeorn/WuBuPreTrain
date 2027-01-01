@@ -1451,6 +1451,17 @@ int wubu_gpu_trainer_set_recompute_loss(WuBuGpuTrainer *tr, int enabled)
     return -2;
 }
 
+int wubu_gpu_trainer_set_ball_vae_eval_mean(WuBuGpuTrainer *tr, int enabled)
+{
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_trainer_set_ball_vae_eval_mean(tr, enabled);
+    }
+#endif
+    (void)tr; (void)enabled;
+    return -2;
+}
+
 int wubu_gpu_trainer_set_conformal(WuBuGpuTrainer *tr, int conformal_lr,
                                    double conformal_lr_exp, int clip_boundary,
                                    double max_tangent_norm, double curvature,
