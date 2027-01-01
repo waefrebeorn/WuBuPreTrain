@@ -170,6 +170,27 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
 - swarm_l255_hermes_8258803420: GOAL G4 | OUTCOME win | METRIC hybrid_ssm_model_fd_max_abs 1.876548e-01 -> 9.055726e-07 (worker-reported)
 - swarm_l270_math_multihop_ball_message_passing_fix: GOAL G1 | OUTCOME win | METRIC hop_backward_regression_failures 3 -> 0 (worker-reported)
+- Fix failing gate F1
+- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
+- Fix failing gate AJ (editing src/wubu_model.c, src/wubu_wizard_distill.c)
+- Fix review findings: Follow up Hermes: stack-winners (editing src/wubu_model.c)
+- Fix failing gate R
+- Fix failing gate AH (editing docs/FASTPATH.md, include/wubu_fastpath.h, src/wubu_ball_attn.c, src/wubu_curv_moe.c, src/wubu_euclidparam.c)
+- Fold swarm-l249-math-ball-contrastive-infonce-loss into main
+- Follow up Hermes: laptop-train
+- Fix failing gate X (editing src/wubu_model.c, src/wubu_wizard_shard.c, src/wubu_wizard_train.c)
+- Fix review findings: Intrinsic Poincare RMSNorm and positional rotation
+- Fold swarm-l273-all-designs-on-fix into main
+- Fix failing gate CN (editing src/wubu_model.c)
+- Fix failing gate AT (editing tests/test_live_rl.c)
+- Fix failing gate AU (editing README.md, docs/DORY_MOTHER_SEED_LIVE.md, tests/test_mother_seed_live.c)
+- Fold swarm-l244-math-attn-entropy-collapse-guard into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
+- Fix review findings: Make trunk refuse merges that break the CUDA link (editing README.md, docs/GPU_AND_DORY_READINESS.md, docs/NOW.md, scripts/build_wubu_gpu.sh, scripts/check_all_headers.sh)
+- Fix review findings: Shared input-output geodesic vocabulary decoding
+- Fix review findings: Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/math/THEORY_INVENTORY.md, research/math_cards_theory.json)
+
+## Recent results
+- swarm_l256_audit_G_1798732547: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.93e-01 -> 9.54e-07 (worker-reported)
 - swarm_l269_math_ball_euclidparam_projection_fix: GOAL G1 | OUTCOME neutral | METRIC test_euclidparam_model_failures 9 -> 0 (worker-reported)
 - swarm_l275_gap_round_2: GOAL G7 | OUTCOME neutral | METRIC g7_top5_uncovered_gaps_with_round2_recipe 0 -> 5 (worker-reported)
 - swarm_l271_math_ball_flow_matching_aux_fix: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 16 -> 28 (worker-reported)
