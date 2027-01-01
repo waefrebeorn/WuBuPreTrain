@@ -953,3 +953,5 @@ Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/
 ## Training
 
 All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes. See [docs/LAPTOP_TRAINER.md](docs/LAPTOP_TRAINER.md).
+
+- 2027-01-01: GPU link gate: libwubu_gpu.a host helpers are auto-derived from the kernel device object and link-checked in build_wubu_gpu.sh and trunk.py (scripts/wubu_gpu_link_check.sh).
