@@ -275,3 +275,5 @@
 
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; build green, `test_all_designs_on` 30/0.
+
+- 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
