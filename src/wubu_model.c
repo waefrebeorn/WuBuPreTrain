@@ -16089,6 +16089,11 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_bigram_emb != SIZE_MAX) {
         ADD_TENSOR("bigram_emb", m->off_bigram_emb, 1024u * D);
     }
+    if (m->off_flow_w != SIZE_MAX) {
+        ADD_TENSOR("flow_w",  m->off_flow_w,  D * D);
+        ADD_TENSOR("flow_b",  m->off_flow_b,  D);
+        ADD_TENSOR("flow_wt", m->off_flow_wt, D);
+    }
     if (m->off_ngram_emb != SIZE_MAX) {
         ADD_TENSOR("ngram_emb", m->off_ngram_emb, 3u * (size_t)m->cfg.ngram_buckets * D);
     }
@@ -17794,6 +17799,28 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
     }
 
+    /* Pre-ball-flow checkpoints lack the flow_w/flow_b/flow_wt tensors.  The
+     * all-designs model still allocates them and wubu_init zeroes them
+     * deterministically, so accept that canonical default instead of flagging
+     * them newly initialized (which would fail the strict checkpoint gate and
+     * leave old checkpoints unloadable). */
+    bool legacy_flow_defaulted = false;
+    for (size_t r = 0; r < n_model_refs; r++) {
+        if (refs[r].is_opt || refs[r].loaded) continue;
+        if (strcmp(refs[r].name, "flow_w") == 0 ||
+            strcmp(refs[r].name, "flow_b") == 0 ||
+            strcmp(refs[r].name, "flow_wt") == 0) {
+            memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
+            refs[r].loaded = true;
+            loaded_weights++;
+            legacy_flow_defaulted = true;
+        }
+    }
+    if (legacy_flow_defaulted) {
+        fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks ball-flow tensors; zero-initialized them\n",
+                path_label);
+    }
+
     size_t newly_init = (n_weight_refs >= loaded_weights) ? (n_weight_refs - loaded_weights) : 0u;
     if (skipped_extra > 0u) {
         fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized, %zu skipped\n",
@@ -17829,12 +17856,18 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     m->mother_seed_tensors_absorbed = stored_mseed_tensors;
     m->mother_seed_spectral_energy  = stored_mseed_energy;
     /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present.
-     * Incompatible optimizer state is dropped to a cold optimizer so weight
-     * evaluation/resume remains available without trusting mismatched state. */
+     * This runs for warm-start/migration loads too: a config override may
+     * change the layout (resetting the optimizer when the element count
+     * differs) but a right-sized optimizer with a stale digest must still fail
+     * unless missing weight blocks were genuinely newly initialized.
+     * Incompatible legacy-layout optimizer state is dropped to a cold optimizer
+     * so weight evaluation/resume remains available without trusting mismatched
+     * state. */
     const bool legacy_layout =
+        legacy_flow_defaulted ||
         !has_geodesic_decode_kv || !has_ssm_mask_kv || !has_curv_moe_experts_kv ||
         !has_lorentz_readout_kv || !has_nest_transition_kv || !has_curv_router_kv;
-    if (has_opt_state && has_opt_hashes && override_cfg == NULL && m->opt_m && m->opt_v) {
+    if (has_opt_state && has_opt_hashes && m->opt_m && m->opt_v) {
         if (stored_opt_nelems != (uint64_t)m->n_params) {
             fprintf(stderr, "[wubu_load] %s: optimizer element count %llu != model %zu; resetting optimizer state\n",
                     path_label, (unsigned long long)stored_opt_nelems, m->n_params);
