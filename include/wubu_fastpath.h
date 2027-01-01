@@ -101,6 +101,17 @@ int wubu_fastpath_online_softmax_f32(const WuBuFastPathCfg *cfg,
                                      const float *x, float *out, size_t n,
                                      double *out_lse);
 
+/* Fused geodesic distance logits (double precision hyperbolic readout).
+ *   p_t = exp_map_0(sqrt(c) * xf_t / sqrt(D)), e_v = exp_map_0(sqrt(c) * emb_v)
+ *   logits[t,v] = -d^2(p_t, e_v) / tau   (d^2 clamped to max_d2)
+ * Lifting and the pairwise distance reduction dispatch on cfg->isa; the
+ * scalar path is the portable C11 reference. Returns 0 on success. */
+int wubu_fastpath_geo_logits_f32(const WuBuFastPathCfg *cfg,
+                                 const float *xf, const float *emb,
+                                 size_t T, size_t V, size_t D,
+                                 double c, double tau, double max_d2,
+                                 float *logits);
+
 /* BitBall int4/int8 fused GEMM: consumes the packed WuBuBitBallMatrix weights
  * directly (no fp32 weight expansion) and dispatches the activation width via
  * cfg->act_bits (4 or 8). y[r] = sum_c dequant(W)[r,c] * quant_act(x)[c]. */

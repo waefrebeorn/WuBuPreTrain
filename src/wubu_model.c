@@ -4315,8 +4315,17 @@ static int wubu_geo_lift_points(double sqrtc, const float *src, size_t n, size_t
 
 static int wubu_geo_logits_fwd(const float *xf, const float *emb,
                                size_t T, size_t V, size_t D,
-                               double c, double tau, double max_d2, float *logits)
+                               double c, double tau, double max_d2, float *logits,
+                               uint32_t fastpath)
 {
+    if (fastpath != 0u) {
+        WuBuFastPathCfg fp;
+        wubu_model_fastpath_cfg(&fp, D);
+        fp.isa = WUBU_FASTPATH_AUTO;
+        if (wubu_fastpath_geo_logits_f32(&fp, xf, emb, T, V, D, c, tau, max_d2,
+                                         logits) == 0)
+            return 0;
+    }
     const double sqrtc = sqrt(c);
     const double inv_sqrtc = 1.0 / sqrtc;
     double *xt = (double *)malloc(T * D * sizeof(double));
@@ -8261,7 +8270,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
         (void)wubu_geo_logits_fwd(xf, emb_geo, T, V, D, g_curv, g_tau,
-                                  wubu_geo_max_sqdist(&m->cfg), logits);
+                                  wubu_geo_max_sqdist(&m->cfg), logits,
+                                  m->cfg.fastpath);
         free(emb_geo_map);
     } else if (lm_factor) {
         const size_t Rlm = (size_t)m->cfg.lm_rank;
@@ -15123,7 +15133,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
           float *egm = wubu_ep_embed_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
           if (egm) eg = egm;
           (void)wubu_geo_logits_fwd(xn, eg, 1u, V, D, g_curv, g_tau,
-                                    wubu_geo_max_sqdist(&m->cfg), out_logits_256);
+                                    wubu_geo_max_sqdist(&m->cfg), out_logits_256,
+                                    m->cfg.fastpath);
           free(egm); }
     } else if (lm_factor) {
         const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -15154,7 +15165,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
               float *egm = wubu_ep_embed_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
               if (egm) eg = egm;
               (void)wubu_geo_logits_fwd(xn, eg, 1u, V, D, g_curv, g_tau,
-                                        wubu_geo_max_sqdist(&m->cfg), mid_logits);
+                                        wubu_geo_max_sqdist(&m->cfg), mid_logits,
+                                        m->cfg.fastpath);
               free(egm); }
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
