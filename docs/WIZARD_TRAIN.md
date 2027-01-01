@@ -183,6 +183,16 @@ from `min_bpc_gain` and `min_retention_bpc_gain`. NaN/Inf margins are rejected.
 A negative threshold deliberately accepts absorption drift for a warm-start;
 nothing is hardcoded.
 
+The trainer also guards the absorption step itself: after
+`wubu_wizard_train_absorb()`, it probes the student on the training corpus
+before and after the embedding update and rolls the absorption back (restoring
+the pre-absorption embeddings and mother-seed provenance) when the
+post-absorption student scores worse. Absorbed rows therefore only land when
+they do not regress on the probe (`absorb_bpc_gain >= 0` for the gate run, and
+the regressing teacher slice is rejected with `rows_absorbed = 0`). The
+five-seed table below is the pre-guard measurement kept for history; that drift
+is what the guard now removes.
+
 Five-seed measurement using the gate geometry and one seed-42 teacher shard
 (`--d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64
 --batch 2 --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001`), per

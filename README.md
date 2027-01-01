@@ -992,3 +992,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
+- 2027-01-01: wizard absorption trust-region guard restores the pre-absorb student when a teacher slice regresses it; Gate X absorb_gain -0.0946 -> 0.0000 (bpc_gain 3.67), test_wizard_train 186/0 ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).
