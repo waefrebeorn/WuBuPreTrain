@@ -818,6 +818,10 @@ size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
                                  uint32_t *parent_start, uint32_t *parent_end,
                                  uint32_t *child_start, uint32_t *child_end,
                                  size_t max_pairs);
+double wubu_entail_cone_seq_loss_grad(const WuBuConfig *cfg,
+                                      const uint8_t *tokens, size_t T,
+                                      size_t D, const float *xf,
+                                      float *dxf, double curvature);
 
 int wubu_eval_bytes(const WuBuModel *m,
                          const uint8_t *data,

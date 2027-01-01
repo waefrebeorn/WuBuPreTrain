@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -56,6 +57,46 @@ static void test_contract(void)
     CHECK(wubu_entail_cone_entailed_f64(c, 0.5, parent, offaxis, D) == 0,
           "off-axis child must not be entailed at explicit aperture 0.5");
 
+    /* The reported aperture must be the same half-angle the automatic gate
+     * enforces: feeding aperture() back into the predicate must reproduce the
+     * auto-aperture decision for every child angle. */
+    {
+        enum { NS = 64 };
+        int mismatches = 0;
+        for (int k = 0; k < NS; k++) {
+            double ang = (1.57079632679489661923 * (double)k) / (double)(NS - 1);
+            float child[D];
+            memset(child, 0, sizeof(child));
+            child[0] = (float)(0.30 * cos(ang));
+            child[1] = (float)(0.30 * sin(ang));
+            int auto_g = wubu_entail_cone_entailed_f64(c, 0.0, parent, child, D);
+            int manual_g = wubu_entail_cone_entailed_f64(c, ap, parent, child, D);
+            if (auto_g != manual_g) mismatches++;
+        }
+        CHECK(mismatches == 0,
+              "aperture() %.9f disagrees with auto gate in %d/%d angles",
+              ap, mismatches, NS);
+    }
+
+    /* Boundary: child placed exactly at angle = aperture() is entailed, and a
+     * child just outside that angle is not. */
+    {
+        float inside[D], outside[D];
+        double a_in = 0.95 * ap, a_out = 1.05 * ap;
+        double alpha_in = 3.14159265358979323846 - 2.0 * a_in;
+        double alpha_out = 3.14159265358979323846 - 2.0 * a_out;
+        memset(inside, 0, sizeof(inside));
+        memset(outside, 0, sizeof(outside));
+        inside[0] = (float)(0.4 * cos(alpha_in));
+        inside[1] = (float)(0.4 * sin(alpha_in));
+        outside[0] = (float)(0.4 * cos(alpha_out));
+        outside[1] = (float)(0.4 * sin(alpha_out));
+        CHECK(wubu_entail_cone_entailed_f64(c, ap, parent, inside, D) == 1,
+              "child at 0.95*aperture must be entailed");
+        CHECK(wubu_entail_cone_entailed_f64(c, ap, parent, outside, D) == 0,
+              "child at 1.05*aperture must not be entailed");
+    }
+
     double l_in = wubu_entail_cone_pair_loss_grad(c, 0.0, D, parent, inward, NULL, NULL);
     double l_off = wubu_entail_cone_pair_loss_grad(c, 0.0, D, parent, offaxis, NULL, NULL);
     CHECK(l_in == 0.0, "entailed child loss must be zero (got %.9g)", l_in);
@@ -63,16 +104,15 @@ static void test_contract(void)
           "entailed child loss %.9g must be lower than off-axis %.9g", l_in, l_off);
 }
 
-static void test_gradients(void)
+static void fd_check(double aperture, const char *label)
 {
     enum { D = 4 };
     float parent[D] = { 0.30f, 0.12f, -0.05f, 0.03f };
     float child[D]  = { -0.10f, 0.28f, 0.06f, -0.02f };
     const double c = 1.0;
-    const double aperture = 0.35;
     float gp[D], gc[D];
     double base = wubu_entail_cone_pair_loss_grad(c, aperture, D, parent, child, gp, gc);
-    CHECK(base > 0.0, "FD fixture must have a positive violation");
+    CHECK(base > 0.0, "FD fixture (%s) must have a positive violation", label);
     const double h = 2e-3;
     double max_err_p = 0.0, max_err_c = 0.0;
     for (int i = 0; i < D; i++) {
@@ -96,8 +136,15 @@ static void test_gradients(void)
         if (ep > max_err_p) max_err_p = ep;
         if (ec > max_err_c) max_err_c = ec;
     }
-    CHECK(max_err_p < 2e-2, "parent FD mismatch max_err=%.6g", max_err_p);
-    CHECK(max_err_c < 2e-2, "child FD mismatch max_err=%.6g", max_err_c);
+    CHECK(max_err_p < 2e-2, "parent FD mismatch (%s) max_err=%.6g", label, max_err_p);
+    CHECK(max_err_c < 2e-2, "child FD mismatch (%s) max_err=%.6g", label, max_err_c);
+}
+
+static void test_gradients(void)
+{
+    fd_check(0.35, "explicit aperture");
+    /* aperture == 0 exercises the geometric auto-aperture term dL/dalpha. */
+    fd_check(0.0, "auto aperture");
 }
 
 static void test_hierarchy_spans(void)
@@ -121,6 +168,62 @@ static void test_hierarchy_spans(void)
     CHECK(saw_item, "missing Child A -> item hierarchy pair");
 }
 
+static void test_span_support(void)
+{
+    const char *doc = "# Root\n## Child A\n  - item one\n  - item two\n## Child B\nplain line\n";
+    size_t T = strlen(doc);
+    enum { D = 8 };
+    float *xf = (float *)malloc(T * D * sizeof(float));
+    float *dxf = (float *)calloc(T * D, sizeof(float));
+    if (!xf || !dxf) {
+        free(xf); free(dxf);
+        CHECK(0, "span-support allocation failed");
+        return;
+    }
+    uint32_t rng = 12345u;
+    for (size_t i = 0; i < T * D; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        xf[i] = ((float)(rng >> 8) / (float)(1u << 24)) * 0.8f - 0.4f;
+    }
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.entail_cone_weight = 1.0f;
+    cfg.entail_cone_aperture = 0.2f;
+    double loss = wubu_entail_cone_seq_loss_grad(&cfg, (const uint8_t *)doc, T, D,
+                                                 xf, dxf, 1.0);
+    CHECK(loss > 0.0, "span-support fixture must produce a positive cone loss");
+
+    uint32_t ps[16], pe[16], cs[16], ce[16];
+    size_t np = wubu_hierarchy_span_pairs((const uint8_t *)doc, T, ps, pe, cs, ce, 16u);
+    int *mask = (int *)calloc(T, sizeof(int));
+    if (!mask) { free(xf); free(dxf); CHECK(0, "mask alloc failed"); return; }
+    for (size_t pi = 0; pi < np; pi++) {
+        for (uint32_t t = ps[pi]; t < pe[pi]; t++) mask[t] = 1;
+        for (uint32_t t = cs[pi]; t < ce[pi]; t++) mask[t] = 1;
+    }
+    double off = 0.0, on = 0.0;
+    for (size_t t = 0; t < T; t++) {
+        for (size_t j = 0; j < D; j++) {
+            double g = fabs((double)dxf[t * D + j]);
+            if (mask[t]) on += g; else off += g;
+        }
+    }
+    CHECK(off == 0.0, "aux gradient leaked outside span rows (sum=%.9g)", off);
+    CHECK(on > 0.0, "aux gradient is empty on span rows");
+
+    memset(dxf, 0, T * D * sizeof(float));
+    cfg.entail_cone_weight = 0.0f;
+    double loss0 = wubu_entail_cone_seq_loss_grad(&cfg, (const uint8_t *)doc, T, D,
+                                                  xf, dxf, 1.0);
+    double leak0 = 0.0;
+    for (size_t i = 0; i < T * D; i++) leak0 += fabs((double)dxf[i]);
+    CHECK(loss0 == 0.0, "weight=0 cone loss must be zero (got %.9g)", loss0);
+    CHECK(leak0 == 0.0, "weight=0 cone gradient must be zero (sum=%.9g)", leak0);
+
+    free(mask);
+    free(xf);
+    free(dxf);
+}
+
 static void test_config_and_live_path(void)
 {
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
@@ -141,34 +244,80 @@ static void test_config_and_live_path(void)
         CHECK(0, "tiny model init failed");
         return;
     }
-    double *grad_ce = (double *)calloc(m.n_params, sizeof(double));
+    double *grad_a = (double *)calloc(m.n_params, sizeof(double));
+    double *grad_b = (double *)calloc(m.n_params, sizeof(double));
     double *grad_aux = (double *)calloc(m.n_params, sizeof(double));
-    if (!grad_ce || !grad_aux) {
-        free(grad_ce); free(grad_aux);
+    if (!grad_a || !grad_b || !grad_aux) {
+        free(grad_a); free(grad_b); free(grad_aux);
         wubu_free(&m);
         CHECK(0, "gradient allocation failed");
         return;
     }
     m.cfg.entail_cone_weight = 0.0f;
-    double loss_ce = wubu_seq_forward_backward(&m, (const uint8_t *)doc, T, grad_ce, NULL);
+    double loss_a = wubu_seq_forward_backward(&m, (const uint8_t *)doc, T, grad_a, NULL);
+    double loss_b = wubu_seq_forward_backward(&m, (const uint8_t *)doc, T, grad_b, NULL);
+    CHECK(isfinite(loss_a), "CE loss must be finite (got %.9g)", loss_a);
+    CHECK(loss_a == loss_b, "baseline loss must be deterministic (%.9g vs %.9g)",
+          loss_a, loss_b);
+    double leak = 0.0;
+    for (size_t i = 0; i < m.n_params; i++) {
+        if (grad_a[i] != grad_b[i]) leak += fabs(grad_a[i] - grad_b[i]);
+    }
+    CHECK(leak == 0.0, "weight=0 must not perturb the baseline gradient (sum=%.9g)", leak);
+
     m.cfg.entail_cone_weight = 1.0f;
     m.cfg.entail_cone_aperture = 0.25f;
     double loss_aux = wubu_seq_forward_backward(&m, (const uint8_t *)doc, T, grad_aux, NULL);
-    CHECK(isfinite(loss_ce), "CE loss must be finite (got %.9g)", loss_ce);
     CHECK(isfinite(loss_aux), "aux loss must be finite (got %.9g)", loss_aux);
-    CHECK(loss_aux >= loss_ce, "aux term must not reduce the loss (%.9g vs %.9g)",
-          loss_aux, loss_ce);
+    CHECK(loss_aux > loss_a, "aux term must add loss (%.9g vs %.9g)", loss_aux, loss_a);
     double diff = 0.0;
     for (size_t i = 0; i < m.n_params; i++) {
         if (!isfinite(grad_aux[i])) {
             CHECK(0, "aux gradient non-finite at %zu", i);
             break;
         }
-        diff += fabs(grad_aux[i] - grad_ce[i]);
+        diff += fabs(grad_aux[i] - grad_a[i]);
     }
     CHECK(diff > 0.0, "aux loss must change the gradient");
-    free(grad_ce);
+    free(grad_a);
+    free(grad_b);
     free(grad_aux);
+    wubu_free(&m);
+}
+
+static void test_checkpoint_roundtrip(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.entail_cone_weight = 0.37f;
+    cfg.entail_cone_aperture = 0.23f;
+    WuBuModel m;
+    if (wubu_init(&m, &cfg, 7u) != 0) {
+        CHECK(0, "roundtrip model init failed");
+        return;
+    }
+    char path[] = "/tmp/test_entail_cone_ckpt_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        wubu_free(&m);
+        CHECK(0, "mkstemp failed");
+        return;
+    }
+    close(fd);
+    CHECK(wubu_save(&m, path, false) == 0, "checkpoint save failed");
+    WuBuModel loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    int rc = wubu_load(&loaded, path);
+    CHECK(rc == 0, "checkpoint load failed (rc=%d)", rc);
+    if (rc == 0) {
+        CHECK(fabsf(loaded.cfg.entail_cone_weight - 0.37f) < 1e-6f,
+              "entail_cone_weight did not persist (got %.9g)",
+              (double)loaded.cfg.entail_cone_weight);
+        CHECK(fabsf(loaded.cfg.entail_cone_aperture - 0.23f) < 1e-6f,
+              "entail_cone_aperture did not persist (got %.9g)",
+              (double)loaded.cfg.entail_cone_aperture);
+        wubu_free(&loaded);
+    }
+    unlink(path);
     wubu_free(&m);
 }
 
@@ -177,7 +326,9 @@ int main(void)
     test_contract();
     test_gradients();
     test_hierarchy_spans();
+    test_span_support();
     test_config_and_live_path();
+    test_checkpoint_roundtrip();
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
