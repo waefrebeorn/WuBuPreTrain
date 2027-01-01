@@ -121,6 +121,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] gate-fix-all-on: pushed all-on gate patches plus rung configs 350169a..7e25391 HEAD verified; bytepatch yours; physics18 lane patch follows rebase
 - 2027-01-01: GPU link gate (G5). `scripts/build_wubu_gpu.sh` derives the host-helper TUs for `libwubu_gpu.a` from undefined `wubu_*` symbols of the device object, resolving each symbol to the src/*.c TU whose object T-defines it when compiled with the archive's own flags (COMMON_C/OPT_C/BACKEND_DEFS), and delegates the final check to `scripts/wubu_gpu_link_check.sh`. The check fails closed on zero host symbols and rejects missing or non-T definitions. `scripts/wubu_gpu_link_check.sh --self-test` is standalone (builds its own fixtures, no archive or nvcc needed) and executes the real exit-3 rejection path plus the zero-symbol fail-closed path. The trunk trigger/build/refusal logic lives in-repo in `scripts/wubu_gpu_trunk_gate.sh` (called by `trunk.py build()`, exercised by `tests/test_gpu_link_gate.sh`, regression gate EH).
 
+## needs-gpu
+
+- swarm-l396-math-gyromidpoint-attention (commit 0964809b): matched-token GPU A/B, ball-attention
+  value aggregation. Control `--ball-attn-agg tangent` vs treatment `--ball-attn-agg gyromid`
+  (default), seeds 42/43/44, 2,000,896 tokens/seed (steps 977 x batch 16 x ctx 128), same warm-start
+  checkpoint, held-out `data/wubu_val.txt` and the fixed FineWeb slice `data/val_fineweb_edu.txt`.
+  Exact command (RTX 5050, Hermes):
+  `python3 scripts/wubu_ball_attn_agg_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=data/val_fineweb_edu.txt --checkpoint checkpoints/wubu.wubu --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --out-dir /tmp/ball_attn_agg_ab`
+  The script passes `--ball-attn-agg tangent` to the baseline arm and `--ball-attn-agg gyromid` to the
+  treatment arm and logs per-domain BPC plus params, resident bytes, disk bytes, energy/token and
+  latency/token via `scripts/wubu_efficiency_pareto.py`. Win: mean paired BPC delta (gyromid - tangent)
+  <= -0.010, 95% paired CI upper < 0, worst domain <= +0.010 BPC, max_bn2 < 0.95, no Pareto regression
+  at matched tokens/params/seeds. Reported honestly; BPC is not a keep/drop gate (`docs/BALL_ATTN_AGG.md`).
+
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
@@ -159,3 +173,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
 - swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
+- swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_gyromid_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
