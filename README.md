@@ -981,3 +981,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
+- 2027-01-01: Gate AT instability fixture calibrates its rollback bound from the measured ball norm instead of a hardcoded `max_bn2=0.001` ([docs/LIVE_RL_FRONTIER.md](docs/LIVE_RL_FRONTIER.md)).
