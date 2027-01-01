@@ -944,12 +944,15 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
 
 - 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
-- 2026-12-31: wired the Poincare-ball InfoNCE/SupCon auxiliary loss into the live CPU+CUDA trainer (all-on default, zero added params) with deterministic gate FL ([docs/BALL_INFONCE.md](docs/BALL_INFONCE.md)).
+- 2026-12-31: wired the Poincare-ball InfoNCE/SupCon auxiliary loss into the live CPU+CUDA trainer (all-on default, zero added params) with deterministic gate EH ([docs/BALL_INFONCE.md](docs/BALL_INFONCE.md)).
 
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md); Gate EF fixes live Heun steps, exact hidden gradients, matched params and CUDA step seeding.
 
 - 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
+
+- 2027-01-01: all-designs-on audit fixes: removed leftover curv-router FFN tail masks, dropped duplicate nest-rotation init, added shell-router hit/skip counters and explicit Huginn auto-off reporting (`tests/test_all_designs_on.c`, `docs/ALL_DESIGNS_ON.md`).
+
 - 2026-12-31: checkpoint saves persist geodesic decode settings, and legacy `geo_tau` checkpoints infer the layout, restoring full live/archive loads.
 
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
@@ -986,3 +989,6 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: byte-patch all-on raw gradient gate: Test 39 pins the all-on raw step-1 grad norm (3.19 < 100; was 1.36e13 before 2048bd7) and wubu_train prints the failing stage on -1 (docs/NOW.md).
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
+- 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
+
+- 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
