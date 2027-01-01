@@ -124,3 +124,31 @@ combined default path, and how they are now composed:
 - Live daemon then resumed the fresh all-on checkpoint through the streaming
   parquet path: step 59,804, train loss 1.4283, 2,374.7 tok/s, finite loss,
   checkpoint saved atomically.
+
+## Live streaming parity with all designs on (2027-01-01, G5)
+
+With all designs on by default the sequence path (`wubu_seq_logits`) and the
+streaming path (`wubu_step_token`) disagreed, so the Gate P Omni live probes
+reported `passed=False` despite passing SNR/PSNR (`logits_parity_max_abs`
+0.494 wav / 0.532 rgb vs the 1e-3 contract).
+
+`wubu_step_token` now mirrors the sequence path for every design that changes
+the per-layer forward:
+
+- Ball-SSM layers (`ssm_mask`) run the same recurrence per token
+  (`wubu_ball_ssm_step` / new `wubu_ball_ssm_nested_step`) on persistent
+  per-slot state in `WuBuState`, using the same residual position as the
+  sequence path.
+- Curvature-MoE layers (`curv_moe_experts`) pass a real cache pointer and use
+  the same `hyp_rmsnorm` input normalization as the sequence path.
+- Product-head-split heads (`product_head_split`) pin the Euclidean readout
+  curvature `c_h = 1e-9` in the streaming readout loop, as the sequence path
+  does.
+- Causal multi-hop message passing (`ball_hops`) is applied to a bounded
+  causal embedding window (`hops * ball_hop_window + 1` rows, 3 rows = 768 B at
+  d=64) instead of being skipped in the step path.
+
+Measured (tiny preset, seed 42, 16 tokens): stream/seq `logits_parity_max_abs`
+0.356 -> 4.77e-7; Gate P Omni probes wav 0.494 -> 1.07e-4, rgb 0.532 -> 9.54e-7
+(threshold 1e-3 unchanged). `test_omni_bridge` 30/0, `test_ball_ssm` 267/0,
+`test_standards_gate` 71/71.

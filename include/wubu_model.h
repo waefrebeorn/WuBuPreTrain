@@ -697,6 +697,12 @@ typedef struct {
     uint8_t        prev_tok;         /* previous token byte for bigram embedding / patch */
     uint8_t        ngram_hist[4];    /* last <=3 bytes for hashed 2/3/4-gram embeddings */
     uint32_t       ngram_hist_len;   /* number of valid bytes in ngram_hist (0..3) */
+    float         *hop_ring;         /* [hop_cap * D] causal embedding window for step multihop */
+    float         *hop_out;          /* [hop_cap * D] multihop output scratch (last row read) */
+    size_t         hop_cap;          /* ring capacity = ball_hops * ball_hop_window + 1 */
+    size_t         hop_len;          /* rows currently buffered (<= hop_cap) */
+    void          *ssm_states;       /* [n_state_slots] WuBuBallSsmState (ssm_mask != 0) */
+    uint32_t       ssm_dim;          /* d_model used to size the ssm state slab */
     float         *loop_out;         /* n_loops * D scratch for loop attention residual */
     float         *loop_prev;        /* D snapshot for loop early-exit check */
     float         *last_hidden;      /* D ln_f-normalized trunk output (speculative drafting) */

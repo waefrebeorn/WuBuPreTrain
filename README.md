@@ -981,3 +981,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
+
+- 2027-01-01: all-on streaming parity fix — step path now mirrors seq for Ball-SSM layers, curvature MoE, product-head-split readout and causal multihop; Gate P omni parity 0.49 -> 1.07e-4 (wav) / 9.54e-7 (rgb) under the 1e-3 contract ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).

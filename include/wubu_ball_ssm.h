@@ -241,6 +241,14 @@ int wubu_ball_ssm_nested_forward(const WuBuBallSsmCfg *cfg,
                                  const double *x, size_t tokens,
                                  double *out);
 
+/* Single-token nested K-ball step: identical per-token math to
+ * wubu_ball_ssm_nested_forward, carrying the tangent recurrence in *state. */
+int wubu_ball_ssm_nested_step(const WuBuBallSsmCfg *cfg,
+                              const WuBuBallSsmParams *params,
+                              const WuBuBallSsmNested *nested,
+                              WuBuBallSsmState *state,
+                              const double *x, double *out);
+
 /* Analytic reverse-mode pass for the nested recurrence.  Accumulates into
  * grad_curvature[K] and grad_gate_logits[K] when non-NULL and into
  * grad_params when non-NULL, mirroring wubu_ball_ssm_backward_full. */
