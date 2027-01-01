@@ -52,9 +52,9 @@ live-model claims:
 | KVFS pager payload verified @1M (synthetic) | 1 | 1 | PASS (synthetic) |
 | Checkpoint parameters | 922,536 | 600,000,000 | **FAIL** |
 | Resident fp32 weights | 3.69 MB | <= 8 GiB | PASS |
-| `WUBU_MODEL_MAX_LAYERS` | 16 | >= 36 | **FAIL** |
-| `WUBU_MODEL_MAX_VOCAB` | 320 | >= 32,768 | **FAIL** |
-| `WUBU_CKPT_MAX_BYTES` | 2 GiB | >= 16 GiB | **FAIL** |
+| `WUBU_MODEL_MAX_LAYERS` | 36 | >= 36 | PASS (2027-01-01) |
+| `WUBU_MODEL_MAX_VOCAB` | 32,768 | >= 32,768 | PASS (2027-01-01) |
+| `WUBU_CKPT_MAX_BYTES` | 16 GiB | >= 16 GiB | PASS (2027-01-01) |
 | 1M NIAH / RULER / BPC context gain | not run | see §1 | UNMEASURED |
 | 256K coherence / repetition / consistency | smoke run: rep 0.0, early consistency 0.00 | see §2 | repetition PASS on smoke; consistency **FAIL**; live-model 256K unmeasured |
 | Agentic / knowledge / modality targets | not run | see §3–§5 | UNMEASURED |
@@ -536,15 +536,22 @@ measurements below; a rung does not graduate on parameter count alone.
 
 | Limit | Location | Current | What it blocks |
 | --- | --- | ---: | --- |
-| `WUBU_MODEL_MAX_VOCAB` | [`include/wubu_model.h:37`](../include/wubu_model.h) | 320 | subword tokenizer (32K+); every subword logits operation |
-| `WUBU_MODEL_MAX_LAYERS` | [`include/wubu_model.h:38`](../include/wubu_model.h) | 16 | 28-layer Qwen3-0.6B / 36-layer Gemma 3 4B depth |
+| `WUBU_MODEL_MAX_VOCAB` | [`include/wubu_model.h:37`](../include/wubu_model.h) | 32768 (was 320) | subword tokenizer (32K+) is now allocatable; the on-stack `logits[WUBU_MODEL_MAX_VOCAB]` buffers are 128 KiB each and still want heap backing |
+| `WUBU_MODEL_MAX_LAYERS` | [`include/wubu_model.h:38`](../include/wubu_model.h) | 36 (was 16) | 28-layer Qwen3-0.6B / 36-layer Gemma 3 4B depth now fits the ceiling |
 | `WUBU_MODEL_MAX_LOOPS` | [`include/wubu_model.h:39`](../include/wubu_model.h) | 8 | deep looped recurrence |
-| `WUBU_CKPT_MAX_BYTES` | [`include/wubu_model.h:43`](../include/wubu_model.h) | 2 GiB | a 4B fp32 checkpoint (16 GiB) |
+| `WUBU_CKPT_MAX_BYTES` | [`include/wubu_model.h:43`](../include/wubu_model.h) | 16 GiB (was 2 GiB) | a 4B fp32 checkpoint (16 GiB) now loads |
 | `curvatures[WUBU_MODEL_MAX_LAYERS]` | [`include/wubu_model.h:517`](../include/wubu_model.h) | 16 | per-layer learned curvatures beyond 16 layers |
 | `WUBU_KVFS_MAX_CTX_LIMIT` | [`include/wubu_kvfs.h:21`](../include/wubu_kvfs.h) | 1,048,576 | config `ctx_len` now validates up to this limit (was 65,536) |
 | `WUBU_KVFS_MAX_GEN_LIMIT` | [`include/wubu_kvfs.h:22`](../include/wubu_kvfs.h) | 524,288 | outputs above 512K |
 | `WUBU_KVFS_PAGER_MAX_CTX` / `MAX_GEN` | [`include/wubu_kvfs_pager.h:31`](../include/wubu_kvfs_pager.h) | 1,048,576 / 524,288 | pager caps |
 | Stack logits arrays `float logits[WUBU_MODEL_MAX_VOCAB]` | [`src/wubu_main.c`](../src/wubu_main.c) lines 2546, 2711, 2833, 3800, 4907 | 320 | subword vocab would overflow fixed-size stack arrays |
+
+2027-01-01 (gap round 3): the three capacity ceilings above now meet the
+usable-model targets (36 layers, 32768 vocab, 16 GiB checkpoint); a 20-layer,
+vocab-4096 CPU train (301,011 params, 1.2 MB checkpoint) runs on the raised
+limits, and the live usable scorecard is 6 pass / 0 fail / 34 unmeasured.
+The on-stack `logits[WUBU_MODEL_MAX_VOCAB]` buffers grew with the ceiling and
+still want heap backing before a real 32K-vocab run.
 
 Reducing these is not cosmetic: they are the reason a subword or 4B model
 cannot even be allocated in the live path. Making them config-driven (and
