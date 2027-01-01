@@ -33,6 +33,9 @@ int  wubu_multihop_forward(const WuBuMultihopCfg *cfg,
                            float *out, WuBuMultihopCache **out_cache,
                            double *out_self_mass,
                            double *out_neighbor_mass);
+int  wubu_multihop_step(const WuBuMultihopCfg *cfg,
+                        const float *window, size_t n, size_t D,
+                        float *out);
 void wubu_multihop_backward(const WuBuMultihopCfg *cfg,
                             const WuBuMultihopCache *cache,
                             const float *d_out, size_t T,

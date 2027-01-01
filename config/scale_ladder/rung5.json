@@ -1,0 +1,15 @@
+{
+  "rung": 5,
+  "name": "rung5_4b",
+  "params": 4000000000,
+  "planning_tokens": 80000000000,
+  "shape": {"n_layers": 36, "d_model": 2560, "ctx_len": 1048576, "vocab": "byte", "vocab_size": 256},
+  "resident_fp32_bytes": 16000000000,
+  "train_state_lower_bound_bytes": 64000000000,
+  "context_path": "1M paged int8 4GB",
+  "feasibility_rtx5050_8gb": "host-structural only; not trainable natively on 8GB",
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "blocked 36>16", "WUBU_CKPT_MAX_BYTES": "blocked fp32 16GB", "cuda_attn_window_le_64": "blocked 1M"},
+  "seeds": [42, 43, 44],
+  "status": "blocked_code_gates",
+  "schema": "wubu.scale_ladder.rung/1"
+}
