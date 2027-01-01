@@ -33,6 +33,15 @@ All tile sizes, clamp bounds, scale steps, block sizes and ISA choices live in
   weight/scale multiply, returning `1/sqrt(mean+eps)` for backward reuse.
 - `wubu_fastpath_rmsnorm_scale_f32()` — the same norm without a residual add.
 - `wubu_fastpath_rmsnorm_bwd_f32()` — matching backward (`dx` + `dw`).
+- `wubu_fastpath_hyp_rmsnorm_fwd_f32()` / `_bwd_f32()` — conformal-gated
+  hyperbolic RMSNorm forward/backward; the all-on model now dispatches these
+  instead of always running the scalar hyper-RMSNorm.
+- `wubu_fastpath_l2norm_f32()`, `_scale_f32()`, `_axpby_f32()`,
+  `_all_finite_f32()` and the double `_dot_f64()`, `_dot_f32_f64()`,
+  `_norm2_f64()`, `_scale_f64()`, `_axpby_f64()`, `_softmax_f64()`,
+  `_silu_mul_f64()` helpers — runtime-dispatched hot-path ops used by the
+  EuclidParam ball map, curvature-MoE matvecs, multihop/ball-attention
+  softmax, and the per-step parameter finiteness check.
 - `wubu_fastpath_online_softmax_f32()` — blocked online softmax with a running
   max and rescaling in a single reduction pass, then one normalize pass.
   Exp/log are evaluated inline (double-precision polynomial range reduction)
@@ -53,9 +62,11 @@ All tile sizes, clamp bounds, scale steps, block sizes and ISA choices live in
   if a fused op rejects its configuration the model falls back to the scalar
   baseline for that call.
 
-All RMSNorm forward/backward call sites and the CE/softmax hot path consult
-`m->cfg.fastpath` in both modes; the default is `0` so existing checkpoints and
-tests keep their original behavior.
+All RMSNorm forward/backward call sites (including the conformal hyper-RMSNorm
+used by the all-on preset) and the CE/softmax hot path consult
+`m->cfg.fastpath`; the fastpath ISA selector also dispatches the EuclidParam,
+curvature-MoE, ball-attention/multihop softmax and parameter-finiteness hot
+paths. The all-designs-on preset keeps `fastpath` enabled by default.
 
 ## Gate AH measurement
 
@@ -89,11 +100,12 @@ suite (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`).
 Latest local run of `scripts/wubu_fastpath_gate.py` (CPU-only, this build
 box's ISA, not yet red-team audited):
 
-- active ISA: `avx512f_fma`; scalar-vs-fused parity `1.41e-7` across 14 shapes
-- RMSNorm speedup `10.9x`, online softmax speedup `8.5x`, 0 scalar exp/log calls
-- full-model `162,821 tok/s` vs `102,409 tok/s` scalar (`1.59x`), BPC delta
-  `3.3e-9`
-- 4-worker aggregate scaling `3.99x`, per-core drop `0.19%`
+- active ISA: `avx512f_fma`; scalar-vs-fused parity `1.37e-7` across 15 shapes
+  (RMSNorm, hyp-RMSNorm, softmax, double helpers)
+- RMSNorm speedup `~9.6x`, online softmax speedup `~8.5x`, 0 scalar exp/log calls
+- full-model `~47,800 tok/s` vs `~36,200 tok/s` scalar (`1.32x`), BPC delta
+  `3.1e-8`; 16,000-token-seq microbenchmark on the all-on preset
+- 4-worker aggregate scaling `~3.97x`, per-core drop `<1%`
 
 Numbers are hardware-specific and will differ on other ISAs.
 
