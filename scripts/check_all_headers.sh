@@ -214,12 +214,11 @@ MANIFEST = {
         "FA",
         "FB",
         "FE",
-        "FC", "FD", "FF", "FG", "FH", "FI", "FJ", "FK", "FL",
+        "FC", "FD", "FF", "FG", "FH", "FM", "FI", "FJ", "FK", "FL",
         "EE",
         "EH",
         "EF",
         "EG",
-        "EH",
         "EI",
     ],
     "safety_gates": [
