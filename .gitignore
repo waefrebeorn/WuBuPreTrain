@@ -28,6 +28,7 @@ test_euclidparam_model
 test_euclidparam_model_san
 test_euclidparam_model_ubsan
 test_euclidparam_model_tsan
+test_radial_tower
 test_wizard_self_teacher_san
 test_wizard_trace_ingest
 test_wizard_trace_ingest_san
