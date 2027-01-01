@@ -31,6 +31,7 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,11 +39,20 @@
 
 /* Attention entropy collapse telemetry for the live CPU trainer. The counter
  * is reset by the trainer and drained into WuBuTrainStats / the summary line. */
-static uint64_t g_wubu_attn_collapse_rows = 0ULL;
+static _Atomic uint64_t g_wubu_attn_collapse_rows = 0ULL;
 
-void wubu_model_attn_collapse_reset(void) { g_wubu_attn_collapse_rows = 0ULL; }
-uint64_t wubu_model_attn_collapse_rows(void) { return g_wubu_attn_collapse_rows; }
-void wubu_model_attn_collapse_add(uint64_t n) { g_wubu_attn_collapse_rows += n; }
+void wubu_model_attn_collapse_reset(void)
+{
+    atomic_store(&g_wubu_attn_collapse_rows, 0ULL);
+}
+uint64_t wubu_model_attn_collapse_rows(void)
+{
+    return atomic_load(&g_wubu_attn_collapse_rows);
+}
+void wubu_model_attn_collapse_add(uint64_t n)
+{
+    atomic_fetch_add(&g_wubu_attn_collapse_rows, n);
+}
 
 /* Resolve the attention entropy floor: >0 absolute nats, <0 auto = 0.1*log(W)
  * (fraction of the maximum possible causal-window entropy), 0 disables. */
