@@ -160,3 +160,31 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- **product-head-split A/B re-run (G1, commit 23bc23f, RTX 5050 sm_120).**
+  The earlier +5.56 BPC negative was measured with broken Euclidean-head
+  geometry (Poincare `sqrt_c` for Euclidean heads, hardcoded `c_h=1e-9`,
+  Euclidean `d_c_h` leaking into the learnable curvature gradient, and a
+  baseline that could not reset a checkpoint-stored split). All four are
+  fixed; the CUDA probe gained `feature-split-euc-curv` and
+  `feature-split-mixed-euc` cases. Re-run the matched-token 3-seed A/B on
+  the laptop (2,000,896 tokens/seed/arm, warm start `peers/grokbot/wubu.wubu`):
+  ```
+  make wubu-fast
+  python3 scripts/wubu_product_head_split_ab.py \
+    --checkpoint peers/grokbot/wubu.wubu \
+    --train-file peers/hermes/wubu_train.txt \
+    --domain wubu=data/wubu_val.txt \
+    --domain fineweb=val_fineweb_edu.txt \
+    --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 8e-4 \
+    --split 8 --gpu-backend cuda --gpu-device 0 \
+    --out-dir /tmp/phs_ab_23bc23f --log /tmp/phs_ab_23bc23f/ab.log
+  ```
+  The harness now passes `--product-head-split 0` explicitly for the
+  baseline arm and `--product-head-split 8` for the arm. Win gate unchanged:
+  mean paired held-out BPC delta <= -0.010 with 95% CI upper < 0, no domain
+  regression worse than +0.010, max_bn2 < 0.95, Pareto win at matched
+  tokens/params/seeds; report per-domain BPC, params, resident/disk bytes,
+  energy/token and latency/token via `scripts/wubu_efficiency_pareto.py`.
