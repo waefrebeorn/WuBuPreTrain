@@ -2219,7 +2219,8 @@ __global__ void wubu_t_ce_kernel(float *logits, const float *lm_b, float *d_lm_b
 #define WUBU_ENTAIL_SC_KP       10
 #define WUBU_ENTAIL_SC_KQ       11
 #define WUBU_ENTAIL_SC_AUTO     12
-#define WUBU_ENTAIL_SC_COUNT    13
+#define WUBU_ENTAIL_SC_CAP      13
+#define WUBU_ENTAIL_SC_COUNT    14
 
 __global__ void wubu_t_entail_cone_kernel(
     const float *__restrict__ xf,
@@ -2227,7 +2228,8 @@ __global__ void wubu_t_entail_cone_kernel(
     const int *__restrict__ pairs,
     const int *__restrict__ npairs,
     double *__restrict__ d_scalar,
-    int D, int T, double weight, double aperture, double curv, double rmax)
+    int D, int T, double weight, double aperture, double curv, double rmax,
+    double grad_cap)
 {
     extern __shared__ double dsmem_ec[];
     double *hm_p = dsmem_ec;
@@ -2292,6 +2294,7 @@ __global__ void wubu_t_entail_cone_kernel(
             }
             double margin = theta - alpha;
             double dLdcos = 0.0, dLda = 0.0, kp = 0.0, kq = 0.0;
+            double cap_scale = 1.0;
             if (margin > 0.0) {
                 double sin_t2 = 1.0 - cos_t * cos_t;
                 if (sin_t2 < 1e-12) sin_t2 = 1e-12;
@@ -2304,7 +2307,7 @@ __global__ void wubu_t_entail_cone_kernel(
                     if (one_m_s2 < 1e-12) one_m_s2 = 1e-12;
                     dLda = -2.0 * margin * (0.5 / sqrt(one_m_s2)) * ds_drp;
                 }
-                double dpdot = 0.0, dqdot = 0.0;
+                double dpdot = 0.0, dqdot = 0.0, g2 = 0.0;
                 for (int j = 0; j < D; j++) {
                     double pj = s_p * hm_p[j], qj = s_q * hm_q[j], vj = qj - pj;
                     double dA_dp = 2.0 * pj - qj, dA_dq = -pj;
@@ -2317,7 +2320,15 @@ __global__ void wubu_t_entail_cone_kernel(
                     double dq = dLdcos * dcos_dq;
                     dpdot += dp * hm_p[j];
                     dqdot += dq * hm_q[j];
+                    g2 += dp * dp + dq * dq;
                 }
+                /* Scale-independent cone loss: gradient blows up like
+                 * 1/||h|| and 1/||p-q|| near coincident spans. Cap the pair
+                 * gradient norm (matches the CPU trainer path). */
+                if (grad_cap > 0.0 && g2 > grad_cap * grad_cap)
+                    cap_scale = grad_cap / sqrt(g2);
+                dpdot *= cap_scale;
+                dqdot *= cap_scale;
                 double drp = rmax / ((1.0 + hn_p) * (1.0 + hn_p));
                 double drq = rmax / ((1.0 + hn_q) * (1.0 + hn_q));
                 double dsp = (drp - s_p) / hn_p;
@@ -2339,6 +2350,7 @@ __global__ void wubu_t_entail_cone_kernel(
             sc[WUBU_ENTAIL_SC_KP] = kp;
             sc[WUBU_ENTAIL_SC_KQ] = kq;
             sc[WUBU_ENTAIL_SC_AUTO] = (double)auto_ap;
+            sc[WUBU_ENTAIL_SC_CAP] = cap_scale;
         }
         __syncthreads();
         if (sc[WUBU_ENTAIL_SC_MARGIN] > 0.0) {
@@ -2354,6 +2366,7 @@ __global__ void wubu_t_entail_cone_kernel(
             const double kp = sc[WUBU_ENTAIL_SC_KP];
             const double kq = sc[WUBU_ENTAIL_SC_KQ];
             const int auto_ap = (int)sc[WUBU_ENTAIL_SC_AUTO];
+            const double cap_scale = sc[WUBU_ENTAIL_SC_CAP];
             const double wscale = weight / (double)np;
             for (int j = tid; j < D; j += nth) {
                 double pj = s_p * hm_p[j], qj = s_q * hm_q[j], vj = qj - pj;
@@ -2365,6 +2378,8 @@ __global__ void wubu_t_entail_cone_kernel(
                 double dp = dLdcos * dcos_dp;
                 if (auto_ap) dp += dLda * (pj / rp);
                 double dq = dLdcos * dcos_dq;
+                dp *= cap_scale;
+                dq *= cap_scale;
                 double dhp = s_p * dp + kp * hm_p[j];
                 double dhq = s_q * dq + kq * hm_q[j];
                 float gp = (float)(wscale * dhp / (double)(pe - ps));
@@ -5267,7 +5282,7 @@ struct WuBuGpuTrainer {
     double *d_ch;      /* H */
     double *d_scalar;  /* [0]=loss, [1]=bn2, [2]=gnorm_sum */
     int entail_cone_on;
-    double entail_cone_weight, entail_cone_aperture;
+    double entail_cone_weight, entail_cone_aperture, entail_cone_grad_cap;
     float *d_entail_dxf;    /* S * D cone-loss gradient wrt xf */
     int *d_entail_pairs;    /* Bcap * MAX_PAIRS * 4 span pairs */
     int *d_entail_npairs;   /* Bcap pair counts */
@@ -7018,7 +7033,7 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         wubu_t_entail_cone_kernel<<<(unsigned int)B, 128u, ent_smem>>>(
             tr->d_xf, tr->d_entail_dxf, tr->d_entail_pairs, tr->d_entail_npairs,
             tr->d_scalar, (int)D, (int)T, tr->entail_cone_weight,
-            tr->entail_cone_aperture, ent_c, ent_rmax);
+            tr->entail_cone_aperture, ent_c, ent_rmax, tr->entail_cone_grad_cap);
         if (cuda_launch_checked() != 0) return -1;
     }
     if (tr->curv_router_on && tr->curv_bal != 0.0) {
@@ -7805,6 +7820,8 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->entail_cone_aperture = (m->cfg.entail_cone_aperture > 0.0f &&
                                 m->cfg.entail_cone_aperture <= 1.5707964f)
                              ? (double)m->cfg.entail_cone_aperture : 0.0;
+    tr->entail_cone_grad_cap = (m->cfg.entail_cone_grad_cap > 0.0f)
+                             ? (double)m->cfg.entail_cone_grad_cap : 0.0;
     tr->d_entail_dxf = NULL;
     tr->d_entail_pairs = NULL;
     tr->d_entail_npairs = NULL;
