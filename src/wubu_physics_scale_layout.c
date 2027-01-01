@@ -105,8 +105,14 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
         scale_copy_block(dst, dm->lo_w_down, src, sm->lo_w_down, D * (size_t)F0);
         return;
     }
+    const uint32_t moe_e = (sm->cfg.curv_moe_experts > 1u &&
+                            dm->cfg.curv_moe_experts == sm->cfg.curv_moe_experts &&
+                            sm->lo_moe_proto != SIZE_MAX && dm->lo_moe_proto != SIZE_MAX &&
+                            (F0 % sm->cfg.curv_moe_experts) == 0u &&
+                            (F1 % sm->cfg.curv_moe_experts) == 0u)
+                         ? sm->cfg.curv_moe_experts : 1u;
     if (F1 > F0) {
-        const uint32_t E = dm->cfg.curv_moe_experts;
+        const uint32_t E = moe_e;
         if (E > 1u && (F0 % E) == 0u && (F1 % E) == 0u) {
             const uint32_t fe0 = F0 / E, fe1 = F1 / E, add_e = fe1 - fe0;
             for (uint32_t e = 0; e < E; e++) {
@@ -154,7 +160,7 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
     }
     /* Fold (F1 < F0): keep basis rows, redistribute removed output columns. */
     {
-        const uint32_t E = dm->cfg.curv_moe_experts;
+        const uint32_t E = moe_e;
         if (E > 1u && (F0 % E) == 0u && (F1 % E) == 0u && plan && plan->keep) {
             const uint32_t fe0 = F0 / E;
             const uint32_t fe1 = F1 / E;
@@ -202,6 +208,24 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
         uint32_t s = (plan && plan->keep) ? plan->keep[k] : k;
         memcpy(dg + (size_t)k * D, sg + (size_t)s * D, D * sizeof(float));
         memcpy(du + (size_t)k * D, su + (size_t)s * D, D * sizeof(float));
+    }
+    if (moe_e > 1u) {
+        const uint32_t Fe0 = F0 / moe_e, Fe1 = F1 / moe_e;
+        for (uint32_t e = 0; e < moe_e; e++) {
+            const size_t dblk = (size_t)e * D * Fe1;
+            const size_t sblk = (size_t)e * D * Fe0;
+            for (size_t d = 0; d < D; d++) {
+                for (uint32_t kk = 0; kk < Fe1; kk++) {
+                    uint32_t s = (plan && plan->keep)
+                               ? plan->keep[(size_t)e * Fe1 + kk]
+                               : (e * Fe0 + kk);
+                    uint32_t local = (s >= e * Fe0 && s < (e + 1u) * Fe0)
+                                   ? (s - e * Fe0) : 0u;
+                    dd[dblk + d * Fe1 + kk] = sd[sblk + d * Fe0 + local];
+                }
+            }
+        }
+        return;
     }
     for (size_t d = 0; d < D; d++) {
         for (uint32_t k = 0; k < F1; k++) {
