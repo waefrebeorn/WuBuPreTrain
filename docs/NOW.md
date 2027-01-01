@@ -131,6 +131,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix failing gate G (editing README.md, docs/ALL_DESIGNS_ON.md, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_model.c)
+- Fix failing gate F1
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
 - Fix failing gate AJ (editing src/wubu_model.c, src/wubu_wizard_distill.c)
 - Fix review findings: Follow up Hermes: stack-winners (editing src/wubu_model.c)
@@ -150,6 +151,13 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/math/THEORY_INVENTORY.md, research/math_cards_theory.json)
 
 ## Recent results
+- swarm_l256_audit_G_1798732547: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.93e-01 -> 4.77e-07 (worker-reported)
+- swarm_l269_math_ball_euclidparam_projection_fix: GOAL G1 | OUTCOME neutral | METRIC test_euclidparam_model_failures 9 -> 0 (worker-reported)
+- swarm_l275_gap_round_2: GOAL G7 | OUTCOME neutral | METRIC g7_top5_uncovered_gaps_with_round2_recipe 0 -> 5 (worker-reported)
+- swarm_l271_math_ball_flow_matching_aux_fix: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 16 -> 28 (worker-reported)
+- swarm_l274_port_bca0939b: GOAL G5 | OUTCOME win | METRIC strict_ckpt_loads 0/12 -> 12/12 (worker-reported)
+- swarm_l244_math_attn_entropy_collapse_guard: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_cpu_cuda_wired 0 -> 1 (worker-reported)
+- swarm_l286_gap_round_2_fix: GOAL G7 | OUTCOME win | METRIC confirmed_defects 3 -> 0 (worker-reported)
 - swarm_l283_audit_V_1798738807: GOAL G5 | OUTCOME win | METRIC Gate V needle eval-logprobs timeout budget 432s -> 1512s (worker-reported)
 - swarm_l284_trunk_gpu_link_gate: GOAL G5 | OUTCOME win | METRIC gpu_link_check_checked_symbols 0 -> 2 (unresolved 0, merge refused on unresolved) (worker-reported)
 - swarm_l288_hermes_8273163278: GOAL G4 | OUTCOME infra | METRIC unresolved_host_symbols_in_libwubu_gpu 1 -> 0 (worker-reported)
@@ -160,3 +168,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+- swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 9.54e-07 (worker-reported)

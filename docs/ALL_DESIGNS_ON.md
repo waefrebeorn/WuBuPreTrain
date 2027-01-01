@@ -83,6 +83,17 @@ combined default path, and how they are now composed:
   cannot execute; the supported L-layer path runs transport and nest
   forward/backward kernels.
 
+## Layer-family growth with all designs enabled
+
+`wubu_scale_nest_ball()` copies every per-layer block, including nested SSM,
+curvature router, MoE prototypes/curvatures, MLP attention, and nest rotation.
+The inserted shell is function-preserving: its FFN/MoE/attention outputs and
+SSM drive are neutralized, its curvature-router gain is zero, and the old coda
+keeps the final slot. Growing a 2-layer looped model sets `loop_all_layers=1`
+so the loop schedule remains the exact extension of the original 2-layer
+schedule. Curvature-floor-dependent parameters and layer-indexed SSM bits are
+remapped to the destination slots.
+
 ## Verification
 
 - `make -j2 wubu-fast` builds cleanly with the all-on defaults.

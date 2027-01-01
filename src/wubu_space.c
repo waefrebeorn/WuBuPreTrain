@@ -519,6 +519,11 @@ int wubu_curvature_transport_fwd(double c_from, double c_to,
 {
     if (d == 0u) return 0;
     if (!x || !out) return -1;
+    if (c_from > 0.0 && c_to > 0.0 &&
+        fabs(c_from - c_to) <= 1e-6 * fmax(c_from, c_to)) {
+        memcpy(out, x, d * sizeof(double));
+        return 0;
+    }
     if (!(c_from > 0.0) || !(c_to > 0.0)) {
         memcpy(out, x, d * sizeof(double));
         return 0;

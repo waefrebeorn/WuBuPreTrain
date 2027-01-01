@@ -2826,12 +2826,13 @@ static int wubu_transport_row_f32_bwd(double c_from, double c_to,
 
 /* Decode a schedule slot into loop index / phase (mirrors build_loop_schedule). */
 static void wubu_loop_slot_info(uint32_t L, uint32_t K, size_t S, size_t s,
+                                uint32_t all_layers,
                                 int *loop_k, int *is_core, int *is_loop_end,
                                 int *is_prelude, int *is_coda)
 {
     int rk = 0, rc = 0, re = 0, rp = 0, rd = 0;
     if (K > 1u) {
-        if (L >= 3u) {
+        if (!all_layers && L >= 3u) {
             if (s == 0u) {
                 rp = 1;
             } else if (s + 1u == S) {
@@ -2942,7 +2943,7 @@ static uint32_t sample_active_loops(const WuBuModel *m, bool stoch, uint64_t ste
     return 1u + (uint32_t)(rng_next(&s) % (uint64_t)max_k);
 }
 
-static size_t build_loop_schedule(uint32_t L, uint32_t K,
+static size_t build_loop_schedule(uint32_t L, uint32_t K, uint32_t all_layers,
                                   uint32_t *phys_layer, uint8_t *do_inject,
                                   size_t *prelude_slot, size_t *mid_step)
 {
@@ -2962,7 +2963,7 @@ static size_t build_loop_schedule(uint32_t L, uint32_t K,
         return S;
     }
 
-    if (L >= 3u) {
+    if (!all_layers && L >= 3u) {
         /* Prelude layer 0, K passes over core layers 1..L-2, coda layer L-1. */
         size_t S = (size_t)K * (size_t)(L - 2u) + 2u;
         phys_layer[0] = 0u;
@@ -6902,7 +6903,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 inj_idx[s] = slot_detached[s] ? n_inj_active : ic++;
         }
     } else {
-        S_total = build_loop_schedule(L32, K, phys_layer, do_inject,
+        S_total = build_loop_schedule(L32, K, m->cfg.loop_all_layers,
+                                      phys_layer, do_inject,
                                       &prelude_slot, &mid_step);
         S_alloc = S_total;
         X_slots = S_total + 1u;
@@ -6911,7 +6913,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             slot_scratch[s] = s;
             slot_chain[s] = s;
             int lk = 0, ic = 0, ile = 0, ip = 0, icd = 0;
-            wubu_loop_slot_info(L32, K, S_total, s, &lk, &ic, &ile, &ip, &icd);
+            wubu_loop_slot_info(L32, K, S_total, s, m->cfg.loop_all_layers,
+                                &lk, &ic, &ile, &ip, &icd);
             slot_cycle[s] = (uint32_t)lk;
             slot_is_core[s] = (uint8_t)ic;
             slot_is_coda[s] = (uint8_t)icd;
@@ -13523,6 +13526,7 @@ int wubu_state_init(WuBuState *st, const WuBuConfig *cfg)
     uint8_t  inj[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
     size_t prelude_slot = 0u, mid_step = 0u;
     size_t S = build_loop_schedule(cfg->n_layers, effective_loops(cfg),
+                                   cfg->loop_all_layers,
                                    phys, inj, &prelude_slot, &mid_step);
     (void)prelude_slot;
     (void)mid_step;
@@ -14034,7 +14038,8 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
 
     for (size_t s = 0; s < S; s++) {
         int loop_k = 0, is_core = 0, is_loop_end = 0, is_prelude = 0, is_coda = 0;
-        wubu_loop_slot_info(L32, Kloop, S, s, &loop_k, &is_core, &is_loop_end, &is_prelude, &is_coda);
+        wubu_loop_slot_info(L32, Kloop, S, s, m->cfg.loop_all_layers,
+                            &loop_k, &is_core, &is_loop_end, &is_prelude, &is_coda);
         (void)is_prelude;
         if (early_done && is_core) continue;
         const double loop_scale = (is_core && m->cfg.loop_curv_exp != 0.0f)
@@ -14481,7 +14486,8 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         }
         if (m->cfg.layer_transport != 0u && !euc && s + 1u < S) {
             int nk = 0, ncore = 0, nle = 0, npre = 0, ncoda = 0;
-            wubu_loop_slot_info(L32, Kloop, S, s + 1u, &nk, &ncore, &nle, &npre, &ncoda);
+            wubu_loop_slot_info(L32, Kloop, S, s + 1u, m->cfg.loop_all_layers,
+                                &nk, &ncore, &nle, &npre, &ncoda);
             const double c_next = wubu_layer_slot_curvature(
                 m, (size_t)phys_layer[s + 1u], (uint32_t)nk, ncore);
             const double bn_limit = wubu_ball_norm_limit(&m->cfg);
@@ -14566,11 +14572,13 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     uint8_t  do_inject[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
     size_t prelude_slot = 0u, mid_step = 0u;
     uint32_t K = effective_loops(&m->cfg);
-    size_t S = build_loop_schedule((uint32_t)L, K, phys_layer, do_inject,
+    size_t S = build_loop_schedule((uint32_t)L, K, m->cfg.loop_all_layers,
+                                   phys_layer, do_inject,
                                    &prelude_slot, &mid_step);
     while (S > st->n_state_slots && K > 1u) {
         K--;
-        S = build_loop_schedule((uint32_t)L, K, phys_layer, do_inject,
+        S = build_loop_schedule((uint32_t)L, K, m->cfg.loop_all_layers,
+                                phys_layer, do_inject,
                                 &prelude_slot, &mid_step);
     }
 
@@ -16308,6 +16316,8 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
     h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
     h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    if (cfg->loop_all_layers != 0u)
+        h = fnv1a_update(h, &cfg->loop_all_layers, sizeof(cfg->loop_all_layers));
     h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
     h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
     h = fnv1a_update(h, &cfg->ball_hops,      sizeof(cfg->ball_hops));
@@ -16594,6 +16604,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ctx_len",           WUBU_KV_U32, &m->cfg.ctx_len,         4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidean_mode",    WUBU_KV_U32, &m->cfg.euclidean_mode,  4u, &n_kv);
     err |= bb_append_kv(&payload, "n_loops",           WUBU_KV_U32, &m->cfg.n_loops,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "loop_all_layers",   WUBU_KV_U32, &m->cfg.loop_all_layers, 4u, &n_kv);
     err |= bb_append_kv(&payload, "loop_alpha",        WUBU_KV_F32, &m->cfg.loop_alpha,      4u, &n_kv);
     err |= bb_append_kv(&payload, "contrastive_gamma", WUBU_KV_F32, &m->cfg.contrastive_gamma, 4u, &n_kv);
     err |= bb_append_kv(&payload, "lambda_conf",       WUBU_KV_F32, &m->cfg.lambda_conf,     4u, &n_kv);
@@ -17304,6 +17315,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("ctx_len"))        { seen_core_mask |= WUBU_CORE_KV_CTX_LEN;    if (!override_cfg) cfg.ctx_len        = u; }
                 else if (MATCH_KEY("euclidean_mode")) { seen_core_mask |= WUBU_CORE_KV_EUCLIDEAN;  if (!override_cfg) cfg.euclidean_mode = u; }
                 else if (MATCH_KEY("n_loops"))        { seen_core_mask |= WUBU_CORE_KV_N_LOOPS;    if (!override_cfg) cfg.n_loops        = u; }
+                else if (!override_cfg && MATCH_KEY("loop_all_layers")) cfg.loop_all_layers = u;
             else if (!override_cfg && MATCH_KEY("mtp_steps"))      cfg.mtp_steps      = u;
             else if (!override_cfg && MATCH_KEY("patch_size"))            cfg.patch_size            = u;
             else if (!override_cfg && MATCH_KEY("patch_mode"))            cfg.patch_mode            = u;
@@ -18152,6 +18164,10 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
     if (cfg->d_ff == 0u) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "d_ff must be >= 1");
         return -6;
+    }
+    if (cfg->loop_all_layers > 1u) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "loop_all_layers must be 0 or 1");
+        return -11;
     }
     /* W2500-0292: configurable FFN width must stay 8-wide SIMD aligned */
     if ((cfg->d_ff & 7u) != 0u) {
