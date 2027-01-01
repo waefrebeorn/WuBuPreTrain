@@ -59,6 +59,16 @@ def parse_eval(out):
     return rec
 
 
+def gpu_flags(args):
+    """Optional accelerator selection flags forwarded to the wubu_fast CLI."""
+    if not getattr(args, "gpu_backend", ""):
+        return []
+    flags = ["--gpu-backend", args.gpu_backend]
+    if getattr(args, "gpu_device", -1) >= 0:
+        flags += ["--gpu-device", str(args.gpu_device)]
+    return flags
+
+
 def train_arm(binary, out_dir, seed, args, geodesic):
     name = "geodesic" if geodesic else "control"
     ckpt = out_dir / ("%s_seed%d.wubu" % (name, seed))
@@ -68,7 +78,7 @@ def train_arm(binary, out_dir, seed, args, geodesic):
         "--steps", str(args.steps), "--batch", str(args.batch),
         "--workers", str(args.workers), "--seed", str(seed),
         "--save", str(ckpt),
-    ]
+    ] + gpu_flags(args)
     if geodesic:
         cmd += ["--geodesic-decode"]
     else:
@@ -93,6 +103,7 @@ def train_arm(binary, out_dir, seed, args, geodesic):
 
 def eval_arm(binary, ckpt, domains, args):
     cmd = [str(binary), "--eval", str(ckpt), "--val", str(args.val)]
+    cmd += gpu_flags(args)
     if domains:
         cmd += ["--val-domains", ",".join("%s:%s" % (k, v) for k, v in domains)]
     rc, out, err, wall = run(cmd, timeout=args.timeout)
@@ -133,6 +144,8 @@ def main():
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--gpu-backend", default="")
+    ap.add_argument("--gpu-device", type=int, default=-1)
     ap.add_argument("--out-dir", default="/tmp/wubu_geodesic_ab")
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--pareto-tokens", type=int, default=32)

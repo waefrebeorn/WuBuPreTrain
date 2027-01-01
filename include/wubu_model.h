@@ -1411,6 +1411,19 @@ void   wubu_state_magnitude_telemetry(const float *state, size_t n,
 void   wubu_delta_per_head_decay(const float *raw_logits, double *out_decay,
                                  size_t n_heads);
 
+/* Shared Poincare geodesic vocabulary readout (geodesic_decode). Logits are
+ * -d_c(h_t, e_v)^2 / tau with learned positive tau and a squared-distance
+ * clamp; the backward pass is the exact analytic derivative through the
+ * exponential map and the distance. */
+int    wubu_geo_logits_fwd(const float *xf, const float *emb,
+                           size_t T, size_t V, size_t D,
+                           double c, double tau, double max_d2, float *logits);
+int    wubu_geo_logits_bwd(const float *xf, const float *emb,
+                           size_t T, size_t V, size_t D,
+                           double c, double tau, double max_d2,
+                           const float *dlogits, float *dxf_out,
+                           double *grad_emb, double *d_logtau);
+
 #ifdef __cplusplus
 }
 #endif
