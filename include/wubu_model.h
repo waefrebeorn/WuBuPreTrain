@@ -791,6 +791,26 @@ double wubu_seq_distill_target_grad(const WuBuModel *m,
                                     size_t *scratch_cap,
                                     double *out_kl);
 
+/* On-policy reverse KL(student || teacher) gradient with respect to the
+ * student logits, evaluated on the supplied sequence.  `teacher_logits` is
+ * [seq_len x vocab] row-major and aligned so row t is the teacher
+ * distribution for predicting tokens[t+1].  Optional `position_mask`
+ * (length seq_len, 1 = include) restricts the loss to on-policy rollouts.
+ * Returns the differentiated mean loss, `temperature^2 *
+ * KL(softmax(z/T) || softmax(z_t/T))` in nats (0.0 if no position is
+ * selected), matching the gradient returned in `grad_accum`; `out_kl`
+ * receives the same scaled value. */
+double wubu_seq_reverse_kl_grad(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                uint32_t active_loops,
+                                const float *teacher_logits,
+                                const uint8_t *position_mask,
+                                double temperature,
+                                double *grad_accum,
+                                double *out_max_ball_norm2,
+                                double *out_kl);
+
 /* Gradient of the single final-position cross-entropy loss:
  *   -log p(tokens[n_tokens-1] | tokens[0..n_tokens-2]).
  * Only the last prediction contributes to grad_accum (useful for RL policy

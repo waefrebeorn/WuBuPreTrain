@@ -8,6 +8,8 @@ G1–G7 Lily Pad roadmap and next-card backlog order (validated by `scripts/wubu
 
 Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules on CPU, CUDA trainer fails closed on Huginn/K>1; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian strict-canary ledger + HyperRL also run by default in the `--train` flow).
 
+On-policy self-distillation continual updates (`--continual-update sft|sdft|isdft`, enabled default `isdft`, ICL-probe auto-fallback to SFT, reverse-KL + exponential tilt with KL anchor): [`docs/CONTINUAL_LEARNING.md`](docs/CONTINUAL_LEARNING.md).
+
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
 Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow checkpoints load with deterministic zero-initialized flow tensors so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
@@ -993,3 +995,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
 - 2027-01-01: wizard absorption trust-region guard restores the pre-absorb student when a teacher slice regresses it; Gate X absorb_gain -0.0946 -> 0.0000 (bpc_gain 3.67), test_wizard_train 186/0 ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).
+- 2027-01-01: SDFT review fixes: reverse-KL reports the T^2-scaled differentiated loss (matches gradient at temp != 1), non-tautological ICL-probe/gate tests at realistic thresholds, iSDFT rho=1 teacher-endpoint assertion, docs rung-0 param count corrected ([docs/CONTINUAL_LEARNING.md](docs/CONTINUAL_LEARNING.md)).
