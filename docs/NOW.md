@@ -149,3 +149,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
 - swarm_l250_north_star_fix: GOAL G7 | OUTCOME win | METRIC roadmap_reviewer_defects 7 -> 0 (worker-reported)
 - swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
+
+## needs-gpu
+
+- `swarm-l244-math-attn-entropy-collapse-guard` @ `419daa0`: matched-token GPU A/B (seeds 42/43/44, 977 steps x batch 16 x ctx 128 = 2,000,896 tokens/seed, `--gpu-backend cuda --gpu-device 0`) for the attention entropy collapse guard (`--attn-entropy-floor/--attn-entropy-weight`). Pre-register floor F = baseline 5th percentile of per-row/per-head entropy from an instrument-only run (`--attn-entropy-floor 100 --attn-entropy-weight 0`). Warm start `peers/grokbot/wubu.wubu`, train stream `data/wubu_train.txt`:
+  ```
+  ./wubu_fast --train data/wubu_train.txt --steps 977 --batch 16 --workers 1 --lr 1e-4 --resume peers/grokbot/wubu.wubu --seed $S --gpu-backend cuda --gpu-device 0 --attn-window 16 --attn-entropy-weight 0 --save /tmp/attn_ent_ctrl_$S.wubu
+  ./wubu_fast --train data/wubu_train.txt --steps 977 --batch 16 --workers 1 --lr 1e-4 --resume peers/grokbot/wubu.wubu --seed $S --gpu-backend cuda --gpu-device 0 --attn-window 16 --attn-entropy-floor <F> --attn-entropy-weight 0.01 --save /tmp/attn_ent_arm_$S.wubu
+  ```
+  Eval `data/wubu_val.txt` plus the fixed FineWeb slice per domain (`--eval ... --val-domains wubu:...,fineweb:...`) and run `python3 scripts/wubu_efficiency_pareto.py measure` / `compare`; win bar: mean paired per-domain BPC delta <= -0.010, 95% CI upper < 0, no domain > +0.010, `attn_collapse_rows` 0 at F, latency/token <= +2%.
