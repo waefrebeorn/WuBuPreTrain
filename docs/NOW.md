@@ -170,3 +170,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   ```
   Eval `data/wubu_val.txt` plus the fixed FineWeb slice per domain (`--eval ... --val-domains wubu:...,fineweb:...`) and run `python3 scripts/wubu_efficiency_pareto.py measure` / `compare`; win bar: mean paired per-domain BPC delta <= -0.010, 95% CI upper < 0, no domain > +0.010, `attn_collapse_rows` 0 at F, latency/token <= +2%.
 Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
+
+- 2027-01-01: GPU link fix. `wubu_hierarchy_span_pairs` moved to `src/wubu_hierarchy_spans.c` and linked into `libwubu_gpu.a` by `scripts/build_wubu_gpu.sh` (unblocks the laptop CUDA build after entail-cone 60c08d6).
