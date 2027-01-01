@@ -1,0 +1,332 @@
+[
+  {
+    "id": "native-window-progressive-ladder",
+    "goal": "G7",
+    "gap": "scorecard.context.native_window_tokens",
+    "title": "Progressive native-window ladder with long/short mixture and document masking",
+    "metric": "native trained context window in model tokens (target >= 1,048,576)",
+    "before": "unmeasured live scorecard; smoke checkpoint ctx_len=128 bytes; target 1,048,576 native byte tokens",
+    "primary_endpoint": "scorecard.context.native_window_tokens",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "Qwen2.5-1M Technical Report",
+        "url": "https://arxiv.org/html/2501.15383",
+        "hop": "progressive stages 4K -> 32K -> 64K -> 131K -> 262K with 75% current-max-length / 25% short sequences; RoPE base ramps 1M -> 5M -> 10M; synthetic FIM, keyword/position retrieval and paragraph-reordering data"
+      },
+      {
+        "title": "How to Train Long-Context Language Models (Effectively)",
+        "url": "https://arxiv.org/html/2410.02660",
+        "hop": "continued-training mix 30% code repos, 30% books, 3% textbooks, 37% ShortMix; 64K then 512K stages; document masks disable cross-document attention; 40B long-context tokens plus 1B SFT"
+      },
+      {
+        "title": "LongRoPE2: Near-Lossless LLM Context Window Scaling",
+        "url": "https://arxiv.org/html/2502.20082",
+        "hop": "targeted RoPE rescaling plus a short fine-tuning pass extends context while preserving short-context accuracy (near-lossless scaling at 128K)"
+      }
+    ],
+    "task": "Add a configurable progressive context train schedule (--ctx-schedule stages with 75% current-max-length / 25% short-floor batches) and per-stage document masking to WuBuConfig, wired on the CPU and CUDA training paths. Resample the long_context atlas shard with the ProLong mix (30% code, 30% books, 3% textbooks, 37% short) and length overshoot, ramp RoPE base per stage, and write ctx_len plus stage provenance into the checkpoint and scorecard artifact.",
+    "win_threshold": "A real trained checkpoint reports native_window_tokens >= 1,048,576 model tokens and clears 1M NIAH >= 0.90 at p < 0.05 (n >= 16); overall held-out BPC paired delta (arm - control) 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting scale-ladder rung; multiplicity-adjusted across round-2 cards."
+  },
+  {
+    "id": "output-early-consistency-256k",
+    "goal": "G7",
+    "gap": "scorecard.output.early_consistency_256k",
+    "title": "256K long-output SFT with planning scaffold and early-content consistency",
+    "metric": "early-content consistency over a 262,144-token generation (target >= 0.80)",
+    "before": "unmeasured live scorecard; smoke 262,144-token run reports early/late 8-gram overlap 0.000; target 0.80",
+    "primary_endpoint": "scorecard.output.early_consistency_256k",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "LongWriter: Unleashing 10,000+ Word Generation from Long Context LLMs",
+        "url": "https://arxiv.org/html/2408.07055",
+        "hop": "AgentWrite plan-then-write generates 2k-32k-word SFT examples (6,000 items); maximum output length is bounded by the longest output seen in SFT, lifting 2k-word caps to 10k+ words"
+      },
+      {
+        "title": "Towards Human-Level Book-Writing Capability",
+        "url": "https://arxiv.org/html/2605.17064v2",
+        "hop": "262,144-token sequences with prompt-masked cross-entropy and a persistent planning scaffold; chapter plan-following drops from 73.1% to 50.8% across chapters and long generations can enter repetition spirals"
+      },
+      {
+        "title": "LongEval: A Comprehensive Analysis of Long-Text Generation Through a Plan-based Paradigm",
+        "url": "https://arxiv.org/abs/2502.19103",
+        "hop": "plan-based long-text evaluation reports quality and information-density degradation as output length grows"
+      },
+      {
+        "title": "LongWriter-Zero: Mastering Ultra-Long Text Generation via Reinforcement Learning",
+        "url": "https://arxiv.org/pdf/2506.18841v1",
+        "hop": "GRPO with length, writing and format rewards where the format reward penalizes repetitive content; 30B-token continual-pretraining long mix and 14,000-token max output"
+      }
+    ],
+    "task": "Add a configurable long-output SFT data adapter (--long-output-sft) that serializes a persistent plan scaffold plus chapters up to 262,144 tokens, masks initial prompt tokens, and resamples the long_context and books atlas shards. Wire the existing output-repeat penalty into the objective as a process reward and extend the scorecard probe to emit early/late 8-gram overlap on a real 262K generation for CPU and CUDA paths.",
+    "win_threshold": "Real checkpoint generation of 262,144 tokens reports early_consistency_256k >= 0.80 and repetition_rate_256k <= 0.05; overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "output-max-generation-256k",
+    "goal": "G7",
+    "gap": "scorecard.output.max_generation_tokens",
+    "title": "Length-conditioned 262,144-token generation training and decode capacity probe",
+    "metric": "streaming generation capacity in model tokens (target >= 262,144)",
+    "before": "capacity code limit 524,288; unmeasured on a real trained model; longest SFT sample is the effective bound",
+    "primary_endpoint": "scorecard.output.max_generation_tokens",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "LongWriter: Unleashing 10,000+ Word Generation from Long Context LLMs",
+        "url": "https://arxiv.org/html/2408.07055",
+        "hop": "controlled experiments show generation length tracks the maximum output length in SFT data, so train at the target length instead of only raising the decode cap"
+      },
+      {
+        "title": "Towards Human-Level Book-Writing Capability",
+        "url": "https://arxiv.org/html/2605.17064v2",
+        "hop": "6,000 Project Gutenberg books with mean 106,940 tokens and 95th percentile 245,090 tokens, clipped to 262,144-token sequences with prompt-masked loss"
+      },
+      {
+        "title": "LongGenBench: Benchmarking Long-Form Generation in Long Context LLMs",
+        "url": "https://arxiv.org/abs/2409.02076v7",
+        "hop": "long-form generation benchmark at 16K and 32K tokens with embedded event constraints; all ten evaluated models degrade as length grows"
+      },
+      {
+        "title": "LongWriter-Zero: Mastering Ultra-Long Text Generation via Reinforcement Learning",
+        "url": "https://arxiv.org/pdf/2506.18841v1",
+        "hop": "length reward model aligns generated output to a target word-count range; long continual-pretraining mixture (40% Long_zh_fiction, 30% Long_en, 15% Long_zh_nonfiction, ...)"
+      }
+    ],
+    "task": "Add a length-conditioned training objective and data adapter (--length-conditioned) that trains on 262,144-token examples and feeds a requested-length token into the prompt/scaffold, wired CPU+CUDA behind config. Add a deterministic real-checkpoint scorecard probe that generates exactly 262,144 tokens and records early/late consistency and repeated 10-gram rate; sample the long-context atlas shards and public-domain book mix into the atlas.",
+    "win_threshold": "Real checkpoint generates 262,144 tokens with early_consistency_256k >= 0.80 and repetition_rate_256k <= 0.05; overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "stream-ring-bounded-ledger",
+    "goal": "G7",
+    "gap": "scorecard.output.stream_ring_bounded",
+    "title": "Constant-memory streaming ring with write-before-evict ledger",
+    "metric": "streaming output ring bounded (ring_count <= slots) plus access horizon",
+    "before": "unmeasured live scorecard; attention sink keeps stability with finite access horizon",
+    "primary_endpoint": "scorecard.output.stream_ring_bounded",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "Write Before You Evict: Constant-Memory Streaming with a Causal Path to Old Content",
+        "url": "https://arxiv.org/abs/2612.21479",
+        "hop": "at eviction, write salient/novel tokens into a fixed-size key-value ledger (4,096 device states per head); extends access horizon from 2K to 128K and raises 64K update accuracy from 11% to 65%"
+      },
+      {
+        "title": "Separating Stream Stability from Long-Term Recall in Language Models",
+        "url": "https://arxiv.org/abs/2609.07282",
+        "hop": "horizon-separated stability/access/utility evaluation shows attention sinks give infinite stability but finite recall; recurrent or retrieval state extends the semantic horizon"
+      },
+      {
+        "title": "Forget Without Compromise: Nexus Sampling for Streaming KV-Cache Eviction Under Fixed Budgets",
+        "url": "https://arxiv.org/abs/2606.23961",
+        "hop": "weighted reservoir sampling plus Nexus bridge-token scoring retains within 1% of dense LongBench at 80% KV eviction"
+      },
+      {
+        "title": "StreamIndex: Memory-Bounded Compressed Sparse Attention via Streaming Top-k",
+        "url": "https://arxiv.org/pdf/2605.02568",
+        "hop": "chunked streaming top-k keeps 1,048,576-token attention at 6.21 GB peak HBM with 1.0000 mean overlap recall"
+      }
+    ],
+    "task": "Add configurable bounded streaming state (--stream-ring-slots, --stream-ledger-slots) that keeps the ring_count <= slots invariant on the live stream/generate path in CPU and CUDA. On eviction, write a small fixed-size learned/keyed ledger read with a capped attention share, and add a horizon-separated scorecard probe (stability vs delayed-binding access/utility). Resample repeated long streams and delayed-binding tasks from the atlas for this probe.",
+    "win_threshold": "At >= 262,144 streamed tokens, ring_count <= slots on the real checkpoint, delayed-binding access horizon >= 128,000 tokens, and overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "stream-throughput-speculative-decode",
+    "goal": "G7",
+    "gap": "scorecard.output.stream_throughput_tok_s",
+    "title": "Bounded-cache speculative decoding with low-bit KV draft for streaming throughput",
+    "metric": "streaming generation throughput in tokens/s (target >= 200)",
+    "before": "unmeasured live scorecard on the measured device; tiny-config structural streaming was ~94k tok/s but real-checkpoint 256K stream throughput is unmeasured",
+    "primary_endpoint": "scorecard.output.stream_throughput_tok_s",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "EAGLE-3: Scaling up Inference Acceleration of Large Language Models via Training-Time Test",
+        "url": "https://arxiv.org/html/2503.01840v2",
+        "hop": "single-layer draft model with low/mid/high target feature fusion and training-time test; 3.0x-6.5x speedup over autoregressive decode and acceptance length up to 7.54"
+      },
+      {
+        "title": "QuantSpec: Self-Speculative Decoding with Hierarchical Quantized KV Cache",
+        "url": "https://arxiv.org/html/2502.10424v1",
+        "hop": "self-speculative draft with hierarchical quantized KV gives up to ~2.5x end-to-end speedup, >90% acceptance and ~1.3x memory reduction"
+      },
+      {
+        "title": "StreamIndex: Memory-Bounded Compressed Sparse Attention via Streaming Top-k",
+        "url": "https://arxiv.org/pdf/2605.02568",
+        "hop": "chunked streaming top-k is 10.3x faster than materialized indexing at 32K and bounds peak memory at 1M"
+      }
+    ],
+    "task": "Wire a configurable speculative/decode-acceleration path behind --speculative-draft (draft head or n-gram proposal plus verification) and a low-bit/KV-paged decode path on CPU and CUDA, keeping greedy output token-identical to the baseline. Add a streaming throughput probe at 262,144 generated tokens to the usable scorecard and report resident bytes and energy per token.",
+    "win_threshold": "Measured real-checkpoint streaming throughput >= 200 tok/s on the measured device with greedy output equivalence to the baseline, no overall held-out BPC paired delta above +0.005 and no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "agentic-multistep-verifiable-grpo",
+    "goal": "G7",
+    "gap": "scorecard.agentic.multi_step_tool_success",
+    "title": "Self-evolving synthetic multi-step tool trajectories with executable checkers and GRPO",
+    "metric": "multi-step tool task success (target >= 0.50)",
+    "before": "unmeasured live scorecard",
+    "primary_endpoint": "scorecard.agentic.multi_step_tool_success",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "From Self-Evolving Synthetic Data to Verifiable-Reward RL: Post-Training Multi-turn Interactive Tool-Using Agents",
+        "url": "https://arxiv.org/abs/2601.22607",
+        "hop": "AReaL-SEA synthesizes tool-grounded dialogues with executable per-instance checkers, fine-tunes a user simulator first, then runs GRPO with trajectory-group relative advantages and dynamic filtering"
+      },
+      {
+        "title": "Controllable and Verifiable Tool-Use Data Synthesis for Agentic Reinforcement Learning",
+        "url": "https://arxiv.org/abs/2604.09813v1",
+        "hop": "executable environments with reward-checkable online rollouts for tool-use RL"
+      },
+      {
+        "title": "EnvFactory: Scaling Tool-Use Agents via Executable Environments Synthesis and Robust RL",
+        "url": "https://arxiv.org/abs/2605.18703v1",
+        "hop": "synthesize executable environments and run robust agentic RL to scale tool-use capability"
+      },
+      {
+        "title": "StateForge: Synthesizing Verifiable Long-Horizon Data for Tool-Using Agents via State-Change Supervision",
+        "url": "https://arxiv.org/abs/2611.38108",
+        "hop": "state-change supervision provides reachable goals and verifiable outcomes for long-horizon multi-step trajectories"
+      }
+    ],
+    "task": "Add a configurable synthetic trajectory generator and executable checker harness that emits multi-step tool SFT and GRPO rollouts, wired through the WuBu trainer on CPU and CUDA. Include a user-simulator fine-tune stage, per-instance executable reward and dynamic filtering; materialize trajectories into the atlas agent_tool domain behind config.",
+    "win_threshold": "Multi-step tool task success >= 0.50 on the real checkpoint with executable checker pass rate >= 0.50; overall held-out BPC paired delta 95% CI upper <= +0.005 and no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "agentic-ifeval-rlvr-constraint-mix",
+    "goal": "G7",
+    "gap": "scorecard.agentic.ifeval_strict_prompt",
+    "title": "IFEval-RLVR constraint mixture with conflict-avoiding constraint taxonomy",
+    "metric": "IFEval strict prompt accuracy (target >= 64.2)",
+    "before": "unmeasured live scorecard",
+    "primary_endpoint": "scorecard.agentic.ifeval_strict_prompt",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "Generalizing Verifiable Instruction Following",
+        "url": "https://arxiv.org/html/2507.02833",
+        "hop": "IF-RLVR mixes 60k-100k prompts with 1-6 verifiable constraints per prompt, keeps a conflict dictionary to exclude contradictory constraints, and gives Tulu-3-8B IFEval 82.4 -> 92.2 and IFBench 28.9 -> 45.9"
+      },
+      {
+        "title": "Wrapping Instruction Following Reinforcement Learning with Verifiable Rewards",
+        "url": "https://arxiv.org/html/2508.04632v1",
+        "hop": "improves RLVR efficiency for instruction following with difficulty-aware data scheduling"
+      },
+      {
+        "title": "IFBench",
+        "url": "https://github.com/allenai/IFBench/tree/main",
+        "hop": "held-out precise instruction-following benchmark with verifiable constraint checkers"
+      }
+    ],
+    "task": "Add a configurable IFEval-RLVR training/data mixture (60k-100k prompts, 1-6 constraints, conflict dictionary) and per-instance verifiable reward, wired on the CPU and CUDA training paths behind config. Ingest synthesized constraint prompts into the atlas instruction domain and evaluate strict prompt accuracy plus per-domain held-out BPC.",
+    "win_threshold": "IFEval strict prompt accuracy >= 64.2 on the real checkpoint; overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "agentic-structured-reflection-recovery",
+    "goal": "G7",
+    "gap": "scorecard.agentic.error_recovery_rate",
+    "title": "Structured reflection training on injected tool failures",
+    "metric": "tool error recovery rate (target >= 0.50)",
+    "before": "unmeasured live scorecard",
+    "primary_endpoint": "scorecard.agentic.error_recovery_rate",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "Failure Makes the Agent Stronger: Enhancing Accuracy through Structured Reflection for Reliable Tool Interactions",
+        "url": "https://arxiv.org/pdf/2509.18847",
+        "hop": "perturbation-based disruptions (call-order swap, redundant call, missing call, argument error) with reflection repairs; ~5k training and 1k test samples; BFCL v3 overall accuracy +28% to +39%, Repair@5 reaches 0.264"
+      },
+      {
+        "title": "SecondChance: Benchmarking Reliable Error Recovery in AI Agents",
+        "url": "https://arxiv.org/html/2611.31586",
+        "hop": "evaluates agent error recovery with faults and users, scoring recovery rather than only eventual task success"
+      },
+      {
+        "title": "When Tools Fail: Benchmarking Dynamic Replanning and Anomaly Recovery in LLM Agents",
+        "url": "https://arxiv.org/html/2606.05806v1",
+        "hop": "ToolMaze injects tool failures to measure dynamic path discovery and replanning"
+      },
+      {
+        "title": "CRITICTOOL: Evaluating Self-Critique Capabilities of Large Language Models in Tool-Calling Error Scenarios",
+        "url": "https://arxiv.org/pdf/2506.13977",
+        "hop": "error scenario suite for diagnosing and critiquing failed tool calls"
+      }
+    ],
+    "task": "Add a configurable failure-injection data adapter (--tool-failure-mix) that synthesizes call-order swap, redundant call, missing call and argument-error trajectories with structured reflection and repair targets. Train with an executable recovery-reward objective queued through the WuBu trainer CPU+CUDA path, and add a deterministic error-recovery probe to the usable scorecard.",
+    "win_threshold": "Tool error recovery rate >= 0.50 on the real checkpoint; overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "agentic-constrained-grammar-calls",
+    "goal": "G7",
+    "gap": "scorecard.agentic.structured_call_valid_rate",
+    "title": "Grammar-constrained structured tool-call decoding with validity-correctness gate",
+    "metric": "structured call valid rate (target >= 0.99)",
+    "before": "unmeasured live scorecard",
+    "primary_endpoint": "scorecard.agentic.structured_call_valid_rate",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "Constrained Decoding Eliminates Structural Failures in Small LLMs but Reveals a Scale-Dependent Semantic Gap",
+        "url": "https://arxiv.org/pdf/2609.23742",
+        "hop": "constrained decoding eliminates structural JSON/function-call failures in 0.6B-4B models while validity does not imply semantic correctness"
+      },
+      {
+        "title": "The Constraint Tax: Measuring Validity-Correctness Tradeoffs in Structured Outputs for Small Language Models",
+        "url": "https://arxiv.org/html/2605.26128v1",
+        "hop": "paired validity-correctness protocol measures accuracy loss caused by structured output constraints at fixed model, task and instances"
+      },
+      {
+        "title": "Constraint Tax in Open-Weight LLMs: An Empirical Study of Tool Calling Suppression Under Structured Output Constraints",
+        "url": "https://arxiv.org/html/2606.25605v1",
+        "hop": "quantifies tool-calling suppression when structured output constraints are jointly enforced"
+      },
+      {
+        "title": "GuidedDecoding: Fast and Accurate LLM Prediction with Constrained Decoding",
+        "url": "https://arxiv.org/pdf/2501.10868v1",
+        "hop": "constrained decoding imposes output constraints while preserving generative distribution quality"
+      }
+    ],
+    "task": "Add a byte-level grammar/schema-constrained decoder behind --grammar-constrained (JSON schema for tool calls) on the CPU and CUDA decode path, plus a paired validity-correctness scorecard probe. Add schema-structured tool-call SFT examples to the atlas agent_tool domain and keep the constraint explicit in the config.",
+    "win_threshold": "Structured call valid rate >= 0.99 on the real checkpoint with no task-accuracy loss above 2 percentage points and overall held-out BPC paired delta 95% CI upper <= +0.005; 3 seeds 42/43/44 at matched tokens and params."
+  },
+  {
+    "id": "knowledge-calibrated-abstention",
+    "goal": "G7",
+    "gap": "scorecard.knowledge.abstention_auroc",
+    "title": "Calibrated abstention and retrieval evidence gate for knowledge QA",
+    "metric": "abstention AUROC (target >= 0.80) with calibration ECE <= 0.05",
+    "before": "unmeasured live scorecard",
+    "primary_endpoint": "scorecard.knowledge.abstention_auroc",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (50M/1B tokens if the 8 GB RTX 5050 fits, else 10M/200M)",
+    "sources": [
+      {
+        "title": "Trusted Uncertainty in Large Language Models: A Unified Framework for Confidence Calibration and Risk-Controlled Refusal",
+        "url": "https://arxiv.org/html/2509.01455v3",
+        "hop": "UniCR combines heterogeneous uncertainty evidence (sequence likelihoods and more) into calibrated confidence and risk-controlled refusal"
+      },
+      {
+        "title": "Energy Landscapes Enable Reliable Abstention in Retrieval-Augmented Large Language Models for Healthcare",
+        "url": "https://arxiv.org/html/2509.04482",
+        "hop": "energy-based abstention for retrieval-augmented answers in a safety-critical domain"
+      },
+      {
+        "title": "Know Before You Fetch: Calibrated Retrieval-Budget Allocation for Retrieval-Augmented Generation",
+        "url": "https://arxiv.org/pdf/2606.29959v1",
+        "hop": "calibrated per-query retrieval budget allocation reduces wasted retrieval and harmful irrelevant passages"
+      }
+    ],
+    "task": "Add a configurable calibrated abstention head and retrieval-budget gate (--abstention-threshold, --retrieval-evidence-gate) to the live inference path, train it on answerable/unanswerable and retrieval-evidence QA pairs from the atlas knowledge_qa shard, and emit AUROC plus ECE from the scorecard. Wire the CPU and CUDA evaluation paths behind config.",
+    "win_threshold": "Abstention AUROC >= 0.80 and calibration ECE <= 0.05 on the real checkpoint; overall held-out BPC paired delta 95% CI upper <= +0.005 and no measured domain worse than +0.02 on 3 seeds 42/43/44 at matched tokens and params."
+  }
+]

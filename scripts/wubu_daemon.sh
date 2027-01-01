@@ -542,6 +542,8 @@ import json, math, re, sys, os, shutil, subprocess, datetime, time
 (sitrep_path, log_md, eval_hist_path, ckpt_path, best_ckpt_path, best_manifest_path, ckpt_tool,
  status, cycle, offset, dataset, replay_ratio, note, pid, rb_delta, eval_out, fw_eval_out,
  best_eval_out, best_fw_eval_out) = sys.argv[1:20]
+sys.path.insert(0, os.path.dirname(os.path.abspath(ckpt_tool)))
+from wubu_daemon_archive import archive_checkpoint_path
 now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 rb_delta_f = float(rb_delta)
 
@@ -615,12 +617,15 @@ if spike and os.path.exists(best_ckpt_path):
     archive_path = None
     if os.path.exists(ckpt_path):
         archive_dir = os.path.join(os.path.dirname(ckpt_path) or ".", "archive")
-        os.makedirs(archive_dir, exist_ok=True)
-        candidate = os.path.join(archive_dir, f"replaced_{int(time.time())}.wubu")
+        candidate = archive_checkpoint_path(archive_dir)
         try:
             shutil.copy2(ckpt_path, candidate)
             archive_path = candidate
         except OSError as exc:
+            try:
+                os.remove(candidate)
+            except OSError:
+                pass
             note = f"{note} [ROLLBACK HELD: could not preserve newer checkpoint: {exc}]"
     if archive_path is not None or not os.path.exists(ckpt_path):
         tmp_restore = ckpt_path + ".rollback.tmp"

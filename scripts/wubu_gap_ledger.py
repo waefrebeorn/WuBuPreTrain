@@ -698,7 +698,26 @@ def top_uncovered_gaps(gaps, covered, limit=5):
 
 def load_rounds(root):
     data = _load_json(root / "research" / "gap_ledger_rounds.json")
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    return sorted(data, key=lambda entry: entry.get("round", 0), reverse=True)
+
+
+def _card_round_key(path):
+    match = re.search(r"math_cards_gaps_(\d+)\.json$", path.name)
+    if not match:
+        return (1, 0, path.name)
+    return (0, -int(match.group(1)), path.name)
+
+
+def load_gap_cards(root):
+    out = []
+    for path in sorted((root / "research").glob("math_cards_gaps_*.json"),
+                       key=_card_round_key):
+        cards = _load_json(path)
+        if isinstance(cards, list):
+            out.append((path.name, cards))
+    return out
 
 
 def _fmt(value):
@@ -711,7 +730,7 @@ def _fmt(value):
     return str(value)
 
 
-def render_markdown(payload, gaps, top_gaps, rounds, covered, cards=None):
+def render_markdown(payload, gaps, top_gaps, rounds, covered, card_sets=None):
     lines = []
     lines.append("# WuBu Gap Ledger")
     lines.append("")
@@ -739,16 +758,17 @@ def render_markdown(payload, gaps, top_gaps, rounds, covered, cards=None):
     else:
         lines.append("No earlier gap-round cards recorded (round 1 baseline).")
         lines.append("")
-    if cards:
-        lines.append("## Round 1 research cards (`research/math_cards_gaps_1.json`)")
-        lines.append("")
-        lines.append("| card | goal | gap | title |")
-        lines.append("|---|---|---|---|")
-        for card in cards:
-            lines.append("| `%s` | %s | `%s` | %s |" % (
-                card.get("id", "?"), card.get("goal", "?"), card.get("gap", "?"),
-                str(card.get("title", "")).replace("|", "/")))
-        lines.append("")
+    if card_sets:
+        for name, cards in card_sets:
+            lines.append("## Gap research cards (`research/%s`)" % name)
+            lines.append("")
+            lines.append("| card | goal | gap | title |")
+            lines.append("|---|---|---|---|")
+            for card in cards:
+                lines.append("| `%s` | %s | `%s` | %s |" % (
+                    card.get("id", "?"), card.get("goal", "?"), card.get("gap", "?"),
+                    str(card.get("title", "")).replace("|", "/")))
+            lines.append("")
 
     lines.append("## Summary")
     lines.append("")
@@ -853,9 +873,9 @@ def build(root, scorecard_path, domain_bpc_path, prev_state):
         "gaps": sorted(gaps, key=sort_key),
     }
     rounds = load_rounds(root)
-    cards = _load_json(root / "research" / "math_cards_gaps_1.json")
+    card_sets = load_gap_cards(root)
     markdown = render_markdown(payload, gaps, top_gaps, rounds, covered,
-                               cards if isinstance(cards, list) else None)
+                               card_sets if card_sets else None)
     return payload, markdown
 
 

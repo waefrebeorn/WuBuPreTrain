@@ -265,9 +265,11 @@ static void gpu_train_apply_conformal(WuBuGpuTrainer *tr, const WuBuModel *m,
 {
     if (!tr || !m || !tcfg) return;
     const double c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
+    const int geometric = (m->cfg.euclidean_mode == 0u);
     (void)wubu_gpu_trainer_set_conformal(
-        tr, tcfg->conformal_lr ? 1 : 0, tcfg->conformal_lr_exp,
-        tcfg->clip_boundary_invariant ? 1 : 0, tcfg->max_tangent_norm, c);
+        tr, (geometric && tcfg->conformal_lr) ? 1 : 0, tcfg->conformal_lr_exp,
+        (geometric && tcfg->clip_boundary_invariant) ? 1 : 0,
+        tcfg->max_tangent_norm, c, tcfg->conformal_lr_floor);
 }
 
 int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_len,
