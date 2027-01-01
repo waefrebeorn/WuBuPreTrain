@@ -72,8 +72,8 @@ Live wiring:
 - small CPU train (`--d-model 16 --n-layers 2 --ff 32 --ctx-len 64
   --vocab-size 256 --steps 3 --batch 2`): finite loss 5.6379, checkpoint
   saves and resumes (12429 params).
-- finite-difference counts: 2 dims x (6 boundary+gate + rot + hidden) params
-  checked.
+- finite-difference checks: 3 configs (d=6 K=2 transport off/on, d=8 K=3
+  transport on); every boundary+gate param, nest-rot param and hidden dim.
 
 ## Matched-token GPU A/B (queued, not run by this bot)
 
