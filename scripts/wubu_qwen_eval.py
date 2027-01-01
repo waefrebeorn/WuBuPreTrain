@@ -2997,17 +2997,10 @@ def _run_language_program(language, source, timeout):
                 env[toolchain_var] = value
 
         def run(command, cwd=workdir):
-            completed = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                cwd=cwd,
-                env=env,
-                check=False,
-            )
-            return completed.returncode == 0, completed.stderr.strip()[:300]
+            completed = _run_subprocess_budget(command, timeout,
+                                               cwd=cwd, env=env)
+            stderr = completed.stderr.decode("utf-8", errors="replace")
+            return completed.returncode == 0, stderr.strip()[:300]
 
         try:
             if language == "javascript":
@@ -3152,16 +3145,15 @@ def execute_crux_output(code, input_expr, timeout=10.0):
             path = os.path.join(workdir, "crux.py")
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(harness)
-            proc = subprocess.run(
-                [sys.executable, "-I", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                timeout=timeout, cwd=workdir, env=env, check=False,
+            proc = _run_subprocess_budget(
+                [sys.executable, "-I", path], timeout, cwd=workdir, env=env,
             )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, "runtime_error: %s" % exc
     if proc.returncode != 0:
-        return None, proc.stderr.strip()[:300]
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        return None, proc.stderr.decode("utf-8", errors="replace").strip()[:300]
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    lines = [line for line in stdout.splitlines() if line.strip()]
     return (lines[-1].strip() if lines else ""), ""
 
 
@@ -3214,24 +3206,20 @@ except Exception as exc:
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     try:
         with tempfile.TemporaryDirectory(prefix="wubu_code_") as workdir:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", runner],
-                input=payload,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                cwd=workdir,
-                env=env,
-                check=False,
+            proc = _run_subprocess_budget(
+                [sys.executable, "-I", "-c", runner], timeout,
+                stdin_bytes=payload.encode("utf-8"),
+                cwd=workdir, env=env,
             )
     except subprocess.TimeoutExpired:
         return {"passed": False, "error": "timeout", "timed_out": True}
     except OSError as exc:
         return {"passed": False, "error": "oserror: %s" % exc}
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    lines = [line for line in stdout.splitlines() if line.strip()]
     if proc.returncode != 0 or not lines:
-        detail = proc.stderr.strip()[:400]
+        detail = stderr.strip()[:400]
         return {"passed": False, "error": "runner_exit_%d %s" % (proc.returncode, detail)}
     try:
         record = json.loads(lines[-1])
@@ -3627,22 +3615,17 @@ def invoke_logprobs(bin_path, checkpoint, requests, timeout=300):
     payload = "".join(json.dumps(request, ensure_ascii=False) + "\n" for request in requests)
     command = [bin_path, "--eval-logprobs", checkpoint, "--stdin-jsonl"]
     try:
-        completed = subprocess.run(
-            command,
-            input=payload,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        completed = _run_subprocess_budget(command, timeout,
+                                           stdin_bytes=payload.encode("utf-8"))
+    except (OSError, subprocess.SubprocessError) as exc:
         raise EvalError("failed to execute evaluator: %s" % exc) from exc
+    stdout = completed.stdout.decode("utf-8", errors="replace")
+    stderr = completed.stderr.decode("utf-8", errors="replace")
     if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
+        detail = stderr.strip() or stdout.strip()
         raise EvalError("evaluator exited with status %d: %s"
                         % (completed.returncode, clip(detail, 800)))
-    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    lines = [line for line in stdout.splitlines() if line.strip()]
     if len(lines) != len(requests):
         raise EvalError("evaluator returned %d lines for %d requests"
                         % (len(lines), len(requests)))
@@ -3711,6 +3694,62 @@ def score_mc_items(bin_path, checkpoint, items, batch_size=8, timeout=300):
             "n": len(items), "bpc": bpc}
 
 
+def _generator_cpu_seconds(pid):
+    """CPU seconds consumed by a live child process (Linux /proc)."""
+    try:
+        with open("/proc/%d/stat" % int(pid), "r", encoding="ascii") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        ticks = float(os.sysconf("SC_CLK_TCK"))
+        return (float(fields[11]) + float(fields[12])) / ticks
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _run_subprocess_budget(command, timeout, stdin_bytes=None,
+                           cwd=None, env=None):
+    """Run a subprocess charged on CPU time instead of a bare wall clock.
+
+    On a loaded shared host a correct evaluation can be scheduled out for many
+    wall seconds; charging only CPU time keeps the liveness guard while still
+    killing a genuinely stuck child (with a generous wall ceiling as a
+    backstop).
+    """
+    budget = max(float(timeout), 0.001)
+    wall_ceiling = max(budget * 10.0, 120.0)
+    stdin_file = None
+    if stdin_bytes is not None:
+        stdin_file = tempfile.TemporaryFile()
+        stdin_file.write(stdin_bytes)
+        stdin_file.seek(0)
+    proc = subprocess.Popen(command,
+                            stdin=stdin_file if stdin_file is not None
+                            else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, cwd=cwd, env=env)
+    started = time.monotonic()
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            cpu = _generator_cpu_seconds(proc.pid)
+            if cpu is not None and cpu > budget:
+                timed_out = True
+                proc.kill()
+                break
+            if time.monotonic() - started > wall_ceiling:
+                timed_out = True
+                proc.kill()
+                break
+            time.sleep(0.02)
+    finally:
+        stdout, stderr = proc.communicate()
+        if stdin_file is not None:
+            stdin_file.close()
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout, output=stdout,
+                                        stderr=stderr)
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def generate_continuation(bin_path, checkpoint, prompt, max_new_tokens=48,
                           temperature=0.0, seed=42, timeout=120):
     command = [
@@ -3719,14 +3758,8 @@ def generate_continuation(bin_path, checkpoint, prompt, max_new_tokens=48,
         "--top-p", "1.0", "--seed", str(int(seed)),
     ]
     try:
-        completed = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        completed = _run_subprocess_budget(command, timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
         raise EvalError("failed to execute generator: %s" % exc) from exc
     stdout = completed.stdout.decode("utf-8", errors="replace")
     stderr = completed.stderr.decode("utf-8", errors="replace")
@@ -4187,23 +4220,18 @@ def run_omni_probe_binary(bin_path, checkpoint, mode, fixture_path, timeout=120)
     command = [bin_path, "--load", checkpoint,
                "--omni-encode-" + mode, str(fixture_path)]
     try:
-        completed = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        completed = _run_subprocess_budget(command, timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
         raise EvalError("failed to execute Omni probe: %s" % exc) from exc
+    stdout = completed.stdout.decode("utf-8", errors="replace")
+    stderr = completed.stderr.decode("utf-8", errors="replace")
     metrics = None
     try:
-        metrics = parse_omni_json(completed.stdout)
+        metrics = parse_omni_json(stdout)
     except EvalError:
         metrics = None
     if metrics is None:
-        detail = completed.stderr.strip() or completed.stdout.strip()
+        detail = stderr.strip() or stdout.strip()
         raise EvalError("Omni probe exited with status %d: %s"
                         % (completed.returncode, clip(detail, 800)))
     return metrics, completed.returncode
