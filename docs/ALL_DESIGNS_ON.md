@@ -86,20 +86,25 @@ combined default path, and how they are now composed:
   the checkpoint format still loads through the normal `--resume` path.
 - All-on backward fixes (2026-12-31): curvature transport compacts out-of-ball
   source rows before the log map with the matching backward
-  (`tests/test_wubu_space.c`); Einstein midpoint readout has a backward and
-  compacts head inputs to the ball; the obsolete FFN trailing-row mask was
-  removed now that the curvature router has its own block; the MoE
-  load-balance aux loss is included in the loss when its gradient is applied;
-  the product-head-split Euclidean heads use `sqrt(c_h)`; the Huginn prelude
-  keeps the live chain gradient when no detached pre-loop is active.
-  `test_ball_ssm` (267/0) and the all-on model composition FD drops from
-  ~1.9e-1 to the isolated-core gate floor (`hybrid_ssm_model_fd_max_abs`
-  9.06e-7).
+  (`tests/test_wubu_space.c`, including the `dc_from`/`dc_to` FD terms);
+  Einstein midpoint readout has an exact backward, compacts head inputs to the
+  ball, and returns the curvature gradient `dc` (propagated to the layer
+  curvature alpha); the obsolete FFN trailing-row mask was removed now that
+  the curvature router has its own block; the MoE load-balance aux loss is
+  included in the loss when its gradient is applied; the product-head-split
+  Euclidean heads use `sqrt(c_h)`; the Huginn prelude keeps the live chain
+  gradient when no detached pre-loop is active.
+  `test_ball_ssm` (270/0) runs the isolated-core FD
+  (`hybrid_ssm_model_fd_max_abs` 9.06e-7) plus an all-on differentiable-subset
+  FD over the layer curvature alpha (`allon_model_fd_alpha_c_max_abs`) and
+  per-head curvature (`allon_model_fd_alpha_c_heads_max_abs`).
 - `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
-  gradient check (1e-5 threshold unchanged): all-on geometric designs include
-  non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)
-  where a finite-difference gradient is not defined. Its nested-checkpoint control
-  now pins `nested_balls=1` explicitly because the preset defaults to `2`.
+  gradient check (1e-5 threshold unchanged): the all-on preset includes
+  non-smooth/stop-gradient forward paths (curvature router / top-1 MoE argmax
+  routing, Huginn truncated BPTT) where a finite-difference gradient is not
+  defined. The separate all-on differentiable-subset FD keeps Einstein readout,
+  layer transport, product head split and nested balls on. Its nested-checkpoint
+  control now pins `nested_balls=1` explicitly because the preset defaults to `2`.
 
 ## Live retrain (from scratch, all-on defaults)
 

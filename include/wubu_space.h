@@ -202,7 +202,8 @@ void wubu_einstein_midpoint_heads(double c, const double *heads, const double *w
                                   size_t n_heads, size_t d_head, double *out);
 void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const double *weights,
                                       const double *d_out, size_t n_heads, size_t d_head,
-                                      double *d_heads_out, double *d_weights_out);
+                                      double *d_heads_out, double *d_weights_out,
+                                      double *d_c_out);
 
 /* Initialize WuBuNestingChain shell curvatures geometrically c_k = c0 * ratio^k (W2500-0099). */
 void wubu_nesting_init_golden_curvatures(WuBuNestingChain *chain, double c0, double ratio);
