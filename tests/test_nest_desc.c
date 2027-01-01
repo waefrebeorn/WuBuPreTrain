@@ -1,7 +1,9 @@
 /* Standalone finite-difference test for the level descriptor / spread module. */
 #include "wubu_nest_desc.h"
+#include "wubu_model.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,12 +111,252 @@ static int check_dims(int d)
     return 0;
 }
 
+/* ---- Wired-path checks (CPU trainer, control branch, checkpoint KV) ---- */
+static WuBuConfig desc_cfg(uint32_t mode)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.vocab_size = WUBU_MODEL_VOCAB;
+    cfg.n_layers = 2u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 4u;
+    cfg.d_ff = 64u;
+    cfg.ctx_len = 8u;
+    cfg.nest_descriptor = mode;
+    /* Exercise the plain ball recurrence (tangent lift) instead of the SSM
+     * override and give it a curvature where sigma moves the loss above
+     * float rounding. */
+    cfg.ssm_mask = 0u;
+    cfg.curv_init_frac = 1.0f;
+    return cfg;
+}
+
+/* sigma_raw gradient accumulated per layer by a single backward pass. */
+static int desc_sigma_grads(const WuBuModel *m, double *grad, double *out, uint32_t n)
+{
+    const size_t D = (size_t)m->cfg.d_model;
+    for (uint32_t l = 0u; l < n; l++) {
+        const size_t base = m->off_layers + (size_t)l * m->layer_stride;
+        out[l] = grad[base + m->lo_nest_desc + D];
+    }
+    return 0;
+}
+
+/* A parametrised step perturbs every descriptor/spread parameter so the
+ * gradient is not stuck at the exact-identity init. */
+static void desc_perturb(WuBuModel *m, double scale)
+{
+    const size_t D = (size_t)m->cfg.d_model;
+    const size_t npd = wubu_nest_desc_param_count((int)D);
+    for (uint32_t l = 0u; l < m->cfg.n_layers; l++) {
+        const size_t base = m->off_layers + (size_t)l * m->layer_stride
+                          + m->lo_nest_desc;
+        for (size_t i = 0u; i < npd; i++) {
+            const double h = sin((double)(l * 131u + i) * 0.7);
+            m->params[base + i] = (float)((double)m->params[base + i] + scale * h);
+        }
+    }
+}
+
+static int check_wired_control_sigma_grad(void)
+{
+    WuBuConfig cfg = desc_cfg(2u);            /* matched-parameter control */
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &cfg, 0xC0FFEEULL) != 0) {
+        printf("FAIL wired control: init\n");
+        return 1;
+    }
+    desc_perturb(&m, 0.15);
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    if (!grad) { wubu_free(&m); return 1; }
+    uint8_t toks[8];
+    for (size_t i = 0u; i < 8u; i++) toks[i] = (uint8_t)(3u + i * 17u);
+    const double loss = wubu_seq_forward_backward(&m, toks, 8u, grad, NULL);
+    if (!isfinite(loss)) {
+        printf("FAIL wired control: non-finite loss (%.6f)\n", loss);
+        free(grad); wubu_free(&m);
+        return 1;
+    }
+    double sg[8];
+    desc_sigma_grads(&m, grad, sg, cfg.n_layers);
+    int rc = 0;
+    for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+        if (sg[l] != 0.0) {
+            printf("FAIL wired control: layer %u sigma_raw grad %.6e must be 0 "
+                   "(control hard-pins sigma=1)\n", l, sg[l]);
+            rc = 1;
+        }
+    }
+    free(grad);
+    wubu_free(&m);
+    return rc;
+}
+
+static int check_wired_on_sigma_grad(void)
+{
+    WuBuConfig cfg = desc_cfg(1u);            /* design on */
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &cfg, 0xC0FFEEULL) != 0) {
+        printf("FAIL wired on: init\n");
+        return 1;
+    }
+    desc_perturb(&m, 0.15);
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    if (!grad) { wubu_free(&m); return 1; }
+    uint8_t toks[8];
+    for (size_t i = 0u; i < 8u; i++) toks[i] = (uint8_t)(3u + i * 17u);
+    const double loss = wubu_seq_forward_backward(&m, toks, 8u, grad, NULL);
+    double sg[8];
+    desc_sigma_grads(&m, grad, sg, cfg.n_layers);
+    double tot = 0.0;
+    for (uint32_t l = 0u; l < cfg.n_layers; l++) tot += fabs(sg[l]);
+    int rc = 0;
+    if (!isfinite(loss) || !(tot > 0.0)) {
+        printf("FAIL wired on: sigma_raw receives no gradient (%.6e)\n", tot);
+        rc = 1;
+    }
+    free(grad);
+    wubu_free(&m);
+    return rc;
+}
+
+/* The spread must actually enter the live tangent lift: perturbing sigma_raw
+ * has to move the training loss. */
+static int check_wired_sigma_affects_loss(void)
+{
+    WuBuConfig cfg = desc_cfg(1u);
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &cfg, 0xC0FFEEULL) != 0) {
+        printf("FAIL wired sigma: init\n");
+        return 1;
+    }
+    uint8_t toks[8];
+    for (size_t i = 0u; i < 8u; i++) toks[i] = (uint8_t)(3u + i * 17u);
+    const double l0 = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+    const size_t D = (size_t)cfg.d_model;
+    for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+        const size_t base = m.off_layers + (size_t)l * m.layer_stride
+                          + m.lo_nest_desc;
+        m.params[base + D] = (float)((double)m.params[base + D] + 0.6);
+    }
+    const double l1 = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+    int rc = 0;
+    if (!isfinite(l0) || !isfinite(l1) || fabs(l1 - l0) < 1e-9) {
+        printf("FAIL wired sigma: sigma_raw does not move the loss (%.9f vs %.9f)\n",
+               l0, l1);
+        rc = 1;
+    }
+    wubu_free(&m);
+    return rc;
+}
+
+static int check_ckpt_kv_roundtrip(void)
+{
+    WuBuConfig cfg = desc_cfg(1u);
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &cfg, 0xC0FFEEULL) != 0) {
+        printf("FAIL ckpt: init\n");
+        return 1;
+    }
+    desc_perturb(&m, 0.15);
+    const size_t D = (size_t)cfg.d_model;
+    const size_t npd = wubu_nest_desc_param_count((int)D);
+    const char *path = "/tmp/wubu_nest_desc_rt.wubu";
+    if (wubu_save(&m, path, false) != 0) {
+        printf("FAIL ckpt: save\n");
+        wubu_free(&m);
+        return 1;
+    }
+    WuBuModel r;
+    memset(&r, 0, sizeof(r));
+    if (wubu_load(&r, path) != 0) {
+        printf("FAIL ckpt: load\n");
+        wubu_free(&m);
+        return 1;
+    }
+    int rc = 0;
+    if (r.cfg.nest_descriptor != 1u) {
+        printf("FAIL ckpt: nest_descriptor KV %u != 1\n", r.cfg.nest_descriptor);
+        rc = 1;
+    }
+    if (r.lo_nest_desc == SIZE_MAX) {
+        printf("FAIL ckpt: descriptor slice missing after load\n");
+        rc = 1;
+    } else {
+        for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+            const size_t base = m.off_layers + (size_t)l * m.layer_stride
+                              + m.lo_nest_desc;
+            const size_t rbase = r.off_layers + (size_t)l * r.layer_stride
+                               + r.lo_nest_desc;
+            if (memcmp(m.params + base, r.params + rbase,
+                       npd * sizeof(float)) != 0) {
+                printf("FAIL ckpt: layer %u descriptor params differ after reload\n", l);
+                rc = 1;
+            }
+        }
+    }
+    remove(path);
+    wubu_free(&r);
+    wubu_free(&m);
+    return rc;
+}
+
+/* Defect guard for the CUDA mirror: wubu_t_nest_desc_bwd_kernel accumulates
+ * d_sigma per thread over its strided jj slice, so the write to g_sig must be
+ * fed by a block-wide reduction (a bare `threadIdx.x == 0` write drops the
+ * sigma gradient of every j handled by the other threads). */
+static int check_cuda_sigma_block_reduction(void)
+{
+    FILE *f = fopen("src/wubu_gpu_kernels.cu", "rb");
+    if (!f) {
+        printf("FAIL cuda: cannot open src/wubu_gpu_kernels.cu\n");
+        return 1;
+    }
+    static char buf[1 << 22];
+    const size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+    fclose(f);
+    if (n == 0u || n >= sizeof(buf) - 1u) {
+        printf("FAIL cuda: unreadable gpu kernel source (%zu bytes)\n", n);
+        return 1;
+    }
+    buf[n] = '\0';
+    const char *start = strstr(buf, "wubu_t_nest_desc_bwd_kernel");
+    if (!start) {
+        printf("FAIL cuda: nest_desc bwd kernel not found\n");
+        return 1;
+    }
+    const char *end = strstr(start + 1, "__global__");
+    const size_t len = end ? (size_t)(end - start) : strlen(start);
+    /* The kernel's d_sigma local must be reduced across the block before the
+     * g_sig write, exactly like the CPU double accumulator. */
+    const char *write = strstr(start, "g_sig[0] +=");
+    const char *red = strstr(start, "wubu_t_block_sum(d_sigma");
+    if (!write || (size_t)(write - start) > len) {
+        printf("FAIL cuda: g_sig write missing in nest_desc bwd kernel\n");
+        return 1;
+    }
+    if (!red || (size_t)(red - start) > len) {
+        printf("FAIL cuda: nest_desc bwd kernel writes g_sig without a block "
+               "reduction of d_sigma (sigma gradient lost for non-zero threads)\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     int fails = 0;
     int dims[] = {4, 8, 16, 32, 64};
     for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++)
         fails += check_dims(dims[i]);
+    fails += check_wired_control_sigma_grad();
+    fails += check_wired_on_sigma_grad();
+    fails += check_wired_sigma_affects_loss();
+    fails += check_ckpt_kv_roundtrip();
+    fails += check_cuda_sigma_block_reduction();
     if (fails) { printf("FAILED %d\n", fails); return 1; }
     printf("OK nest_desc\n");
     return 0;

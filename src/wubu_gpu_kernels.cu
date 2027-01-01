@@ -1358,6 +1358,7 @@ __global__ void wubu_t_nest_desc_bwd_kernel(const float *dctx, const float *raw,
                                             float *d_ld_rot, int D)
 {
     extern __shared__ float dsh[];
+    __shared__ double dsig_red[32];
     if (D <= 0) return;
     const size_t Ds = (size_t)D;
     float *d_ld_in = dsh;
@@ -1400,11 +1401,15 @@ __global__ void wubu_t_nest_desc_bwd_kernel(const float *dctx, const float *raw,
             if (d_ld_rot) atomicAdd(&d_ld_rot[k], (float)(dzj * (double)Wrow[k]));
         }
     }
+    /* d_sigma is a per-thread partial over the thread's strided jj slice; reduce
+     * it across the block before applying softplus' (same semantics as the CPU
+     * double accumulator in wubu_nest_desc_backward). */
+    const double d_sigma_all = wubu_t_block_sum(d_sigma, dsig_red);
     if (threadIdx.x == 0) {
         const double sr = (double)raw[Ds];
         const double sg = (sr >= 0.0) ? (1.0 / (1.0 + exp(-sr)))
                                       : (exp(sr) / (1.0 + exp(sr)));
-        g_sig[0] += (float)(d_sigma * sg);
+        g_sig[0] += (float)(d_sigma_all * sg);
     }
 }
 

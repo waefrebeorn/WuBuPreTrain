@@ -9993,7 +9993,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 glp[m->lo_tangent_beta_raw] += d_tbeta * 1.95 * sb * (1.0 - sb)
                                                 * (desc_on ? sigma_prev : 1.0);
             }
-            if (desc_on && s > 0u) {
+            if (desc_on && s > 0u && !desc_ctl) {
+                /* Control mode hard-pins sigma = 1 (CUDA skips this too via
+                 * wubu_t_nest_desc_sig_grad_kernel), so sigma_raw gets no
+                 * gradient there. */
                 const size_t p_src = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
                 const size_t src_base = m->off_layers + p_src * m->layer_stride;
                 const double sr = (double)m->params[src_base + m->lo_nest_desc + D];

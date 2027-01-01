@@ -32,9 +32,13 @@ Per transition `s -> s+1` (the slot's layer owns the block):
    `sigma_i` (`inv_us = 1/sqrt(1 + c_h * beta * sigma_i * ||u||^2)`).
 
 Init is an exact identity: `ldparam = 0`, `map_w = map_b = proj_w = proj_b = 0`,
-`sigma_raw = log(e - 1)` so `sigma_i = 1`. Only the projection bias starts
-receiving gradient on the first step, so the all-on default starts numerically
-identical to the previous model.
+`sigma_raw = log(e - 1)` so `sigma_i = 1`. The forward pass is therefore
+numerically identical to the model without the design on the first step. In the
+backward pass the first step already receives gradient on the projection bias
+`proj_b` **and** on `sigma_raw` (the tangent-lift term
+`d_tbeta * tangent_beta_base * sigmoid'(sigma_raw)` is non-zero for every level
+after the first); `ldparam`, `map_w/map_b` and `proj_w` are still zero-gradient
+at the identity init.
 
 ## Live wiring (CPU + CUDA, forward + backward)
 
@@ -50,10 +54,22 @@ identical to the previous model.
   `wubu_t_nest_desc_add_kernel`, `wubu_t_nest_desc_dctx_kernel`,
   `wubu_t_nest_desc_bwd_kernel`, `wubu_t_nest_desc_sig_grad_kernel`; the ball
   fwd/bwd kernels take an optional per-level sigma pointer and accumulate
-  `d_sigma` into the level's `sigma_raw` gradient.
+  `d_sigma` into the level's `sigma_raw` gradient. Inside
+  `wubu_t_nest_desc_bwd_kernel` the per-thread `d_sigma` partials are reduced
+  across the block (`wubu_t_block_sum`) before the softplus' and the single
+  `g_sig[0]` write, mirroring the CPU double accumulator.
+- Control mode (`nest_descriptor == 2`) hard-pins `sigma = 1` and clears the
+  descriptor context, so **both** CPU and CUDA leave the `sigma_raw` gradient
+  at zero (CPU: `desc_on && s > 0 && !desc_ctl`; CUDA: `nest_desc_ctl` skips
+  `wubu_t_nest_desc_sig_grad_kernel` and the descriptor backward block).
 - `wubu_config_enable_all_designs` enables it on checkpoint migration.
-- Finite-difference gradient parity gate: `tests/test_nest_desc.c`
-  (`tests/test_nest_desc.c` suite `nest_desc`, regression gate **EH**).
+- Gate **EH** (`tests/test_nest_desc.c`) covers the standalone module (init
+  identity, sigma positivity, finite-difference parity of every parameter and
+  of `ld_rot`) plus the wired CPU path: sigma reaches the tangent lift, control
+  mode leaves `sigma_raw` gradient at zero, and the embedding/checkpoint KV
+  round-trips (`nest_descriptor` KV + per-layer `nest_desc` slice). It also
+  asserts the CUDA backward kernel reduces `d_sigma` across the block instead
+  of writing a thread-local partial.
 
 ## Matched-token A/B (queued on the GPU host)
 
