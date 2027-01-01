@@ -4986,6 +4986,10 @@ struct WuBuGpuTrainer {
     int geo_on;
     size_t off_geo_tau;
     double geo_curv, geo_max_d2, geo_tau_min, geo_tau_max;
+    int ball_flow_on;
+    size_t off_flow_w, off_flow_b, off_flow_wt;
+    double ball_flow_weight, ball_flow_noise;
+    double *d_bf_mu, *d_bf_vt, *d_bf_vp, *d_bf_xr;
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
@@ -5851,6 +5855,212 @@ static int wubu_cuda_ssm_layer_backward(WuBuGpuTrainer *tr, size_t l,
     return 0;
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* On-manifold Poincare ball flow-matching auxiliary kernels (CPU parity).    */
+/* ------------------------------------------------------------------------- */
+#define WUBU_BF_MAXD 256
+
+__device__ static uint64_t wubu_bf_mix64(uint64_t z)
+{
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+__device__ static double wubu_bf_uniform(uint64_t seed, uint64_t idx)
+{
+    uint64_t h = wubu_bf_mix64(seed ^ (idx * 0xD1B54A32D192ED03ULL));
+    return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+__device__ static double wubu_bf_normal(uint64_t seed, uint64_t idx)
+{
+    uint64_t s = wubu_bf_mix64(seed ^ (idx * 0x9E3779B97F4A7C15ULL));
+    uint64_t a = wubu_bf_mix64(s);
+    uint64_t b = wubu_bf_mix64(s ^ 0xA5A5A5A5A5A5A5A5ULL);
+    double u1 = ((double)(a >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    double u2 = (double)(b >> 11) * (1.0 / 9007199254740992.0);
+    return sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2);
+}
+
+__device__ static double wubu_bf_norm2(const double *x, size_t d)
+{
+    double s = 0.0;
+    for (size_t i = 0; i < d; i++) s += x[i] * x[i];
+    return s;
+}
+
+__device__ static double wubu_bf_conformal(double c, const double *x, size_t d)
+{
+    return 2.0 / (1.0 - c * wubu_bf_norm2(x, d));
+}
+
+__device__ static double wubu_bf_tanh_over_u(double u)
+{
+    if (fabs(u) < 1e-7) return 1.0 - u * u / 3.0;
+    return tanh(u) / u;
+}
+
+__device__ static double wubu_bf_atanh_over_u(double u)
+{
+    if (fabs(u) < 1e-7) return 1.0 + u * u / 3.0;
+    return atanh(u) / u;
+}
+
+__device__ static void wubu_bf_mobius_add(double c, const double *u, const double *v,
+                                          double *out, size_t d)
+{
+    double uu = wubu_bf_norm2(u, d), vv = wubu_bf_norm2(v, d), uv = 0.0;
+    for (size_t i = 0; i < d; i++) uv += u[i] * v[i];
+    double den = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    if (den < 1e-12) den = 1e-12;
+    double au = 1.0 + 2.0 * c * uv + c * vv;
+    double av = 1.0 - c * uu;
+    for (size_t i = 0; i < d; i++) out[i] = (au * u[i] + av * v[i]) / den;
+}
+
+__device__ static void wubu_bf_project(double c, double *x, size_t d)
+{
+    double r2 = wubu_bf_norm2(x, d);
+    double lim = (1.0 - 1e-6) / c;
+    if (c * r2 > (1.0 - 1e-6) && r2 > 0.0) {
+        double sc = sqrt(lim / r2);
+        for (size_t i = 0; i < d; i++) x[i] *= sc;
+    }
+}
+
+__device__ static void wubu_bf_exp_x(double c, const double *x, const double *v,
+                                     double *out, size_t d)
+{
+    double nv = sqrt(wubu_bf_norm2(v, d));
+    if (nv < 1e-12) { for (size_t i = 0; i < d; i++) out[i] = x[i]; return; }
+    double lam = wubu_bf_conformal(c, x, d);
+    double coeff = 0.5 * lam * wubu_bf_tanh_over_u(0.5 * sqrt(c) * lam * nv);
+    double second[WUBU_BF_MAXD];
+    for (size_t i = 0; i < d; i++) second[i] = coeff * v[i];
+    wubu_bf_mobius_add(c, x, second, out, d);
+    wubu_bf_project(c, out, d);
+}
+
+__device__ static void wubu_bf_log_x(double c, const double *x, const double *y,
+                                     double *out, size_t d)
+{
+    double negx[WUBU_BF_MAXD], u[WUBU_BF_MAXD];
+    for (size_t i = 0; i < d; i++) negx[i] = -x[i];
+    wubu_bf_mobius_add(c, negx, y, u, d);
+    double nu = sqrt(wubu_bf_norm2(u, d));
+    double lam = wubu_bf_conformal(c, x, d);
+    double arg = sqrt(c) * nu;
+    if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+    double coeff = (2.0 / lam) * wubu_bf_atanh_over_u(arg);
+    for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
+}
+
+__global__ void wubu_t_ball_flow_fwd_kernel(
+    const float *xf, const float *w, const float *b, const float *wt,
+    double *bf_mu, double *bf_vt, double *bf_vp, double *bf_xr,
+    size_t rows, size_t D, double c, double noise, double weight,
+    uint64_t seed, double *d_loss)
+{
+    size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    double x1[WUBU_BF_MAXD], x0[WUBU_BF_MAXD], mu[WUBU_BF_MAXD], vt[WUBU_BF_MAXD];
+    const double scale = 1.0 / sqrt((double)D);
+    double r2 = 0.0;
+    for (size_t j = 0; j < D; j++) {
+        double xv = (double)xf[r * D + j] * scale;
+        x1[j] = xv;
+        bf_xr[r * D + j] = xv;
+        r2 += xv * xv;
+    }
+    double rr = sqrt(r2);
+    double L = sqrt((1.0 - 1e-6) / c);
+    if (rr > 1e-12) {
+        double h = L * tanh(rr / sqrt((double)D)) / rr;
+        for (size_t j = 0; j < D; j++) x1[j] *= h;
+    }
+
+    uint64_t tok_seed = seed ^ ((uint64_t)r * 0x9E3779B97F4A7C15ULL);
+    for (size_t j = 0; j < D; j++) vt[j] = noise * wubu_bf_normal(tok_seed, j);
+    wubu_bf_exp_x(c, x1, vt, x0, D);
+
+    double t = 0.1 + 0.8 * wubu_bf_uniform(seed, (uint64_t)r + 1u);
+    wubu_bf_log_x(c, x0, x1, vt, D);
+    for (size_t j = 0; j < D; j++) vt[j] *= t;
+    wubu_bf_exp_x(c, x0, vt, mu, D);
+    wubu_bf_log_x(c, mu, x1, vt, D);
+    double inv = 1.0 / (1.0 - t);
+    for (size_t j = 0; j < D; j++) vt[j] *= inv;
+
+    double lsum = 0.0;
+    for (size_t j = 0; j < D; j++) {
+        double acc = (double)b[j] + (double)wt[j] * t;
+        for (size_t k = 0; k < D; k++) acc += (double)w[j * D + k] * mu[k];
+        double diff = acc - vt[j];
+        lsum += 0.5 * diff * diff;
+        bf_mu[r * D + j] = mu[j];
+        bf_vt[r * D + j] = vt[j];
+        bf_vp[r * D + j] = acc;
+    }
+    double invn = 1.0 / ((double)rows * (double)D);
+    atomicAdd(d_loss, weight * lsum * invn);
+}
+
+__global__ void wubu_t_ball_flow_bwd_kernel(
+    const float *w, const float *b, const float *wt,
+    const double *bf_mu, const double *bf_vt, const double *bf_vp, const double *bf_xr,
+    float *d_grad, float *d_dxf,
+    size_t rows, size_t D, double c, double weight, uint64_t seed,
+    size_t off_w, size_t off_b, size_t off_wt)
+{
+    size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    double t = 0.1 + 0.8 * wubu_bf_uniform(seed, (uint64_t)r + 1u);
+    double invn = weight / ((double)rows * (double)D);
+    double dm[WUBU_BF_MAXD];
+    for (size_t j = 0; j < D; j++) dm[j] = 0.0;
+    for (size_t j = 0; j < D; j++) {
+        double dv = (bf_vp[r * D + j] - bf_vt[r * D + j]) * invn;
+        for (size_t k = 0; k < D; k++)
+            atomicAdd(&d_grad[off_w + j * D + k], (float)(dv * bf_mu[r * D + k]));
+        atomicAdd(&d_grad[off_b + j], (float)dv);
+        atomicAdd(&d_grad[off_wt + j], (float)(dv * t));
+        if (d_dxf) {
+            for (size_t k = 0; k < D; k++)
+                dm[k] += dv * (double)w[j * D + k] * t;
+        }
+    }
+    if (d_dxf) {
+        double r2 = 0.0;
+        for (size_t j = 0; j < D; j++) {
+            double v = bf_xr[r * D + j];
+            r2 += v * v;
+        }
+        double rr = sqrt(r2);
+        double sc = sqrt((double)D);
+        double L = sqrt((1.0 - 1e-6) / c);
+        double h = 1.0, hp = 0.0;
+        if (rr > 1e-12) {
+            double th = tanh(rr / sc);
+            double phi = L * th;
+            h = phi / rr;
+            double dphi = (L / sc) * (1.0 - th * th);
+            hp = (dphi * rr - phi) / (rr * rr);
+        }
+        double dot = 0.0;
+        for (size_t j = 0; j < D; j++) dot += bf_xr[r * D + j] * dm[j];
+        double coef = (rr > 1e-12) ? (hp * dot / rr) : 0.0;
+        const double scale = 1.0 / sc;
+        for (size_t j = 0; j < D; j++) {
+            double dx = h * dm[j] + coef * bf_xr[r * D + j];
+            d_dxf[r * D + j] += (float)(dx * scale);
+        }
+    }
+    (void)b; (void)wt;
+}
+
 static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                      double w_conf)
 {
@@ -6197,6 +6407,17 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             T, tok_stride);
         if (cuda_launch_checked() != 0) return -1;
     }
+    if (tr->ball_flow_on) {
+        const uint64_t fseed = 0x9E3779B97F4A7C15ULL;
+        const double fc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
+        wubu_t_ball_flow_fwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
+            tr->d_xf, tr->d_params + tr->off_flow_w, tr->d_params + tr->off_flow_b,
+            tr->d_params + tr->off_flow_wt,
+            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr,
+            rows, D, fc, tr->ball_flow_noise, tr->ball_flow_weight,
+            fseed, tr->d_scalar);
+        if (cuda_launch_checked() != 0) return -1;
+    }
     if (tr->curv_router_on && tr->curv_bal != 0.0) {
         wubu_t_curv_router_balloss_kernel<<<1u, 1u>>>(
             tr->d_bal, L, rows, tr->curv_bal, tr->d_scalar);
@@ -6251,6 +6472,18 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                V, D, rows, true, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
         if (wubu_cuda_dev_gemm(tr->d_logits, lm_view, tr->d_dxf,
                                rows, D, V, false, false, V, D, D, 1.0f, 0.0f) != 0) return -1;
+    }
+
+    if (tr->ball_flow_on) {
+        const uint64_t fseed = 0x9E3779B97F4A7C15ULL;
+        const double fc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
+        wubu_t_ball_flow_bwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
+            tr->d_params + tr->off_flow_w, tr->d_params + tr->off_flow_b,
+            tr->d_params + tr->off_flow_wt,
+            tr->d_bf_mu, tr->d_bf_vt, tr->d_bf_vp, tr->d_bf_xr,
+            tr->d_grad, tr->d_dxf, rows, D, fc, tr->ball_flow_weight, fseed,
+            tr->off_flow_w, tr->off_flow_b, tr->off_flow_wt);
+        if (cuda_launch_checked() != 0) return -1;
     }
 
     cudaMemsetAsync(tr->d_dx, 0, RD * sizeof(float));
@@ -6853,6 +7086,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->geo_tau_min = (m->cfg.geodesic_tau_min > 0.0f) ? (double)m->cfg.geodesic_tau_min : 1e-4;
     tr->geo_tau_max = (m->cfg.geodesic_tau_max > m->cfg.geodesic_tau_min)
                     ? (double)m->cfg.geodesic_tau_max : tr->geo_tau_min * 1e4;
+    tr->ball_flow_on = (m->cfg.ball_flow_weight > 0.0f && m->off_flow_w != SIZE_MAX) ? 1 : 0;
+    tr->off_flow_w = m->off_flow_w;
+    tr->off_flow_b = m->off_flow_b;
+    tr->off_flow_wt = m->off_flow_wt;
+    tr->ball_flow_weight = (double)m->cfg.ball_flow_weight;
+    tr->ball_flow_noise = (double)m->cfg.ball_flow_noise;
     tr->lo_ln1 = m->lo_ln1;
     tr->lo_conv_w = m->lo_conv_w;
     tr->lo_conv_b = m->lo_conv_b;
@@ -7129,7 +7368,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         + (tr->curv_router_on ? (L * SD + SD) : 0u)
         + ((tr->ep_embed || tr->ep_readout) ? 2u * V * D : 0u);
 
-    void *allocs[32];
+    void *allocs[40];
     int n_alloc = 0;
     float *slab = NULL;
     if (cudaMalloc((void **)&slab, float_elems * sizeof(float)) != cudaSuccess) goto fail;
@@ -7216,6 +7455,18 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
             goto fail;
         allocs[n_alloc++] = tr->d_bal;
         tr->device_bytes += L * 6u * sizeof(double);
+    }
+    if (tr->ball_flow_on) {
+        const size_t bf_elems = 4u * SD * sizeof(double);
+        if (cudaMalloc((void **)&tr->d_bf_mu, SD * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_bf_mu;
+        if (cudaMalloc((void **)&tr->d_bf_vt, SD * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_bf_vt;
+        if (cudaMalloc((void **)&tr->d_bf_vp, SD * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_bf_vp;
+        if (cudaMalloc((void **)&tr->d_bf_xr, SD * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_bf_xr;
+        tr->device_bytes += bf_elems;
     }
     if (tr->curv_moe_on) {
         size_t moe_layer = (size_t)S * (2u * D + 1u + 2u * (size_t)tr->moe_E
