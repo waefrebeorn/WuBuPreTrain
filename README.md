@@ -993,3 +993,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
 - 2027-01-01: THEORY_INVENTORY counts/status totals reconciled to the table (9 WIRED / 14 PARTIAL / 11 PRESENT-UNWIRED / 26 MISSING), conformal-clip and confidence-loss citations repointed to the real code, citations marked base-commit-relative, and the boundary K=0 control made capacity-matched; gated by `tests/test_theory_inventory.py`.
+- 2027-01-01: Gate AT instability fixture calibrates its rollback bound from the measured ball norm instead of a hardcoded `max_bn2=0.001` ([docs/LIVE_RL_FRONTIER.md](docs/LIVE_RL_FRONTIER.md)).
