@@ -314,6 +314,10 @@ typedef struct {
     double         shell_scale;
     bool           has_shell_spread_lambda;
     double         shell_spread_lambda;
+    bool           has_entail_cone_weight;
+    double         entail_cone_weight;
+    bool           has_entail_cone_aperture;
+    double         entail_cone_aperture;
     bool           has_shell_schedule_warmup;
     int            shell_schedule_warmup;
     bool           has_shell_schedule_decay;
@@ -418,6 +422,8 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_layer_transport)  cfg->layer_transport = o->layer_transport ? 1u : 0u;
     if (o->has_shell_scale)      cfg->shell_scale = (float)o->shell_scale;
     if (o->has_shell_spread_lambda) cfg->shell_spread_lambda = (float)o->shell_spread_lambda;
+    if (o->has_entail_cone_weight) cfg->entail_cone_weight = (float)o->entail_cone_weight;
+    if (o->has_entail_cone_aperture) cfg->entail_cone_aperture = (float)o->entail_cone_aperture;
     if (o->has_shell_schedule_warmup) cfg->shell_schedule_warmup = (uint32_t)o->shell_schedule_warmup;
     if (o->has_shell_schedule_decay) cfg->shell_schedule_decay = (float)o->shell_schedule_decay;
     if (o->has_nest_transition)  cfg->nest_transition = (uint32_t)o->nest_transition;
@@ -3087,6 +3093,7 @@ static void print_usage(const char *prog)
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F] [--curv-init-frac F]\n"
            "             [--shell-scale PHI|F] [--shell-spread-lambda F] [--shell-schedule-warmup N] [--shell-schedule-decay F]\n"
+           "             [--entail-cone-weight F] [--entail-cone-aperture RAD]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
 "             [--patch-mode fixed|entropy] [--patch-max-bytes N] [--patch-ctx-scale F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
@@ -5506,6 +5513,10 @@ int main(int argc, char **argv)
     double shell_scale        = 1.0;
     bool   has_shell_spread_lambda = false;
     double shell_spread_lambda = 0.0;
+    bool   has_entail_cone_weight = false;
+    double entail_cone_weight = 0.0;
+    bool   has_entail_cone_aperture = false;
+    double entail_cone_aperture = 0.0;
     bool   has_shell_schedule_warmup = false;
     int    shell_schedule_warmup = 0;
     bool   has_shell_schedule_decay = false;
@@ -6327,6 +6338,17 @@ int main(int argc, char **argv)
             if (shell_spread_lambda < 0.0) shell_spread_lambda = 0.0;
             has_shell_spread_lambda = true;
         }
+        else if (strcmp(argv[i], "--entail-cone-weight") == 0 && i + 1 < argc) {
+            entail_cone_weight = atof(argv[++i]);
+            if (entail_cone_weight < 0.0) entail_cone_weight = 0.0;
+            has_entail_cone_weight = true;
+        }
+        else if (strcmp(argv[i], "--entail-cone-aperture") == 0 && i + 1 < argc) {
+            entail_cone_aperture = atof(argv[++i]);
+            if (!(entail_cone_aperture > 0.0) || entail_cone_aperture > 1.5707963267948966)
+                entail_cone_aperture = 0.5;
+            has_entail_cone_aperture = true;
+        }
         else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
             shell_schedule_warmup = atoi(argv[++i]);
             if (shell_schedule_warmup < 0) shell_schedule_warmup = 0;
@@ -6738,6 +6760,18 @@ int main(int argc, char **argv)
             pretrain_ov.shell_spread_lambda = atof(argv[++i]);
             if (pretrain_ov.shell_spread_lambda < 0.0) pretrain_ov.shell_spread_lambda = 0.0;
             pretrain_ov.has_shell_spread_lambda = true;
+        }
+        else if (strcmp(argv[i], "--entail-cone-weight") == 0 && i + 1 < argc) {
+            pretrain_ov.entail_cone_weight = atof(argv[++i]);
+            if (pretrain_ov.entail_cone_weight < 0.0) pretrain_ov.entail_cone_weight = 0.0;
+            pretrain_ov.has_entail_cone_weight = true;
+        }
+        else if (strcmp(argv[i], "--entail-cone-aperture") == 0 && i + 1 < argc) {
+            pretrain_ov.entail_cone_aperture = atof(argv[++i]);
+            if (!(pretrain_ov.entail_cone_aperture > 0.0) ||
+                pretrain_ov.entail_cone_aperture > 1.5707963267948966)
+                pretrain_ov.entail_cone_aperture = 0.5;
+            pretrain_ov.has_entail_cone_aperture = true;
         }
         else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
             pretrain_ov.shell_schedule_warmup = atoi(argv[++i]);
@@ -8128,6 +8162,8 @@ int main(int argc, char **argv)
         if (has_c_min_ratio && c_min_ratio > 0.0) gpu_cfg.c_min_ratio = (float)c_min_ratio;
         if (has_shell_scale) gpu_cfg.shell_scale = (float)shell_scale;
         if (has_shell_spread_lambda) gpu_cfg.shell_spread_lambda = (float)shell_spread_lambda;
+        if (has_entail_cone_weight) gpu_cfg.entail_cone_weight = (float)entail_cone_weight;
+        if (has_entail_cone_aperture) gpu_cfg.entail_cone_aperture = (float)entail_cone_aperture;
         if (has_shell_schedule_warmup) gpu_cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) gpu_cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
@@ -8430,6 +8466,10 @@ int main(int argc, char **argv)
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
             if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
             if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
+        if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
+        if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
+            if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
+            if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
             if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
             if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
@@ -8570,6 +8610,8 @@ int main(int argc, char **argv)
             if (has_c_min_ratio) cfg.c_min_ratio = (float)c_min_ratio;
             if (has_shell_scale) cfg.shell_scale = (float)shell_scale;
             if (has_shell_spread_lambda) cfg.shell_spread_lambda = (float)shell_spread_lambda;
+            if (has_entail_cone_weight) cfg.entail_cone_weight = (float)entail_cone_weight;
+            if (has_entail_cone_aperture) cfg.entail_cone_aperture = (float)entail_cone_aperture;
             if (has_shell_schedule_warmup) cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
             if (has_shell_schedule_decay) cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) cfg.curv_init_frac = (float)curv_init_frac;
@@ -10125,6 +10167,8 @@ int main(int argc, char **argv)
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
         if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
+        if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
+        if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
         if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
@@ -10367,6 +10411,8 @@ int main(int argc, char **argv)
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         if (has_shell_scale) m.cfg.shell_scale = (float)shell_scale;
         if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
+        if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
+        if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
         if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;

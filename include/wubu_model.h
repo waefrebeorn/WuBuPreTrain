@@ -260,6 +260,12 @@ typedef struct WuBuConfig {
      * installed into WuBuState by wubu_state_install_shell_router(). */
     uint32_t shell_router;      /* 1 = route each token through the fitted shell scorer */
     float    shell_router_bias; /* logit bias added to the predicted byte class */
+    /* GAP-D030: pairwise Poincare entailment-cone auxiliary loss over
+     * parent/child spans inferred from byte-stream document hierarchy.
+     * weight > 0 enables the term (default on); aperture is the cone
+     * half-angle in radians, clamped to (0, pi/2]. */
+    float    entail_cone_weight;    /* auxiliary loss weight (default 0.05) */
+    float    entail_cone_aperture;  /* cone half-angle radians (default 0.5) */
     /* G7 long-output decode controls. All 0 / 1.0 = exact default parity, and
      * every buffer is sized from config so generation cost stays flat in the
      * output length. */
@@ -782,6 +788,21 @@ int wubu_model_rectified_flow_velocity(const WuBuModel *m,
 int wubu_probe_geometric_bn2(const WuBuModel *m,
                              const uint8_t *tokens, size_t seq_len,
                              double *out_bn2);
+
+/* GAP-D030: Poincare entailment-cone geometry and hierarchy span helpers. */
+#define WUBU_ENTAIL_MAX_PAIRS 32u
+double wubu_entail_cone_aperture_f64(double c, const float *parent, size_t dim);
+int    wubu_entail_cone_entailed_f64(double c, double aperture_override,
+                                     const float *parent, const float *child,
+                                     size_t dim);
+double wubu_entail_cone_pair_loss_grad(double c, double aperture_override,
+                                       size_t dim, const float *parent,
+                                       const float *child, float *grad_parent,
+                                       float *grad_child);
+size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
+                                 uint32_t *parent_start, uint32_t *parent_end,
+                                 uint32_t *child_start, uint32_t *child_end,
+                                 size_t max_pairs);
 
 int wubu_eval_bytes(const WuBuModel *m,
                          const uint8_t *data,
