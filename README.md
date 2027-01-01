@@ -943,3 +943,5 @@ Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/
 - 2026-12-31: checkpoint saves persist geodesic decode settings, and legacy `geo_tau` checkpoints infer the layout, restoring full live/archive loads.
 
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md).
+
+- 2026-12-31: folded into main: swarm-l260-math-entailment-cone-aux-loss, swarm-l241-port-46230d0c, swarm-l271-math-ball-flow-matching-aux-fix.

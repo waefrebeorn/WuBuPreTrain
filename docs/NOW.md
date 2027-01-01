@@ -123,56 +123,24 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate F1 (editing tests/test_live_rl.c)
+- Fix failing gate F1
 - Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing src/wubu_model.c)
-- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_model.h, include/wubu_space.h)
+- Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_FLOW_MATCHING.md)
 - Fix failing gate G (editing src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c, src/wubu_space.c)
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
-- Follow up Hermes: stack-winners (editing src/wubu_model.c, src/wubu_space.c)
-- Fix review findings: Encode WuBuMath block invariants as a live real-transformer-block probe (editing include/wubu_block_probe.h, include/wubu_model.h, src/wubu_block_probe.c, src/wubu_model.c, tests/test_block_probe.c)
+- Follow up Hermes: stack-winners (editing src/wubu_model.c, src/wubu_space.c, tests/test_wubu_space.c)
+- Fix review findings: Encode WuBuMath block invariants as a live real-transformer-block probe (editing README.md, docs/BLOCK_PROBE_GATE.md, docs/MATH_GAP_MAP.md, include/wubu_block_probe.h, include/wubu_model.h)
 - Fix failing gate AJ (editing src/wubu_wizard_distill.c)
 - Deploy checkpoint fix to live training and restore the latest saved model
 - Fix review findings: Wire WuBuMath warmup/cosine/conformal-damping LR and boundary-invariant tangent clipping into the live optimizer (editing README.md, docs/CONFORMAL_LR_BOUNDARY_CLIP.md, include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_backend.c)
-- Fix review findings: Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss
 - Restore held Kaggle and Colab GPU training
-- Fix review findings: Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping
-- Fix review findings: Add a configurable multi-hop geodesic message-passing block over the context window (editing tests/test_ball_attn.c, tests/test_ball_multihop.c)
-- Fix review findings: Fix reloading grown WuBu checkpoints and enable all designs on resume
-- Fix review findings: Turn on every WuBu design + retrain from scratch
-
-## needs-gpu
-- **entail-cone A/B** (commit `60c08d6`, RTX 5050): matched-token GPU A/B seeds 42/43/44, `--scale base` (4L d128 H16 ff256 ctx128), 2048 steps x batch 8 x ctx 128 = 2,097,152 tokens/seed, control vs `--entail-cone-weight 0.05 --entail-cone-aperture 0.5`; held-out `data/wubu_val.txt` and `data/val_fineweb_edu.txt`, per-domain BPC and `scripts/wubu_efficiency_pareto.py`. Exact loop:
-```bash
-git checkout 60c08d6 && make -j2 wubu-fast
-for seed in 42 43 44; do
-  ./wubu_fast --train data/wubu_train.txt --steps 2048 --batch 8 --workers 4 \
-    --scale base --ctx-len 128 --lr 0.0008 --seed $seed \
-    --entail-cone-weight 0.0 --entail-cone-aperture 0.5 \
-    --gpu-backend cuda --gpu-device 0 --save /tmp/entail_ctrl_s${seed}.wubu
-  ./wubu_fast --train data/wubu_train.txt --steps 2048 --batch 8 --workers 4 \
-    --scale base --ctx-len 128 --lr 0.0008 --seed $seed \
-    --entail-cone-weight 0.05 --entail-cone-aperture 0.5 \
-    --gpu-backend cuda --gpu-device 0 --save /tmp/entail_arm_s${seed}.wubu
-  ./wubu_fast --eval /tmp/entail_ctrl_s${seed}.wubu \
-    --val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt
-  ./wubu_fast --eval /tmp/entail_arm_s${seed}.wubu \
-    --val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt
-  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/entail_ctrl_s${seed}.wubu \
-    --val data/wubu_val.txt --seed $seed --tokens 2000000 --out /tmp/entail_ctrl_s${seed}.json
-  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/entail_arm_s${seed}.wubu \
-    --val data/wubu_val.txt --seed $seed --tokens 2000000 --out /tmp/entail_arm_s${seed}.json
-done
-python3 scripts/wubu_efficiency_pareto.py compare /tmp/entail_ctrl_s42.json /tmp/entail_arm_s42.json \
-  /tmp/entail_ctrl_s43.json /tmp/entail_arm_s43.json \
-  /tmp/entail_ctrl_s44.json /tmp/entail_arm_s44.json --baseline /tmp/entail_ctrl_s42.json
-```
-  Win threshold: structured-domain mean paired BPC delta <= -0.005 with 95% CI upper < 0; no domain worse than +0.010; `make test_entail_cone` passes. See `docs/ENTAILMENT_CONE.md`.
+- Fix review findings: Use the owner unbounded EuclidParam coordinate map for ball-resident parameters instead of norm clipping (editing tests/test_euclidparam_model.c, tests/test_wubu_euclidparam.c)
+- Fix review findings: Add a configurable multi-hop geodesic message-passing block over the context window (editing src/wubu_ball_attn.c, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_multihop.c, tests/test_ball_attn.c)
+- Fix review findings: Wire the owner on-manifold flow-matching objective as an auxiliary hidden-state denoising loss (editing include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_space.c, tests/test_ball_flow_matching.c)
+- Fix review findings: Turn on every WuBu design + retrain from scratch (editing Makefile, include/wubu_model.h, src/wubu_model.c)
+- Fix failing gate P (editing include/wubu_model.h, scripts/wubu_qwen_eval.py, src/wubu_model.c)
 
 ## Recent results
-- swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
-- swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
-- swarm_l247_port_c9d32ec4: GOAL G5 | OUTCOME win | METRIC merge_build_exit 1 -> 0 (worker-reported)
-- swarm_l246_port_9f97be8c: GOAL G5 | OUTCOME win | METRIC CUDA compile errors 76 -> 0 (worker-reported)
 - swarm_l261_fix_grown_checkpoint_reload_all_on: GOAL G5 | OUTCOME win | METRIC grown_checkpoint_resume_reload 0 -> 1 (worker-reported)
 - swarm_l234_math_manifold_fd_metric_selfcheck_fix: GOAL G5 | OUTCOME win | METRIC geo_audit_defects 4 -> 0 (worker-reported)
 - swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
@@ -182,9 +150,4 @@ python3 scripts/wubu_efficiency_pareto.py compare /tmp/entail_ctrl_s42.json /tmp
 - swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
 - swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
 - swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
-
-## needs-gpu
-- Ball flow matching aux matched-token A/B (seeds 42/43/44, 2,097,152 tokens/seed each, base commit e3e3b68):
-  control `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0 --save /tmp/bf_ctrl_s42.wubu`
-  arm `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0.02 --ball-flow-steps 4 --ball-flow-noise 0.05 --save /tmp/bf_arm_s42.wubu`
-  repeat seeds 43/44, evaluate per-domain BPC on data/wubu_val.txt plus the fixed FineWeb slice, run `scripts/wubu_efficiency_pareto.py`; win needs mean paired per-domain delta <= -0.010 with CI upper < 0, no domain worse than +0.010, zero off-manifold steps, latency/token <= +10%.
+- swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
