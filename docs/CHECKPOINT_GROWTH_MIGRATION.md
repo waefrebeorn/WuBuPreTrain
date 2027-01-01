@@ -41,6 +41,7 @@ train -> save -> reload with finite loss, and legacy-config -> all-on resume
 migration including `nest_transition = 1`.
 
 ## Pre-hops config fingerprint fallback
+## Pre-hops config fingerprint fallback and live eval diagnostics
 
 `549bebd` added `ball_hops`, `ball_hop_window`, `ball_hop_tau` and
 `ball_hop_geo` to `wubu_config_fingerprint`.  Checkpoints saved before that
@@ -56,3 +57,18 @@ full eval output and exit code are kept beside each score (m_a / m_a.rc ...),
 timeouts (`rc=124`) are logged as timeouts and do not mark a tip incompatible,
 and a timed-out tip is skipped for 30 minutes instead of restarting training
 every tick.
+fine.  `wubu_load_from_buffer` now also accepts the pre-hops fingerprint (the
+same field list minus those four fields), mirroring the existing legacy /
+pre-MLA / pre-SSM fallbacks (`120fbea`).
+
+The live deployment script `live.sh` no longer discards evaluation output: the
+full eval output and exit code are kept beside each score (`m_a`, `m_a.rc`,
+...), timeouts (`rc=124`) are logged as timeouts and do not mark a tip
+incompatible, and a timed-out tip is skipped for 30 minutes instead of
+restarting training every tick.  Incompatible checkpoints continue to log the
+first error line and exit code.
+
+The live checkpoint was at step 594 (grown, 378 tensors, healthy) when the fix
+was deployed; it was restored from `live/archive/replaced_1798766132.wubu`
+into `wubu.wubu` and `wubu.best.wubu` after backing up the step-524 files to
+`wubu_step524_<ts>.wubu` / `best_step524_<ts>.wubu`.
