@@ -135,3 +135,7 @@ Landed **disabled** (`geodesic_decode` default 0). The opt-in path, analytic
 gradients, config/CLI wiring and CUDA kernels stay in the tree; the honest
 result is a consistent small regression (+0.0083 BPC at matched tokens and
 params on CPU, 3 seeds), so the separate readout is retained by default.
+
+Checkpoint compatibility: saves persist `geodesic_decode` and its scalar
+settings, while legacy checkpoints without the marker infer the layout from
+`geo_tau` and the absence of `lm_head`; strict load reports `122/122`.

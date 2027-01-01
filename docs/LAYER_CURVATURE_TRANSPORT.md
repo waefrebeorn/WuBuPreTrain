@@ -1,9 +1,13 @@
 # Layer-to-layer curvature transport between Poincare balls
 
 Status: implemented on the CPU trainer, streaming decoder and CUDA trainer
-paths behind `cfg.layer_transport` / CLI `--layer-transport`, **default off**
-and **not adopted** on the matched-token CPU A/B (this container has no CUDA
-device, so the GPU A/B is still pending).
+paths behind `cfg.layer_transport` / CLI `--layer-transport`, **default ON**
+(owner order 2026-12-31: all designs compose and run) and **not adopted** on
+the matched-token CPU A/B (this container has no CUDA device, so the GPU A/B is
+still pending). It now composes with the Huginn fixed-point loop and looped
+(`n_loops>1`) schedules in the CPU forward/backward path and with
+`wubu_step_token`; pre-transport state is recorded per slot (`S_total`) so the
+reverse pass inverts the same map in every schedule.
 
 ## What changed
 
