@@ -1046,10 +1046,15 @@ class ClusterSupervisor:
 
     def _default_resilience_config(self) -> ResilienceConfig:
         base = ResilienceConfig()
+        # Kaggle/Colab enforce a 2-concurrent-session admission cap (handled as
+        # a temporary capacity wait) and a 30 GPU-hour weekly budget.  The
+        # ledger's ``max_sessions`` must not model the concurrency cap as a
+        # weekly session count or two failures would idle the cluster for 7
+        # days; the weekly limit here is the GPU-hour budget.
         providers = (
             ProviderQuota(
                 provider="kaggle_dual_t4",
-                max_sessions=base.provider("kaggle_dual_t4").max_sessions,
+                max_sessions=32,
                 max_gpu_hours=base.provider("kaggle_dual_t4").max_gpu_hours,
                 window_sec=base.provider("kaggle_dual_t4").window_sec,
                 cooldown_sec=base.provider("kaggle_dual_t4").cooldown_sec,
@@ -1058,7 +1063,7 @@ class ClusterSupervisor:
             ),
             ProviderQuota(
                 provider="colab_t4",
-                max_sessions=base.provider("colab_t4").max_sessions,
+                max_sessions=32,
                 max_gpu_hours=base.provider("colab_t4").max_gpu_hours,
                 window_sec=base.provider("colab_t4").window_sec,
                 cooldown_sec=base.provider("colab_t4").cooldown_sec,

@@ -263,6 +263,11 @@ the private dataset reports `ready` (bounded), and the Kaggle kernel waits up
 to `KAGGLE_INPUT_WAIT_SEC` for the bundle to appear under `/kaggle/input` —
 both eliminate the `wubu bundle missing from /kaggle/input` session loss.
 
+The cluster's default quota ledger now models Kaggle/Colab's 2-session limit as
+concurrency (enforced live via `capacity_wait`), not as a 2-sessions-per-week
+cap; the weekly ceiling remains the published 30 GPU-hour budget
+(`max_gpu_hours`).
+
 A checkpoint saved with `--save-opt` now resumes: an optimizer digest gap
 (unpersisted optimizer spans) resets the moments with a warning instead of
 failing the load, so remote sessions (`--save-opt`) can resume on the next
