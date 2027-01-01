@@ -38,13 +38,21 @@ fingerprint.
 ## Wiring
 
 - CPU path: `src/wubu_space.c` (`wubu_ball_infonce_loss_grad`,
-  `wubu_ball_infonce_recall_at1`) and `src/wubu_model.c`
-  (`ball_infonce_objective`, called from `seq_forward_backward_impl` for the
-  loss term and for `dx_byte` before the RMSNorm backward).
+  `wubu_ball_infonce_recall_at1`, `wubu_ball_infonce_anchor_doc_ids`) and
+  `src/wubu_model.c` (`ball_infonce_objective`, called once per step from
+  `seq_forward_backward_impl`; the weighted `dx_byte` gradient is cached in a
+  temporary buffer until the LM-head backward so the objective forward is not
+  run twice).
 - CUDA path: `src/wubu_gpu_kernels.cu` (`wubu_t_ball_infonce_fwd_kernel`,
   `wubu_t_ball_infonce_bwd_kernel`, one block per window anchor, shared-memory
   K x K geodesic logits, analytic backward with atomic accumulation into
-  `d_dxf`), launched from `wubu_cuda_trainer_forward/_backward`.
+  `d_dxf`), launched from `wubu_cuda_trainer_forward/_backward`. The config
+  guard computes the exact `(32 + 5*D + K)*sizeof(double)` footprint with
+  `K = (ctx_len - 1) / stride` and fail-closes above the portable 48 KiB block
+  limit. CPU/CUDA parity is verified for the single-document windows the CUDA
+  trainer supports: `wubu_cuda_trainer_config_supported` rejects
+  `doc_reset_byte != 0`, so multi-document windows never reach the CUDA
+  kernel.
 
 ## Deterministic regression gate (Gate FL)
 
@@ -58,6 +66,16 @@ fingerprint.
 - G5 document ids isolate pairs (cross-document loss is the mean of the two
   per-document losses and gradients match)
 - G6 lifted ball points stay strictly inside the ball (`max_norm2=0.9283`)
+- G7 all-on default `ball_infonce_weight/temp/stride` are enabled and
+  `wubu_config_enable_all_designs` turns the design on
+- G8 live `wubu_seq_forward_backward` wiring: aux loss raises total loss and
+  changes parameter gradients through `dx_byte`
+- G9 Euclidean mode disables the auxiliary objective
+- G10 `doc_reset_mask` → anchor document-id translation (mid-window reset,
+  reset on an anchor token, reset at token 0)
+- G11 CPU loss matches the CUDA `B*(K-1)` normalization semantics
+- G12 CUDA shared-memory guard rejects D=1024, stride=1, ctx=1024 (49,400 B)
+  and accepts the tiny model footprint
 
 ## Matched-token GPU A/B
 

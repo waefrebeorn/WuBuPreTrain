@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include "wubu_model.h"
 #include "wubu_space.h"
 
 static int passed = 0, failed = 0;
@@ -28,6 +29,154 @@ static double cluster_ball_point(double c, const double *dir, double radius,
     for (size_t j = 0; j < d; j++) n2 += out[j] * out[j];
     free(v);
     return n2;
+}
+
+
+static void test_default_and_live_wiring(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    printf("g7_default_on...");
+    CHECK(cfg.ball_infonce_weight > 0.0f);
+    CHECK(cfg.ball_infonce_temp > 0.0f);
+    CHECK(cfg.ball_infonce_stride > 0u);
+    {
+        WuBuConfig forced = cfg;
+        forced.ball_infonce_weight = 0.0f;
+        CHECK(wubu_config_enable_all_designs(&forced));
+        CHECK(forced.ball_infonce_weight > 0.0f);
+    }
+    printf("PASS\n"); passed++;
+
+    printf("g8_live_wiring_and_dx_byte...");
+    {
+        size_t T = (size_t)cfg.ctx_len < 48u ? (size_t)cfg.ctx_len : 48u;
+        CHECK(T >= 3u);
+        uint8_t tok[64];
+        for (size_t i = 0; i < T; i++) tok[i] = (uint8_t)(65u + (i * 7u) % 20u);
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 42u) == 0);
+        double *g_off = (double *)calloc(m.n_params, sizeof(double));
+        double *g_on  = (double *)calloc(m.n_params, sizeof(double));
+        CHECK(g_off && g_on);
+        m.cfg.ball_infonce_weight = 0.0f;
+        double l_off = wubu_seq_forward_backward(&m, tok, T, g_off, NULL);
+        m.cfg.ball_infonce_weight = cfg.ball_infonce_weight;
+        double l_on = wubu_seq_forward_backward(&m, tok, T, g_on, NULL);
+        CHECK(isfinite(l_off) && isfinite(l_on));
+        CHECK(l_on > l_off);
+        double max_diff = 0.0;
+        for (size_t i = 0; i < m.n_params; i++) {
+            CHECK(isfinite(g_on[i]));
+            double d = fabs(g_on[i] - g_off[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff > 0.0);
+        free(g_off); free(g_on);
+        wubu_free(&m);
+    }
+    printf("PASS\n"); passed++;
+
+    printf("g9_euclidean_gate...");
+    {
+        size_t T = (size_t)cfg.ctx_len < 48u ? (size_t)cfg.ctx_len : 48u;
+        uint8_t tok[64];
+        for (size_t i = 0; i < T; i++) tok[i] = (uint8_t)(65u + (i * 5u) % 17u);
+        WuBuConfig euc = cfg;
+        euc.euclidean_mode = 1u;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &euc, 42u) == 0);
+        double *g0 = (double *)calloc(m.n_params, sizeof(double));
+        double *g1 = (double *)calloc(m.n_params, sizeof(double));
+        CHECK(g0 && g1);
+        m.cfg.ball_infonce_weight = 0.0f;
+        double l0 = wubu_seq_forward_backward(&m, tok, T, g0, NULL);
+        m.cfg.ball_infonce_weight = cfg.ball_infonce_weight;
+        double l1 = wubu_seq_forward_backward(&m, tok, T, g1, NULL);
+        CHECK(isfinite(l0) && isfinite(l1));
+        CHECK(fabs(l1 - l0) < 1e-9);
+        free(g0); free(g1);
+        wubu_free(&m);
+    }
+    printf("PASS\n"); passed++;
+    done: ;
+}
+
+static void test_doc_id_translation(void)
+{
+    printf("g10_document_id_translation...");
+    {
+        const size_t T = 64u;
+        const uint32_t stride = 8u;
+        const size_t K = 7u;
+        uint32_t ids[16];
+        uint8_t mask[64];
+        memset(mask, 0, sizeof(mask));
+        size_t n = wubu_ball_infonce_anchor_doc_ids(NULL, T, stride, ids, K);
+        CHECK(n == K);
+        for (size_t k = 0; k < K; k++) CHECK(ids[k] == 0u);
+        memset(mask, 0, sizeof(mask));
+        mask[25] = 1u;
+        (void)wubu_ball_infonce_anchor_doc_ids(mask, T, stride, ids, K);
+        for (size_t k = 0; k < 4u; k++) CHECK(ids[k] == 0u);
+        for (size_t k = 4u; k < K; k++) CHECK(ids[k] == 1u);
+        memset(mask, 0, sizeof(mask));
+        mask[16] = 1u;
+        (void)wubu_ball_infonce_anchor_doc_ids(mask, T, stride, ids, K);
+        CHECK(ids[1] == 0u);
+        CHECK(ids[2] == 1u);
+        memset(mask, 0, sizeof(mask));
+        mask[0] = 1u;
+        (void)wubu_ball_infonce_anchor_doc_ids(mask, T, stride, ids, K);
+        for (size_t k = 0; k < K; k++) CHECK(ids[k] == 1u);
+    }
+    printf("PASS\n"); passed++;
+    done: ;
+}
+
+static void test_cuda_cpu_normalization_parity(void)
+{
+    printf("g11_cuda_cpu_normalization_parity...");
+    {
+        const double c = 0.5, tau = 0.1;
+        const size_t n = 6, d = 4;
+        double ball[6 * 4];
+        for (size_t i = 0; i < n; i++) {
+            double dir[4] = {0.3 + 0.1 * (double)i, -0.2 + 0.05 * (double)i,
+                             0.1 * (double)(i % 3), 0.05 * (double)(i % 2)};
+            cluster_ball_point(c, dir, 0.35, 0.01 * (double)i, d, ball + i * d);
+        }
+        double l_cpu = wubu_ball_infonce_loss_grad(c, ball, n, (uint32_t)d, NULL,
+                                                   tau, NULL);
+        double acc = 0.0;
+        for (size_t i = 0; i + 1u < n; i++) {
+            double mx = -1e300;
+            double logits[6];
+            for (size_t j = 0; j < n; j++) {
+                logits[j] = (j == i) ? -1e300
+                    : -wubu_poincare_dist(c, ball + i * d, ball + j * d, d) / tau;
+                if (j != i && logits[j] > mx) mx = logits[j];
+            }
+            double z = 0.0;
+            for (size_t j = 0; j < n; j++)
+                if (j != i) z += exp(logits[j] - mx);
+            acc += (mx + log(z)) - logits[i + 1u];
+        }
+        double l_cuda_semantics = acc / (double)(n - 1u);
+        CHECK(fabs(l_cpu - l_cuda_semantics) < 1e-9);
+    }
+    printf("PASS\n"); passed++;
+    done: ;
+}
+
+static void test_cuda_smem_guard(void)
+{
+    printf("g12_cuda_smem_guard...");
+    CHECK(wubu_ball_infonce_cuda_smem_bytes(1024u, 1u, 1024u) >
+              WUBU_BALL_INFONCE_CUDA_CTX_LIMIT);
+    CHECK(!wubu_ball_infonce_cuda_smem_fits(1024u, 1u, 1024u));
+    CHECK(wubu_ball_infonce_cuda_smem_fits(64u, 8u, 64u));
+    printf("PASS\n"); passed++;
+    done: ;
 }
 
 int main(void)
@@ -158,6 +307,11 @@ int main(void)
     printf("PASS\n"); passed++;
 
     free(good); free(bad); free(doc);
+
+    test_default_and_live_wiring();
+    test_doc_id_translation();
+    test_cuda_cpu_normalization_parity();
+    test_cuda_smem_guard();
 done:
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);
     return failed > 0 ? 1 : 0;

@@ -7469,7 +7469,10 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "vocab size out of CUDA trainer range";
     } else if (cfg->d_ff == 0u || cfg->ctx_len < 2u) {
         why = "invalid FFN/context size";
-    } else if (cfg->ball_infonce_weight > 0.0f && cfg->d_model > 1024u) {
+    } else if (cfg->ball_infonce_weight > 0.0f &&
+               !wubu_ball_infonce_cuda_smem_fits(cfg->d_model,
+                                                 cfg->ball_infonce_stride,
+                                                 cfg->ctx_len)) {
         why = "ball-infonce shared-memory footprint exceeds CUDA trainer bounds";
     }
     if (reason) *reason = why;

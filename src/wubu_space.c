@@ -706,6 +706,25 @@ static int wubu_ball_infonce_same_doc(const uint32_t *doc_id, size_t i, size_t j
     return (!doc_id || doc_id[i] == doc_id[j]);
 }
 
+size_t wubu_ball_infonce_anchor_doc_ids(const uint8_t *doc_reset_mask, size_t T,
+                                        uint32_t stride, uint32_t *doc_id,
+                                        size_t K)
+{
+    if (stride == 0u || T == 0u) return 0u;
+    uint32_t doc_cur = 0u;
+    size_t scanned = 0u;
+    size_t k = 0u;
+    for (size_t pos = 0u; pos + (size_t)stride < T && k < K; pos += (size_t)stride) {
+        while (scanned <= pos && scanned < T) {
+            if (doc_reset_mask && doc_reset_mask[scanned]) doc_cur++;
+            scanned++;
+        }
+        if (doc_id) doc_id[k] = doc_cur;
+        k++;
+    }
+    return k;
+}
+
 double wubu_ball_infonce_loss_grad(double c, const double *ball, size_t n,
                                    uint32_t dim, const uint32_t *doc_id,
                                    double tau, double *grad_out)

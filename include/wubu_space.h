@@ -126,6 +126,14 @@ double wubu_ball_infonce_loss_grad(double c, const double *ball, size_t n,
                                    uint32_t dim, const uint32_t *doc_id,
                                    double tau, double *grad_out);
 
+/* Translate a per-token document reset mask into anchor document ids for the
+ * live ball-InfoNCE objective.  Anchors are every `stride` tokens (position
+ * k*stride with k*stride + stride < T).  The mask marks the first token of a
+ * new document; returns the number of anchors written (<= K). */
+size_t wubu_ball_infonce_anchor_doc_ids(const uint8_t *doc_reset_mask, size_t T,
+                                        uint32_t stride, uint32_t *doc_id,
+                                        size_t K);
+
 /* Recall@1 of anchor i -> its positive i+1 under geodesic nearest neighbour
  * among the other same-document points. Returns [0,1] (0 when no pair). */
 double wubu_ball_infonce_recall_at1(double c, const double *ball, size_t n,

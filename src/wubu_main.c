@@ -6976,6 +6976,7 @@ int main(int argc, char **argv)
             pretrain_ov.entail_cone_weight = atof(argv[++i]);
             if (pretrain_ov.entail_cone_weight < 0.0) pretrain_ov.entail_cone_weight = 0.0;
             pretrain_ov.has_entail_cone_weight = true;
+        }
         else if (strcmp(argv[i], "--ball-infonce-weight") == 0 && i + 1 < argc) {
             pretrain_ov.ball_infonce_weight = atof(argv[++i]);
             if (pretrain_ov.ball_infonce_weight < 0.0) pretrain_ov.ball_infonce_weight = 0.0;

@@ -4557,15 +4557,9 @@ static double ball_infonce_objective(const WuBuModel *m, const float *xf,
         free(tan); free(ball); free(doc_id); free(gball); free(dtan);
         return 0.0;
     }
-    uint32_t doc_cur = 0u;
-    size_t scanned = 0u;
+    (void)wubu_ball_infonce_anchor_doc_ids(doc_reset_mask, T, stride, doc_id, K);
     size_t k = 0u;
     for (size_t pos = 0u; pos + stride < T; pos += stride) {
-        while (scanned <= pos && scanned < T) {
-            if (doc_reset_mask && doc_reset_mask[scanned]) doc_cur++;
-            scanned++;
-        }
-        doc_id[k] = doc_cur;
         const float *xfp = xf + pos * D;
         double *tk = tan + k * D;
         for (size_t j = 0; j < D; j++) tk[j] = inv_sqrtd * (double)xfp[j];
@@ -8492,8 +8486,19 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                   m->cfg.ball_infonce_stride > 0u &&
                                   T > (size_t)m->cfg.ball_infonce_stride);
     double ball_infonce_loss = 0.0;
-    if (ball_infonce_on)
-        ball_infonce_loss = ball_infonce_objective(m, xf, T, D, doc_reset_mask, NULL);
+    float *ball_infonce_dh = NULL;
+    if (ball_infonce_on) {
+        if (grad_accum) {
+            ball_infonce_dh = (float *)calloc(T * D, sizeof(float));
+            if (ball_infonce_dh)
+                ball_infonce_loss = ball_infonce_objective(m, xf, T, D,
+                                                           doc_reset_mask,
+                                                           ball_infonce_dh);
+        } else {
+            ball_infonce_loss = ball_infonce_objective(m, xf, T, D,
+                                                       doc_reset_mask, NULL);
+        }
+    }
         /* On-manifold ball flow-matching auxiliary objective (training only). */
     double ball_flow_loss = 0.0;
     float *ball_flow_dh = NULL;
@@ -8540,6 +8545,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             free(attn_caches);
         }
         if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
+        free(ball_infonce_dh);
         if (owns_buf) free(buf);
         BLT_PATCH_FREE();
         return forward_finite ? total_all : -2.0;
@@ -8610,6 +8616,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 free(attn_caches);
             }
             if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
+            free(ball_infonce_dh);
             if (owns_buf) free(buf);
             BLT_PATCH_FREE();
             return 0.0;
@@ -8654,8 +8661,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             &m->cfg, tokens, T, D, xf, dx_byte, ent_curv);
         total_all += ent_loss;
     }
-    if (ball_infonce_on) {
-        (void)ball_infonce_objective(m, xf, T, D, doc_reset_mask, dx_byte);
+    if (ball_infonce_dh) {
+        for (size_t i = 0; i < T * D; i++) dx_byte[i] += ball_infonce_dh[i];
+        free(ball_infonce_dh);
+        ball_infonce_dh = NULL;
     }
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
@@ -16479,6 +16488,62 @@ static uint64_t wubu_config_fingerprint_pre_ball_hops(const WuBuConfig *cfg)
     return h;
 }
 
+/* Legacy fingerprint for checkpoints saved before the multi-hop ball graph
+ * fields (ball_hops/ball_hop_window/ball_hop_tau/ball_hop_geo) joined the
+ * fingerprint.  Used only on load so an eval-only load of an older live
+ * checkpoint does not fail closed with a fingerprint mismatch. */
+static uint64_t wubu_config_fingerprint_pre_hops(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, &cfg->n_layers,       sizeof(cfg->n_layers));
+    h = fnv1a_update(h, &cfg->d_model,        sizeof(cfg->d_model));
+    h = fnv1a_update(h, &cfg->n_heads,        sizeof(cfg->n_heads));
+    h = fnv1a_update(h, &cfg->d_ff,           sizeof(cfg->d_ff));
+    h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
+    h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
+    h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
+    h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
+    h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
+    h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
+    h = fnv1a_update(h, &cfg->mtp_tie_head,   sizeof(cfg->mtp_tie_head));
+    h = fnv1a_update(h, &cfg->mtp_seq,        sizeof(cfg->mtp_seq));
+    h = fnv1a_update(h, &cfg->ngram_buckets,  sizeof(cfg->ngram_buckets));
+    h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    h = fnv1a_update(h, &cfg->mla_rank,       sizeof(cfg->mla_rank));
+    h = fnv1a_update(h, &cfg->mla_rope_dim,   sizeof(cfg->mla_rope_dim));
+    h = fnv1a_update(h, &cfg->ssm_mask,       sizeof(cfg->ssm_mask));
+    if (cfg->nested_balls > 1u) {
+        h = fnv1a_update(h, &cfg->nested_balls, sizeof(cfg->nested_balls));
+    }
+    if (cfg->patch_mode != 0u) {
+        h = fnv1a_update(h, &cfg->patch_mode, sizeof(cfg->patch_mode));
+        h = fnv1a_update(h, &cfg->patch_max_bytes, sizeof(cfg->patch_max_bytes));
+    }
+    if (cfg->patch_ctx_scale > 0.0f) {
+        h = fnv1a_update(h, &cfg->patch_ctx_scale, sizeof(cfg->patch_ctx_scale));
+    }
+    if (cfg->curv_moe_experts > 0u) {
+        h = fnv1a_update(h, &cfg->curv_moe_experts, sizeof(cfg->curv_moe_experts));
+        h = fnv1a_update(h, &cfg->curv_moe_topk, sizeof(cfg->curv_moe_topk));
+        h = fnv1a_update(h, &cfg->curv_moe_euclid, sizeof(cfg->curv_moe_euclid));
+    }
+    if (cfg->lorentz_readout != 0u) {
+        h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
+        h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
+    }
+    if (cfg->shell_scale != 1.0f || cfg->shell_spread_lambda > 0.0f ||
+        cfg->shell_schedule_warmup != 0u || cfg->shell_schedule_decay > 0.0f) {
+        h = fnv1a_update(h, &cfg->shell_scale, sizeof(cfg->shell_scale));
+        h = fnv1a_update(h, &cfg->shell_spread_lambda, sizeof(cfg->shell_spread_lambda));
+        h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
+        h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
+    }
+    return h;
+}
+
 static uint64_t wubu_config_fingerprint_pre_ssm(const WuBuConfig *cfg)
 {
     if (!cfg) return 0ULL;
@@ -18059,6 +18124,12 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
     ENABLE_FIELD(shell_scale,        def.shell_scale);
     ENABLE_FIELD(lorentz_readout,    def.lorentz_readout    ? def.lorentz_readout    : 1u);
     ENABLE_FIELD(nested_balls,       def.nested_balls       ? def.nested_balls       : 2u);
+    ENABLE_FIELD(ball_infonce_weight, def.ball_infonce_weight > 0.0f
+                                      ? def.ball_infonce_weight : 0.05f);
+    ENABLE_FIELD(ball_infonce_temp,   def.ball_infonce_temp > 0.0f
+                                      ? def.ball_infonce_temp : 0.2f);
+    ENABLE_FIELD(ball_infonce_stride, def.ball_infonce_stride
+                                      ? def.ball_infonce_stride : 8u);
     ENABLE_FIELD(ssm_mask,           def.ssm_mask           ? def.ssm_mask           : 0xFFFFFFFFu);
     ENABLE_FIELD(llb,                def.llb                ? def.llb                : 1u);
     ENABLE_FIELD(shell_router,       def.shell_router       ? def.shell_router       : 1u);

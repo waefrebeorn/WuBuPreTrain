@@ -720,6 +720,28 @@ double wubu_model_mla_kv_ratio(const WuBuConfig *cfg);
 uint64_t wubu_model_io_clip_event_count(void);
 void wubu_model_io_clip_event_reset(void);
 
+/* Exact dynamic shared-memory footprint of the CUDA ball-InfoNCE backward
+ * kernel (the larger of the fwd/bwd kernels): 32 reduction doubles, 5*D
+ * vector doubles and K logit doubles.  K = (ctx_len - 1) / stride anchors.
+ * The portable per-block limit without explicit opt-in is 48 KiB. */
+#define WUBU_BALL_INFONCE_CUDA_CTX_LIMIT 49152u
+static inline size_t wubu_ball_infonce_cuda_smem_bytes(uint32_t d_model,
+                                                       uint32_t stride,
+                                                       uint32_t ctx_len)
+{
+    if (stride == 0u || ctx_len <= stride) return 0u;
+    const size_t K = ((size_t)ctx_len - 1u) / (size_t)stride;
+    if (K < 2u) return 0u;
+    return (32u + 5u * (size_t)d_model + K) * sizeof(double);
+}
+static inline int wubu_ball_infonce_cuda_smem_fits(uint32_t d_model,
+                                                   uint32_t stride,
+                                                   uint32_t ctx_len)
+{
+    const size_t bytes = wubu_ball_infonce_cuda_smem_bytes(d_model, stride, ctx_len);
+    return bytes == 0u || bytes <= (size_t)WUBU_BALL_INFONCE_CUDA_CTX_LIMIT;
+}
+
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,
                                       size_t seq_len,

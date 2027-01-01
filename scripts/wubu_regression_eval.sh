@@ -5137,7 +5137,13 @@ gate_FL() {
      && grep -q "^RESULT pass=.* fail=0" "$log" \
      && make -j"$NPROC" test_ball_infonce >>"$log" 2>&1 \
      && taskset -c 0 ./test_ball_infonce >>"$log" 2>&1 \
-     && grep -q "=== Results: .* 0 failed ===" "$log"; then
+     && grep -q "=== Results: 12 passed, 0 failed ===" "$log" \
+     && grep -q "^g2_good_loss_below_scrambled...PASS" "$log" \
+     && grep -q "^g3_recall_beats_chance...PASS" "$log" \
+     && grep -q "^g7_default_on...PASS" "$log" \
+     && grep -q "^g8_live_wiring_and_dx_byte...PASS" "$log" \
+     && grep -q "^g10_document_id_translation...PASS" "$log" \
+     && grep -q "^g12_cuda_smem_guard...PASS" "$log"; then
     gate_pass "Gate FL: Poincare entailment-cone and ball InfoNCE contrastive invariant regressions passed" FL
   else
     tail -n 40 "$log" >&2 || true
