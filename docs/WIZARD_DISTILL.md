@@ -157,9 +157,14 @@ curvature gradient by ~1e9 (measured: analytic gradient 4.5e9 vs finite
 difference -0.005 on `alpha_c`). Global gradient clipping then scaled every
 other gradient to ~1e-11 and training stalled. Commit `61c60cc` zeroes those
 fixed-curvature split heads' `d_c_h` before alpha propagation (they have no
-curvature parameter). Gate AJ was `status=-1`, `agreement=0.1595`,
-`cont=0.1875`; it now reports `status=0`, `agreement=1.0000`,
-`bpc_gain=3.6976`, `bpc_gap=0.0023`, `cont=1.0000`.
+curvature parameter). Before the fix Gate AJ was `status=-1`,
+`agreement=0.1595`, `cont=0.1875`; with the fix it reported `status=0`,
+`agreement=1.0000`, `bpc_gain=3.6976`, `bpc_gap=0.0023`, `cont=1.0000`.
+Later all-on changes (2027-01-01) made the teacher learn faster than the
+student: at the synced tip Gate AJ measures `agreement=0.4529`,
+`cont=0.5156` (student 4.25 BPC vs teacher 4.12 after 600 distill steps;
+after 1200 steps the student passes the teacher at 3.00 vs 4.10 BPC and so
+disagrees more).
 
 ## Measured warm-start regression (before / after)
 
