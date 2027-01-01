@@ -13,6 +13,9 @@ These tests fail on the pre-fix tree and pin the fixes.
 from __future__ import annotations
 
 import importlib.util
+import struct
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -144,6 +147,89 @@ class StrictLoadCheckScriptTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("ckpt_load:", proc.stdout)
+
+
+class LegacyGeodesicLayoutTests(unittest.TestCase):
+    BINARY = REPO_ROOT / "wubu_fast"
+
+    @classmethod
+    def setUpClass(cls):
+        if not cls.BINARY.is_file():
+            raise unittest.SkipTest("wubu_fast not built")
+
+    def test_strips_geodesic_kv_and_infers_layout_from_tensors(self):
+        spec = importlib.util.spec_from_file_location(
+            "wubu_ckpt_tool",
+            REPO_ROOT / "scripts" / "wubu_ckpt_tool.py",
+        )
+        ckpt_tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ckpt_tool)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            train = tmp_path / "tiny.txt"
+            train.write_text(
+                "legacy geodesic checkpoint fixture line one\n"
+                "legacy geodesic checkpoint fixture line two\n"
+                "legacy geodesic checkpoint fixture line three\n",
+                encoding="utf-8",
+            )
+            ckpt = tmp_path / "geodesic.wubu"
+            proc = subprocess.run(
+                [
+                    str(self.BINARY),
+                    "--train", str(train),
+                    "--steps", "1",
+                    "--batch", "2",
+                    "--workers", "1",
+                    "--d-model", "16",
+                    "--n-layers", "1",
+                    "--n-heads", "2",
+                    "--ff", "32",
+                    "--ctx-len", "64",
+                    "--vocab-size", "256",
+                    "--seed", "1",
+                    "--lr", "0.0008",
+                    "--geodesic-decode",
+                    "--save", str(ckpt),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+
+            raw = bytearray(ckpt.read_bytes())
+            old_key = b"geodesic_decode"
+            new_key = b"legacy_unmarked"
+            self.assertEqual(len(old_key), len(new_key))
+            self.assertEqual(raw.count(old_key), 1)
+            raw = bytearray(bytes(raw).replace(old_key, new_key, 1))
+
+            file_size_key = b"file_size_bytes"
+            file_size_off = raw.find(file_size_key)
+            self.assertNotEqual(file_size_off, -1)
+            file_size_value_off = file_size_off + len(file_size_key) + 8
+            struct.pack_into("<Q", raw, file_size_value_off, len(raw) + 1)
+
+            header_zero = bytearray(raw)
+            header_zero[48:56] = b"\0" * 8
+            checksum = ckpt_tool.fnv1a_64_update(
+                ckpt_tool.FNV_OFFSET, header_zero
+            )
+            header_zero[48:56] = struct.pack("<Q", checksum)
+            patched = tmp_path / "legacy_geodesic.wubu"
+            patched.write_bytes(header_zero)
+
+            proc = subprocess.run(
+                [str(self.BINARY), "--eval", str(patched)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            ok, message = PREDICATE.evaluate(proc.stderr.decode("utf-8", "replace"))
+            self.assertTrue(ok, message)
 
 
 if __name__ == "__main__":
