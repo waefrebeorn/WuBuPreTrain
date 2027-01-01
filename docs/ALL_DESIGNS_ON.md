@@ -21,6 +21,7 @@ reported evidence, not as a gate.
 | Curvature token router (H/E/S) | `--curv-router 2` / `curv_router` | ON (`2`) | dedicated per-layer router block, CPU+CUDA | 3 seeds, 2M tokens: no win (`docs/CURVATURE_TOKEN_ROUTER.md`) |
 | Mixed-curvature MoE FFN | `--curv-moe-experts 2` / `curv_moe_experts` | ON (`2`, top1) | FFN experts, CPU+CUDA | -0.0739 BPC vs dense, Pareto false; -0.0107 vs Euclidean MoE (`docs/CURV_MOE_PILOT.md`) |
 | Shell curvature ladder | `--shell-scale PHI` / `shell_scale` | ON (`PHI`) | curvature init + ladder objective, CPU+CUDA | overall -0.0003 BPC CPU (`docs/SHELL_CURVATURE_LADDER.md`) |
+| Poincare entailment-cone aux loss | `--entail-cone-weight 0.05 --entail-cone-aperture 0.5` / `entail_cone_weight`, `entail_cone_aperture` | ON (`0.05`, `0.5`) | hierarchy-span pair loss + analytic backward, CPU+CUDA | regression contract passes; GPU A/B queued in `docs/NOW.md` (`docs/ENTAILMENT_CONE.md`) |
 | Lorentz hyperboloid readout | `--lorentz-readout` / `lorentz_readout` | ON (`1`) | mixed logits, CPU+CUDA | mean paired +0.0009 BPC (`docs/LORENTZ_READOUT.md`) |
 | Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
 | Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |

@@ -243,6 +243,34 @@ capacity wait and clears it only on a successful GPU launch), and
 `python3 -m unittest tests.test_repo_conflict_markers -v` (1 test; no committed
 merge-conflict markers in Markdown).
 
+## Per-provider HOLD, bounded auto-release, and Kaggle dataset ingest wait
+
+The held cluster state at `cluster/state/cluster/HOLD` blocked both free
+providers after one provider failed three times and never released after a fix
+landed. `ClusterSupervisor` now:
+
+- stores holds per provider (JSON `holds` map, legacy text parsed on read) and
+  only blocks the failing provider — the other healthy provider still launches;
+- records the checkout tip at hold time; when a newer tip lands (a fix) the
+  provider is retried automatically, bounded to `HOLD_AUTO_RELEASE_MAX` (3)
+  releases per 6 hours, and resets that provider's failure counter;
+- still treats busy-pool admission refusals (`Maximum batch GPU session count`,
+  `TooManyAssignmentsError`) as a temporary `capacity_wait` without charging
+  failures.
+
+`KaggleBackend.upload` now polls `kaggle datasets status --format json` until
+the private dataset reports `ready` (bounded), and the Kaggle kernel waits up
+to `KAGGLE_INPUT_WAIT_SEC` for the bundle to appear under `/kaggle/input` —
+both eliminate the `wubu bundle missing from /kaggle/input` session loss.
+
+A checkpoint saved with `--save-opt` now resumes: an optimizer digest gap
+(unpersisted optimizer spans) resets the moments with a warning instead of
+failing the load, so remote sessions (`--save-opt`) can resume on the next
+round. Provenance: regression tests in
+`tests/test_gpu_cluster_hold_recovery.py`,
+`tests/test_wubu_gpu_us_executor.py`, and
+`tests/test_gpu_cluster_tick_chaos.py` (`ResumeParityTests`).
+
 ## Verification
 
 ```bash
@@ -250,6 +278,7 @@ python3 -m unittest tests.test_gpu_resilience -v          # 37 tests, determinis
 python3 -m unittest tests.test_gpu_cluster_tick_chaos -v  # 13 chaos/tick tests (Gate DC)
 python3 -m unittest tests.test_gpu_cluster_tick_flags -v  # 18 seed/export/session/LR-horizon/scale/fail-closed tests
 python3 -m unittest tests.test_gpu_cluster_remote_recovery -v  # live-run recovery regressions
+python3 -m unittest tests.test_gpu_cluster_hold_recovery -v    # per-provider hold + bounded auto-release
 python3 tools/gpu_cluster/coordinator.py tick --state-dir DIR   # dry-run reconcile
 make -j2 wubu-fast                                        # required build check
 ./scripts/check_all_headers.sh                            # header isolation gate

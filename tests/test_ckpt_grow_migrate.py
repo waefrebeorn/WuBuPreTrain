@@ -36,6 +36,16 @@ TOOL = _load_tool()
 
 def _patch_u32_kv(raw: bytes, key: str, value: int) -> bytes:
     """Rewrite one U32 KV value and re-sign the header + KV section CRC."""
+    return _patch_kv(raw, key, value, struct.pack("<I", value), TOOL.KV_U32, 4)
+
+
+def _patch_u64_kv(raw: bytes, key: str, value: int) -> bytes:
+    """Rewrite one U64 KV value and re-sign the header + KV section CRC."""
+    return _patch_kv(raw, key, value, struct.pack("<Q", value), TOOL.KV_U64, 8)
+
+
+def _patch_kv(raw: bytes, key: str, value: int, packed: bytes, want_type: int,
+              want_len: int) -> bytes:
     header = raw[: TOOL.HEADER_SIZE]
     (n_kv,) = struct.unpack_from("<I", header, 8)
     payload = bytearray(raw[TOOL.HEADER_SIZE :])
@@ -50,15 +60,15 @@ def _patch_u32_kv(raw: bytes, key: str, value: int) -> bytes:
         vtype, vlen = struct.unpack_from("<II", payload, pos)
         pos += 8
         if name == key:
-            if vtype != TOOL.KV_U32 or vlen != 4:
-                raise AssertionError(f"{key} is not U32")
+            if vtype != want_type or vlen != want_len:
+                raise AssertionError(f"{key} is not the expected KV type")
             target_off = pos
         if name == "section_table":
             section_off = pos
         pos += vlen
     if target_off is None or section_off is None:
         raise AssertionError(f"missing KV {key} or section_table")
-    struct.pack_into("<I", payload, target_off, value)
+    payload[target_off : target_off + want_len] = packed
     struct.pack_into(
         "<I", payload, section_off + 40, TOOL.crc32c(bytes(payload[:section_off]))
     )
@@ -68,6 +78,53 @@ def _patch_u32_kv(raw: bytes, key: str, value: int) -> bytes:
     cksum = TOOL.fnv1a_64_update(cksum, bytes(payload))
     struct.pack_into("<Q", hdr, 48, cksum)
     return bytes(hdr) + bytes(payload)
+
+
+def _fnv1a(h: int, data: bytes) -> int:
+    for byte in data:
+        h ^= byte
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _pre_hops_fingerprint(kv_raw: list[dict]) -> int:
+    """Python mirror of wubu_config_fingerprint_pre_hops (pre ball_hops fields)."""
+    vals = {entry["key"]: entry["value"] for entry in kv_raw}
+
+    def u32(name: str) -> int:
+        return struct.unpack("<I", vals[name])[0]
+
+    def f32(name: str) -> float:
+        return struct.unpack("<f", vals[name])[0]
+
+    h = 14695981039346656037
+    for name in (
+        "n_layers", "d_model", "n_heads", "d_ff", "vocab_size", "ctx_len",
+        "n_loops", "euclidean_mode", "attn_window", "delta_mem", "delta_rank",
+        "mtp_steps", "mtp_tie_head", "mtp_seq", "ngram_buckets", "patch_size",
+        "mla_rank", "mla_rope_dim", "ssm_mask",
+    ):
+        h = _fnv1a(h, struct.pack("<I", u32(name)))
+    if u32("nested_balls") > 1:
+        h = _fnv1a(h, struct.pack("<I", u32("nested_balls")))
+    if u32("patch_mode") != 0:
+        h = _fnv1a(h, struct.pack("<I", u32("patch_mode")))
+        h = _fnv1a(h, struct.pack("<I", u32("patch_max_bytes")))
+    if f32("patch_ctx_scale") > 0.0:
+        h = _fnv1a(h, struct.pack("<f", f32("patch_ctx_scale")))
+    if u32("curv_moe_experts") > 0:
+        for name in ("curv_moe_experts", "curv_moe_topk", "curv_moe_euclid"):
+            h = _fnv1a(h, struct.pack("<I", u32(name)))
+    if u32("lorentz_readout") != 0:
+        h = _fnv1a(h, struct.pack("<I", u32("lorentz_readout")))
+        h = _fnv1a(h, struct.pack("<f", f32("lorentz_curv")))
+    if (f32("shell_scale") != 1.0 or f32("shell_spread_lambda") > 0.0
+            or u32("shell_schedule_warmup") != 0 or f32("shell_schedule_decay") > 0.0):
+        h = _fnv1a(h, struct.pack("<f", f32("shell_scale")))
+        h = _fnv1a(h, struct.pack("<f", f32("shell_spread_lambda")))
+        h = _fnv1a(h, struct.pack("<I", u32("shell_schedule_warmup")))
+        h = _fnv1a(h, struct.pack("<f", f32("shell_schedule_decay")))
+    return h
 
 
 def _run(binary: str, args: list[str], timeout: int = 240):
@@ -210,6 +267,24 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         self.assertEqual(info["kv"].get("layer_transport"), 1)
         ev = _run(self.binary, ["--eval", migrated, "--val", val])
         self.assertEqual(ev.returncode, 0, ev.stderr[-2000:])
+        self.assertIn("OVERALL val", ev.stdout + ev.stderr)
+
+    def test_eval_accepts_pre_hops_fingerprint_checkpoint(self):
+        """An eval-only load of a checkpoint saved before ball_hops joined the
+        config fingerprint must load instead of failing closed with -6."""
+        legacy = str(self.dir / "pre_hops.wubu")
+        val = str(self.train)
+        cp = self._steps("pre_hops_save", ["--steps", "1", "--save", legacy])
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
+        info = TOOL.parse_wubu_checkpoint(legacy)
+        pre_hops = _pre_hops_fingerprint(info["_kv_raw"])
+        patched = _patch_u64_kv(Path(legacy).read_bytes(), "cfg_hash", pre_hops)
+        Path(legacy).write_bytes(patched)
+        info = TOOL.parse_wubu_checkpoint(legacy)
+        self.assertTrue(info["healthy"])
+        self.assertEqual(info["kv"].get("cfg_hash"), f"0x{pre_hops:016x}")
+        ev = _run(self.binary, ["--eval", legacy, "--val", val])
+        self.assertEqual(ev.returncode, 0, (ev.stdout + ev.stderr)[-2000:])
         self.assertIn("OVERALL val", ev.stdout + ev.stderr)
 
 
