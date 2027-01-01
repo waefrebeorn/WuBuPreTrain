@@ -16334,6 +16334,58 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     return h;
 }
 
+static uint64_t wubu_config_fingerprint_pre_ball_hops(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, &cfg->n_layers,       sizeof(cfg->n_layers));
+    h = fnv1a_update(h, &cfg->d_model,        sizeof(cfg->d_model));
+    h = fnv1a_update(h, &cfg->n_heads,        sizeof(cfg->n_heads));
+    h = fnv1a_update(h, &cfg->d_ff,           sizeof(cfg->d_ff));
+    h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
+    h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
+    h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
+    h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
+    h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
+    h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
+    h = fnv1a_update(h, &cfg->mtp_tie_head,   sizeof(cfg->mtp_tie_head));
+    h = fnv1a_update(h, &cfg->mtp_seq,        sizeof(cfg->mtp_seq));
+    h = fnv1a_update(h, &cfg->ngram_buckets,  sizeof(cfg->ngram_buckets));
+    h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    h = fnv1a_update(h, &cfg->mla_rank,       sizeof(cfg->mla_rank));
+    h = fnv1a_update(h, &cfg->mla_rope_dim,   sizeof(cfg->mla_rope_dim));
+    h = fnv1a_update(h, &cfg->ssm_mask,       sizeof(cfg->ssm_mask));
+    if (cfg->nested_balls > 1u) {
+        h = fnv1a_update(h, &cfg->nested_balls, sizeof(cfg->nested_balls));
+    }
+    if (cfg->patch_mode != 0u) {
+        h = fnv1a_update(h, &cfg->patch_mode, sizeof(cfg->patch_mode));
+        h = fnv1a_update(h, &cfg->patch_max_bytes, sizeof(cfg->patch_max_bytes));
+    }
+    if (cfg->patch_ctx_scale > 0.0f) {
+        h = fnv1a_update(h, &cfg->patch_ctx_scale, sizeof(cfg->patch_ctx_scale));
+    }
+    if (cfg->curv_moe_experts > 0u) {
+        h = fnv1a_update(h, &cfg->curv_moe_experts, sizeof(cfg->curv_moe_experts));
+        h = fnv1a_update(h, &cfg->curv_moe_topk, sizeof(cfg->curv_moe_topk));
+        h = fnv1a_update(h, &cfg->curv_moe_euclid, sizeof(cfg->curv_moe_euclid));
+    }
+    if (cfg->lorentz_readout != 0u) {
+        h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
+        h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
+    }
+    if (cfg->shell_scale != 1.0f || cfg->shell_spread_lambda > 0.0f ||
+        cfg->shell_schedule_warmup != 0u || cfg->shell_schedule_decay > 0.0f) {
+        h = fnv1a_update(h, &cfg->shell_scale, sizeof(cfg->shell_scale));
+        h = fnv1a_update(h, &cfg->shell_spread_lambda, sizeof(cfg->shell_spread_lambda));
+        h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
+        h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
+    }
+    return h;
+}
+
 static uint64_t wubu_config_fingerprint_pre_ssm(const WuBuConfig *cfg)
 {
     if (!cfg) return 0ULL;
@@ -16484,6 +16536,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ssm_mask",          WUBU_KV_U32, &m->cfg.ssm_mask,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_router",       WUBU_KV_U32, &m->cfg.curv_router,     4u, &n_kv);
     err |= bb_append_kv(&payload, "muon_curv",         WUBU_KV_F32, &m->cfg.muon_curv,       4u, &n_kv);
     err |= bb_append_kv(&payload, "z_loss",            WUBU_KV_F32, &m->cfg.z_loss,           4u, &n_kv);
     err |= bb_append_kv(&payload, "opt_type",          WUBU_KV_U32, &m->cfg.opt_type,         4u, &n_kv);
@@ -16529,6 +16582,12 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "value_res",             WUBU_KV_U32, &m->cfg.value_res,             4u, &n_kv);
     err |= bb_append_kv(&payload, "res_scale",             WUBU_KV_U32, &m->cfg.res_scale,             4u, &n_kv);
     err |= bb_append_kv(&payload, "tie_embeddings",        WUBU_KV_U32, &m->cfg.tie_embeddings,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "geodesic_decode",       WUBU_KV_U32, &m->cfg.geodesic_decode,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "geodesic_curv",         WUBU_KV_F32, &m->cfg.geodesic_curv,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "geodesic_tau_init",     WUBU_KV_F32, &m->cfg.geodesic_tau_init,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "geodesic_tau_min",      WUBU_KV_F32, &m->cfg.geodesic_tau_min,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "geodesic_tau_max",      WUBU_KV_F32, &m->cfg.geodesic_tau_max,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "geodesic_max_dist2",    WUBU_KV_F32, &m->cfg.geodesic_max_dist2,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ffn_act",               WUBU_KV_U32, &m->cfg.ffn_act,               4u, &n_kv);
     err |= bb_append_kv(&payload, "mtp_tie_head",          WUBU_KV_U32, &m->cfg.mtp_tie_head,          4u, &n_kv);
     err |= bb_append_kv(&payload, "patch_local_rec",       WUBU_KV_U32, &m->cfg.patch_local_rec,       4u, &n_kv);
@@ -16614,7 +16673,6 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "curv_moe_balance",   WUBU_KV_F32, &m->cfg.curv_moe_balance,  4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_curv_init", WUBU_KV_F32, &m->cfg.curv_moe_curv_init,4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_bias_rate", WUBU_KV_F32, &m->cfg.curv_moe_bias_rate,4u, &n_kv);
-    err |= bb_append_kv(&payload, "curv_router",        WUBU_KV_U32, &m->cfg.curv_router,       4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_router_bal",    WUBU_KV_F32, &m->cfg.curv_router_bal,   4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_router_curv_max", WUBU_KV_F32, &m->cfg.curv_router_curv_max, 4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_router_curv_lo",  WUBU_KV_F32, &m->cfg.curv_router_curv_lo,  4u, &n_kv);
@@ -16921,6 +16979,49 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     return ok ? 0 : -1;
 }
 
+static bool wubu_tensor_name_ends_with(const char *name, uint32_t nlen,
+                                       const char *suffix)
+{
+    size_t slen = strlen(suffix);
+    return (size_t)nlen >= slen && memcmp(name + (size_t)nlen - slen, suffix, slen) == 0;
+}
+
+static bool wubu_checkpoint_scan_tensors(const uint8_t *payload, size_t payload_len,
+                                         size_t pos, uint32_t n_tensors,
+                                         bool *has_geo_tau, bool *has_lm_head,
+                                         bool *has_ssm, bool *has_moe,
+                                         bool *has_lorentz, bool *has_nest_rot,
+                                         bool *has_curv_router, bool *has_nested)
+{
+    for (uint32_t i = 0; i < n_tensors; i++) {
+        if (pos + 4u > payload_len) return false;
+        uint32_t nlen = 0u;
+        memcpy(&nlen, payload + pos, 4u);
+        pos += 4u;
+        if (pos + (size_t)nlen + 8u > payload_len) return false;
+        const char *tname = (const char *)(payload + pos);
+        pos += (size_t)nlen;
+        uint64_t nel = 0ULL;
+        memcpy(&nel, payload + pos, 8u);
+        pos += 8u;
+        if (nel > (uint64_t)(payload_len - pos) / sizeof(float)) return false;
+        pos += (size_t)nel * sizeof(float);
+        if (nlen == 7u && memcmp(tname, "geo_tau", 7u) == 0) *has_geo_tau = true;
+        if ((nlen == 7u && memcmp(tname, "lm_head", 7u) == 0) ||
+            (nlen == 10u && memcmp(tname, "lm_head_up", 10u) == 0) ||
+            (nlen == 10u && memcmp(tname, "lm_head_dn", 10u) == 0)) *has_lm_head = true;
+        if (wubu_tensor_name_ends_with(tname, nlen, ".ssm.contraction_w")) *has_ssm = true;
+        if (wubu_tensor_name_ends_with(tname, nlen, ".moe_proto")) *has_moe = true;
+        if ((nlen == 11u && memcmp(tname, "lorentz_mix", 11u) == 0) ||
+            (nlen == 13u && memcmp(tname, "lorentz_scale", 13u) == 0)) *has_lorentz = true;
+        if (wubu_tensor_name_ends_with(tname, nlen, ".nest_rot")) *has_nest_rot = true;
+        if (wubu_tensor_name_ends_with(tname, nlen, ".curv_router")) *has_curv_router = true;
+        if (wubu_tensor_name_ends_with(tname, nlen, ".ssm.nested_curv") ||
+            wubu_tensor_name_ends_with(tname, nlen, ".ssm.nested_gate")) *has_nested = true;
+    }
+    return true;
+}
+
 static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                                  const uint8_t *file_buf, size_t file_len,
                                  const WuBuConfig *override_cfg,
@@ -16954,6 +17055,15 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_hyp_rmsnorm_kv  = false;
     bool     has_hyp_rope_kv     = false;
     bool     has_nested_balls_kv = false;
+    bool     has_geodesic_decode_kv = false;
+    bool     has_ssm_mask_kv = false;
+    bool     has_lorentz_readout_kv = false;
+    bool     has_curv_moe_experts_kv = false;
+    bool     has_curv_router_kv = false;
+    bool     has_shell_scale_kv = false;
+    bool     has_nest_transition_kv = false;
+    bool     has_ball_hops_kv = false;
+    bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
     uint32_t stored_nested_balls = 1u;
@@ -17144,14 +17254,23 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("value_res"))             cfg.value_res             = u;
             else if (!override_cfg && MATCH_KEY("res_scale"))             cfg.res_scale             = u;
             else if (!override_cfg && MATCH_KEY("tie_embeddings"))        cfg.tie_embeddings        = u;
-            else if (!override_cfg && MATCH_KEY("geodesic_decode"))       cfg.geodesic_decode       = u;
+            else if (!override_cfg && MATCH_KEY("geodesic_decode")) {
+                has_geodesic_decode_kv = true;
+                cfg.geodesic_decode = u;
+            }
             else if (!override_cfg && MATCH_KEY("ffn_act"))               cfg.ffn_act               = u;
             else if (!override_cfg && MATCH_KEY("mtp_tie_head"))          cfg.mtp_tie_head          = u;
             else if (!override_cfg && MATCH_KEY("patch_local_rec"))       cfg.patch_local_rec       = u;
-            else if (!override_cfg && MATCH_KEY("curv_moe_experts"))      cfg.curv_moe_experts      = u;
+            else if (!override_cfg && MATCH_KEY("curv_moe_experts")) {
+                has_curv_moe_experts_kv = true;
+                cfg.curv_moe_experts = u;
+            }
             else if (!override_cfg && MATCH_KEY("curv_moe_topk"))         cfg.curv_moe_topk         = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_euclid"))       cfg.curv_moe_euclid       = u;
-            else if (!override_cfg && MATCH_KEY("curv_router"))           cfg.curv_router           = u;
+            else if (MATCH_KEY("curv_router")) {
+                has_curv_router_kv = true;
+                if (!override_cfg) cfg.curv_router = u;
+            }
                 else if (!override_cfg && MATCH_KEY("curv_delta_res"))        cfg.curv_delta_res        = u;
                 else if (!override_cfg && MATCH_KEY("loop_exp_inject"))       cfg.loop_exp_inject       = u;
                 else if (!override_cfg && MATCH_KEY("share_every2"))          cfg.share_every2          = u;
@@ -17169,7 +17288,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("mtp_seq"))               cfg.mtp_seq               = u;
                 else if (MATCH_KEY("mobius_proj"))           cfg.mobius_proj           = u;
                 else if (MATCH_KEY("einstein_readout"))      cfg.einstein_readout      = u;
-                else if (!override_cfg && MATCH_KEY("lorentz_readout")) cfg.lorentz_readout = u;
+                else if (MATCH_KEY("lorentz_readout")) {
+                    has_lorentz_readout_kv = true;
+                    if (!override_cfg) cfg.lorentz_readout = u;
+                }
                 else if (!override_cfg && MATCH_KEY("euclidparam_embed"))   cfg.euclidparam_embed   = u;
                 else if (!override_cfg && MATCH_KEY("euclidparam_readout")) cfg.euclidparam_readout = u;
                 else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
@@ -17193,15 +17315,24 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("llb")) cfg.llb = u;
                 else if (!override_cfg && MATCH_KEY("layer_transport")) cfg.layer_transport = u;
                 else if (!override_cfg && MATCH_KEY("shell_schedule_warmup")) cfg.shell_schedule_warmup = u;
-                else if (!override_cfg && MATCH_KEY("nest_transition")) cfg.nest_transition = u;
+                else if (MATCH_KEY("nest_transition")) {
+                    has_nest_transition_kv = true;
+                    if (!override_cfg) cfg.nest_transition = u;
+                }
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
-                else if (!override_cfg && MATCH_KEY("ball_hops"))      cfg.ball_hops      = u;
+                else if (MATCH_KEY("ball_hops")) {
+                    has_ball_hops_kv = true;
+                    if (!override_cfg) cfg.ball_hops = u;
+                }
                 else if (!override_cfg && MATCH_KEY("ball_hop_window")) cfg.ball_hop_window = u;
                 else if (!override_cfg && MATCH_KEY("mla_rank"))       cfg.mla_rank       = u;
                 else if (!override_cfg && MATCH_KEY("mla_rope_dim"))   cfg.mla_rope_dim   = u;
-                else if (!override_cfg && MATCH_KEY("ssm_mask"))       cfg.ssm_mask       = u;
+                else if (MATCH_KEY("ssm_mask")) {
+                    has_ssm_mask_kv = true;
+                    if (!override_cfg) cfg.ssm_mask = u;
+                }
                 else if (!override_cfg && MATCH_KEY("opt_type"))       cfg.opt_type       = u;
                 else if (!override_cfg && MATCH_KEY("ns_steps"))       cfg.ns_steps       = u;
                 else if (!override_cfg && MATCH_KEY("lr_schedule"))        cfg.lr_schedule        = u;
@@ -17219,7 +17350,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("c_min_base"))        cfg.c_min_base        = f;
                 else if (MATCH_KEY("curv_init_frac"))    cfg.curv_init_frac    = f;
                 else if (MATCH_KEY("c_min_ratio"))       cfg.c_min_ratio       = f;
-                else if (MATCH_KEY("shell_scale"))       cfg.shell_scale       = f;
+                else if (MATCH_KEY("shell_scale")) {
+                    has_shell_scale_kv = true;
+                    cfg.shell_scale = f;
+                }
                 else if (MATCH_KEY("shell_spread_lambda")) cfg.shell_spread_lambda = f;
                 else if (MATCH_KEY("entail_cone_weight")) cfg.entail_cone_weight = f;
                 else if (MATCH_KEY("entail_cone_aperture")) cfg.entail_cone_aperture = f;
@@ -17352,16 +17486,61 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
     }
 
+    if (!override_cfg) {
+        if (!has_nested_balls_kv) cfg.nested_balls = 1u;
+        if (!has_shell_scale_kv) cfg.shell_scale = 1.0f;
+        if (!has_ball_hops_kv) {
+            cfg.ball_hops = 0u;
+            cfg.ball_hop_window = 0u;
+            cfg.ball_hop_tau = 0.0f;
+            cfg.ball_hop_geo = 0.0f;
+        }
+        if (!has_geodesic_decode_kv || !has_ssm_mask_kv ||
+            !has_curv_moe_experts_kv || !has_lorentz_readout_kv ||
+            !has_nest_transition_kv || !has_curv_router_kv) {
+            bool has_geo_tau = false;
+            bool has_lm_head = false;
+            bool has_ssm = false;
+            bool has_moe = false;
+            bool has_lorentz = false;
+            bool has_nest_rot = false;
+            bool has_curv_router = false;
+            bool has_nested = false;
+            if (wubu_checkpoint_scan_tensors(payload, payload_len, pos, hdr.n_tensors,
+                                             &has_geo_tau, &has_lm_head,
+                                             &has_ssm, &has_moe, &has_lorentz,
+                                             &has_nest_rot, &has_curv_router,
+                                             &has_nested)) {
+                if (!has_geodesic_decode_kv) {
+                    if (has_geo_tau && !has_lm_head) cfg.geodesic_decode = 1u;
+                    else if (has_lm_head && !has_geo_tau) cfg.geodesic_decode = 0u;
+                }
+                if (!has_ssm_mask_kv && !has_ssm) cfg.ssm_mask = 0u;
+                if (!has_curv_moe_experts_kv && !has_moe) {
+                    cfg.curv_moe_experts = 0u;
+                    cfg.curv_moe_topk = 0u;
+                }
+                if (!has_lorentz_readout_kv && !has_lorentz) cfg.lorentz_readout = 0u;
+                if (!has_nest_rot) cfg.nest_transition = 0u;
+                if (!has_curv_router) cfg.curv_router = 0u;
+                if (has_nested_balls_kv && !has_nested) legacy_nested_missing = true;
+            }
+        }
+    }
+
     if (has_cfg_hash) {
         uint64_t actual_hash = wubu_config_fingerprint(&cfg);
         if (actual_hash != stored_cfg_hash) {
             uint64_t legacy_hash  = wubu_config_fingerprint_legacy(&cfg);
             uint64_t pre_mla_hash = wubu_config_fingerprint_pre_mla(&cfg);
             uint64_t pre_ssm_hash = wubu_config_fingerprint_pre_ssm(&cfg);
+            uint64_t pre_ball_hash = wubu_config_fingerprint_pre_ball_hops(&cfg);
             if (legacy_hash == stored_cfg_hash) {
                 /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
                  * joining the fingerprint. Accept it and keep the old tensor layout. */
                 if (!override_cfg && !has_ngram_buckets) cfg.ngram_buckets = 0u;
+            } else if (pre_ball_hash == stored_cfg_hash) {
+                /* Checkpoint predates the ball-hop fields joining the fingerprint. */
             } else if (pre_ssm_hash == stored_cfg_hash && cfg.ssm_mask == 0u) {
                 /* Checkpoint predates the hybrid Ball-SSM mask joining the fingerprint. */
             } else if (pre_mla_hash == stored_cfg_hash &&
@@ -17377,6 +17556,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             }
         }
     }
+    if (!override_cfg && legacy_nested_missing && cfg.nested_balls > 1u)
+        cfg.nested_balls = 1u;
 
     if (!wubu_config_scalars_finite(&cfg)) return -2;
     if (wubu_init(m, &cfg, 1ULL) != 0) return -1;
@@ -17572,7 +17753,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     memcpy(m->mother_seed_license, stored_mseed_license, sizeof(m->mother_seed_license));
     m->mother_seed_tensors_absorbed = stored_mseed_tensors;
     m->mother_seed_spectral_energy  = stored_mseed_energy;
-    /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present */
+    /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present.
+     * Incompatible optimizer state is dropped to a cold optimizer so weight
+     * evaluation/resume remains available without trusting mismatched state. */
+    const bool legacy_layout =
+        !has_geodesic_decode_kv || !has_ssm_mask_kv || !has_curv_moe_experts_kv ||
+        !has_lorentz_readout_kv || !has_nest_transition_kv || !has_curv_router_kv;
     if (has_opt_state && has_opt_hashes && override_cfg == NULL && m->opt_m && m->opt_v) {
         if (stored_opt_nelems != (uint64_t)m->n_params) {
             fprintf(stderr, "[wubu_load] %s: optimizer element count %llu != model %zu; resetting optimizer state\n",
@@ -17584,10 +17770,18 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             uint64_t cur_m = fnv1a_update(14695981039346656037ULL, m->opt_m, m->n_params * sizeof(float));
             uint64_t cur_v = fnv1a_update(14695981039346656037ULL, m->opt_v, m->n_params * sizeof(float));
             if (cur_m != stored_opt_m_fnv || cur_v != stored_opt_v_fnv) {
-                if (newly_init == 0u) { wubu_free(m); return -2; }
-                fprintf(stderr, "[wubu_load] %s: warning: optimizer digest differs after warm-start "
-                        "(%zu newly initialized tensor block%s); keeping loaded moments\n",
-                        path_label, newly_init, newly_init == 1u ? "" : "s");
+                if (newly_init == 0u && !legacy_layout) { wubu_free(m); return -2; }
+                if (legacy_layout) {
+                    fprintf(stderr, "[wubu_load] %s: warning: legacy layout optimizer state incompatible; resetting optimizer state\n",
+                            path_label);
+                    memset(m->opt_m, 0, m->n_params * sizeof(float));
+                    memset(m->opt_v, 0, m->n_params * sizeof(float));
+                    m->opt_cold_start = true;
+                } else {
+                    fprintf(stderr, "[wubu_load] %s: warning: optimizer digest differs after warm-start "
+                            "(%zu newly initialized tensor block%s); keeping loaded moments\n",
+                            path_label, newly_init, newly_init == 1u ? "" : "s");
+                }
             }
         }
     }
