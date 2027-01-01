@@ -90,6 +90,9 @@ COLAB_HELPER_NAME = "us_colab_session.py"
 DEFAULT_POLL_INTERVAL_SEC = 15.0
 DEFAULT_RUN_TIMEOUT_SEC = 4.0 * 3600.0
 DEFAULT_STEP_TIMEOUT_SEC = 120.0
+KAGGLE_DATASET_READY_ATTEMPTS = 60
+KAGGLE_DATASET_READY_INTERVAL_SEC = 2.0
+KAGGLE_INPUT_WAIT_SEC = 60.0
 
 
 def utc_now() -> str:
@@ -386,7 +389,45 @@ class KaggleBackend:
                 raise UploadError(
                     f"kaggle datasets create failed for {session.dataset_ref}: {detail[-400:]}"
                 )
+            self._wait_dataset_ready(session.dataset_ref)
         return {"uploads": uploads, "dataset": session.dataset_ref}
+
+    def _wait_dataset_ready(self, dataset_ref: str) -> None:
+        """Wait until Kaggle finishes ingesting the private dataset.
+
+        A kernel pushed before the dataset reports ready mounts an empty
+        ``/kaggle/input`` and fails with ``wubu bundle missing``.  The wait is
+        bounded so an ingest failure cannot hang a tick.
+        """
+        last = ""
+        for attempt in range(int(KAGGLE_DATASET_READY_ATTEMPTS)):
+            result = self.cli.run(
+                ["datasets", "status", dataset_ref, "--format", "json"],
+                timeout=60.0,
+            )
+            if result.returncode == 0:
+                text = (result.stdout or "").strip()
+                last = text
+                payload: dict[str, Any] = {}
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                except ValueError:
+                    payload = {}
+                status = str(payload.get("status") or text).strip().lower()
+                if status.startswith("ready"):
+                    return
+                if status.startswith(("failed", "error")):
+                    raise UploadError(
+                        f"kaggle dataset {dataset_ref} not usable: {last[-200:]}"
+                    )
+            if attempt + 1 < int(KAGGLE_DATASET_READY_ATTEMPTS):
+                time.sleep(float(KAGGLE_DATASET_READY_INTERVAL_SEC))
+        raise UploadError(
+            f"kaggle dataset {dataset_ref} not ready after "
+            f"{KAGGLE_DATASET_READY_ATTEMPTS} checks: {last[-200:]}"
+        )
 
     def start(
         self,
@@ -550,6 +591,7 @@ def _kaggle_kernel_source(
         .replace("__WUBU_SAVE_PATH__", repr(save_path))
         .replace("__WUBU_RESULT_NAME__", repr(KAGGLE_RESULT_NAME))
         .replace("__WUBU_EXTRA_ENV__", extra_env)
+        .replace("__WUBU_INPUT_WAIT_SEC__", repr(float(KAGGLE_INPUT_WAIT_SEC)))
     )
 
 
@@ -580,7 +622,11 @@ result = {
 }
 
 try:
+    input_deadline = time.time() + __WUBU_INPUT_WAIT_SEC__
     matches = list(INPUT.rglob(__WUBU_BUNDLE_NAME__))
+    while not matches and time.time() < input_deadline:
+        time.sleep(2)
+        matches = list(INPUT.rglob(__WUBU_BUNDLE_NAME__))
     if not matches:
         raise SystemExit("wubu bundle missing from /kaggle/input")
     src = WORK / "src"

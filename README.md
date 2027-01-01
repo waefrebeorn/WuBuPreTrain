@@ -6,11 +6,12 @@ Signal, codec, quantum-inspired and register-stacking function-level inventory: 
 
 G1–G7 Lily Pad roadmap and next-card backlog order (validated by `scripts/wubu_roadmap_scheduler.py`): [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`research/math_cards_roadmap.json`](research/math_cards_roadmap.json) · [`research/backlog_priority.json`](research/backlog_priority.json).
 
-Layer-to-layer curvature transport (`--layer-transport`, off) matched A/B: [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md).
+Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian ledger + HyperRL also run by default in the `--train` flow).
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
+Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; hierarchy-span spans, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, off; matched-token GPU A/B negative): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
@@ -186,7 +187,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **GPU Resilience for Live-Synced Dual-Node Training** — [`docs/GPU_RESILIENCE_PLAN.md`](docs/GPU_RESILIENCE_PLAN.md): `tools/gpu_resilience/` asynchronous quorum, epoch-guarded fenced leases, Young/Daly cadence, atomic checkpoints, planned handoff, quota/stagger-wired relaunch, single-probe circuit breaker, capped backoff, fail-closed HF state token/CAS, and shard reassignment (`tests/test_gpu_resilience.py`, 31 deterministic fault-injection tests; no live GPU run).
 - **GPU Cluster `tick` Wire (Gate `DC`)** — [`docs/GPU_RESILIENCE_PLAN.md`](docs/GPU_RESILIENCE_PLAN.md): `tools/gpu_cluster/supervisor.py` wires the two free GPU nodes (`kaggle_dual_t4`, `colab_t4`, separate shards, $0, one account each) to the real `gpu_full_send` executors behind one idempotent, dry-run-by-default `tick` (`STOP`-aware, no duplicate sessions), phone-home-free `node_runtime.py` fenced coordinator election, and a 13-case chaos suite (`tests/test_gpu_cluster_tick_chaos.py`). The wire fix passes the cluster env to both providers, makes STOP real (Colab marker, Kaggle kernel delete), collects Colab sitrep from `run/sitrep.json`, fails closed on empty SHA, reads RNG from the checkpoint, merges through `wubu_aether_outer` with per-shard resume provenance, and gates the pre-deadline save (`tests/test_gpu_cluster_wire_fixes.py`).
 - **Cluster `tick` resume knobs** — `coordinator.py tick` now accepts `--seed-ckpt`, `--export-ckpt`, and `--session-minutes` (wall-clock sessions sized from the measured step rate, fixed `--lr-horizon` across resumes, checkpoint-derived `--scale`, atomic latest export; unreadable/partial/unknown checkpoint geometry fails closed and GPU backend forced; Kaggle dataset metadata schema fixed).
-- **Cluster live-run recovery** — `ClusterSupervisor` saves remote logs + failure reasons before cleanup into `outcomes.jsonl`, re-adopts sessions across host sleep instead of marking them `missing`, commits the seed checkpoint into an empty store, and writes `HOLD` after 3 consecutive failures (`docs/GPU_RESILIENCE_PLAN.md`, `tests/test_gpu_cluster_remote_recovery.py`).
+- **Cluster live-run recovery** — `ClusterSupervisor` saves remote logs + failure reasons before cleanup into `outcomes.jsonl`, re-adopts sessions across host sleep instead of marking them `missing`, commits the seed checkpoint into an empty store, and writes `HOLD` after 3 consecutive failures (`docs/GPU_RESILIENCE_PLAN.md`, `tests/test_gpu_cluster_remote_recovery.py`). Holds are per provider, auto-release (bounded) when a new tip lands, Kaggle dataset ingest is awaited before kernel push, and `--save-opt` checkpoints resume (`tests/test_gpu_cluster_hold_recovery.py`).
 - **GPU Device Kernel Host-Parity Contract (Phase 21 Lane 4, Lane 11 follow-up)** — [`docs/GPU_KERNEL_PARITY.md`](docs/GPU_KERNEL_PARITY.md): the pure device math shared by `src/wubu_gpu_kernels.cu` and `.hip` is extracted into host-compilable [`src/wubu_gpu_kernel_math.h`](src/wubu_gpu_kernel_math.h) and gated against the CPU reference by `test_wubu_gpu_kernel_parity` + `make eval-gpu-kernel-parity` (71 cases, `worst_max_abs=9.537e-07`, `worst_snr=129.27 dB`; gates `<1e-6` and `>=60 dB`). **No `nvcc`/`hipcc` was available, so no device compile or CUDA/HIP launch occurred.** Lane 11 replaced the GPU model step's hardcoded `beta2=0.999`/no-decay AdamW with the shared production `WuBuAdamWConfig` (`beta2=0.95`, decoupled weight decay) through `wubu_model_adamw_update`, gated by `test_wubu_gpu_adamw_parity` (`worst_err=5.604e-08`, legacy gap `1.596e-02`). Lane 14 makes the GPU model step dispatch on `m->cfg.opt_type` to the shared production Muon / Riemannian-Muon helpers (`wubu_model_muon_update`, `wubu_model_riem_muon_update`) and applies `--opt`/`--muon-*` overrides on `--gpu-backend`, gated by `test_wubu_gpu_muon_parity` (Muon `worst_err=1.514e-07`, AdamW gap `5.478e-02`; Riemannian-Muon `worst_err=2.898e-08`, AdamW gap `4.148e-02`; host CPU-fallback dispatch path only).
 
 - **Wizard-Native Distillation (`Gate X`)** — [`docs/WIZARD_TRAIN.md`](docs/WIZARD_TRAIN.md): teacher shard synthesis, Poincaré absorption, hyperbolic distillation, numeric BPC/KL/ball gates, a fail-closed absorption gate (`absorb_bpc_gain = base_bpc - absorbed_bpc >= min_absorb_bpc_gain`, default `0.0`, `--min-absorb-bpc-gain`) that rejects knowledge lost during teacher absorption, a fail-closed retention gate (`retention_bpc_gain = absorbed_bpc - student_bpc >= min_retention_bpc_gain`, default `0.0`) that rejects warm-started models destroyed by distillation, byte-exact reload with preserved `created_unix` provenance, and a deterministic SHA-256 training receipt (`--receipt`, `--trace-head`, `--verify-receipt`) binding corpus, validation corpus, teacher shard, warm-start, resolved config and saved checkpoint (`src/wubu_wizard_train.c`, `wubu_wizard_train`).
@@ -841,6 +842,8 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l193-math-nested-multiball-ssm.
 - 2026-12-31: added live WuBuMath geometry invariant audit (`--geo-audit`, `--geo-audit-every`, `--geo-audit-tol`; on by default) with deterministic C11 test and gate FE ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
+- 2026-12-31: fixed geo-audit Gate FE scheduling, matched FD normalization, real injected-gradient mutation rejection and the `--geo-audit-every 0` every-step contract ([docs/GEO_AUDIT.md](docs/GEO_AUDIT.md)).
+- 2026-12-31: added live transformer-block invariant probe (`--block-probe`, `--block-probe-steps`, `--block-probe-dist-min`, `--block-probe-tol`; opt-in, fails closed) with deterministic C11 test and CPU/GPU parity ([docs/BLOCK_PROBE_GATE.md](docs/BLOCK_PROBE_GATE.md)).
 - 2026-12-31: opt-in Lorentz hyperboloid readout (`--lorentz-readout`, default off) wired with exact Poincare↔hyperboloid maps, Minkowski scoring and analytic gradients; CPU pilot +0.0009 BPC worse and slower, GPU A/B pending ([docs/LORENTZ_READOUT.md](docs/LORENTZ_READOUT.md)).
 
 - 2026-12-31: folded into main: swarm-l196-math-manifold-fd-metric-selfcheck, swarm-l180-math-lorentz-readout-branch, swarm-l197-math-deep-signal-fix, swarm-l192-math-nested-ball-curvature-ladder.
@@ -897,13 +900,14 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: folded into main: swarm-l201-speech-duplex-slerm, swarm-l216-audit-AL-1798705181.
 - 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
 
-- 2026-12-31: all WuBu geometric designs are ON by default in the live model config (product head split, RiemAdam readout, geodesic decode, hyp RMSNorm/RoPE, transport, curv router + curv-MoE, shell ladder, Lorentz readout, nested-ball SSM, LLB, shell router); see [docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md).
+- 2026-12-31: all WuBu geometric designs are ON by default in the live model config (product head split, RiemAdam readout, geodesic decode, hyp RMSNorm/RoPE, transport, curv router + curv-MoE, shell ladder, Lorentz readout, nested-ball SSM, LLB, shell router, multi-hop graph attention); see [docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md).
 
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l212-speech-duplex-slerm-fix.
 - 2026-12-31: Gate M Omni bundle fixtures are now generated in-run (self-contained), fixing E_OMNI on isolated audit runs.
 - 2026-12-31: nested multi-ball SSM docs corrected (8 params at K=2 / 2 layers) and non-tautological K=1, golden-invariant, tangent-scale checks plus matched-token A/B gate wired as Gate FJ ([docs/NESTED_MULTIBALL_SSM.md](docs/NESTED_MULTIBALL_SSM.md)).
 - 2026-12-31: Gate FE (WuBuMath geometry audit) was in the manifest but missing from `GATE_ORDER`/`SCHEDULE_ORDER`; it is scheduled again and `check_all_headers.sh` now fails gate-manifest drift (exit 11) when a gate leaves the scheduler.
 - 2026-12-31: corrected `docs/math/CORE_INVENTORY.md` evidence — 25.6x (not 257x) drop ratio, current-tree citations pinned to `1f8e48e`, existing `wubu_os_resume_sha256` shared helper, and `tests/test_core_inventory.py`.
+- 2026-12-31: EuclidParam bounded `z -> ball` map (`wubu_ep_*`, radius config) wired at read time for `tok_emb`/`lm_w` on CPU+CUDA behind `--euclidparam-embed`/`--euclidparam-readout` (default on), replacing the hard row clip; CPU tests pass, GPU A/B queued in `docs/NOW.md` ([docs/EUCLIDPARAM.md](docs/EUCLIDPARAM.md)).
 - 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
 
 - 2026-12-31: folded into main: feat/swarm-l98-us-free-gpu, swarm-l217-math-nested-ball-curvature-ladder-fix, swarm-l229-port-185e61fd, swarm-l230-audit-M-1798710200, swarm-l211-math-nested-multiball-ssm-fix, swarm-l231-audit-N0-1798704256, swarm-l233-north-star, swarm-l238-math-deep-tests-fix, swarm-l236-math-deep-core-fix, swarm-l235-port-c9d77a1b, swarm-l241-port-46230d0c.
@@ -919,3 +923,33 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l227-all-designs-on, swarm-l232-audit-F1-1798704269, swarm-l246-port-9f97be8c, swarm-l252-all-designs-runtime-compose.
 - 2026-12-31: attention entropy collapse guard wired CPU+CUDA (per-head entropy, Frobenius uniformity, collapse flag, hinge floor penalty + `--attn-entropy-floor/--attn-entropy-weight`, on by default) with deterministic tests; matched-token GPU A/B pending ([docs/ATTN_ENTROPY_COLLAPSE_GUARD.md](docs/ATTN_ENTROPY_COLLAPSE_GUARD.md)).
+- 2026-12-31: folded into main: swarm-l234-math-manifold-fd-metric-selfcheck-fix.
+
+- 2026-12-31: folded into main: swarm-l253-math-multihop-ball-message-passing.
+- 2026-12-31: wired WuBuMath conformal LR damping and boundary-invariant tangent clipping (CPU+CUDA, default on) with deterministic gate `test_wubu_conformal_opt`; GPU A/B queued in `docs/CONFORMAL_LR_BOUNDARY_CLIP.md`.
+
+- 2026-12-31: grown checkpoints round-trip with optimizer state and resume migrates every design on (Gate FK, docs/CHECKPOINT_GROWTH_MIGRATION.md).
+
+- 2026-12-31: folded into main: swarm-l248-math-ball-euclidparam-projection, swarm-l261-fix-grown-checkpoint-reload-all-on.
+
+- 2026-12-31: folded into main: swarm-l242-math-block-onball-invariant-probe.
+
+- 2026-12-31: folded into main: swarm-l243-math-conformal-lr-boundary-clip, swarm-l242-math-block-onball-invariant-probe, swarm-l248-math-ball-euclidparam-projection, swarm-l253-math-multihop-ball-message-passing.
+
+- 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
+Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md).
+
+- 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
+- 2026-12-31: checkpoint saves persist geodesic decode settings, and legacy `geo_tau` checkpoints infer the layout, restoring full live/archive loads.
+
+- Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md).
+
+- 2026-12-31: folded into main: swarm-l260-math-entailment-cone-aux-loss, swarm-l241-port-46230d0c, swarm-l271-math-ball-flow-matching-aux-fix.
+
+- 2026-12-31: live eval loads of pre-ball_hops checkpoints work again (pre-hops config fingerprint fallback) and live.sh records eval output/exit codes, separating eval timeouts from incompatible checkpoints (docs/CHECKPOINT_GROWTH_MIGRATION.md).
+
+- 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
+
+## Training
+
+All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes. See [docs/LAPTOP_TRAINER.md](docs/LAPTOP_TRAINER.md).

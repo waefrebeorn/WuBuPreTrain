@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wubu_multihop.h"
+
 #ifndef WUBU_BALL_ATTN_MAX_HEADS
 #define WUBU_BALL_ATTN_MAX_HEADS 64u
 #endif
@@ -48,6 +50,11 @@ typedef struct {
      * The floor hinges only rows whose H drops below it; 0/0 disables. */
     double   attn_entropy_floor;  /* per-head entropy floor (nats); <=0 = off */
     double   attn_entropy_weight; /* hinge penalty coefficient; <=0 = off */
+    uint32_t hop_hops;         /* 0 = disabled, >0 = causal windowed-graph hops */
+    uint32_t hop_edge_window;  /* positions spanned by one graph edge (>0 when hops>0) */
+    double   hop_tau;          /* hop softmax temperature (>0) */
+    double   hop_geo_scale;    /* squared-distance weight (>=0) */
+    double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
 } WuBuBallAttnCfg;
 
 /* Per-head attention entropy + Frobenius uniformity telemetry.

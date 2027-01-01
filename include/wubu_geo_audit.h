@@ -16,9 +16,15 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "wubu_riemann_opt.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef void (*WuBuGeoAuditGradFn)(double c, const double *x,
+                                   const double *euc_grad, double *g_riem,
+                                   size_t d);
 
 typedef struct {
     int      enabled;       /* 1 = run the audit */
@@ -31,6 +37,7 @@ typedef struct {
     double   probe_radius;  /* boundary-adjacent probe radius as fraction of 1/sqrt(c) */
     double   rk4_h;         /* RK4 geodesic integration step */
     uint32_t rk4_steps;     /* RK4 steps per geodesic integration */
+    WuBuGeoAuditGradFn grad_fn; /* NULL = production wubu_riem_riemannian_grad */
 } WuBuGeoAuditCfg;
 
 typedef struct {
@@ -47,6 +54,22 @@ typedef struct {
 } WuBuGeoAuditResult;
 
 void wubu_geo_audit_cfg_default(WuBuGeoAuditCfg *cfg);
+
+/* Shared every-N-steps predicate for the CPU and GPU training hooks.
+ * enabled == 0 never fires; every == 0 means every step. */
+static inline int wubu_geo_audit_due(uint32_t enabled, uint32_t every,
+                                     uint64_t step)
+{
+    if (!enabled) return 0;
+    if (every == 0u) return 1;
+    return (step % (uint64_t)every) == 0u;
+}
+
+/* Max-component relative error of a central finite-difference ambient
+ * gradient against euc_grad: max_i |num_i - g_i| / max(1, max_i |g_i|). */
+double wubu_geo_audit_fd_grad_rel_err(const double *x, const double *euc_grad,
+                                      size_t d, double eps,
+                                      WuBuRiemObjectiveFn f, void *ctx);
 
 /* Returns 0 when every invariant is within cfg->tol, 1 on any failure,
  * -1 on invalid arguments. */

@@ -1,5 +1,12 @@
 # WuBu MP-2S(p=1/2) same-seed optimizer pilot
 
+> **Update 2026-12-31 (owner order: all designs ON):** `cfg.mp2s` defaults to
+> ON and now composes with the shared AdamW path: MP-2S owns the six hidden
+> 2D matrices (`w_in/w_decay/w_out/w_gate/w_up/w_down`) while AdamW continues
+> to update embeddings, readouts and the remaining parameters. Previously the
+> flag was silently cleared unless `opt_type == MP2S`. The negative same-seed
+> A/B below is kept as reported evidence, not a keep/drop gate.
+
 Source: Spin Transformer paper section 8 (draft notice: every paper number is an
 unreproduced claim until this local same-seed gate agrees).
 
