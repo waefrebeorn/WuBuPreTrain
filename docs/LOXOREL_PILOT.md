@@ -39,5 +39,14 @@ unreproduced claim until this local same-seed gate agrees).
 - overall BPC delta vs baseline: `-0.09620000000000006` (latency x`2.063804076371546`, energy x`2.571548878175182`)
 - gate invariants passed: `True`
 - failures: `none`
-- Negative same-seed results are kept as negative; per-domain rows are never pooled.
-- Long-context recall harness was not run in this pilot (no cheap plain-eval path).
+## Negative same-seed results are kept as negative; per-domain rows are never pooled.
+Long-context recall harness was not run in this pilot (no cheap plain-eval path).
+
+## Streaming parity
+
+The token-by-token path keeps a per-slot Loxo-Rel ring that starts at
+`ctx_len` and grows on demand (bounded at 4096 entries) so sequences longer
+than `ctx_len` match `wubu_loxorel_sequence_forward`. Its per-token step uses
+`wubu_loxorel_attention_last_row_forward`, computing only the last causal row
+so streaming remains O(T^2) rather than O(T^3).
+

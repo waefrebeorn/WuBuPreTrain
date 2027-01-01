@@ -6654,6 +6654,110 @@ static void wubu_ssm_layer_params(const WuBuModel *m, const float *lp,
     out->in_b          = buf + 7u * D;
 }
 
+/* Single-token Ball-SSM hybrid step. Mirrors the sequence forward in
+ * seq_forward_backward_impl so the streaming path carries the same recurrent
+ * tangent state across tokens. */
+static int wubu_ssm_layer_step(const WuBuModel *m, const float *lp,
+                               double layer_curv, const float *x_in,
+                               double *tangent, float *out)
+{
+    if (!m || !lp || !x_in || !tangent || !out) return -1;
+    const size_t D = (size_t)m->cfg.d_model;
+    if (D == 0u) return -1;
+    WuBuBallSsmCfg scfg;
+    wubu_ssm_layer_cfg(&m->cfg, layer_curv, &scfg);
+    double *spb = (double *)malloc(8u * D * sizeof(double));
+    double *sxd = (double *)malloc(D * sizeof(double));
+    double *syd = (double *)malloc(D * sizeof(double));
+    if (!spb || !sxd || !syd) {
+        free(spb); free(sxd); free(syd);
+        return -1;
+    }
+    WuBuBallSsmParams sp;
+    wubu_ssm_layer_params(m, lp, spb, &sp);
+    for (size_t i = 0u; i < D; i++) sxd[i] = (double)x_in[i];
+
+    int rc = -1;
+    if (m->cfg.nested_balls > 1u && m->lo_ssm_nested_curv != SIZE_MAX) {
+        uint32_t nb = m->cfg.nested_balls;
+        double curv[WUBU_BALL_SSM_MAX_NESTED];
+        double gate[WUBU_BALL_SSM_MAX_NESTED];
+        double weights[WUBU_BALL_SSM_MAX_NESTED];
+        if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
+        if (wubu_ball_ssm_golden_chain(scfg.curvature, nb, curv, NULL) != 0) {
+            free(spb); free(sxd); free(syd);
+            return -1;
+        }
+        double gmax = -1e300;
+        for (uint32_t k = 0u; k < nb; k++) {
+            curv[k] *= exp((double)lp[m->lo_ssm_nested_curv + k]);
+            gate[k] = (double)lp[m->lo_ssm_nested_gate + k];
+            if (gate[k] > gmax) gmax = gate[k];
+        }
+        double gsum = 0.0;
+        for (uint32_t k = 0u; k < nb; k++) {
+            weights[k] = exp(gate[k] - gmax);
+            gsum += weights[k];
+        }
+        if (!(gsum > 0.0)) gsum = 1.0;
+        for (uint32_t k = 0u; k < nb; k++) weights[k] /= gsum;
+
+        double *a = (double *)malloc(D * sizeof(double));
+        double *u = (double *)malloc(D * sizeof(double));
+        double *contr = (double *)malloc(D * sizeof(double));
+        double *dec = (double *)malloc(D * sizeof(double));
+        double *gt = (double *)malloc(D * sizeof(double));
+        double *ball = (double *)malloc(D * sizeof(double));
+        if (!a || !u || !contr || !dec || !gt || !ball) {
+            free(a); free(u); free(contr); free(dec); free(gt); free(ball);
+            free(spb); free(sxd); free(syd);
+            return -1;
+        }
+        if (wubu_ball_ssm_affine_coefficients(&scfg, &sp, sxd, a, u, contr, dec, gt) == 0) {
+            double norm2 = 0.0;
+            for (size_t i = 0u; i < D; i++) {
+                double next = a[i] * tangent[i] + u[i];
+                tangent[i] = next;
+                norm2 += next * next;
+            }
+            double norm = sqrt(norm2);
+            if (norm > scfg.state_clip && norm > scfg.eps) {
+                double scale = scfg.state_clip / norm;
+                for (size_t i = 0u; i < D; i++) tangent[i] *= scale;
+                norm = scfg.state_clip;
+            }
+            for (size_t i = 0u; i < D; i++) syd[i] = 0.0;
+            rc = 0;
+            for (uint32_t k = 0u; k < nb && rc == 0; k++) {
+                WuBuBallSsmCfg kcfg = scfg;
+                kcfg.curvature = curv[k];
+                kcfg.curvature_min = curv[k];
+                kcfg.curvature_max = curv[k];
+                if (wubu_ball_ssm_exp0(&kcfg, tangent, ball) != 0) {
+                    rc = -1;
+                    break;
+                }
+                for (size_t i = 0u; i < D; i++)
+                    syd[i] += weights[k] * scfg.output_gain * ball[i];
+            }
+        }
+        free(a); free(u); free(contr); free(dec); free(gt); free(ball);
+    } else {
+        WuBuBallSsmState sst;
+        if (wubu_ball_ssm_state_init(&sst, &scfg) == 0) {
+            memcpy(sst.tangent, tangent, D * sizeof(double));
+            rc = wubu_ball_ssm_step(&scfg, &sp, &sst, sxd, syd);
+            memcpy(tangent, sst.tangent, D * sizeof(double));
+            wubu_ball_ssm_state_free(&sst);
+        }
+    }
+    if (rc == 0) {
+        for (size_t i = 0u; i < D; i++) out[i] = (float)syd[i];
+    }
+    free(spb); free(sxd); free(syd);
+    return rc;
+}
+
 static size_t patch_last_tok(const uint8_t *tokens, size_t t, size_t P,
                              size_t seq_len, bool patch_mode,
                              const size_t *patch_start, const size_t *patch_len)
@@ -13650,8 +13754,11 @@ int wubu_state_init(WuBuState *st, const WuBuConfig *cfg)
         st->ssm_tangent = (double *)calloc(S * D, sizeof(double));
         if (!st->ssm_tangent) { wubu_state_free(st); return -1; }
     }
-    if (cfg->ball_hops > 0u && cfg->ball_hop_window > 0u) {
-        size_t cap = (size_t)cfg->ball_hops * (size_t)cfg->ball_hop_window + 1u;
+    if (cfg->ball_hops > 0u) {
+        uint32_t ew = (cfg->ball_hop_window > 0u) ? cfg->ball_hop_window : 1u;
+        size_t cap = (size_t)cfg->ball_hops * (size_t)ew + 1u;
+        if (cap > 4096u) cap = 4096u;
+        st->hop_cap = (uint32_t)cap;
         st->hop_ring = (float *)calloc(cap * D, sizeof(float));
         if (!st->hop_ring) { wubu_state_free(st); return -1; }
     }
@@ -13768,11 +13875,9 @@ void wubu_state_reset(WuBuState *st)
         size_t slots = st->n_state_slots ? st->n_state_slots : (size_t)st->cfg.n_layers;
         memset(st->ssm_tangent, 0, slots * (size_t)st->cfg.d_model * sizeof(double));
     }
-    if (st->hop_ring) {
-        size_t cap = (size_t)st->cfg.ball_hops * (size_t)st->cfg.ball_hop_window + 1u;
-        memset(st->hop_ring, 0, cap * (size_t)st->cfg.d_model * sizeof(float));
-    }
     st->hop_len = 0u;
+    if (st->hop_ring)
+        memset(st->hop_ring, 0, (size_t)st->hop_cap * (size_t)st->cfg.d_model * sizeof(float));
     st->prev_tok = 0u;
     st->ngram_hist_len = 0u;
     memset(st->ngram_hist, 0, sizeof(st->ngram_hist));
@@ -14085,6 +14190,117 @@ static void wubu_residual_rmsnorm_pair_matvec_f32(
     }
 }
 
+/* Streaming form of the causal windowed-graph multi-hop block applied at the
+ * embedding boundary of the sequence path.  A bounded ring keeps the last
+ * ball_hops * edge_window embeddings so token-by-token inference sees the same
+ * hop window and softmax weights as wubu_multihop_forward. */
+static int wubu_stream_multihop_step(const WuBuModel *m, WuBuState *st,
+                                     const float *x_in, float *out)
+{
+    if (!m || !st || !x_in || !out) return -1;
+    const size_t D = (size_t)m->cfg.d_model;
+    if (D == 0u) return -1;
+    if (m->cfg.ball_hops == 0u) {
+        memcpy(out, x_in, D * sizeof(float));
+        return 0;
+    }
+    if (!st->hop_ring || st->hop_cap == 0u) return -1;
+    const uint32_t cap = st->hop_cap;
+    uint32_t have = st->hop_len;
+    if (have < cap) have += 1u;
+    memmove(st->hop_ring + D, st->hop_ring,
+            (size_t)(have - 1u) * D * sizeof(float));
+    memcpy(st->hop_ring, x_in, D * sizeof(float));
+    st->hop_len = have;
+
+    const uint32_t ew = (m->cfg.ball_hop_window > 0u) ? m->cfg.ball_hop_window : 1u;
+    const double tau = (m->cfg.ball_hop_tau > 0.0f) ? (double)m->cfg.ball_hop_tau : 1.0;
+    const double geo = (m->cfg.ball_hop_geo >= 0.0f) ? (double)m->cfg.ball_hop_geo : 0.0;
+    double *p = (double *)malloc((size_t)have * sizeof(double));
+    double *sc = (double *)malloc((size_t)have * sizeof(double));
+    double *y = (double *)malloc(D * sizeof(double));
+    if (!p || !sc || !y) { free(p); free(sc); free(y); return -1; }
+
+    double mx = -INFINITY;
+    for (uint32_t k = 0u; k < have; k++) {
+        const float *xj = st->hop_ring + (size_t)k * D;
+        double diff2 = 0.0;
+        for (size_t d = 0u; d < D; d++) {
+            double delta = (double)x_in[d] - (double)xj[d];
+            diff2 += delta * delta;
+        }
+        double hop = (k == 0u) ? 0.0 : (double)((k + ew - 1u) / ew);
+        sc[k] = -hop / tau - geo * diff2;
+        if (sc[k] > mx) mx = sc[k];
+    }
+    double total = 0.0;
+    for (uint32_t k = 0u; k < have; k++) {
+        double e = exp(sc[k] - mx);
+        p[k] = isfinite(e) ? e : 0.0;
+        total += p[k];
+    }
+    if (!(total > 0.0) || !isfinite(total)) {
+        for (uint32_t k = 0u; k < have; k++) p[k] = 0.0;
+        p[0] = 1.0;
+    } else {
+        for (uint32_t k = 0u; k < have; k++) p[k] /= total;
+    }
+    for (size_t d = 0u; d < D; d++) {
+        double acc = 0.0;
+        for (uint32_t k = 0u; k < have; k++)
+            acc += p[k] * (double)st->hop_ring[(size_t)k * D + d];
+        y[d] = acc;
+    }
+    const double ball_limit = wubu_ball_norm_limit(&m->cfg);
+    if (ball_limit > 0.0) {
+        double r2 = 0.0;
+        for (size_t d = 0u; d < D; d++) r2 += y[d] * y[d];
+        double r = sqrt(r2);
+        if (r > ball_limit) {
+            double s = (0.999 * ball_limit) / r;
+            for (size_t d = 0u; d < D; d++) y[d] *= s;
+        }
+    }
+    bool finite = true;
+    for (size_t d = 0u; d < D; d++) {
+        if (!isfinite(y[d])) finite = false;
+        out[d] = (float)y[d];
+    }
+    free(p); free(sc); free(y);
+    return finite ? 0 : -1;
+}
+
+/* The streaming Loxo-Rel ring starts at ctx_len entries and grows on demand
+ * (bounded by the same 4096-entry ceiling as the initial allocation) so a
+ * token-by-token pass over a sequence longer than ctx_len still sees the full
+ * causal history that wubu_loxorel_sequence_forward attends over. */
+static int wubu_loxo_ring_grow(WuBuState *st, size_t need)
+{
+    if (!st || !st->loxo_ring || need <= (size_t)st->loxo_cap) return 0;
+    const size_t D = (size_t)st->cfg.d_model;
+    if (D == 0u) return -1;
+    size_t slots = st->n_state_slots ? st->n_state_slots : (size_t)st->cfg.n_layers;
+    size_t oldcap = (size_t)st->loxo_cap;
+    size_t newcap = oldcap ? oldcap : 1u;
+    while (newcap < need && newcap < 4096u) newcap *= 2u;
+    if (newcap > 4096u) newcap = 4096u;
+    if (newcap <= oldcap) return 0;
+    float *grown = (float *)calloc(slots * newcap * D, sizeof(float));
+    if (!grown) return -1;
+    for (size_t i = 0u; i < slots; i++) {
+        size_t cnt = (size_t)st->loxo_count[i];
+        if (cnt > oldcap) cnt = oldcap;
+        if (cnt > newcap) cnt = newcap;
+        memcpy(grown + i * newcap * D,
+               st->loxo_ring + i * oldcap * D,
+               cnt * D * sizeof(float));
+    }
+    free(st->loxo_ring);
+    st->loxo_ring = grown;
+    st->loxo_cap = (uint32_t)newcap;
+    return 0;
+}
+
 static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                                       const uint32_t *phys_layer, const uint8_t *do_inject,
                                       size_t S, size_t prelude_slot, size_t mid_step,
@@ -14152,6 +14368,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                                 ? wubu_loop_curv_scale(&m->cfg, loop_k) : 1.0;
         const size_t l = (size_t)phys_layer[s];
         const size_t p = wubu_phys_layer(&m->cfg, l);
+        const bool layer_ssm = wubu_layer_is_ssm(&m->cfg, l);
         const float *lp = m->params + m->off_layers + p * m->layer_stride;
         const float *ln1     = lp + m->lo_ln1;
         const float *conv_w  = lp + m->lo_conv_w;
@@ -14278,9 +14495,13 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         }
         matvec_f32(w_in,    xc, u, D, D);
         if (loxo_on) {
-            const size_t cap = (size_t)st->loxo_cap;
-            float *ring = st->loxo_ring + s * cap * D;
+            size_t cap = (size_t)st->loxo_cap;
             size_t cnt = (size_t)st->loxo_count[s];
+            if (cnt >= cap && cap < 4096u) {
+                (void)wubu_loxo_ring_grow(st, cap + 1u);
+                cap = (size_t)st->loxo_cap;
+            }
+            float *ring = st->loxo_ring + s * cap * D;
             if (cnt >= cap) {
                 memmove(ring, ring + D, (cap - 1u) * D * sizeof(float));
                 cnt = cap - 1u;
@@ -14401,16 +14622,15 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             memcpy(a, hl, D * sizeof(float));
         } else {
             for (size_t h = 0; h < H; h++) {
-                const bool euc_head = (m->cfg.product_head_split > 0u &&
-                                       h < (size_t)m->cfg.product_head_split);
-                const double c_h = euc_head ? 1e-9
-                    : ((m->cfg.per_head_curv != 0u)
-                        ? wubu_bounded_curvature(&m->cfg,
-                            curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
-                            (uint32_t)l)
-                        : c);
+                const bool euc_head_llb = (m->cfg.product_head_split > 0u &&
+                                           h < (size_t)m->cfg.product_head_split);
+                const double c_h = euc_head_llb ? 1e-9 : ((m->cfg.per_head_curv != 0u)
+                    ? wubu_bounded_curvature(&m->cfg,
+                        curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
+                        (uint32_t)l)
+                    : c);
                 const size_t base = h * DH;
-                if (m->cfg.llb != 0u && !euc_head) {
+                if (m->cfg.llb != 0u && !euc_head_llb) {
                     double xb[DH], yb[DH];
                     for (size_t j = 0; j < DH; j++) xb[j] = (double)hl[base + j];
                     wubu_log_map_zero(c_h, xb, yb, DH);
@@ -14475,7 +14695,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
 
         const float *attn_delta = NULL;
         double attn_scale = 0.0;
-        if (m->cfg.attn_window > 0u && m->cfg.mla_rank > 0u &&
+        if (!layer_ssm && m->cfg.attn_window > 0u && m->cfg.mla_rank > 0u &&
             m->lo_mla_w_dkv != SIZE_MAX && st->mla_slots) {
             float  *xn_s = (float *)malloc(D * sizeof(float));
             float  *rr_s = (float *)malloc(sizeof(float));
@@ -14505,7 +14725,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 }
             }
             free(xn_s); free(rr_s); free(xd_s); free(od_s); free(wpk);
-        } else if (m->cfg.attn_window > 0u && st->attn_slots) {
+        } else if (!layer_ssm && m->cfg.attn_window > 0u && st->attn_slots) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
             if (m->cfg.attn_qk_norm != 0u) acfg.qk_scale = lp + m->lo_qk_scale_attn;
@@ -14528,52 +14748,24 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
         }
 
-        if (attn_delta && isfinite(attn_scale)) {
-            for (size_t j = 0; j < D; j++)
-                x[j] = (float)((double)x[j] + attn_scale * (double)attn_delta[j]);
-            attn_delta = NULL;
-            attn_scale = 0.0;
-        }
-        if (wubu_layer_is_ssm(&m->cfg, l) && m->lo_ssm_contraction_w != SIZE_MAX &&
-            st->ssm_tangent != NULL) {
-            WuBuBallSsmCfg scfg;
-            wubu_ssm_layer_cfg(&m->cfg, c, &scfg);
-            double spb[8u * D];
-            WuBuBallSsmParams sp;
-            wubu_ssm_layer_params(m, lp, spb, &sp);
-            double xd[D], yd[D];
-            for (size_t j = 0; j < D; j++) xd[j] = (double)xc[j];
-            int ssm_rc = -1;
-            double *tangent = st->ssm_tangent + s * D;
-            if (m->cfg.nested_balls > 1u && m->lo_ssm_nested_curv != SIZE_MAX) {
-                uint32_t nb = m->cfg.nested_balls;
-                double curv[WUBU_BALL_SSM_MAX_NESTED];
-                double gate[WUBU_BALL_SSM_MAX_NESTED];
-                if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
-                if (wubu_ball_ssm_golden_chain(scfg.curvature, nb, curv, NULL) == 0) {
-                    for (uint32_t k = 0; k < nb; k++) {
-                        curv[k] *= exp((double)lp[m->lo_ssm_nested_curv + k]);
-                        gate[k] = (double)lp[m->lo_ssm_nested_gate + k];
-                    }
-                    WuBuBallSsmNested nested = { nb, curv, gate };
-                    ssm_rc = wubu_ball_ssm_nested_step(&scfg, &sp, &nested,
-                                                       tangent, xd, yd);
-                }
-            } else {
-                WuBuBallSsmState lstate;
-                memset(&lstate, 0, sizeof(lstate));
-                lstate.dim = scfg.dim;
-                lstate.tangent = tangent;
-                ssm_rc = wubu_ball_ssm_step(&scfg, &sp, &lstate, xd, yd);
+        if (layer_ssm && st->ssm_tangent && m->lo_ssm_contraction_w != SIZE_MAX) {
+            float ssm_out[D];
+            if (wubu_ssm_layer_step(m, lp, c, xc, st->ssm_tangent + s * D,
+                                    ssm_out) == 0) {
+                for (size_t j = 0; j < D; j++) x[j] += ssm_out[j];
             }
-            if (ssm_rc == 0) {
-                for (size_t j = 0; j < D; j++) x[j] += (float)yd[j];
+        }
+
+        if (m->cfg.curv_moe_experts > 0u) {
+            if (attn_delta && isfinite(attn_scale)) {
+                for (size_t j = 0; j < D; j++)
+                    x[j] = (float)((double)x[j] + attn_scale * (double)attn_delta[j]);
             }
         }
         if (m->cfg.curv_moe_experts > 0u) {
             float moe_rr = 0.0f;
             if (m->cfg.hyp_rmsnorm != 0u)
-                hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, c,
+                hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1u, D, c,
                                 wubu_ball_norm_limit(&m->cfg));
             else
                 rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, m->cfg.fastpath);
@@ -14712,6 +14904,11 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             memset(st->loxo_count, 0, S_rst * sizeof(uint32_t));
             memset(st->loxo_ring, 0, S_rst * (size_t)st->loxo_cap * D * sizeof(float));
         }
+        if (st->ssm_tangent)
+            memset(st->ssm_tangent, 0, S_rst * D * sizeof(double));
+        st->hop_len = 0u;
+        if (st->hop_ring)
+            memset(st->hop_ring, 0, (size_t)st->hop_cap * D * sizeof(float));
         st->prev_tok = 0u;
         st->ngram_hist_len = 0u;
         memset(st->ngram_hist, 0, sizeof(st->ngram_hist));
@@ -14832,10 +15029,15 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         }
         if (flush) {
             const float *emb_loop = emb_tok;
+            float pvec_hop[D];
+            const float *pvec_in = pvec;
             patch_inner_encode(m, st->patch_bytes, (size_t)st->patch_len,
                                st->prev_tok, st->patch_enc_work, pvec);
+            if (st->hop_ring && m->cfg.ball_hops > 0u &&
+                wubu_stream_multihop_step(m, st, pvec, pvec_hop) == 0)
+                pvec_in = pvec_hop;
             outer_layer_stack_forward(m, st, phys_layer, do_inject, S,
-                                      prelude_slot, mid_step, pvec, emb_loop);
+                                      prelude_slot, mid_step, pvec_in, emb_loop);
             st->prev_tok = st->patch_bytes[st->patch_len - 1u];
             st->pos++;
             memcpy(st->patch_ctx, st->scratch, D * sizeof(float));
@@ -14898,30 +15100,13 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             st->ngram_hist_len = (uint32_t)keep;
         }
     }
-    float hop_eff[D];
-    const float *x_init = emb_eff;
-    if (m->cfg.ball_hops > 0u && m->cfg.ball_hop_window > 0u && st->hop_ring) {
-        size_t cap = (size_t)m->cfg.ball_hops * (size_t)m->cfg.ball_hop_window + 1u;
-        size_t have = (size_t)st->hop_len;
-        if (have >= cap) {
-            memmove(st->hop_ring, st->hop_ring + D, (cap - 1u) * D * sizeof(float));
-            have = cap - 1u;
-        }
-        memcpy(st->hop_ring + have * D, emb_eff, D * sizeof(float));
-        have++;
-        st->hop_len = (uint32_t)have;
-        WuBuMultihopCfg hc;
-        memset(&hc, 0, sizeof(hc));
-        hc.hops = m->cfg.ball_hops;
-        hc.edge_window = m->cfg.ball_hop_window;
-        hc.tau = (m->cfg.ball_hop_tau > 0.0f) ? (double)m->cfg.ball_hop_tau : 1.0;
-        hc.geo_scale = (m->cfg.ball_hop_geo >= 0.0f) ? (double)m->cfg.ball_hop_geo : 0.0;
-        hc.ball_limit = wubu_ball_norm_limit(&m->cfg);
-        if (wubu_multihop_step(&hc, st->hop_ring, have, D, hop_eff) == 0)
-            x_init = hop_eff;
-    }
+    float emb_hop[D];
+    const float *emb_init = emb_eff;
+    if (st->hop_ring && m->cfg.ball_hops > 0u &&
+        wubu_stream_multihop_step(m, st, emb_eff, emb_hop) == 0)
+        emb_init = emb_hop;
     outer_layer_stack_forward(m, st, phys_layer, do_inject, S,
-                              prelude_slot, mid_step, x_init, emb_tok);
+                              prelude_slot, mid_step, emb_init, emb_tok);
     st->prev_tok = tok;
 
     float *x     = st->scratch;
