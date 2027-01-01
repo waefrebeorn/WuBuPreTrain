@@ -126,7 +126,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - The laptop is the primary trainer. Shared checkpoints live in WaefreBeorn/WuBu-v0.01 under peers/<node>/.
 
 ## Live training
-- training on d88adb1; val BPC 7.0269; fineweb 7.0459
+- paused; val BPC 7.0269; fineweb 7.0459
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
@@ -134,24 +134,22 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix failing gate G (editing include/wubu_model.h, src/wubu_model.c, src/wubu_physics_scale_grow.c, src/wubu_physics_scale_layout.c, src/wubu_space.c)
 - On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
 - Fix failing gate AJ (editing src/wubu_model.c, src/wubu_wizard_distill.c)
-- Fix failing gate P
-- Fix review findings: Wire the owner entailment-cone consistency loss for hierarchical context pairs (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_entail_cone.c)
+- Fix failing gate P (editing README.md, docs/LOXOREL_PILOT.md, docs/MULTIHOP_ATTENTION.md, docs/QWEN_AND_FRONTIER_STANDARDS.md)
+- Fix review findings: Wire the owner entailment-cone consistency loss for hierarchical context pairs
 - Fix review findings: Follow up Hermes: stack-winners (editing README.md, docs/ALL_DESIGNS_ON.md, include/wubu_space.h, src/wubu_model.c, src/wubu_space.c)
-- Fix review findings: Make every enabled WuBu design actually run together (editing README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, include/wubu_hebb_mem.h, scripts/wubu_regression_eval.sh)
-- Fix review findings: Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations (editing docs/BALL_INFONCE.md, include/wubu_model.h, include/wubu_space.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
-- Fix failing gate R (editing include/wubu_ball_ssm.h, include/wubu_model.h, include/wubu_multihop.h, scripts/wubu_cli_integration_test.sh, src/wubu_ball_ssm.c)
+- Fix review findings: Wire a Poincare InfoNCE/SupCon auxiliary loss over context representations
+- Fix failing gate R
 - Fix failing gate Z
 - Fix failing gate AH (editing include/wubu_fastpath.h, src/wubu_fastpath.c, src/wubu_model.c, tests/test_fastpath.c)
-- Fold swarm-l249-math-ball-contrastive-infonce-loss into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md, docs/NOW.md)
+- Fold swarm-l249-math-ball-contrastive-infonce-loss into main
 - Follow up Hermes: laptop-train
-- Fix failing gate X (editing src/wubu_model.c, src/wubu_wizard_shard.c)
-- Fix review findings: Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer
-- Fix review findings: Deep math pass (math): read every file, turn gaps into measured experiments (editing README.md, docs/math/MATH_INVENTORY.md, research/math_cards_math.json, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Fix failing gate X (editing src/wubu_model.c, src/wubu_wizard_shard.c, src/wubu_wizard_train.c)
+- Fix review findings: Add live attention entropy / Frobenius collapse telemetry and a configurable entropy-floor regularizer (editing docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, include/wubu_ball_attn.h, src/wubu_ball_attn.c, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu)
 - Fix review findings: Absorb Cory Davis's Beast Box (Apache-2.0) ideas into WuBu and measure them
-- Fix review findings: Intrinsic Poincare RMSNorm and positional rotation (editing Makefile, include/wubu_model.h, scripts/wubu_hyp_geom_ab.py, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu)
+- Fix review findings: Intrinsic Poincare RMSNorm and positional rotation (editing Makefile, README.md, docs/MATH_HYP_GEOM.md, include/wubu_model.h, scripts/wubu_hyp_geom_ab.py)
+- Fold swarm-l273-all-designs-on-fix into main
 
 ## Recent results
-- swarm_l249_math_ball_contrastive_infonce_loss: GOAL G1 | OUTCOME neutral | METRIC ball_infonce_deterministic_checks 0 -> 6 (worker-reported)
 - swarm_l269_math_ball_euclidparam_projection_fix: GOAL G1 | OUTCOME neutral | METRIC test_euclidparam_model_failures 9 -> 0 (worker-reported)
 - swarm_l275_gap_round_2: GOAL G7 | OUTCOME neutral | METRIC g7_top5_uncovered_gaps_with_round2_recipe 0 -> 5 (worker-reported)
 - swarm_l271_math_ball_flow_matching_aux_fix: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 16 -> 28 (worker-reported)
@@ -161,19 +159,4 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l283_audit_V_1798738807: GOAL G5 | OUTCOME win | METRIC Gate V needle eval-logprobs timeout budget 432s -> 1512s (worker-reported)
 - swarm_l284_trunk_gpu_link_gate: GOAL G5 | OUTCOME win | METRIC gpu_link_check_checked_symbols 0 -> 2 (unresolved 0, merge refused on unresolved) (worker-reported)
 - swarm_l288_hermes_8273163278: GOAL G4 | OUTCOME infra | METRIC unresolved_host_symbols_in_libwubu_gpu 1 -> 0 (worker-reported)
-- swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
-- swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
-- swarm_l243_math_conformal_lr_boundary_clip: GOAL G1 | OUTCOME neutral | METRIC paired_heldout_bpc_delta unmeasured -> unmeasured (gate <= -0.010, CI upper < 0, latency <= +2%) (worker-reported)
-- swarm_l248_math_ball_euclidparam_projection: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_val_bpc unmeasured -> queued_needs-gpu (worker-reported)
-- swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
-- swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
-- swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
-- swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
-- swarm_l255_hermes_8258803420: GOAL G4 | OUTCOME win | METRIC hybrid_ssm_model_fd_max_abs 1.876548e-01 -> 9.055726e-07 (worker-reported)
-- swarm_l270_math_multihop_ball_message_passing_fix: GOAL G1 | OUTCOME win | METRIC hop_backward_regression_failures 3 -> 0 (worker-reported)
-
-## needs-gpu
-
-Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
-
-- 2027-01-01: GPU link fix. `wubu_hierarchy_span_pairs` moved to `src/wubu_hierarchy_spans.c` and linked into `libwubu_gpu.a` by `scripts/build_wubu_gpu.sh` (unblocks the laptop CUDA build after entail-cone 60c08d6). Gate DB now checks every `wubu_*` call in `src/wubu_gpu_kernels.cu` resolves against the device TU, inline headers, or the linked host objects.
+- swarm_l293_math_deep_math_fix: GOAL G1 | OUTCOME neutral | METRIC live_ref_content_match 0/90 -> 90/90 (worker-reported)
