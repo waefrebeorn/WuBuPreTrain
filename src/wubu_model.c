@@ -13551,8 +13551,10 @@ int wubu_state_init(WuBuState *st, const WuBuConfig *cfg)
         st->loop_out = (float *)calloc((size_t)Kc * D, sizeof(float));
     }
     if (cfg->loxorel != 0u) {
-        size_t cap = (cfg->ctx_len > 0u) ? (size_t)cfg->ctx_len : 1u;
-        if (cap > 4096u) cap = 4096u;
+        /* The sequence reference applies causal transport over the whole
+         * sequence, so the streaming ring must not truncate at ctx_len;
+         * keep the existing 4096-token upper bound for parity. */
+        size_t cap = 4096u;
         st->loxo_cap = (uint32_t)cap;
         st->loxo_ring = (float *)calloc(S * cap * D, sizeof(float));
         st->loxo_count = (uint32_t *)calloc(S, sizeof(uint32_t));
@@ -14285,23 +14287,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 for (size_t j = 0; j < DH; j++) w_vec[j] = one_m_r * ((double)u[base + j] * inv_us);
 #endif
 #if WUBU_MODEL_USE_KERNELS
-                if (euc_head) {
-                    /* The batched path keeps sqrt_c_h = sqrt(layer curvature)
-                     * on the Euclidean product head and only sets c_h -> 0 for
-                     * the Mobius add, so mirror that exp-map scale exactly. */
-                    double w_n2 = 0.0;
-                    for (size_t j = 0; j < DH; j++)
-                        w_n2 += (double)w_vec[j] * (double)w_vec[j];
-                    double factor = 1.0;
-                    if (w_n2 >= 1e-24) {
-                        double sn = sqrt_c * sqrt(w_n2);
-                        factor = tanh(sn) / sn;
-                    }
-                    for (size_t j = 0; j < DH; j++)
-                        q_vec[j] = (float)((double)w_vec[j] * factor);
-                } else {
-                    wubu_kexp_map_zero_f32((float)c_h, w_vec, q_vec, DH);
-                }
+                wubu_kexp_map_zero_f32((float)c_h, w_vec, q_vec, DH);
                 if (gyro_clip_on) {
                     double q_d[DH], p_d[DH], u_clip[DH], h_d[DH];
                     for (size_t j = 0; j < DH; j++) {
