@@ -249,6 +249,36 @@ static void test_live_model_ball_vae_wiring(void)
     CHECK(fabs(loss_sig - loss_on) > 1e-9, "live trainer consumes ball_vae_sigma");
 }
 
+static void test_eval_mean_deterministic(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    uint8_t toks[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &cfg, 555ULL) != 0) {
+        CHECK(0, "eval deterministic tiny model init");
+        return;
+    }
+    double mb1 = 0.0, mb2 = 0.0;
+    double l1 = wubu_seq_forward_backward(&m, toks, 8, NULL, &mb1);
+    double l2 = wubu_seq_forward_backward(&m, toks, 8, NULL, &mb2);
+    CHECK(isfinite(l1) && l1 == l2, "eval bottleneck mean is deterministic");
+    CHECK(mb1 < 1.0 && mb1 == mb2, "eval bottleneck mean stays on ball");
+    wubu_free(&m);
+
+    WuBuConfig off = cfg;
+    off.ball_vae_weight = 0.0f;
+    WuBuModel m2;
+    memset(&m2, 0, sizeof(m2));
+    if (wubu_init(&m2, &off, 555ULL) != 0) {
+        CHECK(0, "eval control tiny model init");
+        return;
+    }
+    double l3 = wubu_seq_forward_backward(&m2, toks, 8, NULL, NULL);
+    CHECK(fabs(l3 - l1) > 1e-9, "eval uses the bottleneck mean (weight 0 control differs)");
+    wubu_free(&m2);
+}
+
 int main(void)
 {
     test_samples_on_ball();
@@ -258,6 +288,7 @@ int main(void)
     test_kl_invariants();
     test_bottleneck_gradient_finite_difference();
     test_live_model_ball_vae_wiring();
+    test_eval_mean_deterministic();
     printf("test_ball_vae: %d checks, %d failed\n", tests_run, tests_failed);
     return tests_failed ? 1 : 0;
 }

@@ -4687,6 +4687,22 @@ static void final_rmsnorm_fwd(const WuBuModel *m, const float *x, const float *w
                         wubu_ball_norm_limit(&m->cfg));
     else
         rmsnorm_fwd(x, w, y, NULL, T, D, m->cfg.fastpath);
+    if (m->cfg.ball_vae_weight > 0.0f && T > 0u && D > 0u) {
+        const double c = wubu_layer_curvature(m, 0u);
+        const double scale = 1.0 / sqrt((double)D);
+        double *xr = (double *)malloc(D * sizeof(double));
+        double *mu = (double *)malloc(D * sizeof(double));
+        if (xr && mu) {
+            for (size_t t = 0; t < T; t++) {
+                float *yt = y + t * D;
+                for (size_t j = 0; j < D; j++) xr[j] = (double)yt[j] * scale;
+                wubu_lorentz_project_to_ball(c, xr, mu, D);
+                for (size_t j = 0; j < D; j++) yt[j] = (float)mu[j];
+            }
+        }
+        free(xr);
+        free(mu);
+    }
 }
 
 static inline void accum_f32_to_f64(double *dst, const float *src, size_t n)
@@ -8096,6 +8112,23 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     double ball_vae_loss = 0.0;
     float *ball_vae_in = NULL;
     double *ball_vae_mu = NULL, *ball_vae_vnoise = NULL;
+    if (m->cfg.ball_vae_weight > 0.0f && !grad_accum && T > 0u && D > 0u) {
+        /* Deterministic bottleneck mean at eval/decode: mu = proj_ball(h/sqrt(D)). */
+        const double vc = wubu_layer_curvature(m, 0u);
+        const double vs = 1.0 / sqrt((double)D);
+        double *xr = (double *)malloc(D * sizeof(double));
+        double *mu = (double *)malloc(D * sizeof(double));
+        if (xr && mu) {
+            for (size_t t = 0; t < T; t++) {
+                float *xt = xf + t * D;
+                for (size_t j = 0; j < D; j++) xr[j] = (double)xt[j] * vs;
+                wubu_lorentz_project_to_ball(vc, xr, mu, D);
+                for (size_t j = 0; j < D; j++) xt[j] = (float)mu[j];
+            }
+        }
+        free(xr);
+        free(mu);
+    }
     if (m->cfg.ball_vae_weight > 0.0f && grad_accum && T > 0u && D > 0u) {
         ball_vae_in = (float *)malloc(T * D * sizeof(float));
         ball_vae_mu = (double *)malloc(T * D * sizeof(double));

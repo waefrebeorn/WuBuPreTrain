@@ -2,9 +2,10 @@
 
 Status: WIRED, default ON (`ball_vae_weight = 0.01`, `ball_vae_sigma = 0.05`).
 The bottleneck runs on the final normalized hidden state of the live CPU trainer
-(`seq_forward_backward_impl`) and the CUDA trainer. Inference and the live
-decode path are unchanged; the bottleneck is stochastic training-time
-reparameterization only.
+(`seq_forward_backward_impl`) and the CUDA trainer. Training uses the
+reparameterized state `exp_0(log_0(mu) + sigma*eps)`; eval and generation use
+the deterministic bottleneck mean `mu = proj_ball(h/sqrt(D))` (`final_rmsnorm_fwd`
+and the `grad_accum == NULL` branch) so train and test paths match.
 
 ## Contract
 
