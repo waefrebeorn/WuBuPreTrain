@@ -289,7 +289,7 @@ TEST_SUITES := aether_sync curv_moe block_probe anti_larp arm3_self_teacher arm4
               wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir \
               wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity wubu_optimizer_handoff aether_sync_broadcast \
               flex_infer_mtp_exact wubu_os_fetched_scan rl_curriculum_pairs ball_attn ball_multihop hive_mesh_tree_verify nemo_guard_bn2_ceiling nemo_speech_codec omni_systems_tmrope physics_scale_state wizard_shard wubu_os_scheduler wubu_tiling \
-              wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn wubu_os_rename_pin wubu_space register wubu_distill_threadsafe speech_duplex wubu_shell_curvature
+              wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn wubu_os_rename_pin wubu_space register wubu_distill_threadsafe speech_duplex wubu_shell_curvature ball_infonce
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))

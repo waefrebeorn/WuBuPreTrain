@@ -116,6 +116,20 @@ void   wubu_conformal_factor_bwd(double c, const double *x, double dlam,
                                  double *dx_out, double *dc_out, size_t d);
 double wubu_poincare_dist_bwd(double c, const double *x, const double *y, double dL_dd,
                               double *grad_x, double *grad_y, double *dc_out, size_t d);
+
+/* Hyperbolic InfoNCE over an ordered [n x dim] Poincare-ball sequence.
+ * Anchor i is paired with positive i+1 inside the same document; negatives
+ * are the other same-document points. `doc_id` may be NULL (single document).
+ * Returns the mean InfoNCE loss and, when `grad_out` is non-NULL, accumulates
+ * dL/dball (ball coordinates, NOT tangent coordinates) into grad_out. */
+double wubu_ball_infonce_loss_grad(double c, const double *ball, size_t n,
+                                   uint32_t dim, const uint32_t *doc_id,
+                                   double tau, double *grad_out);
+
+/* Recall@1 of anchor i -> its positive i+1 under geodesic nearest neighbour
+ * among the other same-document points. Returns [0,1] (0 when no pair). */
+double wubu_ball_infonce_recall_at1(double c, const double *ball, size_t n,
+                                    uint32_t dim, const uint32_t *doc_id);
 void   wubu_thomas_gyration_bwd(double c, const double *u, const double *v, const double *w,
                                 const double *dy, double *du_out, double *dv_out,
                                 double *dw_out, double *dc_out, size_t d);
