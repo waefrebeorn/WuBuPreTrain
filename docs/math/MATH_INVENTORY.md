@@ -8,17 +8,17 @@ Read all **148** files in `WuBuMath/src/math` and all **4** files in `WuBuMath/s
 
 **Direct-call result:** a whole-tree symbol search for all 506 exported WuBuMath names in `WuBuPreTrain/src`, `include` and `Makefile` returns **0 direct callers**. WuBuPreTrain does not compile or link `WuBuMath/src/math`. Therefore every `WIRED` or `PARTIAL` row below denotes a **live reimplementation of the same mathematical construct**, not a foreign-function call. `PRESENT-UNWIRED` means the source exists in WuBuMath but no equivalent has been wired into the live model path.
 
-Status legend: **WIRED** = equivalent math is on the normal trainer/inference path; **PARTIAL** = a live subset exists or it is only reachable behind an off-by-default flag/side module; **PRESENT-UNWIRED** = source exists, no live caller; **MISSING** = no implementation in WuBuMath/src/math (listed separately at the end for equation-level gaps).
+Live-path references are `path:symbol` anchors (the cited line must hold a call or definition of that symbol), and `tests/test_math_inventory_refs.py` asserts anchor resolution plus the verified symbol per construct. Status legend: **WIRED** = equivalent math is on the normal trainer/inference path; **PARTIAL** = a live subset exists or it is only reachable behind an off-by-default flag/side module; **PRESENT-UNWIRED** = source exists, no live caller; **MISSING** = no implementation in WuBuMath/src/math (listed separately at the end for equation-level gaps).
 
 ## Headline counts
 
 - Files read: 152 (148 math + 4 physics). Exported functions: 510 (506 unique names).
-- WIRED: 21 | PARTIAL: 73 | PRESENT-UNWIRED: 416 | MISSING: 0 in this file list (see missing-equation table below).
+- WIRED: 23 | PARTIAL: 67 | PRESENT-UNWIRED: 420 | MISSING: 0 in this file list (see missing-equation table below).
 - Live wiring is concentrated in the hyperbolic core, curvature scheduler, conformal clipping, Riemannian Adam rows, ball attention, spherical stacking and the curvature router. The 225 codec/signal/modality functions have no G1 trainer caller.
 
 | Section | Functions | WIRED | PARTIAL | PRESENT-UNWIRED |
 |---|---:|---:|---:|---:|
-| Hyperbolic geometry, manifolds, and rotations | 141 | 19 | 32 | 90 |
+| Hyperbolic geometry, manifolds, and rotations | 141 | 21 | 26 | 94 |
 | Optimizers and stability | 13 | 2 | 11 | 0 |
 | Attention, layers, and positional math | 53 | 0 | 16 | 37 |
 | Graph, clustering, tree, and retrieval geometry | 45 | 0 | 6 | 39 |
@@ -33,44 +33,44 @@ Core metric, Möbius, exponential/logarithm, Lorentz, nested, rotational and tra
 
 | Source (file:line) | Exported function | What it computes | WuBuPreTrain live path | Status | Expected effect |
 |---|---|---|---|---|---|
-| `src/math/wubu_cancelfree.c:3` | `wubu_cf_poincare_dist` | Cancellation-free Poincaré distance d_c(u,v) via the stable 1+2c//u-v//²/((1-c//u//²)(1-c//v//²)) form. | `src/wubu_space.c:629` | **PARTIAL** | BPC |
-| `src/math/wubu_cancelfree.c:14` | `wubu_cf_lorentz_dist` | Cancellation-free Lorentz distance acosh(-<u,v>_L). | `src/wubu_sphere_layers.c:684` | **PARTIAL** | BPC |
-| `src/math/wubu_curvature.c:3` | `wubu_curvature_step` | Bounded scalar-curvature gradient step K <- clip(K - lr*grad, Kmin, Kmax). | `src/wubu_model.c:1910` | **WIRED** | BPC |
-| `src/math/wubu_curvature_schedule.c:3` | `wubu_curvature_schedule` | Warmup + exponential curvature schedule K(t)=K_init*exp(-0.1t) clamped to [K_min,K_max]. | `src/wubu_model.c` (`shell_schedule_warmup`/`shell_schedule_decay` target in `wubu_shell_curvature_objective`, CPU+CUDA) | **WIRED** | BPC |
+| `src/math/wubu_cancelfree.c:3` | `wubu_cf_poincare_dist` | Cancellation-free Poincaré distance d_c(u,v) via the stable 1+2c//u-v//²/((1-c//u//²)(1-c//v//²)) form. | `src/wubu_space.c:wubu_poincare_dist` | **PARTIAL** | BPC |
+| `src/math/wubu_cancelfree.c:14` | `wubu_cf_lorentz_dist` | Cancellation-free Lorentz distance acosh(-<u,v>_L). | `src/wubu_sphere_layers.c:wubu_sphere_hyperboloid_distance` | **PARTIAL** | BPC |
+| `src/math/wubu_curvature.c:3` | `wubu_curvature_step` | Bounded scalar-curvature gradient step K <- clip(K - lr*grad, Kmin, Kmax). | none | **PRESENT-UNWIRED** | BPC |
+| `src/math/wubu_curvature_schedule.c:3` | `wubu_curvature_schedule` | Warmup + exponential curvature schedule K(t)=K_init*exp(-0.1t) clamped to [K_min,K_max]. | `src/wubu_model.c:wubu_shell_curvature_objective` | **WIRED** | BPC |
 | `src/math/wubu_dualquat.c:20` | `wubu_dq_create` | Build a unit dual quaternion from axis-angle rotation and 3-vector translation. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_dualquat.c:42` | `wubu_dq_get_translation` | Extract translation t=2*q_d*conj(q_r) from a dual quaternion. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_dualquat.c:56` | `wubu_dq_transform` | Apply a dual-quaternion rigid transform (rotation + translation) to a 3D point. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_dualquat.c:80` | `wubu_dq_slerp` | Normalize and linearly interpolate two dual quaternions (ScLERP approximation). | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_einstein_midpoint.c:5` | `wubu_einstein_midpoint` | Weighted Einstein midpoint of hyperboloid points with time-coordinate weights gamma_i=x_i0. | `src/wubu_space.c:698; src/wubu_model.c:6248` | **WIRED** | BPC |
+| `src/math/wubu_einstein_midpoint.c:5` | `wubu_einstein_midpoint` | Weighted Einstein midpoint of hyperboloid points with time-coordinate weights gamma_i=x_i0. | `src/wubu_space.c:wubu_einstein_midpoint_poincare` | **WIRED** | BPC |
 | `src/math/wubu_entail2.c:22` | `wubu_ec_aperture` | Hyperbolic entailment-cone half-angle alpha(p) from Ganea et al. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_entail2.c:36` | `wubu_ec_entailed` | Return 1 iff child is inside parent's entailment cone. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/wubu_euclidparam.c:83` | `wubu_ep_to_ball` | Map unconstrained z in R^D to ball point `R tanh(sqrt(c) r / 2) z / r`, `R = 1/sqrt(c)`. | `src/wubu_model.c` (read-time `tok_emb`/`lm_w` map) | **WIRED** | BPC/capacity |
-| `src/wubu_euclidparam.c:91` | `wubu_ep_from_ball` | Inverse Euclidean parametrization (origin log map). | `tests/test_wubu_euclidparam.c` | **WIRED** | BPC/capacity |
-| `src/wubu_euclidparam.c:174` | `wubu_ep_sgd_step` | Plain Euclidean SGD step on the unconstrained parametrization z. | `tests/test_wubu_euclidparam.c` | **WIRED** | BPC/capacity |
-| `src/wubu_euclidparam.c:166` | `wubu_ep_distance` | Geodesic distance monitored through the Euclidean parametrization. | `tests/test_wubu_euclidparam.c` | **WIRED** | BPC/capacity |
-| `src/math/wubu_expmap.c:7` | `wubu_poincare_exp` | Base-point Poincaré exponential map exp_x(v). | `src/wubu_space.c:435; src/wubu_model.c:5975` | **PARTIAL** | BPC |
-| `src/math/wubu_expmap.c:15` | `wubu_poincare_log` | Base-point Poincaré logarithmic map (near x). | `src/wubu_space.c:459; src/wubu_model.c:12365` | **PARTIAL** | BPC |
-| `src/math/wubu_geodesic_path.c:29` | `wubu_gp_point` | Möbius geodesic point γ(t)=x0 ⊕ (t ⊗ (⊖x0 ⊕ x1)). | `src/wubu_model.c:8863` | **PARTIAL** | BPC |
-| `src/math/wubu_geodesic_path.c:58` | `wubu_gp_path` | Sample num_steps+1 points along the Möbius geodesic from x0 to x1. | `src/wubu_model.c:8863` | **PARTIAL** | BPC |
+| `src/wubu_euclidparam.c:83` | `wubu_ep_to_ball` | Map unconstrained z in R^D to ball point `R tanh(sqrt(c) r / 2) z / r`, `R = 1/sqrt(c)`. | `src/wubu_model.c:wubu_ep_row_fwd` | **WIRED** | BPC/capacity |
+| `src/wubu_euclidparam.c:91` | `wubu_ep_from_ball` | Inverse Euclidean parametrization (origin log map). | `tests/test_wubu_euclidparam.c:wubu_ep_from_ball` | **PARTIAL** | BPC/capacity |
+| `src/wubu_euclidparam.c:174` | `wubu_ep_sgd_step` | Plain Euclidean SGD step on the unconstrained parametrization z. | `tests/test_wubu_euclidparam.c:wubu_ep_sgd_step` | **PARTIAL** | BPC/capacity |
+| `src/wubu_euclidparam.c:166` | `wubu_ep_distance` | Geodesic distance monitored through the Euclidean parametrization. | `tests/test_wubu_euclidparam.c:wubu_ep_distance` | **PARTIAL** | BPC/capacity |
+| `src/math/wubu_expmap.c:7` | `wubu_poincare_exp` | Base-point Poincaré exponential map exp_x(v). | `src/wubu_space.c:wubu_exp_map_x` | **PARTIAL** | BPC |
+| `src/math/wubu_expmap.c:15` | `wubu_poincare_log` | Base-point Poincaré logarithmic map (near x). | `src/wubu_space.c:wubu_log_map_x` | **PARTIAL** | BPC |
+| `src/math/wubu_geodesic_path.c:29` | `wubu_gp_point` | Möbius geodesic point γ(t)=x0 ⊕ (t ⊗ (⊖x0 ⊕ x1)). | none | **PRESENT-UNWIRED** | BPC |
+| `src/math/wubu_geodesic_path.c:58` | `wubu_gp_path` | Sample num_steps+1 points along the Möbius geodesic from x0 to x1. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_gromov_delta.c:3` | `wubu_gromov_delta` | Compute Gromov four-point hyperbolicity delta from a distance matrix. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_gyro.c:8` | `wubu_gyro_add` | Möbius gyrovector addition x (+) y under curvature c. | `src/wubu_space.c:186,303; src/wubu_model.c:6179` | **WIRED** | BPC |
-| `src/math/wubu_gyro.c:15` | `wubu_gyro_norm` | Gyrovector norm //x//. | `src/wubu_space.c:186,303; src/wubu_model.c:6179` | **WIRED** | BPC |
-| `src/math/wubu_gyro.c:16` | `wubu_gyro_scalar_mul` | Gyrovector scalar multiplication tanh(t*atanh(sqrt(c)//x//)) * x/(sqrt(c)//x//). | `src/wubu_space.c:372,403` | **WIRED** | BPC |
+| `src/math/wubu_gyro.c:8` | `wubu_gyro_add` | Möbius gyrovector addition x (+) y under curvature c. | `src/wubu_space.c:wubu_mobius_add; src/wubu_model.c:fast_mobius_add` | **WIRED** | BPC |
+| `src/math/wubu_gyro.c:15` | `wubu_gyro_norm` | Gyrovector norm //x//. | `src/wubu_space.c:wubu_gyro_norm_clip` | **WIRED** | BPC |
+| `src/math/wubu_gyro.c:16` | `wubu_gyro_scalar_mul` | Gyrovector scalar multiplication tanh(t*atanh(sqrt(c)//x//)) * x/(sqrt(c)//x//). | `src/wubu_space.c:wubu_exp_map_zero; src/wubu_space.c:wubu_log_map_zero` | **WIRED** | BPC |
 | `src/math/wubu_hmix.c:33` | `wubu_hm_hyper_dist` | Hyperbolic factor geodesic distance on a product manifold. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_hmix.c:44` | `wubu_hm_product_dist` | Product-manifold distance sqrt(d_H^2 + d_S^2). | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_hmix.c:52` | `wubu_hm_project` | Project hyperbolic and spherical factors back onto their manifolds. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_holonomy.c:2` | `wubu_holonomy_apply` | Apply an orthogonal holonomy matrix R to vector v. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_horopca.c:22` | `wubu_horopca` | Hyperbolic PCA: Fréchet mean, tangent projection at mean, principal components. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_hyp_dist.c:4` | `wubu_poincare_dist` | Poincaré ball geodesic distance d_c(u,v). | `src/wubu_space.c:629; src/wubu_model.c:8720` | **WIRED** | BPC |
-| `src/math/wubu_hyp_dist.c:14` | `wubu_lorentz_dist` | Lorentz hyperboloid distance acosh(-<u,v>_L). | `src/wubu_sphere_layers.c:684` | **PARTIAL** | BPC |
-| `src/math/wubu_hyperbolic.c:41` | `wubu_poincare_clip` | Project x strictly inside the Poincaré ball of curvature c. | `src/wubu_space.c:174` | **WIRED** | BPC |
-| `src/math/wubu_hyperbolic.c:70` | `wubu_expmap` | Origin exponential map exp_0^c(v). | `src/wubu_space.c:372` | **WIRED** | BPC |
-| `src/math/wubu_hyperbolic.c:104` | `wubu_logmap` | Origin logarithmic map log_0^c(y). | `src/wubu_space.c:403` | **WIRED** | BPC |
-| `src/math/wubu_hyperbolic.c:162` | `wubu_expmap_scaled` | Scale-aware origin exponential map exp_0^c(scale*v). | `src/wubu_space.c:174,186,372,403,629` | **WIRED** | BPC |
-| `src/math/wubu_hyperbolic.c:197` | `wubu_logmap_scaled` | Scale-aware origin logarithmic map log_0^c(y)/scale. | `src/wubu_space.c:174,186,372,403,629` | **WIRED** | BPC |
-| `src/math/wubu_hyperbolic.c:249` | `wubu_mobius_add` | Möbius addition x (+) y on the Poincaré ball. | `src/wubu_space.c:186` | **WIRED** | BPC |
-| `src/math/wubu_hyperbolic.c:289` | `wubu_egrad2rgrad` | Convert Euclidean gradient to Riemannian gradient g_R=lambda_x^2*g_E. | `src/wubu_riemann_opt.c:1347` | **PARTIAL** | BPC |
-| `src/math/wubu_hyperbolic.c:316` | `wubu_hyperbolic_distance` | Hyperbolic distance via Möbius norm //(-x) (+) y//. | `src/wubu_space.c:629` | **WIRED** | BPC |
+| `src/math/wubu_hyp_dist.c:4` | `wubu_poincare_dist` | Poincaré ball geodesic distance d_c(u,v). | `src/wubu_space.c:wubu_poincare_dist; src/wubu_model.c:wubu_geo_logits_fwd` | **WIRED** | BPC |
+| `src/math/wubu_hyp_dist.c:14` | `wubu_lorentz_dist` | Lorentz hyperboloid distance acosh(-<u,v>_L). | `src/wubu_sphere_layers.c:wubu_sphere_hyperboloid_distance` | **PARTIAL** | BPC |
+| `src/math/wubu_hyperbolic.c:41` | `wubu_poincare_clip` | Project x strictly inside the Poincaré ball of curvature c. | `src/wubu_space.c:wubu_ball_project` | **WIRED** | BPC |
+| `src/math/wubu_hyperbolic.c:70` | `wubu_expmap` | Origin exponential map exp_0^c(v). | `src/wubu_space.c:wubu_exp_map_zero` | **WIRED** | BPC |
+| `src/math/wubu_hyperbolic.c:104` | `wubu_logmap` | Origin logarithmic map log_0^c(y). | `src/wubu_space.c:wubu_log_map_zero` | **WIRED** | BPC |
+| `src/math/wubu_hyperbolic.c:162` | `wubu_expmap_scaled` | Scale-aware origin exponential map exp_0^c(scale*v). | `src/wubu_space.c:wubu_exp_map_zero; src/wubu_space.c:wubu_log_map_zero` | **WIRED** | BPC |
+| `src/math/wubu_hyperbolic.c:197` | `wubu_logmap_scaled` | Scale-aware origin logarithmic map log_0^c(y)/scale. | `src/wubu_space.c:wubu_exp_map_zero; src/wubu_space.c:wubu_log_map_zero` | **WIRED** | BPC |
+| `src/math/wubu_hyperbolic.c:249` | `wubu_mobius_add` | Möbius addition x (+) y on the Poincaré ball. | `src/wubu_space.c:wubu_mobius_add` | **WIRED** | BPC |
+| `src/math/wubu_hyperbolic.c:289` | `wubu_egrad2rgrad` | Convert Euclidean gradient to Riemannian gradient g_R=lambda_x^2*g_E. | `src/wubu_riemann_opt.c:wubu_riem_riemannian_grad` | **PARTIAL** | BPC |
+| `src/math/wubu_hyperbolic.c:316` | `wubu_hyperbolic_distance` | Hyperbolic distance via Möbius norm //(-x) (+) y//. | `src/wubu_space.c:wubu_poincare_dist` | **WIRED** | BPC |
 | `src/math/wubu_klein_model.c:3` | `wubu_klein_dist` | Klein-model distance acosh((1-<u,v>)/sqrt((1-/u/^2)(1-/v/^2))). | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_lorentz.c:11` | `lorentz_inner` | Minkowski inner product -a0*b0 + sum a_i*b_i. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_lorentz.c:18` | `lorentz_norm2` | Lorentz squared norm <x,x>_L. | none | **PRESENT-UNWIRED** | BPC/capacity |
@@ -87,42 +87,42 @@ Core metric, Möbius, exponential/logarithm, Lorentz, nested, rotational and tra
 | `src/math/wubu_lorentz_clip.c:50` | `wubu_lc_project` | Fix time coordinate of a hyperboloid point to satisfy L(x,x)=-1/c. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_lorentz_explog.c:4` | `wubu_lorentz_exp` | Lorentz exponential map exp_x(v) on the hyperboloid. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_lorentz_explog.c:16` | `wubu_lorentz_log` | Lorentz logarithmic map log_x(y) on the hyperboloid. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_lorentz_poincare.c:9` | `lorentz_to_poincare` | Exact hyperboloid-to-Poincaré projection y=x_i/(x_0+1). | `src/wubu_sphere_layers.c:629,644` | **PARTIAL** | BPC |
-| `src/math/wubu_lorentz_poincare.c:20` | `poincare_to_lorentz` | Exact Poincaré-to-hyperboloid lift x_0=(1+/y/²)/(1-/y/²), x_i=2y_i/(1-/y/²). | `src/wubu_sphere_layers.c:629,644` | **PARTIAL** | BPC |
+| `src/math/wubu_lorentz_poincare.c:9` | `lorentz_to_poincare` | Exact hyperboloid-to-Poincaré projection y=x_i/(x_0+1). | `src/wubu_sphere_layers.c:wubu_sphere_hyperboloid_to_poincare` | **PARTIAL** | BPC |
+| `src/math/wubu_lorentz_poincare.c:20` | `poincare_to_lorentz` | Exact Poincaré-to-hyperboloid lift x_0=(1+/y/²)/(1-/y/²), x_i=2y_i/(1-/y/²). | `src/wubu_sphere_layers.c:wubu_sphere_poincare_to_hyperboloid` | **PARTIAL** | BPC |
 | `src/math/wubu_manifold.c:32` | `manifold_geodesic` | RK4 integration of the geodesic equation using Christoffel symbols. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_manifold.c:89` | `manifold_exp` | Exponential map approximated by 200-step RK4 geodesic integration. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_manifold.c:94` | `manifold_geodesic_length` | Numerical length of a geodesic trajectory. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_manifold.c:148` | `sphere_christoffel` | Christoffel symbols of S^2 in spherical coordinates. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_manifold.c:161` | `make_sphere` | Construct a sphere manifold descriptor for the RK4 integrator. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_manifold_ad.c:27` | `manifold_fd_grad` | Central finite-difference gradient of a scalar function. | none | **PRESENT-UNWIRED** | analysis |
-| `src/math/wubu_manifold_ad.c:33` | `manifold_riemannian_grad` | Conformal Riemannian gradient g/lambda^2. | `src/wubu_riemann_opt.c:1347` | **PARTIAL** | BPC |
+| `src/math/wubu_manifold_ad.c:33` | `manifold_riemannian_grad` | Conformal Riemannian gradient g/lambda^2. | `src/wubu_riemann_opt.c:wubu_riem_riemannian_grad` | **PARTIAL** | BPC |
 | `src/math/wubu_manifold_ad.c:49` | `manifold_ad_check_grad` | Compare analytical conformal gradient with finite differences. | none | **PRESENT-UNWIRED** | analysis |
-| `src/math/wubu_mobius_add.c:4` | `wubu_mobius_add` | Möbius addition x (+) y on the Poincaré ball. | `src/wubu_space.c:186` | **WIRED** | BPC |
-| `src/math/wubu_mobius_scalar.c:4` | `wubu_mobius_scalar` | Möbius scalar multiplication r (x) x. | `src/wubu_space.c:514 (curvature rescale)` | **WIRED** | BPC |
+| `src/math/wubu_mobius_add.c:4` | `wubu_mobius_add` | Möbius addition x (+) y on the Poincaré ball. | `src/wubu_space.c:wubu_mobius_add` | **WIRED** | BPC |
+| `src/math/wubu_mobius_scalar.c:4` | `wubu_mobius_scalar` | Möbius scalar multiplication r (x) x. | `src/wubu_space.c:wubu_exp_map_zero; src/wubu_space.c:wubu_log_map_zero` | **WIRED** | BPC |
 | `src/math/wubu_mrp.c:4` | `wubu_quat_to_mrp` | Convert unit quaternion to modified Rodrigues parameters. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_mrp.c:11` | `wubu_mrp_to_quat` | Convert modified Rodrigues parameters to unit quaternion. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_nested_ball.c:5` | `wubu_nested_scale` | Rescale a point by golden-ratio shell factor phi^level via Möbius scalar multiplication. | `src/wubu_model.c` (`wubu_shell_curvature_init` golden-ratio per-shell curvature ladder) | **WIRED** | capacity |
-| `src/math/wubu_parallel_transport.c:17` | `wubu_lambda_factor` | Conformal factor lambda_x=2/(1-c//x//²). | `src/wubu_space.c:488,2538; src/wubu_model.c:2025` | **PARTIAL** | BPC/capacity |
-| `src/math/wubu_parallel_transport.c:38` | `wubu_parallel_transport_to_p` | Parallel transport a tangent vector from origin to point p. | `src/wubu_space.c:488,2538; src/wubu_model.c:2025` | **PARTIAL** | BPC/capacity |
-| `src/math/wubu_parallel_transport.c:59` | `wubu_parallel_transport_to_origin` | Parallel transport a tangent vector from point p to origin. | `src/wubu_space.c:488` | **WIRED** | BPC |
-| `src/math/wubu_parallel_transport.c:77` | `wubu_parallel_transport` | Parallel transport of v from p to q (via origin formula). | `src/wubu_space.c:488` | **WIRED** | BPC |
-| `src/math/wubu_poincare_explog.c:9` | `wubu_poincare_exp` | Base-point Poincaré exponential map exp_x(v). | `src/wubu_space.c:435; src/wubu_model.c:5975` | **PARTIAL** | BPC |
-| `src/math/wubu_poincare_explog.c:30` | `wubu_poincare_log` | Base-point Poincaré logarithmic map (near x). | `src/wubu_space.c:459; src/wubu_model.c:12365` | **PARTIAL** | BPC |
-| `src/math/wubu_poincare_geom.c:43` | `poincare_exp` | General Poincaré exponential map exp_p^c(v). | `src/wubu_space.c:435,459,629` | **PARTIAL** | BPC |
-| `src/math/wubu_poincare_geom.c:63` | `poincare_log` | General Poincaré logarithmic map log_p^c(x). | `src/wubu_space.c:435,459,629` | **PARTIAL** | BPC |
-| `src/math/wubu_poincare_geom.c:77` | `poincare_distance` | Poincaré distance with numerical guards. | `src/wubu_space.c:435,459,629` | **PARTIAL** | BPC |
-| `src/math/wubu_poincare_geom.c:86` | `manifold_lambda` | Conformal metric factor for hyperbolic/spherical/Euclidean kind. | `src/wubu_space.c:435,459,629` | **PARTIAL** | BPC |
+| `src/math/wubu_nested_ball.c:5` | `wubu_nested_scale` | Rescale a point by golden-ratio shell factor phi^level via Möbius scalar multiplication. | `src/wubu_model.c:wubu_shell_curvature_init` | **WIRED** | capacity |
+| `src/math/wubu_parallel_transport.c:17` | `wubu_lambda_factor` | Conformal factor lambda_x=2/(1-c//x//²). | `src/wubu_space.c:wubu_parallel_transport` | **PARTIAL** | BPC/capacity |
+| `src/math/wubu_parallel_transport.c:38` | `wubu_parallel_transport_to_p` | Parallel transport a tangent vector from origin to point p. | `src/wubu_space.c:wubu_parallel_transport` | **PARTIAL** | BPC/capacity |
+| `src/math/wubu_parallel_transport.c:59` | `wubu_parallel_transport_to_origin` | Parallel transport a tangent vector from point p to origin. | `src/wubu_space.c:wubu_parallel_transport` | **WIRED** | BPC |
+| `src/math/wubu_parallel_transport.c:77` | `wubu_parallel_transport` | Parallel transport of v from p to q (via origin formula). | `src/wubu_space.c:wubu_parallel_transport` | **WIRED** | BPC |
+| `src/math/wubu_poincare_explog.c:9` | `wubu_poincare_exp` | Base-point Poincaré exponential map exp_x(v). | `src/wubu_space.c:wubu_exp_map_x` | **PARTIAL** | BPC |
+| `src/math/wubu_poincare_explog.c:30` | `wubu_poincare_log` | Base-point Poincaré logarithmic map (near x). | `src/wubu_space.c:wubu_log_map_x` | **PARTIAL** | BPC |
+| `src/math/wubu_poincare_geom.c:43` | `poincare_exp` | General Poincaré exponential map exp_p^c(v). | `src/wubu_space.c:wubu_exp_map_x` | **PARTIAL** | BPC |
+| `src/math/wubu_poincare_geom.c:63` | `poincare_log` | General Poincaré logarithmic map log_p^c(x). | `src/wubu_space.c:wubu_log_map_x` | **PARTIAL** | BPC |
+| `src/math/wubu_poincare_geom.c:77` | `poincare_distance` | Poincaré distance with numerical guards. | `src/wubu_space.c:wubu_poincare_dist` | **PARTIAL** | BPC |
+| `src/math/wubu_poincare_geom.c:86` | `manifold_lambda` | Conformal metric factor for hyperbolic/spherical/Euclidean kind. | `src/wubu_riemann_opt.c:wubu_riem_conformal` | **PARTIAL** | BPC |
 | `src/math/wubu_poincare_geom.c:93` | `manifold_sectional_curvature` | Sectional curvature (-c, +c or 0) for the manifold kind. | none | **PRESENT-UNWIRED** | analysis |
 | `src/math/wubu_poincare_geom.c:99` | `manifold_scalar_curvature` | Scalar curvature K*N*(N-1). | none | **PRESENT-UNWIRED** | analysis |
 | `src/math/wubu_poincare_geom.c:104` | `manifold_ricci` | Ricci tensor K*(N-1)*metric. | none | **PRESENT-UNWIRED** | analysis |
 | `src/math/wubu_poincare_geom.c:111` | `manifold_christoffel` | Christoffel symbol from conformal factor derivatives. | none | **PRESENT-UNWIRED** | analysis |
-| `src/math/wubu_prodman.c:24` | `wubu_pm_hyper_dist` | Hyperbolic factor distance of a product-manifold point pair. | `src/wubu_model.c:6099` | **PARTIAL** | BPC |
-| `src/math/wubu_prodman.c:36` | `wubu_pm_product_dist` | Product distance sqrt(d_hyp^2 + d_euc^2). | `src/wubu_model.c:6099` | **PARTIAL** | BPC |
-| `src/math/wubu_prodman.c:51` | `wubu_pm_project` | Clamp hyperbolic factor and leave Euclidean factor unchanged. | `src/wubu_model.c:6099` | **PARTIAL** | BPC |
-| `src/math/wubu_prodman.c:62` | `wubu_pm_init_random` | Small random initialization for product-manifold embeddings. | `src/wubu_model.c:6099` | **PARTIAL** | BPC |
-| `src/math/wubu_product_space.c:3` | `wubu_product_pack` | Concatenate Euclidean, hyperbolic and spherical factors into one product tuple. | `src/wubu_model.c:6099` | **PARTIAL** | BPC |
+| `src/math/wubu_prodman.c:24` | `wubu_pm_hyper_dist` | Hyperbolic factor distance of a product-manifold point pair. | none | **PRESENT-UNWIRED** | BPC |
+| `src/math/wubu_prodman.c:36` | `wubu_pm_product_dist` | Product distance sqrt(d_hyp^2 + d_euc^2). | none | **PRESENT-UNWIRED** | BPC |
+| `src/math/wubu_prodman.c:51` | `wubu_pm_project` | Clamp hyperbolic factor and leave Euclidean factor unchanged. | none | **PRESENT-UNWIRED** | BPC |
+| `src/math/wubu_prodman.c:62` | `wubu_pm_init_random` | Small random initialization for product-manifold embeddings. | none | **PRESENT-UNWIRED** | BPC |
+| `src/math/wubu_product_space.c:3` | `wubu_product_pack` | Concatenate Euclidean, hyperbolic and spherical factors into one product tuple. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_ptc.c:5` | `wubu_ptc_average` | Arithmetic mean of a stack of vectors. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_pv_space.c:5` | `wubu_pv_add` | Einstein velocity addition in the proper-velocity model. | `src/wubu_sphere_layers.c:657,670` | **PARTIAL** | capacity |
+| `src/math/wubu_pv_space.c:5` | `wubu_pv_add` | Einstein velocity addition in the proper-velocity model. | `src/wubu_sphere_layers.c:wubu_sphere_poincare_to_proper_velocity; src/wubu_sphere_layers.c:wubu_sphere_proper_velocity_to_poincare` | **PARTIAL** | capacity |
 | `src/math/wubu_qspline.c:30` | `wubu_qsp_slerp` | SLERP between two unit quaternions. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_qspline.c:53` | `wubu_qsp_catmull` | Catmull-Rom spline through four keyframe quaternions. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_qspline.c:76` | `wubu_qsp_trajectory` | Sample a quaternion trajectory from keyframes at global parameter t. | none | **PRESENT-UNWIRED** | BPC/capacity |
@@ -149,15 +149,15 @@ Core metric, Möbius, exponential/logarithm, Lorentz, nested, rotational and tra
 | `src/math/wubu_quaternion_ops.c:155` | `wubu_quat_slerp` | Quaternion SLERP with shortest-arc handling. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_quaternion_ops.c:207` | `wubu_quat_exp` | Quaternion exponential exp(v). | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_quaternion_ops.c:223` | `wubu_quat_log` | Quaternion logarithm log(q). | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_quaternion_ops.c:249` | `wubu_poincare_exp_map` | Origin Poincaré exponential map exp_0^c(v). | `src/wubu_space.c:372` | **WIRED** | BPC |
-| `src/math/wubu_quaternion_ops.c:264` | `wubu_poincare_log_map` | Origin Poincaré logarithmic map log_0^c(y). | `src/wubu_space.c:403` | **WIRED** | BPC |
+| `src/math/wubu_quaternion_ops.c:249` | `wubu_poincare_exp_map` | Origin Poincaré exponential map exp_0^c(v). | `src/wubu_space.c:wubu_exp_map_zero` | **WIRED** | BPC |
+| `src/math/wubu_quaternion_ops.c:264` | `wubu_poincare_log_map` | Origin Poincaré logarithmic map log_0^c(y). | `src/wubu_space.c:wubu_log_map_zero` | **WIRED** | BPC |
 | `src/math/wubu_quaternion_ops.c:291` | `wubu_nesting_transition` | Log map, quaternion rotation in tangent space, curvature change and re-exp for nested ball transition. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_quaternion_ops.c:323` | `wubu_color_to_quat` | Encode RGB color as unit quaternion. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_quaternion_ops.c:334` | `wubu_quat_to_color` | Decode unit quaternion back to RGB color. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_quaternion_ops.c:346` | `wubu_color_roundtrip_error` | Max channel error of quaternion color encode/decode. | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_retractions.c:4` | `wubu_retract_sphere` | Euclidean step then project onto the unit sphere. | `src/wubu_space.c:174,303` | **PARTIAL** | BPC |
-| `src/math/wubu_retractions.c:11` | `wubu_retract_stiefel` | Normalize a vector to the Stiefel manifold (Gram-Schmidt for one vector). | `src/wubu_space.c:174,303` | **PARTIAL** | BPC |
-| `src/math/wubu_riem_grad.c:3` | `wubu_lorentz_grad_proj` | Project Euclidean gradient onto tangent space of the hyperboloid. | `src/wubu_riemann_opt.c:1347` | **PARTIAL** | BPC |
+| `src/math/wubu_retractions.c:4` | `wubu_retract_sphere` | Euclidean step then project onto the unit sphere. | `src/wubu_space.c:wubu_ball_project; src/wubu_space.c:wubu_gyro_norm_clip` | **PARTIAL** | BPC |
+| `src/math/wubu_retractions.c:11` | `wubu_retract_stiefel` | Normalize a vector to the Stiefel manifold (Gram-Schmidt for one vector). | `src/wubu_space.c:wubu_ball_project; src/wubu_space.c:wubu_gyro_norm_clip` | **PARTIAL** | BPC |
+| `src/math/wubu_riem_grad.c:3` | `wubu_lorentz_grad_proj` | Project Euclidean gradient onto tangent space of the hyperboloid. | `src/wubu_riemann_opt.c:wubu_riem_clip_tangent` | **PARTIAL** | BPC |
 | `src/math/wubu_sclerp.c:55` | `wubu_sclerp` | Screw-linear interpolation (ScLERP) between two dual quaternions. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_slerp_path.c:23` | `wubu_q_normalize` | Normalize a 4-vector quaternion. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_slerp_path.c:31` | `wubu_q_slerp` | Quaternion SLERP (Shoemake) with shortest path. | none | **PRESENT-UNWIRED** | BPC/capacity |
@@ -172,8 +172,8 @@ Core metric, Möbius, exponential/logarithm, Lorentz, nested, rotational and tra
 | `src/math/wubu_so3.c:138` | `rot_from_axis_angle` | Build rotation matrix from axis and angle. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_so3.c:156` | `rot_geodesic_distance` | SO(3) geodesic angle between two rotations. | none | **PRESENT-UNWIRED** | BPC/capacity |
 | `src/math/wubu_so4.c:12` | `wubu_so4_rotate` | Rotate x by left/right quaternions (SO(4) action). | none | **PRESENT-UNWIRED** | BPC/capacity |
-| `src/math/wubu_sphere_ops.c:4` | `wubu_sphere_tangent_proj` | Project a vector onto the tangent space of the sphere. | `src/wubu_sphere_layers.c:629` | **PARTIAL** | capacity |
-| `src/math/wubu_sphere_ops.c:10` | `wubu_sphere_exp` | Sphere exponential map. | `src/wubu_sphere_layers.c:629` | **PARTIAL** | capacity |
+| `src/math/wubu_sphere_ops.c:4` | `wubu_sphere_tangent_proj` | Project a vector onto the tangent space of the sphere. | `src/wubu_sphere_layers.c:wubu_sphere_poincare_to_hyperboloid` | **PARTIAL** | capacity |
+| `src/math/wubu_sphere_ops.c:10` | `wubu_sphere_exp` | Sphere exponential map. | `src/wubu_sphere_layers.c:wubu_sphere_poincare_to_hyperboloid` | **PARTIAL** | capacity |
 
 ## Optimizers and stability
 
@@ -181,19 +181,19 @@ Riemannian optimizers, conformal clipping, Fisher/K-FAC and spectral control.
 
 | Source (file:line) | Exported function | What it computes | WuBuPreTrain live path | Status | Expected effect |
 |---|---|---|---|---|---|
-| `src/math/wubu_fisher.c:3` | `wubu_fisher_diag` | Diagonal empirical Fisher estimate F_d = mean(g_d²). | `src/wubu_riemann_opt.c:2692` | **PARTIAL** | BPC |
-| `src/math/wubu_fisher.c:10` | `wubu_natural_grad_step` | Natural-gradient step theta -= lr*grad/F. | `src/wubu_riemann_opt.c:2692` | **PARTIAL** | BPC |
-| `src/math/wubu_hclip.c:19` | `wubu_hc_riemannian_norm` | Riemannian norm /g/_R=lambda*/g/_E. | `src/wubu_opt.c:703` | **WIRED** | BPC/stability |
-| `src/math/wubu_hclip.c:32` | `wubu_hc_clip` | Clip Euclidean gradient so its Riemannian norm is <= max_rnorm. | `src/wubu_opt.c:703; src/wubu_model.c:10111` | **WIRED** | BPC/stability |
-| `src/math/wubu_kfac.c:2` | `wubu_kfac_trace` | Trace-product approximation of a K-FAC curvature term. | `src/wubu_riemann_opt.c:2692,2751` | **PARTIAL** | BPC |
-| `src/math/wubu_radam.c:25` | `wubu_radam_init` | Initialize Riemannian Adam moment buffers. | `src/wubu_riemann_opt.c:1347; src/wubu_model.c:9586` | **PARTIAL** | BPC |
-| `src/math/wubu_radam.c:35` | `wubu_radam_free` | Free Riemannian Adam moment buffers. | `src/wubu_riemann_opt.c:1347; src/wubu_model.c:9586` | **PARTIAL** | BPC |
-| `src/math/wubu_radam.c:43` | `wubu_radam_step` | One Riemannian Adam step in the tangent space at x. | `src/wubu_riemann_opt.c:1347; src/wubu_model.c:9586` | **PARTIAL** | BPC |
-| `src/math/wubu_radam.c:89` | `wubu_radam_batch` | Apply Riemannian Adam to N points. | `src/wubu_riemann_opt.c:1347` | **PARTIAL** | BPC |
-| `src/math/wubu_rsgd.c:21` | `wubu_rsgd_step` | Riemannian SGD step x <- exp_x(-lr*grad). | `src/wubu_riemann_opt.c:1347` | **PARTIAL** | BPC |
-| `src/math/wubu_rsgd.c:48` | `wubu_rsgd_batch` | Apply Riemannian SGD to N points. | `src/wubu_riemann_opt.c:1347` | **PARTIAL** | BPC |
-| `src/math/wubu_specnorm.c:22` | `wubu_sn_estimate` | Estimate spectral norm of matrix W by power iteration. | `src/wubu_model.c:9903` | **PARTIAL** | BPC |
-| `src/math/wubu_specnorm.c:65` | `wubu_sn_normalize` | Rescale W if its spectral norm exceeds sigma_max. | `src/wubu_model.c:9903` | **PARTIAL** | BPC |
+| `src/math/wubu_fisher.c:3` | `wubu_fisher_diag` | Diagonal empirical Fisher estimate F_d = mean(g_d²). | `src/wubu_riemann_opt.c:wubu_riem_kfac_diag_scale` | **PARTIAL** | BPC |
+| `src/math/wubu_fisher.c:10` | `wubu_natural_grad_step` | Natural-gradient step theta -= lr*grad/F. | `src/wubu_riemann_opt.c:wubu_riem_adam_step` | **PARTIAL** | BPC |
+| `src/math/wubu_hclip.c:19` | `wubu_hc_riemannian_norm` | Riemannian norm /g/_R=lambda*/g/_E. | `src/wubu_opt.c:wubu_hclip_tangent` | **WIRED** | BPC/stability |
+| `src/math/wubu_hclip.c:32` | `wubu_hc_clip` | Clip Euclidean gradient so its Riemannian norm is <= max_rnorm. | `src/wubu_opt.c:wubu_hclip_tangent` | **WIRED** | BPC/stability |
+| `src/math/wubu_kfac.c:2` | `wubu_kfac_trace` | Trace-product approximation of a K-FAC curvature term. | `src/wubu_riemann_opt.c:wubu_riem_kfac_diag_scale; src/wubu_riemann_opt.c:wubu_riem_kfac_factor_apply` | **PARTIAL** | BPC |
+| `src/math/wubu_radam.c:25` | `wubu_radam_init` | Initialize Riemannian Adam moment buffers. | `src/wubu_riemann_opt.c:wubu_riem_adam_init` | **PARTIAL** | BPC |
+| `src/math/wubu_radam.c:35` | `wubu_radam_free` | Free Riemannian Adam moment buffers. | `src/wubu_riemann_opt.c:wubu_riem_adam_destroy` | **PARTIAL** | BPC |
+| `src/math/wubu_radam.c:43` | `wubu_radam_step` | One Riemannian Adam step in the tangent space at x. | `src/wubu_riemann_opt.c:wubu_riem_adam_step` | **PARTIAL** | BPC |
+| `src/math/wubu_radam.c:89` | `wubu_radam_batch` | Apply Riemannian Adam to N points. | `src/wubu_riemann_opt.c:wubu_riem_adamw_rows_step` | **PARTIAL** | BPC |
+| `src/math/wubu_rsgd.c:21` | `wubu_rsgd_step` | Riemannian SGD step x <- exp_x(-lr*grad). | `src/wubu_riemann_opt.c:wubu_riem_adam_step` | **PARTIAL** | BPC |
+| `src/math/wubu_rsgd.c:48` | `wubu_rsgd_batch` | Apply Riemannian SGD to N points. | `src/wubu_riemann_opt.c:wubu_riem_adamw_rows_step` | **PARTIAL** | BPC |
+| `src/math/wubu_specnorm.c:22` | `wubu_sn_estimate` | Estimate spectral norm of matrix W by power iteration. | `src/wubu_opt.c:wubu_spectral_norm_power_iter` | **PARTIAL** | BPC |
+| `src/math/wubu_specnorm.c:65` | `wubu_sn_normalize` | Rescale W if its spectral norm exceeds sigma_max. | `src/wubu_opt.c:wubu_spectral_norm_power_iter` | **PARTIAL** | BPC |
 
 ## Attention, layers, and positional math
 
@@ -209,12 +209,12 @@ Hyperbolic attention/blocks, KV cache, normalization, positional encodings and M
 | `src/math/wubu_attnentropy.c:38` | `wubu_ae_collapsed` | Flag attention collapse when mean entropy < threshold. | none | **PRESENT-UNWIRED** | BPC stability |
 | `src/math/wubu_attnfrobenius.c:18` | `wubu_af_frobenius` | Frobenius norm of attention probability matrices. | none | **PRESENT-UNWIRED** | BPC stability |
 | `src/math/wubu_attnfrobenius.c:28` | `wubu_af_uniformity` | Normalized attention uniformity from row squared sums. | none | **PRESENT-UNWIRED** | BPC stability |
-| `src/math/wubu_causal.c:14` | `wubu_causal_apply` | Zero strictly-upper triangle and renormalize causal attention rows. | `src/wubu_ball_attn.c:1681` | **PARTIAL** | BPC |
-| `src/math/wubu_causal.c:30` | `wubu_causal_mask` | Build lower-triangular causal mask (1=allowed). | `src/wubu_ball_attn.c:1681` | **PARTIAL** | BPC |
-| `src/math/wubu_causal.c:37` | `wubu_causal_respected` | Check that attention has no nonzero entries strictly above the diagonal. | `src/wubu_ball_attn.c:1681` | **PARTIAL** | BPC |
-| `src/math/wubu_hattention.c:19` | `wubu_hattn_distance` | Hyperbolic distance between attention query and key. | `src/wubu_ball_attn.c:1681 (matching); tangent aggregation at 2040` | **PARTIAL** | BPC |
-| `src/math/wubu_hattention.c:31` | `wubu_hattn_matching` | Softmax(-d_c(q,k)/tau) hyperbolic attention weights. | `src/wubu_ball_attn.c:1681 (matching); tangent aggregation at 2040` | **PARTIAL** | BPC |
-| `src/math/wubu_hattention.c:43` | `wubu_hattn_aggregate` | Weighted gyromidpoint aggregation of values. | `src/wubu_ball_attn.c:1681 (matching); tangent aggregation at 2040` | **PARTIAL** | BPC |
+| `src/math/wubu_causal.c:14` | `wubu_causal_apply` | Zero strictly-upper triangle and renormalize causal attention rows. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
+| `src/math/wubu_causal.c:30` | `wubu_causal_mask` | Build lower-triangular causal mask (1=allowed). | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
+| `src/math/wubu_causal.c:37` | `wubu_causal_respected` | Check that attention has no nonzero entries strictly above the diagonal. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
+| `src/math/wubu_hattention.c:19` | `wubu_hattn_distance` | Hyperbolic distance between attention query and key. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
+| `src/math/wubu_hattention.c:31` | `wubu_hattn_matching` | Softmax(-d_c(q,k)/tau) hyperbolic attention weights. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
+| `src/math/wubu_hattention.c:43` | `wubu_hattn_aggregate` | Weighted gyromidpoint aggregation of values. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
 | `src/math/wubu_hbeam.c:37` | `wubu_beam_search` | Hyperbolic beam search over latent ball paths scored by path length and goal proximity. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hblock.c:38` | `wubu_hblock_mobius_add` | Fused Möbius addition used by the hyperbolic block. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hblock.c:79` | `wubu_hblock_forward` | Full hyperbolic transformer block: Möbius attention, layer norm, Möbius FFN, layer norm. | none | **PRESENT-UNWIRED** | BPC |
@@ -231,21 +231,21 @@ Hyperbolic attention/blocks, KV cache, normalization, positional encodings and M
 | `src/math/wubu_hgnn.c:117` | `wubu_hgnn_layer` | Full HGCN layer: aggregate, combine, tangent linear, project. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hlinear.c:27` | `wubu_hlinear_forward` | Hyperboloid linear layer: log_0, matmul, optional parallel-transported bias, exp_0. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hlinear.c:74` | `wubu_hactivation` | Hyperbolic activation: log_0 -> ReLU/tanh -> exp_0. | none | **PRESENT-UNWIRED** | BPC |
-| `src/math/wubu_hmha.c:78` | `wubu_hmha_forward` | Hyperbolic multi-head attention with Q/K/V gyrolinear projections, geodesic attention and gyromidpoint values. | `src/wubu_ball_attn.c:1681` | **PARTIAL** | BPC |
-| `src/math/wubu_hmoe.c:30` | `wubu_hmoe_route` | Top-k hyperbolic MoE routing by negative geodesic distance to expert prototypes. | `src/wubu_main.c:1694 (side ball-MoE module)` | **PARTIAL** | BPC/capacity |
-| `src/math/wubu_hmoe.c:63` | `wubu_hmoe_combine` | Weighted gyromidpoint of selected expert outputs. | `src/wubu_main.c:1694 (side ball-MoE module)` | **PARTIAL** | BPC/capacity |
-| `src/math/wubu_hmoe.c:86` | `wubu_hmoe_load_balance` | Coefficient-of-variation load-balance score for expert assignments. | `src/wubu_main.c:1694 (side ball-MoE module)` | **PARTIAL** | BPC/capacity |
+| `src/math/wubu_hmha.c:78` | `wubu_hmha_forward` | Hyperbolic multi-head attention with Q/K/V gyrolinear projections, geodesic attention and gyromidpoint values. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
+| `src/math/wubu_hmoe.c:30` | `wubu_hmoe_route` | Top-k hyperbolic MoE routing by negative geodesic distance to expert prototypes. | `src/wubu_main.c:wubu_ball_moe_forward` | **PARTIAL** | BPC/capacity |
+| `src/math/wubu_hmoe.c:63` | `wubu_hmoe_combine` | Weighted gyromidpoint of selected expert outputs. | `src/wubu_main.c:wubu_ball_moe_forward` | **PARTIAL** | BPC/capacity |
+| `src/math/wubu_hmoe.c:86` | `wubu_hmoe_load_balance` | Coefficient-of-variation load-balance score for expert assignments. | `src/wubu_main.c:wubu_ball_moe_forward` | **PARTIAL** | BPC/capacity |
 | `src/math/wubu_hnorm.c:22` | `wubu_hlayernorm` | Poincaré layer norm: tangent-space normalization at the gyromidpoint mean. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hope.c:28` | `wubu_hope_encode` | Hyperbolic rotary positional encoding using Lorentz boosts sinh/cosh. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hope.c:47` | `wubu_hope_encode_batch` | Batched HoPE encoding. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hstack.c:40` | `wubu_hstack_forward` | Stacked hyperbolic GCN with Möbius residual connections. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hstack.c:86` | `wubu_hstack_distinctness` | Mean pairwise geodesic distance measuring anti-oversmoothing. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_knngraph.c:27` | `wubu_knng_build` | Build a k-NN graph in CSR form from on-ball embeddings using geodesic distance. | none | **PRESENT-UNWIRED** | BPC |
-| `src/math/wubu_kvcache.c:13` | `wubu_kvc_init` | Allocate hyperbolic KV cache. | `src/wubu_kvfs.c:2008 (own cache, not hyperbolic)` | **PARTIAL** | memory/G7 |
-| `src/math/wubu_kvcache.c:23` | `wubu_kvc_free` | Free hyperbolic KV cache. | `src/wubu_kvfs.c:2008 (own cache, not hyperbolic)` | **PARTIAL** | memory/G7 |
-| `src/math/wubu_kvcache.c:27` | `wubu_kvc_reset` | Reset hyperbolic KV cache length. | `src/wubu_kvfs.c:2008 (own cache, not hyperbolic)` | **PARTIAL** | memory/G7 |
-| `src/math/wubu_kvcache.c:29` | `wubu_kvc_append` | Append one on-ball key/value pair. | `src/wubu_kvfs.c:2008 (own cache, not hyperbolic)` | **PARTIAL** | memory/G7 |
-| `src/math/wubu_kvcache.c:39` | `wubu_kvc_decode` | Single-token decode attending over cached keys by geodesic distance and gyromidpoint values. | `src/wubu_kvfs.c:2008 (own cache, not hyperbolic)` | **PARTIAL** | memory/G7 |
+| `src/math/wubu_kvcache.c:13` | `wubu_kvc_init` | Allocate hyperbolic KV cache. | `src/wubu_kvfs.c:wubu_kvfs_append_token` | **PARTIAL** | memory/G7 |
+| `src/math/wubu_kvcache.c:23` | `wubu_kvc_free` | Free hyperbolic KV cache. | `src/wubu_kvfs.c:wubu_kvfs_append_token` | **PARTIAL** | memory/G7 |
+| `src/math/wubu_kvcache.c:27` | `wubu_kvc_reset` | Reset hyperbolic KV cache length. | `src/wubu_kvfs.c:wubu_kvfs_append_token` | **PARTIAL** | memory/G7 |
+| `src/math/wubu_kvcache.c:29` | `wubu_kvc_append` | Append one on-ball key/value pair. | `src/wubu_kvfs.c:wubu_kvfs_append_token` | **PARTIAL** | memory/G7 |
+| `src/math/wubu_kvcache.c:39` | `wubu_kvc_decode` | Single-token decode attending over cached keys by geodesic distance and gyromidpoint values. | `src/wubu_kvfs.c:wubu_kvfs_append_token` | **PARTIAL** | memory/G7 |
 | `src/math/wubu_ldirect.c:25` | `wubu_ldirect_forward` | Tangent-space-free Lorentz linear layer (time/space split). | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_learned_pos.c:17` | `wubu_lp_init` | Allocate learnable positional embedding table. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_learned_pos.c:30` | `wubu_lp_free` | Free learnable positional embedding table. | none | **PRESENT-UNWIRED** | BPC |
@@ -253,7 +253,7 @@ Hyperbolic attention/blocks, KV cache, normalization, positional encodings and M
 | `src/math/wubu_learned_pos.c:40` | `wubu_lp_apply` | Add positional embedding in tangent space then exp_0. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_learned_pos.c:75` | `wubu_lp_train_row` | SGD update on one positional embedding row. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_multihop.c:40` | `wubu_mh_aggregate` | Multi-hop geodesic neighborhood aggregation with exp(-hop/tau) decay. | none | **PRESENT-UNWIRED** | BPC |
-| `src/math/wubu_positional_encode.c:9` | `wubu_positional_encode` | Sinusoidal/frequency positional encoding (amplitude + phase bands). | `src/wubu_model.c:2120 (RoPE, not sinusoidal)` | **PARTIAL** | BPC/G7 |
+| `src/math/wubu_positional_encode.c:9` | `wubu_positional_encode` | Sinusoidal/frequency positional encoding (amplitude + phase bands). | `src/wubu_model.c:rope_rotate_inplace` | **PARTIAL** | BPC/G7 |
 
 ## Graph, clustering, tree, and retrieval geometry
 
@@ -282,12 +282,12 @@ Standalone graph/tree/clustering/retrieval geometry used by G2/G6/G7 analysis pa
 | `src/math/wubu_hkrum.c:57` | `wubu_hkrum_detect` | MAD-thresholded outlier flags from hyperbolic Krum scores. | none | **PRESENT-UNWIRED** | analysis/memory |
 | `src/math/wubu_hmds.c:28` | `wubu_hmds_stress` | Hyperbolic MDS stress sum w_ij(d_ij-target_ij)^2. | none | **PRESENT-UNWIRED** | analysis/memory |
 | `src/math/wubu_hmds.c:40` | `wubu_hmds_embed` | Riemannian-SGD hyperbolic MDS embedding from target distances. | none | **PRESENT-UNWIRED** | analysis/memory |
-| `src/math/wubu_hmlr.c:16` | `wubu_hmlr_distance` | Geodesic distance for hyperbolic multinomial logistic regression. | `src/wubu_model.c:8720 (geodesic decode)` | **PARTIAL** | BPC |
-| `src/math/wubu_hmlr.c:28` | `wubu_hmlr_init` | Allocate K class prototypes and scales. | `src/wubu_model.c:8720 (geodesic decode)` | **PARTIAL** | BPC |
-| `src/math/wubu_hmlr.c:49` | `wubu_hmlr_free` | Free hyperbolic MLR module. | `src/wubu_model.c:8720 (geodesic decode)` | **PARTIAL** | BPC |
-| `src/math/wubu_hmlr.c:52` | `wubu_hmlr_logits` | Prototype logits -c*z_k*d_c(x,p_k). | `src/wubu_model.c:8720 (geodesic decode)` | **PARTIAL** | BPC |
-| `src/math/wubu_hmlr.c:57` | `wubu_hmlr_softmax` | Softmax over hyperbolic MLR logits. | `src/wubu_model.c:8720 (geodesic decode)` | **PARTIAL** | BPC |
-| `src/math/wubu_hmlr.c:66` | `wubu_hmlr_train_step` | Finite-difference training step for prototypes and scales. | `src/wubu_model.c:8720 (geodesic decode)` | **PARTIAL** | BPC |
+| `src/math/wubu_hmlr.c:16` | `wubu_hmlr_distance` | Geodesic distance for hyperbolic multinomial logistic regression. | `src/wubu_model.c:wubu_geo_logits_fwd` | **PARTIAL** | BPC |
+| `src/math/wubu_hmlr.c:28` | `wubu_hmlr_init` | Allocate K class prototypes and scales. | `src/wubu_model.c:wubu_geo_logits_fwd` | **PARTIAL** | BPC |
+| `src/math/wubu_hmlr.c:49` | `wubu_hmlr_free` | Free hyperbolic MLR module. | `src/wubu_model.c:wubu_geo_logits_fwd` | **PARTIAL** | BPC |
+| `src/math/wubu_hmlr.c:52` | `wubu_hmlr_logits` | Prototype logits -c*z_k*d_c(x,p_k). | `src/wubu_model.c:wubu_geo_logits_fwd` | **PARTIAL** | BPC |
+| `src/math/wubu_hmlr.c:57` | `wubu_hmlr_softmax` | Softmax over hyperbolic MLR logits. | `src/wubu_model.c:wubu_geo_logits_fwd` | **PARTIAL** | BPC |
+| `src/math/wubu_hmlr.c:66` | `wubu_hmlr_train_step` | Finite-difference training step for prototypes and scales. | `src/wubu_model.c:wubu_geo_logits_fwd` | **PARTIAL** | BPC |
 | `src/math/wubu_hretrieval.c:43` | `wubu_hr_rank` | Hierarchy-aware hyperbolic retrieval ranking. | none | **PRESENT-UNWIRED** | analysis/memory |
 | `src/math/wubu_hretrieval.c:82` | `wubu_hr_precision_k` | Precision@k for hyperbolic retrieval. | none | **PRESENT-UNWIRED** | analysis/memory |
 | `src/math/wubu_htree_softmax.c:39` | `wubu_hts_init` | Allocate hyperbolic hierarchical softmax tree. | none | **PRESENT-UNWIRED** | analysis/memory |
@@ -330,7 +330,7 @@ Video/image/audio codec and transform math; not on the G1 text trainer path.
 | `src/math/wubu_bframe2.c:103` | `wubu_rps_add` | rps add (add) | none | **PRESENT-UNWIRED** | modality/speed/memory |
 | `src/math/wubu_bframe2.c:111` | `wubu_rps_get` | rps get (get) | none | **PRESENT-UNWIRED** | modality/speed/memory |
 | `src/math/wubu_bframe2.c:119` | `wubu_rps_mark_unused` | mark unused references for removal | none | **PRESENT-UNWIRED** | modality/speed/memory |
-| `src/math/wubu_bicubic.c:40` | `wubu_bc_rotate` | bc rotate (rotate) | `src/wubu_omni.c:1378 (own bicubic sampler)` | **PARTIAL** | modality |
+| `src/math/wubu_bicubic.c:40` | `wubu_bc_rotate` | bc rotate (rotate) | `src/wubu_omni.c:omni_rgb_sample_bicubic` | **PARTIAL** | modality |
 | `src/math/wubu_cabac.c:81` | `wubu_cabac_init_encoder` | cabac init encoder (init) | none | **PRESENT-UNWIRED** | modality/speed/memory |
 | `src/math/wubu_cabac.c:86` | `wubu_cabac_start` | cabac start (routine) | none | **PRESENT-UNWIRED** | modality/speed/memory |
 | `src/math/wubu_cabac.c:96` | `wubu_cabac_encode_bin` | cabac encode bin (encode) | none | **PRESENT-UNWIRED** | modality/speed/memory |
@@ -577,14 +577,14 @@ Accuracy/BPC/quality metrics, RNG and timing utilities.
 | `src/math/wubu_bench_quality.c:47` | `wubu_q_mae` | mean absolute per-channel error | none | **PRESENT-UNWIRED** | analysis |
 | `src/math/wubu_bench_quality.c:56` | `wubu_q_report` | full report for one frame pair | none | **PRESENT-UNWIRED** | analysis |
 | `src/math/wubu_benchmark.c:3` | `wubu_bench` | bench (routine) | none | **PRESENT-UNWIRED** | analysis |
-| `src/math/wubu_eval.c:3` | `wubu_accuracy` | accuracy (routine) | `src/wubu_model.c:17074 (live BPC/eval)` | **PARTIAL** | BPC measure |
-| `src/math/wubu_eval.c:8` | `wubu_perplexity` | perplexity (routine) | `src/wubu_model.c:17074 (live BPC/eval)` | **PARTIAL** | BPC measure |
-| `src/math/wubu_eval.c:13` | `wubu_f1_score` | f1 score (score) | `src/wubu_model.c:17074 (live BPC/eval)` | **PARTIAL** | BPC measure |
+| `src/math/wubu_eval.c:3` | `wubu_accuracy` | accuracy (routine) | `src/wubu_model.c:wubu_eval_bytes_ex` | **PARTIAL** | BPC measure |
+| `src/math/wubu_eval.c:8` | `wubu_perplexity` | perplexity (routine) | `src/wubu_model.c:wubu_eval_bytes_ex` | **PARTIAL** | BPC measure |
+| `src/math/wubu_eval.c:13` | `wubu_f1_score` | f1 score (score) | `src/wubu_model.c:wubu_eval_bytes_ex` | **PARTIAL** | BPC measure |
 | `src/math/wubu_renyi.c:3` | `wubu_renyi_entropy` | renyi entropy (routine) | none | **PRESENT-UNWIRED** | analysis |
-| `src/math/wubu_rng.c:4` | `wubu_rng_seed` | rng seed (routine) | `src/wubu_model.c:26 (live RNG)` | **PARTIAL** | analysis |
-| `src/math/wubu_rng.c:5` | `wubu_rng_next` | rng next (routine) | `src/wubu_model.c:26 (live RNG)` | **PARTIAL** | analysis |
-| `src/math/wubu_rng.c:11` | `wubu_rng_uniform` | rng uniform (routine) | `src/wubu_model.c:26 (live RNG)` | **PARTIAL** | analysis |
-| `src/math/wubu_rng.c:14` | `wubu_rng_normal` | rng normal (routine) | `src/wubu_model.c:26 (live RNG)` | **PARTIAL** | analysis |
+| `src/math/wubu_rng.c:4` | `wubu_rng_seed` | rng seed (routine) | `src/wubu_model.c:wubu_splitmix64` | **PARTIAL** | analysis |
+| `src/math/wubu_rng.c:5` | `wubu_rng_next` | rng next (routine) | `src/wubu_model.c:rng_next` | **PARTIAL** | analysis |
+| `src/math/wubu_rng.c:11` | `wubu_rng_uniform` | rng uniform (routine) | `src/wubu_model.c:rng_uniform` | **PARTIAL** | analysis |
+| `src/math/wubu_rng.c:14` | `wubu_rng_normal` | rng normal (routine) | `src/wubu_model.c:rng_normal` | **PARTIAL** | analysis |
 | `src/math/wubu_speed.c:14` | `wubu_time_now` | time now (routine) | none | **PRESENT-UNWIRED** | analysis |
 | `src/math/wubu_speed.c:38` | `wubu_speed_config` | speed config (routine) | none | **PRESENT-UNWIRED** | analysis |
 | `src/math/wubu_speed.c:51` | `wubu_bench_me_throughput` | bench me throughput (routine) | none | **PRESENT-UNWIRED** | analysis |
@@ -599,18 +599,18 @@ These constructs are not implemented as such anywhere in `WuBuMath/src/math` and
 
 | Construct | Equation / operation | Live state | Expected effect |
 |---|---|---|---|
-| Geodesic shared input-output vocabulary decoding | logits `-d_c(h_t, e_w)^2/tau` over the shared vocabulary ball table with learned `tau` | live `--geodesic-decode` exists (`src/wubu_model.c:8720`), but the shared table/atomic gradient is not the default readout | BPC (readout parameters, G1) |
+| Geodesic shared input-output vocabulary decoding | logits `-d_c(h_t, e_w)^2/tau` over the shared vocabulary ball table with learned `tau` | live `--geodesic-decode` exists (`src/wubu_model.c:wubu_geo_logits_fwd`), but the shared table/atomic gradient is not the default readout | BPC (readout parameters, G1) |
 | Intrinsic Poincare RMSNorm | conformal-factor-aware normalization inside the ball, not tangent-space layer norm | `wubu_hnorm.c:22` implements tangent-space Poincaré LayerNorm, not intrinsic RMSNorm | BPC / stability |
-| Hyperbolic/Riemannian RoPE for the live attention layout | Lorentz-boost or ball-isometry positional rotation in each head | `wubu_hope.c:28` exists; live RoPE (`src/wubu_model.c:2120`) is Euclidean | BPC / long context (G7) |
-| HELM-MiCE mixture-of-curvature experts with load balance | route tokens to experts with distinct learned curvatures and balance loss | `wubu_hmix.c`, `wubu_prodman.c`, `wubu_hmoe.c` exist; `--moe-experts` is a side prototype (`src/wubu_main.c:1694`) | BPC / capacity |
-| Curvature-aware nonlinear optimizer for all Poincaré parameters | full-vector Riemannian Adam/Muon with parallel-transported moments | only curvature scalar + optional embedding rows (`src/wubu_model.c:9586,9534`) | BPC / stability |
-| Intrinsic hyperbolic KV-cache attention | on-ball key/value cache with geodesic scoring | live KV cache is Euclidean/F16 (`src/wubu_kvfs.c:2008`); `wubu_kvcache.c` is unwired | memory / G7 |
+| Hyperbolic/Riemannian RoPE for the live attention layout | Lorentz-boost or ball-isometry positional rotation in each head | `wubu_hope.c:28` exists; live RoPE (`src/wubu_model.c:rope_rotate_inplace`) is Euclidean | BPC / long context (G7) |
+| HELM-MiCE mixture-of-curvature experts with load balance | route tokens to experts with distinct learned curvatures and balance loss | `wubu_hmix.c`, `wubu_prodman.c`, `wubu_hmoe.c` exist; `--moe-experts` is a side prototype (`src/wubu_main.c:wubu_ball_moe_forward`) | BPC / capacity |
+| Curvature-aware nonlinear optimizer for all Poincaré parameters | full-vector Riemannian Adam/Muon with parallel-transported moments | only curvature scalar + optional embedding rows (`src/wubu_model.c:wubu_shell_curvature_objective`, `src/wubu_model.c:wubu_ep_row_fwd`) | BPC / stability |
+| Intrinsic hyperbolic KV-cache attention | on-ball key/value cache with geodesic scoring | live KV cache is Euclidean/F16 (`src/wubu_kvfs.c:wubu_kvfs_append_token`); `wubu_kvcache.c` is unwired | memory / G7 |
 
 ## Live-path gap summary
 
-- **WIRED (21):** Möbius add/norm, origin exp/log maps, parallel transport, Poincaré distance, Einstein midpoint, curvature bounds, curvature transport, conformal clipping, Riemannian Adam, ball attention matching, curvature router, geodesic decode.
-- **PARTIAL (73):** base-point exp/log maps, product-head split, Lorentz/Poincaré bridges (sphere stack side path), layer transport flag (off), row-wise Riemannian AdamW (off), hyperbolic MoE side module, metric/entropy monitors, learned-position alternatives.
-- **PRESENT-UNWIRED (416):** full hyperbolic transformer blocks (`wubu_hblock.c`, `wubu_hconv.c`, `wubu_hnorm.c`, `wubu_hdropout.c`), intrinsic positional encodings (`wubu_hope.c`), Poincaré KV cache, hyperbolic layers/graphs/clustering, all codec/modality/quantum/physics helpers.
+- **WIRED (23):** Möbius add/norm, origin exp/log maps, parallel transport, Poincaré distance, Einstein midpoint, curvature bounds, curvature transport, conformal clipping, Riemannian Adam, ball attention matching, curvature router, geodesic decode.
+- **PARTIAL (67):** base-point exp/log maps, product-head split, Lorentz/Poincaré bridges (sphere stack side path), layer transport flag (off), row-wise Riemannian AdamW (off), hyperbolic MoE side module, metric/entropy monitors, learned-position alternatives.
+- **PRESENT-UNWIRED (420):** full hyperbolic transformer blocks (`wubu_hblock.c`, `wubu_hconv.c`, `wubu_hnorm.c`, `wubu_hdropout.c`), intrinsic positional encodings (`wubu_hope.c`), Poincaré KV cache, hyperbolic layers/graphs/clustering, all codec/modality/quantum/physics helpers.
 
 ## Ranked wiring candidates
 

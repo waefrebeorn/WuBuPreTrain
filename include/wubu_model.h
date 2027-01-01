@@ -294,6 +294,12 @@ typedef struct WuBuConfig {
     float    geodesic_tau_min;         /* lower clamp for the learned tau */
     float    geodesic_tau_max;         /* upper clamp for the learned tau */
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
+    /* Poincare-ball InfoNCE/SupCon contrastive auxiliary objective over the
+     * final hidden states.  Anchor t is paired with t+stride inside the same
+     * document; negatives are the other sampled anchors of that document. */
+    float    ball_infonce_weight;      /* auxiliary loss weight (0 disables) */
+    float    ball_infonce_temp;        /* InfoNCE temperature tau (> 0) */
+    uint32_t ball_infonce_stride;      /* anchor/positive stride in tokens */
     /* On-manifold ball flow-matching auxiliary objective (all-designs default ON). */
     float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
     uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */
@@ -327,6 +333,7 @@ typedef struct WuBuModel {
     uint32_t       saved_num_workers;   /* W2500-1775: saved worker topology metadata */
     uint64_t       created_unix;        /* provenance timestamp preserved across reload/resave */
     bool           opt_cold_start;      /* W2500-1758: cold optimizer recovery after state-less load */
+    uint8_t        huginn_active;       /* effective Huginn state after wubu_init degradation (1 = running) */
     double         best_val_bpc;
     uint64_t       best_val_step;       /* W2500-2267: step stamp for best_val_bpc */
     double         last_train_loss;
@@ -704,6 +711,10 @@ typedef struct {
     float         *loxo_ring;        /* [n_state_slots * loxo_cap * D] raw keys (loxorel only) */
     uint32_t      *loxo_count;       /* [n_state_slots] filled slots (loxorel only) */
     uint32_t       loxo_cap;         /* ring capacity per slot (ctx_len) */
+    double        *ssm_tangent;      /* [n_state_slots * D] Ball-SSM recurrent tangent state */
+    float         *hop_ring;         /* [hop_cap * D] recent embeddings for causal multihop */
+    uint32_t       hop_cap;          /* ring capacity: ball_hops * edge_window + 1 */
+    uint32_t       hop_len;          /* rows currently stored in the ring */
     WuBuBallLinsep *shell_router;    /* optional fitted shell scorer (NULL when off) */
 } WuBuState;
 
@@ -718,6 +729,28 @@ size_t wubu_model_mla_kv_elements(const WuBuConfig *cfg, size_t seq_len);
 double wubu_model_mla_kv_ratio(const WuBuConfig *cfg);
 uint64_t wubu_model_io_clip_event_count(void);
 void wubu_model_io_clip_event_reset(void);
+
+/* Exact dynamic shared-memory footprint of the CUDA ball-InfoNCE backward
+ * kernel (the larger of the fwd/bwd kernels): 32 reduction doubles, 5*D
+ * vector doubles and K logit doubles.  K = (ctx_len - 1) / stride anchors.
+ * The portable per-block limit without explicit opt-in is 48 KiB. */
+#define WUBU_BALL_INFONCE_CUDA_CTX_LIMIT 49152u
+static inline size_t wubu_ball_infonce_cuda_smem_bytes(uint32_t d_model,
+                                                       uint32_t stride,
+                                                       uint32_t ctx_len)
+{
+    if (stride == 0u || ctx_len <= stride) return 0u;
+    const size_t K = ((size_t)ctx_len - 1u) / (size_t)stride;
+    if (K < 2u) return 0u;
+    return (32u + 5u * (size_t)d_model + K) * sizeof(double);
+}
+static inline int wubu_ball_infonce_cuda_smem_fits(uint32_t d_model,
+                                                   uint32_t stride,
+                                                   uint32_t ctx_len)
+{
+    const size_t bytes = wubu_ball_infonce_cuda_smem_bytes(d_model, stride, ctx_len);
+    return bytes == 0u || bytes <= (size_t)WUBU_BALL_INFONCE_CUDA_CTX_LIMIT;
+}
 
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,
@@ -986,6 +1019,12 @@ int  wubu_state_install_shell_router(WuBuState *st, const WuBuBallLinsep *bl);
 int  wubu_shell_router_fit(const WuBuModel *m, const uint8_t *text,
                            size_t text_len, size_t n_tokens,
                            WuBuBallLinsep *out_bl);
+/* Runtime shell-router accounting on the live per-token path: hits = a fitted
+ * table was applied to logits; skips = cfg.shell_router != 0 but no table was
+ * installed in the state (the streaming path itself cannot fit one). */
+uint64_t wubu_model_shell_router_hits(void);
+uint64_t wubu_model_shell_router_skips(void);
+void     wubu_model_shell_router_reset_counters(void);
 /* Serialize / deserialize recurrent WuBuState for long-context resume (W2500-1283). */
 int  wubu_state_save(const WuBuState *st, const char *path);
 int  wubu_state_load(WuBuState *st, const char *path);
@@ -1380,10 +1419,14 @@ void   wubu_hyp_rmsnorm_bwd_f32(const float *x, const float *w, const float *dy,
                                 double c, double qmax, double *dc_acc);
 void   wubu_hyp_rope_fwd_f32(float *u, size_t T, size_t H, size_t DH,
                              size_t pos_offset, float rope_base, float ctx_scale,
+                             float yarn_scale, uint32_t yarn_orig_ctx,
+                             uint32_t fallback_ctx, uint32_t max_ctx,
                              double c, double qmax, int inverse);
 void   wubu_hyp_rope_bwd_f32(const float *u, float *du, size_t T, size_t H, size_t DH,
                              size_t pos_offset, float rope_base, float ctx_scale,
-                             double c, double qmax);
+                             float yarn_scale, uint32_t yarn_orig_ctx,
+                             uint32_t fallback_ctx, uint32_t max_ctx,
+                             double c, double qmax, double *dc_acc);
 
 /* Wave 6B byte-patch & MTP helpers (W2500-1031, 1036, 1037, 1039, 1045, 1095, 1142) */
 double   wubu_entropy_bits_clamped(const float *probs, size_t n);

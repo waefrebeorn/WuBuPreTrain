@@ -26,15 +26,16 @@ reported evidence, not as a gate.
 | Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
 | Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |
 | LLB interior integrator | `--llb` / `llb` | ON (`1`) | hyperbolic head integrator, CPU+CUDA | +0.1029 BPC overall (`docs/LLB_PILOT.md`) |
-| Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | runtime fitted table hook | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
+| Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | fitted-table hook; the live step counts fitted-table hits vs no-table skips (`wubu_model_shell_router_hits/skips`) | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
 | Mobius projection head | `--mobius-proj` / `mobius_proj` | ON (`1`) | head readout, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
 | Einstein midpoint readout | `--einstein-readout` / `einstein_readout` | ON (`1`) | head consensus, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
 | MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | hidden 2D matrix step composed with AdamW | negative same-seed result (`docs/MP2S_PILOT.md`) |
 | Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
-| Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3`) | recurrent loop | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
+| Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3 \|\| n_loops<2`) | recurrent loop; effective state reported via `WuBuModel.huginn_active` + stderr warning | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
 | Causal windowed-graph multi-hop attention | `--ball-hops` / `ball_hops` | ON (`2`, edge window 1, tau 0.5) | embedding-boundary graph block + ball-attention hook, CPU+CUDA | deterministic propagation 55/55; GPU A/B queued under `docs/NOW.md` (`docs/MULTIHOP_ATTENTION.md`) |
 | Conformal LR damping | `--conformal-lr` / `conformal_lr` | ON (`1`, exp `1.0`) | AdamW segments CPU+CUDA (`wubu_adamw_range_conformal`, `wubu_t_adamw_kernel`) | GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
 | Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
+| Poincare-ball InfoNCE/SupCon auxiliary loss | `--ball-infonce-weight 0.05 --ball-infonce-temp 0.2 --ball-infonce-stride 8` | ON (`0.05`, `0.2`, `8`) | final RMSNorm states, CPU+CUDA | deterministic gate EH passes; GPU A/B queued (`docs/BALL_INFONCE.md`) |
 | On-manifold ball flow matching aux | `--ball-flow-weight` / `ball_flow_weight` | ON (`0.02`, steps 4, noise 0.05) | hidden-state aux, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_FLOW_MATCHING.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
@@ -110,20 +111,26 @@ remapped to the destination slots.
   the checkpoint format still loads through the normal `--resume` path.
 - All-on backward fixes (2026-12-31): curvature transport compacts out-of-ball
   source rows before the log map with the matching backward
-  (`tests/test_wubu_space.c`); Einstein midpoint readout has a backward and
-  compacts head inputs to the ball; the obsolete FFN trailing-row mask was
-  removed now that the curvature router has its own block; the MoE
-  load-balance aux loss is included in the loss when its gradient is applied;
-  the product-head-split Euclidean heads use `sqrt(c_h)`; the Huginn prelude
-  keeps the live chain gradient when no detached pre-loop is active.
-  `test_ball_ssm` (267/0) and the all-on model composition FD drops from
-  ~1.9e-1 to the isolated-core gate floor (`hybrid_ssm_model_fd_max_abs`
-  9.06e-7).
+  (`tests/test_wubu_space.c`, including the `dc_from`/`dc_to` FD terms);
+  Einstein midpoint readout has an exact backward, compacts head inputs to the
+  ball, and returns the curvature gradient `dc` (propagated to the layer
+  curvature alpha); the obsolete FFN trailing-row mask was removed now that
+  the curvature router has its own block; the MoE load-balance aux loss is
+  included in the loss when its gradient is applied; the product-head-split
+  Euclidean heads use `sqrt(c_h)`; the Huginn prelude keeps the live chain
+  gradient when no detached pre-loop is active.
+  `test_ball_ssm` (270/0) runs the isolated-core FD
+  (`hybrid_ssm_model_fd_max_abs` 9.06e-7) plus an all-on differentiable-subset
+  FD over the layer curvature alpha (`allon_model_fd_alpha_c_max_abs`
+  1.84e-2 -> 7.46e-5) and per-head curvature
+  (`allon_model_fd_alpha_c_heads_max_abs` 4.20e-6).
 - `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
-  gradient check (1e-5 threshold unchanged): all-on geometric designs include
-  non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)
-  where a finite-difference gradient is not defined. Its nested-checkpoint control
-  now pins `nested_balls=1` explicitly because the preset defaults to `2`.
+  gradient check (1e-5 threshold unchanged): the all-on preset includes
+  non-smooth/stop-gradient forward paths (curvature router / top-1 MoE argmax
+  routing, Huginn truncated BPTT) where a finite-difference gradient is not
+  defined. The separate all-on differentiable-subset FD keeps Einstein readout,
+  layer transport, product head split and nested balls on. Its nested-checkpoint
+  control now pins `nested_balls=1` explicitly because the preset defaults to `2`.
 
 ## Live retrain (from scratch, all-on defaults)
 
@@ -135,3 +142,29 @@ remapped to the destination slots.
 - Live daemon then resumed the fresh all-on checkpoint through the streaming
   parquet path: step 59,804, train loss 1.4283, 2,374.7 tok/s, finite loss,
   checkpoint saved atomically.
+
+## Audit fixes (2027-01-01, all verified by tests)
+
+- **Curvature router FFN tail mask removed.** The backward pass (`seq_forward_backward_impl`)
+  and the generate path (`wubu_step_token`) still zeroed the last
+  `WUBU_CURV_ROUTER_PAD_ROWS` (4) SwiGLU channels whenever `curv_router != 0`.
+  The router has its own `lo_curv_router` block, so those rows are live: the
+  masks are deleted, and `tests/test_all_designs_on.c` asserts the tail channels
+  receive gradients and change logits.
+- **Duplicate `wubu_nest_rot_init` call removed.** Init called it twice (once
+  before the shell curvature init on the same layer). The rotation is canonical
+  identity so nothing was nondeterministic, but init is now single-shot; the
+  test checks same-seed bitwise determinism.
+- **Shell router runtime accounting.** `cfg.shell_router` was on while the
+  streaming path never fit a table, so the flag alone claimed the design active.
+  `wubu_step_token` now counts fitted-table hits vs no-table skips
+  (`wubu_model_shell_router_hits()` / `wubu_model_shell_router_skips()`), and the
+  ball_linsep tests assert a skip without a table and a hit after
+  `wubu_shell_router_fit` + `wubu_state_install_shell_router`.
+- **Huginn degradation is reported.** Small models auto-disable Huginn;
+  `wubu_init` now emits a stderr warning and sets `WuBuModel.huginn_active`
+  (`n_layers < 3 || n_loops < 2` → 0), and the test checks both tiny (off) and
+  base (on).
+- **No unmatched win claim.** `val BPC 3.8358` above is an absolute all-on
+  integration smoke number; no matched off-preset control exists, so it is not
+  an A/B win.
