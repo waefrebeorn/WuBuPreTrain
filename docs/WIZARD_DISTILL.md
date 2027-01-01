@@ -148,6 +148,19 @@ It rejects a synthetic old-style report where distillation moved `student_bpc`
 from `2.0109` to `4.4133` without a rollback, and accepts the restored report
 where `student_bpc == merge_bpc`.
 
+### Curvature-gradient fix that restored Gate AJ (2026-12-31)
+
+With all designs on, `product_head_split` gives heads `0..K-1` a fixed
+`c_h = 1e-9`. The attention backward still accumulated those heads' `d_c_h`
+into the learnable layer curvature, where a `1 / (2 c_h)` term multiplied the
+curvature gradient by ~1e9 (measured: analytic gradient 4.5e9 vs finite
+difference -0.005 on `alpha_c`). Global gradient clipping then scaled every
+other gradient to ~1e-11 and training stalled. Commit `61c60cc` zeroes those
+fixed-curvature split heads' `d_c_h` before alpha propagation (they have no
+curvature parameter). Gate AJ was `status=-1`, `agreement=0.1595`,
+`cont=0.1875`; it now reports `status=0`, `agreement=1.0000`,
+`bpc_gain=3.6976`, `bpc_gap=0.0023`, `cont=1.0000`.
+
 ## Measured warm-start regression (before / after)
 
 Tiny `d_model=64` checkpoint trained 40 steps on a 67,600-byte corpus,
