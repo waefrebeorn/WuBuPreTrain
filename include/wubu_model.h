@@ -293,6 +293,12 @@ typedef struct WuBuConfig {
     float    geodesic_tau_min;         /* lower clamp for the learned tau */
     float    geodesic_tau_max;         /* upper clamp for the learned tau */
     float    geodesic_max_dist2;       /* squared-geodesic-distance clamp for logits */
+    /* Poincare-ball InfoNCE/SupCon contrastive auxiliary objective over the
+     * final hidden states.  Anchor t is paired with t+stride inside the same
+     * document; negatives are the other sampled anchors of that document. */
+    float    ball_infonce_weight;      /* auxiliary loss weight (0 disables) */
+    float    ball_infonce_temp;        /* InfoNCE temperature tau (> 0) */
+    uint32_t ball_infonce_stride;      /* anchor/positive stride in tokens */
     /* On-manifold ball flow-matching auxiliary objective (all-designs default ON). */
     float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
     uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */

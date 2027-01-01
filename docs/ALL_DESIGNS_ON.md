@@ -35,6 +35,7 @@ reported evidence, not as a gate.
 | Causal windowed-graph multi-hop attention | `--ball-hops` / `ball_hops` | ON (`2`, edge window 1, tau 0.5) | embedding-boundary graph block + ball-attention hook, CPU+CUDA | deterministic propagation 55/55; GPU A/B queued under `docs/NOW.md` (`docs/MULTIHOP_ATTENTION.md`) |
 | Conformal LR damping | `--conformal-lr` / `conformal_lr` | ON (`1`, exp `1.0`) | AdamW segments CPU+CUDA (`wubu_adamw_range_conformal`, `wubu_t_adamw_kernel`) | GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
 | Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
+| Poincare-ball InfoNCE/SupCon auxiliary loss | `--ball-infonce-weight 0.05 --ball-infonce-temp 0.2 --ball-infonce-stride 8` | ON (`0.05`, `0.2`, `8`) | final RMSNorm states, CPU+CUDA | deterministic gate EH passes; GPU A/B queued (`docs/BALL_INFONCE.md`) |
 | On-manifold ball flow matching aux | `--ball-flow-weight` / `ball_flow_weight` | ON (`0.02`, steps 4, noise 0.05) | hidden-state aux, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_FLOW_MATCHING.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
