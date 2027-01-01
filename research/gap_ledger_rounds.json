@@ -1,5 +1,13 @@
 [
   {
+    "round": 2,
+    "lane": "swarm-l275-gap-round-2",
+    "date": "2026-12-31",
+    "summary": "Previous-round accounting: 0/10 round-1 cards have a matched-token A/B measurement (0 wins, 0 losses, 10/10 unmeasured); no card is claimed and all remain open in the ledger. Round 2 emits 10 new research cards (research/math_cards_gaps_2.json) covering the next 10 uncovered G7 gaps, led by native_window_tokens, early_consistency_256k, max_generation_tokens, stream_ring_bounded and stream_throughput_tok_s. Ledger at this round: 70 gaps total, 12 fail, 55 unmeasured, 2 pass, 1 measured.",
+    "wins": [],
+    "losses": []
+  },
+  {
     "round": 0,
     "lane": "prior rounds (main history before swarm-l225-gap-round-1)",
     "date": "2026-12-31",
