@@ -45,12 +45,39 @@ typedef struct {
     int      hyp_evict;        /* 0 = fixed rho; 1 = hyperbolic-distance KV eviction score (W2500-1452) */
     double   mix_scale;        /* <=0 means 1.0; >0 scales attn output (W2500-1355) */
     double  *d_mix_scale;      /* optional scalar gradient accum for mix_scale in backward */
+    /* Attention entropy collapse guard (WuBuMath attnentropy/attnfrobenius
+     * invariants). Entropy H = -sum p_i log p_i: uniform = log N, one-hot = 0.
+     * The floor hinges only rows whose H drops below it; 0/0 disables. */
+    double   attn_entropy_floor;  /* per-head entropy floor (nats); <=0 = off */
+    double   attn_entropy_weight; /* hinge penalty coefficient; <=0 = off */
     uint32_t hop_hops;         /* 0 = disabled, >0 = causal windowed-graph hops */
     uint32_t hop_edge_window;  /* positions spanned by one graph edge (>0 when hops>0) */
     double   hop_tau;          /* hop softmax temperature (>0) */
     double   hop_geo_scale;    /* squared-distance weight (>=0) */
     double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
 } WuBuBallAttnCfg;
+
+/* Per-head attention entropy + Frobenius uniformity telemetry.
+ *   entropy         mean over (t,h) query rows of H (nats)
+ *   frob_uniformity mean over rows of sum_i (p_i - 1/N)^2  (0 at uniform)
+ *   collapse_rows   rows in which at least one head fell below the floor
+ *   per_head_*      same means split by head */
+typedef struct {
+    double entropy;
+    double frob_uniformity;
+    double hinge_sum;
+    double hinge_mean;
+    size_t rows;
+    size_t collapse_rows;
+    uint32_t n_heads;
+    double per_head_entropy[WUBU_BALL_ATTN_MAX_HEADS];
+    double per_head_frob[WUBU_BALL_ATTN_MAX_HEADS];
+} WuBuBallAttnEntropy;
+
+/* Single-row entropy and Frobenius uniformity from a probability vector. */
+void wubu_ball_attn_row_entropy(const double *p, int nslots,
+                                double *out_entropy,
+                                double *out_frob_uniformity);
 
 /* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */
 typedef struct {
@@ -63,6 +90,10 @@ typedef struct {
 } WuBuBallAttnSlotState;
 
 typedef struct WuBuBallAttnCache WuBuBallAttnCache;
+
+/* Telemetry collected by the last forward pass on this cache. */
+int  wubu_ball_attn_entropy_stats(const WuBuBallAttnCache *cache,
+                                  WuBuBallAttnEntropy *out);
 
 double wubu_ball_attn_curvature(double c_min, double c_max, double alpha_c);
 double wubu_ball_attn_curvature_deriv(double c_min, double c_max, double alpha_c);

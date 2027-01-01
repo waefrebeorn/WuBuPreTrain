@@ -163,6 +163,9 @@ typedef struct WuBuGpuTrainStats {
     unsigned long long d2h_bytes; /* cumulative device->host staging */
     size_t device_bytes;       /* persistent device residency (params+state+acts) */
     bool on_device;            /* true when the last step executed on device */
+    uint64_t attn_collapse_rows; /* attention entropy rows below floor (last fwd) */
+    double attn_entropy;         /* mean per-head attention entropy (nats) */
+    double attn_frob_uniformity; /* mean per-head Frobenius uniformity */
 } WuBuGpuTrainStats;
 
 /* Returns 1 when the active backend can train this model config on device,

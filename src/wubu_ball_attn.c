@@ -1161,6 +1161,11 @@ struct WuBuBallAttnCache {
     float  *rrms_q, *rrms_k;
     double *th_cap;
     float  *y_raw;
+    /* attention entropy telemetry (populated when the entropy floor is set) */
+    double ent_sum, frob_sum, hinge_sum;
+    size_t ent_rows, collapse_rows;
+    double *ent_head;   /* [H] per-head entropy sums */
+    double *frob_head;  /* [H] per-head Frobenius uniformity sums */
     /* MLA payload (non-NULL when this cache was produced by the MLA path). */
     WuBuMlaAttnCache *mla;
 };
@@ -1196,7 +1201,58 @@ void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
     free(c->rrms_k);
     free(c->th_cap);
     free(c->y_raw);
+    free(c->ent_head);
+    free(c->frob_head);
     free(c);
+}
+
+/* Single posterior row: Shannon entropy (nats) and Frobenius uniformity
+ * distance sum_i (p_i - 1/N)^2. Uniform -> H = log N, frob = 0;
+ * one-hot -> H = 0, frob = 1 - 1/N. */
+void wubu_ball_attn_row_entropy(const double *p, int nslots,
+                                double *out_entropy,
+                                double *out_frob_uniformity)
+{
+    double H = 0.0, f = 0.0;
+    if (p && nslots > 0) {
+        double inv_n = 1.0 / (double)nslots;
+        for (int i = 0; i < nslots; i++) {
+            double pi = p[i];
+            if (pi < 0.0) pi = 0.0;
+            if (pi > 1e-30) H -= pi * log(pi);
+            double dev = pi - inv_n;
+            f += dev * dev;
+        }
+    }
+    if (out_entropy) *out_entropy = H;
+    if (out_frob_uniformity) *out_frob_uniformity = f;
+}
+
+int wubu_ball_attn_entropy_stats(const struct WuBuBallAttnCache *cache,
+                                 WuBuBallAttnEntropy *out)
+{
+    if (!cache || !out) return WBA_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    out->n_heads = (uint32_t)cache->H;
+    out->rows = cache->ent_rows;
+    out->collapse_rows = cache->collapse_rows;
+    out->frob_uniformity = (cache->ent_rows > 0u)
+        ? (cache->frob_sum / (double)cache->ent_rows) : 0.0;
+    out->entropy = (cache->ent_rows > 0u)
+        ? (cache->ent_sum / (double)cache->ent_rows) : 0.0;
+    out->hinge_sum  = cache->hinge_sum;
+    /* normalised over every (t,h) row, matching the backward gradient scale */
+    out->hinge_mean = (cache->T > 0u && cache->H > 0u)
+        ? (cache->hinge_sum / ((double)cache->T * (double)cache->H)) : 0.0;
+    double per_head_rows = (cache->H > 0u)
+        ? ((double)cache->ent_rows / (double)cache->H) : 0.0;
+    for (size_t h = 0; h < cache->H && h < WUBU_BALL_ATTN_MAX_HEADS; h++) {
+        out->per_head_entropy[h] = (per_head_rows > 0.0)
+            ? (cache->ent_head[h] / per_head_rows) : 0.0;
+        out->per_head_frob[h] = (per_head_rows > 0.0)
+            ? (cache->frob_head[h] / per_head_rows) : 0.0;
+    }
+    return WBA_OK;
 }
 
 static WuBuTileConfig wba_tile_cfg(void)
@@ -1417,6 +1473,11 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
     cache->knest  = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
     cache->vnest  = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
     cache->p      = (float *)malloc(T * H * max_slots * sizeof(float));
+    const bool ent_track = (cfg->attn_entropy_floor > 0.0);
+    if (ent_track) {
+        cache->ent_head  = (double *)calloc(H, sizeof(double));
+        cache->frob_head = (double *)calloc(H, sizeof(double));
+    }
     if (cfg->qk_norm) {
         cache->Uq_raw = (float *)malloc(TD * sizeof(float));
         cache->Uk_raw = (float *)malloc(TD * sizeof(float));
@@ -1445,6 +1506,7 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
         !cache->k || !cache->v || !cache->y || !cache->p ||
         (cfg->qk_norm && (!cache->Uq_raw || !cache->Uk_raw || !cache->rrms_q || !cache->rrms_k)) ||
         (cfg->score_softcap > 0.0 && !cache->th_cap) ||
+        (ent_track && (!cache->ent_head || !cache->frob_head)) ||
         (cache->nnest && (!cache->knest || !cache->vnest))) {
         rc = WBA_ERR_ALLOC;
     }
@@ -1634,6 +1696,26 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
                 }
                 for (int i = 0; i < nslots; i++) pstore[i] = (float)pw[i];
 
+                if (ent_track && nslots >= 2) {
+                    double Hrow = 0.0, frow = 0.0;
+                    double inv_n = 1.0 / (double)nslots;
+                    for (int i = 0; i < nslots; i++) {
+                        double pi = pw[i];
+                        if (pi > 1e-30) Hrow -= pi * log(pi);
+                        double dev = pi - inv_n;
+                        frow += dev * dev;
+                    }
+                    cache->ent_sum  += Hrow;
+                    cache->frob_sum += frow;
+                    cache->ent_head[h]  += Hrow;
+                    cache->frob_head[h] += frow;
+                    cache->ent_rows++;
+                    if (Hrow < cfg->attn_entropy_floor) {
+                        cache->collapse_rows++;
+                        cache->hinge_sum += cfg->attn_entropy_floor - Hrow;
+                    }
+                }
+
                 if (euc) {
                     float *yt = cache->y + t * D + h * DH;
                     for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
@@ -1757,6 +1839,7 @@ static void wba_row_bwd(const WuBuBallAttnCfg *cfg, int euc, int nslots,
                         const double *prow,
                         const double *thcap_row,
                         const double *mp_row,
+                        double ent_scale, double ent_floor,
                         double *dqt,
                         double *dp,
                         double *dbeta_out,
@@ -1765,6 +1848,15 @@ static void wba_row_bwd(const WuBuBallAttnCfg *cfg, int euc, int nslots,
     const size_t DH = (size_t)cfg->d_head;
     const double inv_sqD = 1.0 / sqrt((double)DH);
     const bool soft = (cfg->score_softcap > 0.0);
+    double ent_H = 0.0;
+    bool ent_on = (ent_scale > 0.0);
+    if (ent_on) {
+        for (int i = 0; i < nslots; i++) {
+            double pi = prow[i];
+            if (pi > 1e-30) ent_H -= pi * log(pi);
+        }
+        if (!(ent_H < ent_floor)) ent_on = false;
+    }
 
     if (euc) {
         for (int i = 0; i < nslots; i++) dp[i] = wba_dot(dyt, vp[i], DH);
@@ -1775,6 +1867,10 @@ static void wba_row_bwd(const WuBuBallAttnCfg *cfg, int euc, int nslots,
         for (int i = 0; i < nslots; i++) sum_pdp += prow[i] * dp[i];
         for (int i = 0; i < nslots; i++) {
             double ds = prow[i] * (dp[i] - sum_pdp);
+            if (ent_on) {
+                double pi = prow[i];
+                ds += ent_scale * pi * (log(pi > 1e-30 ? pi : 1e-30) + ent_H);
+            }
             if (soft && thcap_row) ds *= (1.0 - thcap_row[i] * thcap_row[i]);
             double qk = wba_dot(qt, kp[i], DH);
             *dbeta_out += ds * qk * inv_sqD;
@@ -1802,6 +1898,10 @@ static void wba_row_bwd(const WuBuBallAttnCfg *cfg, int euc, int nslots,
     for (int i = 0; i < nslots; i++) sum_pdp += prow[i] * dp[i];
     for (int i = 0; i < nslots; i++) {
         double ds = prow[i] * (dp[i] - sum_pdp);
+        if (ent_on) {
+            double pi = prow[i];
+            ds += ent_scale * pi * (log(pi > 1e-30 ? pi : 1e-30) + ent_H);
+        }
         if (soft && thcap_row) ds *= (1.0 - thcap_row[i] * thcap_row[i]);
         double dbeta_h = 0.0;
         wba_geo_score_bwd(c_h, beta_h, qt, kp[i], DH, ds,
@@ -1982,6 +2082,11 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     const float *y_pre = (cfg->attn_diff && (H % 2u) == 0u && cache->y_raw) ? cache->y_raw : cache->y;
 
     /* Stream per-query tiles. */
+    const bool ent_pen_on = (cfg->attn_entropy_weight > 0.0 &&
+                             cfg->attn_entropy_floor > 0.0);
+    const double ent_scale = ent_pen_on
+        ? (cfg->attn_entropy_weight / ((double)T * (double)H)) : 0.0;
+    const double ent_floor = cfg->attn_entropy_floor;
     size_t qtile = (size_t)wba_tun()->query_tile;
     for (size_t t0 = 0; t0 < T; t0 += qtile) {
         size_t t1 = t0 + qtile;
@@ -2092,7 +2197,8 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
 
                 wba_row_bwd(cfg, euc ? 1 : 0, nslots, c_h, beta_h,
                             qt, kp, vp, dkp, dvp, dyt, pw,
-                            thcap_row, mp_row, dq + t * D + h * DH, dp,
+                            thcap_row, mp_row, ent_scale, ent_floor,
+                            dq + t * D + h * DH, dp,
                             &dbeta[h], &dch[h]);
             }
         }
