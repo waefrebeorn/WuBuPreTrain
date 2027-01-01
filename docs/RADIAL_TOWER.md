@@ -73,7 +73,7 @@ match or beat BPC at no higher cost.
   (`ctx_len*K`, control only) are serialized in `collect_model_tensors`, with
   KV keys `radial_tower`, `radial_tower_levels`; width-growth copies the block
   (`wubu_grow_width`).
-- Regression gate **EI** (`scripts/wubu_regression_eval.sh`,
+- Regression gate **FN** (`scripts/wubu_regression_eval.sh`,
   `tests/test_radial_tower.c`): bounds/monotonicity, finite-difference
   backward for both arms, live-path gradient, zero-projection identity
   (feature arm with a zero projection reproduces the feature-off loss) and
