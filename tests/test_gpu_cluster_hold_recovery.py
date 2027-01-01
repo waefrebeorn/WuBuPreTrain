@@ -159,6 +159,19 @@ def _commit(root: Path, message: str) -> None:
 
 
 class HoldRecoveryTests(unittest.TestCase):
+    def test_default_quota_does_not_cap_weekly_sessions_at_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            supervisor = ClusterSupervisor(
+                root, state_dir, backends=FakeBackend(), clock=FakeClock(0.0)
+            )
+            quota = supervisor.coordinator.quota.quotas
+            for provider in ("kaggle_dual_t4", "colab_t4"):
+                self.assertGreater(quota[provider].max_sessions, 2)
+                self.assertEqual(quota[provider].max_gpu_hours, 30.0)
+
     def test_held_provider_does_not_block_other_provider(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

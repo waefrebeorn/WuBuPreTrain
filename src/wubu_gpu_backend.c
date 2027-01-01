@@ -1273,11 +1273,15 @@ static double gpu_model_optimizer_step(WuBuModel *m, const double *grad,
     }
 
     /* Same bias-corrected moments and decoupled weight decay as the production
-     * CPU training loop, over the same parameter segments. The Muon paths
-     * orthogonalize the hidden matrices above and skip them here. */
-    wubu_model_adamw_update(m, grad, lr, clip_scale, &cfg,
-                            muon_active, use_riem_muon,
-                            mup_width_scale, 1.0, false);
+     * CPU training loop, over the same parameter segments, including the
+     * configured conformal LR damping and boundary-invariant clip so the GPU
+     * backend dispatch cannot silently fall back to the legacy update. The
+     * Muon paths orthogonalize the hidden matrices above and skip them here. */
+    wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, &cfg,
+                                      muon_active, use_riem_muon,
+                                      mup_width_scale, 1.0, false,
+                                      cfg.conformal_lr_exp,
+                                      cfg.max_tangent_norm);
     return gnorm;
 }
 
@@ -1310,6 +1314,15 @@ int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
         int create_rc = 0;
         WuBuGpuTrainer *tr = wubu_gpu_trainer_create(m, &create_rc);
         if (!tr) return (create_rc != 0) ? create_rc : -1;
+        const WuBuAdamWConfig cfg_default = wubu_adamw_config_default();
+        const WuBuAdamWConfig *ac = adamw_cfg ? adamw_cfg : &cfg_default;
+        const double c = (m->cfg.c_min_base > 0.0f)
+                             ? (double)m->cfg.c_min_base : 0.05;
+        const int geometric = (m->cfg.euclidean_mode == 0u);
+        (void)wubu_gpu_trainer_set_conformal(
+            tr, geometric ? 1 : 0, ac->conformal_lr_exp,
+            geometric ? 1 : 0, ac->max_tangent_norm, c,
+            ac->conformal_lr_floor);
         int rc_dev = wubu_gpu_trainer_step(tr, tokens, T, lr, grad_clip,
                                            adamw_cfg, out);
         if (rc_dev == 0) {
@@ -1440,17 +1453,20 @@ int wubu_gpu_trainer_set_recompute_loss(WuBuGpuTrainer *tr, int enabled)
 
 int wubu_gpu_trainer_set_conformal(WuBuGpuTrainer *tr, int conformal_lr,
                                    double conformal_lr_exp, int clip_boundary,
-                                   double max_tangent_norm, double curvature)
+                                   double max_tangent_norm, double curvature,
+                                   double conformal_lr_floor)
 {
 #if defined(WUBU_USE_CUDA)
     if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
         return wubu_cuda_trainer_set_conformal(tr, conformal_lr,
                                                conformal_lr_exp, clip_boundary,
-                                               max_tangent_norm, curvature);
+                                               max_tangent_norm, curvature,
+                                               conformal_lr_floor);
     }
 #endif
     (void)tr; (void)conformal_lr; (void)conformal_lr_exp;
     (void)clip_boundary; (void)max_tangent_norm; (void)curvature;
+    (void)conformal_lr_floor;
     return -2;
 }
 

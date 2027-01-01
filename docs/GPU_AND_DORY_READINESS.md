@@ -114,7 +114,7 @@ Observed results on this host:
 | File | Fix |
 |---|---|
 | `src/wubu_gpu_backend.c` | Guarded `wubu_gpu_model_train_step` + `gpu_model_adamw_step` with `#if !defined(WUBU_GPU_STANDALONE)` so the standalone `libwubu_gpu.a` no longer has an unresolved `wubu_seq_forward_backward` reference. Production `wubu_fast` builds unchanged. |
-| `scripts/build_wubu_gpu.sh` | Downloads standalone backend with `-DWUBU_GPU_STANDALONE`; `--mode cpu` and `--mode cpu --san` now link and pass. |
+| `scripts/build_wubu_gpu.sh` | Downloads standalone backend with `-DWUBU_GPU_STANDALONE`; `--mode cpu` and `--mode cpu --san` now link and pass; host objects now include `src/wubu_hierarchy_spans.c` so the CUDA kernel's `wubu_hierarchy_span_pairs` resolves in `libwubu_gpu.a` (entail-cone 60c08d6). Gate DB fails if any `wubu_*` call in `src/wubu_gpu_kernels.cu` is not defined in the device TU, an inline header, or the linked host objects. |
 | `Makefile` | Added `wubu_gpu` target (`WUBU_GPU_MODE ?= auto`) so `tools/gpu_full_send/remote_bootstrap.sh` finds a real GPU target instead of falling through. |
 | `scripts/wubu_dory_ripper.py` | `ensure_parent_dir()` for `--out`; `--offline-self-test` / `--live-probe` no longer fail when `checkpoints/` does not exist, and a pre-existing output checkpoint is no longer deleted by the self-test. |
 | `scripts/wubu_aether_sync_gate.py` | Added `--self-test` (offline evaluator + planted-failure contract test, no C binary/curator needed). |

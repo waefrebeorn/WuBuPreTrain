@@ -145,6 +145,47 @@ static void tiny_model_params(WuBuModel *m, size_t idx, double x)
     m->step = 1u;
 }
 
+static void test_out_of_ball_floor(void)
+{
+    const double c = 0.05;
+    const double floor = 0.05;
+    CHECK(fabs(wubu_riem_conformal_lr_scale_min(c, 10.0, 1.0, floor) - floor)
+              < 1e-12,
+          "out-of-ball conformal factor clamps to the configured floor");
+
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.ctx_len = 16u;
+    cfg.riem_embed_adam = 0u;
+    cfg.euclidean_mode = 0u;
+    WuBuModel m0, mo;
+    CHECK(wubu_init(&m0, &cfg, 17u) == 0, "model init floor origin");
+    CHECK(wubu_init(&mo, &cfg, 17u) == 0, "model init floor outside ball");
+    if (g_fail > 0) return;
+
+    const size_t idx = m0.off_emb + 5u;
+    tiny_model_params(&m0, idx, 0.0);
+    tiny_model_params(&mo, idx, 10.0); /* outside ball: 10 > sqrt(1/c) */
+    double *grad = (double *)calloc(m0.n_params, sizeof(double));
+    if (!grad) { g_fail++; return; }
+    grad[idx] = 0.1;
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    ac.weight_decay = 0.0;
+    ac.conformal_lr_floor = floor;
+
+    wubu_model_adamw_update_conformal(&m0, grad, 0.01, 1.0, &ac, false, false,
+                                      1.0, 1.0, false, 1.0, 100.0);
+    wubu_model_adamw_update_conformal(&mo, grad, 0.01, 1.0, &ac, false, false,
+                                      1.0, 1.0, false, 1.0, 100.0);
+    double d0 = (double)m0.params[idx] - 0.0;
+    double d_out = (double)mo.params[idx] - 10.0;
+    CHECK(d_out < 0.0, "out-of-ball parameter still moves (not frozen)");
+    CHECK(fabs(d_out / d0 - floor) < 1e-3,
+          "out-of-ball update uses the configured LR floor");
+    free(grad);
+    wubu_free(&m0);
+    wubu_free(&mo);
+}
+
 static void test_live_cpu_update_path(void)
 {
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
@@ -186,9 +227,13 @@ static void test_live_cpu_update_path(void)
     double d0 = (double)m0.params[idx] - 0.0;
     double dh = (double)mh.params[idx] - r_half;
     double dn = (double)mn.params[idx] - r_near;
+    double f_half = wubu_riem_conformal_lr_scale_min(c, r_half, exp, 0.0);
+    double f_near = wubu_riem_conformal_lr_scale_min(c, r_near, exp, 0.0);
     CHECK(d0 < 0.0, "origin parameter moves opposite the gradient");
-    CHECK(fabs(dh / d0 - 0.75) < 1e-3, "half-radius actual update is 0.75x origin");
-    CHECK(fabs(dn / d0 - 0.0975) < 1e-3, "0.95-radius actual update is 0.0975x origin");
+    CHECK(fabs(dh / d0 - f_half) < 1e-3,
+          "live half-radius update matches the library conformal factor");
+    CHECK(fabs(dn / d0 - f_near) < 1e-3,
+          "live 0.95-radius update matches the library conformal factor");
 
     /* Boundary-invariant clip in the live update path: opt_m holds
      * (1-beta1) * g_clipped, so the clipped Euclidean gradient can be
@@ -232,9 +277,18 @@ static void test_live_cpu_update_path(void)
         double *g2 = (double *)calloc(ma.n_params, sizeof(double));
         if (g2) {
             g2[idx] = gsmall;
-            wubu_model_adamw_update(&ma, g2, 1e-3, 1.0, &ac, false, false, 1.0, 1.0, false);
-            wubu_model_adamw_update_conformal(&mb, g2, 1e-3, 1.0, &ac, false, false,
-                                              1.0, 1.0, false, 0.0, 0.0);
+            /* Independent analytic reference for one AdamW step at step=1,
+             * embedding segment (no weight decay): m_hat = g, v_hat = g^2,
+             * so p_new = p - lr * g / (|g| + eps) = p - lr for g > 0. */
+            const double lr_legacy = 1e-3;
+            double expect_legacy = 0.25 - lr_legacy;
+            wubu_model_adamw_update(&ma, g2, lr_legacy, 1.0, &ac, false, false,
+                                    1.0, 1.0, false);
+            wubu_model_adamw_update_conformal(&mb, g2, lr_legacy, 1.0, &ac,
+                                              false, false, 1.0, 1.0, false,
+                                              0.0, 0.0);
+            CHECK(fabs((double)ma.params[idx] - expect_legacy) < 1e-6,
+                  "legacy update matches the independent AdamW reference");
             CHECK(memcmp(ma.params, mb.params, ma.n_params * sizeof(float)) == 0,
                   "disabled conformal terms leave the legacy update unchanged");
             CHECK(memcmp(ma.opt_m, mb.opt_m, ma.n_params * sizeof(float)) == 0,
@@ -258,6 +312,7 @@ int main(void)
     test_conformal_lr_scale();
     test_boundary_invariant_clip();
     test_live_cpu_update_path();
+    test_out_of_ball_floor();
     printf("\n=== Results: %d passed, %d failed ===\n", g_pass, g_fail);
     printf("METRIC conformal_opt_pass=%d conformal_opt_fail=%d\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;
