@@ -112,13 +112,17 @@ double wubu_st_nest_next_frame_top1(const float *pred, const float *frames,
                                     uint32_t T, uint32_t d_frame);
 void   wubu_st_nest_efficiency(const WuBuSTNest *st, WuBuSTNestEfficiency *out);
 
-/* CUDA path (compiled into the GPU kernel archive; declared always). */
+/* CUDA path (compiled into the GPU kernel archive; declared always).
+ * `params` points at one WuBu-S/WuBu-T level block (see the layout in
+ * src/wubu_st_nest.c); `bnd_off` is the element offset of the boundary
+ * sub-manifold block inside it. The kernels run the level transition up to the
+ * intra-level tangent flow (rotation and inter-level map stay host side). */
 int wubu_cuda_st_nest_level_fwd_f32(int rows, int dim, int n_bound,
-                                    int euclid, int rotate,
+                                    int euclid, int bnd_off,
                                     const float *params, size_t params_len,
                                     const float *u, float *out);
 int wubu_cuda_st_nest_level_bwd_f32(int rows, int dim, int n_bound,
-                                    int euclid, int rotate,
+                                    int euclid, int bnd_off,
                                     const float *params, size_t params_len,
                                     const float *u, const float *dout,
                                     float *du, float *dparams);

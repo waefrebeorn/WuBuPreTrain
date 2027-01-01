@@ -37,6 +37,7 @@ reported evidence, not as a gate.
 | Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
 | Poincare-ball InfoNCE/SupCon auxiliary loss | `--ball-infonce-weight 0.05 --ball-infonce-temp 0.2 --ball-infonce-stride 8` | ON (`0.05`, `0.2`, `8`) | final RMSNorm states, CPU+CUDA | deterministic gate EH passes; GPU A/B queued (`docs/BALL_INFONCE.md`) |
 | On-manifold ball flow matching aux | `--ball-flow-weight` / `ball_flow_weight` | ON (`0.02`, steps 4, noise 0.05) | hidden-state aux, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_FLOW_MATCHING.md`) |
+| Dual-nested spatio-temporal WuBu nest (WuBu-S + WuBu-T) | `WuBuOmniUnifyCfg.st_nest` / `st_nest` | ON (`1`) | multimodal omni live path (video + audio frame latents), C11 + CUDA level kernels | CPU synthetic slice: next-frame MSE 0.176616 vs 0.175043 control (not a win); real-slice GPU A/B queued (`docs/ST_NEST.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own

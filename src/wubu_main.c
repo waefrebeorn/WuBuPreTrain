@@ -5299,6 +5299,13 @@ static int run_omni_unify_mode(uint64_t seed)
            "video=%u action=%u json_ok=%d rc=%d\n",
            h.n_steps, ntok, h.n_text_items, h.n_image_items, h.n_audio_items,
            h.n_video_items, h.n_action_items, jrc == 0 ? 1 : 0, rc);
+    {
+        uint32_t stf = 0u, stc = 0u;
+        double stmse = 0.0;
+        (void)wubu_omni_live_st_nest_stats(&h, &stf, &stc, &stmse);
+        printf("[WuBu OMNI-UNIFY ST-NEST] on=%d frames=%u calls=%u next_frame_mse=%.5f\n",
+               h.st_nest_on, stf, stc, stmse);
+    }
     wubu_omni_live_free(&h);
     return (rc == 0 && jrc == 0 && ntok > 0u) ? 0 : 1;
 }

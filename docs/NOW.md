@@ -159,3 +159,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
 - swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
+- swarm_l392_math_nest_spatiotemporal_dual: GOAL G6 | OUTCOME neutral | METRIC g6_next_frame_mse_control_vs_design 0.175043 -> 0.176616 (CPU synthetic slice, not a win; FD+serialization+param-match 18/18; real video/audio + GPU A/B queued under needs-gpu) (worker-reported)
+
+## needs-gpu
+- st-nest real-slice + CUDA parity + matched-token A/B (slot-22 lane, commit 6832f38 + wiring):
+  `./wubu_fast --omni-unify` (ST-NEST on=1) then build the GPU archive and run
+  `wubu_cuda_st_nest_level_fwd_f32` / `_bwd_f32` parity against `test_wubu_st_nest`
+  on the RTX 5050; then a matched-token A/B of the live trainer with
+  `st_nest=1` vs `st_nest=0` reporting per-domain val BPC (all val sets + fineweb),
+  params, resident/disk bytes, energy/token and latency/token.
+  Real held-out video/audio slice is not in the worktree (`data/` has only
+  `atlas/atlas.json`); place a slice and run the same G6 metric functions
+  (`wubu_st_nest_latent_bpc`, `wubu_st_nest_next_frame_mse/top1`).
