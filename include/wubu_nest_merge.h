@@ -104,6 +104,53 @@ int wubu_nest_einstein_midpoint(const double *pts, const double *weights,
                                 size_t n, uint32_t dim, double c, double eps,
                                 double *out);
 
+/* ---- Geodesic / Einstein checkpoint midpoint blending ------------------- */
+/* Blend modes for wubu_nest_midpoint_blend(_multi). */
+#define WUBU_NEST_BLEND_ARITHMETIC 0
+#define WUBU_NEST_BLEND_EINSTEIN   1
+#define WUBU_NEST_BLEND_GEODESIC   2
+
+typedef struct {
+    uint64_t groups;            /* parameter row-groups examined            */
+    uint64_t geodesic_groups;   /* groups blended on the ball              */
+    uint64_t fallback_groups;   /* groups that fell back to arithmetic     */
+    double   alpha;             /* total weight placed on the peer(s)      */
+    double   max_bn2;           /* max c*||m||^2 over the blended groups   */
+    double   max_endpoint_bn2;  /* max c*||x||^2 over the input endpoints  */
+    double   max_path_excess;   /* max (d(a,m)+d(m,b)-d(a,b)) over groups  */
+    double   max_step_ratio;    /* max max(d(a,m),d(m,b)) / d(a,b)         */
+} WuBuNestMidpointReport;
+
+/* Constant-speed geodesic point gamma(alpha) on the Poincare ball B_c^d:
+ *   gamma(0) = a, gamma(1) = b, gamma(alpha) = exp_a(alpha * log_a(b)) and
+ *   d(a, gamma(t)) / d(a, b) == t (constant speed). Deterministic. */
+int wubu_nest_geodesic_point(double c, const double *a, const double *b,
+                             double alpha, size_t d, double *out);
+
+/* Blend n_points checkpoints group-by-group on the Poincare ball.  Each
+ * group is one row of group_dim parameters treated as a ball point in
+ * B_c^group_dim; weights are normalised internally.  EINSTEIN uses the
+ * alpha-weighted Einstein midpoint (wubu_riem_einstein_midpoint), GEODESIC
+ * folds constant-speed geodesic points (wubu_nest_geodesic_point), and
+ * ARITHMETIC is the (1-alpha)/alpha Euclidean mean.
+ *
+ * A group whose input endpoints are not ball-resident
+ * (c*||x||^2 >= max_bn2, or non-finite) falls back to the arithmetic blend
+ * and is counted in report->fallback_groups; never silently.  The blended
+ * group is projected back on-ball before it is written out. */
+int wubu_nest_midpoint_blend_multi(const float *const *points,
+                                   const double *weights, size_t n_points,
+                                   size_t n_params, size_t group_dim,
+                                   int mode, double c, double max_bn2,
+                                   float *out, WuBuNestMidpointReport *report);
+
+/* Two-checkpoint convenience wrapper: parent at weight (1-alpha), peer at
+ * weight alpha.  Writes n_params blended floats into out. */
+int wubu_nest_midpoint_blend(const float *parent, const float *peer,
+                             size_t n_params, size_t group_dim,
+                             int mode, double c, double alpha, double max_bn2,
+                             float *out, WuBuNestMidpointReport *report);
+
 /* Geodesic-RBF CKA between two shell anchor representations (possibly
  * different dimensions and curvatures; dimension-free via the Gram matrix). */
 double wubu_nest_geodesic_cka(size_t n,

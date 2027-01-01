@@ -985,3 +985,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
 
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
+- 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
