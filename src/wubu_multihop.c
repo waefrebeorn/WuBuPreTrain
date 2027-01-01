@@ -166,6 +166,51 @@ int wubu_multihop_forward(const WuBuMultihopCfg *cfg,
     return 0;
 }
 
+int wubu_multihop_step(const WuBuMultihopCfg *cfg,
+                       const float *window, size_t n, size_t D,
+                       float *out)
+{
+    if (!mh_valid(cfg, window, n, D) || !out || n == 0u) return -1;
+    if (cfg->hops == 0u) {
+        memcpy(out, window + (n - 1u) * D, D * sizeof(float));
+        return 0;
+    }
+    for (size_t i = 0; i < n * D; i++) {
+        if (!isfinite(window[i])) return -2;
+    }
+    double *p = (double *)malloc(n * sizeof(double));
+    double *score = (double *)malloc(n * sizeof(double));
+    double *y = (double *)calloc(D, sizeof(double));
+    if (!p || !score || !y) {
+        free(p); free(score); free(y);
+        return -3;
+    }
+    const size_t t = n - 1u;
+    mh_row_softmax(cfg, window, t, 0u, n, D, p, score);
+    for (size_t k = 0; k < n; k++) {
+        const float *xj = window + k * D;
+        for (size_t d = 0; d < D; d++) y[d] += p[k] * (double)xj[d];
+    }
+    if (cfg->ball_limit > 0.0) {
+        double r2 = 0.0;
+        for (size_t d = 0; d < D; d++) r2 += y[d] * y[d];
+        double r = sqrt(r2);
+        if (r > cfg->ball_limit) {
+            double s = (0.999 * cfg->ball_limit) / r;
+            for (size_t d = 0; d < D; d++) y[d] *= s;
+        }
+    }
+    for (size_t d = 0; d < D; d++) {
+        if (!isfinite(y[d])) {
+            free(p); free(score); free(y);
+            return -2;
+        }
+        out[d] = (float)y[d];
+    }
+    free(p); free(score); free(y);
+    return 0;
+}
+
 void wubu_multihop_backward(const WuBuMultihopCfg *cfg,
                             const WuBuMultihopCache *cache,
                             const float *d_out, size_t T,

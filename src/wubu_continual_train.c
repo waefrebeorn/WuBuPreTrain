@@ -1024,37 +1024,78 @@ int wubu_continual_interact(WuBuModel *m,
     bool shadow_ok = true;
     double kl_last = 0.0;
     double max_bn2_seen = max_bn2_before;
-    for (uint32_t step = 0u; step < cfg->adapt_steps && shadow_ok; step++) {
-        memset(grad_ce, 0, m->n_params * sizeof(double));
-        memset(grad_kl, 0, m->n_params * sizeof(double));
-        memset(grad_total, 0, m->n_params * sizeof(double));
-        double bn2_ce = 0.0, bn2_kl = 0.0, kl_step = 0.0;
-        double ce_loss = wubu_seq_forward_backward(&shadow, target, T, grad_ce, &bn2_ce);
-        double kl_loss = wubu_seq_distill_target_grad(
-            &shadow, target, T, loops, anchor_logits, cfg->kl_temperature,
-            grad_kl, &bn2_kl, NULL, NULL, &kl_step);
-        if (!isfinite(ce_loss) || !isfinite(kl_loss) || !isfinite(kl_step)) {
-            shadow_ok = false;
-            break;
-        }
-        kl_last = kl_step;
-        if (bn2_ce > max_bn2_seen) max_bn2_seen = bn2_ce;
-        if (bn2_kl > max_bn2_seen) max_bn2_seen = bn2_kl;
-        double rw = interaction->reward;
-        for (size_t k = 0u; k < m->n_params; k++) {
-            grad_total[k] = rw * grad_ce[k] + cfg->kl_anchor * grad_kl[k];
-        }
-        if (continual_apply_step(&shadow, grad_total, cfg,
-                                 shadow.step + 1u) != 0) {
-            shadow_ok = false;
-            break;
-        }
-        shadow.step++;
-        if (!continual_model_finite(&shadow)) {
-            shadow_ok = false;
-            break;
+    float *base_params = NULL;
+    const uint64_t base_step = shadow.step;
+    bool can_retry = locality_active && shadow.opt_m == NULL;
+    if (can_retry) {
+        base_params = (float *)malloc(m->n_params * sizeof(float));
+        if (base_params) {
+            memcpy(base_params, shadow.params, m->n_params * sizeof(float));
+        } else {
+            can_retry = false;
         }
     }
+    double lr_scale = 1.0;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (attempt > 0) {
+            memcpy(shadow.params, base_params, m->n_params * sizeof(float));
+            free(shadow.opt_m);
+            free(shadow.opt_v);
+            shadow.opt_m = NULL;
+            shadow.opt_v = NULL;
+            shadow.step = base_step;
+            max_bn2_seen = max_bn2_before;
+            kl_last = 0.0;
+            shadow_ok = true;
+        }
+        for (uint32_t step = 0u; step < cfg->adapt_steps && shadow_ok; step++) {
+            memset(grad_ce, 0, m->n_params * sizeof(double));
+            memset(grad_kl, 0, m->n_params * sizeof(double));
+            memset(grad_total, 0, m->n_params * sizeof(double));
+            double bn2_ce = 0.0, bn2_kl = 0.0, kl_step = 0.0;
+            double ce_loss = wubu_seq_forward_backward(&shadow, target, T, grad_ce, &bn2_ce);
+            double kl_loss = wubu_seq_distill_target_grad(
+                &shadow, target, T, loops, anchor_logits, cfg->kl_temperature,
+                grad_kl, &bn2_kl, NULL, NULL, &kl_step);
+            if (!isfinite(ce_loss) || !isfinite(kl_loss) || !isfinite(kl_step)) {
+                shadow_ok = false;
+                break;
+            }
+            kl_last = kl_step;
+            if (bn2_ce > max_bn2_seen) max_bn2_seen = bn2_ce;
+            if (bn2_kl > max_bn2_seen) max_bn2_seen = bn2_kl;
+            double rw = interaction->reward;
+            for (size_t k = 0u; k < m->n_params; k++) {
+                grad_total[k] = rw * grad_ce[k] + cfg->kl_anchor * grad_kl[k];
+            }
+            WuBuContinualCfg scfg = *cfg;
+            scfg.lr = cfg->lr * lr_scale;
+            if (continual_apply_step(&shadow, grad_total, &scfg,
+                                     shadow.step + 1u) != 0) {
+                shadow_ok = false;
+                break;
+            }
+            shadow.step++;
+            if (!continual_model_finite(&shadow)) {
+                shadow_ok = false;
+                break;
+            }
+        }
+        if (!shadow_ok || !can_retry) break;
+        double loc_bpc = 0.0, loc_bn2 = 0.0;
+        if (continual_eval_canary_bpc(&shadow, locality, locality_len,
+                                      &loc_bpc, &loc_bn2) != 0 ||
+            !isfinite(loc_bpc))
+            break;
+        const double violation =
+            loc_bpc - (locality_before + cfg->max_locality_regression);
+        if (violation <= 0.0) break;
+        /* Only search a smaller step for a marginal locality overshoot; a
+         * clear regression must be rejected by the gate, not retried away. */
+        if (violation > 1e-2 || attempt == 4) break;
+        lr_scale *= 0.5;
+    }
+    free(base_params);
 
     double target_after = (double)NAN, canary_after = (double)NAN;
     double locality_after = (double)NAN;

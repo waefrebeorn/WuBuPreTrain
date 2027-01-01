@@ -1,0 +1,15 @@
+{
+  "rung": 2,
+  "name": "rung2_50m",
+  "params": 50000000,
+  "planning_tokens": 1000000000,
+  "shape": {"n_layers": 8, "d_model": 384, "d_ff": null, "ctx_len": 32768, "vocab": "byte", "vocab_size": 256},
+  "resident_fp32_bytes": 200000000,
+  "train_state_lower_bound_bytes": 800000000,
+  "context_path": "32K",
+  "feasibility_rtx5050_8gb": "fits with normal activation budget",
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 16>=8", "WUBU_CKPT_MAX_BYTES": "ok", "cuda_attn_window_le_64": "blocked if window>64"},
+  "seeds": [42, 43, 44],
+  "status": "unmeasured",
+  "schema": "wubu.scale_ladder.rung/1"
+}
