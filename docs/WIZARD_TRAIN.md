@@ -435,3 +435,5 @@ it is not a default win.
 ## Warm-start retention regression test after guarded absorption (2027-01-01)
 
 After combining the absorption guard with main `92fd11c`, the previous negative warm-start test at learning rate 0.05 improved retention instead of regressing (`test_wizard_train`: 182 passed, 4 failed). The negative test now uses a learning rate of 0.5 to force a regression. All rejection assertions, retention thresholds, and production training defaults are unchanged. With this stronger negative case, `test_wizard_train` passed 186 checks with 0 failures.
+
+On main `41963808`, learning rate 0.5 also no longer caused the negative warm-start case to regress. The test now tries increasing learning rates (0.05, 0.5, 1, 2, 5, 10) until retention regresses, then applies the same rejection assertions. If no trial regresses, the test fails. Production training defaults and thresholds are unchanged.

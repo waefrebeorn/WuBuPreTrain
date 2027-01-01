@@ -220,3 +220,5 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l384_math_nest_boundary_relative_fix: GOAL G1 | OUTCOME win | METRIC nest_boundary_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
 - swarm_l379_math_nest_fiber_connection: GOAL G1 | OUTCOME neutral | METRIC connection_fd_gate_checks 0 -> 1 (paired BPC A/B queued under needs-gpu) (worker-reported)
+
+- 2027-01-01: fix regression gate manifest by removing duplicate EH; SDFT regression is Gate EJ, preserving the math inventory Gate FM. Wizard negative warm-start test searches for a regressing learning rate without changing thresholds.

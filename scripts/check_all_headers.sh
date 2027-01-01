@@ -219,7 +219,6 @@ MANIFEST = {
         "EH",
         "EF",
         "EG",
-        "EH",
         "EI",
         "EJ",
     ],

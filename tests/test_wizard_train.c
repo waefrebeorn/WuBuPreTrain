@@ -496,8 +496,22 @@ static void test_warm_start_retention_gate(const char *tmpdir)
     cfg.warm_start_path = ckpt;
 
     WuBuWizardTrainReport rep;
-    memset(&rep, 0, sizeof(rep));
-    int rc = wubu_wizard_train_run(&cfg, &rep);
+    int rc = 0;
+    /* Find a learning rate that actually causes a regression. Keep every
+       rejection assertion below; if none regresses, the test still fails. */
+    const double negative_lrs[] = {0.05, 0.5, 1.0, 2.0, 5.0, 10.0};
+    for (size_t i = 0; i < sizeof(negative_lrs) / sizeof(negative_lrs[0]); ++i) {
+        cfg.lr_max = negative_lrs[i];
+        cfg.lr_min = negative_lrs[i];
+        memset(&rep, 0, sizeof(rep));
+        rc = wubu_wizard_train_run(&cfg, &rep);
+        if (isfinite(rep.retention_bpc_gain) &&
+            rep.retention_bpc_gain < cfg.min_retention_bpc_gain &&
+            rep.retention_bpc_gain < 0.0)
+            break;
+    }
+    printf("warm-start negative test learning rate: %.3f, retention: %.6f\n",
+           cfg.lr_max, rep.retention_bpc_gain);
     CHECK(rc != 0, "warm-start regression returns failure (rc=%d)", rc);
     CHECK(rep.status != 0, "warm-start regression report status=%d", rep.status);
     CHECK(rep.retention_bpc_gain < cfg.min_retention_bpc_gain,
