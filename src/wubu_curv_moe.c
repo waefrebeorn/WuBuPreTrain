@@ -7,6 +7,7 @@
  */
 #include "wubu_curv_moe.h"
 #include "wubu_ball_moe.h"
+#include "wubu_fastpath.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -91,16 +92,12 @@ static double cm_sigmoid(double x)
 
 static double cm_dot(const double *a, const double *b, size_t n)
 {
-    double s = 0.0;
-    for (size_t i = 0; i < n; i++) s += a[i] * b[i];
-    return s;
+    return wubu_fastpath_dot_f64(a, b, n);
 }
 
 static double cm_norm2(const double *a, size_t n)
 {
-    double s = 0.0;
-    for (size_t i = 0; i < n; i++) s += a[i] * a[i];
-    return s;
+    return wubu_fastpath_norm2_f64(a, n);
 }
 
 static double cm_silu(double x)
@@ -119,7 +116,7 @@ static void cm_rmsnorm_fwd(const double *u, double *y, size_t d, double eps)
 {
     double ms = cm_norm2(u, d) / (double)(d > 0 ? d : 1);
     double inv = 1.0 / sqrt(ms + eps);
-    for (size_t i = 0; i < d; i++) y[i] = u[i] * inv;
+    wubu_fastpath_scale_f64(y, u, inv, d);
 }
 
 /* ---------- curvature helpers ---------- */
@@ -542,23 +539,16 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
             double *b  = c->b + slot * (size_t)Fe;
             double *hh = c->hact + slot * (size_t)Fe;
             for (uint32_t i = 0; i < Fe; i++) {
-                double sa = 0.0, sb = 0.0;
                 const float *row_g = wg_e + (size_t)i * D;
                 const float *row_u = wu_e + (size_t)i * D;
-                for (uint32_t p = 0; p < D; p++) {
-                    sa += (double)row_g[p] * un[p];
-                    sb += (double)row_u[p] * un[p];
-                }
-                a[i] = sa;
-                b[i] = sb;
-                hh[i] = cm_silu(sa) * sb;
+                a[i] = wubu_fastpath_dot_f32_f64(row_g, un, D);
+                b[i] = wubu_fastpath_dot_f32_f64(row_u, un, D);
             }
+            wubu_fastpath_silu_mul_f64(hh, a, b, Fe);
             double *tang = c->tang + slot * (size_t)D;
             for (uint32_t i = 0; i < D; i++) {
-                double s = 0.0;
                 const float *row_d = wd_e + (size_t)i * Fe;
-                for (uint32_t p = 0; p < Fe; p++) s += (double)row_d[p] * hh[p];
-                tang[i] = s;
+                tang[i] = wubu_fastpath_dot_f32_f64(row_d, hh, Fe);
             }
             double *zpre = c->zpre + slot * (size_t)D;
             double *z = c->z + slot * (size_t)D;
