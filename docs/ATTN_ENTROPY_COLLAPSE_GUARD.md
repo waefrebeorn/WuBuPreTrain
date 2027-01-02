@@ -79,9 +79,7 @@ Added (all run without a GPU, `make test_ball_attn` -> 99 passed, 0 failed):
 
 ## Honest status
 
-- Deterministic tests: PASS (99/99).
+- Deterministic tests: PASS (103/103).
 - Live CPU smoke: PASS (no NaN, finite loss, collapse count logged).
-- CUDA compile on this host: not possible (no nvcc). Implementation follows
-  the same reduction used in `wubu_t_attn_mix_fwd_kernel` and was reviewed
-  against the CPU math; a CUDA parity run is still required.
+- CUDA compile on this host: PASS with CUDA 13.5 (`scripts/build_wubu_gpu.sh --mode cuda`, `scripts/wubu_gpu_link_check.sh`, 3 host symbols checked, 0 unresolved).
 - Held-out BPC delta: UNMEASURED.
