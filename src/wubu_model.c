@@ -18062,8 +18062,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("patch_utf8_align"))      cfg.patch_utf8_align      = u;
                 else if (!override_cfg && MATCH_KEY("patch_attn_pool"))       cfg.patch_attn_pool       = u;
                 else if (!override_cfg && MATCH_KEY("mtp_seq"))               cfg.mtp_seq               = u;
-                else if (MATCH_KEY("mobius_proj"))           cfg.mobius_proj           = u;
-                else if (MATCH_KEY("einstein_readout"))      cfg.einstein_readout      = u;
+                else if (!override_cfg && MATCH_KEY("mobius_proj")) cfg.mobius_proj    = u;
+                else if (!override_cfg && MATCH_KEY("einstein_readout")) cfg.einstein_readout = u;
                 else if (MATCH_KEY("lorentz_readout")) {
                     has_lorentz_readout_kv = true;
                     if (!override_cfg) cfg.lorentz_readout = u;
@@ -18791,6 +18791,37 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
     const uint32_t huginn_on = (cfg->n_layers >= 3u) ? (def.huginn ? def.huginn : 1u) : 0u;
     ENABLE_FIELD(huginn,             huginn_on);
     ENABLE_FIELD(nest_transition,    def.nest_transition    ? def.nest_transition    : 1u);
+    /* Later all-on designs that the first migration list missed: a resumed
+     * checkpoint saved with them off (or predating them) kept them off. */
+    if (cfg->ball_hops == 0u) {
+        ENABLE_FIELD(ball_hops,       def.ball_hops ? def.ball_hops : 2u);
+        ENABLE_FIELD(ball_hop_window, def.ball_hop_window ? def.ball_hop_window : 1u);
+        ENABLE_FIELD(ball_hop_tau,    def.ball_hop_tau > 0.0f ? def.ball_hop_tau : 0.5f);
+        ENABLE_FIELD(ball_hop_geo,    def.ball_hop_geo);
+    }
+    if (!(cfg->entail_cone_weight > 0.0f)) {
+        ENABLE_FIELD(entail_cone_weight, def.entail_cone_weight > 0.0f
+                                         ? def.entail_cone_weight : 0.05f);
+        if (!(cfg->entail_cone_aperture > 0.0f))
+            ENABLE_FIELD(entail_cone_aperture, def.entail_cone_aperture > 0.0f
+                                               ? def.entail_cone_aperture : 0.5f);
+    }
+    if (!(cfg->ball_flow_weight > 0.0f)) {
+        ENABLE_FIELD(ball_flow_weight, def.ball_flow_weight > 0.0f
+                                       ? def.ball_flow_weight : 0.02f);
+        if (cfg->ball_flow_steps < 1u)
+            ENABLE_FIELD(ball_flow_steps, def.ball_flow_steps ? def.ball_flow_steps : 4u);
+        if (!(cfg->ball_flow_noise > 0.0f))
+            ENABLE_FIELD(ball_flow_noise, def.ball_flow_noise);
+    }
+    ENABLE_FIELD(euclidparam_embed,   def.euclidparam_embed   ? def.euclidparam_embed   : 1u);
+    ENABLE_FIELD(euclidparam_readout, def.euclidparam_readout ? def.euclidparam_readout : 1u);
+    /* Huginn needs n_loops>=2; a checkpoint saved with a single loop kept
+     * Huginn off after migration. */
+    if (cfg->n_layers >= 3u && cfg->n_loops < 2u)
+        ENABLE_FIELD(n_loops, def.n_loops >= 2u ? def.n_loops : 2u);
+    if (cfg->n_layers >= 3u && cfg->n_loops >= 2u)
+        ENABLE_FIELD(huginn, def.huginn ? def.huginn : 1u);
 #undef ENABLE_FIELD
     return changed;
 }

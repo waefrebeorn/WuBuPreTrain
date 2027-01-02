@@ -239,6 +239,63 @@ static void test_init_deterministic(void)
     wubu_free(&b);
 }
 
+
+/* 5. All-designs resume migration must actually turn every design on.
+ *    A checkpoint saved with the later designs off (ball hops, entailment
+ *    cone, ball flow matching, EuclidParam) and with n_loops=1 (which forces
+ *    Huginn off) used to reload through wubu_load_with_all_designs() with
+ *    those designs still off while printing "migrated ... all WuBu designs on". */
+static void test_resume_migration_all_on(void)
+{
+    const char *path = "/tmp/wubu_all_designs_migration_test.wubu";
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 3u;
+    cfg.n_loops = 1u;
+    cfg.huginn = 0u;
+    cfg.ball_hops = 0u;
+    cfg.ball_hop_window = 0u;
+    cfg.ball_hop_tau = 0.0f;
+    cfg.ball_hop_geo = 0.0f;
+    cfg.entail_cone_weight = 0.0f;
+    cfg.entail_cone_aperture = 0.0f;
+    cfg.ball_flow_weight = 0.0f;
+    cfg.ball_flow_steps = 0u;
+    cfg.euclidparam_embed = 0u;
+    cfg.euclidparam_readout = 0u;
+    cfg.mobius_proj = 0u;
+    cfg.einstein_readout = 0u;
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    CHECK(wubu_init(&m, &cfg, 3u) == 0, "migration fixture init");
+    CHECK(wubu_save(&m, path, false) == 0, "migration fixture save");
+    wubu_free(&m);
+
+    WuBuModel r;
+    memset(&r, 0, sizeof(r));
+    CHECK(wubu_load_with_all_designs(&r, path) == 0, "all-designs resume load");
+    const WuBuConfig def = wubu_preset(WUBU_SCALE_BASE);
+    CHECK(r.cfg.ball_hops == def.ball_hops && r.cfg.ball_hops > 0u,
+          "resume migration enables ball_hops (got %u)", r.cfg.ball_hops);
+    CHECK(r.cfg.ball_hop_window > 0u, "resume migration restores ball_hop_window");
+    CHECK(r.cfg.entail_cone_weight > 0.0f,
+          "resume migration enables entail_cone_weight (got %.4f)", (double)r.cfg.entail_cone_weight);
+    CHECK(r.cfg.entail_cone_aperture > 0.0f, "resume migration restores entail_cone_aperture");
+    CHECK(r.cfg.ball_flow_weight > 0.0f,
+          "resume migration enables ball_flow_weight (got %.4f)", (double)r.cfg.ball_flow_weight);
+    CHECK(r.cfg.ball_flow_steps >= 1u, "resume migration restores ball_flow_steps");
+    CHECK(r.cfg.euclidparam_embed == 1u && r.cfg.euclidparam_readout == 1u,
+          "resume migration enables EuclidParam embed/readout (got %u/%u)",
+          r.cfg.euclidparam_embed, r.cfg.euclidparam_readout);
+    CHECK(r.cfg.mobius_proj == 1u && r.cfg.einstein_readout == 1u,
+          "resume migration keeps Mobius projection and Einstein readout on (got %u/%u)",
+          r.cfg.mobius_proj, r.cfg.einstein_readout);
+    CHECK(r.cfg.n_loops >= 2u && r.cfg.huginn == 1u,
+          "resume migration enables Huginn with n_loops>=2 (loops=%u huginn=%u)",
+          r.cfg.n_loops, r.cfg.huginn);
+    wubu_free(&r);
+    remove(path);
+}
+
 int main(void)
 {
     test_ffn_tail_grad();
@@ -246,6 +303,7 @@ int main(void)
     test_huginn_reported();
     test_shell_router_counted();
     test_init_deterministic();
+    test_resume_migration_all_on();
     printf("test_all_designs_on: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
