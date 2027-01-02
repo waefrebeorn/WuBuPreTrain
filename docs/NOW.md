@@ -168,19 +168,22 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Hyperbolic tangent-space temporal convolution (editing src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_tconv.c, tests/test_wubu_tconv.c)
 - Fix failing gate Z (editing src/wubu_model.c, src/wubu_space.c, tests/test_ball_vae.c)
 - Wire the owner hyperbolic autoencoder as a shared-modality bottleneck (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/AUDIO_BANDS_KODAK.md)
-- Wire the existing WuBu mesh work-stealing pool into CPU reduction and batch partitioning (editing include/wubu_hive.h, include/wubu_hive_mesh.h, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_hive.c)
-- Fix review findings: Merkle-sealed exact corpus deduplication and train/val contamination gate (editing docs/MERKLE_DEDUP.md, include/wubu_merkle.h, scripts/wubu_regression_eval.sh, src/wubu_main.c, tests/test_wubu_merkle.c)
-- GPU quantized-slab residency cache with generation counters and LRU use clock (editing include/wubu_model.h, src/wubu_main.c)
+- Wire the existing WuBu mesh work-stealing pool into CPU reduction and batch partitioning (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_hive.h, include/wubu_hive_mesh.h)
+- Fix review findings: Merkle-sealed exact corpus deduplication and train/val contamination gate (editing README.md, docs/MERKLE_DEDUP.md, include/wubu_merkle.h, scripts/wubu_regression_eval.sh, src/wubu_main.c)
+- GPU quantized-slab residency cache with generation counters and LRU use clock (editing include/wubu_gpu_residency.h, include/wubu_model.h, src/wubu_gpu_residency.c, src/wubu_main.c, tests/test_gpu_residency.c)
 - Fix review findings: Wire owner Poincare barrier loss and curvature cosine annealing (editing README.md, docs/BALL_BARRIER_CURV_ANNEAL.md, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu)
-- Fix review findings: Wire owner linear-kernel attention for longer live context
+- Fix review findings: Wire owner linear-kernel attention for longer live context (editing include/wubu_linear_attn.h, include/wubu_model.h, src/wubu_linear_attn.c)
 - Wire WuBuHIVE word/group byte accounting and whole-group gate into BitBall and register stacking (editing Makefile, include/wubu_bitball.h, scripts/check_all_headers.sh, src/wubu_bitball.c, src/wubu_main.c)
-- Wire the existing WuBu mesh speculative tree verifier into MTP decode
-- Fix review findings: Tune the live ball-SSM attention interleaving at matched tokens (editing scripts/wubu_efficiency_pareto.py, scripts/wubu_ssm_attn_schedule_ab.py, tests/test_ssm_schedule_mask.c)
+- Wire the existing WuBu mesh speculative tree verifier into MTP decode (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
+- Fix review findings: Tune the live ball-SSM attention interleaving at matched tokens
 - Fix review findings: Use owner CTW entropy model for checkpoint weight compression
-- Fix review findings: A/B owner hyperbolic Riemannian SGD with momentum for ball params
+- Fix review findings: A/B owner hyperbolic Riemannian SGD with momentum for ball params (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, tests/test_ball_rsgd.c)
+- Fix review findings: Use owner geodesic vector quantization to pack embeddings/readout (editing .gitignore, README.md, docs/HYP_VQ_CODEBOOK.md, include/wubu_model.h, src/wubu_main.c)
+- Fix review findings: Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore
+- Fix review findings: Merkle-sharded checkpoint manifests with per-shard verification and resume
+- Fix review findings: Wire tag-lifecycle and frame-bump scratch arenas into the per-step training path (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/SCRATCH_ARENA.md)
 
 ## Recent results
-- swarm_l611_math_riem_adam_all_matrices_fix: GOAL G1 | OUTCOME neutral | METRIC gate_AK_failing_checks 3 -> 0 (worker-reported)
 - swarm_l625_math_hyp_linear_attention_context: GOAL G1 | OUTCOME neutral | METRIC linear_attn_gate_checks_passed 0 -> 130 (worker-reported)
 - swarm_l629_math_ssm_attn_layer_schedule: GOAL G1 | OUTCOME infra | METRIC ssm_schedule_gate_checks 0 -> 16 (worker-reported)
 - swarm_l620_math_ball_barrier_curv_anneal: GOAL G1 | OUTCOME neutral | METRIC ball_barrier_curv_anneal_gate_checks 0 -> 27 (worker-reported)
@@ -190,6 +193,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l638_math_ctw_checkpoint_compression: GOAL G3 | OUTCOME negative | METRIC ctw_disk_bytes_vs_zlib 0.0000 -> 1.0674 (worker-reported)
 - swarm_l648_math_core_world_model_mtp_skills: GOAL G3 | OUTCOME neutral | METRIC accepted_len_gain_pct 0.0 -> unmeasured (Gate GQ 0 -> 39 checks; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l647_math_hive_step_tagheap_frame: GOAL G3 | OUTCOME infra | METRIC step_arena_gate_checks 0 -> 127 (build+header gate green, GPU A/B queued) (worker-reported)
+- swarm_l630_math_hyp_vq_packed_readout: GOAL G3 | OUTCOME neutral | METRIC hyp_vq_embedding_params 44531 -> 40435 (d_model32, C=128; BPC A/B queued needs-gpu) (worker-reported)
 
 ## needs-gpu
 
@@ -223,6 +227,9 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - layer-transport CUDA A/B at commit f881a77 (RTX 5050, seeds 42/43/44, 977 steps x 64 batch x 64 ctx = 4,001,792 tokens per seed, identical seed init, per-domain held-out BPC on data/wubu_val.txt and FineWeb, plus efficiency ledger):
   `for s in 42 43 44; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 977 --batch 64 --workers 2 --seed $s --gpu-backend cuda --gpu-device 0 --save /tmp/base_$s.wubu; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 977 --batch 64 --workers 2 --seed $s --gpu-backend cuda --gpu-device 0 --layer-transport --save /tmp/transport_$s.wubu; ./wubu_fast --eval /tmp/base_$s.wubu --val data/wubu_val.txt --val-domains wubu_val:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt; ./wubu_fast --eval /tmp/transport_$s.wubu --val data/wubu_val.txt --val-domains wubu_val:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt; done`
   (the CPU launcher `scripts/wubu_layer_transport_ab.py` has no GPU flags; use the direct `wubu_fast --gpu-backend cuda --gpu-device 0` commands above, then run `scripts/wubu_efficiency_pareto.py measure` on the saved checkpoints for params/resident/disk/energy/latency).
+- ssm-attn-layer-schedule matched-token A/B at commit e47f2e84 (RTX 5050, seeds 42/43/44, `--scale base` 4L d=128, 977 steps x 64 batch x 64 ctx = 4,001,792 tokens/seed, `--attn-window 64`, `--control-ff 264` for the all-attention control (1,123,203 params >= every schedule arm's 1,090,451), `--delta-rank 7 --delta-ff 96` for the DeltaNet arm (1,090,579 params), held-out per-domain BPC on `data/wubu_val.txt` + FineWeb, plus the `scripts/wubu_efficiency_pareto.py` ledger):
+  `python3 scripts/wubu_ssm_attn_schedule_ab.py --bin ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --steps 977 --batch 64 --workers 2 --seeds 42,43,44 --attn-window 64 --control-ff 264 --delta-ff 96 --delta-rank 7 --gpu-backend cuda --gpu-device 0 --out-dir /tmp/wubu_ssm_schedule_ab`
+  Arms: all-attention control (`--ssm-layers 0`), default all-SSM mask, contiguous `3:1` / `2:2`, interleaved `1:1` / `1,3`, default + `--delta-mem`. Fail-closed win rule vs the control: mean paired BPC <= -0.008, 95% CI upper < 0, no domain worse than +0.008, max_bn2 < 0.95, matched params/tokens, no Pareto regression (`docs/SSM_ATTN_LAYER_SCHEDULE.md`). Default schedule stays all-SSM unless a clearing result lands; local gate `make test_ssm_schedule_mask` is 16 checks / 0 failed and the harness `--self-test` is 9/9.
 - 2027-01-02: wizard_distill planted-rollback gate verified green under all-on at `41d8877a` (swarm-l429): `./test_wizard_distill` `37 passed, 0 failed` (planted warm-start rollback fixture poisons the training corpus so the distillation really regresses and the post-merge snapshot restores bit-exactly with `distill_rollback_bytes_differ=0`), and `make eval-wizard-distill` PASS: `status=0`, `agreement=1.0000`, `cont=1.0000`, `bpc_gain=3.7931`, `bpc_gap=-0.0042` (student 4.2736 vs teacher 4.2778), `merge_bpc_delta=-0.0004`, `max_bn2=0.4019`, sniff regression `0.0000` pp. At tip `aab343e2` the ball-VAE merge (`e448d073`) re-reds the full-recipe fixture: trained teacher `max_bn2=0.8134` exceeds the `bn2_max=0.80` interior-ball guard (with `--ball-vae-weight 0` the recipe is green again); the planted rollback fixture still passes. No gate was loosened; every design stays on.
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss3.5233 valBPC6.1188 dom fineweb6.0231 wubu_val6.2144 tok/s2348 commit9df2c0f live step58296 continuing
 

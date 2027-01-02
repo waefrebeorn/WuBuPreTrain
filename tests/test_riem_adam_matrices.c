@@ -54,6 +54,145 @@ static double block_max_bn2(const WuBuModel *m, size_t off, size_t rows,
     return worst;
 }
 
+static double model_matrices_max_bn2(const WuBuModel *m);
+static void fill_tokens(uint8_t *tokens, size_t n, uint64_t seed);
+
+/* Place one hidden matrix row far outside the ball (bn2 ~ 2.0) and check the
+ * flag-on Riemannian update pulls it back inside, while the Euclidean AdamW
+ * control (same init, zero gradient) leaves it outside. A no-op or Euclidean
+ * step cannot satisfy both assertions. */
+static void test_boundary_projection(void)
+{
+    WuBuConfig cfg = tiny_cfg();
+    WuBuModel m;
+    const int init_rc = wubu_init(&m, &cfg, 909u);
+    CHECK(init_rc == 0);
+    if (init_rc != 0) return;
+    if (!m.opt_m) m.opt_m = (float *)calloc(m.n_params, sizeof(float));
+    if (!m.opt_v) m.opt_v = (float *)calloc(m.n_params, sizeof(float));
+    CHECK(m.opt_m != NULL && m.opt_v != NULL);
+
+    const size_t D = (size_t)cfg.d_model;
+    const size_t base = m.off_layers;
+    const double c = wubu_layer_curvature(&m, 0);
+    const float rn = (float)sqrt(2.0 / c);
+    CHECK(model_matrices_max_bn2(&m) < 0.95);
+    for (size_t i = 0; i < D; i++)
+        m.params[base + m.lo_w_out + i] = (i == 0u) ? rn : 0.0f;
+    CHECK(model_matrices_max_bn2(&m) > 1.0);
+
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    m.step = 1u;
+    CHECK(wubu_model_adamw_update_conformal(&m, grad, 1e-4, 1.0, &ac,
+                                            false, false, 1.0, 1.0, false,
+                                            0.0, 0.0) == 0);
+    const double riem_bn2 = model_matrices_max_bn2(&m);
+    CHECK(riem_bn2 < 1.0);
+
+    WuBuConfig cfg2 = cfg;
+    cfg2.riem_adam_matrices = 0u;
+    WuBuModel euc;
+    CHECK(wubu_init(&euc, &cfg2, 909u) == 0);
+    if (!euc.opt_m) euc.opt_m = (float *)calloc(euc.n_params, sizeof(float));
+    if (!euc.opt_v) euc.opt_v = (float *)calloc(euc.n_params, sizeof(float));
+    for (size_t i = 0; i < D; i++)
+        euc.params[euc.off_layers + euc.lo_w_out + i] = (i == 0u) ? rn : 0.0f;
+    euc.step = 1u;
+    CHECK(wubu_model_adamw_update_conformal(&euc, grad, 1e-4, 1.0, &ac,
+                                            false, false, 1.0, 1.0, false,
+                                            0.0, 0.0) == 0);
+    const double euc_bn2 = model_matrices_max_bn2(&euc);
+    CHECK(euc_bn2 > 1.0);
+    printf("[metric] riem_adam_matrices boundary bn2 riem=%.6f euc=%.6f\n",
+           riem_bn2, euc_bn2);
+
+    free(grad);
+    wubu_free(&m);
+    wubu_free(&euc);
+}
+
+/* The caller's conformal config (tangent clip bound and LR exponent) must reach
+ * the matrix path: both knobs have to change the update when the flag is on. */
+static void test_matrix_conformal_knobs_honored(void)
+{
+    WuBuConfig cfg = tiny_cfg();
+    cfg.riem_adam_matrices = 1u;
+    const size_t T = 16u;
+    uint8_t *tokens = (uint8_t *)malloc(T);
+    fill_tokens(tokens, T, 0x55AA55AAull);
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+
+    WuBuModel base;
+    const int init_rc = wubu_init(&base, &cfg, 1212u);
+    CHECK(init_rc == 0);
+    if (init_rc != 0) return;
+    double *grad = (double *)calloc(base.n_params, sizeof(double));
+    double bn2 = 0.0;
+    (void)wubu_seq_forward_backward(&base, tokens, T, grad, &bn2);
+    if (!base.opt_m) base.opt_m = (float *)calloc(base.n_params, sizeof(float));
+    if (!base.opt_v) base.opt_v = (float *)calloc(base.n_params, sizeof(float));
+    base.step = 1u;
+    CHECK(wubu_model_adamw_update_conformal(&base, grad, 0.02, 1.0, &ac,
+                                            false, false, 1.0, 1.0, false,
+                                            0.0, 0.0) == 0);
+
+    WuBuModel clipped;
+    CHECK(wubu_init(&clipped, &cfg, 1212u) == 0);
+    if (!clipped.opt_m) clipped.opt_m = (float *)calloc(clipped.n_params, sizeof(float));
+    if (!clipped.opt_v) clipped.opt_v = (float *)calloc(clipped.n_params, sizeof(float));
+    clipped.step = 1u;
+    CHECK(wubu_model_adamw_update_conformal(&clipped, grad, 0.02, 1.0, &ac,
+                                            false, false, 1.0, 1.0, false,
+                                            0.0, 1e-4) == 0);
+
+    WuBuModel damped;
+    CHECK(wubu_init(&damped, &cfg, 1212u) == 0);
+    if (!damped.opt_m) damped.opt_m = (float *)calloc(damped.n_params, sizeof(float));
+    if (!damped.opt_v) damped.opt_v = (float *)calloc(damped.n_params, sizeof(float));
+    damped.step = 1u;
+    CHECK(wubu_model_adamw_update_conformal(&damped, grad, 0.02, 1.0, &ac,
+                                            false, false, 1.0, 1.0, false,
+                                            1.0, 0.0) == 0);
+
+    const size_t off = base.off_layers + base.lo_w_out;
+    const size_t n = (size_t)cfg.d_model * (size_t)cfg.d_model;
+    const int clip_changed = memcmp(base.params + off, clipped.params + off,
+                                    n * sizeof(float)) != 0;
+    const int lr_changed = memcmp(base.params + off, damped.params + off,
+                                  n * sizeof(float)) != 0;
+    CHECK(clip_changed);
+    CHECK(lr_changed);
+    printf("[metric] riem_adam_matrices conformal_knobs clip_changed=%d lr_changed=%d\n",
+           clip_changed, lr_changed);
+
+    free(grad); free(tokens);
+    wubu_free(&base); wubu_free(&clipped); wubu_free(&damped);
+}
+
+/* Saving a checkpoint with the flag disabled must reload disabled (the preset
+ * default is 1, so only a real serialized KV can carry the 0). */
+static void test_checkpoint_flag_round_trip(void)
+{
+    const char *path = "/tmp/test_riem_adam_matrices_flag.wubu";
+    const uint32_t values[2] = { 0u, 1u };
+    for (int k = 0; k < 2; k++) {
+        WuBuConfig cfg = tiny_cfg();
+        cfg.riem_adam_matrices = values[k];
+        WuBuModel m;
+        const int init_rc = wubu_init(&m, &cfg, 31337u);
+        CHECK(init_rc == 0);
+        if (init_rc != 0) return;
+        CHECK(wubu_save(&m, path, true) == 0);
+        WuBuModel loaded;
+        CHECK(wubu_load(&loaded, path) == 0);
+        CHECK(loaded.cfg.riem_adam_matrices == values[k]);
+        wubu_free(&m);
+        wubu_free(&loaded);
+    }
+    remove(path);
+}
+
 /* Max curvature-normalised row norm over every matrix this flag owns. */
 static double model_matrices_max_bn2(const WuBuModel *m)
 {
@@ -100,8 +239,9 @@ static void test_flag_and_containment(void)
 
     WuBuConfig cfg = tiny_cfg();
     WuBuModel m;
-    CHECK(wubu_init(&m, &cfg, 777u) == 0);
-    if (g_failures) return;
+    const int init_rc = wubu_init(&m, &cfg, 777u);
+    CHECK(init_rc == 0);
+    if (init_rc != 0) return;
     if (!m.opt_m) m.opt_m = (float *)calloc(m.n_params, sizeof(float));
     if (!m.opt_v) m.opt_v = (float *)calloc(m.n_params, sizeof(float));
     CHECK(m.opt_m != NULL && m.opt_v != NULL);
@@ -158,8 +298,9 @@ static void test_checkpoint_round_trip(void)
     WuBuConfig cfg = tiny_cfg();
     cfg.riem_adam_matrices = 1u;
     WuBuModel m;
-    CHECK(wubu_init(&m, &cfg, 4321u) == 0);
-    if (g_failures) return;
+    const int init_rc = wubu_init(&m, &cfg, 4321u);
+    CHECK(init_rc == 0);
+    if (init_rc != 0) return;
     if (!m.opt_m) m.opt_m = (float *)calloc(m.n_params, sizeof(float));
     if (!m.opt_v) m.opt_v = (float *)calloc(m.n_params, sizeof(float));
 
@@ -212,8 +353,18 @@ static void test_checkpoint_round_trip(void)
 
 static void test_cpu_device_parity(void)
 {
+#if !defined(WUBU_USE_CUDA)
+    printf("[metric] riem_adam_matrices_gpu_parity SKIP (no CUDA build; "
+           "CPU fallback runs the same CPU update)\n");
+    return;
+#else
     WuBuConfig cfg = tiny_cfg();
     cfg.riem_adam_matrices = 1u;
+    if (wubu_gpu_active_kind() != WUBU_GPU_CUDA) {
+        printf("[metric] riem_adam_matrices_gpu_parity SKIP (no CUDA device; "
+               "CPU fallback runs the same CPU update)\n");
+        return;
+    }
     const size_t T = 16u;
     uint8_t *tokens = (uint8_t *)malloc(2u * T + 1u);
     fill_tokens(tokens, 2u * T + 1u, 0x987654321ull);
@@ -221,9 +372,11 @@ static void test_cpu_device_parity(void)
     const double lr = 0.02, grad_clip = 1.0;
 
     WuBuModel cpu, gpu;
-    CHECK(wubu_init(&cpu, &cfg, 2718u) == 0);
-    CHECK(wubu_init(&gpu, &cfg, 2718u) == 0);
-    if (g_failures) return;
+    const int init_cpu_rc = wubu_init(&cpu, &cfg, 2718u);
+    const int init_gpu_rc = wubu_init(&gpu, &cfg, 2718u);
+    CHECK(init_cpu_rc == 0);
+    CHECK(init_gpu_rc == 0);
+    if (init_cpu_rc != 0 || init_gpu_rc != 0) return;
     if (!cpu.opt_m) cpu.opt_m = (float *)calloc(cpu.n_params, sizeof(float));
     if (!cpu.opt_v) cpu.opt_v = (float *)calloc(cpu.n_params, sizeof(float));
     double *grad = (double *)calloc(cpu.n_params, sizeof(double));
@@ -268,11 +421,15 @@ static void test_cpu_device_parity(void)
 
     free(grad); free(tokens);
     wubu_free(&cpu); wubu_free(&gpu);
+#endif
 }
 
 int main(void)
 {
     test_flag_and_containment();
+    test_boundary_projection();
+    test_matrix_conformal_knobs_honored();
+    test_checkpoint_flag_round_trip();
     test_checkpoint_round_trip();
     test_cpu_device_parity();
     if (g_failures != 0) {

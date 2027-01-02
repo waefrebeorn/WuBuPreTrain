@@ -1552,6 +1552,8 @@ int wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,
     if (!isfinite(margin) || !(margin > 0.0)) margin = DBL_EPSILON;
     const double max_tn = (isfinite(cfg->max_tangent_norm) &&
                            cfg->max_tangent_norm > 0.0) ? cfg->max_tangent_norm : 0.0;
+    const double lr_exp = (isfinite(cfg->lr_exp) && cfg->lr_exp > 0.0) ? cfg->lr_exp : 0.0;
+    const double lr_floor = (isfinite(cfg->lr_floor) && cfg->lr_floor > 0.0) ? cfg->lr_floor : 0.0;
     const double beta1 = cfg->beta1, beta2 = cfg->beta2;
     const double om1 = 1.0 - beta1, om2 = 1.0 - beta2;
     const double eps = cfg->eps;
@@ -1600,6 +1602,12 @@ int wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,
             continue;
         }
         wubu_riem_project(c, x, dim, margin);
+        double lr_row = lr;
+        if (lr_exp > 0.0) {
+            double nx2 = 0.0;
+            for (size_t i = 0; i < dim; i++) nx2 += x[i] * x[i];
+            lr_row *= wubu_riem_conformal_lr_scale_min(c, sqrt(nx2), lr_exp, lr_floor);
+        }
         if (wd > 0.0) {
             memcpy(xt, x, dim * sizeof(double));
             wubu_riem_decoupled_weight_decay(c, xt, dim, lr, wd);
@@ -1627,7 +1635,7 @@ int wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,
             double vh = v_new[i] * inv_bc2;
             if (!(vh > 0.0)) vh = 0.0;
             double denom = sqrt(vh) + eps;
-            double u = -lr * (m_new[i] * inv_bc1) / denom;
+            double u = -lr_row * (m_new[i] * inv_bc1) / denom;
             step[i] = isfinite(u) ? u : 0.0;
         }
         if (max_tn > 0.0) (void)wubu_riem_clip_tangent(c, xt, step, dim, max_tn);

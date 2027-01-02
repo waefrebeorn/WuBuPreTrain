@@ -231,6 +231,8 @@ typedef struct WuBuConfig {
     /* Hybrid Ball-SSM / Ball-Attention layer selection (0 = disabled) */
     uint32_t ssm_mask;      /* bit l = 1 selects linear-time Ball-SSM layer l */
     float    ssm_curvature; /* 0 => reuse the layer's Poincare curvature */
+    /* Causal ELU+1 linear-attention layer selection (replaces ball attention) */
+    uint32_t linear_attn_mask; /* bit l = 1 selects causal ELU+1 linear attention layer l */
     uint32_t nested_balls;  /* K nested Poincare SSM balls (1 = single ball) */
     float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
     uint32_t fastpath;      /* 0 = scalar baseline hot path, 1 = fused fastpath dispatch */

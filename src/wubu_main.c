@@ -415,6 +415,7 @@ typedef struct {
     bool           has_attn_specnorm_iters;
     int            attn_specnorm_iters;
     const char    *ssm_layers_spec;
+    const char    *linear_attn_spec;
     bool           has_ball_flow_weight;
     double         ball_flow_weight;
     bool           has_ball_flow_steps;
@@ -537,6 +538,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_attn_specnorm_iters && o->attn_specnorm_iters > 0)
         cfg->attn_specnorm_iters = (uint32_t)o->attn_specnorm_iters;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
+    if (o->linear_attn_spec)     cfg->linear_attn_mask = wubu_parse_ssm_layers(o->linear_attn_spec, cfg->n_layers);
     if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
     if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
     if (o->has_ball_flow_noise)  cfg->ball_flow_noise  = (float)o->ball_flow_noise;
@@ -7876,6 +7878,9 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--ssm-layers") == 0 && i + 1 < argc) {
             pretrain_ov.ssm_layers_spec = argv[++i];
+        }
+        else if (strcmp(argv[i], "--linear-attn-mask") == 0 && i + 1 < argc) {
+            pretrain_ov.linear_attn_spec = argv[++i];
         }
         else if (strcmp(argv[i], "--ssm-curvature") == 0 && i + 1 < argc) {
             pretrain_ov.ssm_curvature = atof(argv[++i]);

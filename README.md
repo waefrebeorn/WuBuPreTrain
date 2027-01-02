@@ -1,5 +1,7 @@
 
 
+2027-01-02: G1 causal ELU+1 linear attention (`--linear-attn-mask`, ALL-ON default; CPU+CUDA + decode state + analytic backward, Gate FQ 130/0; GPU A/B queued in docs/NOW.md) — [docs/HYP_LINEAR_ATTENTION.md](docs/HYP_LINEAR_ATTENTION.md).
+
 - 2027-01-02: The CUDA build now links host helpers called directly by the GPU backend as well as helpers called by device kernels. Trunk integration batches compatible finished changes, retries lanes refused before the checkpoint-loading fix, and preserves registry entries and independent additions during merges.
 
 ## 2027-01-02 CUDA all-on probe, published-best protection, Lorentz FD
@@ -857,6 +859,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: added `--curv-moe-experts/--curv-moe-topk` HELM-MiCE sparse per-expert Poincare-curvature experts in the live FFN path, CPU+CUDA with T4 CPU/GPU parity verified (default off; CPU 3-seed 2M-token pilot negative on the strict rule: −0.0739 BPC vs active-matched dense but no Pareto win and not significant vs Euclidean-MoE) ([docs/CURV_MOE_PILOT.md](docs/CURV_MOE_PILOT.md)).
 - 2027-01-01: review fix for `riem_embed_adam` — bigram table now stepped, optimizer error codes propagated, independent closed-form Poincare test oracles, CI-wired and GPU parity gate added; enabled by default per ALL DESIGNS ON ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
 - 2027-01-02: `--riem-adam-matrices` (default ON) runs Riemannian AdamW over every retained layer attention/FFN ball matrix on CPU and CUDA with owning-layer curvature; gate AK checks containment, CPU/device parity and checkpoint round-trip; GPU A/B queued in docs/NOW.md ([docs/RIEMANNIAN_MATRIX_ADAM.md](docs/RIEMANNIAN_MATRIX_ADAM.md)).
+- 2027-01-02: review fix for `--riem-adam-matrices` — flag now serialized (disabled checkpoints reload disabled), conformal tangent clip and LR exponent wired on CPU and CUDA, boundary gate starts outside the ball, CPU/device parity test skips on CPU-only hosts ([docs/RIEMANNIAN_MATRIX_ADAM.md](docs/RIEMANNIAN_MATRIX_ADAM.md)).
 - 2026-12-30: folded into main: swarm-l175-math-product-head-split-ab.
 
 - 2026-12-30: added `--riem-embed-adam` full-vector Riemannian AdamW for embedding/readout rows (default off; CPU 3-seed pilot neutral, CUDA kernel pending GPU verification) ([docs/RIEMANNIAN_READOUT_ADAM.md](docs/RIEMANNIAN_READOUT_ADAM.md)).
@@ -1207,3 +1210,6 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: WuBuHiveStore fast path (sorted block index, broadword skip scan, validate/clear_with) wired default-on via `--hive-store-fast` ([docs/HIVE_STORE_FAST.md](docs/HIVE_STORE_FAST.md)).
 
 - 2027-01-02: folded into main: carry/ee0d6e058b, swarm-l614-math-tangent-flow-residual-fix, swarm-l624-math-golden-fmatrix-fixed-mixer-fix, swarm-l601-math-tangent-flow-residual, swarm-l645-math-hive-sorted-drop-index, swarm-l640-math-riemannian-sgd-momentum.
+- 2027-01-02: Ball-SSM / Ball-attention layer schedule sweep harness + schedule-mask gate (`tests/test_ssm_schedule_mask.c`, `scripts/wubu_ssm_attn_schedule_ab.py`, docs/SSM_ATTN_LAYER_SCHEDULE.md); GPU A/B queued in `docs/NOW.md` needs-gpu.
+
+- 2027-01-02: folded into main: swarm-l629-math-ssm-attn-layer-schedule, swarm-l611-math-riem-adam-all-matrices-fix, swarm-l625-math-hyp-linear-attention-context.

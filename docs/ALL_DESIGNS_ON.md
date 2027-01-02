@@ -30,7 +30,7 @@ reported evidence, not as a gate.
 | Poincare entailment-cone aux loss | `--entail-cone-weight 0.05 --entail-cone-aperture 0.5` / `entail_cone_weight`, `entail_cone_aperture` | ON (`0.05`, `0.5`) | hierarchy-span pair loss + analytic backward, CPU+CUDA | regression contract passes; GPU A/B queued in `docs/NOW.md` (`docs/ENTAILMENT_CONE.md`) |
 | Lorentz hyperboloid readout | `--lorentz-readout` / `lorentz_readout` | ON (`1`) | mixed logits, CPU+CUDA | mean paired +0.0009 BPC (`docs/LORENTZ_READOUT.md`) |
 | Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
-| Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |
+| Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`); contiguous/interleaved mask + DeltaNet sweep harness `scripts/wubu_ssm_attn_schedule_ab.py`, GPU A/B queued in `docs/NOW.md` needs-gpu (`docs/SSM_ATTN_LAYER_SCHEDULE.md`) |
 | LLB interior integrator | `--llb` / `llb` | ON (`1`) | hyperbolic head integrator, CPU+CUDA | +0.1029 BPC overall (`docs/LLB_PILOT.md`) |
 | Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | fitted-table hook; the live step counts fitted-table hits vs no-table skips (`wubu_model_shell_router_hits/skips`) | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
 | Mobius projection head | `--mobius-proj` / `mobius_proj` | ON (`1`) | head readout, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
@@ -49,6 +49,7 @@ reported evidence, not as a gate.
 | Gyromidpoint ball-attention value aggregation | `--ball-attn-agg gyromid\|tangent` / `attn_agg` | ON (`1` gyromid; `0` keeps the tangent control) | attention value aggregation, CPU+CUDA | wired + FD gate EJ; GPU A/B queued under `docs/NOW.md` needs-gpu (`docs/BALL_ATTN_AGG.md`) |
 | Hyperbolic VAE bottleneck + Poincare KL | `--ball-vae-weight` / `ball_vae_weight`, `--ball-vae-sigma` / `ball_vae_sigma` | ON (`0.01`, sigma `0.05`) | final hidden-state reparameterization + KL, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_VAE.md`) |
 | Fused 2x2 complex block query projection | `--complex-block 0|1` / `complex_block` | ON (`1`) | ball-attention query projection residual, CPU+CUDA | parity gate FP 13/0; GPU A/B queued in `docs/NOW.md` (`docs/COMPLEX_BLOCK_GEMM.md`) |
+| Causal ELU+1 linear attention layer | `--linear-attn-mask` / `linear_attn_mask` | ON (all layers, mask `0xFFFFFFFF`) | replaces the causal-window ball-attention core on selected layers, CPU+CUDA + decode state, checkpoint KV | analytic backward + causality + W<=16 parity Gate FQ (130/0); GPU A/B queued in `docs/NOW.md` (`docs/HYP_LINEAR_ATTENTION.md`) |
 | Dual-nested spatio-temporal WuBu nest (WuBu-S + WuBu-T) | `WuBuOmniUnifyCfg.st_nest` / `st_nest` | ON (`1`) | multimodal omni live path (video + audio frame latents), C11 + CUDA level kernels | CPU synthetic slice: next-frame MSE 0.176616 vs 0.175043 control (not a win); real-slice GPU A/B queued (`docs/ST_NEST.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
