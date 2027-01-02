@@ -2,8 +2,8 @@
  * wubu_physics_scale_layout.c -- Layout-aware whole-model tensor transfer.
  */
 #include "wubu_physics_scale_internal.h"
-#include "wubu_curv_router.h"
 #include "wubu_ball_ssm.h"
+#include "wubu_curv_router.h"
 #include "wubu_nest_rot.h"
 #include <stdlib.h>
 #include <string.h>
@@ -112,50 +112,40 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
                             (F1 % sm->cfg.curv_moe_experts) == 0u)
                          ? sm->cfg.curv_moe_experts : 1u;
     if (F1 > F0) {
-        const uint32_t E = dm->cfg.curv_moe_experts;
-        if (E > 1u && E == sm->cfg.curv_moe_experts &&
-            (F0 % E) == 0u && (F1 % E) == 0u) {
-            const uint32_t fe0 = F0 / E, fe1 = F1 / E, add_e = fe1 - fe0;
-            for (uint32_t e = 0; e < E; e++) {
-                memcpy(dg + (size_t)e * fe1 * D, sg + (size_t)e * fe0 * D,
-                       (size_t)fe0 * D * sizeof(float));
-                memcpy(du + (size_t)e * fe1 * D, su + (size_t)e * fe0 * D,
-                       (size_t)fe0 * D * sizeof(float));
-                for (uint32_t j = fe0; j < fe1; j++) {
-                    const size_t fr = (size_t)e * add_e + (size_t)(j - fe0);
-                    const float *fg = (plan && plan->fill_gate) ? plan->fill_gate + fr * D : NULL;
-                    const float *fu = (plan && plan->fill_up) ? plan->fill_up + fr * D : NULL;
-                    const size_t dr = (size_t)e * fe1 + (size_t)j;
-                    if (fg) memcpy(dg + dr * D, fg, D * sizeof(float));
-                    else memset(dg + dr * D, 0, D * sizeof(float));
-                    if (fu) memcpy(du + dr * D, fu, D * sizeof(float));
-                    else memset(du + dr * D, 0, D * sizeof(float));
-                }
+        /* Curvature-MoE experts each own a contiguous slice of the FFN width
+         * (F/E rows of gate/up, a D x F/E block of down). Grow each expert's
+         * slice in place so the expert boundaries stay put; a dense FFN is the
+         * E == 1 special case. */
+        uint32_t E = 1u;
+        if (sm->cfg.curv_moe_experts > 1u && dm->cfg.curv_moe_experts > 1u) {
+            E = sm->cfg.curv_moe_experts;
+            if ((F0 % E) != 0u || (F1 % E) != 0u) E = 1u;
+        }
+        const size_t h0 = (size_t)(F0 / E);
+        const size_t h1 = (size_t)(F1 / E);
+        uint32_t fill_i = 0;
+        for (uint32_t e = 0; e < E; e++) {
+            const size_t sg_off = (size_t)e * h0 * D;
+            const size_t dg_off = (size_t)e * h1 * D;
+            memcpy(dg + dg_off, sg + sg_off, h0 * D * sizeof(float));
+            memcpy(du + dg_off, su + sg_off, h0 * D * sizeof(float));
+            for (size_t k = h0; k < h1; k++) {
+                const float *fg = (plan && plan->fill_gate)
+                                ? plan->fill_gate + (size_t)fill_i * D : NULL;
+                const float *fu = (plan && plan->fill_up)
+                                ? plan->fill_up + (size_t)fill_i * D : NULL;
+                if (fg) memcpy(dg + dg_off + k * D, fg, D * sizeof(float));
+                else memset(dg + dg_off + k * D, 0, D * sizeof(float));
+                if (fu) memcpy(du + dg_off + k * D, fu, D * sizeof(float));
+                else memset(du + dg_off + k * D, 0, D * sizeof(float));
+                fill_i++;
             }
+            const size_t sd_off = (size_t)e * D * h0;
+            const size_t dd_off = (size_t)e * D * h1;
             for (size_t d = 0; d < D; d++) {
-                for (uint32_t e = 0; e < E; e++) {
-                    memcpy(dd + d * F1 + (size_t)e * fe1,
-                           sd + d * F0 + (size_t)e * fe0,
-                           (size_t)fe0 * sizeof(float));
-                    memset(dd + d * F1 + (size_t)e * fe1 + fe0, 0,
-                           (size_t)add_e * sizeof(float));
-                }
+                memcpy(dd + dd_off + d * h1, sd + sd_off + d * h0, h0 * sizeof(float));
+                memset(dd + dd_off + d * h1 + h0, 0, (h1 - h0) * sizeof(float));
             }
-            return;
-        }
-        memcpy(dg, sg, (size_t)F0 * D * sizeof(float));
-        memcpy(du, su, (size_t)F0 * D * sizeof(float));
-        for (uint32_t j = F0; j < F1; j++) {
-            const float *fg = (plan && plan->fill_gate) ? plan->fill_gate + (size_t)(j - F0) * D : NULL;
-            const float *fu = (plan && plan->fill_up) ? plan->fill_up + (size_t)(j - F0) * D : NULL;
-            if (fg) memcpy(dg + (size_t)j * D, fg, D * sizeof(float));
-            else memset(dg + (size_t)j * D, 0, D * sizeof(float));
-            if (fu) memcpy(du + (size_t)j * D, fu, D * sizeof(float));
-            else memset(du + (size_t)j * D, 0, D * sizeof(float));
-        }
-        for (size_t d = 0; d < D; d++) {
-            memcpy(dd + d * F1, sd + d * F0, (size_t)F0 * sizeof(float));
-            memset(dd + d * F1 + F0, 0, (size_t)(F1 - F0) * sizeof(float));
         }
         return;
     }
