@@ -227,10 +227,18 @@ static int test_model_wiring(void)
     if (!grad) { wubu_free(&m); return 1; }
     double bn2 = 0.0;
     const double loss = wubu_seq_forward_backward(&m, tok, T, grad, &bn2);
-    const double loss0 = tf_loss(&m, tok, T);
-    if (!isfinite(loss) || !isfinite(loss0) ||
-        fabs(loss - loss0) > 1e-4 * (1.0 + fabs(loss))) {
-        printf("FAIL model_wiring loss %.6f vs %.6f\n", loss, loss0);
+    /* The FD probe below scores the training objective with a fresh scratch
+     * gradient, so it must be deterministic across repeated probes: the
+     * sampled ball-VAE noise is seeded from m->step. Validate that directly;
+     * comparing one training-objective call against another call form is
+     * tautological and proves nothing. */
+    const double probe_a = tf_loss(&m, tok, T);
+    const double probe_b = tf_loss(&m, tok, T);
+    if (!isfinite(loss) || !isfinite(probe_a) || !isfinite(probe_b) ||
+        fabs(loss - probe_a) > 1e-4 * (1.0 + fabs(loss)) ||
+        fabs(probe_a - probe_b) > 1e-6 * (1.0 + fabs(probe_a))) {
+        printf("FAIL model_wiring probe determinism %.6f %.6f %.6f\n",
+               loss, probe_a, probe_b);
         free(grad); wubu_free(&m); return 1;
     }
     for (size_t p = 0u; p + 1u < (size_t)m.cfg.n_layers; p++) {
@@ -276,6 +284,46 @@ static int test_model_wiring(void)
                 printf("FAIL model_wiring final-slot flow grad non-zero p=%zu\n", k);
                 free(grad); wubu_free(&m); return 1;
             }
+        }
+    }
+    {
+        /* Independent objective alignment: with the sampled ball-VAE
+         * bottleneck disabled the gradient path (grad != NULL) and the
+         * forward-only eval path (grad == NULL) must return the same loss.
+         * These are two distinct code paths in wubu_seq_forward_backward, so
+         * this is a real cross-path check, not a self-comparison. */
+        WuBuConfig cfg_novae = cfg;
+        cfg_novae.ball_vae_weight = 0.0f;
+        WuBuModel mv;
+        memset(&mv, 0, sizeof(mv));
+        if (wubu_init(&mv, &cfg_novae, 123u) != 0 || mv.params == NULL) {
+            printf("FAIL model_wiring no-vae init\n");
+            free(grad); wubu_free(&m); return 1;
+        }
+        double *gv = (double *)calloc(mv.n_params, sizeof(double));
+        if (!gv) {
+            wubu_free(&mv); free(grad); wubu_free(&m); return 1;
+        }
+        const double l_grad = wubu_seq_forward_backward(&mv, tok, T, gv, NULL);
+        const double l_eval = wubu_seq_forward_backward(&mv, tok, T, NULL, NULL);
+        if (!isfinite(l_grad) || !isfinite(l_eval) ||
+            fabs(l_grad - l_eval) > 1e-4 * (1.0 + fabs(l_grad))) {
+            printf("FAIL model_wiring objective alignment %.6f vs %.6f\n",
+                   l_grad, l_eval);
+            free(gv); wubu_free(&mv); free(grad); wubu_free(&m); return 1;
+        }
+        free(gv);
+        wubu_free(&mv);
+    }
+    {
+        /* With the sampled bottleneck on, the training objective is not the
+         * deterministic eval mean; the FD probe must keep scoring the
+         * training objective (reverting it to grad == NULL breaks the gate). */
+        const double l_eval = wubu_seq_forward_backward(&m, tok, T, NULL, NULL);
+        if (!isfinite(l_eval) || fabs(loss - l_eval) <= 1e-3) {
+            printf("FAIL model_wiring sampled objective matches eval mean "
+                   "(train=%.6f eval=%.6f)\n", loss, l_eval);
+            free(grad); wubu_free(&m); return 1;
         }
     }
     free(grad);

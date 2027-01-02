@@ -44,6 +44,18 @@ def run(cmd: list[str], log: Path, timeout: int) -> int:
     return proc.returncode
 
 
+def missing_inputs(train: str, val: str, domains: list[tuple[str, str]]) -> list[str]:
+    """Return the input specs whose paths do not exist (fail closed).
+
+    A relative `--domain fineweb=val_fineweb_edu.txt` silently trains and
+    scores nothing on a repo-relative path; reject missing inputs up front
+    instead of wasting a GPU run.
+    """
+    specs = [("train", train), ("val", val)]
+    specs += [(f"domain:{name}", path) for name, path in domains]
+    return [f"{label}={path}" for label, path in specs if not Path(path).is_file()]
+
+
 def parse_eval(text: str) -> dict:
     overall = OVERALL_RE.search(text)
     out = {
@@ -90,6 +102,10 @@ def main() -> int:
         if not name or not path:
             ap.error("--domain expects name=path")
         domains.append((name, path))
+
+    missing = missing_inputs(args.train, args.val, domains)
+    if missing:
+        ap.error("input files not found: %s" % ", ".join(missing))
 
     ctx_len = 128 if args.scale == "base" else 64
     if args.scale == "cluster":
