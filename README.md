@@ -1043,3 +1043,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: carry/ebac921e7b.
 
 - 2026-12-31: Gate AH fastpath now covers all-on hyper-RMSNorm/EuclidParam/curvature-MoE/attention softmax hot paths (1.15x -> 1.32x model speedup, docs/FASTPATH.md).
+
+- 2027-01-02: folded into main: swarm-l372-port-b6a79cc2, swarm-l371-math-nested-ball-curvature-ladder, swarm-l375-math-nest-tangent-flow.
