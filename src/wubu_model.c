@@ -19313,6 +19313,30 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     path_label);
         }
     }
+    /* Pre-d7b17ed1 checkpoints can carry mobius_proj=1 in their KV metadata
+     * without the mobius_proj [D] readout-translation tensor, because that
+     * commit started persisting it.  The Mobius readout applies a (+) x, and
+     * 0 (+) x = x, so the identity translation is the all-zero vector (also
+     * what wubu_init leaves there: params are calloc'd and never written).
+     * Reconstruct it explicitly so old checkpoints load with the design on
+     * and the function unchanged, instead of counting it newly initialized
+     * and failing the strict checkpoint gate. */
+    {
+        bool legacy_mobius = false;
+        for (size_t r = 0; r < n_model_refs; r++) {
+            if (refs[r].is_opt || refs[r].loaded) continue;
+            if (strcmp(refs[r].name, "mobius_proj") == 0) {
+                memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
+                refs[r].loaded = true;
+                loaded_weights++;
+                legacy_mobius = true;
+            }
+        }
+        if (legacy_mobius) {
+            fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks mobius_proj tensor; zero-initialized it (identity translation)\n",
+                    path_label);
+        }
+    }
     size_t newly_init = (n_weight_refs >= loaded_weights) ? (n_weight_refs - loaded_weights) : 0u;
     if (skipped_extra > 0u) {
         fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized, %zu skipped\n",

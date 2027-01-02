@@ -187,6 +187,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix failing gate FA
 
 ## Recent results
+- ckpt-legacy-load: GOAL G5 | OUTCOME win | METRIC strict ckpt_load failures on live+archive 7 -> 0. d7b17ed1 persisted mobius_proj without a legacy path; missing mobius_proj is now rebuilt as the zero identity translation. Test: tests/test_ckpt_legacy_load.py (Gate FH).
 - swarm_l505_gap_round_4_fix: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_measure_first_unmeasured 15 -> 49 (worker-reported)
 - swarm_l444_port_c17394ef: GOAL G5 | OUTCOME win | METRIC ckpt_load_entry_points_ok 0 -> 12 (worker-reported)
 - swarm_l479_port_b30301e6: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
