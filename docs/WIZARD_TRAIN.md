@@ -245,6 +245,15 @@ the model had 1088 more parameters, the reloaded rows were zero, and Gate X
 failed on `byte_exact_reload=false`. Adding the three tensors to the
 checkpoint tensor directory fixes the round-trip (`75/75` tensors,
 `byte_exact_reload=true`).
+(`flow_w`, `flow_b`, `flow_wt`, `D*D + 2*D` floats) were allocated in
+`wubu_init` but never collected by `collect_model_tensors` (commit 7fcb0f3).
+The checkpoint round-trip therefore dropped them: `wubu_load` reported `72/72`
+tensors while the model had 1088 more parameters, the reloaded rows were zero,
+and Gate X failed on `byte_exact_reload=false`. Exporting the three tensors
+once under their `flow_w/flow_b/flow_wt` names fixes the round-trip
+(`75/75` tensors, `byte_exact_reload=true`); older checkpoints that lack them
+load via the deterministic zero default (see
+`docs/CHECKPOINT_GROWTH_MIGRATION.md`).
 
 The absorption sub-gate is still red on the all-on default:
 `absorb_bpc_gain = -0.094635` (was `+0.04220653` before the all-on default).

@@ -228,6 +228,8 @@ MANIFEST = {
         "EL",
         "EM",
         "EN",
+        "EO",
+        "EP",
         "FN",
         "EL",
         "EI",
