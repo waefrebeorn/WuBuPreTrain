@@ -155,7 +155,7 @@ if [ -n "$DEVICE_OBJ" ]; then
       if [ ! -f "$ho" ]; then
         "$CC_BIN" "${COMMON_C[@]}" "${OPT_C[@]}" "${BACKEND_DEFS[@]}" -c "$hs" -o "$ho"
       fi
-      if nm --defined-only "$ho" | awk '$2=="T"{print $3}' | grep -qx "$sym"; then
+      if nm --defined-only "$ho" | awk -v s="$sym" '$2=="T" && $3==s {f=1} END {exit !f}'; then
         defs="$defs $hs"
       fi
     done
@@ -164,7 +164,7 @@ if [ -n "$DEVICE_OBJ" ]; then
       echo "[wubu-gpu] unresolved host helper: $sym is called by the device TU but no src/*.c T-defines it" >&2
       exit 3
     fi
-    if printf '%s\n' "$@" | grep -qx 'src/wubu_model.c'; then
+    if printf '%s\n' "$@" | grep -x 'src/wubu_model.c' >/dev/null; then
       echo "[wubu-gpu] host helper $sym is defined in src/wubu_model.c; move it into its own src/<name>.c TU so it can be linked into libwubu_gpu.a" >&2
       exit 3
     fi
@@ -195,7 +195,7 @@ $(nm --undefined-only "$ho" | awk '{print $2}' | grep -E '^wubu_' || true)"
       [ -n "$sym" ] || continue
       already=0
       for ho in "${HOST_OBJS[@]}" "$DEVICE_OBJ" "$OBJ_DIR/wubu_gpu_backend.o"; do
-        if nm --defined-only "$ho" | awk '$2=="T"{print $3}' | grep -qx "$sym"; then
+        if nm --defined-only "$ho" | awk -v s="$sym" '$2=="T" && $3==s {f=1} END {exit !f}'; then
           already=1
           break
         fi
@@ -208,7 +208,7 @@ $(nm --undefined-only "$ho" | awk '{print $2}' | grep -E '^wubu_' || true)"
         if [ ! -f "$co" ]; then
           "$CC_BIN" "${COMMON_C[@]}" "${OPT_C[@]}" "${BACKEND_DEFS[@]}" -c "$hs" -o "$co"
         fi
-        if nm --defined-only "$co" | awk '$2=="T"{print $3}' | grep -qx "$sym"; then
+        if nm --defined-only "$co" | awk -v s="$sym" '$2=="T" && $3==s {f=1} END {exit !f}'; then
           defs="$defs $hs"
         fi
       done
@@ -218,7 +218,7 @@ $(nm --undefined-only "$ho" | awk '{print $2}' | grep -E '^wubu_' || true)"
         exit 3
       fi
       if printf '%s
-' "$@" | grep -qx 'src/wubu_model.c'; then
+' "$@" | grep -x 'src/wubu_model.c' >/dev/null; then
         echo "[wubu-gpu] transitive host helper $sym is defined in src/wubu_model.c; move it into its own src/<name>.c TU" >&2
         exit 3
       fi

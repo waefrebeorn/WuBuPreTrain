@@ -1219,3 +1219,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l651-math-pennychain-shard-manifest.
 
 - 2027-01-02: folded into main: carry/bb82e58735.
+
+- GPU build: host-helper symbol checks in `scripts/build_wubu_gpu.sh` read the full `nm` output (no `grep -q` under pipefail), so the CUDA trunk gate no longer fails at random.

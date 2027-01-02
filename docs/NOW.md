@@ -298,3 +298,5 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
 
 - 2027-01-02: kickstand tick now reports RUNNING and OPEN_SLOTS against WUBU_MAX_WORKERS (default 40) and maps -rN and alias worktrees; research/NEXT_WAVE_QUEUE.txt keeps the historical phase 10-12 plan as a record only (all work lands on main, with no branches).
+
+- 2027-01-02: `scripts/build_wubu_gpu.sh` host-helper symbol checks no longer use `grep -q` under `pipefail`. An early grep exit killed `nm` with SIGPIPE, so defined helpers (e.g. `wubu_cuda_trainer_set_conformal`) were reported unresolved at random and trunk batches failed the CUDA gate.
