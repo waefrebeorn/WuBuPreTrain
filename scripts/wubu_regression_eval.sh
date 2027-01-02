@@ -3434,6 +3434,8 @@ gate_G() {
   local fam_back="${GATE_TMP}/family_back.wubu"
   local fam_grown_rep="${GATE_TMP}/family_grown.json"
   local fam_back_rep="${GATE_TMP}/family_back.json"
+  local fam_ff="${GATE_TMP}/family_ff.wubu"
+  local fam_ff_rep="${GATE_TMP}/family_ff.json"
   python3 - "$val2" <<'PYVAL'
 import sys
 open(sys.argv[1], "w", encoding="utf-8").write(
@@ -3452,26 +3454,38 @@ PYVAL
        --family-target-loops 2 --family-report "$fam_back_rep" \
        --scale-max-bpc-delta 0.05 --scale-energy-floor 0.90 \
        --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
-     python3 - "$fam_grown_rep" "$fam_back_rep" "$CFG_BN2_MAX" <<'PYFAM'
+     "$FAST_BIN" --family-scale --load "$fam_back" --save "$fam_ff" \
+       --val "$SMOKE_TXT" --family-target-ff 240 --family-report "$fam_ff_rep" \
+       --scale-max-bpc-delta 0.05 --scale-energy-floor 0.90 \
+       --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
+     python3 - "$fam_grown_rep" "$fam_back_rep" "$fam_ff_rep" "$CFG_BN2_MAX" <<'PYFAM'
 import json, sys
 grown = json.load(open(sys.argv[1]))
 back = json.load(open(sys.argv[2]))
-limit = min(0.85, float(sys.argv[3]))
-assert grown.get("ok") and back.get("ok"), (grown.get("error"), back.get("error"))
+ffw = json.load(open(sys.argv[3]))
+limit = min(0.85, float(sys.argv[4]))
+assert grown.get("ok") and back.get("ok") and ffw.get("ok"), (
+    grown.get("error"), back.get("error"), ffw.get("error"))
 assert grown.get("growth_logits_max_abs", 1.0) <= 1e-4, grown.get("growth_logits_max_abs")
 assert back.get("params_after") == grown.get("params_before"), (
     back.get("params_after"), grown.get("params_before"))
 assert grown.get("max_bn2_after", 1.0) < limit, grown.get("max_bn2_after")
 assert back.get("max_bn2_after", 1.0) < limit, back.get("max_bn2_after")
-assert grown.get("finite") and back.get("finite")
+assert grown.get("finite") and back.get("finite") and ffw.get("finite")
 assert back.get("interior_ok") and back.get("reload_ok")
-print("family round-trip ok: %s -> %s -> %s params, max_bn2=%.4f/%.4f < %.2f" % (
+assert ffw.get("growth_logits_max_abs", 1.0) <= 1e-4, ffw.get("growth_logits_max_abs")
+assert ffw.get("params_after", 0) > ffw.get("params_before", 0), (
+    ffw.get("params_before"), ffw.get("params_after"))
+assert ffw.get("max_bn2_after", 1.0) < limit, ffw.get("max_bn2_after")
+assert ffw.get("interior_ok") and ffw.get("reload_ok")
+print("family round-trip ok: %s -> %s -> %s params, ff widen parity=%.2e, max_bn2=%.4f/%.4f/%.4f < %.2f" % (
     grown.get("params_before"), grown.get("params_after"),
-    back.get("params_after"), grown.get("max_bn2_after"),
-    back.get("max_bn2_after"), limit))
+    back.get("params_after"), ffw.get("growth_logits_max_abs", 1.0),
+    grown.get("max_bn2_after"), back.get("max_bn2_after"),
+    ffw.get("max_bn2_after"), limit))
 PYFAM
   then
-    gate_pass "Gate G: wubu_ckpt_tool.py verify + SHA-256 manifest seal/verify + overlap + family grow/shrink round-trip passed"
+    gate_pass "Gate G: wubu_ckpt_tool.py verify + SHA-256 manifest seal/verify + overlap + family grow/shrink round-trip + all-design FFN widen parity passed"
   else
     cat "$log" >&2
     gate_fail G "Gate G: checkpoint integrity or family round-trip failed" E_CKPT
@@ -6182,8 +6196,8 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ EK FN EM EL EN FM)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ EK FN EM EL EN FM)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI FM)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI FM)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

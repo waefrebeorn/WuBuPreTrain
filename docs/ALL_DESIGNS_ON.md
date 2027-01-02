@@ -98,6 +98,12 @@ so the loop schedule remains the exact extension of the original 2-layer
 schedule. Curvature-floor-dependent parameters and layer-indexed SSM bits are
 remapped to the destination slots.
 
+FFN width growth (`--family-target-ff`) grows each curvature-MoE expert slice in
+place (gate/up rows and the down block keep their expert boundaries); the extra
+rows get zero down columns, so widening stays function-preserving
+(`growth_logits_max_abs = 0`) under all-on defaults. Gate G checks this after
+the layer-family round-trip.
+
 ## Verification
 
 - `make -j2 wubu-fast` builds cleanly with the all-on defaults.

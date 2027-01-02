@@ -140,6 +140,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5044 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3908 commit000046a live step57402 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.8422 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3811 commit5d4a8e7 live step59411 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5467 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3855 commit5d4a8e7 live step61590 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.9343 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2089 commit976a54d4 live step61590 continuing
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -153,14 +154,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Fix wizard_distill planted-rollback gate under all-on (editing src/wubu_wizard_distill.c)
 - Fix review findings: Anisotropic resonant gating of nested levels (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/FASTPATH.md, docs/MERGE_LOG.md)
-- Fold swarm-l365-math-slerp-checkpoint-interp into main
 - Fix failing gate AU
 - Fix live resume divergence and hang from reverted double-precision change
-- Fix review findings: Iterated-log radial positional and scale feature (power-tower allegory, bounded claim) (editing include/wubu_radial_tower.h, src/wubu_gpu_kernels.cu, tests/test_radial_tower.c)
 - Fold swarm-l358-audit-AI-budget into main (editing src/wubu_model.c)
 - Fold swarm-l357-nest-bench-stage4-fix into main (editing README.md, docs/NOW.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh)
-- Euclidean-parametrized Poincare embedding and readout rows (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_euclidparam_model.c)
+- Euclidean-parametrized Poincare embedding and readout rows
 - Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Re-land the double-precision/probe heal without divergence (editing include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, src/wubu_ball_attn.c, src/wubu_curv_router.c)
+- Fix failing gate CN
+- Fold swarm-l363-sdft-continual-fix into main
+- Wire the complete owner hyperbolic transformer block (editing Makefile)
 
 ## Recent results
 - 2027-01-02 devil's advocate: resume migration to all-on left ball hops, EuclidParam, Mobius projection, Einstein readout and (n_loops=1 checkpoints) Huginn off; fixed in wubu_config_enable_all_designs + checkpoint KV override guard; gate test_all_designs_on case 5. See docs/DEVILS_ADVOCATE_BOARD.md.
@@ -180,6 +183,31 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l433_port_02375ec9: GOAL G5 | OUTCOME win | METRIC wubu_fast_build 0 -> 1 (worker-reported)
 - swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
 - swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
+- swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
+- swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
 
 ## needs-gpu
 - [ ] nested-shell curvature ladder GPU A/B (lane swarm-l371-math-nested-ball-curvature-ladder, feature commit da6b17e; based on 7e25391): on the RTX 5050 (or cluster) run `python3 scripts/wubu_shell_curvature_ab.py --gpu-backend cuda --gpu-device 0 --seeds 42,43,44 --steps 977 --batch 64 --workers 2 --scale tiny --arms baseline,init_only,obj_only,full --shell-scale PHI --shell-spread-lambda 1.0 --efficiency --workdir /tmp/wubu_shell_curvature_ab_gpu --out /tmp/wubu_shell_curvature_ab_gpu/report.json`. 4 arms x seeds 42/43/44, 977 steps x batch 64 x ctx 64 = 4,001,792 tokens/seed. Arm flags set explicitly since all-on defaults are PHI/1.0: baseline `--shell-scale 1.0 --shell-spread-lambda 0.0` (floor-ladder control), init_only `--shell-scale PHI --shell-spread-lambda 0.0`, obj_only `--shell-scale 1.0 --shell-spread-lambda 1.0`, full `--shell-scale PHI --shell-spread-lambda 1.0`. Held-out sets data/wubu_val.txt and fixed data/val_fineweb_edu.txt; report per-domain BPC, effective rank, max_bn2 and the scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, no Pareto regression. Caveat: the CUDA trainer fails closed on the all-on default config (loxorel/mp2s/einstein/lorentz/curv_moe+curv_router/huginn), so run both arms with the same CUDA-supported config and let only the shell flags differ.
+- - Follow up Hermes: laptop-train (editing README.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- - Fix failing gate G
+- - Fix byte-patch raw baseline diverging under all-on defaults (editing README.md, docs/NOW.md, src/wubu_model.c, tests/test_byte_patch.c)
+- - Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
+- - Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, include/wubu_model.h)
+- - Learnable per-level scale s_i in the scale-aware exp/log maps (editing include/wubu_model.h, include/wubu_space.h, src/wubu_model.c, src/wubu_space.c)
+- - Discrete connection and parallel-transport consistency across nested shells (editing Makefile)
+- - Projective dimensionality cascade for a nested spatial stack (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- - Fix failing gate AH (editing include/wubu_fastpath.h, src/wubu_fastpath.c, src/wubu_model.c)
+- - Fix failing gate AJ
+- - Fold carry/b78b7ab1ca into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md)
+- - Gap round 3: ledger, research, apply to training and data
+- - Fix failing gate P (editing include/wubu_ball_ssm.h, include/wubu_model.h, src/wubu_ball_ssm.c, src/wubu_model.c)
+- - Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging
+- - Fix review findings: On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing README.md, docs/CONTINUAL_LEARNING.md, include/wubu_model.h, src/wubu_model.c, tests/test_sdft.c)
+- - Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection (editing tests/test_wubu_shell_merge.c)
+- - Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation (editing Makefile, include/wubu_nest_merge.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_nest_merge.c)
+- - Fix failing gate X (editing src/wubu_wizard_train.c)
+- - Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/math/TESTS_INVENTORY.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- - Golden-ratio nested ball curvature ladder with learned spread (editing README.md, docs/ALL_DESIGNS_ON.md, docs/SHELL_CURVATURE_LADDER.md, scripts/wubu_shell_curvature_ab.py, src/wubu_model.c)
+- - Fold swarm-l281-audit-AH-1798743381 into main (editing src/wubu_model.c)
+- - Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k} (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_model.c)
+- - Learnable level descriptor ld_i and spread parameter sigma_i as next-level context

@@ -8,7 +8,7 @@
   "train_state_lower_bound_bytes": 4000000000,
   "context_path": "128K",
   "feasibility_rtx5050_8gb": "requires measured activation/gradient-checkpoint fit",
-  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 16>=12", "WUBU_CKPT_MAX_BYTES": "ok", "cuda_attn_window_le_64": "blocked if window>64"},
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 36>=12", "WUBU_CKPT_MAX_BYTES": "ok", "cuda_attn_window_le_64": "blocked if window>64"},
   "seeds": [42, 43, 44],
   "status": "unmeasured",
   "schema": "wubu.scale_ladder.rung/1"

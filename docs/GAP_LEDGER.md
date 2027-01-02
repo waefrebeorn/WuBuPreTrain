@@ -1,8 +1,15 @@
 # WuBu Gap Ledger
 
-_Generated 2027-01-01T07:18:02Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
+_Generated 2027-01-01T17:23:52Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
 
 ## Round history (previous rounds' cards: wins and losses)
+
+### Round 3 - swarm-l383-gap-round-3 (2027-01-01)
+
+Previous-round accounting: 0/10 round-2 cards have a matched-token A/B measurement (0 wins, 0 losses; 0/10 measured), so no round-2 card is claimed or closed and all stay open in the ledger. This lane also landed one measured G7 capacity win from the ledger's own scorecard artifact: the compile-time capacity ceilings in include/wubu_model.h were raised to the usable-model targets (WUBU_MODEL_MAX_LAYERS 16 -> 36, WUBU_MODEL_MAX_VOCAB 320 -> 32768, WUBU_CKPT_MAX_BYTES 2 GiB -> 16 GiB), taking the live usable scorecard from 3 pass / 3 fail / 34 unmeasured to 6 pass / 0 fail / 34 unmeasured (same 40 targets), verified end to end by a 20-layer, vocab-4096 CPU train (301,011 params, 1.2 MB ckpt) and a rerun of the G7 scorecard. Round 3 emits 10 new cards (research/math_cards_gaps_3.json) for the top 10 uncovered gaps, led by arc_c, arc_e, calibration_ece, retrieval_gain_pp and triviaqa_5shot. Ledger at this round: 70 gaps total, 12 fail, 49 unmeasured, 8 pass, 1 measured (was 12 fail, 55 unmeasured, 2 pass, 1 measured before the scorecard artifact existed).
+
+- WIN: G7 usable scorecard capacity: max_layers_supported 16 -> 36, max_vocab_supported 320 -> 32768, checkpoint_max_bytes 2 GiB -> 16 GiB; scorecard 3 pass/3 fail -> 6 pass/0 fail (40 targets, same 34 unmeasured)
+- WIN: G7 ledger trend data: running the real scorecard artifact turned 6 previously unmeasured gaps into measured rows (ledger 2 pass / 12 fail / 55 unmeasured -> 8 pass / 12 fail / 49 unmeasured)
 
 ### Round 2 - swarm-l275-gap-round-2 (2026-12-31)
 
@@ -32,6 +39,21 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 - LOSS: World-models pilot: general 4.886 vs 4.703 BPC, downstream768 .3281 vs .3359 (CI overlap)
 - LOSS: Universal-merge zero-shot: merged identical receiver; per-domain val tie 3.1144; Pareto win only on energy/latency/resident, accuracy tie
 - LOSS: Arm7 codec/canvas gate: PASS21/0 text exact image31.55 audio46.19 video30.53 budget256/256 -- gate only, no adoption claim
+
+## Gap research cards (`research/math_cards_gaps_3.json`)
+
+| card | goal | gap | title |
+|---|---|---|---|
+| `knowledge-arc-symbolic-curriculum` | G7 | `scorecard.knowledge.arc_c` | ARC-Challenge staged reasoning mixture with option-shuffle re-description and answer-only loss |
+| `knowledge-arc-easy-commonsense-mixture` | G7 | `scorecard.knowledge.arc_e` | ARC-Easy commonsense mixture with option-likelihood scoring and rationale distillation |
+| `knowledge-calibration-label-smoothing` | G7 | `scorecard.knowledge.calibration_ece` | Label-smoothed answer objective plus agreement-only temperature scaling |
+| `knowledge-memory-retrieval-evidence` | G7 | `scorecard.knowledge.retrieval_gain_pp` | Partitioned internalisation/retrieval recipe with a cite-then-answer objective |
+| `knowledge-closed-book-qa-recite` | G7 | `scorecard.knowledge.triviaqa_5shot` | Recite-then-answer curriculum with paraphrase augmentation for closed-book QA |
+| `capacity-param-scaling-nested-ladder` | G7 | `scorecard.capacity.total_params` | 600M-parameter nested-shell rung with resident-byte accounting in the ladder |
+| `modality-vision-vqa-curriculum` | G7 | `scorecard.modality.image_recognition_vqav2` | Two-stage image-text curriculum with quality-filtered VQAv2 SFT through the canvas codec |
+| `modality-video-action-curriculum` | G7 | `scorecard.modality.video_recognition_ucf101` | Clip-sampled masked video modelling plus action head on UCF101 |
+| `modality-audio-asr-distill` | G7 | `scorecard.modality.audio_recognition_wer_librispeech` | Streaming audio-as-image encoder with teacher pseudo-label distillation |
+| `modality-grokking-two-phase` | G7 | `scorecard.modality.grokking_heldout_jump_pp` | Two-clock weight-decay schedule with a sustained held-out jump probe |
 
 ## Gap research cards (`research/math_cards_gaps_2.json`)
 
@@ -65,8 +87,8 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 
 ## Summary
 
-- gaps: 70 total, 12 fail, 55 unmeasured, 2 pass, 1 measured
-- open priorities: top gap `scorecard.knowledge.arc_c` (priority 1.500, distance 1.000 x weight 1.50)
+- gaps: 70 total, 12 fail, 49 unmeasured, 8 pass, 1 measured
+- open priorities: top gap `scorecard.capacity.weight_resident_bytes` (priority 1.500, distance 1.000 x weight 1.50)
 
 ## Top gaps by (distance to target x goal weight)
 
@@ -79,22 +101,22 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 | 5 | `scorecard.context.multi_needle_niah_1m` | G7 | Multi-needle NIAH accuracy at 1M tokens (real checkpoint) | unmeasured | >=0.9 | 1.000 | 1.50 | 1.500 | flat |
 | 6 | `scorecard.context.native_window_tokens` | G7 | Native trained context window >= 1,048,576 model tokens | unmeasured | >=1048576 | 1.000 | 1.50 | 1.500 | flat |
 | 7 | `scorecard.output.early_consistency_256k` | G7 | 256K output preserves early-content consistency >= 0.80 | unmeasured | >=0.8 | 1.000 | 1.50 | 1.500 | flat |
-| 8 | `scorecard.output.max_generation_tokens` | G7 | Streaming generation capacity >= 262,144 tokens | unmeasured | >=262144 | 1.000 | 1.50 | 1.500 | flat |
-| 9 | `scorecard.output.repetition_rate_256k` | G7 | 256K-token generation repetition rate (repeated 10-gram fraction) <= 0.05 | unmeasured | <=0.05 | 1.000 | 1.50 | 1.500 | flat |
-| 10 | `scorecard.output.stream_ring_bounded` | G7 | Streaming output ring stays bounded (ring_count <= slots) | unmeasured | ==1 | 1.000 | 1.50 | 1.500 | flat |
-| 11 | `scorecard.output.stream_throughput_tok_s` | G7 | Streaming generation throughput >= 200 tok/s on the measured device | unmeasured | >=200 | 1.000 | 1.50 | 1.500 | flat |
-| 12 | `scorecard.agentic.bfcl_v3_overall` | G7 | BFCL v3 overall accuracy >= 50.0% (beats Qwen3-0.6B 46.4%) | unmeasured | >=50 | 1.000 | 1.50 | 1.500 | flat |
-| 13 | `scorecard.agentic.error_recovery_rate` | G7 | Tool error recovery >= 0.50 | unmeasured | >=0.5 | 1.000 | 1.50 | 1.500 | flat |
-| 14 | `scorecard.agentic.ifeval_strict_prompt` | G7 | IFEval strict prompt accuracy >= 64.2% (matches Qwen3-0.6B 64.2%) | unmeasured | >=64.2 | 1.000 | 1.50 | 1.500 | flat |
-| 15 | `scorecard.agentic.multi_step_tool_success` | G7 | Multi-step tool task success >= 0.50 | unmeasured | >=0.5 | 1.000 | 1.50 | 1.500 | flat |
+| 8 | `scorecard.output.repetition_rate_256k` | G7 | 256K-token generation repetition rate (repeated 10-gram fraction) <= 0.05 | unmeasured | <=0.05 | 1.000 | 1.50 | 1.500 | flat |
+| 9 | `scorecard.output.stream_ring_bounded` | G7 | Streaming output ring stays bounded (ring_count <= slots) | unmeasured | ==1 | 1.000 | 1.50 | 1.500 | flat |
+| 10 | `scorecard.output.stream_throughput_tok_s` | G7 | Streaming generation throughput >= 200 tok/s on the measured device | unmeasured | >=200 | 1.000 | 1.50 | 1.500 | flat |
+| 11 | `scorecard.agentic.bfcl_v3_overall` | G7 | BFCL v3 overall accuracy >= 50.0% (beats Qwen3-0.6B 46.4%) | unmeasured | >=50 | 1.000 | 1.50 | 1.500 | flat |
+| 12 | `scorecard.agentic.error_recovery_rate` | G7 | Tool error recovery >= 0.50 | unmeasured | >=0.5 | 1.000 | 1.50 | 1.500 | flat |
+| 13 | `scorecard.agentic.ifeval_strict_prompt` | G7 | IFEval strict prompt accuracy >= 64.2% (matches Qwen3-0.6B 64.2%) | unmeasured | >=64.2 | 1.000 | 1.50 | 1.500 | flat |
+| 14 | `scorecard.agentic.multi_step_tool_success` | G7 | Multi-step tool task success >= 0.50 | unmeasured | >=0.5 | 1.000 | 1.50 | 1.500 | flat |
+| 15 | `scorecard.agentic.structured_call_valid_rate` | G7 | Valid structured tool calls >= 0.99 | unmeasured | >=0.99 | 1.000 | 1.50 | 1.500 | flat |
 
 ## Research queue (top 5 uncovered gaps)
 
-- `scorecard.knowledge.arc_c` (G7, priority 1.500): ARC-c >= 56.2% (matches Gemma 3 4B 56.2%) -> open for a research card
-- `scorecard.knowledge.arc_e` (G7, priority 1.500): ARC-e >= 82.4% (matches Gemma 3 4B 82.4%) -> open for a research card
-- `scorecard.knowledge.calibration_ece` (G7, priority 1.500): Answer calibration ECE <= 0.05 -> open for a research card
-- `scorecard.knowledge.retrieval_gain_pp` (G7, priority 1.500): WuBuMemory retrieval improves factual QA by >= 5.0 pp over weights-only -> open for a research card
-- `scorecard.knowledge.triviaqa_5shot` (G7, priority 1.500): TriviaQA (5-shot) >= 65.8% (matches Gemma 3 4B 65.8%) -> open for a research card
+- `scorecard.capacity.weight_resident_bytes` (G7, priority 1.500): Resident weights <= 8 GiB (RTX 5050 VRAM budget) -> open for a research card
+- `scorecard.modality.audio_generation_mos_ljsspeech` (G7, priority 1.500): Audio generation: LJSpeech MOS >= 3.70 -> open for a research card
+- `scorecard.modality.grokking_sustained` (G7, priority 1.500): Joint-manifold grokking: held-out jump sustained through end of run -> open for a research card
+- `scorecard.modality.image_generation_fid_cifar10` (G7, priority 1.500): Image generation: CIFAR-10 FID <= 30.0 -> open for a research card
+- `scorecard.modality.video_generation_cider_msrvtt` (G7, priority 1.500): Video generation: MSR-VTT caption CIDEr >= 40.0 -> open for a research card
 
 ## Sources of truth
 
@@ -102,46 +124,40 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 
 | gap | goal | current | target | status | trend | note |
 |---|---|---|---|---|---|---|
-| `scorecard.context.attn_window_tokens` | G7 | unmeasured | >=1024 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.bpc_gain_32k_vs_2k` | G7 | unmeasured | >=0.05 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.bpc_monotonic_2k_to_1m` | G7 | unmeasured | ==1 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.multi_hop_ruler_1m` | G7 | unmeasured | >=0.8 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.multi_needle_niah_1m` | G7 | unmeasured | >=0.9 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.native_window_tokens` | G7 | unmeasured | >=1048576 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.output.early_consistency_256k` | G7 | unmeasured | >=0.8 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.output.max_generation_tokens` | G7 | unmeasured | >=262144 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.output.repetition_rate_256k` | G7 | unmeasured | <=0.05 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.output.stream_ring_bounded` | G7 | unmeasured | ==1 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.output.stream_throughput_tok_s` | G7 | unmeasured | >=200 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.agentic.bfcl_v3_overall` | G7 | unmeasured | >=50 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.agentic.error_recovery_rate` | G7 | unmeasured | >=0.5 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.agentic.ifeval_strict_prompt` | G7 | unmeasured | >=64.2 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.agentic.multi_step_tool_success` | G7 | unmeasured | >=0.5 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.agentic.structured_call_valid_rate` | G7 | unmeasured | >=0.99 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.knowledge.abstention_auroc` | G7 | unmeasured | >=0.8 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.knowledge.arc_c` | G7 | unmeasured | >=56.2 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.knowledge.arc_e` | G7 | unmeasured | >=82.4 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.knowledge.calibration_ece` | G7 | unmeasured | <=0.05 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.knowledge.mmlu_5shot` | G7 | unmeasured | >=52.81 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.knowledge.retrieval_gain_pp` | G7 | unmeasured | >=5 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.knowledge.triviaqa_5shot` | G7 | unmeasured | >=65.8 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.capacity.checkpoint_max_bytes` | G7 | unmeasured | >=17179869184 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.capacity.max_layers_supported` | G7 | unmeasured | >=36 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.capacity.max_vocab_supported` | G7 | unmeasured | >=32768 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.capacity.total_params` | G7 | unmeasured | >=600000000 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.capacity.weight_resident_bytes` | G7 | unmeasured | <=8589934592 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.audio_generation_mos_ljsspeech` | G7 | unmeasured | >=3.7 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.audio_recognition_wer_librispeech` | G7 | unmeasured | <=10 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.cross_modal_image_text_r1` | G7 | unmeasured | >=0.5 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.grokking_heldout_jump_pp` | G7 | unmeasured | >=10 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.grokking_sustained` | G7 | unmeasured | ==1 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.image_generation_fid_cifar10` | G7 | unmeasured | <=30 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.image_recognition_vqav2` | G7 | unmeasured | >=62.4 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.video_generation_cider_msrvtt` | G7 | unmeasured | >=40 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.modality.video_recognition_ucf101` | G7 | unmeasured | >=70 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.pager_needle_topk_1m` | G7 | unmeasured | >=0.99 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.pager_payload_verified_1m` | G7 | unmeasured | ==1 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
-| `scorecard.context.ruler_13task_avg_1m` | G7 | unmeasured | >=0.8 | unmeasured | flat | scorecard artifact missing; run scripts/wubu_usable_scorecard.py |
+| `scorecard.context.attn_window_tokens` | G7 | unmeasured | >=1024 | unmeasured | flat | Recurrent ball/delta state may carry long-range content, but a trained 1M run needs a global or hierarchical path wider than the live 16-token window. |
+| `scorecard.context.bpc_gain_32k_vs_2k` | G7 | unmeasured | >=0.05 | unmeasured | flat | Same checkpoint, same held-out slice, held-out context length is the only variable. |
+| `scorecard.context.bpc_monotonic_2k_to_1m` | G7 | unmeasured | ==1 | unmeasured | flat | Measured with the same trained checkpoint on the same held-out text. |
+| `scorecard.context.multi_hop_ruler_1m` | G7 | unmeasured | >=0.8 | unmeasured | flat | RULER multi-hop tasks; see NVIDIA/RULER. |
+| `scorecard.context.multi_needle_niah_1m` | G7 | unmeasured | >=0.9 | unmeasured | flat | 4-way query chance is 0.25; must also clear chance at p<0.05. |
+| `scorecard.context.native_window_tokens` | G7 | unmeasured | >=1048576 | unmeasured | flat | Live model is byte-level: 1,048,576 byte tokens = 1 MiB. Subword target is the same 1,048,576 subword tokens. |
+| `scorecard.output.early_consistency_256k` | G7 | unmeasured | >=0.8 | unmeasured | flat | Recall of a statement placed in the first 4K generated tokens, probed after 256K tokens. |
+| `scorecard.output.repetition_rate_256k` | G7 | unmeasured | <=0.05 | unmeasured | flat | Coherent 256K output target; measured on a real generation run. |
+| `scorecard.output.stream_ring_bounded` | G7 | unmeasured | ==1 | unmeasured | flat | Bounded memory is measured on the real --stream-gen path. |
+| `scorecard.output.stream_throughput_tok_s` | G7 | unmeasured | >=200 | unmeasured | flat | At 200 tok/s a 256K output takes 21.8 min; target device is the RTX 5050 (8 GB). The report records the device that produced the number. |
+| `scorecard.agentic.bfcl_v3_overall` | G7 | unmeasured | >=50 | unmeasured | flat | Prompt-based public BFCL v3 protocol; also exceeds Gemma 3 4B BFCL v4 19.6%. |
+| `scorecard.agentic.error_recovery_rate` | G7 | unmeasured | >=0.5 | unmeasured | flat | Recovery after injected malformed tool result or transient error. |
+| `scorecard.agentic.ifeval_strict_prompt` | G7 | unmeasured | >=64.2 | unmeasured | flat | Stretch: Gemma 3 4B IT 90.2%; Qwen3-0.6B release-reported 64.2%. |
+| `scorecard.agentic.multi_step_tool_success` | G7 | unmeasured | >=0.5 | unmeasured | flat | Held-out multi-step tool tasks (BFCL multi-turn / API-Bank style). |
+| `scorecard.agentic.structured_call_valid_rate` | G7 | unmeasured | >=0.99 | unmeasured | flat | Schema-valid JSON name+arguments on the WuBu tool/chat format. |
+| `scorecard.knowledge.abstention_auroc` | G7 | unmeasured | >=0.8 | unmeasured | flat | Unanswerable set drawn from held-out questions with the supporting evidence removed. |
+| `scorecard.knowledge.arc_c` | G7 | unmeasured | >=56.2 | unmeasured | flat | 25-shot reference protocol. |
+| `scorecard.knowledge.arc_e` | G7 | unmeasured | >=82.4 | unmeasured | flat | 0-shot reference protocol. |
+| `scorecard.knowledge.calibration_ece` | G7 | unmeasured | <=0.05 | unmeasured | flat | Expected calibration error on held-out QA with confidence bins. |
+| `scorecard.knowledge.mmlu_5shot` | G7 | unmeasured | >=52.81 | unmeasured | flat | Stretch: Gemma 3 4B PT 59.6%. |
+| `scorecard.knowledge.retrieval_gain_pp` | G7 | unmeasured | >=5 | unmeasured | flat | Same checkpoint and questions, retrieval on vs off. |
+| `scorecard.knowledge.triviaqa_5shot` | G7 | unmeasured | >=65.8 | unmeasured | flat | Open-book weights-only recall; WuBuMemory retrieval scored separately. |
+| `scorecard.capacity.total_params` | G7 | unmeasured | >=600000000 | unmeasured | flat | Smallest Qwen3 is 0.6B (596,049,920 distinct params); Gemma 3 4B is the E4B milestone. |
+| `scorecard.capacity.weight_resident_bytes` | G7 | unmeasured | <=8589934592 | unmeasured | flat | fp32 resident weights; activation, optimizer and paged KV must fit the same 8 GB. |
+| `scorecard.modality.audio_generation_mos_ljsspeech` | G7 | unmeasured | >=3.7 | unmeasured | flat | Reference: Mamba-FastSpeech2 MOS 3.76. |
+| `scorecard.modality.audio_recognition_wer_librispeech` | G7 | unmeasured | <=10 | unmeasured | flat | Reference: Mamba speech 100h LibriSpeech test-clean WER 6.3%. |
+| `scorecard.modality.cross_modal_image_text_r1` | G7 | unmeasured | >=0.5 | unmeasured | flat | InfoNCE-style retrieval on paired image/text held-out data. |
+| `scorecard.modality.grokking_heldout_jump_pp` | G7 | unmeasured | >=10 | unmeasured | flat | Grokking criterion: train accuracy >= 99%, then held-out accuracy rises >= 10 pp and stays above chance at p<0.05. |
+| `scorecard.modality.grokking_sustained` | G7 | unmeasured | ==1 | unmeasured | flat | Grokking must not be a transient spike. |
+| `scorecard.modality.image_generation_fid_cifar10` | G7 | unmeasured | <=30 | unmeasured | flat | Decoded pixels from the shared manifold; lower is better. |
+| `scorecard.modality.image_recognition_vqav2` | G7 | unmeasured | >=62.4 | unmeasured | flat | Reference: Gemma 3 4B IT VQAv2 val 62.4. |
+| `scorecard.modality.video_generation_cider_msrvtt` | G7 | unmeasured | >=40 | unmeasured | flat | Video decoder output scored against MSR-VTT references. |
+| `scorecard.modality.video_recognition_ucf101` | G7 | unmeasured | >=70 | unmeasured | flat | Clip classification after encoding into the shared manifold. |
+| `scorecard.context.ruler_13task_avg_1m` | G7 | unmeasured | >=0.8 | unmeasured | flat | Reference: Qwen3-4B RULER avg 85.2 with effective length 64K; Qwen3-8B 89.1 at 64K. |
 
 ### Per-domain held-out BPC (data atlas)
 
@@ -198,7 +214,7 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 |---|---|---|---|---|---|---|
 | `gpu.device_parity_documented` | G2 | unmeasured | >=1 | unmeasured | flat | obj/gate/gpu_device_parity.json missing; device execution not measured |
 | `gpu.device_toolchain_available` | G2 | 0 | >=1 | fail | flat | host nvcc=False hipcc=False |
-| `gpu.recorded_tok_s` | G2 | 2371 | >=unmeasured | measured | flat | parsed from docs/NOW.md |
+| `gpu.recorded_tok_s` | G2 | 434 | >=unmeasured | measured | flat | parsed from docs/NOW.md |
 
 ### Data coverage
 

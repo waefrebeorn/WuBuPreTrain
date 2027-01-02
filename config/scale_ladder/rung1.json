@@ -8,7 +8,7 @@
   "train_state_lower_bound_bytes": 159699200,
   "context_path": "8K curriculum",
   "feasibility_rtx5050_8gb": "fits easily",
-  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 16>=8", "WUBU_CKPT_MAX_BYTES": "ok", "cuda_attn_window_le_64": "ok 16"},
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 36>=8", "WUBU_CKPT_MAX_BYTES": "ok", "cuda_attn_window_le_64": "ok 16"},
   "seeds": [42, 43, 44],
   "status": "unmeasured",
   "schema": "wubu.scale_ladder.rung/1"

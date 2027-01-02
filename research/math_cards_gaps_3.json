@@ -1,0 +1,363 @@
+[
+  {
+    "id": "knowledge-arc-symbolic-curriculum",
+    "goal": "G7",
+    "gap": "scorecard.knowledge.arc_c",
+    "title": "ARC-Challenge staged reasoning mixture with option-shuffle re-description and answer-only loss",
+    "metric": "ARC-C (Challenge) exact match on the public test split (target >= 56.2%)",
+    "before": "unmeasured (no ARC artifact exists); byte-level live model has no ARC train path in config/data_paths.json",
+    "primary_endpoint": "scorecard.knowledge.arc_c",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "SmolLM2: When Smol Goes Big - Data-Centric Training of a Small Language Model",
+        "url": "https://arxiv.org/pdf/2502.02737",
+        "hop": "multi-stage mixture with specialised math/code/instruction datasets added at the stage where the generic source is too small or low quality; mixture rates re-tuned per stage from small-scale ablations"
+      },
+      {
+        "title": "Phi-4 Technical Report",
+        "url": "https://arxiv.org/html/2412.08905",
+        "hop": "data-quality-first recipe: rewrite and re-describe seed items into reasoning-dense synthetic forms instead of adding more raw tokens"
+      },
+      {
+        "title": "Shape of Thought: When Distribution Matters More than Correctness in Reasoning Tasks",
+        "url": "https://arxiv.org/pdf/2512.22255v1",
+        "hop": "training on CoT traces of the right shape improves reasoning even when the traced answers are wrong, so a re-described ARC answer distribution beats answer-only labels"
+      },
+      {
+        "title": "QVAC Genesis III: open synthetic STEM corpus for tight token budgets",
+        "url": "https://arxiv.org/pdf/2609.19513",
+        "hop": "curated synthetic STEM text beats raw web text at matched token budget for edge-scale models"
+      }
+    ],
+    "task": "Add the ARC-Challenge train split (allenai/ai2_arc) as a new data/atlas/atlas.json domain with per-domain val shards for test. Emit 3 re-descriptions per item (option letters permuted, rationale-free and rationale-bearing variants) and train with answer-only cross-entropy: add a configurable --loss-mask-after marker token to WuBuConfig that masks the question span in both the CPU and CUDA loss paths. Mix ARC at 8% of the knowledge_qa stage weight with the SmolLM2-style stage-2 bump, keeping the existing web_edu floor. Log per-domain val BPC, ARC-C exact match (letter logprob argmax) in the scorecard artifact under artifacts.knowledge.arc.",
+    "win_threshold": "arc_c >= 56.2% on the held-out test split at p < 0.05 (n >= 400 items) versus the matched-token control, AND overall held-out BPC paired delta (arm - control) 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting scale-ladder rung; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "knowledge-arc-easy-commonsense-mixture",
+    "goal": "G7",
+    "gap": "scorecard.knowledge.arc_e",
+    "title": "ARC-Easy commonsense mixture with option-likelihood scoring and rationale distillation",
+    "metric": "ARC-E (Easy) exact match on the public test split (target >= 82.4%)",
+    "before": "unmeasured (no ARC artifact exists); byte-level live model has no ARC-Easy path in config/data_paths.json",
+    "primary_endpoint": "scorecard.knowledge.arc_e",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "SmolLM2: When Smol Goes Big - Data-Centric Training of a Small Language Model",
+        "url": "https://arxiv.org/pdf/2502.02737",
+        "hop": "multi-stage mixture with specialised math/code/instruction datasets added at the stage where the generic source is too small or low quality; mixture rates re-tuned per stage from small-scale ablations"
+      },
+      {
+        "title": "Phi-4 Technical Report",
+        "url": "https://arxiv.org/html/2412.08905",
+        "hop": "data-quality-first recipe: rewrite and re-describe seed items into reasoning-dense synthetic forms instead of adding more raw tokens"
+      },
+      {
+        "title": "Shape of Thought: When Distribution Matters More than Correctness in Reasoning Tasks",
+        "url": "https://arxiv.org/pdf/2512.22255v1",
+        "hop": "training on CoT traces of the right shape improves reasoning even when the traced answers are wrong, so a re-described ARC answer distribution beats answer-only labels"
+      },
+      {
+        "title": "QVAC Genesis III: open synthetic STEM corpus for tight token budgets",
+        "url": "https://arxiv.org/pdf/2609.19513",
+        "hop": "curated synthetic STEM text beats raw web text at matched token budget for edge-scale models"
+      }
+    ],
+    "task": "Add the ARC-Easy train split (allenai/ai2_arc) as a new data/atlas/atlas.json domain with a held-out test val shard, and score items by option likelihood (normalised logprob over the option letter token) instead of free generation. Distill a rationale from the paired ARC-Challenge explanations into a short evidence sentence and train with the answer-only cross-entropy mask from the ARC-Challenge card, mixing ARC-Easy at 6% of the knowledge_qa stage weight beside the existing web_edu floor. Write ARC-E exact match into the scorecard artifact under artifacts.knowledge.arc_e with n.",
+    "win_threshold": "arc_e >= 82.4% on the held-out test split at p < 0.05 (n >= 400 items) versus the matched-token control, AND overall held-out BPC paired delta (arm - control) 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting scale-ladder rung; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "knowledge-calibration-label-smoothing",
+    "goal": "G7",
+    "gap": "scorecard.knowledge.calibration_ece",
+    "title": "Label-smoothed answer objective plus agreement-only temperature scaling",
+    "metric": "expected calibration error over 15 bins on answer confidence (target <= 0.05)",
+    "before": "unmeasured; live trainer has hard-target CE only and no ECE probe",
+    "primary_endpoint": "scorecard.knowledge.calibration_ece",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "Calibrated Language Models and How to Find Them with Label Smoothing",
+        "url": "https://arxiv.org/html/2508.00264v2",
+        "hop": "label smoothing during SFT keeps calibration, but its benefit shrinks as vocabulary and hidden size grow; logit capping or temperature scaling restores the over-confidence budget it needs"
+      },
+      {
+        "title": "Your Pre-trained LLM is Secretly an Unsupervised Confidence Calibrator (DACA)",
+        "url": "https://arxiv.org/abs/2505.16690",
+        "hop": "fit temperature only on agreement examples between the base and tuned model; disagreement examples inflate tau and leave the model under-confident (up to 15.08% ECE improvement)"
+      },
+      {
+        "title": "Beyond Post-Hoc Temperature Scaling: Bilevel Optimization for LLM Calibration",
+        "url": "https://arxiv.org/html/2608.07419v1",
+        "hop": "a single global temperature is domain-dependent; a bilevel fit over a held-out calibration split is the fix"
+      }
+    ],
+    "task": "Add a configurable label-smoothing epsilon to the CE loss (WuBuConfig field, wired through the CPU softcap/z-loss path and the CUDA trainer loss kernel), then add a calibration probe to scripts/wubu_usable_scorecard.py that fits one temperature per domain on a held-out calibration split using only agreement examples (DACA) and reports 15-bin ECE for the answer span. Wire the probe into --eval --scorecard-json so artifacts.knowledge.calibration_ece is machine-readable. Log ECE next to per-domain BPC so a calibration gain cannot be bought by chasing the loss.",
+    "win_threshold": "calibration_ece <= 0.05 on the held-out answer probe (n >= 400) AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting rung; passed flat (no smoothing) control included; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "knowledge-memory-retrieval-evidence",
+    "goal": "G7",
+    "gap": "scorecard.knowledge.retrieval_gain_pp",
+    "title": "Partitioned internalisation/retrieval recipe with a cite-then-answer objective",
+    "metric": "factual QA accuracy gain from WuBuMemory retrieval over the weights-only reader (target >= 5.0 pp)",
+    "before": "unmeasured; WuBuMemory exists in the tree but no held-out fact QA pairing is recorded",
+    "primary_endpoint": "scorecard.knowledge.retrieval_gain_pp",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "To Memorize or to Retrieve: Scaling the Interaction Between Pretraining and Retrieval",
+        "url": "https://arxiv.org/abs/2604.00715",
+        "hop": "retrieval gains are front-loaded: a median 91% of the largest observed gain lands by one retrieval token per model parameter; retrieval from already-seen pretraining data keeps most of the held-out gain, and smaller models gain more in gold-answer perplexity than accuracy"
+      },
+      {
+        "title": "Synthetic Mixed Training: Scaling Parametric Knowledge Acquisition Beyond RAG",
+        "url": "https://arxiv.org/html/2603.23562v2",
+        "hop": "parametric knowledge acquisition stalls when synthetic tokens or teacher scale are naively increased; mixed synthetic schedules avoid the plateau"
+      },
+      {
+        "title": "Evolve: A Persistent Knowledge Lifecycle for Small Language Models",
+        "url": "https://arxiv.org/html/2604.23424v1",
+        "hop": "a teacher-compiled persistent knowledge store plus sleep consolidation and usage-driven refresh gives large accuracy gains over a small local model alone"
+      },
+      {
+        "title": "Quality-Aware Selection for Retrieval-Augmented Fine-Tuning of Small Language Models",
+        "url": "https://mdpi.com/2227-7390/14/17/3026",
+        "hop": "RAFT-style retrieval-grounded training data must be quality-filtered or it hurts small-model retrieval QA"
+      }
+    ],
+    "task": "Split the knowledge_qa atlas domain into two partitions at ingestion: internalised (train CE) and external (indexed in WuBuMemory, sized at 1 retrieval token per model parameter). Add a cite-then-answer training objective: retrieve top-k passages, prepend them, and apply the answer-only loss from the ARC card. Measure retrieval_gain_pp with a frozen reader (identical weights, retrieval on vs off) on the held-out fact QA split, and require the gain to survive with passages drawn from the seen partition (per the scaling result). Add a --retrieval-store config path wired on both CPU and CUDA live paths.",
+    "win_threshold": "retrieval_gain_pp >= 5.0 pp over the weights-only reader with a 95% CI lower bound > 0 (n >= 400 items) AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting rung; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "knowledge-closed-book-qa-recite",
+    "goal": "G7",
+    "gap": "scorecard.knowledge.triviaqa_5shot",
+    "title": "Recite-then-answer curriculum with paraphrase augmentation for closed-book QA",
+    "metric": "TriviaQA 5-shot exact match (target >= 65.8%)",
+    "before": "unmeasured; no TriviaQA train/val path in the atlas and no recite objective in the trainer",
+    "primary_endpoint": "scorecard.knowledge.triviaqa_5shot",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "Recitation-Augmented Language Models (RECITE)",
+        "url": "https://arxiv.org/html/2210.01296v2",
+        "hop": "sample supporting passages from the model's own parameters with pass@k, then answer conditioned on the recited evidence; improves closed-book QA across four model families"
+      },
+      {
+        "title": "In-Context RALM: In-Context Retrieval-Augmented Language Modeling",
+        "url": "https://jmlr.org/papers/volume24/23-0037/23-0037.pdf",
+        "hop": "few-shot in-context passages raise factual QA, but gains are bounded by how much knowledge the base model already holds"
+      },
+      {
+        "title": "Beyond Scaling: Measuring and Predicting the Upper Bound of Knowledge Retention in Language Model Pre-Training",
+        "url": "https://arxiv.org/html/2502.04066",
+        "hop": "downstream factual retention is predictable from pretraining signals, so a fixed retention probe belongs in the training loop rather than only in post-hoc eval"
+      }
+    ],
+    "task": "Add TriviaQA (train/validation) and WebQuestions as atlas domains with held-out val shards, then run a two-pass curriculum: pass 1 samples a recitation view (paraphrased evidence paragraph generated from the answer entity), pass 2 answers with the recitation in context. Add a paraphrase augmentation adapter to the ingestion path and an answer-only loss mask (shared with the ARC card) so the recite span is not charged to the CE. Record triviaqa 5-shot exact match in artifacts.knowledge.triviaqa with n.",
+    "win_threshold": "triviaqa_5shot >= 65.8% exact match at p < 0.05 (n >= 400) versus the matched-token control AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting rung; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "capacity-param-scaling-nested-ladder",
+    "goal": "G7",
+    "gap": "scorecard.capacity.total_params",
+    "also_gaps": [
+      "scorecard.capacity.weight_resident_bytes"
+    ],
+    "title": "600M-parameter nested-shell rung with resident-byte accounting in the ladder",
+    "metric": "total params (target >= 600,000,000) with resident weight bytes <= 8 GiB",
+    "before": "unmeasured (the smoke checkpoint is a probe fixture); the largest scale-ladder rung is well under the target parameter count",
+    "primary_endpoint": "scorecard.capacity.total_params",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "the new 600M rung built by nesting smaller rungs (must still fit 8 GB VRAM at the batch sizes in config/scale_ladder)",
+    "sources": [
+      {
+        "title": "Over-Tokenized Transformer: Vocabulary is Generally Worth Scaling",
+        "url": "https://arxiv.org/pdf/2501.16975v1",
+        "hop": "scaling input/output vocabulary independently of the transformer is a cheap parameter axis that lowers loss per unit compute compared with widening hidden layers"
+      },
+      {
+        "title": "SmolLM2: When Smol Goes Big - Data-Centric Training of a Small Language Model",
+        "url": "https://arxiv.org/pdf/2502.02737",
+        "hop": "at fixed compute the small-model recipe is mixture curves plus overtraining, so a new rung must be reported at matched tokens against the rung below, not at matched steps"
+      },
+      {
+        "title": "IMU-1: Sample-Efficient Pre-training of Small Language Models",
+        "url": "https://arxiv.org/html/2602.02522v1",
+        "hop": "sample-efficient small-LM pretraining reports loss per token consumed, not loss per wall-clock, as the rung-to-rung comparison"
+      }
+    ],
+    "task": "Add a 600M-parameter rung to config/scale_ladder built from the existing nested-shell merge path (shell nesting rather than one monolithic shape), with an explicit per-rung params/resident-bytes/disk-footprint accounting block emitted by scripts/wubu_efficiency_pareto.py. Wire the rung into the train CLI, emit total_params and weight_resident_bytes into the usable scorecard artifact from the real checkpoint header, and record energy per token and latency per token beside BPC.",
+    "win_threshold": "total_params >= 600,000,000 and weight_resident_bytes <= 8 GiB measured from a real trained checkpoint, AND held-out overall BPC at matched tokens no worse than the rung below (paired delta 95% CI upper <= +0.005) with per-domain BPC reported for every domain; 3 seeds 42/43/44; a loss that does not improve at matched tokens is reported as a neutral scaling result, not a win."
+  },
+  {
+    "id": "modality-vision-vqa-curriculum",
+    "goal": "G7",
+    "gap": "scorecard.modality.image_recognition_vqav2",
+    "title": "Two-stage image-text curriculum with quality-filtered VQAv2 SFT through the canvas codec",
+    "metric": "VQAv2 accuracy (target >= 62.4%)",
+    "before": "unmeasured; no VQA train/val shard in the atlas, codec canvas has no VQA head wired",
+    "primary_endpoint": "scorecard.modality.image_recognition_vqav2",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "Should VLMs be Pre-trained with Image Data?",
+        "url": "https://arxiv.org/html/2503.07603",
+        "hop": "adding images in a second phase unlocks vision-language capability, but pretraining the text model with image data first changes how well that unlock transfers"
+      },
+      {
+        "title": "Autoresearch for Data: agent-designed VLM data mixture",
+        "url": "https://huggingfacem4-vlm-data-autoresearch.hf.space",
+        "hop": "a measured mixture cut generic visual QA from 22% to 12% and captioning from 11% to 5% while keeping object-recognition data, improving the recipe"
+      },
+      {
+        "title": "NanoVLM COCO-Captions + VQAv2 fine-tune",
+        "url": "https://huggingface.co/pgryko/nanovlm-COCO-VQAv2",
+        "hop": "a mixed COCO-caption plus VQAv2 stage is enough to adapt a small VLM, i.e. caption pretraining then VQA SFT is the two-stage shape"
+      }
+    ],
+    "task": "Add COCO captions and VQAv2 (train/val) as atlas domains rendered through the existing canvas codec (tokens-as-RGB), with a quality filter on the VQA pairs and a caption-then-VQA stage schedule in the atlas stage list. Wire the VQA answer head into the live CPU and CUDA forward path behind config, keep caption CE active during VQA SFT so the grounding does not collapse, and record accuracy plus per-domain BPC.",
+    "win_threshold": "vqav2 accuracy >= 62.4% at p < 0.05 (n >= 400) versus the matched-token control AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting rung; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "modality-video-action-curriculum",
+    "goal": "G7",
+    "gap": "scorecard.modality.video_recognition_ucf101",
+    "title": "Clip-sampled masked video modelling plus action head on UCF101",
+    "metric": "UCF101 clip accuracy (target >= 70.0%)",
+    "before": "unmeasured; video_omni atlas domain exists but has no action-recognition val shard or clip sampler",
+    "primary_endpoint": "scorecard.modality.video_recognition_ucf101",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "Reinforcement Learning meets Masked Video Modeling (rl_videomae)",
+        "url": "https://github.com/rayush7/rl_videomae",
+        "hop": "a trajectory-aware adaptive token sampler selects the informative spatio-temporal tokens for masked video modelling, cutting the token budget for the same accuracy"
+      },
+      {
+        "title": "VIMPAC video pretraining",
+        "url": "https://github.com/airsplay/vimpac",
+        "hop": "frame-level masked pretraining on video with a fixed frame budget is enough to adapt to UCF101 action classification"
+      },
+      {
+        "title": "TopoVJEPA micro-scale training config",
+        "url": "https://github.com/grisuno/TopoVJEPA",
+        "hop": "a 2.4M-parameter micro rung at 128x128 frames is trainable end to end, so a small clip ladder is realistic on one 8 GB GPU"
+      }
+    ],
+    "task": "Add a clip sampler (configurable frame count and stride) to the ingestion path and index UCF101 train/val clips as canvas tokens-as-RGB through the codec so video and image share the same manifold. Train masked video modelling on the clip stream, then attach an action-classification head behind config on both CPU and CUDA paths, and record clip accuracy and per-domain BPC.",
+    "win_threshold": "ucf101 clip accuracy >= 70.0% at p < 0.05 (n >= 400 clips) versus the matched-token control AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting rung; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "modality-audio-asr-distill",
+    "goal": "G7",
+    "gap": "scorecard.modality.audio_recognition_wer_librispeech",
+    "title": "Streaming audio-as-image encoder with teacher pseudo-label distillation",
+    "metric": "LibriSpeech test-clean WER (target <= 10.0%)",
+    "before": "unmeasured; audio_speech atlas domain has no val shard and no WER probe",
+    "primary_endpoint": "scorecard.modality.audio_recognition_wer_librispeech",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "DistillW2V2: A Small and Streaming Wav2vec 2.0 Based ASR Model",
+        "url": "https://arxiv.org/html/2303.09278v1",
+        "hop": "streaming student distilled from an offline teacher keeps WER close to the teacher at a fraction of the parameters"
+      },
+      {
+        "title": "Distil-Whisper: Robust Knowledge Distillation via Large-Scale Pseudo Labelling",
+        "url": "https://arxiv.org/abs/2311.00430",
+        "hop": "large-scale pseudo-labelling with a teacher plus quality filtering of the pseudo-labels is what makes the distilled student robust"
+      },
+      {
+        "title": "Attention to Mamba: A Recipe for Cross-Architecture Distillation",
+        "url": "https://arxiv.org/abs/2604.14191",
+        "hop": "cross-architecture distillation (attention teacher into a recurrent/state-space student) transfers speech recognition quality, matching WuBu's non-transformer path"
+      }
+    ],
+    "task": "Render 16 kHz log-mel frames through the canvas codec (audio-as-image) into the shared manifold, add a LibriSpeech train/val split with a held-out test-clean shard, and train a CTC-style transcription head behind config on CPU and CUDA. Add a pseudo-label distillation objective from a fixed offline teacher on the unlabelled split with quality filtering, and a WER probe that writes artifacts.modality.audio with n.",
+    "win_threshold": "librispeech test-clean WER <= 10.0% at p < 0.05 (n >= 400 utterances) versus the matched-token control AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting rung; multiplicity-adjusted across round-3 cards."
+  },
+  {
+    "id": "modality-grokking-two-phase",
+    "goal": "G7",
+    "gap": "scorecard.modality.grokking_heldout_jump_pp",
+    "also_gaps": [
+      "scorecard.modality.grokking_sustained"
+    ],
+    "title": "Two-clock weight-decay schedule with a sustained held-out jump probe",
+    "metric": "held-out accuracy jump after the memorisation phase (target >= 10 pp) that stays up across later evals",
+    "before": "unmeasured; no grokking probe or two-phase schedule exists in the trainer",
+    "primary_endpoint": "scorecard.modality.grokking_heldout_jump_pp",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4/rung5 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "A Spectral Theory of Grokking: Weight Decay induces Feature Learning",
+        "url": "https://arxiv.org/abs/2609.26679",
+        "hop": "weight decay is the mechanism that moves training from the NTK regime into feature learning, i.e. the second clock is a decay-driven phase"
+      },
+      {
+        "title": "The Geometry of Grokking: Norm Minimization on the Zero-Loss Manifold",
+        "url": "https://arxiv.org/html/2511.01938v1",
+        "hop": "after the training loss hits zero, the norm keeps shrinking on the zero-loss manifold until the generalising solution appears, so the schedule must persist past train-loss zero"
+      },
+      {
+        "title": "Deciphering Two Training Clocks in Grokking via Deep Linear Network Theory",
+        "url": "https://arxiv.org/html/2606.05863v1",
+        "hop": "the classification-loss decay and the generalising-rule clock are separable, so a schedule can be tuned on the two rates independently"
+      }
+    ],
+    "task": "Add a configurable two-phase schedule to WuBuConfig: phase 1 fits the train set with the normal decay, phase 2 keeps training past train-loss zero with the decay schedule that induces norm minimisation, both wired into the CPU and CUDA optimizers. Add a deterministic algorithmic task to the atlas (group composition / modular arithmetic) with a held-out split, and a probe that reports the held-out jump in pp and whether the jump is sustained over 3 consecutive evals.",
+    "win_threshold": "grokking_heldout_jump_pp >= 10 pp at p < 0.05 (n >= 400 held-out items) and sustained == 1 across 3 consecutive evals versus the matched-token single-phase control AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02; matched tokens, params and 3 seeds 42/43/44 at the largest fitting rung; multiplicity-adjusted across round-3 cards."
+  }
+]
