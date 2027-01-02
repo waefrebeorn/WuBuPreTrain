@@ -140,6 +140,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5044 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3908 commit000046a live step57402 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.8422 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3811 commit5d4a8e7 live step59411 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5467 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3855 commit5d4a8e7 live step61590 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.9343 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2089 commit976a54d4 live step61590 continuing
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -153,18 +154,18 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Fix wizard_distill planted-rollback gate under all-on (editing src/wubu_wizard_distill.c)
 - Fix review findings: Anisotropic resonant gating of nested levels (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/FASTPATH.md, docs/MERGE_LOG.md)
-- Fold swarm-l365-math-slerp-checkpoint-interp into main
 - Fix failing gate AU
 - Fix live resume divergence and hang from reverted double-precision change
-- Fix review findings: Iterated-log radial positional and scale feature (power-tower allegory, bounded claim) (editing include/wubu_radial_tower.h, src/wubu_gpu_kernels.cu, tests/test_radial_tower.c)
 - Fold swarm-l358-audit-AI-budget into main (editing src/wubu_model.c)
 - Fold swarm-l357-nest-bench-stage4-fix into main (editing README.md, docs/NOW.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh)
-- Euclidean-parametrized Poincare embedding and readout rows (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_euclidparam_model.c)
+- Euclidean-parametrized Poincare embedding and readout rows
 - Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Re-land the double-precision/probe heal without divergence (editing include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, src/wubu_ball_attn.c, src/wubu_curv_router.c)
+- Fix failing gate CN
+- Fold swarm-l363-sdft-continual-fix into main
+- Wire the complete owner hyperbolic transformer block (editing Makefile)
 
 ## Recent results
-- swarm_l394_math_nest_tangent_flow_fix: GOAL G1 | OUTCOME win | METRIC tangent_flow_reviewer_defects 4 -> 0 (worker-reported)
-- swarm_l408_port_bda5efe8: GOAL G5 | OUTCOME win | METRIC fast_build_rc 1 -> 0 (worker-reported)
 - swarm_l397_math_ball_vae_kl_latent_fix: GOAL G1 | OUTCOME win | METRIC ball_vae_review_defects 5 -> 0 (worker-reported)
 - swarm_l422_math_nest_scale_aware_maps_fix: GOAL G1 | OUTCOME neutral | METRIC exp_scale_reviewer_defects 4 -> 0 (worker-reported)
 - swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_checks_failing 6 -> 0 (worker-reported)
@@ -173,6 +174,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l433_port_02375ec9: GOAL G5 | OUTCOME win | METRIC wubu_fast_build 0 -> 1 (worker-reported)
 - swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
 - swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
+- swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
+- swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
 
 ## needs-gpu
 - [ ] nested-shell curvature ladder GPU A/B (lane swarm-l371-math-nested-ball-curvature-ladder, feature commit da6b17e; based on 7e25391): on the RTX 5050 (or cluster) run `python3 scripts/wubu_shell_curvature_ab.py --gpu-backend cuda --gpu-device 0 --seeds 42,43,44 --steps 977 --batch 64 --workers 2 --scale tiny --arms baseline,init_only,obj_only,full --shell-scale PHI --shell-spread-lambda 1.0 --efficiency --workdir /tmp/wubu_shell_curvature_ab_gpu --out /tmp/wubu_shell_curvature_ab_gpu/report.json`. 4 arms x seeds 42/43/44, 977 steps x batch 64 x ctx 64 = 4,001,792 tokens/seed. Arm flags set explicitly since all-on defaults are PHI/1.0: baseline `--shell-scale 1.0 --shell-spread-lambda 0.0` (floor-ladder control), init_only `--shell-scale PHI --shell-spread-lambda 0.0`, obj_only `--shell-scale 1.0 --shell-spread-lambda 1.0`, full `--shell-scale PHI --shell-spread-lambda 1.0`. Held-out sets data/wubu_val.txt and fixed data/val_fineweb_edu.txt; report per-domain BPC, effective rank, max_bn2 and the scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, no Pareto regression. Caveat: the CUDA trainer fails closed on the all-on default config (loxorel/mp2s/einstein/lorentz/curv_moe+curv_router/huginn), so run both arms with the same CUDA-supported config and let only the shell flags differ.
@@ -199,32 +202,3 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - - Fold swarm-l281-audit-AH-1798743381 into main (editing src/wubu_model.c)
 - - Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k} (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_model.c)
 - - Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
-
-## Recent results
-- swarm_l354_audit_P_1798792838: GOAL G5 | OUTCOME win | METRIC gate_P_omni_logits_parity_max_abs 0.494 -> 1.07e-04 (worker-reported)
-- swarm_l362_math_geodesic_checkpoint_midpoint: GOAL G2 | OUTCOME neutral | METRIC geodesic_midpoint_merge_gate 0 -> 72/72 checks pass; dedup/Einstein blend wired default-ON, RTX 5050 A/B unmeasured (queued under docs/NOW.md needs-gpu) (worker-reported)
-- swarm_l369_math_ball_tree_memory_index: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_wired 0 -> 1 (55/55 gate checks; held-out factual recall A/B queued in docs/NOW.md needs-gpu) (worker-reported)
-- swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
-- swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)
-- swarm_l371_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC shell_spread_lambda_default 0.0 -> 1.0 (GPU A/B queued in docs/NOW.md) (worker-reported)
-- swarm_l364_math_dasgupta_shell_merge: GOAL G2 | OUTCOME infra | METRIC shell-merge-order-ab not_run -> queued_needs_gpu (Gate FM pass: n_internal=3, cost 4.60<8.20, root_bn2=0.0014) (worker-reported)
-- swarm_l365_math_slerp_checkpoint_interp: GOAL G2 | OUTCOME neutral | METRIC quat_shell_interp_invariants 0 -> 1 (deterministic d==4 merge routed SLERP; trained d>=64 A/B queued in docs/NOW.md needs-gpu) (worker-reported)
-- swarm_l368_audit_X_1798800280: GOAL G5 | OUTCOME win | METRIC gate_x_absorb_bpc_gain -0.094635 -> 0.000000 (worker-reported)
-- swarm_l374_math_nest_descriptor_spread: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_desc_bpc unmeasured -> queued_needs-gpu (worker-reported)
-- swarm_l355_audit_FB_1798685218: GOAL G5 | OUTCOME win | METRIC gate_FB passed false -> true (universal_merge 0 -> 99 passed, peer_sync 41/0, failed 0) (worker-reported)
-- swarm_l356_audit_AS_1798678141: GOAL G5 | OUTCOME win | METRIC gate_as_unwired_modules 1 -> 0 (worker-reported)
-- swarm_l360_pareto_harden_fix: GOAL G3 | OUTCOME win | METRIC verified_harness_defects 5 -> 0 (worker-reported)
-- swarm_l359_niah_fix: GOAL G1 | OUTCOME win | METRIC niah_reviewer_defects 6 -> 0 (niah_accuracy 2/4 p=0.2617 unchanged) (worker-reported)
-- swarm_l361_arm4_matched_fix: GOAL G4 | OUTCOME win | METRIC arm4_matched_budget_defects_open 5 -> 0 (worker-reported)
-- swarm_l351_math_riemannian_readout_adam_fix: GOAL G1 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
-- swarm_l291_audit_X_1798738592: GOAL G5 | OUTCOME negative | METRIC gate_x_byte_exact_reload false -> true (worker-reported)
-- swarm_l353_audit_V_1798799901: GOAL G5 | OUTCOME win | METRIC Gate V D10 probe granularity 16.67pp/item -> 2.5pp/item (gate violations 1 -> 0) (worker-reported)
-- swarm_l357_nest_bench_stage4_fix: GOAL G2 | OUTCOME win | METRIC nest_gate_false_accept_paths 2 -> 0 (worker-reported)
-- swarm_l358_audit_AI_budget: GOAL G5 | OUTCOME win | METRIC gate_AI_elapsed_s 2831.267 -> 128.794 (worker-reported)
-- swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 9.54e-07 (worker-reported)
-- swarm_l348_audit_G_1798792470_ffwiden: GOAL G5 | OUTCOME win | METRIC all-on FFN-widen parity 2.91e+00 (morphism 2 rejected) -> 0.00e+00 (eval-family red -> green, test_physics_scale 12 -> 10 fails) (worker-reported)
-- 2027-01-01: gap round 3 (swarm-l383). The G7 usable scorecard was actually run on the live path (3 pass / 3 fail / 34 unmeasured), which turned 18 unmeasured ledger gaps into measured rows and exposed three compile-time capacity ceilings as the only G7 fails that were reachable without a GPU: `WUBU_MODEL_MAX_LAYERS` 16, `WUBU_MODEL_MAX_VOCAB` 320, `WUBU_CKPT_MAX_BYTES` 2 GiB. All three now meet the usable targets (36 / 32768 / 16 GiB); the scorecard is 6 pass / 0 fail / 34 unmeasured and a 20-layer, vocab-4096 CPU train (301,011 params, 1.2 MB ckpt) confirms the raised ceilings are usable rather than just defines. Ledger refreshed: 70 gaps, 12 fail, 49 unmeasured, 8 pass, 1 measured. Round-3 cards (research/math_cards_gaps_3.json) cover the 5 open knowledge gaps plus five capacity/modality gaps; 0/10 round-2 cards have a matched-token A/B, so none are claimed.
-- swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
-- swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
-- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
-- 2027-01-01: gap round 3 (swarm-l383). The G7 usable scorecard was actually run on the live path (3 pass / 3 fail / 34 unmeasured), which turned 6 unmeasured ledger gaps into measured rows (unmeasured 55 -> 49, pass 2 -> 8) and exposed three compile-time capacity ceilings as the only G7 fails that were reachable without a GPU: `WUBU_MODEL_MAX_LAYERS` 16, `WUBU_MODEL_MAX_VOCAB` 320, `WUBU_CKPT_MAX_BYTES` 2 GiB. All three now meet the usable targets (36 / 32768 / 16 GiB); the scorecard is 6 pass / 0 fail / 34 unmeasured. The ceilings are compile-time config limits only: the byte-level default path is unchanged, and a 4B fp32 checkpoint load is UNMEASURED. Ledger refreshed: 70 gaps, 12 fail, 49 unmeasured, 8 pass, 1 measured. Round-3 cards (research/math_cards_gaps_3.json) cover the 5 open knowledge gaps plus five capacity/modality gaps; 0/10 round-2 cards have a matched-token A/B, so none are claimed.
