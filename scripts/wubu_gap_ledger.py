@@ -67,9 +67,24 @@ AREA_ORDER = {
 MATH_STATUS_RE = re.compile(r"\b(PRESENT-UNWIRED|MISSING|PARTIAL|WIRED)\b")
 NIAH_RE = re.compile(r"(\d+)/(\d+)\s*=\s*([0-9.]+)%")
 P_RE = re.compile(r"p\s*=\s*([0-9.]+)")
-TOK_S_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*tok/s")
+TOK_S_RE = re.compile(
+    r"(?:(?<![0-9A-Za-z.])([0-9]+(?:\.[0-9]+)?)\s*tok/s|tok/s\s*([0-9]+(?:\.[0-9]+)?))")
 VAL_BPC_RE = re.compile(r"val BPC\s+([0-9.]+)")
 FINEWEB_BPC_RE = re.compile(r"fineweb\s+([0-9.]+)")
+
+
+def _last_tok_s(text):
+    """Latest recorded tok/s, matched on either side of the unit only.
+
+    Bare ``[0-9.]+ tok/s`` also matched the BPC number in lines like
+    ``valBPC5.4189 tok/s2344``; require a boundary or the unit prefix.
+    """
+    values = []
+    for left, right in TOK_S_RE.findall(text):
+        value = left or right
+        if value:
+            values.append(float(value))
+    return values[-1] if values else None
 
 
 def _load_json(path):
@@ -542,8 +557,7 @@ def collect_gpu(root):
         note=note,
     ))
     now = _read_text(root / "docs" / "NOW.md")
-    matches = TOK_S_RE.findall(now)
-    tok_s = float(matches[-1]) if matches else None
+    tok_s = _last_tok_s(now)
     gaps.append(make_gap(
         "gpu.recorded_tok_s",
         "gpu_parity",
@@ -651,8 +665,15 @@ def covered_gap_ids(root):
         for card in cards:
             if not isinstance(card, dict):
                 continue
-            gid = card.get("gap") or card.get("gap_id")
-            if gid:
+            ids = []
+            for key in ("gap", "gap_id"):
+                if card.get(key):
+                    ids.append(card[key])
+            for key in ("also_fixes", "gaps"):
+                extra = card.get(key)
+                if isinstance(extra, list):
+                    ids.extend(str(item) for item in extra if item)
+            for gid in ids:
                 covered[gid] = card.get("id", path.name)
     return covered
 
@@ -682,9 +703,15 @@ def sort_key(gap):
 
 
 def top_uncovered_gaps(gaps, covered, limit=5):
+    """Ranked uncovered gaps that already have a measurement.
+
+    Unmeasured gaps all carry distance 1.0, so ranking them would push
+    blindness to the top.  They are collected separately by
+    ``measure_first_gaps`` and must be measured before they can be researched.
+    """
     out = []
     for gap in sorted(gaps, key=sort_key):
-        if gap["status"] == "pass":
+        if gap["status"] not in ("fail", "measured"):
             continue
         if gap["id"] in covered:
             continue
@@ -692,6 +719,22 @@ def top_uncovered_gaps(gaps, covered, limit=5):
             continue
         out.append(gap)
         if len(out) >= limit:
+            break
+    return out
+
+
+def measure_first_gaps(gaps, covered=None, limit=None):
+    """Unmeasured gaps, highest priority first.
+
+    Coverage by a research card never removes an unmeasured target from this
+    queue: an unmeasured gap must be measured before it can be researched.
+    """
+    out = []
+    for gap in sorted(gaps, key=sort_key):
+        if gap["status"] != "unmeasured":
+            continue
+        out.append(gap)
+        if limit is not None and len(out) >= limit:
             break
     return out
 
@@ -730,7 +773,8 @@ def _fmt(value):
     return str(value)
 
 
-def render_markdown(payload, gaps, top_gaps, rounds, covered, card_sets=None):
+def render_markdown(payload, gaps, top_gaps, rounds, covered, card_sets=None,
+                    measure_first=None):
     lines = []
     lines.append("# WuBu Gap Ledger")
     lines.append("")
@@ -797,7 +841,7 @@ def render_markdown(payload, gaps, top_gaps, rounds, covered, card_sets=None):
             gap["distance"], gap["weight"], gap["priority"], gap["trend"]))
     lines.append("")
 
-    lines.append("## Research queue (top 5 uncovered gaps)")
+    lines.append("## Research queue (top 5 uncovered measured gaps)")
     lines.append("")
     if top_gaps:
         for gap in top_gaps:
@@ -805,6 +849,24 @@ def render_markdown(payload, gaps, top_gaps, rounds, covered, card_sets=None):
             lines.append("- `%s` (%s, priority %.3f): %s%s" % (
                 gap["id"], gap["goal"], gap["priority"], gap["metric"],
                 "" if card else " -> open for a research card"))
+    else:
+        lines.append("- none")
+    lines.append("")
+
+    lines.append("## MEASURE_FIRST queue (unmeasured gaps)")
+    lines.append("")
+    lines.append(
+        "Unmeasured targets carry distance 1.0 and are ranked by priority only "
+        "after a real measurement exists; they never enter the research queue "
+        "and are never counted as passing.")
+    lines.append("")
+    if measure_first:
+        lines.append("| gap | goal | metric | target | priority |")
+        lines.append("|---|---|---|---|---|")
+        for gap in measure_first:
+            lines.append("| `%s` | %s | %s | %s%s | %.3f |" % (
+                gap["id"], gap["goal"], gap["metric"].replace("|", "/"),
+                gap.get("comparator", ""), _fmt(gap["target"]), gap["priority"]))
     else:
         lines.append("- none")
     lines.append("")
@@ -856,6 +918,7 @@ def build(root, scorecard_path, domain_bpc_path, prev_state):
     apply_trends(gaps, prev_state)
     covered = covered_gap_ids(root)
     top_gaps = top_uncovered_gaps(gaps, covered, limit=5)
+    measure_first = measure_first_gaps(gaps, covered)
     counts = {
         "total": len(gaps),
         "fail": sum(1 for g in gaps if g["status"] == "fail"),
@@ -870,12 +933,14 @@ def build(root, scorecard_path, domain_bpc_path, prev_state):
         "goal_weights": GOAL_WEIGHTS,
         "counts": counts,
         "top_gaps": [g["id"] for g in top_gaps],
+        "measure_first": [g["id"] for g in measure_first],
         "gaps": sorted(gaps, key=sort_key),
     }
     rounds = load_rounds(root)
     card_sets = load_gap_cards(root)
     markdown = render_markdown(payload, gaps, top_gaps, rounds, covered,
-                               card_sets if card_sets else None)
+                               card_sets if card_sets else None,
+                               measure_first=measure_first)
     return payload, markdown
 
 
@@ -970,6 +1035,10 @@ def self_test():
         assert by_id["scorecard.output.max_generation_tokens"]["status"] == "pass"
         assert by_id["data_atlas.val_shards_present"]["current"] == 1
         assert by_id["data.uncovered_targets"]["current"] == 1
+        assert "scorecard.context.native_window_tokens" in payload["top_gaps"]
+        assert "weakness.niah_live_recall" in payload["measure_first"]
+        assert "weakness.niah_live_recall" not in payload["top_gaps"]
+        assert "MEASURE_FIRST queue" in markdown
         assert "Round history" in markdown
         assert "scorecard.context.native_window_tokens" in markdown
     return True

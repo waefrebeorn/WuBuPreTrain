@@ -382,6 +382,11 @@ typedef struct {
     int            nest_transition;
     bool           has_nest_descriptor;
     int            nest_descriptor;
+    bool           has_nest_boundary;
+    int            nest_boundary;
+    bool           has_nest_boundary_k;
+    int            nest_boundary_k;
+
     bool           has_huginn;
     bool           huginn;
     bool           has_huginn_gamma_m;
@@ -402,6 +407,10 @@ typedef struct {
     double         attn_entropy_floor;
     bool           has_attn_entropy_weight;
     double         attn_entropy_weight;
+    bool           has_attn_specnorm;
+    double         attn_specnorm;
+    bool           has_attn_specnorm_iters;
+    int            attn_specnorm_iters;
     const char    *ssm_layers_spec;
     bool           has_ball_flow_weight;
     double         ball_flow_weight;
@@ -507,6 +516,9 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_ball_infonce_stride) cfg->ball_infonce_stride = (uint32_t)o->ball_infonce_stride;
     if (o->has_nest_transition)  cfg->nest_transition = (uint32_t)o->nest_transition;
     if (o->has_nest_descriptor)  cfg->nest_descriptor = (uint32_t)o->nest_descriptor;
+    if (o->has_nest_boundary)    cfg->nest_boundary = o->nest_boundary ? 1u : 0u;
+    if (o->has_nest_boundary_k)  cfg->nest_boundary_k = (uint32_t)(o->nest_boundary_k < 0 ? 0 : o->nest_boundary_k);
+
     if (o->has_huginn)           cfg->huginn         = o->huginn ? 1u : 0u;
     if (o->has_huginn_gamma_m)   cfg->huginn_gamma_m = (float)o->huginn_gamma_m;
     if (o->has_huginn_gamma_a)   cfg->huginn_gamma_a = (float)o->huginn_gamma_a;
@@ -517,6 +529,9 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_huginn_bridge_angle) cfg->huginn_bridge_angle = (float)o->huginn_bridge_angle;
     if (o->has_attn_entropy_floor)  cfg->attn_entropy_floor  = (float)o->attn_entropy_floor;
     if (o->has_attn_entropy_weight) cfg->attn_entropy_weight = (float)o->attn_entropy_weight;
+    if (o->has_attn_specnorm)       cfg->attn_specnorm       = (float)o->attn_specnorm;
+    if (o->has_attn_specnorm_iters && o->attn_specnorm_iters > 0)
+        cfg->attn_specnorm_iters = (uint32_t)o->attn_specnorm_iters;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
     if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
     if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
@@ -3218,7 +3233,8 @@ static void print_usage(const char *prog)
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
-           "             [--attn-entropy-floor F] [--attn-entropy-weight W]  (attention entropy collapse guard)\n"
+           "             [--attn-entropy-floor F] [--attn-entropy-weight W|--attn-entropy-lambda L]  (attention entropy collapse guard)\n"
+           "             [--attn-specnorm SIGMA] [--attn-specnorm-iters K]  (sigmaReparam spectral cap on W_q/W_k)\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
            "             [--ball-attn-agg tangent|gyromid]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
@@ -3363,6 +3379,7 @@ static void print_usage(const char *prog)
            "             --nest-anchors <train.txt> [--nest-match-cka F] [--nest-max-anchors N]\n"
            "             [--nest-wake SCALE] [--nest-allow-partial-attn] [--nest-dry-run]\n"
            "             [--shell-merge-order greedy|dasgupta]\n"
+           "             [--quat-shell-interp|--no-quat-shell-interp]\n"
            "             [--save <out.wubu>] | --nest-merge-selftest\n", prog);
 }
 
@@ -5160,7 +5177,8 @@ static int run_nest_merge_mode(const char *into_path,
                                bool save_opt, double match_cka,
                                uint64_t max_anchors, bool dry_run, uint64_t seed,
                                double wake_scale, bool allow_partial_attn,
-                               WuBuShellMergeOrder merge_order)
+                               WuBuShellMergeOrder merge_order,
+                               bool quat_shell_interp)
 {
     if (!into_path || !from_paths || n_from == 0u || n_from > WUBU_NEST_MAX_DONORS ||
         !anchors_path) {
@@ -5212,6 +5230,7 @@ static int run_nest_merge_mode(const char *into_path,
     if (wake_scale > 0.0) ncfg.wake_scale = wake_scale;
     ncfg.allow_partial_attn = allow_partial_attn;
     ncfg.merge_order = merge_order;
+    ncfg.quat_shell_interp = quat_shell_interp;
 
     printf("[WuBu NEST] into=%s (%uL, d=%u, params=%zu) donors=%zu anchors=%s bytes=%zu\n",
            into_path, recv.cfg.n_layers, recv.cfg.d_model, recv.n_params,
@@ -5256,6 +5275,8 @@ static int run_nest_merge_mode(const char *into_path,
            wubu_shell_merge_order_name((WuBuShellMergeOrder)rep.merge_order_kind),
            (unsigned long long)rep.merge_order_hash, rep.merge_internal_nodes,
            rep.dasgupta_cost);
+    printf("[WuBu NEST] quat interp: slerp=%u sclerp=%u fallback=%u\n",
+           rep.quat_slerp_blocks, rep.quat_sclerp_blocks, rep.quat_fallback_blocks);
 
     int rc = 0;
     if (!dry_run) {
@@ -5629,6 +5650,13 @@ static int run_omni_unify_mode(uint64_t seed)
            "video=%u action=%u json_ok=%d rc=%d\n",
            h.n_steps, ntok, h.n_text_items, h.n_image_items, h.n_audio_items,
            h.n_video_items, h.n_action_items, jrc == 0 ? 1 : 0, rc);
+    {
+        uint32_t stf = 0u, stc = 0u;
+        double stmse = 0.0;
+        (void)wubu_omni_live_st_nest_stats(&h, &stf, &stc, &stmse);
+        printf("[WuBu OMNI-UNIFY ST-NEST] on=%d frames=%u calls=%u next_frame_mse=%.5f\n",
+               h.st_nest_on, stf, stc, stmse);
+    }
     wubu_omni_live_free(&h);
     return (rc == 0 && jrc == 0 && ntok > 0u) ? 0 : 1;
 }
@@ -6303,6 +6331,7 @@ int main(int argc, char **argv)
     double   nest_wake_scale = 0.0;
     WuBuShellMergeOrder nest_shell_merge_order = WUBU_SHELL_MERGE_GREEDY;
     bool     nest_allow_partial_attn = false;
+    bool     nest_quat_interp = true;
     bool     nest_dry_run = false;
     bool     nest_self_test = false;
     int    mtp_warmup_steps = 0;
@@ -7080,6 +7109,8 @@ int main(int argc, char **argv)
             }
         }
         else if (strcmp(argv[i], "--nest-allow-partial-attn") == 0) nest_allow_partial_attn = true;
+        else if (strcmp(argv[i], "--quat-shell-interp") == 0) nest_quat_interp = true;
+        else if (strcmp(argv[i], "--no-quat-shell-interp") == 0) nest_quat_interp = false;
         else if (strcmp(argv[i], "--nest-dry-run") == 0) nest_dry_run = true;
         else if (strcmp(argv[i], "--nest-merge-selftest") == 0) nest_self_test = true;
         else if (strcmp(argv[i], "--graft-teacher-balls") == 0 && i + 1 < argc) graft_teacher_balls_path = argv[++i];
@@ -7341,10 +7372,20 @@ int main(int argc, char **argv)
             pretrain_ov.attn_entropy_floor = atof(argv[++i]);
             pretrain_ov.has_attn_entropy_floor = true;
         }
-        else if (strcmp(argv[i], "--attn-entropy-weight") == 0 && i + 1 < argc) {
+        else if ((strcmp(argv[i], "--attn-entropy-weight") == 0 ||
+                  strcmp(argv[i], "--attn-entropy-lambda") == 0) && i + 1 < argc) {
             pretrain_ov.attn_entropy_weight = atof(argv[++i]);
             if (pretrain_ov.attn_entropy_weight < 0.0) pretrain_ov.attn_entropy_weight = 0.0;
             pretrain_ov.has_attn_entropy_weight = true;
+        }
+        else if (strcmp(argv[i], "--attn-specnorm") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_specnorm = atof(argv[++i]);
+            if (pretrain_ov.attn_specnorm < 0.0) pretrain_ov.attn_specnorm = 0.0;
+            pretrain_ov.has_attn_specnorm = true;
+        }
+        else if (strcmp(argv[i], "--attn-specnorm-iters") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_specnorm_iters = atoi(argv[++i]);
+            pretrain_ov.has_attn_specnorm_iters = true;
         }
         else if (strcmp(argv[i], "--z-loss") == 0 && i + 1 < argc) {
             pretrain_ov.z_loss = atof(argv[++i]);
@@ -7520,7 +7561,20 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--no-nest-descriptor") == 0) {
             pretrain_ov.nest_descriptor = 0;
-            pretrain_ov.has_nest_descriptor = true;
+            pretrain_ov.has_nest_descriptor = true;        }
+        else if (strcmp(argv[i], "--nest-boundary") == 0) {
+            pretrain_ov.nest_boundary = 1;
+            pretrain_ov.has_nest_boundary = true;
+        }
+        else if (strcmp(argv[i], "--no-nest-boundary") == 0) {
+            pretrain_ov.nest_boundary = 0;
+            pretrain_ov.has_nest_boundary = true;
+        }
+        else if (strcmp(argv[i], "--nest-boundary-k") == 0 && i + 1 < argc) {
+            pretrain_ov.nest_boundary_k = atoi(argv[++i]);
+            if (pretrain_ov.nest_boundary_k < 0) pretrain_ov.nest_boundary_k = 0;
+            pretrain_ov.has_nest_boundary_k = true;
+
         }
         else if (strcmp(argv[i], "--llb-dt") == 0 && i + 1 < argc) {
             pretrain_ov.llb_dt = atof(argv[++i]);
@@ -10507,7 +10561,8 @@ int main(int argc, char **argv)
                                    nest_anchors_path, save_path, save_opt,
                                    nest_match_cka, nest_max_anchors,
                                    nest_dry_run, seed, nest_wake_scale,
-                                   nest_allow_partial_attn, nest_shell_merge_order);
+                                   nest_allow_partial_attn, nest_shell_merge_order,
+                                   nest_quat_interp);
     }
 
     if (aether_sync_cli)     return run_aether_sync_mode(seed);

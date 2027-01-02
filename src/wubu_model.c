@@ -20,6 +20,8 @@
 #include "wubu_nest_rot.h"
 #include "wubu_tangent_flow.h"
 #include "wubu_nest_desc.h"
+#include "wubu_nest_boundary.h"
+
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
@@ -341,6 +343,7 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->attn_c_max) && isfinite(cfg->attn_temp) &&
            isfinite(cfg->attn_tangent_beta) && isfinite(cfg->attn_nest_decay) &&
            isfinite(cfg->attn_entropy_floor) && isfinite(cfg->attn_entropy_weight) &&
+           isfinite(cfg->attn_specnorm) &&
            isfinite(cfg->ball_hop_tau) && isfinite(cfg->ball_hop_geo) &&
            isfinite(cfg->z_loss) && isfinite(cfg->rope_base) && isfinite(cfg->ctx_scale) &&
            isfinite(cfg->logit_softcap) && isfinite(cfg->gyro_norm_clip) &&
@@ -2769,6 +2772,16 @@ static double wubu_layer_slot_curvature(const WuBuModel *m, size_t logical_layer
         (uint32_t)logical_layer);
 }
 
+/* Boundary-block size: K when active, or the fixed matched-control block
+ * when nest_boundary_k == 0 (K=0 identity control with identical params). */
+static inline int wubu_nest_boundary_k_total(const WuBuConfig *cfg)
+{
+    if (!cfg || cfg->nest_boundary == 0u) return 0;
+    const int k = (int)cfg->nest_boundary_k;
+    if (k > 0) return k;
+    return WUBU_NEST_BOUNDARY_CTRL_K;
+}
+
 /* Float-row wrappers for the inter-layer curvature transport (config flag
  * layer_transport).  Small rows stay on the stack; wider rows heap-allocate. */
 static int wubu_transport_row_f32_fwd(double c_from, double c_to,
@@ -3191,6 +3204,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.shell_schedule_decay = 0.0f;
     c.nest_transition = 1u;
     c.nest_descriptor = 1u;
+    c.nest_boundary = 1u;
+    c.nest_boundary_k = 3u;
+
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -3202,6 +3218,10 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
      * -1 resolves to a 0.1*log(attn_window) floor in wubu_attn_entropy_floor_eff. */
     c.attn_entropy_floor = -1.0f;
     c.attn_entropy_weight = 0.01f;
+    /* ALL DESIGNS ON: sigmaReparam spectral cap on live W_q/W_k (power
+     * iteration). 0 restores the matched control arm. */
+    c.attn_specnorm = 2.0f;
+    c.attn_specnorm_iters = 8u;
     c.ball_hops = 2u;
     c.ball_hop_window = 1u;
     c.ball_hop_tau = 0.5f;
@@ -3504,7 +3524,14 @@ static void compute_layout(WuBuModel *m)
         m->lo_nest_desc = lo;
         lo += wubu_nest_desc_param_count((int)D);
     } else {
-        m->lo_nest_desc = SIZE_MAX;
+        m->lo_nest_desc = SIZE_MAX;    }
+    if (m->cfg.nest_boundary != 0u) {
+        const int kb = wubu_nest_boundary_k_total(&m->cfg);
+        m->lo_nest_boundary = lo;
+        lo += wubu_nest_boundary_param_count((int)D, kb);
+    } else {
+        m->lo_nest_boundary = SIZE_MAX;
+
     }
     m->layer_stride = lo;
 
@@ -3903,6 +3930,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->lo_delta_be != SIZE_MAX) {
             for (size_t h = 0; h < (size_t)cfg->n_heads; h++) lp[m->lo_delta_be + h] = -1.5f;
         }
+        if (m->lo_nest_boundary != SIZE_MAX)
+            wubu_nest_boundary_init((int)D, wubu_nest_boundary_k_total(&m->cfg),
+                                    lp + m->lo_nest_boundary);
+
         double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
                       ? wubu_shell_curvature_init(&m->cfg, l)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
@@ -3913,6 +3944,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                 (int)tangent_flow_rank_eff(cfg, D), lp + m->lo_tangent_flow);
         if (m->lo_nest_desc != SIZE_MAX)
             wubu_nest_desc_init((int)D, lp + m->lo_nest_desc);
+        if (m->lo_nest_boundary != SIZE_MAX)
+            wubu_nest_boundary_init((int)D, wubu_nest_boundary_k_total(&m->cfg),
+                                    lp + m->lo_nest_boundary);
+
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
@@ -4391,10 +4426,19 @@ static int wubu_geo_lift_points(double sqrtc, const float *src, size_t n, size_t
 }
 
 static int wubu_geo_logits_fwd_impl(const float *xf, const float *emb,
-                         size_t T, size_t V, size_t D,
-                         double c, double tau, double max_d2, int in_ball,
-                         float *logits)
+                                    size_t T, size_t V, size_t D,
+                                    double c, double tau, double max_d2,
+                                    int in_ball, float *logits,
+                                    uint32_t fastpath)
 {
+    if (fastpath != 0u) {
+        WuBuFastPathCfg fp;
+        wubu_model_fastpath_cfg(&fp, D);
+        fp.isa = WUBU_FASTPATH_AUTO;
+        if (wubu_fastpath_geo_logits_f32(&fp, xf, emb, T, V, D, c, tau, max_d2,
+                                         logits) == 0)
+            return 0;
+    }
     const double sqrtc = sqrt(c);
     const double inv_sqrtc = 1.0 / sqrtc;
     double *xt = (double *)malloc(T * D * sizeof(double));
@@ -4451,10 +4495,11 @@ static int wubu_geo_logits_fwd_impl(const float *xf, const float *emb,
 }
 
 int wubu_geo_logits_fwd(const float *xf, const float *emb,
-                         size_t T, size_t V, size_t D,
-                         double c, double tau, double max_d2, float *logits)
+                        size_t T, size_t V, size_t D,
+                        double c, double tau, double max_d2, float *logits)
 {
-    return wubu_geo_logits_fwd_impl(xf, emb, T, V, D, c, tau, max_d2, 0, logits);
+    return wubu_geo_logits_fwd_impl(xf, emb, T, V, D, c, tau, max_d2, 0, logits,
+                                    0u);
 }
 
 static int wubu_geo_logits_bwd_impl(const float *xf, const float *emb,
@@ -6914,6 +6959,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const int tf_identity = (m->cfg.tangent_flow == 2u) ? 1 : 0;
     const bool desc_on = (m->cfg.nest_descriptor != 0u && m->lo_nest_desc != SIZE_MAX && !euc);
     const bool desc_ctl = (m->cfg.nest_descriptor == 2u);
+    const bool nest_boundary_on = (m->cfg.nest_boundary != 0u &&
+                                   m->lo_nest_boundary != SIZE_MAX);
+
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -7214,6 +7262,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (nest_on) act_floats += S_total * TDb;       /* pre-rotation residual states (per slot) */
     if (tf_on) act_floats += S_total * TDb;         /* pre-flow level outputs (per slot) */
     if (desc_on) act_floats += 2u * S_total * D + S_total;  /* descriptor rot/in states + per-slot sigma */
+    if (nest_boundary_on) act_floats += S_total * TDb; /* post-transition states for boundary VJP */
+
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -7283,7 +7333,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         desc_ld_rot = buf + pos; pos += S_total * D;
         desc_ld_in  = buf + pos; pos += S_total * D;
         desc_sigma  = buf + pos; pos += S_total;
-    }
+    }    float *bn_pre = NULL;
+    if (nest_boundary_on) { bn_pre = buf + pos; pos += S_total * TDb; }
+
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -8009,6 +8061,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 if (wubu_ball_attn_entropy_stats(ac, &es) == 0) {
                     attn_entropy_penalty += (double)m->cfg.attn_entropy_weight * es.hinge_mean;
                     attn_collapse_rows += (uint64_t)es.collapse_rows;
+                    if (grad_accum)
+                        wubu_attn_entropy_telemetry_add(es.entropy, es.per_head_entropy,
+                                                        es.n_heads, es.rows);
                 }
             }
             for (size_t i = 0; i < TDb; i++) x1_l[i] += g_bp_res_alpha * dt1_bk[i];
@@ -8249,6 +8304,22 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 (void)wubu_nest_rot_forward((int)D, nrot,
                                             nest_pre + (s + 1u) * TDb + t * D,
                                             x_next + t * D, nident);
+            }
+        }
+        if (nest_boundary_on && s + 1u < S_total) {
+            const double c_to = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s + 1u], slot_cycle[s + 1u], slot_is_core[s + 1u]);
+            const float *braw = lp + m->lo_nest_boundary;
+            const float *nraw = nest_on ? (lp + m->lo_nest_rot) : NULL;
+            const int nident = (m->cfg.nest_transition == 2u) ? 1 : 0;
+            const int kuse = (int)m->cfg.nest_boundary_k;
+            const int ktot = wubu_nest_boundary_k_total(&m->cfg);
+            float *pre = bn_pre + (s + 1u) * TDb;
+            memcpy(pre, x_next, TDb * sizeof(float));
+            for (size_t t = 0u; t < TB; t++) {
+                (void)wubu_nest_boundary_forward(
+                    (int)D, kuse, ktot, c, c_to, (int)transport_on,
+                    braw, nraw, nident, pre + t * D, x_next + t * D);
             }
         }
         if (desc_on && s + 1u < S_total) {
@@ -8521,8 +8592,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
         (void)wubu_geo_logits_fwd_impl(xf, emb_geo, T, V, D, g_curv, g_tau,
-                                  wubu_geo_max_sqdist(&m->cfg),
-                                  m->cfg.ball_vae_weight > 0.0f, logits);
+                                       wubu_geo_max_sqdist(&m->cfg),
+                                       m->cfg.ball_vae_weight > 0.0f, logits,
+                                       m->cfg.fastpath);
         free(emb_geo_map);
     } else if (lm_factor) {
         const size_t Rlm = (size_t)m->cfg.lm_rank;
@@ -10585,7 +10657,44 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (dctx != dctx_stack) free(dctx);
             if (dldr != dldr_stack) free(dldr);
-            if (gb != gb_stack) free(gb);
+            if (gb != gb_stack) free(gb);        }
+        /* Mirror of the learnable boundary residual (Eq. 2): runs last in
+         * forward order so it is inverted first here, before the nest
+         * rotation and transport. */
+        if (nest_boundary_on && s > 0u) {
+            const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+            const size_t bbase = m->off_layers + p_prev * m->layer_stride;
+            const float *braw = m->params + bbase + m->lo_nest_boundary;
+            double *bg = grad_accum + bbase + m->lo_nest_boundary;
+            const float *nraw = nest_on ? (m->params + bbase + m->lo_nest_rot) : NULL;
+            double *ng = nest_on ? (grad_accum + bbase + m->lo_nest_rot) : NULL;
+            const int nident = (m->cfg.nest_transition == 2u) ? 1 : 0;
+            const int kuse = (int)m->cfg.nest_boundary_k;
+            const int ktot = wubu_nest_boundary_k_total(&m->cfg);
+            const double c_prev = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s - 1u], slot_cycle[s - 1u], slot_is_core[s - 1u]);
+            const size_t nb = wubu_nest_boundary_param_count((int)D, ktot);
+            const size_t nr = (nraw != NULL) ? wubu_nest_rot_param_count((int)D) : 0u;
+            float bstack[2048], rstack[2048];
+            float *gbuf = (nb <= 2048u) ? bstack : (float *)calloc(nb, sizeof(float));
+            float *rbuf = (nr <= 2048u) ? rstack : (nr ? (float *)calloc(nr, sizeof(float)) : NULL);
+            if (gbuf && (nr == 0u || rbuf)) {
+                memset(gbuf, 0, nb * sizeof(float));
+                if (nr) memset(rbuf, 0, nr * sizeof(float));
+                const float *pre = bn_pre + s * TDb;
+                for (size_t t = 0u; t < TB; t++) {
+                    (void)wubu_nest_boundary_backward(
+                        (int)D, kuse, ktot, c_prev, c, (int)transport_on,
+                        braw, nraw, nident, pre + t * D, dx + t * D,
+                        dx + t * D, gbuf, rbuf);
+                }
+                for (size_t i = 0u; i < nb; i++) bg[i] += (double)gbuf[i];
+                if (nr && ng)
+                    for (size_t i = 0u; i < nr; i++) ng[i] += (double)rbuf[i];
+            }
+            if (gbuf && gbuf != bstack) free(gbuf);
+            if (rbuf && rbuf != rstack) free(rbuf);
+
         }
         /* Mirror of the forward isometric SO(d) transition: invert the learned
          * rotation and accumulate its parameter gradient before transport. */
@@ -12817,6 +12926,26 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                                                    conformal_lr_exp, boundary_clip_norm);
     if (opt_rc) *opt_rc = upd_rc;
 
+    /* sigmaReparam spectral cap on live W_q/W_k (ALL DESIGNS ON whenever
+     * cfg.attn_specnorm > 0). Projected per step after the optimizer update so
+     * the attention forward/backward consume ordinary weights with exact
+     * gradients and no extra forward cost (Zhai et al., arXiv:2303.06296). */
+    if (m->cfg.attn_specnorm > 0.0f && m->cfg.attn_window > 0u &&
+        m->lo_w_q != SIZE_MAX && L_phys > 0u) {
+        const size_t Dsn = (size_t)m->cfg.d_model;
+        const double cap = (double)m->cfg.attn_specnorm;
+        const uint32_t iters = (m->cfg.attn_specnorm_iters > 0u)
+                             ? m->cfg.attn_specnorm_iters : 8u;
+        for (size_t l = 0; l < L_phys; l++) {
+            const size_t p = wubu_phys_layer(&m->cfg, l);
+            float *lpw = m->params + m->off_layers + p * m->layer_stride;
+            if (m->lo_w_q != SIZE_MAX)
+                (void)wubu_attn_specnorm_project(lpw + m->lo_w_q, Dsn, Dsn, iters, cap);
+            if (m->lo_w_k != SIZE_MAX)
+                (void)wubu_attn_specnorm_project(lpw + m->lo_w_k, Dsn, Dsn, iters, cap);
+        }
+    }
+
     /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519).
      * The hard clip is skipped only when the matching EuclidParam map is really
      * active (bounded rows by construction); with emb_unit_norm the map is off
@@ -13502,14 +13631,46 @@ int wubu_train(WuBuModel *m,
                         if (cv < cmin) cmin = cv;
                         if (cv > cmax) cmax = cv;
                     }
+                    double sn_q = 0.0, sn_k = 0.0;
+                    size_t n_sn = 0u;
+                    if (m->cfg.attn_window > 0u && m->lo_w_q != SIZE_MAX &&
+                        m->lo_w_k != SIZE_MAX) {
+                        const uint32_t sn_it = (m->cfg.attn_specnorm_iters > 0u)
+                                             ? m->cfg.attn_specnorm_iters : 8u;
+                        const size_t Dsn = (size_t)m->cfg.d_model;
+                        for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
+                            const size_t p = wubu_phys_layer(&m->cfg, l);
+                            const float *lpq = m->params + m->off_layers + p * m->layer_stride;
+                            sn_q += wubu_spectral_norm_power_iter(lpq + m->lo_w_q, Dsn, Dsn,
+                                                                  (int)sn_it);
+                            sn_k += wubu_spectral_norm_power_iter(lpq + m->lo_w_k, Dsn, Dsn,
+                                                                  (int)sn_it);
+                            n_sn++;
+                        }
+                    }
+                    if (n_sn > 0u) {
+                        sn_q /= (double)n_sn;
+                        sn_k /= (double)n_sn;
+                    }
                     FILE *hfp = fopen(tcfg->eval_history_path, "a");
                     if (hfp) {
-                        fprintf(hfp, "{\"step\":%llu,\"tokens_seen\":%llu,\"train_loss\":%.6f,\"val_bpc\":%.6f,\"loop_k\":%u,\"max_bn2\":%.6f,\"curv_min\":%.6f,\"curv_max\":%.6f,\"elapsed_sec\":%.3f}\n",
+                        fprintf(hfp, "{\"step\":%llu,\"tokens_seen\":%llu,\"train_loss\":%.6f,\"val_bpc\":%.6f,\"loop_k\":%u,\"max_bn2\":%.6f,\"curv_min\":%.6f,\"curv_max\":%.6f,\"elapsed_sec\":%.3f,\"attn_entropy_mean\":%.6f,\"attn_entropy_min_head\":%.6f,\"attn_entropy_rows\":%zu,\"attn_collapse_rows\":%llu,\"attn_specnorm_cap\":%.6f,\"attn_specnorm_q\":%.6f,\"attn_specnorm_k\":%.6f,\"attn_entropy_per_head\":[",
                                 (unsigned long long)m->step, (unsigned long long)m->tokens_seen,
                                 last_train_loss, ev.bpc, active_loops, ev.max_ball_norm2,
-                                cmin, cmax, el);
+                                cmin, cmax, el,
+                                wubu_attn_entropy_telemetry_mean(),
+                                wubu_attn_entropy_telemetry_min_head(),
+                                wubu_attn_entropy_telemetry_rows(),
+                                (unsigned long long)wubu_model_attn_collapse_rows(),
+                                (double)m->cfg.attn_specnorm, sn_q, sn_k);
+                        for (uint32_t h = 0; h < m->cfg.n_heads; h++) {
+                            fprintf(hfp, "%s%.6f", h ? "," : "",
+                                    wubu_attn_entropy_telemetry_head_mean(h));
+                        }
+                        fprintf(hfp, "]}\n");
                         fclose(hfp);
                     }
+                    wubu_attn_entropy_telemetry_reset();
                 }
                 if (wubu_update_best_val(m, ev.bpc, m->step)) {
                     best_val_bpc  = m->best_val_bpc;
@@ -15583,6 +15744,22 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 if (xb != xpre) free(xb);
             }
         }
+        if (m->cfg.nest_boundary != 0u && m->lo_nest_boundary != SIZE_MAX &&
+            s + 1u < S) {
+            int nk = 0, ncore = 0, nle = 0, npre = 0, ncoda = 0;
+            wubu_loop_slot_info(L32, Kloop, S, s + 1u, m->cfg.loop_all_layers,
+                                &nk, &ncore, &nle, &npre, &ncoda);
+            const double c_to = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s + 1u], (uint32_t)nk, ncore);
+            const float *nraw = (m->cfg.nest_transition != 0u && m->lo_nest_rot != SIZE_MAX)
+                                    ? (lp + m->lo_nest_rot) : NULL;
+            (void)wubu_nest_boundary_forward(
+                (int)D, (int)m->cfg.nest_boundary_k,
+                wubu_nest_boundary_k_total(&m->cfg), c, c_to,
+                (int)(m->cfg.layer_transport != 0u && !euc),
+                lp + m->lo_nest_boundary, nraw,
+                (m->cfg.nest_transition == 2u) ? 1 : 0, x, x);
+        }
         if (desc_step_on && s + 1u < S) {
             const float *dpar = lp + m->lo_nest_desc;
             const bool nest_step_on = (m->cfg.nest_transition != 0u &&
@@ -15773,8 +15950,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
             if (egm) eg = egm;
             (void)wubu_geo_logits_fwd_impl(xfb, eg, 1u, V, D, g_curv, g_tau,
-                                      wubu_geo_max_sqdist(&m->cfg),
-                                      m->cfg.ball_vae_weight > 0.0f, out_logits_256);
+                                           wubu_geo_max_sqdist(&m->cfg),
+                                           m->cfg.ball_vae_weight > 0.0f,
+                                           out_logits_256, m->cfg.fastpath);
             free(egm);
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -15912,8 +16090,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
           float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
           if (egm) eg = egm;
           (void)wubu_geo_logits_fwd_impl(xn, eg, 1u, V, D, g_curv, g_tau,
-                                    wubu_geo_max_sqdist(&m->cfg),
-                                    m->cfg.ball_vae_weight > 0.0f, out_logits_256);
+                                         wubu_geo_max_sqdist(&m->cfg),
+                                         m->cfg.ball_vae_weight > 0.0f,
+                                         out_logits_256, m->cfg.fastpath);
           free(egm); }
     } else if (lm_factor) {
         const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -15945,8 +16124,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
               float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
               if (egm) eg = egm;
               (void)wubu_geo_logits_fwd_impl(xn, eg, 1u, V, D, g_curv, g_tau,
-                                        wubu_geo_max_sqdist(&m->cfg),
-                                        m->cfg.ball_vae_weight > 0.0f, mid_logits);
+                                             wubu_geo_max_sqdist(&m->cfg),
+                                             m->cfg.ball_vae_weight > 0.0f,
+                                             mid_logits, m->cfg.fastpath);
               free(egm); }
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -17304,6 +17484,13 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.nest_desc", l);
             ADD_TENSOR(nm, base + m->lo_nest_desc, wubu_nest_desc_param_count((int)D));
         }
+        if (m->lo_nest_boundary != SIZE_MAX) {
+            snprintf(nm, sizeof(nm), "L%zu.nest_boundary", l);
+            ADD_TENSOR(nm, base + m->lo_nest_boundary,
+                       wubu_nest_boundary_param_count((int)D,
+                           wubu_nest_boundary_k_total(&m->cfg)));
+
+        }
         if (m->cfg.delta_mem != 0u) {
             const size_t R  = effective_delta_rank(&m->cfg);
             const size_t DR = H * R;
@@ -18000,11 +18187,17 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "attn_temp",         WUBU_KV_F32, &m->cfg.attn_temp,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_tangent_beta", WUBU_KV_F32, &m->cfg.attn_tangent_beta, 4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_nest_decay",   WUBU_KV_F32, &m->cfg.attn_nest_decay, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_floor",  WUBU_KV_F32, &m->cfg.attn_entropy_floor, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_weight", WUBU_KV_F32, &m->cfg.attn_entropy_weight, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_specnorm",       WUBU_KV_F32, &m->cfg.attn_specnorm, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_specnorm_iters", WUBU_KV_U32, &m->cfg.attn_specnorm_iters, 4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hops",         WUBU_KV_U32, &m->cfg.ball_hops,       4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_window",   WUBU_KV_U32, &m->cfg.ball_hop_window, 4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_tau",      WUBU_KV_F32, &m->cfg.ball_hop_tau,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_geo",      WUBU_KV_F32, &m->cfg.ball_hop_geo,    4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_agg",          WUBU_KV_U32, &m->cfg.attn_agg,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_floor", WUBU_KV_F32, &m->cfg.attn_entropy_floor, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_weight", WUBU_KV_F32, &m->cfg.attn_entropy_weight, 4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ssm_mask",          WUBU_KV_U32, &m->cfg.ssm_mask,        4u, &n_kv);
@@ -18171,6 +18364,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_infonce_temp",     WUBU_KV_F32, &m->cfg.ball_infonce_temp,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_stride",   WUBU_KV_U32, &m->cfg.ball_infonce_stride,  4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_descriptor",       WUBU_KV_U32, &m->cfg.nest_descriptor,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "nest_boundary",         WUBU_KV_U32, &m->cfg.nest_boundary,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "nest_boundary_k",       WUBU_KV_U32, &m->cfg.nest_boundary_k,      4u, &n_kv);
+
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -18489,7 +18685,8 @@ static bool wubu_checkpoint_scan_tensors(const uint8_t *payload, size_t payload_
                                          bool *has_geo_tau, bool *has_lm_head,
                                          bool *has_ssm, bool *has_moe,
                                          bool *has_lorentz, bool *has_nest_rot,
-                                         bool *has_curv_router, bool *has_nested)
+                                         bool *has_curv_router, bool *has_nested,
+                                         bool *has_nest_boundary)
 {
     for (uint32_t i = 0; i < n_tensors; i++) {
         if (pos + 4u > payload_len) return false;
@@ -18513,6 +18710,8 @@ static bool wubu_checkpoint_scan_tensors(const uint8_t *payload, size_t payload_
         if ((nlen == 11u && memcmp(tname, "lorentz_mix", 11u) == 0) ||
             (nlen == 13u && memcmp(tname, "lorentz_scale", 13u) == 0)) *has_lorentz = true;
         if (wubu_tensor_name_ends_with(tname, nlen, ".nest_rot")) *has_nest_rot = true;
+        if (wubu_tensor_name_ends_with(tname, nlen, ".nest_boundary"))
+            *has_nest_boundary = true;
         if (wubu_tensor_name_ends_with(tname, nlen, ".curv_router")) *has_curv_router = true;
         if (wubu_tensor_name_ends_with(tname, nlen, ".ssm.nested_curv") ||
             wubu_tensor_name_ends_with(tname, nlen, ".ssm.nested_gate")) *has_nested = true;
@@ -18565,6 +18764,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_shell_spread_kv = false;
     bool     has_nest_transition_kv = false;
     bool     has_nest_descriptor_kv = false;
+    bool     has_nest_boundary_kv = false;
+
     bool     has_ball_hops_kv = false;
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
@@ -18841,7 +19042,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("ball_infonce_stride")) cfg.ball_infonce_stride = u;
                 else if (MATCH_KEY("nest_descriptor")) {
                     has_nest_descriptor_kv = true;
-                    if (!override_cfg) cfg.nest_descriptor = u;
+                    if (!override_cfg) cfg.nest_descriptor = u;                }
+                else if (MATCH_KEY("nest_boundary")) {
+                    has_nest_boundary_kv = true;
+                    if (!override_cfg) cfg.nest_boundary = u;
+                }
+                else if (MATCH_KEY("nest_boundary_k")) {
+                    if (!override_cfg) cfg.nest_boundary_k = u;
+
                 }
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
@@ -18852,6 +19060,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 }
                 else if (!override_cfg && MATCH_KEY("ball_hop_window")) cfg.ball_hop_window = u;
                 else if (!override_cfg && MATCH_KEY("attn_agg"))       cfg.attn_agg       = u;
+                else if (!override_cfg && MATCH_KEY("attn_specnorm_iters")) cfg.attn_specnorm_iters = u;
                 else if (!override_cfg && MATCH_KEY("mla_rank"))       cfg.mla_rank       = u;
                 else if (!override_cfg && MATCH_KEY("mla_rope_dim"))   cfg.mla_rope_dim   = u;
                 else if (MATCH_KEY("ssm_mask")) {
@@ -18917,6 +19126,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("attn_temp"))         cfg.attn_temp         = f;
                 else if (MATCH_KEY("attn_tangent_beta")) cfg.attn_tangent_beta = f;
                 else if (MATCH_KEY("attn_nest_decay"))   cfg.attn_nest_decay   = f;
+                else if (MATCH_KEY("attn_entropy_floor"))  cfg.attn_entropy_floor  = f;
+                else if (MATCH_KEY("attn_entropy_weight")) cfg.attn_entropy_weight = f;
+                else if (MATCH_KEY("attn_specnorm"))       cfg.attn_specnorm       = f;
                 else if (MATCH_KEY("ball_hop_tau"))       cfg.ball_hop_tau      = f;
                 else if (MATCH_KEY("ball_hop_geo"))       cfg.ball_hop_geo      = f;
                 else if (MATCH_KEY("z_loss"))            cfg.z_loss            = f;
@@ -19047,7 +19259,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
         if (!has_geodesic_decode_kv || !has_ssm_mask_kv ||
             !has_curv_moe_experts_kv || !has_lorentz_readout_kv ||
-            !has_nest_transition_kv || !has_curv_router_kv) {
+            !has_nest_transition_kv || !has_curv_router_kv ||
+            !has_nest_boundary_kv) {
             bool has_geo_tau = false;
             bool has_lm_head = false;
             bool has_ssm = false;
@@ -19056,11 +19269,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             bool has_nest_rot = false;
             bool has_curv_router = false;
             bool has_nested = false;
+            bool has_nest_boundary = false;
             if (wubu_checkpoint_scan_tensors(payload, payload_len, pos, hdr.n_tensors,
                                              &has_geo_tau, &has_lm_head,
                                              &has_ssm, &has_moe, &has_lorentz,
                                              &has_nest_rot, &has_curv_router,
-                                             &has_nested)) {
+                                             &has_nested, &has_nest_boundary)) {
                 if (!has_geodesic_decode_kv) {
                     if (has_geo_tau && !has_lm_head) cfg.geodesic_decode = 1u;
                     else if (has_lm_head && !has_geo_tau) cfg.geodesic_decode = 0u;
@@ -19072,6 +19286,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 }
                 if (!has_lorentz_readout_kv && !has_lorentz) cfg.lorentz_readout = 0u;
                 if (!has_nest_rot) cfg.nest_transition = 0u;
+                if (!has_nest_boundary_kv && !has_nest_boundary) cfg.nest_boundary = 0u;
                 if (!has_curv_router) cfg.curv_router = 0u;
                 if (has_nested_balls_kv && !has_nested) legacy_nested_missing = true;
             }
@@ -19087,6 +19302,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             uint64_t pre_ssm_hash = wubu_config_fingerprint_pre_ssm(&cfg);
             uint64_t pre_ball_hash = wubu_config_fingerprint_pre_ball_hops(&cfg);
             uint64_t pre_aux_hash = wubu_config_fingerprint_pre_aux(&cfg);
+            uint64_t pre_entail_hash = wubu_config_fingerprint_pre_entail_cap(&cfg);
             if (legacy_hash == stored_cfg_hash) {
                 /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
                  * joining the fingerprint. Accept it and keep the old tensor layout. */
@@ -19095,6 +19311,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 /* Checkpoint predates the ball-hop fields joining the fingerprint. */
             } else if (pre_aux_hash == stored_cfg_hash) {
                 /* Checkpoint predates the auxiliary-loss blocks joining the fingerprint. */
+            } else if (pre_entail_hash == stored_cfg_hash) {
+                /* Checkpoint predates entail_cone_grad_cap joining the fingerprint. */
             } else if (pre_ssm_hash == stored_cfg_hash && cfg.ssm_mask == 0u) {
                 /* Checkpoint predates the hybrid Ball-SSM mask joining the fingerprint. */
             } else if (pre_mla_hash == stored_cfg_hash &&
@@ -19309,6 +19527,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
      * checkpoint gate and leave old checkpoints unloadable. */
     bool legacy_flow_defaulted = false;
     bool legacy_tf_defaulted = false;
+    bool legacy_mobius_defaulted = false;
     for (size_t r = 0; r < n_model_refs; r++) {
         if (refs[r].is_opt || refs[r].loaded) continue;
         bool is_flow = strcmp(refs[r].name, "flow_w") == 0 ||
@@ -19317,12 +19536,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         const char *dot = strchr(refs[r].name, '.');
         bool is_tf = (refs[r].name[0] == 'L' && dot != NULL &&
                       strcmp(dot, ".tangent_flow") == 0);
-        if (is_flow || is_tf) {
+        bool is_mobius = strcmp(refs[r].name, "mobius_proj") == 0;
+        if (is_flow || is_tf || is_mobius) {
             memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
             refs[r].loaded = true;
             loaded_weights++;
             if (is_flow) legacy_flow_defaulted = true;
-            else legacy_tf_defaulted = true;
+            else if (is_tf) legacy_tf_defaulted = true;
+            else legacy_mobius_defaulted = true;
         }
     }
     if (legacy_flow_defaulted) {
@@ -19331,6 +19552,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     }
     if (legacy_tf_defaulted) {
         fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; zero-initialized them\n",
+                path_label);
+    }
+    if (legacy_mobius_defaulted) {
+        fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks mobius-proj tensor; zero-initialized it (identity translation)\n",
                 path_label);
     }
 
@@ -19444,7 +19669,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     const bool legacy_layout =
         legacy_flow_defaulted ||
         !has_geodesic_decode_kv || !has_ssm_mask_kv || !has_curv_moe_experts_kv ||
-        !has_lorentz_readout_kv || !has_nest_transition_kv || !has_curv_router_kv;
+        !has_lorentz_readout_kv || !has_nest_transition_kv || !has_curv_router_kv ||
+        !has_nest_boundary_kv;
     if (has_opt_state && has_opt_hashes && m->opt_m && m->opt_v) {
         if (stored_opt_nelems != (uint64_t)m->n_params) {
             fprintf(stderr, "[wubu_load] %s: optimizer element count %llu != model %zu; resetting optimizer state\n",
@@ -19683,6 +19909,12 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
         if (!(cfg->ball_flow_noise > 0.0f))
             ENABLE_FIELD(ball_flow_noise, def.ball_flow_noise);
     }
+    if (!(cfg->attn_entropy_weight > 0.0f) || cfg->attn_entropy_floor == 0.0f) {
+        ENABLE_FIELD(attn_entropy_weight, def.attn_entropy_weight > 0.0f
+                                          ? def.attn_entropy_weight : 0.01f);
+        ENABLE_FIELD(attn_entropy_floor, def.attn_entropy_floor != 0.0f
+                                         ? def.attn_entropy_floor : -1.0f);
+    }
     ENABLE_FIELD(euclidparam_embed,   def.euclidparam_embed   ? def.euclidparam_embed   : 1u);
     ENABLE_FIELD(euclidparam_readout, def.euclidparam_readout ? def.euclidparam_readout : 1u);
     /* Huginn needs n_loops>=2; a checkpoint saved with a single loop kept
@@ -19692,6 +19924,9 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
     if (cfg->n_layers >= 3u && cfg->n_loops >= 2u)
         ENABLE_FIELD(huginn, def.huginn ? def.huginn : 1u);
     ENABLE_FIELD(nest_descriptor,    def.nest_descriptor    ? def.nest_descriptor    : 1u);
+    ENABLE_FIELD(nest_boundary,      def.nest_boundary      ? def.nest_boundary      : 1u);
+    ENABLE_FIELD(nest_boundary_k,    def.nest_boundary_k    ? def.nest_boundary_k    : 3u);
+
 #undef ENABLE_FIELD
     return changed;
 }
