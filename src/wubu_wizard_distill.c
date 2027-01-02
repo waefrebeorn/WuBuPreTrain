@@ -785,6 +785,36 @@ static int wizd_adam_step(WuBuModel *m, const double *grad,
 
     double bn2 = wizd_embedding_max_bn2(m, c);
     if (!(bn2 >= 0.0) || !(bn2 < bn2_limit)) {
+        /* Project the embedding rows back inside the interior ball and keep the
+         * rest of the update. Discarding the whole step on the boundary would
+         * freeze learning as soon as geodesic decoding pushes the shared token
+         * table out, and the rejected candidate norm must not leak into the
+         * reported max_bn2. */
+        double cc = (c > 0.0 && isfinite(c)) ? c : 1.0;
+        double target = (bn2_limit > 0.0 && bn2_limit < 1.0)
+                      ? bn2_limit * 0.999 : 0.999;
+        if (m->off_emb != SIZE_MAX && m->cfg.vocab_size > 0u &&
+            m->cfg.d_model > 0u) {
+            float *emb = m->params + m->off_emb;
+            size_t dim = (size_t)m->cfg.d_model;
+            for (uint32_t r = 0u; r < m->cfg.vocab_size; r++) {
+                float *row = emb + (size_t)r * dim;
+                double norm2 = 0.0;
+                for (size_t j = 0u; j < dim; j++)
+                    norm2 += (double)row[j] * (double)row[j];
+                double rn2 = cc * norm2;
+                if (!(rn2 > target) || !(norm2 > 0.0)) continue;
+                double scale = sqrt(target / rn2);
+                for (size_t j = 0u; j < dim; j++)
+                    row[j] = (float)((double)row[j] * scale);
+            }
+        }
+        bn2 = wizd_embedding_max_bn2(m, c);
+        if (bn2 >= 0.0 && bn2 < bn2_limit) {
+            free(backup);
+            if (out_bn2) *out_bn2 = bn2;
+            return 0;
+        }
         memcpy(m->params, backup, n * sizeof(float));
         free(backup);
         if (out_bn2) *out_bn2 = bn2 >= 0.0 ? bn2 : 0.0;
