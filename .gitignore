@@ -31,6 +31,10 @@ test_wubu_euclidparam_ubsan
 test_wubu_euclidparam_tsan
 test_euclidparam_model
 test_ball_attn_agg
+test_omni_unify
+test_wubu_st_nest
+test_wubu_st_nest_san
+test_omni_unify_san
 test_ball_attn_agg_san
 test_ball_attn_agg_ubsan
 test_ball_attn_agg_tsan
