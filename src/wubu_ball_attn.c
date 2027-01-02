@@ -1,4 +1,5 @@
 #include "wubu_ball_attn.h"
+#include "wubu_complex_block.h"
 #include "wubu_fastpath.h"
 #include "wubu_kernels.h"
 #include "wubu_linear_attn.h"
@@ -850,6 +851,22 @@ int wubu_ball_attn_slot_init(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *c
         wubu_ball_attn_slot_free(st);
         return -1;
     }
+    if (cfg->hyp_kv_cache && cfg->n_heads > 0u && cfg->d_head > 0u) {
+        WuBuHypKvConfig hcfg;
+        hcfg.n_heads = cfg->n_heads;
+        hcfg.d_head = cfg->d_head;
+        hcfg.cap_tokens = (cfg->hyp_kv_cap > 0u) ? cfg->hyp_kv_cap : cfg->attn_window;
+        hcfg.store_f16 = 1;
+        st->hyp_kv = (WuBuHypKvCache *)calloc(1, sizeof(*st->hyp_kv));
+        if (!st->hyp_kv || wubu_hyp_kv_init(st->hyp_kv, &hcfg) != 0) {
+            if (st->hyp_kv) free(st->hyp_kv);
+            st->hyp_kv = NULL;
+            wubu_ball_attn_slot_free(st);
+            return -1;
+        }
+        st->hyp_kv->curvature = cfg->c_max;
+        st->hyp_kv->tau = cfg->hyp_kv_tau;
+    }
     return 0;
 }
 
@@ -872,6 +889,7 @@ void wubu_ball_attn_slot_reset(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg 
             memset(st->lin_kv, 0, H * DH * DH * sizeof(float));
             memset(st->lin_z, 0, H * DH * sizeof(float));
         }
+        if (st->hyp_kv) wubu_hyp_kv_reset(st->hyp_kv);
         st->count = 0;
         st->nest_count = 0;
     }
@@ -888,6 +906,11 @@ void wubu_ball_attn_slot_free(WuBuBallAttnSlotState *st)
     free(st->v_nest);
     free(st->lin_kv);
     free(st->lin_z);
+    if (st->hyp_kv) {
+        wubu_hyp_kv_free(st->hyp_kv);
+        free(st->hyp_kv);
+        st->hyp_kv = NULL;
+    }
     memset(st, 0, sizeof(*st));
 }
 
@@ -1604,6 +1627,12 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
     if (wba_gemm(T, D, D, cache->xn, false, w_q, true, cache->Uq, false, &tcfg, NULL) != 0 ||
         wba_gemm(T, D, D, cache->xn, false, w_k, true, cache->Uk, false, &tcfg, NULL) != 0 ||
         wba_gemm(T, D, D, cache->xn, false, w_v, true, cache->Uv, false, &tcfg, NULL) != 0) {
+        rc = WBA_ERR_INVALID;
+        goto cleanup;
+    }
+    if (cfg->complex_q &&
+        wubu_complex_block_gemm_rows(T, D, D, cache->xn, D, cfg->complex_q,
+                                     cache->Uq, D, 1) != 0) {
         rc = WBA_ERR_INVALID;
         goto cleanup;
     }
@@ -2399,6 +2428,20 @@ wba_linear_attn_proj_bwd:;
     if (wba_gemm(T, D, D, dUqF, false, w_q, false, dxn, false, &tcfg, NULL) != 0) return;
     if (wba_gemm(T, D, D, dUkF, false, w_k, false, dxn, true, &tcfg, NULL) != 0) return;
     if (wba_gemm(T, D, D, dUvF, false, w_v, false, dxn, true, &tcfg, NULL) != 0) return;
+    if (cfg->complex_q && cfg->d_complex_q) {
+        const size_t n_cw = wubu_complex_block_weight_count(D, D);
+        float *dwc = (n_cw > 0u) ? (float *)calloc(n_cw, sizeof(float)) : NULL;
+        if (dwc) {
+            if (wubu_complex_block_gemm_backward(T, D, D, cache->xn, D,
+                                                 dUqF, D, cfg->complex_q,
+                                                 dxn, 1, dwc, 0) != 0) {
+                free(dwc);
+                return;
+            }
+            for (size_t i = 0; i < n_cw; i++) cfg->d_complex_q[i] += (double)dwc[i];
+            free(dwc);
+        }
+    }
 
     /* ln_attn rmsnorm backward (accumulates into dx_acc) */
     wba_rmsnorm_bwd(cache->x, cache->ln_w, cache->rrms, dxn, dx_acc, d_ln_w, T, D);
@@ -2967,6 +3010,10 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     wba_matvec(w_q, xn, uq, D, D);
     wba_matvec(w_k, xn, uk, D, D);
     wba_matvec(w_v, xn, uv, D, D);
+    if (cfg->complex_q &&
+        wubu_complex_block_gemm_rows(1u, D, D, xn, D, cfg->complex_q,
+                                     uq, D, 1) != 0)
+        return WBA_ERR_INVALID;
     if (!wba_finite_f32(uq, D) || !wba_finite_f32(uk, D) || !wba_finite_f32(uv, D))
         return WBA_ERR_NONFINITE;
     if (cfg->linear_attn) {
@@ -3040,8 +3087,44 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
         }
     }
 
-    uint32_t t = st->count;
-    uint32_t pos = (uint32_t)(t % W);
+    uint32_t t = 0u, pos = 0u;
+    if (cfg->hyp_kv_cache != 0 && !euc && st->hyp_kv != NULL) {
+        const double lblim_h = wba_tun()->log_beta_limit;
+        if (st->hyp_kv->cfg.n_heads != H || st->hyp_kv->cfg.d_head != DH ||
+            st->hyp_kv->cfg.cap_tokens == 0u)
+            return WBA_ERR_INVALID;
+        for (size_t h = 0; h < H; h++) {
+            const double c_h = ct->c[h];
+            double tau_h = cfg->hyp_kv_tau;
+            if (!(tau_h > 0.0)) {
+                double lb = (double)log_beta[h];
+                if (lb > lblim_h) lb = lblim_h;
+                if (lb < -lblim_h) lb = -lblim_h;
+                double beta_h = exp(lb);
+                tau_h = (beta_h > 0.0 && isfinite(beta_h)) ? (1.0 / beta_h) : 1.0;
+            }
+            if (wubu_hyp_kv_push(st->hyp_kv, (uint32_t)h,
+                                 kh + h * DH, vh + h * DH) != 0)
+                return WBA_ERR_CAPACITY;
+            double mP_h[WBA_STACK_D];
+            double hyp_bn2 = 0.0;
+            if (wubu_hyp_kv_attend(st->hyp_kv, (uint32_t)h, c_h, tau_h,
+                                   qh + h * DH, mP_h, &hyp_bn2) != 0)
+                return WBA_ERR_NONFINITE;
+            if (hyp_bn2 > max_bn2) max_bn2 = hyp_bn2;
+            if (!wba_finite_f64(mP_h, DH)) return WBA_ERR_NONFINITE;
+            wubu_log_map_zero(c_h, mP_h, yh + h * DH, DH);
+        }
+        st->hyp_kv->curvature = ct->c[0];
+        st->hyp_kv->tau = (cfg->hyp_kv_tau > 0.0) ? cfg->hyp_kv_tau : 0.0;
+        /* Fall through to the shared epilogue: it stores st->count = t + 1,
+         * so t carries the pre-increment count on this path too. */
+        t = st->count;
+        goto hyp_kv_done;
+    }
+
+    t = st->count;
+    pos = (uint32_t)(t % W);
 
     /* Evict oldest ring entry into nested summary ball (hyperbolic + nesting). */
     if (!euc && rho > 0.0 && t >= W) {
@@ -3200,6 +3283,7 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     }
 
     /* Differential Transformer paired-head subtraction (W2500-0334) */
+hyp_kv_done:;
     if (cfg->attn_diff && (H % 2u) == 0u) {
         for (size_t g = 0; g < H / 2u; g++) {
             double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g]

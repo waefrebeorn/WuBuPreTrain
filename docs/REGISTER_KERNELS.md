@@ -45,13 +45,65 @@ Q4_0 kernel ~5.1x; both stay behind the VNNI int8 kernel, which uses
 - No API, layout, or header changes. Scalar fallbacks remain the exact
   reference.
 
+## Consolidated f16 ladder and `--f16-register` fast path
+
+`include/wubu_f16_bits.h` is now the single owner of the register-stacking
+integer f16 ladder: `wubu_f32_bits_from_f16`,
+`wubu_f16_from_f32_bits`, the branchless `wubu_f16_bits_from_f32_fast`, the
+f16 <-> f64 / binary128 rungs, explicit `wubu_f16_from_bytes` /
+`wubu_f16_to_bytes` byte-order helpers, the 16-bit slot container helpers and
+the 8-lane widen/pack helpers (F16C `_mm256_cvtph_ps` / `_mm256_cvtps_ph` with
+scalar fallbacks). `src/wubu_register.c` includes it instead of carrying a
+private copy.
+
+`wubu_reg_pack4_f16` and `wubu_reg_dot_f16` use the fast path when the runtime
+toggle `wubu_register_f16_fast()` is on (default on; live CLI
+`--f16-register` / `--no-f16-register`, `WuBuConfig.f16_register`, default 1 per
+the ALL-DESIGNS-ON order). The toggle is thread-local and is set once at
+`wubu_init()` from the model config, so it is not mutated as a side effect of a
+forward call and concurrent models cannot race. Both the 4-lane pack path
+(`wubu_f16_pack8_dispatch`) and the dot path (`wubu_f16_widen8_dispatch`) go
+through runtime CPUID-dispatched F16C helpers with scalar fallbacks; the public
+inline wrappers in the header (`wubu_f16_widen8`, `wubu_f16_pack8`, and the
+array variants) perform the same runtime check and never execute AVX2/F16C
+instructions on a host without those features.
+
+The packed f16 tiled GEMM is enabled in the live CPU trainer by the same config
+(`tcfg.use_register_f16`). Note that this path is *not* bit-identical to the f32
+GEMM: it rounds both operands to f16 before multiplying, so the output differs
+from the f32 reference by the f16 quantization error (measured relative
+deviation ~1e-4 on the shapes in `tests/test_wubu_tiling.c`, bounded by a 1e-3
+relative regression check there, with the packed path itself matching the
+f16-rounded reference GEMM to 1e-5). The CUDA trainer has no register-stack
+consumer, so the flag is carried in the shared config and checkpoint KV but does
+not change any CUDA kernel; this is recorded honestly rather than claiming a
+CUDA speedup.
+
+The fast encoder is bit-identical to the careful encoder over all 2^32 f32
+patterns (`WUBU_F16_EXHAUSTIVE=1 ./test_register`). `tests/test_register.c`
+covers the fast vs careful register pack path over 8M random f32, the widen
+dispatch over all 65,536 f16 patterns, the `wubu_reg_dot_f16` fast vs careful
+path over all 65,536 f16 patterns (including NaN, Inf, signed zero, subnormals
+and overflow) plus random full-range register pairs and 8M finite lanes. The
+F16C widen/pack helpers canonicalise signaling NaNs (the x86 quiet bit), which
+the test allows for sNaN inputs only; finite, subnormal, infinity and QNaN
+patterns match bit-for-bit.
+
+Matched-token CPU A/B (seeds 42/43/44, 2,000,000 tokens/seed, per-domain
+`data/wubu_val.txt` and FineWeb, `scripts/wubu_efficiency_pareto.py`, run on
+the 5050 laptop host with `--gpu-backend cpu` because the CUDA trainer has no
+register-stack consumer) is queued in `docs/NOW.md` under `## needs-gpu`; no
+throughput or BPC win is claimed here.
+
 ## Verification
 
 ```
 make -j2 all && make -j2 fast          # -Wall -Wextra -Werror
 ./scripts/check_all_headers.sh
-make test_register                     # 229,175 assertions, 0 failures
+make test_register                     # 229,196 assertions, 0 failures
 ./test_register
+WUBU_F16_EXHAUSTIVE=1 ./test_register  # all 2^32 f32 patterns, 0 mismatches
+make test_wubu_tiling && ./test_wubu_tiling
 ```
 
 `tests/test_register.c` covers:

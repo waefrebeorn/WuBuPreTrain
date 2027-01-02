@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "wubu_multihop.h"
+#include "wubu_hyp_kv.h"
 
 #ifndef WUBU_BALL_ATTN_MAX_HEADS
 #define WUBU_BALL_ATTN_MAX_HEADS 64u
@@ -57,6 +58,13 @@ typedef struct {
     double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
     int      agg_gyromid;      /* 0 = tangent-space log_0 value aggregation, 1 = exact weighted gyromidpoint */
     int      linear_attn;      /* 1 = causal ELU+1 linear attention core (replaces windowed softmax) */
+    int      hyp_kv_cache;     /* 1 = full-history Poincare KV cache over all retained tokens */
+    double   hyp_kv_tau;       /* >0 = fixed score temperature; <=0 = learned per-head 1/beta */
+    uint32_t hyp_kv_cap;       /* retained tokens per head (0 = attn_window) */
+    /* Fused 2x2 complex-block query projection residual (NULL = off).  The
+     * structured weight has D*D/2 floats in wubu_complex_block layout. */
+    const float *complex_q;
+    double      *d_complex_q;
 } WuBuBallAttnCfg;
 
 /* Per-head attention entropy + Frobenius uniformity telemetry.
@@ -91,6 +99,7 @@ typedef struct {
     float   *lin_z;      /* [H * DH] ELU+1 linear-attention normalizer state */
     uint32_t count;      /* tokens processed into this slot */
     uint32_t nest_count; /* number of evictions folded into the nested ball */
+    WuBuHypKvCache *hyp_kv; /* full-history on-ball KV cache (NULL = off) */
 } WuBuBallAttnSlotState;
 
 typedef struct WuBuBallAttnCache WuBuBallAttnCache;
