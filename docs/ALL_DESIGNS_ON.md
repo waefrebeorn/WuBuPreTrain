@@ -137,6 +137,12 @@ the layer-family round-trip.
   MP-2S hidden-matrix ownership (AdamW excludes the six matrices), strict
   Hebbian canary acceptance, ledger append/anchor roundtrip, the default
   HyperRL stage, and the CUDA fail-closed/CPU-only claim in this document.
+  The doc check rejects assertions that the combined Huginn/looped schedule
+  runs on CUDA (the historical slot-schedule enumeration that claimed the
+  CUDA layer loop was one of the composed slots); mentioning the CUDA layer
+  loop inside the limitation sentence is not an overclaim, and the doc must
+  still contain the **CPU-only** statement plus the fail-closed `huginn`/`n_loops`
+  limitation.
 - `./wubu_fast --train <text> --steps 3 --scale tiny` and `--scale base`
   complete with finite loss and no NaN.
 - The live model checkpoint layout changed (dedicated curvature-router block,
