@@ -2752,8 +2752,7 @@ __global__ void wubu_t_entail_cone_kernel(
                 /* Scale-independent cone loss: gradient blows up like
                  * 1/||h|| and 1/||p-q|| near coincident spans. Cap the pair
                  * gradient norm (matches the CPU trainer path). */
-                if (grad_cap > 0.0 && g2 > grad_cap * grad_cap)
-                    cap_scale = grad_cap / sqrt(g2);
+                cap_scale = wubu_kmath_entail_cone_cap_scale(g2, grad_cap);
                 dpdot *= cap_scale;
                 dqdot *= cap_scale;
                 double drp = rmax / ((1.0 + hn_p) * (1.0 + hn_p));

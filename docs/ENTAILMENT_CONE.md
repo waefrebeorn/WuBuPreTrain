@@ -75,11 +75,22 @@ comparable to controls.
    forward/backward path is deterministic at `weight = 0` and changes the loss
    and gradient when enabled.
 6. Checkpoint save/load round-trips `entail_cone_weight`,
-   `entail_cone_aperture` and `entail_cone_grad_cap`.
-7. Gradient bound: a near-coincident tiny span-mean fixture gives an uncapped
-   pair gradient `> 10` and a capped gradient `<= 1` (the direction-only cone
-   gradient blows up like `1/||h||` and `1/||p-q||`; the cap keeps the all-on
-   raw byte trainer's gradient norm bounded).
+   `entail_cone_aperture` and `entail_cone_grad_cap`, and a pre-cap checkpoint
+   (fingerprint hashing only weight/aperture) still loads instead of failing
+   closed with `-6`.
+7. Gradient bound: `wubu_entail_cone_pair_loss_grad_capped()` bounds the
+   pair-gradient **norm** to `<= cap`, keeps the loss unchanged, and `cap = 0`
+   reproduces the uncapped gradient exactly; a near-coincident tiny span-mean
+   fixture yields an uncapped norm `> 4*cap` and a capped norm `< 0.5*uncapped`
+   (the direction-only cone gradient blows up like `1/||h||` and `1/||p-q||`).
+8. `tests/test_wubu_gpu_kernel_parity.c` (`test_entail_cone_cap_parity`)
+   checks the shared device math `wubu_kmath_entail_cone_cap_scale()` that the
+   CUDA/HIP kernel calls against the CPU capped pair gradient (max_abs
+   `2.4e-7`, SNR `151 dB`) and that the capped norm `<= cap`.
+9. `tests/test_byte_patch.c` checks `WuBuTrainStats.max_grad_norm` (worst
+   pre-clip gradient over every step) stays `< 1e5` (measured raw 1319,
+   entropy 5.05), so a step-1 spike like `1.36e13` can no longer be hidden by
+   grad clipping or later steps.
 
 ## GPU A/B (queued)
 

@@ -196,7 +196,8 @@ static void gpu_train_ring_copy(uint8_t *dst, const uint8_t *ring,
 static void gpu_train_fill_stats(WuBuTrainStats *out_stats, const WuBuTrainConfig *tcfg,
                                  size_t ring_bytes, uint64_t run_steps, uint64_t run_tokens,
                                  uint64_t stream_bytes, double elapsed, double last_loss,
-                                 double last_gnorm, double max_bn2, double val_loss,
+                                 double last_gnorm, double max_gnorm, double max_bn2,
+                                 double val_loss,
                                  double val_bpc, const WuBuModel *m)
 {
     if (!out_stats) return;
@@ -216,6 +217,7 @@ static void gpu_train_fill_stats(WuBuTrainStats *out_stats, const WuBuTrainConfi
     out_stats->final_val_ppl = out_stats->best_val_ppl;
     out_stats->max_ball_norm2 = max_bn2;
     out_stats->last_grad_norm = last_gnorm;
+    out_stats->max_grad_norm = max_gnorm;
     if (m) {
         for (uint32_t l = 0; l < m->cfg.n_layers && l < WUBU_MODEL_MAX_LAYERS; l++)
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
@@ -335,7 +337,7 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     const double t0 = gpu_train_now_sec();
     uint64_t rng = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
     uint64_t run_steps = 0, run_tokens = 0;
-    double last_loss = 0.0, last_gnorm = 0.0, max_bn2 = 0.0;
+    double last_loss = 0.0, last_gnorm = 0.0, max_gnorm = 0.0, max_bn2 = 0.0;
     WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
@@ -379,6 +381,7 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
         }
         last_loss = (res.loss_after > 0.0) ? res.loss_after : res.loss_before;
         last_gnorm = res.grad_norm;
+        if (isfinite(last_gnorm) && last_gnorm > max_gnorm) max_gnorm = last_gnorm;
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;
         run_tokens += n_windows * T;
@@ -427,7 +430,7 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     gpu_train_report("buffer", &st, m, tok_s, val_bpc, last_loss);
     gpu_train_fill_stats(out_stats, tcfg, train_len, run_steps, run_tokens,
                          (uint64_t)train_len, elapsed, last_loss, last_gnorm,
-                         max_bn2, val_loss, val_bpc, m);
+                         max_gnorm, max_bn2, val_loss, val_bpc, m);
     wubu_gpu_trainer_destroy(tr);
     return rc;
 }
@@ -485,7 +488,7 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     uint64_t stream_bytes = (uint64_t)fill;
     size_t write_pos = fill % ring_bytes;
     bool eof_hit = (feof(stream_in) != 0);
-    double last_loss = 0.0, last_gnorm = 0.0, max_bn2 = 0.0;
+    double last_loss = 0.0, last_gnorm = 0.0, max_gnorm = 0.0, max_bn2 = 0.0;
     WuBuAdamWConfig ac = gpu_train_adamw_config(tcfg);
     int steps = (tcfg->steps > 0) ? tcfg->steps : 1;
     int rc = 0;
@@ -531,6 +534,7 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
         }
         last_loss = (res.loss_after > 0.0) ? res.loss_after : res.loss_before;
         last_gnorm = res.grad_norm;
+        if (isfinite(last_gnorm) && last_gnorm > max_gnorm) max_gnorm = last_gnorm;
         if (res.max_bn2 > max_bn2) max_bn2 = res.max_bn2;
         run_steps += 1u;
         run_tokens += n_windows * T;
@@ -576,8 +580,8 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     double tok_s = (elapsed > 1e-6) ? ((double)run_tokens / elapsed) : 0.0;
     gpu_train_report("stream", &st, m, tok_s, val_bpc, last_loss);
     gpu_train_fill_stats(out_stats, tcfg, ring_bytes, run_steps, run_tokens,
-                         stream_bytes, elapsed, last_loss, last_gnorm, max_bn2,
-                         val_loss, val_bpc, m);
+                         stream_bytes, elapsed, last_loss, last_gnorm, max_gnorm,
+                         max_bn2, val_loss, val_bpc, m);
     wubu_gpu_trainer_destroy(tr);
     free(ring);
     return rc;
