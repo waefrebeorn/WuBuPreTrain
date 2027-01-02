@@ -28,6 +28,8 @@ typedef struct {
     float *x;
     size_t rows;
     size_t cap;
+    float *x_exp[8];
+    size_t rows_exp[8];
 } ScaleCalib;
 
 double scale_urand(uint64_t *s);
@@ -67,6 +69,15 @@ int    scale_ls_fit_down(const WuBuModel *m, size_t l, const ScaleCalib *cal,
                          const uint32_t *keep, uint32_t F1, double ridge,
                          float *W_out, double *out_retention,
                          double *out_before, double *out_after);
+int    scale_ls_fit_down_experts(const WuBuModel *m, size_t l, const ScaleCalib *cal,
+                                 const uint32_t *keep, uint32_t F1, uint32_t E,
+                                 double ridge, float *W_out, double *out_retention,
+                                 double *out_before, double *out_after);
+int    scale_distill_fold_experts(const WuBuModel *m, size_t l, const ScaleCalib *cal,
+                                  const uint32_t *keep, uint32_t F1, uint32_t E,
+                                  float *W_gate_out, float *W_up_out, float *W_down_out,
+                                  double *out_retention, double *out_before,
+                                  double *out_after);
 
 double scale_internal_probe_delta(const WuBuModel *before, const WuBuModel *after);
 double scale_layer_residual_energy(const WuBuModel *m, size_t l);

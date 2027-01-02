@@ -58,6 +58,7 @@ typedef struct WuBuConfig {
     uint32_t ctx_len;
     uint32_t euclidean_mode; /* 0 = WuBu Nested Poincare (default), 1 = matched Euclidean baseline */
     uint32_t n_loops;           /* 0 or 1 means a single loop pass (CLI --loops) */
+    uint32_t loop_all_layers;   /* 1 = loop every layer per pass; preserves grown small-model schedules */
     float    loop_alpha;        /* scaled x_0 input injection weight (default 0.25, CLI --loop-alpha) */
     float    contrastive_gamma; /* mid-loop contrastive decoding strength (0 disables, CLI --contrastive-loop) */
     float    lambda_conf;       /* conformal-volume interior regularizer (default 0.005, CLI --lambda-conf) */
@@ -157,6 +158,7 @@ typedef struct WuBuConfig {
     float    lorentz_curv;          /* Lorentz hyperboloid curvature c > 0 (default 1.0) */
     float    lorentz_mix_init;      /* initial mixture logit g = sigmoid(mix) (default -6.0) */
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
+    float    product_euc_curv;      /* curvature of product_head_split Euclidean heads (config/CLI, default 1e-9) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
     uint32_t euclidparam_embed;     /* 1 = map tok_emb rows z->ball at read time (EuclidParam) */
     uint32_t euclidparam_readout;   /* 1 = map lm_w rows z->ball at read time (EuclidParam) */
@@ -1428,10 +1430,14 @@ void   wubu_hyp_rmsnorm_bwd_f32(const float *x, const float *w, const float *dy,
                                 double c, double qmax, double *dc_acc);
 void   wubu_hyp_rope_fwd_f32(float *u, size_t T, size_t H, size_t DH,
                              size_t pos_offset, float rope_base, float ctx_scale,
+                             float yarn_scale, uint32_t yarn_orig_ctx,
+                             uint32_t fallback_ctx, uint32_t max_ctx,
                              double c, double qmax, int inverse);
 void   wubu_hyp_rope_bwd_f32(const float *u, float *du, size_t T, size_t H, size_t DH,
                              size_t pos_offset, float rope_base, float ctx_scale,
-                             double c, double qmax);
+                             float yarn_scale, uint32_t yarn_orig_ctx,
+                             uint32_t fallback_ctx, uint32_t max_ctx,
+                             double c, double qmax, double *dc_acc);
 
 /* Wave 6B byte-patch & MTP helpers (W2500-1031, 1036, 1037, 1039, 1045, 1095, 1142) */
 double   wubu_entropy_bits_clamped(const float *probs, size_t n);

@@ -87,6 +87,16 @@ uint64_t wubu_curv_moe_assignments(const WuBuCurvMoECache *cache);
 size_t   wubu_curv_moe_selection(const WuBuCurvMoECache *cache, uint32_t *out, size_t n);
 void   wubu_curv_moe_cache_free(WuBuCurvMoECache *cache);
 
+/* Optional calibration capture of the per-expert normalized tangent inputs
+ * (un) used by the MiCE forward.  Each (layer, expert) holds up to
+ * rows_per records of dim floats in [layer][expert][row][dim] layout. */
+void   wubu_moe_capture_begin(float *buf, size_t rows_per, uint32_t dim,
+                              uint32_t layers, uint32_t experts);
+void   wubu_moe_capture_end(void);
+void   wubu_moe_capture_set_layer(uint32_t layer);
+size_t wubu_moe_capture_rows(uint32_t layer, uint32_t expert);
+const float *wubu_moe_capture_data(uint32_t layer, uint32_t expert);
+
 #ifdef __cplusplus
 }
 #endif

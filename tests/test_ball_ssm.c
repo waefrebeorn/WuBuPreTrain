@@ -1596,10 +1596,11 @@ static WuBuConfig hybrid_model_cfg(uint32_t n_layers, uint32_t ctx_len, uint32_t
 }
 
 /* The all-on preset enables geometric designs whose forward is intentionally
- * non-smooth or stop-gradient (curvature router/MoE gating, transport, Huginn
- * truncated BPTT), so a finite-difference check is only defined on the
- * differentiable Ball-SSM core. Isolate that core for the FD gradient test;
- * the FD threshold stays 1e-5. */
+ * non-smooth (curvature router / top-1 MoE argmax routing) or stop-gradient
+ * (Huginn truncated BPTT), so a finite-difference check is only defined on
+ * the differentiable subset.  This test isolates the Ball-SSM core; the
+ * all-on differentiable paths (transport, Einstein readout, product heads)
+ * are exercised separately in test_allon_differentiable_fd. */
 static WuBuConfig hybrid_fd_cfg(uint32_t n_layers, uint32_t ctx_len, uint32_t ssm_mask)
 {
     WuBuConfig cfg = hybrid_model_cfg(n_layers, ctx_len, ssm_mask);
@@ -1664,6 +1665,70 @@ static void test_hybrid_model_forward_backward(void)
 
     free(grad);
     wubu_free(&m);
+}
+
+/* All-on differentiable subset of the designs changed together on 2026-12-31:
+ * Einstein midpoint readout (with head ball compaction + curvature gradeint),
+ * out-of-ball curvature transport compaction, and product-head-split Euclidean
+ * heads.  Hard routing (curvature router, top-1 MoE) and Huginn truncated BPTT
+ * stay off because a central finite difference is undefined through their
+ * argmax / stop-gradient. */
+static WuBuConfig allon_fd_cfg(void)
+{
+    WuBuConfig cfg = hybrid_fd_cfg(4u, 16u, 7u);
+    cfg.einstein_readout = 1u;
+    cfg.product_head_split = 1u;
+    cfg.layer_transport = 1u;
+    return cfg;
+}
+
+static double allon_fd_alpha_err(const WuBuConfig *cfg_in, double eps, int head_curv)
+{
+    WuBuConfig cfg = *cfg_in;
+    WuBuModel m;
+    if (wubu_init(&m, &cfg, 9137u) != 0) return 1e9;
+    uint8_t tokens[12];
+    hybrid_fill_tokens(tokens, sizeof(tokens));
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    (void)wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, grad, NULL);
+    double worst = 0.0;
+    for (size_t layer = 0; layer < cfg.n_layers; layer++) {
+        for (size_t h = 0; h < (size_t)cfg.n_heads; h++) {
+            if (head_curv && h < (size_t)cfg.product_head_split) continue;
+            const size_t idx = m.off_layers + layer * m.layer_stride +
+                               (head_curv ? m.lo_alpha_c_heads + h : m.lo_alpha_c);
+            const double an = grad[idx], saved = (double)m.params[idx];
+            m.params[idx] = (float)(saved + eps);
+            const double lp = wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, NULL, NULL);
+            m.params[idx] = (float)(saved - eps);
+            const double lm = wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, NULL, NULL);
+            m.params[idx] = (float)saved;
+            const double err = fabs((lp - lm) / (2.0 * eps) - an);
+            if (err > worst) worst = err;
+            if (!head_curv) break;
+        }
+    }
+    free(grad);
+    wubu_free(&m);
+    return worst;
+}
+
+static void test_allon_differentiable_fd(void)
+{
+    printf("[Test 42] all-on differentiable subset FD (Einstein/transport/product)\n");
+    WuBuConfig cfg = allon_fd_cfg();
+    CHECK(cfg.einstein_readout != 0u && cfg.layer_transport != 0u &&
+          cfg.product_head_split != 0u,
+          "all-on FD config keeps Einstein/transport/product designs on");
+    const double worst = allon_fd_alpha_err(&cfg, 1e-2, 0);
+    printf("METRIC allon_model_fd_alpha_c_max_abs=%.6e\n", worst);
+    CHECK(worst < 5e-4, "all-on FD alpha_c err=%.6e < 5e-4", worst);
+
+    WuBuConfig hcfg = cfg;
+    hcfg.per_head_curv = 1u;
+    const double worst_h = allon_fd_alpha_err(&hcfg, 1e-2, 1);
+    printf("METRIC allon_model_fd_alpha_c_heads_max_abs=%.6e\n", worst_h);
+    CHECK(worst_h < 5e-4, "all-on FD alpha_c_heads err=%.6e < 5e-4", worst_h);
 }
 
 static void test_hybrid_model_save_reload(void)
@@ -1813,6 +1878,7 @@ int main(void)
     test_long_horizon_scan_parity();
     test_long_range_recall();
     test_hybrid_model_forward_backward();
+    test_allon_differentiable_fd();
     test_hybrid_model_save_reload();
     test_nested_model_checkpoint();
     test_hybrid_model_training_drop();

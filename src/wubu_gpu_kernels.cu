@@ -1466,8 +1466,10 @@ __global__ void wubu_t_hyp_rmsnorm_bwd_kernel(const float *x, const float *w,
 
 /* --- Curvature-aware Riemannian RoPE per head (forward + full VJP) -------- */
 __global__ void wubu_t_hyp_rope_fwd_kernel(float *u, size_t rows, size_t H, size_t DH,
-                                           float rope_base, float ctx_scale, int inverse,
-                                           size_t seq, float c, float qmax)
+                                           float rope_base, float ctx_scale,
+                                           float yarn_scale, uint32_t yarn_orig_ctx,
+                                           uint32_t fallback_ctx, uint32_t max_ctx,
+                                           int inverse, size_t seq, float c, float qmax)
 {
     const size_t rh = blockIdx.x;
     if (rh >= rows * H) return;
@@ -1486,13 +1488,15 @@ __global__ void wubu_t_hyp_rope_fwd_kernel(float *u, size_t rows, size_t H, size
     if (rq > 40.0) rq = 40.0;
     if (rq < 0.0) rq = 0.0;
     double g = 1.0 / (1.0 - q * tanh(rq));
-    double scale = (ctx_scale > 0.0f) ? (double)ctx_scale : 1.0;
     const size_t half = DH / 2u;
     for (size_t j = threadIdx.x; j < half; j += blockDim.x) {
-        double base_freq = pow((double)rope_base, -2.0 * (double)j / (double)DH);
-        double freq = base_freq / scale;
+        double amp = 1.0;
+        double freq = wubu_kmath_hyp_rope_eff_freq((double)rope_base, (double)ctx_scale,
+                                                   (double)yarn_scale, (double)yarn_orig_ctx,
+                                                   (double)fallback_ctx, (double)max_ctx,
+                                                   (double)DH, (double)j, &amp);
         double theta = (double)tl * freq * g;
-        double cs = cos(theta), sn = sin(theta);
+        double cs = cos(theta) * amp, sn = sin(theta) * amp;
         if (inverse) sn = -sn;
         const size_t p = base + 2u * j;
         double x0 = (double)u[p], x1 = (double)u[p + 1u];
@@ -1503,7 +1507,9 @@ __global__ void wubu_t_hyp_rope_fwd_kernel(float *u, size_t rows, size_t H, size
 
 __global__ void wubu_t_hyp_rope_bwd_kernel(const float *u, float *du, size_t rows,
                                            size_t H, size_t DH, float rope_base,
-                                           float ctx_scale, size_t seq, float c, float qmax,
+                                           float ctx_scale, float yarn_scale,
+                                           uint32_t yarn_orig_ctx, uint32_t fallback_ctx,
+                                           uint32_t max_ctx, size_t seq, float c, float qmax,
                                            float *grad_alpha, float alpha)
 {
     const size_t rh = blockIdx.x;
@@ -1525,14 +1531,16 @@ __global__ void wubu_t_hyp_rope_bwd_kernel(const float *u, float *du, size_t row
     double th = tanh(rq);
     double g = 1.0 / (1.0 - q * th);
     double dth = 1.0 - th * th;
-    double scale = (ctx_scale > 0.0f) ? (double)ctx_scale : 1.0;
     const size_t half = DH / 2u;
     double cross = 0.0;
     for (size_t j = threadIdx.x; j < half; j += blockDim.x) {
-        double base_freq = pow((double)rope_base, -2.0 * (double)j / (double)DH);
-        double freq = base_freq / scale;
+        double amp = 1.0;
+        double freq = wubu_kmath_hyp_rope_eff_freq((double)rope_base, (double)ctx_scale,
+                                                   (double)yarn_scale, (double)yarn_orig_ctx,
+                                                   (double)fallback_ctx, (double)max_ctx,
+                                                   (double)DH, (double)j, &amp);
         double theta = (double)tl * freq * g;
-        double cs = cos(theta), sn = sin(theta);
+        double cs = cos(theta) * amp, sn = sin(theta) * amp;
         const size_t p = base + 2u * j;
         double y0 = (double)u[p], y1 = (double)u[p + 1u];
         double dy0 = (double)du[p], dy1 = (double)du[p + 1u];
@@ -1541,10 +1549,13 @@ __global__ void wubu_t_hyp_rope_bwd_kernel(const float *u, float *du, size_t row
     double cross_sum = wubu_t_block_sum(cross, sred);
     double coeff = cross_sum * (g * g * dth) * 2.0 * (double)c / (double)DH;
     for (size_t j = threadIdx.x; j < half; j += blockDim.x) {
-        double base_freq = pow((double)rope_base, -2.0 * (double)j / (double)DH);
-        double freq = base_freq / scale;
+        double amp = 1.0;
+        double freq = wubu_kmath_hyp_rope_eff_freq((double)rope_base, (double)ctx_scale,
+                                                   (double)yarn_scale, (double)yarn_orig_ctx,
+                                                   (double)fallback_ctx, (double)max_ctx,
+                                                   (double)DH, (double)j, &amp);
         double theta = (double)tl * freq * g;
-        double cs = cos(theta), sn = sin(theta);
+        double cs = cos(theta) * amp, sn = sin(theta) * amp;
         const size_t p = base + 2u * j;
         double y0 = (double)u[p], y1 = (double)u[p + 1u];
         double dy0 = (double)du[p], dy1 = (double)du[p + 1u];
@@ -1592,7 +1603,7 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
                                        float *h, float *y, double *d_loss,
                                        double *d_bn2, double *d_ch_out,
                                        size_t T, size_t H, size_t DH,
-                                       float c, int euc_heads, float ball_limit,
+                                       float c, int euc_heads, float euc_curv, float ball_limit,
                                        float tangent_beta, double w_conf,
                                        size_t B)
 {
@@ -1604,8 +1615,9 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
     const size_t base = hh * DH + rowbase;
     const size_t D = H * DH;
     const float inv_dh = 1.0f / (float)DH;
-    const float sqrt_c = sqrtf(c);
-    const float c_h = (euc_heads > 0 && (int)hh < euc_heads) ? 1e-9f : c;
+    const bool is_euc = (euc_heads > 0 && (int)hh < euc_heads);
+    const float c_h = is_euc ? euc_curv : c;
+    const float sqrt_c = sqrtf(c_h);
     if (DH > 32u) {
         if (threadIdx.x != 0) return;
         float prev[WUBU_TRAIN_MAX_DH];
@@ -1767,14 +1779,15 @@ __global__ void wubu_t_ball_fwd_kernel(const float *a, const float *u,
 __global__ void wubu_t_readout_bwd_kernel(const float *h, const float *dy_in,
                                           float *dh_out, double *d_ch,
                                           size_t T, size_t H, size_t DH,
-                                          double c, int euc_heads, double w_conf)
+                                          double c, int euc_heads, double euc_curv, double w_conf)
 {
     size_t total = T * H;
     for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
          idx < total; idx += (size_t)gridDim.x * blockDim.x) {
         size_t t = idx / H;
         size_t hd = idx % H;
-        const double c_h = (euc_heads > 0 && (int)hd < euc_heads) ? 1e-9 : c;
+        const bool is_euc = (euc_heads > 0 && (int)hd < euc_heads);
+        const double c_h = is_euc ? euc_curv : c;
         size_t base = t * H * DH + hd * DH;
         double hn2 = 0.0, dot_hy = 0.0;
         for (size_t j = 0; j < DH; j++) {
@@ -1795,7 +1808,7 @@ __global__ void wubu_t_readout_bwd_kernel(const float *h, const float *dy_in,
             double hv = (double)h[base + j];
             dh_out[base + j] = (float)(f * (double)dy_in[base + j] + hcoef * hv);
         }
-        if (d_ch) atomicAdd(&d_ch[hd], dc);
+        if (d_ch && !is_euc) atomicAdd(&d_ch[hd], dc);
     }
 }
 
@@ -1805,7 +1818,8 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
                                        float *dut, float *dgt,
                                        float *d_bdecay, double *d_ch,
                                        size_t T, size_t H, size_t DH,
-                                       float c, int euc_heads, float tangent_beta,
+                                       float c, int euc_heads, float euc_curv,
+                                       float tangent_beta,
                                        size_t B)
 {
     const size_t hd = blockIdx.x;
@@ -1817,8 +1831,9 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
         const size_t base = hh * DH + rowbase;
         const size_t D = H * DH;
         const float inv_dh = 1.0f / (float)DH;
-        const float sqrt_c = sqrtf(c);
-        const float c_h = (euc_heads > 0 && (int)hh < euc_heads) ? 1e-9f : c;
+        const bool is_euc = (euc_heads > 0 && (int)hh < euc_heads);
+        const float c_h = is_euc ? euc_curv : c;
+        const float sqrt_c = sqrtf(c_h);
         const int lane = (int)threadIdx.x & 31;
         const bool act = ((size_t)lane < DH);
         float dh_next = 0.0f;
@@ -1937,7 +1952,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
             }
             dh_next = dh_next_new;
         }
-        if (d_ch && lane == 0) atomicAdd(&d_ch[hh], d_c_h);
+        if (d_ch && lane == 0 && !is_euc) atomicAdd(&d_ch[hh], d_c_h);
         return;
     }
     if (threadIdx.x != 0) return;
@@ -1946,8 +1961,9 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
     const size_t base = hh * DH + rowbase;
     const size_t D = H * DH;
     const float inv_dh = 1.0f / (float)DH;
-    const float sqrt_c = sqrtf(c);
-    const float c_h = (euc_heads > 0 && (int)hh < euc_heads) ? 1e-9f : c;
+    const bool is_euc = (euc_heads > 0 && (int)hh < euc_heads);
+    const float c_h = is_euc ? euc_curv : c;
+    const float sqrt_c = sqrtf(c_h);
     float dh_next[WUBU_TRAIN_MAX_DH];
     for (size_t j = 0; j < DH; j++) dh_next[j] = 0.0f;
     double d_c_h = 0.0;
@@ -2107,7 +2123,7 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
             atomicAdd(&d_bdecay[hh * DH + j], dg);
         }
     }
-    if (d_ch) atomicAdd(&d_ch[hh], d_c_h);
+    if (d_ch && !is_euc) atomicAdd(&d_ch[hh], d_c_h);
 }
 
 /* --- curvature-gradient assembly ----------------------------------------- */
@@ -5483,7 +5499,10 @@ struct WuBuGpuTrainer {
     double shell_scale, shell_spread_lambda, shell_schedule_decay;
     uint32_t shell_schedule_warmup;
     int product_head_split;
+    float product_euc_curv;
     float rope_base, ctx_scale;
+    float rope_yarn_scale;
+    uint32_t rope_yarn_orig_ctx, rope_fallback_ctx, rope_max_ctx;
     int hyp_rmsnorm, hyp_rope;
     double hyp_qmax;
     int ffn_kind;
@@ -7067,7 +7086,9 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 size_t n = rows * H;
                 if (n > 0u)
                     wubu_t_hyp_rope_fwd_kernel<<<WUBU_CUDA_GRID(n, 32u), 32u>>>(
-                        u, rows, H, DH, tr->rope_base, tr->ctx_scale, 0, T,
+                        u, rows, H, DH, tr->rope_base, tr->ctx_scale,
+                        tr->rope_yarn_scale, tr->rope_yarn_orig_ctx,
+                        tr->rope_fallback_ctx, tr->rope_max_ctx, 0, T,
                         (float)tr->curve[l], (float)tr->hyp_qmax);
             } else {
                 unsigned int half = (unsigned int)(DH / 2u);
@@ -7087,7 +7108,7 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
         const float cval = (float)tr->curve[l];
         wubu_t_ball_fwd_kernel<<<BH, 32u>>>(
             a, u, h, y, tr->d_scalar, tr->d_scalar + 1, NULL,
-            T, H, DH, cval, tr->product_head_split, (float)ball_limit,
+            T, H, DH, cval, tr->product_head_split, tr->product_euc_curv, (float)ball_limit,
             (float)tr->tangent_beta, w_conf, B);
         if (cuda_launch_checked() != 0) return -1;
 
@@ -7708,14 +7729,14 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
         cudaMemsetAsync(tr->d_ch, 0, H * sizeof(double));
         wubu_t_readout_bwd_kernel<<<WUBU_CUDA_GRID(rows * H, 128u), 128u>>>(
             h, tr->d_dy, tr->d_dy, tr->d_ch, rows, H, DH, tr->curve[l],
-            tr->product_head_split, w_conf);
+            tr->product_head_split, (double)tr->product_euc_curv, w_conf);
         if (cuda_launch_checked() != 0) return -1;
 
         wubu_t_ball_bwd_kernel<<<BH, 32u>>>(
             a, u, h, tr->d_dy, tr->d_dt2, tr->d_dt3,
             tr->d_grad + base + tr->lo_b_decay, tr->d_ch,
             T, H, DH, (float)tr->curve[l], tr->product_head_split,
-            (float)tr->tangent_beta, B);
+            tr->product_euc_curv, (float)tr->tangent_beta, B);
         if (cuda_launch_checked() != 0) return -1;
 
         wubu_t_alpha_grad_kernel<<<1, 1u>>>(
@@ -7729,7 +7750,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 if (n > 0u)
                     wubu_t_hyp_rope_bwd_kernel<<<WUBU_CUDA_GRID(n, 32u), 32u>>>(
                         tr->d_u + l * RD, tr->d_dt2, rows, H, DH, tr->rope_base,
-                        tr->ctx_scale, T, (float)tr->curve[l], (float)tr->hyp_qmax,
+                        tr->ctx_scale, tr->rope_yarn_scale, tr->rope_yarn_orig_ctx,
+                        tr->rope_fallback_ctx, tr->rope_max_ctx, T,
+                        (float)tr->curve[l], (float)tr->hyp_qmax,
                         tr->d_grad + base + tr->lo_alpha_c, tr->alpha_host[l]);
             } else {
                 unsigned int half = (unsigned int)(DH / 2u);
@@ -8010,8 +8033,10 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "unsupported optimizer for CUDA trainer (AdamW/Muon only)";
     } else if (!(cfg->rope_base > 0.0f)) {
         why = "RoPE base must be > 0";
-    } else if (cfg->rope_yarn_scale > 1.0f || cfg->rope_yarn_orig_ctx != 0u ||
-               cfg->max_ctx != 0u) {
+    } else if ((cfg->rope_yarn_scale > 1.0f || cfg->rope_yarn_orig_ctx != 0u ||
+                cfg->max_ctx != 0u) && cfg->hyp_rope == 0u) {
+        /* The Euclidean CUDA rope kernel has no YaRN path; the curvature-aware
+         * hyp-rope kernels share the CPU effective-frequency helper. */
         why = "YaRN / extended context RoPE unsupported by CUDA trainer";
     } else if (cfg->n_layers == 0u || cfg->n_layers > WUBU_MODEL_MAX_LAYERS) {
         why = "layer count out of CUDA trainer range";
@@ -8178,9 +8203,14 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
                              ? (double)m->cfg.shell_schedule_decay : 0.0;
     tr->tangent_beta = (double)m->cfg.tangent_beta;
     tr->product_head_split = (int)m->cfg.product_head_split;
+    tr->product_euc_curv = m->cfg.product_euc_curv;
     tr->lambda_conf = (m->cfg.lambda_conf > 0.0f) ? (double)m->cfg.lambda_conf : 0.0;
     tr->rope_base = m->cfg.rope_base;
     tr->ctx_scale = m->cfg.ctx_scale;
+    tr->rope_yarn_scale = m->cfg.rope_yarn_scale;
+    tr->rope_yarn_orig_ctx = m->cfg.rope_yarn_orig_ctx;
+    tr->rope_fallback_ctx = m->cfg.ctx_len;
+    tr->rope_max_ctx = m->cfg.max_ctx;
     tr->hyp_rmsnorm = (m->cfg.hyp_rmsnorm != 0u) ? 1 : 0;
     tr->hyp_rope = (m->cfg.hyp_rope != 0u) ? 1 : 0;
     tr->hyp_qmax = 1.0 - tr->c_min_base;
