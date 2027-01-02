@@ -345,6 +345,56 @@ static void test_lorentz_under_geodesic(void)
           eg[0], eg[1], rel);
 }
 
+static void test_curv_moe_hidden(void)
+{
+    WuBuConfig cfg = ffn_tail_cfg();
+    cfg.curv_moe_experts = 4u;
+    cfg.curv_moe_topk = 2u;
+    cfg.curv_moe_hidden = 8u;
+    cfg.d_ff = 4u * 8u;
+    cfg.curv_router = 0u;
+
+    WuBuConfig bad = cfg;
+    bad.d_ff = 16u;
+    CHECK(wubu_validate_config(&bad, NULL, 0u) != 0,
+          "curv_moe_hidden mismatch must fail validation");
+
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    int rc = wubu_init(&m, &cfg, 0xC0FFEEULL);
+    CHECK(rc == 0, "curv_moe_hidden model init (%d)", rc);
+    if (rc != 0) return;
+
+    WuBuConfig implied = cfg;
+    implied.curv_moe_hidden = 0u;
+    WuBuModel m2;
+    memset(&m2, 0, sizeof(m2));
+    rc = wubu_init(&m2, &implied, 0xC0FFEEULL);
+    CHECK(rc == 0, "curv_moe implied-width init (%d)", rc);
+    if (rc == 0) {
+        CHECK(m.n_params == m2.n_params, "hidden width yields the same layout (%zu vs %zu)",
+              m.n_params, m2.n_params);
+        wubu_free(&m2);
+    }
+
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    CHECK(grad != NULL, "curv_moe_hidden grad alloc");
+    if (grad) {
+        uint8_t toks[8];
+        for (size_t i = 0u; i < 8u; i++) toks[i] = (uint8_t)(1u + i * 13u);
+        double loss = wubu_seq_forward_backward(&m, toks, 8u, grad, NULL);
+        CHECK(isfinite(loss), "curv_moe_hidden loss finite (%.6f)", loss);
+        double g_proto = 0.0;
+        if (m.lo_moe_proto != SIZE_MAX) {
+            for (size_t i = 0u; i < (size_t)cfg.curv_moe_experts * cfg.d_model; i++)
+                g_proto += fabs(grad[m.off_layers + m.lo_moe_proto + i]);
+        }
+        CHECK(g_proto > 0.0, "curv_moe_hidden router prototypes receive gradient (%.3e)", g_proto);
+        free(grad);
+    }
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_ffn_tail_grad();
@@ -354,6 +404,7 @@ int main(void)
     test_init_deterministic();
     test_resume_migration_all_on();
     test_lorentz_under_geodesic();
+    test_curv_moe_hidden();
     printf("test_all_designs_on: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

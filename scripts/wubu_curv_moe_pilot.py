@@ -77,6 +77,7 @@ def train_arm(binary, train_path, mon_val, outdir, arm, seed, args):
     if arm in ("mice", "euclid_moe"):
         cmd += ["--curv-moe-experts", str(args.experts),
                 "--curv-moe-topk", str(args.topk),
+                "--curv-moe-hidden", str(args.expert_ff),
                 "--curv-moe-balance", str(args.balance),
                 "--curv-moe-temp", str(args.temp),
                 "--curv-moe-curv", str(args.curv_init)]

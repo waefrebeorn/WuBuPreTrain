@@ -3139,6 +3139,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.ffn_topk = 0u;
     c.curv_moe_experts = 2u;
     c.curv_moe_topk = 1u;
+    c.curv_moe_hidden = 0u;
     c.curv_moe_euclid = 0u;
     c.curv_moe_temp = 1.0f;
     c.curv_moe_balance = 0.01f;
@@ -3767,7 +3768,13 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     }
     if (m->cfg.curv_moe_experts > 0u) {
         if (m->cfg.curv_moe_experts < 2u) return -1;
-        if ((m->cfg.d_ff % m->cfg.curv_moe_experts) != 0u) return -1;
+        if (m->cfg.curv_moe_hidden > 0u) {
+            /* Explicit per-expert FFN width: total FFN rows are E * hidden. */
+            if ((size_t)m->cfg.curv_moe_hidden * (size_t)m->cfg.curv_moe_experts !=
+                (size_t)m->cfg.d_ff) return -1;
+        } else if ((m->cfg.d_ff % m->cfg.curv_moe_experts) != 0u) {
+            return -1;
+        }
         if (m->cfg.curv_moe_topk == 0u) m->cfg.curv_moe_topk = 1u;
         if (m->cfg.curv_moe_topk > m->cfg.curv_moe_experts)
             m->cfg.curv_moe_topk = m->cfg.curv_moe_experts;
@@ -6833,14 +6840,16 @@ static int wubu_curv_moe_layer_setup(const WuBuModel *m, size_t p, size_t l,
     const uint32_t E = m->cfg.curv_moe_experts;
     const size_t D = m->cfg.d_model;
     const size_t F = m->cfg.d_ff;
-    if (E == 0u || D == 0u || (F % (size_t)E) != 0u) return -1;
+    const size_t Fe = m->cfg.curv_moe_hidden ? (size_t)m->cfg.curv_moe_hidden
+                                             : F / (size_t)E;
+    if (E == 0u || D == 0u || Fe == 0u || Fe * (size_t)E != F) return -1;
     if (m->lo_moe_proto == SIZE_MAX || m->lo_moe_curv == SIZE_MAX) return -1;
     wubu_curv_moe_cfg_default(mc);
     memset(mp, 0, sizeof(*mp));
     mc->n_experts = E;
     mc->top_k = m->cfg.curv_moe_topk ? m->cfg.curv_moe_topk : 1u;
     mc->dim = (uint32_t)D;
-    mc->hidden = (uint32_t)(F / (size_t)E);
+    mc->hidden = (uint32_t)Fe;
     mc->euclid = m->cfg.curv_moe_euclid;
     mc->layer_curv = layer_curv;
     mc->curv_floor = layer_curvature_floor(&m->cfg, (uint32_t)l);
@@ -18097,6 +18106,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "llb_stem_r0",           WUBU_KV_F32, &m->cfg.llb_stem_r0,          4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_experts",   WUBU_KV_U32, &m->cfg.curv_moe_experts,  4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_topk",      WUBU_KV_U32, &m->cfg.curv_moe_topk,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_moe_hidden",    WUBU_KV_U32, &m->cfg.curv_moe_hidden,   4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_euclid",    WUBU_KV_U32, &m->cfg.curv_moe_euclid,   4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_temp",      WUBU_KV_F32, &m->cfg.curv_moe_temp,     4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_balance",   WUBU_KV_F32, &m->cfg.curv_moe_balance,  4u, &n_kv);
@@ -18727,6 +18737,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 cfg.curv_moe_experts = u;
             }
             else if (!override_cfg && MATCH_KEY("curv_moe_topk"))         cfg.curv_moe_topk         = u;
+            else if (!override_cfg && MATCH_KEY("curv_moe_hidden"))       cfg.curv_moe_hidden       = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_euclid"))       cfg.curv_moe_euclid       = u;
             else if (MATCH_KEY("curv_router")) {
                 has_curv_router_kv = true;
@@ -19019,6 +19030,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 if (!has_curv_moe_experts_kv && !has_moe) {
                     cfg.curv_moe_experts = 0u;
                     cfg.curv_moe_topk = 0u;
+                    cfg.curv_moe_hidden = 0u;
                 }
                 if (!has_lorentz_readout_kv && !has_lorentz) cfg.lorentz_readout = 0u;
                 if (!has_nest_rot) cfg.nest_transition = 0u;
@@ -19718,6 +19730,17 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
     if ((cfg->d_ff & 7u) != 0u) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "d_ff=%u must be a multiple of 8", cfg->d_ff);
         return -10;
+    }
+    if (cfg->curv_moe_hidden > 0u) {
+        if (cfg->curv_moe_experts < 2u ||
+            (size_t)cfg->curv_moe_hidden * (size_t)cfg->curv_moe_experts !=
+            (size_t)cfg->d_ff) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap,
+                         "curv_moe_hidden=%u requires curv_moe_experts>=2 and d_ff == E*hidden (got E=%u d_ff=%u)",
+                         cfg->curv_moe_hidden, cfg->curv_moe_experts, cfg->d_ff);
+            return -20;
+        }
     }
     if (cfg->max_ctx > 1048576u) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "max_ctx=%u exceeds 1048576", cfg->max_ctx);

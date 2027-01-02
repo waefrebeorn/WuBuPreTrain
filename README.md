@@ -1140,3 +1140,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/c97ebac8c0.
 
 - 2027-01-02: folded into main: carry/6a97207b48.
+- 2027-01-02: `--curv-moe-hidden F` sets the per-expert FFN width of the live curvature-MoE block (`d_ff = E*F`, checkpoint key `curv_moe_hidden`, CPU+CUDA layout unchanged); MiCE stays ON by default and the RTX 5050 3-seed GPU A/B is queued in `docs/NOW.md` (`docs/CURV_MOE_PILOT.md`).
