@@ -29,7 +29,7 @@ The gradients are exact for the reported loss (finite-difference checked in
 | `WuBuConfig` | `attn_entropy_floor`, `attn_entropy_weight` |
 | `WuBuBallAttnCfg` | same two fields; `wba_forward_core` tracks stats, `wba_row_bwd` adds the hinge gradient |
 | `wubu_model.c` | `fill_attn_cfg` resolves the floor, adds `weight * hinge_mean` to the loss, accumulates `attn_collapse_rows` into `WuBuTrainStats`; checkpoint KV saves/loads `attn_entropy_floor/weight` and all-on resume enables them |
-| `wubu_attn_entropy_host.c` | `wubu_attn_entropy_floor_eff` lives in its own TU so `libwubu_gpu.a` can link it |
+| `wubu_attn_entropy.c` | `wubu_attn_entropy_floor_eff` + collapse-row telemetry live in their own TU so `libwubu_gpu.a` can link them |
 | `wubu_gpu_kernels.cu` | `wubu_t_attn_entropy_reduce_kernel` (per-head CUDA reduction, atomically adds the penalty to `d_scalar[0]`); `wubu_t_attn_row_bwd_kernel` adds the hinge gradient; stats in `WuBuGpuTrainStats` |
 | `wubu_main.c` | `--attn-entropy-floor F`, `--attn-entropy-weight W`, summary line `attn_entropy_floor=... collapse_rows=...` |
 
@@ -86,7 +86,9 @@ the merge; the branch line count was 99):
 - CUDA compile: PASS with nvcc (cu13, sm_75), `scripts/build_wubu_gpu.sh --mode cuda`
   rc 0; `scripts/wubu_gpu_link_check.sh` checked=18 unresolved=0. Device
   runtime parity is not verified on this CPU box.
-- Merge note (2027-01-02): the branch's monotonicity test exposed a fast-path
+- Merge note (2027-01-02): the CUDA backward carried the entropy hinge gradient
+  block twice (double-counted); the duplicate was removed. The branch's
+  monotonicity test also exposed a fast-path
   numerics bug (AVX2/AVX512 `fp_exp*_pd` clamped to -745, producing an
   out-of-range biased exponent and NaN softmax -> uniform fallback at large
   logits). The vector clamp is now -708 (normal range); the scalar path is
