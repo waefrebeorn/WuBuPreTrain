@@ -189,11 +189,17 @@ static void test_live_wiring(void)
     CHECK(wubu_init(&m_off, &off_cfg, 42u) == 0, "init control model");
     CHECK(m_on.cfg.fmatrix_mix == WUBU_FMATRIX_MIX_ON, "fmatrix flag kept on");
     CHECK(m_on.cfg.fmatrix_mix_block == block, "fmatrix block kept");
-    CHECK(m_on.n_params == m_off.n_params + (size_t)m_on.cfg.n_layers,
-          "fmatrix adds exactly one scalar gate per layer");
+    CHECK(m_on.n_params == m_off.n_params,
+          "fmatrix arm and dense control have equal parameter counts");
     CHECK(m_on.lo_fmatrix_gate != SIZE_MAX, "fmatrix gate slot allocated");
+    CHECK(m_off.lo_fmatrix_gate != SIZE_MAX,
+          "control arm carries the same gate slot (uniform layout)");
+    CHECK(m_on.lo_fmatrix_gate == m_off.lo_fmatrix_gate,
+          "fmatrix gate offset is identical in both arms");
     CHECK(m_on.params[m_on.off_layers + m_on.lo_fmatrix_gate] == 0.0f,
           "fmatrix gate is zero-initialised (identity-preserving)");
+    CHECK(m_off.params[m_off.off_layers + m_off.lo_fmatrix_gate] == 0.0f,
+          "control arm gate slot stays zero (unused)");
 
     double *grad = (double *)calloc(m_on.n_params, sizeof(double));
     double l_on = run_loss(&m_on, toks, 8u, grad);
@@ -222,6 +228,8 @@ static void test_live_wiring(void)
            l_on, l_offzero);
     CHECK(fabs(l_on - l_offzero) < 1e-5,
           "zero gate reproduces the removed-output-projection loss");
+    CHECK(l_on == l_offzero,
+          "zero gate reproduces the removed-output-projection loss bit-for-bit");
 
     /* Finite-difference check of the live gate gradient. */
     const size_t gi = m_on.off_layers + m_on.lo_fmatrix_gate +
@@ -345,13 +353,91 @@ static void test_legacy_checkpoint_defaults_off(void)
         if (rc == 0) {
             CHECK(lg.cfg.fmatrix_mix == WUBU_FMATRIX_MIX_OFF,
                   "legacy checkpoint keeps the F-matrix butterfly off");
-            CHECK(lg.lo_fmatrix_gate == SIZE_MAX,
-                  "legacy checkpoint allocates no fmatrix gate");
+            CHECK(lg.lo_fmatrix_gate != SIZE_MAX,
+                  "legacy checkpoint keeps the uniform gate slot layout");
+            if (lg.lo_fmatrix_gate != SIZE_MAX) {
+                CHECK(lg.params[lg.off_layers + lg.lo_fmatrix_gate] == 0.0f,
+                      "legacy checkpoint gate slot is zero");
+            }
             wubu_free(&lg);
         }
     }
     unlink(path);
     unlink(lpath);
+}
+
+static void test_power_zero(void)
+{
+    /* F^0 is the identity mapping; the config value 0 must survive wubu_init
+     * instead of being rewritten to the default power 1. */
+    float m0[4];
+    wubu_fmatrix_mix_matrix(0u, m0);
+    CHECK(m0[0] == 1.0f && m0[1] == 0.0f && m0[2] == 0.0f && m0[3] == 1.0f,
+          "F^0 is the identity matrix");
+    WuBuConfig cfg = fmatrix_test_cfg(WUBU_FMATRIX_MIX_ON, 1u);
+    cfg.fmatrix_mix_power = 0u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 5u) == 0, "init power-0 model");
+    CHECK(m.cfg.fmatrix_mix_power == 0u,
+          "power 0 is preserved through init (identity, not default 1)");
+    if (m.cfg.fmatrix_mix_power == 0u) {
+        const uint8_t toks[9] = { 65, 66, 67, 68, 69, 70, 71, 72, 73 };
+        double l0 = run_loss(&m, toks, 8u, NULL);
+        CHECK(isfinite(l0), "power-0 live forward finite");
+    }
+    wubu_free(&m);
+}
+
+static char *read_text_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)n + 1u);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    buf[got] = '\0';
+    return buf;
+}
+
+static void test_source_contracts(void)
+{
+    /* The CLI must accept --fmatrix-mix-power 0: the value 0 is the identity
+     * power, so it cannot double as the unset sentinel. */
+    char *main_src = read_text_file("src/wubu_main.c");
+    CHECK(main_src != NULL, "read src/wubu_main.c");
+    if (main_src) {
+        CHECK(strstr(main_src, "fmatrix_mix_power_cli > 0u") == NULL,
+              "CLI does not treat fmatrix power 0 as unset");
+        CHECK(strstr(main_src, "has_fmatrix_mix_power") != NULL,
+              "CLI tracks whether --fmatrix-mix-power was given");
+        free(main_src);
+    }
+
+    /* The CUDA fmatrix path runs on the host between kernel launches, so the
+     * gate scalar must be staged from device memory instead of dereferencing
+     * the cudaMalloc'd d_params array on the host. */
+    char *cu_src = read_text_file("src/wubu_gpu_kernels.cu");
+    CHECK(cu_src != NULL, "read src/wubu_gpu_kernels.cu");
+    if (cu_src) {
+        CHECK(strstr(cu_src, "const float fm_gate = tr->d_params[") == NULL,
+              "CUDA fmatrix gate is not host-dereferenced from device params");
+        const char *needle =
+            "cudaMemcpy(&fm_gate, tr->d_params + base + tr->lo_fmatrix_gate";
+        size_t copies = 0;
+        const char *p = cu_src;
+        while ((p = strstr(p, needle)) != NULL) {
+            copies++;
+            p += strlen(needle);
+        }
+        CHECK(copies >= 2u,
+              "CUDA fmatrix gate is copied device-to-host before forward and backward launches");
+        free(cu_src);
+    }
 }
 
 static void test_checkpoint_roundtrip(void)
@@ -393,6 +479,8 @@ int main(void)
     test_matrix_algebra();
     test_butterfly_gradients();
     test_live_wiring();
+    test_power_zero();
+    test_source_contracts();
     test_checkpoint_roundtrip();
     test_legacy_checkpoint_defaults_off();
     printf("pass=%d fail=%d\n", tests_run, tests_failed);

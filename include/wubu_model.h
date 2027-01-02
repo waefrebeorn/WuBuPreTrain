@@ -460,7 +460,7 @@ typedef struct WuBuModel {
     size_t         lo_w_hgate;          /* H * D when head_gate != 0 */
     size_t         lo_b_hgate;          /* H when head_gate != 0 */
     size_t         lo_vres_alpha;       /* 1 when value_res != 0 */
-    size_t         lo_fmatrix_gate;     /* 1 when fmatrix_mix != 0 (zero-init residual gate) */
+    size_t         lo_fmatrix_gate;     /* always allocated (uniform layout): zero-init residual gate, unused when fmatrix_mix is off */
     size_t         lo_res_ssm;          /* D when res_scale != 0 */
     size_t         lo_res_ffn;          /* D when res_scale != 0 */
     /* Byte-to-Patch Poincare nesting offsets (0 when patch_size <= 1) */

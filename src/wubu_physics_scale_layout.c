@@ -344,7 +344,7 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
         COPY_LAYER_FIELD(lo_b_hgate, H);
     }
     if (dm->cfg.value_res != 0u) COPY_LAYER_FIELD(lo_vres_alpha, 1u);
-    if (dm->cfg.fmatrix_mix != 0u) COPY_LAYER_FIELD(lo_fmatrix_gate, 1u);
+    COPY_LAYER_FIELD(lo_fmatrix_gate, 1u);
     if (dm->cfg.res_scale != 0u) {
         COPY_LAYER_FIELD(lo_res_ssm, D);
         COPY_LAYER_FIELD(lo_res_ffn, D);

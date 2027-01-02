@@ -30,8 +30,8 @@
 #include "wubu_euclidparam.h"
 #include "wubu_gpu_kernel_math.h"
 #include "wubu_radial_tower.h"
-#include "wubu_complex_block.h"
 #include "wubu_fmatrix_mix.h"
+#include "wubu_complex_block.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -3436,11 +3436,7 @@ static void compute_layout(WuBuModel *m)
     m->lo_w_out   = lo; lo += D * D;
     m->lo_alpha_c = lo; lo += 1;
     m->lo_ln2     = lo; lo += D;
-    if (m->cfg.fmatrix_mix != WUBU_FMATRIX_MIX_OFF) {
-        m->lo_fmatrix_gate = lo; lo += 1u;
-    } else {
-        m->lo_fmatrix_gate = SIZE_MAX;
-    }
+    m->lo_fmatrix_gate = lo; lo += 1u;
     m->lo_w_gate  = lo; lo += F * D;
     m->lo_w_up    = lo; lo += F * D;
     m->lo_w_down  = lo; lo += D * F;
@@ -3859,8 +3855,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->cfg.fmatrix_mix_block == WUBU_FMATRIX_MIX_BLOCK_LAST ||
             m->cfg.fmatrix_mix_block >= m->cfg.n_layers)
             m->cfg.fmatrix_mix_block = m->cfg.n_layers - 1u;
-        if (m->cfg.fmatrix_mix_power == 0u)
-            m->cfg.fmatrix_mix_power = WUBU_FMATRIX_MIX_POWER_DEFAULT;
+        /* fmatrix_mix_power 0 is the valid identity power; keep it as given. */
     }
     if (m->cfg.patch_size == 0u) m->cfg.patch_size = 1u;
     if (m->cfg.patch_size > WUBU_MODEL_MAX_PATCH_SIZE) m->cfg.patch_size = WUBU_MODEL_MAX_PATCH_SIZE;
@@ -4128,8 +4123,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (cfg->value_res != 0u) {
             lp[m->lo_vres_alpha] = -1.5f;
         }
-        if (cfg->fmatrix_mix != WUBU_FMATRIX_MIX_OFF && m->lo_fmatrix_gate != SIZE_MAX) {
-            /* Identity-preserving residual init: the F-matrix butterfly starts at zero. */
+        if (m->lo_fmatrix_gate != SIZE_MAX) {
+            /* Uniform layout: both arms carry the per-layer gate slot. With
+             * the butterfly off it is unused; with it on the zero value is the
+             * identity-preserving residual init. */
             lp[m->lo_fmatrix_gate] = 0.0f;
         }
         if (cfg->res_scale != 0u) {
@@ -18557,6 +18554,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "emb_unit_norm",        WUBU_KV_U32, &m->cfg.emb_unit_norm,       4u, &n_kv);
     err |= bb_append_kv(&payload, "radial_tower",         WUBU_KV_U32, &m->cfg.radial_tower,        4u, &n_kv);
     err |= bb_append_kv(&payload, "radial_tower_levels",  WUBU_KV_U32, &m->cfg.radial_tower_levels, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "fmatrix_mix",          WUBU_KV_U32, &m->cfg.fmatrix_mix,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "fmatrix_mix_block",    WUBU_KV_U32, &m->cfg.fmatrix_mix_block,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "fmatrix_mix_power",    WUBU_KV_U32, &m->cfg.fmatrix_mix_power,   4u, &n_kv);
     {
         float hyper_kv_curv_meta = m->cfg.attn_c_init;
         err |= bb_append_kv(&payload, "hyperbolic_kv_cache", WUBU_KV_U32, &m->cfg.hyperbolic_kv_cache, 4u, &n_kv);
@@ -18564,9 +18564,6 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
         err |= bb_append_kv(&payload, "hyperbolic_kv_cap",   WUBU_KV_U32, &m->cfg.hyperbolic_kv_cap,   4u, &n_kv);
         err |= bb_append_kv(&payload, "hyperbolic_kv_curv",  WUBU_KV_F32, &hyper_kv_curv_meta,         4u, &n_kv);
     }
-    err |= bb_append_kv(&payload, "fmatrix_mix",          WUBU_KV_U32, &m->cfg.fmatrix_mix,         4u, &n_kv);
-    err |= bb_append_kv(&payload, "fmatrix_mix_block",    WUBU_KV_U32, &m->cfg.fmatrix_mix_block,   4u, &n_kv);
-    err |= bb_append_kv(&payload, "fmatrix_mix_power",    WUBU_KV_U32, &m->cfg.fmatrix_mix_power,   4u, &n_kv);
     err |= bb_append_kv(&payload, "bigram_emb",           WUBU_KV_U32, &m->cfg.bigram_emb,          4u, &n_kv);
     err |= bb_append_kv(&payload, "ngram_buckets",        WUBU_KV_U32, &m->cfg.ngram_buckets,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_diff",            WUBU_KV_U32, &m->cfg.attn_diff,           4u, &n_kv);
@@ -19078,9 +19075,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
     bool     has_radial_tower_kv = false;
+    bool     has_fmatrix_mix_kv = false;
     bool     has_hyperbolic_kv = false;
     bool     has_complex_block_kv = false;
-    bool     has_fmatrix_mix_kv = false;
     bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
@@ -19582,14 +19579,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
          * feature off so their function is unchanged instead of enabling a
          * randomly initialized radial projection.  New saves always write it. */
         if (!has_radial_tower_kv) cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
-        /* Pre-hyperbolic-KV checkpoints lack the KV: keep them on the legacy
-         * sliding-window path instead of silently changing decode semantics. */
-        if (!has_hyperbolic_kv) cfg.hyperbolic_kv_cache = 0u;
-        if (!has_complex_block_kv) cfg.complex_block = 0u;
         /* Pre-F-matrix checkpoints lack the fmatrix_mix KV: keep them with the
          * fixed butterfly off so their function is unchanged instead of
          * replacing an output projection on a model that never trained it. */
         if (!has_fmatrix_mix_kv) cfg.fmatrix_mix = WUBU_FMATRIX_MIX_OFF;
+        /* Pre-hyperbolic-KV checkpoints lack the KV: keep them on the legacy
+         * sliding-window path instead of silently changing decode semantics. */
+        if (!has_hyperbolic_kv) cfg.hyperbolic_kv_cache = 0u;
+        if (!has_complex_block_kv) cfg.complex_block = 0u;
         if (!has_ball_hops_kv) {
             cfg.ball_hops = 0u;
             cfg.ball_hop_window = 0u;
@@ -19919,6 +19916,24 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
         if (legacy_tf) {
             fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; kept canonical initialization\n",
+                    path_label);
+        }
+    }
+    {
+        bool legacy_fmatrix_gate = false;
+        for (size_t r = 0; r < n_model_refs; r++) {
+            if (refs[r].is_opt || refs[r].loaded) continue;
+            size_t nlen = strlen(refs[r].name);
+            if (nlen > 13u &&
+                strcmp(refs[r].name + (nlen - 13u), ".fmatrix_gate") == 0) {
+                memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
+                refs[r].loaded = true;
+                loaded_weights++;
+                legacy_fmatrix_gate = true;
+            }
+        }
+        if (legacy_fmatrix_gate) {
+            fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks fmatrix gate tensors; zero-initialized them (unused off-arm slot / identity when on)\n",
                     path_label);
         }
     }

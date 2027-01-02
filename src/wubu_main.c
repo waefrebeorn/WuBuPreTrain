@@ -6214,10 +6214,11 @@ int main(int argc, char **argv)
     bool   hyp_rope = false;
     int    radial_tower_cli = -1;
     uint32_t radial_tower_levels_cli = 0u;
-    int    complex_block_cli = -1;
     int    fmatrix_mix_cli = -1;
     uint32_t fmatrix_mix_block_cli = WUBU_FMATRIX_MIX_BLOCK_LAST;
     uint32_t fmatrix_mix_power_cli = 0u;
+    int    has_fmatrix_mix_power = 0;
+    int    complex_block_cli = -1;
     double attn_score_softcap = 0.0;
     bool   has_attn_score_softcap = false;
     bool   head_gate = false;
@@ -7295,6 +7296,7 @@ int main(int argc, char **argv)
             int v = atoi(argv[++i]);
             if (v < 0) v = 0;
             fmatrix_mix_power_cli = (uint32_t)v;
+            has_fmatrix_mix_power = 1;
         }
         else if (strcmp(argv[i], "--attn-score-softcap") == 0 && i + 1 < argc) {
             attn_score_softcap = atof(argv[++i]);
@@ -9221,11 +9223,11 @@ int main(int argc, char **argv)
         if (has_ball_hop_geo) gpu_cfg.ball_hop_geo = (float)ball_hop_geo_cli;
         if (radial_tower_cli >= 0) gpu_cfg.radial_tower = (uint32_t)radial_tower_cli;
         if (radial_tower_levels_cli > 0u) gpu_cfg.radial_tower_levels = radial_tower_levels_cli;
-        if (complex_block_cli >= 0) gpu_cfg.complex_block = (uint32_t)complex_block_cli;
         if (fmatrix_mix_cli >= 0) gpu_cfg.fmatrix_mix = (uint32_t)fmatrix_mix_cli;
         if (fmatrix_mix_block_cli != WUBU_FMATRIX_MIX_BLOCK_LAST)
             gpu_cfg.fmatrix_mix_block = fmatrix_mix_block_cli;
-        if (fmatrix_mix_power_cli > 0u) gpu_cfg.fmatrix_mix_power = fmatrix_mix_power_cli;
+        if (has_fmatrix_mix_power) gpu_cfg.fmatrix_mix_power = fmatrix_mix_power_cli;
+        if (complex_block_cli >= 0) gpu_cfg.complex_block = (uint32_t)complex_block_cli;
         apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
@@ -9840,11 +9842,11 @@ int main(int argc, char **argv)
             if (hyp_rope) cfg.hyp_rope = 1u;
             if (radial_tower_cli >= 0) cfg.radial_tower = (uint32_t)radial_tower_cli;
             if (radial_tower_levels_cli > 0u) cfg.radial_tower_levels = radial_tower_levels_cli;
-            if (complex_block_cli >= 0) cfg.complex_block = (uint32_t)complex_block_cli;
             if (fmatrix_mix_cli >= 0) cfg.fmatrix_mix = (uint32_t)fmatrix_mix_cli;
             if (fmatrix_mix_block_cli != WUBU_FMATRIX_MIX_BLOCK_LAST)
                 cfg.fmatrix_mix_block = fmatrix_mix_block_cli;
-            if (fmatrix_mix_power_cli > 0u) cfg.fmatrix_mix_power = fmatrix_mix_power_cli;
+            if (has_fmatrix_mix_power) cfg.fmatrix_mix_power = fmatrix_mix_power_cli;
+            if (complex_block_cli >= 0) cfg.complex_block = (uint32_t)complex_block_cli;
             if (has_attn_score_softcap) cfg.attn_score_softcap = (float)attn_score_softcap;
             if (head_gate) cfg.head_gate = 1u;
             if (value_res) cfg.value_res = 1u;
