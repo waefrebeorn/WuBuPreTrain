@@ -317,3 +317,5 @@
 - 2027-01-02: folded into main: swarm-l389-math-ball-tree-memory-index-fix, swarm-l386-math-dasgupta-shell-merge-fix, swarm-l395-math-nest-power-tower-radial.
 
 - 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
+
+- 2027-01-02: folded into main: swarm-l391-math-nest-descriptor-spread-fix (merge port; tangent-flow and nest-descriptor paths both kept; gates EH/EK/EL/EM/EN/EO registered).
