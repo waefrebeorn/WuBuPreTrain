@@ -4254,6 +4254,7 @@ typedef struct {
     int      has_seed;          uint64_t seed;
     const char *ball_memory_path;
     int      has_ball_memory_clusters; uint32_t ball_memory_clusters;
+    int      has_ball_memory_beam;     uint32_t ball_memory_beam;
 } WuBuCliKvRecall;
 
 static void wubu_cli_kv_recall_write_json(const char *path,
@@ -4354,6 +4355,21 @@ static uint32_t wubu_cli_ball_memory_embed(const WuBuModel *m, const char *text,
     return used;
 }
 
+typedef struct {
+    char    *query;
+    char    *answer;
+    uint32_t target;
+} WuBuCliBallQuery;
+
+static char *wubu_cli_ball_strdup(const char *s)
+{
+    size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1u);
+    if (!out) return NULL;
+    memcpy(out, s, n + 1u);
+    return out;
+}
+
 static int wubu_cli_ball_memory_run(const WuBuModel *m, const WuBuCliKvRecall *o)
 {
     if (!m || !o || !o->ball_memory_path || !o->ball_memory_path[0]) return 2;
@@ -4364,91 +4380,134 @@ static int wubu_cli_ball_memory_run(const WuBuModel *m, const WuBuCliKvRecall *o
         return 2;
     }
     uint32_t d = m->cfg.d_model;
-    uint32_t cap = 256u;
-    double *pball = (double *)malloc(sizeof(double) * cap * d);
-    double *peuc = (double *)malloc(sizeof(double) * cap * d);
-    double *qball = (double *)malloc(sizeof(double) * cap * d);
-    double *qeuc = (double *)malloc(sizeof(double) * cap * d);
-    int32_t *target = (int32_t *)malloc(sizeof(int32_t) * cap);
-    int32_t *answer = (int32_t *)malloc(sizeof(int32_t) * cap);
-    if (!pball || !peuc || !qball || !qeuc || !target || !answer) {
-        free(pball); free(peuc); free(qball); free(qeuc);
-        free(target); free(answer);
-        fclose(f);
-        return 1;
-    }
-    uint32_t n = 0u;
-    char line[4096];
     double c = 1.0;
+    char **passages = NULL;
+    uint32_t n_pass = 0u, cap_pass = 0u;
+    WuBuCliBallQuery *queries = NULL;
+    uint32_t n_queries = 0u, cap_q = 0u;
+    char line[4096];
+    int oom = 0;
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r'))
             line[--len] = '\0';
         if (len == 0u) continue;
-        char *f1 = strchr(line, '\t');
-        const char *qtext = line;
-        size_t qlen = len;
-        const char *ptext = line;
-        size_t plen = len;
-        if (f1) {
-            char *f2 = strchr(f1 + 1, '\t');
-            *f1 = '\0';
-            qtext = line;
-            qlen = strlen(qtext);
-            if (f2) {
-                ptext = f2 + 1;
-                plen = strlen(ptext);
-            } else {
-                ptext = line;
-                plen = len;
+        char *qtext, *atext, *ptext;
+        if (wubu_ball_memory_split_line(line, &qtext, &atext, &ptext) == 0)
+            continue;
+        uint32_t pi = UINT32_MAX;
+        for (uint32_t j = 0; j < n_pass; ++j) {
+            if (strcmp(passages[j], ptext) == 0) { pi = j; break; }
+        }
+        if (pi == UINT32_MAX) {
+            if (n_pass == cap_pass) {
+                uint32_t ncap = cap_pass ? cap_pass * 2u : 64u;
+                char **np = (char **)realloc(passages, sizeof(char *) * ncap);
+                if (!np) { oom = 1; break; }
+                passages = np;
+                cap_pass = ncap;
             }
+            passages[n_pass] = wubu_cli_ball_strdup(ptext);
+            if (!passages[n_pass]) { oom = 1; break; }
+            pi = n_pass++;
         }
-        if (n == cap) {
-            cap *= 2u;
-            pball = (double *)realloc(pball, sizeof(double) * cap * d);
-            peuc = (double *)realloc(peuc, sizeof(double) * cap * d);
-            qball = (double *)realloc(qball, sizeof(double) * cap * d);
-            qeuc = (double *)realloc(qeuc, sizeof(double) * cap * d);
-            target = (int32_t *)realloc(target, sizeof(int32_t) * cap);
-            answer = (int32_t *)realloc(answer, sizeof(int32_t) * cap);
-            if (!pball || !peuc || !qball || !qeuc || !target || !answer) break;
+        if (n_queries == cap_q) {
+            uint32_t ncap = cap_q ? cap_q * 2u : 64u;
+            WuBuCliBallQuery *nq = (WuBuCliBallQuery *)realloc(
+                queries, sizeof(*queries) * ncap);
+            if (!nq) { oom = 1; break; }
+            queries = nq;
+            cap_q = ncap;
         }
-        if (wubu_cli_ball_memory_embed(m, ptext, plen, c,
-                                       pball + (size_t)n * d,
-                                       peuc + (size_t)n * d) == 0u) continue;
-        if (wubu_cli_ball_memory_embed(m, qtext, qlen, c,
-                                       qball + (size_t)n * d,
-                                       qeuc + (size_t)n * d) == 0u) continue;
-        target[n] = (int32_t)n;
-        answer[n] = (int32_t)n;
-        n++;
+        queries[n_queries].query = wubu_cli_ball_strdup(qtext);
+        queries[n_queries].answer = wubu_cli_ball_strdup(atext);
+        queries[n_queries].target = pi;
+        if (!queries[n_queries].query || !queries[n_queries].answer) {
+            oom = 1;
+            break;
+        }
+        n_queries++;
     }
     fclose(f);
+    f = NULL;
+
+    double *pball = NULL, *peuc = NULL, *qball = NULL, *qeuc = NULL;
+    int32_t *target = NULL, *answer_idx = NULL;
+    uint32_t nq = 0u;
     int rc = 0;
-    if (n < 2u) {
+    if (oom) {
+        fprintf(stderr, "ERROR: out of memory reading --ball-memory-index\n");
+        rc = 1;
+        goto cleanup;
+    }
+    if (n_pass < 2u || n_queries == 0u) {
         fprintf(stderr, "ERROR: --ball-memory-index needs at least 2 passages\n");
         rc = 2;
-    } else {
+        goto cleanup;
+    }
+    pball = (double *)malloc(sizeof(double) * (size_t)n_pass * d);
+    peuc = (double *)malloc(sizeof(double) * (size_t)n_pass * d);
+    qball = (double *)malloc(sizeof(double) * (size_t)n_queries * d);
+    qeuc = (double *)malloc(sizeof(double) * (size_t)n_queries * d);
+    target = (int32_t *)malloc(sizeof(int32_t) * (size_t)n_queries);
+    answer_idx = (int32_t *)malloc(sizeof(int32_t) * (size_t)n_queries);
+    if (!pball || !peuc || !qball || !qeuc || !target || !answer_idx) {
+        fprintf(stderr, "ERROR: out of memory for --ball-memory-index\n");
+        rc = 1;
+        goto cleanup;
+    }
+    for (uint32_t p = 0; p < n_pass; ++p) {
+        if (wubu_cli_ball_memory_embed(m, passages[p], strlen(passages[p]), c,
+                                       pball + (size_t)p * d,
+                                       peuc + (size_t)p * d) == 0u) {
+            fprintf(stderr, "ERROR: passage %u has no encodable tokens\n", p);
+            rc = 2;
+            goto cleanup;
+        }
+    }
+    for (uint32_t q = 0; q < n_queries; ++q) {
+        if (wubu_cli_ball_memory_embed(m, queries[q].query,
+                                       strlen(queries[q].query), c,
+                                       qball + (size_t)nq * d,
+                                       qeuc + (size_t)nq * d) == 0u) {
+            continue;
+        }
+        target[nq] = (int32_t)queries[q].target;
+        answer_idx[nq] = wubu_ball_memory_answer_index(
+            queries[q].answer, (const char *const *)passages, n_pass);
+        nq++;
+    }
+    if (nq == 0u) {
+        fprintf(stderr, "ERROR: --ball-memory-index had no encodable queries\n");
+        rc = 2;
+        goto cleanup;
+    }
+    {
         WuBuBallMemoryEvalCfg ecfg;
         wubu_ball_memory_eval_default_cfg(&ecfg, d);
         ecfg.k = 5u;
         ecfg.leaf_clusters = o->has_ball_memory_clusters
                            ? o->ball_memory_clusters : 8u;
-        if (ecfg.leaf_clusters > n) ecfg.leaf_clusters = n;
-        ecfg.beam = ecfg.leaf_clusters;
+        if (ecfg.leaf_clusters == 0u) ecfg.leaf_clusters = 8u;
+        if (ecfg.leaf_clusters > n_pass) ecfg.leaf_clusters = n_pass;
+        if (o->has_ball_memory_beam && o->ball_memory_beam > 0u)
+            ecfg.beam = o->ball_memory_beam;
+        if (ecfg.beam > ecfg.leaf_clusters) ecfg.beam = ecfg.leaf_clusters;
         WuBuBallMemoryReport rep;
-        if (wubu_ball_memory_eval(&ecfg, pball, qball, peuc, qeuc, n, n,
-                                  target, answer, &rep) != 0) {
+        if (wubu_ball_memory_eval(&ecfg, pball, qball, peuc, qeuc, n_pass, nq,
+                                  target, answer_idx, &rep) != 0) {
             fprintf(stderr, "ERROR: ball memory evaluation failed\n");
             rc = 1;
         } else {
-            printf("[WuBu BALL-MEMORY] passages=%u dim=%u clusters=%u "
+            printf("[WuBu BALL-MEMORY] passages=%u queries=%u dim=%u "
+                   "clusters=%u beam=%u "
                    "recall@5_ball=%.4f recall@5_flat=%.4f delta=%.4f "
                    "ci=[%.4f,%.4f] exact_ball=%.4f exact_flat=%.4f "
                    "bytes_ball=%llu bytes_flat=%llu "
                    "latency_us_ball=%.2f latency_us_flat=%.2f "
                    "energy_j_ball=%.9f energy_j_flat=%.9f win=%d\n",
-                   n, d, ecfg.leaf_clusters, rep.recall_at_k_ball,
+                   n_pass, nq, d, ecfg.leaf_clusters, ecfg.beam,
+                   rep.recall_at_k_ball,
                    rep.recall_at_k_flat, rep.recall_delta,
                    rep.recall_delta_ci_low, rep.recall_delta_ci_high,
                    rep.exact_answer_ball, rep.exact_answer_flat,
@@ -4458,8 +4517,21 @@ static int wubu_cli_ball_memory_run(const WuBuModel *m, const WuBuCliKvRecall *o
                    rep.energy_j_ball, rep.energy_j_flat, rep.win ? 1 : 0);
         }
     }
+
+cleanup:
+    if (passages) {
+        for (uint32_t p = 0; p < n_pass; ++p) free(passages[p]);
+        free(passages);
+    }
+    if (queries) {
+        for (uint32_t q = 0; q < n_queries; ++q) {
+            free(queries[q].query);
+            free(queries[q].answer);
+        }
+        free(queries);
+    }
     free(pball); free(peuc); free(qball); free(qeuc);
-    free(target); free(answer);
+    free(target); free(answer_idx);
     return rc;
 }
 
@@ -8321,6 +8393,11 @@ int main(int argc, char **argv)
             long v = atol(argv[++i]);
             kv_opts.ball_memory_clusters = (v > 0) ? (uint32_t)v : 0u;
             kv_opts.has_ball_memory_clusters = 1;
+        }
+        else if (strcmp(argv[i], "--ball-memory-beam") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            kv_opts.ball_memory_beam = (v > 0) ? (uint32_t)v : 0u;
+            kv_opts.has_ball_memory_beam = 1;
         }
         else if (strcmp(argv[i], "--kv-recall-tokens") == 0 && i + 1 < argc) {
             long v = strtol(argv[++i], NULL, 10);

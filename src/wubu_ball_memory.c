@@ -26,40 +26,41 @@ extern int wubu_cuda_ball_memory_dist(const float *pts, const float *query,
 static void euclid_insert(uint32_t *idx, double *dist, uint32_t k,
                           uint32_t cand, double d);
 
-static int bm_gpu_search(const WuBuBallMemoryIndex *idx, const double *query,
-                         uint32_t k, uint32_t *out_idx, double *out_dist)
+static int bm_gpu_rerank(const WuBuBallMemoryIndex *idx, const double *query,
+                         const uint32_t *cand, uint32_t cand_n, uint32_t k,
+                         uint32_t *out_idx, double *out_dist)
 {
 #if defined(__GNUC__)
-    if (!wubu_cuda_ball_memory_dist) return -1;
-    uint32_t n = idx->n_passages, dim = idx->dim;
-    float *pts = (float *)malloc(sizeof(float) * (size_t)n * dim);
+    if (!wubu_cuda_ball_memory_dist || cand_n == 0u) return -1;
+    uint32_t dim = idx->dim;
+    float *pts = (float *)malloc(sizeof(float) * (size_t)cand_n * dim);
     float *qf = (float *)malloc(sizeof(float) * (size_t)dim);
-    float *df = (float *)malloc(sizeof(float) * (size_t)n);
+    float *df = (float *)malloc(sizeof(float) * (size_t)cand_n);
     if (!pts || !qf || !df) {
         free(pts); free(qf); free(df);
         return -1;
     }
-    for (uint32_t i = 0; i < n; ++i)
+    for (uint32_t i = 0; i < cand_n; ++i) {
+        const double *src = idx->pts + (size_t)cand[i] * dim;
         for (uint32_t j = 0; j < dim; ++j)
-            pts[(size_t)i * dim + j] = (float)idx->pts[(size_t)i * dim + j];
+            pts[(size_t)i * dim + j] = (float)src[j];
+    }
     for (uint32_t j = 0; j < dim; ++j) qf[j] = (float)query[j];
-    int rc = wubu_cuda_ball_memory_dist(pts, qf, n, dim, (float)idx->curvature, df);
+    int rc = wubu_cuda_ball_memory_dist(pts, qf, cand_n, dim,
+                                        (float)idx->curvature, df);
     free(pts);
     free(qf);
     if (rc != 0) {
         free(df);
         return -1;
     }
-    for (uint32_t i = 0; i < k; ++i) {
-        out_idx[i] = UINT32_MAX;
-        out_dist[i] = INFINITY;
-    }
-    for (uint32_t i = 0; i < n; ++i)
-        euclid_insert(out_idx, out_dist, k, i, (double)df[i]);
+    for (uint32_t i = 0; i < cand_n; ++i)
+        euclid_insert(out_idx, out_dist, k, cand[i], (double)df[i]);
     free(df);
     return 0;
 #else
-    (void)idx; (void)query; (void)k; (void)out_idx; (void)out_dist;
+    (void)idx; (void)query; (void)cand; (void)cand_n; (void)k;
+    (void)out_idx; (void)out_dist;
     return -1;
 #endif
 }
@@ -159,39 +160,69 @@ void wubu_ball_memory_log0(const double *x, uint32_t d, double c, double *out)
     for (uint32_t i = 0; i < d; ++i) out[i] = factor * x[i];
 }
 
+/* Frechet/Karcher mean of the points on the Poincare ball: minimizes
+ * sum_i d(mu, x_i)^2. The gradient step is the Riemannian Karcher flow
+ *   mu <- exp_mu( (1/n) sum_i log_mu(x_i) )
+ * which in the Mobius ball is
+ *   mu <- mu (+) exp_0( (1/n) sum_i log_0( (-mu) (+) x_i ) )
+ * (the lambda_mu conformal factors cancel between log_mu and exp_mu). */
 int wubu_ball_memory_barycenter(const double *pts, uint32_t n, uint32_t d,
                                 double c, double *out)
 {
     if (!pts || !out || n == 0u || d == 0u) return -1;
+    if (n == 1u) {
+        memcpy(out, pts, sizeof(double) * (size_t)d);
+        wubu_ball_memory_project(out, d, c);
+        return 0;
+    }
     double *acc = (double *)calloc(d, sizeof(double));
     double *tmp = (double *)malloc(sizeof(double) * (size_t)d);
-    if (!acc || !tmp) {
-        free(acc);
-        free(tmp);
+    double *mu = (double *)malloc(sizeof(double) * (size_t)d);
+    double *neg = (double *)malloc(sizeof(double) * (size_t)d);
+    double *shift = (double *)malloc(sizeof(double) * (size_t)d);
+    double *step = (double *)malloc(sizeof(double) * (size_t)d);
+    double *next = (double *)malloc(sizeof(double) * (size_t)d);
+    if (!acc || !tmp || !mu || !neg || !shift || !step || !next) {
+        free(acc); free(tmp); free(mu); free(neg); free(shift);
+        free(step); free(next);
         return -1;
     }
-    double *cur = (double *)malloc(sizeof(double) * (size_t)d);
-    if (!cur) {
-        free(acc);
-        free(tmp);
-        return -1;
+    /* Start at exp_0 of the tangent-space average (close to the Fréchet mean). */
+    for (uint32_t j = 0; j < n; ++j) {
+        wubu_ball_memory_log0(pts + (size_t)j * d, d, c, tmp);
+        for (uint32_t i = 0; i < d; ++i) acc[i] += tmp[i];
     }
-    memset(cur, 0, sizeof(double) * (size_t)d);
-    for (uint32_t it = 0; it < 4u; ++it) {
+    for (uint32_t i = 0; i < d; ++i) acc[i] /= (double)n;
+    wubu_ball_memory_exp0(acc, d, c, mu);
+    wubu_ball_memory_project(mu, d, c);
+
+    for (uint32_t it = 0; it < 64u; ++it) {
         for (uint32_t i = 0; i < d; ++i) acc[i] = 0.0;
+        for (uint32_t i = 0; i < d; ++i) neg[i] = -mu[i];
         for (uint32_t j = 0; j < n; ++j) {
-            wubu_ball_memory_log0(pts + (size_t)j * d, d, c, tmp);
+            /* log_mu(x_j) = log_0((-mu) (+) x_j) / lambda_mu; the 1/lambda_mu
+             * cancels with the lambda_mu factor of exp_mu below. */
+            wubu_ball_memory_mobius_add(neg, pts + (size_t)j * d, d, c, shift);
+            wubu_ball_memory_log0(shift, d, c, tmp);
             for (uint32_t i = 0; i < d; ++i) acc[i] += tmp[i];
         }
         for (uint32_t i = 0; i < d; ++i) acc[i] /= (double)n;
-        wubu_ball_memory_exp0(acc, d, c, out);
-        if (wubu_ball_memory_dist(out, cur, d, c) < 1e-9) break;
-        memcpy(cur, out, sizeof(double) * (size_t)d);
+        wubu_ball_memory_exp0(acc, d, c, step);
+        wubu_ball_memory_mobius_add(mu, step, d, c, next);
+        wubu_ball_memory_project(next, d, c);
+        double delta = wubu_ball_memory_dist(next, mu, d, c);
+        memcpy(mu, next, sizeof(double) * (size_t)d);
+        if (delta < 1e-11) break;
     }
+    memcpy(out, mu, sizeof(double) * (size_t)d);
+    wubu_ball_memory_project(out, d, c);
     free(acc);
     free(tmp);
-    free(cur);
-    wubu_ball_memory_project(out, d, c);
+    free(mu);
+    free(neg);
+    free(shift);
+    free(step);
+    free(next);
     return 0;
 }
 
@@ -283,6 +314,51 @@ int wubu_ball_tree_build(WuBuBallTree *tree, uint32_t n_nodes,
         }
         tree->depth[i] = tree->depth[p] + tau;
     }
+    return 0;
+}
+
+int wubu_ball_tree_build_at(WuBuBallTree *tree, uint32_t n_nodes,
+                            const int32_t *parent, const double *pts,
+                            uint32_t dim, double curvature)
+{
+    if (!tree || !parent || !pts || n_nodes == 0u || dim == 0u ||
+        !(curvature > 0.0)) {
+        return -1;
+    }
+    memset(tree, 0, sizeof(*tree));
+    tree->n_nodes = n_nodes;
+    tree->dim = dim;
+    tree->curvature = curvature;
+    tree->parent = (int32_t *)malloc(sizeof(int32_t) * (size_t)n_nodes);
+    tree->pts = (double *)calloc((size_t)n_nodes * dim, sizeof(double));
+    tree->depth = (double *)calloc(n_nodes, sizeof(double));
+    if (!tree->parent || !tree->pts || !tree->depth) {
+        wubu_ball_tree_free(tree);
+        return -1;
+    }
+    memcpy(tree->parent, parent, sizeof(int32_t) * (size_t)n_nodes);
+    if (tree->parent[0] != -1) {
+        wubu_ball_tree_free(tree);
+        return -1;
+    }
+    memcpy(tree->pts, pts, sizeof(double) * (size_t)n_nodes * dim);
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        wubu_ball_memory_project(tree->pts + (size_t)i * dim, dim, curvature);
+    }
+    double sum_edge = 0.0;
+    for (uint32_t i = 1u; i < n_nodes; ++i) {
+        int32_t p = tree->parent[i];
+        if (p < 0 || (uint32_t)p >= i) {
+            wubu_ball_tree_free(tree);
+            return -1;
+        }
+        double edge = wubu_ball_memory_dist(tree->pts + (size_t)i * dim,
+                                            tree->pts + (size_t)p * dim,
+                                            dim, curvature);
+        tree->depth[i] = tree->depth[p] + edge;
+        sum_edge += edge;
+    }
+    tree->tau = (n_nodes > 1u) ? sum_edge / (double)(n_nodes - 1u) : 0.0;
     return 0;
 }
 
@@ -569,17 +645,6 @@ static void bm_quantize(const double *pts, uint32_t n, uint32_t dim, double c,
     }
 }
 
-static void bm_decode(const uint8_t *codes, uint32_t i, uint32_t dim, double c,
-                      uint32_t levels, double *out)
-{
-    double rmax = WUBU_BALL_MEMORY_MARGIN / sqrt(c);
-    double denom = (double)(levels - 1u);
-    const uint8_t *row = codes + (size_t)i * dim;
-    for (uint32_t j = 0; j < dim; ++j) {
-        out[j] = ((double)row[j] / denom) * 2.0 * rmax - rmax;
-    }
-}
-
 static void euclid_insert(uint32_t *idx, double *dist, uint32_t k,
                           uint32_t cand, double d)
 {
@@ -668,23 +733,37 @@ int wubu_ball_memory_build(const WuBuBallMemoryCfg *cfg,
         return -1;
     }
 
-    /* Hierarchy: root -> leaf centroids -> passages (every node on-ball). */
+    /* Hierarchy: root -> leaf centroids (at the k-means centroids) ->
+     * passages (at their ball embeddings). Every node is on-ball and the tree
+     * nodes that search traverses carry the real geometry, not a synthetic
+     * placeholder. */
     uint32_t n_nodes = 1u + k + n_passages;
     int32_t *parent = (int32_t *)malloc(sizeof(int32_t) * (size_t)n_nodes);
-    if (!parent) {
+    double *node_pts = (double *)calloc((size_t)n_nodes * dim, sizeof(double));
+    if (!parent || !node_pts) {
+        free(parent);
+        free(node_pts);
         wubu_ball_memory_free(out);
         return -1;
     }
     parent[0] = -1;
-    for (uint32_t c = 0; c < k; ++c) parent[1u + c] = 0;
+    for (uint32_t c = 0; c < k; ++c) {
+        parent[1u + c] = 0;
+        memcpy(node_pts + (size_t)(1u + c) * dim,
+               out->leaves.centroids + (size_t)c * dim,
+               sizeof(double) * (size_t)dim);
+    }
     for (uint32_t i = 0; i < n_passages; ++i) {
         uint32_t leaf = out->leaves.assign[i];
         if (leaf >= k) leaf = 0u;
         parent[1u + k + i] = (int32_t)(1u + leaf);
+        memcpy(node_pts + (size_t)(1u + k + i) * dim,
+               out->pts + (size_t)i * dim, sizeof(double) * (size_t)dim);
     }
-    int trc = wubu_ball_tree_build(&out->tree, n_nodes, parent, dim,
-                                   cfg->curvature, cfg->tau);
+    int trc = wubu_ball_tree_build_at(&out->tree, n_nodes, parent, node_pts,
+                                      dim, cfg->curvature);
     free(parent);
+    free(node_pts);
     if (trc != 0) {
         wubu_ball_memory_free(out);
         return -1;
@@ -711,11 +790,18 @@ int wubu_ball_memory_build(const WuBuBallMemoryCfg *cfg,
     for (uint32_t c = k; c > 0u; --c) out->cluster_head[c] = out->cluster_head[c - 1u];
     out->cluster_head[0] = 0u;
 
-    out->index_bytes = (uint64_t)n_passages * dim * sizeof(uint8_t)
+    /* Honest accounting of every owned buffer in the index (no undercount):
+     * passage ball embeddings + quantized codes + leaf centroids + per-point
+     * assignments + CSR links + the hierarchy (parent, node points, depth). */
+    out->index_bytes = (uint64_t)n_passages * dim * sizeof(double)
+                     + (uint64_t)n_passages * dim * sizeof(uint8_t)
+                     + (uint64_t)k * dim * sizeof(double)
+                     + (uint64_t)n_passages * sizeof(uint32_t)
+                     + (uint64_t)n_passages * sizeof(uint32_t)
+                     + (uint64_t)(k + 1u) * sizeof(uint32_t)
                      + (uint64_t)n_nodes * sizeof(int32_t)
-                     + (uint64_t)n_nodes * sizeof(float)
-                     + (uint64_t)k * dim * sizeof(float)
-                     + (uint64_t)n_passages * sizeof(uint32_t);
+                     + (uint64_t)n_nodes * dim * sizeof(double)
+                     + (uint64_t)n_nodes * sizeof(double);
     out->total_bytes = out->index_bytes;
     return 0;
 }
@@ -733,18 +819,18 @@ int wubu_ball_memory_search(const WuBuBallMemoryIndex *idx,
         out_idx[i] = UINT32_MAX;
         out_dist[i] = INFINITY;
     }
-    if (bm_gpu_search(idx, query, k, out_idx, out_dist) == 0) return 0;
     uint32_t dim = idx->dim;
     uint32_t kk = idx->leaf_clusters;
     uint32_t beam = idx->beam;
     if (beam == 0u) beam = 1u;
     if (beam > kk) beam = kk;
 
-    double *scratch = (double *)malloc(sizeof(double) * (size_t)dim);
+    /* Beam over the leaf centroids of the hierarchy. Tree node layout:
+     * 0 = root, 1..kk = deterministic k-means leaf centroids (real ball
+     * positions), 1+kk.. = the passages assigned to those leaves. */
     uint32_t *leaf_order = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)kk);
     double *leaf_dist = (double *)malloc(sizeof(double) * (size_t)kk);
-    if (!scratch || !leaf_order || !leaf_dist) {
-        free(scratch);
+    if (!leaf_order || !leaf_dist) {
         free(leaf_order);
         free(leaf_dist);
         return -1;
@@ -754,38 +840,40 @@ int wubu_ball_memory_search(const WuBuBallMemoryIndex *idx,
         leaf_dist[c] = INFINITY;
     }
     for (uint32_t c = 0; c < kk; ++c) {
-        double d = wubu_ball_memory_dist(idx->leaves.centroids + (size_t)c * dim,
-                                         query, dim, idx->curvature);
+        const double *centroid = idx->tree.pts + (size_t)(1u + c) * dim;
+        double d = wubu_ball_memory_dist(centroid, query, dim, idx->curvature);
         euclid_insert(leaf_order, leaf_dist, beam, c, d);
     }
+
+    uint32_t *cand = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)idx->n_passages);
+    if (!cand) {
+        free(leaf_order);
+        free(leaf_dist);
+        return -1;
+    }
+    uint32_t cand_n = 0u;
     for (uint32_t b = 0; b < beam; ++b) {
         uint32_t leaf = leaf_order[b];
         if (leaf == UINT32_MAX) break;
-        for (uint32_t p = idx->cluster_head[leaf]; p < idx->cluster_head[leaf + 1u]; ++p) {
-            uint32_t id = idx->cluster_next[p];
-            bm_decode(idx->codes, id, dim, idx->curvature, idx->quant_levels,
-                      scratch);
-            double d = wubu_ball_memory_dist(scratch, query, dim, idx->curvature);
-            {
-                uint32_t pos = k;
-                for (uint32_t i = 0; i < k; ++i) {
-                    if (d < out_dist[i] || (d == out_dist[i] && id < out_idx[i])) {
-                        pos = i;
-                        break;
-                    }
-                }
-                if (pos < k) {
-                    for (uint32_t i = k - 1u; i > pos; --i) {
-                        out_dist[i] = out_dist[i - 1u];
-                        out_idx[i] = out_idx[i - 1u];
-                    }
-                    out_dist[pos] = d;
-                    out_idx[pos] = id;
-                }
-            }
+        for (uint32_t p = idx->cluster_head[leaf];
+             p < idx->cluster_head[leaf + 1u]; ++p) {
+            cand[cand_n++] = idx->cluster_next[p];
         }
     }
-    free(scratch);
+
+    /* Rerank the candidate passages with exact ball distance on their exact
+     * (not quantized) embeddings. When beam covers every leaf this is the
+     * exact kNN; a narrower beam is a real hierarchical approximation. */
+    if (bm_gpu_rerank(idx, query, cand, cand_n, k, out_idx, out_dist) != 0) {
+        for (uint32_t ci = 0; ci < cand_n; ++ci) {
+            uint32_t id = cand[ci];
+            const double *pt = idx->tree.pts
+                             + (size_t)(1u + kk + id) * dim;
+            double d = wubu_ball_memory_dist(pt, query, dim, idx->curvature);
+            euclid_insert(out_idx, out_dist, k, id, d);
+        }
+    }
+    free(cand);
     free(leaf_order);
     free(leaf_dist);
     return 0;
@@ -803,9 +891,11 @@ void wubu_ball_memory_free(WuBuBallMemoryIndex *idx)
     memset(idx, 0, sizeof(*idx));
 }
 
+/* The flat control stores the same double-precision tangent embeddings it is
+ * searched with, so both arms are measured on identical element storage. */
 uint64_t wubu_ball_memory_flat_bytes(uint32_t n_passages, uint32_t dim)
 {
-    return (uint64_t)n_passages * (uint64_t)dim * (uint64_t)sizeof(float);
+    return (uint64_t)n_passages * (uint64_t)dim * (uint64_t)sizeof(double);
 }
 
 /* ---- evaluation -------------------------------------------------------- */
@@ -841,6 +931,39 @@ void wubu_ball_memory_eval_default_cfg(WuBuBallMemoryEvalCfg *cfg, uint32_t dim)
     cfg->beam = 4u;
     cfg->max_iters = 25u;
     cfg->watts = 15.0;
+}
+
+int wubu_ball_memory_split_line(char *line, char **query, char **answer,
+                                char **passage)
+{
+    if (!line || !query || !answer || !passage) return 0;
+    *query = line;
+    *answer = "";
+    *passage = line;
+    if (line[0] == '\0') return 0;
+    char *f1 = strchr(line, '\t');
+    if (!f1) return 1;
+    *f1 = '\0';
+    char *f2 = strchr(f1 + 1, '\t');
+    if (!f2) {
+        *passage = f1 + 1;
+        return 2;
+    }
+    *f2 = '\0';
+    *answer = f1 + 1;
+    *passage = f2 + 1;
+    return 3;
+}
+
+int wubu_ball_memory_answer_index(const char *answer,
+                                  const char *const *passages,
+                                  uint32_t n_passages)
+{
+    if (!answer || answer[0] == '\0' || !passages) return -1;
+    for (uint32_t p = 0; p < n_passages; ++p) {
+        if (passages[p] && strstr(passages[p], answer)) return (int)p;
+    }
+    return -1;
 }
 
 int wubu_ball_memory_eval(const WuBuBallMemoryEvalCfg *cfg,
