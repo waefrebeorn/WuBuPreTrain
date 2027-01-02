@@ -179,6 +179,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
+- 2027-01-02: Fixed backward order (Möbius translation, then ball VAE), confirmed by finite differences; Gate GI runs the new gradient test. Bisect traced test_continual_train's three failures to c9b0bba5 (8d77b866); reference values updated with the same tolerances. All designs ON; checkpoint format unchanged.
 - 2027-01-02: Completed Gate GK registration with an explicit empty GATE_DEPS entry; GK was already present in the manifest, GATE_ORDER and SCHEDULE_ORDER since 9e1845b5. check_all_headers.sh passes.
 - peer-checkpoint-key: GOAL G5 | OUTCOME win | METRIC tests/test_peer_checkpoint_key.py 6/6. Hive writer emits checkpoint_key; peer sync accepts current and legacy checkpoint fields.
 - swarm_l580_math_hyperbolic_temporal_conv: GOAL G6 | OUTCOME neutral | METRIC video_audio_next_frame_bpc unmeasured -> unmeasured (worker-reported)
