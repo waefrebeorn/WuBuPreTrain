@@ -19,7 +19,6 @@
 #define WUBU_HPQ_STREAM_MAGIC1 'H'
 #define WUBU_HPQ_STREAM_MAGIC2 'P'
 #define WUBU_HPQ_STREAM_MAGIC3 'Q'
-#define WUBU_HPQ_STREAM_HEADER 28u
 
 double wubu_hpq_geodesic(const float *a, const float *b, int D, float c)
 {
@@ -300,6 +299,8 @@ int wubu_hpq_stream_decode(const uint8_t *buf, size_t len, WuBuHPQ *q_out,
     memcpy(&cap, buf + off, 4u); off += 4u;
     memcpy(&n, buf + off, 4u); off += 4u;
     if (L <= 0 || K <= 0 || D <= 0 || n <= 0) return -1;
+    if (L > WUBU_HPQ_MAX_STAGES || K > WUBU_HPQ_MAX_CODEWORDS ||
+        D > WUBU_HPQ_MAX_DIM) return -1;
     if ((size_t)n > max_vecs) return -1;
     if (!(c > 1e-12f) || !(cap > 0.0f)) return -1;
 
@@ -309,9 +310,13 @@ int wubu_hpq_stream_decode(const uint8_t *buf, size_t len, WuBuHPQ *q_out,
     q_out->D = D;
     q_out->c = c;
     q_out->cap = cap;
-    size_t cb_floats = (size_t)L * (size_t)K * (size_t)D;
+    if ((size_t)L > SIZE_MAX / (size_t)K) { wubu_hpq_free(q_out); return -1; }
+    size_t cb_lk = (size_t)L * (size_t)K;
+    if (cb_lk > SIZE_MAX / (size_t)D) { wubu_hpq_free(q_out); return -1; }
+    size_t cb_floats = cb_lk * (size_t)D;
+    if (cb_floats > SIZE_MAX / sizeof(float)) { wubu_hpq_free(q_out); return -1; }
     size_t cb_bytes = cb_floats * sizeof(float);
-    if (len - off < cb_bytes) { wubu_hpq_free(q_out); return -1; }
+    if (cb_bytes > len - off) { wubu_hpq_free(q_out); return -1; }
     q_out->codebooks = (float *)malloc(cb_bytes);
     if (!q_out->codebooks) return -1;
     memcpy(q_out->codebooks, buf + off, cb_bytes);

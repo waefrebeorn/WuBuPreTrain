@@ -1173,6 +1173,8 @@ typedef struct {
     double   hpq_geodesic;    /* mean geodesic reconstruction distance      */
     double   hpq_bits_per_vector; /* measured CABAC stream bits per vector  */
     double   hpq_stream_bytes;    /* serialized stream bytes (incl. header) */
+    uint32_t hpq_eval_vectors;    /* vectors in the distortion/PSNR split   */
+    bool     hpq_heldout;         /* true when distortion is held-out       */
 } WuBuOmniBridgeReport;
 
 void wubu_omni_bridge_default_cfg(WuBuOmniBridgeCfg *cfg, uint32_t vocab_size);

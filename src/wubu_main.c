@@ -3171,7 +3171,8 @@ static int run_omni_bridge(const WuBuModel *model,
            "\"quant_psnr_db\":%.4f,\"zephyr_snr_db\":%.4f,\"snr_ok\":%s,"
            "\"hpq_stages\":%u,\"hpq_codewords\":%u,\"hpq_distortion\":%.9g,"
            "\"hpq_geodesic\":%.9g,\"hpq_bits_per_vector\":%.4f,"
-           "\"hpq_stream_bytes\":%.1f,"
+           "\"hpq_stream_bytes\":%.1f,\"hpq_eval_vectors\":%u,"
+           "\"hpq_heldout\":%s,"
            "\"logits_finite\":%s,\"logit_min\":%.6f,\"logit_max\":%.6f,"
            "\"logit_mean\":%.6f,\"mean_token_logprob\":%.6f,"
            "\"top1_token\":%u,\"top1_prob\":%.6f,\"top1_logprob\":%.6f,"
@@ -3181,6 +3182,7 @@ static int run_omni_bridge(const WuBuModel *model,
            br.snr_ok ? "true" : "false",
            br.hpq_stages, br.hpq_codewords, br.hpq_distortion,
            br.hpq_geodesic, br.hpq_bits_per_vector, br.hpq_stream_bytes,
+           br.hpq_eval_vectors, br.hpq_heldout ? "true" : "false",
            mr.logits_finite ? "true" : "false",
            mr.logit_min, mr.logit_max, mr.logit_mean, mr.mean_token_logprob,
            mr.top1_token, mr.top1_prob, mr.top1_logprob, mr.entropy,

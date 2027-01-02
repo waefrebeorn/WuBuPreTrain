@@ -42,6 +42,13 @@ static float rng_unit(unsigned *s)
     return (float)((rng_step(s) >> 8) & 0xFFFFFFu) / 16777216.0f;
 }
 
+static double clamp01_test(double v)
+{
+    if (v < 0.0) return 0.0;
+    if (v > 1.0) return 1.0;
+    return v;
+}
+
 /* Deterministic procedural frame generator matching WuBuMath/tools/gen_train_ppm.c */
 static void gen_frame_latents_rgb(uint8_t *rgb_out, int W, int H, int frame_num,
                                   int total_frames, int category, int seed)
@@ -291,6 +298,11 @@ static void test_omni_tile_roundtrip(void)
           "report carries latent distortion (%.6f)", rep.hpq_distortion);
     CHECK(rep.hpq_bits_per_vector > 0.0 && isfinite(rep.hpq_bits_per_vector),
           "report carries bits/vector (%.2f)", rep.hpq_bits_per_vector);
+    CHECK(rep.hpq_heldout,
+          "tile HPQ distortion is measured on a held-out split");
+    CHECK(rep.hpq_eval_vectors > 0u && rep.hpq_eval_vectors < (uint32_t)n,
+          "tile HPQ reports only the held-out vectors (%u of %d)",
+          rep.hpq_eval_vectors, n);
     int tok_ok = 1;
     for (int i = 0; i < n; i++) if (tokens[i] >= WUBU_OMNI_VOCAB_SIZE) tok_ok = 0;
     CHECK(tok_ok, "HPQ tokens inside the vocabulary");
@@ -304,14 +316,50 @@ static void test_omni_tile_roundtrip(void)
     int ln = wubu_omni_tile_to_tokens(&lcfg, frame, W, H, WUBU_MOD_IMAGE, 0u, 0u,
                                       WUBU_OMNI_VOCAB_SIZE, ltokens, 256u, &lrep);
     CHECK(ln == n, "legacy control emits the same token count (%d)", ln);
-    double legacy_mse = pow(10.0, -lrep.quant_psnr_db / 10.0);
-    printf("[metric] omni_tile hpq_mse=%.6f legacy_mse=%.6f hpq_psnr=%.3f "
-           "legacy_psnr=%.3f hpq_bits_per_vector=%.2f fp32_bits_per_vector=96.0\n",
-           rep.hpq_distortion, legacy_mse, rep.quant_psnr_db, lrep.quant_psnr_db,
-           rep.hpq_bits_per_vector);
+    /* Like-for-like control: legacy mean-RGB quant_levels error evaluated on
+     * the SAME held-out patch indices the HPQ distortion uses (i % 4 == 3). */
+    uint32_t levels = lcfg.quant_levels;
+    if (levels < 2u) levels = 2u;
+    while (levels > 2u &&
+           (uint64_t)levels * (uint64_t)levels * (uint64_t)levels >
+               (uint64_t)WUBU_OMNI_VOCAB_SIZE)
+        levels--;
+    double legacy_mse = 0.0;
+    int legacy_n = 0;
+    const int ps = (int)rep.patch_size;
+    for (int i = 0; i < 16; i++) {
+        if ((i & 3) != 3) continue;
+        int py = i / 4, px = i % 4;
+        double s[3] = { 0.0, 0.0, 0.0 };
+        for (int dy = 0; dy < ps; dy++)
+            for (int dx = 0; dx < ps; dx++) {
+                size_t o = (((size_t)(py * ps + dy)) * W +
+                            (size_t)(px * ps + dx)) * 3u;
+                s[0] += (double)frame[o + 0u];
+                s[1] += (double)frame[o + 1u];
+                s[2] += (double)frame[o + 2u];
+            }
+        for (int c = 0; c < 3; c++) {
+            double mean = s[c] / ((double)ps * (double)ps * 255.0);
+            double qv = (double)lround(clamp01_test(mean) *
+                                       (double)(levels - 1u)) /
+                        (double)(levels - 1u);
+            double df = mean - qv;
+            legacy_mse += df * df;
+            legacy_n++;
+        }
+    }
+    legacy_mse = legacy_n ? legacy_mse / (double)legacy_n : 0.0;
+    double legacy_psnr = (legacy_mse <= 1e-18)
+        ? 120.0 : 10.0 * log10(1.0 / legacy_mse);
+    printf("[metric] omni_tile hpq_heldout_mse=%.6f legacy_heldout_mse=%.6f "
+           "hpq_psnr=%.3f legacy_psnr=%.3f hpq_bits_per_vector=%.2f "
+           "fp32_bits_per_vector=96.0 eval_vectors=%u\n",
+           rep.hpq_distortion, legacy_mse, rep.quant_psnr_db, legacy_psnr,
+           rep.hpq_bits_per_vector, rep.hpq_eval_vectors);
     CHECK(rep.hpq_distortion <= legacy_mse,
-          "per-tile HPQ distortion no worse than mean-RGB quant_levels (%.6f <= %.6f)",
-          rep.hpq_distortion, legacy_mse);
+          "held-out HPQ distortion no worse than mean-RGB quant_levels "
+          "(%.6f <= %.6f)", rep.hpq_distortion, legacy_mse);
 
     /* CABAC stream encode -> decode -> RGB tile round-trip */
     uint32_t itokens[256];
@@ -334,8 +382,91 @@ static void test_omni_tile_roundtrip(void)
            rep.hpq_bits_per_vector);
     CHECK(psnr > 15.0, "tile HPQ round-trip PSNR is sane (%.2f dB)", psnr);
 
+    /* A clipped stream_cap must propagate the CABAC failure instead of
+     * reporting nominal L*log2(K) bits. */
+    uint8_t tiny[64];
+    uint32_t ttok[256];
+    WuBuOmniBridgeReport trap;
+    size_t tbytes = 0u;
+    int trc = wubu_omni_tile_hpq_encode(&cfg, frame, W, H, WUBU_OMNI_VOCAB_SIZE,
+                                        ttok, 256u, tiny, sizeof(tiny),
+                                        &tbytes, &trap);
+    CHECK(trc < 0,
+          "HPQ tile encode propagates CABAC stream_cap failure (rc=%d)", trc);
+
     free(decoded);
     free(stream);
+}
+
+/* Untrusted-stream header bounds: the tile decoder must reject a non-3D
+ * header before writing into its 3 * max_vecs buffer, and the parser must
+ * reject L/K/D beyond its caps and overflowing L*K*D. */
+static void test_hpq_stream_bounds(void)
+{
+    enum { N = 8 };
+    float pts3[N * 3];
+    unsigned s = 4242u;
+    for (int i = 0; i < N * 3; i++) pts3[i] = rng_unit(&s);
+
+    /* D=4 stream rejected by the 3-channel tile decoder. */
+    float pts4[N * 4];
+    for (int i = 0; i < N * 4; i++) pts4[i] = rng_unit(&s);
+    WuBuHPQ q4;
+    CHECK(wubu_hpq_build(pts4, N, 4, 2, 4, 0.1f, 0.999f, 2, 5u, &q4) == 0,
+          "D=4 crafted codebook builds");
+    size_t b4 = wubu_hpq_stream_bound(&q4, N);
+    uint8_t *s4 = (uint8_t *)malloc(b4);
+    size_t nb4 = 0u;
+    CHECK(s4 && wubu_hpq_stream_encode(&q4, pts4, N, s4, b4, &nb4) == 0,
+          "D=4 crafted stream encodes (%zu bytes)", nb4);
+    if (s4) {
+        uint8_t rgb[64 * 64 * 3];
+        memset(rgb, 0, sizeof(rgb));
+        int rc = wubu_omni_tile_hpq_decode(s4, nb4, 64u, 64u, 16u, 16u, rgb);
+        CHECK(rc < 0,
+              "tile HPQ decode rejects D!=3 stream before writing (rc=%d)", rc);
+        free(s4);
+    }
+    wubu_hpq_free(&q4);
+
+    /* L beyond the parser cap is rejected even with a well-formed payload. */
+    WuBuHPQ qbig;
+    CHECK(wubu_hpq_build(pts3, N, 3, WUBU_HPQ_MAX_STAGES + 1, 2, 0.1f, 0.999f,
+                         1, 5u, &qbig) == 0,
+          "L>cap codebook builds");
+    size_t bb = wubu_hpq_stream_bound(&qbig, N);
+    uint8_t *sb = (uint8_t *)malloc(bb);
+    size_t nbb = 0u;
+    CHECK(sb && wubu_hpq_stream_encode(&qbig, pts3, N, sb, bb, &nbb) == 0,
+          "L>cap stream encodes (%zu bytes)", nbb);
+    if (sb) {
+        WuBuHPQ qd;
+        float rec[N * 3];
+        int nout = 0;
+        CHECK(wubu_hpq_stream_decode(sb, nbb, &qd, rec, N, &nout) < 0,
+              "stream decode rejects L beyond WUBU_HPQ_MAX_STAGES");
+        free(sb);
+    }
+    wubu_hpq_free(&qbig);
+
+    /* Overflowing L*K*D in a crafted header is rejected, not wrapped. */
+    uint8_t bad[WUBU_HPQ_STREAM_HEADER];
+    memset(bad, 0, sizeof(bad));
+    bad[0] = 'W'; bad[1] = 'H'; bad[2] = 'P'; bad[3] = 'Q';
+    int32_t huge = 0x7fffffff;
+    int32_t one = 1;
+    float f1 = 0.1f, f2 = 0.999f;
+    memcpy(bad + 4u, &huge, 4u);
+    memcpy(bad + 8u, &huge, 4u);
+    memcpy(bad + 12u, &huge, 4u);
+    memcpy(bad + 16u, &f1, 4u);
+    memcpy(bad + 20u, &f2, 4u);
+    memcpy(bad + 24u, &one, 4u);
+    WuBuHPQ qbad;
+    float recbad[12];
+    int nb = 0;
+    CHECK(wubu_hpq_stream_decode(bad, sizeof(bad), &qbad, recbad, 4u, &nb) < 0,
+          "stream decode rejects overflowing L*K*D header");
 }
 
 static void test_omni_audio_roundtrip(void)
@@ -470,43 +601,66 @@ static void test_corpus_codec(void)
     }
     lmse /= (double)(n_test * 3);
 
-    /* G6 latent luminance recognition accuracy: binary bright/dark label taken
-     * at the training-split median luminance. fp32 latent control is exact by
-     * construction; HPQ accuracy measures how often quantization flips it. */
-    double lum_tr[512];
-    for (int i = 0; i < n_train; i++)
-        lum_tr[i] = ((double)train[(size_t)i * 3u] + (double)train[(size_t)i * 3u + 1u] +
-                     (double)train[(size_t)i * 3u + 2u]) / 3.0;
-    for (int i = 0; i < n_train; i++)
-        for (int j = i + 1; j < n_train; j++)
-            if (lum_tr[j] < lum_tr[i]) {
-                double t = lum_tr[i]; lum_tr[i] = lum_tr[j]; lum_tr[j] = t;
-            }
-    double thr = lum_tr[n_train / 2];
-    int flips = 0;
-    for (int i = 0; i < n_test; i++) {
-        double l = ((double)test[(size_t)i * 3u] + (double)test[(size_t)i * 3u + 1u] +
-                    (double)test[(size_t)i * 3u + 2u]) / 3.0;
-        double lr = ((double)rec[(size_t)i * 3u] + (double)rec[(size_t)i * 3u + 1u] +
-                     (double)rec[(size_t)i * 3u + 2u]) / 3.0;
-        if ((l > thr) != (lr > thr)) flips++;
+    /* G6 recognition: 5-way nearest-centroid classifier over the procedural
+     * motion categories. Centroids are fitted on the fp32 training split;
+     * both the fp32 latent control and the HPQ reconstruction are scored on
+     * the held-out split (chance = 0.2). */
+    double cent[5][3];
+    double cent_n[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    memset(cent, 0, sizeof(cent));
+    for (int f = 0; f < NFRAMES / 2; f++) {
+        int cat = f % 5;
+        for (int p = 0; p < NPATCH; p++) {
+            size_t base = ((size_t)f * NPATCH + (size_t)p) * 3u;
+            for (int d = 0; d < 3; d++)
+                cent[cat][d] += (double)train[base + (size_t)d];
+            cent_n[cat] += 1.0;
+        }
     }
-    double acc = 1.0 - (double)flips / (double)n_test;
+    for (int c = 0; c < 5; c++)
+        for (int d = 0; d < 3; d++) cent[c][d] /= cent_n[c];
+
+    int fp_hit = 0, hpq_hit = 0;
+    for (int i = 0; i < n_test; i++) {
+        int frame = NFRAMES / 2 + i / NPATCH;
+        int cat = frame % 5;
+        int bf = 0, bh = 0;
+        double df = 1e300, dh = 1e300;
+        for (int c = 0; c < 5; c++) {
+            double sf = 0.0, sh = 0.0;
+            for (int d = 0; d < 3; d++) {
+                double af = (double)test[(size_t)i * 3u + (size_t)d] - cent[c][d];
+                double ah = (double)rec[(size_t)i * 3u + (size_t)d] - cent[c][d];
+                sf += af * af;
+                sh += ah * ah;
+            }
+            if (sf < df) { df = sf; bf = c; }
+            if (sh < dh) { dh = sh; bh = c; }
+        }
+        if (bf == cat) fp_hit++;
+        if (bh == cat) hpq_hit++;
+    }
+    double fp_acc = (double)fp_hit / (double)n_test;
+    double hpq_acc = (double)hpq_hit / (double)n_test;
 
     double bits = 8.0 * (double)nbytes / (double)n_test;
     printf("[metric] corpus_codec bits_per_vector=%.3f fp32_bits=96.0 "
            "quant_levels6_bits=%.2f mse=%.6f legacy_mse=%.6f "
-           "recognition_acc=%.4f (fp32=1.0000) n_test=%d\n",
-           bits, 3.0 * log2(6.0), mse, lmse, acc, n_test);
+           "fp32_recognition_acc=%.4f hpq_recognition_acc=%.4f (chance=0.20) "
+           "n_test=%d\n",
+           bits, 3.0 * log2(6.0), mse, lmse, fp_acc, hpq_acc, n_test);
 
     CHECK(bits * 2.0 <= 96.0,
           "corpus HPQ >=2x lower latent bytes than fp32 (%.2f bits)", bits);
     CHECK(mse <= lmse,
           "corpus HPQ distortion no worse than quant_levels control (%.6f <= %.6f)",
           mse, lmse);
-    CHECK(acc >= 0.995,
-          "G6 latent recognition accuracy drop <= 0.5pp vs fp32 control (%.4f)",
-          acc);
+    CHECK(fp_acc >= 0.6,
+          "fp32 latent control recognizes categories above chance (%.4f)",
+          fp_acc);
+    CHECK(hpq_acc >= fp_acc - 0.05,
+          "HPQ recognition within 5 pp of the fp32 control (%.4f vs %.4f)",
+          hpq_acc, fp_acc);
 
     wubu_hpq_free(&q);
     wubu_hpq_free(&qd);
@@ -519,6 +673,7 @@ int main(void)
 {
     printf("=== WuBu HPQ (hyperbolic residual VQ + CABAC) Gate ===\n");
     test_hpq_core();
+    test_hpq_stream_bounds();
     test_omni_tile_roundtrip();
     test_omni_audio_roundtrip();
     test_corpus_codec();

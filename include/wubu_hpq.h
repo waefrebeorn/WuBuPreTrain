@@ -23,6 +23,15 @@ typedef struct {
     float *codebooks; /* [L, K, D]                                    */
 } WuBuHPQ;
 
+/* Hard bounds enforced on anything read from an untrusted stream header.
+ * They match the CUDA kernel's stack budget (WUBU_HPQ_KERNEL_MAX_D) and keep
+ * the codebook size (L*K*D) and context table (L*ceil(log2 K)) bounded. */
+#define WUBU_HPQ_MAX_STAGES     64
+#define WUBU_HPQ_MAX_CODEWORDS  4096
+#define WUBU_HPQ_MAX_DIM        256
+/* Serialized stream header: 4-byte magic + L,K,D,c,cap,n (6 x 4 bytes). */
+#define WUBU_HPQ_STREAM_HEADER  28u
+
 /* Build the staged codebook from n points (n*D floats).
  * curvature is the Poincare c (> 0); cap_frac is the ball radius cap as a
  * fraction of 1/sqrt(c) (e.g. 0.999); iters is the k-means refinement count. */

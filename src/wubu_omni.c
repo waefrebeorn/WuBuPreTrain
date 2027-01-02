@@ -8,6 +8,7 @@
 #include "wubu_register.h"
 #include "wubu_vision.h"
 #include "wubu_hpq.h"
+#include "wubu_gpu_backend.h"
 
 #include <math.h>
 #include <float.h>
@@ -9311,9 +9312,43 @@ static int omni_tile_hpq_emit(const WuBuOmniBridgeCfg *cfg,
     float curvature = cfg->hpq_curvature > 0.0f ? cfg->hpq_curvature : 1.0f;
     float cap_frac = cfg->hpq_cap_frac > 0.0f ? cfg->hpq_cap_frac : 0.999f;
 
+    /* Train the codebook on a deterministic training split and evaluate the
+     * reported distortion/PSNR on the held-out vectors. Without a split the
+     * headline is a codebook-leak in-sample fit that cannot be compared with
+     * a held-out-style control. Tiles with fewer than 4 vectors cannot hold
+     * anything out and are flagged hpq_heldout=false. */
+    float *train_buf = NULL;
+    const float *train_pts = tl.latents;
+    int n_train = n;
+    int have_holdout = (n >= 4);
+    if (have_holdout) {
+        train_buf = (float *)malloc(sizeof(float) * 3u * (size_t)n);
+        if (!train_buf) {
+            omni_tile_latents_free(&tl);
+            return -1;
+        }
+        int nt = 0;
+        for (int i = 0; i < n; i++) {
+            if ((i & 3) == 3) continue;
+            memcpy(train_buf + (size_t)nt * 3u, tl.latents + (size_t)i * 3u,
+                   sizeof(float) * 3u);
+            nt++;
+        }
+        if (nt <= 0) {
+            free(train_buf);
+            omni_tile_latents_free(&tl);
+            return -1;
+        }
+        train_pts = train_buf;
+        n_train = nt;
+    }
+
     WuBuHPQ q;
-    if (wubu_hpq_build(tl.latents, n, 3, (int)L, (int)K, curvature, cap_frac,
-                       (int)cfg->hpq_iters, 42u, &q) != 0) {
+    int q_rc = wubu_hpq_build(train_pts, n_train, 3, (int)L, (int)K,
+                              curvature, cap_frac, (int)cfg->hpq_iters,
+                              42u, &q);
+    free(train_buf);
+    if (q_rc != 0) {
         omni_tile_latents_free(&tl);
         return -1;
     }
@@ -9327,18 +9362,34 @@ static int omni_tile_hpq_emit(const WuBuOmniBridgeCfg *cfg,
         return -1;
     }
 
+    /* Live dispatch: CUDA kernels when the active backend is CUDA, CPU
+     * otherwise (wubu_gpu_hpq_* owns the dispatch). */
+    WuBuGpuHpqConfig gcfg;
+    gcfg.L = (int)L;
+    gcfg.K = (int)K;
+    gcfg.D = 3;
+    gcfg.curvature = q.c;
+    gcfg.cap = q.cap;
+    gcfg.codebooks = q.codebooks;
+    if (wubu_gpu_hpq_encode_f32(&gcfg, tl.latents, n, codes) != 0 ||
+        wubu_gpu_hpq_decode_f32(&gcfg, codes, n, rec) != 0) {
+        free(codes); free(rec);
+        wubu_hpq_free(&q);
+        omni_tile_latents_free(&tl);
+        return -1;
+    }
+
     double mse = 0.0, geo = 0.0;
+    int n_eval = 0;
     for (int i = 0; i < n; i++) {
-        int *c = codes + (size_t)i * L;
+        const int *c = codes + (size_t)i * L;
+        uint64_t id = 0u;
+        for (uint32_t l = 0u; l < L; l++)
+            id = id * (uint64_t)K + (uint64_t)c[l];
+        tokens_out[i] = (uint32_t)(id % (uint64_t)vocab_size);
+        if (have_holdout && (i & 3) != 3) continue;
         const float *lat = tl.latents + (size_t)i * 3u;
-        float *r = rec + (size_t)i * 3u;
-        if (wubu_hpq_encode(&q, lat, c) != 0) {
-            free(codes); free(rec);
-            wubu_hpq_free(&q);
-            omni_tile_latents_free(&tl);
-            return -1;
-        }
-        wubu_hpq_decode(&q, c, r);
+        const float *r = rec + (size_t)i * 3u;
         double s = 0.0;
         for (int d = 0; d < 3; d++) {
             double df = (double)lat[d] - (double)r[d];
@@ -9346,28 +9397,42 @@ static int omni_tile_hpq_emit(const WuBuOmniBridgeCfg *cfg,
         }
         mse += s / 3.0;
         geo += wubu_hpq_geodesic(lat, r, 3, curvature);
-        uint64_t id = 0u;
-        for (uint32_t l = 0u; l < L; l++) id = id * (uint64_t)K + (uint64_t)c[l];
-        tokens_out[i] = (uint32_t)(id % (uint64_t)vocab_size);
+        n_eval++;
     }
-    mse /= (double)n;
-    geo /= (double)n;
+    if (n_eval <= 0) {
+        free(codes); free(rec);
+        wubu_hpq_free(&q);
+        omni_tile_latents_free(&tl);
+        return -1;
+    }
+    mse /= (double)n_eval;
+    geo /= (double)n_eval;
 
+    /* CABAC stream. A clipped/failed encode must fail the call: silently
+     * falling back to nominal L*log2(K) bits would mislabel the report. */
     size_t sbytes = 0u;
+    int stream_rc = -1;
     if (stream_out && stream_cap > 0u) {
         size_t bound = wubu_hpq_stream_bound(&q, n);
-        if (bound > stream_cap) bound = stream_cap;
-        if (wubu_hpq_stream_encode(&q, tl.latents, n, stream_out, bound, &sbytes) != 0)
-            sbytes = 0u;
+        if (bound <= stream_cap &&
+            wubu_hpq_stream_encode(&q, tl.latents, n, stream_out, bound,
+                                   &sbytes) == 0)
+            stream_rc = 0;
     } else {
         size_t bound = wubu_hpq_stream_bound(&q, n);
         uint8_t *scratch = (uint8_t *)malloc(bound);
         if (scratch) {
             if (wubu_hpq_stream_encode(&q, tl.latents, n, scratch, bound,
-                                       &sbytes) != 0)
-                sbytes = 0u;
+                                       &sbytes) == 0)
+                stream_rc = 0;
             free(scratch);
         }
+    }
+    if (stream_rc != 0 || sbytes == 0u) {
+        free(codes); free(rec);
+        wubu_hpq_free(&q);
+        omni_tile_latents_free(&tl);
+        return -1;
     }
     if (stream_bytes_out) *stream_bytes_out = sbytes;
 
@@ -9383,10 +9448,10 @@ static int omni_tile_hpq_emit(const WuBuOmniBridgeCfg *cfg,
         report->hpq_codewords = K;
         report->hpq_distortion = mse;
         report->hpq_geodesic = geo;
-        report->hpq_bits_per_vector = (sbytes > 0u)
-            ? (8.0 * (double)sbytes / (double)n)
-            : (double)wubu_hpq_bits_per_vector(&q);
+        report->hpq_bits_per_vector = 8.0 * (double)sbytes / (double)n;
         report->hpq_stream_bytes = (double)sbytes;
+        report->hpq_eval_vectors = (uint32_t)n_eval;
+        report->hpq_heldout = have_holdout ? true : false;
     }
 
     free(codes);
@@ -9595,6 +9660,14 @@ int wubu_omni_tile_hpq_decode(const uint8_t *stream, size_t stream_bytes,
 {
     if (!stream || stream_bytes == 0u || !rgb_out || H == 0u || W == 0u)
         return -1;
+    /* The destination is a 3-channel patch-mean buffer (3 * max_vecs
+     * floats). Reject any stream whose header dimension is not 3 before the
+     * decoder writes with stride D into that buffer. Header layout: magic(4),
+     * L(4), K(4), D(4), ... so D lives at offset 12. */
+    if (stream_bytes < WUBU_HPQ_STREAM_HEADER) return -1;
+    int32_t hdr_dim = 0;
+    memcpy(&hdr_dim, stream + 12u, 4u);
+    if (hdr_dim != 3) return -1;
     uint32_t ps = patch_size > 0u ? patch_size : 16u;
     uint32_t am = align_multiple > 0u ? align_multiple : ps;
     uint32_t ah = 0u, aw = 0u;
