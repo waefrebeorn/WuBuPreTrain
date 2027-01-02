@@ -238,3 +238,23 @@ Measured (tiny preset, seed 42, 16 tokens): stream/seq `logits_parity_max_abs`
 0.356 -> 4.77e-7; Gate P Omni probes wav 0.494 -> 1.07e-4, rgb 0.532 -> 9.54e-7
 (threshold 1e-3 unchanged). `test_omni_bridge` 30/0, `test_ball_ssm` 267/0,
 `test_standards_gate` 71/71.
+
+## Gate CN fixes (2027-01-02)
+
+- `wubu_save` wrote no `tangent_flow` / `tangent_flow_rank` KVs and the loader
+  did not read them, so a checkpoint saved from a zeroed config (tangent flow
+  off) reloaded with the preset default (on, rank 8), gaining two phantom
+  `L*.tangent_flow` tensors and a mismatched optimizer element count. Both KVs
+  (plus gain) are now saved and restored.
+- `wubu_init()` sanitises `m->cfg` (e.g. `attn_window` defaults to `ctx_len`
+  when `ssm_mask` is on) but the init loop read the caller's `cfg`, so the
+  attention tensors (`L*.attn_ln`, `w_q..w_o`, `alpha_c_attn`, `log_beta_attn`)
+  stayed exactly zero on the all-on preset. `cfg` is rebound to `&m->cfg`
+  after sanitisation, so they are seeded (ln_attn=1 etc.).
+- The two streaming-parity checks in Gate CN now pass the model's
+  `cfg.n_loops` to `wubu_seq_logits` (the preset loops twice) and the
+  warm-load tensor count expects the all-on manifest (37 per-layer tensors,
+  78 for a 2-layer model).
+- The Z-loss + geodesic-RoPE FD check uses the smooth dense corpus config
+  (zeroed `WuBuConfig` + the fields under test) because the all-on preset
+  mixes top-1 MoE argmax routing where a central FD is undefined.

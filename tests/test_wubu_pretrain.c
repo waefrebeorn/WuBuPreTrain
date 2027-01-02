@@ -1235,8 +1235,11 @@ static void test_wubu_atomic_ball_attention(void)
     size_t loaded = 0, total = 0;
     CHECK(wubu_load_warm(&mw, ck0, &warm, &loaded, &total) == 0,
           "WuBu warm-load into attn model");
-    size_t nt0 = 4u + (size_t)cfg0.n_layers * 12u;
-    size_t nt1 = 4u + (size_t)warm.n_layers * 19u;
+    /* All-on preset: 37 per-layer tensors (attention, Ball-SSM, MoE, curvature
+     * router, nest rotation, tangent flow, ...), so both sides carry
+     * 4 global + n_layers * 37 tensors. */
+    size_t nt0 = 4u + (size_t)cfg0.n_layers * 37u;
+    size_t nt1 = 4u + (size_t)warm.n_layers * 37u;
     CHECK(loaded == nt0 && total == nt1,
           "WuBu warm-load copied matching tensors (%zu/%zu)", loaded, total);
 
@@ -1318,7 +1321,12 @@ static void test_pretrain_core_upgrades(void)
 
     /* 2. Logit Z-Loss: exact analytical gradient via central FD (< 1e-4) + pure-CE --eval exclusion */
     {
-        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        /* Smooth-subset config: the all-on preset mixes top-1 MoE argmax routing
+         * and stop-gradient readouts, where a central FD is undefined
+         * (docs/ALL_DESIGNS_ON.md).  Keep only the dense geometry the FD covers. */
+        WuBuConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.vocab_size = 256u;
         cfg.n_layers = 2u; cfg.d_model = 16u; cfg.n_heads = 4u; cfg.d_ff = 32u; cfg.ctx_len = 12u;
         cfg.z_loss = 0.05f;
         cfg.rope_base = 5000.0f;
