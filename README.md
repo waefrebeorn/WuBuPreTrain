@@ -1132,6 +1132,8 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
 
+- 2027-01-02: fused 2x2 complex block GEMM for the attention query projection (`--complex-block`, ALL-ON default, CPU+CUDA, Gate FP parity vs the real 4x4 control, GPU A/B queued): [docs/COMPLEX_BLOCK_GEMM.md](docs/COMPLEX_BLOCK_GEMM.md).
+
 - 2027-01-02: folded into main: swarm-l499-port-9c31065b, swarm-l491-wizard-distill-allon-rollback-fix.
 
 - 2027-01-02: folded into main: carry/c97ebac8c0.

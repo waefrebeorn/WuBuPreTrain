@@ -6014,6 +6014,8 @@ struct WuBuGpuTrainer {
     double hop_tau, hop_geo, hop_limit;
     size_t lo_ln_attn, lo_w_q, lo_w_k, lo_w_v, lo_w_o;
     size_t lo_alpha_c_attn, lo_log_beta_attn;
+    int complex_on;
+    size_t lo_complex_q;
     float *d_attn_scr;       /* L * attn_layer_floats */
     double *d_attn_dbl;      /* L * attn_layer_doubles */
     double attn_entropy_floor;  /* per-head entropy floor (nats); 0 = off */
@@ -6368,6 +6370,123 @@ static int wubu_cuda_dev_gemm(const float *dA, const float *dB, float *dC,
 
 #define WUBU_CUDA_GRID(n, block) \
     (unsigned int)(((size_t)(n) + (size_t)(block) - 1u) / (size_t)(block))
+
+__global__ void wubu_complex_block_gemm_kernel(const float *X, const float *W,
+                                               float *Y, size_t rows,
+                                               size_t D, int accumulate)
+{
+    size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t nb_out = D / 4u;
+    if (nb_out == 0u || idx >= rows * nb_out) return;
+    const size_t r = idx / nb_out;
+    const size_t ob = idx % nb_out;
+    const size_t nb_in = D / 4u;
+    const float *xr = X + r * D;
+    float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+    for (size_t ib = 0; ib < nb_in; ib++) {
+        const float *g = W + (ob * nb_in + ib) * 8u;
+        const float *v = xr + ib * 4u;
+        y0 += g[0]*v[0] - g[1]*v[1] + g[2]*v[2] - g[3]*v[3];
+        y1 += g[1]*v[0] + g[0]*v[1] + g[3]*v[2] + g[2]*v[3];
+        y2 += g[4]*v[0] - g[5]*v[1] + g[6]*v[2] - g[7]*v[3];
+        y3 += g[5]*v[0] + g[4]*v[1] + g[7]*v[2] + g[6]*v[3];
+    }
+    float *yr = Y + r * D + ob * 4u;
+    if (accumulate) {
+        yr[0] += y0; yr[1] += y1; yr[2] += y2; yr[3] += y3;
+    } else {
+        yr[0] = y0; yr[1] = y1; yr[2] = y2; yr[3] = y3;
+    }
+}
+
+__global__ void wubu_complex_block_bwd_dx_kernel(const float *DY, const float *W,
+                                                 float *DX, size_t rows, size_t D)
+{
+    size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t nb = D / 4u;
+    if (nb == 0u || idx >= rows * nb) return;
+    const size_t r = idx / nb;
+    const size_t ib = idx % nb;
+    const float *dr = DY + r * D;
+    float *xr = DX + r * D + ib * 4u;
+    float dx0 = 0.0f, dx1 = 0.0f, dx2 = 0.0f, dx3 = 0.0f;
+    for (size_t ob = 0; ob < nb; ob++) {
+        const float *g = W + (ob * nb + ib) * 8u;
+        const float d0 = dr[ob * 4u + 0u], d1 = dr[ob * 4u + 1u];
+        const float d2 = dr[ob * 4u + 2u], d3 = dr[ob * 4u + 3u];
+        dx0 += g[0]*d0 + g[1]*d1 + g[4]*d2 + g[5]*d3;
+        dx1 += -g[1]*d0 + g[0]*d1 - g[5]*d2 + g[4]*d3;
+        dx2 += g[2]*d0 + g[3]*d1 + g[6]*d2 + g[7]*d3;
+        dx3 += -g[3]*d0 + g[2]*d1 - g[7]*d2 + g[6]*d3;
+    }
+    const float old0 = xr[0], old1 = xr[1], old2 = xr[2], old3 = xr[3];
+    xr[0] = old0 + dx0; xr[1] = old1 + dx1;
+    xr[2] = old2 + dx2; xr[3] = old3 + dx3;
+}
+
+__global__ void wubu_complex_block_bwd_dw_kernel(const float *X, const float *DY,
+                                                 float *DW, size_t rows, size_t D,
+                                                 int accumulate)
+{
+    size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t nb = D / 4u;
+    if (nb == 0u || idx >= nb * nb) return;
+    const size_t ob = idx / nb;
+    const size_t ib = idx % nb;
+    float dg[8] = {0,0,0,0,0,0,0,0};
+    for (size_t r = 0; r < rows; r++) {
+        const float *dr = DY + r * D + ob * 4u;
+        const float *xr = X + r * D + ib * 4u;
+        const float d0 = dr[0], d1 = dr[1], d2 = dr[2], d3 = dr[3];
+        const float v0 = xr[0], v1 = xr[1], v2 = xr[2], v3 = xr[3];
+        dg[0] += d0 * v0 + d1 * v1;
+        dg[1] += -d0 * v1 + d1 * v0;
+        dg[2] += d0 * v2 + d1 * v3;
+        dg[3] += -d0 * v3 + d1 * v2;
+        dg[4] += d2 * v0 + d3 * v1;
+        dg[5] += -d2 * v1 + d3 * v0;
+        dg[6] += d2 * v2 + d3 * v3;
+        dg[7] += -d2 * v3 + d3 * v2;
+    }
+    float *dst = DW + idx * 8u;
+    if (accumulate) {
+        for (int k = 0; k < 8; k++) dst[k] += dg[k];
+    } else {
+        for (int k = 0; k < 8; k++) dst[k] = dg[k];
+    }
+}
+
+static int wubu_cuda_complex_block_gemm(const float *dX, const float *dW,
+                                        float *dY, size_t rows, size_t D,
+                                        int accumulate)
+{
+    if (rows == 0u || D == 0u || (D % 4u) != 0u) return 0;
+    const size_t nb = D / 4u;
+    unsigned int block = 128u;
+    unsigned int grid = WUBU_CUDA_GRID(rows * nb, block);
+    wubu_complex_block_gemm_kernel<<<grid, block>>>(dX, dW, dY, rows, D, accumulate);
+    return cuda_launch_checked();
+}
+
+static int wubu_cuda_complex_block_backward(const float *dX, const float *dW,
+                                            const float *dY, float *dDX,
+                                            float *dDW, size_t rows, size_t D,
+                                            int acc_dx, int acc_dw)
+{
+    if (rows == 0u || D == 0u || (D % 4u) != 0u) return 0;
+    const size_t nb = D / 4u;
+    unsigned int block = 128u;
+    if (acc_dx) {
+        unsigned int grid = WUBU_CUDA_GRID(rows * nb, block);
+        wubu_complex_block_bwd_dx_kernel<<<grid, block>>>(dY, dW, dDX, rows, D);
+        if (cuda_launch_checked() != 0) return -1;
+    }
+    if (dDW) {
+        unsigned int grid = WUBU_CUDA_GRID(nb * nb, block);
+        wubu_complex_block_bwd_dw_kernel<<<grid, block>>>(dX, dY, dDW, rows, D, acc_dw);
+    }
+    return cuda_launch_checked();
+}
 
 static int wubu_cuda_adamw_seg(WuBuGpuTrainer *tr, const float *grad,
                                size_t off, size_t len,
@@ -8254,6 +8373,11 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                    D, D, D, 1.0f, 0.0f) != 0) return -1;
             if (wubu_cuda_dev_gemm(ap.xn_a, w_v, ap.Uv, rows, D, D, false, true,
                                    D, D, D, 1.0f, 0.0f) != 0) return -1;
+            if (tr->complex_on) {
+                if (wubu_cuda_complex_block_gemm(ap.xn_a,
+                        tr->d_params + base + tr->lo_complex_q,
+                        ap.Uq, rows, D, 1) != 0) return -1;
+            }
             wubu_t_attn_lift_kernel<<<WUBU_CUDA_GRID(rows * H, 256u), 256u>>>(
                 ap.Uq, ap.q, rows, H, DH, (float)ac, (float)tr->attn_tau, 0.998f,
                 tr->d_scalar + 1);
@@ -8919,6 +9043,13 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                    1.0f, 1.0f) != 0) return -1;
             if (wubu_cuda_dev_gemm(ap.dUqF, w_q, ap.dxn, rows, D, D, false, false,
                                    D, D, D, 1.0f, 0.0f) != 0) return -1;
+            if (tr->complex_on) {
+                if (wubu_cuda_complex_block_backward(ap.xn_a,
+                        tr->d_params + base + tr->lo_complex_q,
+                        ap.dUqF, ap.dxn,
+                        tr->d_grad + base + tr->lo_complex_q,
+                        rows, D, 1, 1) != 0) return -1;
+            }
             if (wubu_cuda_dev_gemm(ap.dUkF, w_k, ap.dxn, rows, D, D, false, false,
                                    D, D, D, 1.0f, 1.0f) != 0) return -1;
             if (wubu_cuda_dev_gemm(ap.dUvF, w_v, ap.dxn, rows, D, D, false, false,
@@ -9572,6 +9703,8 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->lo_w_o = m->lo_w_o;
     tr->lo_alpha_c_attn = m->lo_alpha_c_attn;
     tr->lo_log_beta_attn = m->lo_log_beta_attn;
+    tr->complex_on = (m->cfg.complex_block != 0u && m->lo_complex_q != SIZE_MAX) ? 1 : 0;
+    tr->lo_complex_q = m->lo_complex_q;
     if (tr->attn_on) {
         size_t win_eff = (tr->T < tr->attn_W) ? tr->T : tr->attn_W;
         tr->attn_use_nest = (tr->attn_rho > 0.0 && tr->T > tr->attn_W) ? 1 : 0;

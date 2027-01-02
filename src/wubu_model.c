@@ -27,6 +27,7 @@
 #include "wubu_euclidparam.h"
 #include "wubu_gpu_kernel_math.h"
 #include "wubu_radial_tower.h"
+#include "wubu_complex_block.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -3056,6 +3057,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.orth_inject = 0u;
     c.res_init_scale = 0u;
     c.attn_qk_norm = 0u;
+    c.complex_block = 1u;
     c.attn_score_softcap = 0.0f;
     c.head_gate = 0u;
     c.value_res = 0u;
@@ -3505,6 +3507,13 @@ static void compute_layout(WuBuModel *m)
     } else {
         m->lo_nest_desc = SIZE_MAX;
     }
+    if (m->cfg.complex_block != 0u && m->cfg.attn_window > 0u &&
+        wubu_complex_block_weight_count(D, D) > 0u) {
+        m->lo_complex_q = lo;
+        lo += wubu_complex_block_weight_count(D, D);
+    } else {
+        m->lo_complex_q = SIZE_MAX;
+    }
     m->layer_stride = lo;
 
     size_t off = 0;
@@ -3706,6 +3715,9 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         m->cfg.ngram_buckets = WUBU_MODEL_MAX_NGRAM_BUCKETS;
     if (m->cfg.radial_tower > WUBU_RADIAL_TOWER_LEARNED)
         m->cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
+    if (m->cfg.complex_block != 0u &&
+        (m->cfg.attn_window == 0u || (m->cfg.d_model % 4u) != 0u))
+        m->cfg.complex_block = 0u;
     if (m->cfg.radial_tower != WUBU_RADIAL_TOWER_OFF) {
         if (m->cfg.radial_tower_levels == 0u) m->cfg.radial_tower_levels = 4u;
         if (m->cfg.radial_tower_levels > WUBU_RADIAL_TOWER_MAX_LEVELS)
@@ -4056,6 +4068,9 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                 w_v[i] = (float)(rng_normal(&rng) * s_d * 0.7);
                 w_o[i] = (float)(rng_normal(&rng) * s_res);
             }
+            if (m->lo_complex_q != SIZE_MAX)
+                memset(lp + m->lo_complex_q, 0,
+                       wubu_complex_block_weight_count(D, D) * sizeof(float));
             double c_lo = (double)cfg->attn_c_min;
             double c_hi = (double)cfg->attn_c_max;
             double c_target = (double)cfg->attn_c_init;
@@ -7972,6 +7987,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         } else if (!layer_ssm && attn_on) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
+            if (m->lo_complex_q != SIZE_MAX) acfg.complex_q = lp + m->lo_complex_q;
             if (m->cfg.attn_qk_norm != 0u) acfg.qk_scale = lp + m->lo_qk_scale_attn;
             if (m->lo_diff_lambda_attn != SIZE_MAX) {
                 acfg.attn_diff    = 1;
@@ -9641,6 +9657,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         } else if (attn_on && attn_caches && attn_caches[sscr]) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
+            if (m->lo_complex_q != SIZE_MAX) {
+                acfg.complex_q = lp + m->lo_complex_q;
+                acfg.d_complex_q = glp + m->lo_complex_q;
+            }
             if (m->cfg.attn_qk_norm != 0u) {
                 acfg.qk_scale   = lp + m->lo_qk_scale_attn;
                 acfg.d_qk_scale = glp + m->lo_qk_scale_attn;
@@ -15367,6 +15387,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         } else if (!layer_ssm && m->cfg.attn_window > 0u && st->attn_slots) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
+            if (m->lo_complex_q != SIZE_MAX) acfg.complex_q = lp + m->lo_complex_q;
             if (m->cfg.attn_qk_norm != 0u) acfg.qk_scale = lp + m->lo_qk_scale_attn;
             if (m->lo_diff_lambda_attn != SIZE_MAX) {
                 acfg.attn_diff     = 1;
@@ -17282,6 +17303,11 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             if (m->cfg.attn_qk_norm != 0u) {
                 snprintf(nm, sizeof(nm), "L%zu.attn_qk_scale", l); ADD_TENSOR(nm, base + m->lo_qk_scale_attn, m->cfg.n_heads);
             }
+            if (m->lo_complex_q != SIZE_MAX) {
+                snprintf(nm, sizeof(nm), "L%zu.complex_q", l);
+                ADD_TENSOR(nm, base + m->lo_complex_q,
+                           wubu_complex_block_weight_count(D, D));
+            }
         }
         if (m->cfg.per_head_curv != 0u) {
             snprintf(nm, sizeof(nm), "L%zu.c_heads_raw", l); ADD_TENSOR(nm, base + m->lo_alpha_c_heads, m->cfg.n_heads);
@@ -17499,6 +17525,9 @@ static uint64_t wubu_config_fingerprint_impl(const WuBuConfig *cfg,
     if (cfg->ball_vae_weight != 0.01f || cfg->ball_vae_sigma != 0.05f) {
         h = fnv1a_update(h, &cfg->ball_vae_weight, sizeof(cfg->ball_vae_weight));
         h = fnv1a_update(h, &cfg->ball_vae_sigma, sizeof(cfg->ball_vae_sigma));
+    }
+    if (cfg->complex_block != 0u) {
+        h = fnv1a_update(h, &cfg->complex_block, sizeof(cfg->complex_block));
     }
     return h;
 }
@@ -17997,6 +18026,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "orth_inject",           WUBU_KV_U32, &m->cfg.orth_inject,           4u, &n_kv);
     err |= bb_append_kv(&payload, "res_init_scale",        WUBU_KV_U32, &m->cfg.res_init_scale,        4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_qk_norm",          WUBU_KV_U32, &m->cfg.attn_qk_norm,          4u, &n_kv);
+    err |= bb_append_kv(&payload, "complex_block",         WUBU_KV_U32, &m->cfg.complex_block,         4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_score_softcap",    WUBU_KV_F32, &m->cfg.attn_score_softcap,    4u, &n_kv);
     err |= bb_append_kv(&payload, "head_gate",             WUBU_KV_U32, &m->cfg.head_gate,             4u, &n_kv);
     err |= bb_append_kv(&payload, "value_res",             WUBU_KV_U32, &m->cfg.value_res,             4u, &n_kv);
@@ -18516,6 +18546,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
     bool     has_radial_tower_kv = false;
+    bool     has_complex_block_kv = false;
     bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
@@ -18707,6 +18738,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             }
             else if (!override_cfg && MATCH_KEY("res_init_scale"))        cfg.res_init_scale        = u;
             else if (!override_cfg && MATCH_KEY("attn_qk_norm"))          cfg.attn_qk_norm          = u;
+            else if (MATCH_KEY("complex_block")) {
+                has_complex_block_kv = true;
+                if (!override_cfg) cfg.complex_block = u;
+            }
             else if (!override_cfg && MATCH_KEY("head_gate"))             cfg.head_gate             = u;
             else if (!override_cfg && MATCH_KEY("value_res"))             cfg.value_res             = u;
             else if (!override_cfg && MATCH_KEY("res_scale"))             cfg.res_scale             = u;
@@ -18985,6 +19020,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
          * feature off so their function is unchanged instead of enabling a
          * randomly initialized radial projection.  New saves always write it. */
         if (!has_radial_tower_kv) cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
+        if (!has_complex_block_kv) cfg.complex_block = 0u;
         if (!has_ball_hops_kv) {
             cfg.ball_hops = 0u;
             cfg.ball_hop_window = 0u;

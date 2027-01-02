@@ -56,6 +56,10 @@ typedef struct {
     double   hop_geo_scale;    /* squared-distance weight (>=0) */
     double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
     int      agg_gyromid;      /* 0 = tangent-space log_0 value aggregation, 1 = exact weighted gyromidpoint */
+    /* Fused 2x2 complex-block query projection residual (NULL = off).  The
+     * structured weight has D*D/2 floats in wubu_complex_block layout. */
+    const float *complex_q;
+    double      *d_complex_q;
 } WuBuBallAttnCfg;
 
 /* Per-head attention entropy + Frobenius uniformity telemetry.
