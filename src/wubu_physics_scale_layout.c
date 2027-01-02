@@ -5,6 +5,7 @@
 #include "wubu_ball_ssm.h"
 #include "wubu_curv_router.h"
 #include "wubu_nest_rot.h"
+#include "wubu_tangent_flow.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -81,6 +82,23 @@ void scale_copy_global_blocks(float *dst, const WuBuModel *dm,
         scale_copy_block(dst, dm->off_flow_w, src, sm->off_flow_w, D * D);
         scale_copy_block(dst, dm->off_flow_b, src, sm->off_flow_b, D);
         scale_copy_block(dst, dm->off_flow_wt, src, sm->off_flow_wt, D);
+    }
+    /* Radial tower sits after the ball-flow block. A rebuilt model otherwise
+     * keeps its fresh initialization and the growth morphism changes logits. */
+    if (dm->off_radial_proj != SIZE_MAX && sm->off_radial_proj != SIZE_MAX) {
+        uint32_t rl_d = dm->cfg.radial_tower_levels ? dm->cfg.radial_tower_levels : 4u;
+        uint32_t rl_s = sm->cfg.radial_tower_levels ? sm->cfg.radial_tower_levels : 4u;
+        size_t rl = rl_d < rl_s ? rl_d : rl_s;
+        scale_copy_block(dst, dm->off_radial_proj, src, sm->off_radial_proj, D * rl);
+    }
+    if (dm->off_radial_pos != SIZE_MAX && sm->off_radial_pos != SIZE_MAX) {
+        uint32_t rl_d = dm->cfg.radial_tower_levels ? dm->cfg.radial_tower_levels : 4u;
+        uint32_t rl_s = sm->cfg.radial_tower_levels ? sm->cfg.radial_tower_levels : 4u;
+        size_t rl = rl_d < rl_s ? rl_d : rl_s;
+        size_t cd = dm->cfg.ctx_len > 0u ? (size_t)dm->cfg.ctx_len : 1u;
+        size_t cs = sm->cfg.ctx_len > 0u ? (size_t)sm->cfg.ctx_len : 1u;
+        size_t c = cd < cs ? cd : cs;
+        scale_copy_block(dst, dm->off_radial_pos, src, sm->off_radial_pos, c * rl);
     }
 }
 
@@ -392,6 +410,16 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
     if (dm->lo_nest_rot != SIZE_MAX && sm->lo_nest_rot != SIZE_MAX)
         scale_copy_block(dl, dm->lo_nest_rot, sl, sm->lo_nest_rot,
                          wubu_nest_rot_param_count((int)D));
+    if (dm->lo_tangent_flow != SIZE_MAX && sm->lo_tangent_flow != SIZE_MAX) {
+        size_t rd = dm->cfg.tangent_flow_rank ? (size_t)dm->cfg.tangent_flow_rank : 8u;
+        size_t rs = sm->cfg.tangent_flow_rank ? (size_t)sm->cfg.tangent_flow_rank : 8u;
+        if (rd > D) rd = D;
+        if (rs > D) rs = D;
+        size_t r = rd < rs ? rd : rs;
+        if (r < 1u) r = 1u;
+        scale_copy_block(dl, dm->lo_tangent_flow, sl, sm->lo_tangent_flow,
+                         wubu_tangent_flow_param_count((int)D, (int)r));
+    }
     if (dm->lo_mla_w_dkv != SIZE_MAX && sm->lo_mla_w_dkv != SIZE_MAX) {
         const size_t R = (size_t)dm->cfg.mla_rank;
         const size_t RR = (size_t)scale_mla_rope_dim(&dm->cfg);

@@ -27,10 +27,14 @@ then fail the optimizer digest, and it silently re-initialized those blocks.
   right-sized optimizer whose digest does not match fails the load unless
   weight blocks were genuinely newly initialized.
 - A checkpoint that predates the ball-flow block (`flow_w`, `flow_b`, `flow_wt`)
-  loads fully: those parameters are deterministically zero-initialized (the same
-  default `wubu_init` uses), so the strict FF/FH load predicate still reports
-  `loaded=n/n, 0 newly initialized`, and the archived checkpoints remain
-  loadable through `--eval`. A legacy optimizer digest that cannot match the
+  or the per-level `L<n>.tangent_flow` blocks loads fully: those parameters are
+  deterministically zero-initialized (the same forward map `wubu_init` gives —
+  the flow block starts at zero and the tangent-flow MLP starts with a zero
+  output projection so its map is the identity), so the strict FF/FH load
+  predicate still reports `loaded=n/n, 0 newly initialized`, and the archived
+  checkpoints remain loadable through `--eval`. `collect_model_tensors` exports
+  each block under one unique name; the ball-flow block is `flow_w/flow_b/
+  flow_wt` only. A legacy optimizer digest that cannot match the
   zero-defaulted moments resets the optimizer instead of failing the load.
 - Training resume migrates the restored config with
   `wubu_load_with_all_designs` and reloads warm-start when anything was
@@ -92,3 +96,18 @@ The live checkpoint was at step 594 (grown, 378 tensors, healthy) when the fix
 was deployed; it was restored from `live/archive/replaced_1798766132.wubu`
 into `wubu.wubu` and `wubu.best.wubu` after backing up the step-524 files to
 `wubu_step524_<ts>.wubu` / `best_step524_<ts>.wubu`.
+
+## Pre-aux-losses config fingerprint fallback
+
+`7fcb0f3f`, `60c08d62` and `b58ed41b` added the ball-flow, entailment-cone and
+ball-infonce fields to `wubu_config_fingerprint`.  Archive checkpoints written
+between the ball-hop fields joining and those auxiliary fields joining (e.g.
+`live/archive/replaced_1798766611.wubu`) carry the ball-hop layout without the
+auxiliary fields, so `--eval` failed closed with `config fingerprint mismatch`
+even though the weights loaded fine.  `wubu_load_from_buffer` now also accepts
+`wubu_config_fingerprint_pre_aux_losses` (the same field list with the
+ball-hop fields but without the entailment-cone / ball-infonce / ball-flow
+fields), mirroring the legacy / pre-ball-hops / pre-SSM / pre-MLA / pre-hops
+fallbacks.  `tests/test_ckpt_grow_migrate.py` pins that an eval of a
+checkpoint rewritten to the pre-aux-losses hash loads and scores.  No
+threshold was moved: a genuinely mismatched config still returns `-6`.

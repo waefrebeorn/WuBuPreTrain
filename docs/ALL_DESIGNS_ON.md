@@ -19,6 +19,7 @@ reported evidence, not as a gate.
 | Per-level low-rank tangent flow field | `--tangent-flow` / `tangent_flow` | ON (`1`, rank 8, gain 1.0) | level processing before inter-level transition, CPU+CUDA | GPU A/B queued in `docs/NOW.md` (`docs/TANGENT_FLOW_FIELD.md`) |
 | Layer-to-layer curvature transport | `--layer-transport` / `layer_transport` | ON (`1`) | residual stream CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | 3-seed neutral, latency +1-55% (`docs/LAYER_CURVATURE_TRANSPORT.md`) |
 | Learned SO(d) nest transition | `--nest-transition` / `nest_transition` | ON (`1`, learned rotation) | per-slot residual CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | A/B kept as evidence only (`docs/NEST_TRANSITION.md`) |
+| Level descriptor `ld_i` + spread `sigma_i` | `--nest-descriptor` / `nest_descriptor` | ON (`1`); control `--nest-descriptor-control` (`2`) | per-slot context add + next tangent lift, CPU+CUDA | gate EH; GPU A/B queued in `docs/NOW.md` (`docs/NEST_DESCRIPTOR_SPREAD.md`) |
 | Curvature token router (H/E/S) | `--curv-router 2` / `curv_router` | ON (`2`) | dedicated per-layer router block, CPU+CUDA | 3 seeds, 2M tokens: no win (`docs/CURVATURE_TOKEN_ROUTER.md`) |
 | Mixed-curvature MoE FFN | `--curv-moe-experts 2` / `curv_moe_experts` | ON (`2`, top1) | FFN experts, CPU+CUDA | -0.0739 BPC vs dense, Pareto false; -0.0107 vs Euclidean MoE (`docs/CURV_MOE_PILOT.md`) |
 | Shell curvature ladder | `--shell-scale PHI --shell-spread-lambda 1.0` / `shell_scale`, `shell_spread_lambda` | ON (`PHI`, `1.0`) | curvature init + ladder spread/floor objective, CPU+CUDA | overall -0.0003 BPC CPU; GPU A/B queued under docs/NOW.md needs-gpu (`docs/SHELL_CURVATURE_LADDER.md`) |
@@ -211,3 +212,50 @@ the layer-family round-trip.
 wubu_load_with_all_designs (used by --resume) now also enables ball hops (+window/tau/geo), the entailment-cone aux loss, ball-flow matching and EuclidParam embed/readout, raises n_loops to the preset value when it is below 2 on a model with at least 3 layers so Huginn is not auto-disabled, and the checkpoint loader no longer lets stored mobius_proj / einstein_readout keys override the migration config. Gate: tests/test_all_designs_on.c case 5.
 
 Lorentz readout under geodesic shared decoding: with no separate lm_head, the Lorentz branch scores against the shared tok_emb table (mapped by EuclidParam embed when that flag is on) and its row gradients accumulate into tok_emb. Regression: test_all_designs_on case 6.
+## Live streaming parity with all designs on (2027-01-01, G5)
+
+With all designs on by default the sequence path (`wubu_seq_logits`) and the
+streaming path (`wubu_step_token`) disagreed, so the Gate P Omni live probes
+reported `passed=False` despite passing SNR/PSNR (`logits_parity_max_abs`
+0.494 wav / 0.532 rgb vs the 1e-3 contract).
+
+`wubu_step_token` now mirrors the sequence path for every design that changes
+the per-layer forward:
+
+- Ball-SSM layers (`ssm_mask`) run the same recurrence per token
+  (`wubu_ball_ssm_step` / new `wubu_ball_ssm_nested_step`) on persistent
+  per-slot state in `WuBuState`, using the same residual position as the
+  sequence path.
+- Curvature-MoE layers (`curv_moe_experts`) pass a real cache pointer and use
+  the same `hyp_rmsnorm` input normalization as the sequence path.
+- Product-head-split heads (`product_head_split`) pin the Euclidean readout
+  curvature `c_h = 1e-9` in the streaming readout loop, as the sequence path
+  does.
+- Causal multi-hop message passing (`ball_hops`) is applied to a bounded
+  causal embedding window (`hops * ball_hop_window + 1` rows, 3 rows = 768 B at
+  d=64) instead of being skipped in the step path.
+
+Measured (tiny preset, seed 42, 16 tokens): stream/seq `logits_parity_max_abs`
+0.356 -> 4.77e-7; Gate P Omni probes wav 0.494 -> 1.07e-4, rgb 0.532 -> 9.54e-7
+(threshold 1e-3 unchanged). `test_omni_bridge` 30/0, `test_ball_ssm` 267/0,
+`test_standards_gate` 71/71.
+
+## Gate CN fixes (2027-01-02)
+
+- `wubu_save` wrote no `tangent_flow` / `tangent_flow_rank` KVs and the loader
+  did not read them, so a checkpoint saved from a zeroed config (tangent flow
+  off) reloaded with the preset default (on, rank 8), gaining two phantom
+  `L*.tangent_flow` tensors and a mismatched optimizer element count. Both KVs
+  (plus gain) are now saved and restored.
+- `wubu_init()` sanitises `m->cfg` (e.g. `attn_window` defaults to `ctx_len`
+  when `ssm_mask` is on) but the init loop read the caller's `cfg`, so the
+  attention tensors (`L*.attn_ln`, `w_q..w_o`, `alpha_c_attn`, `log_beta_attn`)
+  stayed exactly zero on the all-on preset. `cfg` is rebound to `&m->cfg`
+  after sanitisation, so they are seeded (ln_attn=1 etc.).
+- The two streaming-parity checks in Gate CN now pass the model's
+  `cfg.n_loops` to `wubu_seq_logits` (the preset loops twice) and the
+  warm-load tensor count expects the all-on manifest (37 per-layer tensors,
+  78 for a 2-layer model).
+- The Z-loss + geodesic-RoPE FD check uses the smooth dense corpus config
+  (zeroed `WuBuConfig` + the fields under test) because the all-on preset
+  mixes top-1 MoE argmax routing where a central FD is undefined.

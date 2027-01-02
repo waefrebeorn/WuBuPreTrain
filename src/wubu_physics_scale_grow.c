@@ -5,6 +5,7 @@
 #include "wubu_curv_moe.h"
 #include "wubu_curv_router.h"
 #include "wubu_nest_rot.h"
+#include "wubu_tangent_flow.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,6 +134,16 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
     float *nl = built.params + built.off_layers + (size_t)id_layer * built.layer_stride;
     memset(nl + built.lo_w_out, 0, D * D * sizeof(float));
     memset(nl + built.lo_w_down, 0, D * F * sizeof(float));
+    /* Copied tangent-flow and nest-rotation blocks are trained, not identity.
+     * The inserted shell must leave the hidden state unchanged. */
+    if (built.lo_tangent_flow != SIZE_MAX) {
+        size_t rank = built.cfg.tangent_flow_rank ? (size_t)built.cfg.tangent_flow_rank : 8u;
+        if (rank > D) rank = D;
+        if (rank < 1u) rank = 1u;
+        wubu_tangent_flow_init((int)D, (int)rank, nl + built.lo_tangent_flow);
+    }
+    if (built.lo_nest_rot != SIZE_MAX)
+        wubu_nest_rot_init((int)D, nl + built.lo_nest_rot);
     if (built.cfg.attn_window > 0u)
         memset(nl + built.lo_w_o, 0, D * D * sizeof(float));
     if (built.cfg.delta_mem != 0u) {
