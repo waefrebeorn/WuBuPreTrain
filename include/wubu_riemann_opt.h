@@ -177,6 +177,8 @@ typedef struct {
     double weight_decay;
     double max_tangent_norm;
     double ball_margin;
+    double lr_exp;     /* conformal LR exponent (<= 0 disables) */
+    double lr_floor;   /* positive floor on (1 - c ||x||^2) */
 } WuBuRiemAdamWRowsCfg;
 
 int  wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,

@@ -28,7 +28,15 @@ GPU A/B has **not** been run on this host (no CUDA device), so it is queued in
   `d_ff` exceeds `WUBU_RIEM_ROW_MAX_D`.
 - No extra buffers or checkpoint metadata: the moments live in the existing
   `opt_m` / `opt_v` tables at the same offsets, so `.wubu` save/load round-trips
-  parameters, moments and the flag bit-exactly.
+  parameters, moments and the flag bit-exactly. The flag itself is serialized
+  as the `riem_adam_matrices` KV (`wubu_save` / `wubu_load`) and enabled by
+  `wubu_config_enable_all_designs`; a `--no-riem-adam-matrices` checkpoint
+  reloads disabled instead of falling back to the preset default `1`.
+- The caller's conformal settings are honored by the matrix path:
+  `max_tangent_norm` (gradient and step tangent clip) and `conformal_lr_exp`
+  (per-row conformal LR scale) are forwarded from `conformal_opt` into
+  `WuBuRiemAdamWRowsCfg` on CPU and into `wubu_t_riem_adamw_rows_kernel` on
+  CUDA, matching the Euclidean `wubu_adamw_range_conformal` path.
 - The flag is not part of `wubu_config_fingerprint` (optimizer policy, not
   architecture), so existing checkpoints still load.
 
@@ -37,11 +45,15 @@ GPU A/B has **not** been run on this host (no CUDA device), so it is queued in
 - `make -j2 wubu-fast` passes.
 - `./scripts/check_all_headers.sh` passes (135 headers, 147 regression gates).
 - `make test_riem_adam_matrices` (gate AK): default-on flag, ball containment
-  with the owning-layer curvature (`max_bn2=0.098901 < 0.95`), a measured
-  difference from the Euclidean AdamW control, exact checkpoint round-trip of
-  flag/params/moments plus deterministic post-reload continuation, and CPU /
-  device dispatch parity through `wubu_gpu_model_train_step`
-  (`worst_param=0 worst_m=0 worst_v=0` on this CPU-fallback host).
+  with the owning-layer curvature (`max_bn2=0.098901 < 0.95`), a discriminating
+  boundary test that starts a matrix row outside the ball (`bn2=2.0`) and
+  requires the Riemannian step to pull it back inside while the Euclidean
+  control stays outside, a test that the tangent-clip bound and conformal LR
+  exponent change the matrix update, an exact checkpoint round-trip of
+  flag/params/moments including a saved `riem_adam_matrices=0` flag, and
+  deterministic post-reload continuation. CPU/device dispatch parity through
+  `wubu_gpu_model_train_step` is **skipped** on a CPU-only host (the old
+  `worst=0` claim was tautological: the CPU fallback runs the same CPU path).
 
 ## Queued GPU A/B (RTX 5050)
 
@@ -57,8 +69,8 @@ command is recorded under `## needs-gpu` in `docs/NOW.md`.
 ## Caveats
 
 - The CUDA kernel path was not executed on a real device on this host; the
-  CPU/device parity gate here ran the host CPU dispatch fallback. It must be
-  re-run on the RTX 5050.
+  CPU/device parity gate is skipped when no CUDA device is present rather than
+  reporting a CPU-vs-CPU zero. It must be re-run on the RTX 5050.
 - Curvature scalars / per-head curvature vectors keep the existing paths: the
   `--riem-adam` (`wubu_radam_step`) scalar path on CPU and plain AdamW on CUDA.
   Only the matrix blocks move under `--riem-adam-matrices`.
