@@ -143,6 +143,11 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.9343 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2089 commit976a54d4 live step61590 continuing
 - Hermes status (issue #2, informational): [blocked] laptop-train-live-resume: your d8fbc5d9 all-on resume migration turned tiny continual red77/17 grow shrink canary nan params same stale pins; owner align tests/fix nan; gate manifest registered 3f469573; training continues
 
+## needs-gpu
+- swarm-l370-math-ball-vae-kl-latent @ 27e7abb: matched-token GPU A/B for the default-ON Poincare-ball VAE bottleneck. Control `--ball-vae-weight 0` vs treatment `--ball-vae-weight 0.01 --ball-vae-sigma 0.05`, seeds 42/43/44, >=2,000,000 tokens/seed (base scale 16*128=2048 tok/step => 1024 steps), `data/wubu_val.txt` + fixed FineWeb slice, per-domain BPC, all samples on-ball, latency/token increase <= 5%, full `scripts/wubu_efficiency_pareto.py` ledger. Win threshold: mean paired per-domain BPC delta <= -0.005 with 95% CI upper < 0, no domain worse than +0.010. Build: `bash scripts/build_wubu_gpu.sh --mode cuda`. Per seed and arm (on shown; control = same command with `--ball-vae-weight 0` and a distinct `--save`):
+  `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --steps 1024 --batch 16 --workers 4 --seed 42 --lr 0.0008 --save /tmp/vae_on_42.wubu --ball-vae-weight 0.01 --ball-vae-sigma 0.05 --gpu-backend cuda --gpu-device 0`
+  Then `python3 scripts/wubu_efficiency_pareto.py measure` on each checkpoint and `compare` the treatment against its paired control.
+
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
@@ -219,6 +224,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   `for s in 42 43 44; do for arm in flow ident; do ./wubu_fast --load /tmp/wubu_tf_${arm}_${s}.wubu --eval data/wubu_val.txt --val-domains data/val_fineweb_edu.txt; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/wubu_tf_${arm}_${s}.wubu --val data/wubu_val.txt --seed $s --label tf_${arm}_${s} --out /tmp/wubu_tf_${arm}_${s}.json; done; done`
   `python3 scripts/wubu_efficiency_pareto.py compare --baseline /tmp/wubu_tf_ident_42.json --json /tmp/wubu_tf_ident_42.json /tmp/wubu_tf_flow_42.json ...`
   Win threshold: mean paired BPC <= -0.008 (flow minus identity), 95% CI upper < 0, no domain worse than +0.008, max_bn2 < 0.95, matched-parameter Pareto win. Report per-domain BPC (never only pooled). See `docs/TANGENT_FLOW_FIELD.md`.
+- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
+- 2027-01-01: ball-vae review fixes (swarm-l397, docs/BALL_VAE.md): CPU VAE backward now runs after entail-cone/ball-InfoNCE/MTP so aux gradients pass through exp_0/log_0; CUDA ball-InfoNCE backward precedes the VAE backward; CUDA kernel has a deterministic-mean branch + eval-mean setter (live eval/decode mean is the CPU path); `wubu_hvae_log_density` is consumed on the live bottleneck path; KL is tested against an independent Monte-Carlo reference; ball-vae gate moved from colliding EH to GI.
 - swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
 - swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
 - swarm_l366_bytepatch_allon_diverge: GOAL G5 | OUTCOME win | METRIC bytepatch_raw_step1_grad_norm 1.36e13 -> 3.19 (worker-reported)

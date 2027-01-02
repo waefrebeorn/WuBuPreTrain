@@ -221,6 +221,7 @@ MANIFEST = {
         "EE",
         "EF",
         "EG",
+        "GI",
         "EI",
         "EJ",
         "EP",
