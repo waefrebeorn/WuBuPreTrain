@@ -81,6 +81,7 @@ void wubu_wizard_train_default_cfg(WuBuWizardTrainConfig *cfg)
     cfg->power_iters        = mcfg.power_iters;
     cfg->max_rows           = 0u;
     cfg->target_row_offset  = 0u;
+    cfg->absorb_graft_alpha = 0.02;
 
     WuBuAbsorbDistillCfg dcfg;
     wubu_absorb_distill_default_cfg(&dcfg);
@@ -351,6 +352,7 @@ int wubu_wizard_config_sha256(const WuBuWizardTrainConfig *cfg,
         "adam_beta1=%.17g;adam_beta2=%.17g;adam_eps=%.17g;"
         "curvature=%.17g;max_norm_ratio=%.17g;eps=%.17g;"
         "power_iters=%llu;max_rows=%llu;target_row_offset=%llu;"
+        "absorb_graft_alpha=%.17g;"
         "temperature=%.17g;alpha_kl=%.17g;alpha_repr=%.17g;"
         "probe_count=%llu;"
         "min_bpc_gain=%.17g;min_retention_bpc_gain=%.17g;"
@@ -374,6 +376,7 @@ int wubu_wizard_config_sha256(const WuBuWizardTrainConfig *cfg,
         (unsigned long long)cfg->power_iters,
         (unsigned long long)cfg->max_rows,
         (unsigned long long)cfg->target_row_offset,
+        cfg->absorb_graft_alpha,
         cfg->temperature, cfg->alpha_kl, cfg->alpha_repr,
         (unsigned long long)cfg->probe_count,
         cfg->min_bpc_gain, cfg->min_retention_bpc_gain,
@@ -961,6 +964,7 @@ int wubu_wizard_train_absorb(WuBuModel *student,
     mcfg.power_iters = cfg->power_iters;
     mcfg.target_row_offset = cfg->target_row_offset;
     mcfg.max_rows = cfg->max_rows;
+    mcfg.graft_alpha = cfg->absorb_graft_alpha;
 
     WuBuMotherSeedReport mrep;
     memset(&mrep, 0, sizeof(mrep));
@@ -1058,6 +1062,8 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
         !isfinite(cfg->min_absorb_bpc_gain) ||
         !(cfg->max_bn2 > 0.0) || cfg->max_bn2 >= 1.0) return -1;
     if (!(cfg->max_kl >= 0.0) || !(cfg->roundtrip_max_err >= 0.0)) return -1;
+    if (!isfinite(cfg->absorb_graft_alpha) ||
+        cfg->absorb_graft_alpha < 0.0 || cfg->absorb_graft_alpha > 1.0) return -1;
 
     WuBuConfig scfg;
     if (wubu_wizard_train_config_to_model(cfg, &scfg) != 0) {

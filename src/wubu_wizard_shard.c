@@ -1201,6 +1201,7 @@ void wubu_mother_seed_default_cfg(WuBuMotherSeedCfg *cfg)
     cfg->max_norm_ratio = 0.85;
     cfg->seed = 0x57554255u;
     cfg->power_iters = 2u;
+    cfg->graft_alpha = 1.0;
 }
 
 static double pairwise_cosine_corr(const double *a, size_t n, uint32_t dim_a,
@@ -1387,11 +1388,19 @@ int wubu_plato_absorb_mother_seed_slice(WuBuModel *model,
     }
     double cos_corr = pairwise_cosine_corr(x, (size_t)n, dim_in, ball, d_out);
 
-    /* Write into the target embedding table. */
+    /* Write into the target embedding table. When graft_alpha < 1 the
+     * projected rows are blended with the existing rows instead of replacing
+     * them, preserving the shared readout geometry (e.g. the geodesic shared
+     * vocabulary table) while still absorbing the teacher direction. */
     float *emb = model->params + model->off_emb;
+    double alpha = cfg->graft_alpha;
+    if (!(alpha >= 0.0) || !(alpha <= 1.0) || !isfinite(alpha)) alpha = 1.0;
     for (size_t i = 0u; i < (size_t)n; i++) {
         for (uint32_t j = 0u; j < d_out; j++) {
-            emb[(target_off + i) * d_out + j] = (float)ball[i * d_out + j];
+            double oldv = (double)emb[(target_off + i) * d_out + j];
+            double newv = ball[i * d_out + j];
+            emb[(target_off + i) * d_out + j] =
+                (float)((1.0 - alpha) * oldv + alpha * newv);
         }
     }
 

@@ -461,6 +461,25 @@ static void test_distill_rollback_planted(const char *dir,
     if (!warm_ok) return;
     cfg.student_init_path = init_path;
 
+    /* Plant a real held-out regression: train the on-policy distillation on a
+     * constant-byte corpus so the CE term moves the student away from the
+     * held-out distribution instead of absorbing it. */
+    char poison_path[512];
+    snprintf(poison_path, sizeof(poison_path), "%s/distill_poison_%ld.txt",
+             dir, (long)getpid());
+    remove(poison_path);
+    {
+        FILE *pf = fopen(poison_path, "wb");
+        if (!pf) {
+            CHECK(0, "planted: write poisoned training corpus");
+            remove(init_path);
+            return;
+        }
+        for (int pi = 0; pi < 8192; pi++) (void)fputc(0, pf);
+        fclose(pf);
+    }
+    cfg.train_path = poison_path;
+
     char *paths[8];
     memset(paths, 0, sizeof(paths));
     if (write_donors(dir, &cfg, paths) != 0) {
@@ -489,6 +508,8 @@ static void test_distill_rollback_planted(const char *dir,
 
     free_donors(&cfg, paths);
     cfg.donor_paths = NULL;
+    cfg.train_path = NULL;
+    remove(poison_path);
     remove(init_path);
 }
 
