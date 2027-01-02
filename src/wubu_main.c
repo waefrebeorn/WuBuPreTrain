@@ -6192,6 +6192,7 @@ int main(int argc, char **argv)
     float    lorentz_curv = 0.0f, lorentz_mix_init = 0.0f;
     bool     has_lorentz_curv = false, has_lorentz_mix_init = false;
     int      euclidparam_embed_flag = -1, euclidparam_readout_flag = -1;
+    int      euclidparam_reparam_dir = 0; /* +1: z->ball rows, -1: ball->z rows */
     float    euclidparam_radius = 1.0f;
     bool     has_euclidparam_radius = false;
     double muon_soft_alpha    = 0.0;
@@ -7902,6 +7903,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-euclidparam-embed") == 0)    euclidparam_embed_flag = 0;
         else if (strcmp(argv[i], "--euclidparam-readout") == 0)     euclidparam_readout_flag = 1;
         else if (strcmp(argv[i], "--no-euclidparam-readout") == 0)  euclidparam_readout_flag = 0;
+        else if (strcmp(argv[i], "--euclidparam-to-ball") == 0)     euclidparam_reparam_dir = 1;
+        else if (strcmp(argv[i], "--euclidparam-to-z") == 0)        euclidparam_reparam_dir = -1;
         else if (strcmp(argv[i], "--euclidparam-radius") == 0 && i + 1 < argc) {
             euclidparam_radius = (float)atof(argv[++i]);
             if (!(euclidparam_radius > 0.0f) || !isfinite(euclidparam_radius)) {
@@ -9151,6 +9154,43 @@ int main(int argc, char **argv)
         fa.target_loops = (uint32_t)family_target_loops;
         fa.save_opt = save_opt;
         return run_family_scale_command(&fa, &ao, &scale_cfg);
+    }
+
+    if (euclidparam_reparam_dir != 0) {
+        /* Checkpoint conversion: preserve the decoded ball rows while moving
+         * tok_emb / lm_w between raw z and ball-space storage. */
+        const char *in_path = load_path ? load_path : eval_path;
+        if (!in_path || !save_path) {
+            fprintf(stderr, "ERROR: --euclidparam-to-ball/--euclidparam-to-z require --load <in> --save <out>\n");
+            return 2;
+        }
+        WuBuModel m;
+        memset(&m, 0, sizeof(m));
+        if (wubu_load(&m, in_path) != 0) {
+            fprintf(stderr, "ERROR: failed to load %s\n", in_path);
+            return 1;
+        }
+        if (has_euclidparam_radius) m.cfg.euclidparam_radius = euclidparam_radius;
+        int nconv = wubu_model_euclidparam_reparam(&m, euclidparam_reparam_dir);
+        if (nconv < 0) {
+            fprintf(stderr, "ERROR: euclidparam conversion dir=%d rejected (embed=%u readout=%u "
+                    "unit_norm=%u radius=%.6g): checkpoint flags do not match the requested direction\n",
+                    euclidparam_reparam_dir, m.cfg.euclidparam_embed, m.cfg.euclidparam_readout,
+                    m.cfg.emb_unit_norm, (double)m.cfg.euclidparam_radius);
+            wubu_free(&m);
+            return 1;
+        }
+        if (wubu_save(&m, save_path, save_opt) != 0) {
+            fprintf(stderr, "ERROR: failed to save %s\n", save_path);
+            wubu_free(&m);
+            return 1;
+        }
+        printf("[WuBu euclidparam] reparam dir=%s rows=%d embed=%u readout=%u radius=%.6g -> %s\n",
+               (euclidparam_reparam_dir > 0) ? "to_ball" : "to_z", nconv,
+               m.cfg.euclidparam_embed, m.cfg.euclidparam_readout,
+               (double)m.cfg.euclidparam_radius, save_path);
+        wubu_free(&m);
+        return 0;
     }
 
     if (train_path || stream_stdin) {
