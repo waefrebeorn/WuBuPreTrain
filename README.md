@@ -1115,3 +1115,6 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l436-audit-CN-1798865816, swarm-l450-audit-X-1798869773, swarm-l453-port-91600886.
 
 - 2027-01-02: folded into main: swarm-l429-wizard-distill-allon-rollback, swarm-l455-port-f04bb42b-b2.
+- 2027-01-02: Gate AJ green again: the wizard-distill interior-ball guard projects offending embedding rows back inside the ball instead of discarding the whole Adam step, so all-on ball-VAE + geodesic decode no longer freezes teacher training (`docs/WIZARD_DISTILL.md`; agreement 1.0, cont 1.0, max_bn2 0.799996).
+
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
