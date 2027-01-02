@@ -193,7 +193,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
-<<<<<<< HEAD
 - swarm_l395_math_nest_power_tower_radial: GOAL G1 | OUTCOME neutral | METRIC power_tower_radial_feature_gate 0 -> 1 (wubu_radial_tower gate FN pass=2357/0, wired CPU+CUDA default ON; matched-token GPU A/B vs learned control queued under needs-gpu) (worker-reported)
 - swarm_l409_math_hyperbolic_dropout: GOAL G1 | OUTCOME neutral | METRIC hyperbolic_dropout_gpu_ab not_run -> queued_needs-gpu (worker-reported)
 - swarm_l423_math_nest_phi_logcurv_schedule_fix: GOAL G1 | OUTCOME win | METRIC curv_sched_review_defects 5 -> 0 (worker-reported)
@@ -201,8 +200,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l413_math_nest_spatiotemporal_dual_fix: GOAL G6 | OUTCOME win | METRIC g6_heldout_rel_mse_improvement invalid(train=eval) -> +0.0490 (CI [0.0214,0.0651]) (worker-reported)
 - swarm_l391_math_nest_descriptor_spread_fix: GOAL G1 | OUTCOME win | METRIC nest_desc_control_sigma_raw_grad 1.80e-02 -> 0.00e+00 (worker-reported)
 - swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
-=======
->>>>>>> 0ac0f94f81826c065b4f856e63d26420f9ebf9b4
 - swarm_l394_math_nest_tangent_flow_fix: GOAL G1 | OUTCOME win | METRIC tangent_flow_reviewer_defects 4 -> 0 (worker-reported)
 - swarm_l408_port_bda5efe8: GOAL G5 | OUTCOME win | METRIC fast_build_rc 1 -> 0 (worker-reported)
 - swarm_l397_math_ball_vae_kl_latent_fix: GOAL G1 | OUTCOME win | METRIC ball_vae_review_defects 5 -> 0 (worker-reported)
