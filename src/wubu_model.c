@@ -3227,6 +3227,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.ball_hop_tau = 0.5f;
     c.ball_hop_geo = 1.0f;
     c.attn_agg = 1u;
+    c.hyperbolic_kv_cache = 0u;
+    c.hyperbolic_kv_tau = 1.0f;
+    c.hyperbolic_kv_cap = 0u;
     c.z_loss = 0.0f;
     c.opt_type = (uint32_t)WUBU_OPT_ADAMW;
     c.muon_lr = 0.02f;
@@ -4704,6 +4707,10 @@ static void fill_attn_cfg(WuBuBallAttnCfg *ac, const WuBuConfig *cfg)
     ac->hop_geo_scale = (cfg->ball_hop_geo >= 0.0f) ? (double)cfg->ball_hop_geo : 0.0;
     ac->hop_ball_limit = wubu_ball_norm_limit(cfg);
     ac->agg_gyromid = (cfg->attn_agg != 0u) ? 1 : 0;
+    ac->hyp_kv_cache = (cfg->hyperbolic_kv_cache != 0u) ? 1 : 0;
+    ac->hyp_kv_tau = (double)cfg->hyperbolic_kv_tau;
+    ac->hyp_kv_cap = (cfg->hyperbolic_kv_cap > 0u) ? cfg->hyperbolic_kv_cap
+                     : (cfg->ctx_len > 0u ? cfg->ctx_len : cfg->attn_window);
 }
 
 static void rmsnorm_fwd(const float *x, const float *w, float *y, float *rrms_out,
@@ -18223,6 +18230,13 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "emb_unit_norm",        WUBU_KV_U32, &m->cfg.emb_unit_norm,       4u, &n_kv);
     err |= bb_append_kv(&payload, "radial_tower",         WUBU_KV_U32, &m->cfg.radial_tower,        4u, &n_kv);
     err |= bb_append_kv(&payload, "radial_tower_levels",  WUBU_KV_U32, &m->cfg.radial_tower_levels, 4u, &n_kv);
+    {
+        float hyper_kv_curv_meta = m->cfg.attn_c_init;
+        err |= bb_append_kv(&payload, "hyperbolic_kv_cache", WUBU_KV_U32, &m->cfg.hyperbolic_kv_cache, 4u, &n_kv);
+        err |= bb_append_kv(&payload, "hyperbolic_kv_tau",   WUBU_KV_F32, &m->cfg.hyperbolic_kv_tau,   4u, &n_kv);
+        err |= bb_append_kv(&payload, "hyperbolic_kv_cap",   WUBU_KV_U32, &m->cfg.hyperbolic_kv_cap,   4u, &n_kv);
+        err |= bb_append_kv(&payload, "hyperbolic_kv_curv",  WUBU_KV_F32, &hyper_kv_curv_meta,         4u, &n_kv);
+    }
     err |= bb_append_kv(&payload, "bigram_emb",           WUBU_KV_U32, &m->cfg.bigram_emb,          4u, &n_kv);
     err |= bb_append_kv(&payload, "ngram_buckets",        WUBU_KV_U32, &m->cfg.ngram_buckets,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_diff",            WUBU_KV_U32, &m->cfg.attn_diff,           4u, &n_kv);
@@ -18724,6 +18738,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
     bool     has_radial_tower_kv = false;
+    bool     has_hyperbolic_kv = false;
     bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
@@ -18943,6 +18958,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("loop_attn_res"))         cfg.loop_attn_res         = u;
                 else if (!override_cfg && MATCH_KEY("emb_unit_norm"))         cfg.emb_unit_norm         = u;
                 else if (!override_cfg && MATCH_KEY("radial_tower"))          { cfg.radial_tower          = u; has_radial_tower_kv = true; }
+                else if (!override_cfg && MATCH_KEY("hyperbolic_kv_cache"))   { cfg.hyperbolic_kv_cache   = u; has_hyperbolic_kv = true; }
+                else if (!override_cfg && MATCH_KEY("hyperbolic_kv_cap"))     cfg.hyperbolic_kv_cap     = u;
                 else if (!override_cfg && MATCH_KEY("radial_tower_levels"))   cfg.radial_tower_levels   = u;
                 else if (!override_cfg && MATCH_KEY("bigram_emb"))            cfg.bigram_emb            = u;
                 else if (!override_cfg && MATCH_KEY("ngram_buckets"))         { cfg.ngram_buckets         = u; has_ngram_buckets = true; }
@@ -19075,6 +19092,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("patch_len_reg"))         cfg.patch_len_reg         = f;
                 else if (MATCH_KEY("delta_integral_mix"))    cfg.delta_integral_mix    = f;
                 else if (MATCH_KEY("attn_c_init"))       cfg.attn_c_init       = f;
+                else if (MATCH_KEY("hyperbolic_kv_tau")) cfg.hyperbolic_kv_tau = f;
+                else if (MATCH_KEY("hyperbolic_kv_curv")) { /* metadata only */ }
                 else if (MATCH_KEY("attn_c_min"))        cfg.attn_c_min        = f;
                 else if (MATCH_KEY("attn_c_max"))        cfg.attn_c_max        = f;
                 else if (MATCH_KEY("attn_temp"))         cfg.attn_temp         = f;
@@ -19205,6 +19224,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
          * feature off so their function is unchanged instead of enabling a
          * randomly initialized radial projection.  New saves always write it. */
         if (!has_radial_tower_kv) cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
+        /* Pre-hyperbolic-KV checkpoints lack the KV: keep them on the legacy
+         * sliding-window path instead of silently changing decode semantics. */
+        if (!has_hyperbolic_kv) cfg.hyperbolic_kv_cache = 0u;
         if (!has_ball_hops_kv) {
             cfg.ball_hops = 0u;
             cfg.ball_hop_window = 0u;

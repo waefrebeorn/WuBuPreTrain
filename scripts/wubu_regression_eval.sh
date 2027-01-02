@@ -6241,6 +6241,18 @@ gate_EG() {
   fi
 }
 
+gate_GJ() {
+  gate_begin GJ local
+  local log="${GATE_TMP}/gj.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_hyp_kv >"$log" 2>&1 && ./test_hyp_kv >>"$log" 2>&1; then
+    gate_pass "Gate GJ: hyperbolic KV cache f16 byte parity, gyromidpoint decode and synthetic NIAH passed" GJ
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail GJ "Gate GJ: hyperbolic KV cache regression failed" E_HYP_KV
+  fi
+}
+
 gate_GK() {
   gate_begin GK local
   local log="${GATE_TMP}/eh.log"
@@ -6315,8 +6327,8 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK ER FO GL)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK ER FO GL)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK ER FO GL GJ)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK ER FO GL GJ)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

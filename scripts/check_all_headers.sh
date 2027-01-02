@@ -205,6 +205,7 @@ MANIFEST = {
         "wubu_f16_bits.h",
         "wubu_cabac.h",
         "wubu_hpq.h",
+        "wubu_hyp_kv.h",
     ],
     "regression_gates": [
         "A1",
@@ -355,6 +356,7 @@ MANIFEST = {
         "Z",
         "FO",
         "GL",
+        "GJ",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},

@@ -844,6 +844,22 @@ int wubu_ball_attn_slot_init(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *c
         wubu_ball_attn_slot_free(st);
         return -1;
     }
+    if (cfg->hyp_kv_cache && cfg->n_heads > 0u && cfg->d_head > 0u) {
+        WuBuHypKvConfig hcfg;
+        hcfg.n_heads = cfg->n_heads;
+        hcfg.d_head = cfg->d_head;
+        hcfg.cap_tokens = (cfg->hyp_kv_cap > 0u) ? cfg->hyp_kv_cap : cfg->attn_window;
+        hcfg.store_f16 = 1;
+        st->hyp_kv = (WuBuHypKvCache *)calloc(1, sizeof(*st->hyp_kv));
+        if (!st->hyp_kv || wubu_hyp_kv_init(st->hyp_kv, &hcfg) != 0) {
+            if (st->hyp_kv) free(st->hyp_kv);
+            st->hyp_kv = NULL;
+            wubu_ball_attn_slot_free(st);
+            return -1;
+        }
+        st->hyp_kv->curvature = cfg->c_max;
+        st->hyp_kv->tau = cfg->hyp_kv_tau;
+    }
     return 0;
 }
 
@@ -860,6 +876,7 @@ void wubu_ball_attn_slot_reset(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg 
         if (st->v_ring) memset(st->v_ring, 0, W * D * sizeof(float));
         if (st->k_nest) memset(st->k_nest, 0, D * sizeof(float));
         if (st->v_nest) memset(st->v_nest, 0, D * sizeof(float));
+        if (st->hyp_kv) wubu_hyp_kv_reset(st->hyp_kv);
         st->count = 0;
         st->nest_count = 0;
     }
@@ -874,6 +891,11 @@ void wubu_ball_attn_slot_free(WuBuBallAttnSlotState *st)
     free(st->v_ring);
     free(st->k_nest);
     free(st->v_nest);
+    if (st->hyp_kv) {
+        wubu_hyp_kv_free(st->hyp_kv);
+        free(st->hyp_kv);
+        st->hyp_kv = NULL;
+    }
     memset(st, 0, sizeof(*st));
 }
 
@@ -2983,8 +3005,44 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
         }
     }
 
-    uint32_t t = st->count;
-    uint32_t pos = (uint32_t)(t % W);
+    uint32_t t = 0u, pos = 0u;
+    if (cfg->hyp_kv_cache != 0 && !euc && st->hyp_kv != NULL) {
+        const double lblim_h = wba_tun()->log_beta_limit;
+        if (st->hyp_kv->cfg.n_heads != H || st->hyp_kv->cfg.d_head != DH ||
+            st->hyp_kv->cfg.cap_tokens == 0u)
+            return WBA_ERR_INVALID;
+        for (size_t h = 0; h < H; h++) {
+            const double c_h = ct->c[h];
+            double tau_h = cfg->hyp_kv_tau;
+            if (!(tau_h > 0.0)) {
+                double lb = (double)log_beta[h];
+                if (lb > lblim_h) lb = lblim_h;
+                if (lb < -lblim_h) lb = -lblim_h;
+                double beta_h = exp(lb);
+                tau_h = (beta_h > 0.0 && isfinite(beta_h)) ? (1.0 / beta_h) : 1.0;
+            }
+            if (wubu_hyp_kv_push(st->hyp_kv, (uint32_t)h,
+                                 kh + h * DH, vh + h * DH) != 0)
+                return WBA_ERR_CAPACITY;
+            double mP_h[WBA_STACK_D];
+            double hyp_bn2 = 0.0;
+            if (wubu_hyp_kv_attend(st->hyp_kv, (uint32_t)h, c_h, tau_h,
+                                   qh + h * DH, mP_h, &hyp_bn2) != 0)
+                return WBA_ERR_NONFINITE;
+            if (hyp_bn2 > max_bn2) max_bn2 = hyp_bn2;
+            if (!wba_finite_f64(mP_h, DH)) return WBA_ERR_NONFINITE;
+            wubu_log_map_zero(c_h, mP_h, yh + h * DH, DH);
+        }
+        st->hyp_kv->curvature = ct->c[0];
+        st->hyp_kv->tau = (cfg->hyp_kv_tau > 0.0) ? cfg->hyp_kv_tau : 0.0;
+        /* Fall through to the shared epilogue: it stores st->count = t + 1,
+         * so t carries the pre-increment count on this path too. */
+        t = st->count;
+        goto hyp_kv_done;
+    }
+
+    t = st->count;
+    pos = (uint32_t)(t % W);
 
     /* Evict oldest ring entry into nested summary ball (hyperbolic + nesting). */
     if (!euc && rho > 0.0 && t >= W) {
@@ -3143,6 +3201,7 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     }
 
     /* Differential Transformer paired-head subtraction (W2500-0334) */
+hyp_kv_done:;
     if (cfg->attn_diff && (H % 2u) == 0u) {
         for (size_t g = 0; g < H / 2u; g++) {
             double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g]

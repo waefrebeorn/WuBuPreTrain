@@ -268,6 +268,17 @@ int wubu_gpu_hpq_encode_f32(const WuBuGpuHpqConfig *cfg, const float *pts,
 int wubu_gpu_hpq_decode_f32(const WuBuGpuHpqConfig *cfg, const int *codes,
                             int n_vecs, float *pts);
 
+/* Single-token hyperbolic KV decode: scores softmax(-d_c(q,k)/tau) over
+ * n_slots cached keys and returns the weighted gyromidpoint of the values.
+ * Arrays are [n_slots, n_heads, d_head]; out is [n_heads, d_head]. */
+int wubu_gpu_hyp_kv_attend_f32(const float *q, const float *k, const float *v,
+                               size_t n_slots, size_t n_heads, size_t d_head,
+                               float curvature, float tau,
+                               float *out, float *out_bn2);
+/* Number of dispatched hyperbolic KV decode calls (CPU oracle + CUDA kernel).
+ * Used by the live-path wiring gate; the counter only ever increases. */
+unsigned long wubu_gpu_hyp_kv_attend_calls(void);
+
 /* RMSNorm forward and backward. dw is accumulated (must be pre-zeroed). */
 int wubu_gpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
                          const float *x, const float *weight, float *out,
