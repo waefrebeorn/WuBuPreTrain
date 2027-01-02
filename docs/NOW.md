@@ -186,6 +186,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l480_audit_AJ_1798871591: GOAL G5 | OUTCOME win | METRIC gate_AJ_status fail -> pass (worker-reported)
 - swarm_l498_gap_round_4: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_research_queue_unmeasured 5 -> 0 (worker-reported)
 - swarm_l482_port_76e428d5: GOAL G5 | OUTCOME win | METRIC cu_device_unresolved_model_host_helper 1 -> 0 (worker-reported)
+- swarm_l498_gap_round_4: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_research_queue_unmeasured 5 -> 0 (measured 5 -> 5); round-4 cards 10 emitted, 0/10 have a matched-token A/B (round-3 0/10 measured); 70 gaps, 12 fail, 49 unmeasured, 8 pass, 1 measured (worker-reported)
 
 ## needs-gpu
 
