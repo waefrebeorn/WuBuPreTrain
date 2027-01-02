@@ -272,6 +272,10 @@ int  wubu_modality_router_forward(const WuBuModalityRouter *r,
 #define WUBU_ZEPHYR_HEADER_H  16u
 #define WUBU_ZEPHYR_DB_SPAN  140.0f
 
+/* Header strip flag bits (vals[9] upper nibble of the 'Z','S' header). */
+#define WUBU_ZEPHYR_FLAG_KODAK_LAYOUT 0x10u
+#define WUBU_ZEPHYR_FLAG_AUDIO_BANDS  0x20u
+
 typedef struct {
     uint32_t sample_rate;     /* e.g. 48000 or 16000                        */
     float    duration_secs;   /* e.g. 4.0f (full tile) or 0.25f (microtile) */
@@ -283,6 +287,8 @@ typedef struct {
     uint32_t gl_iters;        /* optional Griffin-Lim polish iterations         */
     float    db_span;         /* magnitude dynamic range in dB (140.0f)     */
     double   min_roundtrip_snr_db; /* end-to-end decode SNR gate (>= 0 dB)  */
+    bool     kodak_layout;    /* phase-exact Kodak tile layout (default ON)  */
+    bool     audio_bands;     /* 5-band perceptual split (default ON)        */
 } WuBuZephyrCfg;
 
 typedef struct {
@@ -324,6 +330,15 @@ int  wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
 
 /* Compute waveform SNR in dB between reference and reconstructed audio. */
 double wubu_zephyr_snr_db(const float *ref, const float *rec, size_t n);
+
+/* Pearson correlation between reference and reconstructed audio in [-1, 1]. */
+double wubu_zephyr_corr(const float *ref, const float *rec, size_t n);
+
+/* G6: 5-band perceptual split energies from a waveform (linear and
+ * normalized to unit max) using the same STFT geometry as the codec. */
+int wubu_zephyr_band_energies(const WuBuZephyrCfg *cfg,
+                              const float *samples, size_t n_samples,
+                              float energy_out[5], float norm_out[5]);
 
 /* GAP-0756: One STFT codec contract shared by encode/decode and phase loss.
  * It records the exact frame-time alignment, validates Hann COLA/NOLA windows
@@ -1147,6 +1162,8 @@ typedef struct {
     uint32_t quant_levels;    /* per-channel quant levels; clamped to vocab */
     uint32_t max_tokens;      /* hard cap on emitted discrete tokens        */
     double   min_snr_db;      /* WuBuZephyr round-trip SNR gate (dB)        */
+    bool     audio_bands;     /* emit 5-band energy aux audio tokens (ON)   */
+    bool     kodak_layout;    /* use the phase-exact Kodak tile layout (ON) */
 } WuBuOmniBridgeCfg;
 
 typedef struct {
@@ -1158,6 +1175,10 @@ typedef struct {
     uint32_t quant_levels;    /* resolved per-channel quant levels          */
     double   quant_psnr_db;   /* patch-mean colour quantization PSNR        */
     double   zephyr_snr_db;   /* waveform round-trip SNR (audio only)       */
+    double   zephyr_corr;     /* waveform round-trip correlation            */
+    double   audio_band_energy[5];      /* linear 5-band RMS energies       */
+    double   audio_band_energy_norm[5]; /* unit-max normalized band energy  */
+    uint32_t n_band_tokens;   /* auxiliary band tokens appended (0 or 5)    */
     bool     snr_ok;          /* true when zephyr SNR cleared the gate      */
 } WuBuOmniBridgeReport;
 
