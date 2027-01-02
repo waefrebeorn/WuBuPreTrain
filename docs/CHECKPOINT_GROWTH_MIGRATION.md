@@ -32,7 +32,10 @@ then fail the optimizer digest, and it silently re-initialized those blocks.
   the flow block starts at zero and the tangent-flow MLP starts with a zero
   output projection so its map is the identity), so the strict FF/FH load
   predicate still reports `loaded=n/n, 0 newly initialized`, and the archived
-  checkpoints remain loadable through `--eval`. `collect_model_tensors` exports
+  checkpoints remain loadable through `--eval`. A checkpoint that predates the
+  `mobius_proj` tensor gets the zero default too (identity Möbius readout
+  translation), so all-on strict loads report `0 newly initialized` for it as
+  well. `collect_model_tensors` exports
   each block under one unique name; the ball-flow block is `flow_w/flow_b/
   flow_wt` only. A legacy optimizer digest that cannot match the
   zero-defaulted moments resets the optimizer instead of failing the load.

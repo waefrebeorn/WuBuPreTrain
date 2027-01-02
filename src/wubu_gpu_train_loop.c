@@ -255,16 +255,59 @@ static void gpu_train_report(const char *tag, const WuBuGpuTrainStats *st,
     fprintf(stdout,
             "[WuBu GPU TRAIN] backend=%s on_device=%s steps=%zu tokens=%zu "
             "tok/s=%.2f loss=%.6f val_bpc=%.4f device_bytes=%zu h2d=%llu d2h=%llu "
-            "attn_entropy=%.4f attn_frob=%.4f attn_collapse_rows=%llu\n",
+            "attn_entropy=%.4f attn_min_head=%.4f attn_frob=%.4f attn_collapse_rows=%llu\n",
             gpu_train_backend_name(),
             (st && st->on_device) ? "yes" : "no",
             st ? st->steps : 0, st ? st->tokens : 0, tok_per_sec, last_loss,
             val_bpc, st ? st->device_bytes : 0,
             st ? st->h2d_bytes : 0ULL, st ? st->d2h_bytes : 0ULL,
-            st ? st->attn_entropy : 0.0, st ? st->attn_frob_uniformity : 0.0,
+            st ? st->attn_entropy : 0.0, st ? st->attn_entropy_min_head : 0.0,
+            st ? st->attn_frob_uniformity : 0.0,
             (unsigned long long)(st ? st->attn_collapse_rows : 0ULL));
+    if (st && st->attn_entropy_heads > 0u) {
+        uint32_t nh = st->attn_entropy_heads;
+        if (nh > WUBU_BALL_ATTN_MAX_HEADS) nh = WUBU_BALL_ATTN_MAX_HEADS;
+        fprintf(stdout, "[WuBu GPU ATTN] per_head=[");
+        for (uint32_t h = 0; h < nh; h++)
+            fprintf(stdout, "%s%.4f", h ? "," : "", st->attn_entropy_per_head[h]);
+        fprintf(stdout, "]\n");
+    }
     (void)m; (void)tag;
     fflush(stdout);
+}
+
+/* GPU JSONL telemetry: mirrors the CPU --eval-history attention fields,
+ * including the measured per-head entropy array that WuBuGpuTrainStats
+ * already carries. */
+static void gpu_train_write_eval_jsonl(const WuBuTrainConfig *tcfg,
+                                       const WuBuGpuTrainStats *st,
+                                       const WuBuModel *m, double tok_per_sec,
+                                       double val_bpc, double last_loss,
+                                       double elapsed)
+{
+    if (!tcfg || !tcfg->eval_history_path || !tcfg->eval_history_path[0]) return;
+    FILE *fp = fopen(tcfg->eval_history_path, "a");
+    if (!fp) return;
+    uint32_t nh = st ? st->attn_entropy_heads : 0u;
+    if (nh > WUBU_BALL_ATTN_MAX_HEADS) nh = WUBU_BALL_ATTN_MAX_HEADS;
+    fprintf(fp,
+            "{\"step\":%llu,\"tokens_seen\":%llu,\"train_loss\":%.6f,"
+            "\"val_bpc\":%.6f,\"elapsed_sec\":%.3f,\"tok_per_sec\":%.2f,"
+            "\"attn_entropy_mean\":%.6f,\"attn_entropy_min_head\":%.6f,"
+            "\"attn_collapse_rows\":%llu,\"attn_specnorm_cap\":%.6f,"
+            "\"attn_entropy_per_head\":[",
+            (unsigned long long)m->step,
+            (unsigned long long)m->tokens_seen, last_loss, val_bpc, elapsed,
+            tok_per_sec,
+            st ? st->attn_entropy : 0.0,
+            st ? st->attn_entropy_min_head : 0.0,
+            (unsigned long long)(st ? st->attn_collapse_rows : 0ULL),
+            (double)m->cfg.attn_specnorm);
+    for (uint32_t h = 0; h < nh; h++)
+        fprintf(fp, "%s%.6f", h ? "," : "",
+                st ? st->attn_entropy_per_head[h] : 0.0);
+    fprintf(fp, "]}\n");
+    fclose(fp);
 }
 
 static void gpu_train_apply_conformal(WuBuGpuTrainer *tr, const WuBuModel *m,
@@ -431,6 +474,7 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     wubu_gpu_trainer_stats(tr, &st);
     double tok_s = (elapsed > 1e-6) ? ((double)run_tokens / elapsed) : 0.0;
     gpu_train_report("buffer", &st, m, tok_s, val_bpc, last_loss);
+    gpu_train_write_eval_jsonl(tcfg, &st, m, tok_s, val_bpc, last_loss, elapsed);
     gpu_train_fill_stats(out_stats, tcfg, train_len, run_steps, run_tokens,
                          (uint64_t)train_len, elapsed, last_loss, last_gnorm,
                          max_gnorm, max_bn2, val_loss, val_bpc, m);
@@ -582,6 +626,7 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     wubu_gpu_trainer_stats(tr, &st);
     double tok_s = (elapsed > 1e-6) ? ((double)run_tokens / elapsed) : 0.0;
     gpu_train_report("stream", &st, m, tok_s, val_bpc, last_loss);
+    gpu_train_write_eval_jsonl(tcfg, &st, m, tok_s, val_bpc, last_loss, elapsed);
     gpu_train_fill_stats(out_stats, tcfg, ring_bytes, run_steps, run_tokens,
                          stream_bytes, elapsed, last_loss, last_gnorm, max_gnorm,
                          max_bn2, val_loss, val_bpc, m);

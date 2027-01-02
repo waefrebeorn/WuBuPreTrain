@@ -36,6 +36,7 @@ reported evidence, not as a gate.
 | Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
 | Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3 \|\| n_loops<2`) | recurrent loop; effective state reported via `WuBuModel.huginn_active` + stderr warning | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
 | Attention entropy collapse guard | `--attn-entropy-floor` / `attn_entropy_floor` | ON (`-1` = auto `0.1*log(attn_window)` nats, weight `0.01`) | attention forward/backward + CUDA reduction kernel | CPU smoke + deterministic tests pass; GPU A/B pending (`docs/ATTN_ENTROPY_COLLAPSE_GUARD.md`) |
+| sigmaReparam attention spectral cap | `--attn-specnorm` / `attn_specnorm` (iters `--attn-specnorm-iters`) | ON (`2.0`, 8 iterations; `0` = matched control) | post-optimizer projection on live `W_q`/`W_k`, CPU + CUDA power iteration | Gate FO (26/0) + CPU smoke; GPU A/B queued (`docs/ATTN_ENTROPY_COLLAPSE_GUARD.md`) |
 | Causal windowed-graph multi-hop attention | `--ball-hops` / `ball_hops` | ON (`2`, edge window 1, tau 0.5) | embedding-boundary graph block + ball-attention hook, CPU+CUDA | deterministic propagation 55/55; GPU A/B queued under `docs/NOW.md` (`docs/MULTIHOP_ATTENTION.md`) |
 | Conformal LR damping | `--conformal-lr` / `conformal_lr` | ON (`1`, exp `1.0`) | AdamW segments CPU+CUDA (`wubu_adamw_range_conformal`, `wubu_t_adamw_kernel`) | GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
 | Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
@@ -44,6 +45,7 @@ reported evidence, not as a gate.
 | Power-tower iterated-log radial positional encoding | `--radial-tower 1` / `radial_tower`, `radial_tower_levels` | ON (`1`, levels `4`); `2` = learned positional-embedding control, `0` = off | token input of the nested stack, CPU+CUDA (backward, checkpoint KV + tensors) | UNMEASURED; GPU A/B queued under docs/NOW.md needs-gpu (`docs/RADIAL_TOWER.md`) |
 | Gyromidpoint ball-attention value aggregation | `--ball-attn-agg gyromid\|tangent` / `attn_agg` | ON (`1` gyromid; `0` keeps the tangent control) | attention value aggregation, CPU+CUDA | wired + FD gate EJ; GPU A/B queued under `docs/NOW.md` needs-gpu (`docs/BALL_ATTN_AGG.md`) |
 | Hyperbolic VAE bottleneck + Poincare KL | `--ball-vae-weight` / `ball_vae_weight`, `--ball-vae-sigma` / `ball_vae_sigma` | ON (`0.01`, sigma `0.05`) | final hidden-state reparameterization + KL, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_VAE.md`) |
+| Dual-nested spatio-temporal WuBu nest (WuBu-S + WuBu-T) | `WuBuOmniUnifyCfg.st_nest` / `st_nest` | ON (`1`) | multimodal omni live path (video + audio frame latents), C11 + CUDA level kernels | CPU synthetic slice: next-frame MSE 0.176616 vs 0.175043 control (not a win); real-slice GPU A/B queued (`docs/ST_NEST.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own
@@ -92,6 +94,20 @@ combined default path, and how they are now composed:
 - CUDA still fails closed (`wubu_cuda_trainer_config_supported`) for configs it
   cannot execute; the supported L-layer path runs transport and nest
   forward/backward kernels.
+- Live streaming parity (`wubu_step_token` vs `wubu_seq_logits`) restored under
+  the all-on defaults: the streaming path now advances the per-layer Ball-SSM
+  recurrence (single ball and nested multi-ball) instead of running attention on
+  SSM layers, applies the causal multi-hop graph block at the embedding
+  boundary, uses hyp-RMSNorm on the FFN input, matches the Euclidean product
+  head exp-map scale and passes a curvature-MoE cache (it previously passed
+  `NULL`, silently skipping the FFN).  Streaming parity measured `1.49e-8`
+  (`test_omni_bridge` at merged HEAD).
+- Physics-scale FFN growth/shrink copies every post-FFN design block (SSM,
+  curvature router/MoE, SO(d) nest rotation) and distributes added width per
+  MoE expert so `GROW_FFN` stays function-preserving (`max_logit_delta < 1e-4`).
+- `wubu_seq_last_token_loss_grad` (RLVR/GRPO policy gradient) skips the
+  training-only ball-flow and entailment-cone auxiliary losses, keeping the
+  action-likelihood gradient clean.
 
 ## Layer-family growth with all designs enabled
 

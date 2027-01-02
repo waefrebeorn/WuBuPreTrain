@@ -723,16 +723,18 @@ def top_uncovered_gaps(gaps, covered, limit=5):
     return out
 
 
-def measure_first_gaps(gaps, covered, limit=15):
-    """Unmeasured uncovered gaps, highest priority first."""
+def measure_first_gaps(gaps, covered=None, limit=None):
+    """Unmeasured gaps, highest priority first.
+
+    Coverage by a research card never removes an unmeasured target from this
+    queue: an unmeasured gap must be measured before it can be researched.
+    """
     out = []
     for gap in sorted(gaps, key=sort_key):
         if gap["status"] != "unmeasured":
             continue
-        if gap["id"] in covered:
-            continue
         out.append(gap)
-        if len(out) >= limit:
+        if limit is not None and len(out) >= limit:
             break
     return out
 
@@ -851,7 +853,7 @@ def render_markdown(payload, gaps, top_gaps, rounds, covered, card_sets=None,
         lines.append("- none")
     lines.append("")
 
-    lines.append("## MEASURE_FIRST queue (unmeasured uncovered gaps)")
+    lines.append("## MEASURE_FIRST queue (unmeasured gaps)")
     lines.append("")
     lines.append(
         "Unmeasured targets carry distance 1.0 and are ranked by priority only "

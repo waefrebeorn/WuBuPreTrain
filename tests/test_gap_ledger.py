@@ -288,7 +288,29 @@ class GapLedgerTest(unittest.TestCase):
                 self.assertNotIn(
                     card["gap"], gaps_seen,
                     "round %d re-covers already-covered gap %s" % (rnd, card["gap"]))
-            gaps_seen.update(card["gap"] for card in cards)
+            for card in cards:
+                cover_ids = [card["gap"]] + [
+                    str(extra) for extra in (card.get("also_fixes") or []) if extra]
+                seen_in_round = set()
+                for gid in cover_ids:
+                    self.assertIn(
+                        gid, ledger,
+                        "card %s also_fixes/gap %s is not a real ledger gap" % (
+                            card["id"], gid))
+                    self.assertNotIn(
+                        gid, seen_in_round,
+                        "card %s repeats covered gap %s within the card" % (
+                            card["id"], gid))
+                    self.assertNotIn(
+                        gid, gaps_seen,
+                        "round %d re-covers already-covered gap %s (via %s)" % (
+                            rnd, gid, card["id"]))
+                    seen_in_round.add(gid)
+            for card in cards:
+                gaps_seen.add(card["gap"])
+                for extra in (card.get("also_fixes") or []):
+                    if extra:
+                        gaps_seen.add(str(extra))
 
         newest = max(rounds)
         newest_file = next(p for p in card_paths if self._card_round(p) == newest)
@@ -310,8 +332,23 @@ class GapLedgerTest(unittest.TestCase):
                     extra = card.get("also_fixes")
                     if isinstance(extra, list):
                         prior_covered.update(str(item) for item in extra if item)
+        area_order = {"context": 0, "output": 1, "agentic": 2, "knowledge": 3,
+                      "modality": 4, "capacity": 5}
+
+        def oracle_key(gap):
+            return (-gap["priority"], -int(bool(gap["required"])),
+                    area_order.get(gap.get("area", ""), 9), gap["id"])
+
+        oracle_top = [
+            gap["id"] for gap in sorted(payload["gaps"], key=oracle_key)
+            if gap["status"] in ("fail", "measured")
+            and gap["id"] not in prior_covered
+            and gap["distance"] > 0.0
+        ][:5]
         expected_top = [gap["id"] for gap in self.mod.top_uncovered_gaps(
             payload["gaps"], prior_covered, limit=5)]
+        self.assertEqual(expected_top, oracle_top,
+                         "top_uncovered_gaps disagrees with the measured-only oracle")
         self.assertEqual(len(expected_top), 5)
         newest_gaps = {card["gap"] for card in rounds[newest]}
         missing = set(expected_top) - newest_gaps
@@ -319,6 +356,63 @@ class GapLedgerTest(unittest.TestCase):
             missing,
             "newest round %d does not cover the advertised top 5 uncovered gaps: %s" % (
                 newest, sorted(missing)))
+
+    def test_measure_first_keeps_unmeasured_gaps_covered_by_cards(self):
+        payload, _ = self.mod.build(
+            ROOT, ROOT / "obj" / "gate" / "usable_scorecard.json",
+            ROOT / "obj" / "gate" / "domain_bpc.json", {})
+        covered = self.mod.covered_gap_ids(ROOT)
+        by_id = {gap["id"]: gap for gap in payload["gaps"]}
+        for gid in ("scorecard.context.ruler_13task_avg_1m",
+                    "scorecard.modality.grokking_sustained"):
+            self.assertIn(gid, covered, "round-4 card must cover %s" % gid)
+            self.assertEqual(by_id[gid]["status"], "unmeasured")
+            self.assertIn(gid, payload["measure_first"],
+                          "unmeasured covered gap %s dropped from MEASURE_FIRST" % gid)
+        gaps = [self.mod.make_gap(
+            "unit.unmeasured", "usable_scorecard", "G7", "metric", None, 1, ">=")]
+        queued = self.mod.measure_first_gaps(gaps, {"unit.unmeasured": "card"})
+        self.assertIn("unit.unmeasured", [gap["id"] for gap in queued])
+
+    def test_covered_gap_ids_honours_also_fixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "research" / "math_cards_gaps_1.json").write_text(
+                json.dumps([{"id": "c1", "gap": "gap.a",
+                             "also_fixes": ["gap.b"]}]), encoding="utf-8")
+            covered = self.mod.covered_gap_ids(root)
+            self.assertIn("gap.a", covered)
+            self.assertIn("gap.b", covered)
+            gaps = [
+                self.mod.make_gap("gap.a", "t", "G7", "m", 0, 1, ">="),
+                self.mod.make_gap("gap.b", "t", "G7", "m", 0, 1, ">="),
+                self.mod.make_gap("gap.c", "t", "G7", "m", 0, 1, ">="),
+            ]
+            top = [gap["id"] for gap in self.mod.top_uncovered_gaps(
+                gaps, covered, limit=5)]
+            self.assertEqual(top, ["gap.c"])
+        real_covered = self.mod.covered_gap_ids(ROOT)
+        self.assertIn("weakness.niah_live_recall", real_covered)
+        payload, _ = self.mod.build(
+            ROOT, ROOT / "obj" / "gate" / "usable_scorecard.json",
+            ROOT / "obj" / "gate" / "domain_bpc.json", {})
+        self.assertNotIn("weakness.niah_live_recall", payload["top_gaps"])
+
+    def test_eval_only_cards_do_not_claim_unmatched_ab_and_ruler_requires_target(self):
+        cards = {}
+        for path in (ROOT / "research").glob("math_cards_gaps_*.json"):
+            for card in json.loads(path.read_text(encoding="utf-8")):
+                cards[card["id"]] = card
+        for cid in ("atlas-val-shards-materialized",
+                    "qwen-eval-live-checkpoint-runner"):
+            threshold = cards[cid]["win_threshold"].lower()
+            self.assertNotIn("paired delta", threshold,
+                             "%s requires an arm/control delta without a control" % cid)
+            self.assertIn("bpc", threshold)
+        ruler = cards["ruler-13task-harness-live"]["win_threshold"]
+        self.assertRegex(
+            ruler, r"(?i)ruler.*(>=|at least)\s*0?\.8",
+            "RULER threshold must require the ledger target >= 0.8, not just measurement")
 
     def test_committed_ledger_artifacts_are_fresh(self):
         state_path = ROOT / "research" / "gap_ledger_state.json"

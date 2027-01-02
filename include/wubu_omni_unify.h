@@ -74,6 +74,11 @@ typedef struct {
     double   latency_max_barge_ms;
     uint32_t latency_iters;
 
+    /* Dual-nested spatio-temporal WuBu nest side module (WuBu-S + WuBu-T).
+     * Default ON (owner order 2026-12-31); it encodes per-frame latents with
+     * WuBu-S, decodes next-frame latents from the WuBu-T temporal context. */
+    int      st_nest;
+
     uint64_t seed;
 } WuBuOmniUnifyCfg;
 
@@ -422,6 +427,10 @@ int wubu_omni_audio_roundtrip_gate(const WuBuZephyrCfg *cfg,
 
 int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out);
 
+#define WUBU_ST_LIVE_DIM 12u
+#define WUBU_ST_LIVE_FRAMES 8u
+#define WUBU_ST_LIVE_CTX 16u
+
 typedef struct {
     WuBuOmniUnifyCfg        cfg;
     WuBuOmniStream          stream;
@@ -434,6 +443,15 @@ typedef struct {
     uint32_t                n_action_items;
     uint32_t                n_steps;
     uint32_t                next_span;
+    /* dual-nested spatio-temporal side module (WuBu-S encoder + WuBu-T decoder) */
+    int                     st_nest_on;
+    uint32_t                st_nest_frames;
+    uint32_t                st_nest_calls;
+    double                  st_nest_pred_mse;
+    float                   st_nest_lat[WUBU_ST_LIVE_FRAMES * WUBU_ST_LIVE_DIM];
+    uint32_t                st_nest_len;
+    float                   st_nest_ctx[WUBU_ST_LIVE_CTX];
+    void                   *st_nest_state;
 } WuBuOmniLiveHarness;
 
 int  wubu_omni_live_init(WuBuOmniLiveHarness *h, const WuBuOmniUnifyCfg *cfg);
@@ -450,6 +468,9 @@ int  wubu_omni_live_push_video(WuBuOmniLiveHarness *h,
 int  wubu_omni_live_push_action(WuBuOmniLiveHarness *h,
                                 const WuBuGuiAction *act);
 int  wubu_omni_live_step(WuBuOmniLiveHarness *h, uint32_t *n_tokens_out);
+int  wubu_omni_live_st_nest_stats(const WuBuOmniLiveHarness *h,
+                                  uint32_t *frames_out, uint32_t *calls_out,
+                                  double *pred_mse_out);
 
 #ifdef __cplusplus
 }
