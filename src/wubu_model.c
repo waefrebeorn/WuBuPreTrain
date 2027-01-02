@@ -20,6 +20,8 @@
 #include "wubu_nest_rot.h"
 #include "wubu_tangent_flow.h"
 #include "wubu_nest_desc.h"
+#include "wubu_nest_boundary.h"
+
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
@@ -2688,6 +2690,21 @@ static inline double curvature_from_alpha_layer(const WuBuConfig *cfg, double al
     return softplus_d(alpha) + layer_curvature_floor(cfg, layer);
 }
 
+/* Exact d(bounded curvature)/d(alpha) for a slot at logical layer `layer`:
+ * sigmoid(alpha) * loop_scale while the pre-clamp curvature is strictly inside
+ * the bounded-curvature interval, and 0 when the clamp is active. */
+static inline double wubu_dcurv_dalpha_layer(const WuBuConfig *cfg, double alpha,
+                                             uint32_t layer, double loop_scale)
+{
+    const double floor_c = layer_curvature_floor(cfg, layer);
+    const double eps = (floor_c * 1e-6 > DBL_EPSILON * 64.0)
+                           ? floor_c * 1e-6 : DBL_EPSILON * 64.0;
+    const double upper = 1.0 / (1.0 + eps);
+    const double raw = curvature_from_alpha_layer(cfg, alpha, layer) * loop_scale;
+    if (!isfinite(raw) || raw <= eps || raw >= upper) return 0.0;
+    return sigmoid_d(alpha) * loop_scale;
+}
+
 static inline double alpha_from_curvature_layer(const WuBuConfig *cfg, double c, uint32_t layer)
 {
     double y = c - layer_curvature_floor(cfg, layer);
@@ -2752,6 +2769,16 @@ static double wubu_layer_slot_curvature(const WuBuModel *m, size_t logical_layer
     return wubu_bounded_curvature(&m->cfg,
         curvature_from_alpha_layer(&m->cfg, alpha, (uint32_t)logical_layer) * ls,
         (uint32_t)logical_layer);
+}
+
+/* Boundary-block size: K when active, or the fixed matched-control block
+ * when nest_boundary_k == 0 (K=0 identity control with identical params). */
+static inline int wubu_nest_boundary_k_total(const WuBuConfig *cfg)
+{
+    if (!cfg || cfg->nest_boundary == 0u) return 0;
+    const int k = (int)cfg->nest_boundary_k;
+    if (k > 0) return k;
+    return WUBU_NEST_BOUNDARY_CTRL_K;
 }
 
 /* Float-row wrappers for the inter-layer curvature transport (config flag
@@ -3175,6 +3202,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.shell_schedule_decay = 0.0f;
     c.nest_transition = 1u;
     c.nest_descriptor = 1u;
+    c.nest_boundary = 1u;
+    c.nest_boundary_k = 3u;
+
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -3491,7 +3521,14 @@ static void compute_layout(WuBuModel *m)
         m->lo_nest_desc = lo;
         lo += wubu_nest_desc_param_count((int)D);
     } else {
-        m->lo_nest_desc = SIZE_MAX;
+        m->lo_nest_desc = SIZE_MAX;    }
+    if (m->cfg.nest_boundary != 0u) {
+        const int kb = wubu_nest_boundary_k_total(&m->cfg);
+        m->lo_nest_boundary = lo;
+        lo += wubu_nest_boundary_param_count((int)D, kb);
+    } else {
+        m->lo_nest_boundary = SIZE_MAX;
+
     }
     m->layer_stride = lo;
 
@@ -3890,6 +3927,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->lo_delta_be != SIZE_MAX) {
             for (size_t h = 0; h < (size_t)cfg->n_heads; h++) lp[m->lo_delta_be + h] = -1.5f;
         }
+        if (m->lo_nest_boundary != SIZE_MAX)
+            wubu_nest_boundary_init((int)D, wubu_nest_boundary_k_total(&m->cfg),
+                                    lp + m->lo_nest_boundary);
+
         double c_init = (cfg->shell_scale > 0.0f && cfg->shell_scale != 1.0f)
                       ? wubu_shell_curvature_init(&m->cfg, l)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
@@ -3900,6 +3941,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                 (int)tangent_flow_rank_eff(cfg, D), lp + m->lo_tangent_flow);
         if (m->lo_nest_desc != SIZE_MAX)
             wubu_nest_desc_init((int)D, lp + m->lo_nest_desc);
+        if (m->lo_nest_boundary != SIZE_MAX)
+            wubu_nest_boundary_init((int)D, wubu_nest_boundary_k_total(&m->cfg),
+                                    lp + m->lo_nest_boundary);
+
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
@@ -6905,6 +6950,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const int tf_identity = (m->cfg.tangent_flow == 2u) ? 1 : 0;
     const bool desc_on = (m->cfg.nest_descriptor != 0u && m->lo_nest_desc != SIZE_MAX && !euc);
     const bool desc_ctl = (m->cfg.nest_descriptor == 2u);
+    const bool nest_boundary_on = (m->cfg.nest_boundary != 0u &&
+                                   m->lo_nest_boundary != SIZE_MAX);
+
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -7205,6 +7253,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (nest_on) act_floats += S_total * TDb;       /* pre-rotation residual states (per slot) */
     if (tf_on) act_floats += S_total * TDb;         /* pre-flow level outputs (per slot) */
     if (desc_on) act_floats += 2u * S_total * D + S_total;  /* descriptor rot/in states + per-slot sigma */
+    if (nest_boundary_on) act_floats += S_total * TDb; /* post-transition states for boundary VJP */
+
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -7274,7 +7324,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         desc_ld_rot = buf + pos; pos += S_total * D;
         desc_ld_in  = buf + pos; pos += S_total * D;
         desc_sigma  = buf + pos; pos += S_total;
-    }
+    }    float *bn_pre = NULL;
+    if (nest_boundary_on) { bn_pre = buf + pos; pos += S_total * TDb; }
+
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -8240,6 +8292,22 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 (void)wubu_nest_rot_forward((int)D, nrot,
                                             nest_pre + (s + 1u) * TDb + t * D,
                                             x_next + t * D, nident);
+            }
+        }
+        if (nest_boundary_on && s + 1u < S_total) {
+            const double c_to = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s + 1u], slot_cycle[s + 1u], slot_is_core[s + 1u]);
+            const float *braw = lp + m->lo_nest_boundary;
+            const float *nraw = nest_on ? (lp + m->lo_nest_rot) : NULL;
+            const int nident = (m->cfg.nest_transition == 2u) ? 1 : 0;
+            const int kuse = (int)m->cfg.nest_boundary_k;
+            const int ktot = wubu_nest_boundary_k_total(&m->cfg);
+            float *pre = bn_pre + (s + 1u) * TDb;
+            memcpy(pre, x_next, TDb * sizeof(float));
+            for (size_t t = 0u; t < TB; t++) {
+                (void)wubu_nest_boundary_forward(
+                    (int)D, kuse, ktot, c, c_to, (int)transport_on,
+                    braw, nraw, nident, pre + t * D, x_next + t * D);
             }
         }
         if (desc_on && s + 1u < S_total) {
@@ -9565,7 +9633,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             double d_c_norm = 0.0;
             hyp_rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, c,
                             wubu_ball_norm_limit(&m->cfg), &d_c_norm, m->cfg.fastpath);
-            d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_norm * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         } else {
             rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, m->cfg.fastpath);
         }
@@ -9619,7 +9687,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                         glp + m->lo_ln_attn, TB, D, c,
                                         wubu_ball_norm_limit(&m->cfg), &d_c_norm,
                                         m->cfg.fastpath);
-                        d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+                        d_alpha_eff_layer[p] += d_c_norm * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
                     } else {
                         rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
                                     glp + m->lo_ln_attn, TB, D, m->cfg.fastpath);
@@ -9906,7 +9974,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     }
                 }
             }
-            d_alpha_eff_layer[p] += d_c_einstein * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_einstein * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
             free(hbuf);
             free(emid_d);
             free(dheads);
@@ -10289,7 +10357,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     if (m->cfg.product_head_split > 0u &&
                         h < (size_t)m->cfg.product_head_split) continue;
                     double a_h = wubu_alpha_eff_head(m, p, h);
-                    d_alpha_eff_head[p][h] += d_c_h[h] * loop_scale * sigmoid_d(a_h);
+                    d_alpha_eff_head[p][h] += d_c_h[h] *
+                        wubu_dcurv_dalpha_layer(&m->cfg, a_h, (uint32_t)l, loop_scale);
                 }
             } else {
                 double d_c_sum = 0.0;
@@ -10298,7 +10367,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         h < (size_t)m->cfg.product_head_split) continue;
                     d_c_sum += d_c_h[h];
                 }
-                d_alpha_eff_layer[p] += d_c_sum * loop_scale * sigmoid_d(alpha);
+                d_alpha_eff_layer[p] += d_c_sum *
+                    wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
             }
             if (m->cfg.adaptive_tangent_beta != 0u) {
                 double sb = sigmoid_d((double)lp[m->lo_tangent_beta_raw]);
@@ -10334,7 +10404,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         } else {
             double d_c_rope = 0.0;
             layer_rope_bwd(m, c, u_l, dt2, TB, H, DH, 0u, &d_c_rope);
-            d_alpha_eff_layer[p] += d_c_rope * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_rope * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         }
         wubu_model_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
@@ -10388,7 +10458,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             double d_c_norm = 0.0;
             hyp_rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, c,
                             wubu_ball_norm_limit(&m->cfg), &d_c_norm, m->cfg.fastpath);
-            d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_norm * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         } else {
             rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, m->cfg.fastpath);
         }
@@ -10570,7 +10640,44 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (dctx != dctx_stack) free(dctx);
             if (dldr != dldr_stack) free(dldr);
-            if (gb != gb_stack) free(gb);
+            if (gb != gb_stack) free(gb);        }
+        /* Mirror of the learnable boundary residual (Eq. 2): runs last in
+         * forward order so it is inverted first here, before the nest
+         * rotation and transport. */
+        if (nest_boundary_on && s > 0u) {
+            const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+            const size_t bbase = m->off_layers + p_prev * m->layer_stride;
+            const float *braw = m->params + bbase + m->lo_nest_boundary;
+            double *bg = grad_accum + bbase + m->lo_nest_boundary;
+            const float *nraw = nest_on ? (m->params + bbase + m->lo_nest_rot) : NULL;
+            double *ng = nest_on ? (grad_accum + bbase + m->lo_nest_rot) : NULL;
+            const int nident = (m->cfg.nest_transition == 2u) ? 1 : 0;
+            const int kuse = (int)m->cfg.nest_boundary_k;
+            const int ktot = wubu_nest_boundary_k_total(&m->cfg);
+            const double c_prev = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s - 1u], slot_cycle[s - 1u], slot_is_core[s - 1u]);
+            const size_t nb = wubu_nest_boundary_param_count((int)D, ktot);
+            const size_t nr = (nraw != NULL) ? wubu_nest_rot_param_count((int)D) : 0u;
+            float bstack[2048], rstack[2048];
+            float *gbuf = (nb <= 2048u) ? bstack : (float *)calloc(nb, sizeof(float));
+            float *rbuf = (nr <= 2048u) ? rstack : (nr ? (float *)calloc(nr, sizeof(float)) : NULL);
+            if (gbuf && (nr == 0u || rbuf)) {
+                memset(gbuf, 0, nb * sizeof(float));
+                if (nr) memset(rbuf, 0, nr * sizeof(float));
+                const float *pre = bn_pre + s * TDb;
+                for (size_t t = 0u; t < TB; t++) {
+                    (void)wubu_nest_boundary_backward(
+                        (int)D, kuse, ktot, c_prev, c, (int)transport_on,
+                        braw, nraw, nident, pre + t * D, dx + t * D,
+                        dx + t * D, gbuf, rbuf);
+                }
+                for (size_t i = 0u; i < nb; i++) bg[i] += (double)gbuf[i];
+                if (nr && ng)
+                    for (size_t i = 0u; i < nr; i++) ng[i] += (double)rbuf[i];
+            }
+            if (gbuf && gbuf != bstack) free(gbuf);
+            if (rbuf && rbuf != rstack) free(rbuf);
+
         }
         /* Mirror of the forward isometric SO(d) transition: invert the learned
          * rotation and accumulate its parameter gradient before transport. */
@@ -10611,8 +10718,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             const double alpha_prev = wubu_alpha_eff_layer(m, p_prev);
             const double ls_prev = slot_is_core[s - 1u]
                 ? wubu_loop_curv_scale(&m->cfg, (int)slot_cycle[s - 1u]) : 1.0;
-            d_alpha_eff_layer[p_prev] += dc_prev * ls_prev * sigmoid_d(alpha_prev);
-            d_alpha_eff_layer[p] += dc_cur * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p_prev] += dc_prev *
+                wubu_dcurv_dalpha_layer(&m->cfg, alpha_prev, (uint32_t)phys_layer[s - 1u], ls_prev);
+            d_alpha_eff_layer[p] += dc_cur *
+                wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         }
         if (tf_on && s > 0u) {
             const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
@@ -10640,7 +10749,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const size_t Lp = wubu_phys_layers(&m->cfg);
         if (d_c0_inj != 0.0 && Lp > 0u) {
             const size_t p0 = wubu_phys_layer(&m->cfg, 0);
-            d_alpha_eff_layer[p0] += d_c0_inj * sigmoid_d(wubu_alpha_eff_layer(m, p0));
+            d_alpha_eff_layer[p0] += d_c0_inj *
+                wubu_dcurv_dalpha_layer(&m->cfg, wubu_alpha_eff_layer(m, p0), 0u, 1.0);
         }
         if (curv_delta_on) {
             for (size_t j = 0; j < Lp && j < WUBU_MODEL_MAX_LAYERS; j++) {
@@ -12658,7 +12768,8 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                 const size_t l = (ll < WUBU_MODEL_MAX_LAYERS)
                                ? ll : WUBU_MODEL_MAX_LAYERS - 1u;
                 const double alpha_eff = wubu_alpha_eff_layer(m, l);
-                double g_alpha = g_arr[l] * sigmoid_d(alpha_eff);
+                double g_alpha = g_arr[l] *
+                    wubu_dcurv_dalpha_layer(&m->cfg, alpha_eff, (uint32_t)l, 1.0);
                 if (m->cfg.curv_delta_res != 0u) {
                     suffix += g_alpha;
                     g_alpha = suffix;
@@ -15517,6 +15628,22 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 if (xb != xpre) free(xb);
             }
         }
+        if (m->cfg.nest_boundary != 0u && m->lo_nest_boundary != SIZE_MAX &&
+            s + 1u < S) {
+            int nk = 0, ncore = 0, nle = 0, npre = 0, ncoda = 0;
+            wubu_loop_slot_info(L32, Kloop, S, s + 1u, m->cfg.loop_all_layers,
+                                &nk, &ncore, &nle, &npre, &ncoda);
+            const double c_to = wubu_layer_slot_curvature(
+                m, (size_t)phys_layer[s + 1u], (uint32_t)nk, ncore);
+            const float *nraw = (m->cfg.nest_transition != 0u && m->lo_nest_rot != SIZE_MAX)
+                                    ? (lp + m->lo_nest_rot) : NULL;
+            (void)wubu_nest_boundary_forward(
+                (int)D, (int)m->cfg.nest_boundary_k,
+                wubu_nest_boundary_k_total(&m->cfg), c, c_to,
+                (int)(m->cfg.layer_transport != 0u && !euc),
+                lp + m->lo_nest_boundary, nraw,
+                (m->cfg.nest_transition == 2u) ? 1 : 0, x, x);
+        }
         if (desc_step_on && s + 1u < S) {
             const float *dpar = lp + m->lo_nest_desc;
             const bool nest_step_on = (m->cfg.nest_transition != 0u &&
@@ -17238,6 +17365,13 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.nest_desc", l);
             ADD_TENSOR(nm, base + m->lo_nest_desc, wubu_nest_desc_param_count((int)D));
         }
+        if (m->lo_nest_boundary != SIZE_MAX) {
+            snprintf(nm, sizeof(nm), "L%zu.nest_boundary", l);
+            ADD_TENSOR(nm, base + m->lo_nest_boundary,
+                       wubu_nest_boundary_param_count((int)D,
+                           wubu_nest_boundary_k_total(&m->cfg)));
+
+        }
         if (m->cfg.delta_mem != 0u) {
             const size_t R  = effective_delta_rank(&m->cfg);
             const size_t DR = H * R;
@@ -18111,6 +18245,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_infonce_temp",     WUBU_KV_F32, &m->cfg.ball_infonce_temp,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_stride",   WUBU_KV_U32, &m->cfg.ball_infonce_stride,  4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_descriptor",       WUBU_KV_U32, &m->cfg.nest_descriptor,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "nest_boundary",         WUBU_KV_U32, &m->cfg.nest_boundary,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "nest_boundary_k",       WUBU_KV_U32, &m->cfg.nest_boundary_k,      4u, &n_kv);
+
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
@@ -18429,7 +18566,8 @@ static bool wubu_checkpoint_scan_tensors(const uint8_t *payload, size_t payload_
                                          bool *has_geo_tau, bool *has_lm_head,
                                          bool *has_ssm, bool *has_moe,
                                          bool *has_lorentz, bool *has_nest_rot,
-                                         bool *has_curv_router, bool *has_nested)
+                                         bool *has_curv_router, bool *has_nested,
+                                         bool *has_nest_boundary)
 {
     for (uint32_t i = 0; i < n_tensors; i++) {
         if (pos + 4u > payload_len) return false;
@@ -18453,6 +18591,8 @@ static bool wubu_checkpoint_scan_tensors(const uint8_t *payload, size_t payload_
         if ((nlen == 11u && memcmp(tname, "lorentz_mix", 11u) == 0) ||
             (nlen == 13u && memcmp(tname, "lorentz_scale", 13u) == 0)) *has_lorentz = true;
         if (wubu_tensor_name_ends_with(tname, nlen, ".nest_rot")) *has_nest_rot = true;
+        if (wubu_tensor_name_ends_with(tname, nlen, ".nest_boundary"))
+            *has_nest_boundary = true;
         if (wubu_tensor_name_ends_with(tname, nlen, ".curv_router")) *has_curv_router = true;
         if (wubu_tensor_name_ends_with(tname, nlen, ".ssm.nested_curv") ||
             wubu_tensor_name_ends_with(tname, nlen, ".ssm.nested_gate")) *has_nested = true;
@@ -18505,6 +18645,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_shell_spread_kv = false;
     bool     has_nest_transition_kv = false;
     bool     has_nest_descriptor_kv = false;
+    bool     has_nest_boundary_kv = false;
+
     bool     has_ball_hops_kv = false;
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
@@ -18783,7 +18925,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("ball_infonce_stride")) cfg.ball_infonce_stride = u;
                 else if (MATCH_KEY("nest_descriptor")) {
                     has_nest_descriptor_kv = true;
-                    if (!override_cfg) cfg.nest_descriptor = u;
+                    if (!override_cfg) cfg.nest_descriptor = u;                }
+                else if (MATCH_KEY("nest_boundary")) {
+                    has_nest_boundary_kv = true;
+                    if (!override_cfg) cfg.nest_boundary = u;
+                }
+                else if (MATCH_KEY("nest_boundary_k")) {
+                    if (!override_cfg) cfg.nest_boundary_k = u;
+
                 }
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
@@ -18994,7 +19143,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
         if (!has_geodesic_decode_kv || !has_ssm_mask_kv ||
             !has_curv_moe_experts_kv || !has_lorentz_readout_kv ||
-            !has_nest_transition_kv || !has_curv_router_kv) {
+            !has_nest_transition_kv || !has_curv_router_kv ||
+            !has_nest_boundary_kv) {
             bool has_geo_tau = false;
             bool has_lm_head = false;
             bool has_ssm = false;
@@ -19003,11 +19153,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             bool has_nest_rot = false;
             bool has_curv_router = false;
             bool has_nested = false;
+            bool has_nest_boundary = false;
             if (wubu_checkpoint_scan_tensors(payload, payload_len, pos, hdr.n_tensors,
                                              &has_geo_tau, &has_lm_head,
                                              &has_ssm, &has_moe, &has_lorentz,
                                              &has_nest_rot, &has_curv_router,
-                                             &has_nested)) {
+                                             &has_nested, &has_nest_boundary)) {
                 if (!has_geodesic_decode_kv) {
                     if (has_geo_tau && !has_lm_head) cfg.geodesic_decode = 1u;
                     else if (has_lm_head && !has_geo_tau) cfg.geodesic_decode = 0u;
@@ -19019,6 +19170,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 }
                 if (!has_lorentz_readout_kv && !has_lorentz) cfg.lorentz_readout = 0u;
                 if (!has_nest_rot) cfg.nest_transition = 0u;
+                if (!has_nest_boundary_kv && !has_nest_boundary) cfg.nest_boundary = 0u;
                 if (!has_curv_router) cfg.curv_router = 0u;
                 if (has_nested_balls_kv && !has_nested) legacy_nested_missing = true;
             }
@@ -19391,7 +19543,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     const bool legacy_layout =
         legacy_flow_defaulted ||
         !has_geodesic_decode_kv || !has_ssm_mask_kv || !has_curv_moe_experts_kv ||
-        !has_lorentz_readout_kv || !has_nest_transition_kv || !has_curv_router_kv;
+        !has_lorentz_readout_kv || !has_nest_transition_kv || !has_curv_router_kv ||
+        !has_nest_boundary_kv;
     if (has_opt_state && has_opt_hashes && m->opt_m && m->opt_v) {
         if (stored_opt_nelems != (uint64_t)m->n_params) {
             fprintf(stderr, "[wubu_load] %s: optimizer element count %llu != model %zu; resetting optimizer state\n",
@@ -19638,6 +19791,9 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
     if (cfg->n_layers >= 3u && cfg->n_loops >= 2u)
         ENABLE_FIELD(huginn, def.huginn ? def.huginn : 1u);
     ENABLE_FIELD(nest_descriptor,    def.nest_descriptor    ? def.nest_descriptor    : 1u);
+    ENABLE_FIELD(nest_boundary,      def.nest_boundary      ? def.nest_boundary      : 1u);
+    ENABLE_FIELD(nest_boundary_k,    def.nest_boundary_k    ? def.nest_boundary_k    : 3u);
+
 #undef ENABLE_FIELD
     return changed;
 }

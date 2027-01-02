@@ -276,6 +276,13 @@ typedef struct WuBuConfig {
      * 1 = on (default, all designs on), 2 = matched-parameter control (zero
      * descriptor, constant sigma = 1). */
     uint32_t nest_descriptor;
+    /* Per-level learnable boundary points (Eq. 2 of WuBu_Nesting.md).
+     * nest_boundary = 1 enables the boundary residual, 0 removes the block.
+     * nest_boundary_k = number of origin-tangent boundary vectors per level;
+     * 0 is the matched-parameter identity control (block allocated with
+     * WUBU_NEST_BOUNDARY_CTRL_K vectors but not evaluated). Default ON K=3. */
+    uint32_t nest_boundary;
+    uint32_t nest_boundary_k;
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -404,6 +411,8 @@ typedef struct WuBuModel {
     size_t         lo_tangent_flow;
     /* Per-layer level descriptor / spread parameter block (SIZE_MAX when off) */
     size_t         lo_nest_desc;
+    /* Per-layer learnable boundary tangent vectors + 3 gate weights (SIZE_MAX when off) */
+    size_t         lo_nest_boundary;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */
