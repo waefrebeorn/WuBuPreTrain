@@ -184,7 +184,8 @@ EOF
   while [ "$changed" -eq 1 ]; do
     changed=0
     pending=""
-    for ho in "${HOST_OBJS[@]}"; do
+    # Include host helpers called directly by the GPU backend.
+    for ho in "${HOST_OBJS[@]}" "$OBJ_DIR/wubu_gpu_backend.o"; do
       pending="$pending
 $(nm --undefined-only "$ho" | awk '{print $2}' | grep -E '^wubu_' || true)"
     done

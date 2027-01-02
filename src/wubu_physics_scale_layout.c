@@ -6,6 +6,7 @@
 #include "wubu_curv_router.h"
 #include "wubu_nest_rot.h"
 #include "wubu_nest_desc.h"
+#include "wubu_complex_block.h"
 #include "wubu_tangent_flow.h"
 #include <stdlib.h>
 #include <string.h>
@@ -379,6 +380,8 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
     }
     if (dm->lo_nest_desc != SIZE_MAX && sm->lo_nest_desc != SIZE_MAX)
         COPY_LAYER_FIELD(lo_nest_desc, wubu_nest_desc_param_count((int)D));
+    if (dm->lo_complex_q != SIZE_MAX && sm->lo_complex_q != SIZE_MAX)
+        COPY_LAYER_FIELD(lo_complex_q, wubu_complex_block_weight_count(D, D));
     if (dm->lo_shell_gate_w != SIZE_MAX && sm->lo_shell_gate_w != SIZE_MAX)
         scale_copy_block(dl, dm->lo_shell_gate_w, sl, sm->lo_shell_gate_w, H);
 
@@ -434,6 +437,8 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
         COPY_LAYER_FIELD(lo_mla_w_uv, D * R);
         COPY_LAYER_FIELD(lo_mla_w_kr, RR * D);
     }
+    if (dm->lo_complex_q != SIZE_MAX && sm->lo_complex_q != SIZE_MAX)
+        COPY_LAYER_FIELD(lo_complex_q, wubu_complex_block_weight_count(D, D));
 
     #undef COPY_LAYER_FIELD
 }
