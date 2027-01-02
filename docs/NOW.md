@@ -136,6 +136,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175a5 step54965 trainloss3.6699 valBPC5.28045 dom fineweb5.0458 wubu_val5.5151 tok/s3866 commit000046a live step55776 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175a5 step54965 trainloss4.2400 valBPC5.28045 dom fineweb5.0458 wubu_val5.5151 tok/s2174 commit000046a live step56184 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.6664 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3885 commit000046a live step56184 continuing
+- 2027-01-01: bytepatch-allon (G5). Reproduced the Hermes seq90 failure at cfbdee5 in a scratch worktree: the all-designs-on raw byte path reported step-1 gn 13586839408945.736 and `raw_steps=0` (Test 39 fails at 1870/1910 on a 60-step run) while the entropy arm trained 60 steps. History bisect: the all-on exact-backward merge 2048bd7 (c95f822) already removed the source — the Einstein-midpoint readout now compacts head inputs to the ball before `wubu_einstein_midpoint_heads`, so the step-1 gn at tip is 3.195. Landed here: `tests/test_byte_patch.c` Test 39 adds a strict numeric gate that trains the raw all-on config for one step and requires `last_grad_norm < WUBU_BLT_MAX_STEP1_GNORM` (default 100; METRIC `blt_raw_step1_grad_norm`), and `wubu_train`/`wubu_train_stream` now print `[WuBu TRAIN] FAIL stage=... rc=...` on stderr for every -1 return, including the rc=-5 non-finite worker abort that used to fail silently after step 1.
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -149,12 +150,14 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging
 - Fix review findings: Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
-- Fix review findings: Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level (editing Makefile, README.md, docs/TANGENT_FLOW_FIELD.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Fix review findings: Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level
 - Fix review findings: Follow up Hermes: laptop-train (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernel_math.h)
 - Fold swarm-l226-sdft-continual into main
 - Fold swarm-l353-audit-V-1798799901 into main
-- Fix review findings: Learnable per-level scale s_i in the scale-aware exp/log maps (editing Makefile, README.md, docs/SCALE_AWARE_EXP.md, include/wubu_model.h, scripts/check_all_headers.sh)
-- Fix wizard_distill planted-rollback gate under all-on
+- Fix review findings: Learnable per-level scale s_i in the scale-aware exp/log maps
+- Fix wizard_distill planted-rollback gate under all-on (editing src/wubu_wizard_distill.c)
+- Anisotropic resonant gating of nested levels
+- Fix review findings: Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
 
 ## Recent results
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
@@ -198,3 +201,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l404_port_a0ce0944: GOAL G5 | OUTCOME win | METRIC merged-build-RC 2 -> 0 (worker-reported)
 - swarm_l409_math_hyperbolic_dropout: GOAL G1 | OUTCOME neutral | METRIC hyperbolic_dropout_gpu_ab not_run -> queued_needs-gpu (worker-reported)
 - swarm_l423_math_nest_phi_logcurv_schedule_fix: GOAL G1 | OUTCOME win | METRIC curv_sched_review_defects 5 -> 0 (worker-reported)
+- swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_agg_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l413_math_nest_spatiotemporal_dual_fix: GOAL G6 | OUTCOME win | METRIC g6_heldout_rel_mse_improvement invalid(train=eval) -> +0.0490 (CI [0.0214,0.0651]) (worker-reported)

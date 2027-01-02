@@ -12509,6 +12509,16 @@ static void wubu_async_storage_free(double *ring1, float *stash,
     free(stash);
 }
 
+/* Every wubu_train/wubu_train_stream failure names the stage that rejected the
+ * run so callers (CLI, tests, telemetry) can tell a bad argument or a failed
+ * resource allocation from a worker/thread error instead of a bare -1. */
+static int wubu_train_fail(const char *stage, const char *reason)
+{
+    fprintf(stderr, "[WuBu TRAIN] FAIL stage=%s: %s\n", stage, reason);
+    fflush(stderr);
+    return -1;
+}
+
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,
                     const uint8_t *val_data,   size_t val_len,
@@ -12516,7 +12526,10 @@ int wubu_train(WuBuModel *m,
                     WuBuTrainStats *out_stats)
 {
     if (!m || !train_data || !tcfg ||
-        train_len <= wubu_effective_byte_window(&m->cfg) + 1u) return -1;
+        train_len <= wubu_effective_byte_window(&m->cfg) + 1u) {
+        return wubu_train_fail("args",
+            "null model/input/config or train_len <= effective byte window + 1");
+    }
 
     /* Optional progressive context curriculum: comma-separated ctx_len stages
      * spread evenly over the run. Every stage must fit the training buffer.
@@ -12527,7 +12540,7 @@ int wubu_train(WuBuModel *m,
     if (wubu_ctx_schedule_parse(tcfg->ctx_schedule, train_len, ctx_stages,
                                 sizeof(ctx_stages) / sizeof(ctx_stages[0]),
                                 &n_ctx_stages) != 0) {
-        return -1;
+        return wubu_train_fail("ctx_schedule", "ctx_schedule stage does not fit the training buffer");
     }
 
     if (wubu_gpu_training_requested()) {
@@ -12539,12 +12552,16 @@ int wubu_train(WuBuModel *m,
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
         m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S ||
         m->cfg.mp2s != 0u) {
-        if (wubu_model_mp2s_ensure(m) != 0) return -1;
+        if (wubu_model_mp2s_ensure(m) != 0) {
+            return wubu_train_fail("mp2s", "wubu_model_mp2s_ensure failed to allocate/attach MP-2S state");
+        }
     }
 
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
-    if (!m->opt_m || !m->opt_v) return -1;
+    if (!m->opt_m || !m->opt_v) {
+        return wubu_train_fail("alloc", "optimizer moment buffers opt_m/opt_v allocation failed");
+    }
 
     int workers = (tcfg->num_workers > 0) ? tcfg->num_workers : 4;
     if (workers > 64) {
@@ -12556,12 +12573,14 @@ int wubu_train(WuBuModel *m,
     const int grad_accum = (tcfg->accum_steps > 1) ? tcfg->accum_steps : ((tcfg->grad_accum > 1) ? tcfg->grad_accum : 1);
 
     WuBuComputeHive hive;
-    if (wubu_compute_hive_init(&hive, workers, m->n_params) != 0) return -1;
+    if (wubu_compute_hive_init(&hive, workers, m->n_params) != 0) {
+        return wubu_train_fail("hive", "wubu_compute_hive_init failed (worker threads)");
+    }
 
     double *accum_grad = (double *)calloc(m->n_params, sizeof(double));
     if (!accum_grad) {
         wubu_compute_hive_destroy(&hive);
-        return -1;
+        return wubu_train_fail("alloc", "gradient accumulator allocation failed");
     }
 
     WuBuDistHive dh;
@@ -12570,7 +12589,7 @@ int wubu_train(WuBuModel *m,
         if (wubu_dist_hive_init(&dh, tcfg->hive_rank, tcfg->hive_world, tcfg->hive_peers) != 0) {
             free(accum_grad);
             wubu_compute_hive_destroy(&hive);
-            return -1;
+            return wubu_train_fail("dist_hive", "wubu_dist_hive_init failed for the configured peers");
         }
         dh_active = true;
         wubu_dist_hive_bcast_f32(&dh, m->params, m->n_params);
@@ -12688,7 +12707,7 @@ int wubu_train(WuBuModel *m,
             free(accum_grad);
             wubu_compute_hive_destroy(&hive);
             free(last_good_params);
-            return -1;
+            return wubu_train_fail("async", "async stash allocation failed");
         }
         if (async_delay > 1) {
             async_ring[1] = (double *)calloc(m->n_params, sizeof(double));
@@ -12698,7 +12717,7 @@ int wubu_train(WuBuModel *m,
                 free(accum_grad);
                 wubu_compute_hive_destroy(&hive);
                 free(last_good_params);
-                return -1;
+                return wubu_train_fail("async", "async gradient ring allocation failed");
             }
         }
         if (tcfg->async_ef) {
@@ -12713,7 +12732,7 @@ int wubu_train(WuBuModel *m,
                 free(accum_grad);
                 wubu_compute_hive_destroy(&hive);
                 free(last_good_params);
-                return -1;
+                return wubu_train_fail("async", "error-feedback buffer allocation failed");
             }
         }
         /* Prologue: gradient at step 0 before any update is applied. */
@@ -12747,7 +12766,7 @@ int wubu_train(WuBuModel *m,
             wubu_compute_hive_destroy(&hive);
             free(last_good_params);
             for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-            return -1;
+            return wubu_train_fail("hive_prologue", "prologue hive launch/wait failed");
         }
         for (int w = 0; w < workers; w++) {
             if (hctx0.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx0.max_bn2_per_worker[w];
@@ -12827,7 +12846,7 @@ int wubu_train(WuBuModel *m,
                     wubu_compute_hive_destroy(&hive);
                     free(last_good_params);
                     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-                    return -1;
+                    return wubu_train_fail("hive_async", "async hive launch failed");
                 }
                 async_next_launched = true;
             }
@@ -12858,13 +12877,17 @@ int wubu_train(WuBuModel *m,
                 hctx.mtp_weight = eff_mtp_w;
 
                 double micro_loss = 0.0;
-                if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
+                int hive_rc = wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss);
+                if (hive_rc != 0) {
                     if (dh_active) wubu_dist_hive_destroy(&dh);
                     free(async_stash);
                     free(accum_grad);
                     wubu_compute_hive_destroy(&hive);
                     free(last_good_params);
                     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                    fprintf(stderr, "[WuBu TRAIN] FAIL stage=hive_step rc=%d: "
+                                    "worker hive step returned non-zero "
+                                    "(rc=-5 is the non-finite gradient/loss abort)\n", hive_rc);
                     return -1;
                 }
                 for (int w = 0; w < workers; w++) {
@@ -13075,7 +13098,7 @@ int wubu_train(WuBuModel *m,
                 wubu_compute_hive_destroy(&hive);
                 free(last_good_params);
                 for (int w = 0; w < 64; w++) free(worker_scratch[w]);
-                return -1;
+                return wubu_train_fail("hive_async", "async hive wait failed");
             }
             for (int w = 0; w < workers; w++) {
                 if (async_hctx.max_bn2_per_worker[w] > global_max_bn2)
@@ -13199,7 +13222,9 @@ int wubu_train_stream(WuBuModel *m,
                            const WuBuTrainConfig *tcfg,
                            WuBuTrainStats *out_stats)
 {
-    if (!m || !stream_in || !tcfg) return -1;
+    if (!m || !stream_in || !tcfg) {
+        return wubu_train_fail("args", "null model/stream/config for streamed training");
+    }
     if (wubu_gpu_training_requested()) {
         return wubu_gpu_train_stream(m, stream_in, ring_bytes, val_data, val_len,
                                      tcfg, out_stats);
@@ -13208,7 +13233,9 @@ int wubu_train_stream(WuBuModel *m,
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
         m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S ||
         m->cfg.mp2s != 0u) {
-        if (wubu_model_mp2s_ensure(m) != 0) return -1;
+        if (wubu_model_mp2s_ensure(m) != 0) {
+            return wubu_train_fail("mp2s", "wubu_model_mp2s_ensure failed to allocate/attach MP-2S state");
+        }
     }
     const size_t min_ring = (size_t)m->cfg.ctx_len * 4u + 1024u;
     if (ring_bytes < min_ring) ring_bytes = 256u * 1024u;
@@ -13217,16 +13244,21 @@ int wubu_train_stream(WuBuModel *m,
     wubu_budget_init(&bs);
     WuBuNamedBudget *rb = wubu_budget_declare(&bs, "stream_ring", ring_bytes);
     uint8_t *ring = (uint8_t *)malloc(ring_bytes);
-    if (!ring) return -1;
+    if (!ring) {
+        return wubu_train_fail("alloc", "stream ring buffer allocation failed");
+    }
     wubu_budget_charge(rb, ring_bytes);
     if (wubu_budget_any_over(&bs)) {
         free(ring);
-        return -1;
+        return wubu_train_fail("budget", "stream ring exceeds the named memory budget");
     }
 
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
-    if (!m->opt_m || !m->opt_v) { free(ring); return -1; }
+    if (!m->opt_m || !m->opt_v) {
+        free(ring);
+        return wubu_train_fail("alloc", "optimizer moment buffers opt_m/opt_v allocation failed");
+    }
 
     int workers = (tcfg->num_workers > 0) ? tcfg->num_workers : 4;
     if (workers > 64) workers = 64;
@@ -13237,20 +13269,20 @@ int wubu_train_stream(WuBuModel *m,
     uint64_t total_stream_bytes = (uint64_t)fill;
     if (fill <= (size_t)m->cfg.ctx_len + 1u) {
         free(ring);
-        return -1;
+        return wubu_train_fail("stream_fill", "stream ring holds <= ctx_len + 1 bytes");
     }
 
     WuBuComputeHive hive;
     if (wubu_compute_hive_init(&hive, workers, m->n_params) != 0) {
         free(ring);
-        return -1;
+        return wubu_train_fail("hive", "wubu_compute_hive_init failed (worker threads)");
     }
 
     double *accum_grad = (double *)calloc(m->n_params, sizeof(double));
     if (!accum_grad) {
         wubu_compute_hive_destroy(&hive);
         free(ring);
-        return -1;
+        return wubu_train_fail("alloc", "gradient accumulator allocation failed");
     }
 
     WuBuDistHive dh;
@@ -13260,7 +13292,7 @@ int wubu_train_stream(WuBuModel *m,
             free(accum_grad);
             wubu_compute_hive_destroy(&hive);
             free(ring);
-            return -1;
+            return wubu_train_fail("dist_hive", "wubu_dist_hive_init failed for the configured peers");
         }
         dh_active = true;
         wubu_dist_hive_bcast_f32(&dh, m->params, m->n_params);
@@ -13341,7 +13373,7 @@ int wubu_train_stream(WuBuModel *m,
             free(accum_grad);
             wubu_compute_hive_destroy(&hive);
             free(ring);
-            return -1;
+            return wubu_train_fail("async", "async stash allocation failed");
         }
         if (async_delay > 1) {
             async_ring[1] = (double *)calloc(m->n_params, sizeof(double));
@@ -13351,7 +13383,7 @@ int wubu_train_stream(WuBuModel *m,
                 free(accum_grad);
                 wubu_compute_hive_destroy(&hive);
                 free(ring);
-                return -1;
+                return wubu_train_fail("async", "async gradient ring allocation failed");
             }
         }
         if (tcfg->async_ef) {
@@ -13366,7 +13398,7 @@ int wubu_train_stream(WuBuModel *m,
                 free(accum_grad);
                 wubu_compute_hive_destroy(&hive);
                 free(ring);
-                return -1;
+                return wubu_train_fail("async", "error-feedback buffer allocation failed");
             }
         }
         const uint64_t seed0 = rng_next(&rng) ^ (m->step + 1u);
@@ -13399,7 +13431,7 @@ int wubu_train_stream(WuBuModel *m,
             wubu_compute_hive_destroy(&hive);
             for (int w = 0; w < 64; w++) free(worker_scratch[w]);
             free(ring);
-            return -1;
+            return wubu_train_fail("hive_prologue", "prologue hive launch/wait failed");
         }
         for (int w = 0; w < workers; w++) {
             if (hctx0.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx0.max_bn2_per_worker[w];
@@ -13503,7 +13535,7 @@ int wubu_train_stream(WuBuModel *m,
                     wubu_compute_hive_destroy(&hive);
                     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
                     free(ring);
-                    return -1;
+                    return wubu_train_fail("hive_async", "async hive launch failed (stream)");
                 }
                 async_next_launched = true;
             }
@@ -13534,13 +13566,17 @@ int wubu_train_stream(WuBuModel *m,
                 hctx.mtp_weight = eff_mtp_w;
 
                 double micro_loss = 0.0;
-                if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
+                int hive_rc = wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss);
+                if (hive_rc != 0) {
                     if (dh_active) wubu_dist_hive_destroy(&dh);
                     free(async_stash);
                     free(accum_grad);
                     wubu_compute_hive_destroy(&hive);
                     for (int w = 0; w < 64; w++) free(worker_scratch[w]);
                     free(ring);
+                    fprintf(stderr, "[WuBu TRAIN] FAIL stage=hive_step rc=%d: "
+                                    "worker hive step returned non-zero "
+                                    "(rc=-5 is the non-finite gradient/loss abort)\n", hive_rc);
                     return -1;
                 }
                 for (int w = 0; w < workers; w++) {
@@ -13688,7 +13724,7 @@ int wubu_train_stream(WuBuModel *m,
                 wubu_compute_hive_destroy(&hive);
                 for (int w = 0; w < 64; w++) free(worker_scratch[w]);
                 free(ring);
-                return -1;
+                return wubu_train_fail("hive_async", "async hive wait failed");
             }
             for (int w = 0; w < workers; w++) {
                 if (async_hctx.max_bn2_per_worker[w] > global_max_bn2)
