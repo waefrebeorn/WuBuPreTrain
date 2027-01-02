@@ -1217,3 +1217,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: carry/a878d00372.
 - 2027-01-02: folded into main: swarm-l651-math-pennychain-shard-manifest.
+
+- 2027-01-02: folded into main: carry/bb82e58735.

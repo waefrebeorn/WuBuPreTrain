@@ -160,6 +160,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [blocked] handoff-cuda: CUDA trainer cannot run all-on live config unsupported ball-attention option attn_window/qk_norm; daemon GPU flags reverted CPU fallback training resumed step59113 tok424; owner CUDA support fix
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha6559bf16 step59112 trainloss7.0270 valBPC5.0745 dom fineweb4.9440 wubu_val5.2050 tok/s489 commit8916379a live step59512 continuing
 - Hermes status (issue #2, informational): [blocked] laptop-train-live-resume: cycle98 step59520 val spike6.9703 fw6.9824 auto rollback best5.2228 rollbacks11 lr damp7e-05 training continues CPU tok452; owner fix trainloss divergence
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha6559bf16 step59112 trainloss6.7402 valBPC5.0745 dom fineweb4.9440 wubu_val5.2050 tok/s462 commit8916379a live step59192 continuing
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -171,25 +172,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate P (editing src/wubu_model.c)
-- Fix review findings: Hyperbolic tangent-space temporal convolution (editing README.md, docs/ALL_DESIGNS_ON.md, docs/HYP_TEMPORAL_CONV.md, include/wubu_tconv.h, scripts/wubu_regression_eval.sh)
-- Fix failing gate Z
-- Wire the owner hyperbolic autoencoder as a shared-modality bottleneck (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/AUDIO_BANDS_KODAK.md)
-- Fix review findings: Wire owner linear-kernel attention for longer live context (editing README.md, docs/ALL_DESIGNS_ON.md, docs/HYP_LINEAR_ATTENTION.md, include/wubu_linear_attn.h, include/wubu_model.h)
-- Fix review findings: Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore (editing README.md, docs/HIVE_STORE_FAST.md, docs/NOW.md, docs/math/CORE_INVENTORY.md, include/wubu_hive.h)
-- Fix review findings: Population z-score loss anomaly gate wired as a configurable spike-rollback policy (editing README.md, docs/LOSS_GATE_ZSCORE.md, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_gpu_backend.c)
-- Fix review findings: Wire the existing WuBu mesh speculative tree verifier into MTP decode (editing tests/test_spec_tree_decode.c)
-- Fold swarm-l620-math-ball-barrier-curv-anneal into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_BARRIER_CURV_ANNEAL.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
+- Fix failing gate P (editing README.md, docs/ALL_DESIGNS_ON.md, src/wubu_model.c)
+- Fix failing gate Z (editing src/wubu_model.c)
+- Fix review findings: Wire the existing WuBu mesh speculative tree verifier into MTP decode (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_spec_tree_decode.c)
+- Fold swarm-l620-math-ball-barrier-curv-anneal into main
 - Follow up Hermes: laptop-train-live-resume
-- Wire Flesch-Kincaid, STE and Chinese readability gates into the output scorecard (editing Makefile, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
-- Wire Krum/trimmed-mean and staleness-weighted aggregation into multi-node hive sync (editing include/wubu_hive.h, include/wubu_model.h, src/wubu_hive.c, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Goodhart metric-integrity audit over evaluation score streams
-- Per-inference commitment hash with a random-layer activation challenge
-- Fix review findings: GPU quantized-slab residency cache with generation counters and LRU use clock (editing include/wubu_gpu_residency.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_residency.c, tests/test_gpu_residency.c)
+- Wire Flesch-Kincaid, STE and Chinese readability gates into the output scorecard
+- Wire Krum/trimmed-mean and staleness-weighted aggregation into multi-node hive sync (editing README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/WAVE9B_HIVE_MESH.md, include/wubu_hive.h)
+- Fix review findings: Goodhart metric-integrity audit over evaluation score streams (editing README.md, docs/GOODHART_EVAL_GATE.md, include/wubu_goodhart.h, scripts/wubu_regression_eval.sh, src/wubu_goodhart.c)
+- Per-inference commitment hash with a random-layer activation challenge (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h)
+- Fix review findings: GPU quantized-slab residency cache with generation counters and LRU use clock (editing Makefile, README.md, docs/GPU_RESIDENCY_CACHE.md, include/wubu_gpu_residency.h, src/wubu_gpu_kernels.cu)
+- Cover remaining CUDA gaps Hermes reported (editing Makefile, src/wubu_gpu_backend.c, src/wubu_gpu_kernels.cu, tests/test_cuda_all_on_support.c)
 
 ## Recent results
-- swarm_l659_math_ctw_checkpoint_compression_fix: GOAL G3 | OUTCOME neutral | METRIC ctw_review_defects_open 6 -> 0 (worker-reported)
-- swarm_l663_math_pennychain_shard_manifest_fix: GOAL G2 | OUTCOME win | METRIC shard_manifest_review_defects 4 -> 0 (worker-reported)
 - swarm_l671_math_hive_pack_group_accounting_fix: GOAL G3 | OUTCOME neutral | METRIC pack_probe_test_failures 13 -> 0 (worker-reported)
 - swarm_l670_math_core_goodhart_eval_gate: GOAL G5 | OUTCOME win | METRIC goodhart_gamed_detection 0.0 -> 1.0 (honest_fp 0 -> 0) (worker-reported)
 - swarm_l653_math_hive_gpu_residency_lru: GOAL G2 | OUTCOME neutral | METRIC gpu_residency_hit_rate n/a -> 0.998667 (host contract gate 72/0; GPU A/B queued) (worker-reported)
@@ -198,6 +193,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l669_math_core_world_model_mtp_skills_fix: GOAL G3 | OUTCOME neutral | METRIC test_mtp_skill pass 39 -> 54 (worker-reported)
 - swarm_l681_audit_AH_1798896529: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.2459 -> 1.366 (worst of 3 reruns) (worker-reported)
 - swarm_l683_audit_AU_1798896873: GOAL G5 | OUTCOME win | METRIC Gate AU bpc_drop 0.0155 -> 1.9614 (worker-reported)
+- swarm_l642_math_hae_tangent_bottleneck: GOAL G6 | OUTCOME neutral | METRIC hae_bottleneck_wired_and_psnr_parity 0 -> 1 (GPU A/B queued) (worker-reported)
+- swarm_l662_math_hive_sorted_drop_index_fix: GOAL G3 | OUTCOME win | METRIC hive_live_blocks_16w 1 -> 4 (worker-reported)
 
 ## needs-gpu
 
