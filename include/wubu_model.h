@@ -674,6 +674,7 @@ typedef struct {
     double   curvatures[WUBU_MODEL_MAX_LAYERS];
     double   max_ball_norm2;
     double   last_grad_norm;
+    double   max_grad_norm;          /* largest pre-clip gradient norm over all steps */
     uint64_t escaped_ball_alarms;    /* W2500-2348: count of max_bn2 > 1.0 alarms */
     bool     stopped_by_signal;      /* W2500-1769: true if SIGTERM/SIGINT drained loop cleanly */
     uint64_t sphere_steps;           /* sphere-stack per-layer merge steps completed */
@@ -912,6 +913,12 @@ double wubu_entail_cone_pair_loss_grad(double c, double aperture_override,
                                        size_t dim, const float *parent,
                                        const float *child, float *grad_parent,
                                        float *grad_child);
+double wubu_entail_cone_pair_loss_grad_capped(double c, double aperture_override,
+                                              size_t dim, const float *parent,
+                                              const float *child,
+                                              float *grad_parent,
+                                              float *grad_child,
+                                              double grad_cap);
 size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
                                  uint32_t *parent_start, uint32_t *parent_end,
                                  uint32_t *child_start, uint32_t *child_end,
@@ -1141,6 +1148,10 @@ typedef struct {
 
 /* W2500-1753 & W2500-2030: 64-bit FNV-1a config fingerprint */
 uint64_t wubu_config_fingerprint(const WuBuConfig *cfg);
+/* Fingerprint as hashed before entail_cone_grad_cap joined the entail branch
+ * (pre-9e024e2). Accepted at load so non-default weight/aperture checkpoints
+ * saved before the cap existed still load. */
+uint64_t wubu_config_fingerprint_pre_entail_cap(const WuBuConfig *cfg);
 /* Legacy fingerprint (pre mtp_tie_head/mtp_seq/ngram_buckets fields) for resuming
  * checkpoints written before those fields joined the fingerprint. New saves use
  * wubu_config_fingerprint(); genuine architecture mismatches still fail both. */

@@ -1913,11 +1913,13 @@ static void test_wallclock_bpc_comparison(void)
           "all-on training stays finite (raw=%.6g entropy=%.6g)",
           rs.final_train_loss, es.final_train_loss);
     /* All-on raw byte training diverged at step 1 (gn 1.36e13) before the
-     * product_head_split curvature gradient fix; keep the gradient bounded. */
-    CHECK(isfinite(rs.last_grad_norm) && rs.last_grad_norm < 1e9 &&
-          isfinite(es.last_grad_norm) && es.last_grad_norm < 1e9,
-          "all-on gradient norm stays bounded (raw=%.4g entropy=%.4g)",
-          rs.last_grad_norm, es.last_grad_norm);
+     * product_head_split curvature gradient fix and the entailment-cone pair
+     * gradient cap; check the worst pre-clip gradient norm across all steps so
+     * a single early spike cannot be hidden by grad clipping or by later steps. */
+    CHECK(isfinite(rs.max_grad_norm) && rs.max_grad_norm < 1e5 &&
+          isfinite(es.max_grad_norm) && es.max_grad_norm < 1e5,
+          "all-on gradient norm stays bounded (raw_max=%.4g entropy_max=%.4g)",
+          rs.max_grad_norm, es.max_grad_norm);
 
     double raw_bps = (rs.elapsed_sec > 1e-9)
         ? (double)rs.total_tokens / rs.elapsed_sec : 0.0;
@@ -1934,14 +1936,16 @@ static void test_wallclock_bpc_comparison(void)
            "raw_bpc=%.4f entropy_bpc=%.4f "
            "raw_bytes_per_sec=%.1f entropy_bytes_per_sec=%.1f "
            "raw_bpc_per_sec=%.1f entropy_bpc_per_sec=%.1f "
-           "budget_matched=%d effective_ctx_scale=%.2f\n",
+           "budget_matched=%d effective_ctx_scale=%.2f "
+           "raw_max_grad_norm=%.4g entropy_max_grad_norm=%.4g\n",
            steps,
            (unsigned long long)rs.steps_done, (unsigned long long)es.steps_done,
            (unsigned long long)rs.total_tokens, (unsigned long long)es.total_tokens,
            raw_cfg.ctx_len, ent_eff_ctx,
            raw_ev.bpc, ent_ev.bpc, raw_bps, ent_bps,
            raw_score, ent_score, budget_matched,
-           (double)ent_cfg.patch_ctx_scale);
+           (double)ent_cfg.patch_ctx_scale,
+           rs.max_grad_norm, es.max_grad_norm);
     printf("METRIC blt_quality_verdict=%s raw_bpc=%.4f entropy_bpc=%.4f "
            "bpc_delta=%+.4f\n",
            (!budget_matched || ent_ev.bpc > raw_ev.bpc)

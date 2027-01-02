@@ -225,6 +225,8 @@
 
 - 2026-12-31: folded into main: swarm-l210-ingest-any-fix.
 
+- 2026-12-31: folded into main: swarm-l194-math-nest-transition-core (e5999bb; conflicts unioned in wubu_model.h/main.c/model.c, wubu-fast + header gate green).
+
 - 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
@@ -334,3 +336,7 @@
 - 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
 
 - 2027-01-02: folded into main: carry/78e60a0650.
+
+- 2027-01-02: folded into main: swarm-l454-port-b04b6ea4, swarm-l473-port-ed5ef936.
+
+- 2027-01-02: folded into main: swarm-l436-audit-CN-1798865816, swarm-l450-audit-X-1798869773, swarm-l453-port-91600886.
