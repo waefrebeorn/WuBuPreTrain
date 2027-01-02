@@ -1109,6 +1109,17 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);
 int wubu_load(WuBuModel *m, const char *path);
 int wubu_load_mmap(WuBuModel *m, const char *path);
 
+/* EuclidParam checkpoint reparameterisation of tok_emb / lm_w rows.
+ * dir = +1 materialises the read-time map: p = phi(z) (raw z -> ball rows),
+ *          clearing the matching euclidparam_* map flags;
+ * dir = -1 recovers the unconstrained parameters z = phi^{-1}(p) from ball
+ *          rows, enabling the matching euclidparam_* map flags.
+ * The decoded ball rows are preserved in both directions (rows beyond the
+ * tanh saturation edge clip to the boundary margin).  Returns the number of
+ * converted rows, or -1 when the checkpoint's flag state does not match the
+ * requested direction. */
+int wubu_model_euclidparam_reparam(WuBuModel *m, int dir);
+
 /* W2500-1752: Dual-generation checkpoint slot rotation (<base>.a.wubu / <base>.b.wubu) */
 int wubu_save_dual_slot(const WuBuModel *m, const char *base_path, bool include_opt_state);
 int wubu_load_dual_slot(WuBuModel *m, const char *base_path);

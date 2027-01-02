@@ -422,6 +422,103 @@ static void test_checkpoint_compat(void)
     remove(lpath);
 }
 
+/* Checkpoint reparameterisation: z rows <-> ball rows must preserve the
+ * decoded ball rows so a control (direct-ball) checkpoint and a EuclidParam
+ * (raw z) checkpoint can be converted into each other without changing the
+ * model's function. */
+static void test_reparam_conversion(void)
+{
+    WuBuConfig cfg = make_cfg(1);
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    CHECK(wubu_init(&m, &cfg, 42u) == 0, "reparam: init");
+    if (m.n_params == 0u) return;
+
+    const size_t tod = 16u;
+    uint8_t tok[16];
+    fill_tokens(tok, tod);
+    const size_t V = m.cfg.vocab_size, D = m.cfg.d_model;
+    WuBuEuclidParam ep = { 1.0 };
+
+    CHECK(wubu_model_euclidparam_reparam(&m, -1) < 0,
+          "reparam: ball->z rejects an already-mapped (z) checkpoint");
+
+    double loss_on = fwd_loss(&m, tok, tod);
+    CHECK(isfinite(loss_on), "reparam: mapped baseline loss finite");
+
+    int n = wubu_model_euclidparam_reparam(&m, 1);
+    CHECK(n == (int)(2u * V), "reparam: z->ball converts both tables (n=%d)", n);
+    CHECK(m.cfg.euclidparam_embed == 0u && m.cfg.euclidparam_readout == 0u,
+          "reparam: z->ball clears the map flags");
+    double loss_ball = fwd_loss(&m, tok, tod);
+    CHECK(fabs(loss_ball - loss_on) <= 1e-4 * (1.0 + fabs(loss_on)),
+          "reparam: z->ball preserves loss (on=%.6f ball=%.6f)", loss_on, loss_ball);
+
+    int n2 = wubu_model_euclidparam_reparam(&m, -1);
+    CHECK(n2 == (int)(2u * V), "reparam: ball->z converts both tables (n=%d)", n2);
+    CHECK(m.cfg.euclidparam_embed == 1u && m.cfg.euclidparam_readout == 1u,
+          "reparam: ball->z enables the map flags");
+    double loss_rt = fwd_loss(&m, tok, tod);
+    CHECK(fabs(loss_rt - loss_on) <= 1e-4 * (1.0 + fabs(loss_on)),
+          "reparam: round trip preserves loss (on=%.6f rt=%.6f)", loss_on, loss_rt);
+
+    /* A saturated ball point stays strictly inside the ball after export. */
+    double zbig[64], pbig[64];
+    for (size_t j = 0; j < D; j++) zbig[j] = (j & 1u) ? 700.0 : -700.0;
+    wubu_ep_to_ball(&ep, zbig, pbig, D);
+    double nb = 0.0;
+    for (size_t j = 0; j < D; j++) nb += pbig[j] * pbig[j];
+    nb = sqrt(nb);
+    CHECK(D >= 1u && nb < 1.0 && nb > 1.0 - 1e-6,
+          "reparam: saturated row exported inside ball (|p|=%.9f)", nb);
+
+    const char *path = "/tmp/test_euclidparam_reparam.wubu";
+    int rc = wubu_save(&m, path, false);
+    CHECK(rc == 0, "reparam: save z-checkpoint (rc=%d)", rc);
+    if (rc == 0) {
+        WuBuModel rd;
+        memset(&rd, 0, sizeof(rd));
+        if (wubu_load(&rd, path) == 0) {
+            CHECK(rd.cfg.euclidparam_embed == 1u && rd.cfg.euclidparam_readout == 1u,
+                  "reparam: z-checkpoint stores the map flags on");
+            double loss_rd = fwd_loss(&rd, tok, tod);
+            CHECK(fabs(loss_rd - loss_on) <= 1e-4 * (1.0 + fabs(loss_on)),
+                  "reparam: reloaded z-checkpoint preserves loss (on=%.6f rd=%.6f)",
+                  loss_on, loss_rd);
+            wubu_free(&rd);
+        } else {
+            CHECK(0, "reparam: reload z-checkpoint failed");
+        }
+    }
+
+    wubu_model_euclidparam_reparam(&m, 1);
+    rc = wubu_save(&m, path, false);
+    CHECK(rc == 0, "reparam: save ball-checkpoint (rc=%d)", rc);
+    if (rc == 0) {
+        WuBuModel rb;
+        memset(&rb, 0, sizeof(rb));
+        if (wubu_load(&rb, path) == 0) {
+            CHECK(rb.cfg.euclidparam_embed == 0u && rb.cfg.euclidparam_readout == 0u,
+                  "reparam: ball-space checkpoint stores the map flags off");
+            double loss_rb = fwd_loss(&rb, tok, tod);
+            CHECK(fabs(loss_rb - loss_on) <= 1e-4 * (1.0 + fabs(loss_on)),
+                  "reparam: ball-space checkpoint preserves loss (on=%.6f ball=%.6f)",
+                  loss_on, loss_rb);
+            int n3 = wubu_model_euclidparam_reparam(&rb, -1);
+            CHECK(n3 == (int)(2u * V), "reparam: ball checkpoint converts to z (n=%d)", n3);
+            double loss_back = fwd_loss(&rb, tok, tod);
+            CHECK(fabs(loss_back - loss_on) <= 1e-4 * (1.0 + fabs(loss_on)),
+                  "reparam: converted ball checkpoint preserves loss (on=%.6f back=%.6f)",
+                  loss_on, loss_back);
+            wubu_free(&rb);
+        } else {
+            CHECK(0, "reparam: reload ball checkpoint failed");
+        }
+    }
+    remove(path);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     run_plain_arm();
@@ -431,6 +528,7 @@ int main(void)
     test_path_wired(4, "loop_emb");
     test_clip_gating();
     test_checkpoint_compat();
+    test_reparam_conversion();
     printf("test_euclidparam_model: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
