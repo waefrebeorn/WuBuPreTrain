@@ -9128,20 +9128,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
     }
 
-    /* ---- VAE backward: pull every gradient wrt z through exp_0/log_0 ----
-     * Main CE, Lorentz/flow, entail-cone, ball-InfoNCE and MTP all consume the
-     * sampled latent z = exp_0(log_0(mu) + sigma*eps), so the VAE backward
-     * must run after all of them to turn dL/dz into dL/d(pre-VAE h). */
-    if (ball_vae_in && grad_accum) {
-        wubu_ball_vae_backward(wubu_layer_curvature(m, 0u), ball_vae_mu,
-                               ball_vae_vnoise, ball_vae_in, T, D,
-                               (double)m->cfg.ball_vae_sigma,
-                               (double)m->cfg.ball_vae_weight, dx_byte, dx_byte);
-    }
-    free(ball_vae_in);
-    free(ball_vae_mu);
-    free(ball_vae_vnoise);
-
+    /* Backward must reverse the forward order: ln_f -> ball VAE -> Mobius
+     * translation -> readout. Pull the readout gradient through the Mobius
+     * translation first, then through the VAE bottleneck. */
     if (grad_accum && mobius_in && m->cfg.mobius_proj != 0u && m->off_mobius_proj != SIZE_MAX) {
         double c = wubu_geo_curvature(m);
         if (!(c > 0.0) || !isfinite(c)) c = 1.0;
@@ -9169,6 +9158,21 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
     free(mobius_in);
     mobius_in = NULL;
+
+    /* ---- VAE backward: pull every gradient wrt z through exp_0/log_0 ----
+     * Main CE, Lorentz/flow, entail-cone, ball-InfoNCE and MTP all consume the
+     * sampled latent z = exp_0(log_0(mu) + sigma*eps), so the VAE backward
+     * must run after all of them to turn dL/dz into dL/d(pre-VAE h). */
+    if (ball_vae_in && grad_accum) {
+        wubu_ball_vae_backward(wubu_layer_curvature(m, 0u), ball_vae_mu,
+                               ball_vae_vnoise, ball_vae_in, T, D,
+                               (double)m->cfg.ball_vae_sigma,
+                               (double)m->cfg.ball_vae_weight, dx_byte, dx_byte);
+    }
+    free(ball_vae_in);
+    free(ball_vae_mu);
+    free(ball_vae_vnoise);
+
 
     /* ---- Backward: ln_f + unnesting decoder / backbone ---- */
     memset(dx_hb, 0, TD * sizeof(float));
