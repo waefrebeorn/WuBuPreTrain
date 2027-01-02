@@ -4371,6 +4371,7 @@ __global__ void wubu_t_attn_row_bwd_kernel(
             }
             if (!(ent_H < ent_floor)) ent_row_on = 0;
         }
+
         float dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
         for (int i = 0; i < nslots; i++) dp[i] = 0.0f;
         if (agg_gyromid) {
@@ -4478,10 +4479,6 @@ __global__ void wubu_t_attn_row_bwd_kernel(
         for (size_t j = 0; j < DH; j++) dqt[j] = 0.0f;
         for (int i = 0; i < nslots; i++) {
             float ds = pw[i] * (dp[i] - sum_pdp);
-            if (ent_row_on) {
-                float pi = pw[i];
-                ds += ent_scale * pi * (logf(pi > 1e-30f ? pi : 1e-30f) + ent_H);
-            }
             if (ent_row_on) {
                 float pi = pw[i];
                 ds += ent_scale * pi * (logf(pi > 1e-30f ? pi : 1e-30f) + ent_H);

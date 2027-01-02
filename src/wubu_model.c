@@ -18070,6 +18070,8 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_hop_tau",      WUBU_KV_F32, &m->cfg.ball_hop_tau,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_geo",      WUBU_KV_F32, &m->cfg.ball_hop_geo,    4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_agg",          WUBU_KV_U32, &m->cfg.attn_agg,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_floor", WUBU_KV_F32, &m->cfg.attn_entropy_floor, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_weight", WUBU_KV_F32, &m->cfg.attn_entropy_weight, 4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ssm_mask",          WUBU_KV_U32, &m->cfg.ssm_mask,        4u, &n_kv);
@@ -18995,6 +18997,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("attn_temp"))         cfg.attn_temp         = f;
                 else if (MATCH_KEY("attn_tangent_beta")) cfg.attn_tangent_beta = f;
                 else if (MATCH_KEY("attn_nest_decay"))   cfg.attn_nest_decay   = f;
+                else if (MATCH_KEY("attn_entropy_floor"))  cfg.attn_entropy_floor  = f;
+                else if (MATCH_KEY("attn_entropy_weight")) cfg.attn_entropy_weight = f;
                 else if (MATCH_KEY("ball_hop_tau"))       cfg.ball_hop_tau      = f;
                 else if (MATCH_KEY("ball_hop_geo"))       cfg.ball_hop_geo      = f;
                 else if (MATCH_KEY("z_loss"))            cfg.z_loss            = f;
@@ -19766,6 +19770,12 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
             ENABLE_FIELD(ball_flow_steps, def.ball_flow_steps ? def.ball_flow_steps : 4u);
         if (!(cfg->ball_flow_noise > 0.0f))
             ENABLE_FIELD(ball_flow_noise, def.ball_flow_noise);
+    }
+    if (!(cfg->attn_entropy_weight > 0.0f) || cfg->attn_entropy_floor == 0.0f) {
+        ENABLE_FIELD(attn_entropy_weight, def.attn_entropy_weight > 0.0f
+                                          ? def.attn_entropy_weight : 0.01f);
+        ENABLE_FIELD(attn_entropy_floor, def.attn_entropy_floor != 0.0f
+                                         ? def.attn_entropy_floor : -1.0f);
     }
     ENABLE_FIELD(euclidparam_embed,   def.euclidparam_embed   ? def.euclidparam_embed   : 1u);
     ENABLE_FIELD(euclidparam_readout, def.euclidparam_readout ? def.euclidparam_readout : 1u);
