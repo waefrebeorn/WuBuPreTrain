@@ -161,23 +161,24 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Exact packed-group tail contract for low-bit rows
 - Golden-ratio F-matrix fixed butterfly mixer
 - Fix failing gate D16
 - Fix review findings: Intrinsic Poincare GQA with hyperbolic KV cache (editing README.md, docs/NOW.md, docs/POINCARE_GQA.md, scripts/wubu_regression_eval.sh, src/wubu_ball_attn.c)
-- Fix review findings: Hyperbolic residual VQ codec for shared-modality latents
-- Fix review findings: Hyperbolic geodesic KV cache for long-context inference (editing README.md, docs/HYPERBOLIC_KV_CACHE.md, include/wubu_hyp_kv.h, src/wubu_ball_attn.c, src/wubu_gpu_backend.c)
+- Fix review findings: Hyperbolic geodesic KV cache for long-context inference
 - Fix failing gate P (editing src/wubu_model.c)
-- Wire owner conformal-damped LR scheduling into the live optimizer (editing Makefile, include/wubu_model.h, include/wubu_opt.h, include/wubu_space.h, scripts/check_all_headers.sh)
+- Wire owner conformal-damped LR scheduling into the live optimizer (editing Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_model.h)
 - Fix review findings: Mobius geodesic interpolation training augmentation (editing scripts/wubu_geodesic_mixup_ab.py, src/wubu_main.c, src/wubu_model.c, tests/test_geodesic_mixup.c)
-- Wire the existing tangent-flow SwiGLU residual into the hidden path (editing docs/NOW.md, docs/TANGENT_FLOW_FIELD.md, tests/test_tangent_flow.c)
-- Fix review findings: Solovay-Kitaev gate-word orthogonal initialization (editing include/wubu_model.h, include/wubu_sk_ortho.h, src/wubu_main.c, src/wubu_model.c, src/wubu_sk_ortho.c)
+- Fix review findings: Solovay-Kitaev gate-word orthogonal initialization (editing README.md, docs/SK_ORTHO_INIT.md, include/wubu_model.h, include/wubu_sk_ortho.h, src/wubu_main.c)
 - Fold swarm-l446-math-hyperbolic-transformer-block into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/HYPERBOLIC_BLOCK.md)
-- Fix review findings: Rate-distortion adaptive quantization for modality latents (editing include/wubu_omni_unify.h, include/wubu_rd_quant.h, src/wubu_model.c, src/wubu_rd_quant.c, tests/test_rd_quant.c)
-- Fix review findings: 2x2 complex block GEMM on the projection path
-- Fix review findings: Per-band SMR perceptual loss weighting for audio (editing include/wubu_omni.h, include/wubu_omni_unify.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
-- Fix review findings: Holographic soul/echo gradient accumulator for exact lossless resume (editing include/wubu_holo_accum.h, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_holo_accum.c, src/wubu_main.c)
-- Fix review findings: Hyperbolic tangent-space temporal convolution (editing tests/test_wubu_tconv.c)
+- Fix review findings: Rate-distortion adaptive quantization for modality latents (editing include/wubu_omni_unify.h, include/wubu_rd_quant.h, src/wubu_model.c, src/wubu_omni_unify.c, src/wubu_rd_quant.c)
+- Fix review findings: 2x2 complex block GEMM on the projection path (editing scripts/wubu_regression_eval.sh, tests/test_complex_block.c)
+- Fix review findings: Per-band SMR perceptual loss weighting for audio (editing README.md, docs/SMR_AUDIO_LOSS.md, include/wubu_omni.h, include/wubu_omni_unify.h, src/wubu_gpu_kernel_math.h)
+- Fix review findings: Hyperbolic tangent-space temporal convolution
+- Fix review findings: Holographic soul/echo gradient accumulator for exact lossless resume (editing docs/HOLO_ACCUM.md, docs/math/THEORY_INVENTORY.md, include/wubu_holo_accum.h, include/wubu_model.h, src/wubu_gpu_kernels.cu)
+- Fix review findings: Representation purity collapse guard (editing Makefile, include/wubu_density.h, scripts/check_all_headers.sh, scripts/wubu_purity_ab.py, scripts/wubu_regression_eval.sh)
+- Fix review findings: Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing tests/test_riem_adam_matrices.c)
+- Fix review findings: Exact packed-group tail contract for low-bit rows
+- Fix review findings: Wire the checked curvature-MoE FFN into the live byte trainer
 
 ## Recent results
 - ckpt-legacy-load: GOAL G5 | OUTCOME win | METRIC strict ckpt_load failures on live+archive 7 -> 0. d7b17ed1 persisted mobius_proj without a legacy path; missing mobius_proj is now rebuilt as the zero identity translation. Test: tests/test_ckpt_legacy_load.py (Gate FH).
@@ -223,12 +224,15 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l588_math_holographic_soul_echo_resume: GOAL G5 | OUTCOME win | METRIC total_gradient_rel_error n/a -> 0.000000e+00 (worker-reported)
 - swarm_l591_math_horopca_lowrank_fix: GOAL G3 | OUTCOME win | METRIC horopca_tf_adjoint_fd_failures 5 -> 0 (worker-reported)
 - swarm_l594_math_geodesic_knn_memory_fix: GOAL G6 | OUTCOME win | METRIC recall_at_5_delta_matched +0.5292 -> +0.5292 (geodesic 0.9958 vs cosine 0.4667 on one shared vector set) (worker-reported)
+- swarm_l595_math_hyperbolic_residual_vq_fix: GOAL G6 | OUTCOME win | METRIC hpq_review_defects_open 6 -> 0 (worker-reported)
 - swarm_l583_math_manifold_rd_quantizer: GOAL G6 | OUTCOME neutral | METRIC rdq_matched_ctrl_bit_saving_image 0.000 -> 0.307 (worker-reported)
 - swarm_l587_math_complex_2x2_block_gemm: GOAL G3 | OUTCOME neutral | METRIC complex_block_parity_gate_checks 0 -> 13 (worker-reported)
 - swarm_l585_math_density_purity_collapse_guard: GOAL G1 | OUTCOME neutral | METRIC purity_guard_unit_checks 0 -> 26 (worker-reported)
 - swarm_l590_math_ball_moe_live_ffn: GOAL G1 | OUTCOME neutral | METRIC ball_moe_live_ffn_gate_checks 0 -> 39 (make wubu-fast + header gate PASS; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l593_math_hadamard_outlier_rotation_fix: GOAL G3 | OUTCOME win | METRIC hadamard_override_on_to_off_logit_delta 0.270658 -> 1.19e-07 (worker-reported)
 - swarm_l602_math_riem_adam_all_matrices: GOAL G1 | OUTCOME neutral | METRIC riem_adam_matrices_gate_checks 0 -> 32 (gate AK PASS, max_bn2 0.098901 < 0.95, CPU/device parity 0; GPU A/B queued in docs/NOW.md) (worker-reported)
+- swarm_l582_math_register_group_fit_contract: GOAL G3 | OUTCOME neutral | METRIC register_group_max_rel_error 5.32e-01 -> 2.33e-08 (worker-reported)
+- swarm_l601_math_tangent_flow_residual: GOAL G1 | OUTCOME win | METRIC tangent_flow_model_wiring_failures 1 -> 0 (worker-reported)
 
 ## needs-gpu
 - layer-transport CUDA A/B at commit f881a77 (RTX 5050, seeds 42/43/44, 977 steps x 64 batch x 64 ctx = 4,001,792 tokens per seed, identical seed init, per-domain held-out BPC on data/wubu_val.txt and FineWeb, plus efficiency ledger):

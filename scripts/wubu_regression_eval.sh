@@ -6255,7 +6255,8 @@ gate_GI() {
   local log="${GATE_TMP}/gi.log"
   reset_test_scratch
   if make -j"$NPROC" test_ball_vae >"$log" 2>&1 && ./test_ball_vae >>"$log" 2>&1 \
-     && python3 tests/test_ball_vae_contract.py >>"$log" 2>&1; then
+     && python3 tests/test_ball_vae_contract.py >>"$log" 2>&1 \
+     && make -j"$NPROC" test_mobius_vae_backward >>"$log" 2>&1 && ./test_mobius_vae_backward >>"$log" 2>&1; then
     gate_pass "Gate GI: hyperbolic VAE on-ball samples, sigma spread, Poincare KL invariants, bottleneck finite-difference gradient, live --ball-vae wiring and CUDA mean-path contract passed" GI
   else
     tail -n 40 "$log" >&2 || true

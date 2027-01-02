@@ -593,13 +593,18 @@ static int fixture_calibrated_regression(CalRegression *out)
     int rc = wubu_continual_interact(&m, &cfg, &inter,
                                      (const uint8_t *)k_canary_text,
                                      strlen(k_canary_text), NULL, 0u, &sess, &res);
+    /* Reference values for the in-ball geodesic readout and calibrated
+     * ball-InfoNCE weight from 8d77b866 (fold c9b0bba5), with Mobius backward
+     * before the ball-VAE backward. Tolerances are unchanged. */
     double t0 = res.target_bpc_before, t1 = res.target_bpc_after;
     double c0 = res.canary_bpc_before, c1 = res.canary_bpc_after;
     int exact = rc == WUBU_CONTINUAL_TRAIN_OK && res.committed &&
-                fabs(t0 - 8.197178) < 1e-5 &&
-                fabs(t1 - 8.095228) < 1e-5 &&
-                fabs(c0 - 8.001161) < 1e-5 &&
-                fabs(c1 - 7.937274) < 1e-5;
+                fabs(t0 - 8.144980) < 1e-5 &&
+                fabs(t1 - 7.814331) < 1e-5 &&
+                fabs(c0 - 7.984346) < 1e-5 &&
+                fabs(c1 - 7.850132) < 1e-5;
+    CHECK(rc == WUBU_CONTINUAL_TRAIN_OK && res.committed && t1 < t0 && c1 < c0,
+          "calibration-off update improves target and canary BPC");
     CHECK(exact,
           "calibration-off reproduces 41963808: target %.6f->%.6f canary %.6f->%.6f",
           t0, t1, c0, c1);
@@ -634,10 +639,10 @@ static int fixture_calibrated_regression(CalRegression *out)
     CHECK(crc == 0 && base.valid && d_cal.kind == WUBU_SCALE_HOLD,
           "calibrated AUTO returns HOLD on neutral model (kind=%d, %s)",
           (int)d_cal.kind, d_cal.reason);
-    CHECK(fabs(tel.effective_rank_fraction - 0.016568) < 1e-3 &&
-          fabs(tel.entropy - 5.544828) < 1e-2 &&
-          fabs(tel.max_bn2 - 0.065007) < 1e-2 &&
-          fabs(tel.bpc - 7.939130) < 1e-2,
+    CHECK(fabs(tel.effective_rank_fraction - 0.016571) < 1e-3 &&
+          fabs(tel.entropy - 5.542598) < 1e-2 &&
+          fabs(tel.max_bn2 - 0.066824) < 1e-2 &&
+          fabs(tel.bpc - 7.854221) < 1e-2,
           "neutral telemetry reproduced: eff_rank=%.6f entropy=%.6f bn2=%.6f bpc=%.6f",
           tel.effective_rank_fraction, tel.entropy, tel.max_bn2, tel.bpc);
 
@@ -687,8 +692,8 @@ static int fixture_calibrated_regression(CalRegression *out)
                           res3.params_before == 153909u &&
                           sess3.scale_baseline.valid &&
                           fabs(sess3.scale_baseline.tel.effective_rank_fraction -
-                               0.016568) < 1e-3 &&
-                          fabs(sess3.scale_baseline.tel.bpc - 7.939130) < 1e-2 &&
+                               0.016571) < 1e-3 &&
+                          fabs(sess3.scale_baseline.tel.bpc - 7.854221) < 1e-2 &&
                           sess3.scale_baseline.tel.n_params == 153909u;
     CHECK(calibrated_hold,
           "default calibrated full path HOLDs on neutral model "

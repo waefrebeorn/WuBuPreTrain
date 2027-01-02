@@ -12,6 +12,7 @@ Hyperbolic KV cache (`--hyperbolic-kv-cache`, default off; control `--hyperbolic
 
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Readout backward (2027-01-02): the backward pass now reverses the forward readout order, going through the Möbius translation before the ball-VAE bottleneck. Previously the Möbius readout gradient was about 20 times too small on a tiny finite-difference fixture. Gate GI runs tests/test_mobius_vae_backward.c. The test_continual_train reference values are updated for the in-ball geodesic readout and calibrated ball-InfoNCE weight, with unchanged tolerances and all designs ON.
 Gate GK (learnable level descriptor/spread) is registered in the header-check manifest, GATE_ORDER, SCHEDULE_ORDER and GATE_DEPS, consistent with the other folded gradient gates.
 
 Peer sync manifest fix (2027-01-02): hive peer manifests from scripts/wubu_hive_node.py now publish `checkpoint_key` alongside the legacy `checkpoint` filename. scripts/wubu_peer_sync.py reads `checkpoint_key` first and falls back to the legacy `checkpoint` field, resolving a bare filename under peers/<node>/. Previously a legacy hive manifest was rejected with `missing_checkpoint_key`. Tests: tests/test_peer_checkpoint_key.py (Gate FB).
@@ -1149,3 +1150,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l520-port-0d389eb6-b2, swarm-l516-port-02375ec9-b2, swarm-l510-port-ce335a30-b2.
 
 - 2027-01-02: folded into main: carry/cb883728be.
+
+- 2027-01-02: folded into main: carry/b0b3b3656d.
