@@ -192,3 +192,89 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
 
 - nest-descriptor-spread A/B (G1): implementation commit 8e70b80 (docs follow), control `--nest-descriptor-control` vs `--nest-descriptor`, seeds 42/43/44, 2,000,000 tokens/seed, per-domain val BPC + `wubu_efficiency_pareto.py` ledger. Exact command: `python3 scripts/wubu_nest_desc_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --domain wubu=data/wubu_val.txt --domain fineweb=val_fineweb_edu.txt --seeds 42,43,44 --tokens 2000000 --batch 16 --gpu-backend cuda --out checkpoints/nest_desc_ab/results.json --pareto` (then `python3 scripts/wubu_efficiency_pareto.py compare checkpoints/nest_desc_ab/control.s42.pareto.json checkpoints/nest_desc_ab/descriptor.s42.pareto.json --baseline 0`, same for s43/s44). Result: unmeasured (queued).
+- swarm_l455_port_f04bb42b: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0; ball_attn_tests 101/2 -> 103/0 (merge f04bb42b; fastpath AVX softmax underflow fix; gate manifest/orders aligned; CUDA build + link-check green)
+- swarm_l422_math_nest_scale_aware_maps_fix: GOAL G1 | OUTCOME neutral | METRIC exp_scale_reviewer_defects 4 -> 0 (worker-reported)
+- swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_checks_failing 6 -> 0 (worker-reported)
+- swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l393_math_nest_resonant_anisotropy_gate: GOAL G1 | OUTCOME neutral | METRIC nest_gate_unit_checks 30 -> 30 (gate FO; post-merge build+manifest green; GPU A/B queued in needs-gpu) (worker-reported)
+- swarm_l433_port_02375ec9: GOAL G5 | OUTCOME win | METRIC wubu_fast_build 0 -> 1 (worker-reported)
+- swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
+- swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
+- swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
+- swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
+- swarm_l450_audit_X_1798869773: GOAL G5 | OUTCOME infra | METRIC gate_X_rc 1 -> 0 (worker-reported)
+- swarm_l435_heal_port_redo: GOAL G5 | OUTCOME win | METRIC all_on_train_eval_gate_checks 0 -> 52 (worker-reported)
+- swarm_l439_audit_AU_1798865790: GOAL G5 | OUTCOME win | METRIC gate_AU_checks_passed 69 -> 70 (worker-reported)
+- swarm_l442_port_ceac527a: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l447_math_lorentz_hidden_layer: GOAL G1 | OUTCOME neutral | METRIC lorentz_branch_regression_checks 0 -> 28 (GPU A/B queued: docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l448_port_99f3f074: GOAL G5 | OUTCOME win | METRIC merge_build_errors 12 -> 0 (worker-reported)
+- swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
+- swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
+
+## needs-gpu
+
+- **radial-tower A/B (G1)** — code commit `11edb26` (default feature arm on;
+  `--radial-tower 1` = iterated-log feature, `--radial-tower 2` = learned
+  positional-embedding control, `--radial-tower 0` = off). Matched-token GPU
+  A/B, seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on
+  `data/wubu_val.txt` + fixed FineWeb slice (`data/val_fineweb_edu.txt`) +
+  `scripts/wubu_efficiency_pareto.py` metrics. Arms 1 and 2 share the same
+  `K->D` projection but are NOT parameter-matched (arm 2 adds `ctx_len*K`
+  table weights); arm 0 is the parameter baseline for the Pareto check. Win
+  threshold: mean paired BPC (arm 1 minus arm 2) <= -0.004, 95% CI upper < 0,
+  no domain worse than +0.008, and no Pareto loss vs the arm-0 baseline
+  (params, resident bytes, disk, energy/token, latency/token). Doc:
+  `docs/RADIAL_TOWER.md`.
+  ```bash
+  for seed in 42 43 44; do
+    for arm in 0 1 2; do
+      ./wubu_fast --train data/wubu_train.txt --steps 500 --batch 32 --workers 4 \
+        --ctx-len 128 --scale base --radial-tower $arm --radial-tower-levels 4 \
+        --seed $seed --lr 0.0008 --gpu-backend cuda --gpu-device 0 \
+        --save checkpoints/radial_arm${arm}_seed${seed}.wubu --save-opt
+      ./wubu_fast --eval checkpoints/radial_arm${arm}_seed${seed}.wubu \
+        --val-domains wubu=data/wubu_val.txt,fineweb=data/val_fineweb_edu.txt
+    done
+  done
+  ```
+  Parity sanity: `./test_radial_tower` (pass=2380 fail=0 CPU; CUDA path is
+  wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
+  worktree — no nvcc).
+
+## Recent results (continued)
+
+- swarm_l233_north_star: GOAL G7 | OUTCOME neutral | METRIC roadmap_backlog_cards 0 -> 10 (worker-reported)
+- swarm_l236_math_deep_core_fix: GOAL G1 | OUTCOME win | METRIC inventory_evidence_defects 4 -> 0 (worker-reported)
+- swarm_l238_math_deep_tests_fix: GOAL G1 | OUTCOME neutral | METRIC inventory_contract_tests_passing 6/7 -> 7/7 (worker-reported)
+- swarm_l235_port_c9d77a1b: GOAL G5 | OUTCOME win | METRIC build_rc 2 -> 0 (worker-reported)
+- swarm_l237_math_deep_signal_fix: GOAL G1 | OUTCOME neutral | METRIC signal_inventory_live_call_site_mismatches 3 -> 0 (worker-reported)
+- swarm_l239_math_deep_nn_fix: GOAL G1 | OUTCOME win | METRIC stale_nn_inventory_citations 14 -> 0 (worker-reported)
+- swarm_l240_math_manifold_fd_metric_selfcheck: GOAL G5 | OUTCOME win | METRIC geo_audit_default_enabled 0 -> 1 (worker-reported)
+- swarm_l245_gap_round_1_fix: GOAL G7 | OUTCOME win | METRIC gap_ledger_summary_count_partition 68/69 -> 70/70 (worker-reported)
+- swarm_l250_north_star_fix: GOAL G7 | OUTCOME win | METRIC roadmap_reviewer_defects 7 -> 0 (worker-reported)
+- swarm_l251_audit_N0_1798732388: GOAL G5 | OUTCOME win | METRIC gate_manifest_missing_from_scheduler 1 -> 0 (worker-reported)
+- swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
+- swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
+- swarm_l243_math_conformal_lr_boundary_clip: GOAL G1 | OUTCOME neutral | METRIC paired_heldout_bpc_delta unmeasured -> unmeasured (gate <= -0.010, CI upper < 0, latency <= +2%) (worker-reported)
+- swarm_l248_math_ball_euclidparam_projection: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_val_bpc unmeasured -> queued_needs-gpu (worker-reported)
+- swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
+- swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
+- swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
+- swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
+- swarm_l255_hermes_8258803420: GOAL G4 | OUTCOME win | METRIC hybrid_ssm_model_fd_max_abs 1.876548e-01 -> 9.055726e-07 (worker-reported)
+- swarm_l270_math_multihop_ball_message_passing_fix: GOAL G1 | OUTCOME win | METRIC hop_backward_regression_failures 3 -> 0 (worker-reported)
+
+## needs-gpu
+
+- `swarm-l244-math-attn-entropy-collapse-guard` @ `419daa0`: matched-token GPU A/B (seeds 42/43/44, 977 steps x batch 16 x ctx 128 = 2,000,896 tokens/seed, `--gpu-backend cuda --gpu-device 0`) for the attention entropy collapse guard (`--attn-entropy-floor/--attn-entropy-weight`). Pre-register floor F = baseline 5th percentile of per-row/per-head entropy from an instrument-only run (`--attn-entropy-floor 100 --attn-entropy-weight 0`). Warm start `peers/grokbot/wubu.wubu`, train stream `data/wubu_train.txt`:
+  ```
+  ./wubu_fast --train data/wubu_train.txt --steps 977 --batch 16 --workers 1 --lr 1e-4 --resume peers/grokbot/wubu.wubu --seed $S --gpu-backend cuda --gpu-device 0 --attn-window 16 --attn-entropy-weight 0 --save /tmp/attn_ent_ctrl_$S.wubu
+  ./wubu_fast --train data/wubu_train.txt --steps 977 --batch 16 --workers 1 --lr 1e-4 --resume peers/grokbot/wubu.wubu --seed $S --gpu-backend cuda --gpu-device 0 --attn-window 16 --attn-entropy-floor <F> --attn-entropy-weight 0.01 --save /tmp/attn_ent_arm_$S.wubu
+  ```
+  Eval `data/wubu_val.txt` plus the fixed FineWeb slice per domain (`--eval ... --val-domains wubu:...,fineweb:...`) and run `python3 scripts/wubu_efficiency_pareto.py measure` / `compare`; win bar: mean paired per-domain BPC delta <= -0.010, 95% CI upper < 0, no domain > +0.010, `attn_collapse_rows` 0 at F, latency/token <= +2%.
+Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
+
+- 2027-01-01: GPU link fix. `wubu_hierarchy_span_pairs` moved to `src/wubu_hierarchy_spans.c` and linked into `libwubu_gpu.a` by `scripts/build_wubu_gpu.sh` (unblocks the laptop CUDA build after entail-cone 60c08d6).
+
