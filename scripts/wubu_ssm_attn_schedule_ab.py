@@ -21,9 +21,14 @@ ledger comes from scripts/wubu_efficiency_pareto.py.
 Win rule (docs/MATH_GAP_MAP.md card ssm-attn-layer-schedule), fail-closed:
 mean paired BPC delta <= -0.008 versus the all-attention control, 95% CI
 upper < 0, no domain worse than +0.008, max_bn2 < 0.95, identical tokens,
-matched params (0.05% tolerance; use --control-ff to pad the all-attention
-control, e.g. 259 at --scale base) and no Pareto regression in params,
-resident bytes, latency/token or energy/token.
+matched params and no Pareto regression in params, resident bytes,
+latency/token or energy/token. The all-attention control cannot be
+parameter-identical because the per-layer SSM block (8*d_model + nested
+params) only exists when ssm_mask != 0, so the rule requires every schedule
+arm to share one parameter count (0.05% tolerance) and to be no larger than
+the control: use --control-ff 264 at --scale base (control 1,123,203 params
+vs schedule arms 1,090,451 params). The DeltaNet arm is width-matched with
+--delta-rank 7 --delta-ff 96 (1,090,579 params, 0.012%).
 
 If no GPU is free, request the run via docs/NOW.md ``## needs-gpu`` instead
 of starting it here.
@@ -91,8 +96,8 @@ def train_arm(binary, out_dir, seed, args, arm, extra_flags):
         cmd += ["--ctx-len", str(args.context_len)]
     if args.gpu_backend:
         cmd += ["--gpu-backend", args.gpu_backend]
-    if args.gpu_device is not None:
-        cmd += ["--gpu-device", str(args.gpu_device)]
+        if args.gpu_device is not None:
+            cmd += ["--gpu-device", str(args.gpu_device)]
     cmd += list(extra_flags)
     rc, out, err, wall = run(cmd, timeout=args.timeout)
     if rc != 0:
@@ -194,6 +199,10 @@ def schedule_flags(args):
         "interleaved_1_3": ["--ssm-layers", "1,3", "--attn-window", W],
         "delta_memory": ["--delta-mem", "--attn-window", W],
     }
+    if args.delta_ff > 0:
+        arms["delta_memory"] = list(arms["delta_memory"]) + ["--ff", str(args.delta_ff)]
+    if args.delta_rank > 0:
+        arms["delta_memory"] = list(arms["delta_memory"]) + ["--delta-rank", str(args.delta_rank)]
     if args.ssm_curvature > 0.0:
         for key in arms:
             if key != "all_attention":
@@ -216,7 +225,11 @@ def main():
     ap.add_argument("--ssm-curvature", type=float, default=0.0,
                     help="optional global ssm curvature for every non-control arm")
     ap.add_argument("--control-ff", type=int, default=0,
-                    help="FF width padding for the all-attention control to match params (base: 259)")
+                    help="FF width for the all-attention control; base: 264 keeps the control >= schedule params")
+    ap.add_argument("--delta-ff", type=int, default=0,
+                    help="FF width for the DeltaNet arm to match params; base: 96 with --delta-rank 7")
+    ap.add_argument("--delta-rank", type=int, default=0,
+                    help="DeltaNet rank for the DeltaNet arm; base: 7 with --delta-ff 96")
     ap.add_argument("--gpu-backend", default="cuda")
     ap.add_argument("--gpu-device", type=int, default=0)
     ap.add_argument("--out-dir", default="/tmp/wubu_ssm_schedule_ab")
@@ -294,7 +307,16 @@ def main():
         worst_domain = max((max(v) for v in per_domain.values()), default=float("nan"))
         arm_rows = [by[(s, arm)] for s in seeds]
         params = [r["params"] for r in arm_rows if r.get("params") is not None]
-        params_match = bool(params) and (max(params) <= min(params) * 1.0005)
+        control_params = [by[(s, "all_attention")].get("params") for s in seeds]
+        not_larger = bool(params) and all(
+            p is not None and c is not None and p <= c
+            for p, c in zip(params, control_params))
+        schedule_params = [by[(s, a)].get("params")
+                           for s in seeds for a in arm_names if a != "all_attention"]
+        schedule_params = [p for p in schedule_params if p is not None]
+        schedule_equal = bool(schedule_params) and (
+            max(schedule_params) <= min(schedule_params) * 1.0005)
+        params_match = schedule_equal and not_larger
         tokens_match = all(
             by[(s, "all_attention")].get("tokens") is not None and
             by[(s, "all_attention")].get("tokens") == by[(s, arm)].get("tokens")

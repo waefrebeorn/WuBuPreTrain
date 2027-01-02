@@ -27,7 +27,7 @@ reported evidence, not as a gate.
 | Poincare entailment-cone aux loss | `--entail-cone-weight 0.05 --entail-cone-aperture 0.5` / `entail_cone_weight`, `entail_cone_aperture` | ON (`0.05`, `0.5`) | hierarchy-span pair loss + analytic backward, CPU+CUDA | regression contract passes; GPU A/B queued in `docs/NOW.md` (`docs/ENTAILMENT_CONE.md`) |
 | Lorentz hyperboloid readout | `--lorentz-readout` / `lorentz_readout` | ON (`1`) | mixed logits, CPU+CUDA | mean paired +0.0009 BPC (`docs/LORENTZ_READOUT.md`) |
 | Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
-| Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |
+| Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`); contiguous/interleaved mask + DeltaNet sweep harness `scripts/wubu_ssm_attn_schedule_ab.py`, GPU A/B queued in `docs/NOW.md` needs-gpu (`docs/SSM_ATTN_LAYER_SCHEDULE.md`) |
 | LLB interior integrator | `--llb` / `llb` | ON (`1`) | hyperbolic head integrator, CPU+CUDA | +0.1029 BPC overall (`docs/LLB_PILOT.md`) |
 | Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | fitted-table hook; the live step counts fitted-table hits vs no-table skips (`wubu_model_shell_router_hits/skips`) | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
 | Mobius projection head | `--mobius-proj` / `mobius_proj` | ON (`1`) | head readout, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |

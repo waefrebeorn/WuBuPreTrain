@@ -1153,3 +1153,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
 
 - 2027-01-02: folded into main: carry/1b7d8d9356.
+
+- 2027-01-02: Ball-SSM / Ball-attention layer schedule sweep harness + schedule-mask gate (`tests/test_ssm_schedule_mask.c`, `scripts/wubu_ssm_attn_schedule_ab.py`, docs/SSM_ATTN_LAYER_SCHEDULE.md); GPU A/B queued in `docs/NOW.md` needs-gpu.
