@@ -572,6 +572,8 @@ typedef struct {
     double max_seconds;
     int    batch_size;
     int    num_workers;
+    bool   hive_store_fast;           /* HIVE store fast path: sorted block index + broadword scan */
+    size_t hive_store_max_block_cap;  /* geometric block growth ceiling (0 => auto) */
     double lr_max;
     double lr_min;
     int    warmup_steps;

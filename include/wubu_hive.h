@@ -33,9 +33,15 @@ typedef struct WuBuHiveBlock {
 typedef struct {
     size_t         elem_size;
     size_t         block_cap;
+    size_t         max_block_cap;   /* geometric growth ceiling (0 => block_cap, no growth) */
+    size_t         next_cap;        /* capacity handed to the next new block */
     size_t         total_live;
     size_t         num_blocks;
     WuBuHiveBlock *head;
+    WuBuHiveBlock **order;          /* blocks sorted by (uintptr_t)elems, fast index only */
+    size_t         order_len;
+    size_t         order_cap;
+    bool           fast;            /* sorted block index + binary-search drop/scan */
 } WuBuHiveStore;
 
 typedef struct {
@@ -43,8 +49,14 @@ typedef struct {
     size_t         index;
 } WuBuHiveIter;
 
+typedef void (*wubu_hive_elem_fn)(void *elem, void *ctx);
+
 int      wubu_hive_store_init(WuBuHiveStore *h, size_t elem_size, size_t block_cap);
+int      wubu_hive_store_init_ex(WuBuHiveStore *h, size_t elem_size, size_t block_cap,
+                                 size_t max_block_cap, bool fast);
 void     wubu_hive_store_destroy(WuBuHiveStore *h);
+void     wubu_hive_clear_with(WuBuHiveStore *h, wubu_hive_elem_fn fn, void *ctx);
+int      wubu_hive_validate(const WuBuHiveStore *h);
 void    *wubu_hive_emit(WuBuHiveStore *h);
 int      wubu_hive_drop(WuBuHiveStore *h, void *ptr);
 uint32_t wubu_hive_slot_gen(const WuBuHiveStore *h, const void *ptr);
@@ -96,6 +108,8 @@ void   wubu_compute_hive_stats(const WuBuComputeHive *hive, WuBuHiveStats *out);
 double wubu_compute_hive_grad_norm(const WuBuComputeHive *hive);
 
 int  wubu_compute_hive_init(WuBuComputeHive *hive, int num_workers, size_t n_params);
+int  wubu_compute_hive_init_ex(WuBuComputeHive *hive, int num_workers, size_t n_params,
+                               size_t max_block_cap, bool store_fast);
 void wubu_compute_hive_destroy(WuBuComputeHive *hive);
 
 /* Elastic O(1) worker join/drop mid-training via WuBuHiveStore freelist/skipfield */

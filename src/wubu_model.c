@@ -13325,7 +13325,9 @@ int wubu_train(WuBuModel *m,
     const int grad_accum = (tcfg->accum_steps > 1) ? tcfg->accum_steps : ((tcfg->grad_accum > 1) ? tcfg->grad_accum : 1);
 
     WuBuComputeHive hive;
-    if (wubu_compute_hive_init(&hive, workers, m->n_params) != 0) {
+    if (wubu_compute_hive_init_ex(&hive, workers, m->n_params,
+                                  tcfg->hive_store_max_block_cap,
+                                  tcfg->hive_store_fast) != 0) {
         return wubu_train_fail("hive", "wubu_compute_hive_init failed (worker threads)");
     }
 
@@ -14062,7 +14064,9 @@ int wubu_train_stream(WuBuModel *m,
     }
 
     WuBuComputeHive hive;
-    if (wubu_compute_hive_init(&hive, workers, m->n_params) != 0) {
+    if (wubu_compute_hive_init_ex(&hive, workers, m->n_params,
+                                  tcfg->hive_store_max_block_cap,
+                                  tcfg->hive_store_fast) != 0) {
         free(ring);
         return wubu_train_fail("hive", "wubu_compute_hive_init failed (worker threads)");
     }
