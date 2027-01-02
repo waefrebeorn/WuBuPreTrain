@@ -72,4 +72,6 @@ reported, not used to drop the design (all-designs-on owner order).
 
 Verification run here: `make -j2 test_complex_block` and
 `./test_complex_block` (13/13), `make -j2 wubu-fast` (CPU green),
-`./scripts/check_all_headers.sh` (pending in this lane report).
+`./scripts/check_all_headers.sh` (PASS: 136 headers, 147 regression gates).
+The CUDA build/runtime was not compiled on this CPU-only worker (no nvcc / no
+GPU); the harness in `docs/NOW.md` covers that on the RTX 5050.
