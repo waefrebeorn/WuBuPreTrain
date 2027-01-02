@@ -115,6 +115,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_nest_rot.c \
         src/wubu_tangent_flow.c \
         src/wubu_nest_desc.c \
+        src/wubu_complex_block.c \
         src/wubu_register.c \
         src/wubu_tiling.c \
         src/wubu_space.c \
