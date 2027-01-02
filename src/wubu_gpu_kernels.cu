@@ -4075,10 +4075,6 @@ __global__ void wubu_t_attn_row_bwd_kernel(
                 float pi = pw[i];
                 ds += ent_scale * pi * (logf(pi > 1e-30f ? pi : 1e-30f) + ent_H);
             }
-            if (ent_row_on) {
-                float pi = pw[i];
-                ds += ent_scale * pi * (logf(pi > 1e-30f ? pi : 1e-30f) + ent_H);
-            }
             float dbeta_h = 0.0f;
             float dc_s = 0.0f;
             float dktmp[WUBU_TRAIN_ATTN_MAX_DH];
