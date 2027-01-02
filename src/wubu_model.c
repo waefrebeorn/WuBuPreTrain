@@ -17331,6 +17331,69 @@ uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg)
     return h;
 }
 
+/* EuclidParam checkpoint reparameterisation: move a table of rows between raw
+ * Euclidean parameters z (map active at read time) and their ball images
+ * p = phi(z) (map inactive) so the decoded ball rows are unchanged. */
+static void wubu_ep_reparam_rows(float *rows, size_t n_rows, size_t d,
+                                 const WuBuEuclidParam *ep, int dir)
+{
+    double *buf = (double *)malloc(d * sizeof(double));
+    double *out = (double *)malloc(d * sizeof(double));
+    if (!buf || !out) { free(buf); free(out); return; }
+    for (size_t r = 0; r < n_rows; r++) {
+        float *row = rows + r * d;
+        for (size_t j = 0; j < d; j++) buf[j] = (double)row[j];
+        if (dir > 0) wubu_ep_to_ball(ep, buf, out, d);
+        else         wubu_ep_from_ball(ep, buf, out, d);
+        for (size_t j = 0; j < d; j++) row[j] = (float)out[j];
+    }
+    free(buf);
+    free(out);
+}
+
+int wubu_model_euclidparam_reparam(WuBuModel *m, int dir)
+{
+    if (!m || !m->params || (dir != 1 && dir != -1)) return -1;
+    const size_t V = (size_t)m->cfg.vocab_size;
+    const size_t D = (size_t)m->cfg.d_model;
+    if (V == 0u || D == 0u) return -1;
+    const bool tied = m->cfg.tie_embeddings != 0u;
+    const bool has_lm = (m->off_lm_w != SIZE_MAX);
+    const bool emb_on = wubu_ep_embed_on(&m->cfg);
+    const bool lm_on = has_lm && wubu_ep_readout_on(&m->cfg);
+    if (tied && (emb_on != lm_on)) return -1;
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    int n_rows = 0;
+
+    if (dir > 0) {
+        /* z -> ball: only tables actually mapped at read time are converted. */
+        if (!emb_on && !lm_on) return -1;
+        if (emb_on) {
+            wubu_ep_reparam_rows(m->params + m->off_emb, V, D, &ep, 1);
+            n_rows += (int)V;
+        }
+        if (lm_on && !tied) {
+            wubu_ep_reparam_rows(m->params + m->off_lm_w, V, D, &ep, 1);
+            n_rows += (int)V;
+        }
+        m->cfg.euclidparam_embed = 0u;
+        m->cfg.euclidparam_readout = 0u;
+    } else {
+        /* ball -> z: the tables must currently be read as ball rows. */
+        if (m->cfg.emb_unit_norm != 0u) return -1; /* unit norm overrides the embed map */
+        if (emb_on || lm_on) return -1;
+        wubu_ep_reparam_rows(m->params + m->off_emb, V, D, &ep, -1);
+        n_rows += (int)V;
+        if (has_lm && !tied) {
+            wubu_ep_reparam_rows(m->params + m->off_lm_w, V, D, &ep, -1);
+            n_rows += (int)V;
+        }
+        m->cfg.euclidparam_embed = 1u;
+        m->cfg.euclidparam_readout = 1u;
+    }
+    return n_rows;
+}
+
 /* Checkpoint writer: per-tensor descriptors carry byte offsets + quantization
  * metadata and the trailing section table is CRC32C verified. Bulk tensor
  * payloads are copied through 64-byte-aligned AVX2/AVX-512F blocks when the
@@ -17968,6 +18031,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_ball_hops_kv = false;
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
+    bool     has_radial_tower_kv = false;
     bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
@@ -18186,7 +18250,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("lm_rank"))               cfg.lm_rank               = u;
                 else if (!override_cfg && MATCH_KEY("loop_attn_res"))         cfg.loop_attn_res         = u;
                 else if (!override_cfg && MATCH_KEY("emb_unit_norm"))         cfg.emb_unit_norm         = u;
-                else if (!override_cfg && MATCH_KEY("radial_tower"))          cfg.radial_tower          = u;
+                else if (!override_cfg && MATCH_KEY("radial_tower"))          { cfg.radial_tower          = u; has_radial_tower_kv = true; }
                 else if (!override_cfg && MATCH_KEY("radial_tower_levels"))   cfg.radial_tower_levels   = u;
                 else if (!override_cfg && MATCH_KEY("bigram_emb"))            cfg.bigram_emb            = u;
                 else if (!override_cfg && MATCH_KEY("ngram_buckets"))         { cfg.ngram_buckets         = u; has_ngram_buckets = true; }
@@ -18414,6 +18478,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
          * checkpoints.  New saves always write both keys. */
         if (!has_euclidparam_embed_kv) cfg.euclidparam_embed = 0u;
         if (!has_euclidparam_readout_kv) cfg.euclidparam_readout = 0u;
+        /* Pre-radial checkpoints lack the radial_tower KV: keep them with the
+         * feature off so their function is unchanged instead of enabling a
+         * randomly initialized radial projection.  New saves always write it. */
+        if (!has_radial_tower_kv) cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
         if (!has_ball_hops_kv) {
             cfg.ball_hops = 0u;
             cfg.ball_hop_window = 0u;
