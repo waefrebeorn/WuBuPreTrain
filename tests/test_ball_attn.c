@@ -437,6 +437,205 @@ static void tb_test_euclid_gqa_oracle(void)
     CHECK(md <= 1e-5, "euclid GQA oracle maxdiff=%.6g (expected <= 1e-5)", md);
 }
 
+/* ---------------- Attention entropy collapse guard ---------------- */
+static double tb_entropy_penalty(TbCase *tc)
+{
+    float out[TB_MAX_T * TB_MAX_D];
+    double bn2 = 0.0;
+    WuBuBallAttnCache *cache = NULL;
+    int rc = wubu_ball_attn_forward(&tc->cfg, tc->x, tc->ln, tc->wq, tc->wk,
+                                    tc->wv, tc->wo, &tc->alpha, tc->lb,
+                                    tc->T, out, &bn2, &cache);
+    if (rc != 0 || !cache) return NAN;
+    WuBuBallAttnEntropy es;
+    wubu_ball_attn_entropy_stats(cache, &es);
+    wubu_ball_attn_cache_free(cache);
+    return (double)tc->cfg.attn_entropy_weight * es.hinge_mean;
+}
+
+static void tb_test_entropy_row_math(void)
+{
+    const int N = 8;
+    double uniform[8], onehot[8], mix[8];
+    for (int i = 0; i < N; i++) { uniform[i] = 1.0 / (double)N; onehot[i] = 0.0; }
+    onehot[0] = 1.0;
+    for (int i = 0; i < N; i++) mix[i] = 0.5 * uniform[i] + 0.5 * onehot[i];
+
+    double H = 0.0, F = 0.0;
+    wubu_ball_attn_row_entropy(uniform, N, &H, &F);
+    CHECK(fabs(H - log((double)N)) <= 1e-12,
+          "entropy uniform H=%.12g expected %.12g", H, log((double)N));
+    CHECK(fabs(F) <= 1e-12, "entropy uniform frob=%.12g expected 0", F);
+
+    wubu_ball_attn_row_entropy(onehot, N, &H, &F);
+    CHECK(fabs(H) <= 1e-12, "entropy one-hot H=%.12g expected 0", H);
+    CHECK(fabs(F - (1.0 - 1.0 / (double)N)) <= 1e-12,
+          "entropy one-hot frob=%.12g expected %.12g", F, 1.0 - 1.0 / (double)N);
+
+    wubu_ball_attn_row_entropy(mix, N, &H, &F);
+    double Href = 0.0, Fref = 0.0;
+    for (int i = 0; i < N; i++) {
+        if (mix[i] > 0.0) Href -= mix[i] * log(mix[i]);
+        double d = mix[i] - 1.0 / (double)N;
+        Fref += d * d;
+    }
+    CHECK(fabs(H - Href) <= 1e-12, "entropy mix H=%.12g expected %.12g", H, Href);
+    CHECK(fabs(F - Fref) <= 1e-12, "entropy mix frob=%.12g expected %.12g", F, Fref);
+    CHECK(Href < log((double)N) && Href > 0.0, "entropy mix must interpolate");
+}
+
+static void tb_test_entropy_uniform_forward(void)
+{
+    TbCase tc;
+    tb_init_case(&tc, 8u, 2u, 4u, 4u, 6u);
+    tc.cfg.euclidean_mode = 1;
+    for (size_t i = 0; i < 64; i++) {
+        tc.wq[i] = 0.0f; tc.wk[i] = 0.0f;
+    }
+    tc.cfg.attn_entropy_floor = 0.5;   /* log(nslots) >= log 2 for all rows */
+    tc.cfg.attn_entropy_weight = 0.0;
+    float out[TB_MAX_T * TB_MAX_D];
+    double bn2 = 0.0;
+    WuBuBallAttnCache *cache = NULL;
+    int rc = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk, tc.wv,
+                                    tc.wo, &tc.alpha, tc.lb, tc.T, out, &bn2,
+                                    &cache);
+    CHECK(rc == 0 && cache != NULL, "uniform entropy forward rc=%d", rc);
+    if (cache) {
+        WuBuBallAttnEntropy es;
+        wubu_ball_attn_entropy_stats(cache, &es);
+        double ref = 0.0;
+        size_t nref = 0u;
+        for (size_t t = 0; t < tc.T; t++) {
+            size_t nsl = (t + 1u < 4u) ? (t + 1u) : 4u;
+            if (nsl < 2u) continue;   /* a one-slot row has no entropy choice */
+            ref += log((double)nsl);
+            nref++;
+        }
+        ref /= (double)nref;
+        CHECK(fabs(es.entropy - ref) <= 1e-6,
+              "uniform entropy mean=%.9g expected %.9g", es.entropy, ref);
+        CHECK(es.frob_uniformity <= 1e-10,
+              "uniform frob=%.3e expected 0", es.frob_uniformity);
+        CHECK(es.collapse_rows == 0u,
+              "uniform collapse_rows=%zu expected 0", es.collapse_rows);
+        CHECK(es.hinge_mean == 0.0, "uniform hinge=%.6g expected 0", es.hinge_mean);
+        wubu_ball_attn_cache_free(cache);
+    }
+    /* interpolation control: large beta must lower entropy, raise frob */
+    tc.cfg.euclidean_mode = 1;
+    for (size_t i = 0; i < 64; i++) {
+        tc.wq[i] = (i % 5u == 0u) ? 1.0f : 0.0f;
+        tc.wk[i] = (i % 3u == 0u) ? 1.0f : 0.0f;
+    }
+    double prev_H = 1e9, prev_F = -1.0;
+    const float lbs[3] = {0.0f, 2.0f, 6.0f};
+    for (int k = 0; k < 3; k++) {
+        for (size_t h = 0; h < 2u; h++) tc.lb[h] = lbs[k];
+        WuBuBallAttnCache *c2 = NULL;
+        rc = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk, tc.wv,
+                                    tc.wo, &tc.alpha, tc.lb, tc.T, out, &bn2, &c2);
+        if (rc != 0 || !c2) { CHECK(0, "interp forward rc=%d", rc); continue; }
+        WuBuBallAttnEntropy es;
+        wubu_ball_attn_entropy_stats(c2, &es);
+        CHECK(es.entropy <= prev_H + 1e-9,
+              "entropy not monotone at beta=%.1f: %.6g > %.6g",
+              (double)lbs[k], es.entropy, prev_H);
+        CHECK(es.frob_uniformity >= prev_F - 1e-9,
+              "frob not monotone at beta=%.1f: %.6g < %.6g",
+              (double)lbs[k], es.frob_uniformity, prev_F);
+        prev_H = es.entropy; prev_F = es.frob_uniformity;
+        wubu_ball_attn_cache_free(c2);
+    }
+}
+
+static void tb_test_entropy_collapse_gate(void)
+{
+    TbCase tc;
+    tb_init_case(&tc, 8u, 2u, 4u, 4u, 6u);
+    tc.cfg.euclidean_mode = 1;
+    for (size_t i = 0; i < 64; i++) {
+        tc.wq[i] = (i % 5u == 0u) ? 1.0f : 0.0f;
+        tc.wk[i] = (i % 3u == 0u) ? 1.0f : 0.0f;
+    }
+    for (size_t h = 0; h < 2u; h++) tc.lb[h] = 8.0f;  /* sharply peaked */
+    uint8_t mask[TB_MAX_T * TB_MAX_T];
+    memcpy(mask, tc.mask, sizeof(mask));
+    float out[TB_MAX_T * TB_MAX_D];
+    double bn2 = 0.0;
+    WuBuBallAttnCache *probe = NULL;
+    int rc = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk, tc.wv,
+                                    tc.wo, &tc.alpha, tc.lb, tc.T, out, &bn2,
+                                    &probe);
+    CHECK(rc == 0 && probe != NULL, "collapse probe forward rc=%d", rc);
+    if (!probe) return;
+    WuBuBallAttnEntropy base;
+    wubu_ball_attn_entropy_stats(probe, &base);
+    double floor = 100.0;   /* above max possible entropy: guarantee the gate fires */
+    (void)base;
+    wubu_ball_attn_cache_free(probe);
+
+    tc.cfg.attn_entropy_floor = floor;
+    tc.cfg.attn_entropy_weight = 1.0;
+
+    /* Analytic gradient of the hinge penalty alone (zero d_out). */
+    WuBuBallAttnCache *cache = NULL;
+    rc = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk, tc.wv,
+                                tc.wo, &tc.alpha, tc.lb, tc.T, out, &bn2, &cache);
+    CHECK(rc == 0 && cache != NULL, "collapse penalty forward rc=%d", rc);
+    if (!cache) return;
+    WuBuBallAttnEntropy es;
+    wubu_ball_attn_entropy_stats(cache, &es);
+    CHECK(es.hinge_sum > 0.0, "collapse hinge must be positive (%.6g)", es.hinge_sum);
+    CHECK(es.collapse_rows > 0u, "collapse_rows=%zu expected > 0", es.collapse_rows);
+
+    float zero_out[TB_MAX_T * TB_MAX_D];
+    memset(zero_out, 0, sizeof(zero_out));
+    float dx[TB_MAX_T * TB_MAX_D];
+    memset(dx, 0, sizeof(dx));
+    double dln[TB_MAX_D], dwq[TB_MAX_D * TB_MAX_D], dwk[TB_MAX_D * TB_MAX_D];
+    double dwv[TB_MAX_D * TB_MAX_D], dwo[TB_MAX_D * TB_MAX_D];
+    double dalpha = 0.0, dlb[TB_MAX_H];
+    memset(dln, 0, sizeof(dln)); memset(dwq, 0, sizeof(dwq));
+    memset(dwk, 0, sizeof(dwk)); memset(dwv, 0, sizeof(dwv));
+    memset(dwo, 0, sizeof(dwo)); memset(dlb, 0, sizeof(dlb));
+    wubu_ball_attn_backward(&tc.cfg, cache, zero_out, tc.T, dx,
+                            tc.wq, tc.wk, tc.wv, tc.wo, dln, dwq, dwk, dwv,
+                            dwo, &dalpha, dlb);
+    wubu_ball_attn_cache_free(cache);
+
+    /* Finite-difference the hinge penalty objective against dwq. */
+    double max_err = 0.0;
+    const double eps = 1e-3;
+    for (size_t i = 0; i < 64; i += 9) {
+        float orig = tc.wq[i];
+        tc.wq[i] = orig + (float)eps;
+        double fp = tb_entropy_penalty(&tc);
+        tc.wq[i] = orig - (float)eps;
+        double fm = tb_entropy_penalty(&tc);
+        tc.wq[i] = orig;
+        double fd = (fp - fm) / (2.0 * eps);
+        double err = fabs(fd - dwq[i]);
+        if (err > max_err) max_err = err;
+    }
+    CHECK(max_err <= 1e-3, "entropy hinge gradient FD maxerr=%.3e", max_err);
+
+    /* Disabled path: weight 0 must leave the loss/gradient untouched. */
+    tc.cfg.attn_entropy_weight = 0.0;
+    WuBuBallAttnCache *c_dis = NULL;
+    rc = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk, tc.wv,
+                                tc.wo, &tc.alpha, tc.lb, tc.T, out, &bn2, &c_dis);
+    if (rc == 0 && c_dis) {
+        WuBuBallAttnEntropy e2;
+        wubu_ball_attn_entropy_stats(c_dis, &e2);
+        CHECK(e2.collapse_rows > 0u,
+              "instrumentation-only collapse_rows=%zu expected > 0", e2.collapse_rows);
+        wubu_ball_attn_cache_free(c_dis);
+    } else {
+        CHECK(0, "disabled-weight forward rc=%d", rc);
+    }
+}
+
 int main(void)
 {
     int st_fails = wubu_ball_attn_self_test();
@@ -476,6 +675,10 @@ int main(void)
         memcpy(mask, mask_case.mask, sizeof(mask));
         tb_run_fd("masked-hop", &hop_feat, 1, 3u, mask);
     }
+
+    tb_test_entropy_row_math();
+    tb_test_entropy_uniform_forward();
+    tb_test_entropy_collapse_gate();
 
     printf("test_ball_attn: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

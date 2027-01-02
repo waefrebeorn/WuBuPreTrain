@@ -147,6 +147,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.8527 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2344 commit3f46957 live step56256 continuing
 - 2027-01-02: ckpt-load fix (G5). Archived checkpoints failed the strict `wubu_ckpt_load_check.sh` gate because (a) `collect_model_tensors` registered the ball-flow block twice (`flow_w/b/wt` and `ball_flow.w/b/wt`), (b) the all-on `L<n>.tangent_flow` blocks have no legacy default in `wubu_load`, and (c) resuming a pre-shell checkpoint inherited the all-on `shell_spread_lambda=1.0`, changing the legacy config fingerprint. Fixed by exporting the block once, zero-defaulting missing tangent-flow blocks (identity map, same as `wubu_init`), and resetting shell KVs to their pre-shell defaults when absent; Gate FK gained a pre-shell fingerprint test.
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss3.5233 valBPC6.1188 dom fineweb6.0231 wubu_val6.2144 tok/s2348 commit9df2c0f live step58296 continuing
+- 2027-01-02: wizard_distill planted-rollback gate verified green under all-on at `41d8877a` (swarm-l429): `./test_wizard_distill` `37 passed, 0 failed` (planted warm-start rollback fixture poisons the training corpus so the distillation really regresses and the post-merge snapshot restores bit-exactly with `distill_rollback_bytes_differ=0`), and `make eval-wizard-distill` PASS: `status=0`, `agreement=1.0000`, `cont=1.0000`, `bpc_gain=3.7931`, `bpc_gap=-0.0042` (student 4.2736 vs teacher 4.2778), `merge_bpc_delta=-0.0004`, `max_bn2=0.4019`, sniff regression `0.0000` pp. At tip `aab343e2` the ball-VAE merge (`e448d073`) re-reds the full-recipe fixture: trained teacher `max_bn2=0.8134` exceeds the `bn2_max=0.80` interior-ball guard (with `--ball-vae-weight 0` the recipe is green again); the planted rollback fixture still passes. No gate was loosened; every design stays on.
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -164,21 +165,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix failing gate Z
 - Fold swarm-l400-math-nest-projective-cascade-fix into main
 - Fold swarm-l393-math-nest-resonant-anisotropy-gate into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/MERGE_LOG.md)
-- Fold swarm-l423-math-nest-phi-logcurv-schedule-fix into main
-- Fold swarm-l387-math-slerp-checkpoint-interp-fix into main (editing .gitignore, Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
 - Fold swarm-l413-math-nest-spatiotemporal-dual-fix into main
-- Fold swarm-l447-math-lorentz-hidden-layer into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/LORENTZ_BRANCH.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
+- Fold swarm-l447-math-lorentz-hidden-layer into main
 - Fold swarm-l402-math-nest-fiber-connection-fix into main (editing Makefile, README.md, docs/LEVEL_CONNECTION.md, docs/NOW.md, docs/math/THEORY_INVENTORY.md)
-- Fix review findings: Fix wizard_distill planted-rollback gate under all-on
-- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md)
+- Fix review findings: Fix wizard_distill planted-rollback gate under all-on (editing include/wubu_wizard_distill.h, scripts/wubu_wizard_distill_gate.py, src/wubu_main.c, src/wubu_wizard_distill.c, tests/test_wizard_distill.c)
+- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main
 - Fold swarm-l326-port-f04bb42b into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
-- Fold swarm-l280-audit-R-1798743361 into main (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
-- Fold swarm-l349-math-layer-parallel-transport-fix into main (editing README.md, docs/LAYER_CURVATURE_TRANSPORT.md, docs/NOW.md, src/wubu_gpu_kernels.cu, src/wubu_model.c)
+- Fold swarm-l280-audit-R-1798743361 into main
+- Fold swarm-l349-math-layer-parallel-transport-fix into main
 - Fold swarm-l353-audit-V-1798799901 into main
+- Fix review findings: Gap round 4: ledger, research, apply to training and data (editing README.md, docs/GAP_LEDGER.md, research/gap_ledger_rounds.json, research/math_cards_gaps_4.json, scripts/wubu_gap_ledger.py)
+- Fold swarm-l467-math-lorentz-hidden-layer-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/LORENTZ_BRANCH.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
 
 ## Recent results
-- swarm_l437_math_nest_resonant_anisotropy_gate_fix: GOAL G1 | OUTCOME neutral | METRIC test_nest_gate_passed 30 -> 39 (worker-reported)
-- swarm_l443_port_4da7ee16: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l486_port_aa0e386a: GOAL G5 | OUTCOME win | METRIC nest_merge_build_errors 1 -> 0 (worker-reported)
 - swarm_l429_wizard_distill_allon_rollback: GOAL G5 | OUTCOME neutral | METRIC wizard_distill_gate_red_checks 4 -> 0 at 41d8877a (planted-rollback 0; ball-VAE re-reds 6 at aab343e2) (worker-reported)
 - swarm_l467_math_lorentz_hidden_layer_fix: GOAL G1 | OUTCOME win | METRIC lorentz_branch_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l455_port_f04bb42b_b2: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0 (worker-reported)
@@ -187,9 +187,30 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l484_port_f47221e1: GOAL G5 | OUTCOME win | METRIC build_errors 2 -> 0 (worker-reported)
 - swarm_l480_audit_AJ_1798871591: GOAL G5 | OUTCOME win | METRIC gate_AJ_status fail -> pass (worker-reported)
 - swarm_l498_gap_round_4: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_research_queue_unmeasured 5 -> 0 (worker-reported)
+- swarm_l482_port_76e428d5: GOAL G5 | OUTCOME win | METRIC cu_device_unresolved_model_host_helper 1 -> 0 (worker-reported)
 
 ## needs-gpu
 
 Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
 
 - nest-descriptor-spread A/B (G1): implementation commit 8e70b80 (docs follow), control `--nest-descriptor-control` vs `--nest-descriptor`, seeds 42/43/44, 2,000,000 tokens/seed, per-domain val BPC + `wubu_efficiency_pareto.py` ledger. Exact command: `python3 scripts/wubu_nest_desc_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --domain wubu=data/wubu_val.txt --domain fineweb=val_fineweb_edu.txt --seeds 42,43,44 --tokens 2000000 --batch 16 --gpu-backend cuda --out checkpoints/nest_desc_ab/results.json --pareto` (then `python3 scripts/wubu_efficiency_pareto.py compare checkpoints/nest_desc_ab/control.s42.pareto.json checkpoints/nest_desc_ab/descriptor.s42.pareto.json --baseline 0`, same for s43/s44). Result: unmeasured (queued).
+- swarm_l455_port_f04bb42b: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0; ball_attn_tests 101/2 -> 103/0 (merge f04bb42b; fastpath AVX softmax underflow fix; gate manifest/orders aligned; CUDA build + link-check green)
+- swarm_l422_math_nest_scale_aware_maps_fix: GOAL G1 | OUTCOME neutral | METRIC exp_scale_reviewer_defects 4 -> 0 (worker-reported)
+- swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_checks_failing 6 -> 0 (worker-reported)
+- swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l393_math_nest_resonant_anisotropy_gate: GOAL G1 | OUTCOME neutral | METRIC nest_gate_unit_checks 30 -> 30 (gate FO; post-merge build+manifest green; GPU A/B queued in needs-gpu) (worker-reported)
+- swarm_l433_port_02375ec9: GOAL G5 | OUTCOME win | METRIC wubu_fast_build 0 -> 1 (worker-reported)
+- swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
+- swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
+- swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
+- swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
+- swarm_l450_audit_X_1798869773: GOAL G5 | OUTCOME infra | METRIC gate_X_rc 1 -> 0 (worker-reported)
+- swarm_l435_heal_port_redo: GOAL G5 | OUTCOME win | METRIC all_on_train_eval_gate_checks 0 -> 52 (worker-reported)
+- swarm_l439_audit_AU_1798865790: GOAL G5 | OUTCOME win | METRIC gate_AU_checks_passed 69 -> 70 (worker-reported)
+- swarm_l442_port_ceac527a: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l447_math_lorentz_hidden_layer: GOAL G1 | OUTCOME neutral | METRIC lorentz_branch_regression_checks 0 -> 28 (GPU A/B queued: docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l448_port_99f3f074: GOAL G5 | OUTCOME win | METRIC merge_build_errors 12 -> 0 (worker-reported)
+- swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
+- swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
