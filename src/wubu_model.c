@@ -343,6 +343,7 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->attn_c_max) && isfinite(cfg->attn_temp) &&
            isfinite(cfg->attn_tangent_beta) && isfinite(cfg->attn_nest_decay) &&
            isfinite(cfg->attn_entropy_floor) && isfinite(cfg->attn_entropy_weight) &&
+           isfinite(cfg->attn_specnorm) &&
            isfinite(cfg->ball_hop_tau) && isfinite(cfg->ball_hop_geo) &&
            isfinite(cfg->z_loss) && isfinite(cfg->rope_base) && isfinite(cfg->ctx_scale) &&
            isfinite(cfg->logit_softcap) && isfinite(cfg->gyro_norm_clip) &&
@@ -3216,6 +3217,10 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
      * -1 resolves to a 0.1*log(attn_window) floor in wubu_attn_entropy_floor_eff. */
     c.attn_entropy_floor = -1.0f;
     c.attn_entropy_weight = 0.01f;
+    /* ALL DESIGNS ON: sigmaReparam spectral cap on live W_q/W_k (power
+     * iteration). 0 restores the matched control arm. */
+    c.attn_specnorm = 2.0f;
+    c.attn_specnorm_iters = 8u;
     c.ball_hops = 2u;
     c.ball_hop_window = 1u;
     c.ball_hop_tau = 0.5f;
@@ -4420,10 +4425,19 @@ static int wubu_geo_lift_points(double sqrtc, const float *src, size_t n, size_t
 }
 
 static int wubu_geo_logits_fwd_impl(const float *xf, const float *emb,
-                         size_t T, size_t V, size_t D,
-                         double c, double tau, double max_d2, int in_ball,
-                         float *logits)
+                                    size_t T, size_t V, size_t D,
+                                    double c, double tau, double max_d2,
+                                    int in_ball, float *logits,
+                                    uint32_t fastpath)
 {
+    if (fastpath != 0u) {
+        WuBuFastPathCfg fp;
+        wubu_model_fastpath_cfg(&fp, D);
+        fp.isa = WUBU_FASTPATH_AUTO;
+        if (wubu_fastpath_geo_logits_f32(&fp, xf, emb, T, V, D, c, tau, max_d2,
+                                         logits) == 0)
+            return 0;
+    }
     const double sqrtc = sqrt(c);
     const double inv_sqrtc = 1.0 / sqrtc;
     double *xt = (double *)malloc(T * D * sizeof(double));
@@ -4480,10 +4494,11 @@ static int wubu_geo_logits_fwd_impl(const float *xf, const float *emb,
 }
 
 int wubu_geo_logits_fwd(const float *xf, const float *emb,
-                         size_t T, size_t V, size_t D,
-                         double c, double tau, double max_d2, float *logits)
+                        size_t T, size_t V, size_t D,
+                        double c, double tau, double max_d2, float *logits)
 {
-    return wubu_geo_logits_fwd_impl(xf, emb, T, V, D, c, tau, max_d2, 0, logits);
+    return wubu_geo_logits_fwd_impl(xf, emb, T, V, D, c, tau, max_d2, 0, logits,
+                                    0u);
 }
 
 static int wubu_geo_logits_bwd_impl(const float *xf, const float *emb,
@@ -8045,6 +8060,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 if (wubu_ball_attn_entropy_stats(ac, &es) == 0) {
                     attn_entropy_penalty += (double)m->cfg.attn_entropy_weight * es.hinge_mean;
                     attn_collapse_rows += (uint64_t)es.collapse_rows;
+                    if (grad_accum)
+                        wubu_attn_entropy_telemetry_add(es.entropy, es.per_head_entropy,
+                                                        es.n_heads, es.rows);
                 }
             }
             for (size_t i = 0; i < TDb; i++) x1_l[i] += g_bp_res_alpha * dt1_bk[i];
@@ -8573,8 +8591,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
         (void)wubu_geo_logits_fwd_impl(xf, emb_geo, T, V, D, g_curv, g_tau,
-                                  wubu_geo_max_sqdist(&m->cfg),
-                                  m->cfg.ball_vae_weight > 0.0f, logits);
+                                       wubu_geo_max_sqdist(&m->cfg),
+                                       m->cfg.ball_vae_weight > 0.0f, logits,
+                                       m->cfg.fastpath);
         free(emb_geo_map);
     } else if (lm_factor) {
         const size_t Rlm = (size_t)m->cfg.lm_rank;
@@ -12859,6 +12878,26 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                                                    conformal_lr_exp, boundary_clip_norm);
     if (opt_rc) *opt_rc = upd_rc;
 
+    /* sigmaReparam spectral cap on live W_q/W_k (ALL DESIGNS ON whenever
+     * cfg.attn_specnorm > 0). Projected per step after the optimizer update so
+     * the attention forward/backward consume ordinary weights with exact
+     * gradients and no extra forward cost (Zhai et al., arXiv:2303.06296). */
+    if (m->cfg.attn_specnorm > 0.0f && m->cfg.attn_window > 0u &&
+        m->lo_w_q != SIZE_MAX && L_phys > 0u) {
+        const size_t Dsn = (size_t)m->cfg.d_model;
+        const double cap = (double)m->cfg.attn_specnorm;
+        const uint32_t iters = (m->cfg.attn_specnorm_iters > 0u)
+                             ? m->cfg.attn_specnorm_iters : 8u;
+        for (size_t l = 0; l < L_phys; l++) {
+            const size_t p = wubu_phys_layer(&m->cfg, l);
+            float *lpw = m->params + m->off_layers + p * m->layer_stride;
+            if (m->lo_w_q != SIZE_MAX)
+                (void)wubu_attn_specnorm_project(lpw + m->lo_w_q, Dsn, Dsn, iters, cap);
+            if (m->lo_w_k != SIZE_MAX)
+                (void)wubu_attn_specnorm_project(lpw + m->lo_w_k, Dsn, Dsn, iters, cap);
+        }
+    }
+
     /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519).
      * The hard clip is skipped only when the matching EuclidParam map is really
      * active (bounded rows by construction); with emb_unit_norm the map is off
@@ -13544,14 +13583,46 @@ int wubu_train(WuBuModel *m,
                         if (cv < cmin) cmin = cv;
                         if (cv > cmax) cmax = cv;
                     }
+                    double sn_q = 0.0, sn_k = 0.0;
+                    size_t n_sn = 0u;
+                    if (m->cfg.attn_window > 0u && m->lo_w_q != SIZE_MAX &&
+                        m->lo_w_k != SIZE_MAX) {
+                        const uint32_t sn_it = (m->cfg.attn_specnorm_iters > 0u)
+                                             ? m->cfg.attn_specnorm_iters : 8u;
+                        const size_t Dsn = (size_t)m->cfg.d_model;
+                        for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
+                            const size_t p = wubu_phys_layer(&m->cfg, l);
+                            const float *lpq = m->params + m->off_layers + p * m->layer_stride;
+                            sn_q += wubu_spectral_norm_power_iter(lpq + m->lo_w_q, Dsn, Dsn,
+                                                                  (int)sn_it);
+                            sn_k += wubu_spectral_norm_power_iter(lpq + m->lo_w_k, Dsn, Dsn,
+                                                                  (int)sn_it);
+                            n_sn++;
+                        }
+                    }
+                    if (n_sn > 0u) {
+                        sn_q /= (double)n_sn;
+                        sn_k /= (double)n_sn;
+                    }
                     FILE *hfp = fopen(tcfg->eval_history_path, "a");
                     if (hfp) {
-                        fprintf(hfp, "{\"step\":%llu,\"tokens_seen\":%llu,\"train_loss\":%.6f,\"val_bpc\":%.6f,\"loop_k\":%u,\"max_bn2\":%.6f,\"curv_min\":%.6f,\"curv_max\":%.6f,\"elapsed_sec\":%.3f}\n",
+                        fprintf(hfp, "{\"step\":%llu,\"tokens_seen\":%llu,\"train_loss\":%.6f,\"val_bpc\":%.6f,\"loop_k\":%u,\"max_bn2\":%.6f,\"curv_min\":%.6f,\"curv_max\":%.6f,\"elapsed_sec\":%.3f,\"attn_entropy_mean\":%.6f,\"attn_entropy_min_head\":%.6f,\"attn_entropy_rows\":%zu,\"attn_collapse_rows\":%llu,\"attn_specnorm_cap\":%.6f,\"attn_specnorm_q\":%.6f,\"attn_specnorm_k\":%.6f,\"attn_entropy_per_head\":[",
                                 (unsigned long long)m->step, (unsigned long long)m->tokens_seen,
                                 last_train_loss, ev.bpc, active_loops, ev.max_ball_norm2,
-                                cmin, cmax, el);
+                                cmin, cmax, el,
+                                wubu_attn_entropy_telemetry_mean(),
+                                wubu_attn_entropy_telemetry_min_head(),
+                                wubu_attn_entropy_telemetry_rows(),
+                                (unsigned long long)wubu_model_attn_collapse_rows(),
+                                (double)m->cfg.attn_specnorm, sn_q, sn_k);
+                        for (uint32_t h = 0; h < m->cfg.n_heads; h++) {
+                            fprintf(hfp, "%s%.6f", h ? "," : "",
+                                    wubu_attn_entropy_telemetry_head_mean(h));
+                        }
+                        fprintf(hfp, "]}\n");
                         fclose(hfp);
                     }
+                    wubu_attn_entropy_telemetry_reset();
                 }
                 if (wubu_update_best_val(m, ev.bpc, m->step)) {
                     best_val_bpc  = m->best_val_bpc;
@@ -15831,8 +15902,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
             if (egm) eg = egm;
             (void)wubu_geo_logits_fwd_impl(xfb, eg, 1u, V, D, g_curv, g_tau,
-                                      wubu_geo_max_sqdist(&m->cfg),
-                                      m->cfg.ball_vae_weight > 0.0f, out_logits_256);
+                                           wubu_geo_max_sqdist(&m->cfg),
+                                           m->cfg.ball_vae_weight > 0.0f,
+                                           out_logits_256, m->cfg.fastpath);
             free(egm);
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -15970,8 +16042,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
           float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
           if (egm) eg = egm;
           (void)wubu_geo_logits_fwd_impl(xn, eg, 1u, V, D, g_curv, g_tau,
-                                    wubu_geo_max_sqdist(&m->cfg),
-                                    m->cfg.ball_vae_weight > 0.0f, out_logits_256);
+                                         wubu_geo_max_sqdist(&m->cfg),
+                                         m->cfg.ball_vae_weight > 0.0f,
+                                         out_logits_256, m->cfg.fastpath);
           free(egm); }
     } else if (lm_factor) {
         const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -16003,8 +16076,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
               float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
               if (egm) eg = egm;
               (void)wubu_geo_logits_fwd_impl(xn, eg, 1u, V, D, g_curv, g_tau,
-                                        wubu_geo_max_sqdist(&m->cfg),
-                                        m->cfg.ball_vae_weight > 0.0f, mid_logits);
+                                             wubu_geo_max_sqdist(&m->cfg),
+                                             m->cfg.ball_vae_weight > 0.0f,
+                                             mid_logits, m->cfg.fastpath);
               free(egm); }
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -18065,11 +18139,17 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "attn_temp",         WUBU_KV_F32, &m->cfg.attn_temp,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_tangent_beta", WUBU_KV_F32, &m->cfg.attn_tangent_beta, 4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_nest_decay",   WUBU_KV_F32, &m->cfg.attn_nest_decay, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_floor",  WUBU_KV_F32, &m->cfg.attn_entropy_floor, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_weight", WUBU_KV_F32, &m->cfg.attn_entropy_weight, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_specnorm",       WUBU_KV_F32, &m->cfg.attn_specnorm, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_specnorm_iters", WUBU_KV_U32, &m->cfg.attn_specnorm_iters, 4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hops",         WUBU_KV_U32, &m->cfg.ball_hops,       4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_window",   WUBU_KV_U32, &m->cfg.ball_hop_window, 4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_tau",      WUBU_KV_F32, &m->cfg.ball_hop_tau,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_geo",      WUBU_KV_F32, &m->cfg.ball_hop_geo,    4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_agg",          WUBU_KV_U32, &m->cfg.attn_agg,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_floor", WUBU_KV_F32, &m->cfg.attn_entropy_floor, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_weight", WUBU_KV_F32, &m->cfg.attn_entropy_weight, 4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ssm_mask",          WUBU_KV_U32, &m->cfg.ssm_mask,        4u, &n_kv);
@@ -18930,6 +19010,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 }
                 else if (!override_cfg && MATCH_KEY("ball_hop_window")) cfg.ball_hop_window = u;
                 else if (!override_cfg && MATCH_KEY("attn_agg"))       cfg.attn_agg       = u;
+                else if (!override_cfg && MATCH_KEY("attn_specnorm_iters")) cfg.attn_specnorm_iters = u;
                 else if (!override_cfg && MATCH_KEY("mla_rank"))       cfg.mla_rank       = u;
                 else if (!override_cfg && MATCH_KEY("mla_rope_dim"))   cfg.mla_rope_dim   = u;
                 else if (MATCH_KEY("ssm_mask")) {
@@ -18995,6 +19076,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("attn_temp"))         cfg.attn_temp         = f;
                 else if (MATCH_KEY("attn_tangent_beta")) cfg.attn_tangent_beta = f;
                 else if (MATCH_KEY("attn_nest_decay"))   cfg.attn_nest_decay   = f;
+                else if (MATCH_KEY("attn_entropy_floor"))  cfg.attn_entropy_floor  = f;
+                else if (MATCH_KEY("attn_entropy_weight")) cfg.attn_entropy_weight = f;
+                else if (MATCH_KEY("attn_specnorm"))       cfg.attn_specnorm       = f;
                 else if (MATCH_KEY("ball_hop_tau"))       cfg.ball_hop_tau      = f;
                 else if (MATCH_KEY("ball_hop_geo"))       cfg.ball_hop_geo      = f;
                 else if (MATCH_KEY("z_loss"))            cfg.z_loss            = f;
@@ -19168,6 +19252,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             uint64_t pre_ssm_hash = wubu_config_fingerprint_pre_ssm(&cfg);
             uint64_t pre_ball_hash = wubu_config_fingerprint_pre_ball_hops(&cfg);
             uint64_t pre_aux_hash = wubu_config_fingerprint_pre_aux(&cfg);
+            uint64_t pre_entail_hash = wubu_config_fingerprint_pre_entail_cap(&cfg);
             if (legacy_hash == stored_cfg_hash) {
                 /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
                  * joining the fingerprint. Accept it and keep the old tensor layout. */
@@ -19176,6 +19261,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 /* Checkpoint predates the ball-hop fields joining the fingerprint. */
             } else if (pre_aux_hash == stored_cfg_hash) {
                 /* Checkpoint predates the auxiliary-loss blocks joining the fingerprint. */
+            } else if (pre_entail_hash == stored_cfg_hash) {
+                /* Checkpoint predates entail_cone_grad_cap joining the fingerprint. */
             } else if (pre_ssm_hash == stored_cfg_hash && cfg.ssm_mask == 0u) {
                 /* Checkpoint predates the hybrid Ball-SSM mask joining the fingerprint. */
             } else if (pre_mla_hash == stored_cfg_hash &&
@@ -19390,6 +19477,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
      * checkpoint gate and leave old checkpoints unloadable. */
     bool legacy_flow_defaulted = false;
     bool legacy_tf_defaulted = false;
+    bool legacy_mobius_defaulted = false;
     for (size_t r = 0; r < n_model_refs; r++) {
         if (refs[r].is_opt || refs[r].loaded) continue;
         bool is_flow = strcmp(refs[r].name, "flow_w") == 0 ||
@@ -19398,12 +19486,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         const char *dot = strchr(refs[r].name, '.');
         bool is_tf = (refs[r].name[0] == 'L' && dot != NULL &&
                       strcmp(dot, ".tangent_flow") == 0);
-        if (is_flow || is_tf) {
+        bool is_mobius = strcmp(refs[r].name, "mobius_proj") == 0;
+        if (is_flow || is_tf || is_mobius) {
             memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
             refs[r].loaded = true;
             loaded_weights++;
             if (is_flow) legacy_flow_defaulted = true;
-            else legacy_tf_defaulted = true;
+            else if (is_tf) legacy_tf_defaulted = true;
+            else legacy_mobius_defaulted = true;
         }
     }
     if (legacy_flow_defaulted) {
@@ -19412,6 +19502,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     }
     if (legacy_tf_defaulted) {
         fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; zero-initialized them\n",
+                path_label);
+    }
+    if (legacy_mobius_defaulted) {
+        fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks mobius-proj tensor; zero-initialized it (identity translation)\n",
                 path_label);
     }
 
@@ -19763,6 +19857,12 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
             ENABLE_FIELD(ball_flow_steps, def.ball_flow_steps ? def.ball_flow_steps : 4u);
         if (!(cfg->ball_flow_noise > 0.0f))
             ENABLE_FIELD(ball_flow_noise, def.ball_flow_noise);
+    }
+    if (!(cfg->attn_entropy_weight > 0.0f) || cfg->attn_entropy_floor == 0.0f) {
+        ENABLE_FIELD(attn_entropy_weight, def.attn_entropy_weight > 0.0f
+                                          ? def.attn_entropy_weight : 0.01f);
+        ENABLE_FIELD(attn_entropy_floor, def.attn_entropy_floor != 0.0f
+                                         ? def.attn_entropy_floor : -1.0f);
     }
     ENABLE_FIELD(euclidparam_embed,   def.euclidparam_embed   ? def.euclidparam_embed   : 1u);
     ENABLE_FIELD(euclidparam_readout, def.euclidparam_readout ? def.euclidparam_readout : 1u);
