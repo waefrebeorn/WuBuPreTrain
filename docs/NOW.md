@@ -170,3 +170,62 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l423_math_nest_phi_logcurv_schedule_fix: GOAL G1 | OUTCOME win | METRIC curv_sched_review_defects 5 -> 0 (worker-reported)
 - swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_agg_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l413_math_nest_spatiotemporal_dual_fix: GOAL G6 | OUTCOME win | METRIC g6_heldout_rel_mse_improvement invalid(train=eval) -> +0.0490 (CI [0.0214,0.0651]) (worker-reported)
+- Fix failing gate AJ (editing README.md, docs/PRODUCT_HEAD_SPLIT_AB.md, docs/WIZARD_DISTILL.md)
+- Follow up Hermes: laptop-train (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c, tests/test_entail_cone.c)
+- Fix failing gate P (editing include/wubu_ball_ssm.h, include/wubu_model.h, src/wubu_ball_ssm.c, src/wubu_model.c)
+- Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging
+- Fix failing gate G (editing scripts/wubu_regression_eval.sh, src/wubu_physics_scale_layout.c)
+- Fix review findings: On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing README.md, docs/CONTINUAL_LEARNING.md, include/wubu_model.h, src/wubu_model.c, tests/test_sdft.c)
+- Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection (editing tests/test_wubu_shell_merge.c)
+- Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation (editing Makefile, include/wubu_nest_merge.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_nest_merge.c)
+- Fix byte-patch raw baseline diverging under all-on defaults
+- Fix failing gate AH
+- Fix failing gate X (editing src/wubu_wizard_train.c)
+- Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/math/TESTS_INVENTORY.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck (editing include/wubu_model.h, include/wubu_space.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Golden-ratio nested ball curvature ladder with learned spread (editing README.md, docs/ALL_DESIGNS_ON.md, docs/SHELL_CURVATURE_LADDER.md, scripts/wubu_shell_curvature_ab.py, src/wubu_model.c)
+- Fold swarm-l281-audit-AH-1798743381 into main (editing src/wubu_model.c)
+- Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k} (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_model.c)
+- Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
+- Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level
+
+## Recent results
+- swarm_l355_audit_FB_1798685218: GOAL G5 | OUTCOME win | METRIC gate_FB passed false -> true (universal_merge 0 -> 99 passed, peer_sync 41/0, failed 0) (worker-reported)
+- swarm_l356_audit_AS_1798678141: GOAL G5 | OUTCOME win | METRIC gate_as_unwired_modules 1 -> 0 (worker-reported)
+- swarm_l360_pareto_harden_fix: GOAL G3 | OUTCOME win | METRIC verified_harness_defects 5 -> 0 (worker-reported)
+- swarm_l359_niah_fix: GOAL G1 | OUTCOME win | METRIC niah_reviewer_defects 6 -> 0 (niah_accuracy 2/4 p=0.2617 unchanged) (worker-reported)
+- swarm_l361_arm4_matched_fix: GOAL G4 | OUTCOME win | METRIC arm4_matched_budget_defects_open 5 -> 0 (worker-reported)
+- swarm_l351_math_riemannian_readout_adam_fix: GOAL G1 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
+- swarm_l291_audit_X_1798738592: GOAL G5 | OUTCOME negative | METRIC gate_x_byte_exact_reload false -> true (worker-reported)
+- swarm_l353_audit_V_1798799901: GOAL G5 | OUTCOME win | METRIC Gate V D10 probe granularity 16.67pp/item -> 2.5pp/item (gate violations 1 -> 0) (worker-reported)
+- swarm_l357_nest_bench_stage4_fix: GOAL G2 | OUTCOME win | METRIC nest_gate_false_accept_paths 2 -> 0 (worker-reported)
+- swarm_l358_audit_AI_budget: GOAL G5 | OUTCOME win | METRIC gate_AI_elapsed_s 2831.267 -> 128.794 (worker-reported)
+- 2027-01-01: carried b78b7ab1ca into main (merge d135fe6): kept all-on SSM/MoE grow + stream multihop hop_cap refactor, dropped dead wubu_ssm_layer_step, registered gate FM in manifest/order; make -j2 wubu-fast green, check_all_headers 130 headers/135 gates/8 safety, test_all_designs_on 30/0, test_ball_infonce 12/0.
+- Follow up Hermes: laptop-train (editing README.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- Fix failing gate G
+- Fix byte-patch raw baseline diverging under all-on defaults
+- Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
+- Learnable per-level scale s_i in the scale-aware exp/log maps (editing include/wubu_model.h, include/wubu_space.h, src/wubu_main.c, src/wubu_model.c, src/wubu_space.c)
+- Discrete connection and parallel-transport consistency across nested shells (editing Makefile, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Projective dimensionality cascade for a nested spatial stack
+- Fix failing gate AJ (editing src/wubu_wizard_distill.c)
+- Fold carry/b78b7ab1ca into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md)
+- Fix review findings: Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k}
+- Golden-ratio / log-complexity curvature and scale scheduling (editing Makefile, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Fix review findings: Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation
+- Fix review findings: Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection (editing include/wubu_nest_merge.h, include/wubu_shell_merge.h, scripts/wubu_regression_eval.sh, src/wubu_nest_merge.c, src/wubu_shell_merge.c)
+- Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging (editing tests/test_geodesic_path.c)
+- Fix review findings: Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_MEMORY_INDEX.md, docs/NOW.md)
+- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
+
+## Recent results
+- swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
+- swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)
+- swarm_l371_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC shell_spread_lambda_default 0.0 -> 1.0 (GPU A/B queued in docs/NOW.md) (worker-reported)
+- swarm_l364_math_dasgupta_shell_merge: GOAL G2 | OUTCOME infra | METRIC shell-merge-order-ab not_run -> queued_needs_gpu (Gate FM pass: n_internal=3, cost 4.60<8.20, root_bn2=0.0014) (worker-reported)
+- swarm_l365_math_slerp_checkpoint_interp: GOAL G2 | OUTCOME neutral | METRIC quat_shell_interp_invariants 0 -> 1 (deterministic d==4 merge routed SLERP; trained d>=64 A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l368_audit_X_1798800280: GOAL G5 | OUTCOME win | METRIC gate_x_absorb_bpc_gain -0.094635 -> 0.000000 (worker-reported)
+- swarm_l374_math_nest_descriptor_spread: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_desc_bpc unmeasured -> queued_needs-gpu (worker-reported)
+- swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
+- swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
+- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
