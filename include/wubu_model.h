@@ -79,6 +79,7 @@ typedef struct WuBuConfig {
     uint32_t ball_hop_window;   /* positions spanned by one graph edge */
     float    ball_hop_tau;      /* hop softmax temperature (>0) */
     float    ball_hop_geo;      /* squared-distance weight in hop logits (>=0) */
+    uint32_t attn_agg;          /* ball attention value aggregation: 0=tangent, 1=gyromidpoint (default) */
     /* Pretraining core upgrades */
     float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
     uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */
@@ -318,6 +319,11 @@ typedef struct WuBuConfig {
     float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
     uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */
     float    ball_flow_noise;          /* tangent-noise sigma on the ball (CLI --ball-flow-noise) */
+    /* Hyperbolic variational bottleneck on the final hidden state
+     * (all-designs default ON): reparameterize h -> exp_mu(sigma*eps) on the
+     * ball and add the closed-form Poincare KL to the loss. */
+    float    ball_vae_weight;          /* KL loss weight (0 disables, CLI --ball-vae-weight) */
+    float    ball_vae_sigma;           /* tangent-noise sigma on the ball (CLI --ball-vae-sigma) */
 } WuBuConfig;
 
 /* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
@@ -725,6 +731,12 @@ typedef struct {
     uint8_t        prev_tok;         /* previous token byte for bigram embedding / patch */
     uint8_t        ngram_hist[4];    /* last <=3 bytes for hashed 2/3/4-gram embeddings */
     uint32_t       ngram_hist_len;   /* number of valid bytes in ngram_hist (0..3) */
+    float         *hop_ring;         /* [hop_cap * D] causal embedding window for step multihop */
+    float         *hop_out;          /* [hop_cap * D] multihop output scratch (last row read) */
+    size_t         hop_cap;          /* ring capacity = ball_hops * ball_hop_window + 1 */
+    size_t         hop_len;          /* rows currently buffered (<= hop_cap) */
+    void          *ssm_states;       /* [n_state_slots] WuBuBallSsmState (ssm_mask != 0) */
+    uint32_t       ssm_dim;          /* d_model used to size the ssm state slab */
     float         *loop_out;         /* n_loops * D scratch for loop attention residual */
     float         *loop_prev;        /* D snapshot for loop early-exit check */
     float         *last_hidden;      /* D ln_f-normalized trunk output (speculative drafting) */
@@ -732,9 +744,6 @@ typedef struct {
     uint32_t      *loxo_count;       /* [n_state_slots] filled slots (loxorel only) */
     uint32_t       loxo_cap;         /* ring capacity per slot (ctx_len) */
     double        *ssm_tangent;      /* [n_state_slots * D] Ball-SSM recurrent tangent state */
-    float         *hop_ring;         /* [hop_cap * D] recent embeddings for causal multihop */
-    uint32_t       hop_cap;          /* ring capacity: ball_hops * edge_window + 1 */
-    uint32_t       hop_len;          /* rows currently stored in the ring */
     WuBuBallLinsep *shell_router;    /* optional fitted shell scorer (NULL when off) */
 } WuBuState;
 
@@ -777,6 +786,21 @@ double wubu_seq_forward_backward(const WuBuModel *m,
                                       size_t seq_len,
                                       double *grad_accum,
                                       double *out_max_ball_norm2);
+
+/* Eval hidden state of the final ln_f-normalized layer for a sequence.  When
+ * the Ball-VAE bottleneck is on this is the deterministic bottleneck mean
+ * mu = proj_ball(h/sqrt(D)) used by eval/decode (grad_accum == NULL branch).
+ * Returns 0 on success, -1 on invalid input. */
+int wubu_seq_eval_hidden(const WuBuModel *m,
+                         const uint8_t *tokens,
+                         size_t seq_len,
+                         float *out_hidden,
+                         size_t hidden_cap,
+                         double *out_max_ball_norm2);
+
+/* Mean wrapped-normal log density of the last live Ball-VAE bottleneck forward
+ * (NaN when the bottleneck did not run). */
+double wubu_model_last_vae_log_density(void);
 
 double wubu_seq_forward_backward_loops(const WuBuModel *m,
                                             const uint8_t *tokens,
@@ -1136,6 +1160,17 @@ double wubu_shell_curvature_objective(const WuBuConfig *cfg, const double *curv,
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);
 int wubu_load(WuBuModel *m, const char *path);
 int wubu_load_mmap(WuBuModel *m, const char *path);
+
+/* EuclidParam checkpoint reparameterisation of tok_emb / lm_w rows.
+ * dir = +1 materialises the read-time map: p = phi(z) (raw z -> ball rows),
+ *          clearing the matching euclidparam_* map flags;
+ * dir = -1 recovers the unconstrained parameters z = phi^{-1}(p) from ball
+ *          rows, enabling the matching euclidparam_* map flags.
+ * The decoded ball rows are preserved in both directions (rows beyond the
+ * tanh saturation edge clip to the boundary margin).  Returns the number of
+ * converted rows, or -1 when the checkpoint's flag state does not match the
+ * requested direction. */
+int wubu_model_euclidparam_reparam(WuBuModel *m, int dir);
 
 /* W2500-1752: Dual-generation checkpoint slot rotation (<base>.a.wubu / <base>.b.wubu) */
 int wubu_save_dual_slot(const WuBuModel *m, const char *base_path, bool include_opt_state);
@@ -1520,8 +1555,19 @@ int    wubu_geo_logits_bwd(const float *xf, const float *emb,
                            const float *dlogits, float *dxf_out,
                            double *grad_emb, double *d_logtau);
 
+void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T,
+                           float *logits, float *base_out, float *lor_out,
+                           double *g_out, double *scale_out);
+void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
+                           const float *dlor, float *dxf_acc, double *grad_accum);
+void wubu_lorentz_mix_host(WuBuModel *m, const float *hid, size_t T,
+                           float *logits, float *base_out, float *lor_out);
+void wubu_lorentz_backward_host(WuBuModel *m, const float *xf, size_t T,
+                                const float *dlor, float *dxf_acc, float *grad_f32);
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* WUBU_MODEL_H */
+

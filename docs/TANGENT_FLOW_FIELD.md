@@ -55,15 +55,30 @@ in the forward and backward pass, exactly like `--nest-transition-identity`.
 
 ## Own tests
 
-`make test_tangent_flow` (gate EH):
+`make test_tangent_flow` (gate EM):
 
 - param count formula and rank clamp;
 - init identity exact (`|y - v| < 1e-7`), `gain == 0` identity, in-place
   forward matches out-of-place;
-- adjoint identity `<F(x), dy> == <x, J^T dy>`;
+- in-place backward aliasing: `dv` may alias `dy` (exercised at both live call
+  sites) and must reproduce the out-of-place `dv`;
+- adjoint identity `<J(x) a, dy> == <a, J(x)^T dy>` for a random direction `a`
+  (`J(x)^T dy` is the backward `dv` output);
 - central finite differences on every parameter (d=6 r=3, d=8 r=1, d=16 r=4);
 - identity-flow matched control: same params, exact identity map, `dv == dy`,
-  zero parameter gradient.
+  zero parameter gradient;
+- model-level wiring: central finite differences of the live loss against the
+  analytic gradient in each layer's `lo_tangent_flow` block (3-layer tiny
+  model, transport + nest rotation on), covering the slot boundary, the
+  pre-transport application order, the `p_prev` layer mapping and the `tf_pre`
+  index; the final slot's flow block must receive exactly zero gradient;
+- model-level identity control: `tangent_flow = 2` leaves the loss unchanged
+  when the flow weights are perturbed and produces zero tangent flow gradients;
+- CPU/CUDA kernel-math parity: the CUDA kernels and the host parity gate share
+  the `wubu_kmath_tf_*` helpers in `src/wubu_gpu_kernel_math.h`; the test
+  replays the kernel loop over those exact helpers and compares the pre-flow
+  buffers (`dy` / `dv`) and parameter gradients against the C11 reference.
+  The device launch itself is not executed on a CPU-only machine.
 
 ## Matched-token GPU A/B (needs-gpu)
 

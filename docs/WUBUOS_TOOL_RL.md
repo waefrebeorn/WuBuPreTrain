@@ -140,6 +140,12 @@ from `test_wubu_os_tool_rl --gate` and fails loudly on any violation:
 * determinism `0` diffs, `max_bn2 <= gate_ai_bn2_max` (0.80);
 * every metric present and finite; every planted fixture true.
 
+The primary and determinism replays execute the same full training and
+evaluation work concurrently in independent workspaces and processes, and the
+suite scheduler gives CPU-heavy Gates `S`, `AF`, and `AI` an exclusive slot.
+Thresholds, step/task/episode counts, and the determinism comparison are
+unchanged.
+
 Run standalone with `make eval-wubuos-tool-rl`, or as Gate `AI` inside
 `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.  All thresholds live in
 the regression runner's `gate_ai_*` config keys and in CLI flags.

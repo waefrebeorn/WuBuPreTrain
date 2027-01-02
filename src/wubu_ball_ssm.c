@@ -1912,27 +1912,23 @@ int wubu_ball_ssm_nested_forward(const WuBuBallSsmCfg *cfg,
 int wubu_ball_ssm_nested_step(const WuBuBallSsmCfg *cfg,
                               const WuBuBallSsmParams *params,
                               const WuBuBallSsmNested *nested,
-                              double *tangent,
-                              const double *x, double *out_ball)
+                              WuBuBallSsmState *state,
+                              const double *x, double *out)
 {
-    if (!cfg || !params || !nested || !tangent || !x || !out_ball ||
+    if (!cfg || !params || !nested || !state || !state->tangent ||
+        !x || !out || state->dim != cfg->dim ||
         wubu_ball_ssm_cfg_validate(cfg) != 0 ||
-        !ssm_nested_valid(cfg, nested)) return SSM_ERR_INVALID;
-    if (!ssm_params_finite(params, cfg->dim) ||
+        !ssm_nested_valid(cfg, nested) ||
+        !ssm_params_finite(params, cfg->dim) ||
         !ssm_finite_array(x, cfg->dim)) return SSM_ERR_INVALID;
-    uint32_t balls = nested->balls;
-    if (balls == 1u) {
+    if (nested->balls == 1u) {
         WuBuBallSsmCfg single = *cfg;
         single.curvature = nested->curvature[0];
-        WuBuBallSsmState state;
-        memset(&state, 0, sizeof(state));
-        state.dim = cfg->dim;
-        state.tangent = tangent;
-        return wubu_ball_ssm_step(&single, params, &state, x, out_ball);
+        return wubu_ball_ssm_step(&single, params, state, x, out);
     }
     size_t dim = (size_t)cfg->dim;
     double weights[WUBU_BALL_SSM_MAX_NESTED];
-    ssm_softmax_weights(nested->gate_logits, balls, weights);
+    ssm_softmax_weights(nested->gate_logits, nested->balls, weights);
     double *a = (double *)calloc(dim, sizeof(double));
     double *u = (double *)calloc(dim, sizeof(double));
     double *contraction = (double *)calloc(dim, sizeof(double));
@@ -1946,32 +1942,38 @@ int wubu_ball_ssm_nested_step(const WuBuBallSsmCfg *cfg,
     }
     int status = wubu_ball_ssm_affine_coefficients(cfg, params, x,
                                                    a, u, contraction, decay, gate);
+    double norm = 0.0;
     if (status == 0) {
         double norm2 = 0.0;
         for (size_t index = 0; index < dim; index++) {
-            double next = a[index] * tangent[index] + u[index];
+            double next = a[index] * state->tangent[index] + u[index];
             if (!isfinite(next)) { status = SSM_ERR_NONFINITE; break; }
-            tangent[index] = next;
+            state->tangent[index] = next;
             norm2 += next * next;
         }
-        if (status == 0) {
-            double norm = sqrt(norm2);
-            if (norm > cfg->state_clip && norm > cfg->eps) {
-                double alpha = cfg->state_clip / norm;
-                for (size_t index = 0; index < dim; index++) tangent[index] *= alpha;
-                norm = cfg->state_clip;
-            }
-            for (size_t index = 0; index < dim; index++) out_ball[index] = 0.0;
-            for (uint32_t k = 0; k < balls && status == 0; k++) {
-                status = ssm_exp0_scaled_at_curv(cfg, tangent, norm,
-                                                 cfg->tangent_scale,
-                                                 nested->curvature[k], ball);
-                if (status != 0) break;
-                for (size_t index = 0; index < dim; index++)
-                    out_ball[index] += weights[k] * cfg->output_gain * ball[index];
-            }
-            if (status == 0 && !ssm_finite_array(out_ball, dim)) status = SSM_ERR_NONFINITE;
+        norm = sqrt(norm2);
+        if (status == 0 && norm > cfg->state_clip && norm > cfg->eps) {
+            double alpha = cfg->state_clip / norm;
+            for (size_t index = 0; index < dim; index++) state->tangent[index] *= alpha;
+            norm = cfg->state_clip;
         }
+    }
+    if (status == 0) {
+        for (size_t index = 0; index < dim; index++) out[index] = 0.0;
+        for (uint32_t k = 0; k < nested->balls && status == 0; k++) {
+            status = ssm_exp0_scaled_at_curv(cfg, state->tangent, norm,
+                                             cfg->tangent_scale,
+                                             nested->curvature[k], ball);
+            if (status != 0) break;
+            for (size_t index = 0; index < dim; index++)
+                out[index] += weights[k] * cfg->output_gain * ball[index];
+        }
+        if (status == 0 && !ssm_finite_array(out, dim)) status = SSM_ERR_NONFINITE;
+    }
+    if (status == 0) {
+        state->norm = norm;
+        state->steps++;
+        state->position++;
     }
     free(a); free(u); free(contraction);
     free(decay); free(gate); free(ball);

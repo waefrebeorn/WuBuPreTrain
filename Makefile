@@ -149,7 +149,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_hyper_rl.c \
         src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \
-        src/wubu_kernels.c src/wubu_model.c \
+        src/wubu_kernels.c src/wubu_model.c src/wubu_mp2s_host.c src/wubu_lorentz_host.c \
         src/wubu_ball_ssm.c \
         src/wubu_riemann_opt.c \
         src/wubu_geo_audit.c \
@@ -282,7 +282,7 @@ TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c \
                    src/wubu_nemo_guard_eval.c \
                    src/wubu_curv_router.c
 
-TEST_SUITES := all_designs_on aether_sync curv_moe anti_larp arm3_self_teacher arm4_distill_first arm7_codec_canvas_gate ball_linsep ball_moe ball_ssm ball_ttc nest_rot bitball byte_patch curriculum dory_mother_seed \
+TEST_SUITES := all_designs_on aether_sync geodesic_path curv_moe anti_larp arm3_self_teacher arm4_distill_first arm7_codec_canvas_gate ball_linsep ball_moe ball_ssm ball_ttc nest_rot bitball byte_patch curriculum dory_mother_seed \
               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train math_plato_distill \
               mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb \
               omni_unify omni_world physics_scale physics_bidir_live plato_absorb riemann_opt mp2s loxorel huginn all_designs_compose llb geodesic_decode rlvr_kvfs_tool standards_gate wizard_distill \
@@ -2296,3 +2296,14 @@ eval-frontier-gauntlet:
 	else \
 	  echo "eval-frontier-gauntlet: no checkpoint at $(WUBU_FRONTIER_CKPT); self-test passed"; \
 	fi
+
+.PHONY: mp2s_resume_gate
+mp2s_resume_gate: test_mp2s_resume_gate
+	./test_mp2s_resume_gate
+
+.PHONY: cuda_all_on_support
+cuda_all_on_support: wubu-fast
+	@test -n "$(WUBU_NVCC)" || { echo "nvcc required for cuda_all_on_support"; exit 1; }
+	$(CC) -std=c11 -O2 -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -c tests/test_cuda_all_on_support.c -o /tmp/test_cuda_all_on_support.o
+	$(WUBU_NVCC) -std=c++17 /tmp/test_cuda_all_on_support.o $$(find obj/fast -name '*.o' ! -name '*backend_cuda*' ! -name '*main*') -lm -lpthread -o test_cuda_all_on_support
+	./test_cuda_all_on_support

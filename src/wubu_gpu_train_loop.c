@@ -121,7 +121,8 @@ static void gpu_train_handoff_optimizer(WuBuModel *m, WuBuTrainConfig *tcfg)
 {
     if (!m) return;
     const uint32_t opt = m->cfg.opt_type;
-    if (opt == (uint32_t)WUBU_OPT_ADAMW || opt == (uint32_t)WUBU_OPT_MUON) return;
+    if (opt == (uint32_t)WUBU_OPT_ADAMW || opt == (uint32_t)WUBU_OPT_MUON ||
+        opt == (uint32_t)WUBU_OPT_MP2S) return;
     if (wubu_model_convert_optimizer(m, WUBU_OPT_ADAMW) == 0) {
         fprintf(stderr,
                 "[WuBu GPU TRAIN] optimizer handoff: opt_type=%u -> AdamW "
@@ -141,7 +142,8 @@ static int gpu_train_validate_config(WuBuModel *m, const WuBuTrainConfig *tcfg,
      * check (gpu_train_handoff_optimizer). */
     const uint32_t model_opt = m->cfg.opt_type;
     if (model_opt != (uint32_t)WUBU_OPT_ADAMW &&
-        model_opt != (uint32_t)WUBU_OPT_MUON) {
+        model_opt != (uint32_t)WUBU_OPT_MUON &&
+        model_opt != (uint32_t)WUBU_OPT_MP2S) {
         fprintf(stderr, "[WuBu GPU TRAIN] ERROR: device trainer supports AdamW/Muon only\n");
         return -3;
     }
@@ -161,7 +163,7 @@ static int gpu_train_validate_config(WuBuModel *m, const WuBuTrainConfig *tcfg,
         return -3;
     }
     if (tcfg->stoch_loops || tcfg->ema_decay > 0.0 || tcfg->async_step ||
-        tcfg->sphere_layers || tcfg->mp2s || tcfg->hive_world > 1) {
+        tcfg->sphere_layers || tcfg->hive_world > 1) {
         fprintf(stderr,
                 "[WuBu GPU TRAIN] ERROR: requested training feature is not wired to the CUDA trainer\n");
         return -3;

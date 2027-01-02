@@ -142,6 +142,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5467 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3855 commit5d4a8e7 live step61590 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.9343 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2089 commit976a54d4 live step61590 continuing
 - Hermes status (issue #2, informational): [blocked] laptop-train-live-resume: your d8fbc5d9 all-on resume migration turned tiny continual red77/17 grow shrink canary nan params same stale pins; owner align tests/fix nan; gate manifest registered 3f469573; training continues
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.8527 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2344 commit3f46957 live step56256 continuing
+- 2027-01-02: ckpt-load fix (G5). Archived checkpoints failed the strict `wubu_ckpt_load_check.sh` gate because (a) `collect_model_tensors` registered the ball-flow block twice (`flow_w/b/wt` and `ball_flow.w/b/wt`), (b) the all-on `L<n>.tangent_flow` blocks have no legacy default in `wubu_load`, and (c) resuming a pre-shell checkpoint inherited the all-on `shell_spread_lambda=1.0`, changing the legacy config fingerprint. Fixed by exporting the block once, zero-defaulting missing tangent-flow blocks (identity map, same as `wubu_init`), and resetting shell KVs to their pre-shell defaults when absent; Gate FK gained a pre-shell fingerprint test.
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -153,22 +155,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix wizard_distill planted-rollback gate under all-on (editing include/wubu_model.h, src/wubu_model.c, src/wubu_wizard_distill.c)
-- Fix review findings: Anisotropic resonant gating of nested levels (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/FASTPATH.md, docs/MERGE_LOG.md)
-- Fix failing gate AU
-- Fix live resume divergence and hang from reverted double-precision change
-- Fold swarm-l358-audit-AI-budget into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, src/wubu_model.c, tests/test_ckpt_grow_migrate.py)
-- Fold swarm-l357-nest-bench-stage4-fix into main (editing README.md, docs/NOW.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh)
-- Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Re-land the double-precision/probe heal without divergence (editing include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, src/wubu_ball_attn.c, src/wubu_curv_router.c)
-- Fix failing gate CN (editing src/wubu_model.c, tests/test_wubu_pretrain.c)
-- Fold swarm-l363-sdft-continual-fix into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/WIZARD_TRAIN.md, src/wubu_model.c, tests/test_ckpt_grow_migrate.py)
-- Wire the complete owner hyperbolic transformer block (editing include/wubu_model.h, src/wubu_hyper_block.c, src/wubu_main.c, src/wubu_model.c, tests/test_hyper_block.c)
-- Fold swarm-l379-math-nest-fiber-connection into main (editing Makefile, README.md, docs/LEVEL_CONNECTION.md, docs/NOW.md, docs/math/THEORY_INVENTORY.md)
-- Fix failing gate Z
-- Fix failing gate X
+- Fix wizard_distill planted-rollback gate under all-on (editing README.md, docs/NOW.md, docs/WIZARD_DISTILL.md, src/wubu_wizard_distill.c)
+- Fix review findings: Anisotropic resonant gating of nested levels (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Fix live resume divergence and hang from reverted double-precision change (editing Makefile, include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, scripts/check_all_headers.sh)
+- Fold swarm-l358-audit-AI-budget into main (editing src/wubu_model.c)
+- Fold swarm-l357-nest-bench-stage4-fix into main (editing src/wubu_model.c)
+- Wire the complete owner hyperbolic transformer block (editing README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Fix failing gate Z (editing src/wubu_main.c, src/wubu_model.c)
 - Fold swarm-l400-math-nest-projective-cascade-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/PROJECTIVE_CASCADE.md)
-- Fold swarm-l376-math-nest-scale-aware-maps into main (editing .gitignore, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
+- Fold swarm-l376-math-nest-scale-aware-maps into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_ATTN_AGG.md)
+- Fold swarm-l203-port-72a5557f into main
+- Fold swarm-l244-math-attn-entropy-collapse-guard into main
+- Fold swarm-l422-math-nest-scale-aware-maps-fix into main
+- Fix review findings: Lorentz hidden-state linear layer with Poincare bridge (editing README.md, docs/LORENTZ_BRANCH.md, include/wubu_mp2s.h, src/wubu_gpu_kernels.cu, src/wubu_model.c)
+- Fold swarm-l399-hermes-8273324566-fix into main
+- Fold swarm-l393-math-nest-resonant-anisotropy-gate into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NEST_ANISO_GATE.md)
+- Fix failing gate AJ (editing src/wubu_wizard_distill.c)
+- Fold swarm-l423-math-nest-phi-logcurv-schedule-fix into main (editing Makefile, README.md, docs/CURV_SCHEDULE_LADDER.md, docs/MATH_GAP_MAP.md, include/wubu_model.h)
 
 ## Recent results
 - swarm_l455_port_f04bb42b: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0; ball_attn_tests 101/2 -> 103/0 (merge f04bb42b; fastpath AVX softmax underflow fix; gate manifest/orders aligned; CUDA build + link-check green)
@@ -182,6 +185,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
 - swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
+- swarm_l450_audit_X_1798869773: GOAL G5 | OUTCOME infra | METRIC gate_X_rc 1 -> 0 (worker-reported)
+- swarm_l435_heal_port_redo: GOAL G5 | OUTCOME win | METRIC all_on_train_eval_gate_checks 0 -> 52 (worker-reported)
+- swarm_l439_audit_AU_1798865790: GOAL G5 | OUTCOME win | METRIC gate_AU_checks_passed 69 -> 70 (worker-reported)
+- swarm_l442_port_ceac527a: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l447_math_lorentz_hidden_layer: GOAL G1 | OUTCOME neutral | METRIC lorentz_branch_regression_checks 0 -> 28 (GPU A/B queued: docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l448_port_99f3f074: GOAL G5 | OUTCOME win | METRIC merge_build_errors 12 -> 0 (worker-reported)
+- swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
+- swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
 
 ## needs-gpu
 
@@ -190,12 +202,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   positional-embedding control, `--radial-tower 0` = off). Matched-token GPU
   A/B, seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on
   `data/wubu_val.txt` + fixed FineWeb slice (`data/val_fineweb_edu.txt`) +
-  `scripts/wubu_efficiency_pareto.py` metrics. Win threshold: mean paired BPC
-  delta <= -0.004, 95% CI upper < 0, no domain worse than +0.008, no Pareto
-  loss. Doc: `docs/RADIAL_TOWER.md`.
+  `scripts/wubu_efficiency_pareto.py` metrics. Arms 1 and 2 share the same
+  `K->D` projection but are NOT parameter-matched (arm 2 adds `ctx_len*K`
+  table weights); arm 0 is the parameter baseline for the Pareto check. Win
+  threshold: mean paired BPC (arm 1 minus arm 2) <= -0.004, 95% CI upper < 0,
+  no domain worse than +0.008, and no Pareto loss vs the arm-0 baseline
+  (params, resident bytes, disk, energy/token, latency/token). Doc:
+  `docs/RADIAL_TOWER.md`.
   ```bash
   for seed in 42 43 44; do
-    for arm in 1 2; do
+    for arm in 0 1 2; do
       ./wubu_fast --train data/wubu_train.txt --steps 500 --batch 32 --workers 4 \
         --ctx-len 128 --scale base --radial-tower $arm --radial-tower-levels 4 \
         --seed $seed --lr 0.0008 --gpu-backend cuda --gpu-device 0 \
@@ -205,7 +221,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
     done
   done
   ```
-  Parity sanity: `./test_radial_tower` (pass=2357 fail=0 CPU; CUDA path is
+  Parity sanity: `./test_radial_tower` (pass=2380 fail=0 CPU; CUDA path is
   wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
   worktree — no nvcc).
 

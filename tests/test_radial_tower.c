@@ -2,14 +2,15 @@
  * test_radial_tower.c -- Power-tower nested radial positional encoding gate.
  *
  * 1. rho_k(pos) = log1p^k(pos / ctx) is bounded in [0, log 2], monotone and
- *    smooth for every configured level k.
+ *    smooth for every configured level k, and positions beyond ctx clamp.
  * 2. finite-difference gradient matches the analytic backward for both the
  *    iterated-log feature arm (mode 1) and the learned positional control
  *    (mode 2).
- * 3. the feature is wired into the live sequence forward/backward path and its
- *    projection receives a gradient there; zeroing the projection reproduces
- *    the feature-off loss exactly.
- * 4. checkpoint save/load round-trips the config flag and the radial params.
+ * 3. both arms are wired into the live sequence forward/backward path and
+ *    their parameters receive gradients there; zeroing the projection
+ *    reproduces the feature-off loss exactly.
+ * 4. checkpoint save/load round-trips the config flag and the radial params,
+ *    and a legacy checkpoint without the radial KV loads with the feature off.
  */
 #include "wubu_model.h"
 #include "wubu_radial_tower.h"
@@ -60,6 +61,37 @@ static void test_features_bounds_monotone(void)
           "level-1 feature available");
     CHECK(fabsf(one[0] - log1pf(3.0f / 12.0f)) < 1e-6f,
           "rho_1 equals log(1 + pos/context)");
+
+    /* Streaming positions past ctx_len clamp to ctx_len - 1 in both arms. */
+    float past[WUBU_RADIAL_TOWER_MAX_LEVELS];
+    float last[WUBU_RADIAL_TOWER_MAX_LEVELS];
+    CHECK(wubu_radial_tower_features(4u, ctx + 37u, ctx, past) == 0,
+          "out-of-range feature computes");
+    CHECK(wubu_radial_tower_features(4u, ctx - 1u, ctx, last) == 0,
+          "last in-range feature computes");
+    for (uint32_t k = 0; k < 4u; k++) {
+        CHECK(fabsf(past[k] - last[k]) < 1e-7f,
+              "feature clamps positions beyond ctx to ctx-1");
+        CHECK(past[k] <= 0.6931472f, "clamped feature stays in [0, log 2]");
+    }
+
+    /* Same clamp semantics for the additive helper used by the live path. */
+    {
+        const size_t D = 4u;
+        const uint32_t K = 4u;
+        float proj[D * 4], dst_a[D], dst_b[D];
+        for (size_t i = 0; i < D * K; i++) proj[i] = 0.1f * (float)((int)i - 3);
+        for (size_t j = 0; j < D; j++) { dst_a[j] = 0.0f; dst_b[j] = 0.0f; }
+        CHECK(wubu_radial_tower_add_fwd(WUBU_RADIAL_TOWER_FEATURE, D, K, ctx,
+                                        proj, NULL, ctx - 1u, dst_a) == 0,
+              "add_fwd in range");
+        CHECK(wubu_radial_tower_add_fwd(WUBU_RADIAL_TOWER_FEATURE, D, K, ctx,
+                                        proj, NULL, ctx + 37u, dst_b) == 0,
+              "add_fwd beyond ctx");
+        for (size_t j = 0; j < D; j++)
+            CHECK(fabsf(dst_a[j] - dst_b[j]) < 1e-6f,
+                  "add_fwd clamps positions beyond ctx");
+    }
 }
 
 static double radial_loss(const float *proj, const float *pos_table,
@@ -245,12 +277,126 @@ static void test_live_wiring(void)
     CHECK(fabs(fd - an) <= 1e-2 + 1e-2 * fabs(fd),
           "live radial projection gradient matches finite difference");
 
+    /* Same live-path finite-difference check for the control arm's table. */
+    {
+        const size_t pidx = 2u * (size_t)K + 1u;
+        double orig_pos = (double)m_ctrl.params[m_ctrl.off_radial_pos + pidx];
+        m_ctrl.params[m_ctrl.off_radial_pos + pidx] = (float)(orig_pos + h);
+        double cp = run_loss(&m_ctrl, toks, 8u, NULL);
+        m_ctrl.params[m_ctrl.off_radial_pos + pidx] = (float)(orig_pos - h);
+        double cm = run_loss(&m_ctrl, toks, 8u, NULL);
+        m_ctrl.params[m_ctrl.off_radial_pos + pidx] = (float)orig_pos;
+        double cfd = (cp - cm) / (2.0 * h);
+        double can = grad_ctrl[m_ctrl.off_radial_pos + pidx];
+        printf("live fd radial_pos: analytic=%.6e fd=%.6e\n", can, cfd);
+        CHECK(fabs(cfd - can) <= 1e-2 + 1e-2 * fabs(cfd),
+              "live learned positional table gradient matches finite difference");
+    }
+
     free(grad);
     free(grad_ctrl);
     wubu_free(&m_off);
     wubu_free(&m_feat);
     wubu_free(&m_ctrl);
     wubu_free(&m_zero);
+}
+
+static int write_legacy_ckpt(const char *src, const char *dst)
+{
+    FILE *f = fopen(src, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long n = ftell(f);
+    if (n <= 56) { fclose(f); return -1; }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    if (!buf) { fclose(f); return -1; }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return -1; }
+    fclose(f);
+
+    uint32_t n_kv = 0u;
+    memcpy(&n_kv, buf + 8, 4);
+    uint8_t *out = (uint8_t *)malloc((size_t)n + 64u);
+    if (!out) { free(buf); return -1; }
+    memcpy(out, buf, 56u);
+    size_t cur = 56u, out_pos = 56u;
+    uint32_t kept = 0u;
+    for (uint32_t i = 0; i < n_kv; i++) {
+        size_t e0 = cur;
+        uint32_t klen = 0u, vtype = 0u, vlen = 0u;
+        memcpy(&klen, buf + cur, 4u); cur += 4u;
+        const char *key = (const char *)(buf + cur);
+        cur += klen;
+        memcpy(&vtype, buf + cur, 4u); cur += 4u;
+        memcpy(&vlen, buf + cur, 4u); cur += 4u;
+        cur += vlen;
+        (void)vtype;
+        int drop = (klen == (uint32_t)strlen("radial_tower") &&
+                    memcmp(key, "radial_tower", klen) == 0) ||
+                   (klen == (uint32_t)strlen("radial_tower_levels") &&
+                    memcmp(key, "radial_tower_levels", klen) == 0) ||
+                   (klen == (uint32_t)strlen("section_table") &&
+                    memcmp(key, "section_table", klen) == 0) ||
+                   (klen == (uint32_t)strlen("file_size_bytes") &&
+                    memcmp(key, "file_size_bytes", klen) == 0);
+        if (!drop) {
+            memcpy(out + out_pos, buf + e0, cur - e0);
+            out_pos += cur - e0;
+            kept++;
+        }
+    }
+    size_t tail = (size_t)n - cur;
+    memcpy(out + out_pos, buf + cur, tail);
+    size_t new_len = out_pos + tail;
+    memcpy(out + 8, &kept, 4u);
+    uint64_t zero = 0ULL;
+    memcpy(out + 48, &zero, 8u);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < new_len; i++) {
+        h ^= (uint64_t)out[i];
+        h *= 1099511628211ULL;
+    }
+    memcpy(out + 48, &h, 8u);
+
+    FILE *o = fopen(dst, "wb");
+    if (!o) { free(out); free(buf); return -1; }
+    int ok = (fwrite(out, 1, new_len, o) == new_len) ? 0 : -1;
+    fclose(o);
+    free(out);
+    free(buf);
+    return ok;
+}
+
+static void test_legacy_checkpoint_defaults_off(void)
+{
+    WuBuConfig cfg = radial_test_cfg(WUBU_RADIAL_TOWER_OFF);
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    CHECK(wubu_init(&m, &cfg, 11u) == 0, "init legacy-base model");
+    char path[256], lpath[256];
+    snprintf(path, sizeof(path), "/tmp/wubu_radial_legacy_%ld.wubu", (long)getpid());
+    snprintf(lpath, sizeof(lpath), "/tmp/wubu_radial_legacy_stripped_%ld.wubu", (long)getpid());
+    CHECK(wubu_save(&m, path, false) == 0, "save legacy-base checkpoint");
+    wubu_free(&m);
+
+    int lrc = write_legacy_ckpt(path, lpath);
+    CHECK(lrc == 0, "legacy checkpoint rebuilt without radial KV");
+    if (lrc == 0) {
+        WuBuModel lg;
+        memset(&lg, 0, sizeof(lg));
+        int rc = wubu_load(&lg, lpath);
+        CHECK(rc == 0, "legacy checkpoint (no radial KV) loads");
+        if (rc == 0) {
+            CHECK(lg.cfg.radial_tower == WUBU_RADIAL_TOWER_OFF,
+                  "legacy checkpoint keeps radial feature off");
+            CHECK(lg.off_radial_proj == SIZE_MAX &&
+                  lg.off_radial_pos == SIZE_MAX,
+                  "legacy checkpoint allocates no radial params");
+            wubu_free(&lg);
+        }
+    }
+    unlink(path);
+    unlink(lpath);
 }
 
 static void test_checkpoint_roundtrip(void)
@@ -290,6 +436,7 @@ int main(void)
     test_fd_gradient(WUBU_RADIAL_TOWER_LEARNED);
     test_live_wiring();
     test_checkpoint_roundtrip();
+    test_legacy_checkpoint_defaults_off();
     printf("pass=%d fail=%d\n", tests_run, tests_failed);
     return tests_failed == 0 ? 0 : 1;
 }

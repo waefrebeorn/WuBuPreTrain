@@ -407,6 +407,10 @@ typedef struct {
     int            ball_flow_steps;
     bool           has_ball_flow_noise;
     double         ball_flow_noise;
+    bool           has_ball_vae_weight;
+    double         ball_vae_weight;
+    bool           has_ball_vae_sigma;
+    double         ball_vae_sigma;
 } WuBuCliTrainOverrides;
 
 /* Parse --ssm-layers <mask|ratio>:
@@ -514,6 +518,8 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
     if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
     if (o->has_ball_flow_noise)  cfg->ball_flow_noise  = (float)o->ball_flow_noise;
+    if (o->has_ball_vae_weight)  cfg->ball_vae_weight  = (float)o->ball_vae_weight;
+    if (o->has_ball_vae_sigma)   cfg->ball_vae_sigma   = (float)o->ball_vae_sigma;
 }
 
 static bool build_dist_peers(char *buf, size_t cap, const char *host, int port, int world)
@@ -533,11 +539,13 @@ typedef struct {
     int      has_temp, has_tbeta, has_nest_decay;
     int      has_mla_rank, has_mla_rope_dim;
     int      has_ball_hops, has_ball_hop_window, has_ball_hop_tau, has_ball_hop_geo;
+    int      has_attn_agg;
     uint32_t window;
     float    c_init, c_min, c_max, temp, tbeta, nest_decay;
     uint32_t mla_rank, mla_rope_dim;
     uint32_t ball_hops, ball_hop_window;
     float    ball_hop_tau, ball_hop_geo;
+    uint32_t attn_agg;
 } WuBuAttnOverrides;
 
 static int any_attn_override(const WuBuAttnOverrides *o)
@@ -546,7 +554,7 @@ static int any_attn_override(const WuBuAttnOverrides *o)
            o->has_temp || o->has_tbeta || o->has_nest_decay ||
            o->has_mla_rank || o->has_mla_rope_dim ||
            o->has_ball_hops || o->has_ball_hop_window ||
-           o->has_ball_hop_tau || o->has_ball_hop_geo;
+           o->has_ball_hop_tau || o->has_ball_hop_geo || o->has_attn_agg;
 }
 
 static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
@@ -564,6 +572,7 @@ static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
     if (o->has_ball_hop_window) cfg->ball_hop_window = o->ball_hop_window;
     if (o->has_ball_hop_tau) cfg->ball_hop_tau    = o->ball_hop_tau;
     if (o->has_ball_hop_geo) cfg->ball_hop_geo    = o->ball_hop_geo;
+    if (o->has_attn_agg)   cfg->attn_agg          = o->attn_agg;
     if (cfg->mla_rank > 0u && cfg->attn_window == 0u) {
         cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
     }
@@ -3189,6 +3198,7 @@ static void print_usage(const char *prog)
            "             [--ball-infonce-weight W] [--ball-infonce-temp T] [--ball-infonce-stride S]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
            "             [--ball-flow-weight F] [--ball-flow-steps N] [--ball-flow-noise F]\n"
+           "             [--ball-vae-weight F] [--ball-vae-sigma F]\n"
 "             [--patch-mode fixed|entropy] [--patch-max-bytes N] [--patch-ctx-scale F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
 "             [--logit-softcap F] [--ema-decay F]\n"
@@ -3207,6 +3217,7 @@ static void print_usage(const char *prog)
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--attn-entropy-floor F] [--attn-entropy-weight W]  (attention entropy collapse guard)\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
+           "             [--ball-attn-agg tangent|gyromid]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C] [--nested-balls K]\n"
@@ -6047,6 +6058,10 @@ int main(int argc, char **argv)
     double shell_spread_lambda = 0.0;
     bool   has_entail_cone_weight = false;
     double entail_cone_weight = 0.0;
+    bool   has_ball_vae_weight = false;
+    double ball_vae_weight = 0.0;
+    bool   has_ball_vae_sigma = false;
+    double ball_vae_sigma = 0.05;
     bool   has_entail_cone_aperture = false;
     double entail_cone_aperture = 0.0;
     bool   has_entail_cone_grad_cap = false;
@@ -6184,6 +6199,7 @@ int main(int argc, char **argv)
     float    lorentz_curv = 0.0f, lorentz_mix_init = 0.0f;
     bool     has_lorentz_curv = false, has_lorentz_mix_init = false;
     int      euclidparam_embed_flag = -1, euclidparam_readout_flag = -1;
+    int      euclidparam_reparam_dir = 0; /* +1: z->ball rows, -1: ball->z rows */
     float    euclidparam_radius = 1.0f;
     bool     has_euclidparam_radius = false;
     double muon_soft_alpha    = 0.0;
@@ -6376,6 +6392,8 @@ int main(int argc, char **argv)
     int      has_ball_hop_tau    = 0;
     int      has_ball_hop_geo    = 0;
     uint32_t ball_hops_cli       = 0u;
+    int      has_attn_agg        = 0;
+    uint32_t attn_agg_cli        = 1u;
     uint32_t ball_hop_window_cli = 1u;
     double   ball_hop_tau_cli    = 0.5;
     double   ball_hop_geo_cli    = 1.0;
@@ -6899,6 +6917,16 @@ int main(int argc, char **argv)
             if (entail_cone_weight < 0.0) entail_cone_weight = 0.0;
             has_entail_cone_weight = true;
         }
+        else if (strcmp(argv[i], "--ball-vae-weight") == 0 && i + 1 < argc) {
+            ball_vae_weight = atof(argv[++i]);
+            if (!(ball_vae_weight >= 0.0)) ball_vae_weight = 0.0;
+            has_ball_vae_weight = true;
+        }
+        else if (strcmp(argv[i], "--ball-vae-sigma") == 0 && i + 1 < argc) {
+            ball_vae_sigma = atof(argv[++i]);
+            if (!(ball_vae_sigma > 0.0) || ball_vae_sigma > 2.0) ball_vae_sigma = 0.05;
+            has_ball_vae_sigma = true;
+        }
         else if (strcmp(argv[i], "--entail-cone-aperture") == 0 && i + 1 < argc) {
             entail_cone_aperture = atof(argv[++i]);
             if (!(entail_cone_aperture > 0.0) || entail_cone_aperture > 1.5707963267948966)
@@ -7255,6 +7283,26 @@ int main(int argc, char **argv)
             ball_hop_geo_cli = atof(argv[++i]);
             has_ball_hop_geo = 1;
         }
+        else if (strcmp(argv[i], "--ball-attn-agg") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "tangent") == 0) attn_agg_cli = 0u;
+            else if (strcmp(mode, "gyromid") == 0) attn_agg_cli = 1u;
+            else {
+                fprintf(stderr, "ERROR: --ball-attn-agg must be tangent|gyromid (got '%s')\n", mode);
+                return 2;
+            }
+            has_attn_agg = 1;
+        }
+        else if (strncmp(argv[i], "--ball-attn-agg=", 16) == 0) {
+            const char *mode = argv[i] + 16;
+            if (strcmp(mode, "tangent") == 0) attn_agg_cli = 0u;
+            else if (strcmp(mode, "gyromid") == 0) attn_agg_cli = 1u;
+            else {
+                fprintf(stderr, "ERROR: --ball-attn-agg must be tangent|gyromid (got '%s')\n", mode);
+                return 2;
+            }
+            has_attn_agg = 1;
+        }
         else if (strcmp(argv[i], "--attn-c-init") == 0 && i + 1 < argc) {
             attn_c_init_cli = atof(argv[++i]);
             has_attn_c_init = 1;
@@ -7410,6 +7458,17 @@ int main(int argc, char **argv)
             pretrain_ov.ball_flow_weight = atof(argv[++i]);
             if (pretrain_ov.ball_flow_weight < 0.0) pretrain_ov.ball_flow_weight = 0.0;
             pretrain_ov.has_ball_flow_weight = true;
+        }
+        else if (strcmp(argv[i], "--ball-vae-weight") == 0 && i + 1 < argc) {
+            pretrain_ov.ball_vae_weight = atof(argv[++i]);
+            if (!(pretrain_ov.ball_vae_weight >= 0.0)) pretrain_ov.ball_vae_weight = 0.0;
+            pretrain_ov.has_ball_vae_weight = true;
+        }
+        else if (strcmp(argv[i], "--ball-vae-sigma") == 0 && i + 1 < argc) {
+            pretrain_ov.ball_vae_sigma = atof(argv[++i]);
+            if (!(pretrain_ov.ball_vae_sigma > 0.0) || pretrain_ov.ball_vae_sigma > 2.0)
+                pretrain_ov.ball_vae_sigma = 0.05;
+            pretrain_ov.has_ball_vae_sigma = true;
         }
         else if (strcmp(argv[i], "--entail-cone-aperture") == 0 && i + 1 < argc) {
             pretrain_ov.entail_cone_aperture = atof(argv[++i]);
@@ -7860,6 +7919,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-euclidparam-embed") == 0)    euclidparam_embed_flag = 0;
         else if (strcmp(argv[i], "--euclidparam-readout") == 0)     euclidparam_readout_flag = 1;
         else if (strcmp(argv[i], "--no-euclidparam-readout") == 0)  euclidparam_readout_flag = 0;
+        else if (strcmp(argv[i], "--euclidparam-to-ball") == 0)     euclidparam_reparam_dir = 1;
+        else if (strcmp(argv[i], "--euclidparam-to-z") == 0)        euclidparam_reparam_dir = -1;
         else if (strcmp(argv[i], "--euclidparam-radius") == 0 && i + 1 < argc) {
             euclidparam_radius = (float)atof(argv[++i]);
             if (!(euclidparam_radius > 0.0f) || !isfinite(euclidparam_radius)) {
@@ -8868,6 +8929,8 @@ int main(int argc, char **argv)
         if (has_ball_infonce_weight) gpu_cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) gpu_cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) gpu_cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+        if (has_ball_vae_weight) gpu_cfg.ball_vae_weight = (float)ball_vae_weight;
+        if (has_ball_vae_sigma) gpu_cfg.ball_vae_sigma = (float)ball_vae_sigma;
         if (has_shell_schedule_warmup) gpu_cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) gpu_cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
@@ -8970,6 +9033,8 @@ int main(int argc, char **argv)
     ao.ball_hop_window   = ball_hop_window_cli;
     ao.ball_hop_tau      = (float)ball_hop_tau_cli;
     ao.ball_hop_geo      = (float)ball_hop_geo_cli;
+    ao.has_attn_agg      = has_attn_agg;
+    ao.attn_agg          = attn_agg_cli;
 
     WuBuScaleConfig scale_cfg;
     wubu_scale_config_default(&scale_cfg);
@@ -9107,6 +9172,43 @@ int main(int argc, char **argv)
         return run_family_scale_command(&fa, &ao, &scale_cfg);
     }
 
+    if (euclidparam_reparam_dir != 0) {
+        /* Checkpoint conversion: preserve the decoded ball rows while moving
+         * tok_emb / lm_w between raw z and ball-space storage. */
+        const char *in_path = load_path ? load_path : eval_path;
+        if (!in_path || !save_path) {
+            fprintf(stderr, "ERROR: --euclidparam-to-ball/--euclidparam-to-z require --load <in> --save <out>\n");
+            return 2;
+        }
+        WuBuModel m;
+        memset(&m, 0, sizeof(m));
+        if (wubu_load(&m, in_path) != 0) {
+            fprintf(stderr, "ERROR: failed to load %s\n", in_path);
+            return 1;
+        }
+        if (has_euclidparam_radius) m.cfg.euclidparam_radius = euclidparam_radius;
+        int nconv = wubu_model_euclidparam_reparam(&m, euclidparam_reparam_dir);
+        if (nconv < 0) {
+            fprintf(stderr, "ERROR: euclidparam conversion dir=%d rejected (embed=%u readout=%u "
+                    "unit_norm=%u radius=%.6g): checkpoint flags do not match the requested direction\n",
+                    euclidparam_reparam_dir, m.cfg.euclidparam_embed, m.cfg.euclidparam_readout,
+                    m.cfg.emb_unit_norm, (double)m.cfg.euclidparam_radius);
+            wubu_free(&m);
+            return 1;
+        }
+        if (wubu_save(&m, save_path, save_opt) != 0) {
+            fprintf(stderr, "ERROR: failed to save %s\n", save_path);
+            wubu_free(&m);
+            return 1;
+        }
+        printf("[WuBu euclidparam] reparam dir=%s rows=%d embed=%u readout=%u radius=%.6g -> %s\n",
+               (euclidparam_reparam_dir > 0) ? "to_ball" : "to_z", nconv,
+               m.cfg.euclidparam_embed, m.cfg.euclidparam_readout,
+               (double)m.cfg.euclidparam_radius, save_path);
+        wubu_free(&m);
+        return 0;
+    }
+
     if (train_path || stream_stdin) {
         /* W2500-2433: Validate CLI bounds for steps, batch, and workers */
         if (steps < 1) {
@@ -9180,6 +9282,8 @@ int main(int argc, char **argv)
             if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+            if (has_ball_vae_weight) m.cfg.ball_vae_weight = (float)ball_vae_weight;
+            if (has_ball_vae_sigma) m.cfg.ball_vae_sigma = (float)ball_vae_sigma;
             if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
             if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
@@ -9327,6 +9431,8 @@ int main(int argc, char **argv)
             if (has_ball_infonce_weight) cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+            if (has_ball_vae_weight) cfg.ball_vae_weight = (float)ball_vae_weight;
+            if (has_ball_vae_sigma) cfg.ball_vae_sigma = (float)ball_vae_sigma;
             if (has_shell_schedule_warmup) cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
             if (has_shell_schedule_decay) cfg.shell_schedule_decay = (float)shell_schedule_decay;
             if (has_curv_init_frac) cfg.curv_init_frac = (float)curv_init_frac;
@@ -10926,6 +11032,8 @@ int main(int argc, char **argv)
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+        if (has_ball_vae_weight) m.cfg.ball_vae_weight = (float)ball_vae_weight;
+        if (has_ball_vae_sigma) m.cfg.ball_vae_sigma = (float)ball_vae_sigma;
         if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
@@ -11174,6 +11282,8 @@ int main(int argc, char **argv)
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
+        if (has_ball_vae_weight) m.cfg.ball_vae_weight = (float)ball_vae_weight;
+        if (has_ball_vae_sigma) m.cfg.ball_vae_sigma = (float)ball_vae_sigma;
         if (has_shell_schedule_warmup) m.cfg.shell_schedule_warmup = (uint32_t)shell_schedule_warmup;
         if (has_shell_schedule_decay) m.cfg.shell_schedule_decay = (float)shell_schedule_decay;
         if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;

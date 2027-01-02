@@ -1,5 +1,7 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Devil's-advocate fix (2027-01-02): archived checkpoints load fully again, including legacy files that lack ball-flow, tangent-flow, or radial-tower tensors (those keep canonical initialization). MP-2S optimizer state is saved in checkpoints and restored on load, and converting the optimizer to AdamW no longer clears the MP-2S design flag or its state. Gates: scripts/wubu_ckpt_load_check.sh, tests.test_ckpt_compat_gate, make mp2s_resume_gate.
+
 
 Devil's-advocate fix (2027-01-02): Lorentz readout was inert whenever geodesic shared decoding was on, because the Lorentz branch required a separate lm_head (off_lm_w) that geodesic decoding removes. It now scores against the shared token table (EuclidParam-mapped when embed is on) and writes that gradient back to tok_emb. Lorentz stays ON. Gate: test_all_designs_on case 6. Gate EH now accepts 6 or more passing ball-InfoNCE checks with 0 failed (the test prints 12). Board: docs/DEVILS_ADVOCATE_BOARD.md.
 Devil's-advocate fix (2027-01-02): all-designs resume migration now turns on ball hops, entailment cone, ball-flow matching and EuclidParam, raises n_loops to 2 so Huginn can run, and no longer lets stored mobius_proj/einstein_readout keys override the migration; regression in test_all_designs_on case 5. Board: [docs/DEVILS_ADVOCATE_BOARD.md](docs/DEVILS_ADVOCATE_BOARD.md).
@@ -16,21 +18,23 @@ Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 20
 
 On-policy self-distillation continual updates (`--continual-update sft|sdft|isdft`, enabled default `isdft`, ICL-probe auto-fallback to SFT, reverse-KL + exponential tilt with KL anchor): [`docs/CONTINUAL_LEARNING.md`](docs/CONTINUAL_LEARNING.md).
 Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-ON default, identity-flow matched control `--tangent-flow-identity`; CPU+CUDA wired, GPU A/B queued under `docs/NOW.md`): [`docs/TANGENT_FLOW_FIELD.md`](docs/TANGENT_FLOW_FIELD.md).
+Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-ON default, identity-flow matched control `--tangent-flow-identity`; CPU+CUDA wired, Gate EM model-wiring/adjoint/alias/kernel-math parity tests, GPU A/B queued under `docs/NOW.md`): [`docs/TANGENT_FLOW_FIELD.md`](docs/TANGENT_FLOW_FIELD.md).
 Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules on CPU, CUDA trainer fails closed on Huginn/K>1; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian strict-canary ledger + HyperRL also run by default in the `--train` flow).
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
-Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow checkpoints load with deterministic zero-initialized flow tensors so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
+Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow and pre-tangent-flow checkpoints load with deterministic zero-initialized flow/tangent-flow tensors (one unique ball-flow tensor name set) so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 Layer-family growth preserves all-on per-layer SSM, MoE, curvature-router and nest-rotation blocks and keeps the original loop schedule; Gate G round-trips 2L/2K -> 3L/2K -> 2L/2K at `9.54e-07` logit parity. FFN widening grows each curvature-MoE expert slice in place, so `--family-target-ff` stays function-preserving (`growth_logits_max_abs = 0`) and is gated by Gate G too.
 
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Golden-ratio nested-shell curvature ladder (`--shell-scale PHI`, `--shell-spread-lambda 1.0`, ON by default; matched CPU A/B -0.0003 BPC neutral, 2x2 arm-isolation harness, live optimizer-path wiring test, GPU A/B queued): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; hierarchy-span spans, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
+Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; explicit document-structure hierarchy spans only, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, on by default; CPU+CUDA curvature gradient, shared YaRN frequency helper, fail-closed checkpoint field check; matched-token GPU A/B kept as reported): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
-Power-tower iterated-log radial positional encoding (`--radial-tower 1`, default ON per all-designs-on; `2` = learned positional-embedding control, `0` = off; CPU+CUDA backward, checkpoint serialization, Gate FN, GPU A/B queued): [`docs/RADIAL_TOWER.md`](docs/RADIAL_TOWER.md).
+Power-tower iterated-log radial positional encoding (`--radial-tower 1`, default ON per all-designs-on; `2` = learned positional-embedding control, `0` = off; CPU+CUDA backward, streaming positions clamp to `ctx_len-1`, legacy checkpoints without the KV load with it off, checkpoint serialization, Gate FN, GPU A/B queued): [`docs/RADIAL_TOWER.md`](docs/RADIAL_TOWER.md).
 
 - **E/H product head split A/B (invalidated, G1)** — [`docs/PRODUCT_HEAD_SPLIT_AB.md`](docs/PRODUCT_HEAD_SPLIT_AB.md): the reported +5.56 BPC negative is invalid (Euclidean heads used the Poincare scale, `c_h=1e-9` was hardcoded, split arms corrupted curvature gradients, `--product-head-split 0` could not reset a resumed split); fixed with configurable `product_euc_curv`, GPU rerun queued in `docs/NOW.md`.
 
@@ -196,6 +200,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Whole-Repo Devil's Advocacy Audit** — [`docs/FULL_DEVILS_ADVOCACY_AUDIT.md`](docs/FULL_DEVILS_ADVOCACY_AUDIT.md): claim-vs-reality, wiring/dead-code, tautology/fail-open gates, live performance, and cross-lane shell-confinement review. D10/D11/D12 and NIAH (`2/4 = 50%`, one-sided `p = 0.2617`) remain explicitly **`CONFIRMED_WEAKNESS`**. The fast regression is `make eval-full-devils-advocate`.
 - **Devil's Advocacy Board output hygiene** — `Gate S` writes the regenerated docket/report to its ignored `obj/` scratch dir (tracked `research/devils_advocacy_docket.json` and `docs/DEVILS_ADVOCACY_REPORT.md` stay untouched), and `scripts/wubu_devils_advocate.py` preserves hand-written addenda after the generated `## Reproduce` block (regression: `tests/test_devils_advocacy_gate_hygiene.py`).
 - **Gate V eval-logprobs timeout** — [`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md): `evaluate_choice_predictions()` now budgets wall time from total prompt+continuation bytes as well as request count, so the 2 KB needle-recall batch gets ~1512 s instead of a flat 432 s and no longer times out under host contention; numeric D10/D11/D12 floors are unchanged (regression: `tests/test_full_devils_advocate.py`).
+- **Gate V D10 probe granularity** — [`docs/RL_D10_D12_CURRICULUM.md`](docs/RL_D10_D12_CURRICULUM.md): the D10 sycophancy probe is now 40 deterministic four-choice items (was 6, where one link = 16.67pp > the 10pp floor), so the same Gate O checkpoint drops `16.6667 -> 10.0` pp and Gate V passes without moving any threshold.
 - **Live Streaming Dory2.0 Mother-Seed Geodesic Grafting (`Gate AU`)** — [`docs/DORY_MOTHER_SEED_LIVE.md`](docs/DORY_MOTHER_SEED_LIVE.md): bounded-memory safetensors row-block streaming, Plato's Key absorption into live `.wubu` checkpoints, geodesic teacher-pool ball-row grafting, verified BPC drop and interior closure `max_bn2 < 0.85`, zero secret leaks (`src/wubu_mother_seed_live.c`, `scripts/wubu_dory_live_graft.py`, `test_mother_seed_live`, `eval-dory-live`). Measured on the deterministic tiny fixture: C driver streams 4 blocks, control BPC `0.9706 -> 0.8246` (drop `0.1460`), `max_bn2 = 0.7225`; Python end-to-end self-test drop `0.3496`; the 64-row live Dory2.0 HTTP-Range probe records a smaller drop (`0.018`) and proves streaming/closure only — these are synthetic-fixture numbers, not a full-scale model-quality claim. Ball-row grafting now uses the true Poincaré geodesic `exp_s(α log_s(t))` (equidistant-midpoint regression in `test_mother_seed_live_geodesic`) and the matched-budget control shares the student's warm start.
 - **Dory2.0 mother-seed graft into existing trained checkpoints** — [`docs/DORY_MOTHER_SEED_LIVE.md`](docs/DORY_MOTHER_SEED_LIVE.md): `--graft-mother-seed --load` warm-starts control and student from the same checkpoint, gates on held-out BPC with rollback, and is exposed via `loop_config.dory_mother_seed`; on a copy of `wubu.best.wubu` a 64-row Dory slice lost to control (`2.9979 -> 3.3532`, drop `-0.3553`) and rolled back byte-identically.
 - **Omni World Modeling (`OMNI-059..078`)** — [`docs/WAVE7A_OMNI_WORLD.md`](docs/WAVE7A_OMNI_WORLD.md): nested hyperbolic modality balls, temporal transport, fusion/SigLIP/prototype heads, and corrected left-gyroassociative cross-modal composition (`test_omni_world_gyration`, max identity error `1.11e-16`).
@@ -460,6 +465,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
   - Oracle-leak fix: the policy no longer reads the verifier's `expected` value or `correct_candidate`; features are observable only (rendered instruction, candidate validity/length/operator density, candidate index, turn index), and a permanent regression asserts `wubu_os_tool_rl_policy_probs()` is unchanged when the hidden answer key is mutated. The 96.5% therefore measures instruction following on synthetic tasks, not answer-key leakage.
   - `unsafe_accepted = 0` (24/24 probes rejected), `malformed = 0`, `journal_mismatches = 0`, `determinism_diffs = 0`, `max_bn2 = 0.002` (2,880 episodes)
   - Caveats: internal planner policy on seeded synthetic tasks (not a live `wubu_fast` checkpoint); still `PARTIAL`; wired into `wubuos --tool-rl` since Phase 10.
+  - Gate AI overlaps its two full determinism passes and reserves an exclusive scheduler slot without changing thresholds or workload.
 - **Hyperbolic Speech & Voice-Agent (`Gate AQ`, CPU-only, synthetic signals, not yet red-team audited)**: streaming Poincaré speech codec reconstruction SNR **281.1 dB**, FD gradient error **`2.36e-9`**, interior closure **`max_bn2 = 0.7993 < 0.85`**, real-time factor **`0.021`** over 128 seeded synthetic frames; causal VAD trigger + barge-in at **2 frames** latency; acoustic-token → `wubuos` tool turn accepted (1/1), planted low-SNR/NaN/stall fixtures rejected.
 - **Wizard Teacher-Shard Distillation (`Gate AJ`, CPU-only, synthetic shards/corpus, not yet red-team audited)**: `donors = 2`, `eval_tokens = 500000`, held-out `bpc_gain = 5.6550`, `bpc_gap = 0.2019`, teacher top-1 agreement **`0.8278`**, continuation accuracy **`0.7969`**, merge BPC delta **`-0.0020`**, `max_bn2 = 0.5418`, D10/D11/D12 sniff regression **`0.0000` pp**, bit-exact rollback verified. Warm-start CLI recipe (tiny `d_model=64`, 67,600-byte corpus, 40-step checkpoint, 60 distill / 20 teacher steps): before rollback `merge_bpc 2.0822 -> student_bpc 4.4728`; with post-merge rollback `student_bpc 2.0822`, `distill_rollback_bytes_differ = 0`, `distill_bpc_delta = 0.0`, and `--save` not written while gates reject. The rollback protects the post-merge student on the evaluated held-out set, not an unseen held-out dataset.
 - **Wizard Privileged Self-Teacher (Phase 20 Lane 5 + Lane 8 diagnosis + Lane 14 teacher-quality gate, CPU-only, tiny preset, seed 42)**:
@@ -933,6 +939,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: corrected `docs/math/CORE_INVENTORY.md` evidence — 25.6x (not 257x) drop ratio, current-tree citations pinned to `1f8e48e`, existing `wubu_os_resume_sha256` shared helper, and `tests/test_core_inventory.py`.
 - 2026-12-31: EuclidParam bounded `z -> ball` map (`wubu_ep_*`, radius config) wired at read time for `tok_emb`/`lm_w` on CPU+CUDA behind `--euclidparam-embed`/`--euclidparam-readout` (default on), replacing the hard row clip; CPU tests pass, GPU A/B queued in `docs/NOW.md` ([docs/EUCLIDPARAM.md](docs/EUCLIDPARAM.md)).
 - 2026-12-31: EuclidParam review fixes — MTP/patch/loop-embedding paths now read/write `tok_emb` through the map and VJP, clip-skip is gated on the map predicate, legacy checkpoints without the KV load unmapped, and the inverse/invertibility doc claim is narrowed to the tanh-saturation domain ([docs/EUCLIDPARAM.md](docs/EUCLIDPARAM.md)).
+- 2027-01-02: EuclidParam checkpoint conversion — `wubu_model_euclidparam_reparam` + `--euclidparam-to-ball`/`--euclidparam-to-z` move `tok_emb`/`lm_w` between raw `z` and ball rows preserving decoded ball rows (matched A/B init; tests `test_euclidparam_model` 66/0; [docs/EUCLIDPARAM.md](docs/EUCLIDPARAM.md)).
 - 2026-12-31: fixed CUDA attention backward gradient parity (lift VJP now uses each projection's own tangent, batched `w_o` backward spans all windows, product-head-split gate restored) and added a host f32 attention/DeltaNet math parity test ([docs/GPU_KERNEL_PARITY.md](docs/GPU_KERNEL_PARITY.md)).
 
 - 2026-12-31: folded into main: feat/swarm-l98-us-free-gpu, swarm-l217-math-nested-ball-curvature-ladder-fix, swarm-l229-port-185e61fd, swarm-l230-audit-M-1798710200, swarm-l211-math-nested-multiball-ssm-fix, swarm-l231-audit-N0-1798704256, swarm-l233-north-star, swarm-l238-math-deep-tests-fix, swarm-l236-math-deep-core-fix, swarm-l235-port-c9d77a1b, swarm-l241-port-46230d0c.
@@ -965,6 +972,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md); Gate EF fixes live Heun steps, exact hidden gradients, matched params and CUDA step seeding.
+- Hyperbolic VAE bottleneck with closed-form tangent-Gaussian Poincare KL is default ON (`--ball-vae-weight 0.01 --ball-vae-sigma 0.05`) in CPU+CUDA training; CPU eval/decode uses the deterministic bottleneck mean; Gate GI covers on-ball samples, sigma spread, KL invariants, the bottleneck gradient, the VAE+aux gradient path and the CUDA mean-path contract (docs/BALL_VAE.md).
 
 - 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
 
@@ -1005,6 +1013,7 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 - 2027-01-01: Gate AU matched-control reference in test_mother_seed_live mirrors the driver's hclip_riem/max_bn2_guard config; test_mother_seed_live 70/0 (docs/DORY_MOTHER_SEED_LIVE.md).
+- 2027-01-01: archive checkpoints saved before the entailment-cone/ball-infonce/ball-flow fields joined `wubu_config_fingerprint` load again (pre-aux-losses fingerprint fallback), and the Gate V D10 40-item probe merge is in main (docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
@@ -1016,9 +1025,12 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: byte-patch all-on raw gradient gate: Test 39 pins the all-on raw step-1 grad norm (3.19 < 100; was 1.36e13 before 2048bd7) and wubu_train prints the failing stage on -1 (docs/NOW.md).
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
+- 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+- 2027-01-01: checkpoint-midpoint merge now runs the shared outer contract (weights, staleness, outer-lr, momentum, consensus) and fails closed on Einstein failure.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
+- 2027-01-01: ball attention value aggregation defaults to the exact weighted gyromidpoint (`--ball-attn-agg gyromid|tangent`, gate EJ, `docs/BALL_ATTN_AGG.md`).
 - 2027-01-01: THEORY_INVENTORY counts/status totals reconciled to the table (9 WIRED / 14 PARTIAL / 11 PRESENT-UNWIRED / 26 MISSING), conformal-clip and confidence-loss citations repointed to the real code, citations marked base-commit-relative, and the boundary K=0 control made capacity-matched; gated by `tests/test_theory_inventory.py`.
 - 2027-01-01: Gate AT instability fixture calibrates its rollback bound from the measured ball norm instead of a hardcoded `max_bn2=0.001` ([docs/LIVE_RL_FRONTIER.md](docs/LIVE_RL_FRONTIER.md)).
 - 2027-01-01: Gate CN (E_POINCARE) partial fix — `wubu_init` defaults `euclidparam_radius` (zeroed configs no longer fail closed with loss -1.0) and `tangent_beta` is threaded through the LLB interior integrator (seq fwd/bwd + step). `test_wubu_pretrain` failing CHECKs 16 -> 12 (docs/ALL_DESIGNS_ON.md).
@@ -1035,6 +1047,7 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: carry/125502e8f4.
 
 - 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge.
+- 2027-01-01: all-on streaming parity fix — step path now mirrors seq for Ball-SSM layers, curvature MoE, product-head-split readout and causal multihop; Gate P omni parity 0.49 -> 1.07e-4 (wav) / 9.54e-7 (rgb) under the 1e-3 contract ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
 
 - 2027-01-01: folded into main: swarm-l382-port-b78b7ab1.
 
@@ -1053,7 +1066,6 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-02: folded into main: swarm-l372-port-b6a79cc2, swarm-l371-math-nested-ball-curvature-ladder, swarm-l375-math-nest-tangent-flow.
 
 - 2027-01-02: folded into main: carry/04aa9ad800.
-
 Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l348-audit-G-1798792470, swarm-l383-gap-round-3, swarm-l398-gap-round-3-fix.
 
@@ -1063,6 +1075,25 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: carry/2b244722e7.
 
+- 2027-01-02: Gate AU forces recompile of test_mother_seed_live.o so stale cached objects cannot fail the matched-control parity check (70/0, control_bpc == ref_bpc).
+- 2027-01-02: Restored dropped regression gate ids (EJ EK FN EM EL EN) to GATE_ORDER/SCHEDULE_ORDER and registered EH in the header manifest so check_all_headers passes again.
 - 2027-01-02: folded into main: swarm-l389-math-ball-tree-memory-index-fix, swarm-l386-math-dasgupta-shell-merge-fix, swarm-l395-math-nest-power-tower-radial.
 
 - 2027-01-02: ported swarm-l244 attention entropy collapse guard to main with CUDA build + link-check green ([docs/ATTN_ENTROPY_COLLAPSE_GUARD.md](docs/ATTN_ENTROPY_COLLAPSE_GUARD.md)).
+- 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+- 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+
+- 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
+
+- 2027-01-02: folded into main: swarm-l394-math-nest-tangent-flow-fix, swarm-l408-port-bda5efe8, swarm-l397-math-ball-vae-kl-latent-fix.
+
+- 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
+
+- 2027-01-02: the CUDA trainer accepts the combined all-on default preset (Huginn, loops, LoxoRel, MP-2S, Einstein/Lorentz readout, curvature MoE, geodesic decode, shell router). Lorentz mix/backward and the MP-2S host helpers live in their own translation units so libwubu_gpu.a can link them, and scripts/build_wubu_gpu.sh pulls transitive host helpers automatically. Gate: make cuda_all_on_support (predicate accepts the tiny all-on preset) and scripts/build_wubu_gpu.sh --mode cuda (test_wubu_gpu_backend links). Device runtime and CUDA/CPU parity are not verified on this CPU box.
+- 2027-01-02: folded into main: swarm-l441-math-nest-power-tower-radial-fix, swarm-l445-math-euclidparam-embeddings, swarm-l443-port-4da7ee16.
+
+- 2027-01-02: folded into main: carry/287fd037fe.
+
+- 2027-01-02: folded into main: carry/770b0f9989.
+
+- 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.

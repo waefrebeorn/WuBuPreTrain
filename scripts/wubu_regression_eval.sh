@@ -2922,6 +2922,10 @@ gate_AU() {
   local out="${GATE_TMP}/mother_seed_live.out"
   local pyout="${GATE_TMP}/dory_live_selftest.json"
   reset_test_scratch
+  # Never trust an mtime-cached test object here: a stale test_mother_seed_live.o
+  # from another worktree made Gate AU run the pre-fix reference and fail the
+  # matched-control parity check. Recompile this TU from the checked-out source.
+  rm -f obj/std/tests/test_mother_seed_live.o
   make -j"$NPROC" test_mother_seed_live >"$log" 2>&1
   local build_rc=$?
   if [ "$build_rc" -ne 0 ]; then
@@ -5269,18 +5273,17 @@ gate_EH() {
   fi
 }
 
-gate_FN() {
-  gate_begin FN local
-  local log="${GATE_TMP}/fn.log"
+gate_EJ() {
+  gate_begin EJ local
+  local log="${GATE_TMP}/ej.log"
   reset_test_scratch
-  if make -j"$NPROC" test_radial_tower >"$log" 2>&1 \
-     && taskset -c 0 ./test_radial_tower >>"$log" 2>&1 \
-     && grep -q "^pass=" "$log" \
-     && grep -q "^fail=0$" "$log"; then
-    gate_pass "Gate FN: power-tower radial positional encoding bounds, monotone rho_k, finite-difference backward (feature and learned control), live-path gradient, zero-projection identity and checkpoint roundtrip passed" FN
+  if make -j"$NPROC" test_ball_attn_agg >"$log" 2>&1 \
+     && taskset -c 0 ./test_ball_attn_agg >>"$log" 2>&1 \
+     && grep -qE "^test_ball_attn_agg: ([3-9][0-9]|[1-9][0-9][0-9]) passed, 0 failed" "$log"; then
+    gate_pass "Gate EJ: ball-attention gyromidpoint aggregation forward/backward FD, step parity, default-on and checkpoint round-trip passed" EJ
   else
     tail -n 40 "$log" >&2 || true
-    gate_fail FN "Gate FN: power-tower radial positional encoding regression failed" E_RADIAL_TOWER
+    gate_fail EJ "Gate EJ: ball-attention gyromidpoint aggregation regression failed" E_BALL_ATTN_AGG
   fi
 }
 
@@ -5296,14 +5299,14 @@ gate_EF() {
   fi
 }
 
-gate_EJ() {
-  gate_begin EJ local
+gate_EP() {
+  gate_begin EP local
   local log="${GATE_TMP}/gpu_link_gate.log"
   if bash tests/test_gpu_link_gate.sh >"$log" 2>&1 && grep -q "^RESULT pass=.* fail=0$" "$log"; then
-    gate_pass "Gate EJ: GPU link gate fails closed on zero host symbols, rejects missing/non-T helpers, resolves T TUs with archive flags, standalone self-test, trunk gate refusal (G5)" EJ
+    gate_pass "Gate EP: GPU link gate fails closed on zero host symbols, rejects missing/non-T helpers, resolves T TUs with archive flags, standalone self-test, trunk gate refusal (G5)" EP
   else
     tail -n 60 "$log" >&2 || true
-    gate_fail EJ "Gate EJ: GPU link gate regression failed" E_GPU_LINK_GATE
+    gate_fail EP "Gate EP: GPU link gate regression failed" E_GPU_LINK_GATE
   fi
 }
 
@@ -5340,6 +5343,33 @@ gate_EN() {
   else
     tail -n 40 "$log" >&2 || true
     gate_fail EN "Gate EN: tangent flow regression failed" E_TANGENT_FLOW
+  fi
+}
+
+gate_FN() {
+  gate_begin FN local
+  local log="${GATE_TMP}/fn.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_radial_tower >"$log" 2>&1 \
+     && taskset -c 0 ./test_radial_tower >>"$log" 2>&1 \
+     && grep -q "^pass=" "$log" \
+     && grep -q "^fail=0$" "$log"; then
+    gate_pass "Gate FN: power-tower radial positional encoding bounds, monotone rho_k, finite-difference backward (feature and learned control), live-path gradient, zero-projection identity and checkpoint roundtrip passed" FN
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FN "Gate FN: power-tower radial positional encoding regression failed" E_RADIAL_TOWER
+  fi
+}
+
+gate_EQ() {
+  gate_begin EQ local
+  local log="${GATE_TMP}/fn.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_memory >"$log" 2>&1 && ./test_ball_memory >>"$log" 2>&1; then
+    gate_pass "Gate EQ: Poincare ball memory index tree/kmeans/kNN ordering and factual recall eval passed" EQ
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EQ "Gate EQ: ball memory index regression failed" E_BALL_MEMORY
   fi
 }
 
@@ -6167,11 +6197,11 @@ gate_EO() {
   gate_begin EO local
   local log="${GATE_TMP}/fn.log"
   reset_test_scratch
-  if make -j"$NPROC" test_ball_memory >"$log" 2>&1 && ./test_ball_memory >>"$log" 2>&1; then
-    gate_pass "Gate EO: Poincare ball memory index tree/kmeans/kNN ordering and factual recall eval passed" EO
+  if make -j"$NPROC" test_sdft >"$log" 2>&1 && ./test_sdft >>"$log" 2>&1; then
+    gate_pass "Gate EO: on-policy self-distillation reverse-KL descent, iSDFT information budget, ICL probe and SDFT/iSDFT gated fallback passed" EO
   else
     tail -n 40 "$log" >&2 || true
-    gate_fail EO "Gate EO: ball memory index regression failed" E_BALL_MEMORY
+    gate_fail EO "Gate EO: SDFT/iSDFT self-distillation regression failed" E_SDFT
   fi
 }
 
@@ -6190,6 +6220,19 @@ gate_EG() {
   fi
 }
 
+gate_GI() {
+  gate_begin GI local
+  local log="${GATE_TMP}/gi.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_vae >"$log" 2>&1 && ./test_ball_vae >>"$log" 2>&1 \
+     && python3 tests/test_ball_vae_contract.py >>"$log" 2>&1; then
+    gate_pass "Gate GI: hyperbolic VAE on-ball samples, sigma spread, Poincare KL invariants, bottleneck finite-difference gradient, live --ball-vae wiring and CUDA mean-path contract passed" GI
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail GI "Gate GI: hyperbolic VAE / Poincare KL regression failed" E_BALL_VAE
+  fi
+}
+
 gate_EI() {
   gate_begin EI local
   local log="${GATE_TMP}/gpu_link_gate.log"
@@ -6203,16 +6246,16 @@ gate_EI() {
 
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [EI]="" [EJ]="" [EL]="" [EM]="" [EN]="" [EO]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [GI]="" [EQ]="" [EI]="" [EJ]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [FE]="" [FH]="" [FI]="" [FN]="" [FJ]="" [FK]="" [FL]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
+  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [FM]="" [FN]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL FM EH EI EJ EK EL EM EN FN EO)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL FM EH EI EJ EK EL EM EN FN EO)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ EK EL EM EN EO EQ FM EP FN GI)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ EK EL EM EN EO EQ FM EP FN GI)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do
@@ -6245,14 +6288,40 @@ run_gate() {
   fi
 }
 
+GATE_EXCLUSIVE_IDS=(S AF AI)
+gate_requires_exclusive_cpu() {
+  local candidate="$1" gate
+  for gate in "${GATE_EXCLUSIVE_IDS[@]}"; do
+    if [ "$gate" = "$candidate" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 PENDING=("${SCHEDULE_ORDER[@]}")
 INFLIGHT=0
+EXCLUSIVE_INFLIGHT=0
 while [ "${#PENDING[@]}" -gt 0 ] || [ "$INFLIGHT" -gt 0 ]; do
   NEXT_PENDING=()
+  DRAIN_FOR_EXCLUSIVE=0
   for gate_id in "${PENDING[@]}"; do
     if [ "$INFLIGHT" -lt "$CFG_WORKERS" ] && deps_done "$gate_id"; then
+      if gate_requires_exclusive_cpu "$gate_id"; then
+        if [ "$INFLIGHT" -gt 0 ]; then
+          NEXT_PENDING+=("$gate_id")
+          DRAIN_FOR_EXCLUSIVE=1
+          continue
+        fi
+      elif [ "$EXCLUSIVE_INFLIGHT" -eq 1 ] || [ "$DRAIN_FOR_EXCLUSIVE" -eq 1 ]; then
+        NEXT_PENDING+=("$gate_id")
+        continue
+      fi
       run_gate "$gate_id" &
       INFLIGHT=$((INFLIGHT + 1))
+      if gate_requires_exclusive_cpu "$gate_id"; then
+        EXCLUSIVE_INFLIGHT=1
+      fi
     else
       NEXT_PENDING+=("$gate_id")
     fi
@@ -6263,6 +6332,9 @@ while [ "${#PENDING[@]}" -gt 0 ] || [ "$INFLIGHT" -gt 0 ]; do
   fi
   wait -n || true
   INFLIGHT=$((INFLIGHT - 1))
+  if [ "$EXCLUSIVE_INFLIGHT" -eq 1 ]; then
+    EXCLUSIVE_INFLIGHT=0
+  fi
 done
 wait || true
 

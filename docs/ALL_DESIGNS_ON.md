@@ -40,6 +40,8 @@ reported evidence, not as a gate.
 | Poincare-ball InfoNCE/SupCon auxiliary loss | `--ball-infonce-weight 0.05 --ball-infonce-temp 0.2 --ball-infonce-stride 8` | ON (`0.05`, `0.2`, `8`) | final RMSNorm states, CPU+CUDA | deterministic gate EH passes; GPU A/B queued (`docs/BALL_INFONCE.md`) |
 | On-manifold ball flow matching aux | `--ball-flow-weight` / `ball_flow_weight` | ON (`0.02`, steps 4, noise 0.05) | hidden-state aux, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_FLOW_MATCHING.md`) |
 | Power-tower iterated-log radial positional encoding | `--radial-tower 1` / `radial_tower`, `radial_tower_levels` | ON (`1`, levels `4`); `2` = learned positional-embedding control, `0` = off | token input of the nested stack, CPU+CUDA (backward, checkpoint KV + tensors) | UNMEASURED; GPU A/B queued under docs/NOW.md needs-gpu (`docs/RADIAL_TOWER.md`) |
+| Gyromidpoint ball-attention value aggregation | `--ball-attn-agg gyromid\|tangent` / `attn_agg` | ON (`1` gyromid; `0` keeps the tangent control) | attention value aggregation, CPU+CUDA | wired + FD gate EJ; GPU A/B queued under `docs/NOW.md` needs-gpu (`docs/BALL_ATTN_AGG.md`) |
+| Hyperbolic VAE bottleneck + Poincare KL | `--ball-vae-weight` / `ball_vae_weight`, `--ball-vae-sigma` / `ball_vae_sigma` | ON (`0.01`, sigma `0.05`) | final hidden-state reparameterization + KL, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_VAE.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own
@@ -210,3 +212,30 @@ the layer-family round-trip.
 wubu_load_with_all_designs (used by --resume) now also enables ball hops (+window/tau/geo), the entailment-cone aux loss, ball-flow matching and EuclidParam embed/readout, raises n_loops to the preset value when it is below 2 on a model with at least 3 layers so Huginn is not auto-disabled, and the checkpoint loader no longer lets stored mobius_proj / einstein_readout keys override the migration config. Gate: tests/test_all_designs_on.c case 5.
 
 Lorentz readout under geodesic shared decoding: with no separate lm_head, the Lorentz branch scores against the shared tok_emb table (mapped by EuclidParam embed when that flag is on) and its row gradients accumulate into tok_emb. Regression: test_all_designs_on case 6.
+## Live streaming parity with all designs on (2027-01-01, G5)
+
+With all designs on by default the sequence path (`wubu_seq_logits`) and the
+streaming path (`wubu_step_token`) disagreed, so the Gate P Omni live probes
+reported `passed=False` despite passing SNR/PSNR (`logits_parity_max_abs`
+0.494 wav / 0.532 rgb vs the 1e-3 contract).
+
+`wubu_step_token` now mirrors the sequence path for every design that changes
+the per-layer forward:
+
+- Ball-SSM layers (`ssm_mask`) run the same recurrence per token
+  (`wubu_ball_ssm_step` / new `wubu_ball_ssm_nested_step`) on persistent
+  per-slot state in `WuBuState`, using the same residual position as the
+  sequence path.
+- Curvature-MoE layers (`curv_moe_experts`) pass a real cache pointer and use
+  the same `hyp_rmsnorm` input normalization as the sequence path.
+- Product-head-split heads (`product_head_split`) pin the Euclidean readout
+  curvature `c_h = 1e-9` in the streaming readout loop, as the sequence path
+  does.
+- Causal multi-hop message passing (`ball_hops`) is applied to a bounded
+  causal embedding window (`hops * ball_hop_window + 1` rows, 3 rows = 768 B at
+  d=64) instead of being skipped in the step path.
+
+Measured (tiny preset, seed 42, 16 tokens): stream/seq `logits_parity_max_abs`
+0.356 -> 4.77e-7; Gate P Omni probes wav 0.494 -> 1.07e-4, rgb 0.532 -> 9.54e-7
+(threshold 1e-3 unchanged). `test_omni_bridge` 30/0, `test_ball_ssm` 267/0,
+`test_standards_gate` 71/71.
