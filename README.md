@@ -1,6 +1,7 @@
 
 
 2027-01-02: G1 causal ELU+1 linear attention (`--linear-attn-mask`, ALL-ON default; CPU+CUDA + decode state + analytic backward, Gate FQ 130/0; GPU A/B queued in docs/NOW.md) — [docs/HYP_LINEAR_ATTENTION.md](docs/HYP_LINEAR_ATTENTION.md).
+- 2027-01-02: G2 checkpoint shard transport lands: `wubu_fast --shard-split/--shard-verify` (64 MiB default, WuBuCore SHA-256 + PennyChain Merkle root, ordered shard list and leaf proofs in the hive manifest); the hive node verifies each shard before commit, rejects corrupt shards 100% and resumes an interrupted transfer without re-fetching verified shards — [`docs/HIVE_NODE.md`](docs/HIVE_NODE.md).
 
 - 2027-01-02: The CUDA build now links host helpers called directly by the GPU backend as well as helpers called by device kernels. Trunk integration batches compatible finished changes, retries lanes refused before the checkpoint-loading fix, and preserves registry entries and independent additions during merges.
 
@@ -1215,3 +1216,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l629-math-ssm-attn-layer-schedule, swarm-l611-math-riem-adam-all-matrices-fix, swarm-l625-math-hyp-linear-attention-context.
 
 - 2027-01-02: folded into main: carry/a878d00372.
+- 2027-01-02: folded into main: swarm-l651-math-pennychain-shard-manifest.

@@ -380,3 +380,4 @@
 - 2027-01-02: folded into main: swarm-l629-math-ssm-attn-layer-schedule, swarm-l611-math-riem-adam-all-matrices-fix, swarm-l625-math-hyp-linear-attention-context.
 
 - 2027-01-02: folded into main: carry/a878d00372.
+- 2027-01-02: folded into main: swarm-l651-math-pennychain-shard-manifest.

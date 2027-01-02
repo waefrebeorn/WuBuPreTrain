@@ -19,6 +19,7 @@
 #include "wubu_physics_scale.h"
 #include "wubu_ball_lora.h"
 #include "wubu_wizard_shard.h"
+#include "wubu_ckpt_shard.h"
 #include "wubu_mother_seed_live.h"
 #include "wubu_ball_ttc.h"
 #include "wubu_curriculum.h"
@@ -69,6 +70,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <errno.h>
 
 static void continual_apply_hebb_cli(WuBuContinualCfg *ccfg, bool enabled,
                                      const char *hebb_path, double lr,
@@ -3352,6 +3355,8 @@ static void print_usage(const char *prog)
            "             [--eval-stride N] [--sweep-loops] [--slop-gate] [--scorecard-json <out.json>] [--mmap-load]\n"
            "             [--linsep-shell-router]  (off by default; probes the fixed Poincare scorer)\n"
            "             [--shell-router --shell-router-bias F]  (opt-in live router; off by default)\n", prog);
+    printf("  Shard:  %s --shard-split <ckpt.wubu> [--shard-bytes N] [--shard-dir DIR] [--shard-manifest OUT.json]\n", prog);
+    printf("          %s --shard-verify <manifest.json> [--shard-dir DIR] [--shard-out <reassembled.wubu>]\n", prog);
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
            "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
@@ -6095,6 +6100,82 @@ static int wubu_cli_linsep_shell_router(const WuBuModel *m, const char *text_pat
     return rc;
 }
 
+static void wubu_shard_default_dir(const char *path, char *out, size_t cap)
+{
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    if (slash && slash != path) {
+        size_t len = (size_t)(slash - path);
+        if (len >= cap) len = cap - 1u;
+        memcpy(out, path, len);
+        out[len] = '\0';
+    } else if (slash == path) {
+        snprintf(out, cap, "/");
+    } else {
+        snprintf(out, cap, ".");
+    }
+}
+
+static int wubu_run_ckpt_shard_split(const char *path, const char *dir,
+                                     const char *manifest_path, uint64_t shard_bytes)
+{
+    if (!path) return 2;
+    char out_dir[1024];
+    if (dir && dir[0]) snprintf(out_dir, sizeof(out_dir), "%s", dir);
+    else wubu_shard_default_dir(path, out_dir, sizeof(out_dir));
+    uint64_t sb = shard_bytes ? shard_bytes : WUBU_CKPT_SHARD_DEFAULT_BYTES;
+    WuBuCkptShardPlan plan;
+    if (wubu_ckpt_shard_split_file(path, sb, out_dir, &plan) != 0) {
+        fprintf(stderr, "ERROR: shard split failed for %s (shard_bytes=%llu)\n",
+                path, (unsigned long long)sb);
+        return 1;
+    }
+    char mpath[2048];
+    const char *mp = manifest_path;
+    if (!mp || !mp[0]) {
+        snprintf(mpath, sizeof(mpath), "%s/%s.shards.json", out_dir, plan.file_name);
+        mp = mpath;
+    }
+    if (wubu_ckpt_shard_write_manifest(mp, &plan) != 0) {
+        fprintf(stderr, "ERROR: cannot write shard manifest %s\n", mp);
+        wubu_ckpt_shard_plan_free(&plan);
+        return 1;
+    }
+    printf("[WuBu shard] split file=%s file_bytes=%llu shards=%llu shard_bytes=%llu "
+           "root=%s file_sha256=%s dir=%s manifest=%s\n",
+           path, (unsigned long long)plan.file_bytes,
+           (unsigned long long)plan.count,
+           (unsigned long long)plan.shard_bytes, plan.merkle_root,
+           plan.file_sha256, out_dir, mp);
+    wubu_ckpt_shard_plan_free(&plan);
+    return 0;
+}
+
+static int wubu_run_ckpt_shard_verify(const char *manifest_path, const char *dir,
+                                      const char *out_path)
+{
+    if (!manifest_path) return 2;
+    char shard_dir[1024];
+    if (dir && dir[0]) snprintf(shard_dir, sizeof(shard_dir), "%s", dir);
+    else wubu_shard_default_dir(manifest_path, shard_dir, sizeof(shard_dir));
+    WuBuCkptShardPlan plan;
+    if (wubu_ckpt_shard_read_manifest(manifest_path, &plan) != 0) {
+        fprintf(stderr, "ERROR: invalid shard manifest %s\n", manifest_path);
+        return 1;
+    }
+    if (wubu_ckpt_shard_verify_dir(shard_dir, &plan, out_path) != 0) {
+        fprintf(stderr, "ERROR: shard verification failed manifest=%s dir=%s\n",
+                manifest_path, shard_dir);
+        wubu_ckpt_shard_plan_free(&plan);
+        return 1;
+    }
+    printf("[WuBu shard] verified shards=%llu root=%s file_sha256=%s dir=%s%s%s\n",
+           (unsigned long long)plan.count, plan.merkle_root, plan.file_sha256,
+           shard_dir, out_path && out_path[0] ? " out=" : "",
+           out_path && out_path[0] ? out_path : "");
+    wubu_ckpt_shard_plan_free(&plan);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *train_path   = NULL;
@@ -6505,6 +6586,12 @@ int main(int argc, char **argv)
     uint32_t kvfs_bench_topk          = 4u;
     uint32_t kvfs_pager_quant         = WUBU_KVFS_PAGER_QUANT_INT8;
     const char *kvfs_pager_ckpt       = NULL;
+    const char *shard_split_path      = NULL;
+    const char *shard_verify_path     = NULL;
+    const char *shard_dir             = NULL;
+    const char *shard_out_path        = NULL;
+    const char *shard_manifest_path   = NULL;
+    uint64_t    shard_bytes           = 0;
     bool     stream_gen               = false;
     uint32_t output_ring_slots        = 1024u;
     /* G7 long-output decode controls (all off by default). */
@@ -8988,6 +9075,19 @@ int main(int argc, char **argv)
             int v = atoi(argv[++i]);
             bitball_batch = (v > 0) ? (uint32_t)v : 1u;
         }
+        else if (strcmp(argv[i], "--shard-split") == 0 && i + 1 < argc) shard_split_path = argv[++i];
+        else if (strcmp(argv[i], "--shard-verify") == 0 && i + 1 < argc) shard_verify_path = argv[++i];
+        else if (strcmp(argv[i], "--shard-dir") == 0 && i + 1 < argc) shard_dir = argv[++i];
+        else if (strcmp(argv[i], "--shard-out") == 0 && i + 1 < argc) shard_out_path = argv[++i];
+        else if (strcmp(argv[i], "--shard-manifest") == 0 && i + 1 < argc) shard_manifest_path = argv[++i];
+        else if (strcmp(argv[i], "--shard-bytes") == 0 && i + 1 < argc) {
+            long long sb = atoll(argv[++i]);
+            if (sb < 0) {
+                fprintf(stderr, "ERROR: --shard-bytes must be >= 0\n");
+                return 2;
+            }
+            shard_bytes = (uint64_t)sb;
+        }
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc)         seed         = (uint64_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--fastgemm") == 0)                     fastgemm_cli = true;
         else if (strcmp(argv[i], "--flex-train") == 0)                   flex_train_cli = true;
@@ -9006,6 +9106,14 @@ int main(int argc, char **argv)
             print_usage(argv[0]);
             return 0;
         }
+    }
+
+    if (shard_split_path) {
+        return wubu_run_ckpt_shard_split(shard_split_path, shard_dir,
+                                         shard_manifest_path, shard_bytes);
+    }
+    if (shard_verify_path) {
+        return wubu_run_ckpt_shard_verify(shard_verify_path, shard_dir, shard_out_path);
     }
 
     /* Global CLI bounds: reject values that would UB (e.g. negative token
@@ -10742,6 +10850,22 @@ int main(int argc, char **argv)
                                                     hyper_rl_kl_beta, hyper_rl_temperature,
                                                     save_path, save_explicit, save_opt);
             if (hrc != 0) rc = 1;
+        }
+        if (rc == 0 && shard_bytes > 0 && save_path && save_path[0] &&
+            access(save_path, F_OK) == 0) {
+            char shard_dir_save[2048];
+            char shard_manifest_save[2048];
+            snprintf(shard_dir_save, sizeof(shard_dir_save), "%s.shards", save_path);
+            snprintf(shard_manifest_save, sizeof(shard_manifest_save),
+                     "%s.shards.json", save_path);
+            if (mkdir(shard_dir_save, 0755) != 0 && errno != EEXIST) {
+                fprintf(stderr, "ERROR: cannot create shard dir %s\n", shard_dir_save);
+                rc = 1;
+            } else if (wubu_run_ckpt_shard_split(save_path, shard_dir_save,
+                                                 shard_manifest_save,
+                                                 shard_bytes) != 0) {
+                rc = 1;
+            }
         }
         if (teacher_loaded) wubu_free(&teacher_model);
         wubu_free(&m);
