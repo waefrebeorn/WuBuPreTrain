@@ -3,6 +3,7 @@
  * block GEMM against the explicit real 4x4 control, plus backward FD.
  */
 #include "wubu_complex_block.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -205,6 +206,37 @@ int main(void)
     }
 
     free(bw); free(bx); free(by); free(bw_dense);
+
+    /* Live-model wiring: default ON and gradients reach the block. */
+    WuBuConfig mcfg = wubu_preset(WUBU_SCALE_TINY);
+    mcfg.n_layers = 1u;
+    mcfg.d_model = 32u;
+    mcfg.n_heads = 4u;
+    mcfg.d_ff = 64u;
+    mcfg.ctx_len = 8u;
+    mcfg.attn_window = 8u;
+    mcfg.ssm_mask = 0u;
+    mcfg.curv_moe_experts = 0u;
+    WuBuModel model;
+    memset(&model, 0, sizeof(model));
+    int mrc = wubu_init(&model, &mcfg, 0xC0FFEEULL);
+    CHECK(mrc == 0, "model init rc %d", mrc);
+    CHECK(model.lo_complex_q != SIZE_MAX, "complex-block query block allocated");
+    if (mrc == 0 && model.lo_complex_q != SIZE_MAX) {
+        double *mgrad = (double *)calloc(model.n_params, sizeof(double));
+        uint8_t toks[8];
+        for (size_t i = 0; i < 8u; i++) toks[i] = (uint8_t)(1u + i * 7u);
+        double mloss = wubu_seq_forward_backward(&model, toks, 8u, mgrad, NULL);
+        CHECK(isfinite(mloss), "model loss finite %.6f", mloss);
+        double cg = 0.0;
+        const size_t ncw = wubu_complex_block_weight_count(32u, 32u);
+        for (size_t i = 0; i < ncw; i++)
+            cg += fabs(mgrad[model.off_layers + model.lo_complex_q + i]);
+        CHECK(cg > 1e-12, "complex-block query receives gradient %.3e", cg);
+        free(mgrad);
+    }
+    wubu_free(&model);
+
     free(w); free(x); free(y); free(y_ref);
     free(dx); free(dx_ref); free(dw); free(dw_ref); free(dy);
     printf("complex_block gate: %d passed, %d failed\n", g_pass, g_fail);

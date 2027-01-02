@@ -124,6 +124,7 @@ typedef struct WuBuConfig {
     uint32_t orth_inject;           /* 0=additive loop x0 inject, 1=Gram-Schmidt orthogonal inject */
     uint32_t res_init_scale;        /* 0=default, 1=1/sqrt(2*L) depth scale, 2=zero-init residual out */
     uint32_t attn_qk_norm;          /* 0=off, 1=per-head RMS QK-Norm with learnable qk_scale[H] */
+    uint32_t complex_block;         /* 0=off, 1=fused 2x2 complex-block query projection (default on) */
     float    attn_score_softcap;    /* 0=off, >0=tanh score softcap in Atomic Ball Attention */
     uint32_t head_gate;             /* 0=off, 1=data-dependent sigmoid per-head hyperbolic readout gate */
     uint32_t value_res;             /* 0=off, 1=ResFormer value residual from layer 0 readout */
@@ -401,6 +402,8 @@ typedef struct WuBuModel {
     size_t         lo_tangent_flow;
     /* Per-layer level descriptor / spread parameter block (SIZE_MAX when off) */
     size_t         lo_nest_desc;
+    /* Per-layer fused 2x2 complex-block query projection (SIZE_MAX when off) */
+    size_t         lo_complex_q;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */
