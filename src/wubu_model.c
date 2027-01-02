@@ -8575,6 +8575,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         free(ball_infonce_dh);
+        wubu_multihop_cache_free(hop_cache);
         if (owns_buf) free(buf);
         BLT_PATCH_FREE();
         return forward_finite ? total_all : -2.0;
@@ -10335,7 +10336,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     free(mtp_buf);
     free(enc_work);
     if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
-        if (owns_buf) free(buf);
+    free(ball_infonce_dh);
+    if (owns_buf) free(buf);
     BLT_PATCH_FREE();
     if (!isfinite(total_all) || !wubu_double_span_finite(grad_accum, m->n_params)) return -2.0;
     if (out_max_ball_norm2 && (!isfinite(*out_max_ball_norm2) || *out_max_ball_norm2 >= 1.0)) return -2.0;
