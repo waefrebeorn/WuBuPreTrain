@@ -336,3 +336,5 @@
 - 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
 
 - 2027-01-02: folded into main: carry/78e60a0650.
+
+- 2027-01-02: folded into main: swarm-l454-port-b04b6ea4, swarm-l473-port-ed5ef936.
