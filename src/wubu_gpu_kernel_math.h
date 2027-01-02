@@ -1456,6 +1456,61 @@ WUBU_KMATH_QUAL double wubu_kmath_ball_contract_bwd(double grad, double coord,
     return scale * (grad - u * udot);
 }
 
+/* Per-level low-rank tangent flow field F(v) = v + gain * MLP(v).
+ * z = W_down v + b_down, h = silu(z), MLP(v) = W_up h + b_up.
+ * These helpers are the exact arithmetic the CUDA kernels run, and the host
+ * parity gate replays the kernel loop over them to check CPU/CUDA parity. */
+WUBU_KMATH_QUAL double wubu_kmath_tf_act(double z)
+{
+    double sg = 1.0 / (1.0 + exp(-z));
+    return z * sg;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_tf_act_grad(double z)
+{
+    double sg = 1.0 / (1.0 + exp(-z));
+    return sg * (1.0 + z * (1.0 - sg));
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_tf_z(const float *row, const float *x,
+                                       double bias, size_t D)
+{
+    double z = bias;
+    for (size_t k = 0; k < D; k++) z += (double)row[k] * (double)x[k];
+    return z;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_tf_dhd(const float *w2, size_t R, size_t a,
+                                         const float *dy, size_t D)
+{
+    double dhd = 0.0;
+    for (size_t j = 0; j < D; j++) dhd += (double)w2[j * R + a] * (double)dy[j];
+    return dhd;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_tf_y(double xj, const float *row,
+                                       const float *h, double bias, size_t R,
+                                       float gain)
+{
+    double acc = bias;
+    for (size_t a = 0; a < R; a++) acc += (double)row[a] * (double)h[a];
+    return (double)xj + (double)gain * acc;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_tf_gz(double gain, double actg, double dhd)
+{
+    return (double)gain * actg * dhd;
+}
+
+WUBU_KMATH_QUAL double wubu_kmath_tf_dv(double dyk, const float *w1,
+                                        const float *gz, size_t R, size_t D,
+                                        size_t k)
+{
+    double acc = dyk;
+    for (size_t a = 0; a < R; a++) acc += (double)w1[a * D + k] * (double)gz[a];
+    return acc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Host row-level drivers (parity gate only; never compiled into device code) */
 /* ------------------------------------------------------------------------- */

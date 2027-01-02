@@ -1318,17 +1318,14 @@ __global__ void wubu_t_tangent_flow_fwd_kernel(const float *x, float *y,
     const float *b2 = w2 + D * R;
     for (size_t a = (size_t)threadIdx.x; a < R; a += (size_t)blockDim.x) {
         const float *row = w1 + a * D;
-        double z = (double)b1[a];
-        for (size_t k = 0; k < D; k++) z += (double)row[k] * (double)xp[k];
-        double sg = 1.0 / (1.0 + exp(-z));
-        tf_sh[a] = (float)(z * sg);
+        double z = wubu_kmath_tf_z(row, xp, (double)b1[a], D);
+        tf_sh[a] = (float)wubu_kmath_tf_act(z);
     }
     __syncthreads();
     for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
         const float *row = w2 + j * R;
-        double acc = (double)b2[j];
-        for (size_t a = 0; a < R; a++) acc += (double)row[a] * (double)tf_sh[a];
-        yp[j] = (float)((double)xp[j] + (double)gain * acc);
+        yp[j] = (float)wubu_kmath_tf_y((double)xp[j], row, tf_sh,
+                                       (double)b2[j], R, gain);
     }
 }
 
@@ -1350,14 +1347,11 @@ __global__ void wubu_t_tangent_flow_bwd_kernel(const float *x, float *dy,
     float *dp = dy + r * D;
     for (size_t a = (size_t)threadIdx.x; a < R; a += (size_t)blockDim.x) {
         const float *row = w1 + a * D;
-        double z = (double)b1[a];
-        for (size_t k = 0; k < D; k++) z += (double)row[k] * (double)xp[k];
-        double sg = 1.0 / (1.0 + exp(-z));
-        h[a] = (float)(z * sg);
-        double dhd = 0.0;
-        for (size_t j = 0; j < D; j++) dhd += (double)w2[j * R + a] * (double)dp[j];
-        double actg = sg * (1.0 + z * (1.0 - sg));
-        gz[a] = (float)((double)gain * actg * dhd);
+        double z = wubu_kmath_tf_z(row, xp, (double)b1[a], D);
+        h[a] = (float)wubu_kmath_tf_act(z);
+        double dhd = wubu_kmath_tf_dhd(w2, R, a, dp, D);
+        gz[a] = (float)wubu_kmath_tf_gz((double)gain,
+                                        wubu_kmath_tf_act_grad(z), dhd);
     }
     __syncthreads();
     if (grad_raw) {
@@ -1380,9 +1374,7 @@ __global__ void wubu_t_tangent_flow_bwd_kernel(const float *x, float *dy,
     }
     __syncthreads();
     for (size_t k = (size_t)threadIdx.x; k < D; k += (size_t)blockDim.x) {
-        double acc = (double)dp[k];
-        for (size_t a = 0; a < R; a++) acc += (double)w1[a * D + k] * (double)gz[a];
-        dp[k] = (float)acc;
+        dp[k] = (float)wubu_kmath_tf_dv((double)dp[k], w1, gz, R, D, k);
     }
 }
 
