@@ -88,10 +88,11 @@ optimizer per seed; arms differ ONLY in `--tangent-flow` vs
 Held-out per-domain BPC on `data/wubu_val.txt` and a fixed FineWeb slice,
 plus the `scripts/wubu_efficiency_pareto.py` ledger (params, resident/disk
 bytes, energy/token, latency/token). Win threshold: mean paired BPC delta
-`<= -0.005`, 95% CI upper bound `< 0`, no domain worse than `+0.010`, `max_bn2
+`<= -0.008`, 95% CI upper bound `< 0`, no domain worse than `+0.008`, `max_bn2
 < 0.95`, no Pareto regression at matched active compute.
 Runner: `scripts/wubu_tangent_flow_ab.py` (mirrors the nest-descriptor A/B
-runner). Exact commands are in `docs/NOW.md` under `## needs-gpu`.
+runner), which fails closed unless the train/val/domain paths exist. Exact
+commands are in `docs/NOW.md` under `## needs-gpu`.
 
 ## Test-objective alignment (all-on ball-VAE)
 
@@ -103,6 +104,14 @@ sampled latent, so comparing the analytic training gradient against the eval
 loss gave a spurious mismatch (`loss 5.805939 vs 5.607298`); the mismatch is
 the same one documented for the Lorentz mix/scale FD gate. The VAE noise seed
 is derived from `m->step`, so the training objective is deterministic across
-finite-difference probes. With both sides on the training objective the gate
-passes: `PASS model_wiring`.
+finite-difference probes.
+
+The gate validates the objective on three independent axes instead of
+comparing one call form against itself: (a) two fresh-scratch training-objective
+probes agree (probe determinism), (b) with the sampled ball-VAE bottleneck
+disabled (`ball_vae_weight = 0`) the gradient path and the forward-only eval
+path return the same loss, and (c) with the bottleneck on the sampled training
+objective differs from the eval mean, so the FD probe cannot fall back to the
+eval mean. The downstream FD gradient comparison is the actual analytic-vs-
+probe alignment check. Gate passes: `PASS model_wiring`.
 

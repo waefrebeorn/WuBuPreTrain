@@ -1179,6 +1179,7 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/cb883728be.
 
 - 2027-01-02: folded into main: carry/b0b3b3656d.
+- 2027-01-02: tangent-flow A/B review fixes: queued FineWeb domain uses the repo-relative `data/` path, the runner fails closed on missing inputs, the win threshold is restored to `-0.008`/`+0.008`, and the FD gate replaces the tautological loss-equality check with probe-determinism + cross-path objective-alignment checks ([docs/TANGENT_FLOW_FIELD.md](docs/TANGENT_FLOW_FIELD.md)).
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
 
 - 2027-01-02: folded into main: carry/1b7d8d9356.
