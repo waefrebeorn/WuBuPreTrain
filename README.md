@@ -1060,3 +1060,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/2b244722e7.
 
 - 2027-01-02: Gate AU forces recompile of test_mother_seed_live.o so stale cached objects cannot fail the matched-control parity check (70/0, control_bpc == ref_bpc).
+- 2027-01-02: Restored dropped regression gate ids (EJ EK FN EM EL EN) to GATE_ORDER/SCHEDULE_ORDER and registered EH in the header manifest so check_all_headers passes again.
