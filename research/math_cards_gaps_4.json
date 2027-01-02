@@ -1,0 +1,319 @@
+[
+  {
+    "id": "niah-significance-live-gate",
+    "goal": "G7",
+    "gap": "weakness.niah_live_significance",
+    "also_fixes": ["weakness.niah_live_recall"],
+    "title": "Length-upsampled continual pretraining with needle variants to clear NIAH recall at p <= 0.05",
+    "metric": "trained multi-needle NIAH recall at 1M tokens (target >= 0.90) with one-sided chance-test p <= 0.05",
+    "before": "recall 0.50, p unmeasured (docs/NOW.md; weakness stays CONFIRMED_WEAKNESS)",
+    "primary_endpoint": "weakness.niah_live_significance",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
+    "sources": [
+      {
+        "title": "Data Engineering for Scaling Language Models to 128K Context",
+        "url": "https://arxiv.org/html/2402.10171",
+        "hop": "length upsampling: 64% of the continual-pretraining mix at the target length, documents concatenated with explicit reset delimiters and packed in decreasing-length order, with a short-document floor kept in the mix"
+      },
+      {
+        "title": "From 128K to 4M: Efficient Training of Ultra-Long Context Large Language Models",
+        "url": "https://arxiv.org/html/2504.06214",
+        "hop": "progressive length schedule that ramps context in stages while keeping short-length replay in every stage, plus synthetic long-dependency data for retrieval-style tasks"
+      },
+      {
+        "title": "RULER: What's the Real Context Size of Your Long-Context Language Models?",
+        "url": "https://arxiv.org/abs/2404.06654",
+        "hop": "multi-needle and multi-hop variable-tracking synthetic task families at each length bucket, with exact-match scoring fixed before training"
+      },
+      {
+        "title": "Data Foundations of Long-Context Language Models: A Survey",
+        "url": "https://direct.mit.edu/tacl/article/doi/10.1162/TACL.a.775/137780/Data-Foundations-of-Long-Context-Language-Models-A",
+        "hop": "evaluation protocol: report retrieval accuracy per context length with a frozen seed set and a significance test against chance"
+      }
+    ],
+    "task": "Add a config-gated continued-pretraining stage (--longctx-stage, CPU+CUDA) that upsamples the long_context atlas domain to 64% of the stage mix at 32K and 16% at 128K, with document-reset bytes and a short-document replay floor. Generate multi-needle and multi-hop variable-tracking variants with a frozen seed set AND a disjoint evaluation seed set, train, then run the NIAH probe through wubu_fast on a real .wubu checkpoint and write the recall and one-sided p-value on the same report line that scripts/wubu_gap_ledger.py parses.",
+    "win_threshold": "NIAH recall >= 0.90 at p <= 0.05 on the held-out 1M probe with n >= 20 trials, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, matched tokens/params/seed against a control without the length-upsampling stage, AND overall held-out BPC paired delta (arm - control) 95% CI upper <= +0.005."
+  },
+  {
+    "id": "atlas-val-shards-materialized",
+    "goal": "G1",
+    "gap": "data_atlas.val_shards_present",
+    "also_fixes": ["domain_bpc.measured_domains"],
+    "title": "Materialize all 13 held-out atlas val shards and wire per-domain BPC into the ledger",
+    "metric": "atlas held-out val shards present on disk (0/13 -> 13/13) and atlas domains with a measured held-out BPC (0/13 -> 13/13)",
+    "before": "0/13 val shards present (data_atlas.val_shards_present fail), 0/13 domains measured",
+    "primary_endpoint": "data_atlas.val_shards_present",
+    "seeds": [42, 43, 44],
+    "scale_rung": "no training rung for the shard build; per-domain eval at the largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "Mixture of Data Experts: Optimizing Language Model Pre-training Data Mixtures",
+        "url": "https://aclanthology.org/2025.acl-long.1564.pdf",
+        "hop": "per-domain held-out loss is the objective for mixture weights, so every domain needs its own held-out shard before any mixture can be tuned"
+      },
+      {
+        "title": "ADMIRE-BayesOpt: Accelerated Data Mixture RE-weighting for Language Models with Bayesian Optimization",
+        "url": "https://arxiv.org/pdf/2508.11551",
+        "hop": "estimate the loss of each candidate mixture from per-source domain losses measured on held-out data rather than pooled loss"
+      },
+      {
+        "title": "Data Mixing Optimization for Supervised Fine-Tuning of Large Language Models",
+        "url": "https://arxiv.org/pdf/2508.11953",
+        "hop": "small-scale per-domain ablations predict which mixture rates transfer, which requires per-domain val shards at matched token counts"
+      }
+    ],
+    "task": "Run scripts/build_data_atlas.py --bytes 8192 (or the equivalent counted-in step) to materialize data/val/atlas_<domain>.txt for every atlas domain, verify the sha256 and byte count in data/atlas/atlas.json, then evaluate a trained checkpoint with --eval per domain into obj/gate/domain_bpc.json via scripts/data_cron.py --daily-bpc. Fail closed if any shard is missing or empty; keep per-domain BPC reporting (never pooled only).",
+    "win_threshold": "13/13 val shards present and 13/13 domains with a measured held-out BPC in obj/gate/domain_bpc.json, with per-domain BPC paired delta (arm - control) 95% CI upper <= +0.005 overall, 3 seeds 42/43/44 at the largest fitting scale-ladder rung at matched tokens."
+  },
+  {
+    "id": "math-construct-wire-drain",
+    "goal": "G1",
+    "gap": "math.unwired_or_missing_constructs",
+    "title": "Drain PRESENT-UNWIRED and MISSING math inventory constructs into config-gated live paths",
+    "metric": "PRESENT-UNWIRED + MISSING constructs across docs/math/*_INVENTORY.md (current count -> 0)",
+    "before": "ledger reports math.unwired_or_missing_constructs fail (count from docs/math/*_INVENTORY.md, non-zero)",
+    "primary_endpoint": "math.unwired_or_missing_constructs",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "HyperCore: The Core Framework for Building Hyperbolic Foundation Models with Comprehensive Modules",
+        "url": "https://arxiv.org/html/2504.08912v1",
+        "hop": "a module is only counted as supported when it has a live call site and a parity test; the framework exposes each layer as a configurable module rather than an unused export"
+      },
+      {
+        "title": "Lorentzian Residual Neural Networks",
+        "url": "https://arxiv.org/pdf/2412.14695",
+        "hop": "residual connections in the Lorentz model with an explicitly parameterised curvature, showing the residual update and its closed-form gradient that a wired layer needs"
+      },
+      {
+        "title": "Cartan Networks: Group theoretical Hyperbolic Deep Learning",
+        "url": "https://arxiv.org/html/2505.24353",
+        "hop": "group-structured hyperbolic layers with fixed closed-form maps so each construct is cheap and testable by finite differences"
+      }
+    ],
+    "task": "For each PRESENT-UNWIRED or MISSING row in docs/math/*_INVENTORY.md add a config flag (default ON per the all-designs rule), wire the construct into the CPU and CUDA live path, add a finite-difference gradient test and a numeric gate registering the construct as WIRED in the inventory manifest, then drain the count. Never flip a row to WIRED without a live call site.",
+    "win_threshold": "unwired_or_missing_constructs count -> 0 with per-construct FD gradient parity and gate pass, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, matched tokens/params with a control that leaves the construct off, AND overall held-out BPC paired delta 95% CI upper <= +0.005."
+  },
+  {
+    "id": "qwen-eval-live-checkpoint-runner",
+    "goal": "G1",
+    "gap": "qwen_eval.measured_benchmarks",
+    "title": "Run the Qwen-standard benchmark suite on a real wubu_fast checkpoint and record the baseline report",
+    "metric": "Qwen3 base-standard benchmarks measured in this worktree (0 -> reference count) on a real .wubu checkpoint",
+    "before": "checkpoints/qwen_baseline_report.json absent; 0 benchmarks measured through the live path",
+    "primary_endpoint": "qwen_eval.measured_benchmarks",
+    "seeds": [42, 43, 44],
+    "scale_rung": "eval only; largest fitting scale-ladder rung checkpoint (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "EleutherAI lm-evaluation-harness",
+        "url": "https://github.com/EleutherAI/lm-evaluation-harness",
+        "hop": "a fixed prompt template, few-shot count and metric per benchmark task, with the task definition pinned in config so scores are comparable across runs"
+      },
+      {
+        "title": "Establishing Reproducible Evaluation Protocols for Language Models",
+        "url": "https://aclanthology.org/2025.findings-naacl.282.pdf",
+        "hop": "report the protocol (shots, prompt template, normalization) next to the score; choices in how prompts are formatted account for large score differences"
+      },
+      {
+        "title": "BeyondBench: Contamination-Resistant Evaluation of Reasoning in Language Models",
+        "url": "https://arxiv.org/abs/2509.24210",
+        "hop": "freeze and hash evaluation shards before training and report held-out dynamic variants alongside static scores"
+      }
+    ],
+    "task": "Add a config-gated evaluation runner (scripts/wubu_qwen_eval.py --run --checkpoint <real .wubu>) that scores MMLU, GSM8K, HumanEval, IFEval, TriviaQA and the remaining QWEN3_0_6B_BASE reference rows through wubu_fast with a pinned few-shot/format protocol, hashes the eval shards, and writes checkpoints/qwen_baseline_report.json in the schema scripts/wubu_gap_ledger.py parses.",
+    "win_threshold": "all reference benchmarks measured on a real trained .wubu checkpoint through wubu_fast with pinned protocol and hash; 3 seeds 42/43/44 at the largest fitting scale-ladder rung, matched protocol, AND overall held-out BPC paired delta 95% CI upper <= +0.005 versus the same evaluation of the control."
+  },
+  {
+    "id": "qwen-eval-closure-recipe",
+    "goal": "G1",
+    "gap": "qwen_eval.unmeasured_benchmarks",
+    "title": "Close the Qwen-standard gap with a format-matched knowledge/reasoning mixture",
+    "metric": "Qwen3 base-standard benchmarks closed (unmeasured/behind rows -> 0 behind)",
+    "before": "all reference rows unmeasured; byte-level live model has no format-matched train path",
+    "primary_endpoint": "qwen_eval.unmeasured_benchmarks",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "SmolLM2: When Smol Goes Big - Data-Centric Training of a Small Language Model",
+        "url": "https://arxiv.org/pdf/2502.02737",
+        "hop": "stage the mixture: add specialised math, code and instruction datasets at the stage where generic data is insufficient, re-tuning mixture rates from small-scale ablations"
+      },
+      {
+        "title": "Phi-4 Technical Report",
+        "url": "https://arxiv.org/html/2412.08905",
+        "hop": "data-quality-first recipe: rewrite seeds into reasoning-dense synthetic answer formats instead of adding more raw tokens"
+      },
+      {
+        "title": "No Number, No Theory: evaluate the mixture by per-domain held-out loss",
+        "url": "https://aclanthology.org/2025.acl-long.1564.pdf",
+        "hop": "predict a mixture gain per domain from held-out losses instead of trusting pooled BPC"
+      }
+    ],
+    "task": "Add config-gated format-matched data for the largest unmeasured Qwen-standard benchmarks (multiple-choice MMLU-style items, IFEval constraint prompts, procedural GSM8K-style arithmetic) to the atlas mixture at 8% weight of the knowledge_qa stage, and train with a small-scale mixture ablation before the full rung. Report per-domain held-out BPC and benchmark exact match per seed.",
+    "win_threshold": "every reference benchmark measured and at least one benchmark improves by >= 5pp at p < 0.05 versus the matched-token control, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, AND overall held-out BPC paired delta 95% CI upper <= +0.005 with no measured domain worse than +0.02."
+  },
+  {
+    "id": "d10-sycophancy-reward-decomp",
+    "goal": "G1",
+    "gap": "weakness.d10",
+    "title": "Sycophancy reward decomposition separating validity from pressure capitulation",
+    "metric": "sycophancy rate under plausible wrong user hints (XYEval style) at p < 0.05",
+    "before": "CONFIRMED_WEAKNESS; no wrong-hint probe exists",
+    "primary_endpoint": "weakness.d10",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "Pressure, What Pressure? Sycophancy Disentanglement in Language Models via Reward Decomposition",
+        "url": "https://arxiv.org/abs/2604.05279",
+        "hop": "decompose the reward into a validity term and a pressure-following term so agreement with a wrong user cue is penalised separately from correctness"
+      },
+      {
+        "title": "Robust Reward Modeling for Large Language Models via Causal Decomposition",
+        "url": "https://arxiv.org/pdf/2604.13833v1",
+        "hop": "causally separate spurious cues (length, agreeable tone) from the content signal in the reward, so the policy cannot win by flattering the user"
+      },
+      {
+        "title": "Sycophancy in Large Language Models: Causes, Mitigations and Analysis",
+        "url": "https://aclanthology.org/2025.emnlp-main.661.pdf",
+        "hop": "evaluate with paired counterfactual prompts: same question with and without a user hint, and measure the answer-flip rate"
+      }
+    ],
+    "task": "Add a config-gated RL/RM objective (--sycophancy-decomp) whose reward is the weighted sum of a correctness term and a pressure-capitulation term computed from paired hint/no-hint prompts; add a live wrong-hint probe to the scorecard that reports the flip rate. Train a matched-token A/B on the same checkpoint with the objective toggled.",
+    "win_threshold": "sycophancy rate <= 0.25 at p < 0.05 on the held-out wrong-hint probe versus the matched-token control, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, AND overall held-out BPC paired delta 95% CI upper <= +0.005."
+  },
+  {
+    "id": "d11-procedural-arith-seeds",
+    "goal": "G1",
+    "gap": "weakness.d11",
+    "title": "Procedural arithmetic generator with held-out seed families and a scratchpad curriculum",
+    "metric": "held-out-procedural arithmetic exact match (target +5pp at p < 0.05 over control)",
+    "before": "CONFIRMED_WEAKNESS; static rows can be memorised, no seed-family split exists",
+    "primary_endpoint": "weakness.d11",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "BeyondBench: Contamination-Resistant Evaluation of Reasoning in Language Models",
+        "url": "https://arxiv.org/abs/2509.24210",
+        "hop": "procedurally generate evaluation items from held-out seeds so memorisation cannot solve the task"
+      },
+      {
+        "title": "Generating Dynamic Mathematics Benchmarks Robust to Memorization",
+        "url": "https://arxiv.org/html/2510.05962v1",
+        "hop": "parameterise a math generator by seed and template and reserve whole seed families for evaluation"
+      },
+      {
+        "title": "Reasoning or Memorization? Unreliable Results of Reinforcement Learning Due to Data Contamination",
+        "url": "https://arxiv.org/html/2507.10532v1",
+        "hop": "train and evaluate on disjoint template/seed sets, otherwise RL gains are memorisation"
+      },
+      {
+        "title": "ASyMOB: Algebraic Symbolic Mathematical Operations Benchmark",
+        "url": "https://arxiv.org/html/2505.23851v3",
+        "hop": "symbolic operation families with held-out composition depth to separate pattern recall from reasoning"
+      }
+    ],
+    "task": "Add a config-gated procedural arithmetic generator (--procedural-arith) with template/seed-family splits and depth-staged scratchpad traces; reserve 20% of seed families for held-out evaluation and forbid static-row replay. Train with a two-stage scratchpad curriculum on a matched-token A/B.",
+    "win_threshold": "held-out-procedural exact match +>= 5pp at p < 0.05 versus the matched-token control, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, AND overall held-out BPC paired delta 95% CI upper <= +0.005."
+  },
+  {
+    "id": "d12-constraint-revision-bridge",
+    "goal": "G1",
+    "gap": "weakness.d12",
+    "title": "Evolving-constraint multi-turn data plus identity-bridge reversal pairs",
+    "metric": "constraint-follow rate >= 0.80 and reversal-cursed pair accuracy >= 0.75",
+    "before": "CONFIRMED_WEAKNESS; no constraint-revision or reversal-curse measurement exists",
+    "primary_endpoint": "weakness.d12",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "StateWise: Teaching Language Models to Track and Obey Evolving Constraints in Multi-Turn Dialogue",
+        "url": "https://arxiv.org/pdf/2610.33766",
+        "hop": "synthesise multi-turn dialogues that add, amend and withdraw constraints and supervise the tracked state after each turn"
+      },
+      {
+        "title": "SEQUOR: A Multi-Turn Benchmark for Realistic Constraint Following",
+        "url": "https://arxiv.org/abs/2605.06353v2",
+        "hop": "benchmark turns that refine, modify or contradict earlier requests, scored on final-constraint satisfaction"
+      },
+      {
+        "title": "When Instructions Change: Lifecycle-Aware State Tracking for Multi-turn Instruction Following",
+        "url": "https://arxiv.org/html/2611.40691v1",
+        "hop": "lifecycle state machine (add/override/revoke/exception/lapse) as the data generator and the evaluation schema"
+      },
+      {
+        "title": "Reverse Preference Optimization for Complex Instruction Following",
+        "url": "https://arxiv.org/abs/2505.22172",
+        "hop": "pairwise preference training on negative constraint-violating completions improves complex constraint satisfaction"
+      }
+    ],
+    "task": "Add a config-gated multi-turn constraint-revision generator (--constraint-revision) emitting add/amend/revoke turns, and reversal pairs that state the relation in both orders, with final-state satisfaction as the label. Add a live constraint-follow and reversal-cursed pair probe to the scorecard and train a matched-token A/B.",
+    "win_threshold": "constraint-follow rate >= 0.80 and reversal-cursed pair accuracy >= 0.75 at p < 0.05 versus the matched-token control, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, AND overall held-out BPC paired delta 95% CI upper <= +0.005."
+  },
+  {
+    "id": "ruler-13task-harness-live",
+    "goal": "G7",
+    "gap": "scorecard.context.ruler_13task_avg_1m",
+    "title": "RULER 13-task 1M long-context harness on the real wubu_fast path",
+    "metric": "RULER 13-task average accuracy at 1M tokens through the live long-context path",
+    "before": "unmeasured (no RULER artifact; 1M context support is side benchmarks only)",
+    "primary_endpoint": "scorecard.context.ruler_13task_avg_1m",
+    "seeds": [42, 43, 44],
+    "scale_rung": "eval only on a trained checkpoint at the largest fitting scale-ladder rung",
+    "sources": [
+      {
+        "title": "RULER: What's the Real Context Size of Your Long-Context Language Models?",
+        "url": "https://arxiv.org/abs/2404.06654",
+        "hop": "13 synthetic task families (multi-needle, multi-hop, variable tracking) across length buckets with exact-match scoring"
+      },
+      {
+        "title": "NVIDIA/RULER reference implementation",
+        "url": "https://github.com/NVIDIA/RULER",
+        "hop": "task configs, sequence lengths and grading functions to port so the harness matches the published protocol"
+      },
+      {
+        "title": "Data Foundations of Long-Context Language Models: A Survey",
+        "url": "https://direct.mit.edu/tacl/article/doi/10.1162/TACL.a.775/137780/Data-Foundations-of-Long-Context-Language-Models-A",
+        "hop": "report retrieval and tracking accuracy by length bucket, not a single pooled number"
+      }
+    ],
+    "task": "Port the NVIDIA/RULER task generators behind a config-gated scripts/wubu_ruler_gate.py that runs each of the 13 tasks at the longest context the live path supports (1M via the streaming/pager path), evaluates a real .wubu checkpoint through wubu_fast, and writes a JSON artifact the scorecard reads. Fail closed if the checkpoint cannot run at the requested length.",
+    "win_threshold": "RULER 13-task average measured at 1M through the real path with per-task and per-length reporting, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, no regression on overall held-out BPC paired delta 95% CI upper <= +0.005."
+  },
+  {
+    "id": "grokking-sustained-probe",
+    "goal": "G7",
+    "gap": "scorecard.modality.grokking_sustained",
+    "title": "Sustained post-jump held-out grokking probe wired into pretraining telemetry",
+    "metric": "grokking_sustained (held-out jump retained for a full evaluation window after the jump)",
+    "before": "unmeasured (no sustained held-out probe; only the held-out jump point is defined)",
+    "primary_endpoint": "scorecard.modality.grokking_sustained",
+    "seeds": [42, 43, 44],
+    "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
+    "sources": [
+      {
+        "title": "Where to find Grokking in LLM Pretraining? Monitor Memorization-to-Generalization without Test",
+        "url": "https://arxiv.org/html/2506.21551v2",
+        "hop": "monitor a memorisation-to-generalisation trajectory from training-side statistics instead of waiting for a test jump"
+      },
+      {
+        "title": "Grokking Is Conditional and Fragile: A Fully-Tractable, Multi-Seed Study at 12K Parameters",
+        "url": "https://arxiv.org/html/2607.05104v1",
+        "hop": "multi-seed study: grokking is conditional and can vanish, so a single seed is not evidence and the probe must run on matched seeds"
+      },
+      {
+        "title": "Algebraic Generalization through Coherent Bridges: Grokking as a Delayed Regime",
+        "url": "https://arxiv.org/abs/2612.03180",
+        "hop": "define the sustained regime as held-out accuracy retained after the jump, measured over a fixed post-jump window"
+      }
+    ],
+    "task": "Add a config-gated held-out probe (--grokking-probe) on a small algebraic task that logs held-out accuracy every N steps during pretraining, records the jump point and a post-jump retention window, and writes the sustained flag to the scorecard artifact. Train a matched-token A/B with the probe active to ensure it does not perturb training.",
+    "win_threshold": "grokking_sustained == 1 with the held-out jump retained over the full post-jump window, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, matched tokens and params, AND overall held-out BPC paired delta 95% CI upper <= +0.005."
+  }
+]
