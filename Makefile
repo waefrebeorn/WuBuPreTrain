@@ -108,7 +108,7 @@ SAN_ENV := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stac
 
 SRCS := src/wubu_plato_key.c src/wubu_hierarchy_spans.c src/wubu_plato_absorb.c src/wubu_euclidparam.c src/wubu_nest_merge.c src/wubu_shell_merge.c src/wubu_quat_interp.c src/wubu_nest_rot.c src/wubu_tangent_flow.c src/wubu_nest_desc.c src/wubu_nest_boundary.c src/wubu_register.c \
         src/wubu_tiling.c src/wubu_space.c src/wubu_ball_linsep.c src/wubu_ball_memory.c src/wubu_sphere_layers.c src/wubu_hive.c src/wubu_ingest.c src/wubu_opt.c src/wubu_mp2s.c src/wubu_loxorel.c src/wubu_huginn.c src/wubu_llb.c \
-        src/wubu_curv_router.c src/wubu_radial_tower.c src/wubu_pretrain.c src/wubu_bench.c src/wubu_ball_attn.c src/wubu_attn_entropy.c src/wubu_multihop.c src/wubu_omni.c src/wubu_omni_canvas.c src/wubu_vision.c src/wubu_codec.c src/wubu_kvfs.c \
+        src/wubu_curv_router.c src/wubu_radial_tower.c src/wubu_pretrain.c src/wubu_bench.c src/wubu_ball_attn.c src/wubu_attn_entropy.c src/wubu_multihop.c src/wubu_omni.c src/wubu_bands.c src/wubu_kodak.c src/wubu_omni_canvas.c src/wubu_vision.c src/wubu_codec.c src/wubu_kvfs.c \
         src/wubu_kvfs_pager.c src/wubu_kv_recall.c src/wubu_rlvr.c src/wubu_rl_curriculum.c src/wubu_live_rl.c src/wubu_continual_train.c src/wubu_hebb_mem.c src/wubu_hyper_rl.c src/wubu_nemo_gym.c src/wubu_aether_sync.c src/wubu_kernels.c src/wubu_model.c \
         src/wubu_mp2s_host.c src/wubu_lorentz_host.c src/wubu_ball_ssm.c src/wubu_riemann_opt.c src/wubu_geo_audit.c src/wubu_block_probe.c src/wubu_nemo_opt.c src/wubu_nemo_guard_eval.c src/wubu_nemo_data.c src/wubu_byte_patch.c src/wubu_flex_infer.c src/wubu_ball_moe.c \
         src/wubu_curv_moe.c src/wubu_bitball.c src/wubu_fastgemm.c src/wubu_physics_scale_util.c src/wubu_physics_scale_layout.c src/wubu_physics_scale_snapshot.c src/wubu_physics_scale_gradmax.c src/wubu_physics_scale_calib.c src/wubu_physics_scale_probe.c src/wubu_physics_scale_grow.c src/wubu_physics_scale_shrink.c src/wubu_physics_scale_eval.c \
@@ -128,7 +128,7 @@ TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c tests/arm4_distill_first
 TEST_SUITES := all_designs_on aether_sync geodesic_path curv_moe block_probe anti_larp arm3_self_teacher arm4_distill_first arm7_codec_canvas_gate ball_linsep ball_moe ball_ssm \
         ball_ttc nest_rot nest_desc nest_boundary bitball byte_patch curriculum dory_mother_seed fastgemm flex_infer flex_train frontier_gauntlet_redteam \
         hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data \
-        nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb omni_unify omni_world physics_scale physics_bidir_live \
+        nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb audio_bands_kodak omni_unify omni_world physics_scale physics_bidir_live \
         plato_absorb riemann_opt mp2s loxorel huginn all_designs_compose llb geodesic_decode rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend \
         wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_agent_session wubu_os_agent_trace wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm curv_router \
         wubu_pretrain fastpath plumber_e2e wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \

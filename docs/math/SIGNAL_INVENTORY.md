@@ -19,6 +19,7 @@ CLI. Statuses use the same definitions as the parent map:
 - **MISSING**: no equivalent implementation or live operation exists in this tree.
 
 Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 9, PARTIAL 13, PRESENT-UNWIRED 49, MISSING 1, contract proof 2, n/a 1.
+Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 13, PARTIAL 13, PRESENT-UNWIRED 45, MISSING 1, contract proof 2, n/a 1.
 
 Quantum material is treated as plain real/complex linear algebra. No construct in `src/quantum` carries
 a measured language-model prior; the entries below are queued because they reduce to cheap fixed
@@ -51,18 +52,18 @@ transforms or structural matrices, not because of "quantum" branding.
 
 | Construct (function or equation) | Source file:line | WuBuPreTrain file:line | Status | Expected effect |
 |---|---|---|---|---|
-| Radix-2 Cooley-Tukey FFT (`O(N log N)`) | `WuBuMath/src/audio/wubu_stft.c:20-49` | `src/wubu_omni.c:2373` (`wubu_zephyr_fft`) | **PARTIAL** | Live only in the Omni bridge; the G1 byte trainer never consumes audio. G6 front-end. |
-| Periodic Hann window (COLA at hop `N/4`) | `WuBuMath/src/audio/wubu_stft.c:51-63` | `src/wubu_omni.c:2503` (`zephyr_hann`) | **PARTIAL** | Reconstruction-safe framing for audio-as-image. |
-| Forward STFT (frames x bins complex) | `WuBuMath/src/audio/wubu_stft.c:78-102` | `src/wubu_omni.c:3012` | **PARTIAL** | G6 audio tokenization. |
-| Inverse STFT (weighted overlap-add, `wsum` divide) | `WuBuMath/src/audio/wubu_stft.c:106-136` | `src/wubu_omni.c:3326` | **PARTIAL** | G6 audio generation. |
-| 5-band perceptual split (300/4k/10k/16k Hz) | `WuBuMath/src/audio/wubu_bands.c:14-31` | none | **PRESENT-UNWIRED** | Per-domain audio token weighting; loudness-independent bands. |
-| Per-band RMS energy | `WuBuMath/src/audio/wubu_bands.c:34-47` | none | **PRESENT-UNWIRED** | Compact 5-d audio summary token. |
-| Band-energy normalization (max -> 1) | `WuBuMath/src/audio/wubu_bands.c:50-54` | none | **PRESENT-UNWIRED** | Separates band texture from loudness for G6. |
-| STFT -> RGB (log magnitude R, phase G) | `WuBuMath/src/audio/wubu_aud2img.c:17-56` | `src/wubu_omni.c:3133` (`wubu_zephyr_encode_rgb`) | **PARTIAL** | Audio-as-RGB tile; live layout differs (see `include/wubu_omni.h:259-334`). |
-| RGB -> waveform (inverse DFT, overlap-add) | `WuBuMath/src/audio/wubu_aud2img.c:59-82` | `src/wubu_omni.c:3383` | **PARTIAL** | G6 audio decode. |
-| Waveform correlation / SNR gate | `WuBuMath/src/audio/wubu_aud2img.c:85-108` | `src/wubu_omni.c:3425` (`wubu_zephyr_snr_db`) | **PARTIAL** | Audio round-trip gate. |
-| Kodak layout (log1p mag R, exact phase G, `mag/(1+mag)` B, sqrt compression, `mag_scale`) | `WuBuMath/src/audio/wubu_kodak.c:33-65` | none | **PRESENT-UNWIRED** | Phase-exact audio tile; higher fidelity than the Omni default layout. |
-| Kodak unpack (inverse log1p, phase) | `WuBuMath/src/audio/wubu_kodak.c:68-83` | none | **PRESENT-UNWIRED** | G6 audio decode. |
+| Radix-2 Cooley-Tukey FFT (`O(N log N)`) | `WuBuMath/src/audio/wubu_stft.c:20-49` | `src/wubu_omni.c:2379` (`wubu_zephyr_fft`) | **PARTIAL** | Live only in the Omni bridge; the G1 byte trainer never consumes audio. G6 front-end. |
+| Periodic Hann window (COLA at hop `N/4`) | `WuBuMath/src/audio/wubu_stft.c:51-63` | `src/wubu_omni.c:2509` (`zephyr_hann`) | **PARTIAL** | Reconstruction-safe framing for audio-as-image. |
+| Forward STFT (frames x bins complex) | `WuBuMath/src/audio/wubu_stft.c:78-102` | `src/wubu_omni.c:3032-3058` | **PARTIAL** | G6 audio tokenization. |
+| Inverse STFT (weighted overlap-add, `wsum` divide) | `WuBuMath/src/audio/wubu_stft.c:106-136` | `src/wubu_omni.c:3441-3500` | **PARTIAL** | G6 audio generation. |
+| 5-band perceptual split (300/4k/10k/16k Hz) | `WuBuMath/src/audio/wubu_bands.c:14-31` | `src/wubu_bands.c:11-33` (`wubu_band_split`) | **WIRED** | Per-domain audio token weighting; loudness-independent bands; live in the Zephyr audio bridge (`--audio-bands`, default ON, docs/AUDIO_BANDS_KODAK.md). |
+| Per-band RMS energy | `WuBuMath/src/audio/wubu_bands.c:34-47` | `src/wubu_bands.c:35-63` (`wubu_band_energy`) | **WIRED** | Compact 5-d audio summary token; emitted as 5 auxiliary audio tokens by `wubu_omni_wav_to_tokens`. |
+| Band-energy normalization (max -> 1) | `WuBuMath/src/audio/wubu_bands.c:50-54` | `src/wubu_bands.c:65-76` (`wubu_band_normalize`) | **WIRED** | Separates band texture from loudness for G6. |
+| STFT -> RGB (log magnitude R, phase G) | `WuBuMath/src/audio/wubu_aud2img.c:17-56` | `src/wubu_omni.c:3223` (`wubu_zephyr_encode_rgb`) | **PARTIAL** | Audio-as-RGB tile; live layout differs (see `include/wubu_omni.h:259-334`). |
+| RGB -> waveform (inverse DFT, overlap-add) | `WuBuMath/src/audio/wubu_aud2img.c:59-82` | `src/wubu_omni.c:3483-3530` | **PARTIAL** | G6 audio decode. |
+| Waveform correlation / SNR gate | `WuBuMath/src/audio/wubu_aud2img.c:85-108` | `src/wubu_omni.c:3582` (`wubu_zephyr_snr_db`) | **PARTIAL** | Audio round-trip gate. |
+| Kodak layout (log1p mag R, exact phase G, `mag/(1+mag)` B, sqrt compression, `mag_scale`) | `WuBuMath/src/audio/wubu_kodak.c:33-65` | `src/wubu_kodak.c:92-120` (`wubu_kodak_pack`) | **WIRED** | Phase-exact audio tile; live via `--kodak-layout` (default ON), measured 41.5-44.1 dB vs 43.5-47.7 dB bitstream, corr >= 0.9998 (docs/AUDIO_BANDS_KODAK.md). |
+| Kodak unpack (inverse log1p, phase) | `WuBuMath/src/audio/wubu_kodak.c:68-83` | `src/wubu_kodak.c:122-140` (`wubu_kodak_unpack`) | **WIRED** | G6 audio decode. |
 | Hz -> Bark (Zwicker) | `WuBuMath/src/audio/wubu_psychoacoustic.c:22-24` | none | **PRESENT-UNWIRED** | Perceptual frequency axis. |
 | Masking threshold (spread +25 / -10 dB per Bark) | `WuBuMath/src/audio/wubu_psychoacoustic.c:46-77` | none | **PRESENT-UNWIRED** | Perceptual loss weighting for G6 audio. |
 | Per-band Signal-to-Mask ratio | `WuBuMath/src/audio/wubu_psychoacoustic.c:80-102` | none | **PRESENT-UNWIRED** | Per-band fidelity budget. |
