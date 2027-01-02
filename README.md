@@ -1,4 +1,7 @@
 
+
+- 2027-01-02: The CUDA build now links host helpers called directly by the GPU backend as well as helpers called by device kernels. Trunk integration batches compatible finished changes, retries lanes refused before the checkpoint-loading fix, and preserves registry entries and independent additions during merges.
+
 ## 2027-01-02 CUDA all-on probe, published-best protection, Lorentz FD
 
 - CUDA trainer host ledger `allocs[40]` overflowed once all-on designs recorded 48 device allocations, which smashes the host stack. The ledger is now 64 slots and fails closed if it would overflow. The activation slab also omitted the two multi-hop buffers (`2 * SD` floats) carved from it, so later slab views ran past the allocation.

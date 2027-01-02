@@ -181,6 +181,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Use owner geodesic vector quantization to pack embeddings/readout
 
 ## Recent results
+- 2027-01-02: CUDA builds link host helpers used directly by the GPU backend. Trunk integration batches compatible changes and publishes each verified subgroup.
 - swarm_l592_audit_D16_1798881265: GOAL G5 | OUTCOME win | METRIC gate_d16_failures 2 -> 0 (worker-reported)
 - swarm_l595_math_hyperbolic_residual_vq_fix: GOAL G6 | OUTCOME win | METRIC hpq_review_defects_open 6 -> 0 (worker-reported)
 - swarm_l584_math_golden_fmatrix_fixed_mixer: GOAL G1 | OUTCOME neutral | METRIC fmatrix_mix_gate_checks 0 -> 68 (gate FO pass=68 fail=0; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
