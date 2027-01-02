@@ -195,6 +195,7 @@ typedef struct {
     uint32_t    power_iters;      /* randomized-SVD power iterations */
     uint32_t    target_row_offset;/* first target embedding row to overwrite */
     uint32_t    max_rows;         /* 0 => all rows */
+    double      graft_alpha;      /* blend weight for absorbed rows in [0,1] */
 } WuBuMotherSeedCfg;
 
 typedef struct {

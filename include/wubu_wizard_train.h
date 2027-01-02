@@ -65,6 +65,7 @@ typedef struct {
     uint32_t power_iters;
     uint32_t max_rows;
     uint32_t target_row_offset;
+    double   absorb_graft_alpha; /* blend weight for absorbed rows in [0,1] */
 
     /* Distillation. */
     double   temperature;

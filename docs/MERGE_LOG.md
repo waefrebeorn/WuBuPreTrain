@@ -299,3 +299,5 @@
 - 2027-01-01: folded into main: carry/verified-bytepatch-allon-diverge-fbf4203.
 
 - 2027-01-01: folded into main: swarm-l364-math-dasgupta-shell-merge, swarm-l369-math-ball-tree-memory-index.
+
+- 2027-01-01: folded into main: carry/ebac921e7b.
