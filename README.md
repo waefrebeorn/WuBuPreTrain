@@ -1062,3 +1062,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/256389ec47.
 
 - 2027-01-02: folded into main: carry/2b244722e7.
+
+- 2027-01-02: folded into main: swarm-l389-math-ball-tree-memory-index-fix, swarm-l386-math-dasgupta-shell-merge-fix, swarm-l395-math-nest-power-tower-radial.
