@@ -5987,6 +5987,11 @@ gate_FH() {
     gate_fail FH "Gate FH: checkpoint load predicate regression tests failed" E_CKPT_PREDICATE
     return
   fi
+  if ! python3 tests/test_ckpt_legacy_load.py >"$test_log" 2>&1; then
+    tail -n 40 "$test_log" >&2
+    gate_fail FH "Gate FH: current/legacy checkpoint round-trip regression tests failed" E_CKPT_LEGACY
+    return
+  fi
 
   local ok=1 c log load_log pred
   local tiny="${dir}/tiny.txt"
