@@ -363,3 +363,5 @@
 - 2027-01-02: folded into main: carry/1b7d8d9356.
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
+
+- 2027-01-02: folded into main: swarm-l530-port-0d3929b0, swarm-l494-port-a0ce0944-b2, swarm-l493-port-b5cc1358, swarm-l534-port-9f0bff28, swarm-l563-port-083e348e, swarm-l574-math-attention-entropy-guard-fix.
