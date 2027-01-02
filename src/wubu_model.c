@@ -20317,19 +20317,25 @@ int wubu_grow_depth(WuBuModel *m, uint32_t add_layers)
     memset(&grown, 0, sizeof(grown));
     if (wubu_init(&grown, &new_cfg, 1ULL) != 0) return -4;
 
-    const size_t V = m->cfg.vocab_size;
     const size_t D = m->cfg.d_model;
     const size_t F = m->cfg.d_ff;
 
-    /* Copy shared non-layer weights */
-    memcpy(grown.params + grown.off_emb,  m->params + m->off_emb,  V * D * sizeof(float));
-    memcpy(grown.params + grown.off_ln_f, m->params + m->off_ln_f, D * sizeof(float));
-    if (m->cfg.tie_embeddings == 0u && m->cfg.lm_rank == 0u && m->cfg.geodesic_decode == 0u) {
-        memcpy(grown.params + grown.off_lm_w, m->params + m->off_lm_w, V * D * sizeof(float));
+    /* Copy every shared non-layer weight: the prefix before the layer block
+     * and the whole tail after the existing layers, shifted past the new
+     * rows.  All-on designs (geodesic readout, Mobius projection, radial
+     * tower, ball flow, descriptors, ...) place shared parameters after the
+     * layers, so a selective copy silently re-randomizes them and breaks
+     * function-preserving depth growth. */
+    const size_t old_layers_end = m->off_layers + (size_t)m->cfg.n_layers * m->layer_stride;
+    const size_t new_layers_end = grown.off_layers + (size_t)new_cfg.n_layers * grown.layer_stride;
+    const size_t old_tail = m->n_params - old_layers_end;
+    const size_t new_tail = grown.n_params - new_layers_end;
+    if (grown.off_layers > 0u) {
+        memcpy(grown.params, m->params, (size_t)m->off_layers * sizeof(float));
     }
-    memcpy(grown.params + grown.off_lm_b, m->params + m->off_lm_b, V * sizeof(float));
-    if (m->off_geo_tau != SIZE_MAX && grown.off_geo_tau != SIZE_MAX) {
-        grown.params[grown.off_geo_tau] = m->params[m->off_geo_tau];
+    if (old_tail == new_tail && old_tail > 0u) {
+        memcpy(grown.params + new_layers_end, m->params + old_layers_end,
+               old_tail * sizeof(float));
     }
 
     /* Copy existing layers verbatim */
