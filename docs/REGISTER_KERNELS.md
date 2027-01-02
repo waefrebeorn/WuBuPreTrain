@@ -45,13 +45,47 @@ Q4_0 kernel ~5.1x; both stay behind the VNNI int8 kernel, which uses
 - No API, layout, or header changes. Scalar fallbacks remain the exact
   reference.
 
+## Consolidated f16 ladder and `--f16-register` fast path
+
+`include/wubu_f16_bits.h` is now the single owner of the register-stacking
+integer f16 ladder: `wubu_f32_bits_from_f16`,
+`wubu_f16_from_f32_bits`, the branchless `wubu_f16_bits_from_f32_fast`, the
+f16 <-> f64 / binary128 rungs, explicit `wubu_f16_from_bytes` /
+`wubu_f16_to_bytes` byte-order helpers, the 16-bit slot container helpers and
+the 8-lane widen/pack helpers (F16C `_mm256_cvtph_ps` / `_mm256_cvtps_ph` with
+scalar fallbacks). `src/wubu_register.c` includes it instead of carrying a
+private copy.
+
+`wubu_reg_pack4_f16` and `wubu_reg_dot_f16` use the fast path when the runtime
+toggle `wubu_register_f16_fast()` is on (default on; live CLI
+`--f16-register` / `--no-f16-register`, `WuBuConfig.f16_register`, default 1 per
+the ALL-DESIGNS-ON order). The packed f16 tiled GEMM is enabled in the live
+CPU trainer by the same config (`tcfg.use_register_f16`). The CUDA trainer has
+no register-stack consumer, so the flag is carried in the shared config and
+checkpoint KV but does not change any CUDA kernel; this is recorded honestly
+rather than claiming a CUDA speedup.
+
+The fast encoder is bit-identical to the careful encoder over all 2^32 f32
+patterns (`WUBU_F16_EXHAUSTIVE=1 ./test_register`), and `tests/test_register.c`
+also proves bit-exact equality of the fast vs careful register pack/dot paths
+over all 65,536 f16 patterns and 8M random f32. The F16C widen/pack helpers
+canonicalise signaling NaNs (the x86 quiet bit), which the test allows for
+sNaN inputs only; finite, subnormal, infinity and QNaN patterns match
+bit-for-bit.
+
+Matched-token GPU A/B (seeds 42/43/44, 2,000,000 tokens/seed, per-domain
+`data/wubu_val.txt` and FineWeb, `scripts/wubu_efficiency_pareto.py`) is queued
+in `docs/NOW.md` under `## needs-gpu`; no throughput or BPC win is claimed
+here.
+
 ## Verification
 
 ```
 make -j2 all && make -j2 fast          # -Wall -Wextra -Werror
 ./scripts/check_all_headers.sh
-make test_register                     # 229,175 assertions, 0 failures
+make test_register                     # 229,196 assertions, 0 failures
 ./test_register
+WUBU_F16_EXHAUSTIVE=1 ./test_register  # all 2^32 f32 patterns, 0 mismatches
 ```
 
 `tests/test_register.c` covers:
