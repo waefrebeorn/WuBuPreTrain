@@ -8,7 +8,7 @@
   "train_state_lower_bound_bytes": 64000000000,
   "context_path": "1M paged int8 4GB",
   "feasibility_rtx5050_8gb": "host-structural only; not trainable natively on 8GB",
-  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "blocked 36>16", "WUBU_CKPT_MAX_BYTES": "blocked fp32 16GB", "cuda_attn_window_le_64": "blocked 1M"},
+  "code_gates": {"WUBU_MODEL_MAX_VOCAB": "ok", "WUBU_MODEL_MAX_LAYERS": "ok 36>=36", "WUBU_CKPT_MAX_BYTES": "ok 16GiB>=16GB", "cuda_attn_window_le_64": "blocked 1M"},
   "seeds": [42, 43, 44],
   "status": "blocked_code_gates",
   "schema": "wubu.scale_ladder.rung/1"
