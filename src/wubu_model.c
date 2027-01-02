@@ -19411,6 +19411,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
      * checkpoint gate and leave old checkpoints unloadable. */
     bool legacy_flow_defaulted = false;
     bool legacy_tf_defaulted = false;
+    bool legacy_mobius_defaulted = false;
     for (size_t r = 0; r < n_model_refs; r++) {
         if (refs[r].is_opt || refs[r].loaded) continue;
         bool is_flow = strcmp(refs[r].name, "flow_w") == 0 ||
@@ -19419,12 +19420,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         const char *dot = strchr(refs[r].name, '.');
         bool is_tf = (refs[r].name[0] == 'L' && dot != NULL &&
                       strcmp(dot, ".tangent_flow") == 0);
-        if (is_flow || is_tf) {
+        bool is_mobius = strcmp(refs[r].name, "mobius_proj") == 0;
+        if (is_flow || is_tf || is_mobius) {
             memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
             refs[r].loaded = true;
             loaded_weights++;
             if (is_flow) legacy_flow_defaulted = true;
-            else legacy_tf_defaulted = true;
+            else if (is_tf) legacy_tf_defaulted = true;
+            else legacy_mobius_defaulted = true;
         }
     }
     if (legacy_flow_defaulted) {
@@ -19433,6 +19436,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     }
     if (legacy_tf_defaulted) {
         fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; zero-initialized them\n",
+                path_label);
+    }
+    if (legacy_mobius_defaulted) {
+        fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks mobius-proj tensor; zero-initialized it (identity translation)\n",
                 path_label);
     }
 
