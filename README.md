@@ -1133,3 +1133,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l499-port-9c31065b, swarm-l491-wizard-distill-allon-rollback-fix.
 
 - 2027-01-02: folded into main: carry/c97ebac8c0.
+
+- 2027-01-02: folded into main: carry/6a97207b48.
