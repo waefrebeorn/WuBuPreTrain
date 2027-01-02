@@ -3316,6 +3316,7 @@ static void print_usage(const char *prog)
     printf("  Nest:   %s --nest-into <receiver.wubu> --nest-from <donor.wubu> [--nest-from <donor2.wubu>]\n"
            "             --nest-anchors <train.txt> [--nest-match-cka F] [--nest-max-anchors N]\n"
            "             [--nest-wake SCALE] [--nest-allow-partial-attn] [--nest-dry-run]\n"
+           "             [--shell-merge-order greedy|dasgupta]\n"
            "             [--save <out.wubu>] | --nest-merge-selftest\n", prog);
 }
 
@@ -4881,7 +4882,8 @@ static int run_nest_merge_mode(const char *into_path,
                                const char *anchors_path, const char *out_path,
                                bool save_opt, double match_cka,
                                uint64_t max_anchors, bool dry_run, uint64_t seed,
-                               double wake_scale, bool allow_partial_attn)
+                               double wake_scale, bool allow_partial_attn,
+                               WuBuShellMergeOrder merge_order)
 {
     if (!into_path || !from_paths || n_from == 0u || n_from > WUBU_NEST_MAX_DONORS ||
         !anchors_path) {
@@ -4932,6 +4934,7 @@ static int run_nest_merge_mode(const char *into_path,
     if (seed) ncfg.seed = seed;
     if (wake_scale > 0.0) ncfg.wake_scale = wake_scale;
     ncfg.allow_partial_attn = allow_partial_attn;
+    ncfg.merge_order = merge_order;
 
     printf("[WuBu NEST] into=%s (%uL, d=%u, params=%zu) donors=%zu anchors=%s bytes=%zu\n",
            into_path, recv.cfg.n_layers, recv.cfg.d_model, recv.n_params,
@@ -4972,6 +4975,10 @@ static int run_nest_merge_mode(const char *into_path,
            (unsigned long long)rep.params_before,
            (unsigned long long)rep.params_after,
            rep.max_bn2_before, rep.max_bn2_after);
+    printf("[WuBu NEST] order: mode=%s hash=%016llx internal=%u dasgupta_cost=%.6f\n",
+           wubu_shell_merge_order_name((WuBuShellMergeOrder)rep.merge_order_kind),
+           (unsigned long long)rep.merge_order_hash, rep.merge_internal_nodes,
+           rep.dasgupta_cost);
 
     int rc = 0;
     if (!dry_run) {
@@ -5999,6 +6006,7 @@ int main(int argc, char **argv)
     double   nest_match_cka = 0.0;
     uint64_t nest_max_anchors = 0u;
     double   nest_wake_scale = 0.0;
+    WuBuShellMergeOrder nest_shell_merge_order = WUBU_SHELL_MERGE_GREEDY;
     bool     nest_allow_partial_attn = false;
     bool     nest_dry_run = false;
     bool     nest_self_test = false;
@@ -6758,6 +6766,12 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--nest-match-cka") == 0 && i + 1 < argc) nest_match_cka = atof(argv[++i]);
         else if (strcmp(argv[i], "--nest-max-anchors") == 0 && i + 1 < argc) nest_max_anchors = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--nest-wake") == 0 && i + 1 < argc) nest_wake_scale = atof(argv[++i]);
+        else if (strcmp(argv[i], "--shell-merge-order") == 0 && i + 1 < argc) {
+            if (wubu_shell_merge_order_parse(argv[++i], &nest_shell_merge_order) != 0) {
+                fprintf(stderr, "ERROR: --shell-merge-order expects greedy|dasgupta\n");
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--nest-allow-partial-attn") == 0) nest_allow_partial_attn = true;
         else if (strcmp(argv[i], "--nest-dry-run") == 0) nest_dry_run = true;
         else if (strcmp(argv[i], "--nest-merge-selftest") == 0) nest_self_test = true;
@@ -10024,7 +10038,7 @@ int main(int argc, char **argv)
                                    nest_anchors_path, save_path, save_opt,
                                    nest_match_cka, nest_max_anchors,
                                    nest_dry_run, seed, nest_wake_scale,
-                                   nest_allow_partial_attn);
+                                   nest_allow_partial_attn, nest_shell_merge_order);
     }
 
     if (aether_sync_cli)     return run_aether_sync_mode(seed);
