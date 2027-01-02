@@ -133,3 +133,7 @@ test_linear_attn
 test_linear_attn_san
 test_linear_attn_ubsan
 test_linear_attn_tsan
+test_ckpt_shard
+test_ckpt_shard_san
+test_ckpt_shard_ubsan
+test_ckpt_shard_tsan

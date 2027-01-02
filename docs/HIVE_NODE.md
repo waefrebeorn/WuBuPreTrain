@@ -18,7 +18,14 @@ tests) is the shared state.
    - Hermes: `peers/hermes/*.wubu` + `peers/hermes/wubu_val.txt` (no manifest).
    - grokbot: `peers/grokbot/wubu.wubu` + `peers/grokbot/manifest.json`.
    Any `*.wubu` checkpoint, `*val*.txt` validation file and optional
-   `manifest.json` under `peers/<name>/` is picked up.
+   `manifest.json` under `peers/<name>/` is picked up. When the manifest
+   carries a `shards` list the checkpoint is fetched shard by shard instead:
+   each shard is verified (bytes + SHA-256 leaf) before it is committed, the
+   Merkle root and leaf proofs are checked, and the C11 verifier
+   (`wubu_fast --shard-verify`) reassembles the file and checks the whole-file
+   SHA-256. Already-verified shard files under `<work-dir>/peers/<name>/shards/`
+   are reused across cycles, so an interrupted transfer only re-fetches the
+   missing shards.
 3. **Score every checkpoint on the union of all validation sets.** Distinct
    validation files (by SHA-256) are concatenated into `union_val.txt`; every
    checkpoint is scored with `wubu_fast --eval CKPT --val union_val.txt
@@ -74,7 +81,37 @@ tests) is the shared state.
    scored again on the same union. Only if its union BPC beats the previous
    best (`--min-bpc-delta`, default 0.0) does the node upload
    `peers/NAME/wubu.wubu` plus `peers/NAME/manifest.json` (BPC, per-domain
-   BPC, shape, step, tokens, SHA-256, size) and `peers/NAME/wubu_val.txt`.
+   BPC, shape, step, tokens, SHA-256, size, and the shard manifest fields
+   below), the shards under `peers/NAME/shards/`, and
+   `peers/NAME/wubu_val.txt`.
+
+## Checkpoint shards
+
+`wubu_fast` splits a checkpoint into fixed-size shards with a binary Merkle
+tree built from the owner's WuBuCore math: SHA-256 (FIPS 180-4, bit-identical
+to `WuBuCore/src/wubucore/wubusha256.c`) and the PennyChain Merkle scheme
+(`sha256(left_hex || right_hex)`, odd nodes promote, empty roots to
+`sha256("empty")`).
+
+```bash
+./wubu_fast --shard-split ckpt.wubu --shard-bytes 67108864 \
+            --shard-dir shards/ --shard-manifest manifest.json
+./wubu_fast --shard-verify manifest.json --shard-dir shards/ \
+            --shard-out reassembled.wubu
+```
+
+- `--shard-bytes N` sets the fixed shard size (hive default 64 MiB, `0`
+  disables shard publish/fetch). A training run with `--save out.wubu
+  --shard-bytes N` also writes `out.wubu.shards/` and `out.wubu.shards.json`.
+- `peers/<node>/manifest.json` gains `file_sha256`, `shard_bytes`,
+  `shard_count`, `shard_merkle_root` and an ordered `shards` list. Each entry
+  carries `index`, `name`, `key` (`peers/<node>/shards/<name>`), `bytes`,
+  `sha256` (the leaf) and the Merkle `proof` (sibling `side`/`hash` steps).
+- Every check fails closed: a corrupt or missing shard, an invalid proof, a
+  bad Merkle root, or a reassembled whole-file SHA that differs from the
+  unsharded manifest stops the checkpoint from entering the cycle.
+- The shard code is host-side file I/O, so the CPU and CUDA training paths
+  share it unchanged; the checkpoint format is untouched.
 
 ## Hub access, token, and uploads
 
@@ -109,7 +146,7 @@ All other flags go to `scripts/wubu_hive_node.py`: `--no-train`,
 `--seed`, `--max-bytes`, `--gpu-backend`, `--physics-scale`,
 `--scale-check-every`, `--scale-max-params`, `--data-offset`,
 `--replay-fraction`, `--replay-cap-bytes`, `--min-bpc-delta`,
-`--doremi-weights PATH`.
+`--doremi-weights PATH`, `--shard-bytes N`.
 
 Per-cycle telemetry lands in `<work-dir>/cycle_report.json` (default
 `checkpoints/hive/cycle_report.json`) and the training log in

@@ -5,6 +5,7 @@ All tests use a local directory in place of Hugging Face; nothing is uploaded.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -499,6 +500,115 @@ class HiveNodeTest(unittest.TestCase):
         self.assertFalse(report["published"])
         self.assertFalse((self.hub / "peers" / "tester" / "wubu.wubu").exists())
         self.assertFalse((self.hub / "peers" / "tester" / "manifest.json").exists())
+
+
+def _det_blob(size: int, seed: int = 0) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < size:
+        out.extend(hashlib.sha256(f"{seed}:{ctr}".encode("ascii")).digest())
+        ctr += 1
+    return bytes(out[:size])
+
+
+class HiveShardTest(unittest.TestCase):
+    """G2 shard transport: Merkle manifest, rejection rate, resume bytes."""
+
+    def setUp(self) -> None:
+        if not WUBU_BIN.is_file():
+            self.skipTest("wubu_fast not built")
+        self.hub_dir = Path(tempfile.mkdtemp(prefix="shard_hub_"))
+        self.work1 = Path(tempfile.mkdtemp(prefix="shard_work1_"))
+        self.work2 = Path(tempfile.mkdtemp(prefix="shard_work2_"))
+        self.ckpt = self.work1 / "wubu.wubu"
+        self.ckpt.write_bytes(_det_blob(100000, seed=7))
+        self.sha = hashlib.sha256(self.ckpt.read_bytes()).hexdigest()
+        self.hub = hive.HiveHub("unused/local", local_dir=str(self.hub_dir))
+        score = {
+            "bpc": 4.5, "domains": {}, "tokens_seen": 100, "step": 1,
+            "shape": "tiny", "sha256": self.sha, "bytes": self.ckpt.stat().st_size,
+        }
+        self.manifest = hive.publish_checkpoint(
+            self.hub, "tester", str(self.ckpt), score, self.work1 / "val.txt",
+            share_val=False, shard_bytes=30000, binary=str(WUBU_BIN))
+
+    def tearDown(self) -> None:
+        for path in (self.hub_dir, self.work1, self.work2):
+            shutil.rmtree(path, ignore_errors=True)
+
+    def test_manifest_has_ordered_shards_root_and_proofs(self) -> None:
+        manifest = json.loads(
+            (self.hub_dir / "peers" / "tester" / "manifest.json").read_text())
+        self.assertEqual(manifest["shard_bytes"], 30000)
+        self.assertEqual(manifest["shard_count"], 4)
+        self.assertEqual(manifest["file_sha256"], self.sha)
+        self.assertEqual(manifest["sha256"], self.sha)
+        self.assertEqual([s["index"] for s in manifest["shards"]], [0, 1, 2, 3])
+        for shard in manifest["shards"]:
+            self.assertTrue(shard["key"].startswith("peers/tester/shards/"))
+            self.assertTrue(shard["proof"])
+        self.assertTrue(hive.verify_manifest_shards(manifest))
+        self.assertEqual(manifest["shards"][0]["sha256"],
+                         hashlib.sha256(
+                             (self.hub_dir / manifest["shards"][0]["key"]).read_bytes()
+                         ).hexdigest())
+        # The Merkle root is the PennyChain binary tree over the leaf hexes.
+        self.assertEqual(
+            manifest["shard_merkle_root"],
+            hive.shard_merkle_root([s["sha256"] for s in manifest["shards"]]))
+
+    def test_fetch_reassembles_with_whole_file_sha_parity(self) -> None:
+        fetched = hive.fetch_peers(self.hub, self.work2, binary=str(WUBU_BIN))
+        entry = fetched["tester"]
+        self.assertEqual(len(entry["checkpoints"]), 1)
+        out = Path(entry["checkpoints"][0]["path"])
+        self.assertTrue(out.is_file())
+        self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), self.sha)
+        self.assertEqual(entry["shards"]["shards_downloaded"], 4)
+        self.assertEqual(entry["shards"]["shards_skipped"], 0)
+
+    def test_interrupted_transfer_resumes_without_refetching_verified_shards(self) -> None:
+        first = hive.fetch_peers(self.hub, self.work2, binary=str(WUBU_BIN))
+        total_bytes = sum(int(s["bytes"]) for s in self.manifest["shards"])
+        self.assertEqual(first["tester"]["shards"]["bytes_downloaded"], total_bytes)
+        shard_keys = [s["key"] for s in self.manifest["shards"]]
+        # Simulate an interrupted transfer: drop the final shard only.
+        (self.work2 / shard_keys[-1]).unlink()
+        again = hive.fetch_peers(self.hub, self.work2, binary=str(WUBU_BIN))
+        stats = again["tester"]["shards"]
+        self.assertEqual(stats["shards_skipped"], 3)
+        self.assertEqual(stats["shards_downloaded"], 1)
+        refetch_fraction = stats["bytes_downloaded"] / float(total_bytes)
+        self.assertLessEqual(refetch_fraction, 0.5,
+                             "resume must cut bytes re-fetched by >=50%")
+        out = Path(again["tester"]["checkpoints"][0]["path"])
+        self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), self.sha)
+
+    def test_corrupted_shard_rejection_rate_is_one(self) -> None:
+        shard_keys = [s["key"] for s in self.manifest["shards"]]
+        rejected = 0
+        for index, key in enumerate(shard_keys):
+            hub_dir = self.hub_dir.parent / f"{self.hub_dir.name}_corrupt_{index}"
+            if hub_dir.exists():
+                shutil.rmtree(hub_dir, ignore_errors=True)
+            shutil.copytree(self.hub_dir, hub_dir)
+            try:
+                victim = hub_dir / key
+                raw = bytearray(victim.read_bytes())
+                raw[0] ^= 0x5A
+                victim.write_bytes(bytes(raw))
+                hub = hive.HiveHub("unused/local", local_dir=str(hub_dir))
+                work = Path(tempfile.mkdtemp(prefix="shard_corrupt_work_"))
+                try:
+                    fetched = hive.fetch_peers(hub, work, binary=str(WUBU_BIN))
+                    if not fetched["tester"]["checkpoints"]:
+                        rejected += 1
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
+            finally:
+                shutil.rmtree(hub_dir, ignore_errors=True)
+        self.assertEqual(rejected, len(shard_keys))
+        self.assertEqual(rejected / float(len(shard_keys)), 1.0)
 
 
 class HubRepoConfigTest(unittest.TestCase):
