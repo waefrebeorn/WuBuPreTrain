@@ -1146,3 +1146,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: Gate GK (nest descriptor/spread) is registered in the regression gate manifest and GATE_ORDER/SCHEDULE_ORDER; 02375ec9 stream/seq parity was already folded into main at f147d2be.
 
 - 2027-01-02: folded into main: swarm-l520-port-0d389eb6-b2, swarm-l516-port-02375ec9-b2, swarm-l510-port-ce335a30-b2.
+
+- 2027-01-02: folded into main: carry/cb883728be.
