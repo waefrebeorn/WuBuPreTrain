@@ -55,7 +55,7 @@ in the forward and backward pass, exactly like `--nest-transition-identity`.
 
 ## Own tests
 
-`make test_tangent_flow` (gate EJ):
+`make test_tangent_flow` (gate EM):
 
 - param count formula and rank clamp;
 - init identity exact (`|y - v| < 1e-7`), `gain == 0` identity, in-place
