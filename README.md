@@ -1118,3 +1118,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: Gate AJ green again: the wizard-distill interior-ball guard projects offending embedding rows back inside the ball instead of discarding the whole Adam step, so all-on ball-VAE + geodesic decode no longer freezes teacher training (`docs/WIZARD_DISTILL.md`; agreement 1.0, cont 1.0, max_bn2 0.799996).
 
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
+- 2027-01-02: Gate CR green again: the prompt-marker leak guard runs before trajectory sampling so a tainted corpus fails closed at step 1, and the Lane 97 seed-7 hard-oracle fixture is re-baselined to the all-on tiny default (`--consensus-samples 0`, baseline 4.2931282186, gain +0.0014188556, kept 85/181; thresholds unchanged) (`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`).
