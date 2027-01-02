@@ -148,7 +148,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_hyper_rl.c \
         src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \
-        src/wubu_kernels.c src/wubu_model.c \
+        src/wubu_kernels.c src/wubu_model.c src/wubu_mp2s_host.c \
         src/wubu_ball_ssm.c \
         src/wubu_riemann_opt.c \
         src/wubu_geo_audit.c \
@@ -2295,3 +2295,7 @@ eval-frontier-gauntlet:
 	else \
 	  echo "eval-frontier-gauntlet: no checkpoint at $(WUBU_FRONTIER_CKPT); self-test passed"; \
 	fi
+
+.PHONY: mp2s_resume_gate
+mp2s_resume_gate: test_mp2s_resume_gate
+	./test_mp2s_resume_gate
