@@ -182,9 +182,17 @@ static int check_dims(int d, int rank)
  * analytic gradient of the live loss wrt the per-layer tangent flow params.
  * This exercises the slot boundary, pre-transport ordering, p_prev mapping and
  * tf_pre index used by seq_forward_backward_impl. */
+/* Score the training objective (grad != NULL) so the probe matches the
+ * analytic gradient: with the all-on ball-VAE bottleneck the training loss
+ * uses the sampled latent while grad == NULL is the deterministic eval mean. */
 static double tf_loss(const WuBuModel *m, const uint8_t *tokens, size_t T)
 {
-    return wubu_seq_forward_backward(m, tokens, T, NULL, NULL);
+    double *scratch = (double *)calloc(m->n_params ? m->n_params : 1u,
+                                       sizeof(double));
+    if (!scratch) return -1.0;
+    const double loss = wubu_seq_forward_backward(m, tokens, T, scratch, NULL);
+    free(scratch);
+    return loss;
 }
 
 static int test_model_wiring(void)
