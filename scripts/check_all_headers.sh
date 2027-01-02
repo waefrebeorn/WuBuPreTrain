@@ -93,6 +93,7 @@ MANIFEST = {
         "wubu_fastpath.h",
         "wubu_flex_infer.h",
         "wubu_flex_train.h",
+        "wubu_fmatrix_mix.h",
         "wubu_geo_audit.h",
         "wubu_hebb_mem.h",
         "wubu_hive.h",
@@ -210,7 +211,6 @@ MANIFEST = {
         "wubu_wizard_shard.h",
         "wubu_wizard_trace_ingest.h",
         "wubu_wizard_train.h",
-        "wubu_fmatrix_mix.h",
     ],
     "regression_gates": [
         "A1",
