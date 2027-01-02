@@ -939,6 +939,30 @@ static double wubu_t_curvature_host(double alpha, double c_min_base,
     return c;
 }
 
+/* Exact derivative of the host/device bounded-curvature rule w.r.t. alpha:
+ * sigmoid(alpha) while softplus(alpha)+floor is strictly inside [eps, upper],
+ * zero while the clamp is active. */
+static double wubu_t_dcurv_dalpha_host(double alpha, double c_min_base,
+                                       double c_min_ratio, unsigned int layer)
+{
+    double floor_c = c_min_base * pow(c_min_ratio, (double)layer);
+    double eps = (floor_c * 1e-6 > DBL_EPSILON * 64.0) ? floor_c * 1e-6
+                                                       : DBL_EPSILON * 64.0;
+    double upper = 1.0 / (1.0 + eps);
+    double sp;
+    if (alpha > 25.0) sp = alpha;
+    else if (alpha < -25.0) sp = exp(alpha);
+    else sp = log1p(exp(alpha));
+    double c = sp + floor_c;
+    if (!isfinite(c) || c <= eps || c >= upper) return 0.0;
+    if (alpha >= 0.0) {
+        double e = exp(-alpha);
+        return 1.0 / (1.0 + e);
+    }
+    double e = exp(alpha);
+    return e / (1.0 + e);
+}
+
 static __device__ double wubu_t_block_sum(double val, double *sred)
 {
     for (int off = 16; off > 0; off >>= 1)
@@ -1274,10 +1298,11 @@ __global__ void wubu_t_transport_fwd_kernel(const float *x_pre, float *x_out,
     }
     n2 = wubu_t_block_sum(n2, sred);
     double k = sqrt(c_from / c_to);
+    double lim = (max_bn2 > 0.0) ? max_bn2 : (1.0 - 1e-6);
     double s = 1.0;
-    if (max_bn2 > 0.0) {
+    {
         double bn2 = c_from * n2;
-        if (bn2 > max_bn2 && bn2 > 0.0) s = sqrt(max_bn2 / bn2);
+        if (bn2 > lim && bn2 > 0.0) s = sqrt(lim / bn2);
     }
     double sc = k * s;
     for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x)
@@ -1309,9 +1334,10 @@ __global__ void wubu_t_transport_bwd_kernel(const float *x_pre, float *dy,
         dy_xhat += (double)dp[j] * xhat;
     }
     dy_xhat = wubu_t_block_sum(dy_xhat, sred);
-    const bool guard = (max_bn2 > 0.0 && n2 > 0.0 && c_from * n2 > max_bn2);
+    const double lim = (max_bn2 > 0.0) ? max_bn2 : (1.0 - 1e-6);
+    const bool guard = (n2 > 0.0 && c_from * n2 > lim);
     if (guard) {
-        double rlim = sqrt(max_bn2 / c_to);
+        double rlim = sqrt(lim / c_to);
         double coeff = (xn > 0.0) ? rlim / xn : 0.0;
         for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
             double xhat = (xn > 0.0) ? (double)xp[j] / xn : 0.0;
@@ -1333,14 +1359,12 @@ __global__ void wubu_t_transport_bwd_kernel(const float *x_pre, float *dy,
 
 __global__ void wubu_t_transport_alpha_grad_kernel(
         const double *dc_from, const double *dc_to,
-        const float *alpha_from, const float *alpha_to,
+        double dcurv_from, double dcurv_to,
         float *grad_from, float *grad_to)
 {
     if (threadIdx.x == 0) {
-        double sf = wubu_t_sigmoid((double)alpha_from[0]);
-        double st = wubu_t_sigmoid((double)alpha_to[0]);
-        grad_from[0] += (float)((*dc_from) * sf);
-        grad_to[0]   += (float)((*dc_to) * st);
+        grad_from[0] += (float)((*dc_from) * dcurv_from);
+        grad_to[0]   += (float)((*dc_to) * dcurv_to);
     }
 }
 
@@ -1795,7 +1819,7 @@ __global__ void wubu_t_hyp_rmsnorm_bwd_kernel(const float *x, const float *w,
                                               const float *rrms, const float *dy,
                                               float *dx, float *dw, size_t D, float eps,
                                               float c, float qmax,
-                                              float *grad_alpha, float alpha)
+                                              float *grad_alpha, double dcurv_dalpha)
 {
     __shared__ double sred[32];
     const size_t t = blockIdx.x;
@@ -1830,7 +1854,7 @@ __global__ void wubu_t_hyp_rmsnorm_bwd_kernel(const float *x, const float *w,
         double dg_dc = g * g * m2 * dth;
         double dinv_dc = -g * inv3 * m2 * dg_dc;
         double dc_row = sum_e * (inv * dg_dc + g * dinv_dc);
-        atomicAdd(grad_alpha, (float)(dc_row * wubu_t_sigmoid((double)alpha)));
+        atomicAdd(grad_alpha, (float)(dc_row * dcurv_dalpha));
     }
     for (size_t j = threadIdx.x; j < D; j += blockDim.x) {
         double xv = (double)xt[j];
@@ -1887,7 +1911,7 @@ __global__ void wubu_t_hyp_rope_bwd_kernel(const float *u, float *du, size_t row
                                            float ctx_scale, float yarn_scale,
                                            uint32_t yarn_orig_ctx, uint32_t fallback_ctx,
                                            uint32_t max_ctx, size_t seq, float c, float qmax,
-                                           float *grad_alpha, float alpha)
+                                           float *grad_alpha, double dcurv_dalpha)
 {
     const size_t rh = blockIdx.x;
     if (rh >= rows * H) return;
@@ -1943,7 +1967,7 @@ __global__ void wubu_t_hyp_rope_bwd_kernel(const float *u, float *du, size_t row
     }
     if (grad_alpha && threadIdx.x == 0) {
         double dc_row = cross_sum * (g * g * dth) * hn2 / (double)DH;
-        atomicAdd(grad_alpha, (float)(dc_row * wubu_t_sigmoid((double)alpha)));
+        atomicAdd(grad_alpha, (float)(dc_row * dcurv_dalpha));
     }
 }
 
@@ -2517,13 +2541,13 @@ __global__ void wubu_t_ball_bwd_kernel(const float *a, const float *u,
 }
 
 /* --- curvature-gradient assembly ----------------------------------------- */
-__global__ void wubu_t_alpha_grad_kernel(const double *d_ch, const float *alpha_ptr,
+__global__ void wubu_t_alpha_grad_kernel(const double *d_ch, double dcurv_dalpha,
                                          float *grad_alpha, size_t H)
 {
     if (threadIdx.x == 0) {
         double dc = 0.0;
         for (size_t h = 0; h < H; h++) dc += d_ch[h];
-        grad_alpha[0] += (float)(dc * wubu_t_sigmoid((double)alpha_ptr[0]));
+        grad_alpha[0] += (float)(dc * dcurv_dalpha);
     }
 }
 
@@ -8900,7 +8924,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 x1, ln2, rrms2, tr->d_dxn2, tr->d_dx,
                 tr->d_grad + base + tr->lo_ln2, D, 1e-5f,
                 (float)tr->curve[l], (float)tr->hyp_qmax,
-                tr->d_grad + base + tr->lo_alpha_c, tr->alpha_host[l]);
+                tr->d_grad + base + tr->lo_alpha_c,
+                wubu_t_dcurv_dalpha_host((double)tr->alpha_host[l], tr->c_min_base,
+                                         tr->c_min_ratio, (unsigned int)l));
         } else {
             wubu_t_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
                 x1, ln2, rrms2, tr->d_dxn2, tr->d_dx,
@@ -8998,7 +9024,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                     ap.attn_x, ln_a, ap.rrms_a, ap.dxn, tr->d_dx,
                     tr->d_grad + base + tr->lo_ln_attn, D, 1e-5f,
                     (float)tr->curve[l], (float)tr->hyp_qmax,
-                    tr->d_grad + base + tr->lo_alpha_c, tr->alpha_host[l]);
+                    tr->d_grad + base + tr->lo_alpha_c,
+                wubu_t_dcurv_dalpha_host((double)tr->alpha_host[l], tr->c_min_base,
+                                         tr->c_min_ratio, (unsigned int)l));
             } else {
                 wubu_t_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
                     ap.attn_x, ln_a, ap.rrms_a, ap.dxn, tr->d_dx,
@@ -9047,7 +9075,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
         if (cuda_launch_checked() != 0) return -1;
 
         wubu_t_alpha_grad_kernel<<<1, 1u>>>(
-            tr->d_ch, tr->d_params + base + tr->lo_alpha_c,
+            tr->d_ch,
+            wubu_t_dcurv_dalpha_host((double)tr->alpha_host[l], tr->c_min_base,
+                                     tr->c_min_ratio, (unsigned int)l),
             tr->d_grad + base + tr->lo_alpha_c, H);
         if (cuda_launch_checked() != 0) return -1;
 
@@ -9062,7 +9092,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                         tr->ctx_scale, tr->rope_yarn_scale, tr->rope_yarn_orig_ctx,
                         tr->rope_fallback_ctx, tr->rope_max_ctx, T,
                         (float)tr->curve[l], (float)tr->hyp_qmax,
-                        tr->d_grad + base + tr->lo_alpha_c, tr->alpha_host[l]);
+                        tr->d_grad + base + tr->lo_alpha_c,
+                        wubu_t_dcurv_dalpha_host((double)tr->alpha_host[l], tr->c_min_base,
+                                                 tr->c_min_ratio, (unsigned int)l));
             } else {
                 unsigned int half = (unsigned int)(DH / 2u);
                 size_t n = rows * H * (size_t)half;
@@ -9172,7 +9204,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 x_in, ln1, rrms1, tr->d_dxn1, tr->d_dx,
                 tr->d_grad + base + tr->lo_ln1, D, 1e-5f,
                 (float)tr->curve[l], (float)tr->hyp_qmax,
-                tr->d_grad + base + tr->lo_alpha_c, tr->alpha_host[l]);
+                tr->d_grad + base + tr->lo_alpha_c,
+                wubu_t_dcurv_dalpha_host((double)tr->alpha_host[l], tr->c_min_base,
+                                         tr->c_min_ratio, (unsigned int)l));
         } else {
             wubu_t_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
                 x_in, ln1, rrms1, tr->d_dxn1, tr->d_dx,
@@ -9220,8 +9254,10 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             const size_t prev_base = tr->off_layers + (size_t)tr->slot_phys[s - 1u] * tr->layer_stride;
             wubu_t_transport_alpha_grad_kernel<<<1u, 1u>>>(
                 tr->d_scalar + 5, tr->d_scalar + 6,
-                tr->d_params + prev_base + tr->lo_alpha_c,
-                tr->d_params + base + tr->lo_alpha_c,
+                wubu_t_dcurv_dalpha_host((double)tr->alpha_host[l - 1u], tr->c_min_base,
+                                         tr->c_min_ratio, (unsigned int)(l - 1u)),
+                wubu_t_dcurv_dalpha_host((double)tr->alpha_host[l], tr->c_min_base,
+                                         tr->c_min_ratio, (unsigned int)l),
                 tr->d_grad + prev_base + tr->lo_alpha_c,
                 tr->d_grad + base + tr->lo_alpha_c);
             if (cuda_launch_checked() != 0) return -1;

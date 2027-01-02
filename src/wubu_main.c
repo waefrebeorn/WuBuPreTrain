@@ -5008,6 +5008,7 @@ typedef struct {
     int         has_n_heads;      uint32_t n_heads;
     int         has_d_ff;         uint32_t d_ff;
     int         has_ctx_len;      uint32_t ctx_len;
+    int         has_ball_vae_weight; double ball_vae_weight;
     int         has_steps;        size_t   steps;
     int         has_teacher_steps; size_t  teacher_steps;
     int         has_eval_tokens;  size_t   eval_tokens;
@@ -5028,6 +5029,10 @@ static int wubu_cli_wizard_distill_run(const WuBuCliWizardDistill *o, uint64_t s
     if (!o) return 1;
     WuBuWizardDistillConfig cfg;
     wubu_wizard_distill_default_cfg(&cfg);
+    if (o->has_ball_vae_weight) {
+        cfg.has_ball_vae_weight = 1;
+        cfg.ball_vae_weight = o->ball_vae_weight;
+    }
 
     if (o->load_path && o->load_path[0]) {
         WuBuModel base;
@@ -9157,6 +9162,8 @@ int main(int argc, char **argv)
         wo.d_ff = (uint32_t)ff_width;
         wo.has_ctx_len = (ctx_len_cli > 0);
         wo.ctx_len = (ctx_len_cli > 0) ? (uint32_t)ctx_len_cli : 0u;
+        wo.has_ball_vae_weight = has_ball_vae_weight;
+        wo.ball_vae_weight = ball_vae_weight;
         return wubu_cli_wizard_distill_run(&wo, seed);
     }
 

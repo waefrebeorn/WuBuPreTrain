@@ -112,7 +112,11 @@ Failing any gate makes `wubu_wizard_distill_run` return non-zero and
 - A poisoned-shard rollback fixture (bit-exact restoration).
 - A planted warm-start distillation regression (untrained teacher, zero
   tolerance) that triggers the post-merge rollback, restores bit-exactly
-  (`distill_rollback_bytes_differ == 0`), and reports `student_bpc == merge_bpc`.
+  (`distill_rollback_bytes_differ == 0`), and reports
+  `distill_pre_rollback_bpc > merge_bpc` (the distillation really regressed
+  before the restore) with `rollback_triggered == false` and `geo_loss > 0`
+  (the geodesic absorption term was active). The same fixture runs in
+  `--gate` mode.
 - An improving run that does not trigger the distillation rollback.
 - Invalid NaN and negative `distill_rollback_bpc_tol` rejection.
 - A gate-failing run that neither creates nor overwrites the `--save` target.
@@ -176,20 +180,37 @@ again with every design on: `status=0`, `agreement=1.0000`, `cont=1.0000`,
 
 The planted warm-start rollback fixture also exercises the geodesic
 absorption path (`geo_weight` default on): it distils on a constant-byte
-poisoned corpus so the update really regresses, and the post-merge snapshot
-is restored bit-exactly (`distill_rollback_triggered=1`,
-`distill_rollback_bytes_differ=0`, `distill_bpc_delta=0.0`).
-`./test_wizard_distill` is `37 passed, 0 failed` with all designs on at
-`41d8877a`.
+poisoned corpus so the update really regresses. It asserts the merge did not
+roll back (`rollback_triggered=0`, so the geodesic target stays live) and
+`geo_loss > 0`; that the pre-rollback held-out BPC is worse than `merge_bpc`
+(reported as `metrics.distill_pre_rollback_bpc`); and that the post-merge
+snapshot is then restored bit-exactly (`distill_rollback_triggered=1`,
+`distill_rollback_restored=1`, `distill_rollback_bytes_differ=0`). The fixture
+runs in both unit mode and `--gate` mode; gate JSON exposes
+`fixtures.planted_rollback_triggered/restored/bytes_differ`,
+`planted_geo_absorption_exercised` and `planted_pre_rollback_regressed`, and
+`scripts/wubu_wizard_distill_gate.py` requires all of them.
 
-Open interaction (2027-01-02): the ball-VAE merge (`e448d073`, tip `aab343e2`)
-makes the full-recipe fixture abort at the interior-ball guard: the trained
-teacher's reported `max_bn2 = 0.8134` exceeds the `bn2_max = 0.80` default
-(with `--ball-vae-weight 0` the recipe is green again, `agreement=1.0000`,
-`cont=1.0000`). The planted rollback fixture itself still passes. The ball-VAE
-latent is bounded by the Poincare ball (`c||z||^2 < 1`), so the `bn2_max`
-guard and the all-on ball-VAE design need to be reconciled (no gate was
-loosened here).
+`--ball-vae-weight` is now wired into the `--wizard-distill` path:
+`WuBuWizardDistillConfig` carries `has_ball_vae_weight` / `ball_vae_weight`,
+`wubu_wizard_distill_config_to_model` applies the override (rejecting
+negative/non-finite values), and `wubu_fast --wizard-distill` forwards the
+parsed global flag (previously it was silently ignored on that subcommand).
+The `test_ball_vae_override` unit test asserts the override reaches
+`WuBuConfig`.
+
+Open interaction (2027-01-02, still open): the ball-VAE merge (`e448d073`)
+makes the default all-on full-recipe fixture abort at the interior-ball
+guard: the trained teacher's reported `max_bn2 = 0.8134` exceeds the
+`bn2_max = 0.80` default. With the now-wired `--ball-vae-weight 0` the gate
+is green again at this commit: `status=0 passed=true agreement=1.0000
+bpc_gain=3.7931 bpc_gap=-0.0042 cont=1.0000 merge_delta=-0.0004
+max_bn2=0.4019 sniff_regress_pp=0.0000 donors=2 eval_tokens=500000`. The
+ball-VAE latent is bounded by the Poincare ball (`c||z||^2 < 1`), so the
+`bn2_max` guard and the all-on ball-VAE design need to be reconciled (no gate
+was loosened here). At this commit `./test_wizard_distill` is `39 passed,
+6 failed`: the six failures are the all-on full-recipe fixture aborting at
+that same guard, not the rollback path.
 
 ## Measured warm-start regression (before / after)
 
@@ -245,4 +266,8 @@ effectively disabled) reproduces the raw regression in this worktree:
   was already worse than its `--load` checkpoint before the merge.
 - The self-teacher seed losses and the absorption baseline are separate
   paths (`phase21_l21`, `phase21_l27`) and are not fixed by this rollback.
-- Gate AJ has not yet received an independent red-team audit.
+- An independent red-team audit (2027-01-02) found and this commit fixed:
+  gate mode did not run the planted rollback fixture, the fixture's
+  `student_bpc == merge_bpc` / `distill_bpc_delta == 0` checks were
+  tautological, the geodesic-path claim was unasserted, and
+  `--ball-vae-weight` was silently ignored by `--wizard-distill`.

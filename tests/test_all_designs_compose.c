@@ -465,6 +465,42 @@ static void test_hyper_rl_default_stage(void)
     wubu_free(&m);
 }
 
+/* At the bounded-curvature clamp the integrated dL/dalpha must vanish:
+ * the forward curvature is constant in alpha, so a nonzero analytic gradient
+ * cannot match central finite differences. */
+static void test_clamped_curvature_gradient(void)
+{
+    WuBuConfig c = small_all_on_cfg();
+    c.huginn = 0u;
+    c.n_loops = 1u;
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    CHECK(wubu_init(&m, &c, 23u) == 0, "init clamped-curvature model");
+    const size_t idx = m.off_layers + m.lo_alpha_c;
+    m.params[idx] = 12.0f;  /* softplus(12)+floor is above the clamp upper bound */
+
+    uint8_t toks[8] = { 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    CHECK(grad != NULL, "clamped-curvature grad alloc");
+    double loss = loss_for_cfg(&m, toks, sizeof(toks), grad, NULL);
+    double ana = grad[idx];
+
+    const double eps = 1e-3;
+    const float orig = m.params[idx];
+    m.params[idx] = (float)((double)orig + eps);
+    double lp = loss_for_cfg(&m, toks, sizeof(toks), NULL, NULL);
+    m.params[idx] = (float)((double)orig - eps);
+    double lm = loss_for_cfg(&m, toks, sizeof(toks), NULL, NULL);
+    m.params[idx] = orig;
+    double fd = (lp - lm) / (2.0 * eps);
+    printf("    clamped curvature gradient: analytic=%.3e fd=%.3e (loss %.6f)\n",
+           ana, fd, loss);
+    CHECK(fabs(ana - fd) < 1e-5,
+          "clamped curvature gradient matches FD (ana=%.3e fd=%.3e)", ana, fd);
+    free(grad);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_defaults_and_nest_grad();
@@ -475,6 +511,7 @@ int main(void)
     test_hebb_canary_strict();
     test_ledger_roundtrip();
     test_hyper_rl_default_stage();
+    test_clamped_curvature_gradient();
     printf("[all_designs_compose] pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

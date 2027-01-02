@@ -87,6 +87,25 @@ efficiency-only, seed 44 Pareto WIN (dominated baseline on that single seed).
 The 3-seed accuracy criterion fails and transport adds ~1-55% latency, so the
 flag remains **off**.
 
+## Correctness fixes (2027-01-01)
+
+- `wubu_curvature_transport_fwd/bwd` now honor the documented default norm
+  guard: `max_bn2 <= 0` clamps `c_to * ||y||^2 <= 1 - 1e-6` (CPU and CUDA
+  kernels), instead of silently disabling the clamp while the header
+  promised the default. Regression: `test_wubu_space` near-boundary check.
+- The integrated curvature gradient is clamp-exact: every path that multiplies
+  a curvature gradient into `d(alpha)` now uses `d(bounded c)/d(alpha)`,
+  which is `sigmoid(alpha) * loop_scale` strictly inside the bounded-curvature
+  interval and `0` while the clamp is active (CPU layers, shell objective,
+  and the CUDA alpha/transport/hyp-rmsnorm/hyp-rope gradient kernels).
+  Regression: `test_all_designs_compose` clamped-alpha finite-difference check
+  (analytic `-6.901e-03` -> `0.000e+00`, FD `0.000e+00`).
+- Verified already fixed at HEAD: CUDA trainer struct fields for
+  `layer_transport`/`d_tr_pre` and the `wubu_t_transport_fwd_kernel` launch;
+  train/eval transport predicate parity under Huginn (`transport_on`/streaming
+  both gate only on `layer_transport && !euc`). CUDA rejects
+  `curv_delta_res != 0`, so the cumulative-sum subclaim is unreachable.
+
 ## Caveats
 
 - The matched A/B ran on CPU (`wubu_fast --scale tiny`, 4.0M tokens/seed)
