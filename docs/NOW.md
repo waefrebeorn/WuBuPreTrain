@@ -1,5 +1,3 @@
-2027-01-02: tiny continual training passes 94/94. Seed 42's earlier canary drift was not an fp-reorder tolerance problem: the pressure decision had folded trained FFN width, and the target moved by about 3e-3. A mild rank drop no longer overrides Fisher capacity pressure, so seed 42 grows and then folds the added width. Nesting a ball left all-position logits unchanged (max delta about 3e-8) but raised target BPC because curvature-router and MoE balance losses are summed per layer. A nested shell whose attention and FFN outputs are still zero no longer adds those balance terms, and the matching backward coefficients are zeroed. After growth, a calibrated hold with Fisher below baseline and widened FFN folds the unused width. The calibrated pressure fixture is a constant 0xFF stream so seed 43 produces Fisher capacity pressure; thresholds were not lowered. Stale tiny pins were refreshed to the measured all-on values. Mobius projection now applies an identity-initialized ball translation before readout, with backward through the saved hidden state. The shell router also runs on the sequence path once a table has been installed. Geodesic decoding maps class rows when EuclidParam readout is on, not only when embed is on. Lorentz mix/scale FD mismatch on the all-on preset disappears when the VAE eval path is not mixed into the finite-difference loss; with ball_vae_weight=0 the mix and scale gradients match FD.
-
 # WuBu now
 
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
@@ -184,6 +182,18 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l489_port_4771f934: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l451_port_0d24801f: GOAL G5 | OUTCOME win | METRIC merge_build_rc 1 -> 0 (worker-reported)
 - swarm_l501_port_e3c7c339_b2: GOAL G5 | OUTCOME win | METRIC check_all_headers_rc 11 -> 0 (worker-reported)
+- Wire the complete owner hyperbolic transformer block (editing Makefile)
+- Fold swarm-l280-audit-R-1798743361 into main
+- Fold swarm-l373-math-nest-boundary-relative into main
+- Fold swarm-l384-math-nest-boundary-relative-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NEST_BOUNDARY_POINTS.md, docs/NOW.md)
+- Fix failing gate G (editing src/wubu_physics_scale_grow.c)
+- Fold swarm-l392-math-nest-spatiotemporal-dual into main
+- Fold swarm-l377-math-nest-projective-cascade into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/PROJECTIVE_CASCADE.md)
+- Fold swarm-l367-audit-AH-1798804740 into main (editing README.md, docs/FASTPATH.md, include/wubu_fastpath.h, src/wubu_fastpath.c, src/wubu_model.c)
+- Fold carry/1b7d8d9356 into main (editing src/wubu_model.c)
+- Fix failing gate EG
+- Fold swarm-l498-gap-round-4 into main (editing README.md, docs/GAP_LEDGER.md, docs/NOW.md, research/gap_ledger_rounds.json, research/gap_ledger_state.json)
+- Fix failing gate FA
 - swarm_l505_gap_round_4_fix: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_measure_first_unmeasured 15 -> 49 (worker-reported)
 - swarm_l444_port_c17394ef: GOAL G5 | OUTCOME win | METRIC ckpt_load_entry_points_ok 0 -> 12 (worker-reported)
 - swarm_l479_port_b30301e6: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
@@ -191,6 +201,12 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
 - swarm_l392_math_nest_spatiotemporal_dual: GOAL G6 | OUTCOME neutral | METRIC g6_next_frame_mse_control_vs_design 0.175043 -> 0.176616 (CPU synthetic slice, not a win; FD+serialization+param-match 18/18; real video/audio + GPU A/B queued under needs-gpu) (worker-reported)
 - swarm_l530_port_0d3929b0: GOAL G5 | OUTCOME win | METRIC link_undefined_symbols 5 -> 0 (merged 0d3929b0 with both behaviors: wubu_st_nest.c in SRCS, union TEST_SUITES, Gate EO+EJ, headers manifest sorted; make wubu-fast RC0; test_wubu_st_nest 18/18; test_omni_unify 208/0; check_all_headers.sh PASS 136) (worker-reported)
+- swarm_l491_wizard_distill_allon_rollback_fix: GOAL G5 | OUTCOME win | METRIC wizard_distill_gate_planted_fixture 0 -> 1 (worker-reported)
+- swarm_l506_port_fc8d3844: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_errors 38 -> 0 (nvcc dup-member block removed; GPU gate unverifiable here, CPU build + header gate PASS) (worker-reported)
+- swarm_l485_port_427bc3a7: GOAL G5 | OUTCOME win | METRIC wubu_fast_link_undefined_symbols 9 -> 0 (worker-reported)
+- swarm_l488_port_801fd704: GOAL G5 | OUTCOME win | METRIC cuda_build_missing_member_errors 94 -> 0 (struct fields restored; verified CPU build rc 0 + test_lorentz_branch 28/0 + headers PASS) (worker-reported)
+- swarm_l516_port_02375ec9_b2: GOAL G5 | OUTCOME win | METRIC gate_manifest_drift_rc 11 -> 0 (worker-reported)
+- swarm_l520_port_0d389eb6_b2: GOAL G5 | OUTCOME win | METRIC merged_quat_shell_interp_build_rc 2 -> 0 (worker-reported)
 
 ## needs-gpu
 
