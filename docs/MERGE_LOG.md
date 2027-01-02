@@ -272,10 +272,28 @@
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
+- 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; build green, `test_all_designs_on` 30/0.
+
+- 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143, swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b, swarm-l295-math-hyperbolic-rmsnorm-rope-fix, swarm-l282-audit-Z-1798738690, swarm-l276-hermes-8258803420-fix, swarm-l341-port-54c44a36, swarm-l335-math-deep-theory-fix, swarm-l322-audit-AT-1798790853, swarm-l332-trunk-gpu-link-gate-fix, swarm-l256-audit-G-1798732547.
+- 2027-01-01: port b78b7ab1ca merged into main (d135fe6): resolved hop_cap/hop_len state, stream multihop helper, all-on SSM inline path, curv-MoE grow guard; registered gate FM.
 
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; build green, `test_all_designs_on` 30/0.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
 
+- 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge, swarm-l368-audit-X-1798800280, swarm-l363-sdft-continual-fix. Combined checks: test_byte_patch 692/0 (two-step run), test_sdft 108/0, test_wizard_train 186/0; the wizard negative warm-start test now uses learning rate 0.5 ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).
 - 2027-01-01: folded into main: swarm-l295-math-hyperbolic-rmsnorm-rope-fix, swarm-l282-audit-Z-1798738690, swarm-l276-hermes-8258803420-fix, swarm-l341-port-54c44a36, swarm-l335-math-deep-theory-fix, swarm-l322-audit-AT-1798790853, swarm-l332-trunk-gpu-link-gate-fix, swarm-l256-audit-G-1798732547, swarm-l323-audit-AU-1798790941, swarm-l343-port-base-350169a1, swarm-l316-audit-CN-1798790986, swarm-l346-math-product-head-split-ab-fix.
+
+- 2027-01-01: folded into main: swarm-l334-math-geodesic-shared-decoding-fix, swarm-l352-math-mine-fix, swarm-l356-audit-AS-1798678141, swarm-l355-audit-FB-1798685218, swarm-l360-pareto-harden-fix, swarm-l359-niah-fix, swarm-l361-arm4-matched-fix, swarm-l351-math-riemannian-readout-adam-fix, swarm-l291-audit-X-1798738592, swarm-l265-audit-AJ-1798749599.
+
+- 2027-01-01: folded into main: carry/125502e8f4.
+
+- 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge.
+
+- 2027-01-01: folded into main: swarm-l382-port-b78b7ab1.
+
+- 2027-01-01: folded into main: swarm-l287-hermes-8273324566.
+- 2027-01-01: fix regression gate manifest by removing duplicate EH; SDFT regression is Gate EJ, preserving the math inventory Gate FM. Wizard negative warm-start test searches for a regressing learning rate without changing thresholds.
+
+- 2027-01-01: folded into main: carry/verified-bytepatch-allon-diverge-fbf4203.

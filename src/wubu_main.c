@@ -83,6 +83,33 @@ static void continual_apply_hebb_cli(WuBuContinualCfg *ccfg, bool enabled,
     if (gain >= 0.0) ccfg->hebb_readout_gain = gain;
 }
 
+/* Forward --continual-update / --continual-icl-* / --continual-sdft-* to the
+ * self-distillation configuration.  Unset options keep the defaults. */
+static void continual_apply_update_cli(WuBuContinualCfg *ccfg,
+                                       const char *mode_name,
+                                       bool icl_threshold_set,
+                                       double icl_threshold,
+                                       long sdft_tokens,
+                                       double sdft_temp,
+                                       long sdft_seed,
+                                       double isdft_rho)
+{
+    if (!ccfg) return;
+    if (mode_name && mode_name[0]) {
+        if (strcmp(mode_name, "sft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_SFT;
+        else if (strcmp(mode_name, "sdft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_SDFT;
+        else if (strcmp(mode_name, "isdft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_ISDFT;
+    }
+    if (icl_threshold_set) ccfg->icl_gap_threshold = icl_threshold;
+    if (sdft_tokens > 0) ccfg->sdft_max_tokens = (size_t)sdft_tokens;
+    if (sdft_temp > 0.0) ccfg->sdft_temperature = sdft_temp;
+    if (sdft_seed > 0) ccfg->sdft_seed = (uint64_t)sdft_seed;
+    if (isdft_rho > 0.0) ccfg->isdft_rho = isdft_rho;
+}
+
 static int continual_hebb_readout_hook(void *user, const uint8_t *ctx,
                                        size_t ctx_len, double gain,
                                        float *logits, uint32_t vocab)
@@ -228,6 +255,19 @@ static void print_continual_result(const char *tag,
            res->scale_locality_ok ? 1 : 0,
            (unsigned long long)res->state_hash_before,
            (unsigned long long)res->state_hash_after, res->reason);
+    if (res->update_mode_used != WUBU_CONTINUAL_UPDATE_SFT ||
+        res->icl_probe_evaluated) {
+        const char *mname = (res->update_mode_used == WUBU_CONTINUAL_UPDATE_ISDFT)
+                                ? "isdft"
+                                : (res->update_mode_used == WUBU_CONTINUAL_UPDATE_SDFT
+                                       ? "sdft" : "sft");
+        printf("  update_mode=%s icl_probe=%d icl_passed=%d icl_gap=%.6f "
+               "student_nll=%.6f teacher_nll=%.6f sdft_kl=%.6f sampled=%zu\n",
+               mname, res->icl_probe_evaluated ? 1 : 0,
+               res->icl_probe_passed ? 1 : 0, res->icl_gap,
+               res->icl_student_nll, res->icl_teacher_nll,
+               res->sdft_reverse_kl, res->sdft_sampled_tokens);
+    }
 }
 
 /* Forward the --scale-* CLI configuration to the interaction-time continual
@@ -318,6 +358,8 @@ typedef struct {
     double         entail_cone_weight;
     bool           has_entail_cone_aperture;
     double         entail_cone_aperture;
+    bool           has_entail_cone_grad_cap;
+    double         entail_cone_grad_cap;
     bool           has_shell_schedule_warmup;
     int            shell_schedule_warmup;
     bool           has_shell_schedule_decay;
@@ -436,6 +478,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_shell_spread_lambda) cfg->shell_spread_lambda = (float)o->shell_spread_lambda;
     if (o->has_entail_cone_weight) cfg->entail_cone_weight = (float)o->entail_cone_weight;
     if (o->has_entail_cone_aperture) cfg->entail_cone_aperture = (float)o->entail_cone_aperture;
+    if (o->has_entail_cone_grad_cap) cfg->entail_cone_grad_cap = (float)o->entail_cone_grad_cap;
     if (o->has_shell_schedule_warmup) cfg->shell_schedule_warmup = (uint32_t)o->shell_schedule_warmup;
     if (o->has_shell_schedule_decay) cfg->shell_schedule_decay = (float)o->shell_schedule_decay;
     if (o->has_ball_infonce_weight) cfg->ball_infonce_weight = (float)o->ball_infonce_weight;
@@ -3111,7 +3154,7 @@ static void print_usage(const char *prog)
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F] [--curv-init-frac F]\n"
            "             [--shell-scale PHI|F] [--shell-spread-lambda F] [--shell-schedule-warmup N] [--shell-schedule-decay F]\n"
-           "             [--entail-cone-weight F] [--entail-cone-aperture RAD]\n"
+           "             [--entail-cone-weight F] [--entail-cone-aperture RAD] [--entail-cone-grad-cap F]\n"
            "             [--ball-infonce-weight W] [--ball-infonce-temp T] [--ball-infonce-stride S]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
            "             [--ball-flow-weight F] [--ball-flow-steps N] [--ball-flow-noise F]\n"
@@ -3161,7 +3204,7 @@ static void print_usage(const char *prog)
            "             [--family-scale] [--family-target-params N] [--family-target-layers N]\n"
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
-           "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--curriculum]\n"
+           "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--no-riem-embed-adam] [--curriculum]\n"
            "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
            "             [--block-probe] [--block-probe-steps N] [--block-probe-dist-min F]\n"
            "             [--block-probe-tol F] [--block-probe-seq-len N] [--block-probe-seed N]\n"
@@ -3204,6 +3247,9 @@ static void print_usage(const char *prog)
            "             [--rl-operand-max M] [--rl-max-digits D] [--rl-domain-mask K]\n"
            "             [--rl-seed S] [--rl-holdout-seed S] [--rl-report <out.json>]\n", prog);
     printf("  Continual: %s [--load <ckpt.wubu>] --continual-train [--continual-steps N]\n"
+           "             [--continual-update sft|sdft|isdft] [--continual-icl-threshold F]\n"
+           "             [--continual-sdft-tokens N] [--continual-sdft-temp F]\n"
+           "             [--continual-sdft-seed N] [--continual-isdft-rho F]\n"
            "             [--continual-payload <file|->] [--continual-response <file|->]\n"
            "             [--continual-canary <file|->] [--continual-locality-canary <file|->]\n"
            "             [--continual-reward F]\n"
@@ -5729,6 +5775,8 @@ int main(int argc, char **argv)
     double entail_cone_weight = 0.0;
     bool   has_entail_cone_aperture = false;
     double entail_cone_aperture = 0.0;
+    bool   has_entail_cone_grad_cap = false;
+    double entail_cone_grad_cap = 0.0;
     bool   has_ball_infonce_weight = false;
     double ball_infonce_weight = 0.05;
     bool   has_ball_infonce_temp = false;
@@ -5824,6 +5872,7 @@ int main(int argc, char **argv)
     bool   normuon            = false;
     bool   riem_adam          = false;
     bool   riem_embed_adam    = false;
+    bool   riem_embed_adam_off = false;
     bool   geo_audit          = false;
     uint32_t geo_audit_every  = 0u;
     bool   has_geo_audit_every = false;
@@ -6240,6 +6289,13 @@ int main(int argc, char **argv)
     const char  *continual_locality_canary_path = NULL;
     double       continual_reward  = 1.0;
     bool         continual_reward_set = false;
+    const char  *continual_update_mode = NULL;
+    double       continual_icl_threshold = 0.05;
+    bool         continual_icl_threshold_set = false;
+    long         continual_sdft_tokens = 0;
+    double       continual_sdft_temp = -1.0;
+    long         continual_sdft_seed = 0;
+    double       continual_isdft_rho = -1.0;
     bool         physics_scale_set = false;
     bool         continual_scale_calibrate = true;
     double       continual_rank_high_margin = -1.0;
@@ -6571,6 +6627,11 @@ int main(int argc, char **argv)
             if (!(entail_cone_aperture > 0.0) || entail_cone_aperture > 1.5707963267948966)
                 entail_cone_aperture = 0.5;
             has_entail_cone_aperture = true;
+        }
+        else if (strcmp(argv[i], "--entail-cone-grad-cap") == 0 && i + 1 < argc) {
+            entail_cone_grad_cap = atof(argv[++i]);
+            if (entail_cone_grad_cap < 0.0) entail_cone_grad_cap = 0.0;
+            has_entail_cone_grad_cap = true;
         }
         else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
             shell_schedule_warmup = atoi(argv[++i]);
@@ -7031,6 +7092,11 @@ int main(int argc, char **argv)
                 pretrain_ov.entail_cone_aperture = 0.5;
             pretrain_ov.has_entail_cone_aperture = true;
         }
+        else if (strcmp(argv[i], "--entail-cone-grad-cap") == 0 && i + 1 < argc) {
+            pretrain_ov.entail_cone_grad_cap = atof(argv[++i]);
+            if (pretrain_ov.entail_cone_grad_cap < 0.0) pretrain_ov.entail_cone_grad_cap = 0.0;
+            pretrain_ov.has_entail_cone_grad_cap = true;
+        }
         else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
             pretrain_ov.shell_schedule_warmup = atoi(argv[++i]);
             if (pretrain_ov.shell_schedule_warmup < 0) pretrain_ov.shell_schedule_warmup = 0;
@@ -7408,6 +7474,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
         else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
+        else if (strcmp(argv[i], "--no-riem-embed-adam") == 0)      riem_embed_adam_off = true;
         else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
         else if (strcmp(argv[i], "--block-probe") == 0)            block_probe = true;
         else if (strcmp(argv[i], "--block-probe-steps") == 0 && i + 1 < argc) {
@@ -7920,6 +7987,32 @@ int main(int argc, char **argv)
             continual_reward = v;
             continual_reward_set = true;
         }
+        else if (strcmp(argv[i], "--continual-update") == 0 && i + 1 < argc) {
+            continual_update_mode = argv[++i];
+            if (strcmp(continual_update_mode, "sft") != 0 &&
+                strcmp(continual_update_mode, "sdft") != 0 &&
+                strcmp(continual_update_mode, "isdft") != 0) {
+                fprintf(stderr,
+                        "ERROR: --continual-update must be sft, sdft or isdft\n");
+                return 1;
+            }
+        }
+        else if (strcmp(argv[i], "--continual-icl-threshold") == 0 && i + 1 < argc) {
+            continual_icl_threshold = atof(argv[++i]);
+            continual_icl_threshold_set = true;
+        }
+        else if (strcmp(argv[i], "--continual-sdft-tokens") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v > 0) continual_sdft_tokens = v;
+        }
+        else if (strcmp(argv[i], "--continual-sdft-temp") == 0 && i + 1 < argc)
+            continual_sdft_temp = atof(argv[++i]);
+        else if (strcmp(argv[i], "--continual-sdft-seed") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v > 0) continual_sdft_seed = v;
+        }
+        else if (strcmp(argv[i], "--continual-isdft-rho") == 0 && i + 1 < argc)
+            continual_isdft_rho = atof(argv[++i]);
         else if (strcmp(argv[i], "--continual-scale-calibrate") == 0) {
             continual_scale_calibrate = true;
         }
@@ -8432,6 +8525,7 @@ int main(int argc, char **argv)
         if (has_shell_spread_lambda) gpu_cfg.shell_spread_lambda = (float)shell_spread_lambda;
         if (has_entail_cone_weight) gpu_cfg.entail_cone_weight = (float)entail_cone_weight;
         if (has_entail_cone_aperture) gpu_cfg.entail_cone_aperture = (float)entail_cone_aperture;
+        if (has_entail_cone_grad_cap) gpu_cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
         if (has_ball_infonce_weight) gpu_cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) gpu_cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) gpu_cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -8741,6 +8835,7 @@ int main(int argc, char **argv)
             if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
             if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
             if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
+            if (has_entail_cone_grad_cap) m.cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
             if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -8887,6 +8982,7 @@ int main(int argc, char **argv)
             if (has_shell_spread_lambda) cfg.shell_spread_lambda = (float)shell_spread_lambda;
             if (has_entail_cone_weight) cfg.entail_cone_weight = (float)entail_cone_weight;
             if (has_entail_cone_aperture) cfg.entail_cone_aperture = (float)entail_cone_aperture;
+            if (has_entail_cone_grad_cap) cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
             if (has_ball_infonce_weight) cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -8926,6 +9022,7 @@ int main(int argc, char **argv)
             if (has_product_head_split)  cfg.product_head_split   = w4_product_head_split;
             if (has_product_euc_curv)    cfg.product_euc_curv     = product_euc_curv;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
+            if (riem_embed_adam_off)     cfg.riem_embed_adam      = 0u;
             if (geo_audit)               cfg.geo_audit            = 1u;
             if (has_geo_audit_every)     cfg.geo_audit_every      = geo_audit_every;
             if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;
@@ -10066,6 +10163,11 @@ int main(int argc, char **argv)
                                  continual_hebb_nfeat, continual_hebb_gain);
         continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
         if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+        continual_apply_update_cli(&ccfg, continual_update_mode,
+                                   continual_icl_threshold_set,
+                                   continual_icl_threshold,
+                                   continual_sdft_tokens, continual_sdft_temp,
+                                   continual_sdft_seed, continual_isdft_rho);
         WuBuContinualSession sess;
         wubu_continual_session_init(&sess);
         if (continual_ledger_path &&
@@ -10471,6 +10573,7 @@ int main(int argc, char **argv)
         if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
         if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
         if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
+        if (has_entail_cone_grad_cap) m.cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -10718,6 +10821,7 @@ int main(int argc, char **argv)
         if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
         if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
         if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
+        if (has_entail_cone_grad_cap) m.cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -10875,6 +10979,13 @@ int main(int argc, char **argv)
                                          continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                continual_apply_update_cli(&ccfg, continual_update_mode,
+                                           continual_icl_threshold_set,
+                                           continual_icl_threshold,
+                                           continual_sdft_tokens,
+                                           continual_sdft_temp,
+                                           continual_sdft_seed,
+                                           continual_isdft_rho);
                 WuBuContinualSession csess;
                 wubu_continual_session_init(&csess);
                 if (continual_ledger_path &&
@@ -10968,6 +11079,13 @@ int main(int argc, char **argv)
                                          continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                continual_apply_update_cli(&ccfg, continual_update_mode,
+                                           continual_icl_threshold_set,
+                                           continual_icl_threshold,
+                                           continual_sdft_tokens,
+                                           continual_sdft_temp,
+                                           continual_sdft_seed,
+                                           continual_isdft_rho);
                 wubu_continual_session_init(&csess);
                 if (continual_ledger_path &&
                     wubu_continual_session_set_ledger(&csess, continual_ledger_path) != 0) {

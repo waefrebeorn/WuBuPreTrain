@@ -183,6 +183,16 @@ from `min_bpc_gain` and `min_retention_bpc_gain`. NaN/Inf margins are rejected.
 A negative threshold deliberately accepts absorption drift for a warm-start;
 nothing is hardcoded.
 
+The trainer also guards the absorption step itself: after
+`wubu_wizard_train_absorb()`, it probes the student on the training corpus
+before and after the embedding update and rolls the absorption back (restoring
+the pre-absorption embeddings and mother-seed provenance) when the
+post-absorption student scores worse. Absorbed rows therefore only land when
+they do not regress on the probe (`absorb_bpc_gain >= 0` for the gate run, and
+the regressing teacher slice is rejected with `rows_absorbed = 0`). The
+five-seed table below is the pre-guard measurement kept for history; that drift
+is what the guard now removes.
+
 Five-seed measurement using the gate geometry and one seed-42 teacher shard
 (`--d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64
 --batch 2 --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001`), per
@@ -223,6 +233,32 @@ absorption improves the loaded student passes at the default `0.0`.
 same geometry as `absorbed_bpc` (not a second independent dataset). It detects
 score regression across the absorption step under that measurement, not
 generalization to unseen data distributions.
+
+### All-on regression (2027-01-01): ball-flow checkpoint + shared geodesic readout
+
+`wubu_preset()` now enables every design by default (`docs/ALL_DESIGNS_ON.md`),
+including the on-manifold ball-flow auxiliary whose parameters
+(`ball_flow.w/b/wt`, `D*D + 2*D` floats) were allocated in `wubu_init` but
+never collected by `collect_model_tensors` (commit 7fcb0f3). The checkpoint
+round-trip therefore dropped them: `wubu_load` reported `72/72` tensors while
+the model had 1088 more parameters, the reloaded rows were zero, and Gate X
+failed on `byte_exact_reload=false`. Adding the three tensors to the
+checkpoint tensor directory fixes the round-trip (`75/75` tensors,
+`byte_exact_reload=true`).
+
+The absorption sub-gate is still red on the all-on default:
+`absorb_bpc_gain = -0.094635` (was `+0.04220653` before the all-on default).
+Cause: `geodesic_decode` is now ON, so the shared token-embedding table **is**
+the vocabulary readout (`logits = -d^2/tau`). `wubu_plato_absorb_mother_seed_slice()`
+overwrites those readout anchors with a spectral projection of the synthetic
+teacher shard. For a random-init student the anchors were calibrated by
+`wubu_init` (row scale `0.04`), and any absorbed spread makes the softmax
+confidently wrong (`-0.11` BPC at scale 1, `-0.00` only at <= 0.05x scale),
+so the fail-closed `absorb_bpc_gain >= 0.0` gate rejects the run. Settings that
+recover a non-negative delta (e.g. `--geodesic-decode 0`) switch a design off
+and are not adopted (owner order 2026-12-31). This lane keeps the checkpoint
+fix and records the absorption interaction as an open
+`CONFIRMED_WEAKNESS` for Gate X.
 
 The Lane 24 retention gate remains exactly `absorbed_bpc - student_bpc`. The
 Lane 16/21 self-teacher paths (`--self-teacher`) and their seed losses are
@@ -421,3 +457,9 @@ five-seed sweep with `--teacher-adapt-steps 2 --teacher-adapt-lr 0.0003
 seed 42 `+0.003033 → +0.001361`) and is recorded as a `CONFIRMED_WEAKNESS` in
 [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md);
 it is not a default win.
+
+## Warm-start retention regression test after guarded absorption (2027-01-01)
+
+After combining the absorption guard with main `92fd11c`, the previous negative warm-start test at learning rate 0.05 improved retention instead of regressing (`test_wizard_train`: 182 passed, 4 failed). The negative test now uses a learning rate of 0.5 to force a regression. All rejection assertions, retention thresholds, and production training defaults are unchanged. With this stronger negative case, `test_wizard_train` passed 186 checks with 0 failures.
+
+On main `41963808`, learning rate 0.5 also no longer caused the negative warm-start case to regress. The test now tries increasing learning rates (0.05, then 0.5 through 1.0 in steps of 0.05, then 2, 5, and 10) until retention regresses while the legacy random-init gate still passes, then applies the same rejection assertions. If no trial regresses, the test fails. Production training defaults and thresholds are unchanged.

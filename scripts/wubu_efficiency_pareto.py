@@ -27,8 +27,9 @@ Two modes:
     Given 2+ records, refuse (nonzero exit) unless they share the same
     ``seed`` / ``tokens`` / ``params_budget`` measurement budget, the
     checkpoint's actual training ``tokens_seen`` (and recorded training seed
-    when present), and the same validation file digest. Then report Pareto
-    dominance on ``(val_bpc, energy_per_token, latency_per_token,
+    when present), the same validation file digest, and the same comparison
+    protocol (binary digest, energy source, pinning, governor, outlier sigma,
+    prefill mode). Then report Pareto dominance on ``(val_bpc, energy_per_token, latency_per_token,
     resident_bytes)`` (all lower-is-better) against the chosen baseline. A
     candidate only "wins" by dominating that baseline -- dominating a third
     arm is never enough, and the baseline is never a WIN. Each dimension is
@@ -419,6 +420,11 @@ def _stage_checkpoint(checkpoint: Path, workdir: Path) -> tuple[Path, str, int]:
     after = sha256_file(staged)
     if after != before:
         raise RuntimeError("checkpoint copy digest mismatch: %s != %s" % (after, before))
+    sidecar = Path(str(checkpoint) + ".meta.json")
+    if sidecar.is_file():
+        staged_sidecar = Path(str(staged) + ".meta.json")
+        shutil.copyfile(sidecar, staged_sidecar)
+        os.chmod(staged_sidecar, 0o444)
     return staged, after, staged.stat().st_size
 
 
@@ -725,6 +731,48 @@ def _dim_signal(record: dict, base: dict, dim: str, noise_sigma: float) -> str:
     return "same"
 
 
+REQUIRED_PROVENANCE_FIELDS = (
+    "binary.sha256",
+    "energy_source",
+    "pinning.applied",
+    "governor.applied",
+    "latency.outlier_sigma",
+    "prefill.mode",
+    "prefill.batched",
+)
+COMPARISON_PROVENANCE_FIELDS = REQUIRED_PROVENANCE_FIELDS + (
+    "energy_watts_per_core",
+    "pinning.cores",
+    "governor.requested",
+)
+
+
+def _comparison_provenance(record: dict) -> dict:
+    """Protocol fields that must match before any Pareto comparison."""
+    binary = record.get("binary")
+    binary = binary if isinstance(binary, dict) else {}
+    pinning = record.get("pinning")
+    pinning = pinning if isinstance(pinning, dict) else {}
+    governor = record.get("governor")
+    governor = governor if isinstance(governor, dict) else {}
+    latency = record.get("latency")
+    latent = latency if isinstance(latency, dict) else {}
+    prefill = record.get("prefill")
+    prefill = prefill if isinstance(prefill, dict) else {}
+    return {
+        "binary.sha256": binary.get("sha256"),
+        "energy_source": record.get("energy_source"),
+        "energy_watts_per_core": record.get("energy_watts_per_core"),
+        "pinning.applied": pinning.get("applied"),
+        "pinning.cores": pinning.get("cores"),
+        "governor.applied": governor.get("applied"),
+        "governor.requested": governor.get("requested"),
+        "latency.outlier_sigma": latent.get("outlier_sigma"),
+        "prefill.mode": prefill.get("mode"),
+        "prefill.batched": prefill.get("batched"),
+    }
+
+
 def check_matched_budget(records: list[dict]) -> None:
     if len(records) < 2:
         raise BudgetMismatch("compare needs at least 2 records")
@@ -770,6 +818,25 @@ def check_matched_budget(records: list[dict]) -> None:
                    val.get("sha256") if isinstance(val, dict) else None,
                    val.get("bytes") if isinstance(val, dict) else None)
             )
+    base_prov = _comparison_provenance(records[0])
+    for record in records:
+        prov = _comparison_provenance(record)
+        for field in REQUIRED_PROVENANCE_FIELDS:
+            if prov.get(field) is None:
+                raise BudgetMismatch(
+                    "comparison provenance missing: %s is absent from record %s"
+                    % (field, _record_label(record))
+                )
+    for record in records[1:]:
+        prov = _comparison_provenance(record)
+        for field in COMPARISON_PROVENANCE_FIELDS:
+            if prov.get(field) != base_prov.get(field):
+                raise BudgetMismatch(
+                    "comparison provenance mismatch on %s: %r vs %r "
+                    "(records must share binary, energy source, pinning, governor, "
+                    "outlier filter and prefill protocol)"
+                    % (field, base_prov.get(field), prov.get(field))
+                )
 
 
 def compare_records(records: list[dict], baseline_index: int = 0,

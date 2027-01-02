@@ -268,6 +268,7 @@ typedef struct WuBuConfig {
      * half-angle in radians, clamped to (0, pi/2]. */
     float    entail_cone_weight;    /* auxiliary loss weight (default 0.05) */
     float    entail_cone_aperture;  /* cone half-angle radians (default 0.5) */
+    float    entail_cone_grad_cap;  /* per-pair gradient norm cap (default 10, <=0 off) */
     /* G7 long-output decode controls. All 0 / 1.0 = exact default parity, and
      * every buffer is sized from config so generation cost stays flat in the
      * output length. */
@@ -793,6 +794,26 @@ double wubu_seq_distill_target_grad(const WuBuModel *m,
                                     size_t *scratch_cap,
                                     double *out_kl);
 
+/* On-policy reverse KL(student || teacher) gradient with respect to the
+ * student logits, evaluated on the supplied sequence.  `teacher_logits` is
+ * [seq_len x vocab] row-major and aligned so row t is the teacher
+ * distribution for predicting tokens[t+1].  Optional `position_mask`
+ * (length seq_len, 1 = include) restricts the loss to on-policy rollouts.
+ * Returns the differentiated mean loss, `temperature^2 *
+ * KL(softmax(z/T) || softmax(z_t/T))` in nats (0.0 if no position is
+ * selected), matching the gradient returned in `grad_accum`; `out_kl`
+ * receives the same scaled value. */
+double wubu_seq_reverse_kl_grad(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                uint32_t active_loops,
+                                const float *teacher_logits,
+                                const uint8_t *position_mask,
+                                double temperature,
+                                double *grad_accum,
+                                double *out_max_ball_norm2,
+                                double *out_kl);
+
 /* Gradient of the single final-position cross-entropy loss:
  *   -log p(tokens[n_tokens-1] | tokens[0..n_tokens-2]).
  * Only the last prediction contributes to grad_accum (useful for RL policy
@@ -936,14 +957,16 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
  * tangent clip per parameter coordinate.  conformal_lr_exp <= 0 disables the
  * LR damping; max_tangent_norm <= 0 disables the conformal clip.  The plain
  * wubu_model_adamw_update above is exactly this variant with both disabled. */
-void wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
-                                       double lr, double clip_scale,
-                                       const WuBuAdamWConfig *cfg,
-                                       bool muon_active, bool use_riem_muon,
-                                       double mup_width_scale,
-                                       double curv_lr_scale, bool riem_adam,
-                                       double conformal_lr_exp,
-                                       double max_tangent_norm);
+/* Returns 0 on success and the negative optimizer error code when a
+ * Riemannian row step fails (invalid lr/eps/moments or allocation failure). */
+int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
+                                      double lr, double clip_scale,
+                                      const WuBuAdamWConfig *cfg,
+                                      bool muon_active, bool use_riem_muon,
+                                      double mup_width_scale,
+                                      double curv_lr_scale, bool riem_adam,
+                                      double conformal_lr_exp,
+                                      double max_tangent_norm);
 
 /* Muon / Riemannian-Muon hyperparameter constructors. The defaults read from
  * the model config only; the *_from_train variant layers the CLI training
@@ -1455,6 +1478,19 @@ void   wubu_state_magnitude_telemetry(const float *state, size_t n,
                                       double *out_mean_abs, double *out_max_abs);
 void   wubu_delta_per_head_decay(const float *raw_logits, double *out_decay,
                                  size_t n_heads);
+
+/* Shared Poincare geodesic vocabulary readout (geodesic_decode). Logits are
+ * -d_c(h_t, e_v)^2 / tau with learned positive tau and a squared-distance
+ * clamp; the backward pass is the exact analytic derivative through the
+ * exponential map and the distance. */
+int    wubu_geo_logits_fwd(const float *xf, const float *emb,
+                           size_t T, size_t V, size_t D,
+                           double c, double tau, double max_d2, float *logits);
+int    wubu_geo_logits_bwd(const float *xf, const float *emb,
+                           size_t T, size_t V, size_t D,
+                           double c, double tau, double max_d2,
+                           const float *dlogits, float *dxf_out,
+                           double *grad_emb, double *d_logtau);
 
 #ifdef __cplusplus
 }
