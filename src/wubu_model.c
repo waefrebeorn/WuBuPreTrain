@@ -3890,6 +3890,9 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     m->params = (float *)calloc(m->n_params, sizeof(float));
     if (!m->params) return -1;
 
+    /* Initialise from the sanitised config: wubu_init may fill defaults into
+     * m->cfg (e.g. attn_window from ssm_mask), and the init loop must see them. */
+    cfg = &m->cfg;
     uint64_t rng = seed ? seed : 0x5755425530303031ULL;
     const size_t V = cfg->vocab_size;
     const size_t D = cfg->d_model;
@@ -17514,6 +17517,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_transition",       WUBU_KV_U32, &m->cfg.nest_transition,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "tangent_flow",          WUBU_KV_U32, &m->cfg.tangent_flow,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "tangent_flow_rank",     WUBU_KV_U32, &m->cfg.tangent_flow_rank,    4u, &n_kv);
+    err |= bb_append_kv(&payload, "tangent_flow_gain",     WUBU_KV_F32, &m->cfg.tangent_flow_gain,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_weight",   WUBU_KV_F32, &m->cfg.ball_infonce_weight,  4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_temp",     WUBU_KV_F32, &m->cfg.ball_infonce_temp,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_infonce_stride",   WUBU_KV_U32, &m->cfg.ball_infonce_stride,  4u, &n_kv);
@@ -18153,6 +18159,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("nest_transition")) {
                     has_nest_transition_kv = true;
                     if (!override_cfg) cfg.nest_transition = u;
+                }
+                else if (MATCH_KEY("tangent_flow")) {
+                    if (!override_cfg) cfg.tangent_flow = u;
+                }
+                else if (MATCH_KEY("tangent_flow_rank")) {
+                    if (!override_cfg) cfg.tangent_flow_rank = u;
                 }
                 else if (!override_cfg && MATCH_KEY("ball_infonce_stride")) cfg.ball_infonce_stride = u;
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;

@@ -1381,7 +1381,7 @@ static void test_pretrain_core_upgrades(void)
         /* Verify Geodesic RoPE long-context (> ctx_len) streaming parity */
         float seq_lg[256], step_lg[256];
         size_t long_len = 20u; /* > ctx_len=12 */
-        CHECK(wubu_seq_logits(&m, seq, long_len, 1u, seq_lg) == 0, "Geodesic RoPE long-ctx seq_logits");
+        CHECK(wubu_seq_logits(&m, seq, long_len, m.cfg.n_loops, seq_lg) == 0, "Geodesic RoPE long-ctx seq_logits");
         WuBuState st;
         CHECK(wubu_state_init(&st, &m.cfg) == 0, "Geodesic RoPE state_init");
         for (size_t t = 0; t < long_len; t++) {
@@ -1717,7 +1717,7 @@ static void test_wubu_mtp_and_patch_nesting(void)
         WuBuModel ms;
         CHECK(wubu_init(&ms, &c2, 4242ULL) == 0, "WuBu stream parity init");
         float seq_logits[256], step_logits[256];
-        CHECK(wubu_seq_logits(&ms, toks, T, 1u, seq_logits) == 0, "WuBu patch seq_logits");
+        CHECK(wubu_seq_logits(&ms, toks, T, ms.cfg.n_loops, seq_logits) == 0, "WuBu patch seq_logits");
         WuBuState st;
         CHECK(wubu_state_init(&st, &ms.cfg) == 0, "WuBu patch state_init");
         for (size_t t = 0; t < T; t++) wubu_step_token(&ms, &st, toks[t], step_logits);
