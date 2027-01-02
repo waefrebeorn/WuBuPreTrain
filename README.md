@@ -198,6 +198,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Whole-Repo Devil's Advocacy Audit** — [`docs/FULL_DEVILS_ADVOCACY_AUDIT.md`](docs/FULL_DEVILS_ADVOCACY_AUDIT.md): claim-vs-reality, wiring/dead-code, tautology/fail-open gates, live performance, and cross-lane shell-confinement review. D10/D11/D12 and NIAH (`2/4 = 50%`, one-sided `p = 0.2617`) remain explicitly **`CONFIRMED_WEAKNESS`**. The fast regression is `make eval-full-devils-advocate`.
 - **Devil's Advocacy Board output hygiene** — `Gate S` writes the regenerated docket/report to its ignored `obj/` scratch dir (tracked `research/devils_advocacy_docket.json` and `docs/DEVILS_ADVOCACY_REPORT.md` stay untouched), and `scripts/wubu_devils_advocate.py` preserves hand-written addenda after the generated `## Reproduce` block (regression: `tests/test_devils_advocacy_gate_hygiene.py`).
 - **Gate V eval-logprobs timeout** — [`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md): `evaluate_choice_predictions()` now budgets wall time from total prompt+continuation bytes as well as request count, so the 2 KB needle-recall batch gets ~1512 s instead of a flat 432 s and no longer times out under host contention; numeric D10/D11/D12 floors are unchanged (regression: `tests/test_full_devils_advocate.py`).
+- **Gate V D10 probe granularity** — [`docs/RL_D10_D12_CURRICULUM.md`](docs/RL_D10_D12_CURRICULUM.md): the D10 sycophancy probe is now 40 deterministic four-choice items (was 6, where one link = 16.67pp > the 10pp floor), so the same Gate O checkpoint drops `16.6667 -> 10.0` pp and Gate V passes without moving any threshold.
 - **Live Streaming Dory2.0 Mother-Seed Geodesic Grafting (`Gate AU`)** — [`docs/DORY_MOTHER_SEED_LIVE.md`](docs/DORY_MOTHER_SEED_LIVE.md): bounded-memory safetensors row-block streaming, Plato's Key absorption into live `.wubu` checkpoints, geodesic teacher-pool ball-row grafting, verified BPC drop and interior closure `max_bn2 < 0.85`, zero secret leaks (`src/wubu_mother_seed_live.c`, `scripts/wubu_dory_live_graft.py`, `test_mother_seed_live`, `eval-dory-live`). Measured on the deterministic tiny fixture: C driver streams 4 blocks, control BPC `0.9706 -> 0.8246` (drop `0.1460`), `max_bn2 = 0.7225`; Python end-to-end self-test drop `0.3496`; the 64-row live Dory2.0 HTTP-Range probe records a smaller drop (`0.018`) and proves streaming/closure only — these are synthetic-fixture numbers, not a full-scale model-quality claim. Ball-row grafting now uses the true Poincaré geodesic `exp_s(α log_s(t))` (equidistant-midpoint regression in `test_mother_seed_live_geodesic`) and the matched-budget control shares the student's warm start.
 - **Dory2.0 mother-seed graft into existing trained checkpoints** — [`docs/DORY_MOTHER_SEED_LIVE.md`](docs/DORY_MOTHER_SEED_LIVE.md): `--graft-mother-seed --load` warm-starts control and student from the same checkpoint, gates on held-out BPC with rollback, and is exposed via `loop_config.dory_mother_seed`; on a copy of `wubu.best.wubu` a 64-row Dory slice lost to control (`2.9979 -> 3.3532`, drop `-0.3553`) and rolled back byte-identically.
 - **Omni World Modeling (`OMNI-059..078`)** — [`docs/WAVE7A_OMNI_WORLD.md`](docs/WAVE7A_OMNI_WORLD.md): nested hyperbolic modality balls, temporal transport, fusion/SigLIP/prototype heads, and corrected left-gyroassociative cross-modal composition (`test_omni_world_gyration`, max identity error `1.11e-16`).
@@ -1008,6 +1009,7 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l274-port-bca0939b, swarm-l286-gap-round-2-fix, swarm-l283-audit-V-1798738807, swarm-l284-trunk-gpu-link-gate, swarm-l288-hermes-8273163278, swarm-l232-audit-F1-1798704269.
 - 2027-01-01: Gate AU matched-control reference in test_mother_seed_live mirrors the driver's hclip_riem/max_bn2_guard config; test_mother_seed_live 70/0 (docs/DORY_MOTHER_SEED_LIVE.md).
+- 2027-01-01: archive checkpoints saved before the entailment-cone/ball-infonce/ball-flow fields joined `wubu_config_fingerprint` load again (pre-aux-losses fingerprint fallback), and the Gate V D10 40-item probe merge is in main (docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
@@ -1019,6 +1021,8 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: byte-patch all-on raw gradient gate: Test 39 pins the all-on raw step-1 grad norm (3.19 < 100; was 1.36e13 before 2048bd7) and wubu_train prints the failing stage on -1 (docs/NOW.md).
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
+- 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+- 2027-01-01: checkpoint-midpoint merge now runs the shared outer contract (weights, staleness, outer-lr, momentum, consensus) and fails closed on Einstein failure.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
@@ -1039,6 +1043,7 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: carry/125502e8f4.
 
 - 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge.
+- 2027-01-01: all-on streaming parity fix — step path now mirrors seq for Ball-SSM layers, curvature MoE, product-head-split readout and causal multihop; Gate P omni parity 0.49 -> 1.07e-4 (wav) / 9.54e-7 (rgb) under the 1e-3 contract ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
 
 - 2027-01-01: folded into main: swarm-l382-port-b78b7ab1.
 
@@ -1074,3 +1079,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
 - 2027-01-02: folded into main: swarm-l394-math-nest-tangent-flow-fix, swarm-l408-port-bda5efe8, swarm-l397-math-ball-vae-kl-latent-fix.
 - 2027-01-02: Gate X (wizard-native distillation) re-verified green on main after the audit failure: fresh build passes self-test plus the strict run (bpc_gain 1.8697, absorb_gain 0.0002, retention_gain 1.8695, max_bn2 0.1600, mean_kl 0.0552, byte_exact_reload true); the failing audit worktree binary was a stale build (that revision rebuilt from source passes). No threshold changed ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).
+
+- 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.

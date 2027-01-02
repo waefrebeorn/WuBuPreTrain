@@ -238,7 +238,7 @@ generalization to unseen data distributions.
 
 `wubu_preset()` now enables every design by default (`docs/ALL_DESIGNS_ON.md`),
 including the on-manifold ball-flow auxiliary whose parameters
-(`ball_flow.w/b/wt`, `D*D + 2*D` floats) were allocated in `wubu_init` but
+(`flow_w/flow_b/flow_wt`, `D*D + 2*D` floats) were allocated in `wubu_init` but
 never collected by `collect_model_tensors` (commit 7fcb0f3). The checkpoint
 round-trip therefore dropped them: `wubu_load` reported `72/72` tensors while
 the model had 1088 more parameters, the reloaded rows were zero, and Gate X

@@ -974,17 +974,17 @@ double wubu_riem_clip_tangent_coords(double c, const double *x, double *g,
     return isfinite(worst) ? worst : DBL_MAX;
 }
 
-double wubu_riem_einstein_midpoint(double c, const double *const *points,
-                                   const double *weights, size_t n_points,
-                                   double *out, size_t d)
+int wubu_riem_einstein_midpoint(double c, const double *const *points,
+                                 const double *weights, size_t n_points,
+                                 double *out, size_t d)
 {
-    if (!points || !out || n_points == 0u || d == 0u) return 0.0;
+    if (!points || !out || n_points == 0u || d == 0u) return -1;
     _Alignas(64) double stack_k[RIEM_STACK_CAP];
     RIEM_ARENA_SCOPE(arena_guard);
     double *k_acc = stack_k;
     int k_heap = 0;
     if (d > RIEM_STACK_CAP) {
-        if (!riem_capacity_ok(d, sizeof(double))) return 0.0;
+        if (!riem_capacity_ok(d, sizeof(double))) return -1;
         size_t bytes = d * sizeof(double);
         k_acc = NULL;
         if (riem_arena_begin(bytes) == 0) {
@@ -995,7 +995,7 @@ double wubu_riem_einstein_midpoint(double c, const double *const *points,
             k_acc = (double *)malloc(bytes);
             k_heap = 1;
         }
-        if (!k_acc) return 0.0;
+        if (!k_acc) return -1;
     }
     memset(k_acc, 0, d * sizeof(double));
     double denom = 0.0;
@@ -1022,7 +1022,10 @@ double wubu_riem_einstein_midpoint(double c, const double *const *points,
     for (size_t i = 0; i < d; i++) out[i] = kp_scale * k_acc[i];
     wubu_riem_project(c, out, d, 1e-12);
     if (k_heap) free(k_acc);
-    return 0.0;
+    for (size_t i = 0; i < d; i++) {
+        if (!isfinite(out[i])) return -1;
+    }
+    return 0;
 }
 
 /* ======================================================================== */
@@ -2967,7 +2970,10 @@ int wubu_riem_ema_update(WuBuRiemEma *st, double c, const double *x)
     double wts[2] = { eff, 1.0 - eff };
     double *out = (double *)malloc(st->dim * sizeof(double));
     if (!out) return -2;
-    wubu_riem_einstein_midpoint(c, pts, wts, 2u, out, st->dim);
+    if (wubu_riem_einstein_midpoint(c, pts, wts, 2u, out, st->dim) != 0) {
+        free(out);
+        return -2;
+    }
     memcpy(st->mean, out, st->dim * sizeof(double));
     free(out);
     st->steps++;
