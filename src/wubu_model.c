@@ -16916,12 +16916,6 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_loop_res_w != SIZE_MAX) {
         ADD_TENSOR("loop_res_w", m->off_loop_res_w, (size_t)m->cfg.n_loops);
     }
-    if (m->off_flow_w != SIZE_MAX) {
-        ADD_TENSOR("ball_flow.w",  m->off_flow_w,  D * D);
-        ADD_TENSOR("ball_flow.b",  m->off_flow_b,  D);
-        ADD_TENSOR("ball_flow.wt", m->off_flow_wt, D);
-    }
-
     for (size_t l = 0; l < L; l++) {
         size_t base = m->off_layers + l * m->layer_stride;
         char nm[64];
@@ -17265,6 +17259,65 @@ static uint64_t wubu_config_fingerprint_pre_hops(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
     h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
     h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
+    h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
+    h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
+    h = fnv1a_update(h, &cfg->mtp_tie_head,   sizeof(cfg->mtp_tie_head));
+    h = fnv1a_update(h, &cfg->mtp_seq,        sizeof(cfg->mtp_seq));
+    h = fnv1a_update(h, &cfg->ngram_buckets,  sizeof(cfg->ngram_buckets));
+    h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    h = fnv1a_update(h, &cfg->mla_rank,       sizeof(cfg->mla_rank));
+    h = fnv1a_update(h, &cfg->mla_rope_dim,   sizeof(cfg->mla_rope_dim));
+    h = fnv1a_update(h, &cfg->ssm_mask,       sizeof(cfg->ssm_mask));
+    if (cfg->nested_balls > 1u) {
+        h = fnv1a_update(h, &cfg->nested_balls, sizeof(cfg->nested_balls));
+    }
+    if (cfg->patch_mode != 0u) {
+        h = fnv1a_update(h, &cfg->patch_mode, sizeof(cfg->patch_mode));
+        h = fnv1a_update(h, &cfg->patch_max_bytes, sizeof(cfg->patch_max_bytes));
+    }
+    if (cfg->patch_ctx_scale > 0.0f) {
+        h = fnv1a_update(h, &cfg->patch_ctx_scale, sizeof(cfg->patch_ctx_scale));
+    }
+    if (cfg->curv_moe_experts > 0u) {
+        h = fnv1a_update(h, &cfg->curv_moe_experts, sizeof(cfg->curv_moe_experts));
+        h = fnv1a_update(h, &cfg->curv_moe_topk, sizeof(cfg->curv_moe_topk));
+        h = fnv1a_update(h, &cfg->curv_moe_euclid, sizeof(cfg->curv_moe_euclid));
+    }
+    if (cfg->lorentz_readout != 0u) {
+        h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
+        h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
+    }
+    if (cfg->shell_scale != 1.0f || cfg->shell_spread_lambda > 0.0f ||
+        cfg->shell_schedule_warmup != 0u || cfg->shell_schedule_decay > 0.0f) {
+        h = fnv1a_update(h, &cfg->shell_scale, sizeof(cfg->shell_scale));
+        h = fnv1a_update(h, &cfg->shell_spread_lambda, sizeof(cfg->shell_spread_lambda));
+        h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
+        h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
+    }
+    return h;
+}
+
+/* Fingerprint for checkpoints saved after the ball-hop graph fields joined
+ * but before the entailment-cone / ball-InfoNCE / ball-flow auxiliary blocks
+ * joined the fingerprint.  Used only on load. */
+static uint64_t wubu_config_fingerprint_pre_aux(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, &cfg->n_layers,       sizeof(cfg->n_layers));
+    h = fnv1a_update(h, &cfg->d_model,        sizeof(cfg->d_model));
+    h = fnv1a_update(h, &cfg->n_heads,        sizeof(cfg->n_heads));
+    h = fnv1a_update(h, &cfg->d_ff,           sizeof(cfg->d_ff));
+    h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
+    h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
+    h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
+    h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->ball_hops,      sizeof(cfg->ball_hops));
+    h = fnv1a_update(h, &cfg->ball_hop_window, sizeof(cfg->ball_hop_window));
+    h = fnv1a_update(h, &cfg->ball_hop_tau,   sizeof(cfg->ball_hop_tau));
+    h = fnv1a_update(h, &cfg->ball_hop_geo,   sizeof(cfg->ball_hop_geo));
     h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
     h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
     h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
@@ -18427,7 +18480,15 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
 
     if (!override_cfg) {
         if (!has_nested_balls_kv) cfg.nested_balls = 1u;
-        if (!has_shell_scale_kv) cfg.shell_scale = 1.0f;
+        if (!has_shell_scale_kv) {
+            /* Pre-shell-ladder checkpoints have none of the shell KVs; reset the
+             * all-on preset defaults so the legacy config fingerprints still
+             * reproduce the stored hash. */
+            cfg.shell_scale = 1.0f;
+            cfg.shell_spread_lambda = 0.0f;
+            cfg.shell_schedule_warmup = 0u;
+            cfg.shell_schedule_decay = 0.0f;
+        }
         /* Pre-EuclidParam checkpoints lack these KVs: keep their original
          * (unmapped) semantics instead of silently enabling the map for old
          * checkpoints.  New saves always write both keys. */
@@ -18480,12 +18541,15 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             uint64_t pre_mla_hash = wubu_config_fingerprint_pre_mla(&cfg);
             uint64_t pre_ssm_hash = wubu_config_fingerprint_pre_ssm(&cfg);
             uint64_t pre_ball_hash = wubu_config_fingerprint_pre_ball_hops(&cfg);
+            uint64_t pre_aux_hash = wubu_config_fingerprint_pre_aux(&cfg);
             if (legacy_hash == stored_cfg_hash) {
                 /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
                  * joining the fingerprint. Accept it and keep the old tensor layout. */
                 if (!override_cfg && !has_ngram_buckets) cfg.ngram_buckets = 0u;
             } else if (pre_ball_hash == stored_cfg_hash) {
                 /* Checkpoint predates the ball-hop fields joining the fingerprint. */
+            } else if (pre_aux_hash == stored_cfg_hash) {
+                /* Checkpoint predates the auxiliary-loss blocks joining the fingerprint. */
             } else if (pre_ssm_hash == stored_cfg_hash && cfg.ssm_mask == 0u) {
                 /* Checkpoint predates the hybrid Ball-SSM mask joining the fingerprint. */
             } else if (pre_mla_hash == stored_cfg_hash &&
@@ -18666,25 +18730,38 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
     }
 
-    /* Pre-ball-flow checkpoints lack the flow_w/flow_b/flow_wt tensors.  The
-     * all-designs model still allocates them and wubu_init zeroes them
-     * deterministically, so accept that canonical default instead of flagging
-     * them newly initialized (which would fail the strict checkpoint gate and
-     * leave old checkpoints unloadable). */
+    /* Pre-ball-flow checkpoints lack the flow_w/flow_b/flow_wt tensors and
+     * pre-tangent-flow checkpoints lack the per-level L<n>.tangent_flow
+     * blocks.  The all-designs model still allocates them.  wubu_init zeroes
+     * the flow block and gives the tangent-flow MLP a zero output projection
+     * (w2 = b2 = 0), so the freshly initialized map is the identity; an
+     * all-zero block is that same canonical default.  Accept it instead of
+     * flagging the blocks newly initialized, which would fail the strict
+     * checkpoint gate and leave old checkpoints unloadable. */
     bool legacy_flow_defaulted = false;
+    bool legacy_tf_defaulted = false;
     for (size_t r = 0; r < n_model_refs; r++) {
         if (refs[r].is_opt || refs[r].loaded) continue;
-        if (strcmp(refs[r].name, "flow_w") == 0 ||
-            strcmp(refs[r].name, "flow_b") == 0 ||
-            strcmp(refs[r].name, "flow_wt") == 0) {
+        bool is_flow = strcmp(refs[r].name, "flow_w") == 0 ||
+                       strcmp(refs[r].name, "flow_b") == 0 ||
+                       strcmp(refs[r].name, "flow_wt") == 0;
+        const char *dot = strchr(refs[r].name, '.');
+        bool is_tf = (refs[r].name[0] == 'L' && dot != NULL &&
+                      strcmp(dot, ".tangent_flow") == 0);
+        if (is_flow || is_tf) {
             memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
             refs[r].loaded = true;
             loaded_weights++;
-            legacy_flow_defaulted = true;
+            if (is_flow) legacy_flow_defaulted = true;
+            else legacy_tf_defaulted = true;
         }
     }
     if (legacy_flow_defaulted) {
         fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks ball-flow tensors; zero-initialized them\n",
+                path_label);
+    }
+    if (legacy_tf_defaulted) {
+        fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; zero-initialized them\n",
                 path_label);
     }
 
