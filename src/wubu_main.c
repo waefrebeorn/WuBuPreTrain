@@ -3248,7 +3248,7 @@ static void print_usage(const char *prog)
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--geodesic-decode] [--geodesic-curv C] [--geodesic-tau F] [--geodesic-tau-min F] [--geodesic-tau-max F] [--geodesic-max-dist2 F]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
-           "             [--curv-moe-experts E] [--curv-moe-topk K] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
+           "             [--curv-moe-experts E] [--curv-moe-topk K] [--curv-moe-hidden F] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--mla-rank R] [--mla-rope-dim D]  (DeepSeek-style latent KV cache)\n"
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
@@ -6200,6 +6200,7 @@ int main(int argc, char **argv)
     int    ffn_topk = 0;
     uint32_t curv_moe_experts = 0u;
     uint32_t curv_moe_topk = 0u;
+    uint32_t curv_moe_hidden = 0u;
     bool   curv_moe_euclid = false;
     float  curv_moe_temp = 1.0f;
     float  curv_moe_balance = 0.0f;
@@ -7296,6 +7297,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--curv-moe-topk") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
             curv_moe_topk = (v > 0) ? (uint32_t)v : 1u;
+        }
+        else if (strcmp(argv[i], "--curv-moe-hidden") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            curv_moe_hidden = (v > 0) ? (uint32_t)v : 0u;
         }
         else if (strcmp(argv[i], "--curv-moe-euclid") == 0) {
             curv_moe_euclid = true;
@@ -9451,7 +9456,7 @@ int main(int argc, char **argv)
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
-                has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u ||
+                has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u || curv_moe_hidden > 0u ||
                 has_product_head_split || has_product_euc_curv || any_wave3_override(&w3) ||
                 lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init ||
                 euclidparam_embed_flag >= 0 || euclidparam_readout_flag >= 0 ||
@@ -9501,6 +9506,20 @@ int main(int argc, char **argv)
                     ov.curv_moe_temp = curv_moe_temp;
                     ov.curv_moe_balance = curv_moe_balance;
                     ov.curv_moe_curv_init = curv_moe_curv;
+                }
+                if (curv_moe_hidden > 0u) {
+                    if (ov.curv_moe_experts < 2u) ov.curv_moe_experts = 2u;
+                    ov.curv_moe_hidden = curv_moe_hidden;
+                    ov.d_ff = (uint32_t)((size_t)ov.curv_moe_experts * (size_t)curv_moe_hidden);
+                }
+                if (has_ff && curv_moe_hidden == 0u && ov.curv_moe_hidden > 0u) {
+                    /* --ff on resume must keep d_ff == E*hidden: re-derive the
+                     * per-expert width from the new d_ff (or drop it when the
+                     * new width no longer divides evenly). */
+                    if (ov.curv_moe_experts >= 2u && (ov.d_ff % ov.curv_moe_experts) == 0u)
+                        ov.curv_moe_hidden = ov.d_ff / ov.curv_moe_experts;
+                    else
+                        ov.curv_moe_hidden = 0u;
                 }
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
@@ -9693,6 +9712,11 @@ int main(int argc, char **argv)
                 cfg.curv_moe_temp = curv_moe_temp;
                 cfg.curv_moe_balance = curv_moe_balance;
                 cfg.curv_moe_curv_init = curv_moe_curv;
+            }
+            if (curv_moe_hidden > 0u) {
+                if (cfg.curv_moe_experts < 2u) cfg.curv_moe_experts = 2u;
+                cfg.curv_moe_hidden = curv_moe_hidden;
+                cfg.d_ff = (uint32_t)((size_t)cfg.curv_moe_experts * (size_t)curv_moe_hidden);
             }
             if (mtp_tie_head) cfg.mtp_tie_head = 1u;
             if (patch_local_rec) cfg.patch_local_rec = 1u;

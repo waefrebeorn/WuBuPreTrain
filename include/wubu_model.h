@@ -311,6 +311,7 @@ typedef struct WuBuConfig {
     /* Mixture-of-curvature sparse FFN (HELM-MiCE). All 0 = exact parity. */
     uint32_t curv_moe_experts;         /* E > 0: routed Poincare experts per layer */
     uint32_t curv_moe_topk;            /* k active experts per token (0 -> 1) */
+    uint32_t curv_moe_hidden;          /* per-expert FFN width (0 -> d_ff / E) */
     uint32_t curv_moe_euclid;          /* 1: Euclidean-MoE control arm */
     float    curv_moe_temp;            /* router temperature (> 0, default 1) */
     float    curv_moe_balance;         /* auxiliary load-balance weight */

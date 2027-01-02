@@ -5172,8 +5172,13 @@ gate_FD() {
   gate_begin FD local
   local log="${GATE_TMP}/fd.log"
   reset_test_scratch
-  if make -j"$NPROC" test_curv_moe >"$log" 2>&1 && ./test_curv_moe >>"$log" 2>&1; then
-    gate_pass "Gate FD: curv_moe gradient parity, dropless routing and load balance passed" FD
+  if ! ensure_fast_build; then
+    gate_fail FD "Gate FD: wubu-fast build failed for curv_moe gate" E_BUILD
+    return
+  fi
+  if make -j"$NPROC" test_curv_moe >"$log" 2>&1 && ./test_curv_moe >>"$log" 2>&1 \
+     && python3 tests/test_curv_moe_resume.py >>"$log" 2>&1; then
+    gate_pass "Gate FD: curv_moe gradient parity, dropless routing, load balance and curv_moe_hidden resume paths passed" FD
   else
     tail -n 40 "$log" >&2 || true
     gate_fail FD "Gate FD: curv_moe regression failed" E_CURV_MOE

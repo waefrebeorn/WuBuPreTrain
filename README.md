@@ -1154,6 +1154,8 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/c97ebac8c0.
 
 - 2027-01-02: folded into main: carry/6a97207b48.
+- 2027-01-02: `--curv-moe-hidden F` sets the per-expert FFN width of the live curvature-MoE block (`d_ff = E*F`, checkpoint key `curv_moe_hidden`, CPU+CUDA layout unchanged); MiCE stays ON by default and the RTX 5050 3-seed GPU A/B is queued in `docs/NOW.md` (`docs/CURV_MOE_PILOT.md`).
+- 2027-01-02: curv-MoE resume fixes: CLI `--ff` on resume re-derives `curv_moe_hidden`, the all-designs migration keeps an explicit E/top-k, and validation rejects `d_ff % E != 0` (`docs/CURV_MOE_PILOT.md`).
 - 2027-01-02: `--quat-shell-interp` (default on) SLERPs quaternion rotation slices in the nest merge (`include/wubu_quat_interp.h`, `src/wubu_quat_interp.c`, `tests/test_wubu_quat_interp.c`), Euclidean midpoint fallback elsewhere ([docs/QUAT_SHELL_INTERP.md](docs/QUAT_SHELL_INTERP.md)).
 
 - 2027-01-02: Gate GK (nest descriptor/spread) is registered in the regression gate manifest and GATE_ORDER/SCHEDULE_ORDER; 02375ec9 stream/seq parity was already folded into main at f147d2be.
