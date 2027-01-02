@@ -421,10 +421,28 @@ static void test_full_recipe(const char *dir, WuBuWizardDistillConfig *cfg)
  * Warm-start distillation rollback tests
  * ------------------------------------------------------------------------- */
 
-static void test_distill_rollback_planted(const char *dir,
-                                          const WuBuWizardDistillConfig *base)
+/* Shared planted warm-start fixture: the distillation really regresses on a
+ * poisoned corpus, so the rollback must restore the post-merge snapshot
+ * bit-exactly.  The merge itself must not roll back, otherwise the geodesic
+ * absorption term is disabled and the fixture cannot exercise it. */
+typedef struct {
+    bool     rollback_triggered;
+    bool     distill_rollback_triggered;
+    bool     distill_rollback_restored;
+    uint64_t distill_rollback_bytes_differ;
+    double   merge_bpc;
+    double   distill_pre_rollback_bpc;
+    double   geo_loss;
+} PlantedRollbackResult;
+
+static bool fixture_distill_rollback_planted(const char *dir,
+                                             const WuBuWizardDistillConfig *base,
+                                             PlantedRollbackResult *out)
 {
-    printf("[4] planted warm-start distillation regression rolls back bit-exactly\n");
+    PlantedRollbackResult res;
+    memset(&res, 0, sizeof(res));
+    if (out) *out = res;
+
     WuBuWizardDistillConfig cfg = *base;
     cfg.n_donors = 1u;
     cfg.distill_steps = 120u;
@@ -458,7 +476,7 @@ static void test_distill_rollback_planted(const char *dir,
                    wubu_save(&warm, init_path, false) == 0;
     wubu_free(&warm);
     CHECK(warm_ok, "planted: warm-start checkpoint written");
-    if (!warm_ok) return;
+    if (!warm_ok) return false;
     cfg.student_init_path = init_path;
 
     /* Plant a real held-out regression: train the on-policy distillation on a
@@ -473,7 +491,7 @@ static void test_distill_rollback_planted(const char *dir,
         if (!pf) {
             CHECK(0, "planted: write poisoned training corpus");
             remove(init_path);
-            return;
+            return false;
         }
         for (int pi = 0; pi < 8192; pi++) (void)fputc(0, pf);
         fclose(pf);
@@ -482,35 +500,89 @@ static void test_distill_rollback_planted(const char *dir,
 
     char *paths[8];
     memset(paths, 0, sizeof(paths));
+    bool ok = false;
     if (write_donors(dir, &cfg, paths) != 0) {
         CHECK(0, "planted: synthesize donor shard");
-        remove(init_path);
-        return;
+    } else {
+        cfg.donor_paths = (const char *const *)paths;
+        WuBuWizardDistillReport rep;
+        memset(&rep, 0, sizeof(rep));
+        (void)wubu_wizard_distill_run(&cfg, &rep);
+        res.rollback_triggered = rep.rollback_triggered;
+        res.distill_rollback_triggered = rep.distill_rollback_triggered;
+        res.distill_rollback_restored = rep.distill_rollback_restored;
+        res.distill_rollback_bytes_differ = rep.distill_rollback_bytes_differ;
+        res.merge_bpc = rep.merge_bpc;
+        res.distill_pre_rollback_bpc = rep.distill_pre_rollback_bpc;
+        res.geo_loss = rep.geo_loss;
+        free_donors(&cfg, paths);
+        cfg.donor_paths = NULL;
+        ok = true;
     }
-    cfg.donor_paths = (const char *const *)paths;
 
-    WuBuWizardDistillReport rep;
-    memset(&rep, 0, sizeof(rep));
-    (void)wubu_wizard_distill_run(&cfg, &rep);
-
-    CHECK(rep.distill_rollback_triggered,
-          "planted regression triggered distillation rollback");
-    CHECK(rep.distill_rollback_restored,
-          "planted rollback restored post-merge weights");
-    CHECK(rep.distill_rollback_bytes_differ == 0u,
-          "planted rollback bytes_differ=%llu",
-          (unsigned long long)rep.distill_rollback_bytes_differ);
-    CHECK(rep.student_bpc == rep.merge_bpc,
-          "planted restored student_bpc %.6f == merge_bpc %.6f",
-          rep.student_bpc, rep.merge_bpc);
-    CHECK(rep.distill_bpc_delta == 0.0,
-          "planted distill_bpc_delta %.6f == 0", rep.distill_bpc_delta);
-
-    free_donors(&cfg, paths);
-    cfg.donor_paths = NULL;
     cfg.train_path = NULL;
     remove(poison_path);
     remove(init_path);
+    if (out) *out = res;
+    return ok;
+}
+
+static void test_distill_rollback_planted(const char *dir,
+                                          const WuBuWizardDistillConfig *base)
+{
+    printf("[4] planted warm-start distillation regression rolls back bit-exactly\n");
+    PlantedRollbackResult res;
+    bool ran = fixture_distill_rollback_planted(dir, base, &res);
+    CHECK(ran, "planted fixture ran");
+    if (!ran) return;
+    CHECK(res.distill_rollback_triggered,
+          "planted regression triggered distillation rollback");
+    CHECK(res.distill_rollback_restored,
+          "planted rollback restored post-merge weights");
+    CHECK(res.distill_rollback_bytes_differ == 0u,
+          "planted rollback bytes_differ=%llu",
+          (unsigned long long)res.distill_rollback_bytes_differ);
+    CHECK(!res.rollback_triggered,
+          "planted merge did not roll back, so the geodesic term was active");
+    CHECK(res.geo_loss > 0.0,
+          "planted distillation exercised the geodesic term (geo_loss %.6g > 0)",
+          res.geo_loss);
+    CHECK(res.distill_pre_rollback_bpc > res.merge_bpc,
+          "planted pre-rollback distillation regressed held-out BPC "
+          "(%.6f > %.6f)",
+          res.distill_pre_rollback_bpc, res.merge_bpc);
+}
+
+static void test_ball_vae_override(const WuBuWizardDistillConfig *base)
+{
+    printf("[7] --ball-vae-weight override reaches the model config\n");
+    WuBuWizardDistillConfig cfg = *base;
+    WuBuConfig mc;
+    memset(&mc, 0, sizeof(mc));
+
+    cfg.has_ball_vae_weight = 0;
+    CHECK(wubu_wizard_distill_config_to_model(&cfg, &mc) == 0,
+          "config_to_model succeeds with preset default");
+    CHECK(mc.ball_vae_weight > 0.0f,
+          "all-on preset ball_vae_weight %.6f > 0", (double)mc.ball_vae_weight);
+
+    cfg.has_ball_vae_weight = 1;
+    cfg.ball_vae_weight = 0.0;
+    CHECK(wubu_wizard_distill_config_to_model(&cfg, &mc) == 0,
+          "config_to_model accepts ball_vae_weight override 0");
+    CHECK(mc.ball_vae_weight == 0.0f,
+          "ball_vae_weight override 0 applied (got %.6f)",
+          (double)mc.ball_vae_weight);
+
+    cfg.ball_vae_weight = 0.25;
+    CHECK(wubu_wizard_distill_config_to_model(&cfg, &mc) == 0 &&
+          mc.ball_vae_weight == 0.25f,
+          "ball_vae_weight override 0.25 applied (got %.6f)",
+          (double)mc.ball_vae_weight);
+
+    cfg.ball_vae_weight = -1.0;
+    CHECK(wubu_wizard_distill_config_to_model(&cfg, &mc) != 0,
+          "negative ball_vae_weight override rejected");
 }
 
 static void test_distill_tol_validation(const WuBuWizardDistillConfig *base)
@@ -618,6 +690,8 @@ typedef struct {
     double max_merge_bpc_delta;
     double bn2_max;
     double max_sniff_regress_pp;
+    int has_ball_vae_weight;
+    double ball_vae_weight;
     const char *json_out;
     const char *work_dir;
 } GateArgs;
@@ -674,6 +748,8 @@ static int run_gate_mode(const GateArgs *ga)
     cfg.bn2_max = ga->bn2_max;
     cfg.max_sniff_regress_pp = ga->max_sniff_regress_pp;
     cfg.rollback_bpc_tol = ga->max_merge_bpc_delta;
+    cfg.has_ball_vae_weight = ga->has_ball_vae_weight;
+    cfg.ball_vae_weight = ga->ball_vae_weight;
 
     if (cfg.n_donors == 0u || cfg.n_donors > 8u) {
         fprintf(stderr, "gate: donors out of range\n");
@@ -708,6 +784,25 @@ static int run_gate_mode(const GateArgs *ga)
     rep.fixtures.poisoned_rollback_restored = f_ok;
     rep.fixtures.poisoned_rollback_bytes_differ = f_diff;
 
+    /* The planted warm-start rollback fixture runs in gate mode too, so the
+     * gate fails if the distillation rollback or geodesic absorption path
+     * regresses. */
+    WuBuWizardDistillConfig pcfg = cfg;
+    pcfg.n_donors = 1u;
+    PlantedRollbackResult pr;
+    bool p_ran = fixture_distill_rollback_planted(dir, &pcfg, &pr);
+    rep.fixtures.planted_rollback_triggered =
+        p_ran && pr.distill_rollback_triggered;
+    rep.fixtures.planted_rollback_restored =
+        p_ran && pr.distill_rollback_restored &&
+        pr.distill_rollback_bytes_differ == 0u;
+    rep.fixtures.planted_rollback_bytes_differ =
+        p_ran ? pr.distill_rollback_bytes_differ : 1u;
+    rep.fixtures.planted_geo_absorption_exercised =
+        p_ran && !pr.rollback_triggered && pr.geo_loss > 0.0;
+    rep.fixtures.planted_pre_rollback_regressed =
+        p_ran && pr.distill_pre_rollback_bpc > pr.merge_bpc;
+
     bool fixtures_ok = rep.fixtures.bf16_roundtrip_ok &&
                        rep.fixtures.f16_roundtrip_ok &&
                        rep.fixtures.wrong_shape_rejected &&
@@ -715,7 +810,12 @@ static int run_gate_mode(const GateArgs *ga)
                        rep.fixtures.nan_logit_rejected &&
                        rep.fixtures.poisoned_rollback_triggered &&
                        rep.fixtures.poisoned_rollback_restored &&
-                       rep.fixtures.poisoned_rollback_bytes_differ == 0u;
+                       rep.fixtures.poisoned_rollback_bytes_differ == 0u &&
+                       rep.fixtures.planted_rollback_triggered &&
+                       rep.fixtures.planted_rollback_restored &&
+                       rep.fixtures.planted_rollback_bytes_differ == 0u &&
+                       rep.fixtures.planted_geo_absorption_exercised &&
+                       rep.fixtures.planted_pre_rollback_regressed;
 
     if (ga->json_out && ga->json_out[0]) {
         if (wubu_wizard_distill_write_report(&cfg, &rep, ga->json_out) != 0) {
@@ -801,6 +901,11 @@ int main(int argc, char **argv)
         } else if (strcmp(a, "--bn2-max") == 0 && v && parse_double_arg(v, &d) == 0) {
             ga.bn2_max = d;
             i++;
+        } else if (strcmp(a, "--ball-vae-weight") == 0 && v &&
+                   parse_double_arg(v, &d) == 0 && d >= 0.0) {
+            ga.has_ball_vae_weight = 1;
+            ga.ball_vae_weight = d;
+            i++;
         } else if (strcmp(a, "--max-sniff-regress-pp") == 0 && v && parse_double_arg(v, &d) == 0) {
             ga.max_sniff_regress_pp = d;
             i++;
@@ -845,6 +950,7 @@ int main(int argc, char **argv)
     test_distill_rollback_planted(tmpdir, &base);
     test_distill_tol_validation(&base);
     test_rejected_run_no_save(tmpdir, &base);
+    test_ball_vae_override(&base);
 
     char rm[512];
     snprintf(rm, sizeof(rm), "rm -rf %s", tmpdir);

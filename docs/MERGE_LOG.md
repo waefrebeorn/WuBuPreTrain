@@ -344,3 +344,5 @@
 - 2027-01-02: folded into main: swarm-l429-wizard-distill-allon-rollback, swarm-l455-port-f04bb42b-b2.
 
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
+
+- 2027-01-02: folded into main: swarm-l499-port-9c31065b, swarm-l491-wizard-distill-allon-rollback-fix.
