@@ -210,19 +210,23 @@ static void run_step_path(void)
 
     WuBuBallAttnSlotState st;
     CHECK(wubu_ball_attn_slot_init(&st, &cfg) == 0, "slot init hyp");
+    float xs[8][16];
+    for (int t = 0; t < 8; t++) fill_f32(xs[t], D, 0.5);
     double worst_bn2 = 0.0;
     int ok = 1;
+    float out_last[16];
+    memset(out_last, 0, sizeof(out_last));
     for (int t = 0; t < 8; t++) {
         float out[16];
         double bn2 = 0.0;
-        if (wubu_ball_attn_step(&cfg, &st, x, ln_w, w_q, w_k, w_v, w_o,
+        if (wubu_ball_attn_step(&cfg, &st, xs[t], ln_w, w_q, w_k, w_v, w_o,
                                 &alpha, log_beta, out, &bn2) != 0) {
             ok = 0;
             break;
         }
         for (size_t j = 0; j < D; j++) if (!isfinite(out[j])) ok = 0;
         if (bn2 > worst_bn2) worst_bn2 = bn2;
-        fill_f32(x, D, 0.5);
+        memcpy(out_last, out, sizeof(out_last));
     }
     CHECK(ok, "hyp step path finite");
     CHECK(worst_bn2 < 0.95, "hyp step max_bn2 < 0.95");
@@ -234,10 +238,22 @@ static void run_step_path(void)
     CHECK(wubu_ball_attn_slot_init(&st, &cfg) == 0, "slot init control");
     CHECK(st.hyp_kv == NULL, "control has no hyp cache");
     float out_c[16];
+    memset(out_c, 0, sizeof(out_c));
     double bn_c = 0.0;
-    int rc = wubu_ball_attn_step(&cfg, &st, x, ln_w, w_q, w_k, w_v, w_o,
+    int rc = 0;
+    for (int t = 0; t < 8; t++) {
+        rc = wubu_ball_attn_step(&cfg, &st, xs[t], ln_w, w_q, w_k, w_v, w_o,
                                  &alpha, log_beta, out_c, &bn_c);
+        if (rc != 0) break;
+    }
     CHECK(rc == 0 && isfinite(out_c[0]), "control step finite");
+    double arm_diff = 0.0;
+    for (size_t j = 0; j < D; j++) {
+        double d = fabs((double)out_last[j] - (double)out_c[j]);
+        if (d > arm_diff) arm_diff = d;
+    }
+    printf("METRIC hyp_vs_control_step_output_diff %.6f\n", arm_diff);
+    CHECK(arm_diff > 1e-6, "hyp cache changes the decode output beyond the window");
     wubu_ball_attn_slot_free(&st);
 }
 

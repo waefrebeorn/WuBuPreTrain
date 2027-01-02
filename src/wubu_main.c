@@ -11047,6 +11047,7 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (any_attn_override(&ao)) apply_attn_overrides(&m.cfg, &ao);
         if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
         if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
         if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
@@ -11297,6 +11298,7 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (any_attn_override(&ao)) apply_attn_overrides(&m.cfg, &ao);
         if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
         if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
         if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
