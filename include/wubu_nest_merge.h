@@ -56,6 +56,11 @@ typedef struct {
                                * skipped and counted, never silent)            */
     WuBuShellMergeOrder merge_order; /* greedy (default) or average-linkage
                                * Dasgupta tree order over shell CKA            */
+    bool     quat_shell_interp; /* SLERP a fused shell's rotation-bearing
+                               * parameter slice (quaternion nest rotation at
+                               * d == 4) instead of the Einstein midpoint;
+                               * every other parameter keeps the Euclidean
+                               * midpoint.  Default true (all designs on).   */
 } WuBuNestCfg;
 
 typedef struct {
@@ -70,6 +75,13 @@ typedef struct {
     uint32_t fused_donor_blocks; /* donor blocks fused (never silently capped) */
     uint32_t skipped_attn_shells; /* donor shells whose attention was dropped
                                    * (allow_partial_attn only) */
+    uint32_t quat_slerp_blocks;   /* fused shells whose rotation slice was
+                                   * interpolated by quaternion SLERP         */
+    uint32_t quat_sclerp_blocks;  /* fused shells whose rigid dual-quaternion
+                                   * slice was interpolated by SCLERP         */
+    uint32_t quat_fallback_blocks;/* fused shells that kept the Euclidean
+                                   * midpoint (no quaternion rotation slice or
+                                   * malformed quaternion input)              */
     uint32_t new_shells;
     uint32_t skipped_shells;
     double   isometry_bn2_err;

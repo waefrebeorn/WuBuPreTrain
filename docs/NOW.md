@@ -161,22 +161,22 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Exact packed-group tail contract for low-bit rows (editing README.md, docs/MATH_GAP_MAP.md, docs/math/SIGNAL_INVENTORY.md, include/wubu_model.h, include/wubu_pretrain.h)
-- Rate-distortion adaptive quantization for modality latents
-- Golden-ratio F-matrix fixed butterfly mixer (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
-- Representation purity collapse guard (editing Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, docs/PURITY_GUARD.md)
-- 2x2 complex block GEMM on the projection path
-- Wire the existing Ball-MoE FFN into the live trainer (editing Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, docs/WAVE9D_BALL_MOE.md)
+- Exact packed-group tail contract for low-bit rows
+- Golden-ratio F-matrix fixed butterfly mixer
 - Fix failing gate D16
-- Fix review findings: Walsh-Hadamard outlier rotation fused into weights (editing README.md, docs/HADAMARD_ROTATE.md, include/wubu_rotate.h, src/wubu_model.c, src/wubu_rotate.c)
-- Fix review findings: Intrinsic Poincare GQA with hyperbolic KV cache (editing tests/test_poincare_gqa.c)
-- Fix review findings: Hyperbolic residual VQ codec for shared-modality latents (editing include/wubu_hpq.h, include/wubu_omni.h, src/wubu_hpq.c, src/wubu_main.c, src/wubu_omni.c)
-- Fix review findings: Hyperbolic geodesic KV cache for long-context inference (editing src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, tests/test_hyp_kv.c)
-- Fix failing gate P
+- Fix review findings: Intrinsic Poincare GQA with hyperbolic KV cache (editing src/wubu_ball_attn.c, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, tests/test_poincare_gqa.c)
+- Fix review findings: Hyperbolic residual VQ codec for shared-modality latents
+- Fix review findings: Hyperbolic geodesic KV cache for long-context inference (editing include/wubu_hyp_kv.h, src/wubu_ball_attn.c, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_hyp_kv.c)
+- Fix failing gate P (editing src/wubu_model.c)
 - Wire owner conformal-damped LR scheduling into the live optimizer (editing Makefile, include/wubu_model.h, include/wubu_opt.h, include/wubu_space.h, scripts/check_all_headers.sh)
 - Fix review findings: Mobius geodesic interpolation training augmentation (editing scripts/wubu_geodesic_mixup_ab.py, src/wubu_main.c, src/wubu_model.c, tests/test_geodesic_mixup.c)
-- Wire the existing tangent-flow SwiGLU residual into the hidden path
-- Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- Wire the existing tangent-flow SwiGLU residual into the hidden path (editing docs/NOW.md, docs/TANGENT_FLOW_FIELD.md, tests/test_tangent_flow.c)
+- Extend owner Riemannian AdamW to retained Poincare matrix parameters
+- Fix review findings: Solovay-Kitaev gate-word orthogonal initialization (editing include/wubu_model.h, include/wubu_sk_ortho.h, src/wubu_main.c, src/wubu_model.c, src/wubu_sk_ortho.c)
+- Fold swarm-l446-math-hyperbolic-transformer-block into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/HYPERBOLIC_BLOCK.md)
+- Fix review findings: Rate-distortion adaptive quantization for modality latents
+- Fix review findings: 2x2 complex block GEMM on the projection path
+- Fix review findings: Per-band SMR perceptual loss weighting for audio
 
 ## Recent results
 - 2027-01-02: Fixed backward order (Möbius translation, then ball VAE), confirmed by finite differences; Gate GI runs the new gradient test. Bisect traced test_continual_train's three failures to c9b0bba5 (8d77b866); reference values updated with the same tolerances. All designs ON; checkpoint format unchanged.
@@ -192,6 +192,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l588_math_holographic_soul_echo_resume: GOAL G5 | OUTCOME win | METRIC total_gradient_rel_error n/a -> 0.000000e+00 (worker-reported)
 - swarm_l591_math_horopca_lowrank_fix: GOAL G3 | OUTCOME win | METRIC horopca_tf_adjoint_fd_failures 5 -> 0 (worker-reported)
 - swarm_l594_math_geodesic_knn_memory_fix: GOAL G6 | OUTCOME win | METRIC recall_at_5_delta_matched +0.5292 -> +0.5292 (geodesic 0.9958 vs cosine 0.4667 on one shared vector set) (worker-reported)
+- swarm_l583_math_manifold_rd_quantizer: GOAL G6 | OUTCOME neutral | METRIC rdq_matched_ctrl_bit_saving_image 0.000 -> 0.307 (worker-reported)
+- swarm_l587_math_complex_2x2_block_gemm: GOAL G3 | OUTCOME neutral | METRIC complex_block_parity_gate_checks 0 -> 13 (worker-reported)
+- swarm_l585_math_density_purity_collapse_guard: GOAL G1 | OUTCOME neutral | METRIC purity_guard_unit_checks 0 -> 26 (worker-reported)
+- swarm_l590_math_ball_moe_live_ffn: GOAL G1 | OUTCOME neutral | METRIC ball_moe_live_ffn_gate_checks 0 -> 39 (make wubu-fast + header gate PASS; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
 
 ## needs-gpu
 - layer-transport CUDA A/B at commit f881a77 (RTX 5050, seeds 42/43/44, 977 steps x 64 batch x 64 ctx = 4,001,792 tokens per seed, identical seed init, per-domain held-out BPC on data/wubu_val.txt and FineWeb, plus efficiency ledger):
@@ -199,3 +203,14 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   (the CPU launcher `scripts/wubu_layer_transport_ab.py` has no GPU flags; use the direct `wubu_fast --gpu-backend cuda --gpu-device 0` commands above, then run `scripts/wubu_efficiency_pareto.py measure` on the saved checkpoints for params/resident/disk/energy/latency).
 - 2027-01-02: wizard_distill planted-rollback gate verified green under all-on at `41d8877a` (swarm-l429): `./test_wizard_distill` `37 passed, 0 failed` (planted warm-start rollback fixture poisons the training corpus so the distillation really regresses and the post-merge snapshot restores bit-exactly with `distill_rollback_bytes_differ=0`), and `make eval-wizard-distill` PASS: `status=0`, `agreement=1.0000`, `cont=1.0000`, `bpc_gain=3.7931`, `bpc_gap=-0.0042` (student 4.2736 vs teacher 4.2778), `merge_bpc_delta=-0.0004`, `max_bn2=0.4019`, sniff regression `0.0000` pp. At tip `aab343e2` the ball-VAE merge (`e448d073`) re-reds the full-recipe fixture: trained teacher `max_bn2=0.8134` exceeds the `bn2_max=0.80` interior-ball guard (with `--ball-vae-weight 0` the recipe is green again); the planted rollback fixture still passes. No gate was loosened; every design stays on.
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss3.5233 valBPC6.1188 dom fineweb6.0231 wubu_val6.2144 tok/s2348 commit9df2c0f live step58296 continuing
+- swarm_l486_port_aa0e386a: GOAL G5 | OUTCOME win | METRIC nest_merge_build_errors 1 -> 0 (worker-reported)
+- swarm_l429_wizard_distill_allon_rollback: GOAL G5 | OUTCOME neutral | METRIC wizard_distill_gate_red_checks 4 -> 0 at 41d8877a (planted-rollback 0; ball-VAE re-reds 6 at aab343e2) (worker-reported)
+- swarm_l467_math_lorentz_hidden_layer_fix: GOAL G1 | OUTCOME win | METRIC lorentz_branch_review_defects_open 5 -> 0 (worker-reported)
+- swarm_l455_port_f04bb42b_b2: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0 (worker-reported)
+- swarm_l452_port_f33f0b24: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
+- swarm_l463_port_15e8c6e5: GOAL G5 | OUTCOME win | METRIC wubu_fast_build_rc 2 -> 0 (worker-reported)
+- swarm_l484_port_f47221e1: GOAL G5 | OUTCOME win | METRIC build_errors 2 -> 0 (worker-reported)
+- swarm_l480_audit_AJ_1798871591: GOAL G5 | OUTCOME win | METRIC gate_AJ_status fail -> pass (worker-reported)
+- swarm_l498_gap_round_4: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_research_queue_unmeasured 5 -> 0 (worker-reported)
+- swarm_l482_port_76e428d5: GOAL G5 | OUTCOME win | METRIC cu_device_unresolved_model_host_helper 1 -> 0 (worker-reported)
+- swarm_l520_port_0d389eb6_b2: GOAL G5 | OUTCOME win | METRIC merged_quat_shell_interp_build_rc 2 -> 0 (merge 0d389eb6; kept both shell-merge-order and quat SLERP; make wubu-fast green, check_all_headers 136/136, test_wubu_quat_interp all invariants PASS, CUDA build + link-check 18/18; Gate GK registered in manifest/orders) (worker-reported)
