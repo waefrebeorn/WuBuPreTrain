@@ -233,3 +233,5 @@ exits 3 on REJECT).
   space.
 
 - Gate FB (2027-01-01): shape-agnostic width resampling infers the width-dependent shapes of the all-designs-on tensors (`geo_tau`, `lorentz_mix`, `lorentz_scale`, `flow_w`/`flow_b`/`flow_wt`, `L*.nest_rot`, `L*.moe_proto`, `L*.moe_curv`, `L*.curv_router`, `L*.ssm.nested_curv`/`nested_gate`) so width-mismatched merges of live checkpoints resample instead of failing closed as `tensor_axis_ambiguous`.
+
+- Gate FA re-verified (2027-01-02): `wubu_grow_depth` now copies every shared non-layer weight (geodesic readout, Mobius projection, radial tower, ball flow, MTP, patch weights, n-grams) by shifting the whole post-layer tail, so depth growth is function-preserving under all-on layouts. The identity fixture in `tests/test_wubu_nest_merge.c` pins the loop schedule and the boundary transforms (layer transport, nest transition, nest descriptor, tangent flow) and matches head counts across widths; thresholds were not changed. `./test_wubu_nest_merge` PASS (`function_preserved=1`, `logits_delta=0.000e+00`).
