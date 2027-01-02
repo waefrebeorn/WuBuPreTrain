@@ -250,6 +250,7 @@ typedef struct WuBuConfig {
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
     uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
+    uint32_t f16_register;       /* 1 = packed f16 register tiled GEMM + branchless f16 ladder (default 1, CLI --f16-register) */
     /* Per-level low-rank tangent flow field F_i(v) = v + MLP_i(v) on the
      * tangent space at the origin, applied before the inter-level transition.
      * 1 = learned bottleneck MLP, 2 = identity-flow matched-parameter control,

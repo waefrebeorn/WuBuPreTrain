@@ -189,90 +189,43 @@ static bool reg_cpu_avx512f(void)
 }
 
 /* ------------------------------------------------------------------------- */
-/* IEEE-754 binary16 <-> binary32 bit conversions                            */
+/* f16 conversion ladder fast-path toggle + runtime 8-lane dispatch          */
 /* ------------------------------------------------------------------------- */
 
-uint32_t wubu_f32_bits_from_f16(uint16_t h)
-{
-    const uint32_t sign = (uint32_t)(h >> 15) << 31;
-    const uint32_t exp  = (uint32_t)(h >> 10) & 0x1Fu;
-    const uint32_t mant = (uint32_t)h & 0x3FFu;
+static bool g_wubu_register_f16_fast = true;
 
-    if (exp == 0) {
-        if (mant == 0) return sign;
-        int shift = __builtin_clz(mant) - 21;
-        uint32_t f32_exp  = (uint32_t)(113 - shift);
-        uint32_t f32_mant = ((mant << shift) & 0x3FFu) << 13;
-        return sign | (f32_exp << 23) | f32_mant;
-    }
-    if (exp == 31) {
-        return sign | 0x7F800000u | (mant << 13);
-    }
-    return sign | ((exp + 112u) << 23) | (mant << 13);
+void wubu_register_set_f16_fast(bool on)
+{
+    g_wubu_register_f16_fast = on;
 }
 
-uint16_t wubu_f16_from_f32_bits(uint32_t f)
+bool wubu_register_f16_fast(void)
 {
-    const uint32_t sign = (f >> 16) & 0x8000u;
-    const uint32_t exp  = (f >> 23) & 0xFFu;
-    const uint32_t mant = f & 0x7FFFFFu;
-
-    if (exp == 0xFFu) {
-        if (mant == 0) return (uint16_t)(sign | 0x7C00u);
-        uint32_t payload = mant >> 13;
-        if (payload == 0) payload = 1u;
-        return (uint16_t)(sign | 0x7C00u | payload);
-    }
-
-    int32_t unbiased = (int32_t)exp - 127;
-    if (unbiased > 15) return (uint16_t)(sign | 0x7C00u);
-    if (unbiased < -25) return (uint16_t)sign;
-    if (unbiased < -14) {
-        uint32_t sig = mant | 0x800000u;
-        uint32_t shift = (uint32_t)(-14 - unbiased) + 13u;
-        uint32_t half_ulp = 1u << (shift - 1u);
-        uint32_t rem_mask = (1u << shift) - 1u;
-        uint32_t rem = sig & rem_mask;
-        uint32_t res = sig >> shift;
-        if (rem > half_ulp || (rem == half_ulp && (res & 1u))) res++;
-        return (uint16_t)(sign | res);
-    }
-
-    uint32_t h_exp  = (uint32_t)(unbiased + 15);
-    uint32_t h_mant = mant >> 13;
-    uint32_t rem    = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u))) {
-        h_mant++;
-        if (h_mant == 0x400u) {
-            h_mant = 0;
-            h_exp++;
-            if (h_exp >= 31u) return (uint16_t)(sign | 0x7C00u);
-        }
-    }
-    return (uint16_t)(sign | (h_exp << 10) | h_mant);
+    return g_wubu_register_f16_fast;
 }
 
-float wubu_f16_to_f32(uint16_t h)
+void wubu_f16_widen8_dispatch(const uint16_t in[8], float out[8])
 {
-#if defined(__F16C__)
-    return _cvtsh_ss(h);
-#else
-    uint32_t bits = wubu_f32_bits_from_f16(h);
-    float out;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
+    if (!in || !out) return;
+#if WUBU_REG_X86
+    if (reg_cpu_avx2_f16c()) {
+        wubu_f16_widen8_f16c(in, out);
+        return;
+    }
 #endif
+    wubu_f16_widen8_scalar(in, out);
 }
 
-uint16_t wubu_f32_to_f16(float x)
+void wubu_f16_pack8_dispatch(const float in[8], uint16_t out[8])
 {
-#if defined(__F16C__)
-    return _cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-#else
-    uint32_t bits;
-    memcpy(&bits, &x, sizeof(bits));
-    return wubu_f16_from_f32_bits(bits);
+    if (!in || !out) return;
+#if WUBU_REG_X86
+    if (reg_cpu_avx2_f16c()) {
+        wubu_f16_pack8_f16c(in, out);
+        return;
+    }
 #endif
+    wubu_f16_pack8_scalar(in, out);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -282,10 +235,31 @@ uint16_t wubu_f32_to_f16(float x)
 uint64_t wubu_reg_pack4_f16(const float in[4])
 {
     if (!in) return 0;
+    float v[4];
+    for (int i = 0; i < 4; i++) v[i] = reg_f16_sanitize(in[i]);
     uint64_t r = 0;
+    if (wubu_register_f16_fast()) {
+#if WUBU_REG_X86
+        if (reg_cpu_avx2_f16c()) {
+            float buf8[8] = { v[0], v[1], v[2], v[3], 0.0f, 0.0f, 0.0f, 0.0f };
+            uint16_t h8[8];
+            wubu_f16_pack8_f16c(buf8, h8);
+            for (int i = 0; i < 4; i++)
+                r |= ((uint64_t)h8[i] << (i * 16));
+            return r;
+        }
+#endif
+        for (int i = 0; i < 4; i++) {
+            uint32_t bits;
+            memcpy(&bits, &v[i], sizeof(bits));
+            r |= ((uint64_t)wubu_f16_bits_from_f32_fast(bits) << (i * 16));
+        }
+        return r;
+    }
     for (int i = 0; i < 4; i++) {
-        float v = reg_f16_sanitize(in[i]);
-        r |= ((uint64_t)wubu_f32_to_f16(v) << (i * 16));
+        uint32_t bits;
+        memcpy(&bits, &v[i], sizeof(bits));
+        r |= ((uint64_t)wubu_f16_from_f32_bits(bits) << (i * 16));
     }
     return r;
 }
@@ -329,6 +303,33 @@ float wubu_reg_dot_f16(const uint64_t *a_regs, const uint64_t *b_regs, size_t n)
     if (!a_regs || !b_regs || n == 0u) return 0.0f;
     size_t n_regs = n / 4u + ((n % 4u) != 0u ? 1u : 0u);
     double acc = 0.0;
+    if (wubu_register_f16_fast()) {
+        for (size_t r = 0; r < n_regs; r += 2u) {
+            uint16_t ha8[8] = {0}, hb8[8] = {0};
+            size_t reg1 = r + 1u;
+            for (int k = 0; k < 4; k++) {
+                ha8[k] = (uint16_t)((a_regs[r] >> (k * 16u)) & 0xFFFFu);
+                hb8[k] = (uint16_t)((b_regs[r] >> (k * 16u)) & 0xFFFFu);
+            }
+            if (reg1 < n_regs) {
+                for (int k = 0; k < 4; k++) {
+                    ha8[4 + k] = (uint16_t)((a_regs[reg1] >> (k * 16u)) & 0xFFFFu);
+                    hb8[4 + k] = (uint16_t)((b_regs[reg1] >> (k * 16u)) & 0xFFFFu);
+                }
+            }
+            float fa8[8], fb8[8];
+            wubu_f16_widen8_dispatch(ha8, fa8);
+            wubu_f16_widen8_dispatch(hb8, fb8);
+            size_t base = r * 4u;
+            size_t total = (reg1 < n_regs) ? 8u : 4u;
+            if (base + total > n) total = n - base;
+            for (size_t k = 0; k < total; k++) {
+                if (!isfinite(fa8[k]) || !isfinite(fb8[k])) return 0.0f;
+                acc += (double)fa8[k] * (double)fb8[k];
+            }
+        }
+        return reg_clamp_finite_d(acc);
+    }
     for (size_t r = 0; r < n_regs; r++) {
         uint64_t ra = a_regs[r];
         uint64_t rb = b_regs[r];
