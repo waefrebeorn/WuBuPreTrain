@@ -303,3 +303,5 @@
 - 2027-01-01: folded into main: carry/ebac921e7b.
 
 - 2027-01-02: folded into main: swarm-l372-port-b6a79cc2, swarm-l371-math-nested-ball-curvature-ladder, swarm-l375-math-nest-tangent-flow.
+
+- 2027-01-02: folded into main: carry/04aa9ad800.

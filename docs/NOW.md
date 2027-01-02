@@ -152,15 +152,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix wizard_distill planted-rollback gate under all-on (editing src/wubu_wizard_distill.c)
-- Fix review findings: Anisotropic resonant gating of nested levels (editing scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu, src/wubu_nest_gate.c, tests/test_nest_gate.c)
+- Fix review findings: Anisotropic resonant gating of nested levels (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/FASTPATH.md, docs/MERGE_LOG.md)
 - Fold swarm-l365-math-slerp-checkpoint-interp into main
 - Fix failing gate AU
-- Fix review findings: Iterated-log radial positional and scale feature (power-tower allegory, bounded claim) (editing include/wubu_radial_tower.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_radial_tower.c, tests/test_radial_tower.c)
+- Fix live resume divergence and hang from reverted double-precision change
+- Fix review findings: Iterated-log radial positional and scale feature (power-tower allegory, bounded claim) (editing include/wubu_radial_tower.h, src/wubu_gpu_kernels.cu, tests/test_radial_tower.c)
 - Fold swarm-l358-audit-AI-budget into main (editing src/wubu_model.c)
 - Fold swarm-l357-nest-bench-stage4-fix into main (editing README.md, docs/NOW.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh)
 - Euclidean-parametrized Poincare embedding and readout rows (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_euclidparam_model.c)
-- Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_model.h, src/wubu_model.c)
-- Fix live resume divergence and hang from reverted double-precision change
+- Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
 - swarm_l394_math_nest_tangent_flow_fix: GOAL G1 | OUTCOME win | METRIC tangent_flow_reviewer_defects 4 -> 0 (worker-reported)
