@@ -1440,7 +1440,6 @@ int wubu_continual_interact(WuBuModel *m,
             max_bn2_seen = max_bn2_before;
             kl_last = 0.0;
             sd_kl_last = 0.0;
-            out->sdft_reverse_kl = 0.0;
             shadow_ok = true;
         }
         for (uint32_t step = 0u; step < cfg->adapt_steps && shadow_ok; step++) {
@@ -1451,9 +1450,9 @@ int wubu_continual_interact(WuBuModel *m,
             double bn2_ce = 0.0, bn2_kl = 0.0, kl_step = 0.0;
             double rw = interaction->reward;
             if (mode == WUBU_CONTINUAL_UPDATE_SFT) {
-                double ce_loss = wubu_seq_forward_backward(&shadow, target, T, grad_ce, &bn2_ce);
+                double ce_loss = wubu_seq_forward_backward(&shadow, work_seq, work_T, grad_ce, &bn2_ce);
                 double kl_loss = wubu_seq_distill_target_grad(
-                    &shadow, target, T, loops, anchor_logits, cfg->kl_temperature,
+                    &shadow, work_seq, work_T, loops, anchor_logits, cfg->kl_temperature,
                     grad_kl, &bn2_kl, NULL, NULL, &kl_step);
                 if (!isfinite(ce_loss) || !isfinite(kl_loss) || !isfinite(kl_step)) {
                     shadow_ok = false;
@@ -1557,6 +1556,7 @@ int wubu_continual_interact(WuBuModel *m,
     }
     out->sdft_reverse_kl = sd_kl_last;
     free(base_params);
+    out->sdft_reverse_kl = sd_kl_last;
 
     double target_after = (double)NAN, canary_after = (double)NAN;
     double locality_after = (double)NAN;

@@ -217,8 +217,7 @@ MANIFEST = {
         "FA",
         "FB",
         "FE",
-        "FC", "FD", "FF", "FG", "FH", "FI", "FJ", "FK", "FL",
-        "FM",
+        "FC", "FD", "FF", "FG", "FH", "FM", "FI", "FJ", "FK", "FL", "FN",
         "EE",
         "EF",
         "EG",
@@ -226,6 +225,8 @@ MANIFEST = {
         "EJ",
         "EP",
         "FN",
+        "EO",
+        "EQ",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
