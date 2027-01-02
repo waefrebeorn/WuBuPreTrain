@@ -231,3 +231,5 @@ exits 3 on REJECT).
   after a fit into `B_c^1` per parameter tensor element; it is a gyrovector
   fusion, not an average, but it is not a claim of an isometry on parameter
   space.
+
+- Gate FB (2027-01-01): shape-agnostic width resampling infers the width-dependent shapes of the all-designs-on tensors (`geo_tau`, `lorentz_mix`, `lorentz_scale`, `flow_w`/`flow_b`/`flow_wt`, `L*.nest_rot`, `L*.moe_proto`, `L*.moe_curv`, `L*.curv_router`, `L*.ssm.nested_curv`/`nested_gate`) so width-mismatched merges of live checkpoints resample instead of failing closed as `tensor_axis_ambiguous`.

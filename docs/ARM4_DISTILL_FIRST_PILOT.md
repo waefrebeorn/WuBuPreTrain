@@ -1,5 +1,34 @@
 # Arm-4 distill-first post-training pilot
 
+> **Correction (audit fix, no rerun yet).** The numbers recorded below were produced
+> by the pre-fix driver and are kept only as history; do not cite them.
+> Confirmed defects fixed in the driver and covered by `tests/test_arm4_matched_budget.py`
+> (Gate ED, which drives `run_seed`/`run_pilot` end to end against a stub `wubu_fast`):
+>
+> - evaluation telemetry was merged into the training measurement dict with `dict.update`,
+>   so `energy_per_token_j`/`latency_s_per_token` summed eval runs and the base arm
+>   double-counted its eval; training and eval are now separate ledgers
+>   (`train_*`/`eval_*`) and per-token cost uses training only;
+> - "compute matched" matched teacher-inclusive token sums, not compute; the budget is
+>   now an analytic FLOPs ledger (`6*N*D` train, `2*N*D` inference) with teacher train and
+>   teacher inference as separate line items that are never netted into the token match,
+>   plus a matched evaluation workload; wall time and energy are reported, not matched;
+> - the controls were a single-stage SFT at `sft_lr` over `sft_steps+distill_steps`,
+>   i.e. a different schedule/LR data recipe, and the compute control added ~2k oracle
+>   steps; both controls now run the treatment's exact two-stage recipe (same stage
+>   count, LRs and data order), differing only in teacher trajectories vs ground-truth
+>   labels, with the step delta for compute parity gated explicitly;
+> - `same_seed` was hardcoded `True`; it is now derived from the seeds the stages and
+>   GRPO chunks actually recorded, and the gate fails on a mismatch;
+> - aggregation looked verifier domains (`math_*`) up in corpus domains, recording 0/0
+>   rows, and the statistical note hardcoded `n=54` with an untested claim; verifier and
+>   corpus domains are now separate tables, the statistical note is computed from the
+>   data with an exact two-sided Fisher test, and seed-mean accuracy intervals are
+>   clamped to `[0, 1]` (the negative bounds visible in the old table below are gone in
+>   the new renderer).
+>
+> A fresh 3-seed run is queued for the laptop in `docs/NOW.md` (`## needs-gpu`).
+
 Design and gate: `docs/TRAINING_DIVERSIFICATION_DESIGN.md` (Arm 4, cross-cutting rules);
 preference alignment/RL mapping: `docs/TRAINING_DISCOURSE_ABSORPTION.md` section 8.
 Local research notes: `research/LEGION_OF_PAPERS.md`, `research/PHASE7_KEVIN_BACON_LILY_PAD.md`,

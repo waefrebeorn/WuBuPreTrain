@@ -1,0 +1,10 @@
+{
+  "bytes": 32770,
+  "derived_from": [
+    "docs/TRAINING_DIVERSIFICATION_DESIGN.md",
+    "docs/ALL_DESIGNS_ON.md",
+    "docs/USABLE_MODEL_DESIGN.md"
+  ],
+  "path": "research/protocol/wubu_val.txt",
+  "sha256": "f4bd254af4530c3d4814f9f2d7cf6c322e3c6669aa4bea85f574c397a51c1e87"
+}

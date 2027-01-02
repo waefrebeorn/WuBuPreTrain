@@ -1277,11 +1277,12 @@ static double gpu_model_optimizer_step(WuBuModel *m, const double *grad,
      * configured conformal LR damping and boundary-invariant clip so the GPU
      * backend dispatch cannot silently fall back to the legacy update. The
      * Muon paths orthogonalize the hidden matrices above and skip them here. */
-    wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, &cfg,
-                                      muon_active, use_riem_muon,
-                                      mup_width_scale, 1.0, false,
-                                      cfg.conformal_lr_exp,
-                                      cfg.max_tangent_norm);
+    int upd_rc = wubu_model_adamw_update_conformal(m, grad, lr, clip_scale, &cfg,
+                                                   muon_active, use_riem_muon,
+                                                   mup_width_scale, 1.0, false,
+                                                   cfg.conformal_lr_exp,
+                                                   cfg.max_tangent_norm);
+    if (upd_rc != 0) return NAN;
     return gnorm;
 }
 
