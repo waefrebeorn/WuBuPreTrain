@@ -115,8 +115,8 @@ class UsableScorecardTest(unittest.TestCase):
                 {"file": "include/wubu_kvfs_pager.h", "symbol": "WUBU_KVFS_PAGER_MAX_GEN"},
             ]
         )
-        self.assertEqual(limits["WUBU_MODEL_MAX_LAYERS"], 16)
-        self.assertEqual(limits["WUBU_MODEL_MAX_VOCAB"], 320)
+        self.assertEqual(limits["WUBU_MODEL_MAX_LAYERS"], 36)
+        self.assertEqual(limits["WUBU_MODEL_MAX_VOCAB"], 32768)
         self.assertEqual(limits["WUBU_KVFS_PAGER_MAX_GEN"], 524288)
 
     def test_config_targets_are_well_formed(self):
