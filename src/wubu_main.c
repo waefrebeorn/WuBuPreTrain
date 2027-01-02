@@ -352,6 +352,8 @@ typedef struct {
     double         llb_stem_r0;
     bool           has_layer_transport;
     bool           layer_transport;
+    bool           has_f16_register;
+    bool           f16_register;
     bool           has_tangent_flow;
     int            tangent_flow;
     bool           has_tangent_flow_rank;
@@ -501,6 +503,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_llb_q_max)        cfg->llb_q_max      = (float)o->llb_q_max;
     if (o->has_llb_stem_r0)      cfg->llb_stem_r0    = (float)o->llb_stem_r0;
     if (o->has_layer_transport)  cfg->layer_transport = o->layer_transport ? 1u : 0u;
+    if (o->has_f16_register)     cfg->f16_register   = o->f16_register ? 1u : 0u;
     if (o->has_tangent_flow)     cfg->tangent_flow = (uint32_t)o->tangent_flow;
     if (o->has_tangent_flow_rank) cfg->tangent_flow_rank = (uint32_t)o->tangent_flow_rank;
     if (o->has_tangent_flow_gain) cfg->tangent_flow_gain = (float)o->tangent_flow_gain;
@@ -3267,6 +3270,7 @@ static void print_usage(const char *prog)
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--no-riem-embed-adam] [--curriculum]\n"
+           "             [--f16-register|--no-f16-register]\n"
            "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
            "             [--block-probe] [--block-probe-steps N] [--block-probe-dist-min F]\n"
            "             [--block-probe-tol F] [--block-probe-seq-len N] [--block-probe-seed N]\n"
@@ -7448,6 +7452,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--layer-transport") == 0) {
             pretrain_ov.layer_transport = true;
             pretrain_ov.has_layer_transport = true;
+        }
+        else if (strcmp(argv[i], "--f16-register") == 0) {
+            pretrain_ov.f16_register = true;
+            pretrain_ov.has_f16_register = true;
+        }
+        else if (strcmp(argv[i], "--no-f16-register") == 0) {
+            pretrain_ov.f16_register = false;
+            pretrain_ov.has_f16_register = true;
         }
         else if (strcmp(argv[i], "--tangent-flow") == 0) {
             pretrain_ov.tangent_flow = 1;

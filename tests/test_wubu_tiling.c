@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "wubu_tiling.h"
+#include "wubu_register.h"
 #include "wubu_plato_key.h"
 
 #include <math.h>
@@ -363,6 +364,70 @@ static double now_sec(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* ------------------------------------------------------------------------- */
+/* 6. Packed f16 register GEMM equivalence (default-on `f16_register`)        */
+/* ------------------------------------------------------------------------- */
+static void test_register_f16_gemm_equivalence(void)
+{
+    const size_t shapes[][5] = {
+        {1u, 1u, 1u, 0u, 0u}, {13u, 17u, 19u, 0u, 0u},
+        {37u, 53u, 71u, 0u, 0u}, {64u, 96u, 128u, 0u, 0u},
+        {5u, 7u, 11u, 1u, 0u}, {5u, 7u, 11u, 0u, 1u},
+        {33u, 9u, 13u, 1u, 1u}
+    };
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+        size_t M = shapes[s][0], N = shapes[s][1], K = shapes[s][2];
+        bool ta = shapes[s][3] != 0u, tb = shapes[s][4] != 0u;
+        size_t a_n = M * K, b_n = K * N, c_n = M * N;
+        float *A  = (float *)malloc(a_n * sizeof(float));
+        float *B  = (float *)malloc(b_n * sizeof(float));
+        float *Aq = (float *)malloc(a_n * sizeof(float));
+        float *Bq = (float *)malloc(b_n * sizeof(float));
+        float *C  = (float *)calloc(c_n, sizeof(float));
+        float *Rq = (float *)calloc(c_n, sizeof(float));
+        float *Rf = (float *)calloc(c_n, sizeof(float));
+        CHECK(A && B && Aq && Bq && C && Rq && Rf, "reg f16 gemm alloc %zux%zux%zu", M, N, K);
+        if (!A || !B || !Aq || !Bq || !C || !Rq || !Rf) {
+            free(A); free(B); free(Aq); free(Bq); free(C); free(Rq); free(Rf);
+            continue;
+        }
+        fill_random(A, a_n, 0.5f);
+        fill_random(B, b_n, 0.5f);
+        for (size_t i = 0; i < a_n; i++) Aq[i] = wubu_f16_to_f32(wubu_f32_to_f16(A[i]));
+        for (size_t i = 0; i < b_n; i++) Bq[i] = wubu_f16_to_f32(wubu_f32_to_f16(B[i]));
+
+        WuBuTileConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.max_scratch_bytes = 128u * 1024u;
+        cfg.order = WUBU_TILE_Z_ORDER;
+        cfg.use_register_f16 = true;
+        int rc = wubu_tiled_gemm(M, N, K, A, ta, B, tb, C, false, &cfg, NULL);
+        CHECK(rc == 0, "reg f16 gemm rc=%d %zux%zux%zu", rc, M, N, K);
+
+        wubu_ref_gemm(M, N, K, Aq, ta, Bq, tb, Rq, false);
+        wubu_ref_gemm(M, N, K, A, ta, B, tb, Rf, false);
+
+        float ref_max = 1.0f;
+        for (size_t i = 0; i < c_n; i++) {
+            if (fabsf(Rf[i]) > ref_max) ref_max = fabsf(Rf[i]);
+        }
+        float diff_q = max_abs_diff(C, Rq, c_n);
+        float diff_f = max_abs_diff(C, Rf, c_n);
+        /* The packed path must be the GEMM of the f16-rounded operands. */
+        CHECK(diff_q <= 1e-5f * ref_max,
+              "f16 register GEMM vs f16-rounded reference diff=%g rel=%g %zux%zux%zu",
+              diff_q, diff_q / ref_max, M, N, K);
+        /* And its deviation from the f32 GEMM is bounded by f16 operand rounding. */
+        CHECK(diff_f <= 1e-3f * ref_max,
+              "f16 register GEMM vs f32 reference diff=%g rel=%g %zux%zux%zu",
+              diff_f, diff_f / ref_max, M, N, K);
+        for (size_t i = 0; i < c_n; i++) {
+            if (!isfinite(C[i])) { CHECK(false, "reg f16 gemm non-finite at %zu", i); break; }
+        }
+        free(A); free(B); free(Aq); free(Bq); free(C); free(Rq); free(Rf);
+    }
+}
+
 static void report_throughput(void)
 {
     const size_t N = 256u;
@@ -397,6 +462,7 @@ int main(void)
     test_guards();
     test_budget_accounting();
     test_nest_level_contract();
+    test_register_f16_gemm_equivalence();
     report_throughput();
     printf("=== Summary: %d checks, %d failures ===\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
