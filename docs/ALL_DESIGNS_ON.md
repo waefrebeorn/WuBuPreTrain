@@ -93,6 +93,20 @@ combined default path, and how they are now composed:
 - CUDA still fails closed (`wubu_cuda_trainer_config_supported`) for configs it
   cannot execute; the supported L-layer path runs transport and nest
   forward/backward kernels.
+- Live streaming parity (`wubu_step_token` vs `wubu_seq_logits`) restored under
+  the all-on defaults: the streaming path now advances the per-layer Ball-SSM
+  recurrence (single ball and nested multi-ball) instead of running attention on
+  SSM layers, applies the causal multi-hop graph block at the embedding
+  boundary, uses hyp-RMSNorm on the FFN input, matches the Euclidean product
+  head exp-map scale and passes a curvature-MoE cache (it previously passed
+  `NULL`, silently skipping the FFN).  Streaming parity measured `1.49e-8`
+  (`test_omni_bridge` at merged HEAD).
+- Physics-scale FFN growth/shrink copies every post-FFN design block (SSM,
+  curvature router/MoE, SO(d) nest rotation) and distributes added width per
+  MoE expert so `GROW_FFN` stays function-preserving (`max_logit_delta < 1e-4`).
+- `wubu_seq_last_token_loss_grad` (RLVR/GRPO policy gradient) skips the
+  training-only ball-flow and entailment-cone auxiliary losses, keeping the
+  action-likelihood gradient clean.
 
 ## Layer-family growth with all designs enabled
 

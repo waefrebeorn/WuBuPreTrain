@@ -1,5 +1,7 @@
 # WuBu now
 
+2027-01-02: folded swarm-l280-audit-R-1798743361 (a0ce0944) into main with a real merge commit. Kept main's newer Ball-SSM/multihop streaming state, MoE-aware FFN layout transfer, and all-on designs; added only the branch's still-unique `!last_pos_only` ball-flow/entail auxiliary-loss guards and `snr_db=inf` quantize parse. Fixed pre-existing header-gate manifest drift (EQ/GI/GK missing from the gate manifest and GATE_ORDER/SCHEDULE_ORDER, duplicate EI/EJ/EK/EL/EM entries). Verification: `make -j2 wubu-fast` rc0, `check_all_headers.sh` 135 headers / 146 gates pass, `test_all_designs_compose` 66/0, `test_entail_cone` 56/0, CUDA build rc0 + `wubu_gpu_link_check.sh` 18/0, streaming parity 1.49e-8 (`test_omni_bridge`). Also wired the existing `wubu_config_fingerprint_pre_entail_cap` fallback into `wubu_load` so pre-grad-cap checkpoints load.
+
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
 
 ## Rules

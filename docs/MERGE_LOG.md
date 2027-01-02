@@ -333,6 +333,8 @@
 
 - 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.
 
+- 2027-01-02: folded into main: swarm-l280-audit-R-1798743361 (a0ce0944; kept main's newer streaming/FFN-grow code, added last_pos_only aux guards + snr_db=inf parse; fixed header gate manifest drift).
+
 - 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
 
 - 2027-01-02: folded into main: carry/78e60a0650.

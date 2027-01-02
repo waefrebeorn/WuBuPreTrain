@@ -19168,6 +19168,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             uint64_t pre_ssm_hash = wubu_config_fingerprint_pre_ssm(&cfg);
             uint64_t pre_ball_hash = wubu_config_fingerprint_pre_ball_hops(&cfg);
             uint64_t pre_aux_hash = wubu_config_fingerprint_pre_aux(&cfg);
+            uint64_t pre_entail_hash = wubu_config_fingerprint_pre_entail_cap(&cfg);
             if (legacy_hash == stored_cfg_hash) {
                 /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
                  * joining the fingerprint. Accept it and keep the old tensor layout. */
@@ -19176,6 +19177,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 /* Checkpoint predates the ball-hop fields joining the fingerprint. */
             } else if (pre_aux_hash == stored_cfg_hash) {
                 /* Checkpoint predates the auxiliary-loss blocks joining the fingerprint. */
+            } else if (pre_entail_hash == stored_cfg_hash) {
+                /* Checkpoint predates entail_cone_grad_cap joining the fingerprint. */
             } else if (pre_ssm_hash == stored_cfg_hash && cfg.ssm_mask == 0u) {
                 /* Checkpoint predates the hybrid Ball-SSM mask joining the fingerprint. */
             } else if (pre_mla_hash == stored_cfg_hash &&
