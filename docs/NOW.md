@@ -179,6 +179,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
+- 2027-01-02: Completed Gate GK registration with an explicit empty GATE_DEPS entry; GK was already present in the manifest, GATE_ORDER and SCHEDULE_ORDER since 9e1845b5. check_all_headers.sh passes.
 - peer-checkpoint-key: GOAL G5 | OUTCOME win | METRIC tests/test_peer_checkpoint_key.py 6/6. Hive writer emits checkpoint_key; peer sync accepts current and legacy checkpoint fields.
 - swarm_l580_math_hyperbolic_temporal_conv: GOAL G6 | OUTCOME neutral | METRIC video_audio_next_frame_bpc unmeasured -> unmeasured (worker-reported)
 - swarm_l581_math_f16_register_train_path_fix: GOAL G3 | OUTCOME neutral | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
