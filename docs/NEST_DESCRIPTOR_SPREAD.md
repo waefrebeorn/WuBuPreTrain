@@ -63,7 +63,7 @@ at the identity init.
   at zero (CPU: `desc_on && s > 0 && !desc_ctl`; CUDA: `nest_desc_ctl` skips
   `wubu_t_nest_desc_sig_grad_kernel` and the descriptor backward block).
 - `wubu_config_enable_all_designs` enables it on checkpoint migration.
-- Gate **EH** (`tests/test_nest_desc.c`) covers the standalone module (init
+- Gate **GK** (`tests/test_nest_desc.c`) covers the standalone module (init
   identity, sigma positivity, finite-difference parity of every parameter and
   of `ld_rot`) plus the wired CPU path: sigma reaches the tangent lift, control
   mode leaves `sigma_raw` gradient at zero, and the embedding/checkpoint KV
@@ -91,7 +91,7 @@ control.
 
 ## Status
 
-- Gate EH: PASS (finite-difference gradient parity over d=4..64, sigma
+- Gate GK: PASS (finite-difference gradient parity over d=4..64, sigma
   positivity, exact identity init).
 - CPU build/test: `make -j2 wubu-fast` green; checkpoint save/eval round-trip
   green (descriptor on = control parameter count, off = fewer parameters).

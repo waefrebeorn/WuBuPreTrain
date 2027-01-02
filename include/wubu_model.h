@@ -321,6 +321,11 @@ typedef struct WuBuConfig {
     float    ball_flow_weight;         /* auxiliary loss weight (0 disables, CLI --ball-flow-weight) */
     uint32_t ball_flow_steps;          /* Heun integration steps (CLI --ball-flow-steps) */
     float    ball_flow_noise;          /* tangent-noise sigma on the ball (CLI --ball-flow-noise) */
+    /* Hyperbolic variational bottleneck on the final hidden state
+     * (all-designs default ON): reparameterize h -> exp_mu(sigma*eps) on the
+     * ball and add the closed-form Poincare KL to the loss. */
+    float    ball_vae_weight;          /* KL loss weight (0 disables, CLI --ball-vae-weight) */
+    float    ball_vae_sigma;           /* tangent-noise sigma on the ball (CLI --ball-vae-sigma) */
 } WuBuConfig;
 
 /* Optional post-forward logit bias hook (e.g. Hebbian fast-weight readout).
@@ -781,6 +786,21 @@ double wubu_seq_forward_backward(const WuBuModel *m,
                                       size_t seq_len,
                                       double *grad_accum,
                                       double *out_max_ball_norm2);
+
+/* Eval hidden state of the final ln_f-normalized layer for a sequence.  When
+ * the Ball-VAE bottleneck is on this is the deterministic bottleneck mean
+ * mu = proj_ball(h/sqrt(D)) used by eval/decode (grad_accum == NULL branch).
+ * Returns 0 on success, -1 on invalid input. */
+int wubu_seq_eval_hidden(const WuBuModel *m,
+                         const uint8_t *tokens,
+                         size_t seq_len,
+                         float *out_hidden,
+                         size_t hidden_cap,
+                         double *out_max_ball_norm2);
+
+/* Mean wrapped-normal log density of the last live Ball-VAE bottleneck forward
+ * (NaN when the bottleneck did not run). */
+double wubu_model_last_vae_log_density(void);
 
 double wubu_seq_forward_backward_loops(const WuBuModel *m,
                                             const uint8_t *tokens,

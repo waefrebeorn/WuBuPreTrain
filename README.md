@@ -1,6 +1,6 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-Merge port (2027-01-02): folded `swarm-l391-math-nest-descriptor-spread-fix` into main keeping both tangent-flow and level-descriptor/spread paths, registered gates EH/EK/EL/EM/EN/EO and verified `make wubu-fast` + header gate.
+Merge port (2027-01-02): folded `swarm-l391-math-nest-descriptor-spread-fix` into main keeping both tangent-flow and level-descriptor/spread paths, registered gates EH/EK/EL/EM/EN/EO/GK and verified `make wubu-fast` + header gate.
 
 Devil's-advocate fix (2027-01-02): Lorentz readout was inert whenever geodesic shared decoding was on, because the Lorentz branch required a separate lm_head (off_lm_w) that geodesic decoding removes. It now scores against the shared token table (EuclidParam-mapped when embed is on) and writes that gradient back to tok_emb. Lorentz stays ON. Gate: test_all_designs_on case 6. Gate EH now accepts 6 or more passing ball-InfoNCE checks with 0 failed (the test prints 12). Board: docs/DEVILS_ADVOCATE_BOARD.md.
 Devil's-advocate fix (2027-01-02): all-designs resume migration now turns on ball hops, entailment cone, ball-flow matching and EuclidParam, raises n_loops to 2 so Huginn can run, and no longer lets stored mobius_proj/einstein_readout keys override the migration; regression in test_all_designs_on case 5. Board: [docs/DEVILS_ADVOCATE_BOARD.md](docs/DEVILS_ADVOCATE_BOARD.md).
@@ -17,7 +17,9 @@ Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 20
 
 On-policy self-distillation continual updates (`--continual-update sft|sdft|isdft`, enabled default `isdft`, ICL-probe auto-fallback to SFT, reverse-KL + exponential tilt with KL anchor): [`docs/CONTINUAL_LEARNING.md`](docs/CONTINUAL_LEARNING.md).
 Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-ON default, identity-flow matched control `--tangent-flow-identity`; CPU+CUDA wired, GPU A/B queued under `docs/NOW.md`): [`docs/TANGENT_FLOW_FIELD.md`](docs/TANGENT_FLOW_FIELD.md).
-Learnable level descriptor and spread (`--nest-descriptor`, default ON; matched-parameter control `--nest-descriptor-control`) with a block-reduced CUDA `d_sigma` and a zero-gradient control branch, gated by `nest_desc` (gate EH): [`docs/NEST_DESCRIPTOR_SPREAD.md`](docs/NEST_DESCRIPTOR_SPREAD.md).
+Learnable level descriptor and spread (`--nest-descriptor`, default ON; matched-parameter control `--nest-descriptor-control`) with a block-reduced CUDA `d_sigma` and a zero-gradient control branch, gated by `nest_desc` (gate GK): [`docs/NEST_DESCRIPTOR_SPREAD.md`](docs/NEST_DESCRIPTOR_SPREAD.md).
+Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-ON default, identity-flow matched control `--tangent-flow-identity`; CPU+CUDA wired, Gate EM model-wiring/adjoint/alias/kernel-math parity tests, GPU A/B queued under `docs/NOW.md`): [`docs/TANGENT_FLOW_FIELD.md`](docs/TANGENT_FLOW_FIELD.md).
+Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules on CPU, CUDA trainer fails closed on Huginn/K>1; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian strict-canary ledger + HyperRL also run by default in the `--train` flow).
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
@@ -967,6 +969,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 - 2026-12-31: folded into main: swarm-l232-audit-F1-1798704269, swarm-l248-math-ball-euclidparam-projection, swarm-l264-math-block-onball-invariant-probe-fix.
 - Ball flow-matching auxiliary objective is default ON in CPU+CUDA training (docs/BALL_FLOW_MATCHING.md); Gate EF fixes live Heun steps, exact hidden gradients, matched params and CUDA step seeding.
+- Hyperbolic VAE bottleneck with closed-form tangent-Gaussian Poincare KL is default ON (`--ball-vae-weight 0.01 --ball-vae-sigma 0.05`) in CPU+CUDA training; CPU eval/decode uses the deterministic bottleneck mean; Gate GI covers on-ball samples, sigma spread, KL invariants, the bottleneck gradient, the VAE+aux gradient path and the CUDA mean-path contract (docs/BALL_VAE.md).
 
 - 2026-12-31: folded into main: swarm-l257-math-ball-flow-matching-aux, swarm-l252-all-designs-runtime-compose.
 
@@ -1071,3 +1074,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
 
 - 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
+
+- 2027-01-02: folded into main: swarm-l394-math-nest-tangent-flow-fix, swarm-l408-port-bda5efe8, swarm-l397-math-ball-vae-kl-latent-fix.

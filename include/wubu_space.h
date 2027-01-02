@@ -289,4 +289,26 @@ double wubu_ball_flow_loss_bwd(const float *w, const float *b, const float *wt,
                                float *dh, int compute_grad,
                                double *out_off_manifold);
 
+/* Hyperbolic VAE on the Poincare ball (WuBuMath test_wubu_hvae /
+ * test_wubu_hvae_kl contract): wrapped-normal sampling from tangent noise at
+ * mu mapped by exp_mu, conformal-Jacobian log density, and the closed-form
+ * tangent-space (log_0) diagonal-Gaussian KL. */
+void   wubu_hvae_sample(double c, const double *mu, double sigma, double *z,
+                        size_t d, uint64_t seed);
+double wubu_hvae_log_density(double c, const double *z, const double *mu,
+                             double sigma, size_t d);
+double wubu_hvae_kl(double c, const double *mu_q, double sigma_q,
+                    const double *mu_p, double sigma_p, size_t d);
+double wubu_hvae_kl_prior(double c, const double *mu, double sigma, size_t d);
+/* Live variational bottleneck on the final hidden state: reparameterize
+ * h_t <- exp_{mu_t}(sigma * eps_t) with mu_t the ball projection of
+ * h_t / sqrt(D); returns the mean prior KL. `mu_out`/`vnoise_out` hold the
+ * per-token cache for `wubu_ball_vae_backward`. */
+double wubu_ball_vae_forward(double c, float *h, size_t T, size_t D, double sigma,
+                             uint64_t seed, double *mu_out, double *vnoise_out,
+                             double *out_max_bn2);
+void   wubu_ball_vae_backward(double c, const double *mu, const double *vnoise,
+                              const float *h_in, size_t T, size_t D, double sigma,
+                              double weight, const float *dz, float *dh);
+
 #endif /* WUBU_SPACE_H */
