@@ -3183,6 +3183,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.mla_rank = 0u;
     c.mla_rope_dim = 0u;
     c.ssm_mask = 0xFFFFFFFFu;
+    c.linear_attn_mask = 0xFFFFFFFFu;
     c.ssm_curvature = 0.0f;
     c.nested_balls = 2u;
     c.muon_curv = 0.0f;
@@ -6944,6 +6945,12 @@ static bool wubu_layer_is_ssm(const WuBuConfig *cfg, size_t layer)
     return ((cfg->ssm_mask >> layer) & 1u) != 0u;
 }
 
+static bool wubu_layer_is_linear_attn(const WuBuConfig *cfg, size_t layer)
+{
+    if (!cfg || cfg->linear_attn_mask == 0u || layer >= cfg->n_layers) return false;
+    return ((cfg->linear_attn_mask >> layer) & 1u) != 0u;
+}
+
 static void wubu_ssm_layer_cfg(const WuBuConfig *cfg, double layer_curvature,
                                WuBuBallSsmCfg *out)
 {
@@ -8123,7 +8130,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             for (size_t i = 0; i < TDb; i++) x1_l[i] += g_bp_res_alpha * d_tmp_out[i];
         }
 
-        if (!layer_ssm && attn_on && m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
+        if (!layer_ssm && attn_on && !wubu_layer_is_linear_attn(&m->cfg, l) && m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
             float  *xn_a   = (float *)malloc(TDb * sizeof(float));
             float  *rrms_a = (float *)malloc(TB * sizeof(float));
             double *xdp    = (double *)malloc(TDb * sizeof(double));
@@ -8173,6 +8180,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         } else if (!layer_ssm && attn_on) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
+            if (wubu_layer_is_linear_attn(&m->cfg, l)) acfg.linear_attn = 1;
             if (m->lo_complex_q != SIZE_MAX) acfg.complex_q = lp + m->lo_complex_q;
             if (m->cfg.attn_qk_norm != 0u) acfg.qk_scale = lp + m->lo_qk_scale_attn;
             if (m->lo_diff_lambda_attn != SIZE_MAX) {
@@ -9840,6 +9848,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
 
         if (attn_on && attn_caches && attn_caches[sscr] &&
+            !wubu_layer_is_linear_attn(&m->cfg, l) &&
             m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
             const size_t R  = (size_t)m->cfg.mla_rank;
             const size_t RR = (size_t)cfg_mla_rope_dim(&m->cfg);
@@ -9901,6 +9910,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         } else if (attn_on && attn_caches && attn_caches[sscr]) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
+            if (wubu_layer_is_linear_attn(&m->cfg, l)) acfg.linear_attn = 1;
             if (m->lo_complex_q != SIZE_MAX) {
                 acfg.complex_q = lp + m->lo_complex_q;
                 acfg.d_complex_q = glp + m->lo_complex_q;
@@ -15827,6 +15837,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         const float *attn_delta = NULL;
         double attn_scale = 0.0;
         if (!layer_ssm && m->cfg.attn_window > 0u && m->cfg.mla_rank > 0u &&
+            !wubu_layer_is_linear_attn(&m->cfg, l) &&
             m->lo_mla_w_dkv != SIZE_MAX && st->mla_slots) {
             float  *xn_s = (float *)malloc(D * sizeof(float));
             float  *rr_s = (float *)malloc(sizeof(float));
@@ -15859,6 +15870,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         } else if (!layer_ssm && m->cfg.attn_window > 0u && st->attn_slots) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
+            if (wubu_layer_is_linear_attn(&m->cfg, l)) acfg.linear_attn = 1;
             if (m->lo_complex_q != SIZE_MAX) acfg.complex_q = lp + m->lo_complex_q;
             if (m->cfg.attn_qk_norm != 0u) acfg.qk_scale = lp + m->lo_qk_scale_attn;
             if (m->lo_diff_lambda_attn != SIZE_MAX) {
@@ -18534,6 +18546,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
     err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ssm_mask",          WUBU_KV_U32, &m->cfg.ssm_mask,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "linear_attn_mask",  WUBU_KV_U32, &m->cfg.linear_attn_mask, 4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_router",       WUBU_KV_U32, &m->cfg.curv_router,     4u, &n_kv);
     err |= bb_append_kv(&payload, "muon_curv",         WUBU_KV_F32, &m->cfg.muon_curv,       4u, &n_kv);
     err |= bb_append_kv(&payload, "z_loss",            WUBU_KV_F32, &m->cfg.z_loss,           4u, &n_kv);
@@ -19448,6 +19461,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     has_ssm_mask_kv = true;
                     if (!override_cfg) cfg.ssm_mask = u;
                 }
+                else if (!override_cfg && MATCH_KEY("linear_attn_mask")) cfg.linear_attn_mask = u;
                 else if (!override_cfg && MATCH_KEY("opt_type"))       cfg.opt_type       = u;
                 else if (!override_cfg && MATCH_KEY("ns_steps"))       cfg.ns_steps       = u;
                 else if (!override_cfg && MATCH_KEY("lr_schedule"))        cfg.lr_schedule        = u;

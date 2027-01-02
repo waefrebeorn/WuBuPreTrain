@@ -1,5 +1,7 @@
 
 
+2027-01-02: G1 causal ELU+1 linear attention (`--linear-attn-mask`, ALL-ON default; CPU+CUDA + decode state + analytic backward, Gate FQ 130/0; GPU A/B queued in docs/NOW.md) — [docs/HYP_LINEAR_ATTENTION.md](docs/HYP_LINEAR_ATTENTION.md).
+
 - 2027-01-02: The CUDA build now links host helpers called directly by the GPU backend as well as helpers called by device kernels. Trunk integration batches compatible finished changes, retries lanes refused before the checkpoint-loading fix, and preserves registry entries and independent additions during merges.
 
 ## 2027-01-02 CUDA all-on probe, published-best protection, Lorentz FD

@@ -57,6 +57,7 @@ typedef struct {
     double   hop_geo_scale;    /* squared-distance weight (>=0) */
     double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
     int      agg_gyromid;      /* 0 = tangent-space log_0 value aggregation, 1 = exact weighted gyromidpoint */
+    int      linear_attn;      /* 1 = causal ELU+1 linear attention core (replaces windowed softmax) */
     int      hyp_kv_cache;     /* 1 = full-history Poincare KV cache over all retained tokens */
     double   hyp_kv_tau;       /* >0 = fixed score temperature; <=0 = learned per-head 1/beta */
     uint32_t hyp_kv_cap;       /* retained tokens per head (0 = attn_window) */
@@ -94,6 +95,8 @@ typedef struct {
     float   *v_ring;     /* [W * D] */
     float   *k_nest;     /* [D] */
     float   *v_nest;     /* [D] */
+    float   *lin_kv;     /* [H * DH * DH] ELU+1 linear-attention state */
+    float   *lin_z;      /* [H * DH] ELU+1 linear-attention normalizer state */
     uint32_t count;      /* tokens processed into this slot */
     uint32_t nest_count; /* number of evictions folded into the nested ball */
     WuBuHypKvCache *hyp_kv; /* full-history on-ball KV cache (NULL = off) */
