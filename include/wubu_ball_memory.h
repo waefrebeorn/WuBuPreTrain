@@ -57,6 +57,12 @@ typedef struct {
 int    wubu_ball_tree_build(WuBuBallTree *tree, uint32_t n_nodes,
                             const int32_t *parent, uint32_t dim,
                             double curvature, double tau);
+/* Build a hierarchy whose node positions are supplied by the caller (e.g. the
+ * k-means leaf centroids and the passages assigned to them). Every position is
+ * projected into the ball; tau is set to the mean edge geodesic length. */
+int    wubu_ball_tree_build_at(WuBuBallTree *tree, uint32_t n_nodes,
+                               const int32_t *parent, const double *pts,
+                               uint32_t dim, double curvature);
 void   wubu_ball_tree_free(WuBuBallTree *tree);
 double wubu_ball_tree_edge_error(const WuBuBallTree *tree);
 bool   wubu_ball_tree_all_on_ball(const WuBuBallTree *tree);
@@ -113,8 +119,8 @@ typedef struct {
     WuBuBallKMeans   leaves;       /* leaf clustering of every passage */
     uint32_t        *cluster_head; /* [leaf_clusters] CSR offsets */
     uint32_t        *cluster_next; /* [n_passages] CSR links */
-    uint64_t         index_bytes;  /* residual bytes beyond the float embeddings */
-    uint64_t         total_bytes;
+    uint64_t         index_bytes;  /* honest total of every owned buffer */
+    uint64_t         total_bytes;  /* equals index_bytes (full index) */
 } WuBuBallMemoryIndex;
 
 int    wubu_ball_memory_build(const WuBuBallMemoryCfg *cfg,
@@ -124,7 +130,8 @@ void   wubu_ball_memory_free(WuBuBallMemoryIndex *idx);
 int    wubu_ball_memory_search(const WuBuBallMemoryIndex *idx,
                                const double *query, uint32_t k,
                                uint32_t *out_idx, double *out_dist);
-/* Euclidean flat control index: exact L2 over the same float embeddings. */
+/* Euclidean flat control index: exact L2 over the same double-precision
+ * tangent embeddings (same element storage as the ball arm). */
 uint64_t wubu_ball_memory_flat_bytes(uint32_t n_passages, uint32_t dim);
 int    wubu_ball_memory_flat_search(const double *pts, uint32_t n_passages,
                                     uint32_t dim, const double *query,
@@ -166,6 +173,19 @@ typedef struct {
 } WuBuBallMemoryReport;
 
 void wubu_ball_memory_eval_default_cfg(WuBuBallMemoryEvalCfg *cfg, uint32_t dim);
+
+/* Split a knowledge-base line in place. The advertised format is
+ * `query<TAB>answer<TAB>passage`; the 2-field `query<TAB>passage` and the
+ * 1-field `passage` (self query) forms are also accepted. Returns the number
+ * of fields (0 for an empty line, 1..3 otherwise); missing fields map to "". */
+int wubu_ball_memory_split_line(char *line, char **query, char **answer,
+                                char **passage);
+/* Index of the first passage containing `answer`, or -1 when none does.
+ * This is the independent exact-answer ground truth (top-1 answer recall),
+ * distinct from recall@k of the supporting passage. */
+int wubu_ball_memory_answer_index(const char *answer,
+                                  const char *const *passages,
+                                  uint32_t n_passages);
 
 /* Evaluate the ball index against the Euclidean flat index on a labelled
  * factual-recall set. `target[i]` is the passage index that answers query i;

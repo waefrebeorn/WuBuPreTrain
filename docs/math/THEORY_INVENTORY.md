@@ -119,7 +119,7 @@ vector equation) and is cited separately for those equations.
 
 | # | Definition / equation / theorem | Source | WuBuPreTrain wiring | Status | Expected effect |
 |---|---|---|---|---|---|
-| 54 | Nested radial reading `r_k = log^k N` as level-k Poincaré radius | `power_tower_geometry.md:9-35`; `power_tower_status.md:193-213` | none | **MISSING** | allegory; potential scale/position feature (G1/G6) |
+| 54 | Nested radial reading `r_k = log^k N` as level-k Poincaré radius | `power_tower_geometry.md:9-35`; `power_tower_status.md:193-213` | `include/wubu_radial_tower.h`; `src/wubu_radial_tower.c`; `src/wubu_model.c` (`--radial-tower`) | **WIRED (ALL-ON default)** | allegory-derived positional feature `rho_k(p)=log1p^k(p/ctx)` wired into the nested-stack token input (CPU+CUDA backward, checkpoint KV + tensors) behind `--radial-tower 1`, learned positional-embedding control `2`, off `0`; GPU A/B queued (`docs/RADIAL_TOWER.md`) |
 | 55 | Integrality equivalence `N ∈ ℤ ⇔ ∃n∈ℤ⁺, log⁴n = log⁴N` | `power_tower_geometry.md:39-58`; `PowerTower.lean:216-245` | none (not applicable to model) | **N/A** | none; non-claim |
 | 56 | Proven bounds `log π>1`, `π^π>27`, `log L2>e`, `log⁴N∈(0,1)` | `PowerTower.lean:39-200`; `power_tower_status.md:122-143` | none | **N/A** | none; machine-checked analysis |
 | 57 | Retired holonomy/integrality claim and its audit | `AUDIT_POWERTOWER.md:1-46`; `PowerTower.lean:247-264` | n/a | **N/A** | honesty guard only; do not cite as a proof |

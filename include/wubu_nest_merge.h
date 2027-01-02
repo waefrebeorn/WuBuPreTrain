@@ -91,6 +91,21 @@ typedef struct {
     uint64_t merge_order_hash;    /* hash of the applied novel+fused order      */
 } WuBuNestReport;
 
+/* One candidate shell to order by the shell merge tree (exposed so tests can
+ * verify the rank reorder and its fused tie-break). */
+typedef struct {
+    int    donor;
+    int    donor_layer;
+    double cka;
+    int    leaf_index;
+} WuBuNestOrderItem;
+
+/* Deterministic tree-rank order: ascending merge-tree leaf rank, then CKA
+ * (ascending for novel shells, descending when fused != 0 so the strongest
+ * match stays first), then donor, then donor layer. */
+void wubu_nest_order_items(WuBuNestOrderItem *items, size_t n,
+                           const WuBuShellMergeTree *tree, int fused);
+
 void wubu_nest_default_cfg(WuBuNestCfg *cfg);
 
 /* Deterministic orthogonal rotation R in SO(dim) from a seed. */
