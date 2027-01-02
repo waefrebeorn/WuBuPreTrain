@@ -188,6 +188,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l480_audit_AJ_1798871591: GOAL G5 | OUTCOME win | METRIC gate_AJ_status fail -> pass (worker-reported)
 - swarm_l498_gap_round_4: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_research_queue_unmeasured 5 -> 0 (worker-reported)
 - swarm_l482_port_76e428d5: GOAL G5 | OUTCOME win | METRIC cu_device_unresolved_model_host_helper 1 -> 0 (worker-reported)
+- swarm_l520_port_0d389eb6_b2: GOAL G5 | OUTCOME win | METRIC merged_quat_shell_interp_build_rc 2 -> 0 (merge 0d389eb6; kept both shell-merge-order and quat SLERP; make wubu-fast green, check_all_headers 136/136, test_wubu_quat_interp all invariants PASS, CUDA build + link-check 18/18; Gate GK registered in manifest/orders) (worker-reported)
 
 ## needs-gpu
 
