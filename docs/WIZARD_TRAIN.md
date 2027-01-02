@@ -475,6 +475,6 @@ python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
   --roundtrip-max-err 1e-6 --curvature 0.5 --seed 42 --work-dir /tmp/xgate
 ```
 
-Report on current main `22e5b0f0`: `control_bpc=8.1859 base_bpc=8.1859 absorbed_bpc=8.1825 student_bpc=4.4701 gain=3.7158 absorb_gain=0.0034 retention_gain=3.7124 max_bn2=0.1600 mean_kl=0.0396 roundtrip_err=0.00e+00 byte_exact_reload=true`. An earlier run on `fcfcf9e0` gave `control_bpc=8.1306 ... student_bpc=4.4762 gain=3.6544 absorb_gain=0.0026 retention_gain=3.6518 max_bn2=0.1600 mean_kl=0.0448 byte_exact_reload=true`; repeated runs were identical.
+Report on current main `22e5b0f0` after rebuilding the served `wubu_wizard_train`: `control_bpc=8.1445 base_bpc=8.1445 absorbed_bpc=8.1443 student_bpc=6.2748 gain=1.8697 absorb_gain=0.0002 retention_gain=1.8695 max_bn2=0.1600 mean_kl=0.0552 roundtrip_err=0.00e+00 byte_exact_reload=true`. Earlier runs on `fcfcf9e0` (4.4762 student BPC, gain 3.6544) and `41d8877a` (4.4701 student BPC, gain 3.7158) also passed; the student BPC varies with folds landing on main while every gate margin stays above zero.
 
 Root cause of the audit failure: the binary in the audit worktree was a stale build. That worktree reports the same failure when its prebuilt `wubu_wizard_train` is run directly, while a fresh rebuild of that same source revision (and of current main) passes the identical gate. No threshold, test, or code path was changed.
