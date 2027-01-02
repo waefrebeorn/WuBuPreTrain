@@ -10,6 +10,8 @@
 
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Gate GK (learnable level descriptor/spread) is registered in the header-check manifest, GATE_ORDER, SCHEDULE_ORDER and GATE_DEPS, consistent with the other folded gradient gates.
+
 Peer sync manifest fix (2027-01-02): hive peer manifests from scripts/wubu_hive_node.py now publish `checkpoint_key` alongside the legacy `checkpoint` filename. scripts/wubu_peer_sync.py reads `checkpoint_key` first and falls back to the legacy `checkpoint` field, resolving a bare filename under peers/<node>/. Previously a legacy hive manifest was rejected with `missing_checkpoint_key`. Tests: tests/test_peer_checkpoint_key.py (Gate FB).
 
 Legacy checkpoint load fix (2027-01-02): commit d7b17ed1 began persisting the `mobius_proj` [D] Mobius readout translation, but checkpoints saved earlier record `mobius_proj=1` without that tensor, so the tip loader reported `loaded 133/134 tensors, 1 newly initialized` and the strict checkpoint smoke check failed on the live and archived laptop checkpoints, which stopped trunk merges. The loader now reconstructs a missing `mobius_proj` as the all-zero identity translation (0 (+) x = x), so those checkpoints load with the design on and the same function. The strict predicate is unchanged, and a checkpoint missing a real weight such as `lm_bias` is still rejected. Regression: tests/test_ckpt_legacy_load.py (run by Gate FH) saves a fresh model and reloads it, loads a legacy copy with `mobius_proj` removed, and checks that a missing `lm_bias` still fails.
