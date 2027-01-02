@@ -115,6 +115,7 @@ static int fixture_admission(void)
 
     WuBuContinualCfg cfg;
     wubu_continual_train_default_cfg(&cfg);
+    cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg.scale_enabled = false;
 
     WuBuContinualSession sess;
@@ -244,6 +245,7 @@ static int fixture_rollback(void)
 
     WuBuContinualCfg cfg;
     wubu_continual_train_default_cfg(&cfg);
+    cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg.scale_enabled = false;
     /* A verified negative reward makes the bounded step ascend the target
      * loss, which must be caught and rolled back. */
@@ -309,6 +311,7 @@ static int fixture_multi_seed(uint64_t seed_base, SeedWin *out, int n_seeds)
         init_tiny(&m, seed_base + (uint64_t)i);
         WuBuContinualCfg cfg;
         wubu_continual_train_default_cfg(&cfg);
+        cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
         cfg.scale_enabled = false;
         cfg.adapt_steps = 2u;
         cfg.lr = 0.004;
@@ -428,6 +431,7 @@ typedef struct {
 static void force_grow_config(WuBuContinualCfg *cfg)
 {
     wubu_continual_train_default_cfg(cfg);
+    cfg->update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg->scale_enabled = true;
     cfg->scale_cfg.mode = WUBU_SCALE_MODE_AUTO;
     cfg->scale_cfg.calibrate = false;
@@ -456,6 +460,7 @@ static void force_grow_config(WuBuContinualCfg *cfg)
 static void force_shrink_config(WuBuContinualCfg *cfg, uint32_t min_ff)
 {
     wubu_continual_train_default_cfg(cfg);
+    cfg->update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg->scale_enabled = true;
     cfg->scale_cfg.mode = WUBU_SCALE_MODE_SHRINK;
     cfg->scale_cfg.calibrate = false;
@@ -573,6 +578,7 @@ static int fixture_calibrated_regression(CalRegression *out)
     init_tiny(&m, 42u);
     WuBuContinualCfg cfg;
     wubu_continual_train_default_cfg(&cfg);
+    cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg.scale_enabled = false;
     WuBuContinualInteraction inter;
     clean_interaction(&inter);
@@ -638,6 +644,7 @@ static int fixture_calibrated_regression(CalRegression *out)
     const size_t params2 = m2.n_params;
     WuBuContinualCfg cfg2;
     wubu_continual_train_default_cfg(&cfg2);
+    cfg2.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg2.scale_cfg.calibrate = false;
     WuBuContinualSession sess2;
     wubu_continual_session_init(&sess2);
@@ -660,6 +667,7 @@ static int fixture_calibrated_regression(CalRegression *out)
     init_tiny(&m3, 42u);
     WuBuContinualCfg cfg3;
     wubu_continual_train_default_cfg(&cfg3);
+    cfg3.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     WuBuContinualSession sess3;
     wubu_continual_session_init(&sess3);
     WuBuContinualResult res3;
@@ -745,6 +753,7 @@ static int fixture_calibrated_grow_shrink(CalSeed *out, int n_seeds,
 
         WuBuContinualCfg cfg;
         wubu_continual_train_default_cfg(&cfg);
+        cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
         cfg.scale_cfg.calibrate = true;
         cfg.scale_cfg.fisher_low_factor = 0.85;
         cfg.scale_cfg.fold_ridge = 1e-12;
@@ -872,6 +881,7 @@ static int fixture_calibrated_lace(void)
 
     WuBuContinualCfg cfg;
     wubu_continual_train_default_cfg(&cfg);
+    cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg.scale_cfg.calibrate = true;
     /* Isolate the sustained-loss (LACE) trigger from the rank/Fisher/entropy
        margins by configuring those margins out of reach. */
@@ -961,6 +971,7 @@ static int fixture_invalid_calibration(void)
     }
     WuBuContinualCfg ccfg;
     wubu_continual_train_default_cfg(&ccfg);
+    ccfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     ccfg.scale_cfg.calibrate = true;
     ccfg.scale_cfg.rank_high_margin = -0.01;
     int cfg_rejected =
@@ -1053,6 +1064,7 @@ static int fixture_locality_gate(void)
     clean_interaction(&inter);
     WuBuContinualCfg cfg;
     wubu_continual_train_default_cfg(&cfg);
+    cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg.scale_enabled = false;
     cfg.adapt_steps = 4u;
     cfg.lr = 0.02;
@@ -1164,6 +1176,7 @@ static int fixture_locality_cfg(void)
     printf("\n=== Test 7: config validation rejects invalid locality budget ===\n");
     WuBuContinualCfg cfg;
     wubu_continual_train_default_cfg(&cfg);
+    cfg.update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     CHECK(isfinite(cfg.max_locality_regression) &&
           cfg.max_locality_regression >= 0.0,
           "default locality budget is finite and non-negative (%.6f)",
@@ -1185,6 +1198,7 @@ static int fixture_locality_cfg(void)
 static void force_grow_loop_config(WuBuContinualCfg *cfg)
 {
     wubu_continual_train_default_cfg(cfg);
+    cfg->update_mode = WUBU_CONTINUAL_UPDATE_SFT;
     cfg->scale_enabled = true;
     cfg->scale_cfg.mode = WUBU_SCALE_MODE_AUTO;
     cfg->scale_cfg.calibrate = false;

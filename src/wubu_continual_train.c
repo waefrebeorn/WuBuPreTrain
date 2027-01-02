@@ -179,6 +179,15 @@ void wubu_continual_train_default_cfg(WuBuContinualCfg *cfg)
     wubu_hebb_default_cfg(&cfg->hebb_cfg);
     cfg->hebb_path = NULL;
     cfg->hebb_readout_gain = 0.02;
+
+    cfg->update_mode = WUBU_CONTINUAL_UPDATE_ISDFT;
+    cfg->sdft_temperature = 1.0;
+    cfg->sdft_max_tokens = 24u;
+    cfg->sdft_seed = 0x5df7u;
+    cfg->icl_gap_threshold = 0.05;
+    cfg->icl_probe_enabled = true;
+    cfg->isdft_rho = 0.5;
+    cfg->isdft_bisect_steps = 32u;
 }
 
 int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
@@ -240,6 +249,19 @@ int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
             !isfinite(cfg->hebb_readout_gain))
             return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     }
+    if (cfg->update_mode != WUBU_CONTINUAL_UPDATE_SFT &&
+        cfg->update_mode != WUBU_CONTINUAL_UPDATE_SDFT &&
+        cfg->update_mode != WUBU_CONTINUAL_UPDATE_ISDFT)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (!isfinite(cfg->sdft_temperature) || cfg->sdft_temperature <= 0.0)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (cfg->sdft_max_tokens < 2u) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (!isfinite(cfg->icl_gap_threshold))
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (!isfinite(cfg->isdft_rho) || cfg->isdft_rho <= 0.0 ||
+        cfg->isdft_rho > 1.0)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (cfg->isdft_bisect_steps == 0u) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     return WUBU_CONTINUAL_TRAIN_OK;
 }
 
@@ -566,6 +588,257 @@ static double continual_kl_logits(const float *logits_a, const float *logits_b,
         }
     }
     return total / (double)n_pos;
+}
+
+/* ---------------- Self-distillation primitives ---------------- */
+
+static uint64_t continual_splitmix64(uint64_t *state)
+{
+    uint64_t z = (*state += UINT64_C(0x9E3779B97F4A7C15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31);
+}
+
+static int continual_log_softmax_row(const float *logits, size_t vocab,
+                                     double *out_logp)
+{
+    if (!logits || !out_logp || vocab == 0u) return -1;
+    double mx = (double)logits[0];
+    for (size_t v = 1u; v < vocab; v++) {
+        if (!isfinite((double)logits[v])) return -1;
+        if ((double)logits[v] > mx) mx = (double)logits[v];
+    }
+    double z = 0.0;
+    for (size_t v = 0u; v < vocab; v++) z += exp((double)logits[v] - mx);
+    if (!(z > 0.0) || !isfinite(z)) return -1;
+    double lov = mx + log(z);
+    for (size_t v = 0u; v < vocab; v++)
+        out_logp[v] = (double)logits[v] - lov;
+    return 0;
+}
+
+/* Mean NLL (nats per byte) of `tail` given `ctx`, without mutating anything. */
+static int continual_tail_nll(const WuBuModel *m,
+                              const uint8_t *ctx, size_t ctx_len,
+                              const uint8_t *tail, size_t tail_len,
+                              double *out_nll)
+{
+    if (!m || !tail || tail_len == 0u || !out_nll) return -1;
+    size_t cap = (size_t)m->cfg.ctx_len;
+    if (cap < 3u) cap = 3u;
+    size_t tail_use = tail_len;
+    if (tail_use >= cap) tail_use = cap - 1u;
+    size_t ctx_use = ctx_len;
+    if (ctx_use + tail_use + 1u > cap)
+        ctx_use = (cap > tail_use + 1u) ? cap - tail_use - 1u : 0u;
+    size_t total = ctx_use + tail_use;
+    if (total < 2u) return -1;
+    uint8_t *seq = (uint8_t *)malloc(total);
+    if (!seq) return -1;
+    if (ctx_use > 0u && ctx)
+        memcpy(seq, ctx + (ctx_len - ctx_use), ctx_use);
+    memcpy(seq + ctx_use, tail, tail_use);
+
+    const size_t V = (size_t)m->cfg.vocab_size;
+    const uint32_t loops = (m->cfg.n_loops > 0u) ? (uint32_t)m->cfg.n_loops : 1u;
+    float *logits = (float *)malloc((total - 1u) * V * sizeof(float));
+    double *logp = (double *)malloc(V * sizeof(double));
+    if (!logits || !logp) {
+        free(seq); free(logits); free(logp);
+        return -1;
+    }
+    int rc = wubu_seq_logits_all(m, seq, total - 1u, loops, logits);
+    if (rc != 0) {
+        free(seq); free(logits); free(logp);
+        return -1;
+    }
+    double sum_nll = 0.0;
+    size_t n_pred = 0u;
+    for (size_t j = 0u; j < tail_use; j++) {
+        size_t pos_idx = ctx_use + j;   /* token index of tail[j] */
+        if (pos_idx == 0u) continue;    /* no preceding context row */
+        const float *row = logits + (pos_idx - 1u) * V;
+        if (continual_log_softmax_row(row, V, logp) != 0) continue;
+        sum_nll -= logp[(size_t)tail[j] < V ? (size_t)tail[j] : 0u];
+        n_pred++;
+    }
+    free(seq); free(logits); free(logp);
+    if (n_pred == 0u) return -1;
+    *out_nll = sum_nll / (double)n_pred;
+    return 0;
+}
+
+int wubu_continual_icl_probe(const WuBuModel *m,
+                             const WuBuContinualCfg *cfg,
+                             const uint8_t *prompt, size_t prompt_len,
+                             const uint8_t *demo, size_t demo_len,
+                             double *out_gap,
+                             double *out_student_nll,
+                             double *out_teacher_nll)
+{
+    (void)cfg;
+    if (!m || !prompt || !demo || !out_gap) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (prompt_len == 0u || demo_len < 2u) return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    size_t split = demo_len / 2u;
+    if (split == 0u) split = 1u;
+    if (split >= demo_len) split = demo_len - 1u;
+    const uint8_t *tail = demo + split;
+    size_t tail_len = demo_len - split;
+
+    double student_nll = 0.0;
+    if (continual_tail_nll(m, prompt, prompt_len, tail, tail_len,
+                           &student_nll) != 0)
+        return WUBU_CONTINUAL_TRAIN_ERR_EVAL;
+
+    size_t tctx_len = prompt_len + split;
+    uint8_t *tctx = (uint8_t *)malloc(tctx_len);
+    if (!tctx) return WUBU_CONTINUAL_TRAIN_ERR_NOMEM;
+    memcpy(tctx, prompt, prompt_len);
+    memcpy(tctx + prompt_len, demo, split);
+    double teacher_nll = 0.0;
+    int trc = continual_tail_nll(m, tctx, tctx_len, tail, tail_len,
+                                 &teacher_nll);
+    free(tctx);
+    if (trc != 0) return WUBU_CONTINUAL_TRAIN_ERR_EVAL;
+
+    *out_gap = student_nll - teacher_nll;
+    if (out_student_nll) *out_student_nll = student_nll;
+    if (out_teacher_nll) *out_teacher_nll = teacher_nll;
+    return WUBU_CONTINUAL_TRAIN_OK;
+}
+
+int wubu_continual_isdft_target(const float *student_logits,
+                                const float *teacher_logits,
+                                const uint8_t *position_mask,
+                                size_t n_pos, size_t vocab,
+                                double rho, size_t bisect_steps,
+                                float *out_target_logits,
+                                double *out_mean_lambda)
+{
+    if (!student_logits || !teacher_logits || !out_target_logits ||
+        n_pos == 0u || vocab == 0u)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (!isfinite(rho) || rho <= 0.0 || rho > 1.0)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (bisect_steps == 0u) bisect_steps = 32u;
+
+    double *logp = (double *)malloc(vocab * sizeof(double));
+    double *logt = (double *)malloc(vocab * sizeof(double));
+    double *eta = (double *)malloc(vocab * sizeof(double));
+    double *q = (double *)malloc(vocab * sizeof(double));
+    if (!logp || !logt || !eta || !q) {
+        free(logp); free(logt); free(eta); free(q);
+        return WUBU_CONTINUAL_TRAIN_ERR_NOMEM;
+    }
+    double lambda_sum = 0.0;
+    size_t n_used = 0u;
+    for (size_t t = 0u; t < n_pos; t++) {
+        const float *ps = student_logits + t * vocab;
+        const float *pt = teacher_logits + t * vocab;
+        float *ot = out_target_logits + t * vocab;
+        if (position_mask && !position_mask[t]) {
+            memcpy(ot, ps, vocab * sizeof(float));
+            continue;
+        }
+        if (continual_log_softmax_row(ps, vocab, logp) != 0 ||
+            continual_log_softmax_row(pt, vocab, logt) != 0) {
+            free(logp); free(logt); free(eta); free(q);
+            return WUBU_CONTINUAL_TRAIN_ERR_EVAL;
+        }
+        double kl_tp = 0.0;
+        for (size_t v = 0u; v < vocab; v++) {
+            eta[v] = logt[v] - logp[v];
+            kl_tp += exp(logt[v]) * eta[v];
+        }
+        if (!(kl_tp > 0.0) || !isfinite(kl_tp)) {
+            memcpy(ot, ps, vocab * sizeof(float));
+            continue;
+        }
+        double gamma = rho * kl_tp;
+        double lo = 0.0, hi = 1.0, lam = 0.0;
+        for (size_t it = 0u; it < bisect_steps; it++) {
+            lam = 0.5 * (lo + hi);
+            double mx = logp[0] + lam * eta[0];
+            for (size_t v = 1u; v < vocab; v++) {
+                double val = logp[v] + lam * eta[v];
+                if (val > mx) mx = val;
+            }
+            double sum = 0.0;
+            for (size_t v = 0u; v < vocab; v++) {
+                q[v] = exp(logp[v] + lam * eta[v] - mx);
+                sum += q[v];
+            }
+            double G = 0.0;
+            if (sum > 0.0 && isfinite(sum))
+                for (size_t v = 0u; v < vocab; v++)
+                    G += (q[v] / sum) * eta[v];
+            if (G < gamma) lo = lam; else hi = lam;
+        }
+        lam = 0.5 * (lo + hi);
+        for (size_t v = 0u; v < vocab; v++)
+            ot[v] = (float)((1.0 - lam) * (double)ps[v] + lam * (double)pt[v]);
+        lambda_sum += lam;
+        n_used++;
+    }
+    if (out_mean_lambda) *out_mean_lambda = n_used ? lambda_sum / (double)n_used : 0.0;
+    free(logp); free(logt); free(eta); free(q);
+    return WUBU_CONTINUAL_TRAIN_OK;
+}
+
+static int continual_sample_trajectory(const WuBuModel *m,
+                                       const uint8_t *prompt, size_t prompt_len,
+                                       size_t n_new, double temperature,
+                                       uint64_t seed, uint8_t *out,
+                                       size_t out_cap, size_t *out_len)
+{
+    if (!m || !out || n_new == 0u) return -1;
+    if (n_new > out_cap) n_new = out_cap;
+    if (n_new == 0u) return -1;
+    const size_t V = (size_t)m->cfg.vocab_size;
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -1;
+    float *logits = (float *)malloc(V * sizeof(float));
+    if (!logits) {
+        wubu_state_free(&st);
+        return -1;
+    }
+    size_t feed = prompt_len;
+    size_t cap = (size_t)m->cfg.ctx_len;
+    if (cap < 2u) cap = 2u;
+    if (feed >= cap) feed = cap - 1u;
+    const uint8_t *pp = prompt + (prompt_len - feed);
+    for (size_t i = 0u; i < feed; i++)
+        wubu_step_token(m, &st, pp[i], logits);
+    uint64_t rng = seed ? seed : 1u;
+    for (size_t i = 0u; i < n_new; i++) {
+        double mx = (double)logits[0];
+        for (size_t v = 1u; v < V; v++)
+            if ((double)logits[v] > mx) mx = (double)logits[v];
+        double sum = 0.0;
+        for (size_t v = 0u; v < V; v++)
+            sum += exp(((double)logits[v] - mx) / temperature);
+        if (!(sum > 0.0) || !isfinite(sum)) {
+            free(logits);
+            wubu_state_free(&st);
+            return -1;
+        }
+        double u = (double)(continual_splitmix64(&rng) >> 11) *
+                   (1.0 / 9007199254740992.0) * sum;
+        size_t pick = 0u;
+        double acc = 0.0;
+        for (size_t v = 0u; v < V; v++) {
+            acc += exp(((double)logits[v] - mx) / temperature);
+            if (u <= acc) { pick = v; break; }
+            pick = v;
+        }
+        out[i] = (uint8_t)pick;
+        wubu_step_token(m, &st, out[i], logits);
+    }
+    if (out_len) *out_len = n_new;
+    free(logits);
+    wubu_state_free(&st);
+    return 0;
 }
 
 static int continual_apply_step(WuBuModel *shadow, const double *grad,
@@ -1000,13 +1273,132 @@ int wubu_continual_interact(WuBuModel *m,
     if (T > (size_t)m->cfg.ctx_len) T = (size_t)m->cfg.ctx_len;
     const size_t V = (size_t)m->cfg.vocab_size;
     const uint32_t loops = (m->cfg.n_loops > 0u) ? (uint32_t)m->cfg.n_loops : 1u;
-    float *anchor_logits = (float *)malloc(T * V * sizeof(float));
+
+    /* Resolve the update rule.  The ICL-strength probe measures whether the
+     * demonstration-conditioned teacher beats the student on a held-out demo
+     * tail; SDFT/iSDFT run only when that gap clears the configured threshold,
+     * otherwise the update falls back to SFT with the KL anchor. */
+    int mode = cfg->update_mode;
+    if (mode != WUBU_CONTINUAL_UPDATE_SFT && cfg->icl_probe_enabled) {
+        double gap = 0.0, snll = 0.0, tnll = 0.0;
+        if (wubu_continual_icl_probe(m, cfg,
+                                     (const uint8_t *)interaction->payload,
+                                     interaction->payload_len,
+                                     (const uint8_t *)interaction->response,
+                                     interaction->response_len,
+                                     &gap, &snll, &tnll) ==
+            WUBU_CONTINUAL_TRAIN_OK) {
+            out->icl_probe_evaluated = true;
+            out->icl_gap = gap;
+            out->icl_student_nll = snll;
+            out->icl_teacher_nll = tnll;
+            out->icl_probe_passed = (gap >= cfg->icl_gap_threshold);
+        } else {
+            out->icl_probe_evaluated = false;
+            out->icl_probe_passed = false;
+        }
+        if (!out->icl_probe_passed) mode = WUBU_CONTINUAL_UPDATE_SFT;
+    }
+    out->update_mode_used = mode;
+
+    const uint8_t *work_seq = target;
+    size_t work_T = T;
+    size_t sdft_seq_len = 0u, sdft_tlen = 0u, sdft_S = 0u, sdft_Ps = 0u;
+    uint8_t *sdft_seq = NULL;
+    uint8_t *sdft_mask = NULL;
+    uint8_t *sdft_traj = NULL;
+    uint8_t *sdft_tctx = NULL;
+    float *sdft_teacher = NULL;
+    float *sdft_student = NULL;
+    float *sdft_qstar = NULL;
+    float *tfull_logits = NULL;
+
+    if (mode != WUBU_CONTINUAL_UPDATE_SFT) {
+        const size_t P = interaction->payload_len;
+        const size_t D = interaction->response_len;
+        const uint8_t *prompt = (const uint8_t *)interaction->payload;
+        const uint8_t *demo = (const uint8_t *)interaction->response;
+        size_t cap = (size_t)m->cfg.ctx_len;
+        if (cap < 4u) cap = 4u;
+        size_t S = cfg->sdft_max_tokens;
+        if (S > cap / 2u) S = cap / 2u;
+        if (S < 2u) S = 2u;
+        size_t Ps = P;
+        if (Ps + S > cap) Ps = (cap > S) ? cap - S : 1u;
+        if (Ps == 0u) Ps = 1u;
+        bool ok = (P > 0u && D > 0u && Ps > 0u);
+        if (ok) {
+            sdft_traj = (uint8_t *)malloc(S);
+            size_t got = 0u;
+            ok = sdft_traj &&
+                 continual_sample_trajectory(m, prompt + (P - Ps), Ps, S,
+                                             cfg->sdft_temperature,
+                                             cfg->sdft_seed, sdft_traj, S,
+                                             &got) == 0 && got == S;
+            if (ok) {
+                sdft_S = S;
+                sdft_Ps = Ps;
+                sdft_seq_len = Ps + S - 1u;
+                sdft_seq = (uint8_t *)malloc(sdft_seq_len);
+                sdft_mask = (uint8_t *)calloc(sdft_seq_len, 1u);
+                sdft_teacher = (float *)malloc(sdft_seq_len * V * sizeof(float));
+                sdft_student = (float *)malloc(sdft_seq_len * V * sizeof(float));
+                sdft_qstar = (float *)malloc(sdft_seq_len * V * sizeof(float));
+                ok = sdft_seq && sdft_mask && sdft_teacher &&
+                     sdft_student && sdft_qstar;
+            }
+            if (ok) {
+                memcpy(sdft_seq, prompt + (P - Ps), Ps);
+                if (S > 1u) memcpy(sdft_seq + Ps, sdft_traj, S - 1u);
+                for (size_t i = 0u; i < S; i++) sdft_mask[Ps - 1u + i] = 1u;
+                size_t full_len = Ps + D + (S - 1u);
+                sdft_tctx = (uint8_t *)malloc(full_len);
+                ok = sdft_tctx != NULL;
+                if (ok) {
+                    memcpy(sdft_tctx, prompt + (P - Ps), Ps);
+                    memcpy(sdft_tctx + Ps, demo, D);
+                    if (S > 1u) memcpy(sdft_tctx + Ps + D, sdft_traj, S - 1u);
+                    sdft_tlen = (full_len > cap) ? cap : full_len;
+                    ok = sdft_tlen >= S;
+                }
+            }
+            if (ok) tfull_logits = (float *)malloc(sdft_tlen * V * sizeof(float));
+            if (!tfull_logits) ok = false;
+            if (ok) {
+                work_seq = sdft_seq;
+                work_T = sdft_seq_len;
+                out->sdft_sampled_tokens = S;
+            }
+        }
+        if (!ok) {
+            mode = WUBU_CONTINUAL_UPDATE_SFT;
+            out->update_mode_used = mode;
+            work_seq = target;
+            work_T = T;
+            free(sdft_traj); sdft_traj = NULL;
+            free(sdft_seq); sdft_seq = NULL;
+            free(sdft_mask); sdft_mask = NULL;
+            free(sdft_teacher); sdft_teacher = NULL;
+            free(sdft_student); sdft_student = NULL;
+            free(sdft_qstar); sdft_qstar = NULL;
+            free(sdft_tctx); sdft_tctx = NULL;
+            free(tfull_logits); tfull_logits = NULL;
+            sdft_seq_len = 0u; sdft_tlen = 0u;
+        }
+    }
+
+    float *anchor_logits = (float *)malloc(work_T * V * sizeof(float));
     double *grad_ce = (double *)calloc(m->n_params, sizeof(double));
     double *grad_kl = (double *)calloc(m->n_params, sizeof(double));
     double *grad_total = (double *)calloc(m->n_params, sizeof(double));
-    if (T < 2u || !anchor_logits || !grad_ce || !grad_kl || !grad_total ||
-        wubu_seq_logits_all(m, target, T, loops, anchor_logits) != 0) {
+    double *grad_sd = (double *)calloc(m->n_params, sizeof(double));
+    if (work_T < 2u || !anchor_logits || !grad_ce || !grad_kl ||
+        !grad_total || !grad_sd ||
+        wubu_seq_logits_all(m, work_seq, work_T, loops, anchor_logits) != 0) {
         free(anchor_logits); free(grad_ce); free(grad_kl); free(grad_total);
+        free(grad_sd); free(sdft_traj); free(sdft_seq); free(sdft_mask);
+        free(sdft_teacher); free(sdft_student); free(sdft_qstar);
+        free(sdft_tctx); free(tfull_logits);
         wubu_model_snapshot_free(&shadow);
         free(target);
         snprintf(out->reason, sizeof(out->reason), "rollback: anchor logits unavailable");
@@ -1023,6 +1415,7 @@ int wubu_continual_interact(WuBuModel *m,
 
     bool shadow_ok = true;
     double kl_last = 0.0;
+    double sd_kl_last = 0.0;
     double max_bn2_seen = max_bn2_before;
     float *base_params = NULL;
     const uint64_t base_step = shadow.step;
@@ -1046,28 +1439,94 @@ int wubu_continual_interact(WuBuModel *m,
             shadow.step = base_step;
             max_bn2_seen = max_bn2_before;
             kl_last = 0.0;
+            sd_kl_last = 0.0;
             shadow_ok = true;
         }
         for (uint32_t step = 0u; step < cfg->adapt_steps && shadow_ok; step++) {
             memset(grad_ce, 0, m->n_params * sizeof(double));
             memset(grad_kl, 0, m->n_params * sizeof(double));
             memset(grad_total, 0, m->n_params * sizeof(double));
+            memset(grad_sd, 0, m->n_params * sizeof(double));
             double bn2_ce = 0.0, bn2_kl = 0.0, kl_step = 0.0;
-            double ce_loss = wubu_seq_forward_backward(&shadow, target, T, grad_ce, &bn2_ce);
-            double kl_loss = wubu_seq_distill_target_grad(
-                &shadow, target, T, loops, anchor_logits, cfg->kl_temperature,
-                grad_kl, &bn2_kl, NULL, NULL, &kl_step);
-            if (!isfinite(ce_loss) || !isfinite(kl_loss) || !isfinite(kl_step)) {
-                shadow_ok = false;
-                break;
+            double rw = interaction->reward;
+            if (mode == WUBU_CONTINUAL_UPDATE_SFT) {
+                double ce_loss = wubu_seq_forward_backward(&shadow, work_seq, work_T, grad_ce, &bn2_ce);
+                double kl_loss = wubu_seq_distill_target_grad(
+                    &shadow, work_seq, work_T, loops, anchor_logits, cfg->kl_temperature,
+                    grad_kl, &bn2_kl, NULL, NULL, &kl_step);
+                if (!isfinite(ce_loss) || !isfinite(kl_loss) || !isfinite(kl_step)) {
+                    shadow_ok = false;
+                    break;
+                }
+                for (size_t k = 0u; k < m->n_params; k++) {
+                    grad_total[k] = rw * grad_ce[k] + cfg->kl_anchor * grad_kl[k];
+                }
+            } else {
+                const uint8_t *tstart = sdft_tctx + ((sdft_Ps + interaction->response_len +
+                                                      (sdft_S - 1u)) - sdft_tlen);
+                if (wubu_seq_logits_all(&shadow, tstart, sdft_tlen, loops,
+                                        tfull_logits) != 0) {
+                    shadow_ok = false;
+                    break;
+                }
+                memset(sdft_teacher, 0, sdft_seq_len * V * sizeof(float));
+                for (size_t i = 0u; i < sdft_S; i++) {
+                    memcpy(sdft_teacher + (sdft_Ps - 1u + i) * V,
+                           tfull_logits + (sdft_tlen - sdft_S + i) * V,
+                           V * sizeof(float));
+                }
+                double sd_loss = -1.0;
+                double sd_kl_step = 0.0;
+                double anchor_kl_step = 0.0;
+                if (mode == WUBU_CONTINUAL_UPDATE_SDFT) {
+                    sd_loss = wubu_seq_reverse_kl_grad(
+                        &shadow, sdft_seq, sdft_seq_len, loops, sdft_teacher,
+                        sdft_mask, cfg->sdft_temperature, grad_sd,
+                        &bn2_ce, &sd_kl_step);
+                } else {
+                    if (wubu_seq_logits_all(&shadow, sdft_seq, sdft_seq_len, loops,
+                                            sdft_student) != 0) {
+                        shadow_ok = false;
+                        break;
+                    }
+                    for (size_t t = 0u; t < sdft_seq_len; t++) {
+                        if (!sdft_mask[t])
+                            memcpy(sdft_teacher + t * V, sdft_student + t * V,
+                                   V * sizeof(float));
+                    }
+                    double mean_lambda = 0.0;
+                    if (wubu_continual_isdft_target(
+                            sdft_student, sdft_teacher, sdft_mask,
+                            sdft_seq_len, V, cfg->isdft_rho,
+                            cfg->isdft_bisect_steps, sdft_qstar,
+                            &mean_lambda) != WUBU_CONTINUAL_TRAIN_OK) {
+                        shadow_ok = false;
+                        break;
+                    }
+                    (void)mean_lambda;
+                    sd_loss = wubu_seq_distill_target_grad(
+                        &shadow, sdft_seq, sdft_seq_len, loops, sdft_qstar,
+                        cfg->sdft_temperature, grad_sd, &bn2_ce, NULL, NULL,
+                        &sd_kl_step);
+                }
+                double anchor_loss = wubu_seq_distill_target_grad(
+                    &shadow, work_seq, work_T, loops, anchor_logits,
+                    cfg->kl_temperature, grad_kl, &bn2_kl, NULL, NULL,
+                    &anchor_kl_step);
+                if (!isfinite(sd_loss) || !isfinite(anchor_loss) ||
+                    !isfinite(anchor_kl_step)) {
+                    shadow_ok = false;
+                    break;
+                }
+                sd_kl_last = sd_kl_step;
+                kl_step = anchor_kl_step;
+                for (size_t k = 0u; k < m->n_params; k++) {
+                    grad_total[k] = rw * grad_sd[k] + cfg->kl_anchor * grad_kl[k];
+                }
             }
             kl_last = kl_step;
             if (bn2_ce > max_bn2_seen) max_bn2_seen = bn2_ce;
             if (bn2_kl > max_bn2_seen) max_bn2_seen = bn2_kl;
-            double rw = interaction->reward;
-            for (size_t k = 0u; k < m->n_params; k++) {
-                grad_total[k] = rw * grad_ce[k] + cfg->kl_anchor * grad_kl[k];
-            }
             WuBuContinualCfg scfg = *cfg;
             scfg.lr = cfg->lr * lr_scale;
             if (continual_apply_step(&shadow, grad_total, &scfg,
@@ -1096,6 +1555,7 @@ int wubu_continual_interact(WuBuModel *m,
         lr_scale *= 0.5;
     }
     free(base_params);
+    out->sdft_reverse_kl = sd_kl_last;
 
     double target_after = (double)NAN, canary_after = (double)NAN;
     double locality_after = (double)NAN;
@@ -1224,6 +1684,15 @@ int wubu_continual_interact(WuBuModel *m,
     free(grad_ce);
     free(grad_kl);
     free(grad_total);
+    free(grad_sd);
+    free(sdft_traj);
+    free(sdft_seq);
+    free(sdft_mask);
+    free(sdft_teacher);
+    free(sdft_student);
+    free(sdft_qstar);
+    free(sdft_tctx);
+    free(tfull_logits);
 
     if (out->committed && cfg->scale_enabled &&
         cfg->scale_cfg.mode != WUBU_SCALE_MODE_OFF)
