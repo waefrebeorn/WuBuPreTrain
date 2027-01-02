@@ -49,6 +49,8 @@ def build_outer_command(
         "--max-delta-ratio", repr(float(outer.max_delta_ratio)),
         "--max-update-ratio", repr(float(outer.max_update_ratio)),
         "--max-abs-param", repr(float(outer.max_abs_param)),
+        "--blend-mode", str(outer.blend_mode),
+        "--blend-alpha", repr(float(outer.blend_alpha)),
         "--step-add", str(int(step_add)),
         "--tokens-add", str(int(tokens_add)),
         "--tokens-per-worker", str(int(tokens_per_worker if tokens_per_worker is not None else outer.tokens_per_worker or 1)),

@@ -15,6 +15,7 @@
  */
 #include "wubu_nest_merge.h"
 #include "wubu_plato_absorb.h"
+#include "wubu_riemann_opt.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -198,8 +199,185 @@ int wubu_nest_einstein_midpoint(const double *pts, const double *weights,
 }
 
 /* ------------------------------------------------------------------------- */
-/* Geodesic CKA between shell anchor representations                         */
+/* Geodesic / Einstein checkpoint midpoint blending                          */
 /* ------------------------------------------------------------------------- */
+
+static bool riem_vec_finite_nest(const double *v, size_t d)
+{
+    if (!v) return false;
+    for (size_t j = 0u; j < d; j++) {
+        if (!isfinite(v[j])) return false;
+    }
+    return true;
+}
+
+int wubu_nest_geodesic_point(double c, const double *a, const double *b,
+                             double alpha, size_t d, double *out)
+{
+    if (!a || !b || !out || d == 0u) return -1;
+    if (!isfinite(c) || !(c > 0.0) || !isfinite(alpha)) return -1;
+    if (!riem_vec_finite_nest(a, d) || !riem_vec_finite_nest(b, d)) return -1;
+    if (alpha <= 0.0) {
+        memcpy(out, a, d * sizeof(double));
+        return 0;
+    }
+    if (alpha >= 1.0) {
+        memcpy(out, b, d * sizeof(double));
+        return 0;
+    }
+    double *v = (double *)calloc(d, sizeof(double));
+    if (!v) return -1;
+    wubu_riem_log_map(c, a, b, v, d);
+    for (size_t j = 0u; j < d; j++) v[j] *= alpha;
+    wubu_riem_exp_map(c, a, v, out, d);
+    free(v);
+    wubu_riem_project(c, out, d, 1e-12);
+    return riem_vec_finite_nest(out, d) ? 0 : -1;
+}
+
+int wubu_nest_midpoint_blend_multi(const float *const *points,
+                                   const double *weights, size_t n_points,
+                                   size_t n_params, size_t group_dim,
+                                   int mode, double c, double max_bn2,
+                                   float *out, WuBuNestMidpointReport *report)
+{
+    if (!points || !out || n_points == 0u || n_params == 0u) return -1;
+    if (!isfinite(c) || !(c > 0.0)) return -1;
+    if (!(max_bn2 > 0.0) || max_bn2 > 1.0) return -1;
+    if (mode != WUBU_NEST_BLEND_ARITHMETIC && mode != WUBU_NEST_BLEND_EINSTEIN &&
+        mode != WUBU_NEST_BLEND_GEODESIC) return -1;
+    for (size_t p = 0u; p < n_points; p++) {
+        if (!points[p]) return -1;
+        if (weights && !(weights[p] >= 0.0)) return -1;
+    }
+    double wsum = 0.0;
+    for (size_t p = 0u; p < n_points; p++) {
+        wsum += weights ? weights[p] : 1.0;
+    }
+    if (!(wsum > 0.0)) return -1;
+
+    if (group_dim == 0u || group_dim > n_params) group_dim = n_params;
+    double *work = (double *)calloc(n_points * group_dim, sizeof(double));
+    double *tmp = (double *)calloc(group_dim, sizeof(double));
+    if (!work || !tmp) { free(work); free(tmp); return -1; }
+
+    WuBuNestMidpointReport local;
+    memset(&local, 0, sizeof(local));
+    local.alpha = n_points > 1u
+        ? (wsum - (weights ? weights[0] : 1.0)) / wsum
+        : 0.0;
+
+    int rc = 0;
+    for (size_t off = 0u; off < n_params && rc == 0; off += group_dim) {
+        size_t d = n_params - off < group_dim ? n_params - off : group_dim;
+        bool finite = true;
+        bool in_ball = (mode != WUBU_NEST_BLEND_ARITHMETIC);
+        double peak_bn2 = 0.0;
+        for (size_t p = 0u; p < n_points; p++) {
+            double n2 = 0.0;
+            for (size_t j = 0u; j < d; j++) {
+                double v = (double)points[p][off + j];
+                work[p * group_dim + j] = v;
+                if (!isfinite(v)) finite = false;
+                n2 += v * v;
+            }
+            double bn2 = c * n2;
+            if (!isfinite(bn2)) finite = false;
+            if (bn2 > peak_bn2) peak_bn2 = bn2;
+        }
+        if (peak_bn2 > local.max_endpoint_bn2) local.max_endpoint_bn2 = peak_bn2;
+        if (!finite) { rc = -1; break; }
+        if (peak_bn2 >= max_bn2) in_ball = false;
+        const bool geometric_group = in_ball;
+
+        if (!in_ball) {
+            for (size_t j = 0u; j < d; j++) {
+                double acc = 0.0;
+                for (size_t p = 0u; p < n_points; p++) {
+                    double wp = weights ? weights[p] : 1.0;
+                    acc += wp * work[p * group_dim + j];
+                }
+                tmp[j] = acc / wsum;
+            }
+            local.fallback_groups++;
+        } else if (mode == WUBU_NEST_BLEND_EINSTEIN) {
+            const double *ptrs[WUBU_NEST_MAX_DONORS + 1u];
+            double wts[WUBU_NEST_MAX_DONORS + 1u];
+            if (n_points > WUBU_NEST_MAX_DONORS + 1u) {
+                rc = -1;
+                break;
+            }
+            for (size_t p = 0u; p < n_points; p++) {
+                ptrs[p] = work + p * group_dim;
+                wts[p] = weights ? weights[p] : 1.0;
+            }
+            (void)wubu_riem_einstein_midpoint(c, ptrs, wts, n_points, tmp, d);
+            wubu_riem_project(c, tmp, d, 1e-12);
+            local.geodesic_groups++;
+        } else {
+            memcpy(tmp, work, d * sizeof(double));
+            double running = weights ? weights[0] : 1.0;
+            for (size_t p = 1u; p < n_points; p++) {
+                double wp = weights ? weights[p] : 1.0;
+                double denom = running + wp;
+                if (!(denom > 0.0)) continue;
+                double frac = wp / denom;
+                if (wubu_nest_geodesic_point(c, tmp, work + p * group_dim,
+                                             frac, d, tmp) != 0) {
+                    rc = -1;
+                    break;
+                }
+                wubu_riem_project(c, tmp, d, 1e-12);
+                running = denom;
+            }
+            if (rc == 0) local.geodesic_groups++;
+        }
+        if (rc != 0) break;
+
+        double bn2_out = 0.0;
+        for (size_t j = 0u; j < d; j++) {
+            if (!isfinite(tmp[j])) rc = -1;
+            out[off + j] = (float)tmp[j];
+            bn2_out += tmp[j] * tmp[j];
+        }
+        if (rc != 0) break;
+        bn2_out *= c;
+        if (geometric_group && bn2_out > local.max_bn2) local.max_bn2 = bn2_out;
+
+        if (n_points >= 2u && geometric_group) {
+            const double *a = work;
+            const double *b = work + (n_points - 1u) * group_dim;
+            double dab = wubu_riem_distance(c, a, b, d);
+            double dam = wubu_riem_distance(c, a, tmp, d);
+            double dmb = wubu_riem_distance(c, tmp, b, d);
+            if (isfinite(dab) && isfinite(dam) && isfinite(dmb) && dab > 0.0) {
+                double excess = dam + dmb - dab;
+                if (excess > local.max_path_excess) local.max_path_excess = excess;
+                double ratio = (dam > dmb ? dam : dmb) / dab;
+                if (ratio > local.max_step_ratio) local.max_step_ratio = ratio;
+            }
+        }
+        local.groups++;
+    }
+
+    free(work);
+    free(tmp);
+    if (report) *report = local;
+    return rc;
+}
+
+int wubu_nest_midpoint_blend(const float *parent, const float *peer,
+                             size_t n_params, size_t group_dim,
+                             int mode, double c, double alpha, double max_bn2,
+                             float *out, WuBuNestMidpointReport *report)
+{
+    if (!parent || !peer || !out) return -1;
+    if (!isfinite(alpha) || alpha < 0.0 || alpha > 1.0) return -1;
+    const float *pts[2] = { parent, peer };
+    double wts[2] = { 1.0 - alpha, alpha };
+    return wubu_nest_midpoint_blend_multi(pts, wts, 2u, n_params, group_dim,
+                                          mode, c, max_bn2, out, report);
+}
 
 double wubu_nest_geodesic_cka(size_t n,
                               const double *x, uint32_t dx, double c_x,
