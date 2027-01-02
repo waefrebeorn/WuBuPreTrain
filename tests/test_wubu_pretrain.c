@@ -10142,10 +10142,16 @@ static void test_lorentz_readout_branch(void)
     for (int k = 0; k < 3; k++) {
         size_t idx = probes[k];
         float orig = m.params[idx];
+        /* FD must score the same training objective as the analytic gradient.
+         * A NULL grad_accum selects the deterministic ball-VAE eval mean, which
+         * is a different function from the sampled training bottleneck. */
+        double *fd_grad = (double *)calloc(m.n_params, sizeof(double));
+        CHECK(fd_grad != NULL, "Lorentz FD scratch grad alloc");
         m.params[idx] = orig + feps;
-        double lp = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+        double lp = wubu_seq_forward_backward(&m, toks, 8u, fd_grad, NULL);
         m.params[idx] = orig - feps;
-        double lm = wubu_seq_forward_backward(&m, toks, 8u, NULL, NULL);
+        double lm = wubu_seq_forward_backward(&m, toks, 8u, fd_grad, NULL);
+        free(fd_grad);
         m.params[idx] = orig;
         double fd = (lp - lm) / (2.0 * (double)feps);
         double an = grad[idx];

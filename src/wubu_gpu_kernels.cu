@@ -9311,6 +9311,17 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
     return why == NULL ? 1 : 0;
 }
 
+/* Host allocation ledger. All-on trainers record more than the old 40 slots;
+ * writing past the ledger smashed the host stack after a failed launch. */
+#define WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, ptr) \
+    do { \
+        if ((n_alloc) >= (int)(sizeof(allocs) / sizeof((allocs)[0]))) { \
+            fprintf(stderr, "[WuBu CUDA] allocation ledger overflow (%d)\n", (n_alloc)); \
+            goto fail; \
+        } \
+        (allocs)[(n_alloc)++] = (ptr); \
+    } while (0)
+
 extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
 {
     if (out_rc) *out_rc = -1;
@@ -9744,6 +9755,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
 
     const size_t float_elems =
         (L + 1u) * SD                /* d_x */
+        + 2u * SD                    /* token-boundary hop input and gradient */
         + 9u * L * SD                /* d_xn1 d_cz d_xc d_u d_a d_h d_y d_x1 d_xn2 */
         + 3u * L * SF                /* d_g d_up d_mnode */
         + 2u * L * S                 /* d_rrms1 d_rrms2 */
@@ -9753,43 +9765,43 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         + (tr->curv_router_on ? (L * SD + SD) : 0u)
         + ((tr->ep_embed || tr->ep_readout) ? 2u * V * D : 0u);
 
-    void *allocs[40];
+    void *allocs[64];
     int n_alloc = 0;
     float *slab = NULL;
     if (cudaMalloc((void **)&slab, float_elems * sizeof(float)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = slab;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, slab);
     tr->device_bytes += float_elems * sizeof(float);
 
     if (cudaMalloc((void **)&tr->d_params, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_params;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_params);
     if (cudaMalloc((void **)&tr->d_grad, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_grad;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_grad);
     if (cudaMalloc((void **)&tr->d_grad_acc, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_grad_acc;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_grad_acc);
     if (cudaMalloc((void **)&tr->d_m, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_m;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_m);
     if (cudaMalloc((void **)&tr->d_v, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_v;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_v);
     if (cudaMalloc((void **)&tr->d_tok, S + tr->Bcap) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_tok;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_tok);
     if (cudaMalloc((void **)&tr->d_ch, H * sizeof(double)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_ch;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_ch);
     if (cudaMalloc((void **)&tr->d_scalar, 7u * sizeof(double)) != cudaSuccess) goto fail;
-    allocs[n_alloc++] = tr->d_scalar;
+    WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_scalar);
     tr->device_bytes += 5u * tr->n_params * sizeof(float) + (S + tr->Bcap)
                       + H * sizeof(double) + 7u * sizeof(double);
     if (tr->entail_cone_on) {
         if (cudaMalloc((void **)&tr->d_entail_dxf, SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_entail_dxf;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_entail_dxf);
         if (cudaMalloc((void **)&tr->d_entail_pairs,
                        tr->Bcap * (size_t)WUBU_ENTAIL_MAX_PAIRS * 4u * sizeof(int)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_entail_pairs;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_entail_pairs);
         if (cudaMalloc((void **)&tr->d_entail_npairs,
                        tr->Bcap * sizeof(int)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_entail_npairs;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_entail_npairs);
         tr->device_bytes += SD * sizeof(float)
                           + tr->Bcap * (size_t)WUBU_ENTAIL_MAX_PAIRS * 4u * sizeof(int)
                           + tr->Bcap * sizeof(int);
@@ -9848,37 +9860,37 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     if (cudaMemset(tr->d_grad, 0, tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
     if (tr->ffn_topk > 0u) {
         if (cudaMalloc((void **)&tr->d_tmask, SF) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_tmask;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_tmask);
         tr->device_bytes += SF;
     }
     if (tr->curv_router_on) {
         if (cudaMalloc((void **)&tr->d_bal, L * 6u * sizeof(double)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_bal;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_bal);
         tr->device_bytes += L * 6u * sizeof(double);
     }
     if (tr->ball_flow_on) {
         const size_t bf_elems = 4u * SD * sizeof(double);
         if (cudaMalloc((void **)&tr->d_bf_mu, SD * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_bf_mu;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_bf_mu);
         if (cudaMalloc((void **)&tr->d_bf_vt, SD * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_bf_vt;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_bf_vt);
         if (cudaMalloc((void **)&tr->d_bf_vp, SD * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_bf_vp;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_bf_vp);
         if (cudaMalloc((void **)&tr->d_bf_xr, SD * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_bf_xr;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_bf_xr);
         size_t path_elems = SD * (size_t)(tr->ball_flow_steps + 1);
         if (cudaMalloc((void **)&tr->d_bf_path, path_elems * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_bf_path;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_bf_path);
         tr->device_bytes += bf_elems + path_elems * sizeof(double);
     }
     if (tr->ball_vae_on) {
         if (cudaMalloc((void **)&tr->d_vae_mu, SD * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_vae_mu;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_vae_mu);
         if (cudaMalloc((void **)&tr->d_vae_vnoise, SD * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_vae_vnoise;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_vae_vnoise);
         if (cudaMalloc((void **)&tr->d_vae_xr, SD * sizeof(double)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_vae_xr;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_vae_xr);
         tr->device_bytes += 3u * SD * sizeof(double);
     }
     if (tr->curv_moe_on) {
@@ -9889,15 +9901,15 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         size_t moe_floats = tr->slot_cap * moe_layer;
         if (cudaMalloc((void **)&tr->d_moe_cache,
                        moe_floats * sizeof(float)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_moe_cache;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_moe_cache);
         if (cudaMalloc((void **)&tr->d_moe_sel,
                        tr->slot_cap * S * (size_t)tr->moe_k * sizeof(int)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_moe_sel;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_moe_sel);
         if (cudaMalloc((void **)&tr->d_moe_loads,
                        tr->slot_cap * (size_t)tr->moe_E * sizeof(double)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_moe_loads;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_moe_loads);
         tr->device_bytes += moe_floats * sizeof(float)
                           + tr->slot_cap * S * (size_t)tr->moe_k * sizeof(int)
                           + tr->slot_cap * (size_t)tr->moe_E * sizeof(double);
@@ -9905,7 +9917,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     if (tr->opt_type == (uint32_t)WUBU_OPT_MUON) {
         if (cudaMalloc((void **)&tr->d_muon,
                        tr->n_params * sizeof(float)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_muon;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_muon);
         if (cudaMemcpy(tr->d_muon, m->opt_muon, tr->n_params * sizeof(float),
                        cudaMemcpyHostToDevice) != cudaSuccess) goto fail;
         tr->device_bytes += tr->n_params * sizeof(float);
@@ -9914,7 +9926,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         size_t ns_floats = 3u * tr->ns_max_mn + 3u * tr->ns_max_mm + 8u;
         if (cudaMalloc((void **)&tr->d_ns_scratch,
                        ns_floats * sizeof(float)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_ns_scratch;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_ns_scratch);
         tr->device_bytes += ns_floats * sizeof(float);
     }
     if (tr->attn_on) {
@@ -9923,15 +9935,15 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
                         tr->attn_nnest ? tr->attn_nnest : 1u, H);
         if (cudaMalloc((void **)&tr->d_attn_scr, n_f * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_attn_scr;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_attn_scr);
         if (cudaMalloc((void **)&tr->d_attn_dbl, n_d * sizeof(double)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_attn_dbl;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_attn_dbl);
         tr->device_bytes += n_f * sizeof(float) + n_d * sizeof(double);
         if (tr->attn_entropy_floor > 0.0) {
             if (cudaMalloc((void **)&tr->d_attn_ent,
                            5u * H * sizeof(double)) != cudaSuccess) goto fail;
-            allocs[n_alloc++] = tr->d_attn_ent;
+            WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_attn_ent);
             tr->device_bytes += 5u * H * sizeof(double);
         }
     }
@@ -9940,84 +9952,84 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         size_t n_d = tr->slot_cap * 2u * H;
         if (cudaMalloc((void **)&tr->d_delta_scr, n_f * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_delta_scr;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_delta_scr);
         if (cudaMalloc((void **)&tr->d_delta_dbl, n_d * sizeof(double)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_delta_dbl;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_delta_dbl);
         tr->device_bytes += n_f * sizeof(float) + n_d * sizeof(double);
     }
     if (tr->layer_transport) {
         if (cudaMalloc((void **)&tr->d_tr_pre, tr->slot_cap * SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_tr_pre;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_tr_pre);
         tr->device_bytes += tr->slot_cap * SD * sizeof(float);
     }
     if (tr->ssm_on) {
         if (cudaMalloc((void **)&tr->d_ssm_hstate, tr->slot_cap * SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_ssm_hstate;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_ssm_hstate);
         if (cudaMalloc((void **)&tr->d_ssm_clip, tr->slot_cap * S * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_ssm_clip;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_ssm_clip);
         if (cudaMalloc((void **)&tr->d_ssm_dy, SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_ssm_dy;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_ssm_dy);
         tr->device_bytes += (tr->slot_cap * SD + tr->slot_cap * S + SD) * sizeof(float);
     }
     if (tr->nest_transition && tr->lo_nest_rot != SIZE_MAX) {
         if (cudaMalloc((void **)&tr->d_nest_pre, tr->slot_cap * SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_nest_pre;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_nest_pre);
         tr->device_bytes += tr->slot_cap * SD * sizeof(float);
     }
     if (tr->loxorel_on) {
         if (cudaMalloc((void **)&tr->d_u_raw, tr->slot_cap * SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_u_raw;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_u_raw);
         tr->device_bytes += tr->slot_cap * SD * sizeof(float);
     }
     {
         if (cudaMalloc((void **)&tr->d_inj_z, tr->slot_cap * SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_inj_z;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_inj_z);
         if (cudaMalloc((void **)&tr->d_inj_rr, tr->slot_cap * S * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_inj_rr;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_inj_rr);
         if (cudaMalloc((void **)&tr->d_anchor, SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_anchor;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_anchor);
         if (cudaMalloc((void **)&tr->d_dx_pre, SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_dx_pre;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_dx_pre);
         tr->device_bytes += (2u * tr->slot_cap * SD + tr->slot_cap * S + 2u * SD) * sizeof(float);
     }
     if (tr->einstein_on) {
         if (cudaMalloc((void **)&tr->d_ein_dy, SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_ein_dy;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_ein_dy);
         tr->device_bytes += SD * sizeof(float);
     }
     if (tr->lorentz_on) {
         size_t lv = tr->S * tr->V;
         if (cudaMalloc((void **)&tr->d_lor_base, lv * sizeof(float)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_lor_base;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_lor_base);
         if (cudaMalloc((void **)&tr->d_lor_scores, lv * sizeof(float)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_lor_scores;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_lor_scores);
         if (cudaMalloc((void **)&tr->d_lor_dxf, SD * sizeof(float)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = tr->d_lor_dxf;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_lor_dxf);
         tr->device_bytes += 2u * lv * sizeof(float);
     }
     if (tr->tangent_flow && tr->lo_tangent_flow != SIZE_MAX) {
         if (cudaMalloc((void **)&tr->d_tf_pre, tr->slot_cap * SD * sizeof(float)) != cudaSuccess)
             goto fail;
-        allocs[n_alloc++] = tr->d_tf_pre;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, tr->d_tf_pre);
         tr->device_bytes += tr->slot_cap * SD * sizeof(float);
     }
     if (tr->nest_descriptor && tr->lo_nest_desc != SIZE_MAX) {
         const size_t nfl = 4u * tr->L * D + 2u * tr->L + 2u * D;
         float *blk = NULL;
         if (cudaMalloc((void **)&blk, nfl * sizeof(float)) != cudaSuccess) goto fail;
-        allocs[n_alloc++] = blk;
+        WUBU_CUDA_TRACK_ALLOC(allocs, n_alloc, blk);
         float *q = blk;
         tr->d_desc_rot   = q; q += tr->L * D;
         tr->d_desc_ldrot = q; q += tr->L * D;

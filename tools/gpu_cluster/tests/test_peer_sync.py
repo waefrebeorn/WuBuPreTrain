@@ -320,6 +320,20 @@ def main() -> int:
               and sha256_file(grok_dir / "wubu.wubu") == sha256_file(better),
               "publish: never overwrites wubu.wubu")
 
+        # A worse local best must not replace the published best.
+        shutil.copy2(worse, grok_dir / "wubu.best.wubu")
+        proc = run_sync(t1, "grokbot", grok_dir, val, fake_bin, env_map)
+        check(proc.returncode == 0, f"protect: sync exits 0 ({proc.stderr[-200:]})")
+        check(sha256_file(t1 / "peers" / "grokbot" / "wubu.best.wubu") == sha256_file(better),
+              "protect: worse local checkpoint does not overwrite published best")
+        kept = json.loads((t1 / "peers" / "grokbot" / "manifest.json").read_text())
+        check(kept.get("sha256") == sha256_file(better),
+              "protect: published manifest still names the better checkpoint")
+        archive = t1 / "peers" / "grokbot" / "archive" / f"{sha256_file(better)}.wubu"
+        check(archive.is_file() and sha256_file(archive) == sha256_file(better),
+              "protect: previous published best is archived before any replacement")
+        shutil.copy2(better, grok_dir / "wubu.best.wubu")
+
         # ---------------------------------------------------------------- #
         # 2. adopt a better peer
         # ---------------------------------------------------------------- #
