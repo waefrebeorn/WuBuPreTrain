@@ -5,6 +5,7 @@
 #include "wubu_ball_ssm.h"
 #include "wubu_curv_router.h"
 #include "wubu_nest_rot.h"
+#include "wubu_nest_desc.h"
 #include "wubu_tangent_flow.h"
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,8 @@ void scale_copy_global_blocks(float *dst, const WuBuModel *dm,
     }
     scale_copy_block(dst, dm->off_ln_f, src, sm->off_ln_f, D);
     scale_copy_block(dst, dm->off_lm_b, src, sm->off_lm_b, V);
+    if (dm->off_mobius_proj != SIZE_MAX && sm->off_mobius_proj != SIZE_MAX)
+        scale_copy_block(dst, dm->off_mobius_proj, src, sm->off_mobius_proj, (size_t)dm->cfg.d_model);
     if (dm->off_geo_tau != SIZE_MAX && sm->off_geo_tau != SIZE_MAX)
         scale_copy_block(dst, dm->off_geo_tau, src, sm->off_geo_tau, 1u);
     if (dm->off_lorentz_mix != SIZE_MAX && sm->off_lorentz_mix != SIZE_MAX) {
@@ -373,6 +376,8 @@ void scale_copy_layer(float *dst, const WuBuModel *dm,
     if (dm->lo_nest_rot != SIZE_MAX && sm->lo_nest_rot != SIZE_MAX) {
         COPY_LAYER_FIELD(lo_nest_rot, wubu_nest_rot_param_count((int)D));
     }
+    if (dm->lo_nest_desc != SIZE_MAX && sm->lo_nest_desc != SIZE_MAX)
+        COPY_LAYER_FIELD(lo_nest_desc, wubu_nest_desc_param_count((int)D));
     if (dm->lo_shell_gate_w != SIZE_MAX && sm->lo_shell_gate_w != SIZE_MAX)
         scale_copy_block(dl, dm->lo_shell_gate_w, sl, sm->lo_shell_gate_w, H);
 
