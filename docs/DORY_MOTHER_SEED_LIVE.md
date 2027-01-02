@@ -353,5 +353,5 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
   the matched-control parity check always runs the reference compiled from the
   checked-out source. A stale cached object from another worktree reproduced the
   old 4.233411 vs 4.245559 mismatch while `make` reported the binary up to date;
-  on a fresh rebuild at fcfcf9e0 the test is 70/0 with control_bpc == ref_bpc
-  (4.470323 == 4.470323, grafted 3.723472, bpc_drop 0.746851).
+  on a fresh rebuild the test is 70/0 with control_bpc == ref_bpc
+  (4.399165 == 4.399165, grafted 3.422840, bpc_drop 0.976326, max_bn2 0.722500).
