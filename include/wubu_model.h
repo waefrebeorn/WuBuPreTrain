@@ -1081,6 +1081,9 @@ int  wubu_eval_needle_retrieval(const WuBuModel *m,
 void wubu_step_token(const WuBuModel *m, WuBuState *st,
                           uint8_t tok, float *out_logits_256);
 
+/* Vocab-bounded argmax: never inspects entries at or beyond vocab. */
+int  wubu_logit_argmax_vocab(const float *logits, uint32_t vocab);
+
 int  wubu_generate(const WuBuModel *m,
                         const char *prompt,
                         int max_new_tokens,

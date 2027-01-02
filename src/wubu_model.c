@@ -312,8 +312,8 @@ static bool wubu_model_runtime_valid(const WuBuModel *m)
     if (!m || !m->params || m->n_params == 0u) return false;
     if (m->cfg.n_layers == 0u || m->cfg.n_layers > WUBU_MODEL_MAX_LAYERS) return false;
     if (m->cfg.d_model == 0u || m->cfg.n_heads == 0u || (m->cfg.d_model % m->cfg.n_heads) != 0u) return false;
-    if (m->cfg.d_ff == 0u || (m->cfg.vocab_size != WUBU_MODEL_VOCAB &&
-                              m->cfg.vocab_size != WUBU_MODEL_MAX_VOCAB)) return false;
+    if (m->cfg.d_ff == 0u || m->cfg.vocab_size < 2u ||
+        m->cfg.vocab_size > WUBU_MODEL_MAX_VOCAB) return false;
     if (!isfinite(m->cfg.c_min_base) || m->cfg.c_min_base <= 0.0f) return false;
     if (!isfinite(m->cfg.c_min_ratio) || m->cfg.c_min_ratio <= 0.0f) return false;
     if (!isfinite(m->cfg.tangent_beta) || !isfinite(m->cfg.lambda_conf)) return false;
@@ -1114,6 +1114,12 @@ static int wubu_logit_argmax(const float *x, size_t n)
     return wubu_logit_argmax_scalar(x, n);
 }
 
+int wubu_logit_argmax_vocab(const float *logits, uint32_t vocab)
+{
+    if (!logits || vocab == 0u || vocab > WUBU_MODEL_MAX_VOCAB) return -1;
+    return wubu_logit_argmax(logits, (size_t)vocab);
+}
+
 static void wubu_block_copy_aligned(void *dst, const void *src, size_t nbytes)
 {
     if (!dst || !src || nbytes == 0u) return;
@@ -1828,7 +1834,14 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
                                        double inv_T, double *g_lm_b,
                                        uint32_t fastpath)
 {
-    double cap_u[WUBU_MODEL_MAX_VOCAB];
+    double cap_u_stack[WUBU_MODEL_VOCAB];
+    double *cap_u = cap_u_stack;
+    bool cap_u_heap = false;
+    if (V > (size_t)WUBU_MODEL_VOCAB) {
+        cap_u = (double *)malloc(V * sizeof(double));
+        if (!cap_u) return 1e30;
+        cap_u_heap = true;
+    }
 
     if (fastpath != 0u) {
         if (softcap > 0.0) {
@@ -1871,6 +1884,7 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
                     }
                 }
             }
+            if (cap_u_heap) free(cap_u);
             return loss;
         }
     }
@@ -1925,6 +1939,7 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
             }
         }
     }
+    if (cap_u_heap) free(cap_u);
     return loss;
 }
 
@@ -3690,7 +3705,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (!m || !cfg || cfg->n_layers == 0 || cfg->n_layers > WUBU_MODEL_MAX_LAYERS ||
         cfg->d_model == 0 || cfg->n_heads == 0 || (cfg->d_model % cfg->n_heads) != 0 ||
         cfg->d_ff == 0u || (cfg->d_ff % 8u) != 0u ||
-        (cfg->vocab_size != WUBU_MODEL_VOCAB && cfg->vocab_size != WUBU_MODEL_MAX_VOCAB)) {
+        cfg->vocab_size < 2u || cfg->vocab_size > WUBU_MODEL_MAX_VOCAB) {
         return -1;
     }
     if (cfg->curv_router > 2u) return -1;
@@ -18843,9 +18858,9 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
             snprintf(err_buf, err_cap, "d_model=%u must be >=4 and divisible by n_heads=%u", cfg->d_model, cfg->n_heads);
         return -3;
     }
-    if (cfg->vocab_size != WUBU_MODEL_VOCAB && cfg->vocab_size != WUBU_MODEL_MAX_VOCAB) {
+    if (cfg->vocab_size < 2u || cfg->vocab_size > WUBU_MODEL_MAX_VOCAB) {
         if (err_buf && err_cap > 0)
-            snprintf(err_buf, err_cap, "vocab_size=%u must equal %u or %u", cfg->vocab_size, WUBU_MODEL_VOCAB, WUBU_MODEL_MAX_VOCAB);
+            snprintf(err_buf, err_cap, "vocab_size=%u out of range [2, %u]", cfg->vocab_size, WUBU_MODEL_MAX_VOCAB);
         return -4;
     }
     if (cfg->ctx_len == 0u || cfg->ctx_len > WUBU_KVFS_MAX_CTX_LIMIT) {
