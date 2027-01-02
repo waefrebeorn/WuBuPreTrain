@@ -1115,3 +1115,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l436-audit-CN-1798865816, swarm-l450-audit-X-1798869773, swarm-l453-port-91600886.
 
 - 2027-01-02: folded into main: swarm-l429-wizard-distill-allon-rollback, swarm-l455-port-f04bb42b-b2.
+- 2027-01-02: `--quat-shell-interp` (default on) SLERPs quaternion rotation slices in the nest merge (`include/wubu_quat_interp.h`, `src/wubu_quat_interp.c`, `tests/test_wubu_quat_interp.c`), Euclidean midpoint fallback elsewhere ([docs/QUAT_SHELL_INTERP.md](docs/QUAT_SHELL_INTERP.md)).

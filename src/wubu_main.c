@@ -3363,6 +3363,7 @@ static void print_usage(const char *prog)
            "             --nest-anchors <train.txt> [--nest-match-cka F] [--nest-max-anchors N]\n"
            "             [--nest-wake SCALE] [--nest-allow-partial-attn] [--nest-dry-run]\n"
            "             [--shell-merge-order greedy|dasgupta]\n"
+           "             [--quat-shell-interp|--no-quat-shell-interp]\n"
            "             [--save <out.wubu>] | --nest-merge-selftest\n", prog);
 }
 
@@ -5155,7 +5156,8 @@ static int run_nest_merge_mode(const char *into_path,
                                bool save_opt, double match_cka,
                                uint64_t max_anchors, bool dry_run, uint64_t seed,
                                double wake_scale, bool allow_partial_attn,
-                               WuBuShellMergeOrder merge_order)
+                               WuBuShellMergeOrder merge_order,
+                               bool quat_shell_interp)
 {
     if (!into_path || !from_paths || n_from == 0u || n_from > WUBU_NEST_MAX_DONORS ||
         !anchors_path) {
@@ -5207,6 +5209,7 @@ static int run_nest_merge_mode(const char *into_path,
     if (wake_scale > 0.0) ncfg.wake_scale = wake_scale;
     ncfg.allow_partial_attn = allow_partial_attn;
     ncfg.merge_order = merge_order;
+    ncfg.quat_shell_interp = quat_shell_interp;
 
     printf("[WuBu NEST] into=%s (%uL, d=%u, params=%zu) donors=%zu anchors=%s bytes=%zu\n",
            into_path, recv.cfg.n_layers, recv.cfg.d_model, recv.n_params,
@@ -5251,6 +5254,8 @@ static int run_nest_merge_mode(const char *into_path,
            wubu_shell_merge_order_name((WuBuShellMergeOrder)rep.merge_order_kind),
            (unsigned long long)rep.merge_order_hash, rep.merge_internal_nodes,
            rep.dasgupta_cost);
+    printf("[WuBu NEST] quat interp: slerp=%u sclerp=%u fallback=%u\n",
+           rep.quat_slerp_blocks, rep.quat_sclerp_blocks, rep.quat_fallback_blocks);
 
     int rc = 0;
     if (!dry_run) {
@@ -6296,6 +6301,7 @@ int main(int argc, char **argv)
     double   nest_wake_scale = 0.0;
     WuBuShellMergeOrder nest_shell_merge_order = WUBU_SHELL_MERGE_GREEDY;
     bool     nest_allow_partial_attn = false;
+    bool     nest_quat_interp = true;
     bool     nest_dry_run = false;
     bool     nest_self_test = false;
     int    mtp_warmup_steps = 0;
@@ -7073,6 +7079,8 @@ int main(int argc, char **argv)
             }
         }
         else if (strcmp(argv[i], "--nest-allow-partial-attn") == 0) nest_allow_partial_attn = true;
+        else if (strcmp(argv[i], "--quat-shell-interp") == 0) nest_quat_interp = true;
+        else if (strcmp(argv[i], "--no-quat-shell-interp") == 0) nest_quat_interp = false;
         else if (strcmp(argv[i], "--nest-dry-run") == 0) nest_dry_run = true;
         else if (strcmp(argv[i], "--nest-merge-selftest") == 0) nest_self_test = true;
         else if (strcmp(argv[i], "--graft-teacher-balls") == 0 && i + 1 < argc) graft_teacher_balls_path = argv[++i];
@@ -10494,7 +10502,8 @@ int main(int argc, char **argv)
                                    nest_anchors_path, save_path, save_opt,
                                    nest_match_cka, nest_max_anchors,
                                    nest_dry_run, seed, nest_wake_scale,
-                                   nest_allow_partial_attn, nest_shell_merge_order);
+                                   nest_allow_partial_attn, nest_shell_merge_order,
+                                   nest_quat_interp);
     }
 
     if (aether_sync_cli)     return run_aether_sync_mode(seed);

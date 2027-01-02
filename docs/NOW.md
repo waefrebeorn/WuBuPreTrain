@@ -214,3 +214,4 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
 - swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
+- quat-shell-interp A/B on the RTX 5050 (matched-token receiver/donor checkpoints): merge is host-side; arms `--quat-shell-interp` vs `--no-quat-shell-interp`, per-domain val BPC and `wubu_efficiency_pareto.py` compare; current d>=64 checkpoints use Householder `nest_rot`, so slerp=0 is expected and the outcome is neutral (docs/QUAT_SHELL_INTERP.md).
