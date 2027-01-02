@@ -14,6 +14,7 @@ reported evidence, not as a gate.
 | Packed f16 register tiled GEMM + branchless f16 ladder | `--f16-register` / `--no-f16-register` / `f16_register` | ON (`1`) | CPU tiled GEMM (`tcfg.use_register_f16`, `wubu_reg_pack4_f16`/`wubu_reg_dot_f16` fast ladder); CUDA trainer has no register-stack consumer, config KV round-trips | f16 GEMM matches its f16-rounded reference to 1e-5 and stays within 1e-3 of f32 GEMM (`tests/test_wubu_tiling.c`, `docs/REGISTER_KERNELS.md`); ladder all-2^32 exact vs careful; CPU A/B queued under `docs/NOW.md` (`docs/REGISTER_KERNELS.md`) |
 | Mixed-curvature product head split | `--product-head-split` / `product_head_split` (Euclidean head curvature `--product-euc-curv` / `product_euc_curv`, default `1e-9`) | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) — **invalidated 2027-01-01**: Euclidean heads used the Poincare `sqrt_c`, `c_h` was hardcoded, split `d_c_h` leaked into alpha, and `--product-head-split 0` could not reset a resumed split; fixed, GPU rerun queued in `docs/NOW.md` |
 | Riemannian AdamW on embedding/readout rows | `--riem-embed-adam` / `riem_embed_adam` | ON (`1`) | optimizer row step CPU+CUDA | mean paired +0.0136 BPC, CI [-0.0374,+0.0646] (`docs/RIEMANNIAN_READOUT_ADAM.md`) |
+| Riemannian AdamW on layer ball matrices | `--riem-adam-matrices` / `riem_adam_matrices` | ON (`1`); control `--no-riem-adam-matrices` | layer attention/FFN matrices, CPU+CUDA | GPU A/B queued in `docs/NOW.md` (`docs/RIEMANNIAN_MATRIX_ADAM.md`) |
 | Geodesic shared input/output decoding | `--geodesic-decode` / `geodesic_decode` | ON (`1`) | replaces `lm_head`, CPU+CUDA | mean paired +0.0083 BPC, CI [0.0040,0.0126]; latency 0.56 -> 0.91 s/tok (`docs/GEODESIC_SHARED_DECODING.md`) |
 | Hyperbolic RMSNorm | `--hyp-rmsnorm` / `hyp_rmsnorm` | ON (`1`) | every layer, CPU+CUDA | mean -0.0004 BPC (CI upper +0.0017), ~13% slower (`docs/MATH_HYP_GEOM.md`) |
 | Hyperbolic Poincare/Riemannian RoPE | `--hyp-rope` / `hyp_rope` | ON (`1`) | per-head attention, CPU+CUDA | norm+rope +1.9653 BPC (`docs/MATH_HYP_GEOM.md`) |
@@ -114,19 +115,38 @@ combined default path, and how they are now composed:
 ## Layer-family growth with all designs enabled
 
 `wubu_scale_nest_ball()` copies every per-layer block, including nested SSM,
-curvature router, MoE prototypes/curvatures, MLP attention, and nest rotation.
-The inserted shell is function-preserving: its FFN/MoE/attention outputs and
-SSM drive are neutralized, its curvature-router gain is zero, and the old coda
-keeps the final slot. Growing a 2-layer looped model sets `loop_all_layers=1`
-so the loop schedule remains the exact extension of the original 2-layer
-schedule. Curvature-floor-dependent parameters and layer-indexed SSM bits are
-remapped to the destination slots.
+curvature router, MoE prototypes/curvatures, MLP attention, nest rotation and
+the nest descriptor. The inserted shell is function-preserving: its
+FFN/MoE/attention outputs and SSM drive are neutralized, its curvature-router
+gain is zero, its tangent flow/nest rotation/nest descriptor are re-initialised
+to identity (the descriptor context is zero, and its sigma is copied from the
+previous shell so the following slot's tangent beta is unchanged), and the old
+coda keeps the final slot. Growing a 2-layer looped model sets
+`loop_all_layers=1` so the loop schedule remains the exact extension of the
+original 2-layer schedule. Curvature-floor-dependent parameters and
+layer-indexed SSM bits are remapped to the destination slots.
 
 FFN width growth (`--family-target-ff`) grows each curvature-MoE expert slice in
 place (gate/up rows and the down block keep their expert boundaries); the extra
 rows get zero down columns, so widening stays function-preserving
 (`growth_logits_max_abs = 0`) under all-on defaults. Gate G checks this after
 the layer-family round-trip.
+
+## Layer-family growth parity fix (2027-01-02)
+
+Gate G had been failing on main because the copied trained nest-descriptor block
+of the inserted shell was left in place: it adds its context vector to the
+residual stream after the layer (no output projection in between) and feeds its
+sigma to the next slot's tangent beta, so the "identity" shell actually changed
+the logits (`growth_logits_max_abs` 4.5e-02 > 1e-4) and the guard rolled the
+growth back. `wubu_scale_nest_ball()` now zero-initialises the inserted shell's
+nest descriptor and copies the previous shell's sigma raw into it so the
+following slot keeps its tangent beta. Measured on the Gate G smoke checkpoint:
+`growth_logits_max_abs` 4.514e-02 -> 2.38e-07 (2L/2K -> 3L/2K), shrink back
+3L/2K -> 2L/2K ok, FFN widen parity 0.00e+00.
+`tests/test_physics_scale.c` (`test_exact_growth`) now poisons the coda's
+nest-descriptor block before growing so a regression in the neutralisation
+fails the parity check.
 
 ## Verification
 

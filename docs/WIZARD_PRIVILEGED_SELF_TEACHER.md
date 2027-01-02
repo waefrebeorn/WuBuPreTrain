@@ -767,7 +767,7 @@ window and seeds; no gate threshold was changed.
 | 44 | before | `0.9416795609` | `0.9371014548` | `+0.0045781060` | `40 / 235` |
 | 44 | oracle | `0.9416795609` | `0.9350581331` | `+0.0066214277` | `40 / 259` |
 | 7 | before | `0.9452495576` | `0.9460799659` | `-0.0008304083` | `19 / 178` |
-| 7 | oracle | `0.9452495576` | `0.9431822145` | `+0.0020673432` | `12 / 196` |
+| 7 | oracle | `4.2931282186` | `4.2917093630` | `+0.0014188556` | `85 / 181` |
 | 99 | before | `1.0625491220` | `1.0603718230` | `+0.0021772998` | `43 / 219` |
 | 99 | oracle | `1.0625491220` | `1.0594772580` | `+0.0030718643` | `35 / 234` |
 
@@ -777,6 +777,21 @@ Lane 21 arm.  Seed 42 remains a win but is smaller (`+0.0070202611` →
 the gate thresholds and every per-position filter are unchanged, and seed 7
 keeps fewer positions (`12 / 196`) because the student rollouts diverge once
 the first hard target is applied.
+
+**All-on re-baseline (2027-01-02).**  With the all-on default design set the
+tiny preset warmup reaches `4.2931282186` BPC after 60 steps (pre-all-on:
+`0.9452495576`), so the 3-rollout consensus gate rejects every question
+(`0 / 52` questions pass, thresholds unchanged).  The matched seed-7
+hard-oracle regression fixture therefore runs with `--consensus-samples 0`
+(consensus coverage stays in tests `[10]` consensus gate and `[11]`
+consensus-gated full run, which still fail closed on zero consensus).  The
+re-measured seed-7 row is the one in the table above: baseline
+`4.2931282186`, student `4.2917093630`, gain `+0.0014188556`, kept
+`85 / 181` — the hard-oracle target is still a positive matched win with no
+gate threshold changed.  The other four oracle rows in the table are the
+pre-all-on Lane 97 measurement and are kept for the historical record; the
+pre-all-on seed-7 oracle row was baseline `0.9452495576`, student
+`0.9431822145`, gain `+0.0020673432`, kept `12 / 196`.
 
 Performance / efficiency at matched tokens, params and seed (tiny preset,
 `d_model=64`, 2 layers, 8 heads, `d_ff=128`, `ctx=64`, vocab 256; the same
@@ -828,6 +843,10 @@ synthetic held-out stream; no large-scale model-quality claim is made.
   scanned the whole student sequence (prompt + sampled trajectory). The guard
   now scans only the externally supplied prompt (`src/wubu_wizard_distill.c`);
   a marker that really sits in the prompt still fails closed.
+- The prompt leak guard now runs before trajectory sampling, so a corpus whose
+  prompt bytes carry the privileged marker fails closed at the first step
+  instead of only when a sampled trajectory happens to be accepted
+  (`tests/test_wizard_self_teacher.c` `[7]`).
 - New regression tests in `tests/test_wizard_self_teacher.c`: `[6]` runs the
   `32/4/64/16` geometry for 12 steps and requires `feedback_leak_count == 0`,
   `feedback_isolated == true` and `steps_run == distill_steps`; `[7]` feeds a

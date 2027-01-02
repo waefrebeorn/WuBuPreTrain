@@ -116,3 +116,7 @@ All repository gates were run inside `/workspace/WuBuPreTrain-wave9-moe`:
 - `make -j4 test` — 100% pass
 - `make -j4 san` — ASan + UBSan + LSan 100% pass, 0 leaks, 0 UB
 - `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` — 15/15 gates pass
+
+## Live sequence-FFN wiring
+
+The engine is now wired into the live sequence FFN path behind `--ball-moe-experts E --ball-moe-topk K --ball-moe-hidden F` (CPU + CUDA, checkpointed; `--ball-moe-euclid` equal-parameter Euclidean router control). See [`docs/BALL_MOE_FFN.md`](BALL_MOE_FFN.md).

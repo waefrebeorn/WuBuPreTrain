@@ -25,6 +25,7 @@
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
+#include "wubu_ball_moe_ffn.h"
 #include "wubu_curv_router.h"
 #include "wubu_euclidparam.h"
 #include "wubu_gpu_kernel_math.h"
@@ -3110,6 +3111,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.product_head_split = 1u;
     c.product_euc_curv = 1e-9f;
     c.riem_embed_adam = 1u;
+    c.riem_adam_matrices = 1u;
     c.euclidparam_embed = 1u;
     c.euclidparam_readout = 1u;
     c.euclidparam_radius = 1.0f;
@@ -3160,6 +3162,14 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.curv_moe_balance = 0.01f;
     c.curv_moe_curv_init = 0.0f;
     c.curv_moe_bias_rate = 0.0f;
+    c.ball_moe_experts = 0u;
+    c.ball_moe_topk = 1u;
+    c.ball_moe_hidden = 0u;
+    c.ball_moe_shared = 0u;
+    c.ball_moe_euclid = 0u;
+    c.ball_moe_temp = 1.0f;
+    c.ball_moe_balance = 0.01f;
+    c.ball_moe_bias_rate = 0.0f;
     c.patch_const_guard = 0u;
     c.patch_hash_tiebreak = 0u;
     c.kaiming_conv_init = 0u;
@@ -3295,6 +3305,39 @@ static int wubu_patch_enabled(const WuBuConfig *cfg)
     return cfg && (cfg->patch_size > 1u || cfg->patch_mode == 1u);
 }
 
+/* Derived config fields that determine the weight layout. wubu_init resolves
+ * these during sanitisation; wubu_count_params must apply the same resolution
+ * so the reported parameter count matches the model wubu_init allocates
+ * (e.g. a preset with ssm_mask set and attn_window 0 grows attention weights). */
+static void resolve_layout_defaults(WuBuConfig *cfg)
+{
+    if (cfg->ssm_mask != 0u) {
+        const uint32_t lim = (cfg->n_layers < 32u) ? cfg->n_layers : 32u;
+        if (lim < 32u) cfg->ssm_mask &= ((1u << lim) - 1u);
+        if (cfg->attn_window == 0u)
+            cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
+    }
+    if (cfg->mla_rank > 0u) {
+        if (cfg->mla_rank > cfg->d_model) cfg->mla_rank = cfg->d_model;
+        if (cfg->attn_window == 0u) cfg->attn_window = cfg->ctx_len;
+        if (cfg->attn_window == 0u) cfg->attn_window = 1u;
+        uint32_t dh = cfg->d_model / cfg->n_heads;
+        if (dh == 0u) dh = 1u;
+        if (cfg->mla_rope_dim == 0u) {
+            uint32_t rr = cfg->mla_rank / 2u;
+            rr &= ~1u;
+            if (rr < 2u) rr = 2u;
+            if (rr > dh) rr = dh;
+            cfg->mla_rope_dim = rr;
+        }
+        if (cfg->mla_rope_dim > dh) cfg->mla_rope_dim = dh;
+        if ((cfg->mla_rope_dim & 1u) != 0u) cfg->mla_rope_dim &= ~1u;
+        if (cfg->mla_rope_dim < 2u) cfg->mla_rope_dim = 2u;
+    } else {
+        cfg->mla_rope_dim = 0u;
+    }
+}
+
 static size_t wubu_effective_patch_bytes(const WuBuConfig *cfg)
 {
     size_t P = (cfg->patch_size > 1u) ? (size_t)cfg->patch_size : 1u;
@@ -3335,6 +3378,40 @@ static size_t wubu_curv_router_layer_offset(const WuBuModel *m)
 {
     if (!m || m->cfg.curv_router == 0u) return SIZE_MAX;
     return m->lo_curv_router;
+}
+
+/* Ball-MoE adapter config view derived from the model config and the layer
+ * curvature c. The Euclidean-router control uses the identical layout. */
+static void wubu_ball_moe_cfg_view(const WuBuConfig *cfg, double curvature,
+                                   WuBuBallMoEFfnCfg *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (cfg == NULL) return;
+    uint32_t E = cfg->ball_moe_experts;
+    uint32_t k = (cfg->ball_moe_topk > 0u) ? cfg->ball_moe_topk : 1u;
+    if (k > E) k = E;
+    uint32_t H = (cfg->ball_moe_hidden > 0u) ? cfg->ball_moe_hidden : cfg->d_ff;
+    out->dim = cfg->d_model;
+    out->n_experts = E;
+    out->n_shared = cfg->ball_moe_shared;
+    out->top_k = k;
+    out->hidden = H;
+    out->euclid = cfg->ball_moe_euclid;
+    out->curvature = (curvature > 0.0) ? curvature
+                    : (double)(cfg->c_min_base > 0.0f ? cfg->c_min_base : 0.05f);
+    out->temperature = (cfg->ball_moe_temp > 0.0f) ? (double)cfg->ball_moe_temp : 1.0;
+    out->z_loss_weight = (cfg->ball_moe_balance >= 0.0f)
+                       ? (double)cfg->ball_moe_balance : 0.0;
+    out->bias_rate = (cfg->ball_moe_bias_rate > 0.0f)
+                   ? (double)cfg->ball_moe_bias_rate : 0.0;
+    out->bias_momentum = 0.5;
+    out->bias_clamp = 10.0;
+    out->shared_weight = 1.0;
+    out->eps = 1e-9;
+    out->router_init_scale = 0.05;
+    out->expert_init_scale = 0.1;
+    out->prototype_init_radius = 0.25;
+    out->seed = 1234u;
 }
 
 static void compute_layout(WuBuModel *m)
@@ -3513,6 +3590,16 @@ static void compute_layout(WuBuModel *m)
         m->lo_moe_proto = SIZE_MAX;
         m->lo_moe_curv  = SIZE_MAX;
     }
+    if (m->cfg.ball_moe_experts > 0u) {
+        WuBuBallMoEFfnCfg bmc;
+        wubu_ball_moe_cfg_view(&m->cfg, 1.0, &bmc);
+        WuBuBallMoEFfnLayout blay;
+        wubu_ball_moe_ffn_layout(&bmc, &blay);
+        m->lo_ball_moe = lo;
+        lo += blay.total;
+    } else {
+        m->lo_ball_moe = SIZE_MAX;
+    }
     if (m->cfg.nest_transition != 0u) {
         m->lo_nest_rot = lo;
         lo += wubu_nest_rot_param_count((int)D);
@@ -3687,6 +3774,7 @@ size_t wubu_count_params(const WuBuConfig *cfg)
     WuBuModel tmp;
     memset(&tmp, 0, sizeof(tmp));
     tmp.cfg = *cfg;
+    resolve_layout_defaults(&tmp.cfg);
     compute_layout(&tmp);
     return tmp.n_params;
 }
@@ -3782,34 +3870,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->cfg.ball_infonce_stride == 0u) m->cfg.ball_infonce_stride = 8u;
     if (m->cfg.ball_infonce_stride > (m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 8u))
         m->cfg.ball_infonce_stride = (m->cfg.ctx_len > 0u) ? m->cfg.ctx_len : 8u;
-    if (m->cfg.ssm_mask != 0u) {
-        const uint32_t lim = (m->cfg.n_layers < 32u) ? m->cfg.n_layers : 32u;
-        if (lim < 32u) m->cfg.ssm_mask &= ((1u << lim) - 1u);
-        if (m->cfg.attn_window == 0u)
-            m->cfg.attn_window = (m->cfg.ctx_len > 0u) ? m->cfg.ctx_len : 1u;
-    }
     if (m->cfg.muon_curv <= 0.0f && m->cfg.d_model > 0u) {
         m->cfg.muon_curv = 1.0f / (8.0f * (float)m->cfg.d_model);
     }
-    if (m->cfg.mla_rank > 0u) {
-        if (m->cfg.mla_rank > m->cfg.d_model) m->cfg.mla_rank = m->cfg.d_model;
-        if (m->cfg.attn_window == 0u) m->cfg.attn_window = m->cfg.ctx_len;
-        if (m->cfg.attn_window == 0u) m->cfg.attn_window = 1u;
-        uint32_t dh = m->cfg.d_model / m->cfg.n_heads;
-        if (dh == 0u) dh = 1u;
-        if (m->cfg.mla_rope_dim == 0u) {
-            uint32_t rr = m->cfg.mla_rank / 2u;
-            rr &= ~1u;
-            if (rr < 2u) rr = 2u;
-            if (rr > dh) rr = dh;
-            m->cfg.mla_rope_dim = rr;
-        }
-        if (m->cfg.mla_rope_dim > dh) m->cfg.mla_rope_dim = dh;
-        if ((m->cfg.mla_rope_dim & 1u) != 0u) m->cfg.mla_rope_dim &= ~1u;
-        if (m->cfg.mla_rope_dim < 2u) m->cfg.mla_rope_dim = 2u;
-    } else {
-        m->cfg.mla_rope_dim = 0u;
-    }
+    resolve_layout_defaults(&m->cfg);
     if (m->cfg.curv_moe_experts > 0u) {
         if (m->cfg.curv_moe_experts < 2u) return -1;
         if (m->cfg.curv_moe_hidden > 0u) {
@@ -3824,6 +3888,15 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
             m->cfg.curv_moe_topk = m->cfg.curv_moe_experts;
         if (!(m->cfg.curv_moe_temp > 0.0f)) m->cfg.curv_moe_temp = 1.0f;
         if (m->cfg.res_scale != 0u) return -1;
+    }
+    if (m->cfg.ball_moe_experts > 0u) {
+        if (m->cfg.ball_moe_experts > 64u) return -1;
+        if (m->cfg.ball_moe_topk == 0u) m->cfg.ball_moe_topk = 1u;
+        if (m->cfg.ball_moe_topk > m->cfg.ball_moe_experts)
+            m->cfg.ball_moe_topk = m->cfg.ball_moe_experts;
+        if (m->cfg.ball_moe_hidden == 0u) m->cfg.ball_moe_hidden = m->cfg.d_ff;
+        if (!(m->cfg.ball_moe_temp > 0.0f)) m->cfg.ball_moe_temp = 1.0f;
+        if (m->cfg.ball_moe_shared > 8u) m->cfg.ball_moe_shared = 8u;
     }
     if (m->cfg.loxorel != 0u) {
         const uint32_t lh = m->cfg.n_heads;
@@ -4059,6 +4132,13 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                 for (size_t i = 0; i < D; i++)
                     pr[e * D + i] = (float)(rng_normal(&rng) * pscale);
             }
+        }
+        if (m->lo_ball_moe != SIZE_MAX) {
+            WuBuBallMoEFfnCfg bmc;
+            wubu_ball_moe_cfg_view(&m->cfg, c_init, &bmc);
+            uint64_t bseed = (seed ^ 0x42414C4C4D4F4545ULL) +
+                             (uint64_t)(p + 1u) * 0x9E3779B97F4A7C15ULL;
+            (void)wubu_ball_moe_ffn_init(lp + m->lo_ball_moe, &bmc, bseed);
         }
         if (m->lo_diff_lambda_attn != SIZE_MAX) {
             float *dl = lp + m->lo_diff_lambda_attn;
@@ -6897,6 +6977,9 @@ static size_t patch_last_tok(const uint8_t *tokens, size_t t, size_t P,
  * while wubu_curv_moe_load_probe is running). */
 static double *g_curv_moe_loads_out = NULL;
 static uint32_t g_curv_moe_loads_e = 0u;
+/* Optional per-layer routed-load reporter for the Ball-MoE FFN experts. */
+static double *g_ball_moe_loads_out = NULL;
+static uint32_t g_ball_moe_loads_e = 0u;
 
 /* Fill the mixture-of-curvature experts config/params view for layer p. */
 static int wubu_curv_moe_layer_setup(const WuBuModel *m, size_t p, size_t l,
@@ -8162,7 +8245,27 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             g_ffn_capture_rows[p] = have;
         }
-        if (m->cfg.curv_moe_experts > 0u) {
+        if (m->cfg.ball_moe_experts > 0u && m->lo_ball_moe != SIZE_MAX) {
+            WuBuBallMoEFfnCfg bmc;
+            wubu_ball_moe_cfg_view(&m->cfg, c, &bmc);
+            uint64_t bloads[64];
+            int brc = wubu_ball_moe_ffn_forward(&bmc,
+                                                (float *)(lp + m->lo_ball_moe),
+                                                xn2_l, TB, x_next, bloads);
+            if (brc == 0) {
+                for (size_t i = 0; i < TDb; i++)
+                    x_next[i] = x1_l[i] + g_bp_res_alpha * x_next[i];
+            } else {
+                for (size_t i = 0; i < TDb; i++) x_next[i] = x1_l[i];
+            }
+            if (brc == 0 && g_ball_moe_loads_out &&
+                g_ball_moe_loads_e == bmc.n_experts &&
+                p < (size_t)WUBU_MODEL_MAX_LAYERS) {
+                for (uint32_t ee = 0; ee < bmc.n_experts; ee++)
+                    g_ball_moe_loads_out[p * (size_t)bmc.n_experts + ee] +=
+                        (double)bloads[ee];
+            }
+        } else if (m->cfg.curv_moe_experts > 0u) {
             wubu_moe_capture_set_layer((uint32_t)l);
             WuBuCurvMoECfg moe_cfg;
             WuBuCurvMoEParams moe_par;
@@ -9584,7 +9687,18 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
 
-        if (m->cfg.curv_moe_experts > 0u) {
+        if (m->cfg.ball_moe_experts > 0u && m->lo_ball_moe != SIZE_MAX) {
+            WuBuBallMoEFfnCfg bmc;
+            wubu_ball_moe_cfg_view(&m->cfg, c, &bmc);
+            float *bdx = (float *)calloc(TDb, sizeof(float));
+            if (bdx && wubu_ball_moe_ffn_backward(&bmc, lp + m->lo_ball_moe,
+                                                   xn2_l, dx, TB, bdx,
+                                                   glp + m->lo_ball_moe) == 0) {
+                rmsnorm_bwd(x1_l, ln2, rrms2_l, bdx, dx, glp + m->lo_ln2,
+                            TB, D, m->cfg.fastpath);
+            }
+            free(bdx);
+        } else if (m->cfg.curv_moe_experts > 0u) {
             WuBuCurvMoECfg moe_cfg;
             WuBuCurvMoEParams moe_par;
             if (wubu_curv_moe_layer_setup(m, p, l, lp, &moe_cfg, &moe_par, c) == 0) {
@@ -11887,6 +12001,40 @@ int wubu_eval_bytes_ex(const WuBuModel *m,
     return 0;
 }
 
+int wubu_ball_moe_load_probe(const WuBuModel *m, const uint8_t *data, size_t data_len,
+                             int max_seqs, double *out_loads, size_t cap)
+{
+    if (!m || m->cfg.ball_moe_experts == 0u || !data || data_len < 3u || !out_loads)
+        return -1;
+    const uint32_t E = m->cfg.ball_moe_experts;
+    const size_t L = (size_t)m->cfg.n_layers;
+    if (L == 0u || cap < L * (size_t)E) return -1;
+    for (size_t i = 0; i < L * (size_t)E; i++) out_loads[i] = 0.0;
+    size_t T = wubu_effective_byte_window(&m->cfg);
+    if (data_len <= T + 1u) T = data_len - 1u;
+    if (T == 0u) return -1;
+    size_t n_seqs = (data_len - 1u) / T;
+    if (n_seqs < 1u) n_seqs = 1u;
+    if (max_seqs > 0 && (size_t)max_seqs < n_seqs) n_seqs = (size_t)max_seqs;
+    uint32_t loops = effective_loops(&m->cfg);
+    if (loops > WUBU_MODEL_MAX_LOOPS) loops = WUBU_MODEL_MAX_LOOPS;
+    float *scratch = NULL;
+    size_t scratch_cap = 0u;
+    g_ball_moe_loads_out = out_loads;
+    g_ball_moe_loads_e = E;
+    for (size_t i = 0; i < n_seqs; i++) {
+        size_t off = (n_seqs > 1u) ? (i * (data_len - T - 1u)) / (n_seqs - 1u) : 0u;
+        double bn2 = 0.0;
+        (void)seq_forward_backward_impl(m, data + off, T, loops, NULL, 0.0, &bn2, NULL,
+                                        &scratch, &scratch_cap, false, false, 0.0, false,
+                                        NULL, NULL, NULL, NULL, 1.0f);
+    }
+    free(scratch);
+    g_ball_moe_loads_out = NULL;
+    g_ball_moe_loads_e = 0u;
+    return 0;
+}
+
 int wubu_curv_moe_load_probe(const WuBuModel *m, const uint8_t *data, size_t data_len,
                              int max_seqs, double *out_loads, size_t cap)
 {
@@ -12324,6 +12472,21 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
     riem_cfg.max_tangent_norm = 0.0;
     riem_cfg.ball_margin = 1e-6;
     int riem_rc = 0;
+    const bool riem_mat = (m->cfg.riem_adam_matrices != 0u && m->cfg.euclidean_mode == 0u);
+    WuBuRiemAdamWRowsCfg riem_mat_cfg = riem_cfg;
+    riem_mat_cfg.weight_decay = weight_decay;
+    const size_t riem_D = (size_t)m->cfg.d_model;
+    const size_t riem_F = (size_t)m->cfg.d_ff;
+    WuBuModel *riem_m = m;
+    const double *riem_grad = grad;
+#define wubu_riem_matrix_range(cv_, off_, rows_, cols_, lr_)                     \
+    do {                                                                         \
+        int rrc_ = wubu_riem_adamw_rows_step((cv_),                              \
+            riem_m->params + (off_), riem_m->opt_m + (off_),                     \
+            riem_m->opt_v + (off_), riem_grad + (off_),                          \
+            (rows_), (cols_), (lr_), inv_bc1, inv_bc2, clip_scale, &riem_mat_cfg); \
+        if (rrc_ != 0 && riem_rc == 0) riem_rc = rrc_;                           \
+    } while (0)
     /* 1. Embedding table (no weight decay; also serves as tied lm_w when tie_embeddings!=0) */
     if (riem_rows) {
         int rrc = wubu_riem_adamw_rows_step(riem_c,
@@ -12363,9 +12526,15 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
         /* w_in, w_decay (wd, skip if muon) */
         if (!muon_active) {
             size_t len = m->lo_b_decay - m->lo_w_in;
-            wubu_adamw_range_simd(m->params + base + m->lo_w_in, m->opt_m + base + m->lo_w_in,
-                                  m->opt_v + base + m->lo_w_in, grad + base + m->lo_w_in, len,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+            if (riem_mat) {
+                wubu_riem_matrix_range(wubu_layer_curvature(m, (uint32_t)l),
+                                       base + m->lo_w_in, 2u * riem_D, riem_D,
+                                       lr * mup_width_scale);
+            } else {
+                wubu_adamw_range_simd(m->params + base + m->lo_w_in, m->opt_m + base + m->lo_w_in,
+                                      m->opt_v + base + m->lo_w_in, grad + base + m->lo_w_in, len,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+            }
         }
         /* b_decay (no wd) */
         wubu_adamw_range_simd(m->params + base + m->lo_b_decay, m->opt_m + base + m->lo_b_decay,
@@ -12374,10 +12543,16 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
                               clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
         /* w_out (wd, skip if muon) */
         if (!muon_active) {
-            wubu_adamw_range_simd(m->params + base + m->lo_w_out, m->opt_m + base + m->lo_w_out,
-                                  m->opt_v + base + m->lo_w_out, grad + base + m->lo_w_out,
-                                  m->lo_alpha_c - m->lo_w_out,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+            if (riem_mat) {
+                wubu_riem_matrix_range(wubu_layer_curvature(m, (uint32_t)l),
+                                       base + m->lo_w_out, riem_D, riem_D,
+                                       lr * mup_width_scale);
+            } else {
+                wubu_adamw_range_simd(m->params + base + m->lo_w_out, m->opt_m + base + m->lo_w_out,
+                                      m->opt_v + base + m->lo_w_out, grad + base + m->lo_w_out,
+                                      m->lo_alpha_c - m->lo_w_out,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+            }
         }
         /* alpha_c (decoupled curvature LR scale, or Riemannian Adam when riem_adam enabled: W2500-0538..0541) */
         if (riem_adam && m->cfg.euclidean_mode == 0u) {
@@ -12407,10 +12582,20 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
         /* w_gate, w_up, w_down (wd, skip if muon) */
         size_t ffn_end = m->lo_w_down + (size_t)m->cfg.d_model * (size_t)m->cfg.d_ff;
         if (!muon_active) {
-            wubu_adamw_range_simd(m->params + base + m->lo_w_gate, m->opt_m + base + m->lo_w_gate,
-                                  m->opt_v + base + m->lo_w_gate, grad + base + m->lo_w_gate,
-                                  ffn_end - m->lo_w_gate,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+            if (riem_mat) {
+                const double c_ffn = wubu_layer_curvature(m, (uint32_t)l);
+                wubu_riem_matrix_range(c_ffn, base + m->lo_w_gate, riem_F, riem_D,
+                                       lr * mup_width_scale);
+                wubu_riem_matrix_range(c_ffn, base + m->lo_w_up, riem_F, riem_D,
+                                       lr * mup_width_scale);
+                wubu_riem_matrix_range(c_ffn, base + m->lo_w_down, riem_D, riem_F,
+                                       lr * mup_width_scale);
+            } else {
+                wubu_adamw_range_simd(m->params + base + m->lo_w_gate, m->opt_m + base + m->lo_w_gate,
+                                      m->opt_v + base + m->lo_w_gate, grad + base + m->lo_w_gate,
+                                      ffn_end - m->lo_w_gate,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+            }
         }
         /* Optional attention, DeltaNet-2, and Wave 2A parameters in exact layout order */
         if (ffn_end < m->layer_stride) {
@@ -12424,9 +12609,15 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
                 /* w_q, w_k, w_v, w_o (wd; skipped for riemann-muon which orthogonalizes them) */
                 size_t attn_w_len = m->lo_alpha_c_attn - pos;
                 if (!use_riem_muon) {
-                    wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                          m->opt_v + base + pos, grad + base + pos, attn_w_len,
-                                          clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+                    if (riem_mat) {
+                        wubu_riem_matrix_range(wubu_layer_attn_curvature(m, (uint32_t)l),
+                                               base + pos, 4u * riem_D, riem_D,
+                                               lr * mup_width_scale);
+                    } else {
+                        wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                              m->opt_v + base + pos, grad + base + pos, attn_w_len,
+                                              clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+                    }
                 }
                 pos = m->lo_alpha_c_attn;
                 /* alpha_c_attn (decoupled curvature LR, no wd) */
@@ -12564,6 +12755,7 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
         }
     }
 #undef wubu_adamw_range_simd
+#undef wubu_riem_matrix_range
     return riem_rc;
 }
 
@@ -17556,6 +17748,14 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.moe_proto", l); ADD_TENSOR(nm, base + m->lo_moe_proto, n_e * D);
             snprintf(nm, sizeof(nm), "L%zu.moe_curv",  l); ADD_TENSOR(nm, base + m->lo_moe_curv,  n_e);
         }
+        if (m->lo_ball_moe != SIZE_MAX) {
+            WuBuBallMoEFfnCfg bmc;
+            wubu_ball_moe_cfg_view(&m->cfg, 1.0, &bmc);
+            WuBuBallMoEFfnLayout blay;
+            wubu_ball_moe_ffn_layout(&bmc, &blay);
+            snprintf(nm, sizeof(nm), "L%zu.ball_moe", l);
+            ADD_TENSOR(nm, base + m->lo_ball_moe, blay.total);
+        }
         if (m->lo_ssm_contraction_w != SIZE_MAX) {
             snprintf(nm, sizeof(nm), "L%zu.ssm.contraction_w", l); ADD_TENSOR(nm, base + m->lo_ssm_contraction_w, D);
             snprintf(nm, sizeof(nm), "L%zu.ssm.contraction_b", l); ADD_TENSOR(nm, base + m->lo_ssm_contraction_b, D);
@@ -17702,6 +17902,16 @@ static uint64_t wubu_config_fingerprint_impl(const WuBuConfig *cfg,
         h = fnv1a_update(h, &cfg->curv_moe_experts, sizeof(cfg->curv_moe_experts));
         h = fnv1a_update(h, &cfg->curv_moe_topk, sizeof(cfg->curv_moe_topk));
         h = fnv1a_update(h, &cfg->curv_moe_euclid, sizeof(cfg->curv_moe_euclid));
+    }
+    if (cfg->ball_moe_experts > 0u) {
+        h = fnv1a_update(h, &cfg->ball_moe_experts, sizeof(cfg->ball_moe_experts));
+        h = fnv1a_update(h, &cfg->ball_moe_topk, sizeof(cfg->ball_moe_topk));
+        h = fnv1a_update(h, &cfg->ball_moe_hidden, sizeof(cfg->ball_moe_hidden));
+        h = fnv1a_update(h, &cfg->ball_moe_shared, sizeof(cfg->ball_moe_shared));
+        h = fnv1a_update(h, &cfg->ball_moe_euclid, sizeof(cfg->ball_moe_euclid));
+        h = fnv1a_update(h, &cfg->ball_moe_temp, sizeof(cfg->ball_moe_temp));
+        h = fnv1a_update(h, &cfg->ball_moe_balance, sizeof(cfg->ball_moe_balance));
+        h = fnv1a_update(h, &cfg->ball_moe_bias_rate, sizeof(cfg->ball_moe_bias_rate));
     }
     if (cfg->lorentz_readout != 0u) {
         h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
@@ -18374,6 +18584,14 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "curv_moe_balance",   WUBU_KV_F32, &m->cfg.curv_moe_balance,  4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_curv_init", WUBU_KV_F32, &m->cfg.curv_moe_curv_init,4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_moe_bias_rate", WUBU_KV_F32, &m->cfg.curv_moe_bias_rate,4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_experts",   WUBU_KV_U32, &m->cfg.ball_moe_experts,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_topk",      WUBU_KV_U32, &m->cfg.ball_moe_topk,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_hidden",    WUBU_KV_U32, &m->cfg.ball_moe_hidden,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_shared",    WUBU_KV_U32, &m->cfg.ball_moe_shared,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_euclid",    WUBU_KV_U32, &m->cfg.ball_moe_euclid,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_temp",      WUBU_KV_F32, &m->cfg.ball_moe_temp,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_balance",   WUBU_KV_F32, &m->cfg.ball_moe_balance,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_moe_bias_rate", WUBU_KV_F32, &m->cfg.ball_moe_bias_rate,4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_router_bal",    WUBU_KV_F32, &m->cfg.curv_router_bal,   4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_router_curv_max", WUBU_KV_F32, &m->cfg.curv_router_curv_max, 4u, &n_kv);
     err |= bb_append_kv(&payload, "curv_router_curv_lo",  WUBU_KV_F32, &m->cfg.curv_router_curv_lo,  4u, &n_kv);
@@ -18790,6 +19008,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_ssm_mask_kv = false;
     bool     has_lorentz_readout_kv = false;
     bool     has_curv_moe_experts_kv = false;
+    bool     has_ball_moe_experts_kv = false;
     bool     has_curv_router_kv = false;
     bool     has_shell_scale_kv = false;
     bool     has_shell_spread_kv = false;
@@ -19016,6 +19235,14 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("curv_moe_topk"))         cfg.curv_moe_topk         = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_hidden"))       cfg.curv_moe_hidden       = u;
             else if (!override_cfg && MATCH_KEY("curv_moe_euclid"))       cfg.curv_moe_euclid       = u;
+            else if (!override_cfg && MATCH_KEY("ball_moe_experts")) {
+                has_ball_moe_experts_kv = true;
+                cfg.ball_moe_experts = u;
+            }
+            else if (!override_cfg && MATCH_KEY("ball_moe_topk"))         cfg.ball_moe_topk         = u;
+            else if (!override_cfg && MATCH_KEY("ball_moe_hidden"))       cfg.ball_moe_hidden       = u;
+            else if (!override_cfg && MATCH_KEY("ball_moe_shared"))       cfg.ball_moe_shared       = u;
+            else if (!override_cfg && MATCH_KEY("ball_moe_euclid"))       cfg.ball_moe_euclid       = u;
             else if (MATCH_KEY("curv_router")) {
                 has_curv_router_kv = true;
                 if (!override_cfg) cfg.curv_router = u;
@@ -19302,6 +19529,13 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             cfg.ball_hop_window = 0u;
             cfg.ball_hop_tau = 0.0f;
             cfg.ball_hop_geo = 0.0f;
+        }
+        if (!has_ball_moe_experts_kv) {
+            cfg.ball_moe_experts = 0u;
+            cfg.ball_moe_topk = 1u;
+            cfg.ball_moe_hidden = 0u;
+            cfg.ball_moe_shared = 0u;
+            cfg.ball_moe_euclid = 0u;
         }
         if (!has_geodesic_decode_kv || !has_ssm_mask_kv ||
             !has_curv_moe_experts_kv || !has_lorentz_readout_kv ||
@@ -20317,19 +20551,25 @@ int wubu_grow_depth(WuBuModel *m, uint32_t add_layers)
     memset(&grown, 0, sizeof(grown));
     if (wubu_init(&grown, &new_cfg, 1ULL) != 0) return -4;
 
-    const size_t V = m->cfg.vocab_size;
     const size_t D = m->cfg.d_model;
     const size_t F = m->cfg.d_ff;
 
-    /* Copy shared non-layer weights */
-    memcpy(grown.params + grown.off_emb,  m->params + m->off_emb,  V * D * sizeof(float));
-    memcpy(grown.params + grown.off_ln_f, m->params + m->off_ln_f, D * sizeof(float));
-    if (m->cfg.tie_embeddings == 0u && m->cfg.lm_rank == 0u && m->cfg.geodesic_decode == 0u) {
-        memcpy(grown.params + grown.off_lm_w, m->params + m->off_lm_w, V * D * sizeof(float));
+    /* Copy every shared non-layer weight: the prefix before the layer block
+     * and the whole tail after the existing layers, shifted past the new
+     * rows.  All-on designs (geodesic readout, Mobius projection, radial
+     * tower, ball flow, descriptors, ...) place shared parameters after the
+     * layers, so a selective copy silently re-randomizes them and breaks
+     * function-preserving depth growth. */
+    const size_t old_layers_end = m->off_layers + (size_t)m->cfg.n_layers * m->layer_stride;
+    const size_t new_layers_end = grown.off_layers + (size_t)new_cfg.n_layers * grown.layer_stride;
+    const size_t old_tail = m->n_params - old_layers_end;
+    const size_t new_tail = grown.n_params - new_layers_end;
+    if (grown.off_layers > 0u) {
+        memcpy(grown.params, m->params, (size_t)m->off_layers * sizeof(float));
     }
-    memcpy(grown.params + grown.off_lm_b, m->params + m->off_lm_b, V * sizeof(float));
-    if (m->off_geo_tau != SIZE_MAX && grown.off_geo_tau != SIZE_MAX) {
-        grown.params[grown.off_geo_tau] = m->params[m->off_geo_tau];
+    if (old_tail == new_tail && old_tail > 0u) {
+        memcpy(grown.params + new_layers_end, m->params + old_layers_end,
+               old_tail * sizeof(float));
     }
 
     /* Copy existing layers verbatim */
