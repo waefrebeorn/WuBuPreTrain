@@ -151,6 +151,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss7.8140 valBPC5.6206 dom fineweb5.4968 wubu_val5.7444 tok/s2297 commit daa40e3 live step60072 continuing
 - 2027-01-02: layer-transport merge (G5). Merged 9c31065b/f881a777 into main keeping main's all-on Lorentz/MLA/yarn paths: `max_bn2<=0` now uses the 1-1e-6 default guard and the integrated curvature gradient is clamp-exact (`wubu_dcurv_dalpha_layer`) on CPU hyp-rmsnorm/Einstein/RoPE and CUDA alpha-grad/hyp-rmsnorm/hyp-rope kernels. Registered the pre-existing unused EQ/GI/GK gates in `scripts/check_all_headers.sh` and deduped its gate manifest; `make -j2 wubu-fast`, `./scripts/check_all_headers.sh` (135 headers/146 gates), `test_wubu_space` 35/0, `test_all_designs_compose` 69/0, CUDA build and `scripts/wubu_gpu_link_check.sh` (17/17) all green. GPU A/B pending under needs-gpu.
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss7.8140 valBPC5.6206 dom fineweb5.4968 wubu_val5.7444 tok/s2297 commit daa40e3 live step60072 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss7.5308 valBPC5.6206 dom fineweb5.4968 wubu_val5.7444 tok/s1202 commit2483589d live step60480 continuing
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -162,25 +163,23 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate P (editing README.md, docs/ALL_DESIGNS_ON.md, src/wubu_model.c, tests/test_all_designs_on.c)
+- Fix failing gate P
 - Fix review findings: Hyperbolic tangent-space temporal convolution (editing src/wubu_gpu_kernels.cu, src/wubu_model.c, tests/test_wubu_tconv.c)
 - Fix review findings: Extend owner Riemannian AdamW to retained Poincare matrix parameters
-- Fix review findings: Wire the existing tangent-flow SwiGLU residual into the hidden path (editing scripts/check_all_headers.sh)
 - Wire owner Poincare barrier loss and curvature cosine annealing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c, src/wubu_space.c)
 - Fix review findings: Golden-ratio F-matrix fixed butterfly mixer
-- Fix review findings: Wire owner conformal-damped LR scheduling into the live optimizer (editing README.md, docs/LR_CONFORMAL_DAMP.md, include/wubu_model.h, include/wubu_opt.h, include/wubu_space.h)
+- Fix review findings: Wire owner conformal-damped LR scheduling into the live optimizer (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md)
 - Tune the live ball-SSM attention interleaving at matched tokens
 - Fix failing gate Z (editing src/wubu_model.c)
 - Use owner CTW entropy model for checkpoint weight compression (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
-- A/B owner hyperbolic Riemannian SGD with momentum for ball params (editing include/wubu_model.h, include/wubu_riemann_opt.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu)
-- Merkle-sealed exact corpus deduplication and train/val contamination gate (editing Makefile, include/wubu_model.h, include/wubu_nemo_opt.h, src/wubu_main.c, src/wubu_model.c)
-- Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore (editing Makefile, include/wubu_hive.h, include/wubu_model.h, src/wubu_hive.c, src/wubu_main.c)
+- A/B owner hyperbolic Riemannian SGD with momentum for ball params (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/AUDIO_BANDS_KODAK.md)
+- Merkle-sealed exact corpus deduplication and train/val contamination gate (editing Makefile, README.md, include/wubu_model.h, include/wubu_nemo_opt.h, scripts/check_all_headers.sh)
+- Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore
 - Wire the owner hyperbolic autoencoder as a shared-modality bottleneck (editing Makefile, include/wubu_omni.h, src/wubu_main.c, src/wubu_omni.c)
 - Wire owner linear-kernel attention for longer live context
 - Use owner geodesic vector quantization to pack embeddings/readout (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
-- swarm_l603_math_solovay_kitaev_orthogonal_init_fix: GOAL G1 | OUTCOME win | METRIC sk_ortho_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l612_math_register_group_fit_contract_fix: GOAL G3 | OUTCOME win | METRIC tiling_register_group_grouped_vs_wholerow 0.0 -> 256.0 (config now drives arithmetic; dead CUDA API removed) (worker-reported)
 - swarm_l608_math_holographic_soul_echo_resume_fix: GOAL G5 | OUTCOME win | METRIC holo_accum_review_defects 8 -> 0 (worker-reported)
 - swarm_l605_math_manifold_rd_quantizer_fix: GOAL G6 | OUTCOME neutral | METRIC rd_quant_review_defects 6 -> 0 (worker-reported)
@@ -190,6 +189,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l610_math_density_purity_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC purity_guard_review_defects 4 -> 0 (worker-reported)
 - swarm_l615_math_ball_moe_live_ffn_fix: GOAL G1 | OUTCOME neutral | METRIC ball_moe_review_defects_open 6 -> 0 (worker-reported)
 - swarm_l600_math_geodesic_mixup_fix: GOAL G1 | OUTCOME neutral | METRIC geodesic_mixup_reviewer_defects_open 5 -> 0 (worker-reported)
+- swarm_l614_math_tangent_flow_residual_fix: GOAL G1 | OUTCOME win | METRIC tangent_flow_review_defects_open 3 -> 0 (worker-reported)
 
 ## needs-gpu
 
