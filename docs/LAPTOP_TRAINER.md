@@ -41,3 +41,6 @@ longer runs a live trainer, Kaggle, or Colab training.
 - Any card that needs real training adds a line under `## needs-gpu` in
   `docs/NOW.md` with the exact command, commit, and flags.
 - Grok Bot reads issue #2 and `peers/hermes/` to turn trainer reports into fix cards.
+
+## Current handoff
+See `docs/HERMES_HANDOFF.md` for the current task order, the pre-resume self-check, and the open items.
