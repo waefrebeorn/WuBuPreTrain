@@ -1118,3 +1118,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: Gate AJ green again: the wizard-distill interior-ball guard projects offending embedding rows back inside the ball instead of discarding the whole Adam step, so all-on ball-VAE + geodesic decode no longer freezes teacher training (`docs/WIZARD_DISTILL.md`; agreement 1.0, cont 1.0, max_bn2 0.799996).
 
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
+- 2027-01-02: Gate FG green again: refreshed drifted `file:line` citations in `docs/math/SIGNAL_INVENTORY.md` and made the nested K-ball live-call check resolve the cited line instead of pinning a stale number.

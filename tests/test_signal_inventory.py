@@ -121,12 +121,23 @@ class SignalInventoryContractTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], "WIRED")
         self.assertIn("wubu_ball_ssm_nested_forward", rows[0]["live"])
-        self.assertIn("src/wubu_model.c:7049", rows[0]["live"])
         backward = [r for r in self.rows if "Nested SSM analytic backward" in r["construct"]]
         self.assertEqual(len(backward), 1)
         self.assertEqual(backward[0]["status"], "WIRED")
         self.assertIn("wubu_ball_ssm_nested_backward_full", backward[0]["live"])
-        self.assertIn("src/wubu_model.c:8367", backward[0]["live"])
+        for row, symbol in (
+            (rows[0], "wubu_ball_ssm_nested_forward"),
+            (backward[0], "wubu_ball_ssm_nested_backward_full"),
+        ):
+            match = re.search(
+                r"live call at\s*`((?:src|include)/[A-Za-z0-9_./-]+):(\d+)`",
+                row["live"],
+            )
+            self.assertIsNotNone(match, row["live"])
+            lines = (ROOT / match.group(1)).read_text(errors="replace").splitlines()
+            line_no = int(match.group(2))
+            self.assertLessEqual(line_no, len(lines), "%s:%d out of range" % (match.group(1), line_no))
+            self.assertIn(symbol, lines[line_no - 1])
 
     def test_live_call_refs_point_at_named_symbol(self):
         patterns = (
