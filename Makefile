@@ -2148,5 +2148,5 @@ mp2s_resume_gate: test_mp2s_resume_gate
 cuda_all_on_support: wubu-fast
 	@test -n "$(WUBU_NVCC)" || { echo "nvcc required for cuda_all_on_support"; exit 1; }
 	$(CC) -std=c11 -O2 -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -c tests/test_cuda_all_on_support.c -o /tmp/test_cuda_all_on_support.o
-	$(WUBU_NVCC) -std=c++17 /tmp/test_cuda_all_on_support.o $$(find obj/fast -name '*.o' ! -name '*backend_cuda*' ! -name '*main*') -lm -lpthread -o test_cuda_all_on_support
+	$(WUBU_NVCC) -std=c++17 /tmp/test_cuda_all_on_support.o $$(find obj/fast/src -name '*.o' ! -name '*main*') -lm -lpthread -o test_cuda_all_on_support
 	./test_cuda_all_on_support
