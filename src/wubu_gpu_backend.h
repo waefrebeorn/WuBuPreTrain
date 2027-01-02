@@ -75,6 +75,17 @@ typedef struct WuBuGpuGemmConfig {
     unsigned int tile_k;
 } WuBuGpuGemmConfig;
 
+/* G6 HPQ staged geodesic residual-VQ config. codebooks is [L, K, D] and every
+ * knob (stages, codewords, dimension, curvature, ball cap) is caller supplied. */
+typedef struct WuBuGpuHpqConfig {
+    int L;
+    int K;
+    int D;
+    float curvature;
+    float cap;
+    const float *codebooks;
+} WuBuGpuHpqConfig;
+
 typedef struct WuBuGpuBenchConfig {
     size_t batch;
     size_t dim;
@@ -248,6 +259,12 @@ int wubu_gpu_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
                                const float *x, const float *y, float *out,
                                size_t batch, size_t dim);
 
+/* G6 HPQ staged geodesic residual-VQ encode/decode (row layout [n, D]). */
+int wubu_gpu_hpq_encode_f32(const WuBuGpuHpqConfig *cfg, const float *pts,
+                            int n_vecs, int *codes);
+int wubu_gpu_hpq_decode_f32(const WuBuGpuHpqConfig *cfg, const int *codes,
+                            int n_vecs, float *pts);
+
 /* RMSNorm forward and backward. dw is accumulated (must be pre-zeroed). */
 int wubu_gpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
                          const float *x, const float *weight, float *out,
@@ -302,6 +319,10 @@ int wubu_cuda_logmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
 int wubu_cuda_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
                                 const float *x, const float *y, float *out,
                                 size_t batch, size_t dim);
+int wubu_cuda_hpq_encode_f32(const WuBuGpuHpqConfig *cfg, const float *pts,
+                             int n_vecs, int *codes);
+int wubu_cuda_hpq_decode_f32(const WuBuGpuHpqConfig *cfg, const int *codes,
+                             int n_vecs, float *pts);
 int wubu_cuda_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
                           const float *x, const float *weight, float *out,
                           float *rrms_out, size_t batch, size_t dim);

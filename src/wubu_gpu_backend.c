@@ -6,6 +6,7 @@
  * cleanly reports the CPU fallback.
  */
 #include "wubu_gpu_backend.h"
+#include "wubu_hpq.h"
 
 #include <float.h>
 #include <math.h>
@@ -834,6 +835,57 @@ int wubu_gpu_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
     }
 #endif
     return cpu_poincare_dist_f32(cfg, x, y, out, batch, dim);
+}
+
+int wubu_gpu_hpq_encode_f32(const WuBuGpuHpqConfig *cfg, const float *pts,
+                            int n_vecs, int *codes)
+{
+    if (!cfg || !cfg->codebooks || !pts || !codes || n_vecs <= 0 ||
+        cfg->L <= 0 || cfg->K <= 0 || cfg->D <= 0) return -1;
+    if (!(cfg->curvature > 1e-12f) || !(cfg->cap > 0.0f)) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_hpq_encode_f32(cfg, pts, n_vecs, codes);
+    }
+#endif
+    WuBuHPQ q;
+    q.L = cfg->L;
+    q.K = cfg->K;
+    q.D = cfg->D;
+    q.c = cfg->curvature;
+    q.cap = cfg->cap;
+    q.codebooks = (float *)cfg->codebooks;
+    for (int i = 0; i < n_vecs; i++) {
+        if (wubu_hpq_encode(&q, pts + (size_t)i * (size_t)cfg->D,
+                            codes + (size_t)i * (size_t)cfg->L) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int wubu_gpu_hpq_decode_f32(const WuBuGpuHpqConfig *cfg, const int *codes,
+                            int n_vecs, float *pts)
+{
+    if (!cfg || !cfg->codebooks || !codes || !pts || n_vecs <= 0 ||
+        cfg->L <= 0 || cfg->K <= 0 || cfg->D <= 0) return -1;
+    if (!(cfg->curvature > 1e-12f) || !(cfg->cap > 0.0f)) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_hpq_decode_f32(cfg, codes, n_vecs, pts);
+    }
+#endif
+    WuBuHPQ q;
+    q.L = cfg->L;
+    q.K = cfg->K;
+    q.D = cfg->D;
+    q.c = cfg->curvature;
+    q.cap = cfg->cap;
+    q.codebooks = (float *)cfg->codebooks;
+    for (int i = 0; i < n_vecs; i++) {
+        wubu_hpq_decode(&q, codes + (size_t)i * (size_t)cfg->L,
+                        pts + (size_t)i * (size_t)cfg->D);
+    }
+    return 0;
 }
 
 int wubu_gpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,

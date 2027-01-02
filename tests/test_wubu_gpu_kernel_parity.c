@@ -12,6 +12,7 @@
 #include "../src/wubu_gpu_backend.h"
 #include "../src/wubu_gpu_kernel_math.h"
 #include "../include/wubu_model.h"
+#include "../include/wubu_hpq.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1210,6 +1211,62 @@ static void test_entail_cone_cap_parity(void)
     check_parity("entail_cone_cap", ref, got, 2 * D);
 }
 
+static void test_hpq_parity(void)
+{
+    enum { N = 24, D = 3, L = 4, K = 16 };
+    float *pts = (float *)calloc((size_t)N * D, sizeof(float));
+    CHECK(pts != NULL);
+    unsigned int st = 991u;
+    for (int i = 0; i < N * D; i++) pts[i] = rng_unit(&st);
+
+    WuBuHPQ q;
+    CHECK(wubu_hpq_build(pts, N, D, L, K, 0.1f, 0.999f, 4, 3u, &q) == 0);
+    int *codes_ref = (int *)calloc((size_t)N * L, sizeof(int));
+    int *codes_gpu = (int *)calloc((size_t)N * L, sizeof(int));
+    for (int i = 0; i < N; i++)
+        CHECK(wubu_hpq_encode(&q, pts + (size_t)i * D,
+                              codes_ref + (size_t)i * L) == 0);
+
+    WuBuGpuHpqConfig cfg;
+    cfg.L = q.L;
+    cfg.K = q.K;
+    cfg.D = q.D;
+    cfg.curvature = q.c;
+    cfg.cap = q.cap;
+    cfg.codebooks = q.codebooks;
+    CHECK(wubu_gpu_hpq_encode_f32(&cfg, pts, N, codes_gpu) == 0);
+    int same = 1;
+    for (int i = 0; i < N * L; i++)
+        if (codes_ref[i] != codes_gpu[i]) same = 0;
+    CHECK(same);
+
+    float *rec_ref = (float *)calloc((size_t)N * D, sizeof(float));
+    float *rec_gpu = (float *)calloc((size_t)N * D, sizeof(float));
+    float *rec_km = (float *)calloc((size_t)N * D, sizeof(float));
+    for (int i = 0; i < N; i++)
+        wubu_hpq_decode(&q, codes_ref + (size_t)i * L, rec_ref + (size_t)i * D);
+    CHECK(wubu_gpu_hpq_decode_f32(&cfg, codes_gpu, N, rec_gpu) == 0);
+    check_parity("hpq_decode", rec_ref, rec_gpu, (size_t)N * D);
+
+    for (int i = 0; i < N; i++) {
+        float resid[8];
+        int codes[8];
+        wubu_kmath_hpq_encode(q.codebooks, q.L, q.K, q.D, q.c, q.cap,
+                              pts + (size_t)i * D, codes, resid);
+        wubu_kmath_hpq_decode(q.codebooks, q.L, q.K, q.D, q.cap, codes,
+                              rec_km + (size_t)i * D);
+    }
+    check_parity("hpq_kmath_decode", rec_ref, rec_km, (size_t)N * D);
+
+    wubu_hpq_free(&q);
+    free(pts);
+    free(codes_ref);
+    free(codes_gpu);
+    free(rec_ref);
+    free(rec_gpu);
+    free(rec_km);
+}
+
 int main(void)
 {
     CHECK(wubu_gpu_global_init() == 0);
@@ -1230,6 +1287,7 @@ int main(void)
     test_delta_grads();
     test_multihop_ball_contract_bwd();
     test_entail_cone_cap_parity();
+    test_hpq_parity();
 
     wubu_gpu_global_shutdown();
 

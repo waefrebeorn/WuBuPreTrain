@@ -234,6 +234,32 @@ __global__ void wubu_poincare_dist_kernel(const float *x, const float *y, float 
     }
 }
 
+/* G6 HPQ staged geodesic residual-VQ: one thread per latent vector. */
+#define WUBU_HPQ_KERNEL_MAX_D 256
+
+__global__ void wubu_hpq_encode_kernel(const float *codebooks, int L, int K,
+                                       int D, float c_in, float cap,
+                                       const float *pts, int *codes, int n)
+{
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float resid[WUBU_HPQ_KERNEL_MAX_D];
+    wubu_kmath_hpq_encode(codebooks, L, K, D, c_in, cap,
+                          pts + (size_t)i * (size_t)D,
+                          codes + (size_t)i * (size_t)L, resid);
+}
+
+__global__ void wubu_hpq_decode_kernel(const float *codebooks, int L, int K,
+                                       int D, float cap, const int *codes,
+                                       float *pts, int n)
+{
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    wubu_kmath_hpq_decode(codebooks, L, K, D, cap,
+                          codes + (size_t)i * (size_t)L,
+                          pts + (size_t)i * (size_t)D);
+}
+
 __global__ void wubu_rmsnorm_kernel(const float *x, const float *weight, float *out,
                                     float *rrms_out, size_t dim, float eps)
 {
@@ -685,6 +711,76 @@ cleanup:
     if (d_x) cudaFree(d_x);
     if (d_y) cudaFree(d_y);
     if (d_o) cudaFree(d_o);
+    return rc;
+}
+
+extern "C" int wubu_cuda_hpq_encode_f32(const WuBuGpuHpqConfig *cfg,
+                                        const float *pts, int n_vecs, int *codes)
+{
+    if (!cfg || !cfg->codebooks || !pts || !codes || n_vecs <= 0) return -1;
+    if (cfg->L <= 0 || cfg->K <= 0 || cfg->D <= 0 ||
+        cfg->D > WUBU_HPQ_KERNEL_MAX_D) return -1;
+    if (!(cfg->curvature > 1e-12f) || !(cfg->cap > 0.0f)) return -1;
+    size_t cb_n = (size_t)cfg->L * (size_t)cfg->K * (size_t)cfg->D;
+    size_t pt_n = (size_t)n_vecs * (size_t)cfg->D;
+    size_t code_n = (size_t)n_vecs * (size_t)cfg->L;
+    float *d_cb = nullptr, *d_pts = nullptr;
+    int *d_codes = nullptr;
+    int rc = -1;
+    if (cuda_alloc_h2d(&d_cb, cfg->codebooks, cb_n) != 0) goto cleanup;
+    if (cuda_alloc_h2d(&d_pts, pts, pt_n) != 0) goto cleanup;
+    if (cudaMalloc(&d_codes, code_n * sizeof(int)) != cudaSuccess) goto cleanup;
+    {
+        int threads = 128;
+        int blocks = (n_vecs + threads - 1) / threads;
+        wubu_hpq_encode_kernel<<<blocks, threads>>>(
+            d_cb, cfg->L, cfg->K, cfg->D, cfg->curvature, cfg->cap,
+            d_pts, d_codes, n_vecs);
+    }
+    if (cuda_launch_checked() != 0) goto cleanup;
+    if (cuda_sync_checked() != 0) goto cleanup;
+    if (cudaMemcpy(codes, d_codes, code_n * sizeof(int),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) goto cleanup;
+    rc = 0;
+cleanup:
+    if (d_cb) cudaFree(d_cb);
+    if (d_pts) cudaFree(d_pts);
+    if (d_codes) cudaFree(d_codes);
+    return rc;
+}
+
+extern "C" int wubu_cuda_hpq_decode_f32(const WuBuGpuHpqConfig *cfg,
+                                        const int *codes, int n_vecs, float *pts)
+{
+    if (!cfg || !cfg->codebooks || !codes || !pts || n_vecs <= 0) return -1;
+    if (cfg->L <= 0 || cfg->K <= 0 || cfg->D <= 0 ||
+        cfg->D > WUBU_HPQ_KERNEL_MAX_D) return -1;
+    if (!(cfg->cap > 0.0f)) return -1;
+    size_t cb_n = (size_t)cfg->L * (size_t)cfg->K * (size_t)cfg->D;
+    size_t pt_n = (size_t)n_vecs * (size_t)cfg->D;
+    size_t code_n = (size_t)n_vecs * (size_t)cfg->L;
+    float *d_cb = nullptr, *d_pts = nullptr;
+    int *d_codes = nullptr;
+    int rc = -1;
+    if (cuda_alloc_h2d(&d_cb, cfg->codebooks, cb_n) != 0) goto cleanup;
+    if (cudaMalloc(&d_codes, code_n * sizeof(int)) != cudaSuccess) goto cleanup;
+    if (cudaMemcpy(d_codes, codes, code_n * sizeof(int),
+                   cudaMemcpyHostToDevice) != cudaSuccess) goto cleanup;
+    if (cudaMalloc(&d_pts, pt_n * sizeof(float)) != cudaSuccess) goto cleanup;
+    {
+        int threads = 128;
+        int blocks = (n_vecs + threads - 1) / threads;
+        wubu_hpq_decode_kernel<<<blocks, threads>>>(
+            d_cb, cfg->L, cfg->K, cfg->D, cfg->cap, d_codes, d_pts, n_vecs);
+    }
+    if (cuda_launch_checked() != 0) goto cleanup;
+    if (cuda_sync_checked() != 0) goto cleanup;
+    if (cuda_copy_d2h(pts, d_pts, pt_n) != 0) goto cleanup;
+    rc = 0;
+cleanup:
+    if (d_cb) cudaFree(d_cb);
+    if (d_pts) cudaFree(d_pts);
+    if (d_codes) cudaFree(d_codes);
     return rc;
 }
 
