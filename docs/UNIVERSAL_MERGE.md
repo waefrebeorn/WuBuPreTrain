@@ -233,3 +233,5 @@ exits 3 on REJECT).
   space.
 
 - Gate FB (2027-01-01): shape-agnostic width resampling infers the width-dependent shapes of the all-designs-on tensors (`geo_tau`, `lorentz_mix`, `lorentz_scale`, `flow_w`/`flow_b`/`flow_wt`, `L*.nest_rot`, `L*.moe_proto`, `L*.moe_curv`, `L*.curv_router`, `L*.ssm.nested_curv`/`nested_gate`) so width-mismatched merges of live checkpoints resample instead of failing closed as `tensor_axis_ambiguous`.
+
+- Gate FB (2027-01-02): the live all-designs-on defaults emit four more width-dependent tensors — `mobius_proj` (d_model vector), `radial_proj`/`radial_pos` (d_model-by-levels and ctx_len-by-levels maps) and the packed per-layer `L*.tangent_flow`/`L*.nest_desc` blocks — so `infer_tensor_shape` now covers them (packed blocks stay `(1, n)` and reject counts that do not match their pack formula) and the axis unit test pins each one; Gate FB is green again (`test_universal_merge.py` 106 passed, `test_peer_sync.py` 41 passed).

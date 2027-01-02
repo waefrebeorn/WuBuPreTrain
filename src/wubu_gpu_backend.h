@@ -75,6 +75,17 @@ typedef struct WuBuGpuGemmConfig {
     unsigned int tile_k;
 } WuBuGpuGemmConfig;
 
+/* G6 HPQ staged geodesic residual-VQ config. codebooks is [L, K, D] and every
+ * knob (stages, codewords, dimension, curvature, ball cap) is caller supplied. */
+typedef struct WuBuGpuHpqConfig {
+    int L;
+    int K;
+    int D;
+    float curvature;
+    float cap;
+    const float *codebooks;
+} WuBuGpuHpqConfig;
+
 typedef struct WuBuGpuBenchConfig {
     size_t batch;
     size_t dim;
@@ -251,6 +262,23 @@ int wubu_gpu_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
                                const float *x, const float *y, float *out,
                                size_t batch, size_t dim);
 
+/* G6 HPQ staged geodesic residual-VQ encode/decode (row layout [n, D]). */
+int wubu_gpu_hpq_encode_f32(const WuBuGpuHpqConfig *cfg, const float *pts,
+                            int n_vecs, int *codes);
+int wubu_gpu_hpq_decode_f32(const WuBuGpuHpqConfig *cfg, const int *codes,
+                            int n_vecs, float *pts);
+
+/* Single-token hyperbolic KV decode: scores softmax(-d_c(q,k)/tau) over
+ * n_slots cached keys and returns the weighted gyromidpoint of the values.
+ * Arrays are [n_slots, n_heads, d_head]; out is [n_heads, d_head]. */
+int wubu_gpu_hyp_kv_attend_f32(const float *q, const float *k, const float *v,
+                               size_t n_slots, size_t n_heads, size_t d_head,
+                               float curvature, float tau,
+                               float *out, float *out_bn2);
+/* Number of dispatched hyperbolic KV decode calls (CPU oracle + CUDA kernel).
+ * Used by the live-path wiring gate; the counter only ever increases. */
+unsigned long wubu_gpu_hyp_kv_attend_calls(void);
+
 /* RMSNorm forward and backward. dw is accumulated (must be pre-zeroed). */
 int wubu_gpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
                          const float *x, const float *weight, float *out,
@@ -305,6 +333,10 @@ int wubu_cuda_logmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
 int wubu_cuda_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
                                 const float *x, const float *y, float *out,
                                 size_t batch, size_t dim);
+int wubu_cuda_hpq_encode_f32(const WuBuGpuHpqConfig *cfg, const float *pts,
+                             int n_vecs, int *codes);
+int wubu_cuda_hpq_decode_f32(const WuBuGpuHpqConfig *cfg, const int *codes,
+                             int n_vecs, float *pts);
 int wubu_cuda_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
                           const float *x, const float *weight, float *out,
                           float *rrms_out, size_t batch, size_t dim);

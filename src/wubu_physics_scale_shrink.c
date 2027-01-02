@@ -89,6 +89,12 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
 
     WuBuConfig nc = m->cfg;
     nc.d_ff = new_d_ff;
+    if (nc.curv_moe_hidden > 0u) {
+        if (nc.curv_moe_experts > 1u && (new_d_ff % nc.curv_moe_experts) == 0u)
+            nc.curv_moe_hidden = new_d_ff / nc.curv_moe_experts;
+        else
+            nc.curv_moe_hidden = 0u;
+    }
     if (wubu_validate_config(&nc, NULL, 0u) != 0) return -4;
     WuBuModel built;
     memset(&built, 0, sizeof(built));

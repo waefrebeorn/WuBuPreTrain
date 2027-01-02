@@ -123,3 +123,19 @@ fields), mirroring the legacy / pre-ball-hops / pre-SSM / pre-MLA / pre-hops
 fallbacks.  `tests/test_ckpt_grow_migrate.py` pins that an eval of a
 checkpoint rewritten to the pre-aux-losses hash loads and scores.  No
 threshold was moved: a genuinely mismatched config still returns `-6`.
+
+## Save creates missing parent directories (Gate EG)
+
+`wubu_save` now creates missing parent directories for its target path.  In a
+clean checkout the default save path `checkpoints/wubu.wubu` has no directory
+(`checkpoints/` is gitignored and only the daemon ran `mkdir -p`), so the
+atomic save silently failed and the durable Hebbian ledger commit added in
+`90dea431` then failed the resume run with `rc=1`.  Gate EG's
+`test_migration_rejects_corrupt_right_sized_optimizer` resumes a migrated
+checkpoint without `--save` and hit exactly that.  The fix is in the writer, so
+every caller (default path, `--save`, dual-slot, physics-scale) gets the same
+behaviour; `tests/test_ckpt_grow_migrate.py` adds
+`test_save_creates_missing_parent_directories` to pin it.  Gate GK, which the
+merge port added to `scripts/wubu_regression_eval.sh`, is also registered in
+the `GATE_ORDER`/`SCHEDULE_ORDER` lists and the `scripts/check_all_headers.sh`
+manifest so the header gate no longer reports gate drift.

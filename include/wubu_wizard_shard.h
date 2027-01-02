@@ -78,11 +78,11 @@ void wubu_shard_validation_report_init(WuBuShardValidationReport *report);
 uint32_t    wubu_shard_dtype_size(WuBuShardDtype dt);
 const char *wubu_shard_dtype_name(WuBuShardDtype dt);
 
-/* Exact BF16/F16 <-> F32 conversions (round-to-nearest-even encode). */
+/* Exact BF16/F16 <-> F32 conversions (round-to-nearest-even encode).  The f16
+ * ladder is owned by wubu_f16_bits.h (shared with WuBuRegister). */
+#include "wubu_f16_bits.h"
 float    wubu_bf16_to_f32(uint16_t bits);
 uint16_t wubu_f32_to_bf16(float f);
-float    wubu_f16_to_f32(uint16_t bits);
-uint16_t wubu_f32_to_f16(float f);
 
 /* Parse a safetensors header (8-byte LE header_len + JSON tensor table). */
 int  wubu_shard_parse_header_buf(const uint8_t *buf, size_t len, WuBuShard *out);

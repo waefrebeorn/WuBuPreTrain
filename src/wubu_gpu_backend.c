@@ -6,6 +6,8 @@
  * cleanly reports the CPU fallback.
  */
 #include "wubu_gpu_backend.h"
+#include "wubu_hpq.h"
+#include "wubu_hyp_kv.h"
 
 #include <float.h>
 #include <math.h>
@@ -834,6 +836,104 @@ int wubu_gpu_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
     }
 #endif
     return cpu_poincare_dist_f32(cfg, x, y, out, batch, dim);
+}
+
+int wubu_gpu_hpq_encode_f32(const WuBuGpuHpqConfig *cfg, const float *pts,
+                            int n_vecs, int *codes)
+{
+    if (!cfg || !cfg->codebooks || !pts || !codes || n_vecs <= 0 ||
+        cfg->L <= 0 || cfg->K <= 0 || cfg->D <= 0) return -1;
+    if (!(cfg->curvature > 1e-12f) || !(cfg->cap > 0.0f)) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_hpq_encode_f32(cfg, pts, n_vecs, codes);
+    }
+#endif
+    WuBuHPQ q;
+    q.L = cfg->L;
+    q.K = cfg->K;
+    q.D = cfg->D;
+    q.c = cfg->curvature;
+    q.cap = cfg->cap;
+    q.codebooks = (float *)cfg->codebooks;
+    for (int i = 0; i < n_vecs; i++) {
+        if (wubu_hpq_encode(&q, pts + (size_t)i * (size_t)cfg->D,
+                            codes + (size_t)i * (size_t)cfg->L) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int wubu_gpu_hpq_decode_f32(const WuBuGpuHpqConfig *cfg, const int *codes,
+                            int n_vecs, float *pts)
+{
+    if (!cfg || !cfg->codebooks || !codes || !pts || n_vecs <= 0 ||
+        cfg->L <= 0 || cfg->K <= 0 || cfg->D <= 0) return -1;
+    if (!(cfg->curvature > 1e-12f) || !(cfg->cap > 0.0f)) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_hpq_decode_f32(cfg, codes, n_vecs, pts);
+    }
+#endif
+    WuBuHPQ q;
+    q.L = cfg->L;
+    q.K = cfg->K;
+    q.D = cfg->D;
+    q.c = cfg->curvature;
+    q.cap = cfg->cap;
+    q.codebooks = (float *)cfg->codebooks;
+    for (int i = 0; i < n_vecs; i++) {
+        wubu_hpq_decode(&q, codes + (size_t)i * (size_t)cfg->L,
+                        pts + (size_t)i * (size_t)cfg->D);
+    }
+    return 0;
+}
+
+#if defined(WUBU_USE_CUDA)
+extern int wubu_cuda_hyp_kv_attend_f32(const float *q, const float *k,
+                                       const float *v, size_t n_slots,
+                                       size_t n_heads, size_t d_head,
+                                       float curvature, float tau,
+                                       float *out, float *out_bn2);
+#endif
+
+static unsigned long g_hyp_kv_attend_calls = 0u;
+
+unsigned long wubu_gpu_hyp_kv_attend_calls(void)
+{
+    return g_hyp_kv_attend_calls;
+}
+
+int wubu_gpu_hyp_kv_attend_f32(const float *q, const float *k, const float *v,
+                               size_t n_slots, size_t n_heads, size_t d_head,
+                               float curvature, float tau,
+                               float *out, float *out_bn2)
+{
+    if (!q || !k || !v || !out || n_slots == 0u || n_heads == 0u ||
+        d_head == 0u) {
+        return -1;
+    }
+    if (!(curvature > 0.0f) || !isfinite(curvature)) return -1;
+    if (!(tau > 0.0f) || !isfinite(tau)) return -1;
+    g_hyp_kv_attend_calls++;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_hyp_kv_attend_f32(q, k, v, n_slots, n_heads, d_head,
+                                           curvature, tau, out, out_bn2);
+    }
+#endif
+    size_t n = n_heads * d_head;
+    double *tmp = (double *)malloc(n * sizeof(double));
+    if (!tmp) return -1;
+    double worst = 0.0;
+    int rc = wubu_hyp_kv_attend_dense(q, k, v, n_slots, n_heads, d_head,
+                                      (double)curvature, (double)tau, tmp, &worst);
+    if (rc == 0) {
+        for (size_t i = 0u; i < n; i++) out[i] = (float)tmp[i];
+    }
+    free(tmp);
+    if (out_bn2) *out_bn2 = (float)worst;
+    return rc;
 }
 
 int wubu_gpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,

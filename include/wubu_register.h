@@ -16,11 +16,22 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "wubu_plato_key.h"
+#include "wubu_f16_bits.h"
 
-uint32_t wubu_f32_bits_from_f16(uint16_t h);
-uint16_t wubu_f16_from_f32_bits(uint32_t f);
-float    wubu_f16_to_f32(uint16_t h);
-uint16_t wubu_f32_to_f16(float x);
+/* The integer f16 ladder (careful + branchless fast encoder, f64/f128 ladder,
+ * byte-order helpers and 8-lane widen/pack) is owned by wubu_f16_bits.h. */
+
+/* Runtime toggle for the branchless f16 conversion ladder on the register hot
+ * path (live CLI flag --f16-register).  Thread-local so concurrent models never
+ * race; set once at wubu_init() from WuBuConfig.f16_register (default on per
+ * all-designs-on).  The slow careful path remains for control runs and is
+ * bit-identical. */
+void wubu_register_set_f16_fast(bool on);
+bool wubu_register_f16_fast(void);
+
+/* 8-lane runtime-dispatched f16 widen/pack (F16C when CPU supports it). */
+void wubu_f16_widen8_dispatch(const uint16_t in[8], float out[8]);
+void wubu_f16_pack8_dispatch(const float in[8], uint16_t out[8]);
 
 /* 4-lane f16 in uint64_t */
 uint64_t wubu_reg_pack4_f16(const float in[4]);

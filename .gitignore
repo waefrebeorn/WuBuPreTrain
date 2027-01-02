@@ -124,3 +124,7 @@ test_ssm_schedule_mask
 test_ssm_schedule_mask_san
 test_ssm_schedule_mask_ubsan
 test_ssm_schedule_mask_tsan
+test_audio_bands_kodak
+test_audio_bands_kodak_san
+test_audio_bands_kodak_ubsan
+test_audio_bands_kodak_tsan
