@@ -24,6 +24,7 @@
 #include "wubu_curv_router.h"
 #include "wubu_euclidparam.h"
 #include "wubu_gpu_kernel_math.h"
+#include "wubu_radial_tower.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -3097,6 +3098,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.per_head_curv = 0u;
     c.hyp_rmsnorm = 1u;
     c.hyp_rope = 1u;
+    c.radial_tower = WUBU_RADIAL_TOWER_FEATURE;
+    c.radial_tower_levels = 4u;
     c.adaptive_tangent_beta = 0u;
     c.orth_inject = 0u;
     c.res_init_scale = 0u;
@@ -3572,6 +3575,22 @@ static void compute_layout(WuBuModel *m)
     m->off_flow_w  = off; off += D * D;
     m->off_flow_b  = off; off += D;
     m->off_flow_wt = off; off += D;
+    if (m->cfg.radial_tower == WUBU_RADIAL_TOWER_FEATURE ||
+        m->cfg.radial_tower == WUBU_RADIAL_TOWER_LEARNED) {
+        uint32_t rl = m->cfg.radial_tower_levels;
+        if (rl == 0u) rl = 4u;
+        if (rl > WUBU_RADIAL_TOWER_MAX_LEVELS) rl = WUBU_RADIAL_TOWER_MAX_LEVELS;
+        m->off_radial_proj = off; off += D * (size_t)rl;
+        if (m->cfg.radial_tower == WUBU_RADIAL_TOWER_LEARNED) {
+            m->off_radial_pos = off;
+            off += (size_t)(m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 1u) * (size_t)rl;
+        } else {
+            m->off_radial_pos = SIZE_MAX;
+        }
+    } else {
+        m->off_radial_proj = SIZE_MAX;
+        m->off_radial_pos  = SIZE_MAX;
+    }
 
     if (m->cfg.n_loops > 1u && m->cfg.loop_attn_res != 0u) {
         m->off_loop_res_w = off; off += (size_t)m->cfg.n_loops;
@@ -3699,6 +3718,13 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         m->cfg.ball_flow_noise = 0.05f;
     if (m->cfg.ngram_buckets > WUBU_MODEL_MAX_NGRAM_BUCKETS)
         m->cfg.ngram_buckets = WUBU_MODEL_MAX_NGRAM_BUCKETS;
+    if (m->cfg.radial_tower > WUBU_RADIAL_TOWER_LEARNED)
+        m->cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
+    if (m->cfg.radial_tower != WUBU_RADIAL_TOWER_OFF) {
+        if (m->cfg.radial_tower_levels == 0u) m->cfg.radial_tower_levels = 4u;
+        if (m->cfg.radial_tower_levels > WUBU_RADIAL_TOWER_MAX_LEVELS)
+            m->cfg.radial_tower_levels = WUBU_RADIAL_TOWER_MAX_LEVELS;
+    }
     if (m->cfg.patch_size == 0u) m->cfg.patch_size = 1u;
     if (m->cfg.patch_size > WUBU_MODEL_MAX_PATCH_SIZE) m->cfg.patch_size = WUBU_MODEL_MAX_PATCH_SIZE;
     if (m->cfg.patch_mode > 1u) m->cfg.patch_mode = 1u;
@@ -4153,6 +4179,20 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (mix0 == 0.0f || !isfinite(mix0)) mix0 = -6.0f;
         m->params[m->off_lorentz_mix]   = mix0;
         m->params[m->off_lorentz_scale] = 1.0f;
+    }
+    if (m->off_radial_proj != SIZE_MAX) {
+        uint32_t rl = m->cfg.radial_tower_levels;
+        if (rl == 0u) rl = 4u;
+        if (rl > WUBU_RADIAL_TOWER_MAX_LEVELS) rl = WUBU_RADIAL_TOWER_MAX_LEVELS;
+        float *rp = m->params + m->off_radial_proj;
+        for (size_t i = 0; i < D * (size_t)rl; i++)
+            rp[i] = (float)(rng_normal(&rng) * s_d * 0.5);
+        if (m->off_radial_pos != SIZE_MAX) {
+            float *rpos = m->params + m->off_radial_pos;
+            const size_t n_rp = (size_t)(m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 1u) * (size_t)rl;
+            for (size_t i = 0; i < n_rp; i++)
+                rpos[i] = (float)(rng_normal(&rng) * 0.02);
+        }
     }
 
     /* Multi-Token Prediction auxiliary heads (DeepSeek-V3 style sequential MTP) */
@@ -6801,6 +6841,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const bool emb_norm_on = (m->cfg.emb_unit_norm != 0u);
     const bool bigram_on = (m->cfg.bigram_emb != 0u && m->off_bigram_emb != SIZE_MAX);
     const bool ngram_on = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
+    const bool radial_on = ((m->cfg.radial_tower == WUBU_RADIAL_TOWER_FEATURE ||
+                             m->cfg.radial_tower == WUBU_RADIAL_TOWER_LEARNED) &&
+                            m->off_radial_proj != SIZE_MAX);
+    const bool radial_pos_on = (m->cfg.radial_tower == WUBU_RADIAL_TOWER_LEARNED &&
+                                m->off_radial_pos != SIZE_MAX);
     const bool patch_pool_on = (patch_mode && m->cfg.patch_attn_pool != 0u && m->off_patch_pool_w != SIZE_MAX);
     const bool readout_exp_on = (m->cfg.conf_readout_exp != 0.0f);
     const bool curv_delta_on = (m->cfg.curv_delta_res != 0u);
@@ -7256,6 +7301,14 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 size_t wlen = t + 1u - wstart;
                 if (wlen > 4u) wlen = 4u;
                 ngram_forward_add_f32(m, tokens + wstart, wlen, dst);
+            }
+            if (radial_on) {
+                wubu_radial_tower_add_fwd(m->cfg.radial_tower, D,
+                                          m->cfg.radial_tower_levels,
+                                          (size_t)m->cfg.ctx_len,
+                                          m->params + m->off_radial_proj,
+                                          radial_pos_on ? (m->params + m->off_radial_pos) : NULL,
+                                          t, dst);
             }
         }
     }
@@ -10246,6 +10299,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
             } else {
                 wubu_emb_grad_accum(m, (size_t)tokens[t], dxt, NULL, grad_accum, D);
+            }
+            if (radial_on) {
+                wubu_radial_tower_add_bwd(m->cfg.radial_tower, D,
+                                          m->cfg.radial_tower_levels,
+                                          (size_t)m->cfg.ctx_len,
+                                          m->params + m->off_radial_proj,
+                                          radial_pos_on ? (m->params + m->off_radial_pos) : NULL,
+                                          t, dxt,
+                                          grad_accum + m->off_radial_proj,
+                                          radial_pos_on ? (grad_accum + m->off_radial_pos) : NULL);
             }
         }
     }
@@ -15304,6 +15367,17 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             for (size_t i = 0; i < keep; i++) st->ngram_hist[i] = nwin[nwlen - keep + i];
             st->ngram_hist_len = (uint32_t)keep;
         }
+        if ((m->cfg.radial_tower == WUBU_RADIAL_TOWER_FEATURE ||
+             m->cfg.radial_tower == WUBU_RADIAL_TOWER_LEARNED) &&
+            m->off_radial_proj != SIZE_MAX) {
+            wubu_radial_tower_add_fwd(m->cfg.radial_tower, D,
+                                      m->cfg.radial_tower_levels,
+                                      (size_t)m->cfg.ctx_len,
+                                      m->params + m->off_radial_proj,
+                                      (m->off_radial_pos != SIZE_MAX)
+                                          ? (m->params + m->off_radial_pos) : NULL,
+                                      (size_t)st->pos, emb_eff);
+        }
     }
     float emb_hop[D];
     const float *emb_init = emb_eff;
@@ -16665,6 +16739,15 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_bigram_emb != SIZE_MAX) {
         ADD_TENSOR("bigram_emb", m->off_bigram_emb, 1024u * D);
     }
+    if (m->off_radial_proj != SIZE_MAX) {
+        uint32_t rl = (m->cfg.radial_tower_levels > 0u) ? m->cfg.radial_tower_levels : 4u;
+        if (rl > WUBU_RADIAL_TOWER_MAX_LEVELS) rl = WUBU_RADIAL_TOWER_MAX_LEVELS;
+        ADD_TENSOR("radial_proj", m->off_radial_proj, D * (size_t)rl);
+        if (m->off_radial_pos != SIZE_MAX) {
+            const size_t rctx = (size_t)(m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 1u);
+            ADD_TENSOR("radial_pos", m->off_radial_pos, rctx * (size_t)rl);
+        }
+    }
     if (m->off_flow_w != SIZE_MAX) {
         ADD_TENSOR("flow_w",  m->off_flow_w,  D * D);
         ADD_TENSOR("flow_b",  m->off_flow_b,  D);
@@ -16939,6 +17022,10 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->ball_flow_weight, sizeof(cfg->ball_flow_weight));
         h = fnv1a_update(h, &cfg->ball_flow_steps, sizeof(cfg->ball_flow_steps));
         h = fnv1a_update(h, &cfg->ball_flow_noise, sizeof(cfg->ball_flow_noise));
+    }
+    if (cfg->radial_tower != WUBU_RADIAL_TOWER_OFF) {
+        h = fnv1a_update(h, &cfg->radial_tower, sizeof(cfg->radial_tower));
+        h = fnv1a_update(h, &cfg->radial_tower_levels, sizeof(cfg->radial_tower_levels));
     }
     return h;
 }
@@ -17268,6 +17355,8 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "loop_attn_res",        WUBU_KV_U32, &m->cfg.loop_attn_res,       4u, &n_kv);
     err |= bb_append_kv(&payload, "loop_emb_inject",      WUBU_KV_F32, &m->cfg.loop_emb_inject,     4u, &n_kv);
     err |= bb_append_kv(&payload, "emb_unit_norm",        WUBU_KV_U32, &m->cfg.emb_unit_norm,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "radial_tower",         WUBU_KV_U32, &m->cfg.radial_tower,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "radial_tower_levels",  WUBU_KV_U32, &m->cfg.radial_tower_levels, 4u, &n_kv);
     err |= bb_append_kv(&payload, "bigram_emb",           WUBU_KV_U32, &m->cfg.bigram_emb,          4u, &n_kv);
     err |= bb_append_kv(&payload, "ngram_buckets",        WUBU_KV_U32, &m->cfg.ngram_buckets,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_diff",            WUBU_KV_U32, &m->cfg.attn_diff,           4u, &n_kv);
@@ -17951,6 +18040,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("lm_rank"))               cfg.lm_rank               = u;
                 else if (!override_cfg && MATCH_KEY("loop_attn_res"))         cfg.loop_attn_res         = u;
                 else if (!override_cfg && MATCH_KEY("emb_unit_norm"))         cfg.emb_unit_norm         = u;
+                else if (!override_cfg && MATCH_KEY("radial_tower"))          cfg.radial_tower          = u;
+                else if (!override_cfg && MATCH_KEY("radial_tower_levels"))   cfg.radial_tower_levels   = u;
                 else if (!override_cfg && MATCH_KEY("bigram_emb"))            cfg.bigram_emb            = u;
                 else if (!override_cfg && MATCH_KEY("ngram_buckets"))         { cfg.ngram_buckets         = u; has_ngram_buckets = true; }
                 else if (!override_cfg && MATCH_KEY("attn_diff"))             cfg.attn_diff             = u;
@@ -18922,6 +19013,17 @@ int wubu_grow_width(WuBuModel *m, uint32_t target_d)
         memcpy(grown.params + grown.off_lm_b, m->params + m->off_lm_b, V * sizeof(float));
         if (m->off_geo_tau != SIZE_MAX && grown.off_geo_tau != SIZE_MAX) {
             grown.params[grown.off_geo_tau] = m->params[m->off_geo_tau];
+        }
+        if (m->off_radial_proj != SIZE_MAX && grown.off_radial_proj != SIZE_MAX) {
+            const size_t rl = (m->cfg.radial_tower_levels > 0u)
+                                  ? (size_t)m->cfg.radial_tower_levels : 4u;
+            copy_subblock_2d(grown.params + grown.off_radial_proj, D1, rl,
+                             m->params + m->off_radial_proj, D0, rl);
+            if (m->off_radial_pos != SIZE_MAX && grown.off_radial_pos != SIZE_MAX) {
+                const size_t rctx = (size_t)(m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 1u);
+                memcpy(grown.params + grown.off_radial_pos,
+                       m->params + m->off_radial_pos, rctx * rl * sizeof(float));
+            }
         }
 
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {

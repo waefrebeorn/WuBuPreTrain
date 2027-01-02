@@ -183,6 +183,7 @@ MANIFEST = {
         "wubu_plato_absorb.h",
         "wubu_plato_key.h",
         "wubu_pretrain.h",
+        "wubu_radial_tower.h",
         "wubu_register.h",
         "wubu_riemann_opt.h",
         "wubu_rl_curriculum.h",

@@ -138,6 +138,32 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.6664 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3885 commit000046a live step56184 continuing
 - 2027-01-01: bytepatch-allon (G5). Reproduced the Hermes seq90 failure at cfbdee5 in a scratch worktree: the all-designs-on raw byte path reported step-1 gn 13586839408945.736 and `raw_steps=0` (Test 39 fails at 1870/1910 on a 60-step run) while the entropy arm trained 60 steps. History bisect: the all-on exact-backward merge 2048bd7 (c95f822) already removed the source — the Einstein-midpoint readout now compacts head inputs to the ball before `wubu_einstein_midpoint_heads`, so the step-1 gn at tip is 3.195. Landed here: `tests/test_byte_patch.c` Test 39 adds a strict numeric gate that trains the raw all-on config for one step and requires `last_grad_norm < WUBU_BLT_MAX_STEP1_GNORM` (default 100; METRIC `blt_raw_step1_grad_norm`), and `wubu_train`/`wubu_train_stream` now print `[WuBu TRAIN] FAIL stage=... rc=...` on stderr for every -1 return, including the rc=-5 non-finite worker abort that used to fail silently after step 1.
 
+## needs-gpu
+
+- **radial-tower A/B (G1)** — code commit `11edb26` (default feature arm on;
+  `--radial-tower 1` = iterated-log feature, `--radial-tower 2` = learned
+  positional-embedding control, `--radial-tower 0` = off). Matched-token GPU
+  A/B, seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on
+  `data/wubu_val.txt` + fixed FineWeb slice (`data/val_fineweb_edu.txt`) +
+  `scripts/wubu_efficiency_pareto.py` metrics. Win threshold: mean paired BPC
+  delta <= -0.004, 95% CI upper < 0, no domain worse than +0.008, no Pareto
+  loss. Doc: `docs/RADIAL_TOWER.md`.
+  ```bash
+  for seed in 42 43 44; do
+    for arm in 1 2; do
+      ./wubu_fast --train data/wubu_train.txt --steps 500 --batch 32 --workers 4 \
+        --ctx-len 128 --scale base --radial-tower $arm --radial-tower-levels 4 \
+        --seed $seed --lr 0.0008 --gpu-backend cuda --gpu-device 0 \
+        --save checkpoints/radial_arm${arm}_seed${seed}.wubu --save-opt
+      ./wubu_fast --eval checkpoints/radial_arm${arm}_seed${seed}.wubu \
+        --val-domains wubu=data/wubu_val.txt,fineweb=data/val_fineweb_edu.txt
+    done
+  done
+  ```
+  Parity sanity: `./test_radial_tower` (pass=2357 fail=0 CPU; CUDA path is
+  wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
+  worktree — no nvcc).
+
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
@@ -155,6 +181,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Re-land the double-precision/probe heal without divergence (editing include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, src/wubu_ball_attn.c, src/wubu_curv_router.c)
 
 ## Recent results
+- swarm_l395_math_nest_power_tower_radial: GOAL G1 | OUTCOME neutral | METRIC power_tower_radial_feature_gate 0 -> 1 (wubu_radial_tower gate FN pass=2357/0, wired CPU+CUDA default ON; matched-token GPU A/B vs learned control queued under needs-gpu) (worker-reported)
 - swarm_l409_math_hyperbolic_dropout: GOAL G1 | OUTCOME neutral | METRIC hyperbolic_dropout_gpu_ab not_run -> queued_needs-gpu (worker-reported)
 - swarm_l423_math_nest_phi_logcurv_schedule_fix: GOAL G1 | OUTCOME win | METRIC curv_sched_review_defects 5 -> 0 (worker-reported)
 - swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_agg_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)

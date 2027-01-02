@@ -1,5 +1,6 @@
 #include "wubu_json_util.h"
 #include "wubu_model.h"
+#include "wubu_radial_tower.h"
 #include "wubu_omni.h"
 #include "wubu_plato_key.h"
 #include "wubu_nest_merge.h"
@@ -5978,6 +5979,8 @@ int main(int argc, char **argv)
     bool   attn_qk_norm = false;
     bool   hyp_rmsnorm = false;
     bool   hyp_rope = false;
+    int    radial_tower_cli = -1;
+    uint32_t radial_tower_levels_cli = 0u;
     double attn_score_softcap = 0.0;
     bool   has_attn_score_softcap = false;
     bool   head_gate = false;
@@ -6961,6 +6964,18 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--attn-qk-norm") == 0)          attn_qk_norm = true;
         else if (strcmp(argv[i], "--hyp-rmsnorm") == 0)           hyp_rmsnorm = true;
         else if (strcmp(argv[i], "--hyp-rope") == 0)              hyp_rope = true;
+        else if (strcmp(argv[i], "--radial-tower") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 0) v = 0;
+            if (v > (int)WUBU_RADIAL_TOWER_LEARNED) v = (int)WUBU_RADIAL_TOWER_LEARNED;
+            radial_tower_cli = v;
+        }
+        else if (strcmp(argv[i], "--radial-tower-levels") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 1) v = 1;
+            if (v > (int)WUBU_RADIAL_TOWER_MAX_LEVELS) v = (int)WUBU_RADIAL_TOWER_MAX_LEVELS;
+            radial_tower_levels_cli = (uint32_t)v;
+        }
         else if (strcmp(argv[i], "--attn-score-softcap") == 0 && i + 1 < argc) {
             attn_score_softcap = atof(argv[++i]);
             if (attn_score_softcap < 0.0) attn_score_softcap = 0.0;
@@ -8709,6 +8724,8 @@ int main(int argc, char **argv)
         if (has_ball_hop_window) gpu_cfg.ball_hop_window = ball_hop_window_cli;
         if (has_ball_hop_tau) gpu_cfg.ball_hop_tau = (float)ball_hop_tau_cli;
         if (has_ball_hop_geo) gpu_cfg.ball_hop_geo = (float)ball_hop_geo_cli;
+        if (radial_tower_cli >= 0) gpu_cfg.radial_tower = (uint32_t)radial_tower_cli;
+        if (radial_tower_levels_cli > 0u) gpu_cfg.radial_tower_levels = radial_tower_levels_cli;
         apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
@@ -9240,6 +9257,8 @@ int main(int argc, char **argv)
             if (attn_qk_norm) cfg.attn_qk_norm = 1u;
             if (hyp_rmsnorm) cfg.hyp_rmsnorm = 1u;
             if (hyp_rope) cfg.hyp_rope = 1u;
+            if (radial_tower_cli >= 0) cfg.radial_tower = (uint32_t)radial_tower_cli;
+            if (radial_tower_levels_cli > 0u) cfg.radial_tower_levels = radial_tower_levels_cli;
             if (has_attn_score_softcap) cfg.attn_score_softcap = (float)attn_score_softcap;
             if (head_gate) cfg.head_gate = 1u;
             if (value_res) cfg.value_res = 1u;

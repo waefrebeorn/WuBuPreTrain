@@ -895,6 +895,90 @@ __global__ void wubu_t_embed_kernel(const float *d_emb, const uint8_t *d_tok,
     }
 }
 
+/* --- power-tower radial positional encoding (adds to the token input) ---- *
+ * rho_k(pos) = log(1 + rho_{k-1}(pos)), rho_0 = pos / ctx, k = 1..levels.
+ * mode 1 uses rho_k; mode 2 (learned positional control) uses pos_table. */
+__device__ __forceinline__ float wubu_t_rt_rho(unsigned int k, float r)
+{
+    float v = r;
+    for (unsigned int i = 0; i < k; i++) v = log1pf(v);
+    return v;
+}
+
+__global__ void wubu_t_radial_add_kernel(const float *proj, const float *pos_tab,
+                                         float *d_x, size_t rows, size_t seq,
+                                         size_t D, size_t levels, size_t ctx,
+                                         int mode)
+{
+    const size_t total = rows * D;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        size_t t = idx / D;
+        size_t j = idx % D;
+        size_t pos = t % seq;
+        float r = (ctx > 0u) ? ((float)pos / (float)ctx) : 0.0f;
+        float acc = 0.0f;
+        for (size_t k = 0; k < levels; k++) {
+            float s;
+            if (mode == 2) {
+                size_t row = (ctx > 0u && pos >= ctx) ? (ctx - 1u) : pos;
+                s = pos_tab[row * levels + k];
+            } else {
+                s = wubu_t_rt_rho((unsigned int)(k + 1u), r);
+            }
+            acc += proj[j * levels + k] * s;
+        }
+        d_x[idx] += acc;
+    }
+}
+
+__global__ void wubu_t_radial_proj_bwd_kernel(const float *proj, const float *pos_tab,
+                                              const float *dx, float *d_proj,
+                                              size_t rows, size_t seq, size_t D,
+                                              size_t levels, size_t ctx, int mode)
+{
+    const size_t total = D * levels;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        size_t j = idx / levels;
+        size_t k = idx % levels;
+        double acc = 0.0;
+        for (size_t t = 0; t < rows; t++) {
+            size_t pos = t % seq;
+            float s;
+            if (mode == 2) {
+                size_t row = (ctx > 0u && pos >= ctx) ? (ctx - 1u) : pos;
+                s = pos_tab[row * levels + k];
+            } else {
+                float r = (ctx > 0u) ? ((float)pos / (float)ctx) : 0.0f;
+                s = wubu_t_rt_rho((unsigned int)(k + 1u), r);
+            }
+            acc += (double)dx[t * D + j] * (double)s;
+        }
+        d_proj[idx] += (float)acc;
+    }
+    (void)proj;
+}
+
+__global__ void wubu_t_radial_pos_bwd_kernel(const float *proj, const float *dx,
+                                             float *d_pos, size_t rows, size_t seq,
+                                             size_t D, size_t levels, size_t ctx)
+{
+    const size_t total = rows * levels;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        size_t t = idx / levels;
+        size_t k = idx % levels;
+        size_t pos = t % seq;
+        size_t row = (ctx > 0u && pos >= ctx) ? (ctx - 1u) : pos;
+        double acc = 0.0;
+        for (size_t j = 0; j < D; j++)
+            acc += (double)dx[t * D + j] * (double)proj[j * levels + k];
+        atomicAdd(&d_pos[row * levels + k], (float)acc);
+    }
+}
+
+
 /* --- EuclidParam: unconstrained row z -> ball point p --------------------- *
  * p = R * tanh(sqrt(c) |z| / 2) z / |z|, R = 1/sqrt(c).  One block per row.   */
 __global__ void wubu_t_ep_map_rows_kernel(const float *z, float *out, size_t rows,
@@ -5482,6 +5566,9 @@ struct WuBuGpuTrainer {
     int ball_flow_on, ball_flow_steps;
     size_t off_flow_w, off_flow_b, off_flow_wt;
     double ball_flow_weight, ball_flow_noise;
+    /* power-tower radial positional encoding (mirrors wubu_radial_tower.c) */
+    int radial_mode;
+    size_t radial_levels, radial_ctx, off_radial_proj, off_radial_pos;
     double *d_bf_mu, *d_bf_vt, *d_bf_vp, *d_bf_xr, *d_bf_path;
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
@@ -7004,6 +7091,14 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
     wubu_t_embed_kernel<<<WUBU_CUDA_GRID(RD, 256u), 256u>>>(
         emb_view, tr->d_tok, tr->d_x, rows, T, D, tok_stride);
     if (cuda_launch_checked() != 0) return -1;
+    if (tr->radial_mode == 1 || tr->radial_mode == 2) {
+        const float *rt_pos = (tr->radial_mode == 2 && tr->off_radial_pos != SIZE_MAX)
+                                  ? (tr->d_params + tr->off_radial_pos) : NULL;
+        wubu_t_radial_add_kernel<<<WUBU_CUDA_GRID(RD, 256u), 256u>>>(
+            tr->d_params + tr->off_radial_proj, rt_pos, tr->d_x,
+            rows, T, D, tr->radial_levels, tr->radial_ctx, tr->radial_mode);
+        if (cuda_launch_checked() != 0) return -1;
+    }
     if (tr->hop_on && T > 1u) {
         if (cudaMemcpyAsync(tr->d_tok_hop_in, tr->d_x, RD * sizeof(float),
                             cudaMemcpyDeviceToDevice) != cudaSuccess) return -1;
@@ -7893,6 +7988,24 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             tr->d_tok, embed_dx, tr->d_grad + tr->off_emb, rows, D, T,
             tok_stride);
         if (cuda_launch_checked() != 0) return -1;
+        if (tr->radial_mode == 1 || tr->radial_mode == 2) {
+            const float *rt_pos = (tr->radial_mode == 2 && tr->off_radial_pos != SIZE_MAX)
+                                      ? (tr->d_params + tr->off_radial_pos) : NULL;
+            size_t rtot = D * tr->radial_levels;
+            wubu_t_radial_proj_bwd_kernel<<<WUBU_CUDA_GRID(rtot, 256u), 256u>>>(
+                tr->d_params + tr->off_radial_proj, rt_pos, embed_dx,
+                tr->d_grad + tr->off_radial_proj, rows, T, D,
+                tr->radial_levels, tr->radial_ctx, tr->radial_mode);
+            if (cuda_launch_checked() != 0) return -1;
+            if (tr->radial_mode == 2 && tr->off_radial_pos != SIZE_MAX) {
+                size_t ptot = rows * tr->radial_levels;
+                wubu_t_radial_pos_bwd_kernel<<<WUBU_CUDA_GRID(ptot, 256u), 256u>>>(
+                    tr->d_params + tr->off_radial_proj, embed_dx,
+                    tr->d_grad + tr->off_radial_pos, rows, T, D,
+                    tr->radial_levels, tr->radial_ctx);
+                if (cuda_launch_checked() != 0) return -1;
+            }
+        }
     }
 
     /* EuclidParam: chain dp -> dz through J(z)^T for the mapped rows. */
@@ -8060,6 +8173,11 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->off_ln_f = m->off_ln_f;
     tr->off_lm_w = m->off_lm_w;
     tr->off_lm_b = m->off_lm_b;
+    tr->radial_mode = (m->off_radial_proj == SIZE_MAX) ? 0 : (int)m->cfg.radial_tower;
+    tr->radial_levels = (m->cfg.radial_tower_levels > 0u) ? (size_t)m->cfg.radial_tower_levels : 4u;
+    tr->radial_ctx = (size_t)(m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 1u);
+    tr->off_radial_proj = m->off_radial_proj;
+    tr->off_radial_pos = m->off_radial_pos;
     tr->geo_on = (m->cfg.geodesic_decode != 0u) ? 1 : 0;
     tr->off_geo_tau = m->off_geo_tau;
     tr->geo_curv = (m->cfg.geodesic_curv > 0.0f) ? (double)m->cfg.geodesic_curv : 0.0;

@@ -5255,6 +5255,21 @@ gate_EH() {
   fi
 }
 
+gate_FN() {
+  gate_begin FN local
+  local log="${GATE_TMP}/fn.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_radial_tower >"$log" 2>&1 \
+     && taskset -c 0 ./test_radial_tower >>"$log" 2>&1 \
+     && grep -q "^pass=" "$log" \
+     && grep -q "^fail=0$" "$log"; then
+    gate_pass "Gate FN: power-tower radial positional encoding bounds, monotone rho_k, finite-difference backward (feature and learned control), live-path gradient, zero-projection identity and checkpoint roundtrip passed" FN
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FN "Gate FN: power-tower radial positional encoding regression failed" E_RADIAL_TOWER
+  fi
+}
+
 gate_EF() {
   gate_begin EF local
   local log="${GATE_TMP}/fk.log"
