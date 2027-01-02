@@ -101,6 +101,8 @@ SRCS=(
   src/wubu_hive.c
   src/wubu_plato_key.c
   src/wubu_mp2s.c
+  src/wubu_mp2s_host.c
+  src/wubu_lorentz_host.c
   src/wubu_ball_ssm.c
   src/wubu_sphere_layers.c
   src/wubu_loxorel.c
