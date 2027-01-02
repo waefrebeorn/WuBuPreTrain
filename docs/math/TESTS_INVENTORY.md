@@ -27,7 +27,7 @@ audit judgments and are marked **(unverified)**. `tests/test_math_tests_inventor
 rules, so a stale line number fails CI.
 
 Coverage summary: all **191/191** test files are named below across **134** property rows —
-**7 WIRED**, **40 PARTIAL**, **65 PRESENT-UNWIRED**, **22 MISSING** in the live WuBuPreTrain path
+**9 WIRED**, **40 PARTIAL**, **65 PRESENT-UNWIRED**, **20 MISSING** in the live WuBuPreTrain path
 (rows that group several files share one status).
 
 ## 1. Poincaré / hyperbolic geometry and analysis
@@ -96,8 +96,8 @@ Coverage summary: all **191/191** test files are named below across **134** prop
 | Hyperbolic temporal conv: on-ball, constant invariant, smoothing reduces jitter | `test_wubu_tconv.c:37-63` | none (unverified) | **PRESENT-UNWIRED** | G6: audio/video temporal manifolds. |
 | Hyperbolic KV cache: append/overflow, decode on-ball, nearest key dominates | `test_wubu_kvcache.c:35-61` | KV cache is Euclidean (`src/wubu_model.c`); recall index exists (unverified) | **PARTIAL** | G7: on-manifold memory for long context. |
 | Attention rollout rows sum 1, identity attention → residual identity, 2-layer product | `test_wubu_attn_rollout.c:19-50` | none (unverified) | **MISSING** | G5: interpretability/credit-assignment diagnostics. |
-| Attention entropy: uniform max `log N`, one-hot zero, collapse flag | `test_wubu_attnentropy.c:18-45` | none (only byte-patch entropy `wubu_logits_entropy` at `src/wubu_model.c:4027`; `wubu_detect_entropy_patch_boundaries` at `src/wubu_model.c:16984`) | **MISSING** | G1: attention collapse is a known failure mode and has no live detector/regularizer. |
-| Attention Frobenius `\|\|P\|\|_F` uniformity monotone, head-count scaling | `test_wubu_attnfrobenius.c:19-48` | none (unverified) | **MISSING** | G5/G1: collapse metric paired with entropy. |
+| Attention entropy: uniform max `log N`, one-hot zero, collapse flag | `test_wubu_attnentropy.c:18-45` | `wubu_ball_attn_row_entropy` at `src/wubu_ball_attn.c:1208`; `wubu_ball_attn_entropy_stats` at `src/wubu_ball_attn.c:1227`; `wubu_t_attn_entropy_reduce_kernel` at `src/wubu_gpu_kernels.cu:2757`; loss hinge `attn_collapse_rows` at `src/wubu_model.c:7074` | **WIRED** | G1: attention collapse detector + hinge regularizer behind `--attn-entropy-floor/weight`, on by default (`docs/ATTN_ENTROPY_COLLAPSE_GUARD.md`). |
+| Attention Frobenius `\|\|P\|\|_F` uniformity monotone, head-count scaling | `test_wubu_attnfrobenius.c:19-48` | `wubu_ball_attn_row_entropy` at `src/wubu_ball_attn.c:1208` (per-row `sum_i (p_i - 1/N)^2`); per-head means in `WuBuBallAttnEntropy`, tests in `tests/test_ball_attn.c` | **WIRED** | G5/G1: collapse metric paired with entropy; deterministic uniform/one-hot/interpolated tests. |
 | Causal mask: upper triangle zeroed, rows renormalized, `respected()` detects violations | `test_wubu_causal.c:18-47` | causal attention mask live at `src/wubu_model.c` (unverified) | **WIRED** (equivalent) | None; model is already autoregressive. |
 | Speculative/beam search: reaches goal, on-ball, wider beam better | `test_wubu_hbeam.c:28-51` | speculative decoding / MTP path exists (`mtp_steps` at `src/wubu_model.c:6119`) | **PARTIAL** | G7 latency; hyperbolic beam path not wired. |
 | Bellman contraction `gamma`, monotonicity, fixed point | `test_wubu_bellman.c:32-56` | none (unverified) | **PRESENT-UNWIRED** | G7: planning/value iteration in agent loops. |

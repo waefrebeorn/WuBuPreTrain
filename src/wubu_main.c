@@ -396,6 +396,10 @@ typedef struct {
     bool           huginn_bridge;
     bool           has_huginn_bridge_angle;
     double         huginn_bridge_angle;
+    bool           has_attn_entropy_floor;
+    double         attn_entropy_floor;
+    bool           has_attn_entropy_weight;
+    double         attn_entropy_weight;
     const char    *ssm_layers_spec;
     bool           has_ball_flow_weight;
     double         ball_flow_weight;
@@ -504,6 +508,8 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_huginn_bptt)      cfg->huginn_bptt    = (uint32_t)o->huginn_bptt;
     if (o->has_huginn_bridge)    cfg->huginn_bridge  = o->huginn_bridge ? 1u : 0u;
     if (o->has_huginn_bridge_angle) cfg->huginn_bridge_angle = (float)o->huginn_bridge_angle;
+    if (o->has_attn_entropy_floor)  cfg->attn_entropy_floor  = (float)o->attn_entropy_floor;
+    if (o->has_attn_entropy_weight) cfg->attn_entropy_weight = (float)o->attn_entropy_weight;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
     if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
     if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
@@ -3199,6 +3205,7 @@ static void print_usage(const char *prog)
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
+           "             [--attn-entropy-floor F] [--attn-entropy-weight W]  (attention entropy collapse guard)\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
@@ -7272,6 +7279,15 @@ int main(int argc, char **argv)
             attn_nest_decay_cli = atof(argv[++i]);
             has_attn_nest_decay = 1;
         }
+        else if (strcmp(argv[i], "--attn-entropy-floor") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_entropy_floor = atof(argv[++i]);
+            pretrain_ov.has_attn_entropy_floor = true;
+        }
+        else if (strcmp(argv[i], "--attn-entropy-weight") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_entropy_weight = atof(argv[++i]);
+            if (pretrain_ov.attn_entropy_weight < 0.0) pretrain_ov.attn_entropy_weight = 0.0;
+            pretrain_ov.has_attn_entropy_weight = true;
+        }
         else if (strcmp(argv[i], "--z-loss") == 0 && i + 1 < argc) {
             pretrain_ov.z_loss = atof(argv[++i]);
             if (pretrain_ov.z_loss < 0.0) pretrain_ov.z_loss = 0.0;
@@ -10172,6 +10188,12 @@ int main(int argc, char **argv)
             printf("  final_train=%.4f | best_val=%.4f (%.4f BPC, PPL %.2f) | final_val=%.4f (%.4f BPC, PPL %.2f)\n",
                    st.final_train_loss, st.best_val_loss, st.best_val_bpc, st.best_val_ppl,
                    st.final_val_loss, st.final_val_bpc, st.final_val_ppl);
+            if (wubu_attn_entropy_floor_eff(&m.cfg) > 0.0) {
+                printf("  attn_entropy_floor=%.4f weight=%.4f collapse_rows=%llu\n",
+                       wubu_attn_entropy_floor_eff(&m.cfg),
+                       (double)m.cfg.attn_entropy_weight,
+                       (unsigned long long)st.attn_collapse_rows);
+            }
             if (st.sphere_steps > 0u) {
                 printf("  sphere_layers=%u steps=%llu final_loss=%.8f max_bn2=%.6f per_layer=[",
                        (unsigned)WUBU_MAX_SHELLS,

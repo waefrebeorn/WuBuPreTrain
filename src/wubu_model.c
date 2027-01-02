@@ -36,10 +36,42 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Attention entropy collapse telemetry for the live CPU trainer. The counter
+ * is reset by the trainer and drained into WuBuTrainStats / the summary line. */
+static _Atomic uint64_t g_wubu_attn_collapse_rows = 0ULL;
+
+void wubu_model_attn_collapse_reset(void)
+{
+    atomic_store(&g_wubu_attn_collapse_rows, 0ULL);
+}
+uint64_t wubu_model_attn_collapse_rows(void)
+{
+    return atomic_load(&g_wubu_attn_collapse_rows);
+}
+void wubu_model_attn_collapse_add(uint64_t n)
+{
+    atomic_fetch_add(&g_wubu_attn_collapse_rows, n);
+}
+
+/* Resolve the attention entropy floor: >0 absolute nats, <0 auto = 0.1*log(W)
+ * (fraction of the maximum possible causal-window entropy), 0 disables. */
+double wubu_attn_entropy_floor_eff(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0.0;
+    double f = (double)cfg->attn_entropy_floor;
+    if (f < 0.0) {
+        double w = (cfg->attn_window > 1u) ? (double)cfg->attn_window : 2.0;
+        f = 0.10 * log(w);
+    }
+    return (f > 0.0) ? f : 0.0;
+}
+
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -330,6 +362,7 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->attn_c_init) && isfinite(cfg->attn_c_min) &&
            isfinite(cfg->attn_c_max) && isfinite(cfg->attn_temp) &&
            isfinite(cfg->attn_tangent_beta) && isfinite(cfg->attn_nest_decay) &&
+           isfinite(cfg->attn_entropy_floor) && isfinite(cfg->attn_entropy_weight) &&
            isfinite(cfg->ball_hop_tau) && isfinite(cfg->ball_hop_geo) &&
            isfinite(cfg->z_loss) && isfinite(cfg->rope_base) && isfinite(cfg->ctx_scale) &&
            isfinite(cfg->logit_softcap) && isfinite(cfg->gyro_norm_clip) &&
@@ -3312,6 +3345,10 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.attn_temp = 1.0f;
     c.attn_tangent_beta = 0.25f;
     c.attn_nest_decay = 0.5f;
+    /* ALL DESIGNS ON: attention entropy collapse guard is active by default.
+     * -1 resolves to a 0.1*log(attn_window) floor in wubu_attn_entropy_floor_eff. */
+    c.attn_entropy_floor = -1.0f;
+    c.attn_entropy_weight = 0.01f;
     c.ball_hops = 2u;
     c.ball_hop_window = 1u;
     c.ball_hop_tau = 0.5f;
@@ -4683,6 +4720,8 @@ static void fill_attn_cfg(WuBuBallAttnCfg *ac, const WuBuConfig *cfg)
     ac->attn_diff = (cfg->attn_diff != 0u && (cfg->n_heads % 2u) == 0u) ? 1 : 0;
     ac->kv_groups = cfg->attn_kv_groups;
     ac->hyp_evict = (cfg->attn_hyp_evict != 0u) ? 1 : 0;
+    ac->attn_entropy_floor  = wubu_attn_entropy_floor_eff(cfg);
+    ac->attn_entropy_weight = (double)cfg->attn_entropy_weight;
     /* The live model applies the hop block once at the shared embedding
      * boundary, so the inner ball-attention block keeps identity here. */
     ac->hop_hops = 0u;
@@ -7438,6 +7477,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     double max_bn2 = 0.0;
     double conf_reg_loss = 0.0;
     double curv_bal_loss = 0.0;
+    double attn_entropy_penalty = 0.0;
+    uint64_t attn_collapse_rows = 0;
     const double w_conf = (!euc && lambda_conf > 0.0) ? (lambda_conf / (double)(S_total * T * H)) : 0.0;
 
     float *det_cur = det_buf0, *det_next = det_buf1;
@@ -8005,6 +8046,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (abn2 > max_bn2) max_bn2 = abn2;
             if (attn_caches && !is_det) attn_caches[sscr] = ac;
+            if (wubu_attn_entropy_floor_eff(&m->cfg) > 0.0 && ac) {
+                WuBuBallAttnEntropy es;
+                if (wubu_ball_attn_entropy_stats(ac, &es) == 0) {
+                    attn_entropy_penalty += (double)m->cfg.attn_entropy_weight * es.hinge_mean;
+                    attn_collapse_rows += (uint64_t)es.collapse_rows;
+                }
+            }
             for (size_t i = 0; i < TDb; i++) x1_l[i] += g_bp_res_alpha * dt1_bk[i];
         }
 
@@ -8443,6 +8491,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
 
     double total_loss = 0.0;
+    if (attn_entropy_penalty > 0.0) total_loss += attn_entropy_penalty;
+    if (attn_collapse_rows > 0u) wubu_model_attn_collapse_add(attn_collapse_rows);
     double lm_b_snap[WUBU_MODEL_MAX_VOCAB];
     if (grad_accum && ce_scale != 1.0f) {
         for (size_t v = 0; v < V; v++) lm_b_snap[v] = grad_accum[m->off_lm_b + v];
@@ -12723,6 +12773,7 @@ int wubu_train(WuBuModel *m,
         return wubu_gpu_train_buffer(m, train_data, train_len, val_data, val_len,
                                      tcfg, out_stats);
     }
+    wubu_model_attn_collapse_reset();
 
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
@@ -13365,6 +13416,7 @@ int wubu_train(WuBuModel *m,
         out_stats->max_ball_norm2      = global_max_bn2;
         out_stats->last_grad_norm      = last_gnorm;
         out_stats->escaped_ball_alarms = escaped_alarms;
+        out_stats->attn_collapse_rows    = wubu_model_attn_collapse_rows();
         out_stats->stopped_by_signal   = stopped_by_sig;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
@@ -13405,6 +13457,7 @@ int wubu_train_stream(WuBuModel *m,
         return wubu_gpu_train_stream(m, stream_in, ring_bytes, val_data, val_len,
                                      tcfg, out_stats);
     }
+    wubu_model_attn_collapse_reset();
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     if (tcfg->opt_type == WUBU_OPT_MP2S ||
         m->cfg.opt_type == (uint32_t)WUBU_OPT_MP2S ||
@@ -13980,6 +14033,7 @@ int wubu_train_stream(WuBuModel *m,
         out_stats->max_ball_norm2      = global_max_bn2;
         out_stats->last_grad_norm      = last_gnorm;
         out_stats->escaped_ball_alarms = escaped_alarms;
+        out_stats->attn_collapse_rows    = wubu_model_attn_collapse_rows();
         out_stats->stopped_by_signal   = stopped_by_sig;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
