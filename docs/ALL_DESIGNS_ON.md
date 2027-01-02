@@ -96,8 +96,8 @@ combined default path, and how they are now composed:
   SSM layers, applies the causal multi-hop graph block at the embedding
   boundary, uses hyp-RMSNorm on the FFN input, matches the Euclidean product
   head exp-map scale and passes a curvature-MoE cache (it previously passed
-  `NULL`, silently skipping the FFN).  Omni/Physics-scale parity is back at
-  `4.8e-7`.
+  `NULL`, silently skipping the FFN).  Streaming parity measured `1.49e-8`
+  (`test_omni_bridge` at merged HEAD).
 - Physics-scale FFN growth/shrink copies every post-FFN design block (SSM,
   curvature router/MoE, SO(d) nest rotation) and distributes added width per
   MoE expert so `GROW_FFN` stays function-preserving (`max_logit_delta < 1e-4`).
