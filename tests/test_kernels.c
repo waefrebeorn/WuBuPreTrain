@@ -1919,6 +1919,22 @@ static void test_scaling_smoke(void)
     CHECK(tps2 > 0.0, "tiny smoke 2-worker throughput > 0");
 #endif
     printf("  tiny smoke: 1 worker %.1f tok/s, 2 workers %.1f tok/s\n", tps1, tps2);
+
+    /* Regression: a preset config with ssm_mask set and attn_window 0 derives
+     * attention weights during wubu_init; wubu_count_params must match. */
+    WuBuConfig pcfg = wubu_preset(WUBU_SCALE_BASE);
+    pcfg.n_layers = 2u; pcfg.d_model = 32u; pcfg.n_heads = 4u;
+    pcfg.d_ff = 64u; pcfg.ctx_len = 16u;
+    WuBuModel pm;
+    memset(&pm, 0, sizeof(pm));
+    int prc = wubu_init(&pm, &pcfg, 42u);
+    CHECK(prc == 0, "preset layout probe init rc=%d", prc);
+    if (prc == 0) {
+        CHECK(wubu_count_params(&pcfg) == pm.n_params,
+              "wubu_count_params %zu matches wubu_init n_params %zu",
+              wubu_count_params(&pcfg), pm.n_params);
+        wubu_free(&pm);
+    }
 }
 
 /* D16 proof: deterministic 1.2M / 8M parameter throughput with 1 vs N workers.
@@ -1944,13 +1960,16 @@ static void test_scaling_throughput_gate(void)
         printf("  host load/core %.2f > %.2f: timing assertion skipped (external contention)\n",
                load_per_core, max_load);
     }
+    /* Dims are chosen so the all-designs-on layout lands inside the fixed
+     * 1.2M / 8M parameter bands below (params = wubu_count_params, resolved
+     * with the same derived defaults wubu_init applies). */
     static const struct {
         const char *label;
         unsigned n_layers, d_model, n_heads, d_ff, ctx_len;
         size_t min_params, max_params;
     } models[2] = {
-        { "1.2M",  8u, 128u, 16u, 256u, 64u, 1150000u, 1350000u },
-        { "8M",   12u, 256u,  8u, 576u, 64u, 7500000u, 8500000u },
+        { "1.2M",  5u, 128u, 16u, 208u, 64u, 1150000u, 1350000u },
+        { "8M",   12u, 224u,  8u, 256u, 64u, 7500000u, 8500000u },
     };
     for (int mi = 0; mi < 2; mi++) {
         WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
@@ -1966,6 +1985,18 @@ static void test_scaling_throughput_gate(void)
         CHECK(n_params >= models[mi].min_params && n_params <= models[mi].max_params,
               "%s parameter count %zu within [%zu, %zu]", models[mi].label,
               n_params, models[mi].min_params, models[mi].max_params);
+
+        /* The reported parameter count must match what wubu_init allocates. */
+        WuBuModel layout_probe;
+        memset(&layout_probe, 0, sizeof(layout_probe));
+        int probe_rc = wubu_init(&layout_probe, &cfg, 42u);
+        CHECK(probe_rc == 0, "%s layout probe init rc=%d", models[mi].label, probe_rc);
+        if (probe_rc == 0) {
+            CHECK(layout_probe.n_params == n_params,
+                  "%s wubu_count_params %zu matches wubu_init n_params %zu",
+                  models[mi].label, n_params, layout_probe.n_params);
+            wubu_free(&layout_probe);
+        }
 
         double tps1 = 0.0, tpsn = 0.0;
         int rc1 = 0, rcn = 0;

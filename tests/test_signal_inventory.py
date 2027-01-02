@@ -121,12 +121,23 @@ class SignalInventoryContractTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], "WIRED")
         self.assertIn("wubu_ball_ssm_nested_forward", rows[0]["live"])
-        self.assertIn("src/wubu_model.c:7049", rows[0]["live"])
         backward = [r for r in self.rows if "Nested SSM analytic backward" in r["construct"]]
         self.assertEqual(len(backward), 1)
         self.assertEqual(backward[0]["status"], "WIRED")
         self.assertIn("wubu_ball_ssm_nested_backward_full", backward[0]["live"])
-        self.assertIn("src/wubu_model.c:8367", backward[0]["live"])
+        for row, symbol in (
+            (rows[0], "wubu_ball_ssm_nested_forward"),
+            (backward[0], "wubu_ball_ssm_nested_backward_full"),
+        ):
+            match = re.search(
+                r"live call at\s*`((?:src|include)/[A-Za-z0-9_./-]+):(\d+)`",
+                row["live"],
+            )
+            self.assertIsNotNone(match, row["live"])
+            lines = (ROOT / match.group(1)).read_text(errors="replace").splitlines()
+            line_no = int(match.group(2))
+            self.assertLessEqual(line_no, len(lines), "%s:%d out of range" % (match.group(1), line_no))
+            self.assertIn(symbol, lines[line_no - 1])
 
     def test_live_call_refs_point_at_named_symbol(self):
         patterns = (
@@ -152,14 +163,14 @@ class SignalInventoryContractTest(unittest.TestCase):
         sections = Counter(r["section"] for r in self.rows)
         self.assertEqual(sections.get("B", 0), 23)
         self.assertEqual(sections.get("E", 0), 14)
-        self.assertEqual(counts.get("PRESENT-UNWIRED", 0), 50)
+        self.assertEqual(counts.get("PRESENT-UNWIRED", 0), 45)
         self.assertEqual(sum(sections.values()), 75)
         summary = re.search(r"Table row counts:([^\n]+)", self.text)
         self.assertIsNotNone(summary, "missing table row counts summary")
         text = summary.group(1)
         self.assertIn("audio 23", text)
         self.assertIn("nesting 14", text)
-        self.assertIn("PRESENT-UNWIRED 50", text)
+        self.assertIn("PRESENT-UNWIRED 45", text)
 
     def test_no_duplicated_non_claims_paragraph(self):
         non_claims = self.text.split("## Non-claims", 1)[1]

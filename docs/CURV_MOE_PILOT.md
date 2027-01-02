@@ -1,7 +1,9 @@
 # Mixture-of-curvature experts (HELM-MiCE) pilot
 
-Status: implemented behind config (default OFF), measured, **not adopted**.
-Lane: `swarm-l183-math-curvature-moe`. Date: 2026-12-31.
+Status: implemented and **ON by default** (all-designs-on order 2026-12-31:
+`curv_moe_experts=2`, `topk=1`); measured, **not adopted as an accuracy win**.
+Lane: `swarm-l183-math-curvature-moe`. Date: 2026-12-31; updated 2027-01-02
+with `--curv-moe-hidden` (lane `swarm-l589-math-curv-moe-live-ffn`).
 
 ## What landed
 
@@ -155,3 +157,56 @@ python3 scripts/wubu_curv_moe_pilot.py --tokens 2000000 --seeds 42,43,44 \
   --arms mice,euclid_moe,dense,dense_total --max-val-bytes 16384 \
   --workdir /tmp/curv_moe_run2
 ```
+
+## Per-expert hidden width (`--curv-moe-hidden`) — 2027-01-02
+
+`WuBuConfig.curv_moe_hidden` (CLI `--curv-moe-hidden F`) sets the per-expert FFN
+width directly, so the live layer width is `d_ff = E * F` (the `--ff` flag is
+overridden to `E * F` when both are given). Validation and `wubu_init` fail
+closed unless `d_ff == curv_moe_experts * curv_moe_hidden`; `0` keeps the
+existing `d_ff / E` partition. The checkpoint carries a `curv_moe_hidden` KV
+key (legacy checkpoints without it load with the derived partition). The
+existing `w_gate`/`w_up`/`w_down` rows, `lo_moe_proto`/`lo_moe_curv` offsets,
+CPU `seq_forward_backward_impl`, `wubu_step_token` and the CUDA
+`wubu_t_curv_moe_*` kernels all use the same layout, so no separate parameter
+block was added. `test_all_designs_on` checks the hidden/derived layout parity,
+the validation failure on mismatch and that the router prototypes receive
+gradients.
+
+## GPU matched-token A/B (queued in `docs/NOW.md` `## needs-gpu`)
+
+The RTX 5050 matched-token A/B (Poincare MiCE vs Euclidean-MoE control vs
+active/total dense, seeds 42/43/44, >=2,000,000 unique tokens, per-domain
+held-out BPC on `data/wubu_val.txt` and a fixed FineWeb slice, Pareto ledger
+via `scripts/wubu_efficiency_pareto.py`) is queued in `docs/NOW.md` because
+this worktree has no CUDA device and the bot does not train. Win threshold for
+the lane: mean paired BPC delta (arm - dense) <= -0.010, 95% paired CI upper
+< 0, no domain worse than +0.010, expert load in `[0.5/E, 2.0/E]`, finite
+`max_bn2 < 0.95`, matched-compute Pareto win. Note the pilot script's built-in
+win flag uses the stricter -0.015 threshold; report both.
+
+## Review fixes (2027-01-02, lane `swarm-l613-math-curv-moe-live-ffn-fix`)
+
+- `--ff` on `--resume` used to leave `curv_moe_hidden` stale, so
+  `d_ff != E*hidden` failed in `wubu_validate_config`; the override now
+  re-derives `curv_moe_hidden = d_ff / E` (or clears it when the new width
+  does not divide by `E`, which validation then rejects).
+- `wubu_config_enable_all_designs` forced `curv_moe_experts=2`/`topk=1`, which
+  broke resume of any checkpoint saved with another expert count (E=4 with
+  `curv_moe_hidden` could not resume at all). The migration only fills in
+  `E`/`topk` when they are off, so an explicit layout survives resume.
+- `wubu_validate_config` now rejects `curv_moe_experts < 2` and
+  `d_ff % E != 0` for an implied-width partition (`hidden == 0`), so resize
+  and resume fail closed at validation instead of later in `wubu_init`.
+- Tests: `tests/test_all_designs_on.c` pins the KV round-trip, the all-designs
+  resume layout, the validation divisibility check and `wubu_init` rejection;
+  `tests/test_curv_moe_resume.py` (gate FD) exercises the CLI resume and
+  `--ff` override paths. Both fail on the pre-fix tree.
+
+Design note: `--curv-moe-hidden F` is strictly redundant with `--ff E*F`
+(it just overwrites `d_ff`), so the queued A/B measures the same MoE layout
+(`mice`, `--curv-moe-experts 4 --curv-moe-topk 2 --ff 128`) that the pilot
+table above already records as not a Pareto win (`mice − dense_total`
++0.0189 BPC, 95% CI [-0.0008, +0.0387]). Per the 2026-12-31 all-designs-on
+order the block stays ON by default; the A/B is reported honestly, not used
+as a keep/drop gate.

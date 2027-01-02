@@ -365,3 +365,10 @@
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
 
 - 2027-01-02: folded into main: swarm-l530-port-0d3929b0, swarm-l494-port-a0ce0944-b2, swarm-l493-port-b5cc1358, swarm-l534-port-9f0bff28, swarm-l563-port-083e348e, swarm-l574-math-attention-entropy-guard-fix.
+
+- 2027-01-02: folded into main: carry/bf30e962, swarm-l581-math-f16-register-train-path-fix, swarm-l595-math-hyperbolic-residual-vq-fix, swarm-l597-math-hyperbolic-kv-cache-fix, swarm-l613-math-curv-moe-live-ffn-fix, swarm-l619-math-audio-band-perceptual-frontend-fix, swarm-l606-math-complex-2x2-block-gemm-fix, swarm-l542-port-cfb79221, swarm-l538-audit-EG-1798876472, swarm-l550-audit-FK-1798876465, swarm-l549-audit-FG-1798876460, swarm-l545-audit-FB-1798876460.
+- 2027-01-02: folded into main: swarm-l560-port-04576e1a (commit 04576e1a already an ancestor via 836d1f15/e448d073; build green, Gate GI 30/0, manifest GK registered).
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
+
+- 2027-01-02: folded into main: swarm-l560-port-04576e1a, swarm-l543-audit-FA-1798876452, swarm-l558-audit-DC-1798876450, swarm-l532-audit-G-1798868905, swarm-l573-math-f16-register-train-path, swarm-l551-audit-CR-1798876416, swarm-l569-math-hyperbolic-kv-cache, swarm-l576-math-hyperbolic-residual-vq, swarm-l589-math-curv-moe-live-ffn, swarm-l590-math-ball-moe-live-ffn, swarm-l592-audit-D16-1798881265, swarm-l602-math-riem-adam-all-matrices.

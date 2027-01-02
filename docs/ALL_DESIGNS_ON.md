@@ -11,6 +11,7 @@ reported evidence, not as a gate.
 
 | Design | Flag / config field | Default | CPU+CUDA wiring | Previously measured A/B (reported, not gating) |
 |---|---|---|---|---|
+| Packed f16 register tiled GEMM + branchless f16 ladder | `--f16-register` / `--no-f16-register` / `f16_register` | ON (`1`) | CPU tiled GEMM (`tcfg.use_register_f16`, `wubu_reg_pack4_f16`/`wubu_reg_dot_f16` fast ladder); CUDA trainer has no register-stack consumer, config KV round-trips | f16 GEMM matches its f16-rounded reference to 1e-5 and stays within 1e-3 of f32 GEMM (`tests/test_wubu_tiling.c`, `docs/REGISTER_KERNELS.md`); ladder all-2^32 exact vs careful; CPU A/B queued under `docs/NOW.md` (`docs/REGISTER_KERNELS.md`) |
 | Mixed-curvature product head split | `--product-head-split` / `product_head_split` (Euclidean head curvature `--product-euc-curv` / `product_euc_curv`, default `1e-9`) | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) — **invalidated 2027-01-01**: Euclidean heads used the Poincare `sqrt_c`, `c_h` was hardcoded, split `d_c_h` leaked into alpha, and `--product-head-split 0` could not reset a resumed split; fixed, GPU rerun queued in `docs/NOW.md` |
 | Riemannian AdamW on embedding/readout rows | `--riem-embed-adam` / `riem_embed_adam` | ON (`1`) | optimizer row step CPU+CUDA | mean paired +0.0136 BPC, CI [-0.0374,+0.0646] (`docs/RIEMANNIAN_READOUT_ADAM.md`) |
 | Riemannian AdamW on layer ball matrices | `--riem-adam-matrices` / `riem_adam_matrices` | ON (`1`); control `--no-riem-adam-matrices` | layer attention/FFN matrices, CPU+CUDA | GPU A/B queued in `docs/NOW.md` (`docs/RIEMANNIAN_MATRIX_ADAM.md`) |
@@ -23,7 +24,7 @@ reported evidence, not as a gate.
 | Level descriptor `ld_i` + spread `sigma_i` | `--nest-descriptor` / `nest_descriptor` | ON (`1`); control `--nest-descriptor-control` (`2`) | per-slot context add + next tangent lift, CPU+CUDA | gate EH; GPU A/B queued in `docs/NOW.md` (`docs/NEST_DESCRIPTOR_SPREAD.md`) |
 | Learnable nest boundary points (Eq. 2) | `--nest-boundary` / `nest_boundary`, `--nest-boundary-k` / `nest_boundary_k` | ON (`1`, K=3; K=0 same-param control) | per-slot residual after nest rotation, CPU + CUDA trainer; checkpoint KV/tensor | GPU A/B queued in `docs/NOW.md` needs-gpu (`docs/NEST_BOUNDARY_POINTS.md`) |
 | Curvature token router (H/E/S) | `--curv-router 2` / `curv_router` | ON (`2`) | dedicated per-layer router block, CPU+CUDA | 3 seeds, 2M tokens: no win (`docs/CURVATURE_TOKEN_ROUTER.md`) |
-| Mixed-curvature MoE FFN | `--curv-moe-experts 2` / `curv_moe_experts` | ON (`2`, top1) | FFN experts, CPU+CUDA | -0.0739 BPC vs dense, Pareto false; -0.0107 vs Euclidean MoE (`docs/CURV_MOE_PILOT.md`) |
+| Mixed-curvature MoE FFN | `--curv-moe-experts 2` / `curv_moe_experts` (+ `--curv-moe-hidden F`) | ON (`2`, top1) | FFN experts, CPU+CUDA | -0.0739 BPC vs dense, Pareto false; -0.0107 vs Euclidean MoE (`docs/CURV_MOE_PILOT.md`) |
 | Shell curvature ladder | `--shell-scale PHI --shell-spread-lambda 1.0` / `shell_scale`, `shell_spread_lambda` | ON (`PHI`, `1.0`) | curvature init + ladder spread/floor objective, CPU+CUDA | overall -0.0003 BPC CPU; GPU A/B queued under docs/NOW.md needs-gpu (`docs/SHELL_CURVATURE_LADDER.md`) |
 | Poincare entailment-cone aux loss | `--entail-cone-weight 0.05 --entail-cone-aperture 0.5` / `entail_cone_weight`, `entail_cone_aperture` | ON (`0.05`, `0.5`) | hierarchy-span pair loss + analytic backward, CPU+CUDA | regression contract passes; GPU A/B queued in `docs/NOW.md` (`docs/ENTAILMENT_CONE.md`) |
 | Lorentz hyperboloid readout | `--lorentz-readout` / `lorentz_readout` | ON (`1`) | mixed logits, CPU+CUDA | mean paired +0.0009 BPC (`docs/LORENTZ_READOUT.md`) |
@@ -46,6 +47,7 @@ reported evidence, not as a gate.
 | Power-tower iterated-log radial positional encoding | `--radial-tower 1` / `radial_tower`, `radial_tower_levels` | ON (`1`, levels `4`); `2` = learned positional-embedding control, `0` = off | token input of the nested stack, CPU+CUDA (backward, checkpoint KV + tensors) | UNMEASURED; GPU A/B queued under docs/NOW.md needs-gpu (`docs/RADIAL_TOWER.md`) |
 | Gyromidpoint ball-attention value aggregation | `--ball-attn-agg gyromid\|tangent` / `attn_agg` | ON (`1` gyromid; `0` keeps the tangent control) | attention value aggregation, CPU+CUDA | wired + FD gate EJ; GPU A/B queued under `docs/NOW.md` needs-gpu (`docs/BALL_ATTN_AGG.md`) |
 | Hyperbolic VAE bottleneck + Poincare KL | `--ball-vae-weight` / `ball_vae_weight`, `--ball-vae-sigma` / `ball_vae_sigma` | ON (`0.01`, sigma `0.05`) | final hidden-state reparameterization + KL, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_VAE.md`) |
+| Fused 2x2 complex block query projection | `--complex-block 0|1` / `complex_block` | ON (`1`) | ball-attention query projection residual, CPU+CUDA | parity gate FP 13/0; GPU A/B queued in `docs/NOW.md` (`docs/COMPLEX_BLOCK_GEMM.md`) |
 | Dual-nested spatio-temporal WuBu nest (WuBu-S + WuBu-T) | `WuBuOmniUnifyCfg.st_nest` / `st_nest` | ON (`1`) | multimodal omni live path (video + audio frame latents), C11 + CUDA level kernels | CPU synthetic slice: next-frame MSE 0.176616 vs 0.175043 control (not a win); real-slice GPU A/B queued (`docs/ST_NEST.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
@@ -113,19 +115,38 @@ combined default path, and how they are now composed:
 ## Layer-family growth with all designs enabled
 
 `wubu_scale_nest_ball()` copies every per-layer block, including nested SSM,
-curvature router, MoE prototypes/curvatures, MLP attention, and nest rotation.
-The inserted shell is function-preserving: its FFN/MoE/attention outputs and
-SSM drive are neutralized, its curvature-router gain is zero, and the old coda
-keeps the final slot. Growing a 2-layer looped model sets `loop_all_layers=1`
-so the loop schedule remains the exact extension of the original 2-layer
-schedule. Curvature-floor-dependent parameters and layer-indexed SSM bits are
-remapped to the destination slots.
+curvature router, MoE prototypes/curvatures, MLP attention, nest rotation and
+the nest descriptor. The inserted shell is function-preserving: its
+FFN/MoE/attention outputs and SSM drive are neutralized, its curvature-router
+gain is zero, its tangent flow/nest rotation/nest descriptor are re-initialised
+to identity (the descriptor context is zero, and its sigma is copied from the
+previous shell so the following slot's tangent beta is unchanged), and the old
+coda keeps the final slot. Growing a 2-layer looped model sets
+`loop_all_layers=1` so the loop schedule remains the exact extension of the
+original 2-layer schedule. Curvature-floor-dependent parameters and
+layer-indexed SSM bits are remapped to the destination slots.
 
 FFN width growth (`--family-target-ff`) grows each curvature-MoE expert slice in
 place (gate/up rows and the down block keep their expert boundaries); the extra
 rows get zero down columns, so widening stays function-preserving
 (`growth_logits_max_abs = 0`) under all-on defaults. Gate G checks this after
 the layer-family round-trip.
+
+## Layer-family growth parity fix (2027-01-02)
+
+Gate G had been failing on main because the copied trained nest-descriptor block
+of the inserted shell was left in place: it adds its context vector to the
+residual stream after the layer (no output projection in between) and feeds its
+sigma to the next slot's tangent beta, so the "identity" shell actually changed
+the logits (`growth_logits_max_abs` 4.5e-02 > 1e-4) and the guard rolled the
+growth back. `wubu_scale_nest_ball()` now zero-initialises the inserted shell's
+nest descriptor and copies the previous shell's sigma raw into it so the
+following slot keeps its tangent beta. Measured on the Gate G smoke checkpoint:
+`growth_logits_max_abs` 4.514e-02 -> 2.38e-07 (2L/2K -> 3L/2K), shrink back
+3L/2K -> 2L/2K ok, FFN widen parity 0.00e+00.
+`tests/test_physics_scale.c` (`test_exact_growth`) now poisons the coda's
+nest-descriptor block before growing so a regression in the neutralisation
+fails the parity check.
 
 ## Verification
 
@@ -136,6 +157,12 @@ the layer-family round-trip.
   MP-2S hidden-matrix ownership (AdamW excludes the six matrices), strict
   Hebbian canary acceptance, ledger append/anchor roundtrip, the default
   HyperRL stage, and the CUDA fail-closed/CPU-only claim in this document.
+  The doc check rejects assertions that the combined Huginn/looped schedule
+  runs on CUDA (the historical slot-schedule enumeration that claimed the
+  CUDA layer loop was one of the composed slots); mentioning the CUDA layer
+  loop inside the limitation sentence is not an overclaim, and the doc must
+  still contain the **CPU-only** statement plus the fail-closed `huginn`/`n_loops`
+  limitation.
 - `./wubu_fast --train <text> --steps 3 --scale tiny` and `--scale base`
   complete with finite loss and no NaN.
 - The live model checkpoint layout changed (dedicated curvature-router block,

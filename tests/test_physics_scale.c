@@ -12,6 +12,7 @@
 #include "wubu_physics_scale.h"
 #include "wubu_ball_lora.h"
 #include "wubu_model.h"
+#include "wubu_nest_desc.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -121,6 +122,19 @@ static void test_exact_growth(void)
     uint32_t k = m.cfg.n_loops ? m.cfg.n_loops : 1u;
     const size_t plen = sizeof(probe) - 1u;
     CHECK(wubu_seq_logits(&m, probe, plen, k, before) == 0, "baseline logits");
+    /* Simulate a trained coda: the nest-descriptor block of the last shell is
+     * non-identity (it adds a residual context vector and feeds its sigma to
+     * the next slot).  A regression in the growth morphism's neutralisation
+     * shows up in the parity delta below. */
+    if (m.lo_nest_desc != SIZE_MAX) {
+        float *nd = m.params + m.off_layers
+                  + (size_t)(cfg.n_layers - 1u) * m.layer_stride + m.lo_nest_desc;
+        const size_t ndn = wubu_nest_desc_param_count((int)m.cfg.d_model);
+        for (size_t i = 0; i < ndn; i++) nd[i] = 0.03f * (float)((int)(i % 7u) + 1);
+        nd[m.cfg.d_model] = 1.5f;
+        CHECK(wubu_seq_logits(&m, probe, plen, k, before) == 0,
+              "baseline logits after nest-descriptor poison");
+    }
     double bpc0 = eval_bpc(&m, probe, sizeof(probe));
     size_t params0 = m.n_params;
 

@@ -120,3 +120,7 @@ test_wubu_quat_interp
 test_wubu_quat_interp_san
 test_wubu_quat_interp_ubsan
 test_wubu_quat_interp_tsan
+test_audio_bands_kodak
+test_audio_bands_kodak_san
+test_audio_bands_kodak_ubsan
+test_audio_bands_kodak_tsan

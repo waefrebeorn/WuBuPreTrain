@@ -127,8 +127,18 @@ deterministic smoke so it stays within budget.
 
 | Model | Parameters | Config | 1 worker | 4 workers | 4/1 scaling |
 |---|---:|---|---:|---:|---:|
-| 1.2M | 1,253,768 | L=8, d=128, H=16, ff=256, ctx=64 | 749.0 tok/s | 1117.3 tok/s | **1.49x** |
-| 8M | 7,823,884 | L=12, d=256, H=8, ff=576, ctx=64 | 130.4 tok/s | 209.0 tok/s | **1.60x** |
+| 1.2M | 1,256,360 | L=5, d=128, H=16, ff=208, ctx=64 | 87.2 tok/s | 110.8 tok/s | **1.27x** |
+| 8M | 8,012,591 | L=12, d=224, H=8, ff=256, ctx=64 | 10.5 tok/s | 11.7 tok/s | **1.11x** |
+
+The achieved values above were sampled under external host load (load/core 1.53,
+timing assertion skipped); the parameter-count bands and the count-vs-init
+consistency check are deterministic. Configs were recalibrated after the
+all-designs-on default grew the per-layer footprint (attention weights, curv
+router, tangent flow, etc.), keeping the original `[1.15M, 1.35M]` and
+`[7.5M, 8.5M]` bands unchanged. `wubu_count_params` now resolves the same
+derived layout fields as `wubu_init` (`ssm_mask -> attn_window`,
+`mla_rank -> attn_window/mla_rope_dim`) so the counted and allocated parameter
+counts agree.
 
 Both configs verify positive scaling (4-worker throughput above 1-worker) with
 no regression under contention; the test asserts `4-worker >= 1.05x 1-worker`.
