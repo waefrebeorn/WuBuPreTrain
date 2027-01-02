@@ -1,9 +1,5 @@
 # WuBu now
 
-2027-01-02: the CUDA trainer accepts the combined all-on default preset (Huginn, loops, LoxoRel, MP-2S, Einstein/Lorentz readout, curvature MoE, geodesic decode, shell router). Lorentz mix/backward and the MP-2S host helpers live in their own translation units so libwubu_gpu.a can link them, and scripts/build_wubu_gpu.sh pulls transitive host helpers automatically. Gate: make cuda_all_on_support (predicate accepts the tiny all-on preset) and scripts/build_wubu_gpu.sh --mode cuda (test_wubu_gpu_backend links). Device runtime and CUDA/CPU parity are not verified on this CPU box.
-
-Devil's-advocate fix (2027-01-02): archived checkpoints load fully again, including legacy files that lack ball-flow, tangent-flow, or radial-tower tensors (those keep canonical initialization). MP-2S optimizer state is saved in checkpoints and restored on load, and converting the optimizer to AdamW no longer clears the MP-2S design flag or its state. Gates: scripts/wubu_ckpt_load_check.sh, tests.test_ckpt_compat_gate, make mp2s_resume_gate.
-
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
 
 ## Rules
@@ -159,27 +155,26 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix wizard_distill planted-rollback gate under all-on (editing README.md, docs/NOW.md, docs/WIZARD_DISTILL.md, src/wubu_wizard_distill.c)
-- Fix review findings: Anisotropic resonant gating of nested levels (editing .gitignore, Makefile, README.md, config/scale_ladder/rung0.json, config/scale_ladder/rung1.json)
+- Fix review findings: Anisotropic resonant gating of nested levels (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
 - Fix live resume divergence and hang from reverted double-precision change (editing Makefile, include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, scripts/check_all_headers.sh)
-- Fold swarm-l358-audit-AI-budget into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, src/wubu_model.c, tests/test_ckpt_grow_migrate.py)
+- Fold swarm-l358-audit-AI-budget into main
 - Fold swarm-l357-nest-bench-stage4-fix into main (editing src/wubu_model.c)
-- Fix failing gate CN (editing tests/test_wubu_pretrain.c)
-- Wire the complete owner hyperbolic transformer block (editing README.md)
+- Fix failing gate CN
+- Wire the complete owner hyperbolic transformer block (editing README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
 - Fix failing gate Z (editing src/wubu_main.c, src/wubu_model.c)
 - Fix failing gate X
 - Fold swarm-l400-math-nest-projective-cascade-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/PROJECTIVE_CASCADE.md)
 - Fold swarm-l376-math-nest-scale-aware-maps into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_ATTN_AGG.md)
-- Fold swarm-l219-port-72a5557f into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_ATTN_AGG.md)
 - Fold swarm-l203-port-72a5557f into main
-- Fold swarm-l244-math-attn-entropy-collapse-guard into main
-- Fold swarm-l391-math-nest-descriptor-spread-fix into main
-- Fix review findings: Re-land the double-precision/probe heal without divergence (editing src/wubu_curv_router.c, src/wubu_model.c, tests/test_all_designs_on.c, tests/test_wubu_pretrain.c)
+- Fold swarm-l244-math-attn-entropy-collapse-guard into main (editing README.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md)
+- Fix review findings: Re-land the double-precision/probe heal without divergence (editing README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
 - Fold swarm-l422-math-nest-scale-aware-maps-fix into main
-- Fix review findings: Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_mp2s.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_mp2s.c, tests/test_lorentz_branch.c)
+- Fix review findings: Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_mp2s.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_mp2s.c, tests/test_all_designs_compose.c)
+- Fold swarm-l399-hermes-8273324566-fix into main
+- Fold swarm-l393-math-nest-resonant-anisotropy-gate into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NEST_ANISO_GATE.md)
+- Fix failing gate AJ
 
 ## Recent results
-- swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
-- swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
 - swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
 - swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
@@ -188,6 +183,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l442_port_ceac527a: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
 - swarm_l447_math_lorentz_hidden_layer: GOAL G1 | OUTCOME neutral | METRIC lorentz_branch_regression_checks 0 -> 28 (GPU A/B queued: docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l448_port_99f3f074: GOAL G5 | OUTCOME win | METRIC merge_build_errors 12 -> 0 (worker-reported)
+- swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
+- swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 
 ## needs-gpu
 
