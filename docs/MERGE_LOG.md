@@ -289,3 +289,5 @@
 - 2027-01-01: folded into main: carry/125502e8f4.
 
 - 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge.
+
+- 2027-01-01: folded into main: swarm-l382-port-b78b7ab1.
