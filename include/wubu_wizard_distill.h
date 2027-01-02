@@ -79,6 +79,10 @@ typedef struct {
     uint32_t vocab_size;
     uint32_t ctx_len;
 
+    /* ---- optional model overrides (applied only when has_* is nonzero) ---- */
+    int      has_ball_vae_weight;
+    double   ball_vae_weight;     /* >= 0; 0 disables the ball-VAE term          */
+
     /* ---- donor shard contract ---- */
     uint32_t donor_rows;          /* expected shard shape[0]                    */
     uint32_t donor_dim;           /* expected shard shape[1]                    */
@@ -169,6 +173,11 @@ typedef struct {
     bool     poisoned_rollback_triggered;
     bool     poisoned_rollback_restored;
     uint64_t poisoned_rollback_bytes_differ;
+    bool     planted_rollback_triggered;
+    bool     planted_rollback_restored;
+    uint64_t planted_rollback_bytes_differ;
+    bool     planted_geo_absorption_exercised;
+    bool     planted_pre_rollback_regressed;
 } WuBuWizardDistillFixtures;
 
 typedef struct {
@@ -218,6 +227,7 @@ typedef struct {
     bool     distill_rollback_restored;
     uint64_t distill_rollback_bytes_differ;
     double   distill_bpc_delta;   /* student_bpc - merge_bpc                    */
+    double   distill_pre_rollback_bpc; /* student_bpc before any rollback       */
 
     WuBuWizardDistillFixtures fixtures;
 
