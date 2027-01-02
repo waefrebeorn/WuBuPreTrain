@@ -215,3 +215,4 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
 - swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
+- 2027-01-02: Gate FK is green again: the all-designs composition check's doc clause no longer false-fires on the honest "CPU-only until the CUDA layer loop grows multi-slot Huginn support" sentence; it now rejects only real CUDA overclaim assertions and requires the fail-closed `huginn`/`n_loops` statement. Gate GK (nest descriptor) was implemented but missing from the gate manifest and the runner gate orders; registered both so `./scripts/check_all_headers.sh` and the manifest parity checks pass.

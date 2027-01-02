@@ -5204,15 +5204,25 @@ gate_FK() {
      && ./test_all_designs_compose >>"$log" 2>&1 \
      && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log" \
      && python3 - >>"$log" 2>&1 <<'PYDOC'
-import pathlib, sys
+import pathlib, re, sys
 doc = pathlib.Path("docs/ALL_DESIGNS_ON.md").read_text()
-bad = ["including CUDA, with Huginn", "CUDA layer loop"]
-if any(b in doc for b in bad):
+# Only an assertion that the Huginn/looped schedule runs on CUDA is an
+# overclaim; mentioning the CUDA layer loop in a limitation sentence is not.
+overclaims = [
+    "including CUDA, with Huginn",
+    re.compile(r"wubu_step_token`?,?\s*CUDA layer loop"),
+    re.compile(r"run in every slot schedule[^.]{0,120}CUDA", re.S),
+]
+if any((p.search(doc) if hasattr(p, "search") else p in doc) for p in overclaims):
     print("doc overclaims CUDA composition with Huginn / looped schedule")
     sys.exit(1)
 if "CPU-only" not in doc:
     print("doc must state the combined all-on default is CPU-only on CUDA")
     sys.exit(1)
+for needle in ("fails closed", "huginn", "n_loops"):
+    if needle not in doc.lower():
+        print("doc must state the CUDA trainer fails closed for huginn != 0 and n_loops > 1")
+        sys.exit(1)
 PYDOC
   then
     gate_pass "Gate FK: layer transport, nest transition, Huginn, MP-2S ownership (AdamW exclusion), strict Hebbian canary, ledger roundtrip, default HyperRL, CPU-only CUDA doc claim and step_token compose in the default path" FK
@@ -6222,7 +6232,7 @@ gate_EG() {
 
 gate_GK() {
   gate_begin GK local
-  local log="${GATE_TMP}/eh.log"
+  local log="${GATE_TMP}/gk.log"
   reset_test_scratch
   if make -j"$NPROC" test_nest_desc >"$log" 2>&1 && ./test_nest_desc >>"$log" 2>&1; then
     gate_pass "Gate GK: learnable level descriptor/spread finite-difference gradient parity, sigma positivity and identity init passed" GK
@@ -6266,8 +6276,8 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do
