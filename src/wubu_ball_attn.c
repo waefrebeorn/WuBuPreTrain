@@ -1,6 +1,7 @@
 #include "wubu_ball_attn.h"
 #include "wubu_fastpath.h"
 #include "wubu_kernels.h"
+#include "wubu_linear_attn.h"
 #include "wubu_space.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
@@ -840,7 +841,12 @@ int wubu_ball_attn_slot_init(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *c
     st->v_ring = (float *)calloc(W * D, sizeof(float));
     st->k_nest = (float *)calloc(D, sizeof(float));
     st->v_nest = (float *)calloc(D, sizeof(float));
-    if (!st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest) {
+    size_t H = cfg->n_heads;
+    size_t DH = (H > 0u) ? D / H : 0u;
+    st->lin_kv = (float *)calloc(H * DH * DH, sizeof(float));
+    st->lin_z = (float *)calloc(H * DH, sizeof(float));
+    if (!st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest ||
+        !st->lin_kv || !st->lin_z) {
         wubu_ball_attn_slot_free(st);
         return -1;
     }
@@ -860,6 +866,12 @@ void wubu_ball_attn_slot_reset(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg 
         if (st->v_ring) memset(st->v_ring, 0, W * D * sizeof(float));
         if (st->k_nest) memset(st->k_nest, 0, D * sizeof(float));
         if (st->v_nest) memset(st->v_nest, 0, D * sizeof(float));
+        if (st->lin_kv) {
+            size_t H = cfg->n_heads;
+            size_t DH = (H > 0u) ? D / H : 0u;
+            memset(st->lin_kv, 0, H * DH * DH * sizeof(float));
+            memset(st->lin_z, 0, H * DH * sizeof(float));
+        }
         st->count = 0;
         st->nest_count = 0;
     }
@@ -874,6 +886,8 @@ void wubu_ball_attn_slot_free(WuBuBallAttnSlotState *st)
     free(st->v_ring);
     free(st->k_nest);
     free(st->v_nest);
+    free(st->lin_kv);
+    free(st->lin_z);
     memset(st, 0, sizeof(*st));
 }
 
@@ -1219,6 +1233,7 @@ struct WuBuBallAttnCache {
     float  *rrms_q, *rrms_k;
     double *th_cap;
     float  *y_raw;
+    float  *lin_den;  /* [T*H] linear-attention normalizer (linear_attn mode) */
     /* attention entropy telemetry (populated when the entropy floor is set) */
     double ent_sum, frob_sum, hinge_sum;
     size_t ent_rows, collapse_rows;
@@ -1259,6 +1274,7 @@ void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
     free(c->rrms_k);
     free(c->th_cap);
     free(c->y_raw);
+    free(c->lin_den);
     free(c->ent_head);
     free(c->frob_head);
     free(c);
@@ -1626,6 +1642,18 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
     double max_bn2 = 0.0;
     double uq[WBA_STACK_D], uk[WBA_STACK_D], uv[WBA_STACK_D];
 
+    if (cfg->linear_attn) {
+        WuBuLinearAttnShape lsh = { T, D, H, DH, 1e-6f };
+        cache->lin_den = (float *)malloc(T * H * sizeof(float));
+        if (!cache->lin_den) { rc = WBA_ERR_ALLOC; goto cleanup; }
+        if (wubu_linear_attn_fwd(&lsh, cache->Uq, cache->Uk, cache->Uv,
+                                 cache->y, cache->lin_den) != 0) {
+            rc = WBA_ERR_INVALID;
+            goto cleanup;
+        }
+        goto wba_linear_attn_out_proj;
+    }
+
     for (size_t h = 0; h < H; h++) {
         const double c_h = cache->c_head[h];
         for (size_t t = 0; t < T; t++) {
@@ -1816,8 +1844,9 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
         }
     }
 
+wba_linear_attn_out_proj:;
     const float *y_out = cache->y;
-    if (cfg->hop_hops > 0u && T > 1u) {
+    if (!cfg->linear_attn && cfg->hop_hops > 0u && T > 1u) {
         rc = wba_hop_forward(cfg, cache->y, cache, T, D);
         if (rc != WBA_OK) goto cleanup;
         y_out = cache->y_hop;
@@ -2088,6 +2117,15 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     if (wba_gemm(D, D, T, d_out_use, true, y_proj, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_o[i] += (double)dw_tmp[i];
 
+    if (cfg->linear_attn) {
+        WuBuLinearAttnShape lsh = { T, D, H, DH, 1e-6f };
+        if (!cache->lin_den) return;
+        if (wubu_linear_attn_bwd(&lsh, cache->Uq, cache->Uk, cache->Uv,
+                                 cache->y, cache->lin_den, dy,
+                                 dUqF, dUkF, dUvF) != 0) return;
+        goto wba_linear_attn_proj_bwd;
+    }
+
     /* Multi-hop message-passing backward (identity when hop_hops == 0). */
     if (cache->hop) {
         WuBuMultihopCfg hc = wba_hop_cfg(cfg);
@@ -2349,6 +2387,7 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
         }
     }
 
+wba_linear_attn_proj_bwd:;
     /* Projection backward */
     if (wba_gemm(D, D, T, dUqF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_q[i] += (double)dw_tmp[i];
@@ -2930,6 +2969,24 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     wba_matvec(w_v, xn, uv, D, D);
     if (!wba_finite_f32(uq, D) || !wba_finite_f32(uk, D) || !wba_finite_f32(uv, D))
         return WBA_ERR_NONFINITE;
+    if (cfg->linear_attn) {
+        if (!st->lin_kv || !st->lin_z) return WBA_ERR_INVALID;
+        WuBuLinearAttnShape lsh = { 1u, D, H, DH, 1e-6f };
+        WuBuLinearAttnState lstate;
+        lstate.D = D; lstate.H = H; lstate.DH = DH;
+        lstate.kv = st->lin_kv; lstate.z = st->lin_z;
+        if (wubu_linear_attn_step(&lsh, &lstate, uq, uk, uv, otmp) != 0)
+            return WBA_ERR_NONFINITE;
+        wba_matvec(w_o, otmp, out, D, D);
+        if (cfg->mix_scale > 0.0) {
+            float ms = (float)cfg->mix_scale;
+            for (size_t j = 0; j < D; j++) out[j] *= ms;
+        }
+        if (!wba_finite_f32(out, D)) return WBA_ERR_NONFINITE;
+        st->count++;
+        if (out_max_bn2) *out_max_bn2 = 0.0;
+        return WBA_OK;
+    }
     if (cfg->qk_norm) {
         for (size_t h = 0; h < H; h++) {
             size_t base = h * DH;

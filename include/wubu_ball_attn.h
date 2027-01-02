@@ -56,6 +56,7 @@ typedef struct {
     double   hop_geo_scale;    /* squared-distance weight (>=0) */
     double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
     int      agg_gyromid;      /* 0 = tangent-space log_0 value aggregation, 1 = exact weighted gyromidpoint */
+    int      linear_attn;      /* 1 = causal ELU+1 linear attention core (replaces windowed softmax) */
 } WuBuBallAttnCfg;
 
 /* Per-head attention entropy + Frobenius uniformity telemetry.
@@ -86,6 +87,8 @@ typedef struct {
     float   *v_ring;     /* [W * D] */
     float   *k_nest;     /* [D] */
     float   *v_nest;     /* [D] */
+    float   *lin_kv;     /* [H * DH * DH] ELU+1 linear-attention state */
+    float   *lin_z;      /* [H * DH] ELU+1 linear-attention normalizer state */
     uint32_t count;      /* tokens processed into this slot */
     uint32_t nest_count; /* number of evictions folded into the nested ball */
 } WuBuBallAttnSlotState;
