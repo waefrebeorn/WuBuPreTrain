@@ -227,11 +227,18 @@ _RE_LAYER_ROWS_D = re.compile(
     r"^(?:L\d+\.(?:w_down|delta\.w_o|mla_w_uk|mla_w_uv)|"
     r"opt\.muon\.L\d+\.w_down)$")
 _RE_CONV_W = re.compile(r"^(?:L\d+\.conv_w|patch_dec\.conv_w)$")
+_RE_NEST_ROT = re.compile(r"^L\d+\.nest_rot$")
+_RE_MOE_PROTO = re.compile(r"^L\d+\.moe_proto$")
+_RE_MOE_CURV = re.compile(r"^L\d+\.moe_curv$")
+_RE_SSM_NESTED = re.compile(r"^L\d+\.ssm\.nested_(?:curv|gate)$")
+_RE_CURV_ROUTER = re.compile(r"^L\d+\.curv_router$")
+_RE_FLOW_VEC = re.compile(r"^flow_(?:b|wt)$")
 _RE_MTP_HEAD = re.compile(r"^mtp\.\d+\.w_head$")
 _RE_MTP_PROJ = re.compile(r"^mtp\.\d+\.w_proj$")
 _RE_VECTOR = re.compile(
     r"^(?:ln_f|lm_bias|loop_res_w|patch_enc\.c_raw|patch\.ent_bias|"
     r"patch\.pool_w|patch_dec\.conv_b|patch_dec\.rec_a|"
+    r"geo_tau|lorentz_mix|lorentz_scale|"
     r"L\d+\.(?:ln1|conv_b|b_decay|c_raw|ln2|attn_ln|attn_c_raw|attn_beta|"
     r"attn_qk_scale|c_heads_raw|tbeta_raw|b_hgate|vres_alpha|res_ssm|res_ffn|"
     r"delta\.b_a|delta\.b_b|"
@@ -286,6 +293,29 @@ def infer_tensor_shape(
         if d_model and n % d_model == 0:
             return _finish_shape(d_model, n // d_model, n)
         return None
+    if _RE_FLOW_VEC.match(base):
+        if d_model and n == d_model:
+            return _finish_shape(1, d_model, n)
+        return None
+    if base == "flow_w":
+        if d_model and n == d_model * d_model:
+            return _finish_shape(d_model, d_model, n)
+        return None
+    if _RE_NEST_ROT.match(base):
+        if d_model and n == (d_model // 2) * d_model:
+            return _finish_shape(d_model // 2, d_model, n)
+        return None
+    if _RE_MOE_PROTO.match(base):
+        if d_model and n % d_model == 0:
+            return _finish_shape(n // d_model, d_model, n)
+        return None
+    if _RE_CURV_ROUTER.match(base):
+        if d_model:
+            rpad = (3 * d_model + 8 + d_model - 1) // d_model
+            return _finish_shape(rpad, d_model, n)
+        return None
+    if _RE_MOE_CURV.match(base) or _RE_SSM_NESTED.match(base):
+        return (1, n)
     if _RE_VECTOR.match(base):
         return (1, n)
     return None

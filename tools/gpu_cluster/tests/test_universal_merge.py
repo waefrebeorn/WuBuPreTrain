@@ -279,6 +279,33 @@ def test_tensor_axis_shapes_unit() -> None:
     check(universal_merge.infer_tensor_shape(
         "unknown.tensor", geometry, 12) is None,
         "axis: unknown tensor orientation is ambiguous")
+    check(universal_merge.infer_tensor_shape(
+        "geo_tau", geometry, 1) == (1, 1),
+        "axis: geo_tau is a scalar")
+    check(universal_merge.infer_tensor_shape(
+        "flow_w", geometry, 32 * 32) == (32, 32),
+        "axis: flow_w is (d_model, d_model)")
+    check(universal_merge.infer_tensor_shape(
+        "flow_b", geometry, 32) == (1, 32),
+        "axis: flow_b is a d_model vector")
+    check(universal_merge.infer_tensor_shape(
+        "L0.nest_rot", geometry, 16 * 32) == (16, 32),
+        "axis: L0.nest_rot is (d_model/2, d_model)")
+    check(universal_merge.infer_tensor_shape(
+        "L0.moe_proto", geometry, 2 * 32) == (2, 32),
+        "axis: L0.moe_proto is (n_experts, d_model)")
+    check(universal_merge.infer_tensor_shape(
+        "L0.curv_router", geometry, 4 * 32) == (4, 32),
+        "axis: L0.curv_router is (pad_rows, d_model)")
+    check(universal_merge.infer_tensor_shape(
+        "L0.moe_curv", geometry, 2) == (1, 2),
+        "axis: L0.moe_curv is a per-expert vector")
+    check(universal_merge.infer_tensor_shape(
+        "L0.ssm.nested_gate", geometry, 2) == (1, 2),
+        "axis: L0.ssm.nested_gate is a per-ball vector")
+    check(universal_merge.infer_tensor_shape(
+        "L0.curv_router", geometry, 4 * 32 + 1) is None,
+        "axis: L0.curv_router rejects a non-(pad_rows, d_model) count")
 
 
 def test_strict_counts_unit() -> None:
