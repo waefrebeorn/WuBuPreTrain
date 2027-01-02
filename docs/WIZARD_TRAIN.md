@@ -463,3 +463,18 @@ it is not a default win.
 After combining the absorption guard with main `92fd11c`, the previous negative warm-start test at learning rate 0.05 improved retention instead of regressing (`test_wizard_train`: 182 passed, 4 failed). The negative test now uses a learning rate of 0.5 to force a regression. All rejection assertions, retention thresholds, and production training defaults are unchanged. With this stronger negative case, `test_wizard_train` passed 186 checks with 0 failures.
 
 On main `41963808`, learning rate 0.5 also no longer caused the negative warm-start case to regress. The test now tries increasing learning rates (0.05, then 0.5 through 1.0 in steps of 0.05, then 2, 5, and 10) until retention regresses while the legacy random-init gate still passes, then applies the same rejection assertions. If no trial regresses, the test fails. Production training defaults and thresholds are unchanged.
+
+## Gate X re-verification after the audit X failure (2027-01-02)
+
+The audit reported Gate X failing with `bpc_gain=0.000000 ... byte_exact_reload=false` (every numeric field zero, i.e. the run aborted before any metric was measured). Re-running the gate on current main passes the self-test and the strict run:
+
+```
+python3 scripts/wubu_wizard_distill_gate.py --self-test
+python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
+  --steps 200 --min-bpc-gain 0.05 --bn2-max 0.80 --max-kl 0.10 \
+  --roundtrip-max-err 1e-6 --curvature 0.5 --seed 42 --work-dir /tmp/xgate
+```
+
+Report on current main `22e5b0f0`: `control_bpc=8.1859 base_bpc=8.1859 absorbed_bpc=8.1825 student_bpc=4.4701 gain=3.7158 absorb_gain=0.0034 retention_gain=3.7124 max_bn2=0.1600 mean_kl=0.0396 roundtrip_err=0.00e+00 byte_exact_reload=true`. An earlier run on `fcfcf9e0` gave `control_bpc=8.1306 ... student_bpc=4.4762 gain=3.6544 absorb_gain=0.0026 retention_gain=3.6518 max_bn2=0.1600 mean_kl=0.0448 byte_exact_reload=true`; repeated runs were identical.
+
+Root cause of the audit failure: the binary in the audit worktree was a stale build. That worktree reports the same failure when its prebuilt `wubu_wizard_train` is run directly, while a fresh rebuild of that same source revision (and of current main) passes the identical gate. No threshold, test, or code path was changed.
