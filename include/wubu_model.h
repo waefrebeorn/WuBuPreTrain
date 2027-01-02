@@ -73,6 +73,8 @@ typedef struct WuBuConfig {
     float    attn_temp;         /* initial inverse-temperature scale */
     float    attn_tangent_beta; /* tangent lift beta_tau */
     float    attn_nest_decay;   /* nested summary ball decay rho */
+    float    attn_entropy_floor;  /* per-head attention entropy floor (nats); <0 = auto 0.1*log(W), 0 = off */
+    float    attn_entropy_weight; /* hinge entropy-floor penalty weight; <=0 off */
     uint32_t ball_hops;         /* causal graph message-passing hops (0 = off) */
     uint32_t ball_hop_window;   /* positions spanned by one graph edge */
     float    ball_hop_tau;      /* hop softmax temperature (>0) */
@@ -669,6 +671,7 @@ typedef struct {
     double   max_ball_norm2;
     double   last_grad_norm;
     uint64_t escaped_ball_alarms;    /* W2500-2348: count of max_bn2 > 1.0 alarms */
+    uint64_t attn_collapse_rows;     /* attention entropy rows below floor (CPU path) */
     bool     stopped_by_signal;      /* W2500-1769: true if SIGTERM/SIGINT drained loop cleanly */
     uint64_t sphere_steps;           /* sphere-stack per-layer merge steps completed */
     double   sphere_final_loss;      /* final per-layer sphere merge loss */
@@ -1036,6 +1039,13 @@ int  wubu_model_mp2s_ensure(WuBuModel *m);
  * surviving AdamW moments and drops optimizer state that the target cannot
  * use, so the handoff is deterministic. Returns 0 on success. */
 int  wubu_model_convert_optimizer(WuBuModel *m, WuBuOptType opt_type);
+
+/* Attention entropy collapse telemetry (CPU live path). */
+void     wubu_model_attn_collapse_reset(void);
+uint64_t wubu_model_attn_collapse_rows(void);
+void     wubu_model_attn_collapse_add(uint64_t n);
+/* Effective per-head entropy floor in nats (resolves negative "auto"). */
+double   wubu_attn_entropy_floor_eff(const WuBuConfig *cfg);
 
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,

@@ -38,6 +38,10 @@
 #define WUBU_FP_SQRT2      1.414213562373095048801688724209698079
 #define WUBU_FP_MAX_SHIFT  709.0
 #define WUBU_FP_MIN_SHIFT  (-745.0)
+/* Vector exp builds the power of two from a biased exponent, so the input
+ * must stay in the normal double range; below ~-708 the exponent would go
+ * negative and corrupt the shift. Scalar fp_exp_d handles subnormals. */
+#define WUBU_FP_VEC_MIN_SHIFT (-708.0)
 
 static _Atomic int g_fp_forced_isa = -1;
 static _Atomic int g_fp_detected_isa = -1;
@@ -533,7 +537,7 @@ WUBU_FP_NO_VEC static void fp_softmax_scalar(const float *x, float *out,
 
 WUBU_FP_TARGET_AVX2 static __m256d fp_exp256_pd(__m256d x)
 {
-    x = _mm256_max_pd(x, _mm256_set1_pd(WUBU_FP_MIN_SHIFT));
+    x = _mm256_max_pd(x, _mm256_set1_pd(WUBU_FP_VEC_MIN_SHIFT));
     x = _mm256_min_pd(x, _mm256_set1_pd(WUBU_FP_MAX_SHIFT));
     __m256d z = _mm256_mul_pd(x, _mm256_set1_pd(WUBU_FP_INV_LN2));
     __m256d n = _mm256_round_pd(z, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -1108,7 +1112,7 @@ WUBU_FP_TARGET_AVX2 static void fp_softmax_avx2(const float *x, float *out,
 
 WUBU_FP_TARGET_AVX512 static __m512d fp_exp512_pd(__m512d x)
 {
-    x = _mm512_max_pd(x, _mm512_set1_pd(WUBU_FP_MIN_SHIFT));
+    x = _mm512_max_pd(x, _mm512_set1_pd(WUBU_FP_VEC_MIN_SHIFT));
     x = _mm512_min_pd(x, _mm512_set1_pd(WUBU_FP_MAX_SHIFT));
     __m512d z = _mm512_mul_pd(x, _mm512_set1_pd(WUBU_FP_INV_LN2));
     __m512d n = _mm512_roundscale_pd(z, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);

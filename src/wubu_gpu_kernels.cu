@@ -3494,6 +3494,78 @@ __global__ void wubu_t_attn_mix_fwd_kernel(
     }
 }
 
+/* Attention entropy collapse guard reduction (WuBuMath attnentropy /
+ * attnfrobenius invariants). Per query row: H = -sum_i p_i log p_i (uniform =
+ * log N, one-hot = 0) and Frobenius uniformity sum_i (p_i - 1/N)^2 (0 at
+ * uniform). One block per head; stats[h*5 + {0..4}] = {sum H, sum frob,
+ * collapse rows, rows, hinge sum}. The hinge penalty weight * mean(floor - H)+
+ * is atomically added to the loss scalar. */
+__global__ void wubu_t_attn_entropy_reduce_kernel(
+    const float *probs, size_t total_rows, size_t W, size_t max_slots,
+    size_t H, size_t seq, int use_nest, float floor, float weight,
+    double *stats, double *d_loss)
+{
+    const size_t h = (size_t)blockIdx.x;
+    if (h >= H) return;
+    const int tid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    __shared__ double sH[128];
+    __shared__ double sF[128];
+    __shared__ double sC[128];
+    __shared__ double sP[128];
+    __shared__ double sR[128];
+    double accH = 0.0, accF = 0.0, accC = 0.0, accP = 0.0, accR = 0.0;
+    for (size_t t = (size_t)tid; t < total_rows; t += (size_t)nthreads) {
+        size_t tl = t % seq;
+        int nslots;
+        if (tl < W) nslots = (int)tl + 1;
+        else if (use_nest) nslots = (int)W + 1;
+        else nslots = (int)W;
+        if (nslots <= 1) continue;
+        const float *prow = probs + (t * H + h) * max_slots;
+        double Hrow = 0.0, frow = 0.0;
+        double inv_n = 1.0 / (double)nslots;
+        for (int i = 0; i < nslots; i++) {
+            double pi = (double)prow[i];
+            if (pi > 1e-30) Hrow -= pi * log(pi);
+            double dev = pi - inv_n;
+            frow += dev * dev;
+        }
+        accH += Hrow;
+        accF += frow;
+        accR += 1.0;
+        if (Hrow < (double)floor) {
+            accC += 1.0;
+            accP += (double)floor - Hrow;
+        }
+    }
+    sH[tid] = accH; sF[tid] = accF; sC[tid] = accC; sP[tid] = accP; sR[tid] = accR;
+    __syncthreads();
+    for (int off = nthreads / 2; off > 0; off >>= 1) {
+        if (tid < off) {
+            sH[tid] += sH[tid + off];
+            sF[tid] += sF[tid + off];
+            sC[tid] += sC[tid + off];
+            sP[tid] += sP[tid + off];
+            sR[tid] += sR[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double *sh = stats + h * 5u;
+        atomicAdd(sh + 0, sH[0]);
+        atomicAdd(sh + 1, sF[0]);
+        atomicAdd(sh + 2, sC[0]);
+        atomicAdd(sh + 3, sR[0]);
+        atomicAdd(sh + 4, sP[0]);
+        if (weight > 0.0f && total_rows > 0u && H > 0u) {
+            /* mean over every (t,h) row, matching the backward gradient scale */
+            double denom = (double)total_rows * (double)H;
+            if (denom > 0.0) atomicAdd(d_loss, (double)weight * sP[0] / denom);
+        }
+    }
+}
+
 /* --- Causal windowed-graph multi-hop attention ------------------------- */
 __global__ void wubu_t_multihop_fwd_kernel(const float *x, float *out,
                                            size_t rows, size_t T, size_t D,
@@ -3656,7 +3728,8 @@ __global__ void wubu_t_attn_row_bwd_kernel(
     float *dkN, float *dvN,
     double *dbeta, double *dch, size_t T, size_t W, size_t max_slots,
     size_t H, size_t DH, int use_nest, float c, float deps, float meps,
-    float log_beta_limit, size_t B, int use_smem, int agg_gyromid)
+    float log_beta_limit, size_t B, int use_smem, int agg_gyromid,
+    float ent_floor, float ent_scale)
 {
     /* One block per (window, head); one thread per time step. The sliding
      * window row backward has no time recurrence, so all T steps run in
@@ -3730,6 +3803,16 @@ __global__ void wubu_t_attn_row_bwd_kernel(
         const float *pstore = probs + (gt * H + h) * max_slots;
         float pw[WUBU_TRAIN_ATTN_MAX_SLOTS];
         for (int i = 0; i < nslots; i++) pw[i] = pstore[i];
+
+        int ent_row_on = (ent_scale > 0.0f) ? 1 : 0;
+        float ent_H = 0.0f;
+        if (ent_row_on) {
+            for (int i = 0; i < nslots; i++) {
+                float pi = pw[i];
+                if (pi > 1e-30f) ent_H -= pi * logf(pi);
+            }
+            if (!(ent_H < ent_floor)) ent_row_on = 0;
+        }
 
         float dp[WUBU_TRAIN_ATTN_MAX_SLOTS];
         for (int i = 0; i < nslots; i++) dp[i] = 0.0f;
@@ -3838,6 +3921,10 @@ __global__ void wubu_t_attn_row_bwd_kernel(
         for (size_t j = 0; j < DH; j++) dqt[j] = 0.0f;
         for (int i = 0; i < nslots; i++) {
             float ds = pw[i] * (dp[i] - sum_pdp);
+            if (ent_row_on) {
+                float pi = pw[i];
+                ds += ent_scale * pi * (logf(pi > 1e-30f ? pi : 1e-30f) + ent_H);
+            }
             float dbeta_h = 0.0f;
             float dc_s = 0.0f;
             float dktmp[WUBU_TRAIN_ATTN_MAX_DH];
@@ -5752,6 +5839,9 @@ struct WuBuGpuTrainer {
     size_t lo_alpha_c_attn, lo_log_beta_attn;
     float *d_attn_scr;       /* L * attn_layer_floats */
     double *d_attn_dbl;      /* L * attn_layer_doubles */
+    double attn_entropy_floor;  /* per-head entropy floor (nats); 0 = off */
+    double attn_entropy_weight; /* hinge entropy-floor penalty weight */
+    double *d_attn_ent;      /* H * 5: sum H, sum frob, collapse, rows, hinge */
     /* gated DeltaNet-2 memory */
     int delta_on;
     size_t delta_R, delta_DR;
@@ -7776,6 +7866,11 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
     const unsigned int BH = (unsigned int)(B * H);
     const double ball_limit = 1.0 - tr->c_min_base;
 
+    if (tr->attn_on && tr->attn_entropy_floor > 0.0 && tr->d_attn_ent) {
+        if (cudaMemsetAsync(tr->d_attn_ent, 0,
+                            5u * H * sizeof(double)) != cudaSuccess) return -1;
+    }
+
     if (tr->curv_router_on) {
         if (cudaMemsetAsync(tr->d_bal, 0, tr->L * 6u * sizeof(double)) != cudaSuccess)
             return -1;
@@ -7994,6 +8089,13 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 tr->attn_use_nest, (float)ac, 1e-9f, 1e-12f, 0.998f, 20.0f,
                 tr->d_scalar + 1, T, tr->attn_agg);
             if (cuda_launch_checked() != 0) return -1;
+            if (tr->attn_entropy_floor > 0.0 && tr->d_attn_ent) {
+                wubu_t_attn_entropy_reduce_kernel<<<(unsigned int)H, 128u>>>(
+                    ap.probs, rows, W, tr->attn_max_slots, H, T,
+                    tr->attn_use_nest, (float)tr->attn_entropy_floor,
+                    (float)tr->attn_entropy_weight, tr->d_attn_ent, tr->d_scalar);
+                if (cuda_launch_checked() != 0) return -1;
+            }
             if (wubu_cuda_dev_gemm(ap.y, w_o, x1, rows, D, D, false, true, D, D, D,
                                    1.0f, 1.0f) != 0) return -1;
             (void)alpha;
@@ -8587,11 +8689,17 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             if (rblk > 256u) rblk = 256u;
             const size_t rsm = 2u * T * DH * sizeof(float);
             const int use_smem = (rsm > 0u && rsm <= 32768u) ? 1 : 0;
+            const float ent_scale_f =
+                (tr->attn_entropy_floor > 0.0 && tr->attn_entropy_weight > 0.0)
+                    ? (float)(tr->attn_entropy_weight /
+                              ((double)rows * (double)H))
+                    : 0.0f;
             wubu_t_attn_row_bwd_kernel<<<BH, rblk, use_smem ? rsm : 0u>>>(
                 ap.q, ap.k, ap.v, ap.knest, ap.vnest, ap.probs, ap.y, ap.dy,
                 log_beta, ap.dq, ap.dk, ap.dv, ap.dkN, ap.dvN, ap.dbeta, ap.dch,
                 T, W, tr->attn_max_slots, H, DH, tr->attn_use_nest, (float)ac,
-                1e-9f, 1e-12f, 20.0f, B, use_smem, tr->attn_agg);
+                1e-9f, 1e-12f, 20.0f, B, use_smem, tr->attn_agg,
+                (float)tr->attn_entropy_floor, ent_scale_f);
             if (cuda_launch_checked() != 0) return -1;
             if (tr->attn_use_nest) {
                 wubu_t_attn_nest_bwd_kernel<<<BH, 64u>>>(
@@ -9228,6 +9336,10 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->attn_nnest = 0u;
     tr->d_attn_scr = NULL;
     tr->d_attn_dbl = NULL;
+    tr->attn_entropy_floor  = wubu_attn_entropy_floor_eff(&m->cfg);
+    tr->attn_entropy_weight = (m->cfg.attn_entropy_weight > 0.0f)
+                              ? (double)m->cfg.attn_entropy_weight : 0.0;
+    tr->d_attn_ent = NULL;
     tr->lo_ln_attn = m->lo_ln_attn;
     tr->lo_w_q = m->lo_w_q;
     tr->lo_w_k = m->lo_w_k;
@@ -9633,6 +9745,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
             goto fail;
         allocs[n_alloc++] = tr->d_attn_dbl;
         tr->device_bytes += n_f * sizeof(float) + n_d * sizeof(double);
+        if (tr->attn_entropy_floor > 0.0) {
+            if (cudaMalloc((void **)&tr->d_attn_ent,
+                           5u * H * sizeof(double)) != cudaSuccess) goto fail;
+            allocs[n_alloc++] = tr->d_attn_ent;
+            tr->device_bytes += 5u * H * sizeof(double);
+        }
     }
     if (tr->delta_on) {
         size_t n_f = tr->slot_cap * wubu_delta_layer_floats(S, tr->delta_DR, H, tr->delta_R);
@@ -10192,6 +10310,24 @@ extern "C" int wubu_cuda_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainSta
     out->d2h_bytes = tr->d2h_bytes;
     out->device_bytes = tr->device_bytes;
     out->on_device = tr->on_device;
+    if (tr->d_attn_ent && tr->H > 0u) {
+        double *host = (double *)malloc(5u * tr->H * sizeof(double));
+        if (host && cudaMemcpy(host, tr->d_attn_ent,
+                               5u * tr->H * sizeof(double),
+                               cudaMemcpyDeviceToHost) == cudaSuccess) {
+            double sum_h = 0.0, sum_f = 0.0, coll = 0.0, rowsum = 0.0;
+            for (size_t h = 0; h < tr->H; h++) {
+                sum_h += host[h * 5u + 0u];
+                sum_f += host[h * 5u + 1u];
+                coll  += host[h * 5u + 2u];
+                rowsum += host[h * 5u + 3u];
+            }
+            out->attn_collapse_rows = (uint64_t)(coll + 0.5);
+            out->attn_entropy = (rowsum > 0.0) ? (sum_h / rowsum) : 0.0;
+            out->attn_frob_uniformity = (rowsum > 0.0) ? (sum_f / rowsum) : 0.0;
+        }
+        free(host);
+    }
     return 0;
 }
 
@@ -10209,6 +10345,7 @@ extern "C" void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr)
     if (tr->d_ns_scratch) cudaFree(tr->d_ns_scratch);
     if (tr->d_attn_scr) cudaFree(tr->d_attn_scr);
     if (tr->d_attn_dbl) cudaFree(tr->d_attn_dbl);
+    if (tr->d_attn_ent) cudaFree(tr->d_attn_ent);
     if (tr->d_delta_scr) cudaFree(tr->d_delta_scr);
     if (tr->d_delta_dbl) cudaFree(tr->d_delta_dbl);
     if (tr->d_ssm_hstate) cudaFree(tr->d_ssm_hstate);

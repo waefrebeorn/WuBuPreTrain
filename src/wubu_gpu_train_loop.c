@@ -252,12 +252,15 @@ static void gpu_train_report(const char *tag, const WuBuGpuTrainStats *st,
 {
     fprintf(stdout,
             "[WuBu GPU TRAIN] backend=%s on_device=%s steps=%zu tokens=%zu "
-            "tok/s=%.2f loss=%.6f val_bpc=%.4f device_bytes=%zu h2d=%llu d2h=%llu\n",
+            "tok/s=%.2f loss=%.6f val_bpc=%.4f device_bytes=%zu h2d=%llu d2h=%llu "
+            "attn_entropy=%.4f attn_frob=%.4f attn_collapse_rows=%llu\n",
             gpu_train_backend_name(),
             (st && st->on_device) ? "yes" : "no",
             st ? st->steps : 0, st ? st->tokens : 0, tok_per_sec, last_loss,
             val_bpc, st ? st->device_bytes : 0,
-            st ? st->h2d_bytes : 0ULL, st ? st->d2h_bytes : 0ULL);
+            st ? st->h2d_bytes : 0ULL, st ? st->d2h_bytes : 0ULL,
+            st ? st->attn_entropy : 0.0, st ? st->attn_frob_uniformity : 0.0,
+            (unsigned long long)(st ? st->attn_collapse_rows : 0ULL));
     (void)m; (void)tag;
     fflush(stdout);
 }
@@ -428,6 +431,7 @@ int wubu_gpu_train_buffer(WuBuModel *m, const uint8_t *train_data, size_t train_
     gpu_train_fill_stats(out_stats, tcfg, train_len, run_steps, run_tokens,
                          (uint64_t)train_len, elapsed, last_loss, last_gnorm,
                          max_bn2, val_loss, val_bpc, m);
+    if (out_stats) out_stats->attn_collapse_rows = st.attn_collapse_rows;
     wubu_gpu_trainer_destroy(tr);
     return rc;
 }
@@ -578,6 +582,7 @@ int wubu_gpu_train_stream(WuBuModel *m, FILE *stream_in, size_t ring_bytes,
     gpu_train_fill_stats(out_stats, tcfg, ring_bytes, run_steps, run_tokens,
                          stream_bytes, elapsed, last_loss, last_gnorm, max_bn2,
                          val_loss, val_bpc, m);
+    if (out_stats) out_stats->attn_collapse_rows = st.attn_collapse_rows;
     wubu_gpu_trainer_destroy(tr);
     free(ring);
     return rc;
