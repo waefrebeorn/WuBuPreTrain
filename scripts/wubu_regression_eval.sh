@@ -6220,6 +6220,18 @@ gate_EG() {
   fi
 }
 
+gate_GK() {
+  gate_begin GK local
+  local log="${GATE_TMP}/eh.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_nest_desc >"$log" 2>&1 && ./test_nest_desc >>"$log" 2>&1; then
+    gate_pass "Gate GK: learnable level descriptor/spread finite-difference gradient parity, sigma positivity and identity init passed" GK
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail GK "Gate GK: level descriptor/spread regression failed" E_NEST_DESC
+  fi
+}
+
 gate_GI() {
   gate_begin GI local
   local log="${GATE_TMP}/gi.log"

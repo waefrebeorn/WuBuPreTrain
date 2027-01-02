@@ -318,6 +318,7 @@
 
 - 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
 
+- 2027-01-02: folded into main: swarm-l391-math-nest-descriptor-spread-fix (merge port; tangent-flow and nest-descriptor paths both kept; gates EH/EK/EL/EM/EN/EO registered).
 - 2027-01-02: folded into main: swarm-l394-math-nest-tangent-flow-fix, swarm-l408-port-bda5efe8, swarm-l397-math-ball-vae-kl-latent-fix.
 
 - 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
@@ -329,3 +330,5 @@
 - 2027-01-02: folded into main: carry/770b0f9989.
 
 - 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.
+
+- 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
