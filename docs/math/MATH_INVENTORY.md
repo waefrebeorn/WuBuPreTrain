@@ -214,7 +214,7 @@ Hyperbolic attention/blocks, KV cache, normalization, positional encodings and M
 | `src/math/wubu_causal.c:37` | `wubu_causal_respected` | Check that attention has no nonzero entries strictly above the diagonal. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
 | `src/math/wubu_hattention.c:19` | `wubu_hattn_distance` | Hyperbolic distance between attention query and key. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
 | `src/math/wubu_hattention.c:31` | `wubu_hattn_matching` | Softmax(-d_c(q,k)/tau) hyperbolic attention weights. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
-| `src/math/wubu_hattention.c:43` | `wubu_hattn_aggregate` | Weighted gyromidpoint aggregation of values. | `src/wubu_ball_attn.c:wubu_ball_attn_forward` | **PARTIAL** | BPC |
+| `src/math/wubu_hattention.c:43` | `wubu_hattn_aggregate` | Weighted gyromidpoint aggregation of values. | `src/wubu_ball_attn.c` `wba_agg_fwd`/`wba_agg_bwd` (`--ball-attn-agg gyromid`, default ON; tangent control); CUDA `wubu_t_attn_mix_fwd_kernel`/`wubu_t_attn_row_bwd_kernel` (`docs/BALL_ATTN_AGG.md`) | **WIRED** | BPC |
 | `src/math/wubu_hbeam.c:37` | `wubu_beam_search` | Hyperbolic beam search over latent ball paths scored by path length and goal proximity. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hblock.c:38` | `wubu_hblock_mobius_add` | Fused Möbius addition used by the hyperbolic block. | none | **PRESENT-UNWIRED** | BPC |
 | `src/math/wubu_hblock.c:79` | `wubu_hblock_forward` | Full hyperbolic transformer block: Möbius attention, layer norm, Möbius FFN, layer norm. | none | **PRESENT-UNWIRED** | BPC |

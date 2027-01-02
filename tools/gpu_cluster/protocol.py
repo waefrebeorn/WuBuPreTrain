@@ -239,6 +239,8 @@ class OuterSpec:
     max_abs_param: float = 1e6
     tokens_per_worker: int = 0
     inner_steps: int = 1
+    blend_mode: str = "einstein"
+    blend_alpha: float = 0.5
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
