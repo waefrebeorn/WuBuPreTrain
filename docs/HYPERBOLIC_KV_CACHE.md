@@ -34,7 +34,7 @@ Euclidean F16 KV path stays the deterministic control).
   checkpoints without these keys keep the legacy sliding-window behaviour.
 - Gate GJ (`tests/test_hyp_kv.c`, `scripts/wubu_regression_eval.sh`).
 
-## Measured (CPU, this worktree, commit e8e4a7b6)
+## Measured (CPU, this worktree, commits e8e4a7b6 + 19fbd21a)
 
 `./test_hyp_kv` -> `8256 passed, 0 failed`:
 
