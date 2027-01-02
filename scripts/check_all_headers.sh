@@ -217,7 +217,7 @@ MANIFEST = {
         "EG", "EH", "EI", "EJ", "EK", "EL", "EM", "EN",
         "EO", "EP", "EQ", "F1", "F2", "FA", "FB", "FC",
         "FD", "FE", "FF", "FG", "FH", "FI", "FJ", "FK",
-        "FL", "FM", "FN", "G", "GI", "H", "I", "J",
+        "FL", "FM", "FN", "G", "GI", "GK", "H", "I", "J",
         "K", "L", "M", "N", "N0", "O", "P", "Q",
         "R", "S", "T", "U", "V", "W", "X", "Y",
         "Z",
