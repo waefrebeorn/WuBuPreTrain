@@ -10,6 +10,8 @@
 
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Fibonacci F-matrix butterfly mixer (`--fmatrix-mix`, ALL-ON default, CPU+CUDA, fixed orthogonal 2x2 pair mixer replacing one block's output projection, zero-init residual gate, Gate FO): [`docs/FMATRIX_MIX.md`](docs/FMATRIX_MIX.md); GPU A/B queued in `docs/NOW.md` `## needs-gpu`.
+
 Gate CN fixes (2027-01-02): checkpoints now persist/restore `tangent_flow`/`tangent_flow_rank`/`tangent_flow_gain` (a checkpoint saved with tangent flow off reloaded with the preset default and grew two phantom tensors); `wubu_init` now initialises from the sanitised `m->cfg` so the attention tensors (`L*.attn_ln`, `w_q..w_o`) are seeded when `attn_window` is defaulted from `ssm_mask` (they were all-zero); and the two streaming-parity checks pass the model's loop count instead of a hardcoded 1. Details: docs/ALL_DESIGNS_ON.md.
 Devil's-advocate fix (2027-01-02): archived checkpoints load fully again, including legacy files that lack ball-flow, tangent-flow, or radial-tower tensors (those keep canonical initialization). MP-2S optimizer state is saved in checkpoints and restored on load, and converting the optimizer to AdamW no longer clears the MP-2S design flag or its state. Gates: scripts/wubu_ckpt_load_check.sh, tests.test_ckpt_compat_gate, make mp2s_resume_gate.
 
