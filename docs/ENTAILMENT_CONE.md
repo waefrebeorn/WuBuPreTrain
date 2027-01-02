@@ -33,9 +33,14 @@ byte stream:
 
 - indentation (two spaces or one tab per level),
 - Markdown heading levels (`#`, `##`, ...),
-- list bullets (`-`, `*`, `+`) and numbered items (`1.`, `1)`),
-- a prose fallback that pairs consecutive lines when no explicit structure is
-  present.
+- list bullets (`-`, `*`, `+`) and numbered items (`1.`, `1)`).
+
+A window without explicit document structure yields zero pairs and the cone
+loss is a no-op for it. Consecutive unstructured prose lines are not a
+parent/child hierarchy: pairing them pressed unrelated span centroids onto the
+same radial direction and degraded the teacher that Gate AJ distills from
+(agreement 0.5837 -> 0.8425, continuation accuracy 0.5312 -> 0.9375). The
+design itself stays ON by default; only the bogus pairing was removed.
 
 The trainer mean-pools the final hidden state over each parent and child span
 and applies the cone loss over up to `WUBU_ENTAIL_MAX_PAIRS` pairs per window.

@@ -7,9 +7,10 @@
 
 /* Identify parent/child spans from document structure in the byte stream.
  * Recognized hierarchy cues are indentation (two spaces or one tab per
- * level), Markdown heading levels, and list bullets/numbers.  When the
- * window carries no explicit structure, consecutive prose lines form
- * paragraph-level parent/child pairs. */
+ * level), Markdown heading levels, and list bullets/numbers.  A window with
+ * no explicit structure yields no pairs: adjacent unstructured prose lines
+ * are not a parent/child hierarchy, and pairing them made the entailment
+ * cone push unrelated span centroids together (Gate AJ regression). */
 size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
                                  uint32_t *parent_start, uint32_t *parent_end,
                                  uint32_t *child_start, uint32_t *child_end,
@@ -84,18 +85,6 @@ size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
             }
         }
         if (sp < (size_t)EC_MAX_LINES) stack[sp++] = (int)li;
-    }
-    if (np == 0u) {
-        for (size_t li = 1u; li < nl && np < max_pairs; li++) {
-            if (lc[li - 1u] >= 4u && lc[li] >= 4u &&
-                le[li - 1u] + 1u == ls[li]) {
-                parent_start[np] = ls[li - 1u];
-                parent_end[np] = le[li - 1u];
-                child_start[np] = ls[li];
-                child_end[np] = le[li];
-                np++;
-            }
-        }
     }
     return np;
 }

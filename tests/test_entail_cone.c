@@ -166,6 +166,16 @@ static void test_hierarchy_spans(void)
     }
     CHECK(saw_root, "missing Root -> Child A hierarchy pair");
     CHECK(saw_item, "missing Child A -> item hierarchy pair");
+
+    /* Structureless prose lines are not a parent/child hierarchy; pairing
+     * them made the cone aux loss degrade the Gate AJ teacher. */
+    const char *prose = "plain line one\nplain line two\nplain line three\n";
+    uint32_t p2s[16], p2e[16], c2s[16], c2e[16];
+    size_t np_prose = wubu_hierarchy_span_pairs((const uint8_t *)prose,
+                                                strlen(prose), p2s, p2e,
+                                                c2s, c2e, 16u);
+    CHECK(np_prose == 0u, "prose lines must not produce hierarchy pairs (%zu)",
+          np_prose);
 }
 
 static void test_span_support(void)
