@@ -1135,3 +1135,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/c97ebac8c0.
 
 - 2027-01-02: folded into main: carry/6a97207b48.
+- 2027-01-02: `--quat-shell-interp` (default on) SLERPs quaternion rotation slices in the nest merge (`include/wubu_quat_interp.h`, `src/wubu_quat_interp.c`, `tests/test_wubu_quat_interp.c`), Euclidean midpoint fallback elsewhere ([docs/QUAT_SHELL_INTERP.md](docs/QUAT_SHELL_INTERP.md)).
