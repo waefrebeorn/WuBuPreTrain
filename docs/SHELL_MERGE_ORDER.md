@@ -15,8 +15,17 @@ matched-token GPU A/B is queued under `## needs-gpu` in `docs/NOW.md`.
     non-negative and cheaper for a good (tight pairs merged first) tree than
     for a bad tree;
   - structure invariants (`wubu_shell_merge_invariants`): `n - 1` internal
-    nodes, each leaf used once, monotone merge heights, cost >= 0;
+    nodes with `merge_order` a permutation of all internal ids, child/parent
+    links consistent in both directions, each leaf used once, monotone merge
+    heights, `leaf_rank` matching the first merge containing the leaf, and
+    cost >= 0; the full 64-leaf tree is accepted without shifting by 64;
   - tree-weighted root prototype clamped on-ball (`c * ||root||^2 < 1`);
+    children are weighted `leaves / (1 + height)`, so tighter clusters carry
+    more weight and the prototype depends on the merge tree;
+  - `wubu_shell_merge_order_parse` is case-insensitive;
+  - the tree-rank reorder of candidate shells is exposed as
+    `wubu_nest_order_items` and keeps fused groups' strongest-match-first
+    (descending CKA) tie-break;
   - a deterministic order hash of the applied novel+fused merge sequence.
 - `WuBuNestCfg.merge_order` (`WUBU_SHELL_MERGE_GREEDY` default,
   `WUBU_SHELL_MERGE_DASGUPTA` selectable) is consumed by
@@ -39,9 +48,16 @@ matched-token GPU A/B is queued under `## needs-gpu` in `docs/NOW.md`.
 - exactly `n - 1` internal nodes for n=4 (3) and n=6 (5);
 - Dasgupta cost `>= 0`, good tree (4.60) cheaper than the crossed bad tree
   (8.20);
-- root prototype on-ball (`root_bn2 = 0.0014 < 1`);
-- merge order and order hash reproducible across rebuilds;
-- the invariant check rejects a corrupted tree.
+- root prototype on-ball (`root_bn2 = 0.0014 < 1`) and an off-ball fixture
+  exercises the clamp branch (`root_far_bn2 = 0.999998 < 1`);
+- two trees over the same leaves give different tree-weighted prototypes;
+- `n = 64` builds and validates 63 internal nodes;
+- the invariant check rejects corrupted trees: root with a parent, mismatched
+  child/parent link, unattached leaf, duplicate or missing `merge_order` entry,
+  non-internal `merge_order` entry and inconsistent `leaf_rank`;
+- mixed-case `Greedy`/`Dasgupta` parse; the tree-rank reorder changes an
+  already CKA-sorted list and applies the fused tie-break; a multi-shell wired
+  merge (2 donors x 2 layers) produces different greedy vs dasgupta hashes.
 
 ## Matched-token GPU A/B (queued)
 

@@ -38,6 +38,7 @@ reported evidence, not as a gate.
 | Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
 | Poincare-ball InfoNCE/SupCon auxiliary loss | `--ball-infonce-weight 0.05 --ball-infonce-temp 0.2 --ball-infonce-stride 8` | ON (`0.05`, `0.2`, `8`) | final RMSNorm states, CPU+CUDA | deterministic gate EH passes; GPU A/B queued (`docs/BALL_INFONCE.md`) |
 | On-manifold ball flow matching aux | `--ball-flow-weight` / `ball_flow_weight` | ON (`0.02`, steps 4, noise 0.05) | hidden-state aux, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_FLOW_MATCHING.md`) |
+| Power-tower iterated-log radial positional encoding | `--radial-tower 1` / `radial_tower`, `radial_tower_levels` | ON (`1`, levels `4`); `2` = learned positional-embedding control, `0` = off | token input of the nested stack, CPU+CUDA (backward, checkpoint KV + tensors) | UNMEASURED; GPU A/B queued under docs/NOW.md needs-gpu (`docs/RADIAL_TOWER.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own
@@ -51,7 +52,7 @@ same time.
 | Hebbian fast weights + SHA-256 hash-chained update ledger | `--continual-hebb`, `--continual-ledger` | WIRED (unified live training flow + continual trainer) | default ON after each `--train`: bounded Poincare fast weights learned from the corpus, strict canary BPC improvement required (equal BPC rolls back; canary is the corpus tail, held out only from fast-weight learning), tainted windows skipped, one hash-chained ledger row appended and anchored (`<save>.hebb`, `<save>.hebb.ledger`, or `--continual-hebb-path` / `--continual-ledger`); a ledger/anchor write failure fails the run; support recall 8/8 (`docs/HEBBIAN_FAST_WEIGHTS.md`) |
 | On-policy self-distillation continual update (SDFT + iSDFT) | `--continual-update isdft` (default; `sdft`/`sft` selectable) | WIRED (continual trainer CPU, live chat/live/interactive + gated trace interactions) | ICL-probe auto-fallback to SFT; 3-seed rung-0 sequential eval loses to SFT, still enabled (`docs/CONTINUAL_LEARNING.md`) |
 | HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (unified live training flow default ON after `--train`; `--no-hyper-rl` disables) | geodesic potential + weakest-link objective, verifier reward, KL anchor; standalone `--hyper-rl` stage still available (`docs/HYPER_RL.md`) |
-| Poincare-ball memory index (tree embed + hyperbolic k-means + kNN) | `--kv-recall --ball-memory-index <passages.txt>` | WIRED (retrieval subsystem, flag-gated like `--kv-recall`) | Live model encodes passages; deterministic 55-check gate `tests/test_ball_memory.c`; GPU factual-recall A/B queued in `docs/NOW.md` (`docs/BALL_MEMORY_INDEX.md`) |
+| Poincare-ball memory index (tree embed + hyperbolic k-means + kNN) | `--kv-recall --ball-memory-index <passages.txt>` | WIRED (retrieval subsystem, flag-gated like `--kv-recall`) | Live model encodes passages; deterministic 79-check gate `tests/test_ball_memory.c`; GPU factual-recall A/B queued in `docs/NOW.md` (`docs/BALL_MEMORY_INDEX.md`) |
 
 ## Composition audit (2026-12-31)
 

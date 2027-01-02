@@ -66,9 +66,11 @@ int wubu_shell_merge_tree_build(uint32_t n, const double *sim,
 double wubu_shell_dasgupta_cost(uint32_t n, const double *sim,
                                 const WuBuShellMergeTree *tree);
 
-/* Structure invariants: exactly n-1 internal nodes, every leaf used exactly
- * once, merge heights non-decreasing and cost >= 0.  Returns 0 when valid,
- * -1 when a violation is found. */
+/* Structure invariants: exactly n-1 internal nodes (a permutation of all
+ * internal node ids in merge_order), child/parent links consistent in both
+ * directions, leaf counts consistent, merge heights non-decreasing along
+ * merge_order, leaf_rank consistent with merge_order and cost >= 0.
+ * Returns 0 when valid, -1 when a violation is found. */
 int wubu_shell_merge_invariants(const WuBuShellMergeTree *tree,
                                 double *cost_out, uint32_t *n_internal_out);
 
@@ -76,8 +78,10 @@ int wubu_shell_merge_invariants(const WuBuShellMergeTree *tree,
  * it; 0 merges first).  Returns -1 when invalid. */
 int wubu_shell_merge_leaf_rank(const WuBuShellMergeTree *tree, uint32_t leaf);
 
-/* Tree-weighted root prototype over leaf points on B_c^dim; the result is
- * guaranteed on-ball (c * ||proto||^2 < 1).  Returns 0 on success. */
+/* Tree-weighted root prototype over leaf points on B_c^dim: each child
+ * subtree is weighted by leaves/(1 + height(node)), so tighter clusters
+ * carry more weight and the prototype depends on the merge tree.  The
+ * result is clamped on-ball (c * ||proto||^2 < 1).  Returns 0 on success. */
 int wubu_shell_merge_root_prototype(const double *pts, uint32_t n, uint32_t dim,
                                     double c, const WuBuShellMergeTree *tree,
                                     double *out);
