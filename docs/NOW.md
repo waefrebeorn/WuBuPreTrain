@@ -148,12 +148,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   positional-embedding control, `--radial-tower 0` = off). Matched-token GPU
   A/B, seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on
   `data/wubu_val.txt` + fixed FineWeb slice (`data/val_fineweb_edu.txt`) +
-  `scripts/wubu_efficiency_pareto.py` metrics. Win threshold: mean paired BPC
-  delta <= -0.004, 95% CI upper < 0, no domain worse than +0.008, no Pareto
-  loss. Doc: `docs/RADIAL_TOWER.md`.
+  `scripts/wubu_efficiency_pareto.py` metrics. Arms 1 and 2 share the same
+  `K->D` projection but are NOT parameter-matched (arm 2 adds `ctx_len*K`
+  table weights); arm 0 is the parameter baseline for the Pareto check. Win
+  threshold: mean paired BPC (arm 1 minus arm 2) <= -0.004, 95% CI upper < 0,
+  no domain worse than +0.008, and no Pareto loss vs the arm-0 baseline
+  (params, resident bytes, disk, energy/token, latency/token). Doc:
+  `docs/RADIAL_TOWER.md`.
   ```bash
   for seed in 42 43 44; do
-    for arm in 1 2; do
+    for arm in 0 1 2; do
       ./wubu_fast --train data/wubu_train.txt --steps 500 --batch 32 --workers 4 \
         --ctx-len 128 --scale base --radial-tower $arm --radial-tower-levels 4 \
         --seed $seed --lr 0.0008 --gpu-backend cuda --gpu-device 0 \
@@ -163,7 +167,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
     done
   done
   ```
-  Parity sanity: `./test_radial_tower` (pass=2357 fail=0 CPU; CUDA path is
+  Parity sanity: `./test_radial_tower` (pass=2380 fail=0 CPU; CUDA path is
   wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
   worktree — no nvcc).
 

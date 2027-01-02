@@ -13,7 +13,9 @@
  *
  * i.e. rho_k is the k-fold iterated log of (1 + p / ctx_len).  Every level is
  * bounded in [0, log 2] for p in [0, ctx_len], smooth, and strictly increasing,
- * so the feature is bounded and differentiable.  This is an allegory-derived
+ * so the feature is bounded and differentiable.  Positions at or beyond
+ * ctx_len (streaming path) clamp to ctx_len - 1, matching the learned control
+ * arm's positional table.  This is an allegory-derived
  * feature hypothesis (nested Poincare radial reading), not an integrality
  * claim and not a proof.
  *

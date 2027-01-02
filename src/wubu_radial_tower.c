@@ -26,7 +26,9 @@ int wubu_radial_tower_features(uint32_t levels, size_t pos, size_t ctx_len,
     if (!out) return -1;
     const uint32_t K = wubu_rt_levels(levels);
     const double ctx = (ctx_len > 0u) ? (double)ctx_len : 1.0;
-    double r = (double)pos / ctx;
+    size_t p = pos;
+    if (ctx_len > 0u && p >= ctx_len) p = ctx_len - 1u;
+    double r = (double)p / ctx;
     for (uint32_t k = 0; k < K; k++) {
         r = log1p(r);
         out[k] = (float)r;
@@ -45,7 +47,9 @@ static void wubu_rt_signal(uint32_t mode, uint32_t levels, size_t pos,
             s[k] = (double)pos_table[row * (size_t)levels + (size_t)k];
     } else {
         const double ctx = (ctx_len > 0u) ? (double)ctx_len : 1.0;
-        double r = (double)pos / ctx;
+        size_t p = pos;
+        if (ctx_len > 0u && p >= ctx_len) p = ctx_len - 1u;
+        double r = (double)p / ctx;
         for (uint32_t k = 0; k < levels; k++) {
             r = log1p(r);
             s[k] = r;
