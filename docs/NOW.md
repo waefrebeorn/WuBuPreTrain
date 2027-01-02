@@ -180,6 +180,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Use owner geodesic vector quantization to pack embeddings/readout (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
+- swarm_l651_math_pennychain_shard_manifest: GOAL G2 | OUTCOME win | METRIC corrupted_shard_rejection_rate 0.0 -> 1.0, partial_transfer_bytes_redownloaded_fraction 1.0 -> 0.1, whole_file_sha_parity 0 -> 1 (C gate 89/89, hive shard tests 4/4, header/regression manifest 147 headers + 155 gates, Gate FQ; GPU A/B queued in needs-gpu) (worker-reported)
 - swarm_l603_math_solovay_kitaev_orthogonal_init_fix: GOAL G1 | OUTCOME win | METRIC sk_ortho_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l612_math_register_group_fit_contract_fix: GOAL G3 | OUTCOME win | METRIC tiling_register_group_grouped_vs_wholerow 0.0 -> 256.0 (config now drives arithmetic; dead CUDA API removed) (worker-reported)
 - swarm_l608_math_holographic_soul_echo_resume_fix: GOAL G5 | OUTCOME win | METRIC holo_accum_review_defects 8 -> 0 (worker-reported)
@@ -289,3 +290,5 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
 
 - 2027-01-02: kickstand tick now reports RUNNING and OPEN_SLOTS against WUBU_MAX_WORKERS (default 40) and maps -rN and alias worktrees; research/NEXT_WAVE_QUEUE.txt keeps the historical phase 10-12 plan as a record only (all work lands on main, with no branches).
+
+- checkpoint-shard transport A/B (G2, lane swarm-l651-math-pennychain-shard-manifest, commit d3f10627): shard splitting is lossless host-side I/O, so the A/B is held-out val BPC parity + efficiency of the reassembled sharded checkpoint vs the unsharded file at matched tokens/params/seed on every val set plus FineWeb. Exact command: `ckpt=checkpoints/hive/peers/hermes/wubu.wubu; ./wubu_fast --shard-split "$ckpt" --shard-bytes 67108864 --shard-dir /tmp/wubu_shards --shard-manifest /tmp/wubu_shards/manifest.json && ./wubu_fast --shard-verify /tmp/wubu_shards/manifest.json --shard-dir /tmp/wubu_shards --shard-out /tmp/reassembled.wubu && for f in "$ckpt" /tmp/reassembled.wubu; do ./wubu_fast --eval "$f" --val data/wubu_val.txt --val-domains wubu_val:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt --gpu-backend cuda --gpu-device 0; python3 scripts/wubu_efficiency_pareto.py measure --binary wubu_fast --checkpoint "$f" --out "/tmp/$(basename "$f").pareto.json"; done` Win threshold: per-domain val BPC exact parity (delta 0.0) and whole-file SHA parity, with no efficiency regression beyond noise. Result: unmeasured (queued; no GPU in worker, bot does not train).
