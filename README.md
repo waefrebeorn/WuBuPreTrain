@@ -1038,7 +1038,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 
 ## Training
 
-All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes. See [docs/LAPTOP_TRAINER.md](docs/LAPTOP_TRAINER.md).
+All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes. See [docs/LAPTOP_TRAINER.md](docs/LAPTOP_TRAINER.md); current handoff and self-check: [docs/HERMES_HANDOFF.md](docs/HERMES_HANDOFF.md).
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
 - 2026-12-31: live eval loads of pre-ball_hops checkpoints work again (pre-hops config fingerprint fallback, already in main) and live.sh records eval output/exit codes, separating eval timeouts from incompatible checkpoints (docs/CHECKPOINT_GROWTH_MIGRATION.md).
 - 2026-12-31: all-on backward fix — out-of-ball curvature transport compaction (matched backward), Einstein midpoint readout backward with ball compaction, MoE balance aux loss wired into the loss, Euclidean product-head `sqrt(c_h)`, curvature-router trailing-row mask removed, Huginn live-chain gradient kept without detached pre-loops; `test_ball_ssm` 267/0, `hybrid_ssm_model_fd_max_abs` 1.88e-1 -> 9.06e-7 ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
