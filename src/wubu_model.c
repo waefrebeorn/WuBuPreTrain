@@ -349,8 +349,8 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->ball_infonce_temp) &&
            isfinite(cfg->ball_flow_weight) && isfinite(cfg->ball_flow_noise) &&
            isfinite(cfg->lorentz_curv) && isfinite(cfg->lorentz_mix_init) &&
-           isfinite(cfg->product_euc_curv) && cfg->product_euc_curv >= 0.0f &&
-           isfinite(cfg->entail_cone_weight) && isfinite(cfg->entail_cone_aperture);
+           isfinite(cfg->entail_cone_weight) && isfinite(cfg->entail_cone_aperture) &&
+           isfinite(cfg->entail_cone_grad_cap);
 }
 
 static void wubu_llb_params_from_cfg(const WuBuConfig *cfg, double c_h,
@@ -2690,6 +2690,23 @@ double wubu_entail_cone_seq_loss_grad(const WuBuConfig *cfg,
                                                     pb, qb, gp, gq);
         total += pair_loss;
         if (pair_loss <= 0.0) continue;
+        /* The cone loss depends only on directions, so its gradient scales
+         * like 1/||h|| and 1/||p - q||. Near-coincident or near-origin span
+         * means therefore blow the pair gradient up to 1e4-1e6 (all-on raw
+         * byte training spiked gn to 5e5 by step 180). Cap the pair gradient
+         * norm so the aux loss cannot destabilise the live trainer. */
+        if (cfg->entail_cone_grad_cap > 0.0f) {
+            double g2 = 0.0;
+            for (size_t j = 0u; j < D; j++) g2 += gp[j] * gp[j] + gq[j] * gq[j];
+            double cap = (double)cfg->entail_cone_grad_cap;
+            if (g2 > cap * cap) {
+                double gscale = cap / sqrt(g2);
+                for (size_t j = 0u; j < D; j++) {
+                    gp[j] *= gscale;
+                    gq[j] *= gscale;
+                }
+            }
+        }
         double scale = weight / ((double)np * (double)p_len);
         wubu_ec_project_backward_d(hm_p, gp, D, rmax, hn_p, s_p, dh);
         for (size_t j = 0u; j < D; j++) {
@@ -3250,6 +3267,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.shell_router_bias = 1.0f;
     c.entail_cone_weight = 0.05f;
     c.entail_cone_aperture = 0.5f;
+    c.entail_cone_grad_cap = 10.0f;
     c.geodesic_curv = 0.0f;
     c.geodesic_tau_init = 1.0f;
     c.geodesic_tau_min = 0.05f;
@@ -16783,9 +16801,11 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
         h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
     }
-    if (cfg->entail_cone_weight != 0.05f || cfg->entail_cone_aperture != 0.5f) {
+    if (cfg->entail_cone_weight != 0.05f || cfg->entail_cone_aperture != 0.5f ||
+        cfg->entail_cone_grad_cap != 10.0f) {
         h = fnv1a_update(h, &cfg->entail_cone_weight, sizeof(cfg->entail_cone_weight));
         h = fnv1a_update(h, &cfg->entail_cone_aperture, sizeof(cfg->entail_cone_aperture));
+        h = fnv1a_update(h, &cfg->entail_cone_grad_cap, sizeof(cfg->entail_cone_grad_cap));
     }
     if (cfg->ball_infonce_weight > 0.0f) {
         h = fnv1a_update(h, &cfg->ball_infonce_weight, sizeof(cfg->ball_infonce_weight));
@@ -17206,6 +17226,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "shell_spread_lambda",   WUBU_KV_F32, &m->cfg.shell_spread_lambda,  4u, &n_kv);
     err |= bb_append_kv(&payload, "entail_cone_weight",    WUBU_KV_F32, &m->cfg.entail_cone_weight,   4u, &n_kv);
     err |= bb_append_kv(&payload, "entail_cone_aperture",  WUBU_KV_F32, &m->cfg.entail_cone_aperture, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "entail_cone_grad_cap",  WUBU_KV_F32, &m->cfg.entail_cone_grad_cap, 4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_warmup", WUBU_KV_U32, &m->cfg.shell_schedule_warmup,4u, &n_kv);
     err |= bb_append_kv(&payload, "shell_schedule_decay",  WUBU_KV_F32, &m->cfg.shell_schedule_decay, 4u, &n_kv);
     err |= bb_append_kv(&payload, "nest_transition",       WUBU_KV_U32, &m->cfg.nest_transition,      4u, &n_kv);
@@ -17888,6 +17909,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("shell_spread_lambda")) cfg.shell_spread_lambda = f;
                 else if (MATCH_KEY("entail_cone_weight")) cfg.entail_cone_weight = f;
                 else if (MATCH_KEY("entail_cone_aperture")) cfg.entail_cone_aperture = f;
+                else if (MATCH_KEY("entail_cone_grad_cap")) cfg.entail_cone_grad_cap = f;
                 else if (MATCH_KEY("shell_schedule_decay")) cfg.shell_schedule_decay = f;
             else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
             else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
@@ -18693,6 +18715,7 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
     }
     if (!(cfg->entail_cone_weight >= 0.0f) ||
         !(cfg->entail_cone_aperture >= 0.0f) ||
+        !(cfg->entail_cone_grad_cap >= 0.0f) ||
         cfg->entail_cone_aperture > 1.5707964f) {
         if (err_buf && err_cap > 0)
             snprintf(err_buf, err_cap, "entail_cone weight/aperture out of range");

@@ -318,6 +318,8 @@ typedef struct {
     double         entail_cone_weight;
     bool           has_entail_cone_aperture;
     double         entail_cone_aperture;
+    bool           has_entail_cone_grad_cap;
+    double         entail_cone_grad_cap;
     bool           has_shell_schedule_warmup;
     int            shell_schedule_warmup;
     bool           has_shell_schedule_decay;
@@ -436,6 +438,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_shell_spread_lambda) cfg->shell_spread_lambda = (float)o->shell_spread_lambda;
     if (o->has_entail_cone_weight) cfg->entail_cone_weight = (float)o->entail_cone_weight;
     if (o->has_entail_cone_aperture) cfg->entail_cone_aperture = (float)o->entail_cone_aperture;
+    if (o->has_entail_cone_grad_cap) cfg->entail_cone_grad_cap = (float)o->entail_cone_grad_cap;
     if (o->has_shell_schedule_warmup) cfg->shell_schedule_warmup = (uint32_t)o->shell_schedule_warmup;
     if (o->has_shell_schedule_decay) cfg->shell_schedule_decay = (float)o->shell_schedule_decay;
     if (o->has_ball_infonce_weight) cfg->ball_infonce_weight = (float)o->ball_infonce_weight;
@@ -3111,7 +3114,7 @@ static void print_usage(const char *prog)
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F] [--curv-init-frac F]\n"
            "             [--shell-scale PHI|F] [--shell-spread-lambda F] [--shell-schedule-warmup N] [--shell-schedule-decay F]\n"
-           "             [--entail-cone-weight F] [--entail-cone-aperture RAD]\n"
+           "             [--entail-cone-weight F] [--entail-cone-aperture RAD] [--entail-cone-grad-cap F]\n"
            "             [--ball-infonce-weight W] [--ball-infonce-temp T] [--ball-infonce-stride S]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
            "             [--ball-flow-weight F] [--ball-flow-steps N] [--ball-flow-noise F]\n"
@@ -5729,6 +5732,8 @@ int main(int argc, char **argv)
     double entail_cone_weight = 0.0;
     bool   has_entail_cone_aperture = false;
     double entail_cone_aperture = 0.0;
+    bool   has_entail_cone_grad_cap = false;
+    double entail_cone_grad_cap = 0.0;
     bool   has_ball_infonce_weight = false;
     double ball_infonce_weight = 0.05;
     bool   has_ball_infonce_temp = false;
@@ -6573,6 +6578,11 @@ int main(int argc, char **argv)
                 entail_cone_aperture = 0.5;
             has_entail_cone_aperture = true;
         }
+        else if (strcmp(argv[i], "--entail-cone-grad-cap") == 0 && i + 1 < argc) {
+            entail_cone_grad_cap = atof(argv[++i]);
+            if (entail_cone_grad_cap < 0.0) entail_cone_grad_cap = 0.0;
+            has_entail_cone_grad_cap = true;
+        }
         else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
             shell_schedule_warmup = atoi(argv[++i]);
             if (shell_schedule_warmup < 0) shell_schedule_warmup = 0;
@@ -7031,6 +7041,11 @@ int main(int argc, char **argv)
                 pretrain_ov.entail_cone_aperture > 1.5707963267948966)
                 pretrain_ov.entail_cone_aperture = 0.5;
             pretrain_ov.has_entail_cone_aperture = true;
+        }
+        else if (strcmp(argv[i], "--entail-cone-grad-cap") == 0 && i + 1 < argc) {
+            pretrain_ov.entail_cone_grad_cap = atof(argv[++i]);
+            if (pretrain_ov.entail_cone_grad_cap < 0.0) pretrain_ov.entail_cone_grad_cap = 0.0;
+            pretrain_ov.has_entail_cone_grad_cap = true;
         }
         else if (strcmp(argv[i], "--shell-schedule-warmup") == 0 && i + 1 < argc) {
             pretrain_ov.shell_schedule_warmup = atoi(argv[++i]);
@@ -8434,6 +8449,7 @@ int main(int argc, char **argv)
         if (has_shell_spread_lambda) gpu_cfg.shell_spread_lambda = (float)shell_spread_lambda;
         if (has_entail_cone_weight) gpu_cfg.entail_cone_weight = (float)entail_cone_weight;
         if (has_entail_cone_aperture) gpu_cfg.entail_cone_aperture = (float)entail_cone_aperture;
+        if (has_entail_cone_grad_cap) gpu_cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
         if (has_ball_infonce_weight) gpu_cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) gpu_cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) gpu_cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -8743,6 +8759,7 @@ int main(int argc, char **argv)
             if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
             if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
             if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
+            if (has_entail_cone_grad_cap) m.cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
             if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -8889,6 +8906,7 @@ int main(int argc, char **argv)
             if (has_shell_spread_lambda) cfg.shell_spread_lambda = (float)shell_spread_lambda;
             if (has_entail_cone_weight) cfg.entail_cone_weight = (float)entail_cone_weight;
             if (has_entail_cone_aperture) cfg.entail_cone_aperture = (float)entail_cone_aperture;
+            if (has_entail_cone_grad_cap) cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
             if (has_ball_infonce_weight) cfg.ball_infonce_weight = (float)ball_infonce_weight;
             if (has_ball_infonce_temp) cfg.ball_infonce_temp = (float)ball_infonce_temp;
             if (has_ball_infonce_stride) cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -10474,6 +10492,7 @@ int main(int argc, char **argv)
         if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
         if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
         if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
+        if (has_entail_cone_grad_cap) m.cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;
@@ -10721,6 +10740,7 @@ int main(int argc, char **argv)
         if (has_shell_spread_lambda) m.cfg.shell_spread_lambda = (float)shell_spread_lambda;
         if (has_entail_cone_weight) m.cfg.entail_cone_weight = (float)entail_cone_weight;
         if (has_entail_cone_aperture) m.cfg.entail_cone_aperture = (float)entail_cone_aperture;
+        if (has_entail_cone_grad_cap) m.cfg.entail_cone_grad_cap = (float)entail_cone_grad_cap;
         if (has_ball_infonce_weight) m.cfg.ball_infonce_weight = (float)ball_infonce_weight;
         if (has_ball_infonce_temp) m.cfg.ball_infonce_temp = (float)ball_infonce_temp;
         if (has_ball_infonce_stride) m.cfg.ball_infonce_stride = (uint32_t)ball_infonce_stride;

@@ -1906,6 +1906,18 @@ static void test_wallclock_bpc_comparison(void)
     CHECK(re == 0 && ee == 0, "raw and entropy eval complete");
     CHECK(isfinite(raw_ev.bpc) && isfinite(ent_ev.bpc),
           "raw/entropy BPC finite (%.4f / %.4f)", raw_ev.bpc, ent_ev.bpc);
+    CHECK(rs.steps_done == steps && es.steps_done == steps,
+          "both matched-budget runs complete all steps (%llu / %llu of %lu)",
+          (unsigned long long)rs.steps_done, (unsigned long long)es.steps_done, steps);
+    CHECK(isfinite(rs.final_train_loss) && isfinite(es.final_train_loss),
+          "all-on training stays finite (raw=%.6g entropy=%.6g)",
+          rs.final_train_loss, es.final_train_loss);
+    /* All-on raw byte training diverged at step 1 (gn 1.36e13) before the
+     * product_head_split curvature gradient fix; keep the gradient bounded. */
+    CHECK(isfinite(rs.last_grad_norm) && rs.last_grad_norm < 1e9 &&
+          isfinite(es.last_grad_norm) && es.last_grad_norm < 1e9,
+          "all-on gradient norm stays bounded (raw=%.4g entropy=%.4g)",
+          rs.last_grad_norm, es.last_grad_norm);
 
     double raw_bps = (rs.elapsed_sec > 1e-9)
         ? (double)rs.total_tokens / rs.elapsed_sec : 0.0;

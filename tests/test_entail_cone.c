@@ -224,6 +224,72 @@ static void test_span_support(void)
     free(dxf);
 }
 
+static void test_gradient_bound(void)
+{
+    /* The cone loss is direction-only, so its gradient diverges like
+     * 1/||h|| and 1/||p-q||. Near-identical tiny span means used to blow the
+     * pair gradient to ~1e4-1e6 and spike the all-on raw byte trainer
+     * (gn 3 -> 5e5 by step 180). The config cap must bound it. */
+    const char *doc = "# Root\n## Child A\n  - item one\n";
+    size_t T = strlen(doc);
+    enum { D = 8 };
+    float *xf = (float *)malloc(T * D * sizeof(float));
+    float *dxf = (float *)calloc(T * D, sizeof(float));
+    if (!xf || !dxf) {
+        free(xf); free(dxf);
+        CHECK(0, "bound fixture allocation failed");
+        return;
+    }
+    uint32_t rng = 777u;
+    for (size_t i = 0; i < T * D; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        double u = ((double)(rng >> 8) / (double)(1u << 24)) * 2.0 - 1.0;
+        xf[i] = (float)(0.0063 * u);
+    }
+    for (size_t i = 0; i < T * D; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        double u = ((double)(rng >> 8) / (double)(1u << 24)) * 2.0 - 1.0;
+        xf[i] = (float)((double)xf[i] * (1.0 + 0.0042 * u));
+    }
+
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.entail_cone_weight = 1.0f;
+    cfg.entail_cone_aperture = 0.5f;
+    CHECK(cfg.entail_cone_grad_cap > 0.0f,
+          "entail cone grad cap must be ON by default (got %.9g)",
+          (double)cfg.entail_cone_grad_cap);
+
+    cfg.entail_cone_grad_cap = 0.0f;
+    double loss_uncapped = wubu_entail_cone_seq_loss_grad(
+        &cfg, (const uint8_t *)doc, T, D, xf, dxf, 1.0);
+    double max_uncapped = 0.0;
+    for (size_t i = 0; i < T * D; i++)
+        if (fabs((double)dxf[i]) > max_uncapped) max_uncapped = fabs((double)dxf[i]);
+
+    memset(dxf, 0, T * D * sizeof(float));
+    cfg.entail_cone_grad_cap = 10.0f;
+    double loss_capped = wubu_entail_cone_seq_loss_grad(
+        &cfg, (const uint8_t *)doc, T, D, xf, dxf, 1.0);
+    double max_capped = 0.0;
+    int finite = 1;
+    for (size_t i = 0; i < T * D; i++) {
+        if (!isfinite(dxf[i])) finite = 0;
+        if (fabs((double)dxf[i]) > max_capped) max_capped = fabs((double)dxf[i]);
+    }
+    CHECK(isfinite(loss_uncapped) && isfinite(loss_capped),
+          "cone losses finite (%.9g / %.9g)", loss_uncapped, loss_capped);
+    CHECK(finite, "capped cone gradient finite");
+    CHECK(max_uncapped > 10.0,
+          "uncapped singular gradient must be large (max=%.6g)", max_uncapped);
+    CHECK(max_capped < max_uncapped,
+          "cap must shrink the singular gradient (%.6g -> %.6g)",
+          max_uncapped, max_capped);
+    CHECK(max_capped <= 1.0,
+          "capped gradient magnitude must stay bounded (max=%.6g)", max_capped);
+    free(xf);
+    free(dxf);
+}
+
 static void test_config_and_live_path(void)
 {
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
@@ -290,6 +356,7 @@ static void test_checkpoint_roundtrip(void)
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
     cfg.entail_cone_weight = 0.37f;
     cfg.entail_cone_aperture = 0.23f;
+    cfg.entail_cone_grad_cap = 7.5f;
     WuBuModel m;
     if (wubu_init(&m, &cfg, 7u) != 0) {
         CHECK(0, "roundtrip model init failed");
@@ -315,6 +382,9 @@ static void test_checkpoint_roundtrip(void)
         CHECK(fabsf(loaded.cfg.entail_cone_aperture - 0.23f) < 1e-6f,
               "entail_cone_aperture did not persist (got %.9g)",
               (double)loaded.cfg.entail_cone_aperture);
+        CHECK(fabsf(loaded.cfg.entail_cone_grad_cap - 7.5f) < 1e-6f,
+              "entail_cone_grad_cap did not persist (got %.9g)",
+              (double)loaded.cfg.entail_cone_grad_cap);
         wubu_free(&loaded);
     }
     unlink(path);
@@ -327,6 +397,7 @@ int main(void)
     test_gradients();
     test_hierarchy_spans();
     test_span_support();
+    test_gradient_bound();
     test_config_and_live_path();
     test_checkpoint_roundtrip();
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);

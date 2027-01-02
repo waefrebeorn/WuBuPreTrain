@@ -268,6 +268,7 @@ typedef struct WuBuConfig {
      * half-angle in radians, clamped to (0, pi/2]. */
     float    entail_cone_weight;    /* auxiliary loss weight (default 0.05) */
     float    entail_cone_aperture;  /* cone half-angle radians (default 0.5) */
+    float    entail_cone_grad_cap;  /* per-pair gradient norm cap (default 10, <=0 off) */
     /* G7 long-output decode controls. All 0 / 1.0 = exact default parity, and
      * every buffer is sized from config so generation cost stays flat in the
      * output length. */
