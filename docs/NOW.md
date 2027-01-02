@@ -162,36 +162,33 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fix failing gate P (editing src/wubu_model.c, tests/test_all_designs_on.c)
-- Fix review findings: Mobius geodesic interpolation training augmentation (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/DEVILS_ADVOCATE_BOARD.md)
-- Fix review findings: Rate-distortion adaptive quantization for modality latents
-- Fix review findings: 2x2 complex block GEMM on the projection path (editing scripts/wubu_regression_eval.sh, src/wubu_ball_attn.c, tests/test_complex_block.c)
+- Fix failing gate P (editing src/wubu_model.c, tests/test_wubu_pretrain.c)
+- Fix review findings: Mobius geodesic interpolation training augmentation
 - Fix review findings: Hyperbolic tangent-space temporal convolution (editing src/wubu_gpu_kernels.cu, src/wubu_model.c, tests/test_wubu_tconv.c)
-- Fix review findings: Representation purity collapse guard
-- Fix review findings: Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing include/wubu_riemann_opt.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_riemann_opt.c, tests/test_riem_adam_matrices.c)
-- Fix review findings: Wire the checked curvature-MoE FFN into the live byte trainer (editing scripts/wubu_regression_eval.sh, src/wubu_main.c, src/wubu_model.c, tests/test_all_designs_on.c)
-- Fix review findings: Wire the existing tangent-flow SwiGLU residual into the hidden path (editing docs/NOW.md, docs/TANGENT_FLOW_FIELD.md, scripts/wubu_tangent_flow_ab.py, tests/test_tangent_flow.c)
-- Fix review findings: Wire the existing Ball-MoE FFN into the live trainer (editing README.md, docs/BALL_MOE_FFN.md, include/wubu_ball_moe_ffn.h, include/wubu_model.h, scripts/wubu_ball_moe_pilot.py)
-- Fix review findings: Perceptual-band audio front-end with Kodak layout (editing include/wubu_bands.h, include/wubu_kodak.h, include/wubu_omni.h, src/wubu_bands.c, src/wubu_kodak.c)
+- Fix review findings: Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md)
+- Fix review findings: Wire the existing tangent-flow SwiGLU residual into the hidden path (editing README.md, docs/NOW.md, docs/TANGENT_FLOW_FIELD.md, scripts/wubu_tangent_flow_ab.py, tests/test_tangent_flow.c)
 - Wire owner Poincare barrier loss and curvature cosine annealing (editing include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
-- Fix review findings: Golden-ratio F-matrix fixed butterfly mixer
-- Wire owner linear-kernel attention for longer live context
-- Fix review findings: Wire owner conformal-damped LR scheduling into the live optimizer
+- Fix review findings: Golden-ratio F-matrix fixed butterfly mixer (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md)
+- Fix review findings: Wire owner conformal-damped LR scheduling into the live optimizer (editing include/wubu_model.h, include/wubu_opt.h, include/wubu_space.h, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h)
 - Tune the live ball-SSM attention interleaving at matched tokens
-- Use owner geodesic vector quantization to pack embeddings/readout
+- Fix failing gate Z
+- Use owner CTW entropy model for checkpoint weight compression (editing Makefile, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- A/B owner hyperbolic Riemannian SGD with momentum for ball params (editing include/wubu_model.h, include/wubu_riemann_opt.h, src/wubu_gpu_kernels.cu, src/wubu_main.c, src/wubu_model.c)
+- Merkle-sealed exact corpus deduplication and train/val contamination gate (editing Makefile, include/wubu_model.h, include/wubu_nemo_opt.h, src/wubu_main.c, src/wubu_model.c)
+- Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore (editing Makefile, include/wubu_hive.h, include/wubu_model.h, src/wubu_hive.c, src/wubu_main.c)
+- Wire the owner hyperbolic autoencoder as a shared-modality bottleneck (editing Makefile, include/wubu_omni.h, src/wubu_main.c, src/wubu_omni.c)
 
 ## Recent results
-- 2027-01-02: CUDA builds link host helpers used directly by the GPU backend. Trunk integration batches compatible changes and publishes each verified subgroup.
-- swarm_l592_audit_D16_1798881265: GOAL G5 | OUTCOME win | METRIC gate_d16_failures 2 -> 0 (worker-reported)
-- swarm_l595_math_hyperbolic_residual_vq_fix: GOAL G6 | OUTCOME win | METRIC hpq_review_defects_open 6 -> 0 (worker-reported)
-- swarm_l584_math_golden_fmatrix_fixed_mixer: GOAL G1 | OUTCOME neutral | METRIC fmatrix_mix_gate_checks 0 -> 68 (gate FO pass=68 fail=0; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
-- swarm_l597_math_hyperbolic_kv_cache_fix: GOAL G7 | OUTCOME win | METRIC hyperbolic_kv_live_decode_dispatcher_parity 0.000000 -> 0.000000 (9->1 count, 6.37x->3.69x latency) (worker-reported)
-- swarm_l596_math_poincare_gqa_intrinsic_fix: GOAL G1 | OUTCOME win | METRIC poincare_gqa_review_defects 4 -> 0 (worker-reported)
-- swarm_l599_math_conf_damped_lr: GOAL G1 | OUTCOME neutral | METRIC lr_conformal_damp_gate_pass 0 -> 23 (worker-reported)
 - swarm_l607_math_psychoacoustic_smr_loss_fix: GOAL G6 | OUTCOME win | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
 - swarm_l603_math_solovay_kitaev_orthogonal_init_fix: GOAL G1 | OUTCOME win | METRIC sk_ortho_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l612_math_register_group_fit_contract_fix: GOAL G3 | OUTCOME win | METRIC tiling_register_group_grouped_vs_wholerow 0.0 -> 256.0 (config now drives arithmetic; dead CUDA API removed) (worker-reported)
 - swarm_l608_math_holographic_soul_echo_resume_fix: GOAL G5 | OUTCOME win | METRIC holo_accum_review_defects 8 -> 0 (worker-reported)
+- swarm_l605_math_manifold_rd_quantizer_fix: GOAL G6 | OUTCOME neutral | METRIC rd_quant_review_defects 6 -> 0 (worker-reported)
+- swarm_l613_math_curv_moe_live_ffn_fix: GOAL G1 | OUTCOME neutral | METRIC curv_moe_resume_defects 4 -> 0 (worker-reported)
+- swarm_l619_math_audio_band_perceptual_frontend_fix: GOAL G6 | OUTCOME neutral | METRIC audio_gate_tautological_win_clauses 1 -> 0 (worker-reported)
+- swarm_l606_math_complex_2x2_block_gemm_fix: GOAL G3 | OUTCOME neutral | METRIC complex_block_gate_checks 13 -> 50 (worker-reported)
+- swarm_l610_math_density_purity_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC purity_guard_review_defects 4 -> 0 (worker-reported)
+- swarm_l615_math_ball_moe_live_ffn_fix: GOAL G1 | OUTCOME neutral | METRIC ball_moe_review_defects_open 6 -> 0 (worker-reported)
 
 ## needs-gpu
 
