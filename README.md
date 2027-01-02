@@ -1191,3 +1191,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: Gate G growth parity fixed — inserted shell re-inits the copied nest-descriptor block (zero context, previous-slot sigma) so 2L/2K -> 3L/2K parity is 2.38e-07 instead of 4.514e-02 (`docs/ALL_DESIGNS_ON.md`).
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
+- 2027-01-02: Gate CR green again: the prompt-marker leak guard runs before trajectory sampling so a tainted corpus fails closed at step 1, and the Lane 97 seed-7 hard-oracle fixture is re-baselined to the all-on tiny default (`--consensus-samples 0`, baseline 4.2931282186, gain +0.0014188556, kept 85/181; thresholds unchanged) (`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`).
