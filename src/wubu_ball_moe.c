@@ -1291,6 +1291,7 @@ void wubu_ball_moe_cfg_default(WuBuBallMoECfg *cfg)
     cfg->hidden = 32u;
     cfg->top_k = 2u;
     cfg->routing_mode = (uint32_t)WUBU_BALL_MOE_TOKEN_CHOICE;
+    cfg->euclid = 0u;
     cfg->curvature = 0.5;
     cfg->temperature = 1.0;
     cfg->z_loss_weight = 0.01;
@@ -1327,6 +1328,9 @@ static int cfg_validate(const WuBuBallMoECfg *cfg)
         return -1;
     }
     if (cfg->routing_mode > (uint32_t)WUBU_BALL_MOE_EXPERT_CHOICE) {
+        return -1;
+    }
+    if (cfg->euclid > 1u) {
         return -1;
     }
     if (!(cfg->curvature > 0.0) || !isfinite(cfg->curvature)) {
@@ -1411,6 +1415,7 @@ uint64_t wubu_ball_moe_cfg_fingerprint(const WuBuBallMoECfg *cfg)
     WUBU_MOE_FP_U32(hidden);
     WUBU_MOE_FP_U32(top_k);
     WUBU_MOE_FP_U32(routing_mode);
+    WUBU_MOE_FP_U32(euclid);
     WUBU_MOE_FP_DBL(curvature);
     WUBU_MOE_FP_DBL(temperature);
     WUBU_MOE_FP_DBL(z_loss_weight);
@@ -1746,7 +1751,7 @@ static int expert_forward(const double *w1, const double *b1,
                           const double *w2, const double *b2,
                           uint32_t hidden, uint32_t dim, const double *u,
                           double *preact, double *h, double *y, double *z,
-                          double c, double bn2_limit)
+                          double c, double bn2_limit, int euclid)
 {
     for (uint32_t a = 0; a < hidden; a++) {
         double s = b1[a] + vec_dot(w1 + (size_t)a * dim, u, dim);
@@ -1766,6 +1771,10 @@ static int expert_forward(const double *w1, const double *b1,
         }
         y[k] = s;
     }
+    if (euclid) {
+        memcpy(z, y, (size_t)dim * sizeof(double));
+        return WUBU_MOE_OK;
+    }
     if (moe_clamp_tangent(c, bn2_limit, y, dim) != WUBU_MOE_OK) {
         return WUBU_MOE_ERR_NONFINITE;
     }
@@ -1777,9 +1786,11 @@ static int expert_backward(uint32_t hidden, uint32_t dim,
                            const double *u, const double *preact, const double *h,
                            const double *y, const double *dz, double c, bool frozen,
                            double *dw1, double *db1, double *dw2, double *db2,
-                           double *du, double *dy)
+                           double *du, double *dy, int euclid)
 {
-    if (wubu_ball_moe_exp_zero_backward(c, y, dz, dy, dim) != WUBU_MOE_OK) {
+    if (euclid) {
+        memcpy(dy, dz, (size_t)dim * sizeof(double));
+    } else if (wubu_ball_moe_exp_zero_backward(c, y, dz, dy, dim) != WUBU_MOE_OK) {
         return WUBU_MOE_ERR_NONFINITE;
     }
     for (uint32_t k = 0; k < dim; k++) {
@@ -2067,6 +2078,7 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
     const uint32_t tk = m->top_k;
     const double c = m->cfg.curvature;
     const double sqrt_c = sqrt(c);
+    const int euclid = (m->cfg.euclid != 0u) ? 1 : 0;
     const double temp = m->temperature;
     const double bn2_limit = moe_bn2_limit(&m->cfg);
     size_t stride = ((size_t)dd + 7u) & ~(size_t)7u;
@@ -2127,11 +2139,16 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
         return WUBU_MOE_ERR_MEMORY;
     }
 
-    /* Clamp caller tokens into the interior ball, then log0 to tangent space. */
+    /* Clamp caller tokens into the interior ball, then log0 to tangent space.
+     * The Euclidean-router control consumes the raw token vector directly. */
     for (size_t t = 0; t < T; t++) {
         double *xt = cache->x_in + t * stride;
         double *ut = cache->u + t * stride;
         memcpy(xt, x + t * dd, (size_t)dd * sizeof(double));
+        if (euclid) {
+            memcpy(ut, xt, (size_t)dd * sizeof(double));
+            continue;
+        }
         rc = moe_clamp_to_ball(c, bn2_limit, xt, dd);
         if (rc != WUBU_MOE_OK) {
             goto fail;
@@ -2145,6 +2162,10 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
 
     /* Hoist invariant prototype boundary denominators out of the token loop. */
     for (uint32_t e = 0; e < ne; e++) {
+        if (euclid) {
+            proto_dy[e] = 1.0;
+            continue;
+        }
         double r = moe_scaled_norm(c, m->p.prototypes + (size_t)e * dd, dd);
         double r2 = r * r;
         double dy = 1.0 - r2;
@@ -2162,6 +2183,35 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
         for (size_t t = t0; t < t1; t++) {
             const double *xt = cache->x_in + t * stride;
             const double *ut = cache->u + t * stride;
+            double nearest = INFINITY;
+            if (euclid) {
+                for (uint32_t e = 0; e < ne; e++) {
+                    const double *proto = m->p.prototypes + (size_t)e * dd;
+                    const double *rw = m->p.router_w + (size_t)e * dd;
+                    double sq = 0.0;
+                    for (uint32_t j = 0; j < dd; j++) {
+                        double diff = xt[j] - proto[j];
+                        sq += diff * diff;
+                    }
+                    if (!isfinite(sq)) {
+                        rc = WUBU_MOE_ERR_NONFINITE;
+                        goto fail;
+                    }
+                    double raw = -sq / temp + vec_dot(rw, ut, dd) +
+                                 m->p.router_b[e];
+                    if (!isfinite(raw)) {
+                        rc = WUBU_MOE_ERR_NONFINITE;
+                        goto fail;
+                    }
+                    cache->raw_logits[t * ne + e] = raw;
+                    double score = raw + m->p.router_bias[e];
+                    if (!isfinite(score)) {
+                        rc = WUBU_MOE_ERR_NONFINITE;
+                        goto fail;
+                    }
+                    sel_scores[e] = score;
+                }
+            } else {
             double rxt = moe_scaled_norm(c, xt, dd);
             double rxt2 = rxt * rxt;
             double dx = 1.0 - rxt2;
@@ -2169,7 +2219,6 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
                 rc = WUBU_MOE_ERR_NONFINITE;
                 goto fail;
             }
-            double nearest = INFINITY;
             for (uint32_t e = 0; e < ne; e++) {
                 const double *proto = m->p.prototypes + (size_t)e * dd;
                 const double *rw = m->p.router_w + (size_t)e * dd;
@@ -2205,6 +2254,7 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
                 sel_scores[e] = score;
             }
             geo_sum += nearest;
+            }
 
             uint32_t selected_n = 0u;
             if (cache->routing_mode == (uint32_t)WUBU_BALL_MOE_EXPERT_CHOICE) {
@@ -2405,7 +2455,7 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
                                 cache->comp_preact + ci * hh,
                                 cache->comp_h + ci * hh,
                                 cache->comp_y + ci * dd,
-                                cache->comp_z + ci * dd, c, bn2_limit);
+                                cache->comp_z + ci * dd, c, bn2_limit, euclid);
             if (rc != WUBU_MOE_OK) {
                 goto fail;
             }
@@ -2424,7 +2474,7 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
                                 cache->comp_preact + ci * hh,
                                 cache->comp_h + ci * hh,
                                 cache->comp_y + ci * dd,
-                                cache->comp_z + ci * dd, c, bn2_limit);
+                                cache->comp_z + ci * dd, c, bn2_limit, euclid);
             if (rc != WUBU_MOE_OK) {
                 goto fail;
             }
@@ -2435,12 +2485,33 @@ static int moe_forward_impl(WuBuBallMoE *m, const double *x, size_t T,
             memset(out + t * dd, 0, (size_t)dd * sizeof(double));
             continue;
         }
+        if (euclid) {
+            double wsum = 0.0;
+            memset(out + t * dd, 0, (size_t)dd * sizeof(double));
+            for (size_t ci = c0; ci < cache->comp_offset[t + 1]; ci++) {
+                double w = cache->comp_weight[ci];
+                wsum += w;
+                for (uint32_t j = 0; j < dd; j++) {
+                    out[t * dd + j] += w * cache->comp_z[ci * dd + j];
+                }
+            }
+            if (wsum > 0.0) {
+                for (uint32_t j = 0; j < dd; j++) {
+                    out[t * dd + j] /= wsum;
+                }
+            }
+            if (!vec_all_finite(out + t * dd, dd)) {
+                rc = WUBU_MOE_ERR_NONFINITE;
+                goto fail;
+            }
+        } else {
         rc = wubu_ball_moe_einstein_midpoint(c, cache->comp_z + c0 * dd,
                                              cache->comp_weight + c0,
                                              (uint32_t)ncomp, out + t * dd, dd);
         if (rc != WUBU_MOE_OK || !vec_all_finite(out + t * dd, dd)) {
             rc = WUBU_MOE_ERR_NONFINITE;
             goto fail;
+        }
         }
 
         uint32_t routed_sel = 0u;
@@ -2640,7 +2711,8 @@ static int moe_replay_forward(const WuBuBallMoE *m,
             }
             rc = expert_forward(w1, b1, w2, b2, hh, dd, u,
                                 cpre + ci * hh, ch + ci * hh,
-                                cy + ci * dd, cz + ci * dd, c, bn2_limit);
+                                cy + ci * dd, cz + ci * dd, c, bn2_limit,
+                                (int)(m->cfg.euclid != 0u));
             if (rc != WUBU_MOE_OK) {
                 goto fail;
             }
@@ -3053,6 +3125,7 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
     const double c = cache->c;
     const double temp = cache->temperature;
     const size_t stride = cache->u_stride ? cache->u_stride : (size_t)dd;
+    const int euclid = (m->cfg.euclid != 0u) ? 1 : 0;
 
     if (T > SIZE_MAX / (size_t)dd || T > SIZE_MAX / stride) {
         return WUBU_MOE_ERR_ARG;
@@ -3070,6 +3143,7 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
         return WUBU_MOE_ERR_MEMORY;
     }
     double *du = (double *)arena_alloc(&arena, T * (size_t)dd * sizeof(double));
+    double *outv = (double *)arena_alloc(&arena, (size_t)dd * sizeof(double));
     double *tmp_dx = (double *)arena_alloc(&arena, (size_t)dd * sizeof(double));
     double *dpoints = (double *)arena_alloc(&arena,
                          (size_t)(ne + ns) * (size_t)dd * sizeof(double));
@@ -3081,7 +3155,8 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
     double *proto_gy = (double *)arena_alloc(&arena, (size_t)dd * sizeof(double));
     double *proto_gx = (double *)arena_alloc(&arena, (size_t)dd * sizeof(double));
     double *dy = (double *)arena_alloc(&arena, (size_t)dd * sizeof(double));
-    if (du == NULL || tmp_dx == NULL || dpoints == NULL || dweights == NULL ||
+    if (du == NULL || outv == NULL || tmp_dx == NULL ||
+        dpoints == NULL || dweights == NULL ||
         dgate == NULL || rgrad == NULL || p_all == NULL ||
         proto_gy == NULL || proto_gx == NULL || dy == NULL) {
         arena_free(&arena);
@@ -3099,6 +3174,9 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
         if (ncomp == 0u) {
             /* Dropped token: no component path, but still route the input
              * through log0 so dx remains well-defined and finite. */
+            if (euclid) {
+                continue;
+            }
             rc = wubu_ball_moe_log_zero_backward(c, xt, du_t, tmp_dx, dd);
             if (rc != WUBU_MOE_OK) {
                 goto fail;
@@ -3106,12 +3184,49 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
             vec_axpy(dx + t * dd, tmp_dx, 1.0, dd);
             continue;
         }
+        if (euclid) {
+            double wsum = 0.0;
+            for (uint32_t j = 0; j < ncomp; j++) {
+                wsum += cache->comp_weight[c0 + j];
+            }
+            if (!(wsum > 0.0)) {
+                wsum = 1.0;
+            }
+            memset(outv, 0, (size_t)dd * sizeof(double));
+            for (uint32_t j = 0; j < ncomp; j++) {
+                double w = cache->comp_weight[c0 + j];
+                const double *zj = cache->comp_z + (c0 + j) * dd;
+                for (uint32_t k = 0; k < dd; k++) {
+                    outv[k] += w * zj[k];
+                }
+            }
+            for (uint32_t k = 0; k < dd; k++) {
+                outv[k] /= wsum;
+            }
+            double odot = 0.0;
+            for (uint32_t k = 0; k < dd; k++) {
+                odot += outv[k] * d_out[t * dd + k];
+            }
+            double inv_w = 1.0 / wsum;
+            for (uint32_t j = 0; j < ncomp; j++) {
+                const double *zj = cache->comp_z + (c0 + j) * dd;
+                double w = cache->comp_weight[c0 + j];
+                double dot = 0.0;
+                for (uint32_t k = 0; k < dd; k++) {
+                    double dk = d_out[t * dd + k];
+                    dpoints[j * dd + k] = dk * w * inv_w;
+                    dot += zj[k] * dk;
+                }
+                dweights[j] = dot * inv_w - odot * inv_w;
+            }
+        } else {
         rc = wubu_ball_moe_einstein_midpoint_backward(
                 c, cache->comp_z + c0 * dd, cache->comp_weight + c0,
                 ncomp, d_out + t * dd, dpoints, dweights, dd);
         if (rc != WUBU_MOE_OK) {
             rc = WUBU_MOE_ERR_NONFINITE;
             goto fail;
+        }
         }
         memset(dgate, 0, (size_t)ne * sizeof(double));
 
@@ -3134,7 +3249,7 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
                                      cache->comp_h + ci * hh,
                                      cache->comp_y + ci * dd,
                                      dpoints + j * dd, c, frozen,
-                                     dw1, db1, dw2, db2, du_t, dy);
+                                     dw1, db1, dw2, db2, du_t, dy, euclid);
                 if (rc != WUBU_MOE_OK) {
                     goto fail;
                 }
@@ -3151,7 +3266,7 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
                                      cache->comp_h + ci * hh,
                                      cache->comp_y + ci * dd,
                                      dpoints + j * dd, c, false,
-                                     dw1, db1, dw2, db2, du_t, dy);
+                                     dw1, db1, dw2, db2, du_t, dy, euclid);
                 if (rc != WUBU_MOE_OK) {
                     goto fail;
                 }
@@ -3199,6 +3314,24 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
             double *dproto = m->p.d_prototypes + (size_t)e * dd;
             double *drw = m->p.d_router_w + (size_t)e * dd;
 
+            if (euclid) {
+                double sq = 0.0;
+                for (uint32_t k = 0; k < dd; k++) {
+                    double d0 = xt[k] - proto[k];
+                    sq += d0 * d0;
+                }
+                m->d_temperature += rg * sq / (temp * temp);
+                vec_axpy(drw, ut, rg, dd);
+                vec_axpy(du_t, rw, rg, dd);
+                m->p.d_router_b[e] += rg;
+                double coef2 = 2.0 * rg / temp;
+                for (uint32_t k = 0; k < dd; k++) {
+                    double d0 = xt[k] - proto[k];
+                    dproto[k] += coef2 * d0;
+                    dx[t * dd + k] -= coef2 * d0;
+                }
+                continue;
+            }
             double dist = wubu_ball_moe_dist(c, xt, proto, dd);
             if (!isfinite(dist)) {
                 rc = WUBU_MOE_ERR_NONFINITE;
@@ -3220,6 +3353,10 @@ static int moe_backward_impl(WuBuBallMoE *m, const WuBuBallMoECache *cache,
         }
 
         /* Input gradient through the log0 tangent map. */
+        if (euclid) {
+            vec_axpy(dx + t * dd, du_t, 1.0, dd);
+            continue;
+        }
         rc = wubu_ball_moe_log_zero_backward(c, xt, du_t, tmp_dx, dd);
         if (rc != WUBU_MOE_OK) {
             goto fail;

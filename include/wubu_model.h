@@ -171,6 +171,7 @@ typedef struct WuBuConfig {
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     float    product_euc_curv;      /* curvature of product_head_split Euclidean heads (config/CLI, default 1e-9) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t riem_adam_matrices;    /* 1 = Riemannian AdamW on layer attention/FFN ball matrices */
     uint32_t euclidparam_embed;     /* 1 = map tok_emb rows z->ball at read time (EuclidParam) */
     uint32_t euclidparam_readout;   /* 1 = map lm_w rows z->ball at read time (EuclidParam) */
     float    euclidparam_radius;    /* ball radius R > 0 (curvature c = 1/R^2, default 1.0) */
@@ -320,6 +321,17 @@ typedef struct WuBuConfig {
     float    curv_moe_balance;         /* auxiliary load-balance weight */
     float    curv_moe_curv_init;       /* initial expert curvature (0 -> floor) */
     float    curv_moe_bias_rate;       /* aux-loss-free bias step rate (>0 enables) */
+    /* Ball-MoE sequence FFN (wubu_ball_moe engine: Poincare geodesic prototype
+     * routing, Einstein-midpoint combination, aux-loss-free router bias).
+     * ball_moe_experts == 0 keeps the existing dense / curv-moe FFN path. */
+    uint32_t ball_moe_experts;         /* E > 0: routed Ball-MoE experts per layer */
+    uint32_t ball_moe_topk;            /* k active experts per token (0 -> 1) */
+    uint32_t ball_moe_hidden;          /* per-expert hidden width F (0 -> d_ff) */
+    uint32_t ball_moe_shared;          /* always-on shared experts (0 default) */
+    uint32_t ball_moe_euclid;          /* 1: equal-parameter Euclidean router control */
+    float    ball_moe_temp;            /* router temperature (> 0, default 1) */
+    float    ball_moe_balance;         /* router z-loss weight */
+    float    ball_moe_bias_rate;       /* aux-loss-free bias step rate (>0 enables) */
     /* Shared input/output Poincare geodesic vocabulary decoding (off by default).
      * logits[t,v] = -d_c(exp_0^c(xf_t), exp_0^c(emb_v))^2 / tau with a learned
      * positive tau = exp(log_tau) clamped to [tau_min, tau_max] and a squared
@@ -498,6 +510,8 @@ typedef struct WuBuModel {
     size_t         lo_curv_router;       /* ceil((3*D+8)/D)*D dedicated curvature-router block */
     size_t         lo_moe_proto;         /* E * D expert centroids */
     size_t         lo_moe_curv;          /* E raw expert curvatures */
+    /* Ball-MoE sequence FFN block base (SIZE_MAX when ball_moe_experts == 0) */
+    size_t         lo_ball_moe;
     /* Nested multi-ball SSM per-layer offsets (SIZE_MAX when nested_balls == 1) */
     size_t         lo_ssm_nested_curv;
     size_t         lo_ssm_nested_gate;
@@ -1466,6 +1480,8 @@ typedef struct {
 } WuBuBallContainmentReport;
 
 /* Per-layer routed-token load report for the curv_moe sparse experts. */
+int wubu_ball_moe_load_probe(const WuBuModel *m, const uint8_t *data, size_t data_len,
+                             int max_seqs, double *out_loads, size_t cap);
 int wubu_curv_moe_load_probe(const WuBuModel *m, const uint8_t *data, size_t data_len,
                              int max_seqs, double *out_loads, size_t cap);
 

@@ -2898,6 +2898,19 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
             const uint8_t *prompt = train + off;
             const uint8_t *oracle = train + off + prompt_len;
 
+            /* Fail closed on a tainted prompt before any sampling: the
+             * externally supplied prompt bytes must never carry the
+             * privileged marker, independent of whether a sampled trajectory
+             * is later accepted. */
+            for (size_t i = 0u; i < prompt_len; i++) {
+                if (prompt[i] == cfg->privileged_marker) {
+                    report->feedback_leak_count++;
+                    rc = -1;
+                    break;
+                }
+            }
+            if (rc != 0) break;
+
             memcpy(work_seq, prompt, prompt_len);
             uint8_t *traj = trajs + (size_t)b * traj_stride;
             size_t tlen = 0u;
