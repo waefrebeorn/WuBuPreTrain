@@ -350,8 +350,8 @@ int wubu_aether_sync_outer_step(WuBuAetherSyncState *st,
     }
     if (st->curvature > 0.0 && k > 0u && wsum_consensus > cfg->eps &&
         cfg->consensus_blend > 0.0) {
-        (void)wubu_riem_einstein_midpoint(c, pts, wts, k, st->grad_buf, dim);
-        if (wubu_aether_sync_vec_finite(st->grad_buf, dim)) {
+        int em_rc = wubu_riem_einstein_midpoint(c, pts, wts, k, st->grad_buf, dim);
+        if (em_rc == 0 && wubu_aether_sync_vec_finite(st->grad_buf, dim)) {
             wubu_riem_log_map(c, st->shared, st->grad_buf, st->tangent_buf, dim);
             if (wubu_aether_sync_vec_finite(st->tangent_buf, dim)) {
                 for (size_t j = 0u; j < dim; j++) {
