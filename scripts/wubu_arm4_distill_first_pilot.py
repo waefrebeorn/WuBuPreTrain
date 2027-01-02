@@ -242,18 +242,133 @@ _T_CRITICAL_95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
                   6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
 
 
-def mean_ci(values: list[float], confidence: float = 0.95) -> dict:
-    """Mean with a t-based confidence interval across independent seeds."""
+def mean_ci(values: list[float], confidence: float = 0.95,
+            bounded: bool = False) -> dict:
+    """Mean with a t-based confidence interval across independent seeds.
+
+    ``bounded`` clamps the interval to the unit interval; accuracy estimates
+    on small task counts otherwise produce impossible negative bounds.
+    """
     if not values:
         return {"mean": 0.0, "low": 0.0, "high": 0.0, "n": 0}
     mean = sum(values) / len(values)
     if len(values) < 2:
-        return {"mean": mean, "low": mean, "high": mean, "n": len(values)}
-    sd = statistics.stdev(values)
-    se = sd / math.sqrt(len(values))
-    t = _T_CRITICAL_95.get(len(values) - 1, 1.96)
-    half = t * se
-    return {"mean": mean, "low": mean - half, "high": mean + half, "n": len(values)}
+        low = high = mean
+    else:
+        sd = statistics.stdev(values)
+        se = sd / math.sqrt(len(values))
+        t = _T_CRITICAL_95.get(len(values) - 1, 1.96)
+        half = t * se
+        low, high = mean - half, mean + half
+    if bounded:
+        low, high = max(0.0, low), min(1.0, high)
+    return {"mean": mean, "low": low, "high": high, "n": len(values)}
+
+
+def train_flops(params: int, tokens: int) -> int:
+    """Analytic training FLOPs for a dense model (forward + backward 6*N*D)."""
+    return 6 * int(params) * int(tokens)
+
+
+def infer_flops(params: int, tokens: int) -> int:
+    """Analytic forward-only FLOPs (2*N*D)."""
+    return 2 * int(params) * int(tokens)
+
+
+def compute_ledger(params: int, train_tokens: int, eval_tokens: int,
+                   teacher_train_flops: int = 0,
+                   teacher_infer_flops: int = 0) -> dict:
+    """Per-arm compute ledger in FLOPs; teacher cost is a separate line item."""
+    student_train = train_flops(params, train_tokens)
+    evaluation = infer_flops(params, eval_tokens)
+    return {
+        "metric": "analytic_flops",
+        "training_formula": "6*N*D",
+        "inference_formula": "2*N*D",
+        "params": int(params),
+        "student_train_tokens": int(train_tokens),
+        "eval_tokens": int(eval_tokens),
+        "student_train_flops": student_train,
+        "eval_flops": evaluation,
+        "teacher_train_flops": int(teacher_train_flops),
+        "teacher_infer_flops": int(teacher_infer_flops),
+        "total_system_flops": (student_train + evaluation +
+                               int(teacher_train_flops) + int(teacher_infer_flops)),
+    }
+
+
+def recipe_signature(stages: list[dict]) -> dict:
+    """Optimizer/schedule/data-order signature of a staged training recipe."""
+    return {
+        "stage_count": len(stages),
+        "steps": [int(s.get("steps", 0)) for s in stages],
+        "lrs": [float(s.get("lr", 0.0)) for s in stages],
+        "data_order": [s.get("data_order", "sequential") for s in stages],
+    }
+
+
+def recipe_match(reference: dict, control: dict, allowed_steps_delta: int = 0) -> dict:
+    """Fail closed unless the control differs only by the allowed step delta."""
+    reasons = []
+    if reference.get("stage_count") != control.get("stage_count"):
+        reasons.append("stage_count")
+    ref_lrs, ctl_lrs = reference.get("lrs", []), control.get("lrs", [])
+    if len(ref_lrs) != len(ctl_lrs) or any(
+            abs(a - b) > 1e-12 for a, b in zip(ref_lrs, ctl_lrs)):
+        reasons.append("learning_rate")
+    ref_order = reference.get("data_order", [])
+    ctl_order = control.get("data_order", [])
+    if ref_order != ctl_order:
+        reasons.append("data_order")
+    ref_steps, ctl_steps = reference.get("steps", []), control.get("steps", [])
+    if len(ref_steps) != len(ctl_steps):
+        reasons.append("steps_length")
+    else:
+        for idx, (a, b) in enumerate(zip(ref_steps, ctl_steps)):
+            if idx == 0 and a != b:
+                reasons.append("first_stage_steps")
+            elif idx > 0 and abs(b - a) > int(allowed_steps_delta):
+                reasons.append("steps[%d]" % idx)
+    return {"matched": not reasons, "reasons": reasons,
+            "allowed_steps_delta": int(allowed_steps_delta),
+            "reference": reference, "control": control}
+
+
+def same_seed_ok(stage_seeds: list[int], grpo_seeds: list[list[int]]) -> dict:
+    """Derive same-seed from the seeds the stages actually recorded."""
+    flat = [int(s) for s in stage_seeds]
+    unique_stage = sorted(set(flat))
+    grpo_lists = [list(map(int, seeds)) for seeds in grpo_seeds]
+    same_grpo = all(seeds == grpo_lists[0] for seeds in grpo_lists) if grpo_lists else True
+    matched = len(unique_stage) == 1 and same_grpo
+    return {"matched": matched, "stage_seeds": unique_stage,
+            "grpo_seed_lists": grpo_lists}
+
+
+def fisher_exact_two_sided(a_correct: int, a_total: int,
+                           b_correct: int, b_total: int) -> float:
+    """Exact two-sided Fisher test on a 2x2 table (pure Python)."""
+    a_miss = a_total - a_correct
+    b_miss = b_total - b_correct
+    row1 = a_correct + a_miss
+    row2 = b_correct + b_miss
+    col1 = a_correct + b_correct
+    total = row1 + row2
+    if total <= 0:
+        return 1.0
+
+    def _p(k: int) -> float:
+        return (math.comb(row1, k) * math.comb(row2, col1 - k)) / math.comb(total, col1)
+
+    observed = _p(a_correct)
+    low = max(0, col1 - row2)
+    high = min(row1, col1)
+    p_value = 0.0
+    for k in range(low, high + 1):
+        pk = _p(k)
+        if pk <= observed + 1e-12:
+            p_value += pk
+    return min(1.0, max(0.0, p_value))
 
 
 def count_request_tokens(requests: list[dict]) -> int:
@@ -592,6 +707,8 @@ def train_stage(binary: Path, workdir: Path, name: str, args, train_file: Path,
         "checkpoint": str(ckpt),
         "resumed_from": str(resume) if resume else None,
         "lr": lr,
+        "seed": int(args.seed),
+        "data_order": "sequential",
         "measurement": measurement,
     }
 
@@ -620,7 +737,7 @@ def evaluate_checkpoint(binary: Path, ckpt: Path, workdir: Path, args) -> dict:
     eval_tokens = sum(row["tokens"] for row in per_domain.values())
     return {"per_domain": per_domain, "overall": overall,
             "params": int(m.group(1)) if m else None,
-            "measurement": measurement,
+            "eval_measurement": measurement,
             "eval_tokens": eval_tokens}
 
 
@@ -646,11 +763,13 @@ def grpo_arm(binary: Path, workdir: Path, name: str, start_ckpt: Path, ref_promp
     stopped_early = False
     applied_chunks = 0
     ref_dom_prompts = ref_prompts
+    seeds_used: list[int] = []
     measurement = {"wall_seconds": 0.0, "cpu_seconds": 0.0, "energy_j": 0.0,
                    "max_rss_bytes": 0, "energy_source": "cpu_time_estimate"}
     for chunk in range(args.grpo_chunks):
         save = workdir / "arms" / name / ("grpo_chunk_%d.wubu" % chunk)
         save.parent.mkdir(parents=True, exist_ok=True)
+        seeds_used.append(int(args.seed) + chunk)
         cmd = [
             str(binary), "--load", str(cur), "--rlvr-grpo",
             "--grpo-group-size", str(args.grpo_group), "--grpo-steps",
@@ -699,6 +818,7 @@ def grpo_arm(binary: Path, workdir: Path, name: str, start_ckpt: Path, ref_promp
         "stopped_early": stopped_early,
         "max_kl": max(kl_series) if kl_series else 0.0,
         "measurement": measurement,
+        "seeds": seeds_used,
         "tasks_per_step": args.grpo_tasks,
         "student_tokens": grpo_student_tokens({
             "chunks": chunk_reports, "tasks_per_step": args.grpo_tasks}),
@@ -810,53 +930,98 @@ def rollout_metadata_reuse(rows: list[dict]) -> dict:
 # Main pilot
 # --------------------------------------------------------------------------
 
-def _arm_efficiency(params, measurements: list[dict], checkpoints: list[str],
-                    student_tokens: int) -> dict:
+def _sum_measurement(measurements: list[dict]) -> dict:
     measurements = [m for m in measurements if m]
-    resident = max((int(m.get("max_rss_bytes", 0)) for m in measurements), default=0)
-    energy = sum(float(m.get("energy_j", 0.0)) for m in measurements)
-    wall = sum(float(m.get("wall_seconds", 0.0)) for m in measurements)
-    cpu = sum(float(m.get("cpu_seconds", 0.0)) for m in measurements)
-    source = next((m.get("energy_source") for m in measurements
-                   if m.get("energy_source")), "unmeasured")
+    return {
+        "resident_bytes": max((int(m.get("max_rss_bytes", 0)) for m in measurements),
+                              default=0),
+        "energy_j": sum(float(m.get("energy_j", 0.0)) for m in measurements),
+        "wall_seconds": sum(float(m.get("wall_seconds", 0.0)) for m in measurements),
+        "cpu_seconds": sum(float(m.get("cpu_seconds", 0.0)) for m in measurements),
+        "energy_source": next((m.get("energy_source") for m in measurements
+                               if m.get("energy_source")), "unmeasured"),
+    }
+
+
+def _arm_efficiency(params, train_measurements: list[dict], eval_measurements: list[dict],
+                    checkpoints: list[str], student_tokens: int) -> dict:
+    """Efficiency from separate training and evaluation ledgers.
+
+    Training and evaluation telemetry are never merged: evaluation runs are a
+    fixed workload shared by every arm and must not be summed into the
+    per-token training cost.
+    """
+    train = _sum_measurement(train_measurements)
+    ev = _sum_measurement(eval_measurements)
     return {
         "params": params,
-        "resident_bytes": resident,
+        "resident_bytes": max(train["resident_bytes"], ev["resident_bytes"]),
         "disk_bytes": checkpoint_disk_bytes(checkpoints),
-        "training_energy_j": round(energy, 6),
-        "training_wall_seconds": round(wall, 6),
-        "training_cpu_seconds": round(cpu, 6),
-        "energy_per_token_j": (energy / student_tokens) if student_tokens else None,
-        "latency_s_per_token": (wall / student_tokens) if student_tokens else None,
-        "energy_source": source,
+        "training_energy_j": round(train["energy_j"], 6),
+        "training_wall_seconds": round(train["wall_seconds"], 6),
+        "training_cpu_seconds": round(train["cpu_seconds"], 6),
+        "eval_energy_j": round(ev["energy_j"], 6),
+        "eval_wall_seconds": round(ev["wall_seconds"], 6),
+        "eval_cpu_seconds": round(ev["cpu_seconds"], 6),
+        "student_tokens": int(student_tokens),
+        "energy_per_token_j": (train["energy_j"] / student_tokens) if student_tokens else None,
+        "latency_s_per_token": (train["wall_seconds"] / student_tokens) if student_tokens else None,
+        "eval_energy_per_arm_j": round(ev["energy_j"], 6),
+        "energy_source": train["energy_source"],
+        "eval_energy_source": ev["energy_source"],
     }
 
 
 def _control_arm(binary: Path, workdir: Path, name: str, args, base: dict,
-                 oracle_file: Path, sft_steps: int, hidden: list[dict],
+                 oracle_file: Path, sft_steps: int, second_stage_steps: int,
+                 hidden: list[dict],
                  builtin_prompts: list[str]) -> tuple[dict, dict]:
-    sft = train_stage(binary, workdir, name + "_sft", args, oracle_file,
-                      workdir / "val_all.txt", sft_steps, args.sft_lr,
-                      Path(base["checkpoint"]))
-    sft_eval = evaluate_checkpoint(binary, Path(sft["checkpoint"]), workdir, args)
-    sft.update(sft_eval)
-    ref_probs = digit_probabilities(binary, Path(sft["checkpoint"]),
+    """Teacher-free control with the treatment's exact two-stage recipe.
+
+    Only the teacher-produced trajectories are replaced by ground-truth oracle
+    labels; stage count, optimiser, learning-rate schedule and data order are
+    identical to the distill-first arm.
+    """
+    stage_sft = train_stage(binary, workdir, name + "_sft", args, oracle_file,
+                            workdir / "val_all.txt", sft_steps, args.sft_lr,
+                            Path(base["checkpoint"]))
+    stage_sft_eval = evaluate_checkpoint(binary, Path(stage_sft["checkpoint"]),
+                                         workdir, args)
+    stage_sft.update(stage_sft_eval)
+    stage_distill = train_stage(binary, workdir, name + "_distill", args, oracle_file,
+                                workdir / "val_all.txt", second_stage_steps,
+                                args.distill_lr, Path(stage_sft["checkpoint"]))
+    stage_distill_eval = evaluate_checkpoint(binary, Path(stage_distill["checkpoint"]),
+                                             workdir, args)
+    stage_distill.update(stage_distill_eval)
+    ref_probs = digit_probabilities(binary, Path(stage_distill["checkpoint"]),
                                     builtin_prompts, args.timeout)
-    grpo = grpo_arm(binary, workdir, name, Path(sft["checkpoint"]),
+    grpo = grpo_arm(binary, workdir, name, Path(stage_distill["checkpoint"]),
                     builtin_prompts, ref_probs, args)
     acc = held_out_accuracy(binary, Path(grpo["checkpoint"]), hidden, args.timeout)
     final_eval = evaluate_checkpoint(binary, Path(grpo["checkpoint"]), workdir, args)
-    student_tokens = sft.get("tokens", 0) + grpo["student_tokens"]
-    measurements = [
-        sft.get("measurement", {}),
+    student_tokens = (stage_sft.get("tokens", 0) + stage_distill.get("tokens", 0) +
+                      grpo["student_tokens"])
+    eval_tokens = int(stage_sft_eval.get("eval_tokens", 0)) + \
+        int(stage_distill_eval.get("eval_tokens", 0)) + \
+        int(final_eval.get("eval_tokens", 0))
+    train_measurements = [
+        stage_sft.get("measurement", {}),
+        stage_distill.get("measurement", {}),
         grpo.get("measurement", {}),
-        final_eval.get("measurement", {}),
     ]
-    checkpoints = [sft["checkpoint"], grpo["checkpoint"]]
+    eval_measurements = [
+        stage_sft_eval.get("eval_measurement", {}),
+        stage_distill_eval.get("eval_measurement", {}),
+        final_eval.get("eval_measurement", {}),
+    ]
+    checkpoints = [stage_sft["checkpoint"], stage_distill["checkpoint"], grpo["checkpoint"]]
     arm = {
         "params": final_eval.get("params") or base.get("params"),
-        "steps": sft_steps + args.grpo_steps_per_chunk * grpo["applied_chunks"],
+        "steps": sft_steps + second_stage_steps + \
+            args.grpo_steps_per_chunk * grpo["applied_chunks"],
         "tokens": student_tokens,
+        "eval_tokens": eval_tokens,
         "final_val_bpc": (final_eval.get("overall") or {}).get("bpc"),
         "per_domain": final_eval.get("per_domain", {}),
         "verifier_accuracy": acc["overall_accuracy"],
@@ -868,10 +1033,13 @@ def _control_arm(binary: Path, workdir: Path, name: str, args, base: dict,
         "checkpoint": grpo["checkpoint"],
         "teacher_tokens": 0,
         "total_tokens_including_teacher": student_tokens,
-        "efficiency": _arm_efficiency(final_eval.get("params") or base.get("params"),
-                                      measurements, checkpoints, student_tokens),
+        "recipe": recipe_signature([stage_sft, stage_distill]),
+        "efficiency": _arm_efficiency(
+            final_eval.get("params") or base.get("params"),
+            train_measurements, eval_measurements, checkpoints, student_tokens),
     }
-    return arm, {"stage": sft, "grpo": grpo, "eval": final_eval}
+    return arm, {"stage_sft": stage_sft, "stage_distill": stage_distill,
+                 "grpo": grpo, "eval": final_eval}
 
 
 def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
@@ -963,8 +1131,18 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
         "train_wall_seconds": round(float((teacher.get("measurement") or {}).get("wall_seconds", 0.0)), 6),
         "inference_wall_seconds": round(float(teacher_infer_stats.get("wall_seconds", 0.0)), 6),
         "energy_source": (teacher.get("measurement") or {}).get("energy_source"),
-        "params": teacher.get("params") or base.get("params"),
+        "params": int(teacher.get("params") or base.get("params") or 0),
+        "eval_energy_j": round(float((teacher_eval.get("eval_measurement") or {})
+                                     .get("energy_j", 0.0)), 6),
     }
+    teacher_params = int(teacher_cost["params"] or 0)
+    teacher_cost["train_flops"] = train_flops(teacher_params,
+                                              teacher_cost["train_tokens"])
+    teacher_cost["inference_flops"] = infer_flops(teacher_params,
+                                                  teacher_cost["inference_tokens"])
+    teacher_cost["total_flops"] = (teacher_cost["train_flops"] +
+                                   teacher_cost["inference_flops"])
+    teacher_cost["metric"] = "analytic_flops"
 
     good_file = workdir / "good_trajectories.txt"
     good_file.write_text("".join(good_traj), encoding="utf-8")
@@ -1003,24 +1181,29 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
     oracle_file = workdir / "oracle_corpus.txt"
     oracle_file.write_bytes(oracle_corpus)
 
+    student_params = int(sft.get("params") or base.get("params") or 0)
     per_step = (float(sft["tokens"]) / max(1, int(sft["steps"])))
     distill_student_tokens = (sft.get("tokens", 0) + distill.get("tokens", 0) +
                               distill_grpo["student_tokens"])
-    compute_target = distill_student_tokens + teacher_cost["total_tokens"]
-    target_control_sft_tokens = compute_target - distill_grpo["student_tokens"]
+    distill_student_flops = train_flops(student_params, distill_student_tokens)
+    flops_per_step = max(1, int(math.ceil(train_flops(student_params, per_step))))
+    compute_target = distill_student_flops + teacher_cost["total_flops"]
     extra_control_steps = int(math.ceil(
-        max(0.0, target_control_sft_tokens - (sft.get("tokens", 0) + distill.get("tokens", 0)))
-        / max(1.0, per_step)))
+        max(0.0, float(teacher_cost["total_flops"])) / flops_per_step))
 
-    token_control_steps = seed_args.sft_steps + seed_args.distill_steps
-    compute_control_steps = token_control_steps + extra_control_steps
+    token_control_stage1_steps = seed_args.sft_steps
+    token_control_stage2_steps = seed_args.distill_steps
+    compute_control_stage1_steps = seed_args.sft_steps
+    compute_control_stage2_steps = seed_args.distill_steps + extra_control_steps
 
     token_arm, token_parts = _control_arm(
         binary, workdir, "token_matched_control", seed_args, base, oracle_file,
-        token_control_steps, hidden, builtin_prompts)
+        token_control_stage1_steps, token_control_stage2_steps,
+        hidden, builtin_prompts)
     compute_arm, compute_parts = _control_arm(
         binary, workdir, "compute_matched_control", seed_args, base, oracle_file,
-        compute_control_steps, hidden, builtin_prompts)
+        compute_control_stage1_steps, compute_control_stage2_steps,
+        hidden, builtin_prompts)
 
     # 8. Evidence for the anti-hacking gates.
     intermediate = intermediate_rollouts(binary, Path(distill["checkpoint"]),
@@ -1043,16 +1226,24 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
     distill_eval_final = evaluate_checkpoint(binary, distill_ckpt, workdir, seed_args)
     rlonly_eval_final = evaluate_checkpoint(binary, rlonly_ckpt, workdir, seed_args)
 
+    distill_eval_tokens = (int(sft_eval.get("eval_tokens", 0)) +
+                           int(distill_eval.get("eval_tokens", 0)) +
+                           int(distill_eval_final.get("eval_tokens", 0)))
     distill_efficiency = _arm_efficiency(
         distill_eval_final.get("params") or base.get("params"),
         [sft.get("measurement", {}), distill.get("measurement", {}),
-         distill_grpo.get("measurement", {}), distill_eval_final.get("measurement", {})],
+         distill_grpo.get("measurement", {})],
+        [sft_eval.get("eval_measurement", {}),
+         distill_eval.get("eval_measurement", {}),
+         distill_eval_final.get("eval_measurement", {})],
         [sft["checkpoint"], distill["checkpoint"], distill_grpo["checkpoint"]],
         distill_student_tokens)
     rlonly_student_tokens = rlonly_grpo["student_tokens"]
+    rlonly_eval_tokens = int(rlonly_eval_final.get("eval_tokens", 0))
     rlonly_efficiency = _arm_efficiency(
         rlonly_eval_final.get("params") or base.get("params"),
-        [rlonly_grpo.get("measurement", {}), rlonly_eval_final.get("measurement", {})],
+        [rlonly_grpo.get("measurement", {})],
+        [rlonly_eval_final.get("eval_measurement", {})],
         [rlonly_grpo["checkpoint"]], rlonly_student_tokens)
 
     distill_arm = {
@@ -1060,6 +1251,8 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
         "steps": seed_args.sft_steps + seed_args.distill_steps +
                  seed_args.grpo_steps_per_chunk * distill_grpo["applied_chunks"],
         "tokens": distill_student_tokens,
+        "eval_tokens": distill_eval_tokens,
+        "recipe": recipe_signature([sft, distill]),
         "teacher_tokens": teacher_cost["total_tokens"],
         "total_tokens_including_teacher": distill_student_tokens + teacher_cost["total_tokens"],
         "final_val_bpc": (distill_eval_final.get("overall") or {}).get("bpc"),
@@ -1077,6 +1270,8 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
         "params": rlonly_eval_final.get("params") or base.get("params"),
         "steps": seed_args.grpo_steps_per_chunk * rlonly_grpo["applied_chunks"],
         "tokens": rlonly_student_tokens,
+        "eval_tokens": rlonly_eval_tokens,
+        "recipe": recipe_signature([rlonly_grpo]),
         "teacher_tokens": 0,
         "total_tokens_including_teacher": rlonly_student_tokens,
         "final_val_bpc": (rlonly_eval_final.get("overall") or {}).get("bpc"),
@@ -1094,6 +1289,8 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
         "params": base.get("params"),
         "steps": seed_args.base_steps,
         "tokens": base.get("tokens", 0),
+        "eval_tokens": int(base_eval.get("eval_tokens", 0)),
+        "recipe": recipe_signature([base]),
         "teacher_tokens": 0,
         "total_tokens_including_teacher": base.get("tokens", 0),
         "final_val_bpc": (base_eval.get("overall") or {}).get("bpc"),
@@ -1106,7 +1303,8 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
         "max_kl": 0.0,
         "checkpoint": base["checkpoint"],
         "efficiency": _arm_efficiency(
-            base.get("params"), [base.get("measurement", {}), base_eval.get("measurement", {})],
+            base.get("params"), [base.get("measurement", {})],
+            [base_eval.get("eval_measurement", {})],
             [base["checkpoint"]], int(base.get("tokens", 0))),
     }
     arms = {
@@ -1119,27 +1317,74 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
 
     token_budget = budget_match(distill_student_tokens, token_arm["tokens"],
                                 tolerance=0, relative_tolerance=0.0)
-    compute_budget = budget_match(compute_target, compute_arm["tokens"],
-                                  tolerance=int(math.ceil(per_step)),
+    token_control_ledger = compute_ledger(
+        student_params, token_arm["tokens"], token_arm["eval_tokens"])
+    compute_control_ledger = compute_ledger(
+        student_params, compute_arm["tokens"], compute_arm["eval_tokens"])
+    distill_ledger = compute_ledger(
+        student_params, distill_student_tokens, distill_eval_tokens,
+        teacher_train_flops=teacher_cost["train_flops"],
+        teacher_infer_flops=teacher_cost["inference_flops"])
+    compute_budget = budget_match(distill_ledger["total_system_flops"],
+                                  compute_control_ledger["total_system_flops"],
+                                  tolerance=flops_per_step,
                                   relative_tolerance=seed_args.budget_tolerance)
+    compute_budget["metric"] = "flops"
+    eval_workload_agree = (distill_ledger["eval_flops"] ==
+                           token_control_ledger["eval_flops"] ==
+                           compute_control_ledger["eval_flops"])
+    eval_workload = {
+        "matched": bool(eval_workload_agree),
+        "metric": "flops",
+        "distill_first_eval_flops": distill_ledger["eval_flops"],
+        "token_control_eval_flops": token_control_ledger["eval_flops"],
+        "compute_control_eval_flops": compute_control_ledger["eval_flops"],
+    }
+    recipe_checks = {
+        "token_control": recipe_match(distill_arm["recipe"],
+                                      token_arm["recipe"]),
+        "compute_control": recipe_match(distill_arm["recipe"],
+                                        compute_arm["recipe"],
+                                        allowed_steps_delta=extra_control_steps),
+    }
     stage_tokens_per_step = {
         "sft_steps": seed_args.sft_steps,
         "distill_steps": seed_args.distill_steps,
-        "token_control_steps": token_control_steps,
-        "compute_control_steps": compute_control_steps,
+        "token_control_stage1_steps": token_control_stage1_steps,
+        "token_control_stage2_steps": token_control_stage2_steps,
+        "compute_control_stage1_steps": compute_control_stage1_steps,
+        "compute_control_stage2_steps": compute_control_stage2_steps,
+        "extra_compute_control_steps": extra_control_steps,
         "tokens_per_step": per_step,
     }
     budgets = {
         "distill_student_tokens": distill_student_tokens,
+        "compute_ledger": {
+            "distill_first": distill_ledger,
+            "token_matched_control": token_control_ledger,
+            "compute_matched_control": compute_control_ledger,
+        },
         "teacher_train_tokens": teacher_cost["train_tokens"],
         "teacher_inference_tokens": teacher_cost["inference_tokens"],
         "teacher_total_tokens": teacher_cost["total_tokens"],
-        "distill_total_tokens_including_teacher": compute_target,
+        "teacher_cost_separate": bool(
+            teacher_cost["total_flops"] > 0 and
+            distill_ledger["teacher_train_flops"] == teacher_cost["train_flops"] and
+            distill_ledger["teacher_infer_flops"] == teacher_cost["inference_flops"] and
+            token_control_ledger["teacher_train_flops"] == 0 and
+            token_control_ledger["teacher_infer_flops"] == 0),
+        "distill_total_tokens_including_teacher": (
+            distill_student_tokens + teacher_cost["total_tokens"]),
         "token_matched_control_tokens": token_arm["tokens"],
         "compute_matched_control_tokens": compute_arm["tokens"],
         "token_budget": token_budget,
         "compute_budget": compute_budget,
+        "eval_workload": eval_workload,
+        "recipe_checks": recipe_checks,
         "steps": stage_tokens_per_step,
+        "compute_match_scope": (
+            "analytic FLOPs (6*N*D train, 2*N*D eval); wall time and energy are "
+            "reported, not matched"),
     }
 
     # 10. Per-domain BPC/PPL table for this seed (never pooled without it).
@@ -1197,10 +1442,41 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
                    compute_parts["grpo"]["applied_chunks"] > 0)
     g8_lr_tiny = (seed_args.grpo_group == 8 and seed_args.grpo_lr <= 2e-6)
 
+    stage_seed_records = [
+        base.get("seed"), teacher.get("seed"), sft.get("seed"), distill.get("seed"),
+        token_parts["stage_sft"].get("seed"), token_parts["stage_distill"].get("seed"),
+        compute_parts["stage_sft"].get("seed"),
+        compute_parts["stage_distill"].get("seed"),
+    ]
+    grpo_seed_records = [
+        distill_grpo.get("seeds", []), rlonly_grpo.get("seeds", []),
+        token_parts["grpo"].get("seeds", []), compute_parts["grpo"].get("seeds", []),
+    ]
+    seed_agreement = same_seed_ok(
+        [int(s) for s in stage_seed_records if s is not None],
+        [[int(s) for s in seeds] for seeds in grpo_seed_records])
+    same_seed = seed_agreement["matched"]
+
+    training_telemetry_present = all(
+        _finite(arm["efficiency"].get("training_energy_j")) and
+        arm["efficiency"]["training_energy_j"] > 0.0 and
+        _finite(arm["efficiency"].get("eval_energy_j")) and
+        arm["efficiency"]["eval_energy_j"] > 0.0 and
+        arm["efficiency"].get("energy_source") in ("rapl", "cpu_time_estimate")
+        for arm in arms.values())
+
+    verifier_domains_present = (
+        all(arm["verifier_per_domain"] for arm in arms.values()) and
+        all(row["total"] > 0 for arm in arms.values()
+            for row in arm["verifier_per_domain"].values()) and
+        all(set(arm["verifier_per_domain"]).isdisjoint(DOMAINS)
+            for arm in arms.values()))
+
     checks = {
-        "same_seed": True,
+        "same_seed": same_seed,
         "same_params": same_params,
         "per_domain_table_present": per_domain_present,
+        "verifier_domains_present": verifier_domains_present,
         "cold_start_sft_before_grpo": seed_args.sft_steps > 0,
         "distillation_before_grpo": (seed_args.distill_steps > 0 and
                                      distill_grpo["applied_chunks"] > 0),
@@ -1219,6 +1495,11 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
         "pipeline_gate": pipeline_ok,
         "token_budget_matched": token_budget["matched"],
         "compute_budget_matched": compute_budget["matched"],
+        "compute_metric_is_flops": compute_budget.get("metric") == "flops",
+        "eval_workload_matched": eval_workload["matched"],
+        "control_recipe_matched": bool(recipe_checks["token_control"]["matched"] and
+                                       recipe_checks["compute_control"]["matched"]),
+        "training_telemetry_present": training_telemetry_present,
         "teacher_cost_itemized": bool(teacher_cost["train_tokens"] > 0 and
                                       teacher_cost["inference_tokens"] > 0 and
                                       _finite(teacher_cost["total_energy_j"])),
@@ -1240,8 +1521,10 @@ def run_seed(args, seed: int, root: Path, binary: Path) -> dict:
         "stages": {
             "base": base, "teacher": teacher, "cold_start_sft": sft,
             "distillation": distill,
-            "token_matched_control_sft": token_parts["stage"],
-            "compute_matched_control_sft": compute_parts["stage"],
+            "token_matched_control_sft": token_parts["stage_sft"],
+            "token_matched_control_distill": token_parts["stage_distill"],
+            "compute_matched_control_sft": compute_parts["stage_sft"],
+            "compute_matched_control_distill": compute_parts["stage_distill"],
         },
         "teacher_quality": teacher_quality,
         "teacher_distill_report": teacher_distill_report,
@@ -1282,22 +1565,12 @@ def _aggregate_arms(seed_reports: list[dict]) -> dict:
         for domain in DOMAINS:
             bpcs = [r["per_domain"].get(domain, {}).get("bpc") for r in rows]
             bpcs = [b for b in bpcs if _finite(b)]
-            dom_correct = 0
-            dom_total = 0
-            for r in rows:
-                drow = r.get("verifier_per_domain", {}).get(domain)
-                if drow:
-                    dom_correct += drow["correct"]
-                    dom_total += drow["total"]
             domains[domain] = {
                 "bpc_mean": (sum(bpcs) / len(bpcs)) if bpcs else None,
                 "bpc_min": min(bpcs) if bpcs else None,
                 "bpc_max": max(bpcs) if bpcs else None,
                 "bpc_ci95": mean_ci(bpcs),
-                "verifier_correct": dom_correct,
-                "verifier_total": dom_total,
-                "verifier_accuracy": dom_correct / max(1, dom_total),
-                "verifier_ci95": wilson_interval(dom_correct, dom_total),
+                "bpc_seeds": len(bpcs),
             }
         effs = [r["efficiency"] for r in rows]
         verifier_domains = sorted({d for r in rows
@@ -1326,7 +1599,7 @@ def _aggregate_arms(seed_reports: list[dict]) -> dict:
                 (r["final_val_bpc"] for r in rows if _finite(r["final_val_bpc"]))
             ) / max(1, sum(1 for r in rows if _finite(r["final_val_bpc"]))),
             "verifier_accuracy_mean": sum(accs) / len(accs),
-            "verifier_accuracy_ci95": mean_ci(accs),
+            "verifier_accuracy_ci95": mean_ci(accs, bounded=True),
             "verifier_accuracy_per_seed": accs,
             "verifier_correct": correct,
             "verifier_total": total,
@@ -1390,6 +1663,23 @@ def _honest_outcome(seed_reports: list[dict], agg: dict) -> dict:
 
     token_cmp = _compare(tm, "token_matched_control")
     compute_cmp = _compare(cm, "compute_matched_control")
+    n_per_arm = int(df["verifier_total"])
+    p_token = fisher_exact_two_sided(df["verifier_correct"], df["verifier_total"],
+                                     tm["verifier_correct"], tm["verifier_total"])
+    p_compute = fisher_exact_two_sided(df["verifier_correct"], df["verifier_total"],
+                                       cm["verifier_correct"], cm["verifier_total"])
+    statistical_summary = {
+        "test": "fisher_exact_two_sided",
+        "outcome": "pooled held-out verifier accuracy",
+        "n_per_arm": n_per_arm,
+        "distill_first_correct": int(df["verifier_correct"]),
+        "token_control_correct": int(tm["verifier_correct"]),
+        "compute_control_correct": int(cm["verifier_correct"]),
+        "p_value": float(min(p_token, p_compute)),
+        "p_value_vs_token_control": float(p_token),
+        "p_value_vs_compute_control": float(p_compute),
+        "significant_at_0.05": bool(min(p_token, p_compute) < 0.05),
+    }
     return {
         "distill_first_vs_token_matched_control": token_cmp,
         "distill_first_vs_compute_matched_control": compute_cmp,
@@ -1398,10 +1688,13 @@ def _honest_outcome(seed_reports: list[dict], agg: dict) -> dict:
         },
         "earlier_win_holds_on_accuracy":
             token_cmp["accuracy_delta"] > 0.0 and compute_cmp["accuracy_delta"] > 0.0,
+        "statistical_summary": statistical_summary,
         "statistical_note": (
-            "Verifier accuracy CIs are Wilson 95% intervals on pooled held-out tasks; "
-            "with 54 tasks per arm the intervals overlap, so no arm clears the other "
-            "at p<0.05 and all arms remain far below the task ceiling."
+            "Verifier accuracy uses Wilson 95%% intervals on %d pooled held-out tasks "
+            "per arm; exact two-sided Fisher p=%.4f (token control) and p=%.4f "
+            "(compute control), significant_at_0.05=%s."
+            % (n_per_arm, p_token, p_compute,
+               statistical_summary["significant_at_0.05"])
         ),
         "note": ("Earlier unmatched comparison had 116160 student tokens vs 960; "
                  "headline now uses token- and compute-matched controls."),
@@ -1415,6 +1708,12 @@ def budget_gate_checks(seed_reports: list[dict], min_seeds: int) -> dict:
             sr["budgets"]["token_budget"]["matched"] for sr in seed_reports),
         "compute_budget_matched": all(
             sr["budgets"]["compute_budget"]["matched"] for sr in seed_reports),
+        "eval_workload_matched": all(
+            sr["budgets"]["eval_workload"]["matched"] for sr in seed_reports),
+        "control_recipe_matched": all(
+            sr["checks"].get("control_recipe_matched", False) for sr in seed_reports),
+        "teacher_cost_separate": all(
+            sr["budgets"].get("teacher_cost_separate", False) for sr in seed_reports),
     }
 
 
@@ -1594,8 +1893,10 @@ def render_markdown(report: dict) -> str:
         f"{report['tasks']['sft']} SFT prompts, {report['tasks']['distill']} distillation prompts, "
         f"{report['tasks']['hidden']} hidden held-out prompts",
         f"- KL-to-reference bound `{cfg['max_kl']}`; test split held out by source file",
-        f"- budget tolerance (relative) `{cfg['budget_tolerance']}`; compute control adds the",
-        "  teacher train+inference token cost to the student budget",
+        f"- budget tolerance (relative) `{cfg['budget_tolerance']}`; the compute control is",
+        "  matched on analytic FLOPs (6*N*D train, 2*N*D inference). Teacher train and",
+        "  teacher inference FLOPs are metered as separate line items and are never netted",
+        "  into the token match. Wall time and energy are reported, not matched.",
         "",
         "## Gate summary",
         "",
@@ -1625,18 +1926,28 @@ def render_markdown(report: dict) -> str:
         f"{outcome['distill_first_vs_compute_matched_control']['per_seed_total']}`)",
         f"- note: {outcome['note']}",
         f"- statistical note: {outcome['statistical_note']}",
+        f"- exact test: `{outcome['statistical_summary']['test']}`, "
+        f"n `{outcome['statistical_summary']['n_per_arm']}` per arm, "
+        f"p `{outcome['statistical_summary']['p_value']:.4f}`, "
+        f"significant at 0.05 `{outcome['statistical_summary']['significant_at_0.05']}`",
         "",
         "## Budget ledger (teacher cost counted separately)",
         "",
-        "| seed | distill student tok | teacher train tok | teacher infer tok | total incl teacher | "
-        "token ctrl tok | compute ctrl tok | token match | compute match |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        "| seed | distill student tok | teacher train tok | teacher infer tok | "
+        "teacher train FLOPs | teacher infer FLOPs | distill total FLOPs | token ctrl tok | "
+        "compute ctrl total FLOPs | token match | compute match |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for seed, bud in zip(cfg["seeds"], report["budgets"]):
+        ledger = bud["compute_ledger"]
         lines.append(
             f"| {seed} | {bud['distill_student_tokens']} | {bud['teacher_train_tokens']} "
-            f"| {bud['teacher_inference_tokens']} | {bud['distill_total_tokens_including_teacher']} "
-            f"| {bud['token_matched_control_tokens']} | {bud['compute_matched_control_tokens']} "
+            f"| {bud['teacher_inference_tokens']} "
+            f"| {ledger['distill_first']['teacher_train_flops']} "
+            f"| {ledger['distill_first']['teacher_infer_flops']} "
+            f"| {ledger['distill_first']['total_system_flops']} "
+            f"| {bud['token_matched_control_tokens']} "
+            f"| {ledger['compute_matched_control']['total_system_flops']} "
             f"| {bud['token_budget']['matched']} | {bud['compute_budget']['matched']} |")
 
     lines += [
@@ -1652,6 +1963,8 @@ def render_markdown(report: dict) -> str:
         f"- teacher cost: train `{report['teacher_cost']['train_tokens']}` tokens, "
         f"inference `{report['teacher_cost']['inference_tokens']}` tokens "
         f"(`{report['teacher_cost']['inference_calls']}` calls), "
+        f"`{report['teacher_cost']['train_flops']}` + "
+        f"`{report['teacher_cost']['inference_flops']}` FLOPs, "
         f"energy `{report['teacher_cost']['total_energy_j']:.4f}` J "
         f"(`{report['teacher_cost']['energy_source']}`)",
         f"- cold-start SFT checkpoint: `{report['stages']['cold_start_sft']['checkpoint']}` "
@@ -1775,7 +2088,13 @@ def render_markdown(report: dict) -> str:
         "- Pooled improvements are not quoted without the per-domain tables above.",
         "- The headline comparison is token- and compute-matched; the earlier unmatched",
         "  rl_only comparison (960 student tokens vs 116160) is not used as a win.",
-        "- The gate fails if the token-matched or compute-matched budgets do not match.",
+        "- The gate fails if the token, compute (FLOPs) or evaluation-workload budgets do",
+        "  not match, or if the controls do not share the treatment's two-stage recipe.",
+        "- Training and evaluation telemetry are separate ledgers; energy/token and",
+        "  latency/token are computed from training only.",
+        "- Accuracy intervals are Wilson 95% intervals or clamped seed-mean intervals,",
+        "  never impossible negative bounds; the exact test and its n are computed, not",
+        "  hardcoded.",
         "- The distill-first arm never runs GRPO before cold-start SFT and distillation.",
         "- Held-out hidden tests are disjoint from training and GRPO prompts.",
         "- Energy is a CPU-time estimate unless a RAPL counter is readable; the source",
@@ -1786,7 +2105,7 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
     parser.add_argument("--binary", default="./wubu_fast")
@@ -1832,7 +2151,11 @@ def main(argv=None) -> int:
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--json-out", default="checkpoints/arm4_distill_first_pilot/report.json")
     parser.add_argument("--markdown-out", default="docs/ARM4_DISTILL_FIRST_PILOT.md")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
 
     start = time.time()
     report = run_pilot(args)

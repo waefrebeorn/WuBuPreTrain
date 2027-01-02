@@ -17,6 +17,7 @@ import json
 import math
 import os
 import random
+import struct
 import subprocess
 import sys
 import tempfile
@@ -78,7 +79,22 @@ def _synthetic_record(label: str, val_bpc: float, energy: float, latency: float,
                       resident: int, seed: int = 42, tokens: int = 16,
                       tokens_seen: int = 1024, train_seed: int | None = None,
                       val_sha: str = "a" * 64, decode_raw: list | None = None,
-                      prefill_raw: list | None = None) -> dict:
+                      prefill_raw: list | None = None,
+                      binary_sha: str = "b" * 64,
+                      energy_source: str = "rapl",
+                      pinned: bool = True, governor_applied: bool = False,
+                      governor_requested: str | None = None,
+                      outlier_sigma: float = 2.0,
+                      prefill_mode: str = "sequential_single_token") -> dict:
+    latency_block = {
+        "units": "ms_per_token",
+        "outlier_sigma": outlier_sigma,
+    }
+    if decode_raw is not None or prefill_raw is not None:
+        latency_block["decode_ms_per_token_raw"] = (
+            decode_raw if decode_raw is not None else [latency] * 5)
+        latency_block["prefill_ms_per_token_raw"] = (
+            prefill_raw if prefill_raw is not None else [latency] * 5)
     record = {
         "schema": eff.SCHEMA_RECORD,
         "label": label,
@@ -96,14 +112,26 @@ def _synthetic_record(label: str, val_bpc: float, energy: float, latency: float,
         "val": {"sha256": val_sha, "bytes": 1024},
         "val_bpc": val_bpc,
         "energy_per_token": energy,
+        "energy_source": energy_source,
+        "energy_watts_per_core": 15.0 if energy_source == "estimate" else None,
         "latency_per_token": latency,
+        "latency": latency_block,
         "resident_bytes": resident,
+        "binary": {"sha256": binary_sha, "bytes": 4096, "path": "wubu_fast"},
+        "pinning": {
+            "applied": pinned,
+            "cores": [0] if pinned else [],
+            "smt_siblings_excluded": pinned,
+        },
+        "governor": {
+            "applied": governor_applied,
+            "requested": governor_requested,
+        },
+        "prefill": {
+            "mode": prefill_mode,
+            "batched": prefill_mode == "batched_forward",
+        },
     }
-    if decode_raw is not None or prefill_raw is not None:
-        record["latency"] = {
-            "decode_ms_per_token_raw": decode_raw if decode_raw is not None else [latency] * 5,
-            "prefill_ms_per_token_raw": prefill_raw if prefill_raw is not None else [latency] * 5,
-        }
     return record
 
 
@@ -327,6 +355,77 @@ class BudgetProvenanceTests(unittest.TestCase):
         with self.assertRaises(eff.BudgetMismatch):
             eff.compare_records([a, b])
 
+    def _refuse_pair(self, mutate) -> str:
+        a = _synthetic_record("a", 1.0, 0.02, 1.0, 100)
+        b = _synthetic_record("b", 0.9, 0.01, 0.9, 90)
+        mutate(b)
+        with self.assertRaises(eff.BudgetMismatch) as ctx:
+            eff.compare_records([a, b])
+        return str(ctx.exception)
+
+    def test_energy_source_mismatch_refused(self) -> None:
+        message = self._refuse_pair(lambda b: b.__setitem__("energy_source", "estimate"))
+        self.assertIn("energy_source", message)
+
+    def test_missing_energy_source_refused(self) -> None:
+        message = self._refuse_pair(lambda b: b.pop("energy_source"))
+        self.assertIn("energy_source", message)
+
+    def test_binary_digest_mismatch_refused(self) -> None:
+        def mutate(b):
+            b["binary"]["sha256"] = "c" * 64
+        message = self._refuse_pair(mutate)
+        self.assertIn("binary.sha256", message)
+
+    def test_missing_binary_digest_refused(self) -> None:
+        message = self._refuse_pair(lambda b: b.pop("binary"))
+        self.assertIn("binary.sha256", message)
+
+    def test_pinning_mismatch_refused(self) -> None:
+        def mutate(b):
+            b["pinning"]["applied"] = False
+        message = self._refuse_pair(mutate)
+        self.assertIn("pinning.applied", message)
+
+    def test_governor_mismatch_refused(self) -> None:
+        def mutate(b):
+            b["governor"]["applied"] = True
+            b["governor"]["requested"] = "performance"
+        message = self._refuse_pair(mutate)
+        self.assertIn("governor", message)
+
+    def test_outlier_sigma_mismatch_refused(self) -> None:
+        def mutate(b):
+            b["latency"]["outlier_sigma"] = 3.0
+        message = self._refuse_pair(mutate)
+        self.assertIn("outlier_sigma", message)
+
+    def test_prefill_mode_mismatch_refused(self) -> None:
+        def mutate(b):
+            b["prefill"]["mode"] = "batched_forward"
+            b["prefill"]["batched"] = True
+        message = self._refuse_pair(mutate)
+        self.assertIn("prefill", message)
+
+
+class CheckpointMetadataTests(unittest.TestCase):
+    def test_stage_checkpoint_copies_meta_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wubu_eff_sidecar_") as tmp:
+            root = Path(tmp)
+            ckpt = root / "model.wubu"
+            ckpt.write_bytes(b"short-no-header")
+            sidecar = Path(str(ckpt) + ".meta.json")
+            sidecar.write_text(json.dumps({"tokens_seen": 4096, "train_seed": 77}),
+                               encoding="utf-8")
+            workdir = root / "stage"
+            workdir.mkdir()
+            staged, _sha, _nbytes = eff._stage_checkpoint(ckpt, workdir)
+            self.assertTrue(Path(str(staged) + ".meta.json").is_file())
+            meta = eff.read_checkpoint_metadata(staged)
+            self.assertEqual(meta["tokens_seen"], 4096)
+            self.assertEqual(meta["train_seed"], 77)
+            self.assertEqual(meta["source"], "sidecar")
+
 
 class LiveMeasureTests(unittest.TestCase):
     @classmethod
@@ -426,12 +525,16 @@ class LiveMeasureTests(unittest.TestCase):
 
     def test_checkpoint_provenance_comes_from_checkpoint(self) -> None:
         self.assertIsNotNone(self.record)
-        meta = eff.read_checkpoint_metadata(self.checkpoint)
-        self.assertIsNotNone(meta["tokens_seen"])
-        self.assertGreater(meta["tokens_seen"], 0)
-        self.assertEqual(self.record["budget"]["tokens_seen"], meta["tokens_seen"])
-        self.assertEqual(self.record["checkpoint_meta"]["tokens_seen"], meta["tokens_seen"])
-        self.assertEqual(self.record["budget"]["train_seed"], meta["train_seed"])
+        raw = self.checkpoint.read_bytes()[:eff.WUBU_CKPT_HEADER_SIZE]
+        self.assertEqual(raw[:8], b"WUBUWUBU")
+        # Independent unpack of the documented header offsets:
+        # magic(8) n_kv(4) n_tensors(4) step(8) tokens_seen(8).
+        tokens_seen = struct.unpack_from("<Q", raw, 24)[0]
+        self.assertGreater(tokens_seen, 0)
+        self.assertEqual(self.record["budget"]["tokens_seen"], tokens_seen)
+        self.assertEqual(self.record["checkpoint_meta"]["tokens_seen"], tokens_seen)
+        self.assertEqual(self.record["checkpoint_meta"]["source"], "wubu_header_kv")
+        self.assertTrue(self.record["checkpoint"]["read_only_copy"])
 
     def test_prefill_is_labelled_sequential_single_token(self) -> None:
         self.assertIsNotNone(self.record)

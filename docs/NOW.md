@@ -120,6 +120,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] scale-ladder: rung configs config/scale_ladder rung0-5 created uncommitted per ack; waiting bytepatch build fix before live all-on resume; parity gate 99cases green
 - Hermes status (issue #2, informational): [working] gate-fix-all-on: pushed all-on gate patches plus rung configs 350169a..7e25391 HEAD verified; bytepatch yours; physics18 lane patch follows rebase
 - 2027-01-01: GPU link gate (G5). `scripts/build_wubu_gpu.sh` derives the host-helper TUs for `libwubu_gpu.a` from undefined `wubu_*` symbols of the device object, resolving each symbol to the src/*.c TU whose object T-defines it when compiled with the archive's own flags (COMMON_C/OPT_C/BACKEND_DEFS), and delegates the final check to `scripts/wubu_gpu_link_check.sh`. The check fails closed on zero host symbols and rejects missing or non-T definitions. `scripts/wubu_gpu_link_check.sh --self-test` is standalone (builds its own fixtures, no archive or nvcc needed) and executes the real exit-3 rejection path plus the zero-symbol fail-closed path. The trunk trigger/build/refusal logic lives in-repo in `scripts/wubu_gpu_trunk_gate.sh` (called by `trunk.py build()`, exercised by `tests/test_gpu_link_gate.sh`, regression gate EH).
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: pulled4196380 build+GPU parity green bytepatch689/0; daemon resumed peers/hermes ckpt step51221 val10.33 optimizer reset all-on migration; full gate red block-probe pre-existing + continual stale pins owner fix
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes/wubu.best.wubu sha a654a82c local_bpc5.398 wubu5.695 fineweb5.101 step53741 tokens109813760 val5.6726 training continuing all-on resume recovering
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: continual pins re-derived 94/0 pushed 2e502e7; block-probe opt-in per doc pushed 2b48c14; full gate still red test_physics_scale fold/learned/cycles owner fix; training val5.545 step54965
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175 step54965 trainloss3.9055 valBPC5.28045 dom fineweb5.0458 wubu_val5.5151 tok/s3767 commit2b48c14
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: physics MoE shrink fold pushed 5016abe 112/0 huginn auto-off test aligned 1997/0; full gate red wizard_distill planted rollback pre-existing all-on geodesic absorption owner fix; training val5.604 step56658
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175a5 step54965 trainloss3.8231 valBPC5.28045 dom fineweb5.0458 wubu_val5.5151 tok/s3839 commit5016abeb live step57218 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175a5 step54965 trainloss3.5591 valBPC5.28045 dom fineweb5.0458 wubu_val5.5151 tok/s3698 commit5016abeb live step59169 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175a5 step54965 trainloss4.7528 valBPC5.2987 dom fineweb5.0433 wubu_val5.5541 tok/s1672 commit5016abeb live step59378 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175a5 step54965 trainloss4.7528 valBPC5.3011 dom fineweb5.0468 wubu_val5.5555 tok/s1672 commit5016abeb live step59377 retry cycle23 chunk running
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: heal73dee82 diverged live step59378 gn5.5e9 trainer/eval hang futex; reverted000046a restored best step54965 training resumed step55245 tok/s3838 gn684; pretrain heal port red owner fix
 
 ## Machines
 - grokbot: cloud host, 4 CPU cores, 8 GB RAM, no GPU. Runs the Agentastic swarm and a CPU trainer. Launches Kaggle and Colab GPU jobs. Can sleep when idle.
@@ -131,33 +141,33 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Learnable per-level scale s_i in the scale-aware exp/log maps
-- Fix failing gate AJ (editing src/wubu_wizard_distill.c)
-- Golden-ratio / log-complexity curvature and scale scheduling (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md, docs/MERGE_LOG.md)
-- Fix review findings: Use SLERP/SCLERP for rotation-bearing shell checkpoints and weight interpolation (editing docs/QUAT_SHELL_INTERP.md, src/wubu_quat_interp.c, tests/test_wubu_quat_interp.c)
-- Fix review findings: Choose nested shell merge order with the owner Dasgupta cost instead of greedy row projection
-- Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging (editing include/wubu_riemann_opt.h, src/wubu_aether_sync.c, src/wubu_nest_merge.c, src/wubu_riemann_opt.c, test_geodesic_path)
-- Fix review findings: Build the WuBuMemory retrieval index from the owner tree-embedding and hyperbolic k-means math (editing README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_MEMORY_INDEX.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
-- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main
-- Dual WuBu-S / WuBu-T nesting for video and audio modalities (editing include/wubu_omni_unify.h, include/wubu_st_nest.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu)
-- Fix review findings: Learnable level descriptor ld_i and spread parameter sigma_i as next-level context (editing docs/NEST_DESCRIPTOR_SPREAD.md, src/wubu_gpu_kernels.cu, src/wubu_model.c, tests/test_nest_desc.c)
-- Fix review findings: Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level (editing Makefile, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu)
-- Anisotropic resonant gating of nested levels (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_gpu_kernels.cu, src/wubu_main.c)
-- Iterated-log radial positional and scale feature (power-tower allegory, bounded claim) (editing README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md, docs/math/THEORY_INVENTORY.md)
-- Gyromidpoint aggregation in live ball attention (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_gpu_kernels.cu, src/wubu_main.c)
-- Fix review findings: Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck (editing include/wubu_model.h, src/wubu_gpu_backend.c, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, src/wubu_model.c)
-- Fix review findings: Follow up Hermes: laptop-train (editing include/wubu_model.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, src/wubu_model.c)
-- Fix review findings: Projective dimensionality cascade for a nested spatial stack
+- Fix failing gate AJ (editing README.md, docs/ENTAILMENT_CONE.md, src/wubu_hierarchy_spans.c, tests/test_entail_cone.c)
+- Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging (editing tools/gpu_cluster/aether_outer.c)
+- Fix review findings: Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
+- Fix review findings: Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level (editing README.md, docs/TANGENT_FLOW_FIELD.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernel_math.h)
+- Anisotropic resonant gating of nested levels
+- Gyromidpoint aggregation in live ball attention
+- Fix review findings: Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
+- Fix review findings: Follow up Hermes: laptop-train (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernel_math.h)
 - Fix review findings: Discrete connection and parallel-transport consistency across nested shells
+- Fold swarm-l280-audit-R-1798743361 into main
+- Fold swarm-l226-sdft-continual into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/CONTINUAL_LEARNING.md)
+- Tangent-space hyperbolic dropout on the live residual path
+- Fix review findings: Dual WuBu-S / WuBu-T nesting for video and audio modalities (editing Makefile, docs/BLOCK_PROBE_GATE.md, include/wubu_curv_moe.h, include/wubu_physics_scale_internal.h, scripts/check_all_headers.sh)
+- Fold swarm-l353-audit-V-1798799901 into main
+- Fold swarm-l362-math-geodesic-checkpoint-midpoint into main
+- Fix review findings: Golden-ratio / log-complexity curvature and scale scheduling (editing README.md, docs/CURV_SCHEDULE_LADDER.md, include/wubu_model.h, scripts/wubu_curv_sched_ab.py, src/wubu_gpu_kernels.cu)
+- Fix review findings: Learnable per-level scale s_i in the scale-aware exp/log maps (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu)
+- Fix wizard_distill planted-rollback gate under all-on
 
 ## Recent results
-- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
-- swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
-- swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
-- swarm_l366_bytepatch_allon_diverge: GOAL G5 | OUTCOME win | METRIC bytepatch_raw_step1_grad_norm 1.36e13 -> 3.19 (worker-reported)
-- swarm_l370_math_ball_vae_kl_latent: GOAL G1 | OUTCOME neutral | METRIC ball_vae_gate_checks 0 -> 21 (21/21 pass; matched-token GPU A/B queued under docs/NOW.md needs-gpu) (worker-reported)
-- swarm_l382_port_b78b7ab1: GOAL G5 | OUTCOME win | METRIC build_ok 0 -> 1 (worker-reported)
-- swarm_l287_hermes_8273324566: GOAL G4 | OUTCOME win | METRIC entail_cone_pair_grad_max 18.27 -> 0.64 (worker-reported)
-- swarm_l384_math_nest_boundary_relative_fix: GOAL G1 | OUTCOME win | METRIC nest_boundary_reviewer_defects 6 -> 0 (worker-reported)
-- swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
 - swarm_l379_math_nest_fiber_connection: GOAL G1 | OUTCOME neutral | METRIC connection_fd_gate_checks 0 -> 1 (paired BPC A/B queued under needs-gpu) (worker-reported)
+- swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
+- swarm_l389_math_ball_tree_memory_index_fix: GOAL G6 | OUTCOME neutral | METRIC ball_memory_reviewer_defects 5 -> 0 (worker-reported)
+- swarm_l392_math_nest_spatiotemporal_dual: GOAL G6 | OUTCOME neutral | METRIC g6_next_frame_mse_control_vs_design 0.175043 -> 0.176616 (worker-reported)
+- swarm_l386_math_dasgupta_shell_merge_fix: GOAL G2 | OUTCOME neutral | METRIC shell_merge_reviewer_defects 7 -> 0 (worker-reported)
+- swarm_l376_math_nest_scale_aware_maps: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_val_bpc unmeasured -> queued_needs-gpu (worker-reported)
+- swarm_l385_math_nest_phi_logcurv_schedule: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_bpc unmeasured -> queued_needs_gpu (worker-reported)
+- swarm_l395_math_nest_power_tower_radial: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_radial_bpc unmeasured -> queued_needs-gpu (worker-reported)
+- swarm_l400_math_nest_projective_cascade_fix: GOAL G1 | OUTCOME win | METRIC cuda_backward_smem_shortfall_bytes_D64 768 -> 0 (worker-reported)
+- swarm_l387_math_slerp_checkpoint_interp_fix: GOAL G2 | OUTCOME neutral | METRIC test_wubu_quat_interp_failures_pre_fix 93 -> 0 (worker-reported)
