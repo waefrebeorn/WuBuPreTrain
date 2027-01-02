@@ -192,3 +192,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   ```
 
   Win threshold: merged per-domain BPC `<= min(geod_a, geod_b) + 0.005`, geometric/geodesic mean strictly better than the Euclidean arithmetic mean on `>= 2` of 3 domains, and no merge-time regression (params resident bytes, disk footprint, energy/token, latency/token from `scripts/wubu_efficiency_pareto.py`). Report per-domain BPC (never pooled only).
+- swarm_l417_port_f6393efd: GOAL G5 | OUTCOME win | METRIC ckpt_load_failing_entry_points 11 -> 0 (worker-reported)
+- swarm_l417_port_f6393efd: GOAL G5 | OUTCOME win | METRIC geodesic_path_test_checks 0 -> 72 (merged f6393efd into main, both sides kept) (worker-reported)

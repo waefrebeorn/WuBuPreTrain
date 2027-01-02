@@ -1001,3 +1001,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l295-math-hyperbolic-rmsnorm-rope-fix, swarm-l282-audit-Z-1798738690, swarm-l276-hermes-8258803420-fix, swarm-l341-port-54c44a36, swarm-l335-math-deep-theory-fix, swarm-l322-audit-AT-1798790853, swarm-l332-trunk-gpu-link-gate-fix, swarm-l256-audit-G-1798732547, swarm-l323-audit-AU-1798790941, swarm-l343-port-base-350169a1, swarm-l316-audit-CN-1798790986, swarm-l346-math-product-head-split-ab-fix.
 - 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+- 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
