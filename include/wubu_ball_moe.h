@@ -71,6 +71,7 @@ typedef struct {
     uint32_t hidden;               /* expert MLP hidden dimension */
     uint32_t top_k;                /* routed experts per token (clamped to n_experts) */
     uint32_t routing_mode;         /* WuBuBallMoERoutingMode */
+    uint32_t euclid;               /* 1 = Euclidean-router matched control, 0 = Poincare */
     double   curvature;            /* c > 0, caller supplied */
     double   temperature;          /* initial learnable router temperature */
     double   z_loss_weight;        /* router z-loss weight (0 disables) */
