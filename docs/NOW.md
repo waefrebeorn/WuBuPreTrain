@@ -153,7 +153,6 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix wizard_distill planted-rollback gate under all-on (editing include/wubu_model.h, src/wubu_model.c, src/wubu_wizard_distill.c)
-- Fix wizard_distill planted-rollback gate under all-on
 - Fix review findings: Anisotropic resonant gating of nested levels (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/FASTPATH.md, docs/MERGE_LOG.md)
 - Fix failing gate AU (editing README.md, docs/DORY_MOTHER_SEED_LIVE.md, scripts/wubu_regression_eval.sh)
 - Fix live resume divergence and hang from reverted double-precision change
@@ -163,13 +162,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Re-land the double-precision/probe heal without divergence (editing include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, src/wubu_ball_attn.c, src/wubu_curv_router.c)
 - Fix failing gate CN
 - Fold swarm-l363-sdft-continual-fix into main (editing src/wubu_model.c)
-- Fix failing gate CN (editing src/wubu_model.c)
-- Fold swarm-l363-sdft-continual-fix into main
 - Wire the complete owner hyperbolic transformer block (editing Makefile)
 - Fold swarm-l379-math-nest-fiber-connection into main (editing Makefile, README.md, docs/LEVEL_CONNECTION.md, docs/NOW.md, docs/math/THEORY_INVENTORY.md)
 
 ## Recent results
-- swarm_l397_math_ball_vae_kl_latent_fix: GOAL G1 | OUTCOME win | METRIC ball_vae_review_defects 5 -> 0 (worker-reported)
 - swarm_l422_math_nest_scale_aware_maps_fix: GOAL G1 | OUTCOME neutral | METRIC exp_scale_reviewer_defects 4 -> 0 (worker-reported)
 - swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_checks_failing 6 -> 0 (worker-reported)
 - swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
