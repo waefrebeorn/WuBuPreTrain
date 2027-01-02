@@ -196,3 +196,7 @@ remapped to the destination slots.
 - **No unmatched win claim.** `val BPC 3.8358` above is an absolute all-on
   integration smoke number; no matched off-preset control exists, so it is not
   an A/B win.
+
+## Resume migration completeness (2027-01-02)
+
+wubu_load_with_all_designs (used by --resume) now also enables ball hops (+window/tau/geo), the entailment-cone aux loss, ball-flow matching and EuclidParam embed/readout, raises n_loops to the preset value when it is below 2 on a model with at least 3 layers so Huginn is not auto-disabled, and the checkpoint loader no longer lets stored mobius_proj / einstein_readout keys override the migration config. Gate: tests/test_all_designs_on.c case 5.
