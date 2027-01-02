@@ -1,5 +1,13 @@
 [
   {
+    "round": 4,
+    "lane": "swarm-l498-gap-round-4",
+    "date": "2027-01-02",
+    "summary": "Previous-round accounting: 0/10 round-3 cards have a matched-token A/B measurement (0 wins, 0 losses; 0/10 measured), so no round-3 card is claimed or closed and all stay open in the ledger. Ranking fix from the round-4 critic: unmeasured targets all carried distance 1.0 and outranked measured failures, so the research queue ranked ignorance; the ledger now ranks measured fail/measured gaps only and emits the unmeasured ones in a separate MEASURE_FIRST queue (payload field measure_first). Round 4 emits 10 new cards (research/math_cards_gaps_4.json) for the top 5 uncovered measured gaps plus 5 further measured/MEASURE_FIRST gaps, led by NIAH significance (also fixes niah_live_recall), atlas val shards present (also fixes measured_domains), math unwired/missing constructs, qwen_eval measured/unmeasured benchmarks, D10/D11/D12, RULER 13-task 1M and sustained grokking. Every card is config-gated, wired CPU+CUDA, pre-registered to seeds 42-44 with a matched-token A/B at the largest fitting scale-ladder rung. Ledger at this round: 70 gaps total, 12 fail, 49 unmeasured, 8 pass, 1 measured (unchanged; no card has a matched-token A/B yet).",
+    "wins": [],
+    "losses": []
+  },
+  {
     "round": 3,
     "lane": "swarm-l383-gap-round-3",
     "date": "2027-01-01",
