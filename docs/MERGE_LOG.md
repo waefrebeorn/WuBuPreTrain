@@ -327,3 +327,5 @@
 - 2027-01-02: folded into main: carry/287fd037fe.
 
 - 2027-01-02: folded into main: carry/770b0f9989.
+
+- 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.
