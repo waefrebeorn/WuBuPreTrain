@@ -104,3 +104,5 @@ checkpoints/
 __pycache__/
 *.pyc
 obj/
+test_wubu_shell_merge
+test_wubu_shell_merge_san

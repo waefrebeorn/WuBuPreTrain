@@ -86,6 +86,7 @@ void wubu_nest_default_cfg(WuBuNestCfg *cfg)
     cfg->dry_run        = false;
     cfg->wake_scale     = 0.0;
     cfg->allow_partial_attn = false;
+    cfg->merge_order = WUBU_SHELL_MERGE_GREEDY;
 }
 
 int wubu_nest_rotation(uint64_t seed, uint32_t dim, double *rot_out)
@@ -915,6 +916,8 @@ typedef struct {
     double cka;        /* best CKA                                 */
     int    novel;      /* 1 => novel, 0 => redundant (fuse)         */
     double curvature;  /* shell curvature to carry                 */
+    double sigma;      /* median geodesic scale of the donor shell  */
+    int    leaf_index; /* index into the shell similarity tree      */
 } NestCandidate;
 
 static int nest_cmp_novel(const void *a, const void *b)
@@ -931,6 +934,50 @@ static int nest_cmp_fused(const void *a, const void *b)
     const NestCandidate *cb = (const NestCandidate *)b;
     /* stronger match first (larger CKA) */
     return (ca->cka < cb->cka) - (ca->cka > cb->cka);
+}
+
+/* Dasgupta/UPGMA tree order: leaves absorbed earliest by the merge tree come
+ * first, with a fully deterministic fallback (CKA, donor, donor layer). */
+static int nest_rank_before(const WuBuShellMergeTree *tree,
+                            const NestCandidate *ca, const NestCandidate *cb)
+{
+    int ra = wubu_shell_merge_leaf_rank(tree, (uint32_t)ca->leaf_index);
+    int rb = wubu_shell_merge_leaf_rank(tree, (uint32_t)cb->leaf_index);
+    if (ra != rb) return (ra < rb) ? 1 : 0;
+    if (ca->cka != cb->cka) return (ca->cka < cb->cka) ? 1 : 0;
+    if (ca->donor != cb->donor) return (ca->donor < cb->donor) ? 1 : 0;
+    return (ca->donor_layer < cb->donor_layer) ? 1 : 0;
+}
+
+static void nest_sort_by_rank(NestCandidate *list, size_t n,
+                              const WuBuShellMergeTree *tree)
+{
+    for (size_t i = 1u; i < n; i++) {
+        NestCandidate key = list[i];
+        size_t j = i;
+        while (j > 0u && nest_rank_before(tree, &key, &list[j - 1u])) {
+            list[j] = list[j - 1u];
+            j--;
+        }
+        list[j] = key;
+    }
+}
+
+static uint64_t nest_order_hash(const NestCandidate *novel, size_t n_novel,
+                                const NestCandidate *fused, size_t n_fused)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (int pass = 0; pass < 2; pass++) {
+        const NestCandidate *list = (pass == 0) ? novel : fused;
+        size_t n = (pass == 0) ? n_novel : n_fused;
+        for (size_t i = 0u; i < n; i++) {
+            uint64_t key = ((uint64_t)(uint32_t)list[i].donor << 32) |
+                           (uint64_t)(uint32_t)list[i].donor_layer;
+            h ^= key;
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
 }
 
 /* Fuse one receiver block plus a list of donor blocks (already transferred to
@@ -1034,6 +1081,7 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
     report->receiver_layers = receiver->cfg.n_layers;
     report->n_donors = (uint32_t)n_donors;
     report->params_before = receiver->n_params;
+    report->merge_order_kind = (uint32_t)cfg.merge_order;
 
     /* Pure-math checks first. */
     if (wubu_nest_isometry_check(&report->isometry_bn2_err, &report->isometry_conf_err,
@@ -1123,6 +1171,9 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
             cc.cka = best;
             cc.novel = (best < cfg.match_cka) ? 1 : 0;
             cc.curvature = cc.novel ? c_j : wubu_layer_curvature(receiver, best_i);
+            cc.sigma = nest_median_pairwise_dist(dj, n_common, don[d].dim,
+                                                 c_j, cfg.eps);
+            cc.leaf_index = (int)ncand;
             cand[ncand++] = cc;
         }
     }
@@ -1162,6 +1213,58 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
         used_recv[rl] = 1u;
         fused_groups[n_fused_groups++] = fused_list[k];
     }
+
+    /* Dasgupta/UPGMA shell order: build the average-linkage tree over the
+     * candidate shells' geodesic-CKA similarity matrix and use its merge
+     * ranks to order the novel shells and fused groups.  Greedy keeps the
+     * legacy CKA sort untouched. */
+    WuBuShellMergeTree merge_tree;
+    int have_tree = 0;
+    if (cfg.merge_order == WUBU_SHELL_MERGE_DASGUPTA &&
+        ncand >= 2u && ncand <= WUBU_SHELL_MERGE_MAX_LEAVES) {
+        double *sim = (double *)calloc(ncand * ncand, sizeof(double));
+        if (sim) {
+            for (size_t k = 0u; k < ncand; k++) sim[k * ncand + k] = 1.0;
+            for (size_t a = 0u; a < ncand; a++) {
+                const NestCandidate *ca = &cand[a];
+                const WuBuNestAnchors *da = &don[ca->donor];
+                const double *ra = da->reps +
+                    ((size_t)ca->donor_layer * da->row_stride) * da->dim;
+                double c_a = wubu_layer_curvature(donors[ca->donor],
+                                                  (uint32_t)ca->donor_layer);
+                for (size_t b = a + 1u; b < ncand; b++) {
+                    const NestCandidate *cb = &cand[b];
+                    const WuBuNestAnchors *db = &don[cb->donor];
+                    const double *rb = db->reps +
+                        ((size_t)cb->donor_layer * db->row_stride) * db->dim;
+                    double c_b = wubu_layer_curvature(donors[cb->donor],
+                                                      (uint32_t)cb->donor_layer);
+                    double s = wubu_nest_geodesic_cka(n_common,
+                                                      ra, da->dim, c_a,
+                                                      rb, db->dim, c_b,
+                                                      0.5 * (ca->sigma + cb->sigma),
+                                                      cfg.eps);
+                    if (!(s > 0.0)) s = 0.0;
+                    if (s > 1.0) s = 1.0;
+                    sim[a * ncand + b] = s;
+                    sim[b * ncand + a] = s;
+                }
+            }
+            if (wubu_shell_merge_tree_build((uint32_t)ncand, sim, &merge_tree) == 0 &&
+                wubu_shell_merge_invariants(&merge_tree, NULL, NULL) == 0) {
+                have_tree = 1;
+                report->merge_internal_nodes = (uint32_t)ncand - 1u;
+                report->dasgupta_cost = merge_tree.dasgupta_cost;
+            }
+            free(sim);
+        }
+    }
+    if (have_tree) {
+        nest_sort_by_rank(novel_list, n_nov_list, &merge_tree);
+        nest_sort_by_rank(fused_groups, n_fused_groups, &merge_tree);
+    }
+    report->merge_order_hash = nest_order_hash(novel_list, n_nov_list,
+                                               fused_groups, n_fused_groups);
 
     uint32_t cap = (uint32_t)(WUBU_MODEL_MAX_LAYERS - rec.n_layers);
     if (cfg.max_new_shells > 0u && cfg.max_new_shells < cap) cap = (uint32_t)cfg.max_new_shells;

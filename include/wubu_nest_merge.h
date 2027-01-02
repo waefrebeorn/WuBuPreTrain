@@ -34,6 +34,7 @@ extern "C" {
 #endif
 
 #include "wubu_model.h"
+#include "wubu_shell_merge.h"
 
 #define WUBU_NEST_MAX_DONORS 8u
 
@@ -53,6 +54,8 @@ typedef struct {
     bool     allow_partial_attn; /* allow donor with attention into an
                                * attention-less receiver (attention tensors are
                                * skipped and counted, never silent)            */
+    WuBuShellMergeOrder merge_order; /* greedy (default) or average-linkage
+                               * Dasgupta tree order over shell CKA            */
 } WuBuNestCfg;
 
 typedef struct {
@@ -82,6 +85,10 @@ typedef struct {
     double   max_bn2_after;
     uint64_t params_before;
     uint64_t params_after;
+    uint32_t merge_order_kind;    /* WuBuShellMergeOrder actually used          */
+    uint32_t merge_internal_nodes;/* n-1 internal tree nodes (dasgupta arm)     */
+    double   dasgupta_cost;       /* shell similarity tree cost (0 if greedy)   */
+    uint64_t merge_order_hash;    /* hash of the applied novel+fused order      */
 } WuBuNestReport;
 
 void wubu_nest_default_cfg(WuBuNestCfg *cfg);
