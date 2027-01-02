@@ -66,6 +66,15 @@ exports and reported it unwired. Those declarations now live in
 `wubu_model.c` reaches the module. Audit reports **146 / 146** wired with 0 CLI
 flag problems; `make -j2 wubu-fast` and `./scripts/check_all_headers.sh` pass.
 
+Gate AS repair (hierarchy spans): `src/wubu_hierarchy_spans.c` exported
+`wubu_hierarchy_span_pairs` but declared it only in the public
+`include/wubu_model.h`, so the plumber's per-module export scan looked for
+`src/wubu_hierarchy_spans.h` / `include/wubu_hierarchy_spans.h`, found none and
+reported the module unwired. The module now has its own export header
+`src/wubu_hierarchy_spans.h` (included by the module; the public declaration in
+`wubu_model.h` is unchanged and identical), so `wubu_model.c` reaches it. Audit
+reports **158 / 158** wired with 0 CLI flag problems.
+
 Modules wired in this pass (all now reachable from a real CLI switch with real
 runtime execution):
 

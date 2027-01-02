@@ -200,12 +200,39 @@ run_periodic_rl_curriculum() {
     --log "$DAEMON_LOG" >> "$DAEMON_LOG" 2>&1 || true
 }
 
+longctx_eval_bpc() {
+  local ckpt="$1" val="$2" out
+  out=$("$REPO_DIR/wubu_fast" --eval "$ckpt" --val "$val" 2>&1 || true)
+  printf '%s\n' "$out" \
+    | sed -n 's/.*OVERALL val.*BPC=\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+    | tail -n 1
+}
+
+longctx_niah_probe() {
+  local ckpt="$1"
+  python3 - "$REPO_DIR" "$ckpt" <<'PYEOF'
+import sys
+from pathlib import Path
+repo = Path(sys.argv[1])
+ckpt = Path(sys.argv[2])
+sys.path.insert(0, str(repo / "scripts"))
+import wubu_longctx_1m_live as live
+result = live.run_checkpoint_niah_ruler(repo / "wubu_fast", ckpt,
+                                        [512, 1024], 2, 20261227, 300.0)
+print("%d/%d" % (result["correct"], result["n_queries"]))
+PYEOF
+}
+
 # Synthetic long-context retrieval (NIAH) training stage. Generates a fresh
 # multi-needle key/value corpus and continues training from the live checkpoint
 # with a context window that covers the whole haystack + question example.
+# A temporary checkpoint is promoted only on a matched before/after win:
+# strictly lower held-out NIAH BPC and strictly higher same-seed NIAH accuracy
+# than the incumbent, both measured in the same cycle.
 run_longctx_retrieval_training() {
   local cycle="$1" steps="$2" examples="$3" val_examples="$4"
   local doc_bytes="$5" needles="$6" lr="$7" batch="$8" window="$9"
+  local questions="${10}"
   [ -f "$REPO_DIR/scripts/wubu_longctx_train.py" ] || return 0
   [ -x "$REPO_DIR/wubu_fast" ] || return 0
   [ -f "$CKPT" ] || return 0
@@ -215,10 +242,17 @@ run_longctx_retrieval_training() {
   local tmp_ckpt="${CKPT}.longctx.tmp"
   local seed=$((20261229 + cycle))
   mkdir -p "$work_dir"
+  if [ "$window" -lt "$doc_bytes" ]; then
+    echo "[daemon] longctx invalid config (cycle=$cycle): window=$window < doc=$doc_bytes; stage skipped" >> "$DAEMON_LOG"
+    printf -- '[%s] cycle=%s status=longctx_invalid_config doc=%s window=%s\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cycle" "$doc_bytes" "$window" >> "$LOG_MD"
+    return 1
+  fi
   if ! python3 "$REPO_DIR/scripts/wubu_longctx_train.py" \
       --out "$train_txt" --val-out "$val_txt" \
       --examples "$examples" --val-examples "$val_examples" \
       --document-bytes "$doc_bytes" --needles "$needles" \
+      --questions "$questions" \
       --seed "$seed" --window-bytes "$window" >> "$DAEMON_LOG" 2>&1; then
     echo "[daemon] longctx corpus generation failed (cycle=$cycle)" >> "$DAEMON_LOG"
     return 1
@@ -238,10 +272,31 @@ run_longctx_retrieval_training() {
     echo "[daemon] longctx checkpoint verify failed (cycle=$cycle)" >> "$DAEMON_LOG"
     return 1
   fi
+  local before_bpc after_bpc before_niah after_niah promote=0
+  before_bpc=$(longctx_eval_bpc "$CKPT" "$val_txt")
+  after_bpc=$(longctx_eval_bpc "$tmp_ckpt" "$val_txt")
+  before_niah=$(longctx_niah_probe "$CKPT")
+  after_niah=$(longctx_niah_probe "$tmp_ckpt")
+  if [ -n "$before_bpc" ] && [ -n "$after_bpc" ] && \
+     [ -n "$before_niah" ] && [ -n "$after_niah" ] && \
+     awk -v a="$after_bpc" -v b="$before_bpc" 'BEGIN { exit !(a < b) }' && \
+     awk -v a="${after_niah%/*}" -v b="${before_niah%/*}" \
+       'BEGIN { exit !(a > b) }'; then
+    promote=1
+  fi
+  if [ "$promote" -ne 1 ]; then
+    rm -f "$tmp_ckpt"
+    echo "[daemon] cycle=$cycle longctx REJECTED: val_bpc ${before_bpc:-nan} -> ${after_bpc:-nan}, niah ${before_niah:-nan} -> ${after_niah:-nan}; checkpoint unchanged" >> "$DAEMON_LOG"
+    printf -- '[%s] cycle=%s status=longctx_rejected val_bpc=%s->%s niah=%s->%s\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cycle" "${before_bpc:-nan}" \
+      "${after_bpc:-nan}" "${before_niah:-nan}" "${after_niah:-nan}" >> "$LOG_MD"
+    return 0
+  fi
   mv -f "$tmp_ckpt" "$CKPT"
-  printf -- '[%s] cycle=%s status=longctx steps=%s examples=%s doc=%s needles=%s window=%s lr=%s\n' \
+  printf -- '[%s] cycle=%s status=longctx steps=%s examples=%s doc=%s needles=%s questions=%s window=%s lr=%s val_bpc=%s->%s niah=%s->%s\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cycle" "$steps" "$examples" \
-    "$doc_bytes" "$needles" "$window" "$lr" >> "$LOG_MD"
+    "$doc_bytes" "$needles" "$questions" "$window" "$lr" \
+    "$before_bpc" "$after_bpc" "$before_niah" "$after_niah" >> "$LOG_MD"
 }
 
 log_english_sample() {
@@ -374,14 +429,15 @@ rl_max_bpc  = clamp_float(cfg.get("rl_curriculum_max_bpc_regression"), 0.0, 10.0
 # haystack+question example or the needle and query never co-occur in a
 # context window (wubu_longctx_train.py fails closed on that mismatch).
 longctx_every   = clamp_int(cfg.get("longctx_every_cycles"), 0, 10000, 20)
-longctx_steps   = clamp_int(cfg.get("longctx_steps"), 0, 100000, 200)
-longctx_examples = clamp_int(cfg.get("longctx_examples"), 1, 50000, 200)
+longctx_steps   = clamp_int(cfg.get("longctx_steps"), 0, 100000, 1000)
+longctx_examples = clamp_int(cfg.get("longctx_examples"), 1, 50000, 600)
 longctx_val_examples = clamp_int(cfg.get("longctx_val_examples"), 1, 10000, 24)
-longctx_doc_bytes = clamp_int(cfg.get("longctx_document_bytes"), 64, 8192, 128)
+longctx_doc_bytes = clamp_int(cfg.get("longctx_document_bytes"), 64, 8192, 64)
 longctx_needles = clamp_int(cfg.get("longctx_needles"), 1, 16, 2)
+longctx_questions = clamp_int(cfg.get("longctx_questions"), 1, 16, 2)
 longctx_lr      = clamp_float(cfg.get("longctx_lr"), 1e-6, 0.1, 0.001)
 longctx_batch   = clamp_int(cfg.get("longctx_batch"), 1, 128, 4)
-longctx_window  = clamp_int(cfg.get("longctx_window_bytes"), 64, 8192, 512)
+longctx_window  = clamp_int(cfg.get("longctx_window_bytes"), 64, 8192, 384)
 scheduler   = str(cfg.get("scheduler", "drr")).lower()
 if scheduler not in ("weighted", "drr"):
     scheduler = "weighted"
@@ -473,7 +529,7 @@ dory_bn2_max   = clamp_float(dory.get("bn2_max"), 0.05, 0.999, 0.85)
 dory_min_drop  = clamp_float(dory.get("min_bpc_drop"), 0.0, 100.0, 0.001)
 dory_alpha     = clamp_float(dory.get("graft_alpha"), 0.0, 1.0, 0.5)
 dory_val       = str(dory.get("val", "") or "").replace("|", "")
-print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{rl_every}|{rl_seed_base}|{rl_items}|{rl_steps}|{rl_lr}|{rl_batch}|{rl_workers}|{rl_vmax}|{rl_blend}|{rl_max_bpc}|{dory_enabled}|{dory_every}|{dory_shard}|{dory_rows}|{dory_block}|{dory_steps}|{dory_batch}|{dory_bn2_max}|{dory_min_drop}|{dory_alpha}|{dory_val}|{longctx_every}|{longctx_steps}|{longctx_examples}|{longctx_val_examples}|{longctx_doc_bytes}|{longctx_needles}|{longctx_lr}|{longctx_batch}|{longctx_window}")
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}|{rl_every}|{rl_seed_base}|{rl_items}|{rl_steps}|{rl_lr}|{rl_batch}|{rl_workers}|{rl_vmax}|{rl_blend}|{rl_max_bpc}|{dory_enabled}|{dory_every}|{dory_shard}|{dory_rows}|{dory_block}|{dory_steps}|{dory_batch}|{dory_bn2_max}|{dory_min_drop}|{dory_alpha}|{dory_val}|{longctx_every}|{longctx_steps}|{longctx_examples}|{longctx_val_examples}|{longctx_doc_bytes}|{longctx_needles}|{longctx_questions}|{longctx_lr}|{longctx_batch}|{longctx_window}")
 PYEOF
 }
 
@@ -802,7 +858,7 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS RL_CURR_EVERY RL_CURR_SEED_BASE RL_CURR_ITEMS RL_CURR_STEPS RL_CURR_LR RL_CURR_BATCH RL_CURR_WORKERS RL_CURR_VALUE_MAX RL_CURR_BLEND_RATIO RL_CURR_MAX_BPC DORY_GRAFT DORY_GRAFT_EVERY DORY_GRAFT_SHARD DORY_GRAFT_ROWS DORY_GRAFT_BLOCK_ROWS DORY_GRAFT_STEPS DORY_GRAFT_BATCH DORY_GRAFT_BN2_MAX DORY_GRAFT_MIN_BPC_DROP DORY_GRAFT_ALPHA DORY_GRAFT_VAL LONGCTX_EVERY LONGCTX_STEPS LONGCTX_EXAMPLES LONGCTX_VAL_EXAMPLES LONGCTX_DOC_BYTES LONGCTX_NEEDLES LONGCTX_LR LONGCTX_BATCH LONGCTX_WINDOW <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS RL_CURR_EVERY RL_CURR_SEED_BASE RL_CURR_ITEMS RL_CURR_STEPS RL_CURR_LR RL_CURR_BATCH RL_CURR_WORKERS RL_CURR_VALUE_MAX RL_CURR_BLEND_RATIO RL_CURR_MAX_BPC DORY_GRAFT DORY_GRAFT_EVERY DORY_GRAFT_SHARD DORY_GRAFT_ROWS DORY_GRAFT_BLOCK_ROWS DORY_GRAFT_STEPS DORY_GRAFT_BATCH DORY_GRAFT_BN2_MAX DORY_GRAFT_MIN_BPC_DROP DORY_GRAFT_ALPHA DORY_GRAFT_VAL LONGCTX_EVERY LONGCTX_STEPS LONGCTX_EXAMPLES LONGCTX_VAL_EXAMPLES LONGCTX_DOC_BYTES LONGCTX_NEEDLES LONGCTX_QUESTIONS LONGCTX_LR LONGCTX_BATCH LONGCTX_WINDOW <<< "$(read_cfg "$cycle")"
   EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
   DOREMI_ARG=""
@@ -901,9 +957,11 @@ PYEOF
 
     # Periodic synthetic long-context retrieval (NIAH) training
     if [ "$LONGCTX_EVERY" -gt 0 ] && [ $((cycle % LONGCTX_EVERY)) -eq 0 ]; then
-      run_longctx_retrieval_training "$cycle" "$LONGCTX_STEPS" "$LONGCTX_EXAMPLES" \
+      if ! run_longctx_retrieval_training "$cycle" "$LONGCTX_STEPS" "$LONGCTX_EXAMPLES" \
         "$LONGCTX_VAL_EXAMPLES" "$LONGCTX_DOC_BYTES" "$LONGCTX_NEEDLES" \
-        "$LONGCTX_LR" "$LONGCTX_BATCH" "$LONGCTX_WINDOW" || true
+        "$LONGCTX_LR" "$LONGCTX_BATCH" "$LONGCTX_WINDOW" "$LONGCTX_QUESTIONS"; then
+        echo "[daemon] cycle=$cycle longctx retrieval stage FAILED; live checkpoint unchanged" >> "$DAEMON_LOG"
+      fi
     fi
   else
     stream_rc=$?
