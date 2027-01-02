@@ -350,6 +350,7 @@ MANIFEST = {
         "X",
         "Y",
         "Z",
+        "ER",
         "FO",
     ],
     "safety_gates": [
