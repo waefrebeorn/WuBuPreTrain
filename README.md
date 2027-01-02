@@ -1030,3 +1030,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: swarm-l287-hermes-8273324566.
 
 - 2027-01-01: fix regression gate manifest by removing duplicate EH; SDFT regression is Gate EJ, preserving the math inventory Gate FM. Wizard negative warm-start test searches for a regressing learning rate without changing thresholds.
+
+- 2027-01-01: folded into main: carry/verified-bytepatch-allon-diverge-fbf4203.
