@@ -12528,6 +12528,9 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
     const bool riem_mat = (m->cfg.riem_adam_matrices != 0u && m->cfg.euclidean_mode == 0u);
     WuBuRiemAdamWRowsCfg riem_mat_cfg = riem_cfg;
     riem_mat_cfg.weight_decay = weight_decay;
+    riem_mat_cfg.max_tangent_norm = conformal_opt.max_tangent_norm;
+    riem_mat_cfg.lr_exp = conformal_opt.lr_exp;
+    riem_mat_cfg.lr_floor = conformal_opt.lr_floor;
     const size_t riem_D = (size_t)m->cfg.d_model;
     const size_t riem_F = (size_t)m->cfg.d_ff;
     WuBuModel *riem_m = m;
@@ -18638,6 +18641,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_optimizer",       WUBU_KV_U32, &m->cfg.ball_optimizer,      4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_rsgd_momentum",   WUBU_KV_F32, &m->cfg.ball_rsgd_momentum,  4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_rsgd_max_grad_norm", WUBU_KV_F32, &m->cfg.ball_rsgd_max_grad_norm, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "riem_adam_matrices",   WUBU_KV_U32, &m->cfg.riem_adam_matrices,  4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_embed",    WUBU_KV_U32, &m->cfg.euclidparam_embed,   4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_readout",  WUBU_KV_U32, &m->cfg.euclidparam_readout, 4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_radius",   WUBU_KV_F32, &m->cfg.euclidparam_radius,  4u, &n_kv);
@@ -19385,6 +19389,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
                 else if (!override_cfg && MATCH_KEY("riem_embed_adam")) cfg.riem_embed_adam = u;
                 else if (!override_cfg && MATCH_KEY("ball_optimizer")) cfg.ball_optimizer = u;
+                else if (!override_cfg && MATCH_KEY("riem_adam_matrices")) cfg.riem_adam_matrices = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
                 else if (MATCH_KEY("attn_kv_groups"))        cfg.attn_kv_groups        = u;
                 else if (MATCH_KEY("ternary_proj"))          cfg.ternary_proj          = u;
@@ -20277,6 +20282,7 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
                                      ? def.ball_rsgd_momentum : 0.9f);
     ENABLE_FIELD(ball_rsgd_max_grad_norm, def.ball_rsgd_max_grad_norm >= 0.0f
                                           ? def.ball_rsgd_max_grad_norm : 1.0f);
+    ENABLE_FIELD(riem_adam_matrices, def.riem_adam_matrices ? def.riem_adam_matrices : 1u);
     ENABLE_FIELD(geodesic_decode,    def.geodesic_decode    ? def.geodesic_decode    : 1u);
     ENABLE_FIELD(hyp_rmsnorm,        def.hyp_rmsnorm        ? def.hyp_rmsnorm        : 1u);
     ENABLE_FIELD(hyp_rope,           def.hyp_rope           ? def.hyp_rope           : 1u);
