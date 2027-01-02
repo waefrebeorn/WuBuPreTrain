@@ -157,7 +157,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix live resume divergence and hang from reverted double-precision change (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md)
-- Fold swarm-l357-nest-bench-stage4-fix into main
+- Fold swarm-l357-nest-bench-stage4-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/DORY_MOTHER_SEED_LIVE.md)
 - Wire the complete owner hyperbolic transformer block
 - Fix failing gate Z
 - Fold swarm-l400-math-nest-projective-cascade-fix into main
