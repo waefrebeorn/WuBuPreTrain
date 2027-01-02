@@ -41,6 +41,8 @@ test_wizard_distill
 test_wizard_geodesic_blend
 test_continual_train
 test_continual_train_san
+test_sdft
+sdft_seq_eval
 test_wubu_os_resume
 test_wubu_os_agent_trace
 test_wubu_os_agent_trace_san
@@ -102,3 +104,5 @@ checkpoints/
 __pycache__/
 *.pyc
 obj/
+test_wubu_shell_merge
+test_wubu_shell_merge_san

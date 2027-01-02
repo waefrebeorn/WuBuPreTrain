@@ -5,6 +5,7 @@
 #include "wubu_nest_merge.h"
 #include "wubu_kvfs.h"
 #include "wubu_kvfs_pager.h"
+#include "wubu_ball_memory.h"
 #include "wubu_kv_recall.h"
 #include "wubu_rlvr.h"
 #include "wubu_hyper_rl.h"
@@ -81,6 +82,33 @@ static void continual_apply_hebb_cli(WuBuContinualCfg *ccfg, bool enabled,
     if (nfeat > 0) ccfg->hebb_cfg.n_feat = (uint32_t)nfeat;
     if (hebb_path) ccfg->hebb_path = hebb_path;
     if (gain >= 0.0) ccfg->hebb_readout_gain = gain;
+}
+
+/* Forward --continual-update / --continual-icl-* / --continual-sdft-* to the
+ * self-distillation configuration.  Unset options keep the defaults. */
+static void continual_apply_update_cli(WuBuContinualCfg *ccfg,
+                                       const char *mode_name,
+                                       bool icl_threshold_set,
+                                       double icl_threshold,
+                                       long sdft_tokens,
+                                       double sdft_temp,
+                                       long sdft_seed,
+                                       double isdft_rho)
+{
+    if (!ccfg) return;
+    if (mode_name && mode_name[0]) {
+        if (strcmp(mode_name, "sft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_SFT;
+        else if (strcmp(mode_name, "sdft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_SDFT;
+        else if (strcmp(mode_name, "isdft") == 0)
+            ccfg->update_mode = WUBU_CONTINUAL_UPDATE_ISDFT;
+    }
+    if (icl_threshold_set) ccfg->icl_gap_threshold = icl_threshold;
+    if (sdft_tokens > 0) ccfg->sdft_max_tokens = (size_t)sdft_tokens;
+    if (sdft_temp > 0.0) ccfg->sdft_temperature = sdft_temp;
+    if (sdft_seed > 0) ccfg->sdft_seed = (uint64_t)sdft_seed;
+    if (isdft_rho > 0.0) ccfg->isdft_rho = isdft_rho;
 }
 
 static int continual_hebb_readout_hook(void *user, const uint8_t *ctx,
@@ -228,6 +256,19 @@ static void print_continual_result(const char *tag,
            res->scale_locality_ok ? 1 : 0,
            (unsigned long long)res->state_hash_before,
            (unsigned long long)res->state_hash_after, res->reason);
+    if (res->update_mode_used != WUBU_CONTINUAL_UPDATE_SFT ||
+        res->icl_probe_evaluated) {
+        const char *mname = (res->update_mode_used == WUBU_CONTINUAL_UPDATE_ISDFT)
+                                ? "isdft"
+                                : (res->update_mode_used == WUBU_CONTINUAL_UPDATE_SDFT
+                                       ? "sdft" : "sft");
+        printf("  update_mode=%s icl_probe=%d icl_passed=%d icl_gap=%.6f "
+               "student_nll=%.6f teacher_nll=%.6f sdft_kl=%.6f sampled=%zu\n",
+               mname, res->icl_probe_evaluated ? 1 : 0,
+               res->icl_probe_passed ? 1 : 0, res->icl_gap,
+               res->icl_student_nll, res->icl_teacher_nll,
+               res->sdft_reverse_kl, res->sdft_sampled_tokens);
+    }
 }
 
 /* Forward the --scale-* CLI configuration to the interaction-time continual
@@ -3207,6 +3248,9 @@ static void print_usage(const char *prog)
            "             [--rl-operand-max M] [--rl-max-digits D] [--rl-domain-mask K]\n"
            "             [--rl-seed S] [--rl-holdout-seed S] [--rl-report <out.json>]\n", prog);
     printf("  Continual: %s [--load <ckpt.wubu>] --continual-train [--continual-steps N]\n"
+           "             [--continual-update sft|sdft|isdft] [--continual-icl-threshold F]\n"
+           "             [--continual-sdft-tokens N] [--continual-sdft-temp F]\n"
+           "             [--continual-sdft-seed N] [--continual-isdft-rho F]\n"
            "             [--continual-payload <file|->] [--continual-response <file|->]\n"
            "             [--continual-canary <file|->] [--continual-locality-canary <file|->]\n"
            "             [--continual-reward F]\n"
@@ -3273,6 +3317,7 @@ static void print_usage(const char *prog)
     printf("  Nest:   %s --nest-into <receiver.wubu> --nest-from <donor.wubu> [--nest-from <donor2.wubu>]\n"
            "             --nest-anchors <train.txt> [--nest-match-cka F] [--nest-max-anchors N]\n"
            "             [--nest-wake SCALE] [--nest-allow-partial-attn] [--nest-dry-run]\n"
+           "             [--shell-merge-order greedy|dasgupta]\n"
            "             [--save <out.wubu>] | --nest-merge-selftest\n", prog);
 }
 
@@ -4178,6 +4223,8 @@ typedef struct {
     int      has_needle_span;   uint32_t needle_span;
     int      has_score_floor;   double score_floor;
     int      has_seed;          uint64_t seed;
+    const char *ball_memory_path;
+    int      has_ball_memory_clusters; uint32_t ball_memory_clusters;
 } WuBuCliKvRecall;
 
 static void wubu_cli_kv_recall_write_json(const char *path,
@@ -4246,7 +4293,149 @@ static void wubu_cli_kv_recall_write_json(const char *path,
     fclose(f);
 }
 
-static int wubu_cli_kv_recall_run(const WuBuConfig *geom, const WuBuCliKvRecall *o)
+/* --ball-memory-index: encode knowledge-base passages with the live model's
+ * token-embedding table, build the Poincare-ball memory index (tree + hyperbolic
+ * k-means), and score a factual-recall set against the Euclidean flat index.
+ * Each line is `query<TAB>answer<TAB>passage`; a single-field line is treated
+ * as a self-recall passage (query = answer = passage). */
+static uint32_t wubu_cli_ball_memory_embed(const WuBuModel *m, const char *text,
+                                           size_t len, double c,
+                                           double *out_ball, double *out_euclid)
+{
+    uint32_t d = m->cfg.d_model;
+    uint32_t vocab = m->cfg.vocab_size;
+    float *tangent = (float *)calloc(d, sizeof(float));
+    if (!tangent) return 0u;
+    uint32_t used = 0u;
+    const float *emb = m->params + m->off_emb;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t tok = (uint8_t)text[i];
+        if (tok == (uint8_t)'\n' || tok == (uint8_t)'\r') continue;
+        if ((uint32_t)tok >= vocab) continue;
+        const float *row = emb + (size_t)tok * d;
+        for (uint32_t j = 0; j < d; ++j) tangent[j] += row[j];
+        used++;
+    }
+    if (used == 0u) {
+        free(tangent);
+        return 0u;
+    }
+    wubu_ball_memory_encode_ball(tangent, d, c, out_ball, out_euclid);
+    free(tangent);
+    return used;
+}
+
+static int wubu_cli_ball_memory_run(const WuBuModel *m, const WuBuCliKvRecall *o)
+{
+    if (!m || !o || !o->ball_memory_path || !o->ball_memory_path[0]) return 2;
+    FILE *f = fopen(o->ball_memory_path, "r");
+    if (!f) {
+        fprintf(stderr, "ERROR: cannot open --ball-memory-index file %s\n",
+                o->ball_memory_path);
+        return 2;
+    }
+    uint32_t d = m->cfg.d_model;
+    uint32_t cap = 256u;
+    double *pball = (double *)malloc(sizeof(double) * cap * d);
+    double *peuc = (double *)malloc(sizeof(double) * cap * d);
+    double *qball = (double *)malloc(sizeof(double) * cap * d);
+    double *qeuc = (double *)malloc(sizeof(double) * cap * d);
+    int32_t *target = (int32_t *)malloc(sizeof(int32_t) * cap);
+    int32_t *answer = (int32_t *)malloc(sizeof(int32_t) * cap);
+    if (!pball || !peuc || !qball || !qeuc || !target || !answer) {
+        free(pball); free(peuc); free(qball); free(qeuc);
+        free(target); free(answer);
+        fclose(f);
+        return 1;
+    }
+    uint32_t n = 0u;
+    char line[4096];
+    double c = 1.0;
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r'))
+            line[--len] = '\0';
+        if (len == 0u) continue;
+        char *f1 = strchr(line, '\t');
+        const char *qtext = line;
+        size_t qlen = len;
+        const char *ptext = line;
+        size_t plen = len;
+        if (f1) {
+            char *f2 = strchr(f1 + 1, '\t');
+            *f1 = '\0';
+            qtext = line;
+            qlen = strlen(qtext);
+            if (f2) {
+                ptext = f2 + 1;
+                plen = strlen(ptext);
+            } else {
+                ptext = line;
+                plen = len;
+            }
+        }
+        if (n == cap) {
+            cap *= 2u;
+            pball = (double *)realloc(pball, sizeof(double) * cap * d);
+            peuc = (double *)realloc(peuc, sizeof(double) * cap * d);
+            qball = (double *)realloc(qball, sizeof(double) * cap * d);
+            qeuc = (double *)realloc(qeuc, sizeof(double) * cap * d);
+            target = (int32_t *)realloc(target, sizeof(int32_t) * cap);
+            answer = (int32_t *)realloc(answer, sizeof(int32_t) * cap);
+            if (!pball || !peuc || !qball || !qeuc || !target || !answer) break;
+        }
+        if (wubu_cli_ball_memory_embed(m, ptext, plen, c,
+                                       pball + (size_t)n * d,
+                                       peuc + (size_t)n * d) == 0u) continue;
+        if (wubu_cli_ball_memory_embed(m, qtext, qlen, c,
+                                       qball + (size_t)n * d,
+                                       qeuc + (size_t)n * d) == 0u) continue;
+        target[n] = (int32_t)n;
+        answer[n] = (int32_t)n;
+        n++;
+    }
+    fclose(f);
+    int rc = 0;
+    if (n < 2u) {
+        fprintf(stderr, "ERROR: --ball-memory-index needs at least 2 passages\n");
+        rc = 2;
+    } else {
+        WuBuBallMemoryEvalCfg ecfg;
+        wubu_ball_memory_eval_default_cfg(&ecfg, d);
+        ecfg.k = 5u;
+        ecfg.leaf_clusters = o->has_ball_memory_clusters
+                           ? o->ball_memory_clusters : 8u;
+        if (ecfg.leaf_clusters > n) ecfg.leaf_clusters = n;
+        ecfg.beam = ecfg.leaf_clusters;
+        WuBuBallMemoryReport rep;
+        if (wubu_ball_memory_eval(&ecfg, pball, qball, peuc, qeuc, n, n,
+                                  target, answer, &rep) != 0) {
+            fprintf(stderr, "ERROR: ball memory evaluation failed\n");
+            rc = 1;
+        } else {
+            printf("[WuBu BALL-MEMORY] passages=%u dim=%u clusters=%u "
+                   "recall@5_ball=%.4f recall@5_flat=%.4f delta=%.4f "
+                   "ci=[%.4f,%.4f] exact_ball=%.4f exact_flat=%.4f "
+                   "bytes_ball=%llu bytes_flat=%llu "
+                   "latency_us_ball=%.2f latency_us_flat=%.2f "
+                   "energy_j_ball=%.9f energy_j_flat=%.9f win=%d\n",
+                   n, d, ecfg.leaf_clusters, rep.recall_at_k_ball,
+                   rep.recall_at_k_flat, rep.recall_delta,
+                   rep.recall_delta_ci_low, rep.recall_delta_ci_high,
+                   rep.exact_answer_ball, rep.exact_answer_flat,
+                   (unsigned long long)rep.index_bytes_ball,
+                   (unsigned long long)rep.index_bytes_flat,
+                   rep.latency_us_ball, rep.latency_us_flat,
+                   rep.energy_j_ball, rep.energy_j_flat, rep.win ? 1 : 0);
+        }
+    }
+    free(pball); free(peuc); free(qball); free(qeuc);
+    free(target); free(answer);
+    return rc;
+}
+
+static int wubu_cli_kv_recall_run(const WuBuModel *model, const WuBuConfig *geom,
+                                  const WuBuCliKvRecall *o)
 {
     if (!o) return 1;
     uint32_t d_model = (geom && geom->d_model > 0u) ? geom->d_model : 16u;
@@ -4349,6 +4538,10 @@ static int wubu_cli_kv_recall_run(const WuBuConfig *geom, const WuBuCliKvRecall 
     fflush(stdout);
     wubu_cli_kv_recall_write_json(o->json_path, &cfg, &rep, full_bpt, paged_bpt,
                                   model_bpt, ok ? 1 : 0);
+    if (o->ball_memory_path && o->ball_memory_path[0] && model) {
+        int bmrc = wubu_cli_ball_memory_run(model, o);
+        if (bmrc != 0) return bmrc;
+    }
     return ok ? 0 : 1;
 }
 
@@ -4838,7 +5031,8 @@ static int run_nest_merge_mode(const char *into_path,
                                const char *anchors_path, const char *out_path,
                                bool save_opt, double match_cka,
                                uint64_t max_anchors, bool dry_run, uint64_t seed,
-                               double wake_scale, bool allow_partial_attn)
+                               double wake_scale, bool allow_partial_attn,
+                               WuBuShellMergeOrder merge_order)
 {
     if (!into_path || !from_paths || n_from == 0u || n_from > WUBU_NEST_MAX_DONORS ||
         !anchors_path) {
@@ -4889,6 +5083,7 @@ static int run_nest_merge_mode(const char *into_path,
     if (seed) ncfg.seed = seed;
     if (wake_scale > 0.0) ncfg.wake_scale = wake_scale;
     ncfg.allow_partial_attn = allow_partial_attn;
+    ncfg.merge_order = merge_order;
 
     printf("[WuBu NEST] into=%s (%uL, d=%u, params=%zu) donors=%zu anchors=%s bytes=%zu\n",
            into_path, recv.cfg.n_layers, recv.cfg.d_model, recv.n_params,
@@ -4929,6 +5124,10 @@ static int run_nest_merge_mode(const char *into_path,
            (unsigned long long)rep.params_before,
            (unsigned long long)rep.params_after,
            rep.max_bn2_before, rep.max_bn2_after);
+    printf("[WuBu NEST] order: mode=%s hash=%016llx internal=%u dasgupta_cost=%.6f\n",
+           wubu_shell_merge_order_name((WuBuShellMergeOrder)rep.merge_order_kind),
+           (unsigned long long)rep.merge_order_hash, rep.merge_internal_nodes,
+           rep.dasgupta_cost);
 
     int rc = 0;
     if (!dry_run) {
@@ -5956,6 +6155,7 @@ int main(int argc, char **argv)
     double   nest_match_cka = 0.0;
     uint64_t nest_max_anchors = 0u;
     double   nest_wake_scale = 0.0;
+    WuBuShellMergeOrder nest_shell_merge_order = WUBU_SHELL_MERGE_GREEDY;
     bool     nest_allow_partial_attn = false;
     bool     nest_dry_run = false;
     bool     nest_self_test = false;
@@ -6246,6 +6446,13 @@ int main(int argc, char **argv)
     const char  *continual_locality_canary_path = NULL;
     double       continual_reward  = 1.0;
     bool         continual_reward_set = false;
+    const char  *continual_update_mode = NULL;
+    double       continual_icl_threshold = 0.05;
+    bool         continual_icl_threshold_set = false;
+    long         continual_sdft_tokens = 0;
+    double       continual_sdft_temp = -1.0;
+    long         continual_sdft_seed = 0;
+    double       continual_isdft_rho = -1.0;
     bool         physics_scale_set = false;
     bool         continual_scale_calibrate = true;
     double       continual_rank_high_margin = -1.0;
@@ -6708,6 +6915,12 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--nest-match-cka") == 0 && i + 1 < argc) nest_match_cka = atof(argv[++i]);
         else if (strcmp(argv[i], "--nest-max-anchors") == 0 && i + 1 < argc) nest_max_anchors = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--nest-wake") == 0 && i + 1 < argc) nest_wake_scale = atof(argv[++i]);
+        else if (strcmp(argv[i], "--shell-merge-order") == 0 && i + 1 < argc) {
+            if (wubu_shell_merge_order_parse(argv[++i], &nest_shell_merge_order) != 0) {
+                fprintf(stderr, "ERROR: --shell-merge-order expects greedy|dasgupta\n");
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--nest-allow-partial-attn") == 0) nest_allow_partial_attn = true;
         else if (strcmp(argv[i], "--nest-dry-run") == 0) nest_dry_run = true;
         else if (strcmp(argv[i], "--nest-merge-selftest") == 0) nest_self_test = true;
@@ -7937,6 +8150,32 @@ int main(int argc, char **argv)
             continual_reward = v;
             continual_reward_set = true;
         }
+        else if (strcmp(argv[i], "--continual-update") == 0 && i + 1 < argc) {
+            continual_update_mode = argv[++i];
+            if (strcmp(continual_update_mode, "sft") != 0 &&
+                strcmp(continual_update_mode, "sdft") != 0 &&
+                strcmp(continual_update_mode, "isdft") != 0) {
+                fprintf(stderr,
+                        "ERROR: --continual-update must be sft, sdft or isdft\n");
+                return 1;
+            }
+        }
+        else if (strcmp(argv[i], "--continual-icl-threshold") == 0 && i + 1 < argc) {
+            continual_icl_threshold = atof(argv[++i]);
+            continual_icl_threshold_set = true;
+        }
+        else if (strcmp(argv[i], "--continual-sdft-tokens") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v > 0) continual_sdft_tokens = v;
+        }
+        else if (strcmp(argv[i], "--continual-sdft-temp") == 0 && i + 1 < argc)
+            continual_sdft_temp = atof(argv[++i]);
+        else if (strcmp(argv[i], "--continual-sdft-seed") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v > 0) continual_sdft_seed = v;
+        }
+        else if (strcmp(argv[i], "--continual-isdft-rho") == 0 && i + 1 < argc)
+            continual_isdft_rho = atof(argv[++i]);
         else if (strcmp(argv[i], "--continual-scale-calibrate") == 0) {
             continual_scale_calibrate = true;
         }
@@ -8014,6 +8253,14 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--kv-recall-json") == 0 && i + 1 < argc) {
             kv_opts.json_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--ball-memory-index") == 0 && i + 1 < argc) {
+            kv_opts.ball_memory_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--ball-memory-clusters") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            kv_opts.ball_memory_clusters = (v > 0) ? (uint32_t)v : 0u;
+            kv_opts.has_ball_memory_clusters = 1;
         }
         else if (strcmp(argv[i], "--kv-recall-tokens") == 0 && i + 1 < argc) {
             long v = strtol(argv[++i], NULL, 10);
@@ -8667,7 +8914,7 @@ int main(int argc, char **argv)
         if (n_heads_cli > 0)  kg.n_heads  = (uint32_t)n_heads_cli;
         if (has_ff)           kg.d_ff     = (uint32_t)ff_width;
         if (ctx_len_cli > 0)  kg.ctx_len  = (uint32_t)ctx_len_cli;
-        return wubu_cli_kv_recall_run(&kg, &kv_opts);
+        return wubu_cli_kv_recall_run(NULL, &kg, &kv_opts);
     }
 
     if (family_scale_mode) {
@@ -9948,7 +10195,7 @@ int main(int argc, char **argv)
                                    nest_anchors_path, save_path, save_opt,
                                    nest_match_cka, nest_max_anchors,
                                    nest_dry_run, seed, nest_wake_scale,
-                                   nest_allow_partial_attn);
+                                   nest_allow_partial_attn, nest_shell_merge_order);
     }
 
     if (aether_sync_cli)     return run_aether_sync_mode(seed);
@@ -10087,6 +10334,11 @@ int main(int argc, char **argv)
                                  continual_hebb_nfeat, continual_hebb_gain);
         continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
         if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+        continual_apply_update_cli(&ccfg, continual_update_mode,
+                                   continual_icl_threshold_set,
+                                   continual_icl_threshold,
+                                   continual_sdft_tokens, continual_sdft_temp,
+                                   continual_sdft_seed, continual_isdft_rho);
         WuBuContinualSession sess;
         wubu_continual_session_init(&sess);
         if (continual_ledger_path &&
@@ -10684,7 +10936,7 @@ int main(int argc, char **argv)
             }
         }
         if (kv_recall) {
-            int krc = wubu_cli_kv_recall_run(&m.cfg, &kv_opts);
+            int krc = wubu_cli_kv_recall_run(&m, &m.cfg, &kv_opts);
             if (krc != 0) {
                 if (eval_hsess_active) wubu_continual_session_free(&eval_hsess);
                 wubu_free(&m);
@@ -10765,7 +11017,7 @@ int main(int argc, char **argv)
             }
         }
         if (kv_recall) {
-            int krc = wubu_cli_kv_recall_run(&m.cfg, &kv_opts);
+            int krc = wubu_cli_kv_recall_run(&m, &m.cfg, &kv_opts);
             if (krc != 0) {
                 wubu_free(&m);
                 return 1;
@@ -10898,6 +11150,13 @@ int main(int argc, char **argv)
                                          continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                continual_apply_update_cli(&ccfg, continual_update_mode,
+                                           continual_icl_threshold_set,
+                                           continual_icl_threshold,
+                                           continual_sdft_tokens,
+                                           continual_sdft_temp,
+                                           continual_sdft_seed,
+                                           continual_isdft_rho);
                 WuBuContinualSession csess;
                 wubu_continual_session_init(&csess);
                 if (continual_ledger_path &&
@@ -10991,6 +11250,13 @@ int main(int argc, char **argv)
                                          continual_hebb_gain);
                 continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                continual_apply_update_cli(&ccfg, continual_update_mode,
+                                           continual_icl_threshold_set,
+                                           continual_icl_threshold,
+                                           continual_sdft_tokens,
+                                           continual_sdft_temp,
+                                           continual_sdft_seed,
+                                           continual_isdft_rho);
                 wubu_continual_session_init(&csess);
                 if (continual_ledger_path &&
                     wubu_continual_session_set_ledger(&csess, continual_ledger_path) != 0) {

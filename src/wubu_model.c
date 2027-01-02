@@ -6705,110 +6705,6 @@ static void wubu_ssm_layer_params(const WuBuModel *m, const float *lp,
     out->in_b          = buf + 7u * D;
 }
 
-/* Single-token Ball-SSM hybrid step. Mirrors the sequence forward in
- * seq_forward_backward_impl so the streaming path carries the same recurrent
- * tangent state across tokens. */
-static int wubu_ssm_layer_step(const WuBuModel *m, const float *lp,
-                               double layer_curv, const float *x_in,
-                               double *tangent, float *out)
-{
-    if (!m || !lp || !x_in || !tangent || !out) return -1;
-    const size_t D = (size_t)m->cfg.d_model;
-    if (D == 0u) return -1;
-    WuBuBallSsmCfg scfg;
-    wubu_ssm_layer_cfg(&m->cfg, layer_curv, &scfg);
-    double *spb = (double *)malloc(8u * D * sizeof(double));
-    double *sxd = (double *)malloc(D * sizeof(double));
-    double *syd = (double *)malloc(D * sizeof(double));
-    if (!spb || !sxd || !syd) {
-        free(spb); free(sxd); free(syd);
-        return -1;
-    }
-    WuBuBallSsmParams sp;
-    wubu_ssm_layer_params(m, lp, spb, &sp);
-    for (size_t i = 0u; i < D; i++) sxd[i] = (double)x_in[i];
-
-    int rc = -1;
-    if (m->cfg.nested_balls > 1u && m->lo_ssm_nested_curv != SIZE_MAX) {
-        uint32_t nb = m->cfg.nested_balls;
-        double curv[WUBU_BALL_SSM_MAX_NESTED];
-        double gate[WUBU_BALL_SSM_MAX_NESTED];
-        double weights[WUBU_BALL_SSM_MAX_NESTED];
-        if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
-        if (wubu_ball_ssm_golden_chain(scfg.curvature, nb, curv, NULL) != 0) {
-            free(spb); free(sxd); free(syd);
-            return -1;
-        }
-        double gmax = -1e300;
-        for (uint32_t k = 0u; k < nb; k++) {
-            curv[k] *= exp((double)lp[m->lo_ssm_nested_curv + k]);
-            gate[k] = (double)lp[m->lo_ssm_nested_gate + k];
-            if (gate[k] > gmax) gmax = gate[k];
-        }
-        double gsum = 0.0;
-        for (uint32_t k = 0u; k < nb; k++) {
-            weights[k] = exp(gate[k] - gmax);
-            gsum += weights[k];
-        }
-        if (!(gsum > 0.0)) gsum = 1.0;
-        for (uint32_t k = 0u; k < nb; k++) weights[k] /= gsum;
-
-        double *a = (double *)malloc(D * sizeof(double));
-        double *u = (double *)malloc(D * sizeof(double));
-        double *contr = (double *)malloc(D * sizeof(double));
-        double *dec = (double *)malloc(D * sizeof(double));
-        double *gt = (double *)malloc(D * sizeof(double));
-        double *ball = (double *)malloc(D * sizeof(double));
-        if (!a || !u || !contr || !dec || !gt || !ball) {
-            free(a); free(u); free(contr); free(dec); free(gt); free(ball);
-            free(spb); free(sxd); free(syd);
-            return -1;
-        }
-        if (wubu_ball_ssm_affine_coefficients(&scfg, &sp, sxd, a, u, contr, dec, gt) == 0) {
-            double norm2 = 0.0;
-            for (size_t i = 0u; i < D; i++) {
-                double next = a[i] * tangent[i] + u[i];
-                tangent[i] = next;
-                norm2 += next * next;
-            }
-            double norm = sqrt(norm2);
-            if (norm > scfg.state_clip && norm > scfg.eps) {
-                double scale = scfg.state_clip / norm;
-                for (size_t i = 0u; i < D; i++) tangent[i] *= scale;
-                norm = scfg.state_clip;
-            }
-            for (size_t i = 0u; i < D; i++) syd[i] = 0.0;
-            rc = 0;
-            for (uint32_t k = 0u; k < nb && rc == 0; k++) {
-                WuBuBallSsmCfg kcfg = scfg;
-                kcfg.curvature = curv[k];
-                kcfg.curvature_min = curv[k];
-                kcfg.curvature_max = curv[k];
-                if (wubu_ball_ssm_exp0(&kcfg, tangent, ball) != 0) {
-                    rc = -1;
-                    break;
-                }
-                for (size_t i = 0u; i < D; i++)
-                    syd[i] += weights[k] * scfg.output_gain * ball[i];
-            }
-        }
-        free(a); free(u); free(contr); free(dec); free(gt); free(ball);
-    } else {
-        WuBuBallSsmState sst;
-        if (wubu_ball_ssm_state_init(&sst, &scfg) == 0) {
-            memcpy(sst.tangent, tangent, D * sizeof(double));
-            rc = wubu_ball_ssm_step(&scfg, &sp, &sst, sxd, syd);
-            memcpy(tangent, sst.tangent, D * sizeof(double));
-            wubu_ball_ssm_state_free(&sst);
-        }
-    }
-    if (rc == 0) {
-        for (size_t i = 0u; i < D; i++) out[i] = (float)syd[i];
-    }
-    free(spb); free(sxd); free(syd);
-    return rc;
-}
-
 static size_t patch_last_tok(const uint8_t *tokens, size_t t, size_t P,
                              size_t seq_len, bool patch_mode,
                              const size_t *patch_start, const size_t *patch_len)
@@ -11073,6 +10969,129 @@ double wubu_seq_distill_target_grad(const WuBuModel *m, const uint8_t *tokens,
     return loss;
 }
 
+double wubu_seq_reverse_kl_grad(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                uint32_t active_loops,
+                                const float *teacher_logits,
+                                const uint8_t *position_mask,
+                                double temperature,
+                                double *grad_accum,
+                                double *out_max_ball_norm2,
+                                double *out_kl)
+{
+    if (out_kl) *out_kl = 0.0;
+    if (!m || !tokens || !teacher_logits || !grad_accum) return -1.0;
+    if (!(temperature > 0.0) || !isfinite(temperature)) return -1.0;
+    if (seq_len == 0u) return -1.0;
+
+    const size_t T = seq_len;
+    const size_t V = (size_t)m->cfg.vocab_size;
+    if (V == 0u) return -1.0;
+    for (size_t i = 0u; i < T * V; i++) {
+        if (!isfinite((double)teacher_logits[i])) return -1.0;
+    }
+
+    float *zs = (float *)malloc(T * V * sizeof(float));
+    float *glogit = (float *)calloc(T * V, sizeof(float));
+    double *logp = (double *)malloc(V * sizeof(double));
+    double *logq = (double *)malloc(V * sizeof(double));
+    if (!zs || !glogit || !logp || !logq) {
+        free(zs); free(glogit); free(logp); free(logq);
+        return -1.0;
+    }
+    if (seq_forward_logits_hidden(m, tokens, T, active_loops, zs, NULL) != 0) {
+        free(zs); free(glogit); free(logp); free(logq);
+        return -1.0;
+    }
+
+    const double invT = 1.0 / temperature;
+    size_t n_pos = 0u;
+    double total_kl = 0.0;
+    for (size_t t = 0u; t < T; t++) {
+        if (position_mask && !position_mask[t]) continue;
+        const float *zst = zs + t * V;
+        const float *ztt = teacher_logits + t * V;
+        double max_s = (double)zst[0] * invT;
+        double max_t = (double)ztt[0] * invT;
+        for (size_t v = 1u; v < V; v++) {
+            double a = (double)zst[v] * invT;
+            double b = (double)ztt[v] * invT;
+            if (a > max_s) max_s = a;
+            if (b > max_t) max_t = b;
+        }
+        double sum_s = 0.0, sum_t = 0.0;
+        for (size_t v = 0u; v < V; v++) {
+            sum_s += exp((double)zst[v] * invT - max_s);
+            sum_t += exp((double)ztt[v] * invT - max_t);
+        }
+        if (!(sum_s > 0.0) || !(sum_t > 0.0) ||
+            !isfinite(sum_s) || !isfinite(sum_t)) {
+            free(zs); free(glogit); free(logp); free(logq);
+            return -1.0;
+        }
+        double lov_s = max_s + log(sum_s);
+        double lov_t = max_t + log(sum_t);
+        for (size_t v = 0u; v < V; v++) {
+            logp[v] = (double)zst[v] * invT - lov_s;
+            logq[v] = (double)ztt[v] * invT - lov_t;
+        }
+        double kl = 0.0;
+        for (size_t v = 0u; v < V; v++) {
+            double pv = exp(logp[v]);
+            kl += pv * (logp[v] - logq[v]);
+        }
+        if (!isfinite(kl)) {
+            free(zs); free(glogit); free(logp); free(logq);
+            return -1.0;
+        }
+        float *gt = glogit + t * V;
+        for (size_t v = 0u; v < V; v++) {
+            double pv = exp(logp[v]);
+            double g = temperature * pv * (logp[v] - logq[v] - kl);
+            gt[v] = (float)g;
+        }
+        total_kl += kl;
+        n_pos++;
+    }
+    free(logp);
+    free(logq);
+
+    if (n_pos == 0u) {
+        free(zs);
+        free(glogit);
+        return 0.0;
+    }
+    const double inv_n = 1.0 / (double)n_pos;
+    for (size_t i = 0u; i < T * V; i++) glogit[i] = (float)((double)glogit[i] * inv_n);
+
+    double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
+    if (softcap > 0.0) {
+        for (size_t i = 0u; i < T * V; i++) {
+            double u = (double)zs[i] / softcap;
+            double jac = 1.0 - u * u;
+            if (jac < 0.0) jac = 0.0;
+            glogit[i] = (float)((double)glogit[i] * jac);
+        }
+    }
+
+    (void)seq_forward_backward_impl(m, tokens, seq_len, active_loops, grad_accum,
+                                    (double)m->cfg.lambda_conf, out_max_ball_norm2,
+                                    NULL, NULL, NULL, true, true, 0.0, false,
+                                    NULL, NULL, glogit, NULL, 0.0f);
+    free(zs);
+    free(glogit);
+    /* The logit gradient above is temperature-scaled
+     * (g = T * p * (log p - log q - KL)), which is the exact gradient of
+     * T^2 * KL(softmax(z/T) || softmax(z_t/T)).  Report that differentiated
+     * loss so the returned value/out_kl match the gradient (and match
+     * wubu_seq_distill_target_grad, which also returns a T^2-scaled KL). */
+    const double mean_kl = total_kl * inv_n;
+    const double scaled_kl = mean_kl * temperature * temperature;
+    if (out_kl) *out_kl = scaled_kl;
+    return scaled_kl;
+}
+
 /* ---------------- Evaluation ---------------- */
 static int cmp_double_asc(const void *a, const void *b)
 {
@@ -14784,16 +14803,16 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             memcpy(a, hl, D * sizeof(float));
         } else {
             for (size_t h = 0; h < H; h++) {
-                const bool euc_head_llb = (m->cfg.product_head_split > 0u &&
-                                           h < (size_t)m->cfg.product_head_split);
-                const double c_h = euc_head_llb ? (double)m->cfg.product_euc_curv
+                const bool euc_head = (m->cfg.product_head_split > 0u &&
+                                       h < (size_t)m->cfg.product_head_split);
+                const double c_h = euc_head ? 1e-9
                     : ((m->cfg.per_head_curv != 0u)
                         ? wubu_bounded_curvature(&m->cfg,
                             curvature_from_alpha_layer(&m->cfg, wubu_alpha_eff_head(m, p, h), (uint32_t)l) * loop_scale,
                             (uint32_t)l)
                         : c);
                 const size_t base = h * DH;
-                if (m->cfg.llb != 0u && !euc_head_llb) {
+                if (m->cfg.llb != 0u && !euc_head) {
                     double xb[DH], yb[DH];
                     for (size_t j = 0; j < DH; j++) xb[j] = (double)hl[base + j];
                     wubu_log_map_zero(c_h, xb, yb, DH);
@@ -14911,25 +14930,53 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             }
         }
 
-        if (layer_ssm && st->ssm_tangent && m->lo_ssm_contraction_w != SIZE_MAX) {
-            float ssm_out[D];
-            if (wubu_ssm_layer_step(m, lp, c, xc, st->ssm_tangent + s * D,
-                                    ssm_out) == 0) {
-                for (size_t j = 0; j < D; j++) x[j] += ssm_out[j];
-            }
+        if (attn_delta && isfinite(attn_scale)) {
+            for (size_t j = 0; j < D; j++)
+                x[j] = (float)((double)x[j] + attn_scale * (double)attn_delta[j]);
+            attn_delta = NULL;
+            attn_scale = 0.0;
         }
-
-        if (m->cfg.curv_moe_experts > 0u) {
-            if (attn_delta && isfinite(attn_scale)) {
-                for (size_t j = 0; j < D; j++)
-                    x[j] = (float)((double)x[j] + attn_scale * (double)attn_delta[j]);
+        if (wubu_layer_is_ssm(&m->cfg, l) && m->lo_ssm_contraction_w != SIZE_MAX &&
+            st->ssm_tangent != NULL) {
+            WuBuBallSsmCfg scfg;
+            wubu_ssm_layer_cfg(&m->cfg, c, &scfg);
+            double spb[8u * D];
+            WuBuBallSsmParams sp;
+            wubu_ssm_layer_params(m, lp, spb, &sp);
+            double xd[D], yd[D];
+            for (size_t j = 0; j < D; j++) xd[j] = (double)xc[j];
+            int ssm_rc = -1;
+            double *tangent = st->ssm_tangent + s * D;
+            if (m->cfg.nested_balls > 1u && m->lo_ssm_nested_curv != SIZE_MAX) {
+                uint32_t nb = m->cfg.nested_balls;
+                double curv[WUBU_BALL_SSM_MAX_NESTED];
+                double gate[WUBU_BALL_SSM_MAX_NESTED];
+                if (nb > WUBU_BALL_SSM_MAX_NESTED) nb = WUBU_BALL_SSM_MAX_NESTED;
+                if (wubu_ball_ssm_golden_chain(scfg.curvature, nb, curv, NULL) == 0) {
+                    for (uint32_t k = 0; k < nb; k++) {
+                        curv[k] *= exp((double)lp[m->lo_ssm_nested_curv + k]);
+                        gate[k] = (double)lp[m->lo_ssm_nested_gate + k];
+                    }
+                    WuBuBallSsmNested nested = { nb, curv, gate };
+                    ssm_rc = wubu_ball_ssm_nested_step(&scfg, &sp, &nested,
+                                                       tangent, xd, yd);
+                }
+            } else {
+                WuBuBallSsmState lstate;
+                memset(&lstate, 0, sizeof(lstate));
+                lstate.dim = scfg.dim;
+                lstate.tangent = tangent;
+                ssm_rc = wubu_ball_ssm_step(&scfg, &sp, &lstate, xd, yd);
+            }
+            if (ssm_rc == 0) {
+                for (size_t j = 0; j < D; j++) x[j] += (float)yd[j];
             }
         }
         if (m->cfg.curv_moe_experts > 0u) {
             wubu_moe_capture_set_layer((uint32_t)l);
             float moe_rr = 0.0f;
             if (m->cfg.hyp_rmsnorm != 0u)
-                hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1u, D, c,
+                hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, c,
                                 wubu_ball_norm_limit(&m->cfg));
             else
                 rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, m->cfg.fastpath);

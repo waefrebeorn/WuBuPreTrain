@@ -279,6 +279,9 @@ int wubu_cuda_memcpy_d2h(void *dst, const void *src, size_t bytes);
 int wubu_cuda_mobius_add_f32(const WuBuGpuBallConfig *cfg,
                              const float *u, const float *v, float *out,
                              size_t batch, size_t dim);
+int wubu_cuda_ball_memory_dist(const float *pts, const float *query,
+                              uint32_t n, uint32_t dim, float c,
+                              float *out_dist);
 int wubu_cuda_expmap0_f32(const WuBuGpuBallConfig *cfg,
                           const float *v, float *out, size_t batch, size_t dim);
 int wubu_cuda_logmap0_f32(const WuBuGpuBallConfig *cfg,
