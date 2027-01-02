@@ -153,6 +153,13 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss7.8140 valBPC5.6206 dom fineweb5.4968 wubu_val5.7444 tok/s2297 commit daa40e3 live step60072 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss7.5308 valBPC5.6206 dom fineweb5.4968 wubu_val5.7444 tok/s1202 commit2483589d live step60480 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss6.9396 valBPC5.6205 dom fineweb5.4967 wubu_val5.7443 tok/s486 commit4f034380 live step58336 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss7.1244 valBPC5.6206 dom fineweb5.4968 wubu_val5.7444 tok/s2287 commit afcd18cd live step58088 continuing
+- Hermes status (issue #2, informational): [blocked] handoff-cuda: allpush broke ckptload skip9 reset afcd107tip oldbin continual74/21 afcd95/0 buildgpu unresolved device_count trainer_step supportfix supported1 backendPASS parity99 trainer futex allpush496 afcd2295 resumed best57888 tr6.99 320 owner fix training
+- Hermes status (issue #2, informational): [blocked] handoff-cuda: resume best57888 afcd1464 steps no recover tr6.83 step59352 gn509 owner fix
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha6559bf16 step59112 trainloss6.9802 valBPC5.0745 dom fineweb4.9441 wubu_val5.2049 tok/s2288 commit afcd18cd live step59432 continuing
+- Hermes status (issue #2, informational): [blocked] handoff-cuda: CUDA trainer cannot run all-on live config unsupported ball-attention option attn_window/qk_norm; daemon GPU flags reverted CPU fallback training resumed step59113 tok424; owner CUDA support fix
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha6559bf16 step59112 trainloss7.0270 valBPC5.0745 dom fineweb4.9440 wubu_val5.2050 tok/s489 commit8916379a live step59512 continuing
+- Hermes status (issue #2, informational): [blocked] laptop-train-live-resume: cycle98 step59520 val spike6.9703 fw6.9824 auto rollback best5.2228 rollbacks11 lr damp7e-05 training continues CPU tok452; owner fix trainloss divergence
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -166,34 +173,34 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Fix failing gate P (editing src/wubu_llb.c, src/wubu_model.c)
 - Fix review findings: Hyperbolic tangent-space temporal convolution (editing src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_tconv.c, tests/test_wubu_tconv.c)
-- Fix failing gate Z (editing src/wubu_model.c, src/wubu_space.c, tests/test_ball_vae.c)
+- Fix failing gate Z (editing README.md, docs/MTP_MLA_SPEC.md, docs/RADIAL_TOWER.md, scripts/check_all_headers.sh, src/wubu_gpu_kernels.cu)
 - Wire the owner hyperbolic autoencoder as a shared-modality bottleneck (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/AUDIO_BANDS_KODAK.md)
-- Wire the existing WuBu mesh work-stealing pool into CPU reduction and batch partitioning (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_hive.h, include/wubu_hive_mesh.h)
-- Fix review findings: Merkle-sealed exact corpus deduplication and train/val contamination gate (editing README.md, docs/MERKLE_DEDUP.md, include/wubu_merkle.h, scripts/wubu_regression_eval.sh, src/wubu_main.c)
-- GPU quantized-slab residency cache with generation counters and LRU use clock (editing include/wubu_gpu_residency.h, include/wubu_model.h, src/wubu_gpu_residency.c, src/wubu_main.c, tests/test_gpu_residency.c)
+- GPU quantized-slab residency cache with generation counters and LRU use clock (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
 - Fix review findings: Wire owner Poincare barrier loss and curvature cosine annealing (editing README.md, docs/BALL_BARRIER_CURV_ANNEAL.md, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu)
-- Fix review findings: Wire owner linear-kernel attention for longer live context (editing include/wubu_linear_attn.h, include/wubu_model.h, src/wubu_linear_attn.c)
-- Wire WuBuHIVE word/group byte accounting and whole-group gate into BitBall and register stacking (editing Makefile, include/wubu_bitball.h, scripts/check_all_headers.sh, src/wubu_bitball.c, src/wubu_main.c)
-- Wire the existing WuBu mesh speculative tree verifier into MTP decode (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
-- Fix review findings: Tune the live ball-SSM attention interleaving at matched tokens
-- Fix review findings: Use owner CTW entropy model for checkpoint weight compression
-- Fix review findings: A/B owner hyperbolic Riemannian SGD with momentum for ball params (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, tests/test_ball_rsgd.c)
-- Fix review findings: Use owner geodesic vector quantization to pack embeddings/readout (editing .gitignore, README.md, docs/HYP_VQ_CODEBOOK.md, include/wubu_model.h, src/wubu_main.c)
+- Fix review findings: Wire owner linear-kernel attention for longer live context (editing include/wubu_linear_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_gpu_kernels.cu, src/wubu_linear_attn.c)
+- Fix review findings: Use owner CTW entropy model for checkpoint weight compression (editing README.md, docs/CTW_CHECKPOINT_CODEC.md, include/wubu_ctw_codec.h, include/wubu_ctw_context.h, src/wubu_ctw_codec.c)
 - Fix review findings: Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore
-- Fix review findings: Merkle-sharded checkpoint manifests with per-shard verification and resume
-- Fix review findings: Wire tag-lifecycle and frame-bump scratch arenas into the per-step training path (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/SCRATCH_ARENA.md)
+- Fix review findings: Merkle-sharded checkpoint manifests with per-shard verification and resume (editing include/wubu_ckpt_shard.h, scripts/wubu_hive_node.py, src/wubu_ckpt_shard.c, src/wubu_main.c, tests/test_ckpt_shard.c)
+- Fix review findings: Wire tag-lifecycle and frame-bump scratch arenas into the per-step training path (editing scripts/wubu_step_arena_ab.py, src/wubu_gpu_kernels.cu, src/wubu_gpu_train_loop.c, src/wubu_main.c, src/wubu_model.c)
+- Fix review findings: Population z-score loss anomaly gate wired as a configurable spike-rollback policy (editing README.md, docs/LOSS_GATE_ZSCORE.md, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_gpu_backend.c)
+- Cover remaining CUDA gaps Hermes reported
+- Follow up Hermes: handoff-cuda (editing Makefile, src/wubu_gpu_backend.h, src/wubu_gpu_kernels.cu, tests/test_all_designs_on.c, tests/test_cuda_all_on_support.c)
+- Fix review findings: Skill-weighted MTP head mixture using WuBuCore world_model aggregation (editing docs/MTP_SKILL_MIX.md, docs/NOW.md, include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
+- Goodhart metric-integrity audit over evaluation score streams (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
+- Fix review findings: Wire WuBuHIVE word/group byte accounting and whole-group gate into BitBall and register stacking (editing include/wubu_bitball.h, src/wubu_bitball.c, src/wubu_main.c, tests/test_bitball.c)
+- Fix review findings: Wire the existing WuBu mesh speculative tree verifier into MTP decode (editing Makefile, README.md, docs/NOW.md, docs/SPEC_TREE_DECODE.md, include/wubu_model.h)
 
 ## Recent results
-- swarm_l625_math_hyp_linear_attention_context: GOAL G1 | OUTCOME neutral | METRIC linear_attn_gate_checks_passed 0 -> 130 (worker-reported)
-- swarm_l629_math_ssm_attn_layer_schedule: GOAL G1 | OUTCOME infra | METRIC ssm_schedule_gate_checks 0 -> 16 (worker-reported)
-- swarm_l620_math_ball_barrier_curv_anneal: GOAL G1 | OUTCOME neutral | METRIC ball_barrier_curv_anneal_gate_checks 0 -> 27 (worker-reported)
-- swarm_l624_math_golden_fmatrix_fixed_mixer_fix: GOAL G1 | OUTCOME neutral | METRIC fmatrix_review_defects 4 -> 0 (worker-reported)
-- swarm_l651_math_pennychain_shard_manifest: GOAL G2 | OUTCOME win | METRIC shard_transport_corrupted_rejection_rate 0.0 -> 1.0 (worker-reported)
-- swarm_l650_math_core_decline_gate_loss: GOAL G1 | OUTCOME neutral | METRIC loss_gate_gate_checks 0 -> 81 (gate GA; GPU A/B queued needs-gpu) (worker-reported)
-- swarm_l638_math_ctw_checkpoint_compression: GOAL G3 | OUTCOME negative | METRIC ctw_disk_bytes_vs_zlib 0.0000 -> 1.0674 (worker-reported)
 - swarm_l648_math_core_world_model_mtp_skills: GOAL G3 | OUTCOME neutral | METRIC accepted_len_gain_pct 0.0 -> unmeasured (Gate GQ 0 -> 39 checks; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l647_math_hive_step_tagheap_frame: GOAL G3 | OUTCOME infra | METRIC step_arena_gate_checks 0 -> 127 (build+header gate green, GPU A/B queued) (worker-reported)
 - swarm_l630_math_hyp_vq_packed_readout: GOAL G3 | OUTCOME neutral | METRIC hyp_vq_embedding_params 44531 -> 40435 (d_model32, C=128; BPC A/B queued needs-gpu) (worker-reported)
+- swarm_l657_math_mesh_spec_tree_verify: GOAL G3 | OUTCOME neutral | METRIC spec_tree_decode_gate_checks 0 -> 59 (worker-reported)
+- swarm_l649_math_mesh_workstealing_reduce: GOAL G3 | OUTCOME infra | METRIC hive_partition_gate_checks 0 -> 2286 (host step-time A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l652_math_merkle_corpus_dedup_fix: GOAL G1 | OUTCOME win | METRIC merkle_gate_failures 5 -> 0 (worker-reported)
+- swarm_l658_math_ssm_attn_layer_schedule_fix: GOAL G1 | OUTCOME win | METRIC ssm_schedule_gate_defects_fixed 0 -> 6 (worker-reported)
+- swarm_l661_math_hyp_vq_packed_readout_fix: GOAL G3 | OUTCOME neutral | METRIC hyp_vq_test_pass 45 -> 50 (worker-reported)
+- swarm_l656_math_hive_pack_group_accounting: GOAL G3 | OUTCOME win | METRIC bitball_pack_unstacked_tail_elems 128 -> 0 (predicted-vs-measured err 0.000000 <= 1%) (worker-reported)
+- swarm_l660_math_riemannian_sgd_momentum_fix: GOAL G1 | OUTCOME infra | METRIC rsgd_review_defects 6 -> 0 (worker-reported)
 
 ## needs-gpu
 
