@@ -2553,6 +2553,86 @@ __global__ void wubu_t_ffn_act_bwd_kernel(const float *g, const float *up,
     }
 }
 
+/* --- Fibonacci F-matrix butterfly (fixed orthogonal 2x2 pair mixer) ------ */
+__device__ __forceinline__ void wubu_k_fmatrix_coeffs(int power,
+                                                      float *m00, float *m01,
+                                                      float *m10, float *m11)
+{
+    if (power & 1) {
+        *m00 = 0.6180339887498949f;   /* 1/phi */
+        *m01 = 0.7861513777574233f;   /* 1/sqrt(phi) */
+        *m10 = 0.7861513777574233f;
+        *m11 = -0.6180339887498949f;
+    } else {
+        *m00 = 1.0f; *m01 = 0.0f;
+        *m10 = 0.0f; *m11 = 1.0f;
+    }
+}
+
+/* out = res + gate * F^power * in applied on adjacent channel pairs. */
+__global__ void wubu_t_fmatrix_mix_fwd_kernel(const float *__restrict__ in,
+                                              const float *__restrict__ res,
+                                              float *__restrict__ out,
+                                              float gate, size_t rows, size_t dim,
+                                              int power)
+{
+    const size_t npairs = (dim + 1u) / 2u;
+    const size_t total = rows * npairs;
+    float m00 = 0.0f, m01 = 0.0f, m10 = 0.0f, m11 = 0.0f;
+    wubu_k_fmatrix_coeffs(power, &m00, &m01, &m10, &m11);
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = idx / npairs;
+        const size_t k = idx % npairs;
+        const size_t i0 = r * dim + 2u * k;
+        if (2u * k + 1u < dim) {
+            const double x0 = (double)in[i0];
+            const double x1 = (double)in[i0 + 1u];
+            const double r0 = res ? (double)res[i0] : 0.0;
+            const double r1 = res ? (double)res[i0 + 1u] : 0.0;
+            out[i0]      = (float)(r0 + (double)gate * (m00 * x0 + m01 * x1));
+            out[i0 + 1u] = (float)(r1 + (double)gate * (m10 * x0 + m11 * x1));
+        } else {
+            const double r0 = res ? (double)res[i0] : 0.0;
+            out[i0] = (float)(r0 + (double)gate * (double)in[i0]);
+        }
+    }
+}
+
+/* din = gate * F^power * dout (overwritten); dgate += sum(dout . F^power * in). */
+__global__ void wubu_t_fmatrix_mix_bwd_kernel(const float *__restrict__ in,
+                                              const float *__restrict__ dout,
+                                              float *__restrict__ din,
+                                              float *__restrict__ dgate,
+                                              float gate, size_t rows, size_t dim,
+                                              int power)
+{
+    const size_t npairs = (dim + 1u) / 2u;
+    const size_t total = rows * npairs;
+    float m00 = 0.0f, m01 = 0.0f, m10 = 0.0f, m11 = 0.0f;
+    wubu_k_fmatrix_coeffs(power, &m00, &m01, &m10, &m11);
+    double acc = 0.0;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = idx / npairs;
+        const size_t k = idx % npairs;
+        const size_t i0 = r * dim + 2u * k;
+        if (2u * k + 1u < dim) {
+            const double d0 = (double)dout[i0];
+            const double d1 = (double)dout[i0 + 1u];
+            din[i0]      = (float)((double)gate * (m00 * d0 + m01 * d1));
+            din[i0 + 1u] = (float)((double)gate * (m10 * d0 + m11 * d1));
+            const double x0 = (double)in[i0];
+            const double x1 = (double)in[i0 + 1u];
+            acc += d0 * (m00 * x0 + m01 * x1) + d1 * (m10 * x0 + m11 * x1);
+        } else {
+            din[i0] = (float)((double)gate * (double)dout[i0]);
+            acc += (double)dout[i0] * (double)in[i0];
+        }
+    }
+    if (dgate && acc != 0.0) atomicAdd(dgate, (float)acc);
+}
+
 /* --- top-k sparse FFN magnitude mask -------------------------------------- */
 __global__ void wubu_t_topk_mask_kernel(const float *m, unsigned char *mask,
                                         size_t rows, size_t cols, size_t k)
@@ -5946,6 +6026,9 @@ struct WuBuGpuTrainer {
     double *d_vae_mu, *d_vae_vnoise, *d_vae_xr;
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
+    int fmatrix_on;
+    uint32_t fmatrix_block, fmatrix_power;
+    size_t lo_fmatrix_gate;
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
     double shell_scale, shell_spread_lambda, shell_schedule_decay;
     uint32_t shell_schedule_warmup;
@@ -8161,10 +8244,20 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
             if (wubu_cuda_einstein_forward_host(tr, h, y, rows, (double)cval) != 0) return -1;
         }
 
-        cudaMemcpyAsync(x1, x_in, RD * sizeof(float), cudaMemcpyDeviceToDevice);
-        if (wubu_cuda_dev_gemm(y, w_out, x1, rows, D, D, false, true, D, D, D,
-                               1.0f, 1.0f) != 0) return -1;
-        if (wubu_cuda_mp2s_observe(tr, l, WUBU_MP2S_W_OUT, y, rows, D, 0) != 0) return -1;
+        if (tr->fmatrix_on && (uint32_t)l == tr->fmatrix_block) {
+            /* Fixed Fibonacci F-matrix butterfly replaces this block's output
+             * projection (identity-preserving residual init via the zero gate). */
+            const size_t fm_tot = rows * ((D + 1u) / 2u);
+            const float fm_gate = tr->d_params[base + tr->lo_fmatrix_gate];
+            wubu_t_fmatrix_mix_fwd_kernel<<<WUBU_CUDA_GRID(fm_tot, 256u), 256u>>>(
+                y, x_in, x1, fm_gate, rows, D, (int)tr->fmatrix_power);
+            if (cuda_launch_checked() != 0) return -1;
+        } else {
+            cudaMemcpyAsync(x1, x_in, RD * sizeof(float), cudaMemcpyDeviceToDevice);
+            if (wubu_cuda_dev_gemm(y, w_out, x1, rows, D, D, false, true, D, D, D,
+                                   1.0f, 1.0f) != 0) return -1;
+            if (wubu_cuda_mp2s_observe(tr, l, WUBU_MP2S_W_OUT, y, rows, D, 0) != 0) return -1;
+        }
 
         if (tr->delta_on) {
             const size_t R = tr->delta_R, DR = tr->delta_DR;
@@ -8920,11 +9013,21 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
         }
 
         /* w_out backward: dw_out = dx^T @ y ; dyt = dx @ w_out */
-        if (wubu_cuda_dev_gemm(tr->d_dx, y, tr->d_grad + base + tr->lo_w_out,
-                               D, D, rows, true, false, D, D, D, 1.0f, 0.0f) != 0) return -1;
-        if (wubu_cuda_mp2s_observe(tr, l, WUBU_MP2S_W_OUT, tr->d_dx, rows, D, 1) != 0) return -1;
-        if (wubu_cuda_dev_gemm(tr->d_dx, w_out, tr->d_dy,
-                               rows, D, D, false, false, D, D, D, 1.0f, 0.0f) != 0) return -1;
+        if (tr->fmatrix_on && (uint32_t)l == tr->fmatrix_block) {
+            const size_t fm_tot = rows * ((D + 1u) / 2u);
+            const float fm_gate = tr->d_params[base + tr->lo_fmatrix_gate];
+            wubu_t_fmatrix_mix_bwd_kernel<<<WUBU_CUDA_GRID(fm_tot, 256u), 256u>>>(
+                y, tr->d_dx, tr->d_dy,
+                tr->d_grad + base + tr->lo_fmatrix_gate,
+                fm_gate, rows, D, (int)tr->fmatrix_power);
+            if (cuda_launch_checked() != 0) return -1;
+        } else {
+            if (wubu_cuda_dev_gemm(tr->d_dx, y, tr->d_grad + base + tr->lo_w_out,
+                                   D, D, rows, true, false, D, D, D, 1.0f, 0.0f) != 0) return -1;
+            if (wubu_cuda_mp2s_observe(tr, l, WUBU_MP2S_W_OUT, tr->d_dx, rows, D, 1) != 0) return -1;
+            if (wubu_cuda_dev_gemm(tr->d_dx, w_out, tr->d_dy,
+                                   rows, D, D, false, false, D, D, D, 1.0f, 0.0f) != 0) return -1;
+        }
         if (tr->einstein_on && tr->d_ein_dy) {
             cudaMemcpyAsync(tr->d_ein_dy, tr->d_dy, RD * sizeof(float), cudaMemcpyDeviceToDevice);
         }
@@ -9386,6 +9489,10 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->lo_w_gate = m->lo_w_gate;
     tr->lo_w_up = m->lo_w_up;
     tr->lo_w_down = m->lo_w_down;
+    tr->fmatrix_on = (m->cfg.fmatrix_mix != 0u && m->lo_fmatrix_gate != SIZE_MAX) ? 1 : 0;
+    tr->fmatrix_block = m->cfg.fmatrix_mix_block;
+    tr->fmatrix_power = m->cfg.fmatrix_mix_power;
+    tr->lo_fmatrix_gate = m->lo_fmatrix_gate;
     tr->curv_router_on = 0;
     tr->curv_topk = 1;
     tr->curv_max = 0.5f;
