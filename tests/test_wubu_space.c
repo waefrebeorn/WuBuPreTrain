@@ -325,6 +325,23 @@ static void test_curvature_transport(void)
               fabs(num_c1 - dcf), fabs(num_c2 - dct));
     }
 
+    /* Documented default: max_bn2 <= 0 uses 1 - 1e-6 (not a disabled guard). */
+    {
+        const size_t d = 16u;
+        double x[16], y[16];
+        double n2 = 0.0;
+        for (size_t i = 0u; i < d; i++) { x[i] = 0.4 + 0.07 * (double)i; n2 += x[i] * x[i]; }
+        double s = sqrt((1.0 - 5e-7) / (c1 * n2));
+        for (size_t i = 0u; i < d; i++) x[i] *= s;
+        int rc = wubu_curvature_transport_fwd(c1, c2, x, y, 0.0, d);
+        double bn2 = 0.0;
+        for (size_t i = 0u; i < d; i++) bn2 += y[i] * y[i];
+        bn2 *= c2;
+        printf("    default guard max_bn2=0: c*bn2 = %.9f (<= %.9f)\n", bn2, 1.0 - 1e-6);
+        CHECK(rc == 0 && bn2 <= (1.0 - 1e-6) + 1e-12,
+              "default guard (max_bn2=0) enforces c*bn2=%.9f <= 1-1e-6", bn2);
+    }
+
     /* Out-of-ball source streams (all-on residual streams exceed the ball) are
      * compacted to the source boundary before the log map, and the backward
      * must differentiate that compaction exactly. */
