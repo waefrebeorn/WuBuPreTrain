@@ -194,6 +194,31 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l608_math_holographic_soul_echo_resume_fix: GOAL G5 | OUTCOME win | METRIC holo_accum_review_defects 8 -> 0 (worker-reported)
 
 ## needs-gpu
+
+Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
+
+- nest-descriptor-spread A/B (G1): implementation commit 8e70b80 (docs follow), control `--nest-descriptor-control` vs `--nest-descriptor`, seeds 42/43/44, 2,000,000 tokens/seed, per-domain val BPC + `wubu_efficiency_pareto.py` ledger. Exact command: `python3 scripts/wubu_nest_desc_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --domain wubu=data/wubu_val.txt --domain fineweb=val_fineweb_edu.txt --seeds 42,43,44 --tokens 2000000 --batch 16 --gpu-backend cuda --out checkpoints/nest_desc_ab/results.json --pareto` (then `python3 scripts/wubu_efficiency_pareto.py compare checkpoints/nest_desc_ab/control.s42.pareto.json checkpoints/nest_desc_ab/descriptor.s42.pareto.json --baseline 0`, same for s43/s44). Result: unmeasured (queued).
+- swarm_l455_port_f04bb42b: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0; ball_attn_tests 101/2 -> 103/0 (merge f04bb42b; fastpath AVX softmax underflow fix; gate manifest/orders aligned; CUDA build + link-check green)
+- swarm_l422_math_nest_scale_aware_maps_fix: GOAL G1 | OUTCOME neutral | METRIC exp_scale_reviewer_defects 4 -> 0 (worker-reported)
+- swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_checks_failing 6 -> 0 (worker-reported)
+- swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l393_math_nest_resonant_anisotropy_gate: GOAL G1 | OUTCOME neutral | METRIC nest_gate_unit_checks 30 -> 30 (gate FO; post-merge build+manifest green; GPU A/B queued in needs-gpu) (worker-reported)
+- swarm_l433_port_02375ec9: GOAL G5 | OUTCOME win | METRIC wubu_fast_build 0 -> 1 (worker-reported)
+- swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
+- swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
+- swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
+- swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
+- swarm_l450_audit_X_1798869773: GOAL G5 | OUTCOME infra | METRIC gate_X_rc 1 -> 0 (worker-reported)
+- swarm_l435_heal_port_redo: GOAL G5 | OUTCOME win | METRIC all_on_train_eval_gate_checks 0 -> 52 (worker-reported)
+- swarm_l439_audit_AU_1798865790: GOAL G5 | OUTCOME win | METRIC gate_AU_checks_passed 69 -> 70 (worker-reported)
+- swarm_l442_port_ceac527a: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l447_math_lorentz_hidden_layer: GOAL G1 | OUTCOME neutral | METRIC lorentz_branch_regression_checks 0 -> 28 (GPU A/B queued: docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l448_port_99f3f074: GOAL G5 | OUTCOME win | METRIC merge_build_errors 12 -> 0 (worker-reported)
+- swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
+- swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
+- complex-block query projection A/B (G3): commit 58965595 (`--complex-block 1` vs `--complex-block 0`, seeds 42/43/44, 2,000,896 tokens/seed, per-domain held-out BPC + `wubu_efficiency_pareto.py` latency/token and tok/s). Exact command: `python3 scripts/wubu_complex_block_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=val_fineweb_edu.txt --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --gpu-backend cuda --gpu-device 0 --out-dir checkpoints/complex_block_ab`. Win: BPC parity within +/-0.005 and >=10% lower projection latency/token, or exact parity tie with measured throughput win. Result: unmeasured (queued; no GPU in worker).
 - layer-transport CUDA A/B at commit f881a77 (RTX 5050, seeds 42/43/44, 977 steps x 64 batch x 64 ctx = 4,001,792 tokens per seed, identical seed init, per-domain held-out BPC on data/wubu_val.txt and FineWeb, plus efficiency ledger):
   `for s in 42 43 44; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 977 --batch 64 --workers 2 --seed $s --gpu-backend cuda --gpu-device 0 --save /tmp/base_$s.wubu; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 977 --batch 64 --workers 2 --seed $s --gpu-backend cuda --gpu-device 0 --layer-transport --save /tmp/transport_$s.wubu; ./wubu_fast --eval /tmp/base_$s.wubu --val data/wubu_val.txt --val-domains wubu_val:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt; ./wubu_fast --eval /tmp/transport_$s.wubu --val data/wubu_val.txt --val-domains wubu_val:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt; done`
   (the CPU launcher `scripts/wubu_layer_transport_ab.py` has no GPU flags; use the direct `wubu_fast --gpu-backend cuda --gpu-device 0` commands above, then run `scripts/wubu_efficiency_pareto.py measure` on the saved checkpoints for params/resident/disk/energy/latency).

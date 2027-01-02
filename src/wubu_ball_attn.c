@@ -1,4 +1,5 @@
 #include "wubu_ball_attn.h"
+#include "wubu_complex_block.h"
 #include "wubu_fastpath.h"
 #include "wubu_kernels.h"
 #include "wubu_space.h"
@@ -1613,6 +1614,12 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
         rc = WBA_ERR_INVALID;
         goto cleanup;
     }
+    if (cfg->complex_q &&
+        wubu_complex_block_gemm_rows(T, D, D, cache->xn, D, cfg->complex_q,
+                                     cache->Uq, D, 1) != 0) {
+        rc = WBA_ERR_INVALID;
+        goto cleanup;
+    }
     if (!wba_finite_f32(cache->Uq, TD) || !wba_finite_f32(cache->Uk, TD) ||
         !wba_finite_f32(cache->Uv, TD)) {
         rc = WBA_ERR_NONFINITE;
@@ -2382,6 +2389,20 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
     if (wba_gemm(T, D, D, dUqF, false, w_q, false, dxn, false, &tcfg, NULL) != 0) return;
     if (wba_gemm(T, D, D, dUkF, false, w_k, false, dxn, true, &tcfg, NULL) != 0) return;
     if (wba_gemm(T, D, D, dUvF, false, w_v, false, dxn, true, &tcfg, NULL) != 0) return;
+    if (cfg->complex_q && cfg->d_complex_q) {
+        const size_t n_cw = wubu_complex_block_weight_count(D, D);
+        float *dwc = (n_cw > 0u) ? (float *)calloc(n_cw, sizeof(float)) : NULL;
+        if (dwc) {
+            if (wubu_complex_block_gemm_backward(T, D, D, cache->xn, D,
+                                                 dUqF, D, cfg->complex_q,
+                                                 dxn, 1, dwc, 0) != 0) {
+                free(dwc);
+                return;
+            }
+            for (size_t i = 0; i < n_cw; i++) cfg->d_complex_q[i] += (double)dwc[i];
+            free(dwc);
+        }
+    }
 
     /* ln_attn rmsnorm backward (accumulates into dx_acc) */
     wba_rmsnorm_bwd(cache->x, cache->ln_w, cache->rrms, dxn, dx_acc, d_ln_w, T, D);
@@ -2950,6 +2971,10 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
     wba_matvec(w_q, xn, uq, D, D);
     wba_matvec(w_k, xn, uk, D, D);
     wba_matvec(w_v, xn, uv, D, D);
+    if (cfg->complex_q &&
+        wubu_complex_block_gemm_rows(1u, D, D, xn, D, cfg->complex_q,
+                                     uq, D, 1) != 0)
+        return WBA_ERR_INVALID;
     if (!wba_finite_f32(uq, D) || !wba_finite_f32(uk, D) || !wba_finite_f32(uv, D))
         return WBA_ERR_NONFINITE;
     if (cfg->qk_norm) {

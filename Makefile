@@ -106,7 +106,7 @@ WUBU_SAN_KNOWN_DEFECTS            ?=
 
 SAN_ENV := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
-SRCS := src/wubu_plato_key.c src/wubu_hierarchy_spans.c src/wubu_plato_absorb.c src/wubu_euclidparam.c src/wubu_nest_merge.c src/wubu_shell_merge.c src/wubu_quat_interp.c src/wubu_nest_rot.c src/wubu_tangent_flow.c src/wubu_nest_desc.c src/wubu_nest_boundary.c src/wubu_register.c \
+SRCS := src/wubu_plato_key.c src/wubu_hierarchy_spans.c src/wubu_plato_absorb.c src/wubu_euclidparam.c src/wubu_nest_merge.c src/wubu_shell_merge.c src/wubu_quat_interp.c src/wubu_nest_rot.c src/wubu_tangent_flow.c src/wubu_nest_desc.c src/wubu_complex_block.c src/wubu_nest_boundary.c src/wubu_register.c \
         src/wubu_tiling.c src/wubu_space.c src/wubu_ball_linsep.c src/wubu_ball_memory.c src/wubu_sphere_layers.c src/wubu_hive.c src/wubu_ingest.c src/wubu_opt.c src/wubu_mp2s.c src/wubu_loxorel.c src/wubu_huginn.c src/wubu_llb.c \
         src/wubu_curv_router.c src/wubu_radial_tower.c src/wubu_pretrain.c src/wubu_bench.c src/wubu_ball_attn.c src/wubu_attn_entropy.c src/wubu_multihop.c src/wubu_omni.c src/wubu_bands.c src/wubu_kodak.c src/wubu_omni_canvas.c src/wubu_vision.c src/wubu_codec.c src/wubu_kvfs.c \
         src/wubu_kvfs_pager.c src/wubu_kv_recall.c src/wubu_rlvr.c src/wubu_rl_curriculum.c src/wubu_live_rl.c src/wubu_continual_train.c src/wubu_hebb_mem.c src/wubu_hyper_rl.c src/wubu_nemo_gym.c src/wubu_aether_sync.c src/wubu_kernels.c src/wubu_model.c \

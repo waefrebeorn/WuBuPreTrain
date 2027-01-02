@@ -60,6 +60,10 @@ typedef struct {
     int      hyp_kv_cache;     /* 1 = full-history Poincare KV cache over all retained tokens */
     double   hyp_kv_tau;       /* >0 = fixed score temperature; <=0 = learned per-head 1/beta */
     uint32_t hyp_kv_cap;       /* retained tokens per head (0 = attn_window) */
+    /* Fused 2x2 complex-block query projection residual (NULL = off).  The
+     * structured weight has D*D/2 floats in wubu_complex_block layout. */
+    const float *complex_q;
+    double      *d_complex_q;
 } WuBuBallAttnCfg;
 
 /* Per-head attention entropy + Frobenius uniformity telemetry.
