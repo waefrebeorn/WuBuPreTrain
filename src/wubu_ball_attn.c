@@ -1063,6 +1063,63 @@ static void wba_midpoint_bwd(double c, const double *const *pts, const double *w
     }
 }
 
+/* ---------------- Value aggregation: tangent log_0 vs weighted gyromidpoint ----
+ * The gyromidpoint path is the Klein-Poincare Einstein midpoint in wba_midpoint_*
+ * (identical to the WuBuMath gyromidpoint contract, docs/MATH_GAP_MAP.md).
+ * The tangent path keeps the matched control: each value is pushed to the
+ * tangent space at the origin, averaged there, and exp_0'd back for the
+ * on-ball bookkeeping (the cached y is the tangent average itself). */
+static void wba_agg_fwd(const WuBuBallAttnCfg *cfg, double c,
+                        const double *const *vp, const double *w, int n,
+                        double *mP, double *y, size_t d)
+{
+    if (!cfg || cfg->agg_gyromid) {
+        wba_midpoint_fwd(c, vp, w, n, mP, d);
+        wubu_log_map_zero(c, mP, y, d);
+        return;
+    }
+    for (size_t j = 0; j < d; j++) y[j] = 0.0;
+    for (int i = 0; i < n; i++) {
+        double u[WBA_STACK_D];
+        wubu_log_map_zero(c, vp[i], u, d);
+        for (size_t j = 0; j < d; j++) y[j] += w[i] * u[j];
+    }
+    wubu_exp_map_zero(c, y, mP, d);
+    (void)wba_clamp_ball_point(c, mP, d);
+}
+
+static void wba_agg_bwd(const WuBuBallAttnCfg *cfg, double c,
+                        const double *const *vp, const double *w, int n,
+                        const double *dyt, const double *mP_row,
+                        double *const *dvp, double *dp, double *dc_acc, size_t d)
+{
+    if (!cfg || cfg->agg_gyromid) {
+        double dmP[WBA_STACK_D];
+        double dc_log = 0.0;
+        if (mP_row) {
+            wubu_log_map_zero_bwd(c, mP_row, dyt, dmP, &dc_log, d);
+        } else {
+            for (size_t j = 0; j < d; j++) dmP[j] = dyt[j];
+        }
+        *dc_acc += dc_log;
+        for (int i = 0; i < n; i++) dp[i] = 0.0;
+        wba_midpoint_bwd(c, vp, w, n, dmP, dvp, dp, dc_acc, d);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        double u[WBA_STACK_D];
+        double du[WBA_STACK_D];
+        double dc_log = 0.0;
+        wubu_log_map_zero(c, vp[i], u, d);
+        double dot = 0.0;
+        for (size_t j = 0; j < d; j++) dot += dyt[j] * u[j];
+        dp[i] = dot;
+        wubu_log_map_zero_bwd(c, vp[i], dyt, du, &dc_log, d);
+        *dc_acc += w[i] * dc_log;
+        for (size_t j = 0; j < d; j++) dvp[i][j] += w[i] * du[j];
+    }
+}
+
 /* ---------------- Smooth squared Poincare geodesic distance score ---------------- */
 static double wba_geo_score_fwd(double c, double beta, const double *q,
                                 const double *k, size_t d)
@@ -1638,20 +1695,18 @@ static int wba_forward_core(const WuBuBallAttnCfg *cfg,
                         for (size_t j = 0; j < DH; j++) yt[j] += (float)(pw[i] * vp[i][j]);
                     }
                 } else {
-                    double mP_t[WBA_STACK_D];
-                    wba_midpoint_fwd(c_h, vp, pw, nslots, mP_t, DH);
+                    double mP_t[WBA_STACK_D], yh[WBA_STACK_D];
+                    wba_agg_fwd(cfg, c_h, vp, pw, nslots, mP_t, yh, DH);
                     double mn2 = 0.0;
                     for (size_t j = 0; j < DH; j++) {
-                        if (!isfinite(mP_t[j])) { rc = WBA_ERR_NONFINITE; goto cleanup; }
+                        if (!isfinite(mP_t[j]) || !isfinite(yh[j])) {
+                            rc = WBA_ERR_NONFINITE;
+                            goto cleanup;
+                        }
                         mn2 += mP_t[j] * mP_t[j];
-                    }
-                    if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
-                    double yh[WBA_STACK_D];
-                    wubu_log_map_zero(c_h, mP_t, yh, DH);
-                    for (size_t j = 0; j < DH; j++) {
-                        if (!isfinite(yh[j])) { rc = WBA_ERR_NONFINITE; goto cleanup; }
                         cache->y[t * D + h * DH + j] = (float)yh[j];
                     }
+                    if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
                 }
             }
         }
@@ -1784,16 +1839,7 @@ static void wba_row_bwd(const WuBuBallAttnCfg *cfg, int euc, int nslots,
         return;
     }
 
-    double dmP[WBA_STACK_D];
-    double dc_log = 0.0;
-    if (mp_row) {
-        wubu_log_map_zero_bwd(c_h, mp_row, dyt, dmP, &dc_log, (size_t)DH);
-    } else {
-        for (size_t j = 0; j < DH; j++) dmP[j] = dyt[j];
-    }
-    *dc_acc += dc_log;
-    for (int i = 0; i < nslots; i++) dp[i] = 0.0;
-    wba_midpoint_bwd(c_h, vp, prow, nslots, dmP, dvp, dp, dc_acc, DH);
+    wba_agg_bwd(cfg, c_h, vp, prow, nslots, dyt, mp_row, dvp, dp, dc_acc, DH);
 
     double sum_pdp = 0.0;
     for (int i = 0; i < nslots; i++) sum_pdp += prow[i] * dp[i];
@@ -2962,17 +3008,31 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
             }
         } else {
             double mK[WBA_STACK_D], mP_t[WBA_STACK_D], S = 0.0;
-            wba_midpoint_accum(pv_h, DHp, pw, nslots, DH, c_h, mK, &S);
-            wba_midpoint_finish(c_h, mK, S, mP_t, DH);
+            double y_t[WBA_STACK_D];
+            if (cfg->agg_gyromid) {
+                wba_midpoint_accum(pv_h, DHp, pw, nslots, DH, c_h, mK, &S);
+                wba_midpoint_finish(c_h, mK, S, mP_t, DH);
+                for (size_t j = 0; j < DH; j++) {
+                    if (!isfinite(mP_t[j])) return WBA_ERR_NONFINITE;
+                }
+                wubu_log_map_zero(c_h, mP_t, y_t, DH);
+            } else {
+                for (size_t j = 0; j < DH; j++) y_t[j] = 0.0;
+                for (int i = 0; i < nslots; i++) {
+                    double u[WBA_STACK_D];
+                    wubu_log_map_zero(c_h, pv_h + (size_t)i * DHp, u, DH);
+                    for (size_t j = 0; j < DH; j++) y_t[j] += pw[i] * u[j];
+                }
+                wubu_exp_map_zero(c_h, y_t, mP_t, DH);
+                (void)wba_clamp_ball_point(c_h, mP_t, DH);
+            }
             double mn2 = 0.0;
             for (size_t j = 0; j < DH; j++) {
-                if (!isfinite(mP_t[j])) return WBA_ERR_NONFINITE;
+                if (!isfinite(mP_t[j]) || !isfinite(y_t[j])) return WBA_ERR_NONFINITE;
                 mn2 += mP_t[j] * mP_t[j];
+                yh[h * DH + j] = y_t[j];
             }
             if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
-            double y_t[WBA_STACK_D];
-            wubu_log_map_zero(c_h, mP_t, y_t, DH);
-            for (size_t j = 0; j < DH; j++) yh[h * DH + j] = y_t[j];
         }
     }
 
@@ -3616,24 +3676,17 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
                             yt[j] += (float)(pw[i] * vp[i][j]);
                 } else {
                     double mP_t[WBA_STACK_D], yh[WBA_STACK_D];
-                    wba_midpoint_fwd(c_h, vp, pw, (int)n_allowed, mP_t, DH);
+                    wba_agg_fwd(cfg, c_h, vp, pw, (int)n_allowed, mP_t, yh, DH);
                     double mn2 = 0.0;
                     for (size_t j = 0; j < DH; j++) {
-                        if (!isfinite(mP_t[j])) {
+                        if (!isfinite(mP_t[j]) || !isfinite(yh[j])) {
                             wubu_ball_attn_cache_free(cache);
                             return WBA_ERR_NONFINITE;
                         }
                         mn2 += mP_t[j] * mP_t[j];
-                    }
-                    if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
-                    wubu_log_map_zero(c_h, mP_t, yh, DH);
-                    for (size_t j = 0; j < DH; j++) {
-                        if (!isfinite(yh[j])) {
-                            wubu_ball_attn_cache_free(cache);
-                            return WBA_ERR_NONFINITE;
-                        }
                         yt[j] = (float)yh[j];
                     }
+                    if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
                 }
             }
         }

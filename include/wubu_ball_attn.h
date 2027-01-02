@@ -50,6 +50,7 @@ typedef struct {
     double   hop_tau;          /* hop softmax temperature (>0) */
     double   hop_geo_scale;    /* squared-distance weight (>=0) */
     double   hop_ball_limit;   /* >0 contracts the message output inside the ball */
+    int      agg_gyromid;      /* 0 = tangent-space log_0 value aggregation, 1 = exact weighted gyromidpoint */
 } WuBuBallAttnCfg;
 
 /* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */

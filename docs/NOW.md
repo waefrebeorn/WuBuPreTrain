@@ -143,6 +143,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.9343 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2089 commit976a54d4 live step61590 continuing
 - Hermes status (issue #2, informational): [blocked] laptop-train-live-resume: your d8fbc5d9 all-on resume migration turned tiny continual red77/17 grow shrink canary nan params same stale pins; owner align tests/fix nan; gate manifest registered 3f469573; training continues
 
+## needs-gpu
+
+- swarm-l396-math-gyromidpoint-attention (commit 0964809b): matched-token GPU A/B, ball-attention
+  value aggregation. Control `--ball-attn-agg tangent` vs treatment `--ball-attn-agg gyromid`
+  (default), seeds 42/43/44, 2,000,896 tokens/seed (steps 977 x batch 16 x ctx 128), same warm-start
+  checkpoint, held-out `data/wubu_val.txt` and the fixed FineWeb slice `data/val_fineweb_edu.txt`.
+  Exact command (RTX 5050, Hermes):
+  `python3 scripts/wubu_ball_attn_agg_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=data/val_fineweb_edu.txt --checkpoint checkpoints/wubu.wubu --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --out-dir /tmp/ball_attn_agg_ab`
+  The script passes `--ball-attn-agg tangent` to the baseline arm and `--ball-attn-agg gyromid` to the
+  treatment arm and logs per-domain BPC plus params, resident bytes, disk bytes, energy/token and
+  latency/token via `scripts/wubu_efficiency_pareto.py`. Win: mean paired BPC delta (gyromid - tangent)
+  <= -0.010, 95% paired CI upper < 0, worst domain <= +0.010 BPC, max_bn2 < 0.95, no Pareto regression
+  at matched tokens/params/seeds. Reported honestly; BPC is not a keep/drop gate (`docs/BALL_ATTN_AGG.md`).
+
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
@@ -208,6 +222,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
   worktree — no nvcc).
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
+- swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_gyromid_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
 - swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
 - swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
 - swarm_l366_bytepatch_allon_diverge: GOAL G5 | OUTCOME win | METRIC bytepatch_raw_step1_grad_norm 1.36e13 -> 3.19 (worker-reported)

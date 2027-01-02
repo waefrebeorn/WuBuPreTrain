@@ -1020,6 +1020,7 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
+- 2027-01-01: ball attention value aggregation defaults to the exact weighted gyromidpoint (`--ball-attn-agg gyromid|tangent`, gate EJ, `docs/BALL_ATTN_AGG.md`).
 - 2027-01-01: THEORY_INVENTORY counts/status totals reconciled to the table (9 WIRED / 14 PARTIAL / 11 PRESENT-UNWIRED / 26 MISSING), conformal-clip and confidence-loss citations repointed to the real code, citations marked base-commit-relative, and the boundary K=0 control made capacity-matched; gated by `tests/test_theory_inventory.py`.
 - 2027-01-01: Gate AT instability fixture calibrates its rollback bound from the measured ball norm instead of a hardcoded `max_bn2=0.001` ([docs/LIVE_RL_FRONTIER.md](docs/LIVE_RL_FRONTIER.md)).
 - 2027-01-01: Gate CN (E_POINCARE) partial fix — `wubu_init` defaults `euclidparam_radius` (zeroed configs no longer fail closed with loss -1.0) and `tangent_beta` is threaded through the LLB interior integrator (seq fwd/bwd + step). `test_wubu_pretrain` failing CHECKs 16 -> 12 (docs/ALL_DESIGNS_ON.md).
