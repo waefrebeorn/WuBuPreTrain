@@ -1180,3 +1180,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: swarm-l530-port-0d3929b0, swarm-l494-port-a0ce0944-b2, swarm-l493-port-b5cc1358, swarm-l534-port-9f0bff28, swarm-l563-port-083e348e, swarm-l574-math-attention-entropy-guard-fix.
 - 2027-01-02: WuBuRegister f16 ladder consolidated into `include/wubu_f16_bits.h`; branchless fast encoder (all-2^32 verified) + runtime-dispatched 8-lane F16C widen/pack wired behind `--f16-register` (default ON; f16-quantized GEMM checked vs f16 reference in `test_wubu_tiling`), CPU A/B queued ([docs/REGISTER_KERNELS.md](docs/REGISTER_KERNELS.md)).
+- 2027-01-02: Gate FG green again: refreshed drifted `file:line` citations in `docs/math/SIGNAL_INVENTORY.md` and made the nested K-ball live-call check resolve the cited line instead of pinning a stale number.
