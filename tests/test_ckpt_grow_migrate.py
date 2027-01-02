@@ -673,6 +673,15 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         cp = self._steps("opt_migrate_bad", ["--resume", bad_ckpt, "--steps", "1"])
         self.assertNotEqual(cp.returncode, 0, cp.stdout[-2000:] + cp.stderr[-2000:])
 
+    def test_save_creates_missing_parent_directories(self):
+        nested = self.dir / "missing_parent" / "deeper" / "saved.wubu"
+        self.assertFalse(nested.parent.exists())
+        cp = self._steps("missing_parent", ["--steps", "1", "--save", str(nested)])
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
+        self.assertTrue(nested.is_file())
+        info = TOOL.parse_wubu_checkpoint(str(nested))
+        self.assertTrue(info["healthy"], info["errors"])
+
     def test_legacy_checkpoint_without_flow_tensors_loads_full(self):
         grown = str(self.dir / "flow_src.wubu")
         legacy = str(self.dir / "flow_legacy.wubu")
@@ -684,7 +693,7 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
             for prefix in ("opt.m.", "opt.v."):
                 if base.startswith(prefix):
                     base = base[len(prefix) :]
-            return base in ("flow_w", "flow_b", "flow_wt") or base.endswith(
+            return base in ("flow_w", "flow_b", "flow_wt", "mobius_proj") or base.endswith(
                 ".tangent_flow"
             )
 
@@ -703,8 +712,9 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         self.assertEqual(ev.returncode, 0, log[-2000:])
         self.assertIn("legacy checkpoint lacks ball-flow tensors", log)
         self.assertIn("legacy checkpoint lacks tangent-flow tensors", log)
-        # 3 ball-flow weights + 1 layer x 1 tangent-flow block.
-        weight_count = len(_weight_tensor_names(info)) + 3 + 1
+        self.assertIn("legacy checkpoint lacks mobius-proj tensor", log)
+        # 3 ball-flow weights + 1 layer x 1 tangent-flow block + 1 mobius_proj.
+        weight_count = len(_weight_tensor_names(info)) + 3 + 1 + 1
         self.assertTrue(_full_load(log, weight_count), log[-2000:])
 
     def test_rollback_archive_is_collision_safe(self):

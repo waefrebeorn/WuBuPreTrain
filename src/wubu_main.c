@@ -352,6 +352,8 @@ typedef struct {
     double         llb_stem_r0;
     bool           has_layer_transport;
     bool           layer_transport;
+    bool           has_f16_register;
+    bool           f16_register;
     bool           has_tangent_flow;
     int            tangent_flow;
     bool           has_tangent_flow_rank;
@@ -407,6 +409,10 @@ typedef struct {
     double         attn_entropy_floor;
     bool           has_attn_entropy_weight;
     double         attn_entropy_weight;
+    bool           has_attn_specnorm;
+    double         attn_specnorm;
+    bool           has_attn_specnorm_iters;
+    int            attn_specnorm_iters;
     const char    *ssm_layers_spec;
     bool           has_ball_flow_weight;
     double         ball_flow_weight;
@@ -497,6 +503,7 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_llb_q_max)        cfg->llb_q_max      = (float)o->llb_q_max;
     if (o->has_llb_stem_r0)      cfg->llb_stem_r0    = (float)o->llb_stem_r0;
     if (o->has_layer_transport)  cfg->layer_transport = o->layer_transport ? 1u : 0u;
+    if (o->has_f16_register)     cfg->f16_register   = o->f16_register ? 1u : 0u;
     if (o->has_tangent_flow)     cfg->tangent_flow = (uint32_t)o->tangent_flow;
     if (o->has_tangent_flow_rank) cfg->tangent_flow_rank = (uint32_t)o->tangent_flow_rank;
     if (o->has_tangent_flow_gain) cfg->tangent_flow_gain = (float)o->tangent_flow_gain;
@@ -525,6 +532,9 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_huginn_bridge_angle) cfg->huginn_bridge_angle = (float)o->huginn_bridge_angle;
     if (o->has_attn_entropy_floor)  cfg->attn_entropy_floor  = (float)o->attn_entropy_floor;
     if (o->has_attn_entropy_weight) cfg->attn_entropy_weight = (float)o->attn_entropy_weight;
+    if (o->has_attn_specnorm)       cfg->attn_specnorm       = (float)o->attn_specnorm;
+    if (o->has_attn_specnorm_iters && o->attn_specnorm_iters > 0)
+        cfg->attn_specnorm_iters = (uint32_t)o->attn_specnorm_iters;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
     if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
     if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
@@ -551,12 +561,16 @@ typedef struct {
     int      has_mla_rank, has_mla_rope_dim;
     int      has_ball_hops, has_ball_hop_window, has_ball_hop_tau, has_ball_hop_geo;
     int      has_attn_agg;
+    int      has_hyp_kv_cache, has_hyp_kv_tau, has_hyp_kv_cap;
     uint32_t window;
     float    c_init, c_min, c_max, temp, tbeta, nest_decay;
     uint32_t mla_rank, mla_rope_dim;
     uint32_t ball_hops, ball_hop_window;
     float    ball_hop_tau, ball_hop_geo;
     uint32_t attn_agg;
+    uint32_t hyp_kv_cache;
+    float    hyp_kv_tau;
+    uint32_t hyp_kv_cap;
 } WuBuAttnOverrides;
 
 static int any_attn_override(const WuBuAttnOverrides *o)
@@ -565,7 +579,8 @@ static int any_attn_override(const WuBuAttnOverrides *o)
            o->has_temp || o->has_tbeta || o->has_nest_decay ||
            o->has_mla_rank || o->has_mla_rope_dim ||
            o->has_ball_hops || o->has_ball_hop_window ||
-           o->has_ball_hop_tau || o->has_ball_hop_geo || o->has_attn_agg;
+           o->has_ball_hop_tau || o->has_ball_hop_geo || o->has_attn_agg ||
+           o->has_hyp_kv_cache || o->has_hyp_kv_tau || o->has_hyp_kv_cap;
 }
 
 static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
@@ -584,6 +599,9 @@ static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
     if (o->has_ball_hop_tau) cfg->ball_hop_tau    = o->ball_hop_tau;
     if (o->has_ball_hop_geo) cfg->ball_hop_geo    = o->ball_hop_geo;
     if (o->has_attn_agg)   cfg->attn_agg          = o->attn_agg;
+    if (o->has_hyp_kv_cache) cfg->hyperbolic_kv_cache = o->hyp_kv_cache;
+    if (o->has_hyp_kv_tau)   cfg->hyperbolic_kv_tau   = o->hyp_kv_tau;
+    if (o->has_hyp_kv_cap)   cfg->hyperbolic_kv_cap   = o->hyp_kv_cap;
     if (cfg->mla_rank > 0u && cfg->attn_window == 0u) {
         cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
     }
@@ -3099,10 +3117,34 @@ static int omni_model_probe(const WuBuModel *model,
     return 0;
 }
 
+/* Parse "300,4000,10000,16000,0" (Hz, WUBU_BAND_COUNT comma-separated values;
+ * <= 0 means Nyquist) into hi_hz. */
+static int parse_band_edges(const char *s, double hi_hz[WUBU_BAND_COUNT])
+{
+    if (!s || !*s) return -1;
+    const char *p = s;
+    for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++) {
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p || !isfinite(v)) return -1;
+        hi_hz[b] = v;
+        p = end;
+        if (b + 1u < WUBU_BAND_COUNT) {
+            if (*p != ',') return -1;
+            p++;
+        }
+    }
+    if (*p != '\0') return -1;
+    return 0;
+}
+
 static int run_omni_bridge(const WuBuModel *model,
                            const char *wav_path, const char *rgb_path,
                            uint32_t patch_size, uint32_t quant_levels,
-                           uint32_t gen_tokens, double min_snr_db)
+                           uint32_t gen_tokens, double min_snr_db,
+                           int hpq_stages, int hpq_codewords,
+                           bool audio_bands, bool kodak_layout,
+                           const double *band_hi_hz)
 {
     if (!model || (!wav_path && !rgb_path)) return 1;
     const char *path = wav_path ? wav_path : rgb_path;
@@ -3115,7 +3157,11 @@ static int run_omni_bridge(const WuBuModel *model,
         bcfg.align_multiple = patch_size;
     }
     if (quant_levels > 0u) bcfg.quant_levels = quant_levels;
+    if (hpq_stages >= 0) bcfg.hpq_stages = (uint32_t)hpq_stages;
+    if (hpq_codewords >= 0) bcfg.hpq_codewords = (uint32_t)hpq_codewords;
     if (min_snr_db > 0.0) bcfg.min_snr_db = min_snr_db;
+    bcfg.audio_bands = audio_bands;
+    bcfg.kodak_layout = kodak_layout;
 
     size_t file_len = 0u;
     uint8_t *file_buf = read_entire_file(path, &file_len);
@@ -3137,6 +3183,11 @@ static int run_omni_bridge(const WuBuModel *model,
     if (wav_path) {
         WuBuZephyrCfg zc;
         wubu_zephyr_default_cfg(&zc);
+        zc.audio_bands = audio_bands;
+        zc.kodak_layout = kodak_layout;
+        if (band_hi_hz)
+            for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++)
+                zc.band_hi_hz[b] = band_hi_hz[b];
         n_tok = wubu_omni_wav_to_tokens(&bcfg, &zc, file_buf, file_len,
                                         model->cfg.vocab_size, tokens,
                                         token_cap, &br);
@@ -3173,14 +3224,25 @@ static int run_omni_bridge(const WuBuModel *model,
 
     printf("[WuBu Omni] {\"mode\":\"%s\",\"n_tokens\":%u,\"n_patches\":%u,"
            "\"rows\":%u,\"cols\":%u,\"patch_size\":%u,\"quant_levels\":%u,"
-           "\"quant_psnr_db\":%.4f,\"zephyr_snr_db\":%.4f,\"snr_ok\":%s,"
+           "\"quant_psnr_db\":%.4f,\"zephyr_snr_db\":%.4f,\"zephyr_corr\":%.6f,"
+           "\"audio_bands\":%s,\"kodak_layout\":%s,\"n_band_tokens\":%u,"
+           "\"snr_ok\":%s,"
+           "\"hpq_stages\":%u,\"hpq_codewords\":%u,\"hpq_distortion\":%.9g,"
+           "\"hpq_geodesic\":%.9g,\"hpq_bits_per_vector\":%.4f,"
+           "\"hpq_stream_bytes\":%.1f,\"hpq_eval_vectors\":%u,"
+           "\"hpq_heldout\":%s,"
            "\"logits_finite\":%s,\"logit_min\":%.6f,\"logit_max\":%.6f,"
            "\"logit_mean\":%.6f,\"mean_token_logprob\":%.6f,"
            "\"top1_token\":%u,\"top1_prob\":%.6f,\"top1_logprob\":%.6f,"
            "\"entropy\":%.6f,\"logits_parity_max_abs\":%.9g,\"gen_tokens\":[",
            mode, br.n_tokens, br.n_patches, br.rows, br.cols, br.patch_size,
-           br.quant_levels, br.quant_psnr_db, br.zephyr_snr_db,
+           br.quant_levels, br.quant_psnr_db, br.zephyr_snr_db, br.zephyr_corr,
+           audio_bands ? "true" : "false", kodak_layout ? "true" : "false",
+           br.n_band_tokens,
            br.snr_ok ? "true" : "false",
+           br.hpq_stages, br.hpq_codewords, br.hpq_distortion,
+           br.hpq_geodesic, br.hpq_bits_per_vector, br.hpq_stream_bytes,
+           br.hpq_eval_vectors, br.hpq_heldout ? "true" : "false",
            mr.logits_finite ? "true" : "false",
            mr.logit_min, mr.logit_max, mr.logit_mean, mr.mean_token_logprob,
            mr.top1_token, mr.top1_prob, mr.top1_logprob, mr.entropy,
@@ -3220,15 +3282,17 @@ static void print_usage(const char *prog)
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--geodesic-decode] [--geodesic-curv C] [--geodesic-tau F] [--geodesic-tau-min F] [--geodesic-tau-max F] [--geodesic-max-dist2 F]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
-           "             [--curv-moe-experts E] [--curv-moe-topk K] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
+           "             [--curv-moe-experts E] [--curv-moe-topk K] [--curv-moe-hidden F] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--mla-rank R] [--mla-rope-dim D]  (DeepSeek-style latent KV cache)\n"
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
-           "             [--attn-entropy-floor F] [--attn-entropy-weight W]  (attention entropy collapse guard)\n"
+           "             [--attn-entropy-floor F] [--attn-entropy-weight W|--attn-entropy-lambda L]  (attention entropy collapse guard)\n"
+           "             [--attn-specnorm SIGMA] [--attn-specnorm-iters K]  (sigmaReparam spectral cap on W_q/W_k)\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
            "             [--ball-attn-agg tangent|gyromid]\n"
+           "             [--hyperbolic-kv-cache 0|1] [--hyperbolic-kv-tau T] [--hyperbolic-kv-cap N]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C] [--nested-balls K]\n"
@@ -3259,6 +3323,7 @@ static void print_usage(const char *prog)
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--no-riem-embed-adam] [--curriculum]\n"
+           "             [--f16-register|--no-f16-register]\n"
            "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
            "             [--block-probe] [--block-probe-steps N] [--block-probe-dist-min F]\n"
            "             [--block-probe-tol F] [--block-probe-seq-len N] [--block-probe-seed N]\n"
@@ -3348,7 +3413,10 @@ static void print_usage(const char *prog)
            "             [--repeat-window N] [--repeat-penalty F] [--frequency-penalty F]\n"
            "             [--ngram-ban N] [--drift-clip F] [--drift-interval N]\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
-           "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
+           "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n"
+           "             [--audio-bands|--no-audio-bands] [--kodak-layout|--no-kodak-layout]\n"
+           "             [--band-edges b0,b1,b2,b3,b4] (Hz, 0 = Nyquist)\n"
+           "             %s --audio-tokens-wav <in.wav> [--audio-tokens-out <tok.bin>] (standalone audio tokens)\n", prog, prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
            "             [--bitball-group-size G] [--bitball-threshold-ratio R] [--bitball-repeats N] [--bitball-batch N]\n"
            "             %s --eval-bitball <out.wbb> [--val <val.txt>] [--bitball-repeats N] [--bitball-batch N]\n", prog, prog);
@@ -5642,6 +5710,13 @@ static int run_omni_unify_mode(uint64_t seed)
            "video=%u action=%u json_ok=%d rc=%d\n",
            h.n_steps, ntok, h.n_text_items, h.n_image_items, h.n_audio_items,
            h.n_video_items, h.n_action_items, jrc == 0 ? 1 : 0, rc);
+    {
+        uint32_t stf = 0u, stc = 0u;
+        double stmse = 0.0;
+        (void)wubu_omni_live_st_nest_stats(&h, &stf, &stc, &stmse);
+        printf("[WuBu OMNI-UNIFY ST-NEST] on=%d frames=%u calls=%u next_frame_mse=%.5f\n",
+               h.st_nest_on, stf, stc, stmse);
+    }
     wubu_omni_live_free(&h);
     return (rc == 0 && jrc == 0 && ntok > 0u) ? 0 : 1;
 }
@@ -6034,6 +6109,8 @@ int main(int argc, char **argv)
     const char *omni_rgb_path = NULL;
     uint32_t    omni_patch_size = 0u;
     uint32_t    omni_quant_levels = 0u;
+    int         omni_hpq_stages = -1;
+    int         omni_hpq_codewords = -1;
     uint32_t    omni_gen_tokens = 8u;
     double      omni_min_snr_db = 0.0;
     bool        stdin_jsonl  = false;
@@ -6134,6 +6211,7 @@ int main(int argc, char **argv)
     bool   hyp_rope = false;
     int    radial_tower_cli = -1;
     uint32_t radial_tower_levels_cli = 0u;
+    int    complex_block_cli = -1;
     double attn_score_softcap = 0.0;
     bool   has_attn_score_softcap = false;
     bool   head_gate = false;
@@ -6160,6 +6238,7 @@ int main(int argc, char **argv)
     int    ffn_topk = 0;
     uint32_t curv_moe_experts = 0u;
     uint32_t curv_moe_topk = 0u;
+    uint32_t curv_moe_hidden = 0u;
     bool   curv_moe_euclid = false;
     float  curv_moe_temp = 1.0f;
     float  curv_moe_balance = 0.0f;
@@ -6292,6 +6371,12 @@ int main(int argc, char **argv)
     bool   spec_mtp         = false;
     bool   omni_vocab       = false;
     bool   zephyr_selftest  = false;
+    bool   audio_bands_cli  = true;
+    bool   kodak_layout_cli = true;
+    double band_edges_cli[WUBU_BAND_COUNT];
+    wubu_band_default_edges_hz(band_edges_cli);
+    const char *audio_tokens_wav = NULL;
+    const char *audio_tokens_out = NULL;
     bool   plato_key_selftest = false;
     const char *absorb_mother_seed_path = NULL;
     uint32_t absorb_row_offset = 0u;
@@ -6416,6 +6501,12 @@ int main(int argc, char **argv)
     uint32_t ball_hops_cli       = 0u;
     int      has_attn_agg        = 0;
     uint32_t attn_agg_cli        = 1u;
+    int      has_hyp_kv_cache    = 0;
+    int      has_hyp_kv_tau      = 0;
+    int      has_hyp_kv_cap      = 0;
+    uint32_t hyp_kv_cache_cli    = 1u;
+    double   hyp_kv_tau_cli      = 1.0;
+    uint32_t hyp_kv_cap_cli      = 0u;
     uint32_t ball_hop_window_cli = 1u;
     double   ball_hop_tau_cli    = 0.5;
     double   ball_hop_geo_cli    = 1.0;
@@ -7062,6 +7153,14 @@ int main(int argc, char **argv)
             int v = atoi(argv[++i]);
             if (v >= 2) omni_quant_levels = (uint32_t)v;
         }
+        else if (strcmp(argv[i], "--hpq-stages") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) omni_hpq_stages = v;
+        }
+        else if (strcmp(argv[i], "--hpq-codewords") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) omni_hpq_codewords = v;
+        }
         else if (strcmp(argv[i], "--omni-gen-tokens") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v >= 0) omni_gen_tokens = (uint32_t)v;
@@ -7070,6 +7169,19 @@ int main(int argc, char **argv)
             omni_min_snr_db = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
+        else if (strcmp(argv[i], "--audio-bands") == 0)                  audio_bands_cli = true;
+        else if (strcmp(argv[i], "--no-audio-bands") == 0)               audio_bands_cli = false;
+        else if (strcmp(argv[i], "--kodak-layout") == 0)                 kodak_layout_cli = true;
+        else if (strcmp(argv[i], "--no-kodak-layout") == 0)              kodak_layout_cli = false;
+        else if (strcmp(argv[i], "--band-edges") == 0 && i + 1 < argc) {
+            if (parse_band_edges(argv[++i], band_edges_cli) != 0) {
+                fprintf(stderr, "ERROR: --band-edges expects %u comma-separated Hz values\n",
+                        (unsigned)WUBU_BAND_COUNT);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--audio-tokens-wav") == 0 && i + 1 < argc) audio_tokens_wav = argv[++i];
+        else if (strcmp(argv[i], "--audio-tokens-out") == 0 && i + 1 < argc) audio_tokens_out = argv[++i];
         else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
         else if (strcmp(argv[i], "--absorb-mother-seed") == 0 && i + 1 < argc) absorb_mother_seed_path = argv[++i];
         else if (strcmp(argv[i], "--absorb-row-offset") == 0 && i + 1 < argc) absorb_row_offset = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -7139,6 +7251,13 @@ int main(int argc, char **argv)
             if (v > (int)WUBU_RADIAL_TOWER_LEARNED) v = (int)WUBU_RADIAL_TOWER_LEARNED;
             radial_tower_cli = v;
         }
+        else if (strcmp(argv[i], "--complex-block") == 0) {
+            complex_block_cli = 1;
+            if (i + 1 < argc &&
+                (strcmp(argv[i + 1], "0") == 0 || strcmp(argv[i + 1], "1") == 0))
+                complex_block_cli = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--no-complex-block") == 0)      complex_block_cli = 0;
         else if (strcmp(argv[i], "--radial-tower-levels") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v < 1) v = 1;
@@ -7243,6 +7362,10 @@ int main(int argc, char **argv)
             long v = atol(argv[++i]);
             curv_moe_topk = (v > 0) ? (uint32_t)v : 1u;
         }
+        else if (strcmp(argv[i], "--curv-moe-hidden") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            curv_moe_hidden = (v > 0) ? (uint32_t)v : 0u;
+        }
         else if (strcmp(argv[i], "--curv-moe-euclid") == 0) {
             curv_moe_euclid = true;
         }
@@ -7307,6 +7430,30 @@ int main(int argc, char **argv)
             ball_hop_geo_cli = atof(argv[++i]);
             has_ball_hop_geo = 1;
         }
+        else if (strcmp(argv[i], "--hyperbolic-kv-cache") == 0 && i + 1 < argc) {
+            hyp_kv_cache_cli = (uint32_t)atoi(argv[++i]);
+            has_hyp_kv_cache = 1;
+        }
+        else if (strncmp(argv[i], "--hyperbolic-kv-cache=", 22) == 0) {
+            hyp_kv_cache_cli = (uint32_t)atoi(argv[i] + 22);
+            has_hyp_kv_cache = 1;
+        }
+        else if (strcmp(argv[i], "--hyperbolic-kv-tau") == 0 && i + 1 < argc) {
+            hyp_kv_tau_cli = atof(argv[++i]);
+            has_hyp_kv_tau = 1;
+        }
+        else if (strncmp(argv[i], "--hyperbolic-kv-tau=", 20) == 0) {
+            hyp_kv_tau_cli = atof(argv[i] + 20);
+            has_hyp_kv_tau = 1;
+        }
+        else if (strcmp(argv[i], "--hyperbolic-kv-cap") == 0 && i + 1 < argc) {
+            hyp_kv_cap_cli = (uint32_t)atoi(argv[++i]);
+            has_hyp_kv_cap = 1;
+        }
+        else if (strncmp(argv[i], "--hyperbolic-kv-cap=", 20) == 0) {
+            hyp_kv_cap_cli = (uint32_t)atoi(argv[i] + 20);
+            has_hyp_kv_cap = 1;
+        }
         else if (strcmp(argv[i], "--ball-attn-agg") == 0 && i + 1 < argc) {
             const char *mode = argv[++i];
             if (strcmp(mode, "tangent") == 0) attn_agg_cli = 0u;
@@ -7355,10 +7502,20 @@ int main(int argc, char **argv)
             pretrain_ov.attn_entropy_floor = atof(argv[++i]);
             pretrain_ov.has_attn_entropy_floor = true;
         }
-        else if (strcmp(argv[i], "--attn-entropy-weight") == 0 && i + 1 < argc) {
+        else if ((strcmp(argv[i], "--attn-entropy-weight") == 0 ||
+                  strcmp(argv[i], "--attn-entropy-lambda") == 0) && i + 1 < argc) {
             pretrain_ov.attn_entropy_weight = atof(argv[++i]);
             if (pretrain_ov.attn_entropy_weight < 0.0) pretrain_ov.attn_entropy_weight = 0.0;
             pretrain_ov.has_attn_entropy_weight = true;
+        }
+        else if (strcmp(argv[i], "--attn-specnorm") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_specnorm = atof(argv[++i]);
+            if (pretrain_ov.attn_specnorm < 0.0) pretrain_ov.attn_specnorm = 0.0;
+            pretrain_ov.has_attn_specnorm = true;
+        }
+        else if (strcmp(argv[i], "--attn-specnorm-iters") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_specnorm_iters = atoi(argv[++i]);
+            pretrain_ov.has_attn_specnorm_iters = true;
         }
         else if (strcmp(argv[i], "--z-loss") == 0 && i + 1 < argc) {
             pretrain_ov.z_loss = atof(argv[++i]);
@@ -7423,6 +7580,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--layer-transport") == 0) {
             pretrain_ov.layer_transport = true;
             pretrain_ov.has_layer_transport = true;
+        }
+        else if (strcmp(argv[i], "--f16-register") == 0) {
+            pretrain_ov.f16_register = true;
+            pretrain_ov.has_f16_register = true;
+        }
+        else if (strcmp(argv[i], "--no-f16-register") == 0) {
+            pretrain_ov.f16_register = false;
+            pretrain_ov.has_f16_register = true;
         }
         else if (strcmp(argv[i], "--tangent-flow") == 0) {
             pretrain_ov.tangent_flow = 1;
@@ -8991,6 +9156,7 @@ int main(int argc, char **argv)
         if (has_ball_hop_geo) gpu_cfg.ball_hop_geo = (float)ball_hop_geo_cli;
         if (radial_tower_cli >= 0) gpu_cfg.radial_tower = (uint32_t)radial_tower_cli;
         if (radial_tower_levels_cli > 0u) gpu_cfg.radial_tower_levels = radial_tower_levels_cli;
+        if (complex_block_cli >= 0) gpu_cfg.complex_block = (uint32_t)complex_block_cli;
         apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
@@ -9084,6 +9250,12 @@ int main(int argc, char **argv)
     ao.ball_hop_geo      = (float)ball_hop_geo_cli;
     ao.has_attn_agg      = has_attn_agg;
     ao.attn_agg          = attn_agg_cli;
+    ao.has_hyp_kv_cache  = has_hyp_kv_cache;
+    ao.hyp_kv_cache      = hyp_kv_cache_cli;
+    ao.has_hyp_kv_tau    = has_hyp_kv_tau;
+    ao.hyp_kv_tau        = (float)hyp_kv_tau_cli;
+    ao.has_hyp_kv_cap    = has_hyp_kv_cap;
+    ao.hyp_kv_cap        = hyp_kv_cap_cli;
 
     WuBuScaleConfig scale_cfg;
     wubu_scale_config_default(&scale_cfg);
@@ -9349,7 +9521,7 @@ int main(int argc, char **argv)
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 geodesic_decode || has_geodesic_curv || has_geodesic_tau_init ||
                 has_geodesic_tau_min || has_geodesic_tau_max || has_geodesic_max_dist2 ||
-                has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u ||
+                has_ff || fast_silu || has_ffn_topk || curv_moe_experts > 0u || curv_moe_hidden > 0u ||
                 has_product_head_split || has_product_euc_curv || any_wave3_override(&w3) ||
                 lorentz_readout_flag || has_lorentz_curv || has_lorentz_mix_init ||
                 euclidparam_embed_flag >= 0 || euclidparam_readout_flag >= 0 ||
@@ -9399,6 +9571,20 @@ int main(int argc, char **argv)
                     ov.curv_moe_temp = curv_moe_temp;
                     ov.curv_moe_balance = curv_moe_balance;
                     ov.curv_moe_curv_init = curv_moe_curv;
+                }
+                if (curv_moe_hidden > 0u) {
+                    if (ov.curv_moe_experts < 2u) ov.curv_moe_experts = 2u;
+                    ov.curv_moe_hidden = curv_moe_hidden;
+                    ov.d_ff = (uint32_t)((size_t)ov.curv_moe_experts * (size_t)curv_moe_hidden);
+                }
+                if (has_ff && curv_moe_hidden == 0u && ov.curv_moe_hidden > 0u) {
+                    /* --ff on resume must keep d_ff == E*hidden: re-derive the
+                     * per-expert width from the new d_ff (or drop it when the
+                     * new width no longer divides evenly). */
+                    if (ov.curv_moe_experts >= 2u && (ov.d_ff % ov.curv_moe_experts) == 0u)
+                        ov.curv_moe_hidden = ov.d_ff / ov.curv_moe_experts;
+                    else
+                        ov.curv_moe_hidden = 0u;
                 }
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
@@ -9569,6 +9755,7 @@ int main(int argc, char **argv)
             if (hyp_rope) cfg.hyp_rope = 1u;
             if (radial_tower_cli >= 0) cfg.radial_tower = (uint32_t)radial_tower_cli;
             if (radial_tower_levels_cli > 0u) cfg.radial_tower_levels = radial_tower_levels_cli;
+            if (complex_block_cli >= 0) cfg.complex_block = (uint32_t)complex_block_cli;
             if (has_attn_score_softcap) cfg.attn_score_softcap = (float)attn_score_softcap;
             if (head_gate) cfg.head_gate = 1u;
             if (value_res) cfg.value_res = 1u;
@@ -9591,6 +9778,11 @@ int main(int argc, char **argv)
                 cfg.curv_moe_temp = curv_moe_temp;
                 cfg.curv_moe_balance = curv_moe_balance;
                 cfg.curv_moe_curv_init = curv_moe_curv;
+            }
+            if (curv_moe_hidden > 0u) {
+                if (cfg.curv_moe_experts < 2u) cfg.curv_moe_experts = 2u;
+                cfg.curv_moe_hidden = curv_moe_hidden;
+                cfg.d_ff = (uint32_t)((size_t)cfg.curv_moe_experts * (size_t)curv_moe_hidden);
             }
             if (mtp_tie_head) cfg.mtp_tie_head = 1u;
             if (patch_local_rec) cfg.patch_local_rec = 1u;
@@ -10967,9 +11159,57 @@ int main(int argc, char **argv)
         return (rep.needle_page_hit_topk && rep.crc_all_valid) ? 0 : 1;
     }
 
+    if (audio_tokens_wav) {
+        size_t flen = 0u;
+        uint8_t *fb = read_entire_file(audio_tokens_wav, &flen);
+        if (!fb) {
+            fprintf(stderr, "ERROR: cannot read %s\n", audio_tokens_wav);
+            return 1;
+        }
+        WuBuZephyrCfg zc;
+        wubu_zephyr_default_cfg(&zc);
+        zc.audio_bands = audio_bands_cli;
+        zc.kodak_layout = kodak_layout_cli;
+        for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++)
+            zc.band_hi_hz[b] = band_edges_cli[b];
+        WuBuOmniBridgeCfg bcfg;
+        wubu_omni_bridge_default_cfg(&bcfg, 256u);
+        bcfg.audio_bands = audio_bands_cli;
+        bcfg.kodak_layout = kodak_layout_cli;
+        uint32_t tokens[8192];
+        WuBuOmniBridgeReport br;
+        int n = wubu_omni_wav_to_tokens(&bcfg, &zc, fb, flen, 256u,
+                                        tokens, 8192u, &br);
+        free(fb);
+        if (n <= 0) {
+            fprintf(stderr, "ERROR: audio tokenization failed for %s\n",
+                    audio_tokens_wav);
+            return 1;
+        }
+        FILE *out = stdout;
+        if (audio_tokens_out) {
+            out = fopen(audio_tokens_out, "wb");
+            if (!out) {
+                fprintf(stderr, "ERROR: cannot write %s\n", audio_tokens_out);
+                return 1;
+            }
+        }
+        for (int i = 0; i < n; i++) fputc((int)(tokens[i] & 0xFFu), out);
+        if (audio_tokens_out) fclose(out);
+        fprintf(stderr, "[WuBu AudioTokens] n=%d band_tokens=%u snr=%.2f "
+                "corr=%.6f audio_bands=%d kodak_layout=%d\n",
+                n, br.n_band_tokens, br.zephyr_snr_db, br.zephyr_corr,
+                (int)audio_bands_cli, (int)kodak_layout_cli);
+        return 0;
+    }
+
     if (zephyr_selftest) {
         WuBuZephyrCfg zc;
         wubu_zephyr_default_cfg(&zc);
+        zc.audio_bands = audio_bands_cli;
+        zc.kodak_layout = kodak_layout_cli;
+        for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++)
+            zc.band_hi_hz[b] = band_edges_cli[b];
         size_t n_samp = (size_t)((float)zc.sample_rate * zc.duration_secs + 0.5f);
         float *ref = (float *)calloc(n_samp, sizeof(float));
         float *rec = (float *)calloc(n_samp, sizeof(float));
@@ -10981,16 +11221,35 @@ int main(int argc, char **argv)
                              0.25 * sin(2.0 * 3.141592653589793 * 880.0 * t) +
                              0.15 * sin(2.0 * 3.141592653589793 * 1760.0 * t));
         }
-        size_t nw = 0u;
-        WuBuZephyrHeader hdr;
-        int rc_e = wubu_zephyr_encode_rgb(&zc, ref, n_samp, tile);
-        int rc_h = wubu_zephyr_read_header(tile, zc.res, zc.header_h, zc.peak_bar_w, &hdr);
-        int rc_d = wubu_zephyr_decode_rgb(&zc, tile, rec, n_samp, &nw);
-        double snr = wubu_zephyr_snr_db(ref, rec, nw);
-        printf("[WuBuZephyr] res=%u sr=%u n_fft=%u hdr_valid=%d peak=%.4f snr_db=%.2f\n",
-               zc.res, hdr.sample_rate, hdr.n_fft, (int)hdr.valid, hdr.peak_amp, snr);
+        int ok = 1;
+        for (int arm = 0; arm < 2; arm++) {
+            WuBuZephyrCfg c = zc;
+            c.kodak_layout = (arm == 1);
+            size_t nw = 0u;
+            WuBuZephyrHeader hdr;
+            int rc_e = wubu_zephyr_encode_rgb(&c, ref, n_samp, tile);
+            int rc_h = wubu_zephyr_read_header(tile, c.res, c.header_h, c.peak_bar_w, &hdr);
+            int rc_d = wubu_zephyr_decode_rgb(&c, tile, rec, n_samp, &nw);
+            double snr = wubu_zephyr_snr_db(ref, rec, nw);
+            double corr = wubu_zephyr_corr(ref, rec, nw);
+            printf("[WuBuZephyr] layout=%s res=%u sr=%u n_fft=%u hdr_valid=%d "
+                   "peak=%.4f snr_db=%.2f corr=%.6f\n",
+                   arm ? "kodak" : "bitstream", c.res, hdr.sample_rate,
+                   hdr.n_fft, (int)hdr.valid, hdr.peak_amp, snr, corr);
+            if (rc_e != 0 || rc_h != 0 || rc_d != 0 || !hdr.valid || !(snr > 15.0))
+                ok = 0;
+        }
+        float be[5] = { 0 }, bn[5] = { 0 };
+        if (wubu_zephyr_band_energies(&zc, ref, n_samp, be, bn) == 0) {
+            printf("[WuBuZephyr] bands e=[%.4f %.4f %.4f %.4f %.4f] "
+                   "norm=[%.3f %.3f %.3f %.3f %.3f]\n",
+                   be[0], be[1], be[2], be[3], be[4],
+                   bn[0], bn[1], bn[2], bn[3], bn[4]);
+        } else {
+            ok = 0;
+        }
         free(ref); free(rec); free(tile);
-        return (rc_e == 0 && rc_h == 0 && rc_d == 0 && hdr.valid && snr > 15.0) ? 0 : 1;
+        return ok ? 0 : 1;
     }
 
     if (quantize_bitball_in && quantize_bitball_out) {
@@ -11043,6 +11302,7 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (any_attn_override(&ao)) apply_attn_overrides(&m.cfg, &ao);
         if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
         if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
         if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
@@ -11293,6 +11553,7 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (any_attn_override(&ao)) apply_attn_overrides(&m.cfg, &ao);
         if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
         if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
         if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
@@ -11430,7 +11691,10 @@ int main(int argc, char **argv)
         if (omni_wav_path || omni_rgb_path) {
             int rc = run_omni_bridge(&m, omni_wav_path, omni_rgb_path,
                                      omni_patch_size, omni_quant_levels,
-                                     omni_gen_tokens, omni_min_snr_db);
+                                     omni_gen_tokens, omni_min_snr_db,
+                                     omni_hpq_stages, omni_hpq_codewords,
+                                     audio_bands_cli, kodak_layout_cli,
+                                     band_edges_cli);
             wubu_free(&m);
             return rc;
         }

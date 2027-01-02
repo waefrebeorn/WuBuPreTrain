@@ -333,6 +333,8 @@
 
 - 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.
 
+- 2027-01-02: folded into main: swarm-l280-audit-R-1798743361 (a0ce0944; kept main's newer streaming/FFN-grow code, added last_pos_only aux guards + snr_db=inf parse; fixed header gate manifest drift).
+
 - 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
 
 - 2027-01-02: folded into main: carry/78e60a0650.
@@ -356,3 +358,12 @@
 - 2027-01-02: folded into main: carry/cb883728be.
 
 - 2027-01-02: folded into main: carry/b0b3b3656d.
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
+
+- 2027-01-02: folded into main: carry/1b7d8d9356.
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
+
+- 2027-01-02: folded into main: swarm-l530-port-0d3929b0, swarm-l494-port-a0ce0944-b2, swarm-l493-port-b5cc1358, swarm-l534-port-9f0bff28, swarm-l563-port-083e348e, swarm-l574-math-attention-entropy-guard-fix.
+
+- 2027-01-02: folded into main: carry/bf30e962, swarm-l581-math-f16-register-train-path-fix, swarm-l595-math-hyperbolic-residual-vq-fix, swarm-l597-math-hyperbolic-kv-cache-fix, swarm-l613-math-curv-moe-live-ffn-fix, swarm-l619-math-audio-band-perceptual-frontend-fix, swarm-l606-math-complex-2x2-block-gemm-fix, swarm-l542-port-cfb79221, swarm-l538-audit-EG-1798876472, swarm-l550-audit-FK-1798876465, swarm-l549-audit-FG-1798876460, swarm-l545-audit-FB-1798876460.

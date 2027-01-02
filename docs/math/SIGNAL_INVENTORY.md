@@ -18,7 +18,8 @@ CLI. Statuses use the same definitions as the parent map:
   live trainer or inference path.
 - **MISSING**: no equivalent implementation or live operation exists in this tree.
 
-Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 8, PARTIAL 13, PRESENT-UNWIRED 50, MISSING 1, contract proof 2, n/a 1.
+Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 9, PARTIAL 13, PRESENT-UNWIRED 49, MISSING 1, contract proof 2, n/a 1.
+Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 13, PARTIAL 13, PRESENT-UNWIRED 45, MISSING 1, contract proof 2, n/a 1.
 
 Quantum material is treated as plain real/complex linear algebra. No construct in `src/quantum` carries
 a measured language-model prior; the entries below are queued because they reduce to cheap fixed
@@ -32,7 +33,7 @@ transforms or structural matrices, not because of "quantum" branding.
 | Four Bell states in `C^4` | `WuBuMath/src/quantum/wubu_bell.c:5-14` | none | **PRESENT-UNWIRED** | Fixed orthonormal basis for paired 4-d channels; no measured prior. |
 | Word of 2x2 complex gates applied to a `C^2` state | `WuBuMath/src/quantum/wubu_braid_apply.c:3-11` | none | **PRESENT-UNWIRED** | Block-diagonal 2x2 complex mixer; structured transform, speed only if fused. |
 | CNOT (two-qubit swap) and CPhase | `WuBuMath/src/quantum/wubu_cnot.c:3-25` | none | **PRESENT-UNWIRED** | Permutation + relative phase on a 4-d block; candidate structured mixer. |
-| 2x2 complex matvec (4 real multiply-adds per pair) | `WuBuMath/src/quantum/wubu_complex_matvec.c:3-11` | none | **PRESENT-UNWIRED** | Half the multiplies of a real 4x4 block; kernel speed for structured projections. |
+| 2x2 complex block GEMM (structured gate, half dense storage) | `WuBuMath/src/quantum/wubu_complex_matvec.c:3-11` | `include/wubu_complex_block.h`, `src/wubu_complex_block.c` | **WIRED (ALL-ON default)** | Wired as the ball-attention query projection residual behind `--complex-block` on CPU and CUDA; parity gate against the explicit real 4x4 control (Gate FP); [`docs/COMPLEX_BLOCK_GEMM.md`](../COMPLEX_BLOCK_GEMM.md). |
 | `Tr(rho)` and purity `Tr(rho^2) = sum abs(rho_ij)^2` | `WuBuMath/src/quantum/wubu_density.c:3-18` | none | **PRESENT-UNWIRED** | O(n^2) representation-collapse monitor; optional regularizer, not a prior. |
 | Fibonacci threshold check (`p < ~0.109`) | `WuBuMath/src/quantum/wubu_fib_error_correction.c:8-20` | none | **PRESENT-UNWIRED** | Heuristic threshold only; no model effect. |
 | Golden-ratio F-matrix `[[1/phi, 1/sqrt(phi)], [1/sqrt(phi), -1/phi]]` | `WuBuMath/src/quantum/wubu_fib_fmove.c:4-17` | none | **PRESENT-UNWIRED** | Fixed 2x2 unitary mixer; same `phi` used by WuBu shell curvature, cheap fixed feature map. |
@@ -51,22 +52,22 @@ transforms or structural matrices, not because of "quantum" branding.
 
 | Construct (function or equation) | Source file:line | WuBuPreTrain file:line | Status | Expected effect |
 |---|---|---|---|---|
-| Radix-2 Cooley-Tukey FFT (`O(N log N)`) | `WuBuMath/src/audio/wubu_stft.c:20-49` | `src/wubu_omni.c:2373` (`wubu_zephyr_fft`) | **PARTIAL** | Live only in the Omni bridge; the G1 byte trainer never consumes audio. G6 front-end. |
-| Periodic Hann window (COLA at hop `N/4`) | `WuBuMath/src/audio/wubu_stft.c:51-63` | `src/wubu_omni.c:2503` (`zephyr_hann`) | **PARTIAL** | Reconstruction-safe framing for audio-as-image. |
-| Forward STFT (frames x bins complex) | `WuBuMath/src/audio/wubu_stft.c:78-102` | `src/wubu_omni.c:3012` | **PARTIAL** | G6 audio tokenization. |
-| Inverse STFT (weighted overlap-add, `wsum` divide) | `WuBuMath/src/audio/wubu_stft.c:106-136` | `src/wubu_omni.c:3326` | **PARTIAL** | G6 audio generation. |
-| 5-band perceptual split (300/4k/10k/16k Hz) | `WuBuMath/src/audio/wubu_bands.c:14-31` | none | **PRESENT-UNWIRED** | Per-domain audio token weighting; loudness-independent bands. |
-| Per-band RMS energy | `WuBuMath/src/audio/wubu_bands.c:34-47` | none | **PRESENT-UNWIRED** | Compact 5-d audio summary token. |
-| Band-energy normalization (max -> 1) | `WuBuMath/src/audio/wubu_bands.c:50-54` | none | **PRESENT-UNWIRED** | Separates band texture from loudness for G6. |
-| STFT -> RGB (log magnitude R, phase G) | `WuBuMath/src/audio/wubu_aud2img.c:17-56` | `src/wubu_omni.c:3133` (`wubu_zephyr_encode_rgb`) | **PARTIAL** | Audio-as-RGB tile; live layout differs (see `include/wubu_omni.h:259-334`). |
-| RGB -> waveform (inverse DFT, overlap-add) | `WuBuMath/src/audio/wubu_aud2img.c:59-82` | `src/wubu_omni.c:3383` | **PARTIAL** | G6 audio decode. |
-| Waveform correlation / SNR gate | `WuBuMath/src/audio/wubu_aud2img.c:85-108` | `src/wubu_omni.c:3425` (`wubu_zephyr_snr_db`) | **PARTIAL** | Audio round-trip gate. |
-| Kodak layout (log1p mag R, exact phase G, `mag/(1+mag)` B, sqrt compression, `mag_scale`) | `WuBuMath/src/audio/wubu_kodak.c:33-65` | none | **PRESENT-UNWIRED** | Phase-exact audio tile; higher fidelity than the Omni default layout. |
-| Kodak unpack (inverse log1p, phase) | `WuBuMath/src/audio/wubu_kodak.c:68-83` | none | **PRESENT-UNWIRED** | G6 audio decode. |
+| Radix-2 Cooley-Tukey FFT (`O(N log N)`) | `WuBuMath/src/audio/wubu_stft.c:20-49` | `src/wubu_omni.c:2379` (`wubu_zephyr_fft`) | **PARTIAL** | Live only in the Omni bridge; the G1 byte trainer never consumes audio. G6 front-end. |
+| Periodic Hann window (COLA at hop `N/4`) | `WuBuMath/src/audio/wubu_stft.c:51-63` | `src/wubu_omni.c:2509` (`zephyr_hann`) | **PARTIAL** | Reconstruction-safe framing for audio-as-image. |
+| Forward STFT (frames x bins complex) | `WuBuMath/src/audio/wubu_stft.c:78-102` | `src/wubu_omni.c:3032-3058` | **PARTIAL** | G6 audio tokenization. |
+| Inverse STFT (weighted overlap-add, `wsum` divide) | `WuBuMath/src/audio/wubu_stft.c:106-136` | `src/wubu_omni.c:3441-3500` | **PARTIAL** | G6 audio generation. |
+| 5-band perceptual split (300/4k/10k/16k Hz) | `WuBuMath/src/audio/wubu_bands.c:14-31` | `src/wubu_bands.c:11-33` (`wubu_band_split`) | **WIRED** | Per-domain audio token weighting; loudness-independent bands; live in the Zephyr audio bridge (`--audio-bands`, default ON, docs/AUDIO_BANDS_KODAK.md). |
+| Per-band RMS energy | `WuBuMath/src/audio/wubu_bands.c:34-47` | `src/wubu_bands.c:35-63` (`wubu_band_energy`) | **WIRED** | Compact 5-d audio summary token; emitted as 5 auxiliary audio tokens by `wubu_omni_wav_to_tokens`. |
+| Band-energy normalization (max -> 1) | `WuBuMath/src/audio/wubu_bands.c:50-54` | `src/wubu_bands.c:65-76` (`wubu_band_normalize`) | **WIRED** | Separates band texture from loudness for G6. |
+| STFT -> RGB (log magnitude R, phase G) | `WuBuMath/src/audio/wubu_aud2img.c:17-56` | `src/wubu_omni.c:3223` (`wubu_zephyr_encode_rgb`) | **PARTIAL** | Audio-as-RGB tile; live layout differs (see `include/wubu_omni.h:259-334`). |
+| RGB -> waveform (inverse DFT, overlap-add) | `WuBuMath/src/audio/wubu_aud2img.c:59-82` | `src/wubu_omni.c:3483-3530` | **PARTIAL** | G6 audio decode. |
+| Waveform correlation / SNR gate | `WuBuMath/src/audio/wubu_aud2img.c:85-108` | `src/wubu_omni.c:3582` (`wubu_zephyr_snr_db`) | **PARTIAL** | Audio round-trip gate. |
+| Kodak layout (log1p mag R, exact phase G, `mag/(1+mag)` B, sqrt compression, `mag_scale`) | `WuBuMath/src/audio/wubu_kodak.c:33-65` | `src/wubu_kodak.c:92-120` (`wubu_kodak_pack`) | **WIRED** | Phase-exact audio tile; live via `--kodak-layout` (default ON), measured 41.5-44.1 dB vs 43.5-47.7 dB bitstream, corr >= 0.9998 (docs/AUDIO_BANDS_KODAK.md). |
+| Kodak unpack (inverse log1p, phase) | `WuBuMath/src/audio/wubu_kodak.c:68-83` | `src/wubu_kodak.c:122-140` (`wubu_kodak_unpack`) | **WIRED** | G6 audio decode. |
 | Hz -> Bark (Zwicker) | `WuBuMath/src/audio/wubu_psychoacoustic.c:22-24` | none | **PRESENT-UNWIRED** | Perceptual frequency axis. |
 | Masking threshold (spread +25 / -10 dB per Bark) | `WuBuMath/src/audio/wubu_psychoacoustic.c:46-77` | none | **PRESENT-UNWIRED** | Perceptual loss weighting for G6 audio. |
 | Per-band Signal-to-Mask ratio | `WuBuMath/src/audio/wubu_psychoacoustic.c:80-102` | none | **PRESENT-UNWIRED** | Per-band fidelity budget. |
-| Hyperbolic residual VQ (`L` staged geodesic k-means, acosh distance, ball projection) | `WuBuMath/src/audio/wubu_hpq.c:19-127` | none | **PRESENT-UNWIRED** | G6 shared-manifold latent codec; memory/rate control. |
+| Hyperbolic residual VQ (`L` staged geodesic k-means, acosh distance, ball projection) | `WuBuMath/src/audio/wubu_hpq.c:19-127` | `src/wubu_omni.c:9281` (`omni_tile_hpq_emit`), `src/wubu_hpq.c:59` (`wubu_hpq_build`) | **WIRED** | G6 shared-manifold latent codec on the live Omni tile/audio path (`--hpq-stages/--hpq-codewords`, CABAC stream, gate GL, docs/HPQ_LATENT_CODEC.md). |
 | Hyperbolic 1D temporal convolution (tangent log at gyromidpoint, kernel mix, exp approx) | `WuBuMath/src/audio/wubu_tconv.c:19-105` | none | **PRESENT-UNWIRED** | Local-geometry temporal encoder for frame sequences. |
 | Delta + zigzag + varint pipeline | `WuBuMath/src/audio/wubu_delta.c:17-89` | `src/wubu_omni_systems.c:3411` (zigzag scan only) | **PARTIAL** | Lossless index stream coding. |
 | Exponential-Golomb bitstream | `WuBuMath/src/audio/wubu_expgolomb.c:25-61` | none | **PRESENT-UNWIRED** | Residual entropy coding. |
@@ -101,14 +102,14 @@ transforms or structural matrices, not because of "quantum" branding.
 | `nest_transition`: rotate, then bounded `tanh(W v + b)` | `wubu-nesting-gift/c11/src/wubu_nest.c:54-75` | `src/wubu_nest_merge.c:91-115` (Givens rotation only, no rescale/affine) | **PARTIAL** | Cross-shell map; G2. |
 | `nest_relative` (value minus boundary) | `wubu-nesting-gift/c11/src/wubu_nest.c:77-81` | none | **PRESENT-UNWIRED** | Boundary-relative coordinates. |
 | `nest_descriptor_flow`: rotate descriptor, map, append `sigma` | `wubu-nesting-gift/c11/src/wubu_nest.c:83-104` | none | **PRESENT-UNWIRED** | Spread-context descriptor conditioning. |
-| `K` nested Poincare balls (one per radius `R_k`) with per-head recurrence and softmax gating | `wubu-nesting-gift/c11/src/wubu_nested_ssm.c:46-380` | `include/wubu_ball_ssm.h:101-105` (`WuBuBallSsmNested`; `wubu_ball_ssm_nested_forward` at `src/wubu_ball_ssm.c:1810`; live call at `src/wubu_model.c:7049`; CLI `--nested-balls` at `src/wubu_main.c:6785`) | **WIRED** | Capacity scaling: `K` curvatures at matched width. |
-| Nested SSM analytic backward (exp/log map, Mobius scalar mul) | `wubu-nesting-gift/c11/src/wubu_nested_ssm_backward.c:216-1754` | `src/wubu_ball_ssm.c:1893` (`wubu_ball_ssm_nested_backward_full`; live call at `src/wubu_model.c:8367`; primitives at `src/wubu_space.c:928` (`wubu_mobius_add_bwd`)) | **WIRED** | Required for training `K > 1`. |
-| Poincare GQA: `score = -d_R(q,k)/tau`, tangent-space mix, `exp(sum w log v)` | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:196-366` | `src/wubu_ball_attn.c:1681` (`wubu_ball_attn_forward`; live call at `src/wubu_model.c:7001`) | **PARTIAL** | Curvature-aware attention; G1/G6. |
-| Poincare GQA analytic backward (Mobius add gradient, exp/log backward) | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:26-620` | `src/wubu_ball_attn.c:1790` (`wubu_ball_attn_backward`) | **PARTIAL** | Training path for intrinsic attention. |
-| Append-only hyperbolic KV cache | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:923-967` | `src/wubu_ball_attn.c:2971` (`wubu_ball_attn_step`; serialize via `wubu_ball_attn_cache_serialize` at `src/wubu_ball_attn.c:3947`) | **PARTIAL** | Long-context ball attention memory. |
+| `K` nested Poincare balls (one per radius `R_k`) with per-head recurrence and softmax gating | `wubu-nesting-gift/c11/src/wubu_nested_ssm.c:46-380` | `include/wubu_ball_ssm.h:101-105` (`WuBuBallSsmNested`; `wubu_ball_ssm_nested_forward` at `src/wubu_ball_ssm.c:1829`; live call at `src/wubu_model.c:8026`; CLI `--nested-balls` at `src/wubu_main.c:7611`) | **WIRED** | Capacity scaling: `K` curvatures at matched width. |
+| Nested SSM analytic backward (exp/log map, Mobius scalar mul) | `wubu-nesting-gift/c11/src/wubu_nested_ssm_backward.c:216-1754` | `src/wubu_ball_ssm.c:1983` (`wubu_ball_ssm_nested_backward_full`; live call at `src/wubu_model.c:9701`; primitives at `src/wubu_space.c:1101` (`wubu_mobius_add_bwd`)) | **WIRED** | Required for training `K > 1`. |
+| Poincare GQA: `score = -d_R(q,k)/tau`, tangent-space mix, `exp(sum w log v)` | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:196-366` | `src/wubu_ball_attn.c:1854` (`wubu_ball_attn_forward`; live call at `src/wubu_model.c:7971`) | **PARTIAL** | Curvature-aware attention; G1/G6. |
+| Poincare GQA analytic backward (Mobius add gradient, exp/log backward) | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:26-620` | `src/wubu_ball_attn.c:1972` (`wubu_ball_attn_backward`) | **PARTIAL** | Training path for intrinsic attention. |
+| Append-only hyperbolic KV cache | `wubu-nesting-gift/c11/src/wubu_poincare_gqa_backward.c:923-967` | `src/wubu_ball_attn.c:3180` (`wubu_ball_attn_step`; serialize via `wubu_ball_attn_cache_serialize` at `src/wubu_ball_attn.c:4170`) | **PARTIAL** | Long-context ball attention memory. |
 | Normalized Walsh-Hadamard `H v` and weight-fused `H_P` (`wubu_rotate_fuse_right`, `wubu_rotate_input`) | `wubu-nesting-gift/c11/src/wubu_rotate.c:10-62` | none (`flex_hadamard_fma` at `src/wubu_flex_train.c:709` is an elementwise product, not a Walsh-Hadamard transform) | **PRESENT-UNWIRED** | O(n log n) outlier suppression before quantization; folds into adjacent weights; kernel speed + low-precision stability. |
 | Rescaled isometry `sqrt(c2) d_c2(R T x, R T y) = sqrt(c1) d_c1(x, y)` and conformal-factor invariance | `wubu-nesting-gift/lean/WuBuNestingGift.lean:202-241` | none | contract proof | Guarantees shell transport preserves geometry; test contract for wiring. |
-| n-D Mobius ball closure and group identities | `wubu-nesting-gift/lean/BallClosureND.lean:69-119` | `src/wubu_model.c:1902` (`fast_mobius_add`; live call at `src/wubu_model.c:13265`) | contract proof | Proves ball safety for any dimension. |
+| n-D Mobius ball closure and group identities | `wubu-nesting-gift/lean/BallClosureND.lean:69-119` | `src/wubu_model.c:2012` (`fast_mobius_add`; live call at `src/wubu_model.c:15231`) | contract proof | Proves ball safety for any dimension. |
 | Golden nesting chain `c_i = phi^(i-2)`, `s_i = phi^(-(i-2)/2)`, `c_i s_i^2 = 1` | `wubu-nesting-gift/lean/WuBuNestingGift.lean:40-86` | none | **PRESENT-UNWIRED** | Default curvature schedule when wiring `K` shells. |
 
 ## F. Register stacking and packed-lane arithmetic

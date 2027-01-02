@@ -75,11 +75,16 @@ typedef struct WuBuConfig {
     float    attn_nest_decay;   /* nested summary ball decay rho */
     float    attn_entropy_floor;  /* per-head attention entropy floor (nats); <0 = auto 0.1*log(W), 0 = off */
     float    attn_entropy_weight; /* hinge entropy-floor penalty weight; <=0 off */
+    float    attn_specnorm;       /* sigmaReparam spectral cap on live W_q/W_k (power iteration); <=0 off */
+    uint32_t attn_specnorm_iters; /* power-iteration steps for the W_q/W_k spectral norm estimate */
     uint32_t ball_hops;         /* causal graph message-passing hops (0 = off) */
     uint32_t ball_hop_window;   /* positions spanned by one graph edge */
     float    ball_hop_tau;      /* hop softmax temperature (>0) */
     float    ball_hop_geo;      /* squared-distance weight in hop logits (>=0) */
     uint32_t attn_agg;          /* ball attention value aggregation: 0=tangent, 1=gyromidpoint (default) */
+    uint32_t hyperbolic_kv_cache; /* 1 = full-history Poincare KV cache in single-token decode (CLI --hyperbolic-kv-cache) */
+    float    hyperbolic_kv_tau;   /* >0 = fixed score temperature; <=0 = learned per-head inverse beta */
+    uint32_t hyperbolic_kv_cap;   /* retained tokens per head (0 = ctx_len) */
     /* Pretraining core upgrades */
     float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
     uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */
@@ -124,6 +129,7 @@ typedef struct WuBuConfig {
     uint32_t orth_inject;           /* 0=additive loop x0 inject, 1=Gram-Schmidt orthogonal inject */
     uint32_t res_init_scale;        /* 0=default, 1=1/sqrt(2*L) depth scale, 2=zero-init residual out */
     uint32_t attn_qk_norm;          /* 0=off, 1=per-head RMS QK-Norm with learnable qk_scale[H] */
+    uint32_t complex_block;         /* 0=off, 1=fused 2x2 complex-block query projection (default on) */
     float    attn_score_softcap;    /* 0=off, >0=tanh score softcap in Atomic Ball Attention */
     uint32_t head_gate;             /* 0=off, 1=data-dependent sigmoid per-head hyperbolic readout gate */
     uint32_t value_res;             /* 0=off, 1=ResFormer value residual from layer 0 readout */
@@ -250,6 +256,7 @@ typedef struct WuBuConfig {
     float    llb_q_max;          /* L16 trapping ceiling q_max (default 0.90) */
     float    llb_stem_r0;        /* stem anchor shell radius r0 (default 0.75) */
     uint32_t layer_transport;    /* 1 = transport residual stream B_{c_l}->B_{c_{l+1}} (default 0) */
+    uint32_t f16_register;       /* 1 = packed f16 register tiled GEMM + branchless f16 ladder (default 1, CLI --f16-register) */
     /* Per-level low-rank tangent flow field F_i(v) = v + MLP_i(v) on the
      * tangent space at the origin, applied before the inter-level transition.
      * 1 = learned bottleneck MLP, 2 = identity-flow matched-parameter control,
@@ -305,6 +312,7 @@ typedef struct WuBuConfig {
     /* Mixture-of-curvature sparse FFN (HELM-MiCE). All 0 = exact parity. */
     uint32_t curv_moe_experts;         /* E > 0: routed Poincare experts per layer */
     uint32_t curv_moe_topk;            /* k active experts per token (0 -> 1) */
+    uint32_t curv_moe_hidden;          /* per-expert FFN width (0 -> d_ff / E) */
     uint32_t curv_moe_euclid;          /* 1: Euclidean-MoE control arm */
     float    curv_moe_temp;            /* router temperature (> 0, default 1) */
     float    curv_moe_balance;         /* auxiliary load-balance weight */
@@ -408,6 +416,8 @@ typedef struct WuBuModel {
     size_t         lo_tangent_flow;
     /* Per-layer level descriptor / spread parameter block (SIZE_MAX when off) */
     size_t         lo_nest_desc;
+    /* Per-layer fused 2x2 complex-block query projection (SIZE_MAX when off) */
+    size_t         lo_complex_q;
     /* Per-layer learnable boundary tangent vectors + 3 gate weights (SIZE_MAX when off) */
     size_t         lo_nest_boundary;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
@@ -1069,6 +1079,26 @@ uint64_t wubu_model_attn_collapse_rows(void);
 void     wubu_model_attn_collapse_add(uint64_t n);
 /* Effective per-head entropy floor in nats (resolves negative "auto"). */
 double   wubu_attn_entropy_floor_eff(const WuBuConfig *cfg);
+
+/* Per-head mean attention entropy accumulator drained into the JSONL
+ * telemetry written by --eval-history. */
+void     wubu_attn_entropy_telemetry_reset(void);
+void     wubu_attn_entropy_telemetry_add(double mean, const double *per_head,
+                                         uint32_t n_heads, size_t rows);
+double   wubu_attn_entropy_telemetry_mean(void);
+double   wubu_attn_entropy_telemetry_min_head(void);
+double   wubu_attn_entropy_telemetry_head_mean(uint32_t h);
+size_t   wubu_attn_entropy_telemetry_rows(void);
+
+/* sigmaReparam spectral cap (WuBuMath specnorm power iteration): rescale a
+ * square attention matrix in place so sigma(W) <= sigma_cap. Both functions
+ * return the applied scale: 1.0 when the cap is inactive (sigma <= cap or
+ * sigma_cap <= 0), 0.0 on invalid input (NULL / zero dimension), and project
+ * returns the applied scale after rescaling W in place. */
+double   wubu_attn_specnorm_project(float *W, size_t rows, size_t cols,
+                                    uint32_t iters, double sigma_cap);
+double   wubu_attn_specnorm_scale(const float *W, size_t rows, size_t cols,
+                                  uint32_t iters, double sigma_cap);
 
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,

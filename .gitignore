@@ -31,6 +31,10 @@ test_wubu_euclidparam_ubsan
 test_wubu_euclidparam_tsan
 test_euclidparam_model
 test_ball_attn_agg
+test_omni_unify
+test_wubu_st_nest
+test_wubu_st_nest_san
+test_omni_unify_san
 test_ball_attn_agg_san
 test_ball_attn_agg_ubsan
 test_ball_attn_agg_tsan
@@ -116,3 +120,7 @@ test_wubu_quat_interp
 test_wubu_quat_interp_san
 test_wubu_quat_interp_ubsan
 test_wubu_quat_interp_tsan
+test_audio_bands_kodak
+test_audio_bands_kodak_san
+test_audio_bands_kodak_ubsan
+test_audio_bands_kodak_tsan

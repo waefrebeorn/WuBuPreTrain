@@ -50,6 +50,11 @@ All tile sizes, clamp bounds, scale steps, block sizes and ISA choices live in
   BitBall int4/int8 fused GEMM dispatch consuming `WuBuBitBallMatrix.packed`
   directly (no fp32 weight expansion), with the activation width selected by
   `cfg.act_bits`.
+- `wubu_fastpath_geo_logits_f32()` — fused geodesic-distance readout (lift +
+  pairwise reduction + acosh/log series) dispatching on `cfg->isa`, wired into
+  `wubu_geo_logits_fwd()` behind `WuBuConfig.fastpath`. This keeps full-model
+  fused throughput above the scalar baseline under the all-on defaults (Gate AH
+  model speedup `1.12x` -> `1.42x`, BPC delta `1.97e-9`).
 
 ## Model wiring
 

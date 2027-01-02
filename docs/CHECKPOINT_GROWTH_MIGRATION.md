@@ -32,7 +32,10 @@ then fail the optimizer digest, and it silently re-initialized those blocks.
   the flow block starts at zero and the tangent-flow MLP starts with a zero
   output projection so its map is the identity), so the strict FF/FH load
   predicate still reports `loaded=n/n, 0 newly initialized`, and the archived
-  checkpoints remain loadable through `--eval`. `collect_model_tensors` exports
+  checkpoints remain loadable through `--eval`. A checkpoint that predates the
+  `mobius_proj` tensor gets the zero default too (identity Möbius readout
+  translation), so all-on strict loads report `0 newly initialized` for it as
+  well. `collect_model_tensors` exports
   each block under one unique name; the ball-flow block is `flow_w/flow_b/
   flow_wt` only. A legacy optimizer digest that cannot match the
   zero-defaulted moments resets the optimizer instead of failing the load.
@@ -120,3 +123,19 @@ fields), mirroring the legacy / pre-ball-hops / pre-SSM / pre-MLA / pre-hops
 fallbacks.  `tests/test_ckpt_grow_migrate.py` pins that an eval of a
 checkpoint rewritten to the pre-aux-losses hash loads and scores.  No
 threshold was moved: a genuinely mismatched config still returns `-6`.
+
+## Save creates missing parent directories (Gate EG)
+
+`wubu_save` now creates missing parent directories for its target path.  In a
+clean checkout the default save path `checkpoints/wubu.wubu` has no directory
+(`checkpoints/` is gitignored and only the daemon ran `mkdir -p`), so the
+atomic save silently failed and the durable Hebbian ledger commit added in
+`90dea431` then failed the resume run with `rc=1`.  Gate EG's
+`test_migration_rejects_corrupt_right_sized_optimizer` resumes a migrated
+checkpoint without `--save` and hit exactly that.  The fix is in the writer, so
+every caller (default path, `--save`, dual-slot, physics-scale) gets the same
+behaviour; `tests/test_ckpt_grow_migrate.py` adds
+`test_save_creates_missing_parent_directories` to pin it.  Gate GK, which the
+merge port added to `scripts/wubu_regression_eval.sh`, is also registered in
+the `GATE_ORDER`/`SCHEDULE_ORDER` lists and the `scripts/check_all_headers.sh`
+manifest so the header gate no longer reports gate drift.
