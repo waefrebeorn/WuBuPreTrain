@@ -149,18 +149,15 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging
-- Fix review findings: Follow up Hermes: laptop-train (editing README.md, docs/TANGENT_FLOW_FIELD.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernel_math.h)
-- Fold swarm-l226-sdft-continual into main
 - Fold swarm-l353-audit-V-1798799901 into main (editing src/wubu_model.c, tests/test_ckpt_grow_migrate.py)
 - Fix review findings: Learnable per-level scale s_i in the scale-aware exp/log maps (editing src/wubu_model.c)
-- Fix wizard_distill planted-rollback gate under all-on (editing src/wubu_wizard_distill.c)
-- Anisotropic resonant gating of nested levels
+- Fix wizard_distill planted-rollback gate under all-on
+- Anisotropic resonant gating of nested levels (editing README.md, docs/ARM4_DISTILL_FIRST_PILOT.md, docs/EFFICIENCY_LAW.md, docs/GEODESIC_SHARED_DECODING.md, docs/LONGCTX_NIAH_RETRIEVAL.md)
 - Fix review findings: Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck (editing README.md, docs/ARM4_DISTILL_FIRST_PILOT.md, docs/EFFICIENCY_LAW.md, docs/GEODESIC_SHARED_DECODING.md, docs/LONGCTX_NIAH_RETRIEVAL.md)
 - Fold swarm-l354-audit-P-1798792838 into main (editing README.md, docs/ALL_DESIGNS_ON.md, include/wubu_ball_ssm.h, include/wubu_model.h, src/wubu_ball_ssm.c)
-- Fold swarm-l373-math-nest-boundary-relative into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NEST_BOUNDARY_POINTS.md, docs/NOW.md)
+- Fold swarm-l373-math-nest-boundary-relative into main
 
 ## Recent results
-- swarm_l390_port_7af88810: GOAL G5 | OUTCOME win | METRIC cuda_build_errors 1 -> 0 (worker-reported)
 - swarm_l402_math_nest_fiber_connection_fix: GOAL G1 | OUTCOME win | METRIC connection_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l417_port_f6393efd: GOAL G5 | OUTCOME win | METRIC ckpt_load_failing_entry_points 11 -> 0 (worker-reported)
 - swarm_l381_audit_AJ_1798814326: GOAL G5 | OUTCOME win | METRIC gate_aj_cont_accuracy 0.5312 -> 0.9375 (worker-reported)
@@ -170,6 +167,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_agg_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l413_math_nest_spatiotemporal_dual_fix: GOAL G6 | OUTCOME win | METRIC g6_heldout_rel_mse_improvement invalid(train=eval) -> +0.0490 (CI [0.0214,0.0651]) (worker-reported)
 - swarm_l391_math_nest_descriptor_spread_fix: GOAL G1 | OUTCOME win | METRIC nest_desc_control_sigma_raw_grad 1.80e-02 -> 0.00e+00 (worker-reported)
+- swarm_l394_math_nest_tangent_flow_fix: GOAL G1 | OUTCOME win | METRIC tangent_flow_reviewer_defects 4 -> 0 (worker-reported)
 
 ## needs-gpu
 
