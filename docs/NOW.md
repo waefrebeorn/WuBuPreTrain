@@ -168,19 +168,22 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Hyperbolic tangent-space temporal convolution (editing src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_tconv.c, tests/test_wubu_tconv.c)
 - Fix failing gate Z (editing src/wubu_model.c, src/wubu_space.c, tests/test_ball_vae.c)
 - Wire the owner hyperbolic autoencoder as a shared-modality bottleneck (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/AUDIO_BANDS_KODAK.md)
-- Wire the existing WuBu mesh work-stealing pool into CPU reduction and batch partitioning (editing include/wubu_hive.h, include/wubu_hive_mesh.h, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_hive.c)
-- Fix review findings: Merkle-sealed exact corpus deduplication and train/val contamination gate (editing docs/MERKLE_DEDUP.md, include/wubu_merkle.h, scripts/wubu_regression_eval.sh, src/wubu_main.c, tests/test_wubu_merkle.c)
-- GPU quantized-slab residency cache with generation counters and LRU use clock (editing include/wubu_model.h, src/wubu_main.c)
+- Wire the existing WuBu mesh work-stealing pool into CPU reduction and batch partitioning (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_hive.h, include/wubu_hive_mesh.h)
+- Fix review findings: Merkle-sealed exact corpus deduplication and train/val contamination gate (editing README.md, docs/MERKLE_DEDUP.md, include/wubu_merkle.h, scripts/wubu_regression_eval.sh, src/wubu_main.c)
+- GPU quantized-slab residency cache with generation counters and LRU use clock (editing include/wubu_gpu_residency.h, include/wubu_model.h, src/wubu_gpu_residency.c, src/wubu_main.c, tests/test_gpu_residency.c)
 - Fix review findings: Wire owner Poincare barrier loss and curvature cosine annealing (editing README.md, docs/BALL_BARRIER_CURV_ANNEAL.md, include/wubu_model.h, scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu)
-- Fix review findings: Wire owner linear-kernel attention for longer live context
+- Fix review findings: Wire owner linear-kernel attention for longer live context (editing include/wubu_linear_attn.h, include/wubu_model.h, src/wubu_linear_attn.c)
 - Wire WuBuHIVE word/group byte accounting and whole-group gate into BitBall and register stacking (editing Makefile, include/wubu_bitball.h, scripts/check_all_headers.sh, src/wubu_bitball.c, src/wubu_main.c)
-- Wire the existing WuBu mesh speculative tree verifier into MTP decode
-- Fix review findings: Tune the live ball-SSM attention interleaving at matched tokens (editing scripts/wubu_efficiency_pareto.py, scripts/wubu_ssm_attn_schedule_ab.py, tests/test_ssm_schedule_mask.c)
+- Wire the existing WuBu mesh speculative tree verifier into MTP decode (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_main.c)
+- Fix review findings: Tune the live ball-SSM attention interleaving at matched tokens
 - Fix review findings: Use owner CTW entropy model for checkpoint weight compression
-- Fix review findings: A/B owner hyperbolic Riemannian SGD with momentum for ball params
+- Fix review findings: A/B owner hyperbolic Riemannian SGD with momentum for ball params (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, tests/test_ball_rsgd.c)
+- Fix review findings: Use owner geodesic vector quantization to pack embeddings/readout (editing .gitignore, README.md, docs/HYP_VQ_CODEBOOK.md, include/wubu_model.h, src/wubu_main.c)
+- Fix review findings: Port WuBuHIVE sorted address index, growing blocks and broadword iteration into WuBuHiveStore
+- Fix review findings: Merkle-sharded checkpoint manifests with per-shard verification and resume
+- Fix review findings: Wire tag-lifecycle and frame-bump scratch arenas into the per-step training path (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/SCRATCH_ARENA.md)
 
 ## Recent results
-- swarm_l611_math_riem_adam_all_matrices_fix: GOAL G1 | OUTCOME neutral | METRIC gate_AK_failing_checks 3 -> 0 (worker-reported)
 - swarm_l625_math_hyp_linear_attention_context: GOAL G1 | OUTCOME neutral | METRIC linear_attn_gate_checks_passed 0 -> 130 (worker-reported)
 - swarm_l629_math_ssm_attn_layer_schedule: GOAL G1 | OUTCOME infra | METRIC ssm_schedule_gate_checks 0 -> 16 (worker-reported)
 - swarm_l620_math_ball_barrier_curv_anneal: GOAL G1 | OUTCOME neutral | METRIC ball_barrier_curv_anneal_gate_checks 0 -> 27 (worker-reported)
@@ -190,6 +193,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l638_math_ctw_checkpoint_compression: GOAL G3 | OUTCOME negative | METRIC ctw_disk_bytes_vs_zlib 0.0000 -> 1.0674 (worker-reported)
 - swarm_l648_math_core_world_model_mtp_skills: GOAL G3 | OUTCOME neutral | METRIC accepted_len_gain_pct 0.0 -> unmeasured (Gate GQ 0 -> 39 checks; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l647_math_hive_step_tagheap_frame: GOAL G3 | OUTCOME infra | METRIC step_arena_gate_checks 0 -> 127 (build+header gate green, GPU A/B queued) (worker-reported)
+- swarm_l630_math_hyp_vq_packed_readout: GOAL G3 | OUTCOME neutral | METRIC hyp_vq_embedding_params 44531 -> 40435 (d_model32, C=128; BPC A/B queued needs-gpu) (worker-reported)
 
 ## needs-gpu
 
