@@ -1,5 +1,7 @@
 # WuBu now
 
+Devil's-advocate fix (2027-01-02): archived checkpoints load fully again, including legacy files that lack ball-flow, tangent-flow, or radial-tower tensors (those keep canonical initialization). MP-2S optimizer state is saved in checkpoints and restored on load, and converting the optimizer to AdamW no longer clears the MP-2S design flag or its state. Gates: scripts/wubu_ckpt_load_check.sh, tests.test_ckpt_compat_gate, make mp2s_resume_gate.
+
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
 
 ## Rules
