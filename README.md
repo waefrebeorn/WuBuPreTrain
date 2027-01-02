@@ -1202,3 +1202,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l560-port-04576e1a, swarm-l543-audit-FA-1798876452, swarm-l558-audit-DC-1798876450, swarm-l532-audit-G-1798868905, swarm-l573-math-f16-register-train-path, swarm-l551-audit-CR-1798876416, swarm-l569-math-hyperbolic-kv-cache, swarm-l576-math-hyperbolic-residual-vq, swarm-l589-math-curv-moe-live-ffn, swarm-l590-math-ball-moe-live-ffn, swarm-l592-audit-D16-1798881265, swarm-l602-math-riem-adam-all-matrices.
 
 - 2027-01-02: folded into main: swarm-l601-math-tangent-flow-residual, swarm-l584-math-golden-fmatrix-fixed-mixer.
+- 2027-01-02: WuBuHiveStore fast path (sorted block index, broadword skip scan, validate/clear_with) wired default-on via `--hive-store-fast` ([docs/HIVE_STORE_FAST.md](docs/HIVE_STORE_FAST.md)).

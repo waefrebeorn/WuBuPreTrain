@@ -6328,6 +6328,8 @@ int main(int argc, char **argv)
     double max_bn2_guard      = 0.0;
     bool   conformal_lr       = true;
     double conformal_lr_exp   = 1.0;
+    bool   hive_store_fast    = true;
+    size_t hive_store_max_block_cap = 0u;
     bool   clip_boundary_invariant = true;
     double max_tangent_norm   = 2.0;
     double conformal_lr_floor = 0.05;
@@ -8031,6 +8033,17 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--curv-delta-res") == 0)        w3.has_curv_delta_res = 1;
         else if (strcmp(argv[i], "--conformal-lr") == 0)          conformal_lr = true;
         else if (strcmp(argv[i], "--no-conformal-lr") == 0)       conformal_lr = false;
+        else if (strcmp(argv[i], "--hive-store-fast") == 0)       hive_store_fast = true;
+        else if (strcmp(argv[i], "--no-hive-store-fast") == 0)    hive_store_fast = false;
+        else if (strcmp(argv[i], "--hive-store-max-block-cap") == 0 && i + 1 < argc) {
+            char *endp = NULL;
+            long v = strtol(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || v < 0) {
+                fprintf(stderr, "ERROR: --hive-store-max-block-cap must be a non-negative integer\n");
+                return 1;
+            }
+            hive_store_max_block_cap = (size_t)v;
+        }
         else if (strcmp(argv[i], "--conformal-lr-exp") == 0 && i + 1 < argc) {
             double v = atof(argv[++i]);
             if (!isfinite(v) || v < 0.0) {
@@ -9989,6 +10002,8 @@ int main(int argc, char **argv)
         tc.max_bn2_guard       = max_bn2_guard;
         tc.conformal_lr        = conformal_lr;
         tc.conformal_lr_exp    = conformal_lr_exp;
+        tc.hive_store_fast     = hive_store_fast;
+        tc.hive_store_max_block_cap = hive_store_max_block_cap;
         tc.clip_boundary_invariant = clip_boundary_invariant;
         tc.max_tangent_norm    = max_tangent_norm;
         tc.conformal_lr_floor  = conformal_lr_floor;

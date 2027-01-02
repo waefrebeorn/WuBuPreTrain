@@ -63,6 +63,7 @@ same time.
 | On-policy self-distillation continual update (SDFT + iSDFT) | `--continual-update isdft` (default; `sdft`/`sft` selectable) | WIRED (continual trainer CPU, live chat/live/interactive + gated trace interactions) | ICL-probe auto-fallback to SFT; 3-seed rung-0 sequential eval loses to SFT, still enabled (`docs/CONTINUAL_LEARNING.md`) |
 | HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (unified live training flow default ON after `--train`; `--no-hyper-rl` disables) | geodesic potential + weakest-link objective, verifier reward, KL anchor; standalone `--hyper-rl` stage still available (`docs/HYPER_RL.md`) |
 | Poincare-ball memory index (tree embed + hyperbolic k-means + kNN) | `--kv-recall --ball-memory-index <passages.txt>` | WIRED (retrieval subsystem, flag-gated like `--kv-recall`) | Live model encodes passages; deterministic 79-check gate `tests/test_ball_memory.c`; GPU factual-recall A/B queued in `docs/NOW.md` (`docs/BALL_MEMORY_INDEX.md`) |
+| WuBuHiveStore fast path (sorted block index, broadword skip scan, validate/clear_with) | `--hive-store-fast` (default ON; `--no-hive-store-fast` control; `--hive-store-max-block-cap`) | WIRED (CPU + CUDA trainers call `wubu_compute_hive_init_ex`) | 100k-slot drop 77.8 ns -> 9.65 ns (8.06x), `test_wubu_hive_store` 100048/0; GPU A/B queued in `docs/NOW.md` (`docs/HIVE_STORE_FAST.md`) |
 
 ## Composition audit (2026-12-31)
 
