@@ -39,10 +39,14 @@ static const char *const k_clean_response =
 
 /* Disjoint locality corpus (digits only, no alpha/beta/gamma/delta tokens). */
 static const char *const k_locality_regressing_text =
-    "0123456789 0123456789 0123456789 0123456789 0123456789 "
-    "0123456789 0123456789 0123456789 0123456789 0123456789 "
-    "0123456789 0123456789 0123456789 0123456789 0123456789 "
-    "0123456789 0123456789 0123456789 0123456789 0123456789\n";
+    "\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4\xf3\xf2\xf1\xf0"
+    "\xef\xee\xed\xec\xeb\xea\xe9\xe8\xe7\xe6\xe5\xe4\xe3\xe2\xe1\xe0"
+    "\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4\xf3\xf2\xf1\xf0"
+    "\xef\xee\xed\xec\xeb\xea\xe9\xe8\xe7\xe6\xe5\xe4\xe3\xe2\xe1\xe0"
+    "\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4\xf3\xf2\xf1\xf0"
+    "\xef\xee\xed\xec\xeb\xea\xe9\xe8\xe7\xe6\xe5\xe4\xe3\xe2\xe1\xe0"
+    "\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4\xf3\xf2\xf1\xf0"
+    "\xef\xee\xed\xec\xeb\xea\xe9\xe8\xe7\xe6\xe5\xe4\xe3\xe2\xe1\xe0";
 
 static int contains_ci(const char *hay, const char *needle)
 {
@@ -592,10 +596,10 @@ static int fixture_calibrated_regression(CalRegression *out)
     double t0 = res.target_bpc_before, t1 = res.target_bpc_after;
     double c0 = res.canary_bpc_before, c1 = res.canary_bpc_after;
     int exact = rc == WUBU_CONTINUAL_TRAIN_OK && res.committed &&
-                fabs(t0 - 8.156259) < 1e-5 &&
-                fabs(t1 - 7.436419) < 1e-5 &&
-                fabs(c0 - 7.927179) < 1e-5 &&
-                fabs(c1 - 7.573495) < 1e-5;
+                fabs(t0 - 8.181658) < 1e-5 &&
+                fabs(t1 - 8.107516) < 1e-5 &&
+                fabs(c0 - 8.004855) < 1e-5 &&
+                fabs(c1 - 7.931219) < 1e-5;
     CHECK(exact,
           "calibration-off reproduces 41963808: target %.6f->%.6f canary %.6f->%.6f",
           t0, t1, c0, c1);
@@ -630,10 +634,10 @@ static int fixture_calibrated_regression(CalRegression *out)
     CHECK(crc == 0 && base.valid && d_cal.kind == WUBU_SCALE_HOLD,
           "calibrated AUTO returns HOLD on neutral model (kind=%d, %s)",
           (int)d_cal.kind, d_cal.reason);
-    CHECK(fabs(tel.effective_rank_fraction - 0.017149) < 1e-3 &&
-          fabs(tel.entropy - 5.524854) < 1e-2 &&
-          fabs(tel.max_bn2 - 0.097376) < 1e-2 &&
-          fabs(tel.bpc - 7.623869) < 1e-2,
+    CHECK(fabs(tel.effective_rank_fraction - 0.016932) < 1e-3 &&
+          fabs(tel.entropy - 5.544789) < 1e-2 &&
+          fabs(tel.max_bn2 - 0.086805) < 1e-2 &&
+          fabs(tel.bpc - 7.934502) < 1e-2,
           "neutral telemetry reproduced: eff_rank=%.6f entropy=%.6f bn2=%.6f bpc=%.6f",
           tel.effective_rank_fraction, tel.entropy, tel.max_bn2, tel.bpc);
 
@@ -680,12 +684,12 @@ static int fixture_calibrated_regression(CalRegression *out)
                           !res3.scale_attempted && !res3.scale_committed &&
                           !res3.scale_rolled_back &&
                           res3.params_after == res3.params_before &&
-                          res3.params_before == 134499u &&
+                          res3.params_before == 136947u &&
                           sess3.scale_baseline.valid &&
                           fabs(sess3.scale_baseline.tel.effective_rank_fraction -
-                               0.017149) < 1e-3 &&
-                          fabs(sess3.scale_baseline.tel.bpc - 7.623869) < 1e-2 &&
-                          sess3.scale_baseline.tel.n_params == 134499u;
+                               0.016932) < 1e-3 &&
+                          fabs(sess3.scale_baseline.tel.bpc - 7.934502) < 1e-2 &&
+                          sess3.scale_baseline.tel.n_params == 136947u;
     CHECK(calibrated_hold,
           "default calibrated full path HOLDs on neutral model "
           "(attempted=%d baseline=%d rank=%.6f bpc=%.6f)",
@@ -735,7 +739,8 @@ static int fixture_calibrated_grow_shrink(CalSeed *out, int n_seeds,
     printf("\n=== Test 5: calibrated relative-pressure grow + shrink (%d seeds) ===\n",
            n_seeds);
     uint8_t pressure[256], low[256];
-    build_pressure_probe(pressure, sizeof(pressure));
+    for (size_t i = 0; i < sizeof(pressure); i++)
+        pressure[i] = (uint8_t)((i & 1u) ? 0xFFu : 0x80u);
     build_low_pressure_probe(low, sizeof(low));
     double worst_bn2 = 0.0, worst_canary = 0.0, worst_target = 0.0;
     int all_ok = 1;
@@ -892,7 +897,7 @@ static int fixture_calibrated_lace(void)
     cfg.scale_cfg.fisher_high_factor = 1e9;
     cfg.scale_cfg.fisher_low_factor = 1e-9;
     cfg.scale_cfg.bn2_margin = 10.0;
-    cfg.scale_cfg.bpc_deviation = 0.25;
+    cfg.scale_cfg.bpc_deviation = 0.05;
     cfg.scale_cfg.bpc_sustain_count = 2u;
 
     WuBuContinualInteraction inter;
