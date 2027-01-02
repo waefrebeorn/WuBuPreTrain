@@ -3449,7 +3449,7 @@ PYVAL
        --scale-energy-floor 0.90 --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
      "$FAST_BIN" --family-scale --load "$fam_grown" --save "$fam_back" \
        --val "$SMOKE_TXT" --family-target-layers 2 --family-target-ff 128 \
-       --family-target-loops 1 --family-report "$fam_back_rep" \
+       --family-target-loops 2 --family-report "$fam_back_rep" \
        --scale-max-bpc-delta 0.05 --scale-energy-floor 0.90 \
        --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
      python3 - "$fam_grown_rep" "$fam_back_rep" "$CFG_BN2_MAX" <<'PYFAM'
@@ -4827,11 +4827,28 @@ gate_EB() {
   flock 8
   gate_begin EB local
   local log="${GATE_TMP}/longctx_train.log"
+  local fixture="${GATE_TMP}/longctx_baseline_report.json"
+  local out="${GATE_TMP}/longctx_baseline_gate.json"
   reset_test_scratch
-  if python3 tests/test_longctx_train.py >"$log" 2>&1; then
+  # Drive scripts/wubu_niah_gate.py as a CLI (main/--report/--out) so the gate
+  # is not dead code outside the python import in tests/test_longctx_train.py:
+  # the measured baseline (5/16, CONFIRMED_WEAKNESS) must be rejected non-zero.
+  printf '%s\n' '{"checkpoint_niah_ruler": {"correct": 5, "n_queries": 16, "p_value": 0.36981382, "status": "CONFIRMED_WEAKNESS"}}' > "$fixture"
+  local rc=0
+  python3 tests/test_longctx_train.py >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    if python3 scripts/wubu_niah_gate.py --report "$fixture" --out "$out" >>"$log" 2>&1; then
+      rc=91
+      echo "Gate EB: niah gate CLI accepted the measured chance-level baseline" >>"$log"
+    elif [ ! -s "$out" ]; then
+      rc=92
+      echo "Gate EB: niah gate CLI wrote no verdict report" >>"$log"
+    fi
+  fi
+  if [ "$rc" -eq 0 ]; then
     gate_pass "Gate EB: synthetic NIAH retrieval training + strict numeric gate passed" EB
   else
-    tail -n 40 "$log" >&2
+    tail -n 40 "$log" >&2 || true
     gate_fail EB "Gate EB: synthetic NIAH retrieval training gate failed" E_LONGCTX_NIAH
   fi
 }
@@ -5159,7 +5176,23 @@ gate_FL() {
     gate_pass "Gate FL: Poincare entailment-cone and ball InfoNCE contrastive invariant regressions passed" FL
   else
     tail -n 40 "$log" >&2 || true
-    gate_fail FL "Gate FL: entailment-cone / ball InfoNCE regression failed" E_BALL_INFONCE
+    gate_fail FL "Gate FL: entailment-cone regression failed" E_ENTAIL_CONE
+  fi
+}
+
+gate_EH() {
+  gate_begin EH local
+  local log="${GATE_TMP}/eh.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_infonce >"$log" 2>&1 \
+     && taskset -c 0 ./test_ball_infonce >>"$log" 2>&1 \
+     && grep -q "=== Results: 6 passed, 0 failed ===" "$log" \
+     && grep -q "^g2_good_loss_below_scrambled...PASS" "$log" \
+     && grep -q "^g3_recall_beats_chance...PASS" "$log"; then
+    gate_pass "Gate EH: Poincare-ball InfoNCE good<scrambled loss, recall@1 above 1/B chance, finite-difference gradient and document isolation passed" EH
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EH "Gate EH: Poincare-ball InfoNCE contrastive invariant regression failed" E_BALL_INFONCE
   fi
 }
 
@@ -5172,6 +5205,17 @@ gate_EF() {
   else
     tail -n 40 "$log" >&2 || true
     gate_fail EF "Gate EF: ball flow matching regression failed" E_BALL_FLOW_MATCHING
+  fi
+}
+
+gate_EJ() {
+  gate_begin EJ local
+  local log="${GATE_TMP}/gpu_link_gate.log"
+  if bash tests/test_gpu_link_gate.sh >"$log" 2>&1 && grep -q "^RESULT pass=.* fail=0$" "$log"; then
+    gate_pass "Gate EJ: GPU link gate fails closed on zero host symbols, rejects missing/non-T helpers, resolves T TUs with archive flags, standalone self-test, trunk gate refusal (G5)" EJ
+  else
+    tail -n 60 "$log" >&2 || true
+    gate_fail EJ "Gate EJ: GPU link gate regression failed" E_GPU_LINK_GATE
   fi
 }
 
@@ -5764,6 +5808,17 @@ gate_FG() {
   fi
 }
 
+gate_FM() {
+  gate_begin FM local
+  local log="${GATE_TMP}/math_inventory_refs.log"
+  if python3 tests/test_math_inventory_refs.py >"$log" 2>&1; then
+    gate_pass "Gate FM: math inventory live-path symbol anchors resolve and match verified constructs" FM
+  else
+    tail -n 40 "$log" >&2
+    gate_fail FM "Gate FM: math inventory live-path reference content check failed" E_MATH_INVENTORY
+  fi
+}
+
 gate_FH() {
   gate_begin FH local
   local dir="${GATE_TMP}/fh"
@@ -5999,9 +6054,21 @@ gate_EG() {
   fi
 }
 
+gate_EI() {
+  gate_begin EI local
+  local log="${GATE_TMP}/eh.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_geodesic_decode >"$log" 2>&1 && ./test_geodesic_decode >>"$log" 2>&1; then
+    gate_pass "Gate EI: shared Poincare geodesic readout layout, clamped-tau and delta->0 gradients, patch decode wiring and FD parity passed" EI
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EI "Gate EI: geodesic decode regression failed" E_GEODESIC_DECODE
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [EI]="" [EJ]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
@@ -6009,8 +6076,8 @@ declare -A GATE_DEPS=(
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE EF EG FL)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

@@ -72,6 +72,12 @@ python3 scripts/wubu_efficiency_pareto.py compare record_a.json record_b.json
   `(seed, tokens, params_budget, prefill_tokens, decode_tokens, warmups, trials)`,
   the checkpoint's actual training `tokens_seen`, any recorded training seed,
   and the same validation file `sha256`/size. A missing budget field is refused.
+- Refuses (exit 2) unless the comparison protocol also matches: `binary.sha256`,
+  `energy_source` (and `energy_watts_per_core` for estimates), `pinning.applied`
+  and pinned cores, `governor.applied`/requested, `latency.outlier_sigma`, and
+  `prefill.mode`/`prefill.batched`. Missing protocol fields are refused, never
+  treated as wildcards, so RAPL-vs-estimate or pinned-vs-unpinned records cannot
+  produce a `WIN`.
 - Pareto dimensions (all lower-is-better): `val_bpc`, `energy_per_token`,
   `latency_per_token`, `resident_bytes`.
 - A candidate is `WIN` **only** by Pareto-dominating the chosen `--baseline`
@@ -88,7 +94,14 @@ python3 scripts/wubu_efficiency_pareto.py compare record_a.json record_b.json
   with no dominance is `NOT A WIN (mixed tradeoff …)`; a tie inside tolerance
   is `NOT A WIN (within noise tolerance …)`.
 
-## Measured record — `wubu.best.wubu` (live checkpoint, read-only copy)
+## Measured record — `wubu.best.wubu` (pre-hardening, historical)
+
+> **Pre-hardening record — NOT comparable with current `compare`.** This JSON
+> predates the hardened schema: it has no `budget.tokens_seen`,
+> `budget.train_seed`, `checkpoint_meta`, `noise`, `prefill`, or
+> `binary`/`pinning`/`governor`/`energy_source` provenance fields, so current
+> `compare` refuses it (`budget field missing: tokens_seen`). It is kept for
+> history only; any new comparison needs a fresh `measure` run.
 
 - Command:
 

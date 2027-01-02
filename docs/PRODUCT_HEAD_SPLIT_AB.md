@@ -1,9 +1,30 @@
-# Product head split A/B (E/H heads) — measured negative
+# Product head split A/B (E/H heads) — measured negative (invalidated)
+
+> **Status 2027-01-01: the reported negative is not a valid test of the E/H
+> product head split.** A review found five real defects that were fixed:
+> (1) the "Euclidean" heads still used the global Poincare `sqrt_c` in the
+> forward/backward `s`, `sn`, `uu_`, `coef`, `dc_exp` terms (CUDA; the CPU
+> batch path already used `sqrt(c_h)` but the incremental `wubu_step_token`
+> readout did not), so CPU/CUDA parity was tautological; (2) the Euclidean
+> curvature `1e-9` was hardcoded (CPU + CUDA) — it is now the configurable
+> `WuBuConfig.product_euc_curv` (`--product-euc-curv`, checkpoint KV);
+> (3) split arms accumulated `d_c_h` for Euclidean heads into the learnable
+> layer curvature gradient (CUDA; the CPU path already zeroed them);
+> (4) `--product-head-split 0` could not reset a checkpoint-stored non-zero
+> split on resume (the override guard tested truthiness); (5) the CUDA probe
+> only ran a K=2 CPU/CUDA parity case, which could not catch shared bugs.
+> Regression coverage: `test_product_head_split_euclidean_geometry` in
+> `tests/test_wubu_pretrain.c`, new `feature-split-euc-curv` /
+> `feature-split-mixed-euc` cases in `tests/test_wubu_cuda_probe.c`, and the
+> `--product-head-split 0` / `--product-euc-curv` CLI checkpoints tests.
+> The A/B must be re-run on the RTX 5050 (see the `needs-gpu` entry in
+> `docs/NOW.md`); the numbers below are kept only as the historical
+> (invalid) run.
 
 Experiment card: `research/math_cards.json` id `product-head-split-ab` (G1).
 This benchmarks the *existing* `--product-head-split K` path: heads
-`0..K-1` flat Euclidean (`c_h = 1e-9`), heads `K..H-1` Poincare with the
-layer curvature. The CUDA trainer had rejected the flag, so the path was
+`0..K-1` flat Euclidean (`c_h = product_euc_curv`, default 1e-9), heads
+`K..H-1` Poincare with the layer curvature. The CUDA trainer had rejected the flag, so the path was
 made runnable on device first (per-head `c_h` in the ball forward/backward
 and readout-backward kernels; `feature-product-split` parity case).
 
@@ -62,5 +83,20 @@ fineweb 2.2702 (overall 1.8881).
 - The CUDA probe still fails on pre-existing live-feature attention parity
   gates; the new `feature-product-split` case itself passes
   (loss rel 5.3e-9, gnorm rel 5.8e-7, param rel 1.2e-8).
+- Verdict: the reported result is **invalidated** (see the status note at
+  the top). `product_head_split` stays ON in the all-designs default; the
+  corrected matched-token GPU rerun is queued in `docs/NOW.md`.
 - Verdict: **not adopted**. `--product-head-split` stays disabled
   (default 0); the CUDA path is wired and parity-gated behind the flag.
+  (Owner order 2026-12-31 later turned every design ON by default; see
+  `docs/ALL_DESIGNS_ON.md`.)
+
+## Curvature-gradient fix (2026-12-31)
+
+With the split on, the Euclidean heads (`c_h = 1e-9`, a fixed constant) had
+their `d_c_h` still summed into the learnable layer curvature, including a
+`1 / (2 c_h)` term that inflated `alpha_c` gradients to ~1e9 (finite
+difference showed the true derivative was ~-0.005). Global gradient clipping
+then scaled every other gradient away and training stalled (Gate AJ failed).
+Commit `61c60cc` zeroes those fixed-curvature split heads' `d_c_h` before alpha
+propagation. Gate AJ passes again (`agreement=1.0000`, `cont=1.0000`).

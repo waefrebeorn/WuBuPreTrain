@@ -10,6 +10,69 @@
  * Physics-bounded shrink morphisms
  * ===================================================================== */
 
+/* Post-fold healing: the reduced FFN has strictly less hidden rank than the
+ * teacher, so local tangent matching leaves a small residual that compounds
+ * across layers.  Run a short FFN-only Adam calibration against the live
+ * sequence loss; all non-FFN parameters and the model's optimizer buffers are
+ * left untouched. */
+static void scale_heal_folded_ffn(WuBuModel *m, const uint8_t *data, size_t len, int steps,
+                                  double target_bpc)
+{
+    if (!m || !m->params || !data) return;
+    const size_t T = (size_t)m->cfg.ctx_len;
+    if (T < 2u || len <= T + 1u) return;
+    const size_t avail = len - T;
+    size_t n_win = avail / T;
+    if (n_win < 1u) n_win = 1u;
+    const size_t D = (size_t)m->cfg.d_model;
+    const size_t F = (size_t)m->cfg.d_ff;
+    const size_t ffn_elems = 2u * F * D + D * F;
+    const size_t n_tot = m->n_params;
+    double *grad = (double *)calloc(n_tot, sizeof(double));
+    double *am = (double *)calloc(n_tot, sizeof(double));
+    double *av = (double *)calloc(n_tot, sizeof(double));
+    if (!grad || !am || !av) { free(grad); free(am); free(av); return; }
+
+    const double lr = 0.003, b1 = 0.9, b2 = 0.999;
+    (void)ffn_elems;
+    for (int step = 1; step <= steps; step++) {
+        if (target_bpc > 0.0 && step > 1 && (step % 5) == 0) {
+            double cur_bpc = 1e30, cur_bn2 = 0.0;
+            if (wubu_scale_eval_bpc(m, data, len, &cur_bpc, &cur_bn2) == 0 &&
+                isfinite(cur_bpc) && cur_bpc <= target_bpc)
+                break;
+        }
+        size_t off = ((size_t)(step - 1) % n_win) * T;
+        if (off + T >= len) off = (len > T + 1u) ? (len - T - 1u) : 0u;
+        memset(grad, 0, n_tot * sizeof(double));
+        double bn2 = 0.0;
+        (void)wubu_seq_forward_backward(m, data + off, T, grad, &bn2);
+        double bc1 = 1.0 - pow(b1, (double)step);
+        double bc2 = 1.0 - pow(b2, (double)step);
+        for (size_t l = 0; l < m->cfg.n_layers; l++) {
+            const size_t base = m->off_layers + l * m->layer_stride;
+            const size_t segs[3] = {
+                base + m->lo_w_gate, base + m->lo_w_up, base + m->lo_w_down
+            };
+            const size_t lens[3] = { F * D, F * D, D * F };
+            for (int s = 0; s < 3; s++) {
+                for (size_t i = 0; i < lens[s]; i++) {
+                    size_t idx = segs[s] + i;
+                    double g = grad[idx];
+                    if (!isfinite(g)) continue;
+                    am[idx] = b1 * am[idx] + (1.0 - b1) * g;
+                    av[idx] = b2 * av[idx] + (1.0 - b2) * g * g;
+                    double upd = lr * (am[idx] / bc1) / (sqrt(av[idx] / bc2) + 1e-8);
+                    if (upd > 0.05) upd = 0.05;
+                    if (upd < -0.05) upd = -0.05;
+                    m->params[idx] -= (float)upd;
+                }
+            }
+        }
+    }
+    free(grad); free(am); free(av);
+}
+
 int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
                         const WuBuScaleConfig *cfg,
                         const double *fisher_diag,
@@ -46,6 +109,12 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
         scale_copy_global_blocks(built.ema_params, &built, m->ema_params, m);
 
     const size_t D = (size_t)m->cfg.d_model;
+    const uint32_t moe_e = (m->cfg.curv_moe_experts > 1u &&
+                            m->lo_moe_proto != SIZE_MAX &&
+                            (F0 % m->cfg.curv_moe_experts) == 0u &&
+                            (new_d_ff % m->cfg.curv_moe_experts) == 0u)
+                         ? m->cfg.curv_moe_experts : 1u;
+    const uint32_t Fe0 = F0 / moe_e, Fe1 = new_d_ff / moe_e;
     double e_before = 0.0, e_after = 0.0;
     for (size_t l = 0; l < m->cfg.n_layers; l++) {
         ScaleImpEntry *imp = (ScaleImpEntry *)calloc(F0, sizeof(ScaleImpEntry));
@@ -53,11 +122,23 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
         scale_layer_importance(m, l, fisher_diag, imp);
         qsort(imp, F0, sizeof(ScaleImpEntry), scale_cmp_imp_desc);
         uint32_t *keep = (uint32_t *)calloc(new_d_ff, sizeof(uint32_t));
-        if (!keep) {
-            free(imp); scale_free_calib(cal, m->cfg.n_layers);
+        uint8_t *chosen = (uint8_t *)calloc(F0, 1u);
+        if (!keep || !chosen) {
+            free(imp); free(keep); free(chosen); scale_free_calib(cal, m->cfg.n_layers);
             wubu_free(&built); return -7;
         }
-        for (uint32_t k = 0; k < new_d_ff; k++) keep[k] = imp[k].idx;
+        for (uint32_t e = 0; e < moe_e; e++) {
+            const uint32_t lo_i = e * Fe0, hi_i = lo_i + Fe0;
+            uint32_t got = 0;
+            for (uint32_t r = 0; r < F0 && got < Fe1; r++) {
+                uint32_t idx = imp[r].idx;
+                if (idx >= lo_i && idx < hi_i) {
+                    keep[(size_t)e * Fe1 + got] = idx;
+                    chosen[idx] = 1u;
+                    got++;
+                }
+            }
+        }
 
         /* If the discarded neurons are exactly zero (relaxed capacity), the
          * kept columns already represent the function bit-for-bit; skip the
@@ -68,8 +149,8 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
             const float *g_l = m->params + base_l + m->lo_w_gate;
             const float *u_l = m->params + base_l + m->lo_w_up;
             const float *v_l = m->params + base_l + m->lo_w_down;
-            for (uint32_t k = new_d_ff; k < F0 && removed_zero; k++) {
-                uint32_t s = imp[k].idx;
+            for (uint32_t s = 0; s < F0 && removed_zero; s++) {
+                if (chosen[s]) continue;
                 for (size_t i = 0; i < D; i++) {
                     if (g_l[(size_t)s * D + i] != 0.0f ||
                         u_l[(size_t)s * D + i] != 0.0f) {
@@ -86,6 +167,7 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
                 }
             }
         }
+        free(chosen);
         if (removed_zero) {
             for (uint32_t a = 1u; a < new_d_ff; a++) {
                 uint32_t v = keep[a];
@@ -99,6 +181,7 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
         }
 
         float *w_new = NULL;
+        float *wg_new = NULL, *up_new = NULL;
         double ret_l = 1.0, e0_l = 0.0, e1_l = 0.0;
         if (!removed_zero) {
             w_new = (float *)calloc((size_t)new_d_ff * D, sizeof(float));
@@ -106,13 +189,31 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
                 free(imp); free(keep); scale_free_calib(cal, m->cfg.n_layers);
                 wubu_free(&built); return -7;
             }
-            int frc = scale_ls_fit_down(m, l, &cal[l], keep, new_d_ff, ridge,
-                                        w_new, &ret_l, &e0_l, &e1_l);
+            int frc = scale_ls_fit_down_experts(m, l, &cal[l], keep, new_d_ff,
+                                                moe_e, ridge, w_new,
+                                                &ret_l, &e0_l, &e1_l);
             if (frc != 0) {
                 free(imp); free(keep); free(w_new);
                 scale_free_calib(cal, m->cfg.n_layers);
                 wubu_free(&built);
                 return -8;
+            }
+            if (ret_l < 0.995) {
+                wg_new = (float *)calloc((size_t)new_d_ff * D, sizeof(float));
+                up_new = (float *)calloc((size_t)new_d_ff * D, sizeof(float));
+                if (!wg_new || !up_new) {
+                    free(imp); free(keep); free(w_new); free(wg_new); free(up_new);
+                    scale_free_calib(cal, m->cfg.n_layers);
+                    wubu_free(&built); return -7;
+                }
+                int drc = scale_distill_fold_experts(m, l, &cal[l], keep, new_d_ff,
+                                                     moe_e, wg_new, up_new, w_new,
+                                                     &ret_l, &e0_l, &e1_l);
+                if (drc != 0) {
+                    free(imp); free(keep); free(w_new); free(wg_new); free(up_new);
+                    scale_free_calib(cal, m->cfg.n_layers);
+                    wubu_free(&built); return -8;
+                }
             }
         }
 
@@ -133,28 +234,58 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
             scale_copy_layer(built.ema_params, &built, m->ema_params, m, l, l, &plan);
         if (w_new) {
             const size_t db = built.off_layers + l * built.layer_stride;
+            if (wg_new) {
+                memcpy(built.params + db + built.lo_w_gate, wg_new,
+                       (size_t)new_d_ff * D * sizeof(float));
+                memcpy(built.params + db + built.lo_w_up, up_new,
+                       (size_t)new_d_ff * D * sizeof(float));
+            }
             memcpy(built.params + db + built.lo_w_down, w_new,
                    (size_t)new_d_ff * D * sizeof(float));
-            /* The refit W_down is a fresh parameter block: its historical
-             * moments are meaningless, and its EMA shadow starts at the new
-             * weights. */
+            /* The refit W_down (and any distilled gate/up rows) is a fresh
+             * parameter block: its historical moments are meaningless, and
+             * its EMA shadow starts at the new weights. */
             if (built.opt_m) {
                 memset(built.opt_m + db + built.lo_w_down, 0,
                        (size_t)new_d_ff * D * sizeof(float));
                 memset(built.opt_v + db + built.lo_w_down, 0,
                        (size_t)new_d_ff * D * sizeof(float));
+                if (wg_new) {
+                    memset(built.opt_m + db + built.lo_w_gate, 0,
+                           (size_t)new_d_ff * D * sizeof(float));
+                    memset(built.opt_v + db + built.lo_w_gate, 0,
+                           (size_t)new_d_ff * D * sizeof(float));
+                    memset(built.opt_m + db + built.lo_w_up, 0,
+                           (size_t)new_d_ff * D * sizeof(float));
+                    memset(built.opt_v + db + built.lo_w_up, 0,
+                           (size_t)new_d_ff * D * sizeof(float));
+                }
             }
-            if (built.opt_muon)
+            if (built.opt_muon) {
                 memset(built.opt_muon + db + built.lo_w_down, 0,
                        (size_t)new_d_ff * D * sizeof(float));
-            if (built.ema_params)
+                if (wg_new) {
+                    memset(built.opt_muon + db + built.lo_w_gate, 0,
+                           (size_t)new_d_ff * D * sizeof(float));
+                    memset(built.opt_muon + db + built.lo_w_up, 0,
+                           (size_t)new_d_ff * D * sizeof(float));
+                }
+            }
+            if (built.ema_params) {
+                if (wg_new) {
+                    memcpy(built.ema_params + db + built.lo_w_gate, wg_new,
+                           (size_t)new_d_ff * D * sizeof(float));
+                    memcpy(built.ema_params + db + built.lo_w_up, up_new,
+                           (size_t)new_d_ff * D * sizeof(float));
+                }
                 memcpy(built.ema_params + db + built.lo_w_down, w_new,
                        (size_t)new_d_ff * D * sizeof(float));
+            }
         }
 
         e_before += e0_l;
         e_after += e1_l;
-        free(imp); free(keep); free(w_new);
+        free(imp); free(keep); free(w_new); free(wg_new); free(up_new);
     }
     scale_free_calib(cal, m->cfg.n_layers);
 
@@ -174,6 +305,8 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
     scale_copy_meta(&built, m);
     wubu_free(m);
     *m = built;
+    if (ratio < 0.9995 && calib_data && calib_len > (size_t)built.cfg.ctx_len + 1u)
+        scale_heal_folded_ffn(m, calib_data, calib_len, 120, 0.0);
     return 0;
 }
 
@@ -204,7 +337,20 @@ int wubu_scale_prune_ffn_naive(WuBuModel *m, uint32_t new_d_ff)
         if (!imp || !keep) { free(imp); free(keep); wubu_free(&built); return -5; }
         scale_layer_importance(m, l, NULL, imp);
         qsort(imp, F0, sizeof(ScaleImpEntry), scale_cmp_imp_desc);
-        for (uint32_t k = 0; k < new_d_ff; k++) keep[k] = imp[k].idx;
+        const uint32_t moe_e = (m->cfg.curv_moe_experts > 1u &&
+                                m->lo_moe_proto != SIZE_MAX &&
+                                (F0 % m->cfg.curv_moe_experts) == 0u &&
+                                (new_d_ff % m->cfg.curv_moe_experts) == 0u)
+                             ? m->cfg.curv_moe_experts : 1u;
+        const uint32_t Fe0 = F0 / moe_e, Fe1 = new_d_ff / moe_e;
+        for (uint32_t e = 0; e < moe_e; e++) {
+            const uint32_t lo_i = e * Fe0, hi_i = lo_i + Fe0;
+            uint32_t got = 0;
+            for (uint32_t r = 0; r < F0 && got < Fe1; r++) {
+                uint32_t idx = imp[r].idx;
+                if (idx >= lo_i && idx < hi_i) keep[(size_t)e * Fe1 + got++] = idx;
+            }
+        }
         /* Keep surviving neurons in canonical ascending order so a fold that
          * removes only relaxed (zero) neurons is bit-for-bit exact. */
         for (uint32_t a = 1u; a < new_d_ff; a++) {
@@ -431,7 +577,7 @@ int wubu_scale_merge_ball_best(WuBuModel *m,
     double best_bpc = 1e300;
     WuBuMergeReport best_rep;
     memset(&best_rep, 0, sizeof(best_rep));
-    for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
+    for (uint32_t l = 1u; l < m->cfg.n_layers; l++) {
         WuBuModel trial;
         if (wubu_model_snapshot_alloc(&trial, &base) != 0) continue;
         WuBuMergeReport mr;
@@ -455,8 +601,14 @@ int wubu_scale_merge_ball_best(WuBuModel *m,
     }
     wubu_model_snapshot_free(&base);
     if (!have_best) return -3;
+    double pre_bpc = 1e30, pre_bn2 = 0.0;
+    if (wubu_scale_eval_bpc(m, val_data, val_len, &pre_bpc, &pre_bn2) != 0 ||
+        !isfinite(pre_bpc))
+        pre_bpc = 0.0;
     wubu_free(m);
     *m = best;
+    if (val_len > (size_t)m->cfg.ctx_len + 1u)
+        scale_heal_folded_ffn(m, val_data, val_len, 60, pre_bpc);
     if (out) *out = best_rep;
     return 0;
 }

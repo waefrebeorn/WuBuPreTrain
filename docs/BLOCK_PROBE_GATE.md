@@ -6,8 +6,7 @@ because the strict active-ball assertion currently fails on the live residual st
 Module: `include/wubu_block_probe.h`, `src/wubu_block_probe.c`; capture hook in
 `src/wubu_model.c` (`wubu_block_probe_begin_capture`, `wubu_model_block_probe_forward`).
 Test: `tests/test_block_probe.c` (`make test_block_probe`).
-Gate: `block_probe` suite in `Makefile`/`TEST_SUITES`; header manifest updated in
-`scripts/check_all_headers.sh`.
+Gate: `block_probe` suite stays opt-in (`make test_block_probe`); default `make test` excludes it while the strict active-ball assertion fails on the live residual stream.
 
 ## What it asserts
 

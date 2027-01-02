@@ -16,6 +16,60 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+/* ---------- calibration capture ---------- */
+
+#define MOE_CAP_MAX_LAYERS 64u
+#define MOE_CAP_MAX_EXPERTS 16u
+
+static float *g_moe_cap_buf = NULL;
+static size_t g_moe_cap_rows_per = 0u;
+static uint32_t g_moe_cap_dim = 0u;
+static uint32_t g_moe_cap_layers = 0u;
+static uint32_t g_moe_cap_experts = 0u;
+static size_t g_moe_cap_n[MOE_CAP_MAX_LAYERS][MOE_CAP_MAX_EXPERTS];
+static uint32_t g_moe_cap_layer = UINT32_MAX;
+static int g_moe_cap_on = 0;
+
+void wubu_moe_capture_begin(float *buf, size_t rows_per, uint32_t dim,
+                            uint32_t layers, uint32_t experts)
+{
+    g_moe_cap_buf = buf;
+    g_moe_cap_rows_per = rows_per;
+    g_moe_cap_dim = dim;
+    g_moe_cap_layers = layers;
+    g_moe_cap_experts = experts;
+    memset(g_moe_cap_n, 0, sizeof(g_moe_cap_n));
+    g_moe_cap_layer = UINT32_MAX;
+    g_moe_cap_on = (buf != NULL && rows_per > 0u && dim > 0u &&
+                    layers <= MOE_CAP_MAX_LAYERS && experts <= MOE_CAP_MAX_EXPERTS);
+}
+
+void wubu_moe_capture_end(void)
+{
+    g_moe_cap_on = 0;
+    g_moe_cap_buf = NULL;
+}
+
+void wubu_moe_capture_set_layer(uint32_t layer)
+{
+    g_moe_cap_layer = layer;
+}
+
+size_t wubu_moe_capture_rows(uint32_t layer, uint32_t expert)
+{
+    if (layer >= MOE_CAP_MAX_LAYERS || expert >= MOE_CAP_MAX_EXPERTS) return 0u;
+    return g_moe_cap_n[layer][expert];
+}
+
+const float *wubu_moe_capture_data(uint32_t layer, uint32_t expert)
+{
+    if (layer >= MOE_CAP_MAX_LAYERS || expert >= MOE_CAP_MAX_EXPERTS ||
+        !g_moe_cap_buf || layer >= g_moe_cap_layers || expert >= g_moe_cap_experts)
+        return NULL;
+    return g_moe_cap_buf + ((size_t)layer * g_moe_cap_experts + expert) *
+                             g_moe_cap_rows_per * g_moe_cap_dim;
+}
+
 /* ---------- small numeric helpers ---------- */
 
 static double cm_softplus(double x)
@@ -287,7 +341,7 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
                           const float *h, const float *x_mlp, size_t T,
                           float *out, WuBuCurvMoECache **out_cache)
 {
-    if (!cfg || !params || !h || !out || !out_cache) return -1;
+    if (!cfg || !params || !h || !out) return -1;
     const uint32_t E = cfg->n_experts, k = cfg->top_k, D = cfg->dim, Fe = cfg->hidden;
     if (E == 0u || D == 0u || Fe == 0u || k == 0u || k > E) return -1;
     if (!params->w_gate || !params->w_up || !params->w_down || !params->proto ||
@@ -309,6 +363,16 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
     double *pebuf = scratch + D;
     double *ebuf = pebuf + D;
     double *fbuf = ebuf + E;
+    double *cap_y = NULL, *cap_u = NULL, *cap_un = NULL;
+    const bool cap_on = (g_moe_cap_on && g_moe_cap_buf &&
+                         g_moe_cap_layer < g_moe_cap_layers &&
+                         g_moe_cap_dim == (uint32_t)D &&
+                         g_moe_cap_experts >= E);
+    if (cap_on) {
+        cap_y = (double *)malloc((size_t)D * sizeof(double));
+        cap_u = (double *)malloc((size_t)D * sizeof(double));
+        cap_un = (double *)malloc((size_t)D * sizeof(double));
+    }
 
     for (size_t t = 0; t < T; t++) {
         const float *hf = h + t * (size_t)D;
@@ -327,6 +391,29 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
         c->hscale[t] = scale;
         double *hp = c->hp + t * (size_t)D;
         for (uint32_t i = 0; i < D; i++) hp[i] = hbuf[i] * scale;
+
+        if (cap_on && cap_y && cap_u && cap_un) {
+            for (uint32_t e = 0; e < E; e++) {
+                if (g_moe_cap_n[g_moe_cap_layer][e] >= g_moe_cap_rows_per) continue;
+                if (c->euclid) {
+                    const float *xf = x_mlp + t * (size_t)D;
+                    for (uint32_t i = 0; i < D; i++) cap_u[i] = (double)xf[i];
+                } else {
+                    const double ce = wubu_curv_moe_expert_curvature(
+                        (double)params->curv_raw[e], cfg->curv_floor);
+                    const double ys = sqrt(c_l / ce);
+                    for (uint32_t i = 0; i < D; i++) cap_y[i] = hp[i] * ys;
+                    if (wubu_ball_moe_log_zero(ce, cap_y, cap_u, D) != 0) continue;
+                }
+                cm_rmsnorm_fwd(cap_u, cap_un, D, eps);
+                size_t nr = g_moe_cap_n[g_moe_cap_layer][e];
+                float *dst = g_moe_cap_buf +
+                    (((size_t)g_moe_cap_layer * g_moe_cap_experts + e) *
+                     g_moe_cap_rows_per + nr) * g_moe_cap_dim;
+                for (uint32_t i = 0; i < D; i++) dst[i] = (float)cap_un[i];
+                g_moe_cap_n[g_moe_cap_layer][e] = nr + 1u;
+            }
+        }
 
         /* 2. router logits from the token's current geometry */
         double row_max = -1e30;
@@ -381,7 +468,8 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
         if (E > 64u) cp = (uint32_t *)malloc((size_t)k * sizeof(uint32_t));
         if (!used || !cp) {
             free(used); if (cp != chosen) free(cp);
-            free(scratch); wubu_curv_moe_cache_free(c); return -1;
+            free(scratch);
+    free(cap_y); free(cap_u); free(cap_un); wubu_curv_moe_cache_free(c); return -1;
         }
         for (uint32_t j = 0; j < k; j++) {
             uint32_t best = 0u;
@@ -434,14 +522,16 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
                 if (D > 64u) yep = (double *)malloc((size_t)D * sizeof(double));
                 if (!yep) {
                     if (cp != chosen) free(cp);
-                    free(scratch); wubu_curv_moe_cache_free(c); return -1;
+                    free(scratch);
+    free(cap_y); free(cap_u); free(cap_un); wubu_curv_moe_cache_free(c); return -1;
                 }
                 for (uint32_t i = 0; i < D; i++) yep[i] = hp[i] * ys;
                 int rc = wubu_ball_moe_log_zero(ce, yep, u, D);
                 if (yep != ye) free(yep);
                 if (rc != 0) {
                     if (cp != chosen) free(cp);
-                    free(scratch); wubu_curv_moe_cache_free(c); return -1;
+                    free(scratch);
+    free(cap_y); free(cap_u); free(cap_un); wubu_curv_moe_cache_free(c); return -1;
                 }
                 cm_rmsnorm_fwd(u, un, D, eps);
             }
@@ -478,7 +568,8 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
                 int rc = wubu_ball_moe_exp_zero(ce, tang, zpre, D);
                 if (rc != 0) {
                     if (cp != chosen) free(cp);
-                    free(scratch); wubu_curv_moe_cache_free(c); return -1;
+                    free(scratch);
+    free(cap_y); free(cap_u); free(cap_un); wubu_curv_moe_cache_free(c); return -1;
                 }
                 double sc = sqrt(ce / c_l);
                 for (uint32_t i = 0; i < D; i++) z[i] = zpre[i] * sc;
@@ -490,6 +581,7 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
         (void)fbuf;
     }
     free(scratch);
+    free(cap_y); free(cap_u); free(cap_un);
 
     /* Auxiliary-loss-free selection-bias update (sign rule toward uniform). */
     if (cfg->bias && cfg->bias_rate > 0.0 && cfg->update_bias && T > 0u) {
@@ -528,7 +620,8 @@ int wubu_curv_moe_forward(const WuBuCurvMoECfg *cfg, const WuBuCurvMoEParams *pa
         }
     }
     c->aux = aux;
-    *out_cache = c;
+    if (out_cache) *out_cache = c;
+    else wubu_curv_moe_cache_free(c);
     return 0;
 }
 

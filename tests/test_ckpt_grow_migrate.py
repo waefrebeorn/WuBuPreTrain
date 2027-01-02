@@ -392,6 +392,49 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         self.assertEqual(ev.returncode, 0, ev.stderr[-2000:])
         self.assertIn("OVERALL val", ev.stdout + ev.stderr)
 
+    def test_product_head_split_zero_override_resets_checkpoint(self):
+        """--product-head-split 0 must reset a checkpoint-stored non-zero split.
+
+        The old guard only applied the override when the parsed value was
+        non-zero, so the baseline arm silently inherited the split arm value.
+        """
+        split_ckpt = str(self.dir / "split.wubu")
+        reset_ckpt = str(self.dir / "split_reset.wubu")
+        cp = self._steps(
+            "split_save", ["--steps", "1", "--product-head-split", "2", "--save", split_ckpt]
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
+        info = TOOL.parse_wubu_checkpoint(split_ckpt)
+        self.assertEqual(info["kv"].get("product_head_split"), 2)
+
+        cp = self._steps(
+            "split_reset",
+            [
+                "--resume", split_ckpt, "--steps", "1",
+                "--product-head-split", "0", "--save-opt", "--save", reset_ckpt,
+            ],
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
+        info = TOOL.parse_wubu_checkpoint(reset_ckpt)
+        self.assertTrue(info["healthy"])
+        self.assertEqual(info["kv"].get("product_head_split"), 0)
+
+    def test_product_euc_curv_cli_round_trip(self):
+        """The Euclidean head curvature is configurable and stored in the KV."""
+        ckpt = str(self.dir / "euc_curv.wubu")
+        cp = self._steps(
+            "euc_curv",
+            [
+                "--steps", "1", "--product-head-split", "2",
+                "--product-euc-curv", "0.25", "--save", ckpt,
+            ],
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
+        info = TOOL.parse_wubu_checkpoint(ckpt)
+        self.assertTrue(info["healthy"])
+        self.assertEqual(info["kv"].get("product_head_split"), 2)
+        self.assertAlmostEqual(info["kv"].get("product_euc_curv"), 0.25, places=6)
+
     def test_eval_accepts_pre_hops_fingerprint_checkpoint(self):
         """An eval-only load of a checkpoint saved before ball_hops joined the
         config fingerprint must load instead of failing closed with -6."""

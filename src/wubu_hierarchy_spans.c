@@ -3,7 +3,7 @@
  * it without pulling in all of wubu_model.c. */
 #include <stddef.h>
 #include <stdint.h>
-#include "wubu_model.h"
+#include "wubu_hierarchy_spans.h"
 
 /* Identify parent/child spans from document structure in the byte stream.
  * Recognized hierarchy cues are indentation (two spaces or one tab per

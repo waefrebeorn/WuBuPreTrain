@@ -1,0 +1,376 @@
+# WuBu base-model training diversification design
+
+Status: design proposal grounded in 2026 online research. No arm below is claimed measured until its own gate prints green on this tree; baseline numbers quoted from `README.md`/`WUBU_SPEC.md` are historical owner-run results, not audit-gate reproductions.
+
+Current training is one kind: fixed mixed corpus, single next-token objective, one geometry preset, sequential stable training, and a single final checkpoint. The design below splits pretraining into measurable arms and gates each arm separately before scaling the headline.
+
+## Arm 1 — phased data curriculum instead of one fixed mix
+
+Research basis:
+- Data mix and curriculum are separate controls; phased pretraining varies domain proportions across phases, keeps reasoning-heavy data later, changes distribution gradually, and uses staged general-to-code/tool-use/long-context/agent data (A Survey of Large Language Models, https://link.springer.com/content/pdf/10.1007/s11704-026-60308-3.pdf).
+- Multi-stage pipelines pair curriculum with strategic replay to curb forgetting; curricula sequence by difficulty or learnability, and late-stage annealing is distinct from offline filtering (A Data-Centric Perspective on the Lifecycle of LLMs, https://arxiv.org/html/2612.34128).
+- Curriculum pretraining over 200 models up to 100B tokens cut steps 18–45% to baseline; warmup curriculum before random sampling sustained up to 3.5%; best difficulty signals were compression ratio, lexical diversity MTLD, and readability Flesch Reading Ease (Beyond Random Sampling, https://aclanthology.org/2026.eacl-long.271/).
+
+Design:
+1. Phase pretraining into general foundation -> domain/structured mix -> reasoning/code/long-context/agent data, with gradual domain reweighting between phases.
+2. Score difficulty by compression ratio, MTLD, Flesch; use pacing or interleaved curricula, not only vanilla easy-first.
+3. Keep a warmup-curriculum window before standard random sampling.
+4. Anneal on upsampled high-quality math/code data; do not mix eval-only data into training.
+
+Gate: same-seed step/token-matched baseline versus curriculum arm; report steps to baseline BPC, final held-out BPC/PPL per domain, and difficulty-signal ablations. Never quote pooled improvement without per-domain table.
+
+## Arm 2 — learnability-aware sampling and replay scheduling
+
+Research basis: Learnability curricula prioritize examples by difficulty or reward variance; late-stage annealing modulates exposure (Data-Centric survey above). Spaced Repetition Training recovers 5–37 pp old-knowledge accuracy lost by naive continual pretraining while preserving new knowledge (https://arxiv.org/pdf/2608.17530). Replay of pretraining data greatly reduces forgetting; self-generated replay can substitute when pretraining data is unavailable (Forgetting in Language Models, https://arxiv.org/html/2605.26097).
+
+Design:
+1. Sample by learnability window: prompts the current model solves sometimes, not always/never.
+2. Schedule old-domain replay with SM-2-style spaced repetition rather than uniform replay.
+3. When continuing on new data, replay pretraining data or self-generated data; keep low LR where capacity is saturated.
+
+Gate: old-domain benchmark recovery pp, new-domain gain, stability-plasticity tradeoff versus naive CPT and uniform replay.
+
+## Arm 3 — synthetic data and distillation arms, chosen by compute split
+
+Research basis:
+- Small-model families commonly use synthetic data and explicit curation; distillation from a larger teacher and RL beyond preference optimization each appear in more than half of 22 families (SLMs Can Still Pack a Punch, https://arxiv.org/html/2501.05465).
+- Distillation scaling laws predict student performance from teacher/student compute split; distillation outperforms supervised pretraining only up to a compute level depending on student size or teacher reuse; very strong teachers can saturate or reverse logit distillation, small undertrained teachers can still help (same survey).
+- Pretraining under infinite compute: train data-efficient teacher, sample unconditionally, mix real and synthetic tokens to avoid collapse; fresh student can outperform teacher (ICLR 2026, https://proceedings.iclr.cc/paper_files/paper/2026/file/79682ef54677a2cb3dfb8383b372037f-Paper-Conference.pdf).
+- Synthetic Bootstrapped Pretraining learns inter-document relations then synthesizes corpus for joint training; compute-matched 3B/6B experiments (https://proceedings.iclr.cc/paper_files/paper/2026/file/382a8606a85ca6ec7c06185a1a95ce8b-Paper-Conference.pdf).
+- Generative Curation distills curation into a small cascade and rewrites documents for utility (https://arxiv.org/pdf/2612.02061).
+
+Design:
+1. Run privileged self-teacher loop first; keep only oracle-better teacher positions.
+2. Choose distillation only when teacher/student compute split favors it; reuse one teacher across students when possible.
+3. Mix real tokens with teacher-sampled synthetic tokens; guard model collapse with real-data floor and diversity checks.
+4. Reuse saved teacher RL rollouts instead of separate generation pass where pass rates and log-likelihoods are already recorded (Don't Discard Your Rollouts, https://arxiv.org/pdf/2611.26803).
+5. Vendor external frameworks as reference only; reimplement scoring/composition/ledger/executor argv in C11 behind `make test_<name>` with fail-closed gates.
+
+Gate: same-seed student BPC and downstream score versus supervised-pretraining-only arm; teacher-quality gate; collapse detector on synthetic fraction; rollout-reuse accuracy versus canonical distillation at zero extra inference cost.
+
+## Arm 4 — post-training staged as distill-first, then verifiable RL
+
+Research basis:
+- Small model and bigger model already does task well -> distill first, RL later; DeepSeek distillation into small models beat direct RL; Qwen3-8B on-policy distillation beat RL by 7-10 points at ~1/10 compute (LLM Field Guide 08, https://pongsak.dev/2026/11/06/llm-field-guide-08-adapting-a-model/; Hitchhiker's Guide, https://arxiv.org/abs/2606.24937).
+- GRPO verifier tasks: curate prompts current model solves sometimes; G=8 balances variance and cost (DL4Sci GRPO notes, https://elynncc.github.io/rl-book/docs/04-rl-for-llms/04-rlvr-grpo/).
+- SPEC-Distill teacher prefixes as early scaffold then speculative self-reuse cut online rollout tokens ~60% and rollout time 10.90->7.06 hours on Qwen3-4B (https://aclanthology.org/2026.emnlp-main.814.pdf).
+- Rollout reuse from GRPO metadata matches canonical distillation across maths/coding (arXiv 2611.26803 above).
+
+Design:
+1. Cold-start SFT on good trajectories before RL.
+2. Distill from stronger teacher first; only add GRPO on verifiable tasks with isolated sandbox and tamper-proof verifier.
+3. Use intermediate-difficulty prompts; G=8; tiny LR ~1e-6 for preference/GRPO unless measured otherwise.
+4. Prefer teacher-prefix scaffolding early, then speculative self-reuse; reuse rollout metadata.
+5. Anti-hacking gates: hidden tests, KL early stop, group degeneracy guard.
+
+Gate: verifier accuracy on held-out tasks with Wilson 95% CIs, reward hacking probes, KL to reference, rollout token cost; token- and compute-matched non-teacher controls over at least 3 seeds with teacher train+inference cost counted separately, per-domain BPC, and efficiency (`params`, resident bytes, disk footprint, energy/token, latency/token); the gate fails on unmatched budgets.
+
+## Arm 5 — capacity growth through sparse MoE and upcycling, not only dense scaling
+
+Research basis:
+- MoE survey five dimensions: expert granularity, topology, routing freedom, load-balancing scope, execution; 2026 common combination token-choice Top-k + fine-grained experts + optional shared path + global/batch-wise balance or ALF + topology-limited routing + dropless kernels/communication overlap + runtime placement (https://ar5iv.labs.arxiv.org/html/2608.08650).
+- MoE scaling law factors: data size, total size, activated size, number active experts, shared-expert ratio; 450 controlled experiments (https://aclanthology.org/2026.emnlp-main.1227.pdf).
+- Sparse upcycling converts dense checkpoint into MoE to avoid training from scratch; drop-upcycling and partial re-initialization combat expert homogeneity; dense equal-quality model may be simpler/cheaper at small deployments (https://zenodo.org/records/21610062/files/04_moe-training-sparse-upcycling.pdf).
+- Expert pruning mid-training then distillation: Inkling 2 Mini pruned 384->128 experts per layer then distilled (SLM survey above).
+- Balancing scope crucial for specialization while maintaining utilization; small-scale testbed 50M active/270M total generalizes 35x (https://arxiv.org/pdf/2604.07030v1).
+
+Design:
+1. Grow capacity by fine-grained experts with shared expert and Top-k routing; keep per-token compute bounded.
+2. Upcycle existing dense checkpoint rather than from-scratch MoE; apply drop-upcycling/partial reinit if experts homogenize.
+3. Sweep activated experts/shared ratio at small scale before large commitment; report scaling-law factors.
+4. Prune dead experts mid-training only with fitness gate and distillation recovery.
+
+Gate: expert utilization and specialization metrics, load balance without token dropping, upcycle parity versus from-scratch MoE at matched compute, inference cost per token.
+
+## Arm 6 — continual learning with replay, spaced repetition, and capacity-aware updates
+
+Research basis above Arm2 plus:
+- Small models fewer heads more forgetting; LightLoRA sparse fine-tuning for SLM continual learning (https://aclanthology.org/2026.emnlp-main.1099.pdf).
+- Time-incremental CPT did not cause catastrophic forgetting when data implicitly replays pre-cutoff content; forgetting is property of disjoint regimes (https://arxiv.org/html/2609.23916v1).
+- Component-level interventions: V/O rollback improves prior-domain Wiki while leaving new domains nearly unchanged; MLP rollback recovers Wiki but damages new domains; Q/K rollback no recovery (https://aclanthology.org/2026.findings-emnlp.1583.pdf).
+- SCALE width upscaling inserts lightweight expansions into linear modules while freezing pretrained parameters, preserves residual/attention topologies (https://aclanthology.org/2026.findings-acl.2037.pdf).
+- Upscaling reuses learned behavior when training larger; include English replay during target-language CPT (https://aclanthology.org/2026.findings-aacl.221.pdf).
+
+Design:
+1. Continual arms replay pretraining/self-generated data; use spaced repetition scheduling.
+2. Prefer V/O-targeted rollback probes before global rollback; log component-level intervention profiles.
+3. Use width upscaling with frozen pretrained parameters for capacity without perturbing base functionality.
+4. Include general replay in domain CPT; avoid disjoint regimes.
+
+Gate: old-domain recovery, new-domain gain, stability-plasticity tradeoff, component rollback probe table.
+
+## Arm 7 — unified multimodal pretraining through one token/latent interface
+
+Research basis:
+- Unified MLLMs any-to-any; tokenizers continuous or discrete; audio codec VQ-VAE EnCodec SoundStream WavTokenizer (https://aclanthology.org/2026.findings-acl.1853.pdf).
+- Unified tokenization bottleneck: modality-specific tokenizers produce misaligned abstractions and uneven lengths; shared continuous latent spaces, shared discrete codebooks, variable-rate hierarchical compression, tokenizer-scheduler co-design (https://arxiv.org/html/2609.19445).
+- Native all-modal next-token autoregression: Chameleon Janus-Pro map all modalities into shared token space; modal quantizers/VAEs pretrained independently and frozen; images/audio/text same gradient treatment same softmax (Toward Native Multimodal Modeling, https://aclanthology.org/2026.findings-emnlp.220.pdf).
+- One transformer early fusion all modalities often MoE; multimodal input/output decoder heads VAE/DiT/codec (Frontier VLM survey, https://arxiv.org/pdf/2501.02189).
+- Omnimodal embeddings hybrid distillation; semantic vs acoustic tokens SpeechTokenizer RepCodec Language-Codec (https://arxiv.org/html/2611.00172v1).
+
+Design:
+1. Encode all modalities through one canvas/codec contract before pretrain claims; single encoder head as doctrine.
+2. Pretrain modal quantizers/VAEs independently and freeze before joint training; shared token stream or shared latent space.
+3. Prefer variable-rate hierarchical compression to keep sequence lengths balanced; tokenizer-scheduler co-design for KV reuse.
+4. Split semantic and acoustic tokens where speech is required; measure token counts per modality.
+
+Gate: modality roundtrip PSNR/SNR or equivalent codec gate, cross-modal retrieval/alignment, unified next-token loss parity, per-modality token budget.
+
+## Arm 8 — asynchronous distributed training with staleness controls
+
+Already covered by async-training recipes; do not adopt unbounded async. Every arm names staleness and control:
+- one-step delay with Error Feedback before claiming speed; same-seed sync versus async-EF gate and quote both BPC delta and speedup.
+- clip gradients under async delays; discard/downweight stale updates by age; ordered local momentum aggregation; rescale worker stepsizes to worker speed; bound weight-version inconsistency PACI/FRESCO; couple staleness budgets to task difficulty; off-policy corrections for stale rollouts.
+Gate: same-seed sync baseline, async-EF BPC delta, speedup, staleness-age discard effectiveness.
+
+Status (measured on the live `wubu_fast` training path): runtime controls landed as `--async-delay 1|2`,
+`--async-max-staleness`, `--async-stale-decay`, `--async-grad-clip`, `--async-ef`. Gate:
+`scripts/wubu_async_train_gate.py` (same-seed sync/async/EF plus control checks for EF banner,
+staleness drop, stale decay and gradient clipping). At 5 steps seed 42: sync 4.6369 train / 6.5838
+BPC, async one-step 4.9308 / 6.7628 BPC (+0.179), async+EF 4.8401 / 6.7246 BPC (+0.141), measured
+throughput speedup 0.8-1.2x across reruns (noise-level at 5 steps). EF recovers ~0.038 BPC of the
+gap but async remains worse than sync; `delay=2` with `max_staleness=1` dropped 1 of 4 gradients.
+The earlier 23dd4be finding (-0.1007 BPC at scale) stands: Arm 8 is not a quality win. See
+`docs/ASYNC_STALENESS_CONTROLS.md`.
+
+## Cross-cutting rules
+
+- Measure chance before model; large suites n240 independent seeds far-distractor control; per-family and CI beside pooled p; locks move only live gate agrees with large suites.
+- Report SKIP as failure; ablate before scaling headline; quote arm that moved gate not run that moved BPC.
+- Every arm gets own suite run on its checkpoint; no lock moves on curriculum-fixture-only evidence.
+- Amoeba lifecycle: train diagnose mutate validate archive rollback repeat; every batch closes gaps; at zero open gaps spawn fresh research axis.
+- Budget from body: aligned 56,376,832-param geometry ~1.13B tokens Chinchilla; micro honest run 150-300M tokens; growth to 70M must come with more data.
+- Never name model by parameter count; runtime dims; no fixed geometry/capacity/schedule per revolver doctrine.
+
+## Immediate next steps
+
+1. Land Arm1 pilot on current tiny/base preset with same-seed Euclidean and Poincare controls; report steps-to-baseline and per-domain BPC.
+2. Land Arm3 privileged self-teacher first, then teacher-sampled synthetic mix arm with collapse detector.
+3. Land Arm4 distill-first pilot on SFT pack; only then GRPO verifier arm with hidden tests.
+4. Land Arm5 upcycling pilot from existing dense checkpoint; report expert utilization and load balance.
+5. Land Arm6 replay/spaced-repetition pilot on domain CPT; report old-domain recovery.
+6. Land Arm7 codec/canvas roundtrip gate before any multimodal pretrain claim.
+7. Re-run full 106-gate regression after each arm; no push until green.
+
+# All WuBu designs on by default
+
+Status: `ALL-ON` default configuration as of 2026-12-31 (user order: BPC is
+reported, not a keep/drop gate). Every model-level geometric design below is
+enabled in `wubu_preset()` (`src/wubu_model.c`), so the CPU trainer, the live
+`wubu_step_token` path and the CUDA trainer all read the same
+`WuBuConfig` defaults. Previously measured A/B numbers are kept here as
+reported evidence, not as a gate.
+
+## Model config defaults
+
+| Design | Flag / config field | Default | CPU+CUDA wiring | Previously measured A/B (reported, not gating) |
+|---|---|---|---|---|
+| Mixed-curvature product head split | `--product-head-split` / `product_head_split` | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) |
+| Riemannian AdamW on embedding/readout rows | `--riem-embed-adam` / `riem_embed_adam` | ON (`1`) | optimizer row step CPU+CUDA | mean paired +0.0136 BPC, CI [-0.0374,+0.0646] (`docs/RIEMANNIAN_READOUT_ADAM.md`) |
+| Geodesic shared input/output decoding | `--geodesic-decode` / `geodesic_decode` | ON (`1`) | replaces `lm_head`, CPU+CUDA | mean paired +0.0083 BPC, CI [0.0040,0.0126]; latency 0.56 -> 0.91 s/tok (`docs/GEODESIC_SHARED_DECODING.md`) |
+| Hyperbolic RMSNorm | `--hyp-rmsnorm` / `hyp_rmsnorm` | ON (`1`) | every layer, CPU+CUDA | mean -0.0004 BPC (CI upper +0.0017), ~13% slower (`docs/MATH_HYP_GEOM.md`) |
+| Hyperbolic Poincare/Riemannian RoPE | `--hyp-rope` / `hyp_rope` | ON (`1`) | per-head attention, CPU+CUDA | norm+rope +1.9653 BPC (`docs/MATH_HYP_GEOM.md`) |
+| Layer-to-layer curvature transport | `--layer-transport` / `layer_transport` | ON (`1`) | residual stream CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | 3-seed neutral, latency +1-55% (`docs/LAYER_CURVATURE_TRANSPORT.md`) |
+| Learned SO(d) nest transition | `--nest-transition` / `nest_transition` | ON (`1`, learned rotation) | per-slot residual CPU; composes with Huginn and K>1 looped slots (CUDA trainer rejects Huginn and K>1) | A/B kept as evidence only (`docs/NEST_TRANSITION.md`) |
+| Curvature token router (H/E/S) | `--curv-router 2` / `curv_router` | ON (`2`) | dedicated per-layer router block, CPU+CUDA | 3 seeds, 2M tokens: no win (`docs/CURVATURE_TOKEN_ROUTER.md`) |
+| Mixed-curvature MoE FFN | `--curv-moe-experts 2` / `curv_moe_experts` | ON (`2`, top1) | FFN experts, CPU+CUDA | -0.0739 BPC vs dense, Pareto false; -0.0107 vs Euclidean MoE (`docs/CURV_MOE_PILOT.md`) |
+| Shell curvature ladder | `--shell-scale PHI` / `shell_scale` | ON (`PHI`) | curvature init + ladder objective, CPU+CUDA | overall -0.0003 BPC CPU (`docs/SHELL_CURVATURE_LADDER.md`) |
+| Poincare entailment-cone aux loss | `--entail-cone-weight 0.05 --entail-cone-aperture 0.5` / `entail_cone_weight`, `entail_cone_aperture` | ON (`0.05`, `0.5`) | hierarchy-span pair loss + analytic backward, CPU+CUDA | regression contract passes; GPU A/B queued in `docs/NOW.md` (`docs/ENTAILMENT_CONE.md`) |
+| Lorentz hyperboloid readout | `--lorentz-readout` / `lorentz_readout` | ON (`1`) | mixed logits, CPU+CUDA | mean paired +0.0009 BPC (`docs/LORENTZ_READOUT.md`) |
+| Nested multi-ball SSM | `--nested-balls 2` / `nested_balls` | ON (`2`) | per-layer nested SSM, CPU+CUDA | paired +0.00007 BPC, latency regression (`docs/NESTED_MULTIBALL_SSM.md`) |
+| Hybrid Ball-SSM layers | `--ssm-layers` / `ssm_mask` | ON (all layers) | ball SSM path, CPU+CUDA | WIRED (`docs/WAVE9C_BALL_SSM.md`) |
+| LLB interior integrator | `--llb` / `llb` | ON (`1`) | hyperbolic head integrator, CPU+CUDA | +0.1029 BPC overall (`docs/LLB_PILOT.md`) |
+| Ball-linsep shell router | `--shell-router` / `shell_router` | ON (`1`) | runtime fitted table hook | synthetic exact; real embeddings 0.446 vs LM head 0.719 (`docs/BALL_LINSEP_SHELL_ROUTER.md`) |
+| Mobius projection head | `--mobius-proj` / `mobius_proj` | ON (`1`) | head readout, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
+| Einstein midpoint readout | `--einstein-readout` / `einstein_readout` | ON (`1`) | head consensus, CPU+CUDA | WIRED (`docs/MATH_GAP_MAP.md`) |
+| MP-2S optimizer | `--mp2s` / `mp2s` | ON (`1`) | hidden 2D matrix step composed with AdamW | negative same-seed result (`docs/MP2S_PILOT.md`) |
+| Epsilon-Loxo-Rel transport | `--loxorel` / `loxorel` | ON (`1`) | attention causal transport | -0.096 BPC, ~2x latency (`docs/NOW.md`) |
+| Huginn fixed-point loop training | `--huginn` / `huginn` | ON (`1`, auto-off if `n_layers<3`) | recurrent loop | mixed axes, not adopted (`docs/HUGINN_MEDIUM_FOLLOWUP.md`) |
+| Causal windowed-graph multi-hop attention | `--ball-hops` / `ball_hops` | ON (`2`, edge window 1, tau 0.5) | embedding-boundary graph block + ball-attention hook, CPU+CUDA | deterministic propagation 55/55; GPU A/B queued under `docs/NOW.md` (`docs/MULTIHOP_ATTENTION.md`) |
+| Conformal LR damping | `--conformal-lr` / `conformal_lr` | ON (`1`, exp `1.0`) | AdamW segments CPU+CUDA (`wubu_adamw_range_conformal`, `wubu_t_adamw_kernel`) | GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
+| Boundary-invariant tangent clip | `--clip-boundary-invariant` / `clip_boundary_invariant` | ON (`1`, `--max-tangent-norm 2.0`) | AdamW segments CPU+CUDA | deterministic test green; GPU A/B pending (`docs/CONFORMAL_LR_BOUNDARY_CLIP.md`) |
+| On-manifold ball flow matching aux | `--ball-flow-weight` / `ball_flow_weight` | ON (`0.02`, steps 4, noise 0.05) | hidden-state aux, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_FLOW_MATCHING.md`) |
+
+`curv_router` and `curv_moe_experts` used to be rejected together because both
+lived in the trailing rows of the FFN gate matrix. The router now has its own
+per-layer parameter block (`lo_curv_router`), so both paths are active at the
+same time.
+
+## Side modules wired into the live interface
+
+| Design | Flag / entry point | Status | Notes |
+|---|---|---|---|
+| Hebbian fast weights + SHA-256 hash-chained update ledger | `--continual-hebb`, `--continual-ledger` | WIRED (unified live training flow + continual trainer) | default ON after each `--train`: bounded Poincare fast weights learned from the corpus, strict canary BPC improvement required (equal BPC rolls back; canary is the corpus tail, held out only from fast-weight learning), tainted windows skipped, one hash-chained ledger row appended and anchored (`<save>.hebb`, `<save>.hebb.ledger`, or `--continual-hebb-path` / `--continual-ledger`); a ledger/anchor write failure fails the run; support recall 8/8 (`docs/HEBBIAN_FAST_WEIGHTS.md`) |
+| HyperRL GRPO/RLVR reward shaping | `--hyper-rl` | WIRED (unified live training flow default ON after `--train`; `--no-hyper-rl` disables) | geodesic potential + weakest-link objective, verifier reward, KL anchor; standalone `--hyper-rl` stage still available (`docs/HYPER_RL.md`) |
+
+## Composition audit (2026-12-31)
+
+Flags that were ON in `wubu_preset()` while execution was skipped in the
+combined default path, and how they are now composed:
+
+- `layer_transport` and `nest_transition` were gated off whenever `huginn=1`
+  or `n_loops>1`. They now run on the CPU path in every slot schedule
+  (`wubu_seq_forward_backward`, `wubu_step_token`, live CPU trainer) with
+  per-slot pre-state sized `S_total*T*D` so Huginn detached chains cannot
+  overflow the buffer. The CUDA trainer still fails closed
+  (`wubu_cuda_trainer_config_supported`) for `huginn != 0` and `n_loops > 1`,
+  so the combined all-on default model (Huginn + K>1) is **CPU-only** until the
+  CUDA layer loop grows multi-slot Huginn support. CUDA does run transport and
+  nest forward/backward kernels for the configs it accepts (single pass,
+  `huginn == 0`, `n_loops == 1`).
+- `nest_transition` defaulted to `0`. It is now `1` (learned SO(d) rotation)
+  and receives non-zero gradients through the composed path
+  (`tests/test_all_designs_compose.c`).
+- `mp2s` was cleared unless `opt_type == MP2S`; it now owns the six hidden
+  matrices while AdamW keeps the rest (`use_mp2s` in `apply_optimizer_update`,
+  `wubu_model_mp2s_ensure` in both train entry points). The composition test
+  proves under Huginn + K>1 that no non-owned parameter moves and that AdamW
+  with `muon_active` skips the six matrices.
+- Hebbian fast weights + hash-chain ledger and HyperRL only ran in standalone
+  modes. They now run by default after every `--train` completion; the Hebbian
+  commit requires a **strict** canary BPC improvement (`bpc_after < bpc_before`,
+  equal BPC rolls back) and is taint-filtered; the canary is the corpus tail,
+  held out only from fast-weight learning. Ledger append + head anchor are
+  verified by re-reading the file and a failed write fails the run instead of
+  being ignored. HyperRL keeps its KL anchor and verifier verdict.
+- CUDA still fails closed (`wubu_cuda_trainer_config_supported`) for configs it
+  cannot execute; the supported L-layer path runs transport and nest
+  forward/backward kernels.
+
+## Verification
+
+- `make -j2 wubu-fast` builds cleanly with the all-on defaults.
+- `./scripts/check_all_headers.sh` passes.
+- `make test_all_designs_compose && ./test_all_designs_compose` proves the
+  combined default forward, nest gradient, transport/nest toggles, `wubu_step_token`,
+  MP-2S hidden-matrix ownership (AdamW excludes the six matrices), strict
+  Hebbian canary acceptance, ledger append/anchor roundtrip, the default
+  HyperRL stage, and the CUDA fail-closed/CPU-only claim in this document.
+- `./wubu_fast --train <text> --steps 3 --scale tiny` and `--scale base`
+  complete with finite loss and no NaN.
+- The live model checkpoint layout changed (dedicated curvature-router block,
+  nest rotation block and all-on config hash); retrain starts from scratch and
+  the checkpoint format still loads through the normal `--resume` path.
+- All-on backward fixes (2026-12-31): curvature transport compacts out-of-ball
+  source rows before the log map with the matching backward
+  (`tests/test_wubu_space.c`); Einstein midpoint readout has a backward and
+  compacts head inputs to the ball; the obsolete FFN trailing-row mask was
+  removed now that the curvature router has its own block; the MoE
+  load-balance aux loss is included in the loss when its gradient is applied;
+  the product-head-split Euclidean heads use `sqrt(c_h)`; the Huginn prelude
+  keeps the live chain gradient when no detached pre-loop is active.
+  `test_ball_ssm` (267/0) and the all-on model composition FD drops from
+  ~1.9e-1 to the isolated-core gate floor (`hybrid_ssm_model_fd_max_abs`
+  9.06e-7).
+- `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
+  gradient check (1e-5 threshold unchanged): all-on geometric designs include
+  non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)
+  where a finite-difference gradient is not defined. Its nested-checkpoint control
+  now pins `nested_balls=1` explicitly because the preset defaults to `2`.
+
+## Live retrain (from scratch, all-on defaults)
+
+- Old checkpoints backed up to `/workspace/wubu-live/checkpoints/pre_allon/`.
+- Fresh run on `data/wubu_train.txt` (base preset 4L d128 H16 ff256 ctx128,
+  896,995 params):
+  - 524 steps, 1,073,152 tokens, 1,310.6 tok/s.
+  - final train loss 2.8712 (finite), val BPC 3.8358 on `data/wubu_val.txt`.
+- Live daemon then resumed the fresh all-on checkpoint through the streaming
+  parquet path: step 59,804, train loss 1.4283, 2,374.7 tok/s, finite loss,
+  checkpoint saved atomically.
+
+# WuBu Usable-Model Design (G7)
+
+Status: **design + machine-readable targets, not a claim that a usable model
+already exists.** The live model is a ~1.2M-parameter byte-level model with
+`ctx_len=128` and `attn_window=16`; the 1M-context and 512K-output paths in
+[`LONGCTX_1M_LIVE.md`](LONGCTX_1M_LIVE.md) are side benchmarks and a streaming
+loop, not trained long-context behavior. Every target below is measured by
+`scripts/wubu_usable_scorecard.py` from
+[`config/usable_targets.json`](../config/usable_targets.json); an unmeasured
+target is never a pass.
+
+The scorecard prints the current value next to the target with a
+`PASS` / `FAIL` / `UNMEASURED` badge:
+
+```sh
+make eval-usable-scorecard
+# or
+python3 scripts/wubu_usable_scorecard.py --bin ./wubu_fast \
+  --json-out obj/gate/usable_scorecard.json
+```
+
+## 0. Current measured snapshot
+
+The scorecard records the checkpoint path and provenance. When no real
+checkpoint is supplied, its short smoke checkpoint is only a pipeline fixture:
+checkpoint-config, eval-scorecard and stream targets derived from it stay
+`UNMEASURED`. Smoke-chosen values such as `ctx_len=128` or `attn_window=16`
+are never reported as the live model's capability. Compile-time limits
+(`WUBU_KVFS_PAGER_MAX_GEN`, `WUBU_MODEL_MAX_LAYERS`, `WUBU_MODEL_MAX_VOCAB`
+and `WUBU_CKPT_MAX_BYTES`) are read directly from the headers.
+
+Run `make eval-usable-scorecard` against a real checkpoint for current
+measured values. Until then the 1M context, 256K output, throughput, agentic,
+knowledge and modality targets remain `UNMEASURED` rather than inferred from
+a smoke run or a side benchmark.
+
+The smoke fixture below is a pipeline check only (`d=128, 4 layers, byte vocab
+256, ctx_len=128, attn_window=16`, 922,536 params). Its numbers are not
+live-model claims:
+
+| Metric | Smoke fixture | Target | Status |
+| --- | ---: | ---: | --- |
+| Native context window | 128 tokens | 1,048,576 | **FAIL** |
+| Attention window | 16 tokens | 1,024 | **FAIL** |
+| Streaming generation capacity | 524,288 tokens | 262,144 | PASS (capacity only) |
+| Streaming throughput (this CPU host, smoke checkpoint, `--stream-gen`) | 1052.0 tok/s unguarded / 782.1 tok/s guarded over 262,144 matched tokens; 948–1177 tok/s at 512–2,048 tokens; 94k tok/s tiny-config 256K structural | >= 200 on the 5050 | pressure-dependent on this shared host; see §2.1 |
+| Streaming ring bounded | 1 | 1 | PASS |
+| Streaming state memory (smoke checkpoint, real decode) | 20.4 MB unguarded peak RSS at 512 and 262,144 tokens (0.0 MB growth); guarded wrapper peak 55.4 MB, ring 128 | bounded, no growth | PASS |
+| `output.repetition_rate_256k` (real 262,144-token smoke run) | 0.0 repeated 10-grams (unguarded and guarded matched) | <= 0.05 | PASS on smoke checkpoint (not a live-model claim) |
+| `output.early_consistency_256k` (same run, early/late 8-gram overlap proxy) | 0.000 | >= 0.80 | **FAIL** |
+| KVFS pager top-k needle recall @1M (synthetic) | 1.000 | >= 0.99 | PASS (synthetic) |
+| KVFS pager payload verified @1M (synthetic) | 1 | 1 | PASS (synthetic) |
+| Checkpoint parameters | 922,536 | 600,000,000 | **FAIL** |
+| Resident fp32 weights | 3.69 MB | <= 8 GiB | PASS |
+| `WUBU_MODEL_MAX_LAYERS` | 16 | >= 36 | **FAIL** |
+| `WUBU_MODEL_MAX_VOCAB` | 320 | >= 32,768 | **FAIL** |
+| `WUBU_CKPT_MAX_BYTES` | 2 GiB | >= 16 GiB | **FAIL** |
+| 1M NIAH / RULER / BPC context gain | not run | see §1 | UNMEASURED |
+| 256K coherence / repetition / consistency | smoke run: rep 0.0, early consistency 0.00 | see §2 | repetition PASS on smoke; consistency **FAIL**; live-model 256K unmeasured |
+| Agentic / knowledge / modality targets | not run | see §3–§5 | UNMEASURED |
+
+`D10` (sycophancy), `D11` (procedural overfitting) and `D12`
+(meta-linguistic) and NIAH remain **CONFIRMED_WEAKNESS** until a real trained
+checkpoint clears chance at `p < 0.05`; this design never lowers that rule.
+
+## 1. 1M-token context
+
+### 1.1 Token unit: state both
+
+WuBu currently tokenizes **bytes**: 1 token = 1 UTF-8 byte. The target is
+stated in the model's native unit and in the two units a reader may mean:
+
+| Unit | Definition | 1M-token equivalence |
+| --- | --- | --- |
+| **Byte token (live)** | 1 token = 1 byte | 1,048,576 bytes = 1 MiB (~200k English words at 5 bytes/word) |
+| **Subword token (target tokenizer)** | 1 BPE/SentencePiece merge | 1,048,576 tokens ~ 4 MiB English (~750k words at ~1.33 tokens/word) |
+| **Patch token (multimodal)** | `patch_size` bytes (default 16) or one 16x16 image patch | 1,048,576 patches = 16 MiB of bytes at `patch_size=16` |
+
+The G7 target is **1,048,576 native model tokens**, whichever unit the trained
+tokenizer uses. A byte model must therefore genuinely attend to / retrieve over
+1 MiB; a subword model must do the same over ~4 MiB. Reporting "1M context"
+while only running a side benchmark does not count.
+
+### 1.2 Architecture that can actually use it
+
+Three complementary mechanisms, all already present in the code base or its
+design lineage, must be trained together rather than benchmarked in isolation:
+
+1. **Recurrent ball / delta state (O(1) memory).** The live model already has
+   `--delta-mem` (Gated DeltaNet-style associative state), `--delta-rank`,
+   dual fast/slow state EMA (`delta_slow_decay`, `delta_slow_mix`) and a
+   surprise gate (`delta_surprise_gate`). The state is
+   `O(n_layers * d_model)` regardless of context length. This alone cannot
+   store 1M tokens, but it carries the running summary and document state.
+   Sparse Delta Memory shows that scaling an explicit sparse state improv
