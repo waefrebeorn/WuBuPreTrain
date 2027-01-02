@@ -304,6 +304,28 @@ def test_tensor_axis_shapes_unit() -> None:
         "L0.ssm.nested_gate", geometry, 2) == (1, 2),
         "axis: L0.ssm.nested_gate is a per-ball vector")
     check(universal_merge.infer_tensor_shape(
+        "mobius_proj", geometry, 32) == (1, 32),
+        "axis: mobius_proj is a d_model vector")
+    check(universal_merge.infer_tensor_shape(
+        "radial_proj", geometry, 32 * 4) == (32, 4),
+        "axis: radial_proj is (d_model, levels)")
+    check(universal_merge.infer_tensor_shape(
+        "L0.tangent_flow", geometry, 2 * 32 * 8 + 8 + 32) == (1, 552),
+        "axis: L0.tangent_flow is a packed bottleneck vector")
+    check(universal_merge.infer_tensor_shape(
+        "L0.nest_desc", geometry, 2 * 32 * 32 + 4 * 32 + 1) == (1, 2177),
+        "axis: L0.nest_desc is a packed level descriptor vector")
+    check(universal_merge.infer_tensor_shape(
+        "L0.nest_desc", geometry, 2 * 32 * 32 + 4 * 32) is None,
+        "axis: L0.nest_desc rejects a non-pack count")
+    check(universal_merge.infer_tensor_shape(
+        "L0.tangent_flow", geometry, 551) is None,
+        "axis: L0.tangent_flow rejects a non-pack count")
+    radial_geometry = dict(geometry, ctx_len=16)
+    check(universal_merge.infer_tensor_shape(
+        "radial_pos", radial_geometry, 16 * 4) == (16, 4),
+        "axis: radial_pos is (ctx_len, levels)")
+    check(universal_merge.infer_tensor_shape(
         "L0.curv_router", geometry, 4 * 32 + 1) is None,
         "axis: L0.curv_router rejects a non-(pad_rows, d_model) count")
 
