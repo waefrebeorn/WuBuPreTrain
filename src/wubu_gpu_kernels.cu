@@ -3709,10 +3709,6 @@ __global__ void wubu_t_multihop_bwd_kernel(const float *x, const float *dout,
     }
 }
 
-        }
-    }
-}
-
 __global__ void wubu_t_attn_row_bwd_kernel(
     const float *q, const float *k, const float *v,
     const float *knest, const float *vnest,

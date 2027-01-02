@@ -132,6 +132,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_pretrain.c \
         src/wubu_bench.c \
         src/wubu_ball_attn.c \
+        src/wubu_attn_entropy.c \
         src/wubu_multihop.c \
         src/wubu_omni.c \
         src/wubu_omni_canvas.c \
