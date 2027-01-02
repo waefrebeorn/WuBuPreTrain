@@ -235,3 +235,11 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
 - quat-shell-interp A/B on the RTX 5050 (matched-token receiver/donor checkpoints): merge is host-side; arms `--quat-shell-interp` vs `--no-quat-shell-interp`, per-domain val BPC and `wubu_efficiency_pareto.py` compare; current d>=64 checkpoints use Householder `nest_rot`, so slerp=0 is expected and the outcome is neutral (docs/QUAT_SHELL_INTERP.md).
 - swarm_l516_port_02375ec9_b2: GOAL G5 | OUTCOME neutral | METRIC gate_manifest_drift_rc 11 -> 0 (02375ec9 already folded at f147d2be; registered gate GK in manifest/orders; check_all_headers + wubu-fast + CUDA build + GPU link check green) (worker-reported)
+
+- swarm_l510_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (nest boundary merge, keep both; worker-reported)
+
+
+- `swarm-l373-math-nest-boundary-relative`: matched-token GPU A/B for the learnable nest boundary points (K=3 vs K=0 same-param control, both with `--nest-transition` ON), seeds 42/43/44, 2,048,000 tokens/seed, `data/wubu_val.txt` + fixed FineWeb slice. Exact command:
+  `python3 scripts/wubu_nest_boundary_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --fineweb data/val_fineweb_edu.txt --steps 1000 --batch 32 --workers 2 --scale tiny --seeds 42,43,44 --gpu 0 --workdir /tmp/wubu_nest_boundary_ab --out docs/nest_boundary_ab_report.json`
+  Win threshold: <= -0.008 mean paired BPC vs control, 95% CI upper < 0, no domain worse than +0.008, max_bn2 < 0.95, Pareto win (`scripts/wubu_efficiency_pareto.py`).
+
