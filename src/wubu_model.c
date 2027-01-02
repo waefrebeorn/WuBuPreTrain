@@ -17617,6 +17617,69 @@ uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg)
     return h;
 }
 
+/* EuclidParam checkpoint reparameterisation: move a table of rows between raw
+ * Euclidean parameters z (map active at read time) and their ball images
+ * p = phi(z) (map inactive) so the decoded ball rows are unchanged. */
+static void wubu_ep_reparam_rows(float *rows, size_t n_rows, size_t d,
+                                 const WuBuEuclidParam *ep, int dir)
+{
+    double *buf = (double *)malloc(d * sizeof(double));
+    double *out = (double *)malloc(d * sizeof(double));
+    if (!buf || !out) { free(buf); free(out); return; }
+    for (size_t r = 0; r < n_rows; r++) {
+        float *row = rows + r * d;
+        for (size_t j = 0; j < d; j++) buf[j] = (double)row[j];
+        if (dir > 0) wubu_ep_to_ball(ep, buf, out, d);
+        else         wubu_ep_from_ball(ep, buf, out, d);
+        for (size_t j = 0; j < d; j++) row[j] = (float)out[j];
+    }
+    free(buf);
+    free(out);
+}
+
+int wubu_model_euclidparam_reparam(WuBuModel *m, int dir)
+{
+    if (!m || !m->params || (dir != 1 && dir != -1)) return -1;
+    const size_t V = (size_t)m->cfg.vocab_size;
+    const size_t D = (size_t)m->cfg.d_model;
+    if (V == 0u || D == 0u) return -1;
+    const bool tied = m->cfg.tie_embeddings != 0u;
+    const bool has_lm = (m->off_lm_w != SIZE_MAX);
+    const bool emb_on = wubu_ep_embed_on(&m->cfg);
+    const bool lm_on = has_lm && wubu_ep_readout_on(&m->cfg);
+    if (tied && (emb_on != lm_on)) return -1;
+    WuBuEuclidParam ep = wubu_ep_cfg(&m->cfg);
+    int n_rows = 0;
+
+    if (dir > 0) {
+        /* z -> ball: only tables actually mapped at read time are converted. */
+        if (!emb_on && !lm_on) return -1;
+        if (emb_on) {
+            wubu_ep_reparam_rows(m->params + m->off_emb, V, D, &ep, 1);
+            n_rows += (int)V;
+        }
+        if (lm_on && !tied) {
+            wubu_ep_reparam_rows(m->params + m->off_lm_w, V, D, &ep, 1);
+            n_rows += (int)V;
+        }
+        m->cfg.euclidparam_embed = 0u;
+        m->cfg.euclidparam_readout = 0u;
+    } else {
+        /* ball -> z: the tables must currently be read as ball rows. */
+        if (m->cfg.emb_unit_norm != 0u) return -1; /* unit norm overrides the embed map */
+        if (emb_on || lm_on) return -1;
+        wubu_ep_reparam_rows(m->params + m->off_emb, V, D, &ep, -1);
+        n_rows += (int)V;
+        if (has_lm && !tied) {
+            wubu_ep_reparam_rows(m->params + m->off_lm_w, V, D, &ep, -1);
+            n_rows += (int)V;
+        }
+        m->cfg.euclidparam_embed = 1u;
+        m->cfg.euclidparam_readout = 1u;
+    }
+    return n_rows;
+}
+
 /* Checkpoint writer: per-tensor descriptors carry byte offsets + quantization
  * metadata and the trailing section table is CRC32C verified. Bulk tensor
  * payloads are copied through 64-byte-aligned AVX2/AVX-512F blocks when the
