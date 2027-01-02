@@ -165,6 +165,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix failing gate D16
 - Fix review findings: Intrinsic Poincare GQA with hyperbolic KV cache (editing README.md, docs/NOW.md, docs/POINCARE_GQA.md, scripts/wubu_regression_eval.sh, src/wubu_ball_attn.c)
 - Fix review findings: Hyperbolic geodesic KV cache for long-context inference
+- Fix review findings: Hyperbolic residual VQ codec for shared-modality latents
+- Fix review findings: Hyperbolic geodesic KV cache for long-context inference (editing README.md, docs/HYPERBOLIC_KV_CACHE.md, include/wubu_hyp_kv.h, src/wubu_ball_attn.c, src/wubu_gpu_backend.c)
 - Fix failing gate P (editing src/wubu_model.c)
 - Wire owner conformal-damped LR scheduling into the live optimizer (editing Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_model.h)
 - Fix review findings: Mobius geodesic interpolation training augmentation (editing scripts/wubu_geodesic_mixup_ab.py, src/wubu_main.c, src/wubu_model.c, tests/test_geodesic_mixup.c)
@@ -181,6 +183,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Wire the checked curvature-MoE FFN into the live byte trainer
 
 ## Recent results
+- Wire the existing tangent-flow SwiGLU residual into the hidden path (editing docs/NOW.md, docs/TANGENT_FLOW_FIELD.md, tests/test_tangent_flow.c)
+- Fix review findings: Solovay-Kitaev gate-word orthogonal initialization (editing include/wubu_model.h, include/wubu_sk_ortho.h, src/wubu_main.c, src/wubu_model.c, src/wubu_sk_ortho.c)
+- Fold swarm-l446-math-hyperbolic-transformer-block into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/HYPERBOLIC_BLOCK.md)
+- Fix review findings: Rate-distortion adaptive quantization for modality latents (editing include/wubu_omni_unify.h, include/wubu_rd_quant.h, src/wubu_model.c, src/wubu_rd_quant.c, tests/test_rd_quant.c)
+- Fix review findings: 2x2 complex block GEMM on the projection path
+- Fix review findings: Per-band SMR perceptual loss weighting for audio (editing include/wubu_omni.h, include/wubu_omni_unify.h, src/wubu_gpu_kernel_math.h, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- Fix review findings: Holographic soul/echo gradient accumulator for exact lossless resume (editing include/wubu_holo_accum.h, include/wubu_model.h, src/wubu_gpu_kernels.cu, src/wubu_holo_accum.c, src/wubu_main.c)
+- Fix review findings: Hyperbolic tangent-space temporal convolution (editing tests/test_wubu_tconv.c)
+
+## Recent results
+- swarm_l586_math_solovay_kitaev_orthogonal_init: GOAL G1 | OUTCOME neutral | METRIC sk_ortho_gate_checks 0 -> 81 (worker-reported)
+- swarm_l588_math_holographic_soul_echo_resume: GOAL G5 | OUTCOME win | METRIC total_gradient_rel_error n/a -> 0.000000e+00 (worker-reported)
+- swarm_l591_math_horopca_lowrank_fix: GOAL G3 | OUTCOME win | METRIC horopca_tf_adjoint_fd_failures 5 -> 0 (worker-reported)
 - swarm_l594_math_geodesic_knn_memory_fix: GOAL G6 | OUTCOME win | METRIC recall_at_5_delta_matched +0.5292 -> +0.5292 (geodesic 0.9958 vs cosine 0.4667 on one shared vector set) (worker-reported)
 - swarm_l595_math_hyperbolic_residual_vq_fix: GOAL G6 | OUTCOME win | METRIC hpq_review_defects_open 6 -> 0 (worker-reported)
 - swarm_l583_math_manifold_rd_quantizer: GOAL G6 | OUTCOME neutral | METRIC rdq_matched_ctrl_bit_saving_image 0.000 -> 0.307 (worker-reported)
