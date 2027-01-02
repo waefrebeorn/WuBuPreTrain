@@ -1007,3 +1007,5 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: Gate FB fix — universal-merge shape inference now covers all-designs-on tensors (geo_tau, lorentz_*, flow_*, nest_rot, moe_proto, moe_curv, curv_router, ssm.nested_*); test_universal_merge 99/0, test_peer_sync 41/0.
 
 - 2027-01-01: folded into main: swarm-l334-math-geodesic-shared-decoding-fix, swarm-l352-math-mine-fix, swarm-l356-audit-AS-1798678141, swarm-l355-audit-FB-1798685218, swarm-l360-pareto-harden-fix, swarm-l359-niah-fix, swarm-l361-arm4-matched-fix, swarm-l351-math-riemannian-readout-adam-fix, swarm-l291-audit-X-1798738592, swarm-l265-audit-AJ-1798749599.
+
+- 2027-01-01: folded into main: carry/125502e8f4.
