@@ -238,8 +238,14 @@ class Worker:
             return None, 0
         inferred = (int(summary.get("step") or 0)
                     - int(base_summary.get("step") or 0))
-        done = max(int(info.get("steps_done") or 0), inferred)
-        if done <= 0 or done > steps:
+        # The checkpoint's internal step counter is not a count of requested
+        # training steps (it advances by extra inner steps under the enabled
+        # designs), so the sidecar is the authority for how many requested
+        # steps completed. The counter is only a monotonicity check.
+        done = int(info.get("steps_done") or 0)
+        if done <= 0:
+            done = inferred
+        if done <= 0 or done > steps or inferred <= 0:
             return None, 0
         return part, done
 
