@@ -1012,3 +1012,4 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: folded into main: carry/125502e8f4.
 
 - 2027-01-01: folded into main: swarm-l366-bytepatch-allon-diverge.
+- 2027-01-01: all-on streaming parity fix — step path now mirrors seq for Ball-SSM layers, curvature MoE, product-head-split readout and causal multihop; Gate P omni parity 0.49 -> 1.07e-4 (wav) / 9.54e-7 (rgb) under the 1e-3 contract ([docs/ALL_DESIGNS_ON.md](docs/ALL_DESIGNS_ON.md)).
