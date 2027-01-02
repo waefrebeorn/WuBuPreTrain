@@ -1101,3 +1101,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: continual grow/shrink copies radial-tower and tangent-flow tensors, and an inserted nest shell resets tangent-flow and nest-rotation to identity. The tiny continual test's stale all-on pins were updated to the measured values, the locality regression corpus now actually regresses, the calibrated grow probe is an alternating high-byte stream, and the LACE fixture uses the default 0.05 BPC deviation because the all-on tiny probe delta is about 0.07. Growth/shrink canary NaN is gone. Seed 44 low-pressure probe still nests a ball and is rejected because target BPC regresses.
 - 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
+
+- 2027-01-02: folded into main: carry/78e60a0650.

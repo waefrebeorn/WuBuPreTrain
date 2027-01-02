@@ -1,11 +1,5 @@
 # WuBu now
 
-2027-01-02: continual grow/shrink copies radial-tower and tangent-flow tensors, and an inserted nest shell resets tangent-flow and nest-rotation to identity. The tiny continual test's stale all-on pins were updated to the measured values, the locality regression corpus now actually regresses, the calibrated grow probe is an alternating high-byte stream, and the LACE fixture uses the default 0.05 BPC deviation because the all-on tiny probe delta is about 0.07. Growth/shrink canary NaN is gone. Seed 44 low-pressure probe still nests a ball and is rejected because target BPC regresses.
-
-2027-01-02: the CUDA trainer accepts the combined all-on default preset (Huginn, loops, LoxoRel, MP-2S, Einstein/Lorentz readout, curvature MoE, geodesic decode, shell router). Lorentz mix/backward and the MP-2S host helpers live in their own translation units so libwubu_gpu.a can link them, and scripts/build_wubu_gpu.sh pulls transitive host helpers automatically. Gate: make cuda_all_on_support (predicate accepts the tiny all-on preset) and scripts/build_wubu_gpu.sh --mode cuda (test_wubu_gpu_backend links). Device runtime and CUDA/CPU parity are not verified on this CPU box.
-
-Devil's-advocate fix (2027-01-02): archived checkpoints load fully again, including legacy files that lack ball-flow, tangent-flow, or radial-tower tensors (those keep canonical initialization). MP-2S optimizer state is saved in checkpoints and restored on load, and converting the optimizer to AdamW no longer clears the MP-2S design flag or its state. Gates: scripts/wubu_ckpt_load_check.sh, tests.test_ckpt_compat_gate, make mp2s_resume_gate.
-
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
 
 ## Rules
@@ -164,12 +158,10 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Fix live resume divergence and hang from reverted double-precision change (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md)
 - Fold swarm-l357-nest-bench-stage4-fix into main (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh, src/wubu_model.c, tests/test_wubu_nest_merge.c)
-- Wire the complete owner hyperbolic transformer block (editing scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Wire the complete owner hyperbolic transformer block
 - Fix failing gate Z (editing src/wubu_main.c, src/wubu_model.c)
 - Fold swarm-l400-math-nest-projective-cascade-fix into main
-- Fold swarm-l376-math-nest-scale-aware-maps into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/DORY_MOTHER_SEED_LIVE.md)
-- Fold swarm-l422-math-nest-scale-aware-maps-fix into main
-- Fold swarm-l393-math-nest-resonant-anisotropy-gate into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/DORY_MOTHER_SEED_LIVE.md, docs/EUCLIDPARAM.md, docs/MATH_GAP_MAP.md)
+- Fold swarm-l393-math-nest-resonant-anisotropy-gate into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/MERGE_LOG.md)
 - Fix failing gate AJ (editing src/wubu_wizard_distill.c)
 - Fold swarm-l423-math-nest-phi-logcurv-schedule-fix into main (editing Makefile, README.md, docs/CURV_SCHEDULE_LADDER.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
 - Fold swarm-l409-math-hyperbolic-dropout into main
@@ -180,11 +172,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix review findings: Fix wizard_distill planted-rollback gate under all-on
 - Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
 - Fold swarm-l326-port-f04bb42b into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
-- Fold swarm-l280-audit-R-1798743361 into main (editing README.md, docs/ALL_DESIGNS_ON.md, include/wubu_ball_ssm.h, include/wubu_model.h, include/wubu_multihop.h)
+- Fold swarm-l280-audit-R-1798743361 into main
 
 ## Recent results
-- swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
-- swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
 - swarm_l436_audit_CN_1798865816: GOAL G5 | OUTCOME neutral | METRIC gate_CN_failing_checks 10 -> 6 (worker-reported)
 - swarm_l450_audit_X_1798869773: GOAL G5 | OUTCOME infra | METRIC gate_X_rc 1 -> 0 (worker-reported)
 - swarm_l453_port_91600886: GOAL G5 | OUTCOME neutral | METRIC branch_91600886_confirmed_superseded_on_main 0 -> 1 (worker-reported)
@@ -193,6 +183,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l429_wizard_distill_allon_rollback: GOAL G5 | OUTCOME neutral | METRIC wizard_distill_gate_red_checks 4 -> 0 at 41d8877a (planted-rollback 0; ball-VAE re-reds 6 at aab343e2) (worker-reported)
 - swarm_l467_math_lorentz_hidden_layer_fix: GOAL G1 | OUTCOME win | METRIC lorentz_branch_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l455_port_f04bb42b_b2: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0 (worker-reported)
+- swarm_l452_port_f33f0b24: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
+- swarm_l463_port_15e8c6e5: GOAL G5 | OUTCOME win | METRIC wubu_fast_build_rc 2 -> 0 (worker-reported)
 
 ## needs-gpu
 
