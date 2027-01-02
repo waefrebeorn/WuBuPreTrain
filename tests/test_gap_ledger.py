@@ -110,7 +110,9 @@ class GapLedgerTest(unittest.TestCase):
             self.assertEqual(by_id["data.uncovered_targets"]["current"], 1)
             self.assertIn("Round history", markdown)
             self.assertIn("scorecard.context.native_window_tokens", markdown)
-            self.assertIn("weakness.niah_live_recall", payload["top_gaps"])
+            self.assertIn("weakness.niah_live_recall", payload["measure_first"])
+            self.assertNotIn("weakness.niah_live_recall", payload["top_gaps"])
+            self.assertIn("MEASURE_FIRST queue", markdown)
 
     def _tree(self, tmp):
         root = Path(tmp)
@@ -161,6 +163,13 @@ class GapLedgerTest(unittest.TestCase):
                 {"device_executed": True, "passed": False}), encoding="utf-8")
             gaps = {g["id"]: g for g in self.mod.collect_gpu(root)}
             self.assertEqual(gaps["gpu.device_parity_documented"]["status"], "fail")
+
+    def test_recorded_tok_s_reads_throughput_not_bpc(self):
+        text = ("valBPC5.4189 tok/s2344\n"
+                "train 3890 tok/s\n"
+                "valBPC6.2144 tok/s2348\n")
+        self.assertEqual(self.mod._last_tok_s(text), 2348.0)
+        self.assertIsNone(self.mod._last_tok_s("valBPC5.4189 only\n"))
 
     def test_math_gaps_count_inventory_rows_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -295,9 +304,12 @@ class GapLedgerTest(unittest.TestCase):
                 continue
             for card in data:
                 if isinstance(card, dict):
-                    gid = card.get("gap") or card.get("gap_id")
-                    if gid:
-                        prior_covered.add(gid)
+                    for key in ("gap", "gap_id"):
+                        if card.get(key):
+                            prior_covered.add(card[key])
+                    extra = card.get("also_fixes")
+                    if isinstance(extra, list):
+                        prior_covered.update(str(item) for item in extra if item)
         expected_top = [gap["id"] for gap in self.mod.top_uncovered_gaps(
             payload["gaps"], prior_covered, limit=5)]
         self.assertEqual(len(expected_top), 5)
