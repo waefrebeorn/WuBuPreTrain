@@ -142,6 +142,32 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5467 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3855 commit5d4a8e7 live step61590 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.9343 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2089 commit976a54d4 live step61590 continuing
 
+## needs-gpu
+
+- **radial-tower A/B (G1)** — code commit `11edb26` (default feature arm on;
+  `--radial-tower 1` = iterated-log feature, `--radial-tower 2` = learned
+  positional-embedding control, `--radial-tower 0` = off). Matched-token GPU
+  A/B, seeds 42/43/44, >=2,000,000 tokens/seed, held-out per-domain BPC on
+  `data/wubu_val.txt` + fixed FineWeb slice (`data/val_fineweb_edu.txt`) +
+  `scripts/wubu_efficiency_pareto.py` metrics. Win threshold: mean paired BPC
+  delta <= -0.004, 95% CI upper < 0, no domain worse than +0.008, no Pareto
+  loss. Doc: `docs/RADIAL_TOWER.md`.
+  ```bash
+  for seed in 42 43 44; do
+    for arm in 1 2; do
+      ./wubu_fast --train data/wubu_train.txt --steps 500 --batch 32 --workers 4 \
+        --ctx-len 128 --scale base --radial-tower $arm --radial-tower-levels 4 \
+        --seed $seed --lr 0.0008 --gpu-backend cuda --gpu-device 0 \
+        --save checkpoints/radial_arm${arm}_seed${seed}.wubu --save-opt
+      ./wubu_fast --eval checkpoints/radial_arm${arm}_seed${seed}.wubu \
+        --val-domains wubu=data/wubu_val.txt,fineweb=data/val_fineweb_edu.txt
+    done
+  done
+  ```
+  Parity sanity: `./test_radial_tower` (pass=2357 fail=0 CPU; CUDA path is
+  wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
+  worktree — no nvcc).
+
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
 - wubuhermes: Linux Mint (Cinnamon) laptop, 96 GB RAM, NVIDIA RTX 5050 with 8 GB VRAM (Blackwell, sm_120). Runs its own training and research arms. Keep GPU work for it inside 8 GB VRAM; large tables and data can live in RAM.
@@ -181,6 +207,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l354_audit_P_1798792838: GOAL G5 | OUTCOME win | METRIC gate_P_omni_logits_parity_max_abs 0.494 -> 1.07e-04 (worker-reported)
 - swarm_l362_math_geodesic_checkpoint_midpoint: GOAL G2 | OUTCOME neutral | METRIC geodesic_midpoint_merge_gate 0 -> 72/72 checks pass; dedup/Einstein blend wired default-ON, RTX 5050 A/B unmeasured (queued under docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l369_math_ball_tree_memory_index: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_wired 0 -> 1 (55/55 gate checks; held-out factual recall A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l395_math_nest_power_tower_radial: GOAL G1 | OUTCOME neutral | METRIC power_tower_radial_feature_gate 0 -> 1 (wubu_radial_tower gate FN pass=2357/0, wired CPU+CUDA default ON; matched-token GPU A/B vs learned control queued under needs-gpu) (worker-reported)
 - swarm_l372_port_b6a79cc2: GOAL G5 | OUTCOME win | METRIC build_errors 1 -> 0 (worker-reported)
 - swarm_l265_audit_AJ_1798749599: GOAL G5 | OUTCOME negative | METRIC gate_AJ_agreement 0.1595 -> 0.4529 (worker-reported)
 - swarm_l371_math_nested_ball_curvature_ladder: GOAL G1 | OUTCOME neutral | METRIC shell_spread_lambda_default 0.0 -> 1.0 (GPU A/B queued in docs/NOW.md) (worker-reported)
@@ -239,6 +266,8 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33 (the board r
 - - Boundary sub-manifolds B_{i,j} and relative vectors d_{i+1,j,k} (editing Makefile, include/wubu_model.h, scripts/check_all_headers.sh, src/wubu_main.c, src/wubu_model.c)
 - - Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
 - G6/G7 Poincare-ball memory index held-out factual-recall A/B (commit 7e25391, base 350169a): on the RTX 5050 laptop with a trained checkpoint and a labelled recall file (`query<TAB>answer<TAB>passage` per line, `data/factual_recall.tsv`): `./wubu_fast --load checkpoints/wubu.wubu --kv-recall --ball-memory-index data/factual_recall.tsv --ball-memory-clusters 8`. Record recall@5 ball vs Euclidean flat, paired bootstrap 95% CI on the delta, index bytes, latency/query, energy/query, and matched per-domain val BPC (all val sets + fineweb) for both arms at the same checkpoint. Win requires recall@5 +5pp with CI > 0, index bytes <= flat, per-domain BPC unchanged within 0.005. Deterministic contract test: `make -j2 test_ball_memory && ./test_ball_memory` (79 checks, green).
+- swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
+- swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
 - swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
 - swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
 - swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)

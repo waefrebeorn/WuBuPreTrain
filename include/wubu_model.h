@@ -94,6 +94,8 @@ typedef struct WuBuConfig {
     float    ctx_scale;         /* Geodesic context phase scale (default 1.0f, CLI --rope-scale) */
     uint32_t hyp_rmsnorm;       /* 1 = curvature-aware Poincare RMSNorm (default 0, CLI --hyp-rmsnorm) */
     uint32_t hyp_rope;          /* 1 = curvature-aware Riemannian per-head RoPE (default 0, CLI --hyp-rope) */
+    uint32_t radial_tower;      /* 0=off, 1=iterated-log radial feature, 2=learned positional control (CLI --radial-tower) */
+    uint32_t radial_tower_levels;/* iterated-log depth K for the radial positional encoding (CLI --radial-tower-levels) */
     uint32_t mtp_steps;            /* default 1; 2..8 enables K-1 auxiliary MTP heads */
     float    mtp_weight;           /* default 0.3f */
     uint32_t patch_size;           /* default 1; 2..16 enables byte-to-patch Poincare nesting */
@@ -443,6 +445,9 @@ typedef struct WuBuModel {
     /* On-manifold ball flow matching velocity network offsets (SIZE_MAX when off) */
     size_t         off_flow_w;           /* [D * D] velocity linear map */
     size_t         off_flow_b;           /* [D] velocity bias */
+    /* Power-tower radial positional encoding offsets (SIZE_MAX when off) */
+    size_t         off_radial_proj;      /* [D * K] K -> D projection for the radial features */
+    size_t         off_radial_pos;       /* [ctx_len * K] learned positional table (control only) */
     size_t         off_flow_wt;          /* [D] time-conditional velocity slope */
     /* Hybrid Ball-SSM per-layer parameter offsets (SIZE_MAX when cfg.ssm_mask == 0) */
     size_t         lo_ssm_contraction_w;
