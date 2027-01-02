@@ -16,6 +16,8 @@
 #include "wubu_nest_merge.h"
 #include "wubu_plato_absorb.h"
 #include "wubu_riemann_opt.h"
+#include "wubu_quat_interp.h"
+#include "wubu_nest_rot.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -88,6 +90,7 @@ void wubu_nest_default_cfg(WuBuNestCfg *cfg)
     cfg->wake_scale     = 0.0;
     cfg->allow_partial_attn = false;
     cfg->merge_order = WUBU_SHELL_MERGE_GREEDY;
+    cfg->quat_shell_interp = true;
 }
 
 int wubu_nest_rotation(uint64_t seed, uint32_t dim, double *rot_out)
@@ -1008,6 +1011,19 @@ static int nest_transfer_layer_block(const WuBuModel *donor, uint32_t dlayer,
     if (recv->lo_res_ffn != SIZE_MAX && donor->lo_res_ffn != SIZE_MAX)
         nest_vec_transfer(dst + recv->lo_res_ffn, d_to, src + donor->lo_res_ffn, d_from, scale, rot);
 
+    /* Rotation-bearing shell slice: copy it verbatim when the parameter count
+     * matches (same d, or the d == 4 quaternion pair).  The Euler/Householder
+     * slice is not a weight matrix, so the nested transition R P . P^T R^T
+     * must not touch it; without this the donor slice stays zero and the
+     * quaternion interpolation below has nothing valid to blend. */
+    if (recv->lo_nest_rot != SIZE_MAX && donor->lo_nest_rot != SIZE_MAX) {
+        const size_t pn_recv = wubu_nest_rot_param_count((int)d_to);
+        const size_t pn_don  = wubu_nest_rot_param_count((int)d_from);
+        if (pn_recv == pn_don && pn_recv > 0u)
+            memcpy(dst + recv->lo_nest_rot, src + donor->lo_nest_rot,
+                   pn_recv * sizeof(float));
+    }
+
     free(scratch);
     return 0;
 }
@@ -1232,6 +1248,29 @@ static int nest_fuse_blocks(const float *const *blocks, size_t n_blocks,
         dst[k] = (float)(umid / fit);
     }
     return 0;
+}
+
+/* Blend a rotation-bearing slice of every block by quaternion SLERP and copy
+ * the result into dst + off.  Non-quaternion slices (and malformed input)
+ * keep the Euclidean/Einstein midpoint already written into dst. */
+static int nest_quat_fuse_slice(const float *const *blocks, size_t n_blocks,
+                                size_t off, size_t n, float *dst)
+{
+    if (!blocks || !dst || n_blocks == 0u || !wubu_quat_interp_size_supported(n))
+        return -1;
+    const float **slices = (const float **)malloc(n_blocks * sizeof(*slices));
+    float *out = (float *)malloc(n * sizeof(float));
+    if (!slices || !out) {
+        free(slices);
+        free(out);
+        return -1;
+    }
+    for (size_t b = 0u; b < n_blocks; b++) slices[b] = blocks[b] + off;
+    int rc = wubu_quat_interp_blocks(slices, n_blocks, n, out);
+    if (rc == 0) memcpy(dst + off, out, n * sizeof(float));
+    free(slices);
+    free(out);
+    return rc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1598,6 +1637,17 @@ int wubu_nest_merge(WuBuModel *receiver, WuBuModel *const *donors, size_t n_dono
                 for (size_t d = 0u; d < n_donors; d++) nest_anchors_free(&don[d]);
                 nest_anchors_free(&rec);
                 return -1;
+            }
+            if (cfg.quat_shell_interp && receiver->lo_nest_rot != SIZE_MAX &&
+                receiver->cfg.d_model == 4u) {
+                const size_t qn = wubu_nest_rot_param_count(4);
+                if (nest_quat_fuse_slice(blocks, n_blocks,
+                                         receiver->lo_nest_rot, qn, dst) == 0)
+                    report->quat_slerp_blocks++;
+                else
+                    report->quat_fallback_blocks++;
+            } else {
+                report->quat_fallback_blocks++;
             }
             for (size_t q = 0u; q < n_tmp; q++) free(tmp_blocks[q]);
             free(blocks); free(tmp_blocks);

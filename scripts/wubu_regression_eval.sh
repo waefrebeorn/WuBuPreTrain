@@ -6258,7 +6258,8 @@ gate_GI() {
   local log="${GATE_TMP}/gi.log"
   reset_test_scratch
   if make -j"$NPROC" test_ball_vae >"$log" 2>&1 && ./test_ball_vae >>"$log" 2>&1 \
-     && python3 tests/test_ball_vae_contract.py >>"$log" 2>&1; then
+     && python3 tests/test_ball_vae_contract.py >>"$log" 2>&1 \
+     && make -j"$NPROC" test_mobius_vae_backward >>"$log" 2>&1 && ./test_mobius_vae_backward >>"$log" 2>&1; then
     gate_pass "Gate GI: hyperbolic VAE on-ball samples, sigma spread, Poincare KL invariants, bottleneck finite-difference gradient, live --ball-vae wiring and CUDA mean-path contract passed" GI
   else
     tail -n 40 "$log" >&2 || true
@@ -6279,7 +6280,7 @@ gate_EI() {
 
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [GI]="" [EQ]="" [EI]="" [EJ]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [GI]="" [GK]="" [EQ]="" [EI]="" [EJ]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"

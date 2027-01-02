@@ -12,6 +12,9 @@
 
 Fibonacci F-matrix butterfly mixer (`--fmatrix-mix`, ALL-ON default, CPU+CUDA, fixed orthogonal 2x2 pair mixer replacing one block's output projection, zero-init residual gate, Gate FO): [`docs/FMATRIX_MIX.md`](docs/FMATRIX_MIX.md); GPU A/B queued in `docs/NOW.md` `## needs-gpu`.
 
+Readout backward (2027-01-02): the backward pass now reverses the forward readout order, going through the Möbius translation before the ball-VAE bottleneck. Previously the Möbius readout gradient was about 20 times too small on a tiny finite-difference fixture. Gate GI runs tests/test_mobius_vae_backward.c. The test_continual_train reference values are updated for the in-ball geodesic readout and calibrated ball-InfoNCE weight, with unchanged tolerances and all designs ON.
+Gate GK (learnable level descriptor/spread) is registered in the header-check manifest, GATE_ORDER, SCHEDULE_ORDER and GATE_DEPS, consistent with the other folded gradient gates.
+
 Peer sync manifest fix (2027-01-02): hive peer manifests from scripts/wubu_hive_node.py now publish `checkpoint_key` alongside the legacy `checkpoint` filename. scripts/wubu_peer_sync.py reads `checkpoint_key` first and falls back to the legacy `checkpoint` field, resolving a bare filename under peers/<node>/. Previously a legacy hive manifest was rejected with `missing_checkpoint_key`. Tests: tests/test_peer_checkpoint_key.py (Gate FB).
 
 Legacy checkpoint load fix (2027-01-02): commit d7b17ed1 began persisting the `mobius_proj` [D] Mobius readout translation, but checkpoints saved earlier record `mobius_proj=1` without that tensor, so the tip loader reported `loaded 133/134 tensors, 1 newly initialized` and the strict checkpoint smoke check failed on the live and archived laptop checkpoints, which stopped trunk merges. The loader now reconstructs a missing `mobius_proj` as the all-zero identity translation (0 (+) x = x), so those checkpoints load with the design on and the same function. The strict predicate is unchanged, and a checkpoint missing a real weight such as `lm_bias` is still rejected. Regression: tests/test_ckpt_legacy_load.py (run by Gate FH) saves a fresh model and reloads it, loads a legacy copy with `mobius_proj` removed, and checks that a missing `lm_bias` still fails.
@@ -40,6 +43,7 @@ Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-O
 Learnable level descriptor and spread (`--nest-descriptor`, default ON; matched-parameter control `--nest-descriptor-control`) with a block-reduced CUDA `d_sigma` and a zero-gradient control branch, gated by `nest_desc` (gate GK): [`docs/NEST_DESCRIPTOR_SPREAD.md`](docs/NEST_DESCRIPTOR_SPREAD.md).
 Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-ON default, identity-flow matched control `--tangent-flow-identity`; CPU+CUDA wired, Gate EM model-wiring/adjoint/alias/kernel-math parity tests, GPU A/B queued under `docs/NOW.md`): [`docs/TANGENT_FLOW_FIELD.md`](docs/TANGENT_FLOW_FIELD.md).
 Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules on CPU, CUDA trainer fails closed on Huginn/K>1; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian strict-canary ledger + HyperRL also run by default in the `--train` flow).
+Per-level learnable nest boundary points (`--nest-boundary`, default ON K=3, K=0 same-param control): [`docs/NEST_BOUNDARY_POINTS.md`](docs/NEST_BOUNDARY_POINTS.md).
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
@@ -1139,3 +1143,12 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/c97ebac8c0.
 
 - 2027-01-02: folded into main: carry/6a97207b48.
+- 2027-01-02: `--quat-shell-interp` (default on) SLERPs quaternion rotation slices in the nest merge (`include/wubu_quat_interp.h`, `src/wubu_quat_interp.c`, `tests/test_wubu_quat_interp.c`), Euclidean midpoint fallback elsewhere ([docs/QUAT_SHELL_INTERP.md](docs/QUAT_SHELL_INTERP.md)).
+
+- 2027-01-02: Gate GK (nest descriptor/spread) is registered in the regression gate manifest and GATE_ORDER/SCHEDULE_ORDER; 02375ec9 stream/seq parity was already folded into main at f147d2be.
+
+- 2027-01-02: folded into main: swarm-l520-port-0d389eb6-b2, swarm-l516-port-02375ec9-b2, swarm-l510-port-ce335a30-b2.
+
+- 2027-01-02: folded into main: carry/cb883728be.
+
+- 2027-01-02: folded into main: carry/b0b3b3656d.
