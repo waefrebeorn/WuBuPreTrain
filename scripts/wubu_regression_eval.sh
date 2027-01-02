@@ -6383,6 +6383,21 @@ gate_EU() {
   fi
 }
 
+gate_DF() {
+  gate_begin DF local
+  local log="${GATE_TMP}/df.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_rsgd >"$log" 2>&1 \
+     && ./test_ball_rsgd >>"$log" 2>&1 \
+     && grep -q "^\[test_ball_rsgd\] pass=.* fail=0" "$log" \
+     && grep -q "^\[metric\] ball_rsgd_fd_worst_rel=" "$log"; then
+    gate_pass "Gate DF: WuBuMath RSGD ball-row optimizer (--ball-optimizer rsgd) momentum checkpoint round-trip, finite-difference gradient and ball guard" DF
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FP "Gate DF: RSGD ball optimizer regression failed" E_BALL_RSGD
+  fi
+}
+
 gate_EI() {
   gate_begin EI local
   local log="${GATE_TMP}/gpu_link_gate.log"
@@ -6412,12 +6427,12 @@ declare -A GATE_DEPS=(
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [GK]="" [GL]="" [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [FM]="" [FN]="" [FO]="" [GK]="" [AK]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
+  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [FM]="" [FN]="" [FO]="" [DF]="" [GK]="" [AK]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK GL ES ER FO GJ AK FP ET EU)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK GL ES ER FO GJ AK FP ET EU)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK GL ES ER FO GJ AK FP ET EU DF)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK GL ES ER FO GJ AK FP ET EU DF)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

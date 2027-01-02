@@ -1165,6 +1165,8 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: swarm-l499-port-9c31065b, swarm-l491-wizard-distill-allon-rollback-fix.
 
+- 2027-01-02: `--ball-optimizer rsgd` (default) runs the WuBuMath `wubu_sgd_step_hyperbolic` Riemannian SGD step on the retained ball rows (emb/bigram/untied readout) with `opt_m` momentum checkpoint round-trip and a CUDA kernel; `--ball-optimizer adamw` is the matched control, GPU 3-seed A/B queued ([docs/BALL_OPTIMIZER_RSGD.md](docs/BALL_OPTIMIZER_RSGD.md)).
+
 - 2027-01-02: folded into main: carry/c97ebac8c0.
 
 - 2027-01-02: folded into main: carry/6a97207b48.

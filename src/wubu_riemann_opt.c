@@ -1658,6 +1658,137 @@ int wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,
     return 0;
 }
 
+/* Riemannian SGD with momentum on a table of ball points. This is the
+ * row-wise port of the WuBuMath src/train/wubu_riemannian_sgd.c
+ * wubu_sgd_step_hyperbolic step: project the point into B_c^dim, clip the
+ * Euclidean gradient, add weight decay, convert to the Riemannian gradient
+ * g_R = g_E / lambda(x)^2, accumulate momentum in the tangent space, scale by
+ * -lr, retract with Mobius addition and re-project. The momentum buffer is the
+ * caller's float table (same layout as the rows) so checkpoint serialization
+ * round-trips it with no extra metadata. */
+int wubu_riem_sgd_rows_step(double c, float *rows, float *momentum_state,
+                            const double *grad, size_t n_rows, size_t dim,
+                            double lr, double clip_scale,
+                            const WuBuRiemSgdRowsCfg *cfg)
+{
+    if (!rows || !momentum_state || !grad || !cfg) return -1;
+    if (n_rows == 0u || dim == 0u) return 0;
+    if (!isfinite(c) || !(c > 0.0)) return -1;
+    if (!isfinite(lr) || !(lr > 0.0)) return -1;
+    if (!isfinite(cfg->momentum) || cfg->momentum < 0.0 || cfg->momentum >= 1.0)
+        return -1;
+    if (!isfinite(cfg->weight_decay) || cfg->weight_decay < 0.0) return -1;
+    if (!isfinite(cfg->max_grad_norm) || cfg->max_grad_norm < 0.0) return -1;
+    if (!isfinite(clip_scale)) clip_scale = 1.0;
+    double margin = cfg->ball_margin;
+    if (!isfinite(margin) || !(margin > 0.0)) margin = DBL_EPSILON;
+    const double mom = cfg->momentum;
+    const double wd = cfg->weight_decay;
+    const double max_gn = cfg->max_grad_norm;
+    const size_t nbuf = 6u;
+    if (!riem_capacity_ok(dim, nbuf * sizeof(double))) return -1;
+    _Alignas(64) double stack_buf[6u * RIEM_STACK_CAP];
+    int heap_buf = 0;
+    double *buf = stack_buf;
+    if (dim > RIEM_STACK_CAP) {
+        buf = (double *)malloc(nbuf * dim * sizeof(double));
+        if (!buf) return -2;
+        heap_buf = 1;
+    }
+    double *x      = buf;
+    double *g      = x + dim;
+    double *m      = g + dim;
+    double *g_riem = m + dim;
+    double *step   = g_riem + dim;
+    double *x_new  = step + dim;
+
+    for (size_t r = 0; r < n_rows; r++) {
+        const size_t base = r * dim;
+        int bad = 0;
+        for (size_t i = 0; i < dim; i++) {
+            double xv = (double)rows[base + i];
+            double mv = (double)momentum_state[base + i];
+            double gv = (double)grad[base + i] * clip_scale;
+            if (!isfinite(xv) || !isfinite(mv) || !isfinite(gv)) bad = 1;
+            x[i] = xv;
+            m[i] = mv;
+            g[i] = gv;
+        }
+        if (bad) {
+            for (size_t i = 0; i < dim; i++) {
+                rows[base + i] = 0.0f;
+                momentum_state[base + i] = 0.0f;
+            }
+            continue;
+        }
+        wubu_riem_project(c, x, dim, margin);
+        if (max_gn > 0.0) {
+            double n2 = riem_norm2(g, dim);
+            double nrm = sqrt(n2);
+            if (!isfinite(nrm)) nrm = 0.0;
+            if (nrm > max_gn && nrm > 0.0) {
+                double s = max_gn / nrm;
+                for (size_t i = 0; i < dim; i++) g[i] *= s;
+            }
+        }
+        if (wd > 0.0) {
+            for (size_t i = 0; i < dim; i++) g[i] += wd * x[i];
+        }
+        (void)wubu_riem_riemannian_grad(c, x, g, g_riem, dim);
+        int row_bad = !riem_finite_vec(g_riem, dim);
+        for (size_t i = 0; i < dim && !row_bad; i++) {
+            double mi = mom * m[i] + g_riem[i];
+            if (!isfinite(mi)) { row_bad = 1; break; }
+            m[i] = mi;
+        }
+        if (row_bad) {
+            for (size_t i = 0; i < dim; i++) {
+                rows[base + i] = 0.0f;
+                momentum_state[base + i] = 0.0f;
+            }
+            continue;
+        }
+        for (size_t i = 0; i < dim; i++) {
+            double u = -lr * m[i];
+            step[i] = isfinite(u) ? u : 0.0;
+        }
+        wubu_riem_mobius_add(c, x, step, x_new, dim);
+        wubu_riem_project(c, x_new, dim, margin);
+        if (!riem_finite_vec(x_new, dim)) {
+            for (size_t i = 0; i < dim; i++) {
+                rows[base + i] = 0.0f;
+                momentum_state[base + i] = 0.0f;
+            }
+            continue;
+        }
+        for (size_t i = 0; i < dim; i++) {
+            rows[base + i] = (float)x_new[i];
+            momentum_state[base + i] = (float)m[i];
+        }
+    }
+    if (heap_buf) free(buf);
+    return 0;
+}
+
+const char *wubu_ball_optimizer_name(uint32_t opt)
+{
+    return (opt == (uint32_t)WUBU_BALL_OPT_RSGD) ? "rsgd" : "adamw";
+}
+
+int wubu_ball_optimizer_parse(const char *name, uint32_t *out)
+{
+    if (!name || !out) return -1;
+    if (strcmp(name, "rsgd") == 0) {
+        *out = (uint32_t)WUBU_BALL_OPT_RSGD;
+        return 0;
+    }
+    if (strcmp(name, "adamw") == 0) {
+        *out = (uint32_t)WUBU_BALL_OPT_ADAMW;
+        return 0;
+    }
+    return -1;
+}
+
 /* ======================================================================== */
 /* Riemannian Muon + Newton-Schulz (W2500-2606 .. W2500-2610)               */
 /* ======================================================================== */
