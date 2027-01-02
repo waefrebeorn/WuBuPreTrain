@@ -462,6 +462,7 @@ typedef struct WuBuModel {
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
     size_t         off_geo_tau;          /* optional [1] log-temperature when geodesic_decode != 0 */
+    size_t         off_mobius_proj;      /* optional [D] Mobius translation of the ball readout */
     /* Lorentz readout mixture scalars (always allocated so A/B arms match parameter count) */
     size_t         off_lorentz_mix;      /* [1] mixture logit g = sigmoid(param) */
     size_t         off_lorentz_scale;    /* [1] multiplicative logit scale for the Lorentz branch */
