@@ -5245,7 +5245,7 @@ gate_EH() {
   reset_test_scratch
   if make -j"$NPROC" test_ball_infonce >"$log" 2>&1 \
      && taskset -c 0 ./test_ball_infonce >>"$log" 2>&1 \
-     && grep -q "=== Results: 6 passed, 0 failed ===" "$log" \
+     && grep -Eq "=== Results: ([6-9]|[1-9][0-9]+) passed, 0 failed ===" "$log" \
      && grep -q "^g2_good_loss_below_scrambled...PASS" "$log" \
      && grep -q "^g3_recall_beats_chance...PASS" "$log"; then
     gate_pass "Gate EH: Poincare-ball InfoNCE good<scrambled loss, recall@1 above 1/B chance, finite-difference gradient and document isolation passed" EH

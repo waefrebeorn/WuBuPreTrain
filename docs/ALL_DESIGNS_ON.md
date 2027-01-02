@@ -200,3 +200,5 @@ remapped to the destination slots.
 ## Resume migration completeness (2027-01-02)
 
 wubu_load_with_all_designs (used by --resume) now also enables ball hops (+window/tau/geo), the entailment-cone aux loss, ball-flow matching and EuclidParam embed/readout, raises n_loops to the preset value when it is below 2 on a model with at least 3 layers so Huginn is not auto-disabled, and the checkpoint loader no longer lets stored mobius_proj / einstein_readout keys override the migration config. Gate: tests/test_all_designs_on.c case 5.
+
+Lorentz readout under geodesic shared decoding: with no separate lm_head, the Lorentz branch scores against the shared tok_emb table (mapped by EuclidParam embed when that flag is on) and its row gradients accumulate into tok_emb. Regression: test_all_designs_on case 6.

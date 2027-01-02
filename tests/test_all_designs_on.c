@@ -296,6 +296,55 @@ static void test_resume_migration_all_on(void)
     remove(path);
 }
 
+
+/* 6. Lorentz readout must run under the all-on geodesic shared decoding.
+ *    geodesic_decode removes lm_head (off_lm_w == SIZE_MAX) and the Lorentz
+ *    branch used to require off_lm_w, so lorentz_readout=1 was inert. */
+static double lorentz_probe_loss(int lorentz, double *mix_grad, double *emb_grad)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u; cfg.d_model = 32u; cfg.n_heads = 4u; cfg.d_ff = 64u; cfg.ctx_len = 16u;
+    cfg.huginn = 0u; cfg.n_loops = 1u;
+    cfg.geodesic_decode = 1u;
+    cfg.lorentz_readout = lorentz ? 1u : 0u;
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &cfg, 42u) != 0) return NAN;
+    uint8_t tok[12] = {'a','b','c','d','e','f','g','h','i','j','k','l'};
+    double *g = (double *)calloc(m.n_params, sizeof(double));
+    double loss = wubu_seq_forward_backward(&m, tok, 12u, g, NULL);
+    if (mix_grad) *mix_grad = (m.off_lorentz_mix != SIZE_MAX) ? g[m.off_lorentz_mix] : 0.0;
+    if (emb_grad) {
+        const double eps = 1e-3;
+        size_t idx = m.off_emb + 3u * cfg.d_model + 5u;
+        float save = m.params[idx];
+        m.params[idx] = save + (float)eps;
+        double lp = wubu_seq_forward_backward(&m, tok, 12u, NULL, NULL);
+        m.params[idx] = save - (float)eps;
+        double lm = wubu_seq_forward_backward(&m, tok, 12u, NULL, NULL);
+        m.params[idx] = save;
+        double fd = (lp - lm) / (2.0 * eps);
+        emb_grad[0] = g[idx];
+        emb_grad[1] = fd;
+    }
+    free(g);
+    wubu_free(&m);
+    return loss;
+}
+
+static void test_lorentz_under_geodesic(void)
+{
+    double mix_on = 0.0, eg[2] = {0.0, 0.0};
+    double on = lorentz_probe_loss(1, &mix_on, eg);
+    double off = lorentz_probe_loss(0, NULL, NULL);
+    CHECK(isfinite(on) && isfinite(off) && fabs(on - off) > 1e-6,
+          "lorentz_readout changes the loss under geodesic decode (on=%.9f off=%.9f)", on, off);
+    CHECK(mix_on != 0.0, "lorentz mix scalar receives a gradient under geodesic decode (got %.3e)", mix_on);
+    double rel = fabs(eg[0] - eg[1]) / fmax(1e-6, fabs(eg[0]) + fabs(eg[1]));
+    CHECK(rel < 1e-2, "shared-table Lorentz embedding gradient matches FD (analytic=%.6e fd=%.6e rel=%.3e)",
+          eg[0], eg[1], rel);
+}
+
 int main(void)
 {
     test_ffn_tail_grad();
@@ -304,6 +353,7 @@ int main(void)
     test_shell_router_counted();
     test_init_deterministic();
     test_resume_migration_all_on();
+    test_lorentz_under_geodesic();
     printf("test_all_designs_on: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

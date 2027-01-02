@@ -1229,13 +1229,19 @@ static double wubu_lorentz_cfg_curv(const WuBuConfig *cfg)
  * u and p_v are the hidden state and lm_w row smoothly projected into B_c^d.
  * Preserves pre-mix logits in `base_out` and Lorentz scores in `lor_out` when
  * non-NULL (needed by the analytic backward pass). */
+static inline bool wubu_lorentz_rows_shared(const WuBuModel *m);
+static inline const float *wubu_lorentz_rows(const WuBuModel *m, float **owned);
+static inline bool wubu_lorentz_rows_mapped(const WuBuModel *m);
+
 static void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T,
                                   float *logits, float *base_out, float *lor_out,
                                   double *g_out, double *scale_out)
 {
     const size_t D = m->cfg.d_model;
     const size_t V = m->cfg.vocab_size;
-    const float *lm_w = m->params + m->off_lm_w;
+    float *lor_owned = NULL;
+    const float *lm_w = wubu_lorentz_rows(m, &lor_owned);
+    const bool lor_mapped = wubu_lorentz_rows_mapped(m);
     const double c = wubu_lorentz_cfg_curv(&m->cfg);
     const double g = sigmoid_d((double)m->params[m->off_lorentz_mix]);
     const double sc = (double)m->params[m->off_lorentz_scale];
@@ -1253,7 +1259,7 @@ static void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T
     }
     for (size_t v = 0; v < V; v++) {
         const float *row = lm_w + v * D;
-        if (m->cfg.euclidparam_readout != 0u) {
+        if (lor_mapped) {
             wubu_ep_row_fwd(&ep, row, rowe, D);
             row = rowe;
         }
@@ -1273,6 +1279,36 @@ static void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T
         }
     }
     free(hp);
+    free(lor_owned);
+}
+
+static inline bool wubu_ep_embed_on(const WuBuConfig *cfg);
+static float *wubu_ep_emb_table(const WuBuModel *m);
+
+/* Lorentz readout prototype rows. With a separate lm_head the rows are lm_w
+ * (mapped by EuclidParam readout when on). Under geodesic shared decoding no
+ * lm_head exists, so the Lorentz branch scores against the shared token table
+ * tok_emb (mapped by EuclidParam embed when on) instead of being skipped. */
+static inline bool wubu_lorentz_rows_shared(const WuBuModel *m)
+{
+    return m->off_lm_w == SIZE_MAX;
+}
+
+static inline const float *wubu_lorentz_rows(const WuBuModel *m, float **owned)
+{
+    *owned = NULL;
+    if (!wubu_lorentz_rows_shared(m)) return m->params + m->off_lm_w;
+    if (wubu_ep_embed_on(&m->cfg)) {
+        *owned = wubu_ep_emb_table(m);
+        if (*owned) return *owned;
+    }
+    return m->params + m->off_emb;
+}
+
+static inline bool wubu_lorentz_rows_mapped(const WuBuModel *m)
+{
+    if (wubu_lorentz_rows_shared(m)) return wubu_ep_embed_on(&m->cfg);
+    return m->cfg.euclidparam_readout != 0u;
 }
 
 /* Single-token forward convenience wrapper used by the streaming step path. */
@@ -1287,7 +1323,12 @@ static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
 {
     const size_t D = m->cfg.d_model;
     const size_t V = m->cfg.vocab_size;
-    const float *lm_w = m->params + m->off_lm_w;
+    float *lor_owned = NULL;
+    const float *lm_w = wubu_lorentz_rows(m, &lor_owned);
+    const float *lm_raw = wubu_lorentz_rows_shared(m) ? m->params + m->off_emb
+                                                      : m->params + m->off_lm_w;
+    const size_t lor_goff = wubu_lorentz_rows_shared(m) ? m->off_emb : m->off_lm_w;
+    const bool lor_mapped = wubu_lorentz_rows_mapped(m);
     const double c = wubu_lorentz_cfg_curv(&m->cfg);
     double *hp  = (double *)malloc(V * D * sizeof(double));
     double *dpp = (double *)calloc(V * D, sizeof(double));
@@ -1302,7 +1343,7 @@ static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
     }
     for (size_t v = 0; v < V; v++) {
         const float *row = lm_w + v * D;
-        if (m->cfg.euclidparam_readout != 0u) {
+        if (lor_mapped) {
             wubu_ep_row_fwd(&ep, row, rowe, D);
             row = rowe;
         }
@@ -1327,22 +1368,23 @@ static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
     }
     for (size_t v = 0; v < V; v++) {
         const float *row = lm_w + v * D;
-        if (m->cfg.euclidparam_readout != 0u) {
+        if (lor_mapped) {
             wubu_ep_row_fwd(&ep, row, rowe, D);
             row = rowe;
         }
         for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
         memset(db, 0, D * sizeof(double));
         wubu_lorentz_project_to_ball_bwd(c, pd, dpp + v * D, db, D);
-        if (m->cfg.euclidparam_readout != 0u) {
+        if (lor_mapped) {
             double dzb[D];
-            wubu_ep_row_vjp_f64(&ep, lm_w + v * D, db, dzb, D);
-            for (size_t j = 0; j < D; j++) grad_accum[m->off_lm_w + v * D + j] += dzb[j];
+            wubu_ep_row_vjp_f64(&ep, lm_raw + v * D, db, dzb, D);
+            for (size_t j = 0; j < D; j++) grad_accum[lor_goff + v * D + j] += dzb[j];
         } else {
-            for (size_t j = 0; j < D; j++) grad_accum[m->off_lm_w + v * D + j] += db[j];
+            for (size_t j = 0; j < D; j++) grad_accum[lor_goff + v * D + j] += db[j];
         }
     }
     free(hp); free(dpp);
+    free(lor_owned);
 }
 
 /* ---------------- Wave 2B SIMD Primitives (AVX-512F / AVX2+FMA / Scalar) ---------------- */
@@ -8282,7 +8324,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
     /* Optional Lorentz hyperboloid readout branch, mixed with the Poincare logits. */
     const bool lorentz_on = (m->cfg.lorentz_readout != 0u) && !lm_factor &&
-                            m->off_lm_w != SIZE_MAX;
+                            (m->off_lm_w != SIZE_MAX || m->cfg.geodesic_decode != 0u);
     float *lor_scores = NULL, *lor_base = NULL;
     if (lorentz_on) {
         if (grad_accum) {
@@ -15312,7 +15354,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         }
         const double softcap_p = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
         wubu_shell_router_apply(m, st, xfb, out_logits_256);
-        if (m->cfg.lorentz_readout != 0u && !lm_factor && m->off_lm_w != SIZE_MAX)
+        if (m->cfg.lorentz_readout != 0u && !lm_factor &&
+            (m->off_lm_w != SIZE_MAX || m->cfg.geodesic_decode != 0u))
             wubu_lorentz_mix_last(m, xfb, out_logits_256);
         for (size_t v = 0; v < V; v++) {
             double z = (double)out_logits_256[v] + (double)lm_b[v];
@@ -15437,7 +15480,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         matvec_f32(lm_w, xn, out_logits_256, V, D);
     }
     wubu_shell_router_apply(m, st, xn, out_logits_256);
-    if (m->cfg.lorentz_readout != 0u && !lm_factor && m->off_lm_w != SIZE_MAX)
+    if (m->cfg.lorentz_readout != 0u && !lm_factor &&
+            (m->off_lm_w != SIZE_MAX || m->cfg.geodesic_decode != 0u))
         wubu_lorentz_mix_last(m, xn, out_logits_256);
     for (size_t v = 0; v < V; v++) {
         double z = (double)out_logits_256[v] + (double)lm_b[v];

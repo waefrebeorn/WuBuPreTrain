@@ -3,6 +3,7 @@
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
 
 ## Rules
+- Devil's-advocate fix (2027-01-02): Lorentz readout was inert whenever geodesic shared decoding was on, because the Lorentz branch required a separate lm_head (off_lm_w) that geodesic decoding removes. It now scores against the shared token table (EuclidParam-mapped when embed is on) and writes that gradient back to tok_emb. Lorentz stays ON. Gate: test_all_designs_on case 6. Gate EH now accepts 6 or more passing ball-InfoNCE checks with 0 failed (the test prints 12). Board: docs/DEVILS_ADVOCATE_BOARD.md.
 - Changes land on main once `make wubu-fast` builds. The regression audit runs afterward and queues fixes.
 - Never lower a gate threshold. D10/D11/D12 and NIAH stay CONFIRMED_WEAKNESS until a live gate clears p<0.05.
 
