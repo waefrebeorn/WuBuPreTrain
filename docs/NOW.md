@@ -161,28 +161,25 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Golden-ratio F-matrix fixed butterfly mixer
-- Fix failing gate D16
 - Fix review findings: Intrinsic Poincare GQA with hyperbolic KV cache (editing README.md, docs/NOW.md, docs/POINCARE_GQA.md, scripts/wubu_regression_eval.sh, src/wubu_ball_attn.c)
-- Fix review findings: Hyperbolic geodesic KV cache for long-context inference
 - Fix failing gate P (editing src/wubu_model.c)
-- Wire owner conformal-damped LR scheduling into the live optimizer (editing Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_model.h)
+- Wire owner conformal-damped LR scheduling into the live optimizer
 - Fix review findings: Mobius geodesic interpolation training augmentation (editing scripts/wubu_geodesic_mixup_ab.py, src/wubu_main.c, src/wubu_model.c, tests/test_geodesic_mixup.c)
-- Fix review findings: Solovay-Kitaev gate-word orthogonal initialization (editing README.md, docs/SK_ORTHO_INIT.md, include/wubu_model.h, include/wubu_sk_ortho.h, src/wubu_main.c)
+- Fix review findings: Solovay-Kitaev gate-word orthogonal initialization (editing src/wubu_model.c)
 - Fold swarm-l446-math-hyperbolic-transformer-block into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/HYPERBOLIC_BLOCK.md)
-- Fix review findings: Rate-distortion adaptive quantization for modality latents (editing include/wubu_omni_unify.h, include/wubu_rd_quant.h, src/wubu_model.c, src/wubu_omni_unify.c, src/wubu_rd_quant.c)
+- Fix review findings: Rate-distortion adaptive quantization for modality latents (editing README.md, docs/NOW.md, docs/RD_QUANT.md, include/wubu_omni_unify.h, include/wubu_rd_quant.h)
 - Fix review findings: 2x2 complex block GEMM on the projection path (editing scripts/wubu_regression_eval.sh, tests/test_complex_block.c)
 - Fix review findings: Per-band SMR perceptual loss weighting for audio (editing README.md, docs/SMR_AUDIO_LOSS.md, include/wubu_omni.h, include/wubu_omni_unify.h, src/wubu_gpu_kernel_math.h)
-- Fix review findings: Hyperbolic tangent-space temporal convolution
-- Fix review findings: Holographic soul/echo gradient accumulator for exact lossless resume (editing docs/HOLO_ACCUM.md, docs/math/THEORY_INVENTORY.md, include/wubu_holo_accum.h, include/wubu_model.h, src/wubu_gpu_kernels.cu)
-- Fix review findings: Representation purity collapse guard (editing Makefile, include/wubu_density.h, scripts/check_all_headers.sh, scripts/wubu_purity_ab.py, scripts/wubu_regression_eval.sh)
-- Fix review findings: Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing tests/test_riem_adam_matrices.c)
-- Fix review findings: Exact packed-group tail contract for low-bit rows
-- Fix review findings: Wire the checked curvature-MoE FFN into the live byte trainer
+- Fix review findings: Hyperbolic tangent-space temporal convolution (editing src/wubu_gpu_kernels.cu, src/wubu_model.c, tests/test_wubu_tconv.c)
+- Fix review findings: Holographic soul/echo gradient accumulator for exact lossless resume (editing README.md, docs/HOLO_ACCUM.md, docs/math/THEORY_INVENTORY.md, include/wubu_holo_accum.h, include/wubu_model.h)
+- Fix review findings: Representation purity collapse guard (editing Makefile, README.md, docs/NOW.md, docs/PURITY_GUARD.md, include/wubu_density.h)
+- Fix review findings: Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing include/wubu_riemann_opt.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_riemann_opt.c, tests/test_riem_adam_matrices.c)
+- Fix review findings: Exact packed-group tail contract for low-bit rows (editing README.md, docs/REGISTER_GROUP_CONTRACT.md, include/wubu_register.h, include/wubu_tiling.h, src/wubu_gpu_backend.h)
+- Fix review findings: Wire the checked curvature-MoE FFN into the live byte trainer (editing scripts/wubu_regression_eval.sh, src/wubu_main.c, src/wubu_model.c, tests/test_all_designs_on.c)
+- Fix review findings: Wire the existing tangent-flow SwiGLU residual into the hidden path (editing docs/NOW.md, docs/TANGENT_FLOW_FIELD.md, scripts/wubu_tangent_flow_ab.py, tests/test_tangent_flow.c)
+- Fix review findings: Wire the existing Ball-MoE FFN into the live trainer
 
 ## Recent results
-- swarm_l594_math_geodesic_knn_memory_fix: GOAL G6 | OUTCOME win | METRIC recall_at_5_delta_matched +0.5292 -> +0.5292 (geodesic 0.9958 vs cosine 0.4667 on one shared vector set) (worker-reported)
-- swarm_l595_math_hyperbolic_residual_vq_fix: GOAL G6 | OUTCOME win | METRIC hpq_review_defects_open 6 -> 0 (worker-reported)
 - swarm_l583_math_manifold_rd_quantizer: GOAL G6 | OUTCOME neutral | METRIC rdq_matched_ctrl_bit_saving_image 0.000 -> 0.307 (worker-reported)
 - swarm_l587_math_complex_2x2_block_gemm: GOAL G3 | OUTCOME neutral | METRIC complex_block_parity_gate_checks 0 -> 13 (worker-reported)
 - swarm_l585_math_density_purity_collapse_guard: GOAL G1 | OUTCOME neutral | METRIC purity_guard_unit_checks 0 -> 26 (worker-reported)
@@ -191,6 +188,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l602_math_riem_adam_all_matrices: GOAL G1 | OUTCOME neutral | METRIC riem_adam_matrices_gate_checks 0 -> 32 (gate AK PASS, max_bn2 0.098901 < 0.95, CPU/device parity 0; GPU A/B queued in docs/NOW.md) (worker-reported)
 - swarm_l582_math_register_group_fit_contract: GOAL G3 | OUTCOME neutral | METRIC register_group_max_rel_error 5.32e-01 -> 2.33e-08 (worker-reported)
 - swarm_l601_math_tangent_flow_residual: GOAL G1 | OUTCOME win | METRIC tangent_flow_model_wiring_failures 1 -> 0 (worker-reported)
+- swarm_l592_audit_D16_1798881265: GOAL G5 | OUTCOME win | METRIC gate_d16_failures 2 -> 0 (worker-reported)
+- swarm_l595_math_hyperbolic_residual_vq_fix: GOAL G6 | OUTCOME win | METRIC hpq_review_defects_open 6 -> 0 (worker-reported)
 
 ## needs-gpu
 - layer-transport CUDA A/B at commit f881a77 (RTX 5050, seeds 42/43/44, 977 steps x 64 batch x 64 ctx = 4,001,792 tokens per seed, identical seed init, per-domain held-out BPC on data/wubu_val.txt and FineWeb, plus efficiency ledger):
