@@ -17986,6 +17986,10 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "attn_temp",         WUBU_KV_F32, &m->cfg.attn_temp,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_tangent_beta", WUBU_KV_F32, &m->cfg.attn_tangent_beta, 4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_nest_decay",   WUBU_KV_F32, &m->cfg.attn_nest_decay, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_floor",  WUBU_KV_F32, &m->cfg.attn_entropy_floor, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_entropy_weight", WUBU_KV_F32, &m->cfg.attn_entropy_weight, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_specnorm",       WUBU_KV_F32, &m->cfg.attn_specnorm, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_specnorm_iters", WUBU_KV_U32, &m->cfg.attn_specnorm_iters, 4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hops",         WUBU_KV_U32, &m->cfg.ball_hops,       4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_window",   WUBU_KV_U32, &m->cfg.ball_hop_window, 4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_hop_tau",      WUBU_KV_F32, &m->cfg.ball_hop_tau,    4u, &n_kv);
@@ -18836,6 +18840,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 }
                 else if (!override_cfg && MATCH_KEY("ball_hop_window")) cfg.ball_hop_window = u;
                 else if (!override_cfg && MATCH_KEY("attn_agg"))       cfg.attn_agg       = u;
+                else if (!override_cfg && MATCH_KEY("attn_specnorm_iters")) cfg.attn_specnorm_iters = u;
                 else if (!override_cfg && MATCH_KEY("mla_rank"))       cfg.mla_rank       = u;
                 else if (!override_cfg && MATCH_KEY("mla_rope_dim"))   cfg.mla_rope_dim   = u;
                 else if (MATCH_KEY("ssm_mask")) {
@@ -18901,6 +18906,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("attn_temp"))         cfg.attn_temp         = f;
                 else if (MATCH_KEY("attn_tangent_beta")) cfg.attn_tangent_beta = f;
                 else if (MATCH_KEY("attn_nest_decay"))   cfg.attn_nest_decay   = f;
+                else if (MATCH_KEY("attn_entropy_floor"))  cfg.attn_entropy_floor  = f;
+                else if (MATCH_KEY("attn_entropy_weight")) cfg.attn_entropy_weight = f;
+                else if (MATCH_KEY("attn_specnorm"))       cfg.attn_specnorm       = f;
                 else if (MATCH_KEY("ball_hop_tau"))       cfg.ball_hop_tau      = f;
                 else if (MATCH_KEY("ball_hop_geo"))       cfg.ball_hop_geo      = f;
                 else if (MATCH_KEY("z_loss"))            cfg.z_loss            = f;
