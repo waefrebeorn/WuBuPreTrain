@@ -165,6 +165,7 @@ typedef struct WuBuConfig {
     uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
     float    product_euc_curv;      /* curvature of product_head_split Euclidean heads (config/CLI, default 1e-9) */
     uint32_t riem_embed_adam;       /* 1 = full-vector Riemannian AdamW on embedding/readout rows */
+    uint32_t riem_adam_matrices;    /* 1 = Riemannian AdamW on layer attention/FFN ball matrices */
     uint32_t euclidparam_embed;     /* 1 = map tok_emb rows z->ball at read time (EuclidParam) */
     uint32_t euclidparam_readout;   /* 1 = map lm_w rows z->ball at read time (EuclidParam) */
     float    euclidparam_radius;    /* ball radius R > 0 (curvature c = 1/R^2, default 1.0) */
