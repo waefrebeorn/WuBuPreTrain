@@ -18,7 +18,7 @@ CLI. Statuses use the same definitions as the parent map:
   live trainer or inference path.
 - **MISSING**: no equivalent implementation or live operation exists in this tree.
 
-Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 8, PARTIAL 13, PRESENT-UNWIRED 50, MISSING 1, contract proof 2, n/a 1.
+Table row counts: quantum 18, signal/audio 23, codec 3, tooling 4, nesting 14, register-stacking 13 (75 total). Status counts: WIRED 9, PARTIAL 13, PRESENT-UNWIRED 49, MISSING 1, contract proof 2, n/a 1.
 
 Quantum material is treated as plain real/complex linear algebra. No construct in `src/quantum` carries
 a measured language-model prior; the entries below are queued because they reduce to cheap fixed
@@ -66,7 +66,7 @@ transforms or structural matrices, not because of "quantum" branding.
 | Hz -> Bark (Zwicker) | `WuBuMath/src/audio/wubu_psychoacoustic.c:22-24` | none | **PRESENT-UNWIRED** | Perceptual frequency axis. |
 | Masking threshold (spread +25 / -10 dB per Bark) | `WuBuMath/src/audio/wubu_psychoacoustic.c:46-77` | none | **PRESENT-UNWIRED** | Perceptual loss weighting for G6 audio. |
 | Per-band Signal-to-Mask ratio | `WuBuMath/src/audio/wubu_psychoacoustic.c:80-102` | none | **PRESENT-UNWIRED** | Per-band fidelity budget. |
-| Hyperbolic residual VQ (`L` staged geodesic k-means, acosh distance, ball projection) | `WuBuMath/src/audio/wubu_hpq.c:19-127` | none | **PRESENT-UNWIRED** | G6 shared-manifold latent codec; memory/rate control. |
+| Hyperbolic residual VQ (`L` staged geodesic k-means, acosh distance, ball projection) | `WuBuMath/src/audio/wubu_hpq.c:19-127` | `src/wubu_omni.c:9281` (`omni_tile_hpq_emit`), `src/wubu_hpq.c:59` (`wubu_hpq_build`) | **WIRED** | G6 shared-manifold latent codec on the live Omni tile/audio path (`--hpq-stages/--hpq-codewords`, CABAC stream, gate GL, docs/HPQ_LATENT_CODEC.md). |
 | Hyperbolic 1D temporal convolution (tangent log at gyromidpoint, kernel mix, exp approx) | `WuBuMath/src/audio/wubu_tconv.c:19-105` | none | **PRESENT-UNWIRED** | Local-geometry temporal encoder for frame sequences. |
 | Delta + zigzag + varint pipeline | `WuBuMath/src/audio/wubu_delta.c:17-89` | `src/wubu_omni_systems.c:3411` (zigzag scan only) | **PARTIAL** | Lossless index stream coding. |
 | Exponential-Golomb bitstream | `WuBuMath/src/audio/wubu_expgolomb.c:25-61` | none | **PRESENT-UNWIRED** | Residual entropy coding. |
