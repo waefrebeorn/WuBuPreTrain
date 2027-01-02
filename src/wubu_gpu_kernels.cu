@@ -10571,4 +10571,132 @@ extern "C" void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr)
     free(tr);
 }
 
+/* ---- Hyperbolic KV cache single-token decode --------------------------- */
+/* softmax(-d_c(q,k)/tau) over the retained on-ball slots, then the exact
+ * weighted gyromidpoint (Einstein midpoint) of the cached values.  Mirrors
+ * wubu_hyp_kv_attend_dense() on the host. */
+#define WUBU_HYP_KV_MAX_DH 128
+
+__global__ void wubu_hyp_kv_attend_kernel(
+    const float *q, const float *k, const float *v, float *out, float *out_bn2,
+    size_t n_slots, size_t H, size_t DH, float c, float tau, float eps)
+{
+    size_t h = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= H || DH > WUBU_HYP_KV_MAX_DH || n_slots == 0u) return;
+    const float cc = (c > 0.0f) ? c : 1e-6f;
+    const float inv_sqrt_c = 1.0f / sqrtf(cc);
+    float qd[WUBU_HYP_KV_MAX_DH];
+    float qn2 = 0.0f;
+    for (size_t j = 0; j < DH; j++) {
+        qd[j] = q[h * DH + j];
+        qn2 += qd[j] * qd[j];
+    }
+    float mx = -1e30f;
+    for (size_t i = 0; i < n_slots; i++) {
+        const float *kh = k + (i * H + h) * DH;
+        float kn2 = 0.0f, d2 = 0.0f;
+        for (size_t j = 0; j < DH; j++) {
+            float kv = kh[j];
+            float df = qd[j] - kv;
+            kn2 += kv * kv;
+            d2 += df * df;
+        }
+        float dn = (1.0f - cc * qn2) * (1.0f - cc * kn2);
+        if (dn < eps) dn = eps;
+        float arg = 1.0f + 2.0f * cc * d2 / dn;
+        if (arg < 1.0f) arg = 1.0f;
+        float dist = logf(arg + sqrtf(arg * arg - 1.0f)) * inv_sqrt_c;
+        float s = -dist / tau;
+        if (s > mx) mx = s;
+    }
+    float num[WUBU_HYP_KV_MAX_DH];
+    for (size_t j = 0; j < DH; j++) num[j] = 0.0f;
+    float z = 0.0f, den = 0.0f;
+    for (size_t i = 0; i < n_slots; i++) {
+        const float *kh = k + (i * H + h) * DH;
+        const float *vh = v + (i * H + h) * DH;
+        float kn2 = 0.0f, d2 = 0.0f, vn2 = 0.0f;
+        for (size_t j = 0; j < DH; j++) {
+            float kv = kh[j];
+            float df = qd[j] - kv;
+            kn2 += kv * kv;
+            d2 += df * df;
+            vn2 += vh[j] * vh[j];
+        }
+        float dn = (1.0f - cc * qn2) * (1.0f - cc * kn2);
+        if (dn < eps) dn = eps;
+        float arg = 1.0f + 2.0f * cc * d2 / dn;
+        if (arg < 1.0f) arg = 1.0f;
+        float dist = logf(arg + sqrtf(arg * arg - 1.0f)) * inv_sqrt_c;
+        float w = expf(-dist / tau - mx);
+        z += w;
+        float inside = 1.0f - cc * vn2;
+        if (inside < eps) inside = eps;
+        float gamma = 2.0f / inside;
+        for (size_t j = 0; j < DH; j++) num[j] += w * gamma * vh[j];
+        den += w * (gamma - 1.0f);
+    }
+    if (!(z > 0.0f)) z = 1.0f;
+    for (size_t j = 0; j < DH; j++) num[j] /= z;
+    den /= z;
+    if (!(fabsf(den) > 1e-15f)) den = 1e-15f;
+    float m2 = 0.0f;
+    for (size_t j = 0; j < DH; j++) {
+        num[j] /= den;
+        m2 += num[j] * num[j];
+    }
+    float disc = 1.0f - cc * m2;
+    if (disc < eps) disc = eps;
+    float sc = 1.0f / (1.0f + sqrtf(disc));
+    float bn2 = 0.0f;
+    for (size_t j = 0; j < DH; j++) {
+        float o = num[j] * sc;
+        out[h * DH + j] = o;
+        bn2 += o * o;
+    }
+    out_bn2[h] = cc * bn2;
+}
+
+extern "C" int wubu_cuda_hyp_kv_attend_f32(const float *q, const float *k,
+                                           const float *v, size_t n_slots,
+                                           size_t n_heads, size_t d_head,
+                                           float curvature, float tau,
+                                           float *out, float *out_bn2)
+{
+    if (!q || !k || !v || !out || n_slots == 0u || n_heads == 0u || d_head == 0u) {
+        return -1;
+    }
+    if (d_head > WUBU_HYP_KV_MAX_DH) return -1;
+    if (!(curvature > 0.0f) || !(tau > 0.0f)) return -1;
+    const size_t q_elems = n_heads * d_head;
+    const size_t kv_elems = n_slots * n_heads * d_head;
+    float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    float *d_o = nullptr, *d_b = nullptr;
+    int rc = -1;
+    if (cuda_alloc_h2d(&d_q, q, q_elems) != 0) goto cleanup;
+    if (cuda_alloc_h2d(&d_k, k, kv_elems) != 0) goto cleanup;
+    if (cuda_alloc_h2d(&d_v, v, kv_elems) != 0) goto cleanup;
+    if (cudaMalloc(&d_o, q_elems * sizeof(float)) != cudaSuccess) goto cleanup;
+    if (cudaMalloc(&d_b, n_heads * sizeof(float)) != cudaSuccess) goto cleanup;
+    {
+        int threads = 128;
+        int blocks = (int)((n_heads + (size_t)threads - 1u) / (size_t)threads);
+        wubu_hyp_kv_attend_kernel<<<(unsigned int)blocks, (unsigned int)threads>>>(
+            d_q, d_k, d_v, d_o, d_b, n_slots, n_heads, d_head, curvature, tau, 1e-6f);
+    }
+    if (cuda_launch_checked() != 0) goto cleanup;
+    if (cuda_sync_checked() != 0) goto cleanup;
+    if (cuda_copy_d2h(out, d_o, q_elems) != 0) goto cleanup;
+    if (out_bn2 && cuda_copy_d2h(out_bn2, d_b, n_heads) != 0) goto cleanup;
+    rc = 0;
+cleanup:
+    if (d_q) cudaFree(d_q);
+    if (d_k) cudaFree(d_k);
+    if (d_v) cudaFree(d_v);
+    if (d_o) cudaFree(d_o);
+    if (d_b) cudaFree(d_b);
+    return rc;
+}
+
+
 

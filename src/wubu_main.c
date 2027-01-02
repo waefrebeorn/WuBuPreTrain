@@ -543,12 +543,16 @@ typedef struct {
     int      has_mla_rank, has_mla_rope_dim;
     int      has_ball_hops, has_ball_hop_window, has_ball_hop_tau, has_ball_hop_geo;
     int      has_attn_agg;
+    int      has_hyp_kv_cache, has_hyp_kv_tau, has_hyp_kv_cap;
     uint32_t window;
     float    c_init, c_min, c_max, temp, tbeta, nest_decay;
     uint32_t mla_rank, mla_rope_dim;
     uint32_t ball_hops, ball_hop_window;
     float    ball_hop_tau, ball_hop_geo;
     uint32_t attn_agg;
+    uint32_t hyp_kv_cache;
+    float    hyp_kv_tau;
+    uint32_t hyp_kv_cap;
 } WuBuAttnOverrides;
 
 static int any_attn_override(const WuBuAttnOverrides *o)
@@ -557,7 +561,8 @@ static int any_attn_override(const WuBuAttnOverrides *o)
            o->has_temp || o->has_tbeta || o->has_nest_decay ||
            o->has_mla_rank || o->has_mla_rope_dim ||
            o->has_ball_hops || o->has_ball_hop_window ||
-           o->has_ball_hop_tau || o->has_ball_hop_geo || o->has_attn_agg;
+           o->has_ball_hop_tau || o->has_ball_hop_geo || o->has_attn_agg ||
+           o->has_hyp_kv_cache || o->has_hyp_kv_tau || o->has_hyp_kv_cap;
 }
 
 static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
@@ -576,6 +581,9 @@ static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
     if (o->has_ball_hop_tau) cfg->ball_hop_tau    = o->ball_hop_tau;
     if (o->has_ball_hop_geo) cfg->ball_hop_geo    = o->ball_hop_geo;
     if (o->has_attn_agg)   cfg->attn_agg          = o->attn_agg;
+    if (o->has_hyp_kv_cache) cfg->hyperbolic_kv_cache = o->hyp_kv_cache;
+    if (o->has_hyp_kv_tau)   cfg->hyperbolic_kv_tau   = o->hyp_kv_tau;
+    if (o->has_hyp_kv_cap)   cfg->hyperbolic_kv_cap   = o->hyp_kv_cap;
     if (cfg->mla_rank > 0u && cfg->attn_window == 0u) {
         cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
     }
@@ -3221,6 +3229,7 @@ static void print_usage(const char *prog)
            "             [--attn-entropy-floor F] [--attn-entropy-weight W]  (attention entropy collapse guard)\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
            "             [--ball-attn-agg tangent|gyromid]\n"
+           "             [--hyperbolic-kv-cache 0|1] [--hyperbolic-kv-tau T] [--hyperbolic-kv-cap N]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C] [--nested-balls K]\n"
@@ -6397,6 +6406,12 @@ int main(int argc, char **argv)
     uint32_t ball_hops_cli       = 0u;
     int      has_attn_agg        = 0;
     uint32_t attn_agg_cli        = 1u;
+    int      has_hyp_kv_cache    = 0;
+    int      has_hyp_kv_tau      = 0;
+    int      has_hyp_kv_cap      = 0;
+    uint32_t hyp_kv_cache_cli    = 1u;
+    double   hyp_kv_tau_cli      = 1.0;
+    uint32_t hyp_kv_cap_cli      = 0u;
     uint32_t ball_hop_window_cli = 1u;
     double   ball_hop_tau_cli    = 0.5;
     double   ball_hop_geo_cli    = 1.0;
@@ -7285,6 +7300,26 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--ball-hop-geo") == 0 && i + 1 < argc) {
             ball_hop_geo_cli = atof(argv[++i]);
             has_ball_hop_geo = 1;
+        }
+        else if (strcmp(argv[i], "--hyperbolic-kv-cache") == 0 && i + 1 < argc) {
+            hyp_kv_cache_cli = (uint32_t)atoi(argv[++i]);
+            has_hyp_kv_cache = 1;
+        }
+        else if (strncmp(argv[i], "--hyperbolic-kv-cache=", 22) == 0) {
+            hyp_kv_cache_cli = (uint32_t)atoi(argv[i] + 22);
+            has_hyp_kv_cache = 1;
+        }
+        else if (strcmp(argv[i], "--hyperbolic-kv-tau") == 0 && i + 1 < argc) {
+            hyp_kv_tau_cli = atof(argv[++i]);
+            has_hyp_kv_tau = 1;
+        }
+        else if (strncmp(argv[i], "--hyperbolic-kv-tau=", 20) == 0) {
+            hyp_kv_tau_cli = atof(argv[i] + 20);
+            has_hyp_kv_tau = 1;
+        }
+        else if (strcmp(argv[i], "--hyperbolic-kv-cap") == 0 && i + 1 < argc) {
+            hyp_kv_cap_cli = (uint32_t)atoi(argv[++i]);
+            has_hyp_kv_cap = 1;
         }
         else if (strcmp(argv[i], "--ball-attn-agg") == 0 && i + 1 < argc) {
             const char *mode = argv[++i];
@@ -9050,6 +9085,12 @@ int main(int argc, char **argv)
     ao.ball_hop_geo      = (float)ball_hop_geo_cli;
     ao.has_attn_agg      = has_attn_agg;
     ao.attn_agg          = attn_agg_cli;
+    ao.has_hyp_kv_cache  = has_hyp_kv_cache;
+    ao.hyp_kv_cache      = hyp_kv_cache_cli;
+    ao.has_hyp_kv_tau    = has_hyp_kv_tau;
+    ao.hyp_kv_tau        = (float)hyp_kv_tau_cli;
+    ao.has_hyp_kv_cap    = has_hyp_kv_cap;
+    ao.hyp_kv_cap        = hyp_kv_cap_cli;
 
     WuBuScaleConfig scale_cfg;
     wubu_scale_config_default(&scale_cfg);
@@ -11006,6 +11047,7 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (any_attn_override(&ao)) apply_attn_overrides(&m.cfg, &ao);
         if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
         if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
         if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
@@ -11256,6 +11298,7 @@ int main(int argc, char **argv)
             return 1;
         }
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (any_attn_override(&ao)) apply_attn_overrides(&m.cfg, &ao);
         if (w4_curv_router) m.cfg.curv_router = w4_curv_router;
         if (has_w4_curv_bal) m.cfg.curv_router_bal = w4_curv_router_bal;
         if (has_w4_curv_max) m.cfg.curv_router_curv_max = w4_curv_router_curv_max;
