@@ -3267,6 +3267,7 @@ static void print_usage(const char *prog)
            "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
            "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--riem-embed-adam] [--no-riem-embed-adam] [--curriculum]\n"
+           "             [--ball-optimizer rsgd|adamw] [--rsgd-momentum F] [--rsgd-max-grad-norm F]\n"
            "             [--geo-audit] [--geo-audit-every N] [--geo-audit-tol F]\n"
            "             [--block-probe] [--block-probe-steps N] [--block-probe-dist-min F]\n"
            "             [--block-probe-tol F] [--block-probe-seq-len N] [--block-probe-seed N]\n"
@@ -6200,6 +6201,12 @@ int main(int argc, char **argv)
     bool   riem_adam          = false;
     bool   riem_embed_adam    = false;
     bool   riem_embed_adam_off = false;
+    bool   has_ball_optimizer = false;
+    uint32_t ball_optimizer   = 0u;
+    bool   has_rsgd_momentum  = false;
+    double rsgd_momentum      = 0.0;
+    bool   has_rsgd_max_grad_norm = false;
+    double rsgd_max_grad_norm = 0.0;
     bool   geo_audit          = false;
     uint32_t geo_audit_every  = 0u;
     bool   has_geo_audit_every = false;
@@ -7934,6 +7941,29 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
         else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
         else if (strcmp(argv[i], "--no-riem-embed-adam") == 0)      riem_embed_adam_off = true;
+        else if (strcmp(argv[i], "--ball-optimizer") == 0 && i + 1 < argc) {
+            if (wubu_ball_optimizer_parse(argv[++i], &ball_optimizer) != 0) {
+                fprintf(stderr, "ERROR: --ball-optimizer expects rsgd|adamw\n");
+                return 2;
+            }
+            has_ball_optimizer = true;
+        }
+        else if (strcmp(argv[i], "--rsgd-momentum") == 0 && i + 1 < argc) {
+            rsgd_momentum = atof(argv[++i]);
+            if (!(rsgd_momentum >= 0.0) || !(rsgd_momentum < 1.0)) {
+                fprintf(stderr, "ERROR: --rsgd-momentum must be in [0, 1)\n");
+                return 2;
+            }
+            has_rsgd_momentum = true;
+        }
+        else if (strcmp(argv[i], "--rsgd-max-grad-norm") == 0 && i + 1 < argc) {
+            rsgd_max_grad_norm = atof(argv[++i]);
+            if (!(rsgd_max_grad_norm >= 0.0)) {
+                fprintf(stderr, "ERROR: --rsgd-max-grad-norm must be >= 0\n");
+                return 2;
+            }
+            has_rsgd_max_grad_norm = true;
+        }
         else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
         else if (strcmp(argv[i], "--block-probe") == 0)            block_probe = true;
         else if (strcmp(argv[i], "--block-probe-steps") == 0 && i + 1 < argc) {
@@ -9546,6 +9576,9 @@ int main(int argc, char **argv)
             if (has_product_euc_curv)    cfg.product_euc_curv     = product_euc_curv;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
             if (riem_embed_adam_off)     cfg.riem_embed_adam      = 0u;
+            if (has_ball_optimizer)      cfg.ball_optimizer       = ball_optimizer;
+            if (has_rsgd_momentum)       cfg.ball_rsgd_momentum   = (float)rsgd_momentum;
+            if (has_rsgd_max_grad_norm)  cfg.ball_rsgd_max_grad_norm = (float)rsgd_max_grad_norm;
             if (geo_audit)               cfg.geo_audit            = 1u;
             if (has_geo_audit_every)     cfg.geo_audit_every      = geo_audit_every;
             if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;

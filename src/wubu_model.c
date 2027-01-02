@@ -3108,6 +3108,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.product_head_split = 1u;
     c.product_euc_curv = 1e-9f;
     c.riem_embed_adam = 1u;
+    c.ball_optimizer = (uint32_t)WUBU_BALL_OPT_RSGD;
+    c.ball_rsgd_momentum = 0.9f;
+    c.ball_rsgd_max_grad_norm = 1.0f;
     c.euclidparam_embed = 1u;
     c.euclidparam_readout = 1u;
     c.euclidparam_radius = 1.0f;
@@ -12265,8 +12268,18 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
     const bool do_wd     = (weight_decay > 0.0);
 
     /* Vectorized AdamW update over contiguous parameter segments (W2500-1530, W2500-1562) */
-    const bool riem_rows = (m->cfg.riem_embed_adam != 0u && m->cfg.euclidean_mode == 0u);
+    const bool rsgd_rows = (m->cfg.ball_optimizer == (uint32_t)WUBU_BALL_OPT_RSGD &&
+                            m->cfg.euclidean_mode == 0u);
+    const bool riem_rows = (!rsgd_rows && m->cfg.riem_embed_adam != 0u &&
+                            m->cfg.euclidean_mode == 0u);
     const double riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
+    WuBuRiemSgdRowsCfg rsgd_cfg;
+    memset(&rsgd_cfg, 0, sizeof(rsgd_cfg));
+    rsgd_cfg.momentum = (double)m->cfg.ball_rsgd_momentum;
+    rsgd_cfg.weight_decay = 0.0;
+    rsgd_cfg.max_grad_norm = (m->cfg.ball_rsgd_max_grad_norm > 0.0f)
+                                 ? (double)m->cfg.ball_rsgd_max_grad_norm : 0.0;
+    rsgd_cfg.ball_margin = 1e-6;
     WuBuConformalOpt conformal_opt;
     conformal_opt.curv_c = riem_c;
     conformal_opt.lr_exp = (m->cfg.euclidean_mode == 0u) ? conformal_lr_exp : 0.0;
@@ -12287,7 +12300,25 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
     riem_cfg.ball_margin = 1e-6;
     int riem_rc = 0;
     /* 1. Embedding table (no weight decay; also serves as tied lm_w when tie_embeddings!=0) */
-    if (riem_rows) {
+    if (rsgd_rows) {
+        int rrc = wubu_riem_sgd_rows_step(riem_c,
+                                          m->params + m->off_emb,
+                                          m->opt_m + m->off_emb,
+                                          grad + m->off_emb,
+                                          (size_t)m->cfg.vocab_size,
+                                          (size_t)m->cfg.d_model,
+                                          lr, clip_scale, &rsgd_cfg);
+        if (rrc == 0 && m->off_bigram_emb != SIZE_MAX) {
+            rrc = wubu_riem_sgd_rows_step(riem_c,
+                                          m->params + m->off_bigram_emb,
+                                          m->opt_m + m->off_bigram_emb,
+                                          grad + m->off_bigram_emb,
+                                          1024u,
+                                          (size_t)m->cfg.d_model,
+                                          lr, clip_scale, &rsgd_cfg);
+        }
+        if (rrc != 0 && riem_rc == 0) riem_rc = rrc;
+    } else if (riem_rows) {
         int rrc = wubu_riem_adamw_rows_step(riem_c,
                                             m->params + m->off_emb,
                                             m->opt_m + m->off_emb,
@@ -12489,6 +12520,17 @@ int wubu_model_adamw_update_conformal(WuBuModel *m, const double *grad,
             wubu_adamw_range_simd(m->params + m->off_lm_dn, m->opt_m + m->off_lm_dn, m->opt_v + m->off_lm_dn,
                                   grad + m->off_lm_dn, Vv * rlm,
                                   clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+        } else if (rsgd_rows) {
+            WuBuRiemSgdRowsCfg lm_rsgd = rsgd_cfg;
+            lm_rsgd.weight_decay = weight_decay;
+            int rrc = wubu_riem_sgd_rows_step(riem_c,
+                                              m->params + m->off_lm_w,
+                                              m->opt_m + m->off_lm_w,
+                                              grad + m->off_lm_w,
+                                              (size_t)m->cfg.vocab_size,
+                                              (size_t)m->cfg.d_model,
+                                              lr, clip_scale, &lm_rsgd);
+            if (rrc != 0 && riem_rc == 0) riem_rc = rrc;
         } else if (riem_rows) {
             riem_cfg.weight_decay = weight_decay;
             int rrc = wubu_riem_adamw_rows_step(riem_c,
@@ -18246,6 +18288,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "product_head_split",   WUBU_KV_U32, &m->cfg.product_head_split,  4u, &n_kv);
     err |= bb_append_kv(&payload, "product_euc_curv",     WUBU_KV_F32, &m->cfg.product_euc_curv,    4u, &n_kv);
     err |= bb_append_kv(&payload, "riem_embed_adam",      WUBU_KV_U32, &m->cfg.riem_embed_adam,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_optimizer",       WUBU_KV_U32, &m->cfg.ball_optimizer,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_rsgd_momentum",   WUBU_KV_F32, &m->cfg.ball_rsgd_momentum,  4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_rsgd_max_grad_norm", WUBU_KV_F32, &m->cfg.ball_rsgd_max_grad_norm, 4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_embed",    WUBU_KV_U32, &m->cfg.euclidparam_embed,   4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_readout",  WUBU_KV_U32, &m->cfg.euclidparam_readout, 4u, &n_kv);
     err |= bb_append_kv(&payload, "euclidparam_radius",   WUBU_KV_F32, &m->cfg.euclidparam_radius,  4u, &n_kv);
@@ -18960,6 +19005,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("euclidparam_readout")) { cfg.euclidparam_readout = u; has_euclidparam_readout_kv = true; }
                 else if (!override_cfg && MATCH_KEY("product_head_split")) cfg.product_head_split = u;
                 else if (!override_cfg && MATCH_KEY("riem_embed_adam")) cfg.riem_embed_adam = u;
+                else if (!override_cfg && MATCH_KEY("ball_optimizer")) cfg.ball_optimizer = u;
                 else if (MATCH_KEY("shell_topk"))            cfg.shell_topk            = u;
                 else if (MATCH_KEY("attn_kv_groups"))        cfg.attn_kv_groups        = u;
                 else if (MATCH_KEY("ternary_proj"))          cfg.ternary_proj          = u;
@@ -19057,6 +19103,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("lorentz_curv"))     cfg.lorentz_curv     = f;
             else if (!override_cfg && MATCH_KEY("lorentz_mix_init")) cfg.lorentz_mix_init = f;
             else if (!override_cfg && MATCH_KEY("euclidparam_radius")) cfg.euclidparam_radius = f;
+            else if (!override_cfg && MATCH_KEY("ball_rsgd_momentum")) cfg.ball_rsgd_momentum = f;
+            else if (!override_cfg && MATCH_KEY("ball_rsgd_max_grad_norm")) cfg.ball_rsgd_max_grad_norm = f;
             else if (!override_cfg && MATCH_KEY("product_euc_curv")) cfg.product_euc_curv = f;
             else if (MATCH_KEY("attn_score_softcap"))    cfg.attn_score_softcap    = f;
             else if (MATCH_KEY("loop_curv_exp"))         cfg.loop_curv_exp         = f;
@@ -19808,6 +19856,11 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
 #define ENABLE_FIELD(f, v) do { if (cfg->f != (v)) { cfg->f = (v); changed = true; } } while (0)
     ENABLE_FIELD(product_head_split, def.product_head_split ? def.product_head_split : 1u);
     ENABLE_FIELD(riem_embed_adam,    def.riem_embed_adam    ? def.riem_embed_adam    : 1u);
+    ENABLE_FIELD(ball_optimizer,     (uint32_t)WUBU_BALL_OPT_RSGD);
+    ENABLE_FIELD(ball_rsgd_momentum, def.ball_rsgd_momentum > 0.0f
+                                     ? def.ball_rsgd_momentum : 0.9f);
+    ENABLE_FIELD(ball_rsgd_max_grad_norm, def.ball_rsgd_max_grad_norm >= 0.0f
+                                          ? def.ball_rsgd_max_grad_norm : 1.0f);
     ENABLE_FIELD(geodesic_decode,    def.geodesic_decode    ? def.geodesic_decode    : 1u);
     ENABLE_FIELD(hyp_rmsnorm,        def.hyp_rmsnorm        ? def.hyp_rmsnorm        : 1u);
     ENABLE_FIELD(hyp_rope,           def.hyp_rope           ? def.hyp_rope           : 1u);

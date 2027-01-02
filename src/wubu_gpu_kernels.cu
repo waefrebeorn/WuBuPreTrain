@@ -5327,6 +5327,83 @@ __global__ void wubu_t_riem_adamw_rows_kernel(
     }
 }
 
+/* Riemannian SGD with momentum on retained ball rows (tournament: mirrors
+ * wubu_riem_sgd_rows_step / WuBuMath wubu_sgd_step_hyperbolic). */
+__global__ void wubu_t_rsgd_ball_rows_kernel(
+        float *rows, float *om, const float *grad,
+        size_t n_rows, size_t dim, double c, double lr, double clip_scale,
+        double momentum, double weight_decay, double max_grad_norm,
+        double margin)
+{
+    extern __shared__ double smem_rsgd[];
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+    double *x = smem_rsgd;
+    double *g = x + dim;
+    double *m = g + dim;
+    double *step = m + dim;
+    double *xnew = step + dim;
+    double *red = xnew + dim;
+
+    for (size_t r = (size_t)blockIdx.x; r < n_rows; r += (size_t)gridDim.x) {
+        const size_t base = r * dim;
+        for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
+            double xv = (double)rows[base + i];
+            double mv = (double)om[base + i];
+            double gv = (double)grad[base + i] * clip_scale;
+            x[i] = isfinite(xv) ? xv : 0.0;
+            m[i] = isfinite(mv) ? mv : 0.0;
+            g[i] = isfinite(gv) ? gv : 0.0;
+        }
+        __syncthreads();
+        wubu_t_riem_project(c, x, dim, tid, nt, red, margin);
+        if (max_grad_norm > 0.0) {
+            double gn = sqrt(wubu_t_riem_dot(g, g, dim, tid, nt, red));
+            if (isfinite(gn) && gn > max_grad_norm && gn > 0.0) {
+                double s = max_grad_norm / gn;
+                for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) g[i] *= s;
+            }
+            __syncthreads();
+        }
+        if (weight_decay > 0.0) {
+            for (size_t i = (size_t)tid; i < dim; i += (size_t)nt)
+                g[i] += weight_decay * x[i];
+            __syncthreads();
+        }
+        double lam = wubu_t_riem_conformal(c, x, dim, tid, nt, red);
+        double inv_lam2 = 1.0 / (lam * lam);
+        if (!isfinite(inv_lam2)) inv_lam2 = 1e-12;
+        for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
+            double gi = g[i] * inv_lam2;
+            double mi = momentum * m[i] + gi;
+            if (!isfinite(mi)) mi = 0.0;
+            m[i] = mi;
+            double u = -lr * mi;
+            step[i] = isfinite(u) ? u : 0.0;
+        }
+        __syncthreads();
+        double uu = wubu_t_riem_dot(x, x, dim, tid, nt, red);
+        double vv = wubu_t_riem_dot(step, step, dim, tid, nt, red);
+        double uv = wubu_t_riem_dot(x, step, dim, tid, nt, red);
+        double A = 1.0 + 2.0 * c * uv + c * vv;
+        double B = 1.0 - c * uu;
+        double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+        if (D < 1e-12) D = 1e-12;
+        double invD = 1.0 / D;
+        for (size_t i = (size_t)tid; i < dim; i += (size_t)nt)
+            xnew[i] = (A * x[i] + B * step[i]) * invD;
+        __syncthreads();
+        wubu_t_riem_project(c, xnew, dim, tid, nt, red, margin);
+        for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
+            double xv = isfinite(xnew[i]) ? xnew[i] : 0.0;
+            double mv = isfinite(m[i]) ? m[i] : 0.0;
+            rows[base + i] = (float)xv;
+            om[base + i] = (float)mv;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void wubu_t_clamp_alpha_kernel(float *params, size_t off_layers,
                                           size_t layer_stride, size_t lo_alpha,
                                           size_t n_layers, float lo, float hi)
@@ -6430,6 +6507,9 @@ struct WuBuGpuTrainer {
     unsigned char *d_tmask;   /* T * F magnitude mask when ffn_topk is active */
     uint32_t opt_type;
     int riem_embed_adam;
+    int ball_optimizer;      /* 1 = WuBuMath RSGD on retained ball rows */
+    double ball_rsgd_momentum;
+    double ball_rsgd_max_grad_norm;
     double riem_c;
     /* conformal LR damping + boundary-invariant tangent clip (WuBuMath) */
     int conformal_lr_on;
@@ -6860,6 +6940,24 @@ static int wubu_cuda_riem_adamw_rows(WuBuGpuTrainer *tr, const float *grad,
         tr->d_params + off, tr->d_m + off, tr->d_v + off, grad + off,
         n_rows, dim, c, lr, inv_bc1, inv_bc2, clip_scale,
         beta1, beta2, eps, weight_decay, 1e-6);
+    return cuda_launch_checked();
+}
+
+/* Riemannian SGD with momentum on retained ball rows (CPU parity). */
+static int wubu_cuda_rsgd_ball_rows(WuBuGpuTrainer *tr, const float *grad,
+                                    size_t off, size_t n_rows, size_t dim,
+                                    double c, double lr, double clip_scale,
+                                    double momentum, double weight_decay,
+                                    double max_grad_norm)
+{
+    if (n_rows == 0u || dim == 0u) return 0;
+    if (dim > WUBU_RIEM_ROW_MAX_D) return -1;
+    unsigned int block = 64u;
+    size_t smem = (5u * dim + (size_t)block) * sizeof(double);
+    wubu_t_rsgd_ball_rows_kernel<<<(unsigned int)n_rows, block, smem>>>(
+        tr->d_params + off, tr->d_m + off, grad + off,
+        n_rows, dim, c, lr, clip_scale, momentum, weight_decay,
+        max_grad_norm, 1e-6);
     return cuda_launch_checked();
 }
 
@@ -9785,6 +9883,9 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "tied or factorised LM head unsupported by CUDA trainer";
     } else if (cfg->riem_embed_adam != 0u && cfg->d_model > WUBU_RIEM_ROW_MAX_D) {
         why = "riem_embed_adam row width exceeds CUDA trainer limit";
+    } else if (cfg->ball_optimizer == (uint32_t)WUBU_BALL_OPT_RSGD &&
+               cfg->d_model > WUBU_RIEM_ROW_MAX_D) {
+        why = "ball_optimizer rsgd row width exceeds CUDA trainer limit";
     } else if (cfg->head_gate != 0u || cfg->value_res != 0u ||
                cfg->res_scale != 0u) {
         why = "head gate / value residual / layer scale unsupported by CUDA trainer";
@@ -10180,6 +10281,9 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->d_bn_pre = NULL;
 
     tr->riem_embed_adam = (m->cfg.riem_embed_adam != 0u) ? 1 : 0;
+    tr->ball_optimizer = (m->cfg.ball_optimizer == (uint32_t)WUBU_BALL_OPT_RSGD) ? 1 : 0;
+    tr->ball_rsgd_momentum = (double)m->cfg.ball_rsgd_momentum;
+    tr->ball_rsgd_max_grad_norm = (double)m->cfg.ball_rsgd_max_grad_norm;
     tr->riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     {
         int ep_e = (m->cfg.euclidparam_embed != 0u) ? 1 : 0;
@@ -10810,7 +10914,13 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     const double wd_mul = (ac.weight_decay > 0.0) ? (1.0 - lr * ac.weight_decay) : 1.0;
     const int do_wd = (ac.weight_decay > 0.0) ? 1 : 0;
 
-    if (tr->riem_embed_adam) {
+    if (tr->ball_optimizer) {
+        if (wubu_cuda_rsgd_ball_rows(tr, active_grad, tr->off_emb,
+                                     tr->V, tr->D, tr->riem_c, lr,
+                                     clip_scale, tr->ball_rsgd_momentum, 0.0,
+                                     tr->ball_rsgd_max_grad_norm) != 0)
+            return -1;
+    } else if (tr->riem_embed_adam) {
         if (wubu_cuda_riem_adamw_rows(tr, active_grad, tr->off_emb,
                                       tr->V, tr->D, tr->riem_c, lr,
                                       beta1, beta2, inv_bc1, inv_bc2, eps,
@@ -10895,7 +11005,13 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     if (wubu_cuda_adamw_seg(tr, active_grad, tr->off_ln_f, tr->D,
                             clip_scale, beta1, beta2, inv_bc2, step_lr,
                             eps, 1.0, 0) != 0) return -1;
-    if (!tr->geo_on && tr->riem_embed_adam) {
+    if (!tr->geo_on && tr->ball_optimizer) {
+        if (wubu_cuda_rsgd_ball_rows(tr, active_grad, tr->off_lm_w,
+                                     tr->V, tr->D, tr->riem_c, lr, clip_scale,
+                                     tr->ball_rsgd_momentum, ac.weight_decay,
+                                     tr->ball_rsgd_max_grad_norm) != 0)
+            return -1;
+    } else if (!tr->geo_on && tr->riem_embed_adam) {
         if (wubu_cuda_riem_adamw_rows(tr, active_grad, tr->off_lm_w,
                                       tr->V, tr->D, tr->riem_c, lr,
                                       beta1, beta2, inv_bc1, inv_bc2, eps,

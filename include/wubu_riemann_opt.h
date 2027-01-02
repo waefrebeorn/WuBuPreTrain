@@ -186,6 +186,34 @@ int  wubu_riem_adamw_rows_step(double c, float *rows, float *m_state,
                                double clip_scale,
                                const WuBuRiemAdamWRowsCfg *cfg);
 
+/* Riemannian SGD with momentum over a table of ball points, ported from the
+ * WuBuMath wubu_sgd_step_hyperbolic step. Each row is a point in B_c^dim:
+ * project, clip the Euclidean gradient, add weight decay, map into the
+ * tangent space, update the momentum buffer there, retract with Mobius
+ * addition and re-project inside the ball. The momentum buffer is a float
+ * table in the caller's parameter layout so checkpoints round-trip it. */
+typedef struct {
+    double momentum;
+    double weight_decay;
+    double max_grad_norm;
+    double ball_margin;
+} WuBuRiemSgdRowsCfg;
+
+int  wubu_riem_sgd_rows_step(double c, float *rows, float *momentum_state,
+                             const double *grad, size_t n_rows, size_t dim,
+                             double lr, double clip_scale,
+                             const WuBuRiemSgdRowsCfg *cfg);
+
+/* Optimizer selection for the retained ball parameters (embedding/readout
+ * rows): AdamW (matched control) or the WuBuMath Riemannian SGD step. */
+typedef enum {
+    WUBU_BALL_OPT_ADAMW = 0,
+    WUBU_BALL_OPT_RSGD   = 1
+} WuBuBallOptimizer;
+
+const char *wubu_ball_optimizer_name(uint32_t opt);
+int         wubu_ball_optimizer_parse(const char *name, uint32_t *out);
+
 /* W2500-2602: decoupled geodesic weight decay toward the ball origin. */
 void wubu_riem_decoupled_weight_decay(double c, double *x, size_t d, double lr, double wd);
 
