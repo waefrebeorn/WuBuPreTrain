@@ -53,6 +53,40 @@ static double wq_sigma(const WuBuModel *m, size_t which)
     return wubu_spectral_norm_power_iter(lp + off, D, D, 8);
 }
 
+/* Minimal JSON field readers for the eval-history line. */
+static int json_number(const char *line, const char *key, double *out)
+{
+    char pat[160];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(line, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p) return 0;
+    *out = v;
+    return 1;
+}
+
+static int json_head_array(const char *line, double *out, uint32_t cap)
+{
+    const char *p = strstr(line, "\"attn_entropy_per_head\":[");
+    if (!p) return -1;
+    p += strlen("\"attn_entropy_per_head\":[");
+    int n = 0;
+    while (*p && *p != ']') {
+        while (*p == ' ' || *p == ',') p++;
+        if (*p == ']' || !*p) break;
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p) return -1;
+        if ((uint32_t)n < cap) out[n] = v;
+        n++;
+        p = end;
+    }
+    return n;
+}
+
 static void test_power_iteration_cap(void)
 {
     const int n = 8;
@@ -81,6 +115,36 @@ static void test_power_iteration_cap(void)
     memcpy(W4, W, sizeof(W));
     double sc4 = wubu_attn_specnorm_project(W4, (size_t)n, (size_t)n, 16, 0.0);
     CHECK(sc4 == 1.0, "sigma=0 control leaves W unchanged (%.6f)", sc4);
+
+    /* Return contract: invalid input yields 0.0; inactive cap yields 1.0. */
+    CHECK(wubu_attn_specnorm_project(NULL, 4u, 4u, 8u, 1.0) == 0.0,
+          "project(NULL) returns 0.0");
+    CHECK(wubu_attn_specnorm_project(W, 0u, 4u, 8u, 1.0) == 0.0,
+          "project(zero dim) returns 0.0");
+    CHECK(wubu_attn_specnorm_scale(NULL, 4u, 4u, 8u, 1.0) == 0.0,
+          "scale(NULL) returns 0.0");
+    CHECK(wubu_attn_specnorm_scale(W, 0u, 4u, 8u, 1.0) == 0.0,
+          "scale(zero dim) returns 0.0");
+    CHECK(wubu_attn_specnorm_scale(W, (size_t)n, (size_t)n, 8u, 0.0) == 1.0,
+          "scale(cap=0) returns 1.0 inactive");
+}
+
+/* Ragged row counts: per-head means must be row-weighted like the global
+ * mean, otherwise partial windows shift the two telemetry views apart. */
+static void test_telemetry_row_weighting(void)
+{
+    wubu_attn_entropy_telemetry_reset();
+    double h_a[2] = {1.0, 3.0};
+    double h_b[2] = {5.0, 5.0};
+    wubu_attn_entropy_telemetry_add(1.0, h_a, 2u, 9u);
+    wubu_attn_entropy_telemetry_add(5.0, h_b, 2u, 1u);
+    double mean = wubu_attn_entropy_telemetry_mean();
+    double m0 = wubu_attn_entropy_telemetry_head_mean(0u);
+    double m1 = wubu_attn_entropy_telemetry_head_mean(1u);
+    CHECK(fabs(mean - 1.4) < 1e-9, "row-weighted overall mean (%.6f)", mean);
+    CHECK(fabs(m0 - 1.4) < 1e-9, "row-weighted head0 mean (%.6f)", m0);
+    CHECK(fabs(m1 - 3.2) < 1e-9, "row-weighted head1 mean (%.6f)", m1);
+    CHECK(wubu_attn_entropy_telemetry_rows() == 10u, "rows summed (10)");
 }
 
 static void fill_data(uint8_t *data, size_t n)
@@ -143,23 +207,55 @@ static void test_live_projection_and_telemetry(void)
     CHECK(s_after <= 0.5 + 1e-3, "W_q sigma capped after step (%.4f)", s_after);
     CHECK(k_after <= 0.5 + 1e-3, "W_k sigma capped after step (%.4f)", k_after);
 
-    /* JSONL telemetry line carries the attention fields. */
+    /* JSONL telemetry line carries the attention fields with measured values. */
     FILE *fp = fopen(jsonl_path, "r");
     CHECK(fp != NULL, "eval history jsonl written");
     if (fp) {
         char line[4096];
+        char last[4096];
+        last[0] = '\0';
         int found = 0;
         while (fgets(line, sizeof(line), fp)) {
             if (strstr(line, "\"attn_entropy_mean\"") &&
                 strstr(line, "\"attn_entropy_min_head\"") &&
                 strstr(line, "\"attn_entropy_per_head\"") &&
+                strstr(line, "\"attn_specnorm_cap\"") &&
                 strstr(line, "\"attn_specnorm_q\"") &&
                 strstr(line, "\"attn_specnorm_k\"")) {
                 found = 1;
+                snprintf(last, sizeof(last), "%s", line);
             }
         }
         fclose(fp);
         CHECK(found, "eval-history JSONL contains attention entropy + specnorm fields");
+        CHECK(!strstr(last, "\"attn_specnorm_sigma\""),
+              "cap field is labelled as the configured cap, not a measured sigma");
+        double cap = -1.0, snq = -1.0, snk = -1.0, mean = -1.0, minh = -1.0;
+        CHECK(json_number(last, "attn_specnorm_cap", &cap) && fabs(cap - 0.5) < 1e-6,
+              "attn_specnorm_cap equals the configured cap (%.6f)", cap);
+        CHECK(json_number(last, "attn_specnorm_q", &snq) && isfinite(snq) &&
+              snq > 0.0 && snq <= 0.5 + 1e-3,
+              "measured attn_specnorm_q within (0, cap] (%.6f)", snq);
+        CHECK(json_number(last, "attn_specnorm_k", &snk) && isfinite(snk) &&
+              snk > 0.0 && snk <= 0.5 + 1e-3,
+              "measured attn_specnorm_k within (0, cap] (%.6f)", snk);
+        CHECK(json_number(last, "attn_entropy_mean", &mean) && isfinite(mean) &&
+              mean > 0.0 && mean <= log(4.0) + 1e-3,
+              "attn_entropy_mean in (0, log W] (%.6f)", mean);
+        CHECK(json_number(last, "attn_entropy_min_head", &minh) && isfinite(minh) &&
+              minh > 0.0 && minh <= log(4.0) + 1e-3,
+              "attn_entropy_min_head in (0, log W] (%.6f)", minh);
+        double heads[8];
+        int nh = json_head_array(last, heads, 8u);
+        CHECK(nh == (int)m.cfg.n_heads,
+              "attn_entropy_per_head has n_heads=%u entries (got %d)",
+              m.cfg.n_heads, nh);
+        int heads_ok = (nh == (int)m.cfg.n_heads);
+        for (int h = 0; h < nh && h < 8; h++) {
+            if (!isfinite(heads[h]) || heads[h] <= 0.0 ||
+                heads[h] > log(4.0) + 1e-3) heads_ok = 0;
+        }
+        CHECK(heads_ok, "attn_entropy_per_head values finite in (0, log W]");
     }
     remove(jsonl_path);
     wubu_free(&m);
@@ -205,6 +301,7 @@ static void test_control_arm_not_projected(void)
 int main(void)
 {
     test_power_iteration_cap();
+    test_telemetry_row_weighting();
     test_live_projection_and_telemetry();
     test_control_arm_not_projected();
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);

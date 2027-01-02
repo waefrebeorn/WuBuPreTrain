@@ -3719,15 +3719,15 @@ __global__ void wubu_t_attn_entropy_reduce_kernel(
 /* sigmaReparam spectral cap (WuBuMath specnorm power iteration). One thread
  * estimates sigma(W) for a square float matrix by power iteration and writes
  * scale = min(1, sigma_cap / sigma) so the caller can rescale W in place after
- * the optimizer step (Zhai et al., arXiv:2303.06296). */
+ * the optimizer step (Zhai et al., arXiv:2303.06296). The two work vectors
+ * live in device scratch (v: cols floats, u: rows floats) rather than dynamic
+ * shared memory, so this works for any D without the 48 KB per-block limit. */
 __global__ void wubu_t_specnorm_kernel(const float *W, int rows, int cols,
                                        int iters, float sigma_cap,
-                                       unsigned int seed, float *out_scale)
+                                       unsigned int seed, float *v, float *u,
+                                       float *out_scale)
 {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    extern __shared__ float sn_smem[];
-    float *v = sn_smem;
-    float *u = sn_smem + cols;
     unsigned int s = seed;
     double vn2 = 0.0;
     for (int j = 0; j < cols; j++) {
@@ -3769,8 +3769,12 @@ __global__ void wubu_t_specnorm_kernel(const float *W, int rows, int cols,
     *out_scale = sc;
 }
 
-__global__ void wubu_t_scale_matrix_kernel(float *W, size_t n, float scale)
+/* Reads the scale from device memory written by wubu_t_specnorm_kernel, so the
+ * hot path never needs a device-to-host copy per (layer, q/k) matrix. */
+__global__ void wubu_t_scale_matrix_kernel(float *W, size_t n,
+                                           const float *scale_p)
 {
+    const float scale = *scale_p;
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) W[i] *= scale;
 }
@@ -6056,7 +6060,8 @@ struct WuBuGpuTrainer {
     double *d_attn_ent;      /* H * 5: sum H, sum frob, collapse, rows, hinge */
     double attn_specnorm;        /* sigmaReparam spectral cap on W_q/W_k; 0 = off */
     uint32_t attn_specnorm_iters;
-    float *d_sn_scale;           /* 1-float device scratch for the spectral cap */
+    float *d_sn_scale;           /* 2*L device scales (q/k per layer) */
+    float *d_sn_vec;             /* 2*D device work vectors for power iteration */
     /* gated DeltaNet-2 memory */
     int delta_on;
     size_t delta_R, delta_DR;
@@ -9585,6 +9590,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->attn_specnorm_iters = (m->cfg.attn_specnorm_iters > 0u)
                             ? m->cfg.attn_specnorm_iters : 8u;
     tr->d_sn_scale = NULL;
+    tr->d_sn_vec = NULL;
     tr->lo_ln_attn = m->lo_ln_attn;
     tr->lo_w_q = m->lo_w_q;
     tr->lo_w_k = m->lo_w_k;
@@ -10003,9 +10009,13 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         }
         if (tr->attn_specnorm > 0.0) {
             if (cudaMalloc((void **)&tr->d_sn_scale,
-                           sizeof(float)) != cudaSuccess) goto fail;
+                           2u * tr->L * sizeof(float)) != cudaSuccess) goto fail;
             allocs[n_alloc++] = tr->d_sn_scale;
-            tr->device_bytes += sizeof(float);
+            if (cudaMalloc((void **)&tr->d_sn_vec,
+                           2u * D * sizeof(float)) != cudaSuccess) goto fail;
+            allocs[n_alloc++] = tr->d_sn_vec;
+            tr->device_bytes += 2u * tr->L * sizeof(float)
+                              + 2u * D * sizeof(float);
         }
     }
     if (tr->delta_on) {
@@ -10421,32 +10431,28 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
     /* sigmaReparam spectral cap on live W_q/W_k (ALL DESIGNS ON whenever
      * attn_specnorm > 0). Projected after the optimizer step so the forward
      * and backward consume ordinary weights with exact gradients. */
-    if (tr->attn_on && tr->attn_specnorm > 0.0 && tr->d_sn_scale) {
+    if (tr->attn_on && tr->attn_specnorm > 0.0 && tr->d_sn_scale && tr->d_sn_vec) {
         const int sn_it = (tr->attn_specnorm_iters > 0u)
                         ? (int)tr->attn_specnorm_iters : 8;
-        const size_t sn_smem = (size_t)(2u * tr->D) * sizeof(float);
+        float *sn_v = tr->d_sn_vec;
+        float *sn_u = tr->d_sn_vec + tr->D;
         for (size_t l = 0; l < tr->L; l++) {
             const size_t base = tr->off_layers + l * tr->layer_stride;
             for (int kk = 0; kk < 2; kk++) {
                 float *Wsn = tr->d_params + base
                            + ((kk == 0) ? tr->lo_w_q : tr->lo_w_k);
-                wubu_t_specnorm_kernel<<<1u, 1u, sn_smem>>>(
+                float *scp = tr->d_sn_scale + l * 2u + (size_t)kk;
+                wubu_t_specnorm_kernel<<<1u, 1u>>>(
                     Wsn, (int)tr->D, (int)tr->D, sn_it,
                     (float)tr->attn_specnorm,
                     0x9E3779B9u ^ (unsigned int)(l * 2u + (size_t)kk + 1u),
-                    tr->d_sn_scale);
+                    sn_v, sn_u, scp);
                 if (cuda_launch_checked() != 0) return -1;
-                float sc = 1.0f;
-                if (cudaMemcpy(&sc, tr->d_sn_scale, sizeof(float),
-                               cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-                tr->d2h_bytes += sizeof(float);
-                if (isfinite(sc) && sc < 1.0f) {
-                    const size_t n = (size_t)tr->D * (size_t)tr->D;
-                    const unsigned int blk = 256u;
-                    const unsigned int grd = (unsigned int)((n + blk - 1u) / blk);
-                    wubu_t_scale_matrix_kernel<<<grd, blk>>>(Wsn, n, sc);
-                    if (cuda_launch_checked() != 0) return -1;
-                }
+                const size_t n = (size_t)tr->D * (size_t)tr->D;
+                const unsigned int blk = 256u;
+                const unsigned int grd = (unsigned int)((n + blk - 1u) / blk);
+                wubu_t_scale_matrix_kernel<<<grd, blk>>>(Wsn, n, scp);
+                if (cuda_launch_checked() != 0) return -1;
             }
         }
     }
@@ -10666,6 +10672,8 @@ extern "C" void wubu_cuda_trainer_destroy(WuBuGpuTrainer *tr)
     if (tr->d_attn_scr) cudaFree(tr->d_attn_scr);
     if (tr->d_attn_dbl) cudaFree(tr->d_attn_dbl);
     if (tr->d_attn_ent) cudaFree(tr->d_attn_ent);
+    if (tr->d_sn_scale) cudaFree(tr->d_sn_scale);
+    if (tr->d_sn_vec) cudaFree(tr->d_sn_vec);
     if (tr->d_delta_scr) cudaFree(tr->d_delta_scr);
     if (tr->d_delta_dbl) cudaFree(tr->d_delta_dbl);
     if (tr->d_ssm_hstate) cudaFree(tr->d_ssm_hstate);

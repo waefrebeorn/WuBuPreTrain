@@ -13459,7 +13459,8 @@ int wubu_train(WuBuModel *m,
                     }
                     double sn_q = 0.0, sn_k = 0.0;
                     size_t n_sn = 0u;
-                    if (m->cfg.attn_window > 0u && m->lo_w_q != SIZE_MAX) {
+                    if (m->cfg.attn_window > 0u && m->lo_w_q != SIZE_MAX &&
+                        m->lo_w_k != SIZE_MAX) {
                         const uint32_t sn_it = (m->cfg.attn_specnorm_iters > 0u)
                                              ? m->cfg.attn_specnorm_iters : 8u;
                         const size_t Dsn = (size_t)m->cfg.d_model;
@@ -13479,7 +13480,7 @@ int wubu_train(WuBuModel *m,
                     }
                     FILE *hfp = fopen(tcfg->eval_history_path, "a");
                     if (hfp) {
-                        fprintf(hfp, "{\"step\":%llu,\"tokens_seen\":%llu,\"train_loss\":%.6f,\"val_bpc\":%.6f,\"loop_k\":%u,\"max_bn2\":%.6f,\"curv_min\":%.6f,\"curv_max\":%.6f,\"elapsed_sec\":%.3f,\"attn_entropy_mean\":%.6f,\"attn_entropy_min_head\":%.6f,\"attn_entropy_rows\":%zu,\"attn_collapse_rows\":%llu,\"attn_specnorm_sigma\":%.6f,\"attn_specnorm_q\":%.6f,\"attn_specnorm_k\":%.6f,\"attn_entropy_per_head\":[",
+                        fprintf(hfp, "{\"step\":%llu,\"tokens_seen\":%llu,\"train_loss\":%.6f,\"val_bpc\":%.6f,\"loop_k\":%u,\"max_bn2\":%.6f,\"curv_min\":%.6f,\"curv_max\":%.6f,\"elapsed_sec\":%.3f,\"attn_entropy_mean\":%.6f,\"attn_entropy_min_head\":%.6f,\"attn_entropy_rows\":%zu,\"attn_collapse_rows\":%llu,\"attn_specnorm_cap\":%.6f,\"attn_specnorm_q\":%.6f,\"attn_specnorm_k\":%.6f,\"attn_entropy_per_head\":[",
                                 (unsigned long long)m->step, (unsigned long long)m->tokens_seen,
                                 last_train_loss, ev.bpc, active_loops, ev.max_ball_norm2,
                                 cmin, cmax, el,

@@ -63,7 +63,11 @@ projections, which keeps attention entropy from collapsing.
   forward cost.
 - CUDA: `wubu_t_specnorm_kernel` + `wubu_t_scale_matrix_kernel`
   (`src/wubu_gpu_kernels.cu`) run the same power iteration on the device tensors
-  after the device optimizer step (`wubu_cuda_trainer_step_impl`).
+  after the device optimizer step (`wubu_cuda_trainer_step_impl`). The two
+  power-iteration work vectors live in device scratch (`d_sn_vec`, `2*D`
+  floats), so there is no 48 KB per-block shared-memory limit, and the scale is
+  written/read on device (`d_sn_scale`, `2*L` floats) with no per-matrix
+  device-to-host sync.
 - CLI: `--attn-specnorm SIGMA` (0 = off, default 2.0), `--attn-specnorm-iters K`
   (default 8).
 
@@ -75,14 +79,18 @@ monitor fields accumulated since the previous tick (CPU training forwards only,
 
 ```
 attn_entropy_mean, attn_entropy_min_head, attn_entropy_rows,
-attn_collapse_rows, attn_specnorm_sigma, attn_specnorm_q, attn_specnorm_k,
+attn_collapse_rows, attn_specnorm_cap, attn_specnorm_q, attn_specnorm_k,
 attn_entropy_per_head[]
 ```
 
-`attn_specnorm_q/k` are the mean power-iteration spectral norms of the live
-`W_q`/`W_k` across layers at the eval tick. The CUDA trainer reports the same
-per-head mean (`WuBuGpuTrainStats.attn_entropy_per_head`,
-`attn_entropy_min_head`) in its `[WuBu GPU TRAIN]` summary line.
+`attn_specnorm_cap` is the configured `attn_specnorm` ceiling (the control
+arm reports 0). `attn_specnorm_q/k` are the measured mean power-iteration
+spectral norms of the live `W_q`/`W_k` across layers at the eval tick, so they
+must stay in `(0, cap]` when the cap is active. Per-head means are row-weighted
+like the overall mean, so ragged/partial windows do not skew them. The CUDA
+trainer reports the same per-head means (`WuBuGpuTrainStats.attn_entropy_per_head`,
+`attn_entropy_min_head`) in its `[WuBu GPU ATTN] per_head=[...]` line and in the
+same `--eval-history` JSONL when that path is set.
 
 ## Deterministic tests (`tests/test_ball_attn.c`)
 
@@ -106,22 +114,28 @@ Added (all run without a GPU, `make test_ball_attn` -> 99 passed, 0 failed):
 
 ### Gate FO (`tests/test_attn_entropy_specnorm.c`)
 
-`make test_attn_entropy_specnorm` (26 checks, 0 failed):
+`make test_attn_entropy_specnorm` (43 checks, 0 failed):
 
 - Power-iteration cap: `diag(3,2,1,...)` -> sigma 3, cap 1.5 -> scale 0.5,
   projected sigma <= 1.5; cap above sigma and `cap = 0` leave `W` unchanged.
+- Return contract: NULL / zero-dimension inputs return 0.0 from both
+  `wubu_attn_specnorm_project` and `wubu_attn_specnorm_scale`; cap 0 returns
+  1.0 (inactive).
+- Ragged row weighting: per-head means are weighted by `rows` like the overall
+  mean (9 rows + 1 row gives head means 1.4 / 3.2, not the unweighted 3.0 / 4.0).
 - Live wiring: a 1-step CPU train with `attn_specnorm = 0.5` leaves both
   `W_q` and `W_k` spectral norms <= 0.5 afterwards; the `sigma = 0` control
   arm keeps sigma > 0.5.
 - Telemetry: per-head mean entropy is accumulated from the live forward
   (`attn_entropy_telemetry_*`), min head entropy > 0.25 nats on the tiny
-  uniform-init model, and the `--eval-history` JSONL line contains
-  `attn_entropy_mean`, `attn_entropy_min_head`, `attn_entropy_per_head`,
-  `attn_specnorm_q`, `attn_specnorm_k`.
+  uniform-init model, and the `--eval-history` JSONL line is parsed numerically:
+  `attn_specnorm_cap == 0.5`, measured `attn_specnorm_q/k` finite in `(0, cap]`,
+  `attn_entropy_mean`/`attn_entropy_min_head` finite in `(0, log W]`, and
+  `attn_entropy_per_head` has exactly `n_heads` finite values in `(0, log W]`.
+  The old `attn_specnorm_sigma` (tautological configured-cap) key is rejected.
 - CPU CLI smoke (`--ssm-layers 0 --attn-window 8 --attn-specnorm 0.5`
-  `--eval-history`): line shows `attn_entropy_mean=1.7590`,
-  `attn_entropy_min_head=1.6066`, `attn_specnorm_q=0.5000`,
-  `attn_specnorm_k=0.5000`, `attn_collapse_rows=0`.
+  `--eval-history`): line shows `attn_specnorm_cap=0.500000`,
+  `attn_specnorm_q=0.500000`, `attn_specnorm_k=0.500000`.
 
 ## Matched-token A/B protocol (pending GPU)
 

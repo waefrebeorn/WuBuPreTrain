@@ -1074,8 +1074,10 @@ double   wubu_attn_entropy_telemetry_head_mean(uint32_t h);
 size_t   wubu_attn_entropy_telemetry_rows(void);
 
 /* sigmaReparam spectral cap (WuBuMath specnorm power iteration): rescale a
- * square attention matrix in place so sigma(W) <= sigma_cap. Returns the
- * applied scale (1.0 when the cap was inactive) or 0.0 on failure. */
+ * square attention matrix in place so sigma(W) <= sigma_cap. Both functions
+ * return the applied scale: 1.0 when the cap is inactive (sigma <= cap or
+ * sigma_cap <= 0), 0.0 on invalid input (NULL / zero dimension), and project
+ * returns the applied scale after rescaling W in place. */
 double   wubu_attn_specnorm_project(float *W, size_t rows, size_t cols,
                                     uint32_t iters, double sigma_cap);
 double   wubu_attn_specnorm_scale(const float *W, size_t rows, size_t cols,

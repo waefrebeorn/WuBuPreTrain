@@ -68,8 +68,10 @@ void wubu_attn_entropy_telemetry_add(double mean, const double *per_head,
     for (uint32_t h = 0; h < n_heads; h++) {
         double hv = per_head[h];
         if (!isfinite(hv)) continue;
-        g_wubu_attn_ent_head_sum[h] += hv;
-        g_wubu_attn_ent_head_rows[h] += 1u;
+        g_wubu_attn_ent_head_sum[h] += hv * (double)rows;
+        /* Row-weighted like the global mean so ragged/partial windows
+         * weight per-head and overall telemetry identically. */
+        g_wubu_attn_ent_head_rows[h] += rows;
         if (!g_wubu_attn_ent_min_valid || hv < g_wubu_attn_ent_min_head) {
             g_wubu_attn_ent_min_head = hv;
             g_wubu_attn_ent_min_valid = true;
@@ -122,7 +124,8 @@ size_t wubu_attn_entropy_telemetry_rows(void)
 double wubu_attn_specnorm_scale(const float *W, size_t rows, size_t cols,
                                 uint32_t iters, double sigma_cap)
 {
-    if (!W || rows == 0u || cols == 0u || !(sigma_cap > 0.0)) return 1.0;
+    if (!W || rows == 0u || cols == 0u) return 0.0;
+    if (!(sigma_cap > 0.0)) return 1.0;
     int n_it = (iters > 0u) ? (int)iters : 8;
     double sigma = wubu_spectral_norm_power_iter(W, rows, cols, n_it);
     if (!isfinite(sigma) || sigma <= sigma_cap || sigma <= 1e-10) return 1.0;
