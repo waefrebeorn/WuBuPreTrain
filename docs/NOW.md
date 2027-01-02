@@ -181,6 +181,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
 - swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
+- swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (union merge of b04b6ea into main; `make -j2 wubu-fast`, `./scripts/check_all_headers.sh`, `test_nest_rot` 4/4, CUDA build + `scripts/wubu_gpu_link_check.sh` checked=2 unresolved=0 all green; registered the pre-existing folded gates EH/EJ/EK/EL/EM/EN in the header-gate manifest and GATE_ORDER/SCHEDULE_ORDER plus FN in the orders) (worker-reported)
 
 ## needs-gpu
 
