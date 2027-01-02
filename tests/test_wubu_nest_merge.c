@@ -457,6 +457,18 @@ int main(void)
 
     /* Tiny end-to-end merge: tiny receiver, tiny donor. */
     WuBuConfig tcfg = wubu_preset(WUBU_SCALE_TINY);
+    /* Exact insert identity needs a fixed loop schedule: with n_loops=2 the
+     * all-on preset re-partitions the loop schedule when depth crosses 3
+     * (L<=2 loops all layers; L>=3 uses prelude/core/coda), so the inserted
+     * shell changes how often existing layers run.  Test the identity at K=1.
+     * The all-on layer transport / nest rotation change the representation
+     * across the new shell boundary by design, so keep them off in this
+     * identity fixture as well. */
+    tcfg.n_loops = 1u;
+    tcfg.layer_transport = 0u;
+    tcfg.nest_transition = 0u;
+    tcfg.nest_descriptor = 0u;
+    tcfg.tangent_flow = 0u;
     WuBuModel rec, don;
     memset(&rec, 0, sizeof(rec));
     memset(&don, 0, sizeof(don));
@@ -538,6 +550,18 @@ int main(void)
     memset(&r2, 0, sizeof(r2));
     memset(&d2, 0, sizeof(d2));
     WuBuConfig bcfg = wubu_preset(WUBU_SCALE_BASE);
+    /* All-on defaults enable attention on every layer, and the merge fails
+     * closed when attention head counts differ across widths; make the
+     * cross-width fixtures share a head count and a fixed loop schedule.  The
+     * all-on layer transport / nest rotation run across the new shell
+     * boundary and deliberately change the representation, so disable them in
+     * this fixture to assert the exact identity of the dormant insert. */
+    bcfg.n_loops = 1u;
+    bcfg.n_heads = tcfg.n_heads;
+    bcfg.layer_transport = 0u;
+    bcfg.nest_transition = 0u;
+    bcfg.nest_descriptor = 0u;
+    bcfg.tangent_flow = 0u;
     WuBuNestCfg wcfg = ncfg;
     wcfg.match_cka = 0.999999; /* force every donor shell to be novel */
     if (wubu_init(&r2, &bcfg, 3ULL) != 0) {
@@ -575,10 +599,16 @@ int main(void)
     }
 
     memset(&d2, 0, sizeof(d2));
-    if (wubu_init(&d2, &tcfg, 9ULL) != 0) {
-        fprintf(stderr, "[FAIL] tiny receiver init failed\n");
-        failures++;
-    } else if (r2.cfg.n_layers > 0u) {
+    {
+        WuBuConfig xw = tcfg; /* cross-width receiver: same transport-free fixture */
+        xw.layer_transport = 0u;
+        xw.nest_transition = 0u;
+        xw.nest_descriptor = 0u;
+        xw.tangent_flow = 0u;
+        if (wubu_init(&d2, &xw, 9ULL) != 0) {
+            fprintf(stderr, "[FAIL] tiny receiver init failed\n");
+            failures++;
+        } else if (r2.cfg.n_layers > 0u) {
         WuBuModel *ds[1] = { &r2 };
         WuBuNestReport rr;
         uint32_t old_layers = d2.cfg.n_layers;
@@ -599,6 +629,7 @@ int main(void)
             failures += verify_novel_transfer(&d2, &r2, &rr, old_layers,
                                               &wcfg, "large_into_small");
         }
+    }
     }
     wubu_free(&r2);
     wubu_free(&d2);

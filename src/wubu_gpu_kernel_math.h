@@ -228,6 +228,79 @@ WUBU_KMATH_QUAL float wubu_kmath_poincare_dist(float c_in, float xx,
     return (float)dist;
 }
 
+/* ---- HPQ (staged geodesic residual VQ) device math --------------------- */
+/* Shared verbatim by the CPU reference (src/wubu_hpq.c) and the CUDA kernel
+ * so the acosh geodesic distance, ball projection and greedy stage assignment
+ * are identical on every device. */
+
+WUBU_KMATH_QUAL float wubu_kmath_hpq_geodesic(float c_in, const float *a,
+                                              const float *b, int D)
+{
+    float ab2 = 0.0f, a2 = 0.0f, b2 = 0.0f;
+    for (int d = 0; d < D; d++) {
+        float va = a[d], vb = b[d];
+        float df = va - vb;
+        ab2 += df * df;
+        a2 += va * va;
+        b2 += vb * vb;
+    }
+    if (!(c_in > 1e-12f)) return sqrtf(ab2);
+    float den = (1.0f - c_in * a2) * (1.0f - c_in * b2);
+    if (den < 1e-9f) den = 1e-9f;
+    float v = 1.0f + 2.0f * c_in * ab2 / den;
+    if (!(v > 1.0f)) v = 1.0f;
+    return acoshf(v) / sqrtf(c_in);
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_hpq_project(float *v, int D, float cap)
+{
+    float n2 = 0.0f;
+    for (int d = 0; d < D; d++) n2 += v[d] * v[d];
+    if (n2 > cap * cap) {
+        float s = cap / sqrtf(n2);
+        for (int d = 0; d < D; d++) v[d] *= s;
+    }
+}
+
+/* Greedy staged geodesic assignment. resid is caller-provided scratch of D. */
+WUBU_KMATH_QUAL void wubu_kmath_hpq_encode(const float *codebooks, int L, int K,
+                                           int D, float c_in, float cap,
+                                           const float *x, int *codes,
+                                           float *resid)
+{
+    for (int d = 0; d < D; d++) resid[d] = x[d];
+    wubu_kmath_hpq_project(resid, D, cap);
+    for (int l = 0; l < L; l++) {
+        const float *cbl = codebooks + (size_t)l * (size_t)K * (size_t)D;
+        float best = 1e30f;
+        int bk = 0;
+        for (int k = 0; k < K; k++) {
+            float dd = wubu_kmath_hpq_geodesic(c_in, resid,
+                                               cbl + (size_t)k * (size_t)D, D);
+            if (dd < best) { best = dd; bk = k; }
+        }
+        codes[l] = bk;
+        const float *cb = cbl + (size_t)bk * (size_t)D;
+        for (int d = 0; d < D; d++) resid[d] -= cb[d];
+        wubu_kmath_hpq_project(resid, D, cap);
+    }
+}
+
+WUBU_KMATH_QUAL void wubu_kmath_hpq_decode(const float *codebooks, int L, int K,
+                                           int D, float cap,
+                                           const int *codes, float *out)
+{
+    for (int d = 0; d < D; d++) out[d] = 0.0f;
+    for (int l = 0; l < L; l++) {
+        int k = codes[l];
+        if (k < 0) k = 0;
+        if (k >= K) k = K - 1;
+        const float *cb = codebooks + ((size_t)l * (size_t)K + (size_t)k) * (size_t)D;
+        for (int d = 0; d < D; d++) out[d] += cb[d];
+    }
+    wubu_kmath_hpq_project(out, D, cap);
+}
+
 /* RMSNorm forward: r = 1/sqrt(mean(x^2) + eps), y_i = x_i * r * w_i. */
 WUBU_KMATH_QUAL double wubu_kmath_rmsnorm_inv_rms_d(float ss, size_t dim,
                                                            float eps)

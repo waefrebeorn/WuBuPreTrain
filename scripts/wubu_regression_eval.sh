@@ -4416,6 +4416,25 @@ PYAJ
   fi
 }
 
+gate_AK() {
+  gate_begin AK local
+  local log="${GATE_TMP}/ak.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_riem_adam_matrices >"$log" 2>&1 && ./test_riem_adam_matrices >>"$log" 2>&1; then
+    local bn2
+    bn2=$(sed -n 's/.*\[metric\] riem_adam_matrices max_bn2=\([0-9.]*\).*/\1/p' "$log" | tail -n 1)
+    if [ -z "$bn2" ] || ! awk -v b="$bn2" 'BEGIN { exit !(b < 0.95) }'; then
+      tail -n 20 "$log" >&2 || true
+      gate_fail AK "Gate AK: riem_adam_matrices max_bn2=${bn2:-missing} not < 0.95" E_NUMERIC
+      return
+    fi
+    gate_pass "Gate AK: Riemannian AdamW ball matrices containment/parity/roundtrip passed (max_bn2=${bn2})" AK
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail AK "Gate AK: riem_adam_matrices regression failed" E_NUMERIC
+  fi
+}
+
 gate_AS() {
   gate_begin AS local
   local dir="${GATE_TMP}/as"
@@ -5172,8 +5191,13 @@ gate_FD() {
   gate_begin FD local
   local log="${GATE_TMP}/fd.log"
   reset_test_scratch
-  if make -j"$NPROC" test_curv_moe >"$log" 2>&1 && ./test_curv_moe >>"$log" 2>&1; then
-    gate_pass "Gate FD: curv_moe gradient parity, dropless routing and load balance passed" FD
+  if ! ensure_fast_build; then
+    gate_fail FD "Gate FD: wubu-fast build failed for curv_moe gate" E_BUILD
+    return
+  fi
+  if make -j"$NPROC" test_curv_moe >"$log" 2>&1 && ./test_curv_moe >>"$log" 2>&1 \
+     && python3 tests/test_curv_moe_resume.py >>"$log" 2>&1; then
+    gate_pass "Gate FD: curv_moe gradient parity, dropless routing, load balance and curv_moe_hidden resume paths passed" FD
   else
     tail -n 40 "$log" >&2 || true
     gate_fail FD "Gate FD: curv_moe regression failed" E_CURV_MOE
@@ -5205,15 +5229,25 @@ gate_FK() {
      && ./test_all_designs_compose >>"$log" 2>&1 \
      && grep -q "^\[all_designs_compose\] pass=.* fail=0" "$log" \
      && python3 - >>"$log" 2>&1 <<'PYDOC'
-import pathlib, sys
+import pathlib, re, sys
 doc = pathlib.Path("docs/ALL_DESIGNS_ON.md").read_text()
-bad = ["including CUDA, with Huginn", "CUDA layer loop"]
-if any(b in doc for b in bad):
+# Only an assertion that the Huginn/looped schedule runs on CUDA is an
+# overclaim; mentioning the CUDA layer loop in a limitation sentence is not.
+overclaims = [
+    "including CUDA, with Huginn",
+    re.compile(r"wubu_step_token`?,?\s*CUDA layer loop"),
+    re.compile(r"run in every slot schedule[^.]{0,120}CUDA", re.S),
+]
+if any((p.search(doc) if hasattr(p, "search") else p in doc) for p in overclaims):
     print("doc overclaims CUDA composition with Huginn / looped schedule")
     sys.exit(1)
 if "CPU-only" not in doc:
     print("doc must state the combined all-on default is CPU-only on CUDA")
     sys.exit(1)
+for needle in ("fails closed", "huginn", "n_loops"):
+    if needle not in doc.lower():
+        print("doc must state the CUDA trainer fails closed for huginn != 0 and n_loops > 1")
+        sys.exit(1)
 PYDOC
   then
     gate_pass "Gate FK: layer transport, nest transition, Huginn, MP-2S ownership (AdamW exclusion), strict Hebbian canary, ledger roundtrip, default HyperRL, CPU-only CUDA doc claim and step_token compose in the default path" FK
@@ -5374,6 +5408,20 @@ gate_FN() {
   else
     tail -n 40 "$log" >&2 || true
     gate_fail FN "Gate FN: power-tower radial positional encoding regression failed" E_RADIAL_TOWER
+  fi
+}
+
+gate_FP() {
+  gate_begin FP local
+  local log="${GATE_TMP}/fp.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_complex_block wubu_fast >"$log" 2>&1 \
+     && taskset -c 0 ./test_complex_block >>"$log" 2>&1 \
+     && grep -q "complex_block gate: .* 0 failed" "$log"; then
+    gate_pass "Gate FP: fused 2x2 complex block GEMM independent-4x4 parity, backward FD, live query residual wiring, control-off config, legacy checkpoint and CLI flags passed" FP
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail FP "Gate FP: complex block GEMM regression failed" E_COMPLEX_BLOCK
   fi
 }
 
@@ -6241,15 +6289,53 @@ gate_EG() {
   fi
 }
 
+gate_GJ() {
+  gate_begin GJ local
+  local log="${GATE_TMP}/gj.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_hyp_kv >"$log" 2>&1 && ./test_hyp_kv >>"$log" 2>&1; then
+    gate_pass "Gate GJ: hyperbolic KV cache f16 byte parity, gyromidpoint decode and synthetic NIAH passed" GJ
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail GJ "Gate GJ: hyperbolic KV cache regression failed" E_HYP_KV
+  fi
+}
+
 gate_GK() {
   gate_begin GK local
-  local log="${GATE_TMP}/eh.log"
+  local log="${GATE_TMP}/gk.log"
   reset_test_scratch
   if make -j"$NPROC" test_nest_desc >"$log" 2>&1 && ./test_nest_desc >>"$log" 2>&1; then
     gate_pass "Gate GK: learnable level descriptor/spread finite-difference gradient parity, sigma positivity and identity init passed" GK
   else
     tail -n 40 "$log" >&2 || true
     gate_fail GK "Gate GK: level descriptor/spread regression failed" E_NEST_DESC
+  fi
+}
+
+gate_ET() {
+  gate_begin ET local
+  local log="${GATE_TMP}/ak.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_audio_bands_kodak >"$log" 2>&1 \
+     && ./test_audio_bands_kodak >>"$log" 2>&1 \
+     && grep -q "0 failed" "$log"; then
+    gate_pass "Gate ET: 5-band perceptual split, Kodak phase-exact layout, waveform SNR/correlation round-trip and live Zephyr audio band-token wiring passed" ET
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail ET "Gate ET: audio bands / Kodak layout regression failed" E_AUDIO_BANDS_KODAK
+  fi
+}
+
+gate_GL() {
+  gate_begin GL local
+  local log="${GATE_TMP}/gl.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_ball_moe_ffn >"$log" 2>&1 && ./test_ball_moe_ffn >>"$log" 2>&1; then
+    gate_pass "Gate GL: live Ball-MoE sequence FFN adapter forward/backward, bias write-back, euclid equal-parameter control, dense control and checkpoint round-trip passed" GL
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail GL "Gate GL: live Ball-MoE sequence FFN regression failed" E_BALL_MOE_FFN
   fi
 }
 
@@ -6282,18 +6368,18 @@ gate_FO() {
   fi
 }
 
-gate_FP() {
-  gate_begin FP local
-  local log="${GATE_TMP}/fp.log"
+gate_DF() {
+  gate_begin DF local
+  local log="${GATE_TMP}/df.log"
   reset_test_scratch
   if make -j"$NPROC" test_ball_rsgd >"$log" 2>&1 \
      && ./test_ball_rsgd >>"$log" 2>&1 \
      && grep -q "^\[test_ball_rsgd\] pass=.* fail=0" "$log" \
      && grep -q "^\[metric\] ball_rsgd_fd_worst_rel=" "$log"; then
-    gate_pass "Gate FP: WuBuMath RSGD ball-row optimizer (--ball-optimizer rsgd) momentum checkpoint round-trip, finite-difference gradient and ball guard" FP
+    gate_pass "Gate DF: WuBuMath RSGD ball-row optimizer (--ball-optimizer rsgd) momentum checkpoint round-trip, finite-difference gradient and ball guard" DF
   else
     tail -n 40 "$log" >&2 || true
-    gate_fail FP "Gate FP: RSGD ball optimizer regression failed" E_BALL_RSGD
+    gate_fail FP "Gate DF: RSGD ball optimizer regression failed" E_BALL_RSGD
   fi
 }
 
@@ -6308,18 +6394,30 @@ gate_EI() {
   fi
 }
 
+gate_ES() {
+  gate_begin ES local
+  local log="${GATE_TMP}/gl.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_wubu_hpq >"$log" 2>&1 && ./test_wubu_hpq >>"$log" 2>&1; then
+    gate_pass "Gate ES: G6 hyperbolic residual-VQ latent codec (HPQ + CABAC) round-trip on PPM tiles and audio with bits/vector and distortion gate passed" ES
+  else
+    tail -n 60 "$log" >&2 || true
+    gate_fail ES "Gate ES: HPQ latent codec regression failed" E_HPQ_CODEC
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [GI]="" [GK]="" [EQ]="" [EI]="" [EJ]="" [ER]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [GI]="" [GK]="" [EQ]="" [EI]="" [EJ]="" [ER]="" [ES]="" [ET]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
+  [GK]="" [GL]="" [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [FM]="" [FN]="" [FO]="" [FP]="" [GK]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
+  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [FM]="" [FN]="" [FO]="" [DF]="" [GK]="" [AK]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK ER FO FP)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK ER FO FP)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK GL ES ER FO GJ AK FP ET DF)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG FN EL EH FM EI EJ EK EM EN EO EP EQ GI GK GL ES ER FO GJ AK FP ET DF)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

@@ -32,6 +32,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "wubu_bands.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -272,6 +274,10 @@ int  wubu_modality_router_forward(const WuBuModalityRouter *r,
 #define WUBU_ZEPHYR_HEADER_H  16u
 #define WUBU_ZEPHYR_DB_SPAN  140.0f
 
+/* Header strip flag bits (vals[9] upper nibble of the 'Z','S' header). */
+#define WUBU_ZEPHYR_FLAG_KODAK_LAYOUT 0x10u
+#define WUBU_ZEPHYR_FLAG_AUDIO_BANDS  0x20u
+
 typedef struct {
     uint32_t sample_rate;     /* e.g. 48000 or 16000                        */
     float    duration_secs;   /* e.g. 4.0f (full tile) or 0.25f (microtile) */
@@ -283,6 +289,9 @@ typedef struct {
     uint32_t gl_iters;        /* optional Griffin-Lim polish iterations         */
     float    db_span;         /* magnitude dynamic range in dB (140.0f)     */
     double   min_roundtrip_snr_db; /* end-to-end decode SNR gate (>= 0 dB)  */
+    bool     kodak_layout;    /* phase-exact Kodak tile layout (default ON)  */
+    bool     audio_bands;     /* 5-band perceptual split (default ON)        */
+    double   band_hi_hz[WUBU_BAND_COUNT]; /* band upper edges, Hz; <=0 = Nyquist */
 } WuBuZephyrCfg;
 
 typedef struct {
@@ -315,6 +324,11 @@ int  wubu_zephyr_read_header(const uint8_t *rgb, uint32_t res,
                              uint32_t header_h, uint32_t peak_bar_w,
                              WuBuZephyrHeader *hdr_out);
 
+/* G6: read the header flag bits of an encoded tile. Return 1 when the flag is
+ * set, 0 when clear, -1 when the header is missing/invalid. */
+int  wubu_zephyr_tile_audio_bands(const uint8_t *rgb, const WuBuZephyrCfg *cfg);
+int  wubu_zephyr_tile_kodak_layout(const uint8_t *rgb, const WuBuZephyrCfg *cfg);
+
 /* Decode RGB8 tile [res * res * 3] back to mono PCM float32 samples.
  * Writes min(n_out, expected_samples) samples and sets *out_written if non-NULL. */
 int  wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
@@ -324,6 +338,15 @@ int  wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
 
 /* Compute waveform SNR in dB between reference and reconstructed audio. */
 double wubu_zephyr_snr_db(const float *ref, const float *rec, size_t n);
+
+/* Pearson correlation between reference and reconstructed audio in [-1, 1]. */
+double wubu_zephyr_corr(const float *ref, const float *rec, size_t n);
+
+/* G6: 5-band perceptual split energies from a waveform (linear and
+ * normalized to unit max) using the same STFT geometry as the codec. */
+int wubu_zephyr_band_energies(const WuBuZephyrCfg *cfg,
+                              const float *samples, size_t n_samples,
+                              float energy_out[5], float norm_out[5]);
 
 /* GAP-0756: One STFT codec contract shared by encode/decode and phase loss.
  * It records the exact frame-time alignment, validates Hann COLA/NOLA windows
@@ -1147,6 +1170,15 @@ typedef struct {
     uint32_t quant_levels;    /* per-channel quant levels; clamped to vocab */
     uint32_t max_tokens;      /* hard cap on emitted discrete tokens        */
     double   min_snr_db;      /* WuBuZephyr round-trip SNR gate (dB)        */
+    /* G6 hyperbolic residual VQ latent codec (staged geodesic k-means +
+     * CABAC). hpq_stages == 0 keeps the legacy mean-RGB quant_levels path. */
+    uint32_t hpq_stages;      /* residual VQ stages L (default 2)           */
+    uint32_t hpq_codewords;   /* codewords per stage K (default 8)          */
+    uint32_t hpq_iters;       /* codebook k-means refinement iterations     */
+    float    hpq_curvature;   /* Poincare curvature of the latent ball      */
+    float    hpq_cap_frac;    /* ball cap fraction of 1/sqrt(curvature)     */
+    bool     audio_bands;     /* emit 5-band energy aux audio tokens (ON)   */
+    bool     kodak_layout;    /* use the phase-exact Kodak tile layout (ON) */
 } WuBuOmniBridgeCfg;
 
 typedef struct {
@@ -1158,7 +1190,20 @@ typedef struct {
     uint32_t quant_levels;    /* resolved per-channel quant levels          */
     double   quant_psnr_db;   /* patch-mean colour quantization PSNR        */
     double   zephyr_snr_db;   /* waveform round-trip SNR (audio only)       */
+    double   zephyr_corr;     /* waveform round-trip correlation            */
+    double   audio_band_energy[5];      /* linear 5-band RMS energies       */
+    double   audio_band_energy_norm[5]; /* unit-max normalized band energy  */
+    uint32_t n_band_tokens;   /* auxiliary band tokens appended (0 or 5)    */
     bool     snr_ok;          /* true when zephyr SNR cleared the gate      */
+    /* G6 HPQ latent codec diagnostics (0 when the path is disabled) */
+    uint32_t hpq_stages;      /* stages used                                */
+    uint32_t hpq_codewords;   /* codewords per stage used                   */
+    double   hpq_distortion;  /* mean squared latent reconstruction error   */
+    double   hpq_geodesic;    /* mean geodesic reconstruction distance      */
+    double   hpq_bits_per_vector; /* measured CABAC stream bits per vector  */
+    double   hpq_stream_bytes;    /* serialized stream bytes (incl. header) */
+    uint32_t hpq_eval_vectors;    /* vectors in the distortion/PSNR split   */
+    bool     hpq_heldout;         /* true when distortion is held-out       */
 } WuBuOmniBridgeReport;
 
 void wubu_omni_bridge_default_cfg(WuBuOmniBridgeCfg *cfg, uint32_t vocab_size);
@@ -1192,6 +1237,21 @@ int wubu_omni_wav_to_tokens(const WuBuOmniBridgeCfg *cfg,
                             uint32_t vocab_size,
                             uint32_t *tokens_out, size_t token_cap,
                             WuBuOmniBridgeReport *report);
+
+/* G6 HPQ latent codec: encode an RGB tile's per-patch latents through the
+ * staged geodesic residual-VQ codebook into a CABAC stream (and the discrete
+ * Omni tokens). Decode reconstructs an RGB tile from that stream. */
+int wubu_omni_tile_hpq_encode(const WuBuOmniBridgeCfg *cfg,
+                              const uint8_t *tile_rgb, uint32_t H, uint32_t W,
+                              uint32_t vocab_size,
+                              uint32_t *tokens_out, size_t token_cap,
+                              uint8_t *stream_out, size_t stream_cap,
+                              size_t *stream_bytes_out,
+                              WuBuOmniBridgeReport *report);
+int wubu_omni_tile_hpq_decode(const uint8_t *stream, size_t stream_bytes,
+                              uint32_t H, uint32_t W, uint32_t patch_size,
+                              uint32_t align_multiple,
+                              uint8_t *rgb_out);
 
 /* OMNI-109: Modality-tagged self-describing .wubu checkpoint sections
  * Namespaces: mod.text.*, mod.vision_zephyr.*, mod.audio_rvq.*,

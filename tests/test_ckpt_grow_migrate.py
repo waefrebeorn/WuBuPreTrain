@@ -673,6 +673,15 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         cp = self._steps("opt_migrate_bad", ["--resume", bad_ckpt, "--steps", "1"])
         self.assertNotEqual(cp.returncode, 0, cp.stdout[-2000:] + cp.stderr[-2000:])
 
+    def test_save_creates_missing_parent_directories(self):
+        nested = self.dir / "missing_parent" / "deeper" / "saved.wubu"
+        self.assertFalse(nested.parent.exists())
+        cp = self._steps("missing_parent", ["--steps", "1", "--save", str(nested)])
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
+        self.assertTrue(nested.is_file())
+        info = TOOL.parse_wubu_checkpoint(str(nested))
+        self.assertTrue(info["healthy"], info["errors"])
+
     def test_legacy_checkpoint_without_flow_tensors_loads_full(self):
         grown = str(self.dir / "flow_src.wubu")
         legacy = str(self.dir / "flow_legacy.wubu")

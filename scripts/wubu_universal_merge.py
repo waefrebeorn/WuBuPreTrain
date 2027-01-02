@@ -228,6 +228,10 @@ _RE_LAYER_ROWS_D = re.compile(
     r"opt\.muon\.L\d+\.w_down)$")
 _RE_CONV_W = re.compile(r"^(?:L\d+\.conv_w|patch_dec\.conv_w)$")
 _RE_NEST_ROT = re.compile(r"^L\d+\.nest_rot$")
+_RE_RADIAL_PROJ = re.compile(r"^radial_proj$")
+_RE_RADIAL_POS = re.compile(r"^radial_pos$")
+_RE_TANGENT_FLOW = re.compile(r"^L\d+\.tangent_flow$")
+_RE_NEST_DESC = re.compile(r"^L\d+\.nest_desc$")
 _RE_MOE_PROTO = re.compile(r"^L\d+\.moe_proto$")
 _RE_MOE_CURV = re.compile(r"^L\d+\.moe_curv$")
 _RE_SSM_NESTED = re.compile(r"^L\d+\.ssm\.nested_(?:curv|gate)$")
@@ -238,7 +242,7 @@ _RE_MTP_PROJ = re.compile(r"^mtp\.\d+\.w_proj$")
 _RE_VECTOR = re.compile(
     r"^(?:ln_f|lm_bias|loop_res_w|patch_enc\.c_raw|patch\.ent_bias|"
     r"patch\.pool_w|patch_dec\.conv_b|patch_dec\.rec_a|"
-    r"geo_tau|lorentz_mix|lorentz_scale|"
+    r"geo_tau|lorentz_mix|lorentz_scale|mobius_proj|"
     r"L\d+\.(?:ln1|conv_b|b_decay|c_raw|ln2|attn_ln|attn_c_raw|attn_beta|"
     r"attn_qk_scale|c_heads_raw|tbeta_raw|b_hgate|vres_alpha|res_ssm|res_ffn|"
     r"delta\.b_a|delta\.b_b|"
@@ -305,6 +309,27 @@ def infer_tensor_shape(
         if d_model and n == (d_model // 2) * d_model:
             return _finish_shape(d_model // 2, d_model, n)
         return None
+    if _RE_RADIAL_PROJ.match(base):
+        # radial_proj is (d_model, levels): row j is the level mix for dim j.
+        if d_model and n % d_model == 0:
+            return _finish_shape(d_model, n // d_model, n)
+        return None
+    if _RE_RADIAL_POS.match(base):
+        ctx_len = _geo_int(geometry, "ctx_len")
+        if ctx_len and n % ctx_len == 0:
+            return _finish_shape(ctx_len, n // ctx_len, n)
+        return None
+    if _RE_TANGENT_FLOW.match(base):
+        # Packed bottleneck (W_up, b_up, W_down, b_down) of 2*d*rank+rank+d:
+        # it has no single 2D axis pair, so treat it as one flat pack.
+        if d_model and n > d_model and (n - d_model) % (2 * d_model + 1) == 0:
+            return (1, n)
+        return None
+    if _RE_NEST_DESC.match(base):
+        # Packed level descriptor (ld, sigma, W, b, P, pb) of 2*d*d+4*d+1.
+        if d_model and n == 2 * d_model * d_model + 4 * d_model + 1:
+            return (1, n)
+        return None
     if _RE_MOE_PROTO.match(base):
         if d_model and n % d_model == 0:
             return _finish_shape(n // d_model, d_model, n)
@@ -325,7 +350,7 @@ def _container_geometry(container: dict[str, Any]) -> dict[str, int]:
     tool = _tool()
     out: dict[str, int] = {}
     for key, vtype, value in container["kv"]:
-        if key not in ("d_model", "d_ff", "vocab_size", "n_heads"):
+        if key not in ("d_model", "d_ff", "vocab_size", "n_heads", "ctx_len"):
             continue
         if int(vtype) == tool.KV_U32 and len(value) == 4:
             out[key] = struct.unpack_from("<I", value, 0)[0]

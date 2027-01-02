@@ -833,6 +833,105 @@ static void test_finite_difference_gradients(void)
     wubu_ball_moe_free(&m);
 }
 
+/* ---------------- Test 7b: equal-parameter Euclidean control ------------ */
+
+static void test_euclid_control(void)
+{
+    printf("[Test 7b] equal-parameter Euclidean router control\n");
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = 4u;
+    cfg.n_shared = 1u;
+    cfg.dim = 4u;
+    cfg.hidden = 5u;
+    cfg.top_k = 2u;
+    cfg.curvature = 0.5;
+    cfg.temperature = 0.9;
+    cfg.z_loss_weight = 0.05;
+    cfg.capacity_factor = 2.0;
+    cfg.seed = 2025u;
+    cfg.expert_init_scale = 0.2;
+    cfg.router_init_scale = 0.1;
+
+    WuBuBallMoE mp;
+    WuBuBallMoE me;
+    CHECK(wubu_ball_moe_init(&mp, &cfg) == 0, "init Poincare arm");
+    WuBuBallMoECfg ecfg = cfg;
+    ecfg.euclid = 1u;
+    CHECK(wubu_ball_moe_init(&me, &ecfg) == 0, "init Euclidean control");
+    CHECK(wubu_ball_moe_param_count(&mp) == wubu_ball_moe_param_count(&me),
+          "control parameter count matches (%llu vs %llu)",
+          (unsigned long long)wubu_ball_moe_param_count(&mp),
+          (unsigned long long)wubu_ball_moe_param_count(&me));
+
+    const size_t T = 3u;
+    double x[3 * 4];
+    fill_tokens(x, T, 4u, cfg.curvature, 0.5);
+    double target[3 * 4];
+    for (size_t i = 0; i < T * 4u; i++) {
+        target[i] = 0.1 * cos(0.8 * (double)(i + 1u));
+    }
+    double outp[3 * 4];
+    double oute[3 * 4];
+    WuBuBallMoECache *cp = NULL;
+    WuBuBallMoECache *ce = NULL;
+    CHECK(wubu_ball_moe_forward(&mp, x, T, outp, &cp) == 0, "Poincare forward");
+    CHECK(wubu_ball_moe_forward(&me, x, T, oute, &ce) == 0, "Euclidean forward");
+    int finite = 1;
+    for (size_t i = 0; i < T * 4u; i++) {
+        if (!isfinite(oute[i])) finite = 0;
+    }
+    CHECK(finite, "Euclidean outputs finite");
+    CHECK(max_abs_diff(outp, oute, T * 4u) > 1e-6,
+          "Euclidean router selects differently from Poincare prototype router");
+    CHECK(wubu_ball_moe_cache_routed_count(ce) == (uint64_t)T * cfg.top_k,
+          "Euclidean control routes top-k without drops");
+    wubu_ball_moe_forward_cache_free(cp);
+    wubu_ball_moe_forward_cache_free(ce);
+
+    wubu_ball_moe_zero_grad(&me);
+    ce = NULL;
+    CHECK(wubu_ball_moe_forward(&me, x, T, oute, &ce) == 0, "Euclidean FD forward");
+    double d_out[3 * 4];
+    for (size_t i = 0; i < T * 4u; i++) {
+        d_out[i] = (oute[i] - target[i]) / ((double)T * 4.0);
+    }
+    double dx[3 * 4];
+    CHECK(wubu_ball_moe_backward(&me, ce, d_out, dx) == 0, "Euclidean FD backward");
+    wubu_ball_moe_forward_cache_free(ce);
+
+    const double h = 1e-6;
+    const double tol = 1e-6;
+    const size_t ne = me.n_experts, ns = me.n_shared;
+    const size_t dd = me.dim, hh = me.hidden;
+    fd_array_check(&me, me.p.prototypes, me.p.d_prototypes, ne * dd, x, target,
+                   T, h, tol, "euclid_protos");
+    fd_array_check(&me, me.p.router_w, me.p.d_router_w, ne * dd, x, target,
+                   T, h, tol, "euclid_router_w");
+    fd_array_check(&me, me.p.w1, me.p.d_w1, ne * hh * dd, x, target,
+                   T, h, tol, "euclid_w1");
+    fd_array_check(&me, me.p.shared_w2, me.p.d_shared_w2, ns * dd * hh, x, target,
+                   T, h, tol, "euclid_sh_w2");
+
+    double worst = 0.0;
+    for (size_t i = 0; i < T * dd; i++) {
+        double orig = x[i];
+        x[i] = orig + h;
+        double lp = wubu_ball_moe_loss(&me, x, target, T);
+        x[i] = orig - h;
+        double lm = wubu_ball_moe_loss(&me, x, target, T);
+        x[i] = orig;
+        double num = (lp - lm) / (2.0 * h);
+        double e = rel_err(dx[i], num);
+        if (e > worst) worst = e;
+    }
+    CHECK(worst < 1e-6, "Euclidean FD dx max_rel_err=%.3e", worst);
+    printf("  FD %-18s max_rel=%.3e\n", "euclid_dx", worst);
+
+    wubu_ball_moe_free(&mp);
+    wubu_ball_moe_free(&me);
+}
+
 /* ---------------- Test 8: live expert split / merge / graft / freeze ---- */
 
 static void test_live_expert_lifecycle(void)
@@ -1401,6 +1500,7 @@ int main(void)
     test_routing_modes_and_capacity();
     test_shared_experts();
     test_finite_difference_gradients();
+    test_euclid_control();
     test_live_expert_lifecycle();
     test_benchmark_and_boundary();
     test_zloss_and_reset();

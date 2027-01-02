@@ -79,7 +79,10 @@ this package's state format (the same atomic JSON/byte patterns are used).
    in chunks, saving `partial_rRRRR.wubu` and its base/shard-bound
    `partial_rRRRR.json` sidecar after every chunk. A preempted worker restarts
    from that partial for only the remaining steps; the delta metadata records
-   `resumed_from`, `steps_this_run`, and total `steps_done`. `0` (default) runs
+   `resumed_from`, `steps_this_run`, and total `steps_done`. The sidecar's
+   `steps_done` is authoritative for how many requested steps ran; the
+   checkpoint's own `step` counter advances by extra inner steps, so it is only
+   used as a "partial is ahead of base" sanity check. `0` (default) runs
    the round in one invocation to preserve the full-round LR schedule.
 5. **Validate**: the coordinator verifies the delta metadata, file SHA-256,
    base SHA, `.wubu` checksum, finiteness (NaN/Inf), tensor geometry and shape,
