@@ -190,6 +190,11 @@ int wubu_wizard_distill_config_to_model(const WuBuWizardDistillConfig *cfg,
     if (cfg->d_ff > 0u) c.d_ff = cfg->d_ff;
     if (cfg->vocab_size > 0u) c.vocab_size = cfg->vocab_size;
     if (cfg->ctx_len > 0u) c.ctx_len = cfg->ctx_len;
+    if (cfg->has_ball_vae_weight) {
+        if (!isfinite(cfg->ball_vae_weight) || cfg->ball_vae_weight < 0.0)
+            return -1;
+        c.ball_vae_weight = (float)cfg->ball_vae_weight;
+    }
 
     char err[256];
     err[0] = '\0';
@@ -1959,6 +1964,7 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     report->teacher_agreement = pev.agreement;
     report->eval_tokens = pev.tokens;
     report->eval_windows = pev.windows;
+    report->distill_pre_rollback_bpc = pev.bpc;
     report->bpc_gain = report->base_bpc - report->student_bpc;
     report->bpc_gap = report->student_bpc - report->teacher_bpc;
 
@@ -3413,6 +3419,9 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
     fprintf(f, "    \"distill_rollback_bytes_differ\": %llu,\n",
             (unsigned long long)report->distill_rollback_bytes_differ);
     wizd_json_num(f, "distill_bpc_delta", report->distill_bpc_delta);
+    fprintf(f, ",\n");
+    wizd_json_num(f, "distill_pre_rollback_bpc",
+                  report->distill_pre_rollback_bpc);
     fprintf(f, "\n");
     fprintf(f, "  },\n");
     fprintf(f, "  \"sniff\": {\n");
@@ -3437,8 +3446,18 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
             wizd_bool(fx->poisoned_rollback_triggered));
     fprintf(f, "    \"poisoned_rollback_restored\": %s,\n",
             wizd_bool(fx->poisoned_rollback_restored));
-    fprintf(f, "    \"poisoned_rollback_bytes_differ\": %llu\n",
+    fprintf(f, "    \"poisoned_rollback_bytes_differ\": %llu,\n",
             (unsigned long long)fx->poisoned_rollback_bytes_differ);
+    fprintf(f, "    \"planted_rollback_triggered\": %s,\n",
+            wizd_bool(fx->planted_rollback_triggered));
+    fprintf(f, "    \"planted_rollback_restored\": %s,\n",
+            wizd_bool(fx->planted_rollback_restored));
+    fprintf(f, "    \"planted_rollback_bytes_differ\": %llu,\n",
+            (unsigned long long)fx->planted_rollback_bytes_differ);
+    fprintf(f, "    \"planted_geo_absorption_exercised\": %s,\n",
+            wizd_bool(fx->planted_geo_absorption_exercised));
+    fprintf(f, "    \"planted_pre_rollback_regressed\": %s\n",
+            wizd_bool(fx->planted_pre_rollback_regressed));
     fprintf(f, "  }\n");
     fprintf(f, "}\n");
 

@@ -2689,6 +2689,21 @@ static inline double curvature_from_alpha_layer(const WuBuConfig *cfg, double al
     return softplus_d(alpha) + layer_curvature_floor(cfg, layer);
 }
 
+/* Exact d(bounded curvature)/d(alpha) for a slot at logical layer `layer`:
+ * sigmoid(alpha) * loop_scale while the pre-clamp curvature is strictly inside
+ * the bounded-curvature interval, and 0 when the clamp is active. */
+static inline double wubu_dcurv_dalpha_layer(const WuBuConfig *cfg, double alpha,
+                                             uint32_t layer, double loop_scale)
+{
+    const double floor_c = layer_curvature_floor(cfg, layer);
+    const double eps = (floor_c * 1e-6 > DBL_EPSILON * 64.0)
+                           ? floor_c * 1e-6 : DBL_EPSILON * 64.0;
+    const double upper = 1.0 / (1.0 + eps);
+    const double raw = curvature_from_alpha_layer(cfg, alpha, layer) * loop_scale;
+    if (!isfinite(raw) || raw <= eps || raw >= upper) return 0.0;
+    return sigmoid_d(alpha) * loop_scale;
+}
+
 static inline double alpha_from_curvature_layer(const WuBuConfig *cfg, double c, uint32_t layer)
 {
     double y = c - layer_curvature_floor(cfg, layer);
@@ -9594,7 +9609,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             double d_c_norm = 0.0;
             hyp_rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, c,
                             wubu_ball_norm_limit(&m->cfg), &d_c_norm, m->cfg.fastpath);
-            d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_norm * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         } else {
             rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, m->cfg.fastpath);
         }
@@ -9648,7 +9663,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                         glp + m->lo_ln_attn, TB, D, c,
                                         wubu_ball_norm_limit(&m->cfg), &d_c_norm,
                                         m->cfg.fastpath);
-                        d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+                        d_alpha_eff_layer[p] += d_c_norm * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
                     } else {
                         rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
                                     glp + m->lo_ln_attn, TB, D, m->cfg.fastpath);
@@ -9942,7 +9957,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     }
                 }
             }
-            d_alpha_eff_layer[p] += d_c_einstein * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_einstein * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
             free(hbuf);
             free(emid_d);
             free(dheads);
@@ -10325,7 +10340,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     if (m->cfg.product_head_split > 0u &&
                         h < (size_t)m->cfg.product_head_split) continue;
                     double a_h = wubu_alpha_eff_head(m, p, h);
-                    d_alpha_eff_head[p][h] += d_c_h[h] * loop_scale * sigmoid_d(a_h);
+                    d_alpha_eff_head[p][h] += d_c_h[h] *
+                        wubu_dcurv_dalpha_layer(&m->cfg, a_h, (uint32_t)l, loop_scale);
                 }
             } else {
                 double d_c_sum = 0.0;
@@ -10334,7 +10350,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         h < (size_t)m->cfg.product_head_split) continue;
                     d_c_sum += d_c_h[h];
                 }
-                d_alpha_eff_layer[p] += d_c_sum * loop_scale * sigmoid_d(alpha);
+                d_alpha_eff_layer[p] += d_c_sum *
+                    wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
             }
             if (m->cfg.adaptive_tangent_beta != 0u) {
                 double sb = sigmoid_d((double)lp[m->lo_tangent_beta_raw]);
@@ -10370,7 +10387,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         } else {
             double d_c_rope = 0.0;
             layer_rope_bwd(m, c, u_l, dt2, TB, H, DH, 0u, &d_c_rope);
-            d_alpha_eff_layer[p] += d_c_rope * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_rope * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         }
         wubu_model_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
@@ -10424,7 +10441,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             double d_c_norm = 0.0;
             hyp_rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, c,
                             wubu_ball_norm_limit(&m->cfg), &d_c_norm, m->cfg.fastpath);
-            d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p] += d_c_norm * wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         } else {
             rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, m->cfg.fastpath);
         }
@@ -10647,8 +10664,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             const double alpha_prev = wubu_alpha_eff_layer(m, p_prev);
             const double ls_prev = slot_is_core[s - 1u]
                 ? wubu_loop_curv_scale(&m->cfg, (int)slot_cycle[s - 1u]) : 1.0;
-            d_alpha_eff_layer[p_prev] += dc_prev * ls_prev * sigmoid_d(alpha_prev);
-            d_alpha_eff_layer[p] += dc_cur * loop_scale * sigmoid_d(alpha);
+            d_alpha_eff_layer[p_prev] += dc_prev *
+                wubu_dcurv_dalpha_layer(&m->cfg, alpha_prev, (uint32_t)phys_layer[s - 1u], ls_prev);
+            d_alpha_eff_layer[p] += dc_cur *
+                wubu_dcurv_dalpha_layer(&m->cfg, alpha, (uint32_t)l, loop_scale);
         }
         if (tf_on && s > 0u) {
             const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
@@ -10676,7 +10695,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const size_t Lp = wubu_phys_layers(&m->cfg);
         if (d_c0_inj != 0.0 && Lp > 0u) {
             const size_t p0 = wubu_phys_layer(&m->cfg, 0);
-            d_alpha_eff_layer[p0] += d_c0_inj * sigmoid_d(wubu_alpha_eff_layer(m, p0));
+            d_alpha_eff_layer[p0] += d_c0_inj *
+                wubu_dcurv_dalpha_layer(&m->cfg, wubu_alpha_eff_layer(m, p0), 0u, 1.0);
         }
         if (curv_delta_on) {
             for (size_t j = 0; j < Lp && j < WUBU_MODEL_MAX_LAYERS; j++) {
@@ -12694,7 +12714,8 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                 const size_t l = (ll < WUBU_MODEL_MAX_LAYERS)
                                ? ll : WUBU_MODEL_MAX_LAYERS - 1u;
                 const double alpha_eff = wubu_alpha_eff_layer(m, l);
-                double g_alpha = g_arr[l] * sigmoid_d(alpha_eff);
+                double g_alpha = g_arr[l] *
+                    wubu_dcurv_dalpha_layer(&m->cfg, alpha_eff, (uint32_t)l, 1.0);
                 if (m->cfg.curv_delta_res != 0u) {
                     suffix += g_alpha;
                     g_alpha = suffix;
@@ -19354,6 +19375,30 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
         if (legacy_radial) {
             fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks radial-tower tensors; kept canonical initialization\n",
+                    path_label);
+        }
+    }
+    /* Pre-d7b17ed1 checkpoints can carry mobius_proj=1 in their KV metadata
+     * without the mobius_proj [D] readout-translation tensor, because that
+     * commit started persisting it.  The Mobius readout applies a (+) x, and
+     * 0 (+) x = x, so the identity translation is the all-zero vector (also
+     * what wubu_init leaves there: params are calloc'd and never written).
+     * Reconstruct it explicitly so old checkpoints load with the design on
+     * and the function unchanged, instead of counting it newly initialized
+     * and failing the strict checkpoint gate. */
+    {
+        bool legacy_mobius = false;
+        for (size_t r = 0; r < n_model_refs; r++) {
+            if (refs[r].is_opt || refs[r].loaded) continue;
+            if (strcmp(refs[r].name, "mobius_proj") == 0) {
+                memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
+                refs[r].loaded = true;
+                loaded_weights++;
+                legacy_mobius = true;
+            }
+        }
+        if (legacy_mobius) {
+            fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks mobius_proj tensor; zero-initialized it (identity translation)\n",
                     path_label);
         }
     }
