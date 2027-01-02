@@ -152,14 +152,14 @@ class SignalInventoryContractTest(unittest.TestCase):
         sections = Counter(r["section"] for r in self.rows)
         self.assertEqual(sections.get("B", 0), 23)
         self.assertEqual(sections.get("E", 0), 14)
-        self.assertEqual(counts.get("PRESENT-UNWIRED", 0), 50)
+        self.assertEqual(counts.get("PRESENT-UNWIRED", 0), 49)
         self.assertEqual(sum(sections.values()), 75)
         summary = re.search(r"Table row counts:([^\n]+)", self.text)
         self.assertIsNotNone(summary, "missing table row counts summary")
         text = summary.group(1)
         self.assertIn("audio 23", text)
         self.assertIn("nesting 14", text)
-        self.assertIn("PRESENT-UNWIRED 50", text)
+        self.assertIn("PRESENT-UNWIRED 49", text)
 
     def test_no_duplicated_non_claims_paragraph(self):
         non_claims = self.text.split("## Non-claims", 1)[1]

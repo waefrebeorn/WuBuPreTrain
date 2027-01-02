@@ -119,7 +119,8 @@ SRCS := src/wubu_plato_key.c src/wubu_hierarchy_spans.c src/wubu_plato_absorb.c 
         src/wubu_os_env_sanitize.c src/wubu_os_fd_inherit.c src/wubu_os_temp_create.c src/wubu_os_create_mode.c src/wubu_os_truncate.c src/wubu_os_chmod.c src/wubu_os_umask.c src/wubu_os_resume.c src/wubu_os_train_wiring.c src/wubu_os_fetched.c src/wubu_os_versioned_memory.c src/wubu_os_note_prov.c \
         src/wubu_os_mediate.c src/wubu_os_schedule_restore.c src/wubu_os_trusted_clock.c src/wubu_os_task_stop.c src/wubu_os_perm_monitor.c src/wubu_os_skill_admit.c src/wubu_os_egress.c src/wubu_os_seccomp.c src/wubu_os_exec_allow.c src/wubu_os_config_integrity.c src/wubu_os_audit_log.c src/wubu_os_secret_isolation.c \
         src/wubu_os_resource_quota.c src/wubu_os_namespace.c src/wubu_os_resolved_egress.c src/wubu_os_core_dump.c src/wubu_os_symlink.c src/wubu_os_rename.c src/wubu_os_unlink.c src/wubu_os_rmdir.c src/wubu_os_cwd.c src/wubu_os_proc_group.c src/wubu_os_landlock.c src/wubu_gpu_backend.c \
-        src/wubu_gpu_train_loop.c src/wubu_fastpath.c src/wubu_nemo_speech.c src/wubu_speech_duplex.c src/wubu_flex_train.c src/wubu_omni_reason.c src/wubu_omni_systems.c src/wubu_omni_unify.c src/wubu_omni_world.c src/wubu_cli_wiring.c src/wubu_st_nest.c
+        src/wubu_gpu_train_loop.c src/wubu_fastpath.c src/wubu_nemo_speech.c src/wubu_speech_duplex.c src/wubu_flex_train.c src/wubu_omni_reason.c src/wubu_omni_systems.c src/wubu_omni_unify.c src/wubu_omni_world.c src/wubu_cli_wiring.c src/wubu_st_nest.c src/wubu_cabac.c \
+        src/wubu_hpq.c
 
 TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c tests/arm4_distill_first_primitives.c src/wubu_ball_moe.c src/wubu_curv_moe.c src/wubu_ball_ssm.c src/wubu_ball_ttc.c src/wubu_bitball.c src/wubu_curriculum.c src/wubu_hive_mesh.c src/wubu_kernels.c src/wubu_riemann_opt.c src/wubu_nemo_opt.c \
         src/wubu_nemo_guard_eval.c src/wubu_curv_router.c
@@ -137,7 +138,7 @@ TEST_SUITES := all_designs_on aether_sync geodesic_path curv_moe block_probe ant
         wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity \
         wubu_optimizer_handoff aether_sync_broadcast flex_infer_mtp_exact wubu_os_fetched_scan rl_curriculum_pairs ball_attn ball_multihop hive_mesh_tree_verify nemo_guard_bn2_ceiling nemo_speech_codec omni_systems_tmrope physics_scale_state \
         wizard_shard wubu_os_scheduler wubu_tiling wubu_os_seccomp_hardening wubu_os_resolved_egress_hardening wubu_os_fd_inherit_spawn wubu_os_rename_pin wubu_space register wubu_distill_threadsafe speech_duplex wubu_shell_curvature \
-        ball_infonce sdft wubu_quat_interp st_nest
+        ball_infonce sdft wubu_quat_interp st_nest wubu_hpq
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))

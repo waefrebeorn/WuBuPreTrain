@@ -3112,7 +3112,8 @@ static int omni_model_probe(const WuBuModel *model,
 static int run_omni_bridge(const WuBuModel *model,
                            const char *wav_path, const char *rgb_path,
                            uint32_t patch_size, uint32_t quant_levels,
-                           uint32_t gen_tokens, double min_snr_db)
+                           uint32_t gen_tokens, double min_snr_db,
+                           int hpq_stages, int hpq_codewords)
 {
     if (!model || (!wav_path && !rgb_path)) return 1;
     const char *path = wav_path ? wav_path : rgb_path;
@@ -3125,6 +3126,8 @@ static int run_omni_bridge(const WuBuModel *model,
         bcfg.align_multiple = patch_size;
     }
     if (quant_levels > 0u) bcfg.quant_levels = quant_levels;
+    if (hpq_stages >= 0) bcfg.hpq_stages = (uint32_t)hpq_stages;
+    if (hpq_codewords >= 0) bcfg.hpq_codewords = (uint32_t)hpq_codewords;
     if (min_snr_db > 0.0) bcfg.min_snr_db = min_snr_db;
 
     size_t file_len = 0u;
@@ -3184,6 +3187,10 @@ static int run_omni_bridge(const WuBuModel *model,
     printf("[WuBu Omni] {\"mode\":\"%s\",\"n_tokens\":%u,\"n_patches\":%u,"
            "\"rows\":%u,\"cols\":%u,\"patch_size\":%u,\"quant_levels\":%u,"
            "\"quant_psnr_db\":%.4f,\"zephyr_snr_db\":%.4f,\"snr_ok\":%s,"
+           "\"hpq_stages\":%u,\"hpq_codewords\":%u,\"hpq_distortion\":%.9g,"
+           "\"hpq_geodesic\":%.9g,\"hpq_bits_per_vector\":%.4f,"
+           "\"hpq_stream_bytes\":%.1f,\"hpq_eval_vectors\":%u,"
+           "\"hpq_heldout\":%s,"
            "\"logits_finite\":%s,\"logit_min\":%.6f,\"logit_max\":%.6f,"
            "\"logit_mean\":%.6f,\"mean_token_logprob\":%.6f,"
            "\"top1_token\":%u,\"top1_prob\":%.6f,\"top1_logprob\":%.6f,"
@@ -3191,6 +3198,9 @@ static int run_omni_bridge(const WuBuModel *model,
            mode, br.n_tokens, br.n_patches, br.rows, br.cols, br.patch_size,
            br.quant_levels, br.quant_psnr_db, br.zephyr_snr_db,
            br.snr_ok ? "true" : "false",
+           br.hpq_stages, br.hpq_codewords, br.hpq_distortion,
+           br.hpq_geodesic, br.hpq_bits_per_vector, br.hpq_stream_bytes,
+           br.hpq_eval_vectors, br.hpq_heldout ? "true" : "false",
            mr.logits_finite ? "true" : "false",
            mr.logit_min, mr.logit_max, mr.logit_mean, mr.mean_token_logprob,
            mr.top1_token, mr.top1_prob, mr.top1_logprob, mr.entropy,
@@ -6053,6 +6063,8 @@ int main(int argc, char **argv)
     const char *omni_rgb_path = NULL;
     uint32_t    omni_patch_size = 0u;
     uint32_t    omni_quant_levels = 0u;
+    int         omni_hpq_stages = -1;
+    int         omni_hpq_codewords = -1;
     uint32_t    omni_gen_tokens = 8u;
     double      omni_min_snr_db = 0.0;
     bool        stdin_jsonl  = false;
@@ -7080,6 +7092,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--omni-quant-levels") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v >= 2) omni_quant_levels = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--hpq-stages") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) omni_hpq_stages = v;
+        }
+        else if (strcmp(argv[i], "--hpq-codewords") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) omni_hpq_codewords = v;
         }
         else if (strcmp(argv[i], "--omni-gen-tokens") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
@@ -11467,7 +11487,8 @@ int main(int argc, char **argv)
         if (omni_wav_path || omni_rgb_path) {
             int rc = run_omni_bridge(&m, omni_wav_path, omni_rgb_path,
                                      omni_patch_size, omni_quant_levels,
-                                     omni_gen_tokens, omni_min_snr_db);
+                                     omni_gen_tokens, omni_min_snr_db,
+                                     omni_hpq_stages, omni_hpq_codewords);
             wubu_free(&m);
             return rc;
         }
