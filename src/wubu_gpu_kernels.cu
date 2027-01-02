@@ -3716,6 +3716,65 @@ __global__ void wubu_t_attn_entropy_reduce_kernel(
     }
 }
 
+/* sigmaReparam spectral cap (WuBuMath specnorm power iteration). One thread
+ * estimates sigma(W) for a square float matrix by power iteration and writes
+ * scale = min(1, sigma_cap / sigma) so the caller can rescale W in place after
+ * the optimizer step (Zhai et al., arXiv:2303.06296). */
+__global__ void wubu_t_specnorm_kernel(const float *W, int rows, int cols,
+                                       int iters, float sigma_cap,
+                                       unsigned int seed, float *out_scale)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    extern __shared__ float sn_smem[];
+    float *v = sn_smem;
+    float *u = sn_smem + cols;
+    unsigned int s = seed;
+    double vn2 = 0.0;
+    for (int j = 0; j < cols; j++) {
+        s = s * 1103515245u + 12345u;
+        v[j] = (float)((double)((s >> 16) % 2000u) / 1000.0 - 1.0);
+        vn2 += (double)v[j] * (double)v[j];
+    }
+    double vn = sqrt(vn2);
+    if (vn < 1e-12) { *out_scale = 1.0f; return; }
+    for (int j = 0; j < cols; j++) v[j] = (float)((double)v[j] / vn);
+    double sigma = 0.0;
+    for (int it = 0; it < iters; it++) {
+        double un2 = 0.0;
+        for (int i = 0; i < rows; i++) {
+            const float *wi = W + (size_t)i * (size_t)cols;
+            double acc = 0.0;
+            for (int j = 0; j < cols; j++) acc += (double)wi[j] * (double)v[j];
+            u[i] = (float)acc;
+            un2 += acc * acc;
+        }
+        sigma = sqrt(un2);
+        if (sigma < 1e-18) break;
+        for (int i = 0; i < rows; i++) u[i] = (float)((double)u[i] / sigma);
+        double n2 = 0.0;
+        for (int j = 0; j < cols; j++) {
+            double acc = 0.0;
+            for (int i = 0; i < rows; i++)
+                acc += (double)W[(size_t)i * (size_t)cols + j] * (double)u[i];
+            v[j] = (float)acc;
+            n2 += acc * acc;
+        }
+        double nv = sqrt(n2);
+        if (nv < 1e-18) { sigma = 0.0; break; }
+        for (int j = 0; j < cols; j++) v[j] = (float)((double)v[j] / nv);
+    }
+    float sc = 1.0f;
+    if (sigma > (double)sigma_cap && sigma > 1e-10)
+        sc = (float)((double)sigma_cap / sigma);
+    *out_scale = sc;
+}
+
+__global__ void wubu_t_scale_matrix_kernel(float *W, size_t n, float scale)
+{
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) W[i] *= scale;
+}
+
 /* --- Causal windowed-graph multi-hop attention ------------------------- */
 __global__ void wubu_t_multihop_fwd_kernel(const float *x, float *out,
                                            size_t rows, size_t T, size_t D,
@@ -5995,6 +6054,9 @@ struct WuBuGpuTrainer {
     double attn_entropy_floor;  /* per-head entropy floor (nats); 0 = off */
     double attn_entropy_weight; /* hinge entropy-floor penalty weight */
     double *d_attn_ent;      /* H * 5: sum H, sum frob, collapse, rows, hinge */
+    double attn_specnorm;        /* sigmaReparam spectral cap on W_q/W_k; 0 = off */
+    uint32_t attn_specnorm_iters;
+    float *d_sn_scale;           /* 1-float device scratch for the spectral cap */
     /* gated DeltaNet-2 memory */
     int delta_on;
     size_t delta_R, delta_DR;
@@ -9518,6 +9580,11 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->attn_entropy_weight = (m->cfg.attn_entropy_weight > 0.0f)
                               ? (double)m->cfg.attn_entropy_weight : 0.0;
     tr->d_attn_ent = NULL;
+    tr->attn_specnorm = (m->cfg.attn_specnorm > 0.0f)
+                      ? (double)m->cfg.attn_specnorm : 0.0;
+    tr->attn_specnorm_iters = (m->cfg.attn_specnorm_iters > 0u)
+                            ? m->cfg.attn_specnorm_iters : 8u;
+    tr->d_sn_scale = NULL;
     tr->lo_ln_attn = m->lo_ln_attn;
     tr->lo_w_q = m->lo_w_q;
     tr->lo_w_k = m->lo_w_k;
@@ -9753,7 +9820,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         + (tr->curv_router_on ? (L * SD + SD) : 0u)
         + ((tr->ep_embed || tr->ep_readout) ? 2u * V * D : 0u);
 
-    void *allocs[40];
+    void *allocs[64];
     int n_alloc = 0;
     float *slab = NULL;
     if (cudaMalloc((void **)&slab, float_elems * sizeof(float)) != cudaSuccess) goto fail;
@@ -9933,6 +10000,12 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
                            5u * H * sizeof(double)) != cudaSuccess) goto fail;
             allocs[n_alloc++] = tr->d_attn_ent;
             tr->device_bytes += 5u * H * sizeof(double);
+        }
+        if (tr->attn_specnorm > 0.0) {
+            if (cudaMalloc((void **)&tr->d_sn_scale,
+                           sizeof(float)) != cudaSuccess) goto fail;
+            allocs[n_alloc++] = tr->d_sn_scale;
+            tr->device_bytes += sizeof(float);
         }
     }
     if (tr->delta_on) {
@@ -10345,6 +10418,39 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
         if (cuda_launch_checked() != 0) return -1;
     }
 
+    /* sigmaReparam spectral cap on live W_q/W_k (ALL DESIGNS ON whenever
+     * attn_specnorm > 0). Projected after the optimizer step so the forward
+     * and backward consume ordinary weights with exact gradients. */
+    if (tr->attn_on && tr->attn_specnorm > 0.0 && tr->d_sn_scale) {
+        const int sn_it = (tr->attn_specnorm_iters > 0u)
+                        ? (int)tr->attn_specnorm_iters : 8;
+        const size_t sn_smem = (size_t)(2u * tr->D) * sizeof(float);
+        for (size_t l = 0; l < tr->L; l++) {
+            const size_t base = tr->off_layers + l * tr->layer_stride;
+            for (int kk = 0; kk < 2; kk++) {
+                float *Wsn = tr->d_params + base
+                           + ((kk == 0) ? tr->lo_w_q : tr->lo_w_k);
+                wubu_t_specnorm_kernel<<<1u, 1u, sn_smem>>>(
+                    Wsn, (int)tr->D, (int)tr->D, sn_it,
+                    (float)tr->attn_specnorm,
+                    0x9E3779B9u ^ (unsigned int)(l * 2u + (size_t)kk + 1u),
+                    tr->d_sn_scale);
+                if (cuda_launch_checked() != 0) return -1;
+                float sc = 1.0f;
+                if (cudaMemcpy(&sc, tr->d_sn_scale, sizeof(float),
+                               cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+                tr->d2h_bytes += sizeof(float);
+                if (isfinite(sc) && sc < 1.0f) {
+                    const size_t n = (size_t)tr->D * (size_t)tr->D;
+                    const unsigned int blk = 256u;
+                    const unsigned int grd = (unsigned int)((n + blk - 1u) / blk);
+                    wubu_t_scale_matrix_kernel<<<grd, blk>>>(Wsn, n, sc);
+                    if (cuda_launch_checked() != 0) return -1;
+                }
+            }
+        }
+    }
+
     /* Post-update loss is opt-in: it is a full extra forward over the batch.
      * The single-window API keeps it on; the batched training path requests it
      * only when the caller wants the post-update number. */
@@ -10524,6 +10630,21 @@ extern "C" int wubu_cuda_trainer_stats(const WuBuGpuTrainer *tr, WuBuGpuTrainSta
             out->attn_collapse_rows = (uint64_t)(coll + 0.5);
             out->attn_entropy = (rowsum > 0.0) ? (sum_h / rowsum) : 0.0;
             out->attn_frob_uniformity = (rowsum > 0.0) ? (sum_f / rowsum) : 0.0;
+            if (tr->H <= WUBU_BALL_ATTN_MAX_HEADS) {
+                double min_head = 0.0;
+                bool min_valid = false;
+                for (size_t h = 0; h < tr->H; h++) {
+                    double rows_h = host[h * 5u + 3u];
+                    double hm = (rows_h > 0.0) ? (host[h * 5u + 0u] / rows_h) : 0.0;
+                    out->attn_entropy_per_head[h] = hm;
+                    if (rows_h > 0.0 && (!min_valid || hm < min_head)) {
+                        min_head = hm;
+                        min_valid = true;
+                    }
+                }
+                out->attn_entropy_heads = (uint32_t)tr->H;
+                out->attn_entropy_min_head = min_valid ? min_head : 0.0;
+            }
         }
         free(host);
     }

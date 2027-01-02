@@ -402,6 +402,10 @@ typedef struct {
     double         attn_entropy_floor;
     bool           has_attn_entropy_weight;
     double         attn_entropy_weight;
+    bool           has_attn_specnorm;
+    double         attn_specnorm;
+    bool           has_attn_specnorm_iters;
+    int            attn_specnorm_iters;
     const char    *ssm_layers_spec;
     bool           has_ball_flow_weight;
     double         ball_flow_weight;
@@ -517,6 +521,9 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_huginn_bridge_angle) cfg->huginn_bridge_angle = (float)o->huginn_bridge_angle;
     if (o->has_attn_entropy_floor)  cfg->attn_entropy_floor  = (float)o->attn_entropy_floor;
     if (o->has_attn_entropy_weight) cfg->attn_entropy_weight = (float)o->attn_entropy_weight;
+    if (o->has_attn_specnorm)       cfg->attn_specnorm       = (float)o->attn_specnorm;
+    if (o->has_attn_specnorm_iters && o->attn_specnorm_iters > 0)
+        cfg->attn_specnorm_iters = (uint32_t)o->attn_specnorm_iters;
     if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
     if (o->has_ball_flow_weight) cfg->ball_flow_weight = (float)o->ball_flow_weight;
     if (o->has_ball_flow_steps)  cfg->ball_flow_steps  = (uint32_t)o->ball_flow_steps;
@@ -3219,6 +3226,7 @@ static void print_usage(const char *prog)
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--attn-entropy-floor F] [--attn-entropy-weight W]  (attention entropy collapse guard)\n"
+           "             [--attn-specnorm SIGMA] [--attn-specnorm-iters K]  (sigmaReparam spectral cap on W_q/W_k)\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
            "             [--ball-attn-agg tangent|gyromid]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
@@ -7338,6 +7346,15 @@ int main(int argc, char **argv)
             pretrain_ov.attn_entropy_weight = atof(argv[++i]);
             if (pretrain_ov.attn_entropy_weight < 0.0) pretrain_ov.attn_entropy_weight = 0.0;
             pretrain_ov.has_attn_entropy_weight = true;
+        }
+        else if (strcmp(argv[i], "--attn-specnorm") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_specnorm = atof(argv[++i]);
+            if (pretrain_ov.attn_specnorm < 0.0) pretrain_ov.attn_specnorm = 0.0;
+            pretrain_ov.has_attn_specnorm = true;
+        }
+        else if (strcmp(argv[i], "--attn-specnorm-iters") == 0 && i + 1 < argc) {
+            pretrain_ov.attn_specnorm_iters = atoi(argv[++i]);
+            pretrain_ov.has_attn_specnorm_iters = true;
         }
         else if (strcmp(argv[i], "--z-loss") == 0 && i + 1 < argc) {
             pretrain_ov.z_loss = atof(argv[++i]);

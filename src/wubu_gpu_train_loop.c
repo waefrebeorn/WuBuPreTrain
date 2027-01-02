@@ -255,13 +255,14 @@ static void gpu_train_report(const char *tag, const WuBuGpuTrainStats *st,
     fprintf(stdout,
             "[WuBu GPU TRAIN] backend=%s on_device=%s steps=%zu tokens=%zu "
             "tok/s=%.2f loss=%.6f val_bpc=%.4f device_bytes=%zu h2d=%llu d2h=%llu "
-            "attn_entropy=%.4f attn_frob=%.4f attn_collapse_rows=%llu\n",
+            "attn_entropy=%.4f attn_min_head=%.4f attn_frob=%.4f attn_collapse_rows=%llu\n",
             gpu_train_backend_name(),
             (st && st->on_device) ? "yes" : "no",
             st ? st->steps : 0, st ? st->tokens : 0, tok_per_sec, last_loss,
             val_bpc, st ? st->device_bytes : 0,
             st ? st->h2d_bytes : 0ULL, st ? st->d2h_bytes : 0ULL,
-            st ? st->attn_entropy : 0.0, st ? st->attn_frob_uniformity : 0.0,
+            st ? st->attn_entropy : 0.0, st ? st->attn_entropy_min_head : 0.0,
+            st ? st->attn_frob_uniformity : 0.0,
             (unsigned long long)(st ? st->attn_collapse_rows : 0ULL));
     (void)m; (void)tag;
     fflush(stdout);

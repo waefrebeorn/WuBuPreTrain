@@ -166,6 +166,9 @@ typedef struct WuBuGpuTrainStats {
     uint64_t attn_collapse_rows; /* attention entropy rows below floor (last fwd) */
     double attn_entropy;         /* mean per-head attention entropy (nats) */
     double attn_frob_uniformity; /* mean per-head Frobenius uniformity */
+    double attn_entropy_min_head; /* smallest per-head mean entropy (nats) */
+    uint32_t attn_entropy_heads;  /* per-head entries filled below */
+    double attn_entropy_per_head[WUBU_BALL_ATTN_MAX_HEADS];
 } WuBuGpuTrainStats;
 
 /* Returns 1 when the active backend can train this model config on device,

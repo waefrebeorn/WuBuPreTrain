@@ -75,6 +75,8 @@ typedef struct WuBuConfig {
     float    attn_nest_decay;   /* nested summary ball decay rho */
     float    attn_entropy_floor;  /* per-head attention entropy floor (nats); <0 = auto 0.1*log(W), 0 = off */
     float    attn_entropy_weight; /* hinge entropy-floor penalty weight; <=0 off */
+    float    attn_specnorm;       /* sigmaReparam spectral cap on live W_q/W_k (power iteration); <=0 off */
+    uint32_t attn_specnorm_iters; /* power-iteration steps for the W_q/W_k spectral norm estimate */
     uint32_t ball_hops;         /* causal graph message-passing hops (0 = off) */
     uint32_t ball_hop_window;   /* positions spanned by one graph edge */
     float    ball_hop_tau;      /* hop softmax temperature (>0) */
@@ -1060,6 +1062,24 @@ uint64_t wubu_model_attn_collapse_rows(void);
 void     wubu_model_attn_collapse_add(uint64_t n);
 /* Effective per-head entropy floor in nats (resolves negative "auto"). */
 double   wubu_attn_entropy_floor_eff(const WuBuConfig *cfg);
+
+/* Per-head mean attention entropy accumulator drained into the JSONL
+ * telemetry written by --eval-history. */
+void     wubu_attn_entropy_telemetry_reset(void);
+void     wubu_attn_entropy_telemetry_add(double mean, const double *per_head,
+                                         uint32_t n_heads, size_t rows);
+double   wubu_attn_entropy_telemetry_mean(void);
+double   wubu_attn_entropy_telemetry_min_head(void);
+double   wubu_attn_entropy_telemetry_head_mean(uint32_t h);
+size_t   wubu_attn_entropy_telemetry_rows(void);
+
+/* sigmaReparam spectral cap (WuBuMath specnorm power iteration): rescale a
+ * square attention matrix in place so sigma(W) <= sigma_cap. Returns the
+ * applied scale (1.0 when the cap was inactive) or 0.0 on failure. */
+double   wubu_attn_specnorm_project(float *W, size_t rows, size_t cols,
+                                    uint32_t iters, double sigma_cap);
+double   wubu_attn_specnorm_scale(const float *W, size_t rows, size_t cols,
+                                  uint32_t iters, double sigma_cap);
 
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,
