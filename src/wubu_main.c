@@ -7342,6 +7342,10 @@ int main(int argc, char **argv)
             hyp_kv_cap_cli = (uint32_t)atoi(argv[++i]);
             has_hyp_kv_cap = 1;
         }
+        else if (strncmp(argv[i], "--hyperbolic-kv-cap=", 20) == 0) {
+            hyp_kv_cap_cli = (uint32_t)atoi(argv[i] + 20);
+            has_hyp_kv_cap = 1;
+        }
         else if (strcmp(argv[i], "--ball-attn-agg") == 0 && i + 1 < argc) {
             const char *mode = argv[++i];
             if (strcmp(mode, "tangent") == 0) attn_agg_cli = 0u;

@@ -10,6 +10,7 @@
  * share one decoded-token path without mixing their geometry.
  */
 #include "wubu_hyp_kv.h"
+#include "wubu_gpu_backend.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -244,6 +245,94 @@ int wubu_hyp_kv_gyromidpoint(double c, const double *const *pts,
     return 0;
 }
 
+int wubu_hyp_kv_gather(const WuBuHypKvCache *cache, uint32_t head,
+                       float *k_out, float *v_out, uint32_t max_slots,
+                       uint32_t *out_len)
+{
+    if (!cache || !cache->k_store || !cache->v_store || !k_out || !v_out ||
+        head >= cache->cfg.n_heads) {
+        return -1;
+    }
+    const uint32_t d = cache->cfg.d_head;
+    const uint32_t cap = cache->cfg.cap_tokens;
+    uint32_t len = cache->head_len[head];
+    if (len > cap) len = cap;
+    if (len > max_slots) len = max_slots;
+    uint32_t start = (len == cap) ? cache->head_pos[head] : 0u;
+    if (start >= cap) start = 0u;
+    size_t head_base = (size_t)head * (size_t)cap * (size_t)d;
+    for (uint32_t i = 0u; i < len; i++) {
+        uint32_t ridx = (start + i) % cap;
+        size_t base = head_base + (size_t)ridx * (size_t)d;
+        for (uint32_t j = 0u; j < d; j++) {
+            k_out[(size_t)i * d + j] = (float)hk_load(cache, cache->k_store, base + j);
+            v_out[(size_t)i * d + j] = (float)hk_load(cache, cache->v_store, base + j);
+        }
+    }
+    if (out_len) *out_len = len;
+    return 0;
+}
+
+/* The live single-token decode goes through the shared decode dispatcher
+ * (CUDA kernel when a GPU backend is active, the exact f64 dense oracle
+ * otherwise).  WUBU_HYP_KV_GPU_DISPATCH=1 forces the dispatcher branch on a
+ * CPU-only host so the device parity path is covered by Gate GJ. */
+static int hyp_kv_gpu_dispatch_enabled(void)
+{
+    const char *e = getenv("WUBU_HYP_KV_GPU_DISPATCH");
+    if (e && e[0] == '1' && e[1] == '\0') return 1;
+    return wubu_gpu_active_kind() != WUBU_GPU_NONE_CPU;
+}
+
+static int hyp_kv_attend_dispatch(const WuBuHypKvCache *cache, uint32_t head,
+                                  double c, double tau, const double *q,
+                                  double *out, double *out_max_bn2)
+{
+    const uint32_t d = cache->cfg.d_head;
+    const uint32_t cap = cache->cfg.cap_tokens;
+    uint32_t len = cache->head_len[head];
+    if (len > cap) len = cap;
+    if (len == 0u) {
+        for (uint32_t j = 0u; j < d; j++) out[j] = 0.0;
+        if (out_max_bn2) *out_max_bn2 = 0.0;
+        return 0;
+    }
+    float *kbuf = (float *)malloc((size_t)len * d * sizeof(float));
+    float *vbuf = (float *)malloc((size_t)len * d * sizeof(float));
+    float *qbuf = (float *)malloc((size_t)d * sizeof(float));
+    float *obuf = (float *)malloc((size_t)d * sizeof(float));
+    if (!kbuf || !vbuf || !qbuf || !obuf) {
+        free(kbuf);
+        free(vbuf);
+        free(qbuf);
+        free(obuf);
+        return -1;
+    }
+    int rc = wubu_hyp_kv_gather(cache, head, kbuf, vbuf, len, &len);
+    if (rc == 0 && len > 0u) {
+        for (uint32_t j = 0u; j < d; j++) qbuf[j] = (float)q[j];
+        float bn = 0.0f;
+        rc = wubu_gpu_hyp_kv_attend_f32(qbuf, kbuf, vbuf, (size_t)len, 1u,
+                                        (size_t)d, (float)c, (float)tau,
+                                        obuf, &bn);
+        if (rc == 0) {
+            for (uint32_t j = 0u; j < d; j++) {
+                out[j] = (double)obuf[j];
+                if (!isfinite(out[j])) rc = -3;
+            }
+            if (rc == 0 && out_max_bn2) *out_max_bn2 = (double)bn;
+        }
+    } else if (rc == 0 && len == 0u) {
+        for (uint32_t j = 0u; j < d; j++) out[j] = 0.0;
+        if (out_max_bn2) *out_max_bn2 = 0.0;
+    }
+    free(kbuf);
+    free(vbuf);
+    free(qbuf);
+    free(obuf);
+    return rc;
+}
+
 int wubu_hyp_kv_attend(const WuBuHypKvCache *cache, uint32_t head,
                        double c, double tau, const double *q,
                        double *out, double *out_max_bn2)
@@ -262,36 +351,49 @@ int wubu_hyp_kv_attend(const WuBuHypKvCache *cache, uint32_t head,
         if (out_max_bn2) *out_max_bn2 = 0.0;
         return 0;
     }
+    if (hyp_kv_gpu_dispatch_enabled())
+        return hyp_kv_attend_dispatch(cache, head, c, tau, q, out, out_max_bn2);
     if (d > 1024u) return -1;
     double qn2 = 0.0;
     for (uint32_t j = 0u; j < d; j++) qn2 += q[j] * q[j];
 
     double *weights = (double *)malloc((size_t)len * sizeof(double));
-    if (!weights) return -1;
+    double *vbuf = (double *)malloc((size_t)d * sizeof(double));
+    if (!weights || !vbuf) {
+        free(weights);
+        free(vbuf);
+        return -1;
+    }
 
+    /* The per-slot distance is an acosh; evaluating it in float (and the
+     * softmax normaliser with expf) keeps the exact same score definition
+     * while cutting the transcendental cost of a full-history scan. */
+    const float c_up = (float)c;
+    const float inv_sqrt_c = 1.0f / sqrtf(c_up);
+    const float qn2_up = (float)qn2;
     size_t head_base = (size_t)head * (size_t)cap * (size_t)d;
     double mx = -INFINITY;
     for (uint32_t i = 0u; i < len; i++) {
         size_t base = head_base + (size_t)i * (size_t)d;
-        double kn2 = 0.0, diff2 = 0.0;
+        float kn2 = 0.0f, diff2 = 0.0f;
         for (uint32_t j = 0u; j < d; j++) {
-            double kv = hk_load(cache, cache->k_store, base + j);
-            double df = q[j] - kv;
+            float kv = (float)hk_load(cache, cache->k_store, base + j);
+            float df = (float)q[j] - kv;
             kn2 += kv * kv;
             diff2 += df * df;
         }
-        double den = (1.0 - c * qn2) * (1.0 - c * kn2);
-        if (den < HK_EPS) den = HK_EPS;
-        double arg = 1.0 + 2.0 * c * diff2 / den;
-        if (arg < 1.0) arg = 1.0;
-        double dist = acosh(arg) / sqrt(c);
-        double s = -dist / tau;
+        float den = (1.0f - c_up * qn2_up) * (1.0f - c_up * kn2);
+        if (!(den > (float)HK_EPS)) den = (float)HK_EPS;
+        float arg = 1.0f + 2.0f * c_up * diff2 / den;
+        if (!(arg > 1.0f)) arg = 1.0f;
+        float dist = logf(arg + sqrtf(arg * arg - 1.0f)) * inv_sqrt_c;
+        double s = -(double)dist / tau;
         weights[i] = s;
         if (s > mx) mx = s;
     }
     double z = 0.0;
     for (uint32_t i = 0u; i < len; i++) {
-        double e = exp(weights[i] - mx);
+        double e = (double)expf((float)(weights[i] - mx));
         weights[i] = e;
         z += e;
     }
@@ -309,19 +411,17 @@ int wubu_hyp_kv_attend(const WuBuHypKvCache *cache, uint32_t head,
         size_t base = head_base + (size_t)i * (size_t)d;
         double vn2 = 0.0;
         for (uint32_t j = 0u; j < d; j++) {
-            double vv = hk_load(cache, cache->v_store, base + j);
-            vn2 += vv * vv;
+            vbuf[j] = hk_load(cache, cache->v_store, base + j);
+            vn2 += vbuf[j] * vbuf[j];
         }
         double inside = 1.0 - c * vn2;
         if (inside < HK_EPS) inside = HK_EPS;
         double gamma = 2.0 / inside;
-        for (uint32_t j = 0u; j < d; j++) {
-            double vv = hk_load(cache, cache->v_store, base + j);
-            num[j] += weights[i] * gamma * vv;
-        }
+        for (uint32_t j = 0u; j < d; j++) num[j] += weights[i] * gamma * vbuf[j];
         den += weights[i] * (gamma - 1.0);
     }
     free(weights);
+    free(vbuf);
     if (!(fabs(den) > 1e-15)) return -2;
     double m2 = 0.0;
     for (uint32_t j = 0u; j < d; j++) {

@@ -845,6 +845,13 @@ extern int wubu_cuda_hyp_kv_attend_f32(const float *q, const float *k,
                                        float *out, float *out_bn2);
 #endif
 
+static unsigned long g_hyp_kv_attend_calls = 0u;
+
+unsigned long wubu_gpu_hyp_kv_attend_calls(void)
+{
+    return g_hyp_kv_attend_calls;
+}
+
 int wubu_gpu_hyp_kv_attend_f32(const float *q, const float *k, const float *v,
                                size_t n_slots, size_t n_heads, size_t d_head,
                                float curvature, float tau,
@@ -856,6 +863,7 @@ int wubu_gpu_hyp_kv_attend_f32(const float *q, const float *k, const float *v,
     }
     if (!(curvature > 0.0f) || !isfinite(curvature)) return -1;
     if (!(tau > 0.0f) || !isfinite(tau)) return -1;
+    g_hyp_kv_attend_calls++;
 #if defined(WUBU_USE_CUDA)
     if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
         return wubu_cuda_hyp_kv_attend_f32(q, k, v, n_slots, n_heads, d_head,

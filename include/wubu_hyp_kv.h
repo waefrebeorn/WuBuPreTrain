@@ -57,6 +57,12 @@ int    wubu_hyp_kv_attend_dense(const float *q, const float *k, const float *v,
                                 size_t n_slots, size_t n_heads, size_t d_head,
                                 double c, double tau, double *out,
                                 double *out_max_bn2);
+/* Copy one head's retained entries out of the ring in oldest-to-newest order
+ * as f32 [len, d_head] rows.  Returns the retained entry count in *out_len
+ * (clamped to max_slots). */
+int    wubu_hyp_kv_gather(const WuBuHypKvCache *cache, uint32_t head,
+                          float *k_out, float *v_out, uint32_t max_slots,
+                          uint32_t *out_len);
 
 #ifdef __cplusplus
 }

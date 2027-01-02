@@ -3035,7 +3035,9 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
         }
         st->hyp_kv->curvature = ct->c[0];
         st->hyp_kv->tau = (cfg->hyp_kv_tau > 0.0) ? cfg->hyp_kv_tau : 0.0;
-        st->count = st->count + 1u;
+        /* Fall through to the shared epilogue: it stores st->count = t + 1,
+         * so t carries the pre-increment count on this path too. */
+        t = st->count;
         goto hyp_kv_done;
     }
 
