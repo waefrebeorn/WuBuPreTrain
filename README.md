@@ -1079,3 +1079,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
 
 - 2027-01-02: folded into main: swarm-l394-math-nest-tangent-flow-fix, swarm-l408-port-bda5efe8, swarm-l397-math-ball-vae-kl-latent-fix.
+
+- 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
