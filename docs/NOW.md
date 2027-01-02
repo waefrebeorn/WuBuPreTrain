@@ -1,5 +1,3 @@
-2027-01-02: tiny continual training passes 94/94. Seed 42's earlier canary drift was not an fp-reorder tolerance problem: the pressure decision had folded trained FFN width, and the target moved by about 3e-3. A mild rank drop no longer overrides Fisher capacity pressure, so seed 42 grows and then folds the added width. Nesting a ball left all-position logits unchanged (max delta about 3e-8) but raised target BPC because curvature-router and MoE balance losses are summed per layer. A nested shell whose attention and FFN outputs are still zero no longer adds those balance terms, and the matching backward coefficients are zeroed. After growth, a calibrated hold with Fisher below baseline and widened FFN folds the unused width. The calibrated pressure fixture is a constant 0xFF stream so seed 43 produces Fisher capacity pressure; thresholds were not lowered. Stale tiny pins were refreshed to the measured all-on values. Mobius projection now applies an identity-initialized ball translation before readout, with backward through the saved hidden state. The shell router also runs on the sequence path once a table has been installed. Geodesic decoding maps class rows when EuclidParam readout is on, not only when embed is on. Lorentz mix/scale FD mismatch on the all-on preset disappears when the VAE eval path is not mixed into the finite-difference loss; with ball_vae_weight=0 the mix and scale gradients match FD.
-
 # WuBu now
 
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
@@ -148,6 +146,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - 2027-01-02: ckpt-load fix (G5). Archived checkpoints failed the strict `wubu_ckpt_load_check.sh` gate because (a) `collect_model_tensors` registered the ball-flow block twice (`flow_w/b/wt` and `ball_flow.w/b/wt`), (b) the all-on `L<n>.tangent_flow` blocks have no legacy default in `wubu_load`, and (c) resuming a pre-shell checkpoint inherited the all-on `shell_spread_lambda=1.0`, changing the legacy config fingerprint. Fixed by exporting the block once, zero-defaulting missing tangent-flow blocks (identity map, same as `wubu_init`), and resetting shell KVs to their pre-shell defaults when absent; Gate FK gained a pre-shell fingerprint test.
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss3.5233 valBPC6.1188 dom fineweb6.0231 wubu_val6.2144 tok/s2348 commit9df2c0f live step58296 continuing
 - 2027-01-02: wizard_distill planted-rollback gate verified green under all-on at `41d8877a` (swarm-l429): `./test_wizard_distill` `37 passed, 0 failed` (planted warm-start rollback fixture poisons the training corpus so the distillation really regresses and the post-merge snapshot restores bit-exactly with `distill_rollback_bytes_differ=0`), and `make eval-wizard-distill` PASS: `status=0`, `agreement=1.0000`, `cont=1.0000`, `bpc_gain=3.7931`, `bpc_gap=-0.0042` (student 4.2736 vs teacher 4.2778), `merge_bpc_delta=-0.0004`, `max_bn2=0.4019`, sniff regression `0.0000` pp. At tip `aab343e2` the ball-VAE merge (`e448d073`) re-reds the full-recipe fixture: trained teacher `max_bn2=0.8134` exceeds the `bn2_max=0.80` interior-ball guard (with `--ball-vae-weight 0` the recipe is green again); the planted rollback fixture still passes. No gate was loosened; every design stays on.
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha cdba6445 step57888 trainloss3.5233 valBPC6.1188 dom fineweb6.0231 wubu_val6.2144 tok/s2348 commit9df2c0f live step58296 continuing
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -160,34 +159,36 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 
 ## In progress (Grok Bot swarm)
 - Fix live resume divergence and hang from reverted double-precision change (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md)
-- Fold swarm-l357-nest-bench-stage4-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/DORY_MOTHER_SEED_LIVE.md)
-- Wire the complete owner hyperbolic transformer block
-- Fix failing gate Z
-- Fold swarm-l400-math-nest-projective-cascade-fix into main
-- Fold swarm-l393-math-nest-resonant-anisotropy-gate into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/MERGE_LOG.md)
-- Fold swarm-l413-math-nest-spatiotemporal-dual-fix into main
-- Fold swarm-l447-math-lorentz-hidden-layer into main
-- Fold swarm-l402-math-nest-fiber-connection-fix into main (editing Makefile, README.md, docs/LEVEL_CONNECTION.md, docs/NOW.md, docs/math/THEORY_INVENTORY.md)
-- Fix review findings: Fix wizard_distill planted-rollback gate under all-on (editing include/wubu_wizard_distill.h, scripts/wubu_wizard_distill_gate.py, src/wubu_main.c, src/wubu_wizard_distill.c, tests/test_wizard_distill.c)
-- Fold swarm-l290-math-attn-entropy-collapse-guard-fix into main
-- Fold swarm-l326-port-f04bb42b into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
+- Wire the complete owner hyperbolic transformer block (editing Makefile)
+- Fix failing gate Z (editing README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_INFONCE.md, docs/MTP_MLA_SPEC.md, scripts/check_all_headers.sh)
+- Fold swarm-l326-port-f04bb42b into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md)
 - Fold swarm-l280-audit-R-1798743361 into main
 - Fold swarm-l349-math-layer-parallel-transport-fix into main
-- Fold swarm-l353-audit-V-1798799901 into main
-- Fix review findings: Gap round 4: ledger, research, apply to training and data (editing README.md, docs/GAP_LEDGER.md, research/gap_ledger_rounds.json, research/math_cards_gaps_4.json, scripts/wubu_gap_ledger.py)
-- Fold swarm-l467-math-lorentz-hidden-layer-fix into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/LORENTZ_BRANCH.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
+- Fold swarm-l437-math-nest-resonant-anisotropy-gate-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NEST_ANISO_GATE.md)
+- Fold swarm-l373-math-nest-boundary-relative into main
+- Fold swarm-l385-math-nest-phi-logcurv-schedule into main (editing Makefile, README.md, docs/CURV_SCHEDULE_LADDER.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
+- Follow up Hermes: laptop-train-live-resume (editing tests/test_all_designs_on.c)
+- Fold swarm-l384-math-nest-boundary-relative-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NEST_BOUNDARY_POINTS.md, docs/NOW.md)
+- Fix failing gate G (editing src/wubu_physics_scale_grow.c)
+- Fold swarm-l392-math-nest-spatiotemporal-dual into main
+- Fold swarm-l377-math-nest-projective-cascade into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/PROJECTIVE_CASCADE.md)
+- Fold swarm-l367-audit-AH-1798804740 into main (editing README.md, docs/FASTPATH.md, include/wubu_fastpath.h, src/wubu_fastpath.c, src/wubu_model.c)
+- Fold carry/1b7d8d9356 into main (editing src/wubu_model.c)
+- Fix failing gate EG
+- Fold swarm-l498-gap-round-4 into main (editing README.md, docs/GAP_LEDGER.md, docs/NOW.md, research/gap_ledger_rounds.json, research/gap_ledger_state.json)
+- Fix failing gate FA
 
 ## Recent results
-- swarm_l486_port_aa0e386a: GOAL G5 | OUTCOME win | METRIC nest_merge_build_errors 1 -> 0 (worker-reported)
-- swarm_l429_wizard_distill_allon_rollback: GOAL G5 | OUTCOME neutral | METRIC wizard_distill_gate_red_checks 4 -> 0 at 41d8877a (planted-rollback 0; ball-VAE re-reds 6 at aab343e2) (worker-reported)
-- swarm_l467_math_lorentz_hidden_layer_fix: GOAL G1 | OUTCOME win | METRIC lorentz_branch_review_defects_open 5 -> 0 (worker-reported)
-- swarm_l455_port_f04bb42b_b2: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0 (worker-reported)
-- swarm_l452_port_f33f0b24: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
-- swarm_l463_port_15e8c6e5: GOAL G5 | OUTCOME win | METRIC wubu_fast_build_rc 2 -> 0 (worker-reported)
-- swarm_l484_port_f47221e1: GOAL G5 | OUTCOME win | METRIC build_errors 2 -> 0 (worker-reported)
-- swarm_l480_audit_AJ_1798871591: GOAL G5 | OUTCOME win | METRIC gate_AJ_status fail -> pass (worker-reported)
-- swarm_l498_gap_round_4: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_research_queue_unmeasured 5 -> 0 (worker-reported)
-- swarm_l482_port_76e428d5: GOAL G5 | OUTCOME win | METRIC cu_device_unresolved_model_host_helper 1 -> 0 (worker-reported)
+- swarm_l505_gap_round_4_fix: GOAL G7 | OUTCOME neutral | METRIC gap_ledger_measure_first_unmeasured 15 -> 49 (worker-reported)
+- swarm_l444_port_c17394ef: GOAL G5 | OUTCOME win | METRIC ckpt_load_entry_points_ok 0 -> 12 (worker-reported)
+- swarm_l479_port_b30301e6: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
+- swarm_l509_port_f6393efd_b2: GOAL G5 | OUTCOME win | METRIC check_all_headers_exit_code 11 -> 0 (worker-reported)
+- swarm_l491_wizard_distill_allon_rollback_fix: GOAL G5 | OUTCOME win | METRIC wizard_distill_gate_planted_fixture 0 -> 1 (worker-reported)
+- swarm_l506_port_fc8d3844: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_errors 38 -> 0 (nvcc dup-member block removed; GPU gate unverifiable here, CPU build + header gate PASS) (worker-reported)
+- swarm_l485_port_427bc3a7: GOAL G5 | OUTCOME win | METRIC wubu_fast_link_undefined_symbols 9 -> 0 (worker-reported)
+- swarm_l488_port_801fd704: GOAL G5 | OUTCOME win | METRIC cuda_build_missing_member_errors 94 -> 0 (struct fields restored; verified CPU build rc 0 + test_lorentz_branch 28/0 + headers PASS) (worker-reported)
+- swarm_l516_port_02375ec9_b2: GOAL G5 | OUTCOME win | METRIC gate_manifest_drift_rc 11 -> 0 (worker-reported)
+- swarm_l520_port_0d389eb6_b2: GOAL G5 | OUTCOME win | METRIC merged_quat_shell_interp_build_rc 2 -> 0 (worker-reported)
 
 ## needs-gpu
 
