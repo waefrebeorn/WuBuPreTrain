@@ -1118,3 +1118,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: Gate AJ green again: the wizard-distill interior-ball guard projects offending embedding rows back inside the ball instead of discarding the whole Adam step, so all-on ball-VAE + geodesic decode no longer freezes teacher training (`docs/WIZARD_DISTILL.md`; agreement 1.0, cont 1.0, max_bn2 0.799996).
 
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
+
+- 2027-01-02: Gate G growth parity fixed — inserted shell re-inits the copied nest-descriptor block (zero context, previous-slot sigma) so 2L/2K -> 3L/2K parity is 2.38e-07 instead of 4.514e-02 (`docs/ALL_DESIGNS_ON.md`).

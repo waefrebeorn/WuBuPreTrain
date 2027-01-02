@@ -4,6 +4,7 @@
 #include "wubu_physics_scale_internal.h"
 #include "wubu_curv_moe.h"
 #include "wubu_curv_router.h"
+#include "wubu_nest_desc.h"
 #include "wubu_nest_rot.h"
 #include "wubu_tangent_flow.h"
 #include <math.h>
@@ -144,6 +145,20 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
     }
     if (built.lo_nest_rot != SIZE_MAX)
         wubu_nest_rot_init((int)D, nl + built.lo_nest_rot);
+    /* The nest descriptor adds its context vector to the residual stream after
+     * the layer (no output projection in between), and feeds its sigma to the
+     * next slot's tangent beta.  A copied trained block is therefore not an
+     * identity.  Fresh init yields ctx=0; the sigma must equal the previous
+     * slot's sigma so the following slot keeps the same tangent beta it had
+     * before the shell was inserted. */
+    if (built.lo_nest_desc != SIZE_MAX) {
+        wubu_nest_desc_init((int)D, nl + built.lo_nest_desc);
+        if (id_layer > 0u) {
+            const float *prev_l = built.params + built.off_layers
+                                + (size_t)(id_layer - 1u) * built.layer_stride;
+            nl[built.lo_nest_desc + D] = prev_l[built.lo_nest_desc + D];
+        }
+    }
     if (built.cfg.attn_window > 0u)
         memset(nl + built.lo_w_o, 0, D * D * sizeof(float));
     if (built.cfg.delta_mem != 0u) {
