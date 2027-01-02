@@ -309,3 +309,5 @@
 - 2027-01-02: folded into main: swarm-l348-audit-G-1798792470, swarm-l383-gap-round-3, swarm-l398-gap-round-3-fix.
 
 - 2027-01-02: folded into main: carry/8695957ba7.
+
+- 2027-01-02: folded into main: carry/256389ec47.
