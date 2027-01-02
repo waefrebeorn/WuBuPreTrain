@@ -189,12 +189,14 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l488_port_801fd704: GOAL G5 | OUTCOME win | METRIC cuda_build_missing_member_errors 94 -> 0 (struct fields restored; verified CPU build rc 0 + test_lorentz_branch 28/0 + headers PASS) (worker-reported)
 - swarm_l516_port_02375ec9_b2: GOAL G5 | OUTCOME win | METRIC gate_manifest_drift_rc 11 -> 0 (worker-reported)
 - swarm_l520_port_0d389eb6_b2: GOAL G5 | OUTCOME win | METRIC merged_quat_shell_interp_build_rc 2 -> 0 (worker-reported)
+- swarm_l569_math_hyperbolic_kv_cache: GOAL G7 | OUTCOME neutral | METRIC needle_recall@64K_synthetic_cache 0.0000 -> 1.0000 (bytes equal f16 control, max_bn2 0.229, latency 6.46x so win threshold NOT met; live A/B queued needs-gpu) (worker-reported)
 
 ## needs-gpu
 
 Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
 
 - nest-descriptor-spread A/B (G1): implementation commit 8e70b80 (docs follow), control `--nest-descriptor-control` vs `--nest-descriptor`, seeds 42/43/44, 2,000,000 tokens/seed, per-domain val BPC + `wubu_efficiency_pareto.py` ledger. Exact command: `python3 scripts/wubu_nest_desc_ab.py --train data/wubu_train.txt --val data/wubu_val.txt --domain wubu=data/wubu_val.txt --domain fineweb=val_fineweb_edu.txt --seeds 42,43,44 --tokens 2000000 --batch 16 --gpu-backend cuda --out checkpoints/nest_desc_ab/results.json --pareto` (then `python3 scripts/wubu_efficiency_pareto.py compare checkpoints/nest_desc_ab/control.s42.pareto.json checkpoints/nest_desc_ab/descriptor.s42.pareto.json --baseline 0`, same for s43/s44). Result: unmeasured (queued).
+- hyperbolic-kv-cache A/B (G7): commit e8e4a7b6 (Gate GJ); control `--hyperbolic-kv-cache 0` vs `--hyperbolic-kv-cache 1 --hyperbolic-kv-tau 1.0`, per-domain val BPC (wubu + fineweb), max_bn2, retained KV bytes/token, latency/token, needle recall. Exact commands: `./wubu_fast --eval peers/hermes/wubu.best.wubu --val data/wubu_val.txt --val-domains wubu=data/wubu_val.txt,fineweb=val_fineweb_edu.txt --hyperbolic-kv-cache 0` and the same with `--hyperbolic-kv-cache 1 --hyperbolic-kv-tau 1.0`; needle harness `./wubu_fast --load peers/hermes/wubu.best.wubu --eval-needle 4096 --hyperbolic-kv-cache {0,1}` (64K recall needs a long-context checkpoint; live ckpt ctx_len=128). Result: unmeasured (queued).
 - swarm_l455_port_f04bb42b: GOAL G5 | OUTCOME win | METRIC merged_cuda_build_rc 3 -> 0; ball_attn_tests 101/2 -> 103/0 (merge f04bb42b; fastpath AVX softmax underflow fix; gate manifest/orders aligned; CUDA build + link-check green)
 - swarm_l422_math_nest_scale_aware_maps_fix: GOAL G1 | OUTCOME neutral | METRIC exp_scale_reviewer_defects 4 -> 0 (worker-reported)
 - swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_checks_failing 6 -> 0 (worker-reported)
