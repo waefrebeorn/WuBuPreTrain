@@ -893,6 +893,48 @@ static int wizard_measure_alignment_kl(const WuBuModel *student,
     return rc;
 }
 
+/* Absorption trust-region guard: the teacher slice must not regress the
+ * loaded student.  The post-absorption student is probed on the training
+ * corpus; when it scores worse than the pre-absorption student the embedding
+ * table is rolled back so the distillation loop starts from the untouched
+ * student.  Returns 0 when the absorption is kept, 1 when it is rejected,
+ * -1 on error. */
+static int wizard_absorb_guard(WuBuModel *m,
+                               const float *emb_before,
+                               const uint8_t *train, size_t train_len,
+                               const WuBuWizardTrainConfig *cfg,
+                               WuBuWizardTrainReport *report)
+{
+    const size_t emb_n = (size_t)m->cfg.vocab_size * (size_t)m->cfg.d_model;
+    float *emb = m->params + m->off_emb;
+    float *emb_after = (float *)malloc(emb_n * sizeof(float));
+    if (!emb_after) return -1;
+    memcpy(emb_after, emb, emb_n * sizeof(float));
+
+    memcpy(emb, emb_before, emb_n * sizeof(float));
+    double before_bpc = 0.0;
+    if (wizard_eval_bpc(m, train, train_len, &before_bpc, NULL) != 0) {
+        free(emb_after);
+        return -1;
+    }
+    memcpy(emb, emb_after, emb_n * sizeof(float));
+    double after_bpc = 0.0;
+    if (wizard_eval_bpc(m, train, train_len, &after_bpc, NULL) != 0) {
+        free(emb_after);
+        return -1;
+    }
+    free(emb_after);
+    if (after_bpc <= before_bpc) return 0;
+
+    memcpy(emb, emb_before, emb_n * sizeof(float));
+    if (report) {
+        report->rows_absorbed = 0u;
+        report->absorb_max_bn2 =
+            wizard_embedding_max_bn2(m, wizard_curvature(m, cfg));
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------------- *
  * Absorption
  * ------------------------------------------------------------------------- */
@@ -1132,9 +1174,36 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
 
     /* 1. Absorb the teacher shard into the student's interior Poincare ball. */
     if (cfg->teacher_path && cfg->teacher_path[0]) {
+        const size_t guard_emb_n = (size_t)student.cfg.vocab_size *
+                                   (size_t)student.cfg.d_model;
+        float *emb_before = (float *)malloc(guard_emb_n * sizeof(float));
+        if (!emb_before) { wubu_free(&student); wubu_free(&teacher); goto cleanup; }
+        memcpy(emb_before, student.params + student.off_emb,
+               guard_emb_n * sizeof(float));
+        char repo_before[sizeof(student.mother_seed_repo)];
+        char license_before[sizeof(student.mother_seed_license)];
+        uint32_t tensors_before = student.mother_seed_tensors_absorbed;
+        float energy_before = student.mother_seed_spectral_energy;
+        memcpy(repo_before, student.mother_seed_repo, sizeof(repo_before));
+        memcpy(license_before, student.mother_seed_license, sizeof(license_before));
+
         if (wubu_wizard_train_absorb(&student, cfg, &local) != 0) {
+            free(emb_before);
             wubu_free(&student); wubu_free(&teacher);
             goto cleanup;
+        }
+        int guard = wizard_absorb_guard(&student, emb_before, train, train_len,
+                                        cfg, &local);
+        free(emb_before);
+        if (guard < 0) {
+            wubu_free(&student); wubu_free(&teacher);
+            goto cleanup;
+        }
+        if (guard == 1) {
+            memcpy(student.mother_seed_repo, repo_before, sizeof(repo_before));
+            memcpy(student.mother_seed_license, license_before, sizeof(license_before));
+            student.mother_seed_tensors_absorbed = tensors_before;
+            student.mother_seed_spectral_energy = energy_before;
         }
         if (!isfinite(local.absorb_max_bn2)) {
             wubu_free(&student); wubu_free(&teacher);

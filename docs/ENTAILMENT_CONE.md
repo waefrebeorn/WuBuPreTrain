@@ -1,7 +1,7 @@
 # Poincare entailment-cone auxiliary loss (GAP-D030)
 
 Status: WIRED, enabled by default (`entail_cone_weight = 0.05`,
-`entail_cone_aperture = 0.5` rad); CPU and CUDA paths. GPU matched-token A/B is
+`entail_cone_aperture = 0.5` rad, `entail_cone_grad_cap = 10`); CPU and CUDA paths. GPU matched-token A/B is
 queued in [`docs/NOW.md`](NOW.md#needs-gpu) because this lane has no GPU.
 
 ## Contract
@@ -46,6 +46,7 @@ and applies the cone loss over up to `WUBU_ENTAIL_MAX_PAIRS` pairs per window.
 |---|---|---|---|
 | `--entail-cone-weight F` | `entail_cone_weight` | `0.05` | `0` disables the auxiliary term |
 | `--entail-cone-aperture R` | `entail_cone_aperture` | `0.5` rad | half-angle in `(0, pi/2]`; `0` falls back to the geometric WuBuMath aperture |
+| `--entail-cone-grad-cap F` | `entail_cone_grad_cap` | `10` | per-pair gradient norm cap; `0` disables the cap |
 
 The loss is an auxiliary training term only (`grad_accum != NULL`); held-out
 BPC remains the pure cross-entropy metric so validation numbers are directly
@@ -68,8 +69,12 @@ comparable to controls.
 5. `wubu_preset()` enables the term by default; the live tiny-model
    forward/backward path is deterministic at `weight = 0` and changes the loss
    and gradient when enabled.
-6. Checkpoint save/load round-trips `entail_cone_weight` and
-   `entail_cone_aperture`.
+6. Checkpoint save/load round-trips `entail_cone_weight`,
+   `entail_cone_aperture` and `entail_cone_grad_cap`.
+7. Gradient bound: a near-coincident tiny span-mean fixture gives an uncapped
+   pair gradient `> 10` and a capped gradient `<= 1` (the direction-only cone
+   gradient blows up like `1/||h||` and `1/||p-q||`; the cap keeps the all-on
+   raw byte trainer's gradient norm bounded).
 
 ## GPU A/B (queued)
 
