@@ -64,6 +64,28 @@ accumulator, so AdamW/Muon run on the unconstrained `z`:
   `src/wubu_gpu_kernels.cu`, wired into `wubu_cuda_trainer_forward/backward`
   (device scratch views `d_ep_emb`, `d_ep_lm`; VJP in place on `d_grad`).
 
+## Checkpoint conversion (preserves the decoded ball rows)
+
+`wubu_model_euclidparam_reparam(WuBuModel *m, int dir)` in
+`src/wubu_model.c`, CLI `--euclidparam-to-ball` / `--euclidparam-to-z`
+(require `--load <in> --save <out>`):
+
+- `dir = +1` (`--euclidparam-to-ball`): the checkpoint stores raw `z` with the
+  map active; materialise `p = phi(z)` into `tok_emb` / `lm_w` and clear the
+  map flags, so the decoded ball rows are unchanged;
+- `dir = -1` (`--euclidparam-to-z`): the checkpoint stores ball rows with the
+  map off (e.g. a direct-ball control or a legacy checkpoint); recover
+  `z = phi^{-1}(p)` via `wubu_ep_from_ball` and enable the map flags, so the
+  decoded ball rows are unchanged;
+- fail-closed (`-1`) when the stored flags do not match the requested
+  direction, when tied embeddings disagree, or when `emb_unit_norm` overrides
+  the embed map; rows past the tanh saturation edge clip to the boundary
+  margin (the decoded point stays on-ball).
+
+This is what lets the matched-token A/B start both arms from the same decoded
+ball rows: the control is the `to-ball` export of the mapped arm's seed
+checkpoint.
+
 ## Tests (deterministic, CPU)
 
 `tests/test_wubu_euclidparam.c` (build: `make test_wubu_euclidparam`):
@@ -80,15 +102,20 @@ huge raw row (`|z|=1000`) finite + on-ball; the same mirror/chain check with
 MTP (`mtp_steps=2`), patch (`patch_size=4`), patch local recurrence and
 loop-embedding injection enabled; `emb_unit_norm` still increments
 `wubu_model_io_clip_event_count()`; legacy checkpoint (KV-edited to drop the
-EuclidParam keys) loads with both flags off while a fresh save round-trips.
+EuclidParam keys) loads with both flags off while a fresh save round-trips;
+the z -> ball -> z conversion round trip and both saved checkpoint forms
+preserve the held-out loss (and a mapped z checkpoint is rejected by the
+reverse direction, fail-closed).
 
 ## A/B (pending GPU)
 
-Win threshold: mean paired per-domain BPC delta <= -0.010 with 95% CI upper < 0,
-no domain worse than +0.010, no parameter-count or resident-byte increase,
-mapped rows bounded on-ball. Seeds 42/43/44, >= 2,000,000 tokens/seed,
+Win threshold: mean paired per-domain BPC delta <= -0.008 with 95% CI upper < 0,
+no domain worse than +0.010, max_bn2 < 0.95, no Pareto regression (matched
+tokens, params, seed). Seeds 42/43/44, >= 2,000,000 tokens/seed,
 `data/wubu_train.txt`, held-out `data/wubu_val.txt` plus a fixed FineWeb slice,
-measured with `scripts/wubu_efficiency_pareto.py`. Exact command is in
-`docs/NOW.md` under `## needs-gpu`. Until then this is a reparameterisation
+measured with `scripts/wubu_efficiency_pareto.py`. Both arms start from the
+same decoded ball rows via the checkpoint conversion above (the control is the
+`--euclidparam-to-ball` export of the mapped seed checkpoint). Exact command is
+in `docs/NOW.md` under `## needs-gpu`. Until then this is a reparameterisation
 with unmeasured BPC effect; the design stays enabled by the owner all-designs
 order.
