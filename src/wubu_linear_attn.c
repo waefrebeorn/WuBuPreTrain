@@ -200,7 +200,7 @@ int wubu_linear_attn_step(const WuBuLinearAttnShape *sh,
 {
     if (!la_shape_ok(sh) || !st || !q || !k || !v || !y) return -1;
     if (st->D != sh->D || st->H != sh->H || st->DH != sh->DH) return -1;
-    const size_t D = sh->D, H = sh->H, DH = sh->DH;
+    const size_t H = sh->H, DH = sh->DH;
     const double eps = (double)sh->eps;
     for (size_t h = 0; h < H; h++) {
         const size_t base = h * DH;
