@@ -21,6 +21,8 @@ Hyperbolic KV cache (`--hyperbolic-kv-cache`, default off; control `--hyperbolic
 
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Fibonacci F-matrix butterfly mixer (`--fmatrix-mix`, ALL-ON default, CPU+CUDA, fixed orthogonal 2x2 pair mixer replacing one block's output projection, zero-init residual gate, Gate FO): [`docs/FMATRIX_MIX.md`](docs/FMATRIX_MIX.md); GPU A/B queued in `docs/NOW.md` `## needs-gpu`.
+
 Readout backward (2027-01-02): the backward pass now reverses the forward readout order, going through the Möbius translation before the ball-VAE bottleneck. Previously the Möbius readout gradient was about 20 times too small on a tiny finite-difference fixture. Gate GI runs tests/test_mobius_vae_backward.c. The test_continual_train reference values are updated for the in-ball geodesic readout and calibrated ball-InfoNCE weight, with unchanged tolerances and all designs ON.
 Gate GK (learnable level descriptor/spread) is registered in the header-check manifest, GATE_ORDER, SCHEDULE_ORDER and GATE_DEPS, consistent with the other folded gradient gates.
 
