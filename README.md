@@ -1158,6 +1158,7 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: fused 2x2 complex block GEMM for the attention query projection (`--complex-block`, ALL-ON default, CPU+CUDA, Gate FP parity vs the real 4x4 control, GPU A/B queued): [docs/COMPLEX_BLOCK_GEMM.md](docs/COMPLEX_BLOCK_GEMM.md).
 
 - 2027-01-02: Gate FP hardened: independent 4x4 control table (not the shared expand helper), loss-changing forward-wire assertion, control-arm/legacy-KV/CLI `--complex-block 0` and `--no-complex-block` coverage (50 checks).
+- 2027-01-02: Gate D16 green: `wubu_count_params` resolves the same derived layout defaults as `wubu_init` (ssm_mask -> attn_window, mla_rank -> attn_window/rope dim), and the 1.2M/8M scaling configs were recalibrated to L=5 d=128 ff=208 (1,256,360) and L=12 d=224 ff=256 (8,012,591) inside the unchanged bands ([docs/CPU_TRAINING_SPEEDUP.md](docs/CPU_TRAINING_SPEEDUP.md)).
 
 - 2027-01-02: folded into main: swarm-l499-port-9c31065b, swarm-l491-wizard-distill-allon-rollback-fix.
 

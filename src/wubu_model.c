@@ -3304,6 +3304,39 @@ static int wubu_patch_enabled(const WuBuConfig *cfg)
     return cfg && (cfg->patch_size > 1u || cfg->patch_mode == 1u);
 }
 
+/* Derived config fields that determine the weight layout. wubu_init resolves
+ * these during sanitisation; wubu_count_params must apply the same resolution
+ * so the reported parameter count matches the model wubu_init allocates
+ * (e.g. a preset with ssm_mask set and attn_window 0 grows attention weights). */
+static void resolve_layout_defaults(WuBuConfig *cfg)
+{
+    if (cfg->ssm_mask != 0u) {
+        const uint32_t lim = (cfg->n_layers < 32u) ? cfg->n_layers : 32u;
+        if (lim < 32u) cfg->ssm_mask &= ((1u << lim) - 1u);
+        if (cfg->attn_window == 0u)
+            cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
+    }
+    if (cfg->mla_rank > 0u) {
+        if (cfg->mla_rank > cfg->d_model) cfg->mla_rank = cfg->d_model;
+        if (cfg->attn_window == 0u) cfg->attn_window = cfg->ctx_len;
+        if (cfg->attn_window == 0u) cfg->attn_window = 1u;
+        uint32_t dh = cfg->d_model / cfg->n_heads;
+        if (dh == 0u) dh = 1u;
+        if (cfg->mla_rope_dim == 0u) {
+            uint32_t rr = cfg->mla_rank / 2u;
+            rr &= ~1u;
+            if (rr < 2u) rr = 2u;
+            if (rr > dh) rr = dh;
+            cfg->mla_rope_dim = rr;
+        }
+        if (cfg->mla_rope_dim > dh) cfg->mla_rope_dim = dh;
+        if ((cfg->mla_rope_dim & 1u) != 0u) cfg->mla_rope_dim &= ~1u;
+        if (cfg->mla_rope_dim < 2u) cfg->mla_rope_dim = 2u;
+    } else {
+        cfg->mla_rope_dim = 0u;
+    }
+}
+
 static size_t wubu_effective_patch_bytes(const WuBuConfig *cfg)
 {
     size_t P = (cfg->patch_size > 1u) ? (size_t)cfg->patch_size : 1u;
@@ -3740,6 +3773,7 @@ size_t wubu_count_params(const WuBuConfig *cfg)
     WuBuModel tmp;
     memset(&tmp, 0, sizeof(tmp));
     tmp.cfg = *cfg;
+    resolve_layout_defaults(&tmp.cfg);
     compute_layout(&tmp);
     return tmp.n_params;
 }
@@ -3835,34 +3869,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->cfg.ball_infonce_stride == 0u) m->cfg.ball_infonce_stride = 8u;
     if (m->cfg.ball_infonce_stride > (m->cfg.ctx_len > 0u ? m->cfg.ctx_len : 8u))
         m->cfg.ball_infonce_stride = (m->cfg.ctx_len > 0u) ? m->cfg.ctx_len : 8u;
-    if (m->cfg.ssm_mask != 0u) {
-        const uint32_t lim = (m->cfg.n_layers < 32u) ? m->cfg.n_layers : 32u;
-        if (lim < 32u) m->cfg.ssm_mask &= ((1u << lim) - 1u);
-        if (m->cfg.attn_window == 0u)
-            m->cfg.attn_window = (m->cfg.ctx_len > 0u) ? m->cfg.ctx_len : 1u;
-    }
     if (m->cfg.muon_curv <= 0.0f && m->cfg.d_model > 0u) {
         m->cfg.muon_curv = 1.0f / (8.0f * (float)m->cfg.d_model);
     }
-    if (m->cfg.mla_rank > 0u) {
-        if (m->cfg.mla_rank > m->cfg.d_model) m->cfg.mla_rank = m->cfg.d_model;
-        if (m->cfg.attn_window == 0u) m->cfg.attn_window = m->cfg.ctx_len;
-        if (m->cfg.attn_window == 0u) m->cfg.attn_window = 1u;
-        uint32_t dh = m->cfg.d_model / m->cfg.n_heads;
-        if (dh == 0u) dh = 1u;
-        if (m->cfg.mla_rope_dim == 0u) {
-            uint32_t rr = m->cfg.mla_rank / 2u;
-            rr &= ~1u;
-            if (rr < 2u) rr = 2u;
-            if (rr > dh) rr = dh;
-            m->cfg.mla_rope_dim = rr;
-        }
-        if (m->cfg.mla_rope_dim > dh) m->cfg.mla_rope_dim = dh;
-        if ((m->cfg.mla_rope_dim & 1u) != 0u) m->cfg.mla_rope_dim &= ~1u;
-        if (m->cfg.mla_rope_dim < 2u) m->cfg.mla_rope_dim = 2u;
-    } else {
-        m->cfg.mla_rope_dim = 0u;
-    }
+    resolve_layout_defaults(&m->cfg);
     if (m->cfg.curv_moe_experts > 0u) {
         if (m->cfg.curv_moe_experts < 2u) return -1;
         if (m->cfg.curv_moe_hidden > 0u) {
