@@ -32,7 +32,7 @@ Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, on by default; CPU+CUDA curvature gradient, shared YaRN frequency helper, fail-closed checkpoint field check; matched-token GPU A/B kept as reported): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
-Power-tower iterated-log radial positional encoding (`--radial-tower 1`, default ON per all-designs-on; `2` = learned positional-embedding control, `0` = off; CPU+CUDA backward, checkpoint serialization, Gate FN, GPU A/B queued): [`docs/RADIAL_TOWER.md`](docs/RADIAL_TOWER.md).
+Power-tower iterated-log radial positional encoding (`--radial-tower 1`, default ON per all-designs-on; `2` = learned positional-embedding control, `0` = off; CPU+CUDA backward, streaming positions clamp to `ctx_len-1`, legacy checkpoints without the KV load with it off, checkpoint serialization, Gate FN, GPU A/B queued): [`docs/RADIAL_TOWER.md`](docs/RADIAL_TOWER.md).
 
 - **E/H product head split A/B (invalidated, G1)** — [`docs/PRODUCT_HEAD_SPLIT_AB.md`](docs/PRODUCT_HEAD_SPLIT_AB.md): the reported +5.56 BPC negative is invalid (Euclidean heads used the Poincare scale, `c_h=1e-9` was hardcoded, split arms corrupted curvature gradients, `--product-head-split 0` could not reset a resumed split); fixed with configurable `product_euc_curv`, GPU rerun queued in `docs/NOW.md`.
 

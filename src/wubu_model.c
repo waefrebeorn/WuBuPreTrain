@@ -18238,6 +18238,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_ball_hops_kv = false;
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
+    bool     has_radial_tower_kv = false;
     bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
@@ -18453,7 +18454,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("lm_rank"))               cfg.lm_rank               = u;
                 else if (!override_cfg && MATCH_KEY("loop_attn_res"))         cfg.loop_attn_res         = u;
                 else if (!override_cfg && MATCH_KEY("emb_unit_norm"))         cfg.emb_unit_norm         = u;
-                else if (!override_cfg && MATCH_KEY("radial_tower"))          cfg.radial_tower          = u;
+                else if (!override_cfg && MATCH_KEY("radial_tower"))          { cfg.radial_tower          = u; has_radial_tower_kv = true; }
                 else if (!override_cfg && MATCH_KEY("radial_tower_levels"))   cfg.radial_tower_levels   = u;
                 else if (!override_cfg && MATCH_KEY("bigram_emb"))            cfg.bigram_emb            = u;
                 else if (!override_cfg && MATCH_KEY("ngram_buckets"))         { cfg.ngram_buckets         = u; has_ngram_buckets = true; }
@@ -18681,6 +18682,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
          * checkpoints.  New saves always write both keys. */
         if (!has_euclidparam_embed_kv) cfg.euclidparam_embed = 0u;
         if (!has_euclidparam_readout_kv) cfg.euclidparam_readout = 0u;
+        /* Pre-radial checkpoints lack the radial_tower KV: keep them with the
+         * feature off so their function is unchanged instead of enabling a
+         * randomly initialized radial projection.  New saves always write it. */
+        if (!has_radial_tower_kv) cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
         if (!has_ball_hops_kv) {
             cfg.ball_hops = 0u;
             cfg.ball_hop_window = 0u;

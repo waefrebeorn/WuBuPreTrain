@@ -916,6 +916,7 @@ __global__ void wubu_t_radial_add_kernel(const float *proj, const float *pos_tab
         size_t t = idx / D;
         size_t j = idx % D;
         size_t pos = t % seq;
+        if (ctx > 0u && pos >= ctx) pos = ctx - 1u;
         float r = (ctx > 0u) ? ((float)pos / (float)ctx) : 0.0f;
         float acc = 0.0f;
         for (size_t k = 0; k < levels; k++) {
@@ -945,6 +946,7 @@ __global__ void wubu_t_radial_proj_bwd_kernel(const float *proj, const float *po
         double acc = 0.0;
         for (size_t t = 0; t < rows; t++) {
             size_t pos = t % seq;
+            if (ctx > 0u && pos >= ctx) pos = ctx - 1u;
             float s;
             if (mode == 2) {
                 size_t row = (ctx > 0u && pos >= ctx) ? (ctx - 1u) : pos;
