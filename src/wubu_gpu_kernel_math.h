@@ -1456,6 +1456,15 @@ WUBU_KMATH_QUAL double wubu_kmath_ball_contract_bwd(double grad, double coord,
     return scale * (grad - u * udot);
 }
 
+/* Entailment-cone pair-gradient norm cap (shared by the CUDA/HIP kernel and
+ * the CPU reference). Returns 1.0 when the cap is disabled or not exceeded. */
+WUBU_KMATH_QUAL double wubu_kmath_entail_cone_cap_scale(double grad_norm2,
+                                                        double grad_cap)
+{
+    if (!(grad_cap > 0.0) || !(grad_norm2 > grad_cap * grad_cap)) return 1.0;
+    return grad_cap / sqrt(grad_norm2);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Host row-level drivers (parity gate only; never compiled into device code) */
 /* ------------------------------------------------------------------------- */

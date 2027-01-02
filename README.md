@@ -991,6 +991,7 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l278-all-designs-runtime-compose-fix, swarm-l294-beast-box-absorb-fix.
 - 2027-01-01: entailment-cone per-pair gradient norm cap (`--entail-cone-grad-cap`, default 10, CPU+CUDA) bounds the singular cone gradient; all-on raw byte training stays finite (test_entail_cone 43/0, test_byte_patch bounded-gn check).
+- 2027-01-01: entailment-cone cap follow-up — pre-cap checkpoint fingerprint fallback (no more rc -6 for non-default weight/aperture), max_grad_norm per-step guard, norm-based cap test, and CUDA cap parity test (`docs/ENTAILMENT_CONE.md`).
 
 - 2027-01-01: folded into main: swarm-l279-math-ball-contrastive-infonce-loss-fix, swarm-l294-beast-box-absorb-fix, swarm-l277-math-entailment-cone-aux-loss-fix, swarm-l254-audit-P-1798733143.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.

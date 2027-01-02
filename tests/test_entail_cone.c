@@ -227,12 +227,60 @@ static void test_span_support(void)
 static void test_gradient_bound(void)
 {
     /* The cone loss is direction-only, so its gradient diverges like
-     * 1/||h|| and 1/||p-q||. Near-identical tiny span means used to blow the
-     * pair gradient to ~1e4-1e6 and spike the all-on raw byte trainer
-     * (gn 3 -> 5e5 by step 180). The config cap must bound it. */
+     * 1/||h|| and 1/||p-q||: near-coincident span means used to blow the pair
+     * gradient to ~1e4-1e6 and spike the all-on raw byte trainer
+     * (gn 3 -> 5e5 by step 180). The cap must bound the pair-gradient NORM
+     * and cap=0 must disable it exactly. */
+    enum { D = 8 };
+    float par[D] = { 0.0063f, -0.0041f, 0.0022f, 0.0055f,
+                     -0.0010f, 0.0031f, 0.0061f, -0.0052f };
+    float ch[D]  = { 0.0064f, -0.0040f, 0.0023f, 0.0054f,
+                     -0.0011f, 0.0030f, 0.0062f, -0.0051f };
+    float gp[D], gq[D], gp_cap[D], gq_cap[D], gp_ref[D], gq_ref[D];
+    const double cap = 10.0;
+    double loss0 = wubu_entail_cone_pair_loss_grad_capped(
+        1.0, 0.5, D, par, ch, gp, gq, 0.0);
+    double norm0 = 0.0, norm_cap = 0.0;
+    for (int i = 0; i < D; i++)
+        norm0 += (double)gp[i] * (double)gp[i] + (double)gq[i] * (double)gq[i];
+    norm0 = sqrt(norm0);
+    CHECK(loss0 > 0.0, "pair fixture must violate the cone (loss=%.6g)", loss0);
+    CHECK(norm0 > 4.0 * cap,
+          "pair fixture must exercise the cap (uncapped norm=%.6g)", norm0);
+
+    double loss_cap = wubu_entail_cone_pair_loss_grad_capped(
+        1.0, 0.5, D, par, ch, gp_cap, gq_cap, cap);
+    for (int i = 0; i < D; i++)
+        norm_cap += (double)gp_cap[i] * (double)gp_cap[i] +
+                    (double)gq_cap[i] * (double)gq_cap[i];
+    norm_cap = sqrt(norm_cap);
+    CHECK(loss_cap == loss0, "cap must not change the pair loss (%.9g vs %.9g)",
+          loss_cap, loss0);
+    CHECK(norm_cap <= cap * (1.0 + 1e-6),
+          "capped pair gradient norm must be <= cap %.3g (got %.6g)",
+          cap, norm_cap);
+    CHECK(norm_cap < 0.5 * norm0,
+          "cap must shrink the pair gradient norm (%.6g -> %.6g)",
+          norm0, norm_cap);
+
+    /* cap = 0 must reproduce the uncapped pair gradient bit-for-bit. */
+    double loss_ref = wubu_entail_cone_pair_loss_grad(1.0, 0.5, D, par, ch,
+                                                       gp_ref, gq_ref);
+    double max_diff = 0.0;
+    for (int i = 0; i < D; i++) {
+        double dp = fabs((double)gp_ref[i] - (double)gp[i]);
+        double dq = fabs((double)gq_ref[i] - (double)gq[i]);
+        if (dp > max_diff) max_diff = dp;
+        if (dq > max_diff) max_diff = dq;
+    }
+    CHECK(loss_ref == loss0, "cap=0 must match the uncapped reference loss");
+    CHECK(max_diff == 0.0,
+          "cap=0 must disable the cap exactly (max diff=%.6g)", max_diff);
+
+    /* Sequence-level fixture: default cap shrinks the singular aux gradient
+     * and keeps it finite. */
     const char *doc = "# Root\n## Child A\n  - item one\n";
     size_t T = strlen(doc);
-    enum { D = 8 };
     float *xf = (float *)malloc(T * D * sizeof(float));
     float *dxf = (float *)calloc(T * D, sizeof(float));
     if (!xf || !dxf) {
@@ -284,8 +332,6 @@ static void test_gradient_bound(void)
     CHECK(max_capped < max_uncapped,
           "cap must shrink the singular gradient (%.6g -> %.6g)",
           max_uncapped, max_capped);
-    CHECK(max_capped <= 1.0,
-          "capped gradient magnitude must stay bounded (max=%.6g)", max_capped);
     free(xf);
     free(dxf);
 }
@@ -391,6 +437,149 @@ static void test_checkpoint_roundtrip(void)
     wubu_free(&m);
 }
 
+static uint64_t ec_fnv1a_update(uint64_t h, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+typedef struct {
+    char     magic[8];
+    uint32_t n_kv;
+    uint32_t n_tensors;
+    uint64_t step;
+    uint64_t tokens_seen;
+    double   best_val_bpc;
+    double   last_train_loss;
+    uint64_t fnv1a_checksum;
+} EcCkptHdr;
+
+static uint32_t ec_crc32c(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0x82F63B78u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return ~crc;
+}
+
+static int ec_rewrite_cfg_hash(const char *path, uint64_t new_hash)
+{
+    FILE *f = fopen(path, "r+b");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long fsz = ftell(f);
+    if (fsz < (long)sizeof(EcCkptHdr)) { fclose(f); return -1; }
+    rewind(f);
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    if (!raw) { fclose(f); return -1; }
+    if (fread(raw, 1, (size_t)fsz, f) != (size_t)fsz) {
+        free(raw); fclose(f); return -1;
+    }
+    EcCkptHdr hdr;
+    memcpy(&hdr, raw, sizeof(hdr));
+    uint8_t *payload = raw + sizeof(EcCkptHdr);
+    size_t payload_len = (size_t)fsz - sizeof(EcCkptHdr);
+    size_t pos = 0u;
+    size_t cfg_val_off = SIZE_MAX;
+    size_t section_val_off = SIZE_MAX;
+    for (uint32_t i = 0u; i < hdr.n_kv; i++) {
+        if (pos + 12u > payload_len) break;
+        uint32_t klen = 0u, vtype = 0u, vlen = 0u;
+        memcpy(&klen, payload + pos, 4u); pos += 4u;
+        if (pos + (size_t)klen + 8u > payload_len) break;
+        const char *key = (const char *)(payload + pos);
+        pos += (size_t)klen;
+        memcpy(&vtype, payload + pos, 4u); pos += 4u;
+        memcpy(&vlen, payload + pos, 4u); pos += 4u;
+        (void)vtype;
+        if (pos + (size_t)vlen > payload_len) break;
+        if (klen == 8u && memcmp(key, "cfg_hash", 8u) == 0 && vlen == 8u)
+            cfg_val_off = pos;
+        else if (klen == 13u && memcmp(key, "section_table", 13u) == 0 &&
+                 vlen == 80u)
+            section_val_off = pos;
+        pos += (size_t)vlen;
+    }
+    if (cfg_val_off == SIZE_MAX) { free(raw); fclose(f); return -1; }
+    memcpy(payload + cfg_val_off, &new_hash, 8u);
+    /* Re-sign the KV-prefix section CRC (section_table.sections[0].crc32c is
+     * at value offset 40) so the whole-file load still passes its CRC gate. */
+    if (section_val_off != SIZE_MAX && section_val_off < cfg_val_off) {
+        free(raw);
+        fclose(f);
+        return -1;
+    }
+    if (section_val_off != SIZE_MAX) {
+        uint32_t kv_crc = ec_crc32c(payload, section_val_off);
+        memcpy(payload + section_val_off + 40u, &kv_crc, 4u);
+    }
+    hdr.fnv1a_checksum = 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = ec_fnv1a_update(h, &hdr, sizeof(hdr));
+    h = ec_fnv1a_update(h, payload, payload_len);
+    hdr.fnv1a_checksum = h;
+    memcpy(raw, &hdr, sizeof(hdr));
+    rewind(f);
+    int ok = (fwrite(raw, 1, (size_t)fsz, f) == (size_t)fsz);
+    fclose(f);
+    free(raw);
+    return ok ? 0 : -1;
+}
+
+static void test_pre_cap_checkpoint_compat(void)
+{
+    /* A checkpoint saved before entail_cone_grad_cap joined the fingerprint
+     * hashed only entail_cone_weight/aperture in the entail branch. With
+     * non-default weight/aperture (like the roundtrip fixture) the current
+     * fingerprint differs, so load must still accept the pre-cap hash. */
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.entail_cone_weight = 0.37f;
+    cfg.entail_cone_aperture = 0.23f;
+    cfg.entail_cone_grad_cap = 10.0f;
+    WuBuModel m;
+    if (wubu_init(&m, &cfg, 11u) != 0) {
+        CHECK(0, "pre-cap model init failed");
+        return;
+    }
+    cfg = m.cfg;
+    char path[] = "/tmp/test_entail_cone_precap_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { wubu_free(&m); CHECK(0, "mkstemp failed"); return; }
+    close(fd);
+    int saved = wubu_save(&m, path, false);
+    wubu_free(&m);
+    CHECK(saved == 0, "pre-cap checkpoint save failed");
+    if (saved != 0) { unlink(path); return; }
+
+    uint64_t new_fp = wubu_config_fingerprint(&cfg);
+    uint64_t old_fp = wubu_config_fingerprint_pre_entail_cap(&cfg);
+    CHECK(old_fp != new_fp,
+          "pre-cap fingerprint must differ for non-default weight/aperture");
+    CHECK(ec_rewrite_cfg_hash(path, old_fp) == 0, "cfg_hash rewrite failed");
+
+    WuBuModel loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    int rc = wubu_load(&loaded, path);
+    CHECK(rc == 0, "pre-cap checkpoint must load (rc=%d)", rc);
+    if (rc == 0) {
+        CHECK(fabsf(loaded.cfg.entail_cone_weight - 0.37f) < 1e-6f,
+              "pre-cap weight did not load (got %.9g)",
+              (double)loaded.cfg.entail_cone_weight);
+        CHECK(fabsf(loaded.cfg.entail_cone_aperture - 0.23f) < 1e-6f,
+              "pre-cap aperture did not load (got %.9g)",
+              (double)loaded.cfg.entail_cone_aperture);
+        wubu_free(&loaded);
+    }
+    unlink(path);
+}
+
 int main(void)
 {
     test_contract();
@@ -400,6 +589,7 @@ int main(void)
     test_gradient_bound();
     test_config_and_live_path();
     test_checkpoint_roundtrip();
+    test_pre_cap_checkpoint_compat();
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
