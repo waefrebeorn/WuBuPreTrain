@@ -150,16 +150,16 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Fix review findings: Average checkpoints on the geodesic/Einstein midpoint instead of Euclidean weight averaging
 - Fix review findings: Learnable level descriptor ld_i and spread parameter sigma_i as next-level context
-- Fix review findings: Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level (editing Makefile, README.md, docs/TANGENT_FLOW_FIELD.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Fix review findings: Intra-level tangent flow F_i(v) = v + MLP_i(v) inside each level
 - Fix review findings: Follow up Hermes: laptop-train (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernel_math.h)
 - Fold swarm-l226-sdft-continual into main
 - Fold swarm-l353-audit-V-1798799901 into main
-- Fix review findings: Learnable per-level scale s_i in the scale-aware exp/log maps (editing Makefile, README.md, docs/SCALE_AWARE_EXP.md, include/wubu_model.h, scripts/check_all_headers.sh)
-- Fix wizard_distill planted-rollback gate under all-on
+- Fix review findings: Learnable per-level scale s_i in the scale-aware exp/log maps
+- Fix wizard_distill planted-rollback gate under all-on (editing src/wubu_wizard_distill.c)
+- Anisotropic resonant gating of nested levels
+- Fix review findings: Add the owner Poincare-VAE KL and sampling contract as an optional latent bottleneck
 
 ## Recent results
-- swarm_l395_math_nest_power_tower_radial: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_radial_bpc unmeasured -> queued_needs-gpu (worker-reported)
-- swarm_l400_math_nest_projective_cascade_fix: GOAL G1 | OUTCOME win | METRIC cuda_backward_smem_shortfall_bytes_D64 768 -> 0 (worker-reported)
 - swarm_l387_math_slerp_checkpoint_interp_fix: GOAL G2 | OUTCOME neutral | METRIC test_wubu_quat_interp_failures_pre_fix 93 -> 0 (worker-reported)
 - swarm_l390_port_7af88810: GOAL G5 | OUTCOME win | METRIC cuda_build_errors 1 -> 0 (worker-reported)
 - swarm_l402_math_nest_fiber_connection_fix: GOAL G1 | OUTCOME win | METRIC connection_reviewer_defects 6 -> 0 (worker-reported)
@@ -168,3 +168,5 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l404_port_a0ce0944: GOAL G5 | OUTCOME win | METRIC merged-build-RC 2 -> 0 (worker-reported)
 - swarm_l409_math_hyperbolic_dropout: GOAL G1 | OUTCOME neutral | METRIC hyperbolic_dropout_gpu_ab not_run -> queued_needs-gpu (worker-reported)
 - swarm_l423_math_nest_phi_logcurv_schedule_fix: GOAL G1 | OUTCOME win | METRIC curv_sched_review_defects 5 -> 0 (worker-reported)
+- swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_agg_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l413_math_nest_spatiotemporal_dual_fix: GOAL G6 | OUTCOME win | METRIC g6_heldout_rel_mse_improvement invalid(train=eval) -> +0.0490 (CI [0.0214,0.0651]) (worker-reported)
