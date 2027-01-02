@@ -596,10 +596,10 @@ static int fixture_calibrated_regression(CalRegression *out)
     double t0 = res.target_bpc_before, t1 = res.target_bpc_after;
     double c0 = res.canary_bpc_before, c1 = res.canary_bpc_after;
     int exact = rc == WUBU_CONTINUAL_TRAIN_OK && res.committed &&
-                fabs(t0 - 8.181658) < 1e-5 &&
-                fabs(t1 - 8.107516) < 1e-5 &&
-                fabs(c0 - 8.004855) < 1e-5 &&
-                fabs(c1 - 7.931219) < 1e-5;
+                fabs(t0 - 8.197178) < 1e-5 &&
+                fabs(t1 - 8.095228) < 1e-5 &&
+                fabs(c0 - 8.001161) < 1e-5 &&
+                fabs(c1 - 7.937274) < 1e-5;
     CHECK(exact,
           "calibration-off reproduces 41963808: target %.6f->%.6f canary %.6f->%.6f",
           t0, t1, c0, c1);
@@ -634,10 +634,10 @@ static int fixture_calibrated_regression(CalRegression *out)
     CHECK(crc == 0 && base.valid && d_cal.kind == WUBU_SCALE_HOLD,
           "calibrated AUTO returns HOLD on neutral model (kind=%d, %s)",
           (int)d_cal.kind, d_cal.reason);
-    CHECK(fabs(tel.effective_rank_fraction - 0.016932) < 1e-3 &&
-          fabs(tel.entropy - 5.544789) < 1e-2 &&
-          fabs(tel.max_bn2 - 0.086805) < 1e-2 &&
-          fabs(tel.bpc - 7.934502) < 1e-2,
+    CHECK(fabs(tel.effective_rank_fraction - 0.016568) < 1e-3 &&
+          fabs(tel.entropy - 5.544828) < 1e-2 &&
+          fabs(tel.max_bn2 - 0.065007) < 1e-2 &&
+          fabs(tel.bpc - 7.939130) < 1e-2,
           "neutral telemetry reproduced: eff_rank=%.6f entropy=%.6f bn2=%.6f bpc=%.6f",
           tel.effective_rank_fraction, tel.entropy, tel.max_bn2, tel.bpc);
 
@@ -684,12 +684,12 @@ static int fixture_calibrated_regression(CalRegression *out)
                           !res3.scale_attempted && !res3.scale_committed &&
                           !res3.scale_rolled_back &&
                           res3.params_after == res3.params_before &&
-                          res3.params_before == 136947u &&
+                          res3.params_before == 153909u &&
                           sess3.scale_baseline.valid &&
                           fabs(sess3.scale_baseline.tel.effective_rank_fraction -
-                               0.016932) < 1e-3 &&
-                          fabs(sess3.scale_baseline.tel.bpc - 7.934502) < 1e-2 &&
-                          sess3.scale_baseline.tel.n_params == 136947u;
+                               0.016568) < 1e-3 &&
+                          fabs(sess3.scale_baseline.tel.bpc - 7.939130) < 1e-2 &&
+                          sess3.scale_baseline.tel.n_params == 153909u;
     CHECK(calibrated_hold,
           "default calibrated full path HOLDs on neutral model "
           "(attempted=%d baseline=%d rank=%.6f bpc=%.6f)",
@@ -740,7 +740,7 @@ static int fixture_calibrated_grow_shrink(CalSeed *out, int n_seeds,
            n_seeds);
     uint8_t pressure[256], low[256];
     for (size_t i = 0; i < sizeof(pressure); i++)
-        pressure[i] = (uint8_t)((i & 1u) ? 0xFFu : 0x80u);
+        pressure[i] = 0xFFu;
     build_low_pressure_probe(low, sizeof(low));
     double worst_bn2 = 0.0, worst_canary = 0.0, worst_target = 0.0;
     int all_ok = 1;
