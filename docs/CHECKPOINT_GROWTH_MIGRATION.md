@@ -76,6 +76,15 @@ fine.  `wubu_load_from_buffer` now also accepts the pre-hops fingerprint
 pre-MLA / pre-SSM fallbacks.  `tests/test_ckpt_grow_migrate.py` pins that an
 eval of a checkpoint rewritten to the pre-hops hash loads and scores.
 
+## Pre-entail-cap config fingerprint fallback
+
+`9e024e2` added `entail_cone_grad_cap` to the fingerprint's entail branch.
+Pre-cap checkpoints with non-default `entail_cone_weight`/`aperture` now hashed
+a different value and failed closed with rc `-6`.  `wubu_load_from_buffer`
+now also accepts `wubu_config_fingerprint_pre_entail_cap()` (the entail branch
+hashing only weight/aperture); `tests/test_entail_cone.c` rewrites a saved
+checkpoint to that hash and asserts it loads.
+
 The live deployment script `live.sh` no longer discards evaluation output: the
 full eval output and exit code are kept beside each score (m_a / m_a.rc ...),
 timeouts (`rc=124`) are logged as timeouts and do not mark a tip incompatible,

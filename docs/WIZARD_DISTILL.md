@@ -47,7 +47,12 @@ The module builds directly on existing primitives:
    (`adv_scale`, `advantage_eps`).
 4. **Blended objective** — the geodesic weight-space term (`geo_weight`) and
    the logit KL term (`kl_weight`) are combined per step, with warmup+cosine
-   learning rate and a ball-interior guard on every Adam commit.
+   learning rate and a ball-interior guard on every Adam commit. When the
+   all-design ball-VAE + geodesic readout pushes the shared token table to the
+   `bn2_max` boundary, the guard projects the offending embedding rows back
+   inside the interior ball and keeps the rest of the update instead of
+   discarding the whole step (which used to freeze the run and leak the
+   rejected candidate norm into `max_bn2`).
 5. **Rollback paths** — two independent bit-exact snapshots protect the best
    measured state. The pre-merge weights are snapshotted before donor
    grafting; if held-out BPC regresses past `rollback_bpc_tol`, the snapshot
@@ -161,10 +166,30 @@ curvature parameter). Before the fix Gate AJ was `status=-1`,
 `agreement=0.1595`, `cont=0.1875`; with the fix it reported `status=0`,
 `agreement=1.0000`, `bpc_gain=3.6976`, `bpc_gap=0.0023`, `cont=1.0000`.
 Later all-on changes (2027-01-01) made the teacher learn faster than the
-student: at the synced tip Gate AJ measures `agreement=0.4529`,
-`cont=0.5156` (student 4.25 BPC vs teacher 4.12 after 600 distill steps;
-after 1200 steps the student passes the teacher at 3.00 vs 4.10 BPC and so
-disagrees more).
+student: at the synced tip Gate AJ briefly measured `agreement=0.4529`,
+`cont=0.5156` (student 4.25 BPC vs teacher 4.12 after 600 distill steps).
+After the all-on forward/backward fixes landed (2027-01-02) Gate AJ is green
+again with every design on: `status=0`, `agreement=1.0000`, `cont=1.0000`,
+`bpc_gain=3.7931`, `bpc_gap=-0.0042` (student 4.2736 vs teacher 4.2778),
+`merge_bpc_delta=-0.0004`, `max_bn2=0.4019`, sniff regression `0.0000` pp
+(measured at `41d8877a`).
+
+The planted warm-start rollback fixture also exercises the geodesic
+absorption path (`geo_weight` default on): it distils on a constant-byte
+poisoned corpus so the update really regresses, and the post-merge snapshot
+is restored bit-exactly (`distill_rollback_triggered=1`,
+`distill_rollback_bytes_differ=0`, `distill_bpc_delta=0.0`).
+`./test_wizard_distill` is `37 passed, 0 failed` with all designs on at
+`41d8877a`.
+
+Open interaction (2027-01-02): the ball-VAE merge (`e448d073`, tip `aab343e2`)
+makes the full-recipe fixture abort at the interior-ball guard: the trained
+teacher's reported `max_bn2 = 0.8134` exceeds the `bn2_max = 0.80` default
+(with `--ball-vae-weight 0` the recipe is green again, `agreement=1.0000`,
+`cont=1.0000`). The planted rollback fixture itself still passes. The ball-VAE
+latent is bounded by the Poincare ball (`c||z||^2 < 1`), so the `bn2_max`
+guard and the all-on ball-VAE design need to be reconciled (no gate was
+loosened here).
 
 ## Measured warm-start regression (before / after)
 

@@ -269,6 +269,10 @@ typedef struct WuBuConfig {
     /* Learned isometric SO(d) per-slot hidden transition (default 0 = off).
      * 1 = learned Householder/quaternion rotation, 2 = identity matched-param control. */
     uint32_t nest_transition;
+    /* Learnable level descriptor ld_i and spread sigma_i (WuBu_Nesting 3.2.7/3.2.8).
+     * 1 = on (default, all designs on), 2 = matched-parameter control (zero
+     * descriptor, constant sigma = 1). */
+    uint32_t nest_descriptor;
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -395,6 +399,8 @@ typedef struct WuBuModel {
     size_t         lo_nest_rot;
     /* Per-layer low-rank tangent flow parameters (SIZE_MAX when off) */
     size_t         lo_tangent_flow;
+    /* Per-layer level descriptor / spread parameter block (SIZE_MAX when off) */
+    size_t         lo_nest_desc;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */
@@ -447,6 +453,7 @@ typedef struct WuBuModel {
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
     size_t         off_geo_tau;          /* optional [1] log-temperature when geodesic_decode != 0 */
+    size_t         off_mobius_proj;      /* optional [D] Mobius translation of the ball readout */
     /* Lorentz readout mixture scalars (always allocated so A/B arms match parameter count) */
     size_t         off_lorentz_mix;      /* [1] mixture logit g = sigmoid(param) */
     size_t         off_lorentz_scale;    /* [1] multiplicative logit scale for the Lorentz branch */
@@ -670,6 +677,7 @@ typedef struct {
     double   curvatures[WUBU_MODEL_MAX_LAYERS];
     double   max_ball_norm2;
     double   last_grad_norm;
+    double   max_grad_norm;          /* largest pre-clip gradient norm over all steps */
     uint64_t escaped_ball_alarms;    /* W2500-2348: count of max_bn2 > 1.0 alarms */
     uint64_t attn_collapse_rows;     /* attention entropy rows below floor (CPU path) */
     bool     stopped_by_signal;      /* W2500-1769: true if SIGTERM/SIGINT drained loop cleanly */
@@ -909,6 +917,12 @@ double wubu_entail_cone_pair_loss_grad(double c, double aperture_override,
                                        size_t dim, const float *parent,
                                        const float *child, float *grad_parent,
                                        float *grad_child);
+double wubu_entail_cone_pair_loss_grad_capped(double c, double aperture_override,
+                                              size_t dim, const float *parent,
+                                              const float *child,
+                                              float *grad_parent,
+                                              float *grad_child,
+                                              double grad_cap);
 size_t wubu_hierarchy_span_pairs(const uint8_t *tokens, size_t seq_len,
                                  uint32_t *parent_start, uint32_t *parent_end,
                                  uint32_t *child_start, uint32_t *child_end,
@@ -1145,6 +1159,10 @@ typedef struct {
 
 /* W2500-1753 & W2500-2030: 64-bit FNV-1a config fingerprint */
 uint64_t wubu_config_fingerprint(const WuBuConfig *cfg);
+/* Fingerprint as hashed before entail_cone_grad_cap joined the entail branch
+ * (pre-9e024e2). Accepted at load so non-default weight/aperture checkpoints
+ * saved before the cap existed still load. */
+uint64_t wubu_config_fingerprint_pre_entail_cap(const WuBuConfig *cfg);
 /* Legacy fingerprint (pre mtp_tie_head/mtp_seq/ngram_buckets fields) for resuming
  * checkpoints written before those fields joined the fingerprint. New saves use
  * wubu_config_fingerprint(); genuine architecture mismatches still fail both. */

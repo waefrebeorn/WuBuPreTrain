@@ -140,5 +140,11 @@ Two issues blocked the merge with main and are fixed here:
 - `make -j2 wubu-fast`
 - `./scripts/check_all_headers.sh`
 - `make -j2 test_nest_rot`
+- Port merge (b04b6ea, swarm-l219-port-72a5557f) into main: conflicts in
+  `include/wubu_model.h`, `src/wubu_main.c` and `src/wubu_model.c` were unions
+  (shell ladder + curv-MoE + geo-audit + tangent flow alongside the nest
+  transition); build and header manifest pass. Under all-designs-on the
+  `nest_transition` default is on (the A/B numbers above are the recorded
+  default-off control result, not a keep/drop gate).
 - `gcc -O2 -std=c11 -Iinclude tests/test_nest_rot.c src/wubu_nest_rot.c -lm -o /tmp/test_nest_rot && /tmp/test_nest_rot`
 - `python3 scripts/wubu_nest_transition_ab.py --train ... --steps 1000 --batch 32 --workers 2 --scale tiny --seeds 42,43,44`

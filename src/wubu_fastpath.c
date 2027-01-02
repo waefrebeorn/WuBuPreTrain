@@ -556,6 +556,10 @@ WUBU_FP_TARGET_AVX2 static __m256d fp_exp256_pd(__m256d x)
     p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0));
     __m128i ni = _mm256_cvtpd_epi32(n);
     __m256i ne = _mm256_add_epi64(_mm256_cvtepi32_epi64(ni), _mm256_set1_epi64x(1023));
+    /* Match scalar fp_pow2_d: exponents below -1022 collapse to zero instead
+     * of wrapping the IEEE exponent field into a bogus value. */
+    __m256i epos = _mm256_cmpgt_epi64(ne, _mm256_setzero_si256());
+    ne = _mm256_and_si256(ne, epos);
     __m256d scale = _mm256_castsi256_pd(_mm256_slli_epi64(ne, 52));
     return _mm256_mul_pd(p, scale);
 }
@@ -1131,6 +1135,9 @@ WUBU_FP_TARGET_AVX512 static __m512d fp_exp512_pd(__m512d x)
     p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0));
     __m256i ni = _mm512_cvtpd_epi32(n);
     __m512i e = _mm512_add_epi64(_mm512_cvtepi32_epi64(ni), _mm512_set1_epi64(1023));
+    /* Match scalar fp_pow2_d: exponents below -1022 collapse to zero instead
+     * of wrapping the IEEE exponent field into a bogus value. */
+    e = _mm512_max_epi64(e, _mm512_setzero_si512());
     __m512d scale = _mm512_castsi512_pd(_mm512_slli_epi64(e, 52));
     return _mm512_mul_pd(p, scale);
 }

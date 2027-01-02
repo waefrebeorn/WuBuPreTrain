@@ -114,6 +114,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_shell_merge.c \
         src/wubu_nest_rot.c \
         src/wubu_tangent_flow.c \
+        src/wubu_nest_desc.c \
         src/wubu_register.c \
         src/wubu_tiling.c \
         src/wubu_space.c \
@@ -132,6 +133,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_pretrain.c \
         src/wubu_bench.c \
         src/wubu_ball_attn.c \
+        src/wubu_attn_entropy.c \
         src/wubu_multihop.c \
         src/wubu_omni.c \
         src/wubu_omni_canvas.c \
@@ -149,7 +151,6 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \
         src/wubu_kernels.c src/wubu_model.c src/wubu_mp2s_host.c src/wubu_lorentz_host.c \
-        src/wubu_attn_entropy_host.c \
         src/wubu_ball_ssm.c \
         src/wubu_riemann_opt.c \
         src/wubu_geo_audit.c \
@@ -282,7 +283,7 @@ TEST_EXTRA_SRCS := tests/arm3_self_teacher_primitives.c \
                    src/wubu_nemo_guard_eval.c \
                    src/wubu_curv_router.c
 
-TEST_SUITES := all_designs_on aether_sync geodesic_path curv_moe anti_larp arm3_self_teacher arm4_distill_first arm7_codec_canvas_gate ball_linsep ball_moe ball_ssm ball_ttc nest_rot bitball byte_patch curriculum dory_mother_seed \
+TEST_SUITES := all_designs_on aether_sync geodesic_path curv_moe block_probe anti_larp arm3_self_teacher arm4_distill_first arm7_codec_canvas_gate ball_linsep ball_moe ball_ssm ball_ttc nest_rot nest_desc bitball byte_patch curriculum dory_mother_seed \
               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train math_plato_distill \
               mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_tokens_rgb \
               omni_unify omni_world physics_scale physics_bidir_live plato_absorb riemann_opt mp2s loxorel huginn all_designs_compose llb geodesic_decode rlvr_kvfs_tool standards_gate wizard_distill \

@@ -81,7 +81,7 @@ the merge; the branch line count was 99):
 
 ## Honest status
 
-- Deterministic tests: PASS (99/99).
+- Deterministic tests: PASS (103/103).
 - Live CPU smoke: PASS (no NaN, finite loss, collapse count logged).
 - CUDA compile: PASS with nvcc (cu13, sm_75), `scripts/build_wubu_gpu.sh --mode cuda`
   rc 0; `scripts/wubu_gpu_link_check.sh` checked=18 unresolved=0. Device
@@ -92,4 +92,5 @@ the merge; the branch line count was 99):
   logits). The vector clamp is now -708 (normal range); the scalar path is
   unchanged and handles subnormals. The test passes with the guard and the
   gyromidpoint value aggregation both active.
+- CUDA compile on this host: PASS with CUDA 13.5 (`scripts/build_wubu_gpu.sh --mode cuda`, `scripts/wubu_gpu_link_check.sh`, 3 host symbols checked, 0 unresolved).
 - Held-out BPC delta: UNMEASURED.

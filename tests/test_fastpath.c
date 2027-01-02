@@ -488,6 +488,27 @@ static int test_bitball_dispatch(double *parity_out, double *act4_out,
 /* Unit-test entry                                                           */
 /* ------------------------------------------------------------------------- */
 
+static int check_softmax_underflow_parity(void)
+{
+    const size_t n = 8u;
+    double x[8] = { 0.0, -400.0, -600.0, -715.0, -720.0, -745.0, -800.0, -1.0e6 };
+    double sc[8], fu[8];
+    wubu_fastpath_set_forced_isa(WUBU_FASTPATH_SCALAR);
+    wubu_fastpath_softmax_f64(x, sc, n, NULL);
+    wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
+    wubu_fastpath_softmax_f64(x, fu, n, NULL);
+    double sum = 0.0, max_abs = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        if (!isfinite(fu[i]) || fu[i] < 0.0) return 0;
+        sum += fu[i];
+        double d = fabs(sc[i] - fu[i]);
+        if (d > max_abs) max_abs = d;
+    }
+    if (fabs(sum - 1.0) > 1e-12) return 0;
+    if (fabs(fu[0] - 1.0) > 1e-12) return 0;
+    return max_abs <= 1e-12;
+}
+
 static int unit_tests(void)
 {
     printf("=== WuBu fastpath unit tests ===\n");
@@ -516,6 +537,9 @@ static int unit_tests(void)
     CHECK(rep.max_rel <= 1e-6, "parity max_rel=%.3e > 1e-6", rep.max_rel);
     printf("scalar-vs-fused parity: PASS (shapes=%zu max_rel=%.3e nonfinite=0)\n",
            rep.shapes, rep.max_rel);
+    CHECK(check_softmax_underflow_parity(),
+          "softmax underflow exponent parity failed");
+    printf("softmax underflow exponent parity: PASS\n");
 
     double bb_par = 0.0, bb4 = 0.0, bb8 = 0.0;
     size_t packed = 0u, fp32 = 0u;

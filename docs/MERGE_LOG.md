@@ -225,6 +225,8 @@
 
 - 2026-12-31: folded into main: swarm-l210-ingest-any-fix.
 
+- 2026-12-31: folded into main: swarm-l194-math-nest-transition-core (e5999bb; conflicts unioned in wubu_model.h/main.c/model.c, wubu-fast + header gate green).
+
 - 2026-12-31: folded into main: swarm-l182-math-curvature-token-router.
 
 - 2026-12-31: folded into main: swarm-l225-gap-round-1.
@@ -318,6 +320,7 @@
 
 - 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
 
+- 2027-01-02: folded into main: swarm-l391-math-nest-descriptor-spread-fix (merge port; tangent-flow and nest-descriptor paths both kept; gates EH/EK/EL/EM/EN/EO registered).
 - 2027-01-02: folded into main: swarm-l394-math-nest-tangent-flow-fix, swarm-l408-port-bda5efe8, swarm-l397-math-ball-vae-kl-latent-fix.
 
 - 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
@@ -329,3 +332,15 @@
 - 2027-01-02: folded into main: carry/770b0f9989.
 
 - 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.
+
+- 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
+
+- 2027-01-02: folded into main: carry/78e60a0650.
+
+- 2027-01-02: folded into main: swarm-l454-port-b04b6ea4, swarm-l473-port-ed5ef936.
+
+- 2027-01-02: folded into main: swarm-l436-audit-CN-1798865816, swarm-l450-audit-X-1798869773, swarm-l453-port-91600886.
+
+- 2027-01-02: folded into main: swarm-l429-wizard-distill-allon-rollback, swarm-l455-port-f04bb42b-b2.
+
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
