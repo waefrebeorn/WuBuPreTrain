@@ -359,11 +359,51 @@ static void test_curv_moe_hidden(void)
     CHECK(wubu_validate_config(&bad, NULL, 0u) != 0,
           "curv_moe_hidden mismatch must fail validation");
 
+    WuBuModel badm;
+    memset(&badm, 0, sizeof(badm));
+    CHECK(wubu_init(&badm, &bad, 0xC0FFEEULL) != 0,
+          "wubu_init must reject d_ff != E*hidden");
+
+    /* Validation must catch an implied-width layout (hidden==0) whose d_ff
+     * cannot be split into E equal experts instead of failing in wubu_init. */
+    WuBuConfig indiv = cfg;
+    indiv.curv_moe_experts = 3u;
+    indiv.curv_moe_hidden = 0u;
+    indiv.d_ff = 32u;
+    CHECK(wubu_validate_config(&indiv, NULL, 0u) != 0,
+          "d_ff not divisible by curv_moe_experts must fail validation");
+
     WuBuModel m;
     memset(&m, 0, sizeof(m));
     int rc = wubu_init(&m, &cfg, 0xC0FFEEULL);
     CHECK(rc == 0, "curv_moe_hidden model init (%d)", rc);
     if (rc != 0) return;
+
+    /* The per-expert width must survive a checkpoint round trip: if the KV is
+     * dropped the reload silently falls back to d_ff/E and this fails. */
+    const char *ckpt = "/tmp/wubu_curv_moe_hidden_ckpt.wubu";
+    CHECK(wubu_save(&m, ckpt, false) == 0, "curv_moe_hidden checkpoint save");
+    WuBuModel r;
+    memset(&r, 0, sizeof(r));
+    int lrc = wubu_load(&r, ckpt);
+    CHECK(lrc == 0, "curv_moe_hidden checkpoint load (%d)", lrc);
+    if (lrc == 0) {
+        CHECK(r.cfg.curv_moe_hidden == 8u,
+              "curv_moe_hidden checkpoint KV round-trip (got %u)", r.cfg.curv_moe_hidden);
+        CHECK(r.cfg.curv_moe_experts == 4u && r.n_params == m.n_params,
+              "curv_moe_hidden checkpoint keeps the layout (E=%u params=%zu vs %zu)",
+              r.cfg.curv_moe_experts, r.n_params, m.n_params);
+        wubu_free(&r);
+        memset(&r, 0, sizeof(r));
+        CHECK(wubu_load_with_all_designs(&r, ckpt) == 0,
+              "curv_moe_hidden all-designs resume load");
+        CHECK(r.cfg.curv_moe_experts == 4u && r.cfg.curv_moe_topk == 2u &&
+              r.cfg.curv_moe_hidden == 8u,
+              "all-designs resume preserves curv_moe E/topk/hidden (E=%u topk=%u hidden=%u)",
+              r.cfg.curv_moe_experts, r.cfg.curv_moe_topk, r.cfg.curv_moe_hidden);
+        wubu_free(&r);
+    }
+    remove(ckpt);
 
     WuBuConfig implied = cfg;
     implied.curv_moe_hidden = 0u;

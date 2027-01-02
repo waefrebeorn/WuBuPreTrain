@@ -9381,6 +9381,15 @@ int main(int argc, char **argv)
                     ov.curv_moe_hidden = curv_moe_hidden;
                     ov.d_ff = (uint32_t)((size_t)ov.curv_moe_experts * (size_t)curv_moe_hidden);
                 }
+                if (has_ff && curv_moe_hidden == 0u && ov.curv_moe_hidden > 0u) {
+                    /* --ff on resume must keep d_ff == E*hidden: re-derive the
+                     * per-expert width from the new d_ff (or drop it when the
+                     * new width no longer divides evenly). */
+                    if (ov.curv_moe_experts >= 2u && (ov.d_ff % ov.curv_moe_experts) == 0u)
+                        ov.curv_moe_hidden = ov.d_ff / ov.curv_moe_experts;
+                    else
+                        ov.curv_moe_hidden = 0u;
+                }
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
                 if (lorentz_readout_flag) ov.lorentz_readout = 1u;

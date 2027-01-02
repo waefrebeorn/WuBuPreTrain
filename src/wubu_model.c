@@ -19599,8 +19599,12 @@ bool wubu_config_enable_all_designs(WuBuConfig *cfg)
     ENABLE_FIELD(hyp_rope,           def.hyp_rope           ? def.hyp_rope           : 1u);
     ENABLE_FIELD(layer_transport,    def.layer_transport    ? def.layer_transport    : 1u);
     ENABLE_FIELD(curv_router,        def.curv_router        ? def.curv_router        : 2u);
-    ENABLE_FIELD(curv_moe_experts,   def.curv_moe_experts   ? def.curv_moe_experts   : 2u);
-    ENABLE_FIELD(curv_moe_topk,      def.curv_moe_topk      ? def.curv_moe_topk      : 1u);
+    /* Enable the curv-MoE block only when it is off: a checkpoint saved with
+     * its own expert count/top-k keeps that layout on resume. */
+    if (cfg->curv_moe_experts < 2u)
+        ENABLE_FIELD(curv_moe_experts, def.curv_moe_experts ? def.curv_moe_experts : 2u);
+    if (cfg->curv_moe_topk == 0u)
+        ENABLE_FIELD(curv_moe_topk, def.curv_moe_topk ? def.curv_moe_topk : 1u);
     ENABLE_FIELD(curv_moe_euclid,    def.curv_moe_euclid);
     ENABLE_FIELD(shell_scale,        def.shell_scale);
     ENABLE_FIELD(lorentz_readout,    def.lorentz_readout    ? def.lorentz_readout    : 1u);
@@ -19731,14 +19735,27 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "d_ff=%u must be a multiple of 8", cfg->d_ff);
         return -10;
     }
-    if (cfg->curv_moe_hidden > 0u) {
-        if (cfg->curv_moe_experts < 2u ||
-            (size_t)cfg->curv_moe_hidden * (size_t)cfg->curv_moe_experts !=
-            (size_t)cfg->d_ff) {
+    if (cfg->curv_moe_experts > 0u) {
+        if (cfg->curv_moe_experts < 2u) {
             if (err_buf && err_cap > 0)
                 snprintf(err_buf, err_cap,
-                         "curv_moe_hidden=%u requires curv_moe_experts>=2 and d_ff == E*hidden (got E=%u d_ff=%u)",
-                         cfg->curv_moe_hidden, cfg->curv_moe_experts, cfg->d_ff);
+                         "curv_moe_experts=%u must be >= 2", cfg->curv_moe_experts);
+            return -20;
+        }
+        if (cfg->curv_moe_hidden > 0u) {
+            if ((size_t)cfg->curv_moe_hidden * (size_t)cfg->curv_moe_experts !=
+                (size_t)cfg->d_ff) {
+                if (err_buf && err_cap > 0)
+                    snprintf(err_buf, err_cap,
+                             "curv_moe_hidden=%u requires d_ff == E*hidden (got E=%u d_ff=%u)",
+                             cfg->curv_moe_hidden, cfg->curv_moe_experts, cfg->d_ff);
+                return -20;
+            }
+        } else if ((cfg->d_ff % cfg->curv_moe_experts) != 0u) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap,
+                         "d_ff=%u must be divisible by curv_moe_experts=%u",
+                         cfg->d_ff, cfg->curv_moe_experts);
             return -20;
         }
     }

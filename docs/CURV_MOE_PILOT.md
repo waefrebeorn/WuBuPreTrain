@@ -184,3 +184,29 @@ the lane: mean paired BPC delta (arm - dense) <= -0.010, 95% paired CI upper
 < 0, no domain worse than +0.010, expert load in `[0.5/E, 2.0/E]`, finite
 `max_bn2 < 0.95`, matched-compute Pareto win. Note the pilot script's built-in
 win flag uses the stricter -0.015 threshold; report both.
+
+## Review fixes (2027-01-02, lane `swarm-l613-math-curv-moe-live-ffn-fix`)
+
+- `--ff` on `--resume` used to leave `curv_moe_hidden` stale, so
+  `d_ff != E*hidden` failed in `wubu_validate_config`; the override now
+  re-derives `curv_moe_hidden = d_ff / E` (or clears it when the new width
+  does not divide by `E`, which validation then rejects).
+- `wubu_config_enable_all_designs` forced `curv_moe_experts=2`/`topk=1`, which
+  broke resume of any checkpoint saved with another expert count (E=4 with
+  `curv_moe_hidden` could not resume at all). The migration only fills in
+  `E`/`topk` when they are off, so an explicit layout survives resume.
+- `wubu_validate_config` now rejects `curv_moe_experts < 2` and
+  `d_ff % E != 0` for an implied-width partition (`hidden == 0`), so resize
+  and resume fail closed at validation instead of later in `wubu_init`.
+- Tests: `tests/test_all_designs_on.c` pins the KV round-trip, the all-designs
+  resume layout, the validation divisibility check and `wubu_init` rejection;
+  `tests/test_curv_moe_resume.py` (gate FD) exercises the CLI resume and
+  `--ff` override paths. Both fail on the pre-fix tree.
+
+Design note: `--curv-moe-hidden F` is strictly redundant with `--ff E*F`
+(it just overwrites `d_ff`), so the queued A/B measures the same MoE layout
+(`mice`, `--curv-moe-experts 4 --curv-moe-topk 2 --ff 128`) that the pilot
+table above already records as not a Pareto win (`mice − dense_total`
++0.0189 BPC, 95% CI [-0.0008, +0.0387]). Per the 2026-12-31 all-designs-on
+order the block stays ON by default; the A/B is reported honestly, not used
+as a keep/drop gate.
