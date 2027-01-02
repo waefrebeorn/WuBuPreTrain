@@ -104,6 +104,9 @@ typedef struct WuBuConfig {
     uint32_t hyp_rope;          /* 1 = curvature-aware Riemannian per-head RoPE (default 0, CLI --hyp-rope) */
     uint32_t radial_tower;      /* 0=off, 1=iterated-log radial feature, 2=learned positional control (CLI --radial-tower) */
     uint32_t radial_tower_levels;/* iterated-log depth K for the radial positional encoding (CLI --radial-tower-levels) */
+    uint32_t fmatrix_mix;       /* 0=off, 1=replace the chosen block's output projection with the fixed Fibonacci F-matrix butterfly (CLI --fmatrix-mix) */
+    uint32_t fmatrix_mix_block; /* physical block whose output projection the butterfly replaces (UINT32_MAX = last block) */
+    uint32_t fmatrix_mix_power; /* F-matrix power k applied by the butterfly (odd k -> F, even k -> I) */
     uint32_t mtp_steps;            /* default 1; 2..8 enables K-1 auxiliary MTP heads */
     float    mtp_weight;           /* default 0.3f */
     uint32_t patch_size;           /* default 1; 2..16 enables byte-to-patch Poincare nesting */
@@ -457,6 +460,7 @@ typedef struct WuBuModel {
     size_t         lo_w_hgate;          /* H * D when head_gate != 0 */
     size_t         lo_b_hgate;          /* H when head_gate != 0 */
     size_t         lo_vres_alpha;       /* 1 when value_res != 0 */
+    size_t         lo_fmatrix_gate;     /* 1 when fmatrix_mix != 0 (zero-init residual gate) */
     size_t         lo_res_ssm;          /* D when res_scale != 0 */
     size_t         lo_res_ffn;          /* D when res_scale != 0 */
     /* Byte-to-Patch Poincare nesting offsets (0 when patch_size <= 1) */

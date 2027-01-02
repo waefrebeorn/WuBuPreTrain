@@ -210,6 +210,7 @@ MANIFEST = {
         "wubu_wizard_shard.h",
         "wubu_wizard_trace_ingest.h",
         "wubu_wizard_train.h",
+        "wubu_fmatrix_mix.h",
     ],
     "regression_gates": [
         "A1",
@@ -366,6 +367,7 @@ MANIFEST = {
         "FP",
         "ES",
         "ET",
+        "EU",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
