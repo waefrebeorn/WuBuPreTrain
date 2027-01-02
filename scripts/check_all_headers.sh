@@ -192,6 +192,7 @@ MANIFEST = {
         "wubu_space.h",
         "wubu_speech_duplex.h",
         "wubu_sphere_layers.h",
+        "wubu_st_nest.h",
         "wubu_tangent_flow.h",
         "wubu_tiling.h",
         "wubu_vision.h",

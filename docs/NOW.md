@@ -186,6 +186,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l444_port_c17394ef: GOAL G5 | OUTCOME win | METRIC ckpt_load_entry_points_ok 0 -> 12 (worker-reported)
 - swarm_l479_port_b30301e6: GOAL G5 | OUTCOME win | METRIC merge_build_errors 8 -> 0 (worker-reported)
 - swarm_l509_port_f6393efd_b2: GOAL G5 | OUTCOME win | METRIC check_all_headers_exit_code 11 -> 0 (worker-reported)
+- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
+- swarm_l392_math_nest_spatiotemporal_dual: GOAL G6 | OUTCOME neutral | METRIC g6_next_frame_mse_control_vs_design 0.175043 -> 0.176616 (CPU synthetic slice, not a win; FD+serialization+param-match 18/18; real video/audio + GPU A/B queued under needs-gpu) (worker-reported)
+- swarm_l530_port_0d3929b0: GOAL G5 | OUTCOME win | METRIC link_undefined_symbols 5 -> 0 (merged 0d3929b0 with both behaviors: wubu_st_nest.c in SRCS, union TEST_SUITES, Gate EO+EJ, headers manifest sorted; make wubu-fast RC0; test_wubu_st_nest 18/18; test_omni_unify 208/0; check_all_headers.sh PASS 136) (worker-reported)
 
 ## needs-gpu
 
@@ -212,3 +215,21 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
 - swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
+- st-nest real-slice + CUDA parity + matched-token A/B (slot-22 lane, commit 6832f38 + wiring):
+  `./wubu_fast --omni-unify` (ST-NEST on=1) then build the GPU archive and run
+  `wubu_cuda_st_nest_level_fwd_f32` / `_bwd_f32` parity against `test_wubu_st_nest`
+  on the RTX 5050; then a matched-token A/B of the live trainer with
+  `st_nest=1` vs `st_nest=0` reporting per-domain val BPC (all val sets + fineweb),
+  params, resident/disk bytes, energy/token and latency/token.
+  Real held-out video/audio slice is not in the worktree (`data/` has only
+  `atlas/atlas.json`); place a slice and run the same G6 metric functions
+  (`wubu_st_nest_latent_bpc`, `wubu_st_nest_next_frame_mse/top1`).
+- swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
+- swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
+- swarm_l366_bytepatch_allon_diverge: GOAL G5 | OUTCOME win | METRIC bytepatch_raw_step1_grad_norm 1.36e13 -> 3.19 (worker-reported)
+- swarm_l370_math_ball_vae_kl_latent: GOAL G1 | OUTCOME neutral | METRIC ball_vae_gate_checks 0 -> 21 (21/21 pass; matched-token GPU A/B queued under docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l382_port_b78b7ab1: GOAL G5 | OUTCOME win | METRIC build_ok 0 -> 1 (worker-reported)
+- swarm_l287_hermes_8273324566: GOAL G4 | OUTCOME win | METRIC entail_cone_pair_grad_max 18.27 -> 0.64 (worker-reported)
+- swarm_l384_math_nest_boundary_relative_fix: GOAL G1 | OUTCOME win | METRIC nest_boundary_reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
+- swarm_l379_math_nest_fiber_connection: GOAL G1 | OUTCOME neutral | METRIC connection_fd_gate_checks 0 -> 1 (paired BPC A/B queued under needs-gpu) (worker-reported)

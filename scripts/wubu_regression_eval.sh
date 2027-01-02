@@ -5287,6 +5287,21 @@ gate_EJ() {
   fi
 }
 
+gate_EO() {
+  gate_begin EO local
+  local log="${GATE_TMP}/eo.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_wubu_st_nest >"$log" 2>&1 \
+     && ./test_wubu_st_nest >>"$log" 2>&1 \
+     && ! grep -q "^FAIL" "$log" \
+     && grep -q "\[ST-NEST\] .*checks passed" "$log"; then
+    gate_pass "Gate EO: dual-nested spatio-temporal WuBu nest forward/backward FD, matched-parameter control, serialization and G6 metrics" EO
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EO "Gate EO: spatio-temporal WuBu nest regression failed" E_ST_NEST
+  fi
+}
+
 gate_EF() {
   gate_begin EF local
   local log="${GATE_TMP}/fk.log"

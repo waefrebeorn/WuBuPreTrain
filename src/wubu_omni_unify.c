@@ -6,6 +6,7 @@
  * threshold, schedule and dimension is runtime-configurable.
  */
 #include "wubu_omni_unify.h"
+#include "wubu_st_nest.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -518,6 +519,7 @@ void wubu_omni_unify_default_cfg(WuBuOmniUnifyCfg *cfg)
     cfg->latency_max_barge_ms = 5000.0;
     cfg->latency_iters = 3u;
 
+    cfg->st_nest = 1;
     cfg->seed = 42u;
 }
 
@@ -4890,14 +4892,81 @@ int wubu_omni_live_init(WuBuOmniLiveHarness *h, const WuBuOmniUnifyCfg *cfg)
     wubu_omni_operating_point_reset(&h->op);
     wubu_omni_telemetry_reset(&h->telemetry);
     if (wubu_omni_stream_init(&h->stream, 1024u, 8192u) != 0) return -1;
+    h->st_nest_on = 0;
+    h->st_nest_state = NULL;
+    if (cfg->st_nest) {
+        WuBuSTNest *nest = (WuBuSTNest *)calloc(1u, sizeof(*nest));
+        if (nest) {
+            WuBuSTNestCfg scfg;
+            wubu_st_nest_cfg_default(&scfg, WUBU_ST_LIVE_DIM, WUBU_ST_LIVE_DIM);
+            scfg.seed = (uint64_t)cfg->seed + 17u;
+            if (wubu_st_nest_init(nest, &scfg) == 0) {
+                h->st_nest_state = nest;
+                h->st_nest_on = 1;
+            } else {
+                free(nest);
+            }
+        }
+    }
     return 0;
 }
 
 void wubu_omni_live_free(WuBuOmniLiveHarness *h)
 {
     if (!h) return;
+    if (h->st_nest_state) {
+        WuBuSTNest *nest = (WuBuSTNest *)h->st_nest_state;
+        wubu_st_nest_free(nest);
+        free(nest);
+    }
     wubu_omni_stream_free(&h->stream);
     memset(h, 0, sizeof(*h));
+}
+
+/* WuBu-S / WuBu-T side module: push a per-frame latent into the rolling frame
+ * window, encode s_t with WuBu-S and decode the next-frame latent prediction
+ * from the WuBu-T temporal context. */
+static void uf_st_nest_push(WuBuOmniLiveHarness *h, const float *latent,
+                            uint32_t dim)
+{
+    if (!h || !h->st_nest_on || !h->st_nest_state) return;
+    if (dim != WUBU_ST_LIVE_DIM) return;
+    if (h->st_nest_len == WUBU_ST_LIVE_FRAMES) {
+        memmove(h->st_nest_lat, h->st_nest_lat + WUBU_ST_LIVE_DIM,
+                (size_t)(WUBU_ST_LIVE_FRAMES - 1u) * WUBU_ST_LIVE_DIM * sizeof(float));
+        h->st_nest_len = WUBU_ST_LIVE_FRAMES - 1u;
+    }
+    memcpy(h->st_nest_lat + (size_t)h->st_nest_len * WUBU_ST_LIVE_DIM,
+           latent, WUBU_ST_LIVE_DIM * sizeof(float));
+    h->st_nest_len++;
+    h->st_nest_frames++;
+    if (h->st_nest_len < 2u) return;
+    WuBuSTNest *nest = (WuBuSTNest *)h->st_nest_state;
+    const uint32_t T = h->st_nest_len;
+    float pred[WUBU_ST_LIVE_FRAMES * WUBU_ST_LIVE_DIM];
+    float ctx[WUBU_ST_LIVE_FRAMES * 8u];
+    float sf[WUBU_ST_LIVE_FRAMES * 8u];
+    if (wubu_st_nest_forward(nest, h->st_nest_lat, T, sf, ctx, pred) != 0) return;
+    h->st_nest_pred_mse = wubu_st_nest_next_frame_mse(pred, h->st_nest_lat, T,
+                                                      WUBU_ST_LIVE_DIM);
+    {
+        const uint32_t cow = (nest->cfg.d_s < WUBU_ST_LIVE_CTX)
+                           ? nest->cfg.d_s : WUBU_ST_LIVE_CTX;
+        for (uint32_t d = 0u; d < cow; d++)
+            h->st_nest_ctx[d] = ctx[(size_t)(T - 1u) * nest->cfg.d_s + d];
+    }
+    h->st_nest_calls++;
+}
+
+int wubu_omni_live_st_nest_stats(const WuBuOmniLiveHarness *h,
+                                 uint32_t *frames_out, uint32_t *calls_out,
+                                 double *pred_mse_out)
+{
+    if (!h) return -1;
+    if (frames_out) *frames_out = h->st_nest_frames;
+    if (calls_out) *calls_out = h->st_nest_calls;
+    if (pred_mse_out) *pred_mse_out = h->st_nest_pred_mse;
+    return 0;
 }
 
 int wubu_omni_live_push_text(WuBuOmniLiveHarness *h,
@@ -4977,6 +5046,19 @@ int wubu_omni_live_push_zephyr(WuBuOmniLiveHarness *h,
                                     h->n_audio_items, 0, &h->stream);
     free(tile);
     if (np < 0) return -1;
+    /* Audio token frame -> WuBu-S latent -> WuBu-T temporal context. */
+    if (h->st_nest_on && n_samples > 0u) {
+        float lat[WUBU_ST_LIVE_DIM];
+        for (uint32_t b = 0u; b < WUBU_ST_LIVE_DIM; b++) {
+            size_t lo = n_samples * (size_t)b / WUBU_ST_LIVE_DIM;
+            size_t hi = n_samples * (size_t)(b + 1u) / WUBU_ST_LIVE_DIM;
+            double acc = 0.0;
+            size_t cnt = 0u;
+            for (size_t i = lo; i < hi; i++) { acc += (double)pcm[i]; cnt++; }
+            lat[b] = (cnt > 0u) ? (float)(acc / (double)cnt) : 0.0f;
+        }
+        uf_st_nest_push(h, lat, WUBU_ST_LIVE_DIM);
+    }
     h->n_audio_items++;
     (void)wubu_omni_telemetry_observe(&h->telemetry, WUBU_MOD_ZEPHYR_AUDIO,
                                       0.0, (size_t)np, 0.0,
@@ -4992,11 +5074,25 @@ int wubu_omni_live_push_video(WuBuOmniLiveHarness *h,
     size_t fsz = (size_t)height * width * 3u;
     for (uint32_t t = 0u; t < T; t++) {
         uint32_t span = h->next_span++;
-        int np = wubu_omni_patchify_rgb(&h->cfg.patch, frames + (size_t)t * fsz,
+        const uint8_t *frm = frames + (size_t)t * fsz;
+        int np = wubu_omni_patchify_rgb(&h->cfg.patch, frm,
                                         height, width, WUBU_MOD_VIDEO, span,
                                         h->n_video_items + t, (int32_t)t,
                                         &h->stream);
         if (np < 0) return -1;
+        /* WuBu-S per-frame latent (block-averaged RGB) -> WuBu-T context. */
+        if (h->st_nest_on && fsz > 0u) {
+            float lat[WUBU_ST_LIVE_DIM];
+            for (uint32_t b = 0u; b < WUBU_ST_LIVE_DIM; b++) {
+                size_t lo = fsz * (size_t)b / WUBU_ST_LIVE_DIM;
+                size_t hi = fsz * (size_t)(b + 1u) / WUBU_ST_LIVE_DIM;
+                double acc = 0.0;
+                size_t cnt = 0u;
+                for (size_t i = lo; i < hi; i++) { acc += (double)frm[i]; cnt++; }
+                lat[b] = (cnt > 0u) ? (float)(acc / (255.0 * (double)cnt)) : 0.0f;
+            }
+            uf_st_nest_push(h, lat, WUBU_ST_LIVE_DIM);
+        }
     }
     h->n_video_items += T;
     (void)wubu_omni_telemetry_observe(&h->telemetry, WUBU_MOD_VIDEO, 0.0,

@@ -43,6 +43,7 @@ reported evidence, not as a gate.
 | Power-tower iterated-log radial positional encoding | `--radial-tower 1` / `radial_tower`, `radial_tower_levels` | ON (`1`, levels `4`); `2` = learned positional-embedding control, `0` = off | token input of the nested stack, CPU+CUDA (backward, checkpoint KV + tensors) | UNMEASURED; GPU A/B queued under docs/NOW.md needs-gpu (`docs/RADIAL_TOWER.md`) |
 | Gyromidpoint ball-attention value aggregation | `--ball-attn-agg gyromid\|tangent` / `attn_agg` | ON (`1` gyromid; `0` keeps the tangent control) | attention value aggregation, CPU+CUDA | wired + FD gate EJ; GPU A/B queued under `docs/NOW.md` needs-gpu (`docs/BALL_ATTN_AGG.md`) |
 | Hyperbolic VAE bottleneck + Poincare KL | `--ball-vae-weight` / `ball_vae_weight`, `--ball-vae-sigma` / `ball_vae_sigma` | ON (`0.01`, sigma `0.05`) | final hidden-state reparameterization + KL, CPU+CUDA | A/B queued under docs/NOW.md needs-gpu (`docs/BALL_VAE.md`) |
+| Dual-nested spatio-temporal WuBu nest (WuBu-S + WuBu-T) | `WuBuOmniUnifyCfg.st_nest` / `st_nest` | ON (`1`) | multimodal omni live path (video + audio frame latents), C11 + CUDA level kernels | CPU synthetic slice: next-frame MSE 0.176616 vs 0.175043 control (not a win); real-slice GPU A/B queued (`docs/ST_NEST.md`) |
 
 `curv_router` and `curv_moe_experts` used to be rejected together because both
 lived in the trailing rows of the FFN gate matrix. The router now has its own
