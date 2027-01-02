@@ -23,10 +23,13 @@ rho_0(p) = p / ctx_len
 rho_k(p) = log(1 + rho_{k-1}(p))          (K-fold iterated log1p)
 ```
 
-so `rho_1(p) = log(1 + p / ctx_len) = log(max(1 + p/ctx_len, eps))` and every
-deeper level is the same map applied again. Every level lies in
-`[0, log 2]` for `p <= ctx_len`, is strictly increasing in `p`, finite and
-smooth (`d rho_k / d p > 0`), i.e. the encoding is bounded and differentiable.
+so `rho_1(p) = log(1 + p / ctx_len)` and every deeper level is the same map
+applied again (`log1p` of `rho_{k-1}`, no extra `max`/`eps` clamp is needed since
+`1 + p/ctx_len >= 1` for `p >= 0`). Positions at or beyond `ctx_len` (streaming
+path) clamp to `ctx_len - 1`, matching the learned control's positional-table
+row clamp, so every level stays in `[0, log 2]` for all streaming steps.
+Every level is non-decreasing in `p`, finite and smooth
+(`d rho_k / d p > 0`), i.e. the encoding is bounded and differentiable.
 `K = cfg.radial_tower_levels` is configurable (`1..8`, default `4`).
 
 The `K` scalars per position are concatenated into the positional input of the
@@ -46,9 +49,13 @@ The control is the same architecture with an ordinary learned positional
 embedding of the same dimension `K` in place of the deterministic feature, so
 the two arms share the projection and differ only in whether the per-position
 signal is computed (free) or learned (`ctx_len * K` extra parameters, e.g.
-`256 * 4 = 1024` floats at the tiny scale). Parameter counts, resident bytes
-and latency are reported per arm in the A/B; a Pareto win needs the feature to
-match or beat BPC at no higher cost.
+`256 * 4 = 1024` floats at the tiny scale). They are therefore
+*same-architecture* but **not parameter-matched**; the parameter-matched
+baseline is arm 0 (`radial_tower = 0`). Parameter counts, resident bytes and
+latency are reported per arm in the A/B; the pre-registered Pareto check
+compares arm 1 against the arm-0 baseline (no Pareto loss in params, resident
+bytes, disk, energy/token, latency/token) and requires arm 1 to match or beat
+arm 2 BPC.
 
 ## Wiring
 
@@ -64,7 +71,10 @@ match or beat BPC at no higher cost.
 - CPU live path: token input of `seq_forward_backward_impl` (feature add at
   each position, gradient accumulation into `off_radial_proj` and, for the
   control, `off_radial_pos`); streaming/inference path `wubu_step_token`
-  (position = `st->pos`) and `wubu_cuda_trainer_forward` counterpart.
+  (position = `st->pos`, clamped to `ctx_len - 1`) and
+  `wubu_cuda_trainer_forward` counterpart (same clamp in the CUDA kernels).
+- Checkpoint: legacy checkpoints without the `radial_tower` KV load with the
+  feature OFF (no random radial params); new saves always write the KV.
 - CUDA: `wubu_t_radial_add_kernel`, `wubu_t_radial_proj_bwd_kernel`,
   `wubu_t_radial_pos_bwd_kernel` in `src/wubu_gpu_kernels.cu`, launched around
   the token-embedding kernel in the live GPU trainer; degrees/offsets are set
@@ -87,15 +97,17 @@ Protocol (pre-registered, unchanged): RTX 5050 / any CUDA device, seeds
 fixed FineWeb slice, plus params, resident bytes, disk footprint, energy/token
 and latency/token through `scripts/wubu_efficiency_pareto.py`.
 
-Arms differ ONLY in `--radial-tower 1` (feature) vs `--radial-tower 2`
-(learned positional-embedding control), everything else at the all-on default.
+Arms differ ONLY in `--radial-tower 0` (off / parameter baseline),
+`1` (feature) and `2` (learned positional-embedding control), everything else
+at the all-on default.
 
 Win threshold (unchanged):
 
-- mean paired BPC delta (feature minus control) `<= -0.004` BPC,
+- arm 1 vs arm 2 mean paired BPC delta `<= -0.004` BPC,
 - 95% paired-CI upper bound `< 0`,
-- no domain worse than `+0.008` BPC,
-- no Pareto loss (params, resident bytes, disk, energy/token, latency/token).
+- no domain worse than `+0.008` BPC (arm 1 vs arm 2),
+- no Pareto loss for arm 1 vs the arm 0 baseline (params, resident bytes,
+  disk, energy/token, latency/token).
 
 Exact command and commit are under `## needs-gpu` in [`docs/NOW.md`](NOW.md).
 Until that run lands the accuracy/efficiency delta is **UNMEASURED** and no
@@ -106,7 +118,7 @@ iterated-log feature stays enabled by default per the 2026-12-31 order.
 
 - `make -j2 wubu-fast` builds cleanly with the all-on defaults.
 - `./scripts/check_all_headers.sh` passes (131 headers, 133 regression gates).
-- `make -j2 test_radial_tower && ./test_radial_tower` -> `pass=2357 fail=0`
+- `make -j2 test_radial_tower && ./test_radial_tower` -> `pass=2380 fail=0`
   (radial fd mode=1 worst_rel=2.799e-05, mode=2 worst_rel=5.950e-05, live fd
   analytic=5.694176e-03 fd=5.701915e-03).
 - CPU smoke: `./wubu_fast --train <text> --steps 2 --scale tiny

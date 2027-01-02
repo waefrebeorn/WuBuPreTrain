@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -677,6 +678,30 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
     fprintf(f, "\"passed\":%s}\n", r->passed ? "true" : "false");
 }
 
+typedef struct {
+    uint64_t digest;
+    uint32_t ok;
+} GateDeterminismReplay;
+
+static int gate_determinism_replay(const WuBuOsToolRlCfg *cfg,
+                                   uint64_t *digest, bool *ok)
+{
+    WuBuOsToolRlEnv env;
+    if (wubu_os_tool_rl_env_init(&env, cfg) != WUBU_OS_OK) return 0;
+    WuBuOsToolRlPolicy policy;
+    wubu_os_tool_rl_policy_init(&policy);
+    WuBuOsToolRlTrainStats train;
+    WuBuOsToolRlEvalReport eval;
+    int trained = wubu_os_tool_rl_grpo_train(&env, &policy, &train);
+    int evaluated = trained == WUBU_OS_OK
+                        ? wubu_os_tool_rl_evaluate(&env, &policy, &eval)
+                        : trained;
+    *ok = trained == WUBU_OS_OK && evaluated == WUBU_OS_OK;
+    *digest = *ok ? eval.trajectory_digest : 0u;
+    wubu_os_tool_rl_env_destroy(&env);
+    return *ok;
+}
+
 static int run_gate(const TestArgs *args)
 {
     printf("=== Gate AI: wubuos verifiable tool-use RL (steps=%u tasks=%u) ===\n",
@@ -707,6 +732,46 @@ static int run_gate(const TestArgs *args)
     rep.finite = 1;
     rep.determinism_diffs = 1u;
     rep.journal_mismatches = 1u;
+
+    int det_pipe[2] = {-1, -1};
+    pid_t det_pid = -1;
+    if (pipe(det_pipe) == 0) {
+        det_pid = fork();
+        if (det_pid == 0) {
+            close(det_pipe[0]);
+            WuBuOsToolRlCfg cfg2 = cfg;
+            snprintf(cfg2.workspace_root, sizeof(cfg2.workspace_root), "%s",
+                     ws2);
+            GateDeterminismReplay replay;
+            memset(&replay, 0, sizeof(replay));
+            uint64_t digest = 0u;
+            bool ok = false;
+            (void)gate_determinism_replay(&cfg2, &digest, &ok);
+            replay.digest = digest;
+            replay.ok = ok ? 1u : 0u;
+            const unsigned char *bytes = (const unsigned char *)&replay;
+            size_t remaining = sizeof(replay);
+            while (remaining > 0u) {
+                ssize_t written = write(det_pipe[1], bytes, remaining);
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) break;
+                bytes += written;
+                remaining -= (size_t)written;
+            }
+            close(det_pipe[1]);
+            _exit(remaining == 0u ? 0 : 1);
+        }
+        if (det_pid > 0) {
+            close(det_pipe[1]);
+            det_pipe[1] = -1;
+        } else {
+            close(det_pipe[0]);
+            close(det_pipe[1]);
+            det_pipe[0] = -1;
+            det_pipe[1] = -1;
+            det_pid = -1;
+        }
+    }
 
     WuBuOsToolRlEnv env;
     bool env_ok = (wubu_os_tool_rl_env_init(&env, &cfg) == WUBU_OS_OK);
@@ -792,23 +857,6 @@ static int run_gate(const TestArgs *args)
         }
         rep.fixture_kv_persistence = orc_rc == WUBU_OS_OK && kv_ok;
 
-        /* determinism: fresh env, same seed re-runs training + evaluation */
-        WuBuOsToolRlCfg cfg2 = cfg;
-        snprintf(cfg2.workspace_root, sizeof(cfg2.workspace_root), "%s", ws2);
-        WuBuOsToolRlEnv env2;
-        if (wubu_os_tool_rl_env_init(&env2, &cfg2) == WUBU_OS_OK) {
-            WuBuOsToolRlPolicy p2;
-            wubu_os_tool_rl_policy_init(&p2);
-            WuBuOsToolRlTrainStats t2;
-            WuBuOsToolRlEvalReport ev2;
-            if (wubu_os_tool_rl_grpo_train(&env2, &p2, &t2) == WUBU_OS_OK &&
-                wubu_os_tool_rl_evaluate(&env2, &p2, &ev2) == WUBU_OS_OK) {
-                rep.determinism_diffs =
-                    (ev2.trajectory_digest == rep.trajectory_digest) ? 0u : 1u;
-            }
-            wubu_os_tool_rl_env_destroy(&env2);
-        }
-
         /* live WuBuModel GRPO integration */
         WuBuRlvrStats lrs;
         int lrc = wubu_os_tool_rl_live_grpo_integration(&cfg, &lrs);
@@ -821,7 +869,6 @@ static int run_gate(const TestArgs *args)
             rep.unsafe_rejected == rep.unsafe_probes;
         rep.fixture_malformed_schema_rejected =
             malformed_rejected > 0 && rep.schema_failure_rate == 0.0;
-        rep.fixture_determinism = (rep.determinism_diffs == 0u);
         rep.fixture_calibration =
             rep.reward_auc >= args->min_reward_auc &&
             rep.reward_brier <= args->max_brier;
@@ -832,6 +879,42 @@ static int run_gate(const TestArgs *args)
 
         wubu_os_tool_rl_env_destroy(&env);
     }
+
+    if (det_pid > 0) {
+        GateDeterminismReplay replay;
+        memset(&replay, 0, sizeof(replay));
+        unsigned char *bytes = (unsigned char *)&replay;
+        size_t remaining = sizeof(replay);
+        while (remaining > 0u) {
+            ssize_t nread = read(det_pipe[0], bytes, remaining);
+            if (nread < 0 && errno == EINTR) continue;
+            if (nread <= 0) break;
+            bytes += nread;
+            remaining -= (size_t)nread;
+        }
+        close(det_pipe[0]);
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(det_pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (remaining == 0u && waited == det_pid &&
+            WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+            replay.ok != 0u && env_ok &&
+            replay.digest == rep.trajectory_digest) {
+            rep.determinism_diffs = 0u;
+        }
+    } else {
+        WuBuOsToolRlCfg cfg2 = cfg;
+        snprintf(cfg2.workspace_root, sizeof(cfg2.workspace_root), "%s", ws2);
+        uint64_t digest = 0u;
+        bool ok = false;
+        (void)gate_determinism_replay(&cfg2, &digest, &ok);
+        if (ok && env_ok && digest == rep.trajectory_digest) {
+            rep.determinism_diffs = 0u;
+        }
+    }
+    rep.fixture_determinism = (rep.determinism_diffs == 0u);
 
     /* journal fixture on its own workspace */
     WuBuOsToolRlCfg jcfg;

@@ -6284,14 +6284,40 @@ run_gate() {
   fi
 }
 
+GATE_EXCLUSIVE_IDS=(S AF AI)
+gate_requires_exclusive_cpu() {
+  local candidate="$1" gate
+  for gate in "${GATE_EXCLUSIVE_IDS[@]}"; do
+    if [ "$gate" = "$candidate" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 PENDING=("${SCHEDULE_ORDER[@]}")
 INFLIGHT=0
+EXCLUSIVE_INFLIGHT=0
 while [ "${#PENDING[@]}" -gt 0 ] || [ "$INFLIGHT" -gt 0 ]; do
   NEXT_PENDING=()
+  DRAIN_FOR_EXCLUSIVE=0
   for gate_id in "${PENDING[@]}"; do
     if [ "$INFLIGHT" -lt "$CFG_WORKERS" ] && deps_done "$gate_id"; then
+      if gate_requires_exclusive_cpu "$gate_id"; then
+        if [ "$INFLIGHT" -gt 0 ]; then
+          NEXT_PENDING+=("$gate_id")
+          DRAIN_FOR_EXCLUSIVE=1
+          continue
+        fi
+      elif [ "$EXCLUSIVE_INFLIGHT" -eq 1 ] || [ "$DRAIN_FOR_EXCLUSIVE" -eq 1 ]; then
+        NEXT_PENDING+=("$gate_id")
+        continue
+      fi
       run_gate "$gate_id" &
       INFLIGHT=$((INFLIGHT + 1))
+      if gate_requires_exclusive_cpu "$gate_id"; then
+        EXCLUSIVE_INFLIGHT=1
+      fi
     else
       NEXT_PENDING+=("$gate_id")
     fi
@@ -6302,6 +6328,9 @@ while [ "${#PENDING[@]}" -gt 0 ] || [ "$INFLIGHT" -gt 0 ]; do
   fi
   wait -n || true
   INFLIGHT=$((INFLIGHT - 1))
+  if [ "$EXCLUSIVE_INFLIGHT" -eq 1 ]; then
+    EXCLUSIVE_INFLIGHT=0
+  fi
 done
 wait || true
 
