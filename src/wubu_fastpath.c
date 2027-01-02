@@ -40,6 +40,7 @@
 #define WUBU_FP_MIN_SHIFT  (-745.0)
 
 static _Atomic int g_fp_forced_isa = -1;
+static _Atomic int g_fp_detected_isa = -1;
 
 /* ------------------------------------------------------------------------- */
 /* Config + ISA dispatch                                                     */
@@ -79,10 +80,14 @@ int wubu_fastpath_cfg_validate(const WuBuFastPathCfg *cfg)
 
 WuBuFastPathIsa wubu_fastpath_detect_isa(void)
 {
+    int cached = atomic_load_explicit(&g_fp_detected_isa, memory_order_acquire);
+    if (cached >= 0) return (WuBuFastPathIsa)cached;
     WuBuKernelCaps caps = wubu_kernel_detect_caps();
-    if (caps.avx512f) return WUBU_FASTPATH_AVX512;
-    if (caps.avx2 && caps.fma) return WUBU_FASTPATH_AVX2;
-    return WUBU_FASTPATH_SCALAR;
+    WuBuFastPathIsa isa = WUBU_FASTPATH_SCALAR;
+    if (caps.avx512f) isa = WUBU_FASTPATH_AVX512;
+    else if (caps.avx2 && caps.fma) isa = WUBU_FASTPATH_AVX2;
+    atomic_store_explicit(&g_fp_detected_isa, (int)isa, memory_order_release);
+    return isa;
 }
 
 int wubu_fastpath_isa_supported(WuBuFastPathIsa isa)
@@ -304,6 +309,195 @@ WUBU_FP_NO_VEC static void fp_rmsnorm_bwd_scalar(const float *x,
     }
 }
 
+static inline double fp_hyp_g(double c, double qmax, double m2)
+{
+    double q = (qmax > 0.0 && qmax < 1.0) ? qmax : 0.5;
+    double rq = c * m2 / q;
+    if (rq > 40.0) rq = 40.0;
+    if (rq < 0.0) rq = 0.0;
+    double th = tanh(rq);
+    return 1.0 / (1.0 - q * th);
+}
+
+WUBU_FP_NO_VEC static void fp_hyp_rmsnorm_fwd_scalar(const float *x,
+                                                     const float *weight,
+                                                     float *out,
+                                                     float *rrms_out,
+                                                     size_t rows, size_t cols,
+                                                     double c, double qmax)
+{
+    const double eps = 1e-5;
+    const double inv_D = 1.0 / (double)cols;
+    for (size_t r = 0u; r < rows; r++) {
+        const float *xr = x + r * cols;
+        float *orow = out + r * cols;
+        double u2 = 0.0;
+        for (size_t j = 0u; j < cols; j++) {
+            double v = (double)xr[j];
+            u2 += v * v;
+        }
+        double m2 = u2 * inv_D;
+        double g = fp_hyp_g(c, qmax, m2);
+        double inv = 1.0 / sqrt(g * g * m2 + eps);
+        for (size_t j = 0u; j < cols; j++)
+            orow[j] = (float)((double)weight[j] * g * (double)xr[j] * inv);
+        if (rrms_out) rrms_out[r] = (float)(g * inv);
+    }
+}
+
+WUBU_FP_NO_VEC static void fp_hyp_rmsnorm_bwd_scalar(const float *x,
+                                                     const float *weight,
+                                                     const float *rrms,
+                                                     const float *dy,
+                                                     float *dx, double *dw,
+                                                     size_t rows, size_t cols,
+                                                     double c, double qmax,
+                                                     double *dc_acc)
+{
+    (void)rrms;
+    const double eps = 1e-5;
+    const double inv_D = 1.0 / (double)cols;
+    for (size_t r = 0u; r < rows; r++) {
+        const float *xr = x + r * cols;
+        const float *dyr = dy + r * cols;
+        float *dxr = dx + r * cols;
+        double u2 = 0.0;
+        for (size_t j = 0u; j < cols; j++) {
+            double v = (double)xr[j];
+            u2 += v * v;
+        }
+        double m2 = u2 * inv_D;
+        double g = fp_hyp_g(c, qmax, m2);
+        double inv = 1.0 / sqrt(g * g * m2 + eps);
+        double sum_e = 0.0;
+        for (size_t j = 0u; j < cols; j++)
+            sum_e += (double)dyr[j] * (double)weight[j] * (double)xr[j];
+        double q = (qmax > 0.0 && qmax < 1.0) ? qmax : 0.5;
+        double rq = c * m2 / q;
+        if (rq > 40.0) rq = 40.0;
+        if (rq < 0.0) rq = 0.0;
+        double th = tanh(rq);
+        double dth = 1.0 - th * th;
+        double dg_per_x = g * g * dth * 2.0 * c * inv_D;
+        double inv3 = inv * inv * inv;
+        double g2inv3 = g * g * inv3;
+        double g3inv3_invD = g * g2inv3 * inv_D;
+        for (size_t j = 0u; j < cols; j++) {
+            double xv = (double)xr[j];
+            double dgj = dg_per_x * xv;
+            double term = inv * dgj - g2inv3 * m2 * dgj - g3inv3_invD * xv;
+            dxr[j] += (float)(inv * g * (double)weight[j] * (double)dyr[j] +
+                              sum_e * term);
+            dw[j] += (double)dyr[j] * g * xv * inv;
+        }
+        if (dc_acc) {
+            double g2 = g * g;
+            double dg_dc = g2 * m2 * dth;
+            double dinv_dc = -g * inv3 * m2 * dg_dc;
+            *dc_acc += sum_e * (inv * dg_dc + g * dinv_dc);
+        }
+    }
+}
+
+WUBU_FP_NO_VEC static double fp_l2norm_scalar(const float *x, size_t n)
+{
+    double mx = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double a = fabs((double)x[i]);
+        if (a > mx) mx = a;
+    }
+    if (!(mx > 0.0) || !isfinite(mx)) return mx;
+    double ss = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double v = (double)x[i] / mx;
+        ss += v * v;
+    }
+    return mx * sqrt(ss);
+}
+
+WUBU_FP_NO_VEC static void fp_scale_scalar(float *out, const float *x,
+                                           double scale, size_t n)
+{
+    for (size_t i = 0u; i < n; i++)
+        out[i] = (float)(scale * (double)x[i]);
+}
+
+WUBU_FP_NO_VEC static void fp_axpby_scalar(float *dst, const float *a,
+                                           const float *b, double alpha,
+                                           double beta, size_t n)
+{
+    for (size_t i = 0u; i < n; i++)
+        dst[i] = (float)(alpha * (double)a[i] + beta * (double)b[i]);
+}
+
+WUBU_FP_NO_VEC static int fp_all_finite_scalar(const float *x, size_t n)
+{
+    for (size_t i = 0u; i < n; i++)
+        if (!isfinite((double)x[i])) return 0;
+    return 1;
+}
+
+WUBU_FP_NO_VEC static double fp_dot_f64_scalar(const double *a, const double *b,
+                                               size_t n)
+{
+    double s = 0.0;
+    for (size_t i = 0u; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
+WUBU_FP_NO_VEC static double fp_dot_f32_f64_scalar(const float *a,
+                                                   const double *b, size_t n)
+{
+    double s = 0.0;
+    for (size_t i = 0u; i < n; i++) s += (double)a[i] * b[i];
+    return s;
+}
+
+WUBU_FP_NO_VEC static double fp_norm2_f64_scalar(const double *a, size_t n)
+{
+    double s = 0.0;
+    for (size_t i = 0u; i < n; i++) s += a[i] * a[i];
+    return s;
+}
+
+WUBU_FP_NO_VEC static void fp_scale_f64_scalar(double *out, const double *x,
+                                               double s, size_t n)
+{
+    for (size_t i = 0u; i < n; i++) out[i] = s * x[i];
+}
+
+WUBU_FP_NO_VEC static void fp_axpby_f64_scalar(double *dst, const double *a,
+                                               const double *b, double alpha,
+                                               double beta, size_t n)
+{
+    for (size_t i = 0u; i < n; i++) dst[i] = alpha * a[i] + beta * b[i];
+}
+
+WUBU_FP_NO_VEC static void fp_silu_mul_f64_scalar(double *out, const double *a,
+                                                  const double *b, size_t n)
+{
+    for (size_t i = 0u; i < n; i++) {
+        double e = fp_exp_d(-a[i]);
+        out[i] = (a[i] / (1.0 + e)) * b[i];
+    }
+}
+
+WUBU_FP_NO_VEC static void fp_softmax_f64_scalar(const double *x, double *out,
+                                                 size_t n, double *out_lse)
+{
+    double m = -INFINITY;
+    for (size_t i = 0u; i < n; i++) if (x[i] > m) m = x[i];
+    double s = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double e = fp_exp_d(x[i] - m);
+        out[i] = e;
+        s += e;
+    }
+    double inv = (s > 0.0) ? 1.0 / s : 0.0;
+    for (size_t i = 0u; i < n; i++) out[i] *= inv;
+    if (out_lse) *out_lse = (s > 0.0) ? (m + fp_log_d(s)) : 0.0;
+}
+
 WUBU_FP_NO_VEC static void fp_softmax_scalar(const float *x, float *out,
                                              size_t n, uint32_t block,
                                              double *out_lse)
@@ -493,6 +687,372 @@ WUBU_FP_TARGET_AVX2 static void fp_rmsnorm_bwd_avx2(const float *x,
                                     (double)xr[c] * sc));
         }
     }
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_hyp_rmsnorm_fwd_avx2(const float *x,
+                                                        const float *weight,
+                                                        float *out,
+                                                        float *rrms_out,
+                                                        size_t rows,
+                                                        size_t cols,
+                                                        double c, double qmax)
+{
+    const double eps = 1e-5;
+    const double inv_D = 1.0 / (double)cols;
+    for (size_t r = 0u; r < rows; r++) {
+        const float *xr = x + r * cols;
+        float *orow = out + r * cols;
+        __m256d acc = _mm256_setzero_pd();
+        size_t j = 0u;
+        for (; j + 8u <= cols; j += 8u) {
+            __m256 z = _mm256_loadu_ps(xr + j);
+            __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(z));
+            __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(z, 1));
+            acc = _mm256_fmadd_pd(lo, lo, acc);
+            acc = _mm256_fmadd_pd(hi, hi, acc);
+        }
+        double u2 = fp_hsum256d(acc);
+        for (; j < cols; j++) {
+            double v = (double)xr[j];
+            u2 += v * v;
+        }
+        double m2 = u2 * inv_D;
+        double g = fp_hyp_g(c, qmax, m2);
+        double inv = 1.0 / sqrt(g * g * m2 + eps);
+        if (rrms_out) rrms_out[r] = (float)(g * inv);
+        __m256 vfac = _mm256_set1_ps((float)(g * inv));
+        j = 0u;
+        for (; j + 8u <= cols; j += 8u) {
+            __m256 xv = _mm256_loadu_ps(xr + j);
+            __m256 wv = _mm256_loadu_ps(weight + j);
+            _mm256_storeu_ps(orow + j, _mm256_mul_ps(_mm256_mul_ps(wv, xv), vfac));
+        }
+        for (; j < cols; j++)
+            orow[j] = (float)((double)weight[j] * g * (double)xr[j] * inv);
+    }
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_hyp_rmsnorm_bwd_avx2(const float *x,
+                                                        const float *weight,
+                                                        const float *rrms,
+                                                        const float *dy,
+                                                        float *dx, double *dw,
+                                                        size_t rows,
+                                                        size_t cols,
+                                                        double c, double qmax,
+                                                        double *dc_acc)
+{
+    (void)rrms;
+    const double eps = 1e-5;
+    const double inv_D = 1.0 / (double)cols;
+    for (size_t r = 0u; r < rows; r++) {
+        const float *xr = x + r * cols;
+        const float *dyr = dy + r * cols;
+        float *dxr = dx + r * cols;
+        __m256d acc = _mm256_setzero_pd();
+        size_t j = 0u;
+        for (; j + 8u <= cols; j += 8u) {
+            __m256 z = _mm256_loadu_ps(xr + j);
+            __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(z));
+            __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(z, 1));
+            acc = _mm256_fmadd_pd(lo, lo, acc);
+            acc = _mm256_fmadd_pd(hi, hi, acc);
+        }
+        double u2 = fp_hsum256d(acc);
+        for (; j < cols; j++) {
+            double v = (double)xr[j];
+            u2 += v * v;
+        }
+        double m2 = u2 * inv_D;
+        double g = fp_hyp_g(c, qmax, m2);
+        double inv = 1.0 / sqrt(g * g * m2 + eps);
+        __m256d vsum = _mm256_setzero_pd();
+        j = 0u;
+        for (; j + 4u <= cols; j += 4u) {
+            __m256d xv = _mm256_cvtps_pd(_mm_loadu_ps(xr + j));
+            __m256d dv = _mm256_cvtps_pd(_mm_loadu_ps(dyr + j));
+            __m256d wv = _mm256_cvtps_pd(_mm_loadu_ps(weight + j));
+            vsum = _mm256_fmadd_pd(_mm256_mul_pd(dv, wv), xv, vsum);
+        }
+        double sum_e = fp_hsum256d(vsum);
+        for (; j < cols; j++)
+            sum_e += (double)dyr[j] * (double)weight[j] * (double)xr[j];
+        double q = (qmax > 0.0 && qmax < 1.0) ? qmax : 0.5;
+        double rq = c * m2 / q;
+        if (rq > 40.0) rq = 40.0;
+        if (rq < 0.0) rq = 0.0;
+        double th = tanh(rq);
+        double dth = 1.0 - th * th;
+        double dg_per_x = g * g * dth * 2.0 * c * inv_D;
+        double inv3 = inv * inv * inv;
+        double g2inv3 = g * g * inv3;
+        double g3inv3_invD = g * g2inv3 * inv_D;
+        __m256d vgi = _mm256_set1_pd(inv * g);
+        __m256d vse = _mm256_set1_pd(sum_e);
+        __m256d vdg = _mm256_set1_pd(dg_per_x);
+        __m256d vinv = _mm256_set1_pd(inv);
+        __m256d vg2m2 = _mm256_set1_pd(g2inv3 * m2);
+        __m256d vg3 = _mm256_set1_pd(g3inv3_invD);
+        j = 0u;
+        for (; j + 4u <= cols; j += 4u) {
+            __m256d xv = _mm256_cvtps_pd(_mm_loadu_ps(xr + j));
+            __m256d dv = _mm256_cvtps_pd(_mm_loadu_ps(dyr + j));
+            __m256d wv = _mm256_cvtps_pd(_mm_loadu_ps(weight + j));
+            __m256d vdw = _mm256_loadu_pd(dw + j);
+            vdw = _mm256_fmadd_pd(_mm256_mul_pd(dv, xv), vgi, vdw);
+            _mm256_storeu_pd(dw + j, vdw);
+            __m256d dgj = _mm256_mul_pd(vdg, xv);
+            __m256d term = _mm256_fnmadd_pd(vg2m2, dgj,
+                                            _mm256_mul_pd(vinv, dgj));
+            term = _mm256_fnmadd_pd(vg3, xv, term);
+            __m256d delta = _mm256_fmadd_pd(vse, term,
+                                            _mm256_mul_pd(_mm256_mul_pd(vgi, wv), dv));
+            __m256d base = _mm256_cvtps_pd(_mm_loadu_ps(dxr + j));
+            _mm_storeu_ps(dxr + j, _mm256_cvtpd_ps(_mm256_add_pd(base, delta)));
+        }
+        for (; j < cols; j++) {
+            double xv = (double)xr[j];
+            double dgj = dg_per_x * xv;
+            double term = inv * dgj - g2inv3 * m2 * dgj - g3inv3_invD * xv;
+            dxr[j] += (float)(inv * g * (double)weight[j] * (double)dyr[j] +
+                              sum_e * term);
+            dw[j] += (double)dyr[j] * g * xv * inv;
+        }
+        if (dc_acc) {
+            double g2 = g * g;
+            double dg_dc = g2 * m2 * dth;
+            double dinv_dc = -g * inv3 * m2 * dg_dc;
+            *dc_acc += sum_e * (inv * dg_dc + g * dinv_dc);
+        }
+    }
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_l2norm_avx2(const float *x, size_t n)
+{
+    __m256d accmax = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d v = _mm256_cvtps_pd(_mm_loadu_ps(x + i));
+        __m256d a = _mm256_andnot_pd(_mm256_set1_pd(-0.0), v);
+        accmax = _mm256_max_pd(accmax, a);
+    }
+    __m128d hi = _mm256_extractf128_pd(accmax, 1);
+    __m128d lo = _mm256_castpd256_pd128(accmax);
+    __m128d m = _mm_max_pd(lo, hi);
+    double mx = _mm_cvtsd_f64(m) > _mm_cvtsd_f64(_mm_unpackhi_pd(m, m))
+                    ? _mm_cvtsd_f64(m) : _mm_cvtsd_f64(_mm_unpackhi_pd(m, m));
+    for (; i < n; i++) {
+        double a = fabs((double)x[i]);
+        if (a > mx) mx = a;
+    }
+    if (!(mx > 0.0) || !isfinite(mx)) return mx;
+    __m256d vmx = _mm256_set1_pd(mx);
+    __m256d ss = _mm256_setzero_pd();
+    i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d v = _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i)), vmx);
+        ss = _mm256_fmadd_pd(v, v, ss);
+    }
+    double s = fp_hsum256d(ss);
+    for (; i < n; i++) {
+        double v = (double)x[i] / mx;
+        s += v * v;
+    }
+    return mx * sqrt(s);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_scale_avx2(float *out, const float *x,
+                                              double scale, size_t n)
+{
+    __m256d vscale = _mm256_set1_pd(scale);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d v = _mm256_cvtps_pd(_mm_loadu_ps(x + i));
+        _mm_storeu_ps(out + i, _mm256_cvtpd_ps(_mm256_mul_pd(v, vscale)));
+    }
+    for (; i < n; i++) out[i] = (float)(scale * (double)x[i]);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_axpby_avx2(float *dst, const float *a,
+                                              const float *b, double alpha,
+                                              double beta, size_t n)
+{
+    __m256d va = _mm256_set1_pd(alpha);
+    __m256d vb = _mm256_set1_pd(beta);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d av = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+        __m256d bv = _mm256_cvtps_pd(_mm_loadu_ps(b + i));
+        __m256d r = _mm256_fmadd_pd(va, av, _mm256_mul_pd(vb, bv));
+        _mm_storeu_ps(dst + i, _mm256_cvtpd_ps(r));
+    }
+    for (; i < n; i++)
+        dst[i] = (float)(alpha * (double)a[i] + beta * (double)b[i]);
+}
+
+WUBU_FP_TARGET_AVX2 static int fp_all_finite_avx2(const float *x, size_t n)
+{
+    const __m256 vmax = _mm256_set1_ps(FLT_MAX);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        __m256 ord = _mm256_cmp_ps(v, v, _CMP_ORD_Q);
+        __m256 fin = _mm256_cmp_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0f), v),
+                                   vmax, _CMP_LE_OQ);
+        if (_mm256_movemask_ps(ord) != 0xFF ||
+            _mm256_movemask_ps(fin) != 0xFF) return 0;
+    }
+    for (; i < n; i++)
+        if (!isfinite((double)x[i])) return 0;
+    return 1;
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_dot_f64_avx2(const double *a,
+                                                  const double *b, size_t n)
+{
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u)
+        acc = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), acc);
+    double s = fp_hsum256d(acc);
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_dot_f32_f64_avx2(const float *a,
+                                                      const double *b,
+                                                      size_t n)
+{
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d av = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+        acc = _mm256_fmadd_pd(av, _mm256_loadu_pd(b + i), acc);
+    }
+    double s = fp_hsum256d(acc);
+    for (; i < n; i++) s += (double)a[i] * b[i];
+    return s;
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_norm2_f64_avx2(const double *a, size_t n)
+{
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d v = _mm256_loadu_pd(a + i);
+        acc = _mm256_fmadd_pd(v, v, acc);
+    }
+    double s = fp_hsum256d(acc);
+    for (; i < n; i++) s += a[i] * a[i];
+    return s;
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_scale_f64_avx2(double *out, const double *x,
+                                                  double s, size_t n)
+{
+    __m256d vs = _mm256_set1_pd(s);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u)
+        _mm256_storeu_pd(out + i, _mm256_mul_pd(_mm256_loadu_pd(x + i), vs));
+    for (; i < n; i++) out[i] = s * x[i];
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_axpby_f64_avx2(double *dst, const double *a,
+                                                  const double *b, double alpha,
+                                                  double beta, size_t n)
+{
+    __m256d va = _mm256_set1_pd(alpha);
+    __m256d vb = _mm256_set1_pd(beta);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d r = _mm256_fmadd_pd(va, _mm256_loadu_pd(a + i),
+                                    _mm256_mul_pd(vb, _mm256_loadu_pd(b + i)));
+        _mm256_storeu_pd(dst + i, r);
+    }
+    for (; i < n; i++) dst[i] = alpha * a[i] + beta * b[i];
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_silu_mul_f64_avx2(double *out,
+                                                     const double *a,
+                                                     const double *b,
+                                                     size_t n)
+{
+    const __m256d one = _mm256_set1_pd(1.0);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d av = _mm256_loadu_pd(a + i);
+        __m256d bv = _mm256_loadu_pd(b + i);
+        __m256d e = fp_exp256_pd(_mm256_sub_pd(_mm256_setzero_pd(), av));
+        __m256d s = _mm256_div_pd(av, _mm256_add_pd(one, e));
+        _mm256_storeu_pd(out + i, _mm256_mul_pd(s, bv));
+    }
+    for (; i < n; i++) {
+        double e = fp_exp_d(-a[i]);
+        out[i] = (a[i] / (1.0 + e)) * b[i];
+    }
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_softmax_f64_avx2(const double *x,
+                                                    double *out, size_t n,
+                                                    double *out_lse)
+{
+    double m = -INFINITY;
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d v = _mm256_loadu_pd(x + i);
+        __m128d lo = _mm256_castpd256_pd128(v);
+        __m128d hi = _mm256_extractf128_pd(v, 1);
+        __m128d mm = _mm_max_pd(lo, hi);
+        double t = _mm_cvtsd_f64(_mm_max_sd(mm, _mm_unpackhi_pd(mm, mm)));
+        if (t > m) m = t;
+    }
+    if (i < n) {
+        size_t rem = n - i;
+        __m256i mask = _mm256_set_epi64x(
+            rem > 3u ? -1LL : 0LL, rem > 2u ? -1LL : 0LL,
+            rem > 1u ? -1LL : 0LL, -1LL);
+        __m256d v = _mm256_blendv_pd(_mm256_set1_pd(-INFINITY),
+                                     _mm256_maskload_pd(x + i, mask),
+                                     _mm256_castsi256_pd(mask));
+        __m128d lo = _mm256_castpd256_pd128(v);
+        __m128d hi = _mm256_extractf128_pd(v, 1);
+        __m128d mm = _mm_max_pd(lo, hi);
+        double t = _mm_cvtsd_f64(_mm_max_sd(mm, _mm_unpackhi_pd(mm, mm)));
+        if (t > m) m = t;
+    }
+    __m256d vm = _mm256_set1_pd(m);
+    __m256d acc = _mm256_setzero_pd();
+    i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d e = fp_exp256_pd(_mm256_sub_pd(_mm256_loadu_pd(x + i), vm));
+        _mm256_storeu_pd(out + i, e);
+        acc = _mm256_add_pd(acc, e);
+    }
+    double s = fp_hsum256d(acc);
+    if (i < n) {
+        size_t rem = n - i;
+        __m256i mask = _mm256_set_epi64x(
+            rem > 3u ? -1LL : 0LL, rem > 2u ? -1LL : 0LL,
+            rem > 1u ? -1LL : 0LL, -1LL);
+        __m256d e = fp_exp256_pd(
+            _mm256_sub_pd(_mm256_maskload_pd(x + i, mask), vm));
+        _mm256_maskstore_pd(out + i, mask, e);
+        s += fp_hsum256d(_mm256_and_pd(e, _mm256_castsi256_pd(mask)));
+    }
+    double inv = (s > 0.0) ? 1.0 / s : 0.0;
+    __m256d vinv = _mm256_set1_pd(inv);
+    i = 0u;
+    for (; i + 4u <= n; i += 4u)
+        _mm256_storeu_pd(out + i, _mm256_mul_pd(_mm256_loadu_pd(out + i), vinv));
+    if (i < n) {
+        size_t rem = n - i;
+        __m256i mask = _mm256_set_epi64x(
+            rem > 3u ? -1LL : 0LL, rem > 2u ? -1LL : 0LL,
+            rem > 1u ? -1LL : 0LL, -1LL);
+        _mm256_maskstore_pd(out + i, mask,
+            _mm256_mul_pd(_mm256_maskload_pd(out + i, mask), vinv));
+    }
+    if (out_lse) *out_lse = (s > 0.0) ? (m + fp_log_d(s)) : 0.0;
 }
 
 WUBU_FP_TARGET_AVX2 static void fp_softmax_avx2(const float *x, float *out,
@@ -753,6 +1313,116 @@ WUBU_FP_TARGET_AVX512 static void fp_softmax_avx512(const float *x, float *out,
     if (out_lse) *out_lse = (s > 0.0) ? (m + fp_log_d(s)) : 0.0;
 }
 
+WUBU_FP_TARGET_AVX512 static void fp_hyp_rmsnorm_fwd_avx512(const float *x,
+                                                            const float *weight,
+                                                            float *out,
+                                                            float *rrms_out,
+                                                            size_t rows,
+                                                            size_t cols,
+                                                            double c, double qmax)
+{
+    fp_hyp_rmsnorm_fwd_avx2(x, weight, out, rrms_out, rows, cols, c, qmax);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_hyp_rmsnorm_bwd_avx512(const float *x,
+                                                            const float *weight,
+                                                            const float *rrms,
+                                                            const float *dy,
+                                                            float *dx, double *dw,
+                                                            size_t rows,
+                                                            size_t cols,
+                                                            double c, double qmax,
+                                                            double *dc_acc)
+{
+    fp_hyp_rmsnorm_bwd_avx2(x, weight, rrms, dy, dx, dw, rows, cols, c, qmax,
+                            dc_acc);
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_l2norm_avx512(const float *x, size_t n)
+{
+    return fp_l2norm_avx2(x, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_scale_avx512(float *out, const float *x,
+                                                  double scale, size_t n)
+{
+    fp_scale_avx2(out, x, scale, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_axpby_avx512(float *dst, const float *a,
+                                                  const float *b, double alpha,
+                                                  double beta, size_t n)
+{
+    fp_axpby_avx2(dst, a, b, alpha, beta, n);
+}
+
+WUBU_FP_TARGET_AVX512 static int fp_all_finite_avx512(const float *x, size_t n)
+{
+    const __m512 vmax = _mm512_set1_ps(FLT_MAX);
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        __mmask16 ord = _mm512_cmp_ps_mask(v, v, _CMP_ORD_Q);
+        __mmask16 fin = _mm512_cmp_ps_mask(
+            _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v),
+                                                 _mm512_set1_epi32(0x7FFFFFFF))),
+            vmax, _CMP_LE_OQ);
+        if (ord != 0xFFFF || fin != 0xFFFF) return 0;
+    }
+    for (; i < n; i++)
+        if (!isfinite((double)x[i])) return 0;
+    return 1;
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_dot_f64_avx512(const double *a,
+                                                      const double *b, size_t n)
+{
+    return fp_dot_f64_avx2(a, b, n);
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_dot_f32_f64_avx512(const float *a,
+                                                          const double *b,
+                                                          size_t n)
+{
+    return fp_dot_f32_f64_avx2(a, b, n);
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_norm2_f64_avx512(const double *a, size_t n)
+{
+    return fp_norm2_f64_avx2(a, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_scale_f64_avx512(double *out,
+                                                      const double *x,
+                                                      double s, size_t n)
+{
+    fp_scale_f64_avx2(out, x, s, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_axpby_f64_avx512(double *dst,
+                                                      const double *a,
+                                                      const double *b,
+                                                      double alpha, double beta,
+                                                      size_t n)
+{
+    fp_axpby_f64_avx2(dst, a, b, alpha, beta, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_softmax_f64_avx512(const double *x,
+                                                        double *out, size_t n,
+                                                        double *out_lse)
+{
+    fp_softmax_f64_avx2(x, out, n, out_lse);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_silu_mul_f64_avx512(double *out,
+                                                         const double *a,
+                                                         const double *b,
+                                                         size_t n)
+{
+    fp_silu_mul_f64_avx2(out, a, b, n);
+}
+
 #else /* !WUBU_FASTPATH_X86 */
 
 WUBU_FP_TARGET_AVX2 static void fp_add_rmsnorm_avx2(const float *residual,
@@ -825,6 +1495,197 @@ WUBU_FP_TARGET_AVX512 static void fp_softmax_avx512(const float *x, float *out,
                                                     double *out_lse)
 {
     fp_softmax_scalar(x, out, n, block, out_lse);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_hyp_rmsnorm_fwd_avx2(const float *x,
+                                                        const float *weight,
+                                                        float *out,
+                                                        float *rrms_out,
+                                                        size_t rows,
+                                                        size_t cols,
+                                                        double c, double qmax)
+{
+    fp_hyp_rmsnorm_fwd_scalar(x, weight, out, rrms_out, rows, cols, c, qmax);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_hyp_rmsnorm_bwd_avx2(const float *x,
+                                                        const float *weight,
+                                                        const float *rrms,
+                                                        const float *dy,
+                                                        float *dx, double *dw,
+                                                        size_t rows,
+                                                        size_t cols,
+                                                        double c, double qmax,
+                                                        double *dc_acc)
+{
+    fp_hyp_rmsnorm_bwd_scalar(x, weight, rrms, dy, dx, dw, rows, cols, c, qmax,
+                              dc_acc);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_hyp_rmsnorm_fwd_avx512(const float *x,
+                                                            const float *weight,
+                                                            float *out,
+                                                            float *rrms_out,
+                                                            size_t rows,
+                                                            size_t cols,
+                                                            double c, double qmax)
+{
+    fp_hyp_rmsnorm_fwd_scalar(x, weight, out, rrms_out, rows, cols, c, qmax);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_hyp_rmsnorm_bwd_avx512(const float *x,
+                                                            const float *weight,
+                                                            const float *rrms,
+                                                            const float *dy,
+                                                            float *dx, double *dw,
+                                                            size_t rows,
+                                                            size_t cols,
+                                                            double c, double qmax,
+                                                            double *dc_acc)
+{
+    fp_hyp_rmsnorm_bwd_scalar(x, weight, rrms, dy, dx, dw, rows, cols, c, qmax,
+                              dc_acc);
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_l2norm_avx2(const float *x, size_t n)
+{
+    return fp_l2norm_scalar(x, n);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_scale_avx2(float *out, const float *x,
+                                              double scale, size_t n)
+{
+    fp_scale_scalar(out, x, scale, n);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_axpby_avx2(float *dst, const float *a,
+                                              const float *b, double alpha,
+                                              double beta, size_t n)
+{
+    fp_axpby_scalar(dst, a, b, alpha, beta, n);
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_l2norm_avx512(const float *x, size_t n)
+{
+    return fp_l2norm_scalar(x, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_scale_avx512(float *out, const float *x,
+                                                  double scale, size_t n)
+{
+    fp_scale_scalar(out, x, scale, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_axpby_avx512(float *dst, const float *a,
+                                                  const float *b, double alpha,
+                                                  double beta, size_t n)
+{
+    fp_axpby_scalar(dst, a, b, alpha, beta, n);
+}
+
+WUBU_FP_TARGET_AVX2 static int fp_all_finite_avx2(const float *x, size_t n)
+{
+    return fp_all_finite_scalar(x, n);
+}
+
+WUBU_FP_TARGET_AVX512 static int fp_all_finite_avx512(const float *x, size_t n)
+{
+    return fp_all_finite_scalar(x, n);
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_dot_f64_avx2(const double *a,
+                                                  const double *b, size_t n)
+{
+    return fp_dot_f64_scalar(a, b, n);
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_dot_f32_f64_avx2(const float *a,
+                                                      const double *b,
+                                                      size_t n)
+{
+    return fp_dot_f32_f64_scalar(a, b, n);
+}
+
+WUBU_FP_TARGET_AVX2 static double fp_norm2_f64_avx2(const double *a, size_t n)
+{
+    return fp_norm2_f64_scalar(a, n);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_scale_f64_avx2(double *out, const double *x,
+                                                  double s, size_t n)
+{
+    fp_scale_f64_scalar(out, x, s, n);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_axpby_f64_avx2(double *dst, const double *a,
+                                                  const double *b, double alpha,
+                                                  double beta, size_t n)
+{
+    fp_axpby_f64_scalar(dst, a, b, alpha, beta, n);
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_dot_f64_avx512(const double *a,
+                                                      const double *b, size_t n)
+{
+    return fp_dot_f64_scalar(a, b, n);
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_dot_f32_f64_avx512(const float *a,
+                                                          const double *b,
+                                                          size_t n)
+{
+    return fp_dot_f32_f64_scalar(a, b, n);
+}
+
+WUBU_FP_TARGET_AVX512 static double fp_norm2_f64_avx512(const double *a, size_t n)
+{
+    return fp_norm2_f64_scalar(a, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_scale_f64_avx512(double *out,
+                                                      const double *x,
+                                                      double s, size_t n)
+{
+    fp_scale_f64_scalar(out, x, s, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_axpby_f64_avx512(double *dst,
+                                                      const double *a,
+                                                      const double *b,
+                                                      double alpha, double beta,
+                                                      size_t n)
+{
+    fp_axpby_f64_scalar(dst, a, b, alpha, beta, n);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_softmax_f64_avx2(const double *x,
+                                                    double *out, size_t n,
+                                                    double *out_lse)
+{
+    fp_softmax_f64_scalar(x, out, n, out_lse);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_softmax_f64_avx512(const double *x,
+                                                        double *out, size_t n,
+                                                        double *out_lse)
+{
+    fp_softmax_f64_scalar(x, out, n, out_lse);
+}
+
+WUBU_FP_TARGET_AVX2 static void fp_silu_mul_f64_avx2(double *out,
+                                                     const double *a,
+                                                     const double *b,
+                                                     size_t n)
+{
+    fp_silu_mul_f64_scalar(out, a, b, n);
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_silu_mul_f64_avx512(double *out,
+                                                         const double *a,
+                                                         const double *b,
+                                                         size_t n)
+{
+    fp_silu_mul_f64_scalar(out, a, b, n);
 }
 
 #endif /* WUBU_FASTPATH_X86 */
@@ -900,6 +1761,212 @@ int wubu_fastpath_rmsnorm_bwd_f32(const WuBuFastPathCfg *cfg,
         break;
     }
     return 0;
+}
+
+int wubu_fastpath_hyp_rmsnorm_fwd_f32(const WuBuFastPathCfg *cfg,
+                                      const float *x, const float *weight,
+                                      float *out, float *rrms_out,
+                                      size_t rows, size_t cols,
+                                      double c, double qmax)
+{
+    WuBuFastPathIsa isa;
+    if (fp_resolve_isa(cfg, &isa) != 0) return -1;
+    if (!x || !weight || !out || rows == 0u || cols == 0u) return -1;
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512:
+        fp_hyp_rmsnorm_fwd_avx512(x, weight, out, rrms_out, rows, cols,
+                                  c, qmax);
+        break;
+    case WUBU_FASTPATH_AVX2:
+        fp_hyp_rmsnorm_fwd_avx2(x, weight, out, rrms_out, rows, cols,
+                                c, qmax);
+        break;
+#endif
+    default:
+        fp_hyp_rmsnorm_fwd_scalar(x, weight, out, rrms_out, rows, cols,
+                                  c, qmax);
+        break;
+    }
+    return 0;
+}
+
+int wubu_fastpath_hyp_rmsnorm_bwd_f32(const WuBuFastPathCfg *cfg,
+                                      const float *x, const float *weight,
+                                      const float *rrms, const float *dy,
+                                      float *dx, double *dw,
+                                      size_t rows, size_t cols,
+                                      double c, double qmax,
+                                      double *dc_acc)
+{
+    WuBuFastPathIsa isa;
+    if (fp_resolve_isa(cfg, &isa) != 0) return -1;
+    if (!x || !weight || !rrms || !dy || !dx || !dw ||
+        rows == 0u || cols == 0u) return -1;
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512:
+        fp_hyp_rmsnorm_bwd_avx512(x, weight, rrms, dy, dx, dw, rows, cols,
+                                  c, qmax, dc_acc);
+        break;
+    case WUBU_FASTPATH_AVX2:
+        fp_hyp_rmsnorm_bwd_avx2(x, weight, rrms, dy, dx, dw, rows, cols,
+                                c, qmax, dc_acc);
+        break;
+#endif
+    default:
+        fp_hyp_rmsnorm_bwd_scalar(x, weight, rrms, dy, dx, dw, rows, cols,
+                                  c, qmax, dc_acc);
+        break;
+    }
+    return 0;
+}
+
+double wubu_fastpath_l2norm_f32(const float *x, size_t n)
+{
+    if (!x || n == 0u) return 0.0;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: return fp_l2norm_avx512(x, n);
+    case WUBU_FASTPATH_AVX2:   return fp_l2norm_avx2(x, n);
+#endif
+    default:                   return fp_l2norm_scalar(x, n);
+    }
+}
+
+void wubu_fastpath_scale_f32(float *out, const float *x, double scale, size_t n)
+{
+    if (!out || !x || n == 0u) return;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: fp_scale_avx512(out, x, scale, n); return;
+    case WUBU_FASTPATH_AVX2:   fp_scale_avx2(out, x, scale, n); return;
+#endif
+    default:                   fp_scale_scalar(out, x, scale, n); return;
+    }
+}
+
+void wubu_fastpath_axpby_f32(float *dst, const float *a, const float *b,
+                             double alpha, double beta, size_t n)
+{
+    if (!dst || !a || !b || n == 0u) return;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: fp_axpby_avx512(dst, a, b, alpha, beta, n); return;
+    case WUBU_FASTPATH_AVX2:   fp_axpby_avx2(dst, a, b, alpha, beta, n); return;
+#endif
+    default:                   fp_axpby_scalar(dst, a, b, alpha, beta, n); return;
+    }
+}
+
+int wubu_fastpath_all_finite_f32(const float *x, size_t n)
+{
+    if (!x || n == 0u) return 1;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: return fp_all_finite_avx512(x, n);
+    case WUBU_FASTPATH_AVX2:   return fp_all_finite_avx2(x, n);
+#endif
+    default:                   return fp_all_finite_scalar(x, n);
+    }
+}
+
+double wubu_fastpath_dot_f64(const double *a, const double *b, size_t n)
+{
+    if (!a || !b || n == 0u) return 0.0;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: return fp_dot_f64_avx512(a, b, n);
+    case WUBU_FASTPATH_AVX2:   return fp_dot_f64_avx2(a, b, n);
+#endif
+    default:                   return fp_dot_f64_scalar(a, b, n);
+    }
+}
+
+double wubu_fastpath_dot_f32_f64(const float *a, const double *b, size_t n)
+{
+    if (!a || !b || n == 0u) return 0.0;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: return fp_dot_f32_f64_avx512(a, b, n);
+    case WUBU_FASTPATH_AVX2:   return fp_dot_f32_f64_avx2(a, b, n);
+#endif
+    default:                   return fp_dot_f32_f64_scalar(a, b, n);
+    }
+}
+
+double wubu_fastpath_norm2_f64(const double *a, size_t n)
+{
+    if (!a || n == 0u) return 0.0;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: return fp_norm2_f64_avx512(a, n);
+    case WUBU_FASTPATH_AVX2:   return fp_norm2_f64_avx2(a, n);
+#endif
+    default:                   return fp_norm2_f64_scalar(a, n);
+    }
+}
+
+void wubu_fastpath_scale_f64(double *out, const double *x, double s, size_t n)
+{
+    if (!out || !x || n == 0u) return;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: fp_scale_f64_avx512(out, x, s, n); return;
+    case WUBU_FASTPATH_AVX2:   fp_scale_f64_avx2(out, x, s, n); return;
+#endif
+    default:                   fp_scale_f64_scalar(out, x, s, n); return;
+    }
+}
+
+void wubu_fastpath_axpby_f64(double *dst, const double *a, const double *b,
+                             double alpha, double beta, size_t n)
+{
+    if (!dst || !a || !b || n == 0u) return;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: fp_axpby_f64_avx512(dst, a, b, alpha, beta, n); return;
+    case WUBU_FASTPATH_AVX2:   fp_axpby_f64_avx2(dst, a, b, alpha, beta, n); return;
+#endif
+    default:                   fp_axpby_f64_scalar(dst, a, b, alpha, beta, n); return;
+    }
+}
+
+void wubu_fastpath_silu_mul_f64(double *out, const double *a, const double *b,
+                                size_t n)
+{
+    if (!out || !a || !b || n == 0u) return;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: fp_silu_mul_f64_avx512(out, a, b, n); return;
+    case WUBU_FASTPATH_AVX2:   fp_silu_mul_f64_avx2(out, a, b, n); return;
+#endif
+    default:                   fp_silu_mul_f64_scalar(out, a, b, n); return;
+    }
+}
+
+void wubu_fastpath_softmax_f64(const double *x, double *out, size_t n,
+                               double *out_lse)
+{
+    if (!x || !out || n == 0u) return;
+    WuBuFastPathIsa isa = wubu_fastpath_active_isa();
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512: fp_softmax_f64_avx512(x, out, n, out_lse); return;
+    case WUBU_FASTPATH_AVX2:   fp_softmax_f64_avx2(x, out, n, out_lse); return;
+#endif
+    default:                   fp_softmax_f64_scalar(x, out, n, out_lse); return;
+    }
 }
 
 int wubu_fastpath_online_softmax_f32(const WuBuFastPathCfg *cfg,

@@ -137,6 +137,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha c65175a5 step54965 trainloss4.2400 valBPC5.28045 dom fineweb5.0458 wubu_val5.5151 tok/s2174 commit000046a live step56184 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.6664 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3885 commit000046a live step56184 continuing
 - 2027-01-01: bytepatch-allon (G5). Reproduced the Hermes seq90 failure at cfbdee5 in a scratch worktree: the all-designs-on raw byte path reported step-1 gn 13586839408945.736 and `raw_steps=0` (Test 39 fails at 1870/1910 on a 60-step run) while the entropy arm trained 60 steps. History bisect: the all-on exact-backward merge 2048bd7 (c95f822) already removed the source — the Einstein-midpoint readout now compacts head inputs to the ball before `wubu_einstein_midpoint_heads`, so the step-1 gn at tip is 3.195. Landed here: `tests/test_byte_patch.c` Test 39 adds a strict numeric gate that trains the raw all-on config for one step and requires `last_grad_norm < WUBU_BLT_MAX_STEP1_GNORM` (default 100; METRIC `blt_raw_step1_grad_norm`), and `wubu_train`/`wubu_train_stream` now print `[WuBu TRAIN] FAIL stage=... rc=...` on stderr for every -1 return, including the rc=-5 non-finite worker abort that used to fail silently after step 1.
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5044 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3908 commit000046a live step57402 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.8422 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3811 commit5d4a8e7 live step59411 continuing
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5467 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3855 commit5d4a8e7 live step61590 continuing
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -148,141 +151,28 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - CUDA: CUDA verified on 2deb8aa0
 
 ## In progress (Grok Bot swarm)
-- Fold swarm-l353-audit-V-1798799901 into main (editing docs/WIZARD_TRAIN.md, src/wubu_model.c)
-- Fix wizard_distill planted-rollback gate under all-on
-- Anisotropic resonant gating of nested levels
-- Fold swarm-l354-audit-P-1798792838 into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/CONTINUAL_LEARNING.md)
-- Re-land the double-precision/probe heal without divergence (editing include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, src/wubu_ball_attn.c, src/wubu_curv_router.c)
+- Fix wizard_distill planted-rollback gate under all-on (editing src/wubu_wizard_distill.c)
+- Fix review findings: Anisotropic resonant gating of nested levels (editing scripts/wubu_regression_eval.sh, src/wubu_gpu_kernels.cu, src/wubu_nest_gate.c, tests/test_nest_gate.c)
+- Fold swarm-l365-math-slerp-checkpoint-interp into main
+- Fix failing gate AU
+- Fix review findings: Iterated-log radial positional and scale feature (power-tower allegory, bounded claim) (editing include/wubu_radial_tower.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_radial_tower.c, tests/test_radial_tower.c)
+- Fold swarm-l358-audit-AI-budget into main (editing src/wubu_model.c)
+- Fold swarm-l357-nest-bench-stage4-fix into main (editing README.md, docs/NOW.md, docs/UNIVERSAL_MERGE.md, include/wubu_nest_merge.h, scripts/wubu_nest_bench.sh)
+- Euclidean-parametrized Poincare embedding and readout rows (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c, tests/test_euclidparam_model.c)
+- Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_model.h, src/wubu_model.c)
+- Fix live resume divergence and hang from reverted double-precision change
 
 ## Recent results
-- swarm_l409_math_hyperbolic_dropout: GOAL G1 | OUTCOME neutral | METRIC hyperbolic_dropout_gpu_ab not_run -> queued_needs-gpu (worker-reported)
-- swarm_l423_math_nest_phi_logcurv_schedule_fix: GOAL G1 | OUTCOME win | METRIC curv_sched_review_defects 5 -> 0 (worker-reported)
-- swarm_l396_math_gyromidpoint_attention: GOAL G1 | OUTCOME neutral | METRIC ball_attn_agg_gate_checks 0 -> 31 (CPU+CUDA wired default ON; GPU A/B queued in docs/NOW.md needs-gpu) (worker-reported)
-- swarm_l413_math_nest_spatiotemporal_dual_fix: GOAL G6 | OUTCOME win | METRIC g6_heldout_rel_mse_improvement invalid(train=eval) -> +0.0490 (CI [0.0214,0.0651]) (worker-reported)
-- swarm_l391_math_nest_descriptor_spread_fix: GOAL G1 | OUTCOME win | METRIC nest_desc_control_sigma_raw_grad 1.80e-02 -> 0.00e+00 (worker-reported)
-- swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l394_math_nest_tangent_flow_fix: GOAL G1 | OUTCOME win | METRIC tangent_flow_reviewer_defects 4 -> 0 (worker-reported)
 - swarm_l408_port_bda5efe8: GOAL G5 | OUTCOME win | METRIC fast_build_rc 1 -> 0 (worker-reported)
 - swarm_l397_math_ball_vae_kl_latent_fix: GOAL G1 | OUTCOME win | METRIC ball_vae_review_defects 5 -> 0 (worker-reported)
 - swarm_l422_math_nest_scale_aware_maps_fix: GOAL G1 | OUTCOME neutral | METRIC exp_scale_reviewer_defects 4 -> 0 (worker-reported)
+- swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_checks_failing 6 -> 0 (worker-reported)
+- swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
+- swarm_l393_math_nest_resonant_anisotropy_gate: GOAL G1 | OUTCOME neutral | METRIC nest_gate_unit_checks 30 -> 30 (gate FO; post-merge build+manifest green; GPU A/B queued in needs-gpu) (worker-reported)
+- swarm_l433_port_02375ec9: GOAL G5 | OUTCOME win | METRIC wubu_fast_build 0 -> 1 (worker-reported)
+- swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
+- swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
 
 ## needs-gpu
-
-Experiments for the laptop trainer (see docs/LAPTOP_TRAINER.md). Recovered from git history; check docs and issue #2 for results before rerunning an experiment.
-
-- geo-audit parity A/B on the RTX 5050 at commit e53bb73 (treatment: geo_audit=1 default; control: 1f8e48e, geo_audit=0 default). For each seed in 42 43 44 and each binary, train 2,000,000 tokens with the identical command (977 steps x batch 16 x ctx 128):
-  `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 977 --batch 16 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --geo-audit --geo-audit-every 100 --geo-audit-tol 1e-4 --save checkpoints/geo_audit_s42.wubu`
-  then per-domain held-out BPC `./wubu_fast --eval checkpoints/geo_audit_s42.wubu --val data/wubu_val.txt --val-domains wubu:data/wubu_val.txt,fineweb:val_fineweb_edu.txt` and Pareto `python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/geo_audit_s42.wubu --bin ./wubu_fast --val data/wubu_val.txt --seed 42 --tokens 64 --out checkpoints/geo_audit_s42.pareto.json` (compare with `--baseline 0`). Win iff every audit rel err <= 1e-4, zero failures, mean per-domain BPC delta within +/-0.005 and no domain worse than +0.005; report params, resident bytes, disk footprint, energy/token and latency/token.
-- [ ] `multi-hop attention A/B` at commit `549bebd`: `make -j2 wubu-fast && python3 scripts/wubu_ball_hops_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=data/val_fineweb_edu.txt --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --hops 2 --out-dir checkpoints/ball_hops_ab` (2,000,896 tokens/seed; baseline arm `--ball-hops 0`, hop arm `--ball-hops 2`; writes per-domain BPC and Pareto records; no GPU/data in worktree).
-- swarm-l243-math-conformal-lr-boundary-clip (base 1f8e48e, run on RTX 5050 / Hermes): 3-seed matched-token A/B (seeds 42/43/44, 2,048,000 tokens/seed = `--batch 32 --ctx-len 128 --steps 500`) on the fixed FineWeb slice and `data/wubu_val.txt`; the two arms differ ONLY by `--no-conformal-lr --no-clip-boundary-invariant` vs default (both ON). Report per-domain held-out BPC, params, resident bytes, disk footprint, energy/token and latency/token via `scripts/wubu_efficiency_pareto.py`.
-  Command: `for s in 42 43 44; do for arm in base conf; do extra="--conformal-lr --clip-boundary-invariant"; [ "$arm" = base ] && extra="--no-conformal-lr --no-clip-boundary-invariant"; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --ctx-len 128 --batch 32 --steps 500 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 $extra --save /tmp/wubu_${arm}_${s}.wubu; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/wubu_${arm}_${s}.wubu --bin ./wubu_fast --val data/wubu_val.txt --seed $s --tokens 2048 --label ${arm}_${s} --out /tmp/pareto_${arm}_${s}.json; done; done && python3 scripts/wubu_efficiency_pareto.py compare /tmp/pareto_base_42.json /tmp/pareto_base_43.json /tmp/pareto_base_44.json /tmp/pareto_conf_42.json /tmp/pareto_conf_43.json /tmp/pareto_conf_44.json --baseline /tmp/pareto_base_42.json --json`
-  Gate: mean paired BPC delta <= -0.010, 95% paired-CI upper < 0, no domain worse than +0.010, latency/token <= +2%, boundary-clip invariant green (already covered by `make test_wubu_conformal_opt`, CPU path; CUDA path must also be confirmed on the 5050).
-- swarm-l242 block-probe matched-token A/B (code commit `53fd9ec`, RTX 5050): probe-on vs probe-off, seeds 42/43/44, 1024 steps x batch 16 x ctx 128 = 2,097,152 tokens/seed, held-out `data/wubu_val.txt` + `data/val_fineweb_edu.txt`, full `scripts/wubu_efficiency_pareto.py` ledger. Probe-on command:
-  `for s in 42 43 44; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --d-model 128 --n-layers 4 --n-heads 16 --ff 256 --vocab-size 256 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 --block-probe --block-probe-steps 1000 --save /tmp/bp-on-s$s.wubu; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --d-model 128 --n-layers 4 --n-heads 16 --ff 256 --vocab-size 256 --lr 0.0008 --seed $s --gpu-backend cuda --gpu-device 0 --save /tmp/bp-off-s$s.wubu; done`
-  Evaluate both arms per domain (`--val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt`) and record tok/s, params, resident bytes, energy/token, latency/token. Win threshold: all 7 probes pass, CPU/GPU max diff <= 1e-5, mean paired per-domain BPC delta within +/-0.005 (no domain worse than +0.005), tok/s within 1%. Current CPU measurement: `--block-probe` fails closed on `ball` (max c*||x||^2 = 2.3326 tiny 4L/d16, 10.1554 tiny preset 4L) and `dropout0`; see `docs/BLOCK_PROBE_GATE.md`.
-- **EuclidParam matched-token A/B** (code commit `b59cd0b`, no GPU in this worktree). Run on the RTX 5050, seeds 42/43/44, 1024 steps x batch 16 x ctx 128 = 2,097,152 tokens/seed on `data/wubu_train.txt`, held-out `data/wubu_val.txt` + fixed FineWeb slice; arms: on (default) vs `--no-euclidparam-embed --no-euclidparam-readout`:
-  `for s in 42 43 44; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --batch 16 --steps 1024 --workers 4 --seed $s --gpu-backend cuda --gpu-device 0 --save checkpoints/ep_on_s$s.wubu; ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --batch 16 --steps 1024 --workers 4 --seed $s --gpu-backend cuda --gpu-device 0 --no-euclidparam-embed --no-euclidparam-readout --save checkpoints/ep_off_s$s.wubu; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/ep_on_s$s.wubu --val data/wubu_val.txt --seed $s --tokens 1024 --label ep_on_s$s --out checkpoints/ep_on_s$s.json; python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/ep_off_s$s.wubu --val data/wubu_val.txt --seed $s --tokens 1024 --label ep_off_s$s --out checkpoints/ep_off_s$s.json; done` then `python3 scripts/wubu_efficiency_pareto.py compare checkpoints/ep_off_s42.json checkpoints/ep_on_s42.json` (repeat 43/44) plus per-domain BPC + FineWeb slice. Win threshold: mean paired per-domain BPC delta <= -0.010 with 95% CI upper < 0, no domain worse than +0.010, no parameter-count or resident-byte increase, zero clip events.
-- Ball flow matching aux matched-token A/B (seeds 42/43/44, 2,097,152 tokens/seed each, base commit e3e3b68):
-  control `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0 --save /tmp/bf_ctrl_s42.wubu`
-  arm `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0.02 --ball-flow-steps 4 --ball-flow-noise 0.05 --save /tmp/bf_arm_s42.wubu`
-  repeat seeds 43/44, evaluate per-domain BPC on data/wubu_val.txt plus the fixed FineWeb slice, run `scripts/wubu_efficiency_pareto.py`; win needs mean paired per-domain delta <= -0.010 with CI upper < 0, no domain worse than +0.010, zero off-manifold steps, latency/token <= +10%.
-- **entail-cone A/B** (commit `60c08d6`, RTX 5050): matched-token GPU A/B seeds 42/43/44, `--scale base` (4L d128 H16 ff256 ctx128), 2048 steps x batch 8 x ctx 128 = 2,097,152 tokens/seed, control vs `--entail-cone-weight 0.05 --entail-cone-aperture 0.5`; held-out `data/wubu_val.txt` and `data/val_fineweb_edu.txt`, per-domain BPC and `scripts/wubu_efficiency_pareto.py`. Exact loop:
-```bash
-git checkout 60c08d6 && make -j2 wubu-fast
-for seed in 42 43 44; do
-  ./wubu_fast --train data/wubu_train.txt --steps 2048 --batch 8 --workers 4 \
-    --scale base --ctx-len 128 --lr 0.0008 --seed $seed \
-    --entail-cone-weight 0.0 --entail-cone-aperture 0.5 \
-    --gpu-backend cuda --gpu-device 0 --save /tmp/entail_ctrl_s${seed}.wubu
-  ./wubu_fast --train data/wubu_train.txt --steps 2048 --batch 8 --workers 4 \
-    --scale base --ctx-len 128 --lr 0.0008 --seed $seed \
-    --entail-cone-weight 0.05 --entail-cone-aperture 0.5 \
-    --gpu-backend cuda --gpu-device 0 --save /tmp/entail_arm_s${seed}.wubu
-  ./wubu_fast --eval /tmp/entail_ctrl_s${seed}.wubu \
-    --val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt
-  ./wubu_fast --eval /tmp/entail_arm_s${seed}.wubu \
-    --val-domains wubu:data/wubu_val.txt,fineweb:data/val_fineweb_edu.txt
-  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/entail_ctrl_s${seed}.wubu \
-    --val data/wubu_val.txt --seed $seed --tokens 2000000 --out /tmp/entail_ctrl_s${seed}.json
-  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/entail_arm_s${seed}.wubu \
-    --val data/wubu_val.txt --seed $seed --tokens 2000000 --out /tmp/entail_arm_s${seed}.json
-done
-python3 scripts/wubu_efficiency_pareto.py compare /tmp/entail_ctrl_s42.json /tmp/entail_arm_s42.json \
-  /tmp/entail_ctrl_s43.json /tmp/entail_arm_s43.json \
-  /tmp/entail_ctrl_s44.json /tmp/entail_arm_s44.json --baseline /tmp/entail_ctrl_s42.json
-```
-  Win threshold: structured-domain mean paired BPC delta <= -0.005 with 95% CI upper < 0; no domain worse than +0.010; `make test_entail_cone` passes. See `docs/ENTAILMENT_CONE.md`.
-- ball-infonce A/B (commit b58ed41): matched-token arms vs baseline (`--ball-infonce-weight 0`), seeds 42/43/44, 2,000,000 tokens/seed, held-out `data/wubu_val.txt` + fixed FineWeb slice, per-domain BPC and `scripts/wubu_efficiency_pareto.py compare`:
-  `for seed in 42 43 44; do for w in 0 0.05; do ./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 977 --batch 64 --workers 2 --seed $seed --lr 0.0008 --ball-infonce-weight $w --ball-infonce-temp 0.2 --ball-infonce-stride 8 --gpu-backend cuda --gpu-device 0 --save /tmp/ball_infonce_s${seed}_w${w}.wubu; done; done`
-  Win threshold: mean paired per-domain BPC delta <= -0.005 with 95% CI upper < 0, recall@1 +5 pts with 95% CI > 0, no domain worse than +0.010, latency/token <= +5%.
-- swarm_l266_deploy_and_restore_latest_grown_checkpoint: GOAL G5 | OUTCOME win | METRIC live_eval_load 0 -> 1 (pre-hops fingerprint fallback; live.sh records eval rc/output and separates timeouts from incompatible checkpoints) (worker-reported)
-- swarm_l264_math_block_onball_invariant_probe_fix: GOAL G5 | OUTCOME win | METRIC block_probe_cpu_gpu_false_pass 1 -> 0 (worker-reported)
-- swarm_l267_math_conformal_lr_boundary_clip_fix: GOAL G1 | OUTCOME win | METRIC conformal_opt_pass 44 -> 50 (worker-reported)
-- Ball flow matching aux matched-token A/B (seeds 42/43/44, 2,097,152 tokens/seed each, base commit 6bf3b93; velocity head always allocated so control/arm have identical params):
-  control `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0 --save /tmp/bf_ctrl_s42.wubu`
-  arm `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --steps 1024 --batch 16 --workers 1 --ctx-len 128 --seed 42 --gpu-backend cuda --gpu-device 0 --ball-flow-weight 0.02 --ball-flow-steps 4 --ball-flow-noise 0.05 --save /tmp/bf_arm_s42.wubu`
-  repeat seeds 43/44, evaluate per-domain BPC on data/wubu_val.txt plus the fixed FineWeb slice, run `scripts/wubu_efficiency_pareto.py`; win needs mean paired per-domain delta <= -0.010 with CI upper < 0, no domain worse than +0.010, zero off-manifold steps, latency/token <= +10%.
-
-Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One line each: card, commit, exact command.
-- 2027-01-01: GPU link fix. `wubu_hierarchy_span_pairs` moved to `src/wubu_hierarchy_spans.c` and linked into `libwubu_gpu.a` by `scripts/build_wubu_gpu.sh` (unblocks the laptop CUDA build after entail-cone 60c08d6).
-- swarm_l249_math_ball_contrastive_infonce_loss: GOAL G1 | OUTCOME neutral | METRIC ball_infonce_deterministic_checks 0 -> 6 (worker-reported)
-- swarm_l269_math_ball_euclidparam_projection_fix: GOAL G1 | OUTCOME neutral | METRIC test_euclidparam_model_failures 9 -> 0 (worker-reported)
-- swarm_l275_gap_round_2: GOAL G7 | OUTCOME neutral | METRIC g7_top5_uncovered_gaps_with_round2_recipe 0 -> 5 (worker-reported)
-- swarm_l271_math_ball_flow_matching_aux_fix: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 16 -> 28 (worker-reported)
-- CUDA trainer all-on composition: `wubu_cuda_trainer_config_supported` still rejects `huginn=1` and `n_loops>1`, so the combined default model (Huginn + K>1 + transport + nest) is CPU-only; CUDA needs multi-slot Huginn/looped layer-loop support before the default model can train on the laptop (see docs/ALL_DESIGNS_ON.md).
-- 2027-01-01: GPU link fix. `wubu_hierarchy_span_pairs` moved to `src/wubu_hierarchy_spans.c` and linked into `libwubu_gpu.a` by `scripts/build_wubu_gpu.sh` (unblocks the laptop CUDA build after entail-cone 60c08d6). Gate DB now checks every `wubu_*` call in `src/wubu_gpu_kernels.cu` resolves against the device TU, inline headers, or the linked host objects.
-- **product-head-split A/B re-run (G1, commit 23bc23f, RTX 5050 sm_120).**
-  The earlier +5.56 BPC negative was measured with broken Euclidean-head
-  geometry (Poincare `sqrt_c` for Euclidean heads, hardcoded `c_h=1e-9`,
-  Euclidean `d_c_h` leaking into the learnable curvature gradient, and a
-  baseline that could not reset a checkpoint-stored split). All four are
-  fixed; the CUDA probe gained `feature-split-euc-curv` and
-  `feature-split-mixed-euc` cases. Re-run the matched-token 3-seed A/B on
-  the laptop (2,000,896 tokens/seed/arm, warm start `peers/grokbot/wubu.wubu`):
-  ```
-  make wubu-fast
-  python3 scripts/wubu_product_head_split_ab.py \
-    --checkpoint peers/grokbot/wubu.wubu \
-    --train-file peers/hermes/wubu_train.txt \
-    --domain wubu=data/wubu_val.txt \
-    --domain fineweb=val_fineweb_edu.txt \
-    --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 8e-4 \
-    --split 8 --gpu-backend cuda --gpu-device 0 \
-    --out-dir /tmp/phs_ab_23bc23f --log /tmp/phs_ab_23bc23f/ab.log
-  ```
-  The harness now passes `--product-head-split 0` explicitly for the
-  baseline arm and `--product-head-split 8` for the arm. Win gate unchanged:
-  mean paired held-out BPC delta <= -0.010 with 95% CI upper < 0, no domain
-  regression worse than +0.010, max_bn2 < 0.95, Pareto win at matched
-  tokens/params/seeds; report per-domain BPC, params, resident/disk bytes,
-  energy/token and latency/token via `scripts/wubu_efficiency_pareto.py`.
-- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
-- swarm_l295_math_hyperbolic_rmsnorm_rope_fix: GOAL G1 | OUTCOME neutral | METRIC hyp_geom_review_defects 4 -> 0 (worker-reported)
-- swarm_l242_math_block_onball_invariant_probe: GOAL G5 | OUTCOME neutral | METRIC block_probe_gate 0 -> 1 (worker-reported)
-- swarm_l253_math_multihop_ball_message_passing: GOAL G1 | OUTCOME neutral | METRIC mean paired per-domain held-out BPC delta unmeasured -> must be <= -0.010 (95% CI upper < 0, no domain > +0.010) (worker-reported)
-- swarm_l243_math_conformal_lr_boundary_clip: GOAL G1 | OUTCOME neutral | METRIC paired_heldout_bpc_delta unmeasured -> unmeasured (gate <= -0.010, CI upper < 0, latency <= +2%) (worker-reported)
-- swarm_l248_math_ball_euclidparam_projection: GOAL G1 | OUTCOME neutral | METRIC matched_token_gpu_ab_val_bpc unmeasured -> queued_needs-gpu (worker-reported)
-- swarm_l257_math_ball_flow_matching_aux: GOAL G1 | OUTCOME neutral | METRIC ball_flow_gate_checks 0 -> 16 (worker-reported)
-- swarm_l241_port_46230d0c: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 5 -> 0 (worker-reported)
-- swarm_l260_math_entailment_cone_aux_loss: GOAL G1 | OUTCOME neutral | METRIC entail_cone_test_checks 0 -> 19 (worker-reported)
-- swarm_l272_fix_grown_checkpoint_reload_all_on_fix: GOAL G5 | OUTCOME win | METRIC exported_weight_elems_vs_opt_nelems 8205/8493 -> 8493/8493 (worker-reported)
-- swarm_l255_hermes_8258803420: GOAL G4 | OUTCOME win | METRIC hybrid_ssm_model_fd_max_abs 1.876548e-01 -> 9.055726e-07 (worker-reported)
-- swarm_l270_math_multihop_ball_message_passing_fix: GOAL G1 | OUTCOME win | METRIC hop_backward_regression_failures 3 -> 0 (worker-reported)
-- Fix failing gate F1
-- On-policy self-distillation (SDFT/iSDFT) for always-on learning without forgetting (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, include/wubu_continual_train.h)
-- Fix failing gate AJ (editing src/wubu_model.c, src/wubu_wizard_distill.c)
-- Fix review findings: Follow up Hermes: stack-winners (editing src/wubu_model.c)
-- Fix failing gate R
-- Fix failing gate AH (editing docs/FASTPATH.md, include/wubu_fastpath.h, src/wubu_ball_attn.c, src/wubu_curv_moe.c, src/wubu_euclidparam.c)
-- Fold swarm-l249-math-ball-contrastive-infonce-loss into main
-- Follow up Hermes: laptop-train
-- Fix failing gate X (editing src/wubu_model.c, src/wubu_wizard_shard.c, src/wubu_wizard_train.c)
-- Fix review findings: Intrinsic Poincare RMSNorm and positional rotation
-- Fold swarm-l273-all-designs-on-fix into main
-- Fix failing gate CN (editing src/wubu_model.c)
-- Fix failing gate AT (editing tests/test_live_rl.c)
-- Fix failing gate AU (editing README.md, docs/DORY_MOTHER_SEED_LIVE.md, tests/test_mother_seed_live.c)
-- Fold swarm-l244-math-attn-entropy-collapse-guard into main (editing README.md, docs/ALL_DESIGNS_ON.md, docs/ATTN_ENTROPY_COLLAPSE_GUARD.md, docs/NOW.md, docs/math/TESTS_INVENTORY.md)
-- Fix review findings: Make trunk refuse merges that break the CUDA link (editing README.md, docs/GPU_AND_DORY_READINESS.md, docs/NOW.md, scripts/build_wubu_gpu.sh, scripts/check_all_headers.sh)
-- Fix review findings: Shared input-output geodesic vocabulary decoding
-- Fix review findings: Deep math pass (theory): read every file, turn gaps into measured experiments (editing README.md, docs/math/THEORY_INVENTORY.md, research/math_cards_theory.json)
+- [ ] nested-shell curvature ladder GPU A/B (lane swarm-l371-math-nested-ball-curvature-ladder, feature commit da6b17e; based on 7e25391): on the RTX 5050 (or cluster) run `python3 scripts/wubu_shell_curvature_ab.py --gpu-backend cuda --gpu-device 0 --seeds 42,43,44 --steps 977 --batch 64 --workers 2 --scale tiny --arms baseline,init_only,obj_only,full --shell-scale PHI --shell-spread-lambda 1.0 --efficiency --workdir /tmp/wubu_shell_curvature_ab_gpu --out /tmp/wubu_shell_curvature_ab_gpu/report.json`. 4 arms x seeds 42/43/44, 977 steps x batch 64 x ctx 64 = 4,001,792 tokens/seed. Arm flags set explicitly since all-on defaults are PHI/1.0: baseline `--shell-scale 1.0 --shell-spread-lambda 0.0` (floor-ladder control), init_only `--shell-scale PHI --shell-spread-lambda 0.0`, obj_only `--shell-scale 1.0 --shell-spread-lambda 1.0`, full `--shell-scale PHI --shell-spread-lambda 1.0`. Held-out sets data/wubu_val.txt and fixed data/val_fineweb_edu.txt; report per-domain BPC, effective rank, max_bn2 and the scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, no Pareto regression. Caveat: the CUDA trainer fails closed on the all-on default config (loxorel/mp2s/einstein/lorentz/curv_moe+curv_router/huginn), so run both arms with the same CUDA-supported config and let only the shell flags differ.

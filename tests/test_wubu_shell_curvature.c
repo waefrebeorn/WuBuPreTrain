@@ -214,10 +214,14 @@ static void test_model_wiring_grad_and_ckpt(void)
 static void test_fingerprint_hashes_objective(void)
 {
     WuBuConfig base = wubu_preset(WUBU_SCALE_TINY);
+    CHECK(base.shell_scale != 1.0f,
+          "all-on preset must enable the golden shell scale");
+    CHECK(base.shell_spread_lambda > 0.0f,
+          "all-on preset must enable the shell spread/floor objective");
     const uint64_t h_base = wubu_config_fingerprint(&base);
 
     WuBuConfig spread = base;
-    spread.shell_spread_lambda = 1.0f;
+    spread.shell_spread_lambda = base.shell_spread_lambda + 1.0f;
     CHECK(wubu_config_fingerprint(&spread) != h_base,
           "fingerprint omits shell_spread_lambda when shell_scale is default");
 

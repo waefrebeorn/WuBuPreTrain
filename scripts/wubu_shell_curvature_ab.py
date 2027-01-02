@@ -148,6 +148,10 @@ def main() -> int:
     ap.add_argument("--workdir", default="/tmp/wubu_shell_curvature_ab")
     ap.add_argument("--out", default=None)
     ap.add_argument("--efficiency", action="store_true")
+    ap.add_argument("--gpu-backend", default="cpu",
+                    help="training backend passthrough (cpu or cuda)")
+    ap.add_argument("--gpu-device", type=int, default=0,
+                    help="CUDA device index when --gpu-backend cuda")
     ap.add_argument("--reuse", action="store_true",
                     help="reuse existing checkpoints instead of retraining")
     ap.add_argument("--timeout", type=int, default=3600)
@@ -166,12 +170,23 @@ def main() -> int:
     common = []
     if args.c_min_ratio is not None:
         common = ["--c-min-ratio", str(args.c_min_ratio)]
+    if args.gpu_backend and args.gpu_backend != "cpu":
+        common += ["--gpu-backend", args.gpu_backend,
+                   "--gpu-device", str(args.gpu_device)]
 
     def flags_for(arm: str) -> list[str]:
+        # All-on presets default shell_scale=PHI and shell_spread_lambda=1.0,
+        # so every arm sets both flags explicitly for a clean isolation.
         if arm == "baseline":
-            return list(common)
+            return common + [
+                "--shell-scale", "1.0",
+                "--shell-spread-lambda", "0.0",
+            ]
         if arm == "init_only":
-            return common + ["--shell-scale", str(args.shell_scale)]
+            return common + [
+                "--shell-scale", str(args.shell_scale),
+                "--shell-spread-lambda", "0.0",
+            ]
         if arm == "obj_only":
             return common + [
                 "--shell-scale", "1.0",
@@ -252,6 +267,8 @@ def main() -> int:
         "config": {"steps": args.steps, "batch": args.batch, "workers": args.workers,
                    "scale": args.scale, "seeds": seeds, "arms": arm_names,
                    "c_min_ratio": args.c_min_ratio,
+                   "gpu_backend": args.gpu_backend,
+                   "gpu_device": args.gpu_device,
                    "shell_scale": args.shell_scale,
                    "shell_spread_lambda": args.shell_spread_lambda,
                    "shell_schedule_warmup": args.shell_schedule_warmup,

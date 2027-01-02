@@ -301,3 +301,5 @@
 - 2027-01-01: folded into main: swarm-l364-math-dasgupta-shell-merge, swarm-l369-math-ball-tree-memory-index.
 
 - 2027-01-01: folded into main: carry/ebac921e7b.
+
+- 2027-01-02: folded into main: swarm-l372-port-b6a79cc2, swarm-l371-math-nested-ball-curvature-ladder, swarm-l375-math-nest-tangent-flow.
