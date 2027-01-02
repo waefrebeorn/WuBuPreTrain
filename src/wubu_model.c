@@ -17856,6 +17856,28 @@ int wubu_model_euclidparam_reparam(WuBuModel *m, int dir)
  * metadata and the trailing section table is CRC32C verified. Bulk tensor
  * payloads are copied through 64-byte-aligned AVX2/AVX-512F blocks when the
  * runtime ISA supports it, with the scalar path as oracle. */
+/* Create missing parent directories for a save path so the atomic writer
+ * does not silently fail when the default checkpoints/ tree is absent. */
+static void wubu_ensure_parent_dirs(const char *path)
+{
+    if (!path || !path[0]) return;
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return;
+    size_t dlen = (size_t)(slash - path);
+    char dir[1024];
+    if (dlen >= sizeof(dir)) return;
+    memcpy(dir, path, dlen);
+    dir[dlen] = '\0';
+    for (char *p = dir + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(dir, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(dir, 0755);
+}
+
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
 {
     if (!wubu_model_runtime_valid(m) || !path || path[0] == '\0') return -1;
@@ -17868,6 +17890,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     if (has_opt && (!wubu_float_span_finite(m->opt_m, m->n_params) ||
                     !wubu_float_span_finite(m->opt_v, m->n_params))) return -2;
     if (has_muon && !wubu_float_span_finite(m->opt_muon, m->n_params)) return -2;
+    wubu_ensure_parent_dirs(path);
     const size_t max_tensors = max_model_tensor_refs(&m->cfg) + 3u * 15u * (size_t)m->cfg.n_layers;
     WuBuTensorRef *refs = (WuBuTensorRef *)calloc(max_tensors, sizeof(WuBuTensorRef));
     if (!refs) return -1;
