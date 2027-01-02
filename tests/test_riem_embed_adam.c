@@ -39,6 +39,70 @@ static void make_row(double *x, size_t d, double scale, int seed)
     }
 }
 
+/* Independent closed-form Poincare ball (B_c^d) reference formulas, written
+ * straight from the analytic definitions so the oracle never calls the
+ * implementation it is checking. */
+static double ref_dot(const double *a, const double *b, size_t d)
+{
+    double s = 0.0;
+    for (size_t i = 0; i < d; i++) s += a[i] * b[i];
+    return s;
+}
+
+static double ref_conformal(double c, const double *x, size_t d)
+{
+    return 2.0 / (1.0 - c * ref_dot(x, x, d));
+}
+
+static void ref_mobius_add(double c, const double *u, const double *v,
+                           double *out, size_t d)
+{
+    double uu = ref_dot(u, u, d), vv = ref_dot(v, v, d), uv = ref_dot(u, v, d);
+    double A = 1.0 + 2.0 * c * uv + c * vv;
+    double B = 1.0 - c * uu;
+    double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    for (size_t i = 0; i < d; i++) out[i] = (A * u[i] + B * v[i]) / D;
+}
+
+static void ref_exp_map(double c, const double *x, const double *v,
+                        double *out, size_t d)
+{
+    double lam = ref_conformal(c, x, d);
+    double nv = sqrt(ref_dot(v, v, d));
+    if (nv < 1e-15) {
+        memcpy(out, x, d * sizeof(double));
+        return;
+    }
+    double sc = sqrt(c);
+    double coeff = tanh(0.5 * sc * lam * nv) / (sc * nv);
+    double w[64];
+    for (size_t i = 0; i < d; i++) w[i] = coeff * v[i];
+    ref_mobius_add(c, x, w, out, d);
+}
+
+/* Closed-form geodesic decay: x <- exp_0(keep * log_0(x)) with
+ * log_0(x) = atanh(sqrt(c)||x||)/(sqrt(c)||x||) * x and
+ * exp_0(v) = tanh(sqrt(c)||v||)/(sqrt(c)||v||) * v. */
+static void ref_geodesic_decay(double c, double *x, size_t d, double lr, double wd)
+{
+    double keep = 1.0 - lr * wd;
+    if (!(keep > 0.0)) keep = 0.0;
+    double sc = sqrt(c);
+    double nx = sqrt(ref_dot(x, x, d));
+    if (nx < 1e-15) return;
+    double lf = atanh(sc * nx) / (sc * nx);
+    double y[64], w[64];
+    for (size_t i = 0; i < d; i++) y[i] = lf * x[i] * keep;
+    double ny = sqrt(ref_dot(y, y, d));
+    if (ny < 1e-15) {
+        for (size_t i = 0; i < d; i++) x[i] = 0.0;
+        return;
+    }
+    double ef = tanh(sc * ny) / (sc * ny);
+    for (size_t i = 0; i < d; i++) w[i] = ef * y[i];
+    memcpy(x, w, d * sizeof(double));
+}
+
 static void test_rows_step_matches_geometry(void)
 {
     const double c = 0.5;
@@ -75,7 +139,7 @@ static void test_rows_step_matches_geometry(void)
 
     for (size_t r = 0; r < n_rows; r++) {
         for (size_t i = 0; i < dim; i++) x0[i] = xorig[r * dim + i];
-        double lam = wubu_riem_conformal(c, x0, dim);
+        double lam = ref_conformal(c, x0, dim);
         double inv_lam2 = 1.0 / (lam * lam);
         for (size_t i = 0; i < dim; i++) {
             gr[i] = g[r * dim + i] * inv_lam2;
@@ -83,8 +147,7 @@ static void test_rows_step_matches_geometry(void)
             v0[i] = (1.0 - cfg.beta2) * gr[i] * gr[i];
             step[i] = -lr * (m0[i] * inv_bc1) / (sqrt(v0[i] * inv_bc2) + cfg.eps);
         }
-        wubu_riem_exp_map(c, x0, step, xnew, dim);
-        wubu_riem_project(c, xnew, dim, cfg.ball_margin);
+        ref_exp_map(c, x0, step, xnew, dim);
         double max_err = 0.0;
         for (size_t i = 0; i < dim; i++) {
             double e = fabs((double)rows[r * dim + i] - xnew[i]);
@@ -99,8 +162,8 @@ static void test_rows_step_matches_geometry(void)
             m1_e += mv * mv;
         }
         m1_e = sqrt(m1_e);
-        double lam0 = wubu_riem_conformal(c, x0, dim);
-        double lam1 = wubu_riem_conformal(c, xnew, dim);
+        double lam0 = ref_conformal(c, x0, dim);
+        double lam1 = ref_conformal(c, xnew, dim);
         double lhs = lam0 * m0_e;
         double rhs = lam1 * m1_e;
         double rel = fabs(lhs - rhs) / (lhs > 1e-12 ? lhs : 1e-12);
@@ -129,7 +192,7 @@ static void test_rows_step_decoupled_decay(void)
     int rc = wubu_riem_adamw_rows_step(c, rows, mm, vv, g, 1u, dim, 0.1,
                                        1.0, 1.0, 1.0, &cfg);
     CHECK(rc == 0, "decay step returns 0");
-    wubu_riem_decoupled_weight_decay(c, ref, dim, 0.1, 0.1);
+    ref_geodesic_decay(c, ref, dim, 0.1, 0.1);
     double max_err = 0.0;
     for (size_t i = 0; i < dim; i++) {
         double e = fabs((double)rows[i] - ref[i]);
@@ -185,7 +248,8 @@ static void test_rows_step_ball_guard(void)
 static void test_model_flag_and_checkpoint_round_trip(void)
 {
     WuBuConfig preset = wubu_preset(WUBU_SCALE_TINY);
-    CHECK(preset.riem_embed_adam == 0u, "riem_embed_adam defaults off");
+    CHECK(preset.riem_embed_adam == 1u,
+          "riem_embed_adam is on by default (ALL DESIGNS ON)");
 
     WuBuConfig cfg = preset;
     cfg.ctx_len = 16u;
@@ -276,12 +340,139 @@ static void test_model_flag_and_checkpoint_round_trip(void)
     wubu_free(&loaded);
 }
 
+static void test_bigram_emb_and_muon_io_clip(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.ctx_len = 16u;
+    cfg.tie_embeddings = 0u;
+    cfg.bigram_emb = 1u;
+    cfg.riem_embed_adam = 1u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 4321u) == 0, "init with riem_embed_adam + bigram_emb");
+    CHECK(m.off_bigram_emb != SIZE_MAX, "bigram table present in layout");
+
+    if (!m.opt_m) m.opt_m = (float *)calloc(m.n_params, sizeof(float));
+    if (!m.opt_v) m.opt_v = (float *)calloc(m.n_params, sizeof(float));
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    CHECK(m.opt_m && m.opt_v && grad, "optimizer state and grad allocated");
+    if (!m.opt_m || !m.opt_v || !grad) { free(grad); wubu_free(&m); return; }
+
+    const char *corpus = "wubu bigram embedding tangent manifold curvature update. ";
+    uint8_t data[128];
+    size_t clen = strlen(corpus);
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)corpus[i % clen];
+    (void)wubu_seq_forward_backward(&m, data, 24u, grad, NULL);
+    m.step = 1u;
+
+    double bigram_g2 = 0.0;
+    for (size_t i = 0; i < (size_t)1024u * m.cfg.d_model; i++)
+        bigram_g2 += grad[m.off_bigram_emb + i] * grad[m.off_bigram_emb + i];
+    CHECK(bigram_g2 > 0.0, "bigram table receives gradients");
+
+    const size_t n_rows = 1024u * (size_t)m.cfg.d_model;
+    float *snap = (float *)malloc(n_rows * sizeof(float));
+    CHECK(snap != NULL, "bigram snapshot allocated");
+    if (snap) memcpy(snap, m.params + m.off_bigram_emb, n_rows * sizeof(float));
+
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    int rc = wubu_model_adamw_update_conformal(&m, grad, 1e-3, 1.0, &ac,
+                                               false, false, 1.0, 1.0, false,
+                                               0.0, 0.0);
+    CHECK(rc == 0, "riem update with bigram_emb returns 0");
+
+    double changed = 0.0;
+    for (size_t i = 0; i < n_rows && snap; i++) {
+        double d = fabs((double)m.params[m.off_bigram_emb + i] - (double)snap[i]);
+        if (d > changed) changed = d;
+    }
+    CHECK(changed > 1e-6, "bigram rows are updated by the Riemannian step");
+
+    double c_emb = (double)cfg.c_min_base;
+    double max_bn2 = 0.0;
+    for (size_t r = 0; r < 1024u; r++) {
+        double n2 = 0.0;
+        for (size_t i = 0; i < m.cfg.d_model; i++) {
+            double xv = (double)m.params[m.off_bigram_emb + r * m.cfg.d_model + i];
+            n2 += xv * xv;
+        }
+        if (c_emb * n2 > max_bn2) max_bn2 = c_emb * n2;
+    }
+    CHECK(max_bn2 < 1.0, "bigram rows stay inside the ball");
+    free(snap);
+    free(grad);
+
+    /* Interaction with the post-update MuonIO row-RMS clip: only shrinks
+     * rows, so containment must hold for emb, bigram and readout alike. */
+    WuBuTrainConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.steps = 4; tc.batch_size = 4; tc.num_workers = 1;
+    tc.lr_max = 1e-3; tc.lr_min = 1e-4; tc.weight_decay = 0.01;
+    tc.grad_clip = 1.0; tc.eval_every = 100; tc.eval_batches = 2;
+    tc.seed = 42ULL; tc.opt_type = WUBU_OPT_ADAMW;
+    tc.lr_schedule = WUBU_LR_COSINE;
+    tc.muon_io_clip = 0.02;
+    WuBuTrainStats st;
+    CHECK(wubu_train(&m, data, sizeof(data), data, sizeof(data), &tc, &st) == 0,
+          "training with bigram + muon_io_clip completes");
+    double worst = 0.0;
+    const size_t tables[3] = { m.off_emb, m.off_bigram_emb, m.off_lm_w };
+    const size_t rows[3] = { m.cfg.vocab_size, 1024u, m.cfg.vocab_size };
+    for (int t = 0; t < 3; t++) {
+        for (size_t r = 0; r < rows[t]; r++) {
+            double n2 = 0.0;
+            for (size_t i = 0; i < m.cfg.d_model; i++) {
+                double xv = (double)m.params[tables[t] + r * m.cfg.d_model + i];
+                n2 += xv * xv;
+                CHECK(isfinite(xv), "row entry finite after muon_io_clip");
+            }
+            if (c_emb * n2 > worst) worst = c_emb * n2;
+        }
+    }
+    CHECK(worst < 1.0, "emb/bigram/readout rows stay inside ball after muon_io_clip");
+    printf("[metric] riem_embed_adam_muon_io_clip_max_bn2=%.6f\n", worst);
+    wubu_free(&m);
+}
+
+static void test_error_codes_propagate(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.ctx_len = 16u;
+    cfg.riem_embed_adam = 1u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 77u) == 0, "init for error propagation test");
+    if (!m.opt_m) m.opt_m = (float *)calloc(m.n_params, sizeof(float));
+    if (!m.opt_v) m.opt_v = (float *)calloc(m.n_params, sizeof(float));
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    WuBuAdamWConfig ac = wubu_adamw_config_default();
+    m.step = 1u;
+    /* lr <= 0 is rejected by wubu_riem_adamw_rows_step (-1). */
+    int rc_bad = wubu_model_adamw_update_conformal(&m, grad, 0.0, 1.0, &ac,
+                                                   false, false, 1.0, 1.0, false,
+                                                   0.0, 0.0);
+    CHECK(rc_bad < 0, "rows-step failure propagates out of the model update");
+    /* eps <= 0 is also rejected. */
+    WuBuAdamWConfig bad_eps = ac;
+    bad_eps.eps = 0.0;
+    int rc_eps = wubu_model_adamw_update_conformal(&m, grad, 1e-3, 1.0, &bad_eps,
+                                                   false, false, 1.0, 1.0, false,
+                                                   0.0, 0.0);
+    CHECK(rc_eps < 0, "invalid eps propagates out of the model update");
+    int rc_ok = wubu_model_adamw_update_conformal(&m, grad, 1e-3, 1.0, &ac,
+                                                  false, false, 1.0, 1.0, false,
+                                                  0.0, 0.0);
+    CHECK(rc_ok == 0, "valid Riemannian update returns 0");
+    free(grad);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_rows_step_matches_geometry();
     test_rows_step_decoupled_decay();
     test_rows_step_ball_guard();
     test_model_flag_and_checkpoint_round_trip();
+    test_bigram_emb_and_muon_io_clip();
+    test_error_codes_propagate();
     printf("[test_riem_embed_adam] pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
