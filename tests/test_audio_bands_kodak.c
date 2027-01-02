@@ -105,6 +105,42 @@ static void test_band_split_and_energy(void)
           bt.end[2], bt.start[3], bt.end[3], bt.start[4], bt.end[4]);
     CHECK(wubu_band_split(256u, 0u, &bt) == -1, "band split rejects zero rate");
 
+    /* Band edges are configurable, not baked into the splitter. */
+    double hi_override[WUBU_BAND_COUNT] = { 500.0, 2000.0, 6000.0, 8000.0, 0.0 };
+    CHECK(wubu_band_split_edges(256u, 48000u, hi_override, &bt) == 0,
+          "band split with explicit edges ok");
+    /* bin_hz = 187.5 Hz: 500 Hz -> bin 3, 2000 -> 11, 6000 -> 32, 8000 -> 43 */
+    CHECK(bt.end[0] == 3 && bt.end[1] == 11 && bt.end[2] == 33 &&
+          bt.end[3] == 43 && bt.end[4] == 129,
+          "explicit band edges applied (got %d,%d,%d,%d,%d)",
+          bt.end[0], bt.end[1], bt.end[2], bt.end[3], bt.end[4]);
+    {
+        WuBuZephyrCfg zc;
+        wubu_zephyr_default_cfg(&zc);
+        CHECK(zc.band_hi_hz[0] == 300.0 && zc.band_hi_hz[1] == 4000.0 &&
+              zc.band_hi_hz[2] == 10000.0 && zc.band_hi_hz[3] == 16000.0,
+              "default cfg band edges are 300/4k/10k/16k");
+        zc.band_hi_hz[0] = 500.0;
+        zc.band_hi_hz[1] = 2000.0;
+        zc.band_hi_hz[2] = 6000.0;
+        zc.band_hi_hz[3] = 8000.0;
+        zc.band_hi_hz[4] = 0.0;
+        float *tone = (float *)calloc(16000u, sizeof(float));
+        for (size_t i = 0u; i < 16000u; i++)
+            tone[i] = (float)sin(2.0 * 3.141592653589793 * 700.0 *
+                                 (double)i / 16000.0);
+        float e_o[WUBU_BAND_COUNT] = { 0 }, n_o[WUBU_BAND_COUNT] = { 0 };
+        CHECK(wubu_zephyr_band_energies(&zc, tone, 16000u, e_o, n_o) == 0,
+              "cfg-overridden band energies ok");
+        /* 700 Hz falls in band 1 (500..2000 Hz) only. */
+        CHECK(n_o[1] > 0.9f && n_o[0] < 0.1f && n_o[2] < 0.1f,
+              "cfg band override routes 700 Hz to band 1 (%.3f %.3f %.3f)",
+              n_o[0], n_o[1], n_o[2]);
+        free(tone);
+    }
+    CHECK(wubu_band_split(256u, 48000u, &bt) == 0,
+          "band split restored to default edges");
+
     const uint32_t frames = 4u, bins = 129u;
     float *mag = (float *)calloc((size_t)frames * bins, sizeof(float));
     for (uint32_t t = 0u; t < frames; t++)
@@ -173,8 +209,91 @@ static void test_kodak_layout(void)
           "kodak magnitude mean abs error %.4f", dmag / (double)(frames * bins));
     CHECK(corr / (double)(frames * bins) > 0.998,
           "kodak phase cosine mean %.5f", corr / (double)(frames * bins));
+
+    /* The layout is exact 1:1 only: a grid that does not fit is rejected
+     * instead of silently nearest-resampled (which destroys phase). */
+    WuBuKodak small;
+    CHECK(wubu_kodak_init(&small, 4u, 4u) == 0, "kodak small init");
+    CHECK(wubu_kodak_pack(&small, mag, phase, frames, bins) == -1,
+          "kodak pack rejects a grid larger than the canvas");
+    CHECK(wubu_kodak_unpack(&small, umag, uphase, frames, bins) == -1,
+          "kodak unpack rejects a grid larger than the canvas");
+    wubu_kodak_free(&small);
+
+    /* Shipped path quantizes the canvas to uint8; verify that round trip. */
+    {
+        const uint32_t qframes = 8u, qbins = 16u;
+        WuBuKodak qk;
+        CHECK(wubu_kodak_init(&qk, qbins, qframes) == 0, "kodak u8 init");
+        qk.fixed_scale = 1;
+        qk.mag_scale = 1.7f;
+        CHECK(wubu_kodak_pack(&qk, mag, phase, qframes, qbins) == 0,
+              "kodak u8 pack");
+        /* quantize exactly like the live encoder (round(v*255)/255) */
+        for (size_t i = 0u; i < (size_t)qframes * qbins * 3u; i++) {
+            float v = qk.pixels[i];
+            if (!(v >= 0.0f)) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            qk.pixels[i] = (float)((int)(v * 255.0f + 0.5f)) / 255.0f;
+        }
+        float *qmag = (float *)calloc((size_t)qframes * qbins, sizeof(float));
+        float *qphase = (float *)calloc((size_t)qframes * qbins, sizeof(float));
+        CHECK(wubu_kodak_unpack(&qk, qmag, qphase, qframes, qbins) == 0,
+              "kodak u8 unpack");
+        double qerr = 0.0, qsig = 0.0, qcos = 0.0;
+        for (uint32_t t = 0u; t < qframes; t++)
+            for (uint32_t k = 0u; k < qbins; k++) {
+                size_t i = (size_t)t * qbins + k;
+                double dm = (double)mag[i] - (double)qmag[i];
+                qsig += (double)mag[i] * (double)mag[i];
+                qerr += dm * dm;
+                double dph = (double)phase[i] - (double)qphase[i];
+                while (dph > 3.141592653589793) dph -= 6.283185307179586;
+                while (dph < -3.141592653589793) dph += 6.283185307179586;
+                qcos += cos(dph);
+            }
+        double qsnr = (qerr > 1e-18) ? 10.0 * log10(qsig / qerr) : 99.0;
+        CHECK(qsnr > 25.0, "kodak uint8 magnitude SNR %.2f dB", qsnr);
+        CHECK(qcos / (double)(qframes * qbins) > 0.995,
+              "kodak uint8 phase cosine mean %.5f",
+              qcos / (double)(qframes * qbins));
+        free(qmag); free(qphase);
+        wubu_kodak_free(&qk);
+    }
+
+    /* The B channel is payload: R saturates for large magnitudes and the
+     * decoder refines them from B = mag/(1+mag). */
+    {
+        float rgb[3];
+        wubu_kodak_pixel_pack(50.0f, 0.0f, 1.0f, rgb);
+        CHECK(rgb[0] >= 0.9999f, "R channel saturates for mag=50 at scale 1");
+        float bad = 0.0f, bphase = 0.0f;
+        /* emulate an 8-bit canvas pixel */
+        float ur = (float)((int)(rgb[0] * 255.0f + 0.5f)) / 255.0f;
+        float ug = (float)((int)(rgb[1] * 255.0f + 0.5f)) / 255.0f;
+        float ub = (float)((int)(rgb[2] * 255.0f + 0.5f)) / 255.0f;
+        wubu_kodak_pixel_unpack(ur, ug, ub, 1.0f, &bad, &bphase);
+        CHECK(fabsf(bad - 50.0f) < 0.5f,
+              "B channel recovers saturated magnitude (got %.3f)", bad);
+    }
     wubu_kodak_free(&kd);
     free(mag); free(phase); free(umag); free(uphase);
+}
+
+static void test_layout_win_predicate(void)
+{
+    /* Paired win predicate: a layout is a win only when it beats the
+     * matched control, never on a control-independent correlation floor. */
+    CHECK(!wubu_audio_layout_win(45.44, 45.44, 0.999986, 0.999986, 1.0, 1e-4),
+          "identical layouts are not a win");
+    CHECK(!wubu_audio_layout_win(41.46, 45.44, 0.999964, 0.999986, 1.0, 1e-4),
+          "measured Kodak loss (lower SNR and corr than control) is not a win");
+    CHECK(wubu_audio_layout_win(46.50, 45.44, 0.9990, 0.9990, 1.0, 1e-4),
+          "SNR >= control + 1 dB is a win");
+    CHECK(wubu_audio_layout_win(45.44, 45.44, 0.99997, 0.99985, 1.0, 1e-4),
+          "correlation margin over control is a win");
+    CHECK(!wubu_audio_layout_win(45.44, 45.44, 0.99986, 0.99985, 1.0, 1e-4),
+          "correlation gain below the margin is not a win");
 }
 
 static void test_live_bridge(void)
@@ -215,9 +334,20 @@ static void test_live_bridge(void)
     CHECK(rc_ok[0], "bitstream control round-trip ok");
     CHECK(rc_ok[1], "kodak layout round-trip ok (header flag recorded)");
     CHECK(corr[1] >= 0.99, "kodak waveform correlation >= 0.99 (%.6f)", corr[1]);
-    CHECK((snr[1] >= snr[0] + 1.0) || corr[1] >= 0.99,
-          "G6 win threshold: SNR >= control+1 dB (%.2f vs %.2f) or corr >= 0.99",
-          snr[1], snr[0]);
+    {
+        /* Paired comparison against the matched control, not a
+         * control-independent floor. The measured Kodak arm currently loses
+         * SNR, so this is reported honestly as a non-win. */
+        bool win = wubu_audio_layout_win(snr[1], snr[0], corr[1], corr[0],
+                                         1.0, 1e-4);
+        printf("[AUDIO-G6] paired win=%d snr_delta_db=%+.2f corr_delta=%+.6f\n",
+               win ? 1 : 0, snr[1] - snr[0], corr[1] - corr[0]);
+        CHECK(win == ((snr[1] >= snr[0] + 1.0) ||
+                      (corr[1] >= corr[0] + 1e-4)),
+              "paired win predicate matches the measured control comparison");
+        CHECK(snr[1] >= 30.0, "kodak reconstruction SNR above 30 dB (%.2f)",
+              snr[1]);
+    }
 
     /* 5-band energy vector from the same probe. */
     float e5[5] = { 0 }, n5[5] = { 0 };
@@ -265,6 +395,101 @@ static void test_live_bridge(void)
 
 /* Optional real held-out audio check: set WUBU_AUDIO_PROBE_WAV to a PCM16
  * WAV path. Reports both layouts plus the 5-band energy vector (no gate). */
+static void test_kodak_integrity_and_flags(void)
+{
+    WuBuZephyrCfg zc;
+    wubu_zephyr_default_cfg(&zc);
+    const uint32_t sr = zc.sample_rate;
+    size_t n = (size_t)((double)sr * (double)zc.duration_secs);
+    float *ref = (float *)calloc(n, sizeof(float));
+    float *rec = (float *)calloc(n, sizeof(float));
+    size_t tile_bytes = (size_t)zc.res * zc.res * 3u;
+    uint8_t *tile = (uint8_t *)calloc(tile_bytes, 1u);
+    uint8_t *copy = (uint8_t *)calloc(tile_bytes, 1u);
+    build_probe(ref, n, sr);
+    CHECK(wubu_zephyr_encode_rgb(&zc, ref, n, tile) == 0,
+          "integrity: kodak encode ok");
+    size_t nw = 0u;
+    CHECK(wubu_zephyr_decode_rgb(&zc, tile, rec, n, &nw) == 0 && nw == n,
+          "integrity: unmodified kodak tile decodes");
+
+    /* Encoded header flags are read back (metadata is consumed). */
+    CHECK(wubu_zephyr_tile_kodak_layout(tile, &zc) == 1,
+          "tile flag: kodak layout bit is set");
+    CHECK(wubu_zephyr_tile_audio_bands(tile, &zc) == 1,
+          "tile flag: audio bands bit is set");
+    {
+        WuBuZephyrCfg c2 = zc;
+        c2.kodak_layout = false;
+        CHECK(wubu_zephyr_encode_rgb(&c2, ref, n, copy) == 0 &&
+              wubu_zephyr_tile_kodak_layout(copy, &zc) == 0 &&
+              wubu_zephyr_tile_audio_bands(copy, &zc) == 1,
+              "tile flag: bitstream control clears only the kodak bit");
+    }
+
+    /* Clear the AUDIO_BANDS header bit and verify the reader observes it. */
+    {
+        memcpy(copy, tile, tile_bytes);
+        uint32_t bw = zc.res >= 512u ? 16u : (zc.res >= 256u ? 8u : 4u);
+        uint32_t x0 = 9u * bw;
+        for (uint32_t y = 0u; y < zc.header_h; y++)
+            for (uint32_t x = x0; x < x0 + bw && x < zc.res; x++) {
+                uint8_t *px = copy + ((size_t)y * zc.res + x) * 3u;
+                for (uint32_t ch = 0u; ch < 3u; ch++)
+                    px[ch] = (uint8_t)(px[ch] & ~WUBU_ZEPHYR_FLAG_AUDIO_BANDS);
+            }
+        CHECK(wubu_zephyr_tile_audio_bands(copy, &zc) == 0,
+              "tile flag: cleared AUDIO_BANDS bit is read back as 0");
+    }
+    CHECK(wubu_zephyr_tile_audio_bands((const uint8_t *)"not a tile", &zc) == -1,
+          "tile flag: invalid header returns -1");
+
+    /* Fail closed on payload corruption (checksum lives in the peak bar). */
+    memcpy(copy, tile, tile_bytes);
+    {
+        uint32_t y0 = zc.header_h + 3u;
+        uint32_t x0 = 5u;
+        copy[((size_t)y0 * zc.res + x0) * 3u] ^= 0x01u;
+    }
+    CHECK(wubu_zephyr_decode_rgb(&zc, copy, rec, n, &nw) != 0,
+          "integrity: single flipped payload byte fails closed");
+
+    /* Corrupt the mag_scale f32 slot (peak-bar top row). */
+    memcpy(copy, tile, tile_bytes);
+    {
+        size_t off = ((size_t)zc.header_h * zc.res +
+                      (zc.res - zc.peak_bar_w)) * 3u;
+        copy[off] ^= 0xFFu;
+    }
+    CHECK(wubu_zephyr_decode_rgb(&zc, copy, rec, n, &nw) != 0,
+          "integrity: corrupted magnitude scale fails closed");
+
+    /* Corrupt the checksum slot itself (peak-bar second row). */
+    memcpy(copy, tile, tile_bytes);
+    {
+        size_t off = ((size_t)(zc.header_h + 1u) * zc.res +
+                      (zc.res - zc.peak_bar_w)) * 3u;
+        copy[off] ^= 0x01u;
+    }
+    CHECK(wubu_zephyr_decode_rgb(&zc, copy, rec, n, &nw) != 0,
+          "integrity: corrupted checksum fails closed");
+
+    /* Missing header ('Z','S' magic gone) fails closed. */
+    memcpy(copy, tile, tile_bytes);
+    {
+        uint32_t bw = zc.res >= 512u ? 16u : (zc.res >= 256u ? 8u : 4u);
+        for (uint32_t y = 0u; y < zc.header_h; y++)
+            for (uint32_t x = 0u; x < bw && x < zc.res; x++) {
+                uint8_t *px = copy + ((size_t)y * zc.res + x) * 3u;
+                px[0] = px[1] = px[2] = (uint8_t)'X';
+            }
+    }
+    CHECK(wubu_zephyr_decode_rgb(&zc, copy, rec, n, &nw) != 0,
+          "integrity: missing header magic fails closed");
+
+    free(ref); free(rec); free(tile); free(copy);
+}
+
 static void test_real_wav_probe(void)
 {
     const char *path = getenv("WUBU_AUDIO_PROBE_WAV");
@@ -342,7 +567,9 @@ int main(void)
     printf("=== WuBu Audio Bands + Kodak Layout Gate ===\n");
     test_band_split_and_energy();
     test_kodak_layout();
+    test_layout_win_predicate();
     test_live_bridge();
+    test_kodak_integrity_and_flags();
     test_real_wav_probe();
     printf("=== Audio Bands + Kodak Summary: %d passed, %d failed ===\n",
            g_pass, g_fail);

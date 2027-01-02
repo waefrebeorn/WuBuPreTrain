@@ -1897,6 +1897,7 @@ void wubu_zephyr_default_cfg(WuBuZephyrCfg *cfg)
     cfg->min_roundtrip_snr_db = 40.0;
     cfg->kodak_layout  = true;
     cfg->audio_bands   = true;
+    wubu_band_default_edges_hz(cfg->band_hi_hz);
 }
 
 void wubu_zephyr_microtile_cfg(WuBuZephyrCfg *cfg, uint32_t sample_rate,
@@ -1920,6 +1921,7 @@ void wubu_zephyr_microtile_cfg(WuBuZephyrCfg *cfg, uint32_t sample_rate,
     cfg->min_roundtrip_snr_db = 40.0;
     cfg->kodak_layout  = true;
     cfg->audio_bands   = true;
+    wubu_band_default_edges_hz(cfg->band_hi_hz);
 }
 
 /* Scalar O(n^2) DFT fallback for non-power-of-two transforms. */
@@ -2677,6 +2679,63 @@ static float zephyr_peak_bar_get_f32(const uint8_t *rgb, uint32_t res,
     return v;
 }
 
+/* Raw u32 slot in the protected peak bar (row header_h + row_off, first four
+ * pixels). Used for the Kodak payload checksum. */
+static void zephyr_peak_bar_put_u32(uint8_t *rgb, uint32_t res,
+                                    uint32_t header_h, uint32_t peak_bar_w,
+                                    uint32_t row_off, uint32_t v)
+{
+    if (!rgb || peak_bar_w < 4u || header_h + row_off >= res) return;
+    uint32_t x0 = res - peak_bar_w;
+    uint8_t bytes[4];
+    memcpy(bytes, &v, 4u);
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint8_t *px = rgb + ((size_t)(header_h + row_off) * res + (x0 + i)) * 3u;
+        px[0] = bytes[i];
+        px[1] = bytes[i];
+        px[2] = bytes[i];
+    }
+}
+
+static int zephyr_peak_bar_get_u32(const uint8_t *rgb, uint32_t res,
+                                   uint32_t header_h, uint32_t peak_bar_w,
+                                   uint32_t row_off, uint32_t *out)
+{
+    if (!rgb || !out || peak_bar_w < 4u || header_h + row_off >= res) return -1;
+    uint32_t x0 = res - peak_bar_w;
+    uint8_t bytes[4];
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint8_t *px =
+            rgb + ((size_t)(header_h + row_off) * res + (x0 + i)) * 3u;
+        bytes[i] = px[0];
+    }
+    memcpy(out, bytes, 4u);
+    return 0;
+}
+
+static uint32_t zephyr_kodak_checksum(const uint8_t *rgb, uint32_t res,
+                                      uint32_t header_h, uint32_t peak_bar_w,
+                                      uint32_t zone_h, uint32_t spec_w)
+{
+    uint32_t h = 2166136261u;
+    if (!rgb || peak_bar_w < 4u) return h;
+    uint32_t x0 = res - peak_bar_w;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint8_t *px = rgb + ((size_t)header_h * res + (x0 + i)) * 3u;
+        h ^= (uint32_t)px[0];
+        h *= 16777619u;
+    }
+    size_t row_bytes = (size_t)spec_w * 3u;
+    for (uint32_t r = 0u; r < zone_h; r++) {
+        const uint8_t *row = rgb + (size_t)(header_h + r) * res * 3u;
+        for (size_t i = 0u; i < row_bytes; i++) {
+            h ^= (uint32_t)row[i];
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
 static uint32_t zephyr_hdr_block_w(uint32_t res)
 {
     if (res >= 512u) return 16u;
@@ -2791,6 +2850,24 @@ int wubu_zephyr_read_header(const uint8_t *rgb, uint32_t res,
     }
     hdr_out->valid = true;
     return 0;
+}
+
+int wubu_zephyr_tile_audio_bands(const uint8_t *rgb, const WuBuZephyrCfg *cfg)
+{
+    if (!cfg) return -1;
+    WuBuZephyrHeader hdr;
+    if (wubu_zephyr_read_header(rgb, cfg->res, cfg->header_h, cfg->peak_bar_w,
+                                &hdr) != 0 || !hdr.valid) return -1;
+    return (hdr.flags & WUBU_ZEPHYR_FLAG_AUDIO_BANDS) != 0u ? 1 : 0;
+}
+
+int wubu_zephyr_tile_kodak_layout(const uint8_t *rgb, const WuBuZephyrCfg *cfg)
+{
+    if (!cfg) return -1;
+    WuBuZephyrHeader hdr;
+    if (wubu_zephyr_read_header(rgb, cfg->res, cfg->header_h, cfg->peak_bar_w,
+                                &hdr) != 0 || !hdr.valid) return -1;
+    return (hdr.flags & WUBU_ZEPHYR_FLAG_KODAK_LAYOUT) != 0u ? 1 : 0;
 }
 
 static int zephyr_cfg_valid(const WuBuZephyrCfg *cfg)
@@ -3100,9 +3177,18 @@ static int zephyr_encode_rgb_scratch_impl(const WuBuZephyrCfg *cfg,
             if (owned) free(base);
             return -1;
         }
+        if (cfg->peak_bar_w < 4u) {
+            if (owned) free(base);
+            return -1;
+        }
         zephyr_write_header_and_peak(cfg, stored_peak, rgb_out);
         zephyr_peak_bar_put_f32(rgb_out, res, cfg->header_h, cfg->peak_bar_w,
                                 kscale);
+        zephyr_peak_bar_put_u32(rgb_out, res, cfg->header_h, cfg->peak_bar_w,
+                                1u, zephyr_kodak_checksum(rgb_out, res,
+                                                          cfg->header_h,
+                                                          cfg->peak_bar_w,
+                                                          zone_h, spec_w));
         if (owned) free(base);
         return 0;
     }
@@ -3401,12 +3487,24 @@ static int zephyr_decode_rgb_scratch_impl(const WuBuZephyrCfg *cfg,
 
     int rc = -1;
     if (kodak) {
+        /* Fail closed: the Kodak carrier has no adaptive bitfield header, so
+         * the payload checksum (stored in the protected peak bar) is the
+         * integrity gate for corrupted/truncated tiles. */
+        uint32_t stored_ck = 0u;
+        if (zephyr_peak_bar_get_u32(rgb, res, p.header_h, p.peak_bar_w, 1u,
+                                    &stored_ck) != 0) goto done;
+        if (zephyr_kodak_checksum(rgb, res, p.header_h, p.peak_bar_w,
+                                  zone_h, spec_w) != stored_ck) goto done;
         WuBuKodak kd;
         if (wubu_kodak_init(&kd, spec_w, zone_h) != 0) goto done;
         kd.fixed_scale = 1;
         kd.mag_scale = zephyr_peak_bar_get_f32(
-            rgb, res, p.header_h, p.peak_bar_w,
-            (float)sqrt(log1p(0.5 * (double)n_fft)));
+            rgb, res, p.header_h, p.peak_bar_w, 0.0f);
+        if (!isfinite(kd.mag_scale) || !(kd.mag_scale > 1e-9f) ||
+            kd.mag_scale > 1e6f) {
+            wubu_kodak_free(&kd);
+            goto done;
+        }
         for (uint32_t r = 0u; r < zone_h; r++) {
             const uint8_t *src = zephyr_active_row((uint8_t *)rgb, res, zone_y0, r);
             for (uint32_t c = 0u; c < spec_w; c++) {
@@ -3674,7 +3772,7 @@ int wubu_zephyr_band_energies(const WuBuZephyrCfg *cfg,
 
     WuBuBandTable bt;
     int rc = -1;
-    if (wubu_band_split(n_fft, cfg->sample_rate, &bt) == 0) {
+    if (wubu_band_split_edges(n_fft, cfg->sample_rate, cfg->band_hi_hz, &bt) == 0) {
         wubu_band_energy(&bt, mag, frames, bins, energy_out);
         for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++) norm_out[b] = energy_out[b];
         wubu_band_normalize(norm_out);
@@ -9608,10 +9706,18 @@ int wubu_omni_wav_to_tokens(const WuBuOmniBridgeCfg *cfg,
                                          WUBU_MOD_ZEPHYR_AUDIO, 0u, 0u,
                                          vocab_size, tokens_out, token_cap, report);
     }
+    /* Consume the encoded header metadata: the AUDIO_BANDS flag is written by
+     * the encoder and must match the bridge config; band-token emission is
+     * driven by the flag actually present in the tile header. */
+    int hdr_bands = (rc == 0) ? wubu_zephyr_tile_audio_bands(tile, &zc) : -1;
+    if (hdr_bands < 0 || ((hdr_bands != 0) != (cfg->audio_bands != 0))) {
+        rc = -1;
+        n_tok = -1;
+    }
     float band_e[WUBU_BAND_COUNT] = { 0 };
     float band_n[WUBU_BAND_COUNT] = { 0 };
     uint32_t n_band_tokens = 0u;
-    if (n_tok >= 0 && cfg->audio_bands) {
+    if (n_tok >= 0 && hdr_bands == 1) {
         if (wubu_zephyr_band_energies(&zc, reference, target_len,
                                       band_e, band_n) == 0) {
             uint32_t levels = 2u;

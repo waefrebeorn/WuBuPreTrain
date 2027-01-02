@@ -3099,11 +3099,33 @@ static int omni_model_probe(const WuBuModel *model,
     return 0;
 }
 
+/* Parse "300,4000,10000,16000,0" (Hz, WUBU_BAND_COUNT comma-separated values;
+ * <= 0 means Nyquist) into hi_hz. */
+static int parse_band_edges(const char *s, double hi_hz[WUBU_BAND_COUNT])
+{
+    if (!s || !*s) return -1;
+    const char *p = s;
+    for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++) {
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p || !isfinite(v)) return -1;
+        hi_hz[b] = v;
+        p = end;
+        if (b + 1u < WUBU_BAND_COUNT) {
+            if (*p != ',') return -1;
+            p++;
+        }
+    }
+    if (*p != '\0') return -1;
+    return 0;
+}
+
 static int run_omni_bridge(const WuBuModel *model,
                            const char *wav_path, const char *rgb_path,
                            uint32_t patch_size, uint32_t quant_levels,
                            uint32_t gen_tokens, double min_snr_db,
-                           bool audio_bands, bool kodak_layout)
+                           bool audio_bands, bool kodak_layout,
+                           const double *band_hi_hz)
 {
     if (!model || (!wav_path && !rgb_path)) return 1;
     const char *path = wav_path ? wav_path : rgb_path;
@@ -3142,6 +3164,9 @@ static int run_omni_bridge(const WuBuModel *model,
         wubu_zephyr_default_cfg(&zc);
         zc.audio_bands = audio_bands;
         zc.kodak_layout = kodak_layout;
+        if (band_hi_hz)
+            for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++)
+                zc.band_hi_hz[b] = band_hi_hz[b];
         n_tok = wubu_omni_wav_to_tokens(&bcfg, &zc, file_buf, file_len,
                                         model->cfg.vocab_size, tokens,
                                         token_cap, &br);
@@ -3359,6 +3384,7 @@ static void print_usage(const char *prog)
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
            "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n"
            "             [--audio-bands|--no-audio-bands] [--kodak-layout|--no-kodak-layout]\n"
+           "             [--band-edges b0,b1,b2,b3,b4] (Hz, 0 = Nyquist)\n"
            "             %s --audio-tokens-wav <in.wav> [--audio-tokens-out <tok.bin>] (standalone audio tokens)\n", prog, prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
            "             [--bitball-group-size G] [--bitball-threshold-ratio R] [--bitball-repeats N] [--bitball-batch N]\n"
@@ -6305,6 +6331,8 @@ int main(int argc, char **argv)
     bool   zephyr_selftest  = false;
     bool   audio_bands_cli  = true;
     bool   kodak_layout_cli = true;
+    double band_edges_cli[WUBU_BAND_COUNT];
+    wubu_band_default_edges_hz(band_edges_cli);
     const char *audio_tokens_wav = NULL;
     const char *audio_tokens_out = NULL;
     bool   plato_key_selftest = false;
@@ -7089,6 +7117,13 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-audio-bands") == 0)               audio_bands_cli = false;
         else if (strcmp(argv[i], "--kodak-layout") == 0)                 kodak_layout_cli = true;
         else if (strcmp(argv[i], "--no-kodak-layout") == 0)              kodak_layout_cli = false;
+        else if (strcmp(argv[i], "--band-edges") == 0 && i + 1 < argc) {
+            if (parse_band_edges(argv[++i], band_edges_cli) != 0) {
+                fprintf(stderr, "ERROR: --band-edges expects %u comma-separated Hz values\n",
+                        (unsigned)WUBU_BAND_COUNT);
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--audio-tokens-wav") == 0 && i + 1 < argc) audio_tokens_wav = argv[++i];
         else if (strcmp(argv[i], "--audio-tokens-out") == 0 && i + 1 < argc) audio_tokens_out = argv[++i];
         else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
@@ -10999,6 +11034,8 @@ int main(int argc, char **argv)
         wubu_zephyr_default_cfg(&zc);
         zc.audio_bands = audio_bands_cli;
         zc.kodak_layout = kodak_layout_cli;
+        for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++)
+            zc.band_hi_hz[b] = band_edges_cli[b];
         WuBuOmniBridgeCfg bcfg;
         wubu_omni_bridge_default_cfg(&bcfg, 256u);
         bcfg.audio_bands = audio_bands_cli;
@@ -11035,6 +11072,8 @@ int main(int argc, char **argv)
         wubu_zephyr_default_cfg(&zc);
         zc.audio_bands = audio_bands_cli;
         zc.kodak_layout = kodak_layout_cli;
+        for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++)
+            zc.band_hi_hz[b] = band_edges_cli[b];
         size_t n_samp = (size_t)((float)zc.sample_rate * zc.duration_secs + 0.5f);
         float *ref = (float *)calloc(n_samp, sizeof(float));
         float *rec = (float *)calloc(n_samp, sizeof(float));
@@ -11515,7 +11554,8 @@ int main(int argc, char **argv)
             int rc = run_omni_bridge(&m, omni_wav_path, omni_rgb_path,
                                      omni_patch_size, omni_quant_levels,
                                      omni_gen_tokens, omni_min_snr_db,
-                                     audio_bands_cli, kodak_layout_cli);
+                                     audio_bands_cli, kodak_layout_cli,
+                                     band_edges_cli);
             wubu_free(&m);
             return rc;
         }

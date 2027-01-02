@@ -32,6 +32,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "wubu_bands.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -289,6 +291,7 @@ typedef struct {
     double   min_roundtrip_snr_db; /* end-to-end decode SNR gate (>= 0 dB)  */
     bool     kodak_layout;    /* phase-exact Kodak tile layout (default ON)  */
     bool     audio_bands;     /* 5-band perceptual split (default ON)        */
+    double   band_hi_hz[WUBU_BAND_COUNT]; /* band upper edges, Hz; <=0 = Nyquist */
 } WuBuZephyrCfg;
 
 typedef struct {
@@ -320,6 +323,11 @@ int  wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
 int  wubu_zephyr_read_header(const uint8_t *rgb, uint32_t res,
                              uint32_t header_h, uint32_t peak_bar_w,
                              WuBuZephyrHeader *hdr_out);
+
+/* G6: read the header flag bits of an encoded tile. Return 1 when the flag is
+ * set, 0 when clear, -1 when the header is missing/invalid. */
+int  wubu_zephyr_tile_audio_bands(const uint8_t *rgb, const WuBuZephyrCfg *cfg);
+int  wubu_zephyr_tile_kodak_layout(const uint8_t *rgb, const WuBuZephyrCfg *cfg);
 
 /* Decode RGB8 tile [res * res * 3] back to mono PCM float32 samples.
  * Writes min(n_out, expected_samples) samples and sets *out_written if non-NULL. */

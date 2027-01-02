@@ -16,8 +16,17 @@ typedef struct {
     int32_t end[WUBU_BAND_COUNT];   /* exclusive bin end per band   */
 } WuBuBandTable;
 
-/* Partition [0, n_fft/2] into Bass/Mids/Presence/Treble/Harmonics bands at
- * 300 Hz, 4 kHz, 10 kHz and 16 kHz (bin_hz = sample_rate / n_fft). */
+/* Default perceptual band upper edges (Hz): 300, 4k, 10k, 16k; the last
+ * band is open-ended (extends to Nyquist). Callers may override via cfg. */
+void wubu_band_default_edges_hz(double hi_hz[WUBU_BAND_COUNT]);
+
+/* Partition [0, n_fft/2] into WUBU_BAND_COUNT bands using explicit upper
+ * edges in Hz (non-positive or non-finite edge => Nyquist, bin_hz =
+ * sample_rate / n_fft). Returns -1 on invalid arguments. */
+int  wubu_band_split_edges(uint32_t n_fft, uint32_t sample_rate,
+                           const double *hi_hz, WuBuBandTable *bt);
+
+/* Partition using the default perceptual edges. */
 int  wubu_band_split(uint32_t n_fft, uint32_t sample_rate, WuBuBandTable *bt);
 
 /* Per-band RMS energy sqrt(mean(mag^2)) over a frames x bins magnitude grid.

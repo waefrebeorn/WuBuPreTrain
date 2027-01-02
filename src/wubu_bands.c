@@ -4,13 +4,20 @@
 #include <math.h>
 #include <string.h>
 
-static const double k_wubu_band_hi_hz[WUBU_BAND_COUNT] = {
-    300.0, 4000.0, 10000.0, 16000.0, 1e30
-};
-
-int wubu_band_split(uint32_t n_fft, uint32_t sample_rate, WuBuBandTable *bt)
+void wubu_band_default_edges_hz(double hi_hz[WUBU_BAND_COUNT])
 {
-    if (!bt || n_fft < 2u || sample_rate == 0u) return -1;
+    if (!hi_hz) return;
+    hi_hz[0] = 300.0;
+    hi_hz[1] = 4000.0;
+    hi_hz[2] = 10000.0;
+    hi_hz[3] = 16000.0;
+    hi_hz[4] = 0.0; /* open-ended: Nyquist */
+}
+
+int wubu_band_split_edges(uint32_t n_fft, uint32_t sample_rate,
+                          const double *hi_hz, WuBuBandTable *bt)
+{
+    if (!bt || !hi_hz || n_fft < 2u || sample_rate == 0u) return -1;
     memset(bt, 0, sizeof(*bt));
     int32_t bins = (int32_t)(n_fft / 2u + 1u);
     double bin_hz = (double)sample_rate / (double)n_fft;
@@ -18,10 +25,13 @@ int wubu_band_split(uint32_t n_fft, uint32_t sample_rate, WuBuBandTable *bt)
     bt->start[0] = 0;
     for (uint32_t b = 0u; b < WUBU_BAND_COUNT; b++) {
         int32_t edge = bins;
-        for (int32_t k = 0; k < bins; k++) {
-            if ((double)k * bin_hz > k_wubu_band_hi_hz[b]) {
-                edge = k;
-                break;
+        double hi = hi_hz[b];
+        if (hi > 0.0 && isfinite(hi)) {
+            for (int32_t k = 0; k < bins; k++) {
+                if ((double)k * bin_hz > hi) {
+                    edge = k;
+                    break;
+                }
             }
         }
         if (edge <= bt->start[b]) edge = bt->start[b] + 1;
@@ -30,6 +40,13 @@ int wubu_band_split(uint32_t n_fft, uint32_t sample_rate, WuBuBandTable *bt)
         if (b + 1u < WUBU_BAND_COUNT) bt->start[b + 1u] = edge;
     }
     return 0;
+}
+
+int wubu_band_split(uint32_t n_fft, uint32_t sample_rate, WuBuBandTable *bt)
+{
+    double hi[WUBU_BAND_COUNT];
+    wubu_band_default_edges_hz(hi);
+    return wubu_band_split_edges(n_fft, sample_rate, hi, bt);
 }
 
 void wubu_band_energy(const WuBuBandTable *bt, const float *mag,

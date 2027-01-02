@@ -57,36 +57,23 @@ void wubu_kodak_pixel_pack(float mag, float phase, float mag_scale,
 void wubu_kodak_pixel_unpack(float r, float g, float b, float mag_scale,
                              float *mag, float *phase)
 {
-    (void)b;
     if (!(mag_scale > 1e-9f) || !isfinite(mag_scale)) mag_scale = 1e-9f;
     r = kodak_clamp01(r);
     g = kodak_clamp01(g);
+    b = kodak_clamp01(b);
     double log_mag = (double)r * (double)r * (double)mag_scale * (double)mag_scale;
     float m = (float)expm1(log_mag);
     if (!(m >= 0.0f) || !isfinite(m)) m = 0.0f;
+    /* R saturates at mag >= expm1(scale^2); refine from the B channel
+     * (b = mag / (1 + mag)) so large magnitudes are not truncated. */
+    if (r >= 1.0f && b > 0.0f && b < 1.0f) {
+        double mb = (double)b / (1.0 - (double)b);
+        if (isfinite(mb) && mb > 0.0 && mb > (double)m) m = (float)mb;
+    }
     float ph = g * (2.0f * 3.14159265358979323846f) -
                3.14159265358979323846f;
     if (mag) *mag = m;
     if (phase) *phase = ph;
-}
-
-static void kodak_cell(uint32_t t, uint32_t k, uint32_t num_frames,
-                       uint32_t bins, uint32_t width, uint32_t height,
-                       uint32_t *y_out, uint32_t *x_out)
-{
-    if (num_frames <= height && bins <= width) {
-        *y_out = t;
-        *x_out = k;
-        return;
-    }
-    uint32_t y = (uint32_t)(((double)t + 0.5) * (double)height /
-                            (double)num_frames);
-    uint32_t x = (uint32_t)(((double)k + 0.5) * (double)width /
-                            (double)bins);
-    if (y >= height) y = height - 1u;
-    if (x >= width) x = width - 1u;
-    *y_out = y;
-    *x_out = x;
 }
 
 int wubu_kodak_pack(WuBuKodak *kd, const float *mag, const float *phase,
@@ -96,6 +83,7 @@ int wubu_kodak_pack(WuBuKodak *kd, const float *mag, const float *phase,
         bins == 0u) return -1;
     const uint32_t W = kd->width;
     const uint32_t H = kd->height;
+    if (num_frames > H || bins > W) return -1;
     memset(kd->pixels, 0, (size_t)W * (size_t)H * 3u * sizeof(float));
 
     if (!kd->fixed_scale || !(kd->mag_scale > 1e-9f)) {
@@ -108,9 +96,7 @@ int wubu_kodak_pack(WuBuKodak *kd, const float *mag, const float *phase,
     }
     for (uint32_t t = 0u; t < num_frames; t++) {
         for (uint32_t k = 0u; k < bins; k++) {
-            uint32_t y = 0u, x = 0u;
-            kodak_cell(t, k, num_frames, bins, W, H, &y, &x);
-            size_t off = ((size_t)y * W + x) * 3u;
+            size_t off = ((size_t)t * W + k) * 3u;
             wubu_kodak_pixel_pack(mag[(size_t)t * bins + k],
                                   phase[(size_t)t * bins + k],
                                   kd->mag_scale, kd->pixels + off);
@@ -126,15 +112,27 @@ int wubu_kodak_unpack(const WuBuKodak *kd, float *mag, float *phase,
         bins == 0u) return -1;
     const uint32_t W = kd->width;
     const uint32_t H = kd->height;
+    if (num_frames > H || bins > W) return -1;
     for (uint32_t t = 0u; t < num_frames; t++) {
         for (uint32_t k = 0u; k < bins; k++) {
-            uint32_t y = 0u, x = 0u;
-            kodak_cell(t, k, num_frames, bins, W, H, &y, &x);
-            const float *px = kd->pixels + ((size_t)y * W + x) * 3u;
+            const float *px = kd->pixels + ((size_t)t * W + k) * 3u;
             wubu_kodak_pixel_unpack(px[0], px[1], px[2], kd->mag_scale,
                                     &mag[(size_t)t * bins + k],
                                     &phase[(size_t)t * bins + k]);
         }
     }
     return 0;
+}
+
+bool wubu_audio_layout_win(double snr_candidate, double snr_control,
+                           double corr_candidate, double corr_control,
+                           double min_snr_gain_db, double min_corr_gain)
+{
+    if (!isfinite(snr_candidate) || !isfinite(snr_control) ||
+        !isfinite(corr_candidate) || !isfinite(corr_control)) return false;
+    if (!isfinite(min_snr_gain_db) || !(min_snr_gain_db > 0.0)) min_snr_gain_db = 1.0;
+    if (!isfinite(min_corr_gain) || !(min_corr_gain > 0.0)) min_corr_gain = 1e-4;
+    if (snr_candidate >= snr_control + min_snr_gain_db) return true;
+    if (corr_candidate >= corr_control + min_corr_gain) return true;
+    return false;
 }
