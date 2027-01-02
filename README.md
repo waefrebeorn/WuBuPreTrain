@@ -989,6 +989,7 @@ Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, 
 - 2026-12-31: live eval loads of pre-ball_hops checkpoints work again (pre-hops config fingerprint fallback) and live.sh records eval output/exit codes, separating eval timeouts from incompatible checkpoints (docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 - 2026-12-31: folded into main: swarm-l266-deploy-and-restore-latest-grown-checkpoint, swarm-l232-audit-F1-1798704269, swarm-l268-recover-held-kaggle-colab-cluster.
+- 2027-01-01: all-on streaming parity (Ball-SSM, multi-hop, hyp-RMSNorm, curv-MoE, product-head) and function-preserving FFN growth restored; Gate R numeric parity back to 4.8e-7.
 - 2027-01-01: entailment-cone aperture() now returns the half-angle used by the gate/loss (CPU+CUDA); FD auto-aperture, span-support, checkpoint round-trip tests added.
 
 - 2026-12-31: Gate P eval subprocess timeouts are CPU-budgeted and streaming logits match the sequence path for the default-on designs (Ball-SSM, ball-hops ring, growable Loxo-Rel ring with last-row step).
