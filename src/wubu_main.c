@@ -527,11 +527,13 @@ typedef struct {
     int      has_temp, has_tbeta, has_nest_decay;
     int      has_mla_rank, has_mla_rope_dim;
     int      has_ball_hops, has_ball_hop_window, has_ball_hop_tau, has_ball_hop_geo;
+    int      has_attn_agg;
     uint32_t window;
     float    c_init, c_min, c_max, temp, tbeta, nest_decay;
     uint32_t mla_rank, mla_rope_dim;
     uint32_t ball_hops, ball_hop_window;
     float    ball_hop_tau, ball_hop_geo;
+    uint32_t attn_agg;
 } WuBuAttnOverrides;
 
 static int any_attn_override(const WuBuAttnOverrides *o)
@@ -540,7 +542,7 @@ static int any_attn_override(const WuBuAttnOverrides *o)
            o->has_temp || o->has_tbeta || o->has_nest_decay ||
            o->has_mla_rank || o->has_mla_rope_dim ||
            o->has_ball_hops || o->has_ball_hop_window ||
-           o->has_ball_hop_tau || o->has_ball_hop_geo;
+           o->has_ball_hop_tau || o->has_ball_hop_geo || o->has_attn_agg;
 }
 
 static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
@@ -558,6 +560,7 @@ static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
     if (o->has_ball_hop_window) cfg->ball_hop_window = o->ball_hop_window;
     if (o->has_ball_hop_tau) cfg->ball_hop_tau    = o->ball_hop_tau;
     if (o->has_ball_hop_geo) cfg->ball_hop_geo    = o->ball_hop_geo;
+    if (o->has_attn_agg)   cfg->attn_agg          = o->attn_agg;
     if (cfg->mla_rank > 0u && cfg->attn_window == 0u) {
         cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
     }
@@ -3200,6 +3203,7 @@ static void print_usage(const char *prog)
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
+           "             [--ball-attn-agg tangent|gyromid]\n"
            "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--opt-mode adamw|muon|riemann-muon]\n"
            "             [--muon-lr F] [--muon-mom F]\n"
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C] [--nested-balls K]\n"
@@ -6369,6 +6373,8 @@ int main(int argc, char **argv)
     int      has_ball_hop_tau    = 0;
     int      has_ball_hop_geo    = 0;
     uint32_t ball_hops_cli       = 0u;
+    int      has_attn_agg        = 0;
+    uint32_t attn_agg_cli        = 1u;
     uint32_t ball_hop_window_cli = 1u;
     double   ball_hop_tau_cli    = 0.5;
     double   ball_hop_geo_cli    = 1.0;
@@ -7247,6 +7253,26 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--ball-hop-geo") == 0 && i + 1 < argc) {
             ball_hop_geo_cli = atof(argv[++i]);
             has_ball_hop_geo = 1;
+        }
+        else if (strcmp(argv[i], "--ball-attn-agg") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "tangent") == 0) attn_agg_cli = 0u;
+            else if (strcmp(mode, "gyromid") == 0) attn_agg_cli = 1u;
+            else {
+                fprintf(stderr, "ERROR: --ball-attn-agg must be tangent|gyromid (got '%s')\n", mode);
+                return 2;
+            }
+            has_attn_agg = 1;
+        }
+        else if (strncmp(argv[i], "--ball-attn-agg=", 16) == 0) {
+            const char *mode = argv[i] + 16;
+            if (strcmp(mode, "tangent") == 0) attn_agg_cli = 0u;
+            else if (strcmp(mode, "gyromid") == 0) attn_agg_cli = 1u;
+            else {
+                fprintf(stderr, "ERROR: --ball-attn-agg must be tangent|gyromid (got '%s')\n", mode);
+                return 2;
+            }
+            has_attn_agg = 1;
         }
         else if (strcmp(argv[i], "--attn-c-init") == 0 && i + 1 < argc) {
             attn_c_init_cli = atof(argv[++i]);
@@ -8954,6 +8980,8 @@ int main(int argc, char **argv)
     ao.ball_hop_window   = ball_hop_window_cli;
     ao.ball_hop_tau      = (float)ball_hop_tau_cli;
     ao.ball_hop_geo      = (float)ball_hop_geo_cli;
+    ao.has_attn_agg      = has_attn_agg;
+    ao.attn_agg          = attn_agg_cli;
 
     WuBuScaleConfig scale_cfg;
     wubu_scale_config_default(&scale_cfg);

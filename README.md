@@ -27,6 +27,7 @@ Layer-family growth preserves all-on per-layer SSM, MoE, curvature-router and ne
 Golden-ratio nested-shell curvature ladder (`--shell-scale`, `--shell-spread-lambda`, off; matched CPU A/B neutral, 2x2 arm-isolation harness, live optimizer-path wiring test): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Golden-ratio nested-shell curvature ladder (`--shell-scale PHI`, `--shell-spread-lambda 1.0`, ON by default; matched CPU A/B -0.0003 BPC neutral, 2x2 arm-isolation harness, live optimizer-path wiring test, GPU A/B queued): [`docs/SHELL_CURVATURE_LADDER.md`](docs/SHELL_CURVATURE_LADDER.md).
 Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; hierarchy-span spans, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
+Poincare entailment-cone auxiliary loss (`--entail-cone-weight`, `--entail-cone-aperture`, on by default; explicit document-structure hierarchy spans only, CPU+CUDA): [`docs/ENTAILMENT_CONE.md`](docs/ENTAILMENT_CONE.md).
 
 Curvature-aware Poincare RMSNorm and Riemannian per-head RoPE (`--hyp-rmsnorm`, `--hyp-rope`, on by default; CPU+CUDA curvature gradient, shared YaRN frequency helper, fail-closed checkpoint field check; matched-token GPU A/B kept as reported): [`docs/MATH_HYP_GEOM.md`](docs/MATH_HYP_GEOM.md).
 
@@ -1019,6 +1020,7 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-01: merged swarm-l273-all-designs-on-fix (455acde) into main; `make wubu-fast` green, `test_all_designs_on` 30/0.
 
 - 2027-01-01: folded into main: swarm-l232-audit-F1-1798704269, swarm-l307-port-455acde2, swarm-l285-port-df62c26b.
+- 2027-01-01: ball attention value aggregation defaults to the exact weighted gyromidpoint (`--ball-attn-agg gyromid|tangent`, gate EJ, `docs/BALL_ATTN_AGG.md`).
 - 2027-01-01: THEORY_INVENTORY counts/status totals reconciled to the table (9 WIRED / 14 PARTIAL / 11 PRESENT-UNWIRED / 26 MISSING), conformal-clip and confidence-loss citations repointed to the real code, citations marked base-commit-relative, and the boundary K=0 control made capacity-matched; gated by `tests/test_theory_inventory.py`.
 - 2027-01-01: Gate AT instability fixture calibrates its rollback bound from the measured ball norm instead of a hardcoded `max_bn2=0.001` ([docs/LIVE_RL_FRONTIER.md](docs/LIVE_RL_FRONTIER.md)).
 - 2027-01-01: Gate CN (E_POINCARE) partial fix — `wubu_init` defaults `euclidparam_radius` (zeroed configs no longer fail closed with loss -1.0) and `tangent_beta` is threaded through the LLB interior integrator (seq fwd/bwd + step). `test_wubu_pretrain` failing CHECKs 16 -> 12 (docs/ALL_DESIGNS_ON.md).
@@ -1064,3 +1066,7 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/2b244722e7.
 
 - 2027-01-02: folded into main: swarm-l389-math-ball-tree-memory-index-fix, swarm-l386-math-dasgupta-shell-merge-fix, swarm-l395-math-nest-power-tower-radial.
+- 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+- 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+
+- 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.

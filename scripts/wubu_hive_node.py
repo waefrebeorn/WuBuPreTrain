@@ -598,8 +598,15 @@ def group_by_shape(scored: list[dict[str, Any]]) -> dict[str, list[dict[str, Any
 
 def try_merge_same_shape(repo_root: Path, best: dict[str, Any],
                          peers: list[dict[str, Any]],
-                         out_path: Path) -> dict[str, Any] | None:
-    """DiLoCo-merge same-shape peer checkpoints via tools/gpu_cluster/outer.py."""
+                         out_path: Path,
+                         blend_mode: str = "einstein",
+                         blend_alpha: float = 0.5) -> dict[str, Any] | None:
+    """Merge same-shape peer checkpoints via tools/gpu_cluster/outer.py.
+
+    The parameter blend is the geodesic/Einstein midpoint at weight alpha on
+    the peer (docs/GEODESIC_CHECKPOINT_MIDPOINT.md); ``blend_mode=arithmetic``
+    is the matched Euclidean control arm.
+    """
     if not peers:
         return None
     outer_bin = repo_root / "wubu_aether_outer"
@@ -620,7 +627,7 @@ def try_merge_same_shape(repo_root: Path, best: dict[str, Any],
             base_path=best["checkpoint"],
             deltas=deltas,
             out_path=out_path,
-            outer=OuterSpec(),
+            outer=OuterSpec(blend_mode=blend_mode, blend_alpha=blend_alpha),
             step_add=0,
             tokens_add=0,
             round_id=1,
@@ -1017,7 +1024,9 @@ def run_cycle(args: argparse.Namespace) -> int:
     merged_path = workdir / "merged.wubu"
     if args.merge and same_shape_peers:
         report["merge"] = {"kind": "outer", "peers": len(same_shape_peers)}
-        if try_merge_same_shape(repo_root, best, same_shape_peers, merged_path):
+        if try_merge_same_shape(repo_root, best, same_shape_peers, merged_path,
+                                blend_mode=args.merge_blend,
+                                blend_alpha=args.merge_alpha):
             merged_score = score_checkpoint(binary, str(merged_path), str(union_val), domains)
             report["merge"]["bpc"] = merged_score.get("bpc")
             if merged_score.get("bpc") is not None and merged_score["bpc"] < best["bpc"]:
@@ -1177,6 +1186,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="0 = derive the ceiling from free GPU VRAM")
     ap.add_argument("--doremi-weights", default="")
     ap.add_argument("--min-bpc-delta", type=float, default=0.0)
+    ap.add_argument("--merge-blend", dest="merge_blend", default="einstein",
+                    choices=("arithmetic", "einstein", "geodesic"),
+                    help="same-shape checkpoint blend: geodesic/Einstein midpoint "
+                         "(default) or the Euclidean arithmetic control")
+    ap.add_argument("--merge-alpha", dest="merge_alpha", type=float, default=0.5,
+                    help="weight placed on the peer checkpoint in the blend")
     return ap
 
 
