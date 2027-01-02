@@ -641,3 +641,98 @@ int wubu_mp2s_unit_gate(char *err, size_t err_cap)
     }
     return (failures == 0) ? 0 : -1;
 }
+
+size_t wubu_mp2s_state_blob_bytes(const WuBuMp2sState *st)
+{
+    if (!st) return 0;
+    size_t n = 32u;
+    for (size_t i = 0; i < st->n_layers * (size_t)WUBU_MP2S_N_MATS; i++) {
+        const WuBuMp2sMat *m = &st->mats[i];
+        n += 32u;
+        n += (m->din * m->din) * sizeof(double) * 3u; /* cin, raw_cin, pl */
+        n += (m->dout * m->dout) * sizeof(double) * 3u; /* lout, raw_lout, pr */
+        n += m->n * sizeof(double);
+    }
+    return n;
+}
+
+static void mp2s_put_u64(uint8_t **p, uint64_t v)
+{
+    memcpy(*p, &v, 8);
+    *p += 8;
+}
+static uint64_t mp2s_get_u64(const uint8_t **p)
+{
+    uint64_t v = 0;
+    memcpy(&v, *p, 8);
+    *p += 8;
+    return v;
+}
+static void mp2s_put_d(uint8_t **p, const double *src, size_t n)
+{
+    if (n && src) memcpy(*p, src, n * sizeof(double));
+    *p += n * sizeof(double);
+}
+static void mp2s_get_d(const uint8_t **p, double *dst, size_t n)
+{
+    if (n && dst) memcpy(dst, *p, n * sizeof(double));
+    *p += n * sizeof(double);
+}
+
+int wubu_mp2s_state_export(const WuBuMp2sState *st, uint8_t *buf, size_t cap, size_t *written)
+{
+    if (!st || !buf) return -1;
+    size_t need = wubu_mp2s_state_blob_bytes(st);
+    if (cap < need) return -1;
+    uint8_t *p = buf;
+    mp2s_put_u64(&p, 0x4d50325353544154ULL);
+    mp2s_put_u64(&p, st->n_layers);
+    mp2s_put_u64(&p, st->d_model);
+    mp2s_put_u64(&p, st->d_ff);
+    for (size_t i = 0; i < st->n_layers * (size_t)WUBU_MP2S_N_MATS; i++) {
+        const WuBuMp2sMat *m = &st->mats[i];
+        mp2s_put_u64(&p, m->tok_c);
+        mp2s_put_u64(&p, m->tok_l);
+        mp2s_put_u64(&p, (uint64_t)m->have_ema | ((uint64_t)m->have_pl << 1) | ((uint64_t)m->have_pr << 2));
+        mp2s_put_u64(&p, m->n);
+        mp2s_put_d(&p, m->cin, m->din * m->din);
+        mp2s_put_d(&p, m->raw_cin, m->din * m->din);
+        mp2s_put_d(&p, m->pr, m->dout * m->dout);
+        mp2s_put_d(&p, m->lout, m->dout * m->dout);
+        mp2s_put_d(&p, m->raw_lout, m->dout * m->dout);
+        mp2s_put_d(&p, m->pl, m->din * m->din);
+        mp2s_put_d(&p, m->bt, m->n);
+    }
+    if (written) *written = (size_t)(p - buf);
+    return 0;
+}
+
+int wubu_mp2s_state_import(WuBuMp2sState *st, const uint8_t *buf, size_t len)
+{
+    if (!st || !buf || len < 32u) return -1;
+    const uint8_t *p = buf;
+    if (mp2s_get_u64(&p) != 0x4d50325353544154ULL) return -1;
+    if (mp2s_get_u64(&p) != st->n_layers) return -1;
+    if (mp2s_get_u64(&p) != st->d_model) return -1;
+    if (mp2s_get_u64(&p) != st->d_ff) return -1;
+    for (size_t i = 0; i < st->n_layers * (size_t)WUBU_MP2S_N_MATS; i++) {
+        WuBuMp2sMat *m = &st->mats[i];
+        m->tok_c = mp2s_get_u64(&p);
+        m->tok_l = mp2s_get_u64(&p);
+        uint64_t flags = mp2s_get_u64(&p);
+        m->have_ema = (flags & 1u) != 0u;
+        m->have_pl = (flags & 2u) != 0u;
+        m->have_pr = (flags & 4u) != 0u;
+        uint64_t n = mp2s_get_u64(&p);
+        if (n != m->n) return -1;
+        mp2s_get_d(&p, m->cin, m->din * m->din);
+        mp2s_get_d(&p, m->raw_cin, m->din * m->din);
+        mp2s_get_d(&p, m->pr, m->dout * m->dout);
+        mp2s_get_d(&p, m->lout, m->dout * m->dout);
+        mp2s_get_d(&p, m->raw_lout, m->dout * m->dout);
+        mp2s_get_d(&p, m->pl, m->din * m->din);
+        mp2s_get_d(&p, m->bt, m->n);
+        if ((size_t)(p - buf) > len) return -1;
+    }
+    return 0;
+}
