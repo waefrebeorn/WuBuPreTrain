@@ -166,6 +166,8 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
 
+- swarm_l388_math_geodesic_checkpoint_midpoint_fix: GOAL G2 | OUTCOME neutral | METRIC aether_outer_blend_contract_flags_honored 0/6 -> 6/6 (test_geodesic_path 94/94, test_aether_outer_blend 7/7, test_wubu_hive_node merge test OK; GPU A/B still queued)
+
 ## needs-gpu
 
 - **G2 geodesic/Einstein midpoint checkpoint merge A/B** (refs/lanes/swarm-l362-math-geodesic-checkpoint-midpoint, base commit `2f4d948`, doc `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`). Same-shape hive merges now blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint by default (`OuterSpec.blend_mode="einstein"`, `blend_alpha=0.5`, `wubu_aether_outer --blend-mode/--blend-alpha`). The matched-token RTX 5050 A/B was not run here (bot does not train). Run on the 5050:

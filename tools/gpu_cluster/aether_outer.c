@@ -512,88 +512,9 @@ int main(int argc, char **argv)
     const double upd_limit = args.max_update_ratio *
                              (base_l2 > args.eps ? base_l2 : args.eps);
 
-    if (use_blend) {
-        /* Geodesic / Einstein midpoint checkpoint blend (docs/
-         * GEODESIC_CHECKPOINT_MIDPOINT.md): every parameter row is a point on
-         * the ball B_curvature^d_model, blended with parent weight
-         * (1 - blend_alpha) and peer weight blend_alpha split evenly. */
-        size_t group_dim = args.blend_group_dim ? (size_t)args.blend_group_dim
-                                                : (size_t)base.cfg.d_model;
-        if (group_dim == 0u || group_dim > dim) group_dim = dim;
-        float *peers = (float *)malloc(accepted * dim * sizeof(float));
-        const float **points = (const float **)malloc((accepted + 1u) * sizeof(*points));
-        double *weights = (double *)malloc((accepted + 1u) * sizeof(double));
-        float *merged_buf = (float *)malloc(dim * sizeof(float));
-        if (!peers || !points || !weights || !merged_buf) {
-            fprintf(stderr, "aether_outer: out of memory for midpoint blend\n");
-            free(peers); free(points); free(weights); free(merged_buf);
-            free(pending);
-            free(zeros);
-            wubu_free(&base);
-            outer_args_free(&args);
-            return 1;
-        }
-        for (size_t p = 0u; p < accepted; p++) {
-            const double *src = pending + p * dim;
-            for (size_t i = 0u; i < dim; i++) {
-                peers[p * dim + i] = (float)((double)base.params[i] + src[i]);
-            }
-        }
-        points[0] = base.params;
-        weights[0] = 1.0 - args.blend_alpha;
-        for (size_t p = 0u; p < accepted; p++) {
-            points[p + 1u] = peers + p * dim;
-            weights[p + 1u] = args.blend_alpha / (double)accepted;
-        }
-        int brc = wubu_nest_midpoint_blend_multi(points, weights, accepted + 1u,
-                                                 dim, group_dim,
-                                                 args.blend_mode, args.curvature,
-                                                 args.max_bn2, merged_buf, &brep);
-        free(peers);
-        free(points);
-        free(weights);
-        if (brc != 0) {
-            fprintf(stderr, "aether_outer: midpoint blend failed\n");
-            free(merged_buf);
-            free(pending);
-            free(zeros);
-            wubu_free(&base);
-            outer_args_free(&args);
-            return 1;
-        }
-        for (size_t i = 0u; i < dim; i++) {
-            double dv = (double)merged_buf[i] - (double)base.params[i];
-            update_norm += dv * dv;
-        }
-        update_norm = sqrt(update_norm);
-        if (!isfinite(update_norm) || update_norm > upd_limit) {
-            fprintf(stderr, "aether_outer: update norm %.6g exceeds limit %.6g\n",
-                    update_norm, upd_limit);
-            free(merged_buf);
-            free(pending);
-            free(zeros);
-            wubu_free(&base);
-            outer_args_free(&args);
-            return 1;
-        }
-        for (size_t i = 0u; i < dim; i++) {
-            double merged = (double)merged_buf[i];
-            if (!isfinite(merged) || fabs(merged) > args.max_abs_param) {
-                fprintf(stderr, "aether_outer: merged parameter out of bounds\n");
-                free(merged_buf);
-                free(pending);
-                free(zeros);
-                wubu_free(&base);
-                outer_args_free(&args);
-                return 1;
-            }
-            base.params[i] = (float)merged;
-        }
-        free(merged_buf);
-        rep_mean_delta = brep.max_path_excess;
-        rep_max_bn2 = brep.max_bn2;
-        rep_weight_sum = 1.0;
-    } else {
+    /* The outer contract is shared by both aggregation paths: the midpoint
+     * blend and the arithmetic aether_sync step honour the same staleness
+     * decay, outer lr, Nesterov momentum, consensus pull and velocity file. */
     cfg.n_pools = accepted;
     cfg.dim = (uint32_t)dim;
     cfg.inner_steps = args.inner_steps;
@@ -616,6 +537,179 @@ int main(int argc, char **argv)
     cfg.value_bytes = 4u;
     cfg.seed = args.round;
 
+    double *blend_vel = NULL;
+    if (use_blend) {
+        /* Geodesic / Einstein midpoint target on the ball
+         * (docs/GEODESIC_CHECKPOINT_MIDPOINT.md), then the outer contract:
+         * staleness-decayed pool weights -> midpoint -> tangent step ->
+         * Nesterov momentum -> optional consensus pull -> exp map.  With
+         * outer_lr=1, momentum=0 and consensus_blend=0 the result is the
+         * midpoint target itself. */
+        size_t group_dim = args.blend_group_dim ? (size_t)args.blend_group_dim
+                                                : (size_t)base.cfg.d_model;
+        if (group_dim == 0u || group_dim > dim) group_dim = dim;
+        const size_t n_pts = accepted + 1u;
+        float *peers = (float *)malloc(accepted * dim * sizeof(float));
+        const float **points = (const float **)malloc((n_pts + 1u) * sizeof(*points));
+        double *point_w = (double *)malloc((n_pts + 1u) * sizeof(double));
+        float *merged_buf = (float *)malloc(dim * sizeof(float));
+        float *cons_f = (float *)calloc(dim, sizeof(float));
+        double *w_eff = (double *)calloc(accepted, sizeof(double));
+        double *base_d = (double *)calloc(dim, sizeof(double));
+        double *targ_d = (double *)calloc(dim, sizeof(double));
+        double *step = (double *)calloc(dim, sizeof(double));
+        double *cons_tan = (double *)calloc(dim, sizeof(double));
+        blend_vel = (double *)calloc(dim, sizeof(double));
+        int brc = 0;
+        double wsum = 0.0;
+        if (!peers || !points || !point_w || !merged_buf || !cons_f ||
+            !w_eff || !base_d || !targ_d || !step || !cons_tan || !blend_vel) {
+            fprintf(stderr, "aether_outer: out of memory for midpoint blend\n");
+            brc = -1;
+        }
+        if (brc == 0) {
+            for (size_t p = 0u; p < accepted; p++) {
+                const double *src = pending + p * dim;
+                for (size_t i = 0u; i < dim; i++) {
+                    peers[p * dim + i] = (float)((double)base.params[i] + src[i]);
+                }
+                double denom = 1.0 + args.staleness_decay * pool_staleness[p];
+                if (!(denom > args.eps)) denom = args.eps;
+                w_eff[p] = pool_weights[p] / denom;
+                if (!isfinite(w_eff[p]) || w_eff[p] < 0.0) { brc = -1; break; }
+                wsum += w_eff[p];
+            }
+            if (brc == 0 && !(wsum > 0.0)) {
+                fprintf(stderr, "aether_outer: no positive pool weight\n");
+                brc = -1;
+            }
+        }
+        if (brc == 0) {
+            points[0] = base.params;
+            point_w[0] = 1.0 - args.blend_alpha;
+            for (size_t p = 0u; p < accepted; p++) {
+                points[p + 1u] = peers + p * dim;
+                point_w[p + 1u] = args.blend_alpha * (w_eff[p] / wsum);
+            }
+            brc = wubu_nest_midpoint_blend_multi(points, point_w, n_pts, dim,
+                                                 group_dim, args.blend_mode,
+                                                 args.curvature, args.max_bn2,
+                                                 merged_buf, &brep);
+            if (brc != 0) fprintf(stderr, "aether_outer: midpoint blend failed\n");
+        }
+        if (brc == 0) {
+            for (size_t i = 0u; i < dim; i++) {
+                base_d[i] = (double)base.params[i];
+                targ_d[i] = (double)merged_buf[i];
+            }
+            wubu_riem_log_map(args.curvature, base_d, targ_d, step, dim);
+            if (args.velocity_in &&
+                outer_velocity_read(args.velocity_in, blend_vel, dim) != 0) {
+                fprintf(stderr, "aether_outer: cannot read velocity %s\n",
+                        args.velocity_in);
+                brc = -1;
+            }
+        }
+        if (brc == 0) {
+            for (size_t i = 0u; i < dim; i++) {
+                blend_vel[i] = args.momentum * blend_vel[i] + step[i];
+                if (!isfinite(blend_vel[i])) { brc = -1; break; }
+            }
+        }
+        if (brc == 0) {
+            for (size_t i = 0u; i < dim; i++) {
+                double nesterov = step[i] + args.momentum * blend_vel[i];
+                step[i] = (1.0 - args.consensus_blend) * args.outer_lr *
+                          nesterov;
+                if (!isfinite(step[i])) { brc = -1; break; }
+            }
+        }
+        if (brc == 0 && args.consensus_blend > 0.0) {
+            WuBuNestMidpointReport crep;
+            memset(&crep, 0, sizeof(crep));
+            for (size_t p = 0u; p < accepted; p++) points[p] = peers + p * dim;
+            brc = wubu_nest_midpoint_blend_multi(points, w_eff, accepted, dim,
+                                                 group_dim,
+                                                 WUBU_NEST_BLEND_EINSTEIN,
+                                                 args.curvature, args.max_bn2,
+                                                 cons_f, &crep);
+            if (brc == 0) {
+                for (size_t i = 0u; i < dim; i++) {
+                    targ_d[i] = (double)cons_f[i];
+                }
+                wubu_riem_log_map(args.curvature, base_d, targ_d, cons_tan, dim);
+                for (size_t i = 0u; i < dim; i++) {
+                    step[i] += args.consensus_blend * cons_tan[i];
+                    if (!isfinite(step[i])) { brc = -1; break; }
+                }
+            }
+        }
+        if (brc == 0) {
+            wubu_riem_exp_map(args.curvature, base_d, step, targ_d, dim);
+            double ratio = sqrt(args.max_bn2);
+            if (wubu_absorb_clamp(targ_d, (uint32_t)dim, args.curvature,
+                                  ratio, args.eps) != 0) brc = -1;
+        }
+        if (brc == 0) {
+            for (size_t i = 0u; i < dim; i++) {
+                if (!isfinite(targ_d[i])) { brc = -1; break; }
+                double dv = targ_d[i] - (double)base.params[i];
+                update_norm += dv * dv;
+            }
+            update_norm = sqrt(update_norm);
+            if (brc == 0 && (!isfinite(update_norm) || update_norm > upd_limit)) {
+                fprintf(stderr, "aether_outer: update norm %.6g exceeds limit %.6g\n",
+                        update_norm, upd_limit);
+                brc = -1;
+            }
+        }
+        if (brc == 0) {
+            for (size_t i = 0u; i < dim; i++) {
+                double merged = targ_d[i];
+                if (!isfinite(merged) || fabs(merged) > args.max_abs_param) {
+                    fprintf(stderr, "aether_outer: merged parameter out of bounds\n");
+                    brc = -1;
+                    break;
+                }
+                base.params[i] = (float)merged;
+            }
+        }
+        if (brc == 0) {
+            double delta_sum = 0.0;
+            for (size_t p = 0u; p < accepted; p++) delta_sum += pool_delta_norms[p];
+            rep_mean_delta = delta_sum / (double)accepted;
+            rep_weight_sum = wsum;
+            rep_active = accepted;
+            rep_momentum_norm = 0.0;
+            for (size_t i = 0u; i < dim; i++) {
+                rep_momentum_norm += blend_vel[i] * blend_vel[i];
+            }
+            rep_momentum_norm = sqrt(rep_momentum_norm);
+            rep_max_bn2 = 0.0;
+            for (size_t i = 0u; i < dim; i++) {
+                rep_max_bn2 += targ_d[i] * targ_d[i];
+            }
+            rep_max_bn2 *= args.curvature;
+        }
+        free(peers);
+        free(points);
+        free(point_w);
+        free(merged_buf);
+        free(cons_f);
+        free(w_eff);
+        free(base_d);
+        free(targ_d);
+        free(step);
+        free(cons_tan);
+        if (brc != 0) {
+            free(blend_vel);
+            free(pending);
+            free(zeros);
+            wubu_free(&base);
+            outer_args_free(&args);
+            return 1;
+        }
+    } else {
     if (wubu_aether_sync_init(&st, zeros, &cfg, pool_weights, NULL) != 0) {
         fprintf(stderr, "aether_outer: aether_sync_init failed\n");
         free(pending);
@@ -703,6 +797,7 @@ int main(int argc, char **argv)
     rep_weight_sum = rep.effective_weight_sum;
     rep_active = rep.active_pools;
     }
+
     base.step += args.step_add;
     base.tokens_seen += args.tokens_add;
     base.hive_sync_rounds += 1u;
@@ -710,7 +805,7 @@ int main(int argc, char **argv)
     if (args.has_last_train_loss) base.last_train_loss = args.last_train_loss;
 
     double diloco_bpt = 0.0, sync_bpt = 0.0;
-    if (use_blend || wubu_aether_sync_comms(&cfg, accepted, &diloco_bpt, &sync_bpt) != 0) {
+    if (wubu_aether_sync_comms(&cfg, accepted, &diloco_bpt, &sync_bpt) != 0) {
         diloco_bpt = -1.0;
         sync_bpt = -1.0;
     }
@@ -727,8 +822,9 @@ int main(int argc, char **argv)
         outer_args_free(&args);
         return 1;
     }
-    if (args.velocity_out && !use_blend) {
-        if (outer_velocity_write(args.velocity_out, st.velocity, dim) != 0) {
+    if (args.velocity_out) {
+        const double *vel_out = use_blend ? blend_vel : st.velocity;
+        if (outer_velocity_write(args.velocity_out, vel_out, dim) != 0) {
             fprintf(stderr, "aether_outer: cannot write velocity %s\n",
                     args.velocity_out);
             wubu_aether_sync_free(&st);
@@ -810,6 +906,7 @@ int main(int argc, char **argv)
         free(rejects[i].path);
         free(rejects[i].reason);
     }
+    free(blend_vel);
     wubu_aether_sync_free(&st);
     free(pending);
     free(zeros);
