@@ -1118,4 +1118,4 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: Gate AJ green again: the wizard-distill interior-ball guard projects offending embedding rows back inside the ball instead of discarding the whole Adam step, so all-on ball-VAE + geodesic decode no longer freezes teacher training (`docs/WIZARD_DISTILL.md`; agreement 1.0, cont 1.0, max_bn2 0.799996).
 
 - 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
-- 2027-01-02: WuBuRegister f16 ladder consolidated into `include/wubu_f16_bits.h`; branchless fast encoder (all-2^32 verified) + 8-lane F16C widen/pack wired behind `--f16-register` (default ON), GPU A/B queued ([docs/REGISTER_KERNELS.md](docs/REGISTER_KERNELS.md)).
+- 2027-01-02: WuBuRegister f16 ladder consolidated into `include/wubu_f16_bits.h`; branchless fast encoder (all-2^32 verified) + runtime-dispatched 8-lane F16C widen/pack wired behind `--f16-register` (default ON; f16-quantized GEMM checked vs f16 reference in `test_wubu_tiling`), CPU A/B queued ([docs/REGISTER_KERNELS.md](docs/REGISTER_KERNELS.md)).

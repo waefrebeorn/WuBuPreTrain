@@ -3667,6 +3667,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     }
     memset(m, 0, sizeof(*m));
     m->cfg = *cfg;
+    wubu_register_set_f16_fast(m->cfg.f16_register != 0u);
     if (m->cfg.c_min_base  <= 0.0f) m->cfg.c_min_base  = 0.05f;
     if (m->cfg.c_min_ratio <= 0.0f) m->cfg.c_min_ratio = (float)WUBU_PHI;
     /* EuclidParam ball radius is a required positive scalar in
@@ -7156,7 +7157,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     tcfg.max_scratch_bytes = 128u * 1024u;
     tcfg.order = WUBU_TILE_Z_ORDER;
     tcfg.use_register_f16 = (m->cfg.f16_register != 0u);
-    wubu_register_set_f16_fast(m->cfg.f16_register != 0u);
 
     const size_t TDb = TB * D;
     const size_t TFb = TB * F;

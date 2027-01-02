@@ -192,7 +192,7 @@ static bool reg_cpu_avx512f(void)
 /* f16 conversion ladder fast-path toggle + runtime 8-lane dispatch          */
 /* ------------------------------------------------------------------------- */
 
-static bool g_wubu_register_f16_fast = true;
+static _Thread_local bool g_wubu_register_f16_fast = true;
 
 void wubu_register_set_f16_fast(bool on)
 {
@@ -239,21 +239,11 @@ uint64_t wubu_reg_pack4_f16(const float in[4])
     for (int i = 0; i < 4; i++) v[i] = reg_f16_sanitize(in[i]);
     uint64_t r = 0;
     if (wubu_register_f16_fast()) {
-#if WUBU_REG_X86
-        if (reg_cpu_avx2_f16c()) {
-            float buf8[8] = { v[0], v[1], v[2], v[3], 0.0f, 0.0f, 0.0f, 0.0f };
-            uint16_t h8[8];
-            wubu_f16_pack8_f16c(buf8, h8);
-            for (int i = 0; i < 4; i++)
-                r |= ((uint64_t)h8[i] << (i * 16));
-            return r;
-        }
-#endif
-        for (int i = 0; i < 4; i++) {
-            uint32_t bits;
-            memcpy(&bits, &v[i], sizeof(bits));
-            r |= ((uint64_t)wubu_f16_bits_from_f32_fast(bits) << (i * 16));
-        }
+        float buf8[8] = { v[0], v[1], v[2], v[3], 0.0f, 0.0f, 0.0f, 0.0f };
+        uint16_t h8[8];
+        wubu_f16_pack8_dispatch(buf8, h8);
+        for (int i = 0; i < 4; i++)
+            r |= ((uint64_t)h8[i] << (i * 16));
         return r;
     }
     for (int i = 0; i < 4; i++) {

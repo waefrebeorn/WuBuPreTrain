@@ -378,26 +378,44 @@ static inline void wubu_f16_pack8_f16c(const float in[8], uint16_t out[8])
 }
 #endif
 
+/* Runtime CPU check for the AVX2+F16C helpers.  Never inline AVX2/F16C
+ * instructions without this: on pre-Haswell x86_64 they raise SIGILL. */
+static inline int wubu_f16_x86_has_f16c(void)
+{
+#if WUBU_F16_X86 && (defined(__GNUC__) || defined(__clang__))
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+#else
+    return 0;
+#endif
+}
+
 static inline void wubu_f16_widen8(const uint16_t in[8], float out[8])
 {
+    if (!in || !out) return;
 #if WUBU_F16_X86
-    wubu_f16_widen8_f16c(in, out);
-#else
-    wubu_f16_widen8_scalar(in, out);
+    if (wubu_f16_x86_has_f16c()) {
+        wubu_f16_widen8_f16c(in, out);
+        return;
+    }
 #endif
+    wubu_f16_widen8_scalar(in, out);
 }
 
 static inline void wubu_f16_pack8(const float in[8], uint16_t out[8])
 {
+    if (!in || !out) return;
 #if WUBU_F16_X86
-    wubu_f16_pack8_f16c(in, out);
-#else
-    wubu_f16_pack8_scalar(in, out);
+    if (wubu_f16_x86_has_f16c()) {
+        wubu_f16_pack8_f16c(in, out);
+        return;
+    }
 #endif
+    wubu_f16_pack8_scalar(in, out);
 }
 
 static inline void wubu_f16_widen_array(const uint16_t *in, float *out, size_t n)
 {
+    if (!in || !out) return;
     size_t i = 0;
     for (; n - i >= 8; i += 8) wubu_f16_widen8(in + i, out + i);
     for (; i < n; ++i) out[i] = wubu_f16_to_f32(in[i]);
@@ -405,6 +423,7 @@ static inline void wubu_f16_widen_array(const uint16_t *in, float *out, size_t n
 
 static inline void wubu_f16_pack_array(const float *in, uint16_t *out, size_t n)
 {
+    if (!in || !out) return;
     size_t i = 0;
     for (; n - i >= 8; i += 8) wubu_f16_pack8(in + i, out + i);
     for (; i < n; ++i) out[i] = wubu_f16_from_f32(in[i]);

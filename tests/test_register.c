@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <float.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -572,6 +573,7 @@ static void test_f16_fast_ladder(void)
     /* 6c. 8-lane pack: dispatch (F16C when present) vs scalar on widened
      * patterns and on random finite floats. */
     uint64_t pack_mismatch = 0;
+    uint64_t hw_mismatch = 0;
     for (uint32_t base = 0; base < 65536u; base += 8u) {
         uint16_t hs[8];
         for (int i = 0; i < 8; i++) hs[i] = (uint16_t)(base + (uint32_t)i);
@@ -590,9 +592,36 @@ static void test_f16_fast_ladder(void)
         }
         wubu_f16_widen8_dispatch(hs, ws);
         (void)ws;
+        /* Public header wrappers must be runtime-guarded: exercise them too. */
+        float hw[8];
+        wubu_f16_widen8(hs, hw);
+        for (int i = 0; i < 8; i++) {
+            int sr = is_f16_snan(hs[i]);
+            if (!sr) {
+                uint32_t a = f32_bits_from_float(hw[i]);
+                uint32_t b = f32_bits_from_float(fs[i]);
+                if (a != b) hw_mismatch++;
+            }
+        }
     }
     CHECK(pack_mismatch == 0, "pack8 dispatch vs scalar mismatches=%llu",
           (unsigned long long)pack_mismatch);
+
+    /* 6c2. Public array helpers (runtime-guarded wrappers) over a tail length. */
+    {
+        uint16_t hin[37];
+        float hf[37];
+        uint16_t hout[37];
+        for (size_t i = 0; i < 37; i++) hin[i] = (uint16_t)(0x3B00u + i * 7u);
+        wubu_f16_widen_array(hin, hf, 37u);
+        wubu_f16_pack_array(hf, hout, 37u);
+        for (size_t i = 0; i < 37; i++) {
+            if (wubu_f16_to_f32(hin[i]) != hf[i]) hw_mismatch++;
+            if (wubu_f32_to_f16(hf[i]) != hout[i]) hw_mismatch++;
+        }
+    }
+    CHECK(hw_mismatch == 0, "header 8-lane wrappers vs scalar mismatches=%llu",
+          (unsigned long long)hw_mismatch);
 
     /* 6d. 8M random f32: branchless encoder must equal the careful encoder
      * bit-for-bit (includes random NaNs, subnormals and overflow). */
@@ -659,6 +688,59 @@ static void test_f16_fast_ladder(void)
     CHECK(dot_mismatch == 0, "dot_f16 fast vs careful mismatches=%llu",
           (unsigned long long)dot_mismatch);
 
+    /* 6f2. Every one of the 65,536 f16 patterns goes through the dot path
+     * itself (including NaN, Inf, signed zero, subnormals and overflow) at
+     * full-register (n=8) and tail (n=6) lengths. */
+    uint64_t dot_pat_mismatch = 0;
+    const uint16_t one_patterns[4] = { 0x3C00u, 0xBC00u, 0x3800u, 0x4000u };
+    for (uint32_t h = 0; h < 65536u; h++) {
+        uint64_t reg_a = 0, reg_b = 0;
+        for (int k = 0; k < 4; k++) {
+            reg_a |= (uint64_t)(uint16_t)h << (k * 16);
+            reg_b |= (uint64_t)one_patterns[k] << (k * 16);
+        }
+        uint64_t regs_a[2] = { reg_a, reg_a };
+        uint64_t regs_b[2] = { reg_b, reg_b };
+        for (size_t n = 6u; n <= 8u; n += 2u) {
+            wubu_register_set_f16_fast(false);
+            float slow_p = wubu_reg_dot_f16(regs_a, regs_b, n);
+            wubu_register_set_f16_fast(true);
+            float fast_p = wubu_reg_dot_f16(regs_a, regs_b, n);
+            wubu_register_set_f16_fast(false);
+            if (slow_p != fast_p) dot_pat_mismatch++;
+        }
+    }
+    wubu_register_set_f16_fast(true);
+    CHECK(dot_pat_mismatch == 0, "dot_f16 all-65536-pattern mismatches=%llu",
+          (unsigned long long)dot_pat_mismatch);
+
+    /* 6f3. Random full-range f16 register pairs, mixing finite, NaN, Inf and
+     * subnormals in one dot, over random lengths. */
+    uint64_t dot_rand_mismatch = 0;
+    uint64_t dot_rand_state = 0xD6E8FEB86659FD93ULL;
+    for (int it = 0; it < 4096; it++) {
+        uint64_t regs_a[3], regs_b[3];
+        for (int r = 0; r < 3; r++) {
+            uint64_t ra = 0, rb = 0;
+            for (int k = 0; k < 4; k++) {
+                ra |= (uint64_t)(uint16_t)(rng_next(&dot_rand_state) & 0xFFFFu) << (k * 16);
+                rb |= (uint64_t)(uint16_t)(rng_next(&dot_rand_state) & 0xFFFFu) << (k * 16);
+            }
+            regs_a[r] = ra;
+            regs_b[r] = rb;
+        }
+        size_t n = 1u + (size_t)(rng_next(&dot_rand_state) % 12u);
+        wubu_register_set_f16_fast(false);
+        float slow_r = wubu_reg_dot_f16(regs_a, regs_b, n);
+        wubu_register_set_f16_fast(true);
+        float fast_r = wubu_reg_dot_f16(regs_a, regs_b, n);
+        wubu_register_set_f16_fast(false);
+        if (slow_r != fast_r) dot_rand_mismatch++;
+    }
+    wubu_register_set_f16_fast(true);
+    CHECK(dot_rand_mismatch == 0, "dot_f16 random full-range mismatches=%llu",
+          (unsigned long long)dot_rand_mismatch);
+
     /* 6g. Optional exhaustive all-2^32 verification (test mode). */
     const char *exh = getenv("WUBU_F16_EXHAUSTIVE");
     if (exh && !(exh[0] == '0' && exh[1] == '\0')) {
@@ -674,6 +756,27 @@ static void test_f16_fast_ladder(void)
     }
 }
 
+/* ---------------- 7. f16 fast toggle is thread-local ---------------- */
+static void *toggle_worker(void *arg)
+{
+    (void)arg;
+    wubu_register_set_f16_fast(true);
+    return NULL;
+}
+
+static void test_f16_toggle_thread_local(void)
+{
+    printf("[7] f16 fast toggle is thread-local (no cross-thread race)\n");
+    pthread_t th;
+    wubu_register_set_f16_fast(false);
+    int crc = pthread_create(&th, NULL, toggle_worker, NULL);
+    CHECK(crc == 0, "toggle worker pthread_create rc=%d", crc);
+    if (crc == 0) pthread_join(th, NULL);
+    CHECK(wubu_register_f16_fast() == false,
+          "other thread's toggle change leaked into this thread");
+    wubu_register_set_f16_fast(true);
+}
+
 int main(void)
 {
     test_f16_conversion();
@@ -682,6 +785,7 @@ int main(void)
     test_guards_and_fixtures();
     test_nest_level();
     test_f16_fast_ladder();
+    test_f16_toggle_thread_local();
 
     printf("\ntest_register: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
