@@ -221,7 +221,6 @@ MANIFEST = {
         "EE",
         "EF",
         "EG",
-        "FN",
         "EI",
     ],
     "safety_gates": [

@@ -177,6 +177,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
 - swarm_l389_math_ball_tree_memory_index_fix: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_honest_defects 5 -> 0 (tree-beam exact rerank on exact points, honest index bytes, Frechet/Karcher barycenter, answer-field exact metric, 79/79 checks; held-out A/B still queued needs-gpu) (worker-reported)
+- swarm_l386_math_dasgupta_shell_merge_fix: GOAL G2 | OUTCOME neutral | METRIC shell_merge_reviewer_defects 7 -> 0 (n=64 shift UB, invariant/permutation checks, off-ball clamp test, wired reorder test, fused tie-break, case-insensitive parse, tree-weighted root; no training A/B claimed) (worker-reported)
 - swarm_l354_audit_P_1798792838: GOAL G5 | OUTCOME win | METRIC gate_P_omni_logits_parity_max_abs 0.494 -> 1.07e-04 (worker-reported)
 - swarm_l362_math_geodesic_checkpoint_midpoint: GOAL G2 | OUTCOME neutral | METRIC geodesic_midpoint_merge_gate 0 -> 72/72 checks pass; dedup/Einstein blend wired default-ON, RTX 5050 A/B unmeasured (queued under docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l369_math_ball_tree_memory_index: GOAL G6 | OUTCOME neutral | METRIC ball_memory_index_wired 0 -> 1 (55/55 gate checks; held-out factual recall A/B queued in docs/NOW.md needs-gpu) (worker-reported)
@@ -197,7 +198,19 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
 - swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+- swarm_l375_math_nest_tangent_flow: GOAL G1 | OUTCOME neutral | METRIC tangent_flow_fd_gate_checks 0 -> 4 (CPU+CUDA wired default ON; GPU A/B queued under needs-gpu) (worker-reported)
+- swarm_l367_audit_AH_1798804740: GOAL G5 | OUTCOME win | METRIC model_toks_speedup 1.123 -> 1.448 (worker-reported)
+- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
 
+- swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
+- swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
+- swarm_l366_bytepatch_allon_diverge: GOAL G5 | OUTCOME win | METRIC bytepatch_raw_step1_grad_norm 1.36e13 -> 3.19 (worker-reported)
+- swarm_l370_math_ball_vae_kl_latent: GOAL G1 | OUTCOME neutral | METRIC ball_vae_gate_checks 0 -> 21 (21/21 pass; matched-token GPU A/B queued under docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l382_port_b78b7ab1: GOAL G5 | OUTCOME win | METRIC build_ok 0 -> 1 (worker-reported)
+- swarm_l287_hermes_8273324566: GOAL G4 | OUTCOME win | METRIC entail_cone_pair_grad_max 18.27 -> 0.64 (worker-reported)
+- swarm_l384_math_nest_boundary_relative_fix: GOAL G1 | OUTCOME win | METRIC nest_boundary_reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
+- swarm_l379_math_nest_fiber_connection: GOAL G1 | OUTCOME neutral | METRIC connection_fd_gate_checks 0 -> 1 (paired BPC A/B queued under needs-gpu) (worker-reported)
 ## needs-gpu
 - [ ] nested-shell curvature ladder GPU A/B (lane swarm-l371-math-nested-ball-curvature-ladder, feature commit da6b17e; based on 7e25391): on the RTX 5050 (or cluster) run `python3 scripts/wubu_shell_curvature_ab.py --gpu-backend cuda --gpu-device 0 --seeds 42,43,44 --steps 977 --batch 64 --workers 2 --scale tiny --arms baseline,init_only,obj_only,full --shell-scale PHI --shell-spread-lambda 1.0 --efficiency --workdir /tmp/wubu_shell_curvature_ab_gpu --out /tmp/wubu_shell_curvature_ab_gpu/report.json`. 4 arms x seeds 42/43/44, 977 steps x batch 64 x ctx 64 = 4,001,792 tokens/seed. Arm flags set explicitly since all-on defaults are PHI/1.0: baseline `--shell-scale 1.0 --shell-spread-lambda 0.0` (floor-ladder control), init_only `--shell-scale PHI --shell-spread-lambda 0.0`, obj_only `--shell-scale 1.0 --shell-spread-lambda 1.0`, full `--shell-scale PHI --shell-spread-lambda 1.0`. Held-out sets data/wubu_val.txt and fixed data/val_fineweb_edu.txt; report per-domain BPC, effective rank, max_bn2 and the scripts/wubu_efficiency_pareto.py ledger. Win threshold: mean paired BPC delta <= -0.008 with 95% CI upper < 0, no domain worse than +0.010 BPC, max_bn2 < 0.95, no Pareto regression. Caveat: the CUDA trainer fails closed on the all-on default config (loxorel/mp2s/einstein/lorentz/curv_moe+curv_router/huginn), so run both arms with the same CUDA-supported config and let only the shell flags differ.
 
@@ -236,3 +249,12 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33 (the board r
 - swarm_l384_math_nest_boundary_relative_fix: GOAL G1 | OUTCOME win | METRIC nest_boundary_reviewer_defects 6 -> 0 (worker-reported)
 - swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
 - swarm_l379_math_nest_fiber_connection: GOAL G1 | OUTCOME neutral | METRIC connection_fd_gate_checks 0 -> 1 (paired BPC A/B queued under needs-gpu) (worker-reported)
+- shell-merge-order A/B (G2) at 5c57881 on the RTX 5050: same receiver/donor/anchors/seed for both arms, only `--shell-merge-order greedy|dasgupta` differs; no extra training, matched-token checkpoints; report per-domain held-out BPC on the wubu val set + fixed FineWeb slice, merge wall time, params, resident bytes, disk footprint, energy/token and latency/token via `scripts/wubu_efficiency_pareto.py`:
+  ```bash
+  ./wubu_fast --nest-into "$RECEIVER" --nest-from "$DONOR" --nest-anchors "$ANCHORS" --shell-merge-order greedy   --save /tmp/merge_greedy.wubu
+  ./wubu_fast --nest-into "$RECEIVER" --nest-from "$DONOR" --nest-anchors "$ANCHORS" --shell-merge-order dasgupta --save /tmp/merge_dasgupta.wubu
+  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/merge_greedy.wubu   --val "$VAL1" --out /tmp/greedy.json
+  python3 scripts/wubu_efficiency_pareto.py measure --checkpoint /tmp/merge_dasgupta.wubu --val "$VAL1" --out /tmp/dasgupta.json
+  python3 scripts/wubu_efficiency_pareto.py compare /tmp/greedy.json /tmp/dasgupta.json
+  ```
+  (RECEIVER=/home/box/wubu_swarm_ctl/live/hermes/wubu_gpu_base50k.wubu, DONOR=/home/box/wubu_swarm_ctl/live/hermes/mine.wubu, ANCHORS=/home/box/wubu_swarm_ctl/live/hermes/wubu_train.txt, VAL1=/home/box/wubu_swarm_ctl/live/hermes/wubu_val.txt, VAL2=/workspace/wubu-live/data/wubu_val.txt, VAL3=/workspace/wubu-live/data/val_fineweb_edu.txt; eval VAL2 and VAL3 for both arms too.) Confirm the two `[WuBu NEST] order:` lines print different hashes and `internal=n_candidates-1`, then compare per-domain BPC with a 95% paired bootstrap CI. Win: merged per-domain BPC >= 0.005 better on >= 1 domain with CI > 0, no domain worse than +0.005, merge wall time <= 1.5x greedy.

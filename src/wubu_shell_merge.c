@@ -32,14 +32,28 @@ const char *wubu_shell_merge_order_name(WuBuShellMergeOrder order)
     }
 }
 
+static int sm_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
 int wubu_shell_merge_order_parse(const char *name, WuBuShellMergeOrder *out)
 {
     if (!name || !out) return -1;
-    if (strcmp(name, "greedy") == 0 || strcmp(name, "GREEDY") == 0) {
+    if (sm_ieq(name, "greedy")) {
         *out = WUBU_SHELL_MERGE_GREEDY;
         return 0;
     }
-    if (strcmp(name, "dasgupta") == 0 || strcmp(name, "DASGUPTA") == 0) {
+    if (sm_ieq(name, "dasgupta")) {
         *out = WUBU_SHELL_MERGE_DASGUPTA;
         return 0;
     }
@@ -204,27 +218,68 @@ int wubu_shell_merge_invariants(const WuBuShellMergeTree *tree,
             if (nd->left < 0 || nd->right < 0) return -1;
             if ((uint32_t)nd->left >= i || (uint32_t)nd->right >= i) return -1;
             if (nd->left == nd->right) return -1;
+            if (tree->nodes[nd->left].parent != (int)i) return -1;
+            if (tree->nodes[nd->right].parent != (int)i) return -1;
             if (nd->leaves != tree->nodes[nd->left].leaves +
                              tree->nodes[nd->right].leaves) return -1;
+            if (!(nd->height >= 0.0)) return -1;
             n_internal++;
         } else {
             if (i >= n) return -1;
+            if (nd->parent < (int)n || nd->parent >= (int)tree->n_nodes) return -1;
             if (nd->leaves != 1u) return -1;
             if ((seen_leaves >> i) & 1ULL) return -1;
             seen_leaves |= (uint64_t)1u << i;
         }
     }
     if (n_internal != n - 1u) return -1;
-    if (seen_leaves != (((uint64_t)1u << n) - 1ULL)) return -1;
+    uint64_t all_leaves = (n == WUBU_SHELL_MERGE_MAX_LEAVES)
+                              ? UINT64_MAX
+                              : (((uint64_t)1u << n) - 1ULL);
+    if (seen_leaves != all_leaves) return -1;
 
+    /* merge_order must be a permutation of the n-1 internal node ids. */
+    uint64_t seen_internal = 0ULL;
     double prev_h = -1.0;
     for (uint32_t step = 0u; step + 1u < n; step++) {
         int node = tree->merge_order[step];
         if (node < (int)n || node >= (int)tree->n_nodes) return -1;
-        double h = tree->nodes[node].height;
+        uint32_t idx = (uint32_t)node - n;
+        if ((seen_internal >> idx) & 1ULL) return -1;
+        seen_internal |= (uint64_t)1u << idx;
+        const WuBuShellMergeNode *nd = &tree->nodes[node];
+        if (node == tree->root) {
+            if (nd->parent != -1) return -1;
+        } else if (nd->parent <= node || nd->parent >= (int)tree->n_nodes) {
+            return -1;
+        }
+        double h = nd->height;
         if (!(h >= 0.0)) return -1;
         if (h < prev_h - 1e-12) return -1;
         prev_h = h;
+    }
+    uint64_t all_internal =
+        (n - 1u == WUBU_SHELL_MERGE_MAX_LEAVES)
+            ? UINT64_MAX
+            : (((uint64_t)1u << (n - 1u)) - 1ULL);
+    if (seen_internal != all_internal) return -1;
+
+    /* leaf_rank[l] must be the first merge_order step whose node contains l. */
+    for (uint32_t leaf = 0u; leaf < n; leaf++) {
+        int want = -1;
+        for (uint32_t step = 0u; step + 1u < n && want < 0; step++) {
+            int x = tree->nodes[leaf].parent;
+            int hops = 0;
+            while (x >= (int)n && hops < (int)tree->n_nodes) {
+                if (x == tree->merge_order[step]) {
+                    want = (int)step;
+                    break;
+                }
+                x = tree->nodes[x].parent;
+                hops++;
+            }
+        }
+        if (want < 0 || tree->leaf_rank[leaf] != want) return -1;
     }
 
     double cost = tree->dasgupta_cost;
@@ -252,8 +307,16 @@ int wubu_shell_merge_root_prototype(const double *pts, uint32_t n, uint32_t dim,
     for (uint32_t node = n; node < tree->n_nodes; node++) {
         const WuBuShellMergeNode *nd = &tree->nodes[node];
         if (nd->left < 0 || nd->right < 0) { free(proto); return -1; }
-        double wl = (double)tree->nodes[nd->left].leaves;
-        double wr = (double)tree->nodes[nd->right].leaves;
+        const WuBuShellMergeNode *lc = &tree->nodes[nd->left];
+        const WuBuShellMergeNode *rc = &tree->nodes[nd->right];
+        /* Weight by leaf count / (1 + subtree height): tighter clusters carry
+         * more weight, so the root prototype is genuinely tree-weighted. */
+        double wl = (double)lc->leaves / (1.0 + (lc->height > 0.0 ? lc->height : 0.0));
+        double wr = (double)rc->leaves / (1.0 + (rc->height > 0.0 ? rc->height : 0.0));
+        if (!(wl >= 0.0) || !(wr >= 0.0) || !(wl + wr > 0.0)) {
+            wl = 1.0;
+            wr = 1.0;
+        }
         double inv = 1.0 / (wl + wr);
         for (uint32_t k = 0u; k < dim; k++) {
             proto[(size_t)node * dim + k] =
