@@ -214,3 +214,4 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
 - swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
+- swarm_l516_port_02375ec9_b2: GOAL G5 | OUTCOME neutral | METRIC gate_manifest_drift_rc 11 -> 0 (02375ec9 already folded at f147d2be; registered gate GK in manifest/orders; check_all_headers + wubu-fast + CUDA build + GPU link check green) (worker-reported)
