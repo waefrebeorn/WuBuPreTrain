@@ -323,3 +323,7 @@
 - 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
 
 - 2027-01-02: folded into main: swarm-l441-math-nest-power-tower-radial-fix, swarm-l445-math-euclidparam-embeddings, swarm-l443-port-4da7ee16.
+
+- 2027-01-02: folded into main: carry/287fd037fe.
+
+- 2027-01-02: folded into main: carry/770b0f9989.

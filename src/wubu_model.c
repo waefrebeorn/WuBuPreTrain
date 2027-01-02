@@ -1234,11 +1234,6 @@ static inline float sigmoid_f(float x)
 }
 
 /* ---------------- Lorentz hyperboloid readout helpers ---------------- */
-static double wubu_lorentz_cfg_curv(const WuBuConfig *cfg)
-{
-    double c = (double)cfg->lorentz_curv;
-    return (c > 0.0 && isfinite(c)) ? c : 1.0;
-}
 
 /* Mix the existing Poincare linear readout with a Lorentz hyperboloid score
  *   z_v = (1 - g) * base_v + g * scale * (-<h(u), h(p_v)>_L),
@@ -1246,163 +1241,6 @@ static double wubu_lorentz_cfg_curv(const WuBuConfig *cfg)
  * u and p_v are the hidden state and lm_w row smoothly projected into B_c^d.
  * Preserves pre-mix logits in `base_out` and Lorentz scores in `lor_out` when
  * non-NULL (needed by the analytic backward pass). */
-static inline bool wubu_lorentz_rows_shared(const WuBuModel *m);
-static inline const float *wubu_lorentz_rows(const WuBuModel *m, float **owned);
-static inline bool wubu_lorentz_rows_mapped(const WuBuModel *m);
-
-static void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T,
-                                  float *logits, float *base_out, float *lor_out,
-                                  double *g_out, double *scale_out)
-{
-    const size_t D = m->cfg.d_model;
-    const size_t V = m->cfg.vocab_size;
-    float *lor_owned = NULL;
-    const float *lm_w = wubu_lorentz_rows(m, &lor_owned);
-    const bool lor_mapped = wubu_lorentz_rows_mapped(m);
-    const double c = wubu_lorentz_cfg_curv(&m->cfg);
-    const double g = sigmoid_d((double)m->params[m->off_lorentz_mix]);
-    const double sc = (double)m->params[m->off_lorentz_scale];
-    if (g_out) *g_out = g;
-    if (scale_out) *scale_out = sc;
-    double *hp = (double *)malloc(V * D * sizeof(double));
-    if (!hp) return;
-    double pd[D];
-    float rowe[D];
-    WuBuEuclidParam ep;
-    {
-        double rr = (double)m->cfg.euclidparam_radius;
-        if (!(rr > 0.0) || !isfinite(rr)) rr = 1.0;
-        ep.curvature = 1.0 / (rr * rr);
-    }
-    for (size_t v = 0; v < V; v++) {
-        const float *row = lm_w + v * D;
-        if (lor_mapped) {
-            wubu_ep_row_fwd(&ep, row, rowe, D);
-            row = rowe;
-        }
-        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
-        wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
-    }
-    double hd[D], u[D];
-    for (size_t t = 0; t < T; t++) {
-        for (size_t j = 0; j < D; j++) hd[j] = (double)hid[t * D + j];
-        wubu_lorentz_project_to_ball(c, hd, u, D);
-        for (size_t v = 0; v < V; v++) {
-            double base = (double)logits[t * V + v];
-            double lor = wubu_lorentz_score(c, u, hp + v * D, D);
-            if (base_out) base_out[t * V + v] = (float)base;
-            if (lor_out)  lor_out[t * V + v]  = (float)lor;
-            logits[t * V + v] = (float)((1.0 - g) * base + g * sc * lor);
-        }
-    }
-    free(hp);
-    free(lor_owned);
-}
-
-static inline bool wubu_ep_embed_on(const WuBuConfig *cfg);
-static float *wubu_ep_emb_table(const WuBuModel *m);
-
-/* Lorentz readout prototype rows. With a separate lm_head the rows are lm_w
- * (mapped by EuclidParam readout when on). Under geodesic shared decoding no
- * lm_head exists, so the Lorentz branch scores against the shared token table
- * tok_emb (mapped by EuclidParam embed when on) instead of being skipped. */
-static inline bool wubu_lorentz_rows_shared(const WuBuModel *m)
-{
-    return m->off_lm_w == SIZE_MAX;
-}
-
-static inline const float *wubu_lorentz_rows(const WuBuModel *m, float **owned)
-{
-    *owned = NULL;
-    if (!wubu_lorentz_rows_shared(m)) return m->params + m->off_lm_w;
-    if (wubu_ep_embed_on(&m->cfg)) {
-        *owned = wubu_ep_emb_table(m);
-        if (*owned) return *owned;
-    }
-    return m->params + m->off_emb;
-}
-
-static inline bool wubu_lorentz_rows_mapped(const WuBuModel *m)
-{
-    if (wubu_lorentz_rows_shared(m)) return wubu_ep_embed_on(&m->cfg);
-    return m->cfg.euclidparam_readout != 0u;
-}
-
-/* Single-token forward convenience wrapper used by the streaming step path. */
-static void wubu_lorentz_mix_last(const WuBuModel *m, const float *hid, float *logits)
-{
-    wubu_lorentz_mix_rows(m, hid, 1u, logits, NULL, NULL, NULL, NULL);
-}
-
-/* Analytic backward of the Lorentz branch into d_xf (dxf_acc) and lm_w. */
-static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
-                                  const float *dlor, float *dxf_acc, double *grad_accum)
-{
-    const size_t D = m->cfg.d_model;
-    const size_t V = m->cfg.vocab_size;
-    float *lor_owned = NULL;
-    const float *lm_w = wubu_lorentz_rows(m, &lor_owned);
-    const float *lm_raw = wubu_lorentz_rows_shared(m) ? m->params + m->off_emb
-                                                      : m->params + m->off_lm_w;
-    const size_t lor_goff = wubu_lorentz_rows_shared(m) ? m->off_emb : m->off_lm_w;
-    const bool lor_mapped = wubu_lorentz_rows_mapped(m);
-    const double c = wubu_lorentz_cfg_curv(&m->cfg);
-    double *hp  = (double *)malloc(V * D * sizeof(double));
-    double *dpp = (double *)calloc(V * D, sizeof(double));
-    if (!hp || !dpp) { free(hp); free(dpp); return; }
-    double pd[D];
-    float rowe[D];
-    WuBuEuclidParam ep;
-    {
-        double rr = (double)m->cfg.euclidparam_radius;
-        if (!(rr > 0.0) || !isfinite(rr)) rr = 1.0;
-        ep.curvature = 1.0 / (rr * rr);
-    }
-    for (size_t v = 0; v < V; v++) {
-        const float *row = lm_w + v * D;
-        if (lor_mapped) {
-            wubu_ep_row_fwd(&ep, row, rowe, D);
-            row = rowe;
-        }
-        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
-        wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
-    }
-    double hd[D], u[D], du[D], dp[D], dx[D], db[D];
-    for (size_t t = 0; t < T; t++) {
-        for (size_t j = 0; j < D; j++) hd[j] = (double)xf[t * D + j];
-        wubu_lorentz_project_to_ball(c, hd, u, D);
-        memset(du, 0, D * sizeof(double));
-        for (size_t v = 0; v < V; v++) {
-            double dl = (double)dlor[t * V + v];
-            if (dl == 0.0) continue;
-            memset(dp, 0, D * sizeof(double));
-            wubu_lorentz_score_bwd(c, u, hp + v * D, dl, du, dp, D);
-            for (size_t j = 0; j < D; j++) dpp[v * D + j] += dp[j];
-        }
-        memset(dx, 0, D * sizeof(double));
-        wubu_lorentz_project_to_ball_bwd(c, hd, du, dx, D);
-        for (size_t j = 0; j < D; j++) dxf_acc[t * D + j] += (float)dx[j];
-    }
-    for (size_t v = 0; v < V; v++) {
-        const float *row = lm_w + v * D;
-        if (lor_mapped) {
-            wubu_ep_row_fwd(&ep, row, rowe, D);
-            row = rowe;
-        }
-        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
-        memset(db, 0, D * sizeof(double));
-        wubu_lorentz_project_to_ball_bwd(c, pd, dpp + v * D, db, D);
-        if (lor_mapped) {
-            double dzb[D];
-            wubu_ep_row_vjp_f64(&ep, lm_raw + v * D, db, dzb, D);
-            for (size_t j = 0; j < D; j++) grad_accum[lor_goff + v * D + j] += dzb[j];
-        } else {
-            for (size_t j = 0; j < D; j++) grad_accum[lor_goff + v * D + j] += db[j];
-        }
-    }
-    free(hp); free(dpp);
-    free(lor_owned);
-}
 
 /* ---------------- Wave 2B SIMD Primitives (AVX-512F / AVX2+FMA / Scalar) ---------------- */
 #if defined(__AVX2__) && defined(__FMA__)
@@ -12274,45 +12112,6 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
  * Shared Muon / Riemannian-Muon optimizers (CPU training loop + GPU step)
  * ========================================================================== */
 
-WuBuMuonConfig wubu_muon_config_default(const WuBuConfig *cfg)
-{
-    WuBuMuonConfig c;
-    memset(&c, 0, sizeof(c));
-    if (!cfg) return c;
-    c.muon_lr = (double)cfg->muon_lr;
-    c.muon_beta = (double)cfg->muon_beta;
-    c.ns_steps = (int)cfg->ns_steps;
-    c.ns_a = (double)cfg->ns_a;
-    c.ns_b = (double)cfg->ns_b;
-    c.ns_c = (double)cfg->ns_c;
-    c.mup_base_width = cfg->mup_base_width;
-    return c;
-}
-
-WuBuMuonConfig wubu_muon_config_from_train(const WuBuConfig *cfg,
-                                           const WuBuTrainConfig *tcfg)
-{
-    WuBuMuonConfig c = wubu_muon_config_default(cfg);
-    if (!tcfg) return c;
-    if (tcfg->muon_lr > 0.0) c.muon_lr = tcfg->muon_lr;
-    if (tcfg->muon_beta >= 0.0 && tcfg->muon_beta < 1.0) c.muon_beta = tcfg->muon_beta;
-    if (tcfg->ns_steps > 0) c.ns_steps = tcfg->ns_steps;
-    if (tcfg->ns_a != 0.0) c.ns_a = tcfg->ns_a;
-    if (tcfg->ns_b != 0.0) c.ns_b = tcfg->ns_b;
-    if (tcfg->ns_c != 0.0) c.ns_c = tcfg->ns_c;
-    c.muon_mom_warmup = tcfg->muon_mom_warmup;
-    c.muon_rms_match = tcfg->muon_rms_match;
-    c.muon_polar_express = tcfg->muon_polar_express;
-    c.cautious_opt = tcfg->cautious_opt;
-    c.normuon = tcfg->normuon;
-    c.muon_gram_ns = tcfg->muon_gram_ns;
-    c.muon_soft_alpha = tcfg->muon_soft_alpha;
-    c.muon_aspect_scale = tcfg->muon_aspect_scale;
-    c.lr_max = tcfg->lr_max;
-    if (tcfg->mup_base_width > 0u) c.mup_base_width = tcfg->mup_base_width;
-    return c;
-}
-
 static double muon_width_scale(const WuBuModel *m, const WuBuMuonConfig *cfg)
 {
     const uint32_t mup_w0 = cfg->mup_base_width;
@@ -12502,90 +12301,6 @@ void wubu_model_riem_muon_update(WuBuModel *m, const double *grad, double lr,
         }
     }
     free(rbuf);
-}
-
-int wubu_model_mp2s_ensure(WuBuModel *m)
-{
-    if (!m) return -1;
-    if (m->mp2s_ctx) return 0;
-    const size_t L_phys = wubu_phys_layers(&m->cfg);
-    m->mp2s_ctx = wubu_mp2s_state_create(L_phys, m->cfg.d_model, m->cfg.d_ff);
-    return m->mp2s_ctx ? 0 : -1;
-}
-
-/* Hand a loaded checkpoint to a different optimizer. The AdamW moments are
- * cleared unconditionally because the previous optimizer's segments never
- * updated them; Muon/MP-2S buffers are kept only when the target uses them.
- * A following optimizer step therefore starts from a clean, deterministic
- * state instead of stale momentum from the old optimizer. */
-int wubu_model_convert_optimizer(WuBuModel *m, WuBuOptType opt_type)
-{
-    if (!m) return -1;
-    if ((int)opt_type < (int)WUBU_OPT_ADAMW ||
-        (int)opt_type > (int)WUBU_OPT_MP2S) {
-        fprintf(stderr, "[WuBu] convert_optimizer: unsupported target optimizer %d\n",
-                (int)opt_type);
-        return -1;
-    }
-    const uint32_t target = (uint32_t)opt_type;
-    if (target == m->cfg.opt_type) return 0;
-
-    const bool target_uses_muon = (opt_type == WUBU_OPT_MUON ||
-                                   opt_type == WUBU_OPT_RIEMANN_MUON);
-    if (target_uses_muon && !m->opt_muon) {
-        m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
-        if (!m->opt_muon) return -1;
-    }
-
-    if (m->opt_m) memset(m->opt_m, 0, m->n_params * sizeof(float));
-    if (m->opt_v) memset(m->opt_v, 0, m->n_params * sizeof(float));
-
-    if (target_uses_muon) {
-        if (m->opt_muon) memset(m->opt_muon, 0, m->n_params * sizeof(float));
-    } else if (m->opt_muon) {
-        free(m->opt_muon);
-        m->opt_muon = NULL;
-    }
-
-    if (opt_type != WUBU_OPT_MP2S && m->mp2s_ctx) {
-        wubu_mp2s_state_destroy((WuBuMp2sState *)m->mp2s_ctx);
-        m->mp2s_ctx = NULL;
-    }
-    if (opt_type != WUBU_OPT_MP2S) m->cfg.mp2s = 0u;
-
-    m->cfg.opt_type = target;
-    return 0;
-}
-
-/* Two-sided Kronecker MP-2S(p=1/2) 2D-matrix step: replaces the Muon-style
- * orthogonalized step for the six hidden matrices per layer while keeping the
- * same Muon LR / muP width-ratio schedule.  Raw X^T X and GY^T GY second
- * moments were captured by the forward/backward pass during the step. */
-void wubu_model_mp2s_update(WuBuModel *m, const double *grad, double lr,
-                            double clip_scale, double weight_decay,
-                            const WuBuMuonConfig *cfg)
-{
-    if (!m || !grad || !cfg) return;
-    if (wubu_model_mp2s_ensure(m) != 0) return;
-    WuBuMp2sState *st = (WuBuMp2sState *)m->mp2s_ctx;
-    WuBuMp2sCfg mcfg;
-    wubu_mp2s_cfg_default(&mcfg);
-    mcfg.c_rms = (m->cfg.mp2s_crms > 0.0f && isfinite((double)m->cfg.mp2s_crms))
-                 ? (double)m->cfg.mp2s_crms : 0.45;
-    mcfg.mu = (isfinite(cfg->muon_beta) && cfg->muon_beta >= 0.0 &&
-               cfg->muon_beta < 1.0) ? cfg->muon_beta : 0.95;
-    const size_t L_phys = wubu_phys_layers(&m->cfg);
-    const double mup_width_scale = muon_width_scale(m, cfg);
-    const double lr_ratio = (cfg->lr_max > 0.0) ? (lr / cfg->lr_max) : 1.0;
-    const double step_muon_lr = cfg->muon_lr * mup_width_scale * lr_ratio;
-    const double wd = (isfinite(weight_decay) && weight_decay > 0.0) ? weight_decay : 0.0;
-    for (size_t l = 0; l < L_phys; l++) {
-        for (int k = 0; k < (int)WUBU_MP2S_N_MATS; k++) {
-            size_t off = muon_matrix_offset(m, l, k);
-            (void)wubu_mp2s_step(st, l, k, m->params + off, grad + off,
-                                 clip_scale, step_muon_lr, wd, m->step, &mcfg);
-        }
-    }
 }
 
 static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
@@ -15650,7 +15365,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         wubu_shell_router_apply(m, st, xfb, out_logits_256);
         if (m->cfg.lorentz_readout != 0u && !lm_factor &&
             (m->off_lm_w != SIZE_MAX || m->cfg.geodesic_decode != 0u))
-            wubu_lorentz_mix_last(m, xfb, out_logits_256);
+            wubu_lorentz_mix_rows(m, xfb, 1u, out_logits_256, NULL, NULL, NULL, NULL);
         for (size_t v = 0; v < V; v++) {
             double z = (double)out_logits_256[v] + (double)lm_b[v];
             if (softcap_p > 0.0) z = softcap_p * tanh(z / softcap_p);
@@ -15787,7 +15502,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     wubu_shell_router_apply(m, st, xn, out_logits_256);
     if (m->cfg.lorentz_readout != 0u && !lm_factor &&
             (m->off_lm_w != SIZE_MAX || m->cfg.geodesic_decode != 0u))
-        wubu_lorentz_mix_last(m, xn, out_logits_256);
+        wubu_lorentz_mix_rows(m, xn, 1u, out_logits_256, NULL, NULL, NULL, NULL);
     for (size_t v = 0; v < V; v++) {
         double z = (double)out_logits_256[v] + (double)lm_b[v];
         if (softcap > 0.0) z = softcap * tanh(z / softcap);
@@ -17471,10 +17186,9 @@ static uint64_t wubu_config_fingerprint_pre_ball_hops(const WuBuConfig *cfg)
     return h;
 }
 
-/* Legacy fingerprint for checkpoints saved after the ball-hop fields joined
- * but before the entailment-cone / ball-infonce / ball-flow auxiliary fields
- * joined the fingerprint.  Used only on load so an eval-only load of an
- * archive checkpoint does not fail closed with a fingerprint mismatch. */
+
+/* Fingerprint used after ball-hop fields joined and before entailment-cone,
+ * ball-infonce and ball-flow auxiliary fields joined. */
 static uint64_t wubu_config_fingerprint_pre_aux_losses(const WuBuConfig *cfg)
 {
     if (!cfg) return 0ULL;
@@ -18025,6 +17739,17 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "tensor_descriptor_bytes", WUBU_KV_U32, &tensor_desc_bytes,     4u, &n_kv);
     err |= bb_append_kv(&payload, "tensor_descriptor_crc32c", WUBU_KV_U32, &tensor_desc_crc,      4u, &n_kv);
     err |= bb_append_kv(&payload, "tensor_descriptors",      WUBU_KV_STR, tensor_descs,          tensor_desc_bytes, &n_kv);
+    uint8_t *mp2s_blob = NULL;
+    if (include_opt_state && m->mp2s_ctx) {
+        WuBuMp2sState *mst = (WuBuMp2sState *)m->mp2s_ctx;
+        size_t nb = wubu_mp2s_state_blob_bytes(mst);
+        size_t wrote = 0;
+        mp2s_blob = (uint8_t *)malloc(nb ? nb : 1u);
+        if (mp2s_blob && nb <= UINT32_MAX &&
+            wubu_mp2s_state_export(mst, mp2s_blob, nb, &wrote) == 0) {
+            err |= bb_append_kv(&payload, "mp2s_state", WUBU_KV_STR, mp2s_blob, (uint32_t)wrote, &n_kv);
+        }
+    }
     free(tensor_descs);
     tensor_descs = NULL;
     uint32_t crc32c_placeholder = 0u;
@@ -18107,6 +17832,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     free(refs);
     if (err != 0) {
         free(payload.data);
+    free(mp2s_blob);
         return -1;
     }
 
@@ -18302,6 +18028,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                                  const WuBuConfig *override_cfg,
                                  size_t *out_loaded, size_t *out_total)
 {
+    const uint8_t *mp2s_blob_ptr = NULL;
+    uint32_t mp2s_blob_len = 0;
+
     if (!m || !file_buf || file_len < sizeof(WuBuSelfDescHeader)) return -1;
     WuBuSelfDescHeader hdr;
     memcpy(&hdr, file_buf, sizeof(hdr));
@@ -18336,6 +18065,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_curv_moe_experts_kv = false;
     bool     has_curv_router_kv = false;
     bool     has_shell_scale_kv = false;
+    bool     has_shell_spread_kv = false;
     bool     has_nest_transition_kv = false;
     bool     has_ball_hops_kv = false;
     bool     has_euclidparam_embed_kv = false;
@@ -18403,6 +18133,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         } else if (vtype == WUBU_KV_STR && MATCH_KEY("quantization")) {
             if (vlen != 3u || memcmp(vptr, "f32", 3u) != 0) return -4;
             has_f32_quantization = true;
+        } else if (vtype == WUBU_KV_STR && MATCH_KEY("mp2s_state")) {
+            mp2s_blob_ptr = vptr;
+            mp2s_blob_len = vlen;
         } else if (vtype == WUBU_KV_STR && MATCH_KEY("tensor_descriptors")) {
             stored_tensor_descs = vptr;
             stored_tensor_desc_bytes = vlen;
@@ -18637,7 +18370,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                     has_shell_scale_kv = true;
                     cfg.shell_scale = f;
                 }
-                else if (MATCH_KEY("shell_spread_lambda")) cfg.shell_spread_lambda = f;
+                else if (MATCH_KEY("shell_spread_lambda")) { has_shell_spread_kv = true; cfg.shell_spread_lambda = f; }
                 else if (MATCH_KEY("entail_cone_weight")) cfg.entail_cone_weight = f;
                 else if (MATCH_KEY("entail_cone_aperture")) cfg.entail_cone_aperture = f;
                 else if (MATCH_KEY("entail_cone_grad_cap")) cfg.entail_cone_grad_cap = f;
@@ -18856,6 +18589,30 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 /* Checkpoint predates MLA fields joining the fingerprint. */
             } else if (pre_hops_hash == stored_cfg_hash) {
                 /* Checkpoint predates the multi-hop ball graph fields joining the fingerprint. */
+            } else if (!has_shell_spread_kv && cfg.shell_spread_lambda != 0.0f) {
+                WuBuConfig hist = cfg;
+                hist.shell_spread_lambda = 0.0f;
+                uint64_t h_cur = wubu_config_fingerprint(&hist);
+                uint64_t h_leg = wubu_config_fingerprint_legacy(&hist);
+                uint64_t h_hops = wubu_config_fingerprint_pre_hops(&hist);
+                uint64_t h_ball = wubu_config_fingerprint_pre_ball_hops(&hist);
+                uint64_t h_aux = wubu_config_fingerprint_pre_aux_losses(&hist);
+                uint64_t h_ssm = wubu_config_fingerprint_pre_ssm(&hist);
+                uint64_t h_mla = wubu_config_fingerprint_pre_mla(&hist);
+                if (h_cur == stored_cfg_hash || h_leg == stored_cfg_hash ||
+                    h_hops == stored_cfg_hash || h_ball == stored_cfg_hash ||
+                    h_aux == stored_cfg_hash ||
+                    (h_ssm == stored_cfg_hash && hist.ssm_mask == 0u) ||
+                    (h_mla == stored_cfg_hash && hist.mla_rank == 0u && hist.mla_rope_dim == 0u)) {
+                    /* Older checkpoints omitted shell_spread_lambda, whose
+                     * historical default was 0. Keep the live all-on default. */
+                } else if (!override_cfg) {
+                    fprintf(stderr, "[wubu_load] %s: config fingerprint mismatch (stored=%016llx actual=%016llx)\n",
+                            path_label,
+                            (unsigned long long)stored_cfg_hash,
+                            (unsigned long long)actual_hash);
+                    return -6;
+                }
             } else if (!override_cfg) {
                 fprintf(stderr, "[wubu_load] %s: config fingerprint mismatch (stored=%016llx actual=%016llx)\n",
                         path_label, (unsigned long long)stored_cfg_hash, (unsigned long long)actual_hash);
@@ -19037,7 +18794,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool legacy_flow_defaulted = false;
     for (size_t r = 0; r < n_model_refs; r++) {
         if (refs[r].is_opt || refs[r].loaded) continue;
-        if (strcmp(refs[r].name, "flow_w") == 0 ||
+        if (strcmp(refs[r].name, "ball_flow.w") == 0 ||
+            strcmp(refs[r].name, "ball_flow.b") == 0 ||
+            strcmp(refs[r].name, "ball_flow.wt") == 0 ||
+            strcmp(refs[r].name, "flow_w") == 0 ||
             strcmp(refs[r].name, "flow_b") == 0 ||
             strcmp(refs[r].name, "flow_wt") == 0) {
             memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
@@ -19051,6 +18811,38 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 path_label);
     }
 
+    {
+        bool legacy_tf = false;
+        for (size_t r = 0; r < n_model_refs; r++) {
+            if (refs[r].is_opt || refs[r].loaded) continue;
+            size_t nlen = strlen(refs[r].name);
+            if (nlen > 13u && strcmp(refs[r].name + (nlen - 13u), ".tangent_flow") == 0) {
+                refs[r].loaded = true;
+                loaded_weights++;
+                legacy_tf = true;
+            }
+        }
+        if (legacy_tf) {
+            fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; kept canonical initialization\n",
+                    path_label);
+        }
+    }
+    {
+        bool legacy_radial = false;
+        for (size_t r = 0; r < n_model_refs; r++) {
+            if (refs[r].is_opt || refs[r].loaded) continue;
+            if (strcmp(refs[r].name, "radial_proj") == 0 ||
+                strcmp(refs[r].name, "radial_pos") == 0) {
+                refs[r].loaded = true;
+                loaded_weights++;
+                legacy_radial = true;
+            }
+        }
+        if (legacy_radial) {
+            fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks radial-tower tensors; kept canonical initialization\n",
+                    path_label);
+        }
+    }
     size_t newly_init = (n_weight_refs >= loaded_weights) ? (n_weight_refs - loaded_weights) : 0u;
     if (skipped_extra > 0u) {
         fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized, %zu skipped\n",
@@ -19058,6 +18850,15 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     } else {
         fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized\n",
                path_label, loaded_weights, n_weight_refs, newly_init);
+    }
+
+    if (mp2s_blob_ptr && mp2s_blob_len > 0u) {
+        if (wubu_model_mp2s_ensure(m) == 0 && m->mp2s_ctx &&
+            wubu_mp2s_state_import((WuBuMp2sState *)m->mp2s_ctx, mp2s_blob_ptr, mp2s_blob_len) == 0) {
+            fprintf(stderr, "[wubu_load] %s: restored MP-2S optimizer state\n", path_label);
+        } else {
+            fprintf(stderr, "[wubu_load] %s: MP-2S optimizer state could not be restored\n", path_label);
+        }
     }
 
     free(refs);

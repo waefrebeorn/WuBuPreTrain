@@ -1,5 +1,7 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Devil's-advocate fix (2027-01-02): archived checkpoints load fully again, including legacy files that lack ball-flow, tangent-flow, or radial-tower tensors (those keep canonical initialization). MP-2S optimizer state is saved in checkpoints and restored on load, and converting the optimizer to AdamW no longer clears the MP-2S design flag or its state. Gates: scripts/wubu_ckpt_load_check.sh, tests.test_ckpt_compat_gate, make mp2s_resume_gate.
+
 
 Devil's-advocate fix (2027-01-02): Lorentz readout was inert whenever geodesic shared decoding was on, because the Lorentz branch required a separate lm_head (off_lm_w) that geodesic decoding removes. It now scores against the shared token table (EuclidParam-mapped when embed is on) and writes that gradient back to tok_emb. Lorentz stays ON. Gate: test_all_designs_on case 6. Gate EH now accepts 6 or more passing ball-InfoNCE checks with 0 failed (the test prints 12). Board: docs/DEVILS_ADVOCATE_BOARD.md.
 Devil's-advocate fix (2027-01-02): all-designs resume migration now turns on ball hops, entailment cone, ball-flow matching and EuclidParam, raises n_loops to 2 so Huginn can run, and no longer lets stored mobius_proj/einstein_readout keys override the migration; regression in test_all_designs_on case 5. Board: [docs/DEVILS_ADVOCATE_BOARD.md](docs/DEVILS_ADVOCATE_BOARD.md).
@@ -1085,4 +1087,9 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
 
+- 2027-01-02: the CUDA trainer accepts the combined all-on default preset (Huginn, loops, LoxoRel, MP-2S, Einstein/Lorentz readout, curvature MoE, geodesic decode, shell router). Lorentz mix/backward and the MP-2S host helpers live in their own translation units so libwubu_gpu.a can link them, and scripts/build_wubu_gpu.sh pulls transitive host helpers automatically. Gate: make cuda_all_on_support (predicate accepts the tiny all-on preset) and scripts/build_wubu_gpu.sh --mode cuda (test_wubu_gpu_backend links). Device runtime and CUDA/CPU parity are not verified on this CPU box.
 - 2027-01-02: folded into main: swarm-l441-math-nest-power-tower-radial-fix, swarm-l445-math-euclidparam-embeddings, swarm-l443-port-4da7ee16.
+
+- 2027-01-02: folded into main: carry/287fd037fe.
+
+- 2027-01-02: folded into main: carry/770b0f9989.

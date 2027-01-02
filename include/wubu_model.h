@@ -1556,8 +1556,19 @@ int    wubu_geo_logits_bwd(const float *xf, const float *emb,
                            const float *dlogits, float *dxf_out,
                            double *grad_emb, double *d_logtau);
 
+void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T,
+                           float *logits, float *base_out, float *lor_out,
+                           double *g_out, double *scale_out);
+void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
+                           const float *dlor, float *dxf_acc, double *grad_accum);
+void wubu_lorentz_mix_host(WuBuModel *m, const float *hid, size_t T,
+                           float *logits, float *base_out, float *lor_out);
+void wubu_lorentz_backward_host(WuBuModel *m, const float *xf, size_t T,
+                                const float *dlor, float *dxf_acc, float *grad_f32);
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* WUBU_MODEL_H */
+
