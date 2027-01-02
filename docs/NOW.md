@@ -215,3 +215,4 @@ Experiments waiting for the laptop trainer (see docs/LAPTOP_TRAINER.md). One lin
 - swarm_l454_port_b04b6ea4: GOAL G5 | OUTCOME win | METRIC merge_build_and_gate_rc 2 -> 0 (worker-reported)
 - swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l458_heal_port_redo_fix: GOAL G5 | OUTCOME win | METRIC probe_diagnostic_invariant_checks 0 -> 5 (worker-reported)
+- swarm_l560_port_04576e1a: GOAL G5 | OUTCOME win | METRIC merged_build_and_gate_rc 1 -> 0 (04576e1a already an ancestor via merge 836d1f15/e448d073; ball_vae_loss and --ball-vae flags consumed at current main; `make -j2 wubu-fast` RC0; Gate GI `test_ball_vae` 30/0 plus contract OK; Gate GK manifest drift fixed and `test_nest_desc` OK)
