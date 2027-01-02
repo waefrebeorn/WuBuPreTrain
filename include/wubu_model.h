@@ -80,6 +80,9 @@ typedef struct WuBuConfig {
     float    ball_hop_tau;      /* hop softmax temperature (>0) */
     float    ball_hop_geo;      /* squared-distance weight in hop logits (>=0) */
     uint32_t attn_agg;          /* ball attention value aggregation: 0=tangent, 1=gyromidpoint (default) */
+    uint32_t hyperbolic_kv_cache; /* 1 = full-history Poincare KV cache in single-token decode (CLI --hyperbolic-kv-cache) */
+    float    hyperbolic_kv_tau;   /* >0 = fixed score temperature; <=0 = learned per-head inverse beta */
+    uint32_t hyperbolic_kv_cap;   /* retained tokens per head (0 = ctx_len) */
     /* Pretraining core upgrades */
     float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
     uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */
