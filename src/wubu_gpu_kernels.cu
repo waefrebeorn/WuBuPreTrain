@@ -8660,9 +8660,14 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
 
         if (tr->fmatrix_on && (uint32_t)l == tr->fmatrix_block) {
             /* Fixed Fibonacci F-matrix butterfly replaces this block's output
-             * projection (identity-preserving residual init via the zero gate). */
+             * projection (identity-preserving residual init via the zero gate).
+             * d_params lives on the device; stage the scalar gate on the host. */
             const size_t fm_tot = rows * ((D + 1u) / 2u);
-            const float fm_gate = tr->d_params[base + tr->lo_fmatrix_gate];
+            float fm_gate = 0.0f;
+            if (cudaMemcpy(&fm_gate, tr->d_params + base + tr->lo_fmatrix_gate,
+                           sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return -1;
+            tr->d2h_bytes += sizeof(float);
             wubu_t_fmatrix_mix_fwd_kernel<<<WUBU_CUDA_GRID(fm_tot, 256u), 256u>>>(
                 y, x_in, x1, fm_gate, rows, D, (int)tr->fmatrix_power);
             if (cuda_launch_checked() != 0) return -1;
@@ -9449,7 +9454,11 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
         /* w_out backward: dw_out = dx^T @ y ; dyt = dx @ w_out */
         if (tr->fmatrix_on && (uint32_t)l == tr->fmatrix_block) {
             const size_t fm_tot = rows * ((D + 1u) / 2u);
-            const float fm_gate = tr->d_params[base + tr->lo_fmatrix_gate];
+            float fm_gate = 0.0f;
+            if (cudaMemcpy(&fm_gate, tr->d_params + base + tr->lo_fmatrix_gate,
+                           sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return -1;
+            tr->d2h_bytes += sizeof(float);
             wubu_t_fmatrix_mix_bwd_kernel<<<WUBU_CUDA_GRID(fm_tot, 256u), 256u>>>(
                 y, tr->d_dx, tr->d_dy,
                 tr->d_grad + base + tr->lo_fmatrix_gate,

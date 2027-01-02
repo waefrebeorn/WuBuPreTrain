@@ -3347,11 +3347,7 @@ static void compute_layout(WuBuModel *m)
     m->lo_w_out   = lo; lo += D * D;
     m->lo_alpha_c = lo; lo += 1;
     m->lo_ln2     = lo; lo += D;
-    if (m->cfg.fmatrix_mix != WUBU_FMATRIX_MIX_OFF) {
-        m->lo_fmatrix_gate = lo; lo += 1u;
-    } else {
-        m->lo_fmatrix_gate = SIZE_MAX;
-    }
+    m->lo_fmatrix_gate = lo; lo += 1u;
     m->lo_w_gate  = lo; lo += F * D;
     m->lo_w_up    = lo; lo += F * D;
     m->lo_w_down  = lo; lo += D * F;
@@ -3748,8 +3744,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->cfg.fmatrix_mix_block == WUBU_FMATRIX_MIX_BLOCK_LAST ||
             m->cfg.fmatrix_mix_block >= m->cfg.n_layers)
             m->cfg.fmatrix_mix_block = m->cfg.n_layers - 1u;
-        if (m->cfg.fmatrix_mix_power == 0u)
-            m->cfg.fmatrix_mix_power = WUBU_FMATRIX_MIX_POWER_DEFAULT;
+        /* fmatrix_mix_power 0 is the valid identity power; keep it as given. */
     }
     if (m->cfg.patch_size == 0u) m->cfg.patch_size = 1u;
     if (m->cfg.patch_size > WUBU_MODEL_MAX_PATCH_SIZE) m->cfg.patch_size = WUBU_MODEL_MAX_PATCH_SIZE;
@@ -4026,8 +4021,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (cfg->value_res != 0u) {
             lp[m->lo_vres_alpha] = -1.5f;
         }
-        if (cfg->fmatrix_mix != WUBU_FMATRIX_MIX_OFF && m->lo_fmatrix_gate != SIZE_MAX) {
-            /* Identity-preserving residual init: the F-matrix butterfly starts at zero. */
+        if (m->lo_fmatrix_gate != SIZE_MAX) {
+            /* Uniform layout: both arms carry the per-layer gate slot. With
+             * the butterfly off it is unused; with it on the zero value is the
+             * identity-preserving residual init. */
             lp[m->lo_fmatrix_gate] = 0.0f;
         }
         if (cfg->res_scale != 0u) {
@@ -19494,6 +19491,24 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
         if (legacy_tf) {
             fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; kept canonical initialization\n",
+                    path_label);
+        }
+    }
+    {
+        bool legacy_fmatrix_gate = false;
+        for (size_t r = 0; r < n_model_refs; r++) {
+            if (refs[r].is_opt || refs[r].loaded) continue;
+            size_t nlen = strlen(refs[r].name);
+            if (nlen > 13u &&
+                strcmp(refs[r].name + (nlen - 13u), ".fmatrix_gate") == 0) {
+                memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
+                refs[r].loaded = true;
+                loaded_weights++;
+                legacy_fmatrix_gate = true;
+            }
+        }
+        if (legacy_fmatrix_gate) {
+            fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks fmatrix gate tensors; zero-initialized them (unused off-arm slot / identity when on)\n",
                     path_label);
         }
     }
