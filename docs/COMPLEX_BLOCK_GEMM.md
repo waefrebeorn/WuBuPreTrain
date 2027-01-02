@@ -29,10 +29,21 @@ so their legacy layout stays valid.
 
 `tests/test_complex_block.c` (Gate FP) checks:
 
-- structured forward vs the explicit real 4x4 control,
-- structured `dx` and `dw` vs the dense control,
+- structured forward vs a hand-written independent 4x4 real control (built
+  from the gate -> matrix sign/order table, not from
+  `wubu_complex_block_expand_4x4`),
+- `wubu_complex_block_expand_4x4` matches that independent table entrywise,
+- structured `dx` and `dw` vs the independent dense control,
 - a finite-difference check on a gate entry,
-- live-model allocation and non-zero gradient in the query block.
+- live-model wiring: nonzero block weights change the forward loss (a
+  residual-wire removal leaves the zero-block loss bit-identical and fails),
+  and the block receives a non-zero gradient,
+- the matched control arm `complex_block=0`: no block allocation and exactly
+  `wubu_complex_block_weight_count(D,D)` fewer params,
+- checkpoint round-trip of the flag/offset/params and the legacy checkpoint
+  path where the `complex_block` KV is absent (loads with the design off),
+- CLI flags `--complex-block 0`, `--no-complex-block` and `--complex-block 1`
+  through a one-step `wubu_fast` train + checkpoint load.
 
 Host measurement at `399fb5e8`-series build (no GPU on this box):
 
@@ -41,7 +52,7 @@ Host measurement at `399fb5e8`-series build (no GPU on this box):
 | `complex_block_forward_max_abs_err` | `0.000e+00` |
 | `complex_block_dx_max_abs_err` | `3.576e-07` |
 | `complex_block_dw_max_abs_err` | `0.000e+00` |
-| gate result | `13 passed, 0 failed` |
+| gate result | `50 passed, 0 failed` |
 
 The gate's scalar host microbenchmark (2048 rows, 64x64, 20 repeats) measured
 `complex_block_latency_complex_sec=0.0986` vs the unoptimised explicit
@@ -70,8 +81,9 @@ threshold: BPC parity within +/-0.005 and >=10% lower projection latency per
 token, or an exact parity tie with a measured throughput win.  Results are
 reported, not used to drop the design (all-designs-on owner order).
 
-Verification run here: `make -j2 test_complex_block` and
-`./test_complex_block` (13/13), `make -j2 wubu-fast` (CPU green),
+Verification run here: `make -j2 test_complex_block wubu_fast` and
+`./test_complex_block` (50/50, including the CLI control flags and legacy
+checkpoint path), `make -j2 wubu-fast` (CPU green),
 `./scripts/check_all_headers.sh` (PASS: 136 headers, 147 regression gates).
 The CUDA build/runtime was not compiled on this CPU-only worker (no nvcc / no
 GPU); the harness in `docs/NOW.md` covers that on the RTX 5050.

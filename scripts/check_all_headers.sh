@@ -312,6 +312,7 @@ MANIFEST = {
         "EO",
         "EP",
         "EQ",
+        "ER",
         "F1",
         "F2",
         "FA",
