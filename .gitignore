@@ -104,3 +104,7 @@ checkpoints/
 __pycache__/
 *.pyc
 obj/
+test_geodesic_path
+test_geodesic_path_san
+test_geodesic_path_ubsan
+test_geodesic_path_tsan
