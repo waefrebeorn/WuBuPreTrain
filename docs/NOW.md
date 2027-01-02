@@ -179,8 +179,26 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Extend owner Riemannian AdamW to retained Poincare matrix parameters (editing include/wubu_model.h, src/wubu_main.c, src/wubu_model.c)
 
 ## Recent results
+- Exact packed-group tail contract for low-bit rows (editing include/wubu_model.h, include/wubu_pretrain.h, include/wubu_register.h, include/wubu_tiling.h, scripts/check_all_headers.sh)
+- Rate-distortion adaptive quantization for modality latents (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
+- Golden-ratio F-matrix fixed butterfly mixer (editing README.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
+- Representation purity collapse guard (editing Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, docs/PURITY_GUARD.md)
+- 2x2 complex block GEMM on the projection path (editing include/wubu_ball_attn.h, include/wubu_model.h, src/wubu_ball_attn.c, src/wubu_gpu_kernels.cu, src/wubu_main.c)
+- Wire the existing Ball-MoE FFN into the live trainer (editing Makefile, README.md, docs/MATH_GAP_MAP.md, docs/NOW.md, docs/WAVE9D_BALL_MOE.md)
+- Fix failing gate D16 (editing README.md, docs/CPU_TRAINING_SPEEDUP.md, scripts/check_all_headers.sh, src/wubu_model.c, tests/test_kernels.c)
+- Fix review findings: Walsh-Hadamard outlier rotation fused into weights (editing include/wubu_rotate.h, src/wubu_model.c, src/wubu_rotate.c, tests/test_hadamard_rotate.c)
+- Fix review findings: Hyperbolic residual VQ codec for shared-modality latents
+- Fix review findings: Intrinsic Poincare GQA with hyperbolic KV cache
+- Fix review findings: Hyperbolic geodesic KV cache for long-context inference
+- Fix failing gate P
+- Wire owner conformal-damped LR scheduling into the live optimizer
+
+## Recent results
+- swarm_l579_math_psychoacoustic_smr_loss: GOAL G6 | OUTCOME neutral | METRIC smr_weighted_distortion_rel not_measured -> not_measured (loss wired + Gate GS green; GPU A/B queued in docs/NOW.md) (worker-reported)
 - swarm_l580_math_hyperbolic_temporal_conv: GOAL G6 | OUTCOME neutral | METRIC video_audio_next_frame_bpc unmeasured -> unmeasured (worker-reported)
 - swarm_l581_math_f16_register_train_path_fix: GOAL G3 | OUTCOME neutral | METRIC reviewer_defects_open 6 -> 0 (worker-reported)
+- swarm_l586_math_solovay_kitaev_orthogonal_init: GOAL G1 | OUTCOME neutral | METRIC sk_ortho_gate_checks 0 -> 81 (worker-reported)
+- swarm_l588_math_holographic_soul_echo_resume: GOAL G5 | OUTCOME win | METRIC total_gradient_rel_error n/a -> 0.000000e+00 (worker-reported)
 - swarm_l576_math_hyperbolic_residual_vq: GOAL G6 | OUTCOME win | METRIC hpq_corpus_latent_bits_per_vector 96.0 -> 41.0 (worker-reported)
 - swarm_l578_math_audio_band_perceptual_frontend: GOAL G6 | OUTCOME neutral | METRIC audio_bands_kodak_roundtrip_corr 0.0000 -> 0.999964 (worker-reported)
 - swarm_l589_math_curv_moe_live_ffn: GOAL G1 | OUTCOME neutral | METRIC curv_moe_hidden_config_flag 0 -> 1 (worker-reported)
@@ -189,6 +207,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l588_math_holographic_soul_echo_resume: GOAL G5 | OUTCOME win | METRIC total_gradient_rel_error n/a -> 0.000000e+00 (worker-reported)
 - swarm_l591_math_horopca_lowrank_fix: GOAL G3 | OUTCOME win | METRIC horopca_tf_adjoint_fd_failures 5 -> 0 (worker-reported)
 - swarm_l594_math_geodesic_knn_memory_fix: GOAL G6 | OUTCOME win | METRIC recall_at_5_delta_matched +0.5292 -> +0.5292 (geodesic 0.9958 vs cosine 0.4667 on one shared vector set) (worker-reported)
+- swarm_l591_math_horopca_lowrank_fix: GOAL G3 | OUTCOME win | METRIC horopca_tf_adjoint_fd_failures 5 -> 0 (worker-reported)
+- swarm_l594_math_geodesic_knn_memory_fix: GOAL G6 | OUTCOME win | METRIC recall_at_5_delta_matched +0.5292 -> +0.5292 (geodesic 0.9958 vs cosine 0.4667 on one shared vector set) (worker-reported)
+- swarm_l589_math_curv_moe_live_ffn: GOAL G1 | OUTCOME neutral | METRIC curv_moe_hidden_config_flag 0 -> 1 (worker-reported)
 
 ## needs-gpu
 - layer-transport CUDA A/B at commit f881a77 (RTX 5050, seeds 42/43/44, 977 steps x 64 batch x 64 ctx = 4,001,792 tokens per seed, identical seed init, per-domain held-out BPC on data/wubu_val.txt and FineWeb, plus efficiency ledger):
