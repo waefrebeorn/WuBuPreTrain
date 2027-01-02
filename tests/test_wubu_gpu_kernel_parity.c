@@ -11,6 +11,7 @@
  */
 #include "../src/wubu_gpu_backend.h"
 #include "../src/wubu_gpu_kernel_math.h"
+#include "../include/wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1169,6 +1170,46 @@ static void test_multihop_ball_contract_bwd(void)
     printf("[parity] multihop-contract-bwd max_abs=%.3e\n", worst);
 }
 
+static void test_entail_cone_cap_parity(void)
+{
+    /* The CUDA/HIP entail-cone kernel caps its pair gradient with
+     * wubu_kmath_entail_cone_cap_scale. Verify that shared device math
+     * reproduces the CPU capped pair gradient element for element. */
+    enum { D = 8 };
+    float par[D] = { 0.0063f, -0.0041f, 0.0022f, 0.0055f,
+                     -0.0010f, 0.0031f, 0.0061f, -0.0052f };
+    float ch[D]  = { 0.0064f, -0.0040f, 0.0023f, 0.0054f,
+                     -0.0011f, 0.0030f, 0.0062f, -0.0051f };
+    float gp0[D], gq0[D], gp_cap[D], gq_cap[D];
+    double loss0 = wubu_entail_cone_pair_loss_grad_capped(
+        1.0, 0.5, D, par, ch, gp0, gq0, 0.0);
+    double g2 = 0.0;
+    for (int i = 0; i < D; i++)
+        g2 += (double)gp0[i] * (double)gp0[i] + (double)gq0[i] * (double)gq0[i];
+    const double cap = 10.0;
+    CHECK(loss0 > 0.0);
+    CHECK(g2 > cap * cap);
+
+    double scale = wubu_kmath_entail_cone_cap_scale(g2, cap);
+    CHECK(scale < 1.0);
+    CHECK(wubu_kmath_entail_cone_cap_scale(g2, 0.0) == 1.0);
+    CHECK(wubu_kmath_entail_cone_cap_scale(cap * cap * 0.5, cap) == 1.0);
+
+    (void)wubu_entail_cone_pair_loss_grad_capped(1.0, 0.5, D, par, ch,
+                                                 gp_cap, gq_cap, cap);
+    float ref[2 * D], got[2 * D];
+    for (int i = 0; i < D; i++) {
+        ref[i] = gp_cap[i];
+        ref[D + i] = gq_cap[i];
+        got[i] = (float)((double)gp0[i] * scale);
+        got[D + i] = (float)((double)gq0[i] * scale);
+    }
+    double norm_dev = 0.0;
+    for (int i = 0; i < 2 * D; i++) norm_dev += (double)got[i] * (double)got[i];
+    CHECK(sqrt(norm_dev) <= cap * (1.0 + 1e-5));
+    check_parity("entail_cone_cap", ref, got, 2 * D);
+}
+
 int main(void)
 {
     CHECK(wubu_gpu_global_init() == 0);
@@ -1188,6 +1229,7 @@ int main(void)
     test_attn_midpoint_grads();
     test_delta_grads();
     test_multihop_ball_contract_bwd();
+    test_entail_cone_cap_parity();
 
     wubu_gpu_global_shutdown();
 
