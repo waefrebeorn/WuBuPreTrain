@@ -37,6 +37,25 @@ extern "C" {
 
 #define WUBU_CONTINUAL_TRAIN_REASON_MAX 192u
 
+/* Update rule for one admitted interaction.
+ *   SFT   : cross-entropy on the demonstration (the pre-existing behaviour).
+ *   SDFT  : on-policy self-distillation.  Student (prompt only) samples a
+ *           trajectory; the same weights conditioned on (prompt + demo) act
+ *           as teacher; per-token loss is reverse KL(student || teacher).
+ *   ISDFT : information-proximal SDFT.  Per token the target is the closed
+ *           form exponential tilt Q* propto P^(1-lambda) T^(lambda) whose
+ *           tilt lambda satisfies E_Q[log(T/P)] = rho * KL(T || P); the
+ *           student minimises KL(Q* || P) plus the frozen-base KL anchor.
+ * The enabled default (owner order 2026-12-31, ALL DESIGNS ON) is ISDFT with
+ * the ICL-strength probe live: it resolves to SFT with the KL anchor whenever
+ * the measured held-out teacher/student gap stays below the configured
+ * threshold. */
+typedef enum {
+    WUBU_CONTINUAL_UPDATE_SFT   = 0,
+    WUBU_CONTINUAL_UPDATE_SDFT  = 1,
+    WUBU_CONTINUAL_UPDATE_ISDFT = 2
+} WuBuContinualUpdateMode;
+
 /* The interaction supplied by the runtime.  A trusted caller sets
  * reward_verified only after an exact verifier / user confirmation has
  * succeeded; the module never trusts an unverified scalar. */
@@ -95,6 +114,20 @@ typedef struct {
     WuBuHebbCfg  hebb_cfg;
     const char  *hebb_path;
     double       hebb_readout_gain; /* logit bias scale for the live readout */
+
+    /* Self-distillation update.  `update_mode` selects SFT / SDFT / iSDFT.
+     * When `icl_probe_enabled` is set, SDFT/iSDFT run only if the measured
+     * held-out in-context-learning gap (teacher-with-demo NLL minus student
+     * NLL) clears `icl_gap_threshold`; otherwise the update falls back to SFT
+     * with the KL anchor.  Everything is caller-configurable. */
+    int      update_mode;
+    double   sdft_temperature;
+    size_t   sdft_max_tokens;
+    uint64_t sdft_seed;
+    double   icl_gap_threshold;
+    bool     icl_probe_enabled;
+    double   isdft_rho;
+    size_t   isdft_bisect_steps;
 } WuBuContinualCfg;
 
 typedef struct {
@@ -134,6 +167,16 @@ typedef struct {
     uint64_t state_hash_before;
     uint64_t state_hash_after;
     uint64_t weight_drift;
+    /* Self-distillation telemetry.  `update_mode_used` is the rule actually
+     * applied after the ICL probe fallback (0=sft, 1=sdft, 2=isdft). */
+    int      update_mode_used;
+    bool     icl_probe_evaluated;
+    bool     icl_probe_passed;
+    double   icl_gap;
+    double   icl_student_nll;
+    double   icl_teacher_nll;
+    double   sdft_reverse_kl;
+    size_t   sdft_sampled_tokens;
     char     reason[WUBU_CONTINUAL_TRAIN_REASON_MAX];
     char     scale_reason[WUBU_CONTINUAL_TRAIN_REASON_MAX];
 } WuBuContinualResult;
@@ -194,6 +237,33 @@ int wubu_continual_admit(const WuBuContinualCfg *cfg,
                          char *reason, size_t reason_cap,
                          bool *out_untrusted, bool *out_secret,
                          bool *out_malformed, bool *out_reward);
+
+/* ICL-strength probe.  Splits `demo` after its midpoint: the student context
+ * is `prompt` alone and the teacher context is `prompt + demo_prefix`, and
+ * both are scored on the held-out demo tail.  `*out_gap` is
+ * student_nll - teacher_nll in nats per token (positive = in-context
+ * learning clears the gap).  SDFT/iSDFT are only enabled when the gap is
+ * above the caller's threshold; otherwise the update falls back to SFT. */
+int wubu_continual_icl_probe(const WuBuModel *m,
+                             const WuBuContinualCfg *cfg,
+                             const uint8_t *prompt, size_t prompt_len,
+                             const uint8_t *demo, size_t demo_len,
+                             double *out_gap,
+                             double *out_student_nll,
+                             double *out_teacher_nll);
+
+/* Per-token information-proximal target for iSDFT.  `out_target_logits` is
+ * [n_pos x vocab]; positions with mask==0 receive the student logits (so
+ * KL(Q* || P) is exactly zero there).  The closed-form exponential tilt
+ * lambda is solved by bisection on E_Q[log(T/P)] = rho * KL(T || P).
+ * Returns the mean tilt lambda on success. */
+int wubu_continual_isdft_target(const float *student_logits,
+                                const float *teacher_logits,
+                                const uint8_t *position_mask,
+                                size_t n_pos, size_t vocab,
+                                double rho, size_t bisect_steps,
+                                float *out_target_logits,
+                                double *out_mean_lambda);
 
 /* Process one interaction.  `canary` is the taught-vocabulary held-out
  * corpus.  `locality` is an optional second, genuinely disjoint corpus used

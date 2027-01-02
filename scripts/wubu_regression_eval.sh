@@ -5219,6 +5219,18 @@ gate_EJ() {
   fi
 }
 
+gate_EK() {
+  gate_begin EK local
+  local log="${GATE_TMP}/eh.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_geodesic_decode >"$log" 2>&1 && ./test_geodesic_decode >>"$log" 2>&1; then
+    gate_pass "Gate EK: shared Poincare geodesic readout layout, clamped-tau and delta->0 gradients, patch decode wiring and FD parity passed" EK
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EK "Gate EK: geodesic decode regression failed" E_GEODESIC_DECODE
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 # The four gates below execute C test binaries that share a single serialized
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
@@ -6039,9 +6051,21 @@ gate_FI() {
   fi
 }
 
+gate_EL() {
+  gate_begin EL local
+  local log="${GATE_TMP}/fm.log"
+  reset_test_scratch
+  if make -j"$NPROC" test_sdft >"$log" 2>&1 && ./test_sdft >>"$log" 2>&1; then
+    gate_pass "Gate EL: on-policy self-distillation reverse-KL descent, iSDFT information budget, ICL probe and SDFT/iSDFT gated fallback passed" EL
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail EL "Gate EL: SDFT/iSDFT self-distillation regression failed" E_SDFT
+  fi
+}
+
 gate_EG() {
   gate_begin EG local
-  local log="${GATE_TMP}/fk.log"
+  local log="${GATE_TMP}/eg.log"
   if ! ensure_fast_build; then
     gate_fail EG "Gate EG: wubu_fast build failed" E_BUILD
     return
@@ -6056,28 +6080,27 @@ gate_EG() {
 
 gate_EI() {
   gate_begin EI local
-  local log="${GATE_TMP}/eh.log"
-  reset_test_scratch
-  if make -j"$NPROC" test_geodesic_decode >"$log" 2>&1 && ./test_geodesic_decode >>"$log" 2>&1; then
-    gate_pass "Gate EI: shared Poincare geodesic readout layout, clamped-tau and delta->0 gradients, patch decode wiring and FD parity passed" EI
+  local log="${GATE_TMP}/gpu_link_gate.log"
+  if bash tests/test_gpu_link_gate.sh >"$log" 2>&1 && grep -q "^RESULT pass=.* fail=0$" "$log"; then
+    gate_pass "Gate EI: GPU link gate fails closed on zero host symbols, rejects missing/non-T helpers, resolves T TUs with archive flags, standalone self-test, trunk gate refusal (G5)" EI
   else
-    tail -n 40 "$log" >&2 || true
-    gate_fail EI "Gate EI: geodesic decode regression failed" E_GEODESIC_DECODE
+    tail -n 60 "$log" >&2 || true
+    gate_fail EI "Gate EI: GPU link gate regression failed" E_GPU_LINK_GATE
   fi
 }
 
 # ---- Scheduler ---------------------------------------------------------------
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [EI]="" [EJ]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]="" [EA]="" [DC]="" [EB]="" [EC]="" [ED]="" [DD]="" [DQ]="" [DE]="" [FA]="" [FB]="" [FC]="" [FD]="" [FG]="" [EE]="" [EF]="" [EG]="" [EH]="" [EI]="" [EJ]="" [EL]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
+  [FE]="" [FH]="" [FI]="" [FJ]="" [FK]="" [FL]="" [FM]="" [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]="" [DB]=""
 )
 
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI EJ)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI FM EJ EK EL)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA DB EA DC EB EC ED DD DQ DE FA FB FC FD FE FF FG FH FI FJ FK EE FL EF EG EH EI FM EJ EK EL)
 # Fail closed if a canonical gate is not scheduled: an unscheduled gate would
 # never run and would later be reported as E_CRASH.
 for gate_id in "${GATE_ORDER[@]}"; do

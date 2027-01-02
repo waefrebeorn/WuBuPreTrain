@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint32_t scale_mla_rope_dim(const WuBuConfig *cfg)
+static size_t scale_mla_rope_dim(const WuBuConfig *cfg)
 {
     if (!cfg || cfg->mla_rank == 0u) return 0u;
     uint32_t dh = (cfg->n_heads > 0u) ? (cfg->d_model / cfg->n_heads) : cfg->d_model;
@@ -20,7 +20,7 @@ static uint32_t scale_mla_rope_dim(const WuBuConfig *cfg)
     }
     if (rr > dh) rr = dh;
     if ((rr & 1u) != 0u) rr &= ~1u;
-    return rr;
+    return (size_t)rr;
 }
 
 /* =====================================================================
@@ -112,8 +112,9 @@ static void scale_copy_ffn(float *dst, const WuBuModel *dm,
                             (F1 % sm->cfg.curv_moe_experts) == 0u)
                          ? sm->cfg.curv_moe_experts : 1u;
     if (F1 > F0) {
-        const uint32_t E = moe_e;
-        if (E > 1u && (F0 % E) == 0u && (F1 % E) == 0u) {
+        const uint32_t E = dm->cfg.curv_moe_experts;
+        if (E > 1u && E == sm->cfg.curv_moe_experts &&
+            (F0 % E) == 0u && (F1 % E) == 0u) {
             const uint32_t fe0 = F0 / E, fe1 = F1 / E, add_e = fe1 - fe0;
             for (uint32_t e = 0; e < E; e++) {
                 memcpy(dg + (size_t)e * fe1 * D, sg + (size_t)e * fe0 * D,
