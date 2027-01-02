@@ -105,12 +105,12 @@
     "status": "fail"
   },
   "gpu.recorded_tok_s": {
-    "current": 434.0,
+    "current": 2348.0,
     "distance": 1.0,
     "status": "measured"
   },
   "math.unwired_or_missing_constructs": {
-    "current": 672,
+    "current": 670,
     "distance": 1.0,
     "status": "fail"
   },

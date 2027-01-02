@@ -91,7 +91,7 @@ log = open(sys.argv[1], errors="ignore").read()
 m = re.search(
     r"\[WuBu BitBall quantize\].*tensors=(\d+) weights=(\d+) "
     r"bits_per_weight=([0-9.]+) compression=([0-9.]+)x rel_err=([0-9.]+) "
-    r"snr_db=([0-9.]+) zero_ratio=([0-9.]+)", log)
+    r"snr_db=([0-9.]+|inf) zero_ratio=([0-9.]+)", log)
 p = re.search(r"\[WuBu BitBall quantize\].*parity_max_abs=([0-9.eE+-]+)", log)
 if not m or not p:
     print("missing quantize metrics", file=sys.stderr)

@@ -38,6 +38,10 @@
 #define WUBU_FP_SQRT2      1.414213562373095048801688724209698079
 #define WUBU_FP_MAX_SHIFT  709.0
 #define WUBU_FP_MIN_SHIFT  (-745.0)
+/* Vector exp builds the power of two from a biased exponent, so the input
+ * must stay in the normal double range; below ~-708 the exponent would go
+ * negative and corrupt the shift. Scalar fp_exp_d handles subnormals. */
+#define WUBU_FP_VEC_MIN_SHIFT (-708.0)
 
 static _Atomic int g_fp_forced_isa = -1;
 static _Atomic int g_fp_detected_isa = -1;
@@ -526,6 +530,93 @@ WUBU_FP_NO_VEC static void fp_softmax_scalar(const float *x, float *out,
 }
 
 /* ------------------------------------------------------------------------- */
+/* Geodesic distance logits (double precision hyperbolic readout)            */
+/* ------------------------------------------------------------------------- */
+
+WUBU_FP_NO_VEC static double fp_tanh_d(double x)
+{
+    if (x > 20.0) return 1.0;
+    if (x < -20.0) return -1.0;
+    double e2 = fp_exp_d(2.0 * x);
+    return (e2 - 1.0) / (e2 + 1.0);
+}
+
+WUBU_FP_NO_VEC static double fp_acosh1p_d(double x)
+{
+    if (!(x > 0.0)) return 0.0;
+    if (x < 1e-3) {
+        double t = sqrt(2.0 * x);
+        double c1 = x / 12.0;
+        double c2 = x * x * (3.0 / 160.0);
+        double c3 = x * x * x * (5.0 / 896.0);
+        double c4 = x * x * x * x * (35.0 / 18432.0);
+        return t * (1.0 - c1 + c2 - c3 + c4);
+    }
+    return fp_log_d(1.0 + x + sqrt(x * (x + 2.0)));
+}
+
+/* Lift every row onto the ball: p = exp_map_0(sqrt(c) * in_scale * src). */
+WUBU_FP_NO_VEC static void fp_geo_lift_scalar(double sqrtc, const float *src,
+                                              size_t n, size_t d, double in_scale,
+                                              double *pt, double *pn2)
+{
+    for (size_t i = 0u; i < n; i++) {
+        const float *si = src + i * d;
+        double *pi = pt + i * d;
+        double n2 = 0.0;
+        for (size_t j = 0u; j < d; j++) {
+            double v = in_scale * (double)si[j];
+            pi[j] = v;
+            n2 += v * v;
+        }
+        if (n2 >= 1e-24) {
+            double sn = sqrtc * sqrt(n2);
+            double factor = fp_tanh_d(sn) / sn;
+            for (size_t j = 0u; j < d; j++) pi[j] *= factor;
+        }
+        double q = 0.0;
+        for (size_t j = 0u; j < d; j++) q += pi[j] * pi[j];
+        pn2[i] = q;
+    }
+}
+
+WUBU_FP_NO_VEC static void fp_geo_logits_scalar(const float *xf, const float *emb,
+                                                size_t T, size_t V, size_t D,
+                                                double c, double tau, double max_d2,
+                                                double *p, double *np,
+                                                double *e, double *ne,
+                                                float *logits)
+{
+    const double sqrtc = sqrt(c);
+    const double inv_sqrtc = 1.0 / sqrtc;
+    const double inv_sqrtd = 1.0 / sqrt((double)D);
+    fp_geo_lift_scalar(sqrtc, xf, T, D, inv_sqrtd, p, np);
+    fp_geo_lift_scalar(sqrtc, emb, V, D, 1.0, e, ne);
+    for (size_t t = 0u; t < T; t++) {
+        const double *pt = p + t * D;
+        double A = 1.0 - c * np[t];
+        if (A < 1e-12) A = 1e-12;
+        float *row = logits + t * V;
+        for (size_t v = 0u; v < V; v++) {
+            const double *ev = e + v * D;
+            double diff2 = 0.0;
+            for (size_t j = 0u; j < D; j++) {
+                double dj = pt[j] - ev[j];
+                diff2 += dj * dj;
+            }
+            double B = 1.0 - c * ne[v];
+            if (B < 1e-12) B = 1e-12;
+            double delta = 2.0 * c * diff2 / (A * B);
+            if (!(delta > 0.0) || !isfinite(delta)) delta = 0.0;
+            double dist = fp_acosh1p_d(delta) * inv_sqrtc;
+            double d2 = dist * dist;
+            if (!isfinite(d2) || d2 > max_d2) d2 = max_d2;
+            row[v] = (float)(-d2 / tau);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* AVX2 kernels                                                              */
 /* ------------------------------------------------------------------------- */
 
@@ -533,7 +624,7 @@ WUBU_FP_NO_VEC static void fp_softmax_scalar(const float *x, float *out,
 
 WUBU_FP_TARGET_AVX2 static __m256d fp_exp256_pd(__m256d x)
 {
-    x = _mm256_max_pd(x, _mm256_set1_pd(WUBU_FP_MIN_SHIFT));
+    x = _mm256_max_pd(x, _mm256_set1_pd(WUBU_FP_VEC_MIN_SHIFT));
     x = _mm256_min_pd(x, _mm256_set1_pd(WUBU_FP_MAX_SHIFT));
     __m256d z = _mm256_mul_pd(x, _mm256_set1_pd(WUBU_FP_INV_LN2));
     __m256d n = _mm256_round_pd(z, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -1112,7 +1203,7 @@ WUBU_FP_TARGET_AVX2 static void fp_softmax_avx2(const float *x, float *out,
 
 WUBU_FP_TARGET_AVX512 static __m512d fp_exp512_pd(__m512d x)
 {
-    x = _mm512_max_pd(x, _mm512_set1_pd(WUBU_FP_MIN_SHIFT));
+    x = _mm512_max_pd(x, _mm512_set1_pd(WUBU_FP_VEC_MIN_SHIFT));
     x = _mm512_min_pd(x, _mm512_set1_pd(WUBU_FP_MAX_SHIFT));
     __m512d z = _mm512_mul_pd(x, _mm512_set1_pd(WUBU_FP_INV_LN2));
     __m512d n = _mm512_roundscale_pd(z, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -1428,6 +1519,174 @@ WUBU_FP_TARGET_AVX512 static void fp_silu_mul_f64_avx512(double *out,
                                                          size_t n)
 {
     fp_silu_mul_f64_avx2(out, a, b, n);
+}
+
+WUBU_FP_TARGET_AVX512 static __m512d fp_log512_pd(__m512d x)
+{
+    const __m512d zero = _mm512_setzero_pd();
+    const __m512d one = _mm512_set1_pd(1.0);
+    const __m512d half = _mm512_set1_pd(0.5);
+    const __m512d sqrt2 = _mm512_set1_pd(WUBU_FP_SQRT2);
+    __m512d e = _mm512_getexp_pd(x);
+    __m512d m = _mm512_scalef_pd(x, _mm512_sub_pd(zero, e));
+    __mmask8 big = _mm512_cmp_pd_mask(m, sqrt2, _CMP_GT_OQ);
+    m = _mm512_mask_mul_pd(m, big, m, half);
+    e = _mm512_mask_add_pd(e, big, e, one);
+    __m512d y = _mm512_div_pd(_mm512_sub_pd(m, one), _mm512_add_pd(m, one));
+    __m512d y2 = _mm512_mul_pd(y, y);
+    __m512d p = _mm512_set1_pd(1.0 / 11.0);
+    p = _mm512_fmadd_pd(p, y2, _mm512_set1_pd(1.0 / 9.0));
+    p = _mm512_fmadd_pd(p, y2, _mm512_set1_pd(1.0 / 7.0));
+    p = _mm512_fmadd_pd(p, y2, _mm512_set1_pd(1.0 / 5.0));
+    p = _mm512_fmadd_pd(p, y2, _mm512_set1_pd(1.0 / 3.0));
+    p = _mm512_fmadd_pd(p, y2, one);
+    __m512d t = _mm512_mul_pd(_mm512_set1_pd(2.0), y);
+    return _mm512_fmadd_pd(e, _mm512_set1_pd(WUBU_FP_LN2), _mm512_mul_pd(t, p));
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_geo_lift_avx512(double sqrtc,
+                                                     const float *src, size_t n,
+                                                     size_t d, double in_scale,
+                                                     double *pt, double *pn2)
+{
+    const __m512d vscale = _mm512_set1_pd(in_scale);
+    for (size_t i = 0u; i < n; i++) {
+        const float *si = src + i * d;
+        double *pi = pt + i * d;
+        __m512d acc = _mm512_setzero_pd();
+        size_t j = 0u;
+        for (; j + 8u <= d; j += 8u) {
+            __m512d v = _mm512_mul_pd(_mm512_cvtps_pd(_mm256_loadu_ps(si + j)), vscale);
+            _mm512_storeu_pd(pi + j, v);
+            acc = _mm512_fmadd_pd(v, v, acc);
+        }
+        double n2 = _mm512_reduce_add_pd(acc);
+        for (; j < d; j++) {
+            double v = in_scale * (double)si[j];
+            pi[j] = v;
+            n2 += v * v;
+        }
+        if (n2 >= 1e-24) {
+            double sn = sqrtc * sqrt(n2);
+            double factor = fp_tanh_d(sn) / sn;
+            __m512d vf = _mm512_set1_pd(factor);
+            __m512d acc2 = _mm512_setzero_pd();
+            j = 0u;
+            for (; j + 8u <= d; j += 8u) {
+                __m512d v = _mm512_mul_pd(_mm512_loadu_pd(pi + j), vf);
+                _mm512_storeu_pd(pi + j, v);
+                acc2 = _mm512_fmadd_pd(v, v, acc2);
+            }
+            double q = _mm512_reduce_add_pd(acc2);
+            for (; j < d; j++) {
+                pi[j] *= factor;
+                q += pi[j] * pi[j];
+            }
+            pn2[i] = q;
+        } else {
+            double q = 0.0;
+            for (size_t k = 0u; k < d; k++) q += pi[k] * pi[k];
+            pn2[i] = q;
+        }
+    }
+}
+
+WUBU_FP_TARGET_AVX512 static void fp_geo_logits_avx512(const float *xf,
+                                                       const float *emb,
+                                                       size_t T, size_t V, size_t D,
+                                                       double c, double tau,
+                                                       double max_d2,
+                                                       double *p, double *np,
+                                                       double *e, double *ne,
+                                                       float *logits)
+{
+    const double sqrtc = sqrt(c);
+    const double inv_sqrtc = 1.0 / sqrtc;
+    const double inv_sqrtd = 1.0 / sqrt((double)D);
+    fp_geo_lift_avx512(sqrtc, xf, T, D, inv_sqrtd, p, np);
+    fp_geo_lift_avx512(sqrtc, emb, V, D, 1.0, e, ne);
+    const __m512d vzero = _mm512_setzero_pd();
+    const __m512d vone = _mm512_set1_pd(1.0);
+    const __m512d vtwo_c = _mm512_set1_pd(2.0 * c);
+    const __m512d vc = _mm512_set1_pd(c);
+    const __m512d veps = _mm512_set1_pd(1e-12);
+    const __m512d vsmall = _mm512_set1_pd(1e-3);
+    const __m512d vmaxd2 = _mm512_set1_pd(max_d2);
+    const __m512d vneg_inv_tau = _mm512_set1_pd(-1.0 / tau);
+    const __m512d vinv_sqrtc = _mm512_set1_pd(inv_sqrtc);
+    for (size_t t = 0u; t < T; t++) {
+        const double *pt = p + t * D;
+        double A = 1.0 - c * np[t];
+        if (A < 1e-12) A = 1e-12;
+        const __m512d vA = _mm512_set1_pd(A);
+        float *row = logits + t * V;
+        size_t v = 0u;
+        for (; v + 8u <= V; v += 8u) {
+            double diff2[8];
+            for (size_t b = 0u; b < 8u; b++) {
+                const double *ev = e + (v + b) * D;
+                __m512d acc = vzero;
+                size_t j = 0u;
+                for (; j + 8u <= D; j += 8u) {
+                    __m512d d = _mm512_sub_pd(_mm512_loadu_pd(pt + j),
+                                              _mm512_loadu_pd(ev + j));
+                    acc = _mm512_fmadd_pd(d, d, acc);
+                }
+                double dot = _mm512_reduce_add_pd(acc);
+                for (; j < D; j++) {
+                    double dj = pt[j] - ev[j];
+                    dot += dj * dj;
+                }
+                diff2[b] = dot;
+            }
+            __m512d vdiff = _mm512_loadu_pd(diff2);
+            __m512d vne = _mm512_loadu_pd(ne + v);
+            __m512d vB = _mm512_max_pd(_mm512_sub_pd(vone, _mm512_mul_pd(vc, vne)), veps);
+            __m512d vdelta = _mm512_div_pd(_mm512_mul_pd(vtwo_c, vdiff),
+                                           _mm512_mul_pd(vA, vB));
+            __mmask8 pos = _mm512_cmp_pd_mask(vdelta, vzero, _CMP_GT_OQ);
+            vdelta = _mm512_mask_blend_pd(pos, vzero, vdelta);
+            __mmask8 small = _mm512_cmp_pd_mask(vdelta, vsmall, _CMP_LT_OQ);
+            __m512d d2v = _mm512_mul_pd(vdelta, vdelta);
+            __m512d t2 = _mm512_sqrt_pd(_mm512_mul_pd(_mm512_set1_pd(2.0), vdelta));
+            __m512d ser = vone;
+            ser = _mm512_fnmadd_pd(vdelta, _mm512_set1_pd(1.0 / 12.0), ser);
+            ser = _mm512_fmadd_pd(d2v, _mm512_set1_pd(3.0 / 160.0), ser);
+            ser = _mm512_fnmadd_pd(_mm512_mul_pd(d2v, vdelta),
+                                   _mm512_set1_pd(5.0 / 896.0), ser);
+            ser = _mm512_fmadd_pd(_mm512_mul_pd(d2v, d2v),
+                                  _mm512_set1_pd(35.0 / 18432.0), ser);
+            ser = _mm512_mul_pd(t2, ser);
+            __m512d arg = _mm512_add_pd(_mm512_add_pd(vone, vdelta),
+                                        _mm512_sqrt_pd(_mm512_mul_pd(vdelta,
+                                            _mm512_add_pd(vdelta, _mm512_set1_pd(2.0)))));
+            __m512d bigv = fp_log512_pd(arg);
+            __m512d dist = _mm512_mul_pd(_mm512_mask_blend_pd(small, bigv, ser),
+                                         vinv_sqrtc);
+            __m512d dd = _mm512_mul_pd(dist, dist);
+            __mmask8 ok = _mm512_cmp_pd_mask(dd, vmaxd2, _CMP_LE_OQ);
+            dd = _mm512_mask_blend_pd(ok, vmaxd2, dd);
+            dd = _mm512_max_pd(dd, vzero);
+            _mm256_storeu_ps(row + v,
+                             _mm512_cvtpd_ps(_mm512_mul_pd(dd, vneg_inv_tau)));
+        }
+        for (; v < V; v++) {
+            const double *ev = e + v * D;
+            double diff2 = 0.0;
+            for (size_t j = 0u; j < D; j++) {
+                double dj = pt[j] - ev[j];
+                diff2 += dj * dj;
+            }
+            double B = 1.0 - c * ne[v];
+            if (B < 1e-12) B = 1e-12;
+            double delta = 2.0 * c * diff2 / (A * B);
+            if (!(delta > 0.0) || !isfinite(delta)) delta = 0.0;
+            double dist = fp_acosh1p_d(delta) * inv_sqrtc;
+            double d2 = dist * dist;
+            if (!isfinite(d2) || d2 > max_d2) d2 = max_d2;
+            row[v] = (float)(-d2 / tau);
+        }
+    }
 }
 
 #else /* !WUBU_FASTPATH_X86 */
@@ -1996,6 +2255,40 @@ int wubu_fastpath_online_softmax_f32(const WuBuFastPathCfg *cfg,
         fp_softmax_scalar(x, out, n, cfg->block_size, out_lse);
         break;
     }
+    return 0;
+}
+
+int wubu_fastpath_geo_logits_f32(const WuBuFastPathCfg *cfg,
+                                 const float *xf, const float *emb,
+                                 size_t T, size_t V, size_t D,
+                                 double c, double tau, double max_d2,
+                                 float *logits)
+{
+    WuBuFastPathIsa isa;
+    if (fp_resolve_isa(cfg, &isa) != 0) return -1;
+    if (!xf || !emb || !logits || T == 0u || V == 0u || D == 0u) return -1;
+    if (!isfinite(c) || !(c > 0.0) || !isfinite(tau) || !(tau > 0.0)) return -1;
+    double *p = (double *)malloc(T * D * sizeof(double));
+    double *e = (double *)malloc(V * D * sizeof(double));
+    double *np = (double *)malloc(T * sizeof(double));
+    double *ne = (double *)malloc(V * sizeof(double));
+    if (!p || !e || !np || !ne) {
+        free(p); free(e); free(np); free(ne);
+        return -1;
+    }
+    switch (isa) {
+#if WUBU_FASTPATH_X86
+    case WUBU_FASTPATH_AVX512:
+        fp_geo_logits_avx512(xf, emb, T, V, D, c, tau, max_d2,
+                             p, np, e, ne, logits);
+        break;
+#endif
+    default:
+        fp_geo_logits_scalar(xf, emb, T, V, D, c, tau, max_d2,
+                             p, np, e, ne, logits);
+        break;
+    }
+    free(p); free(e); free(np); free(ne);
     return 0;
 }
 
