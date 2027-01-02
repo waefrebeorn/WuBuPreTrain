@@ -33,7 +33,7 @@ under `## needs-gpu` in `docs/NOW.md`. No held-out BPC claim is made here.
 - CUDA: `wubu_t_rsgd_ball_rows_kernel` in `src/wubu_gpu_kernels.cu` mirrors the
   CPU row update exactly and is dispatched from the device trainer for the
   embedding and readout rows.
-- Gate `FP` (`scripts/wubu_regression_eval.sh`) runs `test_ball_rsgd`.
+- Gate `DF` (`scripts/wubu_regression_eval.sh`) runs `test_ball_rsgd`.
 
 ## Verification (this host, no GPU)
 
