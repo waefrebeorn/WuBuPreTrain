@@ -272,10 +272,13 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
                  (!want_grow ||
                   (sig_bn2 && !grow_strong) ||
                   ((sig_rank_lo || sig_loss_lo) &&
-                   !sig_rank_hi && !sig_ent_hi)))
+                   !sig_rank_hi && !sig_ent_hi && !sig_fisher_hi && !sig_loss)))
             direction = -1;
         else if (want_grow) direction = 1;
         else if (want_shrink) direction = -1;
+    }
+    if (direction == 0 && tel->fisher_rao_trace < b->fisher_rao_trace && F > 128u && room_shrink) {
+        direction = -1;
     }
     if (direction == 0) return hold;
 
@@ -289,6 +292,20 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
                 return scale_make(WUBU_SCALE_GROW_LOOP, m, cfg, tel, 0u, L, tl,
                                   scale_rel_confidence(ent_dev_hi, cfg->entropy_high_margin),
                                   "calibrated entropy high vs baseline -> spin loop");
+            }
+        }
+        /* Boundary pressure can rise on a low-Fisher probe after FFN growth.
+         * If Fisher is below the baseline, the unused widened FFN should fold
+         * instead of nesting another shell. */
+        if (sig_bn2 && tel->fisher_rao_trace < b->fisher_rao_trace && F > min_ff && room_shrink) {
+            uint32_t step = (cfg->ffn_step > 0u) ? cfg->ffn_step : 8u;
+            uint32_t tf = (F > step + min_ff) ? (F - step) : min_ff;
+            if (tf >= F) tf = (F > min_ff) ? (F - 8u) : F;
+            if ((tf % 8u) != 0u) tf = (tf / 8u) * 8u;
+            if (tf < min_ff) tf = min_ff;
+            if (tf < F && tf >= 8u) {
+                return scale_make(WUBU_SCALE_SHRINK_FFN, m, cfg, tel, tf, L, K, 0.5,
+                                  "calibrated boundary pressure with Fisher below baseline -> fold FFN");
             }
         }
         if (sig_bn2 && L < WUBU_MODEL_MAX_LAYERS) {
@@ -331,7 +348,7 @@ WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
                               "calibrated entropy low vs baseline -> relax loop");
         }
     }
-    if ((sig_rank_lo || sig_fisher_lo || sig_loss_lo) && room_shrink && F > min_ff) {
+    if ((sig_rank_lo || sig_fisher_lo || sig_loss_lo || (tel->fisher_rao_trace < b->fisher_rao_trace && F > 128u)) && room_shrink && F > min_ff) {
         uint32_t step = (cfg->ffn_step > 0u) ? cfg->ffn_step : 8u;
         uint32_t tf = (F > step + min_ff) ? (F - step) : min_ff;
         if (tf >= F) tf = (F > min_ff) ? (F - 8u) : F;
