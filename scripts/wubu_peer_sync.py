@@ -218,13 +218,63 @@ def _record_vals(val_paths: list[str]) -> list[dict[str, Any]]:
 
 def _publish(transport: Transport, node: str, ckpt_dir: Path, best: Path,
              val_records: list[dict[str, Any]], local_eval: dict[str, Any],
-             summary: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+             summary: dict[str, Any], state: dict[str, Any],
+             binary: str) -> dict[str, Any]:
     for rec in val_records:
         key = VAL_KEY_TEMPLATE.format(sha=rec["sha256"])
         if not transport.exists(key):
             transport.put_bytes(key, rec["path"].read_bytes())
     ckpt_key = f"{PEER_KEY_TEMPLATE.format(node=node)}/wubu.best.wubu"
+    manifest_key = f"{PEER_KEY_TEMPLATE.format(node=node)}/manifest.json"
     ckpt_sha = sha256_file(best)
+    keep_remote = False
+    remote_eval = None
+    if transport.exists(ckpt_key) and _remote_sha(transport, ckpt_key) != ckpt_sha:
+        # Re-score the already published best with this binary and these
+        # validation files before replacing it. A later checkpoint, or the
+        # same checkpoint scored by a changed evaluator, must not erase a
+        # better published best. Archive the published file first.
+        with tempfile.TemporaryDirectory(prefix="wubu_peer_best_") as tmp:
+            remote_best = Path(tmp) / "remote.best.wubu"
+            try:
+                transport.get_file(ckpt_key, remote_best)
+                remote_sha = sha256_file(remote_best)
+                archive_key = (
+                    f"{PEER_KEY_TEMPLATE.format(node=node)}/archive/"
+                    f"{remote_sha}.wubu"
+                )
+                if not transport.exists(archive_key):
+                    transport.put_file(archive_key, remote_best)
+                remote_eval = eval_checkpoint(
+                    binary, remote_best,
+                    [(rec["name"], rec["path"]) for rec in val_records],
+                )
+            except (MissingKey, TransportError, OSError, RuntimeError, PeerSyncError):
+                remote_eval = None
+                remote_sha = ""
+            if remote_eval is None:
+                keep_remote = True
+            elif float(remote_eval["bpc"]) < float(local_eval["bpc"]):
+                keep_remote = True
+            if keep_remote:
+                sys.stderr.write(
+                    "[wubu-peer-sync] kept published best "
+                    f"{remote_sha[:12]} "
+                    f"remote_bpc={None if remote_eval is None else remote_eval['bpc']} "
+                    f"local_bpc={local_eval['bpc']:.5f}\n"
+                )
+                if transport.exists(manifest_key):
+                    try:
+                        return transport.get_json(manifest_key)
+                    except (MissingKey, TransportError, ValueError):
+                        pass
+                return {
+                    "schema": MANIFEST_SCHEMA,
+                    "node": node,
+                    "sha256": remote_sha,
+                    "bpc": None if remote_eval is None else float(remote_eval["bpc"]),
+                    "kept_published_best": True,
+                }
     if not transport.exists(ckpt_key) or _remote_sha(transport, ckpt_key) != ckpt_sha:
         transport.put_file(ckpt_key, best)
     manifest = {
@@ -411,7 +461,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     local_eval = eval_checkpoint(binary, best, [(rec["name"], rec["path"]) for rec in val_records])
     manifest = _publish(transport, args.node, ckpt_dir, best, val_records,
-                        local_eval, local_summary, state)
+                        local_eval, local_summary, state, binary)
 
     tolerance = _tolerance()
     outer_bin = _find_outer_bin(binary)

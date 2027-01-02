@@ -1,3 +1,11 @@
+
+## 2027-01-02 CUDA all-on probe, published-best protection, Lorentz FD
+
+- CUDA trainer host ledger `allocs[40]` overflowed once all-on designs recorded 48 device allocations, which smashes the host stack. The ledger is now 64 slots and fails closed if it would overflow. The activation slab also omitted the two multi-hop buffers (`2 * SD` floats) carved from it, so later slab views ran past the allocation.
+- `scripts/wubu_peer_sync.py` no longer replaces this node's published `peers/<node>/wubu.best.wubu` with a worse checkpoint. It archives the published file under `peers/<node>/archive/<sha>.wubu`, re-evaluates that file with the current binary and validation files, and keeps it when its BPC is lower or it cannot be scored. Gate: `tools/gpu_cluster/tests/test_peer_sync.py` protect checks.
+- Lorentz mix/scale finite differences disagreed with the analytic gradient while `ball_vae_weight > 0` because the check differentiated the deterministic eval bottleneck mean, while the gradient is the sampled training bottleneck. The check now scores the training objective. Training gradients matched: mix/scale/lm max_rel 0.003853 with VAE on, and 0.000621 with VAE weight 0. The eval-path mismatch was 0.345361. The VAE stays on.
+- Hermes published best `cdba6445` step 57888 val BPC 6.1188 is not a worse model than previous best `86e9cb69` step 55776 val BPC 5.2156 when both are scored by the same evaluator. On `3f469573`, domains were previous 5.4189/5.0123 and new 5.3389/4.9746. With `--ball-vae-weight 0` on current main, previous 5.4189/5.0122 and new 5.3388/4.9749. Current default eval applies the ball-VAE bottleneck because neither checkpoint stores `ball_vae_weight`, and that map is not identity: current main domains previous 6.4012/6.1912 and new 5.7444/5.4968. Optimizer reset is logged on load and does not change eval weights. The published best file was replaced by the later checkpoint, which is better under a matched evaluator.
+
 # WuBu now
 
 Everyone works on main only. Pull before starting, commit small and often, and pull again before each build. No side branches.
