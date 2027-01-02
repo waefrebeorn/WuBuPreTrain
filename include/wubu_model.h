@@ -75,6 +75,8 @@ typedef struct WuBuConfig {
     float    attn_nest_decay;   /* nested summary ball decay rho */
     float    attn_entropy_floor;  /* per-head attention entropy floor (nats); <0 = auto 0.1*log(W), 0 = off */
     float    attn_entropy_weight; /* hinge entropy-floor penalty weight; <=0 off */
+    float    attn_specnorm;       /* sigmaReparam spectral cap on live W_q/W_k (power iteration); <=0 off */
+    uint32_t attn_specnorm_iters; /* power-iteration steps for the W_q/W_k spectral norm estimate */
     uint32_t ball_hops;         /* causal graph message-passing hops (0 = off) */
     uint32_t ball_hop_window;   /* positions spanned by one graph edge */
     float    ball_hop_tau;      /* hop softmax temperature (>0) */
@@ -274,6 +276,13 @@ typedef struct WuBuConfig {
      * 1 = on (default, all designs on), 2 = matched-parameter control (zero
      * descriptor, constant sigma = 1). */
     uint32_t nest_descriptor;
+    /* Per-level learnable boundary points (Eq. 2 of WuBu_Nesting.md).
+     * nest_boundary = 1 enables the boundary residual, 0 removes the block.
+     * nest_boundary_k = number of origin-tangent boundary vectors per level;
+     * 0 is the matched-parameter identity control (block allocated with
+     * WUBU_NEST_BOUNDARY_CTRL_K vectors but not evaluated). Default ON K=3. */
+    uint32_t nest_boundary;
+    uint32_t nest_boundary_k;
     /* Optional Poincare-ball linear-separability shell router (off by default).
      * When enabled, wubu_step_token adds shell_router_bias to the logits of
      * the tokens in the router's predicted byte class.  The scorer table is
@@ -404,6 +413,8 @@ typedef struct WuBuModel {
     size_t         lo_nest_desc;
     /* Per-layer fused 2x2 complex-block query projection (SIZE_MAX when off) */
     size_t         lo_complex_q;
+    /* Per-layer learnable boundary tangent vectors + 3 gate weights (SIZE_MAX when off) */
+    size_t         lo_nest_boundary;
     /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
     size_t         lo_mla_w_dkv;   /* [R * D] */
     size_t         lo_mla_w_uk;    /* [D * R] */
@@ -1063,6 +1074,26 @@ uint64_t wubu_model_attn_collapse_rows(void);
 void     wubu_model_attn_collapse_add(uint64_t n);
 /* Effective per-head entropy floor in nats (resolves negative "auto"). */
 double   wubu_attn_entropy_floor_eff(const WuBuConfig *cfg);
+
+/* Per-head mean attention entropy accumulator drained into the JSONL
+ * telemetry written by --eval-history. */
+void     wubu_attn_entropy_telemetry_reset(void);
+void     wubu_attn_entropy_telemetry_add(double mean, const double *per_head,
+                                         uint32_t n_heads, size_t rows);
+double   wubu_attn_entropy_telemetry_mean(void);
+double   wubu_attn_entropy_telemetry_min_head(void);
+double   wubu_attn_entropy_telemetry_head_mean(uint32_t h);
+size_t   wubu_attn_entropy_telemetry_rows(void);
+
+/* sigmaReparam spectral cap (WuBuMath specnorm power iteration): rescale a
+ * square attention matrix in place so sigma(W) <= sigma_cap. Both functions
+ * return the applied scale: 1.0 when the cap is inactive (sigma <= cap or
+ * sigma_cap <= 0), 0.0 on invalid input (NULL / zero dimension), and project
+ * returns the applied scale after rescaling W in place. */
+double   wubu_attn_specnorm_project(float *W, size_t rows, size_t cols,
+                                    uint32_t iters, double sigma_cap);
+double   wubu_attn_specnorm_scale(const float *W, size_t rows, size_t cols,
+                                  uint32_t iters, double sigma_cap);
 
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,

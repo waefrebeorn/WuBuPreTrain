@@ -995,6 +995,16 @@ static void test_omni_135_smoke_and_live(void)
     CHECK(h.n_video_items == 2u && h.stream.len > before_video,
           "OMNI-135 video patches appended");
 
+    {
+        uint32_t stf = 0u, stc = 0u;
+        double stmse = 0.0;
+        CHECK(wubu_omni_live_st_nest_stats(&h, &stf, &stc, &stmse) == 0,
+              "OMNI-135 ST-nest stats");
+        CHECK(h.st_nest_on == 1 && stf >= 3u && stc >= 1u,
+              "OMNI-135 ST-nest WuBu-S/T side module ran on audio+video latents");
+        CHECK(isfinite(stmse), "OMNI-135 ST-nest next-frame latent MSE finite");
+    }
+
     WuBuGuiAction act;
     memset(&act, 0, sizeof(act));
     act.kind = WUBU_ACT_TYPE;

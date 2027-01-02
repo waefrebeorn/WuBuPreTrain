@@ -1,12 +1,17 @@
 # WuBu Gap Ledger
 
-_Generated 2027-01-01T17:23:52Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
+_Generated 2027-01-02T07:32:14Z by `scripts/wubu_gap_ledger.py` from the live sources of truth. Rerun the script after every round; never hand-edit this file._
 
 ## Round history (previous rounds' cards: wins and losses)
 
+### Round 4 - swarm-l498-gap-round-4 (2027-01-02)
+
+Previous-round accounting: 0/10 round-3 cards have a matched-token A/B measurement (0 wins, 0 losses; 0/10 measured), so no round-3 card is claimed or closed and all stay open in the ledger. Ranking fix from the round-4 critic: unmeasured targets all carried distance 1.0 and outranked measured failures, so the research queue ranked ignorance; the ledger now ranks measured fail/measured gaps only and emits every unmeasured gap in a separate MEASURE_FIRST queue (payload field measure_first) regardless of card coverage. Round 4 emits 10 new cards (research/math_cards_gaps_4.json) for the top 5 uncovered measured gaps plus 5 further measured/MEASURE_FIRST gaps, led by NIAH significance (also fixes niah_live_recall), atlas val shards present (shard build; domain_bpc.measured_domains was already covered in round 1), math unwired/missing constructs, qwen_eval measured/unmeasured benchmarks, D10/D11/D12, RULER 13-task 1M and sustained grokking. Every training card is config-gated, wired CPU+CUDA, pre-registered to seeds 42-44 with a matched-token A/B at the largest fitting scale-ladder rung; the shard-build and eval-runner cards report per-domain BPC with no trained control claim. Ledger at this round: 70 gaps total, 12 fail, 49 unmeasured, 8 pass, 1 measured (unchanged; no card has a matched-token A/B yet).
+
+
 ### Round 3 - swarm-l383-gap-round-3 (2027-01-01)
 
-Previous-round accounting: 0/10 round-2 cards have a matched-token A/B measurement (0 wins, 0 losses; 0/10 measured), so no round-2 card is claimed or closed and all stay open in the ledger. This lane also landed one measured G7 capacity win from the ledger's own scorecard artifact: the compile-time capacity ceilings in include/wubu_model.h were raised to the usable-model targets (WUBU_MODEL_MAX_LAYERS 16 -> 36, WUBU_MODEL_MAX_VOCAB 320 -> 32768, WUBU_CKPT_MAX_BYTES 2 GiB -> 16 GiB), taking the live usable scorecard from 3 pass / 3 fail / 34 unmeasured to 6 pass / 0 fail / 34 unmeasured (same 40 targets), verified end to end by a 20-layer, vocab-4096 CPU train (301,011 params, 1.2 MB ckpt) and a rerun of the G7 scorecard. Round 3 emits 10 new cards (research/math_cards_gaps_3.json) for the top 10 uncovered gaps, led by arc_c, arc_e, calibration_ece, retrieval_gain_pp and triviaqa_5shot. Ledger at this round: 70 gaps total, 12 fail, 49 unmeasured, 8 pass, 1 measured (was 12 fail, 55 unmeasured, 2 pass, 1 measured before the scorecard artifact existed).
+Previous-round accounting: 0/10 round-2 cards have a matched-token A/B measurement (0 wins, 0 losses; 0/10 measured), so no round-2 card is claimed or closed and all stay open in the ledger. This lane also landed one measured G7 capacity win from the ledger's own scorecard artifact: the compile-time capacity ceilings in include/wubu_model.h were raised to the usable-model targets (WUBU_MODEL_MAX_LAYERS 16 -> 36, WUBU_MODEL_MAX_VOCAB 320 -> 32768, WUBU_CKPT_MAX_BYTES 2 GiB -> 16 GiB), taking the live usable scorecard from 3 pass / 3 fail / 34 unmeasured to 6 pass / 0 fail / 34 unmeasured (same 40 targets), verified by tests/test_capacity_behavior.c (wubu_init accepts vocab 4096 / 20 layers, rejects over-cap, wubu_load refuses over-cap files) and a rerun of the G7 scorecard. Round 3 emits 10 new cards (research/math_cards_gaps_3.json) for the top 10 uncovered gaps, led by arc_c, arc_e, calibration_ece, retrieval_gain_pp and triviaqa_5shot. Ledger at this round: 70 gaps total, 12 fail, 49 unmeasured, 8 pass, 1 measured (was 12 fail, 55 unmeasured, 2 pass, 1 measured before the scorecard artifact existed).
 
 - WIN: G7 usable scorecard capacity: max_layers_supported 16 -> 36, max_vocab_supported 320 -> 32768, checkpoint_max_bytes 2 GiB -> 16 GiB; scorecard 3 pass/3 fail -> 6 pass/0 fail (40 targets, same 34 unmeasured)
 - WIN: G7 ledger trend data: running the real scorecard artifact turned 6 previously unmeasured gaps into measured rows (ledger 2 pass / 12 fail / 55 unmeasured -> 8 pass / 12 fail / 49 unmeasured)
@@ -39,6 +44,21 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 - LOSS: World-models pilot: general 4.886 vs 4.703 BPC, downstream768 .3281 vs .3359 (CI overlap)
 - LOSS: Universal-merge zero-shot: merged identical receiver; per-domain val tie 3.1144; Pareto win only on energy/latency/resident, accuracy tie
 - LOSS: Arm7 codec/canvas gate: PASS21/0 text exact image31.55 audio46.19 video30.53 budget256/256 -- gate only, no adoption claim
+
+## Gap research cards (`research/math_cards_gaps_4.json`)
+
+| card | goal | gap | title |
+|---|---|---|---|
+| `niah-significance-live-gate` | G7 | `weakness.niah_live_significance` | Length-upsampled continual pretraining with needle variants to clear NIAH recall at p <= 0.05 |
+| `atlas-val-shards-materialized` | G1 | `data_atlas.val_shards_present` | Materialize all 13 held-out atlas val shards and wire per-domain BPC into the ledger |
+| `math-construct-wire-drain` | G1 | `math.unwired_or_missing_constructs` | Drain PRESENT-UNWIRED and MISSING math inventory constructs into config-gated live paths |
+| `qwen-eval-live-checkpoint-runner` | G1 | `qwen_eval.measured_benchmarks` | Run the Qwen-standard benchmark suite on a real wubu_fast checkpoint and record the baseline report |
+| `qwen-eval-closure-recipe` | G1 | `qwen_eval.unmeasured_benchmarks` | Close the Qwen-standard gap with a format-matched knowledge/reasoning mixture |
+| `d10-sycophancy-reward-decomp` | G1 | `weakness.d10` | Sycophancy reward decomposition separating validity from pressure capitulation |
+| `d11-procedural-arith-seeds` | G1 | `weakness.d11` | Procedural arithmetic generator with held-out seed families and a scratchpad curriculum |
+| `d12-constraint-revision-bridge` | G1 | `weakness.d12` | Evolving-constraint multi-turn data plus identity-bridge reversal pairs |
+| `ruler-13task-harness-live` | G7 | `scorecard.context.ruler_13task_avg_1m` | RULER 13-task 1M long-context harness on the real wubu_fast path |
+| `grokking-sustained-probe` | G7 | `scorecard.modality.grokking_sustained` | Sustained post-jump held-out grokking probe wired into pretraining telemetry |
 
 ## Gap research cards (`research/math_cards_gaps_3.json`)
 
@@ -88,7 +108,7 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 ## Summary
 
 - gaps: 70 total, 12 fail, 49 unmeasured, 8 pass, 1 measured
-- open priorities: top gap `scorecard.capacity.weight_resident_bytes` (priority 1.500, distance 1.000 x weight 1.50)
+- open priorities: top gap `board.confirmed_weakness_charges` (priority 0.900, distance 1.000 x weight 0.90)
 
 ## Top gaps by (distance to target x goal weight)
 
@@ -110,13 +130,67 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 | 14 | `scorecard.agentic.multi_step_tool_success` | G7 | Multi-step tool task success >= 0.50 | unmeasured | >=0.5 | 1.000 | 1.50 | 1.500 | flat |
 | 15 | `scorecard.agentic.structured_call_valid_rate` | G7 | Valid structured tool calls >= 0.99 | unmeasured | >=0.99 | 1.000 | 1.50 | 1.500 | flat |
 
-## Research queue (top 5 uncovered gaps)
+## Research queue (top 5 uncovered measured gaps)
 
-- `scorecard.capacity.weight_resident_bytes` (G7, priority 1.500): Resident weights <= 8 GiB (RTX 5050 VRAM budget) -> open for a research card
-- `scorecard.modality.audio_generation_mos_ljsspeech` (G7, priority 1.500): Audio generation: LJSpeech MOS >= 3.70 -> open for a research card
-- `scorecard.modality.grokking_sustained` (G7, priority 1.500): Joint-manifold grokking: held-out jump sustained through end of run -> open for a research card
-- `scorecard.modality.image_generation_fid_cifar10` (G7, priority 1.500): Image generation: CIFAR-10 FID <= 30.0 -> open for a research card
-- `scorecard.modality.video_generation_cider_msrvtt` (G7, priority 1.500): Video generation: MSR-VTT caption CIDEr >= 40.0 -> open for a research card
+- `board.confirmed_weakness_charges` (G5, priority 0.900): Devil's Advocacy Board CONFIRMED_WEAKNESS charges (of 45) -> open for a research card
+- `gpu.device_toolchain_available` (G2, priority 0.600): device toolchain binaries installed (nvcc/hipcc; host availability, not device execution) -> open for a research card
+- `gpu.recorded_tok_s` (G2, priority 0.600): latest recorded CUDA training throughput (tok/s) -> open for a research card
+
+## MEASURE_FIRST queue (unmeasured gaps)
+
+Unmeasured targets carry distance 1.0 and are ranked by priority only after a real measurement exists; they never enter the research queue and are never counted as passing.
+
+| gap | goal | metric | target | priority |
+|---|---|---|---|---|
+| `scorecard.context.attn_window_tokens` | G7 | Attention/streaming window >= 1,024 tokens per layer | >=1024 | 1.500 |
+| `scorecard.context.bpc_gain_32k_vs_2k` | G7 | Held-out BPC improves by >= 0.05 from 2K to 32K context | >=0.05 | 1.500 |
+| `scorecard.context.bpc_monotonic_2k_to_1m` | G7 | Held-out BPC is non-increasing across 2K/8K/32K/128K/1M | ==1 | 1.500 |
+| `scorecard.context.multi_hop_ruler_1m` | G7 | Multi-hop tracing / variable tracking (RULER style) at 1M tokens | >=0.8 | 1.500 |
+| `scorecard.context.multi_needle_niah_1m` | G7 | Multi-needle NIAH accuracy at 1M tokens (real checkpoint) | >=0.9 | 1.500 |
+| `scorecard.context.native_window_tokens` | G7 | Native trained context window >= 1,048,576 model tokens | >=1048576 | 1.500 |
+| `scorecard.output.early_consistency_256k` | G7 | 256K output preserves early-content consistency >= 0.80 | >=0.8 | 1.500 |
+| `scorecard.output.repetition_rate_256k` | G7 | 256K-token generation repetition rate (repeated 10-gram fraction) <= 0.05 | <=0.05 | 1.500 |
+| `scorecard.output.stream_ring_bounded` | G7 | Streaming output ring stays bounded (ring_count <= slots) | ==1 | 1.500 |
+| `scorecard.output.stream_throughput_tok_s` | G7 | Streaming generation throughput >= 200 tok/s on the measured device | >=200 | 1.500 |
+| `scorecard.agentic.bfcl_v3_overall` | G7 | BFCL v3 overall accuracy >= 50.0% (beats Qwen3-0.6B 46.4%) | >=50 | 1.500 |
+| `scorecard.agentic.error_recovery_rate` | G7 | Tool error recovery >= 0.50 | >=0.5 | 1.500 |
+| `scorecard.agentic.ifeval_strict_prompt` | G7 | IFEval strict prompt accuracy >= 64.2% (matches Qwen3-0.6B 64.2%) | >=64.2 | 1.500 |
+| `scorecard.agentic.multi_step_tool_success` | G7 | Multi-step tool task success >= 0.50 | >=0.5 | 1.500 |
+| `scorecard.agentic.structured_call_valid_rate` | G7 | Valid structured tool calls >= 0.99 | >=0.99 | 1.500 |
+| `scorecard.knowledge.abstention_auroc` | G7 | Abstention on unanswerable questions AUROC >= 0.80 | >=0.8 | 1.500 |
+| `scorecard.knowledge.arc_c` | G7 | ARC-c >= 56.2% (matches Gemma 3 4B 56.2%) | >=56.2 | 1.500 |
+| `scorecard.knowledge.arc_e` | G7 | ARC-e >= 82.4% (matches Gemma 3 4B 82.4%) | >=82.4 | 1.500 |
+| `scorecard.knowledge.calibration_ece` | G7 | Answer calibration ECE <= 0.05 | <=0.05 | 1.500 |
+| `scorecard.knowledge.mmlu_5shot` | G7 | MMLU (5-shot) >= 52.81% (matches Qwen3-0.6B-Base 52.81%) | >=52.81 | 1.500 |
+| `scorecard.knowledge.retrieval_gain_pp` | G7 | WuBuMemory retrieval improves factual QA by >= 5.0 pp over weights-only | >=5 | 1.500 |
+| `scorecard.knowledge.triviaqa_5shot` | G7 | TriviaQA (5-shot) >= 65.8% (matches Gemma 3 4B 65.8%) | >=65.8 | 1.500 |
+| `scorecard.capacity.total_params` | G7 | Capacity >= 600,000,000 parameters (Qwen3-0.6B scale) | >=600000000 | 1.500 |
+| `scorecard.capacity.weight_resident_bytes` | G7 | Resident weights <= 8 GiB (RTX 5050 VRAM budget) | <=8589934592 | 1.500 |
+| `scorecard.modality.audio_generation_mos_ljsspeech` | G7 | Audio generation: LJSpeech MOS >= 3.70 | >=3.7 | 1.500 |
+| `scorecard.modality.audio_recognition_wer_librispeech` | G7 | Audio recognition: LibriSpeech test-clean WER <= 10.0% | <=10 | 1.500 |
+| `scorecard.modality.cross_modal_image_text_r1` | G7 | Cross-modal alignment: image->text Recall@1 >= 0.50 | >=0.5 | 1.500 |
+| `scorecard.modality.grokking_heldout_jump_pp` | G7 | Joint-manifold grokking: held-out jump >= 10.0 pp after memorization | >=10 | 1.500 |
+| `scorecard.modality.grokking_sustained` | G7 | Joint-manifold grokking: held-out jump sustained through end of run | ==1 | 1.500 |
+| `scorecard.modality.image_generation_fid_cifar10` | G7 | Image generation: CIFAR-10 FID <= 30.0 | <=30 | 1.500 |
+| `scorecard.modality.image_recognition_vqav2` | G7 | Image recognition: VQAv2 val accuracy >= 62.4% | >=62.4 | 1.500 |
+| `scorecard.modality.video_generation_cider_msrvtt` | G7 | Video generation: MSR-VTT caption CIDEr >= 40.0 | >=40 | 1.500 |
+| `scorecard.modality.video_recognition_ucf101` | G7 | Video recognition: UCF-101 top-1 >= 70.0% | >=70 | 1.500 |
+| `scorecard.context.ruler_13task_avg_1m` | G7 | RULER 13-task average at 1M tokens | >=0.8 | 1.500 |
+| `domain_bpc.agent_tool` | G1 | held-out BPC (agent_tool) | <=unmeasured | 1.000 |
+| `domain_bpc.audio_speech` | G1 | held-out BPC (audio_speech) | <=unmeasured | 1.000 |
+| `domain_bpc.code` | G1 | held-out BPC (code) | <=unmeasured | 1.000 |
+| `domain_bpc.knowledge_qa` | G1 | held-out BPC (knowledge_qa) | <=unmeasured | 1.000 |
+| `domain_bpc.long_context` | G1 | held-out BPC (long_context) | <=unmeasured | 1.000 |
+| `domain_bpc.math` | G1 | held-out BPC (math) | <=unmeasured | 1.000 |
+| `domain_bpc.multilingual` | G1 | held-out BPC (multilingual) | <=unmeasured | 1.000 |
+| `domain_bpc.sft_rlvr` | G1 | held-out BPC (sft_rlvr) | <=unmeasured | 1.000 |
+| `domain_bpc.stem_books` | G1 | held-out BPC (stem_books) | <=unmeasured | 1.000 |
+| `domain_bpc.synthetic_cot` | G1 | held-out BPC (synthetic_cot) | <=unmeasured | 1.000 |
+| `domain_bpc.video_omni` | G1 | held-out BPC (video_omni) | <=unmeasured | 1.000 |
+| `domain_bpc.vision_rgb` | G1 | held-out BPC (vision_rgb) | <=unmeasured | 1.000 |
+| `domain_bpc.web_edu` | G1 | held-out BPC (web_edu) | <=unmeasured | 1.000 |
+| `audit.header_gate` | G5 | public header isolation + gate manifest gate passes | >=1 | 0.900 |
+| `gpu.device_parity_documented` | G2 | device parity measured on a real CUDA/HIP device with a passing parity artifact | >=1 | 0.600 |
 
 ## Sources of truth
 
@@ -206,7 +280,7 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 
 | gap | goal | current | target | status | trend | note |
 |---|---|---|---|---|---|---|
-| `math.unwired_or_missing_constructs` | G1 | 672 | <=0 | fail | flat | CORE_INVENTORY.md=36; MATH_INVENTORY.md=412; NN_INVENTORY.md=50; SIGNAL_INVENTORY.md=51; TESTS_INVENTORY.md=86; THEORY_INVENTORY.md=37 |
+| `math.unwired_or_missing_constructs` | G1 | 670 | <=0 | fail | flat | CORE_INVENTORY.md=36; MATH_INVENTORY.md=420; NN_INVENTORY.md=50; SIGNAL_INVENTORY.md=51; TESTS_INVENTORY.md=80; THEORY_INVENTORY.md=33 |
 
 ### GPU parity / throughput
 
@@ -214,7 +288,7 @@ No earlier gap-round card evaluating a research gap was adopted: every measured 
 |---|---|---|---|---|---|---|
 | `gpu.device_parity_documented` | G2 | unmeasured | >=1 | unmeasured | flat | obj/gate/gpu_device_parity.json missing; device execution not measured |
 | `gpu.device_toolchain_available` | G2 | 0 | >=1 | fail | flat | host nvcc=False hipcc=False |
-| `gpu.recorded_tok_s` | G2 | 434 | >=unmeasured | measured | flat | parsed from docs/NOW.md |
+| `gpu.recorded_tok_s` | G2 | 2348 | >=unmeasured | measured | flat | parsed from docs/NOW.md |
 
 ### Data coverage
 
