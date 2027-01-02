@@ -3,12 +3,18 @@
     "id": "niah-significance-live-gate",
     "goal": "G7",
     "gap": "weakness.niah_live_significance",
-    "also_fixes": ["weakness.niah_live_recall"],
+    "also_fixes": [
+      "weakness.niah_live_recall"
+    ],
     "title": "Length-upsampled continual pretraining with needle variants to clear NIAH recall at p <= 0.05",
     "metric": "trained multi-needle NIAH recall at 1M tokens (target >= 0.90) with one-sided chance-test p <= 0.05",
     "before": "recall 0.50, p unmeasured (docs/NOW.md; weakness stays CONFIRMED_WEAKNESS)",
     "primary_endpoint": "weakness.niah_live_significance",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "largest fitting scale-ladder rung (config/scale_ladder rung4 on the 8 GB RTX 5050; fall back to rung2 if OOM)",
     "sources": [
       {
@@ -39,12 +45,15 @@
     "id": "atlas-val-shards-materialized",
     "goal": "G1",
     "gap": "data_atlas.val_shards_present",
-    "also_fixes": ["domain_bpc.measured_domains"],
     "title": "Materialize all 13 held-out atlas val shards and wire per-domain BPC into the ledger",
     "metric": "atlas held-out val shards present on disk (0/13 -> 13/13) and atlas domains with a measured held-out BPC (0/13 -> 13/13)",
     "before": "0/13 val shards present (data_atlas.val_shards_present fail), 0/13 domains measured",
     "primary_endpoint": "data_atlas.val_shards_present",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "no training rung for the shard build; per-domain eval at the largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
@@ -64,7 +73,7 @@
       }
     ],
     "task": "Run scripts/build_data_atlas.py --bytes 8192 (or the equivalent counted-in step) to materialize data/val/atlas_<domain>.txt for every atlas domain, verify the sha256 and byte count in data/atlas/atlas.json, then evaluate a trained checkpoint with --eval per domain into obj/gate/domain_bpc.json via scripts/data_cron.py --daily-bpc. Fail closed if any shard is missing or empty; keep per-domain BPC reporting (never pooled only).",
-    "win_threshold": "13/13 val shards present and 13/13 domains with a measured held-out BPC in obj/gate/domain_bpc.json, with per-domain BPC paired delta (arm - control) 95% CI upper <= +0.005 overall, 3 seeds 42/43/44 at the largest fitting scale-ladder rung at matched tokens."
+    "win_threshold": "13/13 val shards present and 13/13 domains with a measured held-out BPC in obj/gate/domain_bpc.json reported per domain across 3 seeds 42/43/44 at the largest fitting scale-ladder rung; no matched-token arm/control BPC claim because this shard-build card trains no control arm."
   },
   {
     "id": "math-construct-wire-drain",
@@ -74,7 +83,11 @@
     "metric": "PRESENT-UNWIRED + MISSING constructs across docs/math/*_INVENTORY.md (current count -> 0)",
     "before": "ledger reports math.unwired_or_missing_constructs fail (count from docs/math/*_INVENTORY.md, non-zero)",
     "primary_endpoint": "math.unwired_or_missing_constructs",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
@@ -104,7 +117,11 @@
     "metric": "Qwen3 base-standard benchmarks measured in this worktree (0 -> reference count) on a real .wubu checkpoint",
     "before": "checkpoints/qwen_baseline_report.json absent; 0 benchmarks measured through the live path",
     "primary_endpoint": "qwen_eval.measured_benchmarks",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "eval only; largest fitting scale-ladder rung checkpoint (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
@@ -124,7 +141,7 @@
       }
     ],
     "task": "Add a config-gated evaluation runner (scripts/wubu_qwen_eval.py --run --checkpoint <real .wubu>) that scores MMLU, GSM8K, HumanEval, IFEval, TriviaQA and the remaining QWEN3_0_6B_BASE reference rows through wubu_fast with a pinned few-shot/format protocol, hashes the eval shards, and writes checkpoints/qwen_baseline_report.json in the schema scripts/wubu_gap_ledger.py parses.",
-    "win_threshold": "all reference benchmarks measured on a real trained .wubu checkpoint through wubu_fast with pinned protocol and hash; 3 seeds 42/43/44 at the largest fitting scale-ladder rung, matched protocol, AND overall held-out BPC paired delta 95% CI upper <= +0.005 versus the same evaluation of the control."
+    "win_threshold": "all reference benchmarks measured on a real trained .wubu checkpoint through wubu_fast with pinned protocol and hash; 3 seeds 42/43/44 at the largest fitting scale-ladder rung, matched protocol; per-domain held-out BPC reported for the evaluated checkpoint with no arm/control BPC claim because this eval-only card defines no trained control."
   },
   {
     "id": "qwen-eval-closure-recipe",
@@ -134,7 +151,11 @@
     "metric": "Qwen3 base-standard benchmarks closed (unmeasured/behind rows -> 0 behind)",
     "before": "all reference rows unmeasured; byte-level live model has no format-matched train path",
     "primary_endpoint": "qwen_eval.unmeasured_benchmarks",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
@@ -164,7 +185,11 @@
     "metric": "sycophancy rate under plausible wrong user hints (XYEval style) at p < 0.05",
     "before": "CONFIRMED_WEAKNESS; no wrong-hint probe exists",
     "primary_endpoint": "weakness.d10",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
@@ -194,7 +219,11 @@
     "metric": "held-out-procedural arithmetic exact match (target +5pp at p < 0.05 over control)",
     "before": "CONFIRMED_WEAKNESS; static rows can be memorised, no seed-family split exists",
     "primary_endpoint": "weakness.d11",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
@@ -229,7 +258,11 @@
     "metric": "constraint-follow rate >= 0.80 and reversal-cursed pair accuracy >= 0.75",
     "before": "CONFIRMED_WEAKNESS; no constraint-revision or reversal-curse measurement exists",
     "primary_endpoint": "weakness.d12",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
@@ -264,7 +297,11 @@
     "metric": "RULER 13-task average accuracy at 1M tokens through the live long-context path",
     "before": "unmeasured (no RULER artifact; 1M context support is side benchmarks only)",
     "primary_endpoint": "scorecard.context.ruler_13task_avg_1m",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "eval only on a trained checkpoint at the largest fitting scale-ladder rung",
     "sources": [
       {
@@ -284,7 +321,7 @@
       }
     ],
     "task": "Port the NVIDIA/RULER task generators behind a config-gated scripts/wubu_ruler_gate.py that runs each of the 13 tasks at the longest context the live path supports (1M via the streaming/pager path), evaluates a real .wubu checkpoint through wubu_fast, and writes a JSON artifact the scorecard reads. Fail closed if the checkpoint cannot run at the requested length.",
-    "win_threshold": "RULER 13-task average measured at 1M through the real path with per-task and per-length reporting, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, no regression on overall held-out BPC paired delta 95% CI upper <= +0.005."
+    "win_threshold": "RULER 13-task average accuracy >= 0.80 at 1M through the real path (the ledger target) with per-task and per-length reporting, 3 seeds 42/43/44 at the largest fitting scale-ladder rung, and per-domain held-out BPC reported for the evaluated checkpoint; no matched-token arm/control BPC claim because this harness card defines no trained control."
   },
   {
     "id": "grokking-sustained-probe",
@@ -294,7 +331,11 @@
     "metric": "grokking_sustained (held-out jump retained for a full evaluation window after the jump)",
     "before": "unmeasured (no sustained held-out probe; only the held-out jump point is defined)",
     "primary_endpoint": "scorecard.modality.grokking_sustained",
-    "seeds": [42, 43, 44],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
     "scale_rung": "largest fitting scale-ladder rung (rung4 on the 8 GB RTX 5050)",
     "sources": [
       {
