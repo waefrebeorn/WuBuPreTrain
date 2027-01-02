@@ -559,19 +559,22 @@ def validate_report_mode(args) -> int:
         "bf16_roundtrip_ok", "f16_roundtrip_ok", "wrong_shape_rejected",
         "nan_logit_rejected", "missing_shard_rejected",
         "poisoned_rollback_triggered", "poisoned_rollback_restored",
+        "planted_rollback_triggered", "planted_rollback_restored",
+        "planted_geo_absorption_exercised", "planted_pre_rollback_regressed",
     )
     for key in required_fixtures:
         if key not in fixtures:
             fail("report is missing fixture %r" % (key,))
         if fixtures[key] is not True:
             fail("fixture %s did not pass (got %r)" % (key, fixtures[key]))
-    if "poisoned_rollback_bytes_differ" not in fixtures:
-        fail("report is missing fixture poisoned_rollback_bytes_differ")
-    poison_diff = fixtures["poisoned_rollback_bytes_differ"]
-    if isinstance(poison_diff, bool) or not isinstance(poison_diff, int):
-        fail("poisoned_rollback_bytes_differ is not an integer: %r" % (poison_diff,))
-    if poison_diff != 0:
-        fail("poisoned rollback differed by %d bytes" % poison_diff)
+    for key in ("poisoned_rollback_bytes_differ", "planted_rollback_bytes_differ"):
+        if key not in fixtures:
+            fail("report is missing fixture %s" % key)
+        diff = fixtures[key]
+        if isinstance(diff, bool) or not isinstance(diff, int):
+            fail("%s is not an integer: %r" % (key, diff))
+        if diff != 0:
+            fail("%s differed by %d bytes" % (key, diff))
 
     print("PASS wizard_distill_gate[report]: donors=%d eval_tokens=%d "
           "bpc_gain=%.4f bpc_gap=%.4f agreement=%.4f cont=%.4f "
@@ -645,6 +648,11 @@ def _synthetic_report(base_bpc, merge_bpc, student_bpc, teacher_bpc,
             "poisoned_rollback_triggered": True,
             "poisoned_rollback_restored": True,
             "poisoned_rollback_bytes_differ": 0,
+            "planted_rollback_triggered": True,
+            "planted_rollback_restored": True,
+            "planted_rollback_bytes_differ": 0,
+            "planted_geo_absorption_exercised": True,
+            "planted_pre_rollback_regressed": True,
         },
     }
 
