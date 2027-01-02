@@ -1187,3 +1187,7 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: carry/bf30e962, swarm-l581-math-f16-register-train-path-fix, swarm-l595-math-hyperbolic-residual-vq-fix, swarm-l597-math-hyperbolic-kv-cache-fix, swarm-l613-math-curv-moe-live-ffn-fix, swarm-l619-math-audio-band-perceptual-frontend-fix, swarm-l606-math-complex-2x2-block-gemm-fix, swarm-l542-port-cfb79221, swarm-l538-audit-EG-1798876472, swarm-l550-audit-FK-1798876465, swarm-l549-audit-FG-1798876460, swarm-l545-audit-FB-1798876460.
 - 2027-01-02: port swarm-l560-port-04576e1a: build green (ball-vae 04576e1a already folded), Gate GI 30/0, header+gate manifest PASS with GK registered.
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l498-gap-round-4, swarm-l449-audit-Z-1798869888.
+
+- 2027-01-02: Gate G growth parity fixed — inserted shell re-inits the copied nest-descriptor block (zero context, previous-slot sigma) so 2L/2K -> 3L/2K parity is 2.38e-07 instead of 4.514e-02 (`docs/ALL_DESIGNS_ON.md`).
+- 2027-01-02: folded into main: swarm-l480-audit-AJ-1798871591, swarm-l449-audit-Z-1798869888.
