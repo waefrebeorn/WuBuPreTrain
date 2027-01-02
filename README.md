@@ -1064,3 +1064,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/2b244722e7.
 
 - 2027-01-02: folded into main: swarm-l389-math-ball-tree-memory-index-fix, swarm-l386-math-dasgupta-shell-merge-fix, swarm-l395-math-nest-power-tower-radial.
+- 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
+- 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).

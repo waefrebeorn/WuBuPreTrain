@@ -207,3 +207,46 @@ Everyone works on main only. Pull before starting, commit small and often, and p
   Parity sanity: `./test_radial_tower` (pass=2357 fail=0 CPU; CUDA path is
   wired in `src/wubu_gpu_kernels.cu` and has not been compiled in this
   worktree — no nvcc).
+- swarm_l383_gap_round_3: GOAL G7 | OUTCOME win | METRIC usable_scorecard_capacity_pass 3/40 -> 6/40 (fail 3 -> 0) (worker-reported)
+- swarm_l348_audit_G_1798792470: GOAL G5 | OUTCOME win | METRIC Gate G growth_logits_max_abs 5.77e-01 -> 4.77e-07 (plus FFN-widen parity 2.91e+00 -> 0.00e+00) (worker-reported)
+- swarm_l377_math_nest_projective_cascade: GOAL G1 | OUTCOME neutral | METRIC projective_cascade_a_bpc_delta not_measured -> not_measured (design wired, CPU-verified, A/B queued needs-gpu) (worker-reported)
+- swarm_l366_bytepatch_allon_diverge: GOAL G5 | OUTCOME win | METRIC bytepatch_raw_step1_grad_norm 1.36e13 -> 3.19 (worker-reported)
+- swarm_l370_math_ball_vae_kl_latent: GOAL G1 | OUTCOME neutral | METRIC ball_vae_gate_checks 0 -> 21 (21/21 pass; matched-token GPU A/B queued under docs/NOW.md needs-gpu) (worker-reported)
+- swarm_l382_port_b78b7ab1: GOAL G5 | OUTCOME win | METRIC build_ok 0 -> 1 (worker-reported)
+- swarm_l287_hermes_8273324566: GOAL G4 | OUTCOME win | METRIC entail_cone_pair_grad_max 18.27 -> 0.64 (worker-reported)
+- swarm_l384_math_nest_boundary_relative_fix: GOAL G1 | OUTCOME win | METRIC nest_boundary_reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l398_gap_round_3_fix: GOAL G7 | OUTCOME win | METRIC capacity_behavior_checks 0 -> 13 (worker-reported)
+- swarm_l379_math_nest_fiber_connection: GOAL G1 | OUTCOME neutral | METRIC connection_fd_gate_checks 0 -> 1 (paired BPC A/B queued under needs-gpu) (worker-reported)
+- swarm_l283_audit_V_1798738807: GOAL G5 | OUTCOME win | METRIC Gate V needle eval-logprobs timeout budget 432s -> 1512s (worker-reported)
+- swarm_l284_trunk_gpu_link_gate: GOAL G5 | OUTCOME win | METRIC gpu_link_check_checked_symbols 0 -> 2 (unresolved 0, merge refused on unresolved) (worker-reported)
+- swarm_l288_hermes_8273163278: GOAL G4 | OUTCOME infra | METRIC unresolved_host_symbols_in_libwubu_gpu 1 -> 0 (worker-reported)
+- swarm_l293_math_deep_math_fix: GOAL G1 | OUTCOME neutral | METRIC live_ref_content_match 0/90 -> 90/90 (worker-reported)
+- swarm_l277_math_entailment_cone_aux_loss_fix: GOAL G1 | OUTCOME win | METRIC entail_cone_contract_consistency 0 -> 1 (worker-reported)
+- swarm_l294_beast_box_absorb_fix: GOAL G1 | OUTCOME neutral | METRIC hebb_defects_open 5 -> 0 (worker-reported)
+- swarm_l279_math_ball_contrastive_infonce_loss_fix: GOAL G1 | OUTCOME win | METRIC ball_infonce_gate_checks 6 -> 12 (worker-reported)
+- swarm_l290_math_attn_entropy_collapse_guard_fix: GOAL G1 | OUTCOME neutral | METRIC attn_entropy_guard_reviewer_defects 6 -> 0 (worker-reported)
+- swarm_l232_audit_F1_1798704269: GOAL G5 | OUTCOME win | METRIC Gate F1 blocking defects 6 -> 1 (remaining: test_continual_train all-on recalibration, 13 fails) (worker-reported)
+- swarm_l254_audit_P_1798733143: GOAL G5 | OUTCOME win | METRIC Gate P eval_rc + omni_parity 2 / 0.00326 -> 0 / 4.77e-7 (worker-reported)
+
+## needs-gpu
+
+- **G2 geodesic/Einstein midpoint checkpoint merge A/B** (refs/lanes/swarm-l362-math-geodesic-checkpoint-midpoint, base commit `2f4d948`, doc `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`). Same-shape hive merges now blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint by default (`OuterSpec.blend_mode="einstein"`, `blend_alpha=0.5`, `wubu_aether_outer --blend-mode/--blend-alpha`). The matched-token RTX 5050 A/B was not run here (bot does not train). Run on the 5050:
+
+  ```bash
+  # 1. two parent checkpoints from the SAME seed at matched tokens (disjoint shards so the checkpoints differ)
+  ./wubu_fast --train data/shards/geod_a.txt --scale base --steps 400 --batch 16 --workers 4 --lr 0.0008 --seed 42 --gpu-backend cuda --gpu-device 0 --save checkpoints/geod_a.wubu --save-opt
+  ./wubu_fast --train data/shards/geod_b.txt --scale base --steps 400 --batch 16 --workers 4 --lr 0.0008 --seed 42 --gpu-backend cuda --gpu-device 0 --save checkpoints/geod_b.wubu --save-opt
+  # 2. merge both ways at alpha 0.5 (curvature 1.0 = real ball geometry; 1e-8 default is numerically arithmetic)
+  ./wubu_aether_outer --base checkpoints/geod_a.wubu --out checkpoints/geod_einstein.wubu --delta checkpoints/geod_b.wubu,1.0,0 --blend-mode einstein --blend-alpha 0.5 --curvature 1.0 --json-out checkpoints/geod_einstein.json
+  ./wubu_aether_outer --base checkpoints/geod_a.wubu --out checkpoints/geod_arith.wubu --delta checkpoints/geod_b.wubu,1.0,0 --blend-mode arithmetic --blend-alpha 0.5 --json-out checkpoints/geod_arith.json
+  # 3. per-domain held-out BPC on data/wubu_val.txt plus the fixed FineWeb slice, plus the Pareto ledger
+  for c in geod_a geod_b geod_einstein geod_arith; do
+    ./wubu_fast --eval checkpoints/$c.wubu --val data/wubu_val.txt
+    python3 scripts/wubu_efficiency_pareto.py measure --checkpoint checkpoints/$c.wubu --val data/wubu_val.txt --label $c --out checkpoints/$c.pareto.json
+  done
+  python3 scripts/wubu_efficiency_pareto.py compare checkpoints/geod_arith.pareto.json checkpoints/geod_einstein.pareto.json
+  ```
+
+  Win threshold: merged per-domain BPC `<= min(geod_a, geod_b) + 0.005`, geometric/geodesic mean strictly better than the Euclidean arithmetic mean on `>= 2` of 3 domains, and no merge-time regression (params resident bytes, disk footprint, energy/token, latency/token from `scripts/wubu_efficiency_pareto.py`). Report per-domain BPC (never pooled only).
+- swarm_l417_port_f6393efd: GOAL G5 | OUTCOME win | METRIC ckpt_load_failing_entry_points 11 -> 0 (worker-reported)
+- swarm_l417_port_f6393efd: GOAL G5 | OUTCOME win | METRIC geodesic_path_test_checks 0 -> 72 (merged f6393efd into main, both sides kept) (worker-reported)
