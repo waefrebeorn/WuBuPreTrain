@@ -19,8 +19,11 @@ for d in /tmp/wubu_swarm/*; do
   else
     # Check if matching worktree still exists (skip already-merged historical waves)
     norm=${wid//_/-}
-    norm=${norm%-resume}
-    if [ -d "/workspace/WuBuPreTrain-$norm" ] || [ -d "/workspace/WuBuPreTrain-$wid" ]; then
+    norm=${norm%-resume}; norm=$(printf "%s" "$norm" | sed -E "s/-r[0-9]+$//")
+    alias_wt=""
+    # wave id anti_larp_gate_al lives in worktree WuBuPreTrain-anti-larp-al
+    if [ "$wid" = "anti_larp_gate_al" ]; then alias_wt="/workspace/WuBuPreTrain-anti-larp-al"; fi
+    if [ -d "/workspace/WuBuPreTrain-$norm" ] || [ -d "/workspace/WuBuPreTrain-$wid" ] || { [ -n "$alias_wt" ] && [ -d "$alias_wt" ]; }; then
       case "$st" in
         DONE*) FINISHED+=("$wid") ;;
         FAILED*|RUNNING*)
@@ -36,7 +39,7 @@ done
 
 HEAD_SHA=$(git rev-parse --short HEAD)
 AHEAD=$(git rev-list --count origin/main..HEAD 2>/dev/null || echo "0")
-echo "TICK=$(date '+%Y-%m-%d %H:%M:%S %Z') HEAD=$HEAD_SHA AHEAD=$AHEAD RUNNING=$RUNNING/5 ZOMBIES=$ZOMBIES"
+echo "TICK=$(date '+%Y-%m-%d %H:%M:%S %Z') HEAD=$HEAD_SHA AHEAD=$AHEAD RUNNING=$RUNNING/${WUBU_MAX_WORKERS:-40} ZOMBIES=$ZOMBIES"
 if [ ${#FINISHED[@]} -gt 0 ]; then echo "FINISHED=${FINISHED[*]}"; fi
 if [ ${#FAILED[@]} -gt 0 ]; then echo "FAILED=${FAILED[*]}"; fi
-if [ "$RUNNING" -lt 5 ]; then echo "OPEN_SLOTS=$((5 - RUNNING))"; fi
+if [ "$RUNNING" -lt "${WUBU_MAX_WORKERS:-40}" ]; then echo "OPEN_SLOTS=$(( ${WUBU_MAX_WORKERS:-40} - RUNNING ))"; fi

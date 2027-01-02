@@ -1,39 +1,119 @@
-# Ordered priority queue for WuBu Kickstand Swarm Heartbeat (consumed before Waves 12-20)
-# Format: wave_id | branch | worktree | prompt_file
-phase2_l1 | feat/phase2-l1-catalog-d32-d34 | /workspace/WuBuPreTrain-phase2-l1 | research/swarm_wave_prompts/phase2_lane_1_catalog_d32_d34.md
-phase2_l2 | feat/phase2-l2-gemm-simd-d16-d18 | /workspace/WuBuPreTrain-phase2-l2 | research/swarm_wave_prompts/phase2_lane_2_gemm_simd_d16_d18.md
-phase2_l3 | feat/phase2-l3-physics-d19 | /workspace/WuBuPreTrain-phase2-l3 | research/swarm_wave_prompts/phase2_lane_3_physics_d19.md
-phase2_l4 | feat/phase2-l4-mla-fd-d22 | /workspace/WuBuPreTrain-phase2-l4 | research/swarm_wave_prompts/phase2_lane_4_mla_fd_d22.md
-phase2_l5 | feat/phase2-l5-canvas-d24 | /workspace/WuBuPreTrain-phase2-l5 | research/swarm_wave_prompts/phase2_lane_5_canvas_d24.md
-phase3_l1 | feat/phase3-l1-elr-moe-wiring | /workspace/WuBuPreTrain-phase3-l1 | research/swarm_wave_prompts/phase3_lane_1_elr_moe_wiring.md
-phase3_l2 | feat/phase3-l2-gpu-makefile-wiring | /workspace/WuBuPreTrain-phase3-l2 | research/swarm_wave_prompts/phase3_lane_2_gpu_makefile_wiring.md
-phase3_l3 | feat/phase3-l3-runtime-core-wiring | /workspace/WuBuPreTrain-phase3-l3 | research/swarm_wave_prompts/phase3_lane_3_runtime_core_wiring.md
-phase3_l4 | feat/phase3-l4-runtime-systems-wiring | /workspace/WuBuPreTrain-phase3-l4 | research/swarm_wave_prompts/phase3_lane_4_runtime_systems_wiring.md
-phase3_l5 | feat/phase3-l5-ssm-timing-stability | /workspace/WuBuPreTrain-phase3-l5 | research/swarm_wave_prompts/phase3_lane_5_ssm_timing_stability.md
-phase3_l6 | feat/phase3-l6-live-sniff-d10-d12 | /workspace/WuBuPreTrain-phase3-l6 | research/swarm_wave_prompts/phase3_lane_6_live_sniff_d10_d12.md
-phase4_l1 | feat/phase4-l1-live-eval-gates | /workspace/WuBuPreTrain-phase4-l1 | research/swarm_wave_prompts/phase4_lane_1_live_eval_gates.md
-phase4_l2 | feat/phase4-l2-kernel-scaling-simd | /workspace/WuBuPreTrain-phase4-l2 | research/swarm_wave_prompts/phase4_lane_2_kernel_scaling_simd.md
-phase4_l3 | feat/phase4-l3-wizard-native-train | /workspace/WuBuPreTrain-phase4-l3 | research/swarm_wave_prompts/phase4_lane_3_wizard_native_train.md
-phase4_l4 | feat/phase4-l4-wubuos-syscall-kernel | /workspace/WuBuPreTrain-phase4-l4 | research/swarm_wave_prompts/phase4_lane_4_wubuos_syscall_kernel.md
-phase4_l5 | feat/phase4-l5-mtp-mla-spec | /workspace/WuBuPreTrain-phase4-l5 | research/swarm_wave_prompts/phase4_lane_5_mtp_mla_spec.md
-phase5_l1 | feat/phase5-l1-zero-san-defects | /workspace/WuBuPreTrain-phase5-l1 | research/swarm_wave_prompts/phase5_lane_1_zero_san_defects.md
-phase5_l2 | feat/phase5-l2-gpu-full-send-wiring | /workspace/WuBuPreTrain-phase5-l2 | research/swarm_wave_prompts/phase5_lane_2_gpu_full_send_wiring.md
-phase5_l3 | feat/phase5-l3-redteam-convergence-audit | /workspace/WuBuPreTrain-phase5-l3 | research/swarm_wave_prompts/phase5_lane_3_redteam_convergence_audit.md
-phase5_l4 | feat/phase5-l4-leaderboard-eval-harness | /workspace/WuBuPreTrain-phase5-l4 | research/swarm_wave_prompts/phase5_lane_4_leaderboard_eval_harness.md
-phase5_l5 | feat/phase5-l5-kevin-bacon-phase6-seed | /workspace/WuBuPreTrain-phase5-l5 | research/swarm_wave_prompts/phase5_lane_5_kevin_bacon_lily_pad_phase6.md
-phase6_l1 | feat/phase6-l1-hyper-rlvr-distill | /workspace/WuBuPreTrain-phase6-l1 | research/swarm_wave_prompts/phase6_lane_1_hyperbolic_rlvr_distill.md
-phase6_l2 | feat/phase6-l2-fastgemm-hyperbolic | /workspace/WuBuPreTrain-phase6-l2 | research/swarm_wave_prompts/phase6_lane_2_fastgemm_hyperbolic_attention.md
-phase6_l3 | feat/phase6-l3-parquet-autoscale | /workspace/WuBuPreTrain-phase6-l3 | research/swarm_wave_prompts/phase6_lane_3_parquet_autoscale.md
-phase6_l4 | feat/phase6-l4-wubuos-agentic-kvfs | /workspace/WuBuPreTrain-phase6-l4 | research/swarm_wave_prompts/phase6_lane_4_wubuos_agentic_kvfs.md
-phase6_l5 | feat/phase6-l5-aether-sync-omni-curator | /workspace/WuBuPreTrain-phase6-l5 | research/swarm_wave_prompts/phase6_lane_5_aether_sync_omni_curator.md
-phase7_l1 | feat/phase7-l1-skill-curriculum | /workspace/WuBuPreTrain-phase7-l1 | research/swarm_wave_prompts/phase7_lane_1_skill_generalization_curriculum.md
-phase7_l2 | feat/phase7-l2-paged-kv-recall | /workspace/WuBuPreTrain-phase7-l2 | research/swarm_wave_prompts/phase7_lane_2_paged_kv_recall.md
-phase7_l3 | feat/phase7-l3-fastpath-kernel-fusion | /workspace/WuBuPreTrain-phase7-l3 | research/swarm_wave_prompts/phase7_lane_3_fastpath_kernel_fusion.md
-phase7_l4 | feat/phase7-l4-wubuos-tool-rl | /workspace/WuBuPreTrain-phase7-l4 | research/swarm_wave_prompts/phase7_lane_4_wubuos_tool_rl.md
-phase7_l5 | feat/phase7-l5-wizard-teacher-distill | /workspace/WuBuPreTrain-phase7-l5 | research/swarm_wave_prompts/phase7_lane_5_wizard_teacher_distill.md
-phase8_l1 | feat/phase8-l1-nemo-riemann-opt | /workspace/WuBuPreTrain-phase8-l1 | research/swarm_wave_prompts/phase8_lane_1_nemo_riemann_opt_automodel.md
-phase8_l2 | feat/phase8-l2-nemo-rl-gym | /workspace/WuBuPreTrain-phase8-l2 | research/swarm_wave_prompts/phase8_lane_2_nemo_rl_gym_pro_agent.md
-phase8_l3 | feat/phase8-l3-nemo-curator-sdg | /workspace/WuBuPreTrain-phase8-l3 | research/swarm_wave_prompts/phase8_lane_3_nemo_curator_sdg_privacy.md
-phase8_l4 | feat/phase8-l4-nemo-guard-eval | /workspace/WuBuPreTrain-phase8-l4 | research/swarm_wave_prompts/phase8_lane_4_nemo_guardrails_switchyard_eval.md
-phase8_l5 | feat/phase8-l5-nemo-speech-voice | /workspace/WuBuPreTrain-phase8-l5 | research/swarm_wave_prompts/phase8_lane_5_nemo_speech_voice_ball.md
-phase8_l6 | feat/phase8-l6-wubuos-teacher-pool | /workspace/WuBuPreTrain-phase8-l6 | research/swarm_wave_prompts/phase8_lane_6_wubuos_ecosystem_teacher_rlhf.md
+# Format: wave_id|branch|worktree_dir|prompt_file
+# Pre-staged Phase 10 -> Phase 12 forward queue (1 Merge Train + 4 Parallel Builders)
+phase10_l0_plumber_check|feat/phase10-plumber-check|/workspace/WuBuPreTrain-phase10-plumber|research/swarm_wave_prompts/phase10_l0_plumber_check.md
+phase10_l0_research_1500|research/wubu-1500-improvements|/workspace/WuBuPreTrain-phase10-research-1500|research/swarm_wave_prompts/phase10_l0_research_1500.md
+phase10_merge_gate_al|merge/phase10-gate-al|/workspace/WuBuPreTrain-phase10-merge-gate-al|research/swarm_wave_prompts/phase10_merge_gate_al.md
+phase10_l1_live_wiring_p8|feat/phase10-l1-live-wiring-p8|/workspace/WuBuPreTrain-phase10-l1|research/swarm_wave_prompts/phase10_l1_live_wiring_p8.md
+phase10_l2_physics_bidir_live|feat/phase10-l2-physics-bidir-live|/workspace/WuBuPreTrain-phase10-l2|research/swarm_wave_prompts/phase10_l2_physics_bidir_live.md
+phase10_l5_wubu_model_family|feat/phase10-l5-wubu-model-family|/workspace/WuBuPreTrain-phase10-l5|research/swarm_wave_prompts/phase10_l5_wubu_model_family.md
+phase10_l3_public_showcase|feat/phase10-l3-public-showcase|/workspace/WuBuPreTrain-phase10-l3|research/swarm_wave_prompts/phase10_l3_public_showcase.md
+phase10_l4_redteam_closure|feat/phase10-l4-redteam-closure|/workspace/WuBuPreTrain-phase10-l4|research/swarm_wave_prompts/phase10_l4_redteam_closure.md
+phase11_l1_dory_mother_seed|feat/phase11-l1-dory-mother-seed|/workspace/WuBuPreTrain-phase11-l1|research/swarm_wave_prompts/phase11_l1_dory_mother_seed.md
+phase11_l2_rl_frontier|feat/phase11-l2-rl-frontier|/workspace/WuBuPreTrain-phase11-l2|research/swarm_wave_prompts/phase11_l2_rl_frontier.md
+phase11_l3_longctx_1m|feat/phase11-l3-longctx-1m|/workspace/WuBuPreTrain-phase11-l3|research/swarm_wave_prompts/phase11_l3_longctx_1m.md
+phase12_l1_opus55_eval_gauntlet|feat/phase12-l1-opus55-eval-gauntlet|/workspace/WuBuPreTrain-phase12-l1|research/swarm_wave_prompts/phase12_l1_opus55_eval_gauntlet.md
+phase11_l1_dory_mother_seed_resume|feat/phase11-l1-dory-mother-seed|/workspace/WuBuPreTrain-phase11-l1|research/swarm_wave_prompts/phase11_l1_dory_mother_seed_resume.md
+phase12_l2_wubuos_shell_session|feat/phase12-l2-wubuos-shell-session|/workspace/WuBuPreTrain-phase12-l2|research/swarm_wave_prompts/phase12_l2_wubuos_shell_session.md
+phase12_l3_wubuos_fs_journal|feat/phase12-l3-wubuos-fs-journal|/workspace/WuBuPreTrain-phase12-l3|research/swarm_wave_prompts/phase12_l3_wubuos_fs_journal.md
+phase12_l4_wizard_geodesic_blend|feat/phase12-l4-wizard-geodesic-blend|/workspace/WuBuPreTrain-phase12-l4|research/swarm_wave_prompts/phase12_l4_wizard_geodesic_blend.md
+phase12_l5_wubuos_step_permission|feat/phase12-l5-wubuos-step-permission|/workspace/WuBuPreTrain-phase12-l5|research/swarm_wave_prompts/phase12_l5_wubuos_step_permission.md
+phase13_l1_wubuos_resume_provenance|feat/phase13-l1-wubuos-resume-provenance|/workspace/WuBuPreTrain-phase13-l1|research/swarm_wave_prompts/phase13_l1_wubuos_resume_provenance.md
+phase13_l2_wubuos_effect_outbox|feat/phase13-l2-wubuos-effect-outbox|/workspace/WuBuPreTrain-phase13-l2|research/swarm_wave_prompts/phase13_l2_wubuos_effect_outbox.md
+phase13_l3_wubuos_capability_delegation|feat/phase13-l3-wubuos-capability-delegation|/workspace/WuBuPreTrain-phase13-l3|research/swarm_wave_prompts/phase13_l3_wubuos_capability_delegation.md
+merge_train_p10_p13|merge/train-p10-p13|/workspace/WuBuPreTrain-merge-train-p10-p13|research/swarm_wave_prompts/merge_train_p10_p13.md
+phase13_l4_wubuos_fetched_content|feat/phase13-l4-wubuos-fetched-content|/workspace/WuBuPreTrain-phase13-l4|research/swarm_wave_prompts/phase13_l4_wubuos_fetched_content.md
+phase13_l5_wubuos_taint_log|feat/phase13-l5-wubuos-taint-log|/workspace/WuBuPreTrain-phase13-l5|research/swarm_wave_prompts/phase13_l5_wubuos_taint_log.md
+phase14_l1_wubuos_versioned_memory|feat/phase14-l1-wubuos-versioned-memory|/workspace/WuBuPreTrain-phase14-l1|research/swarm_wave_prompts/phase14_l1_wubuos_versioned_memory.md
+phase14_l2_wubuos_note_provenance|feat/phase14-l2-wubuos-note-provenance|/workspace/WuBuPreTrain-phase14-l2|research/swarm_wave_prompts/phase14_l2_wubuos_note_provenance.md
+phase14_l3_wubuos_restricted_view|feat/phase14-l3-wubuos-restricted-view|/workspace/WuBuPreTrain-phase14-l3|research/swarm_wave_prompts/phase14_l3_wubuos_restricted_view.md
+phase14_l4_wubuos_fd_cap|feat/phase14-l4-wubuos-fd-cap|/workspace/WuBuPreTrain-phase14-l4|research/swarm_wave_prompts/phase14_l4_wubuos_fd_cap.md
+phase14_l5_wubuos_process_mediation|feat/phase14-l5-wubuos-process-mediation|/workspace/WuBuPreTrain-phase14-l5|research/swarm_wave_prompts/phase14_l5_wubuos_process_mediation.md
+phase15_l1_wubuos_schedule_restore|feat/phase15-l1-wubuos-schedule-restore|/workspace/WuBuPreTrain-phase15-l1|research/swarm_wave_prompts/phase15_l1_wubuos_schedule_restore.md
+phase15_l2_wubuos_trusted_clock|feat/phase15-l2-wubuos-trusted-clock|/workspace/WuBuPreTrain-phase15-l2|research/swarm_wave_prompts/phase15_l2_wubuos_trusted_clock.md
+phase15_l3_wubuos_task_stop|feat/phase15-l3-wubuos-task-stop|/workspace/WuBuPreTrain-phase15-l3|research/swarm_wave_prompts/phase15_l3_wubuos_task_stop.md
+phase15_l4_wubuos_error_channel|feat/phase15-l4-wubuos-error-channel|/workspace/WuBuPreTrain-phase15-l4|research/swarm_wave_prompts/phase15_l4_wubuos_error_channel.md
+phase15_l5_wubuos_permission_monitor|feat/phase15-l5-wubuos-permission-monitor|/workspace/WuBuPreTrain-phase15-l5|research/swarm_wave_prompts/phase15_l5_wubuos_permission_monitor.md
+phase15_l6_wubuos_skill_admission|feat/phase15-l6-wubuos-skill-admission|/workspace/WuBuPreTrain-phase15-l6|research/swarm_wave_prompts/phase15_l6_wubuos_skill_admission.md
+phase16_l1_wubuos_egress_policy|feat/phase16-l1-wubuos-egress-policy|/workspace/WuBuPreTrain-phase16-l1|research/swarm_wave_prompts/phase16_l1_wubuos_egress_policy.md
+phase16_l2_wubuos_token_quota|feat/phase16-l2-wubuos-token-quota|/workspace/WuBuPreTrain-phase16-l2|research/swarm_wave_prompts/phase16_l2_wubuos_token_quota.md
+phase16_l3_wubuos_config_integrity|feat/phase16-l3-wubuos-config-integrity|/workspace/WuBuPreTrain-phase16-l3|research/swarm_wave_prompts/phase16_l3_wubuos_config_integrity.md
+phase16_l4_wubuos_sender_auth|feat/phase16-l4-wubuos-sender-auth|/workspace/WuBuPreTrain-phase16-l4|research/swarm_wave_prompts/phase16_l4_wubuos_sender_auth.md
+phase16_l5_wubuos_effect_txn|feat/phase16-l5-wubuos-effect-txn|/workspace/WuBuPreTrain-phase16-l5|research/swarm_wave_prompts/phase16_l5_wubuos_effect_txn.md
+merge_train_p13_p16|merge/train-p13-p16|/workspace/WuBuPreTrain-merge-train-p13-p16|research/swarm_wave_prompts/merge_train_p13_p16.md
+phase16_l6_wubuos_principal|feat/phase16-l6-wubuos-principal|/workspace/WuBuPreTrain-phase16-l6|research/swarm_wave_prompts/phase16_l6_wubuos_principal.md
+phase17_l1_wubuos_driver_desc|feat/phase17-l1-wubuos-driver-desc|/workspace/WuBuPreTrain-phase17-l1|research/swarm_wave_prompts/phase17_l1_wubuos_driver_desc.md
+phase17_l2_wubuos_schema_contract|feat/phase17-l2-wubuos-schema-contract|/workspace/WuBuPreTrain-phase17-l2|research/swarm_wave_prompts/phase17_l2_wubuos_schema_contract.md
+phase17_l3_wubuos_audit_log|feat/phase17-l3-wubuos-audit-log|/workspace/WuBuPreTrain-phase17-l3|research/swarm_wave_prompts/phase17_l3_wubuos_audit_log.md
+phase17_l4_wubuos_secret_isolation|feat/phase17-l4-wubuos-secret-isolation|/workspace/WuBuPreTrain-phase17-l4|research/swarm_wave_prompts/phase17_l4_wubuos_secret_isolation.md
+phase17_l5_wubuos_approval_bind|feat/phase17-l5-wubuos-approval-bind|/workspace/WuBuPreTrain-phase17-l5|research/swarm_wave_prompts/phase17_l5_wubuos_approval_bind.md
+phase18_l1_wubuos_resource_quota|feat/phase18-l1-wubuos-resource-quota|/workspace/WuBuPreTrain-phase18-l1|research/swarm_wave_prompts/phase18_l1_wubuos_resource_quota.md
+phase18_l2_wubuos_path_revalidate|feat/phase18-l2-wubuos-path-revalidate|/workspace/WuBuPreTrain-phase18-l2|research/swarm_wave_prompts/phase18_l2_wubuos_path_revalidate.md
+phase18_l3_wubuos_namespace|feat/phase18-l3-wubuos-namespace|/workspace/WuBuPreTrain-phase18-l3|research/swarm_wave_prompts/phase18_l3_wubuos_namespace.md
+phase18_l4_wubuos_env_sanitize|feat/phase18-l4-wubuos-env-sanitize|/workspace/WuBuPreTrain-phase18-l4|research/swarm_wave_prompts/phase18_l4_wubuos_env_sanitize.md
+phase18_l5_wubuos_resolved_egress|feat/phase18-l5-wubuos-resolved-egress|/workspace/WuBuPreTrain-phase18-l5|research/swarm_wave_prompts/phase18_l5_wubuos_resolved_egress.md
+phase18_l6_wubuos_fd_inherit|feat/phase18-l6-wubuos-fd-inherit|/workspace/WuBuPreTrain-phase18-l6|research/swarm_wave_prompts/phase18_l6_wubuos_fd_inherit.md
+phase19_l1_wubuos_temp_create|feat/phase19-l1-wubuos-temp-create|/workspace/WuBuPreTrain-phase19-l1|research/swarm_wave_prompts/phase19_l1_wubuos_temp_create.md
+phase19_l2_wubuos_create_mode|feat/phase19-l2-wubuos-create-mode|/workspace/WuBuPreTrain-phase19-l2|research/swarm_wave_prompts/phase19_l2_wubuos_create_mode.md
+phase19_l3_wubuos_hardlink|feat/phase19-l3-wubuos-hardlink|/workspace/WuBuPreTrain-phase19-l3|research/swarm_wave_prompts/phase19_l3_wubuos_hardlink.md
+phase19_l4_wubuos_core_dump|feat/phase19-l4-wubuos-core-dump|/workspace/WuBuPreTrain-phase19-l4|research/swarm_wave_prompts/phase19_l4_wubuos_core_dump.md
+phase19_l5_wubuos_symlink|feat/phase19-l5-wubuos-symlink|/workspace/WuBuPreTrain-phase19-l5|research/swarm_wave_prompts/phase19_l5_wubuos_symlink.md
+phase19_l6_wubuos_rename|feat/phase19-l6-wubuos-rename|/workspace/WuBuPreTrain-phase19-l6|research/swarm_wave_prompts/phase19_l6_wubuos_rename.md
+phase19_l7_wubuos_unlink|feat/phase19-l7-wubuos-unlink|/workspace/WuBuPreTrain-phase19-l7|research/swarm_wave_prompts/phase19_l7_wubuos_unlink.md
+phase19_l8_wubuos_mkdir|feat/phase19-l8-wubuos-mkdir|/workspace/WuBuPreTrain-phase19-l8|research/swarm_wave_prompts/phase19_l8_wubuos_mkdir.md
+phase19_l9_wubuos_truncate|feat/phase19-l9-wubuos-truncate|/workspace/WuBuPreTrain-phase19-l9|research/swarm_wave_prompts/phase19_l9_wubuos_truncate.md
+phase19_l10_wubuos_chmod|feat/phase19-l10-wubuos-chmod|/workspace/WuBuPreTrain-phase19-l10|research/swarm_wave_prompts/phase19_l10_wubuos_chmod.md
+phase19_l11_wubuos_rmdir|feat/phase19-l11-wubuos-rmdir|/workspace/WuBuPreTrain-phase19-l11|research/swarm_wave_prompts/phase19_l11_wubuos_rmdir.md
+phase19_l12_wubuos_cwd|feat/phase19-l12-wubuos-cwd|/workspace/WuBuPreTrain-phase19-l12|research/swarm_wave_prompts/phase19_l12_wubuos_cwd.md
+phase20_l1_poincare_ablation_fix|feat/phase20-l1-poincare-ablation-fix|/workspace/WuBuPreTrain-phase20-l1|research/swarm_wave_prompts/phase20_l1_poincare_ablation_fix.md
+phase20_l2_gpu_dory_readiness|feat/phase20-l2-gpu-dory-readiness|/workspace/WuBuPreTrain-phase20-l2|research/swarm_wave_prompts/phase20_l2_gpu_dory_readiness.md
+phase20_l3_rl_d10_d12_curriculum|feat/phase20-l3-rl-d10-d12-curriculum|/workspace/WuBuPreTrain-phase20-l3|research/swarm_wave_prompts/phase20_l3_rl_d10_d12_curriculum.md
+phase20_l4_longctx_niah_retrieval|feat/phase20-l4-longctx-niah-retrieval|/workspace/WuBuPreTrain-phase20-l4|research/swarm_wave_prompts/phase20_l4_longctx_niah_retrieval.md
+phase20_l5_wizard_privileged_self_teacher|feat/phase20-l5-wizard-privileged-self-teacher|/workspace/WuBuPreTrain-phase20-l5|research/swarm_wave_prompts/phase20_l5_wizard_privileged_self_teacher.md
+phase20_l6_wizard_trace_ingest|feat/phase20-l6-wizard-trace-ingest|/workspace/WuBuPreTrain-phase20-l6|research/swarm_wave_prompts/phase20_l6_wizard_trace_ingest.md
+phase20_l7_redteam_finished_lanes|feat/phase20-l7-redteam-finished-lanes|/workspace/WuBuPreTrain-phase20-l7|research/swarm_wave_prompts/phase20_l7_redteam_finished_lanes.md
+phase20_l8_wizard_self_teacher_gain|feat/phase20-l8-wizard-self-teacher-gain|/workspace/WuBuPreTrain-phase20-l8|research/swarm_wave_prompts/phase20_l8_wizard_self_teacher_gain.md
+phase20_l9_frontier_gauntlet_baseline|feat/phase20-l9-frontier-gauntlet-baseline|/workspace/WuBuPreTrain-phase20-l9|research/swarm_wave_prompts/phase20_l9_frontier_gauntlet_baseline.md
+phase20_l10_redteam_wizard_lanes|feat/phase20-l10-redteam-wizard-lanes|/workspace/WuBuPreTrain-phase20-l10|research/swarm_wave_prompts/phase20_l10_redteam_wizard_lanes.md
+phase20_l11_redteam_frontier_gauntlet|feat/phase20-l11-redteam-frontier-gauntlet|/workspace/WuBuPreTrain-phase20-l11|research/swarm_wave_prompts/phase20_l11_redteam_frontier_gauntlet.md
+phase20_l12_wubuos_umask|feat/phase20-l12-wubuos-umask|/workspace/WuBuPreTrain-phase20-l12|research/swarm_wave_prompts/phase20_l12_wubuos_umask.md
+merge_train_p16_p20|merge/train-p16-p20|/workspace/WuBuPreTrain-merge-train-p16-p20|research/swarm_wave_prompts/merge_train_p16_p20.md
+phase20_l13_redteam_poincare_ablation|feat/phase20-l13-redteam-poincare-ablation|/workspace/WuBuPreTrain-phase20-l13|research/swarm_wave_prompts/phase20_l13_redteam_poincare_ablation.md
+phase20_l14_wizard_self_teacher_fix|feat/phase20-l14-wizard-self-teacher-fix|/workspace/WuBuPreTrain-phase20-l14|research/swarm_wave_prompts/phase20_l14_wizard_self_teacher_fix.md
+phase20_l15_frontier_gauntlet_fixes|feat/phase20-l15-frontier-gauntlet-fixes|/workspace/WuBuPreTrain-phase20-l15|research/swarm_wave_prompts/phase20_l15_frontier_gauntlet_fixes.md
+phase20_l16_wubuos_exec_allow|feat/phase20-l16-wubuos-exec-allow|/workspace/WuBuPreTrain-phase20-l16|research/swarm_wave_prompts/phase20_l16_wubuos_exec_allow.md
+phase20_l17_redteam_frontier_fixes|feat/phase20-l17-redteam-frontier-fixes|/workspace/WuBuPreTrain-phase20-l17|research/swarm_wave_prompts/phase20_l17_redteam_frontier_fixes.md
+phase20_l18_redteam_self_teacher_fix|feat/phase20-l18-redteam-self-teacher-fix|/workspace/WuBuPreTrain-phase20-l18|research/swarm_wave_prompts/phase20_l18_redteam_self_teacher_fix.md
+phase20_l19_redteam_exec_allow|feat/phase20-l19-redteam-exec-allow|/workspace/WuBuPreTrain-phase20-l19|research/swarm_wave_prompts/phase20_l19_redteam_exec_allow.md
+phase20_l20_poincare_wallclock|feat/phase20-l20-poincare-wallclock|/workspace/WuBuPreTrain-phase20-l20|research/swarm_wave_prompts/phase20_l20_poincare_wallclock.md
+phase20_l21_wubuos_proc_group|feat/phase20-l21-wubuos-proc-group|/workspace/WuBuPreTrain-phase20-l21|research/swarm_wave_prompts/phase20_l21_wubuos_proc_group.md
+phase20_l22_self_teacher_seed_losses|feat/phase20-l22-self-teacher-seed-losses|/workspace/WuBuPreTrain-phase20-l22|research/swarm_wave_prompts/phase20_l22_self_teacher_seed_losses.md
+phase20_l23_shell_exec_confine|feat/phase20-l23-shell-exec-confine|/workspace/WuBuPreTrain-phase20-l23|research/swarm_wave_prompts/phase20_l23_shell_exec_confine.md
+phase20_l24_full_repo_devils_advocate|feat/phase20-l24-full-repo-devils-advocate|/workspace/WuBuPreTrain-phase20-l24|research/swarm_wave_prompts/phase20_l24_full_repo_devils_advocate.md
+phase21_l1_wubuos_seccomp_boundary|feat/phase21-l1-wubuos-seccomp-boundary|/workspace/WuBuPreTrain-phase21-l1|research/swarm_wave_prompts/phase21_l1_wubuos_seccomp_boundary.md
+phase21_l2_wubuos_landlock_boundary|feat/phase21-l2-wubuos-landlock-boundary|/workspace/WuBuPreTrain-phase21-l2|research/swarm_wave_prompts/phase21_l2_wubuos_landlock_boundary.md
+phase21_l3_wizard_consensus_gate|feat/phase21-l3-wizard-consensus-gate|/workspace/WuBuPreTrain-phase21-l3|research/swarm_wave_prompts/phase21_l3_wizard_consensus_gate.md
+phase21_l4_gpu_kernel_parity|feat/phase21-l4-gpu-kernel-parity|/workspace/WuBuPreTrain-phase21-l4|research/swarm_wave_prompts/phase21_l4_gpu_kernel_parity.md
+phase21_l5_lane23_trap_failclosed|feat/phase21-l5-lane23-trap-failclosed|/workspace/WuBuPreTrain-phase21-l5|research/swarm_wave_prompts/phase21_l5_lane23_trap_failclosed.md
+phase21_l9_interaction_continual_train|feat/phase21-l9-interaction-continual-train|/workspace/WuBuPreTrain-phase21-l9|research/swarm_wave_prompts/phase21_l9_interaction_continual_train.md
+phase21_l13_chance_alpha_clamp|feat/phase21-l13-chance-alpha-clamp|/workspace/WuBuPreTrain-phase21-l13|research/swarm_wave_prompts/phase21_l13_chance_alpha_clamp.md
+phase21_l14_gpu_muon_parity|feat/phase21-l14-gpu-muon-parity|/workspace/WuBuPreTrain-phase21-l14|research/swarm_wave_prompts/phase21_l14_gpu_muon_parity.md
+phase21_l15_continual_live_interaction|feat/phase21-l15-continual-live-interaction|/workspace/WuBuPreTrain-phase21-l15|research/swarm_wave_prompts/phase21_l15_continual_live_interaction.md
+phase21_l16_wizard_priv_teacher_adapt|feat/phase21-l16-wizard-teacher-adapt|/workspace/WuBuPreTrain-phase21-l16|research/swarm_wave_prompts/phase21_l16_wizard_priv_teacher_adapt.md
+phase21_l17_loss_adaptive_scale|feat/phase21-l17-loss-adaptive-scale|/workspace/WuBuPreTrain-phase21-l17|research/swarm_wave_prompts/phase21_l17_loss_adaptive_scale.md
+phase21_l18_live_safeguard_persist|feat/phase21-l18-live-safeguard-persist|/workspace/WuBuPreTrain-phase21-l18|research/swarm_wave_prompts/phase21_l18_live_safeguard_persist.md
+phase21_l19_blt_compute_matched|feat/phase21-l19-blt-compute-matched|/workspace/WuBuPreTrain-phase21-l19|research/swarm_wave_prompts/phase21_l19_blt_compute_matched.md
+phase21_l20_live_write_barrier|feat/phase21-l20-live-write-barrier|/workspace/WuBuPreTrain-phase21-l20|research/swarm_wave_prompts/phase21_l20_live_write_barrier.md
+phase21_l21_wizard_seed_losses|feat/phase21-l21-wizard-seed-losses|/workspace/WuBuPreTrain-phase21-l21|research/swarm_wave_prompts/phase21_l21_wizard_seed_losses.md
+phase21_l22_continual_locality_canary|feat/phase21-l22-continual-locality-canary|/workspace/WuBuPreTrain-phase21-l22|research/swarm_wave_prompts/phase21_l22_continual_locality_canary.md
+phase21_l23_wubuos_agent_trace_export|feat/phase21-l23-wubuos-agent-trace-export|/workspace/WuBuPreTrain-phase21-l23|research/swarm_wave_prompts/phase21_l23_wubuos_agent_trace_export.md
+phase21_l24_wizard_retention_gate|feat/phase21-l24-wizard-retention-gate|/workspace/WuBuPreTrain-phase21-l24|research/swarm_wave_prompts/phase21_l24_wizard_retention_gate.md
+phase21_l26_wubuos_agent_session_persist|feat/phase21-l26-wubuos-agent-session-persist|/workspace/WuBuPreTrain-phase21-l26|research/swarm_wave_prompts/phase21_l26_wubuos_agent_session_persist.md
+phase21_l27_wizard_absorb_baseline|feat/phase21-l27-wizard-absorb-baseline|/workspace/WuBuPreTrain-phase21-l27|research/swarm_wave_prompts/phase21_l27_wizard_absorb_baseline.md
+phase21_l28_wizard_distill_rollback|feat/phase21-l28-wizard-distill-rollback|/workspace/WuBuPreTrain-phase21-l28|research/swarm_wave_prompts/phase21_l28_wizard_distill_rollback.md
+phase21_l29_tool_rl_oracle_leak|feat/phase21-l29-tool-rl-oracle-leak|/workspace/WuBuPreTrain-phase21-l29|research/swarm_wave_prompts/phase21_l29_tool_rl_oracle_leak.md
+phase21_l30_wubuos_agent_audit_chain|feat/phase21-l30-wubuos-agent-audit-chain|/workspace/WuBuPreTrain-phase21-l30|research/swarm_wave_prompts/phase21_l30_wubuos_agent_audit_chain.md
+phase21_l31_wizard_trace_outcome_filter|feat/phase21-l31-wizard-trace-outcome-filter|/workspace/WuBuPreTrain-phase21-l31|research/swarm_wave_prompts/phase21_l31_wizard_trace_outcome_filter.md
+phase21_l32_wubuos_shell_effect_gate|feat/phase21-l32-wubuos-shell-effect-gate|/workspace/WuBuPreTrain-phase21-l32|research/swarm_wave_prompts/phase21_l32_wubuos_shell_effect_gate.md
+phase21_l33_wizard_training_receipt|feat/phase21-l33-wizard-training-receipt|/workspace/WuBuPreTrain-phase21-l33|research/swarm_wave_prompts/phase21_l33_wizard_training_receipt.md
+phase21_l34_wubuos_agent_audit_cli|feat/phase21-l34-wubuos-agent-audit-cli|/workspace/WuBuPreTrain-phase21-l34|research/swarm_wave_prompts/phase21_l34_wubuos_agent_audit_cli.md
+phase21_l35_wizard_teacher_shard_failclosed|feat/phase21-l35-wizard-teacher-shard-failclosed|/workspace/WuBuPreTrain-phase21-l35|research/swarm_wave_prompts/phase21_l35_wizard_teacher_shard_failclosed.md
