@@ -1147,6 +1147,13 @@ typedef struct {
     uint32_t quant_levels;    /* per-channel quant levels; clamped to vocab */
     uint32_t max_tokens;      /* hard cap on emitted discrete tokens        */
     double   min_snr_db;      /* WuBuZephyr round-trip SNR gate (dB)        */
+    /* G6 hyperbolic residual VQ latent codec (staged geodesic k-means +
+     * CABAC). hpq_stages == 0 keeps the legacy mean-RGB quant_levels path. */
+    uint32_t hpq_stages;      /* residual VQ stages L (default 2)           */
+    uint32_t hpq_codewords;   /* codewords per stage K (default 8)          */
+    uint32_t hpq_iters;       /* codebook k-means refinement iterations     */
+    float    hpq_curvature;   /* Poincare curvature of the latent ball      */
+    float    hpq_cap_frac;    /* ball cap fraction of 1/sqrt(curvature)     */
 } WuBuOmniBridgeCfg;
 
 typedef struct {
@@ -1159,6 +1166,13 @@ typedef struct {
     double   quant_psnr_db;   /* patch-mean colour quantization PSNR        */
     double   zephyr_snr_db;   /* waveform round-trip SNR (audio only)       */
     bool     snr_ok;          /* true when zephyr SNR cleared the gate      */
+    /* G6 HPQ latent codec diagnostics (0 when the path is disabled) */
+    uint32_t hpq_stages;      /* stages used                                */
+    uint32_t hpq_codewords;   /* codewords per stage used                   */
+    double   hpq_distortion;  /* mean squared latent reconstruction error   */
+    double   hpq_geodesic;    /* mean geodesic reconstruction distance      */
+    double   hpq_bits_per_vector; /* measured CABAC stream bits per vector  */
+    double   hpq_stream_bytes;    /* serialized stream bytes (incl. header) */
 } WuBuOmniBridgeReport;
 
 void wubu_omni_bridge_default_cfg(WuBuOmniBridgeCfg *cfg, uint32_t vocab_size);
@@ -1192,6 +1206,21 @@ int wubu_omni_wav_to_tokens(const WuBuOmniBridgeCfg *cfg,
                             uint32_t vocab_size,
                             uint32_t *tokens_out, size_t token_cap,
                             WuBuOmniBridgeReport *report);
+
+/* G6 HPQ latent codec: encode an RGB tile's per-patch latents through the
+ * staged geodesic residual-VQ codebook into a CABAC stream (and the discrete
+ * Omni tokens). Decode reconstructs an RGB tile from that stream. */
+int wubu_omni_tile_hpq_encode(const WuBuOmniBridgeCfg *cfg,
+                              const uint8_t *tile_rgb, uint32_t H, uint32_t W,
+                              uint32_t vocab_size,
+                              uint32_t *tokens_out, size_t token_cap,
+                              uint8_t *stream_out, size_t stream_cap,
+                              size_t *stream_bytes_out,
+                              WuBuOmniBridgeReport *report);
+int wubu_omni_tile_hpq_decode(const uint8_t *stream, size_t stream_bytes,
+                              uint32_t H, uint32_t W, uint32_t patch_size,
+                              uint32_t align_multiple,
+                              uint8_t *rgb_out);
 
 /* OMNI-109: Modality-tagged self-describing .wubu checkpoint sections
  * Namespaces: mod.text.*, mod.vision_zephyr.*, mod.audio_rvq.*,
