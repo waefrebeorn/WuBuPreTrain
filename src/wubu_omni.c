@@ -7,6 +7,7 @@
 #include "wubu_omni.h"
 #include "wubu_register.h"
 #include "wubu_vision.h"
+#include "wubu_hpq.h"
 
 #include <math.h>
 #include <float.h>
@@ -9102,6 +9103,12 @@ void wubu_omni_bridge_default_cfg(WuBuOmniBridgeCfg *cfg, uint32_t vocab_size)
         if (levels < 2u) levels = 2u;
     }
     cfg->quant_levels = levels;
+    /* G6 hyperbolic residual-VQ latent codec: all designs on by default. */
+    cfg->hpq_stages    = 4u;
+    cfg->hpq_codewords = 16u;
+    cfg->hpq_iters     = 6u;
+    cfg->hpq_curvature = 0.1f;
+    cfg->hpq_cap_frac  = 0.999f;
 }
 
 static int omni_ppm_next_int(const uint8_t *data, size_t len, size_t *pos,
@@ -9192,6 +9199,203 @@ int wubu_omni_ppm_parse(const uint8_t *data, size_t len,
     return 0;
 }
 
+/* --- G6: HPQ (staged geodesic residual VQ) latent codec for Omni tiles --- */
+
+typedef struct {
+    float   *latents;   /* n * 3 patch-mean RGB in [0,1] */
+    int      n;
+    uint32_t rows;      /* patch grid rows */
+    uint32_t cols;      /* patch grid cols */
+    uint32_t patch_size;
+} OmniTileLatents;
+
+static void omni_tile_latents_free(OmniTileLatents *tl)
+{
+    if (!tl) return;
+    free(tl->latents);
+    memset(tl, 0, sizeof(*tl));
+}
+
+static int omni_tile_latents_gather(const WuBuOmniBridgeCfg *cfg,
+                                    const uint8_t *tile_rgb, uint32_t H, uint32_t W,
+                                    WuBuModalityId mod, uint32_t span_id,
+                                    uint32_t item_id, size_t limit,
+                                    OmniTileLatents *out)
+{
+    if (!cfg || !tile_rgb || !out || H == 0u || W == 0u || limit == 0u) return -1;
+    memset(out, 0, sizeof(*out));
+
+    WuBuOmniPatchCfg pcfg;
+    wubu_omni_patch_default_cfg(&pcfg);
+    if (cfg->patch_size > 0u) pcfg.patch_size = cfg->patch_size;
+    if (cfg->align_multiple > 0u) pcfg.align_multiple = cfg->align_multiple;
+    if (cfg->max_patches > 0u) pcfg.max_patches = cfg->max_patches;
+    if (cfg->unshuffle_r > 0u) pcfg.unshuffle_r = cfg->unshuffle_r;
+
+    WuBuOmniStream stream;
+    if (wubu_omni_stream_init(&stream, 64u, 0u) != 0) return -1;
+    int n_patches = wubu_omni_patchify_rgb(&pcfg, tile_rgb, H, W, mod,
+                                           span_id, item_id, 0, &stream);
+    if (n_patches <= 0) {
+        wubu_omni_stream_free(&stream);
+        return -1;
+    }
+
+    float *lat = (float *)malloc(sizeof(float) * 3u * limit);
+    if (!lat) {
+        wubu_omni_stream_free(&stream);
+        return -1;
+    }
+    size_t emitted = 0u;
+    for (size_t i = 0u; i < stream.len && emitted < limit; i++) {
+        const WuBuOmniToken *token = &stream.tokens[i];
+        if (!token->continuous || token->continuous_dim < 3u) continue;
+        uint32_t npix = token->continuous_dim / 3u;
+        double sums[3] = { 0.0, 0.0, 0.0 };
+        for (uint32_t p = 0u; p < npix; p++) {
+            sums[0] += (double)token->continuous[(size_t)p * 3u + 0u];
+            sums[1] += (double)token->continuous[(size_t)p * 3u + 1u];
+            sums[2] += (double)token->continuous[(size_t)p * 3u + 2u];
+        }
+        for (int c = 0; c < 3; c++)
+            lat[emitted * 3u + (size_t)c] = (float)(sums[c] / (double)npix);
+        emitted++;
+    }
+    wubu_omni_stream_free(&stream);
+    if (emitted == 0u) {
+        free(lat);
+        return -1;
+    }
+
+    uint32_t ah = 0u, aw = 0u;
+    wubu_omni_align_dims(H, W, pcfg.align_multiple, &ah, &aw);
+    uint32_t ps = pcfg.patch_size > 0u ? pcfg.patch_size : 16u;
+    out->latents = lat;
+    out->n = (int)emitted;
+    out->rows = ah / ps;
+    out->cols = aw / ps;
+    out->patch_size = ps;
+    return 0;
+}
+
+static int omni_tile_hpq_emit(const WuBuOmniBridgeCfg *cfg,
+                              const uint8_t *tile_rgb, uint32_t H, uint32_t W,
+                              WuBuModalityId mod, uint32_t span_id, uint32_t item_id,
+                              uint32_t vocab_size,
+                              uint32_t *tokens_out, size_t token_cap,
+                              uint8_t *stream_out, size_t stream_cap,
+                              size_t *stream_bytes_out,
+                              WuBuOmniBridgeReport *report)
+{
+    if (!cfg || !tile_rgb || !tokens_out || token_cap == 0u || vocab_size == 0u)
+        return -1;
+    if (report) memset(report, 0, sizeof(*report));
+
+    uint32_t L = cfg->hpq_stages;
+    uint32_t K = cfg->hpq_codewords;
+    if (L == 0u || K == 0u) return -1;
+    if (L > 64u) L = 64u;
+    if (K > 4096u) K = 4096u;
+
+    size_t limit = token_cap;
+    if (cfg->max_tokens > 0u && (size_t)cfg->max_tokens < limit)
+        limit = (size_t)cfg->max_tokens;
+    if (limit == 0u) return -1;
+
+    OmniTileLatents tl;
+    if (omni_tile_latents_gather(cfg, tile_rgb, H, W, mod, span_id, item_id,
+                                 limit, &tl) != 0)
+        return -1;
+    const int n = tl.n;
+
+    float curvature = cfg->hpq_curvature > 0.0f ? cfg->hpq_curvature : 1.0f;
+    float cap_frac = cfg->hpq_cap_frac > 0.0f ? cfg->hpq_cap_frac : 0.999f;
+
+    WuBuHPQ q;
+    if (wubu_hpq_build(tl.latents, n, 3, (int)L, (int)K, curvature, cap_frac,
+                       (int)cfg->hpq_iters, 42u, &q) != 0) {
+        omni_tile_latents_free(&tl);
+        return -1;
+    }
+
+    int *codes = (int *)malloc(sizeof(int) * (size_t)L * (size_t)n);
+    float *rec = (float *)malloc(sizeof(float) * 3u * (size_t)n);
+    if (!codes || !rec) {
+        free(codes); free(rec);
+        wubu_hpq_free(&q);
+        omni_tile_latents_free(&tl);
+        return -1;
+    }
+
+    double mse = 0.0, geo = 0.0;
+    for (int i = 0; i < n; i++) {
+        int *c = codes + (size_t)i * L;
+        const float *lat = tl.latents + (size_t)i * 3u;
+        float *r = rec + (size_t)i * 3u;
+        if (wubu_hpq_encode(&q, lat, c) != 0) {
+            free(codes); free(rec);
+            wubu_hpq_free(&q);
+            omni_tile_latents_free(&tl);
+            return -1;
+        }
+        wubu_hpq_decode(&q, c, r);
+        double s = 0.0;
+        for (int d = 0; d < 3; d++) {
+            double df = (double)lat[d] - (double)r[d];
+            s += df * df;
+        }
+        mse += s / 3.0;
+        geo += wubu_hpq_geodesic(lat, r, 3, curvature);
+        uint64_t id = 0u;
+        for (uint32_t l = 0u; l < L; l++) id = id * (uint64_t)K + (uint64_t)c[l];
+        tokens_out[i] = (uint32_t)(id % (uint64_t)vocab_size);
+    }
+    mse /= (double)n;
+    geo /= (double)n;
+
+    size_t sbytes = 0u;
+    if (stream_out && stream_cap > 0u) {
+        size_t bound = wubu_hpq_stream_bound(&q, n);
+        if (bound > stream_cap) bound = stream_cap;
+        if (wubu_hpq_stream_encode(&q, tl.latents, n, stream_out, bound, &sbytes) != 0)
+            sbytes = 0u;
+    } else {
+        size_t bound = wubu_hpq_stream_bound(&q, n);
+        uint8_t *scratch = (uint8_t *)malloc(bound);
+        if (scratch) {
+            if (wubu_hpq_stream_encode(&q, tl.latents, n, scratch, bound,
+                                       &sbytes) != 0)
+                sbytes = 0u;
+            free(scratch);
+        }
+    }
+    if (stream_bytes_out) *stream_bytes_out = sbytes;
+
+    if (report) {
+        report->n_patches = (uint32_t)n;
+        report->n_tokens = (uint32_t)n;
+        report->rows = tl.rows;
+        report->cols = tl.cols;
+        report->patch_size = tl.patch_size;
+        report->quant_levels = cfg->quant_levels;
+        report->quant_psnr_db = (mse <= 1e-18) ? 120.0 : 10.0 * log10(1.0 / mse);
+        report->hpq_stages = L;
+        report->hpq_codewords = K;
+        report->hpq_distortion = mse;
+        report->hpq_geodesic = geo;
+        report->hpq_bits_per_vector = (sbytes > 0u)
+            ? (8.0 * (double)sbytes / (double)n)
+            : (double)wubu_hpq_bits_per_vector(&q);
+        report->hpq_stream_bytes = (double)sbytes;
+    }
+
+    free(codes);
+    free(rec);
+    wubu_hpq_free(&q);
+    omni_tile_latents_free(&tl);
+    return n;
+}
+
 int wubu_omni_tile_to_tokens(const WuBuOmniBridgeCfg *cfg,
                              const uint8_t *tile_rgb, uint32_t H, uint32_t W,
                              WuBuModalityId mod, uint32_t span_id,
@@ -9201,6 +9405,11 @@ int wubu_omni_tile_to_tokens(const WuBuOmniBridgeCfg *cfg,
 {
     if (!cfg || !tile_rgb || !tokens_out || H == 0u || W == 0u ||
         vocab_size == 0u || token_cap == 0u) return -1;
+    if (cfg->hpq_stages > 0u && cfg->hpq_codewords > 0u) {
+        return omni_tile_hpq_emit(cfg, tile_rgb, H, W, mod, span_id, item_id,
+                                  vocab_size, tokens_out, token_cap,
+                                  NULL, 0u, NULL, report);
+    }
     if (report) memset(report, 0, sizeof(*report));
 
     uint32_t levels = cfg->quant_levels;
@@ -9363,6 +9572,74 @@ int wubu_omni_wav_to_tokens(const WuBuOmniBridgeCfg *cfg,
     free(reference);
     free(recon);
     return n_tok;
+}
+
+int wubu_omni_tile_hpq_encode(const WuBuOmniBridgeCfg *cfg,
+                              const uint8_t *tile_rgb, uint32_t H, uint32_t W,
+                              uint32_t vocab_size,
+                              uint32_t *tokens_out, size_t token_cap,
+                              uint8_t *stream_out, size_t stream_cap,
+                              size_t *stream_bytes_out,
+                              WuBuOmniBridgeReport *report)
+{
+    if (!cfg || !stream_out || stream_cap == 0u) return -1;
+    return omni_tile_hpq_emit(cfg, tile_rgb, H, W, WUBU_MOD_IMAGE, 0u, 0u,
+                              vocab_size, tokens_out, token_cap,
+                              stream_out, stream_cap, stream_bytes_out, report);
+}
+
+int wubu_omni_tile_hpq_decode(const uint8_t *stream, size_t stream_bytes,
+                              uint32_t H, uint32_t W, uint32_t patch_size,
+                              uint32_t align_multiple,
+                              uint8_t *rgb_out)
+{
+    if (!stream || stream_bytes == 0u || !rgb_out || H == 0u || W == 0u)
+        return -1;
+    uint32_t ps = patch_size > 0u ? patch_size : 16u;
+    uint32_t am = align_multiple > 0u ? align_multiple : ps;
+    uint32_t ah = 0u, aw = 0u;
+    wubu_omni_align_dims(H, W, am, &ah, &aw);
+    uint32_t ny = (ah + ps - 1u) / ps;
+    uint32_t nx = (aw + ps - 1u) / ps;
+    if (ny == 0u || nx == 0u) return -1;
+    size_t max_vecs = (size_t)ny * (size_t)nx;
+
+    float *vecs = (float *)malloc(sizeof(float) * 3u * max_vecs);
+    if (!vecs) return -1;
+    WuBuHPQ q;
+    int n = 0;
+    if (wubu_hpq_stream_decode(stream, stream_bytes, &q, vecs, max_vecs, &n) != 0) {
+        free(vecs);
+        return -1;
+    }
+    size_t need = (size_t)H * (size_t)W * 3u;
+    memset(rgb_out, 0, need);
+    for (int i = 0; i < n; i++) {
+        uint32_t py = (uint32_t)i / nx;
+        uint32_t px = (uint32_t)i % nx;
+        uint8_t rgb3[3];
+        for (int c = 0; c < 3; c++) {
+            double v = (double)vecs[(size_t)i * 3u + (size_t)c];
+            if (!(v > 0.0)) v = 0.0;
+            if (v > 1.0) v = 1.0;
+            rgb3[c] = (uint8_t)lround(v * 255.0);
+        }
+        for (uint32_t dy = 0u; dy < ps; dy++) {
+            uint32_t yy = py * ps + dy;
+            if (yy >= H) break;
+            for (uint32_t dx = 0u; dx < ps; dx++) {
+                uint32_t xx = px * ps + dx;
+                if (xx >= W) break;
+                size_t off = ((size_t)yy * W + (size_t)xx) * 3u;
+                rgb_out[off + 0u] = rgb3[0];
+                rgb_out[off + 1u] = rgb3[1];
+                rgb_out[off + 2u] = rgb3[2];
+            }
+        }
+    }
+    wubu_hpq_free(&q);
+    free(vecs);
+    return n;
 }
 
 /* --- OMNI-109: Modality-tagged self-describing .wubu checkpoint sections --- */
