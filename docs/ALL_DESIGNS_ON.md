@@ -11,7 +11,7 @@ reported evidence, not as a gate.
 
 | Design | Flag / config field | Default | CPU+CUDA wiring | Previously measured A/B (reported, not gating) |
 |---|---|---|---|---|
-| Mixed-curvature product head split | `--product-head-split` / `product_head_split` | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) |
+| Mixed-curvature product head split | `--product-head-split` / `product_head_split` (Euclidean head curvature `--product-euc-curv` / `product_euc_curv`, default `1e-9`) | ON (`1`) | attention head readout, CPU+CUDA | 3-seed T4: 2.4115 -> 7.9715 BPC (`docs/PRODUCT_HEAD_SPLIT_AB.md`) — **invalidated 2027-01-01**: Euclidean heads used the Poincare `sqrt_c`, `c_h` was hardcoded, split `d_c_h` leaked into alpha, and `--product-head-split 0` could not reset a resumed split; fixed, GPU rerun queued in `docs/NOW.md` |
 | Riemannian AdamW on embedding/readout rows | `--riem-embed-adam` / `riem_embed_adam` | ON (`1`) | optimizer row step CPU+CUDA | mean paired +0.0136 BPC, CI [-0.0374,+0.0646] (`docs/RIEMANNIAN_READOUT_ADAM.md`) |
 | Geodesic shared input/output decoding | `--geodesic-decode` / `geodesic_decode` | ON (`1`) | replaces `lm_head`, CPU+CUDA | mean paired +0.0083 BPC, CI [0.0040,0.0126]; latency 0.56 -> 0.91 s/tok (`docs/GEODESIC_SHARED_DECODING.md`) |
 | Hyperbolic RMSNorm | `--hyp-rmsnorm` / `hyp_rmsnorm` | ON (`1`) | every layer, CPU+CUDA | mean -0.0004 BPC (CI upper +0.0017), ~13% slower (`docs/MATH_HYP_GEOM.md`) |
@@ -84,6 +84,17 @@ combined default path, and how they are now composed:
   cannot execute; the supported L-layer path runs transport and nest
   forward/backward kernels.
 
+## Layer-family growth with all designs enabled
+
+`wubu_scale_nest_ball()` copies every per-layer block, including nested SSM,
+curvature router, MoE prototypes/curvatures, MLP attention, and nest rotation.
+The inserted shell is function-preserving: its FFN/MoE/attention outputs and
+SSM drive are neutralized, its curvature-router gain is zero, and the old coda
+keeps the final slot. Growing a 2-layer looped model sets `loop_all_layers=1`
+so the loop schedule remains the exact extension of the original 2-layer
+schedule. Curvature-floor-dependent parameters and layer-indexed SSM bits are
+remapped to the destination slots.
+
 ## Verification
 
 - `make -j2 wubu-fast` builds cleanly with the all-on defaults.
@@ -100,20 +111,51 @@ combined default path, and how they are now composed:
   the checkpoint format still loads through the normal `--resume` path.
 - All-on backward fixes (2026-12-31): curvature transport compacts out-of-ball
   source rows before the log map with the matching backward
+  (`tests/test_wubu_space.c`, including the `dc_from`/`dc_to` FD terms);
+  Einstein midpoint readout has an exact backward, compacts head inputs to the
+  ball, and returns the curvature gradient `dc` (propagated to the layer
+  curvature alpha); the obsolete FFN trailing-row mask was removed now that
+  the curvature router has its own block; the MoE load-balance aux loss is
+  included in the loss when its gradient is applied; the product-head-split
+  Euclidean heads use `sqrt(c_h)`; the Huginn prelude keeps the live chain
+  gradient when no detached pre-loop is active.
+  `test_ball_ssm` (270/0) runs the isolated-core FD
+  (`hybrid_ssm_model_fd_max_abs` 9.06e-7) plus an all-on differentiable-subset
+  FD over the layer curvature alpha (`allon_model_fd_alpha_c_max_abs`
+  1.84e-2 -> 7.46e-5) and per-head curvature
+  (`allon_model_fd_alpha_c_heads_max_abs` 4.20e-6).
   (`tests/test_wubu_space.c`); Einstein midpoint readout has a backward and
   compacts head inputs to the ball; the obsolete FFN trailing-row mask was
   removed now that the curvature router has its own block; the MoE
   load-balance aux loss is included in the loss when its gradient is applied;
-  the product-head-split Euclidean heads use `sqrt(c_h)`; the Huginn prelude
+  the product-head-split Euclidean heads use `sqrt(c_h)` with `c_h = product_euc_curv` (config/CLI, default 1e-9) and contribute no curvature gradient to alpha, on CPU, incremental step path and CUDA; the Huginn prelude
   keeps the live chain gradient when no detached pre-loop is active.
   `test_ball_ssm` (267/0) and the all-on model composition FD drops from
   ~1.9e-1 to the isolated-core gate floor (`hybrid_ssm_model_fd_max_abs`
   9.06e-7).
 - `test_ball_ssm` isolates the differentiable Ball-SSM core for its finite-difference
-  gradient check (1e-5 threshold unchanged): all-on geometric designs include
-  non-smooth/stop-gradient forward paths (router/MoE gating, transport, Huginn)
-  where a finite-difference gradient is not defined. Its nested-checkpoint control
-  now pins `nested_balls=1` explicitly because the preset defaults to `2`.
+  gradient check (1e-5 threshold unchanged): the all-on preset includes
+  non-smooth/stop-gradient forward paths (curvature router / top-1 MoE argmax
+  routing, Huginn truncated BPTT) where a finite-difference gradient is not
+  defined. The separate all-on differentiable-subset FD keeps Einstein readout,
+  layer transport, product head split and nested balls on. Its nested-checkpoint
+  control now pins `nested_balls=1` explicitly because the preset defaults to `2`.
+
+## All-on wiring fixes (2027-01-01)
+
+- `tangent_beta` was dead in the live all-on path: `llb=1` (preset) diverted
+  every non-Euclidean head into `wubu_llb_step_forward` before the
+  `inv_us = 1/sqrt(1 + c_h * tangent_beta * u_n2)` exp-map, so the configurable
+  manifold knob no longer changed logits (`test_wubu_pretrain` Test 9,
+  `diff=0.000000`).  The same `inv_us` scaling is now applied to the LLB field
+  `f_llb` in the sequence forward, the sequence backward (including the
+  `d_c_h`/`d_tbeta` chain rule) and the `wubu_step_token` forward, so the knob
+  is live and the streamed and batched paths stay in parity.
+- `wubu_init` now defaults `euclidparam_radius` to `1.0` when a caller hands it
+  a zeroed `WuBuConfig` instead of `wubu_preset()`.  Without it
+  `wubu_config_scalars_finite` rejected the config and every
+  `wubu_seq_forward_backward` returned `-1.0`, cascading into the Gate CN
+  (E_POINCARE) checkpoint/stream/generate FAILs.
 
 ## Live retrain (from scratch, all-on defaults)
 

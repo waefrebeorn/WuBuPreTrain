@@ -337,3 +337,11 @@ make -j4 test
 make -j4 san
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
+
+## Matched-control reference parity (Gate AU)
+
+- The embedded matched-budget control in `wubu_mother_seed_live_run` sets
+  `hclip_riem = 2.0` and `max_bn2_guard = cfg->bn2_max`. The independent
+  warm-start reference in `test_mother_seed_live` now sets the same fields, so
+  its share of the Gate AU check (`|control_bpc - ref_bpc| < 1e-3`) compares
+  identical training dynamics (4.233411 vs 4.245559 before, exact after).
