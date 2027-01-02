@@ -1066,7 +1066,6 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-02: folded into main: swarm-l372-port-b6a79cc2, swarm-l371-math-nested-ball-curvature-ladder, swarm-l375-math-nest-tangent-flow.
 
 - 2027-01-02: folded into main: carry/04aa9ad800.
-
 Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l348-audit-G-1798792470, swarm-l383-gap-round-3, swarm-l398-gap-round-3-fix.
 
@@ -1076,6 +1075,8 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: carry/2b244722e7.
 
+- 2027-01-02: Gate AU forces recompile of test_mother_seed_live.o so stale cached objects cannot fail the matched-control parity check (70/0, control_bpc == ref_bpc).
+- 2027-01-02: Restored dropped regression gate ids (EJ EK FN EM EL EN) to GATE_ORDER/SCHEDULE_ORDER and registered EH in the header manifest so check_all_headers passes again.
 - 2027-01-02: folded into main: swarm-l389-math-ball-tree-memory-index-fix, swarm-l386-math-dasgupta-shell-merge-fix, swarm-l395-math-nest-power-tower-radial.
 - 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
 - 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
