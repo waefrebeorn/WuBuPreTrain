@@ -3222,7 +3222,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.geodesic_tau_min = 0.05f;
     c.geodesic_tau_max = 50.0f;
     c.geodesic_max_dist2 = 4096.0f;
-    c.ball_infonce_weight = 0.05f;
+    c.ball_infonce_weight = 0.01f;
     c.ball_infonce_temp = 0.2f;
     c.ball_infonce_stride = 8u;
     c.ball_flow_weight = 0.02f;
@@ -4374,9 +4374,10 @@ static int wubu_geo_lift_points(double sqrtc, const float *src, size_t n, size_t
     return 0;
 }
 
-int wubu_geo_logits_fwd(const float *xf, const float *emb,
+static int wubu_geo_logits_fwd_impl(const float *xf, const float *emb,
                          size_t T, size_t V, size_t D,
-                         double c, double tau, double max_d2, float *logits)
+                         double c, double tau, double max_d2, int in_ball,
+                         float *logits)
 {
     const double sqrtc = sqrt(c);
     const double inv_sqrtc = 1.0 / sqrtc;
@@ -4392,7 +4393,20 @@ int wubu_geo_logits_fwd(const float *xf, const float *emb,
         return -1;
     }
     const double inv_sqrtd = 1.0 / sqrt((double)D);
-    wubu_geo_lift_points(sqrtc, xf, T, D, inv_sqrtd, xt, p, np);
+    if (in_ball) {
+        for (size_t i = 0; i < T; i++) {
+            double q = 0.0;
+            const float *si = xf + i * D;
+            double *pi = p + i * D;
+            for (size_t j = 0; j < D; j++) {
+                pi[j] = (double)si[j];
+                q += pi[j] * pi[j];
+            }
+            np[i] = q;
+        }
+    } else {
+        wubu_geo_lift_points(sqrtc, xf, T, D, inv_sqrtd, xt, p, np);
+    }
     wubu_geo_lift_points(sqrtc, emb, V, D, 1.0, et, e, ne);
     for (size_t t = 0; t < T; t++) {
         const double *pt = p + t * D;
@@ -4420,9 +4434,16 @@ int wubu_geo_logits_fwd(const float *xf, const float *emb,
     return 0;
 }
 
-int wubu_geo_logits_bwd(const float *xf, const float *emb,
+int wubu_geo_logits_fwd(const float *xf, const float *emb,
                          size_t T, size_t V, size_t D,
-                         double c, double tau, double max_d2,
+                         double c, double tau, double max_d2, float *logits)
+{
+    return wubu_geo_logits_fwd_impl(xf, emb, T, V, D, c, tau, max_d2, 0, logits);
+}
+
+static int wubu_geo_logits_bwd_impl(const float *xf, const float *emb,
+                         size_t T, size_t V, size_t D,
+                         double c, double tau, double max_d2, int in_ball,
                          const float *dlogits, float *dxf_out,
                          double *grad_emb, double *d_logtau)
 {
@@ -4444,7 +4465,20 @@ int wubu_geo_logits_bwd(const float *xf, const float *emb,
         return -1;
     }
     const double inv_sqrtd = 1.0 / sqrt((double)D);
-    wubu_geo_lift_points(sqrtc, xf, T, D, inv_sqrtd, xt, p, np);
+    if (in_ball) {
+        for (size_t i = 0; i < T; i++) {
+            double q = 0.0;
+            const float *si = xf + i * D;
+            double *pi = p + i * D;
+            for (size_t j = 0; j < D; j++) {
+                pi[j] = (double)si[j];
+                q += pi[j] * pi[j];
+            }
+            np[i] = q;
+        }
+    } else {
+        wubu_geo_lift_points(sqrtc, xf, T, D, inv_sqrtd, xt, p, np);
+    }
     wubu_geo_lift_points(sqrtc, emb, V, D, 1.0, et, e, ne);
     double dtau_acc = 0.0;
     for (size_t t = 0; t < T; t++) {
@@ -4494,9 +4528,16 @@ int wubu_geo_logits_bwd(const float *xf, const float *emb,
         }
     }
     if (d_logtau) *d_logtau += dtau_acc;
-    for (size_t t = 0; t < T; t++) {
-        fast_exp_map_zero_bwd_sc(sqrtc, xt + t * D, gp + t * D, tmp, NULL, D);
-        for (size_t j = 0; j < D; j++) dxf_out[t * D + j] = (float)(tmp[j] * inv_sqrtd);
+    if (in_ball) {
+        for (size_t t = 0; t < T; t++) {
+            for (size_t j = 0; j < D; j++)
+                dxf_out[t * D + j] = (float)gp[t * D + j];
+        }
+    } else {
+        for (size_t t = 0; t < T; t++) {
+            fast_exp_map_zero_bwd_sc(sqrtc, xt + t * D, gp + t * D, tmp, NULL, D);
+            for (size_t j = 0; j < D; j++) dxf_out[t * D + j] = (float)(tmp[j] * inv_sqrtd);
+        }
     }
     for (size_t v = 0; v < V; v++) {
         fast_exp_map_zero_bwd_sc(sqrtc, et + v * D, ge + v * D, tmp, NULL, D);
@@ -4506,6 +4547,16 @@ int wubu_geo_logits_bwd(const float *xf, const float *emb,
     free(xt); free(et); free(p); free(e); free(np); free(ne);
     free(gp); free(ge); free(tmp);
     return 0;
+}
+
+int wubu_geo_logits_bwd(const float *xf, const float *emb,
+                         size_t T, size_t V, size_t D,
+                         double c, double tau, double max_d2,
+                         const float *dlogits, float *dxf_out,
+                         double *grad_emb, double *d_logtau)
+{
+    return wubu_geo_logits_bwd_impl(xf, emb, T, V, D, c, tau, max_d2, 0,
+                                    dlogits, dxf_out, grad_emb, d_logtau);
 }
 
 /* Poincare-ball InfoNCE auxiliary objective over in-context anchors.
@@ -8453,8 +8504,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         if (emb_geo_map) emb_geo = emb_geo_map;
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
-        (void)wubu_geo_logits_fwd(xf, emb_geo, T, V, D, g_curv, g_tau,
-                                  wubu_geo_max_sqdist(&m->cfg), logits);
+        (void)wubu_geo_logits_fwd_impl(xf, emb_geo, T, V, D, g_curv, g_tau,
+                                  wubu_geo_max_sqdist(&m->cfg),
+                                  m->cfg.ball_vae_weight > 0.0f, logits);
         free(emb_geo_map);
     } else if (lm_factor) {
         const size_t Rlm = (size_t)m->cfg.lm_rank;
@@ -8844,8 +8896,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const double g_tau = wubu_geo_tau_from_raw(&m->cfg, (double)m->params[m->off_geo_tau]);
         const double g_curv = wubu_geo_curvature(m);
         double d_logtau = 0.0;
-        (void)wubu_geo_logits_bwd(xf, emb_geo, T, V, D, g_curv, g_tau,
-                                  wubu_geo_max_sqdist(&m->cfg), logits,
+        (void)wubu_geo_logits_bwd_impl(xf, emb_geo, T, V, D, g_curv, g_tau,
+                                  wubu_geo_max_sqdist(&m->cfg),
+                                  m->cfg.ball_vae_weight > 0.0f, logits,
                                   dx_byte,
                                   emb_geo_dp ? emb_geo_dp : (grad_accum + m->off_emb),
                                   &d_logtau);
@@ -8918,8 +8971,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             &m->cfg, tokens, T, D, xf, dx_byte, ent_curv);
         total_all += ent_loss;
     }
-    if (ball_infonce_on) {
-        (void)ball_infonce_objective(m, xf, T, D, doc_reset_mask, dx_byte);
+    if (ball_infonce_dh) {
+        for (size_t i = 0; i < T * D; i++) dx_byte[i] += ball_infonce_dh[i];
+        free(ball_infonce_dh);
+        ball_infonce_dh = NULL;
     }
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
@@ -15644,8 +15699,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             const float *eg = m->params + m->off_emb;
             float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
             if (egm) eg = egm;
-            (void)wubu_geo_logits_fwd(xfb, eg, 1u, V, D, g_curv, g_tau,
-                                      wubu_geo_max_sqdist(&m->cfg), out_logits_256);
+            (void)wubu_geo_logits_fwd_impl(xfb, eg, 1u, V, D, g_curv, g_tau,
+                                      wubu_geo_max_sqdist(&m->cfg),
+                                      m->cfg.ball_vae_weight > 0.0f, out_logits_256);
             free(egm);
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -15782,8 +15838,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         { const float *eg = m->params + m->off_emb;
           float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
           if (egm) eg = egm;
-          (void)wubu_geo_logits_fwd(xn, eg, 1u, V, D, g_curv, g_tau,
-                                    wubu_geo_max_sqdist(&m->cfg), out_logits_256);
+          (void)wubu_geo_logits_fwd_impl(xn, eg, 1u, V, D, g_curv, g_tau,
+                                    wubu_geo_max_sqdist(&m->cfg),
+                                    m->cfg.ball_vae_weight > 0.0f, out_logits_256);
           free(egm); }
     } else if (lm_factor) {
         const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -15814,8 +15871,9 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             { const float *eg = m->params + m->off_emb;
               float *egm = wubu_ep_readout_on(&m->cfg) ? wubu_ep_emb_table(m) : NULL;
               if (egm) eg = egm;
-              (void)wubu_geo_logits_fwd(xn, eg, 1u, V, D, g_curv, g_tau,
-                                        wubu_geo_max_sqdist(&m->cfg), mid_logits);
+              (void)wubu_geo_logits_fwd_impl(xn, eg, 1u, V, D, g_curv, g_tau,
+                                        wubu_geo_max_sqdist(&m->cfg),
+                                        m->cfg.ball_vae_weight > 0.0f, mid_logits);
               free(egm); }
         } else if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
