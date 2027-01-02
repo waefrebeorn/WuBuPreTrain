@@ -65,4 +65,8 @@ int wubu_mp2s_precond_ready(const WuBuMp2sState *st, size_t layer, int kind);
 /* Deterministic unit/FD gate (NS inverse sqrt + polar5/polar_ex + fail-closed). */
 int wubu_mp2s_unit_gate(char *err, size_t err_cap);
 
+size_t wubu_mp2s_state_blob_bytes(const WuBuMp2sState *st);
+int wubu_mp2s_state_export(const WuBuMp2sState *st, uint8_t *buf, size_t cap, size_t *written);
+int wubu_mp2s_state_import(WuBuMp2sState *st, const uint8_t *buf, size_t len);
+
 #endif /* WUBU_MP2S_H */
