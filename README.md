@@ -1,7 +1,9 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
+Gate CN fixes (2027-01-02): checkpoints now persist/restore `tangent_flow`/`tangent_flow_rank`/`tangent_flow_gain` (a checkpoint saved with tangent flow off reloaded with the preset default and grew two phantom tensors); `wubu_init` now initialises from the sanitised `m->cfg` so the attention tensors (`L*.attn_ln`, `w_q..w_o`) are seeded when `attn_window` is defaulted from `ssm_mask` (they were all-zero); and the two streaming-parity checks pass the model's loop count instead of a hardcoded 1. Details: docs/ALL_DESIGNS_ON.md.
 Devil's-advocate fix (2027-01-02): archived checkpoints load fully again, including legacy files that lack ball-flow, tangent-flow, or radial-tower tensors (those keep canonical initialization). MP-2S optimizer state is saved in checkpoints and restored on load, and converting the optimizer to AdamW no longer clears the MP-2S design flag or its state. Gates: scripts/wubu_ckpt_load_check.sh, tests.test_ckpt_compat_gate, make mp2s_resume_gate.
 
+Merge port (2027-01-02): folded `swarm-l391-math-nest-descriptor-spread-fix` into main keeping both tangent-flow and level-descriptor/spread paths, registered gates EH/EK/EL/EM/EN/EO/GK and verified `make wubu-fast` + header gate.
 
 Devil's-advocate fix (2027-01-02): Lorentz readout was inert whenever geodesic shared decoding was on, because the Lorentz branch required a separate lm_head (off_lm_w) that geodesic decoding removes. It now scores against the shared token table (EuclidParam-mapped when embed is on) and writes that gradient back to tok_emb. Lorentz stays ON. Gate: test_all_designs_on case 6. Gate EH now accepts 6 or more passing ball-InfoNCE checks with 0 failed (the test prints 12). Board: docs/DEVILS_ADVOCATE_BOARD.md.
 Devil's-advocate fix (2027-01-02): all-designs resume migration now turns on ball hops, entailment cone, ball-flow matching and EuclidParam, raises n_loops to 2 so Huginn can run, and no longer lets stored mobius_proj/einstein_readout keys override the migration; regression in test_all_designs_on case 5. Board: [docs/DEVILS_ADVOCATE_BOARD.md](docs/DEVILS_ADVOCATE_BOARD.md).
@@ -18,6 +20,7 @@ Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 20
 
 On-policy self-distillation continual updates (`--continual-update sft|sdft|isdft`, enabled default `isdft`, ICL-probe auto-fallback to SFT, reverse-KL + exponential tilt with KL anchor): [`docs/CONTINUAL_LEARNING.md`](docs/CONTINUAL_LEARNING.md).
 Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-ON default, identity-flow matched control `--tangent-flow-identity`; CPU+CUDA wired, GPU A/B queued under `docs/NOW.md`): [`docs/TANGENT_FLOW_FIELD.md`](docs/TANGENT_FLOW_FIELD.md).
+Learnable level descriptor and spread (`--nest-descriptor`, default ON; matched-parameter control `--nest-descriptor-control`) with a block-reduced CUDA `d_sigma` and a zero-gradient control branch, gated by `nest_desc` (gate GK): [`docs/NEST_DESCRIPTOR_SPREAD.md`](docs/NEST_DESCRIPTOR_SPREAD.md).
 Per-level low-rank tangent flow field (`--tangent-flow`, rank 8, gain 1.0, ALL-ON default, identity-flow matched control `--tangent-flow-identity`; CPU+CUDA wired, Gate EM model-wiring/adjoint/alias/kernel-math parity tests, GPU A/B queued under `docs/NOW.md`): [`docs/TANGENT_FLOW_FIELD.md`](docs/TANGENT_FLOW_FIELD.md).
 Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 2026-12-31; composes with Huginn and looped schedules on CPU, CUDA trainer fails closed on Huginn/K>1; A/B reported not gating) and learned SO(d) nest transition (`--nest-transition`, now default ON): [`docs/LAYER_CURVATURE_TRANSPORT.md`](docs/LAYER_CURVATURE_TRANSPORT.md), [`docs/NEST_TRANSITION.md`](docs/NEST_TRANSITION.md); all-designs composition audit in [`docs/ALL_DESIGNS_ON.md`](docs/ALL_DESIGNS_ON.md) (Hebbian strict-canary ledger + HyperRL also run by default in the `--train` flow).
 
@@ -1083,8 +1086,8 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
 
 - 2027-01-02: folded into main: swarm-l417-port-f6393efd, swarm-l381-audit-AJ-1798814326, swarm-l396-math-gyromidpoint-attention.
-
 - 2027-01-02: folded into main: swarm-l394-math-nest-tangent-flow-fix, swarm-l408-port-bda5efe8, swarm-l397-math-ball-vae-kl-latent-fix.
+- 2027-01-02: Gate X (wizard-native distillation) re-verified green on main after the audit failure: fresh build passes self-test plus the strict run (bpc_gain 1.8697, absorb_gain 0.0002, retention_gain 1.8695, max_bn2 0.1600, mean_kl 0.0552, byte_exact_reload true); the failing audit worktree binary was a stale build (that revision rebuilt from source passes). No threshold changed ([docs/WIZARD_TRAIN.md](docs/WIZARD_TRAIN.md)).
 
 - 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
 
@@ -1098,3 +1101,6 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.
 
 - 2027-01-02: continual grow/shrink copies radial-tower and tangent-flow tensors, and an inserted nest shell resets tangent-flow and nest-rotation to identity. The tiny continual test's stale all-on pins were updated to the measured values, the locality regression corpus now actually regresses, the calibrated grow probe is an alternating high-byte stream, and the LACE fixture uses the default 0.05 BPC deviation because the all-on tiny probe delta is about 0.07. Growth/shrink canary NaN is gone. Seed 44 low-pressure probe still nests a ball and is rejected because target BPC regresses.
+- 2027-01-02: folded into main: swarm-l459-port-2bf7a960, swarm-l450-audit-X-1798869773, swarm-l436-audit-CN-1798865816.
+
+- 2027-01-02: folded into main: carry/78e60a0650.
