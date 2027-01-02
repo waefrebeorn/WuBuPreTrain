@@ -728,6 +728,12 @@ typedef struct {
     uint8_t        prev_tok;         /* previous token byte for bigram embedding / patch */
     uint8_t        ngram_hist[4];    /* last <=3 bytes for hashed 2/3/4-gram embeddings */
     uint32_t       ngram_hist_len;   /* number of valid bytes in ngram_hist (0..3) */
+    float         *hop_ring;         /* [hop_cap * D] causal embedding window for step multihop */
+    float         *hop_out;          /* [hop_cap * D] multihop output scratch (last row read) */
+    size_t         hop_cap;          /* ring capacity = ball_hops * ball_hop_window + 1 */
+    size_t         hop_len;          /* rows currently buffered (<= hop_cap) */
+    void          *ssm_states;       /* [n_state_slots] WuBuBallSsmState (ssm_mask != 0) */
+    uint32_t       ssm_dim;          /* d_model used to size the ssm state slab */
     float         *loop_out;         /* n_loops * D scratch for loop attention residual */
     float         *loop_prev;        /* D snapshot for loop early-exit check */
     float         *last_hidden;      /* D ln_f-normalized trunk output (speculative drafting) */
@@ -735,9 +741,6 @@ typedef struct {
     uint32_t      *loxo_count;       /* [n_state_slots] filled slots (loxorel only) */
     uint32_t       loxo_cap;         /* ring capacity per slot (ctx_len) */
     double        *ssm_tangent;      /* [n_state_slots * D] Ball-SSM recurrent tangent state */
-    float         *hop_ring;         /* [hop_cap * D] recent embeddings for causal multihop */
-    uint32_t       hop_cap;          /* ring capacity: ball_hops * edge_window + 1 */
-    uint32_t       hop_len;          /* rows currently stored in the ring */
     WuBuBallLinsep *shell_router;    /* optional fitted shell scorer (NULL when off) */
 } WuBuState;
 
