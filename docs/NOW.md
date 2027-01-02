@@ -161,6 +161,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fold swarm-l357-nest-bench-stage4-fix into main (editing src/wubu_model.c)
 - Fix failing gate CN
 - Wire the complete owner hyperbolic transformer block (editing README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, scripts/check_all_headers.sh, scripts/wubu_regression_eval.sh)
+- Wire the complete owner hyperbolic transformer block (editing README.md, scripts/check_all_headers.sh)
 - Fix failing gate Z (editing src/wubu_main.c, src/wubu_model.c)
 - Fix failing gate X
 - Fold swarm-l400-math-nest-projective-cascade-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/PROJECTIVE_CASCADE.md)
@@ -175,11 +176,20 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Fix failing gate AJ
 
 ## Recent results
+- Fold swarm-l244-math-attn-entropy-collapse-guard into main (editing Makefile, src/wubu_gpu_kernels.cu, src/wubu_model.c)
+- Fix review findings: Re-land the double-precision/probe heal without divergence (editing README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, src/wubu_curv_router.c, src/wubu_model.c)
+- Fold swarm-l422-math-nest-scale-aware-maps-fix into main
+- Fix review findings: Lorentz hidden-state linear layer with Poincare bridge (editing include/wubu_mp2s.h, src/wubu_gpu_kernels.cu, src/wubu_model.c, src/wubu_mp2s.c, tests/test_all_designs_compose.c)
+- Fold swarm-l399-hermes-8273324566-fix into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/ENTAILMENT_CONE.md, include/wubu_model.h, src/wubu_gpu_kernel_math.h)
+
+## Recent results
+- swarm_l399_hermes_8273324566_fix: GOAL G4 | OUTCOME win | METRIC entail_cone_review_defects 5 -> 0 (worker-reported)
 - swarm_l438_port_0d389eb6: GOAL G5 | OUTCOME win | METRIC merge_build_rc 2 -> 0 (worker-reported)
 - swarm_l441_math_nest_power_tower_radial_fix: GOAL G1 | OUTCOME win | METRIC radial_tower_review_defects_open 5 -> 0 (worker-reported)
 - swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
 - swarm_l435_heal_port_redo: GOAL G5 | OUTCOME win | METRIC all_on_train_eval_gate_checks 0 -> 52 (worker-reported)
 - swarm_l439_audit_AU_1798865790: GOAL G5 | OUTCOME win | METRIC gate_AU_checks_passed 69 -> 70 (worker-reported)
+- swarm_l459_port_2bf7a960: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l442_port_ceac527a: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
 - swarm_l447_math_lorentz_hidden_layer: GOAL G1 | OUTCOME neutral | METRIC lorentz_branch_regression_checks 0 -> 28 (GPU A/B queued: docs/NOW.md needs-gpu) (worker-reported)
 - swarm_l448_port_99f3f074: GOAL G5 | OUTCOME win | METRIC merge_build_errors 12 -> 0 (worker-reported)
