@@ -361,6 +361,7 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->ball_infonce_temp) &&
            isfinite(cfg->ball_flow_weight) && isfinite(cfg->ball_flow_noise) &&
            isfinite(cfg->lorentz_curv) && isfinite(cfg->lorentz_mix_init) &&
+           isfinite(cfg->product_euc_curv) && cfg->product_euc_curv >= 0.0f &&
            isfinite(cfg->entail_cone_weight) && isfinite(cfg->entail_cone_aperture) &&
            isfinite(cfg->entail_cone_grad_cap);
 }
@@ -2501,10 +2502,43 @@ static double wubu_ec_pair_loss_grad_d(double c, double aperture_override,
     return margin * margin;
 }
 
+/* Pair loss + gradient with an optional norm cap on (gp, gq). */
+static double wubu_ec_pair_loss_grad_cap_d(double c, double aperture_override,
+                                           size_t dim, const double *p,
+                                           const double *q, double *gp,
+                                           double *gq, double grad_cap)
+{
+    double loss = wubu_ec_pair_loss_grad_d(c, aperture_override, dim, p, q, gp, gq);
+    if (loss > 0.0 && grad_cap > 0.0 && gp && gq) {
+        double g2 = 0.0;
+        for (size_t i = 0u; i < dim; i++) g2 += gp[i] * gp[i] + gq[i] * gq[i];
+        if (g2 > grad_cap * grad_cap) {
+            double gscale = grad_cap / sqrt(g2);
+            for (size_t i = 0u; i < dim; i++) {
+                gp[i] *= gscale;
+                gq[i] *= gscale;
+            }
+        }
+    }
+    return loss;
+}
+
 double wubu_entail_cone_pair_loss_grad(double c, double aperture_override,
                                        size_t dim, const float *parent,
                                        const float *child, float *grad_parent,
                                        float *grad_child)
+{
+    return wubu_entail_cone_pair_loss_grad_capped(c, aperture_override, dim,
+                                                  parent, child, grad_parent,
+                                                  grad_child, 0.0);
+}
+
+double wubu_entail_cone_pair_loss_grad_capped(double c, double aperture_override,
+                                              size_t dim, const float *parent,
+                                              const float *child,
+                                              float *grad_parent,
+                                              float *grad_child,
+                                              double grad_cap)
 {
     if (!parent || !child || dim == 0u) return 0.0;
     double *p = (double *)malloc(dim * sizeof(double));
@@ -2519,7 +2553,8 @@ double wubu_entail_cone_pair_loss_grad(double c, double aperture_override,
         p[i] = (double)parent[i];
         q[i] = (double)child[i];
     }
-    double loss = wubu_ec_pair_loss_grad_d(c, aperture_override, dim, p, q, gp, gq);
+    double loss = wubu_ec_pair_loss_grad_cap_d(c, aperture_override, dim, p, q,
+                                               gp, gq, grad_cap);
     if (grad_parent && gp)
         for (size_t i = 0u; i < dim; i++) grad_parent[i] = (float)gp[i];
     if (grad_child && gq)
@@ -2603,27 +2638,11 @@ double wubu_entail_cone_seq_loss_grad(const WuBuConfig *cfg,
         double hn_p = 0.0, s_p = 0.0, hn_q = 0.0, s_q = 0.0;
         wubu_ec_project_hidden_d(hm_p, D, rmax, pb, &hn_p, &s_p);
         wubu_ec_project_hidden_d(hm_q, D, rmax, qb, &hn_q, &s_q);
-        double pair_loss = wubu_ec_pair_loss_grad_d(curvature, aperture, D,
-                                                    pb, qb, gp, gq);
+        double pair_loss = wubu_ec_pair_loss_grad_cap_d(curvature, aperture, D,
+                                                        pb, qb, gp, gq,
+                                                        (double)cfg->entail_cone_grad_cap);
         total += pair_loss;
         if (pair_loss <= 0.0) continue;
-        /* The cone loss depends only on directions, so its gradient scales
-         * like 1/||h|| and 1/||p - q||. Near-coincident or near-origin span
-         * means therefore blow the pair gradient up to 1e4-1e6 (all-on raw
-         * byte training spiked gn to 5e5 by step 180). Cap the pair gradient
-         * norm so the aux loss cannot destabilise the live trainer. */
-        if (cfg->entail_cone_grad_cap > 0.0f) {
-            double g2 = 0.0;
-            for (size_t j = 0u; j < D; j++) g2 += gp[j] * gp[j] + gq[j] * gq[j];
-            double cap = (double)cfg->entail_cone_grad_cap;
-            if (g2 > cap * cap) {
-                double gscale = cap / sqrt(g2);
-                for (size_t j = 0u; j < D; j++) {
-                    gp[j] *= gscale;
-                    gq[j] *= gscale;
-                }
-            }
-        }
         double scale = weight / ((double)np * (double)p_len);
         wubu_ec_project_backward_d(hm_p, gp, D, rmax, hn_p, s_p, dh);
         for (size_t j = 0u; j < D; j++) {
@@ -12772,6 +12791,7 @@ int wubu_train(WuBuModel *m,
     double final_val_loss = 0.0, final_val_bpc = 0.0, final_val_ppl = 0.0;
     double last_train_loss = 0.0;
     double last_gnorm = 0.0;
+    double max_gnorm = 0.0;
     double global_max_bn2 = 0.0;
     uint64_t run_steps = 0;
     uint64_t run_tokens = 0;
@@ -13136,6 +13156,7 @@ int wubu_train(WuBuModel *m,
                                                 eff_grad_clip, tcfg->hclip_riem, step_toks,
                                                 step_loss, tcfg, &upd_rc);
             if (upd_rc != 0) { optimizer_failed = true; break; }
+            if (isfinite(last_gnorm) && last_gnorm > max_gnorm) max_gnorm = last_gnorm;
             if (ef_active) {
                 /* Update-level Error Feedback (arXiv:2606.30634): apply
                  * p <- p_before - 2 u_t + u_{t-1} for Muon and AdamW alike. */
@@ -13346,6 +13367,7 @@ int wubu_train(WuBuModel *m,
         out_stats->final_val_ppl    = final_val_ppl;
         out_stats->max_ball_norm2      = global_max_bn2;
         out_stats->last_grad_norm      = last_gnorm;
+        out_stats->max_grad_norm       = max_gnorm;
         out_stats->escaped_ball_alarms = escaped_alarms;
         out_stats->stopped_by_signal   = stopped_by_sig;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
@@ -13471,6 +13493,7 @@ int wubu_train_stream(WuBuModel *m,
     double final_val_loss = 0.0, final_val_bpc = 0.0, final_val_ppl = 0.0;
     double last_train_loss = 0.0;
     double last_gnorm = 0.0;
+    double max_gnorm = 0.0;
     double global_max_bn2 = 0.0;
     uint64_t run_steps = 0;
     uint64_t run_tokens = 0;
@@ -13796,6 +13819,7 @@ int wubu_train_stream(WuBuModel *m,
                                                 tcfg->hclip_riem, step_toks,
                                                 step_loss, tcfg, &upd_rc);
             if (upd_rc != 0) { optimizer_failed = true; break; }
+            if (isfinite(last_gnorm) && last_gnorm > max_gnorm) max_gnorm = last_gnorm;
             if (ef_active) {
                 if (async_ef_primed) {
                     for (size_t i = 0; i < m->n_params; i++) {
@@ -13961,6 +13985,7 @@ int wubu_train_stream(WuBuModel *m,
         out_stats->final_val_ppl     = final_val_ppl;
         out_stats->max_ball_norm2      = global_max_bn2;
         out_stats->last_grad_norm      = last_gnorm;
+        out_stats->max_grad_norm       = max_gnorm;
         out_stats->escaped_ball_alarms = escaped_alarms;
         out_stats->stopped_by_signal   = stopped_by_sig;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
@@ -17154,7 +17179,8 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
 }
 
 /* W2500-1753 & W2500-2030: 64-bit FNV-1a config fingerprint */
-uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
+static uint64_t wubu_config_fingerprint_impl(const WuBuConfig *cfg,
+                                             bool include_entail_cap)
 {
     if (!cfg) return 0ULL;
     uint64_t h = 14695981039346656037ULL;
@@ -17213,10 +17239,11 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
     }
     if (cfg->entail_cone_weight != 0.05f || cfg->entail_cone_aperture != 0.5f ||
-        cfg->entail_cone_grad_cap != 10.0f) {
+        (include_entail_cap && cfg->entail_cone_grad_cap != 10.0f)) {
         h = fnv1a_update(h, &cfg->entail_cone_weight, sizeof(cfg->entail_cone_weight));
         h = fnv1a_update(h, &cfg->entail_cone_aperture, sizeof(cfg->entail_cone_aperture));
-        h = fnv1a_update(h, &cfg->entail_cone_grad_cap, sizeof(cfg->entail_cone_grad_cap));
+        if (include_entail_cap)
+            h = fnv1a_update(h, &cfg->entail_cone_grad_cap, sizeof(cfg->entail_cone_grad_cap));
     }
     if (cfg->ball_infonce_weight > 0.0f) {
         h = fnv1a_update(h, &cfg->ball_infonce_weight, sizeof(cfg->ball_infonce_weight));
@@ -17233,6 +17260,18 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->ball_vae_sigma, sizeof(cfg->ball_vae_sigma));
     }
     return h;
+}
+
+uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
+{
+    return wubu_config_fingerprint_impl(cfg, true);
+}
+
+/* Checkpoints saved before entail_cone_grad_cap joined the fingerprint hashed
+ * only entail_cone_weight/aperture in the entail branch. */
+uint64_t wubu_config_fingerprint_pre_entail_cap(const WuBuConfig *cfg)
+{
+    return wubu_config_fingerprint_impl(cfg, false);
 }
 
 static uint64_t wubu_config_fingerprint_pre_ball_hops(const WuBuConfig *cfg)
@@ -19486,7 +19525,7 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
         !(cfg->entail_cone_grad_cap >= 0.0f) ||
         cfg->entail_cone_aperture > 1.5707964f) {
         if (err_buf && err_cap > 0)
-            snprintf(err_buf, err_cap, "entail_cone weight/aperture out of range");
+            snprintf(err_buf, err_cap, "entail_cone weight/aperture/grad_cap out of range");
         return -19;
     }
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
