@@ -3102,7 +3102,8 @@ static int omni_model_probe(const WuBuModel *model,
 static int run_omni_bridge(const WuBuModel *model,
                            const char *wav_path, const char *rgb_path,
                            uint32_t patch_size, uint32_t quant_levels,
-                           uint32_t gen_tokens, double min_snr_db)
+                           uint32_t gen_tokens, double min_snr_db,
+                           bool audio_bands, bool kodak_layout)
 {
     if (!model || (!wav_path && !rgb_path)) return 1;
     const char *path = wav_path ? wav_path : rgb_path;
@@ -3116,6 +3117,8 @@ static int run_omni_bridge(const WuBuModel *model,
     }
     if (quant_levels > 0u) bcfg.quant_levels = quant_levels;
     if (min_snr_db > 0.0) bcfg.min_snr_db = min_snr_db;
+    bcfg.audio_bands = audio_bands;
+    bcfg.kodak_layout = kodak_layout;
 
     size_t file_len = 0u;
     uint8_t *file_buf = read_entire_file(path, &file_len);
@@ -3137,6 +3140,8 @@ static int run_omni_bridge(const WuBuModel *model,
     if (wav_path) {
         WuBuZephyrCfg zc;
         wubu_zephyr_default_cfg(&zc);
+        zc.audio_bands = audio_bands;
+        zc.kodak_layout = kodak_layout;
         n_tok = wubu_omni_wav_to_tokens(&bcfg, &zc, file_buf, file_len,
                                         model->cfg.vocab_size, tokens,
                                         token_cap, &br);
@@ -3173,13 +3178,17 @@ static int run_omni_bridge(const WuBuModel *model,
 
     printf("[WuBu Omni] {\"mode\":\"%s\",\"n_tokens\":%u,\"n_patches\":%u,"
            "\"rows\":%u,\"cols\":%u,\"patch_size\":%u,\"quant_levels\":%u,"
-           "\"quant_psnr_db\":%.4f,\"zephyr_snr_db\":%.4f,\"snr_ok\":%s,"
+           "\"quant_psnr_db\":%.4f,\"zephyr_snr_db\":%.4f,\"zephyr_corr\":%.6f,"
+           "\"audio_bands\":%s,\"kodak_layout\":%s,\"n_band_tokens\":%u,"
+           "\"snr_ok\":%s,"
            "\"logits_finite\":%s,\"logit_min\":%.6f,\"logit_max\":%.6f,"
            "\"logit_mean\":%.6f,\"mean_token_logprob\":%.6f,"
            "\"top1_token\":%u,\"top1_prob\":%.6f,\"top1_logprob\":%.6f,"
            "\"entropy\":%.6f,\"logits_parity_max_abs\":%.9g,\"gen_tokens\":[",
            mode, br.n_tokens, br.n_patches, br.rows, br.cols, br.patch_size,
-           br.quant_levels, br.quant_psnr_db, br.zephyr_snr_db,
+           br.quant_levels, br.quant_psnr_db, br.zephyr_snr_db, br.zephyr_corr,
+           audio_bands ? "true" : "false", kodak_layout ? "true" : "false",
+           br.n_band_tokens,
            br.snr_ok ? "true" : "false",
            mr.logits_finite ? "true" : "false",
            mr.logit_min, mr.logit_max, mr.logit_mean, mr.mean_token_logprob,
@@ -3348,7 +3357,9 @@ static void print_usage(const char *prog)
            "             [--repeat-window N] [--repeat-penalty F] [--frequency-penalty F]\n"
            "             [--ngram-ban N] [--drift-clip F] [--drift-interval N]\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
-           "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
+           "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n"
+           "             [--audio-bands|--no-audio-bands] [--kodak-layout|--no-kodak-layout]\n"
+           "             %s --audio-tokens-wav <in.wav> [--audio-tokens-out <tok.bin>] (standalone audio tokens)\n", prog, prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
            "             [--bitball-group-size G] [--bitball-threshold-ratio R] [--bitball-repeats N] [--bitball-batch N]\n"
            "             %s --eval-bitball <out.wbb> [--val <val.txt>] [--bitball-repeats N] [--bitball-batch N]\n", prog, prog);
@@ -6292,6 +6303,10 @@ int main(int argc, char **argv)
     bool   spec_mtp         = false;
     bool   omni_vocab       = false;
     bool   zephyr_selftest  = false;
+    bool   audio_bands_cli  = true;
+    bool   kodak_layout_cli = true;
+    const char *audio_tokens_wav = NULL;
+    const char *audio_tokens_out = NULL;
     bool   plato_key_selftest = false;
     const char *absorb_mother_seed_path = NULL;
     uint32_t absorb_row_offset = 0u;
@@ -7070,6 +7085,12 @@ int main(int argc, char **argv)
             omni_min_snr_db = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
+        else if (strcmp(argv[i], "--audio-bands") == 0)                  audio_bands_cli = true;
+        else if (strcmp(argv[i], "--no-audio-bands") == 0)               audio_bands_cli = false;
+        else if (strcmp(argv[i], "--kodak-layout") == 0)                 kodak_layout_cli = true;
+        else if (strcmp(argv[i], "--no-kodak-layout") == 0)              kodak_layout_cli = false;
+        else if (strcmp(argv[i], "--audio-tokens-wav") == 0 && i + 1 < argc) audio_tokens_wav = argv[++i];
+        else if (strcmp(argv[i], "--audio-tokens-out") == 0 && i + 1 < argc) audio_tokens_out = argv[++i];
         else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
         else if (strcmp(argv[i], "--absorb-mother-seed") == 0 && i + 1 < argc) absorb_mother_seed_path = argv[++i];
         else if (strcmp(argv[i], "--absorb-row-offset") == 0 && i + 1 < argc) absorb_row_offset = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -10967,9 +10988,53 @@ int main(int argc, char **argv)
         return (rep.needle_page_hit_topk && rep.crc_all_valid) ? 0 : 1;
     }
 
+    if (audio_tokens_wav) {
+        size_t flen = 0u;
+        uint8_t *fb = read_entire_file(audio_tokens_wav, &flen);
+        if (!fb) {
+            fprintf(stderr, "ERROR: cannot read %s\n", audio_tokens_wav);
+            return 1;
+        }
+        WuBuZephyrCfg zc;
+        wubu_zephyr_default_cfg(&zc);
+        zc.audio_bands = audio_bands_cli;
+        zc.kodak_layout = kodak_layout_cli;
+        WuBuOmniBridgeCfg bcfg;
+        wubu_omni_bridge_default_cfg(&bcfg, 256u);
+        bcfg.audio_bands = audio_bands_cli;
+        bcfg.kodak_layout = kodak_layout_cli;
+        uint32_t tokens[8192];
+        WuBuOmniBridgeReport br;
+        int n = wubu_omni_wav_to_tokens(&bcfg, &zc, fb, flen, 256u,
+                                        tokens, 8192u, &br);
+        free(fb);
+        if (n <= 0) {
+            fprintf(stderr, "ERROR: audio tokenization failed for %s\n",
+                    audio_tokens_wav);
+            return 1;
+        }
+        FILE *out = stdout;
+        if (audio_tokens_out) {
+            out = fopen(audio_tokens_out, "wb");
+            if (!out) {
+                fprintf(stderr, "ERROR: cannot write %s\n", audio_tokens_out);
+                return 1;
+            }
+        }
+        for (int i = 0; i < n; i++) fputc((int)(tokens[i] & 0xFFu), out);
+        if (audio_tokens_out) fclose(out);
+        fprintf(stderr, "[WuBu AudioTokens] n=%d band_tokens=%u snr=%.2f "
+                "corr=%.6f audio_bands=%d kodak_layout=%d\n",
+                n, br.n_band_tokens, br.zephyr_snr_db, br.zephyr_corr,
+                (int)audio_bands_cli, (int)kodak_layout_cli);
+        return 0;
+    }
+
     if (zephyr_selftest) {
         WuBuZephyrCfg zc;
         wubu_zephyr_default_cfg(&zc);
+        zc.audio_bands = audio_bands_cli;
+        zc.kodak_layout = kodak_layout_cli;
         size_t n_samp = (size_t)((float)zc.sample_rate * zc.duration_secs + 0.5f);
         float *ref = (float *)calloc(n_samp, sizeof(float));
         float *rec = (float *)calloc(n_samp, sizeof(float));
@@ -10981,16 +11046,35 @@ int main(int argc, char **argv)
                              0.25 * sin(2.0 * 3.141592653589793 * 880.0 * t) +
                              0.15 * sin(2.0 * 3.141592653589793 * 1760.0 * t));
         }
-        size_t nw = 0u;
-        WuBuZephyrHeader hdr;
-        int rc_e = wubu_zephyr_encode_rgb(&zc, ref, n_samp, tile);
-        int rc_h = wubu_zephyr_read_header(tile, zc.res, zc.header_h, zc.peak_bar_w, &hdr);
-        int rc_d = wubu_zephyr_decode_rgb(&zc, tile, rec, n_samp, &nw);
-        double snr = wubu_zephyr_snr_db(ref, rec, nw);
-        printf("[WuBuZephyr] res=%u sr=%u n_fft=%u hdr_valid=%d peak=%.4f snr_db=%.2f\n",
-               zc.res, hdr.sample_rate, hdr.n_fft, (int)hdr.valid, hdr.peak_amp, snr);
+        int ok = 1;
+        for (int arm = 0; arm < 2; arm++) {
+            WuBuZephyrCfg c = zc;
+            c.kodak_layout = (arm == 1);
+            size_t nw = 0u;
+            WuBuZephyrHeader hdr;
+            int rc_e = wubu_zephyr_encode_rgb(&c, ref, n_samp, tile);
+            int rc_h = wubu_zephyr_read_header(tile, c.res, c.header_h, c.peak_bar_w, &hdr);
+            int rc_d = wubu_zephyr_decode_rgb(&c, tile, rec, n_samp, &nw);
+            double snr = wubu_zephyr_snr_db(ref, rec, nw);
+            double corr = wubu_zephyr_corr(ref, rec, nw);
+            printf("[WuBuZephyr] layout=%s res=%u sr=%u n_fft=%u hdr_valid=%d "
+                   "peak=%.4f snr_db=%.2f corr=%.6f\n",
+                   arm ? "kodak" : "bitstream", c.res, hdr.sample_rate,
+                   hdr.n_fft, (int)hdr.valid, hdr.peak_amp, snr, corr);
+            if (rc_e != 0 || rc_h != 0 || rc_d != 0 || !hdr.valid || !(snr > 15.0))
+                ok = 0;
+        }
+        float be[5] = { 0 }, bn[5] = { 0 };
+        if (wubu_zephyr_band_energies(&zc, ref, n_samp, be, bn) == 0) {
+            printf("[WuBuZephyr] bands e=[%.4f %.4f %.4f %.4f %.4f] "
+                   "norm=[%.3f %.3f %.3f %.3f %.3f]\n",
+                   be[0], be[1], be[2], be[3], be[4],
+                   bn[0], bn[1], bn[2], bn[3], bn[4]);
+        } else {
+            ok = 0;
+        }
         free(ref); free(rec); free(tile);
-        return (rc_e == 0 && rc_h == 0 && rc_d == 0 && hdr.valid && snr > 15.0) ? 0 : 1;
+        return ok ? 0 : 1;
     }
 
     if (quantize_bitball_in && quantize_bitball_out) {
@@ -11430,7 +11514,8 @@ int main(int argc, char **argv)
         if (omni_wav_path || omni_rgb_path) {
             int rc = run_omni_bridge(&m, omni_wav_path, omni_rgb_path,
                                      omni_patch_size, omni_quant_levels,
-                                     omni_gen_tokens, omni_min_snr_db);
+                                     omni_gen_tokens, omni_min_snr_db,
+                                     audio_bands_cli, kodak_layout_cli);
             wubu_free(&m);
             return rc;
         }
