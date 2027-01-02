@@ -416,7 +416,7 @@ static void test_model_huginn_split(void)
     wubu_free(&m);
 }
 
-static void test_model_huginn_fail_closed(void)
+static void test_model_huginn_unsupported_autooff(void)
 {
     WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
     cfg.n_layers = 2u;
@@ -424,7 +424,8 @@ static void test_model_huginn_fail_closed(void)
     cfg.huginn = 1u;
     WuBuModel m;
     memset(&m, 0, sizeof(m));
-    CHECK(wubu_init(&m, &cfg, 42u) != 0, "huginn 2L fails closed");
+    CHECK(wubu_init(&m, &cfg, 42u) == 0 && m.huginn_active == 0u,
+          "huginn 2L auto-off per ALL_DESIGNS_ON (n_layers<3)");
     wubu_free(&m);
 
     cfg = wubu_preset(WUBU_SCALE_TINY);
@@ -432,7 +433,8 @@ static void test_model_huginn_fail_closed(void)
     cfg.n_loops = 1u;
     cfg.huginn = 1u;
     memset(&m, 0, sizeof(m));
-    CHECK(wubu_init(&m, &cfg, 42u) != 0, "huginn loops=1 fails closed");
+    CHECK(wubu_init(&m, &cfg, 42u) == 0 && m.huginn_active == 0u,
+          "huginn loops=1 auto-off per ALL_DESIGNS_ON (n_loops<2)");
     wubu_free(&m);
 
     cfg = wubu_preset(WUBU_SCALE_TINY);
@@ -454,7 +456,7 @@ int main(void)
     test_stop_gradient_fd();
     test_plan_detached_count_matches_protocol();
     test_model_huginn_split();
-    test_model_huginn_fail_closed();
+    test_model_huginn_unsupported_autooff();
 
     printf("test_huginn: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
