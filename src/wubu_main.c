@@ -6275,6 +6275,8 @@ int main(int argc, char **argv)
     bool   riem_adam          = false;
     bool   riem_embed_adam    = false;
     bool   riem_embed_adam_off = false;
+    bool   riem_adam_matrices = false;
+    bool   riem_adam_matrices_off = false;
     bool   geo_audit          = false;
     uint32_t geo_audit_every  = 0u;
     bool   has_geo_audit_every = false;
@@ -8116,6 +8118,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
         else if (strcmp(argv[i], "--riem-embed-adam") == 0)         riem_embed_adam = true;
         else if (strcmp(argv[i], "--no-riem-embed-adam") == 0)      riem_embed_adam_off = true;
+        else if (strcmp(argv[i], "--riem-adam-matrices") == 0)      riem_adam_matrices = true;
+        else if (strcmp(argv[i], "--no-riem-adam-matrices") == 0)   riem_adam_matrices_off = true;
         else if (strcmp(argv[i], "--geo-audit") == 0)              geo_audit = true;
         else if (strcmp(argv[i], "--block-probe") == 0)            block_probe = true;
         else if (strcmp(argv[i], "--block-probe-steps") == 0 && i + 1 < argc) {
@@ -9763,6 +9767,8 @@ int main(int argc, char **argv)
             if (has_product_euc_curv)    cfg.product_euc_curv     = product_euc_curv;
             if (riem_embed_adam)         cfg.riem_embed_adam      = 1u;
             if (riem_embed_adam_off)     cfg.riem_embed_adam      = 0u;
+            if (riem_adam_matrices)      cfg.riem_adam_matrices   = 1u;
+            if (riem_adam_matrices_off)  cfg.riem_adam_matrices   = 0u;
             if (geo_audit)               cfg.geo_audit            = 1u;
             if (has_geo_audit_every)     cfg.geo_audit_every      = geo_audit_every;
             if (has_geo_audit_tol)       cfg.geo_audit_tol        = (float)geo_audit_tol;

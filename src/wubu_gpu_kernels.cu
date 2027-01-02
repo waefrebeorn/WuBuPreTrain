@@ -6527,6 +6527,7 @@ struct WuBuGpuTrainer {
     unsigned char *d_tmask;   /* T * F magnitude mask when ffn_topk is active */
     uint32_t opt_type;
     int riem_embed_adam;
+    int riem_adam_matrices;
     double riem_c;
     /* conformal LR damping + boundary-invariant tangent clip (WuBuMath) */
     int conformal_lr_on;
@@ -10138,6 +10139,10 @@ extern "C" int wubu_cuda_trainer_config_supported(const WuBuConfig *cfg,
         why = "tied or factorised LM head unsupported by CUDA trainer";
     } else if (cfg->riem_embed_adam != 0u && cfg->d_model > WUBU_RIEM_ROW_MAX_D) {
         why = "riem_embed_adam row width exceeds CUDA trainer limit";
+    } else if (cfg->riem_adam_matrices != 0u &&
+               (cfg->d_model > WUBU_RIEM_ROW_MAX_D ||
+                cfg->d_ff > WUBU_RIEM_ROW_MAX_D)) {
+        why = "riem_adam_matrices row width exceeds CUDA trainer limit";
     } else if (cfg->head_gate != 0u || cfg->value_res != 0u ||
                cfg->res_scale != 0u) {
         why = "head gate / value residual / layer scale unsupported by CUDA trainer";
@@ -10541,6 +10546,7 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->d_bn_pre = NULL;
 
     tr->riem_embed_adam = (m->cfg.riem_embed_adam != 0u) ? 1 : 0;
+    tr->riem_adam_matrices = (m->cfg.riem_adam_matrices != 0u) ? 1 : 0;
     tr->riem_c = (m->cfg.c_min_base > 0.0f) ? (double)m->cfg.c_min_base : 0.05;
     {
         int ep_e = (m->cfg.euclidparam_embed != 0u) ? 1 : 0;
@@ -11181,25 +11187,44 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
                                    tr->off_layers - tr->off_emb, clip_scale, beta1,
                                    beta2, inv_bc2, step_lr, eps, 1.0, 0) != 0)
         return -1;
+    const int riem_mat = (tr->riem_adam_matrices != 0) ? 1 : 0;
     for (size_t l = 0; l < tr->L; l++) {
         size_t base = tr->off_layers + l * tr->layer_stride;
+        const double c_layer = tr->curve[l];
+        const double c_attn = tr->curve_attn[l];
         if (wubu_cuda_adamw_seg(tr, active_grad, base, tr->lo_w_in,
                                 clip_scale, beta1, beta2, inv_bc2, step_lr,
                                 eps, 1.0, 0) != 0) return -1;
-        if (!use_muon && !use_mp2s &&
-            wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_in,
+        if (!use_muon && !use_mp2s) {
+            if (riem_mat) {
+                if (wubu_cuda_riem_adamw_rows(tr, active_grad,
+                                              base + tr->lo_w_in, 2u * tr->D, tr->D,
+                                              c_layer, lr * mup_width_scale,
+                                              beta1, beta2, inv_bc1, inv_bc2,
+                                              eps, ac.weight_decay, clip_scale) != 0)
+                    return -1;
+            } else if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_in,
                                 tr->lo_b_decay - tr->lo_w_in, clip_scale,
                                 beta1, beta2, inv_bc2, step_lr_w, eps,
                                 wd_mul, do_wd) != 0) return -1;
+        }
         if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_b_decay,
                                 tr->lo_w_out - tr->lo_b_decay, clip_scale,
                                 beta1, beta2, inv_bc2, step_lr, eps,
                                 1.0, 0) != 0) return -1;
-        if (!use_muon && !use_mp2s &&
-            wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_out,
+        if (!use_muon && !use_mp2s) {
+            if (riem_mat) {
+                if (wubu_cuda_riem_adamw_rows(tr, active_grad,
+                                              base + tr->lo_w_out, tr->D, tr->D,
+                                              c_layer, lr * mup_width_scale,
+                                              beta1, beta2, inv_bc1, inv_bc2,
+                                              eps, ac.weight_decay, clip_scale) != 0)
+                    return -1;
+            } else if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_out,
                                 tr->lo_alpha_c - tr->lo_w_out, clip_scale,
                                 beta1, beta2, inv_bc2, step_lr_w, eps,
                                 wd_mul, do_wd) != 0) return -1;
+        }
         if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_alpha_c, 1u,
                                 clip_scale, beta1, beta2, inv_bc2, step_lr,
                                 eps, 1.0, 0) != 0) return -1;
@@ -11207,11 +11232,29 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
                                 tr->lo_w_gate - tr->lo_ln2, clip_scale,
                                 beta1, beta2, inv_bc2, step_lr, eps,
                                 1.0, 0) != 0) return -1;
-        if (!use_muon && !use_mp2s &&
-            wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_gate,
+        if (!use_muon && !use_mp2s) {
+            if (riem_mat) {
+                if (wubu_cuda_riem_adamw_rows(tr, active_grad,
+                                              base + tr->lo_w_gate, tr->F, tr->D,
+                                              c_layer, lr * mup_width_scale,
+                                              beta1, beta2, inv_bc1, inv_bc2,
+                                              eps, ac.weight_decay, clip_scale) != 0 ||
+                    wubu_cuda_riem_adamw_rows(tr, active_grad,
+                                              base + tr->lo_w_up, tr->F, tr->D,
+                                              c_layer, lr * mup_width_scale,
+                                              beta1, beta2, inv_bc1, inv_bc2,
+                                              eps, ac.weight_decay, clip_scale) != 0 ||
+                    wubu_cuda_riem_adamw_rows(tr, active_grad,
+                                              base + tr->lo_w_down, tr->D, tr->F,
+                                              c_layer, lr * mup_width_scale,
+                                              beta1, beta2, inv_bc1, inv_bc2,
+                                              eps, ac.weight_decay, clip_scale) != 0)
+                    return -1;
+            } else if (wubu_cuda_adamw_seg(tr, active_grad, base + tr->lo_w_gate,
                                 tr->lo_w_down + tr->D * tr->F - tr->lo_w_gate,
                                 clip_scale, beta1, beta2, inv_bc2, step_lr_w,
                                 eps, wd_mul, do_wd) != 0) return -1;
+        }
         /* Optional attention / DeltaNet-2 parameter tail, in exact layout
          * order (mirrors wubu_model_adamw_update). Skipping it left the
          * feature heads frozen on device. */
@@ -11224,7 +11267,14 @@ static int wubu_cuda_trainer_step_impl(WuBuGpuTrainer *tr,
                                         step_lr, eps, 1.0, 0) != 0) return -1;
                 pos += tr->D;
                 const size_t attn_w_len = tr->lo_alpha_c_attn - pos;
-                if (wubu_cuda_adamw_seg(tr, active_grad, base + pos, attn_w_len,
+                if (riem_mat) {
+                    if (wubu_cuda_riem_adamw_rows(tr, active_grad, base + pos,
+                                                  4u * tr->D, tr->D, c_attn,
+                                                  lr * mup_width_scale, beta1,
+                                                  beta2, inv_bc1, inv_bc2, eps,
+                                                  ac.weight_decay, clip_scale) != 0)
+                        return -1;
+                } else if (wubu_cuda_adamw_seg(tr, active_grad, base + pos, attn_w_len,
                                         clip_scale, beta1, beta2, inv_bc2,
                                         step_lr_w, eps, wd_mul, do_wd) != 0)
                     return -1;
