@@ -47,7 +47,12 @@ The module builds directly on existing primitives:
    (`adv_scale`, `advantage_eps`).
 4. **Blended objective** — the geodesic weight-space term (`geo_weight`) and
    the logit KL term (`kl_weight`) are combined per step, with warmup+cosine
-   learning rate and a ball-interior guard on every Adam commit.
+   learning rate and a ball-interior guard on every Adam commit. When the
+   all-design ball-VAE + geodesic readout pushes the shared token table to the
+   `bn2_max` boundary, the guard projects the offending embedding rows back
+   inside the interior ball and keeps the rest of the update instead of
+   discarding the whole step (which used to freeze the run and leak the
+   rejected candidate norm into `max_bn2`).
 5. **Rollback paths** — two independent bit-exact snapshots protect the best
    measured state. The pre-merge weights are snapshotted before donor
    grafting; if held-out BPC regresses past `rollback_bpc_tol`, the snapshot
