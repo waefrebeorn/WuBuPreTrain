@@ -79,6 +79,7 @@ MANIFEST = {
         "wubu_block_probe.h",
         "wubu_byte_patch.h",
         "wubu_cabac.h",
+        "wubu_ckpt_shard.h",
         "wubu_cli_wiring.h",
         "wubu_codec.h",
         "wubu_complex_block.h",
@@ -366,6 +367,7 @@ MANIFEST = {
         "FP",
         "ES",
         "ET",
+        "FQ",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},

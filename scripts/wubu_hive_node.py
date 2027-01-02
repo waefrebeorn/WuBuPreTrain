@@ -99,6 +99,156 @@ def sha256_file(path: str | os.PathLike[str]) -> str:
     return digest.hexdigest()
 
 
+# --------------------------------------------------------------------------
+# Shard transport (ARCHITECTURE.md "Model Shard Distribution")
+# --------------------------------------------------------------------------
+# The Merkle math is the owner's WuBuCore PennyChain scheme: leaf hashes are
+# lowercase hex, a pair is sha256(hex_left || hex_right), odd nodes promote and
+# an empty tree roots to sha256("empty").  The C helper in src/wubu_ckpt_shard.c
+# implements the identical tree; the Python copy is used for proof checks and
+# for verification when no binary is available.
+
+SHARD_SCHEME = "wubu.ckpt.shard.manifest"
+DEFAULT_SHARD_BYTES = 64 * 1024 * 1024
+
+
+def shard_hash_pair(left: str, right: str) -> str:
+    return hashlib.sha256((left + right).encode("ascii")).hexdigest()
+
+
+def shard_merkle_root(leaf_hex: list[str]) -> str:
+    if not leaf_hex:
+        return hashlib.sha256(b"empty").hexdigest()
+    level = list(leaf_hex)
+    while len(level) > 1:
+        nxt: list[str] = []
+        for i in range(0, len(level), 2):
+            if i + 1 < len(level):
+                nxt.append(shard_hash_pair(level[i], level[i + 1]))
+            else:
+                nxt.append(level[i])
+        level = nxt
+    return level[0]
+
+
+def shard_merkle_proof(leaf_hex: list[str], index: int) -> list[dict[str, str]]:
+    level = list(leaf_hex)
+    idx = index
+    proof: list[dict[str, str]] = []
+    while len(level) > 1:
+        has_sibling = (idx % 2 == 0 and idx + 1 < len(level)) or (idx % 2 == 1)
+        if has_sibling:
+            sibling = idx ^ 1
+            proof.append({"side": "R" if idx % 2 == 0 else "L",
+                          "hash": level[sibling]})
+        nxt: list[str] = []
+        for i in range(0, len(level), 2):
+            if i + 1 < len(level):
+                nxt.append(shard_hash_pair(level[i], level[i + 1]))
+            else:
+                nxt.append(level[i])
+        level = nxt
+        idx //= 2
+    return proof
+
+
+def shard_verify_proof(leaf_hex: str, index: int, count: int,
+                       proof: list[dict[str, str]], root_hex: str) -> bool:
+    if count <= 0 or index < 0 or index >= count or not isinstance(proof, list):
+        return False
+    if len(leaf_hex) != 64 or len(root_hex) != 64:
+        return False
+    cur = leaf_hex
+    n = count
+    idx = index
+    used = 0
+    while n > 1:
+        has_sibling = (idx % 2 == 0 and idx + 1 < n) or (idx % 2 == 1)
+        if has_sibling:
+            if used >= len(proof):
+                return False
+            step = proof[used]
+            if not isinstance(step, dict):
+                return False
+            sib = str(step.get("hash", ""))
+            side = str(step.get("side", ""))
+            if len(sib) != 64 or side not in ("L", "R"):
+                return False
+            cur = shard_hash_pair(cur, sib) if side == "R" else shard_hash_pair(sib, cur)
+            used += 1
+        n = (n + 1) // 2
+        idx //= 2
+    return used == len(proof) and cur == root_hex
+
+
+def manifest_has_shards(manifest: Any) -> bool:
+    return isinstance(manifest, dict) and isinstance(manifest.get("shards"), list) \
+        and len(manifest["shards"]) > 0
+
+
+def verify_manifest_shards(manifest: dict[str, Any]) -> bool:
+    """Validate the ordered shard list, Merkle root and every leaf proof."""
+    shards = manifest.get("shards")
+    if not isinstance(shards, list) or not shards:
+        return False
+    count = int(manifest.get("shard_count", len(shards)))
+    root = str(manifest.get("shard_merkle_root", ""))
+    if count != len(shards) or len(root) != 64:
+        return False
+    leaves: list[str] = []
+    for i, shard in enumerate(shards):
+        if not isinstance(shard, dict):
+            return False
+        if int(shard.get("index", i)) != i:
+            return False
+        sha = str(shard.get("sha256", ""))
+        if len(sha) != 64:
+            return False
+        leaves.append(sha)
+    if shard_merkle_root(leaves) != root:
+        return False
+    for i, shard in enumerate(shards):
+        proof = shard.get("proof")
+        if not isinstance(proof, list) or not proof:
+            return False
+        if not shard_verify_proof(str(shard["sha256"]), i, count, proof, root):
+            return False
+    return True
+
+
+def run_shard_verify(binary: str | os.PathLike[str],
+                     manifest_path: str | os.PathLike[str],
+                     shard_dir: str | os.PathLike[str],
+                     out_path: str | os.PathLike[str]) -> tuple[bool, str]:
+    """Run the C11 shard verifier; fail closed when the binary is missing."""
+    if not binary or not os.path.isfile(str(binary)):
+        return False, f"wubu shard verifier binary missing: {binary}"
+    cmd = [str(binary), "--shard-verify", str(manifest_path),
+           "--shard-dir", str(shard_dir), "--shard-out", str(out_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+
+
+def run_shard_split(binary: str | os.PathLike[str], checkpoint: str,
+                    shard_bytes: int, shard_dir: Path,
+                    manifest_path: Path) -> dict[str, Any] | None:
+    """Split a checkpoint with the C11 helper and return its shard manifest."""
+    if not binary or not os.path.isfile(str(binary)):
+        return None
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [str(binary), "--shard-split", checkpoint,
+           "--shard-bytes", str(shard_bytes),
+           "--shard-dir", str(shard_dir),
+           "--shard-manifest", str(manifest_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0 or not manifest_path.is_file():
+        return None
+    try:
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def _read_ckpt_header(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Read only the self-describing KV header (no tensor payload)."""
     with open(path, "rb") as handle:
@@ -446,14 +596,18 @@ def _peer_name(key: str) -> str | None:
 
 
 def discover_peer_keys(keys: Iterable[str]) -> dict[str, dict[str, list[str]]]:
-    """Group hub keys into per-peer checkpoints / validations / manifests."""
+    """Group hub keys into per-peer checkpoints / validations / manifests / shards."""
     peers: dict[str, dict[str, list[str]]] = {}
     for key in keys:
         peer = _peer_name(key)
         if peer is None:
             continue
         bucket = peers.setdefault(peer, {"checkpoints": [], "validations": [],
-                                          "manifests": []})
+                                          "manifests": [], "shards": []})
+        parts = Path(key).parts
+        if len(parts) >= 4 and parts[2] == "shards":
+            bucket["shards"].append(key)
+            continue
         name = Path(key).name.lower()
         if name.endswith(".wubu"):
             bucket["checkpoints"].append(key)
@@ -464,29 +618,124 @@ def discover_peer_keys(keys: Iterable[str]) -> dict[str, dict[str, list[str]]]:
     return peers
 
 
-def fetch_peers(hub: HiveHub, workdir: Path) -> dict[str, dict[str, Any]]:
+def _verified_shard_download(hub: HiveHub, key: str, dest: Path,
+                             size: int, sha: str,
+                             stats: dict[str, int]) -> bool:
+    """Download one shard unless a verified local copy already exists."""
+    if dest.is_file():
+        try:
+            if dest.stat().st_size == size and sha256_file(dest) == sha:
+                stats["shards_skipped"] += 1
+                stats["bytes_skipped"] += size
+                return True
+        except OSError:
+            pass
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    if not hub.download_file(key, tmp):
+        return False
+    ok = False
+    try:
+        ok = tmp.stat().st_size == size and sha256_file(tmp) == sha
+    except OSError:
+        ok = False
+    if not ok:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+    os.replace(tmp, dest)
+    stats["shards_downloaded"] += 1
+    stats["bytes_downloaded"] += size
+    return True
+
+
+def fetch_sharded_checkpoint(hub: HiveHub, workdir: Path, manifest: dict[str, Any],
+                             manifest_path: Path, peer: str,
+                             binary: str | None,
+                             stats: dict[str, int]) -> str:
+    """Verify and reassemble a sharded checkpoint; resume from verified shards."""
+    if not verify_manifest_shards(manifest):
+        raise HiveHubError(f"peer {peer}: shard manifest root/proof invalid")
+    shard_dir = workdir / "peers" / peer / "shards"
+    for shard in manifest["shards"]:
+        key = str(shard.get("key", ""))
+        if not key:
+            raise HiveHubError(f"peer {peer}: shard entry missing key")
+        dest = workdir / key
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not _verified_shard_download(hub, key, dest, int(shard["bytes"]),
+                                        str(shard["sha256"]), stats):
+            raise HiveHubError(f"peer {peer}: shard rejected {key}")
+    checkpoint_key = str(manifest.get("checkpoint_key")
+                         or f"peers/{peer}/wubu.wubu")
+    out_path = workdir / checkpoint_key
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ok, message = run_shard_verify(binary, manifest_path, shard_dir, out_path)
+    if not ok:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+        raise HiveHubError(f"peer {peer}: C shard verifier rejected: {message}")
+    expected = str(manifest.get("file_sha256") or manifest.get("sha256") or "")
+    legacy = str(manifest.get("sha256") or "")
+    got = sha256_file(out_path)
+    if expected and got != expected:
+        out_path.unlink(missing_ok=True)
+        raise HiveHubError(f"peer {peer}: reassembled sha mismatch {got} != {expected}")
+    if legacy and got != legacy:
+        out_path.unlink(missing_ok=True)
+        raise HiveHubError(f"peer {peer}: unsharded manifest sha mismatch")
+    return str(out_path)
+
+
+def fetch_peers(hub: HiveHub, workdir: Path,
+                binary: str | None = None) -> dict[str, dict[str, Any]]:
     """Download every peer's checkpoints and validation files into workdir."""
     peers = discover_peer_keys(hub.list_keys("peers/"))
     fetched: dict[str, dict[str, Any]] = {}
+    if binary is None:
+        candidate = REPO_ROOT / "wubu_fast"
+        binary = str(candidate) if candidate.is_file() else None
     for name in sorted(peers):
         bucket = peers[name]
         entry: dict[str, Any] = {"checkpoints": [], "validations": [],
-                                 "manifest": None}
-        for key in bucket["checkpoints"]:
-            dest = workdir / key
-            if hub.download_file(key, dest):
-                entry["checkpoints"].append({"key": key, "path": str(dest), "peer": name})
-        for key in bucket["validations"]:
-            dest = workdir / key
-            if hub.download_file(key, dest):
-                entry["validations"].append({"key": key, "path": str(dest), "peer": name})
+                                 "manifest": None, "manifest_path": None,
+                                 "shards": {"shards_downloaded": 0,
+                                            "shards_skipped": 0,
+                                            "bytes_downloaded": 0,
+                                            "bytes_skipped": 0}}
         for key in bucket["manifests"]:
             dest = workdir / key
             if hub.download_file(key, dest):
+                entry["manifest_path"] = str(dest)
                 try:
                     entry["manifest"] = json.loads(dest.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     entry["manifest"] = None
+        manifest = entry["manifest"]
+        if manifest_has_shards(manifest):
+            try:
+                ckpt = fetch_sharded_checkpoint(
+                    hub, workdir, manifest, Path(entry["manifest_path"]), name,
+                    binary, entry["shards"])
+                entry["checkpoints"].append(
+                    {"key": str(manifest.get("checkpoint_key")
+                                or f"peers/{name}/wubu.wubu"),
+                     "path": ckpt, "peer": name, "sharded": True})
+            except (HiveHubError, OSError, ValueError) as exc:
+                entry["checkpoint_error"] = str(exc)
+                print(f"[hive] {exc}", file=sys.stderr)
+        else:
+            for key in bucket["checkpoints"]:
+                dest = workdir / key
+                if hub.download_file(key, dest):
+                    entry["checkpoints"].append({"key": key, "path": str(dest), "peer": name})
+        for key in bucket["validations"]:
+            dest = workdir / key
+            if hub.download_file(key, dest):
+                entry["validations"].append({"key": key, "path": str(dest), "peer": name})
         fetched[name] = entry
     return fetched
 
@@ -917,9 +1166,45 @@ def run_training_with_gpu_fallback(stream_cmd: list[str], wubu_cmd: list[str],
 # Publish
 # --------------------------------------------------------------------------
 
+def upload_shards(hub: HiveHub, node: str, checkpoint: str,
+                  shard_bytes: int, binary: str | None) -> dict[str, Any]:
+    """Split the checkpoint with the C11 helper and upload each shard."""
+    if not shard_bytes or shard_bytes <= 0 or not binary:
+        return {}
+    tmpdir = Path(tempfile.mkdtemp(prefix="wubu_shards_"))
+    try:
+        split = run_shard_split(binary, checkpoint, shard_bytes, tmpdir,
+                                tmpdir / "shard_manifest.json")
+        if not split or not isinstance(split.get("shards"), list):
+            return {}
+        shards: list[dict[str, Any]] = []
+        for entry in split["shards"]:
+            name = str(entry.get("name", ""))
+            if not name:
+                return {}
+            key = f"peers/{node}/shards/{name}"
+            hub.put_file(key, tmpdir / name,
+                         message=f"wubu hive: {node} shard {name}")
+            shard = dict(entry)
+            shard["key"] = key
+            shards.append(shard)
+        return {
+            "shard_scheme": str(split.get("schema", SHARD_SCHEME)),
+            "shard_bytes": split.get("shard_bytes"),
+            "shard_count": split.get("shard_count"),
+            "shard_merkle_root": split.get("shard_merkle_root"),
+            "file_sha256": split.get("file_sha256"),
+            "shards": shards,
+        }
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def publish_checkpoint(hub: HiveHub, node: str, checkpoint: str,
                        score: dict[str, Any], union_val: Path,
-                       share_val: bool = True) -> dict[str, Any]:
+                       share_val: bool = True,
+                       shard_bytes: int = DEFAULT_SHARD_BYTES,
+                       binary: str | None = None) -> dict[str, Any]:
     manifest = {
         "schema": "wubu.hive.peer.manifest",
         "node": node,
@@ -934,6 +1219,12 @@ def publish_checkpoint(hub: HiveHub, node: str, checkpoint: str,
         "sha256": score.get("sha256"),
         "bytes": score.get("bytes"),
     }
+    if binary is None:
+        candidate = REPO_ROOT / "wubu_fast"
+        binary = str(candidate) if candidate.is_file() else None
+    manifest["file_sha256"] = score.get("sha256") or sha256_file(checkpoint)
+    shard_fields = upload_shards(hub, node, checkpoint, shard_bytes, binary)
+    manifest.update(shard_fields)
     hub.put_file(f"peers/{node}/wubu.wubu", checkpoint,
                  message=f"wubu hive: {node} bpc={score.get('bpc')}")
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
@@ -973,7 +1264,7 @@ def run_cycle(args: argparse.Namespace) -> int:
     hub = HiveHub(args.repo, local_dir=args.local_dir, token=args.token)
     report["hub"] = hub.kind()
 
-    fetched = fetch_peers(hub, workdir)
+    fetched = fetch_peers(hub, workdir, binary=binary)
     local_vals = []
     if not args.no_local_val:
         local_vals = [str(repo_root / "data" / name)
@@ -1126,7 +1417,9 @@ def run_cycle(args: argparse.Namespace) -> int:
     if improved and not args.no_publish:
         report["published_manifest"] = publish_checkpoint(
             hub, args.node, str(next_ckpt), new_score, union_val,
-            share_val=not args.no_share_val)
+            share_val=not args.no_share_val,
+            shard_bytes=getattr(args, "shard_bytes", DEFAULT_SHARD_BYTES),
+            binary=binary)
         report["published"] = True
 
     with open(workdir / "cycle_report.json", "w", encoding="utf-8") as handle:
@@ -1193,6 +1486,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(default) or the Euclidean arithmetic control")
     ap.add_argument("--merge-alpha", dest="merge_alpha", type=float, default=0.5,
                     help="weight placed on the peer checkpoint in the blend")
+    ap.add_argument("--shard-bytes", type=int, default=DEFAULT_SHARD_BYTES,
+                    help="checkpoint shard size in bytes (0 disables shard publish/fetch)")
     return ap
 
 

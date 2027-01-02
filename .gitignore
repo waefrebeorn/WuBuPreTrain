@@ -124,3 +124,7 @@ test_audio_bands_kodak
 test_audio_bands_kodak_san
 test_audio_bands_kodak_ubsan
 test_audio_bands_kodak_tsan
+test_ckpt_shard
+test_ckpt_shard_san
+test_ckpt_shard_ubsan
+test_ckpt_shard_tsan

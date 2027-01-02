@@ -1,5 +1,7 @@
 
 
+- 2027-01-02: G2 checkpoint shard transport lands: `wubu_fast --shard-split/--shard-verify` (64 MiB default, WuBuCore SHA-256 + PennyChain Merkle root, ordered shard list and leaf proofs in the hive manifest); the hive node verifies each shard before commit, rejects corrupt shards 100% and resumes an interrupted transfer without re-fetching verified shards — [`docs/HIVE_NODE.md`](docs/HIVE_NODE.md).
+
 - 2027-01-02: The CUDA build now links host helpers called directly by the GPU backend as well as helpers called by device kernels. Trunk integration batches compatible finished changes, retries lanes refused before the checkpoint-loading fix, and preserves registry entries and independent additions during merges.
 
 ## 2027-01-02 CUDA all-on probe, published-best protection, Lorentz FD
