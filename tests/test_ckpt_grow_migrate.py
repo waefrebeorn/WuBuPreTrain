@@ -90,6 +90,54 @@ def _fnv1a(h: int, data: bytes) -> int:
     return h
 
 
+def _pre_aux_fingerprint(kv_raw: list[dict]) -> int:
+    """Python mirror of wubu_config_fingerprint_pre_aux (ball hops that joined
+    the fingerprint before the entail/ball-infonce/ball-flow auxiliary blocks)."""
+    vals = {entry["key"]: entry["value"] for entry in kv_raw}
+
+    def u32(name: str) -> int:
+        return struct.unpack("<I", vals[name])[0]
+
+    def f32(name: str) -> float:
+        return struct.unpack("<f", vals[name])[0]
+
+    h = 14695981039346656037
+    for name in (
+        "n_layers", "d_model", "n_heads", "d_ff", "vocab_size", "ctx_len",
+        "n_loops", "euclidean_mode", "attn_window",
+    ):
+        h = _fnv1a(h, struct.pack("<I", u32(name)))
+    for name in ("ball_hops", "ball_hop_window"):
+        h = _fnv1a(h, struct.pack("<I", u32(name)))
+    for name in ("ball_hop_tau", "ball_hop_geo"):
+        h = _fnv1a(h, struct.pack("<f", f32(name)))
+    for name in (
+        "delta_mem", "delta_rank", "mtp_steps", "mtp_tie_head", "mtp_seq",
+        "ngram_buckets", "patch_size", "mla_rank", "mla_rope_dim", "ssm_mask",
+    ):
+        h = _fnv1a(h, struct.pack("<I", u32(name)))
+    if u32("nested_balls") > 1:
+        h = _fnv1a(h, struct.pack("<I", u32("nested_balls")))
+    if u32("patch_mode") != 0:
+        h = _fnv1a(h, struct.pack("<I", u32("patch_mode")))
+        h = _fnv1a(h, struct.pack("<I", u32("patch_max_bytes")))
+    if f32("patch_ctx_scale") > 0.0:
+        h = _fnv1a(h, struct.pack("<f", f32("patch_ctx_scale")))
+    if u32("curv_moe_experts") > 0:
+        for name in ("curv_moe_experts", "curv_moe_topk", "curv_moe_euclid"):
+            h = _fnv1a(h, struct.pack("<I", u32(name)))
+    if u32("lorentz_readout") != 0:
+        h = _fnv1a(h, struct.pack("<I", u32("lorentz_readout")))
+        h = _fnv1a(h, struct.pack("<f", f32("lorentz_curv")))
+    if (f32("shell_scale") != 1.0 or f32("shell_spread_lambda") > 0.0
+            or u32("shell_schedule_warmup") != 0 or f32("shell_schedule_decay") > 0.0):
+        h = _fnv1a(h, struct.pack("<f", f32("shell_scale")))
+        h = _fnv1a(h, struct.pack("<f", f32("shell_spread_lambda")))
+        h = _fnv1a(h, struct.pack("<I", u32("shell_schedule_warmup")))
+        h = _fnv1a(h, struct.pack("<f", f32("shell_schedule_decay")))
+    return h
+
+
 def _pre_hops_fingerprint(kv_raw: list[dict]) -> int:
     """Python mirror of wubu_config_fingerprint_pre_hops (pre ball_hops fields)."""
     vals = {entry["key"]: entry["value"] for entry in kv_raw}
@@ -194,7 +242,7 @@ _DROP_TENSOR_KEYS = {
 }
 
 
-def _rewrite_without_tensors(raw: bytes, should_drop) -> bytes:
+def _rewrite_without_tensors(raw: bytes, should_drop, drop_kv=()) -> bytes:
     """Independently parse a .wubu file and rebuild it without matching tensors.
 
     This reads the raw header/KV/tensor records instead of going through the C
@@ -239,7 +287,7 @@ def _rewrite_without_tensors(raw: bytes, should_drop) -> bytes:
         raise AssertionError("trailing bytes while parsing checkpoint")
 
     kept = [t for t in tensors if not should_drop(t[0])]
-    new_kvs = [kv for kv in kvs if kv[0] not in _DROP_TENSOR_KEYS]
+    new_kvs = [kv for kv in kvs if kv[0] not in _DROP_TENSOR_KEYS and kv[0] not in drop_kv]
     body = bytearray()
     for key, vtype, value in new_kvs:
         kb = key.encode("utf-8")
@@ -504,22 +552,53 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         self.assertEqual(ev.returncode, 0, (ev.stdout + ev.stderr)[-2000:])
         self.assertIn("OVERALL val", ev.stdout + ev.stderr)
 
-    def test_eval_accepts_pre_aux_losses_fingerprint_checkpoint(self):
-        """An eval-only load of a checkpoint saved before the auxiliary loss
-        fields joined the config fingerprint must load instead of failing
-        closed with -6."""
-        legacy = str(self.dir / "pre_aux.wubu")
-        val = str(self.train)
+    def test_eval_accepts_pre_aux_fingerprint_checkpoint(self):
+        """A checkpoint saved with ball hops but before the auxiliary-loss
+        blocks joined the fingerprint still loads (archived live checkpoints)."""
+        legacy = str(self.dir / "pre_aux_src.wubu")
+        pre_aux = str(self.dir / "pre_aux.wubu")
         cp = self._steps("pre_aux_save", ["--steps", "1", "--save", legacy])
         self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
         info = TOOL.parse_wubu_checkpoint(legacy)
-        pre_aux = _pre_aux_losses_fingerprint(info["_kv_raw"])
-        patched = _patch_u64_kv(Path(legacy).read_bytes(), "cfg_hash", pre_aux)
-        Path(legacy).write_bytes(patched)
+        self.assertTrue(info["healthy"], info["errors"])
+        pre_aux_hash = _pre_aux_fingerprint(info["_kv_raw"])
+        Path(pre_aux).write_bytes(
+            _patch_u64_kv(Path(legacy).read_bytes(), "cfg_hash", pre_aux_hash)
+        )
+        ev = _run(self.binary, ["--eval", pre_aux, "--val", str(self.train)])
+        self.assertEqual(ev.returncode, 0, (ev.stdout + ev.stderr)[-2000:])
+        self.assertIn("OVERALL val", ev.stdout + ev.stderr)
+
+    def test_eval_accepts_pre_shell_fingerprint_checkpoint(self):
+        """Archived pre-hops checkpoints also predate the shell-ladder KVs; the
+        all-on shell defaults must not perturb the legacy fingerprint."""
+        legacy = str(self.dir / "pre_shell_src.wubu")
+        pre_shell = str(self.dir / "pre_shell.wubu")
+        cp = self._steps("pre_shell_save", ["--steps", "1", "--save", legacy])
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
         info = TOOL.parse_wubu_checkpoint(legacy)
-        self.assertTrue(info["healthy"])
-        self.assertEqual(info["kv"].get("cfg_hash"), f"0x{pre_aux:016x}")
-        ev = _run(self.binary, ["--eval", legacy, "--val", val])
+        self.assertTrue(info["healthy"], info["errors"])
+        shell_defaults = {
+            "shell_scale": struct.pack("<f", 1.0),
+            "shell_spread_lambda": struct.pack("<f", 0.0),
+            "shell_schedule_warmup": struct.pack("<I", 0),
+            "shell_schedule_decay": struct.pack("<f", 0.0),
+        }
+        kv_no_shell = []
+        for entry in info["_kv_raw"]:
+            patched = dict(entry)
+            if patched["key"] in shell_defaults:
+                patched["value"] = shell_defaults[patched["key"]]
+            kv_no_shell.append(patched)
+        pre_hops = _pre_hops_fingerprint(kv_no_shell)
+        stripped = _rewrite_without_tensors(
+            Path(legacy).read_bytes(), lambda _name: False, set(shell_defaults)
+        )
+        Path(pre_shell).write_bytes(_patch_u64_kv(stripped, "cfg_hash", pre_hops))
+        info_shell = TOOL.parse_wubu_checkpoint(pre_shell)
+        self.assertTrue(info_shell["healthy"], info_shell["errors"])
+        self.assertNotIn("shell_scale", info_shell["kv"])
+        ev = _run(self.binary, ["--eval", pre_shell, "--val", str(self.train)])
         self.assertEqual(ev.returncode, 0, (ev.stdout + ev.stderr)[-2000:])
         self.assertIn("OVERALL val", ev.stdout + ev.stderr)
 
@@ -600,25 +679,32 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         cp = self._steps("flow_src", ["--steps", "1", "--save-opt", "--save", grown])
         self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
 
-        def _is_flow(name):
+        def _is_legacy_optional(name):
             base = name
             for prefix in ("opt.m.", "opt.v."):
                 if base.startswith(prefix):
                     base = base[len(prefix) :]
-            return base in ("flow_w", "flow_b", "flow_wt")
+            return base in ("flow_w", "flow_b", "flow_wt") or base.endswith(
+                ".tangent_flow"
+            )
 
         Path(legacy).write_bytes(
-            _rewrite_without_tensors(Path(grown).read_bytes(), _is_flow)
+            _rewrite_without_tensors(Path(grown).read_bytes(), _is_legacy_optional)
         )
         info = TOOL.parse_wubu_checkpoint(legacy)
         self.assertTrue(info["healthy"], info["errors"])
         self.assertFalse(any("flow" in t["name"] for t in info["tensors"]))
+        self.assertFalse(
+            any(t["name"].endswith(".tangent_flow") for t in info["tensors"])
+        )
 
         ev = _run(self.binary, ["--eval", legacy, "--val", str(self.train)])
         log = ev.stdout + ev.stderr
         self.assertEqual(ev.returncode, 0, log[-2000:])
         self.assertIn("legacy checkpoint lacks ball-flow tensors", log)
-        weight_count = len(_weight_tensor_names(info)) + 3
+        self.assertIn("legacy checkpoint lacks tangent-flow tensors", log)
+        # 3 ball-flow weights + 1 layer x 1 tangent-flow block.
+        weight_count = len(_weight_tensor_names(info)) + 3 + 1
         self.assertTrue(_full_load(log, weight_count), log[-2000:])
 
     def test_rollback_archive_is_collision_safe(self):

@@ -176,6 +176,66 @@ if [ -n "$DEVICE_OBJ" ]; then
   done <<EOF
 $DEVICE_UNDEF
 EOF
+  # Transitive closure: host helpers pulled in above may themselves call other
+  # wubu_* helpers (Newton-Schulz, aligned alloc, space invariants). Resolve
+  # those the same way the link check resolves direct device references, so
+  # test_wubu_gpu_backend links without hand-listing every dependency.
+  changed=1
+  while [ "$changed" -eq 1 ]; do
+    changed=0
+    pending=""
+    for ho in "${HOST_OBJS[@]}"; do
+      pending="$pending
+$(nm --undefined-only "$ho" | awk '{print $2}' | grep -E '^wubu_' || true)"
+    done
+    pending="$(printf '%b
+' "$pending" | sort -u)"
+    while IFS= read -r sym; do
+      [ -n "$sym" ] || continue
+      already=0
+      for ho in "${HOST_OBJS[@]}" "$DEVICE_OBJ" "$OBJ_DIR/wubu_gpu_backend.o"; do
+        if nm --defined-only "$ho" | awk '$2=="T"{print $3}' | grep -qx "$sym"; then
+          already=1
+          break
+        fi
+      done
+      [ "$already" -eq 1 ] && continue
+      cands="$(grep -lE "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" src/*.c 2>/dev/null | sort -u || true)"
+      defs=""
+      for hs in $cands; do
+        co="$OBJ_DIR/$(basename "${hs%.c}").o"
+        if [ ! -f "$co" ]; then
+          "$CC_BIN" "${COMMON_C[@]}" "${OPT_C[@]}" "${BACKEND_DEFS[@]}" -c "$hs" -o "$co"
+        fi
+        if nm --defined-only "$co" | awk '$2=="T"{print $3}' | grep -qx "$sym"; then
+          defs="$defs $hs"
+        fi
+      done
+      set -- $defs
+      if [ "$#" -eq 0 ]; then
+        echo "[wubu-gpu] unresolved transitive host helper: $sym" >&2
+        exit 3
+      fi
+      if printf '%s
+' "$@" | grep -qx 'src/wubu_model.c'; then
+        echo "[wubu-gpu] transitive host helper $sym is defined in src/wubu_model.c; move it into its own src/<name>.c TU" >&2
+        exit 3
+      fi
+      if [ "$#" -gt 1 ]; then
+        echo "[wubu-gpu] transitive host helper $sym has multiple T definitions: $*" >&2
+        exit 3
+      fi
+      HOST_OBJS+=("$OBJ_DIR/$(basename "${1%.c}").o")
+      changed=1
+    done <<EOF2
+$pending
+EOF2
+  done
+  # unique objects
+  if [ "${#HOST_OBJS[@]}" -gt 0 ]; then
+    mapfile -t HOST_OBJS < <(printf '%s
+' "${HOST_OBJS[@]}" | awk 'NF && !seen[$0]++')
+  fi
   ar rcs libwubu_gpu.a "$OBJ_DIR/wubu_gpu_backend.o" "$DEVICE_OBJ" ${HOST_OBJS[@]+"${HOST_OBJS[@]}"}
 else
   ar rcs libwubu_gpu.a "$OBJ_DIR/wubu_gpu_backend.o"

@@ -1233,11 +1233,6 @@ static inline float sigmoid_f(float x)
 }
 
 /* ---------------- Lorentz hyperboloid readout helpers ---------------- */
-static double wubu_lorentz_cfg_curv(const WuBuConfig *cfg)
-{
-    double c = (double)cfg->lorentz_curv;
-    return (c > 0.0 && isfinite(c)) ? c : 1.0;
-}
 
 /* Mix the existing Poincare linear readout with a Lorentz hyperboloid score
  *   z_v = (1 - g) * base_v + g * scale * (-<h(u), h(p_v)>_L),
@@ -1245,164 +1240,6 @@ static double wubu_lorentz_cfg_curv(const WuBuConfig *cfg)
  * u and p_v are the hidden state and lm_w row smoothly projected into B_c^d.
  * Preserves pre-mix logits in `base_out` and Lorentz scores in `lor_out` when
  * non-NULL (needed by the analytic backward pass). */
-static inline bool wubu_lorentz_rows_shared(const WuBuModel *m);
-static inline const float *wubu_lorentz_rows(const WuBuModel *m, float **owned);
-static inline bool wubu_lorentz_rows_mapped(const WuBuModel *m);
-
-static void wubu_lorentz_mix_rows(const WuBuModel *m, const float *hid, size_t T,
-                                  float *logits, float *base_out, float *lor_out,
-                                  double *g_out, double *scale_out)
-{
-    const size_t D = m->cfg.d_model;
-    const size_t V = m->cfg.vocab_size;
-    float *lor_owned = NULL;
-    const float *lm_w = wubu_lorentz_rows(m, &lor_owned);
-    const bool lor_mapped = wubu_lorentz_rows_mapped(m);
-    const double c = wubu_lorentz_cfg_curv(&m->cfg);
-    const double g = sigmoid_d((double)m->params[m->off_lorentz_mix]);
-    const double sc = (double)m->params[m->off_lorentz_scale];
-    if (g_out) *g_out = g;
-    if (scale_out) *scale_out = sc;
-    double *hp = (double *)malloc(V * D * sizeof(double));
-    if (!hp) return;
-    double pd[D];
-    float rowe[D];
-    WuBuEuclidParam ep;
-    {
-        double rr = (double)m->cfg.euclidparam_radius;
-        if (!(rr > 0.0) || !isfinite(rr)) rr = 1.0;
-        ep.curvature = 1.0 / (rr * rr);
-    }
-    for (size_t v = 0; v < V; v++) {
-        const float *row = lm_w + v * D;
-        if (lor_mapped) {
-            wubu_ep_row_fwd(&ep, row, rowe, D);
-            row = rowe;
-        }
-        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
-        wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
-    }
-    double hd[D], u[D];
-    for (size_t t = 0; t < T; t++) {
-        for (size_t j = 0; j < D; j++) hd[j] = (double)hid[t * D + j];
-        wubu_lorentz_project_to_ball(c, hd, u, D);
-        for (size_t v = 0; v < V; v++) {
-            double base = (double)logits[t * V + v];
-            double lor = wubu_lorentz_score(c, u, hp + v * D, D);
-            if (base_out) base_out[t * V + v] = (float)base;
-            if (lor_out)  lor_out[t * V + v]  = (float)lor;
-            logits[t * V + v] = (float)((1.0 - g) * base + g * sc * lor);
-        }
-    }
-    free(hp);
-    free(lor_owned);
-}
-
-static inline bool wubu_ep_embed_on(const WuBuConfig *cfg);
-static float *wubu_ep_emb_table(const WuBuModel *m);
-
-/* Lorentz readout prototype rows. With a separate lm_head the rows are lm_w
- * (mapped by EuclidParam readout when on). Under geodesic shared decoding no
- * lm_head exists, so the Lorentz branch scores against the shared token table
- * tok_emb (mapped by EuclidParam embed when on) instead of being skipped. */
-static inline bool wubu_lorentz_rows_shared(const WuBuModel *m)
-{
-    return m->off_lm_w == SIZE_MAX;
-}
-
-static inline const float *wubu_lorentz_rows(const WuBuModel *m, float **owned)
-{
-    *owned = NULL;
-    if (!wubu_lorentz_rows_shared(m)) return m->params + m->off_lm_w;
-    if (wubu_ep_embed_on(&m->cfg)) {
-        *owned = wubu_ep_emb_table(m);
-        if (*owned) return *owned;
-    }
-    return m->params + m->off_emb;
-}
-
-static inline bool wubu_lorentz_rows_mapped(const WuBuModel *m)
-{
-    if (wubu_lorentz_rows_shared(m)) return wubu_ep_embed_on(&m->cfg);
-    return m->cfg.euclidparam_readout != 0u;
-}
-
-/* Single-token forward convenience wrapper used by the streaming step path. */
-static void wubu_lorentz_mix_last(const WuBuModel *m, const float *hid, float *logits)
-{
-    wubu_lorentz_mix_rows(m, hid, 1u, logits, NULL, NULL, NULL, NULL);
-}
-
-/* Analytic backward of the Lorentz branch into d_xf (dxf_acc) and lm_w. */
-static void wubu_lorentz_backward(const WuBuModel *m, const float *xf, size_t T,
-                                  const float *dlor, float *dxf_acc, double *grad_accum)
-{
-    const size_t D = m->cfg.d_model;
-    const size_t V = m->cfg.vocab_size;
-    float *lor_owned = NULL;
-    const float *lm_w = wubu_lorentz_rows(m, &lor_owned);
-    const float *lm_raw = wubu_lorentz_rows_shared(m) ? m->params + m->off_emb
-                                                      : m->params + m->off_lm_w;
-    const size_t lor_goff = wubu_lorentz_rows_shared(m) ? m->off_emb : m->off_lm_w;
-    const bool lor_mapped = wubu_lorentz_rows_mapped(m);
-    const double c = wubu_lorentz_cfg_curv(&m->cfg);
-    double *hp  = (double *)malloc(V * D * sizeof(double));
-    double *dpp = (double *)calloc(V * D, sizeof(double));
-    if (!hp || !dpp) { free(hp); free(dpp); return; }
-    double pd[D];
-    float rowe[D];
-    WuBuEuclidParam ep;
-    {
-        double rr = (double)m->cfg.euclidparam_radius;
-        if (!(rr > 0.0) || !isfinite(rr)) rr = 1.0;
-        ep.curvature = 1.0 / (rr * rr);
-    }
-    for (size_t v = 0; v < V; v++) {
-        const float *row = lm_w + v * D;
-        if (lor_mapped) {
-            wubu_ep_row_fwd(&ep, row, rowe, D);
-            row = rowe;
-        }
-        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
-        wubu_lorentz_project_to_ball(c, pd, hp + v * D, D);
-    }
-    double hd[D], u[D], du[D], dp[D], dx[D], db[D];
-    for (size_t t = 0; t < T; t++) {
-        for (size_t j = 0; j < D; j++) hd[j] = (double)xf[t * D + j];
-        wubu_lorentz_project_to_ball(c, hd, u, D);
-        memset(du, 0, D * sizeof(double));
-        for (size_t v = 0; v < V; v++) {
-            double dl = (double)dlor[t * V + v];
-            if (dl == 0.0) continue;
-            memset(dp, 0, D * sizeof(double));
-            wubu_lorentz_score_bwd(c, u, hp + v * D, dl, du, dp, D);
-            for (size_t j = 0; j < D; j++) dpp[v * D + j] += dp[j];
-        }
-        memset(dx, 0, D * sizeof(double));
-        wubu_lorentz_project_to_ball_bwd(c, hd, du, dx, D);
-        for (size_t j = 0; j < D; j++) dxf_acc[t * D + j] += (float)dx[j];
-    }
-    for (size_t v = 0; v < V; v++) {
-        const float *row = lm_w + v * D;
-        if (lor_mapped) {
-            wubu_ep_row_fwd(&ep, row, rowe, D);
-            row = rowe;
-        }
-        for (size_t j = 0; j < D; j++) pd[j] = (double)row[j];
-        memset(db, 0, D * sizeof(double));
-        wubu_lorentz_project_to_ball_bwd(c, pd, dpp + v * D, db, D);
-        if (lor_mapped) {
-            double dzb[D];
-            wubu_ep_row_vjp_f64(&ep, lm_raw + v * D, db, dzb, D);
-            for (size_t j = 0; j < D; j++) grad_accum[lor_goff + v * D + j] += dzb[j];
-        } else {
-            for (size_t j = 0; j < D; j++) grad_accum[lor_goff + v * D + j] += db[j];
-        }
-    }
-    free(hp); free(dpp);
-    free(lor_owned);
-}
-
 
 /* ---------------- Wave 2B SIMD Primitives (AVX-512F / AVX2+FMA / Scalar) ---------------- */
 #if defined(__AVX2__) && defined(__FMA__)
@@ -15503,7 +15340,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         wubu_shell_router_apply(m, st, xfb, out_logits_256);
         if (m->cfg.lorentz_readout != 0u && !lm_factor &&
             (m->off_lm_w != SIZE_MAX || m->cfg.geodesic_decode != 0u))
-            wubu_lorentz_mix_last(m, xfb, out_logits_256);
+            wubu_lorentz_mix_rows(m, xfb, 1u, out_logits_256, NULL, NULL, NULL, NULL);
         for (size_t v = 0; v < V; v++) {
             double z = (double)out_logits_256[v] + (double)lm_b[v];
             if (softcap_p > 0.0) z = softcap_p * tanh(z / softcap_p);
@@ -15640,7 +15477,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     wubu_shell_router_apply(m, st, xn, out_logits_256);
     if (m->cfg.lorentz_readout != 0u && !lm_factor &&
             (m->off_lm_w != SIZE_MAX || m->cfg.geodesic_decode != 0u))
-        wubu_lorentz_mix_last(m, xn, out_logits_256);
+        wubu_lorentz_mix_rows(m, xn, 1u, out_logits_256, NULL, NULL, NULL, NULL);
     for (size_t v = 0; v < V; v++) {
         double z = (double)out_logits_256[v] + (double)lm_b[v];
         if (softcap > 0.0) z = softcap * tanh(z / softcap);
@@ -16983,7 +16820,6 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     if (m->off_loop_res_w != SIZE_MAX) {
         ADD_TENSOR("loop_res_w", m->off_loop_res_w, (size_t)m->cfg.n_loops);
     }
-
     for (size_t l = 0; l < L; l++) {
         size_t base = m->off_layers + l * m->layer_stride;
         char nm[64];
@@ -17386,6 +17222,65 @@ static uint64_t wubu_config_fingerprint_pre_hops(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
     h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
     h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
+    h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
+    h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
+    h = fnv1a_update(h, &cfg->mtp_tie_head,   sizeof(cfg->mtp_tie_head));
+    h = fnv1a_update(h, &cfg->mtp_seq,        sizeof(cfg->mtp_seq));
+    h = fnv1a_update(h, &cfg->ngram_buckets,  sizeof(cfg->ngram_buckets));
+    h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    h = fnv1a_update(h, &cfg->mla_rank,       sizeof(cfg->mla_rank));
+    h = fnv1a_update(h, &cfg->mla_rope_dim,   sizeof(cfg->mla_rope_dim));
+    h = fnv1a_update(h, &cfg->ssm_mask,       sizeof(cfg->ssm_mask));
+    if (cfg->nested_balls > 1u) {
+        h = fnv1a_update(h, &cfg->nested_balls, sizeof(cfg->nested_balls));
+    }
+    if (cfg->patch_mode != 0u) {
+        h = fnv1a_update(h, &cfg->patch_mode, sizeof(cfg->patch_mode));
+        h = fnv1a_update(h, &cfg->patch_max_bytes, sizeof(cfg->patch_max_bytes));
+    }
+    if (cfg->patch_ctx_scale > 0.0f) {
+        h = fnv1a_update(h, &cfg->patch_ctx_scale, sizeof(cfg->patch_ctx_scale));
+    }
+    if (cfg->curv_moe_experts > 0u) {
+        h = fnv1a_update(h, &cfg->curv_moe_experts, sizeof(cfg->curv_moe_experts));
+        h = fnv1a_update(h, &cfg->curv_moe_topk, sizeof(cfg->curv_moe_topk));
+        h = fnv1a_update(h, &cfg->curv_moe_euclid, sizeof(cfg->curv_moe_euclid));
+    }
+    if (cfg->lorentz_readout != 0u) {
+        h = fnv1a_update(h, &cfg->lorentz_readout, sizeof(cfg->lorentz_readout));
+        h = fnv1a_update(h, &cfg->lorentz_curv, sizeof(cfg->lorentz_curv));
+    }
+    if (cfg->shell_scale != 1.0f || cfg->shell_spread_lambda > 0.0f ||
+        cfg->shell_schedule_warmup != 0u || cfg->shell_schedule_decay > 0.0f) {
+        h = fnv1a_update(h, &cfg->shell_scale, sizeof(cfg->shell_scale));
+        h = fnv1a_update(h, &cfg->shell_spread_lambda, sizeof(cfg->shell_spread_lambda));
+        h = fnv1a_update(h, &cfg->shell_schedule_warmup, sizeof(cfg->shell_schedule_warmup));
+        h = fnv1a_update(h, &cfg->shell_schedule_decay, sizeof(cfg->shell_schedule_decay));
+    }
+    return h;
+}
+
+/* Fingerprint for checkpoints saved after the ball-hop graph fields joined
+ * but before the entailment-cone / ball-InfoNCE / ball-flow auxiliary blocks
+ * joined the fingerprint.  Used only on load. */
+static uint64_t wubu_config_fingerprint_pre_aux(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, &cfg->n_layers,       sizeof(cfg->n_layers));
+    h = fnv1a_update(h, &cfg->d_model,        sizeof(cfg->d_model));
+    h = fnv1a_update(h, &cfg->n_heads,        sizeof(cfg->n_heads));
+    h = fnv1a_update(h, &cfg->d_ff,           sizeof(cfg->d_ff));
+    h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
+    h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
+    h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
+    h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->ball_hops,      sizeof(cfg->ball_hops));
+    h = fnv1a_update(h, &cfg->ball_hop_window, sizeof(cfg->ball_hop_window));
+    h = fnv1a_update(h, &cfg->ball_hop_tau,   sizeof(cfg->ball_hop_tau));
+    h = fnv1a_update(h, &cfg->ball_hop_geo,   sizeof(cfg->ball_hop_geo));
     h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
     h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
     h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
@@ -18635,7 +18530,15 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
 
     if (!override_cfg) {
         if (!has_nested_balls_kv) cfg.nested_balls = 1u;
-        if (!has_shell_scale_kv) cfg.shell_scale = 1.0f;
+        if (!has_shell_scale_kv) {
+            /* Pre-shell-ladder checkpoints have none of the shell KVs; reset the
+             * all-on preset defaults so the legacy config fingerprints still
+             * reproduce the stored hash. */
+            cfg.shell_scale = 1.0f;
+            cfg.shell_spread_lambda = 0.0f;
+            cfg.shell_schedule_warmup = 0u;
+            cfg.shell_schedule_decay = 0.0f;
+        }
         /* Pre-EuclidParam checkpoints lack these KVs: keep their original
          * (unmapped) semantics instead of silently enabling the map for old
          * checkpoints.  New saves always write both keys. */
@@ -18692,7 +18595,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             uint64_t pre_mla_hash = wubu_config_fingerprint_pre_mla(&cfg);
             uint64_t pre_ssm_hash = wubu_config_fingerprint_pre_ssm(&cfg);
             uint64_t pre_ball_hash = wubu_config_fingerprint_pre_ball_hops(&cfg);
-            uint64_t pre_aux_hash = wubu_config_fingerprint_pre_aux_losses(&cfg);
+            uint64_t pre_aux_hash = wubu_config_fingerprint_pre_aux(&cfg);
             if (legacy_hash == stored_cfg_hash) {
                 /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
                  * joining the fingerprint. Accept it and keep the old tensor layout. */
@@ -18700,8 +18603,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             } else if (pre_ball_hash == stored_cfg_hash) {
                 /* Checkpoint predates the ball-hop fields joining the fingerprint. */
             } else if (pre_aux_hash == stored_cfg_hash) {
-                /* Checkpoint predates the entailment-cone/ball-infonce/ball-flow
-                 * auxiliary fields joining the fingerprint. */
+                /* Checkpoint predates the auxiliary-loss blocks joining the fingerprint. */
             } else if (pre_ssm_hash == stored_cfg_hash && cfg.ssm_mask == 0u) {
                 /* Checkpoint predates the hybrid Ball-SSM mask joining the fingerprint. */
             } else if (pre_mla_hash == stored_cfg_hash &&
@@ -18906,28 +18808,38 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         }
     }
 
-    /* Pre-ball-flow checkpoints lack the flow_w/flow_b/flow_wt tensors.  The
-     * all-designs model still allocates them and wubu_init zeroes them
-     * deterministically, so accept that canonical default instead of flagging
-     * them newly initialized (which would fail the strict checkpoint gate and
-     * leave old checkpoints unloadable). */
+    /* Pre-ball-flow checkpoints lack the flow_w/flow_b/flow_wt tensors and
+     * pre-tangent-flow checkpoints lack the per-level L<n>.tangent_flow
+     * blocks.  The all-designs model still allocates them.  wubu_init zeroes
+     * the flow block and gives the tangent-flow MLP a zero output projection
+     * (w2 = b2 = 0), so the freshly initialized map is the identity; an
+     * all-zero block is that same canonical default.  Accept it instead of
+     * flagging the blocks newly initialized, which would fail the strict
+     * checkpoint gate and leave old checkpoints unloadable. */
     bool legacy_flow_defaulted = false;
+    bool legacy_tf_defaulted = false;
     for (size_t r = 0; r < n_model_refs; r++) {
         if (refs[r].is_opt || refs[r].loaded) continue;
-        if (strcmp(refs[r].name, "ball_flow.w") == 0 ||
-            strcmp(refs[r].name, "ball_flow.b") == 0 ||
-            strcmp(refs[r].name, "ball_flow.wt") == 0 ||
-            strcmp(refs[r].name, "flow_w") == 0 ||
-            strcmp(refs[r].name, "flow_b") == 0 ||
-            strcmp(refs[r].name, "flow_wt") == 0) {
+        bool is_flow = strcmp(refs[r].name, "flow_w") == 0 ||
+                       strcmp(refs[r].name, "flow_b") == 0 ||
+                       strcmp(refs[r].name, "flow_wt") == 0;
+        const char *dot = strchr(refs[r].name, '.');
+        bool is_tf = (refs[r].name[0] == 'L' && dot != NULL &&
+                      strcmp(dot, ".tangent_flow") == 0);
+        if (is_flow || is_tf) {
             memset(refs[r].ptr, 0, refs[r].n_elems * sizeof(float));
             refs[r].loaded = true;
             loaded_weights++;
-            legacy_flow_defaulted = true;
+            if (is_flow) legacy_flow_defaulted = true;
+            else legacy_tf_defaulted = true;
         }
     }
     if (legacy_flow_defaulted) {
         fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks ball-flow tensors; zero-initialized them\n",
+                path_label);
+    }
+    if (legacy_tf_defaulted) {
+        fprintf(stderr, "[wubu_load] %s: legacy checkpoint lacks tangent-flow tensors; zero-initialized them\n",
                 path_label);
     }
 

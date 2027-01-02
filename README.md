@@ -23,7 +23,7 @@ Layer-to-layer curvature transport (`--layer-transport`, ALL-ON default since 20
 
 Checkpoint layout compatibility (Gate FH): the opt-in Lorentz readout scalars exist only when `--lorentz-readout` is on, so pre-existing live/archived checkpoints load unchanged (112/112, 0 newly initialized); Gate FH fails closed on any partial, newly-initialized, or skipped-tensor load, hermetic default-off and Lorentz-on round trips included. `scripts/wubu_ckpt_load_check.sh` applies the same fail-closed predicate to the live and archived checkpoints for the trunk smoke gate (6/6 full loads at the tip).
 
-Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow checkpoints load with deterministic zero-initialized flow tensors so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
+Grown checkpoint migration (Gate FK): all per-layer curvature-router/nested-SSM blocks plus the ball-flow block are exported as weights and optimizer moments, pre-ball-flow and pre-tangent-flow checkpoints load with deterministic zero-initialized flow/tangent-flow tensors (one unique ball-flow tensor name set) so archived checkpoints stay loadable, resume migrates through `wubu_load_with_all_designs`, right-sized stale optimizer digests fail closed during migration, and daemon rollback archives use collision-safe unique names — see [`docs/CHECKPOINT_GROWTH_MIGRATION.md`](docs/CHECKPOINT_GROWTH_MIGRATION.md).
 
 Layer-family growth preserves all-on per-layer SSM, MoE, curvature-router and nest-rotation blocks and keeps the original loop schedule; Gate G round-trips 2L/2K -> 3L/2K -> 2L/2K at `9.54e-07` logit parity. FFN widening grows each curvature-MoE expert slice in place, so `--family-target-ff` stays function-preserving (`growth_logits_max_abs = 0`) and is gated by Gate G too.
 
@@ -1066,7 +1066,6 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-02: folded into main: swarm-l372-port-b6a79cc2, swarm-l371-math-nested-ball-curvature-ladder, swarm-l375-math-nest-tangent-flow.
 
 - 2027-01-02: folded into main: carry/04aa9ad800.
-
 Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l348-audit-G-1798792470, swarm-l383-gap-round-3, swarm-l398-gap-round-3-fix.
 
@@ -1076,6 +1075,8 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: carry/2b244722e7.
 
+- 2027-01-02: Gate AU forces recompile of test_mother_seed_live.o so stale cached objects cannot fail the matched-control parity check (70/0, control_bpc == ref_bpc).
+- 2027-01-02: Restored dropped regression gate ids (EJ EK FN EM EL EN) to GATE_ORDER/SCHEDULE_ORDER and registered EH in the header manifest so check_all_headers passes again.
 - 2027-01-02: folded into main: swarm-l389-math-ball-tree-memory-index-fix, swarm-l386-math-dasgupta-shell-merge-fix, swarm-l395-math-nest-power-tower-radial.
 - 2027-01-01: same-shape hive checkpoint merges blend ball-resident rows with the alpha-weighted geodesic/Einstein midpoint (default ON, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
 - 2027-01-01: merged swarm-l362-math-geodesic-checkpoint-midpoint (f6393efd) into main keeping both sides (`test_wubu_geodesic_path` 72/0, `make wubu-fast` green, 10/10 reported ckpt_load entry points reload; `docs/NOW.md`, `docs/GEODESIC_CHECKPOINT_MIDPOINT.md`).
@@ -1086,4 +1087,11 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 
 - 2027-01-02: folded into main: swarm-l388-math-geodesic-checkpoint-midpoint-fix, swarm-l433-port-02375ec9, swarm-l418-port-e3c7c339.
 
+- 2027-01-02: the CUDA trainer accepts the combined all-on default preset (Huginn, loops, LoxoRel, MP-2S, Einstein/Lorentz readout, curvature MoE, geodesic decode, shell router). Lorentz mix/backward and the MP-2S host helpers live in their own translation units so libwubu_gpu.a can link them, and scripts/build_wubu_gpu.sh pulls transitive host helpers automatically. Gate: make cuda_all_on_support (predicate accepts the tiny all-on preset) and scripts/build_wubu_gpu.sh --mode cuda (test_wubu_gpu_backend links). Device runtime and CUDA/CPU parity are not verified on this CPU box.
 - 2027-01-02: folded into main: swarm-l441-math-nest-power-tower-radial-fix, swarm-l445-math-euclidparam-embeddings, swarm-l443-port-4da7ee16.
+
+- 2027-01-02: folded into main: carry/287fd037fe.
+
+- 2027-01-02: folded into main: carry/770b0f9989.
+
+- 2027-01-02: folded into main: swarm-l439-audit-AU-1798865790, swarm-l442-port-ceac527a.

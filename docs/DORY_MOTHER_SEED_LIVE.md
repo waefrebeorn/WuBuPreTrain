@@ -345,3 +345,13 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
   warm-start reference in `test_mother_seed_live` now sets the same fields, so
   its share of the Gate AU check (`|control_bpc - ref_bpc| < 1e-3`) compares
   identical training dynamics (4.233411 vs 4.245559 before, exact after).
+
+## Gate AU build hygiene
+
+- `gate_AU` in `scripts/wubu_regression_eval.sh` deletes
+  `obj/std/tests/test_mother_seed_live.o` before `make test_mother_seed_live`, so
+  the matched-control parity check always runs the reference compiled from the
+  checked-out source. A stale cached object from another worktree reproduced the
+  old 4.233411 vs 4.245559 mismatch while `make` reported the binary up to date;
+  on a fresh rebuild the test is 70/0 with control_bpc == ref_bpc
+  (4.399165 == 4.399165, grafted 3.422840, bpc_drop 0.976326, max_bn2 0.722500).
