@@ -44,12 +44,23 @@ through `fabs()` and never collapses to the origin (the old coordinate-wise
   arithmetic|einstein|geodesic` (default `arithmetic`, back-compatible for
   direct callers), `--blend-alpha` (default 0.5), `--blend-group-dim` (0 =
   base model `d_model`). In a blend mode the merged checkpoint is the
-  midpoint of the parent and the accepted peers at weight `alpha`; the
-  existing safety checks (`max_update_ratio`, `max_abs_param`, fail-closed
-  shape/config match, stale/poison delta rejection) still apply. The JSON
-  report carries `blend_mode_name`, `blend_alpha`, `blend_groups`,
-  `blend_geodesic_groups`, `blend_fallback_groups`, `blend_max_bn2`,
-  `blend_max_path_excess`, `blend_max_step_ratio`.
+  midpoint of the parent and the accepted peers at weight `alpha`, routed
+  through the same outer contract as the arithmetic `aether_sync` path:
+  `--delta WEIGHT` and `--staleness-decay` set the pool weights, the
+  midpoint is taken as a tangent step at the base, `--outer-lr` scales it,
+  `--momentum` with `--velocity-in`/`--velocity-out` (binary velocity file,
+  same format in both paths) applies Nesterov momentum, and
+  `--consensus-blend` pulls toward the Einstein consensus of the peers. With
+  `outer_lr` 1, momentum 0 and consensus 0 the result is the midpoint target
+  itself. The existing safety checks (`max_update_ratio`, `max_abs_param`,
+  fail-closed shape/config match, stale/poison delta rejection) still apply
+  and the JSON metrics (`active_pools`, `effective_weight_sum`,
+  `mean_geodesic_delta`, `momentum_norm`, `max_bn2`, comms bytes/token) are
+  computed like-for-like in both paths (`mean_geodesic_delta` is the mean
+  peer delta norm, not a max path excess). The JSON report also carries
+  `blend_mode_name`, `blend_alpha`, `blend_groups`, `blend_geodesic_groups`,
+  `blend_fallback_groups`, `blend_max_bn2`, `blend_max_path_excess`,
+  `blend_max_step_ratio`.
 - `tools/gpu_cluster/protocol.py` (`OuterSpec`): `blend_mode="einstein"`,
   `blend_alpha=0.5` — default ON, wired through `tools/gpu_cluster/outer.py`.
 - `scripts/wubu_hive_node.py`: same-shape peer merge (`try_merge_same_shape`)
@@ -61,8 +72,8 @@ through `fabs()` and never collapses to the origin (the old coordinate-wise
 
 ## Deterministic test
 
-`tests/test_wubu_geodesic_path.c` (`make test_wubu_geodesic_path`, part of
-`make test`): 72 checks, all pass.
+`tests/test_geodesic_path.c` (`make test_geodesic_path`, part of
+`make test`): 94 checks, all pass.
 
 - geodesic: endpoints exact at alpha 0/1, constant speed
   `d(a, gamma(t)) / d(a, b) = t`, every interior point on-ball, path length
@@ -76,7 +87,23 @@ through `fabs()` and never collapses to the origin (the old coordinate-wise
   orientation and stays on-ball;
 - row-group blend: every row blended, deterministic repeat, midpoint legs
   shorter than the direct path, alpha 0 = parent / alpha 1 = peer,
-  out-of-ball row counted as arithmetic fallback.
+  out-of-ball row counted as arithmetic fallback (and arithmetic mode is not
+  counted as fallback);
+- N-peer fold (the shape `wubu_aether_outer` calls): three-point Einstein and
+  geodesic folds equal the two-point geodesic midpoint for a duplicated peer,
+  stay on-ball, and the Einstein fold is permutation invariant while the
+  sequential geodesic fold is order dependent but stays on-ball;
+- fail-closed: `wubu_riem_einstein_midpoint` returns a status (-1 on invalid
+  input) instead of a silent 0.0, the row-group fold refuses (rc -1) rather
+  than reusing the previous group's row, and a donor list beyond
+  `WUBU_NEST_MAX_DONORS` fails closed.
+
+`tests/test_aether_outer_blend.py` (unittest, needs `wubu_fast` and
+`wubu_aether_outer`): 7 tests, all pass — the blend honours `--outer-lr`,
+`--momentum` with `--velocity-in`/`--velocity-out`, `--consensus-blend`,
+`--delta WEIGHT` and `--staleness-decay`, and reports `active_pools`,
+`effective_weight_sum` and `mean_geodesic_delta` like-for-like with the
+arithmetic path.
 
 ## A/B (queued, needs-gpu)
 
@@ -101,4 +128,5 @@ regression.
   ~0.05-0.5, as in the deterministic test).
 - The N-checkpoint geodesic fold is order-dependent (no closed form); the
   Einstein form is a single weighted barycenter and is order-independent.
+  Both are tested; `einstein` is the default for that reason.
 - A merge that ties the parents is reported as neutral, not a win.

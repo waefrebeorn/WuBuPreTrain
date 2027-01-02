@@ -130,6 +130,57 @@ def _pre_hops_fingerprint(kv_raw: list[dict]) -> int:
     return h
 
 
+def _pre_aux_losses_fingerprint(kv_raw: list[dict]) -> int:
+    """Python mirror of wubu_config_fingerprint_pre_aux_losses.
+
+    This is the fingerprint layout from after the ball-hop fields joined but
+    before entailment-cone / ball-infonce / ball-flow joined.
+    """
+    vals = {entry["key"]: entry["value"] for entry in kv_raw}
+
+    def u32(name: str) -> int:
+        return struct.unpack("<I", vals[name])[0]
+
+    def f32(name: str) -> float:
+        return struct.unpack("<f", vals[name])[0]
+
+    h = 14695981039346656037
+    for name in (
+        "n_layers", "d_model", "n_heads", "d_ff", "vocab_size", "ctx_len",
+        "n_loops", "euclidean_mode", "attn_window",
+    ):
+        h = _fnv1a(h, struct.pack("<I", u32(name)))
+    h = _fnv1a(h, struct.pack("<I", u32("ball_hops")))
+    h = _fnv1a(h, struct.pack("<I", u32("ball_hop_window")))
+    h = _fnv1a(h, struct.pack("<f", f32("ball_hop_tau")))
+    h = _fnv1a(h, struct.pack("<f", f32("ball_hop_geo")))
+    for name in (
+        "delta_mem", "delta_rank", "mtp_steps", "mtp_tie_head", "mtp_seq",
+        "ngram_buckets", "patch_size", "mla_rank", "mla_rope_dim", "ssm_mask",
+    ):
+        h = _fnv1a(h, struct.pack("<I", u32(name)))
+    if u32("nested_balls") > 1:
+        h = _fnv1a(h, struct.pack("<I", u32("nested_balls")))
+    if u32("patch_mode") != 0:
+        h = _fnv1a(h, struct.pack("<I", u32("patch_mode")))
+        h = _fnv1a(h, struct.pack("<I", u32("patch_max_bytes")))
+    if f32("patch_ctx_scale") > 0.0:
+        h = _fnv1a(h, struct.pack("<f", f32("patch_ctx_scale")))
+    if u32("curv_moe_experts") > 0:
+        for name in ("curv_moe_experts", "curv_moe_topk", "curv_moe_euclid"):
+            h = _fnv1a(h, struct.pack("<I", u32(name)))
+    if u32("lorentz_readout") != 0:
+        h = _fnv1a(h, struct.pack("<I", u32("lorentz_readout")))
+        h = _fnv1a(h, struct.pack("<f", f32("lorentz_curv")))
+    if (f32("shell_scale") != 1.0 or f32("shell_spread_lambda") > 0.0
+            or u32("shell_schedule_warmup") != 0 or f32("shell_schedule_decay") > 0.0):
+        h = _fnv1a(h, struct.pack("<f", f32("shell_scale")))
+        h = _fnv1a(h, struct.pack("<f", f32("shell_spread_lambda")))
+        h = _fnv1a(h, struct.pack("<I", u32("shell_schedule_warmup")))
+        h = _fnv1a(h, struct.pack("<f", f32("shell_schedule_decay")))
+    return h
+
+
 _DROP_TENSOR_KEYS = {
     "tensor_descriptors",
     "tensor_descriptor_count",
@@ -449,6 +500,25 @@ class CheckpointGrowMigrateTests(unittest.TestCase):
         info = TOOL.parse_wubu_checkpoint(legacy)
         self.assertTrue(info["healthy"])
         self.assertEqual(info["kv"].get("cfg_hash"), f"0x{pre_hops:016x}")
+        ev = _run(self.binary, ["--eval", legacy, "--val", val])
+        self.assertEqual(ev.returncode, 0, (ev.stdout + ev.stderr)[-2000:])
+        self.assertIn("OVERALL val", ev.stdout + ev.stderr)
+
+    def test_eval_accepts_pre_aux_losses_fingerprint_checkpoint(self):
+        """An eval-only load of a checkpoint saved before the auxiliary loss
+        fields joined the config fingerprint must load instead of failing
+        closed with -6."""
+        legacy = str(self.dir / "pre_aux.wubu")
+        val = str(self.train)
+        cp = self._steps("pre_aux_save", ["--steps", "1", "--save", legacy])
+        self.assertEqual(cp.returncode, 0, cp.stderr[-2000:])
+        info = TOOL.parse_wubu_checkpoint(legacy)
+        pre_aux = _pre_aux_losses_fingerprint(info["_kv_raw"])
+        patched = _patch_u64_kv(Path(legacy).read_bytes(), "cfg_hash", pre_aux)
+        Path(legacy).write_bytes(patched)
+        info = TOOL.parse_wubu_checkpoint(legacy)
+        self.assertTrue(info["healthy"])
+        self.assertEqual(info["kv"].get("cfg_hash"), f"0x{pre_aux:016x}")
         ev = _run(self.binary, ["--eval", legacy, "--val", val])
         self.assertEqual(ev.returncode, 0, (ev.stdout + ev.stderr)[-2000:])
         self.assertIn("OVERALL val", ev.stdout + ev.stderr)

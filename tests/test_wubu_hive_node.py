@@ -456,7 +456,10 @@ class HiveNodeTest(unittest.TestCase):
                     "tokens_seen": 64, "sha256": Path(ckpt_str).name,
                     "checkpoint": ckpt_str}
 
-        def fake_merge(repo_root, best, peers, out_path):
+        def fake_merge(repo_root, best, peers, out_path,
+                       blend_mode="einstein", blend_alpha=0.5):
+            self.assertEqual(blend_mode, "einstein")
+            self.assertEqual(blend_alpha, 0.5)
             shutil.copyfile(best["checkpoint"], out_path)
             return {"kind": "outer"}
 
