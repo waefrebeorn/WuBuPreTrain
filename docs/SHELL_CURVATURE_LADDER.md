@@ -1,10 +1,12 @@
 # Golden-ratio nested-shell curvature ladder
 
 Status: implemented and wired into the live CPU trainer, eval path and CUDA
-trainer behind configuration, **default off** (`shell_scale = 1.0`,
-`shell_spread_lambda = 0`). The matched-token CPU A/B below did not clear the
-G1 win threshold, so the feature remains disabled by default. Math gap map
-items 2/3 of [`docs/MATH_GAP_MAP.md`](MATH_GAP_MAP.md).
+trainer and **ON by default** under the 2026-12-31 all-on owner order
+(`shell_scale = PHI`, `shell_spread_lambda = 1.0`; see
+[`docs/ALL_DESIGNS_ON.md`](ALL_DESIGNS_ON.md)). The matched-token CPU A/B
+below is kept as reported evidence, not a keep/drop gate. Math gap map items
+2/3 of [`docs/MATH_GAP_MAP.md`](MATH_GAP_MAP.md). The matched-token GPU A/B
+is queued under `## needs-gpu` in [`docs/NOW.md`](NOW.md).
 
 ## What was added
 
@@ -16,12 +18,12 @@ Config flags (`WuBuConfig`, serialized as `.wubu` KV entries and folded into
 the config fingerprint only when non-default so old checkpoints keep their
 hash):
 
-- `shell_scale` / `--shell-scale PHI|F` (default `1.0`, off). When non-1, the
+- `shell_scale` / `--shell-scale PHI|F` (default `PHI`, on). When non-1, the
   per-shell curvature at layer `l` initializes as
   `c_l = clamp(2*c_min_base * shell_scale^l, floor_l, ball_upper)` with
   `floor_l = c_min_base * c_min_ratio^l`; the floor ladder and the
   `max_bn2` guard are untouched.
-- `shell_spread_lambda` / `--shell-spread-lambda F` (default `0.0`, off): adds
+- `shell_spread_lambda` / `--shell-spread-lambda F` (default `1.0`, on): adds
   an exact objective over the scalar per-shell curvatures `c_l`:
   1. log-capital spread: `(log c_{l+1} - log c_l - log shell_scale)^2`,
   2. schedule target: `(log c_l - log target_l(step))^2`,
@@ -134,7 +136,11 @@ energy 0.0012691 vs 0.0012710, latency 0.1444 vs 0.1881, resident 21.48 MB vs
 loaded shared box, not a structural speedup (the forward adds no ops). No
 consistent Pareto regression, and the joint accuracy criterion fails.
 
-The arm therefore stays **off by default**.
+The arm stays **enabled by default** under the all-on owner order despite the
+sub-threshold CPU delta; the number is reported honestly as evidence, not as a
+gate (`docs/ALL_DESIGNS_ON.md`). The matched-token GPU A/B (seeds 42/43/44,
+>= 2,000,000 tokens, wubu_val + fixed FineWeb slice, efficiency ledger) is
+queued under `## needs-gpu` in [`docs/NOW.md`](NOW.md).
 
 ## Caveats
 

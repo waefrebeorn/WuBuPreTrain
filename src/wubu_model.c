@@ -3227,7 +3227,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.llb_stem_r0 = 0.75f;
     c.layer_transport = 1u;
     c.shell_scale = (float)WUBU_PHI;
-    c.shell_spread_lambda = 0.0f;
+    c.shell_spread_lambda = 1.0f;
     c.shell_schedule_warmup = 0u;
     c.shell_schedule_decay = 0.0f;
     c.nest_transition = 1u;
