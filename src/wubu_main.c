@@ -3212,7 +3212,9 @@ static void print_usage(const char *prog)
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--geodesic-decode] [--geodesic-curv C] [--geodesic-tau F] [--geodesic-tau-min F] [--geodesic-tau-max F] [--geodesic-max-dist2 F]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
-           "             [--curv-moe-experts E] [--curv-moe-topk K] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
+           "             [--curv-moe-experts E] [--curv-moe-off] [--curv-moe-topk K] [--curv-moe-euclid] [--curv-moe-temp T] [--curv-moe-balance A] [--curv-moe-curv C]\n"
+           "             [--ball-moe-experts E] [--ball-moe-topk K] [--ball-moe-hidden F] [--ball-moe-shared S] [--ball-moe-euclid]\n"
+           "             [--ball-moe-temp T] [--ball-moe-balance A] [--ball-moe-bias-rate R]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--mla-rank R] [--mla-rope-dim D]  (DeepSeek-style latent KV cache)\n"
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
@@ -6141,11 +6143,20 @@ int main(int argc, char **argv)
     bool   has_ffn_topk = false;
     int    ffn_topk = 0;
     uint32_t curv_moe_experts = 0u;
+    bool   curv_moe_off = false;
     uint32_t curv_moe_topk = 0u;
     bool   curv_moe_euclid = false;
     float  curv_moe_temp = 1.0f;
     float  curv_moe_balance = 0.0f;
     float  curv_moe_curv = 0.0f;
+    uint32_t ball_moe_experts = 0u;
+    uint32_t ball_moe_topk = 0u;
+    uint32_t ball_moe_hidden = 0u;
+    uint32_t ball_moe_shared = 0u;
+    bool   ball_moe_euclid = false;
+    float  ball_moe_temp = 1.0f;
+    float  ball_moe_balance = 0.01f;
+    float  ball_moe_bias_rate = 0.0f;
     bool   mtp_tie_head = false;
     bool   patch_local_rec = false;
     double ema_decay          = 0.0;
@@ -7218,6 +7229,9 @@ int main(int argc, char **argv)
             long v = atol(argv[++i]);
             curv_moe_experts = (v > 1) ? (uint32_t)v : 0u;
         }
+        else if (strcmp(argv[i], "--curv-moe-off") == 0) {
+            curv_moe_off = true;
+        }
         else if (strcmp(argv[i], "--curv-moe-topk") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
             curv_moe_topk = (v > 0) ? (uint32_t)v : 1u;
@@ -7233,6 +7247,34 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--curv-moe-curv") == 0 && i + 1 < argc) {
             curv_moe_curv = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--ball-moe-experts") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            ball_moe_experts = (v > 1) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--ball-moe-topk") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            ball_moe_topk = (v > 0) ? (uint32_t)v : 1u;
+        }
+        else if (strcmp(argv[i], "--ball-moe-hidden") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            ball_moe_hidden = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--ball-moe-shared") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            ball_moe_shared = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--ball-moe-euclid") == 0) {
+            ball_moe_euclid = true;
+        }
+        else if (strcmp(argv[i], "--ball-moe-temp") == 0 && i + 1 < argc) {
+            ball_moe_temp = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--ball-moe-balance") == 0 && i + 1 < argc) {
+            ball_moe_balance = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--ball-moe-bias-rate") == 0 && i + 1 < argc) {
+            ball_moe_bias_rate = (float)atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--mtp-tie-head") == 0)          mtp_tie_head = true;
         else if (strcmp(argv[i], "--patch-local-rec") == 0)       patch_local_rec = true;
@@ -9364,6 +9406,20 @@ int main(int argc, char **argv)
                     ov.curv_moe_balance = curv_moe_balance;
                     ov.curv_moe_curv_init = curv_moe_curv;
                 }
+                if (curv_moe_off) {
+                    ov.curv_moe_experts = 0u;
+                    ov.curv_moe_topk = 0u;
+                }
+                if (ball_moe_experts > 0u) {
+                    ov.ball_moe_experts = ball_moe_experts;
+                    ov.ball_moe_topk = ball_moe_topk ? ball_moe_topk : 1u;
+                    ov.ball_moe_hidden = ball_moe_hidden;
+                    ov.ball_moe_shared = ball_moe_shared;
+                    ov.ball_moe_euclid = ball_moe_euclid ? 1u : 0u;
+                    ov.ball_moe_temp = ball_moe_temp;
+                    ov.ball_moe_balance = ball_moe_balance;
+                    ov.ball_moe_bias_rate = ball_moe_bias_rate;
+                }
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
                 if (lorentz_readout_flag) ov.lorentz_readout = 1u;
@@ -9555,6 +9611,20 @@ int main(int argc, char **argv)
                 cfg.curv_moe_temp = curv_moe_temp;
                 cfg.curv_moe_balance = curv_moe_balance;
                 cfg.curv_moe_curv_init = curv_moe_curv;
+            }
+            if (curv_moe_off) {
+                cfg.curv_moe_experts = 0u;
+                cfg.curv_moe_topk = 0u;
+            }
+            if (ball_moe_experts > 0u) {
+                cfg.ball_moe_experts = ball_moe_experts;
+                cfg.ball_moe_topk = ball_moe_topk ? ball_moe_topk : 1u;
+                cfg.ball_moe_hidden = ball_moe_hidden;
+                cfg.ball_moe_shared = ball_moe_shared;
+                cfg.ball_moe_euclid = ball_moe_euclid ? 1u : 0u;
+                cfg.ball_moe_temp = ball_moe_temp;
+                cfg.ball_moe_balance = ball_moe_balance;
+                cfg.ball_moe_bias_rate = ball_moe_bias_rate;
             }
             if (mtp_tie_head) cfg.mtp_tie_head = 1u;
             if (patch_local_rec) cfg.patch_local_rec = 1u;
@@ -11174,6 +11244,27 @@ int main(int argc, char **argv)
                         double tot = 0.0;
                         for (size_t e = 0; e < lE; e++) tot += ld[l * lE + e];
                         printf("  curv_moe_loads layer=%zu experts=%zu :", l, lE);
+                        for (size_t e = 0; e < lE; e++)
+                            printf("%s%.4f", e ? "," : "", tot > 0.0 ? ld[l * lE + e] / tot : 0.0);
+                        printf("\n");
+                    }
+                }
+                free(ld);
+                free(lvbuf);
+            }
+        }
+        if (m.cfg.ball_moe_experts > 0u && val_path) {
+            size_t lvlen = 0;
+            uint8_t *lvbuf = read_entire_file(val_path, &lvlen);
+            if (lvbuf) {
+                const size_t lE = (size_t)m.cfg.ball_moe_experts;
+                const size_t lL = (size_t)m.cfg.n_layers;
+                double *ld = (double *)calloc((lL * lE) > 0u ? (lL * lE) : 1u, sizeof(double));
+                if (ld && wubu_ball_moe_load_probe(&m, lvbuf, lvlen, 16, ld, lL * lE) == 0) {
+                    for (size_t l = 0; l < lL; l++) {
+                        double tot = 0.0;
+                        for (size_t e = 0; e < lE; e++) tot += ld[l * lE + e];
+                        printf("  ball_moe_loads layer=%zu experts=%zu :", l, lE);
                         for (size_t e = 0; e < lE; e++)
                             printf("%s%.4f", e ? "," : "", tot > 0.0 ? ld[l * lE + e] / tot : 0.0);
                         printf("\n");
