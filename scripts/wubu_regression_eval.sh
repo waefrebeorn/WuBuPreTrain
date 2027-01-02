@@ -5115,6 +5115,7 @@ gate_FB() {
   local rc=0
   python3 tools/gpu_cluster/tests/test_universal_merge.py >>"$log" 2>&1 || rc=$?
   python3 tools/gpu_cluster/tests/test_peer_sync.py >>"$log" 2>&1 || rc=$?
+  python3 tests/test_peer_checkpoint_key.py >>"$log" 2>&1 || rc=$?
   local ok=0
   python3 - "$log" "$out" <<'PYFB' || ok=1
 import json, re, sys

@@ -307,6 +307,32 @@ def _remote_sha(transport: Transport, key: str) -> str:
         return ""
 
 
+def _peer_checkpoint_key(peer: dict[str, Any]) -> str:
+    """Resolve current manifests and legacy hive manifests.
+
+    Legacy hive manifests store a bare filename in "checkpoint", relative to
+    peers/<node>/. An explicit checkpoint_key always takes precedence.
+    """
+    current = peer.get("checkpoint_key")
+    if current:
+        return str(current)
+    legacy = peer.get("checkpoint")
+    if not isinstance(legacy, str) or not legacy.strip():
+        return ""
+    legacy = legacy.strip()
+    parts = legacy.split("/")
+    if legacy.startswith("/") or chr(92) in legacy or any(part in ("", ".", "..") for part in parts):
+        return ""
+    if len(parts) == 1:
+        node = str(peer.get("node") or "")
+        if not node or "/" in node or node in (".", ".."):
+            return ""
+        return f"{PEER_KEY_TEMPLATE.format(node=node)}/{legacy}"
+    if len(parts) >= 3 and parts[0] == "peers":
+        return legacy
+    return ""
+
+
 def _peer_manifests(transport: Transport, self_node: str) -> list[dict[str, Any]]:
     manifests = []
     try:
@@ -479,7 +505,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 "reason": "",
             }
             attempts.append(record)
-            ckpt_key = str(peer.get("checkpoint_key") or "")
+            ckpt_key = _peer_checkpoint_key(peer)
             if not ckpt_key:
                 record["reason"] = "missing_checkpoint_key"
                 continue
