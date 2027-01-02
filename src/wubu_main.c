@@ -6070,7 +6070,7 @@ int main(int argc, char **argv)
     bool   has_entail_cone_grad_cap = false;
     double entail_cone_grad_cap = 0.0;
     bool   has_ball_infonce_weight = false;
-    double ball_infonce_weight = 0.05;
+    double ball_infonce_weight = 0.01;
     bool   has_ball_infonce_temp = false;
     double ball_infonce_temp = 0.2;
     bool   has_ball_infonce_stride = false;
