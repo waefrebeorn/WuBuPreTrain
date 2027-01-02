@@ -1050,7 +1050,6 @@ All training runs on the owner's laptop (Hermes); Grok Bot only codes and fixes.
 - 2027-01-02: folded into main: swarm-l372-port-b6a79cc2, swarm-l371-math-nested-ball-curvature-ladder, swarm-l375-math-nest-tangent-flow.
 
 - 2027-01-02: folded into main: carry/04aa9ad800.
-
 Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: swarm-l348-audit-G-1798792470, swarm-l383-gap-round-3, swarm-l398-gap-round-3-fix.
 
@@ -1059,3 +1058,5 @@ Board correction: the Lorentz-under-geodesic fix landed as 85531e33.
 - 2027-01-02: folded into main: carry/256389ec47.
 
 - 2027-01-02: folded into main: carry/2b244722e7.
+
+- 2027-01-02: Gate AU forces recompile of test_mother_seed_live.o so stale cached objects cannot fail the matched-control parity check (70/0, control_bpc == ref_bpc).

@@ -2922,6 +2922,10 @@ gate_AU() {
   local out="${GATE_TMP}/mother_seed_live.out"
   local pyout="${GATE_TMP}/dory_live_selftest.json"
   reset_test_scratch
+  # Never trust an mtime-cached test object here: a stale test_mother_seed_live.o
+  # from another worktree made Gate AU run the pre-fix reference and fail the
+  # matched-control parity check. Recompile this TU from the checked-out source.
+  rm -f obj/std/tests/test_mother_seed_live.o
   make -j"$NPROC" test_mother_seed_live >"$log" 2>&1
   local build_rc=$?
   if [ "$build_rc" -ne 0 ]; then
