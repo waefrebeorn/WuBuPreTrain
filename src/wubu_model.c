@@ -18,6 +18,7 @@
 #include "wubu_kvfs.h"
 #include "wubu_loxorel.h"
 #include "wubu_nest_rot.h"
+#include "wubu_tangent_flow.h"
 #include "wubu_huginn.h"
 #include "wubu_llb.h"
 #include "wubu_curv_moe.h"
@@ -385,7 +386,7 @@ static void wubu_llb_params_from_cfg(const WuBuConfig *cfg, double c_h,
 
 static bool wubu_model_params_finite(const WuBuModel *m)
 {
-    return m && wubu_float_span_finite(m->params, m->n_params);
+    return m && wubu_fastpath_all_finite_f32(m->params, m->n_params) != 0;
 }
 
 /* W2500-2011: Dataset fingerprint hashing first & last 1 MiB */
@@ -1185,6 +1186,16 @@ static inline double softplus_d(double x)
     if (x > 25.0) return x;
     if (x < -25.0) return exp(x);
     return log1p(exp(x));
+}
+
+static size_t tangent_flow_rank_eff(const WuBuConfig *cfg, size_t D)
+{
+    size_t r = (cfg && cfg->tangent_flow_rank > 0u)
+             ? (size_t)cfg->tangent_flow_rank : 8u;
+    if (D == 0u) return 0u;
+    if (r > D) r = D;
+    if (r < 1u) r = 1u;
+    return r;
 }
 
 static inline double sigmoid_d(double x)
@@ -3226,8 +3237,11 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.llb_q_max = 0.90f;
     c.llb_stem_r0 = 0.75f;
     c.layer_transport = 1u;
+    c.tangent_flow = 1u;
+    c.tangent_flow_rank = 8u;
+    c.tangent_flow_gain = 1.0f;
     c.shell_scale = (float)WUBU_PHI;
-    c.shell_spread_lambda = 0.0f;
+    c.shell_spread_lambda = 1.0f;
     c.shell_schedule_warmup = 0u;
     c.shell_schedule_decay = 0.0f;
     c.nest_transition = 1u;
@@ -3525,6 +3539,13 @@ static void compute_layout(WuBuModel *m)
         lo += wubu_nest_rot_param_count((int)D);
     } else {
         m->lo_nest_rot = SIZE_MAX;
+    }
+    if (m->cfg.tangent_flow != 0u) {
+        m->lo_tangent_flow = lo;
+        lo += wubu_tangent_flow_param_count((int)D,
+                (int)tangent_flow_rank_eff(&m->cfg, D));
+    } else {
+        m->lo_tangent_flow = SIZE_MAX;
     }
     m->layer_stride = lo;
 
@@ -3892,6 +3913,9 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
                       : 2.0 * layer_curvature_floor(&m->cfg, l);
         if (m->lo_nest_rot != SIZE_MAX)
             wubu_nest_rot_init((int)D, lp + m->lo_nest_rot);
+        if (m->lo_tangent_flow != SIZE_MAX)
+            wubu_tangent_flow_init((int)D,
+                (int)tangent_flow_rank_eff(cfg, D), lp + m->lo_tangent_flow);
         if (cfg->curv_init_frac > 0.0f) {
             double frac = (double)cfg->curv_init_frac;
             if (frac > 1.0) frac = 1.0;
@@ -4720,8 +4744,15 @@ static inline double hyp_norm_conformal(double c, double qmax, double m2,
 
 static void hyp_rmsnorm_fwd(const float *x, const float *w, float *y,
                             float *rrms_out, size_t T, size_t D,
-                            double c, double qmax)
+                            double c, double qmax, uint32_t fastpath)
 {
+    if (fastpath != 0u) {
+        WuBuFastPathCfg fp;
+        wubu_model_fastpath_cfg(&fp, D);
+        if (wubu_fastpath_hyp_rmsnorm_fwd_f32(&fp, x, w, y, rrms_out, T, D,
+                                              c, qmax) == 0)
+            return;
+    }
     const double eps = 1e-5;
     const double inv_D = 1.0 / (double)D;
     for (size_t t = 0; t < T; t++) {
@@ -4744,8 +4775,15 @@ static void hyp_rmsnorm_fwd(const float *x, const float *w, float *y,
 static void hyp_rmsnorm_bwd(const float *x, const float *w, const float *rrms,
                             const float *dy, float *dx, double *dw,
                             size_t T, size_t D, double c, double qmax,
-                            double *dc_acc)
+                            double *dc_acc, uint32_t fastpath)
 {
+    if (fastpath != 0u) {
+        WuBuFastPathCfg fp;
+        wubu_model_fastpath_cfg(&fp, D);
+        if (wubu_fastpath_hyp_rmsnorm_bwd_f32(&fp, x, w, rrms, dy, dx, dw,
+                                              T, D, c, qmax, dc_acc) == 0)
+            return;
+    }
     (void)rrms;
     const double eps = 1e-5;
     const double inv_D = 1.0 / (double)D;
@@ -4795,7 +4833,7 @@ static void final_rmsnorm_fwd(const WuBuModel *m, const float *x, const float *w
 {
     if (m->cfg.hyp_rmsnorm != 0u)
         hyp_rmsnorm_fwd(x, w, y, NULL, T, D, wubu_layer_curvature(m, 0u),
-                        wubu_ball_norm_limit(&m->cfg));
+                        wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
     else
         rmsnorm_fwd(x, w, y, NULL, T, D, m->cfg.fastpath);
 }
@@ -6788,6 +6826,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const bool transport_on = (m->cfg.layer_transport != 0u && !euc);
     const bool nest_on = (m->cfg.nest_transition != 0u && !euc &&
                           m->lo_nest_rot != SIZE_MAX);
+    const bool tf_on = (m->cfg.tangent_flow != 0u &&
+                        m->lo_tangent_flow != SIZE_MAX);
+    const size_t tf_rank = tf_on ? tangent_flow_rank_eff(&m->cfg, D) : 0u;
+    const int tf_identity = (m->cfg.tangent_flow == 2u) ? 1 : 0;
 
     const bool entropy_patch = (m->cfg.patch_mode == 1u);
     size_t P = wubu_effective_patch_bytes(&m->cfg);
@@ -7081,6 +7123,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (m->cfg.loxorel != 0u) act_floats += S_alloc * TDb + TDb;
     if (transport_on) act_floats += S_total * TDb;  /* pre-transport residual states (per slot) */
     if (nest_on) act_floats += S_total * TDb;       /* pre-rotation residual states (per slot) */
+    if (tf_on) act_floats += S_total * TDb;         /* pre-flow level outputs (per slot) */
     if (huginn_on) act_floats += 3u * TDb;  /* anchor + two detached-state buffers */
     if (act_floats < 16u) act_floats = 16u;
 
@@ -7143,6 +7186,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     if (transport_on) { tr_pre = buf + pos; pos += S_total * TDb; }
     float *nest_pre = NULL;
     if (nest_on) { nest_pre = buf + pos; pos += S_total * TDb; }
+    float *tf_pre = NULL;
+    if (tf_on) { tf_pre = buf + pos; pos += S_total * TDb; }
     float *df1_bk  = buf + pos; pos += TFb;
     float *df2_bk  = buf + pos; pos += TFb;
     float *dw_tmp  = buf + pos; pos += max_w_elems;
@@ -7464,7 +7509,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             if ((uint32_t)l + 1u > g_bp_captured) g_bp_captured = (uint32_t)l + 1u;
         }
         if (m->cfg.hyp_rmsnorm != 0u)
-            hyp_rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, c, wubu_ball_norm_limit(&m->cfg));
+            hyp_rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, c,
+                            wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
         else
             rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D, m->cfg.fastpath);
         wubu_conv1d_silu_fwd_simd(xn1_l, conv_w, conv_b, cz_l, xc_l, TB, D);
@@ -7787,7 +7833,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (m->cfg.hyp_rmsnorm != 0u)
                 hyp_rmsnorm_fwd(x1_l, lp + m->lo_ln_attn, xn_a, rrms_a, TB, D, c,
-                                wubu_ball_norm_limit(&m->cfg));
+                                wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
             else
                 rmsnorm_fwd(x1_l, lp + m->lo_ln_attn, xn_a, rrms_a, TB, D, m->cfg.fastpath);
             for (size_t i = 0; i < TDb; i++) xdp[i] = (double)xn_a[i];
@@ -7900,7 +7946,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
         if (m->cfg.hyp_rmsnorm != 0u)
             hyp_rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D, c,
-                            wubu_ball_norm_limit(&m->cfg));
+                            wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
         else
             rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D, m->cfg.fastpath);
         if (g_ffn_capture_buf && p < g_ffn_capture_layers && g_ffn_capture_dim == D) {
@@ -8043,6 +8089,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
         if (bp_cap_this) wubu_bp_store(g_bp_out_buf, (uint32_t)l, x_next, TB, D);
+        if (tf_on && s + 1u < S_total) {
+            const float *tfraw = lp + m->lo_tangent_flow;
+            memcpy(tf_pre + (s + 1u) * TDb, x_next, TDb * sizeof(float));
+            for (size_t t = 0u; t < TB; t++)
+                (void)wubu_tangent_flow_forward((int)D, (int)tf_rank, tfraw,
+                                                tf_pre + (s + 1u) * TDb + t * D,
+                                                x_next + t * D,
+                                                m->cfg.tangent_flow_gain,
+                                                tf_identity);
+        }
         if (transport_on && s + 1u < S_total) {
             const double c_next = wubu_layer_slot_curvature(
                 m, (size_t)phys_layer[s + 1u], slot_cycle[s + 1u], slot_is_core[s + 1u]);
@@ -8188,7 +8244,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
     if (m->cfg.hyp_rmsnorm != 0u)
         hyp_rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D, wubu_layer_curvature(m, 0u),
-                        wubu_ball_norm_limit(&m->cfg));
+                        wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
     else
         rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D, m->cfg.fastpath);
     if (out_hidden) memcpy(out_hidden, xf, T * D * sizeof(float));
@@ -8519,6 +8575,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         free(ball_infonce_dh);
+        wubu_multihop_cache_free(hop_cache);
         if (owns_buf) free(buf);
         BLT_PATCH_FREE();
         return forward_finite ? total_all : -2.0;
@@ -8768,7 +8825,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     memset(dx_hb, 0, TD * sizeof(float));
     if (m->cfg.hyp_rmsnorm != 0u)
         hyp_rmsnorm_bwd(h_byte, ln_f, rrmsf, dx_byte, dx_hb, grad_accum + m->off_ln_f,
-                        T, D, wubu_layer_curvature(m, 0u), wubu_ball_norm_limit(&m->cfg), NULL);
+                        T, D, wubu_layer_curvature(m, 0u), wubu_ball_norm_limit(&m->cfg), NULL,
+                        m->cfg.fastpath);
     else
         rmsnorm_bwd(h_byte, ln_f, rrmsf, dx_byte, dx_hb, grad_accum + m->off_ln_f, T, D, m->cfg.fastpath);
     if (!patch_mode) dx_bk = dx_hb;
@@ -9157,7 +9215,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         if (m->cfg.hyp_rmsnorm != 0u) {
             double d_c_norm = 0.0;
             hyp_rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, c,
-                            wubu_ball_norm_limit(&m->cfg), &d_c_norm);
+                            wubu_ball_norm_limit(&m->cfg), &d_c_norm, m->cfg.fastpath);
             d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
         } else {
             rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D, m->cfg.fastpath);
@@ -9210,7 +9268,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         double d_c_norm = 0.0;
                         hyp_rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
                                         glp + m->lo_ln_attn, TB, D, c,
-                                        wubu_ball_norm_limit(&m->cfg), &d_c_norm);
+                                        wubu_ball_norm_limit(&m->cfg), &d_c_norm,
+                                        m->cfg.fastpath);
                         d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
                     } else {
                         rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
@@ -9966,7 +10025,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         if (m->cfg.hyp_rmsnorm != 0u) {
             double d_c_norm = 0.0;
             hyp_rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, c,
-                            wubu_ball_norm_limit(&m->cfg), &d_c_norm);
+                            wubu_ball_norm_limit(&m->cfg), &d_c_norm, m->cfg.fastpath);
             d_alpha_eff_layer[p] += d_c_norm * loop_scale * sigmoid_d(alpha);
         } else {
             rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D, m->cfg.fastpath);
@@ -10145,6 +10204,26 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             d_alpha_eff_layer[p_prev] += dc_prev * ls_prev * sigmoid_d(alpha_prev);
             d_alpha_eff_layer[p] += dc_cur * loop_scale * sigmoid_d(alpha);
         }
+        if (tf_on && s > 0u) {
+            const size_t p_prev = wubu_phys_layer(&m->cfg, (size_t)phys_layer[s - 1u]);
+            const float *tfraw = m->params + m->off_layers +
+                                 p_prev * m->layer_stride + m->lo_tangent_flow;
+            double *tfg = grad_accum + m->off_layers +
+                          p_prev * m->layer_stride + m->lo_tangent_flow;
+            const size_t np = wubu_tangent_flow_param_count((int)D, (int)tf_rank);
+            float *gbuf = (np > 0u) ? (float *)calloc(np, sizeof(float)) : NULL;
+            if (gbuf) {
+                const float *x_pre = tf_pre + s * TDb;
+                for (size_t t = 0u; t < TB; t++)
+                    (void)wubu_tangent_flow_backward((int)D, (int)tf_rank, tfraw,
+                                                     x_pre + t * D, dx + t * D,
+                                                     dx + t * D, gbuf,
+                                                     m->cfg.tangent_flow_gain,
+                                                     tf_identity);
+                for (size_t i = 0u; i < np; i++) tfg[i] += (double)gbuf[i];
+                free(gbuf);
+            }
+        }
     }
 
     if (!euc) {
@@ -10257,7 +10336,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     free(mtp_buf);
     free(enc_work);
     if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
-        if (owns_buf) free(buf);
+    free(ball_infonce_dh);
+    if (owns_buf) free(buf);
     BLT_PATCH_FREE();
     if (!isfinite(total_all) || !wubu_double_span_finite(grad_accum, m->n_params)) return -2.0;
     if (out_max_ball_norm2 && (!isfinite(*out_max_ball_norm2) || *out_max_ball_norm2 >= 1.0)) return -2.0;
@@ -14611,7 +14691,8 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             rmsnorm_unit_fwd(xn, x, NULL, 1u, D);
         }
         if (m->cfg.hyp_rmsnorm != 0u)
-            hyp_rmsnorm_fwd(x, ln1, xn, NULL, 1, D, c, wubu_ball_norm_limit(&m->cfg));
+            hyp_rmsnorm_fwd(x, ln1, xn, NULL, 1, D, c, wubu_ball_norm_limit(&m->cfg),
+                            m->cfg.fastpath);
         else
             rmsnorm_fwd(x, ln1, xn, NULL, 1, D, m->cfg.fastpath);
         if (curv_r_off != SIZE_MAX)
@@ -14863,7 +14944,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             if (xn_s && rr_s && xd_s && od_s && wpk) {
                 if (m->cfg.hyp_rmsnorm != 0u)
                     hyp_rmsnorm_fwd(x, lp + m->lo_ln_attn, xn_s, rr_s, 1u, D, c,
-                                    wubu_ball_norm_limit(&m->cfg));
+                                    wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
                 else
                     rmsnorm_fwd(x, lp + m->lo_ln_attn, xn_s, rr_s, 1, D, m->cfg.fastpath);
                 for (size_t j = 0; j < D; j++) xd_s[j] = (double)xn_s[j];
@@ -14952,7 +15033,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             float moe_rr = 0.0f;
             if (m->cfg.hyp_rmsnorm != 0u)
                 hyp_rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, c,
-                                wubu_ball_norm_limit(&m->cfg));
+                                wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
             else
                 rmsnorm_fwd(x, ln2, xn, &moe_rr, 1, D, m->cfg.fastpath);
             WuBuCurvMoECfg moe_cfg;
@@ -15011,6 +15092,21 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 if (sqrt(d2) / (sqrt(h2) + 1e-8) < loop_early_eps) early_done = 1u;
             }
             memcpy(st->loop_prev, x, D * sizeof(float));
+        }
+        if (m->cfg.tangent_flow != 0u && m->lo_tangent_flow != SIZE_MAX &&
+            s + 1u < S) {
+            const int tf_id = (m->cfg.tangent_flow == 2u) ? 1 : 0;
+            const int tf_r = (int)tangent_flow_rank_eff(&m->cfg, D);
+            float xtf_pre[512];
+            float *xb = (D <= 512u) ? xtf_pre : (float *)malloc(D * sizeof(float));
+            if (xb) {
+                memcpy(xb, x, D * sizeof(float));
+                (void)wubu_tangent_flow_forward((int)D, tf_r,
+                                                lp + m->lo_tangent_flow,
+                                                xb, x, m->cfg.tangent_flow_gain,
+                                                tf_id);
+                if (xb != xtf_pre) free(xb);
+            }
         }
         if (m->cfg.layer_transport != 0u && !euc && s + 1u < S) {
             int nk = 0, ncore = 0, nle = 0, npre = 0, ncoda = 0;
@@ -16701,6 +16797,12 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.nest_rot", l);
             ADD_TENSOR(nm, base + m->lo_nest_rot, wubu_nest_rot_param_count((int)D));
         }
+        if (m->lo_tangent_flow != SIZE_MAX) {
+            snprintf(nm, sizeof(nm), "L%zu.tangent_flow", l);
+            ADD_TENSOR(nm, base + m->lo_tangent_flow,
+                       wubu_tangent_flow_param_count((int)D,
+                           (int)tangent_flow_rank_eff(&m->cfg, D)));
+        }
         if (m->cfg.delta_mem != 0u) {
             const size_t R  = effective_delta_rank(&m->cfg);
             const size_t DR = H * R;
@@ -18097,6 +18199,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("entail_cone_aperture")) cfg.entail_cone_aperture = f;
                 else if (MATCH_KEY("entail_cone_grad_cap")) cfg.entail_cone_grad_cap = f;
                 else if (MATCH_KEY("shell_schedule_decay")) cfg.shell_schedule_decay = f;
+                else if (MATCH_KEY("tangent_flow_gain")) cfg.tangent_flow_gain = f;
             else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
             else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
             else if (MATCH_KEY("patch_ctx_scale"))      cfg.patch_ctx_scale      = f;
@@ -20548,14 +20651,14 @@ void wubu_hyp_rmsnorm_fwd_f32(const float *x, const float *w, float *y,
                               float *rrms_out, size_t T, size_t D,
                               double c, double qmax)
 {
-    hyp_rmsnorm_fwd(x, w, y, rrms_out, T, D, c, qmax);
+    hyp_rmsnorm_fwd(x, w, y, rrms_out, T, D, c, qmax, 0u);
 }
 
 void wubu_hyp_rmsnorm_bwd_f32(const float *x, const float *w, const float *dy,
                               float *dx, double *dw, size_t T, size_t D,
                               double c, double qmax, double *dc_acc)
 {
-    hyp_rmsnorm_bwd(x, w, NULL, dy, dx, dw, T, D, c, qmax, dc_acc);
+    hyp_rmsnorm_bwd(x, w, NULL, dy, dx, dw, T, D, c, qmax, dc_acc, 0u);
 }
 
 void wubu_hyp_rope_fwd_f32(float *u, size_t T, size_t H, size_t DH,
