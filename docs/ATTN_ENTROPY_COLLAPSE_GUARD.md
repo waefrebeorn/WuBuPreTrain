@@ -30,7 +30,7 @@ The gradients are exact for the reported loss (finite-difference checked in
 | `WuBuBallAttnCfg` | same two fields; `wba_forward_core` tracks stats, `wba_row_bwd` adds the hinge gradient |
 | `wubu_model.c` | `fill_attn_cfg` resolves the floor, adds `weight * hinge_mean` to the loss, accumulates `attn_collapse_rows` into `WuBuTrainStats` |
 | `wubu_gpu_kernels.cu` | `wubu_t_attn_entropy_reduce_kernel` (per-head CUDA reduction, atomically adds the penalty to `d_scalar[0]`); `wubu_t_attn_row_bwd_kernel` adds the hinge gradient; stats in `WuBuGpuTrainStats` |
-| `wubu_main.c` | `--attn-entropy-floor F`, `--attn-entropy-weight W`, summary line `attn_entropy_floor=... collapse_rows=...` |
+| `wubu_main.c` | `--attn-entropy-floor F`, `--attn-entropy-weight W` (`--attn-entropy-lambda L` alias), summary line `attn_entropy_floor=... collapse_rows=...` |
 
 ### Defaults (ALL DESIGNS ON)
 

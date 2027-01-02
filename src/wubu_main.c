@@ -3225,7 +3225,7 @@ static void print_usage(const char *prog)
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
-           "             [--attn-entropy-floor F] [--attn-entropy-weight W]  (attention entropy collapse guard)\n"
+           "             [--attn-entropy-floor F] [--attn-entropy-weight W|--attn-entropy-lambda L]  (attention entropy collapse guard)\n"
            "             [--attn-specnorm SIGMA] [--attn-specnorm-iters K]  (sigmaReparam spectral cap on W_q/W_k)\n"
            "             [--ball-hops N] [--ball-hop-window N] [--ball-hop-tau T] [--ball-hop-geo G]\n"
            "             [--ball-attn-agg tangent|gyromid]\n"
@@ -7342,7 +7342,8 @@ int main(int argc, char **argv)
             pretrain_ov.attn_entropy_floor = atof(argv[++i]);
             pretrain_ov.has_attn_entropy_floor = true;
         }
-        else if (strcmp(argv[i], "--attn-entropy-weight") == 0 && i + 1 < argc) {
+        else if ((strcmp(argv[i], "--attn-entropy-weight") == 0 ||
+                  strcmp(argv[i], "--attn-entropy-lambda") == 0) && i + 1 < argc) {
             pretrain_ov.attn_entropy_weight = atof(argv[++i]);
             if (pretrain_ov.attn_entropy_weight < 0.0) pretrain_ov.attn_entropy_weight = 0.0;
             pretrain_ov.has_attn_entropy_weight = true;
