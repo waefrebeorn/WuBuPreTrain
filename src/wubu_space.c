@@ -510,9 +510,15 @@ void wubu_parallel_transport(double c, const double *x, const double *y, const d
  *   3. u = P^{c_to}_{0->0}(v) = v                (parallel transport at origin)
  *   4. y = exp_{c_to}^0(u)                       (retract into target ball)
  * and clamps the target ball radius with c_to * ||y||^2 <= max_bn2
- * (max_bn2 <= 0 disables the guard).  Points outside the source ball are
- * compacted toward the source boundary before the log map so the map always
- * stays inside the manifold (the backward differentiates this compaction).  */
+ * (max_bn2 <= 0 uses the documented default 1 - 1e-6).  Points outside the
+ * source ball are compacted toward the source boundary before the log map so
+ * the map always stays inside the manifold (the backward differentiates this
+ * compaction).  */
+static double wubu_transport_guard_limit(double max_bn2)
+{
+    return (max_bn2 > 0.0) ? max_bn2 : (1.0 - 1e-6);
+}
+
 int wubu_curvature_transport_fwd(double c_from, double c_to,
                                  const double *x, double *out,
                                  double max_bn2, size_t d)
@@ -538,8 +544,8 @@ int wubu_curvature_transport_fwd(double c_from, double c_to,
         return -2;
     }
 
-    const double xin_lim = (max_bn2 > 0.0 && max_bn2 < 1.0 - 1e-9)
-                               ? max_bn2 : (1.0 - 1e-9);
+    const double guard_lim = wubu_transport_guard_limit(max_bn2);
+    const double xin_lim = (guard_lim < 1.0 - 1e-9) ? guard_lim : (1.0 - 1e-9);
     double xn2 = wubu_vec_norm_sq(x, d);
     double s_in = 1.0;
     if (c_from * xn2 > xin_lim) {
@@ -557,11 +563,11 @@ int wubu_curvature_transport_fwd(double c_from, double c_to,
     if (v != stack_v) free(v);
     if (xin != stack_xin) free(xin);
 
-    if (max_bn2 > 0.0) {
+    {
         double bn2 = c_to * wubu_vec_norm_sq(out, d);
         if (!isfinite(bn2)) return -3;
-        if (bn2 > max_bn2) {
-            double s = sqrt(max_bn2 / bn2);
+        if (bn2 > guard_lim) {
+            double s = sqrt(guard_lim / bn2);
             for (size_t i = 0u; i < d; i++) out[i] *= s;
         }
     }
@@ -600,8 +606,8 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
         return -2;
     }
 
-    const double xin_lim = (max_bn2 > 0.0 && max_bn2 < 1.0 - 1e-9)
-                               ? max_bn2 : (1.0 - 1e-9);
+    const double guard_lim = wubu_transport_guard_limit(max_bn2);
+    const double xin_lim = (guard_lim < 1.0 - 1e-9) ? guard_lim : (1.0 - 1e-9);
     double xn2 = wubu_vec_norm_sq(x, d);
     double s_in = 1.0;
     if (c_from * xn2 > xin_lim) {
@@ -618,17 +624,17 @@ int wubu_curvature_transport_bwd(double c_from, double c_to,
 
     /* Differentiate the radial norm guard if it bound the output. */
     double bn2 = c_to * wubu_vec_norm_sq(y, d);
-    if (max_bn2 > 0.0 && bn2 > max_bn2) {
+    if (bn2 > guard_lim) {
         double yn = sqrt(wubu_vec_norm_sq(y, d));
-        double s  = (yn > 0.0) ? sqrt(max_bn2 / bn2) : 0.0;
+        double s  = (yn > 0.0) ? sqrt(guard_lim / bn2) : 0.0;
         double yhat_dot_dy = 0.0;
         for (size_t i = 0u; i < d; i++)
             yhat_dot_dy += dy[i] * (y[i] / (yn > 0.0 ? yn : 1.0));
         for (size_t i = 0u; i < d; i++)
             dym[i] = s * (dy[i] - yhat_dot_dy * (y[i] / (yn > 0.0 ? yn : 1.0)));
-        /* The guarded point is y = sqrt(max_bn2 / c_to) * y_raw / ||y_raw||,
+        /* The guarded point is y = sqrt(guard_lim / c_to) * y_raw / ||y_raw||,
          * which still depends on c_to through the clamped radius. */
-        if (dc_to) *dc_to += -(yhat_dot_dy * sqrt(max_bn2 / c_to)) / (2.0 * c_to);
+        if (dc_to) *dc_to += -(yhat_dot_dy * sqrt(guard_lim / c_to)) / (2.0 * c_to);
     } else {
         memcpy(dym, dy, d * sizeof(double));
     }
