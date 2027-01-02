@@ -378,3 +378,5 @@
 - 2027-01-02: folded into main: carry/ee0d6e058b, swarm-l614-math-tangent-flow-residual-fix, swarm-l624-math-golden-fmatrix-fixed-mixer-fix, swarm-l601-math-tangent-flow-residual, swarm-l645-math-hive-sorted-drop-index, swarm-l640-math-riemannian-sgd-momentum.
 
 - 2027-01-02: folded into main: swarm-l629-math-ssm-attn-layer-schedule, swarm-l611-math-riem-adam-all-matrices-fix, swarm-l625-math-hyp-linear-attention-context.
+
+- 2027-01-02: folded into main: carry/a878d00372.
