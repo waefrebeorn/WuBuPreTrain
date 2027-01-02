@@ -61,8 +61,8 @@ Coverage summary: all **191/191** test files are named below across **134** prop
 | Geodesic integrator on `S²`, arc length `=\|v\|T`, great-circle distance | `test_wubu_manifold.c` | none (unverified) | **MISSING** | G1/G6: spherical branch integration is absent from the live path. |
 | Entailment cone aperture `(0,π/2]`, inward child entailed, off-axis not entailed | `test_wubu_entail2.c:24-41` | none (only distance + scalar confidence in loss) (unverified) | **MISSING** | G6/G1: hierarchical consistency for text/knowledge data. |
 | Analogy composition `d = c + (a-b)` and `exp0(log0(x))==x` | `test_wubu_hanalogy.c:31-40` | none (unverified) | **MISSING** | G7: compositional knowledge/edit retrieval. |
-| Hyperbolic kNN exact nearest, distance-ordered top-k, self-excluded recall | `test_wubu_hknn.c:21-46` | none as a ball index (KV recall is Euclidean) (unverified) | **MISSING** | G6/G7: recall memory and retrieval need a metric index. |
-| Hyperbolic k-means centers on-ball, all assigned, blobs recovered | `test_wubu_hkmeans.c:44-55`; `test_wubu_hdpc.c:40-53`; `test_wubu_kpp.c:29-60` | none (unverified) | **MISSING** | G6: thematic memory / data routing index. |
+| Hyperbolic kNN exact nearest, distance-ordered top-k, self-excluded recall | `test_wubu_hknn.c:21-46` | `src/wubu_ball_memory.c` `wubu_ball_knn`; `tests/test_ball_memory.c` (55 checks) | **WIRED** | G6/G7: ball memory index behind `--ball-memory-index` (`docs/BALL_MEMORY_INDEX.md`). |
+| Hyperbolic k-means centers on-ball, all assigned, blobs recovered | `test_wubu_hkmeans.c:44-55`; `test_wubu_hdpc.c:40-53`; `test_wubu_kpp.c:29-60` | `src/wubu_ball_memory.c` `wubu_ball_hkmeans`; `tests/test_ball_memory.c` | **WIRED** | G6: leaf clustering of the ball memory index. |
 | HTSNE P/Q normalization and KL decrease | `test_wubu_htsne.c:31-60` | none (unverified) | **PRESENT-UNWIRED** | G6: embedding diagnostics, not a training lever. |
 | UMAP fuzzy weights symmetric, CE finite, structure lowers CE | `test_wubu_humap.c:29-58` | none (unverified) | **PRESENT-UNWIRED** | G6: diagnostics. |
 | Golden-angle scan coverage uniformity / progressive coverage | `test_wubu_golden_scan.c:9,24` | none (the live sequence is linear token order) (unverified) | **MISSING** | G7: long-context retrieval ordering and sweep sampling. |
@@ -119,7 +119,7 @@ Coverage summary: all **191/191** test files are named below across **134** prop
 | Property / equation | Source test | Live WuBuPreTrain evidence | Status | Expected effect |
 |---|---|---|---|---|
 | Graph walk validity, graph→ball loss decreases, adjacency separation | `test_wubu_graph2ball.c:36-68` | none (unverified) | **PRESENT-UNWIRED** | G6: knowledge graph embeddings. |
-| Hyperbolic clustering accuracy, centers on-ball, all points assigned | `test_wubu_hkmeans.c:44-55`; `test_wubu_hdpc.c:40-53` | none (unverified) | **MISSING** | G6/G7: memory indexing. |
+| Hyperbolic clustering accuracy, centers on-ball, all points assigned | `test_wubu_hkmeans.c:44-55`; `test_wubu_hdpc.c:40-53` | `src/wubu_ball_memory.c` `wubu_ball_hkmeans`; `tests/test_ball_memory.c` | **WIRED** | G6/G7: memory indexing. |
 | Medoids are data points, outlier not chosen, clusters recovered | `test_wubu_hkmedoids.c:36-48` | none (unverified) | **MISSING** | G2/G6. |
 | KNN graph k neighbors, mutual symmetry, true nearest | `test_wubu_knngraph.c:37-63` | none (unverified) | **MISSING** | G6. |
 | Krum outlier flagging, scores finite non-negative | `test_wubu_hkrum.c:33-44` | Krum exists in hive mesh (`src/wubu_hive_mesh.c`) (unverified) | **PRESENT-UNWIRED** | G2 Byzantine aggregation. |
