@@ -1863,6 +1863,35 @@ static void test_wallclock_bpc_comparison(void)
     WuBuTrainStats rs, es;
     memset(&rs, 0, sizeof(rs));
     memset(&es, 0, sizeof(es));
+
+    /* Regression: the all-designs-on raw byte path must not blow up its
+     * first-step gradient. The Einstein-readout inputs outside the ball sent
+     * this path to gn ~ 1.36e13 and wubu_train returned -1 after step 1. The
+     * gate pins the step-1 gradient norm to a bounded value. */
+    const char *gn_env = getenv("WUBU_BLT_MAX_STEP1_GNORM");
+    double step1_gn_limit = gn_env ? strtod(gn_env, NULL) : 100.0;
+    if (!(step1_gn_limit > 0.0)) step1_gn_limit = 100.0;
+    WuBuModel gn_model;
+    int gn_ok = (wubu_init(&gn_model, &raw_cfg, 4242ULL) == 0);
+    CHECK(gn_ok, "all-on raw gradient probe model initializes");
+    if (gn_ok) {
+        WuBuTrainConfig gtc = tc;
+        gtc.steps = 1u;
+        WuBuTrainStats gst;
+        memset(&gst, 0, sizeof(gst));
+        int g_rc = wubu_train(&gn_model, (const uint8_t *)train, tlen,
+                              (const uint8_t *)val, vlen, &gtc, &gst);
+        CHECK(g_rc == 0 && gst.steps_done == 1u,
+              "all-on raw step-1 gradient probe trains");
+        CHECK(isfinite(gst.last_grad_norm) && gst.last_grad_norm > 0.0 &&
+              gst.last_grad_norm < step1_gn_limit,
+              "all-on raw step-1 gradient norm bounded (gn=%.4f < %.1f)",
+              gst.last_grad_norm, step1_gn_limit);
+        printf("METRIC blt_raw_step1_grad_norm=%.6f limit=%.1f\n",
+               gst.last_grad_norm, step1_gn_limit);
+        wubu_free(&gn_model);
+    }
+
     int rt = wubu_train(&raw_model, (const uint8_t *)train, tlen,
                         (const uint8_t *)val, vlen, &tc, &rs);
     int et = wubu_train(&ent_model, (const uint8_t *)train, tlen,

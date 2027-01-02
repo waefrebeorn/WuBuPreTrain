@@ -86,3 +86,17 @@ fineweb 2.2702 (overall 1.8881).
 - Verdict: the reported result is **invalidated** (see the status note at
   the top). `product_head_split` stays ON in the all-designs default; the
   corrected matched-token GPU rerun is queued in `docs/NOW.md`.
+- Verdict: **not adopted**. `--product-head-split` stays disabled
+  (default 0); the CUDA path is wired and parity-gated behind the flag.
+  (Owner order 2026-12-31 later turned every design ON by default; see
+  `docs/ALL_DESIGNS_ON.md`.)
+
+## Curvature-gradient fix (2026-12-31)
+
+With the split on, the Euclidean heads (`c_h = 1e-9`, a fixed constant) had
+their `d_c_h` still summed into the learnable layer curvature, including a
+`1 / (2 c_h)` term that inflated `alpha_c` gradients to ~1e9 (finite
+difference showed the true derivative was ~-0.005). Global gradient clipping
+then scaled every other gradient away and training stalled (Gate AJ failed).
+Commit `61c60cc` zeroes those fixed-curvature split heads' `d_c_h` before alpha
+propagation. Gate AJ passes again (`agreement=1.0000`, `cont=1.0000`).

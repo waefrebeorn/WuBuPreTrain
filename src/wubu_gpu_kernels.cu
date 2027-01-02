@@ -2576,14 +2576,22 @@ __global__ void wubu_t_geo_logits_bwd_kernel(const float *dlogits, const float *
                 double B = 1.0 - c * npy;
                 if (B < 1e-12) B = 1e-12;
                 double delta = 2.0 * c * diff2 / (A * B);
-                if (dz != 0.0 && delta > 1e-24 && isfinite(delta)) {
+                if (dz != 0.0 && delta > 0.0 && isfinite(delta)) {
                     double dist = wubu_nd_geo_acosh1p(delta) * inv_sqrtc;
                     double d2 = dist * dist;
-                    double sinh_b = sqrt(delta * (delta + 2.0));
-                    if (isfinite(d2) && d2 <= max_d2 && sinh_b > 1e-30 && isfinite(sinh_b)) {
+                    if (!isfinite(d2) || d2 > max_d2) {
+                        /* Forward clamps the squared distance to max_d2: the
+                         * logit -max_d2/tau still depends on tau exactly, so
+                         * keep dtau while the positional gradient stays zero. */
+                        dtau_block += dz * max_d2 / tau;
+                    } else {
                         dtau_block += dz * d2 / tau;
-                        double dL_dd = dz * (-2.0 * dist / tau);
-                        double inv_denom = dL_dd / (sqrtc * sinh_b);
+                        /* d(dist)/d(delta) = 1/(sqrtc*sqrt(delta*(delta+2)));
+                         * the acosh1p/sqrt ratio keeps the delta->0 limit exact. */
+                        double ratio = (delta > 1e-12)
+                                     ? wubu_nd_geo_acosh1p(delta) / sqrt(delta * (delta + 2.0))
+                                     : 1.0;
+                        double inv_denom = dz * (-2.0 * ratio) / (tau * c);
                         double cr = 4.0 * c * inv_denom / (A * B);
                         double cx = 2.0 * c * delta * inv_denom / A;
                         double cy = 2.0 * c * delta * inv_denom / B;
