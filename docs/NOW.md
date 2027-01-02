@@ -142,6 +142,7 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.5467 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s3855 commit5d4a8e7 live step61590 continuing
 - Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.9343 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2089 commit976a54d4 live step61590 continuing
 - Hermes status (issue #2, informational): [blocked] laptop-train-live-resume: your d8fbc5d9 all-on resume migration turned tiny continual red77/17 grow shrink canary nan params same stale pins; owner align tests/fix nan; gate manifest registered 3f469573; training continues
+- Hermes status (issue #2, informational): [working] laptop-train-live-resume: published peers/hermes wubu.best.wubu sha 86e9cb69 step55776 trainloss3.8527 valBPC5.2156 dom fineweb5.0123 wubu_val5.4189 tok/s2344 commit3f46957 live step56256 continuing
 
 ## Machines
 - grokbot: cloud host. Runs the Agentastic coding and fixing swarm only. Training runs on the laptop (see docs/LAPTOP_TRAINER.md). Can sleep when idle.
@@ -155,25 +156,25 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 ## In progress (Grok Bot swarm)
 - Fix wizard_distill planted-rollback gate under all-on
 - Fix review findings: Anisotropic resonant gating of nested levels (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/FASTPATH.md, docs/MERGE_LOG.md)
-- Fix live resume divergence and hang from reverted double-precision change
+- Fix live resume divergence and hang from reverted double-precision change (editing include/wubu_ball_attn.h, include/wubu_model.h, include/wubu_model_f64.inc, src/wubu_ball_attn.c, src/wubu_curv_router.c)
 - Fold swarm-l358-audit-AI-budget into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, src/wubu_model.c, tests/test_ckpt_grow_migrate.py)
 - Fold swarm-l357-nest-bench-stage4-fix into main
 - Lorentz hidden-state linear layer with Poincare bridge (editing README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md, include/wubu_model.h)
 - Fix failing gate CN (editing tests/test_wubu_pretrain.c)
-- Fold swarm-l363-sdft-continual-fix into main (editing README.md, docs/CHECKPOINT_GROWTH_MIGRATION.md, docs/NOW.md, docs/WIZARD_TRAIN.md, src/wubu_model.c)
-- Wire the complete owner hyperbolic transformer block (editing include/wubu_model.h, src/wubu_hyper_block.c, src/wubu_main.c, src/wubu_model.c, tests/test_hyper_block.c)
-- Fold swarm-l379-math-nest-fiber-connection into main (editing .gitignore, Makefile, README.md, config/scale_ladder/rung0.json, config/scale_ladder/rung1.json)
+- Wire the complete owner hyperbolic transformer block (editing src/wubu_gpu_kernels.cu)
+- Fold swarm-l379-math-nest-fiber-connection into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/BALL_ATTN_AGG.md)
 - Fix failing gate Z
-- Fix failing gate X
+- Fix failing gate X (editing README.md, docs/WIZARD_TRAIN.md)
 - Fold swarm-l400-math-nest-projective-cascade-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/NOW.md, docs/PROJECTIVE_CASCADE.md)
 - Fold swarm-l376-math-nest-scale-aware-maps into main (editing .gitignore, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NOW.md)
 - Fold swarm-l219-port-72a5557f into main
 - Fold swarm-l203-port-72a5557f into main
 - Fold swarm-l244-math-attn-entropy-collapse-guard into main
+- Fold swarm-l391-math-nest-descriptor-spread-fix into main (editing Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md, docs/NEST_DESCRIPTOR_SPREAD.md)
 - Fix review findings: Re-land the double-precision/probe heal without divergence
+- Fold swarm-l422-math-nest-scale-aware-maps-fix into main (editing .gitignore, Makefile, README.md, docs/ALL_DESIGNS_ON.md, docs/MATH_GAP_MAP.md)
 
 ## Recent results
-- swarm_l434_port_ce335a30: GOAL G5 | OUTCOME win | METRIC merged_build_rc 2 -> 0 (worker-reported)
 - swarm_l393_math_nest_resonant_anisotropy_gate: GOAL G1 | OUTCOME neutral | METRIC nest_gate_unit_checks 30 -> 30 (gate FO; post-merge build+manifest green; GPU A/B queued in needs-gpu) (worker-reported)
 - swarm_l433_port_02375ec9: GOAL G5 | OUTCOME win | METRIC wubu_fast_build 0 -> 1 (worker-reported)
 - swarm_l418_port_e3c7c339: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
@@ -183,17 +184,9 @@ Everyone works on main only. Pull before starting, commit small and often, and p
 - swarm_l445_math_euclidparam_embeddings: GOAL G1 | OUTCOME neutral | METRIC euclidparam_ckpt_conversion_checks 0 -> 17 (gate 49 -> 66 pass; GPU A/B queued needs-gpu) (worker-reported)
 - swarm_l435_heal_port_redo: GOAL G5 | OUTCOME win | METRIC all_on_train_eval_gate_checks 0 -> 52 (worker-reported)
 - swarm_l439_audit_AU_1798865790: GOAL G5 | OUTCOME win | METRIC gate_AU_checks_passed 69 -> 70 (worker-reported)
+- swarm_l442_port_ceac527a: GOAL G5 | OUTCOME win | METRIC ckpt_load_failures 12 -> 0 (worker-reported)
 
 ## needs-gpu
-
-- swarm-l396-math-gyromidpoint-attention (commit 0964809b): matched-token GPU A/B, ball-attention
-  value aggregation. Control `--ball-attn-agg tangent` vs treatment `--ball-attn-agg gyromid`
-  (default), seeds 42/43/44, 2,000,896 tokens/seed (steps 977 x batch 16 x ctx 128), same warm-start
-  checkpoint, held-out `data/wubu_val.txt` and the fixed FineWeb slice `data/val_fineweb_edu.txt`.
-  Exact command (RTX 5050, Hermes):
-  `python3 scripts/wubu_ball_attn_agg_ab.py --train-file data/wubu_train.txt --domain wubu=data/wubu_val.txt --domain fineweb=data/val_fineweb_edu.txt --checkpoint checkpoints/wubu.wubu --seeds 42,43,44 --steps 977 --batch 16 --workers 1 --lr 0.0008 --gpu-backend cuda --gpu-device 0 --out-dir /tmp/ball_attn_agg_ab`
-  The script passes `--ball-attn-agg tangent` to the baseline arm and `--ball-attn-agg gyromid` to the
-  treatment arm and logs per-domain BPC plus params, resident bytes, disk bytes, energy/token and
-  latency/token via `scripts/wubu_efficiency_pareto.py`. Win: mean paired BPC delta (gyromid - tangent)
-  <= -0.010, 95% paired CI upper < 0, worst domain <= +0.010 BPC, max_bn2 < 0.95, no Pareto regression
-  at matched tokens/params/seeds. Reported honestly; BPC is not a keep/drop gate (`docs/BALL_ATTN_AGG.md`).
+- swarm-l370-math-ball-vae-kl-latent @ 27e7abb: matched-token GPU A/B for the default-ON Poincare-ball VAE bottleneck. Control `--ball-vae-weight 0` vs treatment `--ball-vae-weight 0.01 --ball-vae-sigma 0.05`, seeds 42/43/44, >=2,000,000 tokens/seed (base scale 16*128=2048 tok/step => 1024 steps), `data/wubu_val.txt` + fixed FineWeb slice, per-domain BPC, all samples on-ball, latency/token increase <= 5%, full `scripts/wubu_efficiency_pareto.py` ledger. Win threshold: mean paired per-domain BPC delta <= -0.005 with 95% CI upper < 0, no domain worse than +0.010. Build: `bash scripts/build_wubu_gpu.sh --mode cuda`. Per seed and arm (on shown; control = same command with `--ball-vae-weight 0` and a distinct `--save`):
+  `./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --steps 1024 --batch 16 --workers 4 --seed 42 --lr 0.0008 --save /tmp/vae_on_42.wubu --ball-vae-weight 0.01 --ball-vae-sigma 0.05 --gpu-backend cuda --gpu-device 0`
+  Then `python3 scripts/wubu_efficiency_pareto.py measure` on each checkpoint and `compare` the treatment against its paired control.

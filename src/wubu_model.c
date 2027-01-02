@@ -50,6 +50,15 @@
 /* W2500-1769: SIGTERM/SIGINT graceful train-loop drain */
 static volatile sig_atomic_t g_wubu_stop_requested = 0;
 
+/* Mean wrapped-normal log density of the last live Ball-VAE bottleneck
+ * forward (NaN when the bottleneck did not run). */
+static double g_vae_last_log_density = NAN;
+
+double wubu_model_last_vae_log_density(void)
+{
+    return g_vae_last_log_density;
+}
+
 static void wubu_signal_handler(int sig)
 {
     (void)sig;
@@ -3354,6 +3363,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.ball_flow_weight = 0.02f;
     c.ball_flow_steps = 4u;
     c.ball_flow_noise = 0.05f;
+    c.ball_vae_weight = 0.01f;
+    c.ball_vae_sigma = 0.05f;
     switch (preset) {
         case WUBU_SCALE_TINY:
             c.n_layers = 2; c.d_model = 64;  c.n_heads = 8;  c.d_ff = 128; c.ctx_len = 64;
@@ -3795,6 +3806,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->cfg.ball_flow_steps > 32u) m->cfg.ball_flow_steps = 32u;
     if (!(m->cfg.ball_flow_noise >= 0.0f) || m->cfg.ball_flow_noise > 2.0f)
         m->cfg.ball_flow_noise = 0.05f;
+    if (!(m->cfg.ball_vae_weight >= 0.0f) || m->cfg.ball_vae_weight > 10.0f)
+        m->cfg.ball_vae_weight = 0.01f;
+    if (!(m->cfg.ball_vae_sigma > 0.0f) || m->cfg.ball_vae_sigma > 2.0f)
+        m->cfg.ball_vae_sigma = 0.05f;
     if (m->cfg.ngram_buckets > WUBU_MODEL_MAX_NGRAM_BUCKETS)
         m->cfg.ngram_buckets = WUBU_MODEL_MAX_NGRAM_BUCKETS;
     if (m->cfg.radial_tower > WUBU_RADIAL_TOWER_LEARNED)
@@ -4938,6 +4953,22 @@ static void final_rmsnorm_fwd(const WuBuModel *m, const float *x, const float *w
                         wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
     else
         rmsnorm_fwd(x, w, y, NULL, T, D, m->cfg.fastpath);
+    if (m->cfg.ball_vae_weight > 0.0f && T > 0u && D > 0u) {
+        const double c = wubu_layer_curvature(m, 0u);
+        const double scale = 1.0 / sqrt((double)D);
+        double *xr = (double *)malloc(D * sizeof(double));
+        double *mu = (double *)malloc(D * sizeof(double));
+        if (xr && mu) {
+            for (size_t t = 0; t < T; t++) {
+                float *yt = y + t * D;
+                for (size_t j = 0; j < D; j++) xr[j] = (double)yt[j] * scale;
+                wubu_lorentz_project_to_ball(c, xr, mu, D);
+                for (size_t j = 0; j < D; j++) yt[j] = (float)mu[j];
+            }
+        }
+        free(xr);
+        free(mu);
+    }
 }
 
 static inline void accum_f32_to_f64(double *dst, const float *src, size_t n)
@@ -6899,6 +6930,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                         float ce_scale)
 {
     if (!wubu_model_runtime_valid(m) || !tokens || seq_len == 0u) return -1.0;
+    g_vae_last_log_density = NAN;
     const size_t width_guard = (size_t)m->cfg.d_model + (size_t)m->cfg.vocab_size + 1u;
     if (seq_len > SIZE_MAX / (sizeof(float) * width_guard)) return -1.0;
     if (seq_len > (size_t)INT_MAX) return -1.0;
@@ -8362,6 +8394,92 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         wubu_ball_norm_limit(&m->cfg), m->cfg.fastpath);
     else
         rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D, m->cfg.fastpath);
+    /* Hyperbolic VAE bottleneck on the final hidden state:
+     * h -> exp_0(log_0(mu) + sigma*eps) on the ball with mu the ball
+     * projection of h, plus the closed-form Poincare prior KL added to the
+     * loss.  Eval/decode uses the deterministic bottleneck mean mu. */
+    double ball_vae_loss = 0.0;
+    float *ball_vae_in = NULL;
+    double *ball_vae_mu = NULL, *ball_vae_vnoise = NULL;
+    if (m->cfg.ball_vae_weight > 0.0f && !grad_accum && T > 0u && D > 0u) {
+        /* Deterministic bottleneck mean at eval/decode: mu = proj_ball(h/sqrt(D)). */
+        const double vc = wubu_layer_curvature(m, 0u);
+        const double vs = 1.0 / sqrt((double)D);
+        const double vsig = (double)m->cfg.ball_vae_sigma;
+        double *xr = (double *)malloc(D * sizeof(double));
+        double *mu = (double *)malloc(D * sizeof(double));
+        if (xr && mu) {
+            double ld_acc = 0.0;
+            int ld_ok = 1;
+            for (size_t t = 0; t < T; t++) {
+                float *xt = xf + t * D;
+                for (size_t j = 0; j < D; j++) xr[j] = (double)xt[j] * vs;
+                wubu_lorentz_project_to_ball(vc, xr, mu, D);
+                for (size_t j = 0; j < D; j++) xt[j] = (float)mu[j];
+                double ld = wubu_hvae_log_density(vc, mu, mu, vsig, D);
+                if (!isfinite(ld)) { ld_ok = 0; break; }
+                ld_acc += ld;
+            }
+            if (ld_ok) g_vae_last_log_density = ld_acc / (double)T;
+        }
+        free(xr);
+        free(mu);
+    }
+    if (m->cfg.ball_vae_weight > 0.0f && grad_accum && T > 0u && D > 0u) {
+        ball_vae_in = (float *)malloc(T * D * sizeof(float));
+        ball_vae_mu = (double *)malloc(T * D * sizeof(double));
+        ball_vae_vnoise = (double *)malloc(T * D * sizeof(double));
+        if (!ball_vae_in || !ball_vae_mu || !ball_vae_vnoise) {
+            free(ball_vae_in); ball_vae_in = NULL;
+            free(ball_vae_mu); ball_vae_mu = NULL;
+            free(ball_vae_vnoise); ball_vae_vnoise = NULL;
+        } else {
+            memcpy(ball_vae_in, xf, T * D * sizeof(float));
+            double vae_bn2 = 0.0;
+            const uint64_t vae_seed = (uint64_t)m->step * 0x9E3779B97F4A7C15ULL +
+                                      0xD1B54A32D192ED03ULL;
+            const double vkl = wubu_ball_vae_forward(
+                wubu_layer_curvature(m, 0u), xf, T, D, (double)m->cfg.ball_vae_sigma,
+                vae_seed, ball_vae_mu, ball_vae_vnoise, &vae_bn2);
+            if (!isfinite(vkl) || !isfinite(vae_bn2)) {
+                memcpy(xf, ball_vae_in, T * D * sizeof(float));
+                free(ball_vae_in); ball_vae_in = NULL;
+                free(ball_vae_mu); ball_vae_mu = NULL;
+                free(ball_vae_vnoise); ball_vae_vnoise = NULL;
+            } else {
+                ball_vae_loss = (double)m->cfg.ball_vae_weight * vkl;
+                if (vae_bn2 > max_bn2) max_bn2 = vae_bn2;
+                /* Wrapped-normal log density of the sampled latent: the live
+                 * contract consumes it to guard non-finite samples. */
+                const double vc2 = wubu_layer_curvature(m, 0u);
+                const double vsig2 = (double)m->cfg.ball_vae_sigma;
+                double *zrow = (double *)malloc(D * sizeof(double));
+                double ld_acc = 0.0;
+                int ld_ok = (zrow != NULL);
+                if (zrow) {
+                    for (size_t t = 0; t < T; t++) {
+                        for (size_t j = 0; j < D; j++)
+                            zrow[j] = (double)xf[t * D + j];
+                        double ld = wubu_hvae_log_density(vc2, zrow,
+                                                          ball_vae_mu + t * D,
+                                                          vsig2, D);
+                        if (!isfinite(ld)) { ld_ok = 0; break; }
+                        ld_acc += ld;
+                    }
+                    free(zrow);
+                }
+                if (!ld_ok) {
+                    memcpy(xf, ball_vae_in, T * D * sizeof(float));
+                    free(ball_vae_in); ball_vae_in = NULL;
+                    free(ball_vae_mu); ball_vae_mu = NULL;
+                    free(ball_vae_vnoise); ball_vae_vnoise = NULL;
+                    ball_vae_loss = 0.0;
+                } else {
+                    g_vae_last_log_density = ld_acc / (double)T;
+                }
+            }
+        }
+    }
     if (out_hidden) memcpy(out_hidden, xf, T * D * sizeof(float));
     if (geo_on) {
         const float *emb_geo = m->params + m->off_emb;
@@ -8675,8 +8793,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         free(fgw); free(fgb); free(fgwt);
     }
-        double total_all = total_loss * inv_T + conf_reg_loss + mtp_loss + curv_bal_loss
-                     + (double)m->cfg.ball_infonce_weight * ball_infonce_loss + ball_flow_loss;
+    double total_all = total_loss * inv_T + conf_reg_loss + mtp_loss + curv_bal_loss
+                     + (double)m->cfg.ball_infonce_weight * ball_infonce_loss + ball_flow_loss
+                     + ball_vae_loss;
     const bool forward_finite = isfinite(total_all) &&
         (!out_max_ball_norm2 || (isfinite(*out_max_ball_norm2) && *out_max_ball_norm2 < 1.0)) &&
         (!out_last_logits || wubu_float_span_finite(out_last_logits, V)) &&
@@ -8798,7 +8917,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         free(ball_flow_dh);
         ball_flow_dh = NULL;
     }
-
     /* GAP-D030: Poincare entailment-cone auxiliary loss over hierarchy spans. */
     if (grad_accum && m->cfg.entail_cone_weight > 0.0f) {
         const double ent_curv = wubu_layer_curvature(m, 0u);
@@ -8935,6 +9053,20 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
     }
+
+    /* ---- VAE backward: pull every gradient wrt z through exp_0/log_0 ----
+     * Main CE, Lorentz/flow, entail-cone, ball-InfoNCE and MTP all consume the
+     * sampled latent z = exp_0(log_0(mu) + sigma*eps), so the VAE backward
+     * must run after all of them to turn dL/dz into dL/d(pre-VAE h). */
+    if (ball_vae_in && grad_accum) {
+        wubu_ball_vae_backward(wubu_layer_curvature(m, 0u), ball_vae_mu,
+                               ball_vae_vnoise, ball_vae_in, T, D,
+                               (double)m->cfg.ball_vae_sigma,
+                               (double)m->cfg.ball_vae_weight, dx_byte, dx_byte);
+    }
+    free(ball_vae_in);
+    free(ball_vae_mu);
+    free(ball_vae_vnoise);
 
     /* ---- Backward: ln_f + unnesting decoder / backbone ---- */
     memset(dx_hb, 0, TD * sizeof(float));
@@ -10532,6 +10664,27 @@ static void wubu_logits_dequantize_int8_row(const int8_t *src, size_t n,
                                             float scale, float *dst)
 {
     for (size_t i = 0u; i < n; i++) dst[i] = (float)src[i] * scale;
+}
+
+int wubu_seq_eval_hidden(const WuBuModel *m, const uint8_t *tokens,
+                         size_t seq_len, float *out_hidden, size_t hidden_cap,
+                         double *out_max_ball_norm2)
+{
+    if (!wubu_model_runtime_valid(m) || !tokens || !out_hidden || seq_len == 0u)
+        return -1;
+    const size_t d = (size_t)m->cfg.d_model;
+    if (d == 0u || seq_len > SIZE_MAX / d) return -1;
+    if (hidden_cap < seq_len * d) return -1;
+    if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg))
+        return -1;
+    WuBuSeqThresholds thr;
+    if (!wubu_seq_thresholds_from_cfg(&m->cfg, &thr)) return -1;
+    if (out_max_ball_norm2) *out_max_ball_norm2 = 0.0;
+    (void)seq_forward_backward_impl(m, tokens, seq_len, thr.loops, NULL,
+                                    thr.lambda_conf, out_max_ball_norm2, NULL,
+                                    NULL, NULL, false, false, 0.0, false,
+                                    NULL, out_hidden, NULL, NULL, 1.0f);
+    return 0;
 }
 
 double wubu_seq_forward_backward(const WuBuModel *m,
@@ -17192,9 +17345,9 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
         h = fnv1a_update(h, &cfg->ball_flow_steps, sizeof(cfg->ball_flow_steps));
         h = fnv1a_update(h, &cfg->ball_flow_noise, sizeof(cfg->ball_flow_noise));
     }
-    if (cfg->radial_tower != WUBU_RADIAL_TOWER_OFF) {
-        h = fnv1a_update(h, &cfg->radial_tower, sizeof(cfg->radial_tower));
-        h = fnv1a_update(h, &cfg->radial_tower_levels, sizeof(cfg->radial_tower_levels));
+    if (cfg->ball_vae_weight != 0.01f || cfg->ball_vae_sigma != 0.05f) {
+        h = fnv1a_update(h, &cfg->ball_vae_weight, sizeof(cfg->ball_vae_weight));
+        h = fnv1a_update(h, &cfg->ball_vae_sigma, sizeof(cfg->ball_vae_sigma));
     }
     return h;
 }
@@ -17547,6 +17700,8 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "ball_flow_weight",     WUBU_KV_F32, &m->cfg.ball_flow_weight,    4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_flow_steps",      WUBU_KV_U32, &m->cfg.ball_flow_steps,     4u, &n_kv);
     err |= bb_append_kv(&payload, "ball_flow_noise",      WUBU_KV_F32, &m->cfg.ball_flow_noise,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_vae_weight",      WUBU_KV_F32, &m->cfg.ball_vae_weight,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "ball_vae_sigma",       WUBU_KV_F32, &m->cfg.ball_vae_sigma,      4u, &n_kv);
     err |= bb_append_kv(&payload, "product_head_split",   WUBU_KV_U32, &m->cfg.product_head_split,  4u, &n_kv);
     err |= bb_append_kv(&payload, "product_euc_curv",     WUBU_KV_F32, &m->cfg.product_euc_curv,    4u, &n_kv);
     err |= bb_append_kv(&payload, "riem_embed_adam",      WUBU_KV_U32, &m->cfg.riem_embed_adam,     4u, &n_kv);
@@ -18365,6 +18520,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("ball_infonce_temp")) cfg.ball_infonce_temp = f;
                 else if (MATCH_KEY("ball_flow_weight"))  cfg.ball_flow_weight  = f;
                 else if (MATCH_KEY("ball_flow_noise"))   cfg.ball_flow_noise   = f;
+                else if (MATCH_KEY("ball_vae_weight"))   cfg.ball_vae_weight   = f;
+                else if (MATCH_KEY("ball_vae_sigma"))    cfg.ball_vae_sigma    = f;
                 else if (MATCH_KEY("huginn_gamma_m"))    cfg.huginn_gamma_m    = f;
                 else if (MATCH_KEY("huginn_gamma_a"))    cfg.huginn_gamma_a    = f;
                 else if (MATCH_KEY("huginn_lambda_anc")) cfg.huginn_lambda_anc = f;

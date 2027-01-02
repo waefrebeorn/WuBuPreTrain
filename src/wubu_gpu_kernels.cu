@@ -1462,17 +1462,14 @@ __global__ void wubu_t_tangent_flow_fwd_kernel(const float *x, float *y,
     const float *b2 = w2 + D * R;
     for (size_t a = (size_t)threadIdx.x; a < R; a += (size_t)blockDim.x) {
         const float *row = w1 + a * D;
-        double z = (double)b1[a];
-        for (size_t k = 0; k < D; k++) z += (double)row[k] * (double)xp[k];
-        double sg = 1.0 / (1.0 + exp(-z));
-        tf_sh[a] = (float)(z * sg);
+        double z = wubu_kmath_tf_z(row, xp, (double)b1[a], D);
+        tf_sh[a] = (float)wubu_kmath_tf_act(z);
     }
     __syncthreads();
     for (size_t j = (size_t)threadIdx.x; j < D; j += (size_t)blockDim.x) {
         const float *row = w2 + j * R;
-        double acc = (double)b2[j];
-        for (size_t a = 0; a < R; a++) acc += (double)row[a] * (double)tf_sh[a];
-        yp[j] = (float)((double)xp[j] + (double)gain * acc);
+        yp[j] = (float)wubu_kmath_tf_y((double)xp[j], row, tf_sh,
+                                       (double)b2[j], R, gain);
     }
 }
 
@@ -1494,14 +1491,11 @@ __global__ void wubu_t_tangent_flow_bwd_kernel(const float *x, float *dy,
     float *dp = dy + r * D;
     for (size_t a = (size_t)threadIdx.x; a < R; a += (size_t)blockDim.x) {
         const float *row = w1 + a * D;
-        double z = (double)b1[a];
-        for (size_t k = 0; k < D; k++) z += (double)row[k] * (double)xp[k];
-        double sg = 1.0 / (1.0 + exp(-z));
-        h[a] = (float)(z * sg);
-        double dhd = 0.0;
-        for (size_t j = 0; j < D; j++) dhd += (double)w2[j * R + a] * (double)dp[j];
-        double actg = sg * (1.0 + z * (1.0 - sg));
-        gz[a] = (float)((double)gain * actg * dhd);
+        double z = wubu_kmath_tf_z(row, xp, (double)b1[a], D);
+        h[a] = (float)wubu_kmath_tf_act(z);
+        double dhd = wubu_kmath_tf_dhd(w2, R, a, dp, D);
+        gz[a] = (float)wubu_kmath_tf_gz((double)gain,
+                                        wubu_kmath_tf_act_grad(z), dhd);
     }
     __syncthreads();
     if (grad_raw) {
@@ -1524,9 +1518,7 @@ __global__ void wubu_t_tangent_flow_bwd_kernel(const float *x, float *dy,
     }
     __syncthreads();
     for (size_t k = (size_t)threadIdx.x; k < D; k += (size_t)blockDim.x) {
-        double acc = (double)dp[k];
-        for (size_t a = 0; a < R; a++) acc += (double)w1[a * D + k] * (double)gz[a];
-        dp[k] = (float)acc;
+        dp[k] = (float)wubu_kmath_tf_dv((double)dp[k], w1, gz, R, D, k);
     }
 }
 
@@ -5701,6 +5693,10 @@ struct WuBuGpuTrainer {
     int radial_mode;
     size_t radial_levels, radial_ctx, off_radial_proj, off_radial_pos;
     double *d_bf_mu, *d_bf_vt, *d_bf_vp, *d_bf_xr, *d_bf_path;
+    int ball_vae_on;
+    int ball_vae_eval_mean;
+    double ball_vae_weight, ball_vae_sigma;
+    double *d_vae_mu, *d_vae_vnoise, *d_vae_xr;
     size_t lo_ln1, lo_conv_w, lo_conv_b, lo_w_in, lo_w_decay, lo_b_decay,
            lo_w_out, lo_alpha_c, lo_ln2, lo_w_gate, lo_w_up, lo_w_down;
     double c_min_base, c_min_ratio, tangent_beta, lambda_conf;
@@ -6850,6 +6846,73 @@ __device__ static void wubu_bf_log_x_bwd(double c, const double *x, const double
     for (size_t i = 0; i < d; i++) dx_out[i] = -dneg[i] + dlam_c * x[i];
 }
 
+/* Hyperbolic VAE helpers: origin exp/log maps on the Poincare ball. */
+__device__ static void wubu_bf_exp_zero(double c, const double *v, double *out, size_t d)
+{
+    double sc = sqrt(c);
+    double nv = sqrt(wubu_bf_norm2(v, d));
+    if (nv < 1e-12) {
+        for (size_t i = 0; i < d; i++) out[i] = v[i];
+        return;
+    }
+    double th = tanh(sc * nv);
+    double coeff = th / (sc * nv);
+    for (size_t i = 0; i < d; i++) out[i] = coeff * v[i];
+}
+
+__device__ static void wubu_bf_exp_zero_bwd(double c, const double *v, const double *dy,
+                                            double *dv_out, size_t d)
+{
+    double sc = sqrt(c);
+    double nv = sqrt(wubu_bf_norm2(v, d));
+    if (nv < 1e-12) {
+        for (size_t i = 0; i < d; i++) dv_out[i] = dy[i];
+        return;
+    }
+    double u = sc * nv;
+    double th = tanh(u);
+    double h = th / u;
+    double sech2 = 1.0 - th * th;
+    double hp = (u * sech2 - th) / (u * u);
+    double dot = 0.0;
+    for (size_t i = 0; i < d; i++) dot += dy[i] * v[i];
+    double coef = (hp * sc / nv) * dot;
+    for (size_t i = 0; i < d; i++) dv_out[i] = h * dy[i] + coef * v[i];
+}
+
+__device__ static void wubu_bf_log_zero(double c, const double *y, double *out, size_t d)
+{
+    double sc = sqrt(c);
+    double ny = sqrt(wubu_bf_norm2(y, d));
+    if (ny < 1e-12) {
+        for (size_t i = 0; i < d; i++) out[i] = y[i];
+        return;
+    }
+    double u = sc * ny;
+    if (u >= 1.0 - 1e-12) u = 1.0 - 1e-12;
+    double factor = atanh(u) / u;
+    for (size_t i = 0; i < d; i++) out[i] = factor * y[i];
+}
+
+__device__ static void wubu_bf_log_zero_bwd(double c, const double *y, const double *dv,
+                                            double *dy_out, size_t d)
+{
+    double sc = sqrt(c);
+    double r = sqrt(wubu_bf_norm2(y, d));
+    if (r < 1e-8) {
+        for (size_t i = 0; i < d; i++) dy_out[i] = dv[i];
+        return;
+    }
+    double u = sc * r;
+    if (u >= 1.0 - 1e-10) u = 1.0 - 1e-10;
+    double h = atanh(u) / u;
+    double hp = (u / (1.0 - u * u) - atanh(u)) / (u * u);
+    double dot = 0.0;
+    for (size_t i = 0; i < d; i++) dot += dv[i] * y[i];
+    double coef = (hp * sc / r) * dot;
+    for (size_t i = 0; i < d; i++) dy_out[i] = h * dv[i] + coef * y[i];
+}
+
 __device__ static void wubu_bf_thomas_gyration(double c, const double *u, const double *v,
                                                const double *w, double *out, size_t d)
 {
@@ -7203,6 +7266,82 @@ __global__ void wubu_t_ball_flow_bwd_kernel(
     (void)bf_mu;
 }
 
+/* Hyperbolic VAE variational bottleneck on the final hidden state.
+ * `sample != 0`: reparameterize z = exp_0(log_0(mu) + sigma*eps) and add the
+ * closed-form prior KL.  `sample == 0`: deterministic bottleneck mean z = mu
+ * (eval/decode parity with the CPU grad_accum == NULL branch); no KL is added. */
+__global__ void wubu_t_ball_vae_fwd_kernel(
+    float *xf, double *vae_mu, double *vae_vnoise, double *vae_xr,
+    size_t rows, size_t D, double c, double sigma, double weight,
+    uint64_t seed, double *d_loss, int sample)
+{
+    if (D > WUBU_BF_MAXD) return;
+    size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    double s = sigma;
+    if (!(s > 0.0) || !isfinite(s)) s = 1e-3;
+    if (s > 4.0) s = 4.0;
+    double s2 = s * s;
+    double scale = 1.0 / sqrt((double)D);
+    double xr[WUBU_BF_MAXD], mu[WUBU_BF_MAXD], vn[WUBU_BF_MAXD];
+    double z[WUBU_BF_MAXD], u[WUBU_BF_MAXD], v[WUBU_BF_MAXD];
+    for (size_t j = 0; j < D; j++) {
+        xr[j] = (double)xf[r * D + j] * scale;
+        vae_xr[r * D + j] = xr[j];
+    }
+    wubu_bf_smooth_project(c, xr, mu, D);
+    wubu_bf_log_zero(c, mu, u, D);
+    uint64_t tok_seed = seed ^ ((uint64_t)r * 0x9E3779B97F4A7C15ULL);
+    if (sample) {
+        for (size_t j = 0; j < D; j++) {
+            vn[j] = s * wubu_bf_normal(tok_seed, j);
+            v[j] = u[j] + vn[j];
+        }
+        wubu_bf_exp_zero(c, v, z, D);
+    } else {
+        for (size_t j = 0; j < D; j++) {
+            vn[j] = 0.0;
+            z[j] = mu[j];
+        }
+    }
+    if (sample) {
+        double un2 = 0.0;
+        for (size_t j = 0; j < D; j++) un2 += u[j] * u[j];
+        double kl = 0.5 * ((double)D * s2 + un2 - (double)D
+                           - (double)D * log(s2));
+        atomicAdd(d_loss, weight * kl / (double)rows);
+    }
+    for (size_t j = 0; j < D; j++) {
+        vae_mu[r * D + j] = mu[j];
+        vae_vnoise[r * D + j] = vn[j];
+        xf[r * D + j] = (float)z[j];
+    }
+}
+
+__global__ void wubu_t_ball_vae_bwd_kernel(
+    const double *vae_mu, const double *vae_vnoise, const double *vae_xr,
+    float *d_dxf, size_t rows, size_t D, double c, double weight)
+{
+    if (D > WUBU_BF_MAXD) return;
+    size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    double scale = 1.0 / sqrt((double)D);
+    double kl_scale = weight / (double)rows;
+    double dz[WUBU_BF_MAXD], dv[WUBU_BF_MAXD], dmu[WUBU_BF_MAXD];
+    double u[WUBU_BF_MAXD], v[WUBU_BF_MAXD], du[WUBU_BF_MAXD];
+    double dxr[WUBU_BF_MAXD];
+    for (size_t j = 0; j < D; j++) dz[j] = (double)d_dxf[r * D + j];
+    wubu_bf_log_zero(c, vae_mu + r * D, u, D);
+    for (size_t j = 0; j < D; j++) v[j] = u[j] + vae_vnoise[r * D + j];
+    wubu_bf_exp_zero_bwd(c, v, dz, dv, D);
+    for (size_t j = 0; j < D; j++) du[j] = dv[j] + kl_scale * u[j];
+    wubu_bf_log_zero_bwd(c, vae_mu + r * D, du, dmu, D);
+    for (size_t j = 0; j < D; j++) dxr[j] = 0.0;
+    wubu_bf_smooth_project_bwd(c, vae_xr + r * D, dmu, dxr, D);
+    for (size_t j = 0; j < D; j++)
+        d_dxf[r * D + j] = (float)(dxr[j] * scale);
+}
+
 static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                                      double w_conf)
 {
@@ -7551,6 +7690,16 @@ static int wubu_cuda_trainer_forward(WuBuGpuTrainer *tr, size_t T, size_t B,
                 x_final, ln_f, tr->d_xf, tr->d_rrmsf, D, 1e-5f);
         }
         if (cuda_launch_checked() != 0) return -1;
+        if (tr->ball_vae_on) {
+            const uint64_t vseed = tr->adam_step * 0x9E3779B97F4A7C15ULL +
+                                   0xD1B54A32D192ED03ULL;
+            const double vc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
+            wubu_t_ball_vae_fwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
+                tr->d_xf, tr->d_vae_mu, tr->d_vae_vnoise, tr->d_vae_xr,
+                rows, D, vc, tr->ball_vae_sigma, tr->ball_vae_weight,
+                vseed, tr->d_scalar, tr->ball_vae_eval_mean ? 0 : 1);
+            if (cuda_launch_checked() != 0) return -1;
+        }
         if (tr->geo_on) {
             const double gcurv = (tr->geo_curv > 0.0) ? tr->geo_curv : tr->curve[0];
             wubu_t_geo_logits_kernel<<<(unsigned int)rows, 128u>>>(
@@ -7682,8 +7831,9 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             tr->d_dxf, tr->d_entail_dxf, nd);
         if (cuda_launch_checked() != 0) return -1;
     }
-
-    cudaMemsetAsync(tr->d_dx, 0, RD * sizeof(float));
+    /* Ball-InfoNCE also consumes the sampled latent xf (z), so its gradient
+     * must be accumulated before the VAE backward pulls dL/dz through
+     * exp_0/log_0. */
     if (tr->ball_infonce_on) {
         const size_t K = (T - 1u) / (size_t)tr->ball_infonce_stride;
         if (K >= 2u) {
@@ -7699,6 +7849,15 @@ static int wubu_cuda_trainer_backward(WuBuGpuTrainer *tr, size_t T, size_t B,
             if (cuda_launch_checked() != 0) return -1;
         }
     }
+    if (tr->ball_vae_on) {
+        const double vc = (tr->curve[0] > 0.0) ? tr->curve[0] : 1.0;
+        wubu_t_ball_vae_bwd_kernel<<<WUBU_CUDA_GRID(rows, 128u), 128u>>>(
+            tr->d_vae_mu, tr->d_vae_vnoise, tr->d_vae_xr,
+            tr->d_dxf, rows, D, vc, tr->ball_vae_weight);
+        if (cuda_launch_checked() != 0) return -1;
+    }
+
+    cudaMemsetAsync(tr->d_dx, 0, RD * sizeof(float));
     if (tr->hyp_rmsnorm) {
         wubu_t_hyp_rmsnorm_bwd_kernel<<<(unsigned int)rows, 128u>>>(
             tr->d_x + L * RD, tr->d_params + tr->off_ln_f, tr->d_rrmsf, tr->d_dxf,
@@ -8352,6 +8511,10 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
     tr->off_flow_wt = m->off_flow_wt;
     tr->ball_flow_weight = (double)m->cfg.ball_flow_weight;
     tr->ball_flow_noise = (double)m->cfg.ball_flow_noise;
+    tr->ball_vae_on = (m->cfg.ball_vae_weight > 0.0f &&
+                       tr->D <= (size_t)WUBU_BF_MAXD) ? 1 : 0;
+    tr->ball_vae_weight = (double)m->cfg.ball_vae_weight;
+    tr->ball_vae_sigma = (double)m->cfg.ball_vae_sigma;
     tr->lo_ln1 = m->lo_ln1;
     tr->lo_conv_w = m->lo_conv_w;
     tr->lo_conv_b = m->lo_conv_b;
@@ -8789,6 +8952,15 @@ extern "C" WuBuGpuTrainer *wubu_cuda_trainer_create(WuBuModel *m, int *out_rc)
         if (cudaMalloc((void **)&tr->d_bf_path, path_elems * sizeof(double)) != cudaSuccess) goto fail;
         allocs[n_alloc++] = tr->d_bf_path;
         tr->device_bytes += bf_elems + path_elems * sizeof(double);
+    }
+    if (tr->ball_vae_on) {
+        if (cudaMalloc((void **)&tr->d_vae_mu, SD * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_vae_mu;
+        if (cudaMalloc((void **)&tr->d_vae_vnoise, SD * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_vae_vnoise;
+        if (cudaMalloc((void **)&tr->d_vae_xr, SD * sizeof(double)) != cudaSuccess) goto fail;
+        allocs[n_alloc++] = tr->d_vae_xr;
+        tr->device_bytes += 3u * SD * sizeof(double);
     }
     if (tr->curv_moe_on) {
         size_t moe_layer = (size_t)S * (2u * D + 1u + 2u * (size_t)tr->moe_E
@@ -9249,6 +9421,16 @@ extern "C" int wubu_cuda_trainer_set_after_loss(WuBuGpuTrainer *tr, int enabled)
 {
     if (!tr) return -1;
     tr->recompute_after = (enabled != 0) ? 1 : 0;
+    return 0;
+}
+
+/* Switch the VAE bottleneck between the training reparameterization (sample)
+ * and the deterministic bottleneck mean z = mu used for eval/decode. */
+extern "C" int wubu_cuda_trainer_set_ball_vae_eval_mean(WuBuGpuTrainer *tr,
+                                                        int enabled)
+{
+    if (!tr) return -1;
+    tr->ball_vae_eval_mean = (enabled != 0) ? 1 : 0;
     return 0;
 }
 
