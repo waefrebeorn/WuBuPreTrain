@@ -29,6 +29,7 @@
 #include "wubu_euclidparam.h"
 #include "wubu_gpu_kernel_math.h"
 #include "wubu_radial_tower.h"
+#include "wubu_fmatrix_mix.h"
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #define WUBU_MODEL_USE_KERNELS 1
@@ -3064,6 +3065,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.hyp_rope = 1u;
     c.radial_tower = WUBU_RADIAL_TOWER_FEATURE;
     c.radial_tower_levels = 4u;
+    c.fmatrix_mix = WUBU_FMATRIX_MIX_ON;
+    c.fmatrix_mix_block = WUBU_FMATRIX_MIX_BLOCK_LAST;
+    c.fmatrix_mix_power = WUBU_FMATRIX_MIX_POWER_DEFAULT;
     c.adaptive_tangent_beta = 0u;
     c.orth_inject = 0u;
     c.res_init_scale = 0u;
@@ -3343,6 +3347,11 @@ static void compute_layout(WuBuModel *m)
     m->lo_w_out   = lo; lo += D * D;
     m->lo_alpha_c = lo; lo += 1;
     m->lo_ln2     = lo; lo += D;
+    if (m->cfg.fmatrix_mix != WUBU_FMATRIX_MIX_OFF) {
+        m->lo_fmatrix_gate = lo; lo += 1u;
+    } else {
+        m->lo_fmatrix_gate = SIZE_MAX;
+    }
     m->lo_w_gate  = lo; lo += F * D;
     m->lo_w_up    = lo; lo += F * D;
     m->lo_w_down  = lo; lo += D * F;
@@ -3733,6 +3742,15 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         if (m->cfg.radial_tower_levels > WUBU_RADIAL_TOWER_MAX_LEVELS)
             m->cfg.radial_tower_levels = WUBU_RADIAL_TOWER_MAX_LEVELS;
     }
+    if (m->cfg.fmatrix_mix > WUBU_FMATRIX_MIX_ON) m->cfg.fmatrix_mix = WUBU_FMATRIX_MIX_OFF;
+    if (m->cfg.fmatrix_mix != WUBU_FMATRIX_MIX_OFF) {
+        if (m->cfg.d_model < 2u) m->cfg.fmatrix_mix = WUBU_FMATRIX_MIX_OFF;
+        if (m->cfg.fmatrix_mix_block == WUBU_FMATRIX_MIX_BLOCK_LAST ||
+            m->cfg.fmatrix_mix_block >= m->cfg.n_layers)
+            m->cfg.fmatrix_mix_block = m->cfg.n_layers - 1u;
+        if (m->cfg.fmatrix_mix_power == 0u)
+            m->cfg.fmatrix_mix_power = WUBU_FMATRIX_MIX_POWER_DEFAULT;
+    }
     if (m->cfg.patch_size == 0u) m->cfg.patch_size = 1u;
     if (m->cfg.patch_size > WUBU_MODEL_MAX_PATCH_SIZE) m->cfg.patch_size = WUBU_MODEL_MAX_PATCH_SIZE;
     if (m->cfg.patch_mode > 1u) m->cfg.patch_mode = 1u;
@@ -4007,6 +4025,10 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         }
         if (cfg->value_res != 0u) {
             lp[m->lo_vres_alpha] = -1.5f;
+        }
+        if (cfg->fmatrix_mix != WUBU_FMATRIX_MIX_OFF && m->lo_fmatrix_gate != SIZE_MAX) {
+            /* Identity-preserving residual init: the F-matrix butterfly starts at zero. */
+            lp[m->lo_fmatrix_gate] = 0.0f;
         }
         if (cfg->res_scale != 0u) {
             float *rssm = lp + m->lo_res_ssm;
@@ -7489,6 +7511,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const size_t l = (size_t)phys_layer[s];
         const size_t p = wubu_phys_layer(&m->cfg, l);
         const bool layer_ssm = wubu_layer_is_ssm(&m->cfg, l);
+        const bool fmatrix_this = (m->cfg.fmatrix_mix != WUBU_FMATRIX_MIX_OFF &&
+                                   m->lo_fmatrix_gate != SIZE_MAX &&
+                                   p == (size_t)m->cfg.fmatrix_mix_block);
         const float *lp = m->params + m->off_layers + p * m->layer_stride;
         const float *ln1     = lp + m->lo_ln1;
         const float *conv_w  = lp + m->lo_conv_w;
@@ -7939,7 +7964,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
             }
         }
-        wubu_model_gemm(TB, D, D, dt1_bk, false, w_out, true, x1_l, false, &tcfg, NULL);
+        if (fmatrix_this) {
+            /* Fixed Fibonacci F-matrix butterfly replaces this block's output
+             * projection. The learned scalar gate is zero-initialised, so the
+             * residual stream is exactly identity-preserving at init. */
+            (void)wubu_fmatrix_mix_fwd(dt1_bk, lp[m->lo_fmatrix_gate],
+                                       m->cfg.fmatrix_mix_power, x1_l, TB, D);
+        } else {
+            wubu_model_gemm(TB, D, D, dt1_bk, false, w_out, true, x1_l, false, &tcfg, NULL);
+        }
         if (m->mp2s_ctx)
             wubu_mp2s_observe_cin((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_OUT,
                                   dt1_bk, TB, D);
@@ -9459,6 +9492,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const float *lp = m->params + m->off_layers + p * m->layer_stride;
         double *glp     = grad_accum + m->off_layers + p * m->layer_stride;
         const bool layer_ssm = wubu_layer_is_ssm(&m->cfg, l);
+        const bool fmatrix_this = (m->cfg.fmatrix_mix != WUBU_FMATRIX_MIX_OFF &&
+                                   m->lo_fmatrix_gate != SIZE_MAX &&
+                                   p == (size_t)m->cfg.fmatrix_mix_block);
 
         const float *ln1     = lp + m->lo_ln1;
         const float *conv_w  = lp + m->lo_conv_w;
@@ -9868,12 +9904,19 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             y_wout_in = dt3;
         }
-        wubu_model_gemm(D, D, TB, dx_ssm, true, y_wout_in, false, dw_tmp, false, &tcfg, NULL);
-        accum_f32_to_f64(glp + m->lo_w_out, dw_tmp, D * D);
-        if (m->mp2s_ctx)
-            wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_OUT,
-                                   dx_ssm, TB, D);
-        wubu_model_gemm(TB, D, D, dx_ssm, false, w_out, false, dt1, false, &tcfg, NULL);
+        if (fmatrix_this) {
+            double dg_fm = 0.0;
+            (void)wubu_fmatrix_mix_bwd(y_wout_in, dx_ssm, lp[m->lo_fmatrix_gate],
+                                       m->cfg.fmatrix_mix_power, dt1, &dg_fm, TB, D);
+            glp[m->lo_fmatrix_gate] += dg_fm;
+        } else {
+            wubu_model_gemm(D, D, TB, dx_ssm, true, y_wout_in, false, dw_tmp, false, &tcfg, NULL);
+            accum_f32_to_f64(glp + m->lo_w_out, dw_tmp, D * D);
+            if (m->mp2s_ctx)
+                wubu_mp2s_observe_lout((WuBuMp2sState *)m->mp2s_ctx, p, WUBU_MP2S_W_OUT,
+                                       dx_ssm, TB, D);
+            wubu_model_gemm(TB, D, D, dx_ssm, false, w_out, false, dt1, false, &tcfg, NULL);
+        }
 
         if (vres_on) {
             if (s > 0u) {
@@ -15097,6 +15140,9 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         const size_t l = (size_t)phys_layer[s];
         const size_t p = wubu_phys_layer(&m->cfg, l);
         const bool layer_ssm = wubu_layer_is_ssm(&m->cfg, l);
+        const bool fmatrix_this = (m->cfg.fmatrix_mix != WUBU_FMATRIX_MIX_OFF &&
+                                   m->lo_fmatrix_gate != SIZE_MAX &&
+                                   p == (size_t)m->cfg.fmatrix_mix_block);
         const float *lp = m->params + m->off_layers + p * m->layer_stride;
         const float *ln1     = lp + m->lo_ln1;
         const float *conv_w  = lp + m->lo_conv_w;
@@ -15413,7 +15459,12 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 for (size_t j = 0; j < D; j++) a[j] = (float)((double)a[j] + av * (double)v0_step[j]);
             }
         }
-        matvec_f32(w_out, a, u, D, D);
+        if (fmatrix_this) {
+            (void)wubu_fmatrix_mix_fwd(a, lp[m->lo_fmatrix_gate],
+                                       m->cfg.fmatrix_mix_power, u, 1u, D);
+        } else {
+            matvec_f32(w_out, a, u, D, D);
+        }
         if (m->cfg.res_scale != 0u) {
             const float *rssm = lp + m->lo_res_ssm;
             for (size_t j = 0; j < D; j++) x[j] += rssm[j] * u[j];
@@ -17413,6 +17464,10 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
         if (m->cfg.value_res != 0u) {
             snprintf(nm, sizeof(nm), "L%zu.vres_alpha", l); ADD_TENSOR(nm, base + m->lo_vres_alpha, 1u);
         }
+        if (m->lo_fmatrix_gate != SIZE_MAX) {
+            snprintf(nm, sizeof(nm), "L%zu.fmatrix_gate", l);
+            ADD_TENSOR(nm, base + m->lo_fmatrix_gate, 1u);
+        }
         if (m->cfg.res_scale != 0u) {
             snprintf(nm, sizeof(nm), "L%zu.res_ssm", l); ADD_TENSOR(nm, base + m->lo_res_ssm, D);
             snprintf(nm, sizeof(nm), "L%zu.res_ffn", l); ADD_TENSOR(nm, base + m->lo_res_ffn, D);
@@ -18141,6 +18196,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "emb_unit_norm",        WUBU_KV_U32, &m->cfg.emb_unit_norm,       4u, &n_kv);
     err |= bb_append_kv(&payload, "radial_tower",         WUBU_KV_U32, &m->cfg.radial_tower,        4u, &n_kv);
     err |= bb_append_kv(&payload, "radial_tower_levels",  WUBU_KV_U32, &m->cfg.radial_tower_levels, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "fmatrix_mix",          WUBU_KV_U32, &m->cfg.fmatrix_mix,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "fmatrix_mix_block",    WUBU_KV_U32, &m->cfg.fmatrix_mix_block,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "fmatrix_mix_power",    WUBU_KV_U32, &m->cfg.fmatrix_mix_power,   4u, &n_kv);
     err |= bb_append_kv(&payload, "bigram_emb",           WUBU_KV_U32, &m->cfg.bigram_emb,          4u, &n_kv);
     err |= bb_append_kv(&payload, "ngram_buckets",        WUBU_KV_U32, &m->cfg.ngram_buckets,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_diff",            WUBU_KV_U32, &m->cfg.attn_diff,           4u, &n_kv);
@@ -18641,6 +18699,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_euclidparam_embed_kv = false;
     bool     has_euclidparam_readout_kv = false;
     bool     has_radial_tower_kv = false;
+    bool     has_fmatrix_mix_kv = false;
     bool     legacy_nested_missing = false;
     uint32_t stored_hyp_rmsnorm  = 0u;
     uint32_t stored_hyp_rope     = 0u;
@@ -18861,6 +18920,9 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("emb_unit_norm"))         cfg.emb_unit_norm         = u;
                 else if (!override_cfg && MATCH_KEY("radial_tower"))          { cfg.radial_tower          = u; has_radial_tower_kv = true; }
                 else if (!override_cfg && MATCH_KEY("radial_tower_levels"))   cfg.radial_tower_levels   = u;
+                else if (!override_cfg && MATCH_KEY("fmatrix_mix"))           { cfg.fmatrix_mix           = u; has_fmatrix_mix_kv = true; }
+                else if (!override_cfg && MATCH_KEY("fmatrix_mix_block"))     cfg.fmatrix_mix_block     = u;
+                else if (!override_cfg && MATCH_KEY("fmatrix_mix_power"))     cfg.fmatrix_mix_power     = u;
                 else if (!override_cfg && MATCH_KEY("bigram_emb"))            cfg.bigram_emb            = u;
                 else if (!override_cfg && MATCH_KEY("ngram_buckets"))         { cfg.ngram_buckets         = u; has_ngram_buckets = true; }
                 else if (!override_cfg && MATCH_KEY("attn_diff"))             cfg.attn_diff             = u;
@@ -19117,6 +19179,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
          * feature off so their function is unchanged instead of enabling a
          * randomly initialized radial projection.  New saves always write it. */
         if (!has_radial_tower_kv) cfg.radial_tower = WUBU_RADIAL_TOWER_OFF;
+        /* Pre-F-matrix checkpoints lack the fmatrix_mix KV: keep them with the
+         * fixed butterfly off so their function is unchanged instead of
+         * replacing an output projection on a model that never trained it. */
+        if (!has_fmatrix_mix_kv) cfg.fmatrix_mix = WUBU_FMATRIX_MIX_OFF;
         if (!has_ball_hops_kv) {
             cfg.ball_hops = 0u;
             cfg.ball_hop_window = 0u;
@@ -20034,6 +20100,8 @@ int wubu_grow_width(WuBuModel *m, uint32_t target_d)
             copy_subblock_1d(dl + grown.lo_b_decay, D1,                  sl + m->lo_b_decay, D0);
             copy_subblock_2d(dl + grown.lo_w_out,   D1, D1,              sl + m->lo_w_out,   D0, D0);
             dl[grown.lo_alpha_c] = sl[m->lo_alpha_c];
+            if (grown.lo_fmatrix_gate != SIZE_MAX && m->lo_fmatrix_gate != SIZE_MAX)
+                dl[grown.lo_fmatrix_gate] = sl[m->lo_fmatrix_gate];
             copy_subblock_1d(dl + grown.lo_ln2,     D1,                  sl + m->lo_ln2,     D0);
             copy_subblock_2d(dl + grown.lo_w_gate,  F,  D1,              sl + m->lo_w_gate,  F,  D0);
             copy_subblock_2d(dl + grown.lo_w_up,    F,  D1,              sl + m->lo_w_up,    F,  D0);

@@ -132,6 +132,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_llb.c \
         src/wubu_curv_router.c \
         src/wubu_radial_tower.c \
+        src/wubu_fmatrix_mix.c \
         src/wubu_pretrain.c \
         src/wubu_bench.c \
         src/wubu_ball_attn.c \

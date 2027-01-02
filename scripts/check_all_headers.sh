@@ -88,6 +88,7 @@ MANIFEST = {
         "wubu_fastpath.h",
         "wubu_flex_infer.h",
         "wubu_flex_train.h",
+        "wubu_fmatrix_mix.h",
         "wubu_geo_audit.h",
         "wubu_hebb_mem.h",
         "wubu_hive.h",
@@ -349,6 +350,7 @@ MANIFEST = {
         "X",
         "Y",
         "Z",
+        "FO",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
