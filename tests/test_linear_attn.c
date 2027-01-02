@@ -411,37 +411,76 @@ static void la_test_step_parity(void)
 
 static void la_test_vs_ball_at_small_window(void)
 {
-    const size_t T = 6u, D = 8u, H = 4u, W = 4u;
+    const size_t T = 6u, D = 8u, H = 4u;
+    const size_t windows[2] = { 4u, 16u };
+    for (size_t wi = 0; wi < 2u; wi++) {
+        const size_t W = windows[wi];
+        LaCase tc;
+        la_init_case(&tc, T, D, H, W);
+
+        float out_lin[LA_MAX_T * LA_MAX_D];
+        float out_ball[LA_MAX_T * LA_MAX_D];
+        double bn2 = 0.0;
+        WuBuBallAttnCache *cl = NULL, *cb = NULL;
+        int rcl = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk,
+                                         tc.wv, tc.wo, &tc.alpha, tc.lb, T,
+                                         out_lin, &bn2, &cl);
+        CHECK(rcl == 0 && cl != NULL, "linear-mode forward rc=%d (W=%zu)", rcl, W);
+        WuBuBallAttnCfg bcfg = tc.cfg;
+        bcfg.linear_attn = 0;
+        int rcb = wubu_ball_attn_forward(&bcfg, tc.x, tc.ln, tc.wq, tc.wk,
+                                         tc.wv, tc.wo, &tc.alpha, tc.lb, T,
+                                         out_ball, &bn2, &cb);
+        CHECK(rcb == 0 && cb != NULL, "ball-mode forward rc=%d (W=%zu)", rcb, W);
+        if (cl && cb) {
+            double diff = 0.0;
+            for (size_t i = 0; i < T * D; i++) {
+                CHECK(isfinite(out_lin[i]), "linear output non-finite at %zu (W=%zu)", i, W);
+                double d = fabs((double)out_lin[i] - (double)out_ball[i]);
+                if (d > diff) diff = d;
+            }
+            /* The two kernels are different math, but at a matched shape the
+             * linear arm must be bounded with the same projection contract. */
+            CHECK(diff > 0.0, "linear and ball attention produced identical output (W=%zu)", W);
+        }
+        if (cl) wubu_ball_attn_cache_free(cl);
+        if (cb) wubu_ball_attn_cache_free(cb);
+    }
+}
+
+static void la_test_slot_step_parity(void)
+{
+    const size_t T = 5u, D = 8u, H = 4u, W = 16u;
     LaCase tc;
     la_init_case(&tc, T, D, H, W);
 
-    float out_lin[LA_MAX_T * LA_MAX_D];
-    float out_ball[LA_MAX_T * LA_MAX_D];
+    float out_seq[LA_MAX_T * LA_MAX_D];
     double bn2 = 0.0;
-    WuBuBallAttnCache *cl = NULL, *cb = NULL;
-    int rcl = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk,
-                                     tc.wv, tc.wo, &tc.alpha, tc.lb, T,
-                                     out_lin, &bn2, &cl);
-    CHECK(rcl == 0 && cl != NULL, "linear-mode forward rc=%d", rcl);
-    WuBuBallAttnCfg bcfg = tc.cfg;
-    bcfg.linear_attn = 0;
-    int rcb = wubu_ball_attn_forward(&bcfg, tc.x, tc.ln, tc.wq, tc.wk,
-                                     tc.wv, tc.wo, &tc.alpha, tc.lb, T,
-                                     out_ball, &bn2, &cb);
-    CHECK(rcb == 0 && cb != NULL, "ball-mode forward rc=%d", rcb);
-    if (cl && cb) {
-        double diff = 0.0;
-        for (size_t i = 0; i < T * D; i++) {
-            CHECK(isfinite(out_lin[i]), "linear output non-finite at %zu", i);
-            double d = fabs((double)out_lin[i] - (double)out_ball[i]);
-            if (d > diff) diff = d;
-        }
-        /* The two kernels are different math, but at a matched shape the
-         * linear arm must be bounded with the same projection contract. */
-        CHECK(diff > 0.0, "linear and ball attention produced identical output");
+    WuBuBallAttnCache *cache = NULL;
+    int rc = wubu_ball_attn_forward(&tc.cfg, tc.x, tc.ln, tc.wq, tc.wk,
+                                    tc.wv, tc.wo, &tc.alpha, tc.lb, T,
+                                    out_seq, &bn2, &cache);
+    CHECK(rc == 0 && cache != NULL, "slot parity forward rc=%d", rc);
+    if (cache) wubu_ball_attn_cache_free(cache);
+
+    WuBuBallAttnSlotState st;
+    CHECK(wubu_ball_attn_slot_init(&st, &tc.cfg) == 0, "slot init");
+    float out_step[LA_MAX_T * LA_MAX_D];
+    for (size_t t = 0; t < T; t++) {
+        double sbn2 = 0.0;
+        int src = wubu_ball_attn_step(&tc.cfg, &st, tc.x + t * D, tc.ln,
+                                      tc.wq, tc.wk, tc.wv, tc.wo,
+                                      &tc.alpha, tc.lb,
+                                      out_step + t * D, &sbn2);
+        CHECK(src == 0, "slot step %zu failed rc=%d", t, src);
     }
-    if (cl) wubu_ball_attn_cache_free(cl);
-    if (cb) wubu_ball_attn_cache_free(cb);
+    wubu_ball_attn_slot_free(&st);
+    double maxdiff = 0.0;
+    for (size_t i = 0; i < T * D; i++) {
+        double d = fabs((double)out_seq[i] - (double)out_step[i]);
+        if (d > maxdiff) maxdiff = d;
+    }
+    CHECK(maxdiff <= 1e-4, "linear slot step vs sequence maxdiff=%.3e", maxdiff);
 }
 
 int main(void)
@@ -451,6 +490,7 @@ int main(void)
     la_test_layer_fd();
     la_test_step_parity();
     la_test_vs_ball_at_small_window();
+    la_test_slot_step_parity();
     printf("test_linear_attn: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -124,3 +124,7 @@ test_audio_bands_kodak
 test_audio_bands_kodak_san
 test_audio_bands_kodak_ubsan
 test_audio_bands_kodak_tsan
+test_linear_attn
+test_linear_attn_san
+test_linear_attn_ubsan
+test_linear_attn_tsan
